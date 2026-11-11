@@ -14,7 +14,11 @@ export const ON_HOVER = "flex shrink-0 items-center [@media(hover:hover)]:opacit
 /** A row of a file tree, whose `ON_HOVER` children show while it is hovered or focused. */
 export const ROW = "group/row flex min-h-[22px] items-center pr-1 hover:bg-accent focus-within:bg-accent"
 /** How far each level of a file tree indents its rows, in pixels. */
-export const INDENT = 8
+const INDENT = 12
+/** How far a panel's file tree starts its rows from its left edge, in pixels. */
+export const TREE_START = 8
+/** The width of `Chevron`, whose middle each level's indent guide runs down. */
+const CHEVRON_PX = 16
 /** The height of a file tree row, which its 24px action buttons set. */
 const ROW_HEIGHT = 24
 /** Rows where `index.css` makes every button at least 44px tall. */
@@ -69,6 +73,21 @@ export function FileName({ row }: { row: Extract<ChangeRow, { kind: "file" }> })
 
 export function Chevron({ open }: { open: boolean }) {
   return open ? <ChevronDownIcon className="size-4 shrink-0" /> : <ChevronRightIcon className="size-4 shrink-0" />
+}
+
+/** The room a folder's `Chevron` takes, which lines a file's icon up with its sibling folders'. */
+export function ChevronSpace() {
+  return <span aria-hidden className="size-4 shrink-0" />
+}
+
+/** A tree row's indent, `start` pixels and then one `INDENT` per level of
+ * `depth`, with a guide line down the middle of each ancestor's chevron.
+ * `gap` is the flex gap the row puts between the indent and the chevron. */
+export function Indent({ depth, start, gap = 0 }: { depth: number; start: number; gap?: number }) {
+  return <span aria-hidden className="relative shrink-0 self-stretch" style={{ width: start + depth * INDENT }}>
+    {Array.from({ length: depth }, (_, level) =>
+      <span key={level} className="pointer-events-none absolute inset-y-0 w-px bg-border" style={{ left: start + level * INDENT + gap + CHEVRON_PX / 2 }} />)}
+  </span>
 }
 
 /** A collapsible part of the panel, VS Code style: a chevron and title, with

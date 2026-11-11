@@ -11,7 +11,7 @@ import { OPEN_IN_MERGE_EDITOR, useOpenInTab } from "../open"
 import type { GitStatus } from "../schema"
 import { copy } from "@/lib/clipboard"
 import { changeLines, changeTitle, GROUPS, linePaths, parentLine, STATUS_NAMES, toggled, type ChangeLine, type GroupKey } from "./model"
-import { Action, Chevron, FileName, INDENT, ON_HOVER, ROW, StatusLetter, treeMove, useRowHeight } from "./parts"
+import { Action, Chevron, ChevronSpace, FileName, Indent, ON_HOVER, ROW, StatusLetter, TREE_START, treeMove, useRowHeight } from "./parts"
 
 const OVERSCAN = 8
 const LINE = "absolute left-0 w-full"
@@ -132,7 +132,7 @@ export function ChangeList({ status, tree, busy, worktree, stage, discard, head 
             }
             return line.kind === "group"
               ? <GroupHeader key={line.key} line={line} {...row} />
-              : <ChangeItem key={line.key} line={line} {...row} open={(keep?: boolean) => openRow(line, keep)} openChanges={() => openDiff(line, true)} openMerge={() => openMerge(line)} openFile={() => reveal(line)} />
+              : <ChangeItem key={line.key} line={line} tree={tree} {...row} open={(keep?: boolean) => openRow(line, keep)} openChanges={() => openDiff(line, true)} openMerge={() => openMerge(line)} openFile={() => reveal(line)} />
           })}
         </section>
       })}
@@ -169,9 +169,9 @@ function GroupHeader({ line, index, style, tabbable, busy, onKeyDown, onFocus, t
   </div>
 }
 
-type ChangeItemProps = RowProps & { line: ChangeItemLine; open: (keep?: boolean) => void; openChanges: () => void; openMerge: () => void; openFile: () => void }
+type ChangeItemProps = RowProps & { line: ChangeItemLine; tree: boolean; open: (keep?: boolean) => void; openChanges: () => void; openMerge: () => void; openFile: () => void }
 
-function ChangeItem({ line, index, style, tabbable, busy, onKeyDown, onFocus, toggle, stage, discard, open, openChanges, openMerge, openFile }: ChangeItemProps) {
+function ChangeItem({ line, tree, index, style, tabbable, busy, onKeyDown, onFocus, toggle, stage, discard, open, openChanges, openMerge, openFile }: ChangeItemProps) {
   const { row, group } = line
   const staged = group === "staged"
   const conflicted = group === "conflicts"
@@ -181,9 +181,11 @@ function ChangeItem({ line, index, style, tabbable, busy, onKeyDown, onFocus, to
   const focus = { "data-row": index, tabIndex: tabbable ? 0 : -1, onKeyDown, onFocus }
   return <ContextMenu>
     <ContextMenuTrigger asChild>
-      <div className={cn(ROW, LINE)} style={{ ...style, paddingLeft: INDENT + row.depth * INDENT }}>
+      <div className={cn(ROW, LINE)} style={style}>
+        <Indent depth={row.depth} start={TREE_START} />
         {file
-          ? <button {...focus} className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1.5 text-left text-[13px]" aria-label={`Git status ${row.status} ${row.path}`} title={`${changeTitle(row)} • ${STATUS_NAMES[row.status]}`} onClick={() => open()} onDoubleClick={() => open(true)}>
+          ? <button {...focus} className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1 text-left text-[13px]" aria-label={`Git status ${row.status} ${row.path}`} title={`${changeTitle(row)} • ${STATUS_NAMES[row.status]}`} onClick={() => open()} onDoubleClick={() => open(true)}>
+            {tree && <ChevronSpace />}
             <FileTypeIcon path={row.path} />
             <FileName row={row} />
           </button>

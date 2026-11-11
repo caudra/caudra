@@ -19,7 +19,7 @@ import { SHORT_HASH } from "../../model"
 import type { RangeFiles } from "../../schema"
 import { OpenOnHostItem } from "../commit-detail"
 import { changeTitle, type ChangeRow, type Status } from "../model"
-import { Action, Chevron, FileName, ON_HOVER, StatusLetter } from "../parts"
+import { Action, Chevron, ChevronSpace, FileName, Indent, ON_HOVER, StatusLetter } from "../parts"
 import type { RemoteActions } from "../use-git"
 import { NOT_IN_WORKTREE } from "../working-tree"
 import { commitMessage, type CommitActions, type FileCommands, type RefActions } from "./actions"
@@ -30,6 +30,10 @@ import type { GraphItem } from "./use-graph"
 const HOVER_DELAY = 500
 const DASH = "2 2"
 export const GRAPH_ROW = "flex items-center gap-1.5 pr-2 text-[13px] [--graph-halo:var(--background)] hover:bg-accent hover:[--graph-halo:var(--accent)]"
+/** `GRAPH_ROW`'s `gap-1.5`, in pixels. */
+const GRAPH_ROW_GAP = 6
+/** How far an expanded commit's files start past its lanes, in pixels. */
+export const FILE_INDENT = 12
 const TREE_ROW = cn(GRAPH_ROW, "h-[22px] cursor-default outline-none focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring")
 
 export type LaneLines = { width: number; paths: GraphPath[] }
@@ -223,14 +227,15 @@ export function CommitFileMenu({ file, commands, children }: { file: { path: str
   </ContextMenu>
 }
 
-/** A file of an expanded commit, `indent` pixels past the commit's lanes, which run beside it. */
-export function CommitFileRow({ row, lanes, indent, commands }: { row: Extract<ChangeRow, { kind: "file" }>; lanes: LaneLines; indent: number; commands: FileCommands }) {
+/** A file of an expanded commit, indented past the commit's lanes, which run beside it. */
+export function CommitFileRow({ row, lanes, tree, commands }: { row: Extract<ChangeRow, { kind: "file" }>; lanes: LaneLines; tree: boolean; commands: FileCommands }) {
   const open = (keep: boolean) => commands.openChanges(row, keep)
   return <CommitFileMenu file={row} commands={commands}>
     <div role="treeitem" aria-level={row.depth + 2} tabIndex={0} aria-label={`${row.path}, ${row.status}`} title={changeTitle(row)} className={cn(TREE_ROW, "group/row")}
       onClick={() => open(false)} onDoubleClick={() => open(true)} onKeyDown={event => { if (event.key === "Enter") open(true) }}>
       <Lanes {...lanes} />
-      <span style={{ width: indent }} className="shrink-0" />
+      <Indent depth={row.depth} start={FILE_INDENT} gap={GRAPH_ROW_GAP} />
+      {tree && <ChevronSpace />}
       <FileTypeIcon path={row.path} />
       <FileName row={row} />
       <span className="flex-1" />
@@ -241,11 +246,11 @@ export function CommitFileRow({ row, lanes, indent, commands }: { row: Extract<C
 }
 
 /** A folder of an expanded commit's files, which folds them away. */
-export function CommitFolderRow({ row, lanes, indent, toggle }: { row: Extract<ChangeRow, { kind: "folder" }>; lanes: LaneLines; indent: number; toggle: () => void }) {
+export function CommitFolderRow({ row, lanes, toggle }: { row: Extract<ChangeRow, { kind: "folder" }>; lanes: LaneLines; toggle: () => void }) {
   return <div role="treeitem" aria-level={row.depth + 2} aria-expanded={row.open} tabIndex={0} aria-label={row.path} title={row.path} className={TREE_ROW}
     onClick={toggle} onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); toggle() } }}>
     <Lanes {...lanes} />
-    <span style={{ width: indent }} className="shrink-0" />
+    <Indent depth={row.depth} start={FILE_INDENT} gap={GRAPH_ROW_GAP} />
     <Chevron open={row.open} />
     <FileTypeIcon path={row.path} folder open={row.open} />
     <span className="min-w-0 flex-1 truncate">{row.name}</span>

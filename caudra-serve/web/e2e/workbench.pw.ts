@@ -14,6 +14,7 @@ const DRAFT_AFTER_RESIZE = "export const draft = true"
 const DISK_TIMEOUT = 20_000
 const TREE_ROW_HEIGHT = 24
 const TOUCH_ROW_HEIGHT = 44
+const TREE_INDENT = 12
 const LONG_FILE_LINES = 400
 const STICKY_BODY_LINES = 120
 const STICKY_GAP_LINES = 10
@@ -71,6 +72,10 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
   await page.getByRole("checkbox", { name: "Show ignored", exact: true }).uncheck()
   await tree.getByRole("treeitem", { name: "src", exact: true }).click()
   await expect(tree.getByRole("treeitem", { name: "src/app", exact: true })).toBeVisible()
+  const labelX = async (name: string) => (await tree.getByRole("treeitem", { name, exact: true }).getByText(name, { exact: true }).boundingBox())!.x
+  const folderX = await labelX("src/app")
+  expect(await labelX("README.md")).toBeCloseTo(folderX)
+  expect(await labelX("main.ts")).toBeCloseTo(folderX + TREE_INDENT)
   await tree.getByRole("treeitem", { name: "main.ts", exact: true }).click()
   const editor = page.getByRole("textbox", { name: "Editor for src/app/main.ts", exact: true })
   await expect(editor).toContainText("Hello workbench")
