@@ -7,9 +7,11 @@ import { useLiveStructure } from "@/diff/live"
 import { useSplitDiffs } from "@/diff/split-setting"
 import { useSmallScreen } from "@/hooks/use-mobile"
 import { useApp } from "@/store"
+import { WorkbenchDialog, type ActionDialog } from "./dialogs"
 import { DiffBody, useFileDiff } from "./diff-body"
 import type { HostedWorkbench } from "./editors"
 import { HostedTab } from "./hosted-tab"
+import { useHunkActions } from "./hunk-actions"
 import { changedFiles, dirty, errorMessage, SHORT_HASH } from "./model"
 import { useOpenInTab } from "./open"
 import { commitDetail } from "./source-control/commit-detail"
@@ -54,13 +56,27 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
     void (range ? client.range(base ?? "", revision) : commitDetail(client, revision)).then(detail => { if (!disposed) setCommitFiles(detail.files.map(file => ({ path: file.path, from: file.from }))) }, () => undefined)
     return () => { disposed = true }
   }, [client, history, range, base, revision])
-  const diff = useFileDiff(client, range ? { path, from, target: "range", base: base ?? "", revision: revision ?? "" } : history ? { path, from, target: "commit", revision: revision ?? "" } : { path, from, target }, `${moved}:${entry}`)
+  const [acted, setActed] = useState(0)
+  const [dialog, setDialog] = useState<ActionDialog | null>(null)
+  const diff = useFileDiff(client, range ? { path, from, target: "range", base: base ?? "", revision: revision ?? "" } : history ? { path, from, target: "commit", revision: revision ?? "" } : { path, from, target }, `${moved}:${entry}:${acted}`)
   const document = target === "working" && Object.hasOwn(workbench.documents, path) ? workbench.documents[path] : null
   const draft = document?.snapshot?.kind === "text" && diff.kind === "ready" && !diff.value.binary ? document.draft : null
   const live = useLiveStructure(client, { path, from, target: "working" }, diff.kind === "ready" ? diff.value : null, draft)
-  const edited = document !== null && dirty(document)
+  const edited = document !== null && (dirty(document) || document.saving)
   useEffect(() => { if (edited) keep(id) }, [edited, id, keep])
   const save = () => { keep(id); void workbench.save(path) }
+  const edit = draft !== null && live.structure ? {
+    next: draft, structure: live.structure, save, onChange: (text: string) => workbench.update(path, current => ({ ...current, draft: text })),
+  } : undefined
+  const shownDiff = diff.kind !== "ready" || diff.value.binary ? null : edit ?? (diff.value.structure && { structure: diff.value.structure, next: diff.value.new })
+  const hunks = useHunkActions({
+    client, path, from, target: staged ? "staged" : "working", shown: staged || target === "working" ? shownDiff : null, edited,
+    refresh: async () => {
+      setActed(count => count + 1)
+      await Promise.all([workbench.settle(new Set([path])), document && workbench.read(path)])
+    },
+    report: setError, confirm: setDialog,
+  })
   const stage = async () => {
     setBusy(true)
     setError(null)
@@ -85,8 +101,7 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
     {atRevision && diff.kind === "ready"
       ? diff.value.binary ? <p className="wb-empty">Binary file. A text view is not available.</p>
         : <Suspense fallback={<p className="wb-empty">Loading file…</p>}><CodeEditor path={path} value={diff.value.new} line={1} reveal={0} /></Suspense>
-      : <DiffBody path={path} diff={diff} split={!smallScreen && split} edit={draft !== null && live.structure ? {
-        next: draft, structure: live.structure, save, onChange: text => workbench.update(path, current => ({ ...current, draft: text })),
-      } : undefined} />}
+      : <DiffBody path={path} diff={diff} split={!smallScreen && split} edit={edit} actions={hunks} />}
+    {dialog && <WorkbenchDialog action={dialog} close={() => setDialog(null)} />}
   </>
 }

@@ -21,6 +21,11 @@ const SHALLOW_DEPTH = "2"
 const SHALLOW_NOTICE = "History is shallow: older commits were not cloned"
 const EDGE_COMMIT = "Add b"
 const NOT_CLONED = "(not in this shallow clone)"
+const HUNKS_FILE = "hunks.ts"
+const HUNKS_COMMIT = "Add hunks"
+const HUNK_LINES = Array.from({ length: 20 }, (_, index) => `export const line${index + 1} = ${index + 1}`)
+const HUNK_EDITS = new Set([1, 17])
+const EDIT_SUFFIX = " + 100"
 const exec = promisify(execFile)
 
 async function fixture(name: string) {
@@ -195,6 +200,57 @@ test("commit, amend, undo and stash in the sidebar, then browse, search and cher
   await expect.poll(() => git("status", "--porcelain"), { timeout: GIT_TIMEOUT }).toBe(`R  a.ts -> ${RENAMED}`)
   await renamed(staged).click()
   await expect(page.getByTestId("diff-tab").filter({ hasText: `a.ts → ${RENAMED}` })).toHaveAttribute("aria-selected", "true")
+  expect(errors).toEqual([])
+})
+
+test("staging one hunk of two leaves the file both staged and changed, and reverting the other offers Undo", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const { runtime, root, git } = await fixture(`scm-hunks-${info.project.name}`)
+  const text = (lines: string[]) => `${lines.join("\n")}\n`
+  const edited = text(HUNK_LINES.map((line, index) => HUNK_EDITS.has(index) ? `${line}${EDIT_SUFFIX}` : line))
+  await writeFile(join(root, HUNKS_FILE), text(HUNK_LINES))
+  await git("add", HUNKS_FILE)
+  await git("commit", "-q", "-m", HUNKS_COMMIT)
+  await writeFile(join(root, HUNKS_FILE), edited)
+  const errors: string[] = []
+  page.on("pageerror", error => errors.push(error.message))
+  const session = await signIn(page, runtime, root)
+  await page.goto(`${session}?panel=changes`)
+
+  const changes = page.getByRole("region", { name: "Changes", exact: true })
+  const staged = page.getByRole("region", { name: "Staged Changes", exact: true })
+  const row = (group: typeof changes) => group.getByRole("button", { name: `Git status M ${HUNKS_FILE}`, exact: true })
+  await row(changes).click()
+  const diffTab = page.getByTestId("diff-tab").filter({ hasText: HUNKS_FILE })
+  await expect(diffTab).toHaveAttribute("aria-selected", "true")
+  await page.getByRole("button", { name: "Open file", exact: true }).filter({ visible: true }).click()
+  await expect(page.getByRole("textbox", { name: `Editor for ${HUNKS_FILE}`, exact: true })).toContainText(EDIT_SUFFIX)
+  const showChanges = async () => { if (info.project.name === "phone") await page.getByRole("navigation", { name: "Workspace", exact: true }).getByRole("button", { name: "Changes", exact: true }).click() }
+  await showChanges()
+  await row(changes).click()
+  await expect(diffTab).toHaveAttribute("aria-selected", "true")
+  const diff = page.getByRole("region", { name: `Diff for ${HUNKS_FILE}`, exact: true }).filter({ visible: true })
+  const button = (name: string) => diff.getByRole("button", { name, exact: true })
+  const after = diff.getByRole("textbox", { name: `After ${HUNKS_FILE}`, exact: true })
+  await expect(after).toHaveAttribute("contenteditable", "true")
+  await expect(button("Stage hunk")).toHaveCount(2)
+  await button("Stage hunk").first().click()
+  await expect.poll(() => git("status", "--porcelain"), { timeout: GIT_TIMEOUT }).toBe(`MM ${HUNKS_FILE}`)
+  await showChanges()
+  await expect(row(staged)).toBeVisible()
+  await expect(row(changes)).toBeVisible()
+  expect(await git("diff", "--cached", "--unified=0")).toContain(`+export const line2 = 2${EDIT_SUFFIX}`)
+  await row(changes).click()
+
+  await expect(button("Revert hunk")).toHaveCount(1)
+  await button("Revert hunk").click()
+  await expect.poll(() => git("status", "--porcelain"), { timeout: GIT_TIMEOUT }).toBe(`M  ${HUNKS_FILE}`)
+  await expect(button("Revert hunk")).toHaveCount(0)
+  expect(await readFile(join(root, HUNKS_FILE), "utf8")).not.toContain(`line18 = 18${EDIT_SUFFIX}`)
+  await expect(after).toHaveText(`${HUNK_LINES.length} unchanged lines`)
+  await page.locator("[data-sonner-toast]").filter({ hasText: `Reverted a hunk of ${HUNKS_FILE}` }).getByRole("button", { name: "Undo", exact: true }).click()
+  await expect.poll(() => readFile(join(root, HUNKS_FILE), "utf8"), { timeout: GIT_TIMEOUT }).toBe(edited)
+  await expect(button("Revert hunk")).toHaveCount(1)
   expect(errors).toEqual([])
 })
 

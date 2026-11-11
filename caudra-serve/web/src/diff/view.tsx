@@ -11,7 +11,9 @@ import { getNonce } from "get-nonce"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 import { language } from "@/workbench/language"
+import type { HunkAction } from "@/workbench/schema"
 import { oldNumbers, paintSide, paintUnified, painted, type Handlers } from "./editor"
+import { HUNK_KEYS, hunkAt } from "./hunk"
 import { diffModel, engineNote, fallbackStructure, lineCount, splitLayout, unifiedLayout, type DiffStructure, type HunkRef, type MoveLink } from "./model"
 import "./diff.css"
 
@@ -21,6 +23,7 @@ const LINE_BREAK = /\r?\n/
 const NO_FOLDS: ReadonlySet<string> = new Set()
 const syntaxSlot = new Compartment()
 const highlightSlot = new Compartment()
+const hunkKeySlot = new Compartment()
 
 export type DiffViewProps = {
   path: string
@@ -41,6 +44,8 @@ export type DiffViewProps = {
   save?: () => void
   /** Controls drawn in each hunk's header, on the new side. */
   hunkActions?: (hunk: HunkRef) => ReactNode
+  /** Runs a hunk action on the hunk at the cursor, from its key in `HUNK_KEYS`. */
+  onHunkKey?: (action: HunkAction, hunk: HunkRef) => void
 }
 
 const darkClass = () => document.documentElement.classList.contains("dark")
@@ -95,6 +100,7 @@ export default function DiffView(props: DiffViewProps) {
   const mode = props.split && !narrow ? "split" : "unified"
   const editable = onChange !== undefined
   const actions = hunkActions !== undefined
+  const hunkKeys = props.onHunkKey !== undefined
   const structure = useMemo(() => props.structure ?? fallbackStructure(old, latest.current.next), [props.structure, old, props.structure ? null : next])
   const model = useMemo(() => diffModel(structure, { old: lineCount(old), new: lineCount(latest.current.next) }), [structure, old])
   const [expanded, setExpanded] = useState(NO_FOLDS)
@@ -122,7 +128,13 @@ export default function DiffView(props: DiffViewProps) {
     setChange(index)
     reveal({ side: "new", line: changes[index].new })
   }
-  const handlers = useRef<Handlers & { go: typeof go }>(null!)
+  const hunkKey = (action: HunkAction, view: EditorView) => {
+    const side = view === views.current.old ? "old" : "new"
+    const hunk = hunkAt(shown.current.model.hunks, side, view.state.doc.lineAt(view.state.selection.main.head).number)
+    if (hunk) latest.current.onHunkKey?.(action, hunk)
+    return true
+  }
+  const handlers = useRef<Handlers & { go: typeof go; hunkKey: typeof hunkKey }>(null!)
   handlers.current ??= {
     expand: key => setExpanded(current => new Set(current).add(key)),
     reveal: target => reveal(target),
@@ -134,6 +146,7 @@ export default function DiffView(props: DiffViewProps) {
       return next
     }),
     go: step => go(step),
+    hunkKey: (action, view) => hunkKey(action, view),
   }
 
   useEffect(() => {
@@ -150,6 +163,7 @@ export default function DiffView(props: DiffViewProps) {
         { key: "Alt-F5", run: () => { handlers.current.go(1); return true } },
         { key: "Shift-Alt-F5", run: () => { handlers.current.go(-1); return true } },
       ]),
+      hunkKeySlot.of([]),
     ]
     const created = {
       old: mode === "split" && oldHost.current ? new EditorView({ parent: oldHost.current, state: EditorState.create({
@@ -179,6 +193,11 @@ export default function DiffView(props: DiffViewProps) {
       syntaxSlot.reconfigure(support ?? []), highlightSlot.reconfigure(syntaxHighlighting(highlighter)),
     ] })
   }, [support, highlighter, path, mode, editable])
+
+  useEffect(() => {
+    const keys = hunkKeys ? keymap.of(Object.entries(HUNK_KEYS).map(([action, key]) => ({ key, run: (view: EditorView) => handlers.current.hunkKey(action as HunkAction, view) }))) : []
+    for (const view of [views.current.old, views.current.new]) view?.dispatch({ effects: hunkKeySlot.reconfigure(keys) })
+  }, [hunkKeys, path, mode, editable])
 
   useEffect(() => {
     const view = views.current.old

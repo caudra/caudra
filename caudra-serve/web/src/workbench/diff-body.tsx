@@ -33,12 +33,14 @@ export function useFileDiff(client: ReturnType<typeof workbenchClient>, query: D
 /** The new side as an editor holds it, which the view edits in place. */
 export type DiffEdit = Required<Pick<DiffViewProps, "next" | "structure" | "onChange" | "save">>
 
+type DiffBodyProps = { path: string; diff: DiffState; split?: boolean; fit?: boolean; edit?: DiffEdit; actions?: Pick<DiffViewProps, "hunkActions" | "onHunkKey"> }
+
 /** A file's change as its diff shows it. With `fit`, it is as tall as its
  * lines rather than scrolling on its own. With `edit`, its new side is a draft. */
-export function DiffBody({ path, diff, split = false, fit = false, edit }: { path: string; diff: DiffState; split?: boolean; fit?: boolean; edit?: DiffEdit }) {
+export function DiffBody({ path, diff, split = false, fit = false, edit, actions }: DiffBodyProps) {
   return diff.kind === "loading" ? <p className="wb-empty">Loading diff…</p>
     : diff.kind === "error" ? <p role="alert" className="wb-error">{diff.error}</p>
     : diff.value.binary ? <p className="wb-empty">Binary file changed. A text diff is not available.</p>
     : !edit && diff.value.old === diff.value.new ? <p className="wb-empty">No changes in this file.</p>
-    : <Suspense fallback={<p className="wb-empty">Loading diff…</p>}><DiffView path={path} old={diff.value.old} next={diff.value.new} structure={diff.value.structure} split={split} fit={fit} {...edit} /></Suspense>
+    : <Suspense fallback={<p className="wb-empty">Loading diff…</p>}><DiffView path={path} old={diff.value.old} next={diff.value.new} structure={diff.value.structure} split={split} fit={fit} {...edit} {...actions} /></Suspense>
 }

@@ -166,6 +166,19 @@ export type ResolveRequest = {
   expected: { stage_ids: FileConflict["stage_ids"]; result_hash: string | null }
   stage: boolean
 } & ({ contents: string } | { choice: "current" | "incoming" | "delete" })
+export type HunkAction = "stage" | "unstage" | "revert"
+/** One hunk of the `working` or `staged` diff to move: `[start, count]` of its lines on each side,
+ * and the hashes of the sides that diff was read from. */
+export type HunkRequest = {
+  path: string
+  from: string | null
+  target: "working" | "staged"
+  action: HunkAction
+  before: [number, number]
+  after: [number, number]
+  old_hash: string
+  new_hash: string
+}
 export type DiffQuery = {
   path: string
   /** Where a rename moved the file from, which is where its old side is read. */

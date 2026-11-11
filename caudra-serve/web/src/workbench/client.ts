@@ -4,7 +4,7 @@ import {
   quickOpenSchema, rangeSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, ticketSchema,
   treeSchema, undoCommitSchema,
   type CommitRequest, type DiffQuery, type FetchRequest, type GraphQuery, type PullRequest, type PushRequest, type ReplaceApplyRequest, type ReplaceRequest, type ResolveRequest,
-  type FileDiff, type SearchInput, type StashEntry, type StashRequest, type TagRequest, type WorkbenchEvent,
+  type FileDiff, type HunkRequest, type SearchInput, type StashEntry, type StashRequest, type TagRequest, type WorkbenchEvent,
 } from "./schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
 import { instancePath } from "@/nodes/routing"
@@ -116,6 +116,7 @@ export function workbenchClient(id: string, options: Options) {
     async stage(paths: string[]) { await post("git/stage", { paths }) },
     async unstage(paths: string[]) { await post("git/unstage", { paths }) },
     async discard(paths: string[]) { await post("git/discard", { paths }) },
+    async hunk(request: HunkRequest) { await post("git/hunk", request) },
     commit: (request: CommitRequest) => command("commit", request),
     async undoCommit() { return undoCommitSchema.parse(await (await post("git/undo-commit")).json()) },
     fetchRemote: (request: FetchRequest = {}) => command("fetch", request),
