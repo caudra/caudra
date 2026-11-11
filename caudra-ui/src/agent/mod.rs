@@ -52,7 +52,7 @@ use futures_lite::future;
 use tracing::{info, warn};
 
 use crate::TabOpener;
-use crate::app::automation::AutomationLink;
+use crate::app::automation::{AutomationLink, RemoteAutomations};
 use crate::app::session_tasks::TaskRuntime;
 use crate::app::{App, ClientStateSink, ImplementHandoff};
 
@@ -92,6 +92,7 @@ struct HostHolds {
     automatic_runs: Option<(bool, Option<u64>)>,
     peer: Option<(bool, bool)>,
     submissions: Option<(Option<&'static str>, Option<&'static str>)>,
+    automation_delivery: Option<bool>,
 }
 
 /// The session's tasks as a tab reads them: its runtime in process, or a copy's of its host's.
@@ -411,7 +412,9 @@ impl Attaching {
             autopilot,
             submission_refusal,
             subagent_cancels,
-            automation_events: automation_events.take(),
+            automation_events: automation_events
+                .take()
+                .or_else(|| Some(copied.as_ref()?.automations.events.clone())),
             restored,
             task_host: shares.task_host.clone(),
             shares,
@@ -456,7 +459,7 @@ impl AgentHandles {
         self.runtimes.workflow()
     }
 
-    fn automations(&self) -> Option<Arc<SessionAutomations>> {
+    pub(crate) fn automations(&self) -> Option<Arc<SessionAutomations>> {
         self.runtimes.automations()
     }
 
@@ -570,7 +573,14 @@ impl AgentHandles {
     /// Lets the session start the turn its next `next` delivery asks for once `ready`, or holds
     /// it.
     pub(crate) fn allow_automation_delivery(&self, ready: bool) {
-        self.client_automations.set_ready(ready);
+        match self.copied {
+            Some(_) => self.tell_host(
+                |holds| &mut holds.automation_delivery,
+                ready,
+                ControllerHold::AutomationDelivery,
+            ),
+            None => self.client_automations.set_ready(ready),
+        }
     }
 
     #[cfg(test)]
@@ -848,9 +858,24 @@ impl AgentHandles {
             .submission_refusal
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(app.submission_refusal());
-        let current = self.automations();
-        if !app.automation.serves(current.as_ref()) {
-            app.automation = current.map_or_else(AutomationLink::default, AutomationLink::new);
+        match &self.copied {
+            Some(copied) => {
+                let remote = RemoteAutomations {
+                    session_id: self.session_id,
+                    state: Arc::clone(&copied.automations.state),
+                    control: Arc::clone(&self.control) as Arc<dyn AutomationControl>,
+                };
+                if !app.automation.serves_remote(&remote) {
+                    app.automation = AutomationLink::remote(remote);
+                }
+            }
+            None => {
+                let current = self.automations();
+                if !app.automation.serves(current.as_ref()) {
+                    app.automation =
+                        current.map_or_else(AutomationLink::default, AutomationLink::new);
+                }
+            }
         }
         let restore_tx = EventSender::new(self.restore_lane.0.clone(), crate::app::RESTORE_RUN_ID);
         app.restore_event_tx = Some(restore_tx.clone());

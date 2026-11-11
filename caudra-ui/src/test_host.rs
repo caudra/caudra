@@ -8,6 +8,8 @@ use std::time::Instant;
 
 use arc_swap::ArcSwap;
 #[cfg(unix)]
+use caudra_acp::PolicySource;
+#[cfg(unix)]
 use caudra_acp::native::{LinkControllers, NativeLink, OperationIds, attach};
 use caudra_acp::{
     AcpAccounts, AcpHost, AcpParams, AcpRuntime, AcpRuntimeGuard, Open, SharedMcp, TabAutomations,
@@ -122,13 +124,20 @@ pub(crate) fn serving_host(storage: StateDir, model: Model) -> Arc<AcpHost> {
 /// native channel, and kept as a copy on the tab's end, with no handle shared between the two.
 #[cfg(unix)]
 pub(crate) fn remote_opener(host: &Arc<AcpHost>) -> TabOpener {
+    remote_opener_under(host, None)
+}
+
+/// [`remote_opener`], over links held to `policy`.
+#[cfg(unix)]
+pub(crate) fn remote_opener_under(host: &Arc<AcpHost>, policy: Option<PolicySource>) -> TabOpener {
     let host = Arc::clone(host);
     let ids = Arc::new(OperationIds::default());
     Arc::new(move |open, tab| {
         let joining = host.open_native(open, TabParams::default());
-        let ids = Arc::clone(&ids);
+        let (ids, policy) = (Arc::clone(&ids), policy.clone());
         Box::pin(async move {
-            let link = NativeLink::admit(joining.await.map_err(|error| error.to_string())?, None)?;
+            let joined = joining.await.map_err(|error| error.to_string())?;
+            let link = NativeLink::admit(joined, policy)?;
             let (tab_end, host_end) = UnixStream::pair().map_err(|error| error.to_string())?;
             smol::spawn(async move {
                 link.serve(

@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use caudra_acp::Open;
+use caudra_acp::{Open, PolicySource};
 use caudra_agent::autopilot::{ActionName, AutopilotDecision, AutopilotHandle, DecisionKind};
 use caudra_agent::context::ContextKey;
 use caudra_agent::permissions::PERMISSION_NOT_SAVED;
@@ -22,7 +22,7 @@ use super::*;
 use crate::agent::AgentHandles;
 use crate::components::audit_log::PanelTab;
 use crate::components::status_bar::AutopilotChip;
-use crate::test_host::{Tab, opener_on, remote_opener, serving_host};
+use crate::test_host::{Tab, opener_on, remote_opener, remote_opener_under, serving_host};
 
 const COUNTED_WITHIN: Duration = Duration::from_secs(60);
 
@@ -145,6 +145,17 @@ impl Linked {
         prepare: impl FnOnce(&mut Tab),
         before_join: impl FnOnce(&App),
     ) -> Self {
+        Self::open_under(app, config, prepare, before_join, None)
+    }
+
+    /// As [`Self::open_with`], over a link held to `policy`.
+    pub(super) fn open_under(
+        app: &mut App,
+        config: &AgentConfig,
+        prepare: impl FnOnce(&mut Tab),
+        before_join: impl FnOnce(&App),
+        policy: Option<PolicySource>,
+    ) -> Self {
         let mut tab = Tab::new(&app.storage, app, Arc::new(PendingProvider));
         let host = serving_host(app.storage.clone(), test_model());
         tab.opener = opener_on(&host);
@@ -156,10 +167,11 @@ impl Linked {
         let publication =
             smol::block_on(host.publisher().publish(session, AgentMode::Build)).unwrap();
         let mut remote_app = test_app();
+        Arc::make_mut(&mut remote_app.state.session).id = session;
         remote_app.features = config.features;
         remote_app.restore_autopilot(client_limits());
         let remote = AgentHandles::attach(
-            &remote_opener(&host),
+            &remote_opener_under(&host, policy),
             Open::Running { session },
             tab.params(&remote_app, config.clone(), Arc::default()),
             McpConfigErrors::new(PathBuf::new()),
@@ -679,6 +691,7 @@ enum Hold {
     AutomaticRuns,
     Peer,
     Submissions,
+    AutomationDelivery,
 }
 
 impl Hold {
@@ -695,6 +708,7 @@ impl Hold {
                 app.plan_choice_pending.store(held, Ordering::Relaxed);
                 handles.refuse_submissions(app);
             }
+            Self::AutomationDelivery => handles.allow_automation_delivery(!held),
         }
     }
 
@@ -720,6 +734,7 @@ impl Hold {
                         crate::app::queue::MODE_DECISION_PENDING.into(),
                     ))
             }
+            Self::AutomationDelivery => !host.automation_delivery_allowed(),
         }
     }
 }
@@ -736,6 +751,7 @@ fn holding(kind: Hold, app: &mut App, handles: &AgentHandles, host: &AgentHandle
 #[test_case(Hold::AutomaticRuns ; "automatic_runs")]
 #[test_case(Hold::Peer ; "peer")]
 #[test_case(Hold::Submissions ; "submissions")]
+#[test_case(Hold::AutomationDelivery ; "automation_delivery")]
 fn a_remote_tab_holds_its_hosts_session_as_its_tab_does(kind: Hold) {
     let mut app = test_app();
     let config = AgentConfig {
@@ -845,7 +861,7 @@ fn pursue_goal(host: &App) {
 
 /// `text` with its digits masked: a remote tab's clocks run on from what its host last sent,
 /// so they trail the host's own by the time the link took.
-fn unclocked(text: &str) -> String {
+pub(super) fn unclocked(text: &str) -> String {
     text.chars()
         .map(|char| if char.is_ascii_digit() { '#' } else { char })
         .collect()
