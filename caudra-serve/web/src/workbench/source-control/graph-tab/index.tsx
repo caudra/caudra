@@ -22,20 +22,18 @@ import { worktreeRefOf } from "../../use-worktree"
 import { useCommitDetail } from "../commit-detail"
 import { syncState } from "../model"
 import { Action, GitOutputPanel } from "../parts"
-import { gitMoved, remoteActions, useGitRunner, useRefs } from "../use-git"
+import { remoteActions, useGitMoved, useGitRunner, useRefs } from "../use-git"
 import { useInWorktree } from "../working-tree"
 import { changesetOf, commitActions, fileCommands } from "../graph/actions"
 import { ROW_HEIGHT } from "../graph/lanes"
 import { ShallowNotice } from "../graph/row"
 import { AUTO_SOURCE, SourceMenu, sourceLabel } from "../graph/source-menu"
-import { itemGraph, OVERSCAN, useGraph, type GraphItem } from "../graph/use-graph"
+import { itemGraph, MAX_SEEK_PAGES, OVERSCAN, useGraph, type GraphItem } from "../graph/use-graph"
 import { readColumns, writeColumns, type ColumnSettings } from "./columns"
 import { DetailPane, useChangesetFiles } from "./detail"
 import { matchPosition, searchMatches, stepMatch, type Search } from "./search"
 import { CommitTable } from "./table"
 
-/** How many pages a search or a jump to a commit reads looking for it before it gives up. */
-const MAX_SEEK_PAGES = 20
 const ALL_SOURCE: GraphQuery = { source: "all" }
 /** The storage id of the split between the commits and the details, which every graph tab shares. */
 export const GRAPH_SPLIT = "caudra-graph-tab-split"
@@ -71,8 +69,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const git = useGitRunner(hosted)
   const refs = useRefs(client, workbench.batch, git.generation)
   const [query, setQuery] = useState<GraphQuery>(AUTO_SOURCE)
-  const [moved, setMoved] = useState(workbench.batch.sequence)
-  if (moved !== workbench.batch.sequence && gitMoved(workbench.batch)) setMoved(workbench.batch.sequence)
+  const moved = useGitMoved(workbench.batch)
   const graph = useGraph(client, query, `${moved}:${git.generation}`)
   const graphs = useMemo(() => graph.items.map(itemGraph), [graph.items])
   const graphWidth = useMemo(() => graphs.reduce((widest, row) => Math.max(widest, row.width), 0), [graphs])

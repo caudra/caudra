@@ -15,6 +15,8 @@ const TRACKED = "Edit the readme"
 const RELEASE = "v1.0"
 const PATCH = "v1.0.1"
 const TWO_FILES = "Add x and y"
+const OLDER = "Older Commit (→)"
+const NEWER = "Newer Commit (←)"
 const HOSTED_REMOTE = "https://github.com/example/demo.git"
 const OPEN_ON_HOST = "Open on github.com"
 const SHALLOW_DEPTH = "2"
@@ -294,6 +296,27 @@ test("a commit opens in a tab of its own, with every file's diff, its parents an
   await expect(commitTab).toContainText(head.slice(0, 7))
   const header = page.locator('header[aria-label="Commit"]').filter({ visible: true })
   await expect(header).toContainText(head)
+  const mergeTab = page.getByTestId("commit-tab").filter({ hasText: MERGE })
+  const stepsTo = async (button: string, step: () => Promise<void>, shown: typeof commitTab, gone: typeof commitTab) => {
+    await expect(header.getByRole("button", { name: button, exact: true })).toBeEnabled()
+    await step()
+    await expect(shown).toHaveAttribute("aria-selected", "true")
+    await expect(gone).toHaveCount(0)
+  }
+  await stepsTo(OLDER, () => page.keyboard.press("ArrowRight"), mergeTab, commitTab)
+  await expect(header).toContainText(MERGE)
+  await stepsTo(NEWER, () => page.keyboard.press("ArrowLeft"), commitTab, mergeTab)
+  if (info.project.use.hasTouch) {
+    const swipe = async (from: number, to: number) => {
+      const box = (await header.boundingBox())!
+      const cdp = await page.context().newCDPSession(page)
+      for (const [type, x] of [["touchStart", from], ["touchMove", (from + to) / 2], ["touchMove", to], ["touchEnd", to]] as const)
+        await cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x: box.x + box.width * x, y: box.y + box.height / 2, id: 1 }] })
+      await cdp.detach()
+    }
+    await stepsTo(OLDER, () => swipe(0.8, 0.2), mergeTab, commitTab)
+    await stepsTo(NEWER, () => swipe(0.2, 0.8), commitTab, mergeTab)
+  }
   const file = (path: string) => page.getByRole("region", { name: path, exact: true }).filter({ visible: true })
   await expect(file("x.ts").getByLabel("Diff for x.ts")).toBeVisible()
   await expect(file("y.ts").getByLabel("Diff for y.ts")).toBeVisible()
