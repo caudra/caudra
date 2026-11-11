@@ -48,7 +48,7 @@ const BEARER_SEPARATOR: char = ' ';
 pub const LOCALHOST: &str = "localhost";
 /// What precedes the login code in the URL a person opens.
 pub const LOGIN_FRAGMENT: &str = "/#code=";
-const LOGIN_CODE_LIFETIME: Duration = Duration::from_secs(5 * 60);
+pub(crate) const LOGIN_CODE_LIFETIME: Duration = Duration::from_secs(5 * 60);
 /// A page asks for a ticket right before it opens its socket.
 pub(crate) const TICKET_LIFETIME: Duration = Duration::from_secs(30);
 /// A terminal's page asks for its ticket once the terminal started.
@@ -240,8 +240,8 @@ struct SignIn {
     signed_out_all: u64,
 }
 
-/// Who sent a request to `/api`. A browser may read, but only the command
-/// line may sign in another browser or stop the server.
+/// Who sent a request to `/api`. A browser may read and sign in another
+/// browser, but only the command line may stop the server.
 #[derive(Clone, PartialEq, Debug)]
 pub(crate) enum Principal {
     Cli,

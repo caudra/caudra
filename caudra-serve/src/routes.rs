@@ -34,6 +34,7 @@ use crate::events::{self, EVENTS_PATH, EventHub};
 use crate::lifetime::Lifetime;
 use crate::link::{self, HUB_HEADER_PREFIX, Selection};
 use crate::node::{Caller, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE};
+use crate::pairing::{self, DEVICE_INVITATIONS_PATH};
 #[cfg(not(feature = "web-ui"))]
 use crate::placeholder::pages;
 use crate::{Peer, SIGNED_IN_LINE, print_line};
@@ -125,6 +126,7 @@ pub(crate) fn router(state: AppState) -> Router {
             get(devices::list).delete(devices::sign_out_all),
         )
         .route(DEVICE_PATH, delete(devices::sign_out))
+        .route(DEVICE_INVITATIONS_PATH, post(pairing::invite))
         .merge(docs::routes())
         .merge(link::routes())
         .merge(command_line)

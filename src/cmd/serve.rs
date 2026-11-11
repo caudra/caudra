@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::io::{self, IsTerminal};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::process::ExitCode;
@@ -404,7 +405,7 @@ pub fn run(
     if !bind.is_loopback() {
         eprintln!("{PLAIN_HTTP}");
     }
-    let ready = server.ready_lines();
+    let ready = server.ready_lines(io::stdout().is_terminal());
     served(server, ready, ephemeral_root, (logging, hold), held)?;
     print_line(STOPPED_LINE);
     Ok(ExitCode::SUCCESS)
@@ -468,7 +469,10 @@ pub fn pair() -> Result<ExitCode> {
         eprintln!("{}", pid_line(running.record.pid));
         return Ok(ExitCode::FAILURE);
     }
-    println!("{}", pair_lines(&running.pair_urls));
+    println!(
+        "{}",
+        pair_lines(&running.pair_urls, io::stdout().is_terminal())
+    );
     Ok(ExitCode::SUCCESS)
 }
 

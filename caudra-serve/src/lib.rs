@@ -17,10 +17,12 @@ mod lifetime;
 mod link;
 mod media;
 mod node;
+mod pairing;
 #[cfg(not(feature = "web-ui"))]
 mod placeholder;
 mod plain_text;
 mod projects;
+mod qr;
 mod removals;
 mod roots;
 mod routes;
@@ -351,12 +353,17 @@ pub fn print_line(line: impl Display) {
 }
 
 /// What `caudra serve pair` prints, and a started server after its own link:
-/// [`PAIR_LINE`], then each of `urls`, a line each.
-pub fn pair_lines(urls: &[String]) -> String {
+/// [`PAIR_LINE`], then each of `urls`, a line each, with its QR code under it
+/// when `qr_codes` is set.
+pub fn pair_lines(urls: &[String], qr_codes: bool) -> String {
     let mut lines = PAIR_LINE.to_owned();
     for url in urls {
         lines.push('\n');
         lines.push_str(url);
+        if qr_codes && let Some(code) = qr::terminal(url) {
+            lines.push('\n');
+            lines.push_str(&code);
+        }
     }
     lines
 }
@@ -605,8 +612,8 @@ impl Server {
     /// What a started server prints: [`READY_LINE`], a link for a browser on
     /// this machine, and on an address beyond loopback, the links `caudra
     /// serve pair` would print, with a code of their own, so signing in here
-    /// spends none of them.
-    pub fn ready_lines(&self) -> Result<String, ServeError> {
+    /// spends none of them, and with their QR codes when `qr_codes` is set.
+    pub fn ready_lines(&self, qr_codes: bool) -> Result<String, ServeError> {
         let ready = format!("{READY_LINE}\n{}", self.login_url()?);
         if self.pair_addresses.is_empty() {
             return Ok(ready);
@@ -614,7 +621,7 @@ impl Server {
         let code = self.auth.mint_login_code(Instant::now())?;
         Ok(format!(
             "{ready}\n{}",
-            pair_lines(&code.pair_urls(&self.pair_addresses))
+            pair_lines(&code.pair_urls(&self.pair_addresses), qr_codes)
         ))
     }
 
@@ -1128,6 +1135,8 @@ mod tests {
     use crate::test_server::{TestServer, UNFINISHED_BODY};
 
     const HELD_CONNECTIONS: u32 = 2;
+    const PAIR_URL: &str = "http://192.168.1.20:22837/#code=Vb2";
+    const OTHER_PAIR_URL: &str = "http://100.64.0.2:22837/#code=Vb2";
     const SHORT_LIFETIME: Duration = Duration::from_millis(500);
     const HELD_FOR: Duration = Duration::from_secs(3600);
     const ONE_SLOT: u32 = 1;
@@ -1405,7 +1414,7 @@ mod tests {
         let server = TestServer::start_bound(ip);
         let url = server.server.url();
 
-        let ready = server.server.ready_lines().unwrap();
+        let ready = server.server.ready_lines(false).unwrap();
 
         let mut lines = ready.lines();
         assert_eq!(lines.next(), Some(READY_LINE));
@@ -1431,9 +1440,25 @@ mod tests {
                     format!("{url}{LOGIN_FRAGMENT}{pair_code}")
                 })
                 .collect();
-            pair_lines(&links)
+            pair_lines(&links, false)
         };
         assert_eq!(pair.join("\n"), expected);
         assert_eq!(server.redeem(own_code).status, StatusCode::OK);
+    }
+
+    #[test]
+    fn pair_lines_put_each_links_qr_code_under_it() {
+        let links = [PAIR_URL.to_owned(), OTHER_PAIR_URL.to_owned()];
+
+        let printed = pair_lines(&links, true);
+
+        let expected = [
+            PAIR_LINE.to_owned(),
+            PAIR_URL.to_owned(),
+            qr::terminal(PAIR_URL).unwrap(),
+            OTHER_PAIR_URL.to_owned(),
+            qr::terminal(OTHER_PAIR_URL).unwrap(),
+        ];
+        assert_eq!(printed, expected.join("\n"));
     }
 }
