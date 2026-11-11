@@ -386,6 +386,8 @@ Some pickers add extra bindings on top of the defaults:
 | Workbench Editor | `C` / `I` / `B` | Accept current / incoming / both in a conflict, or press again to undo |
 | Workbench Editor | `N` / `Shift+N` | Next / previous conflict |
 | Workbench Editor | `M` | Write a conflict's result and stage it |
+| Workbench Editor | `S` / `U` | Stage / unstage the hunk under the caret in a change's diff |
+| Workbench Editor | `X` | Discard the hunk under the caret from the working tree (asks first) |
 | Workbench Source Control | `Space` | Stage or unstage the file, folder, or whole section |
 | Workbench Source Control | `D` | Open the diff, or the commit under the cursor |
 | Workbench Source Control | `O` | Open the file and reveal it in the explorer |

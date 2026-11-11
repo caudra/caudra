@@ -15,6 +15,7 @@ pub mod commit;
 pub mod conflict;
 pub mod diff;
 pub mod graph;
+pub mod hunk;
 pub(crate) mod remote;
 pub(crate) mod syntax_diffs;
 pub mod tree;
@@ -34,9 +35,10 @@ use crate::fs::tree::GitMark;
 use conflict::Resolver;
 use diff::DiffSides;
 use graph::{History, Range};
+use hunk::ChangeDiff;
 use repo::{
-    Change, Commit, CommitFiles, CommitPath, Expected, HistoryCommit, HistorySource, Ref, RefKind,
-    Repo, Resolution, ResolveError, ScmError, Upstream,
+    Change, Commit, CommitFiles, CommitPath, Expected, HistoryCommit, HistorySource, HunkEdit,
+    HunkError, Ref, RefKind, Repo, Resolution, ResolveError, ScmError, Upstream,
 };
 use tree::{Dir, Layout, Node, SEPARATOR};
 
@@ -1233,6 +1235,26 @@ impl Scm {
             expected,
             true,
         )?;
+        self.refresh();
+        Ok(())
+    }
+
+    /// The two sides `diff` compares, read again.
+    pub fn change_sides(&self, diff: &ChangeDiff) -> Result<Option<DiffSides>, ScmError> {
+        let Some(repo) = &self.repo else {
+            return Ok(None);
+        };
+        let (old, new) = repo.sides(diff.relative(), diff.from(), diff.staged())?;
+        Ok(Some(DiffSides { old, new }))
+    }
+
+    /// Moves one hunk between `HEAD`, the index and the working tree, unless
+    /// either side changed since the diff it was read from.
+    pub fn apply_hunk(&mut self, edit: &HunkEdit) -> Result<(), HunkError> {
+        let Some(repo) = &self.repo else {
+            return Ok(());
+        };
+        repo.apply_hunk(&Root::new(repo.workdir())?, edit)?;
         self.refresh();
         Ok(())
     }

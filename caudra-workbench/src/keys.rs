@@ -201,6 +201,12 @@ pub const NEXT_CONFLICT: Bind = bind!(KeyCode::Char('n'), NONE, "N");
 pub const PREVIOUS_CONFLICT: Bind = bind!(KeyCode::Char('N'), KeyModifiers::SHIFT, "Shift+N");
 pub const MARK_RESOLVED: Bind = bind!(KeyCode::Char('m'), NONE, "M");
 
+/// A change's diff tab acts on the hunk under the caret. It takes no typing
+/// either, and `X` discards the way it does in the source control pane.
+pub const STAGE_HUNK: Bind = bind!(KeyCode::Char('s'), NONE, "S");
+pub const UNSTAGE_HUNK: Bind = bind!(KeyCode::Char('u'), NONE, "U");
+pub const REVERT_HUNK: Bind = bind!(KeyCode::Char('x'), NONE, "X");
+
 /// Transfer's own keys. The view takes every key while it is up, so these only
 /// have to stay clear of each other and of the leader, not of the other panes.
 pub const SELECT: Bind = bind!(KeyCode::Char(' '), NONE, "Space");
@@ -328,6 +334,11 @@ const MERGE_BINDS: &[Bind] = &[
     MARK_RESOLVED,
 ];
 
+/// Binds that only reach a change's diff tab, checked with the merge set
+/// because both reach the editor.
+#[cfg(test)]
+const HUNK_BINDS: &[Bind] = &[STAGE_HUNK, UNSTAGE_HUNK, REVERT_HUNK];
+
 /// Every key the transfer view answers to, the shared ones it reuses included.
 /// Checked as a set of its own, with the leader in it because the view hands
 /// that one back.
@@ -393,9 +404,9 @@ pub const LEADER_BINDS: &[Bind] = &[
 #[cfg(test)]
 mod tests {
     use super::{
-        Bind, EXPLORER_BINDS, GLOBAL_BINDS, KeyCode, KeyEvent, KeyModifiers, LEADER_BINDS,
-        LEADER_LABEL, LIST_FIRST, LIST_LAST, ListEnd, MERGE_BINDS, NONE, SOURCE_CONTROL_BINDS,
-        STAGE_TOGGLE, TEXT_BINDS, TRANSFER_BINDS, list_end,
+        Bind, EXPLORER_BINDS, GLOBAL_BINDS, HUNK_BINDS, KeyCode, KeyEvent, KeyModifiers,
+        LEADER_BINDS, LEADER_LABEL, LIST_FIRST, LIST_LAST, ListEnd, MERGE_BINDS, NONE,
+        SOURCE_CONTROL_BINDS, STAGE_TOGGLE, TEXT_BINDS, TRANSFER_BINDS, list_end,
     };
     use test_case::test_case;
 
@@ -422,6 +433,7 @@ mod tests {
             .chain(leader_binds())
             .chain(TRANSFER_BINDS.iter().copied())
             .chain(MERGE_BINDS.iter().copied())
+            .chain(HUNK_BINDS.iter().copied())
             .collect()
     }
 
@@ -453,9 +465,10 @@ mod tests {
     }
 
     #[test]
-    fn no_merge_bind_shares_a_chord_with_the_editor() {
+    fn no_diff_tab_bind_shares_a_chord_with_the_editor() {
         let binds: Vec<Bind> = MERGE_BINDS
             .iter()
+            .chain(HUNK_BINDS)
             .chain(GLOBAL_BINDS)
             .chain(TEXT_BINDS)
             .copied()

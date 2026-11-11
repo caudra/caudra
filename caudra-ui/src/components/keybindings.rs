@@ -2266,6 +2266,16 @@ pub const KEYBINDS: &[Keybind] = &[
         context: KeybindContext::WorkbenchEditor,
     },
     Keybind {
+        label: KeyLabel::Alt(wb::STAGE_HUNK.label, wb::UNSTAGE_HUNK.label),
+        description: "Stage / unstage the hunk under the caret in a change's diff",
+        context: KeybindContext::WorkbenchEditor,
+    },
+    Keybind {
+        label: KeyLabel::Single(wb::REVERT_HUNK.label),
+        description: "Discard the hunk under the caret from the working tree (asks first)",
+        context: KeybindContext::WorkbenchEditor,
+    },
+    Keybind {
         label: KeyLabel::Single(wb::STAGE_TOGGLE.label),
         description: "Stage or unstage the file, folder, or whole section",
         context: KeybindContext::WorkbenchSourceControl,

@@ -52,6 +52,17 @@ pub struct DiffRow {
     pub folded: Vec<DiffRow>,
     /// The conflict of a merge tab the row belongs to, by its index.
     pub conflict: Option<usize>,
+    /// The hunk of a change's diff the row belongs to.
+    pub hunk: Option<HunkSpan>,
+}
+
+/// One hunk of a diff: where it falls among the hunks, and the 1-indexed lines
+/// it covers on each side.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HunkSpan {
+    pub index: usize,
+    pub before: Range<usize>,
+    pub after: Range<usize>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -202,8 +213,8 @@ fn rendered(path: &str, old: &str, new: &str, computed: ComputedDiff) -> Diff {
         return diff;
     }
 
-    let (before, after) = touched(&hunks);
-    let (before, after) = (windows(&before), windows(&after));
+    let (touched_before, touched_after) = touched(&hunks);
+    let (before, after) = (windows(&touched_before), windows(&touched_after));
     let affordable = parsed_lines(&before) + parsed_lines(&after) <= MAX_HIGHLIGHT_LINES;
     let colours = affordable.then(|| {
         (
@@ -212,6 +223,12 @@ fn rendered(path: &str, old: &str, new: &str, computed: ComputedDiff) -> Diff {
         )
     });
     for (index, (hunk, runs)) in hunks.iter().zip(&folds).enumerate() {
+        let span = HunkSpan {
+            index,
+            before: touched_before[index].clone(),
+            after: touched_after[index].clone(),
+        };
+        let first = diff.rows.len();
         let heading = match &hunk.scope {
             Some(scope) => Some(scope.as_str()),
             None if index > 0 => Some(GAP),
@@ -224,10 +241,10 @@ fn rendered(path: &str, old: &str, new: &str, computed: ComputedDiff) -> Diff {
             );
         }
         let mut cursor = (hunk.before_start, hunk.after_start);
-        let mut rows = hunk
-            .lines
-            .iter()
-            .map(|line| row(line, &mut cursor, colours.as_ref(), &computed.moves));
+        let mut rows = hunk.lines.iter().map(|line| DiffRow {
+            hunk: Some(span.clone()),
+            ..row(line, &mut cursor, colours.as_ref(), &computed.moves)
+        });
         let mut next = 0;
         for run in runs {
             diff.rows.extend(rows.by_ref().take(run.start - next));
@@ -241,6 +258,9 @@ fn rendered(path: &str, old: &str, new: &str, computed: ComputedDiff) -> Diff {
             next = run.end;
         }
         diff.rows.extend(rows);
+        for row in &mut diff.rows[first..] {
+            row.hunk.get_or_insert_with(|| span.clone());
+        }
     }
     diff
 }
@@ -344,6 +364,7 @@ fn row(
         segments,
         folded: Vec::new(),
         conflict: None,
+        hunk: None,
     }
 }
 

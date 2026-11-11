@@ -26,6 +26,7 @@ use crate::fs::tree::{GitMark, Row as TreeRow};
 use crate::menu::{Item, Menu};
 use crate::scm::diff::DiffRow;
 use crate::scm::graph::{self, History, LANE_WIDTH, Stroke};
+use crate::scm::hunk::ChangeDiff;
 use crate::scm::repo::{Change, CommitPath, Ref, RefKind};
 use crate::scm::tree::{Dir, SEPARATOR};
 use crate::scm::{RENAMED_FROM, Row as ScmRow, Scm, Section, source_label};
@@ -165,6 +166,7 @@ const MENU_PADDING: u16 = 2;
 const MENU_CHROME: u16 = 2;
 const UNSAVED_QUESTION: &str = " has unsaved changes";
 const REVERT_QUESTION: &str = "Discard changes to ";
+const REVERT_HUNK_QUESTION: &str = "Discard this hunk's changes to ";
 const ONE_FILE: &str = " file?";
 const MANY_FILES: &str = " files?";
 const DELETE_QUESTION: &str = "Delete ";
@@ -915,6 +917,15 @@ impl Workbench {
                 };
                 format!("{REVERT_QUESTION}{covered}{noun}")
             }
+            Ask::RevertHunk => {
+                let relative = self
+                    .editor
+                    .active()
+                    .and_then(Tab::change_diff)
+                    .map(ChangeDiff::relative)
+                    .unwrap_or_default();
+                format!("{REVERT_HUNK_QUESTION}{relative}?")
+            }
             Ask::Delete(under) => self.delete_question(under),
         }
     }
@@ -1320,6 +1331,23 @@ impl Workbench {
                 true => MERGE_HINTS.to_vec(),
                 false => CHOOSER_HINTS.to_vec(),
             };
+        }
+        if self.focus == Focus::Editor
+            && let Some(change) = self.editor.active().and_then(Tab::change_diff)
+        {
+            let mut offered = match change.staged() {
+                true => vec![(keys::UNSTAGE_HUNK, "unstage hunk")],
+                false => vec![
+                    (keys::STAGE_HUNK, "stage hunk"),
+                    (keys::REVERT_HUNK, "discard hunk"),
+                ],
+            };
+            offered.extend([
+                (keys::FIND, "find"),
+                (keys::SEND_TO_COMPOSER, "send"),
+                (keys::CLOSE, "back"),
+            ]);
+            return offered;
         }
         if self.focus == Focus::Editor {
             let mut offered = vec![(keys::SAVE, "save"), (keys::FIND, "find")];

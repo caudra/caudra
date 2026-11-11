@@ -203,7 +203,7 @@ impl Workbench {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
     use std::path::Path;
     use std::process::{Command, Output};
@@ -268,7 +268,7 @@ mod tests {
             .expect("git runs")
     }
 
-    fn git(dir: &Path, args: &[&str]) -> String {
+    pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
         let output = run(dir, args);
         assert!(
             output.status.success(),

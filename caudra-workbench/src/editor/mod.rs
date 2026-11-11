@@ -29,7 +29,8 @@ use crate::ImageViewport;
 use crate::fs::backend::{LoadedFile, ResourceEntry, WorkbenchPath};
 use crate::fs::read::{self, LineEnding, LoadError, ReadOnly, SaveError, Source};
 use crate::scm::conflict::Resolver;
-use crate::scm::diff::DiffRow;
+use crate::scm::diff::{DiffRow, HunkSpan};
+use crate::scm::hunk::ChangeDiff;
 
 /// The extensions a tab is read as Markdown by, matched without regard to case.
 const MARKDOWN_EXTENSIONS: [&str; 2] = ["md", "markdown"];
@@ -89,6 +90,9 @@ pub struct Tab {
     awaited_diff: Option<u64>,
     /// Set on a diff tab over a conflict, which its rows are drawn from.
     merge: Option<Resolver>,
+    /// Set on a diff tab over a change in the working tree or the index, whose
+    /// hunks can be moved.
+    change: Option<ChangeDiff>,
     modified: Option<SystemTime>,
     snapshot: Option<String>,
     source: Option<Source>,
@@ -139,6 +143,7 @@ impl Tab {
             diff_rows: None,
             awaited_diff: None,
             merge: None,
+            change: None,
             modified: loaded.modified,
             snapshot: None,
             source: None,
@@ -198,6 +203,7 @@ impl Tab {
             diff_rows: None,
             awaited_diff: None,
             merge: None,
+            change: None,
             modified: None,
             snapshot: None,
             source: None,
@@ -252,6 +258,7 @@ impl Tab {
             diff_rows: Some(rows),
             awaited_diff: None,
             merge: None,
+            change: None,
             modified: None,
             snapshot: None,
             source: None,
@@ -529,6 +536,53 @@ impl Tab {
         self.scroll = scroll.min(self.buffer.line_count().saturating_sub(1));
         self.scroll_row = 0;
         self.refresh_find();
+    }
+
+    pub(crate) fn with_change(mut self, change: Option<ChangeDiff>) -> Self {
+        self.change = change;
+        self
+    }
+
+    pub(crate) fn change_diff(&self) -> Option<&ChangeDiff> {
+        self.change.as_ref()
+    }
+
+    /// The hunk the row at `line` belongs to.
+    pub(crate) fn hunk_at(&self, line: usize) -> Option<&HunkSpan> {
+        self.diff_rows()?.get(line)?.hunk.as_ref()
+    }
+
+    /// Shows the change read again as `rows`, waiting on `token` for its
+    /// syntax diff, with the caret on the hunk at `near`, or on the last one
+    /// when fewer are left.
+    pub(crate) fn reread_change(
+        &mut self,
+        change: ChangeDiff,
+        title: String,
+        rows: Vec<DiffRow>,
+        token: u64,
+        near: usize,
+    ) {
+        self.land_diff(title, rows);
+        self.change = Some(change);
+        self.awaited_diff = Some(token);
+        let hunks = || {
+            self.diff_rows()
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
+                .filter_map(|(line, row)| Some((line, row.hunk.as_ref()?.index)))
+        };
+        let Some(last) = hunks().map(|(_, index)| index).max() else {
+            return;
+        };
+        let target = near.min(last);
+        let line = hunks()
+            .find(|(_, index)| *index == target)
+            .map(|(line, _)| line);
+        if let Some(line) = line {
+            self.buffer.set_cursor(Cursor::new(line, 0), false);
+        }
     }
 
     /// Puts the rows a folded diff row stands for in its place. The caret lands

@@ -11,6 +11,7 @@ mod chrome;
 mod editor;
 mod explorer;
 use caudra_files::fs;
+mod hunk;
 mod image_viewport;
 pub mod keys;
 mod menu;
@@ -70,6 +71,7 @@ use scm::backend::{
 };
 use scm::diff::DiffSides;
 use scm::graph::Range;
+use scm::hunk::ChangeDiff;
 use scm::remote::{RemoteOp, RemoteOps};
 use scm::repo::{Change, Commit};
 use scm::syntax_diffs::SyntaxDiffs;
@@ -306,6 +308,9 @@ enum Ask {
     /// A folder or a whole section was asked to throw its working tree edits
     /// away, which no arming on the row itself is careful enough to cover.
     Revert,
+    /// A diff tab was asked to discard the working tree's hunk under its
+    /// caret, which git keeps no copy of either.
+    RevertHunk,
     /// The explorer was asked to remove a path. Nothing here can put it back,
     /// so the count of what goes with it is part of the question. The count is
     /// taken once, when the question goes up, rather than on every frame that
@@ -321,7 +326,7 @@ impl Ask {
     fn answers(self) -> &'static [Choice] {
         match self {
             Ask::Close => &Self::CLOSE_ANSWERS,
-            Ask::Revert | Ask::Delete(_) => &Self::DISCARD_ANSWERS,
+            Ask::Revert | Ask::RevertHunk | Ask::Delete(_) => &Self::DISCARD_ANSWERS,
         }
     }
 }
@@ -340,7 +345,7 @@ impl Choice {
         match (self, ask) {
             (Choice::Save, _) => SAVE_LABEL,
             (Choice::Discard, Ask::Close) => DISCARD_LABEL,
-            (Choice::Discard, Ask::Revert) => REVERT_LABEL,
+            (Choice::Discard, Ask::Revert | Ask::RevertHunk) => REVERT_LABEL,
             (Choice::Discard, Ask::Delete(_)) => DELETE_LABEL,
             (Choice::Cancel, _) => CANCEL_LABEL,
         }
@@ -4230,7 +4235,8 @@ impl Workbench {
             false => WORKING,
         };
         let title = self.change_title(&change, side);
-        self.push_diff_tab(&change.path, &change.relative, title, sides);
+        let diff = ChangeDiff::new(&change, title.clone(), &sides);
+        self.push_diff_tab(&change.path, &change.relative, title, sides, Some(diff));
         self.focus = Focus::Editor;
         // A diff names a real file, so the explorer has somewhere to go even
         // though the pane it was opened from is the one already in place.
@@ -4338,7 +4344,7 @@ impl Workbench {
             commit.id
         );
         let path = workdir.join(&commit.id).join(&file.relative);
-        self.push_diff_tab(&path, &file.relative, title, DiffSides { old, new });
+        self.push_diff_tab(&path, &file.relative, title, DiffSides { old, new }, None);
         self.focus = Focus::Editor;
     }
 
@@ -4363,19 +4369,30 @@ impl Workbench {
             diff_name(file.relative.clone(), file.from.as_deref()),
         );
         let path = workdir.join(&key).join(&file.relative);
-        self.push_diff_tab(&path, &file.relative, title, DiffSides { old, new });
+        self.push_diff_tab(&path, &file.relative, title, DiffSides { old, new }, None);
         self.focus = Focus::Editor;
     }
 
     /// Opens a change on the line engine's rows, which are ready at once, and
-    /// queues the syntax rows [`Self::land_syntax_diffs`] swaps in.
-    fn push_diff_tab(&mut self, tab: &Path, file: &str, title: String, sides: DiffSides) {
+    /// queues the syntax rows [`Self::land_syntax_diffs`] swaps in. A diff of
+    /// the working tree or the index carries `change`, which its hunk keys
+    /// act through.
+    fn push_diff_tab(
+        &mut self,
+        tab: &Path,
+        file: &str,
+        title: String,
+        sides: DiffSides,
+        change: Option<ChangeDiff>,
+    ) {
         let rendered = sides.line_unified(file);
         let shown = rendered.titled(title.clone());
         let token = self.syntax_diffs.send(file, title, sides);
         self.drag = Drag::None;
         self.editor.push(
-            Tab::synthetic(tab, shown, rendered.rows, self.theme_generation).awaiting_diff(token),
+            Tab::synthetic(tab, shown, rendered.rows, self.theme_generation)
+                .awaiting_diff(token)
+                .with_change(change),
         );
     }
 
@@ -4609,7 +4626,7 @@ impl Workbench {
     }
 
     fn editor_key(&mut self, key: KeyEvent) -> WorkbenchAction {
-        if let Some(action) = self.merge_key(key) {
+        if let Some(action) = self.merge_key(key).or_else(|| self.hunk_key(key)) {
             return action;
         }
         let rows = self.panes.text.height as usize;
@@ -4721,6 +4738,7 @@ impl Workbench {
         match ask {
             Ask::Close => return self.resolve_close(choice),
             Ask::Revert => self.resolve_revert(choice),
+            Ask::RevertHunk => self.resolve_revert_hunk(choice),
             Ask::Delete(_) => self.resolve_delete(choice),
         }
         WorkbenchAction::Consumed
