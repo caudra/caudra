@@ -10,16 +10,19 @@ use arc_swap::ArcSwap;
 use caudra_agent::context::ContextKey;
 use caudra_agent::native::{Project, TRANSCRIPT_CHUNK_ITEMS};
 use caudra_agent::session::control::{
-    AsideRequest, AutopilotRequest, CancelTarget, ControlError, ControlReply, GoalRequest,
-    LiveCommand, QueueRequest, Restored, SessionCommand, SessionControl, SessionModel,
-    SessionRequest, TaskOperation, TaskTarget, Transition, WorkspaceRebindTarget,
+    AsideRequest, AutopilotRequest, CancelTarget, ControlError, ControlReply, Controller,
+    GoalRequest, LiveCommand, QueuePrompt, QueueRequest, Restored, SessionCommand, SessionControl,
+    SessionModel, SessionRequest, TaskOperation, TaskTarget, Transition, WorkspaceRebindTarget,
 };
 use caudra_agent::session::query::{QueryAnswer, Revisioned, SessionQuery, ToolsPreviewSelection};
+use caudra_agent::session::scheduler::DeliveryReport;
 use caudra_agent::session::snapshot::SessionStateChange;
 use caudra_agent::session::{ModelSlot, NativeSubscription, SequencedEnvelope, SessionEvents};
 use caudra_agent::tools::PathLocks;
 use caudra_agent::types::{AgentEvent, Answerer, HOST_EVENT_RUN_ID};
-use caudra_agent::{AgentMode, HistorySnapshot, McpCommand, StoredSession};
+use caudra_agent::{
+    AgentInput, AgentMode, HistorySnapshot, McpCommand, PromptAdmission, StoredSession,
+};
 use caudra_automation::request::{AutomationRequest, SessionSignal};
 use caudra_config::PermissionsConfig;
 use caudra_providers::model::Model;
@@ -33,7 +36,7 @@ use caudra_storage::autopilot::AutopilotStopper;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::SessionLease;
 use caudra_workflow::WorkflowRequest;
-use flume::Sender;
+use flume::{Receiver, Sender};
 use futures::io::AsyncReadExt;
 use serde_json::Value;
 use smol::{Task, Timer, future};
@@ -73,6 +76,8 @@ const NO_RUN: u64 = 999;
 const NOT_A_TASK: &str = "no-such-task";
 /// A directory the sandbox workspace does not resolve.
 const OUTSIDE_THE_SANDBOX: &str = "elsewhere";
+const NOT_QUEUED: &str = "a tab's prompt must be queued";
+const NOT_RECONCILED: &str = "the host's session reconciles its record as it opens";
 const NOT_MOVED: &str = "a move the remote workspace refuses leaves the session where it was";
 
 /// The model a remote tab shows, which never runs: the host runs the session.
@@ -380,6 +385,122 @@ fn a_remote_tab_shows_each_section_the_hosts_tab_shows() {
         let let_go = close_all(host, opener, remote, running, serving);
 
         assert_eq!(shown_remotely, shown_locally, "{SECTION_DIVERGED}");
+        assert!(let_go, "{STILL_SERVING}");
+    });
+}
+
+/// The reconcile a tab holds once its session's runtime reported it.
+fn reconciled(attachment: &NativeAttachment) -> Option<Value> {
+    let (report, _) = attachment.reads.tab_reports.reconcile.follow();
+    report.map(|report| serde_json::to_value(report.project()).unwrap())
+}
+
+#[test]
+fn a_remote_tab_joined_after_a_reconcile_holds_the_one_its_hosts_tab_took_up() {
+    super::isolated(|| {
+        let host = Host::for_tabs_with(None, None, STOP_WITHIN, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (opener, _publication) = host_tab(&host, &cwd);
+        let (remote, running, serving) = remote_tab(&host, &opener);
+
+        let taken_up = reconciled(&opener);
+        let held = reconciled(&remote);
+        let let_go = close_all(host, opener, remote, running, serving);
+
+        assert!(taken_up.is_some(), "{NOT_RECONCILED}");
+        assert_eq!(held, taken_up, "{SECTION_DIVERGED}");
+        assert!(let_go, "{STILL_SERVING}");
+    });
+}
+
+#[test]
+fn a_remote_tab_hears_each_report_its_hosts_runtime_makes_after_it_joined() {
+    super::isolated(|| {
+        let host = Host::for_tabs_with(None, None, STOP_WITHIN, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (opener, _publication) = host_tab(&host, &cwd);
+        let (remote, running, serving) = remote_tab(&host, &opener);
+        let hosts = opener.reads.tab_reports.delivery.subscribe();
+        let remotes = remote.reads.tab_reports.delivery.subscribe();
+
+        opener
+            .reads
+            .tab_reports
+            .delivery
+            .publish(&DeliveryReport::StopFailed(SAID.into()));
+        let heard_locally = within(hosts.recv_async()).expect(NO_EVENT);
+        let heard_remotely = within(remotes.recv_async()).expect(NO_EVENT);
+        let let_go = close_all(host, opener, remote, running, serving);
+
+        assert_eq!(heard_remotely, heard_locally, "{SECTION_DIVERGED}");
+        assert!(let_go, "{STILL_SERVING}");
+    });
+}
+
+/// Queues a prompt through `control`, as a tab does.
+fn submit(control: &dyn SessionControl) {
+    let input = AgentInput {
+        message: SAID.into(),
+        message_id: None,
+        mode: AgentMode::Build,
+        plan: None,
+        images: Vec::new(),
+        documents: Vec::new(),
+        mentions: Vec::new(),
+        commits: Vec::new(),
+        preamble: Vec::new(),
+        thinking: ThinkingConfig::default(),
+        fast: false,
+        prompt: None,
+        resume: false,
+    };
+    let (reply, replied) = ControlReply::channel();
+    control
+        .request(SessionRequest::Command(SessionCommand::Queue(
+            QueueRequest::Submit {
+                prompt: QueuePrompt::Prepared(Box::new(input)),
+                admission: PromptAdmission::Queue,
+                controller: None,
+                reply,
+            },
+        )))
+        .expect(NOT_ASKED);
+    within(replied.recv_async())
+        .expect(NO_ANSWER)
+        .expect(NOT_QUEUED);
+}
+
+#[test]
+fn a_remote_tab_hears_its_own_prompt_as_the_hosts_tab_hears_its_own() {
+    super::isolated(|| {
+        let host = Host::for_tabs_with(None, None, STOP_WITHIN, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (opener, _publication) = host_tab(&host, &cwd);
+        let (remote, running, serving) = remote_tab(&host, &opener);
+        let hosts = opener.reads.tab_reports.person_prompts.subscribe();
+        let remotes = remote.reads.tab_reports.person_prompts.subscribe();
+        let prompter = |heard: &Receiver<Option<Controller>>| {
+            within(heard.recv_async())
+                .expect(NO_EVENT)
+                .map(|controller| controller.label)
+        };
+
+        submit(&*remote.control);
+        let remote_own = prompter(&remotes);
+        let remote_at_host = prompter(&hosts);
+        submit(&*opener.control);
+        let host_own = prompter(&hosts);
+        let let_go = close_all(host, opener, remote, running, serving);
+
+        assert_eq!(
+            remote_at_host.as_deref(),
+            Some(CONTROLLER),
+            "{SECTION_DIVERGED}"
+        );
+        assert_eq!(remote_own, host_own, "{SECTION_DIVERGED}");
         assert!(let_go, "{STILL_SERVING}");
     });
 }

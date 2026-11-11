@@ -2,7 +2,13 @@
   "WireChannelFrame": [
     { "snapshot": { "sequence": 1, "epoch": 0 } },
     { "frame": { "sequence": 2, "epoch": 0 } },
-    { "reply": { "op": 1, "result": { "Ok": { "type": "done" } } } }
+    { "reply": { "op": 1, "result": { "Ok": { "type": "done" } } } },
+    {
+      "report": {
+        "sequence": 1,
+        "report": { "report": "stop_latch", "body": { "failed": true } }
+      }
+    }
   ],
   "WireRequest": [
     { "op": 1, "operation": { "type": "unrevert" } }

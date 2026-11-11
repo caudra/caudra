@@ -1,5 +1,6 @@
-//! A native client's channel across a link: the session's snapshot, then its events and the
-//! replies to the client's requests, each a frame of its own, until either end lets go.
+//! A native client's channel across a link: the session's snapshot, then its events, the
+//! reports its runtime makes to the tab, and the replies to the client's requests, each a frame
+//! of its own, until either end lets go.
 //!
 //! Every frame is its JSON's length, four bytes big-endian, then the JSON. The host sends
 //! [`WireChannelFrame`]s and the client sends [`WireRequest`]s only.
@@ -10,7 +11,8 @@ use std::sync::{Arc, Mutex};
 
 use caudra_agent::headless::SessionShares;
 use caudra_agent::native::{
-    BoundarySections, HostReads, NativeEncoder, Project, WireHostSections, WireTabSections,
+    BoundarySections, HostReads, NativeEncoder, TabReports, TabSections, WireHostSections,
+    WireTabReportFrame, WireTabSections,
 };
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::restart::RestoredInterruption;
@@ -54,6 +56,8 @@ pub enum WireChannelFrame {
     /// One of the session's events, as its native frame.
     Frame(Box<RawValue>),
     Reply(WireReply),
+    /// What the session's runtime reported to the tab that shows it.
+    Report(WireTabReportFrame),
 }
 
 /// Writes `frame` as its JSON's length, then its JSON.
@@ -178,8 +182,11 @@ impl NativeLink {
             resources,
             shares,
             permissions,
+            tab_reports,
             ..
         } = reads;
+        let (controller, generation, operations) = controllers.attach(controller);
+        let reports = TabReports::new(&tab_reports, Some(controller.id));
         let encoder = Arc::new(NativeEncoder::new(Arc::new(JoinedSections {
             queue,
             cancels,
@@ -187,8 +194,8 @@ impl NativeLink {
             restored,
             resources: resources.clone(),
             shares,
+            tab: reports.sections(),
         })));
-        let (controller, generation, operations) = controllers.attach(controller);
         let rpc = HostRpc::new(
             control,
             controller,
@@ -227,20 +234,24 @@ impl NativeLink {
             let mut subscription = events.subscribe_remote(LINK_EVENT_BUDGET, encoder.clone());
             let mut snapshot = Some(subscription.snapshot.clone());
             loop {
-                let frame = if let Some(snapshot) = snapshot.take() {
+                let frames = if let Some(snapshot) = snapshot.take() {
                     encoder
                         .snapshot_frame(&snapshot)
                         .and_then(raw)
-                        .map(WireChannelFrame::Snapshot)
+                        .map(|snapshot| vec![WireChannelFrame::Snapshot(snapshot)])
                 } else {
                     match future::or(
                         async { Downstream::Event(subscription.recv_async().await) },
-                        async { Downstream::Reply(answered.recv_async().await) },
+                        future::or(
+                            async { Downstream::Reply(answered.recv_async().await) },
+                            async { Downstream::Reports(reports.next().await) },
+                        ),
                     )
                     .await
                     {
                         Downstream::Event(Ok(RemoteEvent::Envelope(envelope))) => {
-                            raw(envelope.bytes.to_vec()).map(WireChannelFrame::Frame)
+                            raw(envelope.bytes.to_vec())
+                                .map(|frame| vec![WireChannelFrame::Frame(frame)])
                         }
                         Downstream::Event(Ok(RemoteEvent::Resync { .. })) => {
                             subscription =
@@ -248,12 +259,15 @@ impl NativeLink {
                             snapshot = Some(subscription.snapshot.clone());
                             continue;
                         }
-                        Downstream::Reply(Ok(reply)) => Ok(WireChannelFrame::Reply(reply)),
+                        Downstream::Reply(Ok(reply)) => Ok(vec![WireChannelFrame::Reply(reply)]),
+                        Downstream::Reports(frames) => {
+                            Ok(frames.into_iter().map(WireChannelFrame::Report).collect())
+                        }
                         Downstream::Event(Err(_)) | Downstream::Reply(Err(_)) => return,
                     }
                 };
-                let written = match frame {
-                    Ok(frame) => write_frame(&mut output, &frame).await,
+                let written = match frames {
+                    Ok(frames) => write_frames(&mut output, &frames).await,
                     Err(error) => Err(error),
                 };
                 if let Err(error) = written {
@@ -269,6 +283,17 @@ impl NativeLink {
 enum Downstream<E, R> {
     Event(E),
     Reply(R),
+    Reports(Vec<WireTabReportFrame>),
+}
+
+async fn write_frames(
+    output: &mut (impl AsyncWrite + Unpin),
+    frames: &[WireChannelFrame],
+) -> io::Result<()> {
+    for frame in frames {
+        write_frame(output, frame).await?;
+    }
+    Ok(())
 }
 
 /// Refuses while `policy` keeps a hub from a session running in the mode `permissions` hold.
@@ -283,8 +308,7 @@ fn raw(json: Vec<u8>) -> io::Result<Box<RawValue>> {
 }
 
 /// What a joined client's snapshot carries besides the session's own, read as the session
-/// stands. A join has no tab, so no tab report reaches it and its tab sections hold only the
-/// session's stop latch.
+/// stands, and the tab sections of the client's attachment as of the last report it took.
 struct JoinedSections {
     queue: SessionQueue,
     cancels: Arc<RunCancels>,
@@ -292,6 +316,7 @@ struct JoinedSections {
     restored: RestoredInterruption,
     resources: SessionResourceSlot,
     shares: SessionShares,
+    tab: TabSections,
 }
 
 impl BoundarySections for JoinedSections {
@@ -310,12 +335,7 @@ impl BoundarySections for JoinedSections {
     }
 
     fn tab(&self) -> WireTabSections {
-        WireTabSections {
-            reports: 0,
-            stop_latch: self.shares.stop_latch.project(),
-            reconcile: None,
-            run_started: None,
-        }
+        self.tab.load()
     }
 }
 

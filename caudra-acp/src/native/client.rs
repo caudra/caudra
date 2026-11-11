@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use caudra_agent::native::{
-    HeldReader, MirrorError, SessionCopy, StandIns, WireTranscriptChunk, WireTranscriptRef,
-    WireValueChunk, WireValueRef,
+    HeldReader, MirrorError, SessionCopy, StandIns, TabReportChannels, WireTabReport,
+    WireTabReportFrame, WireTranscriptChunk, WireTranscriptRef, WireValueChunk, WireValueRef,
 };
 use caudra_agent::session::control::ControlError;
 use caudra_agent::{CancelMap, GoalHandle};
@@ -50,6 +50,7 @@ impl OperationIds {
 enum Downstream {
     Snapshot(Vec<u8>),
     Frame(Vec<u8>),
+    Report(WireTabReportFrame),
 }
 
 /// The client's end of the channel while it is open, `None` once it ended.
@@ -194,13 +195,19 @@ pub async fn attach(
     let reader = Reader(requests_out);
     let snapshot = match downstream.recv_async().await {
         Ok(Downstream::Snapshot(snapshot)) => snapshot,
-        Ok(Downstream::Frame(_)) => return Err(NOT_A_SNAPSHOT.into()),
+        Ok(Downstream::Frame(_) | Downstream::Report(_)) => return Err(NOT_A_SNAPSHOT.into()),
         Err(_) => return Err(NO_SNAPSHOT.into()),
     };
     let path_locks = tab.runtime.path_locks.clone().unwrap_or_default();
     let copy = SessionCopy::open(&snapshot, &reader, model_slot, path_locks)
         .await
         .map_err(|error| error.to_string())?;
+    let tab_reports = TabReportChannels::of(&tab.runtime, Arc::clone(&copy.shares().stop_latch));
+    if let Some(reconcile) = copy.tab().reconcile.clone() {
+        tab_reports
+            .deliver(WireTabReport::Reconcile(reconcile))
+            .map_err(|error| error.to_string())?;
+    }
     let events = copy.events().subscribe_envelopes();
     let session_id = events.snapshot.session_id.ok_or(NO_SESSION)?;
     let StandIns {
@@ -236,8 +243,9 @@ pub async fn attach(
         resources,
         shares: copy.shares().clone(),
         intents: None,
+        tab_reports: tab_reports.clone(),
     };
-    let following = smol::spawn(follow(copy, downstream, reader));
+    let following = smol::spawn(follow(copy, downstream, reader, tab_reports));
     Ok(NativeAttachment {
         control: Arc::new(control),
         events,
@@ -278,6 +286,7 @@ async fn read_frames(
             Ok(Some(WireChannelFrame::Frame(frame))) => {
                 Downstream::Frame(frame.get().as_bytes().to_vec())
             }
+            Ok(Some(WireChannelFrame::Report(frame))) => Downstream::Report(frame),
             Ok(None) => break,
             Err(error) => {
                 tracing::debug!(%error, "a native host sent a frame the client cannot read");
@@ -290,15 +299,25 @@ async fn read_frames(
     }
 }
 
-/// Keeps `copy` current from every frame after its snapshot. A frame it cannot take ends the
-/// copy, which a front end shows as the session closing, never as a guess.
-async fn follow(mut copy: SessionCopy, frames: Receiver<Downstream>, reader: Reader) {
+/// Keeps `copy` current from every frame after its snapshot, and hands the tab each report the
+/// host's runtime made to it. A frame it cannot take ends the copy, which a front end shows as
+/// the session closing, never as a guess.
+async fn follow(
+    mut copy: SessionCopy,
+    frames: Receiver<Downstream>,
+    reader: Reader,
+    tab_reports: TabReportChannels,
+) {
     while let Ok(frame) = frames.recv_async().await {
         let taken: Result<(), MirrorError> = match frame {
             Downstream::Snapshot(snapshot) => {
                 copy.resync(&snapshot, &reader).await.map_err(Into::into)
             }
             Downstream::Frame(frame) => copy.take(&frame, &reader).await,
+            Downstream::Report(frame) => copy
+                .report(frame)
+                .map_or(Ok(()), |report| tab_reports.deliver(report))
+                .map_err(Into::into),
         };
         if let Err(error) = taken {
             tracing::warn!(%error, "a remote session's copy took a frame it cannot follow, closing it");
