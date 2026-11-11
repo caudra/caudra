@@ -71,6 +71,8 @@ mod buffer;
 mod card;
 mod event;
 mod frame;
+#[cfg(debug_assertions)]
+pub mod frozen;
 mod host;
 mod message;
 mod payload;

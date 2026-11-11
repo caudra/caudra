@@ -1,0 +1,290 @@
+{
+  "WireChannelFrame": [
+    { "snapshot": { "sequence": 1, "epoch": 0 } },
+    { "frame": { "sequence": 2, "epoch": 0 } },
+    { "reply": { "op": 1, "result": { "Ok": { "type": "done" } } } }
+  ],
+  "WireRequest": [
+    { "op": 1, "operation": { "type": "unrevert" } }
+  ],
+  "WireReply": [
+    { "op": 1, "result": { "Ok": { "type": "flag", "value": true } } },
+    { "op": 2, "result": { "Err": { "kind": "closed" } } }
+  ],
+  "WireOperation": [
+    { "type": "status", "of": 1 },
+    { "type": "set_model", "spec": "anthropic/claude" },
+    { "type": "set_mode", "mode": "plan" },
+    { "type": "set_thinking", "thinking": "high" },
+    { "type": "set_fast", "fast": true },
+    { "type": "rewind", "message": "CGw4ifARhGjBNex5waXix" },
+    { "type": "revert", "item_id": "CGw4ifARhGjBNex5waXix", "mode": "both" },
+    { "type": "unrevert" },
+    { "type": "fork", "item_id": null },
+    { "type": "transition", "transition": { "type": "profile", "name": "review" } },
+    {
+      "type": "aside_start",
+      "task_id": null,
+      "kind": "question",
+      "header": "Why",
+      "prompt": { "text": "why", "message_id": null, "images": [], "mentions": [], "commits": [], "paste_ranges": [{ "start": 0, "end": 3 }] }
+    },
+    { "type": "aside_stop", "run_id": 3 },
+    { "type": "aside_forget", "task_id": "task-1", "clarifying": false },
+    { "type": "goal_set", "condition": "the tests pass" },
+    { "type": "goal_clear" },
+    { "type": "goal_limit", "limit": 5 },
+    { "type": "autopilot", "request": { "type": "engage", "goal": null } },
+    {
+      "type": "guide_task",
+      "task_id": "task-1",
+      "prompt": { "text": "go on", "message_id": "CGw4ifARhGjBNex5waXiy", "images": [], "mentions": [], "commits": [], "paste_ranges": [] },
+      "interrupt": true
+    },
+    { "type": "run_learner" },
+    { "type": "retry_now", "task_id": null },
+    { "type": "switch_conversation", "task_id": null, "model": "anthropic/claude", "thinking": null },
+    { "type": "switch_task", "task_id": "task-1", "model": null, "thinking": "low" },
+    { "type": "compact" },
+    { "type": "run", "command": { "type": "cancel", "run_id": 3 } },
+    { "type": "cancel_run", "run_id": 3 },
+    { "type": "set_title", "title": "A title" },
+    { "type": "answer", "request_id": "request-1", "payload": "{}" },
+    { "type": "reload_settings" },
+    { "type": "commit_selection", "spec": "anthropic/claude", "thinking": "high", "fast": false },
+    { "type": "mcp", "command": { "type": "toggle", "server": "docs", "enabled": true } },
+    { "type": "automation_signal", "signal": "pause" },
+    {
+      "type": "client_spend",
+      "spend": {
+        "provider": "anthropic",
+        "account": null,
+        "model": "claude",
+        "usage": { "input_tokens": 1, "output_tokens": 2, "cache_creation_input_tokens": 3, "cache_read_input_tokens": 4 },
+        "cost": 0.5,
+        "billing": "subscription"
+      }
+    },
+    { "type": "buffer_action", "buffer_id": 1, "action": "open", "row": 0 },
+    { "type": "queue_withdraw" },
+    {
+      "type": "queue_submit",
+      "prompt": { "text": "next", "message_id": null, "images": [], "mentions": [], "commits": [], "paste_ranges": [] },
+      "admission": "steer"
+    },
+    { "type": "queue_compact", "message_id": "CGw4ifARhGjBNex5waXix" },
+    {
+      "type": "queue_edit",
+      "id": 7,
+      "expected_revision": 2,
+      "prompt": { "text": "edited", "message_id": null, "images": [], "mentions": [], "commits": [], "paste_ranges": [] }
+    },
+    { "type": "queue_begin_edit", "id": 7, "expected_revision": null },
+    {
+      "type": "queue_finish_edit",
+      "id": 7,
+      "expected_revision": 2,
+      "prompt": { "text": "edited", "message_id": null, "images": [], "mentions": [], "commits": [], "paste_ranges": [] }
+    },
+    { "type": "queue_cancel_edit", "id": 7, "expected_revision": 2 },
+    { "type": "queue_move", "id": 7, "expected_revision": 2, "up": true },
+    { "type": "queue_remove", "id": 7, "expected_revision": 2 },
+    { "type": "queue_set_admission", "id": 7, "expected_revision": 2, "admission": "interrupt" },
+    { "type": "queue_pause", "paused": true },
+    { "type": "queue_set_delivery", "together": true, "expected_revision": 2 },
+    { "type": "queue_hold", "id": 7, "expected_revision": 2 },
+    { "type": "controller_hold", "hold": { "type": "next_turn", "ready": true } },
+    { "type": "query", "query": { "type": "subagent_history" } },
+    { "type": "read", "read": { "type": "value", "reference": { "id": 1, "length": 10 }, "start": 0 } }
+  ],
+  "WireRead": [
+    { "type": "transcript", "reference": { "epoch": 1, "rewrite_generation": 0, "length": 2 }, "start": 0 },
+    { "type": "value", "reference": { "id": 1, "length": 10 }, "start": 4 }
+  ],
+  "WireChunk": [
+    { "type": "transcript", "start": 0, "items": [] },
+    { "type": "value", "start": 4, "text": "\"held\"" }
+  ],
+  "WireHold": [
+    { "type": "next_turn", "ready": true },
+    { "type": "automatic_runs", "ready": true, "heard": 4 },
+    { "type": "automation_delivery", "ready": false },
+    { "type": "peer", "blocked": true, "paused": false },
+    { "type": "submissions", "prompt": "a draft", "goal": null },
+    { "type": "dispatch", "allowed": true },
+    { "type": "decides_implement", "decides": true },
+    { "type": "implement", "chosen_by": 2, "opening": { "seq": 1, "text": "Implement the plan" } }
+  ],
+  "WireRestoreMode": ["conversation", "files", "both"],
+  "WireTransition": [
+    { "type": "profile", "name": "review" },
+    { "type": "rebind", "cwd": "/work/project" }
+  ],
+  "WireAsideKind": ["question", "new_thread", "catch_up"],
+  "WireAutopilotRequest": [
+    { "type": "engage", "goal": "the tests pass" },
+    { "type": "engage_owning_goal" },
+    { "type": "stop", "by": "command" },
+    { "type": "settle", "seq": 1, "outcome": { "status": "human_first", "answer": "yes" } }
+  ],
+  "WireAgentCommand": [
+    { "type": "cancel", "run_id": 3 },
+    { "type": "cancel_all" },
+    { "type": "cancel_subagent", "tool_use_id": "tool-1" },
+    { "type": "retry_now" },
+    { "type": "cache_warming", "mode": "idle" }
+  ],
+  "WireMcpCommand": [
+    { "type": "toggle", "server": "docs", "enabled": false },
+    { "type": "reconnect", "server": "docs" },
+    { "type": "trust_once", "server": "docs" },
+    { "type": "trust_project", "server": "docs" },
+    { "type": "reject", "server": "docs" }
+  ],
+  "WireAutomationSignal": ["human_input", "pause"],
+  "WireOutcome": [
+    { "type": "done" },
+    { "type": "flag", "value": true },
+    { "type": "status", "status": { "type": "unknown" } },
+    { "type": "model", "model": { "spec": "anthropic/claude", "thinking": "high", "fast": false } },
+    { "type": "mode_selected", "mode": "Build", "model": { "spec": "anthropic/claude", "thinking": "high", "fast": true } },
+    { "type": "thinking", "thinking": "high" },
+    { "type": "restored", "outcome": { "type": "applied" }, "report": null },
+    {
+      "type": "forked",
+      "session": "CGw4ifARhGjBNex5waXiz",
+      "draft": { "text": "the prompt", "images": [], "paste_ranges": [] },
+      "warning": null
+    },
+    { "type": "transitioned", "boundary_run_id": 3, "rewrite_generation": 1 },
+    { "type": "aside", "admission": { "type": "busy" } },
+    { "type": "goal", "admission": { "type": "pending" } },
+    { "type": "goal_cleared", "condition": "the tests pass" },
+    { "type": "autopilot", "engaged": true, "goal": null },
+    { "type": "task_guided", "task_id": "task-1", "state": { "type": "live_subagent" } },
+    { "type": "task_switched", "switched": { "type": "live" } },
+    { "type": "cancel", "outcome": { "type": "idle" } },
+    { "type": "queue_admission", "outcome": { "type": "queued", "id": 7, "position": 1 }, "sequence": 4 },
+    { "type": "queue_withdrawal", "revision": 3, "removed": [{ "id": 7, "message_id": "CGw4ifARhGjBNex5waXix" }] },
+    { "type": "queue_draft", "draft": null },
+    { "type": "queue_removed", "removed": null },
+    { "type": "query", "revision": 2, "answer": { "type": "pending_request", "request": null } },
+    { "type": "chunk", "chunk": null }
+  ],
+  "WireQuery": [
+    {
+      "type": "tools_preview",
+      "profile": "default",
+      "model": "anthropic/claude",
+      "chat_model": "anthropic/claude",
+      "thinking": "high",
+      "mode": "ReadOnly",
+      "session_plan": false,
+      "cwd": "/work/project"
+    },
+    { "type": "context", "task_id": null },
+    { "type": "subagent_history" },
+    { "type": "request_prefix", "task_id": "task-1" },
+    { "type": "pending_request", "request_id": "request-1" }
+  ],
+  "WireQueryAnswer": [
+    { "type": "tools_preview", "snapshot": null },
+    { "type": "context", "snapshot": null },
+    { "type": "subagent_history", "history": { "records": {} } },
+    {
+      "type": "request_prefix",
+      "prefix": {
+        "type": "task",
+        "prefix": { "model": "anthropic/claude", "system": "You help.", "tools": [], "thinking": "high", "fast": false, "plan": null }
+      }
+    },
+    { "type": "pending_request", "request": null }
+  ],
+  "WireOperationStatus": [
+    { "type": "settled", "result": { "Ok": { "type": "done" } } },
+    { "type": "unknown" }
+  ],
+  "WireRestoreOutcome": [
+    { "type": "applied" },
+    {
+      "type": "rewound",
+      "before": {
+        "message": "CGw4ifARhGjBNex5waXix",
+        "head": null,
+        "first": "CGw4ifARhGjBNex5waXiy",
+        "text": "the prompt",
+        "images": [],
+        "documents": []
+      }
+    },
+    { "type": "preview" },
+    { "type": "unchanged" },
+    { "type": "refused", "refusal": { "type": "busy" } }
+  ],
+  "WireRestoreRefusal": [
+    { "type": "busy" },
+    { "type": "target", "detail": "no such item" },
+    { "type": "files", "detail": "a file changed" },
+    { "type": "unsettled", "detail": "a run is open" },
+    { "type": "history", "detail": "the history moved" }
+  ],
+  "WireAsideAdmission": [
+    { "type": "started", "run_id": 3 },
+    { "type": "busy" },
+    { "type": "unready" },
+    { "type": "refused", "refusal": { "type": "front_end_only" } }
+  ],
+  "WireAsideRefusal": [
+    { "type": "no_conversation" },
+    { "type": "unreadable", "detail": "the transcript is unreadable" },
+    { "type": "nothing_to_catch_up" },
+    { "type": "front_end_only" }
+  ],
+  "WireGoalAdmission": [
+    { "type": "started", "run_id": 3 },
+    { "type": "pending" },
+    { "type": "refused", "refusal": { "type": "held" } }
+  ],
+  "WireQueueRefusal": [
+    { "type": "plan_choice" },
+    { "type": "closed" },
+    { "type": "held" },
+    { "type": "busy" },
+    { "type": "admission_blocked", "reason": "paused" }
+  ],
+  "WireQueueOutcome": [
+    { "type": "started", "id": 7, "run_id": 3 },
+    { "type": "queued", "id": 7, "position": 1 },
+    { "type": "steered", "id": 7, "position": 0 },
+    { "type": "replaced", "id": 7, "run_id": 3 },
+    { "type": "refused", "refusal": { "type": "closed" } }
+  ],
+  "WireTaskGuideState": [
+    { "type": "managed", "state": "running" },
+    { "type": "live_subagent" },
+    { "type": "continuing", "call_id": "call-1", "admitted": { "Err": "the task ended" } }
+  ],
+  "WireTaskSwitched": [
+    { "type": "live" },
+    { "type": "retargeted", "spec": { "profile_name": "default", "mode": "build" } }
+  ],
+  "WireCancelOutcome": [
+    { "type": "cancelled", "run_id": 3 },
+    { "type": "stale", "current": null },
+    { "type": "not_issued" },
+    { "type": "idle" }
+  ],
+  "WireControlError": [
+    { "kind": "closed" },
+    { "kind": "unsupported", "capability": "fork" },
+    { "kind": "reentrant" },
+    { "kind": "busy", "session_id": "CGw4ifARhGjBNex5waXix" },
+    { "kind": "being_removed" },
+    { "kind": "stale_task" },
+    { "kind": "stale_queue", "expected": 1, "actual": 2 },
+    { "kind": "queue_editing", "id": 7 },
+    { "kind": "failed", "message": "it failed" },
+    { "kind": "refused", "message": "prompt is resolved by the host" },
+    { "kind": "duplicate", "op": 1 }
+  ]
+}

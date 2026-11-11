@@ -2,6 +2,8 @@
 //! never reaches ACP or `_caudra`.
 
 mod channel;
+#[cfg(test)]
+mod frozen;
 mod host;
 mod ledger;
 mod rpc;

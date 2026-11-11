@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use smol::future;
 use smol::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(test)]
+use strum::VariantNames;
 
 use super::host::{ChunkSource, HostRpc, OperationRegistry, UnresolvedIntents};
 use super::rpc::{WireChunk, WireControlError, WireRead, WireReply, WireRequest};
@@ -41,6 +43,7 @@ const FRAME_TOO_LARGE: &str = "a native channel frame is over its size limit";
 /// One frame the host sends a native client.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireChannelFrame {
     /// The boundary frame the client installs the session from: first, and again after the
     /// session cut a link that fell behind.
