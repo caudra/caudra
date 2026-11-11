@@ -1,10 +1,13 @@
 use std::convert::identity;
 use std::future::Future;
 use std::mem;
+#[cfg(debug_assertions)]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+#[cfg(debug_assertions)]
+use arc_swap::ArcSwap;
+use arc_swap::ArcSwapOption;
 use async_lock::Mutex;
 use caudra_automation::request::{AutomationError, AutomationRequest, SessionSignal};
 use caudra_automation::snapshot::PauseSource;
@@ -13,11 +16,13 @@ use caudra_providers::{ModelPurpose, RequestOptions, model_registry};
 use caudra_storage::StateDir;
 use caudra_storage::autopilot::{AutopilotEnd, AutopilotStopper};
 use caudra_storage::id::{CaudraId, SessionRef};
+#[cfg(debug_assertions)]
 use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{PermissionMode, SessionLease, StoredMode};
 use caudra_workflow::{WorkflowError, WorkflowRequest};
 use caudra_workspace::{DirectoryNavigation, WorkspaceSession};
 use flume::{Receiver, SendError, Sender, TrySendError};
+#[cfg(debug_assertions)]
 use serde_json::Value;
 use smol::Task;
 use tracing::warn;
@@ -27,13 +32,13 @@ use super::{
     InteractiveModelRoute, InteractiveRun, Live, MainSwitch, ModeSelector, PERSIST_FAILED,
     PERSIST_UNAVAILABLE, RemoteWorkspaceState, RevertAction, RewindError, RunStarts,
     STALE_WORKFLOW_CONTROL, SavedRun, Selected, SelectionNews, SessionChoices, SessionRun,
-    SessionShares, SessionStore, SessionSwaps, SharedSession, SubmissionRefusal, Submitting,
-    TASK_NOT_RUNNING, TaskConversations, TaskSwitch, TitleError, TransitionRequest, announce_goal,
-    announce_host, cancel_session_run, fork_session, goal_kickoff_input, hold_siblings, kept,
-    lock_selected, picking_mode, restored, running_prompt, stored_plan, user_title,
+    SessionShares, SessionStore, SharedSession, SubmissionRefusal, Submitting, TASK_NOT_RUNNING,
+    TaskConversations, TaskSwitch, TitleError, TransitionRequest, announce_goal, announce_host,
+    cancel_session_run, fork_session, goal_kickoff_input, hold_siblings, kept, lock_selected,
+    picking_mode, restored, running_prompt, stored_plan, user_title,
 };
 #[cfg(debug_assertions)]
-use super::{HeldRewinds, TEST_SUPPORT_MODEL, Unbound, detached_queue};
+use super::{HeldRewinds, SessionSwaps, TEST_SUPPORT_MODEL, Unbound, detached_queue};
 #[cfg(test)]
 use super::{IdleWatch, PickHold};
 use crate::agent::aside::SessionAsides;
@@ -50,7 +55,9 @@ use crate::restart::{HeldNotice, RestoredInterruption};
 #[cfg(debug_assertions)]
 use crate::session::BtwPrompt;
 use crate::session::changes::RestoreReport;
-use crate::session::choice::{ModelChoice, PlanPlace, Reasoning};
+#[cfg(debug_assertions)]
+use crate::session::choice::ModelChoice;
+use crate::session::choice::{PlanPlace, Reasoning};
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
     CancelOutcome, CancelTarget, ClientState, ContinuationOutcome, ControlCapabilities,
@@ -68,26 +75,34 @@ use crate::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use crate::session::peer_steward::PeerSlot;
 use crate::session::persist::{SessionWriter, acknowledged};
 use crate::session::query::QuerySources;
+#[cfg(debug_assertions)]
 use crate::session::queue::QueueReceiver;
 use crate::session::restore_guard::{RestoreGuard, TurnHold};
 use crate::session::session_queue::{SessionQueue, drafted_input};
 use crate::session::sidecars::task_context;
+#[cfg(debug_assertions)]
 use crate::session::turn::ModelSlot;
 use crate::session::work::drain_work;
 use crate::session::{
-    HeldAutomationEvents, LiveSettings, NativeSubscription, PlanEntry, RunCancels, SaveResponder,
-    SessionEvents, SessionReadResources, SessionResourceSlot, SessionRuntimes, SessionSnapshot,
-    SessionStateChange, SharedBtwPrompt, ToolsPreviewSource,
+    HeldAutomationEvents, NativeSubscription, RunCancels, SessionEvents, SessionResourceSlot,
+    SessionRuntimes, SessionStateChange, SharedBtwPrompt, ToolsPreviewSource,
+};
+#[cfg(debug_assertions)]
+use crate::session::{
+    LiveSettings, PlanEntry, SaveResponder, SessionReadResources, SessionSnapshot,
 };
 use crate::session_fork::BeforePrompt;
+#[cfg(debug_assertions)]
 use crate::tools::PathLocks;
 use crate::tools::native::plan::PlanTarget;
 use crate::types::BACKGROUND_EVENT_RUN_ID;
 use crate::workflow::WorkflowHandle;
+#[cfg(debug_assertions)]
+use crate::{AgentConfig, SharedHistory, SubagentHistoryStore};
 use crate::{
-    AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AnswerBroker, ConversationControl,
-    Envelope, EventSender, GoalHandle, GuidanceOrigin, McpHandle, PromptAdmission, QueueItemId,
-    Replacement, SettingsChange, SharedHistory, SubagentHistoryStore, TaskCard, ThinkingConfig,
+    AgentError, AgentEvent, AgentInput, AgentMode, AnswerBroker, ConversationControl, Envelope,
+    EventSender, GoalHandle, GuidanceOrigin, McpHandle, PromptAdmission, QueueItemId, Replacement,
+    SettingsChange, TaskCard, ThinkingConfig,
 };
 
 pub struct InteractiveHandle {

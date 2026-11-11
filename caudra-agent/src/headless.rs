@@ -28,11 +28,11 @@ use caudra_providers::pricing::settle_session;
 use caudra_providers::provider::{self, Provider};
 use caudra_providers::{
     AutomationEventOrigin, AutopilotMessageKind, AutopilotOrigin, CacheKey, HistoryItem,
-    HistoryItemKind, HistoryProjectionError, Message, RequestOptions, Timeouts, UserOrigin,
-    WorkflowEventOrigin, active_history_items, resolve_history_head, transcript_history_items,
+    HistoryItemKind, HistoryProjectionError, Message, Timeouts, UserOrigin, WorkflowEventOrigin,
+    active_history_items, resolve_history_head, transcript_history_items,
 };
 #[cfg(debug_assertions)]
-use caudra_providers::{ModelInfo, ProviderEvent, StreamResponse};
+use caudra_providers::{ModelInfo, ProviderEvent, RequestOptions, StreamResponse};
 use caudra_storage::autopilot::{AutopilotEnd, StoredAutopilotDecision, StoredAutopilotEngagement};
 use caudra_storage::goal_log::GoalLogWrite;
 use caudra_storage::id::{CaudraId, SessionRef};
@@ -63,6 +63,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tracing::{error, info, warn};
 
+#[cfg(debug_assertions)]
 use crate::agent::aside::SessionAsides;
 use crate::agent::cache_warming::{CacheWarmer, WarmerContext, WarmerRef};
 use crate::agent::task_runner::{ModeResolver, WorkflowHostContext};
@@ -105,6 +106,7 @@ use crate::session::persist::{
     AutopilotWrite, Barrier, SaveAcknowledgment, SessionRecord, SessionWriter, Spend, WarmingWrite,
     answered, file_tool_call, session_has_content, tool_calls, turn_usage,
 };
+#[cfg(debug_assertions)]
 use crate::session::queue::{QueueReceiver, queue};
 use crate::session::restore_guard::{RestoreGuard, SiblingHold};
 use crate::session::scheduler::{DeliveryReport, DeliveryRetry, StopLatch};
