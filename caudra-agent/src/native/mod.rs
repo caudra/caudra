@@ -140,9 +140,9 @@ pub use query::{
     WireContextUsage, WireContextWindow, WirePrefix, WireSubagentHistory, WireSubagentRecord,
 };
 pub use report::{
-    TabReportSources, TabReports, WireDeliveryReport, WireReconcileReport, WireRecovered,
-    WireRunStarted, WireScheduledRetry, WireStopLatch, WireTabReport, WireTabReportFrame,
-    WireTabSections,
+    TabReportChannels, TabReports, TabSections, WireDeliveryReport, WireReconcileReport,
+    WireRecovered, WireRunStarted, WireScheduledRetry, WireStopLatch, WireTabReport,
+    WireTabReportFrame, WireTabSections,
 };
 pub use snapshot::{
     WireBoundaryFrame, WireOpenAside, WirePendingAsk, WireQueueDelivery, WireQueueEntry,

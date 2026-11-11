@@ -57,7 +57,7 @@ use caudra_workspace::{
     OperationStatus, WorkspaceError, WorkspaceSession,
 };
 use event_listener::Event;
-use flume::{Receiver, Sender};
+use flume::Receiver;
 use run_loop::spawn_prepared_session;
 use serde::Deserialize;
 use serde_json::Value;
@@ -2433,23 +2433,55 @@ pub struct InteractiveRun {
     pub automation_events: Vec<AutomationEventOrigin>,
 }
 
-/// A session's run starts, each sent to every reader from when it subscribed.
-#[derive(Clone, Default)]
-pub struct RunStarts(Arc<StdMutex<Vec<flume::Sender<InteractiveRun>>>>);
+/// What a session's runtime tells the tabs that show it, each value sent to every reader from
+/// when it subscribed. The latest stays for a reader that comes later.
+pub struct Broadcast<T>(Arc<StdMutex<Readers<T>>>);
 
-impl RunStarts {
-    pub fn subscribe(&self) -> Receiver<InteractiveRun> {
+struct Readers<T> {
+    senders: Vec<flume::Sender<T>>,
+    latest: Option<T>,
+}
+
+/// A session's run starts.
+pub type RunStarts = Broadcast<InteractiveRun>;
+
+impl<T> Default for Broadcast<T> {
+    fn default() -> Self {
+        Self(Arc::new(StdMutex::new(Readers {
+            senders: Vec::new(),
+            latest: None,
+        })))
+    }
+}
+
+impl<T> Clone for Broadcast<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T: Clone> Broadcast<T> {
+    pub fn subscribe(&self) -> Receiver<T> {
+        self.follow().1
+    }
+
+    /// The latest value sent, and every value after it.
+    pub fn follow(&self) -> (Option<T>, Receiver<T>) {
         let (sender, receiver) = flume::unbounded();
-        self.readers().push(sender);
-        receiver
+        let mut readers = self.readers();
+        readers.senders.push(sender);
+        (readers.latest.clone(), receiver)
     }
 
-    pub fn publish(&self, run: &InteractiveRun) {
-        self.readers()
-            .retain(|reader| reader.send(run.clone()).is_ok());
+    pub fn publish(&self, value: &T) {
+        let mut readers = self.readers();
+        readers
+            .senders
+            .retain(|reader| reader.send(value.clone()).is_ok());
+        readers.latest = Some(value.clone());
     }
 
-    fn readers(&self) -> MutexGuard<'_, Vec<flume::Sender<InteractiveRun>>> {
+    fn readers(&self) -> MutexGuard<'_, Readers<T>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -4705,14 +4737,12 @@ pub async fn prepare_interactive(
     for notice in &reconciled.notices {
         warn!(%session_id, notice, "file revert reconciled at start");
     }
-    if let Some(reports) = &params.tab.reconcile_reports {
-        let meta = &store.session.meta;
-        let _ = reports.send(ReconcileReport {
-            notices: reconciled.notices,
-            pending_revert: meta.pending_revert.clone(),
-            unrecorded: meta.unrecorded.clone(),
-        });
-    }
+    let meta = &store.session.meta;
+    params.tab.reconcile_reports.publish(&ReconcileReport {
+        notices: reconciled.notices,
+        pending_revert: meta.pending_revert.clone(),
+        unrecorded: meta.unrecorded.clone(),
+    });
     store
         .barrier()
         .acked()
@@ -5026,7 +5056,7 @@ pub(crate) async fn stop_session_work(
 /// session's tab what its deliveries and stops came to.
 struct WorkStop {
     latch: Arc<StopLatch>,
-    reports: Option<Sender<DeliveryReport>>,
+    reports: Broadcast<DeliveryReport>,
 }
 
 impl WorkStop {
@@ -5039,14 +5069,8 @@ impl WorkStop {
             background.rearm();
         }
         if let Err(error) = stopped {
-            report_delivery(self.reports.as_ref(), DeliveryReport::StopFailed(error));
+            self.reports.publish(&DeliveryReport::StopFailed(error));
         }
-    }
-}
-
-fn report_delivery(reports: Option<&Sender<DeliveryReport>>, report: DeliveryReport) {
-    if let Some(reports) = reports {
-        let _ = reports.send(report);
     }
 }
 
@@ -5093,10 +5117,9 @@ async fn settle_saved_delivery(
             attempts = recovered.attempts,
             "session save recovered; deliveries resume"
         );
-        report_delivery(
-            work_stop.reports.as_ref(),
-            DeliveryReport::Recovered(recovered),
-        );
+        work_stop
+            .reports
+            .publish(&DeliveryReport::Recovered(recovered));
     }
     if let Some(peer) = peer {
         peer.checkpoint(history.active_items());
@@ -5117,7 +5140,7 @@ async fn settle_saved_delivery(
 
 /// Backs delivery off after a failed save, leaving running work alone: what the save
 /// held stays claimed until a later one goes through.
-fn owe_save(retry: &mut DeliveryRetry, error: &str, reports: Option<&Sender<DeliveryReport>>) {
+fn owe_save(retry: &mut DeliveryRetry, error: &str, reports: &Broadcast<DeliveryReport>) {
     let scheduled = retry.fail(Instant::now());
     warn!(
         attempt = scheduled.attempt,
@@ -5125,13 +5148,10 @@ fn owe_save(retry: &mut DeliveryRetry, error: &str, reports: Option<&Sender<Deli
         %error,
         "session save failed; delivery retrying"
     );
-    report_delivery(
-        reports,
-        DeliveryReport::Retrying {
-            retry: scheduled,
-            error: error.to_owned(),
-        },
-    );
+    reports.publish(&DeliveryReport::Retrying {
+        retry: scheduled,
+        error: error.to_owned(),
+    });
 }
 
 pub async fn spawn_interactive(
@@ -7516,7 +7536,7 @@ mod tests {
             });
             let work_stop = WorkStop {
                 latch: Arc::default(),
-                reports: None,
+                reports: Broadcast::default(),
             };
             work_stop.stop(None, Some(&workflow)).await;
             let failed = work_stop.latch.refusal();
@@ -7560,7 +7580,7 @@ mod tests {
             });
             let work_stop = WorkStop {
                 latch: Arc::default(),
-                reports: None,
+                reports: Broadcast::default(),
             };
             work_stop.latch.request();
             assert!(work_stop.latch.rearm(), "{REARM_LOST}");
@@ -7580,10 +7600,11 @@ mod tests {
 
     #[test]
     fn each_failed_save_reports_its_retry() {
-        let (reports, received) = flume::unbounded();
+        let reports = Broadcast::default();
+        let received = reports.subscribe();
         let mut retry = DeliveryRetry::default();
         for _ in 0..DELIVERY_NOTICE_AFTER {
-            owe_save(&mut retry, EVENT_WRITE_FAILED, Some(&reports));
+            owe_save(&mut retry, EVENT_WRITE_FAILED, &reports);
         }
 
         let reported: Vec<_> = received
@@ -7614,10 +7635,11 @@ mod tests {
         recovered: Option<Recovered>,
     ) {
         smol::block_on(async {
-            let (reports, received) = flume::unbounded();
+            let reports = Broadcast::default();
+            let received = reports.subscribe();
             let work_stop = WorkStop {
                 latch: Arc::default(),
-                reports: Some(reports),
+                reports,
             };
             let mut retry = DeliveryRetry::default();
             for _ in 0..failures {
@@ -7658,10 +7680,11 @@ mod tests {
                     Ok(WorkflowResponse::Runs(Vec::new()))
                 }
             });
-            let (reports, received) = flume::unbounded();
+            let reports = Broadcast::default();
+            let received = reports.subscribe();
             let work_stop = WorkStop {
                 latch: Arc::default(),
-                reports: Some(reports),
+                reports,
             };
             work_stop.stop(None, Some(&workflow)).await;
             fails.store(false, Ordering::Release);

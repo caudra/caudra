@@ -20,7 +20,7 @@ use super::event::WireEvent;
 use super::frame::{NativeDecoder, NativeError};
 use super::host::{WireHostSections, WireModelRoute, WireTranscriptChunk, WireTranscriptRef};
 use super::payload::{WireLarge, WireValueChunk, WireValueRef};
-use super::report::WireTabSections;
+use super::report::{WireTabReport, WireTabReportFrame, WireTabSections};
 use super::snapshot::{WireBoundaryFrame, WireSnapshot};
 use super::stream::{FRAME_REF_KEY, MirrorError, StreamFrame, WireFrameRef};
 use super::unproject::FromWire;
@@ -166,6 +166,16 @@ impl SessionCopy {
         Ok(())
     }
 
+    /// Takes a report the host's runtime made to the tab, `None` for one the sections the copy
+    /// installed already hold.
+    pub fn report(&mut self, frame: WireTabReportFrame) -> Option<WireTabReport> {
+        if frame.sequence <= self.tab.reports {
+            return None;
+        }
+        self.tab.apply(&frame);
+        Some(frame.report)
+    }
+
     /// Installs the snapshot frame a channel resubscribed at once the host cut it, in place of
     /// whatever the copy took: nothing the host published before it arrives again.
     pub async fn resync(
@@ -195,7 +205,10 @@ impl SessionCopy {
         self.events.install(session, self.held);
         self.held = sequence;
         self.host = host;
-        self.tab = tab;
+        if tab.reports >= self.tab.reports {
+            self.shares.stop_latch.latch(tab.stop_latch.failed);
+            self.tab = tab;
+        }
         Ok(())
     }
 
@@ -309,6 +322,7 @@ mod tests {
     use crate::native::host::TRANSCRIPT_CHUNK_ITEMS;
     use crate::native::payload::WireSelectedMode;
     use crate::native::project::Project;
+    use crate::native::report::WireStopLatch;
     use crate::native::snapshot::tests::{host_sections, tab_sections};
     use crate::native::stream::{BoundarySections, NativeEncoder};
     use crate::session::{NETWORK_BUDGET_BYTES, RemoteEvent, RemoteSubscription, SessionEvent};
@@ -332,6 +346,9 @@ mod tests {
     const GUESSED: &str = "a frame after a gap must be refused, never guessed past";
     const RAN_BACK: &str = "a boundary must never run the copy's sequence back";
     const UNREAD: &str = "a value the host held must reach the copy read";
+    const HELD_REPORTS: u64 = 2;
+    const REPORT_REPEATED: &str = "a copy must hand the tab each report after its snapshot once";
+    const LATCH_UNCOPIED: &str = "a copy must refuse runs as the host's stop latch does";
 
     struct Host {
         history: SharedHistory,
@@ -354,7 +371,11 @@ mod tests {
         }
 
         fn tab(&self) -> WireTabSections {
-            tab_sections()
+            WireTabSections {
+                reports: HELD_REPORTS,
+                stop_latch: WireStopLatch { failed: true },
+                ..tab_sections()
+            }
         }
     }
 
@@ -518,6 +539,29 @@ mod tests {
             session_json(&session.hub.snapshot()),
             "{DIVERGED}"
         );
+    }
+
+    #[test]
+    fn a_copy_takes_each_report_after_its_snapshot_once_and_latches_as_its_host() {
+        let session = Session::new(false);
+        let mut copy = session.open().unwrap();
+        let latched = copy.shares().stop_latch.refusal().is_some();
+        let mut report = |sequence| {
+            copy.report(WireTabReportFrame {
+                sequence,
+                report: WireTabReport::StopLatch(WireStopLatch { failed: false }),
+            })
+            .is_some()
+        };
+
+        let taken = [
+            report(HELD_REPORTS),
+            report(HELD_REPORTS + 1),
+            report(HELD_REPORTS + 1),
+        ];
+
+        assert!(latched, "{LATCH_UNCOPIED}");
+        assert_eq!(taken, [false, true, false], "{REPORT_REPEATED}");
     }
 
     #[test]

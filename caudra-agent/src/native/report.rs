@@ -7,13 +7,15 @@
 //! each report, and keeps [`WireTabSections`]: what a snapshot taken at report `reports` holds,
 //! and what a front end folds the later frames into with [`WireTabSections::apply`].
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use caudra_automation::event::StartedBy;
 use caudra_providers::{AutomationEventOrigin, WorkflowEventOrigin};
+use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{PendingConversationRevert, UnrecordedCall};
 use flume::Receiver;
+use futures_lite::future;
 use serde::{Deserialize, Serialize};
 use strum::VariantNames;
 
@@ -21,7 +23,7 @@ use super::frame::NativeError;
 use super::payload::WireController;
 use super::project::Project;
 use super::unproject::FromWire;
-use crate::headless::InteractiveRun;
+use crate::headless::{Broadcast, InteractiveRun, RunStarts, TabRuntime};
 use crate::session::changes::ReconcileReport;
 use crate::session::control::Controller;
 use crate::session::scheduler::{DeliveryReport, Recovered, ScheduledRetry, StopLatch};
@@ -187,73 +189,216 @@ impl WireTabSections {
     }
 }
 
-/// The channels a session's runtime reports to the tab over, and the stop latch the tab reads.
-pub struct TabReportSources {
-    pub reconcile: Receiver<ReconcileReport>,
-    pub delivery: Receiver<DeliveryReport>,
-    pub person_prompts: Receiver<Option<Controller>>,
-    pub run_starts: Receiver<InteractiveRun>,
+/// Where a session's runtime reports to the tab that shows it: on the host, the runtime's own,
+/// which each link to the session also follows, and on a front end's copy, its tab's, which the
+/// host's reports reach through [`Self::deliver`].
+#[derive(Clone, Default)]
+pub struct TabReportChannels {
+    pub reconcile: Broadcast<ReconcileReport>,
+    pub delivery: Broadcast<DeliveryReport>,
+    pub person_prompts: Broadcast<Option<Controller>>,
+    pub run_starts: RunStarts,
     pub stop_latch: Arc<StopLatch>,
 }
 
-/// One attachment's tab reports: drained from the runtime's channels, numbered, and folded
-/// into the sections a snapshot of the attachment carries.
+impl TabReportChannels {
+    /// The channels `tab` reads, beside the session's `stop_latch`.
+    pub fn of(tab: &TabRuntime, stop_latch: Arc<StopLatch>) -> Self {
+        Self {
+            reconcile: tab.reconcile_reports.clone(),
+            delivery: tab.delivery_reports.clone(),
+            person_prompts: tab.person_prompts.clone(),
+            run_starts: tab.run_starts.clone(),
+            stop_latch,
+        }
+    }
+
+    /// Hands the tab `report` as the host's runtime made it, as that runtime would in process.
+    pub fn deliver(&self, report: WireTabReport) -> Result<(), NativeError> {
+        match report {
+            WireTabReport::Delivery(report) => {
+                self.delivery.publish(&FromWire::from_wire(report)?);
+            }
+            WireTabReport::PersonPrompt { controller } => {
+                self.person_prompts
+                    .publish(&FromWire::from_wire(controller)?);
+            }
+            WireTabReport::Reconcile(report) => {
+                self.reconcile.publish(&FromWire::from_wire(report)?);
+            }
+            WireTabReport::StopLatch(WireStopLatch { failed }) => self.stop_latch.latch(failed),
+            WireTabReport::RunStarted(run) => self.run_starts.publish(&FromWire::from_wire(run)?),
+        }
+        Ok(())
+    }
+}
+
+impl FromWire for InteractiveRun {
+    fn from_wire(wire: WireRunStarted) -> Result<Self, NativeError> {
+        let WireRunStarted {
+            run_id,
+            running_for,
+            automatic,
+            started_by,
+            closes_interruption,
+            task_event_ids,
+            workflow_events,
+            automation_events,
+        } = wire;
+        let now = Instant::now();
+        Ok(Self {
+            run_id,
+            started: now.checked_sub(running_for).unwrap_or(now),
+            automatic,
+            started_by,
+            closes_interruption,
+            task_event_ids,
+            workflow_events,
+            automation_events,
+        })
+    }
+}
+
+/// The sections one attachment's [`TabReports`] keep, as a snapshot of the attachment reads
+/// them.
+#[derive(Clone)]
+pub struct TabSections(Arc<Mutex<WireTabSections>>);
+
+impl TabSections {
+    pub fn load(&self) -> WireTabSections {
+        self.held().clone()
+    }
+
+    fn held(&self) -> MutexGuard<'_, WireTabSections> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What woke a [`TabReports`].
+enum Heard {
+    Reconcile(ReconcileReport),
+    RunStarted(InteractiveRun),
+    Delivery(DeliveryReport),
+    PersonPrompt(Option<Controller>),
+    LatchMoved,
+}
+
+/// One attachment's tab reports: what the runtime reported since the attachment followed its
+/// channels, numbered, and folded into the sections a snapshot of the attachment carries. The
+/// sections start from the reconcile the runtime reported last, which an attachment after it
+/// learns from them. A prompt the attachment's own controller queued reports as its front end's.
 pub struct TabReports {
-    sources: TabReportSources,
-    sections: WireTabSections,
+    reconcile: Receiver<ReconcileReport>,
+    delivery: Receiver<DeliveryReport>,
+    person_prompts: Receiver<Option<Controller>>,
+    run_starts: Receiver<InteractiveRun>,
+    stop_latch: Arc<StopLatch>,
+    latch_moves: Receiver<()>,
+    attached: Option<CaudraId>,
+    sections: TabSections,
 }
 
 impl TabReports {
-    pub fn new(sources: TabReportSources) -> Self {
+    /// Follows `channels` for the attachment of the controller `attached` names.
+    pub fn new(channels: &TabReportChannels, attached: Option<CaudraId>) -> Self {
+        let (reconciled, reconcile) = channels.reconcile.follow();
+        let stop_latch = Arc::clone(&channels.stop_latch);
         let sections = WireTabSections {
             reports: 0,
-            stop_latch: sources.stop_latch.project(),
-            reconcile: None,
+            stop_latch: stop_latch.project(),
+            reconcile: reconciled.map(|report| report.project()),
             run_started: None,
         };
-        Self { sources, sections }
-    }
-
-    /// What a snapshot of the attachment carries, as of the last report drained.
-    pub fn sections(&self) -> &WireTabSections {
-        &self.sections
-    }
-
-    /// Every report the runtime made since the last call, numbered in the order taken, and
-    /// one for the stop latch when it moved.
-    pub fn drain(&mut self) -> Vec<WireTabReportFrame> {
-        let TabReportSources {
+        Self {
             reconcile,
-            delivery,
-            person_prompts,
-            run_starts,
+            delivery: channels.delivery.subscribe(),
+            person_prompts: channels.person_prompts.subscribe(),
+            run_starts: channels.run_starts.subscribe(),
+            latch_moves: stop_latch.watch(),
             stop_latch,
-        } = &self.sources;
-        let sections = &mut self.sections;
+            attached,
+            sections: TabSections(Arc::new(Mutex::new(sections))),
+        }
+    }
+
+    /// What a snapshot of the attachment carries, as of the last report taken.
+    pub fn sections(&self) -> TabSections {
+        self.sections.clone()
+    }
+
+    /// Every report the runtime made since the last taken, numbered in the order taken, and
+    /// one for the stop latch when it moved.
+    pub fn drain(&self) -> Vec<WireTabReportFrame> {
+        self.frames(None)
+    }
+
+    /// [`Self::drain`] once the runtime reported or the stop latch moved, pending for good once
+    /// the runtime can report nothing more. Dropped before it is ready, it takes no report.
+    pub async fn next(&self) -> Vec<WireTabReportFrame> {
+        loop {
+            let frames = self.frames(Some(self.heard().await));
+            if !frames.is_empty() {
+                return frames;
+            }
+        }
+    }
+
+    async fn heard(&self) -> Heard {
+        future::or(
+            future::or(
+                heard(&self.reconcile, Heard::Reconcile),
+                heard(&self.run_starts, Heard::RunStarted),
+            ),
+            future::or(
+                future::or(
+                    heard(&self.delivery, Heard::Delivery),
+                    heard(&self.person_prompts, Heard::PersonPrompt),
+                ),
+                heard(&self.latch_moves, |()| Heard::LatchMoved),
+            ),
+        )
+        .await
+    }
+
+    fn frames(&self, heard: Option<Heard>) -> Vec<WireTabReportFrame> {
+        let (mut reconciled, mut started, mut delivered, mut prompted) = (None, None, None, None);
+        match heard {
+            Some(Heard::Reconcile(report)) => reconciled = Some(report),
+            Some(Heard::RunStarted(run)) => started = Some(run),
+            Some(Heard::Delivery(report)) => delivered = Some(report),
+            Some(Heard::PersonPrompt(controller)) => prompted = Some(controller),
+            Some(Heard::LatchMoved) | None => {}
+        }
+        let mut sections = self.sections.held();
         let mut reports = Vec::new();
-        for report in reconcile.try_iter() {
+        for report in reconciled.into_iter().chain(self.reconcile.try_iter()) {
             let report = report.project();
             sections.reconcile = Some(report.clone());
             reports.push(WireTabReport::Reconcile(report));
         }
-        for run in run_starts.try_iter() {
+        for run in started.into_iter().chain(self.run_starts.try_iter()) {
             let run = run.project();
             sections.run_started = Some(run.clone());
             reports.push(WireTabReport::RunStarted(run));
         }
         reports.extend(
-            delivery
-                .try_iter()
+            delivered
+                .into_iter()
+                .chain(self.delivery.try_iter())
                 .map(|report| WireTabReport::Delivery(report.project())),
         );
         reports.extend(
-            person_prompts
-                .try_iter()
+            prompted
+                .into_iter()
+                .chain(self.person_prompts.try_iter())
                 .map(|controller| WireTabReport::PersonPrompt {
-                    controller: controller.project(),
+                    controller: controller
+                        .filter(|controller| Some(controller.id) != self.attached)
+                        .project(),
                 }),
         );
-        let latch = stop_latch.project();
+        self.latch_moves.drain();
+        let latch = self.stop_latch.project();
         if latch != sections.stop_latch {
             sections.stop_latch = latch;
             reports.push(WireTabReport::StopLatch(latch));
@@ -271,13 +416,20 @@ impl TabReports {
     }
 }
 
+/// What `receiver` hands next, as `as_heard` names it, pending for good once nothing can send.
+async fn heard<T>(receiver: &Receiver<T>, as_heard: impl FnOnce(T) -> Heard) -> Heard {
+    match receiver.recv_async().await {
+        Ok(value) => as_heard(value),
+        Err(_) => future::pending().await,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
     use std::time::Instant;
 
     use caudra_storage::id::CaudraId;
-    use flume::Sender;
     use serde_json::{Value, json};
     use test_case::test_case;
 
@@ -298,35 +450,14 @@ mod tests {
     const SECTION_UNCHANGED: &str = "the reports after the snapshot must change every section";
     const STARTER_LOST: &str = "a run start must say who started the run";
     const REPORT_UNSAMPLED: &str = "every tab report variant must have a round-trip sample";
+    const DELIVERY_DIVERGED: &str = "a tab must hear each report as the host's runtime made it";
+    const RECONCILE_UNLEARNED: &str = "an attachment must learn the reconcile reported before it";
+    const OWN_PROMPT_NAMED: &str = "a prompt the attachment's own controller queued is its own";
+    const CLEARED_LATCH_UNHEARD: &str = "a latch a later stop cleared must reach the attachment";
 
-    struct Runtime {
-        reconcile: Sender<ReconcileReport>,
-        delivery: Sender<DeliveryReport>,
-        person_prompts: Sender<Option<Controller>>,
-        run_starts: Sender<InteractiveRun>,
-        stop_latch: Arc<StopLatch>,
-    }
-
-    fn attached() -> (Runtime, TabReports) {
-        let (reconcile, reconcile_reports) = flume::bounded(1);
-        let (delivery, delivery_reports) = flume::unbounded();
-        let (person_prompts, prompted) = flume::unbounded();
-        let (run_starts, runs) = flume::unbounded();
-        let stop_latch = Arc::new(StopLatch::default());
-        let reports = TabReports::new(TabReportSources {
-            reconcile: reconcile_reports,
-            delivery: delivery_reports,
-            person_prompts: prompted,
-            run_starts: runs,
-            stop_latch: Arc::clone(&stop_latch),
-        });
-        let runtime = Runtime {
-            reconcile,
-            delivery,
-            person_prompts,
-            run_starts,
-            stop_latch,
-        };
+    fn attached() -> (TabReportChannels, TabReports) {
+        let runtime = TabReportChannels::default();
+        let reports = TabReports::new(&runtime, None);
         (runtime, reports)
     }
 
@@ -361,19 +492,18 @@ mod tests {
     /// The sections a front end took at a snapshot, those folded with every frame drained
     /// before and after it, and the host's truth once every report was drained.
     fn folded_and_held() -> (Value, Value, Value) {
-        let (runtime, mut reports) = attached();
-        runtime.run_starts.send(run(FIRST_RUN)).expect("open");
+        let (runtime, reports) = attached();
+        runtime.run_starts.publish(&run(FIRST_RUN));
         runtime.stop_latch.settle_for_test(false);
         let mut frames = reports.drain();
-        let at_snapshot = reports.sections().clone();
+        let at_snapshot = reports.sections().load();
 
-        runtime.reconcile.send(reconciled()).expect("open");
-        runtime.run_starts.send(run(LATER_RUN)).expect("open");
+        runtime.reconcile.publish(&reconciled());
+        runtime.run_starts.publish(&run(LATER_RUN));
         runtime
             .delivery
-            .send(DeliveryReport::StopFailed(ERROR.to_owned()))
-            .expect("open");
-        runtime.person_prompts.send(None).expect("open");
+            .publish(&DeliveryReport::StopFailed(ERROR.to_owned()));
+        runtime.person_prompts.publish(&None);
         runtime.stop_latch.settle_for_test(true);
         frames.extend(reports.drain());
 
@@ -420,7 +550,7 @@ mod tests {
 
     #[test]
     fn a_failed_stop_latches_the_section() {
-        let (runtime, mut reports) = attached();
+        let (runtime, reports) = attached();
         runtime.stop_latch.settle_for_test(false);
         let frames = reports.drain();
         assert_eq!(runtime.stop_latch.refusal(), Some(STOP_FAILED_REFUSAL));
@@ -431,6 +561,112 @@ mod tests {
                 report: WireTabReport::StopLatch(WireStopLatch { failed: true }),
             }]
         ));
+    }
+
+    fn controller(label: &str) -> Controller {
+        Controller {
+            id: CaudraId::generate(),
+            label: label.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_later_attachment_learns_the_last_reconcile() {
+        let runtime = TabReportChannels::default();
+        runtime.reconcile.publish(&reconciled());
+
+        let reports = TabReports::new(&runtime, None);
+
+        assert_eq!(
+            json(&reports.sections().load().reconcile),
+            json(&Some(reconciled().project())),
+            "{RECONCILE_UNLEARNED}"
+        );
+        assert!(reports.drain().is_empty(), "{RECONCILE_UNLEARNED}");
+    }
+
+    #[test]
+    fn a_prompt_of_the_attachments_own_controller_reports_as_its_own() {
+        let runtime = TabReportChannels::default();
+        let own = controller(ASKER);
+        let other = controller(AUTOMATION);
+        let reports = TabReports::new(&runtime, Some(own.id));
+        runtime.person_prompts.publish(&Some(own));
+        runtime.person_prompts.publish(&Some(other.clone()));
+
+        let named: Vec<Value> = reports
+            .drain()
+            .iter()
+            .map(|frame| json(&frame.report))
+            .collect();
+
+        assert_eq!(
+            named,
+            [
+                json(&WireTabReport::PersonPrompt { controller: None }),
+                json(&WireTabReport::PersonPrompt {
+                    controller: Some(other).project()
+                }),
+            ],
+            "{OWN_PROMPT_NAMED}"
+        );
+    }
+
+    #[test]
+    fn a_cleared_latch_wakes_the_attachment() {
+        let (runtime, reports) = attached();
+        runtime.stop_latch.settle_for_test(false);
+        reports.drain();
+        runtime.stop_latch.settle_for_test(true);
+
+        let frames = smol::block_on(reports.next());
+
+        assert!(
+            matches!(
+                frames.as_slice(),
+                [WireTabReportFrame {
+                    sequence: 2,
+                    report: WireTabReport::StopLatch(WireStopLatch { failed: false }),
+                }]
+            ),
+            "{CLEARED_LATCH_UNHEARD}"
+        );
+    }
+
+    /// Every report a host's attachment takes, delivered to a front end's tab, reaches the tab
+    /// as the host's runtime made it.
+    #[test]
+    fn every_report_delivered_reaches_the_tab_as_the_host_made_it() {
+        let (host, at_host) = attached();
+        let tab = TabReportChannels::default();
+        let at_tab = TabReports::new(&tab, None);
+        host.reconcile.publish(&reconciled());
+        host.run_starts.publish(&run(FIRST_RUN));
+        host.delivery
+            .publish(&DeliveryReport::StopFailed(ERROR.to_owned()));
+        host.person_prompts.publish(&Some(controller(ASKER)));
+        host.stop_latch.settle_for_test(false);
+
+        let sent = at_host.drain();
+        for frame in &sent {
+            tab.deliver(frame.report.clone()).unwrap();
+        }
+        let heard = at_tab.drain();
+
+        let reports = |frames: &[WireTabReportFrame]| -> Vec<Value> {
+            frames
+                .iter()
+                .map(|frame| {
+                    let mut report = json(&frame.report);
+                    if let Some(running_for) = report.pointer_mut("/body/running_for") {
+                        *running_for = Value::Null;
+                    }
+                    report
+                })
+                .collect()
+        };
+        assert_eq!(sent.len(), WireTabReport::VARIANTS.len());
+        assert_eq!(reports(&heard), reports(&sent), "{DELIVERY_DIVERGED}");
     }
 
     fn every_report() -> Vec<WireTabReport> {

@@ -65,6 +65,7 @@ use crate::code::render::RenderHost;
 use crate::code::resume as interrupted_code;
 use crate::context::{ContextKey, ContextStore};
 use crate::memory::compactor::Ledger;
+use crate::native::TabReportChannels;
 use crate::peers::{PeerDescriptor, PeerSession, WORK_POLL};
 use crate::permissions::PermissionManager;
 use crate::prompt::profile::BUILTIN_PROFILE_NAME;
@@ -852,6 +853,7 @@ pub(super) async fn spawn_prepared_session(
         #[cfg(debug_assertions)]
         asides: Some(aside.clone()),
     };
+    let tab_reports = TabReportChannels::of(&params.tab, Arc::clone(&shares.stop_latch));
     let owed = OwedRuntimes {
         background_enabled,
         state_dir: state_dir.clone(),
@@ -1170,7 +1172,7 @@ pub(super) async fn spawn_prepared_session(
         restore_guard: params.tab.restore_guard.clone(),
         vacate_hook: params.tab.vacate_hook.clone(),
         submission_refusal: host_submission_refusal,
-        person_prompts: params.tab.person_prompts.clone(),
+        tab_reports,
         tab_driven: tab_routes,
         mode_route,
         transition_tx,
@@ -2276,7 +2278,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 .await;
             }
             Err(error) => {
-                owe_save(retry, &error, work_stop.reports.as_ref());
+                owe_save(retry, &error, &work_stop.reports);
                 *owed_save = Some((owed_run, owed_workflow));
             }
         }
@@ -3468,7 +3470,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 let _ = EventSender::new(raw_tx.clone(), *run_id).send(AgentEvent::Error {
                     message: format!("{PERSIST_FAILED}: {error}"),
                 });
-                owe_save(retry, &error.to_string(), work_stop.reports.as_ref());
+                owe_save(retry, &error.to_string(), &work_stop.reports);
             }
             saved = Some(stored.is_ok());
         }
@@ -3677,8 +3679,6 @@ mod tests {
         ScriptRunner, install,
     };
     use crate::context::ContextReadiness;
-    #[cfg(debug_assertions)]
-    use crate::headless::Refuse;
     use crate::headless::params::TabRuntime;
     use crate::headless::test_support::{
         ANSWER, ARM_ALWAYS, ARMED_TRIGGER, ASIDE_QUESTION, AUTOMATION_MESSAGE, AutomatedSession,
@@ -3707,6 +3707,8 @@ mod tests {
         told, tool_done, transition, trust_and_start, turn_events, turn_run_id, unoffered_call,
         user_texts, vacate_async, wait_for_run, wait_for_turn, within,
     };
+    #[cfg(debug_assertions)]
+    use crate::headless::{Broadcast, Refuse};
     use crate::headless::{SessionStore, SubmissionRefusal, Submitting, stored_mode};
     use crate::mcp::start_with_config;
     use crate::peers::PeerHost;
@@ -6400,8 +6402,7 @@ mod tests {
     fn a_controller_prompt_tells_the_tab(text: &str, stop_failed: bool) -> bool {
         let (_temp, mut handle, _cancel) = control_handle();
         let _queue = handle.take_queue();
-        let (prompted, person_prompts) = flume::bounded(1);
-        handle.person_prompts = Some(prompted);
+        let person_prompts = handle.tab_reports.person_prompts.subscribe();
         if stop_failed {
             let latch = StopLatch::default();
             latch.settle_for_test(false);
@@ -10834,9 +10835,10 @@ mod tests {
     #[test]
     fn a_prompt_ends_the_save_backoff() {
         smol::block_on(async {
-            let (reports, received) = flume::unbounded();
+            let reports = Broadcast::default();
+            let received = reports.subscribe();
             let session = tab_session(TabRuntime {
-                delivery_reports: Some(reports),
+                delivery_reports: reports,
                 ..TabRuntime::default()
             });
             let (responses, rx) = flume::unbounded();

@@ -21,7 +21,7 @@ use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{PermissionMode, SessionLease, StoredMode};
 use caudra_workflow::{WorkflowError, WorkflowRequest};
 use caudra_workspace::{DirectoryNavigation, WorkspaceCursor, WorkspaceSession};
-use flume::{Receiver, SendError, Sender, TrySendError};
+use flume::{Receiver, SendError, TrySendError};
 #[cfg(debug_assertions)]
 use serde_json::Value;
 use smol::Task;
@@ -50,6 +50,7 @@ use crate::background::{BackgroundTasks, GuidanceAttachments, SessionWork, guida
 use crate::cancel::{CancelMap, CancelToken};
 use crate::context::ContextStore;
 use crate::learning::LearnerHandle;
+use crate::native::TabReportChannels;
 use crate::permissions::PermissionManager;
 use crate::restart::{HeldNotice, RestoredInterruption};
 #[cfg(debug_assertions)]
@@ -61,15 +62,14 @@ use crate::session::choice::{PlanPlace, Reasoning};
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
     CancelOutcome, CancelTarget, ClientState, ContinuationOutcome, ControlCapabilities,
-    ControlError, ControlReply, Controller, Departed, EMPTY_PROMPT_ERR, FORK_WHILE_CANCELLING,
-    ForkInto, ForkedSession, GoalAdmission, GoalRequest, LearnerControl, Leave, LiveCommand,
-    LiveControl, ModeModel, ModeSelected, PLAN_TARGET_ERR, QUESTION_WAITING, QueueAdmission,
-    QueueControl, QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest,
-    QueuedMessage, RemoteDirectoryChange, RestoreOutcome, RunControl, SessionCommand,
-    SessionControl, SessionModel, SessionRequest, TASK_UNAVAILABLE, TaskControl, TaskFuture,
-    TaskGuideReceipt, TaskGuideState, TaskOperation, TaskSwitched, TaskTarget, Transition,
-    UnsupportedControl, VacateHook, VacateRequest, WorkflowControl, WorkflowFuture,
-    WorkspaceRebindTarget,
+    ControlError, ControlReply, Departed, EMPTY_PROMPT_ERR, FORK_WHILE_CANCELLING, ForkInto,
+    ForkedSession, GoalAdmission, GoalRequest, LearnerControl, Leave, LiveCommand, LiveControl,
+    ModeModel, ModeSelected, PLAN_TARGET_ERR, QUESTION_WAITING, QueueAdmission, QueueControl,
+    QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueuedMessage,
+    RemoteDirectoryChange, RestoreOutcome, RunControl, SessionCommand, SessionControl,
+    SessionModel, SessionRequest, TASK_UNAVAILABLE, TaskControl, TaskFuture, TaskGuideReceipt,
+    TaskGuideState, TaskOperation, TaskSwitched, TaskTarget, Transition, UnsupportedControl,
+    VacateHook, VacateRequest, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
 use crate::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use crate::session::peer_steward::PeerSlot;
@@ -257,8 +257,8 @@ pub struct InteractiveHandle {
     pub(super) vacate_hook: Option<Arc<dyn VacateHook>>,
     /// See [`TabRuntime::submission_refusal`].
     pub(super) submission_refusal: Option<SubmissionRefusal>,
-    /// See [`TabRuntime::person_prompts`].
-    pub(super) person_prompts: Option<Sender<Option<Controller>>>,
+    /// Where the session reports to the tab that shows it, and to each link that joins it.
+    pub(super) tab_reports: TabReportChannels,
     /// Whether a tab drives the session, which then answers as the tab did: it refuses a
     /// system prompt or directory switch while a question waits, so the question stays
     /// answerable once, and its forks keep their item ids.
@@ -774,6 +774,11 @@ impl InteractiveHandle {
         self.work.workflow()
     }
 
+    /// Where the session reports to the tab that shows it, which each link to it follows too.
+    pub fn tab_reports(&self) -> &TabReportChannels {
+        &self.tab_reports
+    }
+
     /// The session's workflow and automation runtimes and the binding of its background tasks,
     /// which the session alone starts.
     pub fn runtimes(&self) -> SessionRuntimes {
@@ -924,10 +929,8 @@ impl InteractiveHandle {
                             run_id: next_run,
                         }),
                 };
-                if outcome.is_ok()
-                    && let Some(person_prompts) = &self.person_prompts
-                {
-                    let _ = person_prompts.try_send(prompter);
+                if outcome.is_ok() {
+                    self.tab_reports.person_prompts.publish(&prompter);
                 }
                 let outcome = match outcome {
                     Err(ControlError::Closed) => Ok(QueueOutcome::Refused(QueueRefusal::Closed)),
@@ -1116,7 +1119,7 @@ impl InteractiveHandle {
             restore_guard: None,
             vacate_hook: None,
             submission_refusal: None,
-            person_prompts: None,
+            tab_reports: TabReportChannels::default(),
             tab_driven: false,
             mode_route: Arc::default(),
             transition_tx,

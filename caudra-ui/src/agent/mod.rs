@@ -12,7 +12,9 @@ use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::{BackgroundTasks, BackgroundTransition};
 use caudra_agent::context::{ContextKey, ContextStore};
-use caudra_agent::headless::{InteractiveRun, RunStarts, SessionShares, SubmissionRefusal};
+use caudra_agent::headless::{
+    Broadcast, InteractiveRun, RunStarts, SessionShares, SubmissionRefusal,
+};
 use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::changes::ReconcileReport;
 pub(crate) use caudra_agent::session::control::AgentCommand;
@@ -277,12 +279,12 @@ impl Attaching {
         let run_starts = tab.runtime.run_starts.subscribe();
         #[cfg(test)]
         let run_publisher = tab.runtime.run_starts.clone();
-        let (prompted, person_prompts) = flume::unbounded();
-        tab.runtime.person_prompts = Some(prompted);
-        let (reconciled, reconcile_reports) = flume::bounded(1);
-        tab.runtime.reconcile_reports = Some(reconciled);
-        let (reported, delivery_reports) = flume::unbounded();
-        tab.runtime.delivery_reports = Some(reported);
+        tab.runtime.person_prompts = Broadcast::default();
+        let person_prompts = tab.runtime.person_prompts.subscribe();
+        tab.runtime.reconcile_reports = Broadcast::default();
+        let reconcile_reports = tab.runtime.reconcile_reports.subscribe();
+        tab.runtime.delivery_reports = Broadcast::default();
+        let delivery_reports = tab.runtime.delivery_reports.subscribe();
         Self {
             mcp_handle,
             mcp_config_errors,
