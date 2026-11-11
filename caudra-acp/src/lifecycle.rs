@@ -1364,6 +1364,7 @@ impl Starter<'_> {
             published: false,
             stop_fence: None,
             current_mode: mode,
+            told_mode: methods::MODE_BUILD,
             plan: None,
             model,
             thinking: launch.thinking,
@@ -1377,7 +1378,15 @@ impl Starter<'_> {
             pending,
             outbound,
             remote,
-            runtime: SessionView::from(&runtime),
+            runtime: SessionView {
+                host_lua: self
+                    .ctx
+                    .tab
+                    .as_ref()
+                    .and_then(|tab| tab.host_lua.clone())
+                    .or_else(|| runtime.host_lua.clone()),
+                ..SessionView::from(&runtime)
+            },
             model_policy: Arc::clone(&self.ctx.params.model_policy),
             btw: Btw::default(),
         };
@@ -1399,7 +1408,7 @@ pub(crate) fn load_response(state: &mut SessionState, model_specs: &[String]) ->
     }
     AgentResponse::LoadSessionResponse(
         methods::load_session_response()
-            .modes(methods::mode_state(state.mode_id()))
+            .modes(state.hand_over_mode())
             .config_options(state.hand_over_options(model_specs))
             .meta(meta),
     )
@@ -1426,7 +1435,7 @@ fn resume_leaving_notice(state: &mut SessionState, model_specs: &[String]) -> Ag
 fn resume(state: &mut SessionState, model_specs: &[String], tells: bool) -> AgentResponse {
     AgentResponse::ResumeSessionResponse(
         ResumeSessionResponse::new()
-            .modes(methods::mode_state(state.mode_id()))
+            .modes(state.hand_over_mode())
             .config_options(state.hand_over_options(model_specs))
             .meta(methods::session_meta(
                 state,
@@ -1463,7 +1472,7 @@ fn fork_response(state: &mut SessionState, model_specs: &[String]) -> AgentRespo
     AgentResponse::ForkSessionResponse(
         ForkSessionResponse::new(state.id())
             .meta(methods::session_meta(state, None))
-            .modes(methods::mode_state(state.mode_id()))
+            .modes(state.hand_over_mode())
             .config_options(state.hand_over_options(model_specs)),
     )
 }

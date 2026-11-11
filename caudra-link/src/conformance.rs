@@ -42,6 +42,7 @@ use crate::{
     handshake::HANDSHAKE_DEADLINE,
     identity::{Encoded, Locator, random_id},
     invitation::Invitations,
+    testing::{awaiting_close_advisory, on_awaiting_close_advisory},
     transport::{Frames, RecordCodec, WebSocketTransport, memory_pair},
 };
 
@@ -78,6 +79,11 @@ const POLICY_FIELD: &str = "policy";
 const LINK_DISABLED_REASON: &str = "linking turned off in the TUI";
 const LINK_DISABLED_WIRE: &str = "\"link_disabled\"";
 const WS_POLICY_CLOSE: u16 = 1008;
+const SAVED_SESSION: &str = "session";
+/// Well inside the close deadline, which the manual clock never reaches.
+const BEFORE_THE_CLOSE_DEADLINE: Duration = HANDSHAKE_DEADLINE.checked_div(2).unwrap();
+const ENDED_UNADVISED: &str = "an unadvised end must wait for the close advisory";
+const NEVER_WOKEN: &str = "a read awaiting a close advisory outlived its link";
 
 fn private_tempdir() -> io::Result<TempDir> {
     let mut builder = Builder::new();
@@ -856,6 +862,21 @@ fn changed_reads_back_as_it_was_sent() {
     assert_eq!(Message::decode(&encoded).unwrap(), message);
 }
 
+#[test]
+fn saved_reads_back_as_it_was_sent() {
+    let message = Message::Saved {
+        session: SAVED_SESSION.into(),
+    };
+
+    let encoded = message.encode().unwrap();
+
+    assert_eq!(
+        serde_json::from_slice::<Value>(&encoded).unwrap(),
+        json!({ "v": WIRE_VERSION, "type": "saved", "session": SAVED_SESSION })
+    );
+    assert_eq!(Message::decode(&encoded).unwrap(), message);
+}
+
 #[test_case(&[(2, "a"), (3, "b")], (3, "b"); "a_newer_one_replaces_the_queued_one")]
 #[test_case(&[(3, "a"), (2, "b")], (3, "a"); "an_older_one_is_dropped")]
 #[test_case(&[(2, "a"), (2, "b")], (2, "a"); "an_equal_one_is_dropped")]
@@ -1437,6 +1458,74 @@ async fn fin_and_reset_without_advisory_are_failures(transport: TransportCase) {
     })
     .await
     .unwrap();
+}
+
+/// Why `read` failed, as the link error it carries.
+fn close_code(read: io::Result<usize>) -> Option<CloseCode> {
+    read.err()?
+        .get_ref()?
+        .downcast_ref::<LinkError>()
+        .map(LinkError::close_code)
+}
+
+/// `waited`'s output, or a panic with `failure` once `bound` passes. The
+/// bound is polled first, unlike `timeout`, so a future that finishes only
+/// because the bound's own wake polled it again still fails.
+async fn within<F: Future + Unpin>(bound: Duration, failure: &str, waited: F) -> F::Output {
+    match select(Box::pin(tokio::time::sleep(bound)), waited).await {
+        Either::Left(_) => panic!("{failure} within {bound:?}"),
+        Either::Right((output, _)) => output,
+    }
+}
+
+/// A read waiting out the close deadline for an advisory ends as soon as
+/// its link closes, with the error any later read of that link gets.
+#[tokio::test]
+async fn a_read_awaiting_a_close_advisory_ends_once_its_link_is_lost() {
+    let fixture = Fixture::new();
+    let (node, hub) = fixture.pair(&TransportCase::Memory).await.unwrap();
+    let running = running_with_clock(node, hub, Box::new(ManualClock::new())).await;
+    let (mut node, hub) = channel_pair(&running.node, &running.hub).await;
+    let awaiting = awaiting_close_advisory(node.id());
+    let mut buffer = [0; 1];
+
+    drop(hub);
+    let mut read = Box::pin(node.read(&mut buffer));
+    if let Either::Right(_) = select(awaiting, read.as_mut()).await {
+        panic!("{ENDED_UNADVISED}");
+    }
+    running.hub_driver.abort();
+    let ended = within(BEFORE_THE_CLOSE_DEADLINE, NEVER_WOKEN, read).await;
+
+    assert_eq!(close_code(ended), Some(CloseCode::LinkLost));
+    assert_eq!(
+        close_code(node.read(&mut buffer).await),
+        Some(CloseCode::LinkLost)
+    );
+}
+
+/// A link's driver drops its streams before it marks the link closed, so a
+/// read can see its stream end while the link is open and find the link
+/// closed by the time it would wait. It fails as lost, not as unadvised.
+#[tokio::test]
+async fn a_read_whose_link_closes_as_it_begins_awaiting_an_advisory_fails_as_lost() {
+    let fixture = Fixture::new();
+    let (node, hub) = fixture.pair(&TransportCase::Memory).await.unwrap();
+    let running = running_with_clock(node, hub, Box::new(ManualClock::new())).await;
+    let (mut node, hub) = channel_pair(&running.node, &running.hub).await;
+    let link = running.node.clone();
+    on_awaiting_close_advisory(node.id(), move || link.close(CloseCode::LinkLost));
+    let mut buffer = [0; 1];
+
+    drop(hub);
+    let ended = within(
+        BEFORE_THE_CLOSE_DEADLINE,
+        NEVER_WOKEN,
+        node.read(&mut buffer),
+    )
+    .await;
+
+    assert_eq!(close_code(ended), Some(CloseCode::LinkLost));
 }
 
 #[test]

@@ -13,9 +13,11 @@ use axum::{Extension, Json};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_link::CloseCode as LinkCloseCode;
+use caudra_storage::id::CaudraId;
 use futures_lite::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
+use futures_util::future::BoxFuture;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use http::header::{
     CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL,
@@ -143,7 +145,22 @@ pub trait AcpConnector: HostSessions {
     /// returned `Ok` in time, so no server that starts next finds sessions
     /// still running.
     fn shutdown(&self) -> Result<(), AcpStopError>;
+
+    /// Joins the running `session` for a native client the hub names
+    /// `controller`, answering what serves the client's channel once the
+    /// host admitted it, or why it refused. `None` from a host that serves
+    /// no native client.
+    fn join_native(&self, _session: CaudraId, _controller: String) -> Option<NativeJoin> {
+        None
+    }
 }
+
+/// Serves one native channel, its frames in on the input and out on the
+/// output, until either ends.
+pub type NativeServing = Box<dyn FnOnce(AcpInput, AcpOutput) -> BoxFuture<'static, ()> + Send>;
+/// A host's join of a session for a native client: what serves the client,
+/// or why the host refused it.
+pub type NativeJoin = BoxFuture<'static, Result<NativeServing, String>>;
 
 /// How many sockets may be open, how large a message each may take and
 /// send, how much each queues, how long each waits for its page, and how

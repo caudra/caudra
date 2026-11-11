@@ -5,29 +5,47 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
 use arc_swap::ArcSwapOption;
-use caudra_agent::AgentMode;
-use caudra_agent::StoredSession;
 use caudra_agent::headless::TabRuntime;
+use caudra_agent::native::{
+    BUFFER_CLICK_ACTION, NATIVE_FRAME_BYTES, WireBoundaryFrame, WireEvent, WireFrame, WireFrameRef,
+    WireValueRef,
+};
 use caudra_agent::session::changes::{ChangeServiceFactory, ChangeStores};
-use caudra_agent::session::{NativeSubscription, SessionEvents};
+use caudra_agent::session::choice::ModelChoice;
+use caudra_agent::session::control::{ControlError, ControlReply, ForkedSession, SessionCommand};
+use caudra_agent::session::{
+    NativeSubscription, SessionEvents, SessionSelection, SessionStateChange,
+};
 use caudra_agent::types::{AgentEvent, HOST_EVENT_RUN_ID};
+use caudra_agent::{AgentMode, PromptAdmission, StoredSession};
+use caudra_config::ModelPolicy;
+use caudra_link::Channel;
+use caudra_providers::Timeouts;
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
-use caudra_storage::sessions::SessionLease;
+use caudra_storage::sessions::{PermissionMode, SessionLease};
 use flume::{Receiver, Sender};
-use smol::{Timer, future};
+use futures::io::AsyncReadExt;
+use smol::{Task, Timer, future};
 use test_case::test_case;
 
-use super::native::PROJECT;
-use super::{Host, params};
+use super::native::{PROJECT, PROMPT, REPLY, queue, said, texts_until_reply};
+use super::{Host, Reply, params};
 use crate::AcpParams;
 use crate::errors::NOT_SERVED;
 use crate::lifecycle::STOP_WITHIN;
 use crate::locked;
+use crate::native::{
+    BUFFER_ACTION_INTENT, HostLua, LinkControllers, NO_HOST_LUA, NativeLink, OperationId,
+    Resolving, WireChannelFrame, WireChunk, WireControlError, WireOperation, WireOutcome,
+    WirePrompt, WireQuery, WireRead, WireRequest, WireResult, read_frame, write_frame,
+};
 use crate::owner::NativeAttachment;
+use crate::policy::{ABOVE_CAP, ConnectionPolicy, PolicySource, RemotePolicy};
 use crate::server::{CONNECTION_BUDGET_BYTES, Open, TabParams};
 use crate::tabs::Publication;
-use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC};
+use crate::test_link::{MemoryLink, native_channels};
+use crate::test_support::{FRAME_TIMEOUT, OFFLINE_SPEC, SELECTED_SPEC};
 
 const BEFORE_SUBSCRIBING: usize = 8;
 const RACING: usize = 256;
@@ -42,10 +60,26 @@ const JOINED_WITHDRAWN: &str =
     "a join is refused when the tab withdrew its session between admission and subscription";
 const PRIVATE_JOINED: &str = "a session the host does not serve is absent to a join";
 const CLAIMED: &str = "a join never claims the session's change records with what it hands in";
+const CONTROLLER: &str = "laptop";
+const STREAMED: &str = "streamed across the link";
+const UNREADABLE: &str = "the host sent a frame its client cannot read";
+const CHANNEL_ENDED: &str = "the host ended the channel";
+const NEVER_FRAMED: &str = "the host sent no frame in time";
+const SNAPSHOT_FIRST: &str = "a link's first frame is the session's snapshot";
+const RELEASED_EARLY: &str = "the link let go of a frame its client was still reading";
+const STILL_SERVING: &str = "the node kept serving a link its hub let go of";
+const NOT_AS_IN_PROCESS: &str = "an intent across a link ran otherwise than its front end's";
+const NEVER_ANSWERED: &str = "the session answered its front end's command";
+const NO_SELECTION: &str = "the session announces a pick to every controller";
+const THINKING_OFF: &str = "off";
+const TASK: &str = "toolu_absent";
+const CLICKED_BUFFER: u64 = 7;
+const CLICKED_ROW: usize = 3;
+const UNOFFERED_ACTION: &str = "unoffered";
 
 /// How the host serves the session a client joins.
 #[derive(Clone, Copy)]
-enum Serving {
+pub(super) enum Serving {
     /// A host serving no tabs, which serves every session it runs.
     Spawned,
     /// A host serving tabs, which serves a tab's session while the tab publishes it.
@@ -81,7 +115,7 @@ impl HeldJoins {
     }
 }
 
-fn host(serving: Serving, adjust: impl FnOnce(&mut AcpParams)) -> Host {
+pub(super) fn host(serving: Serving, adjust: impl FnOnce(&mut AcpParams)) -> Host {
     match serving {
         Serving::Spawned => Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
             let mut params = params(SELECTED_SPEC, models);
@@ -107,32 +141,35 @@ fn opened(host: &Host, serving: Serving, cwd: &Path) -> (NativeAttachment, Optio
 
 /// A tab's session never stored, which the host runs unpublished in a slot.
 fn tab(host: &Host, cwd: &Path) -> NativeAttachment {
+    tab_asking(host, cwd, TabParams::default())
+}
+
+/// [`tab`], for a tab that asks `params` of its session.
+fn tab_asking(host: &Host, cwd: &Path, params: TabParams) -> NativeAttachment {
     let session = StoredSession::new(SELECTED_SPEC, &cwd.to_string_lossy());
     let lease = Arc::new(SessionLease::acquire(&StateDir::resolve().unwrap(), session.id).unwrap());
-    open(
-        host,
-        Open::Attach {
-            session: Box::new(session),
-            lease,
-            cwd: cwd.into(),
-            plan: None,
-        },
-    )
+    let open = Open::Attach {
+        session: Box::new(session),
+        lease,
+        cwd: cwd.into(),
+        plan: None,
+    };
+    smol::block_on(host.host.open_native(open, params)).unwrap()
 }
 
 fn open(host: &Host, open: Open) -> NativeAttachment {
     smol::block_on(host.host.open_native(open, TabParams::default())).unwrap()
 }
 
-fn publish(host: &Host, id: CaudraId) -> Publication {
+pub(super) fn publish(host: &Host, id: CaudraId) -> Publication {
     smol::block_on(host.host.publisher().publish(id, AgentMode::Build)).unwrap()
 }
 
-fn session_of(attachment: &NativeAttachment) -> CaudraId {
+pub(super) fn session_of(attachment: &NativeAttachment) -> CaudraId {
     attachment.events.snapshot.session_id.unwrap()
 }
 
-fn join(host: &Host, session: CaudraId) -> Result<NativeAttachment, String> {
+pub(super) fn join(host: &Host, session: CaudraId) -> Result<NativeAttachment, String> {
     smol::block_on(
         host.host
             .open_native(Open::Running { session }, TabParams::default()),
@@ -325,5 +362,450 @@ fn a_join_never_claims_the_session_with_what_it_hands_in() {
         assert_eq!(refused, None);
         assert!(locked(&asked).is_empty(), "{CLAIMED}");
         assert!(recorder.load().is_none(), "{CLAIMED}");
+    });
+}
+
+/// What a hub's end of a native channel reads next, within [`FRAME_TIMEOUT`].
+pub(super) fn next_frame(hub: &mut Channel) -> WireChannelFrame {
+    smol::block_on(future::or(
+        async {
+            read_frame(hub)
+                .await
+                .expect(UNREADABLE)
+                .expect(CHANNEL_ENDED)
+        },
+        async {
+            Timer::after(FRAME_TIMEOUT).await;
+            panic!("{NEVER_FRAMED}");
+        },
+    ))
+}
+
+/// Asks `operation` as operation `op` over `hub`, answering what the host replied, past
+/// whatever frames came first.
+fn ask(hub: &mut Channel, op: u64, operation: WireOperation) -> WireResult {
+    let op = OperationId(op);
+    smol::block_on(write_frame(hub, &WireRequest { op, operation })).unwrap();
+    loop {
+        if let WireChannelFrame::Reply(reply) = next_frame(hub)
+            && reply.op == op
+        {
+            return reply.result;
+        }
+    }
+}
+
+/// Reads the whole JSON `reference` names, a chunk at a time, with operations from `op` on.
+fn read_held(hub: &mut Channel, mut op: u64, reference: &WireValueRef) -> String {
+    let mut json = String::new();
+    while json.len() < reference.length {
+        let read = WireRead::Value {
+            reference: reference.clone(),
+            start: json.len(),
+        };
+        let Ok(WireOutcome::Chunk {
+            chunk: Some(WireChunk::Value(chunk)),
+        }) = ask(hub, op, WireOperation::Read { read })
+        else {
+            panic!("{RELEASED_EARLY}");
+        };
+        json.push_str(&chunk.text);
+        op += 1;
+    }
+    json
+}
+
+/// The session `opener` runs, joined across an in-memory link held to `policy`, served on
+/// the node's end until the hub's end, which it answers, lets go.
+pub(super) fn joined_across_a_link(
+    host: &Host,
+    opener: &NativeAttachment,
+    policy: Option<PolicySource>,
+) -> (MemoryLink, Channel, Task<()>) {
+    let id = session_of(opener);
+    let link = NativeLink::admit(join(host, id).unwrap(), policy).unwrap();
+    let (running, hub, node) = native_channels(id.to_string());
+    let serving = smol::spawn(async move {
+        let (input, output) = node.split();
+        link.serve(
+            &LinkControllers::default(),
+            CONTROLLER.into(),
+            input,
+            output,
+        )
+        .await;
+    });
+    (running, hub, serving)
+}
+
+fn policy_capped_at(cap: PermissionMode) -> PolicySource {
+    Arc::new(move || RemotePolicy {
+        connection: ConnectionPolicy {
+            allow_new_sessions: false,
+            roots: Vec::new(),
+            max_permission_mode: cap.clone(),
+        },
+        paused: false,
+        enabled: true,
+    })
+}
+
+/// A client a link joined to a running session installs it from a snapshot, hears its events,
+/// reads a frame over the cap a chunk at a time, runs a control RPC with no intent, and has a
+/// buffer click refused by name, as its host runs no Lua (S3). Its link letting go ends the
+/// serving.
+#[test]
+fn a_client_joined_across_a_link_streams_reads_and_controls_the_session() {
+    super::isolated(|| {
+        let host = host(Serving::Spawned, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (opener, _) = opened(&host, Serving::Spawned, &cwd);
+        let events = opener.reads.events.clone();
+        let (running, mut hub, serving) = joined_across_a_link(&host, &opener, None);
+
+        let WireChannelFrame::Snapshot(snapshot) = next_frame(&mut hub) else {
+            panic!("{SNAPSHOT_FIRST}");
+        };
+        let boundary: WireBoundaryFrame = serde_json::from_str(snapshot.get()).unwrap();
+        say(&events, STREAMED);
+        let WireChannelFrame::Frame(streamed) = next_frame(&mut hub) else {
+            panic!("{NO_EVENT}");
+        };
+        let large = STREAMED.repeat(NATIVE_FRAME_BYTES / STREAMED.len() * 3);
+        say(&events, &large);
+        let WireChannelFrame::Frame(held) = next_frame(&mut hub) else {
+            panic!("{NO_EVENT}");
+        };
+        let WireFrameRef { frame: reference } = serde_json::from_str(held.get()).unwrap();
+        let read = read_held(&mut hub, 1, &reference);
+        let transcript = ask(
+            &mut hub,
+            u64::MAX - 2,
+            WireOperation::Read {
+                read: WireRead::Transcript {
+                    reference: boundary.snapshot.host.transcript,
+                    start: 0,
+                },
+            },
+        );
+        let queried = ask(
+            &mut hub,
+            u64::MAX - 1,
+            WireOperation::Query {
+                query: WireQuery::Context { task_id: None },
+            },
+        );
+        let clicked = ask(
+            &mut hub,
+            u64::MAX,
+            WireOperation::BufferAction {
+                buffer_id: 0,
+                action: BUFFER_CLICK_ACTION.into(),
+                row: 0,
+            },
+        );
+        drop((hub, running));
+        let served = smol::block_on(future::or(
+            async {
+                serving.await;
+                true
+            },
+            async {
+                Timer::after(FRAME_TIMEOUT).await;
+                false
+            },
+        ));
+        shut(host, opener);
+
+        let streamed: WireFrame = serde_json::from_str(streamed.get()).unwrap();
+        assert!(
+            matches!(&streamed.envelope.event, WireEvent::TextDelta { text } if text == STREAMED),
+            "{NO_EVENT}"
+        );
+        let read: WireFrame = serde_json::from_str(&read).unwrap();
+        assert!(
+            matches!(&read.envelope.event, WireEvent::TextDelta { text } if *text == large),
+            "{RELEASED_EARLY}"
+        );
+        assert!(
+            matches!(
+                transcript,
+                Ok(WireOutcome::Chunk {
+                    chunk: Some(WireChunk::Transcript(_))
+                })
+            ),
+            "{transcript:?}"
+        );
+        assert!(
+            matches!(queried, Ok(WireOutcome::Query { .. })),
+            "{queried:?}"
+        );
+        assert_eq!(
+            clicked,
+            Err(WireControlError::Refused {
+                message: format!("{BUFFER_ACTION_INTENT} {NO_HOST_LUA}"),
+            })
+        );
+        assert!(served, "{STILL_SERVING}");
+    });
+}
+
+/// R-4AINTENTS: a prompt across a link runs on the host as a tab's prompt does: the turn it
+/// starts asks the model what the same prompt from the tab asks it, and the session's clients
+/// hear the reply.
+#[test]
+fn a_remote_prompt_runs_the_turn_a_tab_prompt_runs() {
+    super::isolated(|| {
+        let host = host(Serving::Spawned, |_| {});
+        let client = host.connect();
+        let (cwd, script) = client.project(PROJECT);
+        let (opener, _) = opened(&host, Serving::Spawned, &cwd);
+        let mut heard = opener.events.snapshot.sequence;
+        let in_process_turn = |heard: &mut u64| {
+            queue(&opener, PROMPT, AgentMode::Build);
+            script.reply(Reply::Text(REPLY));
+            texts_until_reply(&opener.events, heard);
+            script.last_sent()
+        };
+        in_process_turn(&mut heard);
+        let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, None);
+
+        script.reply(Reply::Text(REPLY));
+        let prompted = ask(
+            &mut hub,
+            1,
+            WireOperation::QueueSubmit {
+                prompt: WirePrompt {
+                    text: PROMPT.into(),
+                    ..WirePrompt::default()
+                },
+                admission: PromptAdmission::Queue,
+            },
+        );
+        let turns = prompted.is_ok().then(|| {
+            let replied = texts_until_reply(&opener.events, &mut heard);
+            let remote = script.last_sent();
+            (replied, remote, in_process_turn(&mut heard))
+        });
+        drop((hub, running));
+        shut(host, opener);
+
+        assert!(prompted.is_ok(), "{prompted:?}");
+        let (replied, remote, in_process) = turns.unwrap();
+        assert_eq!(replied, [REPLY]);
+        assert_eq!(
+            said(&remote[remote.len() - 1..]),
+            said(&in_process[in_process.len() - 1..]),
+            "{NOT_AS_IN_PROCESS}"
+        );
+    });
+}
+
+/// What `opener`'s session answers `command` with, asked by the front end that opened it.
+fn in_process<T>(
+    opener: &NativeAttachment,
+    command: impl FnOnce(ControlReply<T>) -> SessionCommand,
+) -> Result<T, ControlError> {
+    let (reply, answered) = ControlReply::channel();
+    opener.control.request(command(reply).into())?;
+    answered.recv_timeout(FRAME_TIMEOUT).expect(NEVER_ANSWERED)
+}
+
+/// The next selection `events` hears the session announce.
+fn announced_selection(events: &NativeSubscription) -> SessionSelection {
+    loop {
+        let event = smol::block_on(future::or(
+            async { events.recv_sequenced_async().await.expect(NO_EVENT) },
+            async {
+                Timer::after(FRAME_TIMEOUT).await;
+                panic!("{NO_SELECTION}");
+            },
+        ));
+        if let AgentEvent::SessionState(change) = &event.envelope.event
+            && let SessionStateChange::Selection(selection) = change.as_ref()
+        {
+            return selection.clone();
+        }
+    }
+}
+
+/// R-4AINTENTS: a model pick, a task's settings change and a settings reload across a link run
+/// on the host as the same asks of the front end that opened the session do: the pick reaches
+/// every controller of the session, and the change resolves to what the front end's resolves to.
+#[test]
+fn remote_picks_and_settings_run_as_the_front_end_s_do() {
+    super::isolated(|| {
+        let host = host(Serving::Spawned, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (opener, _) = opened(&host, Serving::Spawned, &cwd);
+        let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, None);
+
+        let picked = ask(
+            &mut hub,
+            1,
+            WireOperation::CommitSelection {
+                spec: OFFLINE_SPEC.into(),
+                thinking: THINKING_OFF.into(),
+                fast: false,
+            },
+        );
+        let announced = picked.is_ok().then(|| announced_selection(&opener.events));
+        let switched = ask(
+            &mut hub,
+            2,
+            WireOperation::SwitchTask {
+                task_id: TASK.into(),
+                model: Some(OFFLINE_SPEC.into()),
+                thinking: None,
+            },
+        );
+        let change = smol::block_on(
+            ModelChoice::new(Arc::new(ModelPolicy::default()), Timeouts::default())
+                .change(Some(OFFLINE_SPEC.into()), None),
+        )
+        .unwrap();
+        let switched_in_process = in_process(&opener, |reply| SessionCommand::SwitchTask {
+            task_id: TASK.into(),
+            change: Box::new(change),
+            reply,
+        });
+        let reloaded = ask(&mut hub, 3, WireOperation::ReloadSettings);
+        drop((hub, running));
+        shut(host, opener);
+
+        assert_eq!(picked, Ok(WireOutcome::Done));
+        assert_eq!(
+            announced.map(|announced| (announced.model, announced.fast)),
+            Some((OFFLINE_SPEC.to_owned(), false))
+        );
+        assert_eq!(
+            switched,
+            switched_in_process
+                .map(|switched| WireOutcome::TaskSwitched {
+                    switched: switched.into(),
+                })
+                .map_err(WireControlError::from),
+            "{NOT_AS_IN_PROCESS}"
+        );
+        assert_eq!(reloaded, Ok(WireOutcome::Done));
+    });
+}
+
+/// The Lua of a tab's host, which records each click it runs and adopts each fork as the
+/// session it already is.
+#[derive(Default)]
+struct TabLua {
+    clicks: Mutex<Vec<(u64, usize)>>,
+    forks: Mutex<Vec<CaudraId>>,
+}
+
+impl HostLua for TabLua {
+    fn click(&self, buffer_id: u64, row: usize) -> Resolving<bool> {
+        locked(&self.clicks).push((buffer_id, row));
+        Box::pin(future::ready(Ok(true)))
+    }
+
+    fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId> {
+        let session = fork.session.id;
+        locked(&self.forks).push(session);
+        Box::pin(future::ready(Ok(session)))
+    }
+}
+
+/// R-4RLUA: a buffer click and a fork across a link reach the Lua of the tab whose host runs
+/// the session, as the tab's own click and fork do, and an action no buffer offers reaches
+/// nothing.
+#[test]
+fn a_remote_click_and_fork_reach_the_lua_of_the_tab_s_host() {
+    super::isolated(|| {
+        let host = host(Serving::PublishedTab, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let lua = Arc::new(TabLua::default());
+        let opener = tab_asking(
+            &host,
+            &cwd,
+            TabParams {
+                host_lua: Some(Arc::clone(&lua) as Arc<dyn HostLua>),
+                ..TabParams::default()
+            },
+        );
+        let publication = publish(&host, session_of(&opener));
+        let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, None);
+
+        let clicked = ask(
+            &mut hub,
+            1,
+            WireOperation::BufferAction {
+                buffer_id: CLICKED_BUFFER,
+                action: BUFFER_CLICK_ACTION.into(),
+                row: CLICKED_ROW,
+            },
+        );
+        let unoffered = ask(
+            &mut hub,
+            2,
+            WireOperation::BufferAction {
+                buffer_id: CLICKED_BUFFER,
+                action: UNOFFERED_ACTION.into(),
+                row: CLICKED_ROW,
+            },
+        );
+        let forked = ask(&mut hub, 3, WireOperation::Fork { item_id: None });
+        drop((hub, running, publication));
+        shut(host, opener);
+
+        assert_eq!(clicked, Ok(WireOutcome::Flag { value: true }));
+        assert_eq!(unoffered, Ok(WireOutcome::Flag { value: false }));
+        assert_eq!(*locked(&lua.clicks), [(CLICKED_BUFFER, CLICKED_ROW)]);
+        let adopted = locked(&lua.forks).clone();
+        assert!(
+            matches!((&forked, adopted.as_slice()), (Ok(WireOutcome::Forked { session, .. }), [fork]) if session == fork),
+            "{forked:?}"
+        );
+    });
+}
+
+/// A link reaches a session only at the intersection of the node's cap and the session's
+/// mode: a session running above the cap, as one a TUI started with `--yolo` does, is refused
+/// to a join, and one raised above it once joined has each request refused.
+#[test]
+fn yolo_never_raises_the_cap_of_a_link() {
+    super::isolated(|| {
+        let host = host(Serving::Spawned, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (opener, _) = opened(&host, Serving::Spawned, &cwd);
+        let permissions = Arc::clone(&opener.reads.permissions);
+        permissions.set_session_mode(Some(PermissionMode::Ask));
+        let (running, mut hub, _serving) =
+            joined_across_a_link(&host, &opener, Some(policy_capped_at(PermissionMode::Ask)));
+
+        permissions.set_session_mode(Some(PermissionMode::Yolo));
+        let asked = ask(
+            &mut hub,
+            1,
+            WireOperation::Query {
+                query: WireQuery::Context { task_id: None },
+            },
+        );
+        let refused = NativeLink::admit(
+            join(&host, session_of(&opener)).unwrap(),
+            Some(policy_capped_at(PermissionMode::Auto)),
+        )
+        .err();
+        drop((hub, running));
+        shut(host, opener);
+
+        let Err(WireControlError::Refused { message }) = asked else {
+            panic!("a request ran above the cap: {asked:?}");
+        };
+        assert!(message.contains(ABOVE_CAP), "{message}");
+        assert!(
+            refused.is_some_and(|refused| refused.contains(ABOVE_CAP)),
+            "a join reached a session above the cap"
+        );
     });
 }

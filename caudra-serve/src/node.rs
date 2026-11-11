@@ -16,6 +16,7 @@ use caudra_link::CloseCode;
 #[cfg(test)]
 use caudra_link::LinkError;
 use caudra_storage::StateDir;
+use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{SessionDatabase, SessionError};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
@@ -26,7 +27,7 @@ use serde_json::json;
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::acp_socket::{AcpConnector, AcpInput, AcpOutput, Sockets};
+use crate::acp_socket::{AcpConnector, AcpInput, AcpOutput, NativeJoin, Sockets};
 use crate::auth::{Auth, Principal, require_admitted_origin, require_cli, require_principal};
 use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
 use crate::link::{
@@ -68,6 +69,12 @@ pub(crate) trait Node: Send + Sync {
     /// prefix and its [`Caller`] attached. A request that upgrades to a
     /// socket carries its upgrade along.
     fn http(&self, request: Request) -> BoxFuture<'static, Response>;
+
+    /// Joins `session` for a native client, as [`AcpConnector::join_native`]
+    /// does. `None` from a node that serves no native client.
+    fn join_native(&self, _session: CaudraId, _controller: String) -> Option<NativeJoin> {
+        None
+    }
 }
 
 /// What the hub learned of a request before handing it to a node: who sent
@@ -271,6 +278,10 @@ impl Node for LocalNode {
                 Err(infallible) => match infallible {},
             })
             .boxed()
+    }
+
+    fn join_native(&self, session: CaudraId, controller: String) -> Option<NativeJoin> {
+        self.host.join_native(session, controller)
     }
 }
 

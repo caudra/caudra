@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 pub(crate) mod config_reload;
 mod control;
 mod fork_tab;
+mod host_lua;
 mod linked;
 mod peers;
 mod replies;
@@ -36,6 +37,7 @@ mod worktree_removal;
 pub use config_reload::SettingsReloader;
 use config_reload::{ConfigChange, ConfigReload, PERMISSIONS_FAILED_CLOSED, PERMISSIONS_FILE};
 use fork_tab::ForkLaunch;
+use host_lua::{ForkAdoption, ForkAdoptions, TAB_CLOSED, TabLua};
 pub use linked::{LinkCommand, LinkControl, LinkedTabs, TabHandoff};
 use linked::{LinkedFork, TabLink, TabRequest};
 use replies::{PendingReplies, TabReply, flash_refusal};
@@ -1564,6 +1566,7 @@ struct SpawnCtx {
     releases: Releases,
     restore_holds: RestoreHolds,
     vacates: VacateAsks,
+    fork_adoptions: ForkAdoptions,
     replies: PendingReplies,
 }
 
@@ -1766,6 +1769,11 @@ impl SpawnCtx {
                 ..TabRuntime::default()
             },
             prompt_slots: Some(Arc::new(self.lua_event_handle.clone())),
+            host_lua: Some(Arc::new(TabLua {
+                session: app.state.session.id,
+                lua: self.lua_event_handle.clone(),
+                forks: self.fork_adoptions.requests.clone(),
+            })),
             mcp: Some(TabMcp {
                 // The tab holds the servers it opens the session on, and lets them go as it moves.
                 opened: SharedMcp {
@@ -2557,6 +2565,7 @@ enum Wake {
     RestoreHold(RestoreHoldRequest),
     RelocationReserved(Result<Vec<SessionTransition>, String>),
     Vacate(VacateAsk),
+    ForkAdoption(Box<ForkAdoption>),
     Replied(TabReply),
 }
 
@@ -2919,6 +2928,7 @@ impl<'t> EventLoop<'t> {
             releases: Releases::default(),
             restore_holds: RestoreHolds::default(),
             vacates: VacateAsks::default(),
+            fork_adoptions: ForkAdoptions::default(),
             replies: PendingReplies::default(),
         };
 
@@ -3351,6 +3361,10 @@ impl<'t> EventLoop<'t> {
                 res.ok().map(Wake::Config)
             });
             sel = sel.recv(&self.ctx.vacates.received, |res| res.ok().map(Wake::Vacate));
+            sel = sel.recv(&self.ctx.fork_adoptions.received, |res| {
+                res.ok()
+                    .map(|adoption| Wake::ForkAdoption(Box::new(adoption)))
+            });
         }
         for (i, rt) in self.sessions.iter().enumerate() {
             if let Some(step) = &rt.app.step {
@@ -3452,6 +3466,7 @@ impl<'t> EventLoop<'t> {
             Wake::RestoreHold(RestoreHoldRequest::Released) => {}
             Wake::RelocationReserved(reserved) => self.land_relocation_reserved(reserved),
             Wake::Vacate(ask) => self.hear_vacate(ask),
+            Wake::ForkAdoption(adoption) => self.adopt_fork(*adoption),
             Wake::Replied(reply) => reply.land(&mut self.sessions),
         }
         Ok(())
@@ -4840,6 +4855,24 @@ impl<'t> EventLoop<'t> {
 
     fn position(&self, id: CaudraId) -> Option<usize> {
         self.sessions.iter().position(|rt| rt.id() == id)
+    }
+
+    /// Opens a fork a controller across a link asked of a tab, as the tab opens its own.
+    fn adopt_fork(
+        &mut self,
+        ForkAdoption {
+            session,
+            fork,
+            reply,
+        }: ForkAdoption,
+    ) {
+        let Some(index) = self.position(session) else {
+            let _ = reply.send(Err(TAB_CLOSED.to_owned()));
+            return;
+        };
+        let fork_id = fork.session.id;
+        self.handle_action(index, Action::ForkSession(Box::new(fork)));
+        let _ = reply.send(Ok(fork_id));
     }
 
     fn remove_runtime(&mut self, idx: usize) -> SessionRuntime {
@@ -7069,6 +7102,7 @@ mod tests {
     use crate::components::{key, test_model};
     use crate::sandbox::transfer::{TransferCommand, TransferLink, TransferScope};
     use crate::test_host;
+    use caudra_acp::HostLua;
     use caudra_agent::McpConfigErrors;
     use caudra_agent::permissions::{AutopilotNote, PermissionRequest};
     use caudra_agent::resume_testing::{gated_remote_workspace, remote_workspace};
@@ -7368,6 +7402,7 @@ mod tests {
             releases: Releases::default(),
             restore_holds: RestoreHolds::default(),
             vacates: VacateAsks::default(),
+            fork_adoptions: ForkAdoptions::default(),
             replies: PendingReplies::default(),
         }
     }
@@ -9888,6 +9923,31 @@ mod tests {
     fn fork_into_tab(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Landed {
         let fork = forked(event_loop, id);
         event_loop.handle_action(0, Action::ForkSession(Box::new(fork)));
+        fork_lands(id)
+    }
+
+    /// R-4RLUA: a fork a controller across a link asks of tab 0 reaches the loop through the
+    /// tab's Lua and opens as the tab's own fork does.
+    fn fork_across_a_link(event_loop: &mut EventLoop<'_>, id: CaudraId) -> Landed {
+        let lua = TabLua {
+            session: event_loop.sessions[0].id(),
+            lua: EventHandle::inert(),
+            forks: event_loop.ctx.fork_adoptions.requests.clone(),
+        };
+        let adopting = lua.adopt_fork(forked(event_loop, id));
+        let adoption = event_loop.ctx.fork_adoptions.received.try_recv().unwrap();
+        event_loop
+            .handle_wake(Wake::ForkAdoption(Box::new(adoption)))
+            .unwrap();
+        let adopted = smol::block_on(adopting);
+        let lands = fork_lands(id);
+        Box::new(move |event_loop| {
+            assert_eq!(adopted, Ok(id));
+            lands(event_loop);
+        })
+    }
+
+    fn fork_lands(id: CaudraId) -> Landed {
         Box::new(move |event_loop| {
             assert_eq!(event_loop.sessions.len(), 2);
             let child = &event_loop.sessions[event_loop.focused].app;
@@ -9949,6 +10009,7 @@ mod tests {
     #[test_case(open_elsewhere_lands; "open_elsewhere")]
     #[test_case(history_hit; "history_hit")]
     #[test_case(fork_into_tab; "fork_into_tab")]
+    #[test_case(fork_across_a_link; "fork_across_a_link")]
     #[test_case(busy_new_session; "busy_new_session")]
     #[test_case(busy_plan_handoff; "busy_plan_handoff")]
     #[test_case(linked::tests::fork_for_hub; "linked_fork")]

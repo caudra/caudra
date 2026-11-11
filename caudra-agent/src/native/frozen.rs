@@ -1,0 +1,102 @@
+//! Native protocol v1 as it is frozen: each crate's `wire-v1.json` holds one sample of every
+//! variant of every type it puts on the native wire, and each must read back as it is
+//! written. A wire change fails until [`NATIVE_PROTOCOL_VERSION`] moves and the new version's
+//! samples are recorded beside these.
+
+use std::collections::BTreeSet;
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use super::NATIVE_PROTOCOL_VERSION;
+
+/// The version the recorded samples are of.
+pub const FROZEN_VERSION: u32 = 1;
+pub const MOVE_THE_VERSION: &str =
+    "the native v1 wire changed: move NATIVE_PROTOCOL_VERSION and record its samples";
+
+/// Fails once [`NATIVE_PROTOCOL_VERSION`] moved past the recorded samples.
+pub fn assert_frozen_version() {
+    assert_eq!(
+        NATIVE_PROTOCOL_VERSION, FROZEN_VERSION,
+        "record the samples of native v{NATIVE_PROTOCOL_VERSION} and freeze them"
+    );
+}
+
+/// Reads every sample of `name` in `frozen` as `T` and writes it back, answering the variant
+/// `variant` finds each one names.
+pub fn read_back<T: Serialize + DeserializeOwned>(
+    frozen: &str,
+    name: &str,
+    variant: impl Fn(&Value) -> Option<&str>,
+) -> BTreeSet<String> {
+    let frozen: Value = serde_json::from_str(frozen).expect("the frozen samples are JSON");
+    let samples = frozen[name]
+        .as_array()
+        .unwrap_or_else(|| panic!("no frozen samples of {name}"));
+    samples
+        .iter()
+        .map(|sample| {
+            let read: T = serde_json::from_str(&sample.to_string()).unwrap_or_else(|error| {
+                panic!("{MOVE_THE_VERSION}: {name} reads {sample}: {error}")
+            });
+            let written = serde_json::to_value(&read).expect("a sample writes");
+            assert_eq!(
+                &written, sample,
+                "{MOVE_THE_VERSION}: {name} writes it back"
+            );
+            variant(sample).unwrap_or_default().to_owned()
+        })
+        .collect()
+}
+
+/// Fails unless the samples of `name` name every one of `variants`.
+pub fn assert_every_variant(name: &str, sampled: BTreeSet<String>, variants: &[&str]) {
+    let known: BTreeSet<String> = variants.iter().map(|&variant| variant.to_owned()).collect();
+    assert_eq!(sampled, known, "{MOVE_THE_VERSION}: {name}'s variants");
+}
+
+#[cfg(test)]
+mod tests {
+    use strum::VariantNames;
+
+    use super::super::report::{WireTabReport, WireTabReportFrame};
+    use super::super::snapshot::WireBoundaryFrame;
+    use super::super::stream::WireFrameRef;
+    use super::super::{WireEvent, WireFrame};
+    use super::*;
+
+    const FROZEN: &str = include_str!("wire-v1.json");
+
+    #[test]
+    fn the_frozen_samples_are_this_versions() {
+        assert_frozen_version();
+    }
+
+    #[test]
+    fn every_event_reads_back_as_frozen() {
+        let sampled = read_back::<WireFrame>(FROZEN, "WireFrame", |frame| {
+            frame.pointer("/envelope/event/type")?.as_str()
+        });
+        assert_every_variant("WireEvent", sampled, WireEvent::VARIANTS);
+    }
+
+    #[test]
+    fn every_tab_report_reads_back_as_frozen() {
+        let sampled = read_back::<WireTabReportFrame>(FROZEN, "WireTabReportFrame", |frame| {
+            frame.pointer("/report/report")?.as_str()
+        });
+        assert_every_variant("WireTabReport", sampled, WireTabReport::VARIANTS);
+    }
+
+    #[test]
+    fn a_boundary_frame_reads_back_as_frozen() {
+        read_back::<WireBoundaryFrame>(FROZEN, "WireBoundaryFrame", |_| None);
+    }
+
+    #[test]
+    fn a_frame_ref_reads_back_as_frozen() {
+        read_back::<WireFrameRef>(FROZEN, "WireFrameRef", |_| None);
+    }
+}

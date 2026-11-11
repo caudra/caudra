@@ -337,6 +337,7 @@ impl LinkedProcess {
                 sessions: Arc::clone(&sessions) as _,
                 holder: holder.clone(),
                 projects: Arc::clone(&projects),
+                node_key: node_id(&identity),
             }),
             stop: stop.clone(),
         });

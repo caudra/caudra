@@ -1,0 +1,311 @@
+//! How a node resolves what a controller across a link asks by intent: from the config,
+//! workspace and plugins the node runs the session with, as a TUI running the session itself
+//! resolves what its user does.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use caudra_agent::headless::Live;
+use caudra_agent::mcp::McpHandle;
+use caudra_agent::mentions::{Mention, MentionTarget};
+use caudra_agent::native::BUFFER_CLICK_ACTION;
+use caudra_agent::prompt::profile::PromptProfileCatalog;
+use caudra_agent::session::choice::{ModelChoice, Reasoning};
+use caudra_agent::session::control::{
+    ForkedSession, SessionModel, SessionSettings, Transition, WorkspaceRebindTarget,
+};
+use caudra_agent::tools::ToolRegistry;
+use caudra_agent::{AgentConfig, AgentInput, ImageSource, SettingsChange};
+use caudra_config::{fail_closed_permissions, try_load_permissions};
+use caudra_providers::ThinkingConfig;
+use caudra_storage::StateDir;
+use caudra_storage::id::CaudraId;
+use caudra_storage::media::MediaStore;
+use caudra_storage::thinking::StoredThinking;
+use smol::future;
+
+use super::host::{HostIntents, Resolving};
+use super::rpc::{WirePrompt, WireTransition};
+use crate::policy::PolicySource;
+use crate::session::LiveMode;
+
+/// Why a host refuses what only its own Lua runs, after the intent's name (S3).
+pub const NO_HOST_LUA: &str = "needs the host's Lua, and this host runs none";
+pub const FORK_ADOPTION_INTENT: &str = "A fork's adoption";
+pub const BUFFER_ACTION_INTENT: &str = "A buffer action";
+/// Why a mention is refused, after the mention as typed.
+pub const NOT_ON_HOST: &str = "names a path the host does not have";
+pub const LOCAL_ON_REMOTE: &str =
+    "names a path on the host, and the session works in a remote workspace";
+pub const REMOTE_ON_LOCAL: &str =
+    "names a path in a remote workspace, and the session works on the host";
+/// Why an image is refused: it came as a reference to a media store the host does not hold.
+pub const IMAGE_NOT_HELD: &str = "An image reached the host without its bytes";
+
+/// What only the host's own Lua runs for a controller across a link, never the client's (S3).
+/// The front end that runs the host's plugins supplies it.
+pub trait HostLua: Send + Sync {
+    /// Clicks the live buffer `buffer_id` at `row` as the host's own front end does. False
+    /// when no plugin of the host holds a handler for it.
+    fn click(&self, buffer_id: u64, row: usize) -> Resolving<bool>;
+    /// Opens `fork` as the host's own front end opens a fork it asked for, answering the
+    /// session it became.
+    fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId>;
+}
+
+/// Resolves the intents of a session's link controllers from what the node runs it with.
+#[derive(Clone)]
+pub struct NodeIntents {
+    session: Arc<NodeSession>,
+    policy: Option<PolicySource>,
+}
+
+/// What the node runs one session with.
+pub(crate) struct NodeSession {
+    pub(crate) models: ModelChoice,
+    pub(crate) mode: LiveMode,
+    pub(crate) cwd: PathBuf,
+    pub(crate) remote: bool,
+    pub(crate) storage: StateDir,
+    pub(crate) config: AgentConfig,
+    pub(crate) prompt_profiles: Arc<PromptProfileCatalog>,
+    pub(crate) registry: Arc<ToolRegistry>,
+    pub(crate) mcp: Live<McpHandle>,
+    pub(crate) lua: Option<Arc<dyn HostLua>>,
+}
+
+impl From<NodeSession> for NodeIntents {
+    fn from(session: NodeSession) -> Self {
+        Self {
+            session: Arc::new(session),
+            policy: None,
+        }
+    }
+}
+
+impl NodeIntents {
+    /// These intents, each held to `policy` as a link's requests are.
+    pub fn under(self, policy: Option<PolicySource>) -> Self {
+        Self { policy, ..self }
+    }
+}
+
+impl NodeSession {
+    /// The input a prompt runs as. The session's own mode, level and speed apply to it as they
+    /// do to a prompt the node's own front end drafted. Each mention must name what the session
+    /// reaches on the host, and each image must carry its bytes (S5).
+    fn input(&self, prompt: WirePrompt) -> Result<AgentInput, String> {
+        let WirePrompt {
+            text,
+            message_id,
+            images,
+            mentions,
+            commits,
+            paste_ranges: _,
+        } = prompt;
+        let media = MediaStore::new(&self.storage);
+        let images = images
+            .into_iter()
+            .map(|image| held(image, &media))
+            .collect::<Result<_, _>>()?;
+        let mentions = mentions
+            .into_iter()
+            .map(|mention| reached(mention, &self.cwd, self.remote))
+            .collect::<Result<_, _>>()?;
+        let mode = self.mode.get();
+        Ok(AgentInput {
+            message: text,
+            message_id,
+            plan: mode.plan_target(),
+            mode,
+            images,
+            documents: Vec::new(),
+            mentions,
+            commits,
+            preamble: Vec::new(),
+            thinking: ThinkingConfig::Off,
+            fast: false,
+            prompt: None,
+            resume: false,
+        })
+    }
+
+    /// The model, level and speed `spec`, `thinking` and `fast` pick, fitted to the model as
+    /// the session fits its own picks (S4).
+    fn picked(&self, spec: &str, thinking: &str, fast: bool) -> Result<SessionModel, String> {
+        let model = self.models.resolve(spec)?;
+        let thinking = StoredThinking::parse_setting(thinking)
+            .map(ThinkingConfig::from)
+            .map_err(|error| error.to_string())?;
+        let Reasoning { thinking, fast } = Reasoning::fitted(thinking, fast, &model);
+        Ok(SessionModel {
+            model,
+            thinking,
+            fast,
+        })
+    }
+
+    /// The move `transition` names: a profile from the node's catalog, bound to the tools the
+    /// session has, or a directory within the link's roots under the permissions the node
+    /// keeps there. The session refuses a move it cannot take, as it does its front end's.
+    fn transition_to(
+        &self,
+        transition: WireTransition,
+        policy: Option<&PolicySource>,
+    ) -> Result<Transition, String> {
+        Ok(match transition {
+            WireTransition::Profile { name } => {
+                let profile = self
+                    .prompt_profiles
+                    .resolve(Some(&name))
+                    .map_err(|error| error.to_string())?;
+                if let Some(profile) = &profile {
+                    profile
+                        .tools()
+                        .validate_bindings(self.registry.iter().iter().map(|entry| entry.name()))?;
+                }
+                Transition::Profile { name, profile }
+            }
+            WireTransition::Rebind { cwd } => {
+                let cwd = self.cwd.join(cwd);
+                if let Some(policy) = policy {
+                    policy()
+                        .connection
+                        .admit_cwd(&cwd)
+                        .map_err(|refused| refused.message)?;
+                }
+                let permissions =
+                    try_load_permissions(&cwd).unwrap_or_else(|_| fail_closed_permissions());
+                Transition::Rebind(Box::new(WorkspaceRebindTarget::Local { cwd, permissions }))
+            }
+        })
+    }
+}
+
+/// `mention`, refused unless a session working in `cwd`, on the host or in a remote workspace
+/// as `remote` says, reaches what it names.
+fn reached(mention: Mention, cwd: &Path, remote: bool) -> Result<Mention, String> {
+    let refused = |why: &str| Err(format!("{} {why}", mention.raw));
+    match (&mention.target, remote) {
+        (MentionTarget::Local(path), false) if cwd.join(path).exists() => Ok(mention),
+        (MentionTarget::Local(_), false) => refused(NOT_ON_HOST),
+        (MentionTarget::Local(_), true) => refused(LOCAL_ON_REMOTE),
+        (MentionTarget::Remote(_), true) | (MentionTarget::Resource(_), _) => Ok(mention),
+        (MentionTarget::Remote(_), false) => refused(REMOTE_ON_LOCAL),
+    }
+}
+
+/// `image` with its bytes, from the host's media store when it came as a reference to it.
+fn held(mut image: ImageSource, media: &MediaStore) -> Result<ImageSource, String> {
+    if image.data().is_some() || image.load_from(media) {
+        return Ok(image);
+    }
+    Err(IMAGE_NOT_HELD.to_owned())
+}
+
+/// Resolves `resolve` off the caller's executor, as it reads the file system.
+fn unblocked<T: Send + 'static>(
+    resolve: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Resolving<T> {
+    Box::pin(smol::unblock(resolve))
+}
+
+/// Refuses `intent` on a host whose front end runs no Lua.
+fn without_lua<T: Send + 'static>(intent: &str) -> Resolving<T> {
+    Box::pin(future::ready(Err(format!("{intent} {NO_HOST_LUA}"))))
+}
+
+impl HostIntents for NodeIntents {
+    fn prompt(&self, prompt: WirePrompt) -> Resolving<AgentInput> {
+        let session = Arc::clone(&self.session);
+        unblocked(move || session.input(prompt))
+    }
+
+    fn selection(&self, spec: String, thinking: String, fast: bool) -> Resolving<SessionModel> {
+        Box::pin(future::ready(self.session.picked(&spec, &thinking, fast)))
+    }
+
+    fn settings(&self) -> Resolving<SessionSettings> {
+        let NodeSession {
+            config,
+            prompt_profiles,
+            mcp,
+            ..
+        } = self.session.as_ref();
+        Box::pin(future::ready(Ok(SessionSettings {
+            config: config.clone(),
+            prompt_profiles: Arc::clone(prompt_profiles),
+            mcp: mcp.current(),
+        })))
+    }
+
+    fn transition(&self, transition: WireTransition) -> Resolving<Transition> {
+        let (session, policy) = (Arc::clone(&self.session), self.policy.clone());
+        unblocked(move || session.transition_to(transition, policy.as_ref()))
+    }
+
+    fn settings_change(
+        &self,
+        model: Option<String>,
+        thinking: Option<String>,
+    ) -> Resolving<SettingsChange> {
+        let models = self.session.models.clone();
+        Box::pin(async move { models.change(model, thinking).await })
+    }
+
+    fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId> {
+        match &self.session.lua {
+            Some(lua) => lua.adopt_fork(fork),
+            None => without_lua(FORK_ADOPTION_INTENT),
+        }
+    }
+
+    fn buffer_action(&self, buffer_id: u64, action: &str, row: usize) -> Resolving<bool> {
+        match &self.session.lua {
+            Some(lua) if action == BUFFER_CLICK_ACTION => lua.click(buffer_id, row),
+            Some(_) => Box::pin(future::ready(Ok(false))),
+            None => without_lua(BUFFER_ACTION_INTENT),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use caudra_agent::mentions::{Mention, MentionTarget};
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::{LOCAL_ON_REMOTE, NOT_ON_HOST, reached};
+
+    const HELD: &str = "held.rs";
+    const MISSING: &str = "missing.rs";
+
+    fn mention(path: &str) -> Mention {
+        Mention {
+            raw: format!("@{path}"),
+            target: MentionTarget::Local(path.into()),
+            lines: None,
+        }
+    }
+
+    #[test_case(HELD, false, None ; "a_file_the_host_has")]
+    #[test_case(MISSING, false, Some(NOT_ON_HOST) ; "a_file_the_host_lacks")]
+    #[test_case(HELD, true, Some(LOCAL_ON_REMOTE) ; "a_host_file_for_a_remote_workspace")]
+    fn a_mention_reaches_only_what_the_session_works_in(
+        path: &str,
+        remote: bool,
+        refused: Option<&str>,
+    ) {
+        let cwd = TempDir::new().unwrap();
+        fs::write(cwd.path().join(HELD), "").unwrap();
+
+        let answered = reached(mention(path), cwd.path(), remote);
+
+        assert_eq!(
+            answered,
+            refused.map_or_else(|| Ok(mention(path)), |why| Err(format!("@{path} {why}")))
+        );
+    }
+}

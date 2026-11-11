@@ -1,20 +1,33 @@
 //! The native protocol's control RPC, which a native client drives a session through. It
 //! never reaches ACP or `_caudra`.
 
+mod channel;
+#[cfg(test)]
+mod frozen;
 mod host;
+mod intents;
 mod ledger;
 mod rpc;
 
+pub use channel::{
+    LinkControllers, NATIVE_CHANNEL_FRAME_BYTES, NativeLink, WireChannelFrame, read_frame,
+    write_frame,
+};
 pub use host::{
     CONTINUATION_ENDED, HostIntents, HostRpc, OperationRegistry, Resolving, UNCOUNTABLE_SPEND,
+};
+pub(crate) use intents::NodeSession;
+pub use intents::{
+    BUFFER_ACTION_INTENT, FORK_ADOPTION_INTENT, HostLua, IMAGE_NOT_HELD, LOCAL_ON_REMOTE,
+    NO_HOST_LUA, NOT_ON_HOST, NodeIntents, REMOTE_ON_LOCAL,
 };
 pub use ledger::{OperationLedger, Settled};
 pub use rpc::{
     OperationId, WireAgentCommand, WireAsideAdmission, WireAsideKind, WireAsideRefusal,
-    WireAutomationSignal, WireAutopilotRequest, WireBeforePrompt, WireCancelOutcome,
+    WireAutomationSignal, WireAutopilotRequest, WireBeforePrompt, WireCancelOutcome, WireChunk,
     WireClientSpend, WireControlError, WireConversationMove, WireDraft, WireGoalAdmission,
-    WireMcpCommand, WireOperation, WireOperationStatus, WireOutcome, WirePrompt, WireQueueOutcome,
-    WireQueueRefusal, WireQueueRemoval, WireReply, WireRequest, WireRestoreMode,
-    WireRestoreOutcome, WireRestoreRefusal, WireRestoreReport, WireRestored, WireResult,
-    WireSessionModel, WireTaskGuideState, WireTaskSwitched, WireTransition,
+    WireMcpCommand, WireOperation, WireOperationStatus, WireOutcome, WirePrompt, WireQuery,
+    WireQueueOutcome, WireQueueRefusal, WireQueueRemoval, WireRead, WireReply, WireRequest,
+    WireRestoreMode, WireRestoreOutcome, WireRestoreRefusal, WireRestoreReport, WireRestored,
+    WireResult, WireSessionModel, WireTaskGuideState, WireTaskSwitched, WireTransition,
 };

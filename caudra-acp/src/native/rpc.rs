@@ -14,6 +14,7 @@ use std::path::PathBuf;
 
 use caudra_agent::native::{
     Project, WireBoundPrefix, WireContextSnapshot, WireSelectedMode, WireSubagentHistory,
+    WireTranscriptChunk, WireTranscriptRef, WireValueChunk, WireValueRef,
 };
 use caudra_agent::permissions::PermissionRequest;
 use caudra_agent::session::changes::{ConversationMove, RestoreReport};
@@ -32,6 +33,8 @@ use caudra_storage::autopilot::{AutopilotStopper, DecisionOutcome};
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{PendingConversationRevert, StoredMode, StoredSubagentTaskSpec};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use strum::VariantNames;
 
 /// The id a client gives a request, unique and growing over every link it opens to the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -65,6 +68,7 @@ pub struct WirePrompt {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireOperation {
     /// How an operation a dropped link left unanswered ended, answered once it has.
     Status {
@@ -226,14 +230,96 @@ pub enum WireOperation {
         id: QueueItemId,
         expected_revision: Option<u64>,
     },
+    /// Changes what the attachment holds of the session, until it changes it again or the
+    /// attachment ends.
+    ControllerHold {
+        hold: WireHold,
+    },
     /// Reads what the session's runtime holds, answered with the revision it read.
     Query {
         query: WireQuery,
     },
+    /// Reads a chunk of what this link was sent a reference to. The link answers it from what
+    /// it holds, so it never reaches the session.
+    Read {
+        read: WireRead,
+    },
+}
+
+/// A chunk of a reference this link was sent, from `start`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
+pub enum WireRead {
+    /// Transcript items from item `start` of the transcript a snapshot names.
+    Transcript {
+        reference: WireTranscriptRef,
+        start: usize,
+    },
+    /// The JSON of a held value or frame from byte `start`.
+    Value {
+        reference: WireValueRef,
+        start: usize,
+    },
+}
+
+/// What a [`WireRead`] read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
+pub enum WireChunk {
+    Transcript(WireTranscriptChunk),
+    Value(WireValueChunk),
+}
+
+/// What a controller holds of a session on facts only it knows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
+pub enum WireHold {
+    NextTurn {
+        ready: bool,
+    },
+    AutomaticRuns {
+        ready: bool,
+        heard: Option<u64>,
+    },
+    AutomationDelivery {
+        ready: bool,
+    },
+    Peer {
+        blocked: bool,
+        paused: bool,
+    },
+    Submissions {
+        prompt: Option<String>,
+        goal: Option<String>,
+    },
+    Dispatch {
+        allowed: bool,
+    },
+    DecidesImplement {
+        decides: bool,
+    },
+    /// The reply on the plan run `chosen_by` chose to implement. No opening leaves the plan to
+    /// the person.
+    Implement {
+        chosen_by: u64,
+        opening: Option<WireImplementOpening>,
+    },
+}
+
+/// The opening of a run that implements a plan, as the controller that decided it wrote it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireImplementOpening {
+    /// The autopilot decision the run carries out.
+    pub seq: u32,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireRestoreMode {
     Conversation,
     Files,
@@ -253,6 +339,7 @@ impl From<WireRestoreMode> for RestoreMode {
 /// A move in place, by what the host resolves it from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireTransition {
     Profile { name: String },
     Rebind { cwd: PathBuf },
@@ -260,6 +347,7 @@ pub enum WireTransition {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireAsideKind {
     Question,
     NewThread,
@@ -268,6 +356,7 @@ pub enum WireAsideKind {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireAutopilotRequest {
     Engage { goal: Option<String> },
     EngageOwningGoal,
@@ -277,6 +366,7 @@ pub enum WireAutopilotRequest {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireAgentCommand {
     Cancel { run_id: u64 },
     CancelAll,
@@ -287,6 +377,7 @@ pub enum WireAgentCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireMcpCommand {
     Toggle { server: String, enabled: bool },
     Reconnect { server: String },
@@ -298,6 +389,7 @@ pub enum WireMcpCommand {
 /// What a person at a controller tells the session's automations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireAutomationSignal {
     HumanInput,
     Pause,
@@ -316,6 +408,7 @@ pub struct WireClientSpend {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireOutcome {
     Done,
     Flag {
@@ -385,12 +478,18 @@ pub enum WireOutcome {
         revision: u64,
         answer: Box<WireQueryAnswer>,
     },
+    /// What a read read: `None` once the link released the value it names, or the transcript
+    /// was rewritten since the reference was taken.
+    Chunk {
+        chunk: Option<WireChunk>,
+    },
 }
 
 /// A read a controller asks of the session's runtime. The host resolves a preview's models and
 /// thinking from its own config.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireQuery {
     ToolsPreview {
         profile: String,
@@ -416,6 +515,7 @@ pub enum WireQuery {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireQueryAnswer {
     ToolsPreview {
         snapshot: Option<WireContextSnapshot>,
@@ -465,6 +565,7 @@ impl From<Revisioned<QueryAnswer>> for WireOutcome {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireOperationStatus {
     Settled {
         result: Box<WireResult>,
@@ -515,6 +616,7 @@ pub struct WireRestored {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireRestoreOutcome {
     Applied,
     Rewound { before: WireBeforePrompt },
@@ -572,6 +674,7 @@ impl From<BeforePrompt> for WireBeforePrompt {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireRestoreRefusal {
     Busy,
     Target { detail: String },
@@ -684,6 +787,7 @@ impl From<QueueDraft> for WireDraft {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireAsideAdmission {
     /// The answer streams as the session's aside events for `run_id`.
     Started {
@@ -711,6 +815,7 @@ impl From<AsideAdmission> for WireAsideAdmission {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireAsideRefusal {
     NoConversation,
     Unreadable { detail: String },
@@ -731,6 +836,7 @@ impl From<AsideRefusal> for WireAsideRefusal {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireGoalAdmission {
     Started { run_id: u64 },
     Pending,
@@ -751,6 +857,7 @@ impl From<GoalAdmission> for WireGoalAdmission {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireQueueRefusal {
     PlanChoice,
     Closed,
@@ -773,6 +880,7 @@ impl From<QueueRefusal> for WireQueueRefusal {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireQueueOutcome {
     Started { id: QueueItemId, run_id: u64 },
     Queued { id: QueueItemId, position: usize },
@@ -820,6 +928,7 @@ impl From<QueueWithdrawal> for WireOutcome {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireTaskGuideState {
     Managed {
         state: String,
@@ -834,6 +943,7 @@ pub enum WireTaskGuideState {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireTaskSwitched {
     Live,
     Retargeted { spec: Box<StoredSubagentTaskSpec> },
@@ -852,6 +962,7 @@ impl From<TaskSwitched> for WireTaskSwitched {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireCancelOutcome {
     Cancelled { run_id: u64 },
     Stale { current: Option<u64> },
@@ -872,6 +983,7 @@ impl From<CancelOutcome> for WireCancelOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireControlError {
     #[error("The session has ended")]
     Closed,

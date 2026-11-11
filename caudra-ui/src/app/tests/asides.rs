@@ -1194,6 +1194,29 @@ fn leaving_btw_withdraws_its_approval(leave: fn(&mut App)) {
     );
 }
 
+/// A stopped side question tells its clients once that its approval is gone, though its call
+/// lets go of it again as it unwinds.
+#[test]
+fn a_stopped_btw_approval_is_resolved_once() {
+    let (mut app, _script, request_id) = btw_awaiting_approval();
+    let client = attach_aside_client(&app);
+
+    app.close_btw();
+    app.await_btw_approval_gone(&request_id);
+    app.deliver_btw_harness();
+
+    let resolved = client
+        .drain()
+        .filter(|envelope| {
+            matches!(
+                &envelope.event,
+                AgentEvent::PermissionRequestResolved { request_id: gone, .. } if *gone == request_id
+            )
+        })
+        .count();
+    assert_eq!(resolved, 1);
+}
+
 #[test]
 fn a_main_approval_draws_over_an_open_btw_and_keeps_it() {
     let mut app = btw_ready_app();

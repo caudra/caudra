@@ -230,7 +230,7 @@ pub struct WireTranscriptRef {
 }
 
 /// Up to [`TRANSCRIPT_CHUNK_ITEMS`] transcript items from `start`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireTranscriptChunk {
     pub start: usize,
     pub items: Vec<HistoryItem>,

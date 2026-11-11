@@ -35,7 +35,7 @@ use caudra_storage::StateDir;
 use caudra_storage::id::SessionRef;
 use caudra_storage::sessions::SessionLease;
 use caudra_workflow::WorkflowRequest;
-use flume::{Receiver, Sender};
+use flume::{Receiver, RecvTimeoutError, Sender};
 
 use crate::agent::AgentHandles;
 use crate::app::App;
@@ -308,6 +308,17 @@ impl AsideHarness {
             }
         }
         false
+    }
+
+    /// Whether the last run started unwound, its calls off the permission broker, waiting for
+    /// it until `deadline`.
+    pub(crate) fn await_unwound(&self, deadline: Instant) -> bool {
+        self.asides.unwound().is_some_and(|unwound| {
+            matches!(
+                unwound.recv_deadline(deadline),
+                Err(RecvTimeoutError::Disconnected)
+            )
+        })
     }
 
     /// What a client attached now reads off the session's stream.

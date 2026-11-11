@@ -122,6 +122,9 @@ struct State {
     run: Option<Running>,
     runs: u64,
     threads_started: u64,
+    /// Disconnects once the last run started has unwound.
+    #[cfg(debug_assertions)]
+    unwound: Option<flume::Receiver<()>>,
 }
 
 /// The conversation a thread reads, `None` for the main one, and whether it
@@ -283,6 +286,13 @@ impl SessionAsides {
             .map(|slot| (slot.id, slot.thread.clone()))
     }
 
+    /// Disconnects once the last run started has unwound, its calls off the
+    /// permission broker, for a front end's tests to wait on.
+    #[cfg(debug_assertions)]
+    pub fn unwound(&self) -> Option<flume::Receiver<()>> {
+        locked(&self.state).unwound.clone()
+    }
+
     /// Where the live run's events go, kept past its end, so a test can send
     /// what the run would, live or after it was stopped.
     #[cfg(test)]
@@ -397,6 +407,8 @@ impl SessionAsides {
             threads_started,
             run: live,
             runs,
+            #[cfg(debug_assertions)]
+            unwound,
         } = &mut *state;
         let slot = match threads.entry(key.clone()) {
             Entry::Occupied(entry) if kept.is_some() => {
@@ -445,6 +457,10 @@ impl SessionAsides {
             asked: Arc::clone(&approvals),
             _stop: stop,
         });
+        #[cfg(debug_assertions)]
+        let (unwinding, unwound_now) = flume::bounded(0);
+        #[cfg(debug_assertions)]
+        unwound.replace(unwound_now);
         let run = Run {
             relay: Relay {
                 source: self.source.clone(),
@@ -456,6 +472,8 @@ impl SessionAsides {
             messages,
             cancel,
             question: asked,
+            #[cfg(debug_assertions)]
+            _unwinding: unwinding,
         };
         let run_id = run.relay.origin.run_id;
         smol::spawn(run.answer()).detach();
@@ -496,6 +514,9 @@ struct Run {
     messages: Vec<Message>,
     cancel: CancelToken,
     question: AsideQuestion,
+    /// Held until the run has unwound, its calls off the permission broker.
+    #[cfg(debug_assertions)]
+    _unwinding: Sender<()>,
 }
 
 impl Run {
@@ -509,6 +530,8 @@ impl Run {
             messages,
             cancel,
             question,
+            #[cfg(debug_assertions)]
+            _unwinding,
         } = self;
         let (events_tx, events) = flume::unbounded();
         let source = relay.source.clone();
@@ -574,9 +597,10 @@ impl Relay {
                 true
             }
             AgentEvent::PermissionRequestUpdated(_) => true,
+            // A stop withdrew the approval at once, so the call letting go of it as it unwinds
+            // has nothing left to resolve.
             AgentEvent::PermissionRequestResolved { request_id, .. } => {
-                locked(&self.asked).remove(request_id);
-                true
+                locked(&self.asked).remove(request_id)
             }
             event => {
                 if let Some(delta) = AsideDelta::of(event).filter(|_| current) {

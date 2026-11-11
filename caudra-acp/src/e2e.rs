@@ -56,6 +56,7 @@ use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
 
 mod automations;
 mod joins;
+mod lifetime;
 mod native;
 mod reverts;
 mod start_stack;

@@ -302,6 +302,11 @@ pub enum Message {
         browsers: Counter,
         browser_projects: Vec<String>,
     },
+    /// A session the node announced that its own store has saved, told once
+    /// per link and only over a link that negotiated `native`.
+    Saved {
+        session: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -379,7 +384,10 @@ impl Message {
     fn bulk(&self) -> bool {
         matches!(
             self,
-            Self::Inventory { .. } | Self::Status { .. } | Self::Changed { .. }
+            Self::Inventory { .. }
+                | Self::Status { .. }
+                | Self::Changed { .. }
+                | Self::Saved { .. }
         )
     }
 

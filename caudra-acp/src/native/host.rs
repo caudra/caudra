@@ -10,10 +10,11 @@ use caudra_agent::context::ContextKey;
 use caudra_agent::native::WireSelectedMode;
 use caudra_agent::session::control::{
     AgentCommand, AsideAsk, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
-    CancelTarget, ClientSpend, ControlError, ControlReply, Controller, ForkedSession, GoalRequest,
-    LiveCommand, ModeModel, QueueAdmission, QueuePrompt, QueueRequest, QueuedMessage, Restored,
-    SessionCommand, SessionControl, SessionModel, SessionSettings, TaskGuideReceipt,
-    TaskGuideState, Transition, TransitionReceipt, UnsupportedControl,
+    CancelTarget, ClientImplement, ClientSpend, ControlError, ControlReply, Controller,
+    ControllerHold, ForkedSession, GoalRequest, HoldChange, LiveCommand, ModeModel, QueueAdmission,
+    QueuePrompt, QueueRequest, QueuedMessage, Restored, SessionCommand, SessionControl,
+    SessionModel, SessionSettings, TaskGuideReceipt, TaskGuideState, Transition, TransitionReceipt,
+    UnsupportedControl,
 };
 use caudra_agent::session::query::{SessionQuery, ToolsPreviewSelection};
 use caudra_agent::types::Answerer;
@@ -21,6 +22,7 @@ use caudra_agent::{AgentInput, AgentMode, McpCommand, QueueDelivery, SettingsCha
 use caudra_automation::request::SessionSignal;
 use caudra_automation::snapshot::PauseSource;
 use caudra_providers::provider::BoxFuture;
+use caudra_providers::{AutopilotMessageKind, AutopilotOrigin, Message};
 use caudra_storage::id::CaudraId;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::{Receiver, Sender};
@@ -28,9 +30,9 @@ use smol::future;
 
 use super::rpc::{
     OperationId, WireAgentCommand, WireAsideKind, WireAutomationSignal, WireAutopilotRequest,
-    WireClientSpend, WireControlError, WireMcpCommand, WireOperation, WireOperationStatus,
-    WireOutcome, WirePrompt, WireQuery, WireReply, WireRequest, WireRestored, WireResult,
-    WireTaskGuideState, WireTransition,
+    WireChunk, WireClientSpend, WireControlError, WireHold, WireImplementOpening, WireMcpCommand,
+    WireOperation, WireOperationStatus, WireOutcome, WirePrompt, WireQuery, WireRead, WireReply,
+    WireRequest, WireRestored, WireResult, WireTaskGuideState, WireTransition,
 };
 use crate::locked;
 
@@ -62,7 +64,13 @@ pub trait HostIntents: Send + Sync {
     fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId>;
     /// Runs `action` of the live buffer `buffer_id` at `row`. False when the host knows no
     /// such buffer or action.
-    fn buffer_action(&self, buffer_id: u64, action: &str, row: usize) -> bool;
+    fn buffer_action(&self, buffer_id: u64, action: &str, row: usize) -> Resolving<bool>;
+}
+
+/// What a link answers a [`WireRead`] from: what it holds for the attachment, never the
+/// session.
+pub trait ChunkSource: Send + Sync {
+    fn read(&self, read: &WireRead) -> Option<WireChunk>;
 }
 
 type Pending = BoxFuture<'static, WireResult>;
@@ -149,29 +157,59 @@ impl OperationRegistry {
 pub struct HostRpc {
     control: Arc<dyn SessionControl>,
     controller: Controller,
+    /// Which of the controller's attachments this is, which fences what it holds.
+    generation: u64,
     intents: Arc<dyn HostIntents>,
     operations: Arc<OperationRegistry>,
+    chunks: Arc<dyn ChunkSource>,
 }
 
 impl HostRpc {
     pub fn new(
         control: Arc<dyn SessionControl>,
         controller: Controller,
+        generation: u64,
         intents: Arc<dyn HostIntents>,
         operations: Arc<OperationRegistry>,
+        chunks: Arc<dyn ChunkSource>,
     ) -> Self {
         Self {
             control,
             controller,
+            generation,
             intents,
             operations,
+            chunks,
         }
     }
 
     /// Runs `requests` in the order they came, answering each on `replies` once it settled.
-    /// Ends when the link drops. An operation it already began runs on, and its outcome stays
-    /// for a status check.
+    /// Ends when the link drops, letting go of every hold the attachment has on the session.
+    /// An operation it already began runs on, and its outcome stays for a status check.
     pub async fn serve(&self, requests: Receiver<WireRequest>, replies: Sender<WireReply>) {
+        self.serve_requests(requests, replies).await;
+        let released =
+            self.request(|reply| SessionCommand::Queue(self.hold(HoldChange::Release, reply)));
+        if let Err(error) = released.await {
+            tracing::warn!(
+                ?error,
+                controller = %self.controller.id,
+                generation = self.generation,
+                "the session kept the holds of a dropped attachment"
+            );
+        }
+    }
+
+    fn hold(&self, change: HoldChange, reply: ControlReply<bool>) -> QueueRequest {
+        QueueRequest::ControllerHold {
+            controller: self.controller.id,
+            generation: self.generation,
+            change,
+            reply,
+        }
+    }
+
+    async fn serve_requests(&self, requests: Receiver<WireRequest>, replies: Sender<WireReply>) {
         while let Ok(WireRequest { op, operation }) = requests.recv_async().await {
             if !self.operations.take(op) {
                 tracing::warn!(
@@ -187,8 +225,11 @@ impl HostRpc {
             }
             let operations = Arc::clone(&self.operations);
             let replies = replies.clone();
-            let check = matches!(operation, WireOperation::Status { .. });
-            if !check {
+            let recorded = !matches!(
+                operation,
+                WireOperation::Status { .. } | WireOperation::Read { .. }
+            );
+            if recorded {
                 operations.begin(op);
             }
             let pending = match self.issue(operation).await {
@@ -197,7 +238,7 @@ impl HostRpc {
             };
             smol::spawn(async move {
                 let result = pending.await;
-                if !check {
+                if recorded {
                     operations.settle(op, &result);
                 }
                 let _ = replies.send(WireReply { op, result });
@@ -552,9 +593,13 @@ impl HostRpc {
                 buffer_id,
                 action,
                 row,
-            } => Box::pin(future::ready(Ok(WireOutcome::Flag {
-                value: self.intents.buffer_action(buffer_id, &action, row),
-            }))),
+            } => {
+                let value = resolved(self.intents.buffer_action(buffer_id, &action, row)).await?;
+                Box::pin(future::ready(Ok(WireOutcome::Flag { value })))
+            }
+            WireOperation::ControllerHold { hold } => {
+                self.queue(|reply| self.hold(HoldChange::Set(hold.into()), reply), flag)
+            }
             WireOperation::QueueWithdraw => {
                 let controller = self.controller.id;
                 self.queue(
@@ -717,6 +762,9 @@ impl HostRpc {
                     WireOutcome::from,
                 )
             }
+            WireOperation::Read { read } => Box::pin(future::ready(Ok(WireOutcome::Chunk {
+                chunk: self.chunks.read(&read),
+            }))),
         })
     }
 
@@ -862,6 +910,34 @@ impl From<WireAutopilotRequest> for AutopilotRequest {
     }
 }
 
+impl From<WireHold> for ControllerHold {
+    fn from(hold: WireHold) -> Self {
+        match hold {
+            WireHold::NextTurn { ready } => Self::NextTurn(ready),
+            WireHold::AutomaticRuns { ready, heard } => Self::AutomaticRuns { ready, heard },
+            WireHold::AutomationDelivery { ready } => Self::AutomationDelivery(ready),
+            WireHold::Peer { blocked, paused } => Self::Peer { blocked, paused },
+            WireHold::Submissions { prompt, goal } => Self::Submissions { prompt, goal },
+            WireHold::Dispatch { allowed } => Self::Dispatch(allowed),
+            WireHold::DecidesImplement { decides } => Self::DecidesImplement(decides),
+            WireHold::Implement { chosen_by, opening } => {
+                Self::Implement(Box::new(ClientImplement {
+                    chosen_by,
+                    opening: opening.map(|WireImplementOpening { seq, text }| {
+                        Message::autopilot_observation(
+                            text,
+                            AutopilotOrigin {
+                                seq,
+                                kind: AutopilotMessageKind::Implement,
+                            },
+                        )
+                    }),
+                }))
+            }
+        }
+    }
+}
+
 impl From<WireAgentCommand> for AgentCommand {
     fn from(command: WireAgentCommand) -> Self {
         match command {
@@ -932,13 +1008,18 @@ mod tests {
     use strum::IntoEnumIterator;
     use test_case::test_case;
 
+    use caudra_agent::session::queue::queue;
+    use caudra_agent::session::session_queue::SessionQueue;
+
     use super::*;
     use crate::native::rpc::WireRestoreMode;
     use crate::native::{OperationLedger, Settled};
     use crate::test_support::OFFLINE_SPEC;
+    use caudra_agent::native::{WireValueChunk, WireValueRef};
 
     const SESSION_COMMANDS: usize = 32;
-    const QUEUE_REQUESTS: usize = 14;
+    const QUEUE_REQUESTS: usize = 15;
+    const GENERATION: u64 = 3;
     const CONTROLLER_LABEL: &str = "remote laptop";
     const PROMPT: &str = "rename foo to bar";
     const TASK: &str = "task-1";
@@ -952,6 +1033,7 @@ mod tests {
     const RESTORE_NOTICE: &str = "Reverted 2 files";
     const QUERY_REVISION: u64 = 7;
     const PROVIDER: &str = "openai";
+    const HOLDS_KEPT: &str = "a dropped link must let go of its attachment's holds";
 
     /// How a session command or queue request reaches a remote controller.
     enum Row {
@@ -1145,6 +1227,9 @@ mod tests {
                 id,
                 expected_revision,
             }),
+            Kind::ControllerHold => Row::Remote(Op::ControllerHold {
+                hold: WireHold::NextTurn { ready: true },
+            }),
         }
     }
 
@@ -1219,8 +1304,24 @@ mod tests {
             ready(Err(NO_FORK.into()))
         }
 
-        fn buffer_action(&self, buffer_id: u64, _: &str, _: usize) -> bool {
-            buffer_id == KNOWN_BUFFER
+        fn buffer_action(&self, buffer_id: u64, _: &str, _: usize) -> Resolving<bool> {
+            ready(Ok(buffer_id == KNOWN_BUFFER))
+        }
+    }
+
+    /// Answers every read with the one value chunk it holds.
+    struct Held;
+
+    fn held_chunk() -> WireChunk {
+        WireChunk::Value(WireValueChunk {
+            start: 0,
+            text: PROMPT.into(),
+        })
+    }
+
+    impl ChunkSource for Held {
+        fn read(&self, _: &WireRead) -> Option<WireChunk> {
+            Some(held_chunk())
         }
     }
 
@@ -1251,8 +1352,10 @@ mod tests {
             let rpc = Arc::new(HostRpc::new(
                 Arc::new(control),
                 controller.clone(),
+                GENERATION,
                 Arc::new(Intents),
                 Arc::default(),
+                Arc::new(Held),
             ));
             Self {
                 rpc,
@@ -1358,6 +1461,17 @@ mod tests {
             }
         }
 
+        /// Answers the release of the holds of a link that dropped.
+        async fn answer_release(&self) {
+            let SessionCommand::Queue(QueueRequest::ControllerHold { change, reply, .. }) =
+                self.command().await
+            else {
+                panic!("{HOLDS_KEPT}");
+            };
+            assert!(matches!(change, HoldChange::Release), "{HOLDS_KEPT}");
+            reply.send(Ok(true));
+        }
+
         fn answer_queue(&self, request: QueueRequest) {
             let admission = || QueueAdmission {
                 outcome: QueueOutcome::Refused(QueueRefusal::Busy),
@@ -1394,6 +1508,15 @@ mod tests {
                 | QueueRequest::Hold { reply, .. } => reply.send(Ok(true)),
                 QueueRequest::Pause { reply, .. } | QueueRequest::SetDelivery { reply, .. } => {
                     reply.send(Ok(()));
+                }
+                QueueRequest::ControllerHold {
+                    controller,
+                    generation,
+                    reply,
+                    ..
+                } => {
+                    assert_eq!((controller, generation), (self.controller.id, GENERATION));
+                    reply.send(Ok(true));
                 }
             }
         }
@@ -1452,6 +1575,38 @@ mod tests {
                 );
                 assert_eq!(result.is_ok(), ok, "{kind:?} answered {result:?}");
             }
+        });
+    }
+
+    /// R-2CREAD: a read is answered from what the link holds for the attachment, the values
+    /// and frames it sent references to and the transcript a snapshot names, so no session
+    /// command carries it and [`SESSION_COMMANDS`] stays as it was.
+    #[test]
+    fn a_chunk_read_never_reaches_the_session() {
+        smol::block_on(async {
+            let host = Host::new();
+            let link = host.link();
+            let mut ledger = OperationLedger::default();
+            let read = ledger.begin(WireOperation::Read {
+                read: WireRead::Value {
+                    reference: WireValueRef { id: 1, length: 1 },
+                    start: 0,
+                },
+            });
+            link.requests.send(read.clone()).expect("the host listens");
+
+            let reply = link.replies.recv_async().await.expect("the host replies");
+
+            assert_eq!(
+                ledger.settle(reply),
+                Some(Settled::Answered {
+                    op: read.op,
+                    result: Ok(WireOutcome::Chunk {
+                        chunk: Some(held_chunk()),
+                    }),
+                })
+            );
+            assert!(host.session.is_empty(), "a read reached the session");
         });
     }
 
@@ -1585,6 +1740,7 @@ mod tests {
             drop(first);
             assert_eq!(ledger.dropped(), vec![request.op]);
             host.answer(command);
+            host.answer_release().await;
 
             let second = host.link();
             let checks = ledger.reconnected();
@@ -1608,6 +1764,53 @@ mod tests {
             );
             assert_eq!(ledger.unknown().count(), 0);
             assert!(host.session.is_empty(), "the check ran the operation again");
+        });
+    }
+
+    /// Lands a hold change that reached the session on `queue`, as a runtime does.
+    fn change_holds(command: SessionCommand, queue: &SessionQueue) {
+        let SessionCommand::Queue(QueueRequest::ControllerHold {
+            controller,
+            generation,
+            change,
+            reply,
+        }) = command
+        else {
+            panic!("{HOLDS_KEPT}");
+        };
+        reply.send(Ok(queue.change_holds(controller, generation, change)));
+    }
+
+    #[test]
+    fn a_dropped_link_lets_go_of_its_controllers_holds_only() {
+        smol::block_on(async {
+            let host = Host::new();
+            let queue = SessionQueue::new(queue().0, Arc::default(), Arc::new(|| None));
+            let staying = CaudraId::generate();
+            queue.allow_next_turn(staying, false);
+            let (requests, incoming) = flume::unbounded();
+            let (outgoing, replies) = flume::unbounded();
+            let rpc = Arc::clone(&host.rpc);
+            let served = smol::spawn(async move { rpc.serve(incoming, outgoing).await });
+            let mut ledger = OperationLedger::default();
+            requests
+                .send(ledger.begin(WireOperation::ControllerHold {
+                    hold: WireHold::NextTurn { ready: false },
+                }))
+                .expect("the host listens");
+            change_holds(host.command().await, &queue);
+            replies.recv_async().await.expect("the host replies");
+
+            drop(requests);
+            future::or(async { change_holds(host.command().await, &queue) }, served).await;
+            let held_by_the_other = queue.turn_held();
+            queue.allow_next_turn(staying, true);
+
+            assert!(
+                held_by_the_other,
+                "a dropped link let go of another controller's hold"
+            );
+            assert!(!queue.turn_held(), "{HOLDS_KEPT}");
         });
     }
 

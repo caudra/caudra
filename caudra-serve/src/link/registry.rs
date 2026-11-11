@@ -18,6 +18,9 @@ const NODES_FILE_NAME: &str = "serve/nodes.json";
 const REGISTRY_LIMIT: usize = 1024 * 1024;
 /// What a paired node may serve the hub until a node policy narrows it.
 pub(crate) const DEFAULT_SCOPES: [&str; 4] = ["sessions", "workbench", "terminal", "browser"];
+/// The scope that lets a node's TUI open sessions through the hub. Pairing
+/// never grants it.
+pub(crate) const TUI_GRANT: &str = "tui";
 const DEFAULT_LABEL: &str = "Linked node";
 
 /// One paired node. Its credential is the digest of the keys it proves at
@@ -187,6 +190,25 @@ impl NodeRegistry {
         self.unsaved().insert(id.to_owned());
         self.save_revocations(now_ms)?;
         Ok(true)
+    }
+
+    /// Whether node `id` holds `scope` and was never revoked.
+    pub(crate) fn grants(&self, id: &str, scope: &str) -> Result<bool, LinkError> {
+        Ok(!self.unsaved().contains(id)
+            && self.list()?.iter().any(|node| {
+                node.id == id && node.revoked_at.is_none() && node.scopes.contains(scope)
+            }))
+    }
+
+    /// Gives node `id` `scope`.
+    #[cfg(test)]
+    pub(super) fn grant(&self, id: &str, scope: &str) -> Result<(), LinkError> {
+        self.update(|nodes| {
+            for node in nodes.iter_mut().filter(|node| node.id == id) {
+                node.scopes.insert(scope.to_owned());
+            }
+            Ok(())
+        })
     }
 
     /// Whether node `id` was revoked, saved or not.

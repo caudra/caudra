@@ -22,7 +22,9 @@ use caudra_link::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
-use caudra_storage::sessions::{OpenSession, PermissionMode};
+use caudra_storage::sessions::{
+    OpenSession, PermissionMode, Session as StoredSession, SessionDatabase,
+};
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use futures_lite::future;
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -74,6 +76,7 @@ use crate::projects::{PROJECTS_PATH, Projects};
 use crate::qr;
 use crate::roots::Roots;
 use crate::routes::{NODE_OFFLINE, UNKNOWN_NODE};
+use crate::sessions::tests::Message as StoredMessage;
 use crate::take_over::TakeOvers;
 use crate::terminal::{
     OUTPUT_TAG, TERMINAL_CONNECT_PATH, TERMINAL_PROTOCOL, TERMINAL_TICKET_PATH, TERMINALS_PATH,
@@ -124,6 +127,9 @@ const INSTANCES_FIELD: &str = "instances";
 const INSTANCE_FIELD: &str = "instance";
 const REVISION_FIELD: &str = "revision";
 const PAUSED_FIELD: &str = "paused";
+const SAVED_FIELD: &str = "saved";
+const MODEL: &str = "test/model";
+const CWD: &str = "/work/project";
 const INITIAL_REVISION: u64 = 0;
 const SHARED_REVISION: u64 = 1;
 const PAUSED_REVISION: u64 = 2;
@@ -403,6 +409,17 @@ impl TestNode {
         })
     }
 
+    /// A node that shows its hub the sessions `sessions` holds.
+    fn showing(sessions: Arc<dyn SessionSource>) -> Self {
+        Self::new(None, |state_dir, _| {
+            (
+                Arc::new(Probe::default()) as _,
+                sessions,
+                Arc::new(projects_of(state_dir)),
+            )
+        })
+    }
+
     fn new(
         identity: Option<NodeIdentity>,
         serves: impl FnOnce(&StateDir, String) -> (Arc<dyn Node>, Arc<dyn SessionSource>, Arc<Projects>),
@@ -507,6 +524,7 @@ impl TestNode {
                 kind: ProcessKind::Headless,
             },
             projects: Arc::clone(&self.projects),
+            node_key: node_id(self.identity.public()),
         };
         self.runtime
             .spawn(async move { serve_link(link, &hub, served, None, None).await });
@@ -789,6 +807,35 @@ struct NoSessions;
 impl SessionSource for NoSessions {
     fn sessions(&self) -> Vec<NodeSession> {
         Vec::new()
+    }
+}
+
+/// The sessions a node shows its hub, as the test adds them.
+#[derive(Default)]
+struct Showing(Mutex<Vec<CaudraId>>);
+
+impl Showing {
+    fn add(&self, session: CaudraId) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(session);
+    }
+}
+
+impl SessionSource for Showing {
+    fn sessions(&self) -> Vec<NodeSession> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|&id| NodeSession {
+                id,
+                title: String::new(),
+                project: String::new(),
+                state: None,
+            })
+            .collect()
     }
 }
 
@@ -1237,6 +1284,35 @@ fn status_names_each_sessions_node_and_marks_a_lost_nodes_sessions_offline() {
     assert_eq!(offline["held_by"][PID_FIELD], process::id());
 }
 
+/// A remote node saves its sessions in its own store, which the hub never
+/// reads, so the node tells the hub once it first saved one, and the hub
+/// keeps it saved as the node announces its sessions again.
+#[test]
+fn a_remote_nodes_session_is_told_saved_once_its_own_store_saves_it() {
+    let session = StoredSession::<StoredMessage, Value, Value>::new(MODEL, CWD);
+    let later = CaudraId::generate();
+    let showing = Arc::new(Showing::default());
+    showing.add(session.id);
+    let linked = Linked::start_with(TestNode::showing(Arc::clone(&showing) as _));
+    let of = |id: CaudraId| move |status: &Value| status["session"] == id.to_string();
+    let unsaved = told_status(&linked.rig, of(session.id));
+
+    SessionDatabase::open_state(linked.node.projects.storage())
+        .unwrap()
+        .save(&session, None)
+        .unwrap();
+    let saved = told_status(&linked.rig, |status| {
+        of(session.id)(status) && status[SAVED_FIELD] == Value::Bool(true)
+    });
+    showing.add(later);
+    told_status(&linked.rig, of(later));
+    let announced_again = told_status(&linked.rig, of(session.id));
+
+    assert_eq!(unsaved.get(SAVED_FIELD), None);
+    assert_eq!(saved["node"], Value::from(linked.id.as_str()));
+    assert_eq!(announced_again[SAVED_FIELD], Value::Bool(true));
+}
+
 #[test]
 fn the_status_stream_tells_as_a_node_links_unlinks_and_is_revoked() {
     let rig = Rig::start();
@@ -1510,6 +1586,7 @@ async fn only_sessions_of_processes_sharing_the_state_are_read_from_its_store() 
             pid: HOLDER_PID,
             state: None,
             offline: false,
+            saved: false,
         };
         hub.linked().insert(
             node.to_owned(),
@@ -1539,6 +1616,7 @@ async fn accepted(listener: &TcpListener) -> Frames {
 fn dialer(store: LinkStore, state: &Path, stop: CancellationToken) -> Arc<Dialer> {
     let instance = random_id().unwrap();
     let projects = Arc::new(projects_of(&StateDir::from_path(state.to_owned())));
+    let node_key = node_id(store.identity().public());
     Arc::new(Dialer {
         activity: Default::default(),
         hello: hello(
@@ -1562,6 +1640,7 @@ fn dialer(store: LinkStore, state: &Path, stop: CancellationToken) -> Arc<Dialer
                 kind: ProcessKind::Headless,
             },
             projects: Arc::clone(&projects),
+            node_key: node_key.clone(),
         }),
         stop,
     })
@@ -1619,6 +1698,8 @@ async fn a_hub_dropped_mid_handshake_again_and_again_keeps_the_nodes_pin() {
 }
 
 mod headless;
+mod native;
+mod relay;
 mod stalled_disk;
 
 #[cfg(unix)]

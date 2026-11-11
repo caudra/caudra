@@ -381,6 +381,7 @@ impl Dialer {
             }
         };
         let mut driven = tokio::spawn(driver);
+        let _opened = self.activity.linked(hub, link.clone());
         let served = (self.served)();
         let mut serving = tokio::spawn({
             let link = link.clone();

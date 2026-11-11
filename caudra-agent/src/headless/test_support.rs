@@ -1780,13 +1780,37 @@ pub(super) async fn commit_pick(handle: &InteractiveHandle) -> Result<(), Contro
     .await
 }
 
+/// A stored model spec, thinking and speed.
+pub(super) type StoredPick = (String, Option<StoredThinking>, bool);
+
 /// The model, thinking and speed a session reopens on, as stored.
-pub(super) fn stored_selection(
-    session: &WorkflowSession,
-) -> Option<(String, Option<StoredThinking>, bool)> {
+pub(super) fn stored_selection(session: &WorkflowSession) -> Option<StoredPick> {
     StoredSession::load(session_id(), &session.state_dir)
         .ok()
         .map(|stored| (stored.model, stored.meta.thinking, stored.meta.fast))
+}
+
+/// The model, thinking and speed `selection` stores.
+pub(super) fn stored_as(selection: SessionModel) -> Option<StoredPick> {
+    Some((
+        selection.model.spec(),
+        Some(selection.thinking.into()),
+        selection.fast,
+    ))
+}
+
+/// The model, thinking, speed and mode a session reopens on, as stored.
+pub(super) fn stored_reopening(
+    session: &WorkflowSession,
+) -> (Option<StoredPick>, Option<StoredMode>) {
+    StoredSession::load(session_id(), &session.state_dir)
+        .ok()
+        .map_or((None, None), |stored| {
+            (
+                Some((stored.model, stored.meta.thinking, stored.meta.fast)),
+                stored.meta.mode,
+            )
+        })
 }
 
 const PICKED_LEVEL: &str = "off";

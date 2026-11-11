@@ -11,7 +11,7 @@ use caudra_automation::request::{
     AutomationError, AutomationRequest, AutomationResponse, SessionSignal,
 };
 use caudra_config::{CacheWarmingMode, PermissionsConfig};
-use caudra_providers::{Billing, HistoryItem, Model, ThinkingConfig, TokenUsage};
+use caudra_providers::{Billing, HistoryItem, Message, Model, ThinkingConfig, TokenUsage};
 use caudra_storage::autopilot::{AutopilotStopper, DecisionOutcome};
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{
@@ -1578,6 +1578,55 @@ pub enum QueueRequest {
         expected_revision: Option<u64>,
         reply: ControlReply<bool>,
     },
+    /// Changes what `controller`'s attachment `generation` holds of the session. The reply
+    /// says whether it took effect: a change from an older attachment of the controller, or
+    /// from one that already let go, is ignored.
+    ControllerHold {
+        controller: CaudraId,
+        generation: u64,
+        change: HoldChange,
+        reply: ControlReply<bool>,
+    },
+}
+
+/// What a controller holds of a session on facts only it knows, set again whenever they change.
+#[derive(Debug, Clone)]
+pub enum ControllerHold {
+    /// Whether the session's next queued turn may go.
+    NextTurn(bool),
+    /// Whether a run nobody prompted may go, as of the run start the controller `heard` of last.
+    AutomaticRuns { ready: bool, heard: Option<u64> },
+    /// Whether a `next` automation delivery may take its turn.
+    AutomationDelivery(bool),
+    /// Whether the session's peer holds what it is sent, or only starts no turn for it.
+    Peer { blocked: bool, paused: bool },
+    /// Why the controller refuses a person's prompt or goal now.
+    Submissions {
+        prompt: Option<String>,
+        goal: Option<String>,
+    },
+    /// Whether the session may start queued work.
+    Dispatch(bool),
+    /// Whether the controller decides what the session implements: the run that implements a
+    /// plan waits for its reply.
+    DecidesImplement(bool),
+    /// The controller's reply on the plan a run chose to implement.
+    Implement(Box<ClientImplement>),
+}
+
+/// What a controller made of the plan run `chosen_by` chose to implement.
+#[derive(Debug, Clone)]
+pub struct ClientImplement {
+    pub chosen_by: u64,
+    /// The implement run's opening, `None` when the controller leaves the plan to the user.
+    pub opening: Option<Message>,
+}
+
+#[derive(Debug, Clone)]
+pub enum HoldChange {
+    Set(ControllerHold),
+    /// Lets go of every hold, as the controller detaches or its link drops.
+    Release,
 }
 
 impl QueueRequest {
@@ -1614,7 +1663,8 @@ impl QueueRequest {
             | Self::WithdrawController { .. }
             | Self::Submit { .. }
             | Self::Compact { .. }
-            | Self::Pause { .. } => None,
+            | Self::Pause { .. }
+            | Self::ControllerHold { .. } => None,
         }
     }
 
@@ -1631,7 +1681,8 @@ impl QueueRequest {
             | Self::CancelEdit { reply, .. }
             | Self::Move { reply, .. }
             | Self::SetAdmission { reply, .. }
-            | Self::Hold { reply, .. } => reply.send(Err(error)),
+            | Self::Hold { reply, .. }
+            | Self::ControllerHold { reply, .. } => reply.send(Err(error)),
             Self::Pause { reply, .. } | Self::SetDelivery { reply, .. } => reply.send(Err(error)),
         }
     }
