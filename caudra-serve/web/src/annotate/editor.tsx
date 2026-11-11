@@ -15,7 +15,15 @@ import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger
+} from "@/components/ui/dropdown-menu"
+import {
   MARK_COLORS,
+  MARK_SIZES,
   MAX_LABEL_CHARS,
   MAX_MARKS,
   beginMark,
@@ -28,6 +36,8 @@ import {
   type Grab,
   type Mark,
   type MarkColor,
+  type MarkSizeName,
+  type MarkStyle,
   type Point,
   type Tool
 } from "./marks"
@@ -50,6 +60,13 @@ const TOOLS: { tool: EditorTool; label: string; Icon: ComponentType }[] = [
   { tool: "marker", label: "Numbered marker", Icon: HashIcon }
 ]
 const COLORS = Object.keys(MARK_COLORS) as MarkColor[]
+const SIZES = Object.keys(MARK_SIZES) as MarkSizeName[]
+/** The thickness of a size's sample line at medium. */
+const SIZE_SAMPLE_PX = 3
+
+function SizeSample({ size }: { size: MarkSizeName }) {
+  return <span className="annotate-size-sample" style={{ height: SIZE_SAMPLE_PX * MARK_SIZES[size].scale }} />
+}
 
 type Drawing = { id: number; from: Point; mark: Mark }
 type Dragging = { id: number; grab: Grab; from: Point; mark: Mark }
@@ -67,7 +84,7 @@ export type EditorProps = {
 /** Draws marks over `image`. It only edits the list: the caller renders and keeps the result. */
 export default function AnnotateEditor({ title, image, initial, confirmLabel, onConfirm, onCancel }: EditorProps) {
   const [tool, setTool] = useState<EditorTool>("arrow")
-  const [color, setColor] = useState<MarkColor>("red")
+  const [style, setStyle] = useState<MarkStyle>({ color: "red", size: "medium" })
   const [list, setList] = useState(initial)
   const [past, setPast] = useState<Mark[][]>([])
   const [selected, setSelected] = useState<number | null>(null)
@@ -127,7 +144,7 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
   }
   const withTyped = () =>
     typing?.text.trim() && list.length < MAX_MARKS
-      ? [...list, { kind: "text", color, at: typing.at, text: typing.text.trim() } satisfies Mark]
+      ? [...list, { kind: "text", ...style, at: typing.at, text: typing.text.trim() } satisfies Mark]
       : list
   const add = (mark: Mark) => {
     if (list.length >= MAX_MARKS) toast.error(TOO_MANY_MARKS)
@@ -144,10 +161,13 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
     commit(removeMark(list, selected))
     setSelected(null)
   }
-  const recolor = (choice: MarkColor) => {
-    setColor(choice)
-    if (selected !== null && list[selected].color !== choice)
-      commit(list.with(selected, { ...list[selected], color: choice }))
+  /** Sets the style of new marks, and of the selected mark. */
+  const restyle = (change: Partial<MarkStyle>) => {
+    setStyle({ ...style, ...change })
+    if (selected === null) return
+    const mark = list[selected]
+    const next = { ...mark, ...change }
+    if (next.color !== mark.color || next.size !== mark.size) commit(list.with(selected, next))
   }
   const choose = (choice: EditorTool) => {
     setTool(choice)
@@ -218,14 +238,40 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
                 size="icon"
                 className="annotate-button"
                 aria-label={MARK_COLORS[choice].label}
-                aria-pressed={color === choice}
+                aria-pressed={style.color === choice}
                 title={MARK_COLORS[choice].label}
-                onClick={() => recolor(choice)}
+                onClick={() => restyle({ color: choice })}
               >
                 <span className="annotate-swatch" style={{ background: MARK_COLORS[choice].fill }} />
               </Button>
             ))}
           </div>
+          <DropdownMenu modal={false}>
+            <DropdownMenuTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="annotate-button"
+                aria-label={`Size: ${MARK_SIZES[style.size].label}`}
+                title="Size"
+              >
+                <SizeSample size={style.size} />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent aria-label="Size">
+              <DropdownMenuRadioGroup
+                value={style.size}
+                onValueChange={(value) => restyle({ size: value as MarkSizeName })}
+              >
+                {SIZES.map((choice) => (
+                  <DropdownMenuRadioItem key={choice} value={choice} className="annotate-size-item">
+                    <SizeSample size={choice} />
+                    {MARK_SIZES[choice].label}
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+            </DropdownMenuContent>
+          </DropdownMenu>
           <Button
             variant="ghost"
             size="icon"
@@ -298,7 +344,7 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
                   const grab = context && grabAt(list, selected, point, reach, bitmap, measureWith(context))
                   setSelected(grab ? grab.index : null)
                   if (!grab) return
-                  setColor(list[grab.index].color)
+                  setStyle({ color: list[grab.index].color, size: list[grab.index].size })
                   event.currentTarget.setPointerCapture(event.pointerId)
                   setDragging({ id: event.pointerId, grab, from: point, mark: list[grab.index] })
                 } else if (tool === "text") {
@@ -310,11 +356,11 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
                     top: event.clientY - (box?.top ?? 0),
                     text: ""
                   })
-                } else if (tool === "marker") add({ kind: "marker", color, at: point, n: nextMarker(list) })
+                } else if (tool === "marker") add({ kind: "marker", ...style, at: point, n: nextMarker(list) })
                 else if (list.length >= MAX_MARKS) toast.error(TOO_MANY_MARKS)
                 else {
                   event.currentTarget.setPointerCapture(event.pointerId)
-                  setDrawing({ id: event.pointerId, from: point, mark: beginMark(tool, color, point) })
+                  setDrawing({ id: event.pointerId, from: point, mark: beginMark(tool, style, point) })
                 }
               }}
               onPointerMove={(event) => {

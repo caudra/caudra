@@ -42,6 +42,17 @@
   border-radius: 9999px;
   box-shadow: 0 0 0 1px var(--border);
 }
+.annotate-size-sample {
+  display: inline-block;
+  width: 1.25rem;
+  border-radius: 9999px;
+  background: currentColor;
+}
+@media (max-width: 767px), (pointer: coarse) {
+  .annotate-size-item {
+    min-height: 44px;
+  }
+}
 .annotate-text-button[data-slot="button"] {
   min-height: 44px;
 }

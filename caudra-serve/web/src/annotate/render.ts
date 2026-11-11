@@ -45,9 +45,9 @@ export function measureWith(context: CanvasRenderingContext2D): Measure {
 }
 
 /** Outlines the selected mark and draws its handles, each `handle` image pixels in radius. */
-export function drawSelection(context: CanvasRenderingContext2D, mark: Mark, size: Size, handle: number) {
-  const box = outline(mark, size, measureWith(context))
-  const pad = markSize(size.width, size.height).stroke
+export function drawSelection(context: CanvasRenderingContext2D, mark: Mark, image: Size, handle: number) {
+  const box = outline(mark, image, measureWith(context))
+  const pad = markSize(image, mark.size).stroke
   context.save()
   context.lineWidth = handle * SELECTION_LINE_RADII
   context.strokeStyle = SELECTION_COLOR
@@ -67,17 +67,17 @@ export function drawSelection(context: CanvasRenderingContext2D, mark: Mark, siz
   context.restore()
 }
 
-/** Draws `list` over an image of `size`, in its pixels. The editor and the exported image share it. */
-export function drawMarks(context: CanvasRenderingContext2D, list: Mark[], size: Size) {
-  const { stroke, head, marker, font } = markSize(size.width, size.height)
+/** Draws `list` over `image`, in its pixels. The editor and the exported image share it. */
+export function drawMarks(context: CanvasRenderingContext2D, list: Mark[], image: Size) {
   context.save()
   context.lineCap = "round"
   context.lineJoin = "round"
-  context.lineWidth = stroke
   context.shadowColor = HALO
-  context.shadowBlur = stroke
   for (const mark of list) {
+    const { stroke, head, marker, font } = markSize(image, mark.size)
     const { fill, ink } = MARK_COLORS[mark.color]
+    context.lineWidth = stroke
+    context.shadowBlur = stroke
     context.strokeStyle = fill
     context.fillStyle = fill
     switch (mark.kind) {

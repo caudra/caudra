@@ -158,6 +158,9 @@ test("an image in the composer takes marks, and deleting them all restores it", 
   const editor = page.getByRole("dialog")
 
   await annotate.click()
+  await editor.getByRole("button", { name: "Size: Medium", exact: true }).click()
+  await page.getByRole("menuitemradio", { name: "Extra large", exact: true }).click()
+  await expect(editor.getByRole("button", { name: "Size: Extra large", exact: true })).toBeVisible()
   await drawOnImage(page, { x: 20, y: 20 }, { x: 150, y: 70 })
   await shot(page, `${info.project.name}-annotate-composer`)
   await editor.getByRole("button", { name: "Save", exact: true }).click()

@@ -85,8 +85,8 @@ test("a drag on the half-size image draws in image pixels", async () => {
   view.click(view.button("Arrow"))
   view.drag([20, 20], [700, 500])
   expect(view.confirmed()).toEqual([
-    { kind: "rect", color: "red", x: 100, y: 100, width: 100, height: 100 },
-    { kind: "arrow", color: "blue", from: { x: 0, y: 0 }, to: { x: 1280, y: 800 } }
+    { kind: "rect", color: "red", size: "medium", x: 100, y: 100, width: 100, height: 100 },
+    { kind: "arrow", color: "blue", size: "medium", from: { x: 0, y: 0 }, to: { x: 1280, y: 800 } }
   ])
 })
 
@@ -96,7 +96,7 @@ test("the pen records its path and a click alone draws no arrow", async () => {
   view.click(view.button("Pen"))
   view.drag([30, 30], [40, 30], [40, 40])
   expect(view.confirmed()).toEqual([
-    { kind: "pen", color: "red", points: [{ x: 20, y: 20 }, { x: 40, y: 20 }, { x: 40, y: 40 }] }
+    { kind: "pen", color: "red", size: "medium", points: [{ x: 20, y: 20 }, { x: 40, y: 20 }, { x: 40, y: 40 }] }
   ])
 })
 
@@ -123,11 +123,11 @@ test("a label commits on Enter and is dropped on Escape", async () => {
   type([90, 90], "never mind", "Escape")
   expect(view.cancel).not.toHaveBeenCalled()
   expect(document.querySelector("input[aria-label='Label text']")).toBeNull()
-  expect(view.confirmed()).toEqual([{ kind: "text", color: "red", at: { x: 100, y: 100 }, text: "too wide" }])
+  expect(view.confirmed()).toEqual([{ kind: "text", color: "red", size: "medium", at: { x: 100, y: 100 }, text: "too wide" }])
 })
 
 test("undo takes back the last mark, and clear takes them all", async () => {
-  const marker = (n: number): Mark => ({ kind: "marker", color: "red", at: { x: n, y: n }, n })
+  const marker = (n: number): Mark => ({ kind: "marker", color: "red", size: "medium", at: { x: n, y: n }, n })
   const view = await mount([marker(1), marker(2), marker(3)])
   view.click(view.button("Undo"))
   view.key(view.canvas, { key: "z", ctrlKey: true })
@@ -137,7 +137,7 @@ test("undo takes back the last mark, and clear takes them all", async () => {
 })
 
 test("select moves a box and resizes it at a corner, and undo steps back through each edit", async () => {
-  const box: Mark = { kind: "rect", color: "red", x: 100, y: 100, width: 200, height: 100 }
+  const box: Mark = { kind: "rect", color: "red", size: "medium", x: 100, y: 100, width: 200, height: 100 }
   const view = await mount([box])
   view.click(view.button("Select"))
   view.drag([70, 95], [95, 105])
@@ -153,6 +153,7 @@ test("a selected mark takes a new color and is deleted with its key, and Escape 
   const marker = (n: number, color: Mark["color"] = "red", place = n): Mark => ({
     kind: "marker",
     color,
+    size: "medium",
     at: { x: place * 100, y: place * 100 },
     n
   })
@@ -169,6 +170,33 @@ test("a selected mark takes a new color and is deleted with its key, and Escape 
   view.key(view.canvas, { key: "Escape" })
   expect(view.cancel).not.toHaveBeenCalled()
   expect(view.button("Delete mark").disabled).toBe(true)
+})
+
+test("the size menu sets the size of new marks and of the selected one", async () => {
+  const view = await mount()
+  const pickSize = async (label: string) => {
+    const trigger = document.querySelector<HTMLButtonElement>('button[aria-label^="Size:"]')!
+    await act(async () => {
+      trigger.focus()
+      trigger.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }))
+    })
+    const item = [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')].find(
+      (element) => element.textContent === label
+    )!
+    await act(async () => {
+      item.focus()
+      item.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Enter" }))
+    })
+  }
+  await pickSize("Large")
+  expect(view.button("Size: Large")).not.toBeNull()
+  view.click(view.button("Numbered marker"))
+  view.pointer("pointerdown", [70, 70])
+  expect(view.confirmed()?.map((mark) => mark.size)).toEqual(["large"])
+  view.click(view.button("Select"))
+  view.drag([70, 70], [70, 70])
+  await pickSize("Small")
+  expect(view.confirmed()).toEqual([{ kind: "marker", color: "red", size: "small", at: { x: 100, y: 100 }, n: 1 }])
 })
 
 test("cancel leaves without confirming", async () => {

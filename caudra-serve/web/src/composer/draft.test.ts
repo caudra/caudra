@@ -316,7 +316,7 @@ const MARKED: ImageAttachment = {
   data: "bWFya2Vk",
   marks: {
     original: { mimeType: IMAGE.mimeType, data: IMAGE.data, size: IMAGE.size },
-    list: [{ kind: "marker", color: "red", at: { x: 4, y: 5 }, n: 1 }],
+    list: [{ kind: "marker", color: "red", size: "medium", at: { x: 4, y: 5 }, n: 1 }],
     width: 640,
     height: 480
   }

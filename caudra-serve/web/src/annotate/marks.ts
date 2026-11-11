@@ -6,6 +6,13 @@ export const MARK_COLORS = {
   green: { label: "Green", fill: "#22c55e", ink: "#111111" },
   blue: { label: "Blue", fill: "#3b82f6", ink: "#ffffff" }
 } as const
+/** Stroke widths, arrowheads, markers and label text all scale together. */
+export const MARK_SIZES = {
+  small: { label: "Small", scale: 0.6 },
+  medium: { label: "Medium", scale: 1 },
+  large: { label: "Large", scale: 1.8 },
+  huge: { label: "Extra large", scale: 3 }
+} as const
 export const MAX_MARKS = 100
 export const MAX_PEN_POINTS = 2000
 /** Image pixels a pen stroke moves before it records another point. */
@@ -26,9 +33,11 @@ const MAX_ELEMENT_CHARS = 200
 const MAX_ELEMENT_TEXT_CHARS = 80
 
 export type MarkColor = keyof typeof MARK_COLORS
+export type MarkSizeName = keyof typeof MARK_SIZES
+export type MarkStyle = { color: MarkColor; size: MarkSizeName }
 export type Point = { x: number; y: number }
 export type Box = { x: number; y: number; width: number; height: number }
-export type Mark = { color: MarkColor } & (
+export type Mark = MarkStyle & (
   | { kind: "arrow"; from: Point; to: Point }
   | ({ kind: "rect" } & Box)
   | { kind: "pen"; points: Point[] }
@@ -48,8 +57,8 @@ export type Grab = { index: number; handle: Handle }
 /** The width of `text` drawn as a label at `font` pixels. */
 export type Measure = (text: string, font: number) => number
 
-export function markSize(width: number, height: number) {
-  const unit = Math.max(MIN_UNIT_PX, Math.max(width, height) * UNIT_FRACTION)
+export function markSize(image: Size, size: MarkSizeName) {
+  const unit = Math.max(MIN_UNIT_PX, Math.max(image.width, image.height) * UNIT_FRACTION) * MARK_SIZES[size].scale
   return { stroke: unit, head: unit * HEAD_UNITS, marker: unit * MARKER_UNITS, font: unit * FONT_UNITS }
 }
 
@@ -70,14 +79,14 @@ export function addPenPoint(points: Point[], point: Point): Point[] {
   return [...points, point]
 }
 
-export function beginMark(tool: DragTool, color: MarkColor, at: Point): Mark {
+export function beginMark(tool: DragTool, style: MarkStyle, at: Point): Mark {
   switch (tool) {
     case "arrow":
-      return { kind: "arrow", color, from: at, to: at }
+      return { kind: "arrow", ...style, from: at, to: at }
     case "rect":
-      return { kind: "rect", color, ...at, width: 0, height: 0 }
+      return { kind: "rect", ...style, ...at, width: 0, height: 0 }
     case "pen":
-      return { kind: "pen", color, points: [at] }
+      return { kind: "pen", ...style, points: [at] }
   }
 }
 
@@ -167,8 +176,8 @@ export function labelBox(at: Point, text: string, font: number, measure: Measure
 }
 
 /** The area a mark is drawn over, which the editor outlines when it is selected. */
-export function outline(mark: Mark, size: Size, measure: Measure): Box {
-  const { marker, font } = markSize(size.width, size.height)
+export function outline(mark: Mark, image: Size, measure: Measure): Box {
+  const { marker, font } = markSize(image, mark.size)
   switch (mark.kind) {
     case "text":
       return labelBox(mark.at, mark.text, font, measure)
@@ -207,8 +216,8 @@ function pathDistance(point: Point, path: Point[]) {
   return Math.min(...path.map((to, index) => segmentDistance(point, path[Math.max(0, index - 1)], to)))
 }
 
-function hits(mark: Mark, point: Point, reach: number, size: Size, measure: Measure) {
-  const { stroke, head, marker, font } = markSize(size.width, size.height)
+function hits(mark: Mark, point: Point, reach: number, image: Size, measure: Measure) {
+  const { stroke, head, marker, font } = markSize(image, mark.size)
   const line = reach + stroke
   switch (mark.kind) {
     case "arrow":
@@ -233,22 +242,22 @@ export function grabAt(
   selected: number | null,
   point: Point,
   reach: number,
-  size: Size,
+  image: Size,
   measure: Measure
 ): Grab | null {
   const held = selected === null ? undefined : list[selected]
   const handle = held && handles(held).find(({ at }) => distance(point, at) <= reach)
   if (handle && selected !== null) return { index: selected, handle: handle.handle }
-  const index = list.findLastIndex((mark) => hits(mark, point, reach, size, measure))
+  const index = list.findLastIndex((mark) => hits(mark, point, reach, image, measure))
   return index < 0 ? null : { index, handle: "move" }
 }
 
 const within = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value))
 
-function moveMark(mark: Mark, dx: number, dy: number, size: Size): Mark {
+function moveMark(mark: Mark, dx: number, dy: number, image: Size): Mark {
   const box = boxAround(anchors(mark))
-  const x = within(dx, -box.x, size.width - box.x - box.width)
-  const y = within(dy, -box.y, size.height - box.y - box.height)
+  const x = within(dx, -box.x, image.width - box.x - box.width)
+  const y = within(dy, -box.y, image.height - box.y - box.height)
   const shift = (point: Point) => ({ x: point.x + x, y: point.y + y })
   switch (mark.kind) {
     case "arrow":
@@ -263,11 +272,11 @@ function moveMark(mark: Mark, dx: number, dy: number, size: Size): Mark {
   }
 }
 
-/** `mark` with `handle` dragged from `from` to `to`, kept inside an image of `size`. */
-export function dragMark(mark: Mark, handle: Handle, from: Point, to: Point, size: Size): Mark {
+/** `mark` with `handle` dragged from `from` to `to`, kept inside `image`. */
+export function dragMark(mark: Mark, handle: Handle, from: Point, to: Point, image: Size): Mark {
   const [dx, dy] = [to.x - from.x, to.y - from.y]
-  const shifted = (point: Point) => ({ x: within(point.x + dx, 0, size.width), y: within(point.y + dy, 0, size.height) })
-  if (handle === "move") return moveMark(mark, dx, dy, size)
+  const shifted = (point: Point) => ({ x: within(point.x + dx, 0, image.width), y: within(point.y + dy, 0, image.height) })
+  if (handle === "move") return moveMark(mark, dx, dy, image)
   if (mark.kind === "arrow" && handle === "from") return { ...mark, from: shifted(mark.from) }
   if (mark.kind === "arrow" && handle === "to") return { ...mark, to: shifted(mark.to) }
   if (mark.kind === "rect" && handle !== "from" && handle !== "to") {

@@ -14,7 +14,7 @@ const IMAGE: ImageAttachment = {
   elements: [{ tag: "main", selector: "main", text: "", box: { x: 0, y: 0, width: 64, height: 48 } }]
 }
 const BITMAP = { width: 64, height: 48 }
-const MARKS: Mark[] = [{ kind: "rect", color: "red", x: 1, y: 2, width: 30, height: 20 }]
+const MARKS: Mark[] = [{ kind: "rect", color: "red", size: "medium", x: 1, y: 2, width: 30, height: 20 }]
 const bitmapDescriptor = Object.getOwnPropertyDescriptor(globalThis, "createImageBitmap")
 const encoded: Record<string, number> = {}
 const spies: ReturnType<typeof spyOn>[] = []

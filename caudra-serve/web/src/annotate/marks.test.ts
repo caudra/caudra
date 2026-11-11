@@ -17,6 +17,8 @@ import {
   type Grab,
   type Handle,
   type Mark,
+  type MarkSizeName,
+  type MarkStyle,
   type Point,
   type ShotElement
 } from "./marks"
@@ -27,7 +29,8 @@ const PAGE: ShotElement = { tag: "main", selector: "main", text: "", box: { x: 0
 const CARD: ShotElement = { tag: "div", selector: ".card", text: "", box: { x: 100, y: 100, width: 400, height: 300 } }
 const SAVE: ShotElement = { tag: "button", selector: ".save", text: "Save", box: { x: 120, y: 340, width: 80, height: 32 } }
 const ELEMENTS = [PAGE, CARD, SAVE]
-const marker = (n: number): Mark => ({ kind: "marker", color: "red", at: { x: n, y: n }, n })
+const STYLE: MarkStyle = { color: "red", size: "medium" }
+const marker = (n: number): Mark => ({ kind: "marker", ...STYLE, at: { x: n, y: n }, n })
 
 describe("arrowhead", () => {
   test.each([
@@ -61,8 +64,8 @@ describe("pen", () => {
 describe("drags", () => {
   test("a rectangle spans the drag whichever way it goes", () => {
     const from = { x: 200, y: 150 }
-    const mark = extendMark(beginMark("rect", "red", from), from, { x: 100, y: 50 })
-    expect(mark).toEqual({ kind: "rect", color: "red", x: 100, y: 50, width: 100, height: 100 })
+    const mark = extendMark(beginMark("rect", STYLE, from), from, { x: 100, y: 50 })
+    expect(mark).toEqual({ kind: "rect", color: "red", size: "medium", x: 100, y: 50, width: 100, height: 100 })
   })
 
   test.each([
@@ -72,7 +75,7 @@ describe("drags", () => {
     ["a click with the pen draws a dot", "pen", { x: 10, y: 10 }, true]
   ] as const)("%s", (_, tool, to, kept) => {
     const from = { x: 10, y: 10 }
-    expect(drawn(extendMark(beginMark(tool, "red", from), from, to))).toBe(kept)
+    expect(drawn(extendMark(beginMark(tool, STYLE, from), from, to))).toBe(kept)
   })
 })
 
@@ -80,10 +83,10 @@ describe("select", () => {
   const SIZE = { width: IMAGE.width, height: IMAGE.height }
   const REACH = 8
   const measure = (text: string, font: number) => (text.length * font) / 2
-  const box: Mark = { kind: "rect", color: "red", x: 100, y: 100, width: 200, height: 100 }
-  const label: Mark = { kind: "text", color: "red", at: { x: 400, y: 400 }, text: "hello" }
-  const pen: Mark = { kind: "pen", color: "red", points: [{ x: 500, y: 500 }, { x: 600, y: 500 }] }
-  const arrow: Mark = { kind: "arrow", color: "red", from: { x: 0, y: 0 }, to: { x: 100, y: 100 } }
+  const box: Mark = { kind: "rect", color: "red", size: "medium", x: 100, y: 100, width: 200, height: 100 }
+  const label: Mark = { kind: "text", color: "red", size: "medium", at: { x: 400, y: 400 }, text: "hello" }
+  const pen: Mark = { kind: "pen", color: "red", size: "medium", points: [{ x: 500, y: 500 }, { x: 600, y: 500 }] }
+  const arrow: Mark = { kind: "arrow", color: "red", size: "medium", from: { x: 0, y: 0 }, to: { x: 100, y: 100 } }
 
   test.each<[string, Mark[], Point, Grab | null]>([
     ["a box is held by its edge", [box], { x: 104, y: 150 }, { index: 0, handle: "move" }],
@@ -129,39 +132,45 @@ test.each([
   expect(nextMarker(list)).toBe(next)
 })
 
-test.each([
-  ["a small image keeps the floor", 400, 300, 3],
-  ["a screen-sized image", 1280, 800, 3.2],
-  ["the same screen at twice the density", 1600, 2560, 6.4]
-])("marks follow the image's long side: %s", (_, width, height, stroke) => {
-  expect(markSize(width, height)).toEqual({ stroke, head: stroke * 5, marker: stroke * 4, font: stroke * 5 })
+test.each<[string, number, number, MarkSizeName, number]>([
+  ["a small image keeps the floor", 400, 300, "medium", 3],
+  ["a screen-sized image", 1280, 800, "medium", 3.2],
+  ["the same screen at twice the density", 1600, 2560, "medium", 6.4],
+  ["a small mark is thinner, even at the floor", 400, 300, "small", 1.8],
+  ["an extra large mark is three times as thick", 1280, 800, "huge", 9.6]
+])("marks follow the image's long side and their size: %s", (_, width, height, size, stroke) => {
+  const metrics = markSize({ width, height }, size)
+  expect(metrics.stroke).toBeCloseTo(stroke)
+  expect(metrics.head).toBeCloseTo(stroke * 5)
+  expect(metrics.marker).toBeCloseTo(stroke * 4)
+  expect(metrics.font).toBeCloseTo(stroke * 5)
 })
 
 describe("description", () => {
   test.each([
     [
       "an arrow names the smallest element under its tip",
-      { kind: "arrow", color: "red", from: { x: 600, y: 600 }, to: { x: 150, y: 350 } },
+      { kind: "arrow", color: "red", size: "medium", from: { x: 600, y: 600 }, to: { x: 150, y: 350 } },
       `- red arrow from (600, 600) to (150, 350), pointing at <button> .save "Save"`
     ],
     [
       "a rectangle names the element it covers best",
-      { kind: "rect", color: "blue", x: 90, y: 95, width: 420, height: 310 },
+      { kind: "rect", color: "blue", size: "medium", x: 90, y: 95, width: 420, height: 310 },
       "- blue rectangle 420×310 at (90, 95), around <div> .card"
     ],
     [
       "a marker names the element it sits on",
-      { kind: "marker", color: "green", at: { x: 700, y: 50 }, n: 2 },
+      { kind: "marker", color: "green", size: "medium", at: { x: 700, y: 50 }, n: 2 },
       "- green marker 2 at (700, 50), on <main> main"
     ],
     [
       "a pen stroke gives its bounds",
-      { kind: "pen", color: "yellow", points: [{ x: 110, y: 110 }, { x: 490.4, y: 390.6 }] },
+      { kind: "pen", color: "yellow", size: "medium", points: [{ x: 110, y: 110 }, { x: 490.4, y: 390.6 }] },
       "- yellow pen stroke within 380×281 at (110, 110), around <div> .card"
     ],
     [
       "a mark outside every element names none",
-      { kind: "text", color: "red", at: { x: 2000, y: 2000 }, text: " too\nlong " },
+      { kind: "text", color: "red", size: "medium", at: { x: 2000, y: 2000 }, text: " too\nlong " },
       '- red label "too long" at (2000, 2000)'
     ]
   ] as const)("%s", (_, mark, line) => {
@@ -169,7 +178,7 @@ describe("description", () => {
   })
 
   test("labels from the user are clipped", () => {
-    const text = describeMarks([{ kind: "text", color: "red", at: { x: 0, y: 0 }, text: "x".repeat(500) }], IMAGE)
+    const text = describeMarks([{ kind: "text", color: "red", size: "medium", at: { x: 0, y: 0 }, text: "x".repeat(500) }], IMAGE)
     expect(text).toContain(`"${"x".repeat(MAX_LABEL_CHARS - 1)}…"`)
   })
 
