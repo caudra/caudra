@@ -87,6 +87,22 @@
   touch-action: none;
   background: var(--muted);
 }
+.media-image-track {
+  position: absolute;
+  inset: 0;
+}
+.media-image-peek {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 100%;
+}
+.media-image-peek[data-side="previous"] {
+  right: 100%;
+}
+.media-image-peek[data-side="next"] {
+  left: 100%;
+}
 .media-image-stage canvas {
   position: absolute;
   inset: 0;

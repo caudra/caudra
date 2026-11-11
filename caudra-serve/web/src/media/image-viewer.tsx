@@ -1,68 +1,93 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { CopyIcon, DownloadIcon, MinusIcon, PlusIcon, ScanIcon } from "lucide-react"
 
+import { useSwipePager } from "@/lib/swipe-pager"
 import { downloadBlob, imageBlob, mediaError } from "./client"
 import { useMediaNode, useMediaWorktree } from "./context"
+import { drawImage, imageCache, type DecodedImage, type ImageCache } from "./image-cache"
 import { mediaKey, type ImageMedia } from "./model"
 
-const MAX_IMAGE_EDGE = 4096
 const MIN_ZOOM = 1
 const MAX_ZOOM = 8
 const SWIPE_DISTANCE = 60
+export const LOADING_IMAGE = "Loading image…"
+const COARSE_POINTER = "(pointer: coarse)"
+const NOOP = () => undefined
 type Point = { x: number; y: number }
+type Read = (signal: AbortSignal) => Promise<Blob>
+/** The images a finger turns to from the one shown. */
+export type Neighbours = { previous: ImageMedia; next: ImageMedia }
 const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y)
 const clampZoom = (zoom: number) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom))
 
+/** An image to zoom and pan. With `neighbours`, a finger drags it aside to
+ * turn to one of them, which peeks in beside it. `images` keeps them decoded
+ * across turns, read ahead on a touch screen; without it the viewer keeps its
+ * own. */
 export default function ImageViewer({
   item,
-  move
+  neighbours,
+  move,
+  images
 }: {
   item: ImageMedia
+  neighbours?: Neighbours
   move?: (direction: number) => void
+  images?: ImageCache
 }) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const worktree = useMediaWorktree()
   const node = useMediaNode()
-  const [status, setStatus] = useState("Loading image…")
-  const [blob, setBlob] = useState<Blob | null>(null)
+  const [own] = useState(imageCache)
+  const cache = images ?? own
+  const key = mediaKey(item)
+  const [blob, setBlob] = useState<Blob | null>(() => cache.known(key)?.blob ?? null)
+  const [status, setStatus] = useState(blob ? "" : LOADING_IMAGE)
   const [copyStatus, setCopyStatus] = useState("")
   const [transform, setTransform] = useState({ zoom: 1, x: 0, y: 0 })
   const pointers = useRef(new Map<number, Point>())
   const start = useRef<Point | null>(null)
-  const key = mediaKey(item)
-  const source = useRef(item.source)
-  source.current = item.source
-  useEffect(() => {
-    const controller = new AbortController()
+  const shown = useRef({ item, neighbours })
+  shown.current = { item, neighbours }
+  const read = (image: ImageMedia): Read => (signal) => imageBlob(image.source, signal, worktree(), node)
+  const pager = useSwipePager({
+    previous: !!neighbours,
+    next: !!neighbours,
+    enabled: transform.zoom === MIN_ZOOM,
+    onTurn: (to) => move?.(to === "previous" ? -1 : 1)
+  })
+  const previousKey = neighbours && mediaKey(neighbours.previous)
+  const nextKey = neighbours && mediaKey(neighbours.next)
+  useEffect(() => own.forget, [own])
+  useLayoutEffect(() => {
+    let live = true
     setTransform({ zoom: 1, x: 0, y: 0 })
-    setStatus("Loading image…")
-    setBlob(null)
     setCopyStatus("")
-    void imageBlob(source.current, controller.signal, worktree(), node)
-      .then(async (blob) => {
-        const bitmap = await createImageBitmap(blob)
-        try {
-          if (controller.signal.aborted || !canvas.current) return
-          const scale = Math.min(1, MAX_IMAGE_EDGE / Math.max(bitmap.width, bitmap.height))
-          canvas.current.width = Math.max(1, Math.round(bitmap.width * scale))
-          canvas.current.height = Math.max(1, Math.round(bitmap.height * scale))
-          canvas.current
-            .getContext("2d")
-            ?.drawImage(bitmap, 0, 0, canvas.current.width, canvas.current.height)
-          setBlob(blob)
-          setStatus("")
-        } finally {
-          bitmap.close()
-        }
+    const show = (image: DecodedImage) => {
+      if (!live || !canvas.current) return
+      drawImage(canvas.current, image.bitmap)
+      setBlob(image.blob)
+      setStatus("")
+    }
+    cache.keep([key, previousKey, nextKey].filter((kept) => kept !== undefined))
+    const known = cache.known(key)
+    if (known) show(known)
+    else {
+      setBlob(null)
+      setStatus(LOADING_IMAGE)
+      cache.decoded(key, read(shown.current.item)).then(show, (error) => {
+        if (live) setStatus(mediaError(error))
       })
-      .catch((error) => {
-        if (!controller.signal.aborted) setStatus(mediaError(error))
-      })
+    }
+    const beside = shown.current.neighbours
+    if (beside && matchMedia(COARSE_POINTER).matches)
+      for (const image of [beside.previous, beside.next])
+        cache.decoded(mediaKey(image), read(image)).catch(NOOP)
     return () => {
-      controller.abort()
+      live = false
       if (canvas.current) canvas.current.width = 0
     }
-  }, [key, worktree, node])
+  }, [key, previousKey, nextKey, cache, worktree, node])
   const zoom = (factor: number) =>
     setTransform((value) => ({ ...value, zoom: clampZoom(value.zoom * factor) }))
   return (
@@ -138,13 +163,16 @@ export default function ImageViewer({
         data-testid="image-stage"
         data-zoomed={transform.zoom > 1 || undefined}
         onWheel={(event) => zoom(event.deltaY < 0 ? 1.1 : 1 / 1.1)}
+        onClickCapture={pager.surface.onClickCapture}
         onPointerDown={(event) => {
+          pager.surface.onPointerDown(event)
           event.currentTarget.setPointerCapture(event.pointerId)
           const point = { x: event.clientX, y: event.clientY }
           pointers.current.set(event.pointerId, point)
           start.current = pointers.current.size === 1 ? point : null
         }}
         onPointerMove={(event) => {
+          pager.surface.onPointerMove(event)
           const previous = pointers.current.get(event.pointerId)
           if (!previous) return
           const point = { x: event.clientX, y: event.clientY }
@@ -164,7 +192,9 @@ export default function ImageViewer({
           )
         }}
         onPointerUp={(event) => {
+          pager.surface.onPointerUp(event)
           if (
+            event.pointerType !== "touch" &&
             start.current &&
             transform.zoom === 1 &&
             Math.abs(event.clientX - start.current.x) > SWIPE_DISTANCE &&
@@ -174,25 +204,71 @@ export default function ImageViewer({
           pointers.current.delete(event.pointerId)
           start.current = null
         }}
-        onPointerCancel={() => {
+        onPointerCancel={(event) => {
+          pager.surface.onPointerCancel(event)
           pointers.current.clear()
           start.current = null
         }}
       >
-        <canvas
-          ref={canvas}
-          role="img"
-          aria-label={item.title}
-          style={{
-            transform: `translate(${transform.x}px, ${transform.y}px) scale(${transform.zoom})`
-          }}
-        />
-        {status && (
-          <p className="media-placeholder" role="status">
-            {status}
-          </p>
-        )}
+        <div ref={pager.track} className="media-image-track">
+          <canvas
+            ref={canvas}
+            role="img"
+            aria-label={item.title}
+            style={{
+              transform: `translate(${transform.x}px, ${transform.y}px) scale(${transform.zoom})`
+            }}
+          />
+          {status && (
+            <p className="media-placeholder" role="status">
+              {status}
+            </p>
+          )}
+          {pager.peeking && neighbours && (
+            <>
+              <ImagePeek item={neighbours.previous} side="previous" cache={cache} read={read(neighbours.previous)} />
+              <ImagePeek item={neighbours.next} side="next" cache={cache} read={read(neighbours.next)} />
+            </>
+          )}
+        </div>
       </div>
     </>
+  )
+}
+
+/** An image beside the one shown while a finger drags it, drawn no larger
+ * than the stage shows it. Until it is read, the stage's background shows. */
+function ImagePeek({
+  item,
+  side,
+  cache,
+  read
+}: {
+  item: ImageMedia
+  side: "previous" | "next"
+  cache: ImageCache
+  read: Read
+}) {
+  const canvas = useRef<HTMLCanvasElement>(null)
+  const key = mediaKey(item)
+  useLayoutEffect(() => {
+    let live = true
+    const element = canvas.current!
+    const edge = Math.max(element.clientWidth, element.clientHeight) * devicePixelRatio
+    const show = ({ bitmap }: DecodedImage) => {
+      if (live) drawImage(element, bitmap, edge)
+    }
+    const known = cache.known(key)
+    if (known) show(known)
+    else cache.decoded(key, read).then(show, NOOP)
+    return () => {
+      live = false
+      element.width = 0
+    }
+  }, [key, cache])
+  return (
+    <div className="media-image-peek" data-side={side} data-testid="image-peek" aria-hidden inert>
+      <canvas ref={canvas} />
+    </div>
   )
 }

@@ -232,7 +232,7 @@ The page saves its panes and their tabs in this browser, as one layout for every
 
 ## Media and HTML previews (experimental)
 
-Click an image thumbnail to open a lightbox. Zoom with the controls, the mouse wheel, or a pinch, and drag a zoomed image to pan. The arrow keys and image buttons move between images in the session. On a phone, swipe an unzoomed image to move between them. **Download** saves the image. **Copy image** appears when the browser supports image clipboard writes. Escape closes the viewer and returns focus to its thumbnail.
+Click an image thumbnail to open a lightbox. Zoom with the controls, the mouse wheel, or a pinch, and drag a zoomed image to pan. The arrow keys and image buttons move between images in the session. On a touch screen, drag an unzoomed image sideways to move between them. The image follows your finger, and the one beside it slides in. **Download** saves the image. **Copy image** appears when the browser supports image clipboard writes. Escape closes the viewer and returns focus to its thumbnail.
 
 Stored PDF attachments open in a PDF viewer with page navigation, text selection, document search, zoom, page thumbnails, and download. **Print current page** prints the page on screen. Large PDFs load byte ranges as needed and render only visible pages. The composer can [attach a PDF](#composer) to a prompt.
 
