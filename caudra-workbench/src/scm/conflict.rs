@@ -10,7 +10,7 @@ use std::path::Path;
 use caudra_diff::{Diff as ComputedDiff, DiffHunk, DiffLine, diff};
 
 use super::diff::{Diff, rendered};
-use super::repo::ConflictSides;
+use super::repo::{ConflictKind, ConflictSides};
 use crate::editor::DiffKind;
 
 const OURS: &str = "ours";
@@ -19,6 +19,7 @@ pub(crate) const AGAINST_BASE: &str = "vs base";
 const DELETED: &str = "deleted the file";
 const CONFLICTS_WITH_OURS: &str = "conflicts with ours";
 pub(crate) const CONFLICTS_WITH_THEIRS: &str = "conflicts with theirs";
+const BINARY: &str = "both sides changed this binary file";
 
 /// The runs of base lines one hunk changed. A line only inserted is an empty
 /// range at the base line it went in above.
@@ -28,21 +29,28 @@ type Spans = Vec<Range<usize>>;
 /// deleted the file, and a conflict with no base is two sides adding the same
 /// path, read against an empty file.
 pub fn sections(path: &str, sides: &ConflictSides, language: Option<&Path>) -> Diff {
+    let mut rows = Diff::default();
+    if sides.kind == ConflictKind::Binary {
+        rows.push(BINARY.to_owned(), DiffKind::Header);
+        return rows;
+    }
     let base = sides.base.as_deref().unwrap_or_default();
     let against_base = |text: &str| diff(language, base, text);
-    let ours = sides.ours.as_deref().map(|text| (text, against_base(text)));
+    let ours = sides
+        .current
+        .as_deref()
+        .map(|text| (text, against_base(text)));
     let theirs = sides
-        .theirs
+        .incoming
         .as_deref()
         .map(|text| (text, against_base(text)));
     let (ours_spans, theirs_spans) = (changed(ours.as_ref(), base), changed(theirs.as_ref(), base));
 
-    let mut rows = Diff::default();
     section(
         &mut rows,
         path,
         base,
-        heading(OURS, sides.ours_label.as_deref()),
+        heading(OURS, sides.labels.current.as_deref()),
         ours,
         &clashes(&ours_spans, &theirs_spans, CONFLICTS_WITH_THEIRS),
     );
@@ -50,7 +58,7 @@ pub fn sections(path: &str, sides: &ConflictSides, language: Option<&Path>) -> D
         &mut rows,
         path,
         base,
-        heading(THEIRS, sides.theirs_label.as_deref()),
+        heading(THEIRS, sides.labels.incoming.as_deref()),
         theirs,
         &clashes(&theirs_spans, &ours_spans, CONFLICTS_WITH_OURS),
     );
@@ -148,7 +156,7 @@ mod tests {
     };
     use crate::editor::DiffKind;
     use crate::scm::diff::unified;
-    use crate::scm::repo::ConflictSides;
+    use crate::scm::repo::{ConflictKind, ConflictLabels, ConflictSides, ConflictStages};
 
     const PATH: &str = "x.txt";
     const BRANCH: &str = "feature";
@@ -178,11 +186,15 @@ mod tests {
 
     fn sides(base: Option<&str>, ours: Option<&str>, theirs: Option<&str>) -> ConflictSides {
         ConflictSides {
+            kind: ConflictKind::Text,
             base: base.map(str::to_owned),
-            ours: ours.map(str::to_owned),
-            theirs: theirs.map(str::to_owned),
-            ours_label: None,
-            theirs_label: Some(BRANCH.to_owned()),
+            current: ours.map(str::to_owned),
+            incoming: theirs.map(str::to_owned),
+            stages: ConflictStages::default(),
+            labels: ConflictLabels {
+                incoming: Some(BRANCH.to_owned()),
+                ..ConflictLabels::default()
+            },
         }
     }
 

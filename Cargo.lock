@@ -1117,9 +1117,11 @@ name = "caudra-diff"
 version = "0.2.0-preview.17"
 dependencies = [
  "criterion",
+ "proptest",
  "serde",
  "serde_json",
  "similar",
+ "tempfile",
  "test-case",
  "tracing",
  "tree-sitter",

@@ -48,6 +48,8 @@ use crate::removals::{Access, Removals};
 use crate::routes::NO_REFERRER;
 use crate::test_server::{Reply, TestServer, projects_of, self_path};
 
+mod conflict;
+
 const FILE: &str = "hello.txt";
 const ORIGINAL: &str = "hello workbench\n";
 const CHANGED: &str = "edited workbench\n";

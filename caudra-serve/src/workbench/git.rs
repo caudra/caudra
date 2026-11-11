@@ -198,7 +198,7 @@ impl Runner for Apart<'_> {
     }
 }
 
-fn repository(root: &Root) -> Result<Repo, ApiError> {
+pub(super) fn repository(root: &Root) -> Result<Repo, ApiError> {
     let repo = Repo::discover(root.path())?;
     if repo.workdir().canonicalize().ok().as_deref() != Some(root.path()) {
         return Err(ApiError::bad(NOT_ROOT));

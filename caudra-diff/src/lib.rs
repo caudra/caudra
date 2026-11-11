@@ -20,9 +20,11 @@ use syntax::Budget;
 
 mod line;
 mod line_moves;
+mod merge;
 mod syntax;
 
 pub use line::compute_hunks;
+pub use merge::{Merge, MergeRegion, RegionKind, Take, merge3};
 pub use syntax::language::Grammar;
 
 const MOVED_FROM: &str = "moved from L";

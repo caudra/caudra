@@ -20,7 +20,9 @@ workspace-hack.workspace = true
 
 [dev-dependencies]
 criterion = { workspace = true }
+proptest = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 test-case = { workspace = true }
 
 [[bench]]

@@ -34,6 +34,13 @@ use crate::fs::tree::GitMark;
 use crate::scm::graph::{self, GraphCommit, GraphContext, GraphLayout};
 use crate::scm::remote::WebRemote;
 
+mod conflict;
+
+pub use conflict::{
+    Choice, ConflictKind, ConflictLabels, ConflictSides, ConflictStages, Expected, Resolution,
+    ResolveError, STALE_CONFLICT, WorkingResult,
+};
+
 const LOG_LIMIT: usize = 200;
 const ID_LENGTH: usize = 7;
 /// How many commits one history walk reads before it stops. The view pages
@@ -47,9 +54,6 @@ const DETACHED_HEAD: &str = "HEAD";
 /// touch thousands, and a tab nobody can scroll to the end of is worse than one
 /// that says where it stopped.
 const COMMIT_DIFF_FILES: usize = 100;
-/// The heads git leaves behind while an operation that can stop on a conflict
-/// is under way, each naming the commit being brought in.
-const MERGING_HEADS: [&str; 3] = [MERGE_HEAD, "REBASE_HEAD", "CHERRY_PICK_HEAD"];
 const MERGE_HEAD: &str = "MERGE_HEAD";
 const STASH_REF: &str = "refs/stash";
 /// How `git stash` opens the reflog message of a stash it named itself, and of
@@ -128,20 +132,6 @@ pub enum IndexKind {
 pub struct IndexedFile {
     pub bytes: Vec<u8>,
     pub kind: IndexKind,
-}
-
-/// What git's merge stages hold for a conflicted path. A side that deleted the
-/// file has no text, and neither has the base of a file both sides added.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ConflictSides {
-    pub base: Option<String>,
-    pub ours: Option<String>,
-    pub theirs: Option<String>,
-    /// The branch `HEAD` names, or its short hash when detached.
-    pub ours_label: Option<String>,
-    /// The branch being brought in, or its short hash when no branch points
-    /// at it.
-    pub theirs_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -710,34 +700,6 @@ impl Repo {
         Ok((old, new))
     }
 
-    /// What each stage of a conflicted path holds, or `None` when the path is
-    /// not conflicted.
-    pub fn conflict_sides(&self, relative: &str) -> Result<Option<ConflictSides>, ScmError> {
-        let repo = self.open()?;
-        let index = repo
-            .index_or_empty()
-            .map_err(|error| ScmError::Read(error.to_string()))?;
-        let stage = |stage| {
-            index
-                .entry_by_path_and_stage(relative.into(), stage)
-                .map(|entry| text_of(&repo, entry.id))
-                .transpose()
-        };
-        let base = stage(Stage::Base)?;
-        let ours = stage(Stage::Ours)?;
-        let theirs = stage(Stage::Theirs)?;
-        if base.is_none() && ours.is_none() && theirs.is_none() {
-            return Ok(None);
-        }
-        Ok(Some(ConflictSides {
-            base,
-            ours,
-            theirs,
-            ours_label: head_label(&repo),
-            theirs_label: merging_label(&repo),
-        }))
-    }
-
     pub fn stage(&self, relative: &str) -> Result<(), ScmError> {
         let repo = self.open()?;
         let path = self.workdir.join(relative);
@@ -911,42 +873,6 @@ impl Repo {
                 Err(error) => Err(ScmError::Write(error.to_string())),
             },
         }
-    }
-
-    /// Leaves `relative` the way a merge that stopped on it does: no entry of
-    /// its own in the index, and one for each of base, ours and theirs that
-    /// `stages` has text for.
-    #[cfg(debug_assertions)]
-    pub fn record_conflict(
-        &self,
-        relative: &str,
-        stages: [Option<&str>; 3],
-    ) -> Result<(), ScmError> {
-        let repo = self.open()?;
-        let mut index = self.open_index(&repo)?;
-        let name: &BStr = relative.into();
-        index.remove_entries(|_, entry, _| entry == name);
-        for (stage, text) in [Stage::Base, Stage::Ours, Stage::Theirs]
-            .into_iter()
-            .zip(stages)
-        {
-            let Some(text) = text else {
-                continue;
-            };
-            let id = repo
-                .write_blob(text)
-                .map_err(|error| ScmError::Write(error.to_string()))?
-                .detach();
-            index.dangerously_push_entry(
-                Stat::default(),
-                id,
-                Flags::from_stage(stage),
-                Mode::FILE,
-                name,
-            );
-        }
-        index.sort_entries();
-        write_index(&mut index)
     }
 
     fn open_index(&self, repo: &Repository) -> Result<gix::index::File, ScmError> {
@@ -1406,26 +1332,6 @@ fn line_stats(
     }))
 }
 
-/// The branch whose tip is the commit a merge, rebase or cherry-pick is
-/// bringing in, or that commit's short hash when no branch points at it.
-fn merging_label(repo: &Repository) -> Option<String> {
-    let id = MERGING_HEADS.iter().find_map(|name| {
-        repo.find_reference(*name)
-            .ok()?
-            .try_id()
-            .map(|id| id.detach())
-    })?;
-    let branch = repo
-        .references()
-        .ok()?
-        .local_branches()
-        .ok()?
-        .flatten()
-        .find(|branch| branch.try_id().is_some_and(|tip| tip == id))
-        .map(|branch| branch.name().shorten().to_string());
-    Some(branch.unwrap_or_else(|| id.to_hex_with_len(ID_LENGTH).to_string()))
-}
-
 /// Whether the index holds `path` only as the stages of an unresolved merge.
 fn is_conflicted(repo: &Repository, path: &BStr) -> Result<bool, ScmError> {
     let index = repo
@@ -1543,7 +1449,7 @@ fn worktree_mark(item: &WorktreeItem) -> Option<(GitMark, Option<&BStr>)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConflictSides, GitMark, HistorySource, ID_LENGTH, LineStats, Ref, RefKind, RefTarget, Repo,
+        ConflictKind, GitMark, HistorySource, ID_LENGTH, LineStats, Ref, RefKind, RefTarget, Repo,
         ScmError, Upstream,
     };
     use crate::scm::graph::RowKind;
@@ -1698,23 +1604,25 @@ mod tests {
         assert_eq!(new, MARKED_TEXT, "{WRONG_SIDE}");
     }
 
-    #[test_case(ALL_STAGES ; "both modified")]
-    #[test_case([None, Some(OURS_TEXT), Some(THEIRS_TEXT)] ; "both added")]
-    #[test_case([Some(BASE_TEXT), Some(OURS_TEXT), None] ; "deleted by them")]
-    #[test_case([Some(BASE_TEXT), None, Some(THEIRS_TEXT)] ; "deleted by us")]
-    fn a_conflict_reads_each_stage_git_recorded(stages: [Option<&str>; 3]) {
+    #[test_case(ALL_STAGES, ConflictKind::Text ; "both modified")]
+    #[test_case([None, Some(OURS_TEXT), Some(THEIRS_TEXT)], ConflictKind::AddedByBoth ; "both added")]
+    #[test_case([Some(BASE_TEXT), Some(OURS_TEXT), None], ConflictKind::DeletedByThem ; "deleted by them")]
+    #[test_case([Some(BASE_TEXT), None, Some(THEIRS_TEXT)], ConflictKind::DeletedByUs ; "deleted by us")]
+    fn a_conflict_reads_each_stage_git_recorded(stages: [Option<&str>; 3], kind: ConflictKind) {
         let (_tmp, repo) = merging(stages);
-        let [base, ours, theirs] = stages.map(|text| text.map(str::to_owned));
+        let sides = repo
+            .conflict_sides("tracked.txt")
+            .unwrap()
+            .expect(WRONG_STAGES);
 
         assert_eq!(
-            repo.conflict_sides("tracked.txt").unwrap(),
-            Some(ConflictSides {
-                base,
-                ours,
-                theirs,
-                ours_label: repo.head_label(),
-                theirs_label: Some(FEATURE.to_owned()),
-            }),
+            (sides.kind, [sides.base, sides.current, sides.incoming]),
+            (kind, stages.map(|text| text.map(str::to_owned))),
+            "{WRONG_STAGES}"
+        );
+        assert_eq!(
+            (sides.labels.current, sides.labels.incoming),
+            (repo.head_label(), Some(FEATURE.to_owned())),
             "{WRONG_STAGES}"
         );
     }
