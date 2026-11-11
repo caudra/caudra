@@ -25,6 +25,7 @@ use super::report::{WireTabReport, WireTabReportFrame, WireTabSections};
 use super::snapshot::{WireBoundaryFrame, WireSnapshot};
 use super::stream::{FRAME_REF_KEY, MirrorError, StreamFrame, WireFrameRef};
 use super::unproject::FromWire;
+use crate::autopilot::AutopilotHandle;
 use crate::headless::SessionShares;
 use crate::session::queue::queue;
 use crate::session::session_queue::SessionQueue;
@@ -34,7 +35,7 @@ use crate::session::{
 };
 use crate::tools::PathLocks;
 use crate::types::Envelope;
-use crate::{AgentConfig, AgentEvent, AgentMode, HistorySnapshot};
+use crate::{AgentConfig, AgentEvent, AgentMode, GoalHandle, HistorySnapshot};
 
 /// Reads what the host holds for the link a copy is kept over, a chunk at a time: `None` once
 /// the host released the value, or rewrote the transcript since the reference was taken.
@@ -66,6 +67,10 @@ pub struct StandIns {
 pub struct CopiedReads {
     /// The runs the host's workflow runtime published, `None` while the host runs none.
     pub workflows: Arc<ArcSwapOption<WorkflowState>>,
+    /// The host's goal, which the tab shows and never evaluates.
+    pub goal: GoalHandle,
+    /// The host's autopilot, which the tab shows and never engages, restores or runs.
+    pub autopilot: AutopilotHandle,
 }
 
 /// A session as a front end holds it over a native channel.

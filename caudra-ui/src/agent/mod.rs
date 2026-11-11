@@ -53,7 +53,7 @@ use tracing::{info, warn};
 
 use crate::TabOpener;
 use crate::app::automation::AutomationLink;
-use crate::app::{App, ClientStateSink};
+use crate::app::{App, ClientStateSink, ImplementHandoff};
 
 pub(crate) use self::shared_queue::QueuedMessage;
 #[cfg(test)]
@@ -804,14 +804,14 @@ impl AgentHandles {
         app.main_control = Some(self.cancels.control().clone());
         app.run_cancels = Some(Arc::clone(&self.cancels));
         app.queue.set_shared(self.queue.clone());
-        if self.goal.status().is_none() {
+        if in_process && self.goal.status().is_none() {
             self.goal.adopt(&app.state.goal);
         }
         app.state.goal = self.goal.clone();
         let (queue, controller) = (self.queue.clone(), self.turn_gate);
-        app.implement_handoff = Some(Arc::new(move |decided| {
-            queue.decide_implement(controller, decided);
-        }));
+        app.implement_handoff = in_process.then(|| {
+            Arc::new(move |decided| queue.decide_implement(controller, decided)) as ImplementHandoff
+        });
         if let Some(autopilot) = &self.autopilot {
             app.state.autopilot = autopilot.clone();
         }

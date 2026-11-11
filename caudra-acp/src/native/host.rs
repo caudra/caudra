@@ -53,6 +53,8 @@ pub const RESUME_WORKFLOW: &str = "Resuming workflow run";
 pub const TRUST_WORKFLOW: &str = "Trusting workflow";
 pub const ARM_AUTOMATION: &str = "Arming automation";
 pub const TRUST_AUTOMATION: &str = "Trusting automation";
+/// Autopilot answers the session's prompts and continues its runs unasked.
+pub const ENGAGE_AUTOPILOT: &str = "Engaging autopilot";
 /// What an answer that files a permission rule on the host does, held to the link's policy as
 /// what runs code is: the rule lets code run there unasked.
 pub const SAVE_PERMISSION_RULE: &str = "Saving a permission rule";
@@ -463,16 +465,19 @@ impl HostRpc {
                 |reply| SessionCommand::Goal(GoalRequest::SetContinuationLimit { limit, reply }),
                 done,
             ),
-            WireOperation::Autopilot { request } => self.ask(
-                |reply| SessionCommand::Autopilot {
-                    request: request.into(),
-                    reply,
-                },
-                |AutopilotReceipt { engaged, goal }| WireOutcome::Autopilot {
-                    engaged,
-                    goal: goal.map(Into::into),
-                },
-            ),
+            WireOperation::Autopilot { request } => {
+                self.admit_code(autopilot_code(&request))?;
+                self.ask(
+                    |reply| SessionCommand::Autopilot {
+                        request: request.into(),
+                        reply,
+                    },
+                    |AutopilotReceipt { engaged, goal }| WireOutcome::Autopilot {
+                        engaged,
+                        goal: goal.map(Into::into),
+                    },
+                )
+            }
             WireOperation::GuideTask {
                 task_id,
                 prompt,
@@ -971,6 +976,17 @@ fn automation_code(request: &AutomationRequest) -> Option<String> {
         }
         AutomationRequest::Trust { name, .. } => Some(format!("{TRUST_AUTOMATION} {name}")),
         _ => None,
+    }
+}
+
+/// What `request` is called when it engages autopilot, which runs code on the host as the
+/// session's own front end would let it.
+fn autopilot_code(request: &WireAutopilotRequest) -> Option<String> {
+    match request {
+        WireAutopilotRequest::Engage { .. } | WireAutopilotRequest::EngageOwningGoal => {
+            Some(ENGAGE_AUTOPILOT.to_owned())
+        }
+        WireAutopilotRequest::Stop { .. } | WireAutopilotRequest::Settle { .. } => None,
     }
 }
 
@@ -2240,17 +2256,27 @@ mod tests {
         WireOperation::Automation { request }
     }
 
+    fn autopilot(request: WireAutopilotRequest) -> WireOperation {
+        WireOperation::Autopilot { request }
+    }
+
+    fn named(action: &str) -> String {
+        format!("{action} {NAME}")
+    }
+
     /// What runs code on the host needs a link whose policy lets it run shell commands, and a
     /// capped link hears the request named.
-    #[test_case(workflow(WorkflowRequest::Start(LaunchRequest { name: NAME.into(), args: Value::Null, agent_budget: None })), START_WORKFLOW ; "workflow_start")]
-    #[test_case(workflow(WorkflowRequest::Resume { run_id: NAME.into(), agent_budget: None }), RESUME_WORKFLOW ; "workflow_resume")]
-    #[test_case(workflow(WorkflowRequest::Trust { name: NAME.into(), digest: DIGEST.into() }), TRUST_WORKFLOW ; "workflow_trust")]
-    #[test_case(automation(AutomationRequest::Arm { name: NAME.into(), args: None, origin: ArmOrigin::Manual }), ARM_AUTOMATION ; "automation_arm")]
-    #[test_case(automation(AutomationRequest::SetArgs { name: NAME.into(), args: Value::Null }), ARM_AUTOMATION ; "automation_args_arm_again")]
-    #[test_case(automation(AutomationRequest::Trust { name: NAME.into(), digest: DIGEST.into() }), TRUST_AUTOMATION ; "automation_trust")]
+    #[test_case(workflow(WorkflowRequest::Start(LaunchRequest { name: NAME.into(), args: Value::Null, agent_budget: None })), named(START_WORKFLOW) ; "workflow_start")]
+    #[test_case(workflow(WorkflowRequest::Resume { run_id: NAME.into(), agent_budget: None }), named(RESUME_WORKFLOW) ; "workflow_resume")]
+    #[test_case(workflow(WorkflowRequest::Trust { name: NAME.into(), digest: DIGEST.into() }), named(TRUST_WORKFLOW) ; "workflow_trust")]
+    #[test_case(automation(AutomationRequest::Arm { name: NAME.into(), args: None, origin: ArmOrigin::Manual }), named(ARM_AUTOMATION) ; "automation_arm")]
+    #[test_case(automation(AutomationRequest::SetArgs { name: NAME.into(), args: Value::Null }), named(ARM_AUTOMATION) ; "automation_args_arm_again")]
+    #[test_case(automation(AutomationRequest::Trust { name: NAME.into(), digest: DIGEST.into() }), named(TRUST_AUTOMATION) ; "automation_trust")]
+    #[test_case(autopilot(WireAutopilotRequest::Engage { goal: None }), ENGAGE_AUTOPILOT.into() ; "autopilot_engage")]
+    #[test_case(autopilot(WireAutopilotRequest::EngageOwningGoal), ENGAGE_AUTOPILOT.into() ; "autopilot_engage_owning_goal")]
     fn what_runs_code_needs_a_link_that_may_run_shell_commands(
         operation: WireOperation,
-        action: &str,
+        action: String,
     ) {
         smol::block_on(async {
             let capped = refused(&Host::linked(true), operation.clone()).await;
@@ -2258,7 +2284,9 @@ mod tests {
             requested(&Host::new(), operation, |request| {
                 reached = matches!(
                     request,
-                    SessionRequest::Workflow { .. } | SessionRequest::Automation { .. }
+                    SessionRequest::Workflow { .. }
+                        | SessionRequest::Automation { .. }
+                        | SessionRequest::Command(SessionCommand::Autopilot { .. })
                 );
             })
             .await
@@ -2267,7 +2295,7 @@ mod tests {
             assert_eq!(
                 capped,
                 Err(WireControlError::Refused {
-                    message: format!("{action} {NAME} {RUNS_CODE}"),
+                    message: format!("{action} {RUNS_CODE}"),
                 })
             );
             assert!(reached, "{OTHER_REQUEST}");

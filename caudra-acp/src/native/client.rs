@@ -7,12 +7,12 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use caudra_agent::CancelMap;
 use caudra_agent::native::{
     HeldReader, MirrorError, SessionCopy, StandIns, TabReportChannels, WireTabReport,
     WireTabReportFrame, WireTranscriptChunk, WireTranscriptRef, WireValueChunk, WireValueRef,
 };
 use caudra_agent::session::control::ControlError;
-use caudra_agent::{CancelMap, GoalHandle};
 use flume::{Receiver, Sender};
 use smol::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
@@ -230,8 +230,8 @@ pub async fn attach(
         subagent_cancels: Arc::new(CancelMap::new()),
         answers: Arc::clone(&resources.load().answers),
         permissions,
-        goal: GoalHandle::default(),
-        autopilot: None,
+        goal: copied.goal.clone(),
+        autopilot: Some(copied.autopilot.clone()),
         context: Default::default(),
         btw_prompt,
         tools_preview,

@@ -4,14 +4,16 @@
 use std::time::Duration;
 
 use caudra_acp::Open;
+use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::context::ContextKey;
 use caudra_agent::permissions::PERMISSION_NOT_SAVED;
 use caudra_agent::prompt::profile::SystemPromptProfile;
-use caudra_agent::session::control::{GoalAdmission, QueueRefusal};
+use caudra_agent::session::control::{AutopilotRequest, GoalAdmission, QueueRefusal};
 use caudra_agent::session::query::SessionQuery;
 use caudra_agent::{AgentConfig, McpConfigErrors, SettingsChange};
-use caudra_config::{Feature, FeatureFlags};
+use caudra_config::{AutopilotConfig, Feature, FeatureFlags};
 use caudra_providers::ThinkingConfig;
+use caudra_storage::autopilot::AutopilotStopper;
 use caudra_storage::sessions::PermissionMode;
 use smol::{Timer, future};
 use test_case::test_case;
@@ -55,6 +57,9 @@ const SIDE_USAGE: TokenUsage = TokenUsage {
 };
 const HOLD_DIVERGED: &str = "a remote tab must hold its host's session as the host's tab does";
 const ANSWER_REFUSED: &str = "may not save a permission rule";
+const ENGAGEMENT_DIVERGED: &str =
+    "a remote tab must engage its host's autopilot as the host's tab does";
+const RAN_LOCALLY: &str = "a remote tab must never restore or decide an engagement of its own";
 const PROMPT_DIVERGED: &str =
     "a remote tab must answer the host's permission prompt as the host's tab does";
 
@@ -714,4 +719,62 @@ fn a_remote_tab_holds_its_hosts_session_as_its_tab_does(kind: Hold) {
 
     assert_eq!(locally, (true, true), "{HOLD_DIVERGED}");
     assert_eq!(remotely, locally, "{HOLD_DIVERGED}");
+}
+
+/// Whether `app`'s engagement reached the host's session, which the host then stops.
+fn engaging(app: &mut App, host: &AgentHandles) -> bool {
+    app.engage_autopilot(false);
+    let engaged = within(|| host.events.snapshot().state.autopilot.is_some());
+    let (reply, stopped) = ControlReply::channel();
+    host.runtime_control()
+        .request(
+            SessionCommand::Autopilot {
+                request: AutopilotRequest::Stop {
+                    by: AutopilotStopper::Command,
+                },
+                reply,
+            }
+            .into(),
+        )
+        .unwrap();
+    stopped.recv().unwrap().unwrap();
+    engaged && within(|| host.events.snapshot().state.autopilot.is_none())
+}
+
+/// Whether `app` took up the engaged autopilot its session's record holds, and decides the plan
+/// its session implements.
+fn runs_autopilot_itself(app: &mut App) -> (bool, bool) {
+    let stored = AutopilotHandle::default();
+    stored.engage(false, None);
+    let mut session = AppSession::clone(&app.state.session);
+    session.meta.autopilot = stored.stored().map(Box::new);
+    app.state.session = Arc::new(session);
+    app.restore_autopilot(AutopilotConfig::default());
+    (
+        app.state.autopilot.is_engaged() && app.take_autopilot_check(),
+        app.implement_handoff.is_some(),
+    )
+}
+
+#[test]
+fn a_remote_tab_engages_its_hosts_autopilot_as_its_tab_does() {
+    let mut app = test_app();
+    app.restore_autopilot(AutopilotConfig::default());
+    let config = AgentConfig {
+        generate_titles: false,
+        summarize_memory: false,
+        ..AgentConfig::default()
+    };
+    let mut linked = Linked::open(&mut app, &config);
+
+    let locally = engaging(&mut app, &linked.local);
+    let remotely = engaging(&mut linked.remote_app, &linked.local);
+    let in_process = runs_autopilot_itself(&mut app);
+    let copied = runs_autopilot_itself(&mut linked.remote_app);
+    linked.close();
+
+    assert!(locally, "{ENGAGEMENT_DIVERGED}");
+    assert_eq!(remotely, locally, "{ENGAGEMENT_DIVERGED}");
+    assert_eq!(in_process, (true, true), "{RAN_LOCALLY}");
+    assert_eq!(copied, (false, false), "{RAN_LOCALLY}");
 }
