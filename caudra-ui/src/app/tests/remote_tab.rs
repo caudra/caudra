@@ -7,6 +7,7 @@ use caudra_acp::Open;
 use caudra_agent::context::ContextKey;
 use caudra_agent::permissions::PERMISSION_NOT_SAVED;
 use caudra_agent::prompt::profile::SystemPromptProfile;
+use caudra_agent::session::control::{GoalAdmission, QueueRefusal};
 use caudra_agent::session::query::SessionQuery;
 use caudra_agent::{AgentConfig, McpConfigErrors, SettingsChange};
 use caudra_config::{Feature, FeatureFlags};
@@ -52,6 +53,7 @@ const SIDE_USAGE: TokenUsage = TokenUsage {
     cache_creation: 0,
     cache_read: 0,
 };
+const HOLD_DIVERGED: &str = "a remote tab must hold its host's session as the host's tab does";
 const ANSWER_REFUSED: &str = "may not save a permission rule";
 const PROMPT_DIVERGED: &str =
     "a remote tab must answer the host's permission prompt as the host's tab does";
@@ -631,4 +633,85 @@ fn a_remote_tab_spends_on_its_hosts_session_as_its_tab_does() {
     };
     assert_eq!(once, (counted(1), counted(1)), "{SPEND_DIVERGED}");
     assert_eq!(twice, (counted(2), counted(2)), "{SPEND_DIVERGED}");
+}
+
+/// What a tab holds of its session on facts only the tab knows.
+#[derive(Clone, Copy, Debug)]
+enum Hold {
+    NextTurn,
+    AutomaticRuns,
+    Peer,
+    Submissions,
+}
+
+impl Hold {
+    /// Has `app` hold the session through `handles`, or let it go.
+    fn set(self, app: &mut App, handles: &AgentHandles, held: bool) {
+        match self {
+            Self::NextTurn => handles.allow_next_turn(!held),
+            Self::AutomaticRuns => {
+                app.automatic_wakes_suppressed = held;
+                handles.allow_automatic_runs(app);
+            }
+            Self::Peer => handles.hold_peer(&app.peer_hold, held, held),
+            Self::Submissions => {
+                app.plan_choice_pending.store(held, Ordering::Relaxed);
+                handles.refuse_submissions(app);
+            }
+        }
+    }
+
+    /// Whether the session `host` runs is held so.
+    fn held(self, host: &AgentHandles) -> bool {
+        match self {
+            Self::NextTurn => host.queue.turn_held(),
+            Self::AutomaticRuns => host.queue.automatic_held(),
+            Self::Peer => host.queue.peer_hold().blocked() && host.queue.peer_hold().paused(),
+            Self::Submissions => {
+                let (reply, admitted) = ControlReply::channel();
+                host.runtime_control()
+                    .request(
+                        SessionCommand::Goal(GoalRequest::Set {
+                            condition: String::new(),
+                            reply,
+                        })
+                        .into(),
+                    )
+                    .unwrap();
+                admitted.recv().unwrap().unwrap()
+                    == GoalAdmission::Refused(QueueRefusal::AdmissionBlocked(
+                        crate::app::queue::MODE_DECISION_PENDING.into(),
+                    ))
+            }
+        }
+    }
+}
+
+/// Whether the host's session took `app`'s hold, then its letting go.
+fn holding(kind: Hold, app: &mut App, handles: &AgentHandles, host: &AgentHandles) -> (bool, bool) {
+    kind.set(app, handles, true);
+    let held = within(|| kind.held(host));
+    kind.set(app, handles, false);
+    (held, within(|| !kind.held(host)))
+}
+
+#[test_case(Hold::NextTurn ; "next_turn")]
+#[test_case(Hold::AutomaticRuns ; "automatic_runs")]
+#[test_case(Hold::Peer ; "peer")]
+#[test_case(Hold::Submissions ; "submissions")]
+fn a_remote_tab_holds_its_hosts_session_as_its_tab_does(kind: Hold) {
+    let mut app = test_app();
+    let config = AgentConfig {
+        generate_titles: false,
+        summarize_memory: false,
+        ..AgentConfig::default()
+    };
+    let mut linked = Linked::open(&mut app, &config);
+
+    let locally = holding(kind, &mut app, &linked.local, &linked.local);
+    let remotely = holding(kind, &mut linked.remote_app, &linked.remote, &linked.local);
+    linked.close();
+
+    assert_eq!(locally, (true, true), "{HOLD_DIVERGED}");
+    assert_eq!(remotely, locally, "{HOLD_DIVERGED}");
 }

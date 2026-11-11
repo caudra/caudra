@@ -13,18 +13,19 @@ use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::{BackgroundTasks, BackgroundTransition};
 use caudra_agent::context::{ContextKey, ContextStore};
 use caudra_agent::headless::{
-    Broadcast, InteractiveRun, RunStarts, SessionShares, SubmissionRefusal,
+    Broadcast, InteractiveRun, RunStarts, SessionShares, SubmissionRefusal, Submitting,
 };
 use caudra_agent::native::CopiedReads;
 use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::changes::ReconcileReport;
 pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
-    AutomationControl, AutomationFuture, ControlError, ControlReply, Controller, QueueControl,
-    RunControl, SessionCommand, SessionControl, SessionModel, Transition, TransitionReceipt,
-    UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
+    AutomationControl, AutomationFuture, ControlError, ControlReply, Controller, ControllerHold,
+    HoldChange, QueueControl, QueueRequest, RunControl, SessionCommand, SessionControl,
+    SessionModel, Transition, TransitionReceipt, UnsupportedControl, WorkflowControl,
+    WorkflowFuture, WorkspaceRebindTarget,
 };
-use caudra_agent::session::peer_steward::PeerSlot;
+use caudra_agent::session::peer_steward::{PeerHold, PeerSlot};
 use caudra_agent::session::scheduler::DeliveryReport;
 use caudra_agent::session::session_queue::SessionQueue;
 pub(crate) use caudra_agent::session::sidecars::task_context;
@@ -72,6 +73,25 @@ pub(crate) const REOPEN_ABANDONED: &str = "the session stopped opening before it
 /// Numbers every attachment a tab takes up, so a reply that comes after its tab attached anew
 /// lands nowhere.
 static ATTACHMENTS: AtomicU64 = AtomicU64::new(0);
+
+/// Notes `now` in `said`, answering whether it differs from what `said` held.
+fn note<T: Clone + PartialEq>(said: &mut Option<T>, now: &T) -> bool {
+    if said.as_ref() == Some(now) {
+        return false;
+    }
+    *said = Some(now.clone());
+    true
+}
+
+/// What a copy's tab last told its host it holds of the session, so it tells each change once.
+/// A tab in process holds the session in place instead.
+#[derive(Default)]
+struct HostHolds {
+    next_turn: Option<bool>,
+    automatic_runs: Option<(bool, Option<u64>)>,
+    peer: Option<(bool, bool)>,
+    submissions: Option<(Option<&'static str>, Option<&'static str>)>,
+}
 
 /// Whether `selection` announces `pick`.
 fn announces(selection: &SessionSelection, pick: &SessionModel) -> bool {
@@ -174,6 +194,7 @@ pub(crate) struct AgentHandles {
     committed_selection: Option<SessionModel>,
     /// Which of the tab's attachments this is, in the process.
     attachment: u64,
+    host_holds: Mutex<HostHolds>,
 }
 
 impl RunControl for AgentHandles {
@@ -347,7 +368,6 @@ impl Attaching {
             .snapshot
             .session_id
             .ok_or("the host attached no session")?;
-        queue.allow_next_turn(turn_gate, true);
         let background_wake = resources.load().background.clone().map(BackgroundWake::new);
         let handles = AgentHandles {
             control,
@@ -393,7 +413,9 @@ impl Attaching {
             delivery_reports,
             committed_selection: None,
             attachment: ATTACHMENTS.fetch_add(1, Ordering::Relaxed),
+            host_holds: Mutex::default(),
         };
+        handles.allow_next_turn(true);
         handles.bound(&TAB_BACKLOG);
         Ok(handles)
     }
@@ -441,18 +463,91 @@ impl AgentHandles {
         self.attachment
     }
 
+    /// Tells the host of a copy `now`, which `said` keeps, as `hold`, unless the tab said it last.
+    /// A drop leaves it untold: the host lets go of a dropped link's holds.
+    fn tell_host<T: Clone + PartialEq>(
+        &self,
+        said: fn(&mut HostHolds) -> &mut Option<T>,
+        now: T,
+        hold: impl FnOnce(T) -> ControllerHold,
+    ) {
+        let mut holds = self
+            .host_holds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !note(said(&mut holds), &now) {
+            return;
+        }
+        drop(holds);
+        let told = self.control.request(
+            SessionCommand::Queue(QueueRequest::ControllerHold {
+                controller: self.turn_gate,
+                generation: self.attachment,
+                change: HoldChange::Set(hold(now)),
+                reply: ControlReply::ignored(),
+            })
+            .into(),
+        );
+        if let Err(error) = told {
+            warn!(%error, session = %self.session_id, "the host never heard the tab's hold");
+        }
+    }
+
     /// Lets the session's next turn go once `ready`, or holds it.
     pub(crate) fn allow_next_turn(&self, ready: bool) {
-        self.queue.allow_next_turn(self.turn_gate, ready);
+        match self.copied {
+            Some(_) => self.tell_host(
+                |holds| &mut holds.next_turn,
+                ready,
+                ControllerHold::NextTurn,
+            ),
+            None => self.queue.allow_next_turn(self.turn_gate, ready),
+        }
     }
 
     /// Lets the session's runs nobody prompted go once `app` may take one in, as of the last
     /// run it heard start, or holds them.
     pub(crate) fn allow_automatic_runs(&self, app: &App) {
-        self.queue.allow_automatic_runs(
-            self.turn_gate,
-            app.automatic_runs_ready(Instant::now()),
-            app.last_run_start,
+        let (ready, heard) = (app.automatic_runs_ready(Instant::now()), app.last_run_start);
+        match self.copied {
+            Some(_) => self.tell_host(
+                |holds| &mut holds.automatic_runs,
+                (ready, heard),
+                |(ready, heard)| ControllerHold::AutomaticRuns { ready, heard },
+            ),
+            None => self
+                .queue
+                .allow_automatic_runs(self.turn_gate, ready, heard),
+        }
+    }
+
+    /// Holds what the session's peer takes in: `blocked` holds what peers send, `paused` only
+    /// the turns they start. In process the tab's `hold` is the session's own.
+    pub(crate) fn hold_peer(&self, hold: &PeerHold, blocked: bool, paused: bool) {
+        match self.copied {
+            Some(_) => self.tell_host(
+                |holds| &mut holds.peer,
+                (blocked, paused),
+                |(blocked, paused)| ControllerHold::Peer { blocked, paused },
+            ),
+            None => hold.set(blocked, paused),
+        }
+    }
+
+    /// Tells a copy's host why `app` refuses a person's prompt or goal now, which a session in
+    /// process reads from `app` itself.
+    pub(crate) fn refuse_submissions(&self, app: &App) {
+        if self.copied.is_none() {
+            return;
+        }
+        let refusal = app.submission_refusal();
+        self.tell_host(
+            |holds| &mut holds.submissions,
+            (refusal(Submitting::Prompt), refusal(Submitting::Goal)),
+            |(prompt, goal)| ControllerHold::Submissions {
+                prompt: prompt.map(String::from),
+                goal: goal.map(String::from),
+            },
         );
     }
 
@@ -1149,6 +1244,7 @@ mod tests {
     use super::*;
 
     const LONG_TIMEOUT: Duration = Duration::from_secs(60);
+    const HOLD_RETOLD: &str = "a copy's tab must tell its host each change of a hold once";
     const SHORT_TIMEOUT: Duration = Duration::from_millis(50);
     const EXECUTOR_DEADLINE: Duration = Duration::from_secs(10);
     const LEASE_POLL: Duration = Duration::from_millis(10);
@@ -1252,6 +1348,17 @@ mod tests {
         fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
             Box::pin(async { Ok(Vec::new()) })
         }
+    }
+
+    #[test]
+    fn a_hold_said_again_goes_untold() {
+        let mut said = None;
+        let told: Vec<bool> = [true, true, false, false, true]
+            .iter()
+            .map(|now| note(&mut said, now))
+            .collect();
+
+        assert_eq!(told, [true, false, true, false, true], "{HOLD_RETOLD}");
     }
 
     /// Opens a session other than `app`'s, holding `history`, so the next respawn switches

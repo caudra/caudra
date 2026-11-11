@@ -4125,6 +4125,7 @@ impl<'t> EventLoop<'t> {
                 .handles
                 .allow_next_turn(!storing && runtime.next_turn_ready());
             runtime.handles.allow_automatic_runs(&runtime.app);
+            runtime.handles.refuse_submissions(&runtime.app);
         }
         for runtime in &mut self.sessions {
             dirty |= runtime.sync_adopted_selection();
