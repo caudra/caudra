@@ -159,9 +159,9 @@ pub use stream::{
     StreamFrame, WireFrameRef, resolve_frame,
 };
 pub use tasks::{
-    ShellOutputRead, TaskArchive, TaskWatch, UNKNOWN_SHELL, WireSessionWork, WireShellKept,
-    WireShellOutput, WireShellView, WireTaskPage, WireTaskSections, read_transcript, task_change,
-    wire_transcript,
+    RemoteTaskHost, RemoteTasks, ShellOutputRead, TaskArchive, TaskWatch, UNKNOWN_SHELL,
+    WireSessionWork, WireShellKept, WireShellOutput, WireShellView, WireTaskPage,
+    WireTaskSections, read_transcript, task_change, wire_transcript,
 };
 pub use unproject::{FromWire, inline};
 
