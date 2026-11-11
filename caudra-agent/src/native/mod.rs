@@ -82,6 +82,7 @@ macro_rules! wire_unit_enum {
     };
 }
 
+mod automations;
 mod buffer;
 mod card;
 mod client;
@@ -101,6 +102,7 @@ mod stream;
 mod tasks;
 mod unproject;
 
+pub use automations::{AutomationFeed, CopiedAutomations, WireAutomations, automation_section};
 pub use buffer::{BUFFER_CLICK_ACTION, BufferFeed, WireBuffer, WireBufferChange, WireBufferUpdate};
 pub use card::{
     WireAnswer, WireAnswerSheet, WireBatchProgress, WireBatchToolEntry, WireCodeCall,

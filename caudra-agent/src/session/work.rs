@@ -11,7 +11,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use caudra_automation::event::{SessionView, StartedBy, TurnOutcome};
@@ -151,6 +151,16 @@ impl ClientAutomations {
 #[derive(Clone)]
 pub struct SessionRuntimes(Arc<Inner>);
 
+/// [`SessionRuntimes`] for a reader that must keep none of them running, nor what they hold.
+#[derive(Clone)]
+pub struct WeakRuntimes(Weak<Inner>);
+
+impl WeakRuntimes {
+    pub fn upgrade(&self) -> Option<SessionRuntimes> {
+        self.0.upgrade().map(SessionRuntimes)
+    }
+}
+
 struct Inner {
     session_id: CaudraId,
     plan_entry: PlanEntry,
@@ -219,6 +229,10 @@ impl SessionRuntimes {
 
     pub fn session_id(&self) -> CaudraId {
         self.0.session_id
+    }
+
+    pub fn downgrade(&self) -> WeakRuntimes {
+        WeakRuntimes(Arc::downgrade(&self.0))
     }
 
     fn owned(&self) -> MutexGuard<'_, Owned> {

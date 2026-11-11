@@ -54,6 +54,7 @@ enum Downstream {
     Report(WireTabReportFrame),
     Goal(Vec<u8>),
     Tasks(Vec<u8>),
+    Automations(Vec<u8>),
 }
 
 /// The client's end of the channel while it is open, `None` once it ended.
@@ -202,7 +203,8 @@ pub async fn attach(
             Downstream::Frame(_)
             | Downstream::Report(_)
             | Downstream::Goal(_)
-            | Downstream::Tasks(_),
+            | Downstream::Tasks(_)
+            | Downstream::Automations(_),
         ) => {
             return Err(NOT_A_SNAPSHOT.into());
         }
@@ -306,6 +308,9 @@ async fn read_frames(
             Ok(Some(WireChannelFrame::Tasks(frame))) => {
                 Downstream::Tasks(frame.get().as_bytes().to_vec())
             }
+            Ok(Some(WireChannelFrame::Automations(frame))) => {
+                Downstream::Automations(frame.get().as_bytes().to_vec())
+            }
             Ok(None) => break,
             Err(error) => {
                 tracing::debug!(%error, "a native host sent a frame the client cannot read");
@@ -339,6 +344,9 @@ async fn follow(
                 .map_err(Into::into),
             Downstream::Goal(frame) => copy.goals(&frame, &reader).await.map_err(Into::into),
             Downstream::Tasks(frame) => copy.tasks(&frame, &reader).await.map_err(Into::into),
+            Downstream::Automations(frame) => {
+                copy.automations(&frame, &reader).await.map_err(Into::into)
+            }
         };
         if let Err(error) = taken {
             tracing::warn!(%error, "a remote session's copy took a frame it cannot follow, closing it");

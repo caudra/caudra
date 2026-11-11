@@ -5,10 +5,11 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
 use arc_swap::ArcSwapOption;
+use caudra_agent::automation::testing::BootHold;
 use caudra_agent::headless::TabRuntime;
 use caudra_agent::native::{
-    BUFFER_CLICK_ACTION, NATIVE_FRAME_BYTES, WireBoundaryFrame, WireEvent, WireFrame, WireFrameRef,
-    WireValueRef,
+    BUFFER_CLICK_ACTION, NATIVE_FRAME_BYTES, WireAutomations, WireBoundaryFrame, WireEvent,
+    WireFrame, WireFrameRef, WireValueRef,
 };
 use caudra_agent::session::changes::{ChangeServiceFactory, ChangeStores};
 use caudra_agent::session::choice::ModelChoice;
@@ -18,6 +19,8 @@ use caudra_agent::session::{
 };
 use caudra_agent::types::{AgentEvent, HOST_EVENT_RUN_ID};
 use caudra_agent::{AgentMode, PromptAdmission, StoredSession};
+use caudra_automation::request::AutomationRequest;
+use caudra_automation::snapshot::{AutomationEvent, PauseSource};
 use caudra_config::ModelPolicy;
 use caudra_link::Channel;
 use caudra_providers::Timeouts;
@@ -29,6 +32,7 @@ use futures::io::AsyncReadExt;
 use smol::{Task, Timer, future};
 use test_case::test_case;
 
+use super::automations::{automate, automating_host};
 use super::native::{PROJECT, PROMPT, REPLY, queue, said, texts_until_reply};
 use super::{Host, Reply, params};
 use crate::AcpParams;
@@ -77,6 +81,11 @@ const TASK: &str = "toolu_absent";
 const CLICKED_BUFFER: u64 = 7;
 const CLICKED_ROW: usize = 3;
 const UNOFFERED_ACTION: &str = "unoffered";
+const NO_AUTOMATIONS: &str = "the session runs automations";
+const MIRROR_UNSENT: &str = "a link's snapshot carries the mirror the host's runtime published";
+const BOOT_UNSENT: &str = "a link sends the mirror a runtime booting at the join published";
+const EVENT_UNSENT: &str =
+    "a link sends each event the host's runtime announced, with the mirror after it";
 
 /// How the host serves the session a client joins.
 #[derive(Clone, Copy)]
@@ -363,6 +372,104 @@ fn a_join_never_claims_the_session_with_what_it_hands_in() {
         assert_eq!(refused, None);
         assert!(locked(&asked).is_empty(), "{CLAIMED}");
         assert!(recorder.load().is_none(), "{CLAIMED}");
+    });
+}
+
+/// A link's snapshot carries the mirror the host's automation runtime published, and the link
+/// then sends each event the runtime announces with the mirror as it stands after it.
+#[test]
+fn a_link_sends_the_hosts_automations_and_each_event_its_runtime_announces() {
+    super::isolated(|| {
+        let host = automating_host();
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let opener = open(&host, Open::New { cwd });
+        let automations = opener.reads.runtimes.automations().expect(NO_AUTOMATIONS);
+        smol::block_on(automations.handle().booted());
+        let joined_at = automations.handle().state();
+        let (running, mut hub, serving) = joined_across_a_link(&host, &opener, None);
+
+        let WireChannelFrame::Snapshot(snapshot) = next_frame(&mut hub) else {
+            panic!("{SNAPSHOT_FIRST}");
+        };
+        let boundary: WireBoundaryFrame = serde_json::from_str(snapshot.get()).unwrap();
+        smol::block_on(automations.handle().request(AutomationRequest::Pause {
+            by: PauseSource::User,
+        }))
+        .unwrap();
+        let paused = automations.handle().state();
+        let mut sent = Vec::new();
+        let mut mirror = None;
+        while mirror.as_ref() != Some(&*paused) {
+            if let WireChannelFrame::Automations(frame) = next_frame(&mut hub) {
+                let frame: WireAutomations = serde_json::from_str(frame.get()).unwrap();
+                sent.extend(frame.events);
+                mirror = frame.state;
+            }
+        }
+        drop((hub, running));
+        smol::block_on(serving);
+        shut(host, opener);
+
+        assert_eq!(
+            boundary.snapshot.host.automations.as_ref(),
+            Some(&*joined_at),
+            "{MIRROR_UNSENT}"
+        );
+        assert_eq!(
+            sent,
+            [AutomationEvent::Session(Box::new(paused.session.clone()))],
+            "{EVENT_UNSENT}"
+        );
+    });
+}
+
+/// A link joined while the host's automation runtime boots sends no mirror in its snapshot,
+/// then the one the runtime published once it booted, which announces nothing to say so.
+#[test]
+fn a_link_sends_the_mirror_a_runtime_booting_at_the_join_published() {
+    super::isolated(|| {
+        let host = host(Serving::PublishedTab, automate);
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let session = StoredSession::new(SELECTED_SPEC, &cwd.to_string_lossy());
+        let booting = BootHold::of(session.id);
+        let lease =
+            Arc::new(SessionLease::acquire(&StateDir::resolve().unwrap(), session.id).unwrap());
+        let opener = smol::block_on(host.host.open_native(
+            Open::Attach {
+                session: Box::new(session),
+                lease,
+                cwd,
+                plan: None,
+            },
+            TabParams::default(),
+        ))
+        .unwrap();
+        let automations = opener.reads.runtimes.automations().expect(NO_AUTOMATIONS);
+        let publication = publish(&host, session_of(&opener));
+        let (running, mut hub, serving) = joined_across_a_link(&host, &opener, None);
+
+        let WireChannelFrame::Snapshot(snapshot) = next_frame(&mut hub) else {
+            panic!("{SNAPSHOT_FIRST}");
+        };
+        let boundary: WireBoundaryFrame = serde_json::from_str(snapshot.get()).unwrap();
+        drop(booting);
+        smol::block_on(automations.handle().booted());
+        let booted = automations.handle().state();
+        let mut mirror = None;
+        while mirror.as_ref() != Some(&*booted) {
+            if let WireChannelFrame::Automations(frame) = next_frame(&mut hub) {
+                mirror = serde_json::from_str::<WireAutomations>(frame.get())
+                    .unwrap()
+                    .state;
+            }
+        }
+        drop((hub, running, publication));
+        smol::block_on(serving);
+        shut(host, opener);
+
+        assert_eq!(boundary.snapshot.host.automations, None, "{BOOT_UNSENT}");
     });
 }
 

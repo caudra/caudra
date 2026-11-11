@@ -61,6 +61,7 @@ pub fn assert_every_variant(name: &str, sampled: BTreeSet<String>, variants: &[&
 mod tests {
     use strum::VariantNames;
 
+    use super::super::automations::WireAutomations;
     use super::super::goal::WireGoalSections;
     use super::super::report::{WireTabReport, WireTabReportFrame};
     use super::super::snapshot::WireBoundaryFrame;
@@ -105,6 +106,11 @@ mod tests {
     #[test]
     fn the_task_sections_read_back_as_frozen() {
         read_back::<WireTaskSections>(FROZEN, "WireTaskSections", |_| None);
+    }
+
+    #[test]
+    fn the_automations_read_back_as_frozen() {
+        read_back::<WireAutomations>(FROZEN, "WireAutomations", |_| None);
     }
 
     #[test]

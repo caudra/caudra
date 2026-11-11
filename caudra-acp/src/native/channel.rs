@@ -14,15 +14,16 @@ use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::headless::SessionShares;
 use caudra_agent::native::{
-    BoundarySections, GoalReads, GoalWatch, HostReads, NativeEncoder, TabReports, TabSections,
-    TaskWatch, WireHostSections, WireTabReportFrame, WireTabSections, WireValueRef, task_change,
+    AutomationFeed, BoundarySections, GoalReads, GoalWatch, HostReads, NativeEncoder, TabReports,
+    TabSections, TaskWatch, WireHostSections, WireTabReportFrame, WireTabSections, WireValueRef,
+    task_change,
 };
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::control::{Controller, SessionControl};
 use caudra_agent::session::events::RemoteEvent;
 use caudra_agent::session::session_queue::SessionQueue;
-use caudra_agent::session::{RunCancels, SessionResourceSlot, SharedBtwPrompt};
+use caudra_agent::session::{RunCancels, SessionResourceSlot, SharedBtwPrompt, WeakRuntimes};
 use caudra_storage::id::CaudraId;
 use flume::Receiver;
 use serde::de::DeserializeOwned;
@@ -68,6 +69,10 @@ pub enum WireChannelFrame {
     /// The session's background tasks and shell commands, each time they changed since the link
     /// last sent them, as a [`WireTaskSections`](caudra_agent::native::WireTaskSections) frame.
     Tasks(Box<RawValue>),
+    /// The events the session's automation runtime announced, and its mirror after them, each
+    /// time either changed since the link last sent them, as a
+    /// [`WireAutomations`](caudra_agent::native::WireAutomations) frame.
+    Automations(Box<RawValue>),
 }
 
 /// Writes `frame` as its JSON's length, then its JSON.
@@ -195,8 +200,10 @@ impl NativeLink {
             tab_reports,
             goal,
             autopilot,
+            runtimes,
             ..
         } = reads;
+        let mut automations = AutomationFeed::subscribe(&runtimes);
         let (controller, generation, operations) = controllers.attach(controller);
         let reports = TabReports::new(&tab_reports, Some(controller.id));
         let goals = Goals { goal, autopilot };
@@ -206,6 +213,7 @@ impl NativeLink {
             btw_prompt,
             restored,
             resources: resources.clone(),
+            runtimes: runtimes.downgrade(),
             shares,
             tab: reports.sections(),
             goals: goals.clone(),
@@ -259,6 +267,7 @@ impl NativeLink {
                     // goes out after it.
                     watch.changed(goals.reads());
                     tasks.watch.forget();
+                    automations.snapshot_taken();
                     encoder
                         .snapshot_frame(&snapshot)
                         .and_then(raw)
@@ -270,11 +279,18 @@ impl NativeLink {
                             None => future::pending().await,
                         }
                     };
+                    let announced = async {
+                        automations.woken().await;
+                        Downstream::Automations
+                    };
                     match future::or(
                         async { Downstream::Event(subscription.recv_async().await) },
                         future::or(
                             async { Downstream::Reply(answered.recv_async().await) },
-                            future::or(async { Downstream::Reports(reports.next().await) }, woken),
+                            future::or(
+                                async { Downstream::Reports(reports.next().await) },
+                                future::or(woken, announced),
+                            ),
                         ),
                     )
                     .await
@@ -299,12 +315,14 @@ impl NativeLink {
                             }
                             Ok(Vec::new())
                         }
+                        Downstream::Automations => Ok(Vec::new()),
                         Downstream::Event(Err(_)) | Downstream::Reply(Err(_)) => return,
                     }
                 };
                 let written = match frames.and_then(|mut frames| {
                     frames.extend(goals.frame(&mut watch, &encoder)?);
                     frames.extend(tasks.frame(&encoder)?);
+                    frames.extend(automation_frame(&mut automations, &encoder)?);
                     Ok(frames)
                 }) {
                     Ok(frames) => write_frames(&mut output, &frames).await,
@@ -326,6 +344,8 @@ enum Downstream<E, R> {
     Reports(Vec<WireTabReportFrame>),
     /// The task runtime may have changed, `false` once it stopped telling.
     Tasks(bool),
+    /// The automation runtime announced an event or booted.
+    Automations,
 }
 
 async fn write_frames(
@@ -343,6 +363,21 @@ fn admitted(policy: Option<&PolicySource>, permissions: &PermissionManager) -> R
     policy.map_or(Ok(()), |policy| policy().admit_native(&permissions.mode()))
 }
 
+/// The automations frame, when the runtime announced an event or published another mirror since
+/// the link last sent one.
+fn automation_frame(
+    automations: &mut AutomationFeed,
+    encoder: &NativeEncoder,
+) -> io::Result<Option<WireChannelFrame>> {
+    automations
+        .frame()
+        .map(|frame| {
+            let json = serde_json::to_vec(&frame)?;
+            raw(encoder.fit(json)?).map(WireChannelFrame::Automations)
+        })
+        .transpose()
+}
+
 fn raw(json: Vec<u8>) -> io::Result<Box<RawValue>> {
     let json =
         String::from_utf8(json).map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
@@ -357,6 +392,7 @@ struct JoinedSections {
     btw_prompt: SharedBtwPrompt,
     restored: RestoredInterruption,
     resources: SessionResourceSlot,
+    runtimes: WeakRuntimes,
     shares: SessionShares,
     tab: TabSections,
     goals: Goals,
@@ -405,6 +441,7 @@ impl BoundarySections for JoinedSections {
             peer: &self.shares.peer,
             restored: &self.restored,
             resources: &self.resources.load(),
+            runtimes: self.runtimes.upgrade().as_ref(),
             goals: self.goals.reads(),
         }
         .sections()

@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
+use caudra_automation::snapshot::AutomationState;
 use caudra_config::InboundPolicy;
 use caudra_providers::HistoryItem;
 use caudra_storage::background::{JobKind, JobOwner};
@@ -16,6 +17,7 @@ use caudra_workflow::WorkflowState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::automations::automation_section;
 use super::frame::NativeError;
 use super::goal::{GoalReads, WireAutopilotState, WireGoalSections, WireGoalState};
 use super::payload::WireSelectedMode;
@@ -31,7 +33,9 @@ use crate::restart::{
 };
 use crate::session::peer_steward::PeerSlot;
 use crate::session::session_queue::SessionQueue;
-use crate::session::{BtwPrompt, ModelSlot, RunCancels, SelectedMode, SessionReadResources};
+use crate::session::{
+    BtwPrompt, ModelSlot, RunCancels, SelectedMode, SessionReadResources, SessionRuntimes,
+};
 use crate::types::TaskCard;
 
 /// The most transcript items one chunk carries.
@@ -291,6 +295,8 @@ pub struct WireHostSections {
     pub restored: WireRestored,
     pub tasks: Option<WireTasks>,
     pub workflows: Option<WorkflowState>,
+    /// The mirror the session's automation runtime published once it booted.
+    pub automations: Option<AutomationState>,
     pub transcript: WireTranscriptRef,
     pub goal: WireGoalState,
     pub autopilot: Option<WireAutopilotState>,
@@ -306,6 +312,8 @@ pub struct HostReads<'a> {
     pub peer: &'a PeerSlot,
     pub restored: &'a RestoredInterruption,
     pub resources: &'a SessionReadResources,
+    /// `None` once the session's runtimes stopped.
+    pub runtimes: Option<&'a SessionRuntimes>,
     pub goals: GoalReads<'a>,
 }
 
@@ -320,6 +328,7 @@ impl HostReads<'_> {
             peer,
             restored,
             resources,
+            runtimes,
             goals,
         } = self;
         let WireGoalSections { goal, autopilot } = goals.sections();
@@ -339,6 +348,7 @@ impl HostReads<'_> {
                 .workflow
                 .as_ref()
                 .map(|workflow| WorkflowState::clone(&workflow.state())),
+            automations: runtimes.and_then(automation_section),
             transcript: WireTranscriptRef::of(&resources.history.load()),
             goal,
             autopilot,

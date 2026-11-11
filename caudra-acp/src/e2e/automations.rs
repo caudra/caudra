@@ -55,6 +55,12 @@ const STILL_ASKED: &str = "the client must still be asked while autopilot decide
 
 /// `params` whose sessions have workflows and automations switched on.
 fn automating(mut params: AcpParams) -> AcpParams {
+    automate(&mut params);
+    params
+}
+
+/// Switches workflows and automations on for the sessions `params` open.
+pub(super) fn automate(params: &mut AcpParams) {
     let resolve = Arc::clone(&params.runtime_resolver);
     params.runtime_resolver = Arc::new(move |cwd, stored| {
         let mut runtime = resolve(cwd, stored)?;
@@ -63,10 +69,9 @@ fn automating(mut params: AcpParams) -> AcpParams {
             .with(Feature::Automations);
         Ok(runtime)
     });
-    params
 }
 
-fn automating_host() -> Host {
+pub(super) fn automating_host() -> Host {
     Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
         automating(params(SELECTED_SPEC, models))
     })

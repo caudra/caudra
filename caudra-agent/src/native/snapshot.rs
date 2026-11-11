@@ -592,6 +592,7 @@ pub(crate) mod tests {
             },
             tasks: None,
             workflows: None,
+            automations: None,
             transcript: WireTranscriptRef {
                 epoch: 0,
                 rewrite_generation: 0,
