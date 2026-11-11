@@ -1,4 +1,5 @@
 import { afterEach, expect, jest, mock, test } from "bun:test"
+import { readFileSync } from "node:fs"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { EditorView } from "@codemirror/view"
@@ -15,6 +16,10 @@ const PATH = "lib.rs"
 const STALE = "stale reply"
 const FRESH = "fresh reply"
 const HUNK_ACTION = "Stage hunk"
+const STYLES = new URL("./diff.css", import.meta.url)
+const RULE = /([^{}]+)\{([^{}]*)\}/g
+const BACKGROUND = /background:([^;]*)/
+const SEE_THROUGH = /transparent|none/
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -205,4 +210,12 @@ test("the toolbar says the diff is updating only while the server compares a dra
 test("a diff compared line by line says why", async () => {
   const { container } = await view({ ...EDIT, structure: { ...EDIT.structure, engine: "line:diff_deadline" } }, { compact: true })
   expect(container.querySelector('[role="note"]')?.textContent).toBe("Compared line by line: the comparison took too long.")
+})
+
+test("changed lines tint without hiding the selection CodeMirror draws beneath them", () => {
+  const tints = [...readFileSync(STYLES, "utf8").matchAll(RULE)]
+    .filter(([, selector, body]) => selector.includes(".dv-line-") && BACKGROUND.test(body))
+    .map(([, , body]) => BACKGROUND.exec(body)![1])
+  expect(tints.length).toBeGreaterThan(0)
+  for (const tint of tints) expect(tint).toMatch(SEE_THROUGH)
 })

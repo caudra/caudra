@@ -44,7 +44,8 @@
 .dv :is(.dv-line-removed, .dv-gutter-removed) { --dv-base: var(--dv-removed-base); }
 .dv :is(.dv-line-moved, .dv-gutter-moved) { --dv-base: var(--dv-moved-base); }
 .dv :is(.dv-line-reindented, .dv-gutter-reindented) { --dv-base: var(--dv-reindented-base); }
-.dv :is(.dv-line-added, .dv-line-removed, .dv-line-moved) { background: color-mix(in lab, var(--background) var(--dv-line-mix), var(--dv-base)); }
+/* Translucent, so the selection CodeMirror draws beneath the lines shows through. */
+.dv :is(.dv-line-added, .dv-line-removed, .dv-line-moved) { background: color-mix(in srgb, var(--dv-base) calc(100% - var(--dv-line-mix)), transparent); }
 .dv :is(.dv-mark-changed, .dv-mark-moved, .dv-mark-whitespace) {
   border-radius: 3px; -webkit-box-decoration-break: clone; box-decoration-break: clone;
   background: color-mix(in srgb, var(--dv-base) var(--dv-emphasis-alpha), transparent);
