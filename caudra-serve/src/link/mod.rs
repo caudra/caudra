@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{
     Counter, Hello, Holder, Inventory, InventorySession, Message, Policy, ProcessKind,
 };
@@ -34,8 +35,8 @@ use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::{INVITATION_TTL, Invitations};
 use caudra_link::transport::{Frames, VerifiedLocalFrames};
 use caudra_link::{
-    Acceptor, CloseCode, HubAuthenticator, Invitation, Link, LinkError, LinkOptions, NodeIdentity,
-    PublicIdentity, Session, WIRE_VERSION,
+    Acceptor, ChannelKind, CloseCode, HubAuthenticator, Invitation, Link, LinkError, LinkOptions,
+    NodeIdentity, PublicIdentity, Session, WIRE_VERSION,
 };
 use caudra_storage::id::CaudraId;
 use caudra_terminal_host::status::{BlockKind, PaneState};
@@ -899,8 +900,8 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
         pid: process::id(),
         app_version: VERSION.to_owned(),
         link_versions: BTreeSet::from([WIRE_VERSION]),
-        native_version: None,
-        features: BTreeSet::new(),
+        native_version: Some(NATIVE_PROTOCOL_VERSION),
+        features: BTreeSet::from([ChannelKind::Native.as_str().to_owned()]),
         required_features: BTreeSet::new(),
         policy: Policy::default(),
         label: None,

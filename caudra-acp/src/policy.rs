@@ -9,7 +9,7 @@ use agent_client_protocol_schema::v1::Error as AcpError;
 use caudra_agent::permissions::PermissionManager;
 use caudra_storage::sessions::PermissionMode;
 
-use crate::errors::{invalid_target, policy_denied};
+use crate::errors::{PAUSED, invalid_target, policy_denied};
 use crate::lifecycle::StartRequest;
 use crate::methods;
 
@@ -19,12 +19,31 @@ pub(crate) const OUTSIDE_ROOTS: &str =
     "is outside every directory [link] roots lets a hub start sessions in";
 pub(crate) const ABOVE_CAP: &str = "is above the permission mode [link] max_permission_mode \
      lets a hub use on this machine";
+pub(crate) const REMOTE_CONTROL_OFF: &str = "Remote control is off in this process";
 
 #[derive(Clone)]
 pub struct RemotePolicy {
     pub connection: ConnectionPolicy,
     pub paused: bool,
     pub enabled: bool,
+}
+
+impl RemotePolicy {
+    /// Refuses a native client of a session running in `mode` while remote control is off or
+    /// paused, or while `mode` is above the cap, as a session a TUI started with `--yolo` runs.
+    /// The client reaches the session at the intersection of the node's policy and its own
+    /// grant, so nothing on the client's side raises the cap.
+    pub fn admit_native(&self, mode: &PermissionMode) -> Result<(), String> {
+        if !self.enabled {
+            return Err(REMOTE_CONTROL_OFF.to_owned());
+        }
+        if self.paused {
+            return Err(PAUSED.to_owned());
+        }
+        self.connection
+            .admit_mode(mode)
+            .map_err(|refused| refused.message)
+    }
 }
 
 pub type PolicySource = Arc<dyn Fn() -> RemotePolicy + Send + Sync>;
@@ -124,7 +143,11 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{ABOVE_CAP, ConnectionPolicy, NEW_SESSIONS_OFF, OUTSIDE_ROOTS};
+    use super::{
+        ABOVE_CAP, ConnectionPolicy, NEW_SESSIONS_OFF, OUTSIDE_ROOTS, REMOTE_CONTROL_OFF,
+        RemotePolicy,
+    };
+    use crate::errors::PAUSED;
     use crate::lifecycle::StartRequest;
     use crate::test_support::permission_manager;
 
@@ -214,6 +237,46 @@ mod tests {
         if let Err(refused) = checked {
             assert!(refused.message.contains(ABOVE_CAP), "{}", refused.message);
         }
+    }
+
+    #[test_case(PermissionMode::Yolo, PermissionMode::Auto ; "yolo_above_auto")]
+    #[test_case(PermissionMode::Yolo, PermissionMode::Ask ; "yolo_above_ask")]
+    #[test_case(PermissionMode::Auto, PermissionMode::Ask ; "auto_above_ask")]
+    fn yolo_never_raises_the_cap(running: PermissionMode, cap: PermissionMode) {
+        let tree = Tree::new();
+        let policy = RemotePolicy {
+            connection: ConnectionPolicy {
+                max_permission_mode: cap.clone(),
+                ..tree.policy(true)
+            },
+            paused: false,
+            enabled: true,
+        };
+
+        let refused = policy.admit_native(&running).unwrap_err();
+
+        assert!(refused.contains(ABOVE_CAP), "{refused}");
+        assert_eq!(policy.admit_native(&cap), Ok(()));
+    }
+
+    #[test_case(false, true, REMOTE_CONTROL_OFF ; "off")]
+    #[test_case(true, true, PAUSED ; "paused")]
+    fn no_native_client_reaches_a_session_while_remote_control_is(
+        enabled: bool,
+        paused: bool,
+        why: &str,
+    ) {
+        let tree = Tree::new();
+        let policy = RemotePolicy {
+            connection: tree.policy(true),
+            paused,
+            enabled,
+        };
+
+        assert_eq!(
+            policy.admit_native(&PermissionMode::Ask),
+            Err(why.to_owned())
+        );
     }
 
     #[test_case(PermissionMode::Yolo, PermissionMode::Auto ; "yolo_is_lowered")]

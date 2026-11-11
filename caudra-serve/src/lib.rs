@@ -96,7 +96,7 @@ use projects::{Changing, WORKTREE_LIFETIME};
 use routes::{AppState, ServerInfo};
 use take_over::TakeOvers;
 
-pub use acp_socket::{AcpConnector, AcpInput, AcpOutput, AcpStopError};
+pub use acp_socket::{AcpConnector, AcpInput, AcpOutput, AcpStopError, NativeJoin, NativeServing};
 pub use auth::{LOCALHOST, LOGIN_FRAGMENT};
 pub use browser::over_socket_reach;
 pub use events::{Activity, ListedSession, MAX_LISTED_SUBAGENTS, StatusFeed, TerminalSessions};

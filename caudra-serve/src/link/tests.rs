@@ -505,6 +505,7 @@ impl TestNode {
                 kind: ProcessKind::Headless,
             },
             projects: Arc::clone(&self.projects),
+            node_key: node_id(self.identity.public()),
         };
         self.runtime
             .spawn(async move { serve_link(link, &hub, served, None, None).await });
@@ -1531,6 +1532,7 @@ async fn accepted(listener: &TcpListener) -> Frames {
 fn dialer(store: LinkStore, state: &Path, stop: CancellationToken) -> Arc<Dialer> {
     let instance = random_id().unwrap();
     let projects = Arc::new(projects_of(&StateDir::from_path(state.to_owned())));
+    let node_key = node_id(store.identity().public());
     Arc::new(Dialer {
         activity: Default::default(),
         hello: hello(
@@ -1554,6 +1556,7 @@ fn dialer(store: LinkStore, state: &Path, stop: CancellationToken) -> Arc<Dialer
                 kind: ProcessKind::Headless,
             },
             projects: Arc::clone(&projects),
+            node_key: node_key.clone(),
         }),
         stop,
     })
@@ -1611,6 +1614,7 @@ async fn a_hub_dropped_mid_handshake_again_and_again_keeps_the_nodes_pin() {
 }
 
 mod headless;
+mod native;
 mod stalled_disk;
 
 #[cfg(unix)]

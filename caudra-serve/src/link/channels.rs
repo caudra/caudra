@@ -1,15 +1,18 @@
 //! The node's side of a link: each channel the hub opens served by the
-//! node, an `acp` one as one more ACP client and an `http` one as one HTTP
-//! connection, and the node's sessions, and how often its lists changed,
-//! told to the hub on control as they change.
+//! node, an `acp` one as one more ACP client, an `http` one as one HTTP
+//! connection and a `native` one as one native client of a session, and the
+//! node's sessions, and how often its lists changed, told to the hub on
+//! control as they change.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::mem;
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::body::Body;
+use caudra_agent::native::check_version;
 use caudra_link::control::{Control, Counter, Holder, InventorySession, Message};
 use caudra_link::{
     Channel, ChannelKind, CloseCode, Link, LinkError, OpenHeader, PIPE_CAPACITY, PublicIdentity,
@@ -31,7 +34,7 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 use super::controls::LinkActivity;
 use super::dial::Hub;
 use super::linked::{CONTROLLER_HEADER, SAME_ORIGIN, SAME_ORIGIN_HEADER};
-use super::policy::LiveNodePolicy;
+use super::policy::{LiveNodePolicy, PolicySnapshot};
 use super::registry::node_id;
 use super::{
     BLOCKED, BLOCKED_ON_AUTH, BLOCKED_ON_PERMISSION, BLOCKED_ON_QUESTION, DONE, ERROR, IDLE,
@@ -52,6 +55,9 @@ const ANNOUNCE_EVERY: Duration = Duration::from_secs(1);
 /// How often a linked node reads whether its session list changed, as the
 /// hub's own event stream reads its own.
 const SESSIONS_READ_EVERY: Duration = Duration::from_secs(1);
+/// Between the node's key and the session's id in a native channel's
+/// session address.
+const NATIVE_ADDRESS_SEPARATOR: char = '/';
 
 /// One session a node holds, as it tells its hub.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +107,8 @@ pub(crate) struct Served {
     pub holder: Holder,
     /// What tells how often the node's lists changed.
     pub projects: Arc<Projects>,
+    /// The node's own key, which a native channel's session address names.
+    pub node_key: String,
 }
 
 /// Serves the hub at the other end of `link`, whose key is `hub`, until the
@@ -189,6 +197,9 @@ async fn serve_channel(
     activity: Option<(LinkActivity, Hub)>,
 ) {
     let kind = header.kind.as_str();
+    if kind == ChannelKind::Native.as_str() {
+        return serve_native(header, responder, served, control, policy, activity).await;
+    }
     let acp = kind == ChannelKind::Acp.as_str();
     let opened = if acp || kind == ChannelKind::Http.as_str() {
         responder.accept().await
@@ -255,6 +266,145 @@ async fn serve_acp(channel: Channel, node: &dyn Node, controller: String) {
         }
     };
     future::or(downstream, upstream).await;
+}
+
+/// Serves a native channel: admits it, joins its session on the node's host,
+/// then serves the host's frames until the channel ends, or until the hub may
+/// no longer reach the session, which closes it.
+async fn serve_native(
+    header: OpenHeader,
+    responder: Responder,
+    served: Arc<Served>,
+    control: Control,
+    policy: Option<(LiveNodePolicy, Counter)>,
+    activity: Option<(LinkActivity, Hub)>,
+) {
+    let live = policy.as_ref().map(|(policy, _)| policy);
+    let joined = match admitted_now(&header, &served, live).await {
+        Ok(session) => match served.node.join_native(session, header.controller.clone()) {
+            Some(joining) => joining.await.map_err(|error| {
+                tracing::debug!(%error, %session, "the host refused a native channel");
+                CloseCode::PolicyDenied
+            }),
+            None => Err(CloseCode::PolicyDenied),
+        },
+        Err(code) => Err(code),
+    };
+    let serving = match joined {
+        Ok(serving) => serving,
+        Err(code) => {
+            tracing::debug!(?code, "refused a native channel from the hub");
+            let _ = responder.refuse(code);
+            return;
+        }
+    };
+    let channel = match responder.accept().await {
+        Ok(channel) => channel,
+        Err(error) => {
+            tracing::debug!(%error, "a native channel from the hub did not open");
+            return;
+        }
+    };
+    let id = channel.id();
+    let _client = activity.map(|(activity, hub)| activity.client(&hub));
+    let (reader, writer) = split(channel);
+    let serving = serving(Box::new(BufReader::new(reader)), Box::new(writer));
+    let disabled = async {
+        let Some((policy, admitted)) = &policy else {
+            return future::pending().await;
+        };
+        policy.disabled_since(*admitted).await;
+        CloseCode::LinkDisabled
+    };
+    let revoked = future::or(disabled, still_admitted(&header, &served, live));
+    tokio::select! {
+        () = serving => {},
+        code = revoked => {
+            let _ = control.send(Message::ChannelClosed {
+                channel: id.to_string(),
+                code,
+            });
+        }
+    }
+}
+
+/// The session `address` names on the node whose key is `node_key`:
+/// `<node_key>/<caudra_id>` (S10).
+fn native_session(address: &str, node_key: &str) -> Option<CaudraId> {
+    let (node, session) = address.split_once(NATIVE_ADDRESS_SEPARATOR)?;
+    (node == node_key).then(|| session.parse().ok()).flatten()
+}
+
+/// Admits a native channel of this release's protocol to the session its
+/// header addresses on this node, one of `sessions` the node shows the hub,
+/// while the node's `policy` lets the hub reach it. A private session is
+/// never among `sessions`, so a guessed id is refused as an unknown one is.
+/// Blocks on the file system.
+fn admit_native(
+    header: &OpenHeader,
+    node_key: &str,
+    policy: Option<&PolicySnapshot>,
+    sessions: &[NodeSession],
+) -> Result<CaudraId, CloseCode> {
+    check_version(header.native_version).map_err(|_| CloseCode::VersionMismatch)?;
+    let session = header
+        .session
+        .as_deref()
+        .and_then(|address| native_session(address, node_key))
+        .ok_or(CloseCode::PolicyDenied)?;
+    let held = sessions
+        .iter()
+        .find(|held| held.id == session)
+        .ok_or(CloseCode::PolicyDenied)?;
+    match policy {
+        Some(policy) if !policy.enabled => Err(CloseCode::LinkDisabled),
+        Some(policy) if policy.paused || !policy.policy.roots.holds(Path::new(&held.project)) => {
+            Err(CloseCode::PolicyDenied)
+        }
+        _ => Ok(session),
+    }
+}
+
+/// [`admit_native`] off the runtime's workers, against the node's sessions
+/// and policy as they stand now.
+async fn admitted_now(
+    header: &OpenHeader,
+    served: &Arc<Served>,
+    policy: Option<&LiveNodePolicy>,
+) -> Result<CaudraId, CloseCode> {
+    let (header, served) = (header.clone(), Arc::clone(served));
+    let policy = policy.map(LiveNodePolicy::in_effect);
+    task::spawn_blocking(move || {
+        admit_native(
+            &header,
+            &served.node_key,
+            policy.as_deref(),
+            &served.sessions.sessions(),
+        )
+    })
+    .await
+    .unwrap_or_else(|error| {
+        tracing::error!(%error, "could not admit a native channel");
+        Err(CloseCode::PolicyDenied)
+    })
+}
+
+/// Ends once [`admit_native`] refuses the channel, answering why: the
+/// session went private or closed, or the node's policy no longer lets the
+/// hub reach it. Asks as often as the node announces its sessions.
+async fn still_admitted(
+    header: &OpenHeader,
+    served: &Arc<Served>,
+    policy: Option<&LiveNodePolicy>,
+) -> CloseCode {
+    let mut ticks = time::interval(ANNOUNCE_EVERY);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        if let Err(code) = admitted_now(header, served, policy).await {
+            return code;
+        }
+    }
 }
 
 /// Serves an HTTP channel as one connection to the node's services, each
@@ -470,5 +620,167 @@ pub(crate) fn state_name(state: PaneState) -> &'static str {
         PaneState::Blocked(Some(BlockKind::Auth)) => BLOCKED_ON_AUTH,
         PaneState::Done => DONE,
         PaneState::Error => ERROR,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::io;
+    use std::sync::Arc;
+
+    use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
+    use caudra_link::{ChannelKind, CloseCode, OpenHeader};
+    use caudra_storage::id::CaudraId;
+    use caudra_storage::sessions::PermissionMode;
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::{NodeSession, admit_native};
+    use crate::link::headless::NodePolicy;
+    use crate::link::policy::LiveNodePolicy;
+    use crate::roots::Roots;
+
+    const NODE_KEY: &str = "node-key";
+    const OTHER_NODE_KEY: &str = "other-node-key";
+    const REQUEST: &str = "request";
+    const CONTROLLER: &str = "controller";
+    const NOT_AN_ID: &str = "not-an-id";
+
+    /// A node holding one shown session in its only root, and the policy that root is in.
+    struct Held {
+        root: TempDir,
+        shown: CaudraId,
+        policy: LiveNodePolicy,
+    }
+
+    impl Held {
+        fn new() -> Self {
+            let root = TempDir::new().unwrap();
+            let policy = LiveNodePolicy::new(NodePolicy {
+                roots: Arc::new(Roots::new(&[root.path().canonicalize().unwrap()]).unwrap()),
+                allow_new_sessions: false,
+                max_permission_mode: PermissionMode::Ask,
+                services: BTreeSet::new(),
+            });
+            Self {
+                root,
+                shown: CaudraId::generate(),
+                policy,
+            }
+        }
+
+        fn sessions(&self) -> Vec<NodeSession> {
+            vec![NodeSession {
+                id: self.shown,
+                title: String::new(),
+                project: self.root.path().display().to_string(),
+                state: None,
+            }]
+        }
+
+        fn admit(&self, header: &OpenHeader) -> Result<CaudraId, CloseCode> {
+            admit_native(
+                header,
+                NODE_KEY,
+                Some(&self.policy.in_effect()),
+                &self.sessions(),
+            )
+        }
+    }
+
+    fn header(session: Option<String>, native_version: Option<u32>) -> OpenHeader {
+        OpenHeader {
+            session,
+            native_version,
+            ..OpenHeader::new(ChannelKind::Native, REQUEST.into(), CONTROLLER.into())
+        }
+    }
+
+    fn address(node_key: &str, session: impl ToString) -> Option<String> {
+        Some(format!("{node_key}/{}", session.to_string()))
+    }
+
+    #[test]
+    fn a_shown_session_of_this_node_is_admitted() {
+        let held = Held::new();
+
+        let admitted = held.admit(&header(
+            address(NODE_KEY, held.shown),
+            Some(NATIVE_PROTOCOL_VERSION),
+        ));
+
+        assert_eq!(admitted, Ok(held.shown));
+    }
+
+    #[test_case(None ; "none")]
+    #[test_case(Some(NATIVE_PROTOCOL_VERSION + 1) ; "a_later_one")]
+    fn a_mismatched_native_version_is_refused(native_version: Option<u32>) {
+        let held = Held::new();
+
+        let refused = held.admit(&header(address(NODE_KEY, held.shown), native_version));
+
+        assert_eq!(refused, Err(CloseCode::VersionMismatch));
+    }
+
+    #[test]
+    fn a_guessed_private_id_is_refused() {
+        let held = Held::new();
+        let private = CaudraId::generate();
+
+        let refused = held.admit(&header(
+            address(NODE_KEY, private),
+            Some(NATIVE_PROTOCOL_VERSION),
+        ));
+
+        assert_eq!(refused, Err(CloseCode::PolicyDenied));
+    }
+
+    #[test_case(|_| None ; "no_address")]
+    #[test_case(|shown| address(OTHER_NODE_KEY, shown) ; "another_nodes_key")]
+    #[test_case(|_| address(NODE_KEY, NOT_AN_ID) ; "not_an_id")]
+    #[test_case(|shown| Some(shown.to_string()) ; "no_node_key")]
+    fn an_address_naming_no_session_of_this_node_is_refused(
+        address: fn(CaudraId) -> Option<String>,
+    ) {
+        let held = Held::new();
+
+        let refused = held.admit(&header(address(held.shown), Some(NATIVE_PROTOCOL_VERSION)));
+
+        assert_eq!(refused, Err(CloseCode::PolicyDenied));
+    }
+
+    #[test]
+    fn a_session_outside_every_root_is_refused() {
+        let held = Held::new();
+        let elsewhere = TempDir::new().unwrap();
+        let mut sessions = held.sessions();
+        sessions[0].project = elsewhere.path().display().to_string();
+
+        let refused = admit_native(
+            &header(address(NODE_KEY, held.shown), Some(NATIVE_PROTOCOL_VERSION)),
+            NODE_KEY,
+            Some(&held.policy.in_effect()),
+            &sessions,
+        );
+
+        assert_eq!(refused, Err(CloseCode::PolicyDenied));
+    }
+
+    #[test_case(|policy| policy.set_paused(true), CloseCode::PolicyDenied ; "paused")]
+    #[test_case(|policy| policy.set_enabled(false), CloseCode::LinkDisabled ; "disabled")]
+    fn no_native_channel_opens_while_remote_control_is(
+        change: fn(&LiveNodePolicy) -> io::Result<()>,
+        code: CloseCode,
+    ) {
+        let held = Held::new();
+        change(&held.policy).unwrap();
+
+        let refused = held.admit(&header(
+            address(NODE_KEY, held.shown),
+            Some(NATIVE_PROTOCOL_VERSION),
+        ));
+
+        assert_eq!(refused, Err(code));
     }
 }
