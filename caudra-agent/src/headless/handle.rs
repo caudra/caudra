@@ -1276,17 +1276,23 @@ impl InteractiveHandle {
         news.announce_change(&before);
     }
 
-    /// Keeps the pick in force in every save of a session whose client commits its picks, so a
-    /// save never puts the client's older pick back over a controller's. A session no client
-    /// commits picks for stores its pick with its next run.
+    /// Stores the pick in force as it is made. A session whose client commits its picks keeps
+    /// it in every save, so a save never puts the client's older pick back over a controller's.
+    /// Each save reads the pick as it takes the record, so the record keeps the picks' order.
     fn keep_pick(
         &self,
     ) -> Option<impl Future<Output = Result<(), ControlError>> + Send + 'static + use<>> {
-        self.selection.load().is_some().then(|| {
+        (self.store.strong_count() > 0).then(|| {
             let selection = Arc::clone(&self.selection);
             let choices = self.choices.clone();
-            self.save_with(move |_| {
-                selection.store(Some(Arc::new(choices.selected().session_model())));
+            self.save_with(move |store| {
+                let picked = choices.selected().session_model();
+                if selection.load().is_some() {
+                    selection.store(Some(Arc::new(picked)));
+                } else {
+                    store.session.set_model(picked.model.spec());
+                    store.set_reasoning(&picked.thinking, picked.fast);
+                }
             })
         })
     }
@@ -2209,7 +2215,7 @@ mod tests {
         last_request_texts, logged_goals, mentions, message_body, next_selection,
         permission_manager, picked_selection, plan_ready, prompt, queue_request, run_ended,
         run_turn, select_plan, server_config, server_name, session_id, set_goal,
-        shutdown_interactive, state_changes, status_after_shutdown, stored_selection,
+        shutdown_interactive, state_changes, status_after_shutdown, stored_as, stored_selection,
         submit_interrupt, tab_session, text_answer, told, tool_done, transition, trust_and_start,
         turn_events, turn_run_id, unoffered_call, vacate_async, wait_for_run, wait_for_turn,
         within,
@@ -6075,15 +6081,6 @@ mod tests {
 
     const CONTROLLER_PICK_LOST: &str =
         "a session whose client commits its picks reopens on a controller's later pick";
-
-    /// The model, thinking and speed `selection` stores.
-    fn stored_as(selection: SessionModel) -> Option<(String, Option<StoredThinking>, bool)> {
-        Some((
-            selection.model.spec(),
-            Some(selection.thinking.into()),
-            selection.fast,
-        ))
-    }
 
     /// Every save keeps the pick the session's client committed last, so a controller's pick
     /// after it must replace it there, or the session reopens on the client's.

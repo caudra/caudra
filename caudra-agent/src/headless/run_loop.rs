@@ -3699,11 +3699,11 @@ mod tests {
         pending_permission, permission_manager, picked, picked_selection, plan_ready, prompt,
         queue_request, run_ended, run_turn, select_plan, sender, server_config, server_name,
         session_id, set_goal, shutdown_interactive, state_changes, status_after_shutdown, store_in,
-        stored_selection, submit_interrupt, tab_session, text_answer, told, tool_done, transition,
-        trust_and_start, turn_events, turn_run_id, unoffered_call, user_texts, vacate_async,
-        wait_for_run, wait_for_turn, within,
+        stored_as, stored_reopening, stored_selection, submit_interrupt, tab_session, text_answer,
+        told, tool_done, transition, trust_and_start, turn_events, turn_run_id, unoffered_call,
+        user_texts, vacate_async, wait_for_run, wait_for_turn, within,
     };
-    use crate::headless::{SessionStore, SubmissionRefusal, Submitting};
+    use crate::headless::{SessionStore, SubmissionRefusal, Submitting, stored_mode};
     use crate::mcp::start_with_config;
     use crate::peers::PeerHost;
     #[cfg(unix)]
@@ -10390,22 +10390,42 @@ mod tests {
     }
 
     const PICK_STORED_WITHOUT_A_RUN: &str =
-        "a session no client commits picks for stores a controller's pick with its next run";
+        "a session no client commits picks for stores a controller's pick as it is made";
 
-    /// A native session's client commits no picks, so its picks wait for a run to be stored.
-    #[test]
-    fn a_controller_pick_on_a_session_no_client_commits_picks_for_waits_for_a_run() {
+    /// A native session's client commits no picks, so the session stores each pick as it is
+    /// made and reopens on it with no run in between.
+    #[test_case(ControllerPick::Model ; "model")]
+    #[test_case(ControllerPick::Thinking ; "thinking")]
+    #[test_case(ControllerPick::Fast ; "fast")]
+    #[cfg_attr(unix, test_case(ControllerPick::Mode ; "mode"))]
+    fn a_controller_pick_on_a_session_no_client_commits_picks_for_is_stored_as_it_is_made(
+        pick: ControllerPick,
+    ) {
         smol::block_on(async {
             let session = tab_session(TabRuntime::default());
+            #[cfg(unix)]
+            if matches!(pick, ControllerPick::Mode) {
+                plan_ready(&session);
+            }
             let handle = session.spawn(false).await;
-            let before = stored_selection(&session);
+            let before = stored_reopening(&session);
 
-            let answered = controller_pick(&handle, &ControllerPick::Model).await;
-            let after = stored_selection(&session);
+            let answered = controller_pick(&handle, &pick).await;
+            let in_force = (
+                stored_as(handle.session_model()),
+                handle
+                    .mode_route
+                    .mode
+                    .load()
+                    .as_deref()
+                    .and_then(stored_mode),
+            );
+            let after = stored_reopening(&session);
             shutdown_interactive(handle).await;
 
             assert!(answered.is_ok(), "{answered:?}");
-            assert_eq!(after, before, "{PICK_STORED_WITHOUT_A_RUN}");
+            assert_ne!(before, in_force);
+            assert_eq!(after, in_force, "{PICK_STORED_WITHOUT_A_RUN}");
         });
     }
 
