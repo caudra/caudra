@@ -789,6 +789,7 @@ mod tests {
                 prefix: WireBoundPrefix::Main {
                     prefix: prefix(OFFLINE_SPEC),
                     profile: None,
+                    edited: true,
                 },
             },
             WireQueryAnswer::PendingRequest { request: None },
@@ -812,6 +813,7 @@ mod tests {
                 prefix: WireBoundPrefix::Main {
                     prefix: prefix(spec),
                     profile: Some(DETAIL.into()),
+                    edited: false,
                 },
             }),
             &shown,
@@ -820,7 +822,7 @@ mod tests {
 
         let Revisioned {
             revision,
-            value: QueryAnswer::RequestPrefix(BoundPrefix::Main(prompt)),
+            value: QueryAnswer::RequestPrefix(BoundPrefix::Main { prompt, .. }),
         } = read
         else {
             panic!("{VARIANT_MISSED}");

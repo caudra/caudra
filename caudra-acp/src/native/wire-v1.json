@@ -205,6 +205,15 @@
         "prefix": { "model": "anthropic/claude", "system": "You help.", "tools": [], "thinking": "high", "fast": false, "plan": null }
       }
     },
+    {
+      "type": "request_prefix",
+      "prefix": {
+        "type": "main",
+        "prefix": { "model": "anthropic/claude", "system": "You help.", "tools": [], "thinking": "high", "fast": false, "plan": null },
+        "profile": "review",
+        "edited": true
+      }
+    },
     { "type": "pending_request", "request": null }
   ],
   "WireOperationStatus": [

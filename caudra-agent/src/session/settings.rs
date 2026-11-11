@@ -3,19 +3,38 @@ use std::sync::Arc;
 use arc_swap::ArcSwapOption;
 
 use super::control::SessionSettings;
+use crate::prompt::profile::SystemPromptProfile;
 
 /// Where a host leaves [`SessionSettings`] for one session, which adopts the
-/// latest when its next turn starts.
+/// latest when its next turn starts, and the profile the session builds from.
 #[derive(Clone, Default)]
-pub struct LiveSettings(Arc<ArcSwapOption<SessionSettings>>);
+pub struct LiveSettings {
+    pending: Arc<ArcSwapOption<SessionSettings>>,
+    adopted: Arc<ArcSwapOption<SystemPromptProfile>>,
+}
 
 impl LiveSettings {
     pub fn publish(&self, settings: SessionSettings) {
-        self.0.store(Some(Arc::new(settings)));
+        self.pending.store(Some(Arc::new(settings)));
     }
 
     pub fn take(&self) -> Option<SessionSettings> {
-        self.0.swap(None).map(Arc::unwrap_or_clone)
+        self.pending.swap(None).map(Arc::unwrap_or_clone)
+    }
+
+    /// Notes the profile the session's turns build from now.
+    pub(crate) fn adopt_profile(&self, profile: Option<&Arc<SystemPromptProfile>>) {
+        self.adopted.store(profile.cloned());
+    }
+
+    /// The profile the session's next turn builds from: the one it adopted, as the settings
+    /// published since read it.
+    pub fn profile(&self) -> Option<Arc<SystemPromptProfile>> {
+        let mut profile = self.adopted.load_full();
+        if let Some(pending) = self.pending.load().as_deref() {
+            pending.prompt_profiles.refresh(&mut profile);
+        }
+        profile
     }
 }
 

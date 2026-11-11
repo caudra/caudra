@@ -21,7 +21,8 @@ const SHARED_LOCALLY: &str = "a remote tab must ask its host what the host's run
 const READ_DIVERGED: &str = "a remote tab must read what the host's tab reads";
 const CONTEXT_NEVER_LANDED: &str = "the host's tab never counted its context";
 const UNASKED: &str = "a remote tab must ask its host for each read it follows";
-const EDIT_GUESSED: &str = "a remote tab must not note an edit to a profile it cannot read, over the prompt its host bound";
+const EDIT_GUESSED: &str =
+    "a remote tab must weigh its host's prompt against its host's profile, never its own";
 const REQUEST_ID: &str = "no-such-request";
 const PROFILE: &str = "review";
 

@@ -314,7 +314,7 @@ impl Project for RequestPrefix {
 }
 
 /// The prefix a side question continues: a task's own, or the main conversation's prompt with
-/// the profile it was built from.
+/// the profile it was built from, `edited` while that profile builds another prompt now.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WireBoundPrefix {
@@ -324,6 +324,7 @@ pub enum WireBoundPrefix {
     Main {
         prefix: WirePrefix,
         profile: Option<String>,
+        edited: bool,
     },
 }
 
@@ -373,7 +374,7 @@ impl WireBoundPrefix {
     pub fn read(self, revision: u64, shown: &ModelSlot) -> BoundPrefix {
         match self {
             Self::Task { prefix } => BoundPrefix::Task(Arc::new(prefix.read(shown))),
-            Self::Main { prefix, .. } => {
+            Self::Main { prefix, edited, .. } => {
                 let RequestPrefix {
                     provider,
                     model,
@@ -383,46 +384,47 @@ impl WireBoundPrefix {
                     plan,
                     ..
                 } = prefix.read(shown);
-                BoundPrefix::Main(Arc::new(BtwPrompt {
-                    provider,
-                    model,
-                    system,
-                    tools,
-                    opts,
-                    profile: None,
-                    plan,
-                    revision,
-                }))
+                BoundPrefix::Main {
+                    prompt: Arc::new(BtwPrompt {
+                        provider,
+                        model,
+                        system,
+                        tools,
+                        opts,
+                        profile: None,
+                        plan,
+                        revision,
+                    }),
+                    edited,
+                }
             }
         }
     }
 }
 
-impl Project for BtwPrompt {
-    type Wire = WireBoundPrefix;
-
-    fn project(&self) -> WireBoundPrefix {
-        let Self {
-            provider: _,
-            model,
-            system,
-            tools,
-            opts,
-            profile,
-            plan,
-            revision: _,
-        } = self;
-        WireBoundPrefix::Main {
-            prefix: WirePrefix {
-                model: model.spec(),
-                system: system.clone(),
-                tools: tools.clone(),
-                thinking: opts.thinking.to_string(),
-                fast: opts.fast,
-                plan: plan.clone(),
-            },
-            profile: profile.as_ref().map(|profile| profile.name().to_owned()),
-        }
+/// The main conversation's prompt, `edited` as the host weighed it.
+fn main_prefix(prompt: &BtwPrompt, edited: bool) -> WireBoundPrefix {
+    let BtwPrompt {
+        provider: _,
+        model,
+        system,
+        tools,
+        opts,
+        profile,
+        plan,
+        revision: _,
+    } = prompt;
+    WireBoundPrefix::Main {
+        prefix: WirePrefix {
+            model: model.spec(),
+            system: system.clone(),
+            tools: tools.clone(),
+            thinking: opts.thinking.to_string(),
+            fast: opts.fast,
+            plan: plan.clone(),
+        },
+        profile: profile.as_ref().map(|profile| profile.name().to_owned()),
+        edited,
     }
 }
 
@@ -434,7 +436,7 @@ impl Project for BoundPrefix {
             Self::Task(prefix) => WireBoundPrefix::Task {
                 prefix: prefix.project(),
             },
-            Self::Main(prompt) => prompt.project(),
+            Self::Main { prompt, edited } => main_prefix(prompt, *edited),
         }
     }
 }

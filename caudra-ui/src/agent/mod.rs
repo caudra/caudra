@@ -1125,6 +1125,8 @@ mod tests {
     use crate::app::{Mode, PlanState};
     use crate::components::Action;
     use crate::test_host::{Tab, app_session, attaching, lease, stop_barrier};
+    #[cfg(unix)]
+    use crate::test_host::{opener_on, remote_opener, serving_host};
     use crate::{AppSession, SessionTab, await_stops};
 
     use super::shared_queue::{QueueItem, QueuedMessage};
@@ -1179,6 +1181,9 @@ mod tests {
     /// The run a fresh session's first prompt queues under.
     const FIRST_RUN: u64 = 0;
     const PROFILE_NAME: &str = "review";
+    const SYSTEM_PROMPT_COMMAND: &str = "/system-prompt";
+    const EDIT_DIVERGED: &str =
+        "a remote tab must note an edit to its host's profile as the host's own tab does";
     const LOADED_PROFILE: &str = "Review carefully.";
     const EDITED_PROFILE: &str = "Review every line.";
     /// Frontmatter that is never closed.
@@ -2041,6 +2046,65 @@ mod tests {
 
     /// Takes up `app`'s session as the event loop's restore does: in place when the tab runs it
     /// already, else on a session the tab opens for it.
+    /// Whether `/system-prompt` notes an edit to the profile the bound prompt was built from,
+    /// once the reads it asked for landed.
+    fn notes_an_edit(app: &mut App) -> bool {
+        app.run_cmdline(SYSTEM_PROMPT_COMMAND, 0).unwrap();
+        for landing in app.take_pending_answers() {
+            smol::block_on(landing)(app);
+        }
+        app.run_cmdline(SYSTEM_PROMPT_COMMAND, 0).unwrap();
+        app.system_prompt_modal.edited()
+    }
+
+    /// A remote tab learns from its host whether the profile its host's prompt was built from
+    /// was edited since, as the host's own tab reads it from the profile it holds.
+    #[cfg(unix)]
+    #[test_case(EDITED_PROFILE => true ; "edited")]
+    #[test_case(LOADED_PROFILE => false ; "saved_unchanged")]
+    fn a_remote_tab_notes_an_edited_profile_as_the_hosts_tab_does(saved: &str) -> bool {
+        let dir = TempDir::new().unwrap();
+        crate::components::register_native_tools();
+        let (requests, received) = flume::unbounded();
+        let (mut app, mut tab) = tab_on(Arc::new(PrefixRecorder(requests)));
+        let host = serving_host(app.storage.clone(), crate::components::test_model());
+        tab.opener = opener_on(&host);
+        let mut handles = open_elsewhere(&tab, &app, &[]);
+        let loaded = reread_profiles(&dir, Some(LOADED_PROFILE));
+        app.state.system_prompt_profile = loaded.get(PROFILE_NAME);
+        app.state.system_prompt_profile_name = PROFILE_NAME.into();
+        reload_profiles(&mut handles, &mut tab, &mut app, loaded);
+        respawn(&mut handles, &tab, &mut app);
+        ask(&handles, &received, &mut app.run_id);
+        reload_profiles(
+            &mut handles,
+            &mut tab,
+            &mut app,
+            reread_profiles(&dir, Some(saved)),
+        );
+        let session = app.state.session.id;
+        let publication =
+            smol::block_on(host.publisher().publish(session, AgentMode::Build)).unwrap();
+        let mut remote_app = test_app();
+        let mut remote = AgentHandles::attach(
+            &remote_opener(&host),
+            Open::Running { session },
+            tab.params(&remote_app, turns_only(), Arc::default()),
+            McpConfigErrors::new(PathBuf::new()),
+        )
+        .unwrap();
+        remote.attach_app(&mut remote_app);
+
+        let noted_locally = notes_an_edit(&mut app);
+        let noted_remotely = notes_an_edit(&mut remote_app);
+        remote.close();
+        drop(publication);
+        handles.close();
+
+        assert_eq!(noted_remotely, noted_locally, "{EDIT_DIVERGED}");
+        noted_locally
+    }
+
     fn respawn(handles: &mut AgentHandles, tab: &Tab, app: &mut App) {
         if handles.runs_session(app.state.session.id) {
             let events = handles.events.subscribe();

@@ -71,6 +71,7 @@ impl App {
             btw_prompt: self.btw_prompt.as_ref().map(|prompt| prompt.load_full()),
             subagent_history: self.subagent_history.as_ref(),
             permissions: self.runtime_in_process.then_some(&self.permissions),
+            profile: self.state.system_prompt_profile.clone(),
         }
     }
 
@@ -144,9 +145,14 @@ impl App {
 
     /// The prompt the main conversation's run bound.
     pub(super) fn main_prompt(&mut self) -> Option<Arc<BtwPrompt>> {
+        self.bound_main_prompt().map(|(prompt, _)| prompt)
+    }
+
+    /// [`Self::main_prompt`], and whether the session's profile builds another prompt now.
+    pub(super) fn bound_main_prompt(&mut self) -> Option<(Arc<BtwPrompt>, bool)> {
         self.follow_session(SessionQuery::RequestPrefix(None));
         match self.session_prefix(None)? {
-            BoundPrefix::Main(prompt) => Some(prompt),
+            BoundPrefix::Main { prompt, edited } => Some((prompt, edited)),
             BoundPrefix::Task(_) => None,
         }
     }
@@ -196,8 +202,8 @@ mod tests {
             SessionQuery::SubagentHistory => {
                 QueryAnswer::SubagentHistory(SubagentHistoryStore::default().snapshot())
             }
-            SessionQuery::RequestPrefix(_) => {
-                QueryAnswer::RequestPrefix(BoundPrefix::Main(Arc::new(BtwPrompt {
+            SessionQuery::RequestPrefix(_) => QueryAnswer::RequestPrefix(BoundPrefix::Main {
+                prompt: Arc::new(BtwPrompt {
                     provider: Arc::new(PendingProvider),
                     model: app.state.model.clone(),
                     system: String::new(),
@@ -206,8 +212,9 @@ mod tests {
                     profile: None,
                     plan: None,
                     revision: 0,
-                })))
-            }
+                }),
+                edited: false,
+            }),
             SessionQuery::PendingRequest(_) => QueryAnswer::PendingRequest(None),
         }
     }

@@ -742,8 +742,8 @@ pub struct App {
     pub(crate) task_host: Option<Arc<WorkflowHostContext>>,
     /// The tab's session runtime, which continues a stopped task for it.
     pub(crate) session_runtime: Option<Arc<dyn SessionControl>>,
-    /// Whether that runtime runs in the tab's process, reading the tab's own permissions and
-    /// profile. One on another host is asked for each read.
+    /// Whether that runtime runs in the tab's process, reading the tab's own permissions. One
+    /// on another host is asked for each read.
     pub(crate) runtime_in_process: bool,
     /// The answers the tab asked the session's runtime for and has yet to have.
     pending_answers: Vec<answers::PendingAnswer>,
@@ -4979,15 +4979,12 @@ impl App {
     /// published one. Rebuilding it here would show a prompt nothing was sent,
     /// so an edit to its profile since is noted above it instead.
     fn execute_system_prompt(&mut self) {
-        let bound = self.main_prompt();
+        let bound = self.bound_main_prompt();
         let system = bound
             .as_ref()
-            .map(|prompt| Arc::from(prompt.system.as_str()))
+            .map(|(prompt, _)| Arc::from(prompt.system.as_str()))
             .unwrap_or_else(|| Arc::from(""));
-        let edited = self.runtime_in_process
-            && bound.is_some_and(|prompt| {
-                prompt.outdated_by(self.state.system_prompt_profile.as_deref())
-            });
+        let edited = bound.is_some_and(|(_, edited)| edited);
         self.system_prompt_modal
             .open(system, &self.state.system_prompt_profile_name, edited);
     }

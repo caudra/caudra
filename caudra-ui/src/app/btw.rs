@@ -977,7 +977,7 @@ impl App {
         self.session_runtime.as_ref()?;
         match self.session_prefix(task)? {
             BoundPrefix::Task(prefix) => Some(prefix),
-            BoundPrefix::Main(prompt) => (!prompt.system.is_empty()).then(|| {
+            BoundPrefix::Main { prompt, .. } => (!prompt.system.is_empty()).then(|| {
                 Arc::new(prompt.prefix(CacheKey::session(&SessionRef::from(self.state.session.id))))
             }),
         }

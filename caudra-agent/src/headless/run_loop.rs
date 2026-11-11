@@ -11439,6 +11439,56 @@ mod tests {
         });
     }
 
+    const PROFILE_UNFOLLOWED: &str = "a tab reads the profile the session's next turn builds from";
+    const EDITED_PROFILE_BODY: &str = "the swapped profile, as edited since";
+
+    fn swapped_profile(body: &str) -> Arc<SystemPromptProfile> {
+        Arc::new(SystemPromptProfile::builtin(
+            SWAPPED_PROFILE,
+            CONTROL_LABEL,
+            body.into(),
+            SWAPPED_PROFILE,
+        ))
+    }
+
+    #[test]
+    fn the_profile_a_tab_reads_follows_the_sessions_swaps_and_settings() {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime::default());
+            let handle = session.spawn_in(false, None).await;
+            let settings = handle.shares().settings.clone();
+            let body = || settings.profile().map(|profile| profile.body().to_owned());
+
+            hand_over(
+                &handle,
+                Swap::Profile(Some(swapped_profile(SWAPPED_PROFILE_BODY))),
+            )
+            .await;
+            let swapped = body();
+            settings.publish(SessionSettings {
+                config: session.config(),
+                prompt_profiles: Arc::new(PromptProfileCatalog::default())
+                    .keeping(Some(&swapped_profile(EDITED_PROFILE_BODY))),
+                mcp: None,
+            });
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, turn_run_id(&handle.event_rx)).await;
+            let adopted = body();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                swapped.as_deref(),
+                Some(SWAPPED_PROFILE_BODY),
+                "{PROFILE_UNFOLLOWED}"
+            );
+            assert_eq!(
+                adopted.as_deref(),
+                Some(EDITED_PROFILE_BODY),
+                "{PROFILE_UNFOLLOWED}"
+            );
+        });
+    }
+
     const OPENED_WITHOUT_BACKGROUND: &str =
         "a session whose background tasks cannot start opens without them";
 

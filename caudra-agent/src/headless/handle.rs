@@ -555,6 +555,7 @@ impl InteractiveHandle {
                     btw_prompt: Some(self.btw_prompt.load_full()),
                     subagent_history: Some(&self.shares.subagent_history),
                     permissions: Some(&self.permissions),
+                    profile: self.shares.settings.profile(),
                 }
                 .answer(query)
                 .ok_or(ControlError::Unsupported(capability)),
