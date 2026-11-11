@@ -5,6 +5,13 @@
     "write": false,
     "row": false,
     "live": "script",
-    "label": "Writing command"
+    "label": "Writing command",
+    "family": "shell",
+    "verbs": {
+      "plain": "Run",
+      "present": "Running",
+      "past": "Ran"
+    },
+    "window": true
   }
 }

@@ -5,6 +5,13 @@
     "write": false,
     "row": true,
     "live": "markdown",
-    "label": "Viewing"
+    "label": "Viewing",
+    "family": "view_image",
+    "verbs": {
+      "plain": "View",
+      "present": "Viewing",
+      "past": "Viewed"
+    },
+    "window": false
   }
 }

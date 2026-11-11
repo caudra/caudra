@@ -5,6 +5,13 @@
     "write": true,
     "row": false,
     "live": "markdown",
-    "label": "Writing"
+    "label": "Writing",
+    "family": "file_write",
+    "verbs": {
+      "plain": "Write",
+      "present": "Writing",
+      "past": "Wrote"
+    },
+    "window": false
   }
 }

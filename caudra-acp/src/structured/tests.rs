@@ -13,7 +13,7 @@ use caudra_agent::tools::{ToolEffect, ToolRegistry};
 use caudra_agent::types::AutopilotEvent;
 use caudra_agent::{
     AgentEvent, AgentInput, AgentMode, BatchProgressEvent, GuidanceOrigin, History, ImageMediaType,
-    ImageSource, QueueItemId, StoredSession, ToolOutput,
+    ImageSource, QueueItemId, StoredSession, ToolDoneEvent, ToolOutput, ToolStartEvent,
 };
 use caudra_config::UiConfig;
 use caudra_config::decisions::FeatureMode;
@@ -47,6 +47,13 @@ const WORKFLOW_RUN: &str = "workflow-run";
 const WORKFLOW_MESSAGE: &str = "review finished";
 const GOAL: &str = "finish the review";
 const EVENT_RUN: u64 = 7;
+const SHELL: &str = "shell";
+const DRAFTING: &str = "drafting";
+const WRITING_COMMAND: &str = "Writing command";
+const CALL_UPDATE: &str = "tool_call_update";
+const MESSAGE_CHUNK: &str = "agent_message_chunk";
+const THINKING_LEVEL: &str = "high";
+const FOREIGN_META: &str = "editor";
 
 pub(crate) fn outputs() -> Vec<ToolOutput> {
     let samples = vec![
@@ -751,4 +758,151 @@ fn a_guidance_frame_carries_no_origin(origin: GuidanceOrigin) {
             "superseded": null,
         })
     );
+}
+
+fn pending() -> AgentEvent {
+    AgentEvent::ToolPending {
+        id: CALL.into(),
+        name: SHELL.into(),
+    }
+}
+
+fn fragment(complete: bool) -> AgentEvent {
+    AgentEvent::ToolInputDelta {
+        id: CALL.into(),
+        name: SHELL.into(),
+        delta: String::new(),
+        preview: None,
+        size: None,
+        body: None,
+        roster: None,
+        todos: None,
+        patch: None,
+        delegations: Vec::new(),
+        complete,
+    }
+}
+
+fn start() -> AgentEvent {
+    AgentEvent::ToolStart(Box::new(ToolStartEvent {
+        id: CALL.into(),
+        effect: ToolEffect::Mutating,
+        tool: Arc::from(SHELL),
+        summary: String::new(),
+        render_header: None,
+        annotation: None,
+        input: None,
+        raw_input: None,
+        output: None,
+    }))
+}
+
+fn done() -> AgentEvent {
+    let mut done = ToolDoneEvent::error(CALL.into(), String::new());
+    done.tool = Arc::from(SHELL);
+    AgentEvent::ToolDone(Box::new(done))
+}
+
+/// The fields the last of `events` adds to its call's update.
+fn observed(events: &[AgentEvent]) -> Value {
+    let (outbound, _frames) = Outbound::channel();
+    let mut stream = super::Stream::new(Path::new(CWD));
+    let session = SessionId::new(CALL);
+    let registry = ToolRegistry::new();
+    events
+        .iter()
+        .map(|event| stream.observe(event, &registry, &outbound, &session, None))
+        .last()
+        .unwrap()
+}
+
+#[test_case(vec![pending()], Some(json!(DRAFTING)); "announced")]
+#[test_case(vec![pending(), fragment(false)], Some(json!(DRAFTING)); "still_written")]
+#[test_case(vec![pending(), fragment(true)], Some(Value::Null); "written_in_full")]
+#[test_case(vec![pending(), start()], Some(Value::Null); "started")]
+#[test_case(vec![start(), fragment(false)], None; "a_started_call_waits_on_nothing_new")]
+#[test_case(vec![start(), fragment(true)], None; "a_started_call_stays_started")]
+#[test_case(vec![start(), done()], Some(Value::Null); "finished")]
+fn a_call_says_what_it_waits_on(events: Vec<AgentEvent>, stage: Option<Value>) {
+    assert_eq!(observed(&events).get(super::STAGE), stage.as_ref());
+}
+
+#[test_case(vec![pending()], WRITING_COMMAND; "announced")]
+#[test_case(vec![pending(), fragment(false)], WRITING_COMMAND; "still_written")]
+#[test_case(vec![pending(), fragment(true)], "Run"; "written_in_full")]
+#[test_case(vec![pending(), start()], "Running"; "started")]
+fn a_call_is_carded_from_its_announcement(events: Vec<AgentEvent>, label: &str) {
+    let card = &observed(&events)["card"];
+
+    assert_eq!(card["label"], label);
+    assert_eq!(card["family"], SHELL);
+    assert_eq!(card["window"], true);
+}
+
+fn update_line(kind: &str, meta: Option<Value>) -> String {
+    let mut update = json!({"sessionUpdate": kind, "toolCallId": CALL});
+    if let Some(meta) = meta {
+        update["_meta"] = meta;
+    }
+    json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": CALL, "update": update}})
+        .to_string()
+}
+
+#[test_case(
+    CALL_UPDATE,
+    json!({"caudra": {"toolName": SHELL, "stage": null, "outcome": "cancelled", "durationMs": 4, "card": {}}}),
+    Some(json!({"caudra": {"toolName": SHELL}}));
+    "a_call_keeps_its_name"
+)]
+#[test_case(
+    CALL_UPDATE,
+    json!({"caudra": {"toolName": SHELL, "plainOnly": true}}),
+    Some(json!({"caudra": {"toolName": SHELL}}));
+    "the_plain_marker_goes"
+)]
+#[test_case(
+    MESSAGE_CHUNK,
+    json!({"caudra": {"model": MODEL, "thinking": THINKING_LEVEL}}),
+    None;
+    "a_stamped_chunk_has_no_meta"
+)]
+#[test_case(
+    MESSAGE_CHUNK,
+    json!({"caudra": {"model": MODEL, "thinking": null}, FOREIGN_META: 1}),
+    Some(json!({FOREIGN_META: 1}));
+    "a_stamped_chunk_keeps_what_others_put"
+)]
+#[test_case(
+    MESSAGE_CHUNK,
+    json!({"caudra": {"model": MODEL, "media": {"sha256": CALL}}}),
+    Some(json!({"caudra": {"media": {"sha256": CALL}}}));
+    "a_stamped_chunk_keeps_its_other_fields"
+)]
+fn a_plain_client_reads_a_line_without_structured_fields(
+    kind: &str,
+    meta: Value,
+    left: Option<Value>,
+) {
+    let super::Legacy::Stripped(line) = super::legacy(&update_line(kind, Some(meta))) else {
+        panic!("the line was not stripped");
+    };
+
+    assert_eq!(*line, update_line(kind, left));
+}
+
+#[test_case(json!({"caudra": {"toolName": SHELL, "structuredOnly": true, "stage": DRAFTING}}); "a_drafted_call")]
+#[test_case(json!({"caudra": {"toolName": SHELL, "structuredOnly": true, "stage": null}}); "a_change_of_stage")]
+fn a_plain_client_is_not_sent_a_structured_update(meta: Value) {
+    assert!(matches!(
+        super::legacy(&update_line(CALL_UPDATE, Some(meta))),
+        super::Legacy::Dropped
+    ));
+}
+
+#[test_case(Some(json!({"caudra": {"toolName": SHELL, "plainOnly": true}})), true; "marked")]
+#[test_case(Some(json!({"caudra": {"toolName": "plainOnly"}})), false; "a_tool_of_that_name")]
+#[test_case(Some(json!({"caudra": {"structuredOnly": true}})), false; "marked_for_structured")]
+#[test_case(None, false; "no_meta")]
+fn only_a_marked_line_is_kept_from_structured_clients(meta: Option<Value>, kept: bool) {
+    assert_eq!(super::plain_only(&update_line(CALL_UPDATE, meta)), kept);
 }

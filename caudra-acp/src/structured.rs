@@ -26,6 +26,7 @@ use tracing::warn;
 use crate::errors::{internal, invalid_params};
 use crate::outbound::Outbound;
 use crate::translate::META_NAMESPACE;
+use crate::turn::META_DURATION_MS;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -37,9 +38,34 @@ pub(crate) const INLINE_BYTES: usize = 256 * 1024;
 pub(crate) const PAGE_BYTES: usize = 64 * 1024;
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 64;
-const STRUCTURED_FIELDS: [&str; 5] = ["output", "card", "preview", "annotation", "documents"];
+const STRUCTURED_FIELDS: [&str; 8] = [
+    "output",
+    "card",
+    "preview",
+    "annotation",
+    "documents",
+    STAGE,
+    OUTCOME,
+    META_DURATION_MS,
+];
+/// What the first chunk of an assistant message says of the request that
+/// produced it, the only `_meta.caudra` a chunk of its text carries.
+const MESSAGE_FIELDS: [&str; 2] = [MODEL, THINKING];
+/// What a call that has not started waits on, `null` once it waits no more.
+pub(crate) const STAGE: &str = "stage";
+/// How a call that did not end well ended.
+pub(crate) const OUTCOME: &str = "outcome";
+pub(crate) const MODEL: &str = "model";
+pub(crate) const THINKING: &str = "thinking";
 /// Marks an update in `_meta.caudra` that only a structured client is sent.
 pub(crate) const STRUCTURED_ONLY: &str = "structuredOnly";
+/// Marks an update in `_meta.caudra` that no structured client is sent: the
+/// creation of a call a structured client was already told is being written.
+pub(crate) const PLAIN_ONLY: &str = "plainOnly";
+const UPDATE_POINTER: &str = "/params/update";
+const UPDATE_META: &str = "_meta";
+const NAMESPACE_POINTER: &str = "/params/update/_meta/caudra";
+const PLAIN_ONLY_POINTER: &str = "/params/update/_meta/caudra/plainOnly";
 pub(crate) const REQUIRED: &str =
     "Initialize with caudra/structuredOutput: 1 to read structured output";
 const INVALID_PAGE: &str =
@@ -193,6 +219,29 @@ pub(crate) fn effect(registry: &ToolRegistry, name: &str, input: Option<&Value>)
             .and_then(|input| entry.try_parse(input))
             .map_or(entry.effect, |call| entry.effect_for(&*call))
     })
+}
+
+/// What a call that has not started waits on.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Stage {
+    Drafting,
+    AwaitingApproval,
+}
+
+/// The `_meta.caudra` field that says a call waits on `stage`, or on nothing.
+pub(crate) fn stage(stage: Option<Stage>) -> Value {
+    json!({ STAGE: stage })
+}
+
+pub(crate) fn only_structured(mut update: SessionUpdate) -> SessionUpdate {
+    extend(&mut update, json!({ STRUCTURED_ONLY: true }));
+    update
+}
+
+pub(crate) fn only_plain(mut update: SessionUpdate) -> SessionUpdate {
+    extend(&mut update, json!({ PLAIN_ONLY: true }));
+    update
 }
 
 pub(crate) fn extend(update: &mut SessionUpdate, fields: Value) {
@@ -454,9 +503,23 @@ impl Stream {
         }
         let mut fields = Map::new();
         match event {
+            AgentEvent::ToolPending { name, .. } => {
+                fields.insert(STAGE.into(), json!(Stage::Drafting));
+                fields.insert(
+                    "card".into(),
+                    json!(self.policy.hints(
+                        name,
+                        effect(registry, name, None),
+                        name,
+                        Tense::Plain,
+                        true
+                    )),
+                );
+            }
             AgentEvent::ToolStart(start) => {
                 self.calls
                     .insert(start.id.clone(), (start.effect, start.summary.clone()));
+                fields.insert(STAGE.into(), Value::Null);
                 if let Some(output) = &start.output {
                     fields.insert("output".into(), self.payload(&start.id, output, outbound));
                 }
@@ -485,6 +548,7 @@ impl Stream {
                     self.payload(&done.id, &done.output, outbound),
                 );
                 fields.insert("annotation".into(), json!(done.annotation));
+                fields.insert(STAGE.into(), Value::Null);
                 fields.insert(
                     "card".into(),
                     json!(self.policy.hints(
@@ -512,7 +576,10 @@ impl Stream {
                 }
                 let (effect, tense, drafting) = match self.calls.get(id) {
                     Some((effect, _)) => (*effect, Tense::Present, false),
-                    None => (effect(registry, name, None), Tense::Plain, !complete),
+                    None => {
+                        fields.insert(STAGE.into(), json!((!complete).then_some(Stage::Drafting)));
+                        (effect(registry, name, None), Tense::Plain, !complete)
+                    }
                 };
                 fields.insert(
                     "card".into(),
@@ -604,7 +671,7 @@ pub(crate) fn legacy(line: &str) -> Legacy {
         return Legacy::Dropped;
     }
     let Some(fields) = value
-        .pointer_mut("/params/update/_meta/caudra")
+        .pointer_mut(NAMESPACE_POINTER)
         .and_then(Value::as_object_mut)
     else {
         return Legacy::Unchanged;
@@ -612,15 +679,50 @@ pub(crate) fn legacy(line: &str) -> Legacy {
     if fields.remove(STRUCTURED_ONLY).is_some() {
         return Legacy::Dropped;
     }
-    let mut changed = false;
+    let mut changed = fields.shift_remove(PLAIN_ONLY).is_some();
     for field in STRUCTURED_FIELDS {
-        changed |= fields.remove(field).is_some();
+        changed |= fields.shift_remove(field).is_some();
     }
-    if changed {
+    let mut stamped = false;
+    for field in MESSAGE_FIELDS {
+        stamped |= fields.shift_remove(field).is_some();
+    }
+    if stamped && fields.is_empty() {
+        drop_emptied_meta(&mut value);
+    }
+    if changed || stamped {
         Legacy::Stripped(value.to_string().into())
     } else {
         Legacy::Unchanged
     }
+}
+
+/// Takes the `_meta` off a chunk that only its stamp gave one, which leaves
+/// the line every client was sent before a chunk was stamped.
+fn drop_emptied_meta(value: &mut Value) {
+    let Some(update) = value
+        .pointer_mut(UPDATE_POINTER)
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let emptied = update
+        .get_mut(UPDATE_META)
+        .and_then(Value::as_object_mut)
+        .is_some_and(|meta| {
+            meta.shift_remove(META_NAMESPACE);
+            meta.is_empty()
+        });
+    if emptied {
+        update.shift_remove(UPDATE_META);
+    }
+}
+
+/// Whether `line` is an update no structured client is sent.
+pub(crate) fn plain_only(line: &str) -> bool {
+    line.contains(PLAIN_ONLY)
+        && serde_json::from_str::<Value>(line)
+            .is_ok_and(|value| value.pointer(PLAIN_ONLY_POINTER).is_some())
 }
 
 pub(crate) fn routing_meta(meta: &Value) -> Value {

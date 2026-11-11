@@ -161,10 +161,14 @@ export const toolOutputSchema = z.union([
 ])
 
 export const deferredOutputSchema = z.strictObject({ deferred: z.literal(true), bytes: count, handle: z.string() })
+const verbsSchema = z.strictObject({ plain: z.string(), present: z.string(), past: z.string() })
 export const cardHintsSchema = z.strictObject({
   collapsed: z.boolean(), compact: z.boolean(), write: z.boolean(), row: z.boolean(),
   live: z.enum(["script", "markdown"]).nullable(), label: z.string(),
+  family: z.string().nullable().optional(), verbs: verbsSchema.nullable().optional(), window: z.boolean().optional(),
 })
+export const toolStageSchema = z.enum(["drafting", "awaitingApproval"])
+export const toolOutcomeSchema = z.enum(["cancelled", "timeout", "denied", "not_found", "invalid_input", "other"])
 export const toolPreviewSchema = z.strictObject({
   preview: z.string().nullable(), size: z.string().nullable(), body: z.string().nullable(),
   roster: z.array(batchEntrySchema).nullable(), todos: z.array(todoItemSchema).nullable(), patch: z.array(patchedFileSchema).nullable(),
@@ -176,6 +180,8 @@ export const structuredToolSchema = z.looseObject({
   output: z.union([toolOutputSchema, deferredOutputSchema]).optional(),
   preview: z.union([toolPreviewSchema, deferredOutputSchema]).optional(), card: cardHintsSchema.optional(),
   annotation: z.string().nullable().optional(), toolName: z.string().optional(), structuredOnly: z.boolean().optional(),
+  stage: toolStageSchema.nullable().optional().catch(undefined), outcome: toolOutcomeSchema.optional().catch("other"),
+  durationMs: count.optional().catch(undefined),
 })
 export const outputPageSchema = z.strictObject({
   handle: z.string(), bytes: count, offset: count, nextOffset: count.nullable(), text: z.string(),
@@ -212,7 +218,23 @@ export type StructuredEvent = z.infer<typeof structuredEventSchema>
 export type StructuredNotification = z.infer<typeof structuredEventNotificationSchema>
 export type StructuredTool = z.infer<typeof structuredToolSchema>
 export type OutputPage = z.infer<typeof outputPageSchema>
+export type ToolStage = z.infer<typeof toolStageSchema>
+export type ToolOutcome = z.infer<typeof toolOutcomeSchema>
 const structuredMetaSchema = z.object({ caudra: structuredToolSchema })
+const attributionSchema = z.object({
+  caudra: z.object({ model: z.string().min(1).optional().catch(undefined), thinking: z.string().min(1).nullable().optional().catch(undefined) }),
+})
+
+/** Who wrote a message, as the first chunk of it says: the model, and its thinking level where it has one. */
+export interface Attribution {
+  model?: string
+  thinking?: string | null
+}
+
+export function attribution(meta: unknown): Attribution {
+  const envelope = attributionSchema.safeParse(meta)
+  return envelope.success ? envelope.data.caudra : {}
+}
 
 export function structuredTool(meta: unknown): StructuredTool | undefined {
   const envelope = structuredMetaSchema.safeParse(meta)

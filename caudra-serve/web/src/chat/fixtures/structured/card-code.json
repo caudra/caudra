@@ -5,6 +5,9 @@
     "write": false,
     "row": false,
     "live": "script",
-    "label": "Writing code"
+    "label": "Writing code",
+    "family": null,
+    "verbs": null,
+    "window": true
   }
 }

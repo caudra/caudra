@@ -5,6 +5,13 @@
     "write": true,
     "row": false,
     "live": "markdown",
-    "label": "Writing brief"
+    "label": "Writing brief",
+    "family": "task",
+    "verbs": {
+      "plain": "Delegate",
+      "present": "Delegating",
+      "past": "Delegated"
+    },
+    "window": true
   }
 }

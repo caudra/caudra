@@ -23,12 +23,13 @@ use caudra_providers::{
     PDF_MEDIA_TYPE, Role as MsgRole, TokenUsage, add_cost,
 };
 use caudra_storage::media::MediaStore;
-use serde_json::{Value, json};
+use caudra_storage::tool_ledger::ToolOutcome;
+use serde_json::{Map, Value, json};
 use tracing::warn;
 use url::Url;
 
-use crate::structured::STRUCTURED_ONLY;
-use crate::turn::{META_USAGE, PromptIdentity};
+use crate::structured::{self, MODEL, OUTCOME, STRUCTURED_ONLY, THINKING};
+use crate::turn::{META_DURATION_MS, META_USAGE, PromptIdentity};
 
 /// Where Caudra's own fields live in an ACP `_meta`.
 pub(crate) const META_NAMESPACE: &str = "caudra";
@@ -127,6 +128,9 @@ pub struct MessageCursor {
     id: String,
     thoughts: usize,
     thinking: bool,
+    /// The model and thinking level the message's request carried, until its
+    /// first chunk has said them.
+    stamp: Option<Meta>,
 }
 
 impl MessageCursor {
@@ -135,15 +139,29 @@ impl MessageCursor {
             id,
             thoughts: 0,
             thinking: false,
+            stamp: None,
+        }
+    }
+
+    /// A cursor whose first chunk says the message came of a request to
+    /// `model` at `thinking`. A message whose model is not known says neither.
+    pub fn stamped(id: String, model: &str, thinking: Option<&str>) -> Self {
+        let stamp = (!model.is_empty()).then(|| {
+            Meta::from_iter([(
+                META_NAMESPACE.to_owned(),
+                json!({ MODEL: model, THINKING: thinking }),
+            )])
+        });
+        Self {
+            stamp,
+            ..Self::new(id)
         }
     }
 
     pub fn text(&mut self, text: &str) -> SessionUpdate {
         self.thinking = false;
-        SessionUpdate::AgentMessageChunk(chunk(
-            ContentBlock::Text(TextContent::new(text)),
-            &self.id,
-        ))
+        let chunk = chunk(ContentBlock::Text(TextContent::new(text)), &self.id);
+        SessionUpdate::AgentMessageChunk(self.stamp(chunk))
     }
 
     pub fn thought(&mut self, text: &str) -> SessionUpdate {
@@ -152,7 +170,15 @@ impl MessageCursor {
             self.thoughts += 1;
         }
         let id = format!("{}{THOUGHT_ID_INFIX}{}", self.id, self.thoughts - 1);
-        SessionUpdate::AgentThoughtChunk(chunk(ContentBlock::Text(TextContent::new(text)), &id))
+        let chunk = chunk(ContentBlock::Text(TextContent::new(text)), &id);
+        SessionUpdate::AgentThoughtChunk(self.stamp(chunk))
+    }
+
+    fn stamp(&mut self, chunk: ContentChunk) -> ContentChunk {
+        match self.stamp.take() {
+            Some(stamp) => chunk.meta(stamp),
+            None => chunk,
+        }
     }
 
     /// Something other than thinking came between, so the next thought is a
@@ -425,7 +451,12 @@ pub fn tool_cancelled(id: &str, name: &str) -> SessionUpdate {
         .content(vec![ToolCallContent::Content(Content::new(
             ContentBlock::Text(TextContent::new(CANCELLED_TOOL_TEXT)),
         ))]);
-    call_update(id, Some(name), fields)
+    let mut update = call_update(id, Some(name), fields);
+    structured::extend(
+        &mut update,
+        json!({ OUTCOME: ToolOutcome::Cancelled.storage_name() }),
+    );
+    update
 }
 
 /// Settles every call in `open`, in id order.
@@ -495,7 +526,31 @@ pub fn tool_done(event: &ToolDoneEvent, cwd: &Path, home: Option<&Path>) -> Sess
         fields = fields.locations(locations);
     }
 
-    call_update(&event.id, Some(&event.tool), fields)
+    let mut update = call_update(&event.id, Some(&event.tool), fields);
+    structured::extend(&mut update, settlement(event));
+    update
+}
+
+/// How a finished call ended and how long it ran, as a structured client
+/// reads them. A call that ended well states no outcome, and one its
+/// dispatch never timed, such as a refused repeat, states no duration.
+fn settlement(event: &ToolDoneEvent) -> Value {
+    let mut fields = Map::new();
+    if event.is_error {
+        let outcome = event
+            .accounting
+            .outcome
+            .filter(|outcome| outcome.is_error())
+            .unwrap_or(ToolOutcome::Other);
+        fields.insert(OUTCOME.to_owned(), outcome.storage_name().into());
+    }
+    if event.accounting.source.is_some() {
+        fields.insert(
+            META_DURATION_MS.to_owned(),
+            event.accounting.duration_ms.into(),
+        );
+    }
+    fields.into()
 }
 
 pub fn map_done_reason(reason: DoneReason) -> StopReason {
@@ -857,7 +912,10 @@ impl<'a> Replay<'a> {
     }
 
     fn assistant(&mut self, msg: &'a Message, id: String) {
-        let mut cursor = MessageCursor::new(id);
+        let mut cursor = match &msg.reasoning_source {
+            Some(source) => MessageCursor::stamped(id, &source.spec(), source.thinking.as_deref()),
+            None => MessageCursor::new(id),
+        };
         for block in &msg.content {
             match block {
                 MsgBlock::Text { text } => self.updates.push(cursor.text(text)),
@@ -933,9 +991,11 @@ mod tests {
     use std::sync::Arc;
 
     use caudra_agent::tools::{VIEW_IMAGE_TOOL_NAME, native};
-    use caudra_agent::types::{ShellOutput, TodoItem};
+    use caudra_agent::types::{ShellOutput, TodoItem, ToolAccounting};
     use caudra_config::FeatureFlags;
-    use caudra_providers::{ImageSource, expand_message_in};
+    use caudra_providers::{
+        HistoryItem, ImageSource, ReasoningSource, ReasoningTransport, expand_message_in,
+    };
     use caudra_storage::StateDir;
     use caudra_storage::usage_ledger::LedgerPurpose;
     use serde_json::json;
@@ -953,6 +1013,12 @@ mod tests {
     const SHELL_STDERR: &str = "warning: unused";
     const SHELL_EXIT: i32 = 101;
     const SHELL_MODEL_TEXT: &str = "compiled\n[shell status: exit code 101]";
+    const TOOL_SOURCE: &str = "native";
+    const RAN_MS: u64 = 42;
+    const REPLY_PROVIDER: &str = "anthropic";
+    const REPLY_MODEL: &str = "claude-test";
+    const REPLY_SPEC: &str = "anthropic/claude-test";
+    const REPLY_THINKING: &str = "high";
 
     #[test_case("1: mod render\n2: mod segment", "```\n1: mod render\n2: mod segment\n```" ; "plain_text_gets_default_fence")]
     #[test_case("has ```rust\ncode\n``` inside", "````\nhas ```rust\ncode\n``` inside\n````" ; "fence_longer_than_inner_backticks")]
@@ -1676,7 +1742,110 @@ mod tests {
         for update in &json {
             assert_eq!(update["status"], "failed");
             assert_eq!(update["content"][0]["content"]["text"], CANCELLED_TOOL_TEXT);
+            assert_eq!(
+                update["_meta"][META_NAMESPACE][OUTCOME],
+                ToolOutcome::Cancelled.storage_name()
+            );
         }
+    }
+
+    fn caudra_of(update: SessionUpdate) -> Value {
+        serde_json::to_value(update).unwrap()["_meta"][META_NAMESPACE].clone()
+    }
+
+    #[test_case(false, Some(ToolOutcome::Ok), Some(RAN_MS), None ; "a_call_that_ended_well_states_no_outcome")]
+    #[test_case(false, Some(ToolOutcome::Ok), Some(0), None ; "a_call_timed_at_nothing_still_states_its_duration")]
+    #[test_case(true, Some(ToolOutcome::Timeout), Some(RAN_MS), Some(ToolOutcome::Timeout) ; "a_timeout")]
+    #[test_case(true, Some(ToolOutcome::NotFound), Some(RAN_MS), Some(ToolOutcome::NotFound) ; "a_missing_target")]
+    #[test_case(true, Some(ToolOutcome::InvalidInput), Some(RAN_MS), Some(ToolOutcome::InvalidInput) ; "invalid_input")]
+    #[test_case(true, Some(ToolOutcome::Denied), Some(RAN_MS), Some(ToolOutcome::Denied) ; "a_denial")]
+    #[test_case(true, Some(ToolOutcome::Cancelled), Some(RAN_MS), Some(ToolOutcome::Cancelled) ; "a_cancellation")]
+    #[test_case(true, None, None, Some(ToolOutcome::Other) ; "a_failure_its_dispatch_never_accounted_for")]
+    #[test_case(false, None, None, None ; "a_receipt_its_dispatch_never_accounted_for")]
+    fn a_finished_call_states_how_it_ended_and_how_long_it_ran(
+        is_error: bool,
+        stated: Option<ToolOutcome>,
+        ran_ms: Option<u64>,
+        outcome: Option<ToolOutcome>,
+    ) {
+        let mut event = done_event(SHELL_TOOL, ToolOutput::Plain("".into()), is_error, None);
+        event.accounting = ToolAccounting {
+            duration_ms: ran_ms.unwrap_or_default(),
+            source: ran_ms.map(|_| Arc::from(TOOL_SOURCE)),
+            outcome: stated,
+            model_tokens: 0,
+        };
+
+        let caudra = caudra_of(tool_done(&event, Path::new(CWD), None));
+
+        assert_eq!(
+            caudra.get(OUTCOME).and_then(Value::as_str),
+            outcome.map(ToolOutcome::storage_name)
+        );
+        assert_eq!(caudra.get(META_DURATION_MS).and_then(Value::as_u64), ran_ms);
+    }
+
+    #[test_case(REPLY_SPEC, Some(REPLY_THINKING), json!({ MODEL: REPLY_SPEC, THINKING: REPLY_THINKING }) ; "its_model_and_level")]
+    #[test_case(REPLY_SPEC, None, json!({ MODEL: REPLY_SPEC, THINKING: null }) ; "a_model_that_does_not_reason")]
+    #[test_case("", None, Value::Null ; "nothing_of_a_model_it_does_not_know")]
+    fn only_the_first_chunk_of_a_message_says(model: &str, thinking: Option<&str>, stamp: Value) {
+        let mut cursor = MessageCursor::stamped(FIXTURE_MESSAGE_ID.into(), model, thinking);
+
+        let stamps = [cursor.thought("plan"), cursor.text("answer")].map(caudra_of);
+
+        assert_eq!(stamps, [stamp, Value::Null]);
+    }
+
+    /// The model and level a message's items are stored with come back on
+    /// its first chunk, and a message stored without them says neither.
+    #[test_case(Some(REPLY_THINKING) ; "a_level")]
+    #[test_case(None ; "no_level")]
+    fn a_replayed_message_names_the_model_it_was_stored_with(thinking: Option<&str>) {
+        let stamped = Message {
+            reasoning_source: Some(ReasoningSource {
+                provider: REPLY_PROVIDER.into(),
+                model: REPLY_MODEL.into(),
+                transport: ReasoningTransport::default(),
+                thinking: thinking.map(str::to_owned),
+            }),
+            ..assistant(vec![
+                MsgBlock::thinking("plan".into(), None),
+                MsgBlock::Text {
+                    text: "answer".into(),
+                },
+            ])
+        };
+        let unstamped = assistant(vec![MsgBlock::Text {
+            text: "again".into(),
+        }]);
+        let mut items = Vec::new();
+        for message in [
+            Message::user("hello".into()),
+            stamped,
+            Message::user("more".into()),
+            unstamped,
+        ] {
+            let parent = items.last().map(|item: &HistoryItem| item.id);
+            items.extend(expand_message_in(&message, parent, CaudraId::generate()));
+        }
+        let history = History::restored(items).unwrap();
+
+        let stamps: Vec<Value> = replay_history(
+            &ToolRegistry::default(),
+            &history,
+            Path::new(CWD),
+            None,
+            None,
+        )
+        .into_iter()
+        .map(|update| serde_json::to_value(update).unwrap()["_meta"].clone())
+        .collect();
+
+        let stamp = json!({ META_NAMESPACE: { MODEL: REPLY_SPEC, THINKING: thinking } });
+        assert_eq!(
+            stamps,
+            [Value::Null, stamp, Value::Null, Value::Null, Value::Null]
+        );
     }
 
     #[test_case(DoneReason::EndTurn, StopReason::EndTurn ; "end_turn")]

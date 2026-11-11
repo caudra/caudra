@@ -5,6 +5,13 @@
     "write": false,
     "row": true,
     "live": "markdown",
-    "label": "Memory"
+    "label": "Memory",
+    "family": "memory",
+    "verbs": {
+      "plain": "Memory",
+      "present": "Memory",
+      "past": "Memory"
+    },
+    "window": false
   }
 }

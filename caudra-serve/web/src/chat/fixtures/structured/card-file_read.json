@@ -5,6 +5,13 @@
     "write": false,
     "row": true,
     "live": "markdown",
-    "label": "Reading"
+    "label": "Reading",
+    "family": "file_read",
+    "verbs": {
+      "plain": "Read",
+      "present": "Reading",
+      "past": "Read"
+    },
+    "window": false
   }
 }

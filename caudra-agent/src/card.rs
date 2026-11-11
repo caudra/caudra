@@ -418,6 +418,14 @@ pub enum LiveBody {
     Markdown,
 }
 
+/// A tabled tool's verb in each form a card's header takes.
+#[derive(Debug, Serialize)]
+pub struct CardVerbs {
+    pub plain: &'static str,
+    pub present: &'static str,
+    pub past: &'static str,
+}
+
 #[derive(Debug, Serialize)]
 pub struct CardHints<'a> {
     pub collapsed: bool,
@@ -426,6 +434,21 @@ pub struct CardHints<'a> {
     pub row: bool,
     pub live: Option<LiveBody>,
     pub label: &'a str,
+    /// The compact-table row the tool answers to, `None` for a tool with no
+    /// row, such as one an MCP server brought.
+    pub family: Option<&'static str>,
+    pub verbs: Option<CardVerbs>,
+    /// Whether the body is drawn in a window that follows its tail.
+    pub window: bool,
+}
+
+/// What a card's header leads with: what the tool is writing while its
+/// arguments arrive, else its row's verb in `tense`, else its own name.
+pub fn label(tool: &str, tense: Tense, drafting: bool) -> &str {
+    drafting
+        .then(|| drafting_label(tool))
+        .flatten()
+        .unwrap_or_else(|| compact_tool(tool).map_or(tool, |entry| entry.label(tense)))
 }
 
 impl From<&UiConfig> for CardPolicy {
@@ -498,17 +521,21 @@ impl CardPolicy {
         } else {
             None
         };
-        let label = drafting
-            .then(|| drafting_label(tool))
-            .flatten()
-            .unwrap_or_else(|| compact_tool(tool).map_or(tool, |entry| entry.label(tense)));
+        let tabled = compact_row(tool);
         CardHints {
             collapsed: self.stays_collapsed(tool, effect),
             compact: self.compact,
             write: is_write(effect, tool),
             row: self.draws_as_row(tool, effect),
             live,
-            label,
+            label: label(tool, tense, drafting),
+            family: tabled.map(|(family, _)| family),
+            verbs: tabled.map(|(_, entry)| CardVerbs {
+                plain: entry.plain,
+                present: entry.present,
+                past: entry.past,
+            }),
+            window: self.scrolls(tool),
         }
     }
 
@@ -586,8 +613,10 @@ mod tests {
     use caudra_config::UiConfig;
     use test_case::test_case;
 
-    use super::{CardPolicy, Tense};
+    use super::{CardPolicy, Inflection, READ, RUN, Tense, WRITING_COMMAND};
     use crate::tools::ToolEffect;
+
+    const UNTABLED_TOOL: &str = "render_chart";
 
     #[test_case((); "html_render_rests_open")]
     fn renders_rest_open(_: ()) {
@@ -623,5 +652,45 @@ mod tests {
         assert_eq!(hints.collapsed, collapsed);
         assert_eq!(hints.row, collapsed);
         assert_eq!(hints.write, write);
+    }
+
+    #[test_case("file_read", Some("file_read"), Some(READ), false; "a_tabled_tool")]
+    #[test_case("shell", Some("shell"), Some(RUN), true; "a_tool_drawn_in_a_window")]
+    #[test_case("mcp__files__file_read", Some("file_read"), Some(READ), false; "a_qualified_name_answers_to_its_row")]
+    #[test_case(UNTABLED_TOOL, None, None, false; "a_tool_without_a_row")]
+    fn hints_name_the_row_a_tool_answers_to(
+        tool: &str,
+        family: Option<&str>,
+        verbs: Option<Inflection>,
+        window: bool,
+    ) {
+        let hints = CardPolicy::from(&UiConfig::default()).hints(
+            tool,
+            ToolEffect::Unknown,
+            tool,
+            Tense::Present,
+            false,
+        );
+        assert_eq!(hints.family, family);
+        assert_eq!(
+            hints
+                .verbs
+                .map(|verbs| (verbs.plain, verbs.present, verbs.past)),
+            verbs
+        );
+        assert_eq!(hints.window, window);
+    }
+
+    #[test_case("shell", Tense::Present, true, WRITING_COMMAND; "what_a_drafted_call_is_writing")]
+    #[test_case("file_read", Tense::Plain, true, READ.0; "the_plain_verb_of_a_tool_that_drafts_nothing")]
+    #[test_case("file_read", Tense::Past, false, READ.2; "the_form_its_tense_asks")]
+    #[test_case(UNTABLED_TOOL, Tense::Plain, true, UNTABLED_TOOL; "its_own_name_without_a_row")]
+    fn a_label_is_the_drafting_one_then_the_verb_then_the_name(
+        tool: &str,
+        tense: Tense,
+        drafting: bool,
+        expected: &str,
+    ) {
+        assert_eq!(super::label(tool, tense, drafting), expected);
     }
 }

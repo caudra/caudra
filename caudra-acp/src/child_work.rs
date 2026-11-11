@@ -450,8 +450,16 @@ impl ChildWork {
                 });
                 route.progress(ctx, info, child, now);
             }
-            AgentEvent::MessageStarted { id, .. } if standard => {
-                child.reply = Some(MessageCursor::new(id.to_string()));
+            AgentEvent::MessageStarted {
+                id,
+                model,
+                thinking,
+            } if standard => {
+                child.reply = Some(MessageCursor::stamped(
+                    id.to_string(),
+                    &model,
+                    thinking.as_deref(),
+                ));
             }
             AgentEvent::TextDelta { text } if standard => {
                 route.child_update(ctx, info, child.streamed().text(&text));

@@ -349,6 +349,9 @@ impl Queue {
     /// where even that takes more than its budget.
     pub(super) fn push(&self, shaped: &Shaped<'_>, flush: bool) -> Pushed {
         if self.load.structured.load(Ordering::Relaxed) {
+            if structured::plain_only(shaped.line) {
+                return Pushed::Queued;
+            }
             if let Some(line) = structured::media_projection(shaped.line) {
                 return self.push_shaped(&Shaped::live(&line, [self]), flush);
             }
@@ -441,6 +444,7 @@ impl Queue {
             let lines: Vec<_> = replay
                 .lines
                 .iter()
+                .filter(|line| !structured::plain_only(line))
                 .map(|line| structured::media_projection(line).unwrap_or_else(|| Arc::clone(line)))
                 .collect();
             return ShapedReplay::new(&lines, [self.max_line])

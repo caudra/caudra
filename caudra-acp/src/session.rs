@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -12,6 +12,7 @@ use agent_client_protocol_schema::v1::{
 };
 use caudra_agent::agent::task_runner::ModeResolver;
 use caudra_agent::background::BackgroundTasks;
+use caudra_agent::card::{self, Tense};
 use caudra_agent::code::render::RenderHost;
 use caudra_agent::headless::{InteractiveHandle, InteractiveRun, Live, billed_cost};
 use caudra_agent::mcp::McpHandle;
@@ -60,7 +61,7 @@ use url::Url;
 use crate::asks::{
     ClientUpdates, NATIVE_PERMISSION_RESOLVED, NATIVE_QUESTION_RESOLVED, PermissionAsker,
     present_native_question, present_permission_update, request_permission,
-    resolve_presented_permission, resolve_presented_question, withdraw_asks,
+    resolve_presented_permission, resolve_presented_question, shown_call, withdraw_asks,
 };
 use crate::btw::{self, Btw};
 use crate::child_work::{
@@ -79,6 +80,7 @@ use crate::owner::{Owner, SessionView};
 use crate::plan_drafts::PlanDrafts;
 use crate::prompt_queue::{announce_queue, queue_listing};
 use crate::server::Incoming;
+use crate::structured::Stage;
 use crate::translate::{META_NAMESPACE, MessageCursor, OpenCalls};
 use crate::turn::{DRAIN_TIMEOUT, PromptDirective, TurnEnd};
 use crate::{AcpRuntimeGuard, locked, methods, structured, translate};
@@ -839,9 +841,7 @@ impl EventPump {
         // The compaction the client was told is in progress, which the next
         // completion, end of run or error settles.
         let mut compaction: Option<CompactionId> = None;
-        // Tool calls whose `tool_call` creation has been sent. An id leaves the
-        // set when the call finishes, so this tracks only calls in flight.
-        let mut announced = OpenCalls::new();
+        let mut calls = Calls::default();
         // The plan a streaming `todo_write` is writing, and the last one stored.
         let mut plans = PlanDrafts::default();
         // The assistant message being streamed, which names its chunks until
@@ -966,7 +966,7 @@ impl EventPump {
                     turn_run = None;
                     answerless.clear();
                     drain_deadline = None;
-                    announced.clear();
+                    calls = Calls::default();
                     plans = PlanDrafts::default();
                     reply = None;
                     compaction = None;
@@ -992,7 +992,7 @@ impl EventPump {
                     );
                     let run = turn_run.take();
                     answerless.extend(run);
-                    turn.settle_open_calls(&mut announced, &mut plans, true, run);
+                    turn.settle_open_calls(&mut calls, &mut plans, true, run);
                     let spend = mem::take(&mut turn_spend);
                     turn.answer(TurnEnd::Stopped {
                         stop: StopReason::Cancelled,
@@ -1005,7 +1005,7 @@ impl EventPump {
                     if let Some(ends) = &ends {
                         ends.release_all(&outbound);
                     }
-                    turn.settle_open_calls(&mut announced, &mut plans, true, None);
+                    turn.settle_open_calls(&mut calls, &mut plans, true, None);
                     let mut owed = locked(&pending);
                     owed.agent_gone = true;
                     owed.turns.close(&outbound, &Err(session_ended()));
@@ -1090,6 +1090,9 @@ impl EventPump {
                     }
                     AgentEvent::PermissionRequestResolved { request_id, by, .. } => {
                         resolve_presented_permission(&outbound, &pending, request_id);
+                        if let Some(update) = calls.answered(request_id) {
+                            turn.update(update, !answerless.contains(&run_id), run);
+                        }
                         outbound.notify_ext(
                             NATIVE_PERMISSION_RESOLVED,
                             json!({"sessionId": sid, "requestId": request_id, "by": by}),
@@ -1107,7 +1110,7 @@ impl EventPump {
                     registry: &registry,
                     cwd: &cwd,
                     home: home.as_deref(),
-                    announced: &announced,
+                    announced: &calls.announced,
                 };
                 child.observe(&ctx, info, event, Instant::now());
                 continue;
@@ -1121,13 +1124,28 @@ impl EventPump {
             }
 
             let card_fields = cards.observe(&event, &registry, &outbound, &sid, run);
+            // A retried stream writes its calls again from the start, so the
+            // ones it was still writing never run.
+            if matches!(event, AgentEvent::StreamReset | AgentEvent::Retry { .. }) {
+                for update in translate::cancel_open_calls(&mut calls.drafts) {
+                    turn.update(unstaged(update), answers, run);
+                }
+            }
             let mut update = match event {
                 AgentEvent::UserExchangeAdmitted { group_id } => {
                     turn.admitted(group_id, run_id, &registry, &cwd, home.as_deref());
                     continue;
                 }
-                AgentEvent::MessageStarted { id, .. } => {
-                    reply = Some(MessageCursor::new(id.to_string()));
+                AgentEvent::MessageStarted {
+                    id,
+                    model,
+                    thinking,
+                } => {
+                    reply = Some(MessageCursor::stamped(
+                        id.to_string(),
+                        &model,
+                        thinking.as_deref(),
+                    ));
                     continue;
                 }
                 AgentEvent::QueueItemConsumed {
@@ -1190,7 +1208,13 @@ impl EventPump {
                 },
                 AgentEvent::TextDelta { text } => streamed(&mut reply).text(&text),
                 AgentEvent::ThinkingDelta { text } => streamed(&mut reply).thought(&text),
-                AgentEvent::ToolPending { .. } => continue,
+                AgentEvent::ToolPending { id, name } => {
+                    let title = card::label(&name, Tense::Plain, true).to_owned();
+                    calls.drafts.insert(id.clone(), Arc::from(name.as_str()));
+                    structured::only_structured(translate::tool_preview(
+                        &registry, &id, &name, title, true,
+                    ))
+                }
                 AgentEvent::ToolInputDelta {
                     id,
                     name,
@@ -1200,51 +1224,69 @@ impl EventPump {
                     ..
                 } => {
                     let plan = plans.advance(&id, todos, complete);
-                    if plan.is_none()
-                        && preview.is_none()
-                        && (!announced.contains_key(&id) || card_fields.get("preview").is_none())
+                    let previewed = card_fields.get("preview").is_some();
+                    let announced = calls.announced.contains_key(&id);
+                    let drafted = calls.drafts.contains_key(&id);
+                    if plan.is_none() && preview.is_none() && !(previewed && (announced || drafted))
                     {
                         continue;
                     }
-                    interrupt(&mut reply);
+                    // A draft no other client was told of leaves their thoughts
+                    // numbered as they were.
+                    if plan.is_some() || preview.is_some() || announced {
+                        interrupt(&mut reply);
+                    }
                     if let Some(plan) = plan {
                         turn.update(plan, answers, run);
                     }
                     let Some(preview) = preview else {
-                        if card_fields.get("preview").is_some() && announced.contains_key(&id) {
+                        if previewed && (announced || drafted) {
                             let mut update = translate::tool_delta(&id, &name);
                             structured::extend(&mut update, card_fields);
-                            structured::extend(
-                                &mut update,
-                                json!({ structured::STRUCTURED_ONLY: true }),
-                            );
-                            turn.update(update, answers, run);
+                            turn.update(structured::only_structured(update), answers, run);
                         }
                         continue;
                     };
-                    let first = announced
-                        .insert(id.clone(), Arc::from(name.as_str()))
-                        .is_none();
-                    translate::tool_preview(&registry, &id, &name, preview, first)
+                    calls.announced.insert(id.clone(), Arc::from(name.as_str()));
+                    if drafted && !announced {
+                        let creation =
+                            translate::tool_preview(&registry, &id, &name, preview.clone(), true);
+                        turn.update(structured::only_plain(creation), answers, run);
+                        structured::only_structured(translate::tool_preview(
+                            &registry, &id, &name, preview, false,
+                        ))
+                    } else {
+                        translate::tool_preview(&registry, &id, &name, preview, !announced)
+                    }
                 }
-                // A retried stream writes its calls again from the start.
                 AgentEvent::StreamReset => match plans.abandon() {
                     Some(plan) => plan,
                     None => continue,
                 },
                 AgentEvent::ToolStart(event) => {
                     interrupt(&mut reply);
-                    let first = announced
+                    let drafted = calls.drafts.remove(&event.id).is_some();
+                    let first = calls
+                        .announced
                         .insert(event.id.clone(), Arc::clone(&event.tool))
                         .is_none();
-                    translate::tool_start(&registry, &event, &cwd, home.as_deref(), first)
+                    let start = |first| {
+                        translate::tool_start(&registry, &event, &cwd, home.as_deref(), first)
+                    };
+                    if drafted && first {
+                        turn.update(structured::only_plain(start(true)), answers, run);
+                        structured::only_structured(start(false))
+                    } else {
+                        start(first)
+                    }
                 }
                 AgentEvent::ToolOutput { id, content } => {
-                    let name = announced.get(&id).map(|name| &**name);
+                    let name = calls.announced.get(&id).map(|name| &**name);
                     translate::tool_output(&id, name, &content)
                 }
                 AgentEvent::ToolDone(event) => {
-                    announced.remove(&event.id);
+                    calls.drafts.remove(&event.id);
+                    calls.announced.remove(&event.id);
                     // A finished todo_write is the agent's plan changing, which
                     // ACP reports separately from the call that caused it.
                     if let Some(plan) = plans.finished(&event.id, &event.output) {
@@ -1262,7 +1304,10 @@ impl EventPump {
                         pending: &pending,
                         permissions: &permissions,
                     };
-                    request_permission(&asker, &sid, &announced, *request);
+                    if let Some(update) = calls.asked(&request.id) {
+                        turn.update(update, answers, run);
+                    }
+                    request_permission(&asker, &sid, &calls.announced, *request);
                     continue;
                 }
                 AgentEvent::PermissionRequestUpdated(request) => {
@@ -1271,6 +1316,9 @@ impl EventPump {
                 }
                 AgentEvent::PermissionRequestResolved { request_id, by, .. } => {
                     resolve_presented_permission(&outbound, &pending, &request_id);
+                    if let Some(update) = calls.answered(&request_id) {
+                        turn.update(update, answers, run);
+                    }
                     // The client answered every other prompt itself.
                     if by == Some(Answerer::Autopilot) {
                         outbound.notify_ext(
@@ -1315,7 +1363,7 @@ impl EventPump {
                         );
                     }
                     let spend = mem::take(&mut turn_spend);
-                    turn.settle_open_calls(&mut announced, &mut plans, answers, run);
+                    turn.settle_open_calls(&mut calls, &mut plans, answers, run);
                     if answers {
                         drain_deadline = None;
                         turn_run = None;
@@ -1342,7 +1390,7 @@ impl EventPump {
                         );
                         turn.update(failed, answers, run);
                     }
-                    turn.settle_open_calls(&mut announced, &mut plans, answers, run);
+                    turn.settle_open_calls(&mut calls, &mut plans, answers, run);
                     if answers {
                         drain_deadline = None;
                         turn_run = None;
@@ -1361,7 +1409,7 @@ impl EventPump {
                 // answers nothing.
                 AgentEvent::AuthRequired { .. } => {
                     if turn.owed() {
-                        turn.settle_open_calls(&mut announced, &mut plans, true, run);
+                        turn.settle_open_calls(&mut calls, &mut plans, true, run);
                         drain_deadline = None;
                         answerless.extend(turn_run.take());
                         turn.answer(TurnEnd::Failed(auth_required(AUTH_REQUIRED_DETAILS)));
@@ -1384,6 +1432,57 @@ impl EventPump {
             turn.update(update, answers, run);
         }
     }
+}
+
+/// The calls of the turn in flight, as each kind of client was told of them.
+#[derive(Default)]
+struct Calls {
+    /// Calls whose `tool_call` creation every client was sent. An id leaves
+    /// when the call finishes.
+    announced: OpenCalls,
+    /// Calls a structured client was told are being written, which have not
+    /// started. One whose arguments revealed a title is announced as well.
+    drafts: OpenCalls,
+    /// The call each open permission request is shown on, by request id.
+    asking: HashMap<String, String>,
+}
+
+impl Calls {
+    fn tool(&self, id: &str) -> Option<&Arc<str>> {
+        self.announced.get(id).or_else(|| self.drafts.get(id))
+    }
+
+    /// Shows the call `request_id` asks under waiting for its approval.
+    fn asked(&mut self, request_id: &str) -> Option<SessionUpdate> {
+        let call = shown_call(&self.announced, request_id);
+        let update = staged(call, self.tool(call)?, Some(Stage::AwaitingApproval));
+        self.asking.insert(request_id.to_owned(), call.to_owned());
+        Some(update)
+    }
+
+    /// Shows the call `request_id` asked under waiting no longer, once no
+    /// other request is open on it.
+    fn answered(&mut self, request_id: &str) -> Option<SessionUpdate> {
+        let call = self.asking.remove(request_id)?;
+        if self.asking.values().any(|asking| *asking == call) {
+            return None;
+        }
+        Some(staged(&call, self.tool(&call)?, None))
+    }
+}
+
+/// A change of what the call `id` waits on, which only a structured client
+/// reads.
+fn staged(id: &str, tool: &str, stage: Option<Stage>) -> SessionUpdate {
+    let mut update = translate::tool_delta(id, tool);
+    structured::extend(&mut update, structured::stage(stage));
+    structured::only_structured(update)
+}
+
+/// The end of a call only a structured client was told of.
+fn unstaged(mut update: SessionUpdate) -> SessionUpdate {
+    structured::extend(&mut update, structured::stage(None));
+    structured::only_structured(update)
 }
 
 /// The text and images a run took of a queued prompt.
@@ -1430,13 +1529,24 @@ impl TurnOutput<'_> {
     /// was still writing is withdrawn with it.
     fn settle_open_calls(
         &self,
-        open: &mut OpenCalls,
+        calls: &mut Calls,
         plans: &mut PlanDrafts,
         owned: bool,
         run: Option<u64>,
     ) {
-        for update in translate::cancel_open_calls(open) {
+        let Calls {
+            announced,
+            drafts,
+            asking,
+        } = calls;
+        asking.clear();
+        drafts.retain(|id, _| !announced.contains_key(id));
+        for mut update in translate::cancel_open_calls(announced) {
+            structured::extend(&mut update, structured::stage(None));
             self.update(update, owned, run);
+        }
+        for update in translate::cancel_open_calls(drafts) {
+            self.update(unstaged(update), owned, run);
         }
         if let Some(plan) = plans.abandon() {
             self.update(plan, owned, run);
@@ -1704,7 +1814,7 @@ mod tests {
     };
     use caudra_agent::{
         DoneReason, EventSender, History, StoredSession, SubagentEnd, SubagentHistoryStore,
-        SubagentInfo,
+        SubagentInfo, ToolAccounting,
     };
     use caudra_automation::meta::TriggerKind;
     use caudra_automation::snapshot::{FiringStatus, FiringSummary};
@@ -1715,6 +1825,7 @@ mod tests {
     };
     use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::sessions::{PermissionMode, StoredMode};
+    use caudra_storage::tool_ledger::ToolOutcome;
     use caudra_storage::usage_ledger::LedgerPurpose;
     use caudra_storage::{StateDir, background::ShellJobMetadata};
     use caudra_terminal_host::status::PaneState;
@@ -1737,8 +1848,8 @@ mod tests {
     use crate::test_support::{
         ADVISORY_PROBABILITY, AgentQueue, CANCELLED, CAUDRA_REQUEST_ID, DELETE_CAUTION, FAST_SPEC,
         PDF_DATA, PDF_NAME, PDF_URI, PLAN_FILE, PROMPT_ID, TestServer, ZIP_MIME, blob_block,
-        caller, no_server, owe, owe_named, permission_manager, settled, state_dir,
-        stored_local_plan,
+        caller, no_server, owe, owe_named, permission_manager, permission_request, settled,
+        state_dir, stored_local_plan,
     };
     use crate::turn::{META_DURATION_MS, META_PROMPT_ID};
 
@@ -1797,6 +1908,17 @@ mod tests {
     const AUTOMATION: &str = "notifier";
     const FIRE_ID: &str = "fire-1";
     const GOAL_CONDITION: &str = "the tests pass";
+    const CALLS_SESSION: &str = "calls-session";
+    const ASK_IDS: [&str; 2] = ["/id", "/params/requestId"];
+    const DRAFT_TITLE: &str = "cargo test";
+    const DRAFT_SIZE: &str = "12+ lines";
+    const TOOL_SOURCE: &str = "native";
+    const RAN_MS: u64 = 42;
+    const REPLY_MODEL: &str = "anthropic/claude-test";
+    const REPLY_THINKING: &str = "high";
+    /// How [`stages`] spells a `stage` of `null`, and a field left unsaid.
+    const STAGE_OVER: &str = "over";
+    const UNSAID: &str = "-";
     const EACH_ONCE_IN_ORDER: &str =
         "every subscriber must get each state change and automation event once, in order";
 
@@ -2334,10 +2456,8 @@ mod tests {
             let actual: Vec<_> = frames
                 .try_iter()
                 .map(|frame| frame.message())
-                .map(|message| {
-                    assert_eq!(message["method"], structured::EVENT_METHOD);
-                    message["params"]["event"].clone()
-                })
+                .filter(|message| message["method"] == structured::EVENT_METHOD)
+                .map(|message| message["params"]["event"].clone())
                 .collect();
             assert_eq!(actual, expected);
         });
@@ -2726,6 +2846,295 @@ mod tests {
         );
         assert_eq!(answered["id"], PROMPT_ID);
         assert!(answered.get(answer).is_some(), "{answered}");
+    }
+
+    fn drafted() -> AgentEvent {
+        AgentEvent::ToolPending {
+            id: CAUDRA_REQUEST_ID.into(),
+            name: SHELL_TOOL.into(),
+        }
+    }
+
+    /// A fragment of the drafted call's arguments that revealed `preview`
+    /// and wrote `size` of its body, closing them if `complete`.
+    fn written(preview: Option<&str>, size: Option<&str>, complete: bool) -> AgentEvent {
+        AgentEvent::ToolInputDelta {
+            id: CAUDRA_REQUEST_ID.into(),
+            name: SHELL_TOOL.into(),
+            delta: String::new(),
+            preview: preview.map(str::to_owned),
+            size: size.map(str::to_owned),
+            body: None,
+            roster: None,
+            todos: None,
+            patch: None,
+            delegations: Vec::new(),
+            complete,
+        }
+    }
+
+    fn closed() -> AgentEvent {
+        written(None, None, true)
+    }
+
+    fn asked() -> AgentEvent {
+        AgentEvent::PermissionRequest(Box::new(permission_request()))
+    }
+
+    fn answered() -> AgentEvent {
+        AgentEvent::PermissionRequestResolved {
+            request_id: CAUDRA_REQUEST_ID.into(),
+            source_request_id: String::new(),
+            by: None,
+        }
+    }
+
+    fn started() -> AgentEvent {
+        shell_start(CAUDRA_REQUEST_ID)
+    }
+
+    /// The drafted call finished as `outcome` after `duration_ms`, as its
+    /// dispatch accounts for it.
+    fn finished(outcome: ToolOutcome, duration_ms: u64) -> AgentEvent {
+        let mut done = ToolDoneEvent::error(CAUDRA_REQUEST_ID.into(), String::new());
+        done.tool = Arc::from(SHELL_TOOL);
+        done.is_error = outcome.is_error();
+        done.accounting = ToolAccounting {
+            duration_ms,
+            source: Some(Arc::from(TOOL_SOURCE)),
+            outcome: Some(outcome),
+            model_tokens: 0,
+        };
+        AgentEvent::ToolDone(Box::new(done))
+    }
+
+    fn reply_started(id: CaudraId) -> AgentEvent {
+        AgentEvent::MessageStarted {
+            id,
+            model: REPLY_MODEL.into(),
+            thinking: Some(REPLY_THINKING.into()),
+        }
+    }
+
+    /// What `events` send a client that reads structured output, if
+    /// `structured`, or one that does not, in a session named alike each
+    /// time.
+    fn sent(structured: bool, events: Vec<AgentEvent>) -> Vec<Value> {
+        let configure = |pump: EventPump| {
+            pump.outbound.structured(structured);
+            EventPump {
+                session_id: SessionId::from(CALLS_SESSION),
+                ..pump
+            }
+        };
+        pump_frames(configure, events)
+    }
+
+    fn sent_updates(structured: bool, events: Vec<AgentEvent>) -> Vec<Value> {
+        sent(structured, events)
+            .iter()
+            .filter_map(|frame| frame.pointer("/params/update").cloned())
+            .collect()
+    }
+
+    /// Each update of a call as its kind, its status, and what it says the
+    /// call waits on: a stage, [`STAGE_OVER`], or [`UNSAID`] when it says
+    /// nothing.
+    fn stages(updates: &[Value]) -> Vec<String> {
+        updates
+            .iter()
+            .filter(|update| update["toolCallId"].is_string())
+            .map(|update| {
+                let stage = match update.pointer("/_meta/caudra/stage") {
+                    None => UNSAID,
+                    Some(stage) => stage.as_str().unwrap_or(STAGE_OVER),
+                };
+                format!(
+                    "{} {} {stage}",
+                    update["sessionUpdate"].as_str().unwrap(),
+                    update["status"].as_str().unwrap_or(UNSAID),
+                )
+            })
+            .collect()
+    }
+
+    #[test_case(
+        vec![drafted(), closed(), started()],
+        &["tool_call - drafting", "tool_call_update - over", "tool_call_update in_progress over"]
+        ; "drafted_then_closed_then_started"
+    )]
+    #[test_case(
+        vec![drafted(), written(None, Some(DRAFT_SIZE), false), written(Some(DRAFT_TITLE), None, false), started()],
+        &["tool_call - drafting", "tool_call_update - drafting", "tool_call_update - drafting", "tool_call_update in_progress over"]
+        ; "arguments_that_never_close_stay_drafting_until_the_start"
+    )]
+    #[test_case(
+        vec![drafted(), closed(), asked(), answered(), started()],
+        &["tool_call - drafting", "tool_call_update - over", "tool_call_update - awaitingApproval", "tool_call_update - over", "tool_call_update in_progress over"]
+        ; "approval_asked_before_the_start"
+    )]
+    #[test_case(
+        vec![drafted(), closed(), started(), asked(), answered()],
+        &["tool_call - drafting", "tool_call_update - over", "tool_call_update in_progress over", "tool_call_update - awaitingApproval", "tool_call_update - over"]
+        ; "approval_asked_by_a_call_that_started"
+    )]
+    #[test_case(
+        vec![drafted(), closed(), asked(), answered(), finished(ToolOutcome::Denied, RAN_MS)],
+        &["tool_call - drafting", "tool_call_update - over", "tool_call_update - awaitingApproval", "tool_call_update - over", "tool_call_update failed over"]
+        ; "approval_denied"
+    )]
+    #[test_case(
+        vec![drafted(), done(DoneReason::Cancelled)],
+        &["tool_call - drafting", "tool_call_update failed over"]
+        ; "the_turn_ended_under_a_draft"
+    )]
+    #[test_case(
+        vec![drafted(), written(Some(DRAFT_TITLE), None, false), done(DoneReason::Cancelled)],
+        &["tool_call - drafting", "tool_call_update - drafting", "tool_call_update failed over"]
+        ; "the_turn_ended_under_a_titled_draft"
+    )]
+    #[test_case(
+        vec![drafted(), AgentEvent::StreamReset],
+        &["tool_call - drafting", "tool_call_update failed over"]
+        ; "the_stream_reset_under_a_draft"
+    )]
+    #[test_case(
+        vec![drafted(), retry()],
+        &["tool_call - drafting", "tool_call_update failed over"]
+        ; "the_stream_retried_under_a_draft"
+    )]
+    #[test_case(
+        vec![drafted(), AgentEvent::StreamReset, drafted(), closed(), started()],
+        &["tool_call - drafting", "tool_call_update failed over", "tool_call - drafting", "tool_call_update - over", "tool_call_update in_progress over"]
+        ; "a_reset_draft_written_again_is_announced_again"
+    )]
+    fn a_structured_client_follows_what_a_call_waits_on(
+        events: Vec<AgentEvent>,
+        expected: &[&str],
+    ) {
+        assert_eq!(stages(&sent_updates(true, events)), expected);
+    }
+
+    #[test_case(vec![drafted(), closed(), started()], &["tool_call in_progress -"] ; "a_draft_is_announced_as_it_starts")]
+    #[test_case(
+        vec![drafted(), written(Some(DRAFT_TITLE), None, false), started()],
+        &["tool_call - -", "tool_call_update in_progress -"]
+        ; "a_draft_is_announced_once_it_has_a_title"
+    )]
+    #[test_case(vec![drafted(), AgentEvent::StreamReset], &[] ; "a_reset_draft_is_never_announced")]
+    #[test_case(vec![drafted(), closed(), asked(), answered()], &[] ; "an_approval_changes_no_card")]
+    fn a_plain_client_is_announced_a_call_as_before(events: Vec<AgentEvent>, expected: &[&str]) {
+        assert_eq!(stages(&sent_updates(false, events)), expected);
+    }
+
+    /// Every line a plain client is sent, compared as text, so a field left
+    /// behind or a key out of place fails. Only the id of a request it is
+    /// asked differs, which every ask in the process counts up.
+    #[test_case(vec![drafted(), closed(), started(), finished(ToolOutcome::Ok, RAN_MS)] ; "a_call_that_ran")]
+    #[test_case(vec![drafted(), written(Some(DRAFT_TITLE), None, false), closed(), started(), finished(ToolOutcome::Timeout, RAN_MS)] ; "a_titled_call_that_timed_out")]
+    #[test_case(vec![drafted(), closed(), asked(), answered(), finished(ToolOutcome::Denied, RAN_MS)] ; "a_call_denied")]
+    #[test_case(vec![drafted(), written(Some(DRAFT_TITLE), None, false), retry(), drafted(), started(), done(DoneReason::EndTurn)] ; "a_retried_stream")]
+    #[test_case(vec![started(), done(DoneReason::Cancelled)] ; "a_call_the_turn_ended_under")]
+    #[test_case(vec![reply_started(CaudraId::generate()), AgentEvent::ThinkingDelta { text: REPLY_TEXT.into() }, AgentEvent::TextDelta { text: REPLY_TEXT.into() }] ; "a_reply")]
+    fn a_plain_client_is_sent_the_lines_it_was_before(events: Vec<AgentEvent>) {
+        let before = events
+            .iter()
+            .filter(|event| !matches!(event, AgentEvent::ToolPending { .. }))
+            .map(|event| match event {
+                AgentEvent::MessageStarted { id, .. } => AgentEvent::MessageStarted {
+                    id: *id,
+                    model: String::new(),
+                    thinking: None,
+                },
+                AgentEvent::ToolDone(done) => {
+                    let mut done = done.clone();
+                    done.accounting = ToolAccounting::default();
+                    AgentEvent::ToolDone(done)
+                }
+                event => event.clone(),
+            })
+            .collect();
+        let lines = |events: Vec<AgentEvent>| -> Vec<String> {
+            sent(false, events)
+                .into_iter()
+                .map(|mut frame| {
+                    for id in ASK_IDS {
+                        if let Some(id) = frame.pointer_mut(id) {
+                            *id = Value::Null;
+                        }
+                    }
+                    frame.to_string()
+                })
+                .collect()
+        };
+
+        let now = lines(events);
+
+        assert!(!now.is_empty());
+        for marker in [
+            structured::STAGE,
+            structured::STRUCTURED_ONLY,
+            structured::PLAIN_ONLY,
+        ] {
+            assert!(now.iter().all(|line| !line.contains(marker)), "{marker}");
+        }
+        assert_eq!(now, lines(before));
+    }
+
+    #[test_case(vec![drafted(), AgentEvent::StreamReset] ; "a_reset_stream")]
+    #[test_case(vec![drafted(), done(DoneReason::EndTurn)] ; "an_ended_turn")]
+    #[test_case(vec![started(), done(DoneReason::EndTurn)] ; "an_ended_turn_under_a_running_call")]
+    fn a_call_that_never_finished_is_settled_as_cancelled(events: Vec<AgentEvent>) {
+        let updates = sent_updates(true, events);
+
+        let settled = updates.last().unwrap();
+        assert_eq!(settled["status"], FAILED);
+        assert_eq!(
+            settled["_meta"][META_NAMESPACE][structured::OUTCOME],
+            ToolOutcome::Cancelled.storage_name()
+        );
+    }
+
+    #[test_case(true ; "structured_client")]
+    #[test_case(false ; "plain_client")]
+    fn a_finished_call_says_how_it_ended_to_structured_clients_only(structured: bool) {
+        let updates = sent_updates(
+            structured,
+            vec![started(), finished(ToolOutcome::Timeout, RAN_MS)],
+        );
+
+        let caudra = &updates.last().unwrap()["_meta"][META_NAMESPACE];
+        let said = |value: Value| if structured { value } else { Value::Null };
+        assert_eq!(
+            caudra[structured::OUTCOME],
+            said(json!(ToolOutcome::Timeout.storage_name()))
+        );
+        assert_eq!(caudra[META_DURATION_MS], said(json!(RAN_MS)));
+    }
+
+    #[test_case(true ; "structured_client")]
+    #[test_case(false ; "plain_client")]
+    fn the_first_chunk_of_a_reply_names_its_model_to_structured_clients_only(structured: bool) {
+        let events = vec![
+            reply_started(CaudraId::generate()),
+            AgentEvent::ThinkingDelta {
+                text: REPLY_TEXT.into(),
+            },
+            AgentEvent::TextDelta {
+                text: REPLY_TEXT.into(),
+            },
+        ];
+
+        let stamps: Vec<Value> = sent_updates(structured, events)
+            .iter()
+            .map(|update| update["_meta"].clone())
+            .collect();
+
+        let stamp = json!({
+            META_NAMESPACE: { structured::MODEL: REPLY_MODEL, structured::THINKING: REPLY_THINKING }
+        });
+        let first = if structured { stamp } else { Value::Null };
+        assert_eq!(stamps, [first, Value::Null]);
     }
 
     #[test]
