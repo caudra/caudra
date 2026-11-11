@@ -1,0 +1,427 @@
+//! The connections the server holds: made by probing a credential, kept in the
+//! state directory, and resolved by exact host for each call.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use caudra_storage::integrations::{
+    ConnectionRecord, StoredAccount, StoredCredential, StoredSource, delete_credential,
+    load_connections, load_credential, new_connection_id, save_connections, save_credential,
+};
+use caudra_storage::{StateDir, StorageError};
+use serde::{Deserialize, Serialize};
+
+use crate::change_requests::ChangeRequests;
+use crate::connection::{Connection, Credential, CredentialSource, Host, Http, Secret};
+use crate::integration::{Descriptor, Integration};
+use crate::model::Account;
+use crate::{IntegrationError, registry};
+
+const UNKNOWN_INTEGRATION: &str = "there is no integration";
+const UNKNOWN_CONNECTION: &str = "there is no connection";
+const NOT_CONNECTED: &str = "no account is connected for";
+const UNKNOWN_FIELD: &str = "this service asks for no field";
+const MISSING_FIELD: &str = "is required";
+const MISSING_SECRET: &str = "the saved credential is missing, so connect again";
+const UNSAVED: &str = "the connection could not be saved";
+const UNREADABLE: &str = "the saved connection could not be read";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionStatus {
+    Connected,
+    Unauthorized,
+    Unreachable,
+    /// Not probed since the server started.
+    Unchecked,
+}
+
+/// A connection as the web UI sees it. It never holds the credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConnectionView {
+    pub id: String,
+    pub integration: String,
+    pub host: String,
+    pub source: CredentialSource,
+    pub account: Option<Account>,
+    pub status: ConnectionStatus,
+    /// Why, when the status is not `connected`.
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Overview {
+    pub integrations: Vec<&'static Descriptor>,
+    pub connections: Vec<ConnectionView>,
+}
+
+/// What the settings form sends: the credential once, never shown again.
+#[derive(Debug, Deserialize)]
+pub struct NewConnection {
+    pub integration: String,
+    pub host: String,
+    pub source: CredentialSource,
+    #[serde(default)]
+    pub fields: BTreeMap<String, Secret>,
+}
+
+struct Saved {
+    record: ConnectionRecord,
+    status: ConnectionStatus,
+    detail: Option<String>,
+}
+
+impl Saved {
+    fn view(&self) -> ConnectionView {
+        ConnectionView {
+            id: self.record.id.clone(),
+            integration: self.record.integration.clone(),
+            host: self.record.host.clone(),
+            source: match self.record.source {
+                StoredSource::Token => CredentialSource::Token,
+                StoredSource::Cli => CredentialSource::Cli,
+            },
+            account: self.record.account.clone().map(|account| Account {
+                login: account.login,
+                name: account.name,
+                url: account.url,
+            }),
+            status: self.status,
+            detail: self.detail.clone(),
+        }
+    }
+}
+
+pub struct Hub {
+    state_dir: StateDir,
+    http: Http,
+    saved: Mutex<Vec<Saved>>,
+    /// Command-line logins read since the last probe, in memory only.
+    cli_credentials: Mutex<HashMap<String, Credential>>,
+}
+
+impl Hub {
+    /// Starts with no connection when the saved list cannot be read, and says
+    /// why in the log.
+    pub fn open(state_dir: StateDir, http: Http) -> Self {
+        let records = load_connections(&state_dir).unwrap_or_else(|error| {
+            tracing::warn!(%error, "the saved integrations could not be read");
+            Vec::new()
+        });
+        Self {
+            state_dir,
+            http,
+            saved: Mutex::new(
+                records
+                    .into_iter()
+                    .map(|record| Saved {
+                        record,
+                        status: ConnectionStatus::Unchecked,
+                        detail: None,
+                    })
+                    .collect(),
+            ),
+            cli_credentials: Mutex::default(),
+        }
+    }
+
+    pub fn overview(&self) -> Overview {
+        Overview {
+            integrations: registry::integrations()
+                .iter()
+                .map(|integration| integration.descriptor())
+                .collect(),
+            connections: self.saved().iter().map(Saved::view).collect(),
+        }
+    }
+
+    /// Probes the credential and saves the connection only if it works. A
+    /// connection to the same service and host takes the old one's place.
+    pub fn connect(&self, new: NewConnection) -> Result<ConnectionView, IntegrationError> {
+        let integration = registry::integration(&new.integration).ok_or_else(|| {
+            IntegrationError::Invalid(format!("{UNKNOWN_INTEGRATION} {}", new.integration))
+        })?;
+        let descriptor = integration.descriptor();
+        let host = Host::parse(&new.host)?;
+        if !descriptor.sources.contains(&new.source) {
+            return Err(IntegrationError::Unsupported(format!(
+                "{} cannot connect with {:?}",
+                descriptor.name, new.source
+            )));
+        }
+        let credential = match new.source {
+            CredentialSource::Token => token_credential(descriptor, new.fields)?,
+            CredentialSource::Cli => integration.cli_credential(&host)?,
+        };
+        let id = self
+            .saved()
+            .iter()
+            .find(|saved| {
+                saved.record.integration == descriptor.id && saved.record.host == host.as_str()
+            })
+            .map_or_else(new_connection_id, |saved| saved.record.id.clone());
+        self.http.forget(&id);
+        let connection = Connection::new(id.clone(), host.clone(), credential, self.http.clone());
+        let account = integration.probe(&connection)?;
+        let record = ConnectionRecord {
+            id: id.clone(),
+            integration: descriptor.id.to_owned(),
+            host: host.to_string(),
+            source: match new.source {
+                CredentialSource::Token => StoredSource::Token,
+                CredentialSource::Cli => StoredSource::Cli,
+            },
+            account: Some(StoredAccount {
+                login: account.login,
+                name: account.name,
+                url: account.url,
+            }),
+        };
+        let mut saved = self.saved();
+        let credential = connection.credential();
+        match new.source {
+            CredentialSource::Token => save_credential(
+                &self.state_dir,
+                &id,
+                &StoredCredential(
+                    credential
+                        .fields()
+                        .map(|(field, value)| (field.to_owned(), value.expose().to_owned()))
+                        .collect(),
+                ),
+            )
+            .map_err(unsaved)?,
+            CredentialSource::Cli => {
+                delete_credential(&self.state_dir, &id).map_err(unsaved)?;
+            }
+        }
+        let entry = Saved {
+            record,
+            status: ConnectionStatus::Connected,
+            detail: None,
+        };
+        let view = entry.view();
+        match saved.iter_mut().find(|saved| saved.record.id == id) {
+            Some(existing) => *existing = entry,
+            None => saved.push(entry),
+        }
+        self.persist(&saved)?;
+        let mut cli_credentials = self.cli_credentials();
+        match new.source {
+            CredentialSource::Cli => cli_credentials.insert(id, credential.clone()),
+            CredentialSource::Token => cli_credentials.remove(&id),
+        };
+        Ok(view)
+    }
+
+    pub fn disconnect(&self, id: &str) -> Result<(), IntegrationError> {
+        let mut saved = self.saved();
+        let position = saved
+            .iter()
+            .position(|saved| saved.record.id == id)
+            .ok_or_else(|| unknown_connection(id))?;
+        saved.remove(position);
+        self.persist(&saved)?;
+        delete_credential(&self.state_dir, id).map_err(unsaved)?;
+        self.cli_credentials().remove(id);
+        self.http.forget(id);
+        Ok(())
+    }
+
+    /// Checks the connection's credential again. A refusal comes back as the
+    /// connection's status, not as an error.
+    pub fn probe(&self, id: &str) -> Result<ConnectionView, IntegrationError> {
+        let record = self
+            .saved()
+            .iter()
+            .find(|saved| saved.record.id == id)
+            .map(|saved| saved.record.clone())
+            .ok_or_else(|| unknown_connection(id))?;
+        let integration = known(&record)?;
+        self.cli_credentials().remove(id);
+        self.http.forget(id);
+        let probed = self
+            .connection(integration, &record)
+            .and_then(|connection| integration.probe(&connection));
+        let mut saved = self.saved();
+        let entry = saved
+            .iter_mut()
+            .find(|saved| saved.record.id == id)
+            .ok_or_else(|| unknown_connection(id))?;
+        match probed {
+            Ok(account) => {
+                entry.status = ConnectionStatus::Connected;
+                entry.detail = None;
+                let account = Some(StoredAccount {
+                    login: account.login,
+                    name: account.name,
+                    url: account.url,
+                });
+                if entry.record.account != account {
+                    entry.record.account = account;
+                    let view = entry.view();
+                    self.persist(&saved)?;
+                    return Ok(view);
+                }
+            }
+            Err(error) => {
+                entry.status = status_of(&error);
+                entry.detail = Some(error.to_string());
+            }
+        }
+        Ok(entry.view())
+    }
+
+    /// Runs `call` against the change requests of the connection for exactly
+    /// `host`. Nothing is sent anywhere when there is none.
+    pub fn with_change_requests<T>(
+        &self,
+        host: &str,
+        call: impl FnOnce(&dyn ChangeRequests, &Connection) -> Result<T, IntegrationError>,
+    ) -> Result<T, IntegrationError> {
+        let host = Host::parse(host)?;
+        let (service, record) = self
+            .saved()
+            .iter()
+            .filter(|saved| saved.record.host == host.as_str())
+            .find_map(|saved| {
+                let service = registry::integration(&saved.record.integration)?;
+                service.change_requests()?;
+                Some((service, saved.record.clone()))
+            })
+            .ok_or_else(|| IntegrationError::NotConnected(format!("{NOT_CONNECTED} {host}")))?;
+        let connection = self.connection(service, &record)?;
+        let change_requests = service
+            .change_requests()
+            .ok_or_else(|| IntegrationError::NotConnected(format!("{NOT_CONNECTED} {host}")))?;
+        let answer = call(change_requests, &connection);
+        if let Err(error @ IntegrationError::Unauthorized(_)) = &answer {
+            self.cli_credentials().remove(&record.id);
+            if let Some(entry) = self
+                .saved()
+                .iter_mut()
+                .find(|saved| saved.record.id == record.id)
+            {
+                entry.status = ConnectionStatus::Unauthorized;
+                entry.detail = Some(error.to_string());
+            }
+        }
+        answer
+    }
+
+    fn connection(
+        &self,
+        integration: &dyn Integration,
+        record: &ConnectionRecord,
+    ) -> Result<Connection, IntegrationError> {
+        let host = Host::parse(&record.host)?;
+        let credential = match record.source {
+            StoredSource::Token => load_credential(&self.state_dir, &record.id)
+                .map_err(|error| {
+                    tracing::warn!(%error, connection = %record.id, "{UNREADABLE}");
+                    IntegrationError::Failed(UNREADABLE.to_owned())
+                })?
+                .map(|stored| {
+                    Credential::new(
+                        stored
+                            .0
+                            .into_iter()
+                            .map(|(field, value)| (field, Secret::new(value)))
+                            .collect(),
+                    )
+                })
+                .ok_or_else(|| IntegrationError::Unauthorized(MISSING_SECRET.to_owned()))?,
+            StoredSource::Cli => {
+                let known = self.cli_credentials().get(&record.id).cloned();
+                match known {
+                    Some(credential) => credential,
+                    None => {
+                        let credential = integration.cli_credential(&host)?;
+                        self.cli_credentials()
+                            .insert(record.id.clone(), credential.clone());
+                        credential
+                    }
+                }
+            }
+        };
+        Ok(Connection::new(
+            record.id.clone(),
+            host,
+            credential,
+            self.http.clone(),
+        ))
+    }
+
+    fn persist(&self, saved: &[Saved]) -> Result<(), IntegrationError> {
+        let records: Vec<ConnectionRecord> =
+            saved.iter().map(|saved| saved.record.clone()).collect();
+        save_connections(&self.state_dir, &records).map_err(unsaved)
+    }
+
+    fn saved(&self) -> MutexGuard<'_, Vec<Saved>> {
+        self.saved.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn cli_credentials(&self) -> MutexGuard<'_, HashMap<String, Credential>> {
+        self.cli_credentials
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn known(record: &ConnectionRecord) -> Result<&'static dyn Integration, IntegrationError> {
+    registry::integration(&record.integration).ok_or_else(|| {
+        IntegrationError::Unsupported(format!("{UNKNOWN_INTEGRATION} {}", record.integration))
+    })
+}
+
+/// Every field the descriptor asks for, and no other.
+fn token_credential(
+    descriptor: &Descriptor,
+    fields: BTreeMap<String, Secret>,
+) -> Result<Credential, IntegrationError> {
+    if let Some(unknown) = fields.keys().find(|id| {
+        !descriptor
+            .fields
+            .iter()
+            .any(|field| field.id == id.as_str())
+    }) {
+        return Err(IntegrationError::Invalid(format!(
+            "{UNKNOWN_FIELD} {unknown}"
+        )));
+    }
+    if let Some(missing) = descriptor.fields.iter().find(|field| {
+        fields
+            .get(field.id)
+            .is_none_or(|value| value.expose().trim().is_empty())
+    }) {
+        return Err(IntegrationError::Invalid(format!(
+            "{} {MISSING_FIELD}",
+            missing.label
+        )));
+    }
+    Ok(Credential::new(
+        fields
+            .into_iter()
+            .map(|(id, value)| (id, Secret::new(value.expose().trim().to_owned())))
+            .collect(),
+    ))
+}
+
+fn status_of(error: &IntegrationError) -> ConnectionStatus {
+    match error {
+        IntegrationError::Unauthorized(_) | IntegrationError::Forbidden(_) => {
+            ConnectionStatus::Unauthorized
+        }
+        _ => ConnectionStatus::Unreachable,
+    }
+}
+
+fn unknown_connection(id: &str) -> IntegrationError {
+    IntegrationError::NotConnected(format!("{UNKNOWN_CONNECTION} {id}"))
+}
+
+fn unsaved(error: StorageError) -> IntegrationError {
+    tracing::warn!(%error, "{UNSAVED}");
+    IntegrationError::Failed(UNSAVED.to_owned())
+}

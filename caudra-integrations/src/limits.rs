@@ -1,0 +1,259 @@
+//! Each connection's request budget: a cap on requests in flight at once, and
+//! a pause, once the service says its rate limit is spent, until the moment it
+//! named. A paused connection refuses without asking the service.
+
+use std::collections::HashMap;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use jiff::fmt::rfc2822;
+use jiff::{SignedDuration, Timestamp};
+
+use crate::IntegrationError;
+use crate::transport::Response;
+
+pub const MAX_IN_FLIGHT: usize = 8;
+pub const SLOT_WAIT: Duration = Duration::from_secs(30);
+/// How long to pause when the service refuses for its rate limit without
+/// saying until when.
+const DEFAULT_PAUSE: SignedDuration = SignedDuration::from_secs(60);
+const TOO_MANY_REQUESTS: u16 = 429;
+const FORBIDDEN: u16 = 403;
+const RETRY_AFTER: &str = "retry-after";
+const RATE_LIMIT_REMAINING: &str = "x-ratelimit-remaining";
+const RATE_LIMIT_RESET: &str = "x-ratelimit-reset";
+const NONE_REMAINING: &str = "0";
+const BUSY: &str = "too many requests to this service are already running; try again shortly";
+
+#[derive(Default)]
+struct Gate {
+    in_flight: usize,
+    paused_until: Option<Timestamp>,
+}
+
+pub struct Limits {
+    max_in_flight: usize,
+    slot_wait: Duration,
+    gates: Mutex<HashMap<String, Gate>>,
+    freed: Condvar,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self::new(MAX_IN_FLIGHT, SLOT_WAIT)
+    }
+}
+
+/// A request in flight, until dropped.
+pub struct Permit<'a> {
+    limits: &'a Limits,
+    connection: String,
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        if let Some(gate) = self.limits.gates().get_mut(&self.connection) {
+            gate.in_flight = gate.in_flight.saturating_sub(1);
+        }
+        self.limits.freed.notify_all();
+    }
+}
+
+impl Limits {
+    pub fn new(max_in_flight: usize, slot_wait: Duration) -> Self {
+        Self {
+            max_in_flight,
+            slot_wait,
+            gates: Mutex::default(),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// Waits up to the slot wait for a free slot.
+    pub fn admit(&self, connection: &str) -> Result<Permit<'_>, IntegrationError> {
+        let deadline = Instant::now() + self.slot_wait;
+        let mut gates = self.gates();
+        loop {
+            let gate = gates.entry(connection.to_owned()).or_default();
+            if let Some(until) = gate.paused_until {
+                if until > Timestamp::now() {
+                    return Err(IntegrationError::RateLimited { retry_at: until });
+                }
+                gate.paused_until = None;
+            }
+            if gate.in_flight < self.max_in_flight {
+                gate.in_flight += 1;
+                return Ok(Permit {
+                    limits: self,
+                    connection: connection.to_owned(),
+                });
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(IntegrationError::Unreachable(BUSY.to_owned()));
+            }
+            gates = self
+                .freed
+                .wait_timeout(gates, remaining)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// Reads the service's rate-limit headers off `response`. A refusal pauses
+    /// the connection and comes back as [`IntegrationError::RateLimited`]; an
+    /// answer that spent the last request pauses it until the reset.
+    pub fn observe(&self, connection: &str, response: &Response) -> Result<(), IntegrationError> {
+        let now = Timestamp::now();
+        let exhausted = response.header(RATE_LIMIT_REMAINING) == Some(NONE_REMAINING);
+        let retry_after = response
+            .header(RETRY_AFTER)
+            .and_then(|value| retry_after(value, now));
+        let refused = response.status == TOO_MANY_REQUESTS
+            || (response.status == FORBIDDEN && (exhausted || retry_after.is_some()));
+        let reset = response
+            .header(RATE_LIMIT_RESET)
+            .and_then(|value| value.parse::<i64>().ok())
+            .and_then(|seconds| Timestamp::from_second(seconds).ok());
+        let pause = match (refused, exhausted) {
+            (true, _) => Some(retry_after.or(reset).unwrap_or(now + DEFAULT_PAUSE)),
+            (false, true) => reset,
+            (false, false) => None,
+        };
+        let Some(until) = pause.filter(|until| *until > now) else {
+            return refusal(refused, now);
+        };
+        let mut gates = self.gates();
+        let gate = gates.entry(connection.to_owned()).or_default();
+        gate.paused_until = gate.paused_until.max(Some(until));
+        refusal(refused, until)
+    }
+
+    pub fn forget(&self, connection: &str) {
+        self.gates()
+            .retain(|known, gate| known != connection || gate.in_flight > 0);
+    }
+
+    fn gates(&self) -> MutexGuard<'_, HashMap<String, Gate>> {
+        self.gates.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn refusal(refused: bool, retry_at: Timestamp) -> Result<(), IntegrationError> {
+    if refused {
+        Err(IntegrationError::RateLimited { retry_at })
+    } else {
+        Ok(())
+    }
+}
+
+/// Either a number of seconds or an HTTP date.
+fn retry_after(value: &str, now: Timestamp) -> Option<Timestamp> {
+    match value.trim().parse::<i64>() {
+        Ok(seconds) => now.checked_add(SignedDuration::from_secs(seconds)).ok(),
+        Err(_) => rfc2822::parse(value.trim())
+            .ok()
+            .map(|zoned| zoned.timestamp()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    const CONNECTION: &str = "one";
+    const OTHER_CONNECTION: &str = "two";
+    const RETRY_SECONDS: &str = "60";
+    const PAST_DATE: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
+    const FAR_RESET: &str = "4102444800";
+    const OK: u16 = 200;
+
+    fn response(status: u16, headers: &[(&str, &str)]) -> Response {
+        Response {
+            status,
+            headers: headers
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+            body: Vec::new(),
+        }
+    }
+
+    #[test_case(TOO_MANY_REQUESTS, &[(RETRY_AFTER, RETRY_SECONDS)]; "too_many_with_retry_after")]
+    #[test_case(TOO_MANY_REQUESTS, &[]; "too_many_without_a_time")]
+    #[test_case(FORBIDDEN, &[(RATE_LIMIT_REMAINING, NONE_REMAINING), (RATE_LIMIT_RESET, FAR_RESET)]; "forbidden_with_none_remaining")]
+    #[test_case(FORBIDDEN, &[(RETRY_AFTER, RETRY_SECONDS)]; "forbidden_with_retry_after")]
+    fn a_refusal_pauses_the_connection(status: u16, headers: &[(&str, &str)]) {
+        let limits = Limits::default();
+
+        let refused = limits.observe(CONNECTION, &response(status, headers));
+
+        let Err(IntegrationError::RateLimited { retry_at }) = refused else {
+            panic!("{refused:?}");
+        };
+        assert!(retry_at > Timestamp::now());
+        assert_eq!(
+            limits.admit(CONNECTION).err(),
+            Some(IntegrationError::RateLimited { retry_at })
+        );
+        assert!(limits.admit(OTHER_CONNECTION).is_ok());
+    }
+
+    #[test]
+    fn a_plain_forbidden_is_no_rate_limit() {
+        let limits = Limits::default();
+
+        assert!(
+            limits
+                .observe(CONNECTION, &response(FORBIDDEN, &[]))
+                .is_ok()
+        );
+        assert!(limits.admit(CONNECTION).is_ok());
+    }
+
+    #[test]
+    fn a_retry_date_in_the_past_does_not_pause() {
+        let limits = Limits::default();
+
+        let refused = limits.observe(
+            CONNECTION,
+            &response(TOO_MANY_REQUESTS, &[(RETRY_AFTER, PAST_DATE)]),
+        );
+
+        assert!(matches!(refused, Err(IntegrationError::RateLimited { .. })));
+        assert!(limits.admit(CONNECTION).is_ok());
+    }
+
+    #[test]
+    fn spending_the_last_request_pauses_until_the_reset() {
+        let limits = Limits::default();
+        let spent = response(
+            OK,
+            &[
+                (RATE_LIMIT_REMAINING, NONE_REMAINING),
+                (RATE_LIMIT_RESET, FAR_RESET),
+            ],
+        );
+
+        assert!(limits.observe(CONNECTION, &spent).is_ok());
+        assert!(matches!(
+            limits.admit(CONNECTION),
+            Err(IntegrationError::RateLimited { .. })
+        ));
+    }
+
+    #[test]
+    fn requests_past_the_cap_are_refused_once_the_wait_is_over() {
+        let limits = Limits::new(1, Duration::ZERO);
+        let held = limits.admit(CONNECTION).unwrap();
+
+        assert!(matches!(
+            limits.admit(CONNECTION),
+            Err(IntegrationError::Unreachable(_))
+        ));
+        drop(held);
+        assert!(limits.admit(CONNECTION).is_ok());
+    }
+}

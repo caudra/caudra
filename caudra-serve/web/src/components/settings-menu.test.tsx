@@ -14,6 +14,7 @@ import { createAppStore, StoreContext, type AppStore } from "@/store"
 
 const DEVICES = "Devices"
 const NODES = "Nodes"
+const INTEGRATIONS = "Integrations"
 const DARK = "Dark"
 const CLOSE = "Close"
 const DARK_CLASS = "dark"
@@ -129,7 +130,7 @@ test("picking a theme saves it and shows the page in it", async () => {
   expect(menuItem(DARK).getAttribute("aria-checked")).toBe("true")
 })
 
-test.each([DEVICES, NODES])("%s opens its sheet, which returns the keyboard to the settings button", async (title) => {
+test.each([DEVICES, NODES, INTEGRATIONS])("%s opens its dialog, which returns the keyboard to the settings button", async (title) => {
   await mount("online")
   await openMenu()
 
@@ -149,16 +150,16 @@ test("a server out of reach greys out Devices and Nodes, in the menu and the pal
   await mount("unreachable")
   await openMenu()
 
-  expect([DEVICES, NODES].map((name) => menuItem(name).hasAttribute("data-disabled"))).toEqual([true, true])
+  expect([DEVICES, NODES, INTEGRATIONS].map((name) => menuItem(name).hasAttribute("data-disabled"))).toEqual([true, true, true])
   expect(menuItem("Keyboard shortcuts").hasAttribute("data-disabled")).toBe(false)
 })
 
 test("the palette opens Devices and Nodes only while the server answers, and sets the theme", () => {
-  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openNodes: mock() }
+  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openNodes: mock(), openIntegrations: mock() }
   const labels = (online: boolean) => settingsActions(shell, online).map((action) => action.label)
   const themes = ["Theme: Light", "Theme: Dark", "Theme: System"]
 
-  expect(labels(true)).toEqual(["Open Devices", "Open Nodes", ...themes])
+  expect(labels(true)).toEqual(["Open Devices", "Open Nodes", "Open Integrations", ...themes])
   expect(labels(false)).toEqual(themes)
   settingsActions(shell, true).find((action) => action.label === "Open Nodes")!.run()
   expect(shell.openNodes).toHaveBeenCalledTimes(1)

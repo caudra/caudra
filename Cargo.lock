@@ -1229,6 +1229,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "caudra-integrations"
+version = "0.2.0-preview.17"
+dependencies = [
+ "caudra-config",
+ "caudra-proxy",
+ "caudra-storage",
+ "caudra-terminal-host",
+ "isahc",
+ "jiff",
+ "lru 0.19.0",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "test-case",
+ "thiserror 2.0.21",
+ "tracing",
+ "url",
+ "workspace-hack",
+]
+
+[[package]]
 name = "caudra-link"
 version = "0.2.0-preview.17"
 dependencies = [
@@ -1516,6 +1538,7 @@ dependencies = [
  "caudra-diff",
  "caudra-docs",
  "caudra-files",
+ "caudra-integrations",
  "caudra-link",
  "caudra-storage",
  "caudra-terminal-host",

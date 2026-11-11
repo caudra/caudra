@@ -173,7 +173,11 @@ fn read_secret(path: &Path) -> Result<Option<StoredSecret>, StorageError> {
 }
 
 /// Creates `<name>.partial` beside the target without following a link, then renames it over.
-fn write_private(directory: &Path, name: &str, contents: &[u8]) -> Result<(), StorageError> {
+pub(crate) fn write_private(
+    directory: &Path,
+    name: &str,
+    contents: &[u8],
+) -> Result<(), StorageError> {
     private_directory(directory)?;
     let target = directory.join(name);
     let partial = directory.join(format!("{name}{PARTIAL_SUFFIX}"));
@@ -207,7 +211,7 @@ fn private_directory(directory: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn remove_if_present(path: &Path) -> Result<bool, StorageError> {
+pub(crate) fn remove_if_present(path: &Path) -> Result<bool, StorageError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),

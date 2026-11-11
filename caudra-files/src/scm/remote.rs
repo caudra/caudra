@@ -52,6 +52,17 @@ impl WebRemote {
         })
     }
 
+    /// The host name, without a port.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// The repository's path on the host, such as `owner/name`, without
+    /// `.git`.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
     pub fn commit_url(&self, id: &str) -> String {
         let authority = match self.port {
             Some(port) => format!("{}:{port}", self.host),
@@ -102,6 +113,14 @@ mod tests {
         let url = gix::url::parse(remote).unwrap();
         let web = WebRemote::from_url(&url).expect("a code host");
         assert_eq!(web.commit_url(ID), format!("{page}{ID}"));
+    }
+
+    #[test_case("git@GitHub.com:owner/repo.git", "github.com", "owner/repo"; "scp_like_lowercased")]
+    #[test_case("https://user:secret@ghe.example.com:8443/group/sub/repo.git/", "ghe.example.com", "group/sub/repo"; "https_with_port")]
+    fn host_and_path_of_remote(remote: &str, host: &str, path: &str) {
+        let url = gix::url::parse(remote).unwrap();
+        let web = WebRemote::from_url(&url).expect("a code host");
+        assert_eq!((web.host(), web.path()), (host, path));
     }
 
     #[test_case("/srv/git/repo.git"; "local_path")]

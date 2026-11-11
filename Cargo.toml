@@ -97,6 +97,7 @@ members = [
   "caudra-files",
   "caudra-grab",
   "caudra-highlight",
+  "caudra-integrations",
   "caudra-link",
   "caudra-lua",
   "caudra-markdown",
@@ -181,6 +182,7 @@ caudra-config-macro = { path = "caudra-config-macro" }
 caudra-lua-macro = { path = "caudra-lua-macro" }
 caudra-grab = { path = "caudra-grab" }
 caudra-highlight = { path = "caudra-highlight" }
+caudra-integrations = { path = "caudra-integrations" }
 caudra-link = { path = "caudra-link" }
 caudra-markdown = { path = "caudra-markdown" }
 caudra-emil = { path = "caudra-emil" }

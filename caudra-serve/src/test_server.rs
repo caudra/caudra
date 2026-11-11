@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use caudra_agent::worktree::Backend;
 use caudra_docs::Library;
+use caudra_integrations::transport::{Request, Response, Transport, TransportError};
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{OpenSession, SessionLease};
@@ -98,7 +99,21 @@ pub(crate) const DOCS_TERM: &str = "timeout";
 const DOCS_NAVIGATION: &str = r#"{"groups":[{"label":"Start","pages":["guide"]}]}"#;
 const DOCS_OVERVIEW: &str =
     "---\ntitle: Overview\ndescription: The manual.\n---\n\nIntroduction.\n";
+const OFFLINE: &str = "a test server reaches no service";
 const PING_PAYLOAD: [u8; MAX_CONTROL_PAYLOAD] = [0; MAX_CONTROL_PAYLOAD];
+
+/// Integrations that reach no service: a test server never touches the network.
+struct Offline;
+
+impl Transport for Offline {
+    fn send(&self, _request: &Request) -> Result<Response, TransportError> {
+        Err(TransportError::Unreachable(OFFLINE.to_owned()))
+    }
+}
+
+pub(crate) fn offline() -> Arc<dyn Transport> {
+    Arc::new(Offline)
+}
 
 /// Where a page opens the ACP socket of the server's own node.
 pub(crate) fn own_acp_path() -> String {
@@ -148,6 +163,23 @@ impl TestServer {
         Self::start_serving(limits, SOCKET_LIMITS, echo())
     }
 
+    /// A server whose integrations send through `transport`.
+    pub(crate) fn start_with_integrations(transport: Arc<dyn Transport>) -> Self {
+        let (state, state_dir) = fresh_state();
+        Self::start_over(
+            LOOPBACK,
+            state,
+            state_dir,
+            SERVE_LIMITS,
+            SOCKET_LIMITS,
+            Access::default(),
+            echo(),
+            projects_of,
+            no_status(),
+            transport,
+        )
+    }
+
     pub(crate) fn start_with_access(access: Access) -> Self {
         let (state, state_dir) = fresh_state();
         Self::start_over(
@@ -160,6 +192,7 @@ impl TestServer {
             echo(),
             projects_of,
             no_status(),
+            offline(),
         )
     }
 
@@ -182,6 +215,7 @@ impl TestServer {
             echo(),
             projects_of,
             no_status(),
+            offline(),
         )
     }
 
@@ -198,6 +232,7 @@ impl TestServer {
             echo(),
             projects_of,
             no_status(),
+            offline(),
         )
     }
 
@@ -259,6 +294,7 @@ impl TestServer {
             echo(),
             projects_of,
             no_status(),
+            offline(),
         )
     }
 
@@ -280,6 +316,7 @@ impl TestServer {
             acp,
             projects,
             status,
+            offline(),
         )
     }
 
@@ -294,6 +331,7 @@ impl TestServer {
         acp: Arc<dyn AcpConnector>,
         projects: impl FnOnce(&StateDir) -> Projects,
         status: StatusFeed,
+        integrations: Arc<dyn Transport>,
     ) -> Self {
         let any_port = SocketAddr::new(ip, 0);
         let projects = projects(&state_dir);
@@ -308,6 +346,7 @@ impl TestServer {
             projects,
             status,
             docs,
+            integrations,
         )
         .unwrap();
         Self::around(server, state, state_dir)

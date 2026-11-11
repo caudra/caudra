@@ -3,6 +3,7 @@ import { CheckIcon, GitBranchIcon, RefreshCwIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { Button } from "@/components/ui/button"
+import { RepoPullRequests } from "@/integrations/change-requests/list"
 import { WorkbenchDialog, type ActionDialog } from "../dialogs"
 import type { HostedWorkbench } from "../editors"
 import { dirty } from "../model"
@@ -87,6 +88,7 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
         </div>
         <CommitBox message={message} setMessage={setMessage} branch={branch} primary={primary} blocker={blocker} commit={mode => { void commit(mode) }}
           undoBlocked={git.running ? `Wait for ${git.running} to finish` : null} undo={undo} />
+        {status?.remote && <RepoPullRequests key={`${status.remote.host}/${status.remote.path}`} host={status.remote.host} repo={status.remote.path} branch={branch} />}
         {drafts && <p className="px-2 pb-2 text-xs text-muted-foreground">Unsaved editor drafts are not included. Stage reads files from disk.</p>}
         {status?.truncated && <p className="wb-empty">Status is truncated. Group actions affect only the files shown.</p>}
         {!status && <p className="wb-empty">Loading changes…</p>}

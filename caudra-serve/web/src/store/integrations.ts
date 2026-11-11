@@ -1,0 +1,36 @@
+import type { StateCreator } from "zustand/vanilla"
+import { integrationsClient } from "@/integrations/client"
+import type { Integrations } from "@/integrations/schema"
+import type { AppState } from "@/store"
+import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
+
+export interface IntegrationsState {
+  integrations: Integrations | null
+  integrationsError: Error | null
+  integrationsClient: ReturnType<typeof integrationsClient>
+  refreshIntegrations: () => Promise<void>
+  changeRequestTitles: Record<string, string>
+  setChangeRequestTitle: (id: string, title: string) => void
+}
+
+export function createIntegrationsSlice(fetch: Fetch, storage: TokenStorage): StateCreator<AppState, [], [], IntegrationsState> {
+  return (set, get) => {
+    const client = integrationsClient({ fetch, token: () => storage.getItem(DEVICE_TOKEN) })
+    let pending: Promise<void> | null = null
+    const refreshIntegrations = () => {
+      if (pending) return pending
+      pending = client.list().then(
+        integrations => { set({ integrations, integrationsError: null }) },
+        error => { set({ integrationsError: error instanceof Error ? error : new Error(String(error)) }) },
+      ).finally(() => { pending = null })
+      return pending
+    }
+    return {
+      integrations: null, integrationsError: null, integrationsClient: client, refreshIntegrations,
+      changeRequestTitles: {},
+      setChangeRequestTitle: (id, title) => {
+        if (get().changeRequestTitles[id] !== title) set(state => ({ changeRequestTitles: { ...state.changeRequestTitles, [id]: title } }))
+      },
+    }
+  }
+}

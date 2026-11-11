@@ -20,6 +20,7 @@ const DiffTab = lazy(() => import("@/workbench/diff-tab"))
 const GraphTab = lazy(() => import("@/workbench/source-control/graph-tab"))
 const CommitTab = lazy(() => import("@/workbench/source-control/commit-tab"))
 const MergeTab = lazy(() => import("@/merge/merge-tab"))
+const ChangeRequestTab = lazy(() => import("@/integrations/change-requests/tab"))
 const HOST_CLASS = "flex min-h-0 min-w-0 flex-1 flex-col"
 const MIN_PANE = "160px"
 const LOADING = "p-6 text-sm text-muted-foreground"
@@ -100,6 +101,8 @@ function TabContent({ id }: { id: TabId }) {
   switch (tab.kind) {
     case "chat":
       return <MainPane />
+    case "change-request":
+      return shown ? <Suspense fallback={<p className={LOADING}>Loading pull request…</p>}><ChangeRequestTab id={id} tab={tab} /></Suspense> : null
     case "terminal":
       return <TerminalContent tab={tab} focused={focused} />
     case "browser":

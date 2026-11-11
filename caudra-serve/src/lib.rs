@@ -13,6 +13,7 @@ mod events;
 mod grouped;
 mod holder;
 mod instance;
+mod integrations;
 mod lifetime;
 mod link;
 mod media;
@@ -60,6 +61,9 @@ use axum::serve::{Listener, ListenerExt, TapIo};
 use axum::{Extension, Router};
 use caudra_agent::session::persist::SessionWriter;
 use caudra_docs::DocsLibrary;
+use caudra_integrations::Hub;
+use caudra_integrations::connection::Http;
+use caudra_integrations::transport::Transport;
 use caudra_storage::{StateDir, StorageError};
 use http::StatusCode;
 use hyper::server::conn::http1;
@@ -419,7 +423,8 @@ impl Server {
     /// then publishes both. Port 0 picks a free port. Each ACP socket is one
     /// more client of `acp`. The session routes read `state_dir`, which also
     /// keeps the signed-in devices, and the event stream learns session status
-    /// from `status`. The Docs panel reads `docs`.
+    /// from `status`. The Docs panel reads `docs`. Integrations send through
+    /// `integrations`.
     #[expect(
         clippy::too_many_arguments,
         reason = "each argument is one independent part the server is built from"
@@ -435,6 +440,7 @@ impl Server {
         projects: Projects,
         status: StatusFeed,
         docs: DocsLibrary,
+        integrations: Arc<dyn Transport>,
     ) -> Result<Self, ServeError> {
         #[cfg(unix)]
         reap_own_children()?;
@@ -539,6 +545,7 @@ impl Server {
             auth: Arc::clone(&auth),
             info,
             docs,
+            integrations: Arc::new(Hub::open(state_dir.clone(), Http::standard(integrations))),
             stop: stop.clone(),
             sockets,
             nodes: Nodes::new(Arc::new(own_node), links),

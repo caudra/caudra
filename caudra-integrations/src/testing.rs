@@ -1,0 +1,135 @@
+//! A transport that answers from replies a test sets up and records what it
+//! was sent. A read whose `If-None-Match` names the ETag of its reply gets a
+//! 304, as a service answers it.
+
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::cache::{Cache, MAX_CACHE_BYTES};
+use crate::connection::{Connection, Credential, Host, Http, Secret};
+use crate::limits::Limits;
+use crate::transport::{Method, Request, Response, Transport, TransportError};
+
+pub(crate) const TOKEN: &str = "ghp_canary4711";
+pub(crate) const TOKEN_FIELD: &str = "token";
+pub(crate) const CONNECTION_ID: &str = "connection";
+const ETAG: &str = "etag";
+const OPERATION_FIELD: &str = "operationName";
+const OPERATION_MARK: char = '#';
+const OK: u16 = 200;
+const NOT_MODIFIED: u16 = 304;
+const NOT_FOUND: u16 = 404;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Sent {
+    pub method: Method,
+    pub url: String,
+    pub operation: Option<String>,
+    pub authorization: Option<String>,
+    pub if_none_match: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct Fake {
+    replies: Mutex<Vec<(String, Response)>>,
+    sent: Mutex<Vec<Sent>>,
+}
+
+impl Fake {
+    /// Answers `url`, or the GraphQL `operation` posted to it, with `status`
+    /// and `body`, every time it is asked.
+    pub(crate) fn reply(&self, url: &str, status: u16, headers: &[(&str, &str)], body: Vec<u8>) {
+        self.replies.lock().unwrap().push((
+            url.to_owned(),
+            Response {
+                status,
+                headers: headers
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect(),
+                body,
+            },
+        ));
+    }
+
+    pub(crate) fn json(&self, url: &str, body: &Value) {
+        self.reply(url, OK, &[], body.to_string().into_bytes());
+    }
+
+    pub(crate) fn operation(&self, url: &str, operation: &str, body: &Value) {
+        self.json(&format!("{url}{OPERATION_MARK}{operation}"), body);
+    }
+
+    pub(crate) fn sent(&self) -> Vec<Sent> {
+        self.sent.lock().unwrap().clone()
+    }
+}
+
+impl Transport for Fake {
+    fn send(&self, request: &Request) -> Result<Response, TransportError> {
+        let operation = request
+            .body
+            .as_deref()
+            .and_then(|body| serde_json::from_slice::<Value>(body).ok())
+            .and_then(|body| body.get(OPERATION_FIELD)?.as_str().map(str::to_owned));
+        self.sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Sent {
+                method: request.method,
+                url: request.url.to_string(),
+                operation: operation.clone(),
+                authorization: request
+                    .authorization
+                    .as_ref()
+                    .map(|secret| secret.expose().to_owned()),
+                if_none_match: request.if_none_match.clone(),
+            });
+        let key = match &operation {
+            Some(operation) => format!("{}{OPERATION_MARK}{operation}", request.url),
+            None => request.url.to_string(),
+        };
+        let replies = self.replies.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some((_, response)) = replies.iter().find(|(url, _)| *url == key) else {
+            return Ok(Response {
+                status: NOT_FOUND,
+                headers: Vec::new(),
+                body: Vec::new(),
+            });
+        };
+        if response.body.len() > request.max_body {
+            return Err(TransportError::TooLarge(request.max_body));
+        }
+        if request.if_none_match.is_some()
+            && request.if_none_match.as_deref() == response.header(ETAG)
+        {
+            return Ok(Response {
+                status: NOT_MODIFIED,
+                headers: response.headers.clone(),
+                body: Vec::new(),
+            });
+        }
+        Ok(response.clone())
+    }
+}
+
+pub(crate) fn http(fake: &Arc<Fake>, ttl: Duration) -> Http {
+    Http::new(
+        Arc::clone(fake) as Arc<dyn Transport>,
+        Cache::new(ttl, MAX_CACHE_BYTES),
+        Limits::default(),
+    )
+}
+
+/// A connection to `host` holding [`TOKEN`], answered by `fake`, that
+/// revalidates every read.
+pub(crate) fn connection(fake: &Arc<Fake>, host: &str) -> Connection {
+    Connection::new(
+        CONNECTION_ID.to_owned(),
+        Host::parse(host).unwrap(),
+        Credential::new([(TOKEN_FIELD.to_owned(), Secret::new(TOKEN.to_owned()))].into()),
+        http(fake, Duration::ZERO),
+    )
+}

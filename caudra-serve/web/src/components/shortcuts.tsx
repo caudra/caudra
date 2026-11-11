@@ -40,6 +40,8 @@ import type { PickerKind } from "@/workbench/picker"
 
 const WorkbenchPicker = lazy(() => import("@/workbench/picker"))
 const Palette = lazy(() => import("@/palette/palette"))
+const IntegrationsDialog = lazy(() => import("@/integrations/settings-dialog"))
+const PullRequestsDialog = lazy(() => import("@/integrations/change-requests/dialog"))
 const NewSession = lazy(() => import("@/sessions/new-session"))
 /** What the keyboard does on a focused sidebar row, beside the shell's keys. */
 const ROW_KEYS = [
@@ -58,7 +60,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const [palette, setPalette] = useState(false)
   const [creating, setCreating] = useState(false)
   const [starting, setStarting] = useState(false)
-  const [sheet, setSheet] = useState<"devices" | "nodes" | null>(null)
+  const [sheet, setSheet] = useState<"devices" | "nodes" | "integrations" | "pull-requests" | null>(null)
   const returnFromHelp = useFocusReturn(help)
   const returnFromCreating = useFocusReturn(creating)
   const returnFromSheet = useFocusReturn(sheet !== null)
@@ -69,6 +71,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       openHelp: () => setHelp(true),
       openDevices: () => setSheet("devices"),
       openNodes: () => setSheet("nodes"),
+      openIntegrations: () => setSheet("integrations"),
     }),
     []
   )
@@ -226,6 +229,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
                 .filter((binding) => binding.run && binding.id !== "palette")
                 .map((binding) => ({ id: binding.id, label: binding.label, run: binding.run! })),
               ...settingsActions(shell, online),
+              ...(online ? [{ id: "pull-requests", label: "Open pull requests", run: () => setSheet("pull-requests") }] : []),
             ]}
           />
         </Suspense>
@@ -240,6 +244,8 @@ export function Shortcuts({ children }: { children: ReactNode }) {
         onOpenChange={(open) => setSheet(open ? "nodes" : null)}
         onCloseAutoFocus={returnFromSheet}
       />
+      {sheet === "integrations" && <Suspense fallback={null}><IntegrationsDialog open onOpenChange={open => setSheet(open ? "integrations" : null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
+      {sheet === "pull-requests" && <Suspense fallback={null}><PullRequestsDialog close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
       <Dialog open={help} onOpenChange={setHelp}>
         <DialogContent
           className="max-h-[90dvh] overflow-auto sm:max-w-lg"

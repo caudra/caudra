@@ -18,6 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use caudra_docs::DocsLibrary;
+use caudra_integrations::default_transport;
 use caudra_storage::serve_record::{
     SERVE_RECORD_FILE, ServeRecordError, read_serve_record, serve_record_path,
 };
@@ -237,6 +238,7 @@ impl Instance {
             projects,
             status,
             docs,
+            default_transport(),
         )
     }
 
@@ -517,7 +519,7 @@ mod tests {
     use crate::Limits;
     use crate::acp_socket::SocketLimits;
     use crate::test_server::{
-        answer_always, answer_once, closed, docs, echo, no_status, projects_of, raw_reply,
+        answer_always, answer_once, closed, docs, echo, no_status, offline, projects_of, raw_reply,
     };
     use crate::{
         AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose,
@@ -729,6 +731,7 @@ mod tests {
             projects_of(&state_dir),
             no_status(),
             docs,
+            offline(),
         )
         .unwrap();
         let _held: Vec<TcpStream> = (0..=PORT_SLOTS)
@@ -1395,6 +1398,7 @@ mod tests {
             projects_of(&state_dir),
             no_status(),
             docs,
+            offline(),
         )
         .unwrap();
 
@@ -1419,7 +1423,14 @@ mod tests {
         let projects = projects_of(&state_dir).running_apart_in(groups.clone());
         let changing = projects.changing();
         let server = won(&state_dir)
-            .serve(ANY_PORT, Access::default(), echo(), projects, no_status(), docs)
+            .serve(
+                ANY_PORT,
+                Access::default(),
+                echo(),
+                projects,
+                no_status(),
+                docs,
+            )
             .unwrap();
         let change = changing.start();
         let mut git = process::Command::new(SLEEP);

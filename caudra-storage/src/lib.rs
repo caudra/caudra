@@ -28,6 +28,7 @@ pub mod history_search;
 pub mod id;
 pub mod images;
 pub mod input_history;
+pub mod integrations;
 #[path = "sessions/learning.rs"]
 pub mod learning;
 pub mod local_documents;
@@ -317,6 +318,8 @@ pub enum StorageError {
     InvalidWorkcellCredential(String),
     #[error("invalid secret: {0}")]
     InvalidSecret(String),
+    #[error("invalid integrations file: {0}")]
+    InvalidIntegrations(String),
     #[error(transparent)]
     InvalidName(#[from] auth::NameError),
     #[error(transparent)]

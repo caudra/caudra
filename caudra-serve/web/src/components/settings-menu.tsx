@@ -1,5 +1,5 @@
 import { useRef } from "react"
-import { KeyboardIcon, MonitorSmartphoneIcon, NetworkIcon, SettingsIcon } from "lucide-react"
+import { KeyboardIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, SettingsIcon } from "lucide-react"
 
 import { useShell, type Shell } from "@/components/shell"
 import { setTheme, THEMES, useTheme, type Theme } from "@/components/theme"
@@ -30,6 +30,7 @@ export function settingsActions(shell: Shell, online: boolean): PaletteAction[] 
       ? [
           { id: "devices", label: "Open Devices", run: shell.openDevices },
           { id: "nodes", label: "Open Nodes", run: shell.openNodes },
+          { id: "integrations", label: "Open Integrations", run: shell.openIntegrations },
         ]
       : []),
     ...THEMES.map(([theme, label]) => ({ id: `theme-${theme}`, label: `Theme: ${label}`, run: () => setTheme(theme) })),
@@ -39,7 +40,7 @@ export function settingsActions(shell: Shell, online: boolean): PaletteAction[] 
 /** The page's settings and the server's administration, behind one button. `iconOnly` is the
  * button of the collapsed sidebar. */
 export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
-  const { openHelp, openDevices, openNodes } = useShell()
+  const { openHelp, openDevices, openNodes, openIntegrations } = useShell()
   const online = useApp((state) => state.connection === "online")
   const version = useApp(serverVersion)
   const theme = useTheme()
@@ -105,6 +106,10 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
         <DropdownMenuItem disabled={!online} onSelect={opens(openNodes)} data-testid="open-nodes">
           <NetworkIcon />
           Nodes…
+        </DropdownMenuItem>
+        <DropdownMenuItem disabled={!online} onSelect={opens(openIntegrations)} data-testid="open-integrations">
+          <PlugIcon />
+          Integrations…
         </DropdownMenuItem>
         <DropdownMenuSeparator />
         <DropdownMenuLabel className="font-normal" data-testid="server-version">
