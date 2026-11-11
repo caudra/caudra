@@ -30,7 +30,7 @@ import { titled, useOrganized, useTitleCount } from "@/sessions/use-organized"
 import { IN_TERMINAL, STOPPING, subagentsLabel } from "@/status/session-status"
 import type { SessionStatus } from "@/events/stream"
 import { createAppStore, GROUP_KEY, SESSIONS_SETTLE_MS, StoreContext, type AppStore, type TokenStorage } from "@/store"
-import { hold, lift, type At } from "@/test/touch"
+import { hold, lift, tap, type At } from "@/test/touch"
 
 const HELD_PATH = heldPath()
 const SEARCH_PATH = searchPath()
@@ -745,12 +745,13 @@ test.each<[string, At[], boolean]>([
   await hold(points, finger)
   await act(async () => jest.advanceTimersByTime(LONG_PRESS_MS))
   await lift(points.at(-1)!, finger)
+  await act(async () => jest.runOnlyPendingTimers())
 
   const menu = document.body.querySelector('[role="menu"]')
   expect(menu !== null).toBe(opens)
   if (opens) {
     expect(menu!.textContent).toContain(ARCHIVE)
-    click(row("s2"))
+    await tap(row("s2"))
     expect(open).not.toHaveBeenCalled()
   }
 })

@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { CopyIcon, DownloadIcon, MinusIcon, PlusIcon, ScanIcon } from "lucide-react"
 
+import { useCoarsePointer } from "@/hooks/use-mobile"
 import { useSwipePager } from "@/lib/swipe-pager"
 import { downloadBlob, imageBlob, mediaError } from "./client"
 import { useMediaNode, useMediaWorktree } from "./context"
@@ -11,7 +12,6 @@ const MIN_ZOOM = 1
 const MAX_ZOOM = 8
 const SWIPE_DISTANCE = 60
 export const LOADING_IMAGE = "Loading image…"
-const COARSE_POINTER = "(pointer: coarse)"
 const NOOP = () => undefined
 type Point = { x: number; y: number }
 type Read = (signal: AbortSignal) => Promise<Blob>
@@ -38,6 +38,7 @@ export default function ImageViewer({
   const canvas = useRef<HTMLCanvasElement>(null)
   const worktree = useMediaWorktree()
   const node = useMediaNode()
+  const coarse = useCoarsePointer()
   const [own] = useState(imageCache)
   const cache = images ?? own
   const key = mediaKey(item)
@@ -69,7 +70,6 @@ export default function ImageViewer({
       setBlob(image.blob)
       setStatus("")
     }
-    cache.keep([key, previousKey, nextKey].filter((kept) => kept !== undefined))
     const known = cache.known(key)
     if (known) show(known)
     else {
@@ -79,15 +79,18 @@ export default function ImageViewer({
         if (live) setStatus(mediaError(error))
       })
     }
-    const beside = shown.current.neighbours
-    if (beside && matchMedia(COARSE_POINTER).matches)
-      for (const image of [beside.previous, beside.next])
-        cache.decoded(mediaKey(image), read(image)).catch(NOOP)
     return () => {
       live = false
       if (canvas.current) canvas.current.width = 0
     }
-  }, [key, previousKey, nextKey, cache, worktree, node])
+  }, [key, cache, worktree, node])
+  useEffect(() => {
+    cache.keep([key, previousKey, nextKey].filter((kept) => kept !== undefined))
+    const beside = shown.current.neighbours
+    if (beside && coarse)
+      for (const image of [beside.previous, beside.next])
+        cache.decoded(mediaKey(image), read(image)).catch(NOOP)
+  }, [key, previousKey, nextKey, coarse, cache, worktree, node])
   const zoom = (factor: number) =>
     setTransform((value) => ({ ...value, zoom: clampZoom(value.zoom * factor) }))
   return (

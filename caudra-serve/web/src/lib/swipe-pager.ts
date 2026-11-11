@@ -11,7 +11,8 @@ export type Turn = Exclude<Settle, "back">
  * the rest of the way and `onTurn` names the page it turned to; else it
  * springs back. A side with no page stretches. Only touch drags it, a second
  * finger gives the page back, and moves change the track's transform without
- * rendering. */
+ * rendering. A turned track stays where it slid, so the caller shows the new
+ * page with a fresh pager, as a `key` gives it. */
 export function useSwipePager({ previous, next, onTurn, enabled = true }: { previous: boolean; next: boolean; onTurn: (to: Turn) => void; enabled?: boolean }) {
   const track = useRef<HTMLDivElement>(null)
   const gesture = useRef<Gesture | null>(null)
@@ -67,9 +68,9 @@ export function useSwipePager({ previous, next, onTurn, enabled = true }: { prev
 
   const surface = {
     onPointerDown(event: PointerEvent<HTMLElement>) {
-      if (gesture.current && gesture.current.pointer !== event.pointerId) { letGo(event.currentTarget); return }
-      if (event.pointerType !== "touch" || !event.isPrimary || turning.current || !enabled) return
+      if (gesture.current && !event.isPrimary) { letGo(event.currentTarget); return }
       click.disarm()
+      if (event.pointerType !== "touch" || !event.isPrimary || turning.current || !enabled) return
       if (dragRefused(event.currentTarget) || event.clientX <= EDGE_PX || scrollsAlong(event.target, event.currentTarget, "x")) return
       if (settling.current) {
         settling.current.abort()

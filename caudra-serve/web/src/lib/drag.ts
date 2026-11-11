@@ -16,7 +16,7 @@ export const TRANSLATE = { x: "translateX", y: "translateY" } as const
 export type Axis = "x" | "y"
 export type Sample = { at: number; time: number }
 /** What a finger that has moved does: nothing yet, drag along the axis, or scroll the other way. */
-export type Intent = "undecided" | "drag" | "scroll"
+type Intent = "undecided" | "drag" | "scroll"
 
 export const pointOf = (event: PointerEvent): Point => ({ x: event.clientX, y: event.clientY })
 
@@ -77,8 +77,11 @@ export function afterTransform(element: HTMLElement, done: () => void): AbortCon
   return controller
 }
 
+/** Whether a click comes from a key or assistive technology, which no finger lifting sends. */
+export const pressedWithoutPointer = (event: { detail: number }) => event.detail === 0
+
 /** Swallows the click a gesture ends with, so it does not also press what the
- * finger lifted from. The next finger put down forgets it. */
+ * finger lifted from. The next pointer put down, or a click from a key, forgets it. */
 export function useClickGuard() {
   const armed = useRef(false)
   return {
@@ -87,6 +90,7 @@ export function useClickGuard() {
     onClickCapture(event: MouseEvent) {
       if (!armed.current) return
       armed.current = false
+      if (pressedWithoutPointer(event)) return
       event.preventDefault()
       event.stopPropagation()
     },

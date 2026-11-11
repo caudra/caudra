@@ -22,6 +22,11 @@ export const hold = (points: At[], finger: Finger) => act(async () => {
 
 export const lift = (at: At, finger: Finger, type = "pointerup") => act(async () => touch(type, at, finger))
 
+/** The click a finger lifting from `target` sends; `element.click()` sends a key's. */
+export const tap = (target: Element) => act(async () => {
+  target.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }))
+})
+
 /** A finger dragged through `points` and lifted at the last. */
 export async function drag(points: At[], finger: Finger) {
   await hold(points, finger)

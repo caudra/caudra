@@ -1,10 +1,10 @@
 import { afterEach, expect, mock, test } from "bun:test"
-import { act } from "react"
+import { act, useState } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { useDragToDismiss } from "@/lib/drag-dismiss"
 import { rubberBand } from "@/lib/edge-swipe"
-import { drag, hold, lift, settled, type At, type Finger } from "@/test/touch"
+import { drag, hold, lift, settled, tap, type At, type Finger } from "@/test/touch"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -23,7 +23,9 @@ afterEach(() => {
 })
 
 function Sheet({ dismiss, press }: { dismiss: () => void; press: () => void }) {
-  const drag = useDragToDismiss<HTMLElement>({ axis: "x", direction: -1, onDismiss: dismiss })
+  const [open, setOpen] = useState(true)
+  const drag = useDragToDismiss<HTMLElement>({ axis: "x", direction: -1, onDismiss: () => { dismiss(); setOpen(false) } })
+  if (!open) return <button onClick={() => setOpen(true)}>Open</button>
   return <aside ref={drag.target} data-testid="sheet">
     <div {...drag.surface} data-testid="surface"><button onClick={press}>Row</button></div>
   </aside>
@@ -36,11 +38,14 @@ async function mount() {
   const root = createRoot(container)
   mounted.push(root)
   await act(async () => root.render(<Sheet dismiss={dismiss} press={press} />))
-  Object.defineProperty(sheet(), "clientWidth", { value: WIDTH })
+  sized()
   return { dismiss, press }
 }
 
+const sized = () => Object.defineProperty(sheet(), "clientWidth", { value: WIDTH })
+
 const sheet = () => document.querySelector<HTMLElement>('[data-testid="sheet"]')!
+const opener = () => document.querySelector("button")!
 const row = () => document.querySelector("button")!
 const onRow = (init?: PointerEventInit): Finger => ({ target: row(), init })
 const across = (xs: number[]): At[] => xs.map(x => [x, Y])
@@ -55,9 +60,24 @@ test("a drag past the threshold slides the sheet out, then dismisses it with its
   await lift([100, Y], onRow())
   expect(sheet().style.transform).toBe(translated(-WIDTH))
   expect(dismiss).not.toHaveBeenCalled()
-  await settled(sheet())
-  expect(sheet().style.animation).toBe("none")
+  const leaving = sheet()
+  await settled(leaving)
+  expect(leaving.style.animation).toBe("none")
   expect(dismiss).toHaveBeenCalledTimes(1)
+})
+
+test("a sheet opened again after a drag dismissed it drags away again from where it rests", async () => {
+  const { dismiss } = await mount()
+  await drag(across(LEFT), onRow())
+  await settled(sheet())
+  await act(async () => opener().click())
+  sized()
+
+  await hold(across(LEFT), onRow())
+  expect(sheet().style.transform).toBe(translated(-139))
+  await lift([100, Y], onRow())
+  await settled(sheet())
+  expect(dismiss).toHaveBeenCalledTimes(2)
 })
 
 test("a short, slow drag springs back, and the click it ends with does nothing", async () => {
@@ -68,8 +88,17 @@ test("a short, slow drag springs back, and the click it ends with does nothing",
 
   expect(sheet().style.transition).toBe("")
   expect(dismiss).not.toHaveBeenCalled()
-  await act(async () => row().click())
+  await tap(row())
   expect(press).not.toHaveBeenCalled()
+  await tap(row())
+  expect(press).toHaveBeenCalledTimes(1)
+})
+
+test("a key's click after a drag that lifted with none goes through", async () => {
+  const { press } = await mount()
+  await drag(across([250, 239, 235, 231, 227]), onRow())
+  await settled(sheet())
+
   await act(async () => row().click())
   expect(press).toHaveBeenCalledTimes(1)
 })
@@ -101,6 +130,6 @@ test.each<[string, At[], PointerEventInit]>([
 
   expect(sheet().style.transform).toBe("")
   expect(dismiss).not.toHaveBeenCalled()
-  await act(async () => row().click())
+  await tap(row())
   expect(press).toHaveBeenCalledTimes(1)
 })

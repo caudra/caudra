@@ -1,21 +1,25 @@
 import { useEffect, useRef, type PointerEvent } from "react"
 
-import { intentOf, pointOf } from "@/lib/drag"
+import { intentOf, pointOf, pressedWithoutPointer } from "@/lib/drag"
 import type { Point } from "@/lib/edge-swipe"
 
 /** How long a finger rests before a press opens a menu, as long as Radix's context menus wait. */
 export const LONG_PRESS_MS = 700
 /** Keeps a held finger from selecting text or opening the browser's own menu, so the press opens the row's. */
 export const HOLD_FOR_MENU = "pointer-coarse:select-none pointer-coarse:[-webkit-touch-callout:none]"
+/** Where a held finger places the caret rather than opens a menu. */
+const EDITABLE = "input, textarea, [contenteditable]"
 
 /** Swallows the click a held finger lifts with, wherever it lands: the press
  * may have swapped the row for another element. Some browsers send no click
- * after a long press, so the next touch lets go of it. */
+ * after a long press, so the next pointer put down, or a click from a key,
+ * lets go of it. */
 function swallowNextClick() {
-  const swallow = (event: Event) => {
+  const swallow = (event: MouseEvent) => {
+    release()
+    if (pressedWithoutPointer(event)) return
     event.preventDefault()
     event.stopPropagation()
-    release()
   }
   const release = () => {
     window.removeEventListener("click", swallow, true)
@@ -27,7 +31,8 @@ function swallowNextClick() {
 
 /** Runs `onPress` with the element a finger rests on, where a touch screen
  * has no right click, and swallows the click it lifts with. Moving the
- * finger, a second finger, or lifting it first, is no press. */
+ * finger, a second finger, lifting it first, or holding it in a text field,
+ * is no press. */
 export function useLongPress(onPress: (target: Element) => void) {
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined)
   const start = useRef<Point | null>(null)
@@ -41,7 +46,7 @@ export function useLongPress(onPress: (target: Element) => void) {
   return {
     onPointerDown(event: PointerEvent) {
       cancel()
-      if (event.pointerType !== "touch" || !event.isPrimary || !(event.target instanceof Element)) return
+      if (event.pointerType !== "touch" || !event.isPrimary || !(event.target instanceof Element) || event.target.closest(EDITABLE)) return
       const target = event.target
       start.current = pointOf(event)
       timer.current = setTimeout(() => {

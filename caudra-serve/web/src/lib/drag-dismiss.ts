@@ -11,7 +11,8 @@ type Gesture = { pointer: number; start: Point; base: number; dragging: boolean;
  * goes away. Let go far enough or fast enough, it slides out and
  * `onDismiss` runs; else it springs back. The other way, it stretches. Only
  * a touch on `surface` drags it, and moves change its transform without
- * rendering. A dismissed target turns its closing animation off, since it
+ * rendering. A touch ends the target's opening animation, which would hide
+ * the drag, and a dismissed target turns its closing animation off, since it
  * has already left. */
 export function useDragToDismiss<Target extends HTMLElement>({ axis, direction, onDismiss }: { axis: Axis; direction: 1 | -1; onDismiss: () => void }) {
   const target = useRef<Target>(null)
@@ -37,6 +38,8 @@ export function useDragToDismiss<Target extends HTMLElement>({ axis, direction, 
       settling.current = null
       if (dismiss) {
         element.style.animation = "none"
+        leaving.current = false
+        offset.current = 0
         onDismiss()
         return
       }
@@ -49,15 +52,16 @@ export function useDragToDismiss<Target extends HTMLElement>({ axis, direction, 
     place(goal, `transform ${settleDuration(distance, velocity)}ms ${SETTLE_EASING}`)
   }
 
-  const letGo = () => {
+  const letGo = (surface: HTMLElement) => {
     gesture.current = null
+    surface.style.userSelect = ""
     if (offset.current !== 0) settle(false, 0)
   }
 
   const release = (event: PointerEvent<HTMLElement>, cancelled: boolean) => {
     const current = gesture.current
     if (current?.pointer !== event.pointerId) return
-    if (!current.dragging) { letGo(); return }
+    if (!current.dragging) { letGo(event.currentTarget); return }
     gesture.current = null
     event.currentTarget.style.userSelect = ""
     click.arm()
@@ -67,14 +71,16 @@ export function useDragToDismiss<Target extends HTMLElement>({ axis, direction, 
 
   const surface = {
     onPointerDown(event: PointerEvent<HTMLElement>) {
-      if (event.pointerType !== "touch" || !event.isPrimary || leaving.current) return
+      if (gesture.current && !event.isPrimary) { letGo(event.currentTarget); return }
       click.disarm()
+      if (event.pointerType !== "touch" || !event.isPrimary || leaving.current) return
       if (dragRefused(event.currentTarget) || scrollsAlong(event.target, event.currentTarget, axis)) return
       if (settling.current) {
         settling.current.abort()
         settling.current = null
         place(shownOffset(target.current!, axis), NO_TRANSITION)
       }
+      for (const animation of target.current!.getAnimations()) if ("animationName" in animation) animation.finish()
       gesture.current = { pointer: event.pointerId, start: pointOf(event), base: offset.current, dragging: false, samples: [] }
     },
     onPointerMove(event: PointerEvent<HTMLElement>) {
@@ -82,7 +88,7 @@ export function useDragToDismiss<Target extends HTMLElement>({ axis, direction, 
       if (current?.pointer !== event.pointerId) return
       if (!current.dragging) {
         const intent = intentOf(current.start, pointOf(event), axis)
-        if (intent === "scroll") letGo()
+        if (intent === "scroll") letGo(event.currentTarget)
         if (intent !== "drag") return
         current.dragging = true
         current.start = pointOf(event)

@@ -5,7 +5,7 @@ import { activeTab, worktreeKey } from "@/center/model"
 import { LONG_PRESS_MS } from "@/lib/long-press"
 import { SELF_NODE } from "@/lib/node"
 import { useApp } from "@/store"
-import { hold, lift, type At } from "@/test/touch"
+import { hold, lift, tap, type At } from "@/test/touch"
 import type { HostedWorkbench } from "./editors"
 import type { Tree } from "./schema"
 import { mountInApp, unmountAll } from "./source-control/testing"
@@ -75,7 +75,7 @@ test.each<[string, At[], boolean]>([
   await hold(points, finger)
   await act(async () => jest.advanceTimersByTime(LONG_PRESS_MS))
   await lift(points.at(-1)!, finger)
-  await act(async () => item("README.md")!.click())
+  await tap(item("README.md")!)
 
   expect(fileActions()?.textContent?.includes("README.md") ?? false).toBe(opens)
   expect(Object.values(store.getState().center.tabs).some(tab => tab.kind === "file")).toBe(!opens)

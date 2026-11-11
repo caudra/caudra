@@ -11,7 +11,7 @@ import { SELF_NODE } from "@/lib/node"
 import { randomId } from "@/lib/random-id"
 import { appRouter } from "@/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
-import { drag as dragFinger, hold as holdFinger, lift as liftFinger, settled as settledTransform, type At, type Finger } from "@/test/touch"
+import { drag as dragFinger, hold as holdFinger, lift as liftFinger, settled as settledTransform, tap, type At, type Finger } from "@/test/touch"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "../../editors"
 import type { CommitDetail, DiffQuery } from "../../schema"
 import { NOT_CLONED } from "../graph-tab/detail"
@@ -306,9 +306,9 @@ test("a short, slow drag springs back, and the click it ends with does nothing",
   expect(shownCommit(store)).toEqual(TAB)
   expect(peeks()).toEqual([])
   const parent = { kind: "commit" as const, ...WORKTREE, id: PARENT }
-  await act(async () => button(header(), `Open parent ${PARENT.slice(0, 7)}`).click())
+  await tap(button(header(), `Open parent ${PARENT.slice(0, 7)}`))
   expect(store.getState().center.tabs[tabId(parent)]).toBeUndefined()
-  await act(async () => button(header(), `Open parent ${PARENT.slice(0, 7)}`).click())
+  await tap(button(header(), `Open parent ${PARENT.slice(0, 7)}`))
   expect(store.getState().center.tabs[tabId(parent)]).toEqual(parent)
 })
 

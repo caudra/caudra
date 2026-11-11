@@ -22,7 +22,10 @@ export function imageCache() {
       const controller = new AbortController()
       const entry: Entry = { controller, decoded: read(controller.signal).then(decode) }
       entry.decoded.then(
-        (image) => { entry.known = image },
+        (image) => {
+          if (entries.get(key) === entry) entry.known = image
+          else image.bitmap.close()
+        },
         () => { if (entries.get(key) === entry) entries.delete(key) }
       )
       entries.set(key, entry)

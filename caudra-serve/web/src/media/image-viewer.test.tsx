@@ -108,6 +108,15 @@ test("a zoomed image pans instead of turning", async () => {
   expect(move).not.toHaveBeenCalled()
 })
 
+test("a zoomed image stays zoomed when an image arrives beside it", async () => {
+  const { render } = await mount(THIRD, AROUND_THIRD)
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Zoom in"]')!.click())
+  const zoomed = document.querySelector(".media-toolbar")!.textContent
+
+  await render(THIRD, AROUND_THIRD_OF_FOUR)
+  expect(document.querySelector(".media-toolbar")!.textContent).toBe(zoomed)
+})
+
 test("a second finger gives the page back and pinches the image", async () => {
   const { move } = await mount()
   await hold(across([300, 289, 220]), onStage())
