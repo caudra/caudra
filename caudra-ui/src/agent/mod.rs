@@ -53,6 +53,7 @@ use tracing::{info, warn};
 
 use crate::TabOpener;
 use crate::app::automation::AutomationLink;
+use crate::app::session_tasks::TaskRuntime;
 use crate::app::{App, ClientStateSink, ImplementHandoff};
 
 pub(crate) use self::shared_queue::QueuedMessage;
@@ -91,6 +92,16 @@ struct HostHolds {
     automatic_runs: Option<(bool, Option<u64>)>,
     peer: Option<(bool, bool)>,
     submissions: Option<(Option<&'static str>, Option<&'static str>)>,
+}
+
+/// The session's tasks as a tab reads them: its runtime in process, or a copy's of its host's.
+fn task_runtime(
+    background: Option<BackgroundTasks>,
+    copied: Option<&CopiedReads>,
+) -> Option<TaskRuntime> {
+    background
+        .map(TaskRuntime::Local)
+        .or_else(|| copied?.tasks.clone().map(TaskRuntime::Remote))
 }
 
 /// Whether `selection` announces `pick`.
@@ -368,7 +379,8 @@ impl Attaching {
             .snapshot
             .session_id
             .ok_or("the host attached no session")?;
-        let background_wake = resources.load().background.clone().map(BackgroundWake::new);
+        let background_wake = task_runtime(resources.load().background.clone(), copied.as_ref())
+            .map(BackgroundWake::new);
         let handles = AgentHandles {
             control,
             session: Mutex::new(session),
@@ -451,6 +463,10 @@ impl AgentHandles {
     /// The session's background tasks, as the runtime last started them.
     pub(crate) fn background(&self) -> Option<BackgroundTasks> {
         self.read_resources.load().background.clone()
+    }
+
+    fn task_runtime(&self) -> Option<TaskRuntime> {
+        task_runtime(self.background(), self.copied.as_ref())
     }
 
     /// The path locks the session's tools write files under.
@@ -706,9 +722,9 @@ impl AgentHandles {
 
     /// Follows the background tasks the session runs now, which a boundary may have started.
     pub(crate) fn follow_background(&mut self) {
-        let current = self.background();
+        let current = self.task_runtime();
         let followed = match (&self.background_wake, &current) {
-            (Some(wake), Some(tasks)) => wake.tasks.same_runtime(tasks),
+            (Some(wake), Some(tasks)) => wake.tasks.same(tasks),
             (None, None) => true,
             _ => false,
         };
@@ -823,6 +839,7 @@ impl AgentHandles {
             None => app.workflow.set_handle(self.workflow_handle()),
         }
         app.background = self.background();
+        app.remote_tasks = self.copied.as_ref().and_then(|copied| copied.tasks.clone());
         app.task_host = self.task_host.clone();
         app.session_runtime = Some(Arc::clone(&self.control));
         app.background_delivery.invalidate();
@@ -872,9 +889,17 @@ impl AgentHandles {
         self.subagent_cancels.active_count()
             + self.active_workflow_runs()
             + self
-                .background()
-                .as_ref()
-                .map_or(0, BackgroundTasks::active_count)
+                .task_runtime()
+                .map_or(0, |tasks| tasks.view().active_count())
+    }
+
+    /// [`Self::active_background_tasks`] the tab's process must see settle before it exits: a
+    /// copy's host keeps running its own.
+    pub(crate) fn background_tasks_to_settle(&self) -> usize {
+        match self.copied {
+            Some(_) => 0,
+            None => self.active_background_tasks(),
+        }
     }
 
     /// Runs whose script is executing right now, which no agent turn owns.
@@ -1151,13 +1176,13 @@ pub(crate) fn join_all(mut tasks: Vec<smol::Task<()>>, timeout: Duration) -> boo
 
 /// Wakes the app whenever `tasks` change.
 struct BackgroundWake {
-    tasks: BackgroundTasks,
+    tasks: TaskRuntime,
     rx: flume::Receiver<()>,
     _notifier: smol::Task<()>,
 }
 
 impl BackgroundWake {
-    fn new(tasks: BackgroundTasks) -> Self {
+    fn new(tasks: TaskRuntime) -> Self {
         let (wake_tx, rx) = flume::bounded(1);
         let watched = tasks.clone();
         let notifier = smol::spawn(async move {

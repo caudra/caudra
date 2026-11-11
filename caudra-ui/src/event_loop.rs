@@ -960,7 +960,7 @@ impl SessionRuntime {
 
     fn shutdown_quiescent(&self) -> bool {
         SessionStatus::of(&self.app) == SessionStatus::Idle
-            && self.handles.active_background_tasks() == 0
+            && self.handles.background_tasks_to_settle() == 0
             && self.app.shell.active_ids().is_empty()
             && self.handles.agent_rx.is_empty()
             && self.shell_rx.is_empty()

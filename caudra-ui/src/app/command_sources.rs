@@ -93,12 +93,11 @@ impl App {
     }
 
     fn shell_values(&self) -> Vec<SourceValue> {
-        let Some(runtime) = self.background.as_ref() else {
+        let Some(runtime) = self.session_tasks() else {
             return Vec::new();
         };
         runtime
-            .shells()
-            .snapshot()
+            .shells_snapshot()
             .executions
             .iter()
             .map(|view| {

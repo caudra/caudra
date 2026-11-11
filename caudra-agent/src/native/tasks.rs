@@ -25,13 +25,16 @@ use super::project::Project;
 use super::unproject::FromWire;
 use crate::background::{
     BackgroundTasks, SessionWork, ShellLive, ShellOutputView, ShellSnapshot, ShellView,
-    TaskHistoryPage, TaskSnapshot,
+    TaskHistoryPage, TaskSnapshot, asks_a_person,
 };
 use crate::session::control::TaskControl;
-use crate::types::{SharedBuf, SnapshotLine, TaskCard, ToolOutput};
+use crate::types::{
+    BACKGROUND_EVENT_RUN_ID, Envelope, SharedBuf, SnapshotLine, TaskCard, ToolOutput,
+};
 
 /// Why the host read no output for a shell command a remote tab named.
 pub const UNKNOWN_SHELL: &str = "unknown shell execution";
+const CANCELLING: &str = "cancelling";
 
 /// Whether the session's tasks run, settle, or stopped for good.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -569,6 +572,52 @@ impl RemoteTasks {
         Arc::clone(&self.shells_copy().published)
     }
 
+    /// Whether the host's runtime owns `envelope`'s task event, as far as the copy heard: an
+    /// event of a run the copy lists under another invocation or an earlier generation is
+    /// stale, and only a run still going may ask a person. A run the copy has yet to hear of is
+    /// new, so it owns its events.
+    pub fn owns_event(&self, envelope: &Envelope) -> bool {
+        self.event_run(envelope).is_some_and(|run| {
+            !asks_a_person(&envelope.event) || run.is_none_or(|card| self.current(&card))
+        })
+    }
+
+    /// Whether `envelope`'s run may still ask a person, as far as the copy heard.
+    pub fn event_is_current(&self, envelope: &Envelope) -> bool {
+        self.event_run(envelope)
+            .is_some_and(|run| run.is_none_or(|card| self.current(&card)))
+    }
+
+    /// The run the copy lists for `envelope`'s task event, `Some(None)` for one it has yet to
+    /// hear of, and `None` for an event no run of this session owns.
+    fn event_run(&self, envelope: &Envelope) -> Option<Option<TaskCard>> {
+        let origin = envelope.task.as_ref()?;
+        if envelope.run_id != BACKGROUND_EVENT_RUN_ID || origin.session_id != self.0.session {
+            return None;
+        }
+        let copied = self.0.sections.load();
+        let sections = &copied.sections;
+        let latest = sections
+            .resident
+            .iter()
+            .rfind(|card| card.task_id == origin.task_id)
+            .or_else(|| copied.snapshot.card(&origin.task_id));
+        match latest {
+            None => Some(None),
+            Some(card)
+                if card.invocation_id == origin.invocation_id
+                    && card.generation == sections.generation =>
+            {
+                Some(Some(card.clone()))
+            }
+            Some(_) => None,
+        }
+    }
+
+    fn current(&self, card: &TaskCard) -> bool {
+        card.active() && card.state != CANCELLING && !self.work().unavailable
+    }
+
     /// Reads a settled command's output from the host, once, as a local tab loads what an
     /// earlier runtime kept.
     pub fn load_output(&self, execution_id: &str) {
@@ -670,7 +719,7 @@ mod tests {
     use super::*;
     use crate::StoredSession;
     use crate::session::control::{ControlError, TaskFuture, TaskOperation, TaskTarget};
-    use crate::types::TextOutput;
+    use crate::types::{AgentEvent, TaskProvenance, TextOutput};
 
     const TASK: &str = "quiet-amber-heron";
     const FIRST: &str = "first-invocation";
@@ -686,6 +735,8 @@ mod tests {
     const ASKED_TWICE: &str = "a read still out must not be asked again";
     const UNREAD: &str = "the copy must show what the host read";
     const NOT_ASKED: &str = "the fake host answers no stop or kill";
+    const SUCCEEDED: &str = "succeeded";
+    const OWNED_WRONG: &str = "a copy must own the task events its host's runtime owns";
 
     fn record(invocation: &str, sequence: u64) -> TaskRecord {
         TaskRecord {
@@ -888,6 +939,69 @@ mod tests {
                 (copy.active_count(), copy.generation(), copy.work()),
                 (host.active_count(), host.generation(), host.work()),
                 "{DIVERGED}"
+            );
+        });
+    }
+
+    /// R-4CTASKARCHIVE: a remote tab takes the task events a tab of the host takes.
+    #[test_case(NEXT, false, false, false, true ; "the_latest_run")]
+    #[test_case(FIRST, false, false, false, false ; "a_run_a_later_one_replaced")]
+    #[test_case(NEXT, false, false, true, false ; "another_sessions_run")]
+    #[test_case(NEXT, true, false, false, true ; "a_running_run_asking")]
+    #[test_case(NEXT, true, true, false, false ; "a_settled_run_asking")]
+    #[test_case(NEXT, false, true, false, true ; "a_settled_runs_report")]
+    fn a_copy_owns_the_task_events_its_host_owns(
+        invocation: &str,
+        asks: bool,
+        settled: bool,
+        foreign: bool,
+        owned: bool,
+    ) {
+        smol::block_on(async {
+            let (_temp, host) = runtime().await;
+            host.hold_for_test(record(FIRST, 1));
+            let latest = record(NEXT, 2);
+            host.hold_for_test(match settled {
+                true => TaskRecord {
+                    state: SUCCEEDED.into(),
+                    ..latest
+                },
+                false => latest,
+            });
+            let copy = RemoteTasks::new(
+                host.session_id(),
+                Arc::clone(copy(Vec::new()).tasks.host()),
+                WireTaskSections::of(&host),
+            );
+            let envelope = Envelope {
+                event: match asks {
+                    true => AgentEvent::AuthRequired {
+                        request_id: String::new(),
+                    },
+                    false => AgentEvent::QueueDrained,
+                },
+                subagent: None,
+                run_id: BACKGROUND_EVENT_RUN_ID,
+                workflow: None,
+                task: Some(Arc::new(TaskProvenance {
+                    session_id: match foreign {
+                        true => CaudraId::generate(),
+                        false => host.session_id(),
+                    },
+                    task_id: TASK.into(),
+                    invocation_id: invocation.into(),
+                })),
+            };
+
+            assert_eq!(
+                (copy.owns_event(&envelope), host.owns_event(&envelope)),
+                (owned, owned),
+                "{OWNED_WRONG}"
+            );
+            assert_eq!(
+                copy.event_is_current(&envelope),
+                host.event_is_current(&envelope),
+                "{OWNED_WRONG}"
             );
         });
     }

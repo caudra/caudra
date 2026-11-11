@@ -503,6 +503,16 @@ impl ShellModal {
         self.live.poll(latest)
     }
 
+    /// The execution, or background job invocation, whose live output the details page shows.
+    pub(crate) fn following(&self) -> Option<&str> {
+        let item = find(&self.picker, &self.page.as_ref()?.id)?;
+        item.live()?;
+        Some(match &item.source {
+            ShellSource::Foreground(view) => &view.record.execution_id,
+            ShellSource::Background { task, .. } => &task.invocation_id,
+        })
+    }
+
     pub fn scroll(&mut self, delta: i32) {
         match &mut self.page {
             Some(page) => page.scroll.scroll(delta),

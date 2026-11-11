@@ -43,6 +43,7 @@ use crate::repaint::Dirty;
 use crate::{AppSession, PermissionAuthorityBinding, PermissionAuthoritySession};
 
 use super::App;
+use super::session_tasks::{SessionTasks, TaskRuntime};
 use super::workbench_styles;
 
 const PERMISSION_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1123,10 +1124,13 @@ impl App {
             .permissions
             .get(&decision.request_id)
             .cloned();
-        let background = self.background.clone();
+        let runtime = self.session_tasks().map(SessionTasks::held);
         self.permission_job_for(manager, None, true, move |manager| {
             if let Some(origin) = task
-                && !super::tasks::task_response_current(background.as_ref(), &origin)
+                && !super::tasks::task_response_current(
+                    runtime.as_ref().map(TaskRuntime::view),
+                    &origin,
+                )
             {
                 return Ok(PermissionReply::Answered {
                     request: decision.request_id,

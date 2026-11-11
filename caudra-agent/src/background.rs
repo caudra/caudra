@@ -1493,8 +1493,9 @@ impl BackgroundTasks {
         self.lock().generation
     }
 
-    #[cfg(test)]
-    pub(crate) fn hold_for_test(&self, record: TaskRecord) {
+    /// Lists `record` as resident without saving it and tells whoever listens.
+    #[cfg(debug_assertions)]
+    pub fn hold_for_test(&self, record: TaskRecord) {
         self.lock()
             .records
             .insert(record.invocation_id.clone(), record);
@@ -2034,17 +2035,8 @@ impl BackgroundTasks {
 
     pub fn owns_event(&self, envelope: &Envelope) -> bool {
         let state = self.lock();
-        self.event_record(&state, envelope).is_some_and(|record| {
-            !matches!(
-                envelope.event,
-                AgentEvent::Question(_)
-                    | AgentEvent::QuestionClosed { .. }
-                    | AgentEvent::QuestionResolved { .. }
-                    | AgentEvent::PermissionRequest(_)
-                    | AgentEvent::PermissionRequestUpdated(_)
-                    | AgentEvent::AuthRequired { .. }
-            ) || current_event(&state, record)
-        })
+        self.event_record(&state, envelope)
+            .is_some_and(|record| !asks_a_person(&envelope.event) || current_event(&state, record))
     }
 
     pub fn event_is_current(&self, envelope: &Envelope) -> bool {
@@ -3914,6 +3906,19 @@ fn eligible(record: &TaskRecord, generation: u64) -> bool {
 /// what its own jobs report, or it would wait on them forever.
 fn wakes_held(state: &State, owner: &JobOwner) -> bool {
     state.wakes_paused && *owner == JobOwner::Main
+}
+
+/// Whether `event` asks a person something, which only a run still going may.
+pub(crate) fn asks_a_person(event: &AgentEvent) -> bool {
+    matches!(
+        event,
+        AgentEvent::Question(_)
+            | AgentEvent::QuestionClosed { .. }
+            | AgentEvent::QuestionResolved { .. }
+            | AgentEvent::PermissionRequest(_)
+            | AgentEvent::PermissionRequestUpdated(_)
+            | AgentEvent::AuthRequired { .. }
+    )
 }
 
 fn current_event(state: &State, record: &TaskRecord) -> bool {

@@ -1,12 +1,9 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use caudra_agent::{
-    TaskCard, Tracked,
-    background::{BackgroundTasks, TaskHistoryPage},
-};
+use caudra_agent::{TaskCard, Tracked, background::TaskHistoryPage};
 use caudra_storage::{
-    background::{BackgroundCursor, JobKind, MAX_HISTORY_PAGE},
+    background::{BackgroundCursor, JobKind},
     id::CaudraId,
 };
 
@@ -16,6 +13,7 @@ use crate::repaint::Dirty;
 
 use super::App;
 use super::decisions::load_engine_decisions;
+use super::session_tasks::SessionTasks;
 use super::tasks::{MAIN_TASK_ID, TaskOutcome};
 
 type HistoryLoad<T> = smol::Task<Result<T, String>>;
@@ -47,7 +45,7 @@ impl TaskHistory {
         self.transcript = None;
     }
 
-    fn bind(&mut self, runtime: &BackgroundTasks) {
+    fn bind(&mut self, runtime: SessionTasks<'_>) {
         let owner = (runtime.session_id(), runtime.generation());
         if self.owner != Some(owner) {
             let cached_chat = self
@@ -62,7 +60,7 @@ impl TaskHistory {
         }
     }
 
-    fn bound_to(&self, runtime: &BackgroundTasks) -> bool {
+    fn bound_to(&self, runtime: SessionTasks<'_>) -> bool {
         self.owner == Some((runtime.session_id(), runtime.generation()))
     }
 
@@ -71,7 +69,7 @@ impl TaskHistory {
         [self.cards.stamp(), self.detail.stamp()]
     }
 
-    pub(super) fn cards(&self, runtime: &BackgroundTasks) -> Vec<TaskCard> {
+    pub(super) fn cards(&self, runtime: SessionTasks<'_>) -> Vec<TaskCard> {
         let mut cards = runtime.list();
         if !self.bound_to(runtime) {
             return cards;
@@ -97,7 +95,7 @@ impl TaskHistory {
 
     /// The card [`Self::cards`] lists first for `task_id`, without copying the
     /// rest.
-    fn card(&self, runtime: &BackgroundTasks, task_id: &str) -> Option<TaskCard> {
+    fn card(&self, runtime: SessionTasks<'_>, task_id: &str) -> Option<TaskCard> {
         let snapshot = runtime.snapshot();
         let listed = snapshot.card(task_id);
         if !self.bound_to(runtime) {
@@ -125,17 +123,18 @@ fn refined_by(card: &TaskCard, detail: &TaskCard) -> bool {
 
 impl App {
     pub(super) fn load_archived_chat(&mut self, id: &str) -> bool {
-        let Some(runtime) = self.background.clone() else {
+        let Some(runtime) = self.session_tasks().map(SessionTasks::held) else {
             return false;
         };
+        let runtime = runtime.view();
         let Some(card) = self
             .task_history
-            .card(&runtime, id)
+            .card(runtime, id)
             .filter(|card| card.kind == JobKind::Agent && !card.active())
         else {
             return false;
         };
-        self.task_history.bind(&runtime);
+        self.task_history.bind(runtime);
         let focus = self.chats[self.active_chat]
             .task_id()
             .map_or(MAIN_TASK_ID, |id| id.as_ref())
@@ -149,13 +148,12 @@ impl App {
             .show_decisions
             .then(|| (self.storage.clone(), self.state.session.id));
         let task_id = id.to_owned();
-        let invocation = card.invocation_id.clone();
+        let transcript = runtime.transcript(card.invocation_id.clone());
         self.task_history.transcript = Some((
             id.to_owned(),
             focus,
             smol::spawn(async move {
-                runtime.record_invocation(&invocation).await?;
-                let history = runtime.transcript(&invocation).await?.unwrap_or_default();
+                let history = transcript.await?.unwrap_or_default();
                 smol::unblock(move || {
                     let items = crate::history_items(&history);
                     let rows = decisions
@@ -189,29 +187,34 @@ impl App {
     }
 
     pub(super) fn load_task_status(&mut self, id: &str) {
-        let Some(runtime) = self.background.clone() else {
+        let Some(runtime) = self.session_tasks().map(SessionTasks::held) else {
             return;
         };
-        self.task_history.bind(&runtime);
-        let id = id.to_owned();
-        self.task_history.lookup = Some((
-            self.task_picker.selected_id(),
-            smol::spawn(async move { runtime.status_async(&id).await }),
-        ));
+        let status = runtime.view().status(id.to_owned());
+        self.task_history.bind(runtime.view());
+        self.task_history.lookup = Some((self.task_picker.selected_id(), smol::spawn(status)));
+    }
+
+    /// Whether a read of the task archive is still out.
+    #[cfg(test)]
+    pub(super) fn task_history_pending(&self) -> bool {
+        self.task_history.page.is_some()
+            || self.task_history.lookup.is_some()
+            || self.task_history.detail_request.is_some()
+            || self.task_history.transcript.is_some()
     }
 
     pub(super) fn task_history_cards(&self) -> Vec<TaskCard> {
-        self.background
-            .as_ref()
+        self.session_tasks()
             .map(|runtime| self.task_history.cards(runtime))
             .unwrap_or_default()
     }
 
     pub(super) fn load_task_history(&mut self, older: bool) {
-        let Some(runtime) = self.background.clone() else {
+        let Some(runtime) = self.session_tasks().map(SessionTasks::held) else {
             return;
         };
-        self.task_history.bind(&runtime);
+        self.task_history.bind(runtime.view());
         if self.task_history.page.is_some() {
             return;
         }
@@ -223,16 +226,15 @@ impl App {
         } else {
             None
         };
-        self.task_history.page = Some(smol::spawn(async move {
-            runtime.history_page(before, MAX_HISTORY_PAGE).await
-        }));
+        self.task_history.page = Some(smol::spawn(runtime.view().history_page(before)));
     }
 
     pub(super) fn poll_task_history(&mut self) -> Dirty {
-        let Some(runtime) = self.background.clone() else {
+        let Some(held) = self.session_tasks().map(SessionTasks::held) else {
             return Dirty::NO;
         };
-        self.task_history.bind(&runtime);
+        let runtime = held.view();
+        self.task_history.bind(runtime);
         let mut dirty = Dirty::NO;
         if self
             .task_history
@@ -384,7 +386,7 @@ impl App {
             }
         }
         if let Some(id) = selected
-            && let Some(card) = self.task_history.card(&runtime, &id)
+            && let Some(card) = self.task_history.card(runtime, &id)
         {
             let revision = runtime.snapshot().revision();
             let read = self.task_history.detail_revision == Some(revision)
@@ -415,10 +417,8 @@ impl App {
             if !loaded && !loading && self.task_history.detail_requested.as_ref() != Some(&id) {
                 let requested = id.clone();
                 self.task_history.detail_requested = Some(id.clone());
-                self.task_history.detail_request = Some((
-                    id,
-                    smol::spawn(async move { runtime.status_async(&requested).await }),
-                ));
+                self.task_history.detail_request =
+                    Some((id, smol::spawn(runtime.status(requested))));
             }
         }
         dirty | self.refresh_task_picker()
@@ -533,11 +533,7 @@ mod tests {
     }
 
     async fn flush(app: &mut App) {
-        while app.task_history.page.is_some()
-            || app.task_history.lookup.is_some()
-            || app.task_history.detail_request.is_some()
-            || app.task_history.transcript.is_some()
-        {
+        while app.task_history_pending() {
             let _ = app.poll_task_history();
             yield_now().await;
         }

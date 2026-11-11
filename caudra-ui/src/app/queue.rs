@@ -19,6 +19,7 @@ use caudra_automation::event::StartedBy;
 use caudra_providers::{HistoryItemKind, ImageSource};
 use caudra_storage::id::CaudraId;
 
+use super::session_tasks::SessionTasks;
 use super::{Action, App, Status};
 
 use caudra_agent::session::session_queue::SessionQueue;
@@ -978,10 +979,7 @@ impl App {
             self.hold_plan_submission(Some(PendingPlanSubmission {
                 submission: PlanSubmissionSource::Queued(id),
                 session: self.state.session.id,
-                generation: self
-                    .background
-                    .as_ref()
-                    .map(|background| background.generation()),
+                generation: self.session_tasks().map(SessionTasks::generation),
             }));
             self.mode_submission.open();
             return Vec::new();
@@ -1568,10 +1566,7 @@ impl App {
                 self.hold_plan_submission(Some(PendingPlanSubmission {
                     submission: PlanSubmissionSource::Draft(submission),
                     session: self.state.session.id,
-                    generation: self
-                        .background
-                        .as_ref()
-                        .map(|background| background.generation()),
+                    generation: self.session_tasks().map(SessionTasks::generation),
                 }));
                 self.mode_submission.open();
                 Vec::new()
@@ -1620,11 +1615,7 @@ impl App {
             return Vec::new();
         }
         if pending.session != self.state.session.id
-            || pending.generation
-                != self
-                    .background
-                    .as_ref()
-                    .map(|background| background.generation())
+            || pending.generation != self.session_tasks().map(SessionTasks::generation)
         {
             self.flash(MODE_DECISION_STALE.into());
             return Vec::new();

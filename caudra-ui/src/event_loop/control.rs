@@ -1265,8 +1265,10 @@ impl SessionRuntime {
     }
 
     pub(super) fn cancel_task(&mut self, task_id: String) {
-        if let Some(background) = self.handles.background()
-            && let Some(task) = background.resident_status(&task_id)
+        if let Some(task) = self
+            .app
+            .session_tasks()
+            .and_then(|tasks| tasks.resident_status(&task_id))
         {
             self.app.kill_task(&task);
             return;
