@@ -17,6 +17,8 @@ const PATCH = "v1.0.1"
 const TWO_FILES = "Add x and y"
 const OLDER = "Older Commit (→)"
 const NEWER = "Newer Commit (←)"
+/** How long a finger rests before it lifts so the page reads no flick, past the pager's 100 ms velocity window. */
+const STILL_FINGER_MS = 250
 const HOSTED_REMOTE = "https://github.com/example/demo.git"
 const OPEN_ON_HOST = "Open on github.com"
 const SHALLOW_DEPTH = "2"
@@ -307,15 +309,28 @@ test("a commit opens in a tab of its own, with every file's diff, its parents an
   await expect(header).toContainText(MERGE)
   await stepsTo(NEWER, () => page.keyboard.press("ArrowLeft"), commitTab, mergeTab)
   if (info.project.use.hasTouch) {
-    const swipe = async (from: number, to: number) => {
-      const box = (await header.boundingBox())!
-      const cdp = await page.context().newCDPSession(page)
-      for (const [type, x] of [["touchStart", from], ["touchMove", (from + to) / 2], ["touchMove", to], ["touchEnd", to]] as const)
-        await cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x: box.x + box.width * x, y: box.y + box.height / 2, id: 1 }] })
-      await cdp.detach()
+    const box = (await header.boundingBox())!
+    const cdp = await page.context().newCDPSession(page)
+    const touch = (type: "touchStart" | "touchMove" | "touchEnd", x = 0) =>
+      cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x: box.x + box.width * x, y: box.y + box.height / 2, id: 1 }] })
+    const hold = async (...xs: number[]) => {
+      await touch("touchStart", xs[0])
+      for (const x of xs.slice(1)) await touch("touchMove", x)
     }
-    await stepsTo(OLDER, () => swipe(0.8, 0.2), mergeTab, commitTab)
-    await stepsTo(NEWER, () => swipe(0.2, 0.8), commitTab, mergeTab)
+    const peek = page.getByTestId("commit-peek")
+
+    await expect(header.getByRole("button", { name: OLDER, exact: true })).toBeEnabled()
+    await hold(0.8, 0.75, 0.65, 0.55)
+    await expect(peek.filter({ hasText: MERGE })).toBeInViewport()
+    await page.screenshot({ path: info.outputPath("mid-drag.png") })
+    await page.waitForTimeout(STILL_FINGER_MS)
+    await touch("touchEnd")
+    await expect(peek).toHaveCount(0)
+    await expect(commitTab).toHaveAttribute("aria-selected", "true")
+
+    await stepsTo(OLDER, async () => { await hold(0.8, 0.6, 0.4, 0.2); await touch("touchEnd") }, mergeTab, commitTab)
+    await stepsTo(NEWER, async () => { await hold(0.2, 0.4, 0.6, 0.8); await touch("touchEnd") }, commitTab, mergeTab)
+    await cdp.detach()
   }
   const file = (path: string) => page.getByRole("region", { name: path, exact: true }).filter({ visible: true })
   await expect(file("x.ts").getByLabel("Diff for x.ts")).toBeVisible()

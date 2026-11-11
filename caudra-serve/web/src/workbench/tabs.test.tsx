@@ -58,7 +58,7 @@ function onlineStore(): AppStore {
 
 function host(draft: string, unserved = false) {
   const document: Document = { path: PATH, snapshot: { kind: "text", contents: "# Saved", hash: "h1" }, draft, saving: false, issue: null, error: null }
-  const workbench = { documents: { [PATH]: document }, status: STATUS, batch: { sequence: 0, paths: new Set(), git: false, all: false }, includeIgnored: false, unserved, save: async () => undefined, update: () => undefined, read: async () => undefined }
+  const workbench = { documents: { [PATH]: document }, status: STATUS, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, includeIgnored: false, unserved, save: async () => undefined, update: () => undefined, read: async () => undefined }
   const client = { worktreeId: WORKTREE.worktree, diff: () => new Promise(() => undefined) }
   publishWorkbench(KEY, { worktree: {}, client, workbench } as unknown as HostedWorkbench)
 }
@@ -130,7 +130,7 @@ test("a renamed file's diff reads its old side at the path it left, and unstagin
   const tab: Extract<WorktreeTab, { kind: "diff" }> = { ...STAGED, path: "b.ts", from: "a.ts" }
   const diff = mock((_query: object) => new Promise(() => undefined))
   const unstage = mock(async (_paths: string[]) => undefined)
-  const workbench = { documents: {}, status: { ...STATUS, staged: [{ path: "b.ts", from: "a.ts", status: "R" }] }, batch: { sequence: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
+  const workbench = { documents: {}, status: { ...STATUS, staged: [{ path: "b.ts", from: "a.ts", status: "R" }] }, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
   publishWorkbench(KEY, { worktree: {}, client: { worktreeId: WORKTREE.worktree, diff, unstage }, workbench } as unknown as HostedWorkbench)
   await mount(store, <DiffTab id={tabId(tab)} tab={tab} />)
 

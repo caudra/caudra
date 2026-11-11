@@ -22,7 +22,7 @@ import { worktreeRefOf } from "../../use-worktree"
 import { useCommitDetail } from "../commit-detail"
 import { syncState } from "../model"
 import { Action, GitOutputPanel } from "../parts"
-import { remoteActions, useGitMoved, useGitRunner, useRefs } from "../use-git"
+import { remoteActions, useGitRunner, useRefs } from "../use-git"
 import { useInWorktree } from "../working-tree"
 import { changesetOf, commitActions, fileCommands } from "../graph/actions"
 import { ROW_HEIGHT } from "../graph/lanes"
@@ -69,8 +69,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const git = useGitRunner(hosted)
   const refs = useRefs(client, workbench.batch, git.generation)
   const [query, setQuery] = useState<GraphQuery>(AUTO_SOURCE)
-  const moved = useGitMoved(workbench.batch)
-  const graph = useGraph(client, query, `${moved}:${git.generation}`)
+  const graph = useGraph(client, query, `${workbench.batch.moved}:${git.generation}`)
   const graphs = useMemo(() => graph.items.map(itemGraph), [graph.items])
   const graphWidth = useMemo(() => graphs.reduce((widest, row) => Math.max(widest, row.width), 0), [graphs])
   const keys = useMemo(() => graph.items.map(itemKey), [graph.items])

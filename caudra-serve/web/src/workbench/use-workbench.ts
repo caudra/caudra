@@ -15,10 +15,11 @@ const DRAFT_BACKUP_DELAY = 300
 const UNSERVED: ReadonlySet<number> = new Set([403, 404])
 
 /** What the watch last told: the paths that changed, whether the
- * repository's own state moved, and whether anything may have changed. */
-export type Batch = { sequence: number; paths: ReadonlySet<string>; git: boolean; all: boolean }
+ * repository's own state moved, and whether anything may have changed.
+ * `moved` is the sequence of the last batch that said the repository moved. */
+export type Batch = { sequence: number; moved: number; paths: ReadonlySet<string>; git: boolean; all: boolean }
 
-const FIRST_BATCH: Batch = { sequence: 0, paths: new Set(), git: true, all: true }
+const FIRST_BATCH: Batch = { sequence: 0, moved: 0, paths: new Set(), git: true, all: true }
 
 /** The tree, status and open files of the worktree `key` names, with drafts
  * kept in this tab's session storage under that key. While `active`, a watch
@@ -177,7 +178,7 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
         const changed = new Set(paths)
         if (all || changed.size > 0) void refresh(all ? undefined : changed)
         for (const path of Object.keys(docs.current)) if (all || changed.has(path)) void read(path)
-        setBatch(previous => ({ sequence: previous.sequence + 1, paths: changed, git, all }))
+        setBatch(previous => ({ sequence: previous.sequence + 1, moved: git || all ? previous.sequence + 1 : previous.moved, paths: changed, git, all }))
         all = false
         git = false
         paths.clear()

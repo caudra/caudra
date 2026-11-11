@@ -84,7 +84,7 @@ async function mount(conflict: FileConflict, resolve: (request: ResolveRequest) 
     read: mock(async () => undefined),
     update: mock(() => undefined),
   }
-  const workbench = { documents: { [PATH]: file }, status: null, batch: { sequence: 0, paths: new Set(), git: false, all: false }, read: fakes.read, update: fakes.update, settle: async () => undefined }
+  const workbench = { documents: { [PATH]: file }, status: null, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, read: fakes.read, update: fakes.update, settle: async () => undefined }
   publishWorkbench(KEY, { worktree: {}, client: { worktreeId: WORKTREE.worktree, conflict: fakes.conflict, resolve: fakes.resolve }, workbench } as unknown as HostedWorkbench)
   const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
   await router.load()

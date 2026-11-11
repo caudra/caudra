@@ -13,6 +13,7 @@ type Walk = { ids: string[]; next: number | null; pages: number; reading: Promis
 type History = { moved: number; walks: Record<Source, Walk> }
 
 const NONE: Neighbours = { newer: null, older: null }
+const MISSING = "missing"
 const histories = new WeakMap<Client, History>()
 
 const walk = (): Walk => ({ ids: [], next: 0, pages: 0, reading: null })
@@ -43,19 +44,36 @@ export async function commitNeighbours(client: Client, id: string, moved: number
   const history = historyOf(client, moved)
   for (const source of SOURCES) {
     const walk = history.walks[source]
-    for (;;) {
-      const index = walk.ids.indexOf(id)
-      const complete = walk.next === null || walk.pages >= MAX_SEEK_PAGES
-      if (index >= 0 && (index + 1 < walk.ids.length || complete)) return { newer: walk.ids[index - 1] ?? null, older: walk.ids[index + 1] ?? null }
-      if (complete) break
+    for (let found = find(walk, id); found !== MISSING; found = find(walk, id)) {
+      if (found) return found
       await readPage(client, source, walk)
     }
   }
   return NONE
 }
 
-/** The neighbours of commit `id`, read while `enabled`, else null, as
- * while they load or when they could not be read. */
+/** The neighbours of `id` in what `walk` read so far, null when it must read
+ * on to tell, or `MISSING` when it read all it will without finding it. */
+function find(walk: Walk, id: string): Neighbours | typeof MISSING | null {
+  const index = walk.ids.indexOf(id)
+  const complete = walk.next === null || walk.pages >= MAX_SEEK_PAGES
+  if (index >= 0 && (index + 1 < walk.ids.length || complete)) return { newer: walk.ids[index - 1] ?? null, older: walk.ids[index + 1] ?? null }
+  return complete ? MISSING : null
+}
+
+/** The neighbours of `id` if the pages read since git last moved already tell them. */
+export function knownNeighbours(client: Client, id: string, moved: number): Neighbours | null {
+  const history = histories.get(client)
+  if (history?.moved !== moved) return null
+  for (const source of SOURCES) {
+    const found = find(history.walks[source], id)
+    if (found !== MISSING) return found
+  }
+  return NONE
+}
+
+/** The neighbours of commit `id`, read while `enabled`. Null while they
+ * load or when they could not be read, unless pages read before tell them. */
 export function useCommitNeighbours(client: Client, id: string, moved: number, enabled: boolean): Neighbours | null {
   const key = `${moved}:${id}`
   const [state, setState] = useState<{ key: string; neighbours: Neighbours } | null>(null)
@@ -65,5 +83,5 @@ export function useCommitNeighbours(client: Client, id: string, moved: number, e
     commitNeighbours(client, id, moved).then(neighbours => { if (live) setState({ key, neighbours }) }, () => undefined)
     return () => { live = false }
   }, [client, id, moved, enabled, key])
-  return state?.key === key ? state.neighbours : null
+  return state?.key === key ? state.neighbours : knownNeighbours(client, id, moved)
 }

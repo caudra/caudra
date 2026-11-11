@@ -2,7 +2,7 @@ import { expect, mock, test } from "bun:test"
 
 import type { Client } from "../commit-detail"
 import type { GitGraph, GraphQuery } from "../../schema"
-import { commitNeighbours } from "./history"
+import { commitNeighbours, knownNeighbours } from "./history"
 
 type Row = GitGraph["layout"]["rows"][number]
 
@@ -62,4 +62,19 @@ test("the graph is read once until git moves, and again after", async () => {
 
   await commitNeighbours(graphClient, "b", 1)
   expect(graph).toHaveBeenCalledTimes(2)
+})
+
+test("neighbours are known at once from the pages read since git last moved, and only then", async () => {
+  const { client: graphClient } = client({ auto: [page(["a", "b", "c"], null)] })
+  expect(knownNeighbours(graphClient, "b", 0)).toBeNull()
+
+  await commitNeighbours(graphClient, "a", 0)
+  expect(knownNeighbours(graphClient, "b", 0)).toEqual({ newer: "a", older: "c" })
+  expect(knownNeighbours(graphClient, "b", 1)).toBeNull()
+})
+
+test("the last commit read so far has no known neighbours until the next page", async () => {
+  const { client: graphClient } = client({ auto: [page(["a", "b"], 2), page(["c"], null)] })
+  await commitNeighbours(graphClient, "a", 0)
+  expect(knownNeighbours(graphClient, "b", 0)).toBeNull()
 })

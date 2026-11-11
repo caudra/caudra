@@ -119,21 +119,11 @@ export function remoteActions(client: Client, run: GitRunner["run"], sync: Sync)
 
 export type RemoteActions = ReturnType<typeof remoteActions>
 
-/** Whether `batch` says the repository's own state may have moved. */
-export const gitMoved = (batch: Batch) => batch.git || batch.all
-
-/** The sequence of the last batch that said the repository moved. */
-export function useGitMoved(batch: Batch): number {
-  const [moved, setMoved] = useState(batch.sequence)
-  if (moved !== batch.sequence && gitMoved(batch)) setMoved(batch.sequence)
-  return moved
-}
-
 /** The branches, tags and upstream, read again whenever the watch says the
  * repository moved or the panel ran an operation. */
 export function useRefs(client: Client, batch: Batch, generation: number) {
   const [refs, setRefs] = useState<GitRefs | null>(null)
-  const moved = useGitMoved(batch)
+  const { moved } = batch
   useEffect(() => {
     let disposed = false
     client.refs().then(next => { if (!disposed) setRefs(next) }, () => undefined)

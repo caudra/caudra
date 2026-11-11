@@ -13,7 +13,7 @@ import { worktreeRefOf } from "../../use-worktree"
 import { FileViewAction, GRAPH_VIEW, useFileView, viewLabel } from "../file-view"
 import { changeRows, syncState, toggled, type ChangeRow } from "../model"
 import { Action, Section } from "../parts"
-import { remoteActions, useGitMoved, type GitRunner } from "../use-git"
+import { remoteActions, type GitRunner } from "../use-git"
 import { useInWorktree } from "../working-tree"
 import { changesetFiles, changesetOf, commitActions, fileCommands, type Changeset } from "./actions"
 import { laneLines, LANE_WIDTH, ROW_HEIGHT, type RowGraph } from "./lanes"
@@ -35,8 +35,7 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
   const { client, workbench, worktree } = hosted
   const openInTab = useOpenInTab()
   const [query, setQuery] = useState<GraphQuery>(AUTO_SOURCE)
-  const moved = useGitMoved(workbench.batch)
-  const graph = useGraph(client, query, `${moved}:${git.generation}`)
+  const graph = useGraph(client, query, `${workbench.batch.moved}:${git.generation}`)
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set())
   const [details, setDetails] = useState<Record<string, Detail>>({})
   const [closed, setClosed] = useState<Record<string, ReadonlySet<string>>>({})
