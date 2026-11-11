@@ -202,6 +202,8 @@ impl AsyncRead for Channel {
             return Poll::Ready(Ok(count));
         }
         if matches!(self.eof, EndOfStream::Reading) {
+            #[cfg(debug_assertions)]
+            crate::testing::began_awaiting_close_advisory(self.id());
             let liveness = self.liveness.clone();
             self.eof = EndOfStream::Waiting(Box::pin(async move {
                 liveness.close_deadline().await;

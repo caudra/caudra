@@ -7,6 +7,8 @@ pub mod identity;
 pub mod invitation;
 mod link;
 mod secure;
+#[cfg(debug_assertions)]
+pub mod testing;
 pub mod transport;
 pub mod trust;
 
