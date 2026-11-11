@@ -11,7 +11,7 @@ use caudra_storage::tool_outputs::ToolOutputRef;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::payload::WireBufferSnapshot;
+use super::payload::{WireBufferSnapshot, WireLarge};
 use super::project::Project;
 use crate::code::output::{
     CodeCall, CodeCallStatus, CodeOutcome, CodeOutput, CodeProgressEvent, HostedResult,
@@ -197,20 +197,62 @@ wire_struct!(WireToolStart from ToolStartEvent {
     output: Option<WireToolOutput>,
 });
 
-wire_struct!(WireToolDone from ToolDoneEvent {
-    id: String,
-    tool: String,
-    output: WireToolOutput,
-    is_error: bool,
-    annotation: Option<String>,
-    written_path: Option<String>,
-    written_paths: Vec<String>,
-    remote_written_paths: bool,
-    output_ref: Option<ToolOutputRef>,
-    output_limits: Option<WireToolOutputLimits>,
-    model_suffix: Option<String>,
-    model_output: Option<String>,
-    model_output_from_ref: bool,
-    documents: Vec<DocumentSource>,
-    accounting: WireToolAccounting,
-});
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireToolDone {
+    pub id: String,
+    pub tool: String,
+    pub output: WireToolOutput,
+    pub is_error: bool,
+    pub annotation: Option<String>,
+    pub written_path: Option<String>,
+    pub written_paths: Vec<String>,
+    pub remote_written_paths: bool,
+    pub output_ref: Option<ToolOutputRef>,
+    pub output_limits: Option<WireToolOutputLimits>,
+    pub model_suffix: Option<String>,
+    pub model_output: Option<WireLarge<String>>,
+    pub model_output_from_ref: bool,
+    pub documents: Vec<DocumentSource>,
+    pub accounting: WireToolAccounting,
+}
+
+impl Project for ToolDoneEvent {
+    type Wire = WireToolDone;
+
+    fn project(&self) -> WireToolDone {
+        let Self {
+            id,
+            tool,
+            output,
+            is_error,
+            annotation,
+            written_path,
+            written_paths,
+            remote_written_paths,
+            output_ref,
+            output_limits,
+            model_suffix,
+            model_output,
+            model_output_from_ref,
+            documents,
+            accounting,
+        } = self;
+        WireToolDone {
+            id: id.clone(),
+            tool: tool.project(),
+            output: output.project(),
+            is_error: *is_error,
+            annotation: annotation.clone(),
+            written_path: written_path.clone(),
+            written_paths: written_paths.clone(),
+            remote_written_paths: *remote_written_paths,
+            output_ref: output_ref.clone(),
+            output_limits: output_limits.project(),
+            model_suffix: model_suffix.clone(),
+            model_output: model_output.clone().map(WireLarge::Inline),
+            model_output_from_ref: *model_output_from_ref,
+            documents: documents.project(),
+            accounting: accounting.project(),
+        }
+    }
+}

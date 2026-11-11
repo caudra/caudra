@@ -104,11 +104,11 @@ pub use payload::{
     WireBufferSnapshot, WireCacheWarmEpisode, WireCalibration, WireCallStage, WireCompactOutcome,
     WireController, WireConversationMark, WireDecisionFeature, WireDecisionKind, WireDecisionNote,
     WireDelegation, WireDoneReason, WireEngagementSpend, WireEpisodeKind, WireEpisodeOutcome,
-    WireGoalResult, WireGuidanceOrigin, WireHitSamples, WireLearnerActivity, WireLearnerStep,
-    WireLedgerPurpose, WireNoteAnchor, WireNoteOutcome, WirePendingDecision, WirePendingPhase,
-    WireScreeningVerdict, WireSelectedMode, WireSessionGoal, WireSessionSelection,
-    WireSessionStateChange, WireSnapshotLine, WireStoodDown, WireSubagentActivity, WireSubagentEnd,
-    WireSubagentProgress,
+    WireGoalResult, WireGuidanceOrigin, WireHitSamples, WireLarge, WireLearnerActivity,
+    WireLearnerStep, WireLedgerPurpose, WireNoteAnchor, WireNoteOutcome, WirePendingDecision,
+    WirePendingPhase, WireScreeningVerdict, WireSelectedMode, WireSessionGoal,
+    WireSessionSelection, WireSessionStateChange, WireSnapshotLine, WireStoodDown,
+    WireSubagentActivity, WireSubagentEnd, WireSubagentProgress, WireValueChunk, WireValueRef,
 };
 pub use project::Project;
 pub use query::{

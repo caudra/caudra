@@ -22,6 +22,8 @@ pub enum NativeError {
     UnknownMandatory { variant: String },
     #[error("native frame does not decode: {0}")]
     Malformed(#[from] serde_json::Error),
+    #[error("the host no longer holds native value {id}")]
+    Released { id: u64 },
 }
 
 /// Refuses every peer version but this build's own.
