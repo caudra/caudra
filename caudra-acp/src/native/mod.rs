@@ -2,6 +2,7 @@
 //! never reaches ACP or `_caudra`.
 
 mod channel;
+mod client;
 #[cfg(test)]
 mod frozen;
 mod host;
@@ -9,10 +10,12 @@ mod intents;
 mod ledger;
 mod rpc;
 
+pub(crate) use channel::COPY_NOT_SERVED;
 pub use channel::{
     LinkControllers, NATIVE_CHANNEL_FRAME_BYTES, NativeLink, WireChannelFrame, read_frame,
     write_frame,
 };
+pub use client::{OperationIds, attach};
 pub use host::{
     CONTINUATION_ENDED, HostIntents, HostRpc, OperationRegistry, Resolving, UNCOUNTABLE_SPEND,
 };

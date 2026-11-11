@@ -28,6 +28,7 @@ use smol::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use strum::VariantNames;
 
 use super::host::{ChunkSource, HostRpc, OperationRegistry};
+use super::intents::NodeIntents;
 use super::rpc::{WireChunk, WireControlError, WireRead, WireReply, WireRequest};
 use crate::locked;
 use crate::owner::{NativeAttachment, NativeReads};
@@ -39,6 +40,8 @@ const LINK_EVENT_BUDGET: usize = 4 * 1024 * 1024;
 /// The largest frame either end of a native channel takes.
 pub const NATIVE_CHANNEL_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const FRAME_TOO_LARGE: &str = "a native channel frame is over its size limit";
+pub(crate) const COPY_NOT_SERVED: &str =
+    "a copy of a session another host runs is served by that host";
 
 /// One frame the host sends a native client.
 #[derive(Debug, Serialize, Deserialize)]
@@ -126,6 +129,7 @@ impl LinkControllers {
 pub struct NativeLink {
     control: Arc<dyn SessionControl>,
     reads: NativeReads,
+    intents: NodeIntents,
     policy: Option<PolicySource>,
 }
 
@@ -136,11 +140,15 @@ impl NativeLink {
         attachment: NativeAttachment,
         policy: Option<PolicySource>,
     ) -> Result<Self, String> {
-        let NativeAttachment { control, reads, .. } = attachment;
+        let NativeAttachment {
+            control, mut reads, ..
+        } = attachment;
+        let intents = reads.intents.take().ok_or(COPY_NOT_SERVED)?;
         admitted(policy.as_ref(), &reads.permissions)?;
         Ok(Self {
             control,
             reads,
+            intents,
             policy,
         })
     }
@@ -158,6 +166,7 @@ impl NativeLink {
         let Self {
             control,
             reads,
+            intents,
             policy,
         } = self;
         let NativeReads {
@@ -169,7 +178,6 @@ impl NativeLink {
             resources,
             shares,
             permissions,
-            intents,
             ..
         } = reads;
         let encoder = Arc::new(NativeEncoder::new(Arc::new(JoinedSections {

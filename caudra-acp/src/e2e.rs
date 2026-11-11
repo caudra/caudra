@@ -58,6 +58,7 @@ mod automations;
 mod joins;
 mod lifetime;
 mod native;
+mod remote;
 mod reverts;
 mod start_stack;
 mod tab_inputs;

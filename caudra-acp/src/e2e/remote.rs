@@ -1,0 +1,242 @@
+//! A tab that opens a session another host runs, across an in-memory link to that host's
+//! native channel, shows each section the host's own tab shows.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use arc_swap::ArcSwap;
+use caudra_agent::native::{Project, TRANSCRIPT_CHUNK_ITEMS};
+use caudra_agent::session::{ModelSlot, NativeSubscription, SequencedEnvelope};
+use caudra_agent::tools::PathLocks;
+use caudra_agent::types::{AgentEvent, HOST_EVENT_RUN_ID};
+use caudra_agent::{AgentMode, HistorySnapshot, StoredSession};
+use caudra_providers::model::Model;
+use caudra_providers::provider::{BoxFuture, Provider};
+use caudra_providers::{
+    AgentError, CacheKey, Message, ModelInfo, ProviderEvent, RequestOptions, StreamResponse,
+};
+use caudra_storage::StateDir;
+use caudra_storage::id::CaudraId;
+use caudra_storage::sessions::SessionLease;
+use flume::Sender;
+use futures::io::AsyncReadExt;
+use serde_json::Value;
+use smol::{Task, Timer, future};
+
+use super::Host;
+use super::native::PROJECT;
+use crate::lifecycle::STOP_WITHIN;
+use crate::native::{COPY_NOT_SERVED, LinkControllers, NativeLink, OperationIds, attach};
+use crate::owner::NativeAttachment;
+use crate::server::{Open, TabParams};
+use crate::tabs::Publication;
+use crate::test_link::{MemoryLink, native_channels};
+use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC, history_items, permission_manager};
+
+const CONTROLLER: &str = "remote-tab";
+/// Shorter than the link's own cut of a channel left open, so only a channel the tab ended
+/// ends within it.
+const LET_GO_WITHIN: Duration = Duration::from_secs(5);
+const STORED_ITEMS: usize = 2 * TRANSCRIPT_CHUNK_ITEMS + 1;
+const SAID: &str = "said on the host";
+const SHOWN_ONLY: &str = "a remote tab's own model only shows, it never runs";
+const NO_EVENT: &str = "a tab hears the event its session published";
+const SECTION_DIVERGED: &str = "a remote tab must show each section the host's tab shows";
+const STILL_SERVING: &str = "closing a remote tab must let go of its channel";
+const STILL_OPEN: &str = "a remote tab whose channel dropped must see its session close";
+
+/// The model a remote tab shows, which never runs: the host runs the session.
+struct Shown;
+
+impl Provider for Shown {
+    fn stream_message<'a>(
+        &'a self,
+        _: &'a Model,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a Value,
+        _: &'a Sender<ProviderEvent>,
+        _: RequestOptions,
+        _: Option<&'a CacheKey>,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        Box::pin(async {
+            Err(AgentError::Config {
+                message: SHOWN_ONLY.into(),
+            })
+        })
+    }
+
+    fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+/// The host's own tab of a stored session whose transcript takes several chunks, published
+/// for a link to join.
+fn host_tab(host: &Host, cwd: &Path) -> (NativeAttachment, Publication) {
+    let mut session = StoredSession::new(SELECTED_SPEC, &cwd.to_string_lossy());
+    let messages: Vec<Message> = (0..STORED_ITEMS)
+        .map(|index| Message::user(index.to_string()))
+        .collect();
+    session.replace_messages(history_items(&messages));
+    let lease = Arc::new(SessionLease::acquire(&StateDir::resolve().unwrap(), session.id).unwrap());
+    let opener = smol::block_on(host.host.open_native(
+        Open::Attach {
+            session: Box::new(session),
+            lease,
+            cwd: cwd.into(),
+            plan: None,
+        },
+        TabParams::default(),
+    ))
+    .unwrap();
+    let id = session_of(&opener);
+    let publication = smol::block_on(host.host.publisher().publish(id, AgentMode::Build)).unwrap();
+    (opener, publication)
+}
+
+fn session_of(attachment: &NativeAttachment) -> CaudraId {
+    attachment.events.snapshot.session_id.unwrap()
+}
+
+/// What a tab of another process opens `opener`'s session as, across an in-memory link the
+/// host serves on its end until the tab lets go.
+fn remote_tab(host: &Host, opener: &NativeAttachment) -> (NativeAttachment, MemoryLink, Task<()>) {
+    let id = session_of(opener);
+    let joined = smol::block_on(
+        host.host
+            .open_native(Open::Running { session: id }, TabParams::default()),
+    )
+    .unwrap();
+    let link = NativeLink::admit(joined, None).unwrap();
+    let (running, tab_end, host_end) = native_channels(id.to_string());
+    let serving = smol::spawn(async move {
+        let (input, output) = host_end.split();
+        link.serve(
+            &LinkControllers::default(),
+            CONTROLLER.into(),
+            input,
+            output,
+        )
+        .await;
+    });
+    let mut tab = TabParams::default();
+    tab.runtime.model = Some(Arc::new(ArcSwap::from_pointee(ModelSlot {
+        model: Model::from_spec(SELECTED_SPEC).unwrap(),
+        provider: Arc::new(Shown),
+        home: None,
+    })));
+    tab.runtime.permissions = Some(permission_manager());
+    tab.runtime.path_locks = Some(PathLocks::fresh());
+    let (input, output) = tab_end.split();
+    let remote = within(attach(
+        input,
+        output,
+        &tab,
+        Arc::new(OperationIds::default()),
+    ))
+    .unwrap();
+    (remote, running, serving)
+}
+
+fn within<T>(work: impl Future<Output = T>) -> T {
+    smol::block_on(future::or(work, async {
+        Timer::after(FRAME_TIMEOUT).await;
+        panic!("{NO_EVENT}");
+    }))
+}
+
+/// Whether `serving` ended before the link would have cut a channel nobody ended.
+fn let_go(serving: Task<()>) -> bool {
+    smol::block_on(future::or(
+        async {
+            serving.await;
+            true
+        },
+        async {
+            Timer::after(LET_GO_WITHIN).await;
+            false
+        },
+    ))
+}
+
+fn heard(events: &NativeSubscription) -> SequencedEnvelope {
+    within(async { events.recv_sequenced_async().await.expect(NO_EVENT) })
+}
+
+fn history_json(history: &HistorySnapshot) -> Value {
+    serde_json::to_value((
+        history.epoch,
+        history.rewrite_generation,
+        history.messages.as_ref(),
+    ))
+    .unwrap()
+}
+
+/// Every section the host's tab reads, as `attachment` holds it.
+fn sections(attachment: &NativeAttachment, event: &SequencedEnvelope) -> Value {
+    let reads = &attachment.reads;
+    serde_json::json!({
+        "snapshot": reads.events.snapshot().project(),
+        "history": history_json(&reads.shares.history.load()),
+        "effective_model": reads.shares.effective_model_slot.load().project(),
+        "execution_mode": reads.shares.execution_mode.load().project(),
+        "event": (event.sequence, event.epoch, event.envelope.project()),
+    })
+}
+
+#[test]
+fn a_remote_tab_shows_each_section_the_hosts_tab_shows() {
+    super::isolated(|| {
+        let host = Host::for_tabs_with(None, None, STOP_WITHIN, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (opener, _publication) = host_tab(&host, &cwd);
+        let local = opener.reads.events.subscribe_envelopes();
+        let (remote, running, serving) = remote_tab(&host, &opener);
+
+        opener
+            .reads
+            .events
+            .sender(HOST_EVENT_RUN_ID)
+            .send(AgentEvent::TextDelta { text: SAID.into() })
+            .unwrap();
+        let shown_locally = sections(&opener, &heard(&local));
+        let shown_remotely = sections(&remote, &heard(&remote.events));
+        let session = remote.session.unwrap();
+        within(session.close());
+        let let_go = let_go(serving);
+        drop(running);
+        if let Some(session) = opener.session {
+            smol::block_on(session.close());
+        }
+        host.shutdown();
+
+        assert_eq!(shown_remotely, shown_locally, "{SECTION_DIVERGED}");
+        assert!(let_go, "{STILL_SERVING}");
+    });
+}
+
+#[test]
+fn a_remote_tab_whose_channel_dropped_closes_and_is_never_served_on() {
+    super::isolated(|| {
+        let host = Host::for_tabs_with(None, None, STOP_WITHIN, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (opener, _publication) = host_tab(&host, &cwd);
+        let (remote, running, serving) = remote_tab(&host, &opener);
+
+        smol::block_on(serving.cancel());
+        drop(running);
+        let closed = within(async { remote.events.recv_event_async().await.is_err() });
+        let served = NativeLink::admit(remote, None).err();
+        if let Some(session) = opener.session {
+            smol::block_on(session.close());
+        }
+        host.shutdown();
+
+        assert!(closed, "{STILL_OPEN}");
+        assert_eq!(served.as_deref(), Some(COPY_NOT_SERVED));
+    });
+}

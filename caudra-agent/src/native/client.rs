@@ -7,7 +7,10 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
+use caudra_config::ProfileToolPolicy;
+use caudra_providers::RequestOptions;
 use caudra_providers::model::Model;
+use caudra_storage::id::CaudraId;
 use futures_lite::future::Boxed;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -22,10 +25,15 @@ use super::snapshot::{WireBoundaryFrame, WireSnapshot};
 use super::stream::{FRAME_REF_KEY, MirrorError, StreamFrame, WireFrameRef};
 use super::unproject::FromWire;
 use crate::headless::SessionShares;
-use crate::session::{ModelSlot, SessionEvents, SessionSnapshot};
+use crate::session::queue::queue;
+use crate::session::session_queue::SessionQueue;
+use crate::session::{
+    BtwPrompt, ModelSlot, PlanEntry, SaveResponder, SessionEvents, SessionReadResources,
+    SessionResourceSlot, SessionRuntimes, SessionSnapshot, SharedBtwPrompt, ToolsPreviewSource,
+};
 use crate::tools::PathLocks;
 use crate::types::Envelope;
-use crate::{AgentMode, HistorySnapshot};
+use crate::{AgentConfig, AgentMode, HistorySnapshot};
 
 /// Reads what the host holds for the link a copy is kept over, a chunk at a time: `None` once
 /// the host released the value, or rewrote the transcript since the reference was taken.
@@ -37,6 +45,17 @@ pub trait HeldReader: Send + Sync {
         reference: WireTranscriptRef,
         start: usize,
     ) -> Boxed<Option<WireTranscriptChunk>>;
+}
+
+/// What a tab reads of a copied session that only the host's loop drives, as stand-ins that
+/// hold no work: a queue nothing takes from, a side-question prompt that is not ready, an empty
+/// tools preview, runtimes that run nothing, and read resources over the copy's transcript.
+pub struct StandIns {
+    pub queue: SessionQueue,
+    pub btw_prompt: SharedBtwPrompt,
+    pub tools_preview: Arc<ToolsPreviewSource>,
+    pub runtimes: SessionRuntimes,
+    pub resources: SessionResourceSlot,
 }
 
 /// A session as a front end holds it over a native channel.
@@ -89,6 +108,36 @@ impl SessionCopy {
 
     pub fn tab(&self) -> &WireTabSections {
         &self.tab
+    }
+
+    /// Stand-ins for the handles only the host's loop drives, for the session `id` names.
+    pub fn stand_ins(&self, id: CaudraId) -> StandIns {
+        let shown = self.shares.model_slot.load();
+        StandIns {
+            queue: SessionQueue::new(queue().0, Arc::default(), Arc::new(|| None)),
+            btw_prompt: Arc::new(ArcSwap::from_pointee(BtwPrompt {
+                provider: Arc::clone(&shown.provider),
+                model: shown.model.clone(),
+                system: String::new(),
+                tools: Value::Null,
+                opts: RequestOptions::default(),
+                profile: None,
+                plan: None,
+                revision: 0,
+            })),
+            tools_preview: Arc::new(ToolsPreviewSource::detached(
+                Arc::default(),
+                AgentConfig::default(),
+                ProfileToolPolicy::default(),
+            )),
+            runtimes: SessionRuntimes::new(id, PlanEntry::default(), SaveResponder::Subscribers),
+            resources: SessionResourceSlot::new(SessionReadResources {
+                history: Arc::clone(&self.shares.history),
+                answers: Arc::default(),
+                background: None,
+                workflow: None,
+            }),
+        }
     }
 
     /// Takes the frame after the last one taken: publishes its event, or installs its boundary.
