@@ -27,7 +27,8 @@
         "autopilot",
         "headless",
         "acp",
-        "serve"
+        "serve",
+        "integrations"
       ]
     },
     {
