@@ -11,6 +11,7 @@ import { SELF_NODE } from "@/lib/node"
 import { randomId } from "@/lib/random-id"
 import { appRouter } from "@/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
+import { drag as dragFinger, hold as holdFinger, lift as liftFinger, settled as settledTransform, type At, type Finger } from "@/test/touch"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "../../editors"
 import type { CommitDetail, DiffQuery } from "../../schema"
 import { NOT_CLONED } from "../graph-tab/detail"
@@ -244,7 +245,6 @@ test("the newest commit has no newer one, and its older one is a click away", as
   expect(shownCommit(store)).toEqual(commitTab(PARENT))
 })
 
-const FRAME_MS = 16
 const Y = 300
 const LEFT = [300, 289, 220, 150, 100]
 const RIGHT = [100, 111, 180, 250, 300]
@@ -253,31 +253,14 @@ const track = () => pager().firstElementChild as HTMLElement
 const peeks = () => [...document.querySelectorAll<HTMLElement>('[data-testid="commit-peek"]')]
 const across = (xs: number[]) => xs.map(x => [x, Y] as const)
 const translated = (x: number) => `translateX(${x}px)`
-let clock = 0
 
-type Touching = { target?: Element; init?: PointerEventInit }
+type Touching = Partial<Finger>
 
-function pointer(type: string, [x, y]: readonly [number, number], { target = header(), init = {} }: Touching) {
-  const event = new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 1, pointerType: "touch", isPrimary: true, clientX: x, clientY: y, ...init })
-  Object.defineProperty(event, "timeStamp", { value: clock += FRAME_MS })
-  target.dispatchEvent(event)
-}
-
-/** A finger put down on the first of `points` and moved through the rest a frame apart. */
-const hold = (points: (readonly [number, number])[], touching: Touching = {}) => act(async () => {
-  pointer("pointerdown", points[0]!, touching)
-  for (const point of points.slice(1)) pointer("pointermove", point, touching)
-})
-const lift = (point: readonly [number, number], type = "pointerup", touching: Touching = {}) => act(async () => pointer(type, point, touching))
-async function drag(xs: number[], touching: Touching = {}) {
-  await hold(across(xs), touching)
-  await lift([xs.at(-1)!, Y], "pointerup", touching)
-}
-const settled = () => act(async () => {
-  const event = new Event("transitionend")
-  Object.defineProperty(event, "propertyName", { value: "transform" })
-  track().dispatchEvent(event)
-})
+const onHeader = ({ target = header(), init }: Touching): Finger => ({ target, init })
+const hold = (points: At[], touching: Touching = {}) => holdFinger(points, onHeader(touching))
+const lift = (point: At, type = "pointerup", touching: Touching = {}) => liftFinger(point, onHeader(touching), type)
+const drag = (xs: number[], touching: Touching = {}) => dragFinger(across(xs), onHeader(touching))
+const settled = () => settledTransform(track())
 
 async function mountPager(options?: Parameters<typeof mount>[1]) {
   const mounted = await mount(DETAIL, options)
