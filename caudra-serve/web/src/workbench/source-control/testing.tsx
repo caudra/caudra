@@ -3,6 +3,7 @@ import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { TooltipProvider } from "@/components/ui/tooltip"
+import { ShellContext } from "@/components/shell"
 import { EVENTS_PATH } from "@/events/stream"
 import { randomId } from "@/lib/random-id"
 import { appRouter } from "@/router"
@@ -29,7 +30,7 @@ export function unmountAll() {
 /** Renders the Source Control panel over `client`, a fake that answers what
  * the test needs, with the worktree's folders listed as `children` says. */
 export async function mountSourceControl(client: object, status: GitStatus, children: Record<string, Tree> = { "": { entries: [], truncated: false } }) {
-  const workbench = { status, children, loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined, refresh: async () => undefined }
+  const workbench = { status, children, loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined, refresh: async () => undefined }
   const hosted = { worktree: { id: "w1", root: "/repo" }, client: { worktreeId: "w1", ...client }, workbench } as unknown as HostedWorkbench
   return mountInApp(<SourceControl hosted={hosted} />)
 }
@@ -37,7 +38,7 @@ export async function mountSourceControl(client: object, status: GitStatus, chil
 /** Renders `node` with a store and a router at the page root, as the app does. */
 export async function mountInApp(node: ReactNode) {
   const store = createAppStore({
-    fetch: async (path) => (path === EVENTS_PATH ? new Promise<Response>(() => undefined) : Response.json([])),
+    fetch: async (path) => (path === EVENTS_PATH ? new Promise<Response>(() => undefined) : Response.json(path === "/api/integrations" ? { integrations: [], connections: [] } : [])),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
     openSocket: () => new Promise(() => undefined),
     route: { read: () => null, write: () => undefined },
@@ -53,7 +54,11 @@ export async function mountInApp(node: ReactNode) {
   mounted.push(root)
   await act(async () => root.render(
     <RouterContextProvider router={router}>
-      <StoreContext.Provider value={store}><TooltipProvider>{node}</TooltipProvider></StoreContext.Provider>
+      <StoreContext.Provider value={store}>
+        <ShellContext.Provider value={{ openPalette: () => {}, newSession: () => {}, openHelp: () => {}, openDevices: () => {}, openNodes: () => {}, openIntegrations: () => {}, openIssues: () => {} }}>
+          <TooltipProvider>{node}</TooltipProvider>
+        </ShellContext.Provider>
+      </StoreContext.Provider>
     </RouterContextProvider>
   ))
   return { store, router }

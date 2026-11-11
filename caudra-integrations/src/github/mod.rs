@@ -1,0 +1,118 @@
+//! GitHub and GitHub Enterprise Server: the only code that knows GitHub.
+//! Reads go through REST where it answers in one call and GraphQL where it
+//! folds several into one, such as a pull request with its checks summary,
+//! review decision and the viewer's permissions. Writes use whichever of the
+//! two offers the action.
+
+mod api;
+mod issues;
+mod pulls;
+mod queries;
+mod review;
+#[cfg(test)]
+mod tests;
+mod wire;
+
+use std::io::ErrorKind;
+use std::process::Command;
+use std::time::Duration;
+
+use caudra_terminal_host::bounded_process::{self, ProcessError};
+
+use crate::IntegrationError;
+use crate::change_requests::{ChangeRequestReview, ChangeRequests};
+use crate::connection::{Connection, Credential, CredentialSource, Host, Secret};
+use crate::integration::{Capabilities, CredentialField, Descriptor, Integration};
+use crate::issues::IssueTracker;
+use crate::model::{Account, MergeMethod};
+use api::Api;
+use wire::User;
+
+const TOKEN_FIELD: &str = "token";
+const GH: &str = "gh";
+const GH_TOKEN_ARGS: [&str; 3] = ["auth", "token", "--hostname"];
+const GH_PROMPT_VAR: &str = "GH_PROMPT_DISABLED";
+const GH_PROMPT_OFF: &str = "1";
+const GH_TIMEOUT: Duration = Duration::from_secs(10);
+const USER: &str = "user";
+const NO_GH: &str = "The gh command is not installed on the machine running the server";
+
+static DESCRIPTOR: Descriptor = Descriptor {
+    id: "github",
+    name: "GitHub",
+    default_host: Some("github.com"),
+    host_label: "Host",
+    host_placeholder: "github.com",
+    sources: &[CredentialSource::Token, CredentialSource::Cli],
+    fields: &[CredentialField {
+        id: TOKEN_FIELD,
+        label: "Personal access token",
+        secret: true,
+        placeholder: "ghp_...",
+    }],
+    token_url: Some("https://github.com/settings/tokens"),
+    capabilities: Capabilities {
+        change_requests: true,
+        review: true,
+        issues: true,
+        merge_methods: &[MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase],
+        resolve_threads: true,
+        drafts: true,
+        create_change_requests: true,
+        change_request_noun: Some("pull request"),
+    },
+};
+
+pub struct GitHub;
+
+impl Integration for GitHub {
+    fn descriptor(&self) -> &'static Descriptor {
+        &DESCRIPTOR
+    }
+
+    fn probe(&self, connection: &Connection) -> Result<Account, IntegrationError> {
+        let user: User = Api::new(connection)?.get(&[USER], &[])?;
+        Ok(user.into())
+    }
+
+    /// What `gh auth token` prints for `host`. The token is read for each
+    /// use and never logged.
+    fn cli_credential(&self, host: &Host) -> Result<Credential, IntegrationError> {
+        let mut command = Command::new(GH);
+        command
+            .args(GH_TOKEN_ARGS)
+            .arg(host.as_str())
+            .env(GH_PROMPT_VAR, GH_PROMPT_OFF);
+        let finished =
+            bounded_process::run(&mut command, GH_TIMEOUT).map_err(|error| match error {
+                ProcessError::Spawn(spawn) if spawn.kind() == ErrorKind::NotFound => {
+                    IntegrationError::Unsupported(NO_GH.to_owned())
+                }
+                other => IntegrationError::Failed(format!(
+                    "The gh auth token command did not answer: {other}"
+                )),
+            })?;
+        let token = String::from_utf8(finished.stdout).unwrap_or_default();
+        let token = token.trim();
+        if !finished.status.success() || token.is_empty() {
+            return Err(IntegrationError::Unauthorized(format!(
+                "The gh command is not signed in to {host}, so run gh auth login --hostname {host}"
+            )));
+        }
+        Ok(Credential::new(
+            [(TOKEN_FIELD.to_owned(), Secret::new(token.to_owned()))].into(),
+        ))
+    }
+
+    fn change_requests(&self) -> Option<&dyn ChangeRequests> {
+        Some(self)
+    }
+
+    fn review(&self) -> Option<&dyn ChangeRequestReview> {
+        Some(self)
+    }
+
+    fn issues(&self) -> Option<&dyn IssueTracker> {
+        Some(self)
+    }
+}

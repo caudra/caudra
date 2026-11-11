@@ -72,6 +72,12 @@ path = "caudra-storage/src/sessions.rs"
 const = "SESSION_VERSION"
 kind = "record"
 
+[[tracked]]
+name = "integration-connections"
+path = "caudra-storage/src/integrations.rs"
+const = "CONNECTIONS_VERSION"
+kind = "record"
+
 # Published model files are cached as models/v1/models-<sha256>.json and .json.sig.
 # The hash covers the exact body bytes. Both files are written before an atomic
 # state.json selects them through cached_sha256. Optional etag, last_modified

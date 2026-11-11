@@ -13,6 +13,7 @@ const statusLetter = z.enum(["M", "A", "D", "R", "U", "!"])
 const statusEntry = z.strictObject({ path: z.string(), from: z.string().optional(), status: statusLetter })
 export const statusSchema = z.strictObject({
   branch: z.string().nullable(),
+  remote: z.object({ host: z.string(), path: z.string() }).nullable().optional(),
   conflicts: z.array(statusEntry),
   staged: z.array(statusEntry),
   unstaged: z.array(statusEntry),

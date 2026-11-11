@@ -1,0 +1,54 @@
+import { useCallback, useEffect, useId, useState } from "react"
+import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { useShell } from "@/components/shell"
+import { useApp } from "@/store"
+import { useWorkbenchClient, useWorktree } from "@/workbench/use-worktree"
+import { IntegrationFailure } from "../parts"
+import { ISSUE_REPOSITORY_REQUIRED, issueNeedsRepository } from "../registry"
+import { useIntegrations } from "../use-integrations"
+import { useIntegrationRead } from "../use-read"
+import { issueConnections } from "./model"
+import { IssueSearch } from "./search"
+
+type Remote = { host: string; path: string } | null
+
+export function IssuePicker({ remote, close, busy, onBusyChange }: { remote: Remote; close: () => void; busy: boolean; onBusyChange: (busy: boolean) => void }) {
+  const id = useId()
+  const { data, error } = useIntegrations()
+  const selected = useApp(state => state.issueConnection)
+  const select = useApp(state => state.setIssueConnection)
+  const { openIntegrations } = useShell()
+  const connections = data ? issueConnections(data) : []
+  const connection = connections.find(connection => connection.id === selected) ?? connections[0]
+  useEffect(() => { if (connection && selected !== connection.id) select(connection.id) }, [connection, selected, select])
+  const repo = connection?.host === remote?.host ? remote?.path : undefined
+  return <div className="space-y-4">
+    {error && <IntegrationFailure error={error} />}
+    {!data && !error && <p role="status">Loading integrations…</p>}
+    {data && connections.length === 0 && <><p>Connect a service that supports issues to search here.</p><Button onClick={openIntegrations}>Open Integrations</Button></>}
+    {connection && <>
+      <label htmlFor={`${id}-connection`}>Connection</label>
+      <select id={`${id}-connection`} value={connection.id} disabled={busy} onChange={event => select(event.target.value)} className="block h-11 w-full rounded border bg-background px-3">
+        {connections.map(connection => <option key={connection.id} value={connection.id}>{data?.integrations.find(descriptor => descriptor.id === connection.integration)?.name} · {connection.host}{connection.account ? ` · ${connection.account.login}` : ""}</option>)}
+      </select>
+      {issueNeedsRepository(connection.integration) && !repo ? <p>{ISSUE_REPOSITORY_REQUIRED}</p>
+        : <IssueSearch key={`${connection.id}:${repo ?? ""}`} connection={connection.id} repo={repo} close={close} busy={busy} onBusyChange={onBusyChange} />}
+    </>}
+  </div>
+}
+
+export default function IssuesDialog({ close, onCloseAutoFocus }: { close: () => void; onCloseAutoFocus: (event: Event) => void }) {
+  const worktree = useWorktree()
+  const client = useWorkbenchClient(worktree?.id ?? "", worktree?.node, worktree?.instance)
+  const load = useCallback(() => client.status(), [client])
+  const { data, error } = useIntegrationRead(load, worktree !== null)
+  const [busy, setBusy] = useState(false)
+  return <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
+    <DialogContent showCloseButton={!busy} className="max-h-[90dvh] overflow-auto sm:max-w-4xl" onCloseAutoFocus={onCloseAutoFocus}>
+      <DialogHeader><DialogTitle>Find an issue</DialogTitle><DialogDescription>Search connected services and bring an issue into a session.</DialogDescription></DialogHeader>
+      {error !== null && <IntegrationFailure error={error} />}
+      <IssuePicker remote={data?.remote ?? null} close={close} busy={busy} onBusyChange={setBusy} />
+    </DialogContent>
+  </Dialog>
+}

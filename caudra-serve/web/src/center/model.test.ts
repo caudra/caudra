@@ -48,6 +48,16 @@ const C = tabId(file("c.ts"))
 const PREVIEW = { preview: true, focus: true }
 const AT_END_INDEX = Infinity
 
+test("pull request tabs round trip without a node or worktree", () => {
+  const tab: CenterTab = { kind: "change-request", host: "forge.example.test", repo: "team/project", number: 12 }
+  const id = tabId(tab)
+  expect(id).toBe("change-request:forge.example.test/team%2Fproject/12")
+  const layout = openTab(DEFAULT_LAYOUT, tab, { focus: true })
+  expect(parseLayout(JSON.stringify(layout))).toEqual(layout)
+  expect(tabId({ ...tab, host: "other.example.test" })).not.toBe(id)
+  expect(parseLayout(JSON.stringify({ ...layout, tabs: { ...layout.tabs, [id]: { ...tab, number: -1 } } }))).toEqual(DEFAULT_LAYOUT)
+})
+
 function ids(prefix = "g") {
   let next = 0
   return () => `${prefix}${++next}`

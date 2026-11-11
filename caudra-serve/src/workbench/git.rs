@@ -60,9 +60,20 @@ pub(super) struct StatusEntry {
     pub status: String,
 }
 
+/// Where the repository lives on its code host, so the hub can find the
+/// change requests of its branches.
+#[derive(Clone, Serialize, PartialEq, Eq)]
+pub(super) struct RemoteRef {
+    /// Lowercase.
+    pub host: String,
+    pub path: String,
+}
+
 #[derive(Clone, Serialize, PartialEq, Eq)]
 pub(super) struct StatusReply {
     pub branch: Option<String>,
+    /// The fetch URL of the upstream's remote, else of the default remote.
+    pub remote: Option<RemoteRef>,
     /// Paths a merge, rebase, cherry-pick or stash left conflicted. They are
     /// listed here only, never under staged or unstaged.
     pub conflicts: Vec<StatusEntry>,
@@ -257,6 +268,10 @@ pub(super) fn status_of(root: &Root) -> Result<StatusReply, ApiError> {
     let changes = repo.status()?;
     let mut reply = StatusReply {
         branch: repo.head_label(),
+        remote: repo.web_remote()?.map(|web| RemoteRef {
+            host: web.host().to_ascii_lowercase(),
+            path: web.path().to_owned(),
+        }),
         conflicts: Vec::new(),
         staged: Vec::new(),
         unstaged: Vec::new(),

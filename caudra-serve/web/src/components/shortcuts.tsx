@@ -39,10 +39,15 @@ import { shownOrder, stepped } from "@/sessions/organization"
 import { ARCHIVE_KEY, RENAME_KEY } from "@/sessions/session-row"
 import { useOrganized, useTitleCount } from "@/sessions/use-organized"
 import type { PickerKind } from "@/workbench/picker"
+import { useIntegrations } from "@/integrations/use-integrations"
+import { issueConnections } from "@/integrations/issues/model"
 import { useWordWrap } from "@/workbench/word-wrap-setting"
 
 const WorkbenchPicker = lazy(() => import("@/workbench/picker"))
 const Palette = lazy(() => import("@/palette/palette"))
+const IntegrationsDialog = lazy(() => import("@/integrations/settings-dialog"))
+const PullRequestsDialog = lazy(() => import("@/integrations/change-requests/dialog"))
+const IssuesDialog = lazy(() => import("@/integrations/issues/dialog"))
 const NewSession = lazy(() => import("@/sessions/new-session"))
 /** What the keyboard does on a focused sidebar row, beside the shell's keys. */
 const ROW_KEYS = [
@@ -61,7 +66,8 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const [palette, setPalette] = useState(false)
   const [creating, setCreating] = useState(false)
   const [starting, setStarting] = useState(false)
-  const [sheet, setSheet] = useState<"devices" | "nodes" | null>(null)
+  const [sheet, setSheet] = useState<"devices" | "nodes" | "integrations" | "pull-requests" | "issues" | null>(null)
+  const { data: integrations } = useIntegrations()
   const returnFromHelp = useFocusReturn(help)
   const returnFromCreating = useFocusReturn(creating)
   const returnFromSheet = useFocusReturn(sheet !== null)
@@ -72,6 +78,8 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       openHelp: () => setHelp(true),
       openDevices: () => setSheet("devices"),
       openNodes: () => setSheet("nodes"),
+      openIntegrations: () => setSheet("integrations"),
+      openIssues: () => setSheet("issues"),
     }),
     []
   )
@@ -237,6 +245,8 @@ export function Shortcuts({ children }: { children: ReactNode }) {
                 .filter((binding) => binding.run && binding.id !== "palette")
                 .map((binding) => ({ id: binding.id, label: binding.label, run: binding.run! })),
               ...settingsActions(shell, online),
+              ...(online ? [{ id: "pull-requests", label: "Open pull requests", run: () => setSheet("pull-requests") }] : []),
+              ...(online && integrations && issueConnections(integrations).length > 0 ? [{ id: "issues", label: "Find an issue", run: shell.openIssues }] : []),
             ]}
           />
         </Suspense>
@@ -251,6 +261,9 @@ export function Shortcuts({ children }: { children: ReactNode }) {
         onOpenChange={(open) => setSheet(open ? "nodes" : null)}
         onCloseAutoFocus={returnFromSheet}
       />
+      {sheet === "integrations" && <Suspense fallback={null}><IntegrationsDialog open onOpenChange={open => setSheet(open ? "integrations" : null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
+      {sheet === "pull-requests" && <Suspense fallback={null}><PullRequestsDialog close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
+      {sheet === "issues" && <Suspense fallback={null}><IssuesDialog close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
       <Dialog open={help} onOpenChange={setHelp}>
         <DialogContent
           className="max-h-[90dvh] overflow-auto sm:max-w-lg"

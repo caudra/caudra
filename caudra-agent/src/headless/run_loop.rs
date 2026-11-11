@@ -296,6 +296,8 @@ pub(super) async fn spawn_prepared_session(
     } else {
         RunCancels::default()
     });
+    let first_run_id = params.tab.first_run_id;
+    cancels.retire_below(first_run_id);
     let task_conversations = Arc::new(TaskConversations::default());
     let prompted_plan = Arc::new(ArcSwapOption::empty());
     let choices = SessionChoices::new(&params, &model, &state_dir);
@@ -406,6 +408,8 @@ pub(super) async fn spawn_prepared_session(
     let plan_handoff = Arc::new(PlanHandoff::default());
     let (raw_tx, events, event_rx) = SessionEvents::channel(SessionSnapshot {
         session_id: Some(store.session.id),
+        run_id: first_run_id,
+        first_run_id,
         epoch: store.session.meta.rewrite_generation,
         history_revision: store.session.meta.rewrite_generation,
         cwd: Some(params.initial_wd.clone()),

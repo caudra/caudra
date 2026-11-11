@@ -1,0 +1,21 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "addPullRequestReviewThreadReply": {
+        "comment": {
+          "id": "PRRC_kwDOhello0002",
+          "author": {
+            "login": "grace",
+            "url": "https://github.com/grace",
+            "name": "Grace Hopper"
+          },
+          "body": "Good idea, done in the next commit.",
+          "createdAt": "2026-11-10T10:05:00Z",
+          "updatedAt": "2026-11-10T10:05:00Z",
+          "url": "https://github.com/octo/hello/pull/7#discussion_r2002"
+        }
+      }
+    }
+  }
+}

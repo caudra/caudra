@@ -29,6 +29,7 @@ export type DiffTarget = "working" | "staged" | "commit" | "range" | "revision"
 
 export type CenterTab =
   | { kind: "chat" }
+  | { kind: "change-request"; host: string; repo: string; number: number }
   | { kind: "terminal"; id: number; node: NodeId }
   | { kind: "browser"; node: NodeId; project: string; page: string; target?: string }
   | { kind: "browser-new"; node: NodeId; project: string; nonce: string; target?: string }
@@ -97,6 +98,8 @@ export function tabId(tab: CenterTab): TabId {
   switch (tab.kind) {
     case "chat":
       return CHAT_TAB
+    case "change-request":
+      return `change-request:${encodeURIComponent(tab.host)}/${encodeURIComponent(tab.repo)}/${tab.number}`
     case "terminal":
       return `terminal:${tab.node}/${tab.id}`
     case "browser":
@@ -460,6 +463,7 @@ const worktreeRefFields = { node: nodeIdSchema, instance: z.string().min(1).opti
 const worktreeFields = { ...worktreeRefFields, path: z.string().min(1) }
 const tabSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("chat") }),
+  z.strictObject({ kind: z.literal("change-request"), host: z.string().min(1), repo: z.string().min(1), number: z.number().int().positive() }),
   z.strictObject({ kind: z.literal("terminal"), id: z.number().int().nonnegative(), node: nodeIdSchema }),
   z.strictObject({ kind: z.literal("browser"), node: nodeIdSchema, project: z.string().min(1), page: z.string().min(1), target: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal("browser-new"), node: nodeIdSchema, project: z.string().min(1), nonce: z.string().min(1), target: z.string().min(1).optional() }),

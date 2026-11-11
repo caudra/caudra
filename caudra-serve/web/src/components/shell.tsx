@@ -13,6 +13,8 @@ export interface Shell {
   openHelp: () => void
   openDevices: () => void
   openNodes: () => void
+  openIntegrations: () => void
+  openIssues: () => void
 }
 
 export const ShellContext = createContext<Shell | null>(null)

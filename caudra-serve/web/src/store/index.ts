@@ -14,6 +14,7 @@ import { createComposerSlice, type ComposerState } from "@/store/composer"
 import { createControlsSlice, type ControlsState } from "@/store/controls"
 import { createDevicesSlice, type DevicesState } from "@/store/devices"
 import { createDocsSlice, type DocsState } from "@/store/docs"
+import { createIntegrationsSlice, type IntegrationsState } from "@/store/integrations"
 import { createNodesSlice, type NodesState } from "@/store/nodes"
 import { createProjectsSlice, type ProjectsState } from "@/store/projects"
 import { createSessionsSlice, type SessionsDeps, type SessionsState } from "@/store/sessions"
@@ -56,6 +57,7 @@ export type AppState = ShellState &
   StatusState &
   TerminalsState &
   DevicesState &
+  IntegrationsState &
   DocsState &
   NodesState
 export type AppStore = StoreApi<AppState>
@@ -80,6 +82,7 @@ export function createAppStore(deps: StoreDeps): AppStore {
     ...createTerminalsSlice(deps)(...slice),
     ...createDevicesSlice(deps.fetch, deps.storage)(...slice),
     ...createDocsSlice(deps.fetch, deps.storage)(...slice),
+    ...createIntegrationsSlice(deps.fetch, deps.storage)(...slice),
     ...createNodesSlice(deps.fetch, deps.storage)(...slice),
   }), { enabled: import.meta.env?.DEV ?? false, name: DEVTOOLS_NAME }))
   store.subscribe((state, previous) => {

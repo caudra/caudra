@@ -774,6 +774,12 @@ mod tests {
     use crate::events::EVENTS_PATH;
     use crate::grouped::{PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
     use crate::instance::SERVE_DIRECTORY;
+    use crate::integrations::{
+        CHANGE_REQUEST_PATH, CHANGE_REQUESTS_PATH, CHECKS_PATH, COMMENTS_PATH, CONNECTION_PATH,
+        CONNECTION_PROBE_PATH, CONNECTIONS_PATH, FILE_PATH, FILES_PATH, INTEGRATIONS_PATH,
+        ISSUE_PATH, ISSUES_PATH, MERGE_PATH, REPLIES_PATH, REPOSITORY_PATH, RESOLVED_PATH,
+        REVIEWS_PATH, STATE_PATH, THREADS_PATH,
+    };
     use crate::interfaces::pair_interfaces;
     use crate::projects::{self, PROJECT_WORKTREES_PATH, SESSION_PATH, WORKTREE_PATH};
     use crate::routes::{INFO_PATH, LOGIN_CODE_FIELD, LOGIN_CODE_PATH, LOGIN_PATH, SHUTDOWN_PATH};
@@ -812,7 +818,7 @@ mod tests {
     /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
     /// or these tests never check it.
     const DOCS_GUIDE_PAGE: &str = "/api/docs/pages/guide";
-    const HUB_ROUTES: [(Method, &str); 11] = [
+    const HUB_ROUTES: [(Method, &str); 31] = [
         (Method::GET, INFO_PATH),
         (Method::GET, DOCS_PATH),
         (Method::GET, DOCS_GUIDE_PAGE),
@@ -824,6 +830,26 @@ mod tests {
         (Method::DELETE, DEVICE_PATH),
         (Method::POST, LOGIN_CODE_PATH),
         (Method::POST, SHUTDOWN_PATH),
+        (Method::GET, INTEGRATIONS_PATH),
+        (Method::POST, CONNECTIONS_PATH),
+        (Method::DELETE, CONNECTION_PATH),
+        (Method::POST, CONNECTION_PROBE_PATH),
+        (Method::GET, CHANGE_REQUESTS_PATH),
+        (Method::POST, CHANGE_REQUESTS_PATH),
+        (Method::GET, REPOSITORY_PATH),
+        (Method::GET, CHANGE_REQUEST_PATH),
+        (Method::GET, CHECKS_PATH),
+        (Method::GET, FILES_PATH),
+        (Method::GET, FILE_PATH),
+        (Method::GET, THREADS_PATH),
+        (Method::POST, COMMENTS_PATH),
+        (Method::POST, REPLIES_PATH),
+        (Method::PUT, RESOLVED_PATH),
+        (Method::POST, REVIEWS_PATH),
+        (Method::POST, MERGE_PATH),
+        (Method::PUT, STATE_PATH),
+        (Method::GET, ISSUES_PATH),
+        (Method::GET, ISSUE_PATH),
     ];
     /// Every node route that a credential guards, relative to its node.
     const NODE_ROUTES: [(Method, &str); 18] = [

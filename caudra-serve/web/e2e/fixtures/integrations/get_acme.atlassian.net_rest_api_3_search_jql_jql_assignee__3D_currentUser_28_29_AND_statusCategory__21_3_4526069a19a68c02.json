@@ -1,0 +1,63 @@
+{
+  "status": 200,
+  "body": {
+    "issues": [
+      {
+        "id": "10001",
+        "key": "ACME-1",
+        "fields": {
+          "summary": "Reconnect drops the session",
+          "status": {
+            "name": "In Progress",
+            "statusCategory": {
+              "key": "indeterminate",
+              "name": "In Progress"
+            }
+          },
+          "issuetype": {
+            "name": "Bug"
+          },
+          "assignee": {
+            "accountId": "712020:ada-0001",
+            "displayName": "Ada Lovelace",
+            "emailAddress": "ada@acme.example",
+            "active": true
+          },
+          "labels": [
+            "network",
+            "sessions"
+          ],
+          "created": "2026-11-09T16:20:00.000+0000",
+          "updated": "2026-11-10T08:45:00.000+0000"
+        }
+      },
+      {
+        "id": "10002",
+        "key": "ACME-2",
+        "fields": {
+          "summary": "Show the reconnect reason in the status bar",
+          "status": {
+            "name": "To Do",
+            "statusCategory": {
+              "key": "new",
+              "name": "To Do"
+            }
+          },
+          "issuetype": {
+            "name": "Task"
+          },
+          "assignee": {
+            "accountId": "712020:ada-0001",
+            "displayName": "Ada Lovelace",
+            "emailAddress": "ada@acme.example",
+            "active": true
+          },
+          "labels": [],
+          "created": "2026-11-09T16:20:00.000+0000",
+          "updated": "2026-11-09T16:20:00.000+0000"
+        }
+      }
+    ],
+    "isLast": true
+  }
+}

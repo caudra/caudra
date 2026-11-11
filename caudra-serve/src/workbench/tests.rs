@@ -42,7 +42,7 @@ use super::ErrorReply;
 use super::files::{HashReply, TreeEntry, TreeReply, hash};
 use super::git::{
     CommitDetail, CommitFile, DiffReply, GRAPH_RANGE, NO_TEXT_DIFF, PATHS_REQUIRED, REF_REQUIRED,
-    RangeReply, RefsReply, StashesReply, StatusEntry, StatusReply,
+    RangeReply, RefsReply, RemoteRef, StashesReply, StatusEntry, StatusReply,
 };
 use super::replace::{MAX_PREVIEW_BYTES, MAX_PREVIEW_MATCHES};
 use super::streams::{Output, PROTOCOL};
@@ -110,6 +110,8 @@ const SHORT_ID: usize = 7;
 const SHA_LENGTH: usize = 40;
 const UNKNOWN_ID: &str = "f";
 const HOSTED_REMOTE: &str = "git@example.com:team/repo.git";
+const HOSTED_HOST: &str = "example.com";
+const HOSTED_PATH: &str = "team/repo";
 const HOSTED_COMMITS: &str = "https://example.com/team/repo/commit/";
 const MERGE_DID_NOT_CONFLICT: &str = "the fixture merge was meant to stop on a conflict";
 const CACHE_STABLE: &str = "a repeated diff must send the same structure";
@@ -965,6 +967,10 @@ fn commit_detail_lists_files_refs_and_line_counts(_: ()) {
     );
     let detail = fixture.json(&format!("git/commit?id={id}"));
     assert_eq!(detail["web_url"], format!("{HOSTED_COMMITS}{id}"));
+    assert_eq!(
+        fixture.json("git/status")["remote"],
+        json!({"host": HOSTED_HOST, "path": HOSTED_PATH})
+    );
     fixture.refused_read("git/commit?id=zzzz", INVALID_ID);
     assert_eq!(
         fixture
@@ -2134,7 +2140,7 @@ fn write_and_check_web_contract_fixture(_: ()) {
         "tree": TreeReply { entries: vec![TreeEntry { path: FILE.to_owned(), kind: EntryKind::File, symlink: false, bytes: ORIGINAL.len() as u64 }], truncated: false },
         "hash": HashReply { hash: hash(ORIGINAL.as_bytes()) },
         "quick": vec![FILE.to_owned()],
-        "status": StatusReply { branch: Some(MAIN.to_owned()), conflicts: vec![StatusEntry { path: NESTED_FILE.to_owned(), from: None, status: "!".to_owned() }], staged: vec![StatusEntry { path: FILE.to_owned(), from: None, status: "M".to_owned() }, StatusEntry { path: RENAMED.to_owned(), from: Some(UNTRACKED.to_owned()), status: "R".to_owned() }], unstaged: vec![], untracked: vec![], truncated: false },
+        "status": StatusReply { branch: Some(MAIN.to_owned()), remote: Some(RemoteRef { host: HOSTED_HOST.to_owned(), path: HOSTED_PATH.to_owned() }), conflicts: vec![StatusEntry { path: NESTED_FILE.to_owned(), from: None, status: "!".to_owned() }], staged: vec![StatusEntry { path: FILE.to_owned(), from: None, status: "M".to_owned() }, StatusEntry { path: RENAMED.to_owned(), from: Some(UNTRACKED.to_owned()), status: "R".to_owned() }], unstaged: vec![], untracked: vec![], truncated: false },
         "graph": GraphPage {
             history: HistoryPage { commits: vec![HistoryCommit { commit: commit.clone(), refs: vec![Ref { kind: RefKind::Head, name: MAIN.to_owned() }, Ref { kind: RefKind::Tag, name: TAG.to_owned() }], boundary: true }], next: Some(1), head: Some(commit.id.clone()), shallow: true },
             layout: GraphLayout { rows: vec![
@@ -2156,7 +2162,7 @@ fn write_and_check_web_contract_fixture(_: ()) {
             Output::Hit { id: 1, path: FILE.to_owned(), line: 1, text: ORIGINAL.to_owned(), start: 6, end: 15 },
             Output::Done { id: 1, truncated: false, cancelled: false },
             Output::Changes { sequence: 1, paths: vec![FILE.to_owned()], structural: false, git: true, resync: false },
-            Output::Git { status: StatusReply { branch: Some(MAIN.to_owned()), conflicts: vec![], staged: vec![], unstaged: vec![StatusEntry { path: FILE.to_owned(), from: None, status: "M".to_owned() }], untracked: vec![], truncated: false } },
+            Output::Git { status: StatusReply { branch: Some(MAIN.to_owned()), remote: None, conflicts: vec![], staged: vec![], unstaged: vec![StatusEntry { path: FILE.to_owned(), from: None, status: "M".to_owned() }], untracked: vec![], truncated: false } },
             Output::Error { error: HOOK_MESSAGE.to_owned() },
         ]
     });

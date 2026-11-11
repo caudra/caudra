@@ -1,0 +1,9 @@
+{
+  "status": 200,
+  "body": {
+    "accountId": "712020:ada-0001",
+    "displayName": "Ada Lovelace",
+    "emailAddress": "ada@acme.example",
+    "active": true
+  }
+}

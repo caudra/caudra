@@ -19,6 +19,14 @@ const fixtureSchema = z.strictObject({
 })
 
 describe("workbench wire contracts", () => {
+  test("repository remote is nullable and absent on older nodes", () => {
+    const status = { branch: "main", conflicts: [], staged: [], unstaged: [], untracked: [], truncated: false }
+    expect(statusSchema.parse(status)).toEqual(status)
+    expect(statusSchema.parse({ ...status, remote: null }).remote).toBeNull()
+    const remote = { host: "forge.example.test", path: "team/project" }
+    expect(statusSchema.parse({ ...status, remote }).remote).toEqual(remote)
+    expect(statusSchema.safeParse({ ...status, remote: { host: "forge.example.test" } }).success).toBe(false)
+  })
   test("accepts the Rust golden fixture without dropping fields", async () => {
     const golden: unknown = await Bun.file(new URL("./fixtures/golden.json", import.meta.url)).json()
     expect(golden).toEqual(fixtureSchema.parse(golden))

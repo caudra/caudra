@@ -14,6 +14,7 @@ import { editorTheme, followTheme, highlighting, typeOverSelection } from "@/wor
 import { WorkbenchDialog, type ActionDialog } from "@/workbench/dialogs"
 import { language } from "@/workbench/language"
 import { editorKeymap } from "@/workbench/multi-cursor"
+import { occurrences } from "@/workbench/occurrences"
 import type { FileConflict } from "@/workbench/schema"
 import { setWordWrap, wordWrap, wrapSlot } from "@/workbench/word-wrap"
 import { useWordWrap } from "@/workbench/word-wrap-setting"
@@ -65,7 +66,7 @@ function mount(parent: HTMLElement, path: string, text: string, label: string, e
     doc: text,
     extensions: [
       EditorView.cspNonce.of(getNonce() ?? ""), EditorState.readOnly.of(!editable), lineNumbers(), drawSelection(), highlightActiveLine(),
-      highlight.of(highlighting()), syntax.of([]), editorTheme, wrapSlot.of(wordWrap(wrap)),
+      highlight.of(highlighting()), syntax.of([]), editorTheme, wrapSlot.of(wordWrap(wrap)), occurrences,
       EditorState.lineSeparator.of(text.includes("\r\n") ? "\r\n" : "\n"),
       EditorView.contentAttributes.of({ "aria-label": label, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
       editable ? [history(), typeOverSelection, keymap.of([...editorKeymap, ...historyKeymap, indentWithTab])] : [],

@@ -109,3 +109,14 @@
 .dv .cm-lineWrapping .dv-deleted-line { white-space: break-spaces; overflow-wrap: anywhere; }
 .dv-stat-added { color: #16a34a; }
 .dv-stat-removed { color: #dc2626; }
+.dv .dv-line-widget { white-space: normal; font-family: var(--font-sans); color: var(--foreground); background: var(--background); padding: 0.75rem; }
+.dv .dv-numbers > .dv-widget-gap { min-height: 0; padding: 0; }
+.dv .cm-gutters .dv-comment-gutter .cm-gutterElement { min-width: 1.5rem; padding: 0; }
+.dv .dv-comment-gutter .dv-numbers { margin: 0; }
+.dv .dv-comment-gutter .dv-numbers > div { padding: 0; }
+.dv .dv-line-action { width: 1.5rem; height: 1lh; cursor: pointer; border-radius: 0.25rem; color: var(--primary); background: var(--background); }
+.dv .dv-line-action:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+@media (hover: hover) {
+  .dv .dv-line-action { opacity: 0; }
+  .dv .dv-line-action:is(:hover, :focus-visible, .dv-line-hover) { opacity: 1; }
+}

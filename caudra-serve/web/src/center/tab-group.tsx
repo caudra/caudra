@@ -4,6 +4,7 @@ import {
   EllipsisIcon,
   GitCommitHorizontalIcon,
   GitGraphIcon,
+  GitPullRequestIcon,
   GlobeIcon,
   LoaderCircleIcon,
   MessageSquareIcon,
@@ -31,6 +32,7 @@ import {
   worktreeKey,
   isPinned,
   topRightGroup,
+  tabId,
   type CenterTab,
   type GroupId,
   type TabId,
@@ -141,6 +143,7 @@ function diffLabel({ target, revision = "", base = "" }: Extract<CenterTab, { ki
 }
 
 function useTabFace(tab: CenterTab): TabFace {
+  const requestTitle = useApp(state => tab.kind === "change-request" ? state.changeRequestTitles[tabId(tab)] : undefined)
   const terminal = useApp((state) =>
     tab.kind === "terminal" ? state.terminals.find((listed) => listed.id === tab.id && nodeOf(listed) === tab.node) : undefined
   )
@@ -155,6 +158,8 @@ function useTabFace(tab: CenterTab): TabFace {
   switch (tab.kind) {
     case "chat":
       return { icon: <MessageSquareIcon aria-hidden />, label: "Chat" }
+    case "change-request":
+      return { icon: <GitPullRequestIcon aria-hidden />, label: `#${tab.number}${requestTitle ? ` ${requestTitle}` : ""}`, title: `${tab.host}/${tab.repo}` }
     case "terminal":
       return {
         icon: <SquareTerminalIcon aria-hidden />,

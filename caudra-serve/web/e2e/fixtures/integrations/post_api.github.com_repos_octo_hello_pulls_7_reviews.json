@@ -1,0 +1,16 @@
+{
+  "status": 200,
+  "body": {
+    "id": 4001,
+    "node_id": "PRR_kwDOhello0001",
+    "user": {
+      "login": "ada",
+      "html_url": "https://github.com/ada"
+    },
+    "state": "APPROVED",
+    "body": "Looks good to me.",
+    "submitted_at": "2026-11-10T10:10:00Z",
+    "html_url": "https://github.com/octo/hello/pull/7#pullrequestreview-4001",
+    "commit_id": "c0ffee0000000000000000000000000000000007"
+  }
+}

@@ -18,6 +18,10 @@
   ],
   "status": {
     "branch": "main",
+    "remote": {
+      "host": "example.com",
+      "path": "team/repo"
+    },
     "conflicts": [
       {
         "path": "new-directory/nested.txt",
@@ -310,6 +314,7 @@
       "type": "git",
       "status": {
         "branch": "main",
+        "remote": null,
         "conflicts": [],
         "staged": [],
         "unstaged": [

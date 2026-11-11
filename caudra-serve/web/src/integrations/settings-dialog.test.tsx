@@ -1,0 +1,107 @@
+import { afterEach, expect, mock, test } from "bun:test"
+import { act } from "react"
+import IntegrationsDialog, { ConnectForm, DISCONNECT_WARNING, SECURE_CONTEXT_REQUIRED } from "./settings-dialog"
+import { button, cleanup, click, CONNECTION, DESCRIPTOR, HOST, mount } from "./testing"
+
+const SECRET = "one-use-token"
+const secure = Object.getOwnPropertyDescriptor(window, "isSecureContext")
+afterEach(() => {
+  cleanup()
+  if (secure) Object.defineProperty(window, "isSecureContext", secure)
+  else Reflect.deleteProperty(window, "isSecureContext")
+})
+const setSecure = (value: boolean) => Object.defineProperty(window, "isSecureContext", { configurable: true, value })
+const input = (name: string) => document.querySelector<HTMLInputElement>(`input[name="${name}"]`)!
+const submit = () => act(async () => { document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })) })
+
+test("secret fields are passwords and insecure pages refuse to send them", async () => {
+  setSecure(false)
+  const fetch = mock(async () => Response.json(CONNECTION))
+  await mount(<ConnectForm descriptor={DESCRIPTOR} />, fetch)
+  expect(input("field:token").type).toBe("password")
+  expect(input("field:login").type).toBe("text")
+  expect(input("host").value).toBe(HOST)
+  input("field:token").value = SECRET
+  await submit()
+  expect(fetch).not.toHaveBeenCalled()
+  expect(document.querySelector('[role="alert"]')?.textContent).toBe(SECURE_CONTEXT_REQUIRED)
+  const help = document.querySelector("a")!
+  expect(help.target).toBe("_blank")
+  expect(help.rel).toBe("noreferrer")
+})
+
+test.each([true, false])("submitted tokens never enter the store and clear even on failure: %p", async success => {
+  setSecure(true)
+  const requests: unknown[] = []
+  const { store } = await mount(<ConnectForm descriptor={DESCRIPTOR} />, async (_path, init) => {
+    if (!init?.body) return Response.json({ integrations: [DESCRIPTOR], connections: [CONNECTION] })
+    requests.push(JSON.parse(String(init.body)))
+    return success ? Response.json(CONNECTION) : Response.json({ error: "Credential refused.", reason: "forbidden", retry_at: null }, { status: 403 })
+  })
+  input("field:token").value = SECRET
+  input("field:login").value = "alex"
+  await submit()
+  expect(requests).toEqual([{ integration: DESCRIPTOR.id, host: HOST, source: "token", fields: { token: SECRET, login: "alex" } }])
+  expect(input("field:token").value).toBe("")
+  expect(JSON.stringify(store.getState())).not.toContain(SECRET)
+  if (!success) expect(document.querySelector('[role="alert"]')?.textContent).toBe("Credential refused.")
+})
+
+test("CLI selection sends no token fields even from an insecure page", async () => {
+  setSecure(false)
+  const requests: unknown[] = []
+  await mount(<ConnectForm descriptor={{ ...DESCRIPTOR, default_host: null }} />, async (_path, init) => {
+    if (!init?.body) return Response.json({ integrations: [DESCRIPTOR], connections: [CONNECTION] })
+    requests.push(JSON.parse(String(init.body)))
+    return Response.json(CONNECTION)
+  })
+  expect(input("host").required).toBe(true)
+  expect(input("host").value).toBe("")
+  input("host").value = HOST
+  input("field:token").value = SECRET
+  await click(document.querySelector<HTMLInputElement>('input[value="cli"]')!)
+  expect(document.querySelector('input[type="password"]')).toBeNull()
+  await submit()
+  expect(requests).toEqual([{ integration: DESCRIPTOR.id, host: HOST, source: "cli", fields: {} }])
+})
+
+test("disconnect needs confirmation and recheck uses the saved connection", async () => {
+  const paths: string[] = []
+  await mount(<IntegrationsDialog open onOpenChange={() => {}} onCloseAutoFocus={() => {}} />, async (path, init) => {
+    paths.push(`${init?.method ?? "GET"} ${path}`)
+    if (init?.method === "DELETE") return new Response(null, { status: 204 })
+    return Response.json(path.endsWith("/probe") ? CONNECTION : { integrations: [DESCRIPTOR], connections: [CONNECTION] })
+  })
+  await click(button("Recheck"))
+  expect(paths).toContain(`POST /api/integrations/connections/${CONNECTION.id}/probe`)
+  await click(button("Disconnect"))
+  expect(paths.some(path => path.startsWith("DELETE"))).toBe(false)
+  expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain(DISCONNECT_WARNING)
+  const confirm = [...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')].find(button => button.textContent === "Disconnect")!
+  await click(confirm)
+  expect(paths).toContain(`DELETE /api/integrations/connections/${CONNECTION.id}`)
+})
+
+test("site descriptors ask for a site, email and secret token without a default host", async () => {
+  setSecure(true)
+  const descriptor = { ...DESCRIPTOR, default_host: null, host_label: "Site", sources: ["token" as const], fields: [
+    { id: "email", label: "Email", secret: false, placeholder: "Account email" },
+    { id: "token", label: "API token", secret: true, placeholder: "Token" },
+  ] }
+  const requests: unknown[] = []
+  await mount(<ConnectForm descriptor={descriptor} />, async (_path, init) => {
+    if (!init?.body) return Response.json({ integrations: [descriptor], connections: [CONNECTION] })
+    requests.push(JSON.parse(String(init.body)))
+    return Response.json(CONNECTION)
+  })
+  expect(input("host").value).toBe("")
+  expect(input("host").required).toBe(true)
+  expect(input("field:email").type).toBe("text")
+  expect(input("field:token").type).toBe("password")
+  expect(document.body.textContent).toContain("Site")
+  input("host").value = HOST
+  input("field:email").value = "alex@example.test"
+  input("field:token").value = SECRET
+  await submit()
+  expect(requests).toEqual([{ integration: descriptor.id, host: HOST, source: "token", fields: { email: "alex@example.test", token: SECRET } }])
+})

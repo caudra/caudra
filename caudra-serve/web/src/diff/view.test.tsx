@@ -1,13 +1,15 @@
 import { afterEach, expect, jest, mock, test } from "bun:test"
 import { readFileSync } from "node:fs"
-import { act, type ReactNode } from "react"
+import { act, useState, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { EditorView } from "@codemirror/view"
 
 import { WorkbenchError, type workbenchClient } from "@/workbench/client"
 import { language } from "@/workbench/language"
+import { OCCURRENCE_CLASS } from "@/workbench/occurrences"
 import type { FileDiff } from "@/workbench/schema"
 import { EDIT, FOLDS, MOVES, type Fixture } from "./fixtures"
+import { painted } from "./editor"
 import { PREVIEW_DELAY, useLiveStructure } from "./live"
 import type { DiffStructure, HunkRef } from "./model"
 import { EVEN_SHARE, SIDES_KEY, sidesShare, WHOLE } from "./split-setting"
@@ -22,6 +24,8 @@ const RULE = /([^{}]+)\{([^{}]*)\}/g
 const BACKGROUND = /background:([^;]*)/
 const SEE_THROUGH = /transparent|none/
 const KEPT_SHARE = 30
+const WIDGET_TEXT = "Review this line"
+const REPLY_TEXT = "Half-typed reply"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -128,6 +132,14 @@ test("each hunk header holds the actions its caller draws", async () => {
   expect(actions.mock.calls[0][0]).toEqual({ index: 0, kind: "Edited", scope: undefined, old: { start: 1, end: 4 }, new: { start: 1, end: 4 } })
 })
 
+test("a word clicked on one side of a split diff highlights on both", async () => {
+  const { container } = await view(EDIT, { split: true })
+  const after = editorOf(container, `After ${PATH}`)!
+  const at = after.state.doc.toString().indexOf("total") + 1
+  await act(async () => after.dispatch({ selection: { anchor: at }, userEvent: "select.pointer" }))
+  for (const side of container.querySelectorAll(".dv-side")) expect([...side.querySelectorAll(`.${OCCURRENCE_CLASS}`)].map(mark => mark.textContent)).toEqual(["total"])
+})
+
 test("a diff without a structure compares the texts here", async () => {
   const { container } = await mount(<DiffView path="notes.txt" old={"a\nlet b = 1\n"} next={"a\nlet b = 2\n"} />)
   expect([...container.querySelectorAll(".dv-mark-changed")].map(mark => mark.textContent)).toEqual(["1", "2"])
@@ -218,7 +230,7 @@ test("a diff compared line by line says why", async () => {
 
 test("changed lines tint without hiding the selection CodeMirror draws beneath them", () => {
   const tints = [...readFileSync(STYLES, "utf8").matchAll(RULE)]
-    .filter(([, selector, body]) => selector.includes(".dv-line-") && BACKGROUND.test(body))
+    .filter(([, selector, body]) => /\.dv-line-(added|removed|moved|reindented)\b/.test(selector) && BACKGROUND.test(body))
     .map(([, , body]) => BACKGROUND.exec(body)![1])
   expect(tints.length).toBeGreaterThan(0)
   for (const tint of tints) expect(tint).toMatch(SEE_THROUGH)
@@ -235,4 +247,112 @@ test("split sides open at the share the last drag of their handle kept", async (
 test.each([["unset", null], ["not a number", "wide"], ["nothing", "0"], ["everything", "100"]])("a kept share of %s opens even", (_, kept) => {
   if (kept !== null) localStorage.setItem(SIDES_KEY, kept)
   expect(sidesShare()).toBe(EVEN_SHARE)
+})
+
+test.each([false, true])("new and old line widgets sit after their exact lines, split=%p", async split => {
+  const { container } = await view(EDIT, { split, lineWidgets: [
+    { key: "before", side: "old", line: 2, render: () => <p>{WIDGET_TEXT}</p> },
+    { key: "after", side: "new", line: 2, render: () => <p>{WIDGET_TEXT}</p> },
+  ] })
+  const before = container.querySelector('[data-line-widget="before"]')!
+  const after = container.querySelector('[data-line-widget="after"]')!
+  expect(before.previousElementSibling?.textContent).toContain("let total = 1;")
+  expect(after.previousElementSibling?.textContent).toContain("let total = 2;")
+  if (split) expect(before.closest(".dv-side")).not.toBe(after.closest(".dv-side"))
+  else expect(before.previousElementSibling?.getAttribute("data-old-line")).toBe("2")
+})
+
+test("old context maps to its new line in the unified editor", async () => {
+  const { container } = await mount(<DiffView path={PATH} old={"a\nb\nc\n"} next={"inserted\na\nb\nc\n"} lineWidgets={[{ key: "context", side: "old", line: 2, render: () => WIDGET_TEXT }]} />)
+  const slot = container.querySelector('[data-line-widget="context"]')!
+  expect(slot.previousElementSibling?.textContent).toBe("b")
+  expect(slot.nextElementSibling?.textContent).toBe("c")
+  expect(slot.closest(".dv-deleted")).toBeNull()
+})
+
+test.each([false, true])("a widget expands a fold hiding its line, split=%p", async split => {
+  const { container } = await view(FOLDS, { split, lineWidgets: [{ key: "folded", side: "old", line: 4, render: () => WIDGET_TEXT }] })
+  expect(container.querySelector(".dv-fold")).toBeNull()
+  expect(container.querySelector('[data-line-widget="folded"]')?.previousElementSibling?.textContent).toContain("value_2")
+})
+
+function ReplyDraft() {
+  const [text, setText] = useState("")
+  return <input aria-label="Inline reply" value={text} onChange={event => setText(event.target.value)} />
+}
+
+test("deleted widgets keep their React state across redraws, scrolling, and editor recreation", async () => {
+  const widgets = [{ key: "reply", side: "old" as const, line: 2, render: () => <ReplyDraft /> }]
+  const props = { path: PATH, old: EDIT.old, next: EDIT.next, structure: EDIT.structure, lineWidgets: widgets }
+  const { container, render } = await mount(<DiffView {...props} />)
+  const input = container.querySelector<HTMLInputElement>('[aria-label="Inline reply"]')!
+  const slot = input.parentElement
+  const deleted = slot?.parentElement
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, REPLY_TEXT)
+    input.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+  await render(<DiffView {...props} structure={{ ...EDIT.structure }} />)
+  expect(input.parentElement?.parentElement).not.toBe(deleted)
+  expect(container.querySelector('[aria-label="Inline reply"]')).toBe(input)
+  await act(async () => {
+    const editor = editorOf(container, `After ${PATH}`)!
+    editor.scrollDOM.dispatchEvent(new Event("scroll"))
+    editor.dispatch({ effects: EditorView.scrollIntoView(editor.state.doc.length) })
+  })
+  await render(<DiffView {...props} split />)
+  expect(container.querySelector('[aria-label="Inline reply"]')).toBe(input)
+  expect(input.value).toBe(REPLY_TEXT)
+  expect(input.parentElement).toBe(slot)
+})
+
+test.each([false, true])("gutter actions include deleted lines, keyboard access and shift-click, split=%p", async split => {
+  const action = mock()
+  const { container } = await view(EDIT, { split, onLineAction: action })
+  const button = container.querySelector<HTMLButtonElement>('[aria-label="Comment on line 2 (old side)"]')!
+  expect(button.tabIndex).toBe(0)
+  expect(button.closest('[aria-hidden="true"]')).toBeNull()
+  await act(async () => { button.focus(); button.dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true })) })
+  expect(action.mock.calls).toEqual([["old", 2, true]])
+  await act(async () => { container.querySelector<HTMLButtonElement>('[aria-label="Comment on line 3 (new side)"]')!.click() })
+  expect(action.mock.calls.at(-1)).toEqual(["new", 3, false])
+})
+
+test("file line coordinates also work for excerpts and ignore lines outside them", async () => {
+  const action = mock()
+  const { container } = await view(EDIT, {
+    excerpt: { old: [[1, 40]], new: [[1, 80]] }, onLineAction: action,
+    lineWidgets: [{ key: "excerpt", side: "old", line: 41, render: () => WIDGET_TEXT }, { key: "outside", side: "new", line: 20, render: () => WIDGET_TEXT }],
+  })
+  expect(container.querySelector('[data-line-widget="excerpt"]')?.previousElementSibling?.getAttribute("data-old-line")).toBe("41")
+  expect(container.querySelector('[data-line-widget="outside"]')).toBeNull()
+  await act(async () => { container.querySelector<HTMLButtonElement>('[aria-label="Comment on line 81 (new side)"]')!.click() })
+  expect(action.mock.calls).toEqual([["new", 81, false]])
+})
+
+test("omitting review props leaves the ordinary diff and hidden number gutters unchanged", async () => {
+  const { container, render } = await view(EDIT)
+  const content = container.querySelector(".cm-content")!.innerHTML
+  const gutters = container.querySelector(".cm-gutters")!.innerHTML
+  await render(<DiffView path={PATH} old={EDIT.old} next={EDIT.next} structure={EDIT.structure} lineWidgets={[]} />)
+  expect(container.querySelector(".cm-content")!.innerHTML).toBe(content)
+  expect(container.querySelector(".cm-gutters")!.innerHTML).toBe(gutters)
+  expect(container.querySelector(".cm-gutters")?.getAttribute("aria-hidden")).toBe("true")
+  expect(container.querySelector(".dv-comment-gutter, .dv-line-widget")).toBeNull()
+})
+
+test("without review props an edit only maps the last diff until a new structure arrives", async () => {
+  const onChange = mock()
+  const { container, render } = await view(EDIT, { onChange })
+  const editor = editorOf(container, `After ${PATH}`)!
+  await act(async () => { editor.dispatch({ changes: { from: 0, insert: "// draft\n" } }) })
+  const mapped = editor.state.field(painted)
+  await render(<DiffView path={PATH} old={EDIT.old} next={editor.state.sliceDoc()} structure={EDIT.structure} onChange={onChange} />)
+  expect(editor.state.field(painted)).toBe(mapped)
+})
+
+test("hovering deleted DOM rows reveals their gutter action too", async () => {
+  const { container } = await view(EDIT, { onLineAction: () => {} })
+  await act(async () => { container.querySelector('[data-old-line="2"]')!.dispatchEvent(new MouseEvent("mousemove", { bubbles: true })) })
+  expect(container.querySelector('.dv-line-hover')?.getAttribute("aria-label")).toBe("Comment on line 2 (old side)")
 })
