@@ -3,6 +3,8 @@ import { useState, type ReactNode } from "react"
 import { toast } from "sonner"
 
 import { SidebarMenuItem, useSidebar } from "@/components/ui/sidebar"
+import { useCoarsePointer } from "@/hooks/use-mobile"
+import { HOLD_FOR_MENU, useLongPress } from "@/lib/long-press"
 import type { ListedSession } from "@/sessions/api"
 import { pinOrder } from "@/sessions/organization"
 import RenameSession from "@/sessions/rename-form"
@@ -46,6 +48,8 @@ export default function SessionActions({
   const blocked = busy || !reachable
   const { isMobile, setOpenMobile } = useSidebar()
   const [menu, setMenu] = useState(initiallyOpen)
+  const press = useLongPress(() => setMenu(true))
+  const coarse = useCoarsePointer()
   const pins = (listed ?? []).filter((row) => row.pinned).sort(pinOrder)
   const index = pins.findIndex((row) => row.id === session.id)
   const move = (direction: -1 | 1) => {
@@ -60,11 +64,13 @@ export default function SessionActions({
   return (
     <DropdownMenu.Root open={menu} onOpenChange={setMenu}>
       <SidebarMenuItem
+        {...press}
+        className={HOLD_FOR_MENU}
         onContextMenu={(event) => {
           event.preventDefault()
           setMenu(true)
         }}
-        draggable={session.pinned && !renaming && !blocked}
+        draggable={session.pinned && !renaming && !blocked && !coarse}
         onDragStart={(event) => {
           event.dataTransfer.setData(PIN_DRAG_TYPE, session.id)
           event.dataTransfer.effectAllowed = "move"

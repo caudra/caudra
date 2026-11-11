@@ -1,20 +1,38 @@
 import { useEffect, useRef, type PointerEvent } from "react"
 
-import { intentOf, pointOf, useClickGuard } from "@/lib/drag"
+import { intentOf, pointOf } from "@/lib/drag"
 import type { Point } from "@/lib/edge-swipe"
 
 /** How long a finger rests before a press opens a menu, as long as Radix's context menus wait. */
 export const LONG_PRESS_MS = 700
+/** Keeps a held finger from selecting text or opening the browser's own menu, so the press opens the row's. */
+export const HOLD_FOR_MENU = "pointer-coarse:select-none pointer-coarse:[-webkit-touch-callout:none]"
 
-/** Runs `onPress` when a finger rests on the element, where a touch screen
+/** Swallows the click a held finger lifts with, wherever it lands: the press
+ * may have swapped the row for another element. Some browsers send no click
+ * after a long press, so the next touch lets go of it. */
+function swallowNextClick() {
+  const swallow = (event: Event) => {
+    event.preventDefault()
+    event.stopPropagation()
+    release()
+  }
+  const release = () => {
+    window.removeEventListener("click", swallow, true)
+    window.removeEventListener("pointerdown", release, true)
+  }
+  window.addEventListener("click", swallow, true)
+  window.addEventListener("pointerdown", release, true)
+}
+
+/** Runs `onPress` with the element a finger rests on, where a touch screen
  * has no right click, and swallows the click it lifts with. Moving the
  * finger, a second finger, or lifting it first, is no press. */
-export function useLongPress(onPress: () => void) {
+export function useLongPress(onPress: (target: Element) => void) {
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined)
   const start = useRef<Point | null>(null)
   const latest = useRef(onPress)
   latest.current = onPress
-  const click = useClickGuard()
   const cancel = () => {
     clearTimeout(timer.current)
     start.current = null
@@ -23,13 +41,13 @@ export function useLongPress(onPress: () => void) {
   return {
     onPointerDown(event: PointerEvent) {
       cancel()
-      click.disarm()
-      if (event.pointerType !== "touch" || !event.isPrimary) return
+      if (event.pointerType !== "touch" || !event.isPrimary || !(event.target instanceof Element)) return
+      const target = event.target
       start.current = pointOf(event)
       timer.current = setTimeout(() => {
         start.current = null
-        click.arm()
-        latest.current()
+        swallowNextClick()
+        latest.current(target)
       }, LONG_PRESS_MS)
     },
     onPointerMove(event: PointerEvent) {
@@ -37,6 +55,5 @@ export function useLongPress(onPress: () => void) {
     },
     onPointerUp: cancel,
     onPointerCancel: cancel,
-    onClickCapture: click.onClickCapture,
   }
 }

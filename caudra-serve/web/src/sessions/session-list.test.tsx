@@ -1,9 +1,10 @@
-import { afterEach, expect, mock, test } from "bun:test"
+import { afterEach, expect, jest, mock, test } from "bun:test"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import { SidebarProvider } from "@/components/ui/sidebar"
+import { LONG_PRESS_MS } from "@/lib/long-press"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import { undoHistory } from "@/lib/undo"
 import { PLACE_SEPARATOR, type Project, type SessionGroup } from "@/projects/api"
@@ -24,11 +25,12 @@ import {
   SHOW_MORE,
 } from "@/sessions/session-list"
 import { selectedLabel } from "@/sessions/selection"
-import { ARCHIVE_KEY, RENAME_KEY } from "@/sessions/session-row"
+import { ARCHIVE, ARCHIVE_KEY, RENAME_KEY } from "@/sessions/session-row"
 import { titled, useOrganized, useTitleCount } from "@/sessions/use-organized"
 import { IN_TERMINAL, STOPPING, subagentsLabel } from "@/status/session-status"
 import type { SessionStatus } from "@/events/stream"
 import { createAppStore, GROUP_KEY, SESSIONS_SETTLE_MS, StoreContext, type AppStore, type TokenStorage } from "@/store"
+import { hold, lift, type At } from "@/test/touch"
 
 const HELD_PATH = heldPath()
 const SEARCH_PATH = searchPath()
@@ -57,6 +59,7 @@ const LOAD_TURNS = 50
 const MATCH_ROW = '[data-testid="match"]'
 const GROUP_LABEL = '[data-sidebar="group-label"]'
 const OTHER_NODE = nodeIdSchema.parse("o".repeat(43))
+const AT: At = [60, 40]
 
 const listedIn = (id: string, cwd: string): ListedSession => ({
   id,
@@ -90,6 +93,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
 
 afterEach(() => {
+  jest.useRealTimers()
   for (const root of mounted.splice(0)) {
     act(() => root.unmount())
   }
@@ -727,6 +731,28 @@ test("a click without Shift or Mod opens the session and drops what was picked",
 
   expect(open.mock.calls.map(([session]) => session.id)).toEqual(["s2"])
   expect(container.querySelector('[data-testid="selection"]')).toBeNull()
+})
+
+test.each<[string, At[], boolean]>([
+  ["a finger resting on a row opens its actions, and the tap it lifts with opens no session", [AT], true],
+  ["a finger that scrolls the list opens no actions", [AT, [AT[0], AT[1] + 20]], false],
+])("%s", async (_, points, opens) => {
+  jest.useFakeTimers()
+  const { store, row } = await listedRows()
+  const open = mock((_session: { id: string }) => undefined)
+  act(() => store.setState({ open }))
+  const finger = { target: row("s2") }
+  await hold(points, finger)
+  await act(async () => jest.advanceTimersByTime(LONG_PRESS_MS))
+  await lift(points.at(-1)!, finger)
+
+  const menu = document.body.querySelector('[role="menu"]')
+  expect(menu !== null).toBe(opens)
+  if (opens) {
+    expect(menu!.textContent).toContain(ARCHIVE)
+    click(row("s2"))
+    expect(open).not.toHaveBeenCalled()
+  }
 })
 
 function Title() {
