@@ -3,6 +3,7 @@ import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { ShellContext } from "@/components/shell"
 import { TooltipProvider } from "@/components/ui/tooltip"
+import { randomId } from "@/lib/random-id"
 import { appRouter } from "@/router"
 import { createAppStore, StoreContext } from "@/store"
 import type { Fetch } from "@/store/shell"
@@ -36,7 +37,7 @@ export async function mount(node: ReactNode, fetch: Fetch, openIntegrations = ()
   const store = createAppStore({
     fetch, storage: { getItem: () => "device-token", setItem: () => {}, removeItem: () => {} },
     openSocket: () => new Promise(() => {}), route: { read: () => null, write: () => {} },
-    schedule: flush => queueMicrotask(flush), newPromptId: () => crypto.randomUUID(), setTimeout: () => () => {},
+    schedule: flush => queueMicrotask(flush), newPromptId: randomId, setTimeout: () => () => {},
   })
   const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
   await router.load()
