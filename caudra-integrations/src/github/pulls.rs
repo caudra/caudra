@@ -24,8 +24,8 @@ use crate::model::{
     StateFilter, Thread,
 };
 
-const REPOS: &str = "repos";
-const PULLS: &str = "pulls";
+pub(super) const REPOS: &str = "repos";
+pub(super) const PULLS: &str = "pulls";
 const COMMITS: &str = "commits";
 const CHECK_RUNS: &str = "check-runs";
 const STATUS: &str = "status";
@@ -54,8 +54,8 @@ const KEY_SEPARATOR: char = '\n';
 const MERGE_BASES: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 const OPEN_STATES: &[&str] = &["OPEN"];
 const CLOSED_STATES: &[&str] = &["CLOSED", "MERGED"];
-const NOT_OWNER_AND_NAME: &str = "a GitHub repository is named owner/name";
-const INVALID_PATH: &str = "path must name a file inside the repository";
+const NOT_OWNER_AND_NAME: &str = "A GitHub repository is named owner/name";
+const INVALID_PATH: &str = "Path must name a file inside the repository";
 const NOT_CHANGED: &str = "is not changed in this pull request";
 const NOT_FOUND: &str = "was not found";
 
@@ -296,7 +296,7 @@ impl ChangeRequests for GitHub {
     }
 }
 
-fn owner_and_name(repo: &RepoRef) -> Result<(&str, &str), IntegrationError> {
+pub(super) fn owner_and_name(repo: &RepoRef) -> Result<(&str, &str), IntegrationError> {
     let mut segments = repo.segments();
     match (segments.next(), segments.next(), segments.next()) {
         (Some(owner), Some(name), None) => Ok((owner, name)),
@@ -308,7 +308,7 @@ fn not_found(change: &ChangeRequestRef) -> IntegrationError {
     IntegrationError::NotFound(format!("{}#{} {NOT_FOUND}", change.repo, change.number))
 }
 
-fn pull(api: &Api<'_>, change: &ChangeRequestRef) -> Result<Pull, IntegrationError> {
+pub(super) fn pull(api: &Api<'_>, change: &ChangeRequestRef) -> Result<Pull, IntegrationError> {
     let (owner, name) = owner_and_name(&change.repo)?;
     api.get(
         &[REPOS, owner, name, PULLS, &change.number.to_string()],

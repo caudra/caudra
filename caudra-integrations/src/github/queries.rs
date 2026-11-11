@@ -118,3 +118,45 @@ pub(super) const THREADS: Document = Document {
 }",
     fragments: &[REVIEW_COMMENT_FIELDS, PERSON_FIELDS],
 };
+
+pub(super) const REPLY: Document = Document {
+    operation: "ChangeRequestReply",
+    text: "mutation ChangeRequestReply($thread: ID!, $body: String!) {
+  addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $thread, body: $body}) {
+    comment { ...ReviewCommentFields }
+  }
+}",
+    fragments: &[REVIEW_COMMENT_FIELDS, PERSON_FIELDS],
+};
+
+pub(super) const RESOLVE: Document = Document {
+    operation: "ChangeRequestResolve",
+    text: "mutation ChangeRequestResolve($thread: ID!) {
+  resolveReviewThread(input: {threadId: $thread}) { thread { id } }
+}",
+    fragments: &[],
+};
+
+pub(super) const UNRESOLVE: Document = Document {
+    operation: "ChangeRequestUnresolve",
+    text: "mutation ChangeRequestUnresolve($thread: ID!) {
+  unresolveReviewThread(input: {threadId: $thread}) { thread { id } }
+}",
+    fragments: &[],
+};
+
+pub(super) const READY: Document = Document {
+    operation: "ChangeRequestReady",
+    text: "mutation ChangeRequestReady($pull: ID!) {
+  markPullRequestReadyForReview(input: {pullRequestId: $pull}) { pullRequest { id } }
+}",
+    fragments: &[],
+};
+
+pub(super) const DRAFT: Document = Document {
+    operation: "ChangeRequestDraft",
+    text: "mutation ChangeRequestDraft($pull: ID!) {
+  convertPullRequestToDraft(input: {pullRequestId: $pull}) { pullRequest { id } }
+}",
+    fragments: &[],
+};

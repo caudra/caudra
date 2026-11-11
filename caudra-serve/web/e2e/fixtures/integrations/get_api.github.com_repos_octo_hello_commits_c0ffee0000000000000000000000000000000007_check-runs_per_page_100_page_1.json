@@ -1,0 +1,34 @@
+{
+  "status": 200,
+  "body": {
+    "total_count": 2,
+    "check_runs": [
+      {
+        "name": "build",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/octo/hello/actions/runs/3001/job/1",
+        "details_url": null,
+        "started_at": "2026-11-10T09:00:00Z",
+        "completed_at": "2026-11-10T09:04:00Z",
+        "output": {
+          "title": "Build succeeded",
+          "summary": null
+        }
+      },
+      {
+        "name": "test",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/octo/hello/actions/runs/3001/job/2",
+        "details_url": null,
+        "started_at": "2026-11-10T09:00:00Z",
+        "completed_at": "2026-11-10T09:06:00Z",
+        "output": {
+          "title": "12 tests passed",
+          "summary": null
+        }
+      }
+    ]
+  }
+}

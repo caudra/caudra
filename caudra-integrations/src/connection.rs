@@ -23,10 +23,10 @@ const REDIRECTS: [u16; 5] = [301, 302, 303, 307, 308];
 const MAX_REDIRECTS: usize = 3;
 const REDACTED: &str = "Secret(redacted)";
 const INVALID_HOST: &str =
-    "host must be a bare host name such as github.com, optionally with a :port";
-const NO_LOCATION: &str = "the service redirected without saying where";
-const REDIRECTED_AWAY: &str = "the service redirected to another host";
-const TOO_MANY_REDIRECTS: &str = "the service redirected too many times";
+    "Host must be a bare host name such as github.com, optionally with a :port";
+const NO_LOCATION: &str = "The service redirected without saying where";
+const REDIRECTED_AWAY: &str = "The service redirected to another host";
+const TOO_MANY_REDIRECTS: &str = "The service redirected too many times";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -183,6 +183,12 @@ impl Connection {
 
     pub fn credential(&self) -> &Credential {
         &self.credential
+    }
+
+    /// Drops every answer kept for this connection, once a write may have
+    /// changed what they say.
+    pub fn forget_answers(&self) {
+        self.http.cache.forget(&self.id);
     }
 
     /// Sends `request`, answering a read from what was kept while it is

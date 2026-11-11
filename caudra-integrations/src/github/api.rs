@@ -29,8 +29,8 @@ const GRAPHQL_PAUSE: SignedDuration = SignedDuration::from_secs(60);
 const NOT_FOUND_TYPE: &str = "NOT_FOUND";
 const FORBIDDEN_TYPE: &str = "FORBIDDEN";
 const RATE_LIMITED_TYPE: &str = "RATE_LIMITED";
-const NO_TOKEN: &str = "the connection holds no token";
-const OUTSIDE: &str = "the request leaves the connection's API";
+const NO_TOKEN: &str = "The connection holds no token";
+const OUTSIDE: &str = "The request leaves the connection's API";
 const NO_DATA: &str = "GitHub answered without data";
 
 /// The REST and GraphQL roots for `host`: GitHub's own API for github.com,
@@ -118,6 +118,51 @@ impl<'a> Api<'a> {
         document: &Document,
         variables: &V,
     ) -> Result<T, IntegrationError> {
+        self.graphql(document, variables, true)
+    }
+
+    /// Runs a mutation, which is never kept.
+    pub(super) fn mutate<T: DeserializeOwned, V: Serialize>(
+        &self,
+        document: &Document,
+        variables: &V,
+    ) -> Result<T, IntegrationError> {
+        self.graphql(document, variables, false)
+    }
+
+    /// Sends `body` to a REST path and decodes the answer.
+    pub(super) fn send_json<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        segments: &[&str],
+        body: &impl Serialize,
+    ) -> Result<T, IntegrationError> {
+        let url = self.rest.url(segments.iter().copied(), &[]);
+        decode(
+            &self
+                .send(Request::json(method, url, REST_ACCEPT, body)?)?
+                .body,
+        )
+    }
+
+    /// Sends `body` to a REST path and answers whatever status came back, for
+    /// a write that tells some refusals apart itself.
+    pub(super) fn write(
+        &self,
+        method: Method,
+        segments: &[&str],
+        body: &impl Serialize,
+    ) -> Result<Response, IntegrationError> {
+        let url = self.rest.url(segments.iter().copied(), &[]);
+        self.exchange(Request::json(method, url, REST_ACCEPT, body)?)
+    }
+
+    fn graphql<T: DeserializeOwned, V: Serialize>(
+        &self,
+        document: &Document,
+        variables: &V,
+        cacheable: bool,
+    ) -> Result<T, IntegrationError> {
         let text = [document.text]
             .iter()
             .chain(document.fragments)
@@ -134,7 +179,7 @@ impl<'a> Api<'a> {
                 variables,
             },
         )?;
-        request.cacheable = true;
+        request.cacheable = cacheable;
         let response = self.send(request)?;
         let reply: GraphQlReply<T> = decode(&response.body)?;
         if let Some(error) = reply.errors.into_iter().next() {
@@ -152,21 +197,34 @@ impl<'a> Api<'a> {
             .ok_or_else(|| IntegrationError::Failed(NO_DATA.to_owned()))
     }
 
-    fn send(&self, mut request: Request) -> Result<Response, IntegrationError> {
+    fn send(&self, request: Request) -> Result<Response, IntegrationError> {
+        let response = self.exchange(request)?;
+        if response.is_success() {
+            Ok(response)
+        } else {
+            Err(refusal(&response))
+        }
+    }
+
+    fn exchange(&self, mut request: Request) -> Result<Response, IntegrationError> {
         if !self.rest.admits(&request.url) && !self.graphql.admits(&request.url) {
             return Err(IntegrationError::Invalid(OUTSIDE.to_owned()));
         }
         request.headers = HEADERS;
         request.authorization = Some(self.authorization.clone());
-        let response = self.connection.send(request)?;
-        if response.is_success() {
-            return Ok(response);
-        }
-        let message = serde_json::from_slice::<Message>(&response.body)
-            .map(|message| message.message)
-            .unwrap_or_else(|_| format!("GitHub answered {}", response.status));
-        Err(IntegrationError::from_status(response.status, message))
+        self.connection.send(request)
     }
+}
+
+/// GitHub's own words for a refusal, or its status when it gave none.
+pub(super) fn refusal_message(response: &Response) -> String {
+    serde_json::from_slice::<Message>(&response.body)
+        .map(|message| message.message)
+        .unwrap_or_else(|_| format!("GitHub answered {}", response.status))
+}
+
+fn refusal(response: &Response) -> IntegrationError {
+    IntegrationError::from_status(response.status, refusal_message(response))
 }
 
 fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, IntegrationError> {

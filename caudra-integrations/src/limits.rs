@@ -23,7 +23,7 @@ const RETRY_AFTER: &str = "retry-after";
 const RATE_LIMIT_REMAINING: &str = "x-ratelimit-remaining";
 const RATE_LIMIT_RESET: &str = "x-ratelimit-reset";
 const NONE_REMAINING: &str = "0";
-const BUSY: &str = "too many requests to this service are already running; try again shortly";
+const BUSY: &str = "Too many requests to this service are already running, so try again shortly";
 
 #[derive(Default)]
 struct Gate {

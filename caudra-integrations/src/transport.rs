@@ -154,7 +154,7 @@ impl Response {
 pub enum TransportError {
     #[error("{0}")]
     Unreachable(String),
-    #[error("the answer is larger than {0} bytes")]
+    #[error("The answer is larger than {0} bytes")]
     TooLarge(usize),
 }
 
@@ -257,7 +257,7 @@ impl Transport for HttpTransport {
         }
         if let Some(authorization) = &request.authorization {
             let mut value = HeaderValue::from_str(authorization.expose()).map_err(|_| {
-                TransportError::Unreachable("the credential is not a valid header".to_owned())
+                TransportError::Unreachable("The credential is not a valid header".to_owned())
             })?;
             value.set_sensitive(true);
             builder = builder.header(AUTHORIZATION, value);

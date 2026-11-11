@@ -1,0 +1,47 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "repository": {
+        "pullRequest": {
+          "reviewThreads": {
+            "pageInfo": {
+              "hasNextPage": false,
+              "endCursor": null
+            },
+            "nodes": [
+              {
+                "id": "PRRT_kwDOhello0001",
+                "path": "src/main.rs",
+                "line": 4,
+                "startLine": null,
+                "diffSide": "RIGHT",
+                "isResolved": false,
+                "isOutdated": false,
+                "viewerCanResolve": true,
+                "viewerCanUnresolve": false,
+                "viewerCanReply": true,
+                "comments": {
+                  "nodes": [
+                    {
+                      "id": "PRRC_kwDOhello0001",
+                      "author": {
+                        "login": "ada",
+                        "url": "https://github.com/ada",
+                        "name": "Ada Lovelace"
+                      },
+                      "body": "Should this greet the user by name rather than the world?",
+                      "createdAt": "2026-11-10T09:30:00Z",
+                      "updatedAt": "2026-11-10T09:30:00Z",
+                      "url": "https://github.com/octo/hello/pull/7#discussion_r2001"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

@@ -806,9 +806,9 @@ mod tests {
     use crate::grouped::{PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
     use crate::instance::SERVE_DIRECTORY;
     use crate::integrations::{
-        CHANGE_REQUEST_PATH, CHANGE_REQUESTS_PATH, CHECKS_PATH, CONNECTION_PATH,
+        CHANGE_REQUEST_PATH, CHANGE_REQUESTS_PATH, CHECKS_PATH, COMMENTS_PATH, CONNECTION_PATH,
         CONNECTION_PROBE_PATH, CONNECTIONS_PATH, FILE_PATH, FILES_PATH, INTEGRATIONS_PATH,
-        THREADS_PATH,
+        MERGE_PATH, REPLIES_PATH, RESOLVED_PATH, REVIEWS_PATH, STATE_PATH, THREADS_PATH,
     };
     use crate::projects::{self, PROJECT_WORKTREES_PATH, SESSION_PATH, WORKTREE_PATH};
     use crate::routes::{INFO_PATH, LOGIN_CODE_FIELD, LOGIN_CODE_PATH, LOGIN_PATH, SHUTDOWN_PATH};
@@ -850,7 +850,7 @@ mod tests {
     /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
     /// or these tests never check it.
     const DOCS_GUIDE_PAGE: &str = "/api/docs/pages/guide";
-    const HUB_ROUTES: [(Method, &str); 21] = [
+    const HUB_ROUTES: [(Method, &str); 27] = [
         (Method::GET, INFO_PATH),
         (Method::GET, DOCS_PATH),
         (Method::GET, DOCS_GUIDE_PAGE),
@@ -872,6 +872,12 @@ mod tests {
         (Method::GET, FILES_PATH),
         (Method::GET, FILE_PATH),
         (Method::GET, THREADS_PATH),
+        (Method::POST, COMMENTS_PATH),
+        (Method::POST, REPLIES_PATH),
+        (Method::PUT, RESOLVED_PATH),
+        (Method::POST, REVIEWS_PATH),
+        (Method::POST, MERGE_PATH),
+        (Method::PUT, STATE_PATH),
     ];
     /// Every node route that a credential guards, relative to its node.
     const NODE_ROUTES: [(Method, &str); 18] = [

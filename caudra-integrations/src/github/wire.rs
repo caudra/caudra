@@ -1,7 +1,7 @@
 //! GitHub's answers as it sends them, and how each becomes the neutral model.
 
 use jiff::Timestamp;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::model::{
     ChangeRequest, ChangeRequestState, CheckConclusion, CheckStatus, ChecksSummary, Comment,
@@ -345,29 +345,101 @@ pub(super) struct ReviewNode {
     submitted_at: Option<Timestamp>,
 }
 
+impl From<ReviewStateWire> for ReviewState {
+    fn from(state: ReviewStateWire) -> Self {
+        match state {
+            ReviewStateWire::Approved => Self::Approved,
+            ReviewStateWire::ChangesRequested => Self::ChangesRequested,
+            ReviewStateWire::Commented => Self::Commented,
+            ReviewStateWire::Dismissed => Self::Dismissed,
+            ReviewStateWire::Pending => Self::Pending,
+        }
+    }
+}
+
 impl From<ReviewNode> for Review {
     fn from(node: ReviewNode) -> Self {
         Self {
             id: node.id,
             author: node.author.map(Person::from),
-            state: match node.state {
-                ReviewStateWire::Approved => ReviewState::Approved,
-                ReviewStateWire::ChangesRequested => ReviewState::ChangesRequested,
-                ReviewStateWire::Commented => ReviewState::Commented,
-                ReviewStateWire::Dismissed => ReviewState::Dismissed,
-                ReviewStateWire::Pending => ReviewState::Pending,
-            },
+            state: node.state.into(),
             body: node.body,
             submitted_at: node.submitted_at,
         }
     }
 }
 
+/// A conversation comment as REST answers it. Its id is the node id, as
+/// GraphQL reads name the same comment.
 #[derive(Deserialize)]
+pub(super) struct RestComment {
+    node_id: String,
+    user: Option<User>,
+    body: Option<String>,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+    html_url: Option<String>,
+}
+
+impl From<RestComment> for Comment {
+    fn from(comment: RestComment) -> Self {
+        Self {
+            id: comment.node_id,
+            author: comment.user.map(Person::from),
+            body: comment.body.unwrap_or_default(),
+            created_at: comment.created_at,
+            updated_at: comment.updated_at,
+            url: comment.html_url,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct RestReview {
+    node_id: String,
+    user: Option<User>,
+    state: ReviewStateWire,
+    body: Option<String>,
+    submitted_at: Option<Timestamp>,
+}
+
+impl From<RestReview> for Review {
+    fn from(review: RestReview) -> Self {
+        Self {
+            id: review.node_id,
+            author: review.user.map(Person::from),
+            state: review.state.into(),
+            body: review.body.unwrap_or_default(),
+            submitted_at: review.submitted_at,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ReplyData {
+    pub add_pull_request_review_thread_reply: ReplyPayload,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ReplyPayload {
+    pub comment: Option<CommentNode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub(super) enum DiffSide {
     Left,
     Right,
+}
+
+impl From<Side> for DiffSide {
+    fn from(side: Side) -> Self {
+        match side {
+            Side::Old => Self::Left,
+            Side::New => Self::Right,
+        }
+    }
 }
 
 impl From<DiffSide> for Side {
@@ -402,6 +474,7 @@ pub(super) struct Sha {
 
 #[derive(Deserialize)]
 pub(super) struct Pull {
+    pub node_id: String,
     pub head: Sha,
     pub base: Sha,
 }

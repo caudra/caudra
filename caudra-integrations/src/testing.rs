@@ -29,6 +29,7 @@ pub(crate) struct Sent {
     pub operation: Option<String>,
     pub authorization: Option<String>,
     pub if_none_match: Option<String>,
+    pub body: Option<Value>,
 }
 
 #[derive(Default)]
@@ -69,10 +70,12 @@ impl Fake {
 
 impl Transport for Fake {
     fn send(&self, request: &Request) -> Result<Response, TransportError> {
-        let operation = request
+        let body = request
             .body
             .as_deref()
-            .and_then(|body| serde_json::from_slice::<Value>(body).ok())
+            .and_then(|body| serde_json::from_slice::<Value>(body).ok());
+        let operation = body
+            .as_ref()
             .and_then(|body| body.get(OPERATION_FIELD)?.as_str().map(str::to_owned));
         self.sent
             .lock()
@@ -86,6 +89,7 @@ impl Transport for Fake {
                     .as_ref()
                     .map(|secret| secret.expose().to_owned()),
                 if_none_match: request.if_none_match.clone(),
+                body,
             });
         let key = match &operation {
             Some(operation) => format!("{}{OPERATION_MARK}{operation}", request.url),

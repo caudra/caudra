@@ -7,15 +7,17 @@ use test_case::test_case;
 
 use super::GitHub;
 use super::pulls::MAX_SIDE_BYTES;
-use crate::IntegrationError;
-use crate::change_requests::ChangeRequests;
+use crate::change_requests::{ChangeRequestReview, ChangeRequests};
 use crate::connection::{Connection, Credential, Host, Secret};
 use crate::integration::Integration;
 use crate::model::{
-    ChangeRequestRef, ChangeRequestState, CheckConclusion, CheckStatus, ChecksSummary, FileStatus,
-    ListQuery, Mergeable, RepoRef, ReviewDecision, Side, StateFilter,
+    ChangeRequestRef, ChangeRequestState, CheckConclusion, CheckStatus, ChecksSummary,
+    DraftComment, FileStatus, ListQuery, MergeMethod, MergeSubmission, Mergeable, RepoRef,
+    ReviewDecision, ReviewState, ReviewSubmission, ReviewVerdict, Side, StateFilter, TargetState,
 };
 use crate::testing::{CONNECTION_ID, Fake, TOKEN, TOKEN_FIELD, connection, http};
+use crate::transport::Method;
+use crate::{IntegrationError, Reason};
 
 const PUBLIC: &str = "github.com";
 const ENTERPRISE: &str = "ghe.example.com";
@@ -27,6 +29,7 @@ const GRAPHQL: &str = "https://api.github.com/graphql";
 const REPO: &str = "octo/hello";
 const NUMBER: u64 = 7;
 const PULL: &str = "https://api.github.com/repos/octo/hello/pulls/7";
+const PULL_NODE: &str = "PR_node7";
 const HEAD: &str = "headsha";
 const BASE: &str = "basesha";
 const MERGE_BASE: &str = "mergebasesha";
@@ -58,8 +61,20 @@ const LIST: &str = "ChangeRequestList";
 const DETAIL: &str = "ChangeRequestDetail";
 const COMMENTS: &str = "ChangeRequestComments";
 const THREADS: &str = "ChangeRequestThreads";
+const REPLY: &str = "ChangeRequestReply";
+const RESOLVE: &str = "ChangeRequestResolve";
+const UNRESOLVE: &str = "ChangeRequestUnresolve";
+const READY: &str = "ChangeRequestReady";
+const ISSUE_COMMENTS: &str = "https://api.github.com/repos/octo/hello/issues/7/comments";
+const REVIEWS: &str = "https://api.github.com/repos/octo/hello/pulls/7/reviews";
+const MERGE: &str = "https://api.github.com/repos/octo/hello/pulls/7/merge";
+const THREAD: &str = "PRRT_thread1";
+const COMMENT_NODE: &str = "IC_comment1";
+const REVIEW_NODE: &str = "PRR_review1";
+const TEXT: &str = "Thanks, fixed";
 const WHEN: &str = "2026-01-02T03:04:05Z";
 const OK: u16 = 200;
+const CREATED: u16 = 201;
 const NUL: u8 = 0;
 const SPARE: usize = 1;
 
@@ -117,6 +132,10 @@ fn detail(merge_state: &str, comments_next: Option<&str>) -> Value {
     json!({ "data": { "repository": { "viewerPermission": "WRITE", "pullRequest": pull } } })
 }
 
+fn pull() -> Value {
+    json!({ "node_id": PULL_NODE, "head": { "sha": HEAD }, "base": { "sha": BASE } })
+}
+
 fn pull_file(name: &str, status: &str, patch: Option<&str>, changes: u64) -> Value {
     json!({
         "filename": name, "previous_filename": null, "status": status,
@@ -126,10 +145,7 @@ fn pull_file(name: &str, status: &str, patch: Option<&str>, changes: u64) -> Val
 
 fn revisions_setup(fake: &Fake, file: Value) {
     fake.json(FILES_PAGE_ONE, &json!([file]));
-    fake.json(
-        PULL,
-        &json!({ "head": { "sha": HEAD }, "base": { "sha": BASE } }),
-    );
+    fake.json(PULL, &pull());
     fake.json(
         COMPARE,
         &json!({ "merge_base_commit": { "sha": MERGE_BASE } }),
@@ -335,10 +351,7 @@ fn the_detail_pages_through_every_comment() {
 #[test]
 fn checks_merge_check_runs_and_commit_statuses() {
     let fake = fake();
-    fake.json(
-        PULL,
-        &json!({ "head": { "sha": HEAD }, "base": { "sha": BASE } }),
-    );
+    fake.json(PULL, &pull());
     fake.json(
         CHECK_RUNS,
         &json!({ "total_count": 1, "check_runs": [{
@@ -474,4 +487,203 @@ fn threads_map_their_side_and_who_may_resolve_them() {
     assert_eq!(thread.line, Some(4));
     assert!(thread.resolved && thread.can_resolve);
     assert_eq!(thread.comments.len(), 1);
+}
+
+fn rest_comment() -> Value {
+    json!({
+        "id": 11, "node_id": COMMENT_NODE, "body": TEXT, "created_at": WHEN, "updated_at": WHEN,
+        "html_url": "https://github.com/octo/hello/pull/7#issuecomment-11",
+        "user": { "login": LOGIN, "html_url": "https://github.com/octo" },
+    })
+}
+
+fn sent_body(fake: &Fake, index: usize) -> Value {
+    fake.sent()[index].body.clone().unwrap()
+}
+
+#[test]
+fn a_comment_posts_to_the_pull_requests_conversation() {
+    let fake = fake();
+    fake.reply(
+        ISSUE_COMMENTS,
+        CREATED,
+        &[],
+        rest_comment().to_string().into_bytes(),
+    );
+
+    let comment = GitHub
+        .comment(&connection(&fake, PUBLIC), &change(), TEXT)
+        .unwrap();
+
+    assert_eq!(comment.id, COMMENT_NODE);
+    assert_eq!(comment.author.unwrap().login, LOGIN);
+    let sent = fake.sent();
+    assert_eq!(
+        (sent[0].method, sent[0].url.as_str()),
+        (Method::Post, ISSUE_COMMENTS)
+    );
+    assert_eq!(sent_body(&fake, 0), json!({ "body": TEXT }));
+}
+
+#[test]
+fn a_reply_is_a_mutation_that_is_never_kept() {
+    let fake = fake();
+    fake.operation(
+        GRAPHQL,
+        REPLY,
+        &json!({ "data": { "addPullRequestReviewThreadReply": { "comment": comment("rc2") } } }),
+    );
+    let connection = Connection::new(
+        CONNECTION_ID.to_owned(),
+        Host::parse(PUBLIC).unwrap(),
+        Credential::new([(TOKEN_FIELD.to_owned(), Secret::new(TOKEN.to_owned()))].into()),
+        http(&fake, Duration::MAX),
+    );
+
+    let first = GitHub.reply(&connection, &change(), THREAD, TEXT).unwrap();
+    GitHub.reply(&connection, &change(), THREAD, TEXT).unwrap();
+
+    assert_eq!(first.id, "rc2");
+    assert_eq!(fake.sent().len(), 2);
+    assert_eq!(
+        sent_body(&fake, 0)["variables"],
+        json!({ "thread": THREAD, "body": TEXT })
+    );
+}
+
+#[test_case(true, RESOLVE; "resolve")]
+#[test_case(false, UNRESOLVE; "unresolve")]
+fn resolving_names_only_the_thread(resolved: bool, operation: &str) {
+    let fake = fake();
+    fake.operation(
+        GRAPHQL,
+        operation,
+        &json!({ "data": { "thread": { "id": THREAD } } }),
+    );
+
+    GitHub
+        .set_resolved(&connection(&fake, PUBLIC), &change(), THREAD, resolved)
+        .unwrap();
+
+    assert_eq!(fake.sent()[0].operation.as_deref(), Some(operation));
+    assert_eq!(
+        sent_body(&fake, 0)["variables"],
+        json!({ "thread": THREAD })
+    );
+}
+
+#[test]
+fn a_review_sends_its_verdict_and_line_comments() {
+    let fake = fake();
+    fake.reply(
+        REVIEWS,
+        OK,
+        &[],
+        json!({
+            "id": 5, "node_id": REVIEW_NODE, "user": { "login": LOGIN, "html_url": null },
+            "state": "CHANGES_REQUESTED", "body": TEXT, "submitted_at": WHEN,
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    let review = ReviewSubmission {
+        verdict: ReviewVerdict::RequestChanges,
+        body: TEXT.to_owned(),
+        comments: vec![
+            DraftComment {
+                path: CHANGED_PATH.to_owned(),
+                line: 4,
+                side: Side::New,
+                start_line: Some(2),
+                body: TEXT.to_owned(),
+            },
+            DraftComment {
+                path: CHANGED_PATH.to_owned(),
+                line: 9,
+                side: Side::Old,
+                start_line: Some(9),
+                body: TEXT.to_owned(),
+            },
+        ],
+    };
+
+    let submitted = GitHub
+        .submit_review(&connection(&fake, PUBLIC), &change(), &review)
+        .unwrap();
+
+    assert_eq!(submitted.id, REVIEW_NODE);
+    assert_eq!(submitted.state, ReviewState::ChangesRequested);
+    assert_eq!(
+        sent_body(&fake, 0),
+        json!({
+            "event": "REQUEST_CHANGES", "body": TEXT, "comments": [
+                { "path": CHANGED_PATH, "line": 4, "side": "RIGHT", "start_line": 2, "start_side": "RIGHT", "body": TEXT },
+                { "path": CHANGED_PATH, "line": 9, "side": "LEFT", "body": TEXT },
+            ],
+        })
+    );
+}
+
+#[test_case(OK, None; "merged")]
+#[test_case(405, Some(Reason::Conflict); "not_mergeable")]
+#[test_case(409, Some(Reason::Conflict); "head_moved")]
+#[test_case(403, Some(Reason::Forbidden); "forbidden")]
+#[test_case(422, Some(Reason::Failed); "refused")]
+fn a_merge_names_the_head_it_expects(status: u16, refusal: Option<Reason>) {
+    let fake = fake();
+    fake.reply(MERGE, status, &[], br#"{"message":"no"}"#.to_vec());
+    let merge = MergeSubmission {
+        method: MergeMethod::Squash,
+        title: Some(TEXT.to_owned()),
+        message: None,
+        expected_head_sha: HEAD.to_owned(),
+    };
+
+    let merged = GitHub.merge(&connection(&fake, PUBLIC), &change(), &merge);
+
+    assert_eq!(merged.err().map(|error| error.reason()), refusal);
+    assert_eq!(fake.sent()[0].method, Method::Put);
+    assert_eq!(
+        sent_body(&fake, 0),
+        json!({ "merge_method": "squash", "commit_title": TEXT, "sha": HEAD })
+    );
+}
+
+#[test_case(TargetState::Closed, "closed"; "close")]
+#[test_case(TargetState::Open, "open"; "reopen")]
+fn closing_and_reopening_patch_the_state(state: TargetState, sent: &str) {
+    let fake = fake();
+    fake.json(PULL, &pull());
+
+    GitHub
+        .set_state(&connection(&fake, PUBLIC), &change(), state)
+        .unwrap();
+
+    assert_eq!(
+        (fake.sent()[0].method, fake.sent()[0].url.as_str()),
+        (Method::Patch, PULL)
+    );
+    assert_eq!(sent_body(&fake, 0), json!({ "state": sent }));
+}
+
+#[test]
+fn ready_for_review_marks_the_pull_requests_node() {
+    let fake = fake();
+    fake.json(PULL, &pull());
+    fake.operation(
+        GRAPHQL,
+        READY,
+        &json!({ "data": { "markPullRequestReadyForReview": { "pullRequest": { "id": PULL_NODE } } } }),
+    );
+
+    GitHub
+        .set_state(&connection(&fake, PUBLIC), &change(), TargetState::Ready)
+        .unwrap();
+
+    let sent = fake.sent();
+    assert_eq!(sent[1].operation.as_deref(), Some(READY));
+    assert_eq!(
+        sent_body(&fake, 1)["variables"],
+        json!({ "pull": PULL_NODE })
+    );
 }

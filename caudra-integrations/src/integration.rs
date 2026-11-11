@@ -9,7 +9,7 @@ use crate::connection::{Connection, Credential, CredentialSource, Host};
 use crate::issues::IssueTracker;
 use crate::model::{Account, MergeMethod};
 
-const NO_CLI: &str = "this service has no command-line login to use";
+const NO_CLI: &str = "This service has no command-line login to use";
 
 /// One field the settings form asks for when the source is a token.
 #[derive(Debug, Serialize)]

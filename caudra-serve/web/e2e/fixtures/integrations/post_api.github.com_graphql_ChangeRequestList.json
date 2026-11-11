@@ -1,0 +1,52 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "repository": {
+        "pullRequests": {
+          "pageInfo": {
+            "hasNextPage": false,
+            "endCursor": null
+          },
+          "nodes": [
+            {
+              "number": 7,
+              "title": "Move the greeting into its own module",
+              "url": "https://github.com/octo/hello/pull/7",
+              "state": "OPEN",
+              "isDraft": false,
+              "author": {
+                "login": "grace",
+                "url": "https://github.com/grace",
+                "name": "Grace Hopper"
+              },
+              "headRefName": "feature",
+              "headRefOid": "c0ffee0000000000000000000000000000000007",
+              "baseRefName": "main",
+              "createdAt": "2026-11-10T09:00:00Z",
+              "updatedAt": "2026-11-10T09:30:00Z",
+              "comments": {
+                "totalCount": 1
+              },
+              "reviewDecision": "REVIEW_REQUIRED",
+              "additions": 6,
+              "deletions": 1,
+              "changedFiles": 2,
+              "commits": {
+                "nodes": [
+                  {
+                    "commit": {
+                      "statusCheckRollup": {
+                        "state": "SUCCESS"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

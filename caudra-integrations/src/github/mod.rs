@@ -1,11 +1,13 @@
 //! GitHub and GitHub Enterprise Server: the only code that knows GitHub.
 //! Reads go through REST where it answers in one call and GraphQL where it
 //! folds several into one, such as a pull request with its checks summary,
-//! review decision and the viewer's permissions.
+//! review decision and the viewer's permissions. Writes use whichever of the
+//! two offers the action.
 
 mod api;
 mod pulls;
 mod queries;
+mod review;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -17,10 +19,10 @@ use std::time::Duration;
 use caudra_terminal_host::bounded_process::{self, ProcessError};
 
 use crate::IntegrationError;
-use crate::change_requests::ChangeRequests;
+use crate::change_requests::{ChangeRequestReview, ChangeRequests};
 use crate::connection::{Connection, Credential, CredentialSource, Host, Secret};
 use crate::integration::{Capabilities, CredentialField, Descriptor, Integration};
-use crate::model::Account;
+use crate::model::{Account, MergeMethod};
 use api::Api;
 use wire::User;
 
@@ -31,7 +33,7 @@ const GH_PROMPT_VAR: &str = "GH_PROMPT_DISABLED";
 const GH_PROMPT_OFF: &str = "1";
 const GH_TIMEOUT: Duration = Duration::from_secs(10);
 const USER: &str = "user";
-const NO_GH: &str = "the gh command is not installed on the machine running the server";
+const NO_GH: &str = "The gh command is not installed on the machine running the server";
 
 static DESCRIPTOR: Descriptor = Descriptor {
     id: "github",
@@ -49,11 +51,11 @@ static DESCRIPTOR: Descriptor = Descriptor {
     token_url: Some("https://github.com/settings/tokens"),
     capabilities: Capabilities {
         change_requests: true,
-        review: false,
+        review: true,
         issues: false,
-        merge_methods: &[],
-        resolve_threads: false,
-        drafts: false,
+        merge_methods: &[MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase],
+        resolve_threads: true,
+        drafts: true,
         change_request_noun: Some("pull request"),
     },
 };
@@ -83,13 +85,15 @@ impl Integration for GitHub {
                 ProcessError::Spawn(spawn) if spawn.kind() == ErrorKind::NotFound => {
                     IntegrationError::Unsupported(NO_GH.to_owned())
                 }
-                other => IntegrationError::Failed(format!("gh auth token did not answer: {other}")),
+                other => IntegrationError::Failed(format!(
+                    "The gh auth token command did not answer: {other}"
+                )),
             })?;
         let token = String::from_utf8(finished.stdout).unwrap_or_default();
         let token = token.trim();
         if !finished.status.success() || token.is_empty() {
             return Err(IntegrationError::Unauthorized(format!(
-                "gh is not signed in to {host}; run gh auth login --hostname {host}"
+                "The gh command is not signed in to {host}, so run gh auth login --hostname {host}"
             )));
         }
         Ok(Credential::new(
@@ -98,6 +102,10 @@ impl Integration for GitHub {
     }
 
     fn change_requests(&self) -> Option<&dyn ChangeRequests> {
+        Some(self)
+    }
+
+    fn review(&self) -> Option<&dyn ChangeRequestReview> {
         Some(self)
     }
 }

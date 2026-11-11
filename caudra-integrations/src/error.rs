@@ -21,7 +21,7 @@ pub enum IntegrationError {
     Forbidden(String),
     #[error("{0}")]
     NotFound(String),
-    #[error("the service is limiting requests, so try again after {retry_at}")]
+    #[error("The service is limiting requests, so try again after {retry_at}")]
     RateLimited { retry_at: Timestamp },
     #[error("{0}")]
     Unreachable(String),

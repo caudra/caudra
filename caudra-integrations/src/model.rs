@@ -13,7 +13,7 @@ const CURRENT_DIRECTORY: &str = ".";
 const PARENT_DIRECTORY: &str = "..";
 const REPO_PUNCTUATION: &[u8] = b"-_.";
 const MAX_REPO_PATH_BYTES: usize = 512;
-const INVALID_REPO: &str = "repo must be a remote path such as owner/name";
+const INVALID_REPO: &str = "Repo must be a remote path such as owner/name";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Person {

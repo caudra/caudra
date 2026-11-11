@@ -1,0 +1,12 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "unresolveReviewThread": {
+        "thread": {
+          "id": "PRRT_kwDOhello0001"
+        }
+      }
+    }
+  }
+}

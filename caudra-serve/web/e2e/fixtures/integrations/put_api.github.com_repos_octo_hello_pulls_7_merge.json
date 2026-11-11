@@ -1,0 +1,8 @@
+{
+  "status": 200,
+  "body": {
+    "sha": "f00d000000000000000000000000000000000008",
+    "merged": true,
+    "message": "Pull Request successfully merged"
+  }
+}

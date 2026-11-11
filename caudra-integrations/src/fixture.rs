@@ -29,7 +29,7 @@ const DIGEST_HEX_CHARS: usize = 16;
 const OPERATION_FIELD: &str = "operationName";
 const MISSING_STATUS: u16 = 404;
 const MESSAGE_FIELD: &str = "message";
-const NO_FIXTURE: &str = "no fixture answers this request";
+const NO_FIXTURE: &str = "No fixture answers this request";
 
 #[derive(Deserialize)]
 struct Fixture {

@@ -11,20 +11,20 @@ use caudra_storage::integrations::{
 use caudra_storage::{StateDir, StorageError};
 use serde::{Deserialize, Serialize};
 
-use crate::change_requests::ChangeRequests;
+use crate::change_requests::{ChangeRequestReview, ChangeRequests};
 use crate::connection::{Connection, Credential, CredentialSource, Host, Http, Secret};
 use crate::integration::{Descriptor, Integration};
 use crate::model::Account;
 use crate::{IntegrationError, registry};
 
-const UNKNOWN_INTEGRATION: &str = "there is no integration";
-const UNKNOWN_CONNECTION: &str = "there is no connection";
-const NOT_CONNECTED: &str = "no account is connected for";
-const UNKNOWN_FIELD: &str = "this service asks for no field";
+const UNKNOWN_INTEGRATION: &str = "There is no integration";
+const UNKNOWN_CONNECTION: &str = "There is no connection";
+pub const NOT_CONNECTED: &str = "No account is connected for";
+const UNKNOWN_FIELD: &str = "This service asks for no field";
 const MISSING_FIELD: &str = "is required";
-const MISSING_SECRET: &str = "the saved credential is missing, so connect again";
-const UNSAVED: &str = "the connection could not be saved";
-const UNREADABLE: &str = "the saved connection could not be read";
+const MISSING_SECRET: &str = "The saved credential is missing, so connect again";
+const UNSAVED: &str = "The connection could not be saved";
+const UNREADABLE: &str = "The saved connection could not be read";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -279,22 +279,50 @@ impl Hub {
         host: &str,
         call: impl FnOnce(&dyn ChangeRequests, &Connection) -> Result<T, IntegrationError>,
     ) -> Result<T, IntegrationError> {
+        self.with_capability(
+            host,
+            |service| service.change_requests(),
+            |change_requests, connection| call(change_requests, connection),
+        )
+    }
+
+    /// Runs the write `call` against the connection for exactly `host`, then
+    /// drops every answer kept for that connection, whether the write went
+    /// through or not, so the next read sees what the service holds now.
+    pub fn with_review<T>(
+        &self,
+        host: &str,
+        call: impl FnOnce(&dyn ChangeRequestReview, &Connection) -> Result<T, IntegrationError>,
+    ) -> Result<T, IntegrationError> {
+        self.with_capability(
+            host,
+            |service| service.review(),
+            |review, connection| {
+                let answer = call(review, connection);
+                connection.forget_answers();
+                answer
+            },
+        )
+    }
+
+    fn with_capability<C: ?Sized + 'static, T>(
+        &self,
+        host: &str,
+        capability: impl Fn(&'static dyn Integration) -> Option<&'static C>,
+        call: impl FnOnce(&C, &Connection) -> Result<T, IntegrationError>,
+    ) -> Result<T, IntegrationError> {
         let host = Host::parse(host)?;
-        let (service, record) = self
+        let (service, able, record) = self
             .saved()
             .iter()
             .filter(|saved| saved.record.host == host.as_str())
             .find_map(|saved| {
                 let service = registry::integration(&saved.record.integration)?;
-                service.change_requests()?;
-                Some((service, saved.record.clone()))
+                Some((service, capability(service)?, saved.record.clone()))
             })
             .ok_or_else(|| IntegrationError::NotConnected(format!("{NOT_CONNECTED} {host}")))?;
         let connection = self.connection(service, &record)?;
-        let change_requests = service
-            .change_requests()
-            .ok_or_else(|| IntegrationError::NotConnected(format!("{NOT_CONNECTED} {host}")))?;
-        let answer = call(change_requests, &connection);
+        let answer = call(able, &connection);
         if let Err(error @ IntegrationError::Unauthorized(_)) = &answer {
             self.cli_credentials().remove(&record.id);
             if let Some(entry) = self
