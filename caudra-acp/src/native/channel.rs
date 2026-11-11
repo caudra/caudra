@@ -27,7 +27,7 @@ use smol::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(test)]
 use strum::VariantNames;
 
-use super::host::{ChunkSource, HostRpc, OperationRegistry, UnresolvedIntents};
+use super::host::{ChunkSource, HostRpc, OperationRegistry};
 use super::rpc::{WireChunk, WireControlError, WireRead, WireReply, WireRequest};
 use crate::locked;
 use crate::owner::{NativeAttachment, NativeReads};
@@ -169,6 +169,7 @@ impl NativeLink {
             resources,
             shares,
             permissions,
+            intents,
             ..
         } = reads;
         let encoder = Arc::new(NativeEncoder::new(Arc::new(JoinedSections {
@@ -184,7 +185,7 @@ impl NativeLink {
             control,
             controller,
             generation,
-            Arc::new(UnresolvedIntents),
+            Arc::new(intents.under(policy.clone())),
             operations,
             Arc::new(LinkChunks {
                 encoder: Arc::clone(&encoder),

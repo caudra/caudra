@@ -5,6 +5,7 @@ mod channel;
 #[cfg(test)]
 mod frozen;
 mod host;
+mod intents;
 mod ledger;
 mod rpc;
 
@@ -13,8 +14,12 @@ pub use channel::{
     write_frame,
 };
 pub use host::{
-    CONTINUATION_ENDED, HostIntents, HostRpc, OperationRegistry, PROMPT_INTENT, Resolving,
-    UNCOUNTABLE_SPEND, UNRESOLVED_INTENT,
+    CONTINUATION_ENDED, HostIntents, HostRpc, OperationRegistry, Resolving, UNCOUNTABLE_SPEND,
+};
+pub(crate) use intents::NodeSession;
+pub use intents::{
+    BUFFER_ACTION_INTENT, FORK_ADOPTION_INTENT, IMAGE_NOT_HELD, LOCAL_ON_REMOTE, NOT_ON_HOST,
+    NodeIntents, REMOTE_ON_LOCAL, UNRESOLVED_INTENT,
 };
 pub use ledger::{OperationLedger, Settled};
 pub use rpc::{

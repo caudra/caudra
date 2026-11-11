@@ -7,13 +7,20 @@ use std::thread;
 use arc_swap::ArcSwapOption;
 use caudra_agent::headless::TabRuntime;
 use caudra_agent::native::{
-    NATIVE_FRAME_BYTES, WireBoundaryFrame, WireEvent, WireFrame, WireFrameRef, WireValueRef,
+    BUFFER_CLICK_ACTION, NATIVE_FRAME_BYTES, WireBoundaryFrame, WireEvent, WireFrame, WireFrameRef,
+    WireValueRef,
 };
 use caudra_agent::session::changes::{ChangeServiceFactory, ChangeStores};
-use caudra_agent::session::{NativeSubscription, SessionEvents};
+use caudra_agent::session::choice::ModelChoice;
+use caudra_agent::session::control::{ControlError, ControlReply, SessionCommand};
+use caudra_agent::session::{
+    NativeSubscription, SessionEvents, SessionSelection, SessionStateChange,
+};
 use caudra_agent::types::{AgentEvent, HOST_EVENT_RUN_ID};
 use caudra_agent::{AgentMode, PromptAdmission, StoredSession};
+use caudra_config::ModelPolicy;
 use caudra_link::Channel;
+use caudra_providers::Timeouts;
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{PermissionMode, SessionLease};
@@ -22,23 +29,23 @@ use futures::io::AsyncReadExt;
 use smol::{Task, Timer, future};
 use test_case::test_case;
 
-use super::native::PROJECT;
-use super::{Host, params};
+use super::native::{PROJECT, PROMPT, REPLY, queue, said, texts_until_reply};
+use super::{Host, Reply, params};
 use crate::AcpParams;
 use crate::errors::NOT_SERVED;
 use crate::lifecycle::STOP_WITHIN;
 use crate::locked;
 use crate::native::{
-    LinkControllers, NativeLink, OperationId, PROMPT_INTENT, UNRESOLVED_INTENT, WireChannelFrame,
-    WireChunk, WireControlError, WireOperation, WireOutcome, WirePrompt, WireQuery, WireRead,
-    WireRequest, WireResult, read_frame, write_frame,
+    BUFFER_ACTION_INTENT, LinkControllers, NativeLink, OperationId, UNRESOLVED_INTENT,
+    WireChannelFrame, WireChunk, WireControlError, WireOperation, WireOutcome, WirePrompt,
+    WireQuery, WireRead, WireRequest, WireResult, read_frame, write_frame,
 };
 use crate::owner::NativeAttachment;
 use crate::policy::{ABOVE_CAP, ConnectionPolicy, PolicySource, RemotePolicy};
 use crate::server::{CONNECTION_BUDGET_BYTES, Open, TabParams};
 use crate::tabs::Publication;
 use crate::test_link::{MemoryLink, native_channels};
-use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC};
+use crate::test_support::{FRAME_TIMEOUT, OFFLINE_SPEC, SELECTED_SPEC};
 
 const BEFORE_SUBSCRIBING: usize = 8;
 const RACING: usize = 256;
@@ -61,6 +68,11 @@ const NEVER_FRAMED: &str = "the host sent no frame in time";
 const SNAPSHOT_FIRST: &str = "a link's first frame is the session's snapshot";
 const RELEASED_EARLY: &str = "the link let go of a frame its client was still reading";
 const STILL_SERVING: &str = "the node kept serving a link its hub let go of";
+const NOT_AS_IN_PROCESS: &str = "an intent across a link ran otherwise than its front end's";
+const NEVER_ANSWERED: &str = "the session answered its front end's command";
+const NO_SELECTION: &str = "the session announces a pick to every controller";
+const THINKING_OFF: &str = "off";
+const TASK: &str = "toolu_absent";
 
 /// How the host serves the session a client joins.
 #[derive(Clone, Copy)]
@@ -477,15 +489,13 @@ fn a_client_joined_across_a_link_streams_reads_and_controls_the_session() {
                 query: WireQuery::Context { task_id: None },
             },
         );
-        let prompted = ask(
+        let clicked = ask(
             &mut hub,
             u64::MAX,
-            WireOperation::QueueSubmit {
-                prompt: WirePrompt {
-                    text: STREAMED.into(),
-                    ..WirePrompt::default()
-                },
-                admission: PromptAdmission::Queue,
+            WireOperation::BufferAction {
+                buffer_id: 0,
+                action: BUFFER_CLICK_ACTION.into(),
+                row: 0,
             },
         );
         drop((hub, running));
@@ -525,12 +535,154 @@ fn a_client_joined_across_a_link_streams_reads_and_controls_the_session() {
             "{queried:?}"
         );
         assert_eq!(
-            prompted,
+            clicked,
             Err(WireControlError::Refused {
-                message: format!("{PROMPT_INTENT} {UNRESOLVED_INTENT}"),
+                message: format!("{BUFFER_ACTION_INTENT} {UNRESOLVED_INTENT}"),
             })
         );
         assert!(served, "{STILL_SERVING}");
+    });
+}
+
+/// R-4AINTENTS: a prompt across a link runs on the host as a tab's prompt does: the turn it
+/// starts asks the model what the same prompt from the tab asks it, and the session's clients
+/// hear the reply.
+#[test]
+fn a_remote_prompt_runs_the_turn_a_tab_prompt_runs() {
+    super::isolated(|| {
+        let host = host(Serving::Spawned, |_| {});
+        let client = host.connect();
+        let (cwd, script) = client.project(PROJECT);
+        let (opener, _) = opened(&host, Serving::Spawned, &cwd);
+        let mut heard = opener.events.snapshot.sequence;
+        let in_process_turn = |heard: &mut u64| {
+            queue(&opener, PROMPT, AgentMode::Build);
+            script.reply(Reply::Text(REPLY));
+            texts_until_reply(&opener.events, heard);
+            script.last_sent()
+        };
+        in_process_turn(&mut heard);
+        let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, None);
+
+        script.reply(Reply::Text(REPLY));
+        let prompted = ask(
+            &mut hub,
+            1,
+            WireOperation::QueueSubmit {
+                prompt: WirePrompt {
+                    text: PROMPT.into(),
+                    ..WirePrompt::default()
+                },
+                admission: PromptAdmission::Queue,
+            },
+        );
+        let turns = prompted.is_ok().then(|| {
+            let replied = texts_until_reply(&opener.events, &mut heard);
+            let remote = script.last_sent();
+            (replied, remote, in_process_turn(&mut heard))
+        });
+        drop((hub, running));
+        shut(host, opener);
+
+        assert!(prompted.is_ok(), "{prompted:?}");
+        let (replied, remote, in_process) = turns.unwrap();
+        assert_eq!(replied, [REPLY]);
+        assert_eq!(
+            said(&remote[remote.len() - 1..]),
+            said(&in_process[in_process.len() - 1..]),
+            "{NOT_AS_IN_PROCESS}"
+        );
+    });
+}
+
+/// What `opener`'s session answers `command` with, asked by the front end that opened it.
+fn in_process<T>(
+    opener: &NativeAttachment,
+    command: impl FnOnce(ControlReply<T>) -> SessionCommand,
+) -> Result<T, ControlError> {
+    let (reply, answered) = ControlReply::channel();
+    opener.control.request(command(reply).into())?;
+    answered.recv_timeout(FRAME_TIMEOUT).expect(NEVER_ANSWERED)
+}
+
+/// The next selection `events` hears the session announce.
+fn announced_selection(events: &NativeSubscription) -> SessionSelection {
+    loop {
+        let event = smol::block_on(future::or(
+            async { events.recv_sequenced_async().await.expect(NO_EVENT) },
+            async {
+                Timer::after(FRAME_TIMEOUT).await;
+                panic!("{NO_SELECTION}");
+            },
+        ));
+        if let AgentEvent::SessionState(change) = &event.envelope.event
+            && let SessionStateChange::Selection(selection) = change.as_ref()
+        {
+            return selection.clone();
+        }
+    }
+}
+
+/// R-4AINTENTS: a model pick, a task's settings change and a settings reload across a link run
+/// on the host as the same asks of the front end that opened the session do: the pick reaches
+/// every controller of the session, and the change resolves to what the front end's resolves to.
+#[test]
+fn remote_picks_and_settings_run_as_the_front_end_s_do() {
+    super::isolated(|| {
+        let host = host(Serving::Spawned, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (opener, _) = opened(&host, Serving::Spawned, &cwd);
+        let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, None);
+
+        let picked = ask(
+            &mut hub,
+            1,
+            WireOperation::CommitSelection {
+                spec: OFFLINE_SPEC.into(),
+                thinking: THINKING_OFF.into(),
+                fast: false,
+            },
+        );
+        let announced = picked.is_ok().then(|| announced_selection(&opener.events));
+        let switched = ask(
+            &mut hub,
+            2,
+            WireOperation::SwitchTask {
+                task_id: TASK.into(),
+                model: Some(OFFLINE_SPEC.into()),
+                thinking: None,
+            },
+        );
+        let change = smol::block_on(
+            ModelChoice::new(Arc::new(ModelPolicy::default()), Timeouts::default())
+                .change(Some(OFFLINE_SPEC.into()), None),
+        )
+        .unwrap();
+        let switched_in_process = in_process(&opener, |reply| SessionCommand::SwitchTask {
+            task_id: TASK.into(),
+            change: Box::new(change),
+            reply,
+        });
+        let reloaded = ask(&mut hub, 3, WireOperation::ReloadSettings);
+        drop((hub, running));
+        shut(host, opener);
+
+        assert_eq!(picked, Ok(WireOutcome::Done));
+        assert_eq!(
+            announced.map(|announced| (announced.model, announced.fast)),
+            Some((OFFLINE_SPEC.to_owned(), false))
+        );
+        assert_eq!(
+            switched,
+            switched_in_process
+                .map(|switched| WireOutcome::TaskSwitched {
+                    switched: switched.into(),
+                })
+                .map_err(WireControlError::from),
+            "{NOT_AS_IN_PROCESS}"
+        );
+        assert_eq!(reloaded, Ok(WireOutcome::Done));
     });
 }
 

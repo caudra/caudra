@@ -17,6 +17,7 @@ use caudra_agent::mcp::transport::BoxFuture;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::remote_project_context::RemoteProjectContext;
 use caudra_agent::session::changes::ChangeStores;
+use caudra_agent::session::choice::ModelChoice;
 use caudra_agent::session::control::{ControlError, Departed, Leave, SessionCommand};
 use caudra_agent::session::persist::SessionWriter;
 use caudra_agent::session::restore_guard::SiblingHold;
@@ -59,6 +60,7 @@ use crate::lifecycle::{
     StartContext, StartOutcome, StartRequest, Started, close_session, close_unrun,
     spawn_quiet_close, spawn_start, spawn_tab_close, stop_on,
 };
+use crate::native::{NodeIntents, NodeSession};
 use crate::outbound::{Caller, ConnectionId, Frames, Outbound};
 use crate::owner::{AttachedSession, NativeAttachment};
 use crate::ownership::SessionOwnership;
@@ -1344,9 +1346,10 @@ impl Server {
         } else {
             self.require_served(&sid)
                 .and_then(|()| match self.sessions.get(&sid) {
-                    Some(SessionSlot::Active(state)) => {
-                        Ok((state.outbound.served()?, state.owner.joiner()))
-                    }
+                    Some(SessionSlot::Active(state)) => Ok((
+                        state.outbound.served()?,
+                        state.owner.joiner(self.node_intents(state)),
+                    )),
                     _ => Err(not_served()),
                 })
         };
@@ -1371,6 +1374,22 @@ impl Server {
             let _ = reply.send(joined);
         })
         .detach();
+    }
+
+    /// How the host resolves the intents of `state`'s controllers across a link, from what it
+    /// runs the session with.
+    fn node_intents(&self, state: &SessionState) -> NodeIntents {
+        NodeIntents::from(NodeSession {
+            models: ModelChoice::new(Arc::clone(&self.params.model_policy), self.params.timeouts),
+            mode: state.current_mode.clone(),
+            cwd: state.cwd.clone(),
+            remote: state.remote,
+            storage: state.owner.storage().clone(),
+            config: state.runtime.config.clone(),
+            prompt_profiles: Arc::clone(&state.runtime.prompt_profiles),
+            registry: Arc::clone(&state.runtime.registry),
+            mcp: state.mcp.clone(),
+        })
     }
 
     /// Whether the host runs `session`, or still stops a runtime of it that would not stop.
@@ -1627,7 +1646,8 @@ impl Server {
         }
         // Before the pump takes the first subscription, so the client's starts beside it.
         let deserted = native.is_some_and(|native| {
-            let attachment = state.owner.attach_native().map(|mut attachment| {
+            let intents = self.node_intents(&state);
+            let attachment = state.owner.attach_native(intents).map(|mut attachment| {
                 if leased {
                     attachment.session =
                         Some(AttachedSession::slot(&mut state, self.events.clone()));

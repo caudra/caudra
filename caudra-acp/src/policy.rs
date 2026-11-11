@@ -82,7 +82,7 @@ impl ConnectionPolicy {
         self.admit_cwd(cwd)
     }
 
-    fn admit_cwd(&self, cwd: &Path) -> Result<(), AcpError> {
+    pub(crate) fn admit_cwd(&self, cwd: &Path) -> Result<(), AcpError> {
         if !self.holds(cwd) {
             return Err(policy_denied(&format!("{} {OUTSIDE_ROOTS}", cwd.display())));
         }

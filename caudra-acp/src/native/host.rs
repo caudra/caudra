@@ -43,15 +43,6 @@ pub const UNCOUNTABLE_SPEND: &str =
     "a controller's spend must cost a finite amount of zero or more";
 /// What a continuation answers when its admission ended without saying how.
 pub const CONTINUATION_ENDED: &str = "the continuation ended before it was admitted";
-/// Why [`UnresolvedIntents`] refuses an intent, after the intent's name.
-pub const UNRESOLVED_INTENT: &str = "is not resolved for a controller across a link yet";
-pub const PROMPT_INTENT: &str = "A prompt";
-pub const SELECTION_INTENT: &str = "A model selection";
-pub const SETTINGS_INTENT: &str = "A settings reload";
-pub const TRANSITION_INTENT: &str = "A transition";
-pub const SETTINGS_CHANGE_INTENT: &str = "A settings change";
-pub const FORK_ADOPTION_INTENT: &str = "A fork's adoption";
-pub const BUFFER_ACTION_INTENT: &str = "A buffer action";
 
 /// What the host resolves a request's intent into, from its own config and workspace.
 pub type Resolving<T> = BoxFuture<'static, Result<T, String>>;
@@ -74,50 +65,6 @@ pub trait HostIntents: Send + Sync {
     /// Runs `action` of the live buffer `buffer_id` at `row`. False when the host knows no
     /// such buffer or action.
     fn buffer_action(&self, buffer_id: u64, action: &str, row: usize) -> Result<bool, String>;
-}
-
-/// The intents of a controller across a link, each refused by name until the node resolves
-/// them from its own config and workspace (RT6-4r).
-pub struct UnresolvedIntents;
-
-impl UnresolvedIntents {
-    fn refused<T: Send + 'static>(intent: &str) -> Resolving<T> {
-        Box::pin(future::ready(Err(unresolved(intent))))
-    }
-}
-
-fn unresolved(intent: &str) -> String {
-    format!("{intent} {UNRESOLVED_INTENT}")
-}
-
-impl HostIntents for UnresolvedIntents {
-    fn prompt(&self, _: WirePrompt) -> Resolving<AgentInput> {
-        Self::refused(PROMPT_INTENT)
-    }
-
-    fn selection(&self, _: String, _: String, _: bool) -> Resolving<SessionModel> {
-        Self::refused(SELECTION_INTENT)
-    }
-
-    fn settings(&self) -> Resolving<SessionSettings> {
-        Self::refused(SETTINGS_INTENT)
-    }
-
-    fn transition(&self, _: WireTransition) -> Resolving<Transition> {
-        Self::refused(TRANSITION_INTENT)
-    }
-
-    fn settings_change(&self, _: Option<String>, _: Option<String>) -> Resolving<SettingsChange> {
-        Self::refused(SETTINGS_CHANGE_INTENT)
-    }
-
-    fn adopt_fork(&self, _: ForkedSession) -> Resolving<CaudraId> {
-        Self::refused(FORK_ADOPTION_INTENT)
-    }
-
-    fn buffer_action(&self, _: u64, _: &str, _: usize) -> Result<bool, String> {
-        Err(unresolved(BUFFER_ACTION_INTENT))
-    }
 }
 
 /// What a link answers a [`WireRead`] from: what it holds for the attachment, never the
@@ -1403,17 +1350,13 @@ mod tests {
 
     impl Host {
         fn new() -> Self {
-            Self::resolving(Arc::new(Intents))
-        }
-
-        fn resolving(intents: Arc<dyn HostIntents>) -> Self {
             let (control, session) = SessionController::channel(ControlCapabilities::all());
             let controller = controller();
             let rpc = Arc::new(HostRpc::new(
                 Arc::new(control),
                 controller.clone(),
                 GENERATION,
-                intents,
+                Arc::new(Intents),
                 Arc::default(),
                 Arc::new(Held),
             ));
@@ -1667,47 +1610,6 @@ mod tests {
                 })
             );
             assert!(host.session.is_empty(), "a read reached the session");
-        });
-    }
-
-    #[test_case(WireOperation::QueueSubmit {
-        prompt: prompt(),
-        admission: PromptAdmission::Queue,
-    }, PROMPT_INTENT ; "prompt")]
-    #[test_case(WireOperation::Transition {
-        transition: WireTransition::Profile { name: CONTROLLER_LABEL.into() },
-    }, TRANSITION_INTENT ; "transition")]
-    #[test_case(WireOperation::ReloadSettings, SETTINGS_INTENT ; "settings")]
-    #[test_case(WireOperation::BufferAction {
-        buffer_id: KNOWN_BUFFER,
-        action: TASK.into(),
-        row: 0,
-    }, BUFFER_ACTION_INTENT ; "buffer_action")]
-    fn an_intent_the_node_does_not_resolve_yet_is_refused_by_name(
-        operation: WireOperation,
-        intent: &str,
-    ) {
-        smol::block_on(async {
-            let host = Host::resolving(Arc::new(UnresolvedIntents));
-            let link = host.link();
-            let mut ledger = OperationLedger::default();
-            let request = ledger.begin(operation);
-            link.requests
-                .send(request.clone())
-                .expect("the host listens");
-
-            let reply = link.replies.recv_async().await.expect("the host replies");
-
-            assert_eq!(
-                reply.result,
-                Err(WireControlError::Refused {
-                    message: format!("{intent} {UNRESOLVED_INTENT}"),
-                })
-            );
-            assert!(
-                host.session.is_empty(),
-                "a refused intent reached the session"
-            );
         });
     }
 

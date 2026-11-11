@@ -9,6 +9,7 @@ use caudra_agent::context::ContextStore;
 use caudra_agent::headless::{InteractiveHandle, Live, SessionRun, SessionShares, SharedSession};
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::permissions::PermissionManager;
+use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, ControlCapabilities, ControlError,
@@ -36,6 +37,7 @@ use flume::{Receiver, WeakSender};
 use smol::{Timer, future};
 
 use crate::lifecycle::LeaseRelease;
+use crate::native::NodeIntents;
 use crate::server::Incoming;
 use crate::session::SessionState;
 use crate::{AcpRuntime, AcpRuntimeGuard};
@@ -49,6 +51,7 @@ pub struct SessionView {
     pub registry: Arc<ToolRegistry>,
     pub workspace_session: Option<WorkspaceSession>,
     pub local_documents: Option<Arc<LocalDocumentStore>>,
+    pub prompt_profiles: Arc<PromptProfileCatalog>,
 }
 
 impl From<&AcpRuntime> for SessionView {
@@ -58,6 +61,7 @@ impl From<&AcpRuntime> for SessionView {
             registry: Arc::clone(&runtime.registry),
             workspace_session: runtime.workspace_session.clone(),
             local_documents: runtime.local_documents.clone(),
+            prompt_profiles: Arc::clone(&runtime.prompt_profiles),
         }
     }
 }
@@ -200,10 +204,12 @@ pub struct NativeReads {
     /// subagent histories, path locks, mailbox and task host, and where its swaps and settings
     /// go.
     pub shares: SessionShares,
+    /// How the host resolves what a controller across a link asks by intent.
+    pub intents: NodeIntents,
 }
 
-impl From<&InteractiveHandle> for NativeReads {
-    fn from(handle: &InteractiveHandle) -> Self {
+impl NativeReads {
+    fn of(handle: &InteractiveHandle, intents: NodeIntents) -> Self {
         Self {
             events: handle.events.clone(),
             queue: handle.queue.clone(),
@@ -224,6 +230,7 @@ impl From<&InteractiveHandle> for NativeReads {
             restored: handle.restored.clone(),
             resources: handle.resources.clone(),
             shares: handle.shares(),
+            intents,
         }
     }
 }
@@ -292,7 +299,7 @@ impl SessionControl for NativeControl {
 
 /// Joins a native client to a session the host runs, whose pump already took its first
 /// subscription.
-pub(crate) struct Joiner(Weak<InteractiveHandle>);
+pub(crate) struct Joiner(Weak<InteractiveHandle>, NodeIntents);
 
 impl Joiner {
     /// Subscribes at the session's current sequence, then builds what the client reads of it
@@ -304,7 +311,7 @@ impl Joiner {
         Some(NativeAttachment {
             control: Arc::new(NativeControl(Arc::downgrade(&handle))),
             events,
-            reads: NativeReads::from(handle.as_ref()),
+            reads: NativeReads::of(handle.as_ref(), self.1.clone()),
             session: None,
         })
     }
@@ -349,19 +356,19 @@ impl Owner {
 
     /// Attaches a native client to the session, whose pump has not started yet, so the client
     /// gets every event the session published from the first one.
-    pub(crate) fn attach_native(&mut self) -> Option<NativeAttachment> {
+    pub(crate) fn attach_native(&mut self, intents: NodeIntents) -> Option<NativeAttachment> {
         let first = self.first_events.as_mut()?;
         Some(NativeAttachment {
             control: Arc::new(NativeControl(Arc::downgrade(&self.handle))),
             events: self.handle.events.subscribe_beside(first),
-            reads: NativeReads::from(self.handle.as_ref()),
+            reads: NativeReads::of(self.handle.as_ref(), intents),
             session: None,
         })
     }
 
     /// What joins one more native client to the running session, without keeping it alive.
-    pub(crate) fn joiner(&self) -> Joiner {
-        Joiner(Arc::downgrade(&self.handle))
+    pub(crate) fn joiner(&self, intents: NodeIntents) -> Joiner {
+        Joiner(Arc::downgrade(&self.handle), intents)
     }
 
     /// Runs `operation` off the host's loop.
