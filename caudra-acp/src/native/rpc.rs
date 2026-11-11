@@ -13,8 +13,9 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 use caudra_agent::native::{
-    Project, WireBoundPrefix, WireContextSnapshot, WireSelectedMode, WireSubagentHistory,
-    WireTranscriptChunk, WireTranscriptRef, WireValueChunk, WireValueRef,
+    Project, WireBoundPrefix, WireContextSnapshot, WireLarge, WireMessage, WireSelectedMode,
+    WireShellOutput, WireSubagentHistory, WireTaskPage, WireTranscriptChunk, WireTranscriptRef,
+    WireValueChunk, WireValueRef,
 };
 use caudra_agent::permissions::{
     ComposedRow, PermissionAnswer, PermissionRequest, PermissionRowGrant,
@@ -34,6 +35,7 @@ use caudra_automation::request::{AutomationError, AutomationRequest, AutomationR
 use caudra_config::CacheWarmingMode;
 use caudra_providers::{Billing, DocumentSource, ImageSource, TokenUsage};
 use caudra_storage::autopilot::{AutopilotStopper, DecisionOutcome};
+use caudra_storage::background::BackgroundCursor;
 use caudra_storage::id::CaudraId;
 use caudra_storage::permission_patterns::PatternDefinition;
 use caudra_storage::permission_state::PermissionLifetime;
@@ -782,6 +784,22 @@ pub enum WireQuery {
     PendingRequest {
         request_id: String,
     },
+    /// A page of the task archive, older than `before` or from the newest.
+    TaskHistory {
+        before: Option<BackgroundCursor>,
+    },
+    /// A task's latest invocation, archived or not.
+    TaskStatus {
+        id: String,
+    },
+    /// The transcript an invocation last saved.
+    TaskTranscript {
+        invocation: String,
+    },
+    /// A shell command's output, live or kept, or a background shell job's live output.
+    ShellOutput {
+        execution_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -802,6 +820,18 @@ pub enum WireQueryAnswer {
     },
     PendingRequest {
         request: Option<Box<PermissionRequest>>,
+    },
+    TaskHistory {
+        page: WireTaskPage,
+    },
+    TaskStatus {
+        card: Box<TaskCard>,
+    },
+    TaskTranscript {
+        transcript: Option<WireLarge<Vec<WireMessage>>>,
+    },
+    ShellOutput {
+        output: WireShellOutput,
     },
 }
 

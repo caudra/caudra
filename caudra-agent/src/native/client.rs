@@ -25,6 +25,7 @@ use super::payload::{WireLarge, WireValueChunk, WireValueRef};
 use super::report::{WireTabReport, WireTabReportFrame, WireTabSections};
 use super::snapshot::{WireBoundaryFrame, WireSnapshot};
 use super::stream::{FRAME_REF_KEY, MirrorError, StreamFrame, WireFrameRef};
+use super::tasks::{RemoteTaskHost, RemoteTasks, WireTaskSections};
 use super::unproject::FromWire;
 use crate::autopilot::AutopilotHandle;
 use crate::headless::SessionShares;
@@ -72,6 +73,8 @@ pub struct CopiedReads {
     pub goal: GoalHandle,
     /// The host's autopilot, which the tab shows and never engages, restores or runs.
     pub autopilot: AutopilotHandle,
+    /// The host's background tasks and shell commands, `None` while the host runs none.
+    pub tasks: Option<RemoteTasks>,
 }
 
 /// A session as a front end holds it over a native channel.
@@ -195,6 +198,25 @@ impl SessionCopy {
         }
         self.tab.apply(&frame);
         Some(frame.report)
+    }
+
+    /// Reads the host's tasks through `host` from now on, when the host runs any.
+    pub fn serve_tasks(&mut self, session: CaudraId, host: Arc<dyn RemoteTaskHost>) {
+        self.copied.tasks = self
+            .host
+            .tasks
+            .as_ref()
+            .map(|tasks| RemoteTasks::new(session, host, WireTaskSections::listed(tasks)));
+    }
+
+    /// Takes the host's tasks and shell commands as its link sent them since they last changed,
+    /// reading a frame sent by reference first.
+    pub async fn tasks(&self, frame: &[u8], reader: &dyn HeldReader) -> Result<(), NativeError> {
+        let sections = serde_json::from_value(resolve(frame, reader).await?)?;
+        if let Some(tasks) = &self.copied.tasks {
+            tasks.mirror(sections);
+        }
+        Ok(())
     }
 
     /// Takes the host's goal and autopilot as its link sent them since the last frame, reading a

@@ -160,8 +160,8 @@ pub use stream::{
 };
 pub use tasks::{
     RemoteTaskHost, RemoteTasks, ShellOutputRead, TaskArchive, TaskWatch, UNKNOWN_SHELL,
-    WireSessionWork, WireShellKept, WireShellOutput, WireShellView, WireTaskPage,
-    WireTaskSections, read_transcript, task_change, wire_transcript,
+    WireSessionWork, WireShellKept, WireShellOutput, WireShellView, WireTaskPage, WireTaskSections,
+    read_transcript, task_change, wire_transcript,
 };
 pub use unproject::{FromWire, inline};
 

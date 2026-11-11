@@ -6,16 +6,19 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use caudra_agent::agent::aside::AsideQuestion;
+use caudra_agent::background::BackgroundTasks;
 use caudra_agent::context::ContextKey;
-use caudra_agent::native::WireSelectedMode;
+use caudra_agent::native::{
+    TaskArchive, WireSelectedMode, WireShellOutput, WireTaskPage, WireValueRef, wire_transcript,
+};
 use caudra_agent::permissions::PermissionAnswer;
 use caudra_agent::session::control::{
     AgentCommand, AsideAsk, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
     CancelTarget, ClientImplement, ClientSpend, ControlError, ControlReply, Controller,
     ControllerHold, ForkedSession, GoalRequest, HoldChange, LiveCommand, ModeModel, QueueAdmission,
     QueuePrompt, QueueRequest, QueuedMessage, Restored, SessionCommand, SessionControl,
-    SessionModel, SessionRequest, SessionSettings, TaskGuideReceipt, TaskGuideState, Transition,
-    TransitionReceipt, UnsupportedControl,
+    SessionModel, SessionRequest, SessionSettings, TASK_UNAVAILABLE, TaskGuideReceipt,
+    TaskGuideState, Transition, TransitionReceipt, UnsupportedControl,
 };
 use caudra_agent::session::query::{SessionQuery, ToolsPreviewSelection};
 use caudra_agent::types::Answerer;
@@ -24,6 +27,7 @@ use caudra_automation::request::{AutomationRequest, SessionSignal};
 use caudra_automation::snapshot::PauseSource;
 use caudra_providers::provider::BoxFuture;
 use caudra_providers::{AutopilotMessageKind, AutopilotOrigin, Message};
+use caudra_storage::background::BackgroundCursor;
 use caudra_storage::id::CaudraId;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use caudra_workflow::WorkflowRequest;
@@ -33,8 +37,8 @@ use smol::future;
 use super::rpc::{
     OperationId, WireAgentCommand, WireAsideKind, WireAutomationSignal, WireAutopilotRequest,
     WireChunk, WireClientSpend, WireControlError, WireHold, WireImplementOpening, WireMcpCommand,
-    WireOperation, WireOperationStatus, WireOutcome, WirePrompt, WireQuery, WireRead, WireReply,
-    WireRequest, WireRestored, WireResult, WireTaskGuideState, WireTransition,
+    WireOperation, WireOperationStatus, WireOutcome, WirePrompt, WireQuery, WireQueryAnswer,
+    WireRead, WireReply, WireRequest, WireRestored, WireResult, WireTaskGuideState, WireTransition,
 };
 use crate::locked;
 
@@ -85,9 +89,61 @@ pub trait HostIntents: Send + Sync {
 }
 
 /// What a link answers a [`WireRead`] from: what it holds for the attachment, never the
-/// session.
+/// session. It reads the session's task archive and commands' output too, and holds what is too
+/// large to answer inline.
 pub trait ChunkSource: Send + Sync {
     fn read(&self, read: &WireRead) -> Option<WireChunk>;
+    /// The session's task runtime as it stands.
+    fn tasks(&self) -> Option<BackgroundTasks>;
+    /// Holds `json` for the link to read a chunk at a time.
+    fn hold(&self, json: String) -> WireValueRef;
+}
+
+/// What a query reads: what the session's runtime answers, or what the link reads of the
+/// session's task runtime, as a tab of the host reads it of its own.
+enum HostQuery {
+    Session(SessionQuery),
+    Tasks(TaskRead),
+}
+
+enum TaskRead {
+    History(Option<BackgroundCursor>),
+    Status(String),
+    Transcript(String),
+    ShellOutput(String),
+}
+
+impl TaskRead {
+    async fn answer(
+        self,
+        tasks: &BackgroundTasks,
+        hold: impl FnOnce(String) -> WireValueRef,
+    ) -> Result<WireQueryAnswer, String> {
+        let archive = TaskArchive(tasks);
+        let fitted = |error: serde_json::Error| error.to_string();
+        Ok(match self {
+            Self::History(before) => {
+                let mut page = WireTaskPage::of(archive.page(before).await?);
+                page.fit(hold).map_err(fitted)?;
+                WireQueryAnswer::TaskHistory { page }
+            }
+            Self::Status(id) => WireQueryAnswer::TaskStatus {
+                card: Box::new(archive.status(&id).await?),
+            },
+            Self::Transcript(invocation) => {
+                let mut transcript = wire_transcript(archive.transcript(&invocation).await?);
+                if let Some(transcript) = &mut transcript {
+                    transcript.fit(hold).map_err(fitted)?;
+                }
+                WireQueryAnswer::TaskTranscript { transcript }
+            }
+            Self::ShellOutput(execution_id) => {
+                let mut output = WireShellOutput::of(&archive.shell_output(&execution_id).await?);
+                output.fit(hold).map_err(fitted)?;
+                WireQueryAnswer::ShellOutput { output }
+            }
+        })
+    }
 }
 
 type Pending = BoxFuture<'static, WireResult>;
@@ -810,13 +866,13 @@ impl HostRpc {
                 },
                 flag,
             ),
-            WireOperation::Query { query } => {
-                let query = self.session_query(query).await?;
-                self.ask(
+            WireOperation::Query { query } => match self.host_query(query).await? {
+                HostQuery::Session(query) => self.ask(
                     |reply| SessionCommand::Query { query, reply },
                     WireOutcome::from,
-                )
-            }
+                ),
+                HostQuery::Tasks(read) => self.read_tasks(read),
+            },
             WireOperation::Read { read } => Box::pin(future::ready(Ok(WireOutcome::Chunk {
                 chunk: self.chunks.read(&read),
             }))),
@@ -873,9 +929,30 @@ impl HostRpc {
         })
     }
 
+    /// What `query` reads of the task runtime, read on the link and answered with the revision of
+    /// the tasks it read.
+    fn read_tasks(&self, read: TaskRead) -> Pending {
+        let chunks = Arc::clone(&self.chunks);
+        Box::pin(async move {
+            let failed = |message| WireControlError::Failed { message };
+            let tasks = chunks
+                .tasks()
+                .ok_or_else(|| failed(TASK_UNAVAILABLE.to_owned()))?;
+            let revision = tasks.snapshot().revision();
+            let answer = read
+                .answer(&tasks, |json| chunks.hold(json))
+                .await
+                .map_err(failed)?;
+            Ok(WireOutcome::Query {
+                revision,
+                answer: Box::new(answer),
+            })
+        })
+    }
+
     /// Resolves what `query` reads under: a preview's models and thinking from the host's config.
-    async fn session_query(&self, query: WireQuery) -> Result<SessionQuery, WireControlError> {
-        Ok(match query {
+    async fn host_query(&self, query: WireQuery) -> Result<HostQuery, WireControlError> {
+        Ok(HostQuery::Session(match query {
             WireQuery::ToolsPreview {
                 profile,
                 model,
@@ -910,7 +987,17 @@ impl HostRpc {
                 SessionQuery::RequestPrefix(task_id.map(Arc::from))
             }
             WireQuery::PendingRequest { request_id } => SessionQuery::PendingRequest(request_id),
-        })
+            WireQuery::TaskHistory { before } => {
+                return Ok(HostQuery::Tasks(TaskRead::History(before)));
+            }
+            WireQuery::TaskStatus { id } => return Ok(HostQuery::Tasks(TaskRead::Status(id))),
+            WireQuery::TaskTranscript { invocation } => {
+                return Ok(HostQuery::Tasks(TaskRead::Transcript(invocation)));
+            }
+            WireQuery::ShellOutput { execution_id } => {
+                return Ok(HostQuery::Tasks(TaskRead::ShellOutput(execution_id)));
+            }
+        }))
     }
 
     /// `prompt` as guidance or a queued draft, resolved as a prompt is.
@@ -1136,6 +1223,7 @@ mod tests {
     use caudra_automation::snapshot::ArmOrigin;
     use caudra_workflow::{LaunchRequest, WorkflowError, WorkflowResponse};
 
+    use caudra_agent::StoredSession;
     use caudra_agent::tools::ToolAudience;
     use caudra_agent::{
         AgentConfig, AgentInput, PromptAdmission, QueueItemId, SubagentHistoryStore,
@@ -1145,10 +1233,13 @@ mod tests {
     use caudra_providers::{
         Billing, Message, RequestOptions, ThinkingConfig, Timeouts, TokenUsage,
     };
+    use caudra_storage::StateDir;
     use caudra_storage::autopilot::AutopilotStopper;
-    use caudra_storage::sessions::StoredMode;
-    use serde_json::Value;
+    use caudra_storage::background::TaskRecord;
+    use caudra_storage::sessions::{RuntimeRetry, SessionDatabase, StoredMode};
+    use serde_json::{Value, json};
     use strum::IntoEnumIterator;
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use caudra_agent::session::queue::queue;
@@ -1478,8 +1569,8 @@ mod tests {
         }
     }
 
-    /// Answers every read with the one value chunk it holds.
-    struct Held;
+    /// Answers every read with the one value chunk it holds, over the task runtime it holds.
+    struct Held(Option<BackgroundTasks>);
 
     fn held_chunk() -> WireChunk {
         WireChunk::Value(WireValueChunk {
@@ -1491,6 +1582,17 @@ mod tests {
     impl ChunkSource for Held {
         fn read(&self, _: &WireRead) -> Option<WireChunk> {
             Some(held_chunk())
+        }
+
+        fn tasks(&self) -> Option<BackgroundTasks> {
+            self.0.clone()
+        }
+
+        fn hold(&self, json: String) -> WireValueRef {
+            WireValueRef {
+                id: 0,
+                length: json.len(),
+            }
         }
     }
 
@@ -1521,6 +1623,10 @@ mod tests {
 
         /// A host whose link's policy lets it run code unless `capped`.
         fn linked(capped: bool) -> Self {
+            Self::serving(capped, None)
+        }
+
+        fn serving(capped: bool, tasks: Option<BackgroundTasks>) -> Self {
             let (control, session) = SessionController::channel(ControlCapabilities::all());
             let controller = controller();
             let rpc = Arc::new(HostRpc::new(
@@ -1529,7 +1635,7 @@ mod tests {
                 GENERATION,
                 Arc::new(Intents { capped }),
                 Arc::default(),
-                Arc::new(Held),
+                Arc::new(Held(tasks)),
             ));
             Self {
                 rpc,
@@ -2224,6 +2330,141 @@ mod tests {
             .await;
 
             assert_eq!(result, expected);
+        });
+    }
+
+    const HISTORY: usize = 0;
+    const STATUS: usize = 1;
+    const TRANSCRIPT: usize = 2;
+    const SHELL_OUTPUT: usize = 3;
+    const HISTORY_BEFORE: usize = 4;
+
+    fn first_record() -> BackgroundCursor {
+        BackgroundCursor {
+            sequence: 1,
+            invocation_id: INVOCATION.into(),
+        }
+    }
+
+    fn task_reads() -> [WireQuery; 5] {
+        [
+            WireQuery::TaskHistory { before: None },
+            WireQuery::TaskStatus { id: TASK.into() },
+            WireQuery::TaskTranscript {
+                invocation: INVOCATION.into(),
+            },
+            WireQuery::ShellOutput {
+                execution_id: INVOCATION.into(),
+            },
+            WireQuery::TaskHistory {
+                before: Some(first_record()),
+            },
+        ]
+    }
+
+    /// What a tab of the host reads of `tasks` for the read at `index` of [`task_reads`].
+    async fn read_in_process(
+        tasks: &BackgroundTasks,
+        index: usize,
+    ) -> Result<WireQueryAnswer, String> {
+        let archive = TaskArchive(tasks);
+        Ok(match index {
+            HISTORY => WireQueryAnswer::TaskHistory {
+                page: WireTaskPage::of(archive.page(None).await?),
+            },
+            STATUS => WireQueryAnswer::TaskStatus {
+                card: Box::new(archive.status(TASK).await?),
+            },
+            HISTORY_BEFORE => WireQueryAnswer::TaskHistory {
+                page: WireTaskPage::of(archive.page(Some(first_record())).await?),
+            },
+            TRANSCRIPT => WireQueryAnswer::TaskTranscript {
+                transcript: wire_transcript(archive.transcript(INVOCATION).await?),
+            },
+            _ => WireQueryAnswer::ShellOutput {
+                output: WireShellOutput::of(&archive.shell_output(INVOCATION).await?),
+            },
+        })
+    }
+
+    async fn task_runtime(temp: &TempDir) -> BackgroundTasks {
+        let dir = StateDir::from_path(temp.path().to_path_buf());
+        let mut session = StoredSession::new(OFFLINE_SPEC, temp.path().to_str().unwrap());
+        session.save(&dir).unwrap();
+        let card = task_card();
+        let record = TaskRecord {
+            payload: Default::default(),
+            owner: Default::default(),
+            created_at: 1,
+            updated_at: 1,
+            sequence: 1,
+            task_id: card.task_id.to_string(),
+            invocation_id: card.invocation_id.to_string(),
+            root_call_id: card.root_call_id.to_string(),
+            generation: GENERATION,
+            state: card.state.clone(),
+            background: true,
+            receipt_accepted: true,
+            mode: card.mode.clone(),
+            request: Value::Null,
+            outcome: Some(json!({ "result": PROMPT })),
+            output_ref: None,
+            spec: Value::Null,
+            events: Vec::new(),
+        };
+        let database = SessionDatabase::open(&dir).unwrap();
+        database.save_background_task(session.id, &record).unwrap();
+        database
+            .archive_background_task_runtime(
+                session.id,
+                &record,
+                &RuntimeRetry::new(None, &|| false),
+            )
+            .unwrap();
+        BackgroundTasks::spawn(dir, session.id).await.unwrap()
+    }
+
+    /// R-4CTASKARCHIVE: the link reads the session's task runtime itself, as a tab of the host
+    /// reads its own, and never asks the session.
+    #[test_case(HISTORY ; "history")]
+    #[test_case(HISTORY_BEFORE ; "history_before")]
+    #[test_case(STATUS ; "status")]
+    #[test_case(TRANSCRIPT ; "transcript")]
+    #[test_case(SHELL_OUTPUT ; "shell_output")]
+    fn a_task_read_answers_what_the_hosts_runtime_holds(index: usize) {
+        smol::block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let tasks = task_runtime(&temp).await;
+            let host = Host::serving(false, Some(tasks.clone()));
+            let query = task_reads()[index].clone();
+            let expected = match read_in_process(&tasks, index).await {
+                Ok(answer) => Ok(WireOutcome::Query {
+                    revision: tasks.snapshot().revision(),
+                    answer: Box::new(answer),
+                }),
+                Err(message) => Err(WireControlError::Failed { message }),
+            };
+
+            assert_eq!(
+                refused(&host, WireOperation::Query { query }).await,
+                expected
+            );
+            tasks.shutdown().await.unwrap();
+        });
+    }
+
+    #[test_case(HISTORY ; "history")]
+    #[test_case(SHELL_OUTPUT ; "shell_output")]
+    fn a_task_read_without_a_task_runtime_fails_as_the_tui_does(index: usize) {
+        smol::block_on(async {
+            let host = Host::new();
+            let query = task_reads()[index].clone();
+            assert_eq!(
+                refused(&host, WireOperation::Query { query }).await,
+                Err(WireControlError::Failed {
+                    message: TASK_UNAVAILABLE.into()
+                })
+            );
         });
     }
 

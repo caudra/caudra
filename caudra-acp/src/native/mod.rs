@@ -11,6 +11,7 @@ mod intents;
 mod ledger;
 mod proxy;
 mod rpc;
+mod tasks;
 
 #[cfg(test)]
 pub(crate) use channel::COPY_NOT_SERVED;

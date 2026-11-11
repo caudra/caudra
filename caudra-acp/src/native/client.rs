@@ -21,6 +21,7 @@ use super::proxy::RemoteControl;
 use super::rpc::{
     OperationId, WireChunk, WireOperation, WireOutcome, WireRead, WireRequest, WireResult,
 };
+use super::tasks::HostTasks;
 use crate::locked;
 use crate::owner::{AttachedSession, NativeAttachment, NativeReads};
 use crate::server::TabParams;
@@ -52,6 +53,7 @@ enum Downstream {
     Frame(Vec<u8>),
     Report(WireTabReportFrame),
     Goal(Vec<u8>),
+    Tasks(Vec<u8>),
 }
 
 /// The client's end of the channel while it is open, `None` once it ended.
@@ -145,7 +147,7 @@ impl Asking {
     }
 }
 
-struct Reader(Arc<Requests>);
+pub(super) struct Reader(pub(super) Arc<Requests>);
 
 impl HeldReader for Reader {
     fn value(&self, reference: WireValueRef, start: usize) -> Held<WireValueChunk> {
@@ -196,13 +198,18 @@ pub async fn attach(
     let reader = Reader(requests_out);
     let snapshot = match downstream.recv_async().await {
         Ok(Downstream::Snapshot(snapshot)) => snapshot,
-        Ok(Downstream::Frame(_) | Downstream::Report(_) | Downstream::Goal(_)) => {
+        Ok(
+            Downstream::Frame(_)
+            | Downstream::Report(_)
+            | Downstream::Goal(_)
+            | Downstream::Tasks(_),
+        ) => {
             return Err(NOT_A_SNAPSHOT.into());
         }
         Err(_) => return Err(NO_SNAPSHOT.into()),
     };
     let path_locks = tab.runtime.path_locks.clone().unwrap_or_default();
-    let copy = SessionCopy::open(&snapshot, &reader, model_slot, path_locks)
+    let mut copy = SessionCopy::open(&snapshot, &reader, model_slot, path_locks)
         .await
         .map_err(|error| error.to_string())?;
     let tab_reports = TabReportChannels::of(&tab.runtime, Arc::clone(&copy.shares().stop_latch));
@@ -213,6 +220,7 @@ pub async fn attach(
     }
     let events = copy.events().subscribe_envelopes();
     let session_id = events.snapshot.session_id.ok_or(NO_SESSION)?;
+    copy.serve_tasks(session_id, Arc::new(HostTasks::new(Arc::clone(&asking))));
     let StandIns {
         queue,
         btw_prompt,
@@ -295,6 +303,9 @@ async fn read_frames(
             Ok(Some(WireChannelFrame::Goal(frame))) => {
                 Downstream::Goal(frame.get().as_bytes().to_vec())
             }
+            Ok(Some(WireChannelFrame::Tasks(frame))) => {
+                Downstream::Tasks(frame.get().as_bytes().to_vec())
+            }
             Ok(None) => break,
             Err(error) => {
                 tracing::debug!(%error, "a native host sent a frame the client cannot read");
@@ -327,6 +338,7 @@ async fn follow(
                 .map_or(Ok(()), |report| tab_reports.deliver(report))
                 .map_err(Into::into),
             Downstream::Goal(frame) => copy.goals(&frame, &reader).await.map_err(Into::into),
+            Downstream::Tasks(frame) => copy.tasks(&frame, &reader).await.map_err(Into::into),
         };
         if let Err(error) = taken {
             tracing::warn!(%error, "a remote session's copy took a frame it cannot follow, closing it");

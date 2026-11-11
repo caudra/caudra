@@ -11,10 +11,11 @@ use std::sync::{Arc, Mutex};
 
 use caudra_agent::GoalHandle;
 use caudra_agent::autopilot::AutopilotHandle;
+use caudra_agent::background::BackgroundTasks;
 use caudra_agent::headless::SessionShares;
 use caudra_agent::native::{
     BoundarySections, GoalReads, GoalWatch, HostReads, NativeEncoder, TabReports, TabSections,
-    WireHostSections, WireTabReportFrame, WireTabSections,
+    TaskWatch, WireHostSections, WireTabReportFrame, WireTabSections, WireValueRef, task_change,
 };
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::restart::RestoredInterruption;
@@ -23,6 +24,7 @@ use caudra_agent::session::events::RemoteEvent;
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::{RunCancels, SessionResourceSlot, SharedBtwPrompt};
 use caudra_storage::id::CaudraId;
+use flume::Receiver;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -63,6 +65,9 @@ pub enum WireChannelFrame {
     /// The session's goal and autopilot, each time either changed since the link last sent
     /// them, as a [`WireGoalSections`] frame.
     Goal(Box<RawValue>),
+    /// The session's background tasks and shell commands, each time they changed since the link
+    /// last sent them, as a [`WireTaskSections`](caudra_agent::native::WireTaskSections) frame.
+    Tasks(Box<RawValue>),
 }
 
 /// Writes `frame` as its JSON's length, then its JSON.
@@ -205,6 +210,10 @@ impl NativeLink {
             tab: reports.sections(),
             goals: goals.clone(),
         })));
+        let mut tasks = Tasks {
+            resources: resources.clone(),
+            watch: TaskWatch::default(),
+        };
         let rpc = HostRpc::new(
             control,
             controller,
@@ -243,21 +252,29 @@ impl NativeLink {
             let mut subscription = events.subscribe_remote(LINK_EVENT_BUDGET, encoder.clone());
             let mut snapshot = Some(subscription.snapshot.clone());
             let mut watch = GoalWatch::default();
+            let mut task_wakes = tasks.wakes();
             loop {
                 let frames = if let Some(snapshot) = snapshot.take() {
                     // Taken before the snapshot reads them, so a change made in between still
                     // goes out after it.
                     watch.changed(goals.reads());
+                    tasks.watch.forget();
                     encoder
                         .snapshot_frame(&snapshot)
                         .and_then(raw)
                         .map(|snapshot| vec![WireChannelFrame::Snapshot(snapshot)])
                 } else {
+                    let woken = async {
+                        match &task_wakes {
+                            Some(wakes) => Downstream::Tasks(wakes.recv_async().await.is_ok()),
+                            None => future::pending().await,
+                        }
+                    };
                     match future::or(
                         async { Downstream::Event(subscription.recv_async().await) },
                         future::or(
                             async { Downstream::Reply(answered.recv_async().await) },
-                            async { Downstream::Reports(reports.next().await) },
+                            future::or(async { Downstream::Reports(reports.next().await) }, woken),
                         ),
                     )
                     .await
@@ -276,11 +293,18 @@ impl NativeLink {
                         Downstream::Reports(frames) => {
                             Ok(frames.into_iter().map(WireChannelFrame::Report).collect())
                         }
+                        Downstream::Tasks(woken) => {
+                            if !woken {
+                                task_wakes = None;
+                            }
+                            Ok(Vec::new())
+                        }
                         Downstream::Event(Err(_)) | Downstream::Reply(Err(_)) => return,
                     }
                 };
                 let written = match frames.and_then(|mut frames| {
                     frames.extend(goals.frame(&mut watch, &encoder)?);
+                    frames.extend(tasks.frame(&encoder)?);
                     Ok(frames)
                 }) {
                     Ok(frames) => write_frames(&mut output, &frames).await,
@@ -300,6 +324,8 @@ enum Downstream<E, R> {
     Event(E),
     Reply(R),
     Reports(Vec<WireTabReportFrame>),
+    /// The task runtime may have changed, `false` once it stopped telling.
+    Tasks(bool),
 }
 
 async fn write_frames(
@@ -406,6 +432,54 @@ impl ChunkSource for LinkChunks {
                 self.encoder.read(reference, *start).map(WireChunk::Value)
             }
         }
+    }
+
+    fn tasks(&self) -> Option<BackgroundTasks> {
+        self.resources.load().background.clone()
+    }
+
+    fn hold(&self, json: String) -> WireValueRef {
+        self.encoder.hold(json)
+    }
+}
+
+/// The session's background tasks and shell commands, which a link sends again each time they
+/// changed.
+struct Tasks {
+    resources: SessionResourceSlot,
+    watch: TaskWatch,
+}
+
+impl Tasks {
+    /// Wakes once at first, then after each change of the task runtime the session had then.
+    fn wakes(&self) -> Option<Receiver<()>> {
+        let tasks = self.resources.load().background.clone()?;
+        let (wake, wakes) = flume::bounded(1);
+        smol::spawn(async move {
+            loop {
+                let changed = task_change(&tasks);
+                if wake.send_async(()).await.is_err() {
+                    return;
+                }
+                changed.await;
+            }
+        })
+        .detach();
+        Some(wakes)
+    }
+
+    /// The tasks frame, when they changed since the link last sent them.
+    fn frame(&mut self, encoder: &NativeEncoder) -> io::Result<Option<WireChannelFrame>> {
+        let Some(tasks) = self.resources.load().background.clone() else {
+            return Ok(None);
+        };
+        self.watch
+            .changed(&tasks)
+            .map(|sections| {
+                let json = serde_json::to_vec(&sections)?;
+                raw(encoder.fit(json)?).map(WireChannelFrame::Tasks)
+            })
+            .transpose()
     }
 }
 

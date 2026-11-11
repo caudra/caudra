@@ -9,7 +9,8 @@
         "report": { "report": "stop_latch", "body": { "failed": true } }
       }
     },
-    { "goal": { "goal": { "active": null, "result": null, "continuation_limit": 0 }, "autopilot": null } }
+    { "goal": { "goal": { "active": null, "result": null, "continuation_limit": 0 }, "autopilot": null } },
+    { "tasks": { "revision": 3, "generation": 2, "active": 1, "work": { "running": true, "settling": false, "unavailable": false }, "cards": [ { "kind": "agent", "owner": { "kind": "main" }, "task_id": "quiet-amber-heron", "invocation_id": "first-invocation", "call_id": "c", "root_call_id": "c", "label": "Review", "state": "completed", "background": true, "mode": "build", "generation": 2, "created_at": 1, "updated_at": 2, "result_truncated": false, "reports_truncated": false } ], "resident": [], "shells": [ { "record": { "execution_id": "exec-1", "owner": { "job": { "kind": "main" } }, "call_id": "exec-1", "command": "cargo build", "workdir": "/work/project", "created_at_ms": 1, "state": "running", "started": true }, "output": "live", "history_error": null }, { "record": { "execution_id": "exec-2", "owner": { "job": { "kind": "main" } }, "call_id": "exec-2", "command": "cargo build", "workdir": "/work/project", "created_at_ms": 1, "state": "running", "started": true }, "output": "stored", "history_error": null } ], "shell_jobs": [ "quiet-amber-heron" ] } }
   ],
   "WireRequest": [
     { "op": 1, "operation": { "type": "unrevert" } }
@@ -201,7 +202,12 @@
     { "type": "context", "task_id": null },
     { "type": "subagent_history" },
     { "type": "request_prefix", "task_id": "task-1" },
-    { "type": "pending_request", "request_id": "request-1" }
+    { "type": "pending_request", "request_id": "request-1" },
+    { "type": "task_history", "before": null },
+    { "type": "task_history", "before": { "sequence": 2, "invocation_id": "first-invocation" } },
+    { "type": "task_status", "id": "quiet-amber-heron" },
+    { "type": "task_transcript", "invocation": "first-invocation" },
+    { "type": "shell_output", "execution_id": "exec-1" }
   ],
   "WireQueryAnswer": [
     { "type": "tools_preview", "snapshot": null },
@@ -223,7 +229,17 @@
         "edited": true
       }
     },
-    { "type": "pending_request", "request": null }
+    { "type": "pending_request", "request": null },
+    { "type": "task_history", "page": { "tasks": [ { "kind": "agent", "owner": { "kind": "main" }, "task_id": "quiet-amber-heron", "invocation_id": "first-invocation", "call_id": "c", "root_call_id": "c", "label": "Review", "state": "completed", "background": true, "mode": "build", "generation": 2, "created_at": 1, "updated_at": 2, "result_truncated": false, "reports_truncated": false } ], "next": { "sequence": 2, "invocation_id": "first-invocation" } } },
+    { "type": "task_history", "page": { "tasks": { "id": 4, "length": 90000 }, "next": null } },
+    { "type": "task_status", "card": { "kind": "agent", "owner": { "kind": "main" }, "task_id": "quiet-amber-heron", "invocation_id": "first-invocation", "call_id": "c", "root_call_id": "c", "label": "Review", "state": "completed", "background": true, "mode": "build", "generation": 2, "created_at": 1, "updated_at": 2, "result_truncated": false, "reports_truncated": false } },
+    { "type": "task_transcript", "transcript": null },
+    { "type": "task_transcript", "transcript": [] },
+    { "type": "task_transcript", "transcript": { "id": 5, "length": 120000 } },
+    { "type": "shell_output", "output": { "type": "live", "lines": [ { "spans": [ { "text": "compiling", "style": "Default" } ] } ] } },
+    { "type": "shell_output", "output": { "type": "kept", "output": { "Card": { "Plain": { "text": "kept output" } } } } },
+    { "type": "shell_output", "output": { "type": "kept", "output": { "id": 3, "length": 70000 } } },
+    { "type": "shell_output", "output": { "type": "missing" } }
   ],
   "WireOperationStatus": [
     { "type": "settled", "result": { "Ok": { "type": "done" } } },

@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use super::card::WireToolOutput;
 use super::client::HeldReader;
 use super::frame::NativeError;
+use super::host::WireTasks;
 use super::message::WireMessage;
 use super::payload::{WireLarge, WireSnapshotLine, WireValueRef};
 use super::project::Project;
@@ -85,9 +86,9 @@ impl Project for ShellView {
             record: self.record.clone(),
             output: match self.output {
                 ShellOutputView::Live(_) => WireShellKept::Live,
-                ShellOutputView::Stored
-                | ShellOutputView::Loading
-                | ShellOutputView::Kept(_) => WireShellKept::Stored,
+                ShellOutputView::Stored | ShellOutputView::Loading | ShellOutputView::Kept(_) => {
+                    WireShellKept::Stored
+                }
                 ShellOutputView::Missing => WireShellKept::Missing,
             },
             history_error: self.history_error.clone(),
@@ -113,6 +114,20 @@ pub struct WireTaskSections {
 }
 
 impl WireTaskSections {
+    /// The tasks a snapshot lists, until the link sends the sections in full.
+    pub fn listed(tasks: &WireTasks) -> Self {
+        Self {
+            revision: tasks.revision,
+            generation: 0,
+            active: 0,
+            work: SessionWork::default().project(),
+            cards: tasks.cards.clone(),
+            resident: Vec::new(),
+            shells: Vec::new(),
+            shell_jobs: Vec::new(),
+        }
+    }
+
     pub fn of(tasks: &BackgroundTasks) -> Self {
         let snapshot = tasks.snapshot();
         let shells = tasks.shells().snapshot();
@@ -203,6 +218,13 @@ pub enum WireShellOutput {
     Missing,
 }
 
+/// Two outputs are equal when they go out as the same JSON.
+impl PartialEq for WireShellOutput {
+    fn eq(&self, other: &Self) -> bool {
+        serde_json::to_value(self).ok() == serde_json::to_value(other).ok()
+    }
+}
+
 impl WireTaskPage {
     pub fn of(page: TaskHistoryPage) -> Self {
         Self {
@@ -258,9 +280,9 @@ impl WireShellOutput {
             Self::Live { lines } => {
                 ShellOutputRead::Live(FromWire::from_wire(lines.read(reader).await?)?)
             }
-            Self::Kept { output } => ShellOutputRead::Kept(Arc::new(ToolOutput::from_wire(
-                output.read(reader).await?,
-            )?)),
+            Self::Kept { output } => {
+                ShellOutputRead::Kept(Arc::new(ToolOutput::from_wire(output.read(reader).await?)?))
+            }
             Self::Missing => ShellOutputRead::Missing,
         })
     }
@@ -912,12 +934,22 @@ mod tests {
 
         tasks.load_output(SETTLED);
         tasks.load_output(SETTLED);
-        assert_eq!(asked.try_iter().count(), usize::from(reads), "{ASKED_TWICE}");
+        assert_eq!(
+            asked.try_iter().count(),
+            usize::from(reads),
+            "{ASKED_TWICE}"
+        );
         if !reads {
-            assert!(matches!(output_of(&tasks, SETTLED), ShellOutputView::Missing));
+            assert!(matches!(
+                output_of(&tasks, SETTLED),
+                ShellOutputView::Missing
+            ));
             return;
         }
-        assert!(matches!(output_of(&tasks, SETTLED), ShellOutputView::Loading));
+        assert!(matches!(
+            output_of(&tasks, SETTLED),
+            ShellOutputView::Loading
+        ));
         gate.send(()).unwrap();
 
         assert!(

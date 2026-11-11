@@ -65,6 +65,7 @@ mod tests {
     use super::super::report::{WireTabReport, WireTabReportFrame};
     use super::super::snapshot::WireBoundaryFrame;
     use super::super::stream::WireFrameRef;
+    use super::super::tasks::WireTaskSections;
     use super::super::{WireEvent, WireFrame};
     use super::*;
 
@@ -99,6 +100,11 @@ mod tests {
     #[test]
     fn the_goal_sections_read_back_as_frozen() {
         read_back::<WireGoalSections>(FROZEN, "WireGoalSections", |_| None);
+    }
+
+    #[test]
+    fn the_task_sections_read_back_as_frozen() {
+        read_back::<WireTaskSections>(FROZEN, "WireTaskSections", |_| None);
     }
 
     #[test]

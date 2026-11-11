@@ -739,7 +739,7 @@ impl AutomationControl for RemoteControl {
     }
 }
 
-fn task_card(outcome: WireOutcome) -> Result<TaskCard, ControlError> {
+pub(super) fn task_card(outcome: WireOutcome) -> Result<TaskCard, ControlError> {
     match outcome {
         WireOutcome::Task { card } => Ok(*card),
         outcome => unexpected(outcome),

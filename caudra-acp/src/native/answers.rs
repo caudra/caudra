@@ -85,6 +85,15 @@ pub(super) fn query_answer(
             QueryAnswer::RequestPrefix(prefix.read(revision, shown))
         }
         WireQueryAnswer::PendingRequest { request } => QueryAnswer::PendingRequest(request),
+        answer @ (WireQueryAnswer::TaskHistory { .. }
+        | WireQueryAnswer::TaskStatus { .. }
+        | WireQueryAnswer::TaskTranscript { .. }
+        | WireQueryAnswer::ShellOutput { .. }) => {
+            return unexpected(WireOutcome::Query {
+                revision,
+                answer: Box::new(answer),
+            });
+        }
     };
     Ok(Revisioned { revision, value })
 }
@@ -410,7 +419,8 @@ mod tests {
         ContextWindow,
     };
     use caudra_agent::native::{
-        Project, WireBoundPrefix, WirePrefix, WireSubagentHistory, WireSubagentRecord,
+        Project, WireBoundPrefix, WireLarge, WirePrefix, WireShellOutput, WireSubagentHistory,
+        WireSubagentRecord, WireTaskPage,
     };
     use caudra_agent::session::query::BoundPrefix;
     use caudra_agent::tools::ToolAudience;
@@ -418,7 +428,7 @@ mod tests {
     use caudra_storage::id::CaudraId;
     use caudra_storage::sessions::PendingConversationRevert;
     use serde::Serialize;
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use strum::VariantNames;
     use test_case::test_case;
 
@@ -431,6 +441,7 @@ mod tests {
     const TASK: &str = "task-1";
     const THINKING: &str = "high";
     const VARIANT_MISSED: &str = "every variant has a sample that reads back";
+    const TASK_READ_AS_SESSION: &str = "a task read's answer is no answer of the session's";
     const REVISION: u64 = 7;
     const SYSTEM: &str = "the host's system prompt";
     const UNKNOWN_SPEC: &str = "nowhere/no-such-model";
@@ -794,7 +805,39 @@ mod tests {
             },
             WireQueryAnswer::PendingRequest { request: None },
         ];
-        assert!(variants(&samples, "type"), "{VARIANT_MISSED}");
+        let task_reads = vec![
+            WireQueryAnswer::TaskHistory {
+                page: WireTaskPage {
+                    tasks: WireLarge::Inline(Vec::new()),
+                    next: None,
+                },
+            },
+            WireQueryAnswer::TaskStatus {
+                card: Box::new(
+                    serde_json::from_value(json!({
+                        "task_id": TASK, "invocation_id": TASK, "call_id": TASK,
+                        "root_call_id": TASK, "label": DETAIL, "state": "running",
+                        "background": true, "mode": "build", "generation": 1,
+                        "created_at": 0, "updated_at": 0,
+                    }))
+                    .unwrap(),
+                ),
+            },
+            WireQueryAnswer::TaskTranscript { transcript: None },
+            WireQueryAnswer::ShellOutput {
+                output: WireShellOutput::Missing,
+            },
+        ];
+        assert!(
+            variants(&[samples.clone(), task_reads.clone()].concat(), "type"),
+            "{VARIANT_MISSED}"
+        );
+        for read in task_reads {
+            assert!(
+                query_answer(query(read), &shown().load()).is_err(),
+                "{TASK_READ_AS_SESSION}"
+            );
+        }
         for sample in samples {
             let outcome = query(sample);
             let read = query_answer(outcome.clone(), &shown().load()).unwrap();
