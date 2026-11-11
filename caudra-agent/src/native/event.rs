@@ -1408,7 +1408,7 @@ pub(crate) mod tests {
         DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome, PendingDecision,
     };
     use crate::learning::{LearnerActivity, LearnerStep};
-    use crate::native::{NativeDecoder, WireFrame};
+    use crate::native::{NativeDecoder, WireFrame, WireValueRef};
     use crate::session::control::Controller;
     use crate::session::{SequencedEnvelope, SessionStateChange};
     use crate::types::{
@@ -1441,6 +1441,9 @@ pub(crate) mod tests {
     const MAX_LINES: usize = 40;
     const MAX_BYTES: usize = 4_096;
     const COST: f64 = 0.25;
+    const HELD_VALUE_ID: u64 = 9;
+    /// Tool done, tool output and subagent history.
+    const LARGE_EVENT_KINDS: usize = 3;
 
     pub(crate) fn envelope(event: AgentEvent) -> Envelope {
         Envelope {
@@ -2114,9 +2117,8 @@ pub(crate) mod tests {
         assert_eq!(tags, known);
     }
 
-    #[test]
-    fn an_envelope_carries_its_task_and_workflow() {
-        let sent = wire_json(&Envelope {
+    fn task_envelope() -> Envelope {
+        Envelope {
             event: AgentEvent::TextDelta {
                 text: TEXT.to_owned(),
             },
@@ -2143,7 +2145,76 @@ pub(crate) mod tests {
                 task_id: TASK_ID.to_owned(),
                 invocation_id: TEXT.to_owned(),
             })),
-        });
+        }
+    }
+
+    fn reversed(envelope: &Envelope) -> Envelope {
+        Envelope::from_wire(WireEnvelope::from(envelope)).expect("a projected envelope reverses")
+    }
+
+    #[test]
+    fn every_event_variant_reverses_to_what_was_projected() {
+        for event in samples() {
+            let sent = envelope(event);
+            assert_eq!(wire_json(&reversed(&sent)), wire_json(&sent));
+        }
+    }
+
+    #[test]
+    fn a_reversed_task_envelope_keeps_its_task_without_its_handles() {
+        let sent = task_envelope();
+        let back = reversed(&sent);
+        assert_eq!(wire_json(&back), wire_json(&sent));
+        let subagent = back.subagent.expect("the task survives the reverse");
+        assert!(subagent.steer_tx.is_none());
+        assert!(subagent.control.is_none());
+    }
+
+    fn held<T>() -> WireLarge<T> {
+        WireLarge::Reference(WireValueRef {
+            id: HELD_VALUE_ID,
+            length: MODEL_OUTPUT.len(),
+        })
+    }
+
+    /// Every large value an event can carry fails the reverse while the front end holds only
+    /// its reference.
+    #[test]
+    fn an_unread_reference_fails_the_reverse() {
+        let mut unread = 0;
+        for event in samples() {
+            let mut wire = WireEnvelope::from(&envelope(event));
+            match &mut wire.event {
+                WireEvent::ToolDone(done) => done.model_output = Some(held()),
+                WireEvent::ToolOutput { content, .. } => *content = held(),
+                WireEvent::SubagentHistory { messages, .. } => *messages = held(),
+                _ => continue,
+            }
+            assert!(matches!(
+                Envelope::from_wire(wire),
+                Err(NativeError::Unread { id: HELD_VALUE_ID })
+            ));
+            unread += 1;
+        }
+        assert_eq!(unread, LARGE_EVENT_KINDS);
+    }
+
+    #[test]
+    fn every_tool_done_field_survives_the_reverse() {
+        let sent = envelope(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+            is_error: true,
+            annotation: Some(TEXT.to_owned()),
+            written_path: Some(TEXT.to_owned()),
+            written_paths: vec![TEXT.to_owned()],
+            remote_written_paths: true,
+            ..tool_done(answers())
+        })));
+        assert_eq!(wire_json(&reversed(&sent)), wire_json(&sent));
+    }
+
+    #[test]
+    fn an_envelope_carries_its_task_and_workflow() {
+        let sent = wire_json(&task_envelope());
         assert_eq!(sent["envelope"]["subagent"]["task_id"], TASK_ID);
         assert_eq!(sent["envelope"]["subagent"]["fast"], true);
         assert_eq!(sent["envelope"]["workflow"]["workflow_call_key"], 2);

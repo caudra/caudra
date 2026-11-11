@@ -245,4 +245,23 @@ mod tests {
         assert_eq!(buffer.project().actions, [BUFFER_CLICK_ACTION]);
     }
 
+    /// A front end's copy keeps the host's id, so a click it sends back names the host's
+    /// buffer, and offers the host's click without running anything itself.
+    #[test]
+    fn a_reversed_buffer_is_the_hosts_by_id_and_click() {
+        let buffer = SharedBuf::new();
+        buffer.append(line(FIRST));
+        let plain = SharedBuf::from_wire(buffer.project()).expect("a buffer reverses");
+        assert!(plain.click().is_none());
+
+        buffer.set_click(Arc::new(()));
+        let sent = buffer.project();
+        let copy = SharedBuf::from_wire(sent.clone()).expect("a buffer reverses");
+        assert_eq!(copy.id(), buffer.id());
+        assert!(copy.click().is_some_and(|click| click.is::<RemoteClick>()));
+        assert_eq!(
+            serde_json::to_value(copy.project()).expect("a buffer serializes"),
+            serde_json::to_value(sent).expect("a buffer serializes"),
+        );
+    }
 }
