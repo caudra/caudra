@@ -9,6 +9,7 @@ import { useApp } from "@/store"
 import { CaudraPanel } from "./caudra-panel"
 import { useHostedWorkbench, type HostedWorkbench } from "./editors"
 import { useCaudraFilesView } from "./files-view-setting"
+import { WithOpenEditors } from "./open-editors"
 import type { PickerKind } from "./picker"
 import { SourceControl } from "./source-control"
 import { FileTree } from "./tree"
@@ -27,9 +28,10 @@ export default function WorkbenchPanel() {
   const worktree = useWorktree()
   const online = useApp(state => state.connection === "online")
   const hosted = useHostedWorkbench(worktree && keyOf(worktree))
+  const { panel } = usePanel()
   return <div className="workbench flex min-h-0 flex-1 flex-col">
     {!online ? <p className="wb-empty">Sign in to open the workbench.</p>
-      : !worktree ? <Unavailable />
+      : !worktree ? panel === "files" ? <WithOpenEditors><Unavailable /></WithOpenEditors> : <Unavailable />
       : !hosted ? <p className="wb-empty">Loading files…</p>
       : <WorktreePanel key={keyOf(worktree)} hosted={hosted} />}
   </div>
@@ -69,16 +71,18 @@ function WorktreePanel({ hosted }: { hosted: HostedWorkbench }) {
     {workbench.backupFailed && <p role="alert" className="wb-error">Browser draft backup is unavailable. Save your edits before reloading or changing the window layout.</p>}
     {workbench.error && <div className="flex shrink-0 items-center border-b"><p role="alert" className="wb-error min-w-0 flex-1">{workbench.error}</p><button className="wb-action" onClick={() => { void workbench.refresh() }}>Retry</button></div>}
     <div className={panel === "files" ? "flex min-h-0 flex-1 flex-col" : "hidden"} data-testid="workbench-files">
-      <div className="flex shrink-0 items-center border-b px-2 py-1">
-        <ToggleGroup type="single" role="radiogroup" aria-label="Files to show" variant="outline" spacing={0} value={caudraView ? CAUDRA : PROJECT}
-          onValueChange={value => { if (value) setCaudraView(value === CAUDRA) }}>
-          <ToggleGroupItem value={PROJECT} className={VIEW_OPTION}>Project</ToggleGroupItem>
-          <ToggleGroupItem value={CAUDRA} className={VIEW_OPTION}>Caudra</ToggleGroupItem>
-        </ToggleGroup>
-      </div>
-      {caudraView
-        ? <CaudraPanel hosted={hosted} shown={panel === "files"} />
-        : <FileTree hosted={hosted} current={shownFile} shown={panel === "files"} />}
+      <WithOpenEditors>
+        <div className="flex shrink-0 items-center border-y px-2 py-1">
+          <ToggleGroup type="single" role="radiogroup" aria-label="Files to show" variant="outline" spacing={0} value={caudraView ? CAUDRA : PROJECT}
+            onValueChange={value => { if (value) setCaudraView(value === CAUDRA) }}>
+            <ToggleGroupItem value={PROJECT} className={VIEW_OPTION}>Project</ToggleGroupItem>
+            <ToggleGroupItem value={CAUDRA} className={VIEW_OPTION}>Caudra</ToggleGroupItem>
+          </ToggleGroup>
+        </div>
+        {caudraView
+          ? <CaudraPanel hosted={hosted} shown={panel === "files"} />
+          : <FileTree hosted={hosted} current={shownFile} shown={panel === "files"} />}
+      </WithOpenEditors>
     </div>
     <div className={panel === "changes" ? "flex min-h-0 flex-1 flex-col" : "hidden"}><SourceControl hosted={hosted} /></div>
     {picker && <Suspense fallback={null}><Picker kind={picker.kind} link={picker.link} close={() => setPicker(null)} /></Suspense>}

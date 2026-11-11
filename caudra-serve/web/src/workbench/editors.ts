@@ -32,3 +32,9 @@ export function hostedWorkbench(key: string): HostedWorkbench | undefined {
 export function useHostedWorkbench(key: string | null): HostedWorkbench | undefined {
   return useSyncExternalStore(subscribe, () => (key === null ? undefined : hosted.get(key)))
 }
+
+/** What `read` makes of the hosted workbenches, read again whenever one
+ * changes. `read` returns a primitive, or the same value while nothing changed. */
+export function useHosted<T>(read: () => T): T {
+  return useSyncExternalStore(subscribe, read)
+}

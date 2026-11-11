@@ -92,12 +92,13 @@ export function Indent({ depth, start, gap = 0 }: { depth: number; start: number
 
 /** A collapsible part of the panel, VS Code style: a chevron and title, with
  * `actions` shown on hover. */
-export function Section({ title, open, toggle, actions, children, className }: { title: string; open: boolean; toggle: () => void; actions?: ReactNode; children: ReactNode; className?: string }) {
+export function Section({ title, note, open, toggle, actions, children, className }: { title: string; note?: string; open: boolean; toggle: () => void; actions?: ReactNode; children: ReactNode; className?: string }) {
   return <div className={cn("flex min-h-0 flex-col", className)}>
     <div className="group/row flex min-h-[22px] shrink-0 items-center pr-1">
       <button aria-expanded={open} onClick={toggle} className="flex h-full min-w-0 flex-1 items-center gap-0.5 text-left text-[11px] font-bold tracking-wide uppercase">
         <Chevron open={open} />
         <span className="truncate">{title}</span>
+        {note && <span className="ml-1.5 shrink-0 font-normal tracking-normal normal-case text-muted-foreground">{note}</span>}
       </button>
       {open && <div className={ON_HOVER}>{actions}</div>}
     </div>

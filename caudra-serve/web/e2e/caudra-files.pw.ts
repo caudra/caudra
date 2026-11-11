@@ -7,6 +7,7 @@ import { promisify } from "node:util"
 const SECTIONS = ["Config", "Plans", "Memories", "Scratch"]
 const OLDER = "older-plan.md"
 const NEWER = "newer-plan.md"
+const WATCHED = "watched-plan.md"
 const OLDER_SECONDS = 1_000_000
 const NEWER_SECONDS = 2_000_000
 const EDITED = "# Edited in the browser"
@@ -48,6 +49,7 @@ test("the Files panel shows Caudra's folders, keeps their split, lists plans new
   const header = (title: string) => caudra.getByRole("button", { name: new RegExp(`^${title}$`, "i") })
 
   await page.goto(`${session}?panel=files`)
+  if (phone) await files.getByRole("button", { name: /^Open Editors/i }).click()
   await files.getByRole("radio", { name: "Caudra", exact: true }).click()
   for (const title of SECTIONS) await expect(header(title)).toHaveAttribute("aria-expanded", "true")
   await expect(files.getByText("Connecting to file watcher…", { exact: true })).toHaveCount(0)
@@ -62,6 +64,8 @@ test("the Files panel shows Caudra's folders, keeps their split, lists plans new
   await header("Plans").locator("xpath=..").getByRole("button", { name: "Refresh", exact: true }).click()
   const planRows = caudra.getByRole("tree", { name: "Plans files", exact: true }).getByRole("treeitem")
   await expect(planRows).toHaveText([NEWER, OLDER])
+  await writeFile(join(plans, WATCHED), "# Written by the agent\n")
+  await expect(planRows).toHaveText([WATCHED, NEWER, OLDER])
 
   await header("Memories").click()
   await expect(header("Memories")).toHaveAttribute("aria-expanded", "false")

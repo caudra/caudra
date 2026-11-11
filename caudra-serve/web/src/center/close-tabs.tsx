@@ -17,7 +17,8 @@ function fileDocument(tab: CenterTab): Document | undefined {
   return documents && Object.hasOwn(documents, tab.path) ? documents[tab.path] : undefined
 }
 
-function unsaved(tab: CenterTab): boolean {
+/** Whether `tab` holds a file with edits it has not saved. */
+export function unsaved(tab: CenterTab): boolean {
   const document = fileDocument(tab)
   return document !== undefined && dirty(document)
 }

@@ -2,7 +2,7 @@ import { Fragment, useContext, useState, type ReactNode } from "react"
 import { useShallow } from "zustand/react/shallow"
 
 import { bulkTargets, closeWaits, plural, useCloseTabs } from "@/center/close-tabs"
-import { useCenter } from "@/center/context"
+import { CenterContext } from "@/center/context"
 import {
   activeTab,
   browserProjectKey,
@@ -42,6 +42,7 @@ import {
   DropdownMenuSubContent,
   DropdownMenuSubTrigger,
 } from "@/components/ui/dropdown-menu"
+import { usePhoneLayout } from "@/hooks/use-mobile"
 import { copy } from "@/lib/clipboard"
 import { shellContext, TAB_KEYS, type Keybinding } from "@/lib/keybindings"
 import { nodeOf, type NodeId } from "@/lib/node"
@@ -206,7 +207,8 @@ export function useTabBindings(): Keybinding[] {
 /** The tab menu and the pane's actions menu, in groups: close, copy, files,
  * keep and pin, split and move, then a terminal's own items. */
 export function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId; kind: MenuKind }) {
-  const { flat } = useCenter()
+  const phone = usePhoneLayout()
+  const flat = useContext(CenterContext)?.flat ?? phone
   const context = kind === "context"
   const Item = context ? ContextMenuItem : DropdownMenuItem
   const Separator = context ? ContextMenuSeparator : DropdownMenuSeparator

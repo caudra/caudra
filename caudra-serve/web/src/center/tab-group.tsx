@@ -136,7 +136,6 @@ interface TabFace {
   busy?: boolean
 }
 
-/** What a tab shows of itself: an icon, a name, and a note on its state. */
 /** What a diff tab compares: the index, the working tree, a commit, or a range of commits. */
 function diffLabel({ target, revision = "", base = "" }: Extract<CenterTab, { kind: "diff" }>): string {
   switch (target) {
@@ -147,7 +146,8 @@ function diffLabel({ target, revision = "", base = "" }: Extract<CenterTab, { ki
   }
 }
 
-function useTabFace(tab: CenterTab): TabFace {
+/** What a tab shows of itself: an icon, a name, and a note on its state. */
+export function useTabFace(tab: CenterTab): TabFace {
   const requestTitle = useApp(state => tab.kind === "change-request" ? state.changeRequestTitles[tabId(tab)] : undefined)
   const terminal = useApp((state) =>
     tab.kind === "terminal" ? state.terminals.find((listed) => listed.id === tab.id && nodeOf(listed) === tab.node) : undefined
