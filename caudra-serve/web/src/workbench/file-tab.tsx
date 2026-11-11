@@ -10,6 +10,7 @@ import { HostedTab } from "./hosted-tab"
 import { useMinimap } from "./minimap-setting"
 import { dirty, errorMessage, snapshot } from "./model"
 import { useOpenInTab } from "./open"
+import { WrapButton } from "./wrap-button"
 
 const CodeEditor = lazy(() => import("./code-editor"))
 const DiffView = lazy(() => import("./diff-view"))
@@ -66,7 +67,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
     {document?.snapshot?.kind === "text" && (!media || textPreview) && <div className="flex min-h-11 shrink-0 flex-wrap items-center border-b px-1">
       <span className="min-w-0 flex-1 truncate px-2 font-mono text-xs text-muted-foreground" title={path}>{path}</span>
       <button className="wb-action" disabled={document.saving || !dirty(document)} onClick={() => { void save() }}>{document.saving ? "Saving…" : "Save"}</button>
-      {editorShown && <button className="wb-action wb-minimap-toggle" aria-pressed={showMinimap} onClick={() => setShowMinimap(!showMinimap)}>Minimap</button>}
+      {editorShown && <><WrapButton /><button className="wb-action wb-minimap-toggle" aria-pressed={showMinimap} onClick={() => setShowMinimap(!showMinimap)}>Minimap</button></>}
       {textPreview && <button className="wb-action" aria-pressed={sourceOpen} onClick={() => setSourceOpen(!sourceOpen)}>{sourceOpen ? "Preview" : "Source"}</button>}
     </div>}
     {document?.issue && <div role="status" className="shrink-0 border-b bg-muted px-3 py-2 text-xs">

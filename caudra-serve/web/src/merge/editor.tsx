@@ -15,6 +15,9 @@ import { WorkbenchDialog, type ActionDialog } from "@/workbench/dialogs"
 import { language } from "@/workbench/language"
 import { editorKeymap } from "@/workbench/multi-cursor"
 import type { FileConflict } from "@/workbench/schema"
+import { setWordWrap, wordWrap, wrapSlot } from "@/workbench/word-wrap"
+import { useWordWrap } from "@/workbench/word-wrap-setting"
+import { WrapButton } from "@/workbench/wrap-button"
 import {
   inputExtension, lineIndex, lineStart, place, placed, placeRegions, replaceResult, resultExtension, settle, showTakes, sideRange,
   type Accept, type Pane, type Placed,
@@ -55,14 +58,14 @@ type EditorProps = {
 }
 
 /** Creates an editor for one pane in `parent`, and returns what destroys it. */
-function mount(parent: HTMLElement, path: string, text: string, label: string, editable: boolean, extensions: Extension): { view: EditorView; dispose: () => void } {
+function mount(parent: HTMLElement, path: string, text: string, label: string, editable: boolean, wrap: boolean, extensions: Extension): { view: EditorView; dispose: () => void } {
   const syntax = new Compartment()
   const highlight = new Compartment()
   const view = new EditorView({ parent, state: EditorState.create({
     doc: text,
     extensions: [
       EditorView.cspNonce.of(getNonce() ?? ""), EditorState.readOnly.of(!editable), lineNumbers(), drawSelection(), highlightActiveLine(),
-      highlight.of(highlighting()), syntax.of([]), editorTheme,
+      highlight.of(highlighting()), syntax.of([]), editorTheme, wrapSlot.of(wordWrap(wrap)),
       EditorState.lineSeparator.of(text.includes("\r\n") ? "\r\n" : "\n"),
       EditorView.contentAttributes.of({ "aria-label": label, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
       editable ? [history(), typeOverSelection, keymap.of([...editorKeymap, ...historyKeymap, indentWithTab])] : [],
@@ -109,6 +112,12 @@ export function MergeEditor({ path, conflict, draft, onDisk, focused, reveal, bu
   const outer = useDefaultLayout({ id: MERGE_SPLIT })
   const inner = useDefaultLayout({ id: `${INPUTS_SPLIT}-${showBase ? "base" : "sides"}` })
   const remaining = unresolved(regions.map(region => region.take))
+  const [wrap] = useWordWrap()
+  const wrapping = useRef(wrap)
+  wrapping.current = wrap
+  useEffect(() => {
+    for (const view of Object.values(views.current)) setWordWrap(view, wrap)
+  }, [wrap])
 
   const anchors = (pane: PaneKey, view: EditorView): number[] => {
     const { doc } = view.state
@@ -162,7 +171,7 @@ export function MergeEditor({ path, conflict, draft, onDisk, focused, reveal, bu
   }
   const createInput = (pane: Pane) => (parent: HTMLElement) => {
     const text = pane === "current" ? conflict.current : pane === "incoming" ? conflict.incoming : conflict.base
-    const { view, dispose } = mount(parent, path, text ?? "", `${PANE_TITLES[pane]} side of ${path}`, false, inputExtension(pane, source, accept))
+    const { view, dispose } = mount(parent, path, text ?? "", `${PANE_TITLES[pane]} side of ${path}`, false, wrapping.current, inputExtension(pane, source, accept))
     const detach = attach(pane, view)
     const result = views.current.result
     if (!result) return () => { detach(); dispose() }
@@ -183,7 +192,7 @@ export function MergeEditor({ path, conflict, draft, onDisk, focused, reveal, bu
       written.current = true
       props.current.update(change.state.sliceDoc())
     })
-    const { view, dispose } = mount(parent, path, start.text, `Result of ${path}`, true, [resultExtension(source, place(doc, start.tracked)), listener])
+    const { view, dispose } = mount(parent, path, start.text, `Result of ${path}`, true, wrapping.current, [resultExtension(source, place(doc, start.tracked)), listener])
     const detach = attach("result", view)
     showRegions(view.state.field(placed))
     return () => { detach(); dispose() }
@@ -265,6 +274,7 @@ export function MergeEditor({ path, conflict, draft, onDisk, focused, reveal, bu
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Previous conflict" title={`Previous conflict (${MERGE_KEYS.previous})`} disabled={regions.length === 0} onClick={() => step(false)}><ChevronUpIcon /></Button>
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Next conflict" title={`Next conflict (${MERGE_KEYS.next})`} disabled={regions.length === 0} onClick={() => step(true)}><ChevronDownIcon /></Button>
       <div className="flex items-center max-sm:basis-full max-sm:justify-end">
+        <WrapButton />
         <button className="wb-action" aria-pressed={showBase} onClick={() => setShowBase(!showBase)}>{SHOW_BASE}</button>
         <button className="wb-action" onClick={reset}>{RESET_RESULT}</button>
         <Button size="sm" className="mx-1 min-h-9" disabled={busy} onClick={finish}>{busy ? "Completing…" : COMPLETE_MERGE}</Button>

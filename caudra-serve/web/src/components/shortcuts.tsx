@@ -20,6 +20,8 @@ import { useDocsNavigation } from "@/docs/navigation"
 import { useFocusReturn } from "@/hooks/use-focus-return"
 import {
   dispatchKey,
+  EDITOR_KEYS,
+  editorContext,
   keyContext,
   RESERVED_KEYS,
   SHELL_KEYS,
@@ -37,6 +39,7 @@ import { shownOrder, stepped } from "@/sessions/organization"
 import { ARCHIVE_KEY, RENAME_KEY } from "@/sessions/session-row"
 import { useOrganized, useTitleCount } from "@/sessions/use-organized"
 import type { PickerKind } from "@/workbench/picker"
+import { useWordWrap } from "@/workbench/word-wrap-setting"
 
 const WorkbenchPicker = lazy(() => import("@/workbench/picker"))
 const Palette = lazy(() => import("@/palette/palette"))
@@ -82,6 +85,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const addContext = useApp((state) => state.addContext)
   const organized = useOrganized()
   const tabBindings = useTabBindings()
+  const [wordWrap, setWordWrap] = useWordWrap()
   useTitleCount(organized.needs.length)
   const step = (rows: ListedSession[], direction: -1 | 1) => {
     const row = stepped(rows, active, direction)
@@ -183,6 +187,13 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       label: "Search project",
       when: (context) => context.online && !context.terminal && !context.dialog,
       run: () => setPicker("search"),
+    },
+    {
+      id: "word-wrap",
+      keys: EDITOR_KEYS.wordWrap,
+      label: "Toggle word wrap",
+      when: editorContext,
+      run: () => setWordWrap(!wordWrap),
     },
     {
       id: "cite",

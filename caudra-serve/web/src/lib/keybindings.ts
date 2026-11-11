@@ -3,6 +3,8 @@ const LETTER_CODE = /^Key([A-Z])$/
 
 export interface KeyContext {
   typing: boolean
+  /** Typing in a code editor, which takes the editor keys a text field leaves alone. */
+  editor: boolean
   terminal: boolean
   dialog: boolean
   online: boolean
@@ -35,6 +37,10 @@ export const TAB_KEYS = {
   copyPath: "alt+shift+c",
   copyRelativePath: "mod+alt+shift+c",
 } as const
+/** VS Code's keys for the code editors, which also work outside them. */
+export const EDITOR_KEYS = {
+  wordWrap: "alt+z",
+} as const
 export const RESERVED_KEYS = [
   { id: "quick-open", keys: "mod+p", label: "Quick open" },
   { id: "find", keys: "mod+f", label: "Find in conversation" },
@@ -44,12 +50,18 @@ export function shellContext(context: KeyContext) {
   return !context.typing && !context.terminal && !context.dialog
 }
 
+/** Where an editor key works: in a code editor, or anywhere a text field does not take it. */
+export function editorContext(context: KeyContext) {
+  return (!context.typing || context.editor) && !context.terminal && !context.dialog
+}
+
 export function keyContext(target: EventTarget | null, online: boolean): KeyContext {
   const element = target instanceof Element ? target : null
   return {
     typing: !!element?.closest(
       'input, textarea, select, .cm-editor, .monaco-editor, [contenteditable]:not([contenteditable="false"])'
     ),
+    editor: !!element?.closest(".cm-editor"),
     terminal: !!element?.closest('[data-testid="terminal-screen"], .xterm'),
     dialog: document.querySelector('[role="dialog"], [role="alertdialog"]') !== null,
     online,

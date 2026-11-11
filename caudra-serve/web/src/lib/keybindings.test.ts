@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test"
 
-import { dispatchKey, keyContext, matchesKey, shellContext, type KeyContext } from "@/lib/keybindings"
+import { dispatchKey, EDITOR_KEYS, editorContext, keyContext, matchesKey, shellContext, type KeyContext } from "@/lib/keybindings"
 
-const SHELL: KeyContext = { typing: false, terminal: false, dialog: false, online: true }
+const SHELL: KeyContext = { typing: false, editor: false, terminal: false, dialog: false, online: true }
 
 test.each([
   ["linux", false, { ctrlKey: true }, true],
@@ -20,6 +20,27 @@ test.each([
   ["latin letter wins over position", { key: "z", code: "KeyW" }, false],
 ] as const)("alt letter shortcut matches %s", (_, keys, matched) => {
   expect(matchesKey(new KeyboardEvent("keydown", { ...keys, altKey: true }), "alt+w", true)).toBe(matched)
+})
+
+test.each([
+  ["linux", false, { key: "z", code: "KeyZ", altKey: true }, true],
+  ["windows altgr", false, { key: "z", code: "KeyZ", altKey: true, ctrlKey: true }, false],
+  ["mac option", true, { key: "Ω", code: "KeyZ", altKey: true }, true],
+  ["mac command", true, { key: "z", code: "KeyZ", metaKey: true }, false],
+] as const)("word wrap key matches %s", (_, mac, keys, matched) => {
+  expect(matchesKey(new KeyboardEvent("keydown", keys), EDITOR_KEYS.wordWrap, mac)).toBe(matched)
+})
+
+test.each([
+  ["a code editor", "cm", true],
+  ["the page", "page", true],
+  ["a text field", "input", false],
+] as const)("editor keys work in %s", (_, place, works) => {
+  const root = document.createElement("div")
+  if (place === "cm") root.className = "cm-editor"
+  const target = place === "input" ? document.createElement("input") : document.createElement("div")
+  root.append(target)
+  expect(editorContext(keyContext(target, true))).toBe(works)
 })
 
 test.each(["input", "textarea", "select", "div"])("typing in %s keeps its own keys", (tag) => {

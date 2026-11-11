@@ -13,6 +13,8 @@ import { minimap, minimapHighlight } from "./minimap"
 import { useMinimap } from "./minimap-setting"
 import { editorKeymap, multiCursor } from "./multi-cursor"
 import { stickyScroll } from "./sticky-scroll"
+import { setWordWrap, wordWrap, wrapSlot } from "./word-wrap"
+import { useWordWrap } from "./word-wrap-setting"
 
 const minimapSlot = new Compartment()
 const compareSlot = new Compartment()
@@ -60,6 +62,7 @@ export default function CodeEditor(props: Props) {
   const current = useRef(props)
   current.current = props
   const [showMinimap] = useMinimap()
+  const [wrap] = useWordWrap()
   useEffect(() => {
     if (!host.current) return
     const syntax = new Compartment()
@@ -68,7 +71,7 @@ export default function CodeEditor(props: Props) {
       doc: current.current.value,
       extensions: [
         EditorView.cspNonce.of(getNonce() ?? ""), EditorState.readOnly.of(!current.current.onChange), lineNumbers(), history(), drawSelection(), highlightActiveLine(),
-        indentOnInput(), bracketMatching(), highlight.of(highlighting()), EditorView.lineWrapping, multiCursor,
+        indentOnInput(), bracketMatching(), highlight.of(highlighting()), wrapSlot.of(wordWrap(wrap)), multiCursor,
         EditorState.lineSeparator.of(current.current.value.includes("\r\n") ? "\r\n" : "\n"),
         keymap.of([{ key: "Mod-s", run: () => { current.current.save?.(); return true } }, ...editorKeymap, ...historyKeymap, indentWithTab]),
         EditorView.contentAttributes.of({ "aria-label": `Editor for ${props.path}`, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
@@ -91,6 +94,9 @@ export default function CodeEditor(props: Props) {
   useEffect(() => {
     view.current?.dispatch({ effects: minimapSlot.reconfigure(showMinimap ? minimap : []) })
   }, [showMinimap, props.path])
+  useEffect(() => {
+    if (view.current) setWordWrap(view.current, wrap)
+  }, [wrap, props.path])
   const comparable = props.compare !== undefined
   useEffect(() => {
     view.current?.dispatch({ effects: compareSlot.reconfigure(comparable ? compareConflict.of(index => current.current.compare?.(index)) : []) })
