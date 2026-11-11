@@ -1,35 +1,18 @@
-import { useEffect, useRef, useState, type ComponentType } from "react"
-import {
-  EraserIcon,
-  HashIcon,
-  MousePointer2Icon,
-  MoveUpRightIcon,
-  PencilIcon,
-  Redo2Icon,
-  SquareIcon,
-  Trash2Icon,
-  TypeIcon,
-  Undo2Icon
-} from "lucide-react"
+import { useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogContent } from "@/components/ui/dialog"
+import { EditorHelp } from "./help"
+import { canRedo, canUndo, commit, redo, startHistory, undo } from "./history"
+import { MAC, editorAction, pickedColor, type EditorAction } from "./keys"
 import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuTrigger
-} from "@/components/ui/dropdown-menu"
-import {
-  MARK_COLORS,
-  MARK_SIZES,
   MAX_LABEL_CHARS,
   MAX_MARKS,
   beginMark,
   dragMark,
   drawn,
+  duplicateMarks,
   extendMark,
   grabAt,
   marksInBox,
@@ -39,15 +22,12 @@ import {
   spanned,
   type Grab,
   type Mark,
-  type MarkColor,
-  type MarkSizeName,
   type MarkStyle,
   type Point,
-  type Size,
-  type Tool
+  type Size
 } from "./marks"
-import { canRedo, canUndo, commit, redo, startHistory, undo } from "./history"
 import { drawMarks, drawSelection, drawSelectionBox, measureWith, pictureBlob, type Picture } from "./render"
+import { SIZES, TOOL_ACTIONS, Toolbar, type EditorTool } from "./toolbar"
 import "./annotate.css"
 
 export const IMAGE_UNREADABLE = "Could not open this image to draw on it."
@@ -56,23 +36,17 @@ export const TOO_MANY_MARKS = `An image takes at most ${MAX_MARKS} marks. Undo o
 const MOUSE_REACH_PX = 8
 const TOUCH_REACH_PX = 22
 const HANDLE_RADIUS_PX = 7
-type EditorTool = Tool | "select"
-const TOOLS: { tool: EditorTool; label: string; Icon: ComponentType }[] = [
-  { tool: "select", label: "Select", Icon: MousePointer2Icon },
-  { tool: "arrow", label: "Arrow", Icon: MoveUpRightIcon },
-  { tool: "rect", label: "Rectangle", Icon: SquareIcon },
-  { tool: "pen", label: "Pen", Icon: PencilIcon },
-  { tool: "text", label: "Label", Icon: TypeIcon },
-  { tool: "marker", label: "Numbered marker", Icon: HashIcon }
-]
-const COLORS = Object.keys(MARK_COLORS) as MarkColor[]
-const SIZES = Object.keys(MARK_SIZES) as MarkSizeName[]
-/** The thickness of a size's sample line at medium. */
-const SIZE_SAMPLE_PX = 3
-
-function SizeSample({ size }: { size: MarkSizeName }) {
-  return <span className="annotate-size-sample" style={{ height: SIZE_SAMPLE_PX * MARK_SIZES[size].scale }} />
+const NUDGE_PX = 1
+const NUDGE_SHIFT_PX = 5
+const DUPLICATE_OFFSET_PX = 10
+const NUDGE_DIRECTIONS: Record<string, Point> = {
+  ArrowUp: { x: 0, y: -1 },
+  ArrowDown: { x: 0, y: 1 },
+  ArrowLeft: { x: -1, y: 0 },
+  ArrowRight: { x: 1, y: 0 }
 }
+/** Where keys belong to something other than the editor: text fields and the Size menu. */
+const OWN_KEYS = 'input, textarea, [role="menu"]'
 
 /** What a press that is still down is doing: drawing a mark, dragging marks or a handle, or
  * spanning a selection box that adds to the marks `kept` selected. */
@@ -108,6 +82,8 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
   const [selected, setSelected] = useState<number[]>([])
   const [gesture, setGesture] = useState<Gesture | null>(null)
   const [typing, setTyping] = useState<Typing | null>(null)
+  const [picking, setPicking] = useState(false)
+  const [help, setHelp] = useState(false)
   const [bitmap, setBitmap] = useState<ImageBitmap | null>(null)
   const [failed, setFailed] = useState(false)
   const canvas = useRef<HTMLCanvasElement>(null)
@@ -177,11 +153,33 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
     change(removeMarks(list, selected))
     setSelected([])
   }
+  const clear = () => {
+    if (list.length) change([])
+    setTyping(null)
+    setSelected([])
+  }
+  const duplicate = () => {
+    if (!bitmap || !selected.length) return
+    if (list.length + selected.length > MAX_MARKS) return toast.error(TOO_MANY_MARKS)
+    const copied = duplicateMarks(list, selected, DUPLICATE_OFFSET_PX * scale(), bitmap)
+    change(copied.list)
+    setSelected(copied.indices)
+  }
+  const nudge = (key: string, far: boolean) => {
+    const direction = NUDGE_DIRECTIONS[key]
+    if (!bitmap || !direction || !selected.length) return
+    const step = (far ? NUDGE_SHIFT_PX : NUDGE_PX) * scale()
+    change(moveMarks(list, selected, direction.x * step, direction.y * step, bitmap))
+  }
   /** Sets the style of new marks, and of the selected marks. */
   const restyle = (update: Partial<MarkStyle>) => {
     setStyle({ ...style, ...update })
     const next = list.map((mark, index) => (selected.includes(index) ? { ...mark, ...update } : mark))
     if (next.some((mark, index) => mark.color !== list[index].color || mark.size !== list[index].size)) change(next)
+  }
+  const resize = (step: number) => {
+    const size = SIZES[Math.min(SIZES.length - 1, Math.max(0, SIZES.indexOf(style.size) + step))]
+    restyle({ size })
   }
   const choose = (choice: EditorTool) => {
     setTool(choice)
@@ -203,6 +201,36 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
       y: along(event.clientY - rect.top, rect.height, bitmap.height)
     }
   }
+  const run = (action: EditorAction, key: string) => {
+    const choice = TOOL_ACTIONS[action]
+    if (choice) return choose(choice)
+    switch (action) {
+      case "pick-color":
+        return setPicking(true)
+      case "size-down":
+        return resize(-1)
+      case "size-up":
+        return resize(1)
+      case "undo":
+        return stepBack()
+      case "redo":
+        return stepForward()
+      case "select-all":
+        setTool("select")
+        return setSelected(list.map((_, index) => index))
+      case "duplicate":
+        return duplicate()
+      case "delete":
+        return remove()
+      case "clear":
+        return clear()
+      case "nudge":
+      case "nudge-far":
+        return nudge(key, action === "nudge-far")
+      case "help":
+        return setHelp(true)
+    }
+  }
 
   return (
     <Dialog
@@ -215,146 +243,55 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
         className="annotate-dialog"
         showCloseButton={false}
         aria-describedby={undefined}
-        onEscapeKeyDown={(event) => {
-          if (!typing && !selected.length) return
+        onOpenAutoFocus={(event) => {
           event.preventDefault()
-          setTyping(null)
-          setSelected([])
+          canvas.current?.focus()
+        }}
+        onPointerDownCapture={() => setPicking(false)}
+        onEscapeKeyDown={(event) => {
+          if (!picking && !typing && !selected.length) return
+          event.preventDefault()
+          if (picking) setPicking(false)
+          else if (typing) setTyping(null)
+          else setSelected([])
         }}
         onKeyDown={(event) => {
-          if (typing) return
-          const key = event.key.toLowerCase()
-          const mod = event.metaKey || event.ctrlKey
-          if ((event.key === "Delete" || event.key === "Backspace") && selected.length) {
-            event.preventDefault()
-            remove()
-          } else if (mod && key === "z") {
-            event.preventDefault()
-            if (event.shiftKey) stepForward()
-            else stepBack()
-          } else if (event.ctrlKey && key === "y") {
-            event.preventDefault()
-            stepForward()
+          const target = event.target instanceof Element ? event.target : null
+          if (typing || help || event.nativeEvent.isComposing || target?.closest(OWN_KEYS)) return
+          if (picking) {
+            setPicking(false)
+            const color = pickedColor(event.nativeEvent, MAC)
+            if (color) {
+              event.preventDefault()
+              return restyle({ color })
+            }
           }
+          const action = editorAction(event.nativeEvent, MAC)
+          if (!action) return
+          event.preventDefault()
+          run(action, event.key)
         }}
       >
-        <div className="annotate-toolbar">
-          <DialogTitle className="annotate-title">{title}</DialogTitle>
-          <div role="group" aria-label="Tools" className="annotate-group">
-            {TOOLS.map(({ tool: choice, label, Icon }) => (
-              <Button
-                key={choice}
-                variant="ghost"
-                size="icon"
-                className="annotate-button"
-                aria-label={label}
-                aria-pressed={tool === choice}
-                title={label}
-                onClick={() => choose(choice)}
-              >
-                <Icon />
-              </Button>
-            ))}
-          </div>
-          <div role="group" aria-label="Colors" className="annotate-group">
-            {COLORS.map((choice) => (
-              <Button
-                key={choice}
-                variant="ghost"
-                size="icon"
-                className="annotate-button"
-                aria-label={MARK_COLORS[choice].label}
-                aria-pressed={style.color === choice}
-                title={MARK_COLORS[choice].label}
-                onClick={() => restyle({ color: choice })}
-              >
-                <span className="annotate-swatch" style={{ background: MARK_COLORS[choice].fill }} />
-              </Button>
-            ))}
-          </div>
-          <DropdownMenu modal={false}>
-            <DropdownMenuTrigger asChild>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="annotate-button"
-                aria-label={`Size: ${MARK_SIZES[style.size].label}`}
-                title="Size"
-              >
-                <SizeSample size={style.size} />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent aria-label="Size">
-              <DropdownMenuRadioGroup
-                value={style.size}
-                onValueChange={(value) => restyle({ size: value as MarkSizeName })}
-              >
-                {SIZES.map((choice) => (
-                  <DropdownMenuRadioItem key={choice} value={choice} className="annotate-size-item">
-                    <SizeSample size={choice} />
-                    {MARK_SIZES[choice].label}
-                  </DropdownMenuRadioItem>
-                ))}
-              </DropdownMenuRadioGroup>
-            </DropdownMenuContent>
-          </DropdownMenu>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="annotate-button"
-            aria-label="Undo"
-            title="Undo"
-            disabled={!canUndo(changes) && !typing}
-            onClick={stepBack}
-          >
-            <Undo2Icon />
+        <Toolbar
+          title={title}
+          tool={tool}
+          onTool={choose}
+          style={style}
+          onStyle={restyle}
+          picking={picking}
+          onUndo={canUndo(changes) || typing ? stepBack : undefined}
+          onRedo={canRedo(changes) ? stepForward : undefined}
+          onDelete={selected.length ? remove : undefined}
+          onClear={list.length || typing ? clear : undefined}
+          onHelp={() => setHelp(true)}
+        >
+          <Button variant="ghost" className="annotate-text-button" onClick={onCancel}>
+            Cancel
           </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="annotate-button"
-            aria-label="Redo"
-            title="Redo"
-            disabled={!canRedo(changes)}
-            onClick={stepForward}
-          >
-            <Redo2Icon />
+          <Button className="annotate-text-button" onClick={() => onConfirm(withTyped())}>
+            {confirmLabel}
           </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="annotate-button"
-            aria-label="Delete mark"
-            title="Delete mark"
-            disabled={!selected.length}
-            onClick={remove}
-          >
-            <Trash2Icon />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="annotate-button"
-            aria-label="Clear marks"
-            title="Clear marks"
-            disabled={!list.length && !typing}
-            onClick={() => {
-              if (list.length) change([])
-              setTyping(null)
-              setSelected([])
-            }}
-          >
-            <EraserIcon />
-          </Button>
-          <span className="annotate-actions">
-            <Button variant="ghost" className="annotate-text-button" onClick={onCancel}>
-              Cancel
-            </Button>
-            <Button className="annotate-text-button" onClick={() => onConfirm(withTyped())}>
-              {confirmLabel}
-            </Button>
-          </span>
-        </div>
+        </Toolbar>
         <div ref={stage} className="annotate-stage">
           {failed ? (
             <p role="alert" className="annotate-message">
@@ -363,19 +300,21 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
           ) : (
             <canvas
               ref={canvas}
+              tabIndex={0}
               width={bitmap?.width}
               height={bitmap?.height}
               className="annotate-canvas"
               data-testid="annotate-canvas"
               data-tool={tool}
               role="img"
-              aria-label={`${title}. Drag or click to draw.`}
+              aria-label={`${title}. Drag or click to draw. Press ? for shortcuts.`}
               onPointerDown={(event) => {
                 if (event.button !== 0 || gesture) return
                 const point = pointAt(event)
                 const drawing = context()
                 if (!point || !bitmap || !drawing) return
                 event.preventDefault()
+                event.currentTarget.focus()
                 const id = event.pointerId
                 if (tool === "select") {
                   const reach = (event.pointerType === "touch" ? TOUCH_REACH_PX : MOUSE_REACH_PX) * scale()
@@ -459,6 +398,7 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
             />
           )}
         </div>
+        <EditorHelp open={help} onOpenChange={setHelp} />
       </DialogContent>
     </Dialog>
   )

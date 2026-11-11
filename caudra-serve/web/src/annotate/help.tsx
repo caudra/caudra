@@ -1,0 +1,37 @@
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { EDITOR_KEYS, KEY_GROUPS, MAC, keyLabel, keysOf } from "./keys"
+
+export const HELP_TITLE = "Image editor shortcuts"
+
+/** The editor's shortcuts by group, opened with `?` or the keyboard button. */
+export function EditorHelp({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-h-[90dvh] overflow-auto sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>{HELP_TITLE}</DialogTitle>
+          <DialogDescription>The keys follow Excalidraw. Escape steps back one thing at a time.</DialogDescription>
+        </DialogHeader>
+        {KEY_GROUPS.map((group) => (
+          <section key={group} aria-label={group}>
+            <h3 className="mb-2 text-sm font-medium text-muted-foreground">{group}</h3>
+            <dl className="space-y-2 text-sm">
+              {EDITOR_KEYS.filter((entry) => entry.group === group).map((entry) => (
+                <div key={entry.id} className="flex items-center justify-between gap-4">
+                  <dt>{entry.label}</dt>
+                  <dd className="flex flex-wrap justify-end gap-1">
+                    {keysOf(entry, MAC).map((keys) => (
+                      <kbd key={keys} className="rounded border bg-muted px-2 py-1 font-mono text-xs">
+                        {keyLabel(keys, MAC)}
+                      </kbd>
+                    ))}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </section>
+        ))}
+      </DialogContent>
+    </Dialog>
+  )
+}

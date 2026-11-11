@@ -3,6 +3,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import AnnotateEditor from "./editor"
+import { HELP_TITLE } from "./help"
 import type { Mark } from "./marks"
 
 const IMAGE = { mimeType: "image/png", data: "iVBORw0KGgo=" }
@@ -224,6 +225,68 @@ test("redo puts back what undo took, from its button, Mod+Shift+Z and Ctrl+Y", a
   view.key(view.canvas, { key: "y", ctrlKey: true })
   expect(view.confirmed()).toEqual([marker(1), marker(2)])
   expect(view.button("Redo").disabled).toBe(true)
+})
+
+test("tool keys switch tools", async () => {
+  const view = await mount()
+  const pressed = () => document.querySelector('[aria-label="Tools"] [aria-pressed="true"]')?.getAttribute("aria-label")
+  view.key(view.canvas, { key: "r", code: "KeyR" })
+  expect(pressed()).toBe("Rectangle")
+  view.key(view.canvas, { key: "1", code: "Digit1" })
+  expect(pressed()).toBe("Select")
+  view.key(view.canvas, { key: "m", code: "KeyM" })
+  expect(pressed()).toBe("Numbered marker")
+  expect(view.button("Rectangle").title).toBe("Rectangle (R or 2)")
+})
+
+test("S then a color key recolors the selection, and Escape leaves picking before it deselects", async () => {
+  const marker = (color: Mark["color"]): Mark => ({ kind: "marker", color, size: "medium", at: { x: 100, y: 100 }, n: 1 })
+  const view = await mount([marker("red")])
+  view.click(view.button("Select"))
+  view.drag([70, 70], [70, 70])
+  view.key(view.canvas, { key: "s", code: "KeyS" })
+  view.key(view.canvas, { key: "w", code: "KeyW" })
+  expect(view.confirmed()).toEqual([marker("yellow")])
+  view.key(view.canvas, { key: "w", code: "KeyW" })
+  expect(view.confirmed()).toEqual([marker("yellow")])
+  view.key(view.canvas, { key: "s", code: "KeyS" })
+  view.key(view.canvas, { key: "Escape" })
+  expect(view.button("Delete mark").disabled).toBe(false)
+  view.key(view.canvas, { key: "Escape" })
+  expect(view.button("Delete mark").disabled).toBe(true)
+  view.key(view.canvas, { key: "Escape" })
+  expect(view.cancel).toHaveBeenCalledTimes(1)
+})
+
+test("keys size, nudge, duplicate, select all and delete the selection", async () => {
+  const box: Mark = { kind: "rect", color: "red", size: "medium", x: 100, y: 100, width: 200, height: 100 }
+  const view = await mount([box])
+  view.click(view.button("Select"))
+  view.drag([70, 95], [70, 95])
+  view.key(view.canvas, { key: ">", code: "Period", ctrlKey: true, shiftKey: true })
+  view.key(view.canvas, { key: "ArrowRight", code: "ArrowRight" })
+  view.key(view.canvas, { key: "ArrowDown", code: "ArrowDown", shiftKey: true })
+  const moved: Mark = { ...box, size: "large", x: 102, y: 110 }
+  expect(view.confirmed()).toEqual([moved])
+  view.key(view.canvas, { key: "d", code: "KeyD", ctrlKey: true })
+  expect(view.confirmed()).toEqual([moved, { ...moved, x: 122, y: 130 }])
+  view.key(view.canvas, { key: "Escape" })
+  view.key(view.canvas, { key: "a", code: "KeyA", ctrlKey: true })
+  view.key(view.canvas, { key: "Delete", code: "Delete" })
+  expect(view.confirmed()).toEqual([])
+})
+
+test("Mod+Delete clears every mark", async () => {
+  const view = await mount([{ kind: "marker", color: "red", size: "medium", at: { x: 1, y: 1 }, n: 1 }])
+  view.key(view.canvas, { key: "Delete", code: "Delete", ctrlKey: true })
+  expect(view.confirmed()).toEqual([])
+})
+
+test("? opens the shortcut list", async () => {
+  const view = await mount()
+  view.key(view.canvas, { key: "?", code: "Slash", shiftKey: true })
+  const help = [...document.querySelectorAll('[role="dialog"]')].find((dialog) => dialog.textContent?.includes(HELP_TITLE))
+  expect(help?.textContent).toContain("Ctrl+Shift+Z")
 })
 
 test("the size menu sets the size of new marks and of the selected one", async () => {
