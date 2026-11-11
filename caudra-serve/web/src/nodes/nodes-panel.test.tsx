@@ -14,7 +14,8 @@ import {
   type NodePolicy,
 } from "@/nodes/api"
 import { NodeList, NO_NODES, PAUSED, THIS_MACHINE, UNAVAILABLE, versionSkew } from "@/nodes/nodes-panel"
-import { countdown, EXPIRED, PairDialog, SHELL_HISTORY } from "@/nodes/pair-dialog"
+import { countdown } from "@/lib/countdown"
+import { EXPIRED, PairDialog, SHELL_HISTORY } from "@/nodes/pair-dialog"
 import { createAppStore, DEVICE_TOKEN, StoreContext, type AppStore } from "@/store"
 
 const HUB_VERSION = "0.2.0"

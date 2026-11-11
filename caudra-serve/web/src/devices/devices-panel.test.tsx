@@ -1,13 +1,15 @@
-import { afterEach, expect, test } from "bun:test"
-import { act } from "react"
+import { afterEach, expect, jest, test } from "bun:test"
+import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import {
+  DEVICE_INVITATIONS_PATH,
   DEVICES_PATH,
   devicePath,
   INSUFFICIENT_STORAGE,
   INTERNAL_SERVER_ERROR,
   type Device,
+  type DevicePairing,
   type NotSaved,
 } from "@/devices/api"
 import {
@@ -19,6 +21,7 @@ import {
   formatTime,
   lastUsed,
 } from "@/devices/devices-panel"
+import { LINK_EXPIRED, LINK_SECRET, PairDeviceDialog } from "@/devices/pair-device-dialog"
 import { EVENTS_PATH } from "@/events/stream"
 import { createAppStore, DEVICE_TOKEN, INFO_PATH, StoreContext, UNAUTHORIZED, type AppStore } from "@/store"
 
@@ -46,13 +49,23 @@ const RETRY = '[data-testid="retry-sign-out"]'
 const SIGN_OUT = '[data-testid="sign-out-device"]'
 const NO_CONTENT = 204
 const FORBIDDEN = 403
-const MINUTE_MS = 60 * 1000
+const CONFLICT = 409
+const SECOND_MS = 1000
+const MINUTE_MS = 60 * SECOND_MS
+const CODE_LIFETIME_MS = 5 * MINUTE_MS
+const PAIR_LINKS = ["http://192.168.1.20:22837/#code=Vb2", "http://[fd7a:115c:a1e0::2]:22837/#code=Vb2"]
+const QR = { size: 21, path: "M0 0h7v1h-7z" }
+const LOOPBACK_ONLY = "The Caudra server listens on loopback only, so no other device can reach it."
+const PAIR_DEVICE = '[data-testid="pair-device"]'
+const PAIR_LINK = '[data-testid="pair-link"]'
+const PAIR_EXPIRY = '[data-testid="pair-link-expiry"]'
 const DAY_MS = 24 * 60 * MINUTE_MS
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
 
 afterEach(() => {
+  jest.useRealTimers()
   for (const root of mounted.splice(0)) {
     act(() => root.unmount())
   }
@@ -115,6 +128,13 @@ function fakeServer(devices: Device[], refusal: Refusal | null = null) {
       const current = (device: Device) => ({ ...device, current: device.id === holder })
       return Response.json([...unsaved.values(), ...[...signedIn.values()].map(current)])
     }
+    if (path === DEVICE_INVITATIONS_PATH && method === "POST") {
+      const pairing: DevicePairing = {
+        links: PAIR_LINKS.map((url) => ({ url, qr: QR })),
+        expires_at: Date.now() + CODE_LIFETIME_MS,
+      }
+      return Response.json(pairing)
+    }
     if (path === DEVICES_PATH && method === "DELETE") {
       return signOff([...signedIn.values()])
     }
@@ -150,19 +170,21 @@ function signedInStore(fetch: (path: string, init?: RequestInit) => Promise<Resp
   return { store, stored }
 }
 
-function mountList(store: AppStore): HTMLElement {
+function mount(store: AppStore, element: ReactNode): HTMLElement {
   const container = document.createElement("div")
   document.body.append(container)
   const root = createRoot(container)
   mounted.push(root)
-  act(() =>
-    root.render(
-      <StoreContext.Provider value={store}>
-        <DeviceList />
-      </StoreContext.Provider>
-    )
-  )
+  act(() => root.render(<StoreContext.Provider value={store}>{element}</StoreContext.Provider>))
   return container
+}
+
+function mountList(store: AppStore): HTMLElement {
+  return mount(store, <DeviceList />)
+}
+
+async function click(element: Element | null) {
+  await act(async () => (element as HTMLElement).click())
 }
 
 test("the list marks this browser and only this one", async () => {
@@ -293,4 +315,53 @@ test.each([
   const now = Date.parse(THIS.last_seen) + ago
 
   expect(lastUsed(THIS.last_seen, now) === RECENT).toBe(recent)
+})
+
+test("pairing a device shows a QR code and a copyable link per address, and counts down to its expiry", async () => {
+  jest.useFakeTimers()
+  const copied: string[] = []
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: async (text: string) => void copied.push(text) },
+  })
+  const server = fakeServer([THIS])
+  const { store } = signedInStore(server.fetch)
+  mount(store, <PairDeviceDialog />)
+
+  await click(document.querySelector(PAIR_DEVICE))
+  await act(async () => undefined)
+  const links = [...document.querySelectorAll(PAIR_LINK)]
+  await click(links[1]!.querySelector('[data-testid="copy-pair-link"]'))
+
+  expect(links.map((link) => link.querySelector("figcaption")?.textContent)).toEqual([
+    "192.168.1.20:22837",
+    "[fd7a:115c:a1e0::2]:22837",
+  ])
+  expect(links.map((link) => link.querySelector('[data-testid="pair-qr"] path')?.getAttribute("d"))).toEqual([
+    QR.path,
+    QR.path,
+  ])
+  expect(copied).toEqual([PAIR_LINKS[1]!])
+  expect(document.querySelector(PAIR_EXPIRY)?.textContent).toBe("Expires in 5:00")
+  expect(document.body.textContent).toContain(LINK_SECRET)
+
+  await act(async () => jest.advanceTimersByTime(CODE_LIFETIME_MS))
+  expect(document.querySelector('[data-testid="pair-link-expired"]')?.textContent).toBe(LINK_EXPIRED)
+  expect(document.querySelector(PAIR_LINK)).toBeNull()
+
+  await click(document.querySelector('[data-testid="mint-again"]'))
+  await act(async () => undefined)
+  expect(server.asked.filter((asked) => asked === `POST ${DEVICE_INVITATIONS_PATH}`)).toHaveLength(2)
+  expect(document.querySelectorAll(PAIR_LINK)).toHaveLength(PAIR_LINKS.length)
+})
+
+test("pairing a device shows why the server has no link for one", async () => {
+  const { store } = signedInStore(fakeServer([THIS], { status: CONFLICT, body: LOOPBACK_ONLY }).fetch)
+  mount(store, <PairDeviceDialog />)
+
+  await click(document.querySelector(PAIR_DEVICE))
+  await act(async () => undefined)
+
+  expect(document.querySelector('[data-testid="pair-error"]')?.textContent).toBe(LOOPBACK_ONLY)
+  expect(document.querySelector(PAIR_LINK)).toBeNull()
 })

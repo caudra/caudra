@@ -1,5 +1,5 @@
 import { LinkIcon } from "lucide-react"
-import { useEffect, useRef, useState } from "react"
+import { useRef, useState } from "react"
 
 import { Button } from "@/components/ui/button"
 import {
@@ -14,6 +14,7 @@ import {
 import { linkCommand, type Invitation } from "@/nodes/api"
 import { useApp } from "@/store"
 import { copyText } from "@/lib/clipboard"
+import { countdown, useNow } from "@/lib/countdown"
 
 export const PAIR_DETAIL =
   "Run one of these commands where the Caudra process to link runs. A command links one node, once."
@@ -21,26 +22,8 @@ export const SHELL_HISTORY =
   "Your shell's history may keep the command you run. Its secret pairs a node until it is used or expires."
 export const EXPIRED = "This invitation expired. Mint a new one to pair a node."
 export const MINTING = "Minting an invitation…"
-const SECOND_MS = 1000
-const SECONDS_PER_MINUTE = 60
-
-/** What is left of an invitation's life, as minutes and seconds. */
-export function countdown(remainingMs: number): string {
-  const seconds = Math.max(0, Math.ceil(remainingMs / SECOND_MS))
-  return `${Math.floor(seconds / SECONDS_PER_MINUTE)}:${String(seconds % SECONDS_PER_MINUTE).padStart(2, "0")}`
-}
 
 type Pairing = { kind: "minting" } | { kind: "minted"; invitation: Invitation } | { kind: "refused"; reason: string }
-
-function useNow(running: boolean): number {
-  const [now, setNow] = useState(Date.now)
-  useEffect(() => {
-    if (!running) return
-    const timer = setInterval(() => setNow(Date.now()), SECOND_MS)
-    return () => clearInterval(timer)
-  }, [running])
-  return now
-}
 
 function CopyCommand({ command }: { command: string }) {
   const [copied, setCopied] = useState(false)
@@ -65,7 +48,7 @@ function CopyCommand({ command }: { command: string }) {
 }
 
 function Minted({ invitation, mint }: { invitation: Invitation; mint: () => void }) {
-  const now = useNow(true)
+  const now = useNow()
   const remaining = invitation.expires_at - now
   if (remaining <= 0) {
     return (

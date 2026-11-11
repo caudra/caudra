@@ -24,6 +24,7 @@ import {
 } from "@/components/ui/sheet"
 import { HelpButton } from "@/docs/help-button"
 import type { Device, NotSaved } from "@/devices/api"
+import { PairDeviceDialog } from "@/devices/pair-device-dialog"
 import { useApp } from "@/store"
 
 /** A sheet the shell opens, and where the keyboard goes when it closes. */
@@ -34,7 +35,7 @@ export interface PanelSheet {
 }
 
 export const DEVICES_DETAIL =
-  "Each browser stays signed in until it goes unused for 30 days, 90 days pass since it signed in, or it is signed out here. Sign in another with a link caudra serve pair prints."
+  "Each browser stays signed in until it goes unused for 30 days, 90 days pass since it signed in, or it is signed out here. Sign in another with Pair a device, or with a link caudra serve pair prints."
 export const NO_DEVICES = "No browser is signed in."
 export const UNSAVED_SIGN_OUTS: Record<NotSaved, string> = {
   file_removed:
@@ -172,6 +173,7 @@ export function DevicesPanel({ open, onOpenChange, onCloseAutoFocus }: PanelShee
         </SheetHeader>
         <DeviceList />
         <SheetFooter>
+          <PairDeviceDialog />
           <SignOutAll />
         </SheetFooter>
       </SheetContent>

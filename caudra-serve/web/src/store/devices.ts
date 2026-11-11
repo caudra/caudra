@@ -1,6 +1,6 @@
 import type { StateCreator } from "zustand/vanilla"
 
-import { devicesApi, SignOutNotSaved, type Device } from "@/devices/api"
+import { devicesApi, SignOutNotSaved, type Device, type DevicePairing } from "@/devices/api"
 import type { AppState } from "@/store"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
 
@@ -14,6 +14,8 @@ export interface DevicesState {
   signOutDevice: (id: string) => Promise<void>
   /** Signs out every browser, this one with them. */
   signOutEveryDevice: () => Promise<void>
+  /** Links that sign in one more browser, once. */
+  pairDevice: () => Promise<DevicePairing>
 }
 
 export function createDevicesSlice(
@@ -70,6 +72,7 @@ export function createDevicesSlice(
           get().devices?.some((device) => device.id === id && device.current) ?? false
         ),
       signOutEveryDevice: () => signOut(api.signOutAll, true),
+      pairDevice: () => api.pair(),
     }
   }
 }

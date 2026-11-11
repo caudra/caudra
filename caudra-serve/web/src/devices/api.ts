@@ -1,6 +1,9 @@
+import { z } from "zod"
+
 import { DEVICE_TOKEN, refusalOf, type Fetch, type TokenStorage } from "@/store/shell"
 
 export const DEVICES_PATH = "/api/devices"
+export const DEVICE_INVITATIONS_PATH = "/api/devices/invitations"
 /** The server signed the browser out but could not save that: it removed
  * its list of browsers instead, or could not remove that either. */
 export const INTERNAL_SERVER_ERROR = 500
@@ -27,6 +30,25 @@ export interface Device {
   unsaved_sign_out: NotSaved | null
 }
 
+export const devicePairingSchema = z.object({
+  /** One link for each address another device reaches the server at, all
+   * with the same single-use code. */
+  links: z
+    .array(
+      z.object({
+        url: z.string(),
+        /** `size` modules a side, without the quiet zone, and SVG path data
+         * that fills the dark ones. */
+        qr: z.object({ size: z.number().int().positive(), path: z.string() }),
+      })
+    )
+    .min(1),
+  /** UTC milliseconds. */
+  expires_at: z.number().int().nonnegative(),
+})
+
+export type DevicePairing = z.infer<typeof devicePairingSchema>
+
 /** A sign-out the server could not save, and why. */
 export class SignOutNotSaved extends Error {}
 
@@ -35,6 +57,8 @@ export interface DevicesApi {
   list: () => Promise<Device[]>
   signOut: (id: string) => Promise<void>
   signOutAll: () => Promise<void>
+  /** Mints a sign-in code for another device. */
+  pair: () => Promise<DevicePairing>
 }
 
 export function devicePath(id: string): string {
@@ -65,5 +89,6 @@ export function devicesApi(fetch: Fetch, storage: TokenStorage): DevicesApi {
     signOutAll: async () => {
       await call(DEVICES_PATH, "DELETE")
     },
+    pair: async () => devicePairingSchema.parse(await (await call(DEVICE_INVITATIONS_PATH, "POST")).json()),
   }
 }
