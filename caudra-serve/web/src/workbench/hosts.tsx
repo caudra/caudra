@@ -46,7 +46,7 @@ function ListedHost({ hostKey, surfaces, current, worktree }: HostProps & { work
   const visible = usePageVisible()
   const client = useWorkbenchClient(worktree.id, worktree.node, worktree.instance)
   const workbench = useWorkbench(hostKey, client, online && visible && ((current && surfaces.panel) || tabShown))
-  const paths = useApp(useShallow(state => Object.values(state.center.tabs).flatMap(tab => tab.kind === "file" && worktreeKey(tab) === hostKey ? [tab.path] : [])))
+  const paths = useApp(useShallow(state => Object.values(state.center.tabs).flatMap(tab => (tab.kind === "file" || tab.kind === "merge") && worktreeKey(tab) === hostKey ? [tab.path] : [])))
   const reconcile = useApp(state => state.reconcileCenterTabs)
   useEffect(() => {
     for (const path of paths) workbench.open(path)

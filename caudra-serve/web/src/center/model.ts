@@ -40,8 +40,10 @@ export type CenterTab =
   | ({ kind: "graph" } & WorktreeRef)
   /** One commit: its message and every file's change. */
   | ({ kind: "commit"; id: string } & WorktreeRef)
+  /** A conflicted file's three-way merge. */
+  | ({ kind: "merge"; path: string } & WorktreeRef)
 
-export type WorktreeTab = Extract<CenterTab, { kind: "file" | "diff" | "graph" | "commit" }>
+export type WorktreeTab = Extract<CenterTab, { kind: "file" | "diff" | "graph" | "commit" | "merge" }>
 
 export interface TabGroup {
   tabs: TabId[]
@@ -84,7 +86,7 @@ export function worktreeKey({ node, instance, worktree }: WorktreeRef): string {
 }
 
 export function isWorktreeTab(tab: CenterTab): tab is WorktreeTab {
-  return tab.kind === "file" || tab.kind === "diff" || tab.kind === "graph" || tab.kind === "commit"
+  return tab.kind === "file" || tab.kind === "diff" || tab.kind === "graph" || tab.kind === "commit" || tab.kind === "merge"
 }
 
 export function worktreeRef({ node, instance, worktree }: WorktreeRef): WorktreeRef {
@@ -109,6 +111,8 @@ export function tabId(tab: CenterTab): TabId {
       return `graph:${worktreeKey(tab)}`
     case "commit":
       return `commit:${worktreeKey(tab)}/${tab.id}`
+    case "merge":
+      return `merge:${worktreeKey(tab)}/${tab.path}`
   }
 }
 
@@ -463,6 +467,7 @@ const tabSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("diff"), ...worktreeFields, target: z.enum(["working", "staged", "commit", "range", "revision"]), revision: commitId.optional(), base: commitId.optional(), from: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal("graph"), ...worktreeRefFields }),
   z.strictObject({ kind: z.literal("commit"), ...worktreeRefFields, id: commitId }),
+  z.strictObject({ kind: z.literal("merge"), ...worktreeFields }),
 ])
 const nodeSchema: z.ZodType<LayoutNode> = z.lazy(() =>
   z.union([

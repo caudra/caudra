@@ -368,7 +368,7 @@ test("flat tabs follow the tree", () => {
 })
 
 test("a stored layout round trips", () => {
-  const layout = splitWith(openTab(withTerminals(1), PAGE), T1, "main", "right", ids())
+  const layout = splitWith(openTab(openTab(withTerminals(1), PAGE), { kind: "merge", ...WORKTREE, path: "a.ts" }), T1, "main", "right", ids())
   expect(parseLayout(JSON.stringify(layout))).toEqual(layout)
   const targeted = targetTab(layout, tabId(PAGE), "s1")
   expect(parseLayout(JSON.stringify(targeted))).toEqual(targeted)

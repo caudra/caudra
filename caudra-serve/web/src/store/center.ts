@@ -71,6 +71,12 @@ export interface CommitReveal {
   nonce: number
 }
 
+/** The conflict a merge tab scrolls to, by its place among the file's conflicts: a new `nonce` does it again. */
+export interface ConflictReveal {
+  index: number
+  nonce: number
+}
+
 /** The file the worktree's Files tree expands to, selects and scrolls to: a new `nonce` does it again. */
 export interface PathReveal {
   path: string
@@ -83,6 +89,7 @@ export interface CenterState {
   center: CenterLayout
   reveal: Record<TabId, Reveal>
   revealCommit: Record<TabId, CommitReveal>
+  revealConflict: Record<TabId, ConflictReveal>
   /** Keyed by `worktreeKey`. */
   revealPath: Record<string, PathReveal>
   /** The tabs waiting on the user before they close, because closing them
@@ -100,6 +107,8 @@ export interface CenterState {
   /** Opens the worktree's commit graph, or shows the one open, at `commit` when given. */
   openGraph: (worktree: WorktreeRef, commit?: string) => void
   openCommit: (worktree: WorktreeRef, id: string) => void
+  /** Opens the conflicted file's merge editor, or shows the one open, at its `conflict`th conflict when given. */
+  openMerge: (worktree: WorktreeRef, path: string, conflict?: number) => void
   /** Asks the worktree's Files tree to show `path`. */
   revealInFiles: (worktree: WorktreeRef, path: string) => void
   keepCenterTab: (id: TabId) => void
@@ -160,6 +169,7 @@ export function createCenterSlice(
       center,
       reveal: {},
       revealCommit: {},
+      revealConflict: {},
       revealPath: {},
       closingTabs: null,
       looseWorktrees,
@@ -205,6 +215,14 @@ export function createCenterSlice(
         set({ revealCommit: { ...get().revealCommit, [id]: { commit, nonce } } })
       },
       openCommit: (worktree, id) => update((layout) => openTab(layout, { kind: "commit", ...worktreeRef(worktree), id }, { focus: true })),
+      openMerge: (worktree, path, conflict) => {
+        const tab: CenterTab = { kind: "merge", ...worktreeRef(worktree), path }
+        update((layout) => openTab(layout, tab, { focus: true }))
+        if (conflict === undefined) return
+        const id = tabId(tab)
+        const nonce = (get().revealConflict[id]?.nonce ?? 0) + 1
+        set({ revealConflict: { ...get().revealConflict, [id]: { index: conflict, nonce } } })
+      },
       revealInFiles: (worktree, path) => {
         const key = worktreeKey(worktree)
         const nonce = (get().revealPath[key]?.nonce ?? 0) + 1

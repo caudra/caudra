@@ -50,7 +50,7 @@ import { newTerminalRefusal, StoreContext, terminalKey, useApp, type AppState } 
 import { MODE_SETTINGS, type ModeSetting } from "@/terminal/adapt"
 import { PREDICT_SETTINGS, type PredictSetting } from "@/terminal/predict"
 import { hostedWorkbench, useHostedWorkbench } from "@/workbench/editors"
-import { useAddToChat, useOpenInTab } from "@/workbench/open"
+import { OPEN_IN_MERGE_EDITOR, useAddToChat, useOpenInTab } from "@/workbench/open"
 import type { GitStatus } from "@/workbench/schema"
 import { findWorktree, keyOf, useWorktree } from "@/workbench/use-worktree"
 
@@ -110,7 +110,8 @@ function terminalDirectory(state: AppState, id: number, node: NodeId): string | 
 function tabCopies(state: AppState, tab: CenterTab): TabCopy[] {
   switch (tab.kind) {
     case "file":
-    case "diff": {
+    case "diff":
+    case "merge": {
       const root = hostedWorkbench(worktreeKey(tab))?.worktree.root ?? findWorktree(state, tab)?.root
       return [
         { label: COPY_PATH, what: "Path", text: root === undefined ? null : `${root}/${tab.path}`, keys: TAB_KEYS.copyPath },
@@ -251,7 +252,7 @@ export function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId;
           {item.keys && <Hint>{item.keys}</Hint>}
         </Item>
       )),
-    (tab.kind === "file" || tab.kind === "diff") && <FileItems tab={tab} kind={kind} />,
+    (tab.kind === "file" || tab.kind === "diff" || tab.kind === "merge") && <FileItems tab={tab} kind={kind} />,
     <>
       {preview && <Item onSelect={() => keep(id)}>{KEEP_OPEN}</Item>}
       <Item onSelect={() => (pinned ? unpin(id) : pin(id))}>
@@ -288,8 +289,8 @@ export function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId;
     ))
 }
 
-/** A file's or a diff's place in Files and in Git, and the chat's link to it. */
-function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "diff" }>; kind: MenuKind }) {
+/** A file's, a diff's or a merge's place in Files and in Git, and the chat's link to it. */
+function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "diff" | "merge" }>; kind: MenuKind }) {
   const Item = kind === "context" ? ContextMenuItem : DropdownMenuItem
   const { sessionId, setPanel } = usePanel()
   const cwd = useApp((state) => (sessionId ? state.sessions[sessionId]?.cwd : undefined))
@@ -298,7 +299,9 @@ function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "di
   const addToChat = useAddToChat()
   const current = useWorktree()
   const hosted = useHostedWorkbench(worktreeKey(tab))
-  const changes = tab.kind === "file" ? changeTarget(hosted?.workbench.status ?? null, tab.path) : null
+  const status = hosted?.workbench.status ?? null
+  const changes = tab.kind === "file" ? changeTarget(status, tab.path) : null
+  const conflicted = tab.kind !== "merge" && (status?.conflicts.some((entry) => entry.path === tab.path) ?? false)
   const mention = cwd && hosted ? worktreeFileMention(cwd, hosted.worktree.root, tab.path) : null
   return (
     <>
@@ -312,7 +315,8 @@ function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "di
         {REVEAL_IN_FILES}
       </Item>
       {changes !== null && <Item onSelect={() => open.diff(tab, tab.path, changes)}>Open changes</Item>}
-      {tab.kind === "diff" && <Item onSelect={() => open.file(tab, tab.path)}>Open file</Item>}
+      {conflicted && <Item onSelect={() => open.merge(tab, tab.path)}>{OPEN_IN_MERGE_EDITOR}</Item>}
+      {tab.kind !== "file" && <Item onSelect={() => open.file(tab, tab.path)}>Open file</Item>}
       {sessionId !== null && (
         <Item disabled={mention === null} onSelect={() => mention && addToChat(mention)}>
           Add to chat

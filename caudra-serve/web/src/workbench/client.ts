@@ -1,9 +1,9 @@
 import { z } from "zod"
 import {
-  commandSchema, commitDetailSchema, diffSchema, errorSchema, eventSchema, graphSchema, hashSchema,
+  commandSchema, commitDetailSchema, conflictSchema, diffSchema, errorSchema, eventSchema, graphSchema, hashSchema,
   quickOpenSchema, rangeSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, ticketSchema,
   treeSchema, undoCommitSchema,
-  type CommitRequest, type DiffQuery, type FetchRequest, type GraphQuery, type PullRequest, type PushRequest, type ReplaceApplyRequest, type ReplaceRequest,
+  type CommitRequest, type DiffQuery, type FetchRequest, type GraphQuery, type PullRequest, type PushRequest, type ReplaceApplyRequest, type ReplaceRequest, type ResolveRequest,
   type SearchInput, type StashEntry, type StashRequest, type TagRequest, type WorkbenchEvent,
 } from "./schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
@@ -79,6 +79,8 @@ export function workbenchClient(id: string, options: Options) {
     range: (base: string, head: string) => get(rangeSchema, "git/range", { base, head }),
     stashes: () => get(stashesSchema, "git/stashes"),
     diff: (query: DiffQuery) => get(diffSchema, "git/diff", { ...query }),
+    conflict: (filePath: string) => get(conflictSchema, "git/conflict", { path: filePath }),
+    async resolve(resolution: ResolveRequest) { await post("git/resolve", resolution) },
     async read(filePath: string, readOptions: ReadOptions = {}): Promise<FileRead> {
       const headers = new Headers()
       if (readOptions.etag) headers.set("If-None-Match", readOptions.etag)

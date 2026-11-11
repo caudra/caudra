@@ -7,7 +7,9 @@ import { usePanel } from "@/router"
 import { useApp } from "@/store"
 import type { DiffOptions, OpenFileOptions } from "@/store/center"
 
-/** Opens files, diffs, commits and the commit graph in tabs. A phone shows the tabs, which its panels cover. */
+export const OPEN_IN_MERGE_EDITOR = "Open in Merge Editor"
+
+/** Opens files, diffs, merges, commits and the commit graph in tabs. A phone shows the tabs, which its panels cover. */
 export function useOpenInTab() {
   const phone = usePhoneLayout()
   const { setPanel } = usePanel()
@@ -15,6 +17,7 @@ export function useOpenInTab() {
   const openDiff = useApp(state => state.openDiff)
   const openGraph = useApp(state => state.openGraph)
   const openCommit = useApp(state => state.openCommit)
+  const openMerge = useApp(state => state.openMerge)
   const revealInFiles = useApp(state => state.revealInFiles)
   const show = () => { if (phone) setPanel("chat") }
   return {
@@ -24,6 +27,7 @@ export function useOpenInTab() {
     diff: (worktree: WorktreeRef, path: string, target: DiffTarget, options?: DiffOptions) => { openDiff(worktree, path, target, options); show() },
     graph: (worktree: WorktreeRef, commit?: string) => { openGraph(worktree, commit); show() },
     commit: (worktree: WorktreeRef, id: string) => { openCommit(worktree, id); show() },
+    merge: (worktree: WorktreeRef, path: string, conflict?: number) => { openMerge(worktree, path, conflict); show() },
   }
 }
 

@@ -9,6 +9,7 @@ import type { HostedWorkbench } from "./editors"
 import { HostedTab } from "./hosted-tab"
 import { useMinimap } from "./minimap-setting"
 import { dirty, errorMessage, snapshot } from "./model"
+import { useOpenInTab } from "./open"
 
 const CodeEditor = lazy(() => import("./code-editor"))
 const DiffView = lazy(() => import("./diff-view"))
@@ -37,6 +38,8 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
   const [action, setAction] = useState<ActionDialog | null>(null)
   const [error, setError] = useState<string | null>(null)
   const edited = document !== null && dirty(document)
+  const open = useOpenInTab()
+  const conflicted = workbench.status?.conflicts.some(entry => entry.path === path) ?? false
   const save = (overwrite = false) => { keep(id); return workbench.save(path, overwrite) }
   useEffect(() => { if (edited) keep(id) }, [edited, id, keep])
   useEffect(() => {
@@ -87,7 +90,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
         <div className="flex shrink-0 items-center justify-between border-b px-3 text-xs"><span>Disk compared with your draft</span><button className="wb-action" onClick={() => setComparison(null)}>Back to editor</button></div>
         <DiffView path={path} old={comparison} next={document.draft} />
       </> : media && (!sourceOpen || !textPreview) ? shown && <Preview key={media.kind === "svg" ? `${path}:${document.snapshot.hash}` : path} item={media} contents={document.draft} />
-        : <CodeEditor path={path} line={reveal.line} column={reveal.column} reveal={reveal.nonce} value={document.draft} onChange={draft => workbench.update(path, current => ({ ...current, draft }))} save={() => { void save() }} />}
+        : <CodeEditor path={path} line={reveal.line} column={reveal.column} reveal={reveal.nonce} value={document.draft} onChange={draft => workbench.update(path, current => ({ ...current, draft }))} save={() => { void save() }} compare={conflicted ? index => open.merge(tab, path, index) : undefined} />}
     </Suspense>}
     {action && <WorkbenchDialog action={action} close={() => setAction(null)} />}
   </>

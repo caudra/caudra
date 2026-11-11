@@ -148,6 +148,20 @@ test("a rename is one row reading new ← old, which stages both paths and opens
   expect(store.getState().center.tabs[tabId(tab)]).toEqual(tab)
 })
 
+test("a Merge Changes row opens the merge editor, and Enter does too", async () => {
+  const conflicted = "both.txt"
+  const { store } = await mount({ ...STATUS, conflicts: [{ path: conflicted, status: "U" }] })
+  const merge = { kind: "merge" as const, ...WORKTREE, path: conflicted }
+
+  await act(async () => region("Merge Changes")!.querySelector<HTMLButtonElement>(`[aria-label="Git status U ${conflicted}"]`)!.click())
+  expect(store.getState().center.tabs[tabId(merge)]).toEqual(merge)
+  store.getState().dropCenterTab(tabId(merge))
+
+  await act(async () => region("Merge Changes")!.querySelector<HTMLButtonElement>(`[aria-label="Git status U ${conflicted}"]`)!.focus())
+  await press("Enter")
+  expect(store.getState().center.tabs[tabId(merge)]).toEqual(merge)
+})
+
 test("commit waits for a message and then commits it", async () => {
   const { client } = await mount(STATUS)
   expect(commitButton("Commit").disabled).toBe(true)

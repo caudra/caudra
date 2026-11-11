@@ -12,7 +12,7 @@ export const CLOSE_WITHOUT_SAVING_ACTION = "Close without saving"
 export const CLOSE_TABS_ACTION = "Close tabs"
 
 function fileDocument(tab: CenterTab): Document | undefined {
-  if (tab.kind !== "file") return undefined
+  if (tab.kind !== "file" && tab.kind !== "merge") return undefined
   const documents = hostedWorkbench(worktreeKey(tab))?.workbench.documents
   return documents && Object.hasOwn(documents, tab.path) ? documents[tab.path] : undefined
 }
@@ -50,6 +50,7 @@ function useCloseNow(): (id: TabId, tab: CenterTab) => void {
         closeBrowserPage(tab.project, tab.node, tab.page)
         break
       case "file":
+      case "merge":
         if (unsaved(tab)) hostedWorkbench(worktreeKey(tab))?.workbench.close(tab.path)
         break
     }
@@ -82,7 +83,7 @@ export function CloseTabsDialog() {
   const closeNow = useCloseNow()
   if (ids === null) return null
   const open = ids.flatMap((id) => (tabs[id] === undefined ? [] : [{ id, tab: tabs[id] }]))
-  const paths = open.flatMap(({ tab }) => (tab.kind === "file" && unsaved(tab) ? [tab.path] : []))
+  const paths = open.flatMap(({ tab }) => ((tab.kind === "file" || tab.kind === "merge") && unsaved(tab) ? [tab.path] : []))
   const terminals = open.filter(({ tab }) => tab.kind === "terminal").length
   const one = open.length === 1
   const description = [

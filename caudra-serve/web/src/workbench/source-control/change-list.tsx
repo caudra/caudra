@@ -7,7 +7,7 @@ import type { WorktreeRef } from "@/center/model"
 import { FileTypeIcon } from "@/components/file-icon"
 import { Badge } from "@/components/ui/badge"
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu"
-import { useOpenInTab } from "../open"
+import { OPEN_IN_MERGE_EDITOR, useOpenInTab } from "../open"
 import type { GitStatus } from "../schema"
 import { copy } from "@/lib/clipboard"
 import { changeLines, changeTitle, GROUPS, linePaths, parentLine, STATUS_NAMES, toggled, type ChangeLine, type GroupKey } from "./model"
@@ -35,7 +35,7 @@ type ChangeListProps = {
 
 /** Merge Changes, Staged Changes and Changes as one virtualized list with a
  * single tab stop. Arrows, Home and End move; Left and Right fold; Enter opens
- * the diff and Alt+Enter the file; Space stages or unstages; Delete discards. */
+ * the diff, or a conflict's merge editor, and Alt+Enter the file; Space stages or unstages; Delete discards. */
 export function ChangeList({ status, tree, busy, worktree, stage, discard, head }: ChangeListProps) {
   const openInTab = useOpenInTab()
   const rowHeight = useRowHeight()
@@ -81,6 +81,9 @@ export function ChangeList({ status, tree, busy, worktree, stage, discard, head 
   const openDiff = (line: ChangeItemLine, keep = false) => {
     if (line.row.kind === "file") openInTab.diff(worktree, line.row.path, line.group === "staged" ? "staged" : "working", { keep, from: line.row.from })
   }
+  const openMerge = (line: ChangeItemLine) => openInTab.merge(worktree, line.row.path)
+  /** A Merge Changes row opens in the merge editor, any other in its diff. */
+  const openRow = (line: ChangeItemLine, keep = false) => { if (line.group === "conflicts" && line.row.kind === "file") openMerge(line); else openDiff(line, keep) }
   const reveal = (line: ChangeItemLine) => openInTab.reveal(worktree, line.row.path)
   const stageLine = (line: ChangeLine) => stage(line.group, linePaths(line))
   const discardLine = (line: ChangeLine) => discard(linePaths(line), line.kind === "change" ? line.row.path : line.entries.length === 1 ? line.entries[0]!.path : `${line.entries.length} files`)
@@ -97,7 +100,7 @@ export function ChangeList({ status, tree, busy, worktree, stage, discard, head 
     if (move !== null) action = () => focusRow(move)
     else if (event.key === "ArrowRight" && expanded !== undefined) action = () => { if (expanded) focusRow(index + 1); else toggle(line) }
     else if (event.key === "ArrowLeft") action = () => { const parent = parentLine(lines, index); if (expanded) toggle(line); else if (parent >= 0) focusRow(parent) }
-    else if (event.key === "Enter" && file) action = () => { if (!event.altKey) openDiff(file); else if (!deleted) reveal(file) }
+    else if (event.key === "Enter" && file) action = () => { if (!event.altKey) openRow(file); else if (!deleted) reveal(file) }
     else if (event.key === " ") action = () => { if (ready) { keepFocus(index); stageLine(line) } }
     else if (DISCARD_KEYS.has(event.key) && line.group === "unstaged") action = () => { if (ready) { keepFocus(index); discardLine(line) } }
     if (!action) return
@@ -129,7 +132,7 @@ export function ChangeList({ status, tree, busy, worktree, stage, discard, head 
             }
             return line.kind === "group"
               ? <GroupHeader key={line.key} line={line} {...row} />
-              : <ChangeItem key={line.key} line={line} {...row} open={(keep?: boolean) => openDiff(line, keep)} openFile={() => reveal(line)} />
+              : <ChangeItem key={line.key} line={line} {...row} open={(keep?: boolean) => openRow(line, keep)} openChanges={() => openDiff(line, true)} openMerge={() => openMerge(line)} openFile={() => reveal(line)} />
           })}
         </section>
       })}
@@ -166,9 +169,12 @@ function GroupHeader({ line, index, style, tabbable, busy, onKeyDown, onFocus, t
   </div>
 }
 
-function ChangeItem({ line, index, style, tabbable, busy, onKeyDown, onFocus, toggle, stage, discard, open, openFile }: RowProps & { line: ChangeItemLine; open: (keep?: boolean) => void; openFile: () => void }) {
+type ChangeItemProps = RowProps & { line: ChangeItemLine; open: (keep?: boolean) => void; openChanges: () => void; openMerge: () => void; openFile: () => void }
+
+function ChangeItem({ line, index, style, tabbable, busy, onKeyDown, onFocus, toggle, stage, discard, open, openChanges, openMerge, openFile }: ChangeItemProps) {
   const { row, group } = line
   const staged = group === "staged"
+  const conflicted = group === "conflicts"
   const discardable = group === "unstaged"
   const file = row.kind === "file"
   const missing = file && row.status === "D"
@@ -193,10 +199,11 @@ function ChangeItem({ line, index, style, tabbable, busy, onKeyDown, onFocus, to
       </div>
     </ContextMenuTrigger>
     <ContextMenuContent className="w-48">
-      {file && <ContextMenuItem onSelect={() => open(true)}>Open Changes</ContextMenuItem>}
+      {file && conflicted && <ContextMenuItem onSelect={openMerge}>{OPEN_IN_MERGE_EDITOR}</ContextMenuItem>}
+      {file && <ContextMenuItem onSelect={openChanges}>Open Changes</ContextMenuItem>}
       {file && <ContextMenuItem disabled={missing} onSelect={openFile}>Open File</ContextMenuItem>}
       {file && <ContextMenuSeparator />}
-      <ContextMenuItem disabled={busy} onSelect={stage}>{staged ? "Unstage" : group === "conflicts" ? "Stage (Mark Resolved)" : "Stage"}</ContextMenuItem>
+      <ContextMenuItem disabled={busy} onSelect={stage}>{staged ? "Unstage" : conflicted ? "Stage (Mark Resolved)" : "Stage"}</ContextMenuItem>
       {discardable && <ContextMenuItem disabled={busy} variant="destructive" onSelect={discard}>Discard Changes…</ContextMenuItem>}
       <ContextMenuSeparator />
       <ContextMenuItem onSelect={() => copy(row.path, "Path")}>Copy Path</ContextMenuItem>

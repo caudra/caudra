@@ -23,7 +23,7 @@ const FILE: Extract<WorktreeTab, { kind: "file" }> = { kind: "file", ...WORKTREE
 const FILE_ID = tabId(FILE)
 const STAGED: Extract<WorktreeTab, { kind: "diff" }> = { kind: "diff", ...WORKTREE, path: "a.ts", target: "staged" }
 const WORKING: CenterTab = { ...STAGED, path: "b.ts", target: "working" }
-const STATUS = { staged: [{ path: "a.ts", status: "M" }], unstaged: [{ path: "b.ts", status: "M" }], untracked: [] } as unknown as GitStatus
+const STATUS = { conflicts: [], staged: [{ path: "a.ts", status: "M" }], unstaged: [{ path: "b.ts", status: "M" }], untracked: [] } as unknown as GitStatus
 const PREVIOUS = '[aria-label="Previous changed file"]'
 const NEXT = '[aria-label="Next changed file"]'
 const LOOSE_BANNER = '[data-testid="loose-banner"]'

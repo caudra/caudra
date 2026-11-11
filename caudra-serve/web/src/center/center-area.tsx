@@ -19,6 +19,7 @@ const FileTab = lazy(() => import("@/workbench/file-tab"))
 const DiffTab = lazy(() => import("@/workbench/diff-tab"))
 const GraphTab = lazy(() => import("@/workbench/source-control/graph-tab"))
 const CommitTab = lazy(() => import("@/workbench/source-control/commit-tab"))
+const MergeTab = lazy(() => import("@/merge/merge-tab"))
 const HOST_CLASS = "flex min-h-0 min-w-0 flex-1 flex-col"
 const MIN_PANE = "160px"
 const LOADING = "p-6 text-sm text-muted-foreground"
@@ -90,7 +91,8 @@ function BrowserContent({ id, tab }: { id: TabId; tab: BrowserTab }) {
 
 /** A tab's content. A browser page streams only while its pane shows it,
  * except a new one, which stays until the page it asked for exists. A file's
- * editor stays, so its undo history does, and a diff loads when shown. */
+ * editor stays, so its undo history does, as a merge editor's does, and a diff
+ * loads when shown. */
 function TabContent({ id }: { id: TabId }) {
   const tab = useApp((state) => state.center.tabs[id])
   const { shown, focused } = useTabShown(id)
@@ -126,6 +128,12 @@ function TabContent({ id }: { id: TabId }) {
       return (
         <Suspense fallback={<p className={LOADING}>Loading commit…</p>}>
           <CommitTab id={id} tab={tab} />
+        </Suspense>
+      )
+    case "merge":
+      return (
+        <Suspense fallback={<p className={LOADING}>Loading merge editor…</p>}>
+          <MergeTab id={id} tab={tab} shown={shown} focused={focused} />
         </Suspense>
       )
   }

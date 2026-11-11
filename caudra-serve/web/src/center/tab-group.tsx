@@ -192,15 +192,16 @@ function useTabFace(tab: CenterTab): TabFace {
     case "browser-new":
       return { icon: <GlobeIcon aria-hidden />, label: "New tab", data: { "data-testid": "browser-tab" } }
     case "file":
-    case "diff": {
+    case "diff":
+    case "merge": {
       const documents = hosted?.workbench.documents
-      const document = tab.kind === "file" && documents && Object.hasOwn(documents, tab.path) ? documents[tab.path] : undefined
+      const document = tab.kind !== "diff" && documents && Object.hasOwn(documents, tab.path) ? documents[tab.path] : undefined
       const edited = document !== undefined && dirty(document)
       const elsewhere = hosted && current && keyOf(current) !== worktreeKey(tab) ? baseName(hosted.worktree.root) : null
       const name = tab.kind === "diff" && tab.from ? `${baseName(tab.from)} → ${baseName(tab.path)}` : baseName(tab.path)
       return {
         icon: <FileTypeIcon path={tab.path} className="size-3.5 shrink-0" />,
-        label: tab.kind === "file" ? name : tab.target === "revision" ? `${name} @ ${tab.revision?.slice(0, SHORT_HASH)}` : `${name} (${diffLabel(tab)})`,
+        label: tab.kind === "file" ? name : tab.kind === "merge" ? `${name} (merge)` : tab.target === "revision" ? `${name} @ ${tab.revision?.slice(0, SHORT_HASH)}` : `${name} (${diffLabel(tab)})`,
         title: tab.kind === "diff" && tab.from ? `${tab.from} → ${tab.path}` : tab.path,
         extra: (
           <>

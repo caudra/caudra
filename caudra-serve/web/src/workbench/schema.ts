@@ -102,6 +102,19 @@ export const replaceApplySchema = z.strictObject({
     z.strictObject({ path: z.string(), status: z.literal("failed"), error: z.string() }),
   ])),
 })
+const lineRange = z.tuple([natural, natural])
+const conflictStages = z.strictObject({ base: z.string().nullable(), current: z.string().nullable(), incoming: z.string().nullable() })
+/** Line ranges are 0-based and end-exclusive, over lines that keep their "\n". */
+export const conflictSchema = z.strictObject({
+  kind: z.enum(["text", "added_by_both", "deleted_by_us", "deleted_by_them", "binary"]),
+  labels: z.strictObject({ current: z.string().nullable(), incoming: z.string().nullable(), base: z.string().nullable() }),
+  base: z.string().nullable(), current: z.string().nullable(), incoming: z.string().nullable(),
+  result: z.string().nullable(), result_hash: z.string().nullable(), stage_ids: conflictStages,
+  regions: z.array(z.strictObject({
+    kind: z.enum(["unchanged", "ours", "theirs", "same", "conflict"]), base: lineRange, ours: lineRange, theirs: lineRange, result: lineRange,
+  })),
+  auto_result: z.string().nullable(),
+})
 export const eventSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("ready") }),
   z.strictObject({ type: z.literal("hit"), id: natural, path: z.string(), line: natural, text: z.string(), start: natural, end: natural }),
@@ -146,6 +159,13 @@ export type ReplaceRequest = Omit<SearchRequest, "op" | "id"> & { replacement: s
 export type ReplaceApplyRequest = ReplaceRequest & { files: { path: string; expected_hash: string }[] }
 export type ReplacePreview = z.infer<typeof replacePreviewSchema>
 export type ReplaceApply = z.infer<typeof replaceApplySchema>
+export type FileConflict = z.infer<typeof conflictSchema>
+export type MergeRegion = FileConflict["regions"][number]
+export type ResolveRequest = {
+  path: string
+  expected: { stage_ids: FileConflict["stage_ids"]; result_hash: string | null }
+  stage: boolean
+} & ({ contents: string } | { choice: "current" | "incoming" | "delete" })
 export type DiffQuery = {
   path: string
   /** Where a rename moved the file from, which is where its old side is read. */
