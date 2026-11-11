@@ -5,10 +5,20 @@
         "path": "hello.txt",
         "kind": "file",
         "symlink": false,
-        "bytes": 16
+        "bytes": 16,
+        "modified_ms": 1
       }
     ],
     "truncated": false
+  },
+  "caudra": {
+    "mounts": [
+      {
+        "kind": "plans",
+        "id": "caudra.plans.f",
+        "root": "/state/projects/repo/plans"
+      }
+    ]
   },
   "hash": {
     "hash": "58967db10e4491d6ba34a2032f293d910a7fe4ed8ea485c1809e6e391172edfe"

@@ -45,6 +45,7 @@ use crate::node::{SELF_NODE, SELF_PREFIX};
 use crate::routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
 use crate::sessions::SessionVisibility;
 use crate::terminal::CONTROL_TAG;
+use crate::workbench::CaudraDirs;
 use crate::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Holders, HostClaim, HostSessions,
     IdleClose, Limits, ListedSession, Projects, SERVE_LIMITS, ServeRecord, Server, StatusFeed,
@@ -76,6 +77,8 @@ const LABEL_FIELD: &str = "label";
 /// The page every build serves, with or without the web UI.
 pub(crate) const PAGE_PATH: &str = "/";
 const WORKTREES_DIRECTORY: &str = "worktrees";
+pub(crate) const TEST_CONFIG_DIRECTORY: &str = "caudra-config";
+pub(crate) const TEST_SCRATCH_DIRECTORY: &str = "caudra-scratch";
 /// A login from a page this server served whose body never arrives, so the
 /// server is still reading it when the connection reaches its lifetime, and
 /// drops it once the drain budget after that has passed.
@@ -852,9 +855,19 @@ pub(crate) fn projects_of(state_dir: &StateDir) -> Projects {
     projects_hosted_by(state_dir, Arc::new(FakeHost::default()))
 }
 
+/// Keeps Caudra's config and scratch directories inside `state_dir` too, so
+/// no test reads or makes the user's own.
 pub(crate) fn projects_hosted_by(state_dir: &StateDir, host: Arc<FakeHost>) -> Projects {
     let worktrees = state_dir.persistent_path().join(WORKTREES_DIRECTORY);
     Projects::new(state_dir.clone(), Backend::git(Some(worktrees)), host)
+        .with_caudra_dirs(test_caudra_dirs(state_dir))
+}
+
+fn test_caudra_dirs(state_dir: &StateDir) -> CaudraDirs {
+    CaudraDirs::at(
+        state_dir.path().join(TEST_CONFIG_DIRECTORY),
+        state_dir.path().join(TEST_SCRATCH_DIRECTORY),
+    )
 }
 
 /// Lists no session in a terminal.

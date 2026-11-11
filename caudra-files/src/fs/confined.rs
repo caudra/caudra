@@ -5,6 +5,7 @@ use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use ignore::WalkBuilder;
 use serde::Serialize;
@@ -41,6 +42,9 @@ pub struct Entry {
     pub kind: EntryKind,
     pub symlink: bool,
     pub bytes: u64,
+    /// When the entry, or the target of a link, last changed, in milliseconds
+    /// since the Unix epoch, where the platform reports it.
+    pub modified_ms: Option<u64>,
 }
 
 #[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -109,6 +113,7 @@ impl Root {
             } else {
                 Some(metadata)
             };
+            let modified_ms = target.as_ref().and_then(modified_ms);
             let (kind, bytes) = match target {
                 Some(meta) if meta.is_dir() => (EntryKind::Directory, meta.len()),
                 Some(meta) if meta.is_file() => (EntryKind::File, meta.len()),
@@ -119,6 +124,7 @@ impl Root {
                 kind,
                 symlink,
                 bytes,
+                modified_ms,
             });
         }
         entries.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.path.cmp(&b.path)));
@@ -377,6 +383,11 @@ pub fn validate(relative: &str) -> Result<(), Error> {
         return Err(Error::Path);
     }
     Ok(())
+}
+
+fn modified_ms(metadata: &fs::Metadata) -> Option<u64> {
+    let since_epoch = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    u64::try_from(since_epoch.as_millis()).ok()
 }
 
 #[cfg(unix)]

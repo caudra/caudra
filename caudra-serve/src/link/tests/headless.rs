@@ -58,7 +58,10 @@ use crate::terminal::{
 };
 #[cfg(unix)]
 use crate::test_server::TestServer;
-use crate::test_server::{RAW_MODE, no_status, private_dir, projects_of, terminal_hello};
+use crate::test_server::{
+    RAW_MODE, TEST_CONFIG_DIRECTORY, no_status, private_dir, projects_of, terminal_hello,
+};
+use crate::workbench::CONFIG_NEEDS_TERMINAL;
 
 const ROOT_DIRECTORY: &str = "root";
 const SELF_NAMED: &str = "gpu-01";
@@ -103,6 +106,9 @@ const NAME_FIELD: &str = "name";
 const CANDIDATES_FIELD: &str = "candidates";
 const REASON_FIELD: &str = "reason";
 const POLICY_CLOSE_CODE: u16 = 1008;
+const CAUDRA_CONFIG: &str = "caudra.config";
+const MOUNTS_FIELD: &str = "mounts";
+const SERVED_WITHOUT_TERMINALS: [&str; 3] = ["plans", "memories", "scratch"];
 
 #[test]
 fn a_live_policy_reaches_http_nodes_and_status_without_reconnecting() {
@@ -682,6 +688,41 @@ fn a_service_the_node_leaves_out_answers_its_hub_403_naming_it() {
         body[ERROR_FIELD],
         json!(format!("{NOT_SERVED} {}", LinkService::Terminal.name()))
     );
+}
+
+#[test]
+fn a_node_without_terminals_keeps_caudras_config_directory_from_its_hub() {
+    let node = RunningNode::start([LinkService::Workbench].into());
+    fs::create_dir(node.at(TEST_CONFIG_DIRECTORY)).unwrap();
+    let project = node.at(ROOT_DIRECTORY).join(PROJECT_DIRECTORY);
+    let (_, body) = node.send(Method::POST, PROJECTS_PATH, json!({ "path": project }));
+    let worktree = body[WORKTREES_FIELD][0][ID_FIELD].as_str().unwrap();
+    let worktrees = format!("{NODES_PREFIX}{}/worktrees", node.id);
+
+    let config = node.rig.send(
+        Method::GET,
+        &format!("{worktrees}/{CAUDRA_CONFIG}/tree"),
+        None,
+    );
+    let listed = node
+        .rig
+        .send(Method::GET, &format!("{worktrees}/{worktree}/caudra"), None);
+
+    assert_eq!(config.status, StatusCode::FORBIDDEN, "{}", config.body);
+    assert!(
+        config.body.contains(CONFIG_NEEDS_TERMINAL),
+        "{}",
+        config.body
+    );
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    let mounts: Value = serde_json::from_str(&listed.body).unwrap();
+    let kinds: Vec<_> = mounts[MOUNTS_FIELD]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|mount| mount[KIND_FIELD].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, SERVED_WITHOUT_TERMINALS);
 }
 
 #[test]

@@ -39,6 +39,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use url::form_urlencoded;
 
 use super::ErrorReply;
+use super::caudra::{Kind, Mount, MountsReply};
 use super::files::{HashReply, TreeEntry, TreeReply, hash};
 use super::git::{
     CommitDetail, CommitFile, DiffReply, GRAPH_RANGE, NO_TEXT_DIFF, PATHS_REQUIRED, REF_REQUIRED,
@@ -54,6 +55,7 @@ use crate::removals::{Access, Removals};
 use crate::routes::NO_REFERRER;
 use crate::test_server::{Reply, TestServer, projects_of, self_path};
 
+mod caudra;
 mod conflict;
 mod hunk;
 
@@ -2137,7 +2139,8 @@ fn write_and_check_web_contract_fixture(_: ()) {
         merge_base: Some("b".repeat(40)),
     };
     let value = json!({
-        "tree": TreeReply { entries: vec![TreeEntry { path: FILE.to_owned(), kind: EntryKind::File, symlink: false, bytes: ORIGINAL.len() as u64 }], truncated: false },
+        "tree": TreeReply { entries: vec![TreeEntry { path: FILE.to_owned(), kind: EntryKind::File, symlink: false, bytes: ORIGINAL.len() as u64, modified_ms: Some(1) }], truncated: false },
+        "caudra": MountsReply { mounts: vec![Mount { kind: Kind::Plans, id: format!("caudra.plans.{UNKNOWN_ID}"), root: "/state/projects/repo/plans".to_owned() }] },
         "hash": HashReply { hash: hash(ORIGINAL.as_bytes()) },
         "quick": vec![FILE.to_owned()],
         "status": StatusReply { branch: Some(MAIN.to_owned()), remote: Some(RemoteRef { host: HOSTED_HOST.to_owned(), path: HOSTED_PATH.to_owned() }), conflicts: vec![StatusEntry { path: NESTED_FILE.to_owned(), from: None, status: "!".to_owned() }], staged: vec![StatusEntry { path: FILE.to_owned(), from: None, status: "M".to_owned() }, StatusEntry { path: RENAMED.to_owned(), from: Some(UNTRACKED.to_owned()), status: "R".to_owned() }], unstaged: vec![], untracked: vec![], truncated: false },

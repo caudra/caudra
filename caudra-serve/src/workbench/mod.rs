@@ -1,3 +1,4 @@
+mod caudra;
 mod conflict;
 mod diffs;
 mod files;
@@ -30,6 +31,9 @@ use crate::projects::{Change, ProjectError, Projects};
 use crate::removals::{Access, Using};
 use crate::terminal::TERMINALS_OFF;
 
+#[cfg(test)]
+pub(crate) use caudra::CONFIG_NEEDS_TERMINAL;
+pub(crate) use caudra::CaudraDirs;
 pub(crate) use diffs::Diffs;
 
 pub(crate) const PLAY_PATH: &str = "/worktrees/{id}/play";
@@ -171,9 +175,13 @@ async fn admit(state: Arc<NodeState>, id: String, access: Access) -> Result<Admi
     .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
 }
 
-/// The root of the listed worktree `id`, else of the directory a terminal
-/// opened a file in by that id, while the node serves terminals. Blocks.
+/// The root of one of Caudra's directories by its id, else of the listed
+/// worktree `id`, else of the directory a terminal opened a file in by that
+/// id, while the node serves terminals. Blocks.
 fn worktree_root(state: &NodeState, id: &str) -> Result<PathBuf, ApiError> {
+    if let Some(root) = caudra::parse(id) {
+        return caudra::resolve(state, &root);
+    }
     match state.projects.worktree(id) {
         Ok((_, worktree)) => Ok(worktree.root),
         Err(error @ ProjectError::UnknownWorktree(_)) => match state.terminals.opened_root(id) {
@@ -205,6 +213,7 @@ async fn run<T: Send + 'static>(
 
 pub(crate) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
+        .route("/worktrees/{id}/caudra", get(caudra::mounts))
         .route("/worktrees/{id}/tree", get(files::tree))
         .route("/worktrees/{id}/read", get(files::read))
         .route("/worktrees/{id}/write", post(files::write))

@@ -4,8 +4,15 @@ const natural = z.number().int().nonnegative()
 const hash = z.string().regex(/^[a-f0-9]{64}$/)
 
 export const treeSchema = z.strictObject({
-  entries: z.array(z.strictObject({ path: z.string(), kind: z.enum(["file", "directory", "unknown"]), symlink: z.boolean(), bytes: natural })),
+  entries: z.array(z.strictObject({
+    path: z.string(), kind: z.enum(["file", "directory", "unknown"]), symlink: z.boolean(), bytes: natural,
+    modified_ms: natural.nullable().optional(),
+  })),
   truncated: z.boolean(),
+})
+export const CAUDRA_KINDS = ["config", "plans", "memories", "scratch"] as const
+export const caudraMountsSchema = z.strictObject({
+  mounts: z.array(z.strictObject({ kind: z.enum(CAUDRA_KINDS), id: z.string(), root: z.string() })),
 })
 export const hashSchema = z.strictObject({ hash })
 export const quickOpenSchema = z.array(z.string())
@@ -128,6 +135,8 @@ export const eventSchema = z.discriminatedUnion("type", [
 export type WorkbenchEvent = z.infer<typeof eventSchema>
 export type Tree = z.infer<typeof treeSchema>
 export type TreeEntry = Tree["entries"][number]
+export type CaudraKind = (typeof CAUDRA_KINDS)[number]
+export type CaudraMount = z.infer<typeof caudraMountsSchema>["mounts"][number]
 export type GitStatus = z.infer<typeof statusSchema>
 export type GitEntry = GitStatus["staged"][number]
 export type FileDiff = z.infer<typeof diffSchema>

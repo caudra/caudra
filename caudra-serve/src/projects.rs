@@ -50,6 +50,7 @@ use crate::removals::{
 use crate::roots::Roots;
 use crate::sessions::HostSessions;
 use crate::terminal::{Terminals, Unclaimed};
+use crate::workbench::CaudraDirs;
 
 pub(crate) const PROJECTS_PATH: &str = "/projects";
 pub(crate) const PROJECT_WORKTREES_PATH: &str = "/projects/{id}/worktrees";
@@ -561,6 +562,7 @@ pub struct Projects {
     changes: NodeChanges,
     /// What a hub across a link may reach, when a hub's are all it serves.
     roots: Option<Arc<Roots>>,
+    caudra_dirs: CaudraDirs,
     /// Runs while a worktree changes, at its step.
     #[cfg(test)]
     pause: Option<(Step, Pause)>,
@@ -657,6 +659,7 @@ impl Projects {
             terminals: Arc::new(Terminals::new(changes.clone())),
             changes,
             roots: None,
+            caudra_dirs: CaudraDirs::resolve(),
             #[cfg(test)]
             pause: None,
             #[cfg(test)]
@@ -695,6 +698,16 @@ impl Projects {
     #[cfg(test)]
     pub(crate) fn with_browsers(mut self, browsers: Browsers) -> Self {
         self.browsers = Arc::new(browsers.telling(self.changes.clone()));
+        self
+    }
+
+    pub(crate) fn caudra_dirs(&self) -> &CaudraDirs {
+        &self.caudra_dirs
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_caudra_dirs(mut self, dirs: CaudraDirs) -> Self {
+        self.caudra_dirs = dirs;
         self
     }
 

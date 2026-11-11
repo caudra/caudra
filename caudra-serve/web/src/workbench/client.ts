@@ -1,6 +1,6 @@
 import { z } from "zod"
 import {
-  commandSchema, commitDetailSchema, conflictSchema, diffSchema, diffStructureSchema, errorSchema, eventSchema, graphSchema, hashSchema,
+  caudraMountsSchema, commandSchema, commitDetailSchema, conflictSchema, diffSchema, diffStructureSchema, errorSchema, eventSchema, graphSchema, hashSchema,
   quickOpenSchema, rangeSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, ticketSchema,
   treeSchema, undoCommitSchema,
   type CommitRequest, type DiffQuery, type FetchRequest, type GraphQuery, type PullRequest, type PushRequest, type ReplaceApplyRequest, type ReplaceRequest, type ResolveRequest,
@@ -73,6 +73,7 @@ export function workbenchClient(id: string, options: Options) {
   return {
     worktreeId: id,
     tree: (filePath = "", include_ignored = false) => get(treeSchema, "tree", { path: filePath, include_ignored }),
+    caudraMounts: () => get(caudraMountsSchema, "caudra"),
     quickOpen: (q: string, include_ignored = false, limit = 50) => get(quickOpenSchema, "quick-open", { q, include_ignored, limit }),
     status: () => get(statusSchema, "git/status"),
     graph: (query: GraphQuery = {}) => get(graphSchema, "git/graph", { ...query }),

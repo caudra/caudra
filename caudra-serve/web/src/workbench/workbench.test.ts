@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { z } from "zod"
 import { workbenchClient, WorkbenchError } from "./client"
 import {
-  commandSchema, commitDetailSchema, diffSchema, rangeSchema, errorSchema, eventSchema, graphSchema, hashSchema,
+  caudraMountsSchema, commandSchema, commitDetailSchema, diffSchema, rangeSchema, errorSchema, eventSchema, graphSchema, hashSchema,
   quickOpenSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, treeSchema,
   undoCommitSchema,
 } from "./schema"
@@ -13,7 +13,7 @@ const ETAG = "\"1-etag\""
 const REFUSAL = "The file changed since it was read; reload it before saving"
 
 const fixtureSchema = z.strictObject({
-  tree: treeSchema, hash: hashSchema, quick: quickOpenSchema, status: statusSchema,
+  tree: treeSchema, caudra: caudraMountsSchema, hash: hashSchema, quick: quickOpenSchema, status: statusSchema,
   graph: graphSchema, refs: refsSchema, commit: commitDetailSchema, range: rangeSchema, stashes: stashesSchema,
   diff: diffSchema, command: commandSchema, undo: undoCommitSchema, error: errorSchema, events: z.array(eventSchema),
 })

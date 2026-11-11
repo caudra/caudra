@@ -47,6 +47,7 @@ pub(super) struct TreeEntry {
     pub kind: EntryKind,
     pub symlink: bool,
     pub bytes: u64,
+    pub modified_ms: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -111,6 +112,7 @@ pub(super) async fn tree(
                     kind: entry.kind,
                     symlink: entry.symlink,
                     bytes: entry.bytes,
+                    modified_ms: entry.modified_ms,
                 })
                 .collect(),
             truncated,
