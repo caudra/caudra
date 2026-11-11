@@ -62,6 +62,7 @@ test("split shows both sides with gaps where the other side has more rows", asyn
   expect(container.querySelectorAll(".cm-editor")).toHaveLength(2)
   const [before, after] = container.querySelectorAll(".dv-side")
   expect(before.querySelector(".dv-gap")?.getAttribute("style")).toContain("--dv-rows: 4")
+  expect(before.querySelector(".dv-hunk")!.compareDocumentPosition(before.querySelector(".dv-gap")!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   expect(after.querySelector(".dv-gap")?.getAttribute("style")).toContain("--dv-rows: 4")
   expect(container.querySelectorAll(".dv-hunk")).toHaveLength(2)
   expect(after.querySelectorAll(".dv-line-moved")).toHaveLength(3)

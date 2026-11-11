@@ -68,7 +68,8 @@ export type DiffModel = {
 
 /** Lines of one side: a widget `before` a line sits above it, or below the last line past the end. */
 export type SideLayout = {
-  gaps: { before: number; rows: number }[]
+  /** `opening` when the gap starts its hunk, below the hunk's header rather than above it. */
+  gaps: { before: number; rows: number; opening: boolean }[]
   folds: { key: string; label: string; start: number; end: number }[]
   headers: { before: number; hunk: number }[]
 }
@@ -217,6 +218,8 @@ const emptySide = (): SideLayout => ({ gaps: [], folds: [], headers: [] })
  * paired lines stay level. */
 export function splitLayout(model: DiffModel, expanded: ReadonlySet<string>): Record<Side, SideLayout> {
   const sides = { old: emptySide(), new: emptySide() }
+  const starts = { old: new Set(model.hunks.map(hunk => hunk.old.start)), new: new Set(model.hunks.map(hunk => hunk.new.start)) }
+  const gap = (side: Side, { start, end }: Lines, rows: number) => sides[side].gaps.push({ before: end, rows, opening: start === end && starts[side].has(start) })
   for (const entry of visible(model, expanded)) {
     if (entry.kind === "fold") {
       for (const side of SIDES) sides[side].folds.push({ key: entry.key, label: entry.label, ...entry[side] })
@@ -224,8 +227,8 @@ export function splitLayout(model: DiffModel, expanded: ReadonlySet<string>): Re
     }
     if (entry.kind !== "change") continue
     const extra = (entry.new.end - entry.new.start) - (entry.old.end - entry.old.start)
-    if (extra > 0) sides.old.gaps.push({ before: entry.old.end, rows: extra })
-    if (extra < 0) sides.new.gaps.push({ before: entry.new.end, rows: -extra })
+    if (extra > 0) gap("old", entry.old, extra)
+    if (extra < 0) gap("new", entry.new, -extra)
   }
   for (const hunk of model.hunks) for (const side of SIDES) sides[side].headers.push({ before: hunk[side].start, hunk: hunk.index })
   return sides

@@ -44,12 +44,19 @@ test("a moved block marks both ends, links them, and pads the side without it", 
   expect(moves.changes).toEqual([{ old: 1, new: 1 }, { old: 6, new: 10 }])
   expect(moves.hunks).toEqual([{ index: 0, kind: "Moved", scope: undefined, old: { start: 1, end: 10 }, new: { start: 1, end: 10 } }])
   const split = splitLayout(moves, NONE)
-  expect(split.old.gaps).toEqual([{ before: 1, rows: 4 }])
-  expect(split.new.gaps).toEqual([{ before: 10, rows: 4 }])
+  expect(split.old.gaps).toEqual([{ before: 1, rows: 4, opening: true }])
+  expect(split.new.gaps).toEqual([{ before: 10, rows: 4, opening: false }])
   expect(split.new.headers).toEqual([{ before: 1, hunk: 0 }])
   const unified = unifiedLayout(moves, NONE)
   expect(unified.deleted).toEqual([{ before: 10, old: { start: 6, end: 10 } }])
   expect(sorted(unified.oldLines)).toEqual([[5, 1], [6, 2], [7, 3], [8, 4], [9, 5]])
+})
+
+test("a new file's empty side opens its hunk with a gap below the header", () => {
+  const added = text(TWELVE.slice(0, 2))
+  const split = splitLayout(diffModel(fallbackStructure("", added), { old: "", new: added }), NONE)
+  expect(split.old.headers).toEqual([{ before: 1, hunk: 0 }])
+  expect(split.old.gaps).toEqual([{ before: 1, rows: 2, opening: true }])
 })
 
 test("a reindented line is one paired row with its margins painted", () => {
@@ -73,7 +80,7 @@ test.each<[string, ReadonlySet<string>, { start: number; end: number }[], [numbe
   expect(unified.folds.map(({ start, end }) => ({ start, end }))).toEqual(folds)
   expect(sorted(unified.oldLines)).toEqual(oldLines)
   const split = splitLayout(folded, expanded)
-  expect(split.old.gaps).toEqual([{ before: 2, rows: 1 }, { before: 8, rows: 1 }])
+  expect(split.old.gaps).toEqual([{ before: 2, rows: 1, opening: false }, { before: 8, rows: 1, opening: false }])
   expect(split.old.folds).toEqual(expanded.size ? [] : [{ key: FOLD_KEY, label: "6 lines reformatted", start: 2, end: 8 }])
 })
 

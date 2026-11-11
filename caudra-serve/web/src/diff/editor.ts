@@ -6,7 +6,7 @@ import { highlightTree, type Highlighter } from "@lezer/highlight"
 import type { DiffModel, HunkRef, LineKind, Lines, MoveLink, Side, SideLayout, UnifiedLayout } from "./model"
 
 /** Block widgets that share a line stack in this order: the previous change's gap, the next
- * hunk's header, then that hunk's deleted lines. */
+ * hunk's header, then that hunk's deleted lines or opening gap. */
 const GAP_SIDE = -3
 const HEADER_SIDE = -2
 const DELETED_SIDE = -1
@@ -232,7 +232,7 @@ function sideRanges({ side, doc, model, layout, actions }: SideInput, handlers: 
       ? Decoration.replace({ widget, block: true }).range(doc.line(fold.start).from, doc.line(Math.min(fold.end - 1, doc.lines)).to)
       : blockBefore(doc, fold.start, widget, DELETED_SIDE))
   }
-  for (const gap of layout.gaps) ranges.push(blockBefore(doc, gap.before, new GapWidget(gap.rows), GAP_SIDE))
+  for (const gap of layout.gaps) ranges.push(blockBefore(doc, gap.before, new GapWidget(gap.rows), gap.opening ? DELETED_SIDE : GAP_SIDE))
   for (const header of layout.headers) ranges.push(blockBefore(doc, header.before, new HeaderWidget(model.hunks[header.hunk], actions, handlers), HEADER_SIDE))
   return { ranges, cells: RangeSet.of(cells, true) }
 }
