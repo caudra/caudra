@@ -1,15 +1,16 @@
 import { RangeSet, StateEffect, StateField, type Range, type Text } from "@codemirror/state"
-import { Decoration, EditorView, GutterMarker, WidgetType, gutter, gutterLineClass, gutterWidgetClass, lineNumberWidgetMarker, type DecorationSet } from "@codemirror/view"
+import { Decoration, EditorView, GutterMarker, ViewPlugin, WidgetType, gutter, gutterLineClass, gutterWidgetClass, lineNumberWidgetMarker, type DecorationSet } from "@codemirror/view"
 import type { Tree } from "@lezer/common"
 import { highlightTree, type Highlighter } from "@lezer/highlight"
 
+import { visibleColumns, wrapIndent, wrapIndentClass } from "@/workbench/word-wrap"
 import type { DiffModel, HunkRef, LineKind, Lines, MoveLink, Side, SideLayout, UnifiedLayout } from "./model"
 
 /** Block widgets that share a line stack in this order: the previous change's gap, the next
  * hunk's header, then that hunk's deleted lines or opening gap. */
-const GAP_SIDE = -3
+export const GAP_SIDE = -3
 const HEADER_SIDE = -2
-const DELETED_SIDE = -1
+export const DELETED_SIDE = -1
 /** Past the last line a widget sits below it, keeping the same order. */
 const END_SIDE = 4
 
@@ -67,7 +68,8 @@ function linkButton(link: MoveLink, handlers: Handlers) {
   return button
 }
 
-type NumberRow = { text: string; className: string }
+/** `row` names the deleted line the row stands beside, whose height it takes. */
+type NumberRow = { text: string; className: string; row?: string }
 
 class NumberMarker extends GutterMarker {
   readonly rows: readonly NumberRow[]
@@ -75,7 +77,10 @@ class NumberMarker extends GutterMarker {
   eq(other: NumberMarker) { return JSON.stringify(other.rows) === JSON.stringify(this.rows) }
   toDOM() {
     const column = element("div", "dv-numbers")
-    for (const row of this.rows) column.append(element("div", row.className, row.text))
+    for (const { text, className, row } of this.rows) {
+      const cell = column.appendChild(element("div", className, text))
+      if (row) cell.dataset.row = row
+    }
     return column
   }
 }
@@ -92,6 +97,23 @@ class GapWidget extends WidgetType {
     gap.setAttribute("aria-hidden", "true")
     return gap
   }
+}
+
+/** A gap as tall as the rows the other side wraps onto beyond this one's. */
+export class SpacerWidget extends GapWidget {
+  readonly height: number
+  constructor(height: number) { super(0); this.height = height }
+  eq(other: GapWidget) { return other instanceof SpacerWidget && other.height === this.height }
+  toDOM() {
+    const gap = super.toDOM()
+    this.updateDOM(gap)
+    return gap
+  }
+  updateDOM(dom: HTMLElement) {
+    dom.style.height = `${this.height}px`
+    return true
+  }
+  get estimatedHeight() { return this.height }
 }
 
 class FoldWidget extends WidgetType {
@@ -167,13 +189,16 @@ class DeletedWidget extends WidgetType {
   readonly handlers: Handlers
   constructor(lines: DeletedLine[], key: string, handlers: Handlers) { super(); this.lines = lines; this.key = key; this.handlers = handlers }
   eq(other: DeletedWidget) { return other.key === this.key }
-  get numbers() { return new NumberMarker(this.lines.map(line => ({ text: String(line.number), className: cellClass(line.kind) }))) }
-  get cells() { return new NumberMarker(this.lines.map(line => ({ text: "", className: cellClass(line.kind) }))) }
-  toDOM() {
+  get numbers() { return new NumberMarker(this.lines.map((line, index) => ({ text: String(line.number), className: cellClass(line.kind), row: this.row(index) }))) }
+  get cells() { return new NumberMarker(this.lines.map((line, index) => ({ text: "", className: cellClass(line.kind), row: this.row(index) }))) }
+  row(index: number) { return `${this.key}:${index}` }
+  toDOM(view: EditorView) {
     const block = element("div", "dv-deleted")
-    for (const { number, text, kind, marks, tokens, link } of this.lines) {
-      const row = element("div", `dv-deleted-line dv-line-${kind}`)
+    const columns = visibleColumns(view)
+    this.lines.forEach(({ number, text, kind, marks, tokens, link }, index) => {
+      const row = element("div", `dv-deleted-line dv-line-${kind} ${wrapIndentClass(wrapIndent(text, view.state.tabSize, columns))}`.trimEnd())
       row.dataset.oldLine = String(number)
+      row.dataset.row = this.row(index)
       let at = 0
       for (const mark of marks) {
         fill(row, text, at, mark.from, tokens)
@@ -185,12 +210,12 @@ class DeletedWidget extends WidgetType {
       fill(row, text, at, text.length, tokens)
       if (link) row.append(linkButton(link, this.handlers))
       block.append(row)
-    }
+    })
     return block
   }
 }
 
-function blockBefore(doc: Text, line: number, widget: WidgetType, side: number): Range<Decoration> {
+export function blockBefore(doc: Text, line: number, widget: WidgetType, side: number): Range<Decoration> {
   return line <= doc.lines
     ? Decoration.widget({ widget, block: true, side }).range(doc.line(line).from)
     : Decoration.widget({ widget, block: true, side: END_SIDE + side }).range(doc.length)
@@ -269,11 +294,29 @@ export function paintUnified(doc: Text, model: DiffModel, layout: UnifiedLayout,
   return setDiff.of({ decorations: Decoration.set(ranges, true), cells, numbers: RangeSet.of(numbers, true) })
 }
 
+/** Gives each gutter row beside a deleted line the height that line wraps to. */
+const rowHeights = {
+  key: "dv-row-heights",
+  read: (view: EditorView): [string, number][] => [...view.contentDOM.querySelectorAll<HTMLElement>(".dv-deleted-line[data-row]")].map(row => [row.dataset.row!, row.getBoundingClientRect().height]),
+  write: (heights: [string, number][], view: EditorView) => {
+    const byRow = new Map(heights)
+    for (const cell of view.dom.querySelectorAll<HTMLElement>(".cm-gutters [data-row]")) {
+      const height = byRow.get(cell.dataset.row!)
+      cell.style.height = height ? `${height}px` : ""
+    }
+  },
+}
+
+const deletedRowHeights = ViewPlugin.define(view => {
+  view.requestMeasure(rowHeights)
+  return { update: update => update.view.requestMeasure(rowHeights) }
+})
+
 /** The old line numbers beside the new ones in the unified view. */
-export const oldNumbers = gutter({
+export const oldNumbers = [deletedRowHeights, gutter({
   class: "dv-old-numbers",
   markers: view => view.state.field(painted).numbers,
   widgetMarker: (_view, widget) => widget instanceof DeletedWidget ? widget.numbers : null,
   lineMarkerChange: update => update.transactions.some(transaction => transaction.effects.some(effect => effect.is(setDiff))),
   initialSpacer: view => numberMarker(view.state.doc.lines),
-})
+})]

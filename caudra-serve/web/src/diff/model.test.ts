@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { EDIT, FOLDS, MOVES, REINDENT, type Fixture } from "./fixtures"
-import { diffModel, emphasis, engineNote, fallbackStructure, fileLine, lineCount, splitLayout, unifiedLayout, type DiffStructure, type Excerpt, type Mark, type MarkKind } from "./model"
+import { diffModel, emphasis, engineNote, fallbackStructure, fileLine, lineCount, splitAlignment, splitLayout, unifiedLayout, type DiffStructure, type Excerpt, type Mark, type MarkKind } from "./model"
 
 const FOLD_KEY = "fold:2:3"
 const NONE: ReadonlySet<string> = new Set()
@@ -82,6 +82,19 @@ test.each<[string, ReadonlySet<string>, { start: number; end: number }[], [numbe
   const split = splitLayout(folded, expanded)
   expect(split.old.gaps).toEqual([{ before: 2, rows: 1, opening: false }, { before: 8, rows: 1, opening: false }])
   expect(split.old.folds).toEqual(expanded.size ? [] : [{ key: FOLD_KEY, label: "6 lines reformatted", start: 2, end: 8 }])
+})
+
+test.each<[string, Fixture, ReadonlySet<string>, [number, number][]]>([
+  ["a moved block", MOVES, NONE, [[1, 5], [2, 6], [3, 7], [4, 8], [5, 9]]],
+  ["a collapsed fold", FOLDS, NONE, [[1, 1], [8, 10]]],
+  ["an expanded fold", FOLDS, new Set([FOLD_KEY]), [[1, 1], [2, 3], [3, 4], [4, 5], [5, 6], [6, 7], [7, 8], [8, 10]]],
+])("wrapped split sides line up at every kept pair and both ends: %s", (_, fixture, expanded, pairs) => {
+  const alignment = splitAlignment(model(fixture), expanded)
+  expect(alignment.anchors).toEqual([
+    ...pairs.map(([old, next]) => ({ old, new: next })),
+    { old: lineCount(fixture.old) + 1, new: lineCount(fixture.next) + 1 },
+  ])
+  expect(alignment.starts).toEqual({ old: new Set([model(fixture).hunks[0].old.start]), new: new Set([model(fixture).hunks[0].new.start]) })
 })
 
 test("unchanged runs outside the hunks fold when long enough", () => {

@@ -213,12 +213,13 @@ function visible(model: DiffModel, expanded: ReadonlySet<string>): Entry[] {
 }
 
 const emptySide = (): SideLayout => ({ gaps: [], folds: [], headers: [] })
+const hunkStarts = (model: DiffModel) => ({ old: new Set(model.hunks.map(hunk => hunk.old.start)), new: new Set(model.hunks.map(hunk => hunk.new.start)) })
 
 /** Both sides next to each other: each side takes gaps where the other has more rows, so
  * paired lines stay level. */
 export function splitLayout(model: DiffModel, expanded: ReadonlySet<string>): Record<Side, SideLayout> {
   const sides = { old: emptySide(), new: emptySide() }
-  const starts = { old: new Set(model.hunks.map(hunk => hunk.old.start)), new: new Set(model.hunks.map(hunk => hunk.new.start)) }
+  const starts = hunkStarts(model)
   const gap = (side: Side, { start, end }: Lines, rows: number) => sides[side].gaps.push({ before: end, rows, opening: start === end && starts[side].has(start) })
   for (const entry of visible(model, expanded)) {
     if (entry.kind === "fold") {
@@ -232,6 +233,26 @@ export function splitLayout(model: DiffModel, expanded: ReadonlySet<string>): Re
   }
   for (const hunk of model.hunks) for (const side of SIDES) sides[side].headers.push({ before: hunk[side].start, hunk: hunk.index })
   return sides
+}
+
+/** Lines of both sides that start level with each other. */
+export type Anchor = Record<Side, number>
+/** Where wrapped split sides line up: every pair of lines both sides keep, then the line past
+ * each side's end, last. The rows between two anchors are a change or a fold. */
+export type Alignment = { anchors: Anchor[]; starts: Record<Side, ReadonlySet<number>> }
+
+export function splitAlignment(model: DiffModel, expanded: ReadonlySet<string>): Alignment {
+  const anchors: Anchor[] = []
+  const end = { old: 1, new: 1 }
+  for (const entry of visible(model, expanded)) {
+    if (entry.kind === "same" || entry.kind === "reindent") {
+      for (let offset = 0; offset < entry.new.end - entry.new.start; offset++) anchors.push({ old: entry.old.start + offset, new: entry.new.start + offset })
+    }
+    end.old = entry.old.end
+    end.new = entry.new.end
+  }
+  anchors.push(end)
+  return { anchors, starts: hunkStarts(model) }
 }
 
 /** The new text with each change's old lines above its new ones. */

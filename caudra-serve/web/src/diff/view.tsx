@@ -12,11 +12,15 @@ import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/componen
 import { cn } from "@/lib/utils"
 import { language } from "@/workbench/language"
 import type { HunkAction } from "@/workbench/schema"
+import { setWordWrap, wordWrap, wrapSlot } from "@/workbench/word-wrap"
+import { useWordWrap } from "@/workbench/word-wrap-setting"
+import { WrapButton } from "@/workbench/wrap-button"
+import { align, aligner, clearSpacers, spacers } from "./align"
 import { oldNumbers, paintSide, paintUnified, painted, type Handlers } from "./editor"
 import { diffHighlight, diffLanguage } from "./highlight"
 import { HUNK_KEYS, hunkAt } from "./hunk"
 import { EVEN_SHARE, keepSidesShare, sidesShare, WHOLE } from "./split-setting"
-import { diffModel, engineNote, fallbackStructure, fileLine, splitLayout, unifiedLayout, withoutFinalBreak, type DiffStructure, type Excerpt, type HunkRef, type MoveLink, type Side } from "./model"
+import { diffModel, engineNote, fallbackStructure, fileLine, splitAlignment, splitLayout, unifiedLayout, withoutFinalBreak, type Alignment, type DiffStructure, type Excerpt, type HunkRef, type MoveLink, type Side, type SideLayout } from "./model"
 import "./diff.css"
 
 /** Neither side of a split diff gets narrower than this. */
@@ -115,7 +119,8 @@ export default function DiffView(props: DiffViewProps) {
   const highlighter = diffHighlight(dark)
   const [slots, setSlots] = useState<ReadonlyMap<number, HTMLElement>>(new Map())
   const [change, setChange] = useState(-1)
-  const shown = useRef({ model, mode, change, deleted: [] as { before: number; old: { start: number; end: number } }[] })
+  const [wrap] = useWordWrap()
+  const shown = useRef({ model, mode, change, deleted: [] as { before: number; old: { start: number; end: number } }[], alignment: null as Alignment | null })
   shown.current = { ...shown.current, model, mode, change }
 
   const reveal = ({ side, line }: MoveLink["target"]) => {
@@ -140,7 +145,18 @@ export default function DiffView(props: DiffViewProps) {
     if (hunk) latest.current.onHunkKey?.(action, hunk)
     return true
   }
-  const handlers = useRef<Handlers & { go: typeof go; hunkKey: typeof hunkKey }>(null!)
+  const measuring = useRef(0)
+  const measure = () => {
+    if (measuring.current) return
+    measuring.current = requestAnimationFrame(() => {
+      measuring.current = 0
+      const { old: before, new: after } = views.current
+      const { alignment } = shown.current
+      if (before && after && alignment) align({ old: before, new: after }, alignment)
+    })
+  }
+  useEffect(() => () => cancelAnimationFrame(measuring.current), [])
+  const handlers = useRef<Handlers & { go: typeof go; hunkKey: typeof hunkKey; measure: typeof measure }>(null!)
   handlers.current ??= {
     expand: key => setExpanded(current => new Set(current).add(key)),
     reveal: target => reveal(target),
@@ -153,6 +169,7 @@ export default function DiffView(props: DiffViewProps) {
     }),
     go: step => go(step),
     hunkKey: (action, view) => hunkKey(action, view),
+    measure: () => measure(),
   }
 
   useEffect(() => {
@@ -169,7 +186,7 @@ export default function DiffView(props: DiffViewProps) {
         { key: "Alt-F5", run: () => { handlers.current.go(1); return true } },
         { key: "Shift-Alt-F5", run: () => { handlers.current.go(-1); return true } },
       ]),
-      hunkKeySlot.of([]),
+      hunkKeySlot.of([]), wrapSlot.of(wordWrap(wrap)), spacers, aligner(() => handlers.current.measure()),
     ]
     const created = {
       old: mode === "split" && oldHost.current ? new EditorView({ parent: oldHost.current, state: EditorState.create({
@@ -201,6 +218,10 @@ export default function DiffView(props: DiffViewProps) {
   }, [support, highlighter, path, mode, editable])
 
   useEffect(() => {
+    for (const view of [views.current.old, views.current.new]) if (view) setWordWrap(view, wrap)
+  }, [wrap])
+
+  useEffect(() => {
     const keys = hunkKeys ? keymap.of(Object.entries(HUNK_KEYS).map(([action, key]) => ({ key, run: (view: EditorView) => handlers.current.hunkKey(action as HunkAction, view) }))) : []
     for (const view of [views.current.old, views.current.new]) view?.dispatch({ effects: hunkKeySlot.reconfigure(keys) })
   }, [hunkKeys, path, mode, editable])
@@ -223,16 +244,21 @@ export default function DiffView(props: DiffViewProps) {
     if (!after) return
     if (mode === "split") {
       const layout = splitLayout(model, expanded)
+      const measured = wrap ? splitAlignment(model, expanded) : null
+      const spaced = (side: SideLayout) => measured ? { ...side, gaps: [] } : side
       shown.current.deleted = []
-      before?.dispatch({ effects: paintSide({ side: "old", doc: before.state.doc, model, layout: layout.old, actions: false }, handlers.current) })
-      after.dispatch({ effects: paintSide({ side: "new", doc: after.state.doc, model, layout: layout.new, actions }, handlers.current) })
+      shown.current.alignment = measured
+      before?.dispatch({ effects: [paintSide({ side: "old", doc: before.state.doc, model, layout: spaced(layout.old), actions: false }, handlers.current), ...measured ? [] : [clearSpacers]] })
+      after.dispatch({ effects: [paintSide({ side: "new", doc: after.state.doc, model, layout: spaced(layout.new), actions }, handlers.current), ...measured ? [] : [clearSpacers]] })
+      measure()
       return
     }
+    shown.current.alignment = null
     const layout = unifiedLayout(model, expanded)
     shown.current.deleted = layout.deleted
     const text = { doc: Text.of(old.split(LINE_BREAK)), tree: oldTree, highlighter, version: ++version.current, fileLine: (line: number) => fileLine(props.excerpt, "old", line) }
     after.dispatch({ effects: paintUnified(after.state.doc, model, layout, text, actions, handlers.current) })
-  }, [model, expanded, mode, old, oldTree, highlighter, actions, path, editable, props.excerpt])
+  }, [model, expanded, mode, old, oldTree, highlighter, actions, path, editable, props.excerpt, wrap])
 
   const note = engineNote(structure.engine)
   const noteLine = note && <p role="note" className={cn("flex items-center gap-1.5 text-xs text-muted-foreground", compact && "border-b px-2 py-1")}>
@@ -251,6 +277,7 @@ export default function DiffView(props: DiffViewProps) {
         <LoaderCircleIcon aria-hidden className="size-3.5 animate-spin motion-reduce:animate-none" />{UPDATING}
       </span>}
       <span aria-live="polite">{changes === 0 ? "No changes" : change < 0 ? `${changes} change${changes === 1 ? "" : "s"}` : `Change ${change + 1} of ${changes}`}</span>
+      <WrapButton />
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Previous change" title="Previous change (Shift+Alt+F5)" disabled={change <= 0} onClick={() => go(-1)}><ChevronUpIcon /></Button>
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Next change" title="Next change (Alt+F5)" disabled={change >= changes - 1} onClick={() => go(1)}><ChevronDownIcon /></Button>
     </div>}

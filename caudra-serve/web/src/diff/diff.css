@@ -18,6 +18,7 @@
   --dv-gap: color-mix(in lab, var(--background) var(--dv-gap-mix), var(--dv-mixer));
   --dv-cell-start: 2ch;
   --dv-cell-end: 1ch;
+  --cm-line-pad: 1ch;
   font-size: 13px;
 }
 .dark .dv {
@@ -105,5 +106,6 @@
   .dv .dv-move-link:hover { text-decoration: underline; }
 }
 .dv .dv-deleted-line { white-space: pre; min-height: 1lh; }
+.dv .cm-lineWrapping .dv-deleted-line { white-space: break-spaces; overflow-wrap: anywhere; }
 .dv-stat-added { color: #16a34a; }
 .dv-stat-removed { color: #dc2626; }
