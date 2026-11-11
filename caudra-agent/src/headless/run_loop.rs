@@ -8557,6 +8557,7 @@ mod tests {
     fn a_tabs_kickoff_before_any_pick_drafts_in_the_mode_in_force() {
         const KICKOFF_MODE: &str =
             "a tab's kickoff before any pick must draft in the mode in force";
+        const LOOP_IDLE: &str = "a spawned session's loop must wait for input";
         smol::block_on(async {
             let session = tab_session(TabRuntime {
                 mode_adoption: AdoptionPolicy::Deferred,
@@ -8570,8 +8571,14 @@ mod tests {
                 .shares()
                 .execution_mode
                 .store(Arc::new(AgentMode::ReadOnly));
+            // A loop spawned moments ago may already wait with nothing due, so the goal is
+            // admitted once it does, and owes its kickoff on the wake a front end sends with it.
+            let idle = handle.idle_watch.arm();
+            handle.goal_deferral.wake();
+            within(LOOP_IDLE, idle.recv_async()).await.unwrap();
 
             goal_admission::admit(&handle.goal, None, GOAL, true).unwrap();
+            handle.goal_deferral.wake();
             responses.send(text_answer()).unwrap();
             responses.send(goal_met()).unwrap();
             within(KICKOFF_MODE, wait_for_turn(&handle.event_rx)).await;
