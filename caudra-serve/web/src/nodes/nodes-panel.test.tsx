@@ -15,6 +15,7 @@ import {
 } from "@/nodes/api"
 import { NodeList, NO_NODES, PAUSED, THIS_MACHINE, UNAVAILABLE, versionSkew } from "@/nodes/nodes-panel"
 import { countdown } from "@/lib/countdown"
+import { PAIR_INTERFACE_KEY } from "@/lib/pair-interface"
 import { EXPIRED, PairDialog, SHELL_HISTORY } from "@/nodes/pair-dialog"
 import { createAppStore, DEVICE_TOKEN, StoreContext, type AppStore } from "@/store"
 
@@ -65,22 +66,27 @@ const LOCAL: LinkedNode = {
 }
 const INVITATION_URLS = ["http://192.0.2.7:4610#v=1&id=a&secret=s&hub=h", "http://[2001:db8::7]:4610#v=1&id=a&secret=s&hub=h"]
 const QR_PATHS = ["M0 0h7v1h-7z", "M1 1h5v1h-5z"]
+const INTERFACES = [
+  { interface: "eth0", address: "192.0.2.7:4610" },
+  { interface: "eth0", address: "[2001:db8::7]:4610" },
+]
+const LINK_COMMAND = '[data-testid="link-command"]'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
 
 afterEach(() => {
   jest.useRealTimers()
+  localStorage.clear()
   for (const root of mounted.splice(0)) {
     act(() => root.unmount())
   }
   document.body.replaceChildren()
 })
 
-/** A hub that pairs `nodes`, mints invitations that live five minutes, with
- * QR codes while `drawn`, and records what each request asked; with
- * `unavailable` it links nothing. */
-function fakeHub(nodes: LinkedNode[], unavailable: string | null = null, drawn = true) {
+/** A hub that pairs `nodes`, mints invitations that live five minutes, and
+ * records what each request asked; with `unavailable` it links nothing. */
+function fakeHub(nodes: LinkedNode[], unavailable: string | null = null) {
   const paired = new Map(nodes.map((node) => [node.id, node]))
   const asked: { method: string; path: string; body?: unknown }[] = []
   const fetch = async (path: string, init?: RequestInit) => {
@@ -98,7 +104,8 @@ function fakeHub(nodes: LinkedNode[], unavailable: string | null = null, drawn =
     if (path === INVITATIONS_PATH && method === "POST") {
       const invitation: Invitation = {
         urls: INVITATION_URLS,
-        qr_codes: drawn ? QR_PATHS.map((path) => ({ size: 21, path })) : [],
+        interfaces: INTERFACES,
+        qr_codes: QR_PATHS.map((path) => ({ size: 21, path })),
         expires_at: Date.now() + LIFETIME_MS,
       }
       return Response.json(invitation)
@@ -269,7 +276,19 @@ test.each([
   expect(countdown(remaining)).toBe(shown)
 })
 
-test("the pair dialog shows a copyable command per address and counts down to its expiry", async () => {
+function shownCommand() {
+  return {
+    command: document.querySelector(`${LINK_COMMAND} code`)?.textContent,
+    qr: document.querySelector(`${LINK_COMMAND} [data-testid="qr-code"] path`)?.getAttribute("d"),
+  }
+}
+
+async function openPairDialog() {
+  await click(document.querySelector('[data-testid="pair-node"]'))
+  await act(async () => undefined)
+}
+
+test("the pair dialog shows the likeliest interface's command and code, and counts down to its expiry", async () => {
   jest.useFakeTimers()
   const copied: string[] = []
   Object.defineProperty(navigator, "clipboard", {
@@ -280,17 +299,15 @@ test("the pair dialog shows a copyable command per address and counts down to it
   const store = hubStore(hub.fetch)
   mount(store, <PairDialog />)
 
-  await click(document.querySelector('[data-testid="pair-node"]'))
-  await act(async () => undefined)
-  const commands = [...document.querySelectorAll('[data-testid="link-command"] code')].map((code) => code.textContent)
+  await openPairDialog()
   await click(document.querySelector('[data-testid="copy-link-command"]'))
 
-  expect(commands).toEqual(INVITATION_URLS.map(linkCommand))
-  expect(
-    [...document.querySelectorAll('[data-testid="link-command"] [data-testid="qr-code"] path')].map((path) =>
-      path.getAttribute("d")
-    )
-  ).toEqual(QR_PATHS)
+  expect([...document.querySelectorAll('[data-testid="pair-interface"] option')].map((option) => option.textContent)).toEqual([
+    "eth0 · 192.0.2.7",
+    "eth0 · 2001:db8::7",
+  ])
+  expect(document.querySelectorAll(LINK_COMMAND)).toHaveLength(1)
+  expect(shownCommand()).toEqual({ command: linkCommand(INVITATION_URLS[0]!), qr: QR_PATHS[0] })
   expect(copied).toEqual([linkCommand(INVITATION_URLS[0]!)])
   expect(document.querySelector('[data-testid="copy-link-command"]')?.textContent).toBe("Copied")
   expect(document.querySelector('[data-testid="invitation-expiry"]')?.textContent).toBe("Expires in 5:00")
@@ -301,31 +318,35 @@ test("the pair dialog shows a copyable command per address and counts down to it
 
   await act(async () => jest.advanceTimersByTime(10 * SECOND_MS))
   expect(document.querySelector('[data-testid="invitation-expired"]')?.textContent).toBe(EXPIRED)
-  expect(document.querySelector('[data-testid="link-command"]')).toBeNull()
+  expect(document.querySelector(LINK_COMMAND)).toBeNull()
 
   await click(document.querySelector('[data-testid="mint-again"]'))
   await act(async () => undefined)
   expect(hub.asked.filter((request) => request.path === INVITATIONS_PATH)).toHaveLength(2)
-  expect(document.querySelectorAll('[data-testid="link-command"]')).toHaveLength(INVITATION_URLS.length)
+  expect(document.querySelectorAll(LINK_COMMAND)).toHaveLength(1)
+})
+
+test("picking another interface in the pair dialog swaps the command and code, and remembers the pick", async () => {
+  const store = hubStore(fakeHub([]).fetch)
+  mount(store, <PairDialog />)
+  await openPairDialog()
+
+  const select = document.querySelector('[data-testid="pair-interface"]') as HTMLSelectElement
+  const setValue = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!
+  act(() => {
+    setValue.call(select, "1")
+    select.dispatchEvent(new Event("change", { bubbles: true }))
+  })
+
+  expect(shownCommand()).toEqual({ command: linkCommand(INVITATION_URLS[1]!), qr: QR_PATHS[1] })
+  expect(JSON.parse(localStorage.getItem(PAIR_INTERFACE_KEY)!)).toEqual(INTERFACES[1])
 })
 
 test("the pair dialog shows why the hub refused to mint", async () => {
   const store = hubStore(fakeHub([], REASON).fetch)
   mount(store, <PairDialog />)
 
-  await click(document.querySelector('[data-testid="pair-node"]'))
-  await act(async () => undefined)
+  await openPairDialog()
 
   expect(document.querySelector('[data-testid="pair-error"]')?.textContent).toBe(REASON)
-})
-
-test("the pair dialog draws no QR code when only this machine reaches the server", async () => {
-  const store = hubStore(fakeHub([], null, false).fetch)
-  mount(store, <PairDialog />)
-
-  await click(document.querySelector('[data-testid="pair-node"]'))
-  await act(async () => undefined)
-
-  expect(document.querySelectorAll('[data-testid="link-command"]')).toHaveLength(INVITATION_URLS.length)
-  expect(document.querySelector('[data-testid="qr-code"]')).toBeNull()
 })

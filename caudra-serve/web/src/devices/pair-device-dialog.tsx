@@ -1,7 +1,9 @@
 import { QrCodeIcon } from "lucide-react"
 import { useRef, useState } from "react"
 
+import { InterfacePicker, useChosenInterface } from "@/components/interface-picker"
 import { QrCode } from "@/components/qr-code"
+import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -18,8 +20,8 @@ import { countdown, useNow } from "@/lib/countdown"
 import { useApp } from "@/store"
 
 export const PAIR_DEVICE_DETAIL =
-  "Scan a code with the other device's camera, or open its link there. A link signs in one device, once."
-export const LINK_SECRET = "Whoever opens a link first signs in, so show it only to the device you pair."
+  "Pick the interface the other device reaches this server on. Scan the code with its camera, or open the link there. The link signs in one device, once."
+export const LINK_SECRET = "Whoever opens the link first signs in, so show it only to the device you pair."
 export const LINK_EXPIRED = "This link expired. Make a new one to pair a device."
 export const MAKING_LINK = "Making a sign-in link…"
 
@@ -52,6 +54,7 @@ function LinkCode({ link }: { link: PairLink }) {
 
 function Minted({ invitation, mint }: { invitation: DevicePairing; mint: () => void }) {
   const remaining = invitation.expires_at - useNow()
+  const [chosen, choose] = useChosenInterface(invitation.links)
   if (remaining <= 0) {
     return (
       <div className="flex flex-col items-start gap-2">
@@ -64,13 +67,16 @@ function Minted({ invitation, mint }: { invitation: DevicePairing; mint: () => v
       </div>
     )
   }
+  const link = invitation.links[chosen]
   return (
     <div className="flex min-w-0 flex-col gap-3">
-      <div className="grid justify-items-center gap-4 sm:grid-cols-2">
-        {invitation.links.map((link) => (
-          <LinkCode key={link.url} link={link} />
-        ))}
-      </div>
+      {invitation.advice && (
+        <Alert data-testid="pair-advice">
+          <AlertDescription>{invitation.advice}</AlertDescription>
+        </Alert>
+      )}
+      <InterfacePicker choices={invitation.links} chosen={chosen} onChoose={choose} />
+      <LinkCode key={link.url} link={link} />
       <p className="text-sm" data-testid="pair-link-expiry">
         Expires in {countdown(remaining)}
       </p>
@@ -113,7 +119,7 @@ export function PairDeviceDialog() {
           Pair a device
         </Button>
       </DialogTrigger>
-      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
+      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-md">
         <DialogHeader>
           <DialogTitle>Pair a device</DialogTitle>
           <DialogDescription>{PAIR_DEVICE_DETAIL}</DialogDescription>

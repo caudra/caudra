@@ -1,6 +1,7 @@
 import { LinkIcon } from "lucide-react"
 import { useRef, useState } from "react"
 
+import { InterfacePicker, useChosenInterface } from "@/components/interface-picker"
 import { QrCode } from "@/components/qr-code"
 import { Button } from "@/components/ui/button"
 import {
@@ -19,7 +20,7 @@ import { countdown, useNow } from "@/lib/countdown"
 import type { Qr } from "@/lib/qr"
 
 export const PAIR_DETAIL =
-  "Run one of these commands where the Caudra process to link runs, or scan its code there. A command links one node, once."
+  "Pick the interface the node reaches this server on. Run the command where the Caudra process to link runs, or scan its code there. The command links one node, once."
 export const SHELL_HISTORY =
   "Your shell's history may keep the command you run. Its secret pairs a node until it is used or expires."
 export const EXPIRED = "This invitation expired. Mint a new one to pair a node."
@@ -54,8 +55,8 @@ function CopyCommand({ url, qr }: { url: string; qr: Qr | undefined }) {
 }
 
 function Minted({ invitation, mint }: { invitation: Invitation; mint: () => void }) {
-  const now = useNow()
-  const remaining = invitation.expires_at - now
+  const remaining = invitation.expires_at - useNow()
+  const [chosen, choose] = useChosenInterface(invitation.interfaces)
   if (remaining <= 0) {
     return (
       <div className="flex flex-col items-start gap-2">
@@ -68,12 +69,12 @@ function Minted({ invitation, mint }: { invitation: Invitation; mint: () => void
       </div>
     )
   }
+  const url = invitation.urls[chosen]
   return (
     <div className="flex min-w-0 flex-col gap-3">
+      <InterfacePicker choices={invitation.interfaces} chosen={chosen} onChoose={choose} />
       <ul className="flex flex-col gap-2">
-        {invitation.urls.map((url, index) => (
-          <CopyCommand key={url} url={url} qr={invitation.qr_codes[index]} />
-        ))}
+        <CopyCommand key={url} url={url} qr={invitation.qr_codes[chosen]} />
       </ul>
       <p className="text-sm" data-testid="invitation-expiry">
         Expires in {countdown(remaining)}
@@ -117,7 +118,7 @@ export function PairDialog() {
           Pair a node
         </Button>
       </DialogTrigger>
-      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
+      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-md">
         <DialogHeader>
           <DialogTitle>Pair a node</DialogTitle>
           <DialogDescription>{PAIR_DETAIL}</DialogDescription>
