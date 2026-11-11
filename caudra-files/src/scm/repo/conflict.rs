@@ -264,30 +264,31 @@ impl Repo {
         stages: [Option<&str>; 3],
     ) -> Result<(), ScmError> {
         let repo = self.open()?;
-        let mut index = self.open_index(&repo)?;
         let name: &BStr = relative.into();
-        index.remove_entries(|_, entry, _| entry == name);
-        for (stage, text) in [Stage::Base, Stage::Ours, Stage::Theirs]
-            .into_iter()
-            .zip(stages)
-        {
-            let Some(text) = text else {
-                continue;
-            };
-            let id = repo
-                .write_blob(text)
-                .map_err(|error| ScmError::Write(error.to_string()))?
-                .detach();
-            index.dangerously_push_entry(
-                Stat::default(),
-                id,
-                Flags::from_stage(stage),
-                Mode::FILE,
-                name,
-            );
-        }
-        index.sort_entries();
-        super::write_index(&mut index)
+        self.edit_index(&repo, |index| {
+            index.remove_entries(|_, entry, _| entry == name);
+            for (stage, text) in [Stage::Base, Stage::Ours, Stage::Theirs]
+                .into_iter()
+                .zip(stages)
+            {
+                let Some(text) = text else {
+                    continue;
+                };
+                let id = repo
+                    .write_blob(text)
+                    .map_err(|error| ScmError::Write(error.to_string()))?
+                    .detach();
+                index.dangerously_push_entry(
+                    Stat::default(),
+                    id,
+                    Flags::from_stage(stage),
+                    Mode::FILE,
+                    name,
+                );
+            }
+            index.sort_entries();
+            Ok(())
+        })
     }
 }
 

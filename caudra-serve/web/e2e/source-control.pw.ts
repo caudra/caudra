@@ -114,10 +114,13 @@ test("commit, amend, undo and stash in the sidebar, then browse, search and cher
   }
   await stashMenu("Stash (Include Untracked)")
   await page.getByRole("dialog", { name: "Stash (Include Untracked)", exact: true }).getByRole("button", { name: "Stash", exact: true }).click()
-  await expect.poll(() => git("stash", "list"), { timeout: GIT_TIMEOUT }).toContain("stash@{0}")
-  expect(await git("status", "--porcelain")).toBe("")
+  // `git stash list` fails while the push or pop it races rewrites refs/stash, and the push writes
+  // the stash before it cleans the worktree, so both are read until they settle.
+  const stashes = () => git("stash", "list").catch((error: Error) => error.message)
+  await expect.poll(stashes, { timeout: GIT_TIMEOUT }).toContain("stash@{0}")
+  await expect.poll(() => git("status", "--porcelain"), { timeout: GIT_TIMEOUT }).toBe("")
   await stashMenu("Pop Latest Stash")
-  await expect.poll(() => git("stash", "list"), { timeout: GIT_TIMEOUT }).toBe("")
+  await expect.poll(stashes, { timeout: GIT_TIMEOUT }).toBe("")
   await expect(staged.getByRole("button", { name: "Unstage d.ts", exact: true })).toBeVisible()
   await message.press("Control+Enter")
   await expect.poll(() => git("log", "-1", "--format=%s"), { timeout: GIT_TIMEOUT }).toBe(COMMITTED)
