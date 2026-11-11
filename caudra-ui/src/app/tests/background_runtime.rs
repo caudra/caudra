@@ -77,7 +77,7 @@ use crate::repaint::{
     Dirty,
     expect::{OWED, QUIET},
 };
-use crate::test_host::Tab;
+use crate::test_host::{Tab, app_session, attaching, lease};
 
 const PARENT: &str = "Implement the change and launch the independent audit.";
 const CHILD: &str = "Audit the implementation independently.";
@@ -2235,33 +2235,62 @@ fn a_reopened_tab_resumes_its_cut_off_turn_once_under_auto(background: bool) {
     }));
 }
 
+/// Marks `app`'s session as one whose turn Caudra shutting down cut off, and saves it.
+fn cut_off(app: &mut App) {
+    let session = app.state.session_mut();
+    session.updated_at = now_epoch();
+    session.meta.open_run = Some(StoredOpenRun {
+        started_at: 0,
+        resume_attempts: 0,
+        shut_down_at: Some(0),
+    });
+    app.restore_resumed_session();
+    app.storage_writer
+        .save_sync(Arc::clone(&app.state.session))
+        .unwrap();
+}
+
+/// Where a session whose turn a restart cut off opens.
+#[derive(Clone, Copy, Debug)]
+enum ReopenedIn {
+    /// A tab of its own, as `caudra -c` opens it.
+    OwnTab,
+    /// A blank tab that takes it up in place, as `/resume` right after a start does.
+    BlankTab,
+}
+
 /// A tab reopened on a turn Caudra shutting down cut off, under `auto`, as the tab's loop
 /// reopens it: the session picks the turn's resume before the tab attaches, and the tab reads
 /// that run's start before it takes what was cut off. Returns the resumed run's request and
 /// id.
-async fn reopened_resuming() -> (Box<App>, AgentHandles, Request, u64, Tab) {
+async fn reopened_resuming(reopened_in: ReopenedIn) -> (Box<App>, AgentHandles, Request, u64, Tab) {
     let config = AgentConfig {
         resume_interrupted: ResumeInterrupted::Auto,
         ..live_config()
     };
-    let (mut app, handles, _history, requests, tab) = live_app_configured(
+    let in_own_tab = matches!(reopened_in, ReopenedIn::OwnTab);
+    let (mut app, mut handles, _history, requests, tab) = live_app_configured(
         false,
-        config,
+        config.clone(),
         |tab| tab.without_background = true,
         |app| {
-            let session = app.state.session_mut();
-            session.updated_at = now_epoch();
-            session.meta.open_run = Some(StoredOpenRun {
-                started_at: 0,
-                resume_attempts: 0,
-                shut_down_at: Some(0),
-            });
-            app.restore_resumed_session();
-            app.storage_writer
-                .save_sync(Arc::clone(&app.state.session))
-                .unwrap();
+            if in_own_tab {
+                cut_off(app);
+            }
         },
     );
+    if !in_own_tab {
+        let interrupted = AppSession::new(&app.state.session.model, &app.state.session.cwd);
+        let model = app.state.model.clone();
+        handles.quiesce();
+        app.apply_loaded_session(interrupted, &model).unwrap();
+        cut_off(&mut app);
+        let open = attaching(app_session(&app), lease(&app), &app);
+        let params = tab.params(&app, config, Arc::clone(handles.path_locks()));
+        handles
+            .open_session(&tab.opener, open, params, &mut app)
+            .unwrap();
+    }
     let request = requests.recv_async().await.unwrap();
     request
         .events
@@ -2284,21 +2313,42 @@ async fn reopened_resuming() -> (Box<App>, AgentHandles, Request, u64, Tab) {
 const ONE_NOTICE: &str =
     "a turn the session resumed on its own shows no second interruption to continue";
 const RESUMED_TURN_UNSTOPPED: &str = "Esc stops a turn the session resumed on its own";
+const RESUMED_TURN_HIDDEN: &str = "a turn the session resumed on its own shows in the transcript";
 
-#[test]
-fn a_turn_the_session_resumed_leaves_nothing_to_continue() {
+#[test_case(ReopenedIn::OwnTab; "in_its_own_tab")]
+#[test_case(ReopenedIn::BlankTab; "in_a_blank_tab")]
+fn a_turn_the_session_resumed_reaches_the_transcript(reopened_in: ReopenedIn) {
     smol::block_on(bounded(async {
-        let (mut app, _handles, _request, _resumed, _tab) = reopened_resuming().await;
+        let (mut app, handles, request, resumed, _tab) = reopened_resuming(reopened_in).await;
+        request
+            .reply
+            .send(response(
+                ContentBlock::Text { text: WOKEN.into() },
+                StopReason::EndTurn,
+            ))
+            .unwrap();
+        read_until_ended(&mut app, &handles, resumed).await;
+
+        assert!(shown(&mut app, WOKEN), "{RESUMED_TURN_HIDDEN}");
+    }));
+}
+
+#[test_case(ReopenedIn::OwnTab; "in_its_own_tab")]
+#[test_case(ReopenedIn::BlankTab; "in_a_blank_tab")]
+fn a_turn_the_session_resumed_leaves_nothing_to_continue(reopened_in: ReopenedIn) {
+    smol::block_on(bounded(async {
+        let (mut app, _handles, _request, _resumed, _tab) = reopened_resuming(reopened_in).await;
 
         assert!(!shown(&mut app, INTERRUPTED_NOTICE), "{ONE_NOTICE}");
         assert!(app.interrupted.is_none(), "{ONE_NOTICE}");
     }));
 }
 
-#[test]
-fn esc_stops_a_turn_the_session_resumed() {
+#[test_case(ReopenedIn::OwnTab; "in_its_own_tab")]
+#[test_case(ReopenedIn::BlankTab; "in_a_blank_tab")]
+fn esc_stops_a_turn_the_session_resumed(reopened_in: ReopenedIn) {
     smol::block_on(bounded(async {
-        let (mut app, handles, _request, resumed, _tab) = reopened_resuming().await;
+        let (mut app, handles, _request, resumed, _tab) = reopened_resuming(reopened_in).await;
 
         for action in app.handle_cancel() {
             let Action::CancelAgent { run_id } = action else {
@@ -2320,7 +2370,8 @@ fn esc_stops_a_turn_the_session_resumed() {
 #[test]
 fn a_reload_after_esc_on_a_resumed_turn_stops_the_session() {
     smol::block_on(bounded(async {
-        let (mut app, handles, _request, _resumed, _tab) = reopened_resuming().await;
+        let (mut app, handles, _request, _resumed, _tab) =
+            reopened_resuming(ReopenedIn::OwnTab).await;
         for action in app.handle_cancel() {
             if let Action::CancelAgent { run_id } = action {
                 handles

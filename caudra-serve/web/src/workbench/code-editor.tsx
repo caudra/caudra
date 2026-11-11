@@ -12,6 +12,7 @@ import { language } from "./language"
 import { minimap, minimapHighlight } from "./minimap"
 import { useMinimap } from "./minimap-setting"
 import { editorKeymap, multiCursor } from "./multi-cursor"
+import { occurrences } from "./occurrences"
 import { stickyScroll } from "./sticky-scroll"
 
 const minimapSlot = new Compartment()
@@ -29,7 +30,6 @@ export const editorTheme = EditorView.theme({
   ".cm-activeLine": { backgroundColor: "color-mix(in srgb, var(--accent) 50%, transparent)" },
   ".cm-activeLineGutter": { backgroundColor: "var(--accent)" },
   ".cm-cursor, .cm-cursor-secondary": { borderLeftColor: "var(--foreground)" },
-  ".cm-selectionMatch": { backgroundColor: "color-mix(in srgb, var(--primary) 12%, transparent)" },
   "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground": { backgroundColor: "color-mix(in srgb, var(--primary) 25%, transparent)" },
   "&.cm-focused": { outline: "none" },
 })
@@ -68,7 +68,7 @@ export default function CodeEditor(props: Props) {
       doc: current.current.value,
       extensions: [
         EditorView.cspNonce.of(getNonce() ?? ""), EditorState.readOnly.of(!current.current.onChange), lineNumbers(), history(), drawSelection(), highlightActiveLine(),
-        indentOnInput(), bracketMatching(), highlight.of(highlighting()), EditorView.lineWrapping, multiCursor,
+        indentOnInput(), bracketMatching(), highlight.of(highlighting()), EditorView.lineWrapping, multiCursor, occurrences,
         EditorState.lineSeparator.of(current.current.value.includes("\r\n") ? "\r\n" : "\n"),
         keymap.of([{ key: "Mod-s", run: () => { current.current.save?.(); return true } }, ...editorKeymap, ...historyKeymap, indentWithTab]),
         EditorView.contentAttributes.of({ "aria-label": `Editor for ${props.path}`, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),

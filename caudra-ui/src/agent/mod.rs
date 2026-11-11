@@ -922,6 +922,7 @@ impl AgentHandles {
         app.automation = AutomationLink::default();
         self.cancels.issue(app.run_id);
         let boundary_run_id = self.cancels.open_boundary();
+        tab.runtime.first_run_id = boundary_run_id;
         let attaching = Attaching::new(&mut tab, self.mcp_config_errors.clone());
         let provider = Arc::clone(&self.model_slot.load().provider);
         let opener = Arc::clone(opener);

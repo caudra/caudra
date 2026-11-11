@@ -94,6 +94,9 @@ pub struct TabRuntime {
     /// Where the session announces its run starts, which the front end subscribed to before the
     /// session opened, so it hears of a run the session starts as it opens.
     pub run_starts: RunStarts,
+    /// The id the front end numbers the session's next run with, which the session's own first
+    /// run takes too, so a tab that takes a session up in place hears the runs it starts.
+    pub first_run_id: u64,
     /// The front end owns the MCP servers the session runs with, also those a local cd moves
     /// it to, so the session never shuts one down.
     pub shares_mcp: bool,
