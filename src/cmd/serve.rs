@@ -556,9 +556,10 @@ fn choose(storage: &StateDir, mut running: Running, mut shown: usize) -> Result<
 /// Moves back to the first line of `screen` and clears from there, or when
 /// the terminal is too short to hold it, leaves it and starts below.
 fn erase(stdout: &mut Stdout, screen: &str) -> io::Result<()> {
-    let (columns, height) = terminal::size()?;
-    let rows = screen_rows(screen, columns);
-    if rows < height {
+    let fits = terminal::size().map(|(columns, height)| (screen_rows(screen, columns), height));
+    if let Ok((rows, height)) = fits
+        && rows < height
+    {
         stdout.queue(MoveToPreviousLine(rows))?;
         stdout.queue(Clear(ClearType::FromCursorDown))?;
     } else {
