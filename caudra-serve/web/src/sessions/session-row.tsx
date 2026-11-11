@@ -12,6 +12,7 @@ import { cn } from "cn"
 import { lazy, Suspense, useContext, useEffect, useRef, useState, type ComponentProps } from "react"
 import { toast } from "sonner"
 
+import { endDrag, startSessionDrag } from "@/center/dnd"
 import { Button } from "@/components/ui/button"
 import { SidebarMenuButton, SidebarMenuItem, useSidebar } from "@/components/ui/sidebar"
 import { useTouchTargets } from "@/hooks/use-mobile"
@@ -26,6 +27,7 @@ import { machineReachable, projectsOf, useApp } from "@/store"
 
 const SessionActions = lazy(() => import("@/sessions/session-actions"))
 export const PIN_DRAG_TYPE = "application/x-caudra-session"
+const MIDDLE_BUTTON = 1
 export const ARCHIVE = "Archive"
 export const SESSION_ARCHIVED = "Session archived"
 export const ARCHIVE_KEY = "e"
@@ -174,6 +176,17 @@ export function SessionRow({ session }: { session: ListedSession }) {
       ref={button}
       size="lg"
       isActive={active}
+      draggable={!touch && !renaming}
+      onDragStart={(event) => startSessionDrag(event.dataTransfer, session)}
+      onDragEnd={endDrag}
+      onMouseDown={(event) => {
+        if (event.button === MIDDLE_BUTTON) event.preventDefault()
+      }}
+      onAuxClick={(event) => {
+        if (event.button !== MIDDLE_BUTTON) return
+        event.preventDefault()
+        open(session, "tab")
+      }}
       onClick={(event) => {
         if (selection !== null && (event.shiftKey || event.metaKey || event.ctrlKey)) {
           selection.pick(session.id, event.shiftKey)

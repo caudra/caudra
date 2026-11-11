@@ -3,7 +3,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { CLOSE_TABS_ACTION, CLOSE_WITHOUT_SAVING, CLOSE_WITHOUT_SAVING_ACTION, CloseTabsDialog, useCloseTabs } from "@/center/close-tabs"
-import { CHAT_TAB, tabId, worktreeKey, type CenterTab, type TabId } from "@/center/model"
+import { FIRST_CHAT_TAB, tabId, worktreeKey, type CenterTab, type TabId } from "@/center/model"
 import { EVENTS_PATH } from "@/events/stream"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { createAppStore, StoreContext, terminalTab, type AppStore } from "@/store"
@@ -66,7 +66,7 @@ function Harness({ ids }: { ids: TabId[] }) {
   )
 }
 
-async function close(store: AppStore, ...tabs: CenterTab[]) {
+async function close(store: AppStore, ...tabs: (CenterTab | TabId)[]) {
   const container = document.createElement("div")
   document.body.append(container)
   const root = createRoot(container)
@@ -74,7 +74,7 @@ async function close(store: AppStore, ...tabs: CenterTab[]) {
   await act(async () =>
     root.render(
       <StoreContext.Provider value={store}>
-        <Harness ids={[CHAT_TAB, ...tabs.map(tabId)]} />
+        <Harness ids={tabs.map((tab) => (typeof tab === "string" ? tab : tabId(tab)))} />
       </StoreContext.Provider>
     )
   )
@@ -96,13 +96,13 @@ test("closing an edited file asks first, then drops its edits and its tab", asyn
   expect(open(store)).not.toContain(tabId(file(EDITED)))
 })
 
-test("clean tabs and one terminal close at once, and the chat and a file still saving stay", async () => {
+test("clean tabs, a chat and one terminal close at once, and a file still saving stays", async () => {
   const { store, discard, closeTerminal } = setup()
-  await close(store, file(SAVED), file(SAVING))
+  await close(store, FIRST_CHAT_TAB, file(SAVED), file(SAVING))
   await close(store, TERMINAL)
 
   expect(document.querySelector('[role="dialog"]')).toBeNull()
-  expect(open(store).sort()).toEqual([CHAT_TAB, tabId(TERMINAL), tabId(file(EDITED)), tabId(file(SAVING))].sort())
+  expect(open(store).sort()).toEqual([tabId(TERMINAL), tabId(file(EDITED)), tabId(file(SAVING))].sort())
   expect(closeTerminal).toHaveBeenCalledWith(1, SELF_NODE)
   expect(discard).not.toHaveBeenCalled()
 })

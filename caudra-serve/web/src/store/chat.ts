@@ -6,6 +6,7 @@ import type { AcpChannel, AskAnswer } from "@/acp/connection"
 import { messageId, RETRY_FEATURE, NEWER_SERVER } from "@/acp/composer"
 import { QUEUE_LANES_FEATURE, type QueuedDelivery } from "@/acp/controls"
 import { STRUCTURED_OUTPUT_PAGE_BYTES, type OutputPage } from "@/acp/structured"
+import { chatTabId, groupOf, type ChatPlacement } from "@/center/model"
 import { draftFromBlocks } from "@/composer/draft"
 import type { ChatSession, RequestId, TakeOverWhen } from "@/chat/types"
 import { initialView, type ChatConnection, type NodeChat } from "@/chat/machine/model"
@@ -64,12 +65,13 @@ export interface ChatState {
   favoriteModel: (modelId: string, favorite: boolean, node?: NodeId, instance?: string) => Promise<void>
   rewindPrompt: (sessionId: string, messageId: string) => Promise<void>
   retryPrompt: (sessionId: string) => Promise<void>
-  /** Forks `id`, before `messageId` if given, and opens the child, which
-   * loads before it takes prompts. The draft the owner handed it goes in its
-   * composer, and its warning shows there. */
-  forkSession: (id: string, messageId?: string) => Promise<void>
+  /** Forks `id`, before `messageId` if given, and opens the child as
+   * `placement` says, beside `id`'s chat unless given, and it loads before
+   * it takes prompts. The draft the owner handed it goes in its composer,
+   * and its warning shows there. */
+  forkSession: (id: string, messageId?: string, placement?: ChatPlacement) => Promise<void>
   renameOpenSession: (params: RenameParams) => Promise<{ title: string }>
-  canRenameSession: () => boolean
+  canRenameSession: (sessionId: string) => boolean
   outputPage: (sessionId: string, toolCallId: string, handle: string, offset: number) => Promise<OutputPage>
   stopChild: (sessionId: string, id: string, kind: "subagent" | "task") => Promise<void>
   /** The channel to `sessionId` while it takes prompts, for a request about it. */
@@ -82,30 +84,34 @@ export interface ChatState {
   activeSessionId: string | null
   chatError: string | null
   /** Opens a fresh session in `cwd` on `node`, the server's own unless
-   * given, on `model` when given, and shows it. */
-  newSession: (cwd: string, model?: string, node?: NodeId, instance?: string) => Promise<void>
-  /** Prompts the open session, or steers its running turn. False when the
+   * given, on `model` when given, and shows it as `placement` says, in a new
+   * tab unless given. */
+  newSession: (cwd: string, model?: string, node?: NodeId, instance?: string, placement?: ChatPlacement) => Promise<void>
+  /** Prompts the session, or steers its running turn. False when the
    * session takes no prompt yet, so the text is not sent. */
-  send: (text: string) => boolean
+  send: (sessionId: string, text: string) => boolean
   sendContent: (sessionId: string, text: string, content: ContentBlock[]) => boolean
   /** Lists the models of `node`, the server's own unless given, which a
    * linked node's channel opens to list. */
   refreshModels: (node?: NodeId, instance?: string) => Promise<void>
-  /** Stops the open session's run: the run the page last saw, where the
-   * session fences a cancel, which says so in the chat when that run ended. */
-  stop: () => void
-  setOption: (configId: string, value: string) => Promise<void>
+  /** Stops the session's run: the run the page last saw, where the session
+   * fences a cancel, which says so in the chat when that run ended. */
+  stop: (sessionId: string) => void
+  setOption: (sessionId: string, configId: string, value: string) => Promise<void>
   answer: (requestId: RequestId, answer: AskAnswer) => void
   /** Reopens the session the route names, once the server is reachable. */
   resume: () => void
-  /** Opens the shown session the server closed for a worktree removal
-   * again, where the server has it working now. */
-  reopen: () => void
-  /** Opens the shown session in `cwd`, when the server does not list it. */
-  openIn: (cwd: string) => void
-  /** Shows a session the server lists, loading it unless it shows already;
-   * one that failed or was held elsewhere is loaded again. */
-  open: (session: OpenTarget) => void
+  /** Opens the session the server closed for a worktree removal again,
+   * where the server has it working now. */
+  reopen: (sessionId: string) => void
+  /** Opens the session in `cwd`, when the server does not list it. */
+  openIn: (sessionId: string, cwd: string) => void
+  /** Shows a session the server lists as `placement` says, in the focused
+   * chat unless given, loading it unless it shows already; one that failed
+   * or was held elsewhere is loaded again. */
+  open: (session: OpenTarget, placement?: ChatPlacement) => void
+  /** Loads a session a chat tab shows, leaving the address as it is. */
+  openInBackground: (session: OpenTarget) => void
   /** Connects again to a linked node whose link ended for good. */
   reconnectNode: (node: NodeId, instance?: string) => void
   /** Closes a session the page shows and stops showing it, so another
@@ -149,11 +155,6 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       return sessionFeatures(get(), sessionId).includes(feature)
     }
 
-    function activeReady(): string | null {
-      const id = get().activeSessionId
-      return id !== null && ready(id) !== null ? id : null
-    }
-
     return {
       ...initialView(),
       queuePrompt: (sessionId, content, delivery = "queue") => {
@@ -185,15 +186,17 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (!supports(sessionId, RETRY_FEATURE)) throw new Error(NEWER_SERVER)
         await connected(sessionId).retry(sessionId)
       },
-      canRenameSession: () => runtime.channel(keyOf(sessionTarget(get(), get().activeSessionId)))?.supportsSessionRename() ?? false,
+      canRenameSession: (sessionId) => runtime.channel(keyOf(sessionTarget(get(), sessionId)))?.supportsSessionRename() ?? false,
       renameOpenSession: (params) => runtime.withChannel(sessionTarget(get(), params.sessionId), (through) => through.renameSession(params)),
-      forkSession: (id, messageId) => {
+      forkSession: (id, messageId, placement) => {
         const target = sessionTarget(get(), id)
         return runtime.withChannel(target, async (through) => {
           const cwd = get().sessions[id]?.cwd ?? (await runtime.api(target).directory(id)).cwd
           const forked = await through.forkSession({ sessionId: id, cwd, mcpServers: [], ...(messageId ? { messageId } : {}) })
           get().receiveFork(forked.sessionId, forked._meta)
-          get().open({ id: forked.sessionId, cwd, title: get().sessions[id]?.title ?? null, ...target })
+          const { center } = get()
+          const beside = groupOf(center, chatTabId(id))
+          get().open({ id: forked.sessionId, cwd, title: get().sessions[id]?.title ?? null, ...target }, placement ?? (beside === undefined ? "tab" : { split: "right", beside }))
           void get().refreshSessions()
         })
       },
@@ -231,11 +234,10 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       },
       mcpResources: async (sessionId) => explained(opened(sessionId).mcpResources(sessionId)),
       mcpRead: async (sessionId, server, uri) => explained(opened(sessionId).mcpRead(sessionId, server, uri)),
-      newSession: (cwd, model, node = SELF_NODE, instance) =>
-        runtime.request((request) => ({ type: "StartedNewSession", request, cwd, node, ...(model === undefined ? {} : { model }), ...(instance === undefined ? {} : { instance }) })),
-      send: (text) => {
-        const sessionId = activeReady()
-        if (sessionId === null) return false
+      newSession: (cwd, model, node = SELF_NODE, instance, placement = "tab") =>
+        runtime.request((request) => ({ type: "StartedNewSession", request, cwd, node, placement, ...(model === undefined ? {} : { model }), ...(instance === undefined ? {} : { instance }) })),
+      send: (sessionId, text) => {
+        if (ready(sessionId) === null) return false
         dispatch({ type: "SentPrompt", sessionId, promptId: deps.newPromptId(), messageId: messageId(), text, content: [{ type: "text", text }] })
         return true
       },
@@ -260,19 +262,18 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
           set({ chatError: runtime.shown(error) })
         }
       },
-      stop: () => {
-        const sessionId = activeReady()
-        if (sessionId !== null) dispatch({ type: "ClickedStop", sessionId })
+      stop: (sessionId) => {
+        if (ready(sessionId) !== null) dispatch({ type: "ClickedStop", sessionId })
       },
-      setOption: async (configId, value) => {
-        const sessionId = activeReady()
-        if (sessionId !== null) await runtime.request((request) => ({ type: "ChangedOption", request, sessionId, configId, value }))
+      setOption: async (sessionId, configId, value) => {
+        if (ready(sessionId) !== null) await runtime.request((request) => ({ type: "ChangedOption", request, sessionId, configId, value }))
       },
       answer: (requestId, answer) => dispatch({ type: "AnsweredAsk", requestId, answer }),
       resume: () => dispatch({ type: "Resumed", sessionId: deps.route.read() }),
-      reopen: () => dispatch({ type: "ClickedReopen" }),
-      openIn: (cwd) => dispatch({ type: "PickedDirectory", cwd }),
-      open: (listed) => dispatch({ type: "OpenedSession", listed }),
+      reopen: (sessionId) => dispatch({ type: "ClickedReopen", sessionId }),
+      openIn: (sessionId, cwd) => dispatch({ type: "PickedDirectory", sessionId, cwd }),
+      open: (listed, placement = "retarget") => dispatch({ type: "OpenedSession", listed, placement }),
+      openInBackground: (listed) => dispatch({ type: "OpenedInBackground", listed }),
       reconnectNode: (node, instance) => dispatch({ type: "ClickedReconnectNode", target: { node, instance } }),
       release: (sessionId) => runtime.request((request) => ({ type: "ReleasedSession", request, sessionId })),
       takeOver: async (sessionId, when) => {

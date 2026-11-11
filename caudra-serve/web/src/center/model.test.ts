@@ -2,7 +2,14 @@ import { expect, test } from "bun:test"
 
 import {
   bindTab,
-  CHAT_TAB,
+  chatTab,
+  chatTabId,
+  FIRST_CHAT,
+  FIRST_CHAT_TAB,
+  focusedSession,
+  focusGroup,
+  placeChat,
+  type ChatPlacement,
   closeTab,
   DEFAULT_LAYOUT,
   flatTabs,
@@ -31,7 +38,7 @@ import {
   type Edge,
   type TabId,
 } from "@/center/model"
-import { SELF_NODE } from "@/lib/node"
+import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 
 const terminal = (id: number): CenterTab => ({ kind: "terminal", id, node: SELF_NODE })
 const T1 = tabId(terminal(1))
@@ -73,10 +80,10 @@ function sizesOf(layout: CenterLayout): number[] {
 
 test("opening a tab places it after the shown tab and focuses it only when asked", () => {
   const background = openTab(DEFAULT_LAYOUT, terminal(1))
-  expect(background.groups.main!.tabs).toEqual([CHAT_TAB, T1])
-  expect(background.groups.main!.active).toBe(CHAT_TAB)
+  expect(background.groups.main!.tabs).toEqual([FIRST_CHAT_TAB, T1])
+  expect(background.groups.main!.active).toBe(FIRST_CHAT_TAB)
   const focused = openTab(background, terminal(2), { focus: true })
-  expect(focused.groups.main!.tabs).toEqual([CHAT_TAB, T2, T1])
+  expect(focused.groups.main!.tabs).toEqual([FIRST_CHAT_TAB, T2, T1])
   expect(focused.groups.main!.active).toBe(T2)
   expect(openTab(focused, terminal(2))).toBe(focused)
 })
@@ -88,8 +95,12 @@ test("closing the shown tab shows the one shown before it", () => {
   expect(closed.tabs[T1]).toBeUndefined()
 })
 
-test("chat never closes", () => {
-  expect(closeTab(DEFAULT_LAYOUT, CHAT_TAB)).toBe(DEFAULT_LAYOUT)
+test("a chat closes like any tab, and the last tab of all becomes a new chat", () => {
+  const terminalOnly = closeTab(withTerminals(1), FIRST_CHAT_TAB)
+  expect(terminalOnly.groups.main!.tabs).toEqual([T1])
+  expect(terminalOnly.chat).toBeNull()
+  expect(closeTab(terminalOnly, T1)).toEqual(DEFAULT_LAYOUT)
+  expect(closeTab(DEFAULT_LAYOUT, FIRST_CHAT_TAB)).toBe(DEFAULT_LAYOUT)
 })
 
 test.each<[Edge, "horizontal" | "vertical", boolean]>([
@@ -147,7 +158,7 @@ test("moving the last tab out of a group removes the group and its split", () =>
   const layout = splitWith(withTerminals(1), T1, "main", "right", ids())
   const moved = moveTab(layout, T1, "main", 0)
   expect(moved.root).toEqual({ kind: "group", id: "main" })
-  expect(moved.groups.main!.tabs).toEqual([T1, CHAT_TAB])
+  expect(moved.groups.main!.tabs).toEqual([T1, FIRST_CHAT_TAB])
   expect(moved.groups.g1).toBeUndefined()
   expect(moved.activeGroup).toBe("main")
 })
@@ -164,9 +175,9 @@ test("closing the last tab of a nested group joins its siblings into the outer s
 })
 
 test.each([
-  [T3, 0, [T3, CHAT_TAB, T1, T2]],
-  [CHAT_TAB, 3, [T1, T2, CHAT_TAB, T3]],
-  [T1, 4, [CHAT_TAB, T2, T3, T1]],
+  [T3, 0, [T3, FIRST_CHAT_TAB, T1, T2]],
+  [FIRST_CHAT_TAB, 3, [T1, T2, FIRST_CHAT_TAB, T3]],
+  [T1, 4, [FIRST_CHAT_TAB, T2, T3, T1]],
 ])("reordering %s to %d", (id, index, order) => {
   const layout = withTerminals(3, 2, 1)
   expect(moveTab(layout, id, "main", index).groups.main!.tabs).toEqual(order)
@@ -182,7 +193,7 @@ test("resizing keeps sizes that add up to the whole", () => {
 test("binding a new page keeps its place and focus and drops a copy discovery opened", () => {
   const layout = openTab(openTab(DEFAULT_LAYOUT, PAGE), NEW_PAGE, { focus: true })
   const bound = bindTab(layout, tabId(NEW_PAGE), PAGE)
-  expect(bound.groups.main!.tabs).toEqual([CHAT_TAB, tabId(PAGE)])
+  expect(bound.groups.main!.tabs).toEqual([FIRST_CHAT_TAB, tabId(PAGE)])
   expect(bound.groups.main!.active).toBe(tabId(PAGE))
   expect(bound.tabs[tabId(NEW_PAGE)]).toBeUndefined()
 })
@@ -194,14 +205,14 @@ test("a browser tab keeps the session it adds to, and a new page takes its place
   expect(tabId(bound.tabs[tabId(PAGE)]!)).toBe(tabId(PAGE))
   expect(targetTab(bound, tabId(PAGE), null).tabs[tabId(PAGE)]).toEqual(PAGE)
   expect(targetTab(bound, tabId(PAGE), "s1")).toBe(bound)
-  expect(targetTab(bound, CHAT_TAB, "s1")).toBe(bound)
+  expect(targetTab(bound, FIRST_CHAT_TAB, "s1")).toBe(bound)
 })
 
 test("reconciling drops what is gone and opens what is new behind the shown tab", () => {
   const layout = withTerminals(1, 2)
   const next = reconcileTabs(layout, (tab) => tab.kind === "terminal" && tab.id === 1, [terminal(3)])
-  expect(next.groups.main!.tabs).toEqual([CHAT_TAB, T3, T2])
-  expect(next.groups.main!.active).toBe(CHAT_TAB)
+  expect(next.groups.main!.tabs).toEqual([FIRST_CHAT_TAB, T3, T2])
+  expect(next.groups.main!.active).toBe(FIRST_CHAT_TAB)
 })
 
 test("file and diff ids name the worktree, the target and the path", () => {
@@ -216,7 +227,7 @@ test("a preview takes the place, focus and history of the preview before it", ()
   const first = openTab(openTab(withTerminals(1), file("a.ts"), PREVIEW), terminal(1), { focus: true })
   const layout = focusTab(first, A)
   const replaced = openTab(layout, file("b.ts"), PREVIEW)
-  expect(replaced.groups.main).toEqual({ tabs: [CHAT_TAB, B, T1], active: B, recent: [B, T1, CHAT_TAB], preview: B })
+  expect(replaced.groups.main).toEqual({ tabs: [FIRST_CHAT_TAB, B, T1], active: B, recent: [B, T1, FIRST_CHAT_TAB], preview: B })
   expect(replaced.tabs[A]).toBeUndefined()
 })
 
@@ -224,12 +235,12 @@ test("a kept tab is not replaced: the next preview opens beside it", () => {
   const kept = keepTab(openTab(DEFAULT_LAYOUT, file("a.ts"), PREVIEW), A)
   expect(kept.groups.main!.preview).toBeUndefined()
   const next = openTab(kept, file("b.ts"), PREVIEW)
-  expect(next.groups.main!.tabs).toEqual([CHAT_TAB, A, B])
+  expect(next.groups.main!.tabs).toEqual([FIRST_CHAT_TAB, A, B])
   expect(next.groups.main!.preview).toBe(B)
 })
 
 test("opening a tab already open focuses it, and keeps it unless opened as a preview", () => {
-  const layout = focusTab(openTab(DEFAULT_LAYOUT, file("a.ts"), PREVIEW), CHAT_TAB)
+  const layout = focusTab(openTab(DEFAULT_LAYOUT, file("a.ts"), PREVIEW), FIRST_CHAT_TAB)
   const previewed = openTab(layout, file("a.ts"), PREVIEW)
   expect(previewed.groups.main).toMatchObject({ active: A, preview: A })
   const opened = openTab(layout, file("a.ts"), { focus: true })
@@ -264,7 +275,7 @@ test.each<[string, (layout: CenterLayout) => CenterLayout, string]>([
 test("replacing a tab keeps its place, focus and preview", () => {
   const layout = openTab(withTerminals(1), diff("a.ts"), PREVIEW)
   const replaced = replaceTab(layout, tabId(diff("a.ts")), diff("b.ts"))
-  expect(replaced.groups.main).toEqual({ tabs: [CHAT_TAB, tabId(diff("b.ts")), T1], active: tabId(diff("b.ts")), recent: [tabId(diff("b.ts")), CHAT_TAB], preview: tabId(diff("b.ts")) })
+  expect(replaced.groups.main).toEqual({ tabs: [FIRST_CHAT_TAB, tabId(diff("b.ts")), T1], active: tabId(diff("b.ts")), recent: [tabId(diff("b.ts")), FIRST_CHAT_TAB], preview: tabId(diff("b.ts")) })
   expect(replaced.tabs[tabId(diff("a.ts"))]).toBeUndefined()
 })
 
@@ -288,35 +299,35 @@ test("a stored preview round trips, and one no longer in its group is dropped", 
 
 test("pinning moves a tab after the pinned ones, and unpinning moves it just after them", () => {
   const layout = pinTab(pinTab(withTerminals(3, 2, 1), T2), T3)
-  expect(layout.groups.main).toMatchObject({ tabs: [T2, T3, CHAT_TAB, T1], pinned: 2 })
+  expect(layout.groups.main).toMatchObject({ tabs: [T2, T3, FIRST_CHAT_TAB, T1], pinned: 2 })
   expect(pinTab(layout, T2)).toBe(layout)
-  expect([T2, T3, CHAT_TAB].map((id) => isPinned(layout, id))).toEqual([true, true, false])
+  expect([T2, T3, FIRST_CHAT_TAB].map((id) => isPinned(layout, id))).toEqual([true, true, false])
   const unpinned = unpinTab(layout, T2)
-  expect(unpinned.groups.main).toMatchObject({ tabs: [T3, T2, CHAT_TAB, T1], pinned: 1 })
+  expect(unpinned.groups.main).toMatchObject({ tabs: [T3, T2, FIRST_CHAT_TAB, T1], pinned: 1 })
   expect(unpinTab(unpinned, T2)).toBe(unpinned)
   expect(unpinTab(unpinned, T3).groups.main!.pinned).toBeUndefined()
 })
 
 test("pinning a preview keeps it, and a later preview opens after the pinned tabs", () => {
   const layout = pinTab(openTab(DEFAULT_LAYOUT, file("a.ts"), PREVIEW), A)
-  expect(layout.groups.main).toEqual({ tabs: [A, CHAT_TAB], active: A, recent: [A, CHAT_TAB], pinned: 1 })
+  expect(layout.groups.main).toEqual({ tabs: [A, FIRST_CHAT_TAB], active: A, recent: [A, FIRST_CHAT_TAB], pinned: 1 })
   const previewed = openTab(layout, file("b.ts"), PREVIEW)
-  expect(previewed.groups.main).toMatchObject({ tabs: [A, B, CHAT_TAB], preview: B, pinned: 1 })
-  expect(openTab(previewed, file("c.ts"), PREVIEW).groups.main).toMatchObject({ tabs: [A, C, CHAT_TAB], preview: C, pinned: 1 })
+  expect(previewed.groups.main).toMatchObject({ tabs: [A, B, FIRST_CHAT_TAB], preview: B, pinned: 1 })
+  expect(openTab(previewed, file("c.ts"), PREVIEW).groups.main).toMatchObject({ tabs: [A, C, FIRST_CHAT_TAB], preview: C, pinned: 1 })
 })
 
 test("closing a pinned tab leaves one fewer pinned, closing another leaves them", () => {
   const layout = pinTab(pinTab(withTerminals(1, 2), T1), T2)
-  expect(closeTab(layout, T1).groups.main).toMatchObject({ tabs: [T2, CHAT_TAB], pinned: 1 })
+  expect(closeTab(layout, T1).groups.main).toMatchObject({ tabs: [T2, FIRST_CHAT_TAB], pinned: 1 })
   expect(closeTab(openTab(layout, terminal(3)), T3).groups.main!.pinned).toBe(2)
 })
 
 test.each([
-  ["a pinned tab dropped after the pinned ones unpins", T1, 3, [T2, CHAT_TAB, T1], 1],
-  ["a pinned tab reordered among them stays pinned", T2, 0, [T2, T1, CHAT_TAB], 2],
-  ["a pinned tab dropped just after the others stays pinned", T1, 2, [T2, T1, CHAT_TAB], 2],
-  ["a tab dropped among the pinned ones pins", CHAT_TAB, 1, [T1, CHAT_TAB, T2], 3],
-  ["a tab dropped just after the pinned ones stays unpinned", CHAT_TAB, 2, [T1, T2, CHAT_TAB], 2],
+  ["a pinned tab dropped after the pinned ones unpins", T1, 3, [T2, FIRST_CHAT_TAB, T1], 1],
+  ["a pinned tab reordered among them stays pinned", T2, 0, [T2, T1, FIRST_CHAT_TAB], 2],
+  ["a pinned tab dropped just after the others stays pinned", T1, 2, [T2, T1, FIRST_CHAT_TAB], 2],
+  ["a tab dropped among the pinned ones pins", FIRST_CHAT_TAB, 1, [T1, FIRST_CHAT_TAB, T2], 3],
+  ["a tab dropped just after the pinned ones stays unpinned", FIRST_CHAT_TAB, 2, [T1, T2, FIRST_CHAT_TAB], 2],
 ])("within a group, %s", (_, id, index, tabs, pinned) => {
   const layout = pinTab(pinTab(withTerminals(1, 2), T1), T2)
   expect(moveTab(layout, id, "main", index).groups.main).toMatchObject({ tabs, pinned })
@@ -325,8 +336,8 @@ test.each([
 test.each([
   ["a pinned tab stays pinned, at the end of the pinned ones", T1, AT_END_INDEX, [T3, T1, T2], 2],
   ["a pinned tab dropped first stays pinned there", T1, 0, [T1, T3, T2], 2],
-  ["a tab dropped among the pinned ones pins", CHAT_TAB, 0, [CHAT_TAB, T3, T2], 2],
-  ["a tab moved to the end stays unpinned", CHAT_TAB, AT_END_INDEX, [T3, T2, CHAT_TAB], 1],
+  ["a tab dropped among the pinned ones pins", FIRST_CHAT_TAB, 0, [FIRST_CHAT_TAB, T3, T2], 2],
+  ["a tab moved to the end stays unpinned", FIRST_CHAT_TAB, AT_END_INDEX, [T3, T2, FIRST_CHAT_TAB], 1],
 ])("into another group, %s", (_, id, index, tabs, pinned) => {
   const split = moveTab(splitWith(withTerminals(1, 2, 3), T3, "main", "right", ids()), T2, "g1", 1)
   const layout = pinTab(pinTab(split, T3), T1)
@@ -348,11 +359,11 @@ test("replacing a pinned tab keeps it pinned", () => {
 })
 
 test.each<[CloseScope, TabId[]]>([
-  ["others", [T3, T1]],
+  ["others", [FIRST_CHAT_TAB, T3, T1]],
   ["right", [T1]],
-  ["saved", [T2, T1]],
-  ["all", [T3, T2, T1]],
-])("closing %s skips the pinned tabs and the chat", (scope, closed) => {
+  ["saved", [FIRST_CHAT_TAB, T2, T1]],
+  ["all", [FIRST_CHAT_TAB, T3, T2, T1]],
+])("closing %s skips the pinned tabs", (scope, closed) => {
   const layout = pinTab(withTerminals(1, 2, 3, 4), tabId(terminal(4)))
   expect(closeTargets(layout, T2, scope, (id) => id === T3)).toEqual(closed)
 })
@@ -360,10 +371,10 @@ test.each<[CloseScope, TabId[]]>([
 test("a stored pin round trips, and counts only the pinned tabs still there", () => {
   const layout = pinTab(pinTab(openTab(withTerminals(1, 2), file("a.ts"), PREVIEW), T1), T2)
   expect(parseLayout(JSON.stringify(layout))).toEqual(layout)
-  const text = JSON.stringify({ ...layout, groups: { main: { ...layout.groups.main!, tabs: [T1, "ghost", T2, CHAT_TAB, A], pinned: 3 } } })
-  expect(parseLayout(text).groups.main).toMatchObject({ tabs: [T1, T2, CHAT_TAB, A], pinned: 2, preview: A })
+  const text = JSON.stringify({ ...layout, groups: { main: { ...layout.groups.main!, tabs: [T1, "ghost", T2, FIRST_CHAT_TAB, A], pinned: 3 } } })
+  expect(parseLayout(text).groups.main).toMatchObject({ tabs: [T1, T2, FIRST_CHAT_TAB, A], pinned: 2, preview: A })
   const withoutChat = { ...layout, groups: { main: { ...layout.groups.main!, tabs: [T1, T2, A] } }, tabs: { [T1]: terminal(1), [T2]: terminal(2), [A]: file("a.ts") } }
-  expect(parseLayout(JSON.stringify(withoutChat)).groups.main!.tabs).toEqual([T1, T2, CHAT_TAB, A])
+  expect(parseLayout(JSON.stringify(withoutChat)).groups.main!.tabs).toEqual([T1, T2, A])
 })
 
 test("a stored preview among the pinned tabs is dropped", () => {
@@ -374,7 +385,7 @@ test("a stored preview among the pinned tabs is dropped", () => {
 
 test("flat tabs follow the tree", () => {
   const layout = splitWith(withTerminals(1), T1, "main", "left", ids())
-  expect(flatTabs(layout)).toEqual([T1, CHAT_TAB])
+  expect(flatTabs(layout)).toEqual([T1, FIRST_CHAT_TAB])
 })
 
 test("a stored layout round trips", () => {
@@ -391,9 +402,10 @@ test.each([null, "", "not json", "{}", '{"version":2}', JSON.stringify({ ...DEFA
   }
 )
 
-test("a stored layout is repaired: unknown and duplicate tabs, a pending page, uneven sizes and a missing chat", () => {
+test("a stored layout is repaired: unknown and duplicate tabs, a pending page, uneven sizes and a stale chat", () => {
   const text = JSON.stringify({
-    version: 1,
+    version: 2,
+    chat: "ghost",
     root: { kind: "split", id: "s", orientation: "horizontal", children: [{ kind: "group", id: "a" }, { kind: "group", id: "b" }, { kind: "group", id: "a" }], sizes: [1] },
     groups: {
       a: { tabs: [T1, "ghost", T1], active: "ghost", recent: ["ghost"] },
@@ -404,7 +416,92 @@ test("a stored layout is repaired: unknown and duplicate tabs, a pending page, u
   })
   const layout = parseLayout(text)
   expect(layout.root).toEqual({ kind: "group", id: "a" })
-  expect(layout.groups).toEqual({ a: { tabs: [CHAT_TAB, T1], active: T1, recent: [T1] } })
+  expect(layout.groups).toEqual({ a: { tabs: [T1], active: T1, recent: [T1] } })
   expect(layout.activeGroup).toBe("a")
-  expect(groupOf(layout, CHAT_TAB)).toBe("a")
+  expect(layout.chat).toBeNull()
+})
+
+test("a layout from before chat tabs keeps its one chat as a new chat in place", () => {
+  const text = JSON.stringify({
+    version: 1,
+    root: { kind: "group", id: "main" },
+    groups: { main: { tabs: [T1, "chat"], active: "chat", recent: ["chat", T1], pinned: 1 } },
+    tabs: { [T1]: terminal(1), chat: { kind: "chat" } },
+    activeGroup: "main",
+  })
+  expect(parseLayout(text)).toEqual({
+    ...DEFAULT_LAYOUT,
+    groups: { main: { tabs: [T1, FIRST_CHAT_TAB], active: FIRST_CHAT_TAB, recent: [FIRST_CHAT_TAB, T1], pinned: 1 } },
+    tabs: { [T1]: terminal(1), [FIRST_CHAT_TAB]: FIRST_CHAT },
+  })
+})
+
+const SESSION_A = chatTab("a", SELF_NODE)
+const SESSION_B = chatTab("b", SELF_NODE)
+const CHAT_A = tabId(SESSION_A)
+const CHAT_B = tabId(SESSION_B)
+
+test("a chat tab's id names its session, and a stored one round trips", () => {
+  expect(CHAT_A).toBe("chat:a")
+  expect(chatTabId("a/b")).toBe("chat:a%2Fb")
+  const layout = placeChat(DEFAULT_LAYOUT, chatTab("a", nodeIdSchema.parse("L".repeat(43)), "i1"), "tab", ids())
+  expect(parseLayout(JSON.stringify(layout))).toEqual(layout)
+})
+
+test("the focused chat is the chat shown last in the active pane", () => {
+  const layout = placeChat(placeChat(withTerminals(1), SESSION_A, "tab", ids()), SESSION_B, "tab", ids())
+  expect(layout.chat).toBe(CHAT_B)
+  expect(focusedSession(focusTab(layout, T1))).toBe("b")
+  expect(focusTab(layout, CHAT_A).chat).toBe(CHAT_A)
+  const split = splitWith(layout, CHAT_A, "main", "right", ids())
+  expect(split.chat).toBe(CHAT_A)
+  expect(focusGroup(split, "main").chat).toBe(CHAT_B)
+  expect(closeTab(focusTab(split, CHAT_B), CHAT_B).chat).toBe(CHAT_A)
+})
+
+test("closing the focused chat falls back to the active pane's chat shown last", () => {
+  const layout = focusTab(placeChat(placeChat(withTerminals(1), SESSION_A, "tab", ids()), SESSION_B, "tab", ids()), T1)
+  expect(closeTab(layout, CHAT_B).chat).toBe(CHAT_A)
+  expect(focusedSession(closeTab(closeTab(layout, CHAT_B), CHAT_A))).toBeNull()
+})
+
+test.each<[string, ChatPlacement, string[]]>([
+  ["route leaves the tabs", "route", [FIRST_CHAT_TAB, T1]],
+  ["follow shows it in the focused chat", "follow", [CHAT_A, T1]],
+  ["retarget shows it in the focused chat", "retarget", [CHAT_A, T1]],
+  ["tab takes the focused new chat's place", "tab", [CHAT_A, T1]],
+  ["group places it at the index", { group: "main", index: 2 }, [FIRST_CHAT_TAB, T1, CHAT_A]],
+  ["bind takes the new chat's place", { bind: FIRST_CHAT_TAB }, [CHAT_A, T1]],
+])("placing a chat not yet open: %s", (_, placement, tabs) => {
+  const placed = placeChat(withTerminals(1), SESSION_A, placement, ids())
+  expect(placed.groups.main!.tabs).toEqual(tabs)
+  if (placement !== "route") expect(placed.chat).toBe(CHAT_A)
+})
+
+test("placing a chat beside a pane splits it, or opens a tab when that pane is gone", () => {
+  const split = placeChat(DEFAULT_LAYOUT, SESSION_A, { split: "right", beside: "main" }, ids())
+  expect(groupOrder(split.root)).toEqual(["main", "g1"])
+  expect(split.groups.g1!.tabs).toEqual([CHAT_A])
+  expect(split.chat).toBe(CHAT_A)
+  const missing = placeChat(DEFAULT_LAYOUT, SESSION_A, { split: "right", beside: "gone" }, ids())
+  expect(missing.groups.main!.tabs).toEqual([CHAT_A])
+})
+
+test("a new tab opens beside the focused chat when that chat shows a session", () => {
+  const layout = placeChat(placeChat(withTerminals(1), SESSION_A, "tab", ids()), SESSION_B, "tab", ids())
+  expect(layout.groups.main!.tabs).toEqual([CHAT_A, CHAT_B, T1])
+})
+
+test("placing a chat already open focuses it, unless the address follows the focused chat, and moves it when told where", () => {
+  const layout = focusTab(placeChat(withTerminals(1), SESSION_A, "tab", ids()), T1)
+  expect(placeChat(layout, SESSION_A, "follow", ids())).toBe(layout)
+  expect(placeChat(placeChat(layout, SESSION_B, "tab", ids()), SESSION_A, "follow", ids()).chat).toBe(CHAT_A)
+  expect(placeChat(layout, SESSION_A, "retarget", ids()).groups.main!.active).toBe(CHAT_A)
+  const split = splitWith(layout, T1, "main", "right", ids())
+  expect(groupOf(placeChat(split, SESSION_A, { group: "g1" }, ids()), CHAT_A)).toBe("g1")
+  expect(groupOf(placeChat(split, SESSION_A, { split: "bottom", beside: "g1" }, ids("s")), CHAT_A)).toBe("s1")
+})
+
+test("binding a new chat whose placeholder is gone places it as a new tab would", () => {
+  expect(placeChat(withTerminals(1), SESSION_A, { bind: "chat-new:gone" }, ids()).groups.main!.tabs).toEqual([CHAT_A, T1])
 })

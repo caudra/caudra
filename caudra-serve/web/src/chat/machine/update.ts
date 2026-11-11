@@ -6,7 +6,7 @@ import { emit, flush, type Ctx } from "@/chat/machine/ctx"
 import { handleAsk } from "@/chat/machine/asks"
 import { handleInbound } from "@/chat/machine/inbound"
 import { handleLink } from "@/chat/machine/links"
-import { handleLoad, openSession } from "@/chat/machine/loads"
+import { handleLoad, openSession, shownPlacement } from "@/chat/machine/loads"
 import { handlePrompt } from "@/chat/machine/prompts"
 import { reconcileSockets } from "@/chat/machine/sockets"
 
@@ -15,15 +15,15 @@ export interface Updated {
   effects: readonly Effect[]
 }
 
-/** Routes the shown session to the process the status says holds it, once
- * it is known, unless that process is offline. */
-function routeOwner(ctx: Ctx) {
-  const id = ctx.m.activeSessionId
-  const session = id === null ? undefined : ctx.m.sessions[id]
-  const status = id === null ? undefined : ctx.world.statuses[id]
-  const owner = status?.held_by
-  if (!session || !owner || status.offline || session.instance !== undefined) return
-  openSession(ctx, { id: session.id, cwd: session.cwd, title: session.title, node: owner.node, instance: owner.instance })
+/** Routes each loaded session to the process the status says holds it,
+ * once it is known, unless that process is offline. */
+function routeOwners(ctx: Ctx) {
+  for (const session of Object.values(ctx.m.sessions)) {
+    const status = ctx.world.statuses[session.id]
+    const owner = status?.held_by
+    if (!owner || status.offline || session.instance !== undefined) continue
+    openSession(ctx, { id: session.id, cwd: session.cwd, title: session.title, node: owner.node, instance: owner.instance }, shownPlacement(ctx, session.id))
+  }
 }
 
 /** Whether a step may have changed which sockets the page needs. */
@@ -43,7 +43,7 @@ function mayChangeSockets(before: ChatModel, after: ChatModel, msg: Msg): boolea
 export function update(model: ChatModel, msg: Msg, world: World): Updated {
   const ctx: Ctx = { m: { ...model }, world, fx: [] }
   if (msg.type === "FlushDue") flush(ctx)
-  else if (msg.type === "WorldChanged") routeOwner(ctx)
+  else if (msg.type === "WorldChanged") routeOwners(ctx)
   else handleLink(ctx, msg) || handleAsk(ctx, msg) || handleLoad(ctx, msg) || handlePrompt(ctx, msg) || handleInbound(ctx, msg)
   if (mayChangeSockets(model, ctx.m, msg)) reconcileSockets(ctx)
   if (model.queued === null && ctx.m.queued !== null) emit(ctx, { type: "ScheduleFlush" })

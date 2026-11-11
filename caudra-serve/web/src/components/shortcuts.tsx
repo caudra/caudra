@@ -1,7 +1,9 @@
 import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from "react"
 import { useRouter } from "@tanstack/react-router"
+import { useShallow } from "zustand/react/shallow"
 
-import { useTabBindings } from "@/center/tab-menu"
+import { shownSessions } from "@/center/model"
+import { useChatActions, useTabBindings } from "@/center/tab-menu"
 import { cite } from "@/chat/cite"
 import { CITE_KEYS, selectedContext } from "@/chat/cite-source"
 import { settingsActions } from "@/components/settings-menu"
@@ -96,6 +98,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const addContext = useApp((state) => state.addContext)
   const organized = useOrganized()
   const tabBindings = useTabBindings()
+  const chatActions = useChatActions(online)
   const [wordWrap, setWordWrap] = useWordWrap()
   useTitleCount(organized.needs.length)
   useLeaveGuard()
@@ -108,12 +111,13 @@ export function Shortcuts({ children }: { children: ReactNode }) {
     if (row !== null) open(row)
   }
   const next = (direction: -1 | 1) => step(shownOrder(organized), direction)
+  const shown = useApp(useShallow((state) => shownSessions(state.center)))
   useEffect(() => {
-    if (active) {
-      seeSession(active)
-      recordVisit(localStorage, active)
-    }
-  }, [active, seeSession])
+    for (const id of shown) seeSession(id)
+  }, [shown, seeSession])
+  useEffect(() => {
+    if (active) recordVisit(localStorage, active)
+  }, [active])
   const bindings: Keybinding[] = [
     {
       id: "new-session",
@@ -252,6 +256,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
               ...bindings
                 .filter((binding) => binding.run && binding.id !== "palette")
                 .map((binding) => ({ id: binding.id, label: binding.label, run: binding.run! })),
+              ...chatActions,
               ...settingsActions(shell, online),
               ...(online ? [{ id: "pull-requests", label: "Open pull requests", run: () => setSheet("pull-requests") }] : []),
               ...(online && integrations && issueConnections(integrations).length > 0 ? [{ id: "issues", label: "Find an issue", run: shell.openIssues }] : []),

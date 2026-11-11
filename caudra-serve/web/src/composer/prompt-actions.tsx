@@ -1,4 +1,4 @@
-import { useContext, useState } from "react"
+import { useState } from "react"
 import { toast } from "sonner"
 
 import { NEWER_SERVER, RETRY_FEATURE, REWIND_FEATURE } from "@/acp/composer"
@@ -7,7 +7,7 @@ import { RESTORE_MODES } from "@/controls/model"
 import { SaidLine, SELECT_STYLE, useControl } from "@/controls/parts"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
-import { chatOpenFor, sessionFeatures, StoreContext, useApp, withheld } from "@/store"
+import { chatOpenFor, sessionFeatures, useApp, withheld } from "@/store"
 import type { RestoreMode } from "@/store/controls"
 
 const USER_KEY = "user:"
@@ -28,7 +28,6 @@ export function PromptAttribution({ sessionId, messageKey }: { sessionId: string
 }
 
 export function EditPromptAction({ sessionId, messageKey }: { sessionId: string; messageKey: string }) {
-  const store = useContext(StoreContext)!
   const rewind = useApp((state) => state.rewindPrompt)
   const ready = useApp(
     (state) =>
@@ -76,10 +75,9 @@ export function EditPromptAction({ sessionId, messageKey }: { sessionId: string;
               try {
                 await rewind(sessionId, messageKey.slice("user:".length))
                 setOpen(false)
-                if (store.getState().activeSessionId === sessionId)
-                  requestAnimationFrame(() =>
-                    document.querySelector<HTMLTextAreaElement>('[data-testid="prompt"]')?.focus()
-                  )
+                requestAnimationFrame(() =>
+                  document.querySelector<HTMLTextAreaElement>(`[data-testid="chat"][data-session-id="${CSS.escape(sessionId)}"] [data-testid="prompt"]`)?.focus()
+                )
               } catch (error) {
                 toast.error(error instanceof Error ? error.message : "Could not edit this prompt.")
               } finally {

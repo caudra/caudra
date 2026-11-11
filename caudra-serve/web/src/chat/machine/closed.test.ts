@@ -21,7 +21,7 @@ const NOT_SAVED = "there is no saved session s1"
 const FIRST = "first"
 
 const prompted = message({ type: "SentPrompt", sessionId: SESSION, promptId: "p1", messageId: "m1", text: FIRST, content: [{ type: "text", text: FIRST }] })
-const reopened = message({ type: "ClickedReopen" })
+const reopened = message({ type: "ClickedReopen", sessionId: SESSION })
 
 /** `SESSION`, started in `WORKTREE`, which the server closed for that worktree's removal. */
 function closed(): ChatStep[] {
@@ -50,7 +50,7 @@ test("a session the server closed says why and takes no prompt until reopened", 
 
 test.each([
   ["Reopen", reopened, []],
-  ["the stale listed row", message({ type: "OpenedSession", listed: { id: SESSION, cwd: WORKTREE, title: null } }), [effects.expect("WriteRoute"), effects.expect("WriteRoute")]],
+  ["the stale listed row", message({ type: "OpenedSession", listed: { id: SESSION, cwd: WORKTREE, title: null }, placement: "retarget" }), [effects.expect("ShowSession"), effects.expect("ShowSession")]],
 ])("%s loads a closed session where the server moved it, never where the listing still says", (_, reopen, routed) => {
   chatStory(
     given(),

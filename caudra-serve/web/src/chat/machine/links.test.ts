@@ -132,8 +132,8 @@ test.each([
       expect(linkEndedText(current, LINKED, INSTANCE)).toBe(LINK_END_TEXT[end])
       expect(linkEndedText(current, SELF)).toBeNull()
     }),
-    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null, node: LINKED } }),
-    effects.expect("WriteRoute"),
+    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null, node: LINKED }, placement: "retarget" }),
+    effects.expect("ShowSession"),
     opens(LINKED_KEY),
     effects.expect("AskDirectory", { sessionId: SESSION }),
     model((current) => expect(current.nodeChats[LINKED_KEY]).toMatchObject({ connection: "open", ended: null }))
@@ -370,8 +370,8 @@ test.each([
 ])("a session routed to %s fails without opening a socket", (_, instances, failure) => {
   chatStory(
     given({}, { nodeListing: listing(linkedNode(instances)) }),
-    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null, node: LINKED } }),
-    effects.expectExact([{ type: "WriteRoute", sessionId: SESSION }]),
+    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null, node: LINKED }, placement: "retarget" }),
+    effects.expectExact([{ type: "ShowSession", sessionId: SESSION, placement: "retarget" }]),
     model((current) => expect(current.sessions[SESSION]).toMatchObject({ readiness: "failed", failure }))
   )
 })
@@ -380,7 +380,7 @@ test("a new session no instance admits explains each candidate without opening a
   const off = instanceRow(INSTANCE, { policy: { ...instanceRow(INSTANCE).policy, allow_new_sessions: false } })
   chatStory(
     given({}, { nodeListing: listing(linkedNode([off, { ...off, instance: SECOND_INSTANCE, process_kind: "tui", pid: 2 }])) }),
-    message({ type: "StartedNewSession", request: "new-1", cwd: DIR, node: LINKED }),
+    message({ type: "StartedNewSession", request: "new-1", cwd: DIR, node: LINKED, placement: "tab" }),
     effects.expectExact([{ type: "Done", request: "new-1" }]),
     model((current) => expect(current.chatError).toBe(`Headless node (PID 1): ${NEW_SESSIONS_OFF}; TUI (PID 2): ${NEW_SESSIONS_OFF}`))
   )
@@ -392,7 +392,10 @@ test("the server's own socket stays open past its last session until the browser
     ...selfReady(),
     message({ type: "ReleasedSession", request: "release-1", sessionId: SESSION }),
     effects.resolve("CloseSession", ({ request }) => ({ type: "CloseAnswered", request, sessionId: SESSION })),
-    effects.expectExact([{ type: "Done", request: "release-1" }]),
+    effects.expectExact([
+      { type: "CloseChat", sessionId: SESSION },
+      { type: "Done", request: "release-1" },
+    ]),
     effects.ignore(...LOAD_SIDE_EFFECTS),
     world({ connection: "signed-out" }),
     effects.expectExact([

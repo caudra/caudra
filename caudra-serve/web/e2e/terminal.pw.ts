@@ -50,7 +50,7 @@ test("a program names its tab, reports progress, copies, and rings a hidden tab"
 
   await run(page, "printf '\\033]9;4;0\\007'; sleep 2; printf '\\007'")
   await expect(page.getByTestId("terminal-progress")).toHaveCount(0)
-  await page.getByRole("tab", { name: "Chat", exact: true }).click()
+  await page.getByTestId("chat-tab").click()
   await expect(page.getByTestId("terminal-attention")).toBeVisible()
   await tab.click()
   await expect(page.getByTestId("terminal-attention")).toHaveCount(0)

@@ -8,6 +8,7 @@ import {
   GlobeIcon,
   LoaderCircleIcon,
   MessageSquareIcon,
+  MessageSquarePlusIcon,
   PinIcon,
   PlusIcon,
   SquareTerminalIcon,
@@ -21,8 +22,8 @@ import { attachmentsWaiting } from "@/browser/target"
 import { useCloseTabs } from "@/center/close-tabs"
 import { useCenter } from "@/center/context"
 import { PanelToggle } from "@/center/panel-toggle"
-import { TabActionItems, usePreview } from "@/center/tab-menu"
-import { draggedTab, dropZone, endTabDrag, insertionIndex, startTabDrag, useDraggedTab, type DropZone } from "@/center/dnd"
+import { NEW_CHAT, newChatTab, TabActionItems, usePreview } from "@/center/tab-menu"
+import { draggedItem, dropZone, endDrag, insertionIndex, startTabDrag, useDragged, type DropZone } from "@/center/dnd"
 import {
   activeTab,
   browserProjectKey,
@@ -60,6 +61,8 @@ import { randomId } from "@/lib/random-id"
 import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
 import { usePanel } from "@/router"
 import { checkouts, NO_PROJECTS } from "@/projects/api"
+import { sessionTitle } from "@/chat/chat-pane"
+import { ATTENTION_LABELS, sessionAttention } from "@/sessions/organization"
 import { everyProject, NO_STATUS, newTerminalRefusal, nodeLabel, StoreContext, terminalKey, useApp } from "@/store"
 import type { TerminalInfo } from "@/terminal/api"
 import type { Progress } from "@/terminal/osc"
@@ -152,7 +155,11 @@ export function useTabFace(tab: CenterTab): TabFace {
   const terminal = useApp((state) =>
     tab.kind === "terminal" ? state.terminals.find((listed) => listed.id === tab.id && nodeOf(listed) === tab.node) : undefined
   )
-  const machine = useApp((state) => (tab.kind === "terminal" && tab.node !== SELF_NODE ? nodeLabel(state, tab.node) : null))
+  const machine = useApp((state) => ((tab.kind === "terminal" || tab.kind === "chat") && tab.node !== SELF_NODE ? nodeLabel(state, tab.node) : null))
+  const chatTitle = useApp((state) =>
+    tab.kind === "chat" ? (state.sessions[tab.session]?.title ?? state.listed?.find((row) => row.id === tab.session)?.title ?? null) : null
+  )
+  const pill = useApp((state) => (tab.kind === "chat" ? sessionAttention(state, tab.session) : null))
   const status = useApp((state) => (tab.kind === "terminal" ? state.terminalStatus[terminalKey(tab.id, tab.node)] : undefined)) ?? NO_STATUS
   const page = useApp((state) =>
     tab.kind === "browser" ? state.browserPages[browserProjectKey(tab.node, tab.project)]?.find((listed) => listed.id === tab.page) : undefined
@@ -162,7 +169,22 @@ export function useTabFace(tab: CenterTab): TabFace {
   const commit = useCommitDetail(tab.kind === "commit" ? (hosted?.client ?? null) : null, tab.kind === "commit" ? tab.id : null)
   switch (tab.kind) {
     case "chat":
-      return { icon: <MessageSquareIcon aria-hidden />, label: "Chat" }
+      return {
+        icon: pill === "working" ? <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" /> : <MessageSquareIcon aria-hidden />,
+        label: sessionTitle({ title: chatTitle }),
+        title: chatTitle ?? undefined,
+        extra: (
+          <>
+            {machine !== null && <span className="max-w-24 truncate text-xs text-muted-foreground">{machine}</span>}
+            {pill !== null && pill !== "working" && (
+              <span role="img" aria-label={ATTENTION_LABELS[pill]} className="size-2 shrink-0 rounded-full bg-primary" data-testid="chat-attention" />
+            )}
+          </>
+        ),
+        data: { "data-testid": "chat-tab", "data-session-id": tab.session, "data-attention": pill ?? undefined },
+      }
+    case "chat-new":
+      return { icon: <MessageSquarePlusIcon aria-hidden />, label: NEW_CHAT, data: { "data-testid": "chat-tab" } }
     case "change-request":
       return { icon: <GitPullRequestIcon aria-hidden />, label: `#${tab.number}${requestTitle ? ` ${requestTitle}` : ""}`, title: `${tab.host}/${tab.repo}` }
     case "terminal":
@@ -333,6 +355,10 @@ function NewTabMenu({ group }: { group: GroupId }) {
   const opened = () => {
     opening.current = true
   }
+  const openChat = () => {
+    opened()
+    openTab(newChatTab(store.getState()), { group, focus: true })
+  }
   const openBrowser = async () => {
     let target = project
     if (target === null && cwd !== null && (await addProject(cwd, node))) {
@@ -356,6 +382,10 @@ function NewTabMenu({ group }: { group: GroupId }) {
           opening.current = false
         }}
       >
+        <DropdownMenuItem onSelect={openChat} data-testid="new-chat">
+          <MessageSquarePlusIcon />
+          {NEW_CHAT}
+        </DropdownMenuItem>
         {directory === null ? (
           <NewTerminalIn opened={opened} />
         ) : (
@@ -392,17 +422,17 @@ function NewTabMenu({ group }: { group: GroupId }) {
   )
 }
 
-/** How many attachments wait in the open chat's draft while `hidden`. */
-function useWaiting(hidden: boolean): number {
-  const { sessionId } = usePanel()
-  return useApp((state) => (hidden && sessionId !== null ? (state.drafts[sessionId]?.attachments.length ?? 0) : 0))
+/** How many attachments wait in the draft of `sessionId`, when given. */
+function useWaiting(sessionId: string | null): number {
+  return useApp((state) => (sessionId !== null ? (state.drafts[sessionId]?.attachments.length ?? 0) : 0))
 }
 
 function TabButton({ id, group, shown, insertBefore }: { id: TabId; group: GroupId; shown: boolean; insertBefore: boolean }) {
   const { flat } = useCenter()
   const tab = useApp((state) => state.center.tabs[id])!
   const face = useTabFace(tab)
-  const waiting = useWaiting(tab.kind === "chat" && !shown)
+  const waiting = useWaiting(tab.kind === "chat" && !shown ? tab.session : null)
+  const last = useApp((state) => tab.kind === "chat-new" && Object.keys(state.center.tabs).length === 1)
   const focus = useApp((state) => state.focusCenterTab)
   const preview = usePreview(id)
   const keep = useApp((state) => state.keepCenterTab)
@@ -428,7 +458,7 @@ function TabButton({ id, group, shown, insertBefore }: { id: TabId; group: Group
             tabIndex={shown ? 0 : -1}
             draggable={!flat && !coarse}
             onDragStart={(event) => startTabDrag(event.dataTransfer, id)}
-            onDragEnd={endTabDrag}
+            onDragEnd={endDrag}
             onClick={() => focus(id)}
             onDoubleClick={() => keep(id)}
             onMouseDown={(event) => {
@@ -467,7 +497,7 @@ function TabButton({ id, group, shown, insertBefore }: { id: TabId; group: Group
               <PinIcon />
             </button>
           ) : (
-            tab.kind !== "chat" && (
+            !last && (
               <button
                 type="button"
                 aria-label={`Close ${face.label}`}
@@ -504,7 +534,8 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
   const focusGroup = useApp((state) => state.focusCenterGroup)
   const moveTab = useApp((state) => state.moveCenterTab)
   const splitTab = useApp((state) => state.splitCenterTab)
-  const dragging = useDraggedTab()
+  const openSession = useApp((state) => state.open)
+  const dragging = useDragged()
   const section = useRef<HTMLElement>(null)
   const slot = useRef<HTMLDivElement>(null)
   const pinnedList = useRef<HTMLDivElement>(null)
@@ -560,7 +591,7 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
       <div
         className={cn("flex shrink-0 items-center border-b", focused && "shadow-[inset_0_2px_0_0_var(--primary)]")}
         onDragOver={(event) => {
-          if (draggedTab(event.dataTransfer) === null) return
+          if (draggedItem(event.dataTransfer) === null) return
           event.preventDefault()
           event.dataTransfer.dropEffect = "move"
           setInsertAt(dropIndex(event.clientX))
@@ -569,11 +600,13 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
           if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setInsertAt(null)
         }}
         onDrop={(event) => {
-          const id = draggedTab(event.dataTransfer)
-          if (id === null || group === null) return
+          const item = draggedItem(event.dataTransfer)
+          if (item === null || group === null) return
           event.preventDefault()
-          moveTab(id, group, dropIndex(event.clientX))
-          endTabDrag()
+          const index = dropIndex(event.clientX)
+          if ("tab" in item) moveTab(item.tab, group, index)
+          else openSession(item.session, { group, index })
+          endDrag()
         }}
       >
         <div role="tablist" aria-label="Open tabs" onKeyDown={moveTabFocus} className="flex min-w-0 flex-1" data-testid="main-tabs">
@@ -612,20 +645,21 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
             className="absolute inset-0 z-20"
             data-testid="pane-drop-target"
             onDragOver={(event) => {
-              if (draggedTab(event.dataTransfer) === null) return
+              if (draggedItem(event.dataTransfer) === null) return
               event.preventDefault()
               event.dataTransfer.dropEffect = "move"
               setZone(dropZone(event.currentTarget.getBoundingClientRect(), event.clientX, event.clientY))
             }}
             onDragLeave={() => setZone(null)}
             onDrop={(event) => {
-              const id = draggedTab(event.dataTransfer)
-              if (id === null) return
+              const item = draggedItem(event.dataTransfer)
+              if (item === null) return
               event.preventDefault()
               const target = dropZone(event.currentTarget.getBoundingClientRect(), event.clientX, event.clientY)
-              if (target !== "center") splitTab(id, group, target)
-              else if (!tabs.includes(id)) moveTab(id, group, tabs.length)
-              endTabDrag()
+              if ("session" in item) openSession(item.session, target === "center" ? { group } : { split: target, beside: group })
+              else if (target !== "center") splitTab(item.tab, group, target)
+              else if (!tabs.includes(item.tab)) moveTab(item.tab, group, tabs.length)
+              endDrag()
             }}
           >
             {zone !== null && <div className={cn("pointer-events-none absolute rounded-sm border-2 border-primary/60 bg-primary/15", ZONE_CLASS[zone])} />}

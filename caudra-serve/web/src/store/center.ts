@@ -15,6 +15,7 @@ import {
   parseLayout,
   keepTab,
   pinTab,
+  placeChat,
   reconcileTabs,
   replaceTab,
   resize,
@@ -26,6 +27,8 @@ import {
   worktreeRef,
   type CenterLayout,
   type CenterTab,
+  type ChatPlacement,
+  type ChatTab,
   type DiffTarget,
   type Edge,
   type GroupId,
@@ -119,6 +122,7 @@ export interface CenterState {
    * for, pinned, beside the terminal. */
   openFromTerminal: (terminal: TabId, node: NodeId, target: OpenTarget) => void
   openCenterTab: (tab: CenterTab, options?: OpenOptions) => void
+  placeChat: (tab: ChatTab, placement: ChatPlacement) => void
   openFile: (worktree: WorktreeRef, path: string, options?: OpenFileOptions) => void
   openDiff: (worktree: WorktreeRef, path: string, target: DiffTarget, options?: DiffOptions) => void
   /** Opens the worktree's commit graph, or shows the one open, at `commit` when given. */
@@ -248,6 +252,7 @@ export function createCenterSlice(
         })
       },
       openCenterTab: (tab, options) => update((layout) => openTab(layout, tab, options)),
+      placeChat: (tab, placement) => update((layout) => placeChat(layout, tab, placement, newId)),
       openFile: (worktree, path, { line, column, keep, group } = {}) => {
         const tab: CenterTab = { kind: "file", ...worktreeRef(worktree), path }
         update((layout) => openTab(layout, tab, { group, focus: true, preview: !keep }))

@@ -36,8 +36,8 @@ const IN_USE = "session is in use by another process"
 /** Opens `SESSION` on the server's own node, up to its load, unanswered. */
 function loading(): ChatStep[] {
   return [
-    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null } }),
-    effects.expect("WriteRoute", { sessionId: SESSION }),
+    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null }, placement: "retarget" }),
+    effects.expect("ShowSession", { sessionId: SESSION }),
     opens(SELF),
     effects.ignore("SetServerFeatures"),
     staysPut(SESSION),

@@ -1,16 +1,19 @@
 import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef } from "react"
 import { createPortal } from "react-dom"
+import { useRouter } from "@tanstack/react-router"
 import { useShallow } from "zustand/react/shallow"
 
 import { useBrowserDiscovery } from "@/browser/discovery"
 import type { BrowserTab } from "@/browser/page"
 import { CloseTabsDialog } from "@/center/close-tabs"
 import { CenterContext, useCenter } from "@/center/context"
-import { activeTab, groupOf, type CenterTab, type LayoutNode, type TabId } from "@/center/model"
+import { activeTab, focusedSession, groupOf, type CenterTab, type ChatTab, type LayoutNode, type TabId } from "@/center/model"
 import { TabGroupView } from "@/center/tab-group"
-import { MainPane } from "@/components/main-pane"
+import { ChatPane } from "@/chat/chat-pane"
+import { MainPane, NewChat } from "@/components/main-pane"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
 import { nodeOf } from "@/lib/node"
+import { routedSession, useLeaveSession, useOpenSession } from "@/router"
 import { linkedMachines, servesTerminals, useApp } from "@/store"
 
 const TerminalView = lazy(() => import("@/terminal/terminal-view").then((module) => ({ default: module.TerminalView })))
@@ -80,6 +83,22 @@ function TerminalContent({ tab, focused }: { tab: Extract<CenterTab, { kind: "te
   )
 }
 
+/** A chat tab's session, loaded once its tab shows when the address does
+ * not name it. */
+function ChatContent({ tab, shown }: { tab: ChatTab; shown: boolean }) {
+  const online = useApp((state) => state.connection === "online")
+  const loaded = useApp((state) => state.sessions[tab.session] !== undefined)
+  const openInBackground = useApp((state) => state.openInBackground)
+  useEffect(() => {
+    if (shown && online && !loaded) openInBackground({ id: tab.session, cwd: null, title: null, node: tab.node, instance: tab.instance })
+  }, [shown, online, loaded, tab, openInBackground])
+  return (
+    <MainPane>
+      <ChatPane sessionId={tab.session} />
+    </MainPane>
+  )
+}
+
 function BrowserContent({ id, tab }: { id: TabId; tab: BrowserTab }) {
   const online = useApp((state) => state.connection === "online")
   if (!online) return <p className={LOADING}>Sign in to open the browser.</p>
@@ -100,7 +119,13 @@ function TabContent({ id }: { id: TabId }) {
   if (tab === undefined) return null
   switch (tab.kind) {
     case "chat":
-      return <MainPane />
+      return <ChatContent tab={tab} shown={shown} />
+    case "chat-new":
+      return (
+        <MainPane>
+          <NewChat placement={{ bind: id }} node={tab.node} cwd={tab.cwd} />
+        </MainPane>
+      )
     case "change-request":
       return <Suspense fallback={<p className={LOADING}>Loading pull request…</p>}><ChangeRequestTab id={id} tab={tab} shown={shown} /></Suspense>
     case "terminal":
@@ -142,7 +167,24 @@ function TabContent({ id }: { id: TabId }) {
   }
 }
 
-/** The tabs beside the chat: terminals, browser pages and the chat itself,
+/** Keeps the address on the session of the chat focused last. The address
+ * a page loads with wins over the chat this browser last focused. */
+function useChatRoute() {
+  const router = useRouter()
+  const session = useApp((state) => focusedSession(state.center))
+  const openSession = useOpenSession()
+  const leaveSession = useLeaveSession()
+  const loaded = useRef(false)
+  useEffect(() => {
+    const first = !loaded.current
+    loaded.current = true
+    if (first && routedSession(router) !== null) return
+    if (session === null) leaveSession()
+    else openSession(session)
+  }, [session])
+}
+
+/** The tabs beside the chat: terminals, browser pages and chats,
  * in panes split and sized as this browser last left them. On a narrow
  * screen, `flat` shows every pane's tabs in one. */
 export function CenterArea({ flat = false }: { flat?: boolean }) {
@@ -179,6 +221,7 @@ export function CenterArea({ flat = false }: { flat?: boolean }) {
     }
   }, [ids])
   useBrowserDiscovery()
+  useChatRoute()
   return (
     <CenterContext.Provider value={context}>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">

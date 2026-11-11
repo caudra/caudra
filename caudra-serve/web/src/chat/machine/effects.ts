@@ -2,6 +2,7 @@ import type { AvailableCommand, ContentBlock } from "@agentclientprotocol/sdk"
 
 import type { AskAnswer } from "@/acp/connection"
 import type { QueuedDelivery } from "@/acp/controls"
+import type { ChatPlacement } from "@/center/model"
 import type { RequestId } from "@/chat/types"
 import type { ModelCatalog } from "@/composer/catalog"
 import type { NodeId } from "@/lib/node"
@@ -51,7 +52,9 @@ export type Effect =
   | { type: "RefreshQueue"; sessionId: string }
   | { type: "RefreshSessions" }
   | { type: "RefreshProjects"; cwd?: string; node?: NodeId }
-  | { type: "WriteRoute"; sessionId: string }
+  /** Names the session in the address and shows its chat as `placement` says. */
+  | { type: "ShowSession"; sessionId: string; placement: ChatPlacement }
+  | { type: "CloseChat"; sessionId: string }
   | { type: "Attribute"; sessionId: string; messageId: string; label: string }
   | { type: "SetCommands"; sessionId: string; commands: AvailableCommand[] }
   | { type: "SetServerFeatures"; features: string[] }

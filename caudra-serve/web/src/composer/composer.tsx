@@ -599,7 +599,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
             </Button>
           )}
           <McpPicker open={mcpOpen} onOpenChange={setMcpOpen} listing={resources} pick={(target) => void attachResource(target)} />
-          <Pickers options={session.configOptions} omitted={session.configOmitted} ready={ready} />
+          <Pickers sessionId={session.id} options={session.configOptions} omitted={session.configOmitted} ready={ready} />
           {running && locked === null && (
             <>
               <select
@@ -616,7 +616,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
                 type="button"
                 variant="outline"
                 className="size-11 shrink-0"
-                onClick={stop}
+                onClick={() => stop(session.id)}
                 disabled={!ready}
                 data-testid="stop"
                 aria-label="Stop"

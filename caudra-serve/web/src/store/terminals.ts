@@ -1,6 +1,6 @@
 import type { StateCreator } from "zustand/vanilla"
 
-import { tabId, type CenterTab } from "@/center/model"
+import { chatTabId, groupOf, tabId, type CenterTab, type GroupId } from "@/center/model"
 import type { ChatSession } from "@/chat/types"
 import { actionLogEnabled } from "@/lib/action-log"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
@@ -66,11 +66,11 @@ export interface TerminalsState {
   hearTerminals: (node: NodeId, terminals: TerminalInfo[]) => void
   /** Starts a terminal in `cwd` on `node`, the server's own unless given,
    * running the server's Caudra on session `resume` when there is one, and
-   * shows it in a tab. */
-  openTerminal: (cwd: string, resume?: string, node?: NodeId) => Promise<void>
+   * shows it in a tab, in pane `group` when given. */
+  openTerminal: (cwd: string, resume?: string, node?: NodeId, group?: GroupId) => Promise<void>
   closeTerminal: (id: number, node?: NodeId) => Promise<void>
   /** Opens the session in Caudra's terminal UI in a new terminal, once the
-   * chat here let go of it. */
+   * chat here let go of it, in the pane its chat tab was in. */
   openInTerminal: (sessionId: string) => Promise<void>
   /** Streams `node`'s terminal `id` to `screen` until the link is disposed,
    * in the mode [`terminalMode`] starts it in. */
@@ -249,11 +249,11 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
       terminalError: null,
       refreshTerminals,
       hearTerminals,
-      openTerminal: async (cwd, resume, node = SELF_NODE) => {
+      openTerminal: async (cwd, resume, node = SELF_NODE, group) => {
         try {
           const terminal = await api(node).open(cwd, resume)
           set({ terminals: [...get().terminals, terminal], terminalError: null })
-          get().openCenterTab(terminalTab(terminal.id, node), { focus: true })
+          get().openCenterTab(terminalTab(terminal.id, node), { group, focus: true })
         } catch (error) {
           set({ terminalError: message(error) })
         }
@@ -274,6 +274,7 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
         if (session === undefined || session.cwd === null || terminalRefusal(get(), session) !== null) {
           return
         }
+        const group = groupOf(get().center, chatTabId(sessionId))
         try {
           if (session.readiness === "ready") {
             await get().release(sessionId)
@@ -282,7 +283,7 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
           set({ terminalError: message(error) })
           return
         }
-        await get().openTerminal(session.cwd, sessionId)
+        await get().openTerminal(session.cwd, sessionId, SELF_NODE, group)
       },
       linkTerminal: (id, screen, node = SELF_NODE) =>
         new TerminalLink(id, screen, {

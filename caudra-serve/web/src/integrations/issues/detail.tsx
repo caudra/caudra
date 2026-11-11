@@ -14,7 +14,6 @@ export const ATTACHMENT_REFUSED = "Caudra started the session. The issue is too 
 export function IssueDetailPane({ connection, issueKey, repo, close, onBusyChange }: { connection: string; issueKey: string; repo?: string; close: () => void; onBusyChange: (busy: boolean) => void }) {
   const client = useApp(state => state.integrationsClient)
   const attach = useApp(state => state.addAttachments)
-  const open = useApp(state => state.openCenterTab)
   const router = useRouter()
   const load = useCallback(() => client.issue(connection, issueKey, repo), [client, connection, issueKey, repo])
   const { data, error, refresh } = useIntegrationRead(load)
@@ -32,7 +31,6 @@ export function IssueDetailPane({ connection, issueKey, repo, close, onBusyChang
         <Button variant="ghost" disabled={busy} onClick={() => setCreating(false)}>Back to issue</Button>
         <Suspense fallback={<p role="status">Loading session options…</p>}><NewSession onBusyChange={value => { setBusy(value); onBusyChange(value) }} complete={id => {
           const added = attach(id, [textAttachment(data.key, issueText(data))])
-          open({ kind: "chat" }, { focus: true })
           void router.navigate({ to: "/sessions/$sessionId", params: { sessionId: id }, search: { panel: "chat" } })
           if (added) close()
           else { setCreating(false); setAttachmentError(new Error(ATTACHMENT_REFUSED)) }

@@ -3,6 +3,7 @@ import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 
+import type { ChatPlacement } from "@/center/model"
 import { SidebarProvider } from "@/components/ui/sidebar"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import { undoHistory } from "@/lib/undo"
@@ -24,6 +25,7 @@ import {
   SHOW_MORE,
 } from "@/sessions/session-list"
 import { selectedLabel } from "@/sessions/selection"
+import { OPEN_BESIDE, OPEN_IN_CHAT_TAB } from "@/sessions/session-actions"
 import { ARCHIVE_KEY, RENAME_KEY } from "@/sessions/session-row"
 import { titled, useOrganized, useTitleCount } from "@/sessions/use-organized"
 import { IN_TERMINAL, STOPPING, subagentsLabel } from "@/status/session-status"
@@ -57,6 +59,9 @@ const LOAD_TURNS = 50
 const MATCH_ROW = '[data-testid="match"]'
 const GROUP_LABEL = '[data-sidebar="group-label"]'
 const OTHER_NODE = nodeIdSchema.parse("o".repeat(43))
+const MIDDLE = 1
+const MAIN_GROUP = "main"
+const MENU_ITEM = '[role="menuitem"]'
 
 const listedIn = (id: string, cwd: string): ListedSession => ({
   id,
@@ -727,6 +732,35 @@ test("a click without Shift or Mod opens the session and drops what was picked",
 
   expect(open.mock.calls.map(([session]) => session.id)).toEqual(["s2"])
   expect(container.querySelector('[data-testid="selection"]')).toBeNull()
+})
+
+test("a middle click opens the session in a new tab", async () => {
+  const { store, row } = await listedRows()
+  const open = mock((_session: { id: string }, _placement?: ChatPlacement) => undefined)
+  act(() => store.setState({ open }))
+
+  act(() => {
+    row("s2").dispatchEvent(new MouseEvent("auxclick", { bubbles: true, button: MIDDLE }))
+  })
+
+  expect(open.mock.calls.map(([session, placement]) => [session.id, placement])).toEqual([["s2", "tab"]])
+})
+
+test.each<[string, ChatPlacement]>([
+  [OPEN_IN_CHAT_TAB, "tab"],
+  [OPEN_BESIDE, { split: "right", beside: MAIN_GROUP }],
+])("the row's menu item %s opens the session there", async (label, placement) => {
+  const { store, row } = await listedRows()
+  const open = mock((_session: { id: string }, _placement?: ChatPlacement) => undefined)
+  act(() => store.setState({ open }))
+
+  act(() => {
+    row("s2").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true }))
+  })
+  await loaded(document.body, MENU_ITEM)
+  click([...document.querySelectorAll(MENU_ITEM)].find((element) => element.textContent === label) ?? null)
+
+  expect(open.mock.calls.map(([session, placed]) => [session.id, placed])).toEqual([["s2", placement]])
 })
 
 function Title() {

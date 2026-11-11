@@ -253,6 +253,7 @@ test("a permission answered as its session was released is shown when the reopen
     message({ type: "ReleasedSession", request: RELEASE, sessionId: SESSION }),
     effects.resolve("CloseSession", ({ request }) => ({ type: "CloseAnswered", request, sessionId: SESSION })),
     effects.expect("Done", { request: RELEASE }),
+    effects.expect("CloseChat", { sessionId: SESSION }),
     ...alsoReady(SESSION),
     message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: permission() }),
     effects.expectExact([{ type: "ScheduleFlush" }]),

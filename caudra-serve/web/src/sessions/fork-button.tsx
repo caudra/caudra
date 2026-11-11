@@ -1,6 +1,7 @@
 import { XIcon } from "lucide-react"
 import { useContext, useState } from "react"
 
+import { CenterContext } from "@/center/context"
 import { CardContext } from "@/chat/cards"
 import { Button } from "@/components/ui/button"
 import { actionFailed } from "@/sessions/session-row"
@@ -16,6 +17,7 @@ export function ForkButton({ messageKey }: { messageKey: string }) {
 
 function Fork({ id, messageKey }: { id: string; messageKey: string }) {
   const forkSession = useApp((state) => state.forkSession)
+  const flat = useContext(CenterContext)?.flat ?? false
   const reachable = useApp((state) => machineReachable(state, sessionNode(state, id), id))
   const hidden = useApp((state) => withheld(state, id, FORK_FEATURE))
   const [busy, setBusy] = useState(false)
@@ -33,7 +35,7 @@ function Fork({ id, messageKey }: { id: string; messageKey: string }) {
       onClick={() => {
         if (!messageId) return
         setBusy(true)
-        void forkSession(id, messageId)
+        void forkSession(id, messageId, flat ? "tab" : undefined)
           .catch(actionFailed)
           .finally(() => setBusy(false))
       }}

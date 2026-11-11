@@ -11,7 +11,8 @@ import { StoreContext, type AppStore } from "@/store"
 const SESSION = "open-session"
 const OTHER = "other-session"
 const TERMINAL: CenterTab = { kind: "terminal", id: 1, node: SELF_NODE }
-const CHAT: CenterTab = { kind: "chat" }
+const CHAT: CenterTab = { kind: "chat", session: SESSION, node: SELF_NODE }
+const OTHER_CHAT: CenterTab = { kind: "chat", session: OTHER, node: SELF_NODE }
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -23,7 +24,6 @@ afterEach(() => document.body.replaceChildren())
 
 function state({ drafts = {}, tabs = [CHAT] }: { drafts?: Record<string, string>; tabs?: CenterTab[] } = {}) {
   return {
-    activeSessionId: SESSION,
     drafts: Object.fromEntries(Object.entries(drafts).map(([id, text]) => [id, { ...EMPTY_DRAFT, text }])),
     center: { tabs: Object.fromEntries(tabs.map((tab, index) => [`tab-${index}`, tab])) },
   }
@@ -45,8 +45,9 @@ function terminalScreen() {
 }
 
 test.each([
-  ["the open session has an unsent prompt", () => leaveNeedsAsking(state({ drafts: { [SESSION]: "half a thought" } }), null), true],
-  ["only another session has a prompt", () => leaveNeedsAsking(state({ drafts: { [OTHER]: "saved for later" } }), null), false],
+  ["a chat tab's session has an unsent prompt", () => leaveNeedsAsking(state({ drafts: { [SESSION]: "half a thought" } }), null), true],
+  ["a chat beside it has one", () => leaveNeedsAsking(state({ drafts: { [OTHER]: "half a thought" }, tabs: [CHAT, OTHER_CHAT] }), null), true],
+  ["only a session with no tab has a prompt", () => leaveNeedsAsking(state({ drafts: { [OTHER]: "saved for later" } }), null), false],
   ["the open session's prompt is blank", () => leaveNeedsAsking(state({ drafts: { [SESSION]: "  " } }), null), false],
   ["a terminal tab is open", () => leaveNeedsAsking(state({ tabs: [CHAT, TERMINAL] }), null), true],
   ["the focused field holds text", () => leaveNeedsAsking(state(), focusedField("input", "query")), true],

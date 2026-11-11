@@ -43,7 +43,7 @@ test.each([`user:${MESSAGE_ID}`, "prompt:unsaved-client-id"])(
         button.click()
       })
       if (messageKey.startsWith("user:"))
-        expect(fork).toHaveBeenCalledWith(SOURCE_SESSION, MESSAGE_ID)
+        expect(fork).toHaveBeenCalledWith(SOURCE_SESSION, MESSAGE_ID, undefined)
       else expect(fork).not.toHaveBeenCalled()
     } finally {
       await act(async () => root.unmount())

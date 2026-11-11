@@ -62,7 +62,7 @@ async function newBrowserTab(page: Page, phone: boolean) {
 
 /** Shows the chat tab, which lets the browser tab's viewer go. */
 async function showChat(page: Page) {
-  await page.getByRole("tab", { name: "Chat", exact: true }).click()
+  await page.getByTestId("chat-tab").click()
   await expect(page.getByRole("region", { name: "Built-in browser" })).toHaveCount(0)
 }
 

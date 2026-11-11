@@ -55,7 +55,7 @@ function startedNewSession(ctx: Ctx, msg: Extract<Msg, { type: "StartedNewSessio
   const key = keyOf(target)
   ctx.m.starts = {
     ...ctx.m.starts,
-    [msg.request]: { key, target, node: msg.node, cwd: msg.cwd, attempt: 1, sentOn: null, waiting: false, ...(msg.model === undefined ? {} : { model: msg.model }) },
+    [msg.request]: { key, target, node: msg.node, cwd: msg.cwd, placement: msg.placement, attempt: 1, sentOn: null, waiting: false, ...(msg.model === undefined ? {} : { model: msg.model }) },
   }
   if (openChannel(ctx.m, key) !== null) sendStart(ctx, msg.request)
   else kick(ctx, key, target)
@@ -78,7 +78,7 @@ function newSessionAnswered(ctx: Ctx, msg: Extract<Msg, { type: "NewSessionAnswe
   }
   ctx.m.activeSessionId = msg.sessionId
   ctx.m.chatError = null
-  emit(ctx, { type: "WriteRoute", sessionId: msg.sessionId })
+  emit(ctx, { type: "ShowSession", sessionId: msg.sessionId, placement: start.placement })
   emit(ctx, { type: "RefreshProjects", cwd: start.cwd, node: start.node })
   emit(ctx, { type: "Done", request: msg.request })
 }

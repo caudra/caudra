@@ -208,8 +208,8 @@ export function createComposerSlice(
           if (!state.queuePrompt(sessionId, promptBlocks(draft), delivery)) return false
         } else {
           const sent =
-            draft.attachments.length === 0 && state.activeSessionId === sessionId
-              ? state.send(draft.text)
+            draft.attachments.length === 0
+              ? state.send(sessionId, draft.text)
               : state.sendContent(sessionId, promptLabel(draft), promptBlocks(draft))
           if (!sent) return false
         }

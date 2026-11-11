@@ -37,13 +37,19 @@ function Omitted({ meta, groups = false }: { meta: unknown; groups?: boolean }) 
   )
 }
 
-function Picker({ option, ready }: { option: SelectOption; ready: boolean }) {
+interface PickerProps {
+  sessionId: string
+  option: SelectOption
+  ready: boolean
+}
+
+function Picker({ sessionId, option, ready }: PickerProps) {
   const setOption = useApp((state) => state.setOption)
   return (
     <Select
       value={option.currentValue}
       disabled={!ready}
-      onValueChange={(value) => void setOption(option.id, value)}
+      onValueChange={(value) => void setOption(sessionId, option.id, value)}
     >
       <SelectTrigger
         size="sm"
@@ -80,16 +86,16 @@ function Picker({ option, ready }: { option: SelectOption; ready: boolean }) {
   )
 }
 
-function ModelPicker({ option, ready }: { option: SelectOption; ready: boolean }) {
-  const node = useApp((state) => sessionNode(state, state.activeSessionId))
-  const instance = useApp((state) => state.activeSessionId === null ? undefined : state.sessions[state.activeSessionId]?.instance)
+function ModelPicker({ sessionId, option, ready }: PickerProps) {
+  const node = useApp((state) => sessionNode(state, sessionId))
+  const instance = useApp((state) => state.sessions[sessionId]?.instance)
   const catalog = useApp((state) => modelsOf(state, node, instance))
   const refreshModels = useApp((state) => state.refreshModels)
   const favoriteModel = useApp((state) => state.favoriteModel)
   const setOption = useApp((state) => state.setOption)
   const [open, setOpen] = useState(false)
   const [search, setSearch] = useState("")
-  if (!catalog) return <Picker option={option} ready={ready} />
+  if (!catalog) return <Picker sessionId={sessionId} option={option} ready={ready} />
   const current = catalog.models.find((model) => model.id === option.currentValue)
   const groups = modelGroups(catalog, search)
   return (
@@ -135,7 +141,7 @@ function ModelPicker({ option, ready }: { option: SelectOption; ready: boolean }
                       variant={model.id === option.currentValue ? "secondary" : "ghost"}
                       className="h-auto min-h-11 min-w-0 flex-1 justify-start py-2 text-left"
                       onClick={() => {
-                        void setOption(MODEL_OPTION, model.id)
+                        void setOption(sessionId, MODEL_OPTION, model.id)
                         setOpen(false)
                       }}
                     >
@@ -172,23 +178,25 @@ function ModelPicker({ option, ready }: { option: SelectOption; ready: boolean }
   )
 }
 
-function Options({ options, ready }: { options: SessionConfigOption[]; ready: boolean }) {
+function Options({ sessionId, options, ready }: { sessionId: string; options: SessionConfigOption[]; ready: boolean }) {
   return PICKERS.flatMap((id) =>
     options.filter((option): option is SelectOption => option.id === id && option.type === "select")
   ).map((option) =>
     option.id === MODEL_OPTION ? (
-      <ModelPicker key={option.id} option={option} ready={ready} />
+      <ModelPicker key={option.id} sessionId={sessionId} option={option} ready={ready} />
     ) : (
-      <Picker key={option.id} option={option} ready={ready} />
+      <Picker key={option.id} sessionId={sessionId} option={option} ready={ready} />
     )
   )
 }
 
 export function Pickers({
+  sessionId,
   options,
   omitted,
   ready
 }: {
+  sessionId: string
   options: SessionConfigOption[]
   omitted: number | null
   ready: boolean
@@ -196,7 +204,7 @@ export function Pickers({
   return (
     <div className="min-w-0 flex-1">
       <div className="composer-wide-settings">
-        <Options options={options} ready={ready} />
+        <Options sessionId={sessionId} options={options} ready={ready} />
       </div>
       <Dialog>
         <DialogTrigger asChild>
@@ -214,7 +222,7 @@ export function Pickers({
           <DialogTitle>Session settings</DialogTitle>
           <DialogDescription>Changes apply to the next prompt.</DialogDescription>
           <div className="flex flex-col gap-3">
-            <Options options={options} ready={ready} />
+            <Options sessionId={sessionId} options={options} ready={ready} />
           </div>
         </DialogContent>
       </Dialog>

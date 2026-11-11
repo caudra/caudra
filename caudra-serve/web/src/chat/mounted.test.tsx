@@ -43,6 +43,7 @@ const noted = (reply: number) => `Reply ${reply} cites a source.[^1]\n\n[^1]: Th
 const FRAME_MS = 16
 const STREAMED_WINDOWS = 6
 const SESSION = "s1"
+const FOCUSED_SESSION = "s2"
 const DIR = "/proj"
 const DRAFT = "a prompt typed while the session loads"
 const PROMPT = '[data-testid="prompt"]'
@@ -291,7 +292,7 @@ describe("a transcript the reader follows", () => {
 
 describe("a session's composer", () => {
   /** A store showing session `SESSION` at `readiness`, whose sends `takes` decides. */
-  function sessionStore(readiness: Readiness, takes: (text: string) => boolean): AppStore {
+  function sessionStore(readiness: Readiness, takes: (sessionId: string, text: string) => boolean): AppStore {
     const store = createAppStore({
       fetch: async () => Response.json({}),
       storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -329,11 +330,11 @@ describe("a session's composer", () => {
   const sendDisabled = (container: HTMLElement) => container.querySelector<HTMLButtonElement>(SEND)!.disabled
 
   test("sends nothing and keeps the draft while the session loads, then sends it once", () => {
-    const send = mock((_: string) => true)
+    const send = mock((_session: string, _text: string) => true)
     const store = sessionStore("loading", send)
     const { container } = mount(
       <StoreContext.Provider value={store}>
-        <ChatPane intro={null} />
+        <ChatPane sessionId={SESSION} />
       </StoreContext.Provider>
     )
 
@@ -346,7 +347,7 @@ describe("a session's composer", () => {
     expect(sendDisabled(container)).toBe(false)
     enter(container)
 
-    expect(send.mock.calls).toEqual([[DRAFT]])
+    expect(send.mock.calls).toEqual([[SESSION, DRAFT]])
     expect(prompt(container)).toBe("")
   })
 
@@ -364,7 +365,7 @@ describe("a session's composer", () => {
       last_seen: null,
       revoked_at: null,
     }
-    const send = mock((_: string) => true)
+    const send = mock((_session: string, _text: string) => true)
     const store = sessionStore("ready", send)
     store.setState({
       sessions: { [SESSION]: { ...emptySession(SESSION, DIR, node), readiness: "ready" } },
@@ -373,7 +374,7 @@ describe("a session's composer", () => {
     })
     const { container } = mount(
       <StoreContext.Provider value={store}>
-        <ChatPane intro={null} />
+        <ChatPane sessionId={SESSION} />
       </StoreContext.Provider>
     )
 
@@ -386,22 +387,42 @@ describe("a session's composer", () => {
     enter(container)
 
     expect(container.querySelector('[data-testid="machine-notice"]')).toBeNull()
-    expect(send.mock.calls).toEqual([[DRAFT]])
+    expect(send.mock.calls).toEqual([[SESSION, DRAFT]])
   })
 
   test("keeps the draft when the store refuses the send", () => {
-    const send = mock((_: string) => false)
+    const send = mock((_session: string, _text: string) => false)
     const { container } = mount(
       <StoreContext.Provider value={sessionStore("ready", send)}>
-        <ChatPane intro={null} />
+        <ChatPane sessionId={SESSION} />
       </StoreContext.Provider>
     )
 
     type(container, DRAFT)
     enter(container)
 
-    expect(send.mock.calls).toEqual([[DRAFT]])
+    expect(send.mock.calls).toEqual([[SESSION, DRAFT]])
     expect(prompt(container)).toBe(DRAFT)
+  })
+
+  test("a chat beside the focused one sends to and stops its own session", () => {
+    const send = mock((_session: string, _text: string) => true)
+    const stop = mock((_session: string) => undefined)
+    const store = sessionStore("ready", send)
+    store.setState({ activeSessionId: FOCUSED_SESSION, stop })
+    const { container } = mount(
+      <StoreContext.Provider value={store}>
+        <ChatPane sessionId={SESSION} />
+      </StoreContext.Provider>
+    )
+
+    type(container, DRAFT)
+    enter(container)
+    act(() => store.setState({ sessions: { [SESSION]: { ...emptySession(SESSION, DIR), readiness: "ready", turn: { promptId: null } } } }))
+    click(container.querySelector(STOP))
+
+    expect(send.mock.calls).toEqual([[SESSION, DRAFT]])
+    expect(stop.mock.calls).toEqual([[SESSION]])
   })
 })
 
@@ -427,7 +448,7 @@ describe("a session another process holds", () => {
     })
     const { container } = mount(
       <StoreContext.Provider value={store}>
-        <ChatPane intro={null} />
+        <ChatPane sessionId={SESSION} />
       </StoreContext.Provider>
     )
     return { container, open, takeOver: store.getState().takeOver as ReturnType<typeof mock> }
@@ -530,7 +551,7 @@ describe("a session the server closed for a worktree removal", () => {
     })
     const { container } = mount(
       <StoreContext.Provider value={store}>
-        <ChatPane intro={null} />
+        <ChatPane sessionId={SESSION} />
       </StoreContext.Provider>
     )
     return { container, reopen }
@@ -646,7 +667,7 @@ describe("a picker whose list the host cut short", () => {
     })
     const { container } = mount(
       <StoreContext.Provider value={store}>
-        <ChatPane intro={null} />
+        <ChatPane sessionId={SESSION} />
       </StoreContext.Provider>
     )
     const trigger = container.querySelector(`[data-testid="picker-${MODEL_OPTION}"]`)!
@@ -673,7 +694,7 @@ describe("a picker whose list the host cut short", () => {
 
     const { container } = mount(
       <StoreContext.Provider value={store}>
-        <ChatPane intro={null} />
+        <ChatPane sessionId={SESSION} />
       </StoreContext.Provider>
     )
 

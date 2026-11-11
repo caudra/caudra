@@ -15,6 +15,7 @@ import {
   type SessionStatus,
   type StreamEvent,
 } from "@/events/stream"
+import { shownSessions } from "@/center/model"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import type { AppState } from "@/store"
 import { UNAUTHORIZED, type Fetch, type TokenStorage } from "@/store/shell"
@@ -111,7 +112,7 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
         const session = get().sessions[status.session]
         const owner = status.held_by
         if (!session || !owner || status.offline || session.instance !== undefined || status.session !== get().activeSessionId) continue
-        get().open({ id: session.id, cwd: session.cwd, title: session.title, node: owner.node, instance: owner.instance })
+        get().open({ id: session.id, cwd: session.cwd, title: session.title, node: owner.node, instance: owner.instance }, "route")
       }
     }
 
@@ -140,7 +141,7 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
         const finished =
           previous?.state === "working" &&
           (event.status.state === "idle" || event.status.state === "done") &&
-          state.activeSessionId !== event.status.session
+          !shownSessions(state.center).includes(event.status.session)
         set({ statuses: applied(state.statuses, event.status) })
         if (finished) unseen({ ...state.unseenSessions, [event.status.session]: true })
         routeOwners([event.status])

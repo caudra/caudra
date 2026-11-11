@@ -4,7 +4,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { CenterContext } from "@/center/context"
-import { CHAT_TAB, DEFAULT_LAYOUT, tabId, worktreeKey, type CenterTab, type TabId } from "@/center/model"
+import { FIRST_CHAT_TAB, DEFAULT_LAYOUT, tabId, worktreeKey, type CenterTab, type TabId } from "@/center/model"
 import { TabActionItems, useTabBindings } from "@/center/tab-menu"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { EVENTS_PATH } from "@/events/stream"
@@ -96,10 +96,10 @@ test("a file tab's menu groups close, copy, files, pin and split, with hints", a
 
   expect(entries()).toEqual([
     "Close tab (alt+w)",
-    "Close others (1 tab)",
+    "Close others (2 tabs)",
     "Close to the right (1 tab)",
-    "Close saved (2 tabs)",
-    "Close all (2 tabs · alt+shift+w)",
+    "Close saved (3 tabs)",
+    "Close all (3 tabs · alt+shift+w)",
     SEPARATOR,
     "Copy path (alt+shift+c)",
     "Copy relative path (mod+alt+shift+c)",
@@ -126,23 +126,24 @@ test("Open changes opens the file's working tree diff", async () => {
   expect(store.getState().center.tabs[tabId({ kind: "diff", ...WORKTREE, path: CHANGED, target: "working" })]).toBeDefined()
 })
 
-test("the chat's menu offers no Close tab, and notes that bulk closing skips pinned tabs", async () => {
+test("a chat's menu closes it like any tab, and notes that bulk closing skips pinned tabs", async () => {
   const store = setup()
   store.getState().pinCenterTab(tabId(file(OTHER)))
-  await openMenu(store, CHAT_TAB)
+  await openMenu(store, FIRST_CHAT_TAB)
 
-  expect(entries().slice(0, 7)).toEqual([
+  expect(entries().slice(0, 8)).toEqual([
+    "Close tab (alt+w)",
     "Close others (1 tab)",
     "Close to the right (1 tab)",
-    "Close saved (1 tab)",
-    "Close all (1 tab · alt+shift+w)",
+    "Close saved (2 tabs)",
+    "Close all (2 tabs · alt+shift+w)",
     "Skips pinned tabs",
     SEPARATOR,
     "Pin tab (alt+shift+p)",
   ])
   await act(async () => item("Close all").click())
 
-  expect(Object.keys(store.getState().center.tabs).sort()).toEqual([CHAT_TAB, tabId(file(OTHER))].sort())
+  expect(Object.keys(store.getState().center.tabs)).toEqual([tabId(file(OTHER))])
 })
 
 async function shortcut(store: AppStore, keys: string) {

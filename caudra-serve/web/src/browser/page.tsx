@@ -13,7 +13,7 @@ import {
   XIcon
 } from "lucide-react"
 import { Annotator } from "@/annotate/annotator"
-import { CHAT_TAB, type CenterTab, type TabId } from "@/center/model"
+import { chatTabId, type CenterTab, type TabId } from "@/center/model"
 import type { Context } from "@/composer/draft"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { usePhoneLayout } from "@/hooks/use-mobile"
@@ -93,7 +93,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
         label: "Open chat",
         onClick: () => {
           openSession(to.id)
-          focusTab(CHAT_TAB)
+          focusTab(chatTabId(to.id))
         }
       }
     })

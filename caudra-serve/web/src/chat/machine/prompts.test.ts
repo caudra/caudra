@@ -52,7 +52,7 @@ const busy = effects.resolve("NewSession", ({ channel }) => ({ type: "NewSession
 /** A new session the server refused as busy every time it was asked for. */
 function gaveUp(): ChatStep[] {
   return [
-    message({ type: "StartedNewSession", request: START, cwd: DIR, node: SELF }),
+    message({ type: "StartedNewSession", request: START, cwd: DIR, node: SELF, placement: "tab" }),
     opens(SELF),
     effects.ignore("SetServerFeatures"),
     ...Array.from({ length: TRY_AGAIN_ATTEMPTS - 1 }, (_, index) => [busy, effects.resolve("StartTimer", ({ then }) => then, { ms: tryAgainDelay(index + 1) })]).flat(),
@@ -153,7 +153,7 @@ test("a prompt during a turn steers it, showing nothing until the server echoes 
 test("a new session the instance cannot start yet is asked for again, then shows", () => {
   chatStory(
     given(),
-    message({ type: "StartedNewSession", request: START, cwd: DIR, node: SELF }),
+    message({ type: "StartedNewSession", request: START, cwd: DIR, node: SELF, placement: "tab" }),
     opens(SELF),
     effects.ignore("SetServerFeatures"),
     effects.resolve("NewSession", ({ channel }) => ({ type: "NewSessionFailed", request: START, channel, error: { code: TRY_AGAIN, message: "busy" } })),
@@ -161,7 +161,7 @@ test("a new session the instance cannot start yet is asked for again, then shows
     effects.resolve("NewSession", () => ({ type: "NewSessionAnswered", request: START, sessionId: NEW_SESSION, configOptions: [], meta: undefined }), { cwd: DIR }),
     effects.expectExact([
       { type: "ReceiveSessionMeta", sessionId: NEW_SESSION, meta: undefined },
-      { type: "WriteRoute", sessionId: NEW_SESSION },
+      { type: "ShowSession", sessionId: NEW_SESSION, placement: "tab" },
       { type: "RefreshProjects", cwd: DIR, node: SELF },
       { type: "Done", request: START },
     ]),
@@ -176,7 +176,7 @@ test("a new session the instance cannot start yet is asked for again, then shows
 test("a new session waiting to be asked for again is asked on the next socket when this one drops", () => {
   chatStory(
     given(),
-    message({ type: "StartedNewSession", request: START, cwd: DIR, node: SELF }),
+    message({ type: "StartedNewSession", request: START, cwd: DIR, node: SELF, placement: "tab" }),
     opens(SELF),
     effects.ignore("SetServerFeatures"),
     effects.resolve("NewSession", ({ channel }) => ({ type: "NewSessionFailed", request: START, channel, error: { code: TRY_AGAIN, message: "busy" } })),
@@ -205,7 +205,7 @@ test.each([
 ])("a new session opens on %s", (_, chosen) => {
   chatStory(
     given(),
-    message({ type: "StartedNewSession", request: START, cwd: DIR, node: SELF, ...(chosen === undefined ? {} : { model: chosen }) }),
+    message({ type: "StartedNewSession", request: START, cwd: DIR, node: SELF, placement: "tab", ...(chosen === undefined ? {} : { model: chosen }) }),
     opens(SELF),
     effects.ignore("SetServerFeatures"),
     effects.expectExact([{ type: "NewSession", key: SELF, channel: 1, request: START, cwd: DIR, ...(chosen === undefined ? {} : { model: chosen }) }])
@@ -215,13 +215,13 @@ test.each([
 test("a new session the server is too busy to start opens once it can, waiting longer each time", () => {
   chatStory(
     given(),
-    message({ type: "StartedNewSession", request: START, cwd: DIR, node: SELF }),
+    message({ type: "StartedNewSession", request: START, cwd: DIR, node: SELF, placement: "tab" }),
     opens(SELF),
     effects.ignore("SetServerFeatures"),
     ...[1, 2].flatMap((attempt) => [busy, effects.resolve("StartTimer", ({ then }) => then, { ms: tryAgainDelay(attempt) })]),
     effects.resolve("NewSession", () => ({ type: "NewSessionAnswered", request: START, sessionId: NEW_SESSION, configOptions: [], meta: undefined })),
     effects.expect("Done", { request: START }),
-    effects.ignore("ReceiveSessionMeta", "WriteRoute", "RefreshProjects"),
+    effects.ignore("ReceiveSessionMeta", "ShowSession", "RefreshProjects"),
     model((current) => {
       expect(current).toMatchObject({ activeSessionId: NEW_SESSION, chatError: null })
       expect(current.sessions[NEW_SESSION]!.readiness).toBe("ready")
@@ -241,8 +241,8 @@ test("a new session that could not start stops saying why once a session opens",
   chatStory(
     given(),
     ...gaveUp(),
-    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null } }),
-    effects.expect("WriteRoute"),
+    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null }, placement: "retarget" }),
+    effects.expect("ShowSession"),
     model((current) => expect(current.chatError).toBeNull()),
     loads(SESSION),
     effects.ignore(...LOAD_SIDE_EFFECTS),

@@ -20,6 +20,9 @@ import { FORK_FEATURE } from "@/acp/composer"
 import { machineReachable, useApp, withheld } from "@/store"
 import { copyText } from "@/lib/clipboard"
 
+export const OPEN_IN_CHAT_TAB = "Open in new chat tab"
+export const OPEN_BESIDE = "Open to the side"
+const OPEN_IN_BROWSER_TAB = "Open in new browser tab"
 const MENU_ITEM =
   "flex min-h-11 cursor-default items-center rounded-sm px-3 text-sm outline-none focus:bg-accent data-disabled:opacity-40"
 
@@ -38,6 +41,8 @@ export default function SessionActions({
 }) {
   const change = useApp((state) => state.changeSession)
   const fork = useApp((state) => state.forkSession)
+  const open = useApp((state) => state.open)
+  const pane = useApp((state) => state.center.activeGroup)
   const reorder = useApp((state) => state.reorderPin)
   const listed = useApp((state) => state.listed)
   const busy = useApp((state) => state.sessionActionBusy)
@@ -116,6 +121,21 @@ export default function SessionActions({
           >
             <DropdownMenu.Item
               className={MENU_ITEM}
+              onSelect={() => {
+                open(session, "tab")
+                if (isMobile) setOpenMobile(false)
+              }}
+            >
+              {OPEN_IN_CHAT_TAB}
+            </DropdownMenu.Item>
+            {!isMobile && (
+              <DropdownMenu.Item className={MENU_ITEM} onSelect={() => open(session, { split: "right", beside: pane })}>
+                {OPEN_BESIDE}
+              </DropdownMenu.Item>
+            )}
+            <DropdownMenu.Separator className="my-1 h-px bg-border" />
+            <DropdownMenu.Item
+              className={MENU_ITEM}
               disabled={blocked}
               onSelect={() =>
                 void change(
@@ -170,7 +190,7 @@ export default function SessionActions({
                 className={MENU_ITEM}
                 disabled={!reachable}
                 onSelect={() => {
-                  void fork(session.id)
+                  void fork(session.id, undefined, isMobile ? "tab" : undefined)
                     .then(() => {
                       if (isMobile) setOpenMobile(false)
                     })
@@ -193,7 +213,7 @@ export default function SessionActions({
             </DropdownMenu.Item>
             <DropdownMenu.Item asChild className={MENU_ITEM}>
               <a href={href} target="_blank" rel="noopener noreferrer">
-                Open in new tab
+                {OPEN_IN_BROWSER_TAB}
               </a>
             </DropdownMenu.Item>
           </DropdownMenu.Content>

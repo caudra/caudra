@@ -5,7 +5,9 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { attachmentsWaiting } from "@/browser/target"
 import { CenterArea } from "@/center/center-area"
-import { CHAT_TAB, tabId } from "@/center/model"
+import { chatTab, chatTabId, FIRST_CHAT_TAB, tabId } from "@/center/model"
+import { sessionTitle } from "@/chat/chat-pane"
+import { emptySession } from "@/chat/reducer"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { contextAttachment } from "@/composer/draft"
 import { SELF_NODE } from "@/lib/node"
@@ -18,9 +20,12 @@ const PANE = '[data-testid="center-pane"]'
 const TAB = '[role="tab"]'
 const SIGN_IN = '[data-testid="sign-in"]'
 const SESSION = "s1"
+const OTHER = "s2"
+const DIR = "/project"
 const PINNED = '[data-testid="pinned-tabs"]'
 const UNPIN = '[data-testid="unpin-tab"]'
 const MIDDLE = 1
+const CHAT = '[data-testid="chat"]'
 const PANEL_TOGGLE = '[aria-label="Open right panel"]'
 
 declare global {
@@ -78,7 +83,7 @@ test("one pane shows its tabs, and only the chosen one's content", async () => {
 
   const panes = document.querySelectorAll(PANE)
   expect(panes).toHaveLength(1)
-  expect(tabNames(panes[0]!)).toEqual(["Chat", "Terminal", "Terminal"])
+  expect(tabNames(panes[0]!)).toEqual(["New chat", "Terminal", "Terminal"])
   expect(document.querySelector(SIGN_IN)!.closest("[hidden]")).toBeNull()
 })
 
@@ -97,15 +102,35 @@ test("a split shows two panes and moves the content without remounting it", asyn
   await mount(store)
   const chat = document.querySelector(SIGN_IN)
 
-  await act(async () => store.getState().splitCenterTab("chat", "main", "right"))
+  await act(async () => store.getState().splitCenterTab(FIRST_CHAT_TAB, "main", "right"))
 
   const panes = document.querySelectorAll(PANE)
   expect(panes).toHaveLength(2)
   expect(tabNames(panes[0]!)).toEqual(["Terminal", "Terminal"])
-  expect(tabNames(panes[1]!)).toEqual(["Chat"])
+  expect(tabNames(panes[1]!)).toEqual(["New chat"])
   expect(panes[1]!.getAttribute("aria-label")).toBe("Pane 2")
   expect(document.querySelector(SIGN_IN)).toBe(chat)
   expect(panes[1]!.contains(chat)).toBe(true)
+})
+
+test("two chats sit side by side, each showing its own session", async () => {
+  const store = signedOutStore()
+  store.setState({
+    connection: "online",
+    refreshTerminals: async () => undefined,
+    refresh: async () => undefined,
+    reached: () => undefined,
+    sessions: Object.fromEntries([SESSION, OTHER].map((id) => [id, { ...emptySession(id, DIR), readiness: "ready" as const }])),
+  })
+  store.getState().openCenterTab(chatTab(SESSION, SELF_NODE))
+  store.getState().openCenterTab(chatTab(OTHER, SELF_NODE))
+  store.getState().splitCenterTab(chatTabId(OTHER), "main", "right")
+  store.getState().focusCenterTab(chatTabId(SESSION))
+  await mount(store)
+
+  const shownChats = (pane: Element) =>
+    [...pane.querySelectorAll(CHAT)].filter((chat) => chat.closest("[hidden]") === null).map((chat) => chat.getAttribute("data-session-id"))
+  expect([...document.querySelectorAll(PANE)].map(shownChats)).toEqual([[SESSION], [OTHER]])
 })
 
 test.each<["right" | "bottom" | "left" | "top", number]>([
@@ -118,7 +143,7 @@ test.each<["right" | "bottom" | "left" | "top", number]>([
   await mount(store)
   expect(document.querySelectorAll(PANEL_TOGGLE)).toHaveLength(1)
 
-  await act(async () => store.getState().splitCenterTab("chat", "main", edge))
+  await act(async () => store.getState().splitCenterTab(FIRST_CHAT_TAB, "main", edge))
 
   const panes = [...document.querySelectorAll(PANE)]
   expect(panes.map((pane) => pane.querySelector(PANEL_TOGGLE) !== null)).toEqual([corner === 0, corner === 1])
@@ -151,12 +176,14 @@ test("the chat tab counts the attachments waiting in the open chat while another
   const store = signedOutStore()
   const attachments = ["#save", "#cancel"].map((label) => contextAttachment({ label, text: label }))
   store.getState().setDraft(SESSION, { text: "", attachments })
-  await mount(store, false, `/sessions/${SESSION}`)
-  const chat = () => document.querySelectorAll<HTMLElement>(TAB)[0]!
+  store.getState().openCenterTab(chatTab(SESSION, SELF_NODE))
+  store.getState().focusCenterTab(chatTabId(SESSION))
+  await mount(store)
+  const chat = () => document.querySelector<HTMLElement>(`[data-tab-id="${chatTabId(SESSION)}"] ${TAB}`)!
   expect(chat().getAttribute("aria-label")).toBeNull()
 
   await act(async () => store.getState().focusCenterTab(tabId(FIRST)))
-  expect(chat().getAttribute("aria-label")).toBe(`Chat, ${attachmentsWaiting(attachments.length)}`)
+  expect(chat().getAttribute("aria-label")).toBe(`${sessionTitle({ title: null })}, ${attachmentsWaiting(attachments.length)}`)
 
   await act(async () => chat().click())
   expect(chat().getAttribute("aria-label")).toBeNull()
@@ -175,7 +202,7 @@ test("pinned tabs lead the bar, and their pin button unpins them", async () => {
   await act(async () => document.querySelector<HTMLElement>(UNPIN)!.click())
 
   expect(document.querySelector(PINNED)).toBeNull()
-  expect(store.getState().center.groups.main).toMatchObject({ tabs: [tabId(SECOND), CHAT_TAB, tabId(FIRST)] })
+  expect(store.getState().center.groups.main).toMatchObject({ tabs: [tabId(SECOND), FIRST_CHAT_TAB, tabId(FIRST)] })
   expect(store.getState().center.groups.main!.pinned).toBeUndefined()
 })
 
@@ -202,7 +229,7 @@ test("a narrow screen shows every pane's tabs in one", async () => {
 
   const panes = document.querySelectorAll(PANE)
   expect(panes).toHaveLength(1)
-  expect(tabNames(panes[0]!)).toEqual(["Chat", "Terminal", "Terminal"])
+  expect(tabNames(panes[0]!)).toEqual(["New chat", "Terminal", "Terminal"])
 })
 
 test("a narrow screen keeps the first pane's pinned tabs in view", async () => {

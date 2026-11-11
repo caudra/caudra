@@ -177,7 +177,7 @@ test("shared previews in Files and chat, with themed auto-sized HTML", async ({
   ).toHaveCount(0)
 
   await page.goto(`${session}?panel=chat`)
-  await page.getByTestId("center-pane").getByRole("tab", { name: "Chat", exact: true }).click()
+  await page.getByTestId("center-pane").getByTestId("chat-tab").click()
   for (const extension of ["csv", "svg", "wav", "md"]) {
     await expandPreviews(page)
     await page

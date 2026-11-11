@@ -4,18 +4,18 @@ import { hasPrompt } from "@/composer/draft"
 import { textField } from "@/lib/word-delete"
 import { StoreContext, type AppState } from "@/store"
 
-/** Whether closing or reloading the page now likely comes from a slip, such as `Ctrl+W` meant to delete a word: the open
- * session has an unsent prompt, the focused field holds text, or a terminal is open. */
+/** Whether closing or reloading the page now likely comes from a slip, such as `Ctrl+W` meant to delete a word: a chat
+ * tab's session has an unsent prompt, the focused field holds text, or a terminal is open. */
 export function leaveNeedsAsking(
-  state: Pick<AppState, "activeSessionId" | "drafts"> & { center: Pick<AppState["center"], "tabs"> },
+  state: Pick<AppState, "drafts"> & { center: Pick<AppState["center"], "tabs"> },
   focused: Element | null
 ): boolean {
-  const draft = state.activeSessionId === null ? undefined : state.drafts[state.activeSessionId]
+  const tabs = Object.values(state.center.tabs)
   const field = textField(focused)
   return (
-    (draft !== undefined && hasPrompt(draft)) ||
+    tabs.some((tab) => tab.kind === "chat" && state.drafts[tab.session] !== undefined && hasPrompt(state.drafts[tab.session]!)) ||
     (field !== null && field.value !== "" && field.closest(".xterm") === null) ||
-    Object.values(state.center.tabs).some((tab) => tab.kind === "terminal")
+    tabs.some((tab) => tab.kind === "terminal")
   )
 }
 

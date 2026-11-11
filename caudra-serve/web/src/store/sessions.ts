@@ -158,7 +158,7 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
           sessionsApi(fetch, storage, nodeOf(row), row.instance).patch,
           get().sessions[row.id]?.readiness === "ready" ||
             get().statuses[row.id]?.holder === "server",
-          () => get().canRenameSession(),
+          () => get().canRenameSession(row.id),
           (params) => get().renameOpenSession(params)
         )
         get().sessionRenamed(row.id, title)

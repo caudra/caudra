@@ -3,7 +3,7 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { CHAT_TAB, tabId, worktreeKey, type CenterTab, type WorktreeTab } from "@/center/model"
+import { FIRST_CHAT_TAB, tabId, worktreeKey, type CenterTab, type WorktreeTab } from "@/center/model"
 import { EVENTS_PATH } from "@/events/stream"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { Worktree } from "@/projects/api"
@@ -170,7 +170,7 @@ test("the next changed file takes the diff's place and stays a preview", async (
   await act(async () => document.querySelector<HTMLButtonElement>(NEXT)!.click())
 
   const main = store.getState().center.groups.main!
-  expect(main.tabs).toEqual([CHAT_TAB, tabId(WORKING)])
+  expect(main.tabs).toEqual([FIRST_CHAT_TAB, tabId(WORKING)])
   expect(main.active).toBe(tabId(WORKING))
   expect(main.preview).toBe(tabId(WORKING))
 })

@@ -10,7 +10,7 @@ import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
 const exec = promisify(execFile)
 const TAB_LIMIT = 400
 const REDUCED_MOTION_MS = 1
-const DESKTOP_STOPS = ["Toggle Sidebar", "Search everything", "New session", "Open right panel", "Search sessions", "Settings", "Resize sidebar", "Chat", "New tab", "Tab actions", "Rename session", "Message", "Attach images"]
+const DESKTOP_STOPS = ["Toggle Sidebar", "Search everything", "New session", "Open right panel", "Search sessions", "Settings", "Resize sidebar", "New tab", "Tab actions", "Rename session", "Message", "Attach images"]
 const PHONE_STOPS = ["Toggle Sidebar", "Search everything", "New session", "Rename session", "Message", "Attach images", "Chat", "New tab", "Tab actions", "Files", "Changes", "Tasks"]
 
 type CspWindow = Window & { violations: string[] }
