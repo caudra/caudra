@@ -2,6 +2,7 @@
 //! peers, the consumer-group work it takes or gives back, the turn a lost item stops, and the
 //! registration itself as the session moves.
 
+use std::collections::HashMap;
 use std::mem;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use arc_swap::ArcSwap;
 use caudra_config::MessagingConfig;
+use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::StoredPeerControls;
 use event_listener::{Event, EventListener};
 use futures_lite::future;
@@ -21,8 +23,8 @@ use crate::headless::{Live, peer_name};
 use crate::peers::{PeerDescriptor, PeerHost, PeerSession};
 use crate::permissions::PermissionManager;
 
-/// What only a session's front end knows of whether its peer may take messages and work. The
-/// front end sets it, and the session's runtime tells its peers.
+/// What only a session's front end and its other controllers know of whether its peer may take
+/// messages and work. They set it, and the session's runtime tells its peers.
 #[derive(Clone, Default)]
 pub struct PeerHold(Arc<HoldState>);
 
@@ -30,6 +32,8 @@ pub struct PeerHold(Arc<HoldState>);
 struct HoldState {
     blocked: AtomicBool,
     paused: AtomicBool,
+    /// What each other controller holds, as `(blocked, paused)`, while it holds anything.
+    controllers: Mutex<HashMap<CaudraId, (bool, bool)>>,
     changed: Event,
 }
 
@@ -45,12 +49,35 @@ impl PeerHold {
         }
     }
 
-    fn blocked(&self) -> bool {
-        self.0.blocked.load(Ordering::Acquire)
+    /// [`Self::set`] for `controller`, other than the front end, until it sets neither.
+    pub fn hold(&self, controller: CaudraId, blocked: bool, paused: bool) {
+        let mut controllers = self.controllers();
+        let previous = if blocked || paused {
+            controllers.insert(controller, (blocked, paused))
+        } else {
+            controllers.remove(&controller)
+        };
+        drop(controllers);
+        if previous.unwrap_or_default() != (blocked, paused) {
+            self.0.changed.notify(usize::MAX);
+        }
     }
 
-    fn paused(&self) -> bool {
+    fn controllers(&self) -> MutexGuard<'_, HashMap<CaudraId, (bool, bool)>> {
+        self.0
+            .controllers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn blocked(&self) -> bool {
+        self.0.blocked.load(Ordering::Acquire)
+            || self.controllers().values().any(|(blocked, _)| *blocked)
+    }
+
+    pub(crate) fn paused(&self) -> bool {
         self.0.paused.load(Ordering::Acquire)
+            || self.controllers().values().any(|(_, paused)| *paused)
     }
 }
 

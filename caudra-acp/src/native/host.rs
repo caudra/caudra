@@ -10,10 +10,11 @@ use caudra_agent::context::ContextKey;
 use caudra_agent::native::WireSelectedMode;
 use caudra_agent::session::control::{
     AgentCommand, AsideAsk, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
-    CancelTarget, ClientSpend, ControlError, ControlReply, Controller, ForkedSession, GoalRequest,
-    LiveCommand, ModeModel, QueueAdmission, QueuePrompt, QueueRequest, QueuedMessage, Restored,
-    SessionCommand, SessionControl, SessionModel, SessionSettings, TaskGuideReceipt,
-    TaskGuideState, Transition, TransitionReceipt, UnsupportedControl,
+    CancelTarget, ClientSpend, ControlError, ControlReply, Controller, ControllerHold,
+    ForkedSession, GoalRequest, HoldChange, LiveCommand, ModeModel, QueueAdmission, QueuePrompt,
+    QueueRequest, QueuedMessage, Restored, SessionCommand, SessionControl, SessionModel,
+    SessionSettings, TaskGuideReceipt, TaskGuideState, Transition, TransitionReceipt,
+    UnsupportedControl,
 };
 use caudra_agent::session::query::{SessionQuery, ToolsPreviewSelection};
 use caudra_agent::types::Answerer;
@@ -28,9 +29,9 @@ use smol::future;
 
 use super::rpc::{
     OperationId, WireAgentCommand, WireAsideKind, WireAutomationSignal, WireAutopilotRequest,
-    WireClientSpend, WireControlError, WireMcpCommand, WireOperation, WireOperationStatus,
-    WireOutcome, WirePrompt, WireQuery, WireReply, WireRequest, WireRestored, WireResult,
-    WireTaskGuideState, WireTransition,
+    WireClientSpend, WireControlError, WireHold, WireMcpCommand, WireOperation,
+    WireOperationStatus, WireOutcome, WirePrompt, WireQuery, WireReply, WireRequest, WireRestored,
+    WireResult, WireTaskGuideState, WireTransition,
 };
 use crate::locked;
 
@@ -149,6 +150,8 @@ impl OperationRegistry {
 pub struct HostRpc {
     control: Arc<dyn SessionControl>,
     controller: Controller,
+    /// Which of the controller's attachments this is, which fences what it holds.
+    generation: u64,
     intents: Arc<dyn HostIntents>,
     operations: Arc<OperationRegistry>,
 }
@@ -157,21 +160,46 @@ impl HostRpc {
     pub fn new(
         control: Arc<dyn SessionControl>,
         controller: Controller,
+        generation: u64,
         intents: Arc<dyn HostIntents>,
         operations: Arc<OperationRegistry>,
     ) -> Self {
         Self {
             control,
             controller,
+            generation,
             intents,
             operations,
         }
     }
 
     /// Runs `requests` in the order they came, answering each on `replies` once it settled.
-    /// Ends when the link drops. An operation it already began runs on, and its outcome stays
-    /// for a status check.
+    /// Ends when the link drops, letting go of every hold the attachment has on the session.
+    /// An operation it already began runs on, and its outcome stays for a status check.
     pub async fn serve(&self, requests: Receiver<WireRequest>, replies: Sender<WireReply>) {
+        self.serve_requests(requests, replies).await;
+        let released =
+            self.request(|reply| SessionCommand::Queue(self.hold(HoldChange::Release, reply)));
+        if let Err(error) = released.await {
+            tracing::warn!(
+                ?error,
+                controller = %self.controller.id,
+                generation = self.generation,
+                "the session kept the holds of a dropped attachment"
+            );
+        }
+    }
+
+    fn hold(&self, change: HoldChange, reply: ControlReply<bool>) -> QueueRequest {
+        QueueRequest::ControllerHold {
+            controller: self.controller.id,
+            generation: self.generation,
+            change,
+            reply,
+        }
+    }
+
+    async fn serve_requests(&self, requests: Receiver<WireRequest>, replies: Sender<WireReply>) {
         while let Ok(WireRequest { op, operation }) = requests.recv_async().await {
             if !self.operations.take(op) {
                 tracing::warn!(
@@ -555,6 +583,9 @@ impl HostRpc {
             } => Box::pin(future::ready(Ok(WireOutcome::Flag {
                 value: self.intents.buffer_action(buffer_id, &action, row),
             }))),
+            WireOperation::ControllerHold { hold } => {
+                self.queue(|reply| self.hold(HoldChange::Set(hold.into()), reply), flag)
+            }
             WireOperation::QueueWithdraw => {
                 let controller = self.controller.id;
                 self.queue(
@@ -862,6 +893,19 @@ impl From<WireAutopilotRequest> for AutopilotRequest {
     }
 }
 
+impl From<WireHold> for ControllerHold {
+    fn from(hold: WireHold) -> Self {
+        match hold {
+            WireHold::NextTurn { ready } => Self::NextTurn(ready),
+            WireHold::AutomaticRuns { ready, heard } => Self::AutomaticRuns { ready, heard },
+            WireHold::AutomationDelivery { ready } => Self::AutomationDelivery(ready),
+            WireHold::Peer { blocked, paused } => Self::Peer { blocked, paused },
+            WireHold::Submissions { prompt, goal } => Self::Submissions { prompt, goal },
+            WireHold::Dispatch { allowed } => Self::Dispatch(allowed),
+        }
+    }
+}
+
 impl From<WireAgentCommand> for AgentCommand {
     fn from(command: WireAgentCommand) -> Self {
         match command {
@@ -932,13 +976,17 @@ mod tests {
     use strum::IntoEnumIterator;
     use test_case::test_case;
 
+    use caudra_agent::session::queue::queue;
+    use caudra_agent::session::session_queue::SessionQueue;
+
     use super::*;
     use crate::native::rpc::WireRestoreMode;
     use crate::native::{OperationLedger, Settled};
     use crate::test_support::OFFLINE_SPEC;
 
     const SESSION_COMMANDS: usize = 32;
-    const QUEUE_REQUESTS: usize = 14;
+    const QUEUE_REQUESTS: usize = 15;
+    const GENERATION: u64 = 3;
     const CONTROLLER_LABEL: &str = "remote laptop";
     const PROMPT: &str = "rename foo to bar";
     const TASK: &str = "task-1";
@@ -952,6 +1000,7 @@ mod tests {
     const RESTORE_NOTICE: &str = "Reverted 2 files";
     const QUERY_REVISION: u64 = 7;
     const PROVIDER: &str = "openai";
+    const HOLDS_KEPT: &str = "a dropped link must let go of its attachment's holds";
 
     /// How a session command or queue request reaches a remote controller.
     enum Row {
@@ -1145,6 +1194,9 @@ mod tests {
                 id,
                 expected_revision,
             }),
+            Kind::ControllerHold => Row::Remote(Op::ControllerHold {
+                hold: WireHold::NextTurn { ready: true },
+            }),
         }
     }
 
@@ -1251,6 +1303,7 @@ mod tests {
             let rpc = Arc::new(HostRpc::new(
                 Arc::new(control),
                 controller.clone(),
+                GENERATION,
                 Arc::new(Intents),
                 Arc::default(),
             ));
@@ -1358,6 +1411,17 @@ mod tests {
             }
         }
 
+        /// Answers the release of the holds of a link that dropped.
+        async fn answer_release(&self) {
+            let SessionCommand::Queue(QueueRequest::ControllerHold { change, reply, .. }) =
+                self.command().await
+            else {
+                panic!("{HOLDS_KEPT}");
+            };
+            assert_eq!(change, HoldChange::Release, "{HOLDS_KEPT}");
+            reply.send(Ok(true));
+        }
+
         fn answer_queue(&self, request: QueueRequest) {
             let admission = || QueueAdmission {
                 outcome: QueueOutcome::Refused(QueueRefusal::Busy),
@@ -1394,6 +1458,15 @@ mod tests {
                 | QueueRequest::Hold { reply, .. } => reply.send(Ok(true)),
                 QueueRequest::Pause { reply, .. } | QueueRequest::SetDelivery { reply, .. } => {
                     reply.send(Ok(()));
+                }
+                QueueRequest::ControllerHold {
+                    controller,
+                    generation,
+                    reply,
+                    ..
+                } => {
+                    assert_eq!((controller, generation), (self.controller.id, GENERATION));
+                    reply.send(Ok(true));
                 }
             }
         }
@@ -1585,6 +1658,7 @@ mod tests {
             drop(first);
             assert_eq!(ledger.dropped(), vec![request.op]);
             host.answer(command);
+            host.answer_release().await;
 
             let second = host.link();
             let checks = ledger.reconnected();
@@ -1608,6 +1682,53 @@ mod tests {
             );
             assert_eq!(ledger.unknown().count(), 0);
             assert!(host.session.is_empty(), "the check ran the operation again");
+        });
+    }
+
+    /// Lands a hold change that reached the session on `queue`, as a runtime does.
+    fn change_holds(command: SessionCommand, queue: &SessionQueue) {
+        let SessionCommand::Queue(QueueRequest::ControllerHold {
+            controller,
+            generation,
+            change,
+            reply,
+        }) = command
+        else {
+            panic!("{HOLDS_KEPT}");
+        };
+        reply.send(Ok(queue.change_holds(controller, generation, change)));
+    }
+
+    #[test]
+    fn a_dropped_link_lets_go_of_its_controllers_holds_only() {
+        smol::block_on(async {
+            let host = Host::new();
+            let queue = SessionQueue::new(queue().0, Arc::default(), Arc::new(|| None));
+            let staying = CaudraId::generate();
+            queue.allow_next_turn(staying, false);
+            let (requests, incoming) = flume::unbounded();
+            let (outgoing, replies) = flume::unbounded();
+            let rpc = Arc::clone(&host.rpc);
+            let served = smol::spawn(async move { rpc.serve(incoming, outgoing).await });
+            let mut ledger = OperationLedger::default();
+            requests
+                .send(ledger.begin(WireOperation::ControllerHold {
+                    hold: WireHold::NextTurn { ready: false },
+                }))
+                .expect("the host listens");
+            change_holds(host.command().await, &queue);
+            replies.recv_async().await.expect("the host replies");
+
+            drop(requests);
+            future::or(async { change_holds(host.command().await, &queue) }, served).await;
+            let held_by_the_other = queue.turn_held();
+            queue.allow_next_turn(staying, true);
+
+            assert!(
+                held_by_the_other,
+                "a dropped link let go of another controller's hold"
+            );
+            assert!(!queue.turn_held(), "{HOLDS_KEPT}");
         });
     }
 

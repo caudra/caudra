@@ -783,6 +783,12 @@ impl InteractiveHandle {
             QueueRequest::WithdrawController { controller, reply } => {
                 reply.send(Ok(queue.withdraw_controller(controller)));
             }
+            QueueRequest::ControllerHold {
+                controller,
+                generation,
+                change,
+                reply,
+            } => reply.send(Ok(queue.change_holds(controller, generation, change))),
             QueueRequest::Compact {
                 message_id,
                 controller,
@@ -804,15 +810,15 @@ impl InteractiveHandle {
                     QueuePrompt::Prepared(input) => *input,
                 };
                 let refusal = if input.is_blank() && !input.resume {
-                    Some(EMPTY_PROMPT_ERR)
+                    Some(EMPTY_PROMPT_ERR.into())
                 } else {
                     queue
                         .misses_plan_target(&input)
-                        .then_some(PLAN_TARGET_ERR)
+                        .then(|| PLAN_TARGET_ERR.into())
                         .or_else(|| self.front_end_refusal(Submitting::Prompt))
                 };
                 if let Some(refusal) = refusal {
-                    let refused = QueueRefusal::AdmissionBlocked(refusal.into());
+                    let refused = QueueRefusal::AdmissionBlocked(refusal);
                     self.reply_queue_admission(reply, Ok(QueueOutcome::Refused(refused)));
                     return;
                 }
@@ -1504,11 +1510,14 @@ impl InteractiveHandle {
         }
     }
 
-    /// Why the front end refuses `submitting` now. A tab's refusal reads its stop latch.
-    fn front_end_refusal(&self, submitting: Submitting) -> Option<&'static str> {
+    /// Why the front end or another controller refuses `submitting` now. A tab's refusal
+    /// reads its stop latch.
+    fn front_end_refusal(&self, submitting: Submitting) -> Option<String> {
         self.submission_refusal
             .as_ref()
             .and_then(|refusal| refusal(submitting))
+            .map(String::from)
+            .or_else(|| self.queue.controller_refusal(submitting))
     }
 
     /// Admits a goal as the TUI does. Idle, its kickoff is the prompt the session starts next.
@@ -1524,7 +1533,7 @@ impl InteractiveHandle {
             return GoalAdmission::Refused(QueueRefusal::Held);
         }
         if let Some(refusal) = self.front_end_refusal(Submitting::Goal) {
-            return GoalAdmission::Refused(QueueRefusal::AdmissionBlocked(refusal.into()));
+            return GoalAdmission::Refused(QueueRefusal::AdmissionBlocked(refusal));
         }
         let workflow = self.workflow();
         let busy = self.cancels.current().is_some()

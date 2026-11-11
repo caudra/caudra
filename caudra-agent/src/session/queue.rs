@@ -7,9 +7,11 @@
 //! nobody needs a separate "please stop" flag, and callers can't forget to
 //! set it.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
+use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{
     StoredImage, StoredMode, StoredPasteRange, StoredPromptAdmission, StoredQueuedPrompt,
 };
@@ -207,12 +209,20 @@ pub struct QueueReceiver {
     removals: RemovalSlot,
 }
 
-type SharedDispatchGuard = Arc<Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>>;
+/// What may hold the session's queued work: the guard its own front end installs, and every
+/// other controller that holds it now.
+#[derive(Default)]
+struct DispatchGuards {
+    local: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    held_by: HashSet<CaudraId>,
+}
+
+type SharedDispatchGuard = Arc<Mutex<DispatchGuards>>;
 
 fn guard_allows(guard: &SharedDispatchGuard) -> bool {
-    guard
-        .lock()
-        .is_ok_and(|guard| guard.as_ref().is_none_or(|guard| guard()))
+    guard.lock().is_ok_and(|guard| {
+        guard.held_by.is_empty() && guard.local.as_ref().is_none_or(|local| local())
+    })
 }
 
 type AdoptionSlot = Arc<Mutex<Adoption>>;
@@ -762,8 +772,21 @@ impl QueueSender {
     }
 
     pub fn set_dispatch_guard(&self, guard: Arc<dyn Fn() -> bool + Send + Sync>) {
-        if let Ok(mut slot) = self.dispatch_guard.lock() {
-            *slot = Some(guard);
+        if let Ok(mut guards) = self.dispatch_guard.lock() {
+            guards.local = Some(guard);
+        }
+    }
+
+    /// Holds queued work while `controller` says so, waking the dispatch once it lets go.
+    pub fn hold_dispatch(&self, controller: CaudraId, held: bool) {
+        let Ok(mut guards) = self.dispatch_guard.lock() else {
+            return;
+        };
+        if held {
+            guards.held_by.insert(controller);
+        } else if guards.held_by.remove(&controller) {
+            drop(guards);
+            self.queue.wake();
         }
     }
 

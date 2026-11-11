@@ -977,12 +977,21 @@ impl SessionRuntime {
             })),
             QueueRequest::WithdrawController { controller, reply } => {
                 let removed = self.app.withdraw_controller_prompts(controller);
-                queue.wake_dispatch();
+                self.handles.queue.release_holds(controller);
                 reply.send(Ok(QueueWithdrawal {
                     revision: queue.revision().get(),
                     removed,
                 }));
             }
+            QueueRequest::ControllerHold {
+                controller,
+                generation,
+                change,
+                reply,
+            } => reply.send(Ok(self
+                .handles
+                .queue
+                .change_holds(controller, generation, change))),
             QueueRequest::Compact {
                 message_id,
                 controller,

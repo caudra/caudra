@@ -226,9 +226,41 @@ pub enum WireOperation {
         id: QueueItemId,
         expected_revision: Option<u64>,
     },
+    /// Changes what the attachment holds of the session, until it changes it again or the
+    /// attachment ends.
+    ControllerHold {
+        hold: WireHold,
+    },
     /// Reads what the session's runtime holds, answered with the revision it read.
     Query {
         query: WireQuery,
+    },
+}
+
+/// What a controller holds of a session on facts only it knows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireHold {
+    NextTurn {
+        ready: bool,
+    },
+    AutomaticRuns {
+        ready: bool,
+        heard: Option<u64>,
+    },
+    AutomationDelivery {
+        ready: bool,
+    },
+    Peer {
+        blocked: bool,
+        paused: bool,
+    },
+    Submissions {
+        prompt: Option<String>,
+        goal: Option<String>,
+    },
+    Dispatch {
+        allowed: bool,
     },
 }
 

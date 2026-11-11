@@ -1578,6 +1578,42 @@ pub enum QueueRequest {
         expected_revision: Option<u64>,
         reply: ControlReply<bool>,
     },
+    /// Changes what `controller`'s attachment `generation` holds of the session. The reply
+    /// says whether it took effect: a change from an older attachment of the controller, or
+    /// from one that already let go, is ignored.
+    ControllerHold {
+        controller: CaudraId,
+        generation: u64,
+        change: HoldChange,
+        reply: ControlReply<bool>,
+    },
+}
+
+/// What a controller holds of a session on facts only it knows, set again whenever they change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControllerHold {
+    /// Whether the session's next queued turn may go.
+    NextTurn(bool),
+    /// Whether a run nobody prompted may go, as of the run start the controller `heard` of last.
+    AutomaticRuns { ready: bool, heard: Option<u64> },
+    /// Whether a `next` automation delivery may take its turn.
+    AutomationDelivery(bool),
+    /// Whether the session's peer holds what it is sent, or only starts no turn for it.
+    Peer { blocked: bool, paused: bool },
+    /// Why the controller refuses a person's prompt or goal now.
+    Submissions {
+        prompt: Option<String>,
+        goal: Option<String>,
+    },
+    /// Whether the session may start queued work.
+    Dispatch(bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HoldChange {
+    Set(ControllerHold),
+    /// Lets go of every hold, as the controller detaches or its link drops.
+    Release,
 }
 
 impl QueueRequest {
@@ -1614,7 +1650,8 @@ impl QueueRequest {
             | Self::WithdrawController { .. }
             | Self::Submit { .. }
             | Self::Compact { .. }
-            | Self::Pause { .. } => None,
+            | Self::Pause { .. }
+            | Self::ControllerHold { .. } => None,
         }
     }
 
@@ -1631,7 +1668,8 @@ impl QueueRequest {
             | Self::CancelEdit { reply, .. }
             | Self::Move { reply, .. }
             | Self::SetAdmission { reply, .. }
-            | Self::Hold { reply, .. } => reply.send(Err(error)),
+            | Self::Hold { reply, .. }
+            | Self::ControllerHold { reply, .. } => reply.send(Err(error)),
             Self::Pause { reply, .. } | Self::SetDelivery { reply, .. } => reply.send(Err(error)),
         }
     }

@@ -308,7 +308,11 @@ pub(super) async fn spawn_prepared_session(
     let session_queue = SessionQueue::new(queue_tx, Arc::clone(&generations), {
         let route = Arc::clone(&mode_route);
         Arc::new(move || route.mode.load_full().map(|mode| (*mode).clone()))
-    });
+    })
+    .holding(
+        params.tab.peer_hold.clone().unwrap_or_default(),
+        params.tab.client_automations.clone(),
+    );
     session_queue.sender().announce_removals({
         let removals = host_events.clone();
         Arc::new(move |removal: QueueRemoval| {
@@ -658,7 +662,7 @@ pub(super) async fn spawn_prepared_session(
                 PeerRegistrar {
                     host,
                     messaging: params.config.messaging.clone(),
-                    hold: params.tab.peer_hold.clone(),
+                    hold: Some(session_queue.peer_hold().clone()),
                     mode: assembler.shared_mode(),
                     permissions: Arc::clone(&permissions),
                     automations: live_automations.clone(),
