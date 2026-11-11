@@ -13,6 +13,7 @@ mod github;
 pub mod hub;
 pub mod integration;
 pub mod issues;
+mod jira;
 pub mod limits;
 pub mod model;
 pub mod registry;

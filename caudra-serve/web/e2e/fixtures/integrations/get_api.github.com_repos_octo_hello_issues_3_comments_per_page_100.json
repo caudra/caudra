@@ -1,0 +1,17 @@
+{
+  "status": 200,
+  "body": [
+    {
+      "id": 3101,
+      "node_id": "IC_kwDOhello3101",
+      "body": "French and German would cover most users.",
+      "user": {
+        "login": "ada",
+        "html_url": "https://github.com/ada"
+      },
+      "created_at": "2026-11-10T11:00:00Z",
+      "updated_at": "2026-11-10T11:00:00Z",
+      "html_url": "https://github.com/octo/hello/issues/3#issuecomment-3101"
+    }
+  ]
+}

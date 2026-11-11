@@ -16,8 +16,8 @@ use caudra_integrations::connection::Connection;
 use caudra_integrations::hub::{ConnectionView, NewConnection, Overview};
 use caudra_integrations::model::{
     ChangeRequest, ChangeRequestDetail, ChangeRequestRef, ChangedFiles, Check, Comment,
-    FileRevisions, ListQuery, MergeSubmission, Page, RepoRef, Review, ReviewSubmission,
-    ReviewVerdict, StateFilter, TargetState, Thread,
+    FileRevisions, Issue, IssueDetail, ListQuery, MergeSubmission, Page, RepoRef, Review,
+    ReviewSubmission, ReviewVerdict, StateFilter, TargetState, Thread,
 };
 use caudra_integrations::{IntegrationError, Reason};
 use http::StatusCode;
@@ -46,6 +46,8 @@ pub(crate) const RESOLVED_PATH: &str =
 pub(crate) const REVIEWS_PATH: &str = "/api/integrations/change-requests/{number}/reviews";
 pub(crate) const MERGE_PATH: &str = "/api/integrations/change-requests/{number}/merge";
 pub(crate) const STATE_PATH: &str = "/api/integrations/change-requests/{number}/state";
+pub(crate) const ISSUES_PATH: &str = "/api/integrations/issues";
+pub(crate) const ISSUE_PATH: &str = "/api/integrations/issues/{key}";
 /// A comment or reply, or a merge or state change, is a small JSON body.
 const COMMENT_BODY_LIMIT: usize = 64 * 1024;
 /// A review carries every line comment drafted for it.
@@ -143,6 +145,21 @@ struct ListParams {
 }
 
 #[derive(Deserialize)]
+struct IssueSearchQuery {
+    connection: String,
+    #[serde(default)]
+    query: String,
+    repo: Option<String>,
+    cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct IssueQuery {
+    connection: String,
+    repo: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct TextBody {
     body: String,
 }
@@ -200,6 +217,8 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
             STATE_PATH,
             put(set_state).layer(DefaultBodyLimit::max(COMMENT_BODY_LIMIT)),
         )
+        .route(ISSUES_PATH, get(issues))
+        .route(ISSUE_PATH, get(issue))
 }
 
 /// `GET /api/integrations`: what can be connected, and what is.
@@ -456,6 +475,47 @@ async fn set_state(
     .map(|()| StatusCode::NO_CONTENT)
 }
 
+/// `GET /api/integrations/issues?connection&query&repo&cursor`.
+async fn issues(
+    State(state): State<Arc<AppState>>,
+    query: Result<Query<IssueSearchQuery>, QueryRejection>,
+) -> Result<Json<Page<Issue>>, Refusal> {
+    let Query(params) = query.map_err(|rejection| Refusal::invalid(rejection.body_text()))?;
+    let repo = params.repo.as_deref().map(RepoRef::parse).transpose()?;
+    let hub = Arc::clone(&state.integrations);
+    let page = spawn_blocking(move || {
+        hub.with_issues(&params.connection, |tracker, connection| {
+            tracker.search(
+                connection,
+                repo.as_ref(),
+                &params.query,
+                params.cursor.as_deref(),
+            )
+        })
+    })
+    .await??;
+    Ok(Json(page))
+}
+
+/// `GET /api/integrations/issues/{key}?connection&repo`.
+async fn issue(
+    State(state): State<Arc<AppState>>,
+    key: Result<Path<String>, PathRejection>,
+    query: Result<Query<IssueQuery>, QueryRejection>,
+) -> Result<Json<IssueDetail>, Refusal> {
+    let Path(key) = key.map_err(|rejection| Refusal::invalid(rejection.body_text()))?;
+    let Query(params) = query.map_err(|rejection| Refusal::invalid(rejection.body_text()))?;
+    let repo = params.repo.as_deref().map(RepoRef::parse).transpose()?;
+    let hub = Arc::clone(&state.integrations);
+    let detail = spawn_blocking(move || {
+        hub.with_issues(&params.connection, |tracker, connection| {
+            tracker.issue(connection, repo.as_ref(), &key)
+        })
+    })
+    .await??;
+    Ok(Json(detail))
+}
+
 fn rejected(rejection: JsonRejection) -> Refusal {
     Refusal::invalid(rejection.body_text())
 }
@@ -538,7 +598,7 @@ mod tests {
 
     use super::{
         BACKWARD_RANGE, CHANGE_REQUESTS_PATH, COMMENT_BODY_LIMIT, CONNECTIONS_PATH, EMPTY_COMMENT,
-        EMPTY_REVIEW, INTEGRATIONS_PATH, NO_HEAD, REVIEW_BODY_LIMIT,
+        EMPTY_REVIEW, INTEGRATIONS_PATH, ISSUES_PATH, NO_HEAD, REVIEW_BODY_LIMIT,
     };
     use crate::test_server::{Reply, TestServer};
 
@@ -574,6 +634,23 @@ mod tests {
     const E2E_HEAD: &str = "c0ffee0000000000000000000000000000000007";
     #[cfg(debug_assertions)]
     const E2E_THREAD: &str = "PRRT_kwDOhello0001";
+    #[cfg(debug_assertions)]
+    const E2E_GITHUB_ISSUE: &str = "octo/hello#3";
+    #[cfg(debug_assertions)]
+    const E2E_GITHUB_ISSUE_PATH: &str = "octo%2Fhello%233";
+    #[cfg(debug_assertions)]
+    const E2E_JIRA_ISSUE: &str = "ACME-1";
+    #[cfg(debug_assertions)]
+    const E2E_JIRA_OTHER_ISSUE: &str = "ACME-2";
+    #[cfg(debug_assertions)]
+    const E2E_JIRA_NAME: &str = "Ada Lovelace";
+    #[cfg(debug_assertions)]
+    const CODE_FENCE: &str = "```text";
+    const JIRA: &str = "jira";
+    const JIRA_SITE: &str = "acme.atlassian.net";
+    const JIRA_EMAIL: &str = "ada@acme.example";
+    const ISSUE_KEY_PATH: &str = "%2312";
+    const ISSUE_TWELVE_URL: &str = "https://api.github.com/repos/octo/hello/issues/12";
 
     #[derive(Default)]
     struct Recorder {
@@ -672,6 +749,43 @@ mod tests {
 
     fn list_path() -> String {
         format!("{CHANGE_REQUESTS_PATH}?host={HOST}&repo={REPO}")
+    }
+
+    fn issues(server: &TestServer, token: &str, query: &str) -> Value {
+        let reply = send(
+            server,
+            token,
+            Method::GET,
+            &format!("{ISSUES_PATH}?{query}"),
+            None,
+        );
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        body(&reply)
+    }
+
+    /// `key` as it stands in the path, already encoded.
+    fn issue(server: &TestServer, token: &str, key: &str, connection: &str) -> Value {
+        let reply = send(
+            server,
+            token,
+            Method::GET,
+            &format!("{ISSUES_PATH}/{key}?connection={connection}&repo={REPO}"),
+            None,
+        );
+        body(&reply)
+    }
+
+    fn connect_jira(server: &TestServer, token: &str) -> Reply {
+        send(
+            server,
+            token,
+            Method::POST,
+            CONNECTIONS_PATH,
+            Some(json!({
+                "integration": JIRA, "host": JIRA_SITE, "source": "token",
+                "fields": { "email": JIRA_EMAIL, "token": TOKEN },
+            })),
+        )
     }
 
     fn change_path(suffix: &str) -> String {
@@ -1027,5 +1141,109 @@ mod tests {
             added["old"].is_null() && added["new"].is_string(),
             "{added}"
         );
+        let github = body(&send(&server, &token, Method::GET, INTEGRATIONS_PATH, None))
+            ["connections"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let assigned = issues(&server, &token, &format!("connection={github}&repo={REPO}"));
+        assert_eq!(assigned["items"][0]["key"], E2E_GITHUB_ISSUE);
+        let issue = issue(&server, &token, E2E_GITHUB_ISSUE_PATH, &github);
+        assert_eq!(issue["comments_list"].as_array().unwrap().len(), 1);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_browser_fixtures_answer_the_jira_issue_routes() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join(E2E_FIXTURES);
+        let server = TestServer::start_with_integrations(Arc::new(Fixtures::new(directory)));
+        let token = server.device_token();
+        let made = connect_jira(&server, &token);
+        assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+        let made = body(&made);
+        assert_eq!(made["account"]["name"], E2E_JIRA_NAME);
+        let jira = made["id"].as_str().unwrap();
+
+        let assigned = issues(&server, &token, &format!("connection={jira}&query="));
+        let detail = issue(&server, &token, E2E_JIRA_ISSUE, jira);
+
+        let keys: Vec<&str> = assigned["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|issue| issue["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys, [E2E_JIRA_ISSUE, E2E_JIRA_OTHER_ISSUE]);
+        assert!(
+            detail["body"].as_str().unwrap().contains(CODE_FENCE),
+            "{detail}"
+        );
+        assert_eq!(detail["comments_list"].as_array().unwrap().len(), 1);
+        let saved = fs::read_to_string(connections_path(&server.state_dir)).unwrap();
+        assert!(
+            saved.contains(JIRA_EMAIL) && !saved.contains(TOKEN),
+            "{saved}"
+        );
+    }
+
+    #[test]
+    fn issues_of_an_unknown_connection_are_not_connected() {
+        let (server, recorder, token) = start();
+
+        let refused = send(
+            &server,
+            &token,
+            Method::GET,
+            &format!("{ISSUES_PATH}?connection=nothing&query="),
+            None,
+        );
+
+        assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+        assert_eq!(body(&refused)["reason"], "not_connected");
+        assert!(recorder.sent().is_empty());
+    }
+
+    #[test_case(&format!("{ISSUES_PATH}?query="); "no_connection")]
+    #[test_case(&format!("{ISSUES_PATH}/{ISSUE_KEY_PATH}"); "detail_without_connection")]
+    fn an_issue_request_without_its_connection_is_invalid(path: &str) {
+        let (server, _recorder, token) = start();
+
+        let refused = send(&server, &token, Method::GET, path, None);
+
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+        assert_eq!(body(&refused)["reason"], "invalid");
+    }
+
+    #[test]
+    fn github_issues_without_a_repo_are_invalid_and_unsent() {
+        let (server, recorder, token) = start();
+        let id = body(&connect(&server, &token, TOKEN))["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let refused = send(
+            &server,
+            &token,
+            Method::GET,
+            &format!("{ISSUES_PATH}?connection={id}&query="),
+            None,
+        );
+
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+        assert_eq!(sent_since_connect(&recorder), NOT_SENT);
+    }
+
+    #[test]
+    fn an_issue_key_arrives_decoded() {
+        let (server, recorder, token) = start();
+        let id = body(&connect(&server, &token, TOKEN))["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        issue(&server, &token, ISSUE_KEY_PATH, &id);
+
+        assert_eq!(sent_since_connect(&recorder)[0], ISSUE_TWELVE_URL);
     }
 }

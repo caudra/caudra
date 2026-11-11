@@ -5,6 +5,7 @@
 //! two offers the action.
 
 mod api;
+mod issues;
 mod pulls;
 mod queries;
 mod review;
@@ -22,6 +23,7 @@ use crate::IntegrationError;
 use crate::change_requests::{ChangeRequestReview, ChangeRequests};
 use crate::connection::{Connection, Credential, CredentialSource, Host, Secret};
 use crate::integration::{Capabilities, CredentialField, Descriptor, Integration};
+use crate::issues::IssueTracker;
 use crate::model::{Account, MergeMethod};
 use api::Api;
 use wire::User;
@@ -52,7 +54,7 @@ static DESCRIPTOR: Descriptor = Descriptor {
     capabilities: Capabilities {
         change_requests: true,
         review: true,
-        issues: false,
+        issues: true,
         merge_methods: &[MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase],
         resolve_threads: true,
         drafts: true,
@@ -106,6 +108,10 @@ impl Integration for GitHub {
     }
 
     fn review(&self) -> Option<&dyn ChangeRequestReview> {
+        Some(self)
+    }
+
+    fn issues(&self) -> Option<&dyn IssueTracker> {
         Some(self)
     }
 }

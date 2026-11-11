@@ -346,10 +346,16 @@ pub enum TargetState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Issue {
+    /// How the service names the issue, such as `PROJ-12` or `octo/hello#12`.
     pub key: String,
     pub title: String,
-    pub state: String,
     pub url: String,
+    /// The service's own status name, such as "In Progress" or "open".
+    pub state: String,
+    /// Closed or resolved.
+    pub done: bool,
+    /// The service's issue type, such as "Bug", where it has one.
+    pub kind: Option<String>,
     pub assignee: Option<Person>,
     pub updated_at: Timestamp,
     pub labels: Vec<String>,
@@ -359,15 +365,12 @@ pub struct Issue {
 pub struct IssueDetail {
     #[serde(flatten)]
     pub issue: Issue,
+    /// Markdown.
     pub body: String,
+    pub reporter: Option<Person>,
+    pub created_at: Timestamp,
+    /// Oldest first.
     pub comments_list: Vec<Comment>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct IssueQuery {
-    pub text: String,
-    pub repo: Option<RepoRef>,
-    pub cursor: Option<String>,
 }
 
 #[cfg(test)]

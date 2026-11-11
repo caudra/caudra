@@ -14,12 +14,14 @@ use serde::{Deserialize, Serialize};
 use crate::change_requests::{ChangeRequestReview, ChangeRequests};
 use crate::connection::{Connection, Credential, CredentialSource, Host, Http, Secret};
 use crate::integration::{Descriptor, Integration};
+use crate::issues::IssueTracker;
 use crate::model::Account;
 use crate::{IntegrationError, registry};
 
 const UNKNOWN_INTEGRATION: &str = "There is no integration";
 const UNKNOWN_CONNECTION: &str = "There is no connection";
 pub const NOT_CONNECTED: &str = "No account is connected for";
+const NO_ISSUES: &str = "does not track issues";
 const UNKNOWN_FIELD: &str = "This service asks for no field";
 const MISSING_FIELD: &str = "is required";
 const MISSING_SECRET: &str = "The saved credential is missing, so connect again";
@@ -163,6 +165,13 @@ impl Hub {
         self.http.forget(&id);
         let connection = Connection::new(id.clone(), host.clone(), credential, self.http.clone());
         let account = integration.probe(&connection)?;
+        let plain = |field: &str| {
+            descriptor
+                .fields
+                .iter()
+                .any(|known| known.id == field && !known.secret)
+        };
+        let credential = connection.credential();
         let record = ConnectionRecord {
             id: id.clone(),
             integration: descriptor.id.to_owned(),
@@ -176,9 +185,13 @@ impl Hub {
                 name: account.name,
                 url: account.url,
             }),
+            fields: credential
+                .fields()
+                .filter(|(field, _)| plain(field))
+                .map(|(field, value)| (field.to_owned(), value.expose().to_owned()))
+                .collect(),
         };
         let mut saved = self.saved();
-        let credential = connection.credential();
         match new.source {
             CredentialSource::Token => save_credential(
                 &self.state_dir,
@@ -186,6 +199,7 @@ impl Hub {
                 &StoredCredential(
                     credential
                         .fields()
+                        .filter(|(field, _)| !plain(field))
                         .map(|(field, value)| (field.to_owned(), value.expose().to_owned()))
                         .collect(),
                 ),
@@ -321,8 +335,38 @@ impl Hub {
                 Some((service, capability(service)?, saved.record.clone()))
             })
             .ok_or_else(|| IntegrationError::NotConnected(format!("{NOT_CONNECTED} {host}")))?;
-        let connection = self.connection(service, &record)?;
-        let answer = call(able, &connection);
+        self.call_on(service, &record, |connection| call(able, connection))
+    }
+
+    /// Runs `call` against the issues of the connection `id`.
+    pub fn with_issues<T>(
+        &self,
+        id: &str,
+        call: impl FnOnce(&dyn IssueTracker, &Connection) -> Result<T, IntegrationError>,
+    ) -> Result<T, IntegrationError> {
+        let record = self
+            .saved()
+            .iter()
+            .find(|saved| saved.record.id == id)
+            .map(|saved| saved.record.clone())
+            .ok_or_else(|| unknown_connection(id))?;
+        let service = known(&record)?;
+        let issues = service.issues().ok_or_else(|| {
+            IntegrationError::Unsupported(format!("{} {NO_ISSUES}", service.descriptor().name))
+        })?;
+        self.call_on(service, &record, |connection| call(issues, connection))
+    }
+
+    /// Runs `call` against the connection `record` saves, and marks it
+    /// unauthorized when the service refused its credential.
+    fn call_on<T>(
+        &self,
+        service: &dyn Integration,
+        record: &ConnectionRecord,
+        call: impl FnOnce(&Connection) -> Result<T, IntegrationError>,
+    ) -> Result<T, IntegrationError> {
+        let connection = self.connection(service, record)?;
+        let answer = call(&connection);
         if let Err(error @ IntegrationError::Unauthorized(_)) = &answer {
             self.cli_credentials().remove(&record.id);
             if let Some(entry) = self
@@ -354,6 +398,7 @@ impl Hub {
                         stored
                             .0
                             .into_iter()
+                            .chain(record.fields.clone())
                             .map(|(field, value)| (field, Secret::new(value)))
                             .collect(),
                     )

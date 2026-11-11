@@ -9,6 +9,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64 = { workspace = true }
 caudra-config = { workspace = true }
 caudra-proxy = { workspace = true }
 caudra-storage = { workspace = true }

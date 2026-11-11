@@ -3,9 +3,11 @@
 
 use crate::github::GitHub;
 use crate::integration::Integration;
+use crate::jira::Jira;
 
 static GITHUB: GitHub = GitHub;
-static INTEGRATIONS: [&dyn Integration; 1] = [&GITHUB];
+static JIRA: Jira = Jira;
+static INTEGRATIONS: [&dyn Integration; 2] = [&GITHUB, &JIRA];
 
 pub fn integrations() -> &'static [&'static dyn Integration] {
     &INTEGRATIONS

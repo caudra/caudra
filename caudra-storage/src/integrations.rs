@@ -45,6 +45,10 @@ pub struct ConnectionRecord {
     pub source: StoredSource,
     /// Who the credential signed in as when it was last checked.
     pub account: Option<StoredAccount>,
+    /// The credential fields that are not secret, such as an account's email.
+    /// Absent from files written before any service asked for one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -161,6 +165,7 @@ fn checked(id: &str) -> Result<&str, StorageError> {
 mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::slice;
 
     use tempfile::TempDir;
     use test_case::test_case;
@@ -172,6 +177,8 @@ mod tests {
     const TOKEN_FIELD: &str = "token";
     const TOKEN: &str = "ghp_canary4711";
     const LOGIN: &str = "octo";
+    const EMAIL_FIELD: &str = "email";
+    const EMAIL: &str = "ada@example.com";
     #[cfg(unix)]
     const FILE_MODE: u32 = 0o600;
     #[cfg(unix)]
@@ -194,6 +201,7 @@ mod tests {
                 name: None,
                 url: None,
             }),
+            fields: BTreeMap::new(),
         }
     }
 
@@ -213,6 +221,33 @@ mod tests {
         assert!(!listed.contains(TOKEN), "{listed}");
         let loaded = load_credential(&state, &id).unwrap().unwrap();
         assert_eq!(loaded.0[TOKEN_FIELD], TOKEN);
+    }
+
+    #[test]
+    fn a_file_without_plain_fields_still_loads() {
+        let (_temp, state) = state();
+        save_connections(&state, &[]).unwrap();
+        let path = connections_path(&state);
+        let older = format!(
+            r#"{{"version": {CONNECTIONS_VERSION}, "connections": [{{"id": "a1", "integration": "{INTEGRATION}", "host": "{HOST}", "source": "token", "account": null}}]}}"#
+        );
+        fs::write(&path, older).unwrap();
+
+        let loaded = load_connections(&state).unwrap();
+
+        assert!(loaded[0].fields.is_empty());
+    }
+
+    #[test]
+    fn plain_fields_load_back() {
+        let (_temp, state) = state();
+        let mut saved = record(&new_connection_id());
+        saved
+            .fields
+            .insert(EMAIL_FIELD.to_owned(), EMAIL.to_owned());
+        save_connections(&state, slice::from_ref(&saved)).unwrap();
+
+        assert_eq!(load_connections(&state).unwrap(), [saved]);
     }
 
     #[test]

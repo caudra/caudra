@@ -1,0 +1,119 @@
+{
+  "status": 200,
+  "body": {
+    "id": "10001",
+    "key": "ACME-1",
+    "fields": {
+      "summary": "Reconnect drops the session",
+      "status": {
+        "name": "In Progress",
+        "statusCategory": {
+          "key": "indeterminate",
+          "name": "In Progress"
+        }
+      },
+      "issuetype": {
+        "name": "Bug"
+      },
+      "assignee": {
+        "accountId": "712020:ada-0001",
+        "displayName": "Ada Lovelace",
+        "emailAddress": "ada@acme.example",
+        "active": true
+      },
+      "labels": [
+        "network",
+        "sessions"
+      ],
+      "created": "2026-11-09T16:20:00.000+0000",
+      "updated": "2026-11-10T08:45:00.000+0000",
+      "reporter": {
+        "accountId": "712020:grace-0002",
+        "displayName": "Grace Hopper",
+        "active": true
+      },
+      "description": {
+        "type": "doc",
+        "version": 1,
+        "content": [
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "After a network change the client reconnects, but the server "
+              },
+              {
+                "type": "text",
+                "text": "drops the session",
+                "marks": [
+                  {
+                    "type": "strong"
+                  }
+                ]
+              },
+              {
+                "type": "text",
+                "text": " instead of resuming it."
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "The log shows:"
+              }
+            ]
+          },
+          {
+            "type": "codeBlock",
+            "attrs": {
+              "language": "text"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "session 4711: resume refused: token expired\nsession 4711: closed"
+              }
+            ]
+          },
+          {
+            "type": "bulletList",
+            "content": [
+              {
+                "type": "listItem",
+                "content": [
+                  {
+                    "type": "paragraph",
+                    "content": [
+                      {
+                        "type": "text",
+                        "text": "Happens on Wi-Fi to cellular handover"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "type": "listItem",
+                "content": [
+                  {
+                    "type": "paragraph",
+                    "content": [
+                      {
+                        "type": "text",
+                        "text": "Not seen on a wired connection"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

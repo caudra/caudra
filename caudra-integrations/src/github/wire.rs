@@ -1,6 +1,7 @@
 //! GitHub's answers as it sends them, and how each becomes the neutral model.
 
 use jiff::Timestamp;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
@@ -29,7 +30,7 @@ pub(super) struct GraphQlError {
 
 #[derive(Deserialize)]
 pub(super) struct User {
-    login: String,
+    pub login: String,
     name: Option<String>,
     html_url: Option<String>,
 }
@@ -613,4 +614,41 @@ pub(super) struct PullFile {
     pub deletions: u64,
     pub changes: u64,
     pub patch: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Label {
+    pub name: String,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum IssueState {
+    Open,
+    Closed,
+}
+
+/// An issue as REST answers it. GitHub answers pull requests here too, each
+/// with a `pull_request` object.
+#[derive(Deserialize)]
+pub(super) struct RestIssue {
+    pub number: u64,
+    pub title: String,
+    pub html_url: String,
+    pub state: IssueState,
+    pub user: Option<User>,
+    pub assignee: Option<User>,
+    #[serde(default)]
+    pub labels: Vec<Label>,
+    pub body: Option<String>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    pub repository_url: String,
+    pub pull_request: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct IssueSearch {
+    pub total_count: u64,
+    pub items: Vec<RestIssue>,
 }

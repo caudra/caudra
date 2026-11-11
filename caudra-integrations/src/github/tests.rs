@@ -5,15 +5,20 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 use test_case::test_case;
 
+use url::Url;
+
 use super::GitHub;
+use super::issues::number_in;
 use super::pulls::MAX_SIDE_BYTES;
 use crate::change_requests::{ChangeRequestReview, ChangeRequests};
 use crate::connection::{Connection, Credential, Host, Secret};
 use crate::integration::Integration;
+use crate::issues::IssueTracker;
 use crate::model::{
     ChangeRequestRef, ChangeRequestState, CheckConclusion, CheckStatus, ChecksSummary,
-    DraftComment, FileStatus, ListQuery, MergeMethod, MergeSubmission, Mergeable, RepoRef,
-    ReviewDecision, ReviewState, ReviewSubmission, ReviewVerdict, Side, StateFilter, TargetState,
+    DraftComment, FileStatus, Issue, ListQuery, MergeMethod, MergeSubmission, Mergeable, Page,
+    RepoRef, ReviewDecision, ReviewState, ReviewSubmission, ReviewVerdict, Side, StateFilter,
+    TargetState,
 };
 use crate::testing::{CONNECTION_ID, Fake, TOKEN, TOKEN_FIELD, connection, http};
 use crate::transport::Method;
@@ -73,6 +78,14 @@ const COMMENT_NODE: &str = "IC_comment1";
 const REVIEW_NODE: &str = "PRR_review1";
 const TEXT: &str = "Thanks, fixed";
 const WHEN: &str = "2026-01-02T03:04:05Z";
+const REPO_ISSUES: &str = "https://api.github.com/repos/octo/hello/issues";
+const ISSUE_THREE: &str = "https://api.github.com/repos/octo/hello/issues/3";
+const ISSUE_SEVEN: &str = "https://api.github.com/repos/octo/hello/issues/7";
+const ISSUE_THREE_COMMENTS: &str =
+    "https://api.github.com/repos/octo/hello/issues/3/comments?per_page=100";
+const SEARCH_ISSUES: &str = "https://api.github.com/search/issues";
+const REPO_URL: &str = "https://api.github.com/repos/octo/hello";
+const OTHER_REPO_URL: &str = "https://api.github.com/repos/octo/other";
 const OK: u16 = 200;
 const CREATED: u16 = 201;
 const NUL: u8 = 0;
@@ -686,4 +699,155 @@ fn ready_for_review_marks_the_pull_requests_node() {
         sent_body(&fake, 1)["variables"],
         json!({ "pull": PULL_NODE })
     );
+}
+
+fn rest_issue(number: u64, repository: &str, pull: bool) -> Value {
+    let mut issue = json!({
+        "number": number, "title": "Greeting is not localized",
+        "html_url": format!("https://github.com/octo/hello/issues/{number}"),
+        "state": "open", "user": { "login": LOGIN, "html_url": null }, "assignee": null,
+        "labels": [{ "name": "i18n" }], "body": "Say hello in French too.",
+        "created_at": WHEN, "updated_at": WHEN, "repository_url": repository,
+    });
+    if pull {
+        issue["pull_request"] = json!({ "url": PULL });
+    }
+    issue
+}
+
+fn issue_keys(page: &Page<Issue>) -> Vec<&str> {
+    page.items.iter().map(|issue| issue.key.as_str()).collect()
+}
+
+#[test]
+fn assigned_issues_leave_out_pull_requests() {
+    let fake = fake();
+    fake.json(PUBLIC_USER, &user());
+    let assigned: String = Url::parse_with_params(
+        REPO_ISSUES,
+        &[
+            ("assignee", LOGIN),
+            ("state", "open"),
+            ("sort", "updated"),
+            ("direction", "desc"),
+            ("per_page", "25"),
+            ("page", "1"),
+        ],
+    )
+    .unwrap()
+    .into();
+    fake.json(
+        &assigned,
+        &json!([
+            rest_issue(3, REPO_URL, false),
+            rest_issue(7, REPO_URL, true)
+        ]),
+    );
+
+    let page = GitHub
+        .search(
+            &connection(&fake, PUBLIC),
+            Some(&RepoRef::parse(REPO).unwrap()),
+            "",
+            None,
+        )
+        .unwrap();
+
+    assert_eq!(issue_keys(&page), ["octo/hello#3"]);
+    assert_eq!(page.next_cursor, None);
+    let issue = &page.items[0];
+    assert_eq!((issue.state.as_str(), issue.done), ("open", false));
+    assert_eq!(issue.labels, ["i18n"]);
+}
+
+#[test]
+fn a_number_is_read_first_then_searched_for_within_the_repo() {
+    let fake = fake();
+    fake.json(ISSUE_THREE, &rest_issue(3, REPO_URL, false));
+    let search: String = Url::parse_with_params(
+        SEARCH_ISSUES,
+        &[
+            ("q", "repo:octo/hello is:issue #3"),
+            ("per_page", "25"),
+            ("page", "1"),
+        ],
+    )
+    .unwrap()
+    .into();
+    fake.json(
+        &search,
+        &json!({ "total_count": 4, "items": [
+            rest_issue(5, REPO_URL, false),
+            rest_issue(3, REPO_URL, false),
+            rest_issue(7, REPO_URL, true),
+            rest_issue(9, OTHER_REPO_URL, false),
+        ] }),
+    );
+
+    let page = GitHub
+        .search(
+            &connection(&fake, PUBLIC),
+            Some(&RepoRef::parse(REPO).unwrap()),
+            "#3",
+            None,
+        )
+        .unwrap();
+
+    assert_eq!(issue_keys(&page), ["octo/hello#3", "octo/hello#5"]);
+    assert_eq!(fake.sent()[0].url, ISSUE_THREE);
+}
+
+#[test]
+fn an_issue_reads_with_its_comments() {
+    let fake = fake();
+    fake.json(ISSUE_THREE, &rest_issue(3, REPO_URL, false));
+    fake.json(ISSUE_THREE_COMMENTS, &json!([rest_comment()]));
+
+    let detail = GitHub
+        .issue(
+            &connection(&fake, PUBLIC),
+            Some(&RepoRef::parse(REPO).unwrap()),
+            "octo/hello#3",
+        )
+        .unwrap();
+
+    assert_eq!(detail.body, "Say hello in French too.");
+    assert_eq!(detail.reporter.unwrap().login, LOGIN);
+    assert_eq!(detail.comments_list[0].id, COMMENT_NODE);
+}
+
+#[test]
+fn a_pull_request_is_not_an_issue() {
+    let fake = fake();
+    fake.json(ISSUE_SEVEN, &rest_issue(7, REPO_URL, true));
+
+    let refused = GitHub.issue(
+        &connection(&fake, PUBLIC),
+        Some(&RepoRef::parse(REPO).unwrap()),
+        "7",
+    );
+
+    assert!(matches!(refused, Err(IntegrationError::NotFound(_))));
+}
+
+#[test]
+fn issues_need_a_repo() {
+    let fake = fake();
+
+    let refused = GitHub.search(&connection(&fake, PUBLIC), None, "", None);
+
+    assert!(matches!(refused, Err(IntegrationError::Invalid(_))));
+    assert!(fake.sent().is_empty());
+}
+
+#[test_case("12", Some(12); "number")]
+#[test_case(" #12 ", Some(12); "marked")]
+#[test_case("octo/hello#12", Some(12); "full_key")]
+#[test_case("Octo/Hello#12", Some(12); "full_key_in_another_case")]
+#[test_case("octo/other#12", None; "another_repo")]
+#[test_case("#", None; "no_number")]
+#[test_case("+12", None; "signed")]
+#[test_case("twelve", None; "words")]
+fn an_issue_key_names_a_number_in_the_repo(key: &str, number: Option<u64>) {
+    assert_eq!(number_in(&RepoRef::parse(REPO).unwrap(), key).ok(), number);
 }

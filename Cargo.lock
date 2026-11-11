@@ -1232,6 +1232,7 @@ dependencies = [
 name = "caudra-integrations"
 version = "0.2.0-preview.17"
 dependencies = [
+ "base64 0.23.1",
  "caudra-config",
  "caudra-proxy",
  "caudra-storage",
