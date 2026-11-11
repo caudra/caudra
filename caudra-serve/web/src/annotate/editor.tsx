@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react"
+import { ZoomInIcon, ZoomOutIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent } from "@/components/ui/dialog"
 import { EditorHelp } from "./help"
 import { canRedo, canUndo, commit, redo, startHistory, undo } from "./history"
-import { MAC, editorAction, pickedColor, type EditorAction } from "./keys"
+import { MAC, editorAction, keyTitle, pickedColor, type EditorAction } from "./keys"
 import {
   MAX_LABEL_CHARS,
   MAX_MARKS,
@@ -20,6 +21,7 @@ import {
   marksInBox,
   moveMarks,
   nextMarker,
+  outlineAll,
   removeMarks,
   spanned,
   straight,
@@ -31,7 +33,19 @@ import {
   type Size
 } from "./marks"
 import { drawMarks, drawSelection, drawSelectionBox, measureWith, pictureBlob, type Picture } from "./render"
-import { SIZES, TOOL_ACTIONS, Toolbar, type EditorTool } from "./toolbar"
+import { ActionButton, SIZES, TOOL_ACTIONS, Toolbar, type EditorTool } from "./toolbar"
+import {
+  ZOOM_STEP,
+  clampView,
+  fitView,
+  maxZoom,
+  panBy,
+  viewOf,
+  viewScale,
+  zoomAt,
+  zoomToScale,
+  type View
+} from "./viewport"
 import "./annotate.css"
 
 export const IMAGE_UNREADABLE = "Could not open this image to draw on it."
@@ -49,6 +63,11 @@ const NUDGE_DIRECTIONS: Record<string, Point> = {
   ArrowLeft: { x: -1, y: 0 },
   ArrowRight: { x: 1, y: 0 }
 }
+/** Pixels a wheel scrolls per line, for mice that report lines. */
+const WHEEL_LINE_PX = 16
+/** How far one wheel event zooms: a mouse notch about one zoom step, a pinch a little at a time. */
+const WHEEL_ZOOM_RATE = 0.01
+const MAX_WHEEL_DELTA = 25
 /** Where keys belong to something other than the editor: text fields and the Size menu. */
 const OWN_KEYS = 'input, textarea, [role="menu"]'
 
@@ -63,6 +82,9 @@ type Gesture = { id: number; from: Point } & (
 )
 type Drag = Extract<Gesture, { kind: "drag" }>
 type SelectionBox = Extract<Gesture, { kind: "box" }>
+/** A pan by Space+drag or the middle button, or a two-finger pinch that started at `view`, with
+ * `middle` in stage pixels. */
+type Navigation = { kind: "pan"; id: number; last: Point } | { kind: "pinch"; distance: number; middle: Point; view: View }
 /** A label being typed: a new one at `at`, or the one at `index` in the list. */
 type Typing = { at: Point; text: string; index: number | null }
 
@@ -101,8 +123,14 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
   const [help, setHelp] = useState(false)
   const [bitmap, setBitmap] = useState<ImageBitmap | null>(null)
   const [failed, setFailed] = useState(false)
+  const [stageSize, setStageSize] = useState<Size | null>(null)
+  const [view, setView] = useState<View | null>(null)
+  const [navigating, setNavigating] = useState<Navigation | null>(null)
+  const [spaceHeld, setSpaceHeld] = useState(false)
   const canvas = useRef<HTMLCanvasElement>(null)
   const stage = useRef<HTMLDivElement>(null)
+  /** Where each finger on the stage is, in client pixels. */
+  const touches = useRef(new Map<number, Point>())
 
   useEffect(() => {
     let cancelled = false
@@ -123,6 +151,47 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
       loaded?.close()
     }
   }, [image.mimeType, image.data])
+
+  useEffect(() => {
+    const element = stage.current
+    if (!bitmap || !element) return
+    const measure = () => {
+      const size = { width: element.clientWidth, height: element.clientHeight }
+      if (!size.width || !size.height) return
+      setStageSize(size)
+      setView((current) => (current ? clampView(current, size, bitmap) : fitView(size, bitmap)))
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [bitmap])
+
+  useEffect(() => {
+    const element = stage.current
+    if (!bitmap || !stageSize || !element) return
+    const wheel = (event: WheelEvent) => {
+      event.preventDefault()
+      const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? WHEEL_LINE_PX : 1
+      const [dx, dy] = [event.deltaX * unit, event.deltaY * unit]
+      const box = element.getBoundingClientRect()
+      const anchor = { x: event.clientX - box.left, y: event.clientY - box.top }
+      const factor = Math.exp(-Math.min(MAX_WHEEL_DELTA, Math.max(-MAX_WHEEL_DELTA, dy)) * WHEEL_ZOOM_RATE)
+      setView((current) => {
+        if (!current) return current
+        if (event.ctrlKey || event.metaKey) return zoomAt(current, factor, anchor, stageSize, bitmap)
+        return event.shiftKey && !dx ? panBy(current, -dy, 0, stageSize, bitmap) : panBy(current, -dx, -dy, stageSize, bitmap)
+      })
+    }
+    element.addEventListener("wheel", wheel, { passive: false })
+    return () => element.removeEventListener("wheel", wheel)
+  }, [bitmap, stageSize])
+
+  useEffect(() => {
+    const release = () => setSpaceHeld(false)
+    window.addEventListener("blur", release)
+    return () => window.removeEventListener("blur", release)
+  }, [])
 
   const list = changes.list
   const shown =
@@ -146,7 +215,80 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
     drawMarks(drawing, typing?.index == null ? shown : shown.toSpliced(typing.index, 1), bitmap, erased)
     drawSelection(drawing, selected.map((index) => shown[index]), bitmap, handle)
     if (gesture?.kind === "box") drawSelectionBox(drawing, spanned(gesture.from, gesture.to), handle)
-  }, [bitmap, list, gesture, selected, typing?.index])
+  }, [bitmap, list, gesture, selected, typing?.index, view])
+
+  /** Changes the view, once the stage and the image have sizes. */
+  const reframe = (next: (current: View, stage: Size, image: Size) => View) => {
+    if (stageSize && bitmap) setView((current) => current && next(current, stageSize, bitmap))
+  }
+  const zoomBy = (factor: number) =>
+    reframe((current, size, image) => zoomAt(current, factor, { x: size.width / 2, y: size.height / 2 }, size, image))
+  /** Shows the selected marks, or all of them, as large as fits. */
+  const zoomToMarks = () => {
+    const drawing = context()
+    const marks = selected.length ? selected.map((index) => list[index]) : list
+    if (!drawing || !bitmap || !marks.length) return reframe((_, size, image) => fitView(size, image))
+    const box = outlineAll(marks, bitmap, measureWith(drawing))
+    reframe((_, size, image) => viewOf(box, size, image))
+  }
+  const shownScale = view && stageSize && bitmap ? viewScale(view, stageSize, bitmap) : null
+  const placement =
+    view && shownScale && bitmap
+      ? { left: view.x, top: view.y, width: bitmap.width * shownScale, height: bitmap.height * shownScale }
+      : undefined
+  /** Where the fingers on the stage are, for a pinch. */
+  const pinch = () => {
+    const [a, b] = [...touches.current.values()]
+    const box = stage.current?.getBoundingClientRect()
+    return {
+      distance: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+      middle: { x: (a.x + b.x) / 2 - (box?.left ?? 0), y: (a.y + b.y) / 2 - (box?.top ?? 0) }
+    }
+  }
+  /** Starts a pan by the middle button or Space+drag, or a pinch once a second finger lands, in
+   * place of what the press would do on the canvas. */
+  const navigateFrom = (event: React.PointerEvent<HTMLDivElement>) => {
+    const at = { x: event.clientX, y: event.clientY }
+    if (event.pointerType === "touch") touches.current.set(event.pointerId, at)
+    if (!view) return
+    if (touches.current.size === 2) {
+      setGesture(null)
+      setNavigating({ kind: "pinch", ...pinch(), view })
+    } else if (event.button === 1 || (event.button === 0 && spaceHeld && event.pointerType !== "touch")) {
+      event.preventDefault()
+      event.currentTarget.setPointerCapture(event.pointerId)
+      setNavigating({ kind: "pan", id: event.pointerId, last: at })
+    } else return
+    event.stopPropagation()
+  }
+  const navigate = (event: React.PointerEvent<HTMLDivElement>) => {
+    const at = { x: event.clientX, y: event.clientY }
+    if (touches.current.has(event.pointerId)) touches.current.set(event.pointerId, at)
+    if (!navigating) return
+    event.stopPropagation()
+    if (navigating.kind === "pan") {
+      if (event.pointerId !== navigating.id) return
+      reframe((current, size, image) => panBy(current, at.x - navigating.last.x, at.y - navigating.last.y, size, image))
+      setNavigating({ ...navigating, last: at })
+    } else if (touches.current.size === 2) {
+      const { distance, middle } = pinch()
+      reframe((_, size, image) =>
+        panBy(
+          zoomAt(navigating.view, distance / navigating.distance, navigating.middle, size, image),
+          middle.x - navigating.middle.x,
+          middle.y - navigating.middle.y,
+          size,
+          image
+        )
+      )
+    }
+  }
+  const stopNavigating = (event: React.PointerEvent<HTMLDivElement>) => {
+    touches.current.delete(event.pointerId)
+    if (!navigating) return
+    event.stopPropagation()
+    if (navigating.kind === "pan" ? navigating.id === event.pointerId : touches.current.size < 2) setNavigating(null)
+  }
 
   const change = (next: Mark[]) => setChanges(commit(changes, next))
   /** The marks with the label being typed in place: added, rewritten, or removed when emptied. */
@@ -254,7 +396,7 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
       y: along(event.clientY - rect.top, rect.height, bitmap.height)
     }
   }
-  const run = (action: EditorAction, key: string) => {
+  const run = (action: EditorAction, key = "") => {
     const choice = TOOL_ACTIONS[action]
     if (choice) return choose(choice)
     switch (action) {
@@ -284,6 +426,16 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
       case "nudge":
       case "nudge-far":
         return nudge(key, action === "nudge-far")
+      case "zoom-in":
+        return zoomBy(ZOOM_STEP)
+      case "zoom-out":
+        return zoomBy(1 / ZOOM_STEP)
+      case "zoom-actual":
+        return reframe((current, size, image) => zoomToScale(current, 1, size, image))
+      case "zoom-fit":
+        return reframe((_, size, image) => fitView(size, image))
+      case "zoom-selection":
+        return zoomToMarks()
       case "help":
         return setHelp(true)
     }
@@ -323,10 +475,17 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
               return restyle({ color })
             }
           }
+          if (event.code === "Space" && !target?.closest("button")) {
+            event.preventDefault()
+            return setSpaceHeld(true)
+          }
           const action = editorAction(event.nativeEvent, MAC)
           if (!action || (action === "edit-label" && target !== canvas.current)) return
           event.preventDefault()
           run(action, event.key)
+        }}
+        onKeyUp={(event) => {
+          if (event.code === "Space") setSpaceHeld(false)
         }}
       >
         <Toolbar
@@ -351,7 +510,15 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
             {confirmLabel}
           </Button>
         </Toolbar>
-        <div ref={stage} className="annotate-stage">
+        <div
+          ref={stage}
+          className="annotate-stage"
+          data-pan={navigating?.kind === "pan" ? "active" : spaceHeld ? "ready" : undefined}
+          onPointerDownCapture={navigateFrom}
+          onPointerMoveCapture={navigate}
+          onPointerUpCapture={stopNavigating}
+          onPointerCancelCapture={stopNavigating}
+        >
           {failed ? (
             <p role="alert" className="annotate-message">
               {IMAGE_UNREADABLE}
@@ -363,6 +530,8 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
               width={bitmap?.width}
               height={bitmap?.height}
               className="annotate-canvas"
+              style={placement}
+              data-placed={placement ? "" : undefined}
               data-testid="annotate-canvas"
               data-tool={tool}
               role="img"
@@ -480,6 +649,28 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
                 }
               }}
             />
+          )}
+          {view && shownScale && stageSize && bitmap && (
+            <div role="group" aria-label="Zoom" className="annotate-zoom">
+              <ActionButton action="zoom-out" run={view.zoom > 1 ? () => run("zoom-out") : undefined}>
+                <ZoomOutIcon />
+              </ActionButton>
+              <Button
+                variant="ghost"
+                className="annotate-zoom-level"
+                aria-label={`Zoom to fit (now ${Math.round(shownScale * 100)}%)`}
+                title={keyTitle("zoom-fit", MAC)}
+                onClick={() => run("zoom-fit")}
+              >
+                {Math.round(shownScale * 100)}%
+              </Button>
+              <ActionButton
+                action="zoom-in"
+                run={view.zoom < maxZoom(stageSize, bitmap) ? () => run("zoom-in") : undefined}
+              >
+                <ZoomInIcon />
+              </ActionButton>
+            </div>
           )}
         </div>
         <EditorHelp open={help} onOpenChange={setHelp} />

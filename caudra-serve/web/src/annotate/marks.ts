@@ -216,6 +216,16 @@ export function outline(mark: Mark, image: Size, measure: Measure): Box {
   }
 }
 
+/** The area all of `list` is drawn over. */
+export function outlineAll(list: Mark[], image: Size, measure: Measure): Box {
+  return boxAround(
+    list.flatMap((mark) => {
+      const { x, y, width, height } = outline(mark, image, measure)
+      return [{ x, y }, { x: x + width, y: y + height }]
+    })
+  )
+}
+
 /** The points of a mark the select tool can drag on their own to reshape it. */
 export function handles(mark: Mark): { handle: Handle; at: Point }[] {
   switch (mark.kind) {

@@ -383,6 +383,59 @@ test("the size menu sets the size of new marks and of the selected one", async (
   expect(view.confirmed()).toEqual([{ kind: "marker", color: "red", size: "small", at: { x: 100, y: 100 }, n: 1 }])
 })
 
+/** Mounts the editor on a 640 by 400 stage, where the image fits at 50%. */
+async function mountZoomable() {
+  const sized = (name: string, value: number) =>
+    Object.defineProperty(HTMLDivElement.prototype, name, { configurable: true, get: () => value })
+  sized("clientWidth", 640)
+  sized("clientHeight", 400)
+  try {
+    const view = await mount()
+    const stage = view.canvas.parentElement!
+    stage.setPointerCapture = () => {}
+    const level = () => document.querySelector('button[aria-label^="Zoom to fit"]')?.textContent
+    return { ...view, stage, level }
+  } finally {
+    Reflect.deleteProperty(HTMLDivElement.prototype, "clientWidth")
+    Reflect.deleteProperty(HTMLDivElement.prototype, "clientHeight")
+  }
+}
+
+test("keys, buttons and Mod+wheel zoom, and the zoom level button fits the image again", async () => {
+  const view = await mountZoomable()
+  expect(view.level()).toBe("50%")
+  expect(view.button("Zoom out").disabled).toBe(true)
+  view.key(view.canvas, { key: "=", code: "Equal", ctrlKey: true })
+  expect(view.level()).toBe("63%")
+  view.click(view.button("Zoom in"))
+  expect(view.level()).toBe("78%")
+  view.click(view.button("Zoom out"))
+  expect(view.level()).toBe("63%")
+  view.key(view.canvas, { key: "0", code: "Digit0", ctrlKey: true })
+  expect(view.level()).toBe("100%")
+  const wheel = new WheelEvent("wheel", { deltaY: -100, bubbles: true, cancelable: true })
+  Object.defineProperty(wheel, "ctrlKey", { value: true })
+  act(() => {
+    view.stage.dispatchEvent(wheel)
+  })
+  expect(view.level()).toBe("128%")
+  view.click(document.querySelector<HTMLButtonElement>('button[aria-label^="Zoom to fit"]')!)
+  expect(view.level()).toBe("50%")
+})
+
+test("Space+drag pans the zoomed image and draws nothing", async () => {
+  const view = await mountZoomable()
+  view.key(view.canvas, { key: "0", code: "Digit0", ctrlKey: true })
+  expect([view.canvas.style.left, view.canvas.style.top]).toEqual(["-320px", "-200px"])
+  view.key(view.canvas, { key: " ", code: "Space" })
+  view.drag([100, 100], [150, 120])
+  act(() => {
+    view.canvas.dispatchEvent(new KeyboardEvent("keyup", { key: " ", code: "Space", bubbles: true }))
+  })
+  expect([view.canvas.style.left, view.canvas.style.top]).toEqual(["-270px", "-180px"])
+  expect(view.confirmed()).toEqual([])
+})
+
 test("cancel leaves without confirming", async () => {
   const view = await mount()
   view.click([...document.querySelectorAll("button")].find((element) => element.textContent === "Cancel")!)

@@ -58,7 +58,7 @@ function KeyHint({ keys }: { keys: string }) {
   )
 }
 
-function ActionButton({
+export function ActionButton({
   action,
   run,
   pressed,

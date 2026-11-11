@@ -6,7 +6,11 @@ export const MAC = /Mac|iPhone|iPad/.test(globalThis.navigator?.platform ?? "")
 const PHYSICAL_KEYS: Record<string, string> = {
   ...Object.fromEntries(Array.from({ length: 10 }, (_, digit) => [`Digit${digit}`, String(digit)])),
   Comma: "<",
-  Period: ">"
+  Period: ">",
+  Equal: "=",
+  NumpadAdd: "=",
+  Minus: "-",
+  NumpadSubtract: "-"
 }
 const KEY_NAMES: Record<string, string> = {
   ctrl: "Ctrl",
@@ -19,7 +23,9 @@ const KEY_NAMES: Record<string, string> = {
   delete: "Delete",
   backspace: "Backspace",
   enter: "Enter",
+  space: "Space",
   drag: "drag",
+  wheel: "wheel",
   dblclick: "Double-click"
 }
 const ARIA_NAMES: Record<string, string> = {
@@ -74,6 +80,13 @@ export const EDITOR_KEYS = [
     group: "Edit",
     keys: ["shift+arrowup", "shift+arrowdown", "shift+arrowleft", "shift+arrowright"]
   },
+  { id: "zoom-in", label: "Zoom in", group: "View", keys: ["mod+=", "mod+shift+="] },
+  { id: "zoom-out", label: "Zoom out", group: "View", keys: ["mod+-"] },
+  { id: "zoom-actual", label: "Zoom to 100%", group: "View", keys: ["mod+0"] },
+  { id: "zoom-fit", label: "Zoom to fit", group: "View", keys: ["shift+1"] },
+  { id: "zoom-selection", label: "Zoom to selection", group: "View", keys: ["shift+2"] },
+  { id: "zoom-pointer", label: "Zoom at the pointer", group: "View", keys: ["mod+wheel"] },
+  { id: "pan", label: "Pan", group: "View", keys: ["wheel", "space+drag"] },
   { id: "help", label: "Keyboard shortcuts", group: "View", keys: ["?"] }
 ] as const satisfies readonly EditorKey[]
 
