@@ -3,6 +3,10 @@ import type { DocsHeading } from "@/docs/api"
 const SITE_DOCS = "https://caudra.ai/docs/"
 const DOCS_PATH = "/docs/"
 const SLUG = /^[a-z0-9][a-z0-9-]*$/
+const RELEASE_NOTES = "release-notes"
+const RELEASE_TAG_PREFIX = "v"
+const NOT_ALPHANUMERIC = /[^a-z0-9]+/g
+const EDGE_DASHES = /^-|-$/g
 
 /** A place in the docs: a page and one of its sections, or the contents
  * when `doc` is null. */
@@ -43,6 +47,17 @@ export function siteAddress(place: DocsPlace): string {
   if (place.doc === null) return SITE_DOCS
   const page = `${SITE_DOCS}${place.doc}/`
   return place.section === null ? page : `${page}#${encodeURIComponent(place.section)}`
+}
+
+/** The Release notes page at `version`'s release, whose heading id is the
+ * release tag slugged as the docs build slugs it. With no version, the top
+ * of the page. */
+export function releaseNotesPlace(version: string | null): DocsPlace {
+  const section =
+    version === null
+      ? null
+      : `${RELEASE_TAG_PREFIX}${version}`.toLowerCase().replace(NOT_ALPHANUMERIC, "-").replace(EDGE_DASHES, "")
+  return { doc: RELEASE_NOTES, section }
 }
 
 /** The heading `section` names, exactly or else ignoring case, as the TUI

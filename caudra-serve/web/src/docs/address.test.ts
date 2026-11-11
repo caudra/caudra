@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test"
 
-import { docsAddress, placeSearch, sectionHeading, siteAddress } from "@/docs/address"
+import { docsAddress, placeSearch, releaseNotesPlace, sectionHeading, siteAddress } from "@/docs/address"
 import type { DocsHeading } from "@/docs/api"
 import { panelSearch } from "@/lib/layout"
+
+const RELEASE_NOTES = "release-notes"
 
 const HEADINGS: DocsHeading[] = [
   { level: 1, title: "Web UI", anchor: "web-ui", line: 0 },
@@ -53,6 +55,15 @@ test.each([
   [null, undefined],
 ])("section %p finds heading %p", (section, anchor) => {
   expect(sectionHeading(HEADINGS, section)?.anchor).toBe(anchor)
+})
+
+test.each([
+  ["0.2.0-preview.17", "v0-2-0-preview-17"],
+  ["0.2.0", "v0-2-0"],
+  ["0.3.0-RC.1+build", "v0-3-0-rc-1-build"],
+  [null, null],
+])("version %p opens the release notes at %p", (version, section) => {
+  expect(releaseNotesPlace(version)).toEqual({ doc: RELEASE_NOTES, section })
 })
 
 test("a docs place survives the panel's link", () => {

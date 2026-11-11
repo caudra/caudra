@@ -1,5 +1,5 @@
 import { useRef } from "react"
-import { KeyboardIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, SettingsIcon } from "lucide-react"
+import { KeyboardIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, ScrollTextIcon, SettingsIcon } from "lucide-react"
 
 import { EFFECTS, setEffects, useEffects, type Effects } from "@/components/effects"
 import { useShell, type Shell } from "@/components/shell"
@@ -16,13 +16,17 @@ import {
   DropdownMenuShortcut,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
+import { useSidebar } from "@/components/ui/sidebar"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { releaseNotesPlace } from "@/docs/address"
+import { useDocsNavigation } from "@/docs/navigation"
 import { SHELL_KEYS } from "@/lib/keybindings"
 import { serverVersion } from "@/lib/server-status"
 import type { PaletteAction } from "@/palette/palette"
 import { useApp } from "@/store"
 
 export const SETTINGS = "Settings"
+const RELEASE_NOTES = "Release notes"
 
 /** What the settings menu does, for the palette. A server out of reach lists no devices or nodes. */
 export function settingsActions(shell: Shell, online: boolean): PaletteAction[] {
@@ -45,6 +49,13 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
   const { openHelp, openDevices, openNodes, openIntegrations } = useShell()
   const online = useApp((state) => state.connection === "online")
   const version = useApp(serverVersion)
+  const versionNumber = useApp((state) => state.info?.version ?? null)
+  const docs = useDocsNavigation()
+  const { isMobile, setOpenMobile } = useSidebar()
+  const openReleaseNotes = () => {
+    docs.open(releaseNotesPlace(versionNumber))
+    if (isMobile) setOpenMobile(false)
+  }
   const theme = useTheme()
   const effects = useEffects()
   const opening = useRef(false)
@@ -124,9 +135,15 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
           Integrations…
         </DropdownMenuItem>
         <DropdownMenuSeparator />
-        <DropdownMenuLabel className="font-normal" data-testid="server-version">
+        <DropdownMenuItem
+          className="text-xs text-muted-foreground"
+          title={RELEASE_NOTES}
+          onSelect={openReleaseNotes}
+          data-testid="server-version"
+        >
+          <ScrollTextIcon />
           {version}
-        </DropdownMenuLabel>
+        </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
   )

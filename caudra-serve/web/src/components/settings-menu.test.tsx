@@ -11,7 +11,7 @@ import { setTheme, THEME_KEY, useAppliedTheme } from "@/components/theme"
 import { SidebarProvider } from "@/components/ui/sidebar"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { appRouter } from "@/router"
-import { createAppStore, StoreContext, type AppStore } from "@/store"
+import { createAppStore, StoreContext, type AppStore, type ServerInfo } from "@/store"
 
 const DEVICES = "Devices"
 const NODES = "Nodes"
@@ -21,6 +21,9 @@ const CLOSE = "Close"
 const DARK_CLASS = "dark"
 const TRIGGER = `[aria-label="${SETTINGS}"]`
 const SERVER_VERSION = '[data-testid="server-version"]'
+const RELEASE_NOTES = "release-notes"
+const RELEASE_SECTION = "v0-2-0-preview-17"
+const INFO: ServerInfo = { version: "0.2.0-preview.17", pid: 42, started_at: "2026-11-11T00:00:00Z", ephemeral: false }
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -52,7 +55,7 @@ function Page() {
   )
 }
 
-async function mount(connection: "online" | "unreachable") {
+async function mount(connection: "online" | "unreachable", info: ServerInfo | null = null) {
   const store: AppStore = createAppStore({
     fetch: () => new Promise<Response>(() => undefined),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -62,7 +65,7 @@ async function mount(connection: "online" | "unreachable") {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  store.setState({ connection })
+  store.setState({ connection, info })
   const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
   await router.load()
   const container = document.createElement("div")
@@ -82,6 +85,7 @@ async function mount(connection: "online" | "unreachable") {
       </RouterContextProvider>
     )
   )
+  return router
 }
 
 const trigger = () => document.querySelector<HTMLElement>(TRIGGER)!
@@ -121,6 +125,21 @@ test("the server's version shows in the menu, not on the button", async () => {
 
   expect(document.querySelector(`[role="menu"] ${SERVER_VERSION}`)).not.toBeNull()
 })
+
+test.each(["online", "unreachable"] as const)(
+  "the version opens the Docs panel at its release notes while %s",
+  async (connection) => {
+    const router = await mount(connection, INFO)
+    await openMenu()
+
+    await select(document.querySelector<HTMLElement>(SERVER_VERSION)!)
+    await settle()
+
+    const { panel, doc, section } = router.state.location.search
+    expect({ panel, doc, section }).toEqual({ panel: "docs", doc: RELEASE_NOTES, section: RELEASE_SECTION })
+    expect(document.querySelector('[role="menu"]')).toBeNull()
+  }
+)
 
 test("picking a theme saves it and shows the page in it", async () => {
   await mount("online")
