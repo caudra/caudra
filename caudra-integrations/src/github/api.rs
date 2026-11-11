@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 
 use super::TOKEN_FIELD;
 use super::queries::Document;
-use super::wire::{GraphQlReply, Message};
+use super::wire::{GraphQlReply, ValidationFailure};
 use crate::IntegrationError;
 use crate::connection::{Connection, Host, Secret};
 use crate::transport::{ApiBase, Method, Request, Response};
@@ -217,10 +217,16 @@ impl<'a> Api<'a> {
 }
 
 /// GitHub's own words for a refusal, or its status when it gave none.
+/// GitHub's first specific reason, such as "Can not approve your own pull
+/// request", else its summary, such as "Unprocessable Entity".
 pub(super) fn refusal_message(response: &Response) -> String {
-    serde_json::from_slice::<Message>(&response.body)
-        .map(|message| message.message)
-        .unwrap_or_else(|_| format!("GitHub answered {}", response.status))
+    serde_json::from_slice::<ValidationFailure>(&response.body)
+        .ok()
+        .and_then(|failure| {
+            let reason = failure.reasons().next().map(str::to_owned);
+            reason.or(failure.message)
+        })
+        .unwrap_or_else(|| format!("GitHub answered {}", response.status))
 }
 
 fn refusal(response: &Response) -> IntegrationError {

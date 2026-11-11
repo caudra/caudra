@@ -13,11 +13,6 @@ use crate::model::{
 const MESSAGE_FIELD: &str = "message";
 
 #[derive(Deserialize)]
-pub(super) struct Message {
-    pub message: String,
-}
-
-#[derive(Deserialize)]
 pub(super) struct GraphQlReply<T> {
     pub data: Option<T>,
     #[serde(default)]

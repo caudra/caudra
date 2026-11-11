@@ -84,6 +84,7 @@ const NEW_BASE: &str = "main";
 const NEW_TITLE: &str = "Add a farewell";
 const NEW_NUMBER: u64 = 8;
 const UNPROCESSABLE: u16 = 422;
+const SELF_APPROVAL: &str = "Review Can not approve your own pull request";
 const ALREADY_EXISTS: &str = "A pull request already exists for octo:feature2.";
 const NO_COMMITS: &str = "No commits between main and feature2";
 const REPO_ISSUES: &str = "https://api.github.com/repos/octo/hello/issues";
@@ -963,6 +964,31 @@ fn a_refused_create_keeps_githubs_reason(answer: Value, reason: Reason, message:
     assert_eq!(refused.reason(), reason);
     assert_eq!(refused.to_string(), message);
     assert_eq!(fake.sent().len(), 1);
+}
+
+#[test]
+fn a_refused_review_names_githubs_reason_not_its_status() {
+    let fake = fake();
+    fake.reply(
+        REVIEWS,
+        UNPROCESSABLE,
+        &[],
+        json!({ "message": "Unprocessable Entity", "errors": [SELF_APPROVAL], "status": "422" })
+            .to_string()
+            .into_bytes(),
+    );
+    let review = ReviewSubmission {
+        verdict: ReviewVerdict::Approve,
+        body: TEXT.to_owned(),
+        comments: Vec::new(),
+    };
+
+    let refused = GitHub
+        .submit_review(&connection(&fake, PUBLIC), &change(), &review)
+        .unwrap_err();
+
+    assert_eq!(refused.reason(), Reason::Failed);
+    assert_eq!(refused.to_string(), SELF_APPROVAL);
 }
 
 #[test_case("octo:feature2", NEW_TITLE; "head_in_a_fork")]

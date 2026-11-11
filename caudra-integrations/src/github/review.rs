@@ -8,9 +8,7 @@ use super::GitHub;
 use super::api::{Api, decode, refusal_message};
 use super::pulls::{PULLS, REPOS, owner_and_name, pull, pull_query};
 use super::queries::{DRAFT, Document, READY, REPLY, RESOLVE, SUMMARY, UNRESOLVE};
-use super::wire::{
-    CreatedPull, DiffSide, ReplyData, RestComment, RestReview, Summary, ValidationFailure,
-};
+use super::wire::{CreatedPull, DiffSide, ReplyData, RestComment, RestReview, Summary};
 use crate::IntegrationError;
 use crate::change_requests::ChangeRequestReview;
 use crate::connection::Connection;
@@ -307,27 +305,13 @@ impl ChangeRequestReview for GitHub {
 }
 
 /// A 422 that names a pull request already open on the branches is a
-/// conflict. Any other carries GitHub's first reason, which says more than
-/// its summary does.
+/// conflict.
 fn create_refusal(response: &Response) -> IntegrationError {
-    if response.status != UNPROCESSABLE {
-        return IntegrationError::from_status(response.status, refusal_message(response));
+    let message = refusal_message(response);
+    if response.status == UNPROCESSABLE && message.to_ascii_lowercase().contains(ALREADY_EXISTS) {
+        return IntegrationError::Conflict(message);
     }
-    let Ok(failure) = serde_json::from_slice::<ValidationFailure>(&response.body) else {
-        return IntegrationError::Failed(refusal_message(response));
-    };
-    if let Some(reason) = failure
-        .reasons()
-        .find(|reason| reason.to_ascii_lowercase().contains(ALREADY_EXISTS))
-    {
-        return IntegrationError::Conflict(reason.to_owned());
-    }
-    let message = failure
-        .reasons()
-        .next()
-        .or(failure.message.as_deref())
-        .map_or_else(|| refusal_message(response), str::to_owned);
-    IntegrationError::Failed(message)
+    IntegrationError::from_status(response.status, message)
 }
 
 /// Runs a mutation that takes the pull request's node id.
