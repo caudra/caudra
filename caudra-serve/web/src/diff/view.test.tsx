@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { EditorView } from "@codemirror/view"
 
 import { WorkbenchError, type workbenchClient } from "@/workbench/client"
+import { language } from "@/workbench/language"
 import type { FileDiff } from "@/workbench/schema"
 import { EDIT, FOLDS, MOVES, type Fixture } from "./fixtures"
 import { PREVIEW_DELAY, useLiveStructure } from "./live"
@@ -119,8 +120,25 @@ test("each hunk header holds the actions its caller draws", async () => {
 })
 
 test("a diff without a structure compares the texts here", async () => {
-  const { container } = await mount(<DiffView path="notes.txt" old={"a\nb\n"} next={"a\nc\n"} />)
-  expect([...container.querySelectorAll(".dv-mark-changed")].map(mark => mark.textContent)).toEqual(["b", "c"])
+  const { container } = await mount(<DiffView path="notes.txt" old={"a\nlet b = 1\n"} next={"a\nlet b = 2\n"} />)
+  expect([...container.querySelectorAll(".dv-mark-changed")].map(mark => mark.textContent)).toEqual(["1", "2"])
+})
+
+const CALL: Fixture = {
+  old: "fn main() {\n    let total = (\"b\", 2, false);\n}\n",
+  next: "fn main() {\n    let total = (\"a\", 1, true);\n}\n",
+  structure: { ...EDIT.structure, hunks: [{ ...EDIT.structure.hunks[0], rows: [["=", 1, 1], ["-", 2, [[18, 30, "c"]]], ["+", 2, [[18, 29, "c"]]], ["=", 3, 3]] }] },
+}
+
+test.each<[string, boolean]>([
+  ["split", true],
+  ["unified", false],
+])("a changed span that starts inside one syntax token and covers others is one element: %s", async (_, split) => {
+  const { container } = await view(CALL, { split })
+  await act(async () => { await language(PATH) })
+  const marks = [...container.querySelectorAll(".dv-mark-changed")]
+  expect(marks.map(mark => mark.textContent)).toEqual(['b", 2, false', 'a", 1, true'])
+  for (const mark of marks) expect(mark.querySelectorAll("span").length).toBeGreaterThanOrEqual(3)
 })
 
 type Client = ReturnType<typeof workbenchClient>

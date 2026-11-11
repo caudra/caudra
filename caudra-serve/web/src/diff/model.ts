@@ -10,6 +10,14 @@ const MIN_UNCHANGED_FOLD = 4
 const SCAN_LIMIT = 500
 const LINE_BREAK = /\r?\n/
 const FINAL_BREAK = /\r?\n$/
+/** Changed spans read as one change when nothing but whitespace and at most this many other
+ * characters without letters or digits part them: the `.` of a member access, the `().` of a
+ * chained call, the `::` of a path, the `", "` between two strings. A longer run of punctuation,
+ * such as `) => {`, is structure the change kept. */
+const MAX_JOINED_PUNCTUATION = 3
+const WORD_CHARACTER = /[\p{L}\p{N}_]/u
+const WHITESPACE = /\s/g
+const SIDES = ["old", "new"] as const
 const LINE_ENGINE = "line:"
 const CLIENT_ENGINE = "line:client"
 /** Why the server compared line by line when a syntax-aware diff was in reach. A line engine
@@ -93,9 +101,28 @@ export function fileLine(excerpt: Excerpt | undefined, side: Side, line: number)
 const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`
 const extent = (start: number): Lines => ({ start, end: start })
 
-export function diffModel(structure: DiffStructure, counts: Record<Side, number>, excerpt?: Excerpt): DiffModel {
+const joins = (gap: string) => !WORD_CHARACTER.test(gap) && gap.replace(WHITESPACE, "").length <= MAX_JOINED_PUNCTUATION
+
+/** One line's spans as drawn: neighbours of a kind joined across a short plain gap, and no
+ * changed spans on a line without a counterpart or whose every word changed, so a run of
+ * wholly changed lines reads as one block. */
+export function emphasis(text: string, marks: readonly Mark[], paired: boolean): Mark[] {
+  const joined: Mark[] = []
+  for (const mark of marks.toSorted((a, b) => a.from - b.from)) {
+    const last = joined.at(-1)
+    if (last?.kind === mark.kind && (mark.from <= last.to || joins(text.slice(last.to, mark.from)))) last.to = Math.max(last.to, mark.to)
+    else joined.push({ ...mark })
+  }
+  const changed = joined.filter(mark => mark.kind === "changed")
+  const rest = changed.reduceRight((left, mark) => left.slice(0, mark.from) + left.slice(mark.to), text)
+  const whole = changed.some(mark => WORD_CHARACTER.test(text.slice(mark.from, mark.to))) && !WORD_CHARACTER.test(rest)
+  return paired && !whole ? joined : joined.filter(mark => mark.kind !== "changed")
+}
+
+export function diffModel(structure: DiffStructure, texts: Record<Side, string>, excerpt?: Excerpt): DiffModel {
+  const counts = { old: lineCount(texts.old), new: lineCount(texts.new) }
   const kinds = { old: new Map<number, LineKind>(), new: new Map<number, LineKind>() }
-  const marks: DiffModel["marks"] = { old: [], new: [] }
+  const spans = { old: new Map<number, Mark[]>(), new: new Map<number, Mark[]>() }
   const entries: Entry[] = []
   const hunks: HunkRef[] = []
   const changes: DiffModel["changes"] = []
@@ -103,8 +130,8 @@ export function diffModel(structure: DiffStructure, counts: Record<Side, number>
     const [start, end] = side === "old" ? move.before : move.after
     return line >= start && line < end
   })
-  const paint = (side: Side, line: number, spans: WireSpan[]) => {
-    for (const [from, to, kind] of spans) marks[side].push({ line, from, to, kind: kind === "c" ? "changed" : kind === "w" ? "whitespace" : "moved" })
+  const paint = (side: Side, line: number, wire: WireSpan[]) => {
+    if (wire.length) spans[side].set(line, wire.map(([from, to, kind]) => ({ line, from, to, kind: kind === "c" ? "changed" : kind === "w" ? "whitespace" : "moved" })))
   }
   let old = 1
   let next = 1
@@ -162,6 +189,16 @@ export function diffModel(structure: DiffStructure, counts: Record<Side, number>
     hunks.push({ index, kind: hunk.kind, scope: hunk.scope, old: { start: start.old, end: old }, new: { start: start.new, end: next } })
   })
   unchanged(Math.min(counts.old + 1 - old, counts.new + 1 - next))
+  const unpaired = { old: new Set<number>(), new: new Set<number>() }
+  for (const block of entries.flatMap(entry => entry.kind === "fold" ? entry.blocks : [entry])) {
+    if (block.kind !== "change" || (block.old.end > block.old.start && block.new.end > block.new.start)) continue
+    for (const side of SIDES) for (let line = block[side].start; line < block[side].end; line++) unpaired[side].add(line)
+  }
+  const drawn = (side: Side) => {
+    const lines = withoutFinalBreak(texts[side]).split(LINE_BREAK)
+    return [...spans[side]].flatMap(([line, own]) => emphasis(lines[line - 1] ?? "", own, !unpaired[side].has(line)))
+  }
+  const marks = { old: drawn("old"), new: drawn("new") }
   const links: DiffModel["links"] = {
     old: structure.moves.map(move => ({ line: move.before[0], label: `Moved to L${fileLine(excerpt, "new", move.after[0])}`, target: { side: "new", line: move.after[0] } })),
     new: structure.moves.map(move => ({ line: move.after[0], label: `Moved from L${fileLine(excerpt, "old", move.before[0])}`, target: { side: "old", line: move.before[0] } })),
@@ -182,7 +219,7 @@ export function splitLayout(model: DiffModel, expanded: ReadonlySet<string>): Re
   const sides = { old: emptySide(), new: emptySide() }
   for (const entry of visible(model, expanded)) {
     if (entry.kind === "fold") {
-      for (const side of ["old", "new"] as const) sides[side].folds.push({ key: entry.key, label: entry.label, ...entry[side] })
+      for (const side of SIDES) sides[side].folds.push({ key: entry.key, label: entry.label, ...entry[side] })
       continue
     }
     if (entry.kind !== "change") continue
@@ -190,7 +227,7 @@ export function splitLayout(model: DiffModel, expanded: ReadonlySet<string>): Re
     if (extra > 0) sides.old.gaps.push({ before: entry.old.end, rows: extra })
     if (extra < 0) sides.new.gaps.push({ before: entry.new.end, rows: -extra })
   }
-  for (const hunk of model.hunks) for (const side of ["old", "new"] as const) sides[side].headers.push({ before: hunk[side].start, hunk: hunk.index })
+  for (const hunk of model.hunks) for (const side of SIDES) sides[side].headers.push({ before: hunk[side].start, hunk: hunk.index })
   return sides
 }
 

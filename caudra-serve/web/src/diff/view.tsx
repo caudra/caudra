@@ -14,7 +14,7 @@ import { language } from "@/workbench/language"
 import type { HunkAction } from "@/workbench/schema"
 import { oldNumbers, paintSide, paintUnified, painted, type Handlers } from "./editor"
 import { HUNK_KEYS, hunkAt } from "./hunk"
-import { diffModel, engineNote, fallbackStructure, fileLine, lineCount, splitLayout, unifiedLayout, withoutFinalBreak, type DiffStructure, type Excerpt, type HunkRef, type MoveLink, type Side } from "./model"
+import { diffModel, engineNote, fallbackStructure, fileLine, splitLayout, unifiedLayout, withoutFinalBreak, type DiffStructure, type Excerpt, type HunkRef, type MoveLink, type Side } from "./model"
 import "./diff.css"
 
 /** Narrower than this, a diff shows unified even when split is chosen. */
@@ -79,7 +79,7 @@ const theme = EditorView.theme({
   "&": { backgroundColor: "var(--background)", color: "var(--foreground)" },
   ".cm-scroller": { fontFamily: "var(--font-mono)", lineHeight: "1.6" },
   ".cm-content": { caretColor: "var(--foreground)" },
-  ".cm-gutters": { backgroundColor: "var(--muted)", color: "var(--muted-foreground)", border: "none" },
+  ".cm-gutters": { backgroundColor: "var(--background)", color: "var(--dv-number)", border: "none", borderRight: "2px solid var(--background)" },
   ".cm-cursor, .cm-cursor-secondary": { borderLeftColor: "var(--foreground)" },
   "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground": { backgroundColor: "color-mix(in srgb, var(--primary) 25%, transparent)" },
   "&.cm-focused": { outline: "none" },
@@ -110,7 +110,7 @@ export default function DiffView(props: DiffViewProps) {
   const actions = hunkActions !== undefined
   const hunkKeys = props.onHunkKey !== undefined
   const structure = useMemo(() => props.structure ?? fallbackStructure(old, latest.current.next), [props.structure, old, props.structure ? null : next])
-  const model = useMemo(() => diffModel(structure, { old: lineCount(old), new: lineCount(latest.current.next) }, props.excerpt), [structure, old, props.excerpt])
+  const model = useMemo(() => diffModel(structure, { old, new: latest.current.next }, props.excerpt), [structure, old, props.excerpt])
   const [expanded, setExpanded] = useState(NO_FOLDS)
   const [support, setSupport] = useState<LanguageSupport | null>(null)
   const dark = useSyncExternalStore(subscribeTheme, darkClass)

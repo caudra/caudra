@@ -1,14 +1,14 @@
 import { expect, test } from "bun:test"
 
 import { EDIT, FOLDS, MOVES, REINDENT, type Fixture } from "./fixtures"
-import { diffModel, engineNote, fallbackStructure, fileLine, lineCount, splitLayout, unifiedLayout, type DiffStructure, type Excerpt } from "./model"
+import { diffModel, emphasis, engineNote, fallbackStructure, fileLine, lineCount, splitLayout, unifiedLayout, type DiffStructure, type Excerpt, type Mark, type MarkKind } from "./model"
 
 const FOLD_KEY = "fold:2:3"
 const NONE: ReadonlySet<string> = new Set()
 const TWELVE = Array.from({ length: 12 }, (_, index) => `line ${index + 1}`)
 const text = (lines: string[]) => `${lines.join("\n")}\n`
 
-const model = ({ old, next, structure }: Fixture) => diffModel(structure, { old: lineCount(old), new: lineCount(next) })
+const model = ({ old, next, structure }: Fixture) => diffModel(structure, { old, new: next })
 const sorted = <T,>(lines: ReadonlyMap<number, T>) => [...lines].sort(([a], [b]) => a - b)
 
 test.each<[string, string, number]>([
@@ -84,7 +84,7 @@ test("unchanged runs outside the hunks fold when long enough", () => {
     before_start: 5, after_start: 5, kind: "Edited", folds: [],
     rows: [["=", 5, 5], ["=", 6, 6], ["=", 7, 7], ["-", 8, []], ["+", 8, []], ["=", 9, 9], ["=", 10, 10], ["=", 11, 11]],
   }] }
-  const unchanged = diffModel(structure, { old: lineCount(old), new: lineCount(next) })
+  const unchanged = diffModel(structure, { old, new: next })
   expect(unifiedLayout(unchanged, NONE).folds).toEqual([{ key: "same:1", label: "4 unchanged lines", start: 1, end: 5 }])
   expect(unifiedLayout(unchanged, new Set(["same:1"])).folds).toEqual([])
   expect(unchanged.entries.at(-1)).toEqual({ kind: "same", old: { start: 12, end: 13 }, new: { start: 12, end: 13 } })
@@ -102,6 +102,33 @@ test.each<[string, string, string, DiffStructure["hunks"][number]["rows"][]]>([
   ]],
 ])("fallbackStructure: %s", (_, old, next, rows) => {
   expect(fallbackStructure(old, next).hunks.map(hunk => hunk.rows)).toEqual(rows)
+})
+
+type Span = [number, number, MarkKind]
+const marksOf = (spans: Span[]): Mark[] => spans.map(([from, to, kind]) => ({ line: 1, from, to, kind }))
+
+test.each<[string, string, Span[], boolean, Span[]]>([
+  ["one token", "  const scale = 1", [[16, 17, "changed"]], true, [[16, 17, "changed"]]],
+  ["tokens apart by whitespace join", "  return start + 59 * 60", [[17, 19, "changed"], [20, 21, "changed"], [22, 24, "changed"]], true, [[17, 24, "changed"]]],
+  ["tokens apart by a chained call join", "  name.trim().lower()", [[7, 11, "changed"], [14, 19, "changed"]], true, [[7, 19, "changed"]]],
+  ["tokens apart by a word stay apart", "  { name: input.name, role: \"guest\" }", [[16, 20, "changed"], [29, 34, "changed"]], true, [[16, 20, "changed"], [29, 34, "changed"]]],
+  ["tokens apart by a long run of punctuation stay apart", "f(a) => {b}", [[2, 3, "changed"], [9, 10, "changed"]], true, [[2, 3, "changed"], [9, 10, "changed"]]],
+  ["every word changed", "  const a = load()", [[2, 16, "changed"]], true, []],
+  ["only punctuation changed", "})", [[1, 2, "changed"]], true, [[1, 2, "changed"]]],
+  ["a line without a counterpart", "  extra(1)", [[2, 7, "changed"]], false, []],
+  ["kinds stay apart", "    value", [[0, 4, "whitespace"], [4, 9, "changed"]], false, [[0, 4, "whitespace"]]],
+  ["moved spans join like changed ones", "a b", [[0, 1, "moved"], [2, 3, "moved"]], false, [[0, 3, "moved"]]],
+])("emphasis: %s", (_, text, spans, paired, expected) => {
+  expect(emphasis(text, marksOf(spans), paired)).toEqual(marksOf(expected))
+})
+
+test.each<[string, Fixture, Record<"old" | "new", Span[]>]>([
+  ["a paired edit keeps its token", EDIT, { old: [[16, 17, "changed"]], new: [[16, 17, "changed"]] }],
+  ["an inserted line drops its emphasis", FOLDS, { old: [[0, 4, "whitespace"]], new: [[0, 8, "whitespace"]] }],
+])("model emphasis: %s", (_, fixture, expected) => {
+  const { marks } = model(fixture)
+  expect(marks.old.filter(mark => mark.line === marks.old[0].line).map(({ from, to, kind }) => [from, to, kind])).toEqual(expected.old)
+  expect(marks.new.filter(mark => mark.line === marks.new[0].line).map(({ from, to, kind }) => [from, to, kind])).toEqual(expected.new)
 })
 
 const EXCERPT: Excerpt = { old: [[1, 40], [4, 88]], new: [[1, 40], [5, 89]] }

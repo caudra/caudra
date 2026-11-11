@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 
 import { EDIT, FOLDS, MOVES, REINDENT, type Fixture } from "./fixtures"
 import { hunkAt, hunkLines, keyText } from "./hunk"
-import { diffModel, lineCount, type DiffStructure, type HunkRef, type Side } from "./model"
+import { diffModel, type DiffStructure, type HunkRef, type Side } from "./model"
 
 type Rows = DiffStructure["hunks"][number]["rows"]
 
@@ -22,7 +22,7 @@ test.each<[string, DiffStructure, [number, number], [number, number]]>([
 })
 
 test.each<[string, Fixture]>([["edit", EDIT], ["moves", MOVES], ["folds", FOLDS], ["reindent", REINDENT]])("hunk lines count what the model draws: %s", (_name, fixture) => {
-  const model = diffModel(fixture.structure, { old: lineCount(fixture.old), new: lineCount(fixture.next) })
+  const model = diffModel(fixture.structure, { old: fixture.old, new: fixture.next })
   for (const hunk of model.hunks) {
     const { before, after } = hunkLines(fixture.structure, hunk.index)
     expect([before[1], after[1]]).toEqual([hunk.old.end - hunk.old.start, hunk.new.end - hunk.new.start])

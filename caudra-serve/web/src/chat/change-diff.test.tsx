@@ -71,7 +71,7 @@ async function settle() {
 
 /** A card of `patch`, which this page has not asked the server about yet unless a test before did. */
 const patchCard = (patch: string) => <StructuredOutput output={{ Patch: { files: [{ path: PATH, patch, additions: 1, deletions: 1, truncated: false }] } }} />
-const gutter = (container: HTMLElement) => [...container.querySelectorAll<HTMLElement>(".cm-lineNumbers .cm-gutterElement")].filter(element => element.style.visibility !== "hidden").map(element => element.textContent)
+const gutter = (container: HTMLElement) => [...container.querySelectorAll<HTMLElement>(".cm-lineNumbers .cm-gutterElement")].filter(element => element.style.visibility !== "hidden" && element.textContent !== "").map(element => element.textContent)
 
 test("a patch card draws the server's view, numbered from where its hunk sits in the file", async () => {
   const editDiff = mock(async (_request: EditRequest): Promise<ChangeView | null> => PATCH_VIEW)
