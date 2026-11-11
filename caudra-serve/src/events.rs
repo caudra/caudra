@@ -253,9 +253,10 @@ pub(crate) struct SessionStatus {
     /// run there; it is not stopped.
     #[serde(default, skip_serializing_if = "Not::not")]
     pub offline: bool,
-    /// The server's own store saved the session, so its lists hold it. A
-    /// session is told open before its holder first saves it. Never set for
-    /// a remote node's session, which its node saves in its own store.
+    /// The store of the session's node saved it, so the node's lists hold
+    /// it. A session is told open before its holder first saves it. A
+    /// remote node tells when its own store saved one, over a link that
+    /// negotiated `native`.
     #[serde(default, skip_serializing_if = "Not::not")]
     pub saved: bool,
 }
@@ -825,10 +826,10 @@ fn listed_statuses(
     })
 }
 
-/// The sessions among `open` that the server's own store saved. Those in
+/// The sessions among `open` that the store of `state_dir` saved. Those in
 /// `known` were saved when asked before and stay saved while open, so the
 /// store is read only for the rest. Blocks.
-fn saved_open(
+pub(crate) fn saved_open(
     state_dir: &StateDir,
     open: impl Iterator<Item = CaudraId>,
     known: &HashSet<CaudraId>,
@@ -918,7 +919,7 @@ impl Seen {
         }
         statuses.retain(|session, _| self.visible.contains(*session));
         for status in statuses.values_mut() {
-            status.saved = self.saved.contains(&status.session);
+            status.saved |= self.saved.contains(&status.session);
         }
         statuses
     }

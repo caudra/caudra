@@ -4,7 +4,7 @@
 //! node's sessions, and how often its lists changed, told to the hub on
 //! control as they change.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
 use std::mem;
 use std::path::Path;
@@ -43,7 +43,7 @@ use super::{
 use crate::SERVE_LIMITS;
 use crate::acp_socket::{AcpConnector, SOCKET_LIMITS};
 use crate::auth::Principal;
-use crate::events::StatusFeed;
+use crate::events::{StatusFeed, saved_open};
 use crate::lifetime::Lifetime;
 use crate::node::{AcpClient, Caller, Node, SessionsClock};
 use crate::projects::Projects;
@@ -437,27 +437,47 @@ async fn serve_http(channel: Channel, node: Arc<dyn Node>, hub: String) {
 }
 
 /// Tells the hub the node's sessions, then what changes, until the link
-/// ends.
+/// ends. Over a link that negotiated `native`, each session the node's own
+/// store saved is told once, after the inventory that lists it.
 async fn announce(link: &Link, served: &Served) -> LinkError {
     let control = link.control();
+    let tells_saved = match link.ready().await {
+        Ok(negotiated) => negotiated
+            .selected
+            .features
+            .contains(ChannelKind::Native.as_str()),
+        Err(error) => return error,
+    };
     let mut told: BTreeMap<CaudraId, NodeSession> = BTreeMap::new();
+    let mut told_saved: HashSet<CaudraId> = HashSet::new();
     let mut revision = 0;
     let mut ticks = time::interval(ANNOUNCE_EVERY);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         ticks.tick().await;
         let source = Arc::clone(&served.sessions);
-        let current: BTreeMap<CaudraId, NodeSession> =
-            match task::spawn_blocking(move || source.sessions()).await {
-                Ok(sessions) => sessions
-                    .into_iter()
-                    .map(|session| (session.id, session))
-                    .collect(),
-                Err(error) => {
-                    tracing::error!(%error, "could not ask which sessions a node holds");
-                    continue;
-                }
+        let state_dir = served.projects.storage().clone();
+        let known = told_saved.clone();
+        let read = task::spawn_blocking(move || {
+            let sessions: BTreeMap<CaudraId, NodeSession> = source
+                .sessions()
+                .into_iter()
+                .map(|session| (session.id, session))
+                .collect();
+            let saved = if tells_saved {
+                saved_open(&state_dir, sessions.keys().copied(), &known)
+            } else {
+                HashSet::new()
             };
+            (sessions, saved)
+        });
+        let (current, saved) = match read.await {
+            Ok(read) => read,
+            Err(error) => {
+                tracing::error!(%error, "could not ask which sessions a node holds");
+                continue;
+            }
+        };
         let listed = |sessions: &BTreeMap<CaudraId, NodeSession>| {
             sessions
                 .values()
@@ -492,10 +512,18 @@ async fn announce(link: &Link, served: &Served) -> LinkError {
                 });
             }
         }
+        for session in saved.difference(&told_saved) {
+            told_now = told_now.and_then(|()| {
+                control.send(Message::Saved {
+                    session: session.to_string(),
+                })
+            });
+        }
         if let Err(error) = told_now {
             return error;
         }
         told = current;
+        told_saved = saved;
     }
 }
 

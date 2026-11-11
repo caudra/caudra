@@ -78,6 +78,7 @@ const POLICY_FIELD: &str = "policy";
 const LINK_DISABLED_REASON: &str = "linking turned off in the TUI";
 const LINK_DISABLED_WIRE: &str = "\"link_disabled\"";
 const WS_POLICY_CLOSE: u16 = 1008;
+const SAVED_SESSION: &str = "session";
 
 fn private_tempdir() -> io::Result<TempDir> {
     let mut builder = Builder::new();
@@ -852,6 +853,21 @@ fn changed_reads_back_as_it_was_sent() {
             "browsers": "5",
             "browser_projects": ["a", "b"],
         })
+    );
+    assert_eq!(Message::decode(&encoded).unwrap(), message);
+}
+
+#[test]
+fn saved_reads_back_as_it_was_sent() {
+    let message = Message::Saved {
+        session: SAVED_SESSION.into(),
+    };
+
+    let encoded = message.encode().unwrap();
+
+    assert_eq!(
+        serde_json::from_slice::<Value>(&encoded).unwrap(),
+        json!({ "v": WIRE_VERSION, "type": "saved", "session": SAVED_SESSION })
     );
     assert_eq!(Message::decode(&encoded).unwrap(), message);
 }

@@ -210,6 +210,8 @@ struct Announced {
     pid: u32,
     state: Option<PaneState>,
     offline: bool,
+    /// The node's own store saved it, as the node told.
+    saved: bool,
 }
 
 /// A node with the processes it has linked, newest last, and the sessions
@@ -505,19 +507,22 @@ impl LinkHub {
         self.linked()
             .iter()
             .flat_map(|(id, node)| {
-                node.sessions.iter().map(|(&session, announced)| {
-                    SessionStatus::held(
-                        session,
-                        HeldBy {
-                            node: id.clone(),
-                            instance: announced.holder.instance.to_string(),
-                            kind: announced.holder.kind.clone(),
-                            pid: announced.pid,
-                        },
-                        announced.state,
-                        announced.offline,
-                    )
-                })
+                node.sessions
+                    .iter()
+                    .map(|(&session, announced)| SessionStatus {
+                        saved: announced.saved,
+                        ..SessionStatus::held(
+                            session,
+                            HeldBy {
+                                node: id.clone(),
+                                instance: announced.holder.instance.to_string(),
+                                kind: announced.holder.kind.clone(),
+                                pid: announced.pid,
+                            },
+                            announced.state,
+                            announced.offline,
+                        )
+                    })
             })
             .collect()
     }
@@ -657,7 +662,13 @@ impl LinkHub {
                     })
                 }
                 Ok(Message::Status { session, state, .. }) => {
-                    self.tell(id, instance, &session, &state);
+                    self.tell(id, instance, &session, |announced| {
+                        announced.state = parse_state(&state);
+                    });
+                    Ok(())
+                }
+                Ok(Message::Saved { session }) => {
+                    self.tell(id, instance, &session, |announced| announced.saved = true);
                     Ok(())
                 }
                 Ok(Message::Changed {
@@ -722,12 +733,12 @@ impl LinkHub {
         };
         let pid = attached.pid;
         let listed_before = listed(&node.sessions);
-        let mut kept: BTreeMap<CaudraId, Option<PaneState>> = BTreeMap::new();
+        let mut kept: BTreeMap<CaudraId, (Option<PaneState>, bool)> = BTreeMap::new();
         let instances = &node.instances;
         node.sessions.retain(|session, announced| {
             let theirs = announced.holder.instance == *instance;
             if theirs {
-                kept.insert(*session, announced.state);
+                kept.insert(*session, (announced.state, announced.saved));
             }
             let gone = !instances
                 .iter()
@@ -741,13 +752,15 @@ impl LinkHub {
             let Ok(session) = announced.session.parse::<CaudraId>() else {
                 continue;
             };
+            let (state, saved) = kept.get(&session).copied().unwrap_or_default();
             node.sessions.insert(
                 session,
                 Announced {
                     holder: announced.holder,
                     pid,
-                    state: kept.get(&session).copied().flatten(),
+                    state,
                     offline: false,
+                    saved,
                 },
             );
         }
@@ -762,7 +775,8 @@ impl LinkHub {
         self.changed.notify_one();
     }
 
-    fn tell(&self, id: &str, instance: &Locator, session: &str, state: &str) {
+    /// Notes what `instance` of node `id` told of a session it announced.
+    fn tell(&self, id: &str, instance: &Locator, session: &str, told: impl FnOnce(&mut Announced)) {
         let Ok(session) = session.parse::<CaudraId>() else {
             return;
         };
@@ -772,7 +786,7 @@ impl LinkHub {
             .and_then(|node| node.sessions.get_mut(&session))
             .filter(|session| session.holder.instance == *instance)
         {
-            announced.state = parse_state(state);
+            told(announced);
         }
         self.changed.notify_one();
     }

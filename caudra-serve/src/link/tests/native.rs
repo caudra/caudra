@@ -1,14 +1,17 @@
 //! A hub opens a `native` channel to a session its node shows, addressed by
 //! the node's key and the session's id, and the node serves it as its host
 //! joined it. Every other address, and every other protocol version, is
-//! refused before the host hears of it.
+//! refused before the host hears of it. Only a hub that offers `native` is
+//! told which sessions the node's own store saved.
 
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
-use caudra_link::control::{Counter, Holder, ProcessKind};
+use caudra_link::control::{Counter, Hello, Holder, Message, ProcessKind};
 use caudra_link::identity::random_id;
 use caudra_link::transport::memory_pair;
 use caudra_link::{
@@ -17,22 +20,25 @@ use caudra_link::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
+use caudra_storage::sessions::{Session as StoredSession, SessionDatabase};
 use futures_lite::io::{AsyncReadExt, AsyncWriteExt, copy};
 use futures_util::FutureExt;
 use futures_util::future::{self, BoxFuture};
 use http::StatusCode;
+use serde_json::Value;
 use tempfile::TempDir;
 use test_case::test_case;
 use tokio::sync::oneshot;
 use tokio::time;
 use url::Url;
 
-use super::{FIRST_EPOCH, NoSessions, WAIT, WEBSOCKET_SCHEME, link_hub};
+use super::{CWD, FIRST_EPOCH, MODEL, NoSessions, WAIT, WEBSOCKET_SCHEME, link_hub};
 use crate::acp_socket::{NativeJoin, NativeServing};
 use crate::link::channels::{NodeSession, Served, SessionSource, serve_link};
 use crate::link::registry::node_id;
 use crate::link::{LINK_PATH, hello, now_ms};
 use crate::node::{AcpClient, Node};
+use crate::sessions::tests::Message as StoredMessage;
 use crate::test_server::{private_dir, projects_of};
 
 const HUB_ADDRESS: &str = "127.0.0.1:1";
@@ -40,6 +46,11 @@ const REQUEST: &str = "request";
 const CONTROLLER: &str = "controller";
 const ECHOED: &[u8] = b"frames both ways";
 const NEVER_ANSWERED: &str = "the channel never answered";
+const NEVER_ANNOUNCED: &str = "the node stopped announcing its sessions";
+const FIRST_ASKED: &str = "0";
+const SECOND_ASKED: &str = "1";
+const LAST_ASKED: &str = "2";
+const SAVED: &str = "saved";
 
 /// A host that joins every session it is asked for, serving the client by
 /// echoing what it sends, and notes each join.
@@ -93,6 +104,24 @@ impl SessionSource for Shown {
     }
 }
 
+/// One session titled by how often the node asked for it, so the node
+/// announces an inventory each time it asks.
+struct Retitled {
+    id: CaudraId,
+    asked: AtomicUsize,
+}
+
+impl SessionSource for Retitled {
+    fn sessions(&self) -> Vec<NodeSession> {
+        vec![NodeSession {
+            id: self.id,
+            title: self.asked.fetch_add(1, Ordering::Relaxed).to_string(),
+            project: String::new(),
+            state: None,
+        }]
+    }
+}
+
 /// A hub and a node linked over memory, the node serving `sessions` with
 /// [`Echo`] as its host.
 struct NativeLink {
@@ -104,7 +133,17 @@ struct NativeLink {
 
 impl NativeLink {
     async fn start(sessions: Arc<dyn SessionSource>) -> Self {
-        let (hub_state, node_state) = (private_dir(), private_dir());
+        Self::start_in(private_dir(), sessions, true).await
+    }
+
+    /// Links a node of the state in `node_state` to a hub that offers
+    /// `native` only when `hub_native`.
+    async fn start_in(
+        node_state: TempDir,
+        sessions: Arc<dyn SessionSource>,
+        hub_native: bool,
+    ) -> Self {
+        let hub_state = private_dir();
         let hub = link_hub(&hub_state.path().canonicalize().unwrap());
         let node_root = node_state.path().canonicalize().unwrap();
         let identity = NodeIdentity::load_or_create(&node_root).unwrap();
@@ -135,7 +174,15 @@ impl NativeLink {
             )),
         )
         .unwrap();
-        let (hub_link, hub_driver) = Link::start(hub_session, options(hub.hello.clone())).unwrap();
+        let hub_hello = Hello {
+            features: if hub_native {
+                hub.hello.features.clone()
+            } else {
+                BTreeSet::new()
+            },
+            ..hub.hello.clone()
+        };
+        let (hub_link, hub_driver) = Link::start(hub_session, options(hub_hello)).unwrap();
         tokio::spawn(node_driver);
         tokio::spawn(hub_driver);
         let host = Arc::new(Echo::default());
@@ -231,4 +278,48 @@ async fn a_mismatched_native_version_is_refused_over_the_link(native_version: Op
 
     assert_eq!(refusal(refused), CloseCode::VersionMismatch);
     assert!(link.host.joined().is_empty());
+}
+
+/// A hub that offers no `native` may predate [`Message::Saved`], so only
+/// one that offers it is told the sessions the node's store saved, each
+/// once, after the inventory that lists it.
+#[test_case(true, &[FIRST_ASKED, SAVED, SECOND_ASKED, LAST_ASKED] ; "a_hub_offering_native_hears_it_once")]
+#[test_case(false, &[FIRST_ASKED, SECOND_ASKED, LAST_ASKED] ; "any_other_hub_never_hears_it")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_the_nodes_store_saved_is_told(hub_native: bool, expected: &[&str]) {
+    let session = StoredSession::<StoredMessage, Value, Value>::new(MODEL, CWD);
+    let node_state = private_dir();
+    // Held open as a running node holds its store, so the node's readers
+    // share it instead of waiting for it whole.
+    let mut store = SessionDatabase::open_state(&StateDir::from_path(
+        node_state.path().canonicalize().unwrap(),
+    ))
+    .unwrap();
+    store.save(&session, None).unwrap();
+    let source = Retitled {
+        id: session.id,
+        asked: AtomicUsize::default(),
+    };
+    let link = NativeLink::start_in(node_state, Arc::new(source), hub_native).await;
+
+    let mut control = link.hub.control();
+    let mut heard = Vec::new();
+    while heard.last().is_none_or(|last| last != LAST_ASKED) {
+        match time::timeout(WAIT, control.recv())
+            .await
+            .expect(NEVER_ANNOUNCED)
+            .unwrap()
+        {
+            Message::Inventory { sessions, .. } => {
+                heard.extend(sessions.into_iter().map(|announced| announced.title));
+            }
+            Message::Saved { session: told } if told == session.id.to_string() => {
+                heard.push(SAVED.to_owned());
+            }
+            Message::Saved { session: told } => heard.push(told),
+            _ => {}
+        }
+    }
+
+    assert_eq!(heard, expected);
 }
