@@ -10,7 +10,7 @@ export function ReviewThread({ thread, request, detail, capabilities, write }: {
   const client = useApp(state => state.integrationsClient)
   const canReply = capabilities?.review && detail.permissions.comment && thread.can_reply
   const canResolve = capabilities?.resolve_threads && detail.permissions.resolve && thread.can_resolve
-  return <details open={!thread.outdated} className="rounded border p-3">
+  return <details open={!thread.outdated} className="rounded border p-3" data-thread-id={thread.id}>
     <summary className="cursor-pointer text-sm pointer-coarse:min-h-11">
       {thread.path}:{thread.start_line ? `${thread.start_line}-` : ""}{thread.line ?? "unknown"} ({thread.side} side)
       {thread.resolved ? " · Resolved" : " · Unresolved"}{thread.outdated && " · Outdated"}

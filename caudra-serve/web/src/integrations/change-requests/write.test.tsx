@@ -8,7 +8,7 @@ import { button, cleanup, click, CONNECTION, DESCRIPTOR, DETAIL, HOST, LATER, mo
 import { checkText, requestText, textAttachment, threadText } from "./add-to-chat"
 import { BINARY_DIFF, LARGE_DIFF } from "./files"
 import { CLOSE_WARNING, MERGE_WARNING } from "./merge"
-import { DRAFT_DISCARDED, INVALID_COMMENT_LINES } from "./review"
+import { DRAFT_DISCARDED } from "./review"
 import ChangeRequestTab from "./tab"
 
 const TAB = { kind: "change-request" as const, host: HOST, repo: REPO, number: DETAIL.number }
@@ -60,7 +60,7 @@ async function setup(options: {
     if (path === "/api/integrations") return Response.json({ integrations: [{ ...DESCRIPTOR, capabilities: { ...DESCRIPTOR.capabilities, ...options.capabilities } }], connections: [CONNECTION] })
     if (url.pathname.endsWith("/threads")) return Response.json({ items: threads })
     if (url.pathname.endsWith("/files")) return Response.json({ items: options.files ?? [FILE], truncated: false })
-    if (url.pathname.endsWith("/file")) return Response.json({ path: url.searchParams.get("path"), old: "const old = 1\n", new: "const next = 2\n", binary: false, too_large: options.tooLarge ?? false })
+    if (url.pathname.endsWith("/file")) return Response.json({ path: url.searchParams.get("path"), old: "const old = 1\nkeep()\nfinish()\n", new: "const next = 2\nkeep()\nfinish()\n", binary: false, too_large: options.tooLarge ?? false })
     if (url.pathname.endsWith("/checks")) return Response.json({ items: [CHECK] })
     return Response.json(detail)
   })
@@ -81,6 +81,8 @@ async function change(element: HTMLInputElement | HTMLTextAreaElement | HTMLSele
 const confirm = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')].find(button => button.textContent === label)!
 const submit = (button: HTMLButtonElement) => act(async () => { button.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })) })
 const showFile = async () => { await click(button("Files")); await click(button(PATH)) }
+const lineButton = (side: "old" | "new", line: number) => document.querySelector<HTMLButtonElement>(`[aria-label="Comment on line ${line} (${side} side)"]`)!
+const selectLine = (side: "old" | "new", line: number, extend = false) => act(async () => { lineButton(side, line).dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: extend })) })
 
 test.each(["capability", "permission"])("write controls stay hidden without the %s", async gate => {
   await setup(gate === "capability" ? { capabilities: { review: false, merge_methods: [], drafts: false, change_requests: false, resolve_threads: false } }
@@ -112,13 +114,13 @@ test("draft comments survive section changes, support undo, and submit as one re
   const otherId = tabId({ ...TAB, number: TAB.number + 1 })
   act(() => store.getState().setReviewDraft(otherId, { verdict: "approve", body: SUMMARY, comments: [] }))
   await showFile()
-  await change(field("Line"), "3")
-  await change(field("Start line, optional"), "2")
-  await change(field("Side"), "old")
+  await selectLine("old", 2)
+  await selectLine("old", 3, true)
   await change(field("Comment"), BODY)
   await submit(button("Add draft comment"))
   expect(writes).toHaveLength(0)
   expect(store.getState().reviewDrafts[TAB_ID]?.comments).toHaveLength(1)
+  expect(document.querySelector('.dv [data-draft-id]')?.textContent).toContain(BODY)
   await click(button("Conversation"))
   await change(field("Verdict"), "request_changes")
   await change(field("Review summary"), SUMMARY)
@@ -133,15 +135,27 @@ test("draft comments survive section changes, support undo, and submit as one re
   expect(store.getState().reviewDrafts[otherId]?.body).toBe(SUMMARY)
 })
 
-test("invalid line ranges leave the draft unchanged and explain the refusal", async () => {
+test("a reversed range is normalized and switching sides starts a new range without losing text", async () => {
   const { store } = await setup()
   await showFile()
-  await change(field("Line"), "2")
-  await change(field("Start line, optional"), "3")
+  await selectLine("new", 3)
   await change(field("Comment"), BODY)
+  await selectLine("new", 1, true)
+  expect(button("Add draft comment").form?.textContent).toContain(`${PATH}:1-3 (new side)`)
+  await selectLine("old", 2, true)
+  expect(field("Comment").value).toBe(BODY)
   await submit(button("Add draft comment"))
-  expect(document.querySelector('[role="alert"]')?.textContent).toBe(INVALID_COMMENT_LINES)
-  expect(store.getState().reviewDrafts[TAB_ID]).toBeUndefined()
+  expect(store.getState().reviewDrafts[TAB_ID]?.comments).toMatchObject([{ line: 2, start_line: null, side: "old", body: BODY }])
+})
+
+test("current threads sit at their line while outdated and missing lines stay below the diff", async () => {
+  await setup({ threads: [THREAD, { ...THREAD, id: "outdated", outdated: true }, { ...THREAD, id: "missing", line: 99 }] })
+  await showFile()
+  const inline = document.querySelector('[data-line-widget="thread/one"]')!
+  expect(inline.getAttribute("data-side")).toBe("new")
+  expect(inline.getAttribute("data-line")).toBe("2")
+  expect(inline.querySelector("details")?.dataset.threadId).toBe(THREAD.id)
+  for (const id of ["outdated", "missing"]) expect(document.querySelector(`[data-thread-id="${id}"]`)?.closest(".dv")).toBeNull()
 })
 
 test("failed review keeps its draft and disables duplicate submits while pending", async () => {

@@ -1,6 +1,5 @@
 import { useContext, useId, useRef, useState, type FormEvent } from "react"
 import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { randomId } from "@/lib/random-id"
 import { undoToast } from "@/lib/toast"
@@ -11,7 +10,6 @@ import type { WriteAction } from "./use-write"
 
 export const DRAFT_DISCARDED = "Draft comment discarded."
 export const REVIEW_DRAFT_NOTE = "Review drafts stay in this browser tab until submitted or discarded. Reloading the page removes them."
-export const INVALID_COMMENT_LINES = "Use positive whole line numbers. The start line must not be after the end line."
 
 export function CommentBox({ label, action, busy, submit }: { label: string; action: string; busy: boolean; submit: (body: string) => Promise<boolean> }) {
   const id = useId()
@@ -27,41 +25,34 @@ export function CommentBox({ label, action, busy, submit }: { label: string; act
   </form>
 }
 
-export function DraftCommentForm({ tabId, path, busy }: { tabId: string; path: string; busy: boolean }) {
+export function DraftCommentForm({ tabId, path, side, line, start_line, busy, close }: { tabId: string; path: string; side: DraftComment["side"]; line: number; start_line: number | null; busy: boolean; close: () => void }) {
   const id = useId()
-  const [error, setError] = useState<string | null>(null)
+  const [body, setBody] = useState("")
   const draft = useApp(state => state.reviewDrafts[tabId]) ?? EMPTY_REVIEW
   const setDraft = useApp(state => state.setReviewDraft)
   const add = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (busy) return
-    const form = event.currentTarget
-    const fields = new FormData(form)
-    const body = String(fields.get("body") ?? "")
-    const line = Number(fields.get("line"))
-    const start = String(fields.get("start_line") ?? "")
-    const start_line = start ? Number(start) : null
     if (!body.trim()) return
-    if (!Number.isInteger(line) || line < 1 || (start_line !== null && (!Number.isInteger(start_line) || start_line < 1 || start_line > line))) {
-      setError(INVALID_COMMENT_LINES)
-      return
-    }
-    setError(null)
-    const comment: DraftComment = { id: randomId(), path, line, start_line, side: fields.get("side") === "old" ? "old" : "new", body }
+    const comment: DraftComment = { id: randomId(), path, line, start_line, side, body }
     setDraft(tabId, { ...draft, comments: [...draft.comments, comment] })
-    form.reset()
+    close()
   }
-  return <form className="space-y-2 border-t p-3" onSubmit={add}>
+  return <form className="space-y-2 rounded border p-3" onSubmit={add}>
     <h4 className="font-medium">Draft a line comment</h4>
-    <fieldset disabled={busy} className="flex flex-wrap items-end gap-3">
-      <div className="space-y-1"><label htmlFor={`${id}-side`}>Side</label><select id={`${id}-side`} name="side" className="block min-h-8 rounded border bg-background px-2 pointer-coarse:min-h-11"><option value="new">New</option><option value="old">Old</option></select></div>
-      <label htmlFor={`${id}-line`}>Line<Input id={`${id}-line`} name="line" type="number" min={1} step={1} required className="w-24" /></label>
-      <label htmlFor={`${id}-start`}>Start line, optional<Input id={`${id}-start`} name="start_line" type="number" min={1} step={1} className="w-24" /></label>
-    </fieldset>
-    <label htmlFor={`${id}-body`}>Comment</label><Textarea id={`${id}-body`} name="body" disabled={busy} required />
-    {error && <p role="alert" className="text-destructive">{error}</p>}
-    <Button type="submit" disabled={busy}>Add draft comment</Button>
+    <p className="font-mono text-xs">{path}:{start_line ? `${start_line}-` : ""}{line} ({side} side)</p>
+    <p className="text-xs text-muted-foreground">Shift-click another line on this side to select a range.</p>
+    <label htmlFor={`${id}-body`}>Comment</label><Textarea id={`${id}-body`} value={body} onChange={event => setBody(event.target.value)} disabled={busy} required />
+    <div className="flex gap-2"><Button type="submit" disabled={busy || !body.trim()}>Add draft comment</Button><Button type="button" variant="ghost" disabled={busy} onClick={close}>Cancel</Button></div>
   </form>
+}
+
+export function PendingComment({ comment }: { comment: DraftComment }) {
+  return <article className="space-y-2 rounded border p-3" data-draft-id={comment.id}>
+    <p className="text-xs text-muted-foreground">Pending review</p>
+    <p className="font-mono text-xs">{comment.path}:{comment.start_line ? `${comment.start_line}-` : ""}{comment.line} ({comment.side} side)</p>
+    <p className="whitespace-pre-wrap">{comment.body}</p>
+  </article>
 }
 
 export function ReviewForm({ tabId, request, write }: { tabId: string; request: RequestRef; write: WriteAction }) {

@@ -137,6 +137,7 @@ test("start a session runs the existing creation flow and attaches to its return
   const create = mock(async () => { store.setState({ activeSessionId: SESSION }) })
   store.setState({ projectTree: [], nodeListing: { kind: "listed", nodes: [] }, newSession: create, refreshModels: async () => {} })
   await click(button("Start a session"))
+  await act(async () => { await import("@/sessions/new-session") })
   expect(document.querySelector('[data-testid="new-session-flow"]')).not.toBeNull()
   await type(document.querySelector<HTMLInputElement>('[data-testid="cwd"]')!, "/workspace/project")
   await act(async () => { document.querySelector("form")!.requestSubmit() })

@@ -12,11 +12,11 @@ import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/componen
 import { cn } from "@/lib/utils"
 import { language } from "@/workbench/language"
 import type { HunkAction } from "@/workbench/schema"
-import { oldNumbers, paintSide, paintUnified, painted, type Handlers } from "./editor"
+import { lineActions, oldNumbers, paintSide, paintUnified, painted, type Handlers, type LineWidgetSpec } from "./editor"
 import { diffHighlight, diffLanguage } from "./highlight"
 import { HUNK_KEYS, hunkAt } from "./hunk"
 import { EVEN_SHARE, keepSidesShare, sidesShare, WHOLE } from "./split-setting"
-import { diffModel, engineNote, fallbackStructure, fileLine, splitLayout, unifiedLayout, withoutFinalBreak, type DiffStructure, type Excerpt, type HunkRef, type MoveLink, type Side } from "./model"
+import { diffModel, engineNote, fallbackStructure, fileLine, lineCount, splitLayout, unifiedLayout, withoutFinalBreak, type DiffStructure, type Excerpt, type HunkRef, type MoveLink, type Side } from "./model"
 import "./diff.css"
 
 /** Neither side of a split diff gets narrower than this. */
@@ -33,6 +33,10 @@ const NO_FOLDS: ReadonlySet<string> = new Set()
 const syntaxSlot = new Compartment()
 const highlightSlot = new Compartment()
 const hunkKeySlot = new Compartment()
+const lineActionSlot = new Compartment()
+const NO_WIDGETS: LineWidget[] = []
+
+export type LineWidget = LineWidgetSpec & { render: () => ReactNode }
 
 export type DiffViewProps = {
   path: string
@@ -59,6 +63,9 @@ export type DiffViewProps = {
   hunkActions?: (hunk: HunkRef) => ReactNode
   /** Runs a hunk action on the hunk at the cursor, from its key in `HUNK_KEYS`. */
   onHunkKey?: (action: HunkAction, hunk: HunkRef) => void
+  /** Stateful blocks after file lines. Keys must be unique and stable within this diff. */
+  lineWidgets?: LineWidget[]
+  onLineAction?: (side: Side, line: number, extend: boolean) => void
 }
 
 const numbered = (side: Side, excerpt: () => Excerpt | undefined) =>
@@ -107,6 +114,30 @@ export default function DiffView(props: DiffViewProps) {
   const editable = onChange !== undefined
   const actions = hunkActions !== undefined
   const hunkKeys = props.onHunkKey !== undefined
+  const commentActions = props.onLineAction !== undefined
+  const lineWidgets = props.lineWidgets ?? NO_WIDGETS
+  // CodeMirror may discard its wrappers. Moving these targets, rather than changing a
+  // portal's target, keeps React state alive even while its line is outside the viewport.
+  const lineSlots = useRef(new Map<string, HTMLElement>())
+  for (const widget of lineWidgets) {
+    let slot = lineSlots.current.get(widget.key)
+    if (!slot) {
+      slot = document.createElement("div")
+      slot.className = "dv-line-widget"
+      slot.contentEditable = "false"
+      slot.dataset.lineWidget = widget.key
+      lineSlots.current.set(widget.key, slot)
+    }
+    slot.dataset.side = widget.side
+    slot.dataset.line = String(widget.line)
+  }
+  const placement = lineWidgets.map(widget => `${widget.key}\n${widget.side}\n${widget.line}`).join("\n")
+  const widgetLines = useMemo(() => lineWidgets.length ? lineWidgets.flatMap(widget => {
+    const count = lineCount(widget.side === "old" ? old : next)
+    const run = props.excerpt?.[widget.side].findLast(([, start]) => start <= widget.line)
+    const line = run ? run[0] + widget.line - run[1] : widget.line
+    return Number.isInteger(line) && line >= 1 && line <= count && fileLine(props.excerpt, widget.side, line) === widget.line ? [{ key: widget.key, side: widget.side, line }] : []
+  }) : NO_WIDGETS, [placement, old, next, props.excerpt])
   const structure = useMemo(() => props.structure ?? fallbackStructure(old, latest.current.next), [props.structure, old, props.structure ? null : next])
   const model = useMemo(() => diffModel(structure, { old, new: latest.current.next }, props.excerpt), [structure, old, props.excerpt])
   const [expanded, setExpanded] = useState(NO_FOLDS)
@@ -153,7 +184,29 @@ export default function DiffView(props: DiffViewProps) {
     }),
     go: step => go(step),
     hunkKey: (action, view) => hunkKey(action, view),
+    lineSlot: key => lineSlots.current.get(key)!,
+    lineGap: key => {
+      const gap = document.createElement("div")
+      gap.className = "dv-widget-gap"
+      gap.dataset.lineGap = key
+      gap.style.height = `${lineSlots.current.get(key)?.getBoundingClientRect().height ?? 0}px`
+      return gap
+    },
+    lineAction: (side, line, extend) => latest.current.onLineAction?.(side, line, extend),
   }
+
+  useEffect(() => {
+    const keys = new Set(lineWidgets.map(widget => widget.key))
+    if (!keys.size) return
+    const observer = new ResizeObserver(() => {
+      for (const view of [views.current.old, views.current.new]) {
+        for (const gap of view?.dom.querySelectorAll<HTMLElement>("[data-line-gap]") ?? []) gap.style.height = `${lineSlots.current.get(gap.dataset.lineGap!)?.getBoundingClientRect().height ?? 0}px`
+        view?.requestMeasure()
+      }
+    })
+    for (const key of keys) observer.observe(lineSlots.current.get(key)!)
+    return () => observer.disconnect()
+  }, [placement])
 
   useEffect(() => {
     setSupport(null)
@@ -170,6 +223,7 @@ export default function DiffView(props: DiffViewProps) {
         { key: "Shift-Alt-F5", run: () => { handlers.current.go(-1); return true } },
       ]),
       hunkKeySlot.of([]),
+      lineActionSlot.of([]),
     ]
     const created = {
       old: mode === "split" && oldHost.current ? new EditorView({ parent: oldHost.current, state: EditorState.create({
@@ -206,6 +260,14 @@ export default function DiffView(props: DiffViewProps) {
   }, [hunkKeys, path, mode, editable])
 
   useEffect(() => {
+    for (const side of ["old", "new"] as const) {
+      const view = views.current[side]
+      view?.dispatch({ effects: lineActionSlot.reconfigure(commentActions ? lineActions(side, line => fileLine(latest.current.excerpt, side, line), () => lineCount(side === "old" ? latest.current.old : latest.current.next), handlers.current) : []) })
+      if (!commentActions) view?.dom.querySelector(".cm-gutters")?.setAttribute("aria-hidden", "true")
+    }
+  }, [commentActions, path, mode, editable])
+
+  useEffect(() => {
     const view = views.current.old
     const text = withoutFinalBreak(old)
     if (view && view.state.sliceDoc() !== text) view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } })
@@ -221,18 +283,25 @@ export default function DiffView(props: DiffViewProps) {
   useEffect(() => {
     const { old: before, new: after } = views.current
     if (!after) return
+    const open = new Set(expanded)
+    for (const entry of model.entries) if (entry.kind === "fold" && widgetLines.some(widget => widget.line >= entry[widget.side].start && widget.line < entry[widget.side].end)) open.add(entry.key)
     if (mode === "split") {
-      const layout = splitLayout(model, expanded)
+      const layout = splitLayout(model, open)
       shown.current.deleted = []
-      before?.dispatch({ effects: paintSide({ side: "old", doc: before.state.doc, model, layout: layout.old, actions: false }, handlers.current) })
-      after.dispatch({ effects: paintSide({ side: "new", doc: after.state.doc, model, layout: layout.new, actions }, handlers.current) })
+      before?.dispatch({ effects: paintSide({ side: "old", doc: before.state.doc, model, layout: layout.old, actions: false, widgets: widgetLines.filter(widget => widget.side === "old") }, handlers.current) })
+      after.dispatch({ effects: paintSide({ side: "new", doc: after.state.doc, model, layout: layout.new, actions, widgets: widgetLines.filter(widget => widget.side === "new") }, handlers.current) })
       return
     }
-    const layout = unifiedLayout(model, expanded)
+    const layout = unifiedLayout(model, open)
     shown.current.deleted = layout.deleted
     const text = { doc: Text.of(old.split(LINE_BREAK)), tree: oldTree, highlighter, version: ++version.current, fileLine: (line: number) => fileLine(props.excerpt, "old", line) }
-    after.dispatch({ effects: paintUnified(after.state.doc, model, layout, text, actions, handlers.current) })
-  }, [model, expanded, mode, old, oldTree, highlighter, actions, path, editable, props.excerpt])
+    after.dispatch({ effects: paintUnified(after.state.doc, model, layout, text, actions, handlers.current, widgetLines, commentActions) })
+  }, [model, expanded, mode, old, oldTree, highlighter, actions, path, editable, props.excerpt, widgetLines, commentActions])
+
+  useEffect(() => {
+    const keys = new Set(lineWidgets.map(widget => widget.key))
+    for (const key of lineSlots.current.keys()) if (!keys.has(key)) lineSlots.current.delete(key)
+  }, [placement])
 
   const note = engineNote(structure.engine)
   const noteLine = note && <p role="note" className={cn("flex items-center gap-1.5 text-xs text-muted-foreground", compact && "border-b px-2 py-1")}>
@@ -270,5 +339,6 @@ export default function DiffView(props: DiffViewProps) {
         : <div ref={newHost} className="dv-side" />}
     </div>
     {hunkActions && [...slots].map(([index, slot]) => model.hunks[index] && createPortal(hunkActions(model.hunks[index]), slot, String(index)))}
+    {lineWidgets.map(widget => createPortal(widget.render(), lineSlots.current.get(widget.key)!, widget.key))}
   </div>
 }

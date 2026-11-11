@@ -12,6 +12,7 @@ const HEADER_SIDE = -2
 const DELETED_SIDE = -1
 /** Past the last line a widget sits below it, keeping the same order. */
 const END_SIDE = 4
+export type LineWidgetSpec = { key: string; side: Side; line: number }
 
 /** What the widgets of a diff call back into. */
 export type Handlers = {
@@ -19,6 +20,9 @@ export type Handlers = {
   reveal(target: MoveLink["target"]): void
   /** A header's action slot was added to or removed from the page. */
   slot(hunk: number, element: HTMLElement, mounted: boolean): void
+  lineSlot?(key: string): HTMLElement
+  lineGap?(key: string): HTMLElement
+  lineAction?(side: Side, line: number, extend: boolean): void
 }
 
 /** Gutter cells beside a line, widget or deleted line, classed by what sits there. */
@@ -67,15 +71,21 @@ function linkButton(link: MoveLink, handlers: Handlers) {
   return button
 }
 
-type NumberRow = { text: string; className: string }
+type NumberRow = { text: string; className: string; widgets?: string[]; action?: number }
 
 class NumberMarker extends GutterMarker {
   readonly rows: readonly NumberRow[]
-  constructor(rows: readonly NumberRow[]) { super(); this.rows = rows }
+  readonly handlers?: Handlers
+  constructor(rows: readonly NumberRow[], handlers?: Handlers) { super(); this.rows = rows; this.handlers = handlers }
   eq(other: NumberMarker) { return JSON.stringify(other.rows) === JSON.stringify(this.rows) }
   toDOM() {
     const column = element("div", "dv-numbers")
-    for (const row of this.rows) column.append(element("div", row.className, row.text))
+    for (const row of this.rows) {
+      const cell = element("div", row.className, row.text)
+      if (row.action !== undefined && this.handlers) cell.append(commentButton("old", row.action, this.handlers))
+      column.append(cell)
+      for (const key of row.widgets ?? []) if (this.handlers?.lineGap) column.append(this.handlers.lineGap(key))
+    }
     return column
   }
 }
@@ -165,10 +175,15 @@ class DeletedWidget extends WidgetType {
   readonly lines: DeletedLine[]
   readonly key: string
   readonly handlers: Handlers
-  constructor(lines: DeletedLine[], key: string, handlers: Handlers) { super(); this.lines = lines; this.key = key; this.handlers = handlers }
+  readonly widgets: LineWidgetSpec[]
+  readonly actions: boolean
+  constructor(lines: DeletedLine[], key: string, handlers: Handlers, widgets: LineWidgetSpec[] = [], actions = false) { super(); this.lines = lines; this.key = key; this.handlers = handlers; this.widgets = widgets; this.actions = actions }
   eq(other: DeletedWidget) { return other.key === this.key }
-  get numbers() { return new NumberMarker(this.lines.map(line => ({ text: String(line.number), className: cellClass(line.kind) }))) }
-  get cells() { return new NumberMarker(this.lines.map(line => ({ text: "", className: cellClass(line.kind) }))) }
+  private rows(numbers: boolean, actions = false) { return this.lines.map(line => ({ text: numbers ? String(line.number) : "", className: cellClass(line.kind), widgets: this.widgets.filter(widget => widget.line === line.number).map(widget => widget.key), action: actions ? line.number : undefined })) }
+  get numbers() { return new NumberMarker(this.rows(true), this.handlers) }
+  get cells() { return new NumberMarker(this.rows(false), this.handlers) }
+  get buttons() { return new NumberMarker(this.rows(false, this.actions), this.handlers) }
+  ignoreEvent(event: Event) { return !(this.actions && event.type === "mousemove") }
   toDOM() {
     const block = element("div", "dv-deleted")
     for (const { number, text, kind, marks, tokens, link } of this.lines) {
@@ -185,9 +200,62 @@ class DeletedWidget extends WidgetType {
       fill(row, text, at, text.length, tokens)
       if (link) row.append(linkButton(link, this.handlers))
       block.append(row)
+      for (const widget of this.widgets) if (widget.line === number && this.handlers.lineSlot) block.append(this.handlers.lineSlot(widget.key))
     }
     return block
   }
+}
+
+class LineWidget extends WidgetType {
+  readonly key: string
+  readonly handlers: Handlers
+  constructor(key: string, handlers: Handlers) { super(); this.key = key; this.handlers = handlers }
+  eq(other: LineWidget) { return other.key === this.key }
+  toDOM() { return this.handlers.lineSlot!(this.key) }
+}
+
+function commentButton(side: Side, line: number, handlers: Handlers) {
+  const button = element("button", "dv-line-action", "+")
+  button.setAttribute("type", "button")
+  button.setAttribute("aria-label", `Comment on line ${line} (${side} side)`)
+  button.dataset.commentLine = String(line)
+  button.dataset.commentSide = side
+  button.addEventListener("click", event => { event.preventDefault(); handlers.lineAction?.(side, line, event.shiftKey) })
+  return button
+}
+
+class CommentMarker extends GutterMarker {
+  readonly side: Side
+  readonly line: number
+  readonly handlers: Handlers
+  constructor(side: Side, line: number, handlers: Handlers) { super(); this.side = side; this.line = line; this.handlers = handlers }
+  eq(other: CommentMarker) { return other.side === this.side && other.line === this.line }
+  toDOM() { return commentButton(this.side, this.line, this.handlers) }
+}
+
+export function lineActions(side: Side, number: (line: number) => number, count: () => number, handlers: Handlers) {
+  return [gutter({
+    class: "dv-comment-gutter",
+    lineMarker: (view, line) => {
+      const local = view.state.doc.lineAt(line.from).number
+      return local <= count() ? new CommentMarker(side, number(local), handlers) : null
+    },
+    widgetMarker: (_view, widget) => widget instanceof DeletedWidget ? widget.buttons : null,
+    lineMarkerChange: update => update.docChanged || update.transactions.some(transaction => transaction.effects.some(effect => effect.is(setDiff))),
+  }), EditorView.updateListener.of(update => {
+    update.view.dom.querySelector(".cm-gutters")?.removeAttribute("aria-hidden")
+  }), EditorView.domEventHandlers({
+    mousemove(event, view) {
+      const target = event.target instanceof Element ? event.target : null
+      if (target?.closest(".cm-gutters")) return false
+      const row = target?.closest<HTMLElement>(".cm-line, [data-old-line]")
+      const old = row?.dataset.oldLine
+      const line = old ? Number(old) : row ? number(view.state.doc.lineAt(view.posAtDOM(row)).number) : null
+      for (const button of view.dom.querySelectorAll<HTMLElement>(".dv-line-action")) button.classList.toggle("dv-line-hover", button.dataset.commentSide === (old ? "old" : side) && Number(button.dataset.commentLine) === line)
+      return false
+    },
+    mouseleave(_event, view) { for (const button of view.dom.querySelectorAll(".dv-line-hover")) button.classList.remove("dv-line-hover"); return false },
+  })]
 }
 
 function blockBefore(doc: Text, line: number, widget: WidgetType, side: number): Range<Decoration> {
@@ -209,9 +277,10 @@ export type SideInput = {
   layout: SideLayout
   /** Whether headers on this side offer an action slot. */
   actions: boolean
+  widgets?: LineWidgetSpec[]
 }
 
-function sideRanges({ side, doc, model, layout, actions }: SideInput, handlers: Handlers) {
+function sideRanges({ side, doc, model, layout, actions, widgets = [] }: SideInput, handlers: Handlers) {
   const ranges: Range<Decoration>[] = []
   const cells: Range<GutterMarker>[] = []
   for (const [line, kind] of model.kinds[side]) {
@@ -234,6 +303,7 @@ function sideRanges({ side, doc, model, layout, actions }: SideInput, handlers: 
   }
   for (const gap of layout.gaps) ranges.push(blockBefore(doc, gap.before, new GapWidget(gap.rows), gap.opening ? DELETED_SIDE : GAP_SIDE))
   for (const header of layout.headers) ranges.push(blockBefore(doc, header.before, new HeaderWidget(model.hunks[header.hunk], actions, handlers), HEADER_SIDE))
+  for (const widget of widgets) if (widget.line >= 1 && widget.line <= doc.lines) ranges.push(Decoration.widget({ widget: new LineWidget(widget.key, handlers), block: true, side: 1 }).range(doc.line(widget.line).to))
   return { ranges, cells: RangeSet.of(cells, true) }
 }
 
@@ -260,10 +330,13 @@ function oldLines(old: OldText, model: DiffModel, lines: Lines): DeletedLine[] {
 }
 
 /** The new text with the old lines between, in the unified view. */
-export function paintUnified(doc: Text, model: DiffModel, layout: UnifiedLayout, old: OldText, actions: boolean, handlers: Handlers) {
-  const { ranges, cells } = sideRanges({ side: "new", doc, model, layout, actions }, handlers)
+export function paintUnified(doc: Text, model: DiffModel, layout: UnifiedLayout, old: OldText, actions: boolean, handlers: Handlers, widgets: LineWidgetSpec[] = [], lineActions = false) {
+  const paired = new Map([...layout.oldLines].map(([next, before]) => [before, next]))
+  const mapped = widgets.flatMap(widget => widget.side === "new" ? [widget] : paired.has(widget.line) ? [{ ...widget, line: paired.get(widget.line)! }] : [])
+  const { ranges, cells } = sideRanges({ side: "new", doc, model, layout, actions, widgets: mapped }, handlers)
   for (const { before, old: lines } of layout.deleted) {
-    ranges.push(blockBefore(doc, before, new DeletedWidget(oldLines(old, model, lines), `${lines.start}:${lines.end}:${old.version}`, handlers), DELETED_SIDE))
+    const own = widgets.filter(widget => widget.side === "old" && widget.line >= lines.start && widget.line < lines.end).map(widget => ({ ...widget, line: old.fileLine(widget.line) }))
+    ranges.push(blockBefore(doc, before, new DeletedWidget(oldLines(old, model, lines), `${lines.start}:${lines.end}:${old.version}`, handlers, own, lineActions), DELETED_SIDE))
   }
   const numbers = [...layout.oldLines].filter(([line]) => line <= doc.lines).map(([line, number]) => numberMarker(old.fileLine(number)).range(doc.line(line).from))
   return setDiff.of({ decorations: Decoration.set(ranges, true), cells, numbers: RangeSet.of(numbers, true) })

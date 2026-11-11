@@ -135,6 +135,7 @@ test.each([DEVICES, NODES, INTEGRATIONS])("%s opens its dialog, which returns th
   await openMenu()
 
   await select(menuItem(title))
+  if (title === INTEGRATIONS) await act(async () => { await import("@/integrations/settings-dialog") })
   await settle()
 
   const opened = sheet(title)

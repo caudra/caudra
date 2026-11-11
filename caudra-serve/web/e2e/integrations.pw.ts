@@ -20,6 +20,7 @@ const ISSUE_TITLE = "ACME-1: Reconnect drops the session"
 const ISSUE_CODE = "session 4711: resume refused: token expired"
 const GITHUB_ISSUE = "octo/hello#3: Greeting is not localized"
 const ISSUE_SITE = "acme.atlassian.net"
+const LINE_COMMENT = "Keep the greeting callable from this entry point."
 
 async function fixture(name: string) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -95,13 +96,25 @@ test("connects an integration, reviews a pull request, replies, resolves and mer
     await expect(main).toBeVisible()
     await expect(page.getByRole("button", { name: new RegExp(`^${GREETING.replace(".", "\\.")} added`) }).filter({ visible: true })).toBeVisible()
     await main.click()
-    await expect(page.getByRole("region", { name: `Diff for ${MAIN}`, exact: true }).filter({ visible: true })).toBeVisible()
-    const thread = page.locator("details").filter({ hasText: THREAD }).filter({ visible: true })
+    const diff = page.getByRole("region", { name: `Diff for ${MAIN}`, exact: true }).filter({ visible: true })
+    await expect(diff).toBeVisible()
+    const threadSlot = diff.locator('[data-line-widget="PRRT_kwDOhello0001"][data-side="new"][data-line="4"]')
+    const thread = threadSlot.locator('details[data-thread-id="PRRT_kwDOhello0001"]')
+    await expect(thread).toContainText(THREAD)
+    await expect(threadSlot.locator("xpath=preceding-sibling::*[1]")).toContainText("greeting::hello")
     await expect(thread.locator("summary")).toContainText(`${MAIN}:4 (new side)`)
     await expect(thread.locator("summary")).toContainText("Unresolved")
     await thread.getByLabel("Reply to thread", { exact: true }).fill(REPLY)
     await write(page, `${API}/threads/PRRT_kwDOhello0001/replies`, "POST", 201, () => thread.getByRole("button", { name: "Reply", exact: true }).click())
     await write(page, `${API}/threads/PRRT_kwDOhello0001/resolved`, "PUT", 204, () => thread.getByRole("button", { name: "Resolve thread", exact: true }).click())
+
+    const lineAction = diff.getByRole("button", { name: "Comment on line 4 (new side)", exact: true })
+    await lineAction.focus()
+    await lineAction.click()
+    const draft = diff.locator('[data-line-widget="draft-editor"][data-side="new"][data-line="4"]')
+    await draft.getByLabel("Comment", { exact: true }).fill(LINE_COMMENT)
+    await draft.getByRole("button", { name: "Add draft comment", exact: true }).click()
+    await expect(diff.locator("[data-draft-id]")).toContainText(LINE_COMMENT)
 
     await section("Conversation").click()
     await page.getByLabel("Conversation comment", { exact: true }).filter({ visible: true }).fill(COMMENT)
@@ -109,7 +122,7 @@ test("connects an integration, reviews a pull request, replies, resolves and mer
     await page.getByLabel("Verdict", { exact: true }).filter({ visible: true }).selectOption("approve")
     await page.getByLabel("Review summary", { exact: true }).filter({ visible: true }).fill(REVIEW)
     const review = await write(page, `${API}/reviews`, "POST", 201, () => page.getByRole("button", { name: "Submit review", exact: true }).filter({ visible: true }).click())
-    expect(review).toEqual({ verdict: "approve", body: REVIEW, comments: [] })
+    expect(review).toEqual({ verdict: "approve", body: REVIEW, comments: [{ path: MAIN, line: 4, start_line: null, side: "new", body: LINE_COMMENT }] })
 
     await page.getByLabel("Merge method", { exact: true }).filter({ visible: true }).selectOption("squash")
     await page.getByRole("button", { name: "Merge pull request", exact: true }).filter({ visible: true }).click()
