@@ -663,6 +663,10 @@ impl SessionControl for RemoteControl {
                 reply,
                 task_card,
             ),
+            SessionRequest::ShellStop {
+                execution_id,
+                reply,
+            } => self.ask(Ok(WireOperation::ShellStop { execution_id }), reply, done),
             SessionRequest::Workflow { request, reply } => self.ask(
                 Ok(WireOperation::Workflow { request }),
                 reply,

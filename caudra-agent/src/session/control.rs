@@ -1065,6 +1065,11 @@ pub enum SessionRequest {
         operation: TaskOperation,
         reply: ControlReply<TaskCard>,
     },
+    /// Stops one foreground shell command and nothing else, under the gate a task's kill takes.
+    ShellStop {
+        execution_id: String,
+        reply: ControlReply<()>,
+    },
     Workflow {
         request: WorkflowRequest,
         reply: ControlReply<WorkflowResponse>,
@@ -1287,7 +1292,7 @@ impl SessionRequest {
     pub fn capability(&self) -> UnsupportedControl {
         match self {
             Self::Command(command) => command.capability(),
-            Self::Task { .. } => UnsupportedControl::Tasks,
+            Self::Task { .. } | Self::ShellStop { .. } => UnsupportedControl::Tasks,
             Self::Workflow { .. } => UnsupportedControl::Workflow,
             Self::Automation { .. } => UnsupportedControl::Automation,
         }
@@ -1297,6 +1302,7 @@ impl SessionRequest {
         match self {
             Self::Command(command) => command.reject(error),
             Self::Task { reply, .. } => reply.send(Err(error)),
+            Self::ShellStop { reply, .. } => reply.send(Err(error)),
             Self::Workflow { reply, .. } => reply.send(Err(error)),
             Self::Automation { reply, .. } => reply.send(Err(error)),
         }

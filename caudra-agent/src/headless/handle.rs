@@ -22,6 +22,7 @@ use caudra_storage::sessions::{PermissionMode, SessionLease, StoredMode};
 use caudra_workflow::{WorkflowError, WorkflowRequest};
 use caudra_workspace::{DirectoryNavigation, WorkspaceCursor, WorkspaceSession};
 use flume::{Receiver, SendError, TrySendError};
+use futures_lite::future::Boxed;
 #[cfg(debug_assertions)]
 use serde_json::Value;
 use smol::Task;
@@ -326,6 +327,21 @@ impl TaskControl for InteractiveHandle {
     }
 }
 
+impl InteractiveHandle {
+    /// Stops the command behind the gate [`TaskControl::task_control`] puts a kill behind.
+    fn shell_stop(&self, execution_id: String) -> Boxed<Result<(), ControlError>> {
+        let Some(tasks) = self.background.clone() else {
+            return Box::pin(async { Err(ControlError::Failed(TASK_UNAVAILABLE.into())) });
+        };
+        self.cancels.fence_task(async move {
+            tasks
+                .shells()
+                .cancel(&execution_id)
+                .map_err(ControlError::Failed)
+        })
+    }
+}
+
 impl WorkflowControl for InteractiveHandle {
     fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
         let route = Arc::clone(&self.mode_route);
@@ -394,6 +410,16 @@ impl SessionControl for InteractiveHandle {
                 let future = self.task_control(target, operation);
                 smol::spawn(async move {
                     reply.send(future.await);
+                })
+                .detach();
+            }
+            SessionRequest::ShellStop {
+                execution_id,
+                reply,
+            } => {
+                let stopping = self.shell_stop(execution_id);
+                smol::spawn(async move {
+                    reply.send(stopping.await);
                 })
                 .detach();
             }
@@ -2528,9 +2554,36 @@ mod tests {
         assert!(cancel.is_empty());
     }
 
-    #[test_case(TaskOperation::Kill; "kill")]
-    #[test_case(TaskOperation::Promote; "promote")]
-    fn task_control_without_background_runtime_fails_as_the_tui_does(operation: TaskOperation) {
+    type TaskAsk = fn(&InteractiveHandle, TaskTarget) -> Boxed<Result<(), ControlError>>;
+
+    fn asked_task(
+        handle: &InteractiveHandle,
+        target: TaskTarget,
+        operation: TaskOperation,
+    ) -> Boxed<Result<(), ControlError>> {
+        let asked = handle.task_control(target, operation);
+        Box::pin(async move { asked.await.map(drop) })
+    }
+
+    fn kill(handle: &InteractiveHandle, target: TaskTarget) -> Boxed<Result<(), ControlError>> {
+        asked_task(handle, target, TaskOperation::Kill)
+    }
+
+    fn promote(handle: &InteractiveHandle, target: TaskTarget) -> Boxed<Result<(), ControlError>> {
+        asked_task(handle, target, TaskOperation::Promote)
+    }
+
+    fn stop_shell(
+        handle: &InteractiveHandle,
+        target: TaskTarget,
+    ) -> Boxed<Result<(), ControlError>> {
+        handle.shell_stop(target.task_id)
+    }
+
+    #[test_case(kill; "kill")]
+    #[test_case(promote; "promote")]
+    #[test_case(stop_shell; "shell_stop")]
+    fn task_control_without_background_runtime_fails_as_the_tui_does(ask: TaskAsk) {
         let (_temp, handle, cancel) = control_handle();
         let target = TaskTarget {
             task_id: CONTROL_TASK_ID.into(),
@@ -2538,10 +2591,32 @@ mod tests {
             generation: CONTROL_RUN_ID,
         };
         assert!(matches!(
-            smol::block_on(handle.task_control(target, operation)),
+            smol::block_on(ask(&handle, target)),
             Err(ControlError::Failed(message)) if message == TASK_UNAVAILABLE
         ));
         assert!(cancel.is_empty());
+    }
+
+    /// A shell stop needs what a task's kill needs: a front end that cannot control tasks
+    /// refuses both.
+    #[test]
+    fn a_shell_stop_takes_the_capability_a_kill_takes() {
+        let (kill_reply, _) = ControlReply::channel();
+        let (stop_reply, _) = ControlReply::channel();
+        let kill = SessionRequest::Task {
+            target: TaskTarget {
+                task_id: CONTROL_TASK_ID.into(),
+                invocation_id: CONTROL_TASK_ID.into(),
+                generation: CONTROL_RUN_ID,
+            },
+            operation: TaskOperation::Kill,
+            reply: kill_reply,
+        };
+        let stop = SessionRequest::ShellStop {
+            execution_id: CONTROL_TASK_ID.into(),
+            reply: stop_reply,
+        };
+        assert_eq!(stop.capability(), kill.capability());
     }
 
     /// A task request asked before the session stopped, started a run or opened a boundary is
@@ -2550,6 +2625,12 @@ mod tests {
     #[test_case(|cancels| drop(cancels.arm(CONTROL_RUN_ID)); "started_a_run")]
     #[test_case(|cancels| { cancels.open_boundary(); }; "opened_a_boundary")]
     fn a_task_request_after_the_session_stopped_is_stale(move_on: fn(&Arc<RunCancels>)) {
+        for ask in [kill as TaskAsk, stop_shell] {
+            a_request_asked_before_the_move_is_stale(ask, move_on);
+        }
+    }
+
+    fn a_request_asked_before_the_move_is_stale(ask: TaskAsk, move_on: fn(&Arc<RunCancels>)) {
         let (temp, mut handle, _cancel) = control_handle();
         let tasks = smol::block_on(BackgroundTasks::spawn(
             StateDir::from_path(temp.path().to_path_buf()),
@@ -2562,8 +2643,8 @@ mod tests {
             invocation_id: CONTROL_TASK_ID.into(),
             generation: tasks.generation(),
         };
-        let unmoved = smol::block_on(handle.task_control(target.clone(), TaskOperation::Kill));
-        let asked = handle.task_control(target, TaskOperation::Kill);
+        let unmoved = smol::block_on(ask(&handle, target.clone()));
+        let asked = ask(&handle, target);
         move_on(&handle.cancels);
 
         assert!(matches!(

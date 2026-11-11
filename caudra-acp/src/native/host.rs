@@ -832,6 +832,16 @@ impl HostRpc {
                     })
                 })
             }
+            WireOperation::ShellStop { execution_id } => {
+                let stopping = self.answer(|reply| SessionRequest::ShellStop {
+                    execution_id,
+                    reply,
+                });
+                Box::pin(async move {
+                    stopping.await?;
+                    Ok(WireOutcome::Done)
+                })
+            }
             WireOperation::Workflow { request } => {
                 if matches!(request, WorkflowRequest::Shutdown) {
                     return Err(WireControlError::Refused {
@@ -2183,6 +2193,37 @@ mod tests {
                     card: Box::new(task_card())
                 })
             );
+        });
+    }
+
+    /// R-4CTASKARCHIVE: a shell stop reaches the session as the stop it names, behind the gate a
+    /// kill takes there, and answers as the session answered.
+    #[test_case(|| Ok(()) ; "stopped")]
+    #[test_case(|| Err(ControlError::StaleTask) ; "stale")]
+    fn a_shell_stop_reaches_the_session_as_the_command_it_names(
+        answered: fn() -> Result<(), ControlError>,
+    ) {
+        smol::block_on(async {
+            let host = Host::new();
+            let asked = WireOperation::ShellStop {
+                execution_id: INVOCATION.into(),
+            };
+            let expected = answered().map(done).map_err(WireControlError::from);
+
+            let result = requested(&host, asked, |request| {
+                let SessionRequest::ShellStop {
+                    execution_id,
+                    reply,
+                } = request
+                else {
+                    panic!("{OTHER_REQUEST}");
+                };
+                assert_eq!(execution_id, INVOCATION);
+                reply.send(answered());
+            })
+            .await;
+
+            assert_eq!(result, expected);
         });
     }
 

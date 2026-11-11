@@ -487,6 +487,10 @@ pub enum WireOperation {
         target: WireTaskTarget,
         operation: WireTaskOperation,
     },
+    /// Stops one foreground shell command, under the gate a task's kill takes.
+    ShellStop {
+        execution_id: String,
+    },
     /// What the workflow runtime's public request carries, as an SDK sends it.
     Workflow {
         request: WorkflowRequest,
