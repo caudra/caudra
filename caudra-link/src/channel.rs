@@ -1,12 +1,12 @@
 use futures::{
-    future::BoxFuture,
+    future::{BoxFuture, select},
     io::{AsyncRead, AsyncWrite},
     task::AtomicWaker,
 };
 use std::{
     collections::HashMap,
     io,
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{Arc, Mutex},
     task::{Context, Poll, ready},
 };
@@ -205,13 +205,15 @@ impl AsyncRead for Channel {
             #[cfg(debug_assertions)]
             crate::testing::began_awaiting_close_advisory(self.id());
             let liveness = self.liveness.clone();
+            let closed = self.closed.closed();
             self.eof = EndOfStream::Waiting(Box::pin(async move {
-                liveness.close_deadline().await;
+                select(pin!(liveness.close_deadline()), pin!(closed)).await;
             }));
         }
         if let EndOfStream::Waiting(deadline) = &mut self.eof {
             ready!(deadline.as_mut().poll(cx));
         }
+        self.closed.check_open()?;
         self.eof = EndOfStream::Failed;
         Poll::Ready(Err(unspecified_reset()))
     }
