@@ -14,7 +14,7 @@ import { language } from "@/workbench/language"
 import type { HunkAction } from "@/workbench/schema"
 import { oldNumbers, paintSide, paintUnified, painted, type Handlers } from "./editor"
 import { HUNK_KEYS, hunkAt } from "./hunk"
-import { diffModel, engineNote, fallbackStructure, fileLine, lineCount, splitLayout, unifiedLayout, type DiffStructure, type Excerpt, type HunkRef, type MoveLink, type Side } from "./model"
+import { diffModel, engineNote, fallbackStructure, fileLine, lineCount, splitLayout, unifiedLayout, withoutFinalBreak, type DiffStructure, type Excerpt, type HunkRef, type MoveLink, type Side } from "./model"
 import "./diff.css"
 
 /** Narrower than this, a diff shows unified even when split is chosen. */
@@ -52,6 +52,9 @@ export type DiffViewProps = {
 
 const numbered = (side: Side, excerpt: () => Excerpt | undefined) =>
   lineNumbers({ formatNumber: line => String(fileLine(excerpt(), side, line)) })
+
+/** A read-only side shows the lines the server counts, without an empty one after the final break. */
+const shownText = (text: string, editable: boolean) => editable ? text : withoutFinalBreak(text)
 
 const darkClass = () => document.documentElement.classList.contains("dark")
 function subscribeTheme(listener: () => void) {
@@ -172,11 +175,11 @@ export default function DiffView(props: DiffViewProps) {
     ]
     const created = {
       old: mode === "split" && oldHost.current ? new EditorView({ parent: oldHost.current, state: EditorState.create({
-        doc: latest.current.old,
+        doc: withoutFinalBreak(latest.current.old),
         extensions: [base, numbered("old", () => latest.current.excerpt), EditorState.readOnly.of(true), EditorView.contentAttributes.of({ "aria-label": `Before ${path}` })],
       }) }) : null,
       new: newHost.current ? new EditorView({ parent: newHost.current, state: EditorState.create({
-        doc: latest.current.next,
+        doc: shownText(latest.current.next, editable),
         extensions: [
           base, mode === "unified" ? oldNumbers : [], numbered("new", () => latest.current.excerpt), EditorState.readOnly.of(!editable),
           EditorState.lineSeparator.of(latest.current.next.includes("\r\n") ? "\r\n" : "\n"),
@@ -206,11 +209,13 @@ export default function DiffView(props: DiffViewProps) {
 
   useEffect(() => {
     const view = views.current.old
-    if (view && view.state.sliceDoc() !== old) view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: old } })
+    const text = withoutFinalBreak(old)
+    if (view && view.state.sliceDoc() !== text) view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } })
   }, [old, path, mode, editable])
   useEffect(() => {
     const view = views.current.new
-    if (view && view.state.sliceDoc() !== next) view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: next } })
+    const text = shownText(next, editable)
+    if (view && view.state.sliceDoc() !== text) view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } })
   }, [next, path, mode, editable])
 
   const oldTree = useMemo(() => mode === "unified" && support ? support.language.parser.parse(old) : null, [mode, support, old])

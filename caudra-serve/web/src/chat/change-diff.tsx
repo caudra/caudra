@@ -12,21 +12,20 @@ const views = new Map<string, Promise<ChangeView | null>>()
 /** Both texts of one change, with the server's structure once it has one. */
 export type ChangeTexts = Pick<ChangeView, "before" | "after"> & Partial<Pick<ChangeView, "structure" | "excerpt">>
 
-/** One file's change in the chat, read-only: its path, a split toggle, and the diff, as tall as
- * its rows up to a bound. */
+/** One file's change in the chat, read-only: a split toggle and the diff, as tall as its rows up to
+ * a bound. The card or row around it names the file. */
 export function ChangeDiff({ path, view }: { path: string; view: ChangeTexts }) {
   const smallScreen = useSmallScreen()
   const [split, setSplit] = useState(false)
   return (
     <section className="min-w-0 overflow-hidden rounded-md border" data-testid="change-diff">
-      <div className="flex items-center justify-between gap-2 bg-muted/50 px-2 text-xs">
-        <span className="truncate font-mono">{path}</span>
-        {!smallScreen && (
+      {!smallScreen && (
+        <div className="flex justify-end bg-muted/50 px-2 text-xs">
           <Button variant="ghost" size="sm" onClick={() => setSplit(!split)} aria-pressed={split}>
             {split ? "Unified" : "Split"}
           </Button>
-        )}
-      </div>
+        </div>
+      )}
       <div className="max-h-[32rem] overflow-auto">
         <Suspense fallback={<p className="p-2 text-xs">Loading diff…</p>}>
           <DiffView

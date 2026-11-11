@@ -70,9 +70,12 @@ export type UnifiedLayout = SideLayout & {
   oldLines: ReadonlyMap<number, number>
 }
 
+/** `text` without the line break that ends its last line, which starts no line of its own. */
+export const withoutFinalBreak = (text: string) => text.replace(FINAL_BREAK, "")
+
 /** How many lines `text` has, counted the way the server counts them. */
 export function lineCount(text: string): number {
-  return text === "" ? 0 : text.replace(FINAL_BREAK, "").split(LINE_BREAK).length
+  return text === "" ? 0 : withoutFinalBreak(text).split(LINE_BREAK).length
 }
 
 export function engineNote(engine: string): string | null {
