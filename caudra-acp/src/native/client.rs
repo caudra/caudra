@@ -11,12 +11,13 @@ use caudra_agent::native::{
     HeldReader, MirrorError, SessionCopy, StandIns, WireTranscriptChunk, WireTranscriptRef,
     WireValueChunk, WireValueRef,
 };
-use caudra_agent::session::control::{ControlCapabilities, ControlError, SessionController};
+use caudra_agent::session::control::ControlError;
 use caudra_agent::{CancelMap, GoalHandle};
 use flume::{Receiver, Sender};
 use smol::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use super::channel::{WireChannelFrame, read_frame, write_frame};
+use super::proxy::RemoteControl;
 use super::rpc::{
     OperationId, WireChunk, WireOperation, WireOutcome, WireRead, WireRequest, WireResult,
 };
@@ -189,6 +190,7 @@ pub async fn attach(
         frames,
         EndsRequests(Arc::clone(&requests_out)),
     ));
+    let asking = Arc::clone(&requests_out);
     let reader = Reader(requests_out);
     let snapshot = match downstream.recv_async().await {
         Ok(Downstream::Snapshot(snapshot)) => snapshot,
@@ -208,7 +210,7 @@ pub async fn attach(
         runtimes,
         resources,
     } = copy.stand_ins(session_id);
-    let (control, _) = SessionController::channel(ControlCapabilities::default());
+    let control = RemoteControl::new(asking, copy.events().clone());
     let reads = NativeReads {
         events: copy.events().clone(),
         queue,

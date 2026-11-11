@@ -9,6 +9,7 @@ mod frozen;
 mod host;
 mod intents;
 mod ledger;
+mod proxy;
 mod rpc;
 
 #[cfg(test)]

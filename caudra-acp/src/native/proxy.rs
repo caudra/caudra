@@ -1,0 +1,829 @@
+//! A remote tab's control of the session its host runs. Each command a front end asks of the
+//! session goes to the host as the operation it is on the wire, the host resolves its intent,
+//! and the answer comes back as the session's own. A command whose channel ended before the
+//! host answered ends with its outcome unknown, and nothing ever sends it again.
+
+use std::sync::Arc;
+
+use caudra_agent::session::SessionEvents;
+use caudra_agent::session::control::{
+    AgentCommand, AsideAdmission, AsidePrompt, AsideRefusal, AsideRequest, AutomationControl,
+    AutomationFuture, AutopilotReceipt, AutopilotRequest, CancelTarget, ControlCapabilities,
+    ControlError, ControlReply, ControllerHold, GoalRequest, HoldChange, LiveCommand, ModeSelected,
+    QueueAdmission, QueueListing, QueueOutcome, QueuePrompt, QueueRequest, QueueWithdrawal,
+    QueuedMessage, Restored, RunControl, SessionCommand, SessionControl, SessionModel,
+    SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget,
+    Transition, TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture,
+    WorkspaceRebindTarget,
+};
+use caudra_agent::{AgentInput, McpCommand, PromptAdmission, QueueDelivery};
+use caudra_automation::request::{AutomationError, AutomationRequest, SessionSignal};
+use caudra_automation::snapshot::PauseSource;
+use caudra_workflow::{WorkflowError, WorkflowRequest};
+
+use super::answers::{thinking_config, unexpected};
+use super::client::{Asking, Requests};
+use super::rpc::{
+    WireAgentCommand, WireAsideKind, WireAutomationSignal, WireAutopilotRequest, WireClientSpend,
+    WireHold, WireImplementOpening, WireMcpCommand, WireOperation, WireOutcome, WirePrompt,
+    WireTransition,
+};
+
+/// Why a fork is refused, before the session it became: the host forked it and adopted the
+/// fork, and a remote tab does not open it yet.
+pub const FORKED_ON_HOST: &str = "The host forked the session into";
+/// Why a prompt with PDFs attached is refused rather than sent without them.
+pub const DOCUMENTS_NOT_SENT: &str = "A remote session does not take attached PDFs yet";
+
+/// What a remote tab asks of the session its host runs, across the channel `requests` writes
+/// to. Its queue reads come from the session's copy, `events`.
+pub struct RemoteControl {
+    requests: Arc<Requests>,
+    events: SessionEvents,
+}
+
+impl RemoteControl {
+    pub(super) fn new(requests: Arc<Requests>, events: SessionEvents) -> Self {
+        Self { requests, events }
+    }
+
+    /// Sends `operation` now, then answers `reply` with what `answer` makes of the host's
+    /// outcome once it comes.
+    fn ask<T: Send + 'static>(
+        &self,
+        operation: Result<WireOperation, ControlError>,
+        reply: ControlReply<T>,
+        answer: impl FnOnce(WireOutcome) -> Result<T, ControlError> + Send + 'static,
+    ) -> Result<(), ControlError> {
+        let asking = match operation {
+            Ok(operation) => self.requests.submit(operation)?,
+            Err(refused) => {
+                reply.send(Err(refused));
+                return Ok(());
+            }
+        };
+        smol::spawn(answered(asking, reply, answer)).detach();
+        Ok(())
+    }
+
+    fn command(&self, command: SessionCommand) -> Result<(), ControlError> {
+        use WireOperation as Op;
+        match command {
+            SessionCommand::SetModel { spec, reply } => {
+                self.ask(Ok(Op::SetModel { spec }), reply, |outcome| match outcome {
+                    WireOutcome::Model { model } => model.try_into(),
+                    outcome => unexpected(outcome),
+                })
+            }
+            SessionCommand::SetMode { mode, reply, .. } => {
+                self.ask(Ok(Op::SetMode { mode }), reply, ModeSelected::try_from)
+            }
+            SessionCommand::SetThinking { thinking, reply } => self.ask(
+                Ok(Op::SetThinking { thinking }),
+                reply,
+                |outcome| match outcome {
+                    WireOutcome::Thinking { thinking } => thinking_config(&thinking),
+                    outcome => unexpected(outcome),
+                },
+            ),
+            SessionCommand::SetFast { fast, reply } => {
+                self.ask(Ok(Op::SetFast { fast }), reply, done)
+            }
+            SessionCommand::Rewind { message, reply } => {
+                self.ask(Ok(Op::Rewind { message }), reply, restored)
+            }
+            SessionCommand::Revert {
+                item_id,
+                mode,
+                reply,
+            } => self.ask(
+                Ok(Op::Revert {
+                    item_id,
+                    mode: mode.into(),
+                }),
+                reply,
+                restored,
+            ),
+            SessionCommand::Unrevert { reply } => self.ask(Ok(Op::Unrevert), reply, restored),
+            SessionCommand::Fork {
+                item_id,
+                into: None,
+                reply,
+            } => self.ask(Ok(Op::Fork { item_id }), reply, |outcome| match outcome {
+                WireOutcome::Forked { session, .. } => {
+                    Err(ControlError::Failed(format!("{FORKED_ON_HOST} {session}")))
+                }
+                outcome => unexpected(outcome),
+            }),
+            SessionCommand::Transition { transition, reply } => self.ask(
+                wire_transition(transition).map(|transition| Op::Transition { transition }),
+                reply,
+                |outcome| match outcome {
+                    WireOutcome::Transitioned {
+                        boundary_run_id,
+                        rewrite_generation,
+                    } => Ok(TransitionReceipt {
+                        boundary_run_id,
+                        rewrite_generation,
+                    }),
+                    outcome => unexpected(outcome),
+                },
+            ),
+            SessionCommand::Aside(request) => self.aside(request),
+            SessionCommand::Goal(request) => self.goal(request),
+            SessionCommand::Autopilot { request, reply } => self.ask(
+                Ok(Op::Autopilot {
+                    request: wire_autopilot(request),
+                }),
+                reply,
+                |outcome| match outcome {
+                    WireOutcome::Autopilot { engaged, goal } => Ok(AutopilotReceipt {
+                        engaged,
+                        goal: goal.map(Into::into),
+                    }),
+                    outcome => unexpected(outcome),
+                },
+            ),
+            SessionCommand::Queue(request) => self.queue(request),
+            SessionCommand::GuideTask {
+                task_id,
+                message,
+                interrupt,
+                reply,
+            } => self.ask(
+                Ok(Op::GuideTask {
+                    task_id,
+                    prompt: queued_prompt(message),
+                    interrupt,
+                }),
+                reply,
+                TaskGuideReceipt::try_from,
+            ),
+            SessionCommand::RunLearner { reply } => self.ask(Ok(Op::RunLearner), reply, flag),
+            SessionCommand::Conversation {
+                task_id,
+                command: LiveCommand::RetryNow,
+                reply,
+            } => self.ask(Ok(Op::RetryNow { task_id }), reply, done),
+            SessionCommand::Conversation {
+                task_id,
+                command: LiveCommand::Switch(change),
+                reply,
+            } => self.ask(
+                Ok(Op::SwitchConversation {
+                    task_id,
+                    model: change.route.map(|(_, model)| model.spec()),
+                    thinking: change.thinking.map(|thinking| thinking.to_string()),
+                }),
+                reply,
+                done,
+            ),
+            SessionCommand::SwitchConversation {
+                task_id,
+                model,
+                thinking,
+                reply,
+            } => self.ask(
+                Ok(Op::SwitchConversation {
+                    task_id,
+                    model,
+                    thinking,
+                }),
+                reply,
+                done,
+            ),
+            SessionCommand::SwitchTask {
+                task_id,
+                change,
+                reply,
+            } => self.ask(
+                Ok(Op::SwitchTask {
+                    task_id,
+                    model: change.route.map(|(_, model)| model.spec()),
+                    thinking: change.thinking.map(|thinking| thinking.to_string()),
+                }),
+                reply,
+                |outcome| match outcome {
+                    WireOutcome::TaskSwitched { switched } => Ok(switched.into()),
+                    outcome => unexpected(outcome),
+                },
+            ),
+            SessionCommand::SendInput { input, reply } => self.ask(
+                input_prompt(&input).map(|prompt| Op::QueueSubmit {
+                    prompt,
+                    admission: PromptAdmission::Queue,
+                }),
+                reply,
+                |outcome| match QueueAdmission::try_from(outcome)?.outcome {
+                    QueueOutcome::Refused(refusal) => {
+                        Err(ControlError::Failed(format!("{refusal:?}")))
+                    }
+                    _ => Ok(()),
+                },
+            ),
+            SessionCommand::Compact { reply } => self.ask(Ok(Op::Compact), reply, done),
+            SessionCommand::Run { command, reply } => self.ask(
+                wire_command(command).map(|command| Op::Run { command }),
+                reply,
+                done,
+            ),
+            SessionCommand::CancelRun { target, reply } => self.ask(
+                Ok(Op::CancelRun {
+                    run_id: match target {
+                        CancelTarget::Current => None,
+                        CancelTarget::Run(run_id) => Some(run_id),
+                    },
+                }),
+                reply,
+                |outcome| match outcome {
+                    WireOutcome::Cancel { outcome } => Ok(outcome.into()),
+                    outcome => unexpected(outcome),
+                },
+            ),
+            SessionCommand::SetTitle { title, reply } => {
+                self.ask(Ok(Op::SetTitle { title }), reply, done)
+            }
+            SessionCommand::Answer {
+                request_id,
+                payload,
+                reply,
+                ..
+            } => self.ask(
+                Ok(Op::Answer {
+                    request_id,
+                    payload,
+                }),
+                reply,
+                flag,
+            ),
+            SessionCommand::ReloadSettings { reply, .. } => {
+                self.ask(Ok(Op::ReloadSettings), reply, done)
+            }
+            SessionCommand::CommitSelection { selection, reply } => {
+                let SessionModel {
+                    model,
+                    thinking,
+                    fast,
+                } = *selection;
+                self.ask(
+                    Ok(Op::CommitSelection {
+                        spec: model.spec(),
+                        thinking: thinking.to_string(),
+                        fast,
+                    }),
+                    reply,
+                    done,
+                )
+            }
+            SessionCommand::Mcp { command, reply } => self.ask(
+                wire_mcp(command).map(|command| Op::Mcp { command }),
+                reply,
+                done,
+            ),
+            SessionCommand::AutomationSignal { signal, reply } => self.ask(
+                wire_signal(signal).map(|signal| Op::AutomationSignal { signal }),
+                reply,
+                done,
+            ),
+            SessionCommand::ClientSpend(spend) => {
+                let caudra_agent::session::control::ClientSpend {
+                    provider,
+                    account,
+                    model,
+                    usage,
+                    cost,
+                    billing,
+                    purpose: _,
+                } = *spend;
+                self.requests
+                    .submit(Op::ClientSpend {
+                        spend: WireClientSpend {
+                            provider,
+                            account,
+                            model,
+                            usage,
+                            cost,
+                            billing,
+                        },
+                    })
+                    .map(drop)
+            }
+            command @ (SessionCommand::Fork { .. }
+            | SessionCommand::Vacate { .. }
+            | SessionCommand::SaveClientState { .. }
+            | SessionCommand::Query { .. }) => {
+                let capability = command.capability();
+                command.reject(ControlError::Unsupported(capability));
+                Ok(())
+            }
+        }
+    }
+
+    fn aside(&self, request: AsideRequest) -> Result<(), ControlError> {
+        use WireOperation as Op;
+        match request {
+            AsideRequest::Start {
+                task_id,
+                prompt,
+                reply,
+                ..
+            } => {
+                let (kind, ask) = match prompt {
+                    AsidePrompt::Question(ask) => (WireAsideKind::Question, ask),
+                    AsidePrompt::NewThread(ask) => (WireAsideKind::NewThread, ask),
+                    AsidePrompt::CatchUp(ask) => (WireAsideKind::CatchUp, ask),
+                    AsidePrompt::Clarify { .. } => {
+                        reply.send(Ok(AsideAdmission::Refused(AsideRefusal::FrontEndOnly)));
+                        return Ok(());
+                    }
+                };
+                let question = ask.question;
+                let prompt = WirePrompt {
+                    text: question.text,
+                    message_id: None,
+                    images: inlined(&question.images),
+                    mentions: question.mentions,
+                    commits: question.commits,
+                    paste_ranges: Vec::new(),
+                };
+                self.ask(
+                    Ok(Op::AsideStart {
+                        task_id,
+                        kind,
+                        header: ask.header,
+                        prompt,
+                    }),
+                    reply,
+                    |outcome| match outcome {
+                        WireOutcome::Aside { admission } => Ok(admission.into()),
+                        outcome => unexpected(outcome),
+                    },
+                )
+            }
+            AsideRequest::Stop { run_id, reply } => {
+                self.ask(Ok(Op::AsideStop { run_id }), reply, flag)
+            }
+            AsideRequest::Forget {
+                task_id,
+                clarifying,
+                reply,
+            } => self.ask(
+                Ok(Op::AsideForget {
+                    task_id,
+                    clarifying,
+                }),
+                reply,
+                flag,
+            ),
+        }
+    }
+
+    fn goal(&self, request: GoalRequest) -> Result<(), ControlError> {
+        use WireOperation as Op;
+        match request {
+            GoalRequest::Set { condition, reply } => self.ask(
+                Ok(Op::GoalSet { condition }),
+                reply,
+                |outcome| match outcome {
+                    WireOutcome::Goal { admission } => Ok(admission.into()),
+                    outcome => unexpected(outcome),
+                },
+            ),
+            GoalRequest::Clear { reply } => {
+                self.ask(Ok(Op::GoalClear), reply, |outcome| match outcome {
+                    WireOutcome::GoalCleared { condition } => Ok(condition),
+                    outcome => unexpected(outcome),
+                })
+            }
+            GoalRequest::SetContinuationLimit { limit, reply } => {
+                self.ask(Ok(Op::GoalLimit { limit }), reply, done)
+            }
+            request @ GoalRequest::Announce { .. } => {
+                request.reject(ControlError::Unsupported(UnsupportedControl::GoalState));
+                Ok(())
+            }
+        }
+    }
+
+    fn queue(&self, request: QueueRequest) -> Result<(), ControlError> {
+        use WireOperation as Op;
+        match request {
+            QueueRequest::List { reply } => {
+                reply.send(Ok(listing(&self.events)));
+                Ok(())
+            }
+            QueueRequest::WithdrawController { reply, .. } => {
+                self.ask(Ok(Op::QueueWithdraw), reply, QueueWithdrawal::try_from)
+            }
+            QueueRequest::Submit {
+                prompt,
+                admission,
+                reply,
+                ..
+            } => self.ask(
+                queue_prompt(prompt).map(|prompt| Op::QueueSubmit { prompt, admission }),
+                reply,
+                QueueAdmission::try_from,
+            ),
+            QueueRequest::Compact {
+                message_id, reply, ..
+            } => self.ask(
+                Ok(Op::QueueCompact { message_id }),
+                reply,
+                QueueAdmission::try_from,
+            ),
+            QueueRequest::Edit {
+                id,
+                expected_revision,
+                input,
+                reply,
+            } => self.ask(
+                input_prompt(&input).map(|prompt| Op::QueueEdit {
+                    id,
+                    expected_revision,
+                    prompt,
+                }),
+                reply,
+                flag,
+            ),
+            QueueRequest::BeginEdit {
+                id,
+                expected_revision,
+                reply,
+            } => self.ask(
+                Ok(Op::QueueBeginEdit {
+                    id,
+                    expected_revision,
+                }),
+                reply,
+                |outcome| match outcome {
+                    WireOutcome::QueueDraft { draft } => Ok(draft.map(Into::into)),
+                    outcome => unexpected(outcome),
+                },
+            ),
+            QueueRequest::FinishEdit {
+                id,
+                expected_revision,
+                message,
+                reply,
+            } => self.ask(
+                Ok(Op::QueueFinishEdit {
+                    id,
+                    expected_revision,
+                    prompt: queued_prompt(message),
+                }),
+                reply,
+                flag,
+            ),
+            QueueRequest::CancelEdit {
+                id,
+                expected_revision,
+                reply,
+            } => self.ask(
+                Ok(Op::QueueCancelEdit {
+                    id,
+                    expected_revision,
+                }),
+                reply,
+                flag,
+            ),
+            QueueRequest::Move {
+                id,
+                expected_revision,
+                up,
+                reply,
+            } => self.ask(
+                Ok(Op::QueueMove {
+                    id,
+                    expected_revision,
+                    up,
+                }),
+                reply,
+                flag,
+            ),
+            QueueRequest::Remove {
+                id,
+                expected_revision,
+                reply,
+            } => self.ask(
+                Ok(Op::QueueRemove {
+                    id,
+                    expected_revision,
+                }),
+                reply,
+                |outcome| match outcome {
+                    WireOutcome::QueueRemoved { removed } => Ok(removed.map(Into::into)),
+                    outcome => unexpected(outcome),
+                },
+            ),
+            QueueRequest::SetAdmission {
+                id,
+                expected_revision,
+                admission,
+                reply,
+            } => self.ask(
+                Ok(Op::QueueSetAdmission {
+                    id,
+                    expected_revision,
+                    admission,
+                }),
+                reply,
+                flag,
+            ),
+            QueueRequest::Pause { paused, reply } => {
+                self.ask(Ok(Op::QueuePause { paused }), reply, done)
+            }
+            QueueRequest::SetDelivery {
+                delivery,
+                expected_revision,
+                reply,
+            } => self.ask(
+                Ok(Op::QueueSetDelivery {
+                    together: delivery == QueueDelivery::TogetherNextTurn,
+                    expected_revision,
+                }),
+                reply,
+                done,
+            ),
+            QueueRequest::Hold {
+                id,
+                expected_revision,
+                reply,
+            } => self.ask(
+                Ok(Op::QueueHold {
+                    id,
+                    expected_revision,
+                }),
+                reply,
+                flag,
+            ),
+            QueueRequest::ControllerHold {
+                change: HoldChange::Set(hold),
+                reply,
+                ..
+            } => self.ask(
+                Ok(Op::ControllerHold {
+                    hold: wire_hold(hold),
+                }),
+                reply,
+                flag,
+            ),
+            request @ QueueRequest::ControllerHold {
+                change: HoldChange::Release,
+                ..
+            } => {
+                request.reject(ControlError::Unsupported(UnsupportedControl::Queue));
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Answers `reply` with what `answer` makes of the outcome `asking` comes to.
+async fn answered<T>(
+    asking: Asking,
+    reply: ControlReply<T>,
+    answer: impl FnOnce(WireOutcome) -> Result<T, ControlError>,
+) {
+    reply.send(asking.outcome().await.and_then(answer));
+}
+
+/// Every control a remote tab asks of its host but what only the host's own front end does, and
+/// what native v1 does not carry yet.
+fn remote_capabilities() -> ControlCapabilities {
+    ControlCapabilities::matching(|capability| {
+        !matches!(
+            capability,
+            UnsupportedControl::Vacate
+                | UnsupportedControl::ClientState
+                | UnsupportedControl::ResetHistory
+                | UnsupportedControl::Tasks
+                | UnsupportedControl::Workflow
+                | UnsupportedControl::Automation
+                | UnsupportedControl::Query
+        )
+    })
+}
+
+impl SessionControl for RemoteControl {
+    fn capabilities(&self) -> ControlCapabilities {
+        remote_capabilities()
+    }
+
+    fn request(&self, request: SessionRequest) -> Result<(), ControlError> {
+        let capability = request.capability();
+        if !remote_capabilities().supports(&capability) {
+            request.reject(ControlError::Unsupported(capability));
+            return Ok(());
+        }
+        match request {
+            SessionRequest::Command(command) => self.command(command),
+            request => {
+                request.reject(ControlError::Unsupported(capability));
+                Ok(())
+            }
+        }
+    }
+}
+
+impl RunControl for RemoteControl {
+    fn run_command(&self, command: AgentCommand) -> Result<(), ControlError> {
+        let command = wire_command(command)?;
+        self.requests
+            .submit(WireOperation::Run { command })
+            .map(drop)
+    }
+}
+
+impl TaskControl for RemoteControl {
+    fn task_control(&self, _: TaskTarget, _: TaskOperation) -> TaskFuture {
+        Box::pin(async { Err(ControlError::Unsupported(UnsupportedControl::Tasks)) })
+    }
+}
+
+impl WorkflowControl for RemoteControl {
+    fn workflow_control(&self, _: WorkflowRequest) -> WorkflowFuture {
+        Box::pin(async { Err(WorkflowError::Unavailable) })
+    }
+}
+
+impl AutomationControl for RemoteControl {
+    fn automation_control(&self, _: AutomationRequest) -> AutomationFuture {
+        Box::pin(async { Err(AutomationError::Unavailable) })
+    }
+
+    fn automation_signal(&self, signal: SessionSignal) {
+        if let Ok(signal) = wire_signal(signal) {
+            let _ = self
+                .requests
+                .submit(WireOperation::AutomationSignal { signal });
+        }
+    }
+}
+
+fn done(outcome: WireOutcome) -> Result<(), ControlError> {
+    match outcome {
+        WireOutcome::Done => Ok(()),
+        outcome => unexpected(outcome),
+    }
+}
+
+fn flag(outcome: WireOutcome) -> Result<bool, ControlError> {
+    match outcome {
+        WireOutcome::Flag { value } => Ok(value),
+        outcome => unexpected(outcome),
+    }
+}
+
+fn restored(outcome: WireOutcome) -> Result<Restored, ControlError> {
+    match outcome {
+        WireOutcome::Restored(restored) => Ok((*restored).into()),
+        outcome => unexpected(outcome),
+    }
+}
+
+/// The move `transition` names as the host resolves it. A restore is the host's own front
+/// end's, and a remote workspace's move goes by the path its user named.
+fn wire_transition(transition: Transition) -> Result<WireTransition, ControlError> {
+    match transition {
+        Transition::Profile { name, .. } => Ok(WireTransition::Profile { name }),
+        Transition::Rebind(target) => Ok(WireTransition::Rebind {
+            cwd: match *target {
+                WorkspaceRebindTarget::Local { cwd, .. } => cwd,
+                WorkspaceRebindTarget::Remote { change, .. } => change.display_path.into(),
+            },
+        }),
+        transition @ Transition::Restore { .. } => {
+            Err(ControlError::Unsupported(transition.capability()))
+        }
+    }
+}
+
+fn wire_autopilot(request: AutopilotRequest) -> WireAutopilotRequest {
+    match request {
+        AutopilotRequest::Engage { goal } => WireAutopilotRequest::Engage { goal },
+        AutopilotRequest::EngageOwningGoal => WireAutopilotRequest::EngageOwningGoal,
+        AutopilotRequest::Stop { by } => WireAutopilotRequest::Stop { by },
+        AutopilotRequest::Settle { seq, outcome } => WireAutopilotRequest::Settle { seq, outcome },
+    }
+}
+
+fn wire_command(command: AgentCommand) -> Result<WireAgentCommand, ControlError> {
+    Ok(match command {
+        AgentCommand::Cancel { run_id } => WireAgentCommand::Cancel { run_id },
+        AgentCommand::CancelAll => WireAgentCommand::CancelAll,
+        AgentCommand::CancelSubagent { tool_use_id } => {
+            WireAgentCommand::CancelSubagent { tool_use_id }
+        }
+        AgentCommand::RetryNow => WireAgentCommand::RetryNow,
+        AgentCommand::CacheWarming(mode) => WireAgentCommand::CacheWarming { mode },
+        command @ AgentCommand::PrefixChanged => {
+            return Err(ControlError::Unsupported(command.capability()));
+        }
+    })
+}
+
+/// `command` as a remote controller asks it. A reload and a shutdown are the host's own.
+fn wire_mcp(command: McpCommand) -> Result<WireMcpCommand, ControlError> {
+    Ok(match command {
+        McpCommand::Toggle { server, enabled } => WireMcpCommand::Toggle { server, enabled },
+        McpCommand::Reconnect { server } => WireMcpCommand::Reconnect { server },
+        McpCommand::TrustOnce { server } => WireMcpCommand::TrustOnce { server },
+        McpCommand::TrustProject { server } => WireMcpCommand::TrustProject { server },
+        McpCommand::Reject { server } => WireMcpCommand::Reject { server },
+        McpCommand::Reload { .. } | McpCommand::Shutdown { .. } => {
+            return Err(ControlError::Unsupported(UnsupportedControl::Mcp));
+        }
+    })
+}
+
+/// `signal` as a remote controller sends it: what a person did. The rest the session's own
+/// front end derives from what it runs.
+fn wire_signal(signal: SessionSignal) -> Result<WireAutomationSignal, ControlError> {
+    match signal {
+        SessionSignal::HumanInput => Ok(WireAutomationSignal::HumanInput),
+        SessionSignal::Pause {
+            by: PauseSource::User,
+        } => Ok(WireAutomationSignal::Pause),
+        _ => Err(ControlError::Unsupported(UnsupportedControl::Automation)),
+    }
+}
+
+fn wire_hold(hold: ControllerHold) -> WireHold {
+    match hold {
+        ControllerHold::NextTurn(ready) => WireHold::NextTurn { ready },
+        ControllerHold::AutomaticRuns { ready, heard } => WireHold::AutomaticRuns { ready, heard },
+        ControllerHold::AutomationDelivery(ready) => WireHold::AutomationDelivery { ready },
+        ControllerHold::Peer { blocked, paused } => WireHold::Peer { blocked, paused },
+        ControllerHold::Submissions { prompt, goal } => WireHold::Submissions { prompt, goal },
+        ControllerHold::Dispatch(allowed) => WireHold::Dispatch { allowed },
+        ControllerHold::DecidesImplement(decides) => WireHold::DecidesImplement { decides },
+        ControllerHold::Implement(implement) => WireHold::Implement {
+            chosen_by: implement.chosen_by,
+            opening: implement.opening.and_then(|opening| {
+                Some(WireImplementOpening {
+                    seq: opening.autopilot_event.as_ref()?.seq,
+                    text: opening.first_text_content()?.to_owned(),
+                })
+            }),
+        },
+    }
+}
+
+/// `images` with their bytes inline, as the host takes an image (S5).
+fn inlined(images: &[caudra_providers::ImageSource]) -> Vec<caudra_providers::ImageSource> {
+    images.iter().map(|image| image.inlined()).collect()
+}
+
+/// What `input` asks, for the host to resolve as its own front end's prompt (C5).
+fn input_prompt(input: &AgentInput) -> Result<WirePrompt, ControlError> {
+    if !input.documents.is_empty() {
+        return Err(ControlError::Failed(DOCUMENTS_NOT_SENT.into()));
+    }
+    Ok(WirePrompt {
+        text: input.message.clone(),
+        message_id: input.message_id,
+        images: inlined(&input.images),
+        mentions: input.mentions.clone(),
+        commits: input.commits.clone(),
+        paste_ranges: Vec::new(),
+    })
+}
+
+fn queued_prompt(message: QueuedMessage) -> WirePrompt {
+    let QueuedMessage {
+        text,
+        images,
+        mentions,
+        commits,
+        paste_ranges,
+    } = message;
+    WirePrompt {
+        text,
+        message_id: None,
+        images: inlined(&images),
+        mentions,
+        commits,
+        paste_ranges,
+    }
+}
+
+fn queue_prompt(prompt: QueuePrompt) -> Result<WirePrompt, ControlError> {
+    match prompt {
+        QueuePrompt::Draft(message) => Ok(queued_prompt(message)),
+        QueuePrompt::Prepared(input) => input_prompt(&input),
+    }
+}
+
+/// The session's queue as its copy holds it.
+fn listing(events: &SessionEvents) -> QueueListing {
+    let snapshot = events.snapshot();
+    snapshot.queue.map_or_else(
+        || QueueListing {
+            revision: snapshot.queue_revision.unwrap_or_default(),
+            delivery: QueueDelivery::default(),
+            entries: Vec::new(),
+        },
+        |listing| *listing,
+    )
+}
