@@ -79,7 +79,7 @@ const UNOFFERED_ACTION: &str = "unoffered";
 
 /// How the host serves the session a client joins.
 #[derive(Clone, Copy)]
-enum Serving {
+pub(super) enum Serving {
     /// A host serving no tabs, which serves every session it runs.
     Spawned,
     /// A host serving tabs, which serves a tab's session while the tab publishes it.
@@ -115,7 +115,7 @@ impl HeldJoins {
     }
 }
 
-fn host(serving: Serving, adjust: impl FnOnce(&mut AcpParams)) -> Host {
+pub(super) fn host(serving: Serving, adjust: impl FnOnce(&mut AcpParams)) -> Host {
     match serving {
         Serving::Spawned => Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
             let mut params = params(SELECTED_SPEC, models);
@@ -161,15 +161,15 @@ fn open(host: &Host, open: Open) -> NativeAttachment {
     smol::block_on(host.host.open_native(open, TabParams::default())).unwrap()
 }
 
-fn publish(host: &Host, id: CaudraId) -> Publication {
+pub(super) fn publish(host: &Host, id: CaudraId) -> Publication {
     smol::block_on(host.host.publisher().publish(id, AgentMode::Build)).unwrap()
 }
 
-fn session_of(attachment: &NativeAttachment) -> CaudraId {
+pub(super) fn session_of(attachment: &NativeAttachment) -> CaudraId {
     attachment.events.snapshot.session_id.unwrap()
 }
 
-fn join(host: &Host, session: CaudraId) -> Result<NativeAttachment, String> {
+pub(super) fn join(host: &Host, session: CaudraId) -> Result<NativeAttachment, String> {
     smol::block_on(
         host.host
             .open_native(Open::Running { session }, TabParams::default()),
@@ -366,7 +366,7 @@ fn a_join_never_claims_the_session_with_what_it_hands_in() {
 }
 
 /// What a hub's end of a native channel reads next, within [`FRAME_TIMEOUT`].
-fn next_frame(hub: &mut Channel) -> WireChannelFrame {
+pub(super) fn next_frame(hub: &mut Channel) -> WireChannelFrame {
     smol::block_on(future::or(
         async {
             read_frame(hub)
@@ -417,7 +417,7 @@ fn read_held(hub: &mut Channel, mut op: u64, reference: &WireValueRef) -> String
 
 /// The session `opener` runs, joined across an in-memory link held to `policy`, served on
 /// the node's end until the hub's end, which it answers, lets go.
-fn joined_across_a_link(
+pub(super) fn joined_across_a_link(
     host: &Host,
     opener: &NativeAttachment,
     policy: Option<PolicySource>,

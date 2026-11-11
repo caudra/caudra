@@ -379,14 +379,18 @@ impl Owner {
         smol::spawn(operation).detach();
     }
 
+    /// Stops the session, then ends every subscription to it, so a client still joined, whose
+    /// reads keep the session's publisher, hears it ended.
     pub(crate) async fn stop(self) -> (Arc<SessionLease>, Option<Box<dyn AcpRuntimeGuard>>) {
         let Self {
             handle, run, guard, ..
         } = self;
         let _ = handle.cancel_tx.try_send(());
         let session_lease = Arc::clone(&handle.session_lease);
+        let events = handle.events.clone();
         drop(handle);
         run.finish().await;
+        events.close();
         (session_lease, guard)
     }
 
