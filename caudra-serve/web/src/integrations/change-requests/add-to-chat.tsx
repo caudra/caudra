@@ -21,8 +21,8 @@ export function textAttachment(name: string, text: string): Attachment {
   return { kind: "text", id: randomId(), name, text, size: byteLength(text) }
 }
 
-export function AddToChat({ name, text }: { name: string; text: string }) {
+export function AddToChat({ name, text, onAdded }: { name: string; text: string; onAdded?: () => void }) {
   const add = useAddToChat()
   const { sessionId } = usePanel()
-  return <Button variant="outline" disabled={!sessionId} title={sessionId ? undefined : "Open a session to add this to chat."} onClick={() => add(textAttachment(name, text))}>Add to chat</Button>
+  return <Button variant="outline" disabled={!sessionId} title={sessionId ? undefined : "Open a session to add this to chat."} onClick={() => { if (add(textAttachment(name, text))) onAdded?.() }}>Add to chat</Button>
 }

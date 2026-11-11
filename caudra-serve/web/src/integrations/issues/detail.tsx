@@ -1,0 +1,50 @@
+import { lazy, Suspense, useCallback, useState } from "react"
+import { useRouter } from "@tanstack/react-router"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import { useApp } from "@/store"
+import { AddToChat, textAttachment } from "../change-requests/add-to-chat"
+import { ExternalLink, IntegrationFailure, IntegrationMarkdown, PersonLabel } from "../parts"
+import { useIntegrationRead } from "../use-read"
+import { issueText } from "./model"
+
+const NewSession = lazy(() => import("@/sessions/new-session"))
+export const ATTACHMENT_REFUSED = "Caudra started the session. The issue is too large to attach, so add a shorter excerpt to its chat."
+
+export function IssueDetailPane({ connection, issueKey, repo, close, onBusyChange }: { connection: string; issueKey: string; repo?: string; close: () => void; onBusyChange: (busy: boolean) => void }) {
+  const client = useApp(state => state.integrationsClient)
+  const attach = useApp(state => state.addAttachments)
+  const open = useApp(state => state.openCenterTab)
+  const router = useRouter()
+  const load = useCallback(() => client.issue(connection, issueKey, repo), [client, connection, issueKey, repo])
+  const { data, error, refresh } = useIntegrationRead(load)
+  const [creating, setCreating] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [attachmentError, setAttachmentError] = useState<Error | null>(null)
+  return <section aria-label="Issue details" className="min-w-0 space-y-3">
+    {error !== null && <><IntegrationFailure error={error} /><Button variant="outline" onClick={refresh}>Retry</Button></>}
+    {!data && error === null && <p role="status">Loading issue…</p>}
+    {attachmentError && <IntegrationFailure error={attachmentError} />}
+    {data && <>
+      <h2 className="text-lg font-semibold">{data.key}: {data.title}</h2>
+      <div className="flex flex-wrap items-center gap-2"><Badge variant={data.done ? "secondary" : "outline"}>{data.state}</Badge>{data.kind && <span>{data.kind}</span>}<ExternalLink url={data.url}>Open on the web</ExternalLink></div>
+      {creating ? <>
+        <Button variant="ghost" disabled={busy} onClick={() => setCreating(false)}>Back to issue</Button>
+        <Suspense fallback={<p role="status">Loading session options…</p>}><NewSession onBusyChange={value => { setBusy(value); onBusyChange(value) }} complete={id => {
+          const added = attach(id, [textAttachment(data.key, issueText(data))])
+          open({ kind: "chat" }, { focus: true })
+          void router.navigate({ to: "/sessions/$sessionId", params: { sessionId: id }, search: { panel: "chat" } })
+          if (added) close()
+          else { setCreating(false); setAttachmentError(new Error(ATTACHMENT_REFUSED)) }
+        }} /></Suspense>
+      </> : <>
+        <div className="flex flex-wrap gap-2"><AddToChat name={data.key} text={issueText(data)} onAdded={close} /><Button onClick={() => setCreating(true)}>Start a session</Button></div>
+        <IntegrationMarkdown text={data.body} />
+        {data.comments_list.map(comment => <article key={comment.id} className="space-y-2 rounded border p-3">
+          <header className="flex flex-wrap items-center gap-2"><PersonLabel person={comment.author} /><time dateTime={comment.created_at} className="text-xs text-muted-foreground">{new Date(comment.created_at).toLocaleString()}</time></header>
+          <IntegrationMarkdown text={comment.body} />
+        </article>)}
+      </>}
+    </>}
+  </section>
+}

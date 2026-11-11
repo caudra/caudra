@@ -16,6 +16,10 @@ const COMMENT = "The module extraction looks good."
 const REVIEW = "Approved after reviewing the diff and checks."
 const TOKEN = "fixture-token"
 const API = "/api/integrations/change-requests/7"
+const ISSUE_TITLE = "ACME-1: Reconnect drops the session"
+const ISSUE_CODE = "session 4711: resume refused: token expired"
+const GITHUB_ISSUE = "octo/hello#3: Greeting is not localized"
+const ISSUE_SITE = "acme.atlassian.net"
 
 async function fixture(name: string) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -115,6 +119,59 @@ test("connects an integration, reviews a pull request, replies, resolves and mer
     expect(merge.method).toBe("squash")
     expect(merge.expected_head_sha).toBe("c0ffee0000000000000000000000000000000007")
     await expect(confirmation).not.toBeVisible()
+  } finally {
+    expect(errors).toEqual([])
+  }
+})
+
+test("connects an issue tracker, attaches an issue and switches to repository issues", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const { runtime, root } = await fixture(`issues-${info.project.name}`)
+  const errors: string[] = []
+  page.on("pageerror", error => errors.push(error.message))
+  try {
+    const session = await signIn(page, runtime, root)
+    await openSettings(page)
+    await page.getByTestId("open-integrations").click()
+    const settings = page.getByRole("dialog", { name: "Integrations", exact: true })
+    const tracker = settings.locator("section").filter({ has: page.getByRole("heading", { name: "Jira", exact: true }) })
+    await tracker.getByLabel("Site", { exact: true }).fill(ISSUE_SITE)
+    await tracker.locator('input[name="field:email"]').fill("ada@acme.example")
+    await tracker.locator('input[type="password"]').fill(TOKEN)
+    await write(page, "/api/integrations/connections", "POST", 201, () => tracker.getByRole("button", { name: "Connect", exact: true }).click())
+    await expect(tracker.getByText("connected", { exact: true })).toBeVisible()
+    const forge = settings.locator("section").filter({ has: page.getByRole("heading", { name: "GitHub", exact: true }) })
+    await forge.getByRole("radio", { name: "Token", exact: true }).check()
+    await forge.locator('input[type="password"]').fill(TOKEN)
+    await write(page, "/api/integrations/connections", "POST", 201, () => forge.getByRole("button", { name: "Connect", exact: true }).click())
+    await settings.getByRole("button", { name: "Close", exact: true }).click()
+    await hideSidebarSheet(page)
+
+    await page.goto(`${session}?panel=changes`)
+    await page.getByRole("button", { name: "Find an issue", exact: true }).filter({ visible: true }).click()
+    const picker = page.getByRole("dialog", { name: "Find an issue", exact: true })
+    const connection = picker.getByLabel("Connection", { exact: true })
+    const siteOption = await connection.locator("option").filter({ hasText: ISSUE_SITE }).getAttribute("value")
+    await connection.selectOption(siteOption!)
+    await picker.getByRole("option", { name: new RegExp(`^${ISSUE_TITLE}`) }).click()
+    await expect(picker.getByRole("heading", { name: ISSUE_TITLE, exact: true })).toBeVisible()
+    await expect(picker.locator("pre")).toContainText(ISSUE_CODE)
+    await picker.getByRole("button", { name: "Add to chat", exact: true }).click()
+    await expect(picker).not.toBeVisible()
+    await page.getByRole("button", { name: "Open chat", exact: true }).click()
+    await expect(page.getByTestId("attachment-chip").filter({ visible: true })).toContainText("ACME-1")
+
+    await page.getByRole("button", { name: "Search everything", exact: true }).filter({ visible: true }).click()
+    const palette = page.getByRole("dialog", { name: "Go to anything", exact: true })
+    await palette.getByRole("combobox").fill(">Find an issue")
+    await palette.getByRole("option", { name: "Find an issue", exact: true }).click()
+    await expect(connection).toHaveValue(siteOption!)
+    const forgeOption = await connection.locator("option").filter({ hasText: "github.com" }).getAttribute("value")
+    await connection.selectOption(forgeOption!)
+    await picker.getByRole("option", { name: new RegExp(`^${GITHUB_ISSUE}`) }).click()
+    await expect(picker.getByRole("heading", { name: GITHUB_ISSUE, exact: true })).toBeVisible()
+    await page.keyboard.press("Escape")
+    await expect(picker).not.toBeVisible()
   } finally {
     expect(errors).toEqual([])
   }

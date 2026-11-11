@@ -64,8 +64,8 @@ export const threadSchema = z.object({
   id: z.string(), path: z.string(), line: natural.nullable(), start_line: natural.nullable(), side: z.enum(["old", "new"]),
   resolved: z.boolean(), outdated: z.boolean(), can_resolve: z.boolean(), can_reply: z.boolean(), comments: z.array(commentSchema),
 })
-export const issueSchema = z.object({ key: z.string(), title: z.string(), state: z.string(), url: z.string(), assignee: personSchema.nullable(), updated_at: time, labels: z.array(z.string()) })
-export const issueDetailSchema = issueSchema.extend({ body: z.string(), comments_list: z.array(commentSchema) })
+export const issueSchema = z.object({ key: z.string(), title: z.string(), state: z.string(), done: z.boolean(), kind: z.string().nullable(), url: z.string(), assignee: personSchema.nullable(), updated_at: time, labels: z.array(z.string()) })
+export const issueDetailSchema = issueSchema.extend({ body: z.string(), reporter: personSchema.nullable(), created_at: time, comments_list: z.array(commentSchema) })
 export const issuesSchema = z.object({ items: z.array(issueSchema), next_cursor: z.string().nullable() })
 export const changeRequestsSchema = z.object({ items: z.array(changeRequestSchema), next_cursor: z.string().nullable() })
 export const checksSchema = z.object({ items: z.array(checkSchema) })
@@ -96,5 +96,7 @@ export type Review = z.infer<typeof reviewSchema>
 export type Check = z.infer<typeof checkSchema>
 export type ChangedFile = z.infer<typeof changedFileSchema>
 export type Thread = z.infer<typeof threadSchema>
+export type Issue = z.infer<typeof issueSchema>
+export type IssueDetail = z.infer<typeof issueDetailSchema>
 export type Repo = { host: string; repo: string }
 export type RequestRef = Repo & { number: number }

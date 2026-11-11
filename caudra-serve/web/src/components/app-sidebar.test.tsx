@@ -47,6 +47,7 @@ const SHELL: Shell = {
   openDevices: mock(),
   openNodes: mock(),
   openIntegrations: mock(),
+  openIssues: mock(),
 }
 
 declare global {

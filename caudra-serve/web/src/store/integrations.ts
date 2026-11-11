@@ -14,6 +14,8 @@ export interface IntegrationsState {
   setChangeRequestTitle: (id: string, title: string) => void
   reviewDrafts: Record<string, ReviewDraft>
   setReviewDraft: (id: string, draft: ReviewDraft | null) => void
+  issueConnection: string | null
+  setIssueConnection: (id: string) => void
 }
 
 export function createIntegrationsSlice(fetch: Fetch, storage: TokenStorage): StateCreator<AppState, [], [], IntegrationsState> {
@@ -32,6 +34,8 @@ export function createIntegrationsSlice(fetch: Fetch, storage: TokenStorage): St
       integrations: null, integrationsError: null, integrationsClient: client, refreshIntegrations,
       changeRequestTitles: {},
       reviewDrafts: {},
+      issueConnection: null,
+      setIssueConnection: issueConnection => set({ issueConnection }),
       setReviewDraft: (id, draft) => set(state => {
         const reviewDrafts = { ...state.reviewDrafts }
         if (draft) reviewDrafts[id] = draft

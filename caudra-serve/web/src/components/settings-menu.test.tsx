@@ -155,7 +155,7 @@ test("a server out of reach greys out Devices and Nodes, in the menu and the pal
 })
 
 test("the palette opens Devices and Nodes only while the server answers, and sets the theme", () => {
-  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openNodes: mock(), openIntegrations: mock() }
+  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openNodes: mock(), openIntegrations: mock(), openIssues: mock() }
   const labels = (online: boolean) => settingsActions(shell, online).map((action) => action.label)
   const themes = ["Theme: Light", "Theme: Dark", "Theme: System"]
 

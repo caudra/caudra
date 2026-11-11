@@ -1,6 +1,6 @@
 import { z } from "zod"
 import { SignedOut, UNAUTHORIZED } from "@/store/shell"
-import { changeRequestsSchema, checksSchema, commentSchema, connectionSchema, detailSchema, errorSchema, filesSchema, fileRevisionsSchema, integrationsSchema, reviewSchema, threadsSchema, IntegrationError, type Connect, type MergeInput, type Repo, type RequestRef, type RequestState, type ReviewInput } from "./schema"
+import { changeRequestsSchema, checksSchema, commentSchema, connectionSchema, detailSchema, errorSchema, filesSchema, fileRevisionsSchema, integrationsSchema, issueDetailSchema, issuesSchema, reviewSchema, threadsSchema, IntegrationError, type Connect, type MergeInput, type Repo, type RequestRef, type RequestState, type ReviewInput } from "./schema"
 
 type Options = { token: () => string | null; fetch?: (path: string, init?: RequestInit) => Promise<Response> }
 type Query = Record<string, string | number | undefined>
@@ -36,6 +36,8 @@ export function integrationsClient(options: Options) {
   })
   return {
     list: () => read(integrationsSchema, ""),
+    issues: (connection: string, query: { query: string; repo?: string; cursor?: string }) => read(issuesSchema, "/issues", { connection, ...query }),
+    issue: (connection: string, key: string, repo?: string) => read(issueDetailSchema, `/issues/${encodeURIComponent(key)}`, { connection, repo }),
     connect: async (body: Connect) => connectionSchema.parse(await (await post("/connections", body)).json()),
     disconnect: async (id: string) => { await request(connectionPath(id), {}, { method: "DELETE" }) },
     probe: async (id: string) => connectionSchema.parse(await (await post(`${connectionPath(id)}/probe`)).json()),

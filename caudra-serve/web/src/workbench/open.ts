@@ -38,6 +38,8 @@ export function useAddToChat() {
   const addAttachments = useApp(state => state.addAttachments)
   const focusTab = useApp(state => state.focusCenterTab)
   return (attachment: Attachment) => {
-    if (sessionId && addAttachments(sessionId, [attachment])) toast.success(`Added ${attachment.name} to the chat`, { action: { label: "Open chat", onClick: () => { focusTab(CHAT_TAB); if (phone) setPanel("chat") } } })
+    if (!sessionId || !addAttachments(sessionId, [attachment])) return false
+    toast.success(`Added ${attachment.name} to the chat`, { action: { label: "Open chat", onClick: () => { focusTab(CHAT_TAB); if (phone) setPanel("chat") } } })
+    return true
   }
 }

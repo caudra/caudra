@@ -81,3 +81,27 @@ test("disconnect needs confirmation and recheck uses the saved connection", asyn
   await click(confirm)
   expect(paths).toContain(`DELETE /api/integrations/connections/${CONNECTION.id}`)
 })
+
+test("site descriptors ask for a site, email and secret token without a default host", async () => {
+  setSecure(true)
+  const descriptor = { ...DESCRIPTOR, default_host: null, host_label: "Site", sources: ["token" as const], fields: [
+    { id: "email", label: "Email", secret: false, placeholder: "Account email" },
+    { id: "token", label: "API token", secret: true, placeholder: "Token" },
+  ] }
+  const requests: unknown[] = []
+  await mount(<ConnectForm descriptor={descriptor} />, async (_path, init) => {
+    if (!init?.body) return Response.json({ integrations: [descriptor], connections: [CONNECTION] })
+    requests.push(JSON.parse(String(init.body)))
+    return Response.json(CONNECTION)
+  })
+  expect(input("host").value).toBe("")
+  expect(input("host").required).toBe(true)
+  expect(input("field:email").type).toBe("text")
+  expect(input("field:token").type).toBe("password")
+  expect(document.body.textContent).toContain("Site")
+  input("host").value = HOST
+  input("field:email").value = "alex@example.test"
+  input("field:token").value = SECRET
+  await submit()
+  expect(requests).toEqual([{ integration: descriptor.id, host: HOST, source: "token", fields: { email: "alex@example.test", token: SECRET } }])
+})
