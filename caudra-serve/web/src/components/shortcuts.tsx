@@ -42,6 +42,8 @@ import type { PickerKind } from "@/workbench/picker"
 import { useIntegrations } from "@/integrations/use-integrations"
 import { issueConnections } from "@/integrations/issues/model"
 import { useWordWrap } from "@/workbench/word-wrap-setting"
+import { useLeaveGuard } from "@/components/leave-guard"
+import { DELETE_WORD_KEY, deleteWordOnCtrlW } from "@/lib/word-delete"
 
 const WorkbenchPicker = lazy(() => import("@/workbench/picker"))
 const Palette = lazy(() => import("@/palette/palette"))
@@ -49,8 +51,9 @@ const IntegrationsDialog = lazy(() => import("@/integrations/settings-dialog"))
 const PullRequestsDialog = lazy(() => import("@/integrations/change-requests/dialog"))
 const IssuesDialog = lazy(() => import("@/integrations/issues/dialog"))
 const NewSession = lazy(() => import("@/sessions/new-session"))
-/** What the keyboard does on a focused sidebar row, beside the shell's keys. */
-const ROW_KEYS = [
+/** What the keyboard does in a text field or on a focused sidebar row, beside the shell's keys. */
+const FIELD_KEYS = [
+  ["Delete the word before the cursor", DELETE_WORD_KEY],
   ["Move between sessions", "↑ / ↓ / home / end"],
   ["Rename focused session", RENAME_KEY.toLowerCase()],
   ["Archive focused session", ARCHIVE_KEY],
@@ -95,6 +98,11 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const tabBindings = useTabBindings()
   const [wordWrap, setWordWrap] = useWordWrap()
   useTitleCount(organized.needs.length)
+  useLeaveGuard()
+  useEffect(() => {
+    window.addEventListener("keydown", deleteWordOnCtrlW)
+    return () => window.removeEventListener("keydown", deleteWordOnCtrlW)
+  }, [])
   const step = (rows: ListedSession[], direction: -1 | 1) => {
     const row = stepped(rows, active, direction)
     if (row !== null) open(row)
@@ -273,7 +281,8 @@ export function Shortcuts({ children }: { children: ReactNode }) {
             <DialogTitle>Keyboard shortcuts</DialogTitle>
             <DialogDescription>
               Search shortcuts also work while typing. Text fields, editors and terminals keep their
-              own Undo. Mod is Command on Mac, Ctrl elsewhere.
+              own Undo. Mod is Command on Mac, Ctrl elsewhere. Outside a Mac, a browser tab closes on Ctrl+W
+              before the page sees the key, so it deletes words only where Caudra is installed as an app.
             </DialogDescription>
           </DialogHeader>
           <dl className="space-y-3 text-sm">
@@ -292,7 +301,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
                 </dd>
               </div>
             ))}
-            {ROW_KEYS.map(([label, keys]) => (
+            {FIELD_KEYS.map(([label, keys]) => (
               <div key={label} className="flex items-center justify-between gap-4">
                 <dt>{label}</dt>
                 <dd>

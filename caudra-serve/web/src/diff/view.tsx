@@ -10,6 +10,7 @@ import { getNonce } from "get-nonce"
 import { Button } from "@/components/ui/button"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
 import { cn } from "@/lib/utils"
+import { deleteWordKeymap } from "@/workbench/delete-word"
 import { language } from "@/workbench/language"
 import { OCCURRENCE_BACKGROUND, mirrorOccurrences, occurrences } from "@/workbench/occurrences"
 import type { HunkAction } from "@/workbench/schema"
@@ -258,7 +259,7 @@ export default function DiffView(props: DiffViewProps) {
           EditorView.contentAttributes.of({ "aria-label": `After ${path}`, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
           editable ? [
             history(), typeOverSelection,
-            keymap.of([{ key: "Mod-s", run: () => { latest.current.save?.(); return true } }, ...historyKeymap, indentWithTab]),
+            keymap.of([{ key: "Mod-s", run: () => { latest.current.save?.(); return true } }, ...historyKeymap, ...deleteWordKeymap, indentWithTab]),
             EditorView.updateListener.of(update => { if (update.docChanged) latest.current.onChange?.(update.state.sliceDoc()) }),
           ] : [],
         ],
