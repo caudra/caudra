@@ -1394,7 +1394,7 @@ pub(super) mod tests {
                 assert!(runtime.app.btw.is_running());
                 runtime
                     .app
-                    .restore_event_tx
+                    .session_event_tx
                     .as_ref()
                     .unwrap()
                     .send(AgentEvent::TextDelta {

@@ -573,6 +573,7 @@ pub(crate) fn test_params(accounts: Arc<TestAccounts>) -> AcpParams {
         start_threads: None,
         start_stack: None,
         stopped: None,
+        joining: None,
     }
 }
 

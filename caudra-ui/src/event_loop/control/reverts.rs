@@ -128,6 +128,7 @@ impl Recorded {
                 reply,
             })
             .unwrap()
+            .outcome
     }
 
     /// The TUI asks the session's runtime for the file revert at the prompt, and hears how

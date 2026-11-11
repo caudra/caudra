@@ -331,11 +331,14 @@ impl App {
         }) {
             return false;
         }
-        if let Some(Err(error)) =
-            self.ask_runtime(|reply| SessionCommand::Autopilot { request, reply })
-        {
-            self.flash(error.to_string());
-        }
+        self.ask_runtime_then(
+            |reply| SessionCommand::Autopilot { request, reply },
+            |app, answered| {
+                if let Err(error) = answered {
+                    app.flash(error.to_string());
+                }
+            },
+        );
         true
     }
 

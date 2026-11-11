@@ -145,9 +145,9 @@ impl SubagentTaskSpecCandidate {
 
 #[derive(Clone, Debug)]
 pub struct SubagentHistoryRecord {
-    messages: Arc<Vec<Message>>,
-    spec: Option<SubagentTaskSpec>,
-    version_id: Option<String>,
+    pub(crate) messages: Arc<Vec<Message>>,
+    pub(crate) spec: Option<SubagentTaskSpec>,
+    pub(crate) version_id: Option<String>,
 }
 
 impl SubagentHistoryRecord {

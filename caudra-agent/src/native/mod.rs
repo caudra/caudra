@@ -75,8 +75,10 @@ mod host;
 mod message;
 mod payload;
 pub mod project;
+mod query;
 mod report;
 mod snapshot;
+mod stream;
 
 pub use buffer::{BUFFER_CLICK_ACTION, BufferFeed, WireBuffer, WireBufferChange, WireBufferUpdate};
 pub use card::{
@@ -85,7 +87,9 @@ pub use card::{
     WireToolDone, WireToolOutput, WireToolOutputLimits, WireToolStart,
 };
 pub use event::{WireEnvelope, WireEvent, WireQueueConsumedItem, WireSubagentInfo};
-pub use frame::{NATIVE_PROTOCOL_VERSION, NativeDecoder, NativeError, WireFrame, check_version};
+pub use frame::{
+    DecodedFrame, NATIVE_PROTOCOL_VERSION, NativeDecoder, NativeError, WireFrame, check_version,
+};
 pub use host::{
     HostReads, TRANSCRIPT_CHUNK_ITEMS, WireDanglingCall, WireHostSections, WireInterruptedCodeRun,
     WireInterruptedJob, WireModelRoute, WireOwedCodeReport, WirePeer, WirePeerDescriptor,
@@ -107,6 +111,14 @@ pub use payload::{
     WireSubagentProgress,
 };
 pub use project::Project;
+pub use query::{
+    WireBoundPrefix, WireContextBuiltinInventory, WireContextBuiltinState, WireContextBuiltinTool,
+    WireContextInventory, WireContextMcpInventory, WireContextMcpStatus, WireContextMcpTool,
+    WireContextMemoryFile, WireContextMemoryInventory, WireContextModel, WireContextProfile,
+    WireContextProfileInventory, WireContextProfileSource, WireContextReadiness,
+    WireContextReserve, WireContextSkill, WireContextSkillInventory, WireContextSnapshot,
+    WireContextUsage, WireContextWindow, WirePrefix, WireSubagentHistory, WireSubagentRecord,
+};
 pub use report::{
     TabReportSources, TabReports, WireDeliveryReport, WireReconcileReport, WireRecovered,
     WireRunStarted, WireScheduledRetry, WireStopLatch, WireTabReport, WireTabReportFrame,
@@ -116,6 +128,10 @@ pub use snapshot::{
     WireBoundaryFrame, WireOpenAside, WirePendingAsk, WireQueueDelivery, WireQueueEntry,
     WireQueueLane, WireQueueListing, WireRunBoundary, WireSessionSnapshot, WireSessionState,
     WireSnapshot,
+};
+pub use stream::{
+    BoundarySections, MirrorError, Mirrored, NATIVE_FRAME_BYTES, NativeEncoder, NativeMirror,
+    StreamFrame,
 };
 
 #[cfg(test)]

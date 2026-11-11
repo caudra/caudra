@@ -19,7 +19,6 @@ use caudra_workspace::MemoryRef;
 use tracing::warn;
 
 use super::App;
-use crate::agent::BtwPrompt;
 use crate::components::document_view::COPIED_SELECTION;
 use crate::components::memory_inspector::MemoryAction;
 use crate::components::{Action, escape_terminal_controls};
@@ -111,7 +110,7 @@ impl App {
             )),
         };
         self.memory_reads.stale = false;
-        let prompt = self.bound_prompt();
+        let prompt = self.main_prompt();
         self.memory_inspector.open(
             prompt.as_deref().map(|prompt| prompt.system.as_str()),
             self.state.session.id.to_string(),
@@ -143,10 +142,6 @@ impl App {
             (Some(MemoryPlace::Project(..)), None) => self.memory_reads.place.clone(),
             _ => None,
         }
-    }
-
-    fn bound_prompt(&self) -> Option<Arc<BtwPrompt>> {
-        self.btw_prompt.as_ref().map(|prompt| prompt.load_full())
     }
 
     /// Reads the files first, so an edit made outside Caudra shows, then the
@@ -208,7 +203,7 @@ impl App {
     fn land_memory(&mut self, reply: MemoryReply) {
         let action = match reply {
             MemoryReply::Snapshot(snapshot) => {
-                let prompt = self.bound_prompt();
+                let prompt = self.main_prompt();
                 self.memory_inspector.fill(
                     snapshot,
                     prompt.as_deref().map(|prompt| prompt.system.as_str()),

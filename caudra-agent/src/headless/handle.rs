@@ -49,22 +49,25 @@ use crate::permissions::PermissionManager;
 use crate::restart::{HeldNotice, RestoredInterruption};
 #[cfg(debug_assertions)]
 use crate::session::BtwPrompt;
+use crate::session::changes::RestoreReport;
 use crate::session::choice::{ModelChoice, PlanPlace, Reasoning};
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
     CancelOutcome, CancelTarget, ClientState, ContinuationOutcome, ControlCapabilities,
     ControlError, ControlReply, Controller, Departed, EMPTY_PROMPT_ERR, FORK_WHILE_CANCELLING,
     ForkInto, ForkedSession, GoalAdmission, GoalRequest, LearnerControl, Leave, LiveCommand,
-    LiveControl, ModeSelected, PLAN_TARGET_ERR, QUESTION_WAITING, QueueAdmission, QueueControl,
-    QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueuedMessage,
-    RemoteDirectoryChange, RestoreOutcome, RunControl, SessionCommand, SessionControl,
-    SessionModel, SessionRequest, TASK_UNAVAILABLE, TaskControl, TaskFuture, TaskGuideReceipt,
-    TaskGuideState, TaskOperation, TaskSwitched, TaskTarget, Transition, UnsupportedControl,
-    VacateHook, VacateRequest, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
+    LiveControl, ModeModel, ModeSelected, PLAN_TARGET_ERR, QUESTION_WAITING, QueueAdmission,
+    QueueControl, QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest,
+    QueuedMessage, RemoteDirectoryChange, RestoreOutcome, RunControl, SessionCommand,
+    SessionControl, SessionModel, SessionRequest, TASK_UNAVAILABLE, TaskControl, TaskFuture,
+    TaskGuideReceipt, TaskGuideState, TaskOperation, TaskSwitched, TaskTarget, Transition,
+    UnsupportedControl, VacateHook, VacateRequest, WorkflowControl, WorkflowFuture,
+    WorkspaceRebindTarget,
 };
 use crate::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use crate::session::peer_steward::PeerSlot;
 use crate::session::persist::{SessionWriter, acknowledged};
+use crate::session::query::QuerySources;
 use crate::session::queue::QueueReceiver;
 use crate::session::restore_guard::{RestoreGuard, TurnHold};
 use crate::session::session_queue::{SessionQueue, drafted_input};
@@ -329,13 +332,11 @@ impl InteractiveHandle {
         let capability = command.capability();
         match command {
             SessionCommand::Rewind { message, reply } => {
-                let future = self.rewind(message);
+                let future = self.rewind_reported(message);
                 smol::spawn(async move {
-                    reply.send(restored(
-                        future
-                            .await
-                            .map(|prompt| RestoreOutcome::Rewound(Box::new(prompt))),
-                    ));
+                    reply.send(restored(future.await.map(|(prompt, report)| {
+                        (RestoreOutcome::Rewound(Box::new(prompt)), report)
+                    })));
                 })
                 .detach();
             }
@@ -469,6 +470,17 @@ impl InteractiveHandle {
             }
             SessionCommand::Queue(request) => self.apply_queue_request(request),
             SessionCommand::Run { command, reply } => reply.send(self.run_command(command)),
+            SessionCommand::Query { query, reply } => reply.send(
+                QuerySources {
+                    context: Some(&self.context),
+                    tools_preview: Some(&self.tools_preview),
+                    btw_prompt: Some(self.btw_prompt.load_full()),
+                    subagent_history: Some(&self.shares.subagent_history),
+                    permissions: Some(&self.permissions),
+                }
+                .answer(query)
+                .ok_or(ControlError::Unsupported(capability)),
+            ),
             SessionCommand::CancelRun { target, reply } => reply.send(Ok(self.cancel_run(target))),
             SessionCommand::Conversation {
                 task_id: Some(task_id),
@@ -539,8 +551,13 @@ impl InteractiveHandle {
                 })
                 .detach();
             }
-            SessionCommand::SetMode { mode, reply } => {
-                let selecting = self.select_mode(mode, None);
+            SessionCommand::SetMode {
+                mode,
+                plan,
+                model,
+                reply,
+            } => {
+                let selecting = self.select_mode(mode, plan, model, None);
                 let choices = self.choices.clone();
                 let keeping = self.keep_pick();
                 smol::spawn(async move {
@@ -719,7 +736,8 @@ impl InteractiveHandle {
             | UnsupportedControl::Mcp
             | UnsupportedControl::Fork
             | UnsupportedControl::Vacate
-            | UnsupportedControl::ClientState => true,
+            | UnsupportedControl::ClientState
+            | UnsupportedControl::Query => true,
         };
         if supported {
             Ok(())
@@ -988,6 +1006,7 @@ impl InteractiveHandle {
                 opts: RequestOptions::default(),
                 profile: None,
                 plan: None,
+                revision: 0,
             })),
             shares,
             session_id: SessionRef::from(session_lease.id()),
@@ -1295,13 +1314,17 @@ impl InteractiveHandle {
             .and_then(|spec| self.choices.models.resolve(&spec).ok())
     }
 
-    /// The agent mode `mode` runs in, planning in the plan the session has or
-    /// a new one, selected as [`Self::set_mode`] selects it. Without
-    /// `permission_mode`, the session keeps the one it has. A move to another mode also
-    /// moves the session to the model that mode was last left on.
+    /// The agent mode `mode` runs in, planning in the plan `named` names, else the one the
+    /// session has, else a new one, selected as [`Self::set_mode`] selects it. Without
+    /// `permission_mode`, the session keeps the one it has. A move to another mode leaves the
+    /// session on the model `model` names. The record binds the plan
+    /// picked at once, so a return to plan before any run revises the same plan. A tab's own
+    /// pick, which keeps the model, names `named` for the runs it does not prompt.
     pub fn select_mode(
         &self,
         mode: StoredMode,
+        named: Option<PlanTarget>,
+        model: ModeModel,
         permission_mode: Option<PermissionMode>,
     ) -> impl Future<Output = Result<AgentMode, String>> + Send + 'static + use<> {
         let route = Arc::clone(&self.mode_route);
@@ -1311,17 +1334,22 @@ impl InteractiveHandle {
         let workspace = self.remote_workspace_session();
         let session_id = self.session_id.to_string();
         let selecting = self.mode_selector();
-        let moving = self
-            .remembered_model(mode)
+        if model == ModeModel::Kept {
+            route.named_plan.store(Some(Arc::new(named.clone())));
+        }
+        let moving = (model == ModeModel::Remembered)
+            .then(|| self.remembered_model(mode))
+            .flatten()
             .map(|model| self.set_model(model));
         async move {
             let left = picking_mode(&route, &store).await;
-            let plan = match route
-                .mode
-                .load()
-                .as_deref()
-                .and_then(AgentMode::plan_target)
-            {
+            let plan = match named.or_else(|| {
+                route
+                    .mode
+                    .load()
+                    .as_deref()
+                    .and_then(AgentMode::plan_target)
+            }) {
                 Some(plan) => Some(plan),
                 None => stored_plan(&store).await,
             };
@@ -1335,6 +1363,12 @@ impl InteractiveHandle {
             selecting
                 .select(agent_mode.clone(), permission_mode)
                 .await?;
+            if let Some(plan) = agent_mode.plan_target()
+                && let Some(store) = store.upgrade()
+                && let Some(store) = store.lock().await.as_mut()
+            {
+                store.bind_plan(plan);
+            }
             if let Some(moving) = moving.filter(|_| left != mode)
                 && let Err(error) = moving.await
             {
@@ -2015,6 +2049,16 @@ impl InteractiveHandle {
         &self,
         message: Option<CaudraId>,
     ) -> impl Future<Output = Result<BeforePrompt, RewindError>> + Send + 'static + use<> {
+        let rewinding = self.rewind_reported(message);
+        async move { rewinding.await.map(|(before, _)| before) }
+    }
+
+    /// [`Self::rewind`], with what it left for the tab that asked to follow.
+    fn rewind_reported(
+        &self,
+        message: Option<CaudraId>,
+    ) -> impl Future<Output = Result<(BeforePrompt, RestoreReport), RewindError>> + Send + 'static + use<>
+    {
         let transitions = self.transition_tx.clone();
         let busy = self.cancels.current().is_some();
         let guard = self.restore_guard.clone();
@@ -2040,7 +2084,10 @@ impl InteractiveHandle {
     fn restore(
         &self,
         action: RevertAction,
-    ) -> impl Future<Output = Result<RestoreOutcome, RewindError>> + Send + 'static + use<> {
+    ) -> impl Future<Output = Result<(RestoreOutcome, RestoreReport), RewindError>>
+    + Send
+    + 'static
+    + use<> {
         let transitions = self.transition_tx.clone();
         let busy = self.cancels.current().is_some();
         let guard = self.restore_guard.clone();
@@ -2129,6 +2176,7 @@ mod tests {
     use crate::agent::cache_warming::{CacheWarmer, WarmerContext};
     use crate::automation::frontend::saved_controls;
     use crate::automation::manager::PAUSED_BY_SDK;
+    use crate::headless::AdoptionPolicy;
     use crate::headless::completion_messages;
     use crate::headless::params::TabRuntime;
     use crate::headless::test_support::{
@@ -4374,6 +4422,8 @@ mod tests {
             .unwrap();
             let ModeSelected { model, .. } = command(&handle, |reply| SessionCommand::SetMode {
                 mode: StoredMode::Plan,
+                plan: None,
+                model: ModeModel::Remembered,
                 reply,
             })
             .await
@@ -4737,7 +4787,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let RestoreOutcome::Rewound(before) = result else {
+            let RestoreOutcome::Rewound(before) = result.outcome else {
                 panic!("expected rewound prompt");
             };
             assert_eq!(before.message, message);
@@ -5749,6 +5799,74 @@ mod tests {
                 autopilot.stored().map(|stored| stored.continuations),
                 Some(1),
                 "{COUNTED_ONCE}"
+            );
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    /// A tab's mode selection while it plans calls off none of the runs owed since: the plan
+    /// autopilot chose still runs.
+    #[cfg(unix)]
+    #[test]
+    fn a_selection_on_a_tab_keeps_the_implement_run_its_plan_owes() {
+        const IMPLEMENT_KEPT: &str = "a selection on a tab must keep the implement run owed";
+        smol::block_on(async {
+            let mut session = WorkflowSession::new(false);
+            session.tab.mode_adoption = AdoptionPolicy::Deferred;
+            crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
+            session.host_cwd = Some(session.project.clone());
+            for private in [session.state_dir.persistent_path(), &session.project] {
+                std::fs::set_permissions(private, Permissions::from_mode(PRIVATE_DIRECTORY_MODE))
+                    .unwrap();
+            }
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session
+                .spawn_with(false, None, false, None, Some(autopilot_params()))
+                .await;
+            handle.engage_autopilot(false);
+            handle
+                .set_mode(
+                    AgentMode::Plan(session.project.join(PLAN_FILE)),
+                    PermissionMode::Yolo,
+                )
+                .await
+                .unwrap();
+            responses.send(plan_write_response()).unwrap();
+
+            handle.queue.prompt(prompt(PLANNING_PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            command(&handle, |reply| SessionCommand::SetMode {
+                mode: StoredMode::Plan,
+                plan: None,
+                model: ModeModel::Remembered,
+                reply,
+            })
+            .await
+            .unwrap();
+            for response in [
+                answer_text(PLAN_READY),
+                answer_text(IMPLEMENT_VERDICT),
+                text_answer(),
+            ] {
+                responses.send(response).unwrap();
+            }
+            wait_for_turn(&handle.event_rx).await;
+            within(IMPLEMENT_KEPT, wait_for_turn(&handle.event_rx)).await;
+
+            let requests = session.provider.requests.lock().unwrap().clone();
+            assert!(
+                requests
+                    .last()
+                    .expect(IMPLEMENT_KEPT)
+                    .iter()
+                    .any(|message| {
+                        message
+                            .autopilot_event
+                            .as_ref()
+                            .is_some_and(|origin| origin.kind == AutopilotMessageKind::Implement)
+                    }),
+                "{IMPLEMENT_KEPT}"
             );
             shutdown_interactive(handle).await;
         });

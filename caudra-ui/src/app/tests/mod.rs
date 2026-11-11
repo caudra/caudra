@@ -2659,6 +2659,7 @@ fn ready_for_btw(app: &mut App, provider: Arc<dyn Provider>) {
         opts: RequestOptions::default(),
         profile: None,
         plan: None,
+        revision: 0,
     })));
     let host = btw_host();
     app.task_host = Some(Arc::clone(&host));

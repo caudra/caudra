@@ -270,7 +270,7 @@ impl App {
         let (Some(runtime), Some(host), Some(events)) = (
             self.background.clone(),
             self.task_host.clone(),
-            self.restore_event_tx.clone(),
+            self.session_event_tx.clone(),
         ) else {
             warn!(task_id = %job.task_id, "interrupted task not resumed: background tasks are unavailable");
             return;
@@ -308,7 +308,7 @@ impl App {
     /// Picks a `code` run a crash cut off back up from its journal, its result mailed to the main
     /// chat as a report.
     fn resume_code_run(&mut self, code_resume: CodeResume) {
-        let (Some(host), Some(events)) = (self.task_host.clone(), self.restore_event_tx.clone())
+        let (Some(host), Some(events)) = (self.task_host.clone(), self.session_event_tx.clone())
         else {
             warn!(run_id = %code_resume.run_id, "interrupted code run not resumed: background tasks are unavailable");
             self.abandon_code_runs(vec![code_resume.run_id]);

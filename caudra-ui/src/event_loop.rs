@@ -26,6 +26,7 @@ mod control;
 mod fork_tab;
 mod linked;
 mod peers;
+mod replies;
 mod restore_hold;
 mod root_mcp;
 mod tab_saves;
@@ -37,6 +38,7 @@ use config_reload::{ConfigChange, ConfigReload, PERMISSIONS_FAILED_CLOSED, PERMI
 use fork_tab::ForkLaunch;
 pub use linked::{LinkCommand, LinkControl, LinkedTabs, TabHandoff};
 use linked::{LinkedFork, TabLink, TabRequest};
+use replies::{PendingReplies, TabReply, flash_refusal};
 use restore_hold::{RestoreHoldRequest, RestoreHolds, TabRestoreGuard};
 use root_mcp::{RootMcp, RootMcps};
 use tab_saves::{CdSaves, Landing, TabSaves};
@@ -52,7 +54,7 @@ use caudra_acp::{
 };
 use caudra_agent::agent::change_recording::RecorderSlot;
 use caudra_agent::automation::catalog::Frontend;
-use caudra_agent::headless::{RemoteEnvironment, TabRuntime};
+use caudra_agent::headless::{AdoptionPolicy, RemoteEnvironment, TabRuntime};
 use caudra_agent::peers::{PeerHost, PeerPresence, ReleaseRequest};
 use caudra_agent::session::changes::{ChangeStores, SessionChanges};
 use caudra_agent::session::persist::{SaveAcknowledgment, SessionWriter};
@@ -1562,6 +1564,7 @@ struct SpawnCtx {
     releases: Releases,
     restore_holds: RestoreHolds,
     vacates: VacateAsks,
+    replies: PendingReplies,
 }
 
 impl SpawnCtx {
@@ -1759,6 +1762,7 @@ impl SpawnCtx {
                 drops_empty: Some(app.ui_config.default_mode),
                 without_background: !self.background_enabled,
                 plan_entry: PlanEntry::Keep,
+                mode_adoption: AdoptionPolicy::Deferred,
                 ..TabRuntime::default()
             },
             prompt_slots: Some(Arc::new(self.lua_event_handle.clone())),
@@ -2553,6 +2557,7 @@ enum Wake {
     RestoreHold(RestoreHoldRequest),
     RelocationReserved(Result<Vec<SessionTransition>, String>),
     Vacate(VacateAsk),
+    Replied(TabReply),
 }
 
 /// What an engagement of session `id` runs without, as its autopilot events.
@@ -2914,6 +2919,7 @@ impl<'t> EventLoop<'t> {
             releases: Releases::default(),
             restore_holds: RestoreHolds::default(),
             vacates: VacateAsks::default(),
+            replies: PendingReplies::default(),
         };
 
         let provider_ms = lap();
@@ -3260,6 +3266,7 @@ impl<'t> EventLoop<'t> {
             }
             for runtime in &mut self.sessions {
                 runtime.handles.follow_background();
+                self.ctx.replies.await_answers(runtime);
             }
             match self.next_wake(timeout) {
                 // Any event can change the screen, so paint after handling it
@@ -3329,6 +3336,9 @@ impl<'t> EventLoop<'t> {
         sel = sel.recv(&self.ctx.restore_holds.received, |res| {
             res.ok().map(Wake::RestoreHold)
         });
+        sel = sel.recv(&self.ctx.replies.received, |res| {
+            res.ok().map(Wake::Replied)
+        });
         if let Some(reserving) = &self.relocation_reserving {
             sel = sel.recv(&reserving.reserved, |res| {
                 Some(Wake::RelocationReserved(
@@ -3347,6 +3357,9 @@ impl<'t> EventLoop<'t> {
                 sel = step.select(sel, move |landed| Some(Wake::Stepped(i, Box::new(landed))));
                 continue;
             }
+            sel = sel.recv(rt.handles.restore_lane(), move |res| {
+                res.ok().map(|envelope| Wake::Agent(i, Box::new(envelope)))
+            });
             sel = sel.recv(rt.handles.delivery_reports(), move |res| {
                 res.ok()
                     .map(|report| Wake::DeliveryReport(i, Box::new(report)))
@@ -3439,6 +3452,7 @@ impl<'t> EventLoop<'t> {
             Wake::RestoreHold(RestoreHoldRequest::Released) => {}
             Wake::RelocationReserved(reserved) => self.land_relocation_reserved(reserved),
             Wake::Vacate(ask) => self.hear_vacate(ask),
+            Wake::Replied(reply) => reply.land(&mut self.sessions),
         }
         Ok(())
     }
@@ -4614,13 +4628,18 @@ impl<'t> EventLoop<'t> {
     /// loop, and `asker` hears how it went once it lands.
     fn set_session_title(&mut self, id: CaudraId, title: &str, asker: Asker) {
         if let Some(i) = self.position(id) {
-            let outcome = self
-                .apply_own(i, |reply| ControlRequest::SetTitle {
+            let retitled = self.retitled_tx.clone();
+            self.apply_own_then(
+                i,
+                |reply| ControlRequest::SetTitle {
                     title: title.to_owned(),
                     reply,
-                })
-                .map_err(|error| error.to_string());
-            self.answer(asker, outcome);
+                },
+                move |_, named| {
+                    let outcome = named.map_err(|error| error.to_string());
+                    let _ = retitled.send(Retitled { asker, outcome });
+                },
+            );
             return;
         }
         let title = normalize_title(title);
@@ -6577,9 +6596,11 @@ impl<'t> EventLoop<'t> {
     }
 
     fn control_mcp(&mut self, idx: usize, command: McpCommand) {
-        if let Err(error) = self.apply_own(idx, |reply| ControlRequest::Mcp { command, reply }) {
-            self.sessions[idx].app.flash(error.to_string());
-        }
+        self.apply_own_then(
+            idx,
+            |reply| ControlRequest::Mcp { command, reply },
+            flash_refusal,
+        );
     }
 
     fn refresh_models(&self) {
@@ -7042,7 +7063,7 @@ mod tests {
     use crate::app::tests::automation_runtime::LinkedAutomations;
     use crate::app::tests::{plan_app, private_tempdir, queued_run, test_app};
     use crate::app::workflow::tests::run as workflow_run;
-    use crate::app::{Mode, PlanState};
+    use crate::app::{Mode, PlanState, RESTORE_RUN_ID};
     use crate::components::changelog_modal::fixture as changelog_fixture;
     use crate::components::docs_modal::fixture as docs_fixture;
     use crate::components::{key, test_model};
@@ -7347,6 +7368,7 @@ mod tests {
             releases: Releases::default(),
             restore_holds: RestoreHolds::default(),
             vacates: VacateAsks::default(),
+            replies: PendingReplies::default(),
         }
     }
 
@@ -10422,7 +10444,8 @@ mod tests {
 
     const RESTORE_HOLD_STALLED: &str =
         "a restore its runtime runs must not wait on the loop for the tabs it holds";
-    const RESTORE_HOLD_UNANSWERED: &str = "the runtime never heard its hold once the tabs were held";
+    const RESTORE_HOLD_UNANSWERED: &str =
+        "the runtime never heard its hold once the tabs were held";
     const KEY_UNTAKEN_WHILE_HOLDING: &str =
         "a key pressed while a runtime's restore holds the tabs is taken";
 
@@ -10470,6 +10493,37 @@ mod tests {
         let hold = answer.recv_timeout(OPEN_DEADLINE);
         assert!(matches!(hold, Ok(Some(_))), "{RESTORE_HOLD_UNANSWERED}");
         drop(hold);
+        close_tabs(event_loop);
+    }
+
+    const RENDERED: &str = "rendered off the loop";
+    const RENDER_PUBLISHED: &str = "what a tab's chat rendered reached the session's events";
+    const RENDER_UNHEARD: &str = "the tab never heard what its chat rendered";
+
+    /// What a tab's chats render off the loop comes back to the tab on its own lane, never on
+    /// the session's events that other controllers, and a host the session runs on, read.
+    #[test]
+    fn a_render_comes_back_on_the_tab_lane_never_on_the_session_events() {
+        let (runtime, ctx) = idle_runtime_with_context();
+        let reload =
+            config_reload::tests::tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let rendered = event_loop.sessions[0].app.restore_event_tx.clone().unwrap();
+
+        rendered
+            .send(AgentEvent::TextDelta {
+                text: RENDERED.into(),
+            })
+            .unwrap();
+        let published = iter::from_fn(|| event_loop.sessions[0].handles.agent_rx.try_recv().ok())
+            .any(|envelope| envelope.run_id == RESTORE_RUN_ID);
+        let heard = iter::from_fn(|| event_loop.next_wake(Duration::ZERO)).any(
+            |wake| matches!(wake, Wake::Agent(0, envelope) if envelope.run_id == RESTORE_RUN_ID),
+        );
+
+        assert!(!published, "{RENDER_PUBLISHED}");
+        assert!(heard, "{RENDER_UNHEARD}");
         close_tabs(event_loop);
     }
 }

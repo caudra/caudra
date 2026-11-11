@@ -599,6 +599,7 @@ mod tests {
                 opts: RequestOptions::default(),
                 profile: None,
                 plan: None,
+                revision: 0,
             }),
             messages,
             running_calls,

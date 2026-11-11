@@ -6,6 +6,7 @@ use strum::VariantNames;
 use thiserror::Error;
 
 use super::event::{WireEnvelope, WireEvent};
+use crate::session::SequencedEnvelope;
 
 /// The one version both ends of a native channel must speak. A change to any
 /// wire type raises it.
@@ -31,25 +32,42 @@ pub fn check_version(theirs: Option<u32>) -> Result<(), NativeError> {
     }
 }
 
-/// One event on the wire, marked with whether a reader that does not know it
-/// may skip it.
+/// One event on the wire at its place in the session's stream: the `sequence` the session
+/// published it at and the history `epoch` it belongs to. It is marked with whether a reader
+/// that does not know it may skip it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireFrame {
+    pub sequence: u64,
+    pub epoch: u64,
     pub optional: bool,
     pub envelope: WireEnvelope,
 }
 
-impl From<WireEnvelope> for WireFrame {
-    fn from(envelope: WireEnvelope) -> Self {
+impl From<&SequencedEnvelope> for WireFrame {
+    fn from(event: &SequencedEnvelope) -> Self {
+        let envelope = WireEnvelope::from(event.envelope.as_ref());
         Self {
+            sequence: event.sequence,
+            epoch: event.epoch,
             optional: envelope.event.is_optional(),
             envelope,
         }
     }
 }
 
+/// A frame as its reader took it: its place in the stream, which a skipped event keeps too, so
+/// the reader still sees no gap, and its event unless the reader skipped it.
+#[derive(Debug)]
+pub struct DecodedFrame {
+    pub sequence: u64,
+    pub epoch: u64,
+    pub envelope: Option<WireEnvelope>,
+}
+
 #[derive(Deserialize)]
 struct RawFrame {
+    sequence: u64,
+    epoch: u64,
     optional: bool,
     envelope: Value,
 }
@@ -62,8 +80,17 @@ pub struct NativeDecoder {
 }
 
 impl NativeDecoder {
-    pub fn decode(&mut self, bytes: &[u8]) -> Result<Option<WireEnvelope>, NativeError> {
-        let RawFrame { optional, envelope } = serde_json::from_slice(bytes)?;
+    pub fn decode(&mut self, bytes: &[u8]) -> Result<DecodedFrame, NativeError> {
+        self.decode_value(serde_json::from_slice(bytes)?)
+    }
+
+    pub(super) fn decode_value(&mut self, frame: Value) -> Result<DecodedFrame, NativeError> {
+        let RawFrame {
+            sequence,
+            epoch,
+            optional,
+            envelope,
+        } = serde_json::from_value(frame)?;
         let variant = envelope
             .get("event")
             .and_then(|event| event.get(EVENT_TAG))
@@ -76,9 +103,17 @@ impl NativeDecoder {
                 });
             }
             self.skipped += 1;
-            return Ok(None);
+            return Ok(DecodedFrame {
+                sequence,
+                epoch,
+                envelope: None,
+            });
         }
-        Ok(Some(serde_json::from_value(envelope)?))
+        Ok(DecodedFrame {
+            sequence,
+            epoch,
+            envelope: Some(serde_json::from_value(envelope)?),
+        })
     }
 
     /// Optional events skipped because this build does not know them.
@@ -93,10 +128,12 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::native::event::tests::{envelope, wire_json};
+    use crate::native::event::tests::{FRAME_EPOCH, FRAME_SEQUENCE, envelope, wire_json};
     use crate::types::AgentEvent;
 
     const LATER_EVENT: &str = "from_a_later_release";
+    const KNOWN_EVENT: &str = "queue_drained";
+    const PLACE_LOST: &str = "a frame must keep the sequence and epoch it was published at";
 
     fn frame(optional: bool, variant: &str) -> Vec<u8> {
         let mut sent = wire_json(&envelope(AgentEvent::QueueDrained));
@@ -120,12 +157,14 @@ mod tests {
             decoder
                 .decode(&frame(true, LATER_EVENT))
                 .expect("skips")
+                .envelope
                 .is_none()
         );
         assert!(
             decoder
                 .decode(&frame(true, LATER_EVENT))
                 .expect("skips")
+                .envelope
                 .is_none()
         );
         assert_eq!(decoder.skipped(), 2);
@@ -147,13 +186,26 @@ mod tests {
     fn a_known_event_decodes_whatever_its_mark(optional: bool) {
         let mut decoder = NativeDecoder::default();
         let decoded = decoder
-            .decode(&frame(optional, "queue_drained"))
+            .decode(&frame(optional, KNOWN_EVENT))
             .expect("decodes");
         assert!(matches!(
-            decoded.map(|envelope| envelope.event),
+            decoded.envelope.map(|envelope| envelope.event),
             Some(WireEvent::QueueDrained)
         ));
         assert_eq!(decoder.skipped(), 0);
+    }
+
+    #[test_case(KNOWN_EVENT ; "a_known_event")]
+    #[test_case(LATER_EVENT ; "a_skipped_event")]
+    fn a_frame_keeps_its_place_in_the_stream(variant: &str) {
+        let decoded = NativeDecoder::default()
+            .decode(&frame(true, variant))
+            .expect("decodes");
+        assert_eq!(
+            (decoded.sequence, decoded.epoch),
+            (FRAME_SEQUENCE, FRAME_EPOCH),
+            "{PLACE_LOST}"
+        );
     }
 
     #[test]

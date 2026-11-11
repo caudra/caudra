@@ -7,6 +7,7 @@ use crate::components::status_bar::ModeLabel;
 use crate::theme;
 use caudra_agent::mentions;
 use caudra_agent::session::SelectedMode;
+use caudra_agent::session::control::{ModeModel, SessionCommand};
 pub(super) use caudra_agent::session_fork::PLAN_COPY_FAILED;
 use caudra_agent::session_fork::PLAN_STORE_UNAVAILABLE;
 use caudra_agent::tools::native::plan::{PlanTarget, PlanWriteResult};
@@ -393,24 +394,58 @@ impl App {
             Mode::Build => Mode::Plan,
             Mode::Plan => Mode::Build,
         };
-        match self.select_mode(mode) {
-            Ok(model) => model.map(super::Action::ChangeModel).into_iter().collect(),
-            Err(error) => {
-                self.flash(error);
-                Vec::new()
-            }
-        }
+        self.select_mode(mode)
+            .map(super::Action::ChangeModel)
+            .into_iter()
+            .collect()
     }
 
-    pub(crate) fn select_mode(&mut self, mode: Mode) -> Result<Option<String>, String> {
+    /// Picks `mode` for the next prompted run. The session's runtime selects it, with the plan
+    /// it plans in, once the tab commits its selection.
+    pub(crate) fn select_mode(&mut self, mode: Mode) -> Option<String> {
         if self.state.mode == mode {
-            return Ok(None);
+            return None;
         }
-        match mode {
-            Mode::Build => self.state.mode = Mode::Build,
-            Mode::Plan => self.try_enter_plan()?,
-        }
-        Ok(self.remembered_model())
+        self.state.mode = mode;
+        self.mode_pick = Some(mode);
+        self.remembered_model()
+    }
+
+    /// Has the session's runtime select the mode the person picked, in the plan the tab keeps
+    /// and on the model the tab moved to, and shows what it selected once it answers, without
+    /// the loop waiting for it. A refused pick turns the toggle back.
+    pub(crate) fn commit_mode_pick(&mut self) {
+        let Some(mode) = self.mode_pick.take() else {
+            return;
+        };
+        let plan = self.state.plan.target();
+        self.ask_runtime_then(
+            |reply| SessionCommand::SetMode {
+                mode: mode.into(),
+                plan,
+                model: ModeModel::Kept,
+                reply,
+            },
+            move |app, selected| match selected {
+                Ok(selected) => app.adopt_mode_selected(&selected.mode),
+                Err(error) => {
+                    app.state.mode = match mode {
+                        Mode::Build => Mode::Plan,
+                        Mode::Plan => Mode::Build,
+                    };
+                    app.flash(error.to_string());
+                }
+            },
+        );
+    }
+
+    /// Shows the mode the session's runtime selected for the tab and the plan it plans in, as
+    /// the selection the runtime announces.
+    pub(crate) fn adopt_mode_selected(&mut self, mode: &AgentMode) {
+        let selected = SelectedMode::from(mode);
+        self.state.mode = Mode::from(&selected);
+        self.state.plan.follow(&selected);
+        self.session_selection.mode = Some(selected);
     }
 
     /// Asks for the model the new mode was last used with, so plan and build
@@ -600,7 +635,6 @@ mod tests {
 
     use arc_swap::ArcSwap;
     use caudra_agent::session::control::EMPTY_PROMPT_ERR;
-    use caudra_agent::session::goal as goal_admission;
     use caudra_agent::session::{SelectedMode, SessionSelection};
     use caudra_agent::tools::native::plan::{self, PlanTarget, PlanWriteResult};
     use caudra_agent::{AgentEvent, PromptAdmission, ToolDoneEvent};
@@ -1137,24 +1171,6 @@ mod tests {
                 .is_some_and(|text| text.contains(MAILBOX_RESULT))
         }));
         assert!(!app.mode_submission.is_open());
-    }
-
-    /// The session drafts a goal's runs in the mode the tab names for them: a check-in keeps the
-    /// mode in force, and a kickoff takes the one selected, as the prompt it stands for does.
-    #[test_case(Mode::Build, false, false; "checkin_applied_build")]
-    #[test_case(Mode::Plan, false, false; "checkin_applied_plan")]
-    #[test_case(Mode::Build, true, false; "checkin_actual_build")]
-    #[test_case(Mode::Plan, true, false; "checkin_actual_plan")]
-    #[test_case(Mode::Build, true, true; "kickoff_from_build")]
-    #[test_case(Mode::Plan, true, true; "kickoff_from_plan")]
-    fn a_goal_run_drafts_in_the_mode_it_stands_for(mode: Mode, shared: bool, kickoff: bool) {
-        let in_force = app_in_mode(mode).execution_agent_mode();
-        let app = toggled_in(mode, shared);
-        goal_admission::admit(&app.state.goal, None, GOAL, kickoff).unwrap();
-
-        let expected = if kickoff { app.agent_mode() } else { in_force };
-        assert_ne!(app.agent_mode(), app.execution_agent_mode());
-        assert_eq!(app.goal_run_mode(), expected);
     }
 
     /// Composed and automatic runs alike name the session's plan, so a Build

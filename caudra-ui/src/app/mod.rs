@@ -5,6 +5,7 @@
 //! `AgentHandles::respawn`. Everything else only reads it.
 
 mod accounts;
+mod answers;
 pub(crate) mod automation;
 pub(crate) mod autopilot;
 pub(crate) mod background_delivery;
@@ -37,6 +38,7 @@ pub(crate) mod restart;
 mod sandbox;
 mod search;
 mod session;
+mod session_reads;
 pub(crate) mod session_state;
 mod settings;
 pub(crate) mod shell;
@@ -64,6 +66,7 @@ use caudra_agent::session::peer_steward::PeerHold;
 use caudra_agent::session::persist::{
     SessionWriter, Spend, WarmingWrite, file_tool_call, tool_calls,
 };
+use caudra_agent::session::query::{SessionQuery, ToolsPreviewSelection};
 use caudra_agent::session::scheduler;
 use caudra_agent::session::{SessionSelection, SessionStateChange};
 use std::borrow::Cow;
@@ -116,7 +119,7 @@ use crate::components::document_view::COPIED_SELECTION;
 use crate::components::env_modal::EnvModal;
 use crate::components::file_picker::{FilePickerModal, FilePickerModalAction};
 use crate::components::goal_panel::{
-    GoalPanel, cleared_after_error_row, evaluation_failed_row, finished_row, not_met_row,
+    GoalPanel, NO_GOAL, cleared_after_error_row, evaluation_failed_row, finished_row, not_met_row,
 };
 use crate::components::help_modal::HelpModal;
 use crate::components::image_viewer::{ImageViewer, ImageViewerAction};
@@ -202,7 +205,6 @@ use caudra_agent::commits::repo;
 use caudra_agent::context::{ContextKey, ContextSnapshot, ContextStore};
 use caudra_agent::headless::{ClientImplement, InteractiveRun};
 use caudra_agent::learning::LearnerHandle;
-use caudra_agent::mcp::McpSnapshot;
 use caudra_agent::mentions;
 use caudra_agent::permissions::{AutopilotNote, PermissionManager, PermissionPolicyError};
 use caudra_agent::prompt::profile::PromptProfileCatalog;
@@ -239,7 +241,6 @@ use caudra_providers::accounts::{AccountStatus, RoutedAccount};
 use caudra_providers::calibration;
 use caudra_providers::images::choices as image_choices;
 use caudra_providers::model_data::RefreshOutcome;
-use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::{adjust_model_for_inspection, setup_thinking};
 use caudra_providers::{
     Billing, CacheKey, ContentBlock, Message, Model, ModelPurpose, RequestOptions,
@@ -533,24 +534,9 @@ pub enum KeyFocus {
     Transcript,
 }
 
-#[derive(PartialEq, Eq)]
-struct ToolsPreviewKey {
-    mode: AgentMode,
-    session_plan: bool,
-    chat_model: String,
-    model: String,
-    bindings: [Option<Binding>; ModelPurpose::ALL.len()],
-    window: u32,
-    thinking: ThinkingConfig,
-    cwd: String,
-    registry_revision: u64,
-}
-
+/// The tools preview the tab read last for the selection in force.
 #[derive(Default)]
 struct ToolsPreviewCache {
-    key: Option<ToolsPreviewKey>,
-    source: Watch<ToolsPreviewSource>,
-    mcp: Watch<McpSnapshot>,
     snapshot: Option<Arc<ContextSnapshot>>,
 }
 
@@ -753,6 +739,9 @@ pub struct App {
     pub(crate) task_host: Option<Arc<WorkflowHostContext>>,
     /// The tab's session runtime, which continues a stopped task for it.
     pub(crate) session_runtime: Option<Arc<dyn SessionControl>>,
+    /// The answers the tab asked the session's runtime for and has yet to have.
+    pending_answers: Vec<answers::PendingAnswer>,
+    session_reads: session_reads::SessionReads,
     task_continuation: Option<tasks::TaskContinuation>,
     /// Work Caudra stopping cut off that `/continue` resumes, until it is resumed or a new turn
     /// supersedes it.
@@ -862,6 +851,8 @@ pub struct App {
     pub(crate) usage_slot: Arc<ArcSwapOption<UsageFetchState>>,
     /// What the session's runtime announced its next prompted run starts with.
     pub(crate) session_selection: SessionSelection,
+    /// A mode the person picked that the session's runtime has yet to select.
+    pub(crate) mode_pick: Option<Mode>,
     pub(crate) storage_slot: Arc<ArcSwapOption<StorageFetchState>>,
     decisions_slot: Arc<ArcSwapOption<DecisionsFetchState>>,
     pub(crate) shared_history: Option<SharedHistory>,
@@ -928,7 +919,11 @@ pub struct App {
     pub(super) keymap_reader: KeymapReader,
     pub(super) hint_reader: HintReader,
     hints: Watch<HintSnapshot>,
+    /// The tab's own lane, on which what its chats render off the loop comes back to it.
     pub(crate) restore_event_tx: Option<caudra_agent::EventSender>,
+    /// The session's events, which host-side work the tab starts and the queue items it
+    /// removes are published on.
+    pub(crate) session_event_tx: Option<caudra_agent::EventSender>,
     pub(super) restoring: Arc<AtomicBool>,
     subagent_steers: HashMap<String, SteeringQueue>,
     pending_subagent_steers: HashMap<String, VecDeque<PendingSteer>>,
@@ -1186,6 +1181,8 @@ impl App {
             background: None,
             task_host: None,
             session_runtime: None,
+            pending_answers: Vec::new(),
+            session_reads: session_reads::SessionReads::default(),
             task_continuation: None,
             interrupted: None,
             session_reminder: None,
@@ -1247,6 +1244,7 @@ impl App {
             model_list_refresh: None,
             usage_slot: Arc::new(ArcSwapOption::empty()),
             session_selection: SessionSelection::default(),
+            mode_pick: None,
             storage_slot: Arc::new(ArcSwapOption::empty()),
             decisions_slot: Arc::new(ArcSwapOption::empty()),
             shared_history: None,
@@ -1288,6 +1286,7 @@ impl App {
             keymap_reader,
             hint_reader,
             restore_event_tx: None,
+            session_event_tx: None,
             restoring: Arc::new(AtomicBool::new(false)),
             subagent_steers: HashMap::new(),
             pending_subagent_steers: HashMap::new(),
@@ -1473,10 +1472,7 @@ impl App {
 
     pub(super) fn active_context_snapshot(&self) -> Option<Arc<ContextSnapshot>> {
         if let Some(task_id) = self.active_subagent_id() {
-            return self
-                .context_store
-                .as_ref()?
-                .latest(&ContextKey::task(task_id));
+            return self.session_context(ContextKey::task(task_id));
         }
         self.main_context_snapshot()
     }
@@ -1484,7 +1480,7 @@ impl App {
     /// The main chat's snapshot, whatever chat is focused, and only while it
     /// still describes the model in force.
     pub(super) fn main_context_snapshot(&self) -> Option<Arc<ContextSnapshot>> {
-        let snapshot = self.context_store.as_ref()?.latest(&ContextKey::Main)?;
+        let snapshot = self.session_context(ContextKey::Main)?;
         if snapshot.mode != self.execution_agent_mode() || snapshot.audience != ToolAudience::MAIN {
             return None;
         }
@@ -1519,7 +1515,7 @@ impl App {
         if self.state.applied_mode != Mode::Plan {
             return None;
         }
-        let snapshot = self.context_store.as_ref()?.latest(&ContextKey::Main)?;
+        let snapshot = self.session_context(ContextKey::Main)?;
         let expected = self.route_model(Mode::Plan)?;
         self.effective_model_slot
             .as_ref()
@@ -4976,7 +4972,7 @@ impl App {
     /// published one. Rebuilding it here would show a prompt nothing was sent,
     /// so an edit to its profile since is noted above it instead.
     fn execute_system_prompt(&mut self) {
-        let bound = self.btw_prompt.as_ref().map(|prompt| prompt.load_full());
+        let bound = self.main_prompt();
         let system = bound
             .as_ref()
             .map(|prompt| Arc::from(prompt.system.as_str()))
@@ -5004,9 +5000,7 @@ impl App {
     /// shown before the agent has bound a prompt, since no request exists yet.
     fn execute_projection(&mut self) {
         let prompt = self
-            .btw_prompt
-            .as_ref()
-            .map(|prompt| prompt.load_full())
+            .main_prompt()
             .filter(|prompt| !prompt.system.is_empty());
         let snapshot = self
             .shared_history
@@ -7111,39 +7105,53 @@ impl App {
     }
 
     fn clear_goal(&mut self) -> Vec<Action> {
-        if let Err(error) = self.clear_goal_state() {
-            self.flash(error.to_string());
-        }
+        self.clear_goal_state(|app, cleared| {
+            if let Err(error) = cleared {
+                app.flash(error.to_string());
+            }
+        });
         vec![]
     }
 
     /// Clears the goal through the session's runtime, which tells every controller, the tab
-    /// among them, and logs what it cleared, as the app writes the session's log.
-    pub(crate) fn clear_goal_state(&mut self) -> Result<Option<String>, ControlError> {
-        let (cleared, announced) =
-            match self.ask_runtime(|reply| SessionCommand::Goal(GoalRequest::Clear { reply })) {
-                Some(cleared) => (cleared?, true),
-                None => {
-                    self.state.autopilot.drop_goal_ownership();
-                    let cleared = self
-                        .state
-                        .goal
-                        .clear()
-                        .map(|goal| goal.condition.to_string());
-                    (cleared, false)
+    /// among them, and logs what it cleared, as the app writes the session's log. `then` hears
+    /// what it cleared once it did.
+    pub(crate) fn clear_goal_state(
+        &mut self,
+        then: impl FnOnce(&mut App, Result<Option<String>, ControlError>) + Send + 'static,
+    ) {
+        if self.session_runtime.is_none() {
+            self.state.autopilot.drop_goal_ownership();
+            let cleared = self
+                .state
+                .goal
+                .clear()
+                .map(|goal| goal.condition.to_string());
+            self.goal_cleared(cleared.as_deref(), false);
+            return then(self, Ok(cleared));
+        }
+        self.ask_runtime_then(
+            |reply| SessionCommand::Goal(GoalRequest::Clear { reply }),
+            |app, cleared| {
+                if let Ok(cleared) = &cleared {
+                    app.goal_cleared(cleared.as_deref(), true);
                 }
-            };
+                then(app, cleared);
+            },
+        );
+    }
+
+    fn goal_cleared(&mut self, cleared: Option<&str>, announced: bool) {
         self.flush_goal_log();
-        match &cleared {
-            None => self.flash("No goal set".into()),
+        match cleared {
+            None => self.flash(NO_GOAL.into()),
             Some(condition) => {
-                self.shown_goal = Some(condition.clone());
+                self.shown_goal = Some(condition.into());
                 if !announced {
                     self.show_goal_cleared();
                 }
             }
         }
-        Ok(cleared)
     }
 
     /// Sets the goal's continuation limit through the session's runtime, which answers `reply`,
@@ -7801,16 +7809,6 @@ impl App {
         )
     }
 
-    /// The mode the goal's next run drafts in: its kickoff in the mode selected, as the prompt it
-    /// stands for would, and a check-in in the mode in force.
-    pub(crate) fn goal_run_mode(&self) -> AgentMode {
-        if self.state.goal.kickoff_pending() {
-            self.agent_mode()
-        } else {
-            self.execution_agent_mode()
-        }
-    }
-
     /// The goal waits on an outside change, and its check-in is still to come.
     pub(crate) fn goal_waits(&self) -> bool {
         self.state
@@ -7997,10 +7995,8 @@ impl App {
         if !self.main_context_pending {
             return Dirty::NO;
         }
-        let landed = self
-            .context_store
-            .as_ref()
-            .is_some_and(|store| store.latest(&ContextKey::Main).is_some());
+        self.follow_session(SessionQuery::Context(ContextKey::Main));
+        let landed = self.session_context(ContextKey::Main).is_some();
         self.main_context_pending = !landed;
         Dirty::from(landed)
     }
@@ -8009,6 +8005,7 @@ impl App {
         if !self.context_modal.is_open() && !self.skills_modal.is_open() {
             return Dirty::NO;
         }
+        self.follow_active_context();
         let snapshot = self.active_context_snapshot();
         self.context_snapshot.poll(snapshot)
     }
@@ -8018,7 +8015,8 @@ impl App {
             return Dirty::NO;
         }
         let (snapshot, basis) = if self.active_subagent_id().is_some() {
-            self.tools_preview_cache.key = None;
+            self.tools_preview_cache.snapshot = None;
+            self.follow_active_context();
             let snapshot = self.active_context_snapshot();
             let basis = snapshot.as_ref().map_or_else(
                 || "Task · awaiting tools snapshot".to_owned(),
@@ -8030,7 +8028,8 @@ impl App {
             || self.chats[0].retry().is_some()
             || self.cancelling_run.is_some()
         {
-            self.tools_preview_cache.key = None;
+            self.tools_preview_cache.snapshot = None;
+            self.follow_session(SessionQuery::Context(ContextKey::Main));
             let mode = self.execution_agent_mode();
             let mut basis = format!("Executing {}", tools_mode_name(&mode));
             if self.agent_mode() != mode {
@@ -8058,11 +8057,15 @@ impl App {
         self.tools_snapshot.poll(snapshot) | Dirty::from(changed)
     }
 
+    /// Asks for the context of the chat in front, when the tab shares no source of it.
+    fn follow_active_context(&mut self) {
+        let key = self
+            .active_subagent_id()
+            .map_or(ContextKey::Main, ContextKey::task);
+        self.follow_session(SessionQuery::Context(key));
+    }
+
     fn selected_tools_snapshot(&mut self) -> Option<Arc<ContextSnapshot>> {
-        let source = Arc::clone(self.tools_preview_source.as_ref()?);
-        if source.profile_name() != self.state.system_prompt_profile_name {
-            return None;
-        }
         let mode = self.agent_mode();
         let mut model = if self.state.mode == Mode::Plan {
             Model::resolve(ModelPurpose::Plan, &self.state.model, &self.model_policy).ok()?
@@ -8070,34 +8073,18 @@ impl App {
             self.state.model.clone()
         };
         adjust_model_for_inspection(&mut model);
-        let key = ToolsPreviewKey {
+        let query = SessionQuery::ToolsPreview(Box::new(ToolsPreviewSelection {
+            profile: self.state.system_prompt_profile_name.clone(),
             session_plan: mode.has_session_plan(self.state.plan.target().as_ref()),
             mode,
-            chat_model: self.state.model.spec(),
-            model: model.spec(),
-            bindings: ModelPurpose::ALL.map(model_registry::binding),
-            window: model.context_window,
+            model,
+            chat_model: self.state.model.clone(),
             thinking: self.state.thinking.clone(),
             cwd: self.state.session.cwd.clone(),
-            registry_revision: source.registry.authority_snapshot().revision(),
-        };
-        let cache = &mut self.tools_preview_cache;
-        let changed = cache.source.poll(Some(Arc::clone(&source)))
-            | cache
-                .mcp
-                .poll(source.mcp.as_ref().map(|mcp| mcp.reader().load_full()));
-        if cache.key.as_ref() != Some(&key) || changed == Dirty::YES {
-            cache.snapshot = Some(Arc::new(source.snapshot(
-                &model,
-                &self.state.model,
-                &key.thinking,
-                &key.mode,
-                key.session_plan,
-                &key.cwd,
-            )));
-            cache.key = Some(key);
-        }
-        cache.snapshot.clone()
+        }));
+        self.follow_session(query.clone());
+        self.tools_preview_cache.snapshot = self.session_tools_preview(query);
+        self.tools_preview_cache.snapshot.clone()
     }
 
     fn tick_workbench(&mut self) -> Dirty {
@@ -8697,6 +8684,7 @@ impl App {
     pub(crate) fn consume_plan(&mut self) {
         self.state.plan = PlanState::None;
         self.leave_plan();
+        self.mode_pick = Some(Mode::Build);
     }
 
     /// Back to Build with the plan drafting again: the session keeps it, and

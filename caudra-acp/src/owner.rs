@@ -290,6 +290,26 @@ impl SessionControl for NativeControl {
     }
 }
 
+/// Joins a native client to a session the host runs, whose pump already took its first
+/// subscription.
+pub(crate) struct Joiner(Weak<InteractiveHandle>);
+
+impl Joiner {
+    /// Subscribes at the session's current sequence, then builds what the client reads of it
+    /// on the host. The client hands nothing in, so it holds no lease and claims no records.
+    /// `None` once the session stopped.
+    pub(crate) fn join(&self) -> Option<NativeAttachment> {
+        let handle = self.0.upgrade()?;
+        let events = handle.events.subscribe();
+        Some(NativeAttachment {
+            control: Arc::new(NativeControl(Arc::downgrade(&handle))),
+            events,
+            reads: NativeReads::from(handle.as_ref()),
+            session: None,
+        })
+    }
+}
+
 /// The session the host spawned, which it runs until it stops it.
 pub(crate) struct Owner {
     handle: Arc<InteractiveHandle>,
@@ -337,6 +357,11 @@ impl Owner {
             reads: NativeReads::from(self.handle.as_ref()),
             session: None,
         })
+    }
+
+    /// What joins one more native client to the running session, without keeping it alive.
+    pub(crate) fn joiner(&self) -> Joiner {
+        Joiner(Arc::downgrade(&self.handle))
     }
 
     /// Runs `operation` off the host's loop.

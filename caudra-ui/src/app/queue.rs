@@ -469,7 +469,7 @@ impl App {
         let removed = self.queue.remove_id(id);
         if let Some(removed) = &removed {
             self.finish_queue_removal(id);
-            if let Some(events) = &self.restore_event_tx {
+            if let Some(events) = &self.session_event_tx {
                 events.try_send(AgentEvent::QueueItemRemoved {
                     id,
                     message_id: removed.message_id,
@@ -1676,14 +1676,22 @@ impl App {
     /// Tells the session's controllers, the tab among them, the goal the tab admitted itself.
     /// With no runtime to tell them, the tab shows it at once.
     fn announce_own_goal(&mut self) {
-        let announced =
-            self.ask_runtime(|reply| SessionCommand::Goal(GoalRequest::Announce { reply }));
-        if let Some(Err(error)) = &announced {
-            tracing::warn!(%error, "failed to announce the goal the tab set");
+        if self.session_runtime.is_none() {
+            return self.show_own_goal();
         }
-        if !matches!(announced, Some(Ok(())))
-            && let Some(condition) = self.state.goal.active_condition()
-        {
+        self.ask_runtime_then(
+            |reply| SessionCommand::Goal(GoalRequest::Announce { reply }),
+            |app, announced| {
+                if let Err(error) = announced {
+                    tracing::warn!(%error, "failed to announce the goal the tab set");
+                    app.show_own_goal();
+                }
+            },
+        );
+    }
+
+    fn show_own_goal(&mut self) {
+        if let Some(condition) = self.state.goal.active_condition() {
             self.show_goal_set(condition);
         }
     }
@@ -2383,7 +2391,7 @@ mod tests {
             Mode::Build => Mode::Plan,
             Mode::Plan => Mode::Build,
         };
-        app.select_mode(picked).unwrap();
+        app.select_mode(picked);
         app.checkpoint_with(Duration::ZERO);
 
         let state = requests

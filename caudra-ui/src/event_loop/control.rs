@@ -1,3 +1,4 @@
+use std::convert::identity;
 use std::path::Path;
 use std::slice;
 use std::sync::Arc;
@@ -13,21 +14,24 @@ use caudra_agent::session::control::VacateRequest;
 use caudra_agent::session::control::{
     AgentCommand, AutomationControl, AutopilotReceipt, AutopilotRequest, CancelOutcome,
     CancelTarget, ControlError, ControlReply, Controller, GoalAdmission, GoalRequest, LiveCommand,
-    ModeSelected, QueueAdmission, QueueControl, QueueDraft, QueueItem, QueueListing, QueueOutcome,
-    QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueueWithdrawal, RemoteDirectoryChange,
-    RestoreOutcome, RunControl, SessionCommand, SessionModel, TaskSwitched, Transition,
-    TransitionReceipt, UnsupportedControl, WorkspaceRebindTarget,
+    ModeModel, ModeSelected, QueueAdmission, QueueControl, QueueDraft, QueueItem, QueueListing,
+    QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueueWithdrawal,
+    RemoteDirectoryChange, RestoreOutcome, Restored, RunControl, SessionCommand, SessionModel,
+    TaskSwitched, Transition, TransitionReceipt, UnsupportedControl, WorkspaceRebindTarget,
 };
 use caudra_agent::session::goal::autopilot_owns;
 use caudra_agent::session::restore_guard::SiblingHold;
 use caudra_agent::session::transition::Swap;
+use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::{AgentInput, PromptAdmission, QueueItemId, SettingsChange};
 use caudra_providers::provider::from_model;
 use caudra_providers::{HistoryItem, Model, ThinkingConfig};
 use caudra_storage::id::CaudraId;
-use caudra_storage::sessions::{SessionLease, normalize_title};
+use caudra_storage::sessions::{SessionLease, StoredMode, normalize_title};
 use caudra_storage::thinking::StoredThinking;
 use caudra_workspace::WorkspaceCursor;
+#[cfg(test)]
+use flume::TryRecvError;
 use flume::{Receiver, Selector, Sender};
 
 use crate::agent::{AgentHandles, ModelSlot, REOPEN_ABANDONED, ReopenAttach, Reopening};
@@ -81,9 +85,14 @@ impl SessionControls<'_> {
         answer.try_recv().unwrap_or(Err(ControlError::Closed))
     }
 
-    /// Applies `command`, landing the step it starts before it returns.
+    /// Applies `command`, landing the step it starts before it returns. A step the tab took
+    /// before lands on the loop's wake instead.
     fn apply(&mut self, index: usize, command: SessionCommand) {
+        let stepping = self.sessions[index].stepping();
         self.start(index, command);
+        if stepping {
+            return;
+        }
         if let Err(error) = self.finish_step(index) {
             self.sessions[index].app.flash(error.to_string());
         }
@@ -128,7 +137,10 @@ impl SessionControls<'_> {
         };
         *finish = Finish::Controller(reply);
         self.finish_step(index)?;
-        answer.try_recv().unwrap_or(Err(ControlError::Closed))
+        answer
+            .try_recv()
+            .unwrap_or(Err(ControlError::Closed))
+            .map(|restored| restored.outcome)
     }
 
     /// Applies `command`. A revert, unrevert or rewind starts a step that lands later.
@@ -344,6 +356,21 @@ impl EventLoop<'_> {
         self.controls().apply_own(index, command)
     }
 
+    /// Applies the tab's own `command`, landing its reply on the tab through `land` once the
+    /// session answered, without the loop waiting for it.
+    pub(super) fn apply_own_then<T: Send + 'static>(
+        &mut self,
+        index: usize,
+        command: impl FnOnce(ControlReply<T>) -> SessionCommand,
+        land: impl FnOnce(&mut SessionRuntime, Result<T, ControlError>) + Send + 'static,
+    ) {
+        let (reply, answer) = ControlReply::channel();
+        self.controls().apply(index, command(reply));
+        self.ctx
+            .replies
+            .land(&mut self.sessions[index], answer, land);
+    }
+
     /// Starts the tab's own `command`, whose step lands later.
     pub(super) fn start_own(&mut self, index: usize, command: SessionCommand) {
         self.controls().start(index, command);
@@ -412,18 +439,32 @@ impl SessionRuntime {
         .start(0, command);
     }
 
-    /// Applies `request` as the tab's own command, as a key the person pressed does.
+    /// Applies `request` as the tab's own command, as a key the person pressed does, landing
+    /// the replies the tab waits on until it is answered.
     #[cfg(test)]
     pub(super) fn own<T>(
         &mut self,
         request: impl FnOnce(ControlReply<T>) -> SessionCommand,
         ctx: &SpawnCtx,
     ) -> Result<T, ControlError> {
+        let (reply, answer) = ControlReply::channel();
         SessionControls {
             sessions: slice::from_mut(self),
             ctx,
         }
-        .apply_own(0, request)
+        .apply(0, request(reply));
+        loop {
+            match answer.try_recv() {
+                Ok(answered) => return answered,
+                Err(TryRecvError::Disconnected) => return Err(ControlError::Closed),
+                Err(TryRecvError::Empty) => ctx
+                    .replies
+                    .received
+                    .recv_timeout(CONTROL_DEADLINE)
+                    .expect(CONTROL_UNANSWERED)
+                    .land(slice::from_mut(self)),
+            }
+        }
     }
 
     /// Sends `request` as another controller of the tab does, straight to the session's
@@ -583,19 +624,13 @@ impl SessionRuntime {
                         .map_err(ControlError::Failed),
                 );
             }
-            SessionCommand::SetMode { mode, reply } => {
-                let result = self.app.select_mode(mode.into()).map(|model| {
-                    if let Some(spec) = model
-                        && let Err(error) = self.change_model_with(&spec, App::select_model, ctx)
-                    {
-                        self.app.flash(error);
-                    }
-                    ModeSelected {
-                        mode: self.app.agent_mode(),
-                        model: self.session_model(),
-                    }
-                });
-                reply.send(result.map_err(ControlError::Failed));
+            SessionCommand::SetMode {
+                mode,
+                plan,
+                model,
+                reply,
+            } => {
+                reply.send(self.select_mode(mode, plan, model));
             }
             SessionCommand::SetThinking { thinking, reply } => {
                 reply.send(
@@ -668,6 +703,7 @@ impl SessionRuntime {
                 }));
             }
             command @ SessionCommand::GuideTask { .. } => self.handles.forward(command),
+            command @ SessionCommand::Query { .. } => self.handles.forward(command),
             SessionCommand::Queue(request) => self.apply_queue_request(request),
             SessionCommand::RunLearner { reply } => match self.app.prepare_learner_run() {
                 Ok(()) => self.handles.forward(SessionCommand::RunLearner { reply }),
@@ -677,12 +713,12 @@ impl SessionRuntime {
                 task_id: Some(task_id),
                 command: LiveCommand::Switch(change),
                 reply,
-            } => reply.send(self.switch_task(task_id, *change).map(drop)),
+            } => self.switch_task(task_id, *change, reply, drop, ctx),
             SessionCommand::SwitchTask {
                 task_id,
                 change,
                 reply,
-            } => reply.send(self.switch_task(task_id, *change)),
+            } => self.switch_task(task_id, *change, reply, identity, ctx),
             command @ (SessionCommand::Conversation {
                 task_id: None,
                 command: LiveCommand::Switch(_),
@@ -726,7 +762,10 @@ impl SessionRuntime {
                     Ok(SettingsChange { route, thinking })
                 })()
                 .map_err(ControlError::Failed);
-                reply.send(change.and_then(|change| self.switch_task(task_id, change).map(drop)));
+                match change {
+                    Ok(change) => self.switch_task(task_id, change, reply, drop, ctx),
+                    Err(error) => reply.send(Err(error)),
+                }
             }
             SessionCommand::SendInput { input, reply } => {
                 reply.send(self.send_prepared_input(input, None).map(drop));
@@ -748,11 +787,12 @@ impl SessionRuntime {
                     title: title.clone(),
                     reply: forwarded,
                 });
-                let named = answer.recv().unwrap_or(Err(ControlError::Closed));
-                if named.is_ok() {
-                    self.app.state.session_mut().set_title(title);
-                }
-                reply.send(named);
+                ctx.replies.land(self, answer, move |runtime, named| {
+                    if named.is_ok() {
+                        runtime.app.state.session_mut().set_title(title);
+                    }
+                    reply.send(named);
+                });
             }
             SessionCommand::ReloadSettings { settings, reply } => {
                 self.handles.adopt_mcp(settings.mcp.as_ref());
@@ -780,21 +820,28 @@ impl SessionRuntime {
         }
     }
 
-    /// The session's runtime moves the task, running or stopped; the App shows what it did.
-    fn switch_task(
+    /// The session's runtime moves the task, running or stopped. The App shows what it did
+    /// once it answered, and `reply` hears it as `answered` puts it.
+    fn switch_task<T: Send + 'static>(
         &mut self,
         task_id: String,
         change: SettingsChange,
-    ) -> Result<TaskSwitched, ControlError> {
+        reply: ControlReply<T>,
+        answered: fn(TaskSwitched) -> T,
+        ctx: &SpawnCtx,
+    ) {
         let (forwarded, answer) = ControlReply::channel();
         self.handles.forward(SessionCommand::SwitchTask {
             task_id: task_id.clone(),
             change: Box::new(change.clone()),
             reply: forwarded,
         });
-        let switched = answer.recv().unwrap_or(Err(ControlError::Closed))?;
-        self.app.task_switched(&task_id, change, &switched);
-        Ok(switched)
+        ctx.replies.land(self, answer, move |runtime, switched| {
+            if let Ok(switched) = &switched {
+                runtime.app.task_switched(&task_id, change, switched);
+            }
+            reply.send(switched.map(answered));
+        });
     }
 
     pub(super) fn send_prepared_input(
@@ -845,11 +892,33 @@ impl SessionRuntime {
         Ok(())
     }
 
-    /// Puts what the app selected in force in the session's runtime, which its runs read.
+    /// Puts what the app selected in force in the session's runtime, which its runs read, and
+    /// has the runtime select the mode the person picked, in the plan the tab keeps.
     pub(super) fn commit_selection(&mut self) {
         let state = &self.app.state;
         self.handles
             .commit_selection(&state.model, &state.thinking, state.fast);
+        self.app.commit_mode_pick();
+    }
+
+    /// Has the session's runtime select `mode`, planning in `plan` if the tab names one and
+    /// leaving the session on the model `model` names, and shows what it selected.
+    fn select_mode(
+        &mut self,
+        mode: StoredMode,
+        plan: Option<PlanTarget>,
+        model: ModeModel,
+    ) -> Result<ModeSelected, ControlError> {
+        let (forwarded, answer) = ControlReply::channel();
+        self.handles.forward(SessionCommand::SetMode {
+            mode,
+            plan,
+            model,
+            reply: forwarded,
+        });
+        let selected = answer.recv().unwrap_or(Err(ControlError::Closed))?;
+        self.app.adopt_mode_selected(&selected.mode);
+        Ok(selected)
     }
 
     /// Shows the pick another controller made as the tab's own; see
@@ -1074,7 +1143,9 @@ impl SessionRuntime {
                 let outcome = self.app.admit_goal(condition.trim());
                 reply.send(Ok(self.finish_goal_submission(outcome)));
             }
-            GoalRequest::Clear { reply } => reply.send(self.app.clear_goal_state()),
+            GoalRequest::Clear { reply } => self
+                .app
+                .clear_goal_state(move |_, cleared| reply.send(cleared)),
             GoalRequest::SetContinuationLimit { limit, reply } => {
                 self.app.set_goal_continuation_limit(limit, reply);
             }
@@ -1204,12 +1275,7 @@ impl SessionRuntime {
     }
 
     /// [`Self::start_restore`], answering `reply` before it returns.
-    fn restore_now(
-        &mut self,
-        restore: Restore,
-        reply: ControlReply<RestoreOutcome>,
-        ctx: &SpawnCtx,
-    ) {
+    fn restore_now(&mut self, restore: Restore, reply: ControlReply<Restored>, ctx: &SpawnCtx) {
         self.start_restore(restore, Finish::Controller(reply), ctx);
         let mut controls = SessionControls {
             sessions: slice::from_mut(self),
@@ -1522,11 +1588,14 @@ impl SessionRuntime {
             return Ok(None);
         }
         if let Landed::RuntimeRestored(answered) = landed {
-            let report = self.handles.take_restore_report();
-            let moved = report
-                .as_ref()
-                .is_some_and(|report| report.conversation.is_some());
-            if let Some(restoring) = self.app.runtime_restore_landed(answered, report) {
+            let answered = *answered;
+            let moved = answered.as_ref().is_ok_and(|restored| {
+                restored
+                    .report
+                    .as_ref()
+                    .is_some_and(|report| report.conversation.is_some())
+            });
+            if let Some(restoring) = self.app.runtime_restore_landed(answered) {
                 if moved {
                     self.reset_run_notifications();
                     let receipt = self.handles.runtime_boundary();
@@ -1660,9 +1729,9 @@ mod tests {
         AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
         BEING_REMOVED, CancelOutcome, CancelTarget, ControlCapabilities, ControlError,
         ControlReply, Controller, ForkInto, ForkPlace, GoalAdmission, GoalRequest, Leave,
-        LiveCommand, ModeSelected, QueueAdmission, QueueControl, QueueItem, QueueLane,
+        LiveCommand, ModeModel, ModeSelected, QueueAdmission, QueueControl, QueueItem, QueueLane,
         QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueuedMessage,
-        RemoteDirectoryChange, RestoreMode, RestoreOutcome, RunControl, SessionCommand,
+        RemoteDirectoryChange, RestoreMode, RestoreOutcome, Restored, RunControl, SessionCommand,
         SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState,
         TaskOperation, TaskTarget, Transition, WorkflowControl, WorkflowFuture,
         WorkspaceRebindTarget,
@@ -1681,7 +1750,7 @@ mod tests {
     };
     use caudra_automation::request::{AutomationRequest, SessionSignal};
     use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
-    use caudra_config::{FeatureFlags, ModelPolicy, PermissionsConfig};
+    use caudra_config::{Feature, FeatureFlags, ModelPolicy, PermissionsConfig};
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
         AgentError, CacheKey, ContentBlock, DocumentSource, HistoryItem, Message, Model, ModelInfo,
@@ -1704,7 +1773,7 @@ mod tests {
         CwdHandle, WorkspaceCapabilities, WorkspaceChangeService, WorkspaceCursor, WorkspaceHandle,
         WorkspaceServices, WorkspaceSession,
     };
-    use crossterm::event::KeyCode;
+    use crossterm::event::{Event, KeyCode};
     use flume::TryRecvError;
     use futures_lite::future;
     use ratatui::DefaultTerminal;
@@ -1729,18 +1798,19 @@ mod tests {
     use crate::app::{
         App, FAST_UNSUPPORTED_MSG, Msg, REVERT_BUSY_MSG, THINKING_UNSUPPORTED_MSG, prefs,
     };
+    use crate::components::goal_panel::NO_GOAL;
     use crate::components::usage_modal::UsageFetchState;
     use crate::components::{Action, DisplayRole, DisplaySource, Status, key};
     use crate::event_loop::config_reload::tests::tab_roots_only;
     use crate::event_loop::restore_hold::RestoreHoldRequest;
     use crate::event_loop::root_mcp::RootMcp;
     use crate::event_loop::tests::{
-        idle_runtime_tripwired, idle_runtime_with_context, quiet_event_loop,
+        drive_while, idle_runtime_tripwired, idle_runtime_with_context, quiet_event_loop,
         stored_runtime_prepared, tripwire_writer, undrawn_terminal,
     };
     use crate::event_loop::{
-        CWD_BUSY_ERR, EventLoop, Handoff, PendingRelocation, RemovalProgress, SessionRuntime,
-        SessionTransition, SpawnCtx, WORKSPACE_UNSETTLED, Wake, canonical_cwd,
+        CWD_BUSY_ERR, EventLoop, GeneratedTitle, Handoff, PendingRelocation, RemovalProgress,
+        SessionRuntime, SessionTransition, SpawnCtx, WORKSPACE_UNSETTLED, Wake, canonical_cwd,
     };
     use crate::loading_screen::LoadProgress;
     use crate::{AppSession, SessionTab};
@@ -1841,6 +1911,7 @@ mod tests {
     const EXPECTED_MESSAGE: &str = "queued input was not delivered";
     const CONTROLLED_MODEL: &str = "ollama/controlled-model";
     const REASONING_MODEL: &str = "anthropic/claude-opus-5";
+    const LEFT_ON_MODEL: &str = "anthropic/claude-left-on";
     const SELECTED_THINKING: &str = "high";
     const MODEL_CONTROL_CHILD: &str = "CAUDRA_TEST_UNFOCUSED_MODEL_CONTROL";
     const MODEL_CONTROL_TEST: &str = "event_loop::control::tests::a_controller_changes_the_unfocused_session_not_the_native_composer";
@@ -2167,16 +2238,17 @@ mod tests {
     #[test_case(false; "local_plan")]
     #[test_case(true; "remote_document")]
     fn mode_control_resolves_and_reuses_the_owners_plan_without_cancelling(remote: bool) {
-        let (mut runtime, ctx) = idle_runtime_with_context();
+        let (mut runtime, mut ctx) = idle_runtime_with_context();
         runtime.app.state.mode = Mode::Build;
         runtime.app.state.plan = PlanState::None;
         if remote {
-            let workspace = remote_workspace_session();
-            runtime.app.local_documents = Some(Arc::new(LocalDocumentStore::remote(
+            // The session's runtime picks the plan, so the tab opens it on the workspace and the
+            // documents it keeps plans in.
+            ctx.local_documents = Some(Arc::new(LocalDocumentStore::remote(
                 runtime.app.storage.clone(),
-                workspace.binding(),
+                remote_workspace_session().binding(),
             )));
-            runtime.app.workspace_session = Some(workspace);
+            remote_rebind_target(&mut runtime, &mut ctx);
         }
         runtime.app.status = Status::Streaming;
         let run = runtime.app.run_id;
@@ -2185,6 +2257,8 @@ mod tests {
             .own(
                 |reply| SessionCommand::SetMode {
                     mode: StoredMode::Plan,
+                    plan: None,
+                    model: ModeModel::Remembered,
                     reply,
                 },
                 &ctx,
@@ -2202,6 +2276,8 @@ mod tests {
             .own(
                 |reply| SessionCommand::SetMode {
                     mode: StoredMode::Build,
+                    plan: None,
+                    model: ModeModel::Remembered,
                     reply,
                 },
                 &ctx,
@@ -2213,6 +2289,8 @@ mod tests {
             .own(
                 |reply| SessionCommand::SetMode {
                     mode: StoredMode::Plan,
+                    plan: None,
+                    model: ModeModel::Remembered,
                     reply,
                 },
                 &ctx,
@@ -2862,7 +2940,8 @@ mod tests {
                     }
                 }
             })
-            .unwrap();
+            .unwrap()
+            .outcome;
         if revert {
             assert_eq!(outcome, RestoreOutcome::Applied);
         } else {
@@ -2881,7 +2960,9 @@ mod tests {
         );
         assert_eq!(controls.sessions[0].app.run_id, before + 1);
         assert!(matches!(
-            controls.apply_own(0, |reply| SessionCommand::Unrevert { reply }),
+            controls
+                .apply_own(0, |reply| SessionCommand::Unrevert { reply })
+                .map(|restored| restored.outcome),
             Ok(RestoreOutcome::Applied)
         ));
         assert_eq!(
@@ -3137,32 +3218,50 @@ mod tests {
         runtime.handles.cancel();
     }
 
-    /// The tab's runtime, but for a workspace rebind, which it takes up once the test opens
-    /// the gate.
-    struct GatedRebind {
+    /// The tab's runtime, but for the requests `held` picks, which it takes up once the test
+    /// opens the gate.
+    struct Gated {
         runtime: Arc<dyn SessionControl>,
         gate: flume::Receiver<()>,
+        held: fn(&SessionRequest) -> bool,
     }
 
-    impl RunControl for GatedRebind {
+    fn rebinds(request: &SessionRequest) -> bool {
+        matches!(
+            request,
+            SessionRequest::Command(SessionCommand::Transition {
+                transition: Transition::Rebind(_),
+                ..
+            })
+        )
+    }
+
+    fn titles(request: &SessionRequest) -> bool {
+        matches!(
+            request,
+            SessionRequest::Command(SessionCommand::SetTitle { .. })
+        )
+    }
+
+    impl RunControl for Gated {
         fn run_command(&self, command: AgentCommand) -> Result<(), ControlError> {
             self.runtime.run_command(command)
         }
     }
 
-    impl TaskControl for GatedRebind {
+    impl TaskControl for Gated {
         fn task_control(&self, target: TaskTarget, operation: TaskOperation) -> TaskFuture {
             self.runtime.task_control(target, operation)
         }
     }
 
-    impl WorkflowControl for GatedRebind {
+    impl WorkflowControl for Gated {
         fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
             self.runtime.workflow_control(request)
         }
     }
 
-    impl AutomationControl for GatedRebind {
+    impl AutomationControl for Gated {
         fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
             self.runtime.automation_control(request)
         }
@@ -3172,19 +3271,13 @@ mod tests {
         }
     }
 
-    impl SessionControl for GatedRebind {
+    impl SessionControl for Gated {
         fn capabilities(&self) -> ControlCapabilities {
             self.runtime.capabilities()
         }
 
         fn request(&self, request: SessionRequest) -> Result<(), ControlError> {
-            if !matches!(
-                &request,
-                SessionRequest::Command(SessionCommand::Transition {
-                    transition: Transition::Rebind(_),
-                    ..
-                })
-            ) {
+            if !(self.held)(&request) {
                 return self.runtime.request(request);
             }
             let runtime = Arc::clone(&self.runtime);
@@ -3242,9 +3335,13 @@ mod tests {
         let (mut runtime, mut ctx) = idle_runtime_with_context();
         let target = remote_rebind_target(&mut runtime, &mut ctx);
         let (release, gate) = flume::bounded::<()>(0);
-        runtime
-            .handles
-            .wrap_control(|runtime| Arc::new(GatedRebind { runtime, gate }));
+        runtime.handles.wrap_control(|runtime| {
+            Arc::new(Gated {
+                runtime,
+                gate,
+                held: rebinds,
+            })
+        });
         let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
@@ -3293,6 +3390,197 @@ mod tests {
         land_step(&mut event_loop);
         assert_moved(&event_loop.sessions[0]);
         event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    const TITLE_STALLED: &str = "naming a tab must not wait on the loop for its session's reply";
+    const KEY_UNTAKEN_WHILE_NAMING: &str =
+        "a key pressed while the tab's session names it is taken";
+    const TITLE_UNLANDED: &str = "the tab never took up the title its session saved";
+
+    /// The session of a tab answers the title the tab asked for late: meanwhile the tab paints
+    /// and takes keys, and it takes the title up once the session answered.
+    #[test]
+    fn a_title_its_session_answers_late_never_waits_on_the_loop() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let id = runtime.id();
+        let (release, gate) = flume::bounded::<()>(0);
+        runtime.handles.wrap_control(|runtime| {
+            Arc::new(Gated {
+                runtime,
+                gate,
+                held: titles,
+            })
+        });
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let (named, watchdog) = release_after(release);
+
+        event_loop
+            .handle_wake(Wake::Title(GeneratedTitle {
+                id,
+                result: Ok(LOCAL_TITLE.into()),
+            }))
+            .unwrap();
+        event_loop.paint().unwrap();
+        event_loop.input.feed(Event::FocusGained);
+        while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
+            event_loop.handle_wake(wake).unwrap();
+        }
+        let taken = event_loop.input.receiver().is_empty();
+        let _ = named.send(());
+
+        assert!(!watchdog.join().unwrap(), "{TITLE_STALLED}");
+        assert!(taken, "{KEY_UNTAKEN_WHILE_NAMING}");
+        drive_while(&mut event_loop, |event_loop| {
+            event_loop.sessions[0].app.state.session.title != LOCAL_TITLE
+        });
+        assert_eq!(
+            event_loop.sessions[0].app.state.session.title, LOCAL_TITLE,
+            "{TITLE_UNLANDED}"
+        );
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    const TITLE_WAITED_OUT_REWIND: &str =
+        "a title landing during a rewind must not wait on the loop for the rewind";
+    const PARK_NEVER_ENTERED: &str = "the workflow runtime never took the parking request";
+    const REWIND_UNSTARTED: &str = "the tab never started its rewind";
+
+    /// A generated title lands while the tab's runtime rewinds it and waits on a busy workflow
+    /// runtime for its workspace's tabs: the loop names the tab and paints without waiting the
+    /// rewind out, and the rewind lands once the workflow runtime is free.
+    #[test]
+    fn a_title_landing_during_a_rewind_never_waits_the_rewind_out() {
+        let (runtime, ctx, _turns, _changes) = runtime_scripted_tab(|_, _, ctx| {
+            ctx.config.features = ctx.config.features.with(Feature::Workflows);
+        });
+        let id = runtime.id();
+        let workflow = runtime.handles.workflow_handle().expect(PARK_NEVER_ENTERED);
+        let (entered, parked) = flume::bounded(1);
+        let (lift, release) = flume::bounded::<()>(1);
+        smol::spawn(async move { workflow.park(entered, release).await }).detach();
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let park_entered = parked.recv_timeout(REPLY_DEADLINE);
+        let (named, watchdog) = release_after(lift);
+
+        event_loop.start_restore(0, Restore::Rewind { message: None });
+        let rewinding = event_loop.sessions[0].stepping();
+        event_loop
+            .handle_wake(Wake::Title(GeneratedTitle {
+                id,
+                result: Ok(LOCAL_TITLE.into()),
+            }))
+            .unwrap();
+        event_loop.paint().unwrap();
+        let _ = named.send(());
+
+        assert!(!watchdog.join().unwrap(), "{TITLE_WAITED_OUT_REWIND}");
+        assert_eq!(park_entered, Ok(()), "{PARK_NEVER_ENTERED}");
+        assert!(rewinding, "{REWIND_UNSTARTED}");
+        land_step(&mut event_loop);
+        drive_while(&mut event_loop, |event_loop| {
+            event_loop.sessions[0].app.state.session.title != LOCAL_TITLE
+        });
+        assert_eq!(
+            event_loop.sessions[0].app.state.session.title, LOCAL_TITLE,
+            "{TITLE_UNLANDED}"
+        );
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    const GOAL_CLEAR_COMMAND: &str = "/goal clear";
+    const ANSWER_STALLED: &str = "the tab must not wait on the loop for its session's answer";
+    const KEY_UNTAKEN_WHILE_ANSWERING: &str =
+        "a key pressed while the tab waits on its session's answer is taken";
+    const ANSWER_UNLANDED: &str = "the tab never showed the answer its session gave late";
+
+    fn goal_clears(request: &SessionRequest) -> bool {
+        matches!(
+            request,
+            SessionRequest::Command(SessionCommand::Goal(GoalRequest::Clear { .. }))
+        )
+    }
+
+    /// The session of a tab answers what the tab asked of it late: meanwhile the loop paints
+    /// and takes keys, and the tab shows the answer once it came.
+    #[test]
+    fn an_answer_its_session_gives_late_never_waits_on_the_loop() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let (release, gate) = flume::bounded::<()>(0);
+        let held = runtime.app.session_runtime.take().map(|runtime| {
+            Arc::new(Gated {
+                runtime,
+                gate,
+                held: goal_clears,
+            }) as Arc<dyn SessionControl>
+        });
+        runtime.app.session_runtime = held;
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let (answered, watchdog) = release_after(release);
+
+        let actions = event_loop.sessions[0]
+            .app
+            .run_cmdline(GOAL_CLEAR_COMMAND, 0)
+            .unwrap();
+        event_loop.dispatch(0, actions);
+        event_loop
+            .ctx
+            .replies
+            .await_answers(&mut event_loop.sessions[0]);
+        event_loop.paint().unwrap();
+        event_loop.input.feed(Event::FocusGained);
+        while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
+            event_loop.handle_wake(wake).unwrap();
+        }
+        let taken = event_loop.input.receiver().is_empty();
+        let _ = answered.send(());
+
+        assert!(!watchdog.join().unwrap(), "{ANSWER_STALLED}");
+        assert!(taken, "{KEY_UNTAKEN_WHILE_ANSWERING}");
+        drive_while(&mut event_loop, |event_loop| {
+            event_loop.sessions[0].app.status_bar.flash_text() != Some(NO_GOAL)
+        });
+        assert_eq!(
+            event_loop.sessions[0].app.status_bar.flash_text(),
+            Some(NO_GOAL),
+            "{ANSWER_UNLANDED}"
+        );
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    const NO_SESSION_RUNTIME: &str = "the tab runs no session runtime";
+
+    /// The tab waits on an answer only from the runtime it runs: one a runtime it ran before
+    /// owes lands nowhere.
+    #[test_case(false, 1; "same_runtime")]
+    #[test_case(true, 0; "runtime_replaced")]
+    fn an_answer_lands_only_from_the_runtime_the_tab_runs(replaced: bool, awaited: usize) {
+        let (mut runtime, _ctx) = idle_runtime_with_context();
+        let (release, gate) = flume::bounded::<()>(0);
+        let session_runtime = runtime
+            .app
+            .session_runtime
+            .take()
+            .expect(NO_SESSION_RUNTIME);
+        runtime.app.session_runtime = Some(Arc::new(Gated {
+            runtime: Arc::clone(&session_runtime),
+            gate,
+            held: goal_clears,
+        }));
+
+        runtime.app.run_cmdline(GOAL_CLEAR_COMMAND, 0).unwrap();
+        if replaced {
+            runtime.app.session_runtime = Some(session_runtime);
+        }
+
+        assert_eq!(runtime.app.take_pending_answers().len(), awaited);
+        drop(release);
+        runtime.handles.cancel();
     }
 
     #[test]
@@ -3804,7 +4092,7 @@ mod tests {
             }
         }
 
-        fn request(self, turns: &Turns, reply: ControlReply<RestoreOutcome>) -> SessionCommand {
+        fn request(self, turns: &Turns, reply: ControlReply<Restored>) -> SessionCommand {
             match self {
                 Self::Revert => SessionCommand::Revert {
                     item_id: turns.second_prompt,
@@ -3850,7 +4138,7 @@ mod tests {
         assert!(held, "{RESTORE_STALLED}");
         assert!(early.is_err(), "{RESTORE_UNANSWERED}");
         land_step(&mut event_loop);
-        assert!(asked.answered(&answer.try_recv().unwrap().unwrap()));
+        assert!(asked.answered(&answer.try_recv().unwrap().unwrap().outcome));
         assert!(!event_loop.sessions[0].restore_pending());
         event_loop.sessions.remove(0).handles.cancel();
     }
@@ -4059,13 +4347,15 @@ mod tests {
     fn a_controller_rewind_waited_out_holds_the_workspace_its_runtime_asks_for() {
         let (mut runtime, ctx, _, _) = scripted_tab();
 
-        let rewound = runtime.control(
-            |reply| SessionCommand::Rewind {
-                message: None,
-                reply,
-            },
-            &ctx,
-        );
+        let rewound = runtime
+            .control(
+                |reply| SessionCommand::Rewind {
+                    message: None,
+                    reply,
+                },
+                &ctx,
+            )
+            .map(|restored| restored.outcome);
 
         assert!(
             matches!(rewound, Ok(RestoreOutcome::Rewound(_))),
@@ -4306,7 +4596,7 @@ mod tests {
         assert!(stayed, "{LEFT_MID_STEP}");
         land_step(&mut event_loop);
         assert_eq!(
-            restored.try_recv().unwrap().unwrap(),
+            restored.try_recv().unwrap().unwrap().outcome,
             RestoreOutcome::Preview
         );
         advance_departures(&mut event_loop);
@@ -4336,9 +4626,13 @@ mod tests {
         let target = remote_rebind_target(&mut runtime, &mut ctx);
         let id = runtime.id();
         let (release, gate) = flume::bounded::<()>(0);
-        runtime
-            .handles
-            .wrap_control(|runtime| Arc::new(GatedRebind { runtime, gate }));
+        runtime.handles.wrap_control(|runtime| {
+            Arc::new(Gated {
+                runtime,
+                gate,
+                held: rebinds,
+            })
+        });
         let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime, other], ctx, reload);
@@ -4602,6 +4896,8 @@ mod tests {
             .control(
                 |reply| SessionCommand::SetMode {
                     mode: StoredMode::Plan,
+                    plan: None,
+                    model: ModeModel::Remembered,
                     reply,
                 },
                 &ctx,
@@ -5455,7 +5751,8 @@ mod tests {
 
         fn select_mode(runtime: &mut SessionRuntime, planning: bool) {
             let mode = if planning { Mode::Plan } else { Mode::Build };
-            runtime.app.select_mode(mode).unwrap();
+            runtime.app.select_mode(mode);
+            runtime.commit_selection();
         }
 
         /// A hub's prompt to a tab runs in the mode the tab had selected when it published its
@@ -8090,6 +8387,8 @@ mod tests {
             .control(
                 |reply| SessionCommand::SetMode {
                     mode: StoredMode::Plan,
+                    plan: None,
+                    model: ModeModel::Remembered,
                     reply,
                 },
                 &ctx,
@@ -8107,6 +8406,209 @@ mod tests {
         assert_eq!(prompts.len(), 1);
         assert_eq!(prompts[0].admission, PromptAdmission::Queue);
         assert_eq!(prompts[0].mode, Some(StoredMode::Plan));
+        runtime.handles.cancel();
+    }
+
+    /// A toggle the person makes after another controller picked the tab's mode reaches the
+    /// next prompt, and the tab shows that mode in force once the prompt ran.
+    #[test]
+    fn a_toggle_after_a_controllers_pick_reaches_the_next_prompt() {
+        const TOGGLE_LOST: &str = "the toggle after a controller's pick must reach the next run";
+        let (mut runtime, ctx, script) = gated_runtime();
+        runtime
+            .control(
+                |reply| SessionCommand::SetMode {
+                    mode: StoredMode::Plan,
+                    plan: None,
+                    model: ModeModel::Remembered,
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+        runtime.follow_until(|app| app.state.mode == Mode::Plan);
+
+        runtime.handle_native_input(Msg::Key(key(KeyCode::Tab)));
+        runtime
+            .own(|reply| queue_submit(LOCAL_PROMPT, reply), &ctx)
+            .unwrap();
+        let request = script
+            .requests
+            .recv_timeout(REPLY_DEADLINE)
+            .expect(NO_RUN_STARTED);
+        script
+            .responses
+            .send(crate::app::tests::btw_reply(LOCAL_PROMPT))
+            .unwrap();
+        runtime.follow_until(|app| app.status == Status::Idle);
+        let _ = runtime.sync_adopted_selection();
+
+        assert!(
+            !request
+                .messages
+                .iter()
+                .filter_map(Message::first_text_content)
+                .any(|text| text.contains(caudra_agent::prompt::PLAN_MODE_MARKER)),
+            "{TOGGLE_LOST}"
+        );
+        assert_eq!(runtime.app.state.mode, Mode::Build, "{TOGGLE_LOST}");
+        assert_eq!(
+            runtime.app.execution_agent_mode(),
+            AgentMode::Build,
+            "{TOGGLE_LOST}"
+        );
+        runtime.handles.cancel();
+    }
+
+    /// Lands what the tab asked its session's runtime once the runtime answered.
+    fn land_answers(runtime: &mut SessionRuntime) {
+        for landing in runtime.app.take_pending_answers() {
+            smol::block_on(landing)(&mut runtime.app);
+        }
+    }
+
+    fn picks_modes(request: &SessionRequest) -> bool {
+        matches!(
+            request,
+            SessionRequest::Command(SessionCommand::SetMode { .. })
+        )
+    }
+
+    /// The session of a tab answers the mode the person picked late: meanwhile the loop goes
+    /// on, and the tab shows the mode and plan the runtime selected once it answered.
+    #[test]
+    fn a_mode_pick_never_waits_on_the_loop_for_the_runtime() {
+        const PICK_STALLED: &str = "a mode pick must not wait on the loop for its session's reply";
+        const PICK_UNLANDED: &str = "the tab never showed the plan its session selected late";
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        runtime.app.state.mode = Mode::Build;
+        runtime.app.state.plan = PlanState::None;
+        let (release, gate) = flume::bounded::<()>(0);
+        let held = runtime.app.session_runtime.take().map(|runtime| {
+            Arc::new(Gated {
+                runtime,
+                gate,
+                held: picks_modes,
+            }) as Arc<dyn SessionControl>
+        });
+        runtime.app.session_runtime = held;
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let (picked, watchdog) = release_after(release);
+
+        event_loop.sessions[0].handle_native_input(Msg::Key(key(KeyCode::Tab)));
+        event_loop
+            .ctx
+            .replies
+            .await_answers(&mut event_loop.sessions[0]);
+        let _ = picked.send(());
+
+        assert!(!watchdog.join().unwrap(), "{PICK_STALLED}");
+        drive_while(&mut event_loop, |event_loop| {
+            event_loop.sessions[0].app.state.plan.target().is_none()
+        });
+        assert!(
+            event_loop.sessions[0].app.state.plan.target().is_some(),
+            "{PICK_UNLANDED}"
+        );
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    /// A toggle into plan has the session's runtime pick the plan: the tab plans in it, and a
+    /// controller's pick of plan mode later revises the same one.
+    #[test]
+    fn a_toggle_into_plan_plans_in_the_plan_the_runtime_picks() {
+        const UNPICKED: &str =
+            "a toggle into plan must plan in the plan the session's runtime picked";
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        runtime.app.state.mode = Mode::Build;
+        runtime.app.state.plan = PlanState::None;
+
+        runtime.handle_native_input(Msg::Key(key(KeyCode::Tab)));
+        land_answers(&mut runtime);
+        let picked = runtime.app.state.plan.target();
+        let ModeSelected { mode, .. } = runtime
+            .control(
+                |reply| SessionCommand::SetMode {
+                    mode: StoredMode::Plan,
+                    plan: None,
+                    model: ModeModel::Remembered,
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+
+        assert!(picked.is_some(), "{UNPICKED}");
+        assert_eq!(mode.plan_target(), picked, "{UNPICKED}");
+        runtime.handles.cancel();
+    }
+
+    /// Another controller's pick of another mode moves the tab's session to the model that
+    /// mode was last left on.
+    #[test]
+    fn a_controllers_mode_pick_moves_to_the_modes_model() {
+        const MODEL_KEPT: &str = "a controller's mode pick must move to that mode's model";
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        runtime.app.state.mode = Mode::Build;
+        runtime
+            .change_model_with(REASONING_MODEL, App::select_model, &ctx)
+            .unwrap();
+        runtime
+            .app
+            .prefs
+            .select_model(StoredMode::Plan, LEFT_ON_MODEL);
+
+        let ModeSelected { model, .. } = runtime
+            .control(
+                |reply| SessionCommand::SetMode {
+                    mode: StoredMode::Plan,
+                    plan: None,
+                    model: ModeModel::Remembered,
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+
+        assert_eq!(model.model.spec(), LEFT_ON_MODEL, "{MODEL_KEPT}");
+        runtime.handles.cancel();
+    }
+
+    /// The tab a Clear-and-Implement leaves keeps the model in force: its plan went to a
+    /// session of its own, and leaving plan for that never moves it to Build's model.
+    #[test]
+    fn the_tab_a_plan_handoff_leaves_keeps_the_plan_model() {
+        const MODEL_MOVED: &str = "the tab a Clear-and-Implement leaves must keep the plan model";
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        runtime.app.state.mode = Mode::Build;
+        runtime.handle_native_input(Msg::Key(key(KeyCode::Tab)));
+        runtime
+            .change_model_with(REASONING_MODEL, App::select_model, &ctx)
+            .unwrap();
+        runtime
+            .app
+            .prefs
+            .select_model(StoredMode::Build, LEFT_ON_MODEL);
+
+        runtime.app.consume_plan();
+        runtime.commit_selection();
+        settle(&runtime);
+        while let Ok(envelope) = runtime.handles.agent_rx.try_recv() {
+            drop(runtime.handle_agent(Box::new(envelope)));
+        }
+
+        assert_eq!(runtime.app.state.mode, Mode::Build);
+        assert_eq!(
+            runtime.app.session_selection.model, REASONING_MODEL,
+            "{MODEL_MOVED}"
+        );
+        assert_eq!(
+            runtime.app.state.model.spec(),
+            REASONING_MODEL,
+            "{MODEL_MOVED}"
+        );
         runtime.handles.cancel();
     }
 

@@ -55,6 +55,7 @@ use crate::transport::UNLIMITED_LINE_BYTES;
 use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
 
 mod automations;
+mod joins;
 mod native;
 mod reverts;
 mod start_stack;
@@ -468,6 +469,7 @@ fn params(spec: &str, models: &Models) -> AcpParams {
         start_threads: None,
         start_stack: None,
         stopped: None,
+        joining: None,
     }
 }
 

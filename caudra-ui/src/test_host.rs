@@ -15,7 +15,7 @@ use caudra_agent::agent::aside::{AsideThread, SessionAsides};
 use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::automation::catalog::Frontend;
 use caudra_agent::context::RequestPrefix;
-use caudra_agent::headless::{PickHold, TabRuntime};
+use caudra_agent::headless::{AdoptionPolicy, PickHold, TabRuntime};
 use caudra_agent::memory::compactor::Ledger;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
@@ -209,6 +209,7 @@ impl Tab {
                 drops_empty: Some(app.ui_config.default_mode),
                 without_background: self.without_background,
                 plan_entry: PlanEntry::Keep,
+                mode_adoption: AdoptionPolicy::Deferred,
                 pick_hold: self.pick_hold.clone(),
                 ..TabRuntime::default()
             },

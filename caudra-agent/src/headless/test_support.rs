@@ -73,8 +73,8 @@ use crate::prompt::profile::{PROFILE_DIR, PromptProfileCatalog, SystemPromptProf
 use crate::session::changes::{ChangeStores, SessionChanges};
 use crate::session::control::{
     ControlError, ControlReply, Controller, ForkedSession, GoalAdmission, GoalRequest, Leave,
-    LeaveOrder, QueueItem, QueueOutcome, QueuePrompt, QueueRequest, SessionCommand, SessionControl,
-    SessionModel, SessionSettings, Transition, TransitionReceipt,
+    LeaveOrder, ModeModel, QueueItem, QueueOutcome, QueuePrompt, QueueRequest, SessionCommand,
+    SessionControl, SessionModel, SessionSettings, Transition, TransitionReceipt,
 };
 use crate::session::queue::QueueReceiver;
 use crate::session::transition::{BoundarySwap, Swap};
@@ -1148,6 +1148,8 @@ pub(super) fn plan_ready(session: &WorkflowSession) {
 pub(super) async fn select_plan(handle: &InteractiveHandle) -> SessionModel {
     command(handle, |reply| SessionCommand::SetMode {
         mode: StoredMode::Plan,
+        plan: None,
+        model: ModeModel::Remembered,
         reply,
     })
     .await
@@ -1646,12 +1648,24 @@ pub(super) async fn defer_goal_check_past_an_empty_pick(
     responses: &flume::Sender<StreamResponse>,
     child: &str,
 ) -> (flume::Sender<StreamResponse>, Receiver<()>, String) {
+    defer_goal_check_past_an_empty_pick_after(session, handle, responses, child, async {}).await
+}
+
+/// [`defer_goal_check_past_an_empty_pick`], doing `while_running` once the run started.
+pub(super) async fn defer_goal_check_past_an_empty_pick_after(
+    session: &AutomatedSession,
+    handle: &InteractiveHandle,
+    responses: &flume::Sender<StreamResponse>,
+    child: &str,
+    while_running: impl Future<Output = ()>,
+) -> (flume::Sender<StreamResponse>, Receiver<()>, String) {
     const NEWS_NEVER_PICKED: &str =
         "the run's end never reached the automations through a pick that runs nothing";
     let tasks = handle.background.as_ref().expect(NO_RUNTIME);
     handle.goal.set(GOAL).unwrap();
     handle.queue.prompt(prompt(PROMPT)).unwrap();
     session.session.started.recv_async().await.unwrap();
+    while_running.await;
     let child = background_child(tasks, child).await;
     let (held, release) = handle.pick_hold.arm();
     responses.send(text_answer()).unwrap();
@@ -1813,6 +1827,8 @@ pub(super) async fn controller_pick(
         #[cfg(unix)]
         ControllerPick::Mode => command(handle, |reply| SessionCommand::SetMode {
             mode: StoredMode::Plan,
+            plan: None,
+            model: ModeModel::Remembered,
             reply,
         })
         .await

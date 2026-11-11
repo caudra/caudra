@@ -1,7 +1,8 @@
 use agent_client_protocol_schema::v1::{Error as AcpError, SessionId};
 use caudra_agent::session::control::{
     AutopilotRequest, ControlError, GoalAdmission, GoalRequest, LiveCommand, QueueRefusal,
-    RestoreMode, RestoreOutcome, RestoreRefusal, SessionCommand, SessionControl, SessionRequest,
+    RestoreMode, RestoreOutcome, RestoreRefusal, Restored, SessionCommand, SessionControl,
+    SessionRequest,
 };
 use caudra_automation::request::AutomationRequest;
 use caudra_automation::snapshot::{ArmOrigin, PauseSource};
@@ -406,7 +407,7 @@ fn goal_admission(admission: GoalAdmission) -> Value {
     }
 }
 
-fn restore_outcome(outcome: RestoreOutcome) -> Value {
+fn restore_outcome(Restored { outcome, .. }: Restored) -> Value {
     let status = match outcome {
         RestoreOutcome::Applied => "applied",
         RestoreOutcome::Rewound(_) => "rewound",
@@ -447,7 +448,7 @@ mod tests {
     use super::{
         ArmOrigin, AutomationRequest, AutopilotRequest, ControlError, GoalAdmission, GoalRequest,
         LaunchRequest, LiveCommand, QueueRefusal, RestoreMode, RestoreOutcome, RestoreRefusal,
-        SessionCommand, SessionRequest, Value, WorkflowRequest, json,
+        Restored, SessionCommand, SessionRequest, Value, WorkflowRequest, json,
     };
     use crate::dispatch::MODEL_NOT_ALLOWED;
     use crate::errors::INITIALIZE_FIRST;
@@ -564,7 +565,7 @@ mod tests {
         };
         assert_eq!(item_id.to_string(), FIXTURE_MESSAGE_ID);
         assert_eq!(mode, expected);
-        reply.send(Ok(RestoreOutcome::Preview));
+        reply.send(Ok(Restored::unreported(RestoreOutcome::Preview)));
         assert_eq!(answered(operation).unwrap(), json!({"status": "preview"}));
     }
 
@@ -688,7 +689,7 @@ mod tests {
         else {
             panic!("expected unrevert request")
         };
-        reply.send(Ok(RestoreOutcome::Refused(refusal)));
+        reply.send(Ok(Restored::unreported(RestoreOutcome::Refused(refusal))));
         assert_eq!(
             answered(operation).unwrap(),
             json!({"status": "refused", "reason": reason, "detail": detail})

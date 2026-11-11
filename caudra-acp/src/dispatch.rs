@@ -13,7 +13,9 @@ use agent_client_protocol_schema::v1::{
     SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
     SetSessionModeResponse,
 };
-use caudra_agent::session::control::{ModeSelected, QueueRequest, SessionCommand, SessionModel};
+use caudra_agent::session::control::{
+    ModeModel, ModeSelected, QueueRequest, SessionCommand, SessionModel,
+};
 use caudra_agent::types::Answerer;
 use caudra_providers::ThinkingConfig;
 use caudra_storage::id::{CaudraId, SessionRef};
@@ -1416,9 +1418,12 @@ fn session_setting(
                 methods::MODE_PLAN => StoredMode::Plan,
                 id => return Err(invalid_params(&format!("unknown mode: {id}"))),
             };
-            let selecting = state
-                .owner
-                .command(move |reply| SessionCommand::SetMode { mode, reply });
+            let selecting = state.owner.command(move |reply| SessionCommand::SetMode {
+                mode,
+                plan: None,
+                model: ModeModel::Remembered,
+                reply,
+            });
             Box::pin(async move {
                 selecting
                     .await

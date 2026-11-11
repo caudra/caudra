@@ -96,8 +96,8 @@ use crate::session::changes::{
 use crate::session::choice::{ModelChoice, Reasoning};
 use crate::session::control::{
     CancelOutcome, CancelTarget, ClientState, ControlError, ControlReply, ForkDraft, ForkInto,
-    ForkedSession, QueuedMessage, RestoreMode, RestoreOutcome, RestoreRefusal, SessionModel,
-    SessionSettings, TaskGuideReceipt, TaskSwitched, Transition, TransitionReceipt,
+    ForkedSession, QueuedMessage, RestoreMode, RestoreOutcome, RestoreRefusal, Restored,
+    SessionModel, SessionSettings, TaskGuideReceipt, TaskSwitched, Transition, TransitionReceipt,
 };
 use crate::session::goal as goal_admission;
 use crate::session::peer_steward::PeerSlot;
@@ -2553,9 +2553,26 @@ impl Drop for StoringRun {
     }
 }
 
+/// When a mode selection takes over, as the session's opener says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AdoptionPolicy {
+    /// A selection takes over between runs and calls off every run owed since, such as a goal's
+    /// check-in or a plan's implement run, and runs nobody prompted take it up.
+    #[default]
+    Immediate,
+    /// As a tab selects: a selection calls off nothing, the runs a person starts take it up,
+    /// and runs nobody prompted keep the mode in force. A tab names its plan in every prompt
+    /// it sends.
+    Deferred,
+}
+
 #[derive(Default)]
 struct InteractiveModeRoute {
+    policy: AdoptionPolicy,
     mode: ArcSwapOption<AgentMode>,
+    /// The plan a tab named last, in a prompt it sent or a mode it picked, which the runs it
+    /// does not prompt plan in. Unset until it names one, when they plan in the record's.
+    named_plan: ArcSwapOption<Option<PlanTarget>>,
     admission: Mutex<()>,
     turn: Mutex<()>,
     /// A mode change a run is still finishing under, adopted once it ends.
@@ -2594,9 +2611,10 @@ impl InteractiveModeRoute {
         });
     }
 
-    /// Adopts a pending mode change between runs, with both locks held. Only a
-    /// move into plan calls off the work build mode admitted, as `work` says;
-    /// then the new permission mode takes over, and every controller hears of it.
+    /// Adopts a pending mode change between runs, with both locks held, calling off the runs
+    /// owed since as [`Self::policy`] says. Only a move into plan calls off the work build mode
+    /// admitted, as `work` says; then the new permission mode takes over, and every controller
+    /// hears of it.
     async fn adopt(
         &self,
         cancels: &RunCancels,
@@ -2607,7 +2625,9 @@ impl InteractiveModeRoute {
         let Some(adoption) = self.adoption().take() else {
             return Ok(());
         };
-        cancels.bump_epoch();
+        if self.policy == AdoptionPolicy::Immediate {
+            cancels.bump_epoch();
+        }
         let planning = self
             .mode
             .load()
@@ -4024,11 +4044,11 @@ pub enum RewindError {
 enum TransitionRequest {
     Rewind {
         message: Option<CaudraId>,
-        response: flume::Sender<Result<BeforePrompt, RewindError>>,
+        response: flume::Sender<Result<(BeforePrompt, RestoreReport), RewindError>>,
     },
     Revert {
         action: RevertAction,
-        response: flume::Sender<Result<RestoreOutcome, RewindError>>,
+        response: flume::Sender<Result<(RestoreOutcome, RestoreReport), RewindError>>,
     },
     Apply {
         transition: Transition,
@@ -4050,7 +4070,7 @@ impl HeldRewinds {
         &self,
     ) -> (
         Option<CaudraId>,
-        flume::Sender<Result<BeforePrompt, RewindError>>,
+        flume::Sender<Result<(BeforePrompt, RestoreReport), RewindError>>,
     ) {
         match self.0.recv_async().await {
             Ok(TransitionRequest::Rewind { message, response }) => (message, response),
@@ -4255,19 +4275,20 @@ async fn kept<T>(
     }
 }
 
-/// Hands the tab that asked for a restore what it left, before the restore answers.
-fn report_restore(reports: Option<&Sender<RestoreReport>>, report: RestoreReport) {
-    if let Some(reports) = reports {
-        let _ = reports.send(report);
-    }
-}
-
 /// A revert, unrevert or rewind as a control answers it: refused as busy, as the TUI refuses one
 /// while a run goes.
-fn restored(result: Result<RestoreOutcome, RewindError>) -> Result<RestoreOutcome, ControlError> {
+fn restored(
+    result: Result<(RestoreOutcome, RestoreReport), RewindError>,
+) -> Result<Restored, ControlError> {
     match result {
-        Err(RewindError::Busy) => Ok(RestoreOutcome::Refused(RestoreRefusal::Busy)),
-        result => result.map_err(ControlError::Rewind),
+        Ok((outcome, report)) => Ok(Restored {
+            outcome,
+            report: Some(report),
+        }),
+        Err(RewindError::Busy) => Ok(Restored::unreported(RestoreOutcome::Refused(
+            RestoreRefusal::Busy,
+        ))),
+        Err(error) => Err(ControlError::Rewind(error)),
     }
 }
 

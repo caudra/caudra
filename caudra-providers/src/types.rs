@@ -486,7 +486,7 @@ fn detach_documents(message: &mut Message, kept: &mut impl Iterator<Item = bool>
         .retain(|_, documents| !documents.is_empty());
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     #[default]

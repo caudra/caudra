@@ -6,6 +6,7 @@ use caudra_config::decisions::DecisionsConfig;
 use caudra_config::{ModelPolicy, SnapshotsConfig};
 use caudra_providers::Timeouts;
 use caudra_providers::model::Model;
+use caudra_storage::id::CaudraId;
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::{PermissionMode, StoredMode};
 use caudra_workspace::WorkspaceSession;
@@ -13,14 +14,14 @@ use flume::Sender;
 
 #[cfg(debug_assertions)]
 use super::PickHold;
-use super::{ClientImplement, RemoteEnvironment, RunStarts, SubmissionRefusal};
+use super::{AdoptionPolicy, ClientImplement, RemoteEnvironment, RunStarts, SubmissionRefusal};
 use crate::agent::change_recording::RecorderSlot;
 use crate::autopilot::AutopilotHandle;
 use crate::decisions::Decisions;
 use crate::permissions::{PermissionManager, PluginRuleStore};
 use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::PromptProfileCatalog;
-use crate::session::changes::{ChangeStores, ReconcileReport, RestoreReport};
+use crate::session::changes::{ChangeStores, ReconcileReport};
 use crate::session::control::{Controller, VacateHook};
 use crate::session::peer_steward::PeerHold;
 use crate::session::restore_guard::RestoreGuard;
@@ -28,10 +29,7 @@ use crate::session::scheduler::DeliveryReport;
 use crate::session::turn::ModelSlot;
 use crate::session::{ClientAutomations, PlanEntry, SessionResourceSlot};
 use crate::tools::PathLocks;
-use crate::tools::native::plan::PlanTarget;
-use crate::{
-    AgentConfig, AgentMode, GoalHandle, ImageSource, McpHandle, PermissionsConfig, ToolOutputLines,
-};
+use crate::{AgentConfig, GoalHandle, ImageSource, McpHandle, PermissionsConfig, ToolOutputLines};
 
 pub struct HeadlessParams {
     pub model: Model,
@@ -129,26 +127,15 @@ pub struct TabRuntime {
     /// permissions were published against the row or its automations asked for it. `None`
     /// keeps every record, as headless and ACP sessions do.
     pub drops_empty: Option<StoredMode>,
-    /// Where each rewind, revert or unrevert the runtime stored reports what it left, before
-    /// it answers: a tab follows the conversation there and shows the notice.
-    pub restore_reports: Option<Sender<RestoreReport>>,
     /// Where a runtime that writes the tab's record reports what reconciling it at start
     /// left, since such a tab reconciles nothing itself.
     pub reconcile_reports: Option<Sender<ReconcileReport>>,
     /// Where the session reports a delivery save that failed or recovered and work that failed
     /// to stop, which a tab tells its user.
     pub delivery_reports: Option<Sender<DeliveryReport>>,
-    /// The plan the session plans in as the client holds it, which a run nobody prompted names
-    /// instead of the plan the record binds: the client names the plan in every input it
-    /// sends, and sends none for such a run.
-    pub client_plan: Option<Arc<ArcSwapOption<PlanTarget>>>,
-    /// The mode the client's goal runs in as it holds it: a goal's kickoff and its check-ins
-    /// draft in it, with [`Self::client_plan`], once the client published one. Strangler step:
-    /// RT5-10 deletes it with [`Self::client_plan`].
-    pub client_mode: Option<Arc<ArcSwapOption<AgentMode>>>,
     /// What the client made of the plan its last run chose to implement, which the runtime
     /// waits for before it implements: the client checks and captures the plan, and leaves plan
-    /// mode as the run starts. Strangler step: RT5-10 deletes it with [`Self::client_plan`].
+    /// mode as the run starts. Strangler step: RT5-10 deletes it.
     pub client_implement: Option<Arc<ArcSwapOption<ClientImplement>>>,
     /// The client that observes what the session's automations see itself, and says when a
     /// `next` delivery may take a turn.
@@ -165,6 +152,12 @@ pub struct TabRuntime {
     pub without_background: bool,
     /// Whether a move into plan mode stops the session's background tasks and workflow runs.
     pub plan_entry: PlanEntry,
+    /// When a mode selection takes over: a tab leaves the runs nobody prompted in the mode in
+    /// force and calls off none of them.
+    pub mode_adoption: AdoptionPolicy,
+    /// The front end whose goal runs wait until it first says whether runs nobody prompted may
+    /// go, as by then it bound the session and put its mode in force.
+    pub goal_gate: Option<CaudraId>,
     /// What only the front end knows of whether the session's peer may take messages and work.
     pub peer_hold: Option<PeerHold>,
     /// The hold a test arms to act between the session picking its next run and arming it.

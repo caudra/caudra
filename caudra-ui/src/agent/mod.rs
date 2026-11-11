@@ -2,6 +2,7 @@ pub(crate) mod shared_queue;
 #[cfg(test)]
 mod turn_tests;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ use caudra_agent::headless::{
     ClientImplement, InteractiveRun, RunStarts, SessionShares, SubmissionRefusal,
 };
 use caudra_agent::restart::RestoredInterruption;
-use caudra_agent::session::changes::{ReconcileReport, RestoreReport};
+use caudra_agent::session::changes::ReconcileReport;
 pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
     AutomationControl, AutomationFuture, ControlError, ControlReply, Controller, QueueControl,
@@ -32,10 +33,9 @@ use caudra_agent::session::{
     SessionAutomations, SessionEvents, SessionResourceSlot, SessionRuntimes, SessionSelection,
     SessionSnapshot, TAB_BACKLOG,
 };
-use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
-    AgentMode, AnswerBroker, CancelMap, EventSender, History, McpConfigErrors, McpHandle,
+    AgentMode, AnswerBroker, CancelMap, Envelope, EventSender, History, McpConfigErrors, McpHandle,
     McpSnapshotReader, SessionMailbox, SharedHistory,
 };
 use caudra_automation::request::{AutomationError, AutomationRequest, SessionSignal};
@@ -67,6 +67,10 @@ const HISTORY_RESTORE_FAILED: &str = "Failed to restore history";
 const BACKGROUND_TRANSITION_BUSY: &str =
     "Wait for background tasks to settle before changing the workspace";
 pub(crate) const REOPEN_ABANDONED: &str = "the session stopped opening before it was attached";
+
+/// Numbers every attachment a tab takes up, so a reply that comes after its tab attached anew
+/// lands nowhere.
+static ATTACHMENTS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `selection` announces `pick`.
 fn announces(selection: &SessionSelection, pick: &SessionModel) -> bool {
@@ -114,6 +118,9 @@ pub(crate) struct AgentHandles {
     /// session.
     cut_at_ceiling: bool,
     pub(crate) agent_tx: EnvelopeSender,
+    /// The tab's own lane for what its chats render off the loop, which never reaches the
+    /// session's events and so stays with the tab wherever the session runs.
+    restore_lane: (flume::Sender<Envelope>, flume::Receiver<Envelope>),
     pub(crate) events: SessionEvents,
     pub(crate) answers: Arc<AnswerBroker>,
     pub(crate) history: SharedHistory,
@@ -145,10 +152,6 @@ pub(crate) struct AgentHandles {
     /// transcript.
     pub(crate) restored: RestoredInterruption,
     pub(crate) task_host: Option<Arc<WorkflowHostContext>>,
-    /// The plan the app plans in, as it last published it for the runs nobody prompted.
-    client_plan: Arc<ArcSwapOption<PlanTarget>>,
-    /// The mode the app's goal runs in, as it last published it for the runs nobody prompted.
-    client_mode: Arc<ArcSwapOption<AgentMode>>,
     /// What the app made of the plan a run chose to implement, as it decided it.
     client_implement: Arc<ArcSwapOption<ClientImplement>>,
     /// Whether a `next` delivery may take its turn, as the app last said.
@@ -158,8 +161,6 @@ pub(crate) struct AgentHandles {
     /// The close [`Self::begin_close`] started, which exit joins, and what stands until the
     /// session's runtime has stopped.
     closing: Option<(smol::Task<()>, StopFence)>,
-    /// What each restore the session's runtime stored left, for the tab to follow.
-    restore_reports: flume::Receiver<RestoreReport>,
     /// Wakes the tab when another controller queued a person's prompt, naming that controller.
     pub(crate) person_prompts: flume::Receiver<Option<Controller>>,
     /// What the session's runtime left reconciling the record at start, for the tab to take up.
@@ -168,6 +169,8 @@ pub(crate) struct AgentHandles {
     delivery_reports: flume::Receiver<DeliveryReport>,
     /// What the tab last put in force for the runs it prompts, once it did.
     committed_selection: Option<SessionModel>,
+    /// Which of the tab's attachments this is, in the process.
+    attachment: u64,
 }
 
 impl RunControl for AgentHandles {
@@ -248,15 +251,13 @@ pub(crate) struct ReopenAttach {
 struct Attaching {
     mcp_handle: Option<McpHandle>,
     mcp_config_errors: McpConfigErrors,
-    client_plan: Arc<ArcSwapOption<PlanTarget>>,
-    client_mode: Arc<ArcSwapOption<AgentMode>>,
+    turn_gate: CaudraId,
     client_implement: Arc<ArcSwapOption<ClientImplement>>,
     client_automations: Arc<ClientAutomations>,
     submission_refusal: Arc<Mutex<Option<SubmissionRefusal>>>,
     run_starts: flume::Receiver<InteractiveRun>,
     #[cfg(test)]
     run_publisher: RunStarts,
-    restore_reports: flume::Receiver<RestoreReport>,
     person_prompts: flume::Receiver<Option<Controller>>,
     reconcile_reports: flume::Receiver<ReconcileReport>,
     delivery_reports: flume::Receiver<DeliveryReport>,
@@ -265,12 +266,10 @@ struct Attaching {
 impl Attaching {
     fn new(tab: &mut TabParams, mcp_config_errors: McpConfigErrors) -> Self {
         let mcp_handle = tab.mcp.as_ref().and_then(|mcp| mcp.opened.handle.clone());
-        let client_plan = Arc::<ArcSwapOption<PlanTarget>>::default();
-        tab.runtime.client_plan = Some(Arc::clone(&client_plan));
-        let client_mode = Arc::<ArcSwapOption<AgentMode>>::default();
-        tab.runtime.client_mode = Some(Arc::clone(&client_mode));
         let client_implement = Arc::<ArcSwapOption<ClientImplement>>::default();
         tab.runtime.client_implement = Some(Arc::clone(&client_implement));
+        let turn_gate = CaudraId::generate();
+        tab.runtime.goal_gate = Some(turn_gate);
         let client_automations = Arc::<ClientAutomations>::default();
         tab.runtime.client_automations = Some(Arc::clone(&client_automations));
         let submission_refusal = Arc::<Mutex<Option<SubmissionRefusal>>>::default();
@@ -282,8 +281,6 @@ impl Attaching {
         let run_starts = tab.runtime.run_starts.subscribe();
         #[cfg(test)]
         let run_publisher = tab.runtime.run_starts.clone();
-        let (reports, restore_reports) = flume::unbounded();
-        tab.runtime.restore_reports = Some(reports);
         let (prompted, person_prompts) = flume::unbounded();
         tab.runtime.person_prompts = Some(prompted);
         let (reconciled, reconcile_reports) = flume::bounded(1);
@@ -293,15 +290,13 @@ impl Attaching {
         Self {
             mcp_handle,
             mcp_config_errors,
-            client_plan,
-            client_mode,
+            turn_gate,
             client_implement,
             client_automations,
             submission_refusal,
             run_starts,
             #[cfg(test)]
             run_publisher,
-            restore_reports,
             person_prompts,
             reconcile_reports,
             delivery_reports,
@@ -313,15 +308,13 @@ impl Attaching {
         let Self {
             mcp_handle,
             mcp_config_errors,
-            client_plan,
-            client_mode,
+            turn_gate,
             client_implement,
             client_automations,
             submission_refusal,
             run_starts,
             #[cfg(test)]
             run_publisher,
-            restore_reports,
             person_prompts,
             reconcile_reports,
             delivery_reports,
@@ -355,7 +348,6 @@ impl Attaching {
             .snapshot
             .session_id
             .ok_or("the host attached no session")?;
-        let turn_gate = CaudraId::generate();
         queue.allow_next_turn(turn_gate, true);
         let background_wake = resources.load().background.clone().map(BackgroundWake::new);
         let handles = AgentHandles {
@@ -366,6 +358,7 @@ impl Attaching {
             agent_tx: events.sender(0).raw_tx().clone(),
             agent_rx,
             cut_at_ceiling: false,
+            restore_lane: flume::unbounded(),
             events,
             answers,
             history: Arc::clone(&shares.history),
@@ -391,18 +384,16 @@ impl Attaching {
             restored,
             task_host: shares.task_host.clone(),
             shares,
-            client_plan,
-            client_mode,
             client_implement,
             client_automations,
             session_id,
             background_wake,
             closing: None,
-            restore_reports,
             person_prompts,
             reconcile_reports,
             delivery_reports,
             committed_selection: None,
+            attachment: ATTACHMENTS.fetch_add(1, Ordering::Relaxed),
         };
         handles.bound(&TAB_BACKLOG);
         Ok(handles)
@@ -446,23 +437,19 @@ impl AgentHandles {
         &self.shares.path_locks
     }
 
+    /// Which of the tab's attachments these handles are.
+    pub(crate) fn attachment(&self) -> u64 {
+        self.attachment
+    }
+
     /// Lets the session's next turn go once `ready`, or holds it.
     pub(crate) fn allow_next_turn(&self, ready: bool) {
         self.queue.allow_next_turn(self.turn_gate, ready);
     }
 
     /// Lets the session's runs nobody prompted go once `app` may take one in, as of the last
-    /// run it heard start, or holds them. Each names the plan `app` plans in as it said so, and
-    /// a goal's run drafts in the mode `app` names for it.
+    /// run it heard start, or holds them.
     pub(crate) fn allow_automatic_runs(&self, app: &App) {
-        let plan = app.state.plan.target();
-        if self.client_plan.load().as_deref() != plan.as_ref() {
-            self.client_plan.store(plan.map(Arc::new));
-        }
-        let mode = app.goal_run_mode();
-        if self.client_mode.load().as_deref() != Some(&mode) {
-            self.client_mode.store(Some(Arc::new(mode)));
-        }
         self.queue.allow_automatic_runs(
             self.turn_gate,
             app.automatic_runs_ready(Instant::now()),
@@ -743,8 +730,12 @@ impl AgentHandles {
         if !app.automation.serves(current.as_ref()) {
             app.automation = current.map_or_else(AutomationLink::default, AutomationLink::new);
         }
-        let restore_tx = EventSender::new(self.agent_tx.clone(), crate::app::RESTORE_RUN_ID);
+        let restore_tx = EventSender::new(self.restore_lane.0.clone(), crate::app::RESTORE_RUN_ID);
         app.restore_event_tx = Some(restore_tx.clone());
+        app.session_event_tx = Some(EventSender::new(
+            self.agent_tx.clone(),
+            crate::app::RESTORE_RUN_ID,
+        ));
         for chat in &mut app.chats {
             chat.set_restore_channel(Some(restore_tx.clone()));
         }
@@ -879,9 +870,9 @@ impl AgentHandles {
         self.control = wrap(Arc::clone(&self.control));
     }
 
-    /// What the last restore the session's runtime stored left, once it answered.
-    pub(crate) fn take_restore_report(&self) -> Option<RestoreReport> {
-        self.restore_reports.try_iter().last()
+    /// What the tab's chats rendered off the loop, for the tab alone.
+    pub(crate) fn restore_lane(&self) -> &flume::Receiver<Envelope> {
+        &self.restore_lane.1
     }
 
     pub(crate) fn delivery_reports(&self) -> &flume::Receiver<DeliveryReport> {

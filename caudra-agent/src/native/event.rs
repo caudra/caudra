@@ -931,8 +931,8 @@ pub(crate) mod tests {
     };
     use crate::learning::{LearnerActivity, LearnerStep};
     use crate::native::{NativeDecoder, WireFrame};
-    use crate::session::SessionStateChange;
     use crate::session::control::Controller;
+    use crate::session::{SequencedEnvelope, SessionStateChange};
     use crate::types::{
         Answer, AnswerSheet, AutopilotEvent, BatchProgressEvent, BatchToolEntry, BatchToolStatus,
         BufferSnapshot, CompactOutcome, DoneReason, GuidanceOrigin, QuestionOption, SharedBuf,
@@ -941,6 +941,8 @@ pub(crate) mod tests {
         TurnCompleteEvent,
     };
 
+    pub(crate) const FRAME_SEQUENCE: u64 = 42;
+    pub(crate) const FRAME_EPOCH: u64 = 3;
     const RUN_ID: u64 = 7;
     const TOOL_ID: &str = "toolu_1";
     const TOOL_NAME: &str = "bash";
@@ -975,15 +977,19 @@ pub(crate) mod tests {
     /// The frame an envelope goes out as, after checking it decodes back to
     /// exactly what was sent.
     pub(crate) fn wire_json(envelope: &Envelope) -> Value {
-        let frame = WireFrame::from(WireEnvelope::from(envelope));
+        let frame = WireFrame::from(&SequencedEnvelope {
+            sequence: FRAME_SEQUENCE,
+            epoch: FRAME_EPOCH,
+            envelope: Arc::new(envelope.clone()),
+        });
         let bytes = serde_json::to_vec(&frame).expect("a wire frame serializes");
         let decoded = NativeDecoder::default()
             .decode(&bytes)
-            .expect("a wire frame decodes")
-            .expect("this build knows its own events");
+            .expect("a wire frame decodes");
         let sent = serde_json::to_value(&frame).expect("a wire frame serializes");
         assert_eq!(
-            serde_json::to_value(&decoded).expect("a decoded envelope serializes"),
+            serde_json::to_value(decoded.envelope.expect("this build knows its own events"))
+                .expect("a decoded envelope serializes"),
             sent["envelope"],
         );
         sent
@@ -1059,7 +1065,7 @@ pub(crate) mod tests {
         }]))
     }
 
-    fn tool_done(output: ToolOutput) -> ToolDoneEvent {
+    pub(crate) fn tool_done(output: ToolOutput) -> ToolDoneEvent {
         ToolDoneEvent {
             id: TOOL_ID.to_owned(),
             tool: Arc::from(TOOL_NAME),

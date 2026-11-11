@@ -34,8 +34,11 @@ use crate::background::{BackgroundTasks, MAX_REQUEST_BYTES};
 use crate::headless::{GuideError, RewindError, TitleError};
 use crate::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
 use crate::remote_project_context::RemoteProjectContext;
+use crate::session::changes::RestoreReport;
+use crate::session::query::{QueryAnswer, Revisioned, SessionQuery};
 use crate::session::turn::ModelSlot;
 use crate::session_fork::BeforePrompt;
+use crate::tools::native::plan::PlanTarget;
 use crate::types::Answerer;
 use crate::workflow::WorkflowHandle;
 use crate::{
@@ -170,6 +173,8 @@ pub enum UnsupportedControl {
     Vacate,
     #[error("save a controller's draft and unsent work")]
     ClientState,
+    #[error("read what the session's runtime holds")]
+    Query,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -728,6 +733,23 @@ pub enum RestoreOutcome {
     Refused(RestoreRefusal),
 }
 
+/// How a revert, unrevert or rewind ended, with what the runtime that ran it left for the tab
+/// that asked to follow: `None` when it refused before it restored anything.
+pub struct Restored {
+    pub outcome: RestoreOutcome,
+    pub report: Option<RestoreReport>,
+}
+
+impl Restored {
+    /// A restore that left nothing to follow.
+    pub fn unreported(outcome: RestoreOutcome) -> Self {
+        Self {
+            outcome,
+            report: None,
+        }
+    }
+}
+
 /// Why a revert or unrevert left the session as it was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestoreRefusal {
@@ -805,6 +827,12 @@ pub enum SessionCommand {
     },
     SetMode {
         mode: StoredMode,
+        /// The plan a controller that keeps its plan names for the mode, planned in and bound
+        /// in place of the one the session would pick.
+        plan: Option<PlanTarget>,
+        /// The model a move to another mode leaves the session on. Never on the wire: a
+        /// remote controller's pick takes the remembered one.
+        model: ModeModel,
         reply: ControlReply<ModeSelected>,
     },
     SetThinking {
@@ -817,15 +845,15 @@ pub enum SessionCommand {
     },
     Rewind {
         message: Option<CaudraId>,
-        reply: ControlReply<RestoreOutcome>,
+        reply: ControlReply<Restored>,
     },
     Revert {
         item_id: CaudraId,
         mode: RestoreMode,
-        reply: ControlReply<RestoreOutcome>,
+        reply: ControlReply<Restored>,
     },
     Unrevert {
-        reply: ControlReply<RestoreOutcome>,
+        reply: ControlReply<Restored>,
     },
     Fork {
         item_id: Option<CaudraId>,
@@ -934,6 +962,11 @@ pub enum SessionCommand {
     /// Takes what a controller spent for the session outside its runs as the session's own
     /// side spend.
     ClientSpend(Box<ClientSpend>),
+    /// Reads what the session's runtime holds, answered with the revision it read.
+    Query {
+        query: SessionQuery,
+        reply: ControlReply<Revisioned<QueryAnswer>>,
+    },
 }
 
 /// What a controller spent for its session outside the session's runs, such as `/extract`,
@@ -1044,6 +1077,15 @@ pub struct SessionModel {
     pub model: Model,
     pub thinking: ThinkingConfig,
     pub fast: bool,
+}
+
+/// The model a mode switch leaves the session on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModeModel {
+    /// The one the new mode was last left on.
+    Remembered,
+    /// The one in force: the controller moves the model itself, as a tab does.
+    Kept,
 }
 
 /// What a mode switch leaves the session on: the mode, and the model, level and speed the
@@ -1166,6 +1208,7 @@ impl SessionCommand {
             Self::AutomationSignal { .. } => UnsupportedControl::Automation,
             Self::Vacate { .. } => UnsupportedControl::Vacate,
             Self::SaveClientState { .. } | Self::ClientSpend(_) => UnsupportedControl::ClientState,
+            Self::Query { .. } => UnsupportedControl::Query,
         }
     }
 
@@ -1200,6 +1243,7 @@ impl SessionCommand {
             | Self::Vacate { reply, .. }
             | Self::SaveClientState { reply, .. } => reply.send(Err(error)),
             Self::Answer { reply, .. } | Self::RunLearner { reply } => reply.send(Err(error)),
+            Self::Query { reply, .. } => reply.send(Err(error)),
             Self::ClientSpend(_) => {}
         }
     }

@@ -50,8 +50,8 @@ use crate::claims::{
 };
 use crate::dispatch::{Replayed, Replaying, SettingsSelected};
 use crate::errors::{
-    LINE_TOO_LONG, SHUTTING_DOWN, internal, invalid_request, request_cancelled, source_settling,
-    still_stopping,
+    LINE_TOO_LONG, SESSION_ENDED, SHUTTING_DOWN, internal, invalid_request, not_served,
+    request_cancelled, source_settling, still_stopping,
 };
 use crate::fork::WriteFork;
 use crate::lifecycle::{
@@ -387,6 +387,12 @@ pub enum Open {
         cwd: PathBuf,
         plan: Option<PlanTarget>,
     },
+    /// The running `session`, which the client joins beside whoever opened it, once the host
+    /// serves it to clients: every session of a host that serves no tabs, and a tab's while
+    /// the tab publishes it. Its events start after the snapshot the join takes. The host
+    /// builds everything the client reads of the session and never reads the client's
+    /// `TabParams`, so a join holds no lease and claims no change records.
+    Running { session: CaudraId },
 }
 
 /// What a native tab asks of the session the host opens for it, beyond what an ACP client gets.
@@ -474,6 +480,10 @@ pub struct TabMcp {
     pub opened: SharedMcp,
     pub start: SharedMcpStart,
 }
+
+/// Runs as the admitted join of the session it names is about to subscribe.
+#[cfg(test)]
+pub(crate) type JoinHook = Arc<dyn Fn(CaudraId) + Send + Sync>;
 
 pub(crate) struct NativeOpen {
     open: Open,
@@ -1232,6 +1242,7 @@ impl Server {
     fn open_native(&mut self, NativeOpen { open, tab, reply }: NativeOpen) {
         let attaches = matches!(open, Open::Attach { .. });
         let opened = match open {
+            Open::Running { session } => return self.join_native(session, reply),
             Open::New { cwd } => Ok((
                 SessionRef::generate(),
                 StartRequest::New(NewSessionRequest::new(cwd)),
@@ -1314,6 +1325,46 @@ impl Server {
             request: RequestId::Null,
         };
         spawn_start(ctx, caller, session, request);
+    }
+
+    /// Joins a native client to the running `session`, once the host serves it. The join
+    /// subscribes and builds the client's reads off the loop, so the loop never waits on the
+    /// session's publication lock, and is refused if the session was withdrawn or released
+    /// since it was admitted.
+    fn join_native(&self, session: CaudraId, reply: Sender<Result<NativeAttachment, AcpError>>) {
+        let sid = SessionId::from(session.to_string());
+        let admitted = if self.stopping {
+            Err(internal(SHUTTING_DOWN))
+        } else {
+            self.require_served(&sid)
+                .and_then(|()| match self.sessions.get(&sid) {
+                    Some(SessionSlot::Active(state)) => {
+                        Ok((state.outbound.served()?, state.owner.joiner()))
+                    }
+                    _ => Err(not_served()),
+                })
+        };
+        let (served, joiner) = match admitted {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        #[cfg(test)]
+        let joining = self.params.joining.clone();
+        smol::unblock(move || {
+            #[cfg(test)]
+            if let Some(joining) = joining {
+                joining(session);
+            }
+            let joined = joiner
+                .join()
+                .ok_or_else(|| internal(SESSION_ENDED))
+                .and_then(|attachment| served.still().map(|()| attachment));
+            let _ = reply.send(joined);
+        })
+        .detach();
     }
 
     /// Whether the host runs `session`, or still stops a runtime of it that would not stop.
