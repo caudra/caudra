@@ -176,6 +176,8 @@ pub enum UnsupportedControl {
     Vacate,
     #[error("save a controller's draft and unsent work")]
     ClientState,
+    #[error("count a controller's side spend as the session's")]
+    ClientSpend,
     #[error("read what the session's runtime holds")]
     Query,
 }
@@ -1221,7 +1223,8 @@ impl SessionCommand {
             Self::Mcp { .. } => UnsupportedControl::Mcp,
             Self::AutomationSignal { .. } => UnsupportedControl::Automation,
             Self::Vacate { .. } => UnsupportedControl::Vacate,
-            Self::SaveClientState { .. } | Self::ClientSpend(_) => UnsupportedControl::ClientState,
+            Self::SaveClientState { .. } => UnsupportedControl::ClientState,
+            Self::ClientSpend(_) => UnsupportedControl::ClientSpend,
             Self::Query { .. } => UnsupportedControl::Query,
         }
     }

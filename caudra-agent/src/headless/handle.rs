@@ -849,6 +849,7 @@ impl InteractiveHandle {
             | UnsupportedControl::Fork
             | UnsupportedControl::Vacate
             | UnsupportedControl::ClientState
+            | UnsupportedControl::ClientSpend
             | UnsupportedControl::Query => true,
         };
         if supported {

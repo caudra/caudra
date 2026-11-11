@@ -45,6 +45,13 @@ const NEVER_LANDED: &str = "the host never said whether the question was open";
 const PERMISSION_REQUEST: &str = "remote-tab-permission";
 const LOCAL_COMMAND: &str = "alpha-tool run";
 const REMOTE_COMMAND: &str = "beta-tool run";
+const SPEND_DIVERGED: &str = "a tab's side spend must count once on the session it shows";
+const SIDE_USAGE: TokenUsage = TokenUsage {
+    input: 1_200,
+    output: 300,
+    cache_creation: 0,
+    cache_read: 0,
+};
 const ANSWER_REFUSED: &str = "may not save a permission rule";
 const PROMPT_DIVERGED: &str =
     "a remote tab must answer the host's permission prompt as the host's tab does";
@@ -566,4 +573,62 @@ fn a_remote_tab_shows_an_answer_its_host_did_not_take_as_its_tab_does(
         (kept.then_some(PERMISSION_NOT_SAVED), kept),
         "{PROMPT_DIVERGED}"
     );
+}
+
+/// What `app` shows of its session's spend once it heard the host count `expected`.
+fn spend_shown(app: &mut App, handles: &AgentHandles, expected: f64) -> (Option<f64>, TokenUsage) {
+    within(|| {
+        while let Ok(envelope) = handles.agent_rx.try_recv() {
+            app.update(Msg::Agent(Box::new(envelope)));
+        }
+        app.state.cost == Some(expected)
+    });
+    (app.state.cost, app.state.token_usage)
+}
+
+/// A side spend a tab makes, as `/extract` does, the host counts once as the session's own, and
+/// every tab on the session shows it, wherever the tab that spent runs.
+#[test]
+fn a_remote_tab_spends_on_its_hosts_session_as_its_tab_does() {
+    let mut app = test_app();
+    let config = AgentConfig {
+        generate_titles: false,
+        summarize_memory: false,
+        ..AgentConfig::default()
+    };
+    let mut linked = Linked::open(&mut app, &config);
+    let spend = || ClientSpend {
+        provider: LEDGER_PROVIDER.into(),
+        account: None,
+        model: LEDGER_MODEL.into(),
+        purpose: LedgerPurpose::Extract,
+        usage: SIDE_USAGE,
+        cost: Some(LEDGER_COST),
+        billing: Billing::Api,
+    };
+
+    app.settle_side_spend(spend());
+    let once = (
+        spend_shown(&mut app, &linked.local, LEDGER_COST),
+        spend_shown(&mut linked.remote_app, &linked.remote, LEDGER_COST),
+    );
+    linked.remote_app.settle_side_spend(spend());
+    let twice = (
+        spend_shown(&mut app, &linked.local, 2.0 * LEDGER_COST),
+        spend_shown(&mut linked.remote_app, &linked.remote, 2.0 * LEDGER_COST),
+    );
+    linked.close();
+
+    let counted = |times: u64| {
+        (
+            Some(times as f64 * LEDGER_COST),
+            TokenUsage {
+                input: times * SIDE_USAGE.input,
+                output: times * SIDE_USAGE.output,
+                ..TokenUsage::default()
+            },
+        )
+    };
+    assert_eq!(once, (counted(1), counted(1)), "{SPEND_DIVERGED}");
+    assert_eq!(twice, (counted(2), counted(2)), "{SPEND_DIVERGED}");
 }

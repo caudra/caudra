@@ -8313,7 +8313,7 @@ impl App {
         if let Some(runtime) = self.session_runtime.as_ref().filter(|runtime| {
             runtime
                 .capabilities()
-                .supports(&UnsupportedControl::ClientState)
+                .supports(&UnsupportedControl::ClientSpend)
         }) {
             match runtime.request(SessionCommand::ClientSpend(Box::new(spend.clone())).into()) {
                 Ok(()) => return,

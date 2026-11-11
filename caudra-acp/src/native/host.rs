@@ -930,9 +930,9 @@ impl HostRpc {
         if !self
             .control
             .capabilities()
-            .supports(&UnsupportedControl::ClientState)
+            .supports(&UnsupportedControl::ClientSpend)
         {
-            return Err(ControlError::Unsupported(UnsupportedControl::ClientState).into());
+            return Err(ControlError::Unsupported(UnsupportedControl::ClientSpend).into());
         }
         self.control
             .request(
