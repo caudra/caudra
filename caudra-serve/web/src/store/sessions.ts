@@ -19,17 +19,19 @@ import { projectsOf } from "@/store/projects"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
 
 export const GROUP_KEY = "caudra-picked-project"
-const groupSchema = z.object({
-  root: z.string(),
-  sessions: z.string(),
-  node: nodeIdSchema.optional(),
-  instance: z.string().optional(),
-})
+const groupSchema = z
+  .object({
+    root: z.string(),
+    sessions: z.string(),
+    node: nodeIdSchema.optional(),
+    instance: z.string().optional(),
+  })
+  .nullable()
 
-/** The row this browser last picked. */
-function storedGroup(storage: TokenStorage): SessionGroup | null {
+/** The row this tab last picked, else the one picked last in any tab. */
+function storedGroup(tab: TokenStorage, browser: TokenStorage): SessionGroup | null {
   try {
-    return groupSchema.parse(JSON.parse(storage.getItem(GROUP_KEY) ?? "null"))
+    return groupSchema.parse(JSON.parse(tab.getItem(GROUP_KEY) ?? browser.getItem(GROUP_KEY) ?? "null"))
   } catch {
     return null
   }
@@ -46,6 +48,8 @@ export const SESSIONS_SETTLE_MS = 250
 export interface SessionsDeps {
   fetch: Fetch
   storage: TokenStorage
+  /** What only this tab keeps, `storage` when absent. */
+  tabStorage?: TokenStorage
   setTimeout: (run: () => void, ms: number) => () => void
 }
 
@@ -88,8 +92,8 @@ export interface SessionsState {
   /** Lists every project's newest sessions for the `ids` no list showed,
    * once for each. */
   learnSessions: (ids: string[]) => Promise<void>
-  /** Lists the sessions of `group`, which this browser picks again when
-   * the page next loads. */
+  /** Lists the sessions of `group`, which this tab picks again when it
+   * next loads, as does a tab that has picked none. */
   pickProject: (group: SessionGroup | null) => void
   /** Lists every project when the row picked on an earlier load is not
    * among those `node` now lists. */
@@ -112,7 +116,7 @@ function heldById(sessions: HeldSession[]): Record<string, number | null> {
   return Object.fromEntries(sessions.map((session) => [session.id, session.pid]))
 }
 
-export function createSessionsSlice({ fetch, storage, setTimeout }: SessionsDeps): StateCreator<AppState, [], [], SessionsState> {
+export function createSessionsSlice({ fetch, storage, tabStorage = storage, setTimeout }: SessionsDeps): StateCreator<AppState, [], [], SessionsState> {
   return (set, get) => {
     /** The session routes of the node the picked row is on. */
     const api = (group = get().group) => sessionsApi(fetch, storage, nodeOf(group), group?.instance)
@@ -129,7 +133,7 @@ export function createSessionsSlice({ fetch, storage, setTimeout }: SessionsDeps
     let archiveRequest = 0
     /** The row picked on an earlier load, until its node lists its projects
      * or the user picks another. */
-    let restored = storedGroup(storage)
+    let restored = storedGroup(tabStorage, storage)
     let mutation: Promise<unknown> = Promise.resolve()
     function serialize<T>(run: () => Promise<T>): Promise<T> {
       const next = mutation
@@ -455,6 +459,7 @@ export function createSessionsSlice({ fetch, storage, setTimeout }: SessionsDeps
       },
       pickProject: (group) => {
         restored = null
+        tabStorage.setItem(GROUP_KEY, JSON.stringify(group))
         if (group === null) storage.removeItem(GROUP_KEY)
         else storage.setItem(GROUP_KEY, JSON.stringify(group))
         archiveRequest++

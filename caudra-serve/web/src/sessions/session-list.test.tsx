@@ -112,7 +112,8 @@ function sessionsStore(
   answer: Answer,
   listSessions: ListSessions,
   setTimeout: SetTimeout = () => () => undefined,
-  storage = NO_STORAGE
+  storage = NO_STORAGE,
+  tabStorage?: TokenStorage
 ) {
   const fetched: string[] = []
   const store = createAppStore({
@@ -121,6 +122,7 @@ function sessionsStore(
       return answer(path, init)
     }) as typeof globalThis.fetch,
     storage,
+    tabStorage,
     openSocket: () => new Promise(() => undefined),
     route: { read: () => null, write: () => undefined },
     schedule: (flush) => queueMicrotask(flush),
@@ -385,6 +387,21 @@ test("a row picked since the page loaded stays picked though its node does not l
   store.getState().hearProjects(SELF_NODE, APP_TREE)
 
   expect(store.getState().group).toEqual(UNLISTED_GROUP)
+})
+
+test("a tab that loads again lists the row it picked, every project included, and a new tab the row picked last in any", () => {
+  const browser = browserStorage()
+  const load = (tab: TokenStorage) => sessionsStore(heldAnswer, async () => onePage(NEWEST_FIRST), undefined, browser, tab).store
+  const [first, second, third] = [browserStorage(), browserStorage(), browserStorage()]
+
+  load(first).getState().pickProject(APP_GROUP)
+  load(second).getState().pickProject(UNLISTED_GROUP)
+  expect(load(first).getState().group).toEqual(APP_GROUP)
+  expect(load(browserStorage()).getState().group).toEqual(UNLISTED_GROUP)
+
+  load(third).getState().pickProject(null)
+  load(first).getState().pickProject(APP_GROUP)
+  expect(load(third).getState().group).toBeNull()
 })
 
 test("a stored row that is not one lists every project", () => {

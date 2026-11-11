@@ -16,7 +16,7 @@ import { createDevicesSlice, type DevicesState } from "@/store/devices"
 import { createDocsSlice, type DocsState } from "@/store/docs"
 import { createNodesSlice, type NodesState } from "@/store/nodes"
 import { createProjectsSlice, type ProjectsState } from "@/store/projects"
-import { createSessionsSlice, type SessionsState } from "@/store/sessions"
+import { createSessionsSlice, type SessionsDeps, type SessionsState } from "@/store/sessions"
 import { createShellSlice, type ShellState } from "@/store/shell"
 import { createStatusSlice, type StatusDeps, type StatusState } from "@/store/status"
 import { createTerminalsSlice, type TerminalDeps, type TerminalsState } from "@/store/terminals"
@@ -60,6 +60,7 @@ export type AppState = ShellState &
   NodesState
 export type AppStore = StoreApi<AppState>
 export type StoreDeps = ChatDeps &
+  Pick<SessionsDeps, "tabStorage"> &
   Partial<Pick<TerminalDeps, "openTerminalSocket">> &
   Partial<Pick<StatusDeps, "bundleVersion" | "announceUpdate">>
 
