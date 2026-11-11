@@ -7,12 +7,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use caudra_agent::context::ContextKey;
 use caudra_agent::native::{Project, TRANSCRIPT_CHUNK_ITEMS};
 use caudra_agent::session::control::{
     AsideRequest, AutopilotRequest, CancelTarget, ControlError, ControlReply, GoalRequest,
     LiveCommand, QueueRequest, Restored, SessionCommand, SessionControl, SessionModel,
     SessionRequest, TaskOperation, TaskTarget, Transition, WorkspaceRebindTarget,
 };
+use caudra_agent::session::query::{QueryAnswer, Revisioned, SessionQuery, ToolsPreviewSelection};
 use caudra_agent::session::snapshot::SessionStateChange;
 use caudra_agent::session::{ModelSlot, NativeSubscription, SequencedEnvelope, SessionEvents};
 use caudra_agent::tools::PathLocks;
@@ -24,6 +26,7 @@ use caudra_providers::model::Model;
 use caudra_providers::provider::{BoxFuture, Provider};
 use caudra_providers::{
     AgentError, CacheKey, Message, ModelInfo, ProviderEvent, RequestOptions, StreamResponse,
+    ThinkingConfig,
 };
 use caudra_storage::StateDir;
 use caudra_storage::autopilot::AutopilotStopper;
@@ -41,7 +44,8 @@ use super::native::{PROJECT, open_tab};
 use super::tab_inputs::{SANDBOX_CWD, TAB_SANDBOX};
 use crate::lifecycle::STOP_WITHIN;
 use crate::native::{
-    COPY_NOT_SERVED, FORK_ADOPTION_INTENT, LinkControllers, NativeLink, OperationIds, attach,
+    COPY_NOT_SERVED, FORK_ADOPTION_INTENT, LinkControllers, NativeLink, OperationIds,
+    WireQueryAnswer, attach,
 };
 use crate::owner::NativeAttachment;
 use crate::server::{Open, TabParams};
@@ -72,6 +76,14 @@ const OUTSIDE_THE_SANDBOX: &str = "elsewhere";
 const NOT_MOVED: &str = "a move the remote workspace refuses leaves the session where it was";
 
 /// The model a remote tab shows, which never runs: the host runs the session.
+pub(crate) fn shown() -> Arc<ArcSwap<ModelSlot>> {
+    Arc::new(ArcSwap::from_pointee(ModelSlot {
+        model: Model::from_spec(SELECTED_SPEC).unwrap(),
+        provider: Arc::new(Shown),
+        home: None,
+    }))
+}
+
 struct Shown;
 
 impl Provider for Shown {
@@ -147,11 +159,7 @@ fn remote_tab(host: &Host, opener: &NativeAttachment) -> (NativeAttachment, Memo
         .await;
     });
     let mut tab = TabParams::default();
-    tab.runtime.model = Some(Arc::new(ArcSwap::from_pointee(ModelSlot {
-        model: Model::from_spec(SELECTED_SPEC).unwrap(),
-        provider: Arc::new(Shown),
-        home: None,
-    })));
+    tab.runtime.model = Some(shown());
     tab.runtime.permissions = Some(permission_manager());
     tab.runtime.path_locks = Some(PathLocks::fresh());
     let (input, output) = tab_end.split();
@@ -284,6 +292,29 @@ fn titled(control: &dyn SessionControl, events: &SessionEvents) -> String {
 }
 
 /// A run of a background task the session never started.
+/// What `control` reads for `query`, as the wire shows the answer. Its revision orders the
+/// host's reads, which a second read may have moved on.
+fn read(control: &dyn SessionControl, query: SessionQuery) -> String {
+    answer_as(
+        control,
+        |reply| SessionCommand::Query { query, reply },
+        |answered: Revisioned<QueryAnswer>| WireQueryAnswer::from(answered.value),
+    )
+}
+
+fn tools_preview() -> SessionQuery {
+    let model = Model::from_spec(SELECTED_SPEC).unwrap();
+    SessionQuery::ToolsPreview(Box::new(ToolsPreviewSelection {
+        profile: String::new(),
+        model: model.clone(),
+        chat_model: model,
+        thinking: ThinkingConfig::Off,
+        mode: AgentMode::Build,
+        session_plan: false,
+        cwd: SANDBOX_CWD.into(),
+    }))
+}
+
 fn no_task() -> TaskTarget {
     TaskTarget {
         task_id: NOT_A_TASK.into(),
@@ -399,6 +430,13 @@ fn a_remote_tab_whose_channel_dropped_closes_asks_nothing_more_and_is_never_serv
 #[test_case(|control, _| asked(control, |reply| SessionRequest::Task { target: no_task(), operation: TaskOperation::Kill, reply }) ; "task")]
 #[test_case(|control, _| asked(control, |reply| SessionRequest::Workflow { request: WorkflowRequest::List, reply }) ; "workflow")]
 #[test_case(|control, _| asked(control, |reply| SessionRequest::Automation { request: AutomationRequest::List, reply }) ; "automation")]
+#[test_case(|control, _| read(control, SessionQuery::Context(ContextKey::Main)) ; "query_context")]
+#[test_case(|control, _| read(control, SessionQuery::Context(ContextKey::task(NOT_A_TASK))) ; "query_task_context")]
+#[test_case(|control, _| read(control, SessionQuery::SubagentHistory) ; "query_subagent_history")]
+#[test_case(|control, _| read(control, SessionQuery::RequestPrefix(None)) ; "query_prefix")]
+#[test_case(|control, _| read(control, SessionQuery::RequestPrefix(Some(NOT_A_TASK.into()))) ; "query_task_prefix")]
+#[test_case(|control, _| read(control, SessionQuery::PendingRequest(NOT_A_TASK.into())) ; "query_pending_request")]
+#[test_case(|control, _| read(control, tools_preview()) ; "query_tools_preview")]
 fn a_remote_tab_hears_the_answer_the_hosts_tab_hears(
     family: fn(&dyn SessionControl, &SessionEvents) -> String,
 ) {

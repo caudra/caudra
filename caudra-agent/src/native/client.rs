@@ -199,23 +199,26 @@ impl SessionCopy {
         Ok(())
     }
 
-    /// The model the host's last turn ran on, as the front end's own model names it. A model
-    /// this build does not know shows as the front end's.
+    /// The model the host's last turn ran on, as the front end's own model names it.
     fn route(&self, route: &WireModelRoute) -> ModelSlot {
         let shown = self.shares.model_slot.load();
-        let model = |spec: &str| {
-            Model::from_spec(spec)
-                .inspect_err(
-                    |error| warn!(spec, %error, "the host ran a model this build does not know"),
-                )
-                .ok()
-        };
         ModelSlot {
-            model: model(&route.model).unwrap_or_else(|| shown.model.clone()),
+            model: shown_model(&route.model, &shown),
             provider: Arc::clone(&shown.provider),
-            home: route.home.as_deref().and_then(model),
+            home: route.home.as_deref().and_then(known_model),
         }
     }
+}
+
+fn known_model(spec: &str) -> Option<Model> {
+    Model::from_spec(spec)
+        .inspect_err(|error| warn!(spec, %error, "the host named a model this build does not know"))
+        .ok()
+}
+
+/// The model `spec` names, or `shown`'s, the front end's own, when this build does not know it.
+pub(super) fn shown_model(spec: &str, shown: &ModelSlot) -> Model {
+    known_model(spec).unwrap_or_else(|| shown.model.clone())
 }
 
 /// The frame's JSON, read first when the host sent it by reference.

@@ -210,7 +210,11 @@ pub async fn attach(
         runtimes,
         resources,
     } = copy.stand_ins(session_id);
-    let control = RemoteControl::new(asking, copy.events().clone());
+    let control = RemoteControl::new(
+        asking,
+        copy.events().clone(),
+        Arc::clone(&copy.shares().model_slot),
+    );
     let reads = NativeReads {
         events: copy.events().clone(),
         queue,

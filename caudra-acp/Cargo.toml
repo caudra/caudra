@@ -7,6 +7,7 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
+arc-swap = { workspace = true }
 caudra-agent = { workspace = true }
 caudra-automation = { workspace = true }
 caudra-config = { workspace = true }
@@ -31,7 +32,6 @@ url = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]
-arc-swap = { workspace = true }
 async-trait = { workspace = true }
 caudra-link = { workspace = true }
 caudra-workcell = { workspace = true }

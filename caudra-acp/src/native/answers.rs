@@ -1,8 +1,12 @@
 //! What a native host answers, read back as the session's own answer: the reverse of each
 //! projection in `rpc.rs`, for a front end whose session runs on another host.
 
+use std::sync::Arc;
+
 use caudra_agent::AgentMode;
-use caudra_agent::native::FromWire;
+use caudra_agent::context::ContextSnapshot;
+use caudra_agent::native::{FromWire, WireContextSnapshot};
+use caudra_agent::session::ModelSlot;
 use caudra_agent::session::changes::{ConversationMove, RestoreReport};
 use caudra_agent::session::control::{
     AsideAdmission, AsideRefusal, CancelOutcome, ContinuationOutcome, ControlError, GoalAdmission,
@@ -10,6 +14,7 @@ use caudra_agent::session::control::{
     QueueRemoval, QueueWithdrawal, RestoreMode, RestoreOutcome, RestoreRefusal, Restored,
     SessionModel, TaskGuideReceipt, TaskGuideState, TaskSwitched, UnsupportedControl,
 };
+use caudra_agent::session::query::{QueryAnswer, Revisioned};
 use caudra_agent::session::snapshot::SelectedMode;
 use caudra_agent::session_fork::BeforePrompt;
 use caudra_providers::ThinkingConfig;
@@ -19,9 +24,10 @@ use strum::IntoEnumIterator;
 
 use super::rpc::{
     WireAsideAdmission, WireAsideRefusal, WireBeforePrompt, WireCancelOutcome, WireControlError,
-    WireConversationMove, WireDraft, WireGoalAdmission, WireOutcome, WireQueueOutcome,
-    WireQueueRefusal, WireQueueRemoval, WireRestoreMode, WireRestoreOutcome, WireRestoreRefusal,
-    WireRestoreReport, WireRestored, WireSessionModel, WireTaskGuideState, WireTaskSwitched,
+    WireConversationMove, WireDraft, WireGoalAdmission, WireOutcome, WireQueryAnswer,
+    WireQueueOutcome, WireQueueRefusal, WireQueueRemoval, WireRestoreMode, WireRestoreOutcome,
+    WireRestoreRefusal, WireRestoreReport, WireRestored, WireSessionModel, WireTaskGuideState,
+    WireTaskSwitched,
 };
 
 /// Why an answer is refused: the host answered with an outcome its operation never has.
@@ -57,6 +63,39 @@ impl From<WireControlError> for ControlError {
             error @ WireControlError::Duplicate { .. } => Self::Failed(error.to_string()),
         }
     }
+}
+
+/// What a host's answer to a query reads as, a prefix on `shown`'s provider, the front end's own.
+pub(super) fn query_answer(
+    outcome: WireOutcome,
+    shown: &ModelSlot,
+) -> Result<Revisioned<QueryAnswer>, ControlError> {
+    let WireOutcome::Query { revision, answer } = outcome else {
+        return unexpected(outcome);
+    };
+    let value = match *answer {
+        WireQueryAnswer::ToolsPreview { snapshot } => QueryAnswer::ToolsPreview(context(snapshot)?),
+        WireQueryAnswer::Context { snapshot } => QueryAnswer::Context(context(snapshot)?),
+        WireQueryAnswer::SubagentHistory { history } => QueryAnswer::SubagentHistory(
+            history
+                .read(revision)
+                .map_err(|error| ControlError::Failed(error.to_string()))?,
+        ),
+        WireQueryAnswer::RequestPrefix { prefix } => {
+            QueryAnswer::RequestPrefix(prefix.read(revision, shown))
+        }
+        WireQueryAnswer::PendingRequest { request } => QueryAnswer::PendingRequest(request),
+    };
+    Ok(Revisioned { revision, value })
+}
+
+fn context(
+    snapshot: Option<WireContextSnapshot>,
+) -> Result<Option<Arc<ContextSnapshot>>, ControlError> {
+    snapshot
+        .map(|snapshot| ContextSnapshot::from_wire(snapshot).map(Arc::new))
+        .transpose()
+        .map_err(|error| ControlError::Failed(error.to_string()))
 }
 
 pub(super) fn thinking_config(thinking: &str) -> Result<ThinkingConfig, ControlError> {
@@ -363,23 +402,38 @@ impl From<WireCancelOutcome> for CancelOutcome {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use caudra_agent::QueueItemId;
+    use caudra_agent::context::{
+        ContextInventory, ContextModel, ContextReadiness, ContextReserve, ContextUsage,
+        ContextWindow,
+    };
+    use caudra_agent::native::{
+        Project, WireBoundPrefix, WirePrefix, WireSubagentHistory, WireSubagentRecord,
+    };
+    use caudra_agent::session::query::BoundPrefix;
+    use caudra_agent::tools::ToolAudience;
+    use caudra_providers::Message;
     use caudra_storage::id::CaudraId;
     use caudra_storage::sessions::PendingConversationRevert;
     use serde::Serialize;
     use serde_json::Value;
     use strum::VariantNames;
+    use test_case::test_case;
 
     use super::*;
+    use crate::e2e::remote::shown;
     use crate::native::OperationId;
-    use crate::test_support::OFFLINE_SPEC;
+    use crate::test_support::{OFFLINE_SPEC, SELECTED_SPEC};
 
     const DETAIL: &str = "the detail the host gave";
     const TASK: &str = "task-1";
     const THINKING: &str = "high";
     const VARIANT_MISSED: &str = "every variant has a sample that reads back";
+    const REVISION: u64 = 7;
+    const SYSTEM: &str = "the host's system prompt";
+    const UNKNOWN_SPEC: &str = "nowhere/no-such-model";
 
     /// Whether `samples` hold every variant of `W`, by the tag each serializes under.
     fn variants<W: Serialize + VariantNames>(samples: &[W], tag: &str) -> bool {
@@ -668,6 +722,114 @@ mod tests {
                 matches!(ControlError::from(error), ControlError::Failed(read) if read == message)
             );
         }
+    }
+
+    fn prefix(model: &str) -> WirePrefix {
+        WirePrefix {
+            model: model.into(),
+            system: SYSTEM.into(),
+            tools: Value::Array(Vec::new()),
+            thinking: THINKING.into(),
+            fast: true,
+            plan: None,
+        }
+    }
+
+    fn context_snapshot() -> ContextSnapshot {
+        ContextSnapshot {
+            readiness: ContextReadiness::CapturedCurrentRequest,
+            mode: AgentMode::ReadOnly,
+            audience: ToolAudience::MAIN,
+            model: ContextModel {
+                spec: OFFLINE_SPEC.into(),
+                provider_display_name: DETAIL.into(),
+            },
+            window: ContextWindow {
+                tokens: 1_000,
+                reserve: ContextReserve::Enabled(100),
+            },
+            usage: ContextUsage::default(),
+            measured: Some(12),
+            inventory: ContextInventory::default(),
+        }
+    }
+
+    fn query(answer: WireQueryAnswer) -> WireOutcome {
+        WireOutcome::Query {
+            revision: REVISION,
+            answer: Box::new(answer),
+        }
+    }
+
+    #[test]
+    fn every_query_answer_reads_back_at_the_hosts_revision() {
+        let samples = vec![
+            WireQueryAnswer::ToolsPreview {
+                snapshot: Some(context_snapshot().project()),
+            },
+            WireQueryAnswer::Context { snapshot: None },
+            WireQueryAnswer::SubagentHistory {
+                history: WireSubagentHistory {
+                    records: BTreeMap::from([(
+                        TASK.to_owned(),
+                        WireSubagentRecord {
+                            messages: vec![Message::user(SYSTEM.into()).project()],
+                            spec: None,
+                            version_id: Some(DETAIL.into()),
+                        },
+                    )]),
+                },
+            },
+            WireQueryAnswer::RequestPrefix {
+                prefix: WireBoundPrefix::Task {
+                    prefix: prefix(OFFLINE_SPEC),
+                },
+            },
+            WireQueryAnswer::RequestPrefix {
+                prefix: WireBoundPrefix::Main {
+                    prefix: prefix(OFFLINE_SPEC),
+                    profile: None,
+                },
+            },
+            WireQueryAnswer::PendingRequest { request: None },
+        ];
+        assert!(variants(&samples, "type"), "{VARIANT_MISSED}");
+        for sample in samples {
+            let outcome = query(sample);
+            let read = query_answer(outcome.clone(), &shown().load()).unwrap();
+            assert_eq!(WireOutcome::from(read), outcome);
+        }
+    }
+
+    /// A prefix runs on the front end's own provider, under a model this build knows: the host's,
+    /// else the one the front end shows. The host's profile stays on the host.
+    #[test_case(OFFLINE_SPEC, OFFLINE_SPEC ; "a_model_this_build_knows")]
+    #[test_case(UNKNOWN_SPEC, SELECTED_SPEC ; "one_it_does_not")]
+    fn a_prefix_reads_on_the_front_ends_provider(spec: &str, read_as: &str) {
+        let shown = shown().load_full();
+        let read = query_answer(
+            query(WireQueryAnswer::RequestPrefix {
+                prefix: WireBoundPrefix::Main {
+                    prefix: prefix(spec),
+                    profile: Some(DETAIL.into()),
+                },
+            }),
+            &shown,
+        )
+        .unwrap();
+
+        let Revisioned {
+            revision,
+            value: QueryAnswer::RequestPrefix(BoundPrefix::Main(prompt)),
+        } = read
+        else {
+            panic!("{VARIANT_MISSED}");
+        };
+        assert_eq!(revision, REVISION);
+        assert_eq!(prompt.model.spec(), read_as);
+        assert!(Arc::ptr_eq(&prompt.provider, &shown.provider));
+        assert!(prompt.profile.is_none());
+        assert_eq!(prompt.revision, REVISION);
     }
 
     #[test]

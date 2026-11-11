@@ -5,7 +5,9 @@
 
 use std::sync::Arc;
 
-use caudra_agent::session::SessionEvents;
+use arc_swap::ArcSwap;
+use caudra_agent::context::ContextKey;
+use caudra_agent::native::Project;
 use caudra_agent::session::control::{
     AgentCommand, AsidePrompt, AsideRequest, AutomationControl, AutomationFuture, AutopilotReceipt,
     AutopilotRequest, CancelTarget, ControlCapabilities, ControlError, ControlReply,
@@ -15,17 +17,19 @@ use caudra_agent::session::control::{
     TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget, Transition,
     TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
+use caudra_agent::session::query::SessionQuery;
+use caudra_agent::session::{ModelSlot, SessionEvents};
 use caudra_agent::{AgentInput, McpCommand, PromptAdmission, QueueDelivery, TaskCard};
 use caudra_automation::request::{AutomationRequest, SessionSignal};
 use caudra_automation::snapshot::PauseSource;
 use caudra_workflow::WorkflowRequest;
 
-use super::answers::{thinking_config, unexpected};
+use super::answers::{query_answer, thinking_config, unexpected};
 use super::client::{Asking, Requests};
 use super::rpc::{
     WireAgentCommand, WireAsideKind, WireAutomationSignal, WireAutopilotRequest, WireClientSpend,
     WireDocument, WireHold, WireImplementOpening, WireMcpCommand, WireOperation, WireOutcome,
-    WirePrompt, WireTransition,
+    WirePrompt, WireQuery, WireTransition,
 };
 
 /// Why a fork is refused, before the session it became: the host forked it and adopted the
@@ -33,15 +37,25 @@ use super::rpc::{
 pub const FORKED_ON_HOST: &str = "The host forked the session into";
 
 /// What a remote tab asks of the session its host runs, across the channel `requests` writes
-/// to. Its queue reads come from the session's copy, `events`.
+/// to. Its queue reads come from the session's copy, `events`, and the prefixes it reads show
+/// on `shown`, the tab's own model.
 pub struct RemoteControl {
     requests: Arc<Requests>,
     events: SessionEvents,
+    shown: Arc<ArcSwap<ModelSlot>>,
 }
 
 impl RemoteControl {
-    pub(super) fn new(requests: Arc<Requests>, events: SessionEvents) -> Self {
-        Self { requests, events }
+    pub(super) fn new(
+        requests: Arc<Requests>,
+        events: SessionEvents,
+        shown: Arc<ArcSwap<ModelSlot>>,
+    ) -> Self {
+        Self {
+            requests,
+            events,
+            shown,
+        }
     }
 
     /// Sends `operation` now, then answers `reply` with what `answer` makes of the host's
@@ -307,10 +321,19 @@ impl RemoteControl {
                     })
                     .map(drop)
             }
+            SessionCommand::Query { query, reply } => {
+                let shown = Arc::clone(&self.shown);
+                self.ask(
+                    Ok(Op::Query {
+                        query: wire_query(query),
+                    }),
+                    reply,
+                    move |outcome| query_answer(outcome, &shown.load()),
+                )
+            }
             command @ (SessionCommand::Fork { .. }
             | SessionCommand::Vacate { .. }
-            | SessionCommand::SaveClientState { .. }
-            | SessionCommand::Query { .. }) => {
+            | SessionCommand::SaveClientState { .. }) => {
                 let capability = command.capability();
                 command.reject(ControlError::Unsupported(capability));
                 Ok(())
@@ -590,8 +613,7 @@ async fn answered<T>(
     reply.send(asking.outcome().await.and_then(answer));
 }
 
-/// Every control a remote tab asks of its host but what only the host's own front end does, and
-/// what native v1 does not carry yet.
+/// Every control a remote tab asks of its host but what only the host's own front end does.
 fn remote_capabilities() -> ControlCapabilities {
     ControlCapabilities::matching(|capability| {
         !matches!(
@@ -599,7 +621,6 @@ fn remote_capabilities() -> ControlCapabilities {
             UnsupportedControl::Vacate
                 | UnsupportedControl::ClientState
                 | UnsupportedControl::ResetHistory
-                | UnsupportedControl::Query
         )
     })
 }
@@ -794,6 +815,32 @@ fn wire_signal(signal: SessionSignal) -> Result<WireAutomationSignal, ControlErr
     }
 }
 
+/// `query` as the host reads it: a preview's models by spec, which the host resolves.
+fn wire_query(query: SessionQuery) -> WireQuery {
+    match query {
+        SessionQuery::ToolsPreview(selection) => WireQuery::ToolsPreview {
+            profile: selection.profile,
+            model: selection.model.spec(),
+            chat_model: selection.chat_model.spec(),
+            thinking: selection.thinking.to_string(),
+            mode: selection.mode.project(),
+            session_plan: selection.session_plan,
+            cwd: selection.cwd,
+        },
+        SessionQuery::Context(key) => WireQuery::Context {
+            task_id: match key {
+                ContextKey::Main => None,
+                ContextKey::Task(task_id) => Some(task_id.to_string()),
+            },
+        },
+        SessionQuery::SubagentHistory => WireQuery::SubagentHistory,
+        SessionQuery::RequestPrefix(task_id) => WireQuery::RequestPrefix {
+            task_id: task_id.as_deref().map(str::to_owned),
+        },
+        SessionQuery::PendingRequest(request_id) => WireQuery::PendingRequest { request_id },
+    }
+}
+
 fn wire_hold(hold: ControllerHold) -> WireHold {
     match hold {
         ControllerHold::NextTurn(ready) => WireHold::NextTurn { ready },
@@ -880,7 +927,6 @@ mod tests {
 
     use caudra_agent::AgentMode;
     use caudra_agent::session::control::Leave;
-    use caudra_agent::session::query::SessionQuery;
     use caudra_agent::session::snapshot::SessionSnapshot;
     use caudra_providers::{DocumentSource, ThinkingConfig};
     use caudra_storage::id::CaudraId;
@@ -888,6 +934,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::e2e::remote::shown;
     use crate::native::rpc::{WireRequest, WireTaskOperation};
 
     const QUEUE_REVISION: u64 = 4;
@@ -898,11 +945,12 @@ mod tests {
     const DOCUMENT_URL: &str = "media://brief.pdf";
     const DOCUMENT_NAME: &str = "brief.pdf";
     const DOCUMENT_BYTES: &str = "JVBERi0xLjQ=";
+    const TASK: &str = "task-1";
 
     fn remote(snapshot: SessionSnapshot) -> (RemoteControl, Receiver<WireRequest>) {
         let (requests, sent) = Requests::unserved();
         (
-            RemoteControl::new(requests, SessionEvents::new(snapshot)),
+            RemoteControl::new(requests, SessionEvents::new(snapshot), shown()),
             sent,
         )
     }
@@ -985,11 +1033,6 @@ mod tests {
         || refusal(|reply| SessionCommand::AutomationSignal { signal: SessionSignal::Saved, reply }),
         UnsupportedControl::Automation ;
         "derived_signal"
-    )]
-    #[test_case(
-        || refusal(|reply| SessionCommand::Query { query: SessionQuery::SubagentHistory, reply }),
-        UnsupportedControl::Query ;
-        "query"
     )]
     fn a_remote_tab_refuses_what_its_host_keeps_by_name(
         refused: fn() -> (String, bool),
@@ -1122,6 +1165,11 @@ mod tests {
         SessionRequest::Automation { request: AutomationRequest::List, reply: ControlReply::ignored() },
         WireOperation::Automation { request: AutomationRequest::List } ;
         "automation"
+    )]
+    #[test_case(
+        SessionCommand::Query { query: SessionQuery::Context(ContextKey::task(TASK)), reply: ControlReply::ignored() }.into(),
+        WireOperation::Query { query: WireQuery::Context { task_id: Some(TASK.into()) } } ;
+        "query"
     )]
     fn a_remote_tab_sends_a_command_as_its_operation_once(
         request: SessionRequest,

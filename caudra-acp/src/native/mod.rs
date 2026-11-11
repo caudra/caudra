@@ -33,7 +33,8 @@ pub use rpc::{
     WireAutomationSignal, WireAutopilotRequest, WireBeforePrompt, WireCancelOutcome, WireChunk,
     WireClientSpend, WireControlError, WireConversationMove, WireDraft, WireGoalAdmission,
     WireMcpCommand, WireOperation, WireOperationStatus, WireOutcome, WirePrompt, WireQuery,
-    WireQueueOutcome, WireQueueRefusal, WireQueueRemoval, WireRead, WireReply, WireRequest,
-    WireRestoreMode, WireRestoreOutcome, WireRestoreRefusal, WireRestoreReport, WireRestored,
-    WireResult, WireSessionModel, WireTaskGuideState, WireTaskSwitched, WireTransition,
+    WireQueryAnswer, WireQueueOutcome, WireQueueRefusal, WireQueueRemoval, WireRead, WireReply,
+    WireRequest, WireRestoreMode, WireRestoreOutcome, WireRestoreRefusal, WireRestoreReport,
+    WireRestored, WireResult, WireSessionModel, WireTaskGuideState, WireTaskSwitched,
+    WireTransition,
 };
