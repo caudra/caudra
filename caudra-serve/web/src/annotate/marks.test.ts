@@ -9,11 +9,15 @@ import {
   describeMarks,
   dragMark,
   drawn,
+  duplicateMarks,
   extendMark,
   grabAt,
   markSize,
+  marksInBox,
+  moveMarks,
   nextMarker,
-  removeMark,
+  removeMarks,
+  type Box,
   type Grab,
   type Handle,
   type Mark,
@@ -30,7 +34,7 @@ const CARD: ShotElement = { tag: "div", selector: ".card", text: "", box: { x: 1
 const SAVE: ShotElement = { tag: "button", selector: ".save", text: "Save", box: { x: 120, y: 340, width: 80, height: 32 } }
 const ELEMENTS = [PAGE, CARD, SAVE]
 const STYLE: MarkStyle = { color: "red", size: "medium" }
-const marker = (n: number): Mark => ({ kind: "marker", ...STYLE, at: { x: n, y: n }, n })
+const marker = (n: number): Extract<Mark, { kind: "marker" }> => ({ kind: "marker", ...STYLE, at: { x: n, y: n }, n })
 
 describe("arrowhead", () => {
   test.each([
@@ -117,11 +121,41 @@ describe("select", () => {
     expect(dragMark(mark, handle, from, { x: from.x + by.x, y: from.y + by.y }, SIZE)).toEqual(moved)
   })
 
-  test.each([
-    ["markers after a deleted one count down", [marker(1), marker(2), marker(3)], 1, [marker(1), { ...marker(3), n: 2 }]],
-    ["deleting another mark keeps the numbers", [marker(1), box, marker(2)], 1, [marker(1), marker(2)]]
-  ])("%s", (_, list: Mark[], index, left: Mark[]) => {
-    expect(removeMark(list, index)).toEqual(left)
+  test.each<[string, Mark[], number[], Mark[]]>([
+    ["markers after a deleted one count down", [marker(1), marker(2), marker(3)], [1], [marker(1), { ...marker(3), n: 2 }]],
+    ["deleting another mark keeps the numbers", [marker(1), box, marker(2)], [1], [marker(1), marker(2)]],
+    [
+      "markers count down once for each deleted marker before them",
+      [marker(1), marker(2), marker(3), marker(4)],
+      [2, 0],
+      [{ ...marker(2), n: 1 }, { ...marker(4), n: 2 }]
+    ]
+  ])("%s", (_, list, indices, left) => {
+    expect(removeMarks(list, indices)).toEqual(left)
+  })
+
+  test("selected marks move together and stop together at the image's edge", () => {
+    const moved = moveMarks([box, marker(150), label], [0, 1], -150, 10, SIZE)
+    expect(moved).toEqual([{ ...box, x: 0, y: 110 }, { ...marker(150), at: { x: 50, y: 160 } }, label])
+  })
+
+  test("copies land offset on top of the list, selected, with the next marker numbers", () => {
+    const { list, indices } = duplicateMarks([marker(1), box], [1, 0], 10, SIZE)
+    expect(list).toEqual([marker(1), box, { ...box, x: 110, y: 110 }, { ...marker(1), at: { x: 11, y: 11 }, n: 2 }])
+    expect(indices).toEqual([2, 3])
+  })
+
+  test("copies of a mark at the image's edge stay inside it", () => {
+    const edge: Mark = { ...box, x: SIZE.width - box.width }
+    expect(duplicateMarks([edge], [0], 10, SIZE).list[1]).toEqual({ ...edge, y: box.y + 10 })
+  })
+
+  test.each<[string, Box, number[]]>([
+    ["a box around two marks picks both", { x: 90, y: 90, width: 220, height: 120 }, [0, 1]],
+    ["a box around part of a mark leaves it out", { x: 120, y: 120, width: 60, height: 60 }, [0]],
+    ["a box over nothing picks nothing", { x: 900, y: 0, width: 100, height: 100 }, []]
+  ])("%s", (_, area, picked) => {
+    expect(marksInBox([marker(150), box, label], area, SIZE, measure)).toEqual(picked)
   })
 })
 

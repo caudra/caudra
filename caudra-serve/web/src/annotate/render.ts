@@ -7,6 +7,7 @@ import {
   labelBox,
   markSize,
   outline,
+  type Box,
   type Mark,
   type Measure,
   type Size
@@ -24,6 +25,7 @@ const MARKER_DIGIT_RADII = 1.2
 const FONT_FAMILY = "system-ui, sans-serif"
 const SELECTION_COLOR = "#ffffff"
 const SELECTION_EDGE = "#111111"
+const SELECTION_FILL = "rgba(255, 255, 255, 0.15)"
 /** The selection outline's width and dash, in units of a handle's radius. */
 const SELECTION_LINE_RADII = 0.3
 const SELECTION_DASH_RADII = 1
@@ -44,26 +46,44 @@ export function measureWith(context: CanvasRenderingContext2D): Measure {
   }
 }
 
-/** Outlines the selected mark and draws its handles, each `handle` image pixels in radius. */
-export function drawSelection(context: CanvasRenderingContext2D, mark: Mark, image: Size, handle: number) {
-  const box = outline(mark, image, measureWith(context))
-  const pad = markSize(image, mark.size).stroke
-  context.save()
+function dashed(context: CanvasRenderingContext2D, handle: number) {
   context.lineWidth = handle * SELECTION_LINE_RADII
   context.strokeStyle = SELECTION_COLOR
   context.shadowColor = HALO
   context.shadowBlur = handle
   context.setLineDash([handle * SELECTION_DASH_RADII, handle * SELECTION_DASH_RADII])
-  context.strokeRect(box.x - pad, box.y - pad, box.width + pad * 2, box.height + pad * 2)
+}
+
+/** Outlines each selected mark. A mark selected alone also shows its handles, each `handle` image
+ * pixels in radius. */
+export function drawSelection(context: CanvasRenderingContext2D, marks: Mark[], image: Size, handle: number) {
+  const measure = measureWith(context)
+  context.save()
+  dashed(context, handle)
+  for (const mark of marks) {
+    const box = outline(mark, image, measure)
+    const pad = markSize(image, mark.size).stroke
+    context.strokeRect(box.x - pad, box.y - pad, box.width + pad * 2, box.height + pad * 2)
+  }
   context.setLineDash([])
   context.fillStyle = SELECTION_COLOR
   context.strokeStyle = SELECTION_EDGE
-  for (const { at } of handles(mark)) {
+  for (const { at } of marks.length === 1 ? handles(marks[0]) : []) {
     context.beginPath()
     context.arc(at.x, at.y, handle, 0, Math.PI * 2)
     context.fill()
     context.stroke()
   }
+  context.restore()
+}
+
+/** The box a drag across empty space draws to select the marks inside it. */
+export function drawSelectionBox(context: CanvasRenderingContext2D, box: Box, handle: number) {
+  context.save()
+  context.fillStyle = SELECTION_FILL
+  context.fillRect(box.x, box.y, box.width, box.height)
+  dashed(context, handle)
+  context.strokeRect(box.x, box.y, box.width, box.height)
   context.restore()
 }
 

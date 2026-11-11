@@ -57,14 +57,18 @@ async function mount(initial: Mark[] = []) {
   canvas.setPointerCapture = () => {}
   const button = (name: string) => document.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)!
   const click = (element: HTMLElement) => act(() => element.click())
-  const pointer = (type: string, [clientX, clientY]: [number, number]) =>
+  const pointer = (type: string, [clientX, clientY]: [number, number], init: PointerEventInit = {}) =>
     act(() => {
-      canvas.dispatchEvent(new PointerEvent(type, { pointerId: 1, button: 0, clientX, clientY, bubbles: true }))
+      canvas.dispatchEvent(new PointerEvent(type, { pointerId: 1, button: 0, clientX, clientY, bubbles: true, ...init }))
     })
   const drag = (...points: [number, number][]) => {
     pointer("pointerdown", points[0])
     for (const point of points.slice(1)) pointer("pointermove", point)
     pointer("pointerup", points.at(-1)!)
+  }
+  const shiftClick = (at: [number, number]) => {
+    pointer("pointerdown", at, { shiftKey: true })
+    pointer("pointerup", at, { shiftKey: true })
   }
   const key = (target: Element, init: KeyboardEventInit) =>
     act(() => {
@@ -74,7 +78,7 @@ async function mount(initial: Mark[] = []) {
     click([...document.querySelectorAll("button")].find((element) => element.textContent === "Add")!)
     return confirm.mock.calls.at(-1)?.[0]
   }
-  return { canvas, button, click, pointer, drag, key, confirmed, cancel }
+  return { canvas, button, click, pointer, drag, shiftClick, key, confirmed, cancel }
 }
 
 test("a drag on the half-size image draws in image pixels", async () => {
@@ -170,6 +174,56 @@ test("a selected mark takes a new color and is deleted with its key, and Escape 
   view.key(view.canvas, { key: "Escape" })
   expect(view.cancel).not.toHaveBeenCalled()
   expect(view.button("Delete mark").disabled).toBe(true)
+})
+
+test("Shift+click adds marks to the selection, and they take a color and are deleted together", async () => {
+  const marker = (n: number, color: Mark["color"] = "red", place = n): Mark => ({
+    kind: "marker",
+    color,
+    size: "medium",
+    at: { x: place * 100, y: place * 100 },
+    n
+  })
+  const view = await mount([marker(1), marker(2), marker(3)])
+  view.click(view.button("Select"))
+  view.drag([70, 70], [70, 70])
+  view.shiftClick([170, 170])
+  view.click(view.button("Blue"))
+  expect(view.confirmed()).toEqual([marker(1, "blue"), marker(2), marker(3, "blue")])
+  view.shiftClick([70, 70])
+  view.key(view.canvas, { key: "Delete" })
+  expect(view.confirmed()).toEqual([marker(1, "blue"), marker(2)])
+})
+
+test("a selection box picks the marks inside it, and they move together", async () => {
+  const marker = (n: number, place = n * 100): Mark => ({
+    kind: "marker",
+    color: "red",
+    size: "medium",
+    at: { x: place, y: place },
+    n
+  })
+  const view = await mount([marker(1), marker(2), marker(3)])
+  view.click(view.button("Select"))
+  view.drag([40, 40], [140, 140])
+  view.drag([70, 70], [80, 80])
+  expect(view.confirmed()).toEqual([marker(1, 120), marker(2, 220), marker(3)])
+})
+
+test("redo puts back what undo took, from its button, Mod+Shift+Z and Ctrl+Y", async () => {
+  const marker = (n: number): Mark => ({ kind: "marker", color: "red", size: "medium", at: { x: n, y: n }, n })
+  const view = await mount([marker(1), marker(2)])
+  expect(view.button("Redo").disabled).toBe(true)
+  view.click(view.button("Undo"))
+  view.click(view.button("Redo"))
+  expect(view.confirmed()).toEqual([marker(1), marker(2)])
+  view.key(view.canvas, { key: "z", ctrlKey: true })
+  view.key(view.canvas, { key: "z", ctrlKey: true })
+  view.key(view.canvas, { key: "Z", ctrlKey: true, shiftKey: true })
+  expect(view.confirmed()).toEqual([marker(1)])
+  view.key(view.canvas, { key: "y", ctrlKey: true })
+  expect(view.confirmed()).toEqual([marker(1), marker(2)])
+  expect(view.button("Redo").disabled).toBe(true)
 })
 
 test("the size menu sets the size of new marks and of the selected one", async () => {

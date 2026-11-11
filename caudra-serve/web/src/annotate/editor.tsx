@@ -5,6 +5,7 @@ import {
   MousePointer2Icon,
   MoveUpRightIcon,
   PencilIcon,
+  Redo2Icon,
   SquareIcon,
   Trash2Icon,
   TypeIcon,
@@ -31,17 +32,22 @@ import {
   drawn,
   extendMark,
   grabAt,
+  marksInBox,
+  moveMarks,
   nextMarker,
-  removeMark,
+  removeMarks,
+  spanned,
   type Grab,
   type Mark,
   type MarkColor,
   type MarkSizeName,
   type MarkStyle,
   type Point,
+  type Size,
   type Tool
 } from "./marks"
-import { drawMarks, drawSelection, measureWith, pictureBlob, type Picture } from "./render"
+import { canRedo, canUndo, commit, redo, startHistory, undo } from "./history"
+import { drawMarks, drawSelection, drawSelectionBox, measureWith, pictureBlob, type Picture } from "./render"
 import "./annotate.css"
 
 export const IMAGE_UNREADABLE = "Could not open this image to draw on it."
@@ -68,9 +74,22 @@ function SizeSample({ size }: { size: MarkSizeName }) {
   return <span className="annotate-size-sample" style={{ height: SIZE_SAMPLE_PX * MARK_SIZES[size].scale }} />
 }
 
-type Drawing = { id: number; from: Point; mark: Mark }
-type Dragging = { id: number; grab: Grab; from: Point; mark: Mark }
+/** What a press that is still down is doing: drawing a mark, dragging marks or a handle, or
+ * spanning a selection box that adds to the marks `kept` selected. */
+type Gesture = { id: number; from: Point } & (
+  | { kind: "draw"; mark: Mark }
+  | { kind: "drag"; grab: Grab; indices: number[]; to: Point }
+  | { kind: "box"; kept: number[]; to: Point }
+)
+type Drag = Extract<Gesture, { kind: "drag" }>
+type SelectionBox = Extract<Gesture, { kind: "box" }>
 type Typing = { at: Point; left: number; top: number; text: string }
+
+/** `list` as `drag` leaves it: the held marks moved together, or one mark reshaped by a handle. */
+function dragged(list: Mark[], { grab, indices, from, to }: Drag, image: Size): Mark[] {
+  if (grab.handle === "move") return moveMarks(list, indices, to.x - from.x, to.y - from.y, image)
+  return list.with(grab.index, dragMark(list[grab.index], grab.handle, from, to, image))
+}
 
 export type EditorProps = {
   title: string
@@ -85,11 +104,9 @@ export type EditorProps = {
 export default function AnnotateEditor({ title, image, initial, confirmLabel, onConfirm, onCancel }: EditorProps) {
   const [tool, setTool] = useState<EditorTool>("arrow")
   const [style, setStyle] = useState<MarkStyle>({ color: "red", size: "medium" })
-  const [list, setList] = useState(initial)
-  const [past, setPast] = useState<Mark[][]>([])
-  const [selected, setSelected] = useState<number | null>(null)
-  const [drawing, setDrawing] = useState<Drawing | null>(null)
-  const [dragging, setDragging] = useState<Dragging | null>(null)
+  const [changes, setChanges] = useState(() => startHistory(initial))
+  const [selected, setSelected] = useState<number[]>([])
+  const [gesture, setGesture] = useState<Gesture | null>(null)
   const [typing, setTyping] = useState<Typing | null>(null)
   const [bitmap, setBitmap] = useState<ImageBitmap | null>(null)
   const [failed, setFailed] = useState(false)
@@ -116,62 +133,65 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
     }
   }, [image.mimeType, image.data])
 
-  const shown = dragging
-    ? list.with(dragging.grab.index, dragging.mark)
-    : drawing
-      ? [...list, drawing.mark]
-      : list
-  const selectedMark = selected === null ? undefined : shown[selected]
+  const list = changes.list
+  const shown =
+    gesture?.kind === "draw" ? [...list, gesture.mark] : gesture?.kind === "drag" && bitmap ? dragged(list, gesture, bitmap) : list
   /** Image pixels per screen pixel, as the canvas is shown now. */
   const scale = () => {
     const width = canvas.current?.getBoundingClientRect().width
     return bitmap && width ? bitmap.width / width : 1
   }
+  const context = () => canvas.current?.getContext("2d") ?? null
 
   useEffect(() => {
-    const context = canvas.current?.getContext("2d")
-    if (!bitmap || !context) return
-    context.clearRect(0, 0, bitmap.width, bitmap.height)
-    context.drawImage(bitmap, 0, 0)
-    drawMarks(context, shown, bitmap)
-    if (selectedMark) drawSelection(context, selectedMark, bitmap, HANDLE_RADIUS_PX * scale())
-  }, [bitmap, list, drawing, dragging, selected])
+    const drawing = context()
+    if (!bitmap || !drawing) return
+    const handle = HANDLE_RADIUS_PX * scale()
+    drawing.clearRect(0, 0, bitmap.width, bitmap.height)
+    drawing.drawImage(bitmap, 0, 0)
+    drawMarks(drawing, shown, bitmap)
+    drawSelection(drawing, selected.map((index) => shown[index]), bitmap, handle)
+    if (gesture?.kind === "box") drawSelectionBox(drawing, spanned(gesture.from, gesture.to), handle)
+  }, [bitmap, list, gesture, selected])
 
-  const commit = (next: Mark[]) => {
-    if (next === list) return
-    setPast([...past, list])
-    setList(next)
-  }
+  const change = (next: Mark[]) => setChanges(commit(changes, next))
   const withTyped = () =>
     typing?.text.trim() && list.length < MAX_MARKS
       ? [...list, { kind: "text", ...style, at: typing.at, text: typing.text.trim() } satisfies Mark]
       : list
   const add = (mark: Mark) => {
     if (list.length >= MAX_MARKS) toast.error(TOO_MANY_MARKS)
-    else commit([...list, mark])
+    else change([...list, mark])
   }
-  const undo = () => {
+  const stepBack = () => {
     if (typing) return setTyping(null)
-    setList(past.at(-1) ?? list.slice(0, -1))
-    setPast(past.slice(0, -1))
-    setSelected(null)
+    setChanges(undo(changes))
+    setSelected([])
+  }
+  const stepForward = () => {
+    setChanges(redo(changes))
+    setSelected([])
   }
   const remove = () => {
-    if (selected === null) return
-    commit(removeMark(list, selected))
-    setSelected(null)
+    if (!selected.length) return
+    change(removeMarks(list, selected))
+    setSelected([])
   }
-  /** Sets the style of new marks, and of the selected mark. */
-  const restyle = (change: Partial<MarkStyle>) => {
-    setStyle({ ...style, ...change })
-    if (selected === null) return
-    const mark = list[selected]
-    const next = { ...mark, ...change }
-    if (next.color !== mark.color || next.size !== mark.size) commit(list.with(selected, next))
+  /** Sets the style of new marks, and of the selected marks. */
+  const restyle = (update: Partial<MarkStyle>) => {
+    setStyle({ ...style, ...update })
+    const next = list.map((mark, index) => (selected.includes(index) ? { ...mark, ...update } : mark))
+    if (next.some((mark, index) => mark.color !== list[index].color || mark.size !== list[index].size)) change(next)
   }
   const choose = (choice: EditorTool) => {
     setTool(choice)
-    if (choice !== "select") setSelected(null)
+    if (choice !== "select") setSelected([])
+  }
+  /** The marks a selection box from `from` to `to` picks, with those it keeps. */
+  const boxed = ({ kept, from }: SelectionBox, to: Point, image: Size) => {
+    const drawing = context()
+    const inside = drawing ? marksInBox(list, spanned(from, to), image, measureWith(drawing)) : []
+    return [...kept, ...inside.filter((index) => !kept.includes(index))]
   }
   const pointAt = (event: React.PointerEvent): Point | null => {
     const rect = canvas.current?.getBoundingClientRect()
@@ -196,19 +216,25 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
         showCloseButton={false}
         aria-describedby={undefined}
         onEscapeKeyDown={(event) => {
-          if (!typing && selected === null) return
+          if (!typing && !selected.length) return
           event.preventDefault()
           setTyping(null)
-          setSelected(null)
+          setSelected([])
         }}
         onKeyDown={(event) => {
           if (typing) return
-          if ((event.key === "Delete" || event.key === "Backspace") && selected !== null) {
+          const key = event.key.toLowerCase()
+          const mod = event.metaKey || event.ctrlKey
+          if ((event.key === "Delete" || event.key === "Backspace") && selected.length) {
             event.preventDefault()
             remove()
-          } else if (!event.shiftKey && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z") {
+          } else if (mod && key === "z") {
             event.preventDefault()
-            undo()
+            if (event.shiftKey) stepForward()
+            else stepBack()
+          } else if (event.ctrlKey && key === "y") {
+            event.preventDefault()
+            stepForward()
           }
         }}
       >
@@ -278,8 +304,8 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
             className="annotate-button"
             aria-label="Undo"
             title="Undo"
-            disabled={!list.length && !past.length && !typing}
-            onClick={undo}
+            disabled={!canUndo(changes) && !typing}
+            onClick={stepBack}
           >
             <Undo2Icon />
           </Button>
@@ -287,9 +313,20 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
             variant="ghost"
             size="icon"
             className="annotate-button"
+            aria-label="Redo"
+            title="Redo"
+            disabled={!canRedo(changes)}
+            onClick={stepForward}
+          >
+            <Redo2Icon />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="annotate-button"
             aria-label="Delete mark"
             title="Delete mark"
-            disabled={selected === null}
+            disabled={!selected.length}
             onClick={remove}
           >
             <Trash2Icon />
@@ -302,9 +339,9 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
             title="Clear marks"
             disabled={!list.length && !typing}
             onClick={() => {
-              if (list.length) commit([])
+              if (list.length) change([])
               setTyping(null)
-              setSelected(null)
+              setSelected([])
             }}
           >
             <EraserIcon />
@@ -334,22 +371,32 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
               role="img"
               aria-label={`${title}. Drag or click to draw.`}
               onPointerDown={(event) => {
-                if (event.button !== 0 || drawing || dragging) return
+                if (event.button !== 0 || gesture) return
                 const point = pointAt(event)
-                if (!point || !bitmap) return
+                const drawing = context()
+                if (!point || !bitmap || !drawing) return
                 event.preventDefault()
+                const id = event.pointerId
                 if (tool === "select") {
-                  const context = canvas.current?.getContext("2d")
                   const reach = (event.pointerType === "touch" ? TOUCH_REACH_PX : MOUSE_REACH_PX) * scale()
-                  const grab = context && grabAt(list, selected, point, reach, bitmap, measureWith(context))
-                  setSelected(grab ? grab.index : null)
-                  if (!grab) return
+                  const single = selected.length === 1 ? selected[0] : null
+                  const grab = grabAt(list, single, point, reach, bitmap, measureWith(drawing))
+                  event.currentTarget.setPointerCapture(id)
+                  if (!grab) {
+                    const kept = event.shiftKey ? selected : []
+                    setSelected(kept)
+                    return setGesture({ kind: "box", id, from: point, to: point, kept })
+                  }
+                  const held = selected.includes(grab.index)
+                  if (event.shiftKey && held && grab.handle === "move")
+                    return setSelected(selected.filter((index) => index !== grab.index))
+                  const picked = held ? selected : event.shiftKey ? [...selected, grab.index] : [grab.index]
+                  setSelected(picked)
                   setStyle({ color: list[grab.index].color, size: list[grab.index].size })
-                  event.currentTarget.setPointerCapture(event.pointerId)
-                  setDragging({ id: event.pointerId, grab, from: point, mark: list[grab.index] })
+                  setGesture({ kind: "drag", id, from: point, to: point, grab, indices: picked })
                 } else if (tool === "text") {
                   const box = stage.current?.getBoundingClientRect()
-                  commit(withTyped())
+                  change(withTyped())
                   setTyping({
                     at: point,
                     left: event.clientX - (box?.left ?? 0),
@@ -359,38 +406,32 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
                 } else if (tool === "marker") add({ kind: "marker", ...style, at: point, n: nextMarker(list) })
                 else if (list.length >= MAX_MARKS) toast.error(TOO_MANY_MARKS)
                 else {
-                  event.currentTarget.setPointerCapture(event.pointerId)
-                  setDrawing({ id: event.pointerId, from: point, mark: beginMark(tool, style, point) })
+                  event.currentTarget.setPointerCapture(id)
+                  setGesture({ kind: "draw", id, from: point, mark: beginMark(tool, style, point) })
                 }
               }}
               onPointerMove={(event) => {
                 const point = pointAt(event)
-                if (!point || !bitmap) return
-                if (drawing?.id === event.pointerId)
-                  setDrawing({ ...drawing, mark: extendMark(drawing.mark, drawing.from, point) })
-                else if (dragging?.id === event.pointerId) {
-                  const { grab, from } = dragging
-                  setDragging({ ...dragging, mark: dragMark(list[grab.index], grab.handle, from, point, bitmap) })
-                }
+                if (!point || !bitmap || gesture?.id !== event.pointerId) return
+                if (gesture.kind === "draw")
+                  setGesture({ ...gesture, mark: extendMark(gesture.mark, gesture.from, point) })
+                else setGesture({ ...gesture, to: point })
+                if (gesture.kind === "box") setSelected(boxed(gesture, point, bitmap))
               }}
               onPointerUp={(event) => {
                 const point = pointAt(event)
-                if (drawing?.id === event.pointerId) {
-                  const mark = point ? extendMark(drawing.mark, drawing.from, point) : drawing.mark
-                  setDrawing(null)
+                if (!bitmap || gesture?.id !== event.pointerId) return
+                setGesture(null)
+                if (gesture.kind === "draw") {
+                  const mark = point ? extendMark(gesture.mark, gesture.from, point) : gesture.mark
                   if (drawn(mark)) add(mark)
-                } else if (dragging?.id === event.pointerId && bitmap) {
-                  const { grab, from } = dragging
-                  const mark = point ? dragMark(list[grab.index], grab.handle, from, point, bitmap) : dragging.mark
-                  setDragging(null)
-                  if (point && (point.x !== from.x || point.y !== from.y) && drawn(mark))
-                    commit(list.with(grab.index, mark))
-                }
+                } else if (gesture.kind === "drag") {
+                  const to = point ?? gesture.to
+                  const next = dragged(list, { ...gesture, to }, bitmap)
+                  if ((to.x !== gesture.from.x || to.y !== gesture.from.y) && drawn(next[gesture.grab.index])) change(next)
+                } else if (point) setSelected(boxed(gesture, point, bitmap))
               }}
-              onPointerCancel={() => {
-                setDrawing(null)
-                setDragging(null)
-              }}
+              onPointerCancel={() => setGesture(null)}
               onContextMenu={(event) => event.preventDefault()}
             />
           )}
@@ -407,7 +448,7 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
               onKeyDown={(event) => {
                 if (event.key === "Enter") {
                   event.preventDefault()
-                  commit(withTyped())
+                  change(withTyped())
                   setTyping(null)
                 } else if (event.key === "Escape") {
                   event.preventDefault()

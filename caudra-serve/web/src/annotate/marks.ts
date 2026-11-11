@@ -96,13 +96,7 @@ export function extendMark(mark: Mark, from: Point, to: Point): Mark {
     case "arrow":
       return { ...mark, to }
     case "rect":
-      return {
-        ...mark,
-        x: Math.min(from.x, to.x),
-        y: Math.min(from.y, to.y),
-        width: Math.abs(to.x - from.x),
-        height: Math.abs(to.y - from.y)
-      }
+      return { ...mark, ...spanned(from, to) }
     case "pen":
       return { ...mark, points: addPenPoint(mark.points, to) }
     default:
@@ -254,10 +248,16 @@ export function grabAt(
 
 const within = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value))
 
-function moveMark(mark: Mark, dx: number, dy: number, image: Size): Mark {
-  const box = boxAround(anchors(mark))
-  const x = within(dx, -box.x, image.width - box.x - box.width)
-  const y = within(dy, -box.y, image.height - box.y - box.height)
+/** How far `marks` can move by `dx` and `dy` together before one of them leaves the image. */
+function shiftWithin(marks: Mark[], dx: number, dy: number, image: Size): Point {
+  const box = boxAround(marks.flatMap(anchors))
+  return {
+    x: within(dx, -box.x, image.width - box.x - box.width),
+    y: within(dy, -box.y, image.height - box.y - box.height)
+  }
+}
+
+function shiftMark(mark: Mark, { x, y }: Point): Mark {
   const shift = (point: Point) => ({ x: point.x + x, y: point.y + y })
   switch (mark.kind) {
     case "arrow":
@@ -272,11 +272,20 @@ function moveMark(mark: Mark, dx: number, dy: number, image: Size): Mark {
   }
 }
 
+/** `list` with the marks at `indices` moved together by `dx` and `dy`, stopping as a group at the
+ * image's edge. */
+export function moveMarks(list: Mark[], indices: number[], dx: number, dy: number, image: Size): Mark[] {
+  const moving = indices.map((index) => list[index])
+  if (!moving.length) return list
+  const shift = shiftWithin(moving, dx, dy, image)
+  return list.map((mark, index) => (indices.includes(index) ? shiftMark(mark, shift) : mark))
+}
+
 /** `mark` with `handle` dragged from `from` to `to`, kept inside `image`. */
 export function dragMark(mark: Mark, handle: Handle, from: Point, to: Point, image: Size): Mark {
   const [dx, dy] = [to.x - from.x, to.y - from.y]
   const shifted = (point: Point) => ({ x: within(point.x + dx, 0, image.width), y: within(point.y + dy, 0, image.height) })
-  if (handle === "move") return moveMark(mark, dx, dy, image)
+  if (handle === "move") return shiftMark(mark, shiftWithin([mark], dx, dy, image))
   if (mark.kind === "arrow" && handle === "from") return { ...mark, from: shifted(mark.from) }
   if (mark.kind === "arrow" && handle === "to") return { ...mark, to: shifted(mark.to) }
   if (mark.kind === "rect" && handle !== "from" && handle !== "to") {
@@ -286,14 +295,46 @@ export function dragMark(mark: Mark, handle: Handle, from: Point, to: Point, ima
   return mark
 }
 
-/** `list` without the mark at `index`. Markers after a removed one count down to close the gap. */
-export function removeMark(list: Mark[], index: number): Mark[] {
-  const removed = list[index]
+/** `list` without the marks at `indices`. Markers count down past removed ones to close the gaps. */
+export function removeMarks(list: Mark[], indices: number[]): Mark[] {
+  const removed = indices.flatMap((index) => (list[index]?.kind === "marker" ? [list[index].n] : []))
   return list
-    .filter((_, at) => at !== index)
-    .map((mark) =>
-      removed?.kind === "marker" && mark.kind === "marker" && mark.n > removed.n ? { ...mark, n: mark.n - 1 } : mark
-    )
+    .filter((_, index) => !indices.includes(index))
+    .map((mark) => {
+      if (mark.kind !== "marker") return mark
+      const below = removed.filter((n) => n < mark.n).length
+      return below ? { ...mark, n: mark.n - below } : mark
+    })
+}
+
+/** `list` with copies of the marks at `indices` added on top, `offset` image pixels down and right
+ * where the image has room. Copied markers take the next numbers. */
+export function duplicateMarks(
+  list: Mark[],
+  indices: number[],
+  offset: number,
+  image: Size
+): { list: Mark[]; indices: number[] } {
+  const copies = indices.map((index) => list[index])
+  const shift = shiftWithin(copies, offset, offset, image)
+  let n = nextMarker(list)
+  const added = copies.map((mark) => {
+    const copy = shiftMark(mark, shift)
+    return copy.kind === "marker" ? { ...copy, n: n++ } : copy
+  })
+  return { list: [...list, ...added], indices: added.map((_, index) => list.length + index) }
+}
+
+/** The marks drawn wholly inside `box`, which a selection box picks. */
+export function marksInBox(list: Mark[], box: Box, image: Size, measure: Measure): number[] {
+  const inside = (area: Box) =>
+    area.x >= box.x && area.y >= box.y && area.x + area.width <= box.x + box.width && area.y + area.height <= box.y + box.height
+  return list.flatMap((mark, index) => (inside(outline(mark, image, measure)) ? [index] : []))
+}
+
+/** The box a drag from `from` to `to` spans, whichever way it went. */
+export function spanned(from: Point, to: Point): Box {
+  return { x: Math.min(from.x, to.x), y: Math.min(from.y, to.y), width: Math.abs(to.x - from.x), height: Math.abs(to.y - from.y) }
 }
 
 function area(box: Box) {
