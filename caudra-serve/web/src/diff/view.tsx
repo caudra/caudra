@@ -1,24 +1,33 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react"
+import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { createPortal } from "react-dom"
-import { ChevronDownIcon, ChevronUpIcon } from "lucide-react"
+import { ChevronDownIcon, ChevronUpIcon, InfoIcon, LoaderCircleIcon } from "lucide-react"
 import { Compartment, EditorState, Text } from "@codemirror/state"
 import { EditorView, drawSelection, keymap, lineNumbers } from "@codemirror/view"
 import { history, historyKeymap, indentWithTab } from "@codemirror/commands"
-import { defaultHighlightStyle, syntaxHighlighting, type LanguageSupport } from "@codemirror/language"
-import { oneDarkHighlightStyle } from "@codemirror/theme-one-dark"
+import { syntaxHighlighting, type LanguageSupport } from "@codemirror/language"
 import { getNonce } from "get-nonce"
 
 import { Button } from "@/components/ui/button"
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
 import { cn } from "@/lib/utils"
 import { language } from "@/workbench/language"
 import type { HunkAction } from "@/workbench/schema"
 import { oldNumbers, paintSide, paintUnified, painted, type Handlers } from "./editor"
+import { diffHighlight, diffLanguage } from "./highlight"
 import { HUNK_KEYS, hunkAt } from "./hunk"
-import { diffModel, engineNote, fallbackStructure, fileLine, lineCount, splitLayout, unifiedLayout, withoutFinalBreak, type DiffStructure, type Excerpt, type HunkRef, type MoveLink, type Side } from "./model"
+import { EVEN_SHARE, keepSidesShare, sidesShare, WHOLE } from "./split-setting"
+import { diffModel, engineNote, fallbackStructure, fileLine, splitLayout, unifiedLayout, withoutFinalBreak, type DiffStructure, type Excerpt, type HunkRef, type MoveLink, type Side } from "./model"
 import "./diff.css"
 
-/** Narrower than this, a diff shows unified even when split is chosen. */
-const SPLIT_MIN_WIDTH = 720
+/** Neither side of a split diff gets narrower than this. */
+const SIDE_MIN = "200px"
+const EVEN = `${EVEN_SHARE}%`
+/** A split's group grows with its rows, which the body around it scrolls, and each side scrolls
+ * only sideways, in its editor. */
+const GROUP_STYLE = { height: "auto" }
+const SIDE_STYLE = { overflow: "hidden" }
+export const UPDATING = "Updating diff"
+export const RESIZE_SIDES = "Resize diff sides"
 const LINE_BREAK = /\r?\n/
 const NO_FOLDS: ReadonlySet<string> = new Set()
 const syntaxSlot = new Compartment()
@@ -35,7 +44,7 @@ export type DiffViewProps = {
   structure?: DiffStructure | null
   /** Where the lines of `old` and `next` sit in the file, when they are only an excerpt of it. */
   excerpt?: Excerpt
-  /** Both sides next to each other, where the pane is wide enough. */
+  /** Both sides next to each other, for a pane `useSplitFits` finds wide enough. */
   split?: boolean
   /** As tall as its rows rather than scrolling on its own. */
   fit?: boolean
@@ -43,6 +52,8 @@ export type DiffViewProps = {
   compact?: boolean
   /** Makes the new side editable. */
   onChange?: (text: string) => void
+  /** The server is comparing an edited draft again. */
+  updating?: boolean
   save?: () => void
   /** Controls drawn in each hunk's header, on the new side. */
   hunkActions?: (hunk: HunkRef) => ReactNode
@@ -63,23 +74,11 @@ function subscribeTheme(listener: () => void) {
   return () => observer.disconnect()
 }
 
-function useNarrow(root: RefObject<HTMLElement | null>) {
-  const [narrow, setNarrow] = useState(false)
-  useEffect(() => {
-    const element = root.current
-    if (!element) return
-    const observer = new ResizeObserver(() => setNarrow(element.clientWidth > 0 && element.clientWidth < SPLIT_MIN_WIDTH))
-    observer.observe(element)
-    return () => observer.disconnect()
-  }, [root])
-  return narrow
-}
-
 const theme = EditorView.theme({
   "&": { backgroundColor: "var(--background)", color: "var(--foreground)" },
   ".cm-scroller": { fontFamily: "var(--font-mono)", lineHeight: "1.6" },
-  ".cm-content": { caretColor: "var(--foreground)" },
-  ".cm-gutters": { backgroundColor: "var(--muted)", color: "var(--muted-foreground)", border: "none" },
+  ".cm-content": { caretColor: "var(--foreground)", color: "var(--dv-text)" },
+  ".cm-gutters": { backgroundColor: "var(--background)", color: "var(--dv-number)", border: "none", borderRight: "2px solid var(--background)" },
   ".cm-cursor, .cm-cursor-secondary": { borderLeftColor: "var(--foreground)" },
   "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground": { backgroundColor: "color-mix(in srgb, var(--primary) 25%, transparent)" },
   "&.cm-focused": { outline: "none" },
@@ -98,23 +97,22 @@ const typeOverSelection = EditorView.domEventHandlers({ beforeinput(event, view)
  * and unchanged runs folded, and each hunk under a header. */
 export default function DiffView(props: DiffViewProps) {
   const { path, old, next, fit = false, compact = false, onChange, hunkActions } = props
-  const root = useRef<HTMLDivElement>(null)
   const oldHost = useRef<HTMLDivElement>(null)
   const newHost = useRef<HTMLDivElement>(null)
   const views = useRef<{ old: EditorView | null; new: EditorView | null }>({ old: null, new: null })
   const latest = useRef(props)
   latest.current = props
-  const narrow = useNarrow(root)
-  const mode = props.split && !narrow ? "split" : "unified"
+  const mode = props.split ? "split" : "unified"
+  const sideIds = useId()
   const editable = onChange !== undefined
   const actions = hunkActions !== undefined
   const hunkKeys = props.onHunkKey !== undefined
   const structure = useMemo(() => props.structure ?? fallbackStructure(old, latest.current.next), [props.structure, old, props.structure ? null : next])
-  const model = useMemo(() => diffModel(structure, { old: lineCount(old), new: lineCount(latest.current.next) }, props.excerpt), [structure, old, props.excerpt])
+  const model = useMemo(() => diffModel(structure, { old, new: latest.current.next }, props.excerpt), [structure, old, props.excerpt])
   const [expanded, setExpanded] = useState(NO_FOLDS)
   const [support, setSupport] = useState<LanguageSupport | null>(null)
   const dark = useSyncExternalStore(subscribeTheme, darkClass)
-  const highlighter = dark ? oneDarkHighlightStyle : defaultHighlightStyle
+  const highlighter = diffHighlight(dark)
   const [slots, setSlots] = useState<ReadonlyMap<number, HTMLElement>>(new Map())
   const [change, setChange] = useState(-1)
   const shown = useRef({ model, mode, change, deleted: [] as { before: number; old: { start: number; end: number } }[] })
@@ -160,7 +158,7 @@ export default function DiffView(props: DiffViewProps) {
   useEffect(() => {
     setSupport(null)
     let disposed = false
-    void language(path).then(loaded => { if (!disposed) setSupport(loaded) })
+    void language(path).then(loaded => { if (!disposed) setSupport(loaded && diffLanguage(loaded)) })
     return () => { disposed = true }
   }, [path])
 
@@ -237,22 +235,39 @@ export default function DiffView(props: DiffViewProps) {
   }, [model, expanded, mode, old, oldTree, highlighter, actions, path, editable, props.excerpt])
 
   const note = engineNote(structure.engine)
+  const noteLine = note && <p role="note" className={cn("flex items-center gap-1.5 text-xs text-muted-foreground", compact && "border-b px-2 py-1")}>
+    <InfoIcon aria-hidden className="size-3.5 shrink-0" />{note}
+  </p>
   const changes = model.changes.length
-  return <div ref={root} role="region" aria-label={`Diff for ${path}`} data-layout={mode} className={cn("dv flex min-w-0 flex-col", !fit && "min-h-0 flex-1")}>
+  const sides = { old: `${sideIds}old`, new: `${sideIds}new` }
+  const share = useMemo(() => mode === "split" ? sidesShare() : 0, [mode])
+  return <div role="region" aria-label={`Diff for ${path}`} data-layout={mode} className={cn("dv flex min-w-0 flex-col", !fit && "min-h-0 flex-1")}>
     {!compact && <div className="flex min-h-11 shrink-0 flex-wrap items-center gap-2 border-b px-2 text-xs text-muted-foreground">
       {structure.badge && <span className="rounded border px-1.5 py-0.5">{structure.badge}</span>}
       <span className="font-mono"><span className="dv-stat-added">+{structure.stat.added}</span> <span className="dv-stat-removed">-{structure.stat.removed}</span></span>
-      {note && <span role="note">{note}</span>}
+      {noteLine}
       <span className="flex-1" />
+      {editable && <span role="status" className={cn("flex items-center gap-1", !props.updating && "invisible")}>
+        <LoaderCircleIcon aria-hidden className="size-3.5 animate-spin motion-reduce:animate-none" />{UPDATING}
+      </span>}
       <span aria-live="polite">{changes === 0 ? "No changes" : change < 0 ? `${changes} change${changes === 1 ? "" : "s"}` : `Change ${change + 1} of ${changes}`}</span>
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Previous change" title="Previous change (Shift+Alt+F5)" disabled={change <= 0} onClick={() => go(-1)}><ChevronUpIcon /></Button>
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Next change" title="Next change (Alt+F5)" disabled={change >= changes - 1} onClick={() => go(1)}><ChevronDownIcon /></Button>
     </div>}
+    {compact && noteLine}
     <div className={cn("dv-body", !fit && "min-h-0 flex-1 overflow-auto overscroll-contain")}>
-      <div className={mode === "split" ? "dv-split" : "dv-unified"}>
-        {mode === "split" && <div ref={oldHost} className="dv-side" />}
-        <div ref={newHost} className="dv-side" />
-      </div>
+      {mode === "split"
+        ? <ResizablePanelGroup
+          orientation="horizontal"
+          style={GROUP_STYLE}
+          defaultLayout={{ [sides.old]: share, [sides.new]: WHOLE - share }}
+          onLayoutChanged={(layout, { requestedLayout }) => keepSidesShare((requestedLayout ?? layout)[sides.old])}
+        >
+          <ResizablePanel id={sides.old} defaultSize={EVEN} minSize={SIDE_MIN} style={SIDE_STYLE}><div ref={oldHost} className="dv-side" /></ResizablePanel>
+          <ResizableHandle aria-label={RESIZE_SIDES} />
+          <ResizablePanel id={sides.new} minSize={SIDE_MIN} style={SIDE_STYLE}><div ref={newHost} className="dv-side" /></ResizablePanel>
+        </ResizablePanelGroup>
+        : <div ref={newHost} className="dv-side" />}
     </div>
     {hunkActions && [...slots].map(([index, slot]) => model.hunks[index] && createPortal(hunkActions(model.hunks[index]), slot, String(index)))}
   </div>

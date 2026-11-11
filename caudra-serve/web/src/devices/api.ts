@@ -1,5 +1,6 @@
 import { z } from "zod"
 
+import { pairInterfaceSchema } from "@/lib/pair-interface"
 import { qrSchema } from "@/lib/qr"
 import { DEVICE_TOKEN, refusalOf, type Fetch, type TokenStorage } from "@/store/shell"
 
@@ -32,18 +33,14 @@ export interface Device {
 }
 
 export const devicePairingSchema = z.object({
-  /** One link for each address another device reaches the server at, all
-   * with the same single-use code. */
-  links: z
-    .array(
-      z.object({
-        url: z.string(),
-        qr: qrSchema,
-      })
-    )
-    .min(1),
+  /** A link at each address the server answers at, the likeliest first and
+   * loopback last, all with the same single-use code. */
+  links: z.array(pairInterfaceSchema.extend({ url: z.string(), qr: qrSchema })).min(1),
   /** UTC milliseconds. */
   expires_at: z.number().int().nonnegative(),
+  /** Why no other device reaches the server, and how to rebind it, when
+   * every link is on loopback. */
+  advice: z.string().optional(),
 })
 
 export type DevicePairing = z.infer<typeof devicePairingSchema>

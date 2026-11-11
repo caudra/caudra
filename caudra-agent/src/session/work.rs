@@ -9,6 +9,7 @@
 //! runtime deps, [`SaveResponder`] answers a `SaveSession`, and [`PlanEntry`] says whether a
 //! move into plan mode stops the session's work.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -99,17 +100,37 @@ pub struct ObservedSession {
 
 /// The client that shows a session and observes what its automations see itself: the session
 /// leaves the observing to it, holds the automation events for it, and starts a `next` delivery's
-/// turn only while it says the session may take one. Strangler step: RT6 projects it.
+/// turn only while it says the session may take one, and no other controller holds it.
 #[derive(Default)]
 pub struct ClientAutomations {
     ready: AtomicBool,
+    held_by: StdMutex<HashSet<CaudraId>>,
     changed: Event,
 }
 
 impl ClientAutomations {
-    /// Whether a delivery's turn may start, as the client last said.
+    /// Whether a delivery's turn may start, as the client and every other controller last said.
     pub fn ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
+            && self
+                .held_by
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+    }
+
+    /// Says for `controller`, other than the client, whether a delivery's turn may start.
+    pub fn hold(&self, controller: CaudraId, ready: bool) {
+        let mut held_by = self.held_by.lock().unwrap_or_else(PoisonError::into_inner);
+        let changed = if ready {
+            held_by.remove(&controller)
+        } else {
+            held_by.insert(controller)
+        };
+        drop(held_by);
+        if changed {
+            self.changed.notify(usize::MAX);
+        }
     }
 
     /// Says whether a delivery's turn may start: the session took its turn in as far as the

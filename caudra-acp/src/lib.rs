@@ -81,6 +81,7 @@ pub use auth::{AcpAccounts, check_credentials};
 pub use claims::{Activity, IdleClose, WorktreeClaim};
 pub use errors::still_stopping_notice;
 pub use lifecycle::STOP_WITHIN;
+pub use native::HostLua;
 pub use outbound::ConnectionId;
 pub use owner::{AttachedSession, NativeAttachment, NativeReads, SessionView, StopFence};
 pub use ownership::{NewSession, NewSessionError, OwnerModel};
@@ -137,6 +138,9 @@ pub struct AcpRuntime {
     /// Where a session spawned here records its file changes.
     pub change_stores: ChangeStores,
     pub prompt_slots: Arc<ResolvedSlots>,
+    /// Runs what only the session's own plugins run for a controller across a link. Without
+    /// it the host refuses those asks.
+    pub host_lua: Option<Arc<dyn HostLua>>,
     /// Built from this session's own config, so one project's `builtin_skills.pstack` never
     /// reaches another session's profiles.
     pub prompt_profiles: Arc<PromptProfileCatalog>,

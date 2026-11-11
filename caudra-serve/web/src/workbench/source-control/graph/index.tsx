@@ -12,16 +12,14 @@ import type { GitRefs, GraphQuery, RangeFiles } from "../../schema"
 import { worktreeRefOf } from "../../use-worktree"
 import { FileViewAction, GRAPH_VIEW, useFileView, viewLabel } from "../file-view"
 import { changeRows, syncState, toggled, type ChangeRow } from "../model"
-import { Action, INDENT, Section } from "../parts"
+import { Action, Section } from "../parts"
 import { gitMoved, remoteActions, type GitRunner } from "../use-git"
 import { useInWorktree } from "../working-tree"
 import { changesetFiles, changesetOf, commitActions, fileCommands, type Changeset } from "./actions"
 import { laneLines, LANE_WIDTH, ROW_HEIGHT, type RowGraph } from "./lanes"
-import { CommitFileRow, CommitFolderRow, CommitRow, GRAPH_ROW, inHoverCard, Lanes, ShallowNotice, type LaneLines } from "./row"
+import { CommitFileRow, CommitFolderRow, CommitRow, FILE_INDENT, GRAPH_ROW, inHoverCard, Lanes, ShallowNotice, type LaneLines } from "./row"
 import { AUTO_SOURCE, SourceMenu } from "./source-menu"
 import { itemGraph, OVERSCAN, useGraph, type GraphCommit, type GraphItem } from "./use-graph"
-
-const FILE_INDENT = 12
 
 type Detail = RangeFiles | { error: string }
 type Line =
@@ -140,8 +138,8 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
               detail={line.changeset ? detailOf(details[line.changeset.key]) : undefined} loadDetail={() => { if (line.changeset) loadDetail(line.changeset) }}
               actions={line.item.commit ? lineActions(line.item.commit) : undefined} />
               : line.kind === "change" ? line.row.kind === "file"
-                ? <CommitFileRow row={line.row} lanes={line.lanes} indent={FILE_INDENT + line.row.depth * INDENT} commands={fileCommands(openInTab, worktreeRefOf(worktree), line.changeset, present)} />
-                : <CommitFolderRow row={line.row} lanes={line.lanes} indent={FILE_INDENT + line.row.depth * INDENT} toggle={() => toggleFolder(line.changeset.key, line.row.path)} />
+                ? <CommitFileRow row={line.row} lanes={line.lanes} tree={tree} commands={fileCommands(openInTab, worktreeRefOf(worktree), line.changeset, present)} />
+                : <CommitFolderRow row={line.row} lanes={line.lanes} toggle={() => toggleFolder(line.changeset.key, line.row.path)} />
               : line.kind === "note" ? <div className={`${GRAPH_ROW} h-[22px] text-xs text-muted-foreground`}><Lanes {...line.lanes} /><span style={{ width: FILE_INDENT }} />{line.text}</div>
               : <div role="status" className="flex h-[22px] items-center gap-2 px-3 text-xs text-muted-foreground"><span className="h-2 w-24 animate-pulse rounded bg-muted" />Loading more…</div>}
           </div>

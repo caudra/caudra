@@ -8,10 +8,13 @@ use std::time::Duration;
 
 use caudra_agent::AgentMode;
 use caudra_agent::StoredSession;
+use caudra_agent::session::control::{ControlReply, ModeModel, SessionCommand};
 use caudra_providers::model::Model;
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
-use caudra_storage::sessions::{PermissionMode, SessionDatabase, SessionLease, hold_lease_catalog};
+use caudra_storage::sessions::{
+    PermissionMode, SessionDatabase, SessionLease, StoredMode, hold_lease_catalog,
+};
 use flume::{Receiver, Sender};
 use serde_json::{Value, json};
 use smol::{Timer, future};
@@ -25,6 +28,7 @@ use crate::claims::SESSION_CLOSED_METHOD;
 use crate::errors::{NOT_SERVED, NOT_SERVED_KIND};
 use crate::fork::NO_HANDOFF;
 use crate::lifecycle::{STOP_WITHIN, StartStep};
+use crate::methods::{MODE_BUILD, MODE_PLAN};
 use crate::owner::NativeAttachment;
 use crate::ownership::NewSessionError;
 use crate::policy::{ConnectionPolicy, NEW_SESSIONS_OFF, OUTSIDE_ROOTS};
@@ -49,6 +53,7 @@ const STILL_LEASED: &str = "a released session is free to lease once the release
 const STORED_UNKNOWN: &str = "a stored session no tab serves answers as one never stored";
 const NEVER_ASKED: &str = "a refused session never reaches the front end";
 const TAB_MODE: &str = "a client's prompt to a tab's session runs in the tab's mode";
+const SWITCH_TOLD_ONCE: &str = "a tab's clients hear each mode the tab switches to once";
 const UNATTACHED: &str = "a client a refused load left unattached prompts as a stranger does";
 const PLAN_FILE: &str = "plan.md";
 const CLIENT_PROMPT: &str = "now rename bar to baz";
@@ -434,6 +439,64 @@ fn a_client_prompt_runs_in_the_tabs_mode(published: bool, switched: Option<bool>
 
         assert!(answered.get("result").is_some(), "{answered}");
         assert_eq!(ran, mode(switched.unwrap_or(published)), "{TAB_MODE}");
+    });
+}
+
+/// Switches the tab to Plan, or back to Build, as its toggle does: the tab's runtime selects
+/// the mode, and the tab follows it.
+fn toggle(attachment: &NativeAttachment, publication: &mut Publication, cwd: &Path, plan: bool) {
+    let (mode, stored) = if plan {
+        (AgentMode::Plan(cwd.join(PLAN_FILE)), StoredMode::Plan)
+    } else {
+        (AgentMode::Build, StoredMode::Build)
+    };
+    let (reply, selected) = ControlReply::channel();
+    attachment
+        .control
+        .request(
+            SessionCommand::SetMode {
+                mode: stored,
+                plan: mode.plan_target(),
+                model: ModeModel::Kept,
+                reply,
+            }
+            .into(),
+        )
+        .unwrap();
+    selected.recv_timeout(FRAME_TIMEOUT).unwrap().unwrap();
+    publication.follow_mode(mode);
+}
+
+/// The mode `frame` tells a client the session switched to.
+fn told_mode(frame: &Value) -> Option<&str> {
+    (update_kind(frame) == Some(updates::CURRENT_MODE))
+        .then(|| frame["params"]["update"]["currentModeId"].as_str())
+        .flatten()
+}
+
+/// Each switch of a published tab reaches its clients once, as the mode the tab's runtime
+/// selected.
+#[test]
+fn a_tab_switch_tells_its_clients_the_mode_once() {
+    super::isolated(|| {
+        let host = Host::for_tabs(None, None);
+        let mut client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (session, lease) = held(&cwd);
+        let sid = json!(session.id.to_string());
+        let attachment = attach(&host, &session, &lease, &cwd).unwrap();
+        let mut publication = publish(&host, session.id);
+        client.load(&sid, &cwd);
+
+        toggle(&attachment, &mut publication, &cwd, true);
+        toggle(&attachment, &mut publication, &cwd, false);
+        let frames = client.until(|frame| told_mode(frame) == Some(MODE_BUILD));
+        drop(publication);
+        smol::block_on(attachment.session.unwrap().close());
+        host.shutdown();
+
+        let told: Vec<&str> = frames.iter().filter_map(told_mode).collect();
+        assert_eq!(told, [MODE_PLAN, MODE_BUILD], "{SWITCH_TOLD_ONCE}");
     });
 }
 

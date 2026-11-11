@@ -14,6 +14,7 @@ mod linked;
 mod lists;
 mod policy;
 mod registry;
+mod relay;
 mod routing;
 #[cfg(test)]
 mod tests;
@@ -23,10 +24,13 @@ use std::io;
 use std::mem;
 use std::path::Path;
 use std::process;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{
     Counter, Hello, Holder, Inventory, InventorySession, Message, Policy, ProcessKind,
 };
@@ -34,8 +38,8 @@ use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::{INVITATION_TTL, Invitations};
 use caudra_link::transport::{Frames, VerifiedLocalFrames};
 use caudra_link::{
-    Acceptor, CloseCode, HubAuthenticator, Invitation, Link, LinkError, LinkOptions, NodeIdentity,
-    PublicIdentity, Session, WIRE_VERSION,
+    Acceptor, ChannelKind, CloseCode, Driver, HubAuthenticator, Invitation, Link, LinkError,
+    LinkOptions, NodeIdentity, PublicIdentity, Session, WIRE_VERSION,
 };
 use caudra_storage::id::CaudraId;
 use caudra_terminal_host::status::{BlockKind, PaneState};
@@ -59,6 +63,8 @@ pub(crate) use api::{
 };
 use api::{PolicyView, SessionCounts};
 pub use caudra_link::control::NodeLabel;
+pub(crate) use channels::HostedSessions;
+use channels::NativeHost;
 pub use command::{
     NO_HUB_LINE, NO_NODES_LINE, NODE_PAIR_LINE, SHELL_HISTORY_LINE, invite_node, node_lines,
     revoke_node,
@@ -209,6 +215,8 @@ struct Announced {
     pid: u32,
     state: Option<PaneState>,
     offline: bool,
+    /// The node's own store saved it, as the node told.
+    saved: bool,
 }
 
 /// A node with the processes it has linked, newest last, and the sessions
@@ -246,6 +254,11 @@ pub(crate) struct LinkHub {
     seen_at_stop: Mutex<Vec<(String, u64)>>,
     /// Numbers each fetch of a node's lists.
     fetches: AtomicU64,
+    /// The server's own host, which joins native channels to its sessions.
+    own: OnceLock<NativeHost>,
+    /// Starts the hub's end of each link on a clock that stands still.
+    #[cfg(test)]
+    still_clocks: AtomicBool,
 }
 
 impl LinkHub {
@@ -277,6 +290,9 @@ impl LinkHub {
             stop,
             seen_at_stop: Mutex::default(),
             fetches: AtomicU64::default(),
+            own: OnceLock::new(),
+            #[cfg(test)]
+            still_clocks: AtomicBool::default(),
         })
     }
 
@@ -319,6 +335,25 @@ impl LinkHub {
         self.acceptor.accept_local(frames, true).await
     }
 
+    /// Starts the hub's end of each later link on a clock that stands still,
+    /// so no deadline such a link sets passes by itself.
+    #[cfg(test)]
+    pub(crate) fn hold_link_clocks(&self) {
+        self.still_clocks.store(true, Ordering::Relaxed);
+    }
+
+    fn start_link(
+        &self,
+        session: Session,
+        options: LinkOptions,
+    ) -> caudra_link::Result<(Link, Driver)> {
+        #[cfg(test)]
+        if self.still_clocks.load(Ordering::Relaxed) {
+            return caudra_link::testing::start_with_still_clock(session, options);
+        }
+        Link::start(session, options)
+    }
+
     /// Serves the link `session` opened until it ends or the server stops.
     /// The sessions it announced stay, offline, once it goes.
     pub(crate) async fn serve(self: Arc<Self>, session: Session) {
@@ -333,9 +368,9 @@ impl LinkHub {
         let options = LinkOptions {
             hello: self.hello.clone(),
             link_epoch: Counter(epoch),
-            authorize: Arc::new(|_| Err(LinkError::Closed(CloseCode::PolicyDenied))),
+            authorize: Arc::new(relay::native_only),
         };
-        let (link, driver) = match Link::start(session, options) {
+        let (link, driver) = match self.start_link(session, options) {
             Ok(started) => started,
             Err(error) => {
                 tracing::warn!(node = %id, %error, "a link did not start");
@@ -348,7 +383,10 @@ impl LinkHub {
             Ok(negotiated) => {
                 let instance = negotiated.peer.instance.clone();
                 if self.attach(&id, kind, epoch, &negotiated.peer, &link).await {
-                    self.listen(&id, &instance, &link).await;
+                    tokio::select! {
+                        () = self.listen(&id, &instance, &link) => {}
+                        () = self.open_channels(&id, kind, &link) => {}
+                    }
                 }
                 Some(instance)
             }
@@ -504,19 +542,22 @@ impl LinkHub {
         self.linked()
             .iter()
             .flat_map(|(id, node)| {
-                node.sessions.iter().map(|(&session, announced)| {
-                    SessionStatus::held(
-                        session,
-                        HeldBy {
-                            node: id.clone(),
-                            instance: announced.holder.instance.to_string(),
-                            kind: announced.holder.kind.clone(),
-                            pid: announced.pid,
-                        },
-                        announced.state,
-                        announced.offline,
-                    )
-                })
+                node.sessions
+                    .iter()
+                    .map(|(&session, announced)| SessionStatus {
+                        saved: announced.saved,
+                        ..SessionStatus::held(
+                            session,
+                            HeldBy {
+                                node: id.clone(),
+                                instance: announced.holder.instance.to_string(),
+                                kind: announced.holder.kind.clone(),
+                                pid: announced.pid,
+                            },
+                            announced.state,
+                            announced.offline,
+                        )
+                    })
             })
             .collect()
     }
@@ -656,7 +697,13 @@ impl LinkHub {
                     })
                 }
                 Ok(Message::Status { session, state, .. }) => {
-                    self.tell(id, instance, &session, &state);
+                    self.tell(id, instance, &session, |announced| {
+                        announced.state = parse_state(&state);
+                    });
+                    Ok(())
+                }
+                Ok(Message::Saved { session }) => {
+                    self.tell(id, instance, &session, |announced| announced.saved = true);
                     Ok(())
                 }
                 Ok(Message::Changed {
@@ -721,12 +768,12 @@ impl LinkHub {
         };
         let pid = attached.pid;
         let listed_before = listed(&node.sessions);
-        let mut kept: BTreeMap<CaudraId, Option<PaneState>> = BTreeMap::new();
+        let mut kept: BTreeMap<CaudraId, (Option<PaneState>, bool)> = BTreeMap::new();
         let instances = &node.instances;
         node.sessions.retain(|session, announced| {
             let theirs = announced.holder.instance == *instance;
             if theirs {
-                kept.insert(*session, announced.state);
+                kept.insert(*session, (announced.state, announced.saved));
             }
             let gone = !instances
                 .iter()
@@ -740,13 +787,15 @@ impl LinkHub {
             let Ok(session) = announced.session.parse::<CaudraId>() else {
                 continue;
             };
+            let (state, saved) = kept.get(&session).copied().unwrap_or_default();
             node.sessions.insert(
                 session,
                 Announced {
                     holder: announced.holder,
                     pid,
-                    state: kept.get(&session).copied().flatten(),
+                    state,
                     offline: false,
+                    saved,
                 },
             );
         }
@@ -761,7 +810,8 @@ impl LinkHub {
         self.changed.notify_one();
     }
 
-    fn tell(&self, id: &str, instance: &Locator, session: &str, state: &str) {
+    /// Notes what `instance` of node `id` told of a session it announced.
+    fn tell(&self, id: &str, instance: &Locator, session: &str, told: impl FnOnce(&mut Announced)) {
         let Ok(session) = session.parse::<CaudraId>() else {
             return;
         };
@@ -771,7 +821,7 @@ impl LinkHub {
             .and_then(|node| node.sessions.get_mut(&session))
             .filter(|session| session.holder.instance == *instance)
         {
-            announced.state = parse_state(state);
+            told(announced);
         }
         self.changed.notify_one();
     }
@@ -899,8 +949,8 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
         pid: process::id(),
         app_version: VERSION.to_owned(),
         link_versions: BTreeSet::from([WIRE_VERSION]),
-        native_version: None,
-        features: BTreeSet::new(),
+        native_version: Some(NATIVE_PROTOCOL_VERSION),
+        features: BTreeSet::from([ChannelKind::Native.as_str().to_owned()]),
         required_features: BTreeSet::new(),
         policy: Policy::default(),
         label: None,

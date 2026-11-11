@@ -6,15 +6,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwap;
 use caudra_acp::{AttachedSession, NativeAttachment, NativeReads, Open, StopFence, TabParams};
 use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::{BackgroundTasks, BackgroundTransition};
 use caudra_agent::context::{ContextKey, ContextStore};
-use caudra_agent::headless::{
-    ClientImplement, InteractiveRun, RunStarts, SessionShares, SubmissionRefusal,
-};
+use caudra_agent::headless::{InteractiveRun, RunStarts, SessionShares, SubmissionRefusal};
 use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::changes::ReconcileReport;
 pub(crate) use caudra_agent::session::control::AgentCommand;
@@ -152,8 +150,6 @@ pub(crate) struct AgentHandles {
     /// transcript.
     pub(crate) restored: RestoredInterruption,
     pub(crate) task_host: Option<Arc<WorkflowHostContext>>,
-    /// What the app made of the plan a run chose to implement, as it decided it.
-    client_implement: Arc<ArcSwapOption<ClientImplement>>,
     /// Whether a `next` delivery may take its turn, as the app last said.
     client_automations: Arc<ClientAutomations>,
     session_id: CaudraId,
@@ -252,7 +248,6 @@ struct Attaching {
     mcp_handle: Option<McpHandle>,
     mcp_config_errors: McpConfigErrors,
     turn_gate: CaudraId,
-    client_implement: Arc<ArcSwapOption<ClientImplement>>,
     client_automations: Arc<ClientAutomations>,
     submission_refusal: Arc<Mutex<Option<SubmissionRefusal>>>,
     run_starts: flume::Receiver<InteractiveRun>,
@@ -266,10 +261,8 @@ struct Attaching {
 impl Attaching {
     fn new(tab: &mut TabParams, mcp_config_errors: McpConfigErrors) -> Self {
         let mcp_handle = tab.mcp.as_ref().and_then(|mcp| mcp.opened.handle.clone());
-        let client_implement = Arc::<ArcSwapOption<ClientImplement>>::default();
-        tab.runtime.client_implement = Some(Arc::clone(&client_implement));
         let turn_gate = CaudraId::generate();
-        tab.runtime.goal_gate = Some(turn_gate);
+        tab.runtime.controller = Some(turn_gate);
         let client_automations = Arc::<ClientAutomations>::default();
         tab.runtime.client_automations = Some(Arc::clone(&client_automations));
         let submission_refusal = Arc::<Mutex<Option<SubmissionRefusal>>>::default();
@@ -291,7 +284,6 @@ impl Attaching {
             mcp_handle,
             mcp_config_errors,
             turn_gate,
-            client_implement,
             client_automations,
             submission_refusal,
             run_starts,
@@ -309,7 +301,6 @@ impl Attaching {
             mcp_handle,
             mcp_config_errors,
             turn_gate,
-            client_implement,
             client_automations,
             submission_refusal,
             run_starts,
@@ -384,7 +375,6 @@ impl Attaching {
             restored,
             task_host: shares.task_host.clone(),
             shares,
-            client_implement,
             client_automations,
             session_id,
             background_wake,
@@ -712,7 +702,10 @@ impl AgentHandles {
             self.goal.adopt(&app.state.goal);
         }
         app.state.goal = self.goal.clone();
-        app.implement_handoff = Some(Arc::clone(&self.client_implement));
+        let (queue, controller) = (self.queue.clone(), self.turn_gate);
+        app.implement_handoff = Some(Arc::new(move |decided| {
+            queue.decide_implement(controller, decided);
+        }));
         if let Some(autopilot) = &self.autopilot {
             app.state.autopilot = autopilot.clone();
         }

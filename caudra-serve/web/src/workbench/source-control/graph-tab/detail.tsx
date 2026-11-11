@@ -10,7 +10,7 @@ import type { RangeFiles } from "../../schema"
 import { OpenOnHostButton } from "../commit-detail"
 import { FileViewAction, GRAPH_VIEW, useFileView } from "../file-view"
 import { changeRows, changeTitle, toggled } from "../model"
-import { Action, Chevron, FileName, INDENT, StatusLetter } from "../parts"
+import { Action, Chevron, ChevronSpace, FileName, Indent, StatusLetter } from "../parts"
 import { changesetFiles, type Changeset, type FileCommands } from "../graph/actions"
 import { relativeTime } from "../graph/format"
 import { paint } from "../graph/lanes"
@@ -20,6 +20,10 @@ import type { GraphItem } from "../graph/use-graph"
 const URL_PATTERN = /(https?:\/\/[^\s<>()]+)/
 /** What a parent past a shallow clone's edge reads, in place of a link. */
 export const NOT_CLONED = "(not in this shallow clone)"
+/** A changed-file row's `gap-1`, in pixels. */
+const FILE_GAP = 4
+/** Where a changed-file row's indent starts, which with `FILE_GAP` puts the first chevron 12px in. */
+const FILE_START = 8
 
 type Detail = { kind: "loading" } | { kind: "error"; error: string } | { kind: "ready"; detail: RangeFiles }
 
@@ -155,7 +159,9 @@ function Files({ detail, commands, view }: { detail: RangeFiles; commands: FileC
         ? <CommitFileMenu key={row.path} file={row} commands={commands}>
           <div role="listitem" tabIndex={0} title={changeTitle(row)} aria-label={`${row.path}, ${row.status}`} onClick={() => commands.openChanges(row, false)} onDoubleClick={() => commands.openChanges(row, true)}
             onKeyDown={event => { if (event.key === "Enter") commands.openChanges(row, true) }}
-            className="group/row flex h-[22px] w-full min-w-0 cursor-default items-center gap-1.5 pr-3 text-left outline-none hover:bg-accent focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring" style={{ paddingLeft: 12 + row.depth * INDENT }}>
+            className="group/row flex h-[22px] w-full min-w-0 cursor-default items-center gap-1 pr-3 text-left outline-none hover:bg-accent focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring">
+            <Indent depth={row.depth} start={FILE_START} gap={FILE_GAP} />
+            {tree && <ChevronSpace />}
             <FileTypeIcon path={row.path} />
             <FileName row={row} />
             <span className="flex-1" />
@@ -165,7 +171,8 @@ function Files({ detail, commands, view }: { detail: RangeFiles; commands: FileC
           </div>
         </CommitFileMenu>
         : <button key={row.path} role="listitem" aria-expanded={row.open} title={row.path} onClick={() => setClosed(previous => toggled(previous, row.path))}
-          className="flex h-[22px] w-full min-w-0 cursor-default items-center gap-1 pr-3 text-left hover:bg-accent" style={{ paddingLeft: 12 + row.depth * INDENT }}>
+          className="flex h-[22px] w-full min-w-0 cursor-default items-center gap-1 pr-3 text-left hover:bg-accent">
+          <Indent depth={row.depth} start={FILE_START} gap={FILE_GAP} />
           <Chevron open={row.open} /><FileTypeIcon path={row.path} folder open={row.open} /><span className="truncate">{row.name}</span>
         </button>)}
     </div>

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwap;
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::{ModelPolicy, SnapshotsConfig};
 use caudra_providers::Timeouts;
@@ -14,7 +14,7 @@ use flume::Sender;
 
 #[cfg(debug_assertions)]
 use super::PickHold;
-use super::{AdoptionPolicy, ClientImplement, RemoteEnvironment, RunStarts, SubmissionRefusal};
+use super::{AdoptionPolicy, RemoteEnvironment, RunStarts, SubmissionRefusal};
 use crate::agent::change_recording::RecorderSlot;
 use crate::autopilot::AutopilotHandle;
 use crate::decisions::Decisions;
@@ -133,10 +133,6 @@ pub struct TabRuntime {
     /// Where the session reports a delivery save that failed or recovered and work that failed
     /// to stop, which a tab tells its user.
     pub delivery_reports: Option<Sender<DeliveryReport>>,
-    /// What the client made of the plan its last run chose to implement, which the runtime
-    /// waits for before it implements: the client checks and captures the plan, and leaves plan
-    /// mode as the run starts. Strangler step: RT5-10 deletes it.
-    pub client_implement: Option<Arc<ArcSwapOption<ClientImplement>>>,
     /// The client that observes what the session's automations see itself, and says when a
     /// `next` delivery may take a turn.
     pub client_automations: Option<Arc<ClientAutomations>>,
@@ -155,9 +151,10 @@ pub struct TabRuntime {
     /// When a mode selection takes over: a tab leaves the runs nobody prompted in the mode in
     /// force and calls off none of them.
     pub mode_adoption: AdoptionPolicy,
-    /// The front end whose goal runs wait until it first says whether runs nobody prompted may
-    /// go, as by then it bound the session and put its mode in force.
-    pub goal_gate: Option<CaudraId>,
+    /// The front end that opens the session as its controller: its goal runs wait until it
+    /// first says whether runs nobody prompted may go, as by then it bound the session and put
+    /// its mode in force, and it decides what the session implements from the start.
+    pub controller: Option<CaudraId>,
     /// What only the front end knows of whether the session's peer may take messages and work.
     pub peer_hold: Option<PeerHold>,
     /// The hold a test arms to act between the session picking its next run and arming it.

@@ -203,7 +203,7 @@ use caudra_agent::autopilot::{ActionName, DecisionKind};
 use caudra_agent::background::{BackgroundTasks, ShellSnapshot};
 use caudra_agent::commits::repo;
 use caudra_agent::context::{ContextKey, ContextSnapshot, ContextStore};
-use caudra_agent::headless::{ClientImplement, InteractiveRun};
+use caudra_agent::headless::InteractiveRun;
 use caudra_agent::learning::LearnerHandle;
 use caudra_agent::mentions;
 use caudra_agent::permissions::{AutopilotNote, PermissionManager, PermissionPolicyError};
@@ -211,8 +211,8 @@ use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::RunCancels;
 use caudra_agent::session::control::{
-    ClientSpend, ControlError, ControlReply, GoalRequest, RunControl, SessionCommand,
-    SessionControl, SessionModel, UnsupportedControl,
+    ClientImplement, ClientSpend, ControlError, ControlReply, GoalRequest, RunControl,
+    SessionCommand, SessionControl, SessionModel, UnsupportedControl,
 };
 use caudra_agent::tools::ToolAudience;
 use caudra_agent::tools::native::plan::{self, PlanTarget};
@@ -540,6 +540,9 @@ struct ToolsPreviewCache {
     snapshot: Option<Arc<ContextSnapshot>>,
 }
 
+/// Hands the session what the app made of the plan a run chose to implement.
+pub(crate) type ImplementHandoff = Arc<dyn Fn(ClientImplement) + Send + Sync>;
+
 pub struct App {
     pub(super) chats: Vec<Chat>,
     pub(super) active_chat: usize,
@@ -801,8 +804,8 @@ pub struct App {
     /// The implement handoff autopilot chose, with the run that chose it. It
     /// is decided once that run is done, and any other run's end drops it.
     autopilot_implement: Option<(u64, u32)>,
-    /// Where the session reads what the app made of the plan a run chose to implement.
-    pub(crate) implement_handoff: Option<Arc<ArcSwapOption<ClientImplement>>>,
+    /// Replies to the session on the plan a run chose to implement, as the app decided it.
+    pub(crate) implement_handoff: Option<ImplementHandoff>,
     /// The plan the session implements next, shown as its run starts.
     implementing: Option<PlanSnapshot>,
     /// Decisions autopilot announced and has not made yet, by seq. A

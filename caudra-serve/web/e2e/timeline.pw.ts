@@ -75,10 +75,11 @@ test("structured cards, highlighted markdown, diagrams and find survive replay",
     animations: "disabled"
   })
   if (info.project.name === "desktop") {
-    await page.getByRole("button", { name: "Split", exact: true }).first().click()
-    await expect(page.getByRole("button", { name: "Unified", exact: true }).first()).toBeVisible()
+    const split = page.getByRole("radiogroup", { name: "Diff layout", exact: true }).first().getByRole("radio", { name: "Split", exact: true })
+    await split.click()
+    await expect(split).toHaveAttribute("aria-checked", "true")
   } else {
-    await expect(page.getByRole("button", { name: "Split", exact: true })).toHaveCount(0)
+    await expect(page.getByRole("radiogroup", { name: "Diff layout", exact: true })).toHaveCount(0)
   }
   const groups = page.getByTestId("work-group")
   for (const group of await groups.all()) {

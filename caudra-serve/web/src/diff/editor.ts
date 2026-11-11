@@ -1,12 +1,12 @@
 import { RangeSet, StateEffect, StateField, type Range, type Text } from "@codemirror/state"
-import { Decoration, EditorView, GutterMarker, WidgetType, gutter, type DecorationSet } from "@codemirror/view"
+import { Decoration, EditorView, GutterMarker, WidgetType, gutter, gutterLineClass, gutterWidgetClass, lineNumberWidgetMarker, type DecorationSet } from "@codemirror/view"
 import type { Tree } from "@lezer/common"
 import { highlightTree, type Highlighter } from "@lezer/highlight"
 
-import type { DiffModel, HunkRef, Lines, MoveLink, Side, SideLayout, UnifiedLayout } from "./model"
+import type { DiffModel, HunkRef, LineKind, Lines, MoveLink, Side, SideLayout, UnifiedLayout } from "./model"
 
 /** Block widgets that share a line stack in this order: the previous change's gap, the next
- * hunk's header, then that hunk's deleted lines. */
+ * hunk's header, then that hunk's deleted lines or opening gap. */
 const GAP_SIDE = -3
 const HEADER_SIDE = -2
 const DELETED_SIDE = -1
@@ -21,16 +21,36 @@ export type Handlers = {
   slot(hunk: number, element: HTMLElement, mounted: boolean): void
 }
 
-type Painted = { decorations: DecorationSet; numbers: RangeSet<GutterMarker> }
+/** Gutter cells beside a line, widget or deleted line, classed by what sits there. */
+class CellClass extends GutterMarker {
+  readonly elementClass: string
+  constructor(elementClass: string) { super(); this.elementClass = elementClass }
+  eq(other: CellClass) { return other.elementClass === this.elementClass }
+}
+
+const cellClass = (kind: LineKind | "gap" | "separator") => `dv-gutter-${kind}`
+const CELLS = new Map((["removed", "added", "reindented", "moved"] as const).map(kind => [kind, new CellClass(cellClass(kind))]))
+const GAP_CELL = new CellClass(cellClass("gap"))
+const SEPARATOR_CELL = new CellClass(cellClass("separator"))
+
+type Painted = { decorations: DecorationSet; cells: RangeSet<GutterMarker>; numbers: RangeSet<GutterMarker> }
 export const setDiff = StateEffect.define<Painted>()
 
+/** The diff painted over one editor. Its marks are outer decorations, so syntax tokens nest
+ * inside them and a changed span stays one element. */
 export const painted = StateField.define<Painted>({
-  create: () => ({ decorations: Decoration.none, numbers: RangeSet.empty }),
+  create: () => ({ decorations: Decoration.none, cells: RangeSet.empty, numbers: RangeSet.empty }),
   update(value, transaction) {
     for (const effect of transaction.effects) if (effect.is(setDiff)) return effect.value
-    return transaction.docChanged ? { decorations: value.decorations.map(transaction.changes), numbers: value.numbers.map(transaction.changes) } : value
+    const { changes } = transaction
+    return transaction.docChanged ? { decorations: value.decorations.map(changes), cells: value.cells.map(changes), numbers: value.numbers.map(changes) } : value
   },
-  provide: field => EditorView.decorations.from(field, value => value.decorations),
+  provide: field => [
+    EditorView.outerDecorations.from(field, value => value.decorations),
+    gutterLineClass.from(field, value => value.cells),
+    gutterWidgetClass.of((_view, widget) => widget instanceof GapWidget ? GAP_CELL : widget instanceof HeaderWidget || widget instanceof FoldWidget ? SEPARATOR_CELL : null),
+    lineNumberWidgetMarker.of((_view, widget) => widget instanceof DeletedWidget ? widget.cells : null),
+  ],
 })
 
 function element(tag: string, className: string, text?: string) {
@@ -47,16 +67,20 @@ function linkButton(link: MoveLink, handlers: Handlers) {
   return button
 }
 
+type NumberRow = { text: string; className: string }
+
 class NumberMarker extends GutterMarker {
-  readonly numbers: readonly number[]
-  constructor(numbers: readonly number[]) { super(); this.numbers = numbers }
-  eq(other: NumberMarker) { return other.numbers.join() === this.numbers.join() }
+  readonly rows: readonly NumberRow[]
+  constructor(rows: readonly NumberRow[]) { super(); this.rows = rows }
+  eq(other: NumberMarker) { return JSON.stringify(other.rows) === JSON.stringify(this.rows) }
   toDOM() {
     const column = element("div", "dv-numbers")
-    for (const number of this.numbers) column.append(element("div", "", String(number)))
+    for (const row of this.rows) column.append(element("div", row.className, row.text))
     return column
   }
 }
+
+const numberMarker = (number: number) => new NumberMarker([{ text: String(number), className: "" }])
 
 class GapWidget extends WidgetType {
   readonly rows: number
@@ -120,7 +144,21 @@ class HeaderWidget extends WidgetType {
 }
 
 type Style = { from: number; to: number; className: string }
-type DeletedLine = { number: number; text: string; className: string; styles: Style[]; link?: MoveLink }
+type DeletedLine = { number: number; text: string; kind: LineKind; marks: Style[]; tokens: Style[]; link?: MoveLink }
+
+/** `text` from `from` to `to` into `parent`, its syntax tokens as spans. */
+function fill(parent: HTMLElement, text: string, from: number, to: number, tokens: readonly Style[]) {
+  let at = from
+  for (const token of tokens) {
+    const start = Math.max(token.from, at)
+    const end = Math.min(token.to, to)
+    if (end <= start) continue
+    if (start > at) parent.append(text.slice(at, start))
+    parent.append(element("span", token.className, text.slice(start, end)))
+    at = end
+  }
+  if (to > at) parent.append(text.slice(at, to))
+}
 
 /** Old lines drawn above the new ones they gave way to, in the unified view. */
 class DeletedWidget extends WidgetType {
@@ -129,19 +167,23 @@ class DeletedWidget extends WidgetType {
   readonly handlers: Handlers
   constructor(lines: DeletedLine[], key: string, handlers: Handlers) { super(); this.lines = lines; this.key = key; this.handlers = handlers }
   eq(other: DeletedWidget) { return other.key === this.key }
-  get numbers() { return new NumberMarker(this.lines.map(line => line.number)) }
+  get numbers() { return new NumberMarker(this.lines.map(line => ({ text: String(line.number), className: cellClass(line.kind) }))) }
+  get cells() { return new NumberMarker(this.lines.map(line => ({ text: "", className: cellClass(line.kind) }))) }
   toDOM() {
     const block = element("div", "dv-deleted")
-    for (const line of this.lines) {
-      const row = element("div", `dv-deleted-line ${line.className}`)
-      row.dataset.oldLine = String(line.number)
-      const cuts = [...new Set([0, line.text.length, ...line.styles.flatMap(style => [style.from, style.to])])].sort((a, b) => a - b)
-      for (let at = 0; at + 1 < cuts.length; at++) {
-        const [from, to] = [cuts[at], cuts[at + 1]]
-        const className = line.styles.filter(style => style.from <= from && style.to >= to).map(style => style.className).join(" ")
-        row.append(className ? element("span", className, line.text.slice(from, to)) : document.createTextNode(line.text.slice(from, to)))
+    for (const { number, text, kind, marks, tokens, link } of this.lines) {
+      const row = element("div", `dv-deleted-line dv-line-${kind}`)
+      row.dataset.oldLine = String(number)
+      let at = 0
+      for (const mark of marks) {
+        fill(row, text, at, mark.from, tokens)
+        const span = element("span", mark.className)
+        fill(span, text, mark.from, mark.to, tokens)
+        row.append(span)
+        at = mark.to
       }
-      if (line.link) row.append(linkButton(line.link, this.handlers))
+      fill(row, text, at, text.length, tokens)
+      if (link) row.append(linkButton(link, this.handlers))
       block.append(row)
     }
     return block
@@ -169,9 +211,15 @@ export type SideInput = {
   actions: boolean
 }
 
-function sideRanges({ side, doc, model, layout, actions }: SideInput, handlers: Handlers): Range<Decoration>[] {
+function sideRanges({ side, doc, model, layout, actions }: SideInput, handlers: Handlers) {
   const ranges: Range<Decoration>[] = []
-  for (const [line, kind] of model.kinds[side]) if (line <= doc.lines) ranges.push(Decoration.line({ class: `dv-line-${kind}` }).range(doc.line(line).from))
+  const cells: Range<GutterMarker>[] = []
+  for (const [line, kind] of model.kinds[side]) {
+    if (line > doc.lines) continue
+    const { from } = doc.line(line)
+    ranges.push(Decoration.line({ class: `dv-line-${kind}` }).range(from))
+    cells.push(CELLS.get(kind)!.range(from))
+  }
   for (const mark of model.marks[side]) {
     if (mark.line > doc.lines) continue
     const { from, to } = within(doc, mark.line, mark.from, mark.to)
@@ -184,40 +232,41 @@ function sideRanges({ side, doc, model, layout, actions }: SideInput, handlers: 
       ? Decoration.replace({ widget, block: true }).range(doc.line(fold.start).from, doc.line(Math.min(fold.end - 1, doc.lines)).to)
       : blockBefore(doc, fold.start, widget, DELETED_SIDE))
   }
-  for (const gap of layout.gaps) ranges.push(blockBefore(doc, gap.before, new GapWidget(gap.rows), GAP_SIDE))
+  for (const gap of layout.gaps) ranges.push(blockBefore(doc, gap.before, new GapWidget(gap.rows), gap.opening ? DELETED_SIDE : GAP_SIDE))
   for (const header of layout.headers) ranges.push(blockBefore(doc, header.before, new HeaderWidget(model.hunks[header.hunk], actions, handlers), HEADER_SIDE))
-  return ranges
+  return { ranges, cells: RangeSet.of(cells, true) }
 }
 
 /** One side of the split view. */
 export function paintSide(input: SideInput, handlers: Handlers) {
-  return setDiff.of({ decorations: Decoration.set(sideRanges(input, handlers), true), numbers: RangeSet.empty })
+  const { ranges, cells } = sideRanges(input, handlers)
+  return setDiff.of({ decorations: Decoration.set(ranges, true), cells, numbers: RangeSet.empty })
 }
 
 /** The old text's lines and their syntax, for deleted lines drawn in the unified view. */
 export type OldText = { doc: Text; tree: Tree | null; highlighter: Highlighter; version: number; fileLine: (line: number) => number }
 
-function oldLines(old: OldText, model: DiffModel, lines: Lines) {
+function oldLines(old: OldText, model: DiffModel, lines: Lines): DeletedLine[] {
   const links = new Map(model.links.old.map(link => [link.line, link]))
   const marks = new Map<number, Style[]>()
   for (const mark of model.marks.old) marks.set(mark.line, [...marks.get(mark.line) ?? [], { from: mark.from, to: mark.to, className: `dv-mark-${mark.kind}` }])
   return Array.from({ length: Math.min(lines.end, old.doc.lines + 1) - lines.start }, (_, offset) => {
     const number = lines.start + offset
     const line = old.doc.line(number)
-    const styles = [...marks.get(number) ?? []]
-    if (old.tree) highlightTree(old.tree, old.highlighter, (from, to, className) => styles.push({ from: from - line.from, to: to - line.from, className }), line.from, line.to)
-    return { number: old.fileLine(number), text: line.text, className: `dv-line-${model.kinds.old.get(number) ?? "removed"}`, styles, link: links.get(number) }
+    const tokens: Style[] = []
+    if (old.tree) highlightTree(old.tree, old.highlighter, (from, to, className) => tokens.push({ from: from - line.from, to: to - line.from, className }), line.from, line.to)
+    return { number: old.fileLine(number), text: line.text, kind: model.kinds.old.get(number) ?? "removed", marks: marks.get(number) ?? [], tokens, link: links.get(number) }
   })
 }
 
 /** The new text with the old lines between, in the unified view. */
 export function paintUnified(doc: Text, model: DiffModel, layout: UnifiedLayout, old: OldText, actions: boolean, handlers: Handlers) {
-  const ranges = sideRanges({ side: "new", doc, model, layout, actions }, handlers)
+  const { ranges, cells } = sideRanges({ side: "new", doc, model, layout, actions }, handlers)
   for (const { before, old: lines } of layout.deleted) {
     ranges.push(blockBefore(doc, before, new DeletedWidget(oldLines(old, model, lines), `${lines.start}:${lines.end}:${old.version}`, handlers), DELETED_SIDE))
   }
-  const numbers = [...layout.oldLines].filter(([line]) => line <= doc.lines).map(([line, number]) => new NumberMarker([old.fileLine(number)]).range(doc.line(line).from))
-  return setDiff.of({ decorations: Decoration.set(ranges, true), numbers: RangeSet.of(numbers, true) })
+  const numbers = [...layout.oldLines].filter(([line]) => line <= doc.lines).map(([line, number]) => numberMarker(old.fileLine(number)).range(doc.line(line).from))
+  return setDiff.of({ decorations: Decoration.set(ranges, true), cells, numbers: RangeSet.of(numbers, true) })
 }
 
 /** The old line numbers beside the new ones in the unified view. */
@@ -226,5 +275,5 @@ export const oldNumbers = gutter({
   markers: view => view.state.field(painted).numbers,
   widgetMarker: (_view, widget) => widget instanceof DeletedWidget ? widget.numbers : null,
   lineMarkerChange: update => update.transactions.some(transaction => transaction.effects.some(effect => effect.is(setDiff))),
-  initialSpacer: view => new NumberMarker([view.state.doc.lines]),
+  initialSpacer: view => numberMarker(view.state.doc.lines),
 })

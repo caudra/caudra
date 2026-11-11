@@ -23,8 +23,9 @@ use super::message::WireMessage;
 use super::payload::{
     WireAsideEvent, WireAsideStep, WireAutopilotEvent, WireBufferSnapshot, WireCacheWarmEpisode,
     WireCalibration, WireCompactOutcome, WireDecisionNote, WireDelegation, WireDoneReason,
-    WireGoalResult, WireGuidanceOrigin, WireHitSamples, WireLearnerActivity, WireLedgerPurpose,
-    WirePendingDecision, WireSessionStateChange, WireSubagentEnd, WireSubagentProgress,
+    WireGoalResult, WireGuidanceOrigin, WireHitSamples, WireLarge, WireLearnerActivity,
+    WireLedgerPurpose, WirePendingDecision, WireSessionStateChange, WireSubagentEnd,
+    WireSubagentProgress,
 };
 use super::project::Project;
 use crate::agent::GoalVerdict;
@@ -82,7 +83,7 @@ pub enum WireEvent {
     ToolStart(Box<WireToolStart>),
     ToolOutput {
         id: String,
-        content: String,
+        content: WireLarge<String>,
     },
     ToolDone(Box<WireToolDone>),
     BatchProgress(Box<WireBatchProgress>),
@@ -300,7 +301,7 @@ pub enum WireEvent {
         root_tool_use_id: String,
         name: String,
         model: String,
-        messages: Vec<WireMessage>,
+        messages: WireLarge<Vec<WireMessage>>,
         spec: Option<StoredSubagentTaskSpec>,
     },
     ToolSnapshot {
@@ -528,7 +529,7 @@ impl Project for AgentEvent {
             Self::ToolStart(start) => WireEvent::ToolStart(start.project()),
             Self::ToolOutput { id, content } => WireEvent::ToolOutput {
                 id: id.clone(),
-                content: content.clone(),
+                content: WireLarge::Inline(content.clone()),
             },
             Self::ToolDone(done) => WireEvent::ToolDone(done.project()),
             Self::BatchProgress(progress) => WireEvent::BatchProgress(progress.project()),
@@ -857,7 +858,7 @@ impl Project for AgentEvent {
                 root_tool_use_id: root_tool_use_id.clone(),
                 name: name.clone(),
                 model: model.clone(),
-                messages: messages.project(),
+                messages: WireLarge::Inline(messages.project()),
                 spec: spec.clone(),
             },
             Self::ToolSnapshot {

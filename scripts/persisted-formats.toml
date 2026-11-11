@@ -331,6 +331,11 @@ const = "PROTOCOL_VERSION"
 reason = "Test harness, compiled only under cfg(test)"
 
 [[exempt]]
+path = "caudra-agent/src/native/frozen.rs"
+const = "FROZEN_VERSION"
+reason = "Version of the recorded wire samples the freeze tests check NATIVE_PROTOCOL_VERSION against, compiled only with debug assertions"
+
+[[exempt]]
 path = "caudra-link/src/conformance.rs"
 const = "PRE_PID_WIRE_VERSION"
 reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"

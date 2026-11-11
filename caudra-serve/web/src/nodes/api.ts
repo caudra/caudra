@@ -2,6 +2,7 @@ import { z } from "zod"
 
 import { Refused, signedIn } from "@/lib/api"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
+import { pairInterfaceSchema } from "@/lib/pair-interface"
 import { qrSchema } from "@/lib/qr"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
@@ -46,11 +47,12 @@ export const nodeSchema = z.object({
 })
 
 export const invitationSchema = z.object({
-  /** One URL for each address the node may dial, all for the same single use. */
+  /** A URL at each address the node may dial, the likeliest first and
+   * loopback last, all for the same single use. */
   urls: z.array(z.string()).min(1),
-  /** A code of each URL, in the same order, or none when only this machine
-   * reaches the server. */
-  qr_codes: z.array(qrSchema).default([]),
+  /** The interface and QR code of each URL, in the same order. */
+  interfaces: z.array(pairInterfaceSchema),
+  qr_codes: z.array(qrSchema),
   expires_at: millis,
 })
 

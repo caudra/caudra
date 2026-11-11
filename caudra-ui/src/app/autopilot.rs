@@ -11,9 +11,10 @@ use caudra_agent::autopilot::{
     ActionName, AutopilotDecision, AutopilotHandle, DecisionKind, EngagementSpend, StoodDown,
     running_engagement,
 };
-use caudra_agent::headless::ClientImplement;
 use caudra_agent::permissions::AutopilotNote;
-use caudra_agent::session::control::{AutopilotRequest, SessionCommand, UnsupportedControl};
+use caudra_agent::session::control::{
+    AutopilotRequest, ClientImplement, SessionCommand, UnsupportedControl,
+};
 use caudra_agent::session::persist::AutopilotWrite;
 use caudra_agent::session::scheduler::{AutomaticInput, SessionFacts, Verdict};
 use caudra_agent::types::AutopilotEvent;
@@ -930,7 +931,7 @@ impl App {
     pub(super) fn implement_for_autopilot(&mut self, chosen_by: u64, seq: u32) {
         let opening = self.autopilot_implement_opening(seq);
         if let Some(handoff) = &self.implement_handoff {
-            handoff.store(Some(Arc::new(ClientImplement { chosen_by, opening })));
+            handoff(ClientImplement { chosen_by, opening });
         }
     }
 

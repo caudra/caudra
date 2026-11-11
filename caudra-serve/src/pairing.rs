@@ -11,6 +11,7 @@ use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{LOGIN_CODE_LIFETIME, Principal};
+use crate::interfaces::PairChoice;
 use crate::link::{duration_ms, now_ms};
 use crate::no_pair_line;
 use crate::qr::{self, QrView};
@@ -19,44 +20,40 @@ use crate::routes::AppState;
 pub(crate) const DEVICE_INVITATIONS_PATH: &str = "/api/devices/invitations";
 const NO_CODE: &str = "The server could not mint a sign-in code; see the server's log\n";
 
-/// One sign-in code, as a link for each address another device reaches the
-/// server at, so whichever device opens one first spends them all.
+/// One sign-in code, as a link at each address the server answers at, the
+/// likeliest first, so whichever device opens one first spends them all.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct DevicePairing {
     pub links: Vec<PairLink>,
     /// UTC milliseconds.
     pub expires_at: u64,
+    /// Why no other device reaches the server, and how to rebind it, when
+    /// every link is on loopback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advice: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct PairLink {
-    pub url: String,
+    #[serde(flatten)]
+    pub choice: PairChoice,
     pub qr: QrView,
 }
 
-/// Answers `409 Conflict` with why and how to rebind, as `caudra serve pair`
-/// prints, when no other device reaches the server, and mints no code then.
 pub(crate) async fn invite(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
-    if state.pair_addresses.is_empty() {
-        return (
-            StatusCode::CONFLICT,
-            format!("{}\n", no_pair_line(state.listens_beyond_loopback)),
-        )
-            .into_response();
-    }
     let minted = state
         .auth
         .mint_login_code(Instant::now())
         .map_err(|error| error.to_string())
         .and_then(|code| {
-            code.pair_urls(&state.pair_addresses)
+            code.pair_choices(&state.pair_interfaces)
                 .into_iter()
-                .map(|url| {
-                    let qr = qr::view(&url).map_err(|error| error.to_string())?;
-                    Ok(PairLink { url, qr })
+                .map(|choice| {
+                    let qr = qr::view(&choice.url).map_err(|error| error.to_string())?;
+                    Ok(PairLink { choice, qr })
                 })
                 .collect::<Result<Vec<_>, String>>()
         });
@@ -67,9 +64,14 @@ pub(crate) async fn invite(
                 links = links.len(),
                 "minted a sign-in code for another device"
             );
+            let advice = links
+                .iter()
+                .all(|link| link.choice.is_loopback())
+                .then(|| no_pair_line(state.listens_beyond_loopback));
             Json(DevicePairing {
                 links,
                 expires_at: now_ms() + duration_ms(LOGIN_CODE_LIFETIME),
+                advice,
             })
             .into_response()
         }
@@ -88,8 +90,9 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::auth::{LOGIN_FRAGMENT, reachable_addresses};
+    use crate::auth::LOGIN_FRAGMENT;
     use crate::instance::ServerUrl;
+    use crate::interfaces::pair_interfaces;
     use crate::test_server::{Reply, TestServer};
     use crate::{LOOPBACK_ONLY, NO_REACHABLE_ADDRESS, REBIND_ADVICE};
 
@@ -99,40 +102,50 @@ mod tests {
         })
     }
 
-    /// A wildcard on a host with no address another device reaches answers
-    /// as a loopback bind does, with its own reason.
-    #[test_case(Ipv4Addr::LOCALHOST.into(), LOOPBACK_ONLY ; "loopback_bind")]
-    #[test_case(Ipv4Addr::UNSPECIFIED.into(), NO_REACHABLE_ADDRESS ; "wildcard_bind")]
-    fn invitation_signs_in_one_device_once_from_each_reachable_address(ip: IpAddr, why: &str) {
+    /// Loopback is the last link, so a loopback bind gets it alone, with
+    /// the advice to rebind.
+    #[test_case(Ipv4Addr::LOCALHOST.into(), Some(LOOPBACK_ONLY) ; "loopback_bind")]
+    #[test_case(Ipv4Addr::UNSPECIFIED.into(), None ; "wildcard_bind")]
+    fn invitation_signs_in_one_device_once_at_each_interface(ip: IpAddr, why: Option<&str>) {
         let server = TestServer::start_bound(ip);
         let token = server.device_token();
 
         let reply = invite(&server, &token);
 
-        let addresses = reachable_addresses(ip, false);
-        if addresses.is_empty() {
-            assert_eq!(reply.status, StatusCode::CONFLICT);
-            assert_eq!(reply.body, format!("{why} {REBIND_ADVICE}\n"));
-            return;
-        }
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
         let pairing: DevicePairing = serde_json::from_str(&reply.body).unwrap();
-        let (_, code) = pairing.links[0].url.split_once(LOGIN_FRAGMENT).unwrap();
         let port = server.server.url().addr().port();
-        let expected: Vec<String> = addresses
-            .into_iter()
-            .map(|ip| {
+        let interfaces = pair_interfaces(SocketAddr::new(ip, port), false);
+        let addresses: Vec<SocketAddr> = pairing
+            .links
+            .iter()
+            .map(|link| link.choice.address)
+            .collect();
+        let expected: Vec<SocketAddr> = interfaces
+            .iter()
+            .map(|interface| interface.address)
+            .collect();
+        assert_eq!(addresses, expected);
+        let (_, code) = pairing.links[0]
+            .choice
+            .url
+            .split_once(LOGIN_FRAGMENT)
+            .unwrap();
+        for link in &pairing.links {
+            assert_eq!(
+                link.choice.url,
                 format!(
                     "{}{LOGIN_FRAGMENT}{code}",
-                    ServerUrl::from(SocketAddr::new(ip, port))
+                    ServerUrl::from(link.choice.address)
                 )
-            })
-            .collect();
-        let urls: Vec<&String> = pairing.links.iter().map(|link| &link.url).collect();
-        assert_eq!(urls, expected.iter().collect::<Vec<_>>());
-        for link in &pairing.links {
-            assert_eq!(link.qr, qr::view(&link.url).unwrap());
+            );
+            assert_eq!(link.qr, qr::view(&link.choice.url).unwrap());
         }
+        let only_loopback = interfaces.len() == 1;
+        let advice = why
+            .or(only_loopback.then_some(NO_REACHABLE_ADDRESS))
+            .map(|why| format!("{why} {REBIND_ADVICE}"));
+        assert_eq!(pairing.advice, advice);
         assert_eq!(server.redeem(code).status, StatusCode::OK);
         assert_eq!(server.redeem(code).status, StatusCode::UNAUTHORIZED);
     }

@@ -9,7 +9,9 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt::Display;
 use std::fs;
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gix::ObjectId;
 use gix::Repository;
@@ -17,6 +19,8 @@ use gix::bstr::{BStr, ByteSlice};
 use gix::diff::Rewrites;
 use gix::diff::blob::Platform as DiffCache;
 use gix::index::entry::{Flags, Mode, Stage, Stat};
+use gix::lock::File as LockFile;
+use gix::lock::acquire::Fail;
 use gix::object::Kind;
 use gix::object::tree::diff::{Action, Change as TreeChange};
 use gix::refs::{FullNameRef, TargetRef};
@@ -69,6 +73,9 @@ const STASH_NO_BRANCH: &str = "(no branch)";
 const BRANCH_PREFIX: &str = "refs/heads/";
 const TAG_PREFIX: &str = "refs/tags/";
 const OPTION_PREFIX: char = '-';
+/// How long an index write waits, backing off, for another git process to
+/// release `index.lock`. `git status` takes it briefly to refresh stat data.
+const INDEX_LOCK_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScmError {
@@ -752,38 +759,58 @@ impl Repo {
         relative: &str,
         file: Option<(ObjectId, Mode, Stat)>,
     ) -> Result<(), ScmError> {
-        let mut index = self.open_index(repo)?;
-
-        match file {
-            None => {
-                let name: &BStr = relative.into();
+        self.edit_index(repo, |index| {
+            let name: &BStr = relative.into();
+            let Some((id, mode, stat)) = file else {
                 index.remove_entries(|_, entry, _| entry == name);
-            }
-            Some((id, mode, stat)) => {
-                let name: &BStr = relative.into();
-                index.remove_entries(|_, path, entry| {
-                    path == name && entry.stage() != Stage::Unconflicted
-                });
-                match index.entry_mut_by_path_and_stage(relative.into(), Stage::Unconflicted) {
-                    Some(entry) => {
-                        entry.id = id;
-                        entry.mode = mode;
-                        entry.stat = stat;
-                    }
-                    None => {
-                        index.dangerously_push_entry(
-                            stat,
-                            id,
-                            Flags::empty(),
-                            mode,
-                            relative.into(),
-                        );
-                        index.sort_entries();
-                    }
+                return Ok(());
+            };
+            index.remove_entries(|_, path, entry| {
+                path == name && entry.stage() != Stage::Unconflicted
+            });
+            match index.entry_mut_by_path_and_stage(name, Stage::Unconflicted) {
+                Some(entry) => {
+                    entry.id = id;
+                    entry.mode = mode;
+                    entry.stat = stat;
+                }
+                None => {
+                    index.dangerously_push_entry(stat, id, Flags::empty(), mode, name);
+                    index.sort_entries();
                 }
             }
-        }
-        write_index(&mut index)
+            Ok(())
+        })
+    }
+
+    /// Reads the index, lets `edit` change it and writes it back, all while
+    /// holding `index.lock`. Taking the lock first means a write from another
+    /// git process is never overwritten by one that started from an older
+    /// index, and waiting for it means a `git status` refreshing stat data at
+    /// the same moment delays the write rather than failing it.
+    fn edit_index(
+        &self,
+        repo: &Repository,
+        edit: impl FnOnce(&mut gix::index::File) -> Result<(), ScmError>,
+    ) -> Result<(), ScmError> {
+        let lock = LockFile::acquire_to_update_resource(
+            repo.index_path(),
+            Fail::AfterDurationWithBackoff(INDEX_LOCK_WAIT),
+            None,
+            0,
+        )
+        .map_err(write_error)?;
+        let mut index = self.open_index(repo)?;
+        edit(&mut index)?;
+        let mut out = BufWriter::new(lock);
+        index
+            .write_to(&mut out, gix::index::write::Options::default())
+            .map_err(write_error)?;
+        out.into_inner()
+            .map_err(|error| write_error(error.error()))?
+            .commit()
+            .map_err(write_error)?;
+        Ok(())
     }
 
     pub fn indexed_file(&self, relative: &str) -> Result<Option<IndexedFile>, ScmError> {
@@ -1390,10 +1417,8 @@ fn text_of(repo: &Repository, id: gix::ObjectId) -> Result<String, ScmError> {
     Ok(String::from_utf8_lossy(&object.data).into_owned())
 }
 
-fn write_index(index: &mut gix::index::File) -> Result<(), ScmError> {
-    index
-        .write(gix::index::write::Options::default())
-        .map_err(|error| ScmError::Write(error.to_string()))
+fn write_error(error: impl Display) -> ScmError {
+    ScmError::Write(error.to_string())
 }
 
 fn file_mode(metadata: &fs::Metadata) -> Mode {
@@ -1461,6 +1486,8 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::thread;
+    use std::time::Duration;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -1516,6 +1543,13 @@ mod tests {
     const RENAME_TARGET: &str = "after.txt";
     const BEFORE_RENAME: &str = "alpha\nbeta\ngamma\ndelta\nepsilon\n";
     const AFTER_RENAME: &str = "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\n";
+    const EDITED_TEXT: &str = "one\nchanged\n";
+    const INDEX_LOCK: &str = ".git/index.lock";
+    /// How long the other process holds the lock: a tenth of
+    /// `INDEX_LOCK_WAIT`, so the write only succeeds if it waited.
+    const LOCK_HELD_FOR: Duration = Duration::from_millis(100);
+    const LOCK_NOT_AWAITED: &str = "staging must wait for a lock another process releases";
+    const LOCK_STOLEN: &str = "a lock held past the wait must fail the write and stay in place";
 
     /// A repository with one committed file, so both `HEAD` and the index have
     /// something to say.
@@ -1679,6 +1713,37 @@ mod tests {
         assert_eq!(
             marks(&repo),
             vec![("new.txt".to_owned(), true, GitMark::Added)],
+            "{WRONG_SIDE}"
+        );
+    }
+
+    #[test_case(true ; "a lock released while the write waits")]
+    #[test_case(false ; "a lock held past the wait")]
+    fn staging_waits_for_another_process_to_release_the_index_lock(released: bool) {
+        let (tmp, repo) = repository();
+        fs::write(tmp.path().join(TRACKED), EDITED_TEXT).unwrap();
+        let lock = tmp.path().join(INDEX_LOCK);
+        fs::write(&lock, "").unwrap();
+
+        let staged = thread::scope(|scope| {
+            if released {
+                scope.spawn(|| {
+                    thread::sleep(LOCK_HELD_FOR);
+                    fs::remove_file(&lock).unwrap();
+                });
+            }
+            repo.stage(TRACKED)
+        });
+
+        if released {
+            assert!(staged.is_ok(), "{LOCK_NOT_AWAITED}: {staged:?}");
+        } else {
+            assert!(matches!(staged, Err(ScmError::Write(_))), "{LOCK_STOLEN}");
+            assert!(lock.exists(), "{LOCK_STOLEN}");
+        }
+        assert_eq!(
+            marks(&repo),
+            vec![(TRACKED.to_owned(), released, GitMark::Modified)],
             "{WRONG_SIDE}"
         );
     }

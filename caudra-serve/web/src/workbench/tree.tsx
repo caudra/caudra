@@ -14,7 +14,7 @@ import { WorkbenchDialog, type ActionDialog } from "./dialogs"
 import type { HostedWorkbench } from "./editors"
 import { dirty, projectTree, statusDecorations, type TreeRow } from "./model"
 import { useAddToChat, useOpenInTab } from "./open"
-import { Action, Chevron, INDENT, ON_HOVER, ROW, StatusLetter, treeMove, useRowHeight } from "./source-control/parts"
+import { Action, Chevron, ChevronSpace, Indent, ON_HOVER, ROW, StatusLetter, TREE_START, treeMove, useRowHeight } from "./source-control/parts"
 import { keyOf, worktreeRefOf } from "./use-worktree"
 import { copy } from "@/lib/clipboard"
 
@@ -108,8 +108,9 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
           const row = rows[item.index]
           const status = decoration.get(row.path)
           return <div key={row.path} role="none"
-            className={cn(ROW, "absolute left-0 w-full has-[[aria-current]]:bg-accent/50")} style={{ top: item.start, height: rowHeight, paddingLeft: INDENT + row.depth * INDENT }}
+            className={cn(ROW, "absolute left-0 w-full has-[[aria-current]]:bg-accent/50")} style={{ top: item.start, height: rowHeight }}
             onContextMenu={event => { event.preventDefault(); setMenu(row) }}>
+            <Indent depth={row.depth} start={TREE_START} />
             <button role="treeitem" aria-level={row.depth + 1} aria-expanded={row.kind === "directory" ? row.expanded : undefined}
               tabIndex={item.index === activeIndex ? 0 : -1} aria-current={row.path === current ? "true" : undefined}
               className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1 text-left text-[13px] focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring" title={row.path}
@@ -122,7 +123,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
                 else if (event.key === "ArrowLeft" && row.expanded) { event.preventDefault(); toggle(row) }
                 else if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) { event.preventDefault(); setMenu(row) }
               }} data-row={item.index}>
-              {row.kind === "directory" && <Chevron open={row.expanded} />}
+              {row.kind === "directory" ? <Chevron open={row.expanded} /> : <ChevronSpace />}
               <FileTypeIcon path={row.path} folder={row.kind === "directory"} open={row.expanded} />
               <span className="truncate">{row.label}{row.symlink && <span className="text-muted-foreground"> ↗</span>}</span>
               {status && <span className="ml-auto flex" aria-label={`Git status ${status}`}><StatusLetter status={status} /></span>}

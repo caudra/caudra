@@ -29,16 +29,17 @@ pub(crate) fn diff(
     path: Option<&Path>,
     before: &str,
     after: &str,
-    mut budget: Budget,
+    budget: &mut Budget,
 ) -> (Result<Diff, FallbackReason>, Option<Parsed>) {
     let started = Instant::now();
     let grammar = path.and_then(Grammar::from_path);
     let (result, parsed) = match grammar {
-        Some(grammar) => run(grammar, before, after, &mut budget),
+        Some(grammar) => run(grammar, before, after, budget),
         None => (Err(FallbackReason::NoGrammar), None),
     };
     if let Err(reason) = &result {
-        tracing::debug!(lang = ?grammar, bytes = before.len() + after.len(), nodes = budget.nodes,
+        tracing::debug!(lang = ?grammar, bytes = before.len() + after.len(), work = budget.cost.work,
+            tree_nodes = budget.cost.tree_nodes, unmatched_nodes = budget.cost.unmatched_nodes,
             ?reason, elapsed = ?started.elapsed(), "syntax diff fell back to line diff");
     }
     (result, parsed)

@@ -220,6 +220,17 @@ impl Server {
         }
     }
 
+    /// Tells the clients of a tab's session the mode its runtime selected, unless they were
+    /// told it already, as a client that picked the mode itself was.
+    pub(crate) fn tell_tab_mode(&mut self, session: &SessionId, mode: &'static str) {
+        if let Some(SessionSlot::Active(state)) = self.sessions.get_mut(session)
+            && state.tab
+            && state.told_mode != mode
+        {
+            state.tell_mode(mode);
+        }
+    }
+
     /// Hides the session of a dropped publication from the host's clients, which the
     /// publication told it closed.
     pub(crate) fn unpublish(&mut self, session: &SessionId, outbound: &Outbound) {

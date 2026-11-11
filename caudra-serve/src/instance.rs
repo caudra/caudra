@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use crate::acp_socket::SOCKET_LIMITS;
 use crate::auth::Secret;
 use crate::client::Client;
+use crate::interfaces::PairChoice;
 use crate::{
     Access, AcpConnector, Projects, SERVE_LIMITS, ServeError, Server, StatusFeed, VERSION,
 };
@@ -138,7 +139,8 @@ pub struct ServeRecord {
 pub struct Running {
     pub record: ServeRecord,
     pub login_url: String,
-    pub pair_urls: Vec<String>,
+    /// The likeliest first, and loopback last.
+    pub pair_links: Vec<PairChoice>,
     /// Whether it listens on an address besides loopback, which another
     /// device may reach once it has one.
     pub listens_beyond_loopback: bool,
@@ -443,7 +445,7 @@ fn confirm(
     }
     Ok(Running {
         login_url: reply.code.login_url(&record.url),
-        pair_urls: reply.code.pair_urls(&reply.addresses),
+        pair_links: reply.code.pair_choices(&reply.interfaces),
         listens_beyond_loopback: reply.listens_beyond_loopback,
         record,
     })

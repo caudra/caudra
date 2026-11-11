@@ -71,6 +71,8 @@ mod buffer;
 mod card;
 mod event;
 mod frame;
+#[cfg(debug_assertions)]
+pub mod frozen;
 mod host;
 mod message;
 mod payload;
@@ -104,11 +106,11 @@ pub use payload::{
     WireBufferSnapshot, WireCacheWarmEpisode, WireCalibration, WireCallStage, WireCompactOutcome,
     WireController, WireConversationMark, WireDecisionFeature, WireDecisionKind, WireDecisionNote,
     WireDelegation, WireDoneReason, WireEngagementSpend, WireEpisodeKind, WireEpisodeOutcome,
-    WireGoalResult, WireGuidanceOrigin, WireHitSamples, WireLearnerActivity, WireLearnerStep,
-    WireLedgerPurpose, WireNoteAnchor, WireNoteOutcome, WirePendingDecision, WirePendingPhase,
-    WireScreeningVerdict, WireSelectedMode, WireSessionGoal, WireSessionSelection,
-    WireSessionStateChange, WireSnapshotLine, WireStoodDown, WireSubagentActivity, WireSubagentEnd,
-    WireSubagentProgress,
+    WireGoalResult, WireGuidanceOrigin, WireHitSamples, WireLarge, WireLearnerActivity,
+    WireLearnerStep, WireLedgerPurpose, WireNoteAnchor, WireNoteOutcome, WirePendingDecision,
+    WirePendingPhase, WireScreeningVerdict, WireSelectedMode, WireSessionGoal,
+    WireSessionSelection, WireSessionStateChange, WireSnapshotLine, WireStoodDown,
+    WireSubagentActivity, WireSubagentEnd, WireSubagentProgress, WireValueChunk, WireValueRef,
 };
 pub use project::Project;
 pub use query::{
@@ -131,7 +133,7 @@ pub use snapshot::{
 };
 pub use stream::{
     BoundarySections, MirrorError, Mirrored, NATIVE_FRAME_BYTES, NativeEncoder, NativeMirror,
-    StreamFrame,
+    StreamFrame, WireFrameRef, resolve_frame,
 };
 
 #[cfg(test)]

@@ -4409,7 +4409,7 @@ impl Workbench {
                 .chain(self.transfer.diff_tab_mut())
                 .find(|tab| tab.awaits_diff(landed.token))
             {
-                tab.land_diff(landed.title, landed.rows);
+                tab.land_diff(landed.title, landed.rows, landed.line_reason);
                 changed = true;
             }
         }
@@ -5271,12 +5271,13 @@ mod tests {
     use crate::scroll::SCROLLBAR_THUMB;
     use crate::search;
     use crate::view::{
-        Control, FIND_HINTS, GOTO_HINTS, Hint, MENU_HINTS, MENU_MARK, MORE_LEFT, MORE_RIGHT,
-        NAME_HINTS, NOT_A_REPOSITORY, OPEN_MARK, PALETTE_HINTS, RENDERED_STATUS, REVERT_MARK,
-        STAGE_MARK, TabHit, TabPart, UNSTAGE_MARK, button_at, confirm_at, header_at, on_menu_mark,
-        tab_at, toggle_at, visible_range,
+        Control, FIND_HINTS, GOTO_HINTS, Hint, LINE_DIFF, MENU_HINTS, MENU_MARK, MORE_LEFT,
+        MORE_RIGHT, NAME_HINTS, NOT_A_REPOSITORY, OPEN_MARK, PALETTE_HINTS, RENDERED_STATUS,
+        REVERT_MARK, STAGE_MARK, SYNTAX_PENDING, TabHit, TabPart, UNSTAGE_MARK, button_at,
+        confirm_at, header_at, on_menu_mark, tab_at, toggle_at, visible_range,
     };
     use crate::{ResourceEntry, SearchMatch, SearchResult};
+    use caudra_diff::FallbackReason;
     use caudra_files::scm::ops::{NOT_SHALLOW, Ran, Runner};
     use caudra_workspace::{
         ResourceId, ResourceKind, ScmChangeKind, ScmCommit, ScmDiffTarget, ScmRepository,
@@ -5517,6 +5518,12 @@ mod tests {
     const LINE_ROWS_FIRST: &str = "a diff tab opens on the line engine's rows";
     const SYNTAX_ROWS_LANDED: &str = "a diff tab takes its syntax rows once they land";
     const STALE_ROWS_DROPPED: &str = "syntax rows for a tab that moved on are dropped";
+    const PENDING_SHOWN: &str = "the status row says a diff tab's syntax rows are on their way";
+    const FALLBACK_SHOWN: &str =
+        "the status row drops the pending note once rows land, and says why they are line rows";
+    /// Past the syntax engine's longest line, so a file holding it is diffed
+    /// line by line however fast the machine is.
+    const LONG_LINE: usize = 5000;
     const OURS_TEXT: &str = "one\nours\nthree\n";
     const THEIRS_TEXT: &str = "one\ntheirs\nthree\n";
     const MARKED_TEXT: &str = "one\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feature\nthree\n";
@@ -8395,13 +8402,17 @@ mod tests {
     /// A repository whose only unstaged change is an edit inside a Rust
     /// function, with its syntax diffs run only when the test says.
     fn scoped_change() -> (TempDir, Workbench) {
+        change_in(SCOPED_TEXT)
+    }
+
+    fn change_in(text: &str) -> (TempDir, Workbench) {
         let (dir, mut workbench) = repository();
         workbench.syntax_diffs = SyntaxDiffs::manual();
         let path = dir.path().join(SHAPE_FILE);
-        fs::write(&path, SCOPED_TEXT).expect("a file");
+        fs::write(&path, text).expect("a file");
         workbench.scm.stage_path("a.txt").expect("staging");
         workbench.scm.stage_path(SHAPE_FILE).expect("staging");
-        fs::write(&path, SCOPED_TEXT.replace("a + b", "a + b + 1")).expect("an edit");
+        fs::write(&path, text.replace("a + b", "a + b + 1")).expect("an edit");
         workbench.scm.refresh();
         workbench.scm.select(Section::Unstaged, Some(0));
         (dir, workbench)
@@ -8427,6 +8438,33 @@ mod tests {
         workbench.tick();
         assert!(shows_scope(&workbench), "{SYNTAX_ROWS_LANDED}");
         assert!(!workbench.is_diffing(), "{SYNTAX_ROWS_LANDED}");
+    }
+
+    #[test_case(SCOPED_TEXT.to_owned(), None ; "syntax rows")]
+    #[test_case(format!("{SCOPED_TEXT}// {}\n", "x".repeat(LONG_LINE)), Some(FallbackReason::LineTooLong) ; "line rows")]
+    fn the_status_row_says_while_syntax_rows_are_pending_and_why_none_came(
+        text: String,
+        fallback: Option<FallbackReason>,
+    ) {
+        let (_dir, mut workbench) = change_in(&text);
+        let status = |workbench: &mut Workbench| {
+            let screen = draw(workbench, TERMINAL_WIDTH, TERMINAL_HEIGHT);
+            let line_diff = fallback
+                .and_then(FallbackReason::explanation)
+                .is_some_and(|reason| screen.contains(&format!("{LINE_DIFF}{reason}")));
+            (screen.contains(SYNTAX_PENDING), line_diff)
+        };
+
+        workbench.open_diff();
+        assert_eq!(status(&mut workbench), (true, false), "{PENDING_SHOWN}");
+
+        workbench.syntax_diffs.finish_next();
+        workbench.tick();
+        assert_eq!(
+            status(&mut workbench),
+            (false, fallback.is_some()),
+            "{FALLBACK_SHOWN}"
+        );
     }
 
     #[test_case(true ; "closed")]

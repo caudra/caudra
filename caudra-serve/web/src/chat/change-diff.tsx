@@ -1,7 +1,9 @@
-import { lazy, Suspense, useEffect, useState } from "react"
+import { lazy, Suspense, useEffect, useRef, useState } from "react"
 
 import type { ChangeView, EditRequest } from "@/acp/changes"
-import { Button } from "@/components/ui/button"
+import { DiffLayoutToggle } from "@/diff/layout-toggle"
+import { DiffPending } from "@/diff/pending"
+import { useSplitFits } from "@/diff/split-setting"
 import { useSmallScreen } from "@/hooks/use-mobile"
 
 const DiffView = lazy(() => import("@/diff/view"))
@@ -12,29 +14,29 @@ const views = new Map<string, Promise<ChangeView | null>>()
 /** Both texts of one change, with the server's structure once it has one. */
 export type ChangeTexts = Pick<ChangeView, "before" | "after"> & Partial<Pick<ChangeView, "structure" | "excerpt">>
 
-/** One file's change in the chat, read-only: a split toggle and the diff, as tall as its rows up to
- * a bound. The card or row around it names the file. */
+/** One file's change in the chat, read-only: a layout toggle and the diff, as tall as its rows up
+ * to a bound. The card or row around it names the file. */
 export function ChangeDiff({ path, view }: { path: string; view: ChangeTexts }) {
   const smallScreen = useSmallScreen()
   const [split, setSplit] = useState(false)
+  const card = useRef<HTMLElement>(null)
+  const fits = useSplitFits(card)
   return (
-    <section className="min-w-0 overflow-hidden rounded-md border" data-testid="change-diff">
+    <section ref={card} className="min-w-0 overflow-hidden rounded-md border" data-testid="change-diff">
       {!smallScreen && (
-        <div className="flex justify-end bg-muted/50 px-2 text-xs">
-          <Button variant="ghost" size="sm" onClick={() => setSplit(!split)} aria-pressed={split}>
-            {split ? "Unified" : "Split"}
-          </Button>
+        <div className="flex justify-end bg-muted/50 px-2 py-1.5">
+          <DiffLayoutToggle split={split} fits={fits} onSplit={setSplit} />
         </div>
       )}
       <div className="max-h-[32rem] overflow-auto">
-        <Suspense fallback={<p className="p-2 text-xs">Loading diff…</p>}>
+        <Suspense fallback={<DiffPending compact />}>
           <DiffView
             path={path}
             old={view.before}
             next={view.after}
             structure={view.structure}
             excerpt={view.excerpt}
-            split={split && !smallScreen}
+            split={split && fits && !smallScreen}
             fit
             compact
           />

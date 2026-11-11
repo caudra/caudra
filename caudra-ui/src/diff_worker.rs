@@ -14,7 +14,7 @@ use crate::components::tool_display::HighlightRequest;
 use crate::worker_pool::WorkerPool;
 
 const THREAD_NAME: &str = "syntax-diff";
-/// Each job runs to the diff crate's own budget of about half a second, so a
+/// Each job runs to the diff crate's own budget of up to two seconds, so a
 /// session restored with many edits open queues them rather than taking a
 /// core per card away from the highlighter.
 const MAX_THREADS: usize = 2;

@@ -14,9 +14,11 @@ use caudra_storage::sessions::{PermissionMode, StoredTokenUsage};
 use caudra_storage::token_calibration::StoredCalibration;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use caudra_workspace::PlanRef;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::event::WireEvent;
+use super::frame::NativeError;
 use super::project::Project;
 use crate::agent::aside::{
     AsideChange, AsideDelta, AsideEnd, AsideEvent, AsideOutcome, AsideStep, AsideStepKind,
@@ -760,3 +762,51 @@ wire_struct!(WireSnapshotLine from SnapshotLine {
 wire_struct!(WireBufferSnapshot from BufferSnapshot {
     lines: Vec<WireSnapshotLine>,
 });
+
+/// A value a frame carries inline, which reads exactly as the bare value, or a reference to its
+/// JSON when inline it would take the frame over
+/// [`NATIVE_FRAME_BYTES`](crate::native::NATIVE_FRAME_BYTES). The host holds a
+/// referenced value for the link it sent the reference on, and a front end reads it a chunk at
+/// a time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WireLarge<T> {
+    Inline(T),
+    Reference(WireValueRef),
+}
+
+/// A value's JSON the host holds for one link: `length` bytes under `id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireValueRef {
+    pub id: u64,
+    pub length: usize,
+}
+
+/// A held value's JSON from byte `start`, as much of it as one frame carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireValueChunk {
+    pub start: usize,
+    pub text: String,
+}
+
+impl<T: DeserializeOwned> WireLarge<T> {
+    /// The value, reading a referenced one from its first byte to its last with `read`, one
+    /// chunk at a time.
+    pub fn resolve(
+        self,
+        mut read: impl FnMut(&WireValueRef, usize) -> Option<WireValueChunk>,
+    ) -> Result<T, NativeError> {
+        let reference = match self {
+            Self::Inline(value) => return Ok(value),
+            Self::Reference(reference) => reference,
+        };
+        let mut json = String::with_capacity(reference.length);
+        while json.len() < reference.length {
+            let chunk = read(&reference, json.len())
+                .filter(|chunk| chunk.start == json.len() && !chunk.text.is_empty())
+                .ok_or(NativeError::Released { id: reference.id })?;
+            json.push_str(&chunk.text);
+        }
+        Ok(serde_json::from_str(&json)?)
+    }
+}

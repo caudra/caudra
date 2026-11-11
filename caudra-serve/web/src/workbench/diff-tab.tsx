@@ -1,10 +1,11 @@
-import { lazy, Suspense, useEffect, useState } from "react"
+import { lazy, Suspense, useEffect, useRef, useState } from "react"
 import { ChevronLeftIcon, ChevronRightIcon } from "lucide-react"
 
 import type { DiffTarget, TabId, WorktreeTab } from "@/center/model"
 import { Button } from "@/components/ui/button"
 import { useLiveStructure } from "@/diff/live"
-import { useSplitDiffs } from "@/diff/split-setting"
+import { DiffLayoutToggle } from "@/diff/layout-toggle"
+import { useSplitDiffs, useSplitFits } from "@/diff/split-setting"
 import { useSmallScreen } from "@/hooks/use-mobile"
 import { useApp } from "@/store"
 import { WorkbenchDialog, type ActionDialog } from "./dialogs"
@@ -40,6 +41,8 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
   const keep = useApp(state => state.keepCenterTab)
   const open = useOpenInTab()
   const [split, setSplit] = useSplitDiffs()
+  const toolbar = useRef<HTMLDivElement>(null)
+  const fits = useSplitFits(toolbar)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const { status, batch } = workbench
@@ -66,7 +69,7 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
   useEffect(() => { if (edited) keep(id) }, [edited, id, keep])
   const save = () => { keep(id); void workbench.save(path) }
   const edit = draft !== null && live.structure ? {
-    next: draft, structure: live.structure, save, onChange: (text: string) => workbench.update(path, current => ({ ...current, draft: text })),
+    next: draft, structure: live.structure, updating: live.updating, save, onChange: (text: string) => workbench.update(path, current => ({ ...current, draft: text })),
   } : undefined
   const shownDiff = diff.kind !== "ready" || diff.value.binary ? null : edit ?? (diff.value.structure && { structure: diff.value.structure, next: diff.value.new })
   const hunks = useHunkActions({
@@ -87,12 +90,12 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
     finally { await workbench.settle(); setBusy(false) }
   }
   return <>
-    <div className="flex min-h-11 shrink-0 flex-wrap items-center border-b px-1">
+    <div ref={toolbar} className="flex min-h-11 shrink-0 flex-wrap items-center border-b px-1">
       <span className="min-w-0 flex-1 truncate px-2 text-xs" title={changeTitle(tab)}><span className="font-mono">{changeTitle(tab)}</span> · {atRevision ? `At ${revision?.slice(0, SHORT_HASH)}, read-only` : range ? `Changes ${base?.slice(0, SHORT_HASH)}..${revision?.slice(0, SHORT_HASH)}` : history ? `Commit ${revision?.slice(0, SHORT_HASH)}` : staged ? "Staged" : "Working tree"}</span>
       {draft !== null && <button className="wb-action" disabled={document?.saving || !edited} onClick={save}>{document?.saving ? "Saving…" : "Save"}</button>}
       {!history && <button className="wb-action" disabled={busy} onClick={() => { void stage() }}>{staged ? "Unstage" : "Stage"}</button>}
       <button className="wb-action" onClick={() => open.file(tab, path)}>Open file</button>
-      {!smallScreen && !atRevision && <button className="wb-action" aria-pressed={split} onClick={() => setSplit(!split)}>Split</button>}
+      {!smallScreen && !atRevision && <DiffLayoutToggle split={split} fits={fits} onSplit={setSplit} />}
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Previous changed file" disabled={index <= 0} onClick={() => show(files[index - 1]!)}><ChevronLeftIcon /></Button>
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Next changed file" disabled={index < 0 || index >= files.length - 1} onClick={() => show(files[index + 1]!)}><ChevronRightIcon /></Button>
     </div>
@@ -101,7 +104,7 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
     {atRevision && diff.kind === "ready"
       ? diff.value.binary ? <p className="wb-empty">Binary file. A text view is not available.</p>
         : <Suspense fallback={<p className="wb-empty">Loading file…</p>}><CodeEditor path={path} value={diff.value.new} line={1} reveal={0} /></Suspense>
-      : <DiffBody path={path} diff={diff} split={!smallScreen && split} edit={edit} actions={hunks} />}
+      : <DiffBody path={path} diff={diff} split={!smallScreen && split && fits} edit={edit} actions={hunks} />}
     {dialog && <WorkbenchDialog action={dialog} close={() => setDialog(null)} />}
   </>
 }

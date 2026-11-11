@@ -1,10 +1,13 @@
 use std::convert::identity;
 use std::future::Future;
 use std::mem;
+#[cfg(debug_assertions)]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+#[cfg(debug_assertions)]
+use arc_swap::ArcSwap;
+use arc_swap::ArcSwapOption;
 use async_lock::Mutex;
 use caudra_automation::request::{AutomationError, AutomationRequest, SessionSignal};
 use caudra_automation::snapshot::PauseSource;
@@ -13,11 +16,13 @@ use caudra_providers::{ModelPurpose, RequestOptions, model_registry};
 use caudra_storage::StateDir;
 use caudra_storage::autopilot::{AutopilotEnd, AutopilotStopper};
 use caudra_storage::id::{CaudraId, SessionRef};
+#[cfg(debug_assertions)]
 use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{PermissionMode, SessionLease, StoredMode};
 use caudra_workflow::{WorkflowError, WorkflowRequest};
 use caudra_workspace::{DirectoryNavigation, WorkspaceSession};
 use flume::{Receiver, SendError, Sender, TrySendError};
+#[cfg(debug_assertions)]
 use serde_json::Value;
 use smol::Task;
 use tracing::warn;
@@ -27,13 +32,13 @@ use super::{
     InteractiveModelRoute, InteractiveRun, Live, MainSwitch, ModeSelector, PERSIST_FAILED,
     PERSIST_UNAVAILABLE, RemoteWorkspaceState, RevertAction, RewindError, RunStarts,
     STALE_WORKFLOW_CONTROL, SavedRun, Selected, SelectionNews, SessionChoices, SessionRun,
-    SessionShares, SessionStore, SessionSwaps, SharedSession, SubmissionRefusal, Submitting,
-    TASK_NOT_RUNNING, TaskConversations, TaskSwitch, TitleError, TransitionRequest, announce_goal,
-    announce_host, cancel_session_run, fork_session, goal_kickoff_input, hold_siblings, kept,
-    lock_selected, picking_mode, restored, running_prompt, stored_plan, user_title,
+    SessionShares, SessionStore, SharedSession, SubmissionRefusal, Submitting, TASK_NOT_RUNNING,
+    TaskConversations, TaskSwitch, TitleError, TransitionRequest, announce_goal, announce_host,
+    cancel_session_run, fork_session, goal_kickoff_input, hold_siblings, kept, lock_selected,
+    picking_mode, restored, running_prompt, stored_plan, user_title,
 };
 #[cfg(debug_assertions)]
-use super::{HeldRewinds, TEST_SUPPORT_MODEL, Unbound, detached_queue};
+use super::{HeldRewinds, SessionSwaps, TEST_SUPPORT_MODEL, Unbound, detached_queue};
 #[cfg(test)]
 use super::{IdleWatch, PickHold};
 use crate::agent::aside::SessionAsides;
@@ -50,7 +55,9 @@ use crate::restart::{HeldNotice, RestoredInterruption};
 #[cfg(debug_assertions)]
 use crate::session::BtwPrompt;
 use crate::session::changes::RestoreReport;
-use crate::session::choice::{ModelChoice, PlanPlace, Reasoning};
+#[cfg(debug_assertions)]
+use crate::session::choice::ModelChoice;
+use crate::session::choice::{PlanPlace, Reasoning};
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
     CancelOutcome, CancelTarget, ClientState, ContinuationOutcome, ControlCapabilities,
@@ -68,26 +75,34 @@ use crate::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use crate::session::peer_steward::PeerSlot;
 use crate::session::persist::{SessionWriter, acknowledged};
 use crate::session::query::QuerySources;
+#[cfg(debug_assertions)]
 use crate::session::queue::QueueReceiver;
 use crate::session::restore_guard::{RestoreGuard, TurnHold};
 use crate::session::session_queue::{SessionQueue, drafted_input};
 use crate::session::sidecars::task_context;
+#[cfg(debug_assertions)]
 use crate::session::turn::ModelSlot;
 use crate::session::work::drain_work;
 use crate::session::{
-    HeldAutomationEvents, LiveSettings, NativeSubscription, PlanEntry, RunCancels, SaveResponder,
-    SessionEvents, SessionReadResources, SessionResourceSlot, SessionRuntimes, SessionSnapshot,
-    SessionStateChange, SharedBtwPrompt, ToolsPreviewSource,
+    HeldAutomationEvents, NativeSubscription, RunCancels, SessionEvents, SessionResourceSlot,
+    SessionRuntimes, SessionStateChange, SharedBtwPrompt, ToolsPreviewSource,
+};
+#[cfg(debug_assertions)]
+use crate::session::{
+    LiveSettings, PlanEntry, SaveResponder, SessionReadResources, SessionSnapshot,
 };
 use crate::session_fork::BeforePrompt;
+#[cfg(debug_assertions)]
 use crate::tools::PathLocks;
 use crate::tools::native::plan::PlanTarget;
 use crate::types::BACKGROUND_EVENT_RUN_ID;
 use crate::workflow::WorkflowHandle;
+#[cfg(debug_assertions)]
+use crate::{AgentConfig, SharedHistory, SubagentHistoryStore};
 use crate::{
-    AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AnswerBroker, ConversationControl,
-    Envelope, EventSender, GoalHandle, GuidanceOrigin, McpHandle, PromptAdmission, QueueItemId,
-    Replacement, SettingsChange, SharedHistory, SubagentHistoryStore, TaskCard, ThinkingConfig,
+    AgentError, AgentEvent, AgentInput, AgentMode, AnswerBroker, ConversationControl, Envelope,
+    EventSender, GoalHandle, GuidanceOrigin, McpHandle, PromptAdmission, QueueItemId, Replacement,
+    SettingsChange, TaskCard, ThinkingConfig,
 };
 
 pub struct InteractiveHandle {
@@ -783,6 +798,12 @@ impl InteractiveHandle {
             QueueRequest::WithdrawController { controller, reply } => {
                 reply.send(Ok(queue.withdraw_controller(controller)));
             }
+            QueueRequest::ControllerHold {
+                controller,
+                generation,
+                change,
+                reply,
+            } => reply.send(Ok(queue.change_holds(controller, generation, change))),
             QueueRequest::Compact {
                 message_id,
                 controller,
@@ -804,15 +825,15 @@ impl InteractiveHandle {
                     QueuePrompt::Prepared(input) => *input,
                 };
                 let refusal = if input.is_blank() && !input.resume {
-                    Some(EMPTY_PROMPT_ERR)
+                    Some(EMPTY_PROMPT_ERR.into())
                 } else {
                     queue
                         .misses_plan_target(&input)
-                        .then_some(PLAN_TARGET_ERR)
+                        .then(|| PLAN_TARGET_ERR.into())
                         .or_else(|| self.front_end_refusal(Submitting::Prompt))
                 };
                 if let Some(refusal) = refusal {
-                    let refused = QueueRefusal::AdmissionBlocked(refusal.into());
+                    let refused = QueueRefusal::AdmissionBlocked(refusal);
                     self.reply_queue_admission(reply, Ok(QueueOutcome::Refused(refused)));
                     return;
                 }
@@ -1270,17 +1291,23 @@ impl InteractiveHandle {
         news.announce_change(&before);
     }
 
-    /// Keeps the pick in force in every save of a session whose client commits its picks, so a
-    /// save never puts the client's older pick back over a controller's. A session no client
-    /// commits picks for stores its pick with its next run.
+    /// Stores the pick in force as it is made. A session whose client commits its picks keeps
+    /// it in every save, so a save never puts the client's older pick back over a controller's.
+    /// Each save reads the pick as it takes the record, so the record keeps the picks' order.
     fn keep_pick(
         &self,
     ) -> Option<impl Future<Output = Result<(), ControlError>> + Send + 'static + use<>> {
-        self.selection.load().is_some().then(|| {
+        (self.store.strong_count() > 0).then(|| {
             let selection = Arc::clone(&self.selection);
             let choices = self.choices.clone();
-            self.save_with(move |_| {
-                selection.store(Some(Arc::new(choices.selected().session_model())));
+            self.save_with(move |store| {
+                let picked = choices.selected().session_model();
+                if selection.load().is_some() {
+                    selection.store(Some(Arc::new(picked)));
+                } else {
+                    store.session.set_model(picked.model.spec());
+                    store.set_reasoning(&picked.thinking, picked.fast);
+                }
             })
         })
     }
@@ -1504,11 +1531,14 @@ impl InteractiveHandle {
         }
     }
 
-    /// Why the front end refuses `submitting` now. A tab's refusal reads its stop latch.
-    fn front_end_refusal(&self, submitting: Submitting) -> Option<&'static str> {
+    /// Why the front end or another controller refuses `submitting` now. A tab's refusal
+    /// reads its stop latch.
+    fn front_end_refusal(&self, submitting: Submitting) -> Option<String> {
         self.submission_refusal
             .as_ref()
             .and_then(|refusal| refusal(submitting))
+            .map(String::from)
+            .or_else(|| self.queue.controller_refusal(submitting))
     }
 
     /// Admits a goal as the TUI does. Idle, its kickoff is the prompt the session starts next.
@@ -1524,7 +1554,7 @@ impl InteractiveHandle {
             return GoalAdmission::Refused(QueueRefusal::Held);
         }
         if let Some(refusal) = self.front_end_refusal(Submitting::Goal) {
-            return GoalAdmission::Refused(QueueRefusal::AdmissionBlocked(refusal.into()));
+            return GoalAdmission::Refused(QueueRefusal::AdmissionBlocked(refusal));
         }
         let workflow = self.workflow();
         let busy = self.cancels.current().is_some()
@@ -2200,7 +2230,7 @@ mod tests {
         last_request_texts, logged_goals, mentions, message_body, next_selection,
         permission_manager, picked_selection, plan_ready, prompt, queue_request, run_ended,
         run_turn, select_plan, server_config, server_name, session_id, set_goal,
-        shutdown_interactive, state_changes, status_after_shutdown, stored_selection,
+        shutdown_interactive, state_changes, status_after_shutdown, stored_as, stored_selection,
         submit_interrupt, tab_session, text_answer, told, tool_done, transition, trust_and_start,
         turn_events, turn_run_id, unoffered_call, vacate_async, wait_for_run, wait_for_turn,
         within,
@@ -2210,8 +2240,9 @@ mod tests {
     use crate::peers::PeerHost;
     use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog};
     use crate::session::control::{
-        AsidePrompt, AsideRequest, CancelTarget, ControlReply, Controller, LiveCommand,
-        QueueRequest, QueuedMessage, RestoreMode, SessionSettings, TaskGuideState,
+        AsidePrompt, AsideRequest, CancelTarget, ClientImplement, ControlReply, Controller,
+        ControllerHold, HoldChange, LiveCommand, QueueRequest, QueuedMessage, RestoreMode,
+        SessionSettings, TaskGuideState,
     };
     use crate::session::scheduler::{SESSION_STOP, STOP_FAILED_REFUSAL};
     use crate::session::transition::{BoundarySwap, Swap};
@@ -5804,6 +5835,99 @@ mod tests {
         });
     }
 
+    /// The run that implements the plan autopilot chose waits for the reply of the controller
+    /// that decides it, and once that controller lets go, the runtime implements the plan itself.
+    #[cfg(unix)]
+    #[test_case(true; "the_controllers_reply_opens_the_run")]
+    #[test_case(false; "a_controller_that_lets_go_leaves_the_plan_to_the_runtime")]
+    fn an_implement_waits_for_the_controller_that_decides_it(replies: bool) {
+        const OPENING: &str = "Implement the plan the controller captured.";
+        const DECIDED: &str = "the implement run must open as the deciding controller left it";
+        smol::block_on(async {
+            let mut session = WorkflowSession::new(false);
+            let controller = CaudraId::generate();
+            session.tab.controller = Some(controller);
+            crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
+            session.host_cwd = Some(session.project.clone());
+            for private in [session.state_dir.persistent_path(), &session.project] {
+                std::fs::set_permissions(private, Permissions::from_mode(PRIVATE_DIRECTORY_MODE))
+                    .unwrap();
+            }
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session
+                .spawn_with(false, None, false, None, Some(autopilot_params()))
+                .await;
+            handle.engage_autopilot(false);
+            handle
+                .set_mode(
+                    AgentMode::Plan(session.project.join(PLAN_FILE)),
+                    PermissionMode::Yolo,
+                )
+                .await
+                .unwrap();
+            for response in [
+                plan_write_response(),
+                answer_text(PLAN_READY),
+                answer_text(IMPLEMENT_VERDICT),
+                text_answer(),
+            ] {
+                responses.send(response).unwrap();
+            }
+            handle.queue.prompt(prompt(PLANNING_PROMPT)).unwrap();
+            let (chosen_by, planned) = run_turn(&handle.event_rx).await;
+            let Some(seq) = planned.iter().find_map(|event| match event {
+                AgentEvent::Autopilot(AutopilotEvent::ImplementPlan { seq }) => Some(*seq),
+                _ => None,
+            }) else {
+                panic!("{IMPLEMENTED}: {planned:?}");
+            };
+
+            let change = if replies {
+                HoldChange::Set(ControllerHold::Implement(Box::new(ClientImplement {
+                    chosen_by,
+                    opening: Some(Message::autopilot_observation(
+                        OPENING.into(),
+                        AutopilotOrigin {
+                            seq,
+                            kind: AutopilotMessageKind::Implement,
+                        },
+                    )),
+                })))
+            } else {
+                HoldChange::Release
+            };
+            let applied = command(&handle, |reply| {
+                SessionCommand::Queue(QueueRequest::ControllerHold {
+                    controller,
+                    generation: 0,
+                    change,
+                    reply,
+                })
+            })
+            .await;
+            within(DECIDED, wait_for_turn(&handle.event_rx)).await;
+
+            let requests = session.provider.requests.lock().unwrap().clone();
+            let opened_with = |text: &str| {
+                requests.last().expect(DECIDED).iter().any(|message| {
+                    message.autopilot_event
+                        == Some(AutopilotOrigin {
+                            seq,
+                            kind: AutopilotMessageKind::Implement,
+                        })
+                        && message.user_text().is_some_and(|user| user.contains(text))
+                })
+            };
+            assert!(matches!(applied, Ok(true)), "{DECIDED}");
+            assert!(
+                opened_with(if replies { OPENING } else { PLAN_TEXT }),
+                "{DECIDED}"
+            );
+            shutdown_interactive(handle).await;
+        });
+    }
+
     /// A tab's mode selection while it plans calls off none of the runs owed since: the plan
     /// autopilot chose still runs.
     #[cfg(unix)]
@@ -5972,15 +6096,6 @@ mod tests {
 
     const CONTROLLER_PICK_LOST: &str =
         "a session whose client commits its picks reopens on a controller's later pick";
-
-    /// The model, thinking and speed `selection` stores.
-    fn stored_as(selection: SessionModel) -> Option<(String, Option<StoredThinking>, bool)> {
-        Some((
-            selection.model.spec(),
-            Some(selection.thinking.into()),
-            selection.fast,
-        ))
-    }
 
     /// Every save keeps the pick the session's client committed last, so a controller's pick
     /// after it must replace it there, or the session reopens on the client's.

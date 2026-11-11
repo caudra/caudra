@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Stdout, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::process::ExitCode;
@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use caudra_acp::native::{LinkControllers, NativeLink};
 use caudra_acp::{
     AcpHost, Activity, ActivityChange, ActivitySink, ConnectionPolicy, IdleClose as HostClose,
     NativeAttachment, Open, PolicySource, RemotePolicy, TabParams,
@@ -15,16 +16,20 @@ use caudra_agent::peers::{self, PeerInfo, ReleaseFailure, ReleaseWhen};
 use caudra_agent::worktree::{Backend, CLOSING_WITHIN};
 use caudra_serve::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity, Claim,
-    Holders, HostClaim, HostSessions, IdleClose, Instance, ListedSession, LiveNodePolicy,
-    NO_HUB_LINE, NO_SERVER_LINE, Projects, RUNNING_LINE, Running, STOPPED_LINE, ServeError, Server,
-    SessionVisibility, StatusFeed, TerminalSessions, VERSION, invite_node, no_pair_line,
-    node_lines, pair_lines, pid_line, print_line, revoke_node, sessions_may_run,
+    Holders, HostClaim, HostSessions, IdleClose, Instance, LOGIN_CODE_LIFETIME, ListedSession,
+    LiveNodePolicy, NO_HUB_LINE, NO_SERVER_LINE, NativeJoin, NativeServing, PairChoice, Projects,
+    RUNNING_LINE, Running, STOPPED_LINE, ServeError, Server, SessionVisibility, StatusFeed,
+    TerminalSessions, VERSION, find_interface, invite_node, no_interface_line, no_pair_line,
+    node_lines, pair_lines, pair_screen, pid_line, print_line, revoke_node, sessions_may_run,
 };
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::OpenSession;
 use caudra_storage::{EphemeralRoot, StateDir, hold_instance, paths};
 use color_eyre::Result;
 use color_eyre::eyre::Context;
+use crossterm::QueueableCommand;
+use crossterm::cursor::MoveToPreviousLine;
+use crossterm::terminal::{self, Clear, ClearType};
 use futures_lite::future::Boxed;
 use smol::{Timer, future};
 
@@ -46,6 +51,10 @@ const OTHER_VERSION: &str = "Pass --replace to serve this one instead.";
 /// before it begins, so the rest of the close fits in it.
 const ASKING_WITHIN: Duration = Duration::from_secs(2);
 const HOST_STOPPED: &str = "Caudra's session host has stopped";
+const QUIT: &str = "q";
+const ESCAPE: char = '\x1b';
+/// The last character of the colour escapes a QR code prints.
+const ESCAPE_END: char = 'm';
 const PLAIN_HTTP: &str = "Warning: other devices reach this server over plain HTTP, which anyone on the network between them can read and change. Outside a network you trust, such as a tailnet, reach it through SSH forwarding (ssh -L) or a TLS proxy such as tailscale serve instead. Once another device has used a link below, sign in the next one with: caudra serve pair";
 
 /// The server's one ACP host, which every browser socket connects to until
@@ -59,6 +68,8 @@ pub(super) struct SharedHost {
     policy: Option<PolicySource>,
     /// Whether a TUI's hubs see only the tabs it has open.
     open_only: bool,
+    /// Who the hubs' native clients are, across every link each opens.
+    controllers: Arc<LinkControllers>,
 }
 
 impl SharedHost {
@@ -68,6 +79,7 @@ impl SharedHost {
             stopping: Arc::default(),
             policy: None,
             open_only: false,
+            controllers: Arc::default(),
         }
     }
 
@@ -271,6 +283,28 @@ impl AcpConnector for SharedHost {
         Some(connection.into())
     }
 
+    /// Joins the running `session` for a hub's native client, refused once the stop began,
+    /// while the host does not serve the session, or while it runs above the link's cap.
+    fn join_native(&self, session: CaudraId, controller: String) -> Option<NativeJoin> {
+        if self.stopping() {
+            return None;
+        }
+        let joining = self
+            .host()
+            .as_ref()?
+            .open_native(Open::Running { session }, TabParams::default());
+        let policy = self.policy.clone();
+        let controllers = Arc::clone(&self.controllers);
+        Some(Box::pin(async move {
+            let attachment = joining.await.map_err(|error| error.to_string())?;
+            let link = NativeLink::admit(attachment, policy)?;
+            let serving: NativeServing = Box::new(move |input, output| {
+                Box::pin(async move { link.serve(&controllers, controller, input, output).await })
+            });
+            Ok(serving)
+        }))
+    }
+
     /// Stops every session, answering its prompts and releasing its lease.
     fn shutdown(&self) -> Result<(), AcpStopError> {
         self.stopping.store(true, Ordering::SeqCst);
@@ -453,27 +487,135 @@ fn held_while_running(
     stopped
 }
 
-/// Prints a link for each address the running server is reachable at from
-/// another device, all with one fresh login code.
-pub fn pair() -> Result<ExitCode> {
+/// Shows the running server's sign-in links, all with one fresh login code.
+/// On a terminal, the QR code of the likeliest one, or of `interface`, and
+/// without `interface`, a numbered list to show another's. Otherwise each
+/// link as a labelled line, or `interface`'s alone.
+pub fn pair(interface: Option<&str>) -> Result<ExitCode> {
     let storage = StateDir::resolve().context("resolve data directory")?;
-    let running = match Instance::claim(&storage, CLAIM_BUDGET)? {
+    let Some(running) = running_server(&storage)? else {
+        return Ok(ExitCode::FAILURE);
+    };
+    let links = &running.pair_links;
+    let shown = match interface {
+        None => 0,
+        Some(wanted) => match find_interface(links, wanted) {
+            Some(shown) => shown,
+            None => {
+                eprintln!("{}", no_interface_line(wanted, links));
+                return Ok(ExitCode::FAILURE);
+            }
+        },
+    };
+    if links.iter().all(PairChoice::is_loopback) {
+        eprintln!("{}", no_pair_line(running.listens_beyond_loopback));
+    }
+    if !io::stdout().is_terminal() {
+        let printed = if interface.is_some() {
+            &links[shown..=shown]
+        } else {
+            links.as_slice()
+        };
+        println!("{}", pair_lines(printed));
+        return Ok(ExitCode::SUCCESS);
+    }
+    if interface.is_some() || links.len() == 1 {
+        println!("{}", pair_screen(links, shown, false));
+        return Ok(ExitCode::SUCCESS);
+    }
+    choose(&storage, running, shown)
+}
+
+/// The running server, as [`Instance::claim`] found it, or `None` once it
+/// said that none runs.
+fn running_server(storage: &StateDir) -> Result<Option<Running>> {
+    match Instance::claim(storage, CLAIM_BUDGET)? {
         Claim::Won(_) => {
             eprintln!("{NO_SERVER_LINE}");
-            return Ok(ExitCode::FAILURE);
+            Ok(None)
         }
-        Claim::Running(running) => running,
-    };
-    if running.pair_urls.is_empty() {
-        eprintln!("{}", no_pair_line(running.listens_beyond_loopback));
-        eprintln!("{}", pid_line(running.record.pid));
-        return Ok(ExitCode::FAILURE);
+        Claim::Running(running) => Ok(Some(running)),
     }
-    println!(
-        "{}",
-        pair_lines(&running.pair_urls, io::stdout().is_terminal())
-    );
-    Ok(ExitCode::SUCCESS)
+}
+
+/// Shows `shown`'s screen until the user quits with Enter, `q`, or the end
+/// of input, and redraws it in place with the link each number they type
+/// picks, minting a fresh code once the shown one may have expired.
+fn choose(storage: &StateDir, mut running: Running, mut shown: usize) -> Result<ExitCode> {
+    let mut minted = Instant::now();
+    let mut stdout = io::stdout();
+    loop {
+        let screen = pair_screen(&running.pair_links, shown, true);
+        write!(stdout, "{screen}")?;
+        stdout.flush()?;
+        let mut answer = String::new();
+        if io::stdin().read_line(&mut answer)? == 0 {
+            writeln!(stdout)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        let answer = answer.trim();
+        if answer.is_empty() || answer.eq_ignore_ascii_case(QUIT) {
+            return Ok(ExitCode::SUCCESS);
+        }
+        let picked = answer
+            .parse::<usize>()
+            .ok()
+            .and_then(|number| number.checked_sub(1))
+            .filter(|index| *index < running.pair_links.len());
+        if minted.elapsed() >= LOGIN_CODE_LIFETIME {
+            let interface = running.pair_links[picked.unwrap_or(shown)]
+                .interface
+                .clone();
+            let Some(fresh) = running_server(storage)? else {
+                return Ok(ExitCode::FAILURE);
+            };
+            running = fresh;
+            minted = Instant::now();
+            shown = find_interface(&running.pair_links, &interface).unwrap_or_default();
+        } else if let Some(picked) = picked {
+            shown = picked;
+        }
+        erase(&mut stdout, &format!("{screen}{answer}"))?;
+    }
+}
+
+/// Moves back to the first line of `screen` and clears from there, or when
+/// the terminal is too short to hold it, leaves it and starts below.
+fn erase(stdout: &mut Stdout, screen: &str) -> io::Result<()> {
+    let fits = terminal::size().map(|(columns, height)| (screen_rows(screen, columns), height));
+    if let Ok((rows, height)) = fits
+        && rows < height
+    {
+        stdout.queue(MoveToPreviousLine(rows))?;
+        stdout.queue(Clear(ClearType::FromCursorDown))?;
+    } else {
+        writeln!(stdout)?;
+    }
+    Ok(())
+}
+
+/// The terminal rows `text` takes in `columns`, counting each line's
+/// wrapping and none of its colour escapes.
+fn screen_rows(text: &str, columns: u16) -> u16 {
+    let columns = usize::from(columns.max(1));
+    let rows: usize = text
+        .split('\n')
+        .map(|line| visible_width(line).div_ceil(columns).max(1))
+        .sum();
+    u16::try_from(rows).unwrap_or(u16::MAX)
+}
+
+fn visible_width(line: &str) -> usize {
+    let mut width = 0;
+    let mut chars = line.chars();
+    while let Some(char) = chars.next() {
+        if char == ESCAPE {
+            chars.by_ref().find(|char| *char == ESCAPE_END);
+        } else {
+            width += 1;
+        }
+    }
+    width
 }
 
 /// Prints a `caudra link` command for each address the running server is
@@ -574,6 +716,14 @@ mod tests {
     const WAITED_PAST: &str = "a removal must stop waiting on closes once its wait runs out";
     const CLOSE_IN_TIME_REFUSED: &str =
         "a close that ends before the wait runs out must count as closed";
+
+    #[test_case("abc", 80, 1 ; "short_line")]
+    #[test_case("abcdef", 3, 2 ; "line_that_wraps")]
+    #[test_case("abc\n\nde", 80, 3 ; "empty_line_takes_a_row")]
+    #[test_case("\x1b[30;107mabcd\x1b[0m", 4, 1 ; "colour_escapes_take_no_columns")]
+    fn screen_takes_a_row_per_line_and_per_wrap(text: &str, columns: u16, rows: u16) {
+        assert_eq!(screen_rows(text, columns), rows);
+    }
 
     /// Accounts that are signed in, never the machine's.
     struct SignedIn;

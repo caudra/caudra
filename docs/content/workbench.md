@@ -246,6 +246,8 @@ Any number of commits can stay open at once, and a folder folded under one commi
 
 Diffs open as read-only tabs. In the diff of a change in the working tree, `S` stages the hunk under the caret and `X` discards it, after you confirm with `D`. In a staged change's diff, `U` unstages it. The tab then reads the diff again with the caret on the hunk that took its place. If the file changed after the tab read the diff, Caudra refuses the hunk and reads the diff again.
 
+A diff tab opens on a line diff and switches to the syntax diff when it is ready. Until then, the status row reads `Computing syntax diff…`. A side over 1 MiB, very long lines, a minified file, or a change too large to compare in time keeps the line diff, and the status row says why, such as `Line diff because the change is too large`. A file with no grammar gets no note.
+
 Discarding is destructive. On one file it asks for a second press of the same key or a second click of `↺`. On a folder or a whole section it raises a dialog instead, because a row says how many paths it covers and not what is in them.
 
 A file with a merge conflict, marked `!`, opens as a merge tab with the caret on its first conflict. Changes that only one side made are already merged. Each conflict shows its Current lines, from `HEAD`, its Incoming lines, from the commit being merged, and the Result it takes now. The headers name each branch when Caudra can find one.

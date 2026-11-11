@@ -137,10 +137,15 @@ def keep(home: Path, count: int) -> None:
 
 
 def start_keeper(home: Path) -> dict:
+    """Start a keeper and wait for its own record.
+
+    A new pipe can get the inode of the one it replaces, so until the new keeper records itself,
+    the previous keeper's record can still look current.
+    """
     fifo = home / FIFO_NAME
     fifo.unlink(missing_ok=True)
     os.mkfifo(fifo, FIFO_MODE)
-    subprocess.Popen(
+    keeper = subprocess.Popen(
         [sys.executable, __file__, "keep", str(home), str(jobs())],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -150,7 +155,7 @@ def start_keeper(home: Path) -> dict:
     )
     deadline = time.monotonic() + READY_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
-        if record := keeper_record(home):
+        if (record := keeper_record(home)) and record["pid"] == keeper.pid:
             return record
         time.sleep(READY_POLL_SECONDS)
     raise Refused("the keeper did not start")

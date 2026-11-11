@@ -3,7 +3,7 @@ use axum::response::{IntoResponse, Response};
 use caudra_config::LinkService;
 use caudra_link::control::ProcessKind;
 use caudra_link::identity::Locator;
-use caudra_storage::id::SessionRef;
+use caudra_storage::id::{CaudraId, SessionRef};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
@@ -168,6 +168,14 @@ impl Selection {
 }
 
 impl Linked {
+    /// The process that announced `session`, while it is linked.
+    pub(super) fn holder(&self, session: CaudraId) -> Option<&Attached> {
+        let announced = self.sessions.get(&session).filter(|told| !told.offline)?;
+        self.instances
+            .iter()
+            .find(|attached| attached.instance == announced.holder.instance)
+    }
+
     pub(super) fn select(&self, selection: &Selection) -> Result<&Attached, RoutingRefusal> {
         let owner = selection.session.as_ref().and_then(|session| {
             session

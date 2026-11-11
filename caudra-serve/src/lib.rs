@@ -14,6 +14,7 @@ mod grouped;
 mod holder;
 mod instance;
 mod integrations;
+mod interfaces;
 mod lifetime;
 mod link;
 mod media;
@@ -88,25 +89,27 @@ use url::Host;
 use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, setsockopt};
 
 use acp_socket::{SocketLimits, Sockets};
-use auth::{Auth, Hosts, Secret, reachable_addresses};
+use auth::{Auth, Hosts, Secret};
 use devices::Devices;
 use events::EventHub;
 use holder::{PortHolder, by_holder, port_holder};
 use instance::{SERVE_DIRECTORY, ServerUrl};
+use interfaces::{PairInterface, pair_interfaces};
 use lifetime::Lifetime;
-use link::LinkHub;
-use node::{LocalNode, NodeState, Nodes, SELF_PREFIX};
+use link::{HostedSessions, LinkHub};
+use node::{LocalNode, Node, NodeState, Nodes, SELF_PREFIX};
 use projects::{Changing, WORKTREE_LIFETIME};
 use routes::{AppState, ServerInfo};
 use take_over::TakeOvers;
 
-pub use acp_socket::{AcpConnector, AcpInput, AcpOutput, AcpStopError};
-pub use auth::{LOCALHOST, LOGIN_FRAGMENT};
+pub use acp_socket::{AcpConnector, AcpInput, AcpOutput, AcpStopError, NativeJoin, NativeServing};
+pub use auth::{LOCALHOST, LOGIN_CODE_LIFETIME, LOGIN_FRAGMENT};
 pub use browser::over_socket_reach;
 pub use events::{Activity, ListedSession, MAX_LISTED_SUBAGENTS, StatusFeed, TerminalSessions};
 pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeRecord};
 #[cfg(unix)]
 pub use instance::{SOCKET_DIRECTORY, SOCKET_FILE};
+pub use interfaces::{PairChoice, find_interface};
 pub use link::{
     HeadlessNode, LinkPhase, LinkStore, LinkWatch, LinkedControl, LinkedHubStatus, LinkedProcess,
     LiveNodePolicy, NO_HUB_LINE, NO_NODES_LINE, NO_PAIRED_HUB_LINE, NODE_PAIR_LINE,
@@ -140,6 +143,15 @@ pub const STOPPED_LINE: &str = "Caudra server stopped";
 pub const SIGNED_IN_LINE: &str = "A browser signed in";
 /// What `caudra serve pair` prints before a link for each address.
 pub const PAIR_LINE: &str = "Open one of these links on the other device. A link signs in one device, once, within 5 minutes:";
+/// What `caudra serve pair` prints on a terminal before the link it shows.
+pub const PAIR_SCREEN_LINE: &str = "Scan this code with the other device, or open the link there. The link signs in one device, once, within 5 minutes:";
+pub const PAIR_PROMPT: &str =
+    "Type a number to show another interface's code, or press Enter to quit: ";
+/// What a started server prints under the QR code of its likeliest link.
+pub const PAIR_HINT: &str = "Run caudra serve pair to show another interface's code.";
+const SHOWN_MARKER: char = '*';
+const NO_INTERFACE: &str = "No interface has the name or address ";
+const CHOOSE_INTERFACE: &str = "Choose one of: ";
 pub const NO_SERVER_LINE: &str = "No Caudra server runs. Start one that other devices can reach, such as caudra serve --bind 0.0.0.0, then run caudra serve pair again.";
 pub const LOOPBACK_ONLY: &str =
     "The Caudra server listens on loopback only, so no other device can reach it.";
@@ -356,20 +368,63 @@ pub fn print_line(line: impl Display) {
     }
 }
 
-/// What `caudra serve pair` prints, and a started server after its own link:
-/// [`PAIR_LINE`], then each of `urls`, a line each, with its QR code under it
-/// when `qr_codes` is set.
-pub fn pair_lines(urls: &[String], qr_codes: bool) -> String {
+/// What `caudra serve pair` prints when its output is no terminal, and a
+/// started server after its own link: [`PAIR_LINE`], then each link as
+/// `<interface>: <url>`.
+pub fn pair_lines(links: &[PairChoice]) -> String {
     let mut lines = PAIR_LINE.to_owned();
-    for url in urls {
-        lines.push('\n');
-        lines.push_str(url);
-        if qr_codes && let Some(code) = qr::terminal(url) {
-            lines.push('\n');
-            lines.push_str(&code);
-        }
+    for link in links {
+        lines.push_str(&format!("\n{}: {}", link.interface, link.url));
     }
     lines
+}
+
+/// What `caudra serve pair` shows on a terminal: [`PAIR_SCREEN_LINE`],
+/// `links[shown]` with its QR code, and with `choices`, the numbered list
+/// of every link's interface, the shown one marked, then [`PAIR_PROMPT`].
+pub fn pair_screen(links: &[PairChoice], shown: usize, choices: bool) -> String {
+    let link = &links[shown];
+    let mut lines = format!(
+        "{PAIR_SCREEN_LINE}\n{} ({}): {}",
+        link.interface,
+        link.address.ip(),
+        link.url
+    );
+    if let Some(code) = qr::terminal(&link.url) {
+        lines.push_str(&format!("\n{code}"));
+    }
+    if !choices {
+        return lines;
+    }
+    let width = links
+        .iter()
+        .map(|link| link.interface.chars().count())
+        .max()
+        .unwrap_or_default();
+    for (index, link) in links.iter().enumerate() {
+        let marker = if index == shown { SHOWN_MARKER } else { ' ' };
+        lines.push_str(&format!(
+            "\n{marker} {}) {:<width$}  {}",
+            index + 1,
+            link.interface,
+            link.address.ip()
+        ));
+    }
+    lines.push_str(&format!("\n{PAIR_PROMPT}"));
+    lines
+}
+
+/// What `caudra serve pair --interface` says when no link has `wanted` as
+/// its interface or address: the ones it may name instead.
+pub fn no_interface_line(wanted: &str, links: &[PairChoice]) -> String {
+    let choices: Vec<String> = links
+        .iter()
+        .map(|link| format!("{} ({})", link.interface, link.address.ip()))
+        .collect();
+    format!(
+        "{NO_INTERFACE}{wanted}. {CHOOSE_INTERFACE}{}",
+        choices.join(", ")
+    )
 }
 
 /// What `caudra serve pair` says when the server it found has no address
@@ -395,7 +450,7 @@ pub(crate) fn print_warning(line: impl Display) {
 /// `POST /api/shutdown`, or drop, which all run the same stop.
 pub struct Server {
     url: ServerUrl,
-    pair_addresses: Vec<SocketAddr>,
+    pair_interfaces: Vec<PairInterface>,
     auth: Arc<Auth>,
     stop: CancellationToken,
     thread: Option<JoinHandle<Result<(), ServeError>>>,
@@ -473,10 +528,10 @@ impl Server {
             });
         let links_at_stop = links.as_ref().ok().cloned();
         let listens_beyond_loopback = !bound.ip().is_loopback();
-        let reachable = reachable_addresses(bound.ip(), dual_stack);
-        let pair_addresses: Vec<SocketAddr> = reachable
+        let pair_interfaces = pair_interfaces(bound, dual_stack);
+        let reachable = pair_interfaces
             .iter()
-            .map(|ip| SocketAddr::new(*ip, bound.port()))
+            .map(|interface| interface.address.ip())
             .collect();
         let stop_deadline = socket_limits.stop_deadline;
         let sockets = Arc::new(Sockets::new(socket_limits));
@@ -497,7 +552,7 @@ impl Server {
         let (serving, signals, events) = {
             let _context = runtime.enter();
             let events = EventHub::start(
-                status,
+                status.clone(),
                 Arc::clone(&acp),
                 state_dir.clone(),
                 links.as_ref().ok().cloned(),
@@ -528,7 +583,7 @@ impl Server {
             stop.clone(),
             Arc::clone(&changing),
         ));
-        let own_node = LocalNode::new(NodeState {
+        let own_node: Arc<dyn Node> = Arc::new(LocalNode::new(NodeState {
             auth: Arc::clone(&auth),
             stop: stop.clone(),
             sockets: Arc::clone(&sockets),
@@ -540,7 +595,14 @@ impl Server {
             prefix: SELF_PREFIX.to_owned(),
             policy: None,
             diffs: Arc::default(),
-        });
+        }));
+        if let Ok(links) = &links {
+            let sessions = HostedSessions {
+                host: Arc::clone(&acp),
+                feed: status,
+            };
+            links.host_natively(Arc::clone(&own_node), Arc::new(sessions));
+        }
         let router = routes::router(AppState {
             auth: Arc::clone(&auth),
             info,
@@ -548,12 +610,11 @@ impl Server {
             integrations: Arc::new(Hub::open(state_dir.clone(), Http::standard(integrations))),
             stop: stop.clone(),
             sockets,
-            nodes: Nodes::new(Arc::new(own_node), links),
+            nodes: Nodes::new(own_node, links),
             events,
             hosts: Hosts::new(reachable, &access.allowed_hosts),
             allowed_origins: access.allowed_origins,
-            pair_addresses: pair_addresses.clone(),
-            bound,
+            pair_interfaces: pair_interfaces.clone(),
             listens_beyond_loopback,
         });
         if let Some(instance) = &serving.claim {
@@ -592,7 +653,7 @@ impl Server {
             })?;
         Ok(Self {
             url,
-            pair_addresses,
+            pair_interfaces,
             auth,
             stop,
             thread: Some(thread),
@@ -617,20 +678,40 @@ impl Server {
             .login_url(&self.url))
     }
 
-    /// What a started server prints: [`READY_LINE`], a link for a browser on
-    /// this machine, and on an address beyond loopback, the links `caudra
-    /// serve pair` would print, with a code of their own, so signing in here
-    /// spends none of them, and with their QR codes when `qr_codes` is set.
+    /// What a started server prints: [`READY_LINE`] and a link for a browser
+    /// on this machine. On an address beyond loopback, [`pair_lines`] follow
+    /// for every other interface, with a code of their own, so signing in
+    /// here spends none of them. `qr_codes` adds the QR code of the
+    /// likeliest of those links and [`PAIR_HINT`], or on loopback alone, the
+    /// code of this machine's link.
     pub fn ready_lines(&self, qr_codes: bool) -> Result<String, ServeError> {
-        let ready = format!("{READY_LINE}\n{}", self.login_url()?);
-        if self.pair_addresses.is_empty() {
-            return Ok(ready);
+        let login_url = self.login_url()?;
+        let mut lines = format!("{READY_LINE}\n{login_url}");
+        let others: Vec<PairInterface> = self
+            .pair_interfaces
+            .iter()
+            .filter(|interface| !interface.address.ip().is_loopback())
+            .cloned()
+            .collect();
+        let Some(likeliest) = others.first() else {
+            if qr_codes && let Some(code) = qr::terminal(&login_url) {
+                lines.push_str(&format!("\n{code}"));
+            }
+            return Ok(lines);
+        };
+        let links = self
+            .auth
+            .mint_login_code(Instant::now())?
+            .pair_choices(&others);
+        lines.push_str(&format!("\n{}", pair_lines(&links)));
+        if qr_codes && let Some(code) = qr::terminal(&links[0].url) {
+            lines.push_str(&format!(
+                "\n{} ({}):\n{code}\n{PAIR_HINT}",
+                likeliest.interface,
+                likeliest.address.ip()
+            ));
         }
-        let code = self.auth.mint_login_code(Instant::now())?;
-        Ok(format!(
-            "{ready}\n{}",
-            pair_lines(&code.pair_urls(&self.pair_addresses), qr_codes)
-        ))
+        Ok(lines)
     }
 
     /// Blocks until a stop is requested and the server has wound down: its
@@ -1140,11 +1221,16 @@ mod tests {
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
     use super::*;
+    use crate::auth::LoginCode;
     use crate::test_server::{TestServer, UNFINISHED_BODY};
 
     const HELD_CONNECTIONS: u32 = 2;
     const PAIR_URL: &str = "http://192.168.1.20:22837/#code=Vb2";
     const OTHER_PAIR_URL: &str = "http://100.64.0.2:22837/#code=Vb2";
+    const PAIR_ADDRESS: &str = "192.168.1.20:22837";
+    const OTHER_PAIR_ADDRESS: &str = "100.64.0.2:22837";
+    const TAILSCALE: &str = "tailscale0";
+    const LAN: &str = "wlan0";
     const SHORT_LIFETIME: Duration = Duration::from_millis(500);
     const HELD_FOR: Duration = Duration::from_secs(3600);
     const ONE_SLOT: u32 = 1;
@@ -1413,12 +1499,27 @@ mod tests {
         );
     }
 
+    fn choices() -> Vec<PairChoice> {
+        vec![
+            PairChoice {
+                interface: TAILSCALE.to_owned(),
+                address: OTHER_PAIR_ADDRESS.parse().unwrap(),
+                url: OTHER_PAIR_URL.to_owned(),
+            },
+            PairChoice {
+                interface: LAN.to_owned(),
+                address: PAIR_ADDRESS.parse().unwrap(),
+                url: PAIR_URL.to_owned(),
+            },
+        ]
+    }
+
     /// A started server prints its own link after the ready line, and on a
-    /// wildcard, the links `caudra serve pair` prints for each address
-    /// another device reaches, with a code of their own that works too.
+    /// wildcard, a labelled link for each interface but loopback, which its
+    /// own link covers, with a code of their own that works too.
     #[test_case(Ipv4Addr::LOCALHOST.into() ; "loopback_bind")]
     #[test_case(Ipv4Addr::UNSPECIFIED.into() ; "wildcard_bind")]
-    fn ready_lines_add_a_pair_link_for_each_reachable_address(ip: IpAddr) {
+    fn ready_lines_add_a_pair_link_for_each_interface_but_loopback(ip: IpAddr) {
         let server = TestServer::start_bound(ip);
         let url = server.server.url();
 
@@ -1430,8 +1531,12 @@ mod tests {
         let (own_url, own_code) = own.split_once(LOGIN_FRAGMENT).expect(NO_OWN_LINK);
         assert_eq!(own_url, url.to_string());
         let pair: Vec<&str> = lines.collect();
-        let addresses = reachable_addresses(ip, false);
-        let expected = if addresses.is_empty() {
+        let others: Vec<PairInterface> =
+            pair_interfaces(SocketAddr::new(ip, url.addr().port()), false)
+                .into_iter()
+                .filter(|interface| !interface.address.ip().is_loopback())
+                .collect();
+        let expected = if others.is_empty() {
             String::new()
         } else {
             let (_, pair_code) = pair
@@ -1440,31 +1545,47 @@ mod tests {
                 .expect(NO_PAIR_LINK);
             assert_ne!(pair_code, own_code, "{SHARED_CODE}");
             assert_eq!(server.redeem(pair_code).status, StatusCode::OK);
-            let port = url.addr().port();
-            let links: Vec<String> = addresses
-                .into_iter()
-                .map(|ip| {
-                    let url = ServerUrl::from(SocketAddr::new(ip, port));
-                    format!("{url}{LOGIN_FRAGMENT}{pair_code}")
-                })
-                .collect();
-            pair_lines(&links, false)
+            let code = LoginCode::try_from(pair_code.to_owned()).unwrap();
+            pair_lines(&code.pair_choices(&others))
         };
         assert_eq!(pair.join("\n"), expected);
         assert_eq!(server.redeem(own_code).status, StatusCode::OK);
     }
 
     #[test]
-    fn pair_lines_put_each_links_qr_code_under_it() {
-        let links = [PAIR_URL.to_owned(), OTHER_PAIR_URL.to_owned()];
-
-        let printed = pair_lines(&links, true);
+    fn pair_lines_label_each_link_with_its_interface() {
+        let printed = pair_lines(&choices());
 
         let expected = [
             PAIR_LINE.to_owned(),
-            PAIR_URL.to_owned(),
+            format!("{TAILSCALE}: {OTHER_PAIR_URL}"),
+            format!("{LAN}: {PAIR_URL}"),
+        ];
+        assert_eq!(printed, expected.join("\n"));
+    }
+
+    #[test]
+    fn pair_screen_shows_one_code_and_numbers_every_interface() {
+        let printed = pair_screen(&choices(), 1, true);
+
+        let expected = [
+            PAIR_SCREEN_LINE.to_owned(),
+            format!("{LAN} (192.168.1.20): {PAIR_URL}"),
             qr::terminal(PAIR_URL).unwrap(),
-            OTHER_PAIR_URL.to_owned(),
+            "  1) tailscale0  100.64.0.2".to_owned(),
+            "* 2) wlan0       192.168.1.20".to_owned(),
+            PAIR_PROMPT.to_owned(),
+        ];
+        assert_eq!(printed, expected.join("\n"));
+    }
+
+    #[test]
+    fn pair_screen_without_choices_ends_with_the_code() {
+        let printed = pair_screen(&choices(), 0, false);
+
+        let expected = [
+            PAIR_SCREEN_LINE.to_owned(),
+            format!("{TAILSCALE} (100.64.0.2): {OTHER_PAIR_URL}"),
             qr::terminal(OTHER_PAIR_URL).unwrap(),
         ];
         assert_eq!(printed, expected.join("\n"));

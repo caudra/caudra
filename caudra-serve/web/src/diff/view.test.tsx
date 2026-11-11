@@ -1,19 +1,27 @@
 import { afterEach, expect, jest, mock, test } from "bun:test"
+import { readFileSync } from "node:fs"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { EditorView } from "@codemirror/view"
 
 import { WorkbenchError, type workbenchClient } from "@/workbench/client"
+import { language } from "@/workbench/language"
 import type { FileDiff } from "@/workbench/schema"
 import { EDIT, FOLDS, MOVES, type Fixture } from "./fixtures"
 import { PREVIEW_DELAY, useLiveStructure } from "./live"
 import type { DiffStructure, HunkRef } from "./model"
-import DiffView, { type DiffViewProps } from "./view"
+import { EVEN_SHARE, SIDES_KEY, sidesShare, WHOLE } from "./split-setting"
+import DiffView, { RESIZE_SIDES, UPDATING, type DiffViewProps } from "./view"
 
 const PATH = "lib.rs"
 const STALE = "stale reply"
 const FRESH = "fresh reply"
 const HUNK_ACTION = "Stage hunk"
+const STYLES = new URL("./diff.css", import.meta.url)
+const RULE = /([^{}]+)\{([^{}]*)\}/g
+const BACKGROUND = /background:([^;]*)/
+const SEE_THROUGH = /transparent|none/
+const KEPT_SHARE = 30
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -24,6 +32,7 @@ const mounted: Root[] = []
 
 afterEach(() => {
   jest.useRealTimers()
+  localStorage.removeItem(SIDES_KEY)
   for (const root of mounted.splice(0)) act(() => root.unmount())
   document.body.replaceChildren()
 })
@@ -53,6 +62,7 @@ test("split shows both sides with gaps where the other side has more rows", asyn
   expect(container.querySelectorAll(".cm-editor")).toHaveLength(2)
   const [before, after] = container.querySelectorAll(".dv-side")
   expect(before.querySelector(".dv-gap")?.getAttribute("style")).toContain("--dv-rows: 4")
+  expect(before.querySelector(".dv-hunk")!.compareDocumentPosition(before.querySelector(".dv-gap")!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   expect(after.querySelector(".dv-gap")?.getAttribute("style")).toContain("--dv-rows: 4")
   expect(container.querySelectorAll(".dv-hunk")).toHaveLength(2)
   expect(after.querySelectorAll(".dv-line-moved")).toHaveLength(3)
@@ -119,8 +129,25 @@ test("each hunk header holds the actions its caller draws", async () => {
 })
 
 test("a diff without a structure compares the texts here", async () => {
-  const { container } = await mount(<DiffView path="notes.txt" old={"a\nb\n"} next={"a\nc\n"} />)
-  expect([...container.querySelectorAll(".dv-mark-changed")].map(mark => mark.textContent)).toEqual(["b", "c"])
+  const { container } = await mount(<DiffView path="notes.txt" old={"a\nlet b = 1\n"} next={"a\nlet b = 2\n"} />)
+  expect([...container.querySelectorAll(".dv-mark-changed")].map(mark => mark.textContent)).toEqual(["1", "2"])
+})
+
+const CALL: Fixture = {
+  old: "fn main() {\n    let total = (\"b\", 2, false);\n}\n",
+  next: "fn main() {\n    let total = (\"a\", 1, true);\n}\n",
+  structure: { ...EDIT.structure, hunks: [{ ...EDIT.structure.hunks[0], rows: [["=", 1, 1], ["-", 2, [[18, 30, "c"]]], ["+", 2, [[18, 29, "c"]]], ["=", 3, 3]] }] },
+}
+
+test.each<[string, boolean]>([
+  ["split", true],
+  ["unified", false],
+])("a changed span that starts inside one syntax token and covers others is one element: %s", async (_, split) => {
+  const { container } = await view(CALL, { split })
+  await act(async () => { await language(PATH) })
+  const marks = [...container.querySelectorAll(".dv-mark-changed")]
+  expect(marks.map(mark => mark.textContent)).toEqual(['b", 2, false', 'a", 1, true'])
+  for (const mark of marks) expect(mark.querySelectorAll("span").length).toBeGreaterThanOrEqual(3)
 })
 
 type Client = ReturnType<typeof workbenchClient>
@@ -130,7 +157,7 @@ function Live({ client, text }: { client: Client; text: string }) {
   const live = useLiveStructure(client, { path: PATH, target: "working" }, BASE, text)
   return live.structure && <>
     {live.error && <p role="alert">{live.error}</p>}
-    <DiffView path={PATH} old={BASE.old} next={text} structure={live.structure} onChange={() => undefined} />
+    <DiffView path={PATH} old={BASE.old} next={text} structure={live.structure} updating={live.updating} onChange={() => undefined} />
   </>
 }
 
@@ -169,4 +196,43 @@ test("a refused preview asks again after the delay", async () => {
   expect(previewDiff).toHaveBeenCalledTimes(2)
   expect(container.textContent).toContain(FRESH)
   expect(container.querySelector('[role="alert"]')).toBeNull()
+})
+
+test("the toolbar says the diff is updating only while the server compares a draft", async () => {
+  jest.useFakeTimers()
+  const replies: ((structure: DiffStructure) => void)[] = []
+  const client = { previewDiff: (_query: object) => new Promise<DiffStructure>(resolve => replies.push(resolve)) } as unknown as Client
+  const { container } = await mount(<Live client={client} text={`${EDIT.next}typed\n`} />)
+  const updating = () => [...container.querySelectorAll('[role="status"]')].find(status => status.textContent === UPDATING)!
+  expect(updating().classList.contains("invisible")).toBe(true)
+  await act(async () => jest.advanceTimersByTime(PREVIEW_DELAY))
+  expect(updating().classList.contains("invisible")).toBe(false)
+  await act(async () => replies[0](EDIT.structure))
+  expect(updating().classList.contains("invisible")).toBe(true)
+})
+
+test("a diff compared line by line says why", async () => {
+  const { container } = await view({ ...EDIT, structure: { ...EDIT.structure, engine: "line:diff_deadline" } }, { compact: true })
+  expect(container.querySelector('[role="note"]')?.textContent).toBe("Compared line by line: the comparison took too long.")
+})
+
+test("changed lines tint without hiding the selection CodeMirror draws beneath them", () => {
+  const tints = [...readFileSync(STYLES, "utf8").matchAll(RULE)]
+    .filter(([, selector, body]) => selector.includes(".dv-line-") && BACKGROUND.test(body))
+    .map(([, , body]) => BACKGROUND.exec(body)![1])
+  expect(tints.length).toBeGreaterThan(0)
+  for (const tint of tints) expect(tint).toMatch(SEE_THROUGH)
+})
+
+test("split sides open at the share the last drag of their handle kept", async () => {
+  localStorage.setItem(SIDES_KEY, String(KEPT_SHARE))
+  const { container } = await view(EDIT, { split: true })
+  expect(container.querySelector('[role="separator"]')?.getAttribute("aria-label")).toBe(RESIZE_SIDES)
+  const shares = [...container.querySelectorAll<HTMLElement>("[data-panel]")].map(panel => Number(panel.style.flexGrow))
+  expect(shares).toEqual([KEPT_SHARE, WHOLE - KEPT_SHARE])
+})
+
+test.each([["unset", null], ["not a number", "wide"], ["nothing", "0"], ["everything", "100"]])("a kept share of %s opens even", (_, kept) => {
+  if (kept !== null) localStorage.setItem(SIDES_KEY, kept)
+  expect(sidesShare()).toBe(EVEN_SHARE)
 })

@@ -4,7 +4,6 @@ use futures::{
     future::{BoxFuture, Either, Shared, poll_fn, select},
     io::AsyncReadExt,
     stream::FuturesUnordered,
-    task::AtomicWaker,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -13,6 +12,7 @@ use std::{
     sync::{Arc, Mutex, atomic::AtomicUsize},
     task::{Context, Poll},
 };
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use yamux::{Config, Connection, Mode};
 
 use crate::{
@@ -376,7 +376,7 @@ impl Drop for DriverGuard {
 #[derive(Default)]
 pub(crate) struct Termination {
     code: Mutex<Option<CloseCode>>,
-    waker: AtomicWaker,
+    closed: CancellationToken,
 }
 
 impl Termination {
@@ -395,21 +395,18 @@ impl Termination {
         if let Ok(mut closed) = self.code.lock() {
             closed.get_or_insert(code);
         }
-        self.waker.wake();
+        self.closed.cancel();
+    }
+
+    /// Resolves once the link is marked closed.
+    pub(crate) fn closed(&self) -> WaitForCancellationFutureOwned {
+        self.closed.clone().cancelled_owned()
     }
 
     async fn wait(&self) -> Result<()> {
-        poll_fn(|cx| {
-            self.waker.register(cx.waker());
-            match self.code.lock() {
-                Ok(code) => match &*code {
-                    Some(code) => Poll::Ready(Err(LinkError::Closed(code.clone()))),
-                    None => Poll::Pending,
-                },
-                Err(_) => Poll::Ready(Err(LinkError::Closed(CloseCode::ProtocolError))),
-            }
-        })
-        .await
+        self.closed.cancelled().await;
+        let code = self.code.lock().ok().and_then(|code| code.clone());
+        Err(LinkError::Closed(code.unwrap_or(CloseCode::ProtocolError)))
     }
 }
 

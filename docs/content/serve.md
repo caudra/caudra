@@ -97,27 +97,43 @@ caudra serve --bind 0.0.0.0
 caudra serve pair
 ```
 
+In a terminal, it shows a QR code, black on white, that a phone's camera opens, and the link under the interface it uses:
+
 ```text
-Open one of these links on the other device. A link signs in one device, once, within 5 minutes:
-http://100.64.0.2:22837/#code=Vb2…
-http://192.168.1.20:22837/#code=Vb2…
+Scan this code with the other device, or open the link there. The link signs in one device, once, within 5 minutes:
+tailscale0 (100.64.0.2): http://100.64.0.2:22837/#code=Vb2…
+█▀▀▀▀▀█ ▄▀ █ █▀▀▀▀▀█
+…
+* 1) tailscale0  100.64.0.2
+  2) eth0        192.168.1.20
+  3) lo          127.0.0.1
+Type a number to show another interface's code, or press Enter to quit:
 ```
 
-It asks the running server for a sign-in code, as a second `caudra serve` does, and prints a link with it for each address other devices reach the server at. The code works once, so only the first device that opens one of the links signs in. Run `caudra serve pair` again for the next device. When no server runs, it says so and exits with code 1. When the server listens on loopback only, or has no address another device can reach, it says so and how to restart it on another address, and exits with code 1.
+Type a number to show that interface's code in place of the first, and press Enter or type `q` to quit. `--interface` shows one interface's code without asking, by name or address, such as `caudra serve pair --interface eth0`. A name or address the server has no link at fails with code 1 and lists the interfaces it has. Output to a pipe or a file gets a line for each interface, or for the `--interface` one, with no QR code and no question:
 
-A server started on an address beyond loopback prints the same lines when it starts, after its own link, so the first other device needs no `caudra serve pair`. Those links carry a code of their own, so signing in on the server's machine with its own link spends none of them:
+```text
+Open one of these links on the other device. A link signs in one device, once, within 5 minutes:
+tailscale0: http://100.64.0.2:22837/#code=Vb2…
+eth0: http://192.168.1.20:22837/#code=Vb2…
+lo: http://127.0.0.1:22837/#code=Vb2…
+```
+
+The first interface is the one a phone most likely reaches. Tailscale comes first, then the address the default route leaves from, then other private addresses, then the rest. Bridges of containers and virtual machines, such as `docker0`, `br-…` and `veth…`, come next, and loopback comes last. Loopback works on the server's machine, and on another one through `ssh -L`.
+
+It asks the running server for a sign-in code, as a second `caudra serve` does, and every link carries that code. The code works once, so only the first device that opens one of the links signs in. Run `caudra serve pair` again for the next device. When no server runs, it says so and exits with code 1. When the server listens on loopback only, or has no address another device can reach, it prints the loopback link and, on standard error, why no other device reaches the server and how to restart it on another address.
+
+A server started on an address beyond loopback prints a line for each interface but loopback when it starts, after its own link, so the first other device needs no `caudra serve pair`. Those links carry a code of their own, so signing in on the server's machine with its own link spends none of them. In a terminal, the first interface's QR code follows, with a line that names `caudra serve pair` for another interface's code. A server on loopback only prints its own link's QR code instead:
 
 ```text
 Caudra server ready
 http://127.0.0.1:22837/#code=Hk3…
 Open one of these links on the other device. A link signs in one device, once, within 5 minutes:
-http://100.64.0.2:22837/#code=Vb2…
-http://192.168.1.20:22837/#code=Vb2…
+tailscale0: http://100.64.0.2:22837/#code=Vb2…
+eth0: http://192.168.1.20:22837/#code=Vb2…
 ```
 
-In a terminal, each link has a QR code under it, black on white, which a phone's camera opens. Output to a pipe or a file gets the links alone.
-
-**Pair a device** in [Devices](#devices) shows the same links in the browser, with a QR code and a **Copy link** button for each, and the time left until the code expires. Each time it opens, it asks the server for a new code. When no other device can reach the server, it shows the same reason and advice as `caudra serve pair`.
+**Pair a device** in [Devices](#devices) asks the server for a new code each time it opens. It lists the interfaces by name and address, in the same order, and shows the chosen one's QR code and link, with a **Copy link** button and the time left until the code expires. The browser remembers the interface you choose, and starts with it the next time if the server still has a link there. When no other device can reach the server, the dialog shows the loopback link with the same reason and advice as `caudra serve pair`.
 
 Through a TLS proxy, such as `tailscale serve`, open the proxy's address with the code from the link instead, such as `https://box.tailnet.ts.net/#code=Vb2…`, and list the proxy's name in `allowed_hosts` and its origin in `allowed_origins`, as [`[serve]`](/docs/configuration/#serve) shows.
 
@@ -427,9 +443,9 @@ A commit tab shows one commit: its message, author, date, hash, parents, refs, a
 
 Select a changed file to open its diff in the pane's preview tab, or double-click it for a tab that stays open. The diff's **Stage** or **Unstage** moves the file to the other group, and **Open file** opens it in an editor tab. **Previous changed file** and **Next changed file** show the diffs of the files before and after it in the same tab. Below 1024 pixels wide, each panel fills the screen, and opening a file or a diff shows the center tabs. File rows and workbench action buttons have touch targets of at least 44 pixels.
 
-The server compares the two sides with the syntax-aware engine the TUI uses, so a diff marks only the words that changed. On screens at least 768 pixels wide, **Split** shows both sides next to each other, and this browser remembers the choice for every diff. A diff narrower than 720 pixels is unified. A moved block reads **Moved from L7** on its new lines and **Moved to L1** on its old ones, and selecting either scrolls to the other place. A line whose indentation alone changed is one row with the whitespace marked. Four or more lines that only changed layout fold into a row such as **6 lines reformatted**, and four or more unchanged lines between hunks fold the same way. Select a folded row to expand it. Each hunk has a header with its kind and the definition it sits in. `Alt+F5` and `Shift+Alt+F5`, or the arrows in the diff's bar, step to the next and previous change. When the engine compares a file line by line, because the file is too large or the comparison took too long, the bar says why.
+The server compares the two sides with the syntax-aware engine the TUI uses, so a diff marks only the words that changed. On screens at least 768 pixels wide, **Split** shows both sides next to each other, and this browser remembers the choice for every diff. A diff narrower than 720 pixels is unified. A moved block reads **Moved from L7** on its new lines and **Moved to L1** on its old ones, and selecting either scrolls to the other place. A line whose indentation alone changed is one row with the whitespace marked. Four or more lines that only changed layout fold into a row such as **6 lines reformatted**, and four or more unchanged lines between hunks fold the same way. Select a folded row to expand it. Each hunk has a header with its kind and the definition it sits in. `Alt+F5` and `Shift+Alt+F5`, or the arrows in the diff's bar, step to the next and previous change. When the engine compares a file line by line, because the file is too large or the comparison took too long, the bar says why. A diff that takes more than a moment shows **Computing diff…** until it arrives.
 
-A working tree diff edits the file. Its new side is the same draft as the file's tab, `Mod+S` saves it, and the diff follows your edits as you type. Staged and commit diffs are read-only.
+A working tree diff edits the file. Its new side is the same draft as the file's tab, `Mod+S` saves it, and the diff follows your edits as you type. While it catches up, the bar shows **Updating diff**. Staged and commit diffs are read-only.
 
 Each hunk header of a working tree diff has **Stage** and **Revert**, and each hunk header of a staged diff has **Unstage**. With the cursor in a hunk, `Mod+K` `Mod+Alt+S` stages it, `Mod+K` `Mod+Alt+U` unstages it, and `Mod+K` `Mod+R` reverts it. Stage copies the hunk into the index. Unstage puts back the lines `HEAD` has there. Revert puts the staged lines back in the file and offers **Undo** in a notification. A revert that would empty the file asks first and cannot be undone. Save or undo your edits to the file before you use a hunk action. If the file changed after the diff was read, the server refuses the action and the diff reloads.
 
@@ -614,11 +630,11 @@ To pair a process, run this on the server's machine:
 caudra serve pair --node
 ```
 
-It asks the running server for an invitation and prints a `caudra link` command for each address that `caudra serve pair` would use, or for the server's own address when it listens on loopback only. Run one of the commands where the other process runs. The invitation pairs one node, once, within 5 minutes. Its secret is the part of the URL after `#`, which the node does not send to the server. Your shell's history may keep the command, as the line under the commands warns. Run `caudra serve pair --node` again for the next node. When no server runs, it says so and exits with code 1.
+It asks the running server for an invitation and prints a `caudra link` command for each interface that `caudra serve pair` lists, in the same order, with loopback last for a process on the server's machine. It prints no QR code and asks nothing. Run one of the commands where the other process runs. The invitation pairs one node, once, within 5 minutes. Its secret is the part of the URL after `#`, which the node does not send to the server. Your shell's history may keep the command, as the line under the commands warns. Run `caudra serve pair --node` again for the next node. When no server runs, it says so and exits with code 1.
 
 **Nodes** in the **Settings** menu of the web UI's sidebar lists every paired node. Each machine has one card with its label and link state. Each linked instance shows its process kind, PID, Caudra version, session count, and its own policy: roots, paused control, new-session permission, permission cap, and services. A version that differs from the server's is marked. The card also counts the machine's sessions and offline sessions. **Rename** changes the label, and **Revoke** revokes the node after you confirm. A node on this machine, or one already revoked, has neither. When the server links nothing, the sheet shows why, with the same reason the API gives.
 
-**Pair a node** at the bottom of the sheet opens a dialog that mints a new invitation each time. It shows the `caudra link` command for each address, each with a **Copy** button. On a server that other devices reach, each command also has a QR code of the invitation's URL. A server that listens on loopback only shows no QR codes. A countdown shows how long the invitation has left. Once it expires, the commands go away and **New invitation** mints another.
+**Pair a node** at the bottom of the sheet opens a dialog that mints a new invitation each time. It lists the interfaces as **Pair a device** does, and remembers the same choice. For the chosen interface, it shows the `caudra link` command with a **Copy** button and a QR code of the invitation's URL. A countdown shows how long the invitation has left. Once it expires, the commands go away and **New invitation** mints another.
 
 A node dials `GET /api/link`, as a WebSocket on the server's port, or on the server's socket as an HTTP upgrade to `caudra-link/1`. The route takes no bearer token. The Noise handshake that follows proves the node's keys, and a link over the socket also needs your user ID. The server keeps each paired node's public keys in `serve/nodes.json` in the state directory, which only you can read, so a node stays paired when the server restarts. The server's own key is in `link/node-key.json`. At most 32 links are open at once, and at most 8 handshakes run at a time.
 
@@ -747,11 +763,11 @@ A TUI host exposes only its open, non-private tabs through both ACP and HTTP. St
 | `GET /api/n/self/terminals/<id>/connect` | Opens the terminal's socket, as [Terminals](#terminals) describes. It takes the ticket instead of a bearer token |
 | `GET /api/devices` | Lists the signed-in browsers, last used first, as `[{"id": "…", "label": "…", "created_at": "…", "last_seen": "…", "expires_at": "…", "current": true, "unsaved_sign_out": null}]`. `current` marks the browser that asked. Browsers signed out in a sign-out the server could not save come first until a save succeeds, with `unsaved_sign_out` set to `"file_removed"` when it removed `devices.json` instead, so a restart signs every browser out, or `"file_kept"` when it could not remove it either, so a restart signs that browser back in |
 | `DELETE /api/devices/<id>` | Signs one browser out, as [Devices](#devices) describes, and answers `204 No Content`, or `404 Not Found` for an unknown `id`. When it could not save the sign-out, the browser is signed out all the same, and it answers `500 Internal Server Error` when it removed `devices.json` instead, or `507 Insufficient Storage` when it could not remove it either, as `unsaved_sign_out` then says. Either way, the same request for an `id` listed with `unsaved_sign_out` retries the save, and any save saves every sign-out not yet saved |
-| `POST /api/devices/invitations` | Returns a fresh sign-in code as a link for each address other devices reach the server at, each with its QR code, as `{"links": [{"url": "http://100.64.0.2:22837/#code=…", "qr": {"size": 33, "path": "M0 0h7v1h-7z…"}}], "expires_at": …}`. `size` counts the modules on a side, without the quiet zone, and `path` is SVG path data for the dark ones. `expires_at` is in UTC milliseconds. A server that no other device reaches answers `409 Conflict` with the reason and advice that `caudra serve pair` prints |
+| `POST /api/devices/invitations` | Returns a fresh sign-in code as a link at each interface, in the order `caudra serve pair` lists them, each with its QR code, as `{"links": [{"interface": "tailscale0", "address": "100.64.0.2:22837", "url": "http://100.64.0.2:22837/#code=…", "qr": {"size": 33, "path": "M0 0h7v1h-7z…"}}], "expires_at": …}`. `size` counts the modules on a side, without the quiet zone, and `path` is SVG path data for the dark ones. `expires_at` is in UTC milliseconds. When every link is on loopback, `advice` holds the reason and advice that `caudra serve pair` prints |
 | `DELETE /api/devices` | Signs every browser out, spends every sign-in code and socket ticket not yet used, and answers `204 No Content`, or `500` or `507` as above |
 | `GET /api/link` | Where a linked process dials in, as [Linked processes](#linked-processes-experimental) describes. It takes no bearer token |
 | `GET /api/nodes` | Lists paired nodes and local processes linked now, as `[{"id": "…", "label": "…", "kind": "remote", "online": true, "instances": [{"instance": "…", "process_kind": "tui", "pid": …, "app_version": "…", "linked_at": …, "policy": {"revision": 1, "paused": false, "allow_new_sessions": false, "roots": [], "max_permission_mode": "ask", "services": []}}], "sessions": {"total": 2, "offline": 0}, "scopes": ["browser", "sessions", "terminal", "workbench"], "created_at": …, "last_seen": …, "revoked_at": null}]`. `kind` is `"remote"` or `"local"`. Each instance's `pid` is for display, not identity. Times are UTC milliseconds. Local processes have `null` for `created_at` and `last_seen`. Each instance has its own `policy` from its first appearance online |
-| `POST /api/nodes/invitations` | Mints an invitation that pairs one node, as `{"urls": ["http://…#v=1&id=…&secret=…&hub=…"], "expires_at": …}`, with a URL for each address the node may dial. For a signed-in browser on a server that other devices reach, `qr_codes` adds a QR code of each URL in the same order, in the shape of `qr` under `POST /api/devices/invitations` |
+| `POST /api/nodes/invitations` | Mints an invitation that pairs one node, as `{"urls": ["http://…#v=1&id=…&secret=…&hub=…"], "expires_at": …}`, with a URL at each interface, in the order `caudra serve pair` lists them. For a signed-in browser, `interfaces` names each URL's interface and address, and `qr_codes` adds its QR code, both in the same order, in the shapes of `links` and `qr` under `POST /api/devices/invitations` |
 | `PATCH /api/nodes/<id>` | Renames a paired node from `{"label": "…"}` and returns it as listed. An unknown `id` gets `404 Not Found` |
 | `DELETE /api/nodes/<id>` | Revokes a node and answers `204 No Content`, or `404 Not Found` for an unknown `id`. When the server cannot save the revocation, it answers `500 Internal Server Error` and refuses the node all the same |
 | `GET /api/n/self/browser/<id>/status` | Returns the [built-in browser](#built-in-browser-experimental) of the project with that `id`: the executable or why none was found, whether it runs, its tabs, and the download progress |

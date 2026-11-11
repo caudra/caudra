@@ -30,17 +30,17 @@ use super::handle::InteractiveHandle;
 use super::next_input::{NextInput, QueuedPrompts, QueuedRun, next_claim};
 use super::{
     AdoptionPolicy, AutomationLaunch, AutopilotCheck, AutopilotParams, BackgroundDelivery,
-    ClientImplement, CloseAnswers, FileScope, GoalDeferral, InteractiveModeRoute,
-    InteractiveModelRoute, InteractiveRun, InteractiveStartError, LOCAL_CD_BUSY,
-    LOCAL_CD_REVERT_PENDING, Live, LiveMeta, LiveModel, McpStart, OwedRuntimes, PERSIST_FAILED,
-    PendingAutomations, PlanHandoff, PreparedInteractive, RECOVERED_WAKES, RESTORE_FAILED,
-    RemoteEnvironment, RemoteWorkspaceState, RevertAction, RewindError, RunEndHold, RunStarts,
-    SESSION_DATABASE_UNAVAILABLE, SavedRun, Saving, SdkAutomations, Selected, SelectionNews,
-    SessionChoices, SessionShares, SessionStore, SessionSwaps, SwapLedger, SwapsEnded,
-    TaskConversations, TaskRestarter, TransitionRequest, WorkStop, acknowledge_workflow_messages,
-    adopt_mode, announce_goal, announce_host, automatic_input, cancel_on_stop, cancel_session_run,
-    completion_messages, count_autopilot_continuation, goal_kickoff_input, implement_message,
-    lock_selected, messaging_eligible, owe_save, peer_name, prepare_background_transition,
+    CloseAnswers, FileScope, GoalDeferral, InteractiveModeRoute, InteractiveModelRoute,
+    InteractiveRun, InteractiveStartError, LOCAL_CD_BUSY, LOCAL_CD_REVERT_PENDING, Live, LiveMeta,
+    LiveModel, McpStart, OwedRuntimes, PERSIST_FAILED, PendingAutomations, PlanHandoff,
+    PreparedInteractive, RECOVERED_WAKES, RESTORE_FAILED, RemoteEnvironment, RemoteWorkspaceState,
+    RevertAction, RewindError, RunEndHold, RunStarts, SESSION_DATABASE_UNAVAILABLE, SavedRun,
+    Saving, SdkAutomations, Selected, SelectionNews, SessionChoices, SessionShares, SessionStore,
+    SessionSwaps, SwapLedger, SwapsEnded, TaskConversations, TaskRestarter, TransitionRequest,
+    WorkStop, acknowledge_workflow_messages, adopt_mode, announce_goal, announce_host,
+    automatic_input, cancel_on_stop, cancel_session_run, completion_messages,
+    count_autopilot_continuation, goal_kickoff_input, implement_message, lock_selected,
+    messaging_eligible, owe_save, peer_name, prepare_background_transition,
     publish_stored_permissions, record_aside_spend, record_keeper, record_plan,
     record_subagent_autopilot_spend, record_subagent_goal_usage, resting_continuation,
     restored_cost, routed_mode, serve_host_events, session_permissions, session_save,
@@ -167,7 +167,7 @@ fn adopt_conversation_route(
 
 /// The plan a run nobody prompted plans in: the one a tab named last, else the one the record
 /// binds. A tab that named none yet plans in the one it opened on, which an older record names
-/// by its path alone.
+/// by its path alone. A tab opens on none when that local file is gone.
 async fn unprompted_plan(
     route: &InteractiveModeRoute,
     store: &Mutex<Option<SessionStore>>,
@@ -179,7 +179,10 @@ async fn unprompted_plan(
     let store = store.lock().await;
     let meta = &store.as_ref()?.session.meta;
     if deferred {
-        record_plan(meta)
+        record_plan(meta).filter(|plan| match plan {
+            PlanTarget::Local(path) => path.exists(),
+            PlanTarget::Remote(_) => true,
+        })
     } else {
         meta.plan_target.as_ref().map(PlanTarget::from)
     }
@@ -308,7 +311,14 @@ pub(super) async fn spawn_prepared_session(
     let session_queue = SessionQueue::new(queue_tx, Arc::clone(&generations), {
         let route = Arc::clone(&mode_route);
         Arc::new(move || route.mode.load_full().map(|mode| (*mode).clone()))
-    });
+    })
+    .holding(
+        params.tab.peer_hold.clone().unwrap_or_default(),
+        params.tab.client_automations.clone(),
+    );
+    if let Some(controller) = params.tab.controller {
+        session_queue.decides_implement(controller, true);
+    }
     session_queue.sender().announce_removals({
         let removals = host_events.clone();
         Arc::new(move |removal: QueueRemoval| {
@@ -658,7 +668,7 @@ pub(super) async fn spawn_prepared_session(
                 PeerRegistrar {
                     host,
                     messaging: params.config.messaging.clone(),
-                    hold: params.tab.peer_hold.clone(),
+                    hold: Some(session_queue.peer_hold().clone()),
                     mode: assembler.shared_mode(),
                     permissions: Arc::clone(&permissions),
                     automations: live_automations.clone(),
@@ -1012,8 +1022,7 @@ pub(super) async fn spawn_prepared_session(
                 _render_host,
                 _swaps_ended,
                 _answers,
-                client_implement: params.tab.client_implement,
-                goal_gate: params.tab.goal_gate,
+                goal_gate: params.tab.controller,
                 client_automations: params.tab.client_automations,
                 answer_rx,
                 agent_tx,
@@ -1274,7 +1283,6 @@ struct RunLoop<StartAt> {
     _render_host: Option<RenderHost>,
     _swaps_ended: SwapsEnded,
     _answers: CloseAnswers,
-    client_implement: Option<Arc<ArcSwapOption<ClientImplement>>>,
     /// The front end that holds the goal's runs until it first spoke.
     goal_gate: Option<CaudraId>,
     client_automations: Option<Arc<ClientAutomations>>,
@@ -1624,7 +1632,6 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
     async fn wait_for_pick(&self) -> (NextInput, Option<ArmedRun>, u64) {
         let Self {
             queue_rx,
-            client_implement,
             goal_gate,
             client_automations,
             automation_rewake,
@@ -1727,9 +1734,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         let implement_due = || {
             autopilot.as_ref().is_some_and(AutopilotHandle::is_engaged)
                 && last_run.is_some_and(|last| plan_handoff.chosen_by(last))
-                && client_implement.as_ref().is_none_or(|decided| {
-                    decided.load().as_ref().map(|decided| decided.chosen_by) == *last_run
-                })
+                && session_queue.implement_decided(*last_run)
                 && cancels.epoch() == *run_epoch
                 && continuation.is_some()
                 && admitted(AutomaticInput::Implement)
@@ -2501,7 +2506,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
     /// The input of the run that implements the plan the last run's review chose.
     fn implement(&self) -> ControlFlow<Cut, AgentInput> {
         let Self {
-            client_implement,
+            session_queue,
             mode_route,
             plan_handoff,
             selection_news,
@@ -2510,10 +2515,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             ..
         } = self;
         let chosen = last_run.and_then(|last| plan_handoff.take(last));
-        let mut input = if let Some(decided) = &client_implement {
-            let opening = decided
-                .swap(None)
-                .and_then(|decided| decided.opening.clone());
+        let mut input = if let Some(opening) = session_queue.take_implement() {
             let (Some(continuation), Some(opening)) = (&continuation, opening) else {
                 return ControlFlow::Break(Cut::NextTurn);
             };
@@ -3630,7 +3632,8 @@ mod tests {
     use caudra_storage::plans::PlanFile;
     use caudra_storage::sessions::{
         MAX_TITLE_BYTES, PermissionMode, RuntimeRetry, SessionDatabase, StoredMode, StoredOpenRun,
-        StoredPasteRange, StoredPromptAdmission, StoredQueuedDraft, StoredQueuedPrompt,
+        StoredPasteRange, StoredPlanTarget, StoredPromptAdmission, StoredQueuedDraft,
+        StoredQueuedPrompt,
     };
     use caudra_storage::thinking::StoredThinking;
     use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
@@ -3696,11 +3699,11 @@ mod tests {
         pending_permission, permission_manager, picked, picked_selection, plan_ready, prompt,
         queue_request, run_ended, run_turn, select_plan, sender, server_config, server_name,
         session_id, set_goal, shutdown_interactive, state_changes, status_after_shutdown, store_in,
-        stored_selection, submit_interrupt, tab_session, text_answer, told, tool_done, transition,
-        trust_and_start, turn_events, turn_run_id, unoffered_call, user_texts, vacate_async,
-        wait_for_run, wait_for_turn, within,
+        stored_as, stored_reopening, stored_selection, submit_interrupt, tab_session, text_answer,
+        told, tool_done, transition, trust_and_start, turn_events, turn_run_id, unoffered_call,
+        user_texts, vacate_async, wait_for_run, wait_for_turn, within,
     };
-    use crate::headless::{SessionStore, SubmissionRefusal, Submitting};
+    use crate::headless::{SessionStore, SubmissionRefusal, Submitting, stored_mode};
     use crate::mcp::start_with_config;
     use crate::peers::PeerHost;
     #[cfg(unix)]
@@ -8292,6 +8295,37 @@ mod tests {
         });
     }
 
+    /// A tab opens on no plan when the local file its record names is gone, so a run nobody
+    /// prompted before the tab names one plans in none.
+    #[test_case(true, true; "bound_and_kept")]
+    #[test_case(true, false; "bound_and_gone")]
+    #[test_case(false, true; "by_path_and_kept")]
+    #[test_case(false, false; "by_path_and_gone")]
+    fn a_run_nobody_prompted_plans_in_the_plan_the_tab_opened_on(bound: bool, kept: bool) {
+        const OPENED_ON: &str = "a run nobody prompted must plan in the plan the tab opened on";
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(PLAN_FILE_NAME);
+        if kept {
+            std::fs::write(&path, PROMPT).unwrap();
+        }
+        let mut store = store_in(&tmp);
+        let named = path.to_string_lossy().into_owned();
+        let meta = &mut store.session.meta;
+        if bound {
+            meta.plan_target = Some(StoredPlanTarget::LocalPath { path: named });
+        } else {
+            meta.plan_path = Some(named);
+        }
+        let route = InteractiveModeRoute {
+            policy: AdoptionPolicy::Deferred,
+            ..InteractiveModeRoute::default()
+        };
+
+        let plan = smol::block_on(unprompted_plan(&route, &Mutex::new(Some(store))));
+
+        assert_eq!(plan, kept.then_some(PlanTarget::Local(path)), "{OPENED_ON}");
+    }
+
     /// The record carries the plan a selection picked before any run takes it, so a return to
     /// plan mode before the first run revises that plan.
     #[cfg(unix)]
@@ -8523,6 +8557,7 @@ mod tests {
     fn a_tabs_kickoff_before_any_pick_drafts_in_the_mode_in_force() {
         const KICKOFF_MODE: &str =
             "a tab's kickoff before any pick must draft in the mode in force";
+        const LOOP_IDLE: &str = "a spawned session's loop must wait for input";
         smol::block_on(async {
             let session = tab_session(TabRuntime {
                 mode_adoption: AdoptionPolicy::Deferred,
@@ -8536,8 +8571,14 @@ mod tests {
                 .shares()
                 .execution_mode
                 .store(Arc::new(AgentMode::ReadOnly));
+            // A loop spawned moments ago may already wait with nothing due, so the goal is
+            // admitted once it does, and owes its kickoff on the wake a front end sends with it.
+            let idle = handle.idle_watch.arm();
+            handle.goal_deferral.wake();
+            within(LOOP_IDLE, idle.recv_async()).await.unwrap();
 
             goal_admission::admit(&handle.goal, None, GOAL, true).unwrap();
+            handle.goal_deferral.wake();
             responses.send(text_answer()).unwrap();
             responses.send(goal_met()).unwrap();
             within(KICKOFF_MODE, wait_for_turn(&handle.event_rx)).await;
@@ -10356,22 +10397,42 @@ mod tests {
     }
 
     const PICK_STORED_WITHOUT_A_RUN: &str =
-        "a session no client commits picks for stores a controller's pick with its next run";
+        "a session no client commits picks for stores a controller's pick as it is made";
 
-    /// A native session's client commits no picks, so its picks wait for a run to be stored.
-    #[test]
-    fn a_controller_pick_on_a_session_no_client_commits_picks_for_waits_for_a_run() {
+    /// A native session's client commits no picks, so the session stores each pick as it is
+    /// made and reopens on it with no run in between.
+    #[test_case(ControllerPick::Model ; "model")]
+    #[test_case(ControllerPick::Thinking ; "thinking")]
+    #[test_case(ControllerPick::Fast ; "fast")]
+    #[cfg_attr(unix, test_case(ControllerPick::Mode ; "mode"))]
+    fn a_controller_pick_on_a_session_no_client_commits_picks_for_is_stored_as_it_is_made(
+        pick: ControllerPick,
+    ) {
         smol::block_on(async {
             let session = tab_session(TabRuntime::default());
+            #[cfg(unix)]
+            if matches!(pick, ControllerPick::Mode) {
+                plan_ready(&session);
+            }
             let handle = session.spawn(false).await;
-            let before = stored_selection(&session);
+            let before = stored_reopening(&session);
 
-            let answered = controller_pick(&handle, &ControllerPick::Model).await;
-            let after = stored_selection(&session);
+            let answered = controller_pick(&handle, &pick).await;
+            let in_force = (
+                stored_as(handle.session_model()),
+                handle
+                    .mode_route
+                    .mode
+                    .load()
+                    .as_deref()
+                    .and_then(stored_mode),
+            );
+            let after = stored_reopening(&session);
             shutdown_interactive(handle).await;
 
             assert!(answered.is_ok(), "{answered:?}");
-            assert_eq!(after, before, "{PICK_STORED_WITHOUT_A_RUN}");
+            assert_ne!(before, in_force);
+            assert_eq!(after, in_force, "{PICK_STORED_WITHOUT_A_RUN}");
         });
     }
 

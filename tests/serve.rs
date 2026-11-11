@@ -18,9 +18,9 @@ use std::time::Duration;
 use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
 use caudra_config::{Feature, FeatureDisabled};
 use caudra_serve::{
-    HTTP_SCHEME, LOGIN_CODE_FIELD, LOGIN_FRAGMENT, LOGIN_PATH, NO_SERVER_LINE, READY_LINE,
-    RECORD_FILE, RUNNING_LINE, SIGNED_IN_LINE, SOCKET_DIRECTORY, SOCKET_FILE, STOPPED_LINE,
-    no_pair_line, pid_line,
+    HTTP_SCHEME, LOGIN_CODE_FIELD, LOGIN_FRAGMENT, LOGIN_PATH, NO_SERVER_LINE, PAIR_LINE,
+    READY_LINE, RECORD_FILE, RUNNING_LINE, SIGNED_IN_LINE, SOCKET_DIRECTORY, SOCKET_FILE,
+    STOPPED_LINE, no_interface_line, no_pair_line, pid_line,
 };
 use tempfile::TempDir;
 use test_case::test_case;
@@ -41,6 +41,10 @@ const CONFIG_HOME: &str = "config";
 const STATE_HOME: &str = "state";
 const SERVE_ANY_PORT: [&str; 3] = ["serve", "--port", "0"];
 const SERVE_PAIR: [&str; 2] = ["serve", "pair"];
+const PAIR_AT_NO_INTERFACE: [&str; 4] = ["serve", "pair", "--interface", NO_SUCH_INTERFACE];
+const NO_SUCH_INTERFACE: &str = "nowhere0";
+const LABEL_SEPARATOR: &str = ": ";
+const NOT_ONE_LINK: &str = "pair printed no single labelled link";
 const LOOPBACK_ADDRESS: &str = "127.0.0.1:";
 const LINE_TIMEOUT: Duration = Duration::from_secs(60);
 const NO_LINE: &str = "caudra serve printed no line in time";
@@ -376,8 +380,10 @@ fn pair_without_a_server_says_so_and_fails() {
     );
 }
 
+/// A loopback server's own link works on this machine and through `ssh -L`,
+/// so pair prints it, and says why no other device reaches it.
 #[test]
-fn pair_with_a_loopback_server_says_how_to_rebind() {
+fn pair_with_a_loopback_server_prints_its_link_and_how_to_rebind() {
     let home = Home::new();
     let mut server = home.start();
     assert_eq!(server.next_line(), READY_LINE);
@@ -385,11 +391,43 @@ fn pair_with_a_loopback_server_says_how_to_rebind() {
 
     let pair = home.pair();
 
+    assert!(pair.status.success());
+    let stdout = String::from_utf8(pair.stdout).expect("utf-8 output");
+    let [header, link] = stdout.lines().collect::<Vec<_>>()[..] else {
+        panic!("{NOT_ONE_LINK}: {stdout}");
+    };
+    assert_eq!(header, PAIR_LINE);
+    let (_, url) = link.split_once(LABEL_SEPARATOR).expect(NOT_ONE_LINK);
+    assert!(
+        url.starts_with(&format!("{HTTP_SCHEME}{LOOPBACK_ADDRESS}")),
+        "{url}"
+    );
+    let stderr = String::from_utf8(pair.stderr).expect("utf-8 output");
+    assert_eq!(stderr.lines().collect::<Vec<_>>(), [no_pair_line(false)]);
+    let (status, _) = server.stop(libc::SIGTERM);
+    assert!(status.success(), "{status}");
+}
+
+#[test]
+fn pair_at_an_interface_the_server_lacks_names_the_ones_it_has_and_fails() {
+    let home = Home::new();
+    let mut server = home.start();
+    assert_eq!(server.next_line(), READY_LINE);
+    server.next_line();
+
+    let pair = Home::output(home.caudra(&PAIR_AT_NO_INTERFACE));
+
     assert!(!pair.status.success());
     assert!(pair.stdout.is_empty());
     let stderr = String::from_utf8(pair.stderr).expect("utf-8 output");
-    let lines: Vec<_> = stderr.lines().collect();
-    assert_eq!(lines, [no_pair_line(false), pid_line(server.child.id())]);
+    assert!(
+        stderr.starts_with(&no_interface_line(NO_SUCH_INTERFACE, &[])),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(LOOPBACK_ADDRESS.trim_end_matches(':')),
+        "{stderr}"
+    );
     let (status, _) = server.stop(libc::SIGTERM);
     assert!(status.success(), "{status}");
 }

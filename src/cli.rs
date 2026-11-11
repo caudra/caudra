@@ -1072,8 +1072,12 @@ pub enum ServeAction {
     Pair {
         /// Print a one-time `caudra link` command that pairs another Caudra
         /// process with the running server instead
-        #[arg(long)]
+        #[arg(long, conflicts_with = "interface")]
         node: bool,
+        /// Show the link of the interface with this name or address, such as
+        /// tailscale0 or 100.64.0.2, without asking
+        #[arg(long, value_name = "NAME|IP")]
+        interface: Option<String>,
     },
     /// List or revoke the Caudra processes paired with the running server
     Nodes {
@@ -1901,8 +1905,9 @@ mod tests {
         ));
     }
 
-    #[test_case(&["caudra", "serve", "pair"], ServeAction::Pair { node: false } ; "pair_device")]
-    #[test_case(&["caudra", "serve", "pair", "--node"], ServeAction::Pair { node: true } ; "pair_node")]
+    #[test_case(&["caudra", "serve", "pair"], ServeAction::Pair { node: false, interface: None } ; "pair_device")]
+    #[test_case(&["caudra", "serve", "pair", "--interface", "tailscale0"], ServeAction::Pair { node: false, interface: Some("tailscale0".to_owned()) } ; "pair_device_at_an_interface")]
+    #[test_case(&["caudra", "serve", "pair", "--node"], ServeAction::Pair { node: true, interface: None } ; "pair_node")]
     #[test_case(&["caudra", "serve", "nodes", "list"], ServeAction::Nodes { action: NodesAction::List } ; "list_nodes")]
     #[test_case(
         &["caudra", "serve", "nodes", "revoke", NODE_ID],
@@ -1925,6 +1930,21 @@ mod tests {
         let error = Cli::try_parse_from(["caudra", "serve", "--port", "0", "pair"])
             .err()
             .expect("server options before pair are refused");
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn serve_pair_node_takes_no_interface() {
+        let error = Cli::try_parse_from([
+            "caudra",
+            "serve",
+            "pair",
+            "--node",
+            "--interface",
+            "tailscale0",
+        ])
+        .err()
+        .expect("a node invitation names no interface");
         assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
     }
 

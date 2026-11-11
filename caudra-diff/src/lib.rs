@@ -36,11 +36,24 @@ const FORMATTING_ONLY: &str = "formatting only";
 const MOVED_ONLY: &str = "moved";
 const REWRITTEN: &str = "rewritten";
 const REFORMATTED: &str = "lines reformatted";
+const FILE_TOO_LARGE: &str = "the file is too large";
+const LINE_TOO_LONG: &str = "a line is too long";
+const MINIFIED: &str = "the file looks minified";
+const CHANGE_TOO_LARGE: &str = "the change is too large";
+const PARSE_TOO_SLOW: &str = "parsing took too long";
+const DIFF_TOO_SLOW: &str = "the comparison took too long";
+const PARSE_ERRORS: &str = "the file did not parse cleanly";
+const UNPARSED: &str = "the file did not parse";
 
 /// The fewest rows a renderer folds into one summary row. A shorter run would
 /// save one or two rows at the price of a click to read them, and a run as
 /// short as the three context lines around it is quicker read than opened.
 pub const MIN_FOLDED_LINES: usize = 4;
+
+/// Raised whenever the engine or its budget can draw another diff of the same
+/// texts, so a cache that outlives the process, such as a browser's, drops
+/// what an older engine drew.
+pub const ENGINE_REVISION: u32 = 1;
 
 /// Links the two ends of one moved block: every span of it carries the same id
 /// on both sides, and its [`MovePair`] says where each end sits.
@@ -249,6 +262,44 @@ pub enum FallbackReason {
     Parser,
 }
 
+impl FallbackReason {
+    /// Why a reader sees a line diff of a file the syntax engine reads, or
+    /// `None` when no grammar reads it and a line diff is all there could be.
+    pub fn explanation(self) -> Option<&'static str> {
+        match self {
+            Self::NoGrammar => None,
+            Self::FileTooLarge => Some(FILE_TOO_LARGE),
+            Self::LineTooLong => Some(LINE_TOO_LONG),
+            Self::Minified => Some(MINIFIED),
+            Self::TreeNodes | Self::MatchNodes | Self::WorkLimit => Some(CHANGE_TOO_LARGE),
+            Self::ParseDeadline => Some(PARSE_TOO_SLOW),
+            Self::DiffDeadline => Some(DIFF_TOO_SLOW),
+            Self::ErrorRatio => Some(PARSE_ERRORS),
+            Self::Parser => Some(UNPARSED),
+        }
+    }
+}
+
+/// How long a caller can wait for the syntax engine before the line engine
+/// draws the diff instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Effort {
+    /// A diff a reader opened, worked out once per pair of texts.
+    Full,
+    /// A diff redrawn whenever a draft rests, which has to keep up with
+    /// typing.
+    Live,
+}
+
+/// What one syntax diff spent: budget steps, the larger side's tree nodes, and
+/// the nodes top-down matching left unmatched on both sides.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Cost {
+    pub work: usize,
+    pub tree_nodes: usize,
+    pub unmatched_nodes: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Engine {
     Syntax(Grammar),
@@ -302,16 +353,29 @@ impl Diff {
 /// The diff a renderer draws. Supported paths use syntax matching within a
 /// bounded budget; unsupported or unaffordable inputs use the line engine.
 pub fn diff(path: Option<&Path>, before: &str, after: &str) -> Diff {
-    diff_within(path, before, after, Budget::default())
+    diff_with(path, before, after, Effort::Full)
+}
+
+/// [`diff`] within the budget `effort` names.
+pub fn diff_with(path: Option<&Path>, before: &str, after: &str, effort: Effort) -> Diff {
+    diff_within(path, before, after, &mut Budget::new(effort))
 }
 
 /// `diff` held to its size and work limits but not to the clock, so a test
 /// or the `diff_eval` example gets the same answer on any machine or build.
 pub fn diff_untimed(path: Option<&Path>, before: &str, after: &str) -> Diff {
-    diff_within(path, before, after, Budget::deterministic())
+    diff_within(path, before, after, &mut Budget::deterministic())
 }
 
-fn diff_within(path: Option<&Path>, before: &str, after: &str, budget: Budget) -> Diff {
+/// `diff` with only the size gates in force, and what the syntax engine
+/// spent, so `diff_eval` can show how far a pair is from each limit.
+pub fn diff_unbounded(path: Option<&Path>, before: &str, after: &str) -> (Diff, Cost) {
+    let mut budget = Budget::unbounded();
+    let diff = diff_within(path, before, after, &mut budget);
+    (diff, budget.cost)
+}
+
+fn diff_within(path: Option<&Path>, before: &str, after: &str, budget: &mut Budget) -> Diff {
     let (result, parsed) = syntax::diff(path, before, after, budget);
     let mut diff = result.unwrap_or_else(|reason| {
         let mut hunks = compute_hunks(before, after);
@@ -581,12 +645,7 @@ mod tests {
     #[test_case("a.rs", "fn f() {\n    g(1, 2, 3, 4)\n}\n", "fn f() {\n    g(\n        1, 2,\n        3, 4\n    )\n}\n", 1; "rust reflow")]
     #[test_case("a.py", "def f():\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n", "def f():\n    if x:\n        a = 1\n        b = 2\n        c = 3\n        d = 4\n", 0; "python reindent")]
     fn folds_a_real_diff(path: &str, before: &str, after: &str, folds: usize) {
-        let diff = diff_within(
-            Some(Path::new(path)),
-            before,
-            after,
-            Budget::deterministic(),
-        );
+        let diff = diff_untimed(Some(Path::new(path)), before, after);
         assert_eq!(diff.folds().concat().len(), folds, "{FOLDS}: {diff:?}");
     }
 

@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{
     AvailableCommand, AvailableCommandsUpdate, CompactionId, CompactionStatus, ConfigOptionUpdate,
-    ContentBlock, EmbeddedResourceResource, Error as AcpError, ImageContent, Meta, PromptRequest,
-    SessionConfigOption, SessionId, SessionInfoUpdate, SessionUpdate, StopReason, TextContent,
+    ContentBlock, CurrentModeUpdate, EmbeddedResourceResource, Error as AcpError, ImageContent,
+    Meta, PromptRequest, SessionConfigOption, SessionId, SessionInfoUpdate, SessionModeState,
+    SessionUpdate, StopReason, TextContent,
 };
 use caudra_agent::agent::task_runner::ModeResolver;
 use caudra_agent::background::BackgroundTasks;
@@ -23,7 +24,8 @@ use caudra_agent::session::control::{
 use caudra_agent::session::restore_guard::TurnHold;
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::{
-    NativeSubscription, RunCancels, SessionEvent, SessionResourceSlot, SessionSnapshot,
+    NativeSubscription, RunCancels, SelectedMode, SessionEvent, SessionResourceSlot,
+    SessionSelection, SessionSnapshot, SessionStateChange,
 };
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::PlanTarget;
@@ -146,6 +148,9 @@ pub(crate) struct SessionState {
     /// stopped, for the tab's [`crate::owner::StopFence`].
     pub(crate) stop_fence: Option<Sender<()>>,
     pub(crate) current_mode: LiveMode,
+    /// The mode the session's clients were last told, so a tab's switch they heard of already
+    /// is not announced again.
+    pub(crate) told_mode: &'static str,
     /// Outlives mode switches, so each return to Plan revises the same plan.
     pub(crate) plan: Option<PlanTarget>,
     pub(crate) model: Model,
@@ -190,11 +195,22 @@ impl SessionState {
     }
 
     pub(crate) fn mode_id(&self) -> &'static str {
-        if self.current_mode.get().is_planning() {
-            methods::MODE_PLAN
-        } else {
-            methods::MODE_BUILD
-        }
+        acp_mode_id(self.current_mode.get().is_planning())
+    }
+
+    /// The modes a response carries, whose current one the client holds from then on.
+    pub(crate) fn hand_over_mode(&mut self) -> SessionModeState {
+        self.told_mode = self.mode_id();
+        methods::mode_state(self.told_mode)
+    }
+
+    /// Tells every client the session runs in the mode `id` names now.
+    pub(crate) fn tell_mode(&mut self, id: &'static str) {
+        self.told_mode = id;
+        self.outbound.session_update(
+            &self.id(),
+            SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new(id)),
+        );
     }
 
     /// Runs the next prompt in `mode`, the mode of the tab whose session this is. A move out of
@@ -612,6 +628,23 @@ impl SessionState {
     }
 }
 
+/// The ACP mode a session that is planning or not runs in.
+fn acp_mode_id(planning: bool) -> &'static str {
+    if planning {
+        methods::MODE_PLAN
+    } else {
+        methods::MODE_BUILD
+    }
+}
+
+/// The ACP mode of the mode a session's runtime selected.
+fn selected_mode_id(mode: &SelectedMode) -> &'static str {
+    acp_mode_id(matches!(
+        mode,
+        SelectedMode::Plan { .. } | SelectedMode::RemotePlan { .. }
+    ))
+}
+
 /// Answers a `session/cancel` sent as a request with how the cancel went.
 fn reply_cancel(outbound: &Outbound, caller: Option<Caller>, outcome: CancelOutcome) {
     let Some(caller) = caller else {
@@ -1000,7 +1033,21 @@ impl EventPump {
                 }
                 continue;
             }
-            if let AgentEvent::SessionState(_) | AgentEvent::AsideStep(_) = &event {
+            if let AgentEvent::SessionState(change) = &event {
+                if source.tab
+                    && let SessionStateChange::Selection(SessionSelection {
+                        mode: Some(mode), ..
+                    }) = &**change
+                    && let Some(server) = server.upgrade()
+                {
+                    let _ = server.send(Incoming::TabModeSelected {
+                        session: sid.clone(),
+                        mode: selected_mode_id(mode),
+                    });
+                }
+                continue;
+            }
+            if let AgentEvent::AsideStep(_) = &event {
                 continue;
             }
             if source.tab {
@@ -1648,10 +1695,7 @@ mod tests {
     use caudra_agent::headless::SavedRun;
     use caudra_agent::permissions::{EngineFlag, PermissionAdvisory, PermissionRequest};
 
-    use caudra_agent::session::{
-        SelectedMode, SessionEvents, SessionGoal, SessionReadResources, SessionSelection,
-        SessionStateChange,
-    };
+    use caudra_agent::session::{SessionEvents, SessionGoal, SessionReadResources};
     use caudra_agent::tools::test_support::stub_ctx;
     use caudra_agent::tools::{QUESTION_TOOL_NAME, ToolEffect, VIEW_IMAGE_TOOL_NAME, native};
     use caudra_agent::types::{

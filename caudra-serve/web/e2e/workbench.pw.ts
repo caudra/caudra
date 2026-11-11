@@ -1,4 +1,4 @@
-import { test, expect, type WebSocketRoute } from "@playwright/test"
+import { test, expect, type Locator, type Page, type WebSocketRoute } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -14,11 +14,34 @@ const DRAFT_AFTER_RESIZE = "export const draft = true"
 const DISK_TIMEOUT = 20_000
 const TREE_ROW_HEIGHT = 24
 const TOUCH_ROW_HEIGHT = 44
+const TREE_INDENT = 12
 const LONG_FILE_LINES = 400
 const STICKY_BODY_LINES = 120
 const STICKY_GAP_LINES = 10
 const STICKY_HEADERS = ["mod outer {", "impl Thing {", "fn method(&self) {"]
+const UNTRACKED = "src/app/fresh.ts"
+const SELECTION_PROBE = { left: 40, width: 80 }
+const TOO_NARROW = "Too narrow for side by side"
+const SIDES_DRAG = 200
+const WIDTH_TOLERANCE = 2
+const HANDLE_GRAB = 8
 const exec = promisify(execFile)
+
+/** Drags across the first line of a diff side and says whether the selection both exists and
+ * shows, comparing a stretch of the line before and after. */
+async function dragSelects(page: Page, side: Locator) {
+  const line = side.locator(".cm-line").first()
+  await expect(line).toBeVisible()
+  const box: DOMRect = await line.evaluate(element => element.getBoundingClientRect().toJSON())
+  const probe = { x: box.x + SELECTION_PROBE.left, y: box.y, width: SELECTION_PROBE.width, height: box.height }
+  const unselected = await page.screenshot({ clip: probe, animations: "disabled" })
+  await page.mouse.move(box.x + 1, box.y + box.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(box.x + box.width - 1, box.y + box.height / 2, { steps: 5 })
+  await page.mouse.up()
+  const selected = await page.screenshot({ clip: probe, animations: "disabled" })
+  return await page.evaluate(() => String(getSelection()) !== "") && !selected.equals(unselected)
+}
 
 test("edit, watch, resolve a conflict, search, stage, commit with hooks, and review diffs", async ({ page }, info) => {
   test.setTimeout(120_000)
@@ -71,6 +94,10 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
   await page.getByRole("checkbox", { name: "Show ignored", exact: true }).uncheck()
   await tree.getByRole("treeitem", { name: "src", exact: true }).click()
   await expect(tree.getByRole("treeitem", { name: "src/app", exact: true })).toBeVisible()
+  const labelX = async (name: string) => (await tree.getByRole("treeitem", { name, exact: true }).getByText(name, { exact: true }).boundingBox())!.x
+  const folderX = await labelX("src/app")
+  expect(await labelX("README.md")).toBeCloseTo(folderX)
+  expect(await labelX("main.ts")).toBeCloseTo(folderX + TREE_INDENT)
   await tree.getByRole("treeitem", { name: "main.ts", exact: true }).click()
   const editor = page.getByRole("textbox", { name: "Editor for src/app/main.ts", exact: true })
   await expect(editor).toContainText("Hello workbench")
@@ -151,20 +178,53 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
   await page.goto(`${session}?diff=src%2Fapp%2Fmain.ts`)
   await expect(page.getByTestId("diff-tab").filter({ hasText: "main.ts (diff)" })).toHaveAttribute("aria-selected", "true")
   await expect(diff).toContainText("Changed by the agent")
-  const split = page.getByRole("button", { name: "Split", exact: true })
+  const layout = page.getByRole("radiogroup", { name: "Diff layout", exact: true })
+  const split = layout.getByRole("radio", { name: "Split", exact: true })
+  const unified = layout.getByRole("radio", { name: "Unified", exact: true })
   if (info.project.name === "desktop") {
-    await expect(split).toHaveAttribute("aria-pressed", "true")
     await expect(diff).toHaveAttribute("data-layout", "unified")
+    await expect(unified).toHaveAttribute("aria-checked", "true")
+    await expect(split).toBeDisabled()
+    await expect(split).toHaveAttribute("title", TOO_NARROW)
     await page.getByRole("button", { name: "Close panel", exact: true }).click()
     await expect(diff).toHaveAttribute("data-layout", "split")
-    await split.click()
+    await expect(split).toHaveAttribute("aria-checked", "true")
+    await unified.click()
     await expect(diff).toHaveAttribute("data-layout", "unified")
     await split.click()
     await expect(diff).toHaveAttribute("data-layout", "split")
-  } else await expect(split).not.toBeVisible()
+    const sides = diff.locator("[data-panel]")
+    const widths = async () => Promise.all([0, 1].map(async index => (await sides.nth(index).boundingBox())!.width))
+    const handle = diff.getByRole("separator", { name: "Resize diff sides", exact: true })
+    const grip = (await handle.boundingBox())!
+    await page.mouse.move(grip.x + grip.width / 2, grip.y + HANDLE_GRAB)
+    await page.mouse.down()
+    await page.mouse.move(grip.x + grip.width / 2 - SIDES_DRAG, grip.y + HANDLE_GRAB, { steps: 5 })
+    await page.mouse.up()
+    const [dragged] = await widths()
+    expect(dragged).toBeLessThan((await widths())[1] - SIDES_DRAG)
+    await unified.click()
+    await split.click()
+    await expect.poll(async () => Math.abs((await widths())[0] - dragged)).toBeLessThan(WIDTH_TOLERANCE)
+    await handle.focus()
+    await page.keyboard.press("ArrowRight")
+    await expect.poll(async () => (await widths())[0]).toBeGreaterThan(dragged)
+    const moved = (await handle.boundingBox())!
+    await page.mouse.dblclick(moved.x + moved.width / 2, moved.y + HANDLE_GRAB)
+    await expect.poll(async () => { const [before, after] = await widths(); return Math.abs(before - after) }).toBeLessThan(WIDTH_TOLERANCE)
+    expect(await dragSelects(page, diff.getByRole("textbox", { name: "After src/app/main.ts", exact: true }))).toBe(true)
+  } else await expect(layout).not.toBeVisible()
   await chooseTheme(page, "Dark")
   await expect(diff.locator(".dv-line-added").first()).toBeVisible()
   await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-workbench-diff.png`), animations: "disabled" })
+  if (!phone) {
+    await writeFile(join(root, UNTRACKED), EDITED)
+    await page.goto(`${session}?diff=${encodeURIComponent(UNTRACKED)}`)
+    const added = page.getByRole("region", { name: `Diff for ${UNTRACKED}`, exact: true }).getByRole("textbox", { name: `After ${UNTRACKED}`, exact: true })
+    await expect(added).toContainText("Edited in the browser")
+    expect(await dragSelects(page, added)).toBe(true)
+    await rm(join(root, UNTRACKED))
+  }
   await page.goto(`${session}?panel=changes`)
   await changes.getByRole("button", { name: "Discard src/app/main.ts", exact: true }).click()
   await page.getByRole("dialog", { name: "Discard changes from disk?", exact: true }).getByRole("button", { name: "Discard", exact: true }).click()
