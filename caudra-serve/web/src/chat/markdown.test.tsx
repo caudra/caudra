@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test"
 import type { ToolCallContent } from "@agentclientprotocol/sdk"
 import { renderToStaticMarkup } from "react-dom/server"
+import { prerender } from "react-dom/static"
 
 import { SHOWN_CHARS } from "@/chat/budget"
-import { linkable, markdownBlocks } from "@/chat/markdown"
+import { linkable, Markdown, markdownBlocks } from "@/chat/markdown"
 import { MessageList } from "@/chat/message-list"
 import { ToolContent } from "@/chat/tool-card"
 import type { Role } from "@/chat/types"
@@ -25,6 +26,13 @@ const REPLY = [
   "[click me](javascript:alert(1)) and [docs](https://caudra.ai/docs/)",
 ].join("\n")
 const ALIGNED_TABLE = ["| Name | Kind | Size |", "| :-- | :-: | --: |", "| a | file | 42 |"].join("\n")
+const DETAILS = ["<details><summary>More</summary>", "", "Inside **bold**.", "", "</details>"].join("\n")
+const UNSAFE_HTML = '<script>alert(1)</script><iframe src="https://example.com/"></iframe><span style="color:red" onclick="steal()">styled</span>'
+const HTML_LINKS = '<a href="javascript:alert(1)">script</a> <a href="#x">fragment</a> <a href="https://caudra.ai/">web</a>'
+const PICTURE = '<picture><source media="(prefers-color-scheme: dark)" srcset="https://example.com/dark.png"><img src="https://example.com/light.png" alt="Hero"></picture>'
+const BADGE = '<a href="https://caudra.ai/"><img src="https://img.shields.io/badge/docs-blue" alt="Docs"></a>'
+const CENTERED = '<p align="center">Caudra</p>'
+const COMMENTED = "Before.\n\n<!-- a template hint -->\n\nAfter."
 const RAW_IMAGE = "look <img src=x onerror=alert(1)> here"
 const REMOTE_IMAGE = "Remote image: "
 const FOOTNOTE = "The footnote itself."
@@ -43,6 +51,12 @@ const ESCAPED_LABEL = ["Read [the docs][a\\]b].", "", "Then build.", "", "[a\\]b
 const FRAGMENT_LINKS = "[Verify](#code=abc) or [the note](#user-content-fn-1)"
 const NOTED = (note: string) => `A claim.[^1]\n\n[^1]: ${note}`
 const NOTES = ["The first reply's note.", "The second reply's note."]
+
+/** `text` rendered as a document with HTML, once its parser has loaded. */
+async function asDocument(text: string): Promise<string> {
+  const { prelude } = await prerender(<Markdown text={text} html />)
+  return new Response(prelude).text()
+}
 
 const said = (role: Role, text: string) =>
   renderToStaticMarkup(<MessageList items={[{ type: "message", key: "m", role, text }]} />)
@@ -215,6 +229,73 @@ describe("Markdown from the agent", () => {
 
     expect(markup.length).toBeLessThan(SHOWN_CHARS + MARKUP_SLACK)
     expect(markup).toContain("Earlier reasoning hidden")
+  })
+})
+
+describe("HTML in a document", () => {
+  test("a reply shows HTML as text", () => {
+    expect(said("agent", DETAILS)).toContain("&lt;details&gt;")
+    expect(said("agent", DETAILS)).not.toContain("<details")
+  })
+
+  test("details spanning blank lines render as one element with Markdown inside", async () => {
+    const markup = await asDocument(DETAILS)
+
+    expect(markup).toMatch(/<details><summary>More<\/summary>\s*<p>Inside <strong>bold<\/strong>\.<\/p>\s*<\/details>/)
+  })
+
+  test("scripts, frames, styles, handlers and comments are dropped", async () => {
+    const markup = await asDocument(`${UNSAFE_HTML}\n\n${COMMENTED}`)
+
+    expect(markup).toContain("<span>styled</span>")
+    for (const absent of ["script", "alert", "iframe", "style=", "onclick", "steal", "template hint"]) {
+      expect(markup).not.toContain(absent)
+    }
+  })
+
+  test("HTML links follow the same rules as Markdown links", async () => {
+    const markup = await asDocument(HTML_LINKS)
+
+    expect(markup).toContain("<span>script</span>")
+    expect(markup).toContain("<span>fragment</span>")
+    expect(markup).not.toContain('href="#')
+    expect(markup).not.toContain("javascript:")
+    expect(markup).toContain('href="https://caudra.ai/" target="_blank" rel="noopener noreferrer"')
+  })
+
+  test("a picture shows as one link to its image, never fetched", async () => {
+    const markup = await asDocument(PICTURE)
+
+    expect(markup).not.toContain("<img")
+    expect(markup).not.toContain("<source")
+    expect(markup).not.toContain("dark.png")
+    expect(markup).toContain('href="https://example.com/light.png"')
+    expect(markup).toContain(`${REMOTE_IMAGE}<!-- -->Hero</a>`)
+  })
+
+  test.each([
+    ["Markdown", "[![Docs](https://img.shields.io/badge/docs-blue)](https://caudra.ai/)"],
+    ["HTML", BADGE],
+  ])("a %s badge is one link to its target, labelled with its image", async (_name, text) => {
+    const markup = await asDocument(text)
+
+    expect(markup.match(/<a /g)?.length).toBe(1)
+    expect(markup).toContain('href="https://caudra.ai/"')
+    expect(markup).toContain(`${REMOTE_IMAGE}<!-- -->Docs</a>`)
+  })
+
+  test("alignment survives", async () => {
+    expect(await asDocument(CENTERED)).toContain(CENTERED)
+  })
+
+  test("footnote ids carry the text's prefix once, and math still renders", async () => {
+    const markup = await asDocument(`Grows as $2^n$.${NOTED(FOOTNOTE)}`)
+    const { reference, note } = footnoteIds(markup)
+
+    expect(reference).toBeDefined()
+    expect(note).toBe(reference)
+    expect(markup).not.toContain("user-content-")
+    expect(markup).toContain('class="katex"')
   })
 })
 

@@ -30,5 +30,5 @@ export function PersonLabel({ person }: { person: Person | null }) {
 }
 
 export function IntegrationMarkdown({ text }: { text: string }) {
-  return <LocalImages.Provider value={false}><Markdown text={text} density="document" /></LocalImages.Provider>
+  return <LocalImages.Provider value={false}><Markdown text={text} density="document" html /></LocalImages.Provider>
 }

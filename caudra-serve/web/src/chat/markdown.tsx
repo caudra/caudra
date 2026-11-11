@@ -42,10 +42,11 @@ const DEFINITION = "]:"
  * enough to read along, seldom enough that the page keeps drawing. */
 export const WHOLE_PARSE_MS = 150
 const LINK_STYLE = "text-primary underline underline-offset-2"
-const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkMathGuards]
+export const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkMathGuards]
 const DOCUMENT_PLUGINS = [remarkGfm]
 const Diagram = lazy(() => import("@/chat/mermaid"))
 const MathText = lazy(() => import("@/chat/math"))
+const HtmlMarkdown = lazy(() => import("@/chat/html-markdown"))
 
 function Pre({ children }: { children?: ReactNode }) {
   const child = Children.toArray(children)[0]
@@ -92,6 +93,9 @@ function FootnoteLink({ href, id, children }: { href: string; id: string | undef
   )
 }
 
+/** Whether text renders inside a link, where another link cannot go. */
+const InsideLink = createContext(false)
+
 function Link({ href, children }: { href: string; children: ReactNode }) {
   const openDocs = useContext(DocsLinks)
   return (
@@ -102,7 +106,7 @@ function Link({ href, children }: { href: string; children: ReactNode }) {
       className={LINK_STYLE}
       onClick={(event) => followDocsLink(event, href, openDocs)}
     >
-      {children}
+      <InsideLink value>{children}</InsideLink>
     </a>
   )
 }
@@ -111,26 +115,29 @@ function Link({ href, children }: { href: string; children: ReactNode }) {
  * since its paths start from the file rather than the session. */
 export const LocalImages = createContext(true)
 
-/** A remote image as a link to it, never fetched. A local one as a
- * thumbnail read through the session's worktree, opening in the viewer. */
+/** A remote image as a link to it, never fetched, or as its label inside
+ * another link, such as a badge. A local one as a thumbnail read through the
+ * session's worktree, opening in the viewer. */
 function MarkdownImage({ src, alt }: { src: unknown; alt: string | undefined }) {
   const cwd = useMediaCwd()
   const local = useContext(LocalImages)
+  const insideLink = useContext(InsideLink)
   const remote = linkable(src)
   if (remote !== null) {
-    return (
-      <Link href={remote}>
+    const label = (
+      <>
         <ImageIcon aria-hidden className="mr-1 inline size-4 align-text-bottom" />
         Remote image: {alt || remote}
-      </Link>
+      </>
     )
+    return insideLink ? label : <Link href={remote}>{label}</Link>
   }
   const path = local && typeof src === "string" ? markdownImagePath(src, cwd) : null
   if (path === null) return <span>{alt}</span>
   return <ImageThumbnail item={{ kind: "image", title: alt || path.split("/").at(-1)!, source: { type: "file", path } }} />
 }
 
-const COMPONENTS: Components = {
+export const COMPONENTS: Components = {
   a: ({ href, id, node, children }) => {
     if (href !== undefined && isFootnoteLink(node)) {
       return (
@@ -143,6 +150,8 @@ const COMPONENTS: Components = {
     return target === null ? <span>{children}</span> : <Link href={target}>{children}</Link>
   },
   img: ({ src, alt }) => <MarkdownImage src={src} alt={alt} />,
+  picture: ({ children }) => <>{children}</>,
+  source: () => null,
   pre: Pre,
   code: ({ children, className }) => className?.includes("math-inline") ? <Suspense fallback={<code>{children}</code>}><MathText text={String(children)} /></Suspense> : (
     <code className={className}>{children}</code>
@@ -181,9 +190,9 @@ export function markdownBlocks(text: string): string[] {
   return blocks
 }
 
-const Block = memo(function Block({ text, ids }: { text: string; ids: Options["remarkRehypeOptions"] }) {
+const Block = memo(function Block({ text, ids, skipHtml }: { text: string; ids: Options["remarkRehypeOptions"]; skipHtml?: boolean }) {
   return (
-    <ReactMarkdown remarkPlugins={REMARK_PLUGINS} remarkRehypeOptions={ids} components={COMPONENTS}>
+    <ReactMarkdown remarkPlugins={REMARK_PLUGINS} remarkRehypeOptions={ids} components={COMPONENTS} skipHtml={skipHtml}>
       {text}
     </ReactMarkdown>
   )
@@ -230,8 +239,21 @@ function useThrottled<T>(value: T, wait: number): T {
  * `WHOLE_PARSE_MS` rather than every chunk, so a long reply keeps drawing,
  * and keeps the transcript at its end when it lands. Footnote ids carry a
  * prefix of this text's own, so each jumps within it. `document` density
- * spaces it as a page, the compact default as a chat message. */
-export function Markdown({ text, className, density = "compact" }: { text: string; className?: string; density?: Density }) {
+ * spaces it as a page, the compact default as a chat message. `html`, for
+ * documents only, renders the HTML GitHub allows instead of showing it as
+ * text, parsing the whole text at once since an HTML block may span blank
+ * lines. */
+export function Markdown({
+  text,
+  className,
+  density = "compact",
+  html = false,
+}: {
+  text: string
+  className?: string
+  density?: Density
+  html?: boolean
+}) {
   const [pages, setPages] = useState(1)
   const { shown: clipped, hidden, uncounted } = clipText(text, pages)
   const shown = useMemo(() => mathDelimiters(clipped), [clipped])
@@ -239,17 +261,21 @@ export function Markdown({ text, className, density = "compact" }: { text: strin
   const ids = useMemo(() => ({ clobberPrefix: `${prefix}-` }), [prefix])
   const whole = useThrottled(shown, WHOLE_PARSE_MS)
   const blocks = useMemo(
-    () => (whole.includes(DEFINITION) ? [whole] : markdownBlocks(shown)),
-    [whole, shown]
+    () => (html ? [shown] : whole.includes(DEFINITION) ? [whole] : markdownBlocks(shown)),
+    [html, whole, shown]
   )
   const follow = useContext(FollowOutput)
   useLayoutEffect(follow, [follow, blocks])
   return (
     <div className="flex flex-col">
       <div className={cn("markdown relative min-w-0 break-words", className)} data-density={density}>
-        {blocks.map((block, index) => (
-          <Block key={index} text={block} ids={ids} />
-        ))}
+        {html ? (
+          <Suspense fallback={<Block text={shown} ids={ids} skipHtml />}>
+            <HtmlMarkdown text={shown} prefix={ids.clobberPrefix} />
+          </Suspense>
+        ) : (
+          blocks.map((block, index) => <Block key={index} text={block} ids={ids} />)
+        )}
       </div>
       <More hidden={hidden} uncounted={uncounted} onMore={() => setPages(pages + 1)} />
     </div>
