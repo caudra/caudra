@@ -8,6 +8,7 @@ import { getNonce } from "get-nonce"
 
 import { watchEditorSelection } from "@/chat/cite-source"
 import { conflictMarkers } from "./conflict-markers"
+import { language } from "./language"
 import { minimap, minimapHighlight } from "./minimap"
 import { useMinimap } from "./minimap-setting"
 import { editorKeymap, multiCursor } from "./multi-cursor"
@@ -17,21 +18,6 @@ const minimapSlot = new Compartment()
 
 /** `reveal` scrolls to `line` again whenever it changes. Without `onChange` the text is read-only. */
 type Props = { path: string; value: string; line: number; column?: number; reveal: number; onChange?: (value: string) => void; save?: () => void }
-
-async function language(path: string) {
-  const extension = path.split(".").at(-1)?.toLowerCase()
-  switch (extension) {
-    case "js": case "jsx": case "mjs": case "ts": case "tsx":
-      return (await import("@codemirror/lang-javascript")).javascript({ jsx: extension.endsWith("x"), typescript: extension === "ts" || extension === "tsx" })
-    case "rs": return (await import("@codemirror/lang-rust")).rust()
-    case "json": return (await import("@codemirror/lang-json")).json()
-    case "py": return (await import("@codemirror/lang-python")).python()
-    case "md": case "mdx": return (await import("@codemirror/lang-markdown")).markdown()
-    case "css": return (await import("@codemirror/lang-css")).css()
-    case "html": case "htm": return (await import("@codemirror/lang-html")).html()
-    default: return []
-  }
-}
 
 export default function CodeEditor(props: Props) {
   const host = useRef<HTMLDivElement>(null)
@@ -86,7 +72,7 @@ export default function CodeEditor(props: Props) {
     const theme = new MutationObserver(() => editor.dispatch({ effects: highlight.reconfigure(highlighting()) }))
     theme.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] })
     let disposed = false
-    void language(props.path).then(extension => { if (!disposed) editor.dispatch({ effects: syntax.reconfigure(extension) }) })
+    void language(props.path).then(extension => { if (!disposed) editor.dispatch({ effects: syntax.reconfigure(extension ?? []) }) })
     return () => { disposed = true; unwatch(); theme.disconnect(); view.current = null; editor.destroy() }
   }, [props.path])
   useEffect(() => {
