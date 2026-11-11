@@ -1,6 +1,6 @@
 import { useMemo } from "react"
 
-import { worktreeKey, worktreeRef, type WorktreeRef } from "@/center/model"
+import { activeTab, worktreeKey, worktreeRef, type WorktreeRef } from "@/center/model"
 import { nodeOf, type NodeId } from "@/lib/node"
 import type { Worktree } from "@/projects/api"
 import { usePanel } from "@/router"
@@ -60,6 +60,14 @@ export function findWorktree(state: AppState, ref: WorktreeRef): Worktree | null
 /** Which of Caudra's directories `ref` names, if it names one. */
 export function caudraKind(state: AppState, ref: WorktreeRef): CaudraKind | null {
   return state.caudraMounts[worktreeKey(ref)]?.kind ?? null
+}
+
+/** The file the shown tab holds, while it is a file of `tree`. */
+export function useShownFile(tree: Worktree): string | null {
+  return useApp(state => {
+    const tab = state.center.tabs[activeTab(state.center)]
+    return tab?.kind === "file" && worktreeKey(tab) === keyOf(tree) ? tab.path : null
+  })
 }
 
 /** The Caudra directories `tree` listed last, in the order the panel stacks them. */

@@ -1,0 +1,58 @@
+import { useEffect, useState } from "react"
+import { useShallow } from "zustand/react/shallow"
+
+import { useApp } from "@/store"
+import type { CaudraWorktree } from "@/store/center"
+import { useHostedWorkbench, type HostedWorkbench } from "./editors"
+import { errorMessage } from "./model"
+import { CAUDRA_KINDS, type CaudraKind } from "./schema"
+import { SectionStack } from "./section-stack"
+import { Section } from "./source-control/parts"
+import { FileTree, type TreeSection } from "./tree"
+import { caudraMountsOf, keyOf, useShownFile, worktreeRefOf } from "./use-worktree"
+
+/** The storage id of the split between Caudra's folders, while all four show. */
+export const CAUDRA_SPLIT = "caudra-files-split"
+export const CAUDRA_TITLES: Record<CaudraKind, string> = { config: "Config", plans: "Plans", memories: "Memories", scratch: "Scratch" }
+
+/** Caudra's own folders for the worktree `hosted` shows, as the TUI lists
+ * them: its config, the project's plans and memories, and its scratch
+ * folder, stacked and each collapsible. Lists them again each time it is
+ * `shown` and after the page reconnects. */
+export function CaudraPanel({ hosted: { worktree, client }, shown }: { hosted: HostedWorkbench; shown: boolean }) {
+  const online = useApp(state => state.connection === "online")
+  const setCaudraMounts = useApp(state => state.setCaudraMounts)
+  const listed = useApp(state => state.caudraListings[keyOf(worktree)] !== undefined)
+  const mounts = useApp(useShallow(state => caudraMountsOf(state, worktree)))
+  const [error, setError] = useState<string | null>(null)
+  const [attempt, setAttempt] = useState(0)
+  useEffect(() => {
+    if (!shown || !online) return
+    let current = true
+    client.caudraMounts().then(
+      reply => { if (current) { setError(null); setCaudraMounts(worktreeRefOf(worktree), reply.mounts) } },
+      (failure: unknown) => { if (current) setError(errorMessage(failure)) },
+    )
+    return () => { current = false }
+  }, [shown, online, client, attempt])
+  const kinds = mounts.map(mount => mount.kind)
+  const split = kinds.length === CAUDRA_KINDS.length ? CAUDRA_SPLIT : `${CAUDRA_SPLIT}-${kinds.join("-")}`
+  return <div className="flex min-h-0 flex-1 flex-col" data-testid="caudra-files">
+    {error && <div className="flex shrink-0 items-center border-b"><p role="alert" className="wb-error min-w-0 flex-1">{error}</p><button className="wb-action" onClick={() => setAttempt(count => count + 1)}>Retry</button></div>}
+    {listed
+      ? <SectionStack key={split} id={split} sections={mounts.map(mount => ({
+        id: mount.kind,
+        title: CAUDRA_TITLES[mount.kind],
+        defaultSize: `${100 / mounts.length}%`,
+        render: (open, toggle) => <MountSection mount={mount} shown={shown} section={{ title: CAUDRA_TITLES[mount.kind], open, toggle }} />,
+      }))} />
+      : !error && <p className="wb-empty">Loading Caudra folders…</p>}
+  </div>
+}
+
+function MountSection({ mount, shown, section }: { mount: CaudraWorktree; shown: boolean; section: TreeSection }) {
+  const hosted = useHostedWorkbench(keyOf(mount))
+  const current = useShownFile(mount)
+  if (!hosted) return <Section {...section} className="flex-1"><p className="wb-empty">Loading files…</p></Section>
+  return <FileTree hosted={hosted} current={current} shown={shown} order={mount.kind === "plans" ? "newest" : "name"} section={section} />
+}

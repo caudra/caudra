@@ -52,10 +52,22 @@ export function changedFiles(status: GitStatus | null): { path: string; from?: s
   ]
 }
 
-export function projectTree(children: Record<string, Tree>, expanded: ReadonlySet<string>): TreeRow[] {
+/** How a file tree orders each folder: as listed, or with its files newest first. */
+export type TreeOrder = "name" | "newest"
+
+/** `entries` with folders first as listed, then files newest first, by name where they tie. */
+function newestFirst(entries: TreeEntry[]): TreeEntry[] {
+  const folders = entries.filter(entry => entry.kind === "directory")
+  const files = entries.filter(entry => entry.kind !== "directory")
+    .sort((a, b) => (b.modified_ms ?? 0) - (a.modified_ms ?? 0) || a.path.localeCompare(b.path))
+  return [...folders, ...files]
+}
+
+export function projectTree(children: Record<string, Tree>, expanded: ReadonlySet<string>, order: TreeOrder = "name"): TreeRow[] {
   const rows: TreeRow[] = []
   function visit(parent: string, depth: number) {
-    for (const entry of children[parent]?.entries ?? []) {
+    const entries = children[parent]?.entries ?? []
+    for (const entry of order === "newest" ? newestFirst(entries) : entries) {
       let last = entry
       const parents = [entry.path]
       const labels = [entry.path.split("/").at(-1)!]

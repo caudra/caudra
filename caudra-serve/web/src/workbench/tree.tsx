@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { useVirtualizer } from "@tanstack/react-virtual"
 import { cn } from "cn"
-import { MoreHorizontalIcon, PlusIcon } from "lucide-react"
+import { MoreHorizontalIcon, PlusIcon, RefreshCwIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { worktreeKey } from "@/center/model"
@@ -12,15 +12,21 @@ import { usePanel } from "@/router"
 import { useApp } from "@/store"
 import { WorkbenchDialog, type ActionDialog } from "./dialogs"
 import type { HostedWorkbench } from "./editors"
-import { dirty, projectTree, statusDecorations, type TreeRow } from "./model"
+import { dirty, projectTree, statusDecorations, type TreeOrder, type TreeRow } from "./model"
 import { useAddToChat, useOpenInTab } from "./open"
-import { Action, Chevron, ChevronSpace, Indent, ON_HOVER, ROW, StatusLetter, TREE_START, treeMove, useRowHeight } from "./source-control/parts"
+import { Action, Chevron, ChevronSpace, Indent, ON_HOVER, ROW, Section, StatusLetter, TREE_START, treeMove, useRowHeight } from "./source-control/parts"
 import { keyOf, worktreeRefOf } from "./use-worktree"
 import { copy } from "@/lib/clipboard"
 
+/** A file tree drawn as a collapsible part of a panel, its actions in its header. */
+export type TreeSection = { title: string; open: boolean; toggle: () => void }
+
+type FileTreeProps = { hosted: HostedWorkbench; current: string | null; shown: boolean; order?: TreeOrder; section?: TreeSection }
+
 /** The worktree's files. A click opens a file in the preview tab, a double click keeps it open. `current` is the file the shown tab holds.
- * A reveal request expands the folders above its file, then selects and scrolls to it once the tree is `shown`. */
-export function FileTree({ hosted: { worktree, client, workbench }, current, shown }: { hosted: HostedWorkbench; current: string | null; shown: boolean }) {
+ * A reveal request expands the folders above its file, then selects and scrolls to it once the tree is `shown`.
+ * In a `section`, its header holds New and Refresh in place of the toolbar. */
+export function FileTree({ hosted: { worktree, client, workbench }, current, shown, order = "name", section }: FileTreeProps) {
   const { children, expanded, setExpanded, loadChildren, includeIgnored, setIncludeIgnored } = workbench
   const openInTab = useOpenInTab()
   const reconcile = useApp(state => state.reconcileCenterTabs)
@@ -37,7 +43,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     const key = keyOf(worktree)
     reconcile(tab => tab.kind === "file" && worktreeKey(tab) === key && (tab.path === from || tab.path.startsWith(`${from}/`)), [])
   }
-  const rows = useMemo(() => projectTree(children, expanded), [children, expanded])
+  const rows = useMemo(() => projectTree(children, expanded, order), [children, expanded, order])
   const decoration = useMemo(() => statusDecorations(workbench.status), [workbench.status])
   const scroll = useRef<HTMLDivElement>(null)
   const [menu, setMenu] = useState<TreeRow | "root" | null>(null)
@@ -87,22 +93,20 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   const mention = sessionId && cwd && menu && menu !== "root" && menu.kind !== "directory" ? worktreeFileMention(cwd, worktree.root, menu.path) : undefined
   const hasDrafts = (path: string) => Object.values(workbench.documents).some(document => (document.path === path || document.path.startsWith(`${path}/`)) && (dirty(document) || document.saving))
   const create = (directory: boolean) => {
-    setAction({ title: directory ? "New folder" : "New file", description: "Enter a path relative to this worktree.", initial: parent, action: "Create", run: async path => {
+    setAction({ title: directory ? "New folder" : "New file", description: `Enter a path relative to this ${section ? "folder" : "worktree"}.`, initial: parent, action: "Create", run: async path => {
       await client.create(path, directory)
       await workbench.settle(new Set([path]))
       if (!directory) open(path, true)
     } })
     setMenu(null)
   }
-  return <div className="flex min-h-0 flex-1 flex-col">
-    <div className="flex min-h-7 shrink-0 items-center justify-between border-b px-2">
-      <label className="flex items-center gap-1.5 text-xs"><input type="checkbox" checked={includeIgnored} onChange={event => setIncludeIgnored(event.target.checked)} />Show ignored</label>
-      <Action label="New file or folder" onClick={() => setMenu("root")}><PlusIcon /></Action>
-    </div>
+  const newEntry = <Action label="New file or folder" onClick={() => setMenu("root")}><PlusIcon /></Action>
+  const body = <>
+    {section && workbench.error && <p role="alert" className="wb-error">{workbench.error}</p>}
     <div ref={scroll} className="min-h-0 flex-1 overflow-auto overscroll-contain" aria-label="File tree">
       {!children[""] && <p className="wb-empty">Loading files…</p>}
       {children[""] && rows.length === 0 && <p className="wb-empty">No files in this folder.</p>}
-      <div role="tree" aria-label="Worktree files" tabIndex={activeShown || rows.length === 0 ? undefined : 0} onFocus={event => { if (event.target === event.currentTarget) focusRow(activeIndex) }}
+      <div role="tree" aria-label={section ? `${section.title} files` : "Worktree files"} tabIndex={activeShown || rows.length === 0 ? undefined : 0} onFocus={event => { if (event.target === event.currentTarget) focusRow(activeIndex) }}
         style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
         {virtualItems.map(item => {
           const row = rows[item.index]
@@ -135,7 +139,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
       {Object.values(children).some(tree => tree.truncated) && <p className="wb-empty">Some folders have more than 10,000 entries. Use quick open to find a file.</p>}
     </div>
     {menu && <div className="shrink-0 border-t bg-muted p-2" aria-label="File actions">
-      <div className="flex items-center justify-between"><span className="truncate px-2 text-xs font-medium">{menu === "root" ? "Worktree" : menu.path}</span><button className="wb-action" onClick={() => setMenu(null)}>Close</button></div>
+      <div className="flex items-center justify-between"><span className="truncate px-2 text-xs font-medium">{menu === "root" ? section?.title ?? "Worktree" : menu.path}</span><button className="wb-action" onClick={() => setMenu(null)}>Close</button></div>
       <div className="flex flex-wrap">
         <button className="wb-action" onClick={() => create(false)}>New file</button><button className="wb-action" onClick={() => create(true)}>New folder</button>
         {menu !== "root" && <>
@@ -163,6 +167,17 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
       </div>
     </div>}
     {action && <WorkbenchDialog action={action} close={() => setAction(null)} />}
+  </>
+  if (section) return <Section {...section} className="flex-1" actions={<>
+    {newEntry}
+    <Action label="Refresh" onClick={() => { void workbench.refresh() }}><RefreshCwIcon /></Action>
+  </>}>{body}</Section>
+  return <div className="flex min-h-0 flex-1 flex-col">
+    <div className="flex min-h-7 shrink-0 items-center justify-between border-b px-2">
+      <label className="flex items-center gap-1.5 text-xs"><input type="checkbox" checked={includeIgnored} onChange={event => setIncludeIgnored(event.target.checked)} />Show ignored</label>
+      {newEntry}
+    </div>
+    {body}
   </div>
 }
 
