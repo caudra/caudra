@@ -238,13 +238,7 @@ impl WorkflowHandle {
 
     /// Runs whose script is executing right now.
     pub fn active_count(&self) -> usize {
-        self.published
-            .state
-            .load()
-            .runs
-            .iter()
-            .filter(|run| run.status == RunStatus::Active)
-            .count()
+        self.published.state.load().active_count()
     }
 
     /// `Stopping` alone is not work: a suspended runtime has already joined

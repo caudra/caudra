@@ -8,7 +8,10 @@ use caudra_agent::context::ContextKey;
 use caudra_agent::prompt::profile::SystemPromptProfile;
 use caudra_agent::session::query::SessionQuery;
 use caudra_agent::{AgentConfig, McpConfigErrors};
+use caudra_config::{Feature, FeatureFlags};
+use caudra_storage::sessions::PermissionMode;
 use smol::{Timer, future};
+use test_case::test_case;
 
 use super::*;
 use crate::agent::AgentHandles;
@@ -25,6 +28,9 @@ const EDIT_GUESSED: &str =
     "a remote tab must weigh its host's prompt against its host's profile, never its own";
 const REQUEST_ID: &str = "no-such-request";
 const PROFILE: &str = "review";
+const RUNS_DIVERGED: &str = "a remote tab must show the workflow runs the host's tab shows";
+const NEVER_STARTED: &str = "a remote tab's workflow start never reached the host's runtime";
+const REVIEWED_SCOPE: &str = "main";
 
 /// What a tab shows of its session from the handles it attached.
 fn sections(app: &App) -> String {
@@ -47,9 +53,14 @@ fn sections(app: &App) -> String {
 }
 
 fn context_counted(handles: &AgentHandles) -> bool {
+    within(|| handles.context_store.latest(&ContextKey::Main).is_some())
+}
+
+/// Whether `reached` holds before [`COUNTED_WITHIN`] passes.
+fn within(mut reached: impl FnMut() -> bool) -> bool {
     smol::block_on(future::or(
         async {
-            while handles.context_store.latest(&ContextKey::Main).is_none() {
+            while !reached() {
                 future::yield_now().await;
             }
             true
@@ -59,6 +70,55 @@ fn context_counted(handles: &AgentHandles) -> bool {
             false
         },
     ))
+}
+
+/// Opens a session on a host for `app`'s tab, publishes it, and attaches a remote tab to it,
+/// with `config` on both ends.
+struct Linked {
+    host: Arc<caudra_acp::AcpHost>,
+    tab: Tab,
+    local: AgentHandles,
+    remote: AgentHandles,
+    remote_app: App,
+    publication: caudra_acp::Publication,
+}
+
+impl Linked {
+    fn open(app: &mut App, config: &AgentConfig) -> Self {
+        let mut tab = Tab::new(&app.storage, app, Arc::new(PendingProvider));
+        let host = serving_host(app.storage.clone(), test_model());
+        tab.opener = opener_on(&host);
+        let local = tab.open_app(app, config.clone());
+        local.attach_app(app);
+        let session = app.state.session.id;
+        let publication =
+            smol::block_on(host.publisher().publish(session, AgentMode::Build)).unwrap();
+        let mut remote_app = test_app();
+        remote_app.features = config.features;
+        let remote = AgentHandles::attach(
+            &remote_opener(&host),
+            Open::Running { session },
+            tab.params(&remote_app, config.clone(), Arc::default()),
+            McpConfigErrors::new(PathBuf::new()),
+        )
+        .unwrap();
+        remote.attach_app(&mut remote_app);
+        Self {
+            host,
+            tab,
+            local,
+            remote,
+            remote_app,
+            publication,
+        }
+    }
+
+    fn close(mut self) {
+        self.remote.close();
+        drop(self.publication);
+        self.local.close();
+        drop(self.host);
+    }
 }
 
 #[test]
@@ -134,4 +194,63 @@ fn a_remote_tab_shows_and_reads_what_the_hosts_tab_does() {
     assert!(bound_locally.is_some(), "{CONTEXT_NEVER_LANDED}");
     assert_eq!(bound_remotely, bound_locally, "{READ_DIVERGED}");
     assert!(!remote_app.system_prompt_modal.edited(), "{EDIT_GUESSED}");
+}
+
+#[test_case(true ; "with_a_workflow_runtime")]
+#[test_case(false ; "without_one")]
+fn a_remote_tab_follows_the_workflow_runs_the_hosts_tab_shows(workflows: bool) {
+    let mut app = test_app();
+    let config = AgentConfig {
+        features: if workflows {
+            FeatureFlags::NONE.with(Feature::Workflows)
+        } else {
+            FeatureFlags::NONE
+        },
+        generate_titles: false,
+        summarize_memory: false,
+        ..AgentConfig::default()
+    };
+    let mut linked = Linked::open(&mut app, &config);
+    linked
+        .tab
+        .permissions
+        .set_session_mode(Some(PermissionMode::Yolo));
+    let available = (
+        linked.remote_app.workflow.available(),
+        app.workflow.available(),
+    );
+    let mut started = !workflows;
+    if workflows {
+        linked.remote_app.execute_builtin_workflow(
+            crate::app::workflow::REVIEW_CHANGES_WORKFLOW,
+            REVIEWED_SCOPE,
+        );
+        started = within(|| {
+            let _ = linked.remote_app.poll_workflow_replies();
+            !linked.remote_app.workflow.runs().is_empty()
+        });
+    }
+    let host_runs = || {
+        linked
+            .local
+            .workflow_handle()
+            .map(|workflow| workflow.state().runs.clone())
+            .unwrap_or_default()
+    };
+    let converged = within(|| {
+        linked.remote.apply_to_app(&mut linked.remote_app);
+        linked.remote_app.workflow.runs() == host_runs()
+    });
+    let shown = (
+        linked.remote_app.workflow.runs().to_vec(),
+        linked.remote.active_workflow_runs(),
+    );
+    let hosts = (host_runs(), linked.local.active_workflow_runs());
+    linked.close();
+
+    assert!(started, "{NEVER_STARTED}");
+    assert_eq!(available, (workflows, workflows), "{RUNS_DIVERGED}");
+    assert!(converged, "{RUNS_DIVERGED}");
+    assert_eq!(shown, hosts, "{RUNS_DIVERGED}");
+    assert_eq!(hosts.1, usize::from(workflows), "{NEVER_STARTED}");
 }

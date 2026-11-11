@@ -15,6 +15,7 @@ use caudra_agent::context::{ContextKey, ContextStore};
 use caudra_agent::headless::{
     Broadcast, InteractiveRun, RunStarts, SessionShares, SubmissionRefusal,
 };
+use caudra_agent::native::CopiedReads;
 use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::changes::ReconcileReport;
 pub(crate) use caudra_agent::session::control::AgentCommand;
@@ -45,7 +46,7 @@ use caudra_providers::Message;
 use caudra_providers::{HistoryItem, Model, ThinkingConfig};
 use caudra_storage::id::CaudraId;
 use caudra_storage::thinking::StoredThinking;
-use caudra_workflow::{WorkflowError, WorkflowRequest};
+use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowState};
 use futures_lite::future;
 use tracing::{info, warn};
 
@@ -155,9 +156,10 @@ pub(crate) struct AgentHandles {
     /// Whether a `next` delivery may take its turn, as the app last said.
     client_automations: Arc<ClientAutomations>,
     session_id: CaudraId,
-    /// Whether the session's runtime runs in the tab's process, where the tab reads what the
-    /// runtime shares in place of asking it.
-    in_process: bool,
+    /// What the tab's copy keeps current of the host's runtimes, `None` when the session's
+    /// runtime runs in the tab's process, where the tab reads what the runtime shares in place
+    /// of asking it.
+    copied: Option<CopiedReads>,
     background_wake: Option<BackgroundWake>,
     /// The close [`Self::begin_close`] started, which exit joins, and what stands until the
     /// session's runtime has stopped.
@@ -337,7 +339,7 @@ impl Attaching {
             restored,
             resources,
             shares,
-            intents,
+            copied,
             ..
         } = reads;
         events.hear_boundaries(&mut agent_rx);
@@ -383,7 +385,7 @@ impl Attaching {
             shares,
             client_automations,
             session_id,
-            in_process: intents.is_some(),
+            copied,
             background_wake,
             closing: None,
             person_prompts,
@@ -681,19 +683,16 @@ impl AgentHandles {
         app.agent_rewrite_generation = self.history.load().rewrite_generation;
         app.agent_first_run_id = app.run_id;
         app.forget_merged_history();
-        app.runtime_in_process = self.in_process;
-        app.btw_prompt = self.in_process.then(|| Arc::clone(&self.btw_prompt));
+        let in_process = self.copied.is_none();
+        app.runtime_in_process = in_process;
+        app.btw_prompt = in_process.then(|| Arc::clone(&self.btw_prompt));
         app.record_writer = None;
         app.client_state_sink = self.client_state_runtime().map(ClientStateSink::new);
-        app.subagent_history = self
-            .in_process
-            .then(|| self.shares.subagent_history.clone());
+        app.subagent_history = in_process.then(|| self.shares.subagent_history.clone());
         app.learner = Some(Arc::clone(&self.shares.learner));
-        app.context_store = self.in_process.then(|| self.context_store.clone());
+        app.context_store = in_process.then(|| self.context_store.clone());
         app.main_context_pending = self.context_store.latest(&ContextKey::Main).is_none();
-        app.tools_preview_source = self
-            .in_process
-            .then(|| Arc::clone(&self.tools_preview_source));
+        app.tools_preview_source = in_process.then(|| Arc::clone(&self.tools_preview_source));
         if app
             .execution_mode
             .as_ref()
@@ -721,7 +720,13 @@ impl AgentHandles {
         if let Some(autopilot) = &self.autopilot {
             app.state.autopilot = autopilot.clone();
         }
-        app.workflow.set_handle(self.workflow_handle());
+        match &self.copied {
+            Some(copied) => app.workflow.set_remote(
+                copied.workflows.load_full(),
+                Arc::clone(&self.control) as Arc<dyn WorkflowControl>,
+            ),
+            None => app.workflow.set_handle(self.workflow_handle()),
+        }
         app.background = self.background();
         app.task_host = self.task_host.clone();
         app.session_runtime = Some(Arc::clone(&self.control));
@@ -779,8 +784,16 @@ impl AgentHandles {
 
     /// Runs whose script is executing right now, which no agent turn owns.
     pub(crate) fn active_workflow_runs(&self) -> usize {
-        self.workflow_handle()
-            .map_or(0, |workflow| workflow.active_count())
+        match &self.copied {
+            Some(copied) => copied
+                .workflows
+                .load()
+                .as_deref()
+                .map_or(0, WorkflowState::active_count),
+            None => self
+                .workflow_handle()
+                .map_or(0, |workflow| workflow.active_count()),
+        }
     }
 
     pub(crate) fn runs_session(&self, id: CaudraId) -> bool {

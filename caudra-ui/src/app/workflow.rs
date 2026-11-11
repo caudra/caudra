@@ -5,6 +5,8 @@
 //! carry a snapshot; the runtime's own read model stays the quiescence
 //! authority in `AgentHandles`.
 
+use std::sync::Arc;
+
 use caudra_agent::Tracked;
 use caudra_agent::session::control::WorkflowControl;
 use caudra_agent::workflow::WorkflowHandle;
@@ -12,8 +14,8 @@ use caudra_config::Feature;
 #[cfg(test)]
 use caudra_workflow::RunStatus;
 use caudra_workflow::{
-    LaunchRequest, LogLine, MAX_AGENT_BUDGET, MAX_RUN_LOG_ENTRIES, RunSnapshot, WorkflowCatalog,
-    WorkflowError, WorkflowEvent, WorkflowRequest, WorkflowResponse,
+    LaunchRequest, LogLine, MAX_AGENT_BUDGET, RunSnapshot, WorkflowCatalog, WorkflowError,
+    WorkflowEvent, WorkflowRequest, WorkflowResponse, WorkflowState,
 };
 use serde_json::{Value, json};
 use tracing::{debug, warn};
@@ -57,7 +59,11 @@ const QUERY_ARG: &str = "query";
 const OBJECTIVE_ARG: &str = "objective";
 
 pub(crate) struct WorkflowUi {
+    /// The runtime in the tab's process, `None` for a host's that the tab reaches through its
+    /// control.
     handle: Option<WorkflowHandle>,
+    /// Where requests go: the runtime in process, or the control of the host that runs it.
+    control: Option<Arc<dyn WorkflowControl>>,
     runs: Tracked<Vec<RunSnapshot>>,
     reply_tx: flume::Sender<Reply>,
     reply_rx: flume::Receiver<Reply>,
@@ -110,6 +116,7 @@ impl WorkflowUi {
         let (reply_tx, reply_rx) = flume::unbounded();
         Self {
             handle: None,
+            control: None,
             runs: Tracked::default(),
             reply_tx,
             reply_rx,
@@ -132,7 +139,26 @@ impl WorkflowUi {
             .as_ref()
             .map(|handle| handle.state().runs.clone())
             .unwrap_or_default();
+        self.control = handle
+            .clone()
+            .map(|handle| Arc::new(handle) as Arc<dyn WorkflowControl>);
         self.handle = handle;
+        self.names = None;
+    }
+
+    /// Adopts the read model a host's runtime published, `None` while the host runs none, and
+    /// asks it through `control`.
+    pub(crate) fn set_remote(
+        &mut self,
+        state: Option<Arc<WorkflowState>>,
+        control: Arc<dyn WorkflowControl>,
+    ) {
+        *self.runs = state
+            .as_ref()
+            .map(|state| state.runs.clone())
+            .unwrap_or_default();
+        self.control = state.map(|_| control);
+        self.handle = None;
         self.names = None;
     }
 
@@ -141,7 +167,7 @@ impl WorkflowUi {
         if self.scripted {
             return true;
         }
-        self.handle.is_some()
+        self.control.is_some()
     }
 
     pub(super) fn runtime_handle(&self) -> Option<WorkflowHandle> {
@@ -176,10 +202,7 @@ impl WorkflowUi {
     /// the runtime keeps. The run it names, when the mirror knows it.
     pub(crate) fn apply_log(&mut self, run_id: &str, line: LogLine) -> Option<&RunSnapshot> {
         let run = self.runs.iter_mut().find(|run| run.run_id == run_id)?;
-        if run.logs.len() >= MAX_RUN_LOG_ENTRIES {
-            run.logs.remove(0);
-        }
-        run.logs.push(line);
+        run.push_log(line);
         Some(run)
     }
 
@@ -226,12 +249,13 @@ impl WorkflowUi {
                 return true;
             }
         }
-        let Some(handle) = self.handle.clone() else {
+        let Some(control) = self.control.as_ref() else {
             return false;
         };
         let reply_tx = self.reply_tx.clone();
+        let asking = control.workflow_control(request);
         smol::spawn(async move {
-            let result = handle.workflow_control(request).await;
+            let result = asking.await;
             let _ = reply_tx.send(Reply { intent, result });
         })
         .detach();

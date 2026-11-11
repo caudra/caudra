@@ -8,7 +8,7 @@ use caudra_agent::background::BackgroundTasks;
 use caudra_agent::context::ContextStore;
 use caudra_agent::headless::{InteractiveHandle, Live, SessionRun, SessionShares, SharedSession};
 use caudra_agent::mcp::McpHandle;
-use caudra_agent::native::TabReportChannels;
+use caudra_agent::native::{CopiedReads, TabReportChannels};
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::restart::RestoredInterruption;
@@ -233,6 +233,9 @@ pub struct NativeReads {
     pub intents: Option<NodeIntents>,
     /// Where the session's runtime reports to the tab that shows it.
     pub tab_reports: TabReportChannels,
+    /// What a front end's copy keeps current of the host's runtimes: `None` in process, where
+    /// the runtimes are read in place.
+    pub copied: Option<CopiedReads>,
 }
 
 impl NativeReads {
@@ -259,6 +262,7 @@ impl NativeReads {
             shares: handle.shares(),
             intents: Some(intents),
             tab_reports: handle.tab_reports().clone(),
+            copied: None,
         }
     }
 }

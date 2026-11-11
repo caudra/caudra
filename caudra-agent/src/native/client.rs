@@ -6,11 +6,12 @@
 
 use std::sync::Arc;
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_config::ProfileToolPolicy;
 use caudra_providers::RequestOptions;
 use caudra_providers::model::Model;
 use caudra_storage::id::CaudraId;
+use caudra_workflow::WorkflowState;
 use futures_lite::future::Boxed;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -33,7 +34,7 @@ use crate::session::{
 };
 use crate::tools::PathLocks;
 use crate::types::Envelope;
-use crate::{AgentConfig, AgentMode, HistorySnapshot};
+use crate::{AgentConfig, AgentEvent, AgentMode, HistorySnapshot};
 
 /// Reads what the host holds for the link a copy is kept over, a chunk at a time: `None` once
 /// the host released the value, or rewrote the transcript since the reference was taken.
@@ -56,12 +57,22 @@ pub struct StandIns {
     pub tools_preview: Arc<ToolsPreviewSource>,
     pub runtimes: SessionRuntimes,
     pub resources: SessionResourceSlot,
+    pub copied: CopiedReads,
+}
+
+/// What a copy keeps current of the host's runtimes, which a tab reads in place of the runtimes
+/// it has not got.
+#[derive(Clone, Default)]
+pub struct CopiedReads {
+    /// The runs the host's workflow runtime published, `None` while the host runs none.
+    pub workflows: Arc<ArcSwapOption<WorkflowState>>,
 }
 
 /// A session as a front end holds it over a native channel.
 pub struct SessionCopy {
     events: SessionEvents,
     shares: SessionShares,
+    copied: CopiedReads,
     host: WireHostSections,
     tab: WireTabSections,
     /// The host's sequence of the last frame taken, which the next one must follow.
@@ -82,6 +93,7 @@ impl SessionCopy {
         let mut copy = Self {
             events: SessionEvents::new(SessionSnapshot::default()),
             shares: SessionShares::copied(model_slot, path_locks),
+            copied: CopiedReads::default(),
             host: snapshot.host.clone(),
             tab: snapshot.tab.clone(),
             held: 0,
@@ -137,6 +149,7 @@ impl SessionCopy {
                 background: None,
                 workflow: None,
             }),
+            copied: self.copied.clone(),
         }
     }
 
@@ -158,7 +171,9 @@ impl SessionCopy {
             StreamFrame::Event(event) => {
                 if let Some(mut envelope) = event.envelope {
                     read_values(&mut envelope.event, reader).await?;
-                    let _ = self.events.publish(Envelope::from_wire(envelope)?);
+                    let envelope = Envelope::from_wire(envelope)?;
+                    self.follow_runtimes(&envelope.event);
+                    let _ = self.events.publish(envelope);
                 }
                 self.held = sequence;
             }
@@ -204,12 +219,28 @@ impl SessionCopy {
         self.shares.execution_mode.store(Arc::new(execution_mode));
         self.events.install(session, self.held);
         self.held = sequence;
+        self.copied
+            .workflows
+            .store(host.workflows.clone().map(Arc::new));
         self.host = host;
         if tab.reports >= self.tab.reports {
             self.shares.stop_latch.latch(tab.stop_latch.failed);
             self.tab = tab;
         }
         Ok(())
+    }
+
+    /// Keeps the host's runtimes as the copy reads them current with `event`.
+    fn follow_runtimes(&self, event: &AgentEvent) {
+        if let AgentEvent::Workflow(event) = event {
+            self.copied.workflows.rcu(|state| {
+                state.as_deref().map(|state| {
+                    let mut state = state.clone();
+                    state.apply(event);
+                    Arc::new(state)
+                })
+            });
+        }
     }
 
     /// The model the host's last turn ran on, as the front end's own model names it.

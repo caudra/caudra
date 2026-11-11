@@ -216,6 +216,7 @@ pub async fn attach(
         tools_preview,
         runtimes,
         resources,
+        copied,
     } = copy.stand_ins(session_id);
     let control = RemoteControl::new(
         asking,
@@ -244,6 +245,7 @@ pub async fn attach(
         shares: copy.shares().clone(),
         intents: None,
         tab_reports: tab_reports.clone(),
+        copied: Some(copied),
     };
     let following = smol::spawn(follow(copy, downstream, reader, tab_reports));
     Ok(NativeAttachment {

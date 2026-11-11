@@ -23,8 +23,8 @@ use caudra_storage::workflow::{
 use caudra_workflow::{
     AgentRequest, AgentResult, AgentRosterEntry, CallKey, CallKind, CapabilityMode,
     DecisionRequest, DecisionResult, HostError, HostReply, HostRequest, LogLine, MAX_PHASE_HISTORY,
-    MAX_RUN_LOG_ENTRIES, ModelJob, PhaseRecord, Program, RosterState, RunParams, RunSnapshot,
-    RunStatus, WorkflowError, WorkflowEvent, WorkflowHost, WorkflowOutcome, request_hash,
+    ModelJob, PhaseRecord, Program, RosterState, RunParams, RunSnapshot, RunStatus, WorkflowError,
+    WorkflowEvent, WorkflowHost, WorkflowOutcome, request_hash,
 };
 use flume::{Receiver, Sender};
 use futures_lite::future;
@@ -778,10 +778,7 @@ impl Driver {
 
     async fn log(&mut self, message: String) {
         let at = now_secs();
-        if self.snapshot.logs.len() >= MAX_RUN_LOG_ENTRIES {
-            self.snapshot.logs.remove(0);
-        }
-        self.snapshot.logs.push(LogLine {
+        self.snapshot.push_log(LogLine {
             at,
             message: message.clone(),
         });
