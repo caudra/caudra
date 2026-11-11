@@ -1615,21 +1615,25 @@ impl App {
 
     /// Waits for a stopped run's call to let go of the approval `request_id`.
     /// Stopping the run withdraws the approval from every client at once,
-    /// naming it as its own source. The call reports it gone with no source
-    /// only once it has unwound off the broker.
+    /// naming it as its own source. The call lets go of it on the broker
+    /// only once it has unwound, and tells no client again.
     pub(super) fn await_btw_approval_gone(&self, request_id: &str) {
         let deadline = std::time::Instant::now() + RUN_DEADLINE;
-        let gone = self.btw_harness().await_event(deadline, |event| {
+        let harness = self.btw_harness();
+        let withdrawn = harness.await_event(deadline, |event| {
             matches!(
                 event,
                 AgentEvent::PermissionRequestResolved {
                     request_id: gone,
                     source_request_id,
                     ..
-                } if gone == request_id && source_request_id.is_empty()
+                } if gone == request_id && source_request_id == request_id
             )
         });
-        assert!(gone, "{NEVER_SETTLED}");
+        assert!(
+            withdrawn && harness.await_unwound(deadline),
+            "{NEVER_SETTLED}"
+        );
     }
 
     /// Waits for the live run to end and leaves its end for the next frame,
