@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::frame::NativeError;
+use super::goal::{GoalReads, WireAutopilotState, WireGoalSections, WireGoalState};
 use super::payload::WireSelectedMode;
 use super::project::Project;
 use super::unproject::FromWire;
@@ -291,6 +292,8 @@ pub struct WireHostSections {
     pub tasks: Option<WireTasks>,
     pub workflows: Option<WorkflowState>,
     pub transcript: WireTranscriptRef,
+    pub goal: WireGoalState,
+    pub autopilot: Option<WireAutopilotState>,
 }
 
 /// The host handles a native snapshot reads its [`WireHostSections`] from.
@@ -303,6 +306,7 @@ pub struct HostReads<'a> {
     pub peer: &'a PeerSlot,
     pub restored: &'a RestoredInterruption,
     pub resources: &'a SessionReadResources,
+    pub goals: GoalReads<'a>,
 }
 
 impl HostReads<'_> {
@@ -316,7 +320,9 @@ impl HostReads<'_> {
             peer,
             restored,
             resources,
+            goals,
         } = self;
+        let WireGoalSections { goal, autopilot } = goals.sections();
         WireHostSections {
             queue_generation: queue.generations().current(),
             task_epoch: cancels.task_epoch(),
@@ -334,6 +340,8 @@ impl HostReads<'_> {
                 .as_ref()
                 .map(|workflow| WorkflowState::clone(&workflow.state())),
             transcript: WireTranscriptRef::of(&resources.history.load()),
+            goal,
+            autopilot,
         }
     }
 }

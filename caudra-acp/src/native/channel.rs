@@ -9,10 +9,12 @@ use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::sync::{Arc, Mutex};
 
+use caudra_agent::GoalHandle;
+use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::headless::SessionShares;
 use caudra_agent::native::{
-    BoundarySections, HostReads, NativeEncoder, TabReports, TabSections, WireHostSections,
-    WireTabReportFrame, WireTabSections,
+    BoundarySections, GoalReads, GoalWatch, HostReads, NativeEncoder, TabReports, TabSections,
+    WireHostSections, WireTabReportFrame, WireTabSections,
 };
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::restart::RestoredInterruption;
@@ -58,6 +60,9 @@ pub enum WireChannelFrame {
     Reply(WireReply),
     /// What the session's runtime reported to the tab that shows it.
     Report(WireTabReportFrame),
+    /// The session's goal and autopilot, each time either changed since the link last sent
+    /// them, as a [`WireGoalSections`] frame.
+    Goal(Box<RawValue>),
 }
 
 /// Writes `frame` as its JSON's length, then its JSON.
@@ -183,10 +188,13 @@ impl NativeLink {
             shares,
             permissions,
             tab_reports,
+            goal,
+            autopilot,
             ..
         } = reads;
         let (controller, generation, operations) = controllers.attach(controller);
         let reports = TabReports::new(&tab_reports, Some(controller.id));
+        let goals = Goals { goal, autopilot };
         let encoder = Arc::new(NativeEncoder::new(Arc::new(JoinedSections {
             queue,
             cancels,
@@ -195,6 +203,7 @@ impl NativeLink {
             resources: resources.clone(),
             shares,
             tab: reports.sections(),
+            goals: goals.clone(),
         })));
         let rpc = HostRpc::new(
             control,
@@ -233,8 +242,12 @@ impl NativeLink {
         let writing = async {
             let mut subscription = events.subscribe_remote(LINK_EVENT_BUDGET, encoder.clone());
             let mut snapshot = Some(subscription.snapshot.clone());
+            let mut watch = GoalWatch::default();
             loop {
                 let frames = if let Some(snapshot) = snapshot.take() {
+                    // Taken before the snapshot reads them, so a change made in between still
+                    // goes out after it.
+                    watch.changed(goals.reads());
                     encoder
                         .snapshot_frame(&snapshot)
                         .and_then(raw)
@@ -266,7 +279,10 @@ impl NativeLink {
                         Downstream::Event(Err(_)) | Downstream::Reply(Err(_)) => return,
                     }
                 };
-                let written = match frames {
+                let written = match frames.and_then(|mut frames| {
+                    frames.extend(goals.frame(&mut watch, &encoder)?);
+                    Ok(frames)
+                }) {
                     Ok(frames) => write_frames(&mut output, &frames).await,
                     Err(error) => Err(error),
                 };
@@ -317,6 +333,39 @@ struct JoinedSections {
     resources: SessionResourceSlot,
     shares: SessionShares,
     tab: TabSections,
+    goals: Goals,
+}
+
+/// The session's goal and autopilot, which a link sends again after each frame that leaves
+/// them changed.
+#[derive(Clone)]
+struct Goals {
+    goal: GoalHandle,
+    autopilot: Option<AutopilotHandle>,
+}
+
+impl Goals {
+    fn reads(&self) -> GoalReads<'_> {
+        GoalReads {
+            goal: &self.goal,
+            autopilot: self.autopilot.as_ref(),
+        }
+    }
+
+    /// The goal frame, when either section changed since `watch` last saw them.
+    fn frame(
+        &self,
+        watch: &mut GoalWatch,
+        encoder: &NativeEncoder,
+    ) -> io::Result<Option<WireChannelFrame>> {
+        watch
+            .changed(self.reads())
+            .map(|sections| {
+                let json = serde_json::to_vec(&sections)?;
+                raw(encoder.fit(json)?).map(WireChannelFrame::Goal)
+            })
+            .transpose()
+    }
 }
 
 impl BoundarySections for JoinedSections {
@@ -330,6 +379,7 @@ impl BoundarySections for JoinedSections {
             peer: &self.shares.peer,
             restored: &self.restored,
             resources: &self.resources.load(),
+            goals: self.goals.reads(),
         }
         .sections()
     }

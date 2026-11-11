@@ -19,6 +19,7 @@ use tracing::warn;
 
 use super::event::WireEvent;
 use super::frame::{NativeDecoder, NativeError};
+use super::goal::WireGoalSections;
 use super::host::{WireHostSections, WireModelRoute, WireTranscriptChunk, WireTranscriptRef};
 use super::payload::{WireLarge, WireValueChunk, WireValueRef};
 use super::report::{WireTabReport, WireTabReportFrame, WireTabSections};
@@ -196,6 +197,22 @@ impl SessionCopy {
         Some(frame.report)
     }
 
+    /// Takes the host's goal and autopilot as its link sent them since the last frame, reading a
+    /// frame sent by reference first.
+    pub async fn goals(
+        &mut self,
+        frame: &[u8],
+        reader: &dyn HeldReader,
+    ) -> Result<(), NativeError> {
+        self.mirror_goals(serde_json::from_value(resolve(frame, reader).await?)?)
+    }
+
+    fn mirror_goals(&mut self, sections: WireGoalSections) -> Result<(), NativeError> {
+        self.host.goal.clone_from(&sections.goal);
+        self.host.autopilot.clone_from(&sections.autopilot);
+        sections.mirror(&self.copied.goal, &self.copied.autopilot)
+    }
+
     /// Installs the snapshot frame a channel resubscribed at once the host cut it, in place of
     /// whatever the copy took: nothing the host published before it arrives again.
     pub async fn resync(
@@ -227,6 +244,10 @@ impl SessionCopy {
         self.copied
             .workflows
             .store(host.workflows.clone().map(Arc::new));
+        self.mirror_goals(WireGoalSections {
+            goal: host.goal.clone(),
+            autopilot: host.autopilot.clone(),
+        })?;
         self.host = host;
         if tab.reports >= self.tab.reports {
             self.shares.stop_latch.latch(tab.stop_latch.failed);

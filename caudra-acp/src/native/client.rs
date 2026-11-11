@@ -51,6 +51,7 @@ enum Downstream {
     Snapshot(Vec<u8>),
     Frame(Vec<u8>),
     Report(WireTabReportFrame),
+    Goal(Vec<u8>),
 }
 
 /// The client's end of the channel while it is open, `None` once it ended.
@@ -195,7 +196,9 @@ pub async fn attach(
     let reader = Reader(requests_out);
     let snapshot = match downstream.recv_async().await {
         Ok(Downstream::Snapshot(snapshot)) => snapshot,
-        Ok(Downstream::Frame(_) | Downstream::Report(_)) => return Err(NOT_A_SNAPSHOT.into()),
+        Ok(Downstream::Frame(_) | Downstream::Report(_) | Downstream::Goal(_)) => {
+            return Err(NOT_A_SNAPSHOT.into());
+        }
         Err(_) => return Err(NO_SNAPSHOT.into()),
     };
     let path_locks = tab.runtime.path_locks.clone().unwrap_or_default();
@@ -289,6 +292,9 @@ async fn read_frames(
                 Downstream::Frame(frame.get().as_bytes().to_vec())
             }
             Ok(Some(WireChannelFrame::Report(frame))) => Downstream::Report(frame),
+            Ok(Some(WireChannelFrame::Goal(frame))) => {
+                Downstream::Goal(frame.get().as_bytes().to_vec())
+            }
             Ok(None) => break,
             Err(error) => {
                 tracing::debug!(%error, "a native host sent a frame the client cannot read");
@@ -320,6 +326,7 @@ async fn follow(
                 .report(frame)
                 .map_or(Ok(()), |report| tab_reports.deliver(report))
                 .map_err(Into::into),
+            Downstream::Goal(frame) => copy.goals(&frame, &reader).await.map_err(Into::into),
         };
         if let Err(error) = taken {
             tracing::warn!(%error, "a remote session's copy took a frame it cannot follow, closing it");

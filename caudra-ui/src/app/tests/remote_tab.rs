@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use caudra_acp::Open;
-use caudra_agent::autopilot::AutopilotHandle;
+use caudra_agent::autopilot::{ActionName, AutopilotDecision, AutopilotHandle, DecisionKind};
 use caudra_agent::context::ContextKey;
 use caudra_agent::permissions::PERMISSION_NOT_SAVED;
 use caudra_agent::prompt::profile::SystemPromptProfile;
@@ -20,6 +20,8 @@ use test_case::test_case;
 
 use super::*;
 use crate::agent::AgentHandles;
+use crate::components::audit_log::PanelTab;
+use crate::components::status_bar::AutopilotChip;
 use crate::test_host::{Tab, opener_on, remote_opener, serving_host};
 
 const COUNTED_WITHIN: Duration = Duration::from_secs(60);
@@ -60,6 +62,17 @@ const ANSWER_REFUSED: &str = "may not save a permission rule";
 const ENGAGEMENT_DIVERGED: &str =
     "a remote tab must engage its host's autopilot as the host's tab does";
 const RAN_LOCALLY: &str = "a remote tab must never restore or decide an engagement of its own";
+const GOAL_DIVERGED: &str =
+    "a remote tab must show its host's goal and autopilot as the host's tab does";
+const HOST_LIMITS: &str = "a remote tab must show its host's autopilot limits, never its own";
+const DECISIONS_DIVERGED: &str = "a remote tab must hold the decisions its host's autopilot made";
+const GOAL_CONDITION: &str = "every fixture parses";
+const DECISION_SUBJECT: &str = "shell: cargo test";
+const DECISION_REASON: &str = "the user asked for the tests";
+const DECISIONS: u32 = 2;
+const SCREEN_WIDTH: u16 = 160;
+const SCREEN_ROWS: usize = 24;
+const STATUS_ROWS: usize = 2;
 const PROMPT_DIVERGED: &str =
     "a remote tab must answer the host's permission prompt as the host's tab does";
 
@@ -116,16 +129,24 @@ struct Linked {
 
 impl Linked {
     fn open(app: &mut App, config: &AgentConfig) -> Self {
+        Self::open_after(app, config, |_| {})
+    }
+
+    /// As [`Self::open`], with `before_join` run on the host's tab before the remote tab
+    /// attaches.
+    fn open_after(app: &mut App, config: &AgentConfig, before_join: impl FnOnce(&App)) -> Self {
         let mut tab = Tab::new(&app.storage, app, Arc::new(PendingProvider));
         let host = serving_host(app.storage.clone(), test_model());
         tab.opener = opener_on(&host);
         let local = tab.open_app(app, config.clone());
         local.attach_app(app);
+        before_join(app);
         let session = app.state.session.id;
         let publication =
             smol::block_on(host.publisher().publish(session, AgentMode::Build)).unwrap();
         let mut remote_app = test_app();
         remote_app.features = config.features;
+        remote_app.restore_autopilot(client_limits());
         let remote = AgentHandles::attach(
             &remote_opener(&host),
             Open::Running { session },
@@ -725,6 +746,12 @@ fn a_remote_tab_holds_its_hosts_session_as_its_tab_does(kind: Hold) {
 fn engaging(app: &mut App, host: &AgentHandles) -> bool {
     app.engage_autopilot(false);
     let engaged = within(|| host.events.snapshot().state.autopilot.is_some());
+    stop_autopilot(host);
+    engaged && within(|| host.events.snapshot().state.autopilot.is_none())
+}
+
+/// Stops the engagement of `host`'s session by command.
+fn stop_autopilot(host: &AgentHandles) {
     let (reply, stopped) = ControlReply::channel();
     host.runtime_control()
         .request(
@@ -738,7 +765,6 @@ fn engaging(app: &mut App, host: &AgentHandles) -> bool {
         )
         .unwrap();
     stopped.recv().unwrap().unwrap();
-    engaged && within(|| host.events.snapshot().state.autopilot.is_none())
 }
 
 /// Whether `app` took up the engaged autopilot its session's record holds, and decides the plan
@@ -754,6 +780,131 @@ fn runs_autopilot_itself(app: &mut App) -> (bool, bool) {
         app.state.autopilot.is_engaged() && app.take_autopilot_check(),
         app.implement_handoff.is_some(),
     )
+}
+
+/// The limits a remote tab's own config holds, which its host's never are.
+fn client_limits() -> AutopilotConfig {
+    AutopilotConfig {
+        max_continuations: Some(1),
+        max_cost: Some(0.5),
+        max_minutes: Some(2),
+        error_retries: 1,
+    }
+}
+
+fn host_limits() -> AutopilotConfig {
+    AutopilotConfig {
+        max_continuations: Some(40),
+        max_cost: Some(12.0),
+        max_minutes: Some(90),
+        error_retries: 6,
+    }
+}
+
+fn decided(seq: u32, autopilot: &AutopilotHandle) -> AutopilotDecision {
+    AutopilotDecision {
+        seq,
+        at_ms: autopilot.now_ms(),
+        kind: DecisionKind::Permission,
+        action: ActionName::Allow,
+        subject: DECISION_SUBJECT.into(),
+        reason: DECISION_REASON.into(),
+        agent: None,
+        tool_use_id: None,
+        history_len: 0,
+        model: None,
+        usage: None,
+        cost: None,
+        engagement: autopilot.engagement(),
+        item: None,
+        payload: None,
+        outcome: None,
+    }
+}
+
+/// Sets a goal on the host's session and engages its autopilot, which then decides.
+fn pursue_goal(host: &App) {
+    host.state.goal.set(GOAL_CONDITION).unwrap();
+    let autopilot = &host.state.autopilot;
+    autopilot.engage(true, Some(GOAL_CONDITION.into()));
+    for seq in 1..=DECISIONS {
+        autopilot.record(decided(seq, autopilot));
+    }
+}
+
+/// `text` with its digits masked: a remote tab's clocks run on from what its host last sent,
+/// so they trail the host's own by the time the link took.
+fn unclocked(text: &str) -> String {
+    text.chars()
+        .map(|char| if char.is_ascii_digit() { '#' } else { char })
+        .collect()
+}
+
+/// What `app` shows of its session's goal and autopilot: the screen with its status bar and
+/// chip, then the autopilot panel and the goal panel, and what they read from. The workspace
+/// each test app opens in is left out, and so are the clocks and the animated splash.
+fn goal_shown(app: &mut App) -> String {
+    let workspace = app.state.session.cwd.clone();
+    let screen = |app: &mut App| rendered_wide(app, SCREEN_WIDTH);
+    let shown = |screen: String| unclocked(&screen.replace(&workspace, ""));
+    let status = shown(
+        screen(app)
+            .chars()
+            .skip(usize::from(SCREEN_WIDTH) * (SCREEN_ROWS - STATUS_ROWS))
+            .collect(),
+    );
+    app.open_autopilot_panel(PanelTab::Status);
+    let autopilot = shown(screen(app));
+    app.autopilot_panel.close();
+    app.open_goal_panel(PanelTab::Status);
+    let goal = shown(screen(app));
+    app.goal_panel.close();
+    let mut held_goal = app.state.goal.stored();
+    held_goal.log = None;
+    if let Some(active) = held_goal.active.as_mut() {
+        active.elapsed_ms = 0;
+    }
+    let mut engagement = app.state.autopilot.stored();
+    if let Some(engagement) = engagement.as_mut() {
+        engagement.elapsed_ms = 0;
+    }
+    let chip = app.autopilot_chip().map(|chip| AutopilotChip {
+        summary: unclocked(&chip.summary),
+        ..chip
+    });
+    format!(
+        "{status}\n{autopilot}\n{goal}\n{held_goal:?}\n{engagement:?}\n{:?}\n{:?}\n{chip:?}",
+        app.state.autopilot.limits(),
+        app.state.autopilot.recent_decisions(),
+    )
+}
+
+#[test]
+fn a_remote_tab_joined_after_decisions_shows_its_hosts_goal_and_autopilot() {
+    let mut app = test_app();
+    app.restore_autopilot(host_limits());
+    let config = AgentConfig {
+        generate_titles: false,
+        summarize_memory: false,
+        ..AgentConfig::default()
+    };
+    let mut linked = Linked::open_after(&mut app, &config, pursue_goal);
+
+    let shown = within(|| goal_shown(&mut app) == goal_shown(&mut linked.remote_app));
+    let limits = linked.remote_app.state.autopilot.limits();
+    let decisions = linked.remote_app.state.autopilot.recent_decisions().len();
+    let chipped = linked.remote_app.autopilot_chip().is_some();
+    stop_autopilot(&linked.local);
+    let followed = within(|| {
+        app.autopilot_chip().is_none() && goal_shown(&mut app) == goal_shown(&mut linked.remote_app)
+    });
+    linked.close();
+
+    assert!(shown, "{GOAL_DIVERGED}");
+    assert_eq!(limits, host_limits(), "{HOST_LIMITS}");
+    assert_eq!(decisions, DECISIONS as usize, "{DECISIONS_DIVERGED}");
+    assert!(chipped, "{GOAL_DIVERGED}");
+    assert!(followed, "{GOAL_DIVERGED}");
 }
 
 #[test]

@@ -61,6 +61,7 @@ pub fn assert_every_variant(name: &str, sampled: BTreeSet<String>, variants: &[&
 mod tests {
     use strum::VariantNames;
 
+    use super::super::goal::WireGoalSections;
     use super::super::report::{WireTabReport, WireTabReportFrame};
     use super::super::snapshot::WireBoundaryFrame;
     use super::super::stream::WireFrameRef;
@@ -93,6 +94,11 @@ mod tests {
     #[test]
     fn a_boundary_frame_reads_back_as_frozen() {
         read_back::<WireBoundaryFrame>(FROZEN, "WireBoundaryFrame", |_| None);
+    }
+
+    #[test]
+    fn the_goal_sections_read_back_as_frozen() {
+        read_back::<WireGoalSections>(FROZEN, "WireGoalSections", |_| None);
     }
 
     #[test]

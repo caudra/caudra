@@ -142,12 +142,7 @@ impl AutopilotHandle {
         let now = handle.clock.monotonic();
         let mut state = handle.lock();
         if let Some(stored) = meta.autopilot.as_deref() {
-            state.engaged = stored.engaged;
-            state.engagement = stored.engagement;
-            state.owns_goal = stored.owns_goal;
-            state.engaged_at_ms = stored.engaged_at_ms;
-            state.budget = Budget::restored(stored, now);
-            state.last_end = stored.last_end.clone();
+            state.take_stored(stored, now);
         }
         state.next_seq = decisions
             .iter()
@@ -173,6 +168,32 @@ impl AutopilotHandle {
         trim_recent(&mut state.recent);
         drop(state);
         handle
+    }
+
+    /// Shows the engagement another host keeps, as a copy of its session does: `stored`, `None`
+    /// before the first, its newest decisions and the host's limits. Nothing else changes, so
+    /// the copy never engages, decides or runs on its own.
+    pub fn mirror(
+        &self,
+        stored: Option<&StoredAutopilot>,
+        recent: Vec<AutopilotDecision>,
+        limits: AutopilotConfig,
+    ) {
+        let now = self.clock.monotonic();
+        let mut state = self.lock();
+        match stored {
+            Some(stored) => state.take_stored(stored, now),
+            None => {
+                state.engaged = false;
+                state.engagement = 0;
+                state.owns_goal = false;
+                state.engaged_at_ms = None;
+                state.budget = Budget::new(now);
+                state.last_end = None;
+            }
+        }
+        state.recent = recent.into();
+        state.limits = limits;
     }
 
     /// The engagement as [`Self::from_meta`] reads it back, or `None` when
@@ -407,6 +428,18 @@ impl AutopilotHandle {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+impl State {
+    /// Takes up the engagement `stored` keeps, its clock running on from `now` while engaged.
+    fn take_stored(&mut self, stored: &StoredAutopilot, now: Duration) {
+        self.engaged = stored.engaged;
+        self.engagement = stored.engagement;
+        self.owns_goal = stored.owns_goal;
+        self.engaged_at_ms = stored.engaged_at_ms;
+        self.budget = Budget::restored(stored, now);
+        self.last_end = stored.last_end.clone();
     }
 }
 

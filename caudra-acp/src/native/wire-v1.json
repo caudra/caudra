@@ -8,7 +8,8 @@
         "sequence": 1,
         "report": { "report": "stop_latch", "body": { "failed": true } }
       }
-    }
+    },
+    { "goal": { "goal": { "active": null, "result": null, "continuation_limit": 0 }, "autopilot": null } }
   ],
   "WireRequest": [
     { "op": 1, "operation": { "type": "unrevert" } }

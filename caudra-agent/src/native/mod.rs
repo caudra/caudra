@@ -89,6 +89,7 @@ mod event;
 mod frame;
 #[cfg(debug_assertions)]
 pub mod frozen;
+mod goal;
 mod host;
 mod message;
 mod payload;
@@ -109,6 +110,9 @@ pub use client::{CopiedReads, HeldReader, SessionCopy, StandIns};
 pub use event::{WireEnvelope, WireEvent, WireQueueConsumedItem, WireSubagentInfo};
 pub use frame::{
     DecodedFrame, NATIVE_PROTOCOL_VERSION, NativeDecoder, NativeError, WireFrame, check_version,
+};
+pub use goal::{
+    GoalReads, GoalWatch, WireAutopilotLimits, WireAutopilotState, WireGoalSections, WireGoalState,
 };
 pub use host::{
     HostReads, TRANSCRIPT_CHUNK_ITEMS, WireDanglingCall, WireHostSections, WireInterruptedCodeRun,

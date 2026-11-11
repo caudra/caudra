@@ -315,7 +315,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::agent::aside::{AsideChange, AsideEnd, AsideEvent};
     use crate::native::{
-        WireModelRoute, WirePeer, WireRestored, WireSelectedMode, WireStopLatch, WireTranscriptRef,
+        WireGoalState, WireModelRoute, WirePeer, WireRestored, WireSelectedMode, WireStopLatch,
+        WireTranscriptRef,
     };
     use crate::session::control::Controller;
     use crate::session::{
@@ -596,6 +597,12 @@ pub(crate) mod tests {
                 rewrite_generation: 0,
                 length: 0,
             },
+            goal: WireGoalState {
+                active: None,
+                result: None,
+                continuation_limit: 0,
+            },
+            autopilot: None,
         }
     }
 
