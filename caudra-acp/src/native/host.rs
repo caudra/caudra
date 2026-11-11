@@ -10,10 +10,10 @@ use caudra_agent::context::ContextKey;
 use caudra_agent::native::WireSelectedMode;
 use caudra_agent::session::control::{
     AgentCommand, AsideAsk, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
-    CancelTarget, ClientSpend, ControlError, ControlReply, Controller, ControllerHold,
-    ForkedSession, GoalRequest, HoldChange, LiveCommand, ModeModel, QueueAdmission, QueuePrompt,
-    QueueRequest, QueuedMessage, Restored, SessionCommand, SessionControl, SessionModel,
-    SessionSettings, TaskGuideReceipt, TaskGuideState, Transition, TransitionReceipt,
+    CancelTarget, ClientImplement, ClientSpend, ControlError, ControlReply, Controller,
+    ControllerHold, ForkedSession, GoalRequest, HoldChange, LiveCommand, ModeModel, QueueAdmission,
+    QueuePrompt, QueueRequest, QueuedMessage, Restored, SessionCommand, SessionControl,
+    SessionModel, SessionSettings, TaskGuideReceipt, TaskGuideState, Transition, TransitionReceipt,
     UnsupportedControl,
 };
 use caudra_agent::session::query::{SessionQuery, ToolsPreviewSelection};
@@ -22,6 +22,7 @@ use caudra_agent::{AgentInput, AgentMode, McpCommand, QueueDelivery, SettingsCha
 use caudra_automation::request::SessionSignal;
 use caudra_automation::snapshot::PauseSource;
 use caudra_providers::provider::BoxFuture;
+use caudra_providers::{AutopilotMessageKind, AutopilotOrigin, Message};
 use caudra_storage::id::CaudraId;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::{Receiver, Sender};
@@ -29,9 +30,9 @@ use smol::future;
 
 use super::rpc::{
     OperationId, WireAgentCommand, WireAsideKind, WireAutomationSignal, WireAutopilotRequest,
-    WireClientSpend, WireControlError, WireHold, WireMcpCommand, WireOperation,
-    WireOperationStatus, WireOutcome, WirePrompt, WireQuery, WireReply, WireRequest, WireRestored,
-    WireResult, WireTaskGuideState, WireTransition,
+    WireClientSpend, WireControlError, WireHold, WireImplementOpening, WireMcpCommand,
+    WireOperation, WireOperationStatus, WireOutcome, WirePrompt, WireQuery, WireReply, WireRequest,
+    WireRestored, WireResult, WireTaskGuideState, WireTransition,
 };
 use crate::locked;
 
@@ -902,6 +903,21 @@ impl From<WireHold> for ControllerHold {
             WireHold::Peer { blocked, paused } => Self::Peer { blocked, paused },
             WireHold::Submissions { prompt, goal } => Self::Submissions { prompt, goal },
             WireHold::Dispatch { allowed } => Self::Dispatch(allowed),
+            WireHold::DecidesImplement { decides } => Self::DecidesImplement(decides),
+            WireHold::Implement { chosen_by, opening } => {
+                Self::Implement(Box::new(ClientImplement {
+                    chosen_by,
+                    opening: opening.map(|WireImplementOpening { seq, text }| {
+                        Message::autopilot_observation(
+                            text,
+                            AutopilotOrigin {
+                                seq,
+                                kind: AutopilotMessageKind::Implement,
+                            },
+                        )
+                    }),
+                }))
+            }
         }
     }
 }
@@ -1418,7 +1434,7 @@ mod tests {
             else {
                 panic!("{HOLDS_KEPT}");
             };
-            assert_eq!(change, HoldChange::Release, "{HOLDS_KEPT}");
+            assert!(matches!(change, HoldChange::Release), "{HOLDS_KEPT}");
             reply.send(Ok(true));
         }
 

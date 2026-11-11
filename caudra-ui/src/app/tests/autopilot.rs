@@ -8,9 +8,8 @@ use caudra_agent::autopilot::{
     ActionName, AutopilotCaveat, AutopilotDecision, DecisionKind, DecisionOutcome, EngagementSpend,
     StoodDown,
 };
-use caudra_agent::headless::ClientImplement;
 use caudra_agent::permissions::{AutopilotNote, PermissionRequest};
-use caudra_agent::session::control::RunController;
+use caudra_agent::session::control::{ClientImplement, RunController};
 use caudra_agent::types::{Answerer, AutopilotEvent};
 use caudra_agent::{AgentEvent, DoneReason, GoalVerdict};
 use caudra_automation::event::{AutopilotView, InputKind, SessionStatus, StartedBy};
@@ -201,7 +200,10 @@ fn has_plan_row(app: &mut App, content: &str) -> bool {
 /// `app` hands the session what it makes of a plan autopilot chose to implement.
 fn handing_implement(app: &mut App) -> Arc<ArcSwapOption<ClientImplement>> {
     let handoff = Arc::<ArcSwapOption<ClientImplement>>::default();
-    app.implement_handoff = Some(Arc::clone(&handoff));
+    let replies = Arc::clone(&handoff);
+    app.implement_handoff = Some(Arc::new(move |decided| {
+        replies.store(Some(Arc::new(decided)));
+    }));
     handoff
 }
 

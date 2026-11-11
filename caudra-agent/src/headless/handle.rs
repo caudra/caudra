@@ -2219,8 +2219,9 @@ mod tests {
     use crate::peers::PeerHost;
     use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog};
     use crate::session::control::{
-        AsidePrompt, AsideRequest, CancelTarget, ControlReply, Controller, LiveCommand,
-        QueueRequest, QueuedMessage, RestoreMode, SessionSettings, TaskGuideState,
+        AsidePrompt, AsideRequest, CancelTarget, ClientImplement, ControlReply, Controller,
+        ControllerHold, HoldChange, LiveCommand, QueueRequest, QueuedMessage, RestoreMode,
+        SessionSettings, TaskGuideState,
     };
     use crate::session::scheduler::{SESSION_STOP, STOP_FAILED_REFUSAL};
     use crate::session::transition::{BoundarySwap, Swap};
@@ -5808,6 +5809,99 @@ mod tests {
                 autopilot.stored().map(|stored| stored.continuations),
                 Some(1),
                 "{COUNTED_ONCE}"
+            );
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    /// The run that implements the plan autopilot chose waits for the reply of the controller
+    /// that decides it, and once that controller lets go, the runtime implements the plan itself.
+    #[cfg(unix)]
+    #[test_case(true; "the_controllers_reply_opens_the_run")]
+    #[test_case(false; "a_controller_that_lets_go_leaves_the_plan_to_the_runtime")]
+    fn an_implement_waits_for_the_controller_that_decides_it(replies: bool) {
+        const OPENING: &str = "Implement the plan the controller captured.";
+        const DECIDED: &str = "the implement run must open as the deciding controller left it";
+        smol::block_on(async {
+            let mut session = WorkflowSession::new(false);
+            let controller = CaudraId::generate();
+            session.tab.controller = Some(controller);
+            crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
+            session.host_cwd = Some(session.project.clone());
+            for private in [session.state_dir.persistent_path(), &session.project] {
+                std::fs::set_permissions(private, Permissions::from_mode(PRIVATE_DIRECTORY_MODE))
+                    .unwrap();
+            }
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session
+                .spawn_with(false, None, false, None, Some(autopilot_params()))
+                .await;
+            handle.engage_autopilot(false);
+            handle
+                .set_mode(
+                    AgentMode::Plan(session.project.join(PLAN_FILE)),
+                    PermissionMode::Yolo,
+                )
+                .await
+                .unwrap();
+            for response in [
+                plan_write_response(),
+                answer_text(PLAN_READY),
+                answer_text(IMPLEMENT_VERDICT),
+                text_answer(),
+            ] {
+                responses.send(response).unwrap();
+            }
+            handle.queue.prompt(prompt(PLANNING_PROMPT)).unwrap();
+            let (chosen_by, planned) = run_turn(&handle.event_rx).await;
+            let Some(seq) = planned.iter().find_map(|event| match event {
+                AgentEvent::Autopilot(AutopilotEvent::ImplementPlan { seq }) => Some(*seq),
+                _ => None,
+            }) else {
+                panic!("{IMPLEMENTED}: {planned:?}");
+            };
+
+            let change = if replies {
+                HoldChange::Set(ControllerHold::Implement(Box::new(ClientImplement {
+                    chosen_by,
+                    opening: Some(Message::autopilot_observation(
+                        OPENING.into(),
+                        AutopilotOrigin {
+                            seq,
+                            kind: AutopilotMessageKind::Implement,
+                        },
+                    )),
+                })))
+            } else {
+                HoldChange::Release
+            };
+            let applied = command(&handle, |reply| {
+                SessionCommand::Queue(QueueRequest::ControllerHold {
+                    controller,
+                    generation: 0,
+                    change,
+                    reply,
+                })
+            })
+            .await;
+            within(DECIDED, wait_for_turn(&handle.event_rx)).await;
+
+            let requests = session.provider.requests.lock().unwrap().clone();
+            let opened_with = |text: &str| {
+                requests.last().expect(DECIDED).iter().any(|message| {
+                    message.autopilot_event
+                        == Some(AutopilotOrigin {
+                            seq,
+                            kind: AutopilotMessageKind::Implement,
+                        })
+                        && message.user_text().is_some_and(|user| user.contains(text))
+                })
+            };
+            assert!(matches!(applied, Ok(true)), "{DECIDED}");
+            assert!(
+                opened_with(if replies { OPENING } else { PLAN_TEXT }),
+                "{DECIDED}"
             );
             shutdown_interactive(handle).await;
         });

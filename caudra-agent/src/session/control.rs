@@ -11,7 +11,7 @@ use caudra_automation::request::{
     AutomationError, AutomationRequest, AutomationResponse, SessionSignal,
 };
 use caudra_config::{CacheWarmingMode, PermissionsConfig};
-use caudra_providers::{Billing, HistoryItem, Model, ThinkingConfig, TokenUsage};
+use caudra_providers::{Billing, HistoryItem, Message, Model, ThinkingConfig, TokenUsage};
 use caudra_storage::autopilot::{AutopilotStopper, DecisionOutcome};
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{
@@ -1590,7 +1590,7 @@ pub enum QueueRequest {
 }
 
 /// What a controller holds of a session on facts only it knows, set again whenever they change.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum ControllerHold {
     /// Whether the session's next queued turn may go.
     NextTurn(bool),
@@ -1607,9 +1607,22 @@ pub enum ControllerHold {
     },
     /// Whether the session may start queued work.
     Dispatch(bool),
+    /// Whether the controller decides what the session implements: the run that implements a
+    /// plan waits for its reply.
+    DecidesImplement(bool),
+    /// The controller's reply on the plan a run chose to implement.
+    Implement(Box<ClientImplement>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a controller made of the plan run `chosen_by` chose to implement.
+#[derive(Debug, Clone)]
+pub struct ClientImplement {
+    pub chosen_by: u64,
+    /// The implement run's opening, `None` when the controller leaves the plan to the user.
+    pub opening: Option<Message>,
+}
+
+#[derive(Debug, Clone)]
 pub enum HoldChange {
     Set(ControllerHold),
     /// Lets go of every hold, as the controller detaches or its link drops.

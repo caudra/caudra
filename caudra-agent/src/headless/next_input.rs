@@ -237,7 +237,8 @@ impl Drop for QueuedRun<'_> {
 }
 
 /// Waits for what the queue lets the session start next, for a controller to lift its pause,
-/// its turn hold or its hold on runs nobody prompted, for a removal to begin or end its hold,
+/// its turn hold or its hold on runs nobody prompted, to reply on an implement or stop deciding
+/// them, for a removal to begin or end its hold,
 /// or for every host to let go of the session while nothing it can claim waits. It claims
 /// nothing queued below `floor`, and calls `unclaimed` when a `floor` it got found nothing.
 pub(super) async fn next_claim(
@@ -252,6 +253,7 @@ pub(super) async fn next_claim(
     let held = || paused() || session_queue.turn_held();
     let held_before = (held(), automatic_held());
     let vacate_steps = session_queue.vacate_steps();
+    let implement_steps = session_queue.implement_steps();
     loop {
         if let Some(input) = queue.claim_adoption() {
             return NextInput::Adopt(Box::new(input));
@@ -270,6 +272,7 @@ pub(super) async fn next_claim(
         if (held_before.0 && !held())
             || (held_before.1 && !automatic_held())
             || session_queue.vacate_steps() != vacate_steps
+            || session_queue.implement_steps() != implement_steps
         {
             return NextInput::PauseLifted;
         }
@@ -294,12 +297,15 @@ mod tests {
     use crate::session::queue::queue;
 
     use std::path::PathBuf;
+    use std::pin::pin;
+    use std::sync::Arc;
 
+    use futures_lite::future::{block_on, poll_once};
     use test_case::test_case;
 
     use crate::PermissionsConfig;
     use crate::headless::test_support::{PROMPT, SECOND_PROMPT, displayed, prompt};
-    use crate::session::control::{ControlReply, WorkspaceRebindTarget};
+    use crate::session::control::{ClientImplement, ControlReply, WorkspaceRebindTarget};
 
     fn rewind_request() -> TransitionRequest {
         TransitionRequest::Rewind {
@@ -390,5 +396,48 @@ mod tests {
             .collect();
         assert_eq!(messages, [SECOND_PROMPT], "{DISPLAYED_UNBATCHED}");
         assert_eq!(prompts.consumed.len(), 1, "{DISPLAYED_UNBATCHED}");
+    }
+
+    const IMPLEMENT_UNWOKEN: &str =
+        "a controller's reply on an implement, or its letting go, wakes the session waiting on it";
+
+    #[test_case(true; "a_reply")]
+    #[test_case(false; "letting_go")]
+    fn an_implement_decision_wakes_the_waiting_session(replies: bool) {
+        let (sender, receiver) = queue();
+        let session_queue = SessionQueue::new(sender, Arc::default(), Arc::new(|| None));
+        let controller = CaudraId::generate();
+        session_queue.decides_implement(controller, true);
+        let (_open, closed) = flume::bounded::<()>(1);
+        let mut waiting = pin!(next_claim(
+            &receiver,
+            &session_queue,
+            &closed,
+            || false,
+            || false,
+            || None,
+            || {},
+        ));
+        let parked = block_on(poll_once(&mut waiting)).is_none();
+        if replies {
+            session_queue.decide_implement(
+                controller,
+                ClientImplement {
+                    chosen_by: 0,
+                    opening: None,
+                },
+            );
+        } else {
+            session_queue.decides_implement(controller, false);
+        }
+
+        assert!(parked, "{IMPLEMENT_UNWOKEN}");
+        assert!(
+            matches!(
+                block_on(poll_once(&mut waiting)),
+                Some(NextInput::PauseLifted)
+            ),
+            "{IMPLEMENT_UNWOKEN}"
+        );
     }
 }

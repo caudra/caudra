@@ -2354,13 +2354,6 @@ pub struct HandedSession {
     pub storage: StateDir,
 }
 
-/// What a client made of the plan run `chosen_by` chose to implement.
-pub struct ClientImplement {
-    pub chosen_by: u64,
-    /// The implement run's opening, `None` when the client leaves the plan to the user.
-    pub opening: Option<Message>,
-}
-
 /// Why the front end refuses what a person submits now, `None` while it refuses nothing.
 pub type SubmissionRefusal = Arc<dyn Fn(Submitting) -> Option<&'static str> + Send + Sync>;
 

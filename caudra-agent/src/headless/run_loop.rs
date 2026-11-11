@@ -30,17 +30,17 @@ use super::handle::InteractiveHandle;
 use super::next_input::{NextInput, QueuedPrompts, QueuedRun, next_claim};
 use super::{
     AdoptionPolicy, AutomationLaunch, AutopilotCheck, AutopilotParams, BackgroundDelivery,
-    ClientImplement, CloseAnswers, FileScope, GoalDeferral, InteractiveModeRoute,
-    InteractiveModelRoute, InteractiveRun, InteractiveStartError, LOCAL_CD_BUSY,
-    LOCAL_CD_REVERT_PENDING, Live, LiveMeta, LiveModel, McpStart, OwedRuntimes, PERSIST_FAILED,
-    PendingAutomations, PlanHandoff, PreparedInteractive, RECOVERED_WAKES, RESTORE_FAILED,
-    RemoteEnvironment, RemoteWorkspaceState, RevertAction, RewindError, RunEndHold, RunStarts,
-    SESSION_DATABASE_UNAVAILABLE, SavedRun, Saving, SdkAutomations, Selected, SelectionNews,
-    SessionChoices, SessionShares, SessionStore, SessionSwaps, SwapLedger, SwapsEnded,
-    TaskConversations, TaskRestarter, TransitionRequest, WorkStop, acknowledge_workflow_messages,
-    adopt_mode, announce_goal, announce_host, automatic_input, cancel_on_stop, cancel_session_run,
-    completion_messages, count_autopilot_continuation, goal_kickoff_input, implement_message,
-    lock_selected, messaging_eligible, owe_save, peer_name, prepare_background_transition,
+    CloseAnswers, FileScope, GoalDeferral, InteractiveModeRoute, InteractiveModelRoute,
+    InteractiveRun, InteractiveStartError, LOCAL_CD_BUSY, LOCAL_CD_REVERT_PENDING, Live, LiveMeta,
+    LiveModel, McpStart, OwedRuntimes, PERSIST_FAILED, PendingAutomations, PlanHandoff,
+    PreparedInteractive, RECOVERED_WAKES, RESTORE_FAILED, RemoteEnvironment, RemoteWorkspaceState,
+    RevertAction, RewindError, RunEndHold, RunStarts, SESSION_DATABASE_UNAVAILABLE, SavedRun,
+    Saving, SdkAutomations, Selected, SelectionNews, SessionChoices, SessionShares, SessionStore,
+    SessionSwaps, SwapLedger, SwapsEnded, TaskConversations, TaskRestarter, TransitionRequest,
+    WorkStop, acknowledge_workflow_messages, adopt_mode, announce_goal, announce_host,
+    automatic_input, cancel_on_stop, cancel_session_run, completion_messages,
+    count_autopilot_continuation, goal_kickoff_input, implement_message, lock_selected,
+    messaging_eligible, owe_save, peer_name, prepare_background_transition,
     publish_stored_permissions, record_aside_spend, record_keeper, record_plan,
     record_subagent_autopilot_spend, record_subagent_goal_usage, resting_continuation,
     restored_cost, routed_mode, serve_host_events, session_permissions, session_save,
@@ -313,6 +313,9 @@ pub(super) async fn spawn_prepared_session(
         params.tab.peer_hold.clone().unwrap_or_default(),
         params.tab.client_automations.clone(),
     );
+    if let Some(controller) = params.tab.controller {
+        session_queue.decides_implement(controller, true);
+    }
     session_queue.sender().announce_removals({
         let removals = host_events.clone();
         Arc::new(move |removal: QueueRemoval| {
@@ -1016,8 +1019,7 @@ pub(super) async fn spawn_prepared_session(
                 _render_host,
                 _swaps_ended,
                 _answers,
-                client_implement: params.tab.client_implement,
-                goal_gate: params.tab.goal_gate,
+                goal_gate: params.tab.controller,
                 client_automations: params.tab.client_automations,
                 answer_rx,
                 agent_tx,
@@ -1278,7 +1280,6 @@ struct RunLoop<StartAt> {
     _render_host: Option<RenderHost>,
     _swaps_ended: SwapsEnded,
     _answers: CloseAnswers,
-    client_implement: Option<Arc<ArcSwapOption<ClientImplement>>>,
     /// The front end that holds the goal's runs until it first spoke.
     goal_gate: Option<CaudraId>,
     client_automations: Option<Arc<ClientAutomations>>,
@@ -1628,7 +1629,6 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
     async fn wait_for_pick(&self) -> (NextInput, Option<ArmedRun>, u64) {
         let Self {
             queue_rx,
-            client_implement,
             goal_gate,
             client_automations,
             automation_rewake,
@@ -1731,9 +1731,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         let implement_due = || {
             autopilot.as_ref().is_some_and(AutopilotHandle::is_engaged)
                 && last_run.is_some_and(|last| plan_handoff.chosen_by(last))
-                && client_implement.as_ref().is_none_or(|decided| {
-                    decided.load().as_ref().map(|decided| decided.chosen_by) == *last_run
-                })
+                && session_queue.implement_decided(*last_run)
                 && cancels.epoch() == *run_epoch
                 && continuation.is_some()
                 && admitted(AutomaticInput::Implement)
@@ -2505,7 +2503,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
     /// The input of the run that implements the plan the last run's review chose.
     fn implement(&self) -> ControlFlow<Cut, AgentInput> {
         let Self {
-            client_implement,
+            session_queue,
             mode_route,
             plan_handoff,
             selection_news,
@@ -2514,10 +2512,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             ..
         } = self;
         let chosen = last_run.and_then(|last| plan_handoff.take(last));
-        let mut input = if let Some(decided) = &client_implement {
-            let opening = decided
-                .swap(None)
-                .and_then(|decided| decided.opening.clone());
+        let mut input = if let Some(opening) = session_queue.take_implement() {
             let (Some(continuation), Some(opening)) = (&continuation, opening) else {
                 return ControlFlow::Break(Cut::NextTurn);
             };

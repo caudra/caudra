@@ -262,6 +262,23 @@ pub enum WireHold {
     Dispatch {
         allowed: bool,
     },
+    DecidesImplement {
+        decides: bool,
+    },
+    /// The reply on the plan run `chosen_by` chose to implement. No opening leaves the plan to
+    /// the person.
+    Implement {
+        chosen_by: u64,
+        opening: Option<WireImplementOpening>,
+    },
+}
+
+/// The opening of a run that implements a plan, as the controller that decided it wrote it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireImplementOpening {
+    /// The autopilot decision the run carries out.
+    pub seq: u32,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

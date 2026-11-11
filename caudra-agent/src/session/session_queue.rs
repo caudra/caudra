@@ -4,12 +4,14 @@
 //! that run is dropped at the next claim, as the TUI drops what waited behind
 //! a cancelled run.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
+use caudra_providers::Message;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{SessionMeta, StoredPromptAdmission};
 use flume::Receiver;
@@ -18,9 +20,9 @@ use tracing::warn;
 use crate::headless::Submitting;
 use crate::session::ClientAutomations;
 use crate::session::control::{
-    ControlError, Controller, ControllerHold, HoldChange, PendingPrompt, QueueControl, QueueDraft,
-    QueueEntrySnapshot, QueueItem, QueueLane, QueueListing, QueueRemoval, QueueWithdrawal,
-    QueuedMessage,
+    ClientImplement, ControlError, Controller, ControllerHold, HoldChange, PendingPrompt,
+    QueueControl, QueueDraft, QueueEntrySnapshot, QueueItem, QueueLane, QueueListing, QueueRemoval,
+    QueueWithdrawal, QueuedMessage,
 };
 use crate::session::peer_steward::PeerHold;
 use crate::session::queue::{QueueReceiver, QueueSender};
@@ -93,12 +95,21 @@ pub struct SessionQueue {
     /// The controllers that say apart from their turn gate whether a run nobody prompted may
     /// start. One that never says follows its turn gate.
     automatic_gates: Arc<Mutex<AutomaticGates>>,
-    /// The attachment generation each controller's holds stand at, and whether it let go.
-    fences: Arc<Mutex<HashMap<CaudraId, (u64, bool)>>>,
-    /// Why each controller refuses a person's prompt and goal now.
-    refusals: Arc<Mutex<HashMap<CaudraId, Refusals>>>,
+    controllers: Arc<Controllers>,
     peer: PeerHold,
     automations: Option<Arc<ClientAutomations>>,
+}
+
+#[derive(Default)]
+struct Controllers {
+    /// The attachment generation each controller's holds stand at, and whether it let go.
+    fences: Mutex<HashMap<CaudraId, (u64, bool)>>,
+    /// Why each controller refuses a person's prompt and goal now.
+    refusals: Mutex<HashMap<CaudraId, Refusals>>,
+    /// The controllers that decide what the session implements, with what each replied last.
+    implements: Mutex<HashMap<CaudraId, Option<ClientImplement>>>,
+    /// How many times a controller replied on an implement or stopped deciding them.
+    implement_steps: AtomicU64,
 }
 
 #[derive(Default)]
@@ -160,8 +171,7 @@ impl SessionQueue {
             vacates: Arc::default(),
             turn_gates: Arc::default(),
             automatic_gates: Arc::default(),
-            fences: Arc::default(),
-            refusals: Arc::default(),
+            controllers: Arc::default(),
             peer: PeerHold::default(),
             automations: None,
         }
@@ -642,25 +652,93 @@ impl SessionQueue {
         }
         drop(gates);
         lock(&self.automatic_gates).ready.remove(&controller);
-        lock(&self.refusals).remove(&controller);
+        lock(&self.controllers.refusals).remove(&controller);
         self.peer.hold(controller, false, false);
         if let Some(automations) = &self.automations {
             automations.hold(controller, true);
         }
         self.sender.hold_dispatch(controller, false);
+        self.decides_implement(controller, false);
         self.sender.wake_dispatch();
+    }
+
+    /// Holds the run that implements a plan for `controller`'s reply while it `decides`.
+    pub fn decides_implement(&self, controller: CaudraId, decides: bool) {
+        let mut implements = lock(&self.controllers.implements);
+        let changed = if decides {
+            match implements.entry(controller) {
+                Entry::Vacant(vacant) => {
+                    vacant.insert(None);
+                    true
+                }
+                Entry::Occupied(_) => false,
+            }
+        } else {
+            implements.remove(&controller).is_some()
+        };
+        drop(implements);
+        if changed {
+            self.implement_moved();
+        }
+    }
+
+    /// `controller`'s reply on the plan a run chose to implement, if it decides them.
+    pub fn decide_implement(&self, controller: CaudraId, decided: ClientImplement) {
+        let mut implements = lock(&self.controllers.implements);
+        let Some(reply) = implements.get_mut(&controller) else {
+            return;
+        };
+        *reply = Some(decided);
+        drop(implements);
+        self.implement_moved();
+    }
+
+    fn implement_moved(&self) {
+        self.controllers
+            .implement_steps
+            .fetch_add(1, Ordering::AcqRel);
+        self.sender.wake_dispatch();
+    }
+
+    pub(crate) fn implement_steps(&self) -> u64 {
+        self.controllers.implement_steps.load(Ordering::Acquire)
+    }
+
+    /// Whether the run that implements the plan run `chosen_by` chose may start: no
+    /// controller decides, or one replied on that plan.
+    pub fn implement_decided(&self, chosen_by: Option<u64>) -> bool {
+        let implements = lock(&self.controllers.implements);
+        implements.is_empty()
+            || implements
+                .values()
+                .flatten()
+                .any(|decided| Some(decided.chosen_by) == chosen_by)
+    }
+
+    /// Takes the opening a controller replied with, `None` while no controller decides.
+    pub fn take_implement(&self) -> Option<Option<Message>> {
+        let mut implements = lock(&self.controllers.implements);
+        (!implements.is_empty()).then(|| {
+            implements
+                .values_mut()
+                .find_map(Option::take)
+                .and_then(|decided| decided.opening)
+        })
     }
 
     /// Applies `change` from `controller`'s attachment `generation`, unless an attachment
     /// after it already spoke or that one already let go. Says whether it applied.
     pub fn change_holds(&self, controller: CaudraId, generation: u64, change: HoldChange) -> bool {
-        let mut fences = lock(&self.fences);
+        let mut fences = lock(&self.controllers.fences);
         if let Some(&(standing, released)) = fences.get(&controller)
             && (generation < standing || (generation == standing && released))
         {
             return false;
         }
-        fences.insert(controller, (generation, change == HoldChange::Release));
+        fences.insert(
+            controller,
+            (generation, matches!(change, HoldChange::Release)),
+        );
         let hold = match change {
             HoldChange::Release => {
                 let _dispatch = self.sender.lock_dispatch();
@@ -681,7 +759,7 @@ impl SessionQueue {
             }
             ControllerHold::Peer { blocked, paused } => self.peer.hold(controller, blocked, paused),
             ControllerHold::Submissions { prompt, goal } => {
-                let mut refusals = lock(&self.refusals);
+                let mut refusals = lock(&self.controllers.refusals);
                 if prompt.is_none() && goal.is_none() {
                     refusals.remove(&controller);
                 } else {
@@ -689,13 +767,17 @@ impl SessionQueue {
                 }
             }
             ControllerHold::Dispatch(allowed) => self.sender.hold_dispatch(controller, !allowed),
+            ControllerHold::DecidesImplement(decides) => {
+                self.decides_implement(controller, decides);
+            }
+            ControllerHold::Implement(decided) => self.decide_implement(controller, *decided),
         }
         true
     }
 
     /// Why a controller refuses a person `submitting` now.
     pub fn controller_refusal(&self, submitting: Submitting) -> Option<String> {
-        lock(&self.refusals)
+        lock(&self.controllers.refusals)
             .values()
             .find_map(|refusals| match submitting {
                 Submitting::Prompt => refusals.prompt.clone(),
@@ -1036,6 +1118,30 @@ mod tests {
             !holds(&queue, &automations, Kind::NextTurn),
             "{STALE_APPLIED}"
         );
+    }
+
+    #[test]
+    fn an_implement_waits_for_a_reply_on_its_own_plan() {
+        const CHOSEN_BY: u64 = 7;
+        const DECIDED: &str =
+            "an implement starts only once no controller decides it or one replied on its plan";
+        let (queue, _) = held_queue();
+        let controller = CaudraId::generate();
+        let reply = |chosen_by| ClientImplement {
+            chosen_by,
+            opening: None,
+        };
+        let undecided = queue.implement_decided(Some(CHOSEN_BY));
+        queue.decides_implement(controller, true);
+        let unanswered = queue.implement_decided(Some(CHOSEN_BY));
+        queue.decide_implement(controller, reply(CHOSEN_BY + 1));
+        let answered_elsewhere = queue.implement_decided(Some(CHOSEN_BY));
+        queue.decide_implement(controller, reply(CHOSEN_BY));
+
+        assert!(undecided, "{DECIDED}");
+        assert!(!unanswered, "{DECIDED}");
+        assert!(!answered_elsewhere, "{DECIDED}");
+        assert!(queue.implement_decided(Some(CHOSEN_BY)), "{DECIDED}");
     }
 
     fn input() -> AgentInput {
