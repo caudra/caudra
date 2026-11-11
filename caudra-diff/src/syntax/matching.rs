@@ -102,6 +102,7 @@ pub(super) fn match_trees(
         budget.check()?;
         unmatched += usize::from(node.is_none());
     }
+    budget.cost.unmatched_nodes = unmatched;
     if unmatched > budget.match_nodes {
         return Err(FallbackReason::MatchNodes);
     }

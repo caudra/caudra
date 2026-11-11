@@ -352,7 +352,7 @@ fn inspect(tree: &ParsedTree, bytes: usize, budget: &mut Budget) -> Result<(), F
     loop {
         budget.check()?;
         count += 1;
-        budget.nodes += 1;
+        budget.cost.tree_nodes = budget.cost.tree_nodes.max(count);
         if count > budget.tree_nodes {
             return Err(FallbackReason::TreeNodes);
         }

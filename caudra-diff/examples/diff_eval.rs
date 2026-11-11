@@ -4,12 +4,16 @@
 //!
 //! ```text
 //! cargo run --release -p caudra-diff --example diff_eval -- \
-//!     --corpus DIR... [--goldens DIR] --out FILE.tsv [--label NAME] [--compare OLD.tsv] [--line | --untimed]
+//!     --corpus DIR... [--goldens DIR] --out FILE.tsv [--label NAME] [--compare OLD.tsv] [--line | --untimed | --unbounded]
 //! ```
 //!
 //! `--untimed` holds the syntax engine to its size and work limits but not the
 //! clock, so quality comparisons do not depend on machine load. Judge latency
 //! and deadline fallbacks only from a timed release run.
+//!
+//! `--unbounded` lifts every limit but the size gates and fills the `work`,
+//! `tree_nodes` and `unmatched_nodes` columns with what each pair needed, the
+//! data to set the budget from.
 
 #[path = "../tests/support/golden.rs"]
 mod golden;
@@ -22,7 +26,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use caudra_diff::{Diff, DiffLine, DiffSpan, Engine, LineClass, SpanKind, diff, diff_untimed};
+use caudra_diff::{
+    Cost, Diff, DiffLine, DiffSpan, Engine, LineClass, SpanKind, diff, diff_unbounded, diff_untimed,
+};
 use serde::Deserialize;
 
 use golden::{Side, load_cases};
@@ -31,7 +37,7 @@ const MANIFEST: &str = "manifest.jsonl";
 const GOLDEN_SOURCE: &str = "golden";
 const DEFAULT_LABEL: &str = "run";
 const TOTAL: &str = "(all)";
-const COLUMNS: [&str; 21] = [
+const COLUMNS: [&str; 24] = [
     "label",
     "source",
     "lang",
@@ -53,15 +59,20 @@ const COLUMNS: [&str; 21] = [
     "mismatched",
     "folded_lines",
     "shown_rows",
+    "work",
+    "tree_nodes",
+    "unmatched_nodes",
 ];
 /// The columns a TSV written before folding was measured has, which still
 /// loads for `--compare`.
 const UNFOLDED_COLUMNS: usize = 19;
+/// The columns a TSV written before costs were measured has.
+const UNCOSTED_COLUMNS: usize = 21;
 const PERCENTILES: [f64; 3] = [0.50, 0.95, 0.99];
 const NEAR_MATCH_RATIO: f64 = 0.01;
 const MICROS_PER_MILLI: f64 = 1000.0;
 const PERCENT: f64 = 100.0;
-const USAGE: &str = "usage: diff_eval --corpus DIR... [--goldens DIR] --out FILE.tsv [--label NAME] [--compare OLD.tsv] [--line | --untimed]";
+const USAGE: &str = "usage: diff_eval --corpus DIR... [--goldens DIR] --out FILE.tsv [--label NAME] [--compare OLD.tsv] [--line | --untimed | --unbounded]";
 
 /// Which engine a run measures.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -69,6 +80,7 @@ enum Mode {
     #[default]
     Timed,
     Untimed,
+    Unbounded,
     Line,
 }
 
@@ -90,6 +102,7 @@ impl Args {
             let mode = match word.as_str() {
                 "--line" => Some(Mode::Line),
                 "--untimed" => Some(Mode::Untimed),
+                "--unbounded" => Some(Mode::Unbounded),
                 _ => None,
             };
             if let Some(mode) = mode {
@@ -155,6 +168,7 @@ struct Row {
     mismatched: Option<usize>,
     folded_lines: usize,
     shown_rows: usize,
+    cost: Option<Cost>,
 }
 
 impl Row {
@@ -163,6 +177,12 @@ impl Row {
             .mismatched
             .map(|count| count.to_string())
             .unwrap_or_default();
+        let cost = |field: fn(&Cost) -> usize| {
+            self.cost
+                .as_ref()
+                .map(|cost| field(cost).to_string())
+                .unwrap_or_default()
+        };
         [
             self.label.clone(),
             self.source.clone(),
@@ -185,6 +205,9 @@ impl Row {
             mismatched,
             self.folded_lines.to_string(),
             self.shown_rows.to_string(),
+            cost(|cost| cost.work),
+            cost(|cost| cost.tree_nodes),
+            cost(|cost| cost.unmatched_nodes),
         ]
         .join("\t")
     }
@@ -222,6 +245,14 @@ impl Row {
                 .map_err(|error| format!("`{field}`: {error}"))
         };
         let optional = |at: usize| folding.get(at).copied().map_or(Ok(0), number);
+        let cost = match folding.get(2..) {
+            Some([work, tree_nodes, unmatched_nodes]) if !work.is_empty() => Some(Cost {
+                work: number(work)?,
+                tree_nodes: number(tree_nodes)?,
+                unmatched_nodes: number(unmatched_nodes)?,
+            }),
+            _ => None,
+        };
         Ok(Self {
             label: label.to_owned(),
             source: source.to_owned(),
@@ -250,6 +281,7 @@ impl Row {
                 .transpose()?,
             folded_lines: optional(0)?,
             shown_rows: optional(1)?,
+            cost,
         })
     }
 
@@ -334,17 +366,22 @@ fn non_whitespace_bytes(text: &str) -> usize {
 struct Measured {
     diff: Diff,
     micros: u64,
+    cost: Option<Cost>,
 }
 
 fn measure(path: &Path, before: &str, after: &str, mode: Mode) -> Measured {
     let start = Instant::now();
-    let diff = match mode {
-        Mode::Timed => diff(Some(path), before, after),
-        Mode::Untimed => diff_untimed(Some(path), before, after),
-        Mode::Line => diff(None, before, after),
+    let (diff, cost) = match mode {
+        Mode::Timed => (diff(Some(path), before, after), None),
+        Mode::Untimed => (diff_untimed(Some(path), before, after), None),
+        Mode::Unbounded => {
+            let (diff, cost) = diff_unbounded(Some(path), before, after);
+            (diff, Some(cost))
+        }
+        Mode::Line => (diff(None, before, after), None),
     };
     let micros = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
-    Measured { diff, micros }
+    Measured { diff, micros, cost }
 }
 
 fn row(
@@ -378,6 +415,7 @@ fn row(
         mismatched: None,
         folded_lines: shown.folded_lines,
         shown_rows: shown.shown_rows,
+        cost: measured.cost.clone(),
     }
 }
 
@@ -690,7 +728,10 @@ impl Joined {
 fn read_rows(path: &Path) -> Result<Vec<Row>, String> {
     let text = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let header = text.lines().next().unwrap_or_default();
-    if header != COLUMNS.join("\t") && header != COLUMNS[..UNFOLDED_COLUMNS].join("\t") {
+    if ![COLUMNS.len(), UNCOSTED_COLUMNS, UNFOLDED_COLUMNS]
+        .iter()
+        .any(|&columns| header == COLUMNS[..columns].join("\t"))
+    {
         return Err(format!(
             "{}: incompatible columns; TSVs older than the blank/format/content counters do not load, so rerun diff_eval on the old engine (use --line for the line baseline)",
             path.display()
@@ -754,6 +795,8 @@ mod tests {
     const TSV: &str = "TSV preserves the per-pair counts";
     const CLASSES: &str = "non-moved changed lines split into blank, format, and content";
     const FOLDED: &str = "a long format run folds into one shown row";
+    const COSTS: &str =
+        "an unbounded run records what the syntax engine spent, and no other run does";
 
     #[test_case("fn a() {\n    first();\n}\nfn b() {\n    second();\n}\n", "fn b() {\n    second();\n}\nfn a() {\n    first();\n}\n", 6, 6; "whole move")]
     #[test_case("fn f() { first(a,b,c,d,e,f); second(g,h,i,j,k,l); }\n", "fn f() { second(g,h,i,j,k,l); first(a,b,c,d,e,f); }\n", 2, 0; "inline move")]
@@ -857,6 +900,23 @@ mod tests {
             (folded, shown),
             "{FOLDED}"
         );
+    }
+
+    #[test_case(Mode::Unbounded, true; "unbounded")]
+    #[test_case(Mode::Untimed, false; "untimed")]
+    fn only_an_unbounded_run_records_costs(mode: Mode, costed: bool) {
+        let (before, after) = ("fn a() {}\n", "fn b() {}\n");
+        let measured = measure(Path::new("a.rs"), before, after, mode);
+        let measured = row("test", "corpus", "rust", "pair".to_owned(), 0, &measured);
+        let read = Row::from_tsv(&measured.to_tsv()).expect(TSV);
+        assert_eq!(
+            read.cost
+                .as_ref()
+                .is_some_and(|cost| cost.work > 0 && cost.tree_nodes > 0),
+            costed,
+            "{COSTS}"
+        );
+        assert_eq!(read.cost, measured.cost, "{TSV}");
     }
 
     #[test_case("non-moved changed lines 6->6 (+0) worse 1/2 (50.00%)"; "joined_pairs")]
