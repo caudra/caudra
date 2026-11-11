@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use caudra_link::control::{Control, Message};
-use caudra_link::{ChannelKind, CloseCode, LinkError, OpenHeader, Responder};
+use caudra_link::{ChannelKind, CloseCode, Link, LinkError, OpenHeader, Responder};
 use caudra_storage::id::CaudraId;
 use futures_lite::future;
 use futures_lite::io::{AsyncWriteExt, copy, split};
@@ -113,11 +113,11 @@ impl LinkHub {
 
     /// The link of the process of node `node` that announced `session`,
     /// while it is linked.
-    fn holder(&self, node: &str, session: CaudraId) -> Option<HubLink> {
+    fn holder(&self, node: &str, session: CaudraId) -> Option<Link> {
         self.linked()
             .get(node)?
             .holder(session)
-            .map(|attached| attached.link.clone())
+            .map(|attached| attached.link.link.clone())
     }
 }
 
@@ -126,8 +126,8 @@ impl LinkHub {
 /// said all it will, until both have. A side that fails, the holder's link
 /// ending, or a relay dropped as the opener's link ends, ends both, each
 /// told why on its link's `control`.
-async fn relay(header: OpenHeader, responder: Responder, control: Control, holder: HubLink) {
-    let relayed = match holder.link.open(header).await {
+async fn relay(header: OpenHeader, responder: Responder, control: Control, holder: Link) {
+    let relayed = match holder.open(header).await {
         Ok(relayed) => relayed,
         Err(error) => {
             tracing::debug!(%error, "the holder refused a relayed native channel");
@@ -139,10 +139,7 @@ async fn relay(header: OpenHeader, responder: Responder, control: Control, holde
         return;
     };
     let mut ends = Ends {
-        ends: [
-            (control, opened.id()),
-            (holder.link.control(), relayed.id()),
-        ],
+        ends: [(control, opened.id()), (holder.control(), relayed.id())],
         code: Some(CloseCode::LinkLost),
     };
     let (from_opener, mut to_opener) = split(opened);
@@ -155,19 +152,16 @@ async fn relay(header: OpenHeader, responder: Responder, control: Control, holde
         copy(from_holder, &mut to_opener).await?;
         to_opener.close().await
     };
-    let copied = async {
-        future::try_zip(upstream, downstream)
-            .await
-            .map_err(|error| {
-                tracing::debug!(%error, "a relayed native channel failed");
-                error
-                    .get_ref()
-                    .and_then(|inner| inner.downcast_ref::<LinkError>())
-                    .map_or(CloseCode::LinkLost, LinkError::close_code)
-            })
-    };
-    let lost = async { Err(holder.closed().await) };
-    ends.code = future::or(copied, lost).await.err();
+    ends.code = future::try_zip(upstream, downstream)
+        .await
+        .map_err(|error| {
+            tracing::debug!(%error, "a relayed native channel failed");
+            error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<LinkError>())
+                .map_or(CloseCode::LinkLost, LinkError::close_code)
+        })
+        .err();
 }
 
 /// Both channels of a relay, by the control of each one's link, told with

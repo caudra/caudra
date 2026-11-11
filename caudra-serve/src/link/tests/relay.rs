@@ -6,15 +6,14 @@
 //! hears of it.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use caudra_link::control::{Counter, Holder, InventorySession, Message, ProcessKind};
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::testing::awaiting_close_advisory;
 use caudra_link::transport::memory_pair;
 use caudra_link::{
-    Channel, ChannelKind, CloseCode, HANDSHAKE_DEADLINE, HubTrust, Invitation, Link, LinkError,
-    LinkOptions, NodeIdentity, OpenHeader, Session,
+    Channel, ChannelKind, CloseCode, HubTrust, Invitation, Link, LinkError, LinkOptions,
+    NodeIdentity, OpenHeader, Session,
 };
 use caudra_storage::id::CaudraId;
 use futures_lite::io::split;
@@ -40,17 +39,12 @@ const CONTROLLER: &str = "controller";
 const ANNOUNCED_REVISION: u64 = 1;
 /// Larger than a link record, so the relay copies it in many pieces.
 const RELAYED_BYTES: usize = 256 * 1024;
-/// Well inside the deadline a read waits out for a close advisory, so a
-/// relay that ends only once that deadline passes misses it.
-const BEFORE_THE_CLOSE_DEADLINE: Duration = HANDSHAKE_DEADLINE.checked_div(4).unwrap();
 const NEVER_ANSWERED: &str = "the hub never answered the channel";
 const NEVER_ANNOUNCED: &str = "the hub never heard the holder's session";
 const NEVER_ENDED: &str = "the relayed channel outlived a side that dropped";
 const NEVER_HELD: &str = "the holder never heard the relayed channel";
 const NEVER_AWAITED: &str =
     "the hub's read of the holder's ended channel never awaited its advisory";
-const OUTLIVED_THE_LINK: &str =
-    "the relayed channel outlived its holder's link until the close deadline";
 const OPENED_REFUSED: &str = "the hub opened a channel it should refuse";
 const ECHOED: &[u8] = b"frames both ways";
 const UP_SEED: u8 = 3;
@@ -224,12 +218,12 @@ async fn exchange(channel: Channel, said: &[u8]) -> Vec<u8> {
     heard
 }
 
-/// Why `channel` ended, once its far side did within `within`.
-async fn ended(channel: &mut Channel, within: Duration, outlived: &str) -> Option<CloseCode> {
+/// Why `channel` ended, once its far side did.
+async fn ended(channel: &mut Channel) -> Option<CloseCode> {
     let mut rest = Vec::new();
-    let read = time::timeout(within, channel.read_to_end(&mut rest))
+    let read = time::timeout(WAIT, channel.read_to_end(&mut rest))
         .await
-        .expect(outlived);
+        .expect(NEVER_ENDED);
     read.err()?
         .get_ref()?
         .downcast_ref::<LinkError>()
@@ -331,10 +325,10 @@ async fn a_relay_ends_when_either_side_drops(opener_drops: bool) {
 
     let code = if opener_drops {
         opener.lose();
-        ended(&mut relayed, WAIT, NEVER_ENDED).await
+        ended(&mut relayed).await
     } else {
         holder.lose();
-        ended(&mut opened, WAIT, NEVER_ENDED).await
+        ended(&mut opened).await
     };
 
     assert_eq!(code, Some(CloseCode::LinkLost));
@@ -343,11 +337,12 @@ async fn a_relay_ends_when_either_side_drops(opener_drops: bool) {
 /// The race a holder's link going down runs: its channels end before the
 /// link does, so the hub's read of the relayed one can see the end first
 /// and wait out the close deadline for an advisory that never comes. The
-/// link ending then wakes no read, so only the relay, watching the link
-/// itself, ends the opener's channel in time.
+/// hub's clocks stand still, so that deadline never passes: only the link
+/// ending can end the wait and tell the opener.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_relay_ends_with_its_holders_link_while_its_read_awaits_an_advisory() {
     let (hub, _host, _state) = hub_hosting(CaudraId::generate());
+    hub.hold_link_clocks();
     let mut holder = Process::link(&hub).await;
     let session = CaudraId::generate();
     holder.announce(&hub, session).await;
@@ -362,7 +357,7 @@ async fn a_relay_ends_with_its_holders_link_while_its_read_awaits_an_advisory() 
         .expect(NEVER_AWAITED)
         .expect(NEVER_AWAITED);
     holder.lose();
-    let code = ended(&mut opened, BEFORE_THE_CLOSE_DEADLINE, OUTLIVED_THE_LINK).await;
+    let code = ended(&mut opened).await;
 
     assert_eq!(code, Some(CloseCode::LinkLost));
 }

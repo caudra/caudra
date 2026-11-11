@@ -2,12 +2,35 @@
 //! otherwise land only by chance.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use futures::channel::oneshot;
+use futures::future::{self, BoxFuture};
+
+use crate::clock::Clock;
+use crate::{Driver, Link, LinkOptions, Result, Session};
 
 type Watch = (u32, Box<dyn FnOnce() + Send>);
 
 static AWAITING_ADVISORY: Mutex<Vec<Watch>> = Mutex::new(Vec::new());
+
+/// A clock that never moves, so no deadline set on it passes.
+struct StillClock(Instant);
+
+impl Clock for StillClock {
+    fn now(&self) -> Instant {
+        self.0
+    }
+    fn until(&self, _deadline: Instant) -> BoxFuture<'_, ()> {
+        Box::pin(future::pending())
+    }
+}
+
+/// Starts a link whose clock stands still: its heartbeat never ticks, and
+/// a read awaiting a close advisory waits until the link closes.
+pub fn start_with_still_clock(session: Session, options: LinkOptions) -> Result<(Link, Driver)> {
+    Link::start_with_clock(session, options, Box::new(StillClock(Instant::now())))
+}
 
 /// Hears once a read of channel `channel`, on any link, saw its stream end
 /// without a close advisory and began waiting out the close deadline.

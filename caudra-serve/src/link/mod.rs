@@ -24,6 +24,8 @@ use std::io;
 use std::mem;
 use std::path::Path;
 use std::process;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -36,8 +38,8 @@ use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::{INVITATION_TTL, Invitations};
 use caudra_link::transport::{Frames, VerifiedLocalFrames};
 use caudra_link::{
-    Acceptor, ChannelKind, CloseCode, HubAuthenticator, Invitation, Link, LinkError, LinkOptions,
-    NodeIdentity, PublicIdentity, Session, WIRE_VERSION,
+    Acceptor, ChannelKind, CloseCode, Driver, HubAuthenticator, Invitation, Link, LinkError,
+    LinkOptions, NodeIdentity, PublicIdentity, Session, WIRE_VERSION,
 };
 use caudra_storage::id::CaudraId;
 use caudra_terminal_host::status::{BlockKind, PaneState};
@@ -254,6 +256,9 @@ pub(crate) struct LinkHub {
     fetches: AtomicU64,
     /// The server's own host, which joins native channels to its sessions.
     own: OnceLock<NativeHost>,
+    /// Starts the hub's end of each link on a clock that stands still.
+    #[cfg(test)]
+    still_clocks: AtomicBool,
 }
 
 impl LinkHub {
@@ -286,6 +291,8 @@ impl LinkHub {
             seen_at_stop: Mutex::default(),
             fetches: AtomicU64::default(),
             own: OnceLock::new(),
+            #[cfg(test)]
+            still_clocks: AtomicBool::default(),
         })
     }
 
@@ -328,6 +335,25 @@ impl LinkHub {
         self.acceptor.accept_local(frames, true).await
     }
 
+    /// Starts the hub's end of each later link on a clock that stands still,
+    /// so no deadline such a link sets passes by itself.
+    #[cfg(test)]
+    pub(crate) fn hold_link_clocks(&self) {
+        self.still_clocks.store(true, Ordering::Relaxed);
+    }
+
+    fn start_link(
+        &self,
+        session: Session,
+        options: LinkOptions,
+    ) -> caudra_link::Result<(Link, Driver)> {
+        #[cfg(test)]
+        if self.still_clocks.load(Ordering::Relaxed) {
+            return caudra_link::testing::start_with_still_clock(session, options);
+        }
+        Link::start(session, options)
+    }
+
     /// Serves the link `session` opened until it ends or the server stops.
     /// The sessions it announced stay, offline, once it goes.
     pub(crate) async fn serve(self: Arc<Self>, session: Session) {
@@ -344,7 +370,7 @@ impl LinkHub {
             link_epoch: Counter(epoch),
             authorize: Arc::new(relay::native_only),
         };
-        let (link, driver) = match Link::start(session, options) {
+        let (link, driver) = match self.start_link(session, options) {
             Ok(started) => started,
             Err(error) => {
                 tracing::warn!(node = %id, %error, "a link did not start");
