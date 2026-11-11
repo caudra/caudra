@@ -35,10 +35,14 @@ use crate::scm::graph::{self, GraphCommit, GraphContext, GraphLayout};
 use crate::scm::remote::WebRemote;
 
 mod conflict;
+mod hunk;
 
 pub use conflict::{
     Choice, ConflictKind, ConflictLabels, ConflictSides, ConflictStages, Expected, Resolution,
     ResolveError, STALE_CONFLICT, WorkingResult,
+};
+pub use hunk::{
+    HUNK_OUTSIDE, HunkAction, HunkEdit, HunkError, LineRange, NO_HUNK_SIDE, STALE_HUNK,
 };
 
 const LOG_LIMIT: usize = 200;

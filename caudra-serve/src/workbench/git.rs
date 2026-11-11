@@ -18,8 +18,8 @@ use caudra_files::scm::ops::{
     StashEntryRequest, StashRequest, SwitchRequest, TagRequest, Undone,
 };
 use caudra_files::scm::repo::{
-    Commit, CommitPath, GraphPage, HISTORY_WALK_LIMIT, HistorySource, IndexKind, IndexedFile,
-    LineStats, Ref, RefKind, Refs, Repo, Stash, Upstream,
+    Commit, CommitPath, GraphPage, HISTORY_WALK_LIMIT, HistorySource, HunkAction, HunkEdit,
+    HunkError, IndexKind, IndexedFile, LineStats, Ref, RefKind, Refs, Repo, Stash, Upstream,
 };
 use caudra_terminal_host::bounded_process::{ProcessGroups, run_apart};
 use http::header::ETAG;
@@ -47,6 +47,8 @@ pub(super) const GRAPH_RANGE: &str =
 pub(super) const NO_TEXT_DIFF: &str = "A binary file has no text diff to preview";
 const PREVIEW_LIMITED: &str = "Too many diff previews for this worktree; retry shortly";
 pub(super) const REF_REQUIRED: &str = "Name the branch, remote branch or tag whose history to show";
+pub(super) const HUNK_TARGET: &str =
+    "Stage or revert a hunk of the working tree's changes, or unstage a hunk of the staged ones";
 
 #[derive(Clone, Serialize, PartialEq, Eq)]
 pub(super) struct StatusEntry {
@@ -198,6 +200,15 @@ struct Sides {
     binary: bool,
     old_hash: String,
     new_hash: String,
+}
+
+/// A hunk of the diff `git/diff` returned for `target`, to move: see
+/// [`HunkEdit`] for its sides and how its line ranges are counted.
+#[derive(Deserialize)]
+pub(super) struct HunkRequest {
+    target: DiffTarget,
+    #[serde(flatten)]
+    edit: HunkEdit,
 }
 
 #[derive(Deserialize)]
@@ -665,6 +676,47 @@ pub(super) async fn discard(
     Json(request): Json<PathsRequest>,
 ) -> Result<StatusCode, ApiError> {
     mutate(state, id, request, Mutation::Discard).await
+}
+
+impl From<HunkError> for ApiError {
+    fn from(error: HunkError) -> Self {
+        let status = match error {
+            HunkError::Scm(error) => return error.into(),
+            HunkError::File(error) => return error.into(),
+            HunkError::Stale | HunkError::Conflicted => StatusCode::CONFLICT,
+            HunkError::OutOfRange => StatusCode::BAD_REQUEST,
+            HunkError::Missing => StatusCode::NOT_FOUND,
+            HunkError::NotText => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        };
+        Self::new(status, error)
+    }
+}
+
+/// Stages, unstages or reverts one hunk. Replies with no content: the
+/// client reads the diff again, which its `ETag` keeps cheap.
+pub(super) async fn hunk(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Json(request): Json<HunkRequest>,
+) -> Result<StatusCode, ApiError> {
+    let HunkRequest { target, edit } = request;
+    if edit.path.is_empty() {
+        return Err(ApiError::bad(PATHS_REQUIRED));
+    }
+    match (target, edit.action) {
+        (DiffTarget::Working, HunkAction::Stage | HunkAction::Revert)
+        | (DiffTarget::Staged, HunkAction::Unstage) => {}
+        _ => return Err(ApiError::bad(HUNK_TARGET)),
+    }
+    run(state, id, Access::Write, move |root, _| {
+        root.entry_path(&edit.path, true)?;
+        if let Some(from) = &edit.from {
+            root.entry_path(from, true)?;
+        }
+        repository(root)?.apply_hunk(root, &edit)?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 /// Runs the git operation `operation` on the repository, holding the

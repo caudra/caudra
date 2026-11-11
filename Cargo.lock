@@ -1184,6 +1184,7 @@ name = "caudra-files"
 version = "0.2.0-preview.17"
 dependencies = [
  "async-trait",
+ "caudra-diff",
  "caudra-workspace",
  "flume",
  "getrandom 0.4.3",

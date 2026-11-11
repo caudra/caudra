@@ -226,6 +226,7 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/git/stage", post(git::stage))
         .route("/worktrees/{id}/git/unstage", post(git::unstage))
         .route("/worktrees/{id}/git/discard", post(git::discard))
+        .route("/worktrees/{id}/git/hunk", post(git::hunk))
         .route(
             "/worktrees/{id}/git/commit",
             get(git::commit_detail).post(git::commit),

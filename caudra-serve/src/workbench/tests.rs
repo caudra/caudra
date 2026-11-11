@@ -55,6 +55,7 @@ use crate::routes::NO_REFERRER;
 use crate::test_server::{Reply, TestServer, projects_of, self_path};
 
 mod conflict;
+mod hunk;
 
 const FILE: &str = "hello.txt";
 const ORIGINAL: &str = "hello workbench\n";
