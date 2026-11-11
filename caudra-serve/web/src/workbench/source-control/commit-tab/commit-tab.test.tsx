@@ -6,6 +6,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { parseLayout, tabId, worktreeKey } from "@/center/model"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { EVENTS_PATH } from "@/events/stream"
+import { rubberBand } from "@/lib/edge-swipe"
 import { SELF_NODE } from "@/lib/node"
 import { randomId } from "@/lib/random-id"
 import { appRouter } from "@/router"
@@ -19,6 +20,7 @@ const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 const KEY = worktreeKey(WORKTREE)
 const ID = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
 const PARENT = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+const CHILD = "c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4"
 const TAB = { kind: "commit" as const, ...WORKTREE, id: ID }
 const PAGE = `https://example.com/team/repo/commit/${ID}`
 const SUBJECT = "Fix login"
@@ -41,6 +43,9 @@ const DETAIL: CommitDetail = {
   boundary: false,
 }
 const RENAME_TITLE = "src/old.ts → src/new.ts"
+const LOADING = "Loading commit…"
+const WIDTH = 400
+const subjectOf = (id: string) => `Commit ${id.slice(0, 7)}`
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -69,6 +74,7 @@ beforeEach(() => {
 afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
   retractWorkbench(KEY)
+  getSelection()?.removeAllRanges()
   document.body.replaceChildren()
   globalThis.IntersectionObserver = native
 })
@@ -91,15 +97,18 @@ function onlineStore(): AppStore {
   return store
 }
 
-async function mount(detail = DETAIL) {
+const graphRow = (id: string) => ({ id, kind: "node", column: 0, color: "current", input: [], output: [] })
+
+async function mount(detail = DETAIL, { focused = true, history = [CHILD, ID, PARENT] } = {}) {
   const store = onlineStore()
   store.getState().openCommit(WORKTREE, ID)
   const client = {
     worktreeId: WORKTREE.worktree,
-    commitDetail: mock(async (_id: string) => detail),
+    commitDetail: mock(async (id: string) => (id === ID ? detail : { ...detail, id, summary: subjectOf(id) })),
+    graph: mock(async () => ({ commits: [], next: null, head: null, shallow: false, upstream: null, layout: { rows: history.map(graphRow), max_lanes: 1 } })),
     diff: mock(async (query: DiffQuery) => ({ value: { path: query.path, old: "same\n", new: "same\n", binary: query.path === "a.ts", structure: null }, etag: "" })),
   }
-  const workbench = { status: null, children: { "": { entries: [{ path: "a.ts", kind: "file", symlink: false, bytes: 0 }], truncated: false } }, loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
+  const workbench = { status: null, children: { "": { entries: [{ path: "a.ts", kind: "file", symlink: false, bytes: 0 }], truncated: false } }, loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
   publishWorkbench(KEY, { worktree: { id: "w1", root: "/repo" }, client, workbench } as unknown as HostedWorkbench)
   const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
   await router.load()
@@ -107,12 +116,13 @@ async function mount(detail = DETAIL) {
   document.body.append(container)
   const root = createRoot(container)
   mounted.push(root)
-  await act(async () => root.render(
+  const show = (tab: typeof TAB) => root.render(
     <RouterContextProvider router={router}>
-      <StoreContext.Provider value={store}><TooltipProvider><CommitTab id={tabId(TAB)} tab={TAB} /></TooltipProvider></StoreContext.Provider>
+      <StoreContext.Provider value={store}><TooltipProvider><CommitTab key={tab.id} id={tabId(tab)} tab={tab} shown focused={focused} /></TooltipProvider></StoreContext.Provider>
     </RouterContextProvider>
-  ))
-  return { store, client }
+  )
+  await act(async () => show(TAB))
+  return { store, client, show }
 }
 
 const header = () => document.querySelector<HTMLElement>('header[aria-label="Commit"]')!
@@ -195,4 +205,185 @@ test("a commit tab is kept with the layout and restored from it", async () => {
   const restored = parseLayout(JSON.stringify(store.getState().center))
 
   expect(restored.tabs[tabId(TAB)]).toEqual(TAB)
+})
+
+const commitTab = (id: string) => ({ ...TAB, id })
+const shownCommit = (store: AppStore) => Object.values(store.getState().center.tabs).find(tab => tab.kind === "commit")
+const press = (key: string, target: EventTarget = document.body, init: KeyboardEventInit = {}) =>
+  act(async () => { target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init })) })
+test.each([
+  ["ArrowRight", "the older", PARENT],
+  ["ArrowLeft", "the newer", CHILD],
+])("%s shows %s commit in the tab's place", async (key, _, shown) => {
+  const { store } = await mount()
+  await press(key)
+
+  expect(shownCommit(store)).toEqual(commitTab(shown))
+  expect(store.getState().center.tabs[tabId(TAB)]).toBeUndefined()
+})
+
+test.each([
+  ["while typing in a field", { target: "input" }],
+  ["with a modifier", { init: { altKey: true } }],
+  ["when another pane has the keyboard", { focused: false }],
+])("the arrows step nowhere %s", async (_, { target, init, focused = true }: { target?: string; init?: KeyboardEventInit; focused?: boolean }) => {
+  const { store } = await mount(DETAIL, { focused })
+  const field = target ? document.body.appendChild(document.createElement(target)) : document.body
+  await press("ArrowRight", field, init)
+
+  expect(shownCommit(store)).toEqual(TAB)
+})
+
+test("the newest commit has no newer one, and its older one is a click away", async () => {
+  const { store } = await mount(DETAIL, { history: [ID, PARENT] })
+  expect(button(header(), "Newer Commit (←)").disabled).toBe(true)
+
+  await press("ArrowLeft")
+  expect(shownCommit(store)).toEqual(TAB)
+  await act(async () => button(header(), "Older Commit (→)").click())
+  expect(shownCommit(store)).toEqual(commitTab(PARENT))
+})
+
+const FRAME_MS = 16
+const Y = 300
+const LEFT = [300, 289, 220, 150, 100]
+const RIGHT = [100, 111, 180, 250, 300]
+const pager = () => document.querySelector<HTMLElement>('[data-testid="commit-pager"]')!
+const track = () => pager().firstElementChild as HTMLElement
+const peeks = () => [...document.querySelectorAll<HTMLElement>('[data-testid="commit-peek"]')]
+const across = (xs: number[]) => xs.map(x => [x, Y] as const)
+const translated = (x: number) => `translateX(${x}px)`
+let clock = 0
+
+type Touching = { target?: Element; init?: PointerEventInit }
+
+function pointer(type: string, [x, y]: readonly [number, number], { target = header(), init = {} }: Touching) {
+  const event = new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 1, pointerType: "touch", isPrimary: true, clientX: x, clientY: y, ...init })
+  Object.defineProperty(event, "timeStamp", { value: clock += FRAME_MS })
+  target.dispatchEvent(event)
+}
+
+/** A finger put down on the first of `points` and moved through the rest a frame apart. */
+const hold = (points: (readonly [number, number])[], touching: Touching = {}) => act(async () => {
+  pointer("pointerdown", points[0]!, touching)
+  for (const point of points.slice(1)) pointer("pointermove", point, touching)
+})
+const lift = (point: readonly [number, number], type = "pointerup", touching: Touching = {}) => act(async () => pointer(type, point, touching))
+async function drag(xs: number[], touching: Touching = {}) {
+  await hold(across(xs), touching)
+  await lift([xs.at(-1)!, Y], "pointerup", touching)
+}
+const settled = () => act(async () => {
+  const event = new Event("transitionend")
+  Object.defineProperty(event, "propertyName", { value: "transform" })
+  track().dispatchEvent(event)
+})
+
+async function mountPager(options?: Parameters<typeof mount>[1]) {
+  const mounted = await mount(DETAIL, options)
+  Object.defineProperty(pager(), "clientWidth", { value: WIDTH })
+  return mounted
+}
+
+test.each([
+  ["left turns to the older", LEFT, -WIDTH, PARENT],
+  ["right turns to the newer", RIGHT, WIDTH, CHILD],
+])("a drag %s commit once the page slides there", async (_, xs, slid, shown) => {
+  const { store } = await mountPager()
+  await drag(xs)
+
+  expect(track().style.transform).toBe(translated(slid))
+  expect(shownCommit(store)).toEqual(TAB)
+  await settled()
+  expect(shownCommit(store)).toEqual(commitTab(shown))
+})
+
+test("while a finger drags, the neighbours peek in with their headers and files, hidden and inert", async () => {
+  await mountPager()
+  expect(peeks()).toEqual([])
+  await hold(across([300, 289, 250]))
+
+  expect(track().style.transform).toBe(translated(-39))
+  const [newer, older] = peeks()
+  expect(newer!.textContent).toContain(subjectOf(CHILD))
+  expect(older!.textContent).toContain(subjectOf(PARENT))
+  expect(older!.textContent).toContain(RENAME_TITLE)
+  for (const peek of peeks()) {
+    expect(peek.getAttribute("aria-hidden")).toBe("true")
+    expect(peek.hasAttribute("inert")).toBe(true)
+  }
+})
+
+test("a short, slow drag springs back, and the click it ends with does nothing", async () => {
+  const { store } = await mountPager()
+  await drag([300, 289, 285, 281, 277])
+  expect(track().style.transform).toBe("")
+  await settled()
+
+  expect(shownCommit(store)).toEqual(TAB)
+  expect(peeks()).toEqual([])
+  const parent = { kind: "commit" as const, ...WORKTREE, id: PARENT }
+  await act(async () => button(header(), `Open parent ${PARENT.slice(0, 7)}`).click())
+  expect(store.getState().center.tabs[tabId(parent)]).toBeUndefined()
+  await act(async () => button(header(), `Open parent ${PARENT.slice(0, 7)}`).click())
+  expect(store.getState().center.tabs[tabId(parent)]).toEqual(parent)
+})
+
+test("a mostly downward move scrolls and never moves the page", async () => {
+  const { store } = await mountPager()
+  await hold([[300, Y], [302, Y + 20], [150, Y + 30]])
+  await lift([150, Y + 30], "pointercancel")
+
+  expect(track().style.transform).toBe("")
+  expect(peeks()).toEqual([])
+  expect(shownCommit(store)).toEqual(TAB)
+})
+
+test("the newest commit stretches toward the newer side and springs back", async () => {
+  const { store } = await mountPager({ history: [ID, PARENT] })
+  await hold(across([100, 111, 300]))
+  expect(track().style.transform).toBe(translated(rubberBand(189, WIDTH)))
+
+  await lift([300, Y])
+  expect(track().style.transform).toBe("")
+  await settled()
+  expect(shownCommit(store)).toEqual(TAB)
+})
+
+test.each([
+  ["from the screen's edge, the way back", () => ({ xs: [4, 15, 100, 200] })],
+  ["on something that scrolls sideways", () => {
+    const wide = header().appendChild(document.createElement("div"))
+    wide.style.overflowX = "auto"
+    Object.defineProperty(wide, "scrollWidth", { value: 800 })
+    Object.defineProperty(wide, "clientWidth", { value: 300 })
+    return { target: wide }
+  }],
+  ["while text is selected", () => {
+    getSelection()!.selectAllChildren(header())
+    return {}
+  }],
+  ["with a mouse", () => ({ init: { pointerType: "mouse" } })],
+])("a drag %s leaves the page alone", async (_, prepare: () => Touching & { xs?: number[] }) => {
+  const { store } = await mountPager()
+  const { xs = LEFT, ...touching } = prepare()
+  await drag(xs, touching)
+
+  expect(track().style.transform).toBe("")
+  expect(peeks()).toEqual([])
+  expect(shownCommit(store)).toEqual(TAB)
+})
+
+test("the commit a page turns to shows at once, read while its neighbour was shown", async () => {
+  const { show, client } = await mountPager()
+  const read = client.commitDetail.mock.calls.map(([id]) => id)
+  expect(read).toContain(CHILD)
+  expect(read).toContain(PARENT)
+  await drag(LEFT)
+  await settled()
+
+  act(() => show(commitTab(PARENT)))
+  expect(header().textContent).toContain(subjectOf(PARENT))
+  expect(document.body.textContent).not.toContain(LOADING)
+  await act(async () => undefined)
 })

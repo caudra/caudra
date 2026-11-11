@@ -1,7 +1,7 @@
 import { EditorSelection, EditorState, StateEffect, StateField, countColumn, findColumn, type Extension, type SelectionRange, type StateCommand, type Transaction } from "@codemirror/state"
 import { EditorView, crosshairCursor, rectangularSelection, type Command, type KeyBinding } from "@codemirror/view"
 import { addCursorAbove, addCursorBelow, copyLineDown, copyLineUp, defaultKeymap, simplifySelection } from "@codemirror/commands"
-import { highlightSelectionMatches, selectNextOccurrence, selectSelectionMatches } from "@codemirror/search"
+import { selectNextOccurrence, selectSelectionMatches } from "@codemirror/search"
 
 type Point = { line: number; column: number }
 export type ColumnBox = { anchor: Point; head: Point }
@@ -130,7 +130,6 @@ export const multiCursor: Extension = [
   EditorView.clickAddsSelectionRange.of(event => event.altKey),
   rectangularSelection({ eventFilter: event => event.altKey && event.shiftKey && event.button === 0 }),
   crosshairCursor({ key: "Alt" }),
-  highlightSelectionMatches(),
   columnBox,
   lineEndsKey,
 ]

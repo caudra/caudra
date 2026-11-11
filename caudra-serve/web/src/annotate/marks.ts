@@ -20,6 +20,8 @@ export const MIN_PEN_STEP = 2
 export const MAX_LABEL_CHARS = 200
 /** The shortest drag, in image pixels, that draws an arrow or a rectangle. */
 const MIN_DRAG = 4
+/** The steps a Shift-drawn arrow turns in. */
+const SNAP_ANGLE = Math.PI / 12
 /** Marks are sized in units of the image's long side, so they look the same on any image. */
 const UNIT_FRACTION = 1 / 400
 const MIN_UNIT_PX = 3
@@ -39,7 +41,7 @@ export type Point = { x: number; y: number }
 export type Box = { x: number; y: number; width: number; height: number }
 export type Mark = MarkStyle & (
   | { kind: "arrow"; from: Point; to: Point }
-  | ({ kind: "rect" } & Box)
+  | ({ kind: "rect"; fill?: boolean } & Box)
   | { kind: "pen"; points: Point[] }
   | { kind: "text"; at: Point; text: string }
   | { kind: "marker"; at: Point; n: number }
@@ -79,15 +81,47 @@ export function addPenPoint(points: Point[], point: Point): Point[] {
   return [...points, point]
 }
 
-export function beginMark(tool: DragTool, style: MarkStyle, at: Point): Mark {
+/** A new mark at `at`. Only a box takes `fill`. */
+export function beginMark(tool: DragTool, style: MarkStyle, at: Point, fill = false): Mark {
   switch (tool) {
     case "arrow":
       return { kind: "arrow", ...style, from: at, to: at }
     case "rect":
-      return { kind: "rect", ...style, ...at, width: 0, height: 0 }
+      return withFill({ kind: "rect", ...style, ...at, width: 0, height: 0 }, fill)
     case "pen":
       return { kind: "pen", ...style, points: [at] }
   }
+}
+
+/** `mark` with its highlight fill on or off. Only a box has one. */
+export function withFill(mark: Mark, fill: boolean): Mark {
+  if (mark.kind !== "rect") return mark
+  const { fill: _, ...empty } = mark
+  return fill ? { ...empty, fill } : empty
+}
+
+/** Where a drag from `from` to `to` ends with Shift held: a box turns square on its longer side, and
+ * an arrow turns to the nearest 15°. Either shrinks toward `from` to stay inside `image`. */
+export function constrain(kind: Tool, from: Point, to: Point, image: Size): Point {
+  const [dx, dy] = [to.x - from.x, to.y - from.y]
+  if (kind === "rect") {
+    const [sx, sy] = [Math.sign(dx) || 1, Math.sign(dy) || 1]
+    const side = Math.min(
+      Math.max(Math.abs(dx), Math.abs(dy)),
+      sx < 0 ? from.x : image.width - from.x,
+      sy < 0 ? from.y : image.height - from.y
+    )
+    return { x: from.x + sx * side, y: from.y + sy * side }
+  }
+  if (kind === "arrow") {
+    const angle = Math.round(Math.atan2(dy, dx) / SNAP_ANGLE) * SNAP_ANGLE
+    const [cos, sin] = [Math.cos(angle), Math.sin(angle)]
+    const room = (step: number, at: number, limit: number) =>
+      step > 0 ? (limit - at) / step : step < 0 ? -at / step : Infinity
+    const length = Math.min(Math.hypot(dx, dy), room(cos, from.x, image.width), room(sin, from.y, image.height))
+    return { x: from.x + cos * length, y: from.y + sin * length }
+  }
+  return to
 }
 
 /** `mark` as a drag that started at `from` now reaches `to`. */
@@ -96,13 +130,7 @@ export function extendMark(mark: Mark, from: Point, to: Point): Mark {
     case "arrow":
       return { ...mark, to }
     case "rect":
-      return {
-        ...mark,
-        x: Math.min(from.x, to.x),
-        y: Math.min(from.y, to.y),
-        width: Math.abs(to.x - from.x),
-        height: Math.abs(to.y - from.y)
-      }
+      return { ...mark, ...spanned(from, to) }
     case "pen":
       return { ...mark, points: addPenPoint(mark.points, to) }
     default:
@@ -188,6 +216,16 @@ export function outline(mark: Mark, image: Size, measure: Measure): Box {
   }
 }
 
+/** The area all of `list` is drawn over. */
+export function outlineAll(list: Mark[], image: Size, measure: Measure): Box {
+  return boxAround(
+    list.flatMap((mark) => {
+      const { x, y, width, height } = outline(mark, image, measure)
+      return [{ x, y }, { x: x + width, y: y + height }]
+    })
+  )
+}
+
 /** The points of a mark the select tool can drag on their own to reshape it. */
 export function handles(mark: Mark): { handle: Handle; at: Point }[] {
   switch (mark.kind) {
@@ -216,6 +254,13 @@ function pathDistance(point: Point, path: Point[]) {
   return Math.min(...path.map((to, index) => segmentDistance(point, path[Math.max(0, index - 1)], to)))
 }
 
+const grown = (box: Box, by: number): Box => ({
+  x: box.x - by,
+  y: box.y - by,
+  width: box.width + by * 2,
+  height: box.height + by * 2
+})
+
 function hits(mark: Mark, point: Point, reach: number, image: Size, measure: Measure) {
   const { stroke, head, marker, font } = markSize(image, mark.size)
   const line = reach + stroke
@@ -223,20 +268,21 @@ function hits(mark: Mark, point: Point, reach: number, image: Size, measure: Mea
     case "arrow":
       return segmentDistance(point, mark.from, mark.to) <= line || distance(point, mark.to) <= head + reach
     case "rect":
-      return pathDistance(point, [...CORNERS, "nw" as const].map((which) => corner(mark, which))) <= line
+      return mark.fill
+        ? contains(grown(mark, line), point)
+        : pathDistance(point, [...CORNERS, "nw" as const].map((which) => corner(mark, which))) <= line
     case "pen":
       return pathDistance(point, mark.points) <= line
-    case "text": {
-      const box = labelBox(mark.at, mark.text, font, measure)
-      return contains({ x: box.x - reach, y: box.y - reach, width: box.width + reach * 2, height: box.height + reach * 2 }, point)
-    }
+    case "text":
+      return contains(grown(labelBox(mark.at, mark.text, font, measure), reach), point)
     case "marker":
       return distance(point, mark.at) <= marker + reach
   }
 }
 
 /** What a press at `point` takes hold of: a handle of the selected mark first, else the topmost
- * mark within `reach` image pixels. A box is held by its edge, so marks inside it stay reachable. */
+ * mark within `reach` image pixels. An empty box is held by its edge, so marks inside it stay
+ * reachable, and a filled one anywhere on it. */
 export function grabAt(
   list: Mark[],
   selected: number | null,
@@ -252,12 +298,29 @@ export function grabAt(
   return index < 0 ? null : { index, handle: "move" }
 }
 
+/** The marks within `reach` of the path from `from` to `to`, which an eraser drag touches. The path
+ * is sampled every `reach` image pixels, so a fast drag still catches a thin stroke. */
+export function marksAlong(list: Mark[], from: Point, to: Point, reach: number, image: Size, measure: Measure): number[] {
+  const steps = Math.max(1, Math.ceil(distance(from, to) / reach))
+  const samples = Array.from({ length: steps + 1 }, (_, step) => ({
+    x: from.x + ((to.x - from.x) * step) / steps,
+    y: from.y + ((to.y - from.y) * step) / steps
+  }))
+  return list.flatMap((mark, index) => (samples.some((point) => hits(mark, point, reach, image, measure)) ? [index] : []))
+}
+
 const within = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value))
 
-function moveMark(mark: Mark, dx: number, dy: number, image: Size): Mark {
-  const box = boxAround(anchors(mark))
-  const x = within(dx, -box.x, image.width - box.x - box.width)
-  const y = within(dy, -box.y, image.height - box.y - box.height)
+/** How far `marks` can move by `dx` and `dy` together before one of them leaves the image. */
+function shiftWithin(marks: Mark[], dx: number, dy: number, image: Size): Point {
+  const box = boxAround(marks.flatMap(anchors))
+  return {
+    x: within(dx, -box.x, image.width - box.x - box.width),
+    y: within(dy, -box.y, image.height - box.y - box.height)
+  }
+}
+
+function shiftMark(mark: Mark, { x, y }: Point): Mark {
   const shift = (point: Point) => ({ x: point.x + x, y: point.y + y })
   switch (mark.kind) {
     case "arrow":
@@ -272,28 +335,78 @@ function moveMark(mark: Mark, dx: number, dy: number, image: Size): Mark {
   }
 }
 
-/** `mark` with `handle` dragged from `from` to `to`, kept inside `image`. */
-export function dragMark(mark: Mark, handle: Handle, from: Point, to: Point, image: Size): Mark {
+/** `list` with the marks at `indices` moved together by `dx` and `dy`, stopping as a group at the
+ * image's edge. */
+export function moveMarks(list: Mark[], indices: number[], dx: number, dy: number, image: Size): Mark[] {
+  const moving = indices.map((index) => list[index])
+  if (!moving.length) return list
+  const shift = shiftWithin(moving, dx, dy, image)
+  return list.map((mark, index) => (indices.includes(index) ? shiftMark(mark, shift) : mark))
+}
+
+/** Where a move from `from` to `to` ends with Shift held: along the axis it went further on. */
+export function straight(from: Point, to: Point): Point {
+  return Math.abs(to.x - from.x) >= Math.abs(to.y - from.y) ? { x: to.x, y: from.y } : { x: from.x, y: to.y }
+}
+
+/** `mark` with `handle` dragged from `from` to `to`, kept inside `image`. With `constrained`, as
+ * Shift holds it, a box corner or an arrow end follows `constrain` around the point that stays. */
+export function dragMark(mark: Mark, handle: Handle, from: Point, to: Point, image: Size, constrained = false): Mark {
   const [dx, dy] = [to.x - from.x, to.y - from.y]
   const shifted = (point: Point) => ({ x: within(point.x + dx, 0, image.width), y: within(point.y + dy, 0, image.height) })
-  if (handle === "move") return moveMark(mark, dx, dy, image)
-  if (mark.kind === "arrow" && handle === "from") return { ...mark, from: shifted(mark.from) }
-  if (mark.kind === "arrow" && handle === "to") return { ...mark, to: shifted(mark.to) }
+  const around = (anchor: Point, point: Point) =>
+    constrained ? constrain(mark.kind, anchor, shifted(point), image) : shifted(point)
+  if (handle === "move") return shiftMark(mark, shiftWithin([mark], dx, dy, image))
+  if (mark.kind === "arrow" && handle === "from") return { ...mark, from: around(mark.to, mark.from) }
+  if (mark.kind === "arrow" && handle === "to") return { ...mark, to: around(mark.from, mark.to) }
   if (mark.kind === "rect" && handle !== "from" && handle !== "to") {
-    const opposite = CORNERS[(CORNERS.indexOf(handle) + 2) % CORNERS.length]
-    return extendMark(mark, corner(mark, opposite), shifted(corner(mark, handle)))
+    const opposite = corner(mark, CORNERS[(CORNERS.indexOf(handle) + 2) % CORNERS.length])
+    return extendMark(mark, opposite, around(opposite, corner(mark, handle)))
   }
   return mark
 }
 
-/** `list` without the mark at `index`. Markers after a removed one count down to close the gap. */
-export function removeMark(list: Mark[], index: number): Mark[] {
-  const removed = list[index]
+/** `list` without the marks at `indices`. Markers count down past removed ones to close the gaps. */
+export function removeMarks(list: Mark[], indices: number[]): Mark[] {
+  if (!indices.length) return list
+  const removed = indices.flatMap((index) => (list[index]?.kind === "marker" ? [list[index].n] : []))
   return list
-    .filter((_, at) => at !== index)
-    .map((mark) =>
-      removed?.kind === "marker" && mark.kind === "marker" && mark.n > removed.n ? { ...mark, n: mark.n - 1 } : mark
-    )
+    .filter((_, index) => !indices.includes(index))
+    .map((mark) => {
+      if (mark.kind !== "marker") return mark
+      const below = removed.filter((n) => n < mark.n).length
+      return below ? { ...mark, n: mark.n - below } : mark
+    })
+}
+
+/** `list` with copies of the marks at `indices` added on top, `offset` image pixels down and right
+ * where the image has room. Copied markers take the next numbers. */
+export function duplicateMarks(
+  list: Mark[],
+  indices: number[],
+  offset: number,
+  image: Size
+): { list: Mark[]; indices: number[] } {
+  const copies = indices.map((index) => list[index])
+  const shift = shiftWithin(copies, offset, offset, image)
+  let n = nextMarker(list)
+  const added = copies.map((mark) => {
+    const copy = shiftMark(mark, shift)
+    return copy.kind === "marker" ? { ...copy, n: n++ } : copy
+  })
+  return { list: [...list, ...added], indices: added.map((_, index) => list.length + index) }
+}
+
+/** The marks drawn wholly inside `box`, which a selection box picks. */
+export function marksInBox(list: Mark[], box: Box, image: Size, measure: Measure): number[] {
+  const inside = (area: Box) =>
+    area.x >= box.x && area.y >= box.y && area.x + area.width <= box.x + box.width && area.y + area.height <= box.y + box.height
+  return list.flatMap((mark, index) => (inside(outline(mark, image, measure)) ? [index] : []))
+}
+
+/** The box a drag from `from` to `to` spans, whichever way it went. */
+export function spanned(from: Point, to: Point): Box {
+  return { x: Math.min(from.x, to.x), y: Math.min(from.y, to.y), width: Math.abs(to.x - from.x), height: Math.abs(to.y - from.y) }
 }
 
 function area(box: Box) {
@@ -346,7 +459,7 @@ function markText(mark: Mark): [string, string] {
     case "arrow":
       return [`arrow from ${at(mark.from)} to ${at(mark.to)}`, "pointing at"]
     case "rect":
-      return [`rectangle ${size(mark)} at ${at(mark)}`, "around"]
+      return [`${mark.fill ? "highlighted " : ""}rectangle ${size(mark)} at ${at(mark)}`, "around"]
     case "pen":
       return [`pen stroke within ${size(bounds(mark))} at ${at(bounds(mark))}`, "around"]
     case "text":

@@ -6,6 +6,7 @@ import { EditorView } from "@codemirror/view"
 
 import { WorkbenchError, type workbenchClient } from "@/workbench/client"
 import { language } from "@/workbench/language"
+import { OCCURRENCE_CLASS } from "@/workbench/occurrences"
 import type { FileDiff } from "@/workbench/schema"
 import { EDIT, FOLDS, MOVES, type Fixture } from "./fixtures"
 import { painted } from "./editor"
@@ -129,6 +130,14 @@ test("each hunk header holds the actions its caller draws", async () => {
   expect(headers[0].textContent).not.toContain(HUNK_ACTION)
   expect(headers[1].querySelector(".dv-hunk-actions")?.textContent).toBe(HUNK_ACTION)
   expect(actions.mock.calls[0][0]).toEqual({ index: 0, kind: "Edited", scope: undefined, old: { start: 1, end: 4 }, new: { start: 1, end: 4 } })
+})
+
+test("a word clicked on one side of a split diff highlights on both", async () => {
+  const { container } = await view(EDIT, { split: true })
+  const after = editorOf(container, `After ${PATH}`)!
+  const at = after.state.doc.toString().indexOf("total") + 1
+  await act(async () => after.dispatch({ selection: { anchor: at }, userEvent: "select.pointer" }))
+  for (const side of container.querySelectorAll(".dv-side")) expect([...side.querySelectorAll(`.${OCCURRENCE_CLASS}`)].map(mark => mark.textContent)).toEqual(["total"])
 })
 
 test("a diff without a structure compares the texts here", async () => {

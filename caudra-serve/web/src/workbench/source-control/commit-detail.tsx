@@ -13,7 +13,9 @@ const MAX_CACHED = 200
 export type Client = ReturnType<typeof workbenchClient>
 export type Loaded<T> = { kind: "loading" } | { kind: "error"; error: string } | { kind: "ready"; value: T }
 
-const caches = new WeakMap<Client, Map<string, Promise<CommitDetail>>>()
+type Cached = { read: Promise<CommitDetail>; value?: CommitDetail }
+
+const caches = new WeakMap<Client, Map<string, Cached>>()
 
 /** The detail of commit `id`, read once and shared by every view of the worktree. */
 export function commitDetail(client: Client, id: string): Promise<CommitDetail> {
@@ -23,30 +25,37 @@ export function commitDetail(client: Client, id: string): Promise<CommitDetail> 
   if (cached) {
     cache.delete(id)
     cache.set(id, cached)
-    return cached
+    return cached.read
   }
-  const read = client.commitDetail(id)
-  read.catch(() => { if (cache.get(id) === read) cache.delete(id) })
-  cache.set(id, read)
+  const entry: Cached = { read: client.commitDetail(id) }
+  entry.read.then(value => { entry.value = value }, () => { if (cache.get(id) === entry) cache.delete(id) })
+  cache.set(id, entry)
   if (cache.size > MAX_CACHED) cache.delete(cache.keys().next().value!)
-  return read
+  return entry.read
 }
 
-/** The detail of commit `id`, or null while there is no commit to read. */
+/** The detail of commit `id` if a read of it already finished. */
+export function knownCommitDetail(client: Client, id: string): CommitDetail | undefined {
+  return caches.get(client)?.get(id)?.value
+}
+
+/** The detail of commit `id`, or null while there is no commit to read. A
+ * detail read before is ready at once. */
 export function useCommitDetail(client: Client | null, id: string | null): Loaded<CommitDetail> | null {
-  const [state, setState] = useState<{ id: string; loaded: Loaded<CommitDetail> } | null>(null)
+  const [state, setState] = useState<{ client: Client; id: string; loaded: Loaded<CommitDetail> } | null>(null)
   useEffect(() => {
     if (client === null || id === null) return
     let live = true
-    setState({ id, loaded: { kind: "loading" } })
     commitDetail(client, id).then(
-      value => { if (live) setState({ id, loaded: { kind: "ready", value } }) },
-      error => { if (live) setState({ id, loaded: { kind: "error", error: errorMessage(error) } }) },
+      value => { if (live) setState({ client, id, loaded: { kind: "ready", value } }) },
+      error => { if (live) setState({ client, id, loaded: { kind: "error", error: errorMessage(error) } }) },
     )
     return () => { live = false }
   }, [client, id])
   if (client === null || id === null) return null
-  return state?.id === id ? state.loaded : { kind: "loading" }
+  if (state?.client === client && state.id === id) return state.loaded
+  const known = knownCommitDetail(client, id)
+  return known ? { kind: "ready", value: known } : { kind: "loading" }
 }
 
 /** "Open on github.com", for the code host `url` is on. */

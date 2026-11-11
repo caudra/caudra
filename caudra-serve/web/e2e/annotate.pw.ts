@@ -134,13 +134,9 @@ test("a screenshot opens in the editor, and its marks reach the model on the ima
   }
 })
 
-test("an image in the composer takes marks, and deleting them all restores it", async ({ page }, info) => {
-  test.setTimeout(120_000)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
-  const prompts = recordPrompts(page)
-  await startSession(page, `annotate-composer-${info.project.name}`)
-  const original = await page.getByTestId("prompt").evaluate((element) => {
+/** Pastes a 200 by 100 green PNG into the composer and returns its base64. */
+function pasteImage(page: Page) {
+  return page.getByTestId("prompt").evaluate((element) => {
     const canvas = document.createElement("canvas")
     canvas.width = 200
     canvas.height = 100
@@ -153,6 +149,15 @@ test("an image in the composer takes marks, and deleting them all restores it", 
     element.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }))
     return png
   })
+}
+
+test("an image in the composer takes marks, and deleting them all restores it", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  const prompts = recordPrompts(page)
+  await startSession(page, `annotate-composer-${info.project.name}`)
+  const original = await pasteImage(page)
   const chip = page.getByTestId("attachment-chip").filter({ hasText: "clipboard.png" })
   const annotate = page.getByRole("button", { name: "Annotate clipboard.png", exact: true })
   const editor = page.getByRole("dialog")
@@ -180,5 +185,44 @@ test("an image in the composer takes marks, and deleting them all restores it", 
   const prompt = await send(page, prompts, "Describe the plain image.")
   expect(prompt.filter((block) => block.type === "image").map((block) => block.data)).toEqual([original])
   expect(prompt.some((block) => block.resource?.text?.startsWith(MARKS))).toBe(false)
+  expect(errors).toEqual([])
+})
+
+test("Excalidraw's keys pick the tool and style, zoom, duplicate, and list themselves", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  const prompts = recordPrompts(page)
+  await startSession(page, `annotate-keys-${info.project.name}`)
+  await pasteImage(page)
+  const editor = page.getByRole("dialog").filter({ has: page.getByTestId("annotate-canvas") })
+  await page.getByRole("button", { name: "Annotate clipboard.png", exact: true }).click()
+  await expect(page.getByTestId("annotate-canvas")).toHaveAttribute("width", "200")
+  await expect(editor.getByRole("button", { name: "Zoom to fit (now 100%)", exact: true })).toBeVisible()
+
+  for (const key of ["r", "g", "s", "e", "ControlOrMeta+Equal"]) await page.keyboard.press(key)
+  await expect(editor.getByRole("button", { name: "Rectangle", exact: true })).toHaveAttribute("aria-pressed", "true")
+  await expect(editor.getByRole("button", { name: "Green", exact: true })).toHaveAttribute("aria-pressed", "true")
+  await expect(editor.getByRole("button", { name: "Highlight fill", exact: true })).toHaveAttribute("aria-pressed", "true")
+  await expect(editor.getByRole("button", { name: "Zoom to fit (now 125%)", exact: true })).toBeVisible()
+  await page.keyboard.down("Shift")
+  await drawOnImage(page, { x: 20, y: 20 }, { x: 60, y: 30 })
+  await page.keyboard.up("Shift")
+  for (const key of ["v", "ControlOrMeta+a", "ControlOrMeta+d"]) await page.keyboard.press(key)
+  await shot(page, `${info.project.name}-annotate-keys`)
+
+  await page.keyboard.press("?")
+  const help = page.getByRole("dialog", { name: "Image editor shortcuts" })
+  await expect(help).toContainText("Zoom to selection")
+  await shot(page, `${info.project.name}-annotate-help`)
+  await page.keyboard.press("Escape")
+  await expect(help).toHaveCount(0)
+  await editor.getByRole("button", { name: "Save", exact: true }).click()
+  await expect(editor).toHaveCount(0)
+
+  const prompt = await send(page, prompts, "Look at the two squares.")
+  const marks = prompt.find((block) => block.resource?.text?.startsWith(MARKS))!.resource!.text!
+  expect(marks).toContain("- green highlighted rectangle 40×40 at (20, 20)")
+  expect(marks).toContain("- green highlighted rectangle 40×40 at (28, 28)")
   expect(errors).toEqual([])
 })

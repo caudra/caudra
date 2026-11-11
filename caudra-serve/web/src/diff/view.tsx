@@ -11,10 +11,12 @@ import { Button } from "@/components/ui/button"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
 import { cn } from "@/lib/utils"
 import { language } from "@/workbench/language"
+import { OCCURRENCE_BACKGROUND, mirrorOccurrences, occurrences } from "@/workbench/occurrences"
 import type { HunkAction } from "@/workbench/schema"
 import { lineActions, oldNumbers, paintSide, paintUnified, painted, type Handlers, type LineWidgetSpec } from "./editor"
 import { diffHighlight, diffLanguage } from "./highlight"
 import { HUNK_KEYS, hunkAt } from "./hunk"
+import { DELETED_OCCURRENCE, deletedOccurrences } from "./occurrences"
 import { EVEN_SHARE, keepSidesShare, sidesShare, WHOLE } from "./split-setting"
 import { diffModel, engineNote, fallbackStructure, fileLine, lineCount, splitLayout, unifiedLayout, withoutFinalBreak, type DiffStructure, type Excerpt, type HunkRef, type MoveLink, type Side } from "./model"
 import "./diff.css"
@@ -89,6 +91,7 @@ const theme = EditorView.theme({
   ".cm-cursor, .cm-cursor-secondary": { borderLeftColor: "var(--foreground)" },
   "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground": { backgroundColor: "color-mix(in srgb, var(--primary) 25%, transparent)" },
   "&.cm-focused": { outline: "none" },
+  [`& ::highlight(${DELETED_OCCURRENCE})`]: { backgroundColor: OCCURRENCE_BACKGROUND },
 })
 
 /** Native selection replacement copies syntax colors into inline styles the CSP blocks. */
@@ -217,7 +220,7 @@ export default function DiffView(props: DiffViewProps) {
 
   useEffect(() => {
     const base = [
-      EditorView.cspNonce.of(getNonce() ?? ""), drawSelection(), theme, painted, syntaxSlot.of([]), highlightSlot.of([]),
+      EditorView.cspNonce.of(getNonce() ?? ""), drawSelection(), theme, painted, occurrences, syntaxSlot.of([]), highlightSlot.of([]),
       keymap.of([
         { key: "Alt-F5", run: () => { handlers.current.go(1); return true } },
         { key: "Shift-Alt-F5", run: () => { handlers.current.go(-1); return true } },
@@ -228,12 +231,12 @@ export default function DiffView(props: DiffViewProps) {
     const created = {
       old: mode === "split" && oldHost.current ? new EditorView({ parent: oldHost.current, state: EditorState.create({
         doc: withoutFinalBreak(latest.current.old),
-        extensions: [base, numbered("old", () => latest.current.excerpt), EditorState.readOnly.of(true), EditorView.contentAttributes.of({ "aria-label": `Before ${path}` })],
+        extensions: [base, numbered("old", () => latest.current.excerpt), EditorState.readOnly.of(true), mirrorOccurrences(() => views.current.new), EditorView.contentAttributes.of({ "aria-label": `Before ${path}` })],
       }) }) : null,
       new: newHost.current ? new EditorView({ parent: newHost.current, state: EditorState.create({
         doc: shownText(latest.current.next, editable),
         extensions: [
-          base, mode === "unified" ? oldNumbers : [], numbered("new", () => latest.current.excerpt), EditorState.readOnly.of(!editable),
+          base, mode === "unified" ? [oldNumbers, deletedOccurrences] : mirrorOccurrences(() => views.current.old), numbered("new", () => latest.current.excerpt), EditorState.readOnly.of(!editable),
           EditorState.lineSeparator.of(latest.current.next.includes("\r\n") ? "\r\n" : "\n"),
           EditorView.contentAttributes.of({ "aria-label": `After ${path}`, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
           editable ? [

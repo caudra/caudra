@@ -3,6 +3,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import AnnotateEditor from "./editor"
+import { HELP_TITLE } from "./help"
 import type { Mark } from "./marks"
 
 const IMAGE = { mimeType: "image/png", data: "iVBORw0KGgo=" }
@@ -57,24 +58,37 @@ async function mount(initial: Mark[] = []) {
   canvas.setPointerCapture = () => {}
   const button = (name: string) => document.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)!
   const click = (element: HTMLElement) => act(() => element.click())
-  const pointer = (type: string, [clientX, clientY]: [number, number]) =>
+  const pointer = (type: string, [clientX, clientY]: [number, number], init: PointerEventInit = {}) =>
     act(() => {
-      canvas.dispatchEvent(new PointerEvent(type, { pointerId: 1, button: 0, clientX, clientY, bubbles: true }))
+      canvas.dispatchEvent(new PointerEvent(type, { pointerId: 1, button: 0, clientX, clientY, bubbles: true, ...init }))
     })
   const drag = (...points: [number, number][]) => {
     pointer("pointerdown", points[0])
     for (const point of points.slice(1)) pointer("pointermove", point)
     pointer("pointerup", points.at(-1)!)
   }
+  const shiftClick = (at: [number, number]) => {
+    pointer("pointerdown", at, { shiftKey: true })
+    pointer("pointerup", at, { shiftKey: true })
+  }
   const key = (target: Element, init: KeyboardEventInit) =>
     act(() => {
       target.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }))
     })
+  const labelInput = () => document.querySelector<HTMLInputElement>("input[aria-label='Label text']")
+  const typeLabel = (text: string, done: string) => {
+    const input = labelInput()!
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, text)
+      input.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    key(input, { key: done })
+  }
   const confirmed = () => {
     click([...document.querySelectorAll("button")].find((element) => element.textContent === "Add")!)
     return confirm.mock.calls.at(-1)?.[0]
   }
-  return { canvas, button, click, pointer, drag, key, confirmed, cancel }
+  return { canvas, button, click, pointer, drag, shiftClick, key, labelInput, typeLabel, confirmed, cancel }
 }
 
 test("a drag on the half-size image draws in image pixels", async () => {
@@ -110,20 +124,33 @@ test("markers count up with each click", async () => {
 test("a label commits on Enter and is dropped on Escape", async () => {
   const view = await mount()
   view.click(view.button("Label"))
-  const type = (at: [number, number], text: string, key: string) => {
-    view.pointer("pointerdown", at)
-    const input = document.querySelector<HTMLInputElement>("input[aria-label='Label text']")!
-    act(() => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, text)
-      input.dispatchEvent(new Event("input", { bubbles: true }))
-    })
-    view.key(input, { key })
-  }
-  type([70, 70], "too wide", "Enter")
-  type([90, 90], "never mind", "Escape")
+  view.pointer("pointerdown", [70, 70])
+  view.typeLabel("too wide", "Enter")
+  view.pointer("pointerdown", [90, 90])
+  view.typeLabel("never mind", "Escape")
   expect(view.cancel).not.toHaveBeenCalled()
-  expect(document.querySelector("input[aria-label='Label text']")).toBeNull()
+  expect(view.labelInput()).toBeNull()
   expect(view.confirmed()).toEqual([{ kind: "text", color: "red", size: "medium", at: { x: 100, y: 100 }, text: "too wide" }])
+})
+
+test("a label is edited by double-click, Enter or the Label tool, and emptying it removes it", async () => {
+  const label = (text: string): Mark => ({ kind: "text", color: "red", size: "medium", at: { x: 100, y: 100 }, text })
+  const view = await mount([label("first")])
+  view.click(view.button("Select"))
+  act(() => {
+    view.canvas.dispatchEvent(new MouseEvent("dblclick", { clientX: 72, clientY: 72, bubbles: true }))
+  })
+  expect(view.labelInput()?.value).toBe("first")
+  view.typeLabel("second", "Enter")
+  view.click(view.button("Label"))
+  view.pointer("pointerdown", [72, 72])
+  view.typeLabel("never mind", "Escape")
+  expect(view.confirmed()).toEqual([label("second")])
+  view.click(view.button("Select"))
+  view.drag([72, 72], [72, 72])
+  view.key(view.canvas, { key: "Enter" })
+  view.typeLabel(" ", "Enter")
+  expect(view.confirmed()).toEqual([])
 })
 
 test("undo takes back the last mark, and clear takes them all", async () => {
@@ -172,6 +199,163 @@ test("a selected mark takes a new color and is deleted with its key, and Escape 
   expect(view.button("Delete mark").disabled).toBe(true)
 })
 
+test("Shift+click adds marks to the selection, and they take a color and are deleted together", async () => {
+  const marker = (n: number, color: Mark["color"] = "red", place = n): Mark => ({
+    kind: "marker",
+    color,
+    size: "medium",
+    at: { x: place * 100, y: place * 100 },
+    n
+  })
+  const view = await mount([marker(1), marker(2), marker(3)])
+  view.click(view.button("Select"))
+  view.drag([70, 70], [70, 70])
+  view.shiftClick([170, 170])
+  view.click(view.button("Blue"))
+  expect(view.confirmed()).toEqual([marker(1, "blue"), marker(2), marker(3, "blue")])
+  view.shiftClick([70, 70])
+  view.key(view.canvas, { key: "Delete" })
+  expect(view.confirmed()).toEqual([marker(1, "blue"), marker(2)])
+})
+
+test("a selection box picks the marks inside it, and they move together", async () => {
+  const marker = (n: number, place = n * 100): Mark => ({
+    kind: "marker",
+    color: "red",
+    size: "medium",
+    at: { x: place, y: place },
+    n
+  })
+  const view = await mount([marker(1), marker(2), marker(3)])
+  view.click(view.button("Select"))
+  view.drag([40, 40], [140, 140])
+  view.drag([70, 70], [80, 80])
+  expect(view.confirmed()).toEqual([marker(1, 120), marker(2, 220), marker(3)])
+})
+
+test("redo puts back what undo took, from its button, Mod+Shift+Z and Ctrl+Y", async () => {
+  const marker = (n: number): Mark => ({ kind: "marker", color: "red", size: "medium", at: { x: n, y: n }, n })
+  const view = await mount([marker(1), marker(2)])
+  expect(view.button("Redo").disabled).toBe(true)
+  view.click(view.button("Undo"))
+  view.click(view.button("Redo"))
+  expect(view.confirmed()).toEqual([marker(1), marker(2)])
+  view.key(view.canvas, { key: "z", ctrlKey: true })
+  view.key(view.canvas, { key: "z", ctrlKey: true })
+  view.key(view.canvas, { key: "Z", ctrlKey: true, shiftKey: true })
+  expect(view.confirmed()).toEqual([marker(1)])
+  view.key(view.canvas, { key: "y", ctrlKey: true })
+  expect(view.confirmed()).toEqual([marker(1), marker(2)])
+  expect(view.button("Redo").disabled).toBe(true)
+})
+
+test("Shift draws a square and moves a mark along one axis", async () => {
+  const view = await mount()
+  const shiftDrag = (from: [number, number], to: [number, number]) => {
+    view.pointer("pointerdown", from, { shiftKey: true })
+    view.pointer("pointermove", to, { shiftKey: true })
+    view.pointer("pointerup", to, { shiftKey: true })
+  }
+  view.click(view.button("Rectangle"))
+  shiftDrag([70, 70], [120, 90])
+  view.click(view.button("Select"))
+  view.drag([70, 80], [70, 80])
+  shiftDrag([70, 80], [100, 85])
+  expect(view.confirmed()).toEqual([{ kind: "rect", color: "red", size: "medium", x: 160, y: 100, width: 100, height: 100 }])
+})
+
+test("the eraser takes every mark a drag touches in one step, and markers count down", async () => {
+  const marker = (n: number, place = n): Mark => ({
+    kind: "marker",
+    color: "red",
+    size: "medium",
+    at: { x: place * 100, y: 100 },
+    n
+  })
+  const view = await mount([marker(1), marker(2), marker(3)])
+  view.key(view.canvas, { key: "e", code: "KeyE" })
+  view.drag([70, 70], [120, 70])
+  expect(view.confirmed()).toEqual([marker(1, 3)])
+  view.click(view.button("Undo"))
+  expect(view.confirmed()).toEqual([marker(1), marker(2), marker(3)])
+})
+
+test("G and the fill button highlight new boxes and the selected ones", async () => {
+  const view = await mount()
+  view.click(view.button("Rectangle"))
+  view.key(view.canvas, { key: "g", code: "KeyG" })
+  expect(view.button("Highlight fill").getAttribute("aria-pressed")).toBe("true")
+  view.drag([70, 70], [120, 120])
+  const box: Mark = { kind: "rect", color: "red", size: "medium", x: 100, y: 100, width: 100, height: 100 }
+  expect(view.confirmed()).toEqual([{ ...box, fill: true }])
+  view.click(view.button("Select"))
+  view.drag([95, 95], [95, 95])
+  view.click(view.button("Highlight fill"))
+  expect(view.confirmed()).toEqual([box])
+})
+
+test("tool keys switch tools", async () => {
+  const view = await mount()
+  const pressed = () => document.querySelector('[aria-label="Tools"] [aria-pressed="true"]')?.getAttribute("aria-label")
+  view.key(view.canvas, { key: "r", code: "KeyR" })
+  expect(pressed()).toBe("Rectangle")
+  view.key(view.canvas, { key: "1", code: "Digit1" })
+  expect(pressed()).toBe("Select")
+  view.key(view.canvas, { key: "m", code: "KeyM" })
+  expect(pressed()).toBe("Numbered marker")
+  expect(view.button("Rectangle").title).toBe("Rectangle (R or 2)")
+})
+
+test("S then a color key recolors the selection, and Escape leaves picking before it deselects", async () => {
+  const marker = (color: Mark["color"]): Mark => ({ kind: "marker", color, size: "medium", at: { x: 100, y: 100 }, n: 1 })
+  const view = await mount([marker("red")])
+  view.click(view.button("Select"))
+  view.drag([70, 70], [70, 70])
+  view.key(view.canvas, { key: "s", code: "KeyS" })
+  view.key(view.canvas, { key: "w", code: "KeyW" })
+  expect(view.confirmed()).toEqual([marker("yellow")])
+  view.key(view.canvas, { key: "w", code: "KeyW" })
+  expect(view.confirmed()).toEqual([marker("yellow")])
+  view.key(view.canvas, { key: "s", code: "KeyS" })
+  view.key(view.canvas, { key: "Escape" })
+  expect(view.button("Delete mark").disabled).toBe(false)
+  view.key(view.canvas, { key: "Escape" })
+  expect(view.button("Delete mark").disabled).toBe(true)
+  view.key(view.canvas, { key: "Escape" })
+  expect(view.cancel).toHaveBeenCalledTimes(1)
+})
+
+test("keys size, nudge, duplicate, select all and delete the selection", async () => {
+  const box: Mark = { kind: "rect", color: "red", size: "medium", x: 100, y: 100, width: 200, height: 100 }
+  const view = await mount([box])
+  view.click(view.button("Select"))
+  view.drag([70, 95], [70, 95])
+  view.key(view.canvas, { key: ">", code: "Period", ctrlKey: true, shiftKey: true })
+  view.key(view.canvas, { key: "ArrowRight", code: "ArrowRight" })
+  view.key(view.canvas, { key: "ArrowDown", code: "ArrowDown", shiftKey: true })
+  const moved: Mark = { ...box, size: "large", x: 102, y: 110 }
+  expect(view.confirmed()).toEqual([moved])
+  view.key(view.canvas, { key: "d", code: "KeyD", ctrlKey: true })
+  expect(view.confirmed()).toEqual([moved, { ...moved, x: 122, y: 130 }])
+  view.key(view.canvas, { key: "Escape" })
+  view.key(view.canvas, { key: "a", code: "KeyA", ctrlKey: true })
+  view.key(view.canvas, { key: "Delete", code: "Delete" })
+  expect(view.confirmed()).toEqual([])
+})
+
+test("Mod+Delete clears every mark", async () => {
+  const view = await mount([{ kind: "marker", color: "red", size: "medium", at: { x: 1, y: 1 }, n: 1 }])
+  view.key(view.canvas, { key: "Delete", code: "Delete", ctrlKey: true })
+  expect(view.confirmed()).toEqual([])
+})
+
+test("? opens the shortcut list", async () => {
+  const view = await mount()
+  view.key(view.canvas, { key: "?", code: "Slash", shiftKey: true })
+  const help = [...document.querySelectorAll('[role="dialog"]')].find((dialog) => dialog.textContent?.includes(HELP_TITLE))
+  expect(help?.textContent).toContain("Ctrl+Shift+Z")
+})
+
 test("the size menu sets the size of new marks and of the selected one", async () => {
   const view = await mount()
   const pickSize = async (label: string) => {
@@ -197,6 +381,59 @@ test("the size menu sets the size of new marks and of the selected one", async (
   view.drag([70, 70], [70, 70])
   await pickSize("Small")
   expect(view.confirmed()).toEqual([{ kind: "marker", color: "red", size: "small", at: { x: 100, y: 100 }, n: 1 }])
+})
+
+/** Mounts the editor on a 640 by 400 stage, where the image fits at 50%. */
+async function mountZoomable() {
+  const sized = (name: string, value: number) =>
+    Object.defineProperty(HTMLDivElement.prototype, name, { configurable: true, get: () => value })
+  sized("clientWidth", 640)
+  sized("clientHeight", 400)
+  try {
+    const view = await mount()
+    const stage = view.canvas.parentElement!
+    stage.setPointerCapture = () => {}
+    const level = () => document.querySelector('button[aria-label^="Zoom to fit"]')?.textContent
+    return { ...view, stage, level }
+  } finally {
+    Reflect.deleteProperty(HTMLDivElement.prototype, "clientWidth")
+    Reflect.deleteProperty(HTMLDivElement.prototype, "clientHeight")
+  }
+}
+
+test("keys, buttons and Mod+wheel zoom, and the zoom level button fits the image again", async () => {
+  const view = await mountZoomable()
+  expect(view.level()).toBe("50%")
+  expect(view.button("Zoom out").disabled).toBe(true)
+  view.key(view.canvas, { key: "=", code: "Equal", ctrlKey: true })
+  expect(view.level()).toBe("63%")
+  view.click(view.button("Zoom in"))
+  expect(view.level()).toBe("78%")
+  view.click(view.button("Zoom out"))
+  expect(view.level()).toBe("63%")
+  view.key(view.canvas, { key: "0", code: "Digit0", ctrlKey: true })
+  expect(view.level()).toBe("100%")
+  const wheel = new WheelEvent("wheel", { deltaY: -100, bubbles: true, cancelable: true })
+  Object.defineProperty(wheel, "ctrlKey", { value: true })
+  act(() => {
+    view.stage.dispatchEvent(wheel)
+  })
+  expect(view.level()).toBe("128%")
+  view.click(document.querySelector<HTMLButtonElement>('button[aria-label^="Zoom to fit"]')!)
+  expect(view.level()).toBe("50%")
+})
+
+test("Space+drag pans the zoomed image and draws nothing", async () => {
+  const view = await mountZoomable()
+  view.key(view.canvas, { key: "0", code: "Digit0", ctrlKey: true })
+  expect([view.canvas.style.left, view.canvas.style.top]).toEqual(["-320px", "-200px"])
+  view.key(view.canvas, { key: " ", code: "Space" })
+  view.drag([100, 100], [150, 120])
+  act(() => {
+    view.canvas.dispatchEvent(new KeyboardEvent("keyup", { key: " ", code: "Space", bubbles: true }))
+  })
+  expect([view.canvas.style.left, view.canvas.style.top]).toEqual(["-270px", "-180px"])
+  expect(view.confirmed()).toEqual([])
 })
 
 test("cancel leaves without confirming", async () => {

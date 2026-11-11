@@ -222,6 +222,7 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
     await page.goto(`${session}?diff=${encodeURIComponent(UNTRACKED)}`)
     const added = page.getByRole("region", { name: `Diff for ${UNTRACKED}`, exact: true }).getByRole("textbox", { name: `After ${UNTRACKED}`, exact: true })
     await expect(added).toContainText("Edited in the browser")
+    await expect(added.locator(".cm-line"), "the editable side, which replaces the read-only one, keeps the line after the final break").toHaveCount(2)
     expect(await dragSelects(page, added)).toBe(true)
     await rm(join(root, UNTRACKED))
   }

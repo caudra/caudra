@@ -130,7 +130,7 @@ function TabContent({ id }: { id: TabId }) {
     case "commit":
       return (
         <Suspense fallback={<p className={LOADING}>Loading commit…</p>}>
-          <CommitTab id={id} tab={tab} />
+          <CommitTab id={id} tab={tab} shown={shown} focused={focused} />
         </Suspense>
       )
     case "merge":

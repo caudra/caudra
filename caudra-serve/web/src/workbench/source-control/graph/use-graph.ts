@@ -8,6 +8,8 @@ import { rowGraph, type GraphRow, type RowGraph } from "./lanes"
 export const PAGE = 100
 /** Rows a virtualized graph renders past each edge of its viewport. */
 export const OVERSCAN = 10
+/** How many pages a search or a jump to a commit reads looking for it before it gives up. */
+export const MAX_SEEK_PAGES = 20
 const MAX_PAGE = 200
 
 export type GraphCommit = GitGraph["commits"][number]
