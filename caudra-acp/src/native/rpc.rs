@@ -21,17 +21,20 @@ use caudra_agent::session::changes::{ConversationMove, RestoreReport};
 use caudra_agent::session::control::{
     AsideAdmission, AsideRefusal, CancelOutcome, ControlError, ForkDraft, GoalAdmission,
     ModeSelected, QueueDraft, QueueOutcome, QueueReceipt, QueueRefusal, QueueRemoval,
-    QueueWithdrawal, RestoreMode, RestoreOutcome, RestoreRefusal, SessionModel, TaskSwitched,
+    QueueWithdrawal, RestoreMode, RestoreOutcome, RestoreRefusal, SessionModel, TaskOperation,
+    TaskSwitched, TaskTarget,
 };
 use caudra_agent::session::query::{QueryAnswer, Revisioned};
 use caudra_agent::session::snapshot::SelectedMode;
 use caudra_agent::session_fork::BeforePrompt;
 use caudra_agent::{CommitRef, Mention, PromptAdmission, QueueItemId, TaskCard};
+use caudra_automation::request::{AutomationError, AutomationRequest, AutomationResponse};
 use caudra_config::CacheWarmingMode;
 use caudra_providers::{Billing, DocumentSource, ImageSource, TokenUsage};
 use caudra_storage::autopilot::{AutopilotStopper, DecisionOutcome};
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{PendingConversationRevert, StoredMode, StoredSubagentTaskSpec};
+use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowResponse};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use strum::VariantNames;
@@ -61,9 +64,102 @@ pub struct WirePrompt {
     pub text: String,
     pub message_id: Option<CaudraId>,
     pub images: Vec<ImageSource>,
+    pub documents: Vec<WireDocument>,
     pub mentions: Vec<Mention>,
     pub commits: Vec<CommitRef>,
     pub paste_ranges: Vec<Range<usize>>,
+}
+
+/// A PDF a controller attached, with its bytes as base64, which the host keeps for the run
+/// (S5). The controller's media store means nothing on the host, so it never comes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireDocument {
+    pub url: String,
+    pub filename: Option<String>,
+    pub page_count: usize,
+    pub data: Option<String>,
+}
+
+impl From<&DocumentSource> for WireDocument {
+    fn from(document: &DocumentSource) -> Self {
+        let DocumentSource {
+            url,
+            filename,
+            page_count,
+            stored: _,
+            data,
+        } = document;
+        Self {
+            url: url.clone(),
+            filename: filename.clone(),
+            page_count: *page_count,
+            data: data.as_deref().map(str::to_owned),
+        }
+    }
+}
+
+/// The background task a task operation names, as one run of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireTaskTarget {
+    pub task_id: String,
+    pub invocation_id: String,
+    pub generation: u64,
+}
+
+impl From<TaskTarget> for WireTaskTarget {
+    fn from(target: TaskTarget) -> Self {
+        let TaskTarget {
+            task_id,
+            invocation_id,
+            generation,
+        } = target;
+        Self {
+            task_id,
+            invocation_id,
+            generation,
+        }
+    }
+}
+
+impl From<WireTaskTarget> for TaskTarget {
+    fn from(target: WireTaskTarget) -> Self {
+        let WireTaskTarget {
+            task_id,
+            invocation_id,
+            generation,
+        } = target;
+        Self {
+            task_id,
+            invocation_id,
+            generation,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
+pub enum WireTaskOperation {
+    Kill,
+    Promote,
+}
+
+impl From<TaskOperation> for WireTaskOperation {
+    fn from(operation: TaskOperation) -> Self {
+        match operation {
+            TaskOperation::Kill => Self::Kill,
+            TaskOperation::Promote => Self::Promote,
+        }
+    }
+}
+
+impl From<WireTaskOperation> for TaskOperation {
+    fn from(operation: WireTaskOperation) -> Self {
+        match operation {
+            WireTaskOperation::Kill => Self::Kill,
+            WireTaskOperation::Promote => Self::Promote,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -244,6 +340,19 @@ pub enum WireOperation {
     Read {
         read: WireRead,
     },
+    /// Kills or promotes a run of one of the session's background tasks.
+    Task {
+        target: WireTaskTarget,
+        operation: WireTaskOperation,
+    },
+    /// What the workflow runtime's public request carries, as an SDK sends it.
+    Workflow {
+        request: WorkflowRequest,
+    },
+    /// What the automation runtime's public request carries, as an SDK sends it.
+    Automation {
+        request: AutomationRequest,
+    },
 }
 
 /// A chunk of a reference this link was sent, from `start`.
@@ -345,13 +454,17 @@ pub enum WireTransition {
     Rebind { cwd: PathBuf },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireAsideKind {
     Question,
     NewThread,
     CatchUp,
+    /// A question about the question form waiting on an answer, with the form as `context`.
+    Clarify {
+        context: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -373,6 +486,7 @@ pub enum WireAgentCommand {
     CancelSubagent { tool_use_id: String },
     RetryNow,
     CacheWarming { mode: CacheWarmingMode },
+    PrefixChanged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -482,6 +596,17 @@ pub enum WireOutcome {
     /// was rewritten since the reference was taken.
     Chunk {
         chunk: Option<WireChunk>,
+    },
+    Task {
+        card: Box<TaskCard>,
+    },
+    /// The workflow runtime's answer, its refusal included, as its public contract says.
+    Workflow {
+        result: Result<WorkflowResponse, WorkflowError>,
+    },
+    /// The automation runtime's answer, its refusal included, as its public contract says.
+    Automation {
+        result: Result<AutomationResponse, AutomationError>,
     },
 }
 
@@ -820,7 +945,6 @@ pub enum WireAsideRefusal {
     NoConversation,
     Unreadable { detail: String },
     NothingToCatchUp,
-    FrontEndOnly,
 }
 
 impl From<AsideRefusal> for WireAsideRefusal {
@@ -829,7 +953,6 @@ impl From<AsideRefusal> for WireAsideRefusal {
             AsideRefusal::NoConversation => Self::NoConversation,
             AsideRefusal::Unreadable(detail) => Self::Unreadable { detail },
             AsideRefusal::NothingToCatchUp => Self::NothingToCatchUp,
-            AsideRefusal::FrontEndOnly => Self::FrontEndOnly,
         }
     }
 }

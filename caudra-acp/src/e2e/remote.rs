@@ -11,13 +11,15 @@ use caudra_agent::native::{Project, TRANSCRIPT_CHUNK_ITEMS};
 use caudra_agent::session::control::{
     AsideRequest, AutopilotRequest, CancelTarget, ControlError, ControlReply, GoalRequest,
     LiveCommand, QueueRequest, Restored, SessionCommand, SessionControl, SessionModel,
-    SessionRequest,
+    SessionRequest, TaskOperation, TaskTarget, Transition, WorkspaceRebindTarget,
 };
-use caudra_agent::session::{ModelSlot, NativeSubscription, SequencedEnvelope};
+use caudra_agent::session::snapshot::SessionStateChange;
+use caudra_agent::session::{ModelSlot, NativeSubscription, SequencedEnvelope, SessionEvents};
 use caudra_agent::tools::PathLocks;
 use caudra_agent::types::{AgentEvent, Answerer, HOST_EVENT_RUN_ID};
 use caudra_agent::{AgentMode, HistorySnapshot, McpCommand, StoredSession};
-use caudra_automation::request::SessionSignal;
+use caudra_automation::request::{AutomationRequest, SessionSignal};
+use caudra_config::PermissionsConfig;
 use caudra_providers::model::Model;
 use caudra_providers::provider::{BoxFuture, Provider};
 use caudra_providers::{
@@ -27,6 +29,7 @@ use caudra_storage::StateDir;
 use caudra_storage::autopilot::AutopilotStopper;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::SessionLease;
+use caudra_workflow::WorkflowRequest;
 use flume::Sender;
 use futures::io::AsyncReadExt;
 use serde_json::Value;
@@ -34,7 +37,8 @@ use smol::{Task, Timer, future};
 use test_case::test_case;
 
 use super::Host;
-use super::native::PROJECT;
+use super::native::{PROJECT, open_tab};
+use super::tab_inputs::{SANDBOX_CWD, TAB_SANDBOX};
 use crate::lifecycle::STOP_WITHIN;
 use crate::native::{
     COPY_NOT_SERVED, FORK_ADOPTION_INTENT, LinkControllers, NativeLink, OperationIds, attach,
@@ -62,6 +66,10 @@ const ANSWER_DIVERGED: &str = "a remote tab must hear the answer the host's tab 
 const STATE_DIVERGED: &str = "a remote tab's command must leave the session as the host's tab's";
 const NOT_A_SERVER: &str = "no-such-server";
 const NO_RUN: u64 = 999;
+const NOT_A_TASK: &str = "no-such-task";
+/// A directory the sandbox workspace does not resolve.
+const OUTSIDE_THE_SANDBOX: &str = "elsewhere";
+const NOT_MOVED: &str = "a move the remote workspace refuses leaves the session where it was";
 
 /// The model a remote tab shows, which never runs: the host runs the session.
 struct Shown;
@@ -228,15 +236,60 @@ fn answer_as<T, V: Debug>(
     command: impl FnOnce(ControlReply<T>) -> SessionCommand,
     view: impl FnOnce(T) -> V,
 ) -> String {
+    asked_as(control, |reply| command(reply).into(), view)
+}
+
+/// What `control` answered `request` with, for a request beside the session's commands.
+fn asked<T: Debug>(
+    control: &dyn SessionControl,
+    request: impl FnOnce(ControlReply<T>) -> SessionRequest,
+) -> String {
+    asked_as(control, request, |answered| answered)
+}
+
+fn asked_as<T, V: Debug>(
+    control: &dyn SessionControl,
+    request: impl FnOnce(ControlReply<T>) -> SessionRequest,
+    view: impl FnOnce(T) -> V,
+) -> String {
     let (reply, replied) = ControlReply::channel();
-    control
-        .request(SessionRequest::Command(command(reply)))
-        .expect(NOT_ASKED);
+    control.request(request(reply)).expect(NOT_ASKED);
     let answered = within(replied.recv_async()).expect(NO_ANSWER);
     format!(
         "{:?}",
         answered.map(view).map_err(|error| error.to_string())
     )
+}
+
+/// [`answer`] for a new title, once the host's session announced it: the session answers
+/// before its controllers hear the title.
+fn titled(control: &dyn SessionControl, events: &SessionEvents) -> String {
+    let heard = events.subscribe_envelopes();
+    let answered = answer(control, |reply| SessionCommand::SetTitle {
+        title: SAID.into(),
+        reply,
+    });
+    within(async {
+        while !matches!(
+            heard
+                .recv_sequenced_async()
+                .await
+                .expect(NO_EVENT)
+                .envelope
+                .event,
+            AgentEvent::SessionState(ref change) if matches!(**change, SessionStateChange::Title { .. })
+        ) {}
+    });
+    answered
+}
+
+/// A run of a background task the session never started.
+fn no_task() -> TaskTarget {
+    TaskTarget {
+        task_id: NOT_A_TASK.into(),
+        invocation_id: NOT_A_TASK.into(),
+        generation: 0,
+    }
 }
 
 fn shown_model(model: SessionModel) -> (String, String, bool) {
@@ -330,20 +383,25 @@ fn a_remote_tab_whose_channel_dropped_closes_asks_nothing_more_and_is_never_serv
     });
 }
 
-#[test_case(|control| answer_as(control, |reply| SessionCommand::SetModel { spec: SELECTED_SPEC.into(), reply }, shown_model) ; "model")]
-#[test_case(|control| answer(control, |reply| SessionCommand::SetFast { fast: true, reply }) ; "fast")]
-#[test_case(|control| answer(control, |reply| SessionCommand::SetTitle { title: SAID.into(), reply }) ; "title")]
-#[test_case(|control| answer_as(control, |reply| SessionCommand::Unrevert { reply }, shown_restore) ; "restore")]
-#[test_case(|control| answer(control, |reply| SessionCommand::Aside(AsideRequest::Stop { run_id: NO_RUN, reply })) ; "aside")]
-#[test_case(|control| answer(control, |reply| SessionCommand::Goal(GoalRequest::Clear { reply })) ; "goal")]
-#[test_case(|control| answer(control, |reply| SessionCommand::Autopilot { request: AutopilotRequest::Stop { by: AutopilotStopper::Command }, reply }) ; "autopilot")]
-#[test_case(|control| answer(control, |reply| SessionCommand::CancelRun { target: CancelTarget::Current, reply }) ; "cancel")]
-#[test_case(|control| answer(control, |reply| SessionCommand::Conversation { task_id: None, command: LiveCommand::RetryNow, reply }) ; "conversation")]
-#[test_case(|control| answer(control, |reply| SessionCommand::Queue(QueueRequest::Pause { paused: true, reply })) ; "queue")]
-#[test_case(|control| answer(control, |reply| SessionCommand::Answer { request_id: NOT_A_SERVER.into(), payload: SAID.into(), by: Answerer::User, reply }) ; "answer")]
-#[test_case(|control| answer(control, |reply| SessionCommand::Mcp { command: McpCommand::Reconnect { server: NOT_A_SERVER.into() }, reply }) ; "mcp")]
-#[test_case(|control| answer(control, |reply| SessionCommand::AutomationSignal { signal: SessionSignal::HumanInput, reply }) ; "automation_signal")]
-fn a_remote_tab_hears_the_answer_the_hosts_tab_hears(family: fn(&dyn SessionControl) -> String) {
+#[test_case(|control, _| answer_as(control, |reply| SessionCommand::SetModel { spec: SELECTED_SPEC.into(), reply }, shown_model) ; "model")]
+#[test_case(|control, _| answer(control, |reply| SessionCommand::SetFast { fast: true, reply }) ; "fast")]
+#[test_case(titled ; "title")]
+#[test_case(|control, _| answer_as(control, |reply| SessionCommand::Unrevert { reply }, shown_restore) ; "restore")]
+#[test_case(|control, _| answer(control, |reply| SessionCommand::Aside(AsideRequest::Stop { run_id: NO_RUN, reply })) ; "aside")]
+#[test_case(|control, _| answer(control, |reply| SessionCommand::Goal(GoalRequest::Clear { reply })) ; "goal")]
+#[test_case(|control, _| answer(control, |reply| SessionCommand::Autopilot { request: AutopilotRequest::Stop { by: AutopilotStopper::Command }, reply }) ; "autopilot")]
+#[test_case(|control, _| answer(control, |reply| SessionCommand::CancelRun { target: CancelTarget::Current, reply }) ; "cancel")]
+#[test_case(|control, _| answer(control, |reply| SessionCommand::Conversation { task_id: None, command: LiveCommand::RetryNow, reply }) ; "conversation")]
+#[test_case(|control, _| answer(control, |reply| SessionCommand::Queue(QueueRequest::Pause { paused: true, reply })) ; "queue")]
+#[test_case(|control, _| answer(control, |reply| SessionCommand::Answer { request_id: NOT_A_SERVER.into(), payload: SAID.into(), by: Answerer::User, reply }) ; "answer")]
+#[test_case(|control, _| answer(control, |reply| SessionCommand::Mcp { command: McpCommand::Reconnect { server: NOT_A_SERVER.into() }, reply }) ; "mcp")]
+#[test_case(|control, _| answer(control, |reply| SessionCommand::AutomationSignal { signal: SessionSignal::HumanInput, reply }) ; "automation_signal")]
+#[test_case(|control, _| asked(control, |reply| SessionRequest::Task { target: no_task(), operation: TaskOperation::Kill, reply }) ; "task")]
+#[test_case(|control, _| asked(control, |reply| SessionRequest::Workflow { request: WorkflowRequest::List, reply }) ; "workflow")]
+#[test_case(|control, _| asked(control, |reply| SessionRequest::Automation { request: AutomationRequest::List, reply }) ; "automation")]
+fn a_remote_tab_hears_the_answer_the_hosts_tab_hears(
+    family: fn(&dyn SessionControl, &SessionEvents) -> String,
+) {
     super::isolated(|| {
         let host = Host::for_tabs_with(None, None, STOP_WITHIN, |_| {});
         let client = host.connect();
@@ -351,9 +409,9 @@ fn a_remote_tab_hears_the_answer_the_hosts_tab_hears(family: fn(&dyn SessionCont
         let (opener, _publication) = host_tab(&host, &cwd);
         let (remote, running, serving) = remote_tab(&host, &opener);
 
-        let answered_locally = family(opener.control.as_ref());
+        let answered_locally = family(opener.control.as_ref(), &opener.reads.events);
         let left_locally = host_state(&opener);
-        let answered_remotely = family(remote.control.as_ref());
+        let answered_remotely = family(remote.control.as_ref(), &opener.reads.events);
         let left_remotely = host_state(&opener);
         let let_go = close_all(host, opener, remote, running, serving);
 
@@ -384,5 +442,68 @@ fn a_remote_tab_forks_on_its_host_through_the_hosts_intents() {
         close_all(host, opener, remote, running, serving);
 
         assert!(forked.contains(FORK_ADOPTION_INTENT), "{forked}");
+    });
+}
+
+/// A remote tab's move within the remote workspace its host's session works in resolves there,
+/// as the host's own `cd` does: a directory the workspace resolves moves the session within it,
+/// and one it does not is refused, the session left where it was.
+#[test_case(SANDBOX_CWD, true ; "a_directory_the_workspace_resolves")]
+#[test_case(OUTSIDE_THE_SANDBOX, false ; "one_it_does_not")]
+fn a_remote_tab_moves_within_its_hosts_remote_workspace(cwd: &str, moves: bool) {
+    super::isolated(|| {
+        let host = Host::for_tabs_with(None, None, STOP_WITHIN, |_| {});
+        let client = host.connect();
+        let (project, _script) = client.project(PROJECT);
+        let workspace = TAB_SANDBOX.workspace(&project);
+        let session = StoredSession::new_with_workspace(
+            SELECTED_SPEC,
+            SANDBOX_CWD,
+            workspace.binding.clone(),
+        );
+        let lease =
+            Arc::new(SessionLease::acquire(&StateDir::resolve().unwrap(), session.id).unwrap());
+        let attach = Open::Attach {
+            session: Box::new(session),
+            lease,
+            cwd: project,
+            plan: None,
+        };
+        let tab = TabParams {
+            workspace: Some(workspace),
+            ..TabParams::default()
+        };
+        let opener = open_tab(&host, attach, tab);
+        let _publication = smol::block_on(
+            host.host
+                .publisher()
+                .publish(session_of(&opener), AgentMode::Build),
+        )
+        .unwrap();
+        let (remote, running, serving) = remote_tab(&host, &opener);
+
+        let moved = asked_as(
+            remote.control.as_ref(),
+            |reply| {
+                SessionCommand::Transition {
+                    transition: Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
+                        cwd: cwd.into(),
+                        permissions: PermissionsConfig::default(),
+                    })),
+                    reply,
+                }
+                .into()
+            },
+            drop,
+        );
+        let working_in = opener.reads.events.snapshot().cwd;
+        close_all(host, opener, remote, running, serving);
+
+        assert_eq!(moved.starts_with("Ok"), moves, "{moved}");
+        assert_eq!(
+            working_in.as_deref(),
+            Some(Path::new(SANDBOX_CWD)),
+            "{NOT_MOVED}"
+        );
     });
 }

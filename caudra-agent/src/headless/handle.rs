@@ -20,7 +20,7 @@ use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{PermissionMode, SessionLease, StoredMode};
 use caudra_workflow::{WorkflowError, WorkflowRequest};
-use caudra_workspace::{DirectoryNavigation, WorkspaceSession};
+use caudra_workspace::{DirectoryNavigation, WorkspaceCursor, WorkspaceSession};
 use flume::{Receiver, SendError, Sender, TrySendError};
 #[cfg(debug_assertions)]
 use serde_json::Value;
@@ -104,6 +104,69 @@ use crate::{
     EventSender, GoalHandle, GuidanceOrigin, McpHandle, PromptAdmission, QueueItemId, Replacement,
     SettingsChange, TaskCard, ThinkingConfig,
 };
+
+/// Moves within a session's remote workspace, each resolved from where the workspace stands
+/// when it is asked, as `cd` resolves one.
+#[derive(Clone)]
+pub struct RemoteDirectories(Arc<StdMutex<RemoteWorkspaceState>>);
+
+impl RemoteDirectories {
+    /// The cursor the workspace stands at and the move to `path` from it, with the project
+    /// context the directory there holds.
+    pub async fn resolve(
+        &self,
+        path: &str,
+    ) -> Result<(WorkspaceCursor, RemoteDirectoryChange), String> {
+        let (workspace, stored_binding, features) = {
+            let state = self
+                .0
+                .lock()
+                .map_err(|_| "cd: remote workspace state is unavailable".to_owned())?;
+            (state.session.clone(), state.binding.clone(), state.features)
+        };
+        let path = DirectoryNavigation::new(path)
+            .map_err(|_| "cd: invalid remote workspace path".to_owned())?;
+        let service = workspace
+            .workspace()
+            .services()
+            .read
+            .as_ref()
+            .ok_or_else(|| "cd: remote directory resolution is unavailable".to_owned())?;
+        let resolved = service
+            .navigate_directory(workspace.binding(), workspace.cursor(), &path)
+            .await
+            .map_err(|_| "cd: remote directory could not be resolved".to_owned())?;
+        let display_path = resolved
+            .resource
+            .path
+            .as_ref()
+            .map(ToString::to_string)
+            .ok_or_else(|| "cd: remote directory response is invalid".to_owned())?;
+        let workspace = workspace
+            .with_cursor(resolved)
+            .map_err(|_| "cd: remote directory response is invalid or stale".to_owned())?;
+        let binding = stored_binding
+            .with_cursor(workspace.cursor().clone())
+            .map_err(|_| "cd: remote workspace identity changed".to_owned())?;
+        let context =
+            crate::remote_project_context::load_remote_project_context(&workspace, features)
+                .await
+                .map_err(|_| "cd: remote project context could not be refreshed".to_owned())?;
+        let previous = stored_binding
+            .cursor()
+            .ok_or("cd: remote cursor is unavailable")?
+            .clone();
+        Ok((
+            previous,
+            RemoteDirectoryChange {
+                workspace,
+                binding,
+                context,
+                display_path,
+            },
+        ))
+    }
+}
 
 pub struct InteractiveHandle {
     pub event_rx: NativeSubscription,
@@ -1998,64 +2061,25 @@ impl InteractiveHandle {
         was_engaged
     }
 
+    /// How moves within the session's remote workspace resolve, `None` for a session on this
+    /// machine.
+    pub fn remote_directories(&self) -> Option<RemoteDirectories> {
+        self.remote_workspace.clone().map(RemoteDirectories)
+    }
+
     pub async fn change_remote_directory(&self, path: &str) -> Result<String, String> {
-        let state = self
-            .remote_workspace
-            .as_ref()
-            .ok_or_else(|| "cd: remote workspace is unavailable".to_owned())?;
-        let (workspace, stored_binding, features) = {
-            let state = state
-                .lock()
-                .map_err(|_| "cd: remote workspace state is unavailable".to_owned())?;
-            (state.session.clone(), state.binding.clone(), state.features)
-        };
-        let path = DirectoryNavigation::new(path)
-            .map_err(|_| "cd: invalid remote workspace path".to_owned())?;
-        let service = workspace
-            .workspace()
-            .services()
-            .read
-            .as_ref()
-            .ok_or_else(|| "cd: remote directory resolution is unavailable".to_owned())?;
-        let resolved = service
-            .navigate_directory(workspace.binding(), workspace.cursor(), &path)
-            .await
-            .map_err(|_| "cd: remote directory could not be resolved".to_owned())?;
-        let cwd = resolved
-            .resource
-            .path
-            .as_ref()
-            .map(ToString::to_string)
-            .ok_or_else(|| "cd: remote directory response is invalid".to_owned())?;
-        let workspace = workspace
-            .with_cursor(resolved)
-            .map_err(|_| "cd: remote directory response is invalid or stale".to_owned())?;
-        let binding = stored_binding
-            .with_cursor(workspace.cursor().clone())
-            .map_err(|_| "cd: remote workspace identity changed".to_owned())?;
-        let context =
-            match crate::remote_project_context::load_remote_project_context(&workspace, features)
-                .await
-            {
-                Ok(context) => context,
-                Err(_) => {
-                    return Err("cd: remote project context could not be refreshed".to_owned());
-                }
-            };
+        let (previous, change) = self
+            .remote_directories()
+            .ok_or_else(|| "cd: remote workspace is unavailable".to_owned())?
+            .resolve(path)
+            .await?;
+        let cwd = change.display_path.clone();
         let (reply, response) = ControlReply::channel();
         self.request(
             SessionCommand::Transition {
                 transition: Transition::Rebind(Box::new(WorkspaceRebindTarget::Remote {
-                    previous: stored_binding
-                        .cursor()
-                        .ok_or("cd: remote cursor is unavailable")?
-                        .clone(),
-                    change: Box::new(RemoteDirectoryChange {
-                        workspace,
-                        binding,
-                        context,
-                        display_path: cwd.clone(),
-                    }),
+                    previous,
+                    change: Box::new(change),
                 })),
                 reply,
             }

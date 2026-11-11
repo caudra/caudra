@@ -13,18 +13,19 @@ use caudra_agent::session::control::{
     CancelTarget, ClientImplement, ClientSpend, ControlError, ControlReply, Controller,
     ControllerHold, ForkedSession, GoalRequest, HoldChange, LiveCommand, ModeModel, QueueAdmission,
     QueuePrompt, QueueRequest, QueuedMessage, Restored, SessionCommand, SessionControl,
-    SessionModel, SessionSettings, TaskGuideReceipt, TaskGuideState, Transition, TransitionReceipt,
-    UnsupportedControl,
+    SessionModel, SessionRequest, SessionSettings, TaskGuideReceipt, TaskGuideState, Transition,
+    TransitionReceipt, UnsupportedControl,
 };
 use caudra_agent::session::query::{SessionQuery, ToolsPreviewSelection};
 use caudra_agent::types::Answerer;
 use caudra_agent::{AgentInput, AgentMode, McpCommand, QueueDelivery, SettingsChange};
-use caudra_automation::request::SessionSignal;
+use caudra_automation::request::{AutomationRequest, SessionSignal};
 use caudra_automation::snapshot::PauseSource;
 use caudra_providers::provider::BoxFuture;
 use caudra_providers::{AutopilotMessageKind, AutopilotOrigin, Message};
 use caudra_storage::id::CaudraId;
 use caudra_storage::usage_ledger::LedgerPurpose;
+use caudra_workflow::WorkflowRequest;
 use flume::{Receiver, Sender};
 use smol::future;
 
@@ -43,6 +44,14 @@ pub const UNCOUNTABLE_SPEND: &str =
     "a controller's spend must cost a finite amount of zero or more";
 /// What a continuation answers when its admission ended without saying how.
 pub const CONTINUATION_ENDED: &str = "the continuation ended before it was admitted";
+/// Why a controller may not stop the host's workflow runtime: only the host does.
+pub const HOST_SHUTS_WORKFLOWS: &str = "Only the host shuts its workflow runtime down";
+/// What runs code on the host, before what it names, each held to the link's policy.
+pub const START_WORKFLOW: &str = "Starting workflow";
+pub const RESUME_WORKFLOW: &str = "Resuming workflow run";
+pub const TRUST_WORKFLOW: &str = "Trusting workflow";
+pub const ARM_AUTOMATION: &str = "Arming automation";
+pub const TRUST_AUTOMATION: &str = "Trusting automation";
 
 /// What the host resolves a request's intent into, from its own config and workspace.
 pub type Resolving<T> = BoxFuture<'static, Result<T, String>>;
@@ -60,6 +69,8 @@ pub trait HostIntents: Send + Sync {
         model: Option<String>,
         thinking: Option<String>,
     ) -> Resolving<SettingsChange>;
+    /// Refuses `action`, which runs code on the host, unless the link may run shell commands.
+    fn admit_code(&self, action: &str) -> Result<(), String>;
     /// Runs the fork on the host, answering the session it became.
     fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId>;
     /// Runs `action` of the live buffer `buffer_id` at `row`. False when the host knows no
@@ -252,14 +263,23 @@ impl HostRpc {
         &self,
         command: impl FnOnce(ControlReply<T>) -> SessionCommand,
     ) -> BoxFuture<'static, Result<T, WireControlError>> {
+        let answer = self.answer(|reply| command(reply).into());
+        Box::pin(async move { Ok(answer.await?) })
+    }
+
+    /// What the session answers `request`, as its own front end asks it.
+    fn answer<T: Send + 'static>(
+        &self,
+        request: impl FnOnce(ControlReply<T>) -> SessionRequest,
+    ) -> BoxFuture<'static, Result<T, ControlError>> {
         let (reply, answer) = ControlReply::channel();
-        let sent = self.control.request(command(reply).into());
+        let sent = self.control.request(request(reply));
         Box::pin(async move {
             sent?;
-            Ok(answer
+            answer
                 .recv_async()
                 .await
-                .map_err(|_| ControlError::Closed)??)
+                .map_err(|_| ControlError::Closed)?
         })
     }
 
@@ -282,6 +302,13 @@ impl HostRpc {
 
     fn stamped(&self) -> Option<Controller> {
         Some(self.controller.clone())
+    }
+
+    /// Refuses `action`, when the request runs code on the host, as the link's policy says.
+    fn admit_code(&self, action: Option<String>) -> Result<(), WireControlError> {
+        action
+            .map_or(Ok(()), |action| self.intents.admit_code(&action))
+            .map_err(|message| WireControlError::Refused { message })
     }
 
     /// Resolves `operation`'s intent and hands it to the session.
@@ -384,6 +411,7 @@ impl HostRpc {
                     WireAsideKind::Question => AsidePrompt::Question(ask),
                     WireAsideKind::NewThread => AsidePrompt::NewThread(ask),
                     WireAsideKind::CatchUp => AsidePrompt::CatchUp(ask),
+                    WireAsideKind::Clarify { context } => AsidePrompt::Clarify { ask, context },
                 };
                 let controller = self.stamped();
                 self.ask(
@@ -765,6 +793,46 @@ impl HostRpc {
             WireOperation::Read { read } => Box::pin(future::ready(Ok(WireOutcome::Chunk {
                 chunk: self.chunks.read(&read),
             }))),
+            WireOperation::Task { target, operation } => {
+                let controlling = self.answer(|reply| SessionRequest::Task {
+                    target: target.into(),
+                    operation: operation.into(),
+                    reply,
+                });
+                Box::pin(async move {
+                    Ok(WireOutcome::Task {
+                        card: Box::new(controlling.await?),
+                    })
+                })
+            }
+            WireOperation::Workflow { request } => {
+                if matches!(request, WorkflowRequest::Shutdown) {
+                    return Err(WireControlError::Refused {
+                        message: HOST_SHUTS_WORKFLOWS.into(),
+                    });
+                }
+                self.admit_code(workflow_code(&request))?;
+                let controlling = self.answer(|reply| SessionRequest::Workflow { request, reply });
+                Box::pin(async move {
+                    let result = match controlling.await {
+                        Err(ControlError::Workflow(refused)) => Err(refused),
+                        answered => Ok(answered?),
+                    };
+                    Ok(WireOutcome::Workflow { result })
+                })
+            }
+            WireOperation::Automation { request } => {
+                self.admit_code(automation_code(&request))?;
+                let controlling =
+                    self.answer(|reply| SessionRequest::Automation { request, reply });
+                Box::pin(async move {
+                    let result = match controlling.await {
+                        Err(ControlError::Automation(refused)) => Err(refused),
+                        answered => Ok(answered?),
+                    };
+                    Ok(WireOutcome::Automation { result })
+                })
+            }
         })
     }
 
@@ -862,6 +930,28 @@ impl HostRpc {
     }
 }
 
+/// What `request` is called when it runs code on the host: a start, a resume or a trust.
+fn workflow_code(request: &WorkflowRequest) -> Option<String> {
+    match request {
+        WorkflowRequest::Start(launch) => Some(format!("{START_WORKFLOW} {}", launch.name)),
+        WorkflowRequest::Resume { run_id, .. } => Some(format!("{RESUME_WORKFLOW} {run_id}")),
+        WorkflowRequest::Trust { name, .. } => Some(format!("{TRUST_WORKFLOW} {name}")),
+        _ => None,
+    }
+}
+
+/// What `request` is called when it runs code on the host: an arming, new args arming again,
+/// or a trust.
+fn automation_code(request: &AutomationRequest) -> Option<String> {
+    match request {
+        AutomationRequest::Arm { name, .. } | AutomationRequest::SetArgs { name, .. } => {
+            Some(format!("{ARM_AUTOMATION} {name}"))
+        }
+        AutomationRequest::Trust { name, .. } => Some(format!("{TRUST_AUTOMATION} {name}")),
+        _ => None,
+    }
+}
+
 fn agent_mode(mode: WireSelectedMode) -> AgentMode {
     match mode {
         WireSelectedMode::Build => AgentMode::Build,
@@ -948,6 +1038,7 @@ impl From<WireAgentCommand> for AgentCommand {
             }
             WireAgentCommand::RetryNow => Self::RetryNow,
             WireAgentCommand::CacheWarming { mode } => Self::CacheWarming(mode),
+            WireAgentCommand::PrefixChanged => Self::PrefixChanged,
         }
     }
 }
@@ -979,6 +1070,7 @@ impl From<WireAutomationSignal> for SessionSignal {
 mod tests {
     use std::sync::Arc;
 
+    use caudra_agent::TaskCard;
     use caudra_agent::context::{
         ContextInventory, ContextModel, ContextReadiness, ContextReserve, ContextSnapshot,
         ContextUsage, ContextWindow, RequestPrefix,
@@ -992,6 +1084,9 @@ mod tests {
         TransitionReceipt,
     };
     use caudra_agent::session::query::{BoundPrefix, QueryAnswer, Revisioned};
+    use caudra_automation::request::{AutomationError, AutomationResponse};
+    use caudra_automation::snapshot::ArmOrigin;
+    use caudra_workflow::{LaunchRequest, WorkflowError, WorkflowResponse};
 
     use caudra_agent::tools::ToolAudience;
     use caudra_agent::{
@@ -1012,8 +1107,9 @@ mod tests {
     use caudra_agent::session::session_queue::SessionQueue;
 
     use super::*;
-    use crate::native::rpc::WireRestoreMode;
+    use crate::native::rpc::{WireRestoreMode, WireTaskOperation, WireTaskTarget};
     use crate::native::{OperationLedger, Settled};
+    use crate::policy::RUNS_CODE;
     use crate::test_support::OFFLINE_SPEC;
     use caudra_agent::native::{WireValueChunk, WireValueRef};
 
@@ -1034,6 +1130,12 @@ mod tests {
     const QUERY_REVISION: u64 = 7;
     const PROVIDER: &str = "openai";
     const HOLDS_KEPT: &str = "a dropped link must let go of its attachment's holds";
+    const INVOCATION: &str = "invocation-1";
+    const NAME: &str = "review";
+    const DIGEST: &str = "sha256:ab12";
+    const FORM: &str = "Which branch? [main] [release]";
+    const CODE_RAN: &str = "what runs code reached the session from a capped link";
+    const OTHER_REQUEST: &str = "the operation reached the session as another request";
 
     /// How a session command or queue request reaches a remote controller.
     enum Row {
@@ -1233,7 +1335,10 @@ mod tests {
         }
     }
 
-    struct Intents;
+    /// Resolves as the host would, refusing what runs code when the link is `capped`.
+    struct Intents {
+        capped: bool,
+    }
 
     fn input(prompt: WirePrompt) -> AgentInput {
         AgentInput {
@@ -1300,6 +1405,13 @@ mod tests {
             ready(Ok(SettingsChange::thinking(ThinkingConfig::Off)))
         }
 
+        fn admit_code(&self, action: &str) -> Result<(), String> {
+            match self.capped {
+                true => Err(format!("{action} {RUNS_CODE}")),
+                false => Ok(()),
+            }
+        }
+
         fn adopt_fork(&self, _: ForkedSession) -> Resolving<CaudraId> {
             ready(Err(NO_FORK.into()))
         }
@@ -1347,13 +1459,18 @@ mod tests {
 
     impl Host {
         fn new() -> Self {
+            Self::linked(false)
+        }
+
+        /// A host whose link's policy lets it run code unless `capped`.
+        fn linked(capped: bool) -> Self {
             let (control, session) = SessionController::channel(ControlCapabilities::all());
             let controller = controller();
             let rpc = Arc::new(HostRpc::new(
                 Arc::new(control),
                 controller.clone(),
                 GENERATION,
-                Arc::new(Intents),
+                Arc::new(Intents { capped }),
                 Arc::default(),
                 Arc::new(Held),
             ));
@@ -1923,6 +2040,292 @@ mod tests {
                     "{kind:?} was not answered"
                 );
             }
+        });
+    }
+
+    fn task_card() -> TaskCard {
+        serde_json::from_value(serde_json::json!({
+            "task_id": TASK, "invocation_id": INVOCATION, "call_id": "c", "root_call_id": "c",
+            "label": PROMPT, "state": "killed", "background": true, "mode": "build",
+            "generation": GENERATION, "created_at": 0, "updated_at": 0,
+        }))
+        .expect("a task card reads")
+    }
+
+    /// Sends `operation` from a fresh link, has `answer` answer the request it became, and
+    /// returns what the client got.
+    async fn requested(
+        host: &Host,
+        operation: WireOperation,
+        answer: impl FnOnce(SessionRequest),
+    ) -> WireResult {
+        let link = host.link();
+        let mut ledger = OperationLedger::default();
+        link.requests
+            .send(ledger.begin(operation))
+            .expect("the host listens");
+        answer(
+            host.session
+                .recv_async()
+                .await
+                .expect("the host keeps its control"),
+        );
+        link.replies
+            .recv_async()
+            .await
+            .expect("the host replies")
+            .result
+    }
+
+    /// What the host answers `operation` with when it never reaches the session.
+    async fn refused(host: &Host, operation: WireOperation) -> WireResult {
+        let link = host.link();
+        let mut ledger = OperationLedger::default();
+        link.requests
+            .send(ledger.begin(operation))
+            .expect("the host listens");
+        let result = link
+            .replies
+            .recv_async()
+            .await
+            .expect("the host replies")
+            .result;
+        assert!(host.session.is_empty(), "{CODE_RAN}");
+        result
+    }
+
+    #[test_case(WireTaskOperation::Kill ; "kill")]
+    #[test_case(WireTaskOperation::Promote ; "promote")]
+    fn a_task_operation_reaches_the_session_as_the_run_it_names(operation: WireTaskOperation) {
+        let target = WireTaskTarget {
+            task_id: TASK.into(),
+            invocation_id: INVOCATION.into(),
+            generation: GENERATION,
+        };
+        smol::block_on(async {
+            let host = Host::new();
+            let asked = WireOperation::Task {
+                target: target.clone(),
+                operation,
+            };
+
+            let result = requested(&host, asked, |request| {
+                let SessionRequest::Task {
+                    target: reached,
+                    operation: operated,
+                    reply,
+                } = request
+                else {
+                    panic!("{OTHER_REQUEST}");
+                };
+                assert_eq!(
+                    (
+                        WireTaskTarget::from(reached),
+                        WireTaskOperation::from(operated)
+                    ),
+                    (target, operation)
+                );
+                reply.send(Ok(task_card()));
+            })
+            .await;
+
+            assert_eq!(
+                result,
+                Ok(WireOutcome::Task {
+                    card: Box::new(task_card())
+                })
+            );
+        });
+    }
+
+    #[test_case(Ok(WorkflowResponse::Acked(true)) ; "an_answer")]
+    #[test_case(Err(WorkflowError::UnknownRun { run_id: NAME.into() }) ; "a_typed_refusal")]
+    fn a_workflow_request_answers_as_the_runtime_answered(
+        answered: Result<WorkflowResponse, WorkflowError>,
+    ) {
+        let asked = WorkflowRequest::AckCompletion {
+            run_id: NAME.into(),
+            revision: QUERY_REVISION,
+        };
+        smol::block_on(async {
+            let host = Host::new();
+
+            let result = requested(
+                &host,
+                WireOperation::Workflow {
+                    request: asked.clone(),
+                },
+                |request| {
+                    let SessionRequest::Workflow { request, reply } = request else {
+                        panic!("{OTHER_REQUEST}");
+                    };
+                    assert_eq!(request, asked);
+                    reply.send(answered.clone().map_err(ControlError::Workflow));
+                },
+            )
+            .await;
+
+            assert_eq!(result, Ok(WireOutcome::Workflow { result: answered }));
+        });
+    }
+
+    #[test_case(Ok(AutomationResponse::State { revision: QUERY_REVISION }) ; "an_answer")]
+    #[test_case(Err(AutomationError::UnknownAutomation { name: NAME.into() }) ; "a_typed_refusal")]
+    fn an_automation_request_answers_as_the_runtime_answered(
+        answered: Result<AutomationResponse, AutomationError>,
+    ) {
+        let asked = AutomationRequest::ClearState {
+            name: NAME.into(),
+            expected_revision: QUERY_REVISION,
+        };
+        smol::block_on(async {
+            let host = Host::new();
+
+            let result = requested(
+                &host,
+                WireOperation::Automation {
+                    request: asked.clone(),
+                },
+                |request| {
+                    let SessionRequest::Automation { request, reply } = request else {
+                        panic!("{OTHER_REQUEST}");
+                    };
+                    assert_eq!(request, asked);
+                    reply.send(answered.clone().map_err(ControlError::Automation));
+                },
+            )
+            .await;
+
+            assert_eq!(result, Ok(WireOutcome::Automation { result: answered }));
+        });
+    }
+
+    fn workflow(request: WorkflowRequest) -> WireOperation {
+        WireOperation::Workflow { request }
+    }
+
+    fn automation(request: AutomationRequest) -> WireOperation {
+        WireOperation::Automation { request }
+    }
+
+    /// What runs code on the host needs a link whose policy lets it run shell commands, and a
+    /// capped link hears the request named.
+    #[test_case(workflow(WorkflowRequest::Start(LaunchRequest { name: NAME.into(), args: Value::Null, agent_budget: None })), START_WORKFLOW ; "workflow_start")]
+    #[test_case(workflow(WorkflowRequest::Resume { run_id: NAME.into(), agent_budget: None }), RESUME_WORKFLOW ; "workflow_resume")]
+    #[test_case(workflow(WorkflowRequest::Trust { name: NAME.into(), digest: DIGEST.into() }), TRUST_WORKFLOW ; "workflow_trust")]
+    #[test_case(automation(AutomationRequest::Arm { name: NAME.into(), args: None, origin: ArmOrigin::Manual }), ARM_AUTOMATION ; "automation_arm")]
+    #[test_case(automation(AutomationRequest::SetArgs { name: NAME.into(), args: Value::Null }), ARM_AUTOMATION ; "automation_args_arm_again")]
+    #[test_case(automation(AutomationRequest::Trust { name: NAME.into(), digest: DIGEST.into() }), TRUST_AUTOMATION ; "automation_trust")]
+    fn what_runs_code_needs_a_link_that_may_run_shell_commands(
+        operation: WireOperation,
+        action: &str,
+    ) {
+        smol::block_on(async {
+            let capped = refused(&Host::linked(true), operation.clone()).await;
+            let mut reached = false;
+            requested(&Host::new(), operation, |request| {
+                reached = matches!(
+                    request,
+                    SessionRequest::Workflow { .. } | SessionRequest::Automation { .. }
+                );
+            })
+            .await
+            .ok();
+
+            assert_eq!(
+                capped,
+                Err(WireControlError::Refused {
+                    message: format!("{action} {NAME} {RUNS_CODE}"),
+                })
+            );
+            assert!(reached, "{OTHER_REQUEST}");
+        });
+    }
+
+    #[test]
+    fn no_controller_shuts_the_hosts_workflow_runtime_down() {
+        smol::block_on(async {
+            let result = refused(&Host::new(), workflow(WorkflowRequest::Shutdown)).await;
+
+            assert_eq!(
+                result,
+                Err(WireControlError::Refused {
+                    message: HOST_SHUTS_WORKFLOWS.into(),
+                })
+            );
+        });
+    }
+
+    /// R-V1AMEND: a native client mirrors the question form, so it asks about it as the host's
+    /// own front end does.
+    #[test]
+    fn a_clarification_reaches_the_session_with_its_form_and_asker() {
+        smol::block_on(async {
+            let host = Host::new();
+            let link = host.link();
+            let mut ledger = OperationLedger::default();
+            link.requests
+                .send(ledger.begin(WireOperation::AsideStart {
+                    task_id: None,
+                    kind: WireAsideKind::Clarify {
+                        context: FORM.into(),
+                    },
+                    header: CONTROLLER_LABEL.into(),
+                    prompt: prompt(),
+                }))
+                .expect("the host listens");
+
+            let SessionCommand::Aside(AsideRequest::Start {
+                prompt: AsidePrompt::Clarify { ask, context },
+                controller,
+                reply,
+                ..
+            }) = host.command().await
+            else {
+                panic!("{OTHER_REQUEST}");
+            };
+            reply.send(Ok(AsideAdmission::Busy));
+
+            assert_eq!(
+                (ask.question.text.as_str(), context.as_str()),
+                (PROMPT, FORM)
+            );
+            assert_eq!(controller.as_ref(), Some(&host.controller));
+            assert!(
+                link.replies
+                    .recv_async()
+                    .await
+                    .expect("the host replies")
+                    .result
+                    .is_ok()
+            );
+        });
+    }
+
+    #[test]
+    fn a_changed_prefix_reaches_the_session_as_the_run_command() {
+        smol::block_on(async {
+            let host = Host::new();
+            let link = host.link();
+            let mut ledger = OperationLedger::default();
+            link.requests
+                .send(ledger.begin(WireOperation::Run {
+                    command: WireAgentCommand::PrefixChanged,
+                }))
+                .expect("the host listens");
+
+            let command = host.command().await;
+
+            assert!(
+                matches!(
+                    command,
+                    SessionCommand::Run {
+                        command: AgentCommand::PrefixChanged,
+                        ..
+                    }
+                ),
+                "{OTHER_REQUEST}"
+            );
         });
     }
 }

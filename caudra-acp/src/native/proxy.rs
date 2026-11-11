@@ -7,33 +7,30 @@ use std::sync::Arc;
 
 use caudra_agent::session::SessionEvents;
 use caudra_agent::session::control::{
-    AgentCommand, AsideAdmission, AsidePrompt, AsideRefusal, AsideRequest, AutomationControl,
-    AutomationFuture, AutopilotReceipt, AutopilotRequest, CancelTarget, ControlCapabilities,
-    ControlError, ControlReply, ControllerHold, GoalRequest, HoldChange, LiveCommand, ModeSelected,
-    QueueAdmission, QueueListing, QueueOutcome, QueuePrompt, QueueRequest, QueueWithdrawal,
-    QueuedMessage, Restored, RunControl, SessionCommand, SessionControl, SessionModel,
-    SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget,
-    Transition, TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture,
-    WorkspaceRebindTarget,
+    AgentCommand, AsidePrompt, AsideRequest, AutomationControl, AutomationFuture, AutopilotReceipt,
+    AutopilotRequest, CancelTarget, ControlCapabilities, ControlError, ControlReply,
+    ControllerHold, GoalRequest, HoldChange, LiveCommand, ModeSelected, QueueAdmission,
+    QueueListing, QueueOutcome, QueuePrompt, QueueRequest, QueueWithdrawal, QueuedMessage,
+    Restored, RunControl, SessionCommand, SessionControl, SessionModel, SessionRequest,
+    TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget, Transition,
+    TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
-use caudra_agent::{AgentInput, McpCommand, PromptAdmission, QueueDelivery};
-use caudra_automation::request::{AutomationError, AutomationRequest, SessionSignal};
+use caudra_agent::{AgentInput, McpCommand, PromptAdmission, QueueDelivery, TaskCard};
+use caudra_automation::request::{AutomationRequest, SessionSignal};
 use caudra_automation::snapshot::PauseSource;
-use caudra_workflow::{WorkflowError, WorkflowRequest};
+use caudra_workflow::WorkflowRequest;
 
 use super::answers::{thinking_config, unexpected};
 use super::client::{Asking, Requests};
 use super::rpc::{
     WireAgentCommand, WireAsideKind, WireAutomationSignal, WireAutopilotRequest, WireClientSpend,
-    WireHold, WireImplementOpening, WireMcpCommand, WireOperation, WireOutcome, WirePrompt,
-    WireTransition,
+    WireDocument, WireHold, WireImplementOpening, WireMcpCommand, WireOperation, WireOutcome,
+    WirePrompt, WireTransition,
 };
 
 /// Why a fork is refused, before the session it became: the host forked it and adopted the
 /// fork, and a remote tab does not open it yet.
 pub const FORKED_ON_HOST: &str = "The host forked the session into";
-/// Why a prompt with PDFs attached is refused rather than sent without them.
-pub const DOCUMENTS_NOT_SENT: &str = "A remote session does not take attached PDFs yet";
 
 /// What a remote tab asks of the session its host runs, across the channel `requests` writes
 /// to. Its queue reads come from the session's copy, `events`.
@@ -209,8 +206,8 @@ impl RemoteControl {
                 },
             ),
             SessionCommand::SendInput { input, reply } => self.ask(
-                input_prompt(&input).map(|prompt| Op::QueueSubmit {
-                    prompt,
+                Ok(Op::QueueSubmit {
+                    prompt: input_prompt(&input),
                     admission: PromptAdmission::Queue,
                 }),
                 reply,
@@ -223,7 +220,9 @@ impl RemoteControl {
             ),
             SessionCommand::Compact { reply } => self.ask(Ok(Op::Compact), reply, done),
             SessionCommand::Run { command, reply } => self.ask(
-                wire_command(command).map(|command| Op::Run { command }),
+                Ok(Op::Run {
+                    command: wire_command(command),
+                }),
                 reply,
                 done,
             ),
@@ -332,9 +331,8 @@ impl RemoteControl {
                     AsidePrompt::Question(ask) => (WireAsideKind::Question, ask),
                     AsidePrompt::NewThread(ask) => (WireAsideKind::NewThread, ask),
                     AsidePrompt::CatchUp(ask) => (WireAsideKind::CatchUp, ask),
-                    AsidePrompt::Clarify { .. } => {
-                        reply.send(Ok(AsideAdmission::Refused(AsideRefusal::FrontEndOnly)));
-                        return Ok(());
+                    AsidePrompt::Clarify { ask, context } => {
+                        (WireAsideKind::Clarify { context }, ask)
                     }
                 };
                 let question = ask.question;
@@ -342,6 +340,7 @@ impl RemoteControl {
                     text: question.text,
                     message_id: None,
                     images: inlined(&question.images),
+                    documents: Vec::new(),
                     mentions: question.mentions,
                     commits: question.commits,
                     paste_ranges: Vec::new(),
@@ -421,7 +420,10 @@ impl RemoteControl {
                 reply,
                 ..
             } => self.ask(
-                queue_prompt(prompt).map(|prompt| Op::QueueSubmit { prompt, admission }),
+                Ok(Op::QueueSubmit {
+                    prompt: queue_prompt(prompt),
+                    admission,
+                }),
                 reply,
                 QueueAdmission::try_from,
             ),
@@ -438,10 +440,10 @@ impl RemoteControl {
                 input,
                 reply,
             } => self.ask(
-                input_prompt(&input).map(|prompt| Op::QueueEdit {
+                Ok(Op::QueueEdit {
                     id,
                     expected_revision,
-                    prompt,
+                    prompt: input_prompt(&input),
                 }),
                 reply,
                 flag,
@@ -597,9 +599,6 @@ fn remote_capabilities() -> ControlCapabilities {
             UnsupportedControl::Vacate
                 | UnsupportedControl::ClientState
                 | UnsupportedControl::ResetHistory
-                | UnsupportedControl::Tasks
-                | UnsupportedControl::Workflow
-                | UnsupportedControl::Automation
                 | UnsupportedControl::Query
         )
     })
@@ -618,38 +617,79 @@ impl SessionControl for RemoteControl {
         }
         match request {
             SessionRequest::Command(command) => self.command(command),
-            request => {
-                request.reject(ControlError::Unsupported(capability));
-                Ok(())
-            }
+            SessionRequest::Task {
+                target,
+                operation,
+                reply,
+            } => self.ask(
+                Ok(WireOperation::Task {
+                    target: target.into(),
+                    operation: operation.into(),
+                }),
+                reply,
+                task_card,
+            ),
+            SessionRequest::Workflow { request, reply } => self.ask(
+                Ok(WireOperation::Workflow { request }),
+                reply,
+                |outcome| match outcome {
+                    WireOutcome::Workflow { result } => result.map_err(Into::into),
+                    outcome => unexpected(outcome),
+                },
+            ),
+            SessionRequest::Automation { request, reply } => self.ask(
+                Ok(WireOperation::Automation { request }),
+                reply,
+                |outcome| match outcome {
+                    WireOutcome::Automation { result } => result.map_err(Into::into),
+                    outcome => unexpected(outcome),
+                },
+            ),
         }
     }
 }
 
 impl RunControl for RemoteControl {
     fn run_command(&self, command: AgentCommand) -> Result<(), ControlError> {
-        let command = wire_command(command)?;
         self.requests
-            .submit(WireOperation::Run { command })
+            .submit(WireOperation::Run {
+                command: wire_command(command),
+            })
             .map(drop)
     }
 }
 
 impl TaskControl for RemoteControl {
-    fn task_control(&self, _: TaskTarget, _: TaskOperation) -> TaskFuture {
-        Box::pin(async { Err(ControlError::Unsupported(UnsupportedControl::Tasks)) })
+    fn task_control(&self, target: TaskTarget, operation: TaskOperation) -> TaskFuture {
+        let asking = self.requests.submit(WireOperation::Task {
+            target: target.into(),
+            operation: operation.into(),
+        });
+        Box::pin(async move { task_card(asking?.outcome().await?) })
     }
 }
 
 impl WorkflowControl for RemoteControl {
-    fn workflow_control(&self, _: WorkflowRequest) -> WorkflowFuture {
-        Box::pin(async { Err(WorkflowError::Unavailable) })
+    fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
+        let asking = self.requests.submit(WireOperation::Workflow { request });
+        Box::pin(async move {
+            match asking?.outcome().await? {
+                WireOutcome::Workflow { result } => result,
+                outcome => unexpected(outcome).map_err(Into::into),
+            }
+        })
     }
 }
 
 impl AutomationControl for RemoteControl {
-    fn automation_control(&self, _: AutomationRequest) -> AutomationFuture {
-        Box::pin(async { Err(AutomationError::Unavailable) })
+    fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
+        let asking = self.requests.submit(WireOperation::Automation { request });
+        Box::pin(async move {
+            match asking?.outcome().await? {
+                WireOutcome::Automation { result } => result,
+                outcome => unexpected(outcome).map_err(Into::into),
+            }
+        })
     }
 
     fn automation_signal(&self, signal: SessionSignal) {
@@ -658,6 +698,13 @@ impl AutomationControl for RemoteControl {
                 .requests
                 .submit(WireOperation::AutomationSignal { signal });
         }
+    }
+}
+
+fn task_card(outcome: WireOutcome) -> Result<TaskCard, ControlError> {
+    match outcome {
+        WireOutcome::Task { card } => Ok(*card),
+        outcome => unexpected(outcome),
     }
 }
 
@@ -708,8 +755,8 @@ fn wire_autopilot(request: AutopilotRequest) -> WireAutopilotRequest {
     }
 }
 
-fn wire_command(command: AgentCommand) -> Result<WireAgentCommand, ControlError> {
-    Ok(match command {
+fn wire_command(command: AgentCommand) -> WireAgentCommand {
+    match command {
         AgentCommand::Cancel { run_id } => WireAgentCommand::Cancel { run_id },
         AgentCommand::CancelAll => WireAgentCommand::CancelAll,
         AgentCommand::CancelSubagent { tool_use_id } => {
@@ -717,10 +764,8 @@ fn wire_command(command: AgentCommand) -> Result<WireAgentCommand, ControlError>
         }
         AgentCommand::RetryNow => WireAgentCommand::RetryNow,
         AgentCommand::CacheWarming(mode) => WireAgentCommand::CacheWarming { mode },
-        command @ AgentCommand::PrefixChanged => {
-            return Err(ControlError::Unsupported(command.capability()));
-        }
-    })
+        AgentCommand::PrefixChanged => WireAgentCommand::PrefixChanged,
+    }
 }
 
 /// `command` as a remote controller asks it. A reload and a shutdown are the host's own.
@@ -775,19 +820,18 @@ fn inlined(images: &[caudra_providers::ImageSource]) -> Vec<caudra_providers::Im
     images.iter().map(|image| image.inlined()).collect()
 }
 
-/// What `input` asks, for the host to resolve as its own front end's prompt (C5).
-fn input_prompt(input: &AgentInput) -> Result<WirePrompt, ControlError> {
-    if !input.documents.is_empty() {
-        return Err(ControlError::Failed(DOCUMENTS_NOT_SENT.into()));
-    }
-    Ok(WirePrompt {
+/// What `input` asks, its images and PDFs with their bytes, for the host to resolve as its own
+/// front end's prompt (C5, S5).
+fn input_prompt(input: &AgentInput) -> WirePrompt {
+    WirePrompt {
         text: input.message.clone(),
         message_id: input.message_id,
         images: inlined(&input.images),
+        documents: input.documents.iter().map(WireDocument::from).collect(),
         mentions: input.mentions.clone(),
         commits: input.commits.clone(),
         paste_ranges: Vec::new(),
-    })
+    }
 }
 
 fn queued_prompt(message: QueuedMessage) -> WirePrompt {
@@ -802,15 +846,16 @@ fn queued_prompt(message: QueuedMessage) -> WirePrompt {
         text,
         message_id: None,
         images: inlined(&images),
+        documents: Vec::new(),
         mentions,
         commits,
         paste_ranges,
     }
 }
 
-fn queue_prompt(prompt: QueuePrompt) -> Result<WirePrompt, ControlError> {
+fn queue_prompt(prompt: QueuePrompt) -> WirePrompt {
     match prompt {
-        QueuePrompt::Draft(message) => Ok(queued_prompt(message)),
+        QueuePrompt::Draft(message) => queued_prompt(message),
         QueuePrompt::Prepared(input) => input_prompt(&input),
     }
 }
@@ -833,19 +878,26 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Instant;
 
+    use caudra_agent::AgentMode;
     use caudra_agent::session::control::Leave;
     use caudra_agent::session::query::SessionQuery;
     use caudra_agent::session::snapshot::SessionSnapshot;
+    use caudra_providers::{DocumentSource, ThinkingConfig};
     use caudra_storage::id::CaudraId;
     use flume::Receiver;
     use test_case::test_case;
 
     use super::*;
-    use crate::native::rpc::WireRequest;
+    use crate::native::rpc::{WireRequest, WireTaskOperation};
 
     const QUEUE_REVISION: u64 = 4;
     const SENT: &str = "what a remote tab answers itself must never reach the host";
     const NOT_AT_ONCE: &str = "a remote tab answers this itself, at once";
+    const SAID: &str = "said on the remote tab";
+    const FORM: &str = "the question form as it stands";
+    const DOCUMENT_URL: &str = "media://brief.pdf";
+    const DOCUMENT_NAME: &str = "brief.pdf";
+    const DOCUMENT_BYTES: &str = "JVBERi0xLjQ=";
 
     fn remote(snapshot: SessionSnapshot) -> (RemoteControl, Receiver<WireRequest>) {
         let (requests, sent) = Requests::unserved();
@@ -935,11 +987,6 @@ mod tests {
         "derived_signal"
     )]
     #[test_case(
-        || refusal(|reply| SessionCommand::Run { command: AgentCommand::PrefixChanged, reply }),
-        UnsupportedControl::CacheWarming ;
-        "prefix_changed"
-    )]
-    #[test_case(
         || refusal(|reply| SessionCommand::Query { query: SessionQuery::SubagentHistory, reply }),
         UnsupportedControl::Query ;
         "query"
@@ -978,18 +1025,113 @@ mod tests {
         assert!(sent.is_empty(), "{SENT}");
     }
 
-    #[test]
-    fn a_remote_tab_sends_a_command_as_its_operation_once() {
+    /// A PDF a prompt carries, with its bytes.
+    fn with_document() -> AgentInput {
+        AgentInput {
+            message: SAID.into(),
+            message_id: None,
+            mode: AgentMode::Build,
+            plan: None,
+            images: Vec::new(),
+            documents: vec![DocumentSource {
+                url: DOCUMENT_URL.into(),
+                filename: Some(DOCUMENT_NAME.into()),
+                page_count: 1,
+                stored: None,
+                data: Some(DOCUMENT_BYTES.into()),
+            }],
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            preamble: Vec::new(),
+            thinking: ThinkingConfig::Off,
+            fast: false,
+            prompt: None,
+            resume: false,
+        }
+    }
+
+    fn said_prompt(documents: Vec<WireDocument>) -> WirePrompt {
+        WirePrompt {
+            text: SAID.into(),
+            message_id: None,
+            images: Vec::new(),
+            documents,
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            paste_ranges: Vec::new(),
+        }
+    }
+
+    fn task_target() -> TaskTarget {
+        TaskTarget {
+            task_id: SAID.into(),
+            invocation_id: SAID.into(),
+            generation: 1,
+        }
+    }
+
+    #[test_case(
+        SessionCommand::SetTitle { title: SAID.into(), reply: ControlReply::ignored() }.into(),
+        WireOperation::SetTitle { title: SAID.into() } ;
+        "title"
+    )]
+    #[test_case(
+        SessionCommand::Run { command: AgentCommand::PrefixChanged, reply: ControlReply::ignored() }.into(),
+        WireOperation::Run { command: WireAgentCommand::PrefixChanged } ;
+        "prefix_changed"
+    )]
+    #[test_case(
+        SessionCommand::SendInput { input: Box::new(with_document()), reply: ControlReply::ignored() }.into(),
+        WireOperation::QueueSubmit {
+            prompt: said_prompt(vec![WireDocument {
+                url: DOCUMENT_URL.into(),
+                filename: Some(DOCUMENT_NAME.into()),
+                page_count: 1,
+                data: Some(DOCUMENT_BYTES.into()),
+            }]),
+            admission: PromptAdmission::Queue,
+        } ;
+        "documents"
+    )]
+    #[test_case(
+        SessionCommand::Aside(AsideRequest::Start {
+            task_id: None,
+            prompt: AsidePrompt::Clarify { ask: SAID.into(), context: FORM.into() },
+            controller: None,
+            reply: ControlReply::ignored(),
+        }).into(),
+        WireOperation::AsideStart {
+            task_id: None,
+            kind: WireAsideKind::Clarify { context: FORM.into() },
+            header: SAID.into(),
+            prompt: said_prompt(Vec::new()),
+        } ;
+        "clarify"
+    )]
+    #[test_case(
+        SessionRequest::Task { target: task_target(), operation: TaskOperation::Promote, reply: ControlReply::ignored() },
+        WireOperation::Task { target: task_target().into(), operation: WireTaskOperation::Promote } ;
+        "task"
+    )]
+    #[test_case(
+        SessionRequest::Workflow { request: WorkflowRequest::List, reply: ControlReply::ignored() },
+        WireOperation::Workflow { request: WorkflowRequest::List } ;
+        "workflow"
+    )]
+    #[test_case(
+        SessionRequest::Automation { request: AutomationRequest::List, reply: ControlReply::ignored() },
+        WireOperation::Automation { request: AutomationRequest::List } ;
+        "automation"
+    )]
+    fn a_remote_tab_sends_a_command_as_its_operation_once(
+        request: SessionRequest,
+        operation: WireOperation,
+    ) {
         let (control, sent) = remote(SessionSnapshot::default());
 
-        control
-            .request(SessionRequest::Command(SessionCommand::SetTitle {
-                title: SENT.into(),
-                reply: ControlReply::ignored(),
-            }))
-            .unwrap();
+        control.request(request).unwrap();
 
         let operations: Vec<_> = sent.try_iter().map(|request| request.operation).collect();
-        assert_eq!(operations, [WireOperation::SetTitle { title: SENT.into() }]);
+        assert_eq!(operations, [operation]);
     }
 }

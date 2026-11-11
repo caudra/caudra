@@ -7529,37 +7529,37 @@ mod tests {
     }
 
     /// A question about the waiting form asks in a thread of its own, with
-    /// the form, and only the session's own front end asks one.
-    #[test]
-    fn a_clarification_asks_in_a_thread_of_its_own() {
+    /// the form, from the session's own front end or from a native client
+    /// that mirrors the form across a link (R-V1AMEND: a controller's was
+    /// refused before).
+    #[test_case(false ; "from_the_front_end")]
+    #[test_case(true ; "from_a_native_client")]
+    fn a_clarification_asks_in_a_thread_of_its_own(remote: bool) {
         const CLARIFY: &str = "what does the second option change?";
-        let clarify = || AsidePrompt::Clarify {
-            ask: CLARIFY.into(),
-            context: ASIDE_FORM.into(),
-        };
         smol::block_on(async {
             let session = WorkflowSession::new(false);
             let handle = spawn_after_a_turn(&session).await;
-            let controller = Controller {
+            let controller = remote.then(|| Controller {
                 id: CaudraId::generate(),
                 label: CONTROLLER_LABEL.into(),
-            };
+            });
 
             let main =
                 answered_aside(&handle, None, AsidePrompt::Question(ASIDE_QUESTION.into())).await;
-            let remote = ask_aside(&handle, None, clarify(), Some(&controller));
-            let (run_id, _completion) = aside_started(ask_aside(&handle, None, clarify(), None));
+            let clarify = AsidePrompt::Clarify {
+                ask: CLARIFY.into(),
+                context: ASIDE_FORM.into(),
+            };
+            let (run_id, _completion) =
+                aside_started(ask_aside(&handle, None, clarify, controller.as_ref()));
             let events = aside_events_through(&handle.event_rx, run_id).await;
             let clarified = last_request(&session);
             let back =
                 answered_aside(&handle, None, AsidePrompt::Question(ASIDE_FOLLOW_UP.into())).await;
             shutdown_interactive(handle).await;
 
-            assert!(matches!(
-                remote,
-                AsideAdmission::Refused(AsideRefusal::FrontEndOnly)
-            ));
             let started = started_of(&events, run_id);
+            assert_eq!(started.controller, controller);
             assert!(started.clarifying);
             assert_ne!(started.thread_id, main.thread_id);
             assert!(steps_of(&events, run_id).iter().all(|step| step.clarifying));

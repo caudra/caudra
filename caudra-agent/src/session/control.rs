@@ -592,8 +592,9 @@ pub enum AsidePrompt {
     /// the conversation to catch up on.
     CatchUp(AsideAsk),
     /// A question about the question form waiting on an answer, asked in a
-    /// thread of its own with `context`, the form as it stands. Only the
-    /// session's own front end shows the form, so only it asks one.
+    /// thread of its own with `context`, the form as it stands. Only a front
+    /// end that shows the form asks one: the session's own, or a native
+    /// client across a link, which mirrors it.
     Clarify {
         ask: AsideAsk,
         context: String,
@@ -622,8 +623,6 @@ pub enum AsideRefusal {
     Unreadable(String),
     /// A catch-up over a conversation that holds no prompt yet.
     NothingToCatchUp,
-    /// A controller asked what only the session's own front end asks.
-    FrontEndOnly,
 }
 
 pub enum AsideRequest {

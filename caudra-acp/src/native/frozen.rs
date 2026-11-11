@@ -1,26 +1,33 @@
 //! The native channel's frames and control RPC as native v1 froze them: `wire-v1.json` holds
 //! one sample of every variant of every type the channel carries beside the session's frames,
-//! and each must read back as it is written.
+//! the workflow and automation contracts it carries unchanged among them, and each must read
+//! back as it is written.
 
 use caudra_agent::native::frozen::{assert_every_variant, assert_frozen_version, read_back};
+use caudra_automation::request::{AutomationError, AutomationRequest, AutomationResponse};
+use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowResponse};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 use strum::VariantNames;
 use test_case::test_case;
 
 use super::channel::WireChannelFrame;
 use super::rpc::{
     WireAgentCommand, WireAsideAdmission, WireAsideKind, WireAsideRefusal, WireAutomationSignal,
-    WireAutopilotRequest, WireCancelOutcome, WireChunk, WireControlError, WireGoalAdmission,
-    WireHold, WireMcpCommand, WireOperation, WireOperationStatus, WireOutcome, WireQuery,
-    WireQueryAnswer, WireQueueOutcome, WireQueueRefusal, WireRead, WireReply, WireRequest,
-    WireRestoreMode, WireRestoreOutcome, WireRestoreRefusal, WireTaskGuideState, WireTaskSwitched,
-    WireTransition,
+    WireAutopilotRequest, WireCancelOutcome, WireChunk, WireControlError, WireDocument,
+    WireGoalAdmission, WireHold, WireMcpCommand, WireOperation, WireOperationStatus, WireOutcome,
+    WireQuery, WireQueryAnswer, WireQueueOutcome, WireQueueRefusal, WireRead, WireReply,
+    WireRequest, WireRestoreMode, WireRestoreOutcome, WireRestoreRefusal, WireTaskGuideState,
+    WireTaskOperation, WireTaskSwitched, WireTaskTarget, WireTransition,
 };
 
 const FROZEN: &str = include_str!("wire-v1.json");
 const TAG_FIELDS: [&str; 2] = ["type", "kind"];
+const CONTRACT_TAG: &str = "kind";
+/// A variant no contract names, whose refusal lists the ones it does.
+const UNNAMED: &str = "\u{0}";
+const NAMES_ITS_VARIANTS: &str = "a contract refuses a variant it does not name";
 
 /// The variant `sample` names: its tag field, the key it is the value of, or itself.
 fn variant(sample: &Value) -> Option<&str> {
@@ -36,6 +43,27 @@ fn variant(sample: &Value) -> Option<&str> {
 
 fn every_variant<T: Serialize + DeserializeOwned + VariantNames>(name: &str) {
     assert_every_variant(name, read_back::<T>(FROZEN, name, variant), T::VARIANTS);
+}
+
+/// Every variant a contract serde reads by its `kind` names, as the refusal of an unnamed one
+/// lists them: the contract derives no list of its own.
+fn contract_variants<T: DeserializeOwned>() -> Vec<String> {
+    let refusal = serde_json::from_value::<T>(json!({ CONTRACT_TAG: UNNAMED }))
+        .err()
+        .expect(NAMES_ITS_VARIANTS)
+        .to_string();
+    refusal
+        .split('`')
+        .skip(3)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn every_contract_variant<T: Serialize + DeserializeOwned>(name: &str) {
+    let variants = contract_variants::<T>();
+    let variants: Vec<&str> = variants.iter().map(String::as_str).collect();
+    assert_every_variant(name, read_back::<T>(FROZEN, name, variant), &variants);
 }
 
 fn reads_back<T: Serialize + DeserializeOwned>(name: &str) {
@@ -76,6 +104,15 @@ fn the_frozen_samples_are_this_versions() {
 #[test_case(every_variant::<WireTaskGuideState>, "WireTaskGuideState" ; "wire_task_guide_state")]
 #[test_case(every_variant::<WireTaskSwitched>, "WireTaskSwitched" ; "wire_task_switched")]
 #[test_case(every_variant::<WireCancelOutcome>, "WireCancelOutcome" ; "wire_cancel_outcome")]
+#[test_case(reads_back::<WireDocument>, "WireDocument" ; "wire_document")]
+#[test_case(reads_back::<WireTaskTarget>, "WireTaskTarget" ; "wire_task_target")]
+#[test_case(every_variant::<WireTaskOperation>, "WireTaskOperation" ; "wire_task_operation")]
+#[test_case(every_contract_variant::<WorkflowRequest>, "WorkflowRequest" ; "workflow_request")]
+#[test_case(every_contract_variant::<WorkflowResponse>, "WorkflowResponse" ; "workflow_response")]
+#[test_case(every_contract_variant::<WorkflowError>, "WorkflowError" ; "workflow_error")]
+#[test_case(every_contract_variant::<AutomationRequest>, "AutomationRequest" ; "automation_request")]
+#[test_case(every_contract_variant::<AutomationResponse>, "AutomationResponse" ; "automation_response")]
+#[test_case(every_contract_variant::<AutomationError>, "AutomationError" ; "automation_error")]
 fn every_sample_reads_back_as_frozen(frozen: fn(&str), name: &str) {
     frozen(name);
 }

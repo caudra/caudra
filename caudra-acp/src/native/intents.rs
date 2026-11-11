@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use caudra_agent::headless::Live;
+use caudra_agent::headless::{Live, RemoteDirectories};
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::mentions::{Mention, MentionTarget};
 use caudra_agent::native::BUFFER_CLICK_ACTION;
@@ -17,7 +17,7 @@ use caudra_agent::session::control::{
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::{AgentConfig, AgentInput, ImageSource, SettingsChange};
 use caudra_config::{fail_closed_permissions, try_load_permissions};
-use caudra_providers::ThinkingConfig;
+use caudra_providers::{DocumentSource, ThinkingConfig};
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
 use caudra_storage::media::MediaStore;
@@ -25,7 +25,7 @@ use caudra_storage::thinking::StoredThinking;
 use smol::future;
 
 use super::host::{HostIntents, Resolving};
-use super::rpc::{WirePrompt, WireTransition};
+use super::rpc::{WireDocument, WirePrompt, WireTransition};
 use crate::policy::PolicySource;
 use crate::session::LiveMode;
 
@@ -41,6 +41,8 @@ pub const REMOTE_ON_LOCAL: &str =
     "names a path in a remote workspace, and the session works on the host";
 /// Why an image is refused: it came as a reference to a media store the host does not hold.
 pub const IMAGE_NOT_HELD: &str = "An image reached the host without its bytes";
+/// Why a PDF is refused, after its name: it came without its bytes.
+pub const DOCUMENT_NOT_HELD: &str = "reached the host without its bytes";
 
 /// What only the host's own Lua runs for a controller across a link, never the client's (S3).
 /// The front end that runs the host's plugins supplies it.
@@ -66,6 +68,9 @@ pub(crate) struct NodeSession {
     pub(crate) mode: LiveMode,
     pub(crate) cwd: PathBuf,
     pub(crate) remote: bool,
+    /// How a move within the session's remote workspace resolves, `None` for a session on
+    /// the host.
+    pub(crate) directories: Option<RemoteDirectories>,
     pub(crate) storage: StateDir,
     pub(crate) config: AgentConfig,
     pub(crate) prompt_profiles: Arc<PromptProfileCatalog>,
@@ -93,12 +98,13 @@ impl NodeIntents {
 impl NodeSession {
     /// The input a prompt runs as. The session's own mode, level and speed apply to it as they
     /// do to a prompt the node's own front end drafted. Each mention must name what the session
-    /// reaches on the host, and each image must carry its bytes (S5).
+    /// reaches on the host, and each image and PDF must carry its bytes (S5).
     fn input(&self, prompt: WirePrompt) -> Result<AgentInput, String> {
         let WirePrompt {
             text,
             message_id,
             images,
+            documents,
             mentions,
             commits,
             paste_ranges: _,
@@ -107,6 +113,10 @@ impl NodeSession {
         let images = images
             .into_iter()
             .map(|image| held(image, &media))
+            .collect::<Result<_, _>>()?;
+        let documents = documents
+            .into_iter()
+            .map(document)
             .collect::<Result<_, _>>()?;
         let mentions = mentions
             .into_iter()
@@ -119,7 +129,7 @@ impl NodeSession {
             plan: mode.plan_target(),
             mode,
             images,
-            documents: Vec::new(),
+            documents,
             mentions,
             commits,
             preamble: Vec::new(),
@@ -203,6 +213,29 @@ fn held(mut image: ImageSource, media: &MediaStore) -> Result<ImageSource, Strin
     Err(IMAGE_NOT_HELD.to_owned())
 }
 
+/// The PDF `document` carries, refused without its bytes.
+fn document(document: WireDocument) -> Result<DocumentSource, String> {
+    let WireDocument {
+        url,
+        filename,
+        page_count,
+        data,
+    } = document;
+    let Some(data) = data else {
+        return Err(format!(
+            "{} {DOCUMENT_NOT_HELD}",
+            filename.as_deref().unwrap_or(&url)
+        ));
+    };
+    Ok(DocumentSource {
+        url,
+        filename,
+        page_count,
+        stored: None,
+        data: Some(data.into()),
+    })
+}
+
 /// Resolves `resolve` off the caller's executor, as it reads the file system.
 fn unblocked<T: Send + 'static>(
     resolve: impl FnOnce() -> Result<T, String> + Send + 'static,
@@ -239,9 +272,24 @@ impl HostIntents for NodeIntents {
         })))
     }
 
+    /// A move within a remote workspace resolves there, as the host's own `cd` resolves it.
+    /// The link's roots name directories on the host, so they hold no move there.
     fn transition(&self, transition: WireTransition) -> Resolving<Transition> {
-        let (session, policy) = (Arc::clone(&self.session), self.policy.clone());
-        unblocked(move || session.transition_to(transition, policy.as_ref()))
+        match (transition, self.session.directories.clone()) {
+            (WireTransition::Rebind { cwd }, Some(directories)) => Box::pin(async move {
+                let (previous, change) = directories.resolve(&cwd.to_string_lossy()).await?;
+                Ok(Transition::Rebind(Box::new(
+                    WorkspaceRebindTarget::Remote {
+                        previous,
+                        change: Box::new(change),
+                    },
+                )))
+            }),
+            (transition, _) => {
+                let (session, policy) = (Arc::clone(&self.session), self.policy.clone());
+                unblocked(move || session.transition_to(transition, policy.as_ref()))
+            }
+        }
     }
 
     fn settings_change(
@@ -251,6 +299,12 @@ impl HostIntents for NodeIntents {
     ) -> Resolving<SettingsChange> {
         let models = self.session.models.clone();
         Box::pin(async move { models.change(model, thinking).await })
+    }
+
+    fn admit_code(&self, action: &str) -> Result<(), String> {
+        self.policy
+            .as_ref()
+            .map_or(Ok(()), |policy| policy().connection.admit_code(action))
     }
 
     fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId> {
@@ -277,10 +331,13 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{LOCAL_ON_REMOTE, NOT_ON_HOST, reached};
+    use super::{DOCUMENT_NOT_HELD, LOCAL_ON_REMOTE, NOT_ON_HOST, document, reached};
+    use crate::native::rpc::WireDocument;
 
     const HELD: &str = "held.rs";
     const MISSING: &str = "missing.rs";
+    const DOCUMENT_URL: &str = "media://brief.pdf";
+    const DOCUMENT_BYTES: &str = "JVBERi0xLjQ=";
 
     fn mention(path: &str) -> Mention {
         Mention {
@@ -307,5 +364,26 @@ mod tests {
             answered,
             refused.map_or_else(|| Ok(mention(path)), |why| Err(format!("@{path} {why}")))
         );
+    }
+
+    /// A PDF runs with the bytes it came with, and one that came without them is refused by
+    /// its name, or its address when it has none: the controller's media store means nothing
+    /// on the host.
+    #[test_case(Some(DOCUMENT_BYTES), None, Ok(DOCUMENT_BYTES.to_owned()) ; "with_its_bytes")]
+    #[test_case(None, Some(HELD), Err(format!("{HELD} {DOCUMENT_NOT_HELD}")) ; "named_without_its_bytes")]
+    #[test_case(None, None, Err(format!("{DOCUMENT_URL} {DOCUMENT_NOT_HELD}")) ; "unnamed_without_its_bytes")]
+    fn a_document_runs_only_with_its_bytes(
+        data: Option<&str>,
+        filename: Option<&str>,
+        expected: Result<String, String>,
+    ) {
+        let held = document(WireDocument {
+            url: DOCUMENT_URL.into(),
+            filename: filename.map(str::to_owned),
+            page_count: 1,
+            data: data.map(str::to_owned),
+        });
+
+        assert_eq!(held.map(|held| held.data.unwrap().to_string()), expected);
     }
 }

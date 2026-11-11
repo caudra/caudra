@@ -235,7 +235,6 @@ impl From<WireAsideRefusal> for AsideRefusal {
             WireAsideRefusal::NoConversation => Self::NoConversation,
             WireAsideRefusal::Unreadable { detail } => Self::Unreadable(detail),
             WireAsideRefusal::NothingToCatchUp => Self::NothingToCatchUp,
-            WireAsideRefusal::FrontEndOnly => Self::FrontEndOnly,
         }
     }
 }
@@ -551,7 +550,6 @@ mod tests {
                     detail: DETAIL.into(),
                 },
                 WireAsideRefusal::NothingToCatchUp,
-                WireAsideRefusal::FrontEndOnly,
             ],
             "type",
         );
@@ -561,7 +559,7 @@ mod tests {
                 WireAsideAdmission::Busy,
                 WireAsideAdmission::Unready,
                 WireAsideAdmission::Refused {
-                    refusal: WireAsideRefusal::FrontEndOnly,
+                    refusal: WireAsideRefusal::NothingToCatchUp,
                 },
             ],
             "type",

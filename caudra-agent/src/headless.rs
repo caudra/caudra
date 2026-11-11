@@ -149,7 +149,7 @@ mod run_loop;
 #[cfg(test)]
 mod test_support;
 
-pub use handle::InteractiveHandle;
+pub use handle::{InteractiveHandle, RemoteDirectories};
 pub use params::{HeadlessParams, TabRuntime};
 
 /// Bytes of a run's report or result carried into the next prompt.
