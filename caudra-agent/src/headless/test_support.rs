@@ -1648,12 +1648,24 @@ pub(super) async fn defer_goal_check_past_an_empty_pick(
     responses: &flume::Sender<StreamResponse>,
     child: &str,
 ) -> (flume::Sender<StreamResponse>, Receiver<()>, String) {
+    defer_goal_check_past_an_empty_pick_after(session, handle, responses, child, async {}).await
+}
+
+/// [`defer_goal_check_past_an_empty_pick`], doing `while_running` once the run started.
+pub(super) async fn defer_goal_check_past_an_empty_pick_after(
+    session: &AutomatedSession,
+    handle: &InteractiveHandle,
+    responses: &flume::Sender<StreamResponse>,
+    child: &str,
+    while_running: impl Future<Output = ()>,
+) -> (flume::Sender<StreamResponse>, Receiver<()>, String) {
     const NEWS_NEVER_PICKED: &str =
         "the run's end never reached the automations through a pick that runs nothing";
     let tasks = handle.background.as_ref().expect(NO_RUNTIME);
     handle.goal.set(GOAL).unwrap();
     handle.queue.prompt(prompt(PROMPT)).unwrap();
     session.session.started.recv_async().await.unwrap();
+    while_running.await;
     let child = background_child(tasks, child).await;
     let (held, release) = handle.pick_hold.arm();
     responses.send(text_answer()).unwrap();

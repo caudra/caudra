@@ -1318,7 +1318,8 @@ impl InteractiveHandle {
     /// session has, else a new one, selected as [`Self::set_mode`] selects it. Without
     /// `permission_mode`, the session keeps the one it has. A move to another mode leaves the
     /// session on the model `model` names. The record binds the plan
-    /// picked at once, so a return to plan before any run revises the same plan.
+    /// picked at once, so a return to plan before any run revises the same plan. A tab's own
+    /// pick, which keeps the model, names `named` for the runs it does not prompt.
     pub fn select_mode(
         &self,
         mode: StoredMode,
@@ -1333,6 +1334,9 @@ impl InteractiveHandle {
         let workspace = self.remote_workspace_session();
         let session_id = self.session_id.to_string();
         let selecting = self.mode_selector();
+        if model == ModeModel::Kept {
+            route.named_plan.store(Some(Arc::new(named.clone())));
+        }
         let moving = (model == ModeModel::Remembered)
             .then(|| self.remembered_model(mode))
             .flatten()

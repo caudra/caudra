@@ -7809,16 +7809,6 @@ impl App {
         )
     }
 
-    /// The mode the goal's next run drafts in: its kickoff in the mode selected, as the prompt it
-    /// stands for would, and a check-in in the mode in force.
-    pub(crate) fn goal_run_mode(&self) -> AgentMode {
-        if self.state.goal.kickoff_pending() {
-            self.agent_mode()
-        } else {
-            self.execution_agent_mode()
-        }
-    }
-
     /// The goal waits on an outside change, and its check-in is still to come.
     pub(crate) fn goal_waits(&self) -> bool {
         self.state

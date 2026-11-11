@@ -2561,7 +2561,8 @@ pub enum AdoptionPolicy {
     #[default]
     Immediate,
     /// As a tab selects: a selection calls off nothing, the runs a person starts take it up,
-    /// and runs nobody prompted keep the mode in force.
+    /// and runs nobody prompted keep the mode in force. A tab names its plan in every prompt
+    /// it sends.
     Deferred,
 }
 
@@ -2569,6 +2570,9 @@ pub enum AdoptionPolicy {
 struct InteractiveModeRoute {
     policy: AdoptionPolicy,
     mode: ArcSwapOption<AgentMode>,
+    /// The plan a tab named last, in a prompt it sent or a mode it picked, which the runs it
+    /// does not prompt plan in. Unset until it names one, when they plan in the record's.
+    named_plan: ArcSwapOption<Option<PlanTarget>>,
     admission: Mutex<()>,
     turn: Mutex<()>,
     /// A mode change a run is still finishing under, adopted once it ends.

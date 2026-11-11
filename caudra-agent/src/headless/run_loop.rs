@@ -41,11 +41,11 @@ use super::{
     adopt_mode, announce_goal, announce_host, automatic_input, cancel_on_stop, cancel_session_run,
     completion_messages, count_autopilot_continuation, goal_kickoff_input, implement_message,
     lock_selected, messaging_eligible, owe_save, peer_name, prepare_background_transition,
-    publish_stored_permissions, record_aside_spend, record_keeper, record_subagent_autopilot_spend,
-    record_subagent_goal_usage, resting_continuation, restored_cost, routed_mode,
-    serve_host_events, session_permissions, session_save, session_title, session_vars,
-    settle_saved_delivery, start_background, start_interrupted, store_run, stored_selection,
-    until_due,
+    publish_stored_permissions, record_aside_spend, record_keeper, record_plan,
+    record_subagent_autopilot_spend, record_subagent_goal_usage, resting_continuation,
+    restored_cost, routed_mode, serve_host_events, session_permissions, session_save,
+    session_title, session_vars, settle_saved_delivery, start_background, start_interrupted,
+    store_run, stored_selection, until_due,
 };
 #[cfg(debug_assertions)]
 use super::{PickHold, Refusable, refused};
@@ -163,6 +163,26 @@ fn adopt_conversation_route(
         },
         moved,
     );
+}
+
+/// The plan a run nobody prompted plans in: the one a tab named last, else the one the record
+/// binds. A tab that named none yet plans in the one it opened on, which an older record names
+/// by its path alone.
+async fn unprompted_plan(
+    route: &InteractiveModeRoute,
+    store: &Mutex<Option<SessionStore>>,
+) -> Option<PlanTarget> {
+    let deferred = route.policy == AdoptionPolicy::Deferred;
+    if let Some(named) = deferred.then(|| route.named_plan.load_full()).flatten() {
+        return (*named).clone();
+    }
+    let store = store.lock().await;
+    let meta = &store.as_ref()?.session.meta;
+    if deferred {
+        record_plan(meta)
+    } else {
+        meta.plan_target.as_ref().map(PlanTarget::from)
+    }
 }
 
 pub(super) async fn spawn_prepared_session(
@@ -992,9 +1012,8 @@ pub(super) async fn spawn_prepared_session(
                 _render_host,
                 _swaps_ended,
                 _answers,
-                client_plan: params.tab.client_plan,
-                client_mode: params.tab.client_mode,
                 client_implement: params.tab.client_implement,
+                goal_gate: params.tab.goal_gate,
                 client_automations: params.tab.client_automations,
                 answer_rx,
                 agent_tx,
@@ -1255,9 +1274,9 @@ struct RunLoop<StartAt> {
     _render_host: Option<RenderHost>,
     _swaps_ended: SwapsEnded,
     _answers: CloseAnswers,
-    client_plan: Option<Arc<ArcSwapOption<PlanTarget>>>,
-    client_mode: Option<Arc<ArcSwapOption<AgentMode>>>,
     client_implement: Option<Arc<ArcSwapOption<ClientImplement>>>,
+    /// The front end that holds the goal's runs until it first spoke.
+    goal_gate: Option<CaudraId>,
     client_automations: Option<Arc<ClientAutomations>>,
     answer_rx: Arc<AnswerBroker>,
     agent_tx: Sender<Envelope>,
@@ -1383,7 +1402,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             NextInput::Closed => return ControlFlow::Break(Cut::Close),
             NextInput::PauseLifted => return ControlFlow::Break(Cut::NextTurn),
             NextInput::GoalKickoff => {
-                self.kick_off_goal();
+                self.kick_off_goal().await;
                 return ControlFlow::Break(Cut::NextTurn);
             }
             NextInput::Stop => {
@@ -1605,8 +1624,8 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
     async fn wait_for_pick(&self) -> (NextInput, Option<ArmedRun>, u64) {
         let Self {
             queue_rx,
-            client_mode,
             client_implement,
+            goal_gate,
             client_automations,
             automation_rewake,
             automation_wake_rx,
@@ -1649,12 +1668,8 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             last_run,
             ..
         } = self;
-        // A client that names the mode its goal runs draft in holds them until it did.
-        let goal_mode_ready = || {
-            client_mode
-                .as_ref()
-                .is_none_or(|mode| mode.load().is_some())
-        };
+        // A tab holds its goal's runs until it put its mode in force.
+        let goal_mode_ready = || goal_gate.is_none_or(|gate| session_queue.heard_from(gate));
         // What the scheduler weighs between runs: none is running, and
         // none waits on a person.
         let admitted = |input: AutomaticInput| {
@@ -2043,7 +2058,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                             session_queue,
                             closed,
                             || queue_tx.controller_paused(),
-                            // A goal's run also waits for the client to name its mode.
+                            // A goal's run also waits for the tab to put its mode in force.
                             || session_queue.automatic_held() || !goal_mode_ready(),
                             // Until the swap behind the boundary the client opened last
                             // is taken up, no run starts, and a boundary opened before
@@ -2140,17 +2155,22 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
     }
 
     /// Queues the first run a goal set while the session was busy owes.
-    fn kick_off_goal(&self) {
+    async fn kick_off_goal(&self) {
+        let deferred = self.mode_route.policy == AdoptionPolicy::Deferred;
+        let plan = if deferred {
+            unprompted_plan(&self.mode_route, &self.store).await
+        } else {
+            None
+        };
         let _dispatch = self.queue_tx.lock_dispatch();
         if let Some(active) = self.goal.snapshot().filter(|active| active.kickoff_pending) {
             let mut kickoff = goal_kickoff_input(&active.condition);
-            if let Some(mode) = self.client_goal_mode() {
-                kickoff.mode = mode;
-                kickoff.plan = self
-                    .client_plan
-                    .as_ref()
-                    .and_then(|plan| plan.load_full())
-                    .map(|plan| (*plan).clone());
+            // A tab drafts the kickoff in the mode selected, as the prompt it stands for: the
+            // queue routes it to the one picked, and before any pick it is the one in force.
+            // It plans in the plan the tab named last.
+            if deferred {
+                kickoff.mode = AgentMode::clone(&self.assembler.shared_mode().load());
+                kickoff.plan = plan;
             }
             // A removal that fenced the queue since leaves the kickoff owed for
             // when the session stays.
@@ -2970,7 +2990,6 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         automatic: bool,
     ) {
         let Self {
-            client_plan,
             mode_route,
             prompted_plan,
             selected,
@@ -2990,29 +3009,20 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             input.thinking.clone_from(&selected.reasoning.thinking);
             input.fast = selected.reasoning.fast;
         }
-        // A client that holds the plan names it in every input it sends, and publishes
-        // it for the runs it sends none for.
-        if input.plan.is_none() {
-            match &client_plan {
-                Some(plan) if automatic => {
-                    input.plan = plan.load_full().map(|plan| (*plan).clone());
-                }
-                Some(_) => {}
-                None => {
-                    if let Some(store) = &*store.lock().await {
-                        input.plan = store
-                            .session
-                            .meta
-                            .plan_target
-                            .as_ref()
-                            .map(PlanTarget::from);
-                    }
-                }
-            }
+        // A tab names its plan in every prompt it sends, and a run nobody prompted takes the one
+        // it named last.
+        let deferred = mode_route.policy == AdoptionPolicy::Deferred;
+        if input.plan.is_none() && (automatic || !deferred) {
+            input.plan = unprompted_plan(mode_route, store).await;
         }
         if !automatic {
             *continuation = Some((input.mode.clone(), input.thinking.clone(), input.fast));
             prompted_plan.store(input.plan.clone().map(Arc::new));
+            if deferred {
+                mode_route
+                    .named_plan
+                    .store(Some(Arc::new(input.plan.clone())));
+            }
         }
         for queued in batched.iter_mut() {
             queued.mode.clone_from(&input.mode);
@@ -3517,14 +3527,6 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         *run_id += 1;
     }
 
-    /// A client's mode for its goal's runs.
-    fn client_goal_mode(&self) -> Option<AgentMode> {
-        self.client_mode
-            .as_ref()
-            .and_then(|mode| mode.load_full())
-            .map(|mode| (*mode).clone())
-    }
-
     /// Stops the session's work, drains its agents and saves the session for the last time.
     async fn shut_down(mut self, event_forwarder: Task<()>, host_relay: Option<Task<()>>) {
         // Automations stop first, so no firing outlives the work it may have started, and
@@ -3687,16 +3689,16 @@ mod tests {
         TITLE_NEVER_ARRIVED, TURN_NEVER_ENDED, WATCHER, WorkflowSession, admit_background_child,
         assistant, autopilot_params, await_control, background_child, barrier, child,
         claimed_texts, command, commit_pick, control_handle, controller, controller_pick,
-        defer_goal_check_past_an_empty_pick, displayed, enable, ended_events,
-        enforce_test_permission, eof, finished, fired_on, firing, fork_now, goal_met, group_member,
-        hand_over, hand_settings, hold_requests, kicks_off, last_request_texts, logged_goals,
-        mentions, message_body, next_selection, notice, pending_permission, permission_manager,
-        picked, picked_selection, plan_ready, prompt, queue_request, run_ended, run_turn,
-        select_plan, sender, server_config, server_name, session_id, set_goal,
-        shutdown_interactive, state_changes, status_after_shutdown, store_in, stored_selection,
-        submit_interrupt, tab_session, text_answer, told, tool_done, transition, trust_and_start,
-        turn_events, turn_run_id, unoffered_call, user_texts, vacate_async, wait_for_run,
-        wait_for_turn, within,
+        defer_goal_check_past_an_empty_pick, defer_goal_check_past_an_empty_pick_after, displayed,
+        enable, ended_events, enforce_test_permission, eof, finished, fired_on, firing, fork_now,
+        goal_met, group_member, hand_over, hand_settings, hold_requests, kicks_off,
+        last_request_texts, logged_goals, mentions, message_body, next_selection, notice,
+        pending_permission, permission_manager, picked, picked_selection, plan_ready, prompt,
+        queue_request, run_ended, run_turn, select_plan, sender, server_config, server_name,
+        session_id, set_goal, shutdown_interactive, state_changes, status_after_shutdown, store_in,
+        stored_selection, submit_interrupt, tab_session, text_answer, told, tool_done, transition,
+        trust_and_start, turn_events, turn_run_id, unoffered_call, user_texts, vacate_async,
+        wait_for_run, wait_for_turn, within,
     };
     use crate::headless::{SessionStore, SubmissionRefusal, Submitting};
     use crate::mcp::start_with_config;
@@ -3720,7 +3722,7 @@ mod tests {
         RecoveredQueue, RestoreMode, RestoreOutcome, RestoreRefusal, SessionCommand,
         SessionControl, SessionSettings, TaskGuideReceipt, TaskGuideState, TaskSwitched,
     };
-    use crate::session::goal::GOAL_SUBMISSION_ERR;
+    use crate::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
     use crate::session::peer_steward::PeerHold;
     use crate::session::persist::{SessionWriter, turn_usage};
     use crate::session::restore_guard::{RestoreGuard, SiblingHold};
@@ -3728,7 +3730,7 @@ mod tests {
     use crate::session::session_queue::drafted_input;
     use crate::session::transition::{BoundarySwap, SwapRuntimes};
     use crate::session::turn::PromptSlotSource;
-    use crate::session::{ClientAutomations, NativeSubscription, SessionEvent};
+    use crate::session::{ClientAutomations, NativeSubscription, PlanEntry, SessionEvent};
     use crate::session_fork::{BeforePrompt, last_prompt};
     #[cfg(unix)]
     use crate::tools::WORKFLOW_TOOL_NAME;
@@ -8411,6 +8413,138 @@ mod tests {
                     .any(|text| text.contains(crate::prompt::PLAN_MODE_MARKER)),
                 "{IN_FORCE}"
             );
+        });
+    }
+
+    async fn stop_tasks(handle: &InteractiveHandle) {
+        let tasks = handle.background.as_ref().expect(NO_RUNTIME);
+        tasks.stop().await.unwrap();
+    }
+
+    /// When a tab's selection reaches its session against the goal's runs.
+    #[derive(Clone, Copy, Debug)]
+    enum GoalRunOwed {
+        /// A check-in owed by a run that ended after the selection.
+        CheckinAfterTheSelection,
+        /// A check-in owed by a run that ended before the selection.
+        CheckinBeforeTheSelection,
+        /// The kickoff of a goal set after the selection.
+        Kickoff,
+    }
+
+    /// A tab's session drafts a goal's runs in the mode they stand for: a check-in in the mode
+    /// in force, and a kickoff in the one selected, as the prompt it stands for is.
+    #[cfg(unix)]
+    #[test_case(StoredMode::Build, GoalRunOwed::CheckinAfterTheSelection; "checkin_applied_build")]
+    #[test_case(StoredMode::Plan, GoalRunOwed::CheckinAfterTheSelection; "checkin_applied_plan")]
+    #[test_case(StoredMode::Build, GoalRunOwed::CheckinBeforeTheSelection; "checkin_actual_build")]
+    #[test_case(StoredMode::Plan, GoalRunOwed::CheckinBeforeTheSelection; "checkin_actual_plan")]
+    #[test_case(StoredMode::Build, GoalRunOwed::Kickoff; "kickoff_from_build")]
+    #[test_case(StoredMode::Plan, GoalRunOwed::Kickoff; "kickoff_from_plan")]
+    fn a_tabs_goal_run_drafts_in_the_mode_it_stands_for(in_force: StoredMode, owed: GoalRunOwed) {
+        const GOAL_RUN_MODE: &str = "a goal's run must draft in the mode it stands for";
+        const CHILD: &str = "goal-mode-child";
+        let selected = match in_force {
+            StoredMode::Build => StoredMode::Plan,
+            StoredMode::Plan => StoredMode::Build,
+        };
+        smol::block_on(async {
+            let mut session = AutomatedSession::new();
+            session.session.tab.mode_adoption = AdoptionPolicy::Deferred;
+            session.session.tab.plan_entry = PlanEntry::Keep;
+            std::fs::set_permissions(
+                session.session.state_dir.persistent_path(),
+                Permissions::from_mode(PRIVATE_DIRECTORY_MODE),
+            )
+            .unwrap();
+            session.script(COURIER, &[ARMED_TRIGGER], &[], &message_body());
+            let (responses, rx) = flume::unbounded();
+            *session.session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn(AutomationsConfig::default()).await;
+            let select = |mode| {
+                let selecting = command(&handle, move |reply| SessionCommand::SetMode {
+                    mode,
+                    plan: None,
+                    model: ModeModel::Kept,
+                    reply,
+                });
+                async move { selecting.await.unwrap().mode }
+            };
+            let in_force = select(in_force).await;
+
+            let selected = match owed {
+                GoalRunOwed::CheckinAfterTheSelection => {
+                    let (mode, picked) = flume::bounded(1);
+                    let _child = defer_goal_check_past_an_empty_pick_after(
+                        &session,
+                        &handle,
+                        &responses,
+                        CHILD,
+                        async { mode.send(select(selected).await).unwrap() },
+                    )
+                    .await;
+                    stop_tasks(&handle).await;
+                    picked.recv().unwrap()
+                }
+                GoalRunOwed::CheckinBeforeTheSelection => {
+                    let _child =
+                        defer_goal_check_past_an_empty_pick(&session, &handle, &responses, CHILD)
+                            .await;
+                    let selected = select(selected).await;
+                    stop_tasks(&handle).await;
+                    selected
+                }
+                GoalRunOwed::Kickoff => {
+                    handle.queue.prompt(prompt(PROMPT)).unwrap();
+                    session.session.started.recv_async().await.unwrap();
+                    let selected = select(selected).await;
+                    goal_admission::admit(&handle.goal, None, GOAL, true).unwrap();
+                    responses.send(text_answer()).unwrap();
+                    wait_for_turn(&handle.event_rx).await;
+                    selected
+                }
+            };
+            responses.send(text_answer()).unwrap();
+            responses.send(goal_met()).unwrap();
+            within(GOAL_RUN_MODE, wait_for_turn(&handle.event_rx)).await;
+            let drafted = AgentMode::clone(&handle.shares().execution_mode.load());
+            eof(handle).await;
+
+            let expected = match owed {
+                GoalRunOwed::Kickoff => selected,
+                _ => in_force,
+            };
+            assert_eq!(drafted, expected, "{GOAL_RUN_MODE}");
+        });
+    }
+
+    /// Before any pick, a tab's kickoff drafts in the mode in force: the one the tab opened in.
+    #[test]
+    fn a_tabs_kickoff_before_any_pick_drafts_in_the_mode_in_force() {
+        const KICKOFF_MODE: &str =
+            "a tab's kickoff before any pick must draft in the mode in force";
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                mode_adoption: AdoptionPolicy::Deferred,
+                plan_entry: PlanEntry::Keep,
+                ..TabRuntime::default()
+            });
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn(false).await;
+            handle
+                .shares()
+                .execution_mode
+                .store(Arc::new(AgentMode::ReadOnly));
+
+            goal_admission::admit(&handle.goal, None, GOAL, true).unwrap();
+            responses.send(text_answer()).unwrap();
+            responses.send(goal_met()).unwrap();
+            within(KICKOFF_MODE, wait_for_turn(&handle.event_rx)).await;
+            let drafted = AgentMode::clone(&handle.shares().execution_mode.load());
+            shutdown_interactive(handle).await;
+
+            assert_eq!(drafted, AgentMode::ReadOnly, "{KICKOFF_MODE}");
         });
     }
 

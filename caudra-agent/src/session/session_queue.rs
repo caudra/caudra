@@ -4,7 +4,7 @@
 //! that run is dropped at the next claim, as the TUI drops what waited behind
 //! a cancelled run.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -97,6 +97,8 @@ struct AutomaticGates {
     ready: HashMap<CaudraId, bool>,
     /// The run that started last, which a controller must have heard of to let the next go.
     started: Option<u64>,
+    /// Every controller that ever said, withdrawn or not.
+    heard: HashSet<CaudraId>,
 }
 
 impl AutomaticGates {
@@ -633,11 +635,17 @@ impl SessionQueue {
     pub fn allow_automatic_runs(&self, controller: CaudraId, ready: bool, heard: Option<u64>) {
         let mut gates = lock(&self.automatic_gates);
         let ready = ready && heard >= gates.started;
+        gates.heard.insert(controller);
         let previous = gates.ready.insert(controller, ready);
         drop(gates);
         if ready && previous != Some(true) {
             self.sender.wake_dispatch();
         }
+    }
+
+    /// Whether `controller` ever said whether runs nobody prompted may go.
+    pub fn heard_from(&self, controller: CaudraId) -> bool {
+        lock(&self.automatic_gates).heard.contains(&controller)
     }
 
     /// Whether a gating controller holds the next run nobody prompted: by what it said of

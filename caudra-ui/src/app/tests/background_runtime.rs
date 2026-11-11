@@ -13,19 +13,20 @@ use caudra_agent::headless::PickHold;
 use caudra_agent::restart::NUDGE_OPEN;
 use caudra_agent::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotRequest, ContinuationOutcome,
-    ControlCapabilities, ControlError, ControlReply, GoalAdmission, GoalRequest, QueueControl,
-    QueueLane, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, RunControl, SessionCommand,
-    SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState,
-    TaskOperation, TaskTarget, WorkflowControl, WorkflowFuture,
+    ControlCapabilities, ControlError, ControlReply, GoalAdmission, GoalRequest, ModeModel,
+    QueueControl, QueueLane, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, RunControl,
+    SessionCommand, SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt,
+    TaskGuideState, TaskOperation, TaskTarget, WorkflowControl, WorkflowFuture,
 };
 use caudra_agent::session::transition::Swap;
 use caudra_agent::session::{BacklogLimits, NativeSubscription, SessionEvent, SessionStateChange};
+use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::tools::native::task::configure_background;
 use caudra_agent::types::{AutopilotEvent, BACKGROUND_EVENT_RUN_ID, HOST_EVENT_RUN_ID};
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
-    AgentConfig, AgentEvent, DoneReason, Envelope, PromptAdmission, QueueItemId, SessionMailbox,
-    SubagentHistoryStore, SubagentInfo, TaskCard, TaskProvenance,
+    AgentConfig, AgentEvent, DoneReason, Envelope, GoalHandle, PromptAdmission, QueueItemId,
+    SessionMailbox, SubagentHistoryStore, SubagentInfo, TaskCard, TaskProvenance,
 };
 use caudra_agent::{BatchToolStatus, SubagentActivity, ToolDoneEvent, ToolOutput};
 use caudra_automation::event::StartedBy;
@@ -2598,6 +2599,270 @@ fn a_reopened_goal_whose_wait_is_over_checks_in_in_the_tabs_mode() {
         assert!(planning, "{CHECKIN_MISSED}");
         assert!(!app.goal_checkin_due(), "{CHECKIN_MISSED}");
         assert!(app.state.goal.wait().is_none(), "{CHECKIN_MISSED}");
+    }));
+}
+
+const HANDED_OFF_PLAN_READ: &str =
+    "a run nobody prompted after a Clear-and-Implement must plan in no plan";
+const GUIDANCE_PLAN_LOST: &str =
+    "guidance after a Clear-and-Implement names the plan the tab's last prompt named";
+const CONTINUATION_PLAN_LOST: &str =
+    "a task continued after a Clear-and-Implement reads the plan the tab's last prompt named";
+const GUIDANCE: &str = "Check the parser's error path too.";
+const PROMPTED_PLAN_UNREAD: &str =
+    "a run nobody prompted plans in the plan the tab's last prompt named";
+const REMOTE_PICK_MOVED_PLAN: &str =
+    "a controller's set_mode on a published tab leaves the plan unprompted runs plan in";
+const OPENED_PLAN_UNREAD: &str =
+    "a run nobody prompted in a reopened tab reads the plan the tab opened on";
+
+/// Owes the session's goal a check-in: a goal whose wait is over, as a reopened tab finds it.
+fn owe_a_checkin(app: &App) {
+    let mut meta = app.state.session.meta.clone();
+    meta.active_goal = Some(Box::new(StoredActiveGoal {
+        goal: 1,
+        set_at_ms: 0,
+        condition: GOAL_CONDITION.into(),
+        evaluations: 1,
+        elapsed_ms: 0,
+        usage: StoredTokenUsage::default(),
+        last_verdict: Some(StoredGoalVerdict::NotMet),
+        last_reason: None,
+        wait: Some(StoredGoalWait {
+            attempt: 1,
+            until_ms: 0,
+        }),
+        kickoff_pending: false,
+    }));
+    app.state.goal.adopt(&GoalHandle::from_meta(&meta));
+}
+
+/// Hands the tab's plan to a session of its own, as a Clear-and-Implement does, and puts the
+/// pick that leaves the tab in force.
+async fn hand_off_plan(app: &mut App, handles: &AgentHandles) {
+    app.consume_plan();
+    let mode = app.mode_pick.take().unwrap();
+    let plan = app.state.plan.target();
+    select_mode_in(app, handles, mode.into(), plan, ModeModel::Kept).await;
+}
+
+/// Runs a prompt that names the tab's drafted plan to its end, without letting a run nobody
+/// prompted go.
+async fn prompt_in_the_plan(
+    app: &mut App,
+    handles: &AgentHandles,
+    requests: &flume::Receiver<Request>,
+) {
+    submit(app, handles, PARENT);
+    let request = requests.recv_async().await.unwrap();
+    let prompted = answer(app, handles, request, FINAL).await;
+    read_until_ended(app, handles, prompted).await;
+    let_next_turn_go(handles).await;
+}
+
+#[test]
+fn a_goal_checkin_after_a_plan_handoff_plans_in_no_plan() {
+    smol::block_on(bounded(async {
+        let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, draft_plan);
+        prompt_in_the_plan(&mut app, &handles, &requests).await;
+        hand_off_plan(&mut app, &handles).await;
+        owe_a_checkin(&app);
+
+        handles.allow_automatic_runs(&app);
+        let request = requests.recv_async().await.unwrap();
+        let checkin = mentions(&request, &caudra_agent::goal_wait_message(GOAL_CONDITION));
+        let request = read_plan(request, &requests).await;
+        let read = mentions(&request, PLAN_TEXT);
+        answer(&mut app, &handles, request, WOKEN).await;
+
+        assert!(checkin, "{CHECKIN_MISSED}");
+        assert!(!read, "{HANDED_OFF_PLAN_READ}");
+    }));
+}
+
+#[test]
+fn guidance_after_a_plan_handoff_names_the_last_prompted_plan() {
+    smol::block_on(bounded(async {
+        let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, draft_plan);
+        let drafted = app.state.plan.target();
+        prompt_in_the_plan(&mut app, &handles, &requests).await;
+        hand_off_plan(&mut app, &handles).await;
+        let (steer, _steered) = caudra_agent::steering_queue();
+        handles
+            .events
+            .publish(Envelope {
+                event: AgentEvent::TextDelta { text: CHILD.into() },
+                subagent: Some(SubagentInfo {
+                    steer_tx: Some(steer.clone()),
+                    ..subagent_info(TASK, TASK)
+                }),
+                run_id: 0,
+                task: None,
+                workflow: None,
+            })
+            .unwrap();
+
+        let (reply, receipt) = ControlReply::channel();
+        app.session_runtime
+            .as_ref()
+            .unwrap()
+            .request(
+                SessionCommand::GuideTask {
+                    task_id: TASK.into(),
+                    message: message(GUIDANCE),
+                    interrupt: false,
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+        let state = receipt.recv_async().await.unwrap().unwrap().state;
+        let guided: Vec<_> = steer
+            .drain()
+            .into_iter()
+            .map(|(_, input)| input.plan)
+            .collect();
+
+        assert!(matches!(state, TaskGuideState::LiveSubagent));
+        assert!(drafted.is_some());
+        assert_eq!(guided, vec![drafted], "{GUIDANCE_PLAN_LOST}");
+    }));
+}
+
+#[test]
+fn a_task_continued_after_a_plan_handoff_reads_the_last_prompted_plan() {
+    smol::block_on(bounded(async {
+        let (app, handles, history, requests, tab) = live_app_with(true, |_| {}, draft_plan);
+        let mut fixture = Fixture::launched(app, handles, history, requests, tab).await;
+        let task = fixture.fail_child().await;
+        hand_off_plan(&mut fixture.app, &fixture.handles).await;
+
+        let (reply, receipt) = ControlReply::channel();
+        fixture
+            .app
+            .session_runtime
+            .as_ref()
+            .unwrap()
+            .request(
+                SessionCommand::GuideTask {
+                    task_id: task.task_id.clone(),
+                    message: message(RETRY_TASK),
+                    interrupt: false,
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+        let state = receipt.recv_async().await.unwrap().unwrap().state;
+        let request = fixture.requests.recv_async().await.unwrap();
+        let request = read_plan(request, &fixture.requests).await;
+        let read = mentions(&request, PLAN_TEXT);
+        request.reply.send(final_response()).unwrap();
+
+        assert!(matches!(state, TaskGuideState::Continuing { .. }));
+        assert!(read, "{CONTINUATION_PLAN_LOST}");
+        fixture.close().await;
+    }));
+}
+
+#[test]
+fn a_goal_checkin_after_the_tab_prompts_in_a_plan_again_plans_in_it() {
+    smol::block_on(bounded(async {
+        let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, draft_plan);
+        prompt_in_the_plan(&mut app, &handles, &requests).await;
+        hand_off_plan(&mut app, &handles).await;
+        draft_plan(&mut app);
+        prompt_in_the_plan(&mut app, &handles, &requests).await;
+        owe_a_checkin(&app);
+
+        handles.allow_automatic_runs(&app);
+        let request = requests.recv_async().await.unwrap();
+        let checkin = mentions(&request, &caudra_agent::goal_wait_message(GOAL_CONDITION));
+        let request = read_plan(request, &requests).await;
+        let read = mentions(&request, PLAN_TEXT);
+        answer(&mut app, &handles, request, WOKEN).await;
+
+        assert!(checkin, "{CHECKIN_MISSED}");
+        assert!(read, "{PROMPTED_PLAN_UNREAD}");
+    }));
+}
+
+/// Has the tab's runtime select `mode`, in `plan` if it names one and on the model `model`
+/// names, and shows what it selected.
+async fn select_mode_in(
+    app: &mut App,
+    handles: &AgentHandles,
+    mode: StoredMode,
+    plan: Option<PlanTarget>,
+    model: ModeModel,
+) {
+    let (reply, receipt) = ControlReply::channel();
+    handles.forward(SessionCommand::SetMode {
+        mode,
+        plan,
+        model,
+        reply,
+    });
+    let selected = receipt.recv_async().await.unwrap().unwrap();
+    app.adopt_mode_selected(&selected.mode);
+}
+
+#[test]
+fn a_controllers_set_mode_on_a_published_tab_keeps_the_plan_unprompted_runs_plan_in() {
+    smol::block_on(bounded(async {
+        let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, draft_plan);
+        prompt_in_the_plan(&mut app, &handles, &requests).await;
+        select_mode_in(
+            &mut app,
+            &handles,
+            StoredMode::Plan,
+            None,
+            ModeModel::Remembered,
+        )
+        .await;
+        owe_a_checkin(&app);
+
+        handles.allow_automatic_runs(&app);
+        let request = requests.recv_async().await.unwrap();
+        let checkin = mentions(&request, &caudra_agent::goal_wait_message(GOAL_CONDITION));
+        let request = read_plan(request, &requests).await;
+        let read = mentions(&request, PLAN_TEXT);
+        answer(&mut app, &handles, request, WOKEN).await;
+
+        assert!(checkin, "{CHECKIN_MISSED}");
+        assert!(read, "{REMOTE_PICK_MOVED_PLAN}");
+    }));
+}
+
+#[test]
+fn a_run_nobody_prompted_in_a_reopened_tab_reads_the_plan_it_opened_on() {
+    smol::block_on(bounded(async {
+        let (mut app, handles, _history, requests, _tab) = live_app_with(
+            false,
+            |_| {},
+            |app| {
+                draft_plan(app);
+                let path = app
+                    .state
+                    .plan
+                    .path()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                let meta = &mut app.state.session_mut().meta;
+                meta.plan_path = Some(path);
+                meta.plan_target = None;
+            },
+        );
+
+        handles.allow_automatic_runs(&app);
+        SessionMailbox::notify(app.state.session.id, MAIL.into(), true).unwrap();
+        let request = requests.recv_async().await.unwrap();
+        let request = read_plan(request, &requests).await;
+        let read = mentions(&request, PLAN_TEXT);
+        answer(&mut app, &handles, request, WOKEN).await;
+
+        assert!(read, "{OPENED_PLAN_UNREAD}");
     }));
 }
 
