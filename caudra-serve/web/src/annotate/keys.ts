@@ -54,6 +54,7 @@ export const EDITOR_KEYS = [
   { id: "tool-pen", label: "Pen", group: "Tools", keys: ["p", "7"] },
   { id: "tool-text", label: "Label", group: "Tools", keys: ["t", "8"] },
   { id: "tool-marker", label: "Numbered marker", group: "Tools", keys: ["m"] },
+  { id: "tool-eraser", label: "Eraser", group: "Tools", keys: ["e", "0"] },
   { id: "constrain", label: "Square box, 15° arrow, straight move", group: "Tools", keys: ["shift+drag"] },
   { id: "pick-color", label: "Color: press S, then Q, W, E or R", group: "Style", keys: ["s"] },
   { id: "size-down", label: "Smaller", group: "Style", keys: ["mod+shift+<"] },

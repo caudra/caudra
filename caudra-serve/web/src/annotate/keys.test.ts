@@ -11,6 +11,7 @@ test.each<[string, KeyboardEventInit, boolean, EditorAction | null]>([
   ["AZERTY digits go by the key's place", { key: "é", code: "Digit2" }, false, "tool-rect"],
   ["V and 1 select", { key: "1", code: "Digit1" }, false, "tool-select"],
   ["M places markers", { key: "m", code: "KeyM" }, false, "tool-marker"],
+  ["0 erases", { key: "0", code: "Digit0" }, false, "tool-eraser"],
   ["Alt+R is no tool key", { key: "r", code: "KeyR", altKey: true }, false, null],
   ["Shift+R is no tool key", { key: "R", code: "KeyR", shiftKey: true }, false, null],
   ["Ctrl+Z undoes off a Mac", { key: "z", code: "KeyZ", ctrlKey: true }, false, "undo"],

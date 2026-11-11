@@ -1,5 +1,6 @@
 import type { ComponentType, ReactNode } from "react"
 import {
+  BrushCleaningIcon,
   EraserIcon,
   HashIcon,
   KeyboardIcon,
@@ -25,14 +26,15 @@ import {
 import { COLOR_KEYS, MAC, ariaKeys, editorKey, keyLabel, keysOf, keyTitle, shortcutText, type EditorAction } from "./keys"
 import { MARK_COLORS, MARK_SIZES, type MarkColor, type MarkSizeName, type MarkStyle, type Tool } from "./marks"
 
-export type EditorTool = Tool | "select"
+export type EditorTool = Tool | "select" | "eraser"
 const TOOLS: { tool: EditorTool; action: EditorAction; Icon: ComponentType }[] = [
   { tool: "select", action: "tool-select", Icon: MousePointer2Icon },
   { tool: "rect", action: "tool-rect", Icon: SquareIcon },
   { tool: "arrow", action: "tool-arrow", Icon: MoveUpRightIcon },
   { tool: "pen", action: "tool-pen", Icon: PencilIcon },
   { tool: "text", action: "tool-text", Icon: TypeIcon },
-  { tool: "marker", action: "tool-marker", Icon: HashIcon }
+  { tool: "marker", action: "tool-marker", Icon: HashIcon },
+  { tool: "eraser", action: "tool-eraser", Icon: EraserIcon }
 ]
 export const TOOL_ACTIONS = Object.fromEntries(TOOLS.map(({ tool, action }) => [action, tool])) as Partial<
   Record<EditorAction, EditorTool>
@@ -185,7 +187,7 @@ export function Toolbar({
         <Trash2Icon />
       </ActionButton>
       <ActionButton action="clear" run={onClear}>
-        <EraserIcon />
+        <BrushCleaningIcon />
       </ActionButton>
       <span className="annotate-help-button">
         <ActionButton action="help" run={onHelp}>

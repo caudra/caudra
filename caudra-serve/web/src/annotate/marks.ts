@@ -272,6 +272,17 @@ export function grabAt(
   return index < 0 ? null : { index, handle: "move" }
 }
 
+/** The marks within `reach` of the path from `from` to `to`, which an eraser drag touches. The path
+ * is sampled every `reach` image pixels, so a fast drag still catches a thin stroke. */
+export function marksAlong(list: Mark[], from: Point, to: Point, reach: number, image: Size, measure: Measure): number[] {
+  const steps = Math.max(1, Math.ceil(distance(from, to) / reach))
+  const samples = Array.from({ length: steps + 1 }, (_, step) => ({
+    x: from.x + ((to.x - from.x) * step) / steps,
+    y: from.y + ((to.y - from.y) * step) / steps
+  }))
+  return list.flatMap((mark, index) => (samples.some((point) => hits(mark, point, reach, image, measure)) ? [index] : []))
+}
+
 const within = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value))
 
 /** How far `marks` can move by `dx` and `dy` together before one of them leaves the image. */
@@ -331,6 +342,7 @@ export function dragMark(mark: Mark, handle: Handle, from: Point, to: Point, ima
 
 /** `list` without the marks at `indices`. Markers count down past removed ones to close the gaps. */
 export function removeMarks(list: Mark[], indices: number[]): Mark[] {
+  if (!indices.length) return list
   const removed = indices.flatMap((index) => (list[index]?.kind === "marker" ? [list[index].n] : []))
   return list
     .filter((_, index) => !indices.includes(index))

@@ -264,6 +264,22 @@ test("Shift draws a square and moves a mark along one axis", async () => {
   expect(view.confirmed()).toEqual([{ kind: "rect", color: "red", size: "medium", x: 160, y: 100, width: 100, height: 100 }])
 })
 
+test("the eraser takes every mark a drag touches in one step, and markers count down", async () => {
+  const marker = (n: number, place = n): Mark => ({
+    kind: "marker",
+    color: "red",
+    size: "medium",
+    at: { x: place * 100, y: 100 },
+    n
+  })
+  const view = await mount([marker(1), marker(2), marker(3)])
+  view.key(view.canvas, { key: "e", code: "KeyE" })
+  view.drag([70, 70], [120, 70])
+  expect(view.confirmed()).toEqual([marker(1, 3)])
+  view.click(view.button("Undo"))
+  expect(view.confirmed()).toEqual([marker(1), marker(2), marker(3)])
+})
+
 test("tool keys switch tools", async () => {
   const view = await mount()
   const pressed = () => document.querySelector('[aria-label="Tools"] [aria-pressed="true"]')?.getAttribute("aria-label")

@@ -14,6 +14,7 @@ import {
   extendMark,
   grabAt,
   markSize,
+  marksAlong,
   marksInBox,
   moveMarks,
   nextMarker,
@@ -169,6 +170,11 @@ describe("select", () => {
   test("copies of a mark at the image's edge stay inside it", () => {
     const edge: Mark = { ...box, x: SIZE.width - box.width }
     expect(duplicateMarks([edge], [0], 10, SIZE).list[1]).toEqual({ ...edge, y: box.y + 10 })
+  })
+
+  test("an eraser drag catches a thin stroke it crosses between its ends, and nothing it misses", () => {
+    const stroke: Mark = { kind: "pen", color: "red", size: "small", points: [{ x: 500, y: 0 }, { x: 500, y: 800 }] }
+    expect(marksAlong([box, stroke], { x: 400, y: 400 }, { x: 600, y: 400 }, REACH, SIZE, measure)).toEqual([1])
   })
 
   test.each<[string, Box, number[]]>([

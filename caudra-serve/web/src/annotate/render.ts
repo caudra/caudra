@@ -29,6 +29,7 @@ const SELECTION_FILL = "rgba(255, 255, 255, 0.15)"
 /** The selection outline's width and dash, in units of a handle's radius. */
 const SELECTION_LINE_RADII = 0.3
 const SELECTION_DASH_RADII = 1
+const ERASED_ALPHA = 0.3
 
 /** An image as the composer holds it: base64 data and its type. */
 export type Picture = { mimeType: string; data: string }
@@ -87,15 +88,17 @@ export function drawSelectionBox(context: CanvasRenderingContext2D, box: Box, ha
   context.restore()
 }
 
-/** Draws `list` over `image`, in its pixels. The editor and the exported image share it. */
-export function drawMarks(context: CanvasRenderingContext2D, list: Mark[], image: Size) {
+/** Draws `list` over `image`, in its pixels. The editor and the exported image share it. The marks
+ * at `faded` show faintly, as the eraser is about to take them. */
+export function drawMarks(context: CanvasRenderingContext2D, list: Mark[], image: Size, faded: number[] = []) {
   context.save()
   context.lineCap = "round"
   context.lineJoin = "round"
   context.shadowColor = HALO
-  for (const mark of list) {
+  for (const [index, mark] of list.entries()) {
     const { stroke, head, marker, font } = markSize(image, mark.size)
     const { fill, ink } = MARK_COLORS[mark.color]
+    context.globalAlpha = faded.includes(index) ? ERASED_ALPHA : 1
     context.lineWidth = stroke
     context.shadowBlur = stroke
     context.strokeStyle = fill

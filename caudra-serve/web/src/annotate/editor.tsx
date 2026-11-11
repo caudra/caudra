@@ -16,6 +16,7 @@ import {
   duplicateMarks,
   extendMark,
   grabAt,
+  marksAlong,
   marksInBox,
   moveMarks,
   nextMarker,
@@ -50,13 +51,14 @@ const NUDGE_DIRECTIONS: Record<string, Point> = {
 /** Where keys belong to something other than the editor: text fields and the Size menu. */
 const OWN_KEYS = 'input, textarea, [role="menu"]'
 
-/** What a press that is still down is doing: drawing a mark, dragging marks or a handle, or
- * spanning a selection box that adds to the marks `kept` selected. A Shift+press on a selected mark
+/** What a press that is still down is doing: drawing a mark, dragging marks or a handle, spanning
+ * a selection box that adds to the marks `kept` selected, or erasing. A Shift+press on a selected mark
  * that never moves takes it out of the selection (`deselect`). */
 type Gesture = { id: number; from: Point } & (
   | { kind: "draw"; mark: Mark }
   | { kind: "drag"; grab: Grab; indices: number[]; to: Point; constrained: boolean; deselect: boolean }
   | { kind: "box"; kept: number[]; to: Point }
+  | { kind: "erase"; last: Point; erased: number[] }
 )
 type Drag = Extract<Gesture, { kind: "drag" }>
 type SelectionBox = Extract<Gesture, { kind: "box" }>
@@ -138,7 +140,8 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
     const handle = HANDLE_RADIUS_PX * scale()
     drawing.clearRect(0, 0, bitmap.width, bitmap.height)
     drawing.drawImage(bitmap, 0, 0)
-    drawMarks(drawing, typing?.index == null ? shown : shown.toSpliced(typing.index, 1), bitmap)
+    const erased = gesture?.kind === "erase" ? gesture.erased : []
+    drawMarks(drawing, typing?.index == null ? shown : shown.toSpliced(typing.index, 1), bitmap, erased)
     drawSelection(drawing, selected.map((index) => shown[index]), bitmap, handle)
     if (gesture?.kind === "box") drawSelectionBox(drawing, spanned(gesture.from, gesture.to), handle)
   }, [bitmap, list, gesture, selected, typing?.index])
@@ -386,6 +389,10 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
                   setSelected(picked)
                   setStyle({ color: list[grab.index].color, size: list[grab.index].size })
                   setGesture({ kind: "drag", id, from: point, to: point, grab, indices: picked, constrained: false, deselect })
+                } else if (tool === "eraser") {
+                  event.currentTarget.setPointerCapture(id)
+                  const erased = marksAlong(list, point, point, reach(touch), bitmap, measureWith(drawing))
+                  setGesture({ kind: "erase", id, from: point, last: point, erased })
                 } else if (tool === "marker") add({ kind: "marker", ...style, at: point, n: nextMarker(list) })
                 else if (list.length >= MAX_MARKS) toast.error(TOO_MANY_MARKS)
                 else {
@@ -399,7 +406,14 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
                 if (gesture.kind === "draw")
                   setGesture({ ...gesture, mark: drawnTo(gesture.mark, gesture.from, point, event.shiftKey, bitmap) })
                 else if (gesture.kind === "drag") setGesture({ ...gesture, to: point, constrained: event.shiftKey })
-                else {
+                else if (gesture.kind === "erase") {
+                  const drawing = context()
+                  const touched = drawing
+                    ? marksAlong(list, gesture.last, point, reach(event.pointerType === "touch"), bitmap, measureWith(drawing))
+                    : []
+                  const erased = [...gesture.erased, ...touched.filter((index) => !gesture.erased.includes(index))]
+                  setGesture({ ...gesture, last: point, erased })
+                } else {
                   setGesture({ ...gesture, to: point })
                   setSelected(boxed(gesture, point, bitmap))
                 }
@@ -417,7 +431,8 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
                   const moved = to.x !== gesture.from.x || to.y !== gesture.from.y
                   if (moved && drawn(next[gesture.grab.index])) change(next)
                   else if (!moved && gesture.deselect) setSelected(selected.filter((index) => index !== gesture.grab.index))
-                } else if (point) setSelected(boxed(gesture, point, bitmap))
+                } else if (gesture.kind === "erase") change(removeMarks(list, gesture.erased))
+                else if (point) setSelected(boxed(gesture, point, bitmap))
               }}
               onPointerCancel={() => setGesture(null)}
               onDoubleClick={(event) => {
