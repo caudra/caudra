@@ -7,6 +7,7 @@ import { oneDarkHighlightStyle } from "@codemirror/theme-one-dark"
 import { getNonce } from "get-nonce"
 
 import { watchEditorSelection } from "@/chat/cite-source"
+import { conflictMarkers } from "./conflict-markers"
 import { minimap, minimapHighlight } from "./minimap"
 import { useMinimap } from "./minimap-setting"
 import { editorKeymap, multiCursor } from "./multi-cursor"
@@ -73,7 +74,7 @@ export default function CodeEditor(props: Props) {
           ".cm-selectionMatch": { backgroundColor: "color-mix(in srgb, var(--primary) 12%, transparent)" },
           "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground": { backgroundColor: "color-mix(in srgb, var(--primary) 25%, transparent)" },
           "&.cm-focused": { outline: "none" },
-        }), syntax.of([]), minimapSlot.of([]), stickyScroll,
+        }), syntax.of([]), minimapSlot.of([]), stickyScroll, conflictMarkers,
       ],
     }) })
     view.current = editor
