@@ -10,7 +10,8 @@ import type { FileDiff } from "@/workbench/schema"
 import { EDIT, FOLDS, MOVES, type Fixture } from "./fixtures"
 import { PREVIEW_DELAY, useLiveStructure } from "./live"
 import type { DiffStructure, HunkRef } from "./model"
-import DiffView, { UPDATING, type DiffViewProps } from "./view"
+import { EVEN_SHARE, SIDES_KEY, sidesShare, WHOLE } from "./split-setting"
+import DiffView, { RESIZE_SIDES, UPDATING, type DiffViewProps } from "./view"
 
 const PATH = "lib.rs"
 const STALE = "stale reply"
@@ -20,6 +21,7 @@ const STYLES = new URL("./diff.css", import.meta.url)
 const RULE = /([^{}]+)\{([^{}]*)\}/g
 const BACKGROUND = /background:([^;]*)/
 const SEE_THROUGH = /transparent|none/
+const KEPT_SHARE = 30
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -30,6 +32,7 @@ const mounted: Root[] = []
 
 afterEach(() => {
   jest.useRealTimers()
+  localStorage.removeItem(SIDES_KEY)
   for (const root of mounted.splice(0)) act(() => root.unmount())
   document.body.replaceChildren()
 })
@@ -218,4 +221,17 @@ test("changed lines tint without hiding the selection CodeMirror draws beneath t
     .map(([, , body]) => BACKGROUND.exec(body)![1])
   expect(tints.length).toBeGreaterThan(0)
   for (const tint of tints) expect(tint).toMatch(SEE_THROUGH)
+})
+
+test("split sides open at the share the last drag of their handle kept", async () => {
+  localStorage.setItem(SIDES_KEY, String(KEPT_SHARE))
+  const { container } = await view(EDIT, { split: true })
+  expect(container.querySelector('[role="separator"]')?.getAttribute("aria-label")).toBe(RESIZE_SIDES)
+  const shares = [...container.querySelectorAll<HTMLElement>("[data-panel]")].map(panel => Number(panel.style.flexGrow))
+  expect(shares).toEqual([KEPT_SHARE, WHOLE - KEPT_SHARE])
+})
+
+test.each([["unset", null], ["not a number", "wide"], ["nothing", "0"], ["everything", "100"]])("a kept share of %s opens even", (_, kept) => {
+  if (kept !== null) localStorage.setItem(SIDES_KEY, kept)
+  expect(sidesShare()).toBe(EVEN_SHARE)
 })

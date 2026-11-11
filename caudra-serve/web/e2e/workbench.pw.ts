@@ -21,6 +21,10 @@ const STICKY_GAP_LINES = 10
 const STICKY_HEADERS = ["mod outer {", "impl Thing {", "fn method(&self) {"]
 const UNTRACKED = "src/app/fresh.ts"
 const SELECTION_PROBE = { left: 40, width: 80 }
+const TOO_NARROW = "Too narrow for side by side"
+const SIDES_DRAG = 200
+const WIDTH_TOLERANCE = 2
+const HANDLE_GRAB = 8
 const exec = promisify(execFile)
 
 /** Drags across the first line of a diff side and says whether the selection both exists and
@@ -28,7 +32,7 @@ const exec = promisify(execFile)
 async function dragSelects(page: Page, side: Locator) {
   const line = side.locator(".cm-line").first()
   await expect(line).toBeVisible()
-  const box = (await line.boundingBox())!
+  const box: DOMRect = await line.evaluate(element => element.getBoundingClientRect().toJSON())
   const probe = { x: box.x + SELECTION_PROBE.left, y: box.y, width: SELECTION_PROBE.width, height: box.height }
   const unselected = await page.screenshot({ clip: probe, animations: "disabled" })
   await page.mouse.move(box.x + 1, box.y + box.height / 2)
@@ -174,18 +178,42 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
   await page.goto(`${session}?diff=src%2Fapp%2Fmain.ts`)
   await expect(page.getByTestId("diff-tab").filter({ hasText: "main.ts (diff)" })).toHaveAttribute("aria-selected", "true")
   await expect(diff).toContainText("Changed by the agent")
-  const split = page.getByRole("button", { name: "Split", exact: true })
+  const layout = page.getByRole("radiogroup", { name: "Diff layout", exact: true })
+  const split = layout.getByRole("radio", { name: "Split", exact: true })
+  const unified = layout.getByRole("radio", { name: "Unified", exact: true })
   if (info.project.name === "desktop") {
-    await expect(split).toHaveAttribute("aria-pressed", "true")
     await expect(diff).toHaveAttribute("data-layout", "unified")
+    await expect(unified).toHaveAttribute("aria-checked", "true")
+    await expect(split).toBeDisabled()
+    await expect(split).toHaveAttribute("title", TOO_NARROW)
     await page.getByRole("button", { name: "Close panel", exact: true }).click()
     await expect(diff).toHaveAttribute("data-layout", "split")
-    await split.click()
+    await expect(split).toHaveAttribute("aria-checked", "true")
+    await unified.click()
     await expect(diff).toHaveAttribute("data-layout", "unified")
     await split.click()
     await expect(diff).toHaveAttribute("data-layout", "split")
+    const sides = diff.locator("[data-panel]")
+    const widths = async () => Promise.all([0, 1].map(async index => (await sides.nth(index).boundingBox())!.width))
+    const handle = diff.getByRole("separator", { name: "Resize diff sides", exact: true })
+    const grip = (await handle.boundingBox())!
+    await page.mouse.move(grip.x + grip.width / 2, grip.y + HANDLE_GRAB)
+    await page.mouse.down()
+    await page.mouse.move(grip.x + grip.width / 2 - SIDES_DRAG, grip.y + HANDLE_GRAB, { steps: 5 })
+    await page.mouse.up()
+    const [dragged] = await widths()
+    expect(dragged).toBeLessThan((await widths())[1] - SIDES_DRAG)
+    await unified.click()
+    await split.click()
+    await expect.poll(async () => Math.abs((await widths())[0] - dragged)).toBeLessThan(WIDTH_TOLERANCE)
+    await handle.focus()
+    await page.keyboard.press("ArrowRight")
+    await expect.poll(async () => (await widths())[0]).toBeGreaterThan(dragged)
+    const moved = (await handle.boundingBox())!
+    await page.mouse.dblclick(moved.x + moved.width / 2, moved.y + HANDLE_GRAB)
+    await expect.poll(async () => { const [before, after] = await widths(); return Math.abs(before - after) }).toBeLessThan(WIDTH_TOLERANCE)
     expect(await dragSelects(page, diff.getByRole("textbox", { name: "After src/app/main.ts", exact: true }))).toBe(true)
-  } else await expect(split).not.toBeVisible()
+  } else await expect(layout).not.toBeVisible()
   await chooseTheme(page, "Dark")
   await expect(diff.locator(".dv-line-added").first()).toBeVisible()
   await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-workbench-diff.png`), animations: "disabled" })

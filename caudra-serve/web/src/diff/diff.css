@@ -33,9 +33,7 @@
   --dv-gutter-gap-mix: 96.6%;
   --dv-text: #e1e4e8;
 }
-.dv-split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 .dv-side { min-width: 0; overflow: hidden; }
-.dv-side + .dv-side { border-left: 1px solid var(--border); }
 .dv .cm-editor { height: auto; }
 .dv .cm-editor .cm-scroller { overflow-x: auto; overflow-y: hidden; }
 .dv .cm-content .cm-line, .dv .dv-deleted-line { padding: 0 1ch; }
