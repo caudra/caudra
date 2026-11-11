@@ -54,6 +54,16 @@ pub enum DiffKind {
     Header,
 }
 
+/// What a diff tab's status row says about its rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffStatus {
+    /// The tab shows line rows while its syntax diff is worked out.
+    Pending,
+    /// The line engine drew the rows of a file the syntax engine reads, for
+    /// this reason.
+    LineDiff(&'static str),
+}
+
 /// What the host calls a file it opened for a reason of its own, such as the
 /// plan, in place of a file name and a path that say nothing about why.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +98,8 @@ pub struct Tab {
     /// The syntax diff a diff tab opened on line rows is waiting for. A tab
     /// that took over the path, or none at all, leaves its rows unclaimed.
     awaited_diff: Option<u64>,
+    /// Why the syntax engine left a diff tab's rows to the line engine.
+    line_reason: Option<&'static str>,
     /// Set on a diff tab over a conflict, which its rows are drawn from.
     merge: Option<Resolver>,
     /// Set on a diff tab over a change in the working tree or the index, whose
@@ -142,6 +154,7 @@ impl Tab {
             notice: loaded.read_only,
             diff_rows: None,
             awaited_diff: None,
+            line_reason: None,
             merge: None,
             change: None,
             modified: loaded.modified,
@@ -202,6 +215,7 @@ impl Tab {
             notice: None,
             diff_rows: None,
             awaited_diff: None,
+            line_reason: None,
             merge: None,
             change: None,
             modified: None,
@@ -257,6 +271,7 @@ impl Tab {
             notice: None,
             diff_rows: Some(rows),
             awaited_diff: None,
+            line_reason: None,
             merge: None,
             change: None,
             modified: None,
@@ -508,9 +523,22 @@ impl Tab {
         self.awaited_diff == Some(token)
     }
 
-    /// Swaps in the rows of the diff the tab was waiting for. The scroll and
-    /// the caret stay on the file line they were on, wherever its row moved.
-    pub(crate) fn land_diff(&mut self, title: String, rows: Vec<DiffRow>) {
+    pub fn diff_status(&self) -> Option<DiffStatus> {
+        match self.awaited_diff {
+            Some(_) => Some(DiffStatus::Pending),
+            None => self.line_reason.map(DiffStatus::LineDiff),
+        }
+    }
+
+    /// Swaps in the rows of the diff the tab was waiting for, and why the line
+    /// engine drew them if it did. The scroll and the caret stay on the file
+    /// line they were on, wherever its row moved.
+    pub(crate) fn land_diff(
+        &mut self,
+        title: String,
+        rows: Vec<DiffRow>,
+        line_reason: Option<&'static str>,
+    ) {
         let shown = self.diff_rows.take().unwrap_or_default();
         let moved = |line: usize| {
             shown
@@ -529,6 +557,7 @@ impl Tab {
         self.buffer = Buffer::new(rows.iter().map(|row| row.text.clone()).collect());
         self.diff_rows = Some(rows);
         self.awaited_diff = None;
+        self.line_reason = line_reason;
         self.title = title;
         self.changed();
         self.buffer
@@ -563,7 +592,7 @@ impl Tab {
         token: u64,
         near: usize,
     ) {
-        self.land_diff(title, rows);
+        self.land_diff(title, rows, None);
         self.change = Some(change);
         self.awaited_diff = Some(token);
         let hunks = || {

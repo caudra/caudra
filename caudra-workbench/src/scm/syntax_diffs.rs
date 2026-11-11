@@ -26,6 +26,7 @@ impl DiffJob {
             token: self.token,
             title: diff.titled(self.title),
             rows: diff.rows,
+            line_reason: diff.line_reason,
         }
     }
 }
@@ -35,6 +36,8 @@ pub(crate) struct Landed {
     pub token: u64,
     pub title: String,
     pub rows: Vec<DiffRow>,
+    /// Why the syntax engine left the rows to the line engine.
+    pub line_reason: Option<&'static str>,
 }
 
 /// Who runs the queued jobs. One thread is started for the first, and it

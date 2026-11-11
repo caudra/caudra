@@ -13,7 +13,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use caudra_diff::{
-    Counterpart, Diff as ComputedDiff, DiffHunk, DiffLine, MovePair, counterpart, diff,
+    Counterpart, Diff as ComputedDiff, DiffHunk, DiffLine, Engine, MovePair, counterpart, diff,
     emphasis_ranges, is_moved_line, moved_ranges, reformatted, span_text,
 };
 use caudra_highlight::{Highlighter, StyledSegment};
@@ -70,6 +70,8 @@ pub struct Diff {
     pub rows: Vec<DiffRow>,
     /// What every hunk amounts to, when they agree on something unusual.
     pub badge: Option<&'static str>,
+    /// Why the syntax engine left a file it reads to the line engine.
+    pub line_reason: Option<&'static str>,
 }
 
 impl Diff {
@@ -188,7 +190,7 @@ impl DiffSides {
 }
 
 /// The rows of a change, matched by syntax where the file's language allows.
-/// That can take half a second, so a tab opens on [`line_unified`] and takes
+/// That can take two seconds, so a tab opens on [`line_unified`] and takes
 /// these from a worker.
 pub fn unified(path: &str, old: &str, new: &str) -> Diff {
     rendered(path, old, new, diff(Some(Path::new(path)), old, new))
@@ -204,6 +206,10 @@ pub fn line_unified(path: &str, old: &str, new: &str) -> Diff {
 fn rendered(path: &str, old: &str, new: &str, computed: ComputedDiff) -> Diff {
     let mut diff = Diff {
         badge: computed.badge(),
+        line_reason: match computed.engine {
+            Engine::Line(reason) => reason.explanation(),
+            Engine::Syntax(_) => None,
+        },
         ..Diff::default()
     };
     let folds = computed.folds();

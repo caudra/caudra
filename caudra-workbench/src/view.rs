@@ -19,7 +19,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::editor::rendered::PaintMarkdown;
 use crate::editor::text_field::TextField;
-use crate::editor::{DiffKind, Editor, Tab, VisualRow, render};
+use crate::editor::{DiffKind, DiffStatus, Editor, Tab, VisualRow, render};
 use crate::explorer::{Explorer, ExplorerSection};
 use crate::fs::backend::WorkbenchPath;
 use crate::fs::tree::{GitMark, Row as TreeRow};
@@ -101,6 +101,8 @@ const MARK_REINDENTED: char = '~';
 /// A line whose block moved elsewhere in the file, on either end of the move.
 const MARK_MOVED: char = '>';
 const CONFLICT_NOTICE: &str = "Changed on disk since it was opened";
+pub(crate) const SYNTAX_PENDING: &str = "Computing syntax diff\u{2026}";
+pub(crate) const LINE_DIFF: &str = "Line diff because ";
 const FIND_PROMPT: &str = "Find: ";
 const GOTO_PROMPT: &str = "Go to line: ";
 const NO_MATCHES: &str = "No results";
@@ -2774,11 +2776,28 @@ fn status_left(
     styles: &WorkbenchStyles,
     width: usize,
 ) -> Vec<Span<'static>> {
+    let note = tab.diff_status().map(|status| {
+        let note = match status {
+            DiffStatus::Pending => SYNTAX_PENDING.to_owned(),
+            DiffStatus::LineDiff(reason) => format!("{LINE_DIFF}{reason}"),
+        };
+        chrome::fit(&note, width)
+    });
+    let room = note
+        .as_ref()
+        .map_or(0, |note| HINT_GAP.width() + note.width());
     let mut spans = Vec::new();
     if tab.is_dirty() {
         spans.push(Span::styled(DIRTY_MARK, styles.accent));
     }
-    spans.push(Span::styled(chrome::fit_end(path, width), styles.dim));
+    spans.push(Span::styled(
+        chrome::fit_end(path, width.saturating_sub(room)),
+        styles.dim,
+    ));
+    if let Some(note) = note {
+        spans.push(Span::styled(HINT_GAP, styles.dim));
+        spans.push(Span::styled(note, styles.dim));
+    }
     if tab.conflict {
         spans.push(Span::styled(HINT_GAP, styles.dim));
         spans.push(Span::styled(CONFLICT_NOTICE, styles.error));

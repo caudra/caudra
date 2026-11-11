@@ -673,7 +673,7 @@ pub(crate) fn store_syntax_diff(key: u64, diff: Diff) {
 }
 
 /// The syntax diff once [`store_syntax_diff`] has it, and the line engine's
-/// until then. Matching syntax can take half a second, which a card drawn on
+/// until then. Matching syntax can take two seconds, which a card drawn on
 /// the UI thread cannot wait for.
 fn shown_diff(path: &Path, before: &str, after: &str) -> Arc<Diff> {
     let cached = syntax_diffs()
