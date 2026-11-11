@@ -40,6 +40,13 @@ macro_rules! wire_struct {
                 $wire { $($field: $field.project()),+ }
             }
         }
+
+        impl $crate::native::FromWire for $source {
+            fn from_wire(wire: $wire) -> Result<Self, $crate::native::NativeError> {
+                let $wire { $($field),+ } = wire;
+                Ok($source { $($field: $crate::native::FromWire::from_wire($field)?),+ })
+            }
+        }
     };
 }
 
@@ -64,6 +71,14 @@ macro_rules! wire_unit_enum {
                 }
             }
         }
+
+        impl $crate::native::FromWire for $source {
+            fn from_wire(wire: $wire) -> Result<Self, $crate::native::NativeError> {
+                Ok(match wire {
+                    $($wire::$variant => $source::$variant),+
+                })
+            }
+        }
     };
 }
 
@@ -81,6 +96,7 @@ mod query;
 mod report;
 mod snapshot;
 mod stream;
+mod unproject;
 
 pub use buffer::{BUFFER_CLICK_ACTION, BufferFeed, WireBuffer, WireBufferChange, WireBufferUpdate};
 pub use card::{
@@ -135,6 +151,7 @@ pub use stream::{
     BoundarySections, MirrorError, Mirrored, NATIVE_FRAME_BYTES, NativeEncoder, NativeMirror,
     StreamFrame, WireFrameRef, resolve_frame,
 };
+pub use unproject::{FromWire, inline};
 
 #[cfg(test)]
 pub(crate) use event::tests::wire_json;

@@ -14,6 +14,7 @@ use caudra_storage::sessions::PermissionMode;
 use serde::{Deserialize, Serialize};
 
 use super::event::{WireEnvelope, WireEvent};
+use super::frame::NativeError;
 use super::host::WireHostSections;
 use super::payload::{
     WireAsideChange, WireAsideEvent, WireAutopilotEvent, WireController, WireSessionGoal,
@@ -21,6 +22,7 @@ use super::payload::{
 };
 use super::project::Project;
 use super::report::WireTabSections;
+use super::unproject::FromWire;
 use crate::QueueDelivery;
 use crate::editable_queue::QueueItemId;
 use crate::session::control::{QueueEntrySnapshot, QueueLane, QueueListing};
@@ -33,6 +35,25 @@ impl Project for Envelope {
 
     fn project(&self) -> WireEnvelope {
         WireEnvelope::from(self)
+    }
+}
+
+impl FromWire for Envelope {
+    fn from_wire(wire: WireEnvelope) -> Result<Self, NativeError> {
+        let WireEnvelope {
+            event,
+            subagent,
+            run_id,
+            workflow,
+            task,
+        } = wire;
+        Ok(Self {
+            event: FromWire::from_wire(event)?,
+            subagent: FromWire::from_wire(subagent)?,
+            run_id,
+            workflow,
+            task: FromWire::from_wire(task)?,
+        })
     }
 }
 

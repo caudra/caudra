@@ -16,8 +16,10 @@ use caudra_workflow::WorkflowState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::frame::NativeError;
 use super::payload::WireSelectedMode;
 use super::project::Project;
+use super::unproject::FromWire;
 use crate::AgentMode;
 use crate::HistorySnapshot;
 use crate::background::TaskSnapshot;
@@ -39,6 +41,12 @@ impl Project for AgentMode {
 
     fn project(&self) -> WireSelectedMode {
         SelectedMode::from(self).project()
+    }
+}
+
+impl FromWire for AgentMode {
+    fn from_wire(wire: WireSelectedMode) -> Result<Self, NativeError> {
+        SelectedMode::from_wire(wire).map(Self::from)
     }
 }
 

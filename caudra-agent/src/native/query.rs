@@ -9,9 +9,11 @@ use caudra_storage::sessions::StoredSubagentTaskSpec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::frame::NativeError;
 use super::message::WireMessage;
 use super::payload::WireSelectedMode;
 use super::project::Project;
+use super::unproject::FromWire;
 use crate::context::{
     ContextBuiltinInventory, ContextBuiltinState, ContextBuiltinTool, ContextInventory,
     ContextMcpInventory, ContextMcpStatus, ContextMcpTool, ContextMemoryFile,
@@ -30,6 +32,12 @@ impl Project for ToolAudience {
 
     fn project(&self) -> u8 {
         self.bits()
+    }
+}
+
+impl FromWire for ToolAudience {
+    fn from_wire(wire: u8) -> Result<Self, NativeError> {
+        Ok(Self::from_bits_retain(wire))
     }
 }
 
@@ -61,6 +69,15 @@ impl Project for ContextReserve {
             Self::Disabled => WireContextReserve::Disabled,
             Self::Enabled(tokens) => WireContextReserve::Enabled { tokens },
         }
+    }
+}
+
+impl FromWire for ContextReserve {
+    fn from_wire(wire: WireContextReserve) -> Result<Self, NativeError> {
+        Ok(match wire {
+            WireContextReserve::Disabled => Self::Disabled,
+            WireContextReserve::Enabled { tokens } => Self::Enabled(tokens),
+        })
     }
 }
 

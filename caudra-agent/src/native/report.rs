@@ -17,8 +17,10 @@ use flume::Receiver;
 use serde::{Deserialize, Serialize};
 use strum::VariantNames;
 
+use super::frame::NativeError;
 use super::payload::WireController;
 use super::project::Project;
+use super::unproject::FromWire;
 use crate::headless::InteractiveRun;
 use crate::session::changes::ReconcileReport;
 use crate::session::control::Controller;
@@ -98,6 +100,21 @@ impl Project for DeliveryReport {
             Self::Recovered(recovered) => WireDeliveryReport::Recovered(recovered.project()),
             Self::StopFailed(error) => WireDeliveryReport::StopFailed(error.clone()),
         }
+    }
+}
+
+impl FromWire for DeliveryReport {
+    fn from_wire(wire: WireDeliveryReport) -> Result<Self, NativeError> {
+        Ok(match wire {
+            WireDeliveryReport::Retrying { retry, error } => Self::Retrying {
+                retry: FromWire::from_wire(retry)?,
+                error,
+            },
+            WireDeliveryReport::Recovered(recovered) => {
+                Self::Recovered(FromWire::from_wire(recovered)?)
+            }
+            WireDeliveryReport::StopFailed(error) => Self::StopFailed(FromWire::from_wire(error)?),
+        })
     }
 }
 

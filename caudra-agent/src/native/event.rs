@@ -19,6 +19,7 @@ use super::buffer::WireBuffer;
 use super::card::{
     WireBatchProgress, WireBatchToolEntry, WireCodeProgress, WireToolDone, WireToolStart,
 };
+use super::frame::NativeError;
 use super::message::WireMessage;
 use super::payload::{
     WireAsideEvent, WireAsideStep, WireAutopilotEvent, WireBufferSnapshot, WireCacheWarmEpisode,
@@ -28,6 +29,7 @@ use super::payload::{
     WireSubagentProgress,
 };
 use super::project::Project;
+use super::unproject::{FromWire, inline};
 use crate::agent::GoalVerdict;
 use crate::editable_queue::QueueItemId;
 use crate::learning::LearnedNotice;
@@ -393,6 +395,37 @@ impl Project for crate::types::TurnCompleteEvent {
     }
 }
 
+impl FromWire for crate::types::TurnCompleteEvent {
+    fn from_wire(wire: WireTurnComplete) -> Result<Self, NativeError> {
+        let WireTurnComplete {
+            message,
+            usage,
+            model,
+            provider,
+            purpose,
+            interrupted,
+            cost,
+            billing,
+            account,
+            context_size,
+            context_window,
+        } = wire;
+        Ok(Self {
+            message: FromWire::from_wire(message)?,
+            usage,
+            model,
+            provider,
+            purpose: FromWire::from_wire(purpose)?,
+            interrupted,
+            cost,
+            billing,
+            account,
+            context_size,
+            context_window,
+        })
+    }
+}
+
 wire_struct!(WireQueueConsumedItem from QueueConsumedItem {
     id: QueueItemId,
     message_id: Option<CaudraId>,
@@ -438,6 +471,33 @@ impl Project for SubagentInfo {
             thinking: thinking.clone(),
             fast: *fast,
         }
+    }
+}
+
+/// A task as a front end sees it: its steering queue and conversation control stay on the
+/// host, so both come back empty.
+impl FromWire for SubagentInfo {
+    fn from_wire(wire: WireSubagentInfo) -> Result<Self, NativeError> {
+        let WireSubagentInfo {
+            parent_tool_use_id,
+            task_id,
+            name,
+            prompt,
+            model,
+            thinking,
+            fast,
+        } = wire;
+        Ok(Self {
+            parent_tool_use_id,
+            task_id,
+            name,
+            prompt,
+            model,
+            thinking,
+            fast,
+            steer_tx: None,
+            control: None,
+        })
     }
 }
 
@@ -898,6 +958,423 @@ impl Project for AgentEvent {
             },
             Self::Workflow(event) => WireEvent::Workflow(event.clone()),
         }
+    }
+}
+
+impl FromWire for AgentEvent {
+    fn from_wire(wire: WireEvent) -> Result<Self, NativeError> {
+        Ok(match wire {
+            WireEvent::UserExchangeAdmitted { group_id } => Self::UserExchangeAdmitted { group_id },
+            WireEvent::UserDocumentsStored {
+                group_id,
+                documents,
+            } => Self::UserDocumentsStored {
+                group_id,
+                documents,
+            },
+            WireEvent::TaskAdmitted(card) => Self::TaskAdmitted(FromWire::from_wire(card)?),
+            WireEvent::MessageStarted {
+                id,
+                model,
+                thinking,
+            } => Self::MessageStarted {
+                id,
+                model,
+                thinking,
+            },
+            WireEvent::TextDelta { text } => Self::TextDelta { text },
+            WireEvent::ThinkingDelta { text } => Self::ThinkingDelta { text },
+            WireEvent::ThinkingBoundary => Self::ThinkingBoundary,
+            WireEvent::ToolPending { id, name } => Self::ToolPending { id, name },
+            WireEvent::ToolInputDelta {
+                id,
+                name,
+                delta,
+                preview,
+                size,
+                body,
+                roster,
+                todos,
+                patch,
+                delegations,
+                complete,
+            } => Self::ToolInputDelta {
+                id,
+                name,
+                delta,
+                preview,
+                size,
+                body,
+                roster: FromWire::from_wire(roster)?,
+                todos,
+                patch,
+                delegations: FromWire::from_wire(delegations)?,
+                complete,
+            },
+            WireEvent::ToolStart(start) => Self::ToolStart(FromWire::from_wire(start)?),
+            WireEvent::ToolOutput { id, content } => Self::ToolOutput {
+                id,
+                content: inline(content)?,
+            },
+            WireEvent::ToolDone(done) => Self::ToolDone(FromWire::from_wire(done)?),
+            WireEvent::BatchProgress(progress) => {
+                Self::BatchProgress(FromWire::from_wire(progress)?)
+            }
+            WireEvent::CodeProgress(progress) => Self::CodeProgress(FromWire::from_wire(progress)?),
+            WireEvent::Question(question) => Self::Question(FromWire::from_wire(question)?),
+            WireEvent::QuestionClosed { request_id } => Self::QuestionClosed { request_id },
+            WireEvent::QuestionResolved { request_id, by } => {
+                Self::QuestionResolved { request_id, by }
+            }
+            WireEvent::GoalEvaluating { evaluation } => Self::GoalEvaluating { evaluation },
+            WireEvent::GoalEvaluation {
+                seq,
+                goal,
+                started_at_ms,
+                at_ms,
+                verdict,
+                reason,
+                evaluation,
+                applied,
+                outcome,
+                usage,
+                cost,
+                billing,
+                model,
+            } => Self::GoalEvaluation {
+                seq,
+                goal,
+                started_at_ms,
+                at_ms,
+                verdict,
+                reason,
+                evaluation,
+                applied,
+                outcome,
+                usage,
+                cost,
+                billing,
+                model,
+            },
+            WireEvent::GoalFinished {
+                result,
+                autopilot_owned,
+            } => Self::GoalFinished {
+                result: FromWire::from_wire(result)?,
+                autopilot_owned,
+            },
+            WireEvent::GoalDeferred {
+                active_background_tasks,
+            } => Self::GoalDeferred {
+                active_background_tasks,
+            },
+            WireEvent::GoalLoopCap {
+                evaluations,
+                continuations,
+                limit,
+                autopilot_owned,
+            } => Self::GoalLoopCap {
+                evaluations,
+                continuations,
+                limit,
+                autopilot_owned,
+            },
+            WireEvent::GoalStalled {
+                evaluations,
+                turns,
+                autopilot_owned,
+            } => Self::GoalStalled {
+                evaluations,
+                turns,
+                autopilot_owned,
+            },
+            WireEvent::GoalWaiting {
+                evaluations,
+                attempt,
+                limit,
+                delay_ms,
+            } => Self::GoalWaiting {
+                evaluations,
+                attempt,
+                limit,
+                delay_ms,
+            },
+            WireEvent::GoalTurnLimit { evaluations } => Self::GoalTurnLimit { evaluations },
+            WireEvent::GoalSkipped {
+                seq,
+                goal,
+                evaluation,
+                probability,
+                at_ms,
+            } => Self::GoalSkipped {
+                seq,
+                goal,
+                evaluation,
+                probability,
+                at_ms,
+            },
+            WireEvent::GoalEvaluationFailed {
+                seq,
+                goal,
+                started_at_ms,
+                at_ms,
+                evaluation,
+                message,
+                applied,
+                usage,
+                cost,
+                billing,
+                model,
+            } => Self::GoalEvaluationFailed {
+                seq,
+                goal,
+                started_at_ms,
+                at_ms,
+                evaluation,
+                message,
+                applied,
+                usage,
+                cost,
+                billing,
+                model,
+            },
+            WireEvent::GoalClearedAfterError {
+                condition,
+                message,
+                autopilot_owned,
+            } => Self::GoalClearedAfterError {
+                condition,
+                message,
+                autopilot_owned,
+            },
+            WireEvent::Autopilot(event) => Self::Autopilot(FromWire::from_wire(*event)?),
+            WireEvent::Decision(note) => Self::Decision(FromWire::from_wire(note)?),
+            WireEvent::DecisionPending(pending) => {
+                Self::DecisionPending(FromWire::from_wire(pending)?)
+            }
+            WireEvent::DecisionSettled(pending) => {
+                Self::DecisionSettled(FromWire::from_wire(pending)?)
+            }
+            WireEvent::TurnComplete(turn) => Self::TurnComplete(FromWire::from_wire(turn)?),
+            WireEvent::ModelUsage {
+                usage,
+                cost,
+                billing,
+                provider,
+                model,
+                purpose,
+                account,
+            } => Self::ModelUsage {
+                usage,
+                cost,
+                billing,
+                provider,
+                model,
+                purpose: FromWire::from_wire(purpose)?,
+                account,
+            },
+            WireEvent::CacheWarmEpisode(episode) => {
+                Self::CacheWarmEpisode(FromWire::from_wire(episode)?)
+            }
+            WireEvent::CacheHitSamples(samples) => {
+                Self::CacheHitSamples(FromWire::from_wire(samples)?)
+            }
+            WireEvent::TokenCalibration(calibration) => {
+                Self::TokenCalibration(FromWire::from_wire(calibration)?)
+            }
+            WireEvent::Learned(notice) => Self::Learned(FromWire::from_wire(notice)?),
+            WireEvent::LearnerActivity(activity) => {
+                Self::LearnerActivity(FromWire::from_wire(activity)?)
+            }
+            WireEvent::ToolResultsSubmitted { message } => Self::ToolResultsSubmitted {
+                message: FromWire::from_wire(message)?,
+            },
+            WireEvent::QueueItemConsumed {
+                id,
+                message_id,
+                text,
+                images,
+            } => Self::QueueItemConsumed {
+                id,
+                message_id,
+                text,
+                images,
+            },
+            WireEvent::QueueBatchConsumed { items } => Self::QueueBatchConsumed {
+                items: FromWire::from_wire(items)?,
+            },
+            WireEvent::QueueItemRemoved { id, message_id } => {
+                Self::QueueItemRemoved { id, message_id }
+            }
+            WireEvent::QueueCompactStarted { id, message_id } => {
+                Self::QueueCompactStarted { id, message_id }
+            }
+            WireEvent::QueueCompactFinished {
+                id,
+                message_id,
+                outcome,
+            } => Self::QueueCompactFinished {
+                id,
+                message_id,
+                outcome: FromWire::from_wire(outcome)?,
+            },
+            WireEvent::TaskGuidanceQueued {
+                task_id,
+                id,
+                text,
+                interrupt,
+                superseded,
+                origin,
+            } => Self::TaskGuidanceQueued {
+                task_id,
+                id,
+                text,
+                interrupt,
+                superseded,
+                origin: FromWire::from_wire(origin)?,
+            },
+            WireEvent::QueueDrained => Self::QueueDrained,
+            WireEvent::Done {
+                usage,
+                num_turns,
+                reason,
+            } => Self::Done {
+                usage,
+                num_turns,
+                reason: FromWire::from_wire(reason)?,
+            },
+            WireEvent::Compacting => Self::Compacting,
+            WireEvent::CompactionDone { rewrite_generation } => {
+                Self::CompactionDone { rewrite_generation }
+            }
+            WireEvent::MemoryChanged => Self::MemoryChanged,
+            WireEvent::SessionTitle {
+                title,
+                usage,
+                cost,
+                billing,
+                model,
+                provider,
+            } => Self::SessionTitle {
+                title,
+                usage,
+                cost,
+                billing,
+                model,
+                provider,
+            },
+            WireEvent::Retry {
+                attempt,
+                message,
+                delay_ms,
+            } => Self::Retry {
+                attempt,
+                message,
+                delay_ms,
+            },
+            WireEvent::AccountRouted { account, switch } => Self::AccountRouted { account, switch },
+            WireEvent::AccountExhausted(exhaustion) => {
+                Self::AccountExhausted(FromWire::from_wire(exhaustion)?)
+            }
+            WireEvent::SettingsChanged { model, thinking } => {
+                Self::SettingsChanged { model, thinking }
+            }
+            WireEvent::SessionState(change) => Self::SessionState(FromWire::from_wire(change)?),
+            WireEvent::Automation(event) => Self::Automation(FromWire::from_wire(event)?),
+            WireEvent::ModelRerouted(reroute) => Self::ModelRerouted(FromWire::from_wire(reroute)?),
+            WireEvent::Error { message } => Self::Error { message },
+            WireEvent::PermissionRequest(request) => {
+                Self::PermissionRequest(FromWire::from_wire(request)?)
+            }
+            WireEvent::PermissionRequestUpdated(request) => {
+                Self::PermissionRequestUpdated(FromWire::from_wire(request)?)
+            }
+            WireEvent::PermissionRequestResolved {
+                request_id,
+                source_request_id,
+                by,
+            } => Self::PermissionRequestResolved {
+                request_id,
+                source_request_id,
+                by,
+            },
+            WireEvent::StreamReset => Self::StreamReset,
+            WireEvent::AuthRequired { request_id } => Self::AuthRequired { request_id },
+            WireEvent::AuthRestored => Self::AuthRestored,
+            WireEvent::Aside(event) => Self::Aside(FromWire::from_wire(event)?),
+            WireEvent::AsideStep(step) => Self::AsideStep(FromWire::from_wire(*step)?),
+            WireEvent::Nudge { attempt, limit } => Self::Nudge { attempt, limit },
+            WireEvent::Injected {
+                text,
+                task_event,
+                peer_event,
+                automation_event,
+                autopilot_event,
+            } => Self::Injected {
+                text,
+                task_event,
+                peer_event,
+                automation_event,
+                autopilot_event,
+            },
+            WireEvent::Unrecorded { gap, notice } => Self::Unrecorded { gap, notice },
+            WireEvent::SubagentProgress { progress } => Self::SubagentProgress {
+                progress: FromWire::from_wire(progress)?,
+            },
+            WireEvent::SubagentFinished { end } => Self::SubagentFinished {
+                end: FromWire::from_wire(end)?,
+            },
+            WireEvent::SubagentHistory {
+                task_id,
+                parent_tool_use_id,
+                root_tool_use_id,
+                name,
+                model,
+                messages,
+                spec,
+            } => Self::SubagentHistory {
+                task_id,
+                parent_tool_use_id,
+                root_tool_use_id,
+                name,
+                model,
+                messages: FromWire::from_wire(inline(messages)?)?,
+                spec,
+            },
+            WireEvent::ToolSnapshot {
+                id,
+                snapshot,
+                theme_gen,
+            } => Self::ToolSnapshot {
+                id,
+                snapshot: FromWire::from_wire(snapshot)?,
+                theme_gen,
+            },
+            WireEvent::ToolHeaderSnapshot {
+                id,
+                snapshot,
+                theme_gen,
+            } => Self::ToolHeaderSnapshot {
+                id,
+                snapshot: FromWire::from_wire(snapshot)?,
+                theme_gen,
+            },
+            WireEvent::LiveToolBuf { id, buffer } => Self::LiveToolBuf {
+                id,
+                body: FromWire::from_wire(buffer)?,
+            },
+            WireEvent::ToolAnnotation { id, annotation } => Self::ToolAnnotation { id, annotation },
+            WireEvent::PromptProgress {
+                processed,
+                total,
+                cache,
+            } => Self::PromptProgress {
+                processed,
+                total,
+                cache,
+            },
+            WireEvent::Workflow(event) => Self::Workflow(FromWire::from_wire(event)?),
+        })
     }
 }
 

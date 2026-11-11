@@ -24,6 +24,8 @@ pub enum NativeError {
     Malformed(#[from] serde_json::Error),
     #[error("the host no longer holds native value {id}")]
     Released { id: u64 },
+    #[error("native value {id} reached the front end unread")]
+    Unread { id: u64 },
 }
 
 /// Refuses every peer version but this build's own.

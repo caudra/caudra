@@ -11,8 +11,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use super::frame::NativeError;
 use super::payload::WireSnapshotLine;
 use super::project::Project;
+use super::unproject::FromWire;
 use crate::types::{BufferState, SharedBuf};
 
 /// The action a buffer with a click handler offers.
@@ -44,6 +46,33 @@ impl Project for SharedBuf {
                 .into_iter()
                 .collect(),
         }
+    }
+}
+
+/// The click handler of a buffer a front end copied from a host that offers
+/// [`BUFFER_CLICK_ACTION`]: the host runs the click, addressed by the buffer's id.
+pub struct RemoteClick;
+
+impl FromWire for SharedBuf {
+    fn from_wire(wire: WireBuffer) -> Result<Self, NativeError> {
+        let WireBuffer {
+            buffer_id,
+            revision,
+            lines,
+            actions,
+        } = wire;
+        let buffer = Self::restored(
+            buffer_id,
+            BufferState {
+                lines: Arc::new(FromWire::from_wire(lines)?),
+                revision,
+                replacements: 0,
+            },
+        );
+        if actions.iter().any(|action| action == BUFFER_CLICK_ACTION) {
+            buffer.set_click(Arc::new(RemoteClick));
+        }
+        Ok(buffer)
     }
 }
 
@@ -215,4 +244,5 @@ mod tests {
         buffer.set_click(Arc::new(()));
         assert_eq!(buffer.project().actions, [BUFFER_CLICK_ACTION]);
     }
+
 }

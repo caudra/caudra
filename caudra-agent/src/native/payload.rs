@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use super::event::WireEvent;
 use super::frame::NativeError;
 use super::project::Project;
+use super::unproject::FromWire;
 use crate::agent::aside::{
     AsideChange, AsideDelta, AsideEnd, AsideEvent, AsideOutcome, AsideStep, AsideStepKind,
     AsideToolStatus, ConversationMark,
@@ -169,6 +170,16 @@ impl Project for CompactOutcome {
     }
 }
 
+impl FromWire for CompactOutcome {
+    fn from_wire(wire: WireCompactOutcome) -> Result<Self, NativeError> {
+        Ok(match wire {
+            WireCompactOutcome::Done => Self::Done,
+            WireCompactOutcome::Failed { reason } => Self::Failed { reason },
+            WireCompactOutcome::Cancelled => Self::Cancelled,
+        })
+    }
+}
+
 wire_struct!(WireGoalResult from GoalResult {
     goal: u32,
     set_at_ms: u64,
@@ -243,6 +254,18 @@ impl Project for AutopilotCaveat {
                 }
             }
         }
+    }
+}
+
+impl FromWire for AutopilotCaveat {
+    fn from_wire(wire: WireAutopilotCaveat) -> Result<Self, NativeError> {
+        Ok(match wire {
+            WireAutopilotCaveat::NoDecisionEndpoint => Self::NoDecisionEndpoint,
+            WireAutopilotCaveat::ContentScreeningOff => Self::ContentScreeningOff,
+            WireAutopilotCaveat::DelegateUnavailable { model, reason } => {
+                Self::DelegateUnavailable { model, reason }
+            }
+        })
     }
 }
 
@@ -332,6 +355,49 @@ impl Project for AutopilotEvent {
     }
 }
 
+impl FromWire for AutopilotEvent {
+    fn from_wire(wire: WireAutopilotEvent) -> Result<Self, NativeError> {
+        Ok(match wire {
+            WireAutopilotEvent::Engaged { engagement, goal } => Self::Engaged { engagement, goal },
+            WireAutopilotEvent::Deciding { seq, kind, subject } => Self::Deciding {
+                seq,
+                kind: FromWire::from_wire(kind)?,
+                subject,
+            },
+            WireAutopilotEvent::Decided(decision) => Self::Decided(FromWire::from_wire(decision)?),
+            WireAutopilotEvent::StoodDown(stood_down) => {
+                Self::StoodDown(FromWire::from_wire(stood_down)?)
+            }
+            WireAutopilotEvent::Settled { seq, outcome } => Self::Settled { seq, outcome },
+            WireAutopilotEvent::Retrying {
+                attempt,
+                limit,
+                delay_ms,
+                error,
+            } => Self::Retrying {
+                attempt,
+                limit,
+                delay_ms,
+                error,
+            },
+            WireAutopilotEvent::ImplementPlan { seq } => Self::ImplementPlan { seq },
+            WireAutopilotEvent::Caveat { engagement, caveat } => Self::Caveat {
+                engagement,
+                caveat: FromWire::from_wire(caveat)?,
+            },
+            WireAutopilotEvent::Ended {
+                reason,
+                engagement,
+                spend,
+            } => Self::Ended {
+                reason,
+                engagement,
+                spend: FromWire::from_wire(spend)?,
+            },
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WireNoteAnchor {
     History(usize),
@@ -346,6 +412,15 @@ impl Project for NoteAnchor {
             Self::History(index) => WireNoteAnchor::History(*index),
             Self::Tool(id) => WireNoteAnchor::Tool(id.clone()),
         }
+    }
+}
+
+impl FromWire for NoteAnchor {
+    fn from_wire(wire: WireNoteAnchor) -> Result<Self, NativeError> {
+        Ok(match wire {
+            WireNoteAnchor::History(index) => Self::History(FromWire::from_wire(index)?),
+            WireNoteAnchor::Tool(id) => Self::Tool(FromWire::from_wire(id)?),
+        })
     }
 }
 
@@ -434,6 +509,16 @@ impl Project for LearnerStep {
     }
 }
 
+impl FromWire for LearnerStep {
+    fn from_wire(wire: WireLearnerStep) -> Result<Self, NativeError> {
+        Ok(match wire {
+            WireLearnerStep::Started { prompt } => Self::Started { prompt },
+            WireLearnerStep::Event(event) => Self::Event(FromWire::from_wire(event)?),
+            WireLearnerStep::Finished { outcome } => Self::Finished { outcome },
+        })
+    }
+}
+
 wire_struct!(WireLearnerActivity from LearnerActivity {
     run_id: i64,
     step: WireLearnerStep,
@@ -457,6 +542,17 @@ impl Project for SelectedMode {
             Self::Plan { path } => WireSelectedMode::Plan { path: path.clone() },
             Self::RemotePlan { plan } => WireSelectedMode::RemotePlan { plan: plan.clone() },
         }
+    }
+}
+
+impl FromWire for SelectedMode {
+    fn from_wire(wire: WireSelectedMode) -> Result<Self, NativeError> {
+        Ok(match wire {
+            WireSelectedMode::Build => Self::Build,
+            WireSelectedMode::ReadOnly => Self::ReadOnly,
+            WireSelectedMode::Plan { path } => Self::Plan { path },
+            WireSelectedMode::RemotePlan { plan } => Self::RemotePlan { plan },
+        })
     }
 }
 
@@ -498,6 +594,22 @@ impl Project for SessionStateChange {
             },
             Self::Plan { plan } => WireSessionStateChange::Plan { plan: plan.clone() },
         }
+    }
+}
+
+impl FromWire for SessionStateChange {
+    fn from_wire(wire: WireSessionStateChange) -> Result<Self, NativeError> {
+        Ok(match wire {
+            WireSessionStateChange::Selection(selection) => {
+                Self::Selection(FromWire::from_wire(selection)?)
+            }
+            WireSessionStateChange::PermissionMode { mode } => Self::PermissionMode { mode },
+            WireSessionStateChange::Goal { goal } => Self::Goal {
+                goal: FromWire::from_wire(goal)?,
+            },
+            WireSessionStateChange::Title { title } => Self::Title { title },
+            WireSessionStateChange::Plan { plan } => Self::Plan { plan },
+        })
     }
 }
 
@@ -544,6 +656,26 @@ impl Project for AsideDelta {
     }
 }
 
+impl FromWire for AsideDelta {
+    fn from_wire(wire: WireAsideDelta) -> Result<Self, NativeError> {
+        Ok(match wire {
+            WireAsideDelta::Text { text } => Self::Text { text },
+            WireAsideDelta::Thinking { text } => Self::Thinking { text },
+            WireAsideDelta::Tool {
+                tool_call_id,
+                tool,
+                status,
+                summary,
+            } => Self::Tool {
+                tool_call_id,
+                tool,
+                status: FromWire::from_wire(status)?,
+                summary,
+            },
+        })
+    }
+}
+
 wire_struct!(WireAsideEnd from AsideEnd {
     outcome: WireAsideOutcome,
     answer: Option<String>,
@@ -573,6 +705,20 @@ impl Project for AsideChange {
     }
 }
 
+impl FromWire for AsideChange {
+    fn from_wire(wire: WireAsideChange) -> Result<Self, NativeError> {
+        Ok(match wire {
+            WireAsideChange::Started { question } => Self::Started { question },
+            WireAsideChange::Update { delta } => Self::Update {
+                delta: FromWire::from_wire(delta)?,
+            },
+            WireAsideChange::Ended { end } => Self::Ended {
+                end: FromWire::from_wire(end)?,
+            },
+        })
+    }
+}
+
 wire_struct!(WireAsideEvent from AsideEvent {
     aside_id: u64,
     thread_id: u64,
@@ -595,6 +741,12 @@ impl Project for ConversationMark {
     fn project(&self) -> WireConversationMark {
         let (epoch, len) = self.parts();
         WireConversationMark { epoch, len }
+    }
+}
+
+impl FromWire for ConversationMark {
+    fn from_wire(wire: WireConversationMark) -> Result<Self, NativeError> {
+        Ok(Self::from_parts(wire.epoch, wire.len))
     }
 }
 
@@ -640,6 +792,32 @@ impl Project for AsideStepKind {
                 billing: *billing,
             },
         }
+    }
+}
+
+impl FromWire for AsideStepKind {
+    fn from_wire(wire: WireAsideStepKind) -> Result<Self, NativeError> {
+        Ok(match wire {
+            WireAsideStepKind::Opened {
+                mark,
+                model,
+                rebased,
+            } => Self::Opened {
+                mark: FromWire::from_wire(mark)?,
+                model,
+                rebased,
+            },
+            WireAsideStepKind::Event(event) => Self::Event(FromWire::from_wire(event)?),
+            WireAsideStepKind::Spent {
+                usage,
+                cost,
+                billing,
+            } => Self::Spent {
+                usage,
+                cost,
+                billing,
+            },
+        })
     }
 }
 
@@ -709,6 +887,31 @@ impl Project for SubagentActivity {
     }
 }
 
+impl FromWire for SubagentActivity {
+    fn from_wire(wire: WireSubagentActivity) -> Result<Self, NativeError> {
+        Ok(match wire {
+            WireSubagentActivity::Thinking { title } => Self::Thinking { title },
+            WireSubagentActivity::Responding => Self::Responding,
+            WireSubagentActivity::Tool {
+                name,
+                summary,
+                call_id,
+                stage,
+                children,
+            } => Self::Tool {
+                name: FromWire::from_wire(name)?,
+                summary,
+                call_id,
+                stage: FromWire::from_wire(stage)?,
+                children: FromWire::from_wire(children)?,
+            },
+            WireSubagentActivity::Compacting => Self::Compacting,
+            WireSubagentActivity::Retrying => Self::Retrying,
+            WireSubagentActivity::AwaitingPermission => Self::AwaitingPermission,
+        })
+    }
+}
+
 wire_struct!(WireSubagentProgress from SubagentProgress {
     activity: WireSubagentActivity,
     tools: u32,
@@ -745,6 +948,16 @@ impl Project for SubagentEnd {
                 partial: partial.clone(),
             },
         }
+    }
+}
+
+impl FromWire for SubagentEnd {
+    fn from_wire(wire: WireSubagentEnd) -> Result<Self, NativeError> {
+        Ok(match wire {
+            WireSubagentEnd::Completed { output } => Self::Completed { output },
+            WireSubagentEnd::Failed { error, partial } => Self::Failed { error, partial },
+            WireSubagentEnd::Cancelled { partial } => Self::Cancelled { partial },
+        })
     }
 }
 

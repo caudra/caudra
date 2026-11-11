@@ -11,7 +11,9 @@ use caudra_storage::tool_outputs::ToolOutputRef;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::frame::NativeError;
 use super::project::Project;
+use super::unproject::FromWire;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum WireContentBlock {
@@ -93,6 +95,51 @@ impl Project for ContentBlock {
                 source: source.clone(),
             },
         }
+    }
+}
+
+impl FromWire for ContentBlock {
+    fn from_wire(wire: WireContentBlock) -> Result<Self, NativeError> {
+        Ok(match wire {
+            WireContentBlock::Text { text } => Self::Text { text },
+            WireContentBlock::Thinking {
+                thinking,
+                signature,
+                duration_ms,
+                interrupted,
+                responses,
+            } => Self::Thinking {
+                thinking,
+                signature,
+                duration_ms,
+                interrupted,
+                responses,
+            },
+            WireContentBlock::RedactedThinking { data } => Self::RedactedThinking { data },
+            WireContentBlock::ToolUse {
+                id,
+                name,
+                input,
+                thought_signature,
+            } => Self::ToolUse {
+                id,
+                name,
+                input,
+                thought_signature,
+            },
+            WireContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+                output_ref,
+            } => Self::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+                output_ref,
+            },
+            WireContentBlock::Image { source } => Self::Image { source },
+        })
     }
 }
 
