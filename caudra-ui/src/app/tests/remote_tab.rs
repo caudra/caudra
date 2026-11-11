@@ -7,8 +7,9 @@ use caudra_acp::Open;
 use caudra_agent::context::ContextKey;
 use caudra_agent::prompt::profile::SystemPromptProfile;
 use caudra_agent::session::query::SessionQuery;
-use caudra_agent::{AgentConfig, McpConfigErrors};
+use caudra_agent::{AgentConfig, McpConfigErrors, SettingsChange};
 use caudra_config::{Feature, FeatureFlags};
+use caudra_providers::ThinkingConfig;
 use caudra_storage::sessions::PermissionMode;
 use smol::{Timer, future};
 use test_case::test_case;
@@ -31,6 +32,12 @@ const PROFILE: &str = "review";
 const RUNS_DIVERGED: &str = "a remote tab must show the workflow runs the host's tab shows";
 const NEVER_STARTED: &str = "a remote tab's workflow start never reached the host's runtime";
 const REVIEWED_SCOPE: &str = "main";
+const PICK_DIVERGED: &str =
+    "a pick made while the conversation runs must reach the host's run from a remote tab too";
+const PICK_UNSHOWN: &str = "a pick the run has yet to take must show as pending";
+const PICK_LOST: &str = "the host's runtime must keep a pick for the run that takes it";
+const PICK_LINGERED: &str = "a remote tab must stop showing a pick once its host's next run began";
+const NEXT_RUN_TEXT: &str = "next run";
 
 /// What a tab shows of its session from the handles it attached.
 fn sections(app: &App) -> String {
@@ -253,4 +260,86 @@ fn a_remote_tab_follows_the_workflow_runs_the_hosts_tab_shows(workflows: bool) {
     assert!(converged, "{RUNS_DIVERGED}");
     assert_eq!(shown, hosts, "{RUNS_DIVERGED}");
     assert_eq!(hosts.1, usize::from(workflows), "{NEVER_STARTED}");
+}
+
+/// What the host's running conversation took of a pick the tab made while it ran, and whether
+/// the tab shows the pick as pending.
+fn pick_while_running(app: &mut App, host: &AgentHandles) -> (Option<ThinkingConfig>, bool) {
+    let live = &host.cancels.control().live;
+    app.status = Status::Streaming;
+    app.forward_main(SettingsChange::thinking(ThinkingConfig::Off));
+    let shown = app
+        .main_control
+        .as_ref()
+        .is_some_and(|control| control.live.is_pending());
+    within(|| live.is_pending());
+    for landing in app.take_pending_answers() {
+        smol::block_on(landing)(app);
+    }
+    (
+        live.take_pending().and_then(|change| change.thinking),
+        shown,
+    )
+}
+
+/// Whether the host's runtime still holds a pick the tab made while its run ran once the
+/// session's next run began, and whether the tab still shows it.
+fn pick_across_runs(app: &mut App, host: &AgentHandles) -> (bool, bool) {
+    let live = &host.cancels.control().live;
+    app.status = Status::Streaming;
+    app.forward_main(SettingsChange::thinking(ThinkingConfig::Off));
+    within(|| live.is_pending());
+    app.follow_runs(&mut Envelope {
+        event: AgentEvent::TextDelta {
+            text: NEXT_RUN_TEXT.into(),
+        },
+        subagent: None,
+        run_id: app.run_id + 1,
+        workflow: None,
+        task: None,
+    });
+    let shown = app
+        .main_control
+        .as_ref()
+        .is_some_and(|control| control.live.is_pending());
+    (live.take_pending().is_some(), shown)
+}
+
+#[test]
+fn a_remote_tab_hands_a_pick_to_the_hosts_running_conversation_as_its_tab_does() {
+    let mut app = test_app();
+    let config = AgentConfig {
+        generate_titles: false,
+        summarize_memory: false,
+        ..AgentConfig::default()
+    };
+    let mut linked = Linked::open(&mut app, &config);
+
+    let (taken_locally, shown_locally) = pick_while_running(&mut app, &linked.local);
+    let (taken_remotely, shown_remotely) =
+        pick_while_running(&mut linked.remote_app, &linked.local);
+    linked.close();
+
+    assert_eq!(taken_locally, Some(ThinkingConfig::Off), "{PICK_DIVERGED}");
+    assert_eq!(taken_remotely, taken_locally, "{PICK_DIVERGED}");
+    assert!(shown_locally, "{PICK_UNSHOWN}");
+    assert!(shown_remotely, "{PICK_UNSHOWN}");
+}
+
+#[test]
+fn a_remote_tab_shows_a_pick_until_its_hosts_next_run_began() {
+    let mut app = test_app();
+    let config = AgentConfig {
+        generate_titles: false,
+        summarize_memory: false,
+        ..AgentConfig::default()
+    };
+    let mut linked = Linked::open(&mut app, &config);
+
+    let locally = pick_across_runs(&mut app, &linked.local);
+    let remotely = pick_across_runs(&mut linked.remote_app, &linked.local);
+    linked.close();
+
+    assert_eq!(locally, (true, true), "{PICK_LOST}");
+    assert_eq!(remotely, (true, false), "{PICK_LINGERED}");
 }

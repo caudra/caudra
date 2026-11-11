@@ -10,9 +10,10 @@ use arc_swap::ArcSwap;
 use caudra_agent::context::ContextKey;
 use caudra_agent::native::{Project, TRANSCRIPT_CHUNK_ITEMS};
 use caudra_agent::session::control::{
-    AsideRequest, AutopilotRequest, CancelTarget, ControlError, ControlReply, Controller,
-    GoalRequest, LiveCommand, QueuePrompt, QueueRequest, Restored, SessionCommand, SessionControl,
-    SessionModel, SessionRequest, TaskOperation, TaskTarget, Transition, WorkspaceRebindTarget,
+    AgentCommand, AsideRequest, AutopilotRequest, CancelTarget, ControlError, ControlReply,
+    Controller, GoalRequest, LiveCommand, QueuePrompt, QueueRequest, Restored, SessionCommand,
+    SessionControl, SessionModel, SessionRequest, TaskOperation, TaskTarget, Transition,
+    WorkspaceRebindTarget,
 };
 use caudra_agent::session::query::{QueryAnswer, Revisioned, SessionQuery, ToolsPreviewSelection};
 use caudra_agent::session::scheduler::DeliveryReport;
@@ -543,7 +544,9 @@ fn a_remote_tab_whose_channel_dropped_closes_asks_nothing_more_and_is_never_serv
 #[test_case(|control, _| answer(control, |reply| SessionCommand::Goal(GoalRequest::Clear { reply })) ; "goal")]
 #[test_case(|control, _| answer(control, |reply| SessionCommand::Autopilot { request: AutopilotRequest::Stop { by: AutopilotStopper::Command }, reply }) ; "autopilot")]
 #[test_case(|control, _| answer(control, |reply| SessionCommand::CancelRun { target: CancelTarget::Current, reply }) ; "cancel")]
+#[test_case(|control, _| answer(control, |reply| SessionCommand::Run { command: AgentCommand::Cancel { run_id: NO_RUN }, reply }) ; "run_cancel")]
 #[test_case(|control, _| answer(control, |reply| SessionCommand::Conversation { task_id: None, command: LiveCommand::RetryNow, reply }) ; "conversation")]
+#[test_case(|control, _| answer(control, |reply| SessionCommand::SwitchConversation { task_id: None, model: None, thinking: Some(ThinkingConfig::Off.to_string()), reply }) ; "switch_conversation")]
 #[test_case(|control, _| answer(control, |reply| SessionCommand::Queue(QueueRequest::Pause { paused: true, reply })) ; "queue")]
 #[test_case(|control, _| answer(control, |reply| SessionCommand::Answer { request_id: NOT_A_SERVER.into(), payload: SAID.into(), by: Answerer::User, reply }) ; "answer")]
 #[test_case(|control, _| answer(control, |reply| SessionCommand::Mcp { command: McpCommand::Reconnect { server: NOT_A_SERVER.into() }, reply }) ; "mcp")]

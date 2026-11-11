@@ -1124,6 +1124,11 @@ mod tests {
         "prefix_changed"
     )]
     #[test_case(
+        SessionCommand::Run { command: AgentCommand::Cancel { run_id: 1 }, reply: ControlReply::ignored() }.into(),
+        WireOperation::Run { command: WireAgentCommand::Cancel { run_id: 1 } } ;
+        "run_cancel"
+    )]
+    #[test_case(
         SessionCommand::SendInput { input: Box::new(with_document()), reply: ControlReply::ignored() }.into(),
         WireOperation::QueueSubmit {
             prompt: said_prompt(vec![WireDocument {
