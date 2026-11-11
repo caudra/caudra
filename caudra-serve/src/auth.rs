@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,6 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http::header::{AUTHORIZATION, HOST, ORIGIN, UPGRADE, WWW_AUTHENTICATE};
 use http::{HeaderMap, Method, StatusCode};
-use if_addrs::Interface;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
@@ -23,6 +22,7 @@ use crate::ServeError;
 use crate::acp_socket::single;
 use crate::devices::{DeviceId, Devices, UnsavedSignOut};
 use crate::instance::{HTTP_SCHEME, ServerUrl};
+use crate::interfaces::{PairChoice, PairInterface};
 use crate::node::Caller;
 use crate::routes::AppState;
 use crate::terminal::TerminalId;
@@ -48,7 +48,7 @@ const BEARER_SEPARATOR: char = ' ';
 pub const LOCALHOST: &str = "localhost";
 /// What precedes the login code in the URL a person opens.
 pub const LOGIN_FRAGMENT: &str = "/#code=";
-pub(crate) const LOGIN_CODE_LIFETIME: Duration = Duration::from_secs(5 * 60);
+pub const LOGIN_CODE_LIFETIME: Duration = Duration::from_secs(5 * 60);
 /// A page asks for a ticket right before it opens its socket.
 pub(crate) const TICKET_LIFETIME: Duration = Duration::from_secs(30);
 /// A terminal's page asks for its ticket once the terminal started.
@@ -143,12 +143,16 @@ impl LoginCode {
         format!("{server}{LOGIN_FRAGMENT}{}", self.0)
     }
 
-    /// A link with this one code for each of `addresses`, so whichever one
+    /// A link with this one code at each of `interfaces`, so whichever one
     /// device opens first spends them all.
-    pub(crate) fn pair_urls(&self, addresses: &[SocketAddr]) -> Vec<String> {
-        addresses
+    pub(crate) fn pair_choices(&self, interfaces: &[PairInterface]) -> Vec<PairChoice> {
+        interfaces
             .iter()
-            .map(|addr| self.login_url(&ServerUrl::from(*addr)))
+            .map(|interface| PairChoice {
+                interface: interface.interface.clone(),
+                address: interface.address,
+                url: self.login_url(&ServerUrl::from(interface.address)),
+            })
             .collect()
     }
 }
@@ -541,42 +545,6 @@ fn bearer_tokens(headers: &HeaderMap) -> impl Iterator<Item = &str> {
         .filter_map(|value| bearer_token(value.to_str().ok()?))
 }
 
-/// The addresses other devices reach a server bound to `bound` at: that
-/// address, or for one that is unspecified, each address this machine's
-/// interfaces had at start that [`reaches_wildcard`] admits.
-pub(crate) fn reachable_addresses(bound: IpAddr, dual_stack: bool) -> Vec<IpAddr> {
-    if bound.is_loopback() {
-        return Vec::new();
-    }
-    if !bound.is_unspecified() {
-        return vec![bound];
-    }
-    let interfaces = if_addrs::get_if_addrs().unwrap_or_else(|error| {
-        tracing::warn!(%error, "no interface addresses; only loopback reaches the server");
-        Vec::new()
-    });
-    let mut addresses: Vec<IpAddr> = interfaces
-        .iter()
-        .map(Interface::ip)
-        .filter(|ip| reaches_wildcard(*ip, bound, dual_stack))
-        .collect();
-    addresses.sort();
-    addresses.dedup();
-    addresses
-}
-
-/// Whether another device reaches a listener on the wildcard `bound` at
-/// interface address `ip`: one of the family the listener takes, IPv4 for
-/// `0.0.0.0`, IPv6 for `::`, and both for a `dual_stack` `::`. Never at a
-/// loopback address, nor at an IPv6 link-local one, which a URL names only
-/// with a zone that browsers refuse. An IPv4 link-local one works.
-fn reaches_wildcard(ip: IpAddr, bound: IpAddr, dual_stack: bool) -> bool {
-    match ip {
-        IpAddr::V4(ip) => !ip.is_loopback() && (bound.is_ipv4() || dual_stack),
-        IpAddr::V6(ip) => !ip.is_loopback() && !ip.is_unicast_link_local() && bound.is_ipv6(),
-    }
-}
-
 /// Whom the server answers: `localhost`, loopback, the addresses it listens
 /// on, and the names and addresses `[serve] allowed_hosts` lists. A page on
 /// another site that a DNS name resolves to this machine reaches the server
@@ -791,6 +759,7 @@ pub(crate) async fn require_cli(request: Request, next: Next) -> Response {
 #[cfg(test)]
 mod tests {
     use http::header::{AUTHORIZATION, CONNECTION, COOKIE, HOST, SET_COOKIE};
+    use std::net::SocketAddr;
     use std::sync::atomic::Ordering;
 
     use http::{HeaderName, Method, StatusCode};
@@ -805,6 +774,7 @@ mod tests {
     use crate::events::EVENTS_PATH;
     use crate::grouped::{PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
     use crate::instance::SERVE_DIRECTORY;
+    use crate::interfaces::pair_interfaces;
     use crate::projects::{self, PROJECT_WORKTREES_PATH, SESSION_PATH, WORKTREE_PATH};
     use crate::routes::{INFO_PATH, LOGIN_CODE_FIELD, LOGIN_CODE_PATH, LOGIN_PATH, SHUTDOWN_PATH};
     use crate::sessions::{HELD_PATH, PROJECTS_PATH, SEARCH_PATH, search_path};
@@ -834,9 +804,6 @@ mod tests {
     const ALLOWED_NAME: &str = "caudra.tail0.ts.net";
     const LAN_ADDRESS: &str = "10.0.58.22";
     const OTHER_LAN_ADDRESS: &str = "10.0.58.23";
-    const IPV4_LINK_LOCAL: &str = "169.254.10.20";
-    const IPV6_LINK_LOCAL: &str = "fe80::1";
-    const GLOBAL_IPV6: &str = "2001:db8::22";
     const SOCKETS_LEFT_OPEN: &str = "a signed-out device's sockets stayed open";
     const WEBSOCKET: &str = "websocket";
     const UPGRADE_TOKEN: &str = "Upgrade";
@@ -1589,10 +1556,11 @@ mod tests {
     #[test]
     fn every_address_bind_answers_each_interface_address_of_its_family() {
         let interfaces = if_addrs::get_if_addrs().unwrap();
-        let hosts = Hosts::new(
-            reachable_addresses(Ipv4Addr::UNSPECIFIED.into(), false),
-            &[],
-        );
+        let addresses = pair_interfaces(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0), false)
+            .into_iter()
+            .map(|interface| interface.address.ip())
+            .collect();
+        let hosts = Hosts::new(addresses, &[]);
 
         for interface in &interfaces {
             let host = match interface.ip() {
@@ -1601,51 +1569,6 @@ mod tests {
             };
             let answered = interface.is_loopback() || interface.ip().is_ipv4();
             assert_eq!(hosts.admits(&host), answered, "{host}");
-        }
-    }
-
-    #[test_case(LAN_ADDRESS, "0.0.0.0", false, true ; "ipv4_for_the_ipv4_wildcard")]
-    #[test_case(IPV4_LINK_LOCAL, "0.0.0.0", false, true ; "ipv4_link_local")]
-    #[test_case("127.0.0.1", "0.0.0.0", false, false ; "ipv4_loopback")]
-    #[test_case(GLOBAL_IPV6, "0.0.0.0", false, false ; "ipv6_for_the_ipv4_wildcard")]
-    #[test_case(GLOBAL_IPV6, "::", false, true ; "ipv6_for_the_ipv6_wildcard")]
-    #[test_case(IPV6_LINK_LOCAL, "::", true, false ; "ipv6_link_local")]
-    #[test_case("::1", "::", true, false ; "ipv6_loopback")]
-    #[test_case(LAN_ADDRESS, "::", true, true ; "ipv4_for_a_dual_stack_ipv6_wildcard")]
-    #[test_case(LAN_ADDRESS, "::", false, false ; "ipv4_for_an_ipv6_only_wildcard")]
-    fn wildcard_bind_is_reached_at_addresses_of_the_families_it_takes(
-        ip: &str,
-        bound: &str,
-        dual_stack: bool,
-        reached: bool,
-    ) {
-        assert_eq!(
-            reaches_wildcard(ip.parse().unwrap(), bound.parse().unwrap(), dual_stack),
-            reached
-        );
-    }
-
-    #[test_case(Ipv4Addr::LOCALHOST.into(), &[] ; "loopback")]
-    #[test_case(Ipv6Addr::LOCALHOST.into(), &[] ; "ipv6_loopback")]
-    #[test_case(LAN_ADDRESS.parse().unwrap(), &[LAN_ADDRESS] ; "one_address")]
-    fn other_devices_reach_a_specific_bind_at_its_address(bound: IpAddr, reached: &[&str]) {
-        let reached: Vec<IpAddr> = reached.iter().map(|ip| ip.parse().unwrap()).collect();
-
-        assert_eq!(reachable_addresses(bound, false), reached);
-    }
-
-    #[test_case(Ipv4Addr::UNSPECIFIED.into() ; "ipv4")]
-    #[test_case(Ipv6Addr::UNSPECIFIED.into() ; "ipv6")]
-    fn every_address_bind_is_never_reached_at_loopback(bound: IpAddr) {
-        let reached = reachable_addresses(bound, false);
-
-        assert!(
-            reached
-                .iter()
-                .all(|ip| !ip.is_loopback() && !ip.is_unspecified())
-        );
-        if bound.is_ipv4() {
-            assert!(reached.iter().all(IpAddr::is_ipv4));
         }
     }
 

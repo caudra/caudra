@@ -1,5 +1,4 @@
 use std::mem;
-use std::net::SocketAddr;
 use std::process;
 use std::sync::Arc;
 use std::time::Instant;
@@ -31,6 +30,7 @@ use crate::auth::{
 use crate::devices::{self, DEVICE_PATH, DEVICES_PATH, device_label};
 use crate::docs;
 use crate::events::{self, EVENTS_PATH, EventHub};
+use crate::interfaces::PairInterface;
 use crate::lifetime::Lifetime;
 use crate::link::{self, HUB_HEADER_PREFIX, Selection};
 use crate::node::{Caller, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE};
@@ -87,7 +87,7 @@ pub(crate) struct LoginCodeReply {
     pub pid: u32,
     pub code: LoginCode,
     #[serde(default)]
-    pub addresses: Vec<SocketAddr>,
+    pub interfaces: Vec<PairInterface>,
     /// False from a server too old to say, which then reads as loopback
     /// only, as it did.
     #[serde(default)]
@@ -104,10 +104,8 @@ pub(crate) struct AppState {
     pub events: EventHub,
     pub hosts: Hosts,
     pub allowed_origins: Vec<String>,
-    /// Where other devices reach the server: none for one on loopback.
-    pub pair_addresses: Vec<SocketAddr>,
-    /// The address the server listens on.
-    pub bound: SocketAddr,
+    /// Where a device signs in, the likeliest first and loopback last.
+    pub pair_interfaces: Vec<PairInterface>,
     pub listens_beyond_loopback: bool,
 }
 
@@ -327,7 +325,7 @@ async fn login_code(
         Ok(code) => Ok(Json(LoginCodeReply {
             pid: process::id(),
             code,
-            addresses: state.pair_addresses.clone(),
+            interfaces: state.pair_interfaces.clone(),
             listens_beyond_loopback: state.listens_beyond_loopback,
         })),
         Err(error) => {
@@ -346,7 +344,7 @@ async fn shutdown(State(state): State<Arc<AppState>>) -> StatusCode {
 #[cfg(test)]
 mod tests {
     use std::future::ready;
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::Mutex;
 
     use futures_lite::future;
@@ -391,12 +389,12 @@ mod tests {
     const KEPT_HEADER: &str = "x-kept";
     const SOME_VALUE: &str = "someone";
 
-    /// The command line's answer when a server has no link to print: a
-    /// server on a wildcard may yet have no address another device reaches,
-    /// which is not the same as one on loopback.
+    /// Loopback is always the last link, and the advice for a server no
+    /// other device reaches tells a wildcard with no other address from a
+    /// loopback bind.
     #[test_case(Ipv4Addr::LOCALHOST.into(), LOOPBACK_ONLY ; "loopback_bind")]
     #[test_case(Ipv4Addr::UNSPECIFIED.into(), NO_REACHABLE_ADDRESS ; "wildcard_bind")]
-    fn pair_without_a_link_says_why_then_how_to_rebind(ip: IpAddr, why: &str) {
+    fn login_code_lists_loopback_last_and_says_how_to_rebind(ip: IpAddr, why: &str) {
         let server = TestServer::start_bound(ip);
 
         let reply = server.send_without_origin(Method::POST, LOGIN_CODE_PATH, |request| {
@@ -404,6 +402,14 @@ mod tests {
         });
         let reply: LoginCodeReply = serde_json::from_str(&reply.body).unwrap();
 
+        let last = reply.interfaces.last().map(|interface| interface.address);
+        assert_eq!(
+            last,
+            Some(SocketAddr::new(
+                Ipv4Addr::LOCALHOST.into(),
+                server.server.url().addr().port()
+            ))
+        );
         assert_eq!(
             no_pair_line(reply.listens_beyond_loopback),
             format!("{why} {REBIND_ADVICE}")

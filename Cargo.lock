@@ -875,6 +875,7 @@ dependencies = [
  "caudra-workspace",
  "clap",
  "color-eyre",
+ "crossterm",
  "flume",
  "futures-lite",
  "futures-util",

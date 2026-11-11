@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::process::{self, Command};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -60,7 +60,7 @@ use super::{
 use crate::acp_socket::{
     ACP_PATH, ACP_PROTOCOL, NODE_FIELD, SOCKET_LIMITS, Sockets, TICKET_PATH, TICKET_PROTOCOL_PREFIX,
 };
-use crate::auth::{Auth, Secret, reachable_addresses};
+use crate::auth::{Auth, Secret};
 use crate::browser::status_path;
 use crate::devices::{DEVICES_PATH, Devices};
 use crate::events::{
@@ -68,6 +68,7 @@ use crate::events::{
     TERMINALS_EVENT,
 };
 use crate::instance::{HTTP_SCHEME, SERVE_DIRECTORY};
+use crate::interfaces::pair_interfaces;
 use crate::node::{AcpClient, LocalNode, NODES_PREFIX, Node, NodeState, SELF_NODE};
 use crate::projects::{PROJECTS_PATH, Projects};
 use crate::qr;
@@ -115,6 +116,7 @@ const ID_FIELD: &str = "id";
 const PID_FIELD: &str = "pid";
 const URLS_FIELD: &str = "urls";
 const QR_CODES_FIELD: &str = "qr_codes";
+const INTERFACES_FIELD: &str = "interfaces";
 const ONLINE_FIELD: &str = "online";
 const REVOKED_FIELD: &str = "revoked";
 const POLICY_FIELD: &str = "policy";
@@ -1094,15 +1096,11 @@ fn node_requests_check_the_credential_before_the_node() {
     );
 }
 
-/// Only a browser draws codes, and no other device opens a URL on
-/// loopback.
+/// Only a browser gets each URL's interface and QR code, loopback's last.
 #[test_case(Ipv4Addr::LOCALHOST.into(), true ; "browser_on_loopback")]
 #[test_case(Ipv4Addr::UNSPECIFIED.into(), true ; "browser_on_wildcard")]
 #[test_case(Ipv4Addr::UNSPECIFIED.into(), false ; "command_line_on_wildcard")]
-fn invitation_has_a_qr_code_per_url_for_a_browser_another_device_reaches(
-    ip: IpAddr,
-    browser: bool,
-) {
+fn invitation_names_the_interface_and_qr_code_of_each_url_for_a_browser(ip: IpAddr, browser: bool) {
     let hub = TestServer::start_bound(ip);
     let token = if browser {
         hub.device_token()
@@ -1116,16 +1114,26 @@ fn invitation_has_a_qr_code_per_url_for_a_browser_another_device_reaches(
 
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     let invitation: Value = serde_json::from_str(&reply.body).unwrap();
-    let drawn = browser && !reachable_addresses(ip, false).is_empty();
-    let expected = drawn.then(|| {
-        invitation[URLS_FIELD]
-            .as_array()
-            .unwrap()
-            .iter()
+    let urls = invitation[URLS_FIELD].as_array().unwrap();
+    let port = hub.server.url().addr().port();
+    let last = Url::parse(urls.last().and_then(Value::as_str).unwrap()).unwrap();
+    let loopback = Ipv4Addr::LOCALHOST.to_string();
+    assert_eq!(
+        (last.host_str(), last.port()),
+        (Some(loopback.as_str()), Some(port))
+    );
+    let interfaces = pair_interfaces(SocketAddr::new(ip, port), false);
+    let expected_interfaces = browser.then(|| serde_json::to_value(&interfaces).unwrap());
+    let expected_codes = browser.then(|| {
+        urls.iter()
             .map(|url| serde_json::to_value(qr::view(url.as_str().unwrap()).unwrap()).unwrap())
             .collect::<Value>()
     });
-    assert_eq!(invitation.get(QR_CODES_FIELD), expected.as_ref());
+    assert_eq!(
+        invitation.get(INTERFACES_FIELD),
+        expected_interfaces.as_ref()
+    );
+    assert_eq!(invitation.get(QR_CODES_FIELD), expected_codes.as_ref());
 }
 
 #[test]

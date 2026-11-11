@@ -700,11 +700,15 @@ pub fn dispatch(
             acp::run(model.as_deref(), &cli)?;
         }
         Some(Command::Serve {
-            action: Some(ServeAction::Pair { node: false }),
+            action:
+                Some(ServeAction::Pair {
+                    node: false,
+                    interface,
+                }),
             ..
-        }) => return serve::pair().map(Finish::Exit),
+        }) => return serve::pair(interface.as_deref()).map(Finish::Exit),
         Some(Command::Serve {
-            action: Some(ServeAction::Pair { node: true }),
+            action: Some(ServeAction::Pair { node: true, .. }),
             ..
         }) => return serve::pair_node().map(Finish::Exit),
         Some(Command::Serve {

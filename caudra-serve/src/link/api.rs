@@ -28,6 +28,7 @@ use crate::Peer;
 use crate::acp_socket::{CONNECTION_UPGRADE, WEBSOCKET, handshake_key};
 use crate::auth::Principal;
 use crate::instance::HTTP_SCHEME;
+use crate::interfaces::PairInterface;
 use crate::qr::{self, QrView};
 use crate::routes::AppState;
 
@@ -55,13 +56,14 @@ pub(crate) struct NodeInvitation {
     pub expires_at: u64,
 }
 
-/// The invitation, and for a browser on a server other devices reach, a QR
-/// code of each URL, in the same order. The command line prints no code, and
-/// no other device opens a URL on loopback.
+/// The invitation, and for a browser, the interface of each URL and its QR
+/// code, in the same order. The command line prints neither.
 #[derive(Serialize)]
 struct InvitationReply {
     #[serde(flatten)]
     invitation: NodeInvitation,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    interfaces: Vec<PairInterface>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     qr_codes: Vec<QrView>,
 }
@@ -160,9 +162,9 @@ async fn list(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-/// `POST /api/nodes/invitations`: an invitation for each address another
-/// device reaches the server at, or its own address for a server on
-/// loopback alone, which pairs a node of this machine.
+/// `POST /api/nodes/invitations`: an invitation at each address the server
+/// answers at, the likeliest first and loopback, which pairs a node of this
+/// machine, last.
 async fn invite(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
@@ -171,13 +173,11 @@ async fn invite(
         Ok(links) => links,
         Err(refusal) => return *refusal,
     };
-    let addresses: Vec<Url> = match state.pair_addresses.as_slice() {
-        [] => vec![state.bound],
-        reachable => reachable.to_vec(),
-    }
-    .iter()
-    .filter_map(|address| dial_url(*address))
-    .collect();
+    let (interfaces, addresses): (Vec<PairInterface>, Vec<Url>) = state
+        .pair_interfaces
+        .iter()
+        .filter_map(|interface| Some((interface.clone(), dial_url(interface.address)?)))
+        .unzip();
     let invitation = match links.invite(&addresses).await {
         Ok(invitation) => invitation,
         Err(error) => {
@@ -185,20 +185,20 @@ async fn invite(
             return (StatusCode::INTERNAL_SERVER_ERROR, NO_INVITATION).into_response();
         }
     };
-    let drawn = matches!(principal, Principal::Device(_)) && !state.pair_addresses.is_empty();
-    let qr_codes = if drawn {
+    let (interfaces, qr_codes) = if matches!(principal, Principal::Device(_)) {
         match invitation.urls.iter().map(|url| qr::view(url)).collect() {
-            Ok(qr_codes) => qr_codes,
+            Ok(qr_codes) => (interfaces, qr_codes),
             Err(error) => {
                 tracing::error!(%error, "no QR code for a node invitation");
                 return (StatusCode::INTERNAL_SERVER_ERROR, NO_INVITATION).into_response();
             }
         }
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     Json(InvitationReply {
         invitation,
+        interfaces,
         qr_codes,
     })
     .into_response()
