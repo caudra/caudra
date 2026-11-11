@@ -7,9 +7,9 @@ use std::sync::Arc;
 use crate::structured::{self, OutputRequest};
 use agent_client_protocol_schema::v1::{
     AgentResponse, CancelRequestNotification, CloseSessionRequest, CloseSessionResponse,
-    CurrentModeUpdate, DeleteSessionRequest, Error as AcpError, ExtResponse, ForkSessionRequest,
-    InitializeRequest, ListSessionsRequest, LoadSessionRequest, NewSessionRequest, PromptRequest,
-    RequestId, ResumeSessionRequest, SessionConfigOptionValue, SessionId, SessionUpdate,
+    DeleteSessionRequest, Error as AcpError, ExtResponse, ForkSessionRequest, InitializeRequest,
+    ListSessionsRequest, LoadSessionRequest, NewSessionRequest, PromptRequest, RequestId,
+    ResumeSessionRequest, SessionConfigOptionValue, SessionId, SessionUpdate,
     SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
     SetSessionModeResponse,
 };
@@ -1044,12 +1044,11 @@ impl Server {
                             state.adopt_model(model);
                             state.plan = mode.plan_target();
                             state.current_mode.set(mode);
-                            state.outbound.session_update(
-                                &state.id(),
-                                SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new(
-                                    state.mode_id(),
-                                )),
-                            );
+                            let selected = state.mode_id();
+                            // A tab's runtime may have told the clients of this pick already.
+                            if !state.tab || state.told_mode != selected {
+                                state.tell_mode(selected);
+                            }
                         }
                         SelectedSetting::Thinking(thinking) => state.thinking = thinking,
                         SelectedSetting::Fast(fast) => state.fast = fast,
@@ -4640,6 +4639,7 @@ mod tests {
 
     const CONFIG_OPTION_UPDATE: &str = "config_option_update";
     const CURRENT_MODE_UPDATE: &str = "current_mode_update";
+    const MODE_TOLD_ONCE: &str = "a tab's clients hear each mode it switches to once";
     const EFFORT_HIGH: &str = "high";
     const YOLO: &str = "yolo";
 
@@ -4755,6 +4755,42 @@ mod tests {
             methods::MODE_PLAN
         );
         assert!(test.next_message()["error"].is_null());
+    }
+
+    /// A client's own mode pick on a tab's session is told once, whether the tab's runtime
+    /// reports the pick before the pick is answered or after.
+    #[test_case(true ; "runtime_first")]
+    #[test_case(false ; "answer_first")]
+    fn a_clients_mode_pick_on_a_tab_is_told_once(runtime_first: bool) {
+        let (mut test, _models) = reasoning_session();
+        let sid = test.sid.clone();
+        test.session_mut().tab = true;
+        let selected = || Incoming::TabModeSelected {
+            session: sid.clone(),
+            mode: methods::MODE_PLAN,
+        };
+
+        test.server.handle_message(request(
+            PROMPT_ID,
+            SESSION_SET_MODE,
+            json!({"sessionId": sid, "modeId": methods::MODE_PLAN}),
+        ));
+        if runtime_first {
+            assert!(test.server.handle_incoming(selected()).is_continue());
+        }
+        test.settle_next();
+        if !runtime_first {
+            assert!(test.server.handle_incoming(selected()).is_continue());
+        }
+
+        let told: Vec<Value> = test
+            .frames
+            .drain()
+            .map(|frame| frame.message())
+            .filter(|message| session_update_kind(message) == CURRENT_MODE_UPDATE)
+            .map(|message| message["params"]["update"]["currentModeId"].clone())
+            .collect();
+        assert_eq!(told, [methods::MODE_PLAN], "{MODE_TOLD_ONCE}");
     }
 
     #[test]

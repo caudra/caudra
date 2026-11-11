@@ -102,6 +102,11 @@ pub(crate) enum Incoming {
         outbound: Outbound,
         mode: AgentMode,
     },
+    /// The runtime of a tab's session selected the ACP mode `mode` names.
+    TabModeSelected {
+        session: SessionId,
+        mode: &'static str,
+    },
     /// A tab dropped the publication of the session `outbound` serves.
     Unpublish {
         session: SessionId,
@@ -1145,6 +1150,7 @@ impl Server {
                 outbound,
                 mode,
             } => self.follow_tab_mode(&session, &outbound, mode),
+            Incoming::TabModeSelected { session, mode } => self.tell_tab_mode(&session, mode),
             Incoming::Unpublish { session, outbound } => self.unpublish(&session, &outbound),
             Incoming::CloseTab {
                 session,

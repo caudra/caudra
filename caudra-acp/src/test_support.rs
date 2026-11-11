@@ -47,6 +47,7 @@ use crate::child_work::Children;
 use crate::claims::Claims;
 use crate::elicitation::ReplyFormat;
 use crate::lifecycle::{Incarnation, STOP_WITHIN, StartStep};
+use crate::methods::MODE_BUILD;
 use crate::outbound::{
     AskKind, Caller, ConnectionId, Frame, Outbound, Pending, PendingState, TURN_STARTED_METHOD,
 };
@@ -783,6 +784,7 @@ impl TestServer {
             published: false,
             stop_fence: None,
             current_mode: LiveMode::default(),
+            told_mode: MODE_BUILD,
             plan: None,
             model: Model::from_spec(SELECTED_SPEC).unwrap(),
             thinking: ThinkingConfig::Off,
