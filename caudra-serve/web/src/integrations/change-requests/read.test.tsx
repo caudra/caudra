@@ -80,7 +80,12 @@ test("list appends cursor pages, deduplicates and resets when the filter changes
 test("detail updates the tab title, renders remote images as links, and refreshes on focus", async () => {
   const tab = { kind: "change-request" as const, host: HOST, repo: REPO, number: REQUEST.number }
   let reads = 0
-  const { store } = await mount(<ChangeRequestTab id={tabId(tab)} tab={tab} />, async () => { reads++; return Response.json({ ...DETAIL, body: `![Screenshot](https://${HOST}/image.png)` }) })
+  const { store } = await mount(<ChangeRequestTab id={tabId(tab)} tab={tab} />, async path => {
+    if (path === "/api/integrations") return Response.json({ integrations: [DESCRIPTOR], connections: [CONNECTION] })
+    if (path.includes("/threads?")) return Response.json({ items: [] })
+    reads++
+    return Response.json({ ...DETAIL, body: `![Screenshot](https://${HOST}/image.png)` })
+  })
   expect(store.getState().changeRequestTitles[tabId(tab)]).toBe(REQUEST.title)
   expect(document.querySelector("img")).toBeNull()
   expect(document.body.textContent).toContain("Remote image: Screenshot")
@@ -91,7 +96,7 @@ test("detail updates the tab title, renders remote images as links, and refreshe
 
 test("checks and file sections fetch independently and show their details", async () => {
   const tab = { kind: "change-request" as const, host: HOST, repo: REPO, number: REQUEST.number }
-  await mount(<ChangeRequestTab id={tabId(tab)} tab={tab} />, async path => Response.json(path.includes("/checks?")
+  await mount(<ChangeRequestTab id={tabId(tab)} tab={tab} />, async path => Response.json(path === "/api/integrations" ? { integrations: [DESCRIPTOR], connections: [CONNECTION] } : path.includes("/threads?") ? { items: [] } : path.includes("/checks?")
     ? { items: [{ name: "Build", status: "completed", conclusion: "failure", url: null, started_at: TIME, completed_at: LATER, summary: "Compilation failed." }] }
     : path.includes("/files?") ? { items: [{ path: "src/main.ts", previous_path: null, status: "modified", additions: 4, deletions: 2, binary: false }], truncated: true }
     : DETAIL))
@@ -110,7 +115,12 @@ test("polls every minute only while visible and removes the timer on unmount", a
   const tab = { kind: "change-request" as const, host: HOST, repo: REPO, number: REQUEST.number }
   let reads = 0
   try {
-    await mount(<ChangeRequestTab id={tabId(tab)} tab={tab} />, async () => { reads++; return Response.json(DETAIL) })
+    await mount(<ChangeRequestTab id={tabId(tab)} tab={tab} />, async path => {
+      if (path === "/api/integrations") return Response.json({ integrations: [DESCRIPTOR], connections: [CONNECTION] })
+      if (path.includes("/threads?")) return Response.json({ items: [] })
+      reads++
+      return Response.json(DETAIL)
+    })
     const call = interval.mock.calls.find(call => call[1] === 60_000)
     expect(call).toBeDefined()
     const tick = call![0]

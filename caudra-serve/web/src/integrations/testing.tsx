@@ -51,7 +51,7 @@ export async function mount(node: ReactNode, fetch: Fetch, openIntegrations = ()
       </ShellContext.Provider>
     </StoreContext.Provider></RouterContextProvider>,
   ))
-  return { store, container }
+  return { store, container, router }
 }
 
 export const button = (label: string) => [...document.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent?.includes(label))!

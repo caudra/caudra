@@ -1,0 +1,121 @@
+import { test, expect, type Page } from "@playwright/test"
+import { execFile } from "node:child_process"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+import { promisify } from "node:util"
+import { hideSidebarSheet, openSettings } from "./settings"
+
+const exec = promisify(execFile)
+const TITLE = "Move the greeting into its own module"
+const MAIN = "src/main.rs"
+const GREETING = "src/greeting.rs"
+const BODY = "no behaviour change"
+const THREAD = "Should this greet the user by name rather than the world?"
+const REPLY = "The next change will add the user name."
+const COMMENT = "The module extraction looks good."
+const REVIEW = "Approved after reviewing the diff and checks."
+const TOKEN = "fixture-token"
+const API = "/api/integrations/change-requests/7"
+
+async function fixture(name: string) {
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const root = join(runtime.project, name)
+  const env = { ...runtime.env, GIT_AUTHOR_NAME: "Ada Lovelace", GIT_AUTHOR_EMAIL: "ada@example.invalid", GIT_COMMITTER_NAME: "Ada Lovelace", GIT_COMMITTER_EMAIL: "ada@example.invalid" }
+  const git = async (...args: string[]) => (await exec("git", args, { cwd: root, env })).stdout.trim()
+  await mkdir(join(root, "src"), { recursive: true })
+  await git("init", "-q", "-b", "feature")
+  await git("config", "commit.gpgsign", "false")
+  await git("remote", "add", "origin", "https://github.com/octo/hello.git")
+  await writeFile(join(root, MAIN), 'fn main() {\n    println!("Hello, world!");\n}\n')
+  await git("add", MAIN)
+  await git("commit", "-q", "-m", "Add greeting")
+  return { runtime, root }
+}
+
+async function signIn(page: Page, runtime: { binary: string; env: Record<string, string>; project: string }, cwd: string) {
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await expect(page.getByTestId("new-session-flow").filter({ visible: true })).toBeVisible()
+  if (!await page.getByTestId("cwd").filter({ visible: true }).isVisible()) await page.getByText("Advanced directory", { exact: true }).filter({ visible: true }).click()
+  await page.getByTestId("cwd").filter({ visible: true }).fill(cwd)
+  await page.getByTestId("new-session").filter({ visible: true }).click()
+  await expect(page.getByTestId("prompt").filter({ visible: true })).toBeVisible()
+  return new URL(page.url()).pathname
+}
+
+async function write(page: Page, path: string, method: string, status: number, action: () => Promise<unknown>) {
+  const [result] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === path && response.request().method() === method),
+    action(),
+  ])
+  expect(result.status(), `${method} ${path}`).toBe(status)
+  await expect(page.getByRole("alert").filter({ visible: true })).toHaveCount(0)
+  return result.request().postDataJSON()
+}
+
+test("connects an integration, reviews a pull request, replies, resolves and merges", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const { runtime, root } = await fixture(`integrations-${info.project.name}`)
+  const errors: string[] = []
+  page.on("pageerror", error => errors.push(error.message))
+  try {
+    const session = await signIn(page, runtime, root)
+    await openSettings(page)
+    await page.getByTestId("open-integrations").click()
+    const settings = page.getByRole("dialog", { name: "Integrations", exact: true })
+    await expect(settings).toBeVisible()
+    const service = settings.locator("section").filter({ has: page.getByRole("heading", { name: "GitHub", exact: true }) })
+    await service.getByRole("radio", { name: "Token", exact: true }).check()
+    await service.locator('input[type="password"]').fill(TOKEN)
+    await write(page, "/api/integrations/connections", "POST", 201, () => service.getByRole("button", { name: "Connect", exact: true }).click())
+    await expect(service.getByText("ada", { exact: true })).toBeVisible()
+    await expect(service.getByText("connected", { exact: true })).toBeVisible()
+    await settings.getByRole("button", { name: "Close", exact: true }).click()
+    await hideSidebarSheet(page)
+
+    await page.goto(`${session}?panel=changes`)
+    const chip = page.getByRole("button", { name: new RegExp(`^#7 ${TITLE}`) }).filter({ visible: true })
+    await expect(chip).toBeVisible()
+    await chip.click()
+    await expect(page.getByRole("tab", { name: `#7 ${TITLE}`, exact: true }).filter({ visible: true })).toHaveAttribute("aria-selected", "true")
+    await expect(page.getByRole("heading", { name: `#7 ${TITLE}`, exact: true }).filter({ visible: true })).toBeVisible()
+    await expect(page.getByText(BODY, { exact: true }).filter({ visible: true })).toBeVisible()
+
+    const section = (name: string) => page.getByRole("navigation", { name: "Pull request sections" }).filter({ visible: true }).getByRole("button", { name, exact: true })
+    await section("Checks").click()
+    await expect(page.getByRole("link", { name: "build", exact: true }).filter({ visible: true })).toBeVisible()
+    await expect(page.getByRole("link", { name: "test", exact: true }).filter({ visible: true })).toBeVisible()
+
+    await section("Files").click()
+    const main = page.getByRole("button", { name: /^src\/main\.rs modified/ }).filter({ visible: true })
+    await expect(main).toBeVisible()
+    await expect(page.getByRole("button", { name: new RegExp(`^${GREETING.replace(".", "\\.")} added`) }).filter({ visible: true })).toBeVisible()
+    await main.click()
+    await expect(page.getByRole("region", { name: `Diff for ${MAIN}`, exact: true }).filter({ visible: true })).toBeVisible()
+    const thread = page.locator("details").filter({ hasText: THREAD }).filter({ visible: true })
+    await expect(thread.locator("summary")).toContainText(`${MAIN}:4 (new side)`)
+    await expect(thread.locator("summary")).toContainText("Unresolved")
+    await thread.getByLabel("Reply to thread", { exact: true }).fill(REPLY)
+    await write(page, `${API}/threads/PRRT_kwDOhello0001/replies`, "POST", 201, () => thread.getByRole("button", { name: "Reply", exact: true }).click())
+    await write(page, `${API}/threads/PRRT_kwDOhello0001/resolved`, "PUT", 204, () => thread.getByRole("button", { name: "Resolve thread", exact: true }).click())
+
+    await section("Conversation").click()
+    await page.getByLabel("Conversation comment", { exact: true }).filter({ visible: true }).fill(COMMENT)
+    await write(page, `${API}/comments`, "POST", 201, () => page.getByRole("button", { name: "Post comment", exact: true }).filter({ visible: true }).click())
+    await page.getByLabel("Verdict", { exact: true }).filter({ visible: true }).selectOption("approve")
+    await page.getByLabel("Review summary", { exact: true }).filter({ visible: true }).fill(REVIEW)
+    const review = await write(page, `${API}/reviews`, "POST", 201, () => page.getByRole("button", { name: "Submit review", exact: true }).filter({ visible: true }).click())
+    expect(review).toEqual({ verdict: "approve", body: REVIEW, comments: [] })
+
+    await page.getByLabel("Merge method", { exact: true }).filter({ visible: true }).selectOption("squash")
+    await page.getByRole("button", { name: "Merge pull request", exact: true }).filter({ visible: true }).click()
+    const confirmation = page.getByRole("alertdialog", { name: "Merge pull request?", exact: true })
+    await expect(confirmation).toBeVisible()
+    const merge = await write(page, `${API}/merge`, "POST", 204, () => confirmation.getByRole("button", { name: "Merge", exact: true }).click())
+    expect(merge.method).toBe("squash")
+    expect(merge.expected_head_sha).toBe("c0ffee0000000000000000000000000000000007")
+    await expect(confirmation).not.toBeVisible()
+  } finally {
+    expect(errors).toEqual([])
+  }
+})

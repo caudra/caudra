@@ -81,6 +81,10 @@ export const mergeInputSchema = z.object({ method: mergeMethodSchema, title: z.s
 export const stateInputSchema = z.object({ state: z.enum(["open", "closed", "ready", "draft"]) })
 
 export type Descriptor = z.infer<typeof descriptorSchema>
+export type Capabilities = z.infer<typeof capabilitiesSchema>
+export type ReviewInput = z.infer<typeof reviewInputSchema>
+export type MergeInput = z.infer<typeof mergeInputSchema>
+export type RequestState = z.infer<typeof stateInputSchema>["state"]
 export type Connection = z.infer<typeof connectionSchema>
 export type Integrations = z.infer<typeof integrationsSchema>
 export type Connect = z.infer<typeof connectSchema>

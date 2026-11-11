@@ -102,7 +102,7 @@ function TabContent({ id }: { id: TabId }) {
     case "chat":
       return <MainPane />
     case "change-request":
-      return shown ? <Suspense fallback={<p className={LOADING}>Loading pull request…</p>}><ChangeRequestTab id={id} tab={tab} /></Suspense> : null
+      return <Suspense fallback={<p className={LOADING}>Loading pull request…</p>}><ChangeRequestTab id={id} tab={tab} shown={shown} /></Suspense>
     case "terminal":
       return <TerminalContent tab={tab} focused={focused} />
     case "browser":

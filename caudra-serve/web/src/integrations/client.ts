@@ -1,6 +1,6 @@
 import { z } from "zod"
 import { SignedOut, UNAUTHORIZED } from "@/store/shell"
-import { changeRequestsSchema, checksSchema, connectionSchema, detailSchema, errorSchema, filesSchema, fileRevisionsSchema, integrationsSchema, threadsSchema, IntegrationError, type Connect, type Repo, type RequestRef } from "./schema"
+import { changeRequestsSchema, checksSchema, commentSchema, connectionSchema, detailSchema, errorSchema, filesSchema, fileRevisionsSchema, integrationsSchema, reviewSchema, threadsSchema, IntegrationError, type Connect, type MergeInput, type Repo, type RequestRef, type RequestState, type ReviewInput } from "./schema"
 
 type Options = { token: () => string | null; fetch?: (path: string, init?: RequestInit) => Promise<Response> }
 type Query = Record<string, string | number | undefined>
@@ -31,6 +31,9 @@ export function integrationsClient(options: Options) {
   const connectionPath = (id: string) => `/connections/${encodeURIComponent(id)}`
   const requestPath = ({ number }: RequestRef, suffix = "") => `/change-requests/${number}${suffix}`
   const repoQuery = ({ host, repo }: Repo) => ({ host, repo })
+  const write = (ref: RequestRef, suffix: string, body: unknown, method = "POST") => request(requestPath(ref, suffix), repoQuery(ref), {
+    method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  })
   return {
     list: () => read(integrationsSchema, ""),
     connect: async (body: Connect) => connectionSchema.parse(await (await post("/connections", body)).json()),
@@ -42,5 +45,11 @@ export function integrationsClient(options: Options) {
     files: (ref: RequestRef) => read(filesSchema, requestPath(ref, "/files"), repoQuery(ref)),
     file: (ref: RequestRef, path: string) => read(fileRevisionsSchema, requestPath(ref, "/file"), { ...repoQuery(ref), path }),
     threads: (ref: RequestRef) => read(threadsSchema, requestPath(ref, "/threads"), repoQuery(ref)),
+    comment: async (ref: RequestRef, body: string) => commentSchema.parse(await (await write(ref, "/comments", { body })).json()),
+    reply: async (ref: RequestRef, thread: string, body: string) => commentSchema.parse(await (await write(ref, `/threads/${encodeURIComponent(thread)}/replies`, { body })).json()),
+    resolve: async (ref: RequestRef, thread: string, resolved: boolean) => { await write(ref, `/threads/${encodeURIComponent(thread)}/resolved`, { resolved }, "PUT") },
+    review: async (ref: RequestRef, body: ReviewInput) => reviewSchema.parse(await (await write(ref, "/reviews", body)).json()),
+    merge: async (ref: RequestRef, body: MergeInput) => { await write(ref, "/merge", body) },
+    state: async (ref: RequestRef, state: RequestState) => { await write(ref, "/state", { state }, "PUT") },
   }
 }

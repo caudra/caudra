@@ -1,0 +1,28 @@
+import { Button } from "@/components/ui/button"
+import { byteLength, type Attachment } from "@/composer/draft"
+import { randomId } from "@/lib/random-id"
+import { usePanel } from "@/router"
+import { useAddToChat } from "@/workbench/open"
+import type { ChangeRequestDetail, Check, Thread } from "../schema"
+
+export function requestText(request: ChangeRequestDetail): string {
+  return `Pull request #${request.number}: ${request.title}\n${request.url}\nBranch: ${request.head_ref} into ${request.base_ref}\nState: ${request.state}${request.draft ? " (draft)" : ""}\n\n${request.body}`
+}
+
+export function threadText(thread: Thread, url: string): string {
+  return `Review thread: ${thread.path}:${thread.line ?? "unknown"} (${thread.side} side)\n${url}\n${thread.resolved ? "Resolved" : "Unresolved"}${thread.outdated ? ", outdated" : ""}\n\n${thread.comments.map(comment => `${comment.author?.login ?? "Unknown author"}:\n${comment.body}`).join("\n\n")}`
+}
+
+export function checkText(check: Check): string {
+  return `Check: ${check.name}\nConclusion: ${check.conclusion ?? check.status}\n${check.url ?? ""}\n\n${check.summary ?? ""}`
+}
+
+export function textAttachment(name: string, text: string): Attachment {
+  return { kind: "text", id: randomId(), name, text, size: byteLength(text) }
+}
+
+export function AddToChat({ name, text }: { name: string; text: string }) {
+  const add = useAddToChat()
+  const { sessionId } = usePanel()
+  return <Button variant="outline" disabled={!sessionId} title={sessionId ? undefined : "Open a session to add this to chat."} onClick={() => add(textAttachment(name, text))}>Add to chat</Button>
+}
