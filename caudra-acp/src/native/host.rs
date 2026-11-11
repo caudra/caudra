@@ -30,9 +30,9 @@ use smol::future;
 
 use super::rpc::{
     OperationId, WireAgentCommand, WireAsideKind, WireAutomationSignal, WireAutopilotRequest,
-    WireClientSpend, WireControlError, WireHold, WireImplementOpening, WireMcpCommand,
-    WireOperation, WireOperationStatus, WireOutcome, WirePrompt, WireQuery, WireReply, WireRequest,
-    WireRestored, WireResult, WireTaskGuideState, WireTransition,
+    WireChunk, WireClientSpend, WireControlError, WireHold, WireImplementOpening, WireMcpCommand,
+    WireOperation, WireOperationStatus, WireOutcome, WirePrompt, WireQuery, WireRead, WireReply,
+    WireRequest, WireRestored, WireResult, WireTaskGuideState, WireTransition,
 };
 use crate::locked;
 
@@ -43,6 +43,15 @@ pub const UNCOUNTABLE_SPEND: &str =
     "a controller's spend must cost a finite amount of zero or more";
 /// What a continuation answers when its admission ended without saying how.
 pub const CONTINUATION_ENDED: &str = "the continuation ended before it was admitted";
+/// Why [`UnresolvedIntents`] refuses an intent, after the intent's name.
+pub const UNRESOLVED_INTENT: &str = "is not resolved for a controller across a link yet";
+pub const PROMPT_INTENT: &str = "A prompt";
+pub const SELECTION_INTENT: &str = "A model selection";
+pub const SETTINGS_INTENT: &str = "A settings reload";
+pub const TRANSITION_INTENT: &str = "A transition";
+pub const SETTINGS_CHANGE_INTENT: &str = "A settings change";
+pub const FORK_ADOPTION_INTENT: &str = "A fork's adoption";
+pub const BUFFER_ACTION_INTENT: &str = "A buffer action";
 
 /// What the host resolves a request's intent into, from its own config and workspace.
 pub type Resolving<T> = BoxFuture<'static, Result<T, String>>;
@@ -64,7 +73,57 @@ pub trait HostIntents: Send + Sync {
     fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId>;
     /// Runs `action` of the live buffer `buffer_id` at `row`. False when the host knows no
     /// such buffer or action.
-    fn buffer_action(&self, buffer_id: u64, action: &str, row: usize) -> bool;
+    fn buffer_action(&self, buffer_id: u64, action: &str, row: usize) -> Result<bool, String>;
+}
+
+/// The intents of a controller across a link, each refused by name until the node resolves
+/// them from its own config and workspace (RT6-4r).
+pub struct UnresolvedIntents;
+
+impl UnresolvedIntents {
+    fn refused<T: Send + 'static>(intent: &str) -> Resolving<T> {
+        Box::pin(future::ready(Err(unresolved(intent))))
+    }
+}
+
+fn unresolved(intent: &str) -> String {
+    format!("{intent} {UNRESOLVED_INTENT}")
+}
+
+impl HostIntents for UnresolvedIntents {
+    fn prompt(&self, _: WirePrompt) -> Resolving<AgentInput> {
+        Self::refused(PROMPT_INTENT)
+    }
+
+    fn selection(&self, _: String, _: String, _: bool) -> Resolving<SessionModel> {
+        Self::refused(SELECTION_INTENT)
+    }
+
+    fn settings(&self) -> Resolving<SessionSettings> {
+        Self::refused(SETTINGS_INTENT)
+    }
+
+    fn transition(&self, _: WireTransition) -> Resolving<Transition> {
+        Self::refused(TRANSITION_INTENT)
+    }
+
+    fn settings_change(&self, _: Option<String>, _: Option<String>) -> Resolving<SettingsChange> {
+        Self::refused(SETTINGS_CHANGE_INTENT)
+    }
+
+    fn adopt_fork(&self, _: ForkedSession) -> Resolving<CaudraId> {
+        Self::refused(FORK_ADOPTION_INTENT)
+    }
+
+    fn buffer_action(&self, _: u64, _: &str, _: usize) -> Result<bool, String> {
+        Err(unresolved(BUFFER_ACTION_INTENT))
+    }
+}
+
+/// What a link answers a [`WireRead`] from: what it holds for the attachment, never the
+/// session.
+pub trait ChunkSource: Send + Sync {
+    fn read(&self, read: &WireRead) -> Option<WireChunk>;
 }
 
 type Pending = BoxFuture<'static, WireResult>;
@@ -155,6 +214,7 @@ pub struct HostRpc {
     generation: u64,
     intents: Arc<dyn HostIntents>,
     operations: Arc<OperationRegistry>,
+    chunks: Arc<dyn ChunkSource>,
 }
 
 impl HostRpc {
@@ -164,6 +224,7 @@ impl HostRpc {
         generation: u64,
         intents: Arc<dyn HostIntents>,
         operations: Arc<OperationRegistry>,
+        chunks: Arc<dyn ChunkSource>,
     ) -> Self {
         Self {
             control,
@@ -171,6 +232,7 @@ impl HostRpc {
             generation,
             intents,
             operations,
+            chunks,
         }
     }
 
@@ -216,8 +278,11 @@ impl HostRpc {
             }
             let operations = Arc::clone(&self.operations);
             let replies = replies.clone();
-            let check = matches!(operation, WireOperation::Status { .. });
-            if !check {
+            let recorded = !matches!(
+                operation,
+                WireOperation::Status { .. } | WireOperation::Read { .. }
+            );
+            if recorded {
                 operations.begin(op);
             }
             let pending = match self.issue(operation).await {
@@ -226,7 +291,7 @@ impl HostRpc {
             };
             smol::spawn(async move {
                 let result = pending.await;
-                if !check {
+                if recorded {
                     operations.settle(op, &result);
                 }
                 let _ = replies.send(WireReply { op, result });
@@ -581,9 +646,13 @@ impl HostRpc {
                 buffer_id,
                 action,
                 row,
-            } => Box::pin(future::ready(Ok(WireOutcome::Flag {
-                value: self.intents.buffer_action(buffer_id, &action, row),
-            }))),
+            } => {
+                let value = self
+                    .intents
+                    .buffer_action(buffer_id, &action, row)
+                    .map_err(|message| WireControlError::Refused { message })?;
+                Box::pin(future::ready(Ok(WireOutcome::Flag { value })))
+            }
             WireOperation::ControllerHold { hold } => {
                 self.queue(|reply| self.hold(HoldChange::Set(hold.into()), reply), flag)
             }
@@ -749,6 +818,9 @@ impl HostRpc {
                     WireOutcome::from,
                 )
             }
+            WireOperation::Read { read } => Box::pin(future::ready(Ok(WireOutcome::Chunk {
+                chunk: self.chunks.read(&read),
+            }))),
         })
     }
 
@@ -999,6 +1071,7 @@ mod tests {
     use crate::native::rpc::WireRestoreMode;
     use crate::native::{OperationLedger, Settled};
     use crate::test_support::OFFLINE_SPEC;
+    use caudra_agent::native::{WireValueChunk, WireValueRef};
 
     const SESSION_COMMANDS: usize = 32;
     const QUEUE_REQUESTS: usize = 15;
@@ -1287,8 +1360,24 @@ mod tests {
             ready(Err(NO_FORK.into()))
         }
 
-        fn buffer_action(&self, buffer_id: u64, _: &str, _: usize) -> bool {
-            buffer_id == KNOWN_BUFFER
+        fn buffer_action(&self, buffer_id: u64, _: &str, _: usize) -> Result<bool, String> {
+            Ok(buffer_id == KNOWN_BUFFER)
+        }
+    }
+
+    /// Answers every read with the one value chunk it holds.
+    struct Held;
+
+    fn held_chunk() -> WireChunk {
+        WireChunk::Value(WireValueChunk {
+            start: 0,
+            text: PROMPT.into(),
+        })
+    }
+
+    impl ChunkSource for Held {
+        fn read(&self, _: &WireRead) -> Option<WireChunk> {
+            Some(held_chunk())
         }
     }
 
@@ -1314,14 +1403,19 @@ mod tests {
 
     impl Host {
         fn new() -> Self {
+            Self::resolving(Arc::new(Intents))
+        }
+
+        fn resolving(intents: Arc<dyn HostIntents>) -> Self {
             let (control, session) = SessionController::channel(ControlCapabilities::all());
             let controller = controller();
             let rpc = Arc::new(HostRpc::new(
                 Arc::new(control),
                 controller.clone(),
                 GENERATION,
-                Arc::new(Intents),
+                intents,
                 Arc::default(),
+                Arc::new(Held),
             ));
             Self {
                 rpc,
@@ -1541,6 +1635,79 @@ mod tests {
                 );
                 assert_eq!(result.is_ok(), ok, "{kind:?} answered {result:?}");
             }
+        });
+    }
+
+    /// R-2CREAD: a read is answered from what the link holds for the attachment, the values
+    /// and frames it sent references to and the transcript a snapshot names, so no session
+    /// command carries it and [`SESSION_COMMANDS`] stays as it was.
+    #[test]
+    fn a_chunk_read_never_reaches_the_session() {
+        smol::block_on(async {
+            let host = Host::new();
+            let link = host.link();
+            let mut ledger = OperationLedger::default();
+            let read = ledger.begin(WireOperation::Read {
+                read: WireRead::Value {
+                    reference: WireValueRef { id: 1, length: 1 },
+                    start: 0,
+                },
+            });
+            link.requests.send(read.clone()).expect("the host listens");
+
+            let reply = link.replies.recv_async().await.expect("the host replies");
+
+            assert_eq!(
+                ledger.settle(reply),
+                Some(Settled::Answered {
+                    op: read.op,
+                    result: Ok(WireOutcome::Chunk {
+                        chunk: Some(held_chunk()),
+                    }),
+                })
+            );
+            assert!(host.session.is_empty(), "a read reached the session");
+        });
+    }
+
+    #[test_case(WireOperation::QueueSubmit {
+        prompt: prompt(),
+        admission: PromptAdmission::Queue,
+    }, PROMPT_INTENT ; "prompt")]
+    #[test_case(WireOperation::Transition {
+        transition: WireTransition::Profile { name: CONTROLLER_LABEL.into() },
+    }, TRANSITION_INTENT ; "transition")]
+    #[test_case(WireOperation::ReloadSettings, SETTINGS_INTENT ; "settings")]
+    #[test_case(WireOperation::BufferAction {
+        buffer_id: KNOWN_BUFFER,
+        action: TASK.into(),
+        row: 0,
+    }, BUFFER_ACTION_INTENT ; "buffer_action")]
+    fn an_intent_the_node_does_not_resolve_yet_is_refused_by_name(
+        operation: WireOperation,
+        intent: &str,
+    ) {
+        smol::block_on(async {
+            let host = Host::resolving(Arc::new(UnresolvedIntents));
+            let link = host.link();
+            let mut ledger = OperationLedger::default();
+            let request = ledger.begin(operation);
+            link.requests
+                .send(request.clone())
+                .expect("the host listens");
+
+            let reply = link.replies.recv_async().await.expect("the host replies");
+
+            assert_eq!(
+                reply.result,
+                Err(WireControlError::Refused {
+                    message: format!("{intent} {UNRESOLVED_INTENT}"),
+                })
+            );
+            assert!(
+                host.session.is_empty(),
+                "a refused intent reached the session"
+            );
         });
     }
 

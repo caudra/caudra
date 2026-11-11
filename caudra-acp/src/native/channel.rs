@@ -1,0 +1,382 @@
+//! A native client's channel across a link: the session's snapshot, then its events and the
+//! replies to the client's requests, each a frame of its own, until either end lets go.
+//!
+//! Every frame is its JSON's length, four bytes big-endian, then the JSON. The host sends
+//! [`WireChannelFrame`]s and the client sends [`WireRequest`]s only.
+
+use std::collections::HashMap;
+use std::io::{self, ErrorKind};
+use std::sync::{Arc, Mutex};
+
+use caudra_agent::headless::SessionShares;
+use caudra_agent::native::{
+    BoundarySections, HostReads, NativeEncoder, Project, WireHostSections, WireTabSections,
+};
+use caudra_agent::permissions::PermissionManager;
+use caudra_agent::restart::RestoredInterruption;
+use caudra_agent::session::control::{Controller, SessionControl};
+use caudra_agent::session::events::RemoteEvent;
+use caudra_agent::session::session_queue::SessionQueue;
+use caudra_agent::session::{RunCancels, SessionResourceSlot, SharedBtwPrompt};
+use caudra_storage::id::CaudraId;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use smol::future;
+use smol::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use super::host::{ChunkSource, HostRpc, OperationRegistry, UnresolvedIntents};
+use super::rpc::{WireChunk, WireControlError, WireRead, WireReply, WireRequest};
+use crate::locked;
+use crate::owner::{NativeAttachment, NativeReads};
+use crate::policy::PolicySource;
+
+/// How many encoded bytes of a session's events a link may hold unwritten before the session
+/// cuts it, and the link resubscribes from a fresh snapshot.
+const LINK_EVENT_BUDGET: usize = 4 * 1024 * 1024;
+/// The largest frame either end of a native channel takes.
+pub const NATIVE_CHANNEL_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const FRAME_TOO_LARGE: &str = "a native channel frame is over its size limit";
+
+/// One frame the host sends a native client.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireChannelFrame {
+    /// The boundary frame the client installs the session from: first, and again after the
+    /// session cut a link that fell behind.
+    Snapshot(Box<RawValue>),
+    /// One of the session's events, as its native frame.
+    Frame(Box<RawValue>),
+    Reply(WireReply),
+}
+
+/// Writes `frame` as its JSON's length, then its JSON.
+pub async fn write_frame(
+    output: &mut (impl AsyncWrite + Unpin),
+    frame: &impl Serialize,
+) -> io::Result<()> {
+    let json = serde_json::to_vec(frame)?;
+    let length = u32::try_from(json.len())
+        .ok()
+        .filter(|_| json.len() <= NATIVE_CHANNEL_FRAME_BYTES)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, FRAME_TOO_LARGE))?;
+    output.write_all(&length.to_be_bytes()).await?;
+    output.write_all(&json).await?;
+    output.flush().await
+}
+
+/// Reads one frame [`write_frame`] wrote: `None` once the channel ended between frames, and
+/// an error for a frame over the limit or one that is not a `T`, as an unknown variant is.
+pub async fn read_frame<T: DeserializeOwned>(
+    input: &mut (impl AsyncRead + Unpin),
+) -> io::Result<Option<T>> {
+    let mut length = [0; size_of::<u32>()];
+    match input.read_exact(&mut length).await {
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(None),
+        read => read?,
+    }
+    let length = usize::try_from(u32::from_be_bytes(length))
+        .ok()
+        .filter(|length| *length <= NATIVE_CHANNEL_FRAME_BYTES)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, FRAME_TOO_LARGE))?;
+    let mut json = vec![0; length];
+    input.read_exact(&mut json).await?;
+    Ok(Some(serde_json::from_slice(&json)?))
+}
+
+/// The controllers a host's hubs name, each with one id and one record of its operations
+/// across every link it opens to the host.
+#[derive(Default)]
+pub struct LinkControllers(Mutex<HashMap<String, NamedController>>);
+
+struct NamedController {
+    controller: Controller,
+    operations: Arc<OperationRegistry>,
+    attachments: u64,
+}
+
+impl LinkControllers {
+    /// The controller a hub names `label`, the generation of the attachment it opens now, and
+    /// its operations.
+    fn attach(&self, label: String) -> (Controller, u64, Arc<OperationRegistry>) {
+        let mut named = locked(&self.0);
+        let named = named
+            .entry(label.clone())
+            .or_insert_with(|| NamedController {
+                controller: Controller {
+                    id: CaudraId::generate(),
+                    label,
+                },
+                operations: Arc::default(),
+                attachments: 0,
+            });
+        named.attachments += 1;
+        (
+            named.controller.clone(),
+            named.attachments,
+            Arc::clone(&named.operations),
+        )
+    }
+}
+
+/// A session the host joined a client across a link to, admitted under the link's policy.
+pub struct NativeLink {
+    control: Arc<dyn SessionControl>,
+    reads: NativeReads,
+    policy: Option<PolicySource>,
+}
+
+impl NativeLink {
+    /// Admits `attachment` while `policy` lets a hub reach the session as it runs now, as it
+    /// does again for each request the client makes.
+    pub fn admit(
+        attachment: NativeAttachment,
+        policy: Option<PolicySource>,
+    ) -> Result<Self, String> {
+        let NativeAttachment { control, reads, .. } = attachment;
+        admitted(policy.as_ref(), &reads.permissions)?;
+        Ok(Self {
+            control,
+            reads,
+            policy,
+        })
+    }
+
+    /// Serves the session to the client a hub names `controller` over `input` and `output`
+    /// until the client lets go, the channel fails, or the session ends. Lets go of what the
+    /// client held of the session before it returns.
+    pub async fn serve(
+        self,
+        controllers: &LinkControllers,
+        controller: String,
+        mut input: impl AsyncRead + Unpin,
+        mut output: impl AsyncWrite + Unpin,
+    ) {
+        let Self {
+            control,
+            reads,
+            policy,
+        } = self;
+        let NativeReads {
+            events,
+            queue,
+            cancels,
+            btw_prompt,
+            restored,
+            resources,
+            shares,
+            permissions,
+            ..
+        } = reads;
+        let encoder = Arc::new(NativeEncoder::new(Arc::new(JoinedSections {
+            queue,
+            cancels,
+            btw_prompt,
+            restored,
+            resources: resources.clone(),
+            shares,
+        })));
+        let (controller, generation, operations) = controllers.attach(controller);
+        let rpc = HostRpc::new(
+            control,
+            controller,
+            generation,
+            Arc::new(UnresolvedIntents),
+            operations,
+            Arc::new(LinkChunks {
+                encoder: Arc::clone(&encoder),
+                resources,
+            }),
+        );
+        let (requests, incoming) = flume::unbounded();
+        let (replies, answered) = flume::unbounded();
+        let refusals = replies.clone();
+        let reading = async move {
+            loop {
+                let request = match read_frame::<WireRequest>(&mut input).await {
+                    Ok(Some(request)) => request,
+                    Ok(None) => return,
+                    Err(error) => {
+                        tracing::debug!(%error, "a native client sent a frame the host cannot read");
+                        return;
+                    }
+                };
+                if let Err(message) = admitted(policy.as_ref(), &permissions) {
+                    let _ = refusals.send(WireReply {
+                        op: request.op,
+                        result: Err(WireControlError::Refused { message }),
+                    });
+                } else if requests.send(request).is_err() {
+                    return;
+                }
+            }
+        };
+        let writing = async {
+            let mut subscription = events.subscribe_remote(LINK_EVENT_BUDGET, encoder.clone());
+            let mut snapshot = Some(subscription.snapshot.clone());
+            loop {
+                let frame = if let Some(snapshot) = snapshot.take() {
+                    encoder
+                        .snapshot_frame(&snapshot)
+                        .and_then(raw)
+                        .map(WireChannelFrame::Snapshot)
+                } else {
+                    match future::or(
+                        async { Downstream::Event(subscription.recv_async().await) },
+                        async { Downstream::Reply(answered.recv_async().await) },
+                    )
+                    .await
+                    {
+                        Downstream::Event(Ok(RemoteEvent::Envelope(envelope))) => {
+                            raw(envelope.bytes.to_vec()).map(WireChannelFrame::Frame)
+                        }
+                        Downstream::Event(Ok(RemoteEvent::Resync { .. })) => {
+                            subscription =
+                                events.subscribe_remote(LINK_EVENT_BUDGET, encoder.clone());
+                            snapshot = Some(subscription.snapshot.clone());
+                            continue;
+                        }
+                        Downstream::Reply(Ok(reply)) => Ok(WireChannelFrame::Reply(reply)),
+                        Downstream::Event(Err(_)) | Downstream::Reply(Err(_)) => return,
+                    }
+                };
+                let written = match frame {
+                    Ok(frame) => write_frame(&mut output, &frame).await,
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = written {
+                    tracing::debug!(%error, "a native channel stopped taking frames");
+                    return;
+                }
+            }
+        };
+        future::zip(future::or(reading, writing), rpc.serve(incoming, replies)).await;
+    }
+}
+
+enum Downstream<E, R> {
+    Event(E),
+    Reply(R),
+}
+
+/// Refuses while `policy` keeps a hub from a session running in the mode `permissions` hold.
+fn admitted(policy: Option<&PolicySource>, permissions: &PermissionManager) -> Result<(), String> {
+    policy.map_or(Ok(()), |policy| policy().admit_native(&permissions.mode()))
+}
+
+fn raw(json: Vec<u8>) -> io::Result<Box<RawValue>> {
+    let json =
+        String::from_utf8(json).map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+    Ok(RawValue::from_string(json)?)
+}
+
+/// What a joined client's snapshot carries besides the session's own, read as the session
+/// stands. A join has no tab, so no tab report reaches it and its tab sections hold only the
+/// session's stop latch.
+struct JoinedSections {
+    queue: SessionQueue,
+    cancels: Arc<RunCancels>,
+    btw_prompt: SharedBtwPrompt,
+    restored: RestoredInterruption,
+    resources: SessionResourceSlot,
+    shares: SessionShares,
+}
+
+impl BoundarySections for JoinedSections {
+    fn host(&self) -> WireHostSections {
+        HostReads {
+            queue: &self.queue,
+            cancels: &self.cancels,
+            effective_model: &self.shares.effective_model_slot.load(),
+            execution_mode: &self.shares.execution_mode.load(),
+            btw_prompt: &self.btw_prompt.load(),
+            peer: &self.shares.peer,
+            restored: &self.restored,
+            resources: &self.resources.load(),
+        }
+        .sections()
+    }
+
+    fn tab(&self) -> WireTabSections {
+        WireTabSections {
+            reports: 0,
+            stop_latch: self.shares.stop_latch.project(),
+            reconcile: None,
+            run_started: None,
+        }
+    }
+}
+
+/// What a link answers reads from: the values and frames its encoder held, and the session's
+/// transcript as it stands.
+struct LinkChunks {
+    encoder: Arc<NativeEncoder>,
+    resources: SessionResourceSlot,
+}
+
+impl ChunkSource for LinkChunks {
+    fn read(&self, read: &WireRead) -> Option<WireChunk> {
+        match read {
+            WireRead::Transcript { reference, start } => reference
+                .read(&self.resources.load().history.load(), *start)
+                .map(WireChunk::Transcript),
+            WireRead::Value { reference, start } => {
+                self.encoder.read(reference, *start).map(WireChunk::Value)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+
+    use serde_json::json;
+    use test_case::test_case;
+
+    use super::{NATIVE_CHANNEL_FRAME_BYTES, WireChannelFrame, read_frame, write_frame};
+    use crate::native::WireRequest;
+
+    const UNKNOWN: &str = "teleport";
+
+    fn framed(json: &serde_json::Value) -> Vec<u8> {
+        let mut framed = Vec::new();
+        smol::block_on(write_frame(&mut framed, json)).unwrap();
+        framed
+    }
+
+    #[test]
+    fn an_unknown_operation_fails_the_request() {
+        let framed = framed(&json!({ "op": 1, "operation": { "type": UNKNOWN } }));
+
+        let read = smol::block_on(read_frame::<WireRequest>(&mut framed.as_slice()));
+
+        assert_eq!(read.unwrap_err().kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn an_unknown_frame_fails_the_client() {
+        let framed = framed(&json!({ UNKNOWN: {} }));
+
+        let read = smol::block_on(read_frame::<WireChannelFrame>(&mut framed.as_slice()));
+
+        assert_eq!(read.unwrap_err().kind(), ErrorKind::InvalidData);
+    }
+
+    #[test_case(NATIVE_CHANNEL_FRAME_BYTES + 1 ; "just_over")]
+    #[test_case(u32::MAX as usize ; "the_most_a_length_says")]
+    fn a_frame_over_the_limit_is_refused_before_it_is_read(length: usize) {
+        let header = u32::try_from(length).unwrap().to_be_bytes();
+
+        let read = smol::block_on(read_frame::<WireRequest>(&mut header.as_slice()));
+
+        assert_eq!(read.unwrap_err().kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_channel_ended_between_frames_reads_as_its_end() {
+        let read = smol::block_on(read_frame::<WireRequest>(&mut [].as_slice()));
+
+        assert!(read.unwrap().is_none());
+    }
+}

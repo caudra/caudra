@@ -5,6 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::process;
 use std::sync::Arc;
 
+use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{Counter, Hello, Policy, ProcessKind};
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::transport::memory_pair;
@@ -60,7 +61,8 @@ impl HubAuthenticator for Authority {
     }
 }
 
-struct MemoryLink {
+/// A link over memory, which runs until dropped.
+pub(crate) struct MemoryLink {
     _node: Task<LinkResult<()>>,
     _hub: Task<LinkResult<()>>,
     _directory: TempDir,
@@ -76,15 +78,15 @@ fn options(identity: &PublicIdentity, process_kind: ProcessKind) -> LinkOptions 
             pid: process::id(),
             app_version: env!("CARGO_PKG_VERSION").into(),
             link_versions: BTreeSet::from([WIRE_VERSION]),
-            native_version: None,
-            features: BTreeSet::new(),
+            native_version: Some(NATIVE_PROTOCOL_VERSION),
+            features: BTreeSet::from([ChannelKind::Native.as_str().to_owned()]),
             required_features: BTreeSet::new(),
             policy: Policy::default(),
             label: None,
         },
         link_epoch: Counter(1),
         authorize: Arc::new(|header| {
-            if header.kind == ChannelKind::Acp.as_str() && header.controller == CONTROLLER {
+            if header.controller == CONTROLLER {
                 Ok(())
             } else {
                 Err(LinkError::Authentication)
@@ -95,6 +97,17 @@ fn options(identity: &PublicIdentity, process_kind: ProcessKind) -> LinkOptions 
 
 impl MemoryLink {
     async fn channels() -> (Self, Channel, Channel) {
+        Self::opened(OpenHeader::new(
+            ChannelKind::Acp,
+            REQUEST.into(),
+            CONTROLLER.into(),
+        ))
+        .await
+    }
+
+    /// A link whose hub opened `header`'s channel, which the node accepted: the hub's end,
+    /// then the node's.
+    async fn opened(header: OpenHeader) -> (Self, Channel, Channel) {
         let node = NodeIdentity::generate().unwrap();
         let hub = NodeIdentity::generate().unwrap();
         let directory = tempfile::Builder::new()
@@ -131,21 +144,31 @@ impl MemoryLink {
             _directory: directory,
         };
         futures::try_join!(node.ready(), hub.ready()).unwrap();
-        let (client, server) = futures::try_join!(
-            hub.open(OpenHeader::new(
-                ChannelKind::Acp,
-                REQUEST.into(),
-                CONTROLLER.into()
-            )),
-            async {
-                let (header, responder) = node.accept().await?;
-                assert_eq!(header.kind, ChannelKind::Acp.as_str());
-                responder.accept().await
-            },
-        )
+        let kind = header.kind.clone();
+        let (client, server) = futures::try_join!(hub.open(header), async {
+            let (header, responder) = node.accept().await?;
+            assert_eq!(header.kind, kind);
+            responder.accept().await
+        },)
         .unwrap();
         (running, client, server)
     }
+}
+
+/// A native channel across an in-memory link to `session`, opened by the hub's controller
+/// [`CONTROLLER`]: the hub's end, then the node's, while the returned link runs.
+pub(crate) fn native_channels(session: String) -> (MemoryLink, Channel, Channel) {
+    smol::block_on(future::race(
+        MemoryLink::opened(OpenHeader {
+            session: Some(session),
+            native_version: Some(NATIVE_PROTOCOL_VERSION),
+            ..OpenHeader::new(ChannelKind::Native, REQUEST.into(), CONTROLLER.into())
+        }),
+        async {
+            Timer::after(FRAME_TIMEOUT).await;
+            panic!("{LINK_TIMEOUT}");
+        },
+    ))
 }
 
 pub(crate) fn roundtrip(value: &Value) -> Value {

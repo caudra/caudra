@@ -14,6 +14,7 @@ use std::path::PathBuf;
 
 use caudra_agent::native::{
     Project, WireBoundPrefix, WireContextSnapshot, WireSelectedMode, WireSubagentHistory,
+    WireTranscriptChunk, WireTranscriptRef, WireValueChunk, WireValueRef,
 };
 use caudra_agent::permissions::PermissionRequest;
 use caudra_agent::session::changes::{ConversationMove, RestoreReport};
@@ -235,6 +236,35 @@ pub enum WireOperation {
     Query {
         query: WireQuery,
     },
+    /// Reads a chunk of what this link was sent a reference to. The link answers it from what
+    /// it holds, so it never reaches the session.
+    Read {
+        read: WireRead,
+    },
+}
+
+/// A chunk of a reference this link was sent, from `start`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireRead {
+    /// Transcript items from item `start` of the transcript a snapshot names.
+    Transcript {
+        reference: WireTranscriptRef,
+        start: usize,
+    },
+    /// The JSON of a held value or frame from byte `start`.
+    Value {
+        reference: WireValueRef,
+        start: usize,
+    },
+}
+
+/// What a [`WireRead`] read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireChunk {
+    Transcript(WireTranscriptChunk),
+    Value(WireValueChunk),
 }
 
 /// What a controller holds of a session on facts only it knows.
@@ -433,6 +463,11 @@ pub enum WireOutcome {
     Query {
         revision: u64,
         answer: Box<WireQueryAnswer>,
+    },
+    /// What a read read: `None` once the link released the value it names, or the transcript
+    /// was rewritten since the reference was taken.
+    Chunk {
+        chunk: Option<WireChunk>,
     },
 }
 

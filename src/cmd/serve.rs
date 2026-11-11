@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use caudra_acp::native::{LinkControllers, NativeLink};
 use caudra_acp::{
     AcpHost, Activity, ActivityChange, ActivitySink, ConnectionPolicy, IdleClose as HostClose,
     NativeAttachment, Open, PolicySource, RemotePolicy, TabParams,
@@ -16,9 +17,10 @@ use caudra_agent::worktree::{Backend, CLOSING_WITHIN};
 use caudra_serve::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity, Claim,
     Holders, HostClaim, HostSessions, IdleClose, Instance, ListedSession, LiveNodePolicy,
-    NO_HUB_LINE, NO_SERVER_LINE, Projects, RUNNING_LINE, Running, STOPPED_LINE, ServeError, Server,
-    SessionVisibility, StatusFeed, TerminalSessions, VERSION, invite_node, no_pair_line,
-    node_lines, pair_lines, pid_line, print_line, revoke_node, sessions_may_run,
+    NO_HUB_LINE, NO_SERVER_LINE, NativeJoin, NativeServing, Projects, RUNNING_LINE, Running,
+    STOPPED_LINE, ServeError, Server, SessionVisibility, StatusFeed, TerminalSessions, VERSION,
+    invite_node, no_pair_line, node_lines, pair_lines, pid_line, print_line, revoke_node,
+    sessions_may_run,
 };
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::OpenSession;
@@ -59,6 +61,8 @@ pub(super) struct SharedHost {
     policy: Option<PolicySource>,
     /// Whether a TUI's hubs see only the tabs it has open.
     open_only: bool,
+    /// Who the hubs' native clients are, across every link each opens.
+    controllers: Arc<LinkControllers>,
 }
 
 impl SharedHost {
@@ -68,6 +72,7 @@ impl SharedHost {
             stopping: Arc::default(),
             policy: None,
             open_only: false,
+            controllers: Arc::default(),
         }
     }
 
@@ -269,6 +274,28 @@ impl AcpConnector for SharedHost {
             host.as_ref()?
                 .connect_for(input, output, max_line, controller, self.policy.clone());
         Some(connection.into())
+    }
+
+    /// Joins the running `session` for a hub's native client, refused once the stop began,
+    /// while the host does not serve the session, or while it runs above the link's cap.
+    fn join_native(&self, session: CaudraId, controller: String) -> Option<NativeJoin> {
+        if self.stopping() {
+            return None;
+        }
+        let joining = self
+            .host()
+            .as_ref()?
+            .open_native(Open::Running { session }, TabParams::default());
+        let policy = self.policy.clone();
+        let controllers = Arc::clone(&self.controllers);
+        Some(Box::pin(async move {
+            let attachment = joining.await.map_err(|error| error.to_string())?;
+            let link = NativeLink::admit(attachment, policy)?;
+            let serving: NativeServing = Box::new(move |input, output| {
+                Box::pin(async move { link.serve(&controllers, controller, input, output).await })
+            });
+            Ok(serving)
+        }))
     }
 
     /// Stops every session, answering its prompts and releasing its lease.

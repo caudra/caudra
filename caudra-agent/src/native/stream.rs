@@ -170,6 +170,23 @@ impl NativeEncoder {
             snapshot: WireSnapshot::new(snapshot, self.sections.host(), self.sections.tab()),
         })
     }
+
+    /// The frame a link installs `snapshot` from as it subscribes or resubscribes: a boundary
+    /// frame, sent as a [`WireFrameRef`] when it is over the cap.
+    pub fn snapshot_frame(&self, snapshot: &SessionSnapshot) -> io::Result<Vec<u8>> {
+        self.fit(self.boundary_frame(snapshot).map_err(io::Error::other)?)
+    }
+
+    /// `frame`'s JSON when it fits in [`NATIVE_FRAME_BYTES`], else a [`WireFrameRef`] to it,
+    /// held for the link to read.
+    pub fn fit(&self, frame: Vec<u8>) -> io::Result<Vec<u8>> {
+        if frame.len() <= NATIVE_FRAME_BYTES {
+            return Ok(frame);
+        }
+        let json = String::from_utf8(frame).map_err(io::Error::other)?;
+        let frame = self.held().hold_json(json);
+        serde_json::to_vec(&WireFrameRef { frame }).map_err(io::Error::other)
+    }
 }
 
 impl EventEncoder for NativeEncoder {
@@ -179,13 +196,21 @@ impl EventEncoder for NativeEncoder {
             SessionEvent::Boundary(snapshot) => self.boundary_frame(snapshot),
         }
         .map_err(io::Error::other)?;
-        if frame.len() <= NATIVE_FRAME_BYTES {
-            return output.write_all(&frame);
-        }
-        let json = String::from_utf8(frame).map_err(io::Error::other)?;
-        let frame = self.held().hold_json(json);
-        serde_json::to_writer(output, &WireFrameRef { frame }).map_err(io::Error::other)
+        output.write_all(&self.fit(frame)?)
     }
+}
+
+/// `frame` as the host wrote it before [`NativeEncoder::fit`], read in chunks with `read` when
+/// it came as a [`WireFrameRef`].
+pub fn resolve_frame(
+    frame: Value,
+    read: impl FnMut(&WireValueRef, usize) -> Option<WireValueChunk>,
+) -> Result<Value, NativeError> {
+    if frame.get(FRAME_REF_KEY).is_none() {
+        return Ok(frame);
+    }
+    let WireFrameRef { frame } = serde_json::from_value(frame)?;
+    WireLarge::<Value>::Reference(frame).resolve(read)
 }
 
 /// One frame of a session's native stream.
@@ -203,13 +228,7 @@ impl NativeDecoder {
         bytes: &[u8],
         read: impl FnMut(&WireValueRef, usize) -> Option<WireValueChunk>,
     ) -> Result<StreamFrame, NativeError> {
-        let frame: Value = serde_json::from_slice(bytes)?;
-        if frame.get(FRAME_REF_KEY).is_none() {
-            return self.decode_held(frame);
-        }
-        let WireFrameRef { frame } = serde_json::from_value(frame)?;
-        let held = WireLarge::<Value>::Reference(frame).resolve(read)?;
-        self.decode_held(held)
+        self.decode_held(resolve_frame(serde_json::from_slice(bytes)?, read)?)
     }
 
     fn decode_held(&mut self, frame: Value) -> Result<StreamFrame, NativeError> {

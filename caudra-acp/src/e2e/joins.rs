@@ -5,17 +5,21 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
 use arc_swap::ArcSwapOption;
-use caudra_agent::AgentMode;
-use caudra_agent::StoredSession;
 use caudra_agent::headless::TabRuntime;
+use caudra_agent::native::{
+    NATIVE_FRAME_BYTES, WireBoundaryFrame, WireEvent, WireFrame, WireFrameRef, WireValueRef,
+};
 use caudra_agent::session::changes::{ChangeServiceFactory, ChangeStores};
 use caudra_agent::session::{NativeSubscription, SessionEvents};
 use caudra_agent::types::{AgentEvent, HOST_EVENT_RUN_ID};
+use caudra_agent::{AgentMode, PromptAdmission, StoredSession};
+use caudra_link::Channel;
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
-use caudra_storage::sessions::SessionLease;
+use caudra_storage::sessions::{PermissionMode, SessionLease};
 use flume::{Receiver, Sender};
-use smol::{Timer, future};
+use futures::io::AsyncReadExt;
+use smol::{Task, Timer, future};
 use test_case::test_case;
 
 use super::native::PROJECT;
@@ -24,9 +28,16 @@ use crate::AcpParams;
 use crate::errors::NOT_SERVED;
 use crate::lifecycle::STOP_WITHIN;
 use crate::locked;
+use crate::native::{
+    LinkControllers, NativeLink, OperationId, PROMPT_INTENT, UNRESOLVED_INTENT, WireChannelFrame,
+    WireChunk, WireControlError, WireOperation, WireOutcome, WirePrompt, WireQuery, WireRead,
+    WireRequest, WireResult, read_frame, write_frame,
+};
 use crate::owner::NativeAttachment;
+use crate::policy::{ABOVE_CAP, ConnectionPolicy, PolicySource, RemotePolicy};
 use crate::server::{CONNECTION_BUDGET_BYTES, Open, TabParams};
 use crate::tabs::Publication;
+use crate::test_link::{MemoryLink, native_channels};
 use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC};
 
 const BEFORE_SUBSCRIBING: usize = 8;
@@ -42,6 +53,14 @@ const JOINED_WITHDRAWN: &str =
     "a join is refused when the tab withdrew its session between admission and subscription";
 const PRIVATE_JOINED: &str = "a session the host does not serve is absent to a join";
 const CLAIMED: &str = "a join never claims the session's change records with what it hands in";
+const CONTROLLER: &str = "laptop";
+const STREAMED: &str = "streamed across the link";
+const UNREADABLE: &str = "the host sent a frame its client cannot read";
+const CHANNEL_ENDED: &str = "the host ended the channel";
+const NEVER_FRAMED: &str = "the host sent no frame in time";
+const SNAPSHOT_FIRST: &str = "a link's first frame is the session's snapshot";
+const RELEASED_EARLY: &str = "the link let go of a frame its client was still reading";
+const STILL_SERVING: &str = "the node kept serving a link its hub let go of";
 
 /// How the host serves the session a client joins.
 #[derive(Clone, Copy)]
@@ -325,5 +344,234 @@ fn a_join_never_claims_the_session_with_what_it_hands_in() {
         assert_eq!(refused, None);
         assert!(locked(&asked).is_empty(), "{CLAIMED}");
         assert!(recorder.load().is_none(), "{CLAIMED}");
+    });
+}
+
+/// What a hub's end of a native channel reads next, within [`FRAME_TIMEOUT`].
+fn next_frame(hub: &mut Channel) -> WireChannelFrame {
+    smol::block_on(future::or(
+        async {
+            read_frame(hub)
+                .await
+                .expect(UNREADABLE)
+                .expect(CHANNEL_ENDED)
+        },
+        async {
+            Timer::after(FRAME_TIMEOUT).await;
+            panic!("{NEVER_FRAMED}");
+        },
+    ))
+}
+
+/// Asks `operation` as operation `op` over `hub`, answering what the host replied, past
+/// whatever frames came first.
+fn ask(hub: &mut Channel, op: u64, operation: WireOperation) -> WireResult {
+    let op = OperationId(op);
+    smol::block_on(write_frame(hub, &WireRequest { op, operation })).unwrap();
+    loop {
+        if let WireChannelFrame::Reply(reply) = next_frame(hub)
+            && reply.op == op
+        {
+            return reply.result;
+        }
+    }
+}
+
+/// Reads the whole JSON `reference` names, a chunk at a time, with operations from `op` on.
+fn read_held(hub: &mut Channel, mut op: u64, reference: &WireValueRef) -> String {
+    let mut json = String::new();
+    while json.len() < reference.length {
+        let read = WireRead::Value {
+            reference: reference.clone(),
+            start: json.len(),
+        };
+        let Ok(WireOutcome::Chunk {
+            chunk: Some(WireChunk::Value(chunk)),
+        }) = ask(hub, op, WireOperation::Read { read })
+        else {
+            panic!("{RELEASED_EARLY}");
+        };
+        json.push_str(&chunk.text);
+        op += 1;
+    }
+    json
+}
+
+/// The session `opener` runs, joined across an in-memory link held to `policy`, served on
+/// the node's end until the hub's end, which it answers, lets go.
+fn joined_across_a_link(
+    host: &Host,
+    opener: &NativeAttachment,
+    policy: Option<PolicySource>,
+) -> (MemoryLink, Channel, Task<()>) {
+    let id = session_of(opener);
+    let link = NativeLink::admit(join(host, id).unwrap(), policy).unwrap();
+    let (running, hub, node) = native_channels(id.to_string());
+    let serving = smol::spawn(async move {
+        let (input, output) = node.split();
+        link.serve(
+            &LinkControllers::default(),
+            CONTROLLER.into(),
+            input,
+            output,
+        )
+        .await;
+    });
+    (running, hub, serving)
+}
+
+fn policy_capped_at(cap: PermissionMode) -> PolicySource {
+    Arc::new(move || RemotePolicy {
+        connection: ConnectionPolicy {
+            allow_new_sessions: false,
+            roots: Vec::new(),
+            max_permission_mode: cap.clone(),
+        },
+        paused: false,
+        enabled: true,
+    })
+}
+
+/// A client a link joined to a running session installs it from a snapshot, hears its events,
+/// reads a frame over the cap a chunk at a time, runs a control RPC with no intent, and has an
+/// intent the node does not resolve yet refused by name. Its link letting go ends the serving.
+#[test]
+fn a_client_joined_across_a_link_streams_reads_and_controls_the_session() {
+    super::isolated(|| {
+        let host = host(Serving::Spawned, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (opener, _) = opened(&host, Serving::Spawned, &cwd);
+        let events = opener.reads.events.clone();
+        let (running, mut hub, serving) = joined_across_a_link(&host, &opener, None);
+
+        let WireChannelFrame::Snapshot(snapshot) = next_frame(&mut hub) else {
+            panic!("{SNAPSHOT_FIRST}");
+        };
+        let boundary: WireBoundaryFrame = serde_json::from_str(snapshot.get()).unwrap();
+        say(&events, STREAMED);
+        let WireChannelFrame::Frame(streamed) = next_frame(&mut hub) else {
+            panic!("{NO_EVENT}");
+        };
+        let large = STREAMED.repeat(NATIVE_FRAME_BYTES / STREAMED.len() * 3);
+        say(&events, &large);
+        let WireChannelFrame::Frame(held) = next_frame(&mut hub) else {
+            panic!("{NO_EVENT}");
+        };
+        let WireFrameRef { frame: reference } = serde_json::from_str(held.get()).unwrap();
+        let read = read_held(&mut hub, 1, &reference);
+        let transcript = ask(
+            &mut hub,
+            u64::MAX - 2,
+            WireOperation::Read {
+                read: WireRead::Transcript {
+                    reference: boundary.snapshot.host.transcript,
+                    start: 0,
+                },
+            },
+        );
+        let queried = ask(
+            &mut hub,
+            u64::MAX - 1,
+            WireOperation::Query {
+                query: WireQuery::Context { task_id: None },
+            },
+        );
+        let prompted = ask(
+            &mut hub,
+            u64::MAX,
+            WireOperation::QueueSubmit {
+                prompt: WirePrompt {
+                    text: STREAMED.into(),
+                    ..WirePrompt::default()
+                },
+                admission: PromptAdmission::Queue,
+            },
+        );
+        drop((hub, running));
+        let served = smol::block_on(future::or(
+            async {
+                serving.await;
+                true
+            },
+            async {
+                Timer::after(FRAME_TIMEOUT).await;
+                false
+            },
+        ));
+        shut(host, opener);
+
+        let streamed: WireFrame = serde_json::from_str(streamed.get()).unwrap();
+        assert!(
+            matches!(&streamed.envelope.event, WireEvent::TextDelta { text } if text == STREAMED),
+            "{NO_EVENT}"
+        );
+        let read: WireFrame = serde_json::from_str(&read).unwrap();
+        assert!(
+            matches!(&read.envelope.event, WireEvent::TextDelta { text } if *text == large),
+            "{RELEASED_EARLY}"
+        );
+        assert!(
+            matches!(
+                transcript,
+                Ok(WireOutcome::Chunk {
+                    chunk: Some(WireChunk::Transcript(_))
+                })
+            ),
+            "{transcript:?}"
+        );
+        assert!(
+            matches!(queried, Ok(WireOutcome::Query { .. })),
+            "{queried:?}"
+        );
+        assert_eq!(
+            prompted,
+            Err(WireControlError::Refused {
+                message: format!("{PROMPT_INTENT} {UNRESOLVED_INTENT}"),
+            })
+        );
+        assert!(served, "{STILL_SERVING}");
+    });
+}
+
+/// A link reaches a session only at the intersection of the node's cap and the session's
+/// mode: a session running above the cap, as one a TUI started with `--yolo` does, is refused
+/// to a join, and one raised above it once joined has each request refused.
+#[test]
+fn yolo_never_raises_the_cap_of_a_link() {
+    super::isolated(|| {
+        let host = host(Serving::Spawned, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (opener, _) = opened(&host, Serving::Spawned, &cwd);
+        let permissions = Arc::clone(&opener.reads.permissions);
+        permissions.set_session_mode(Some(PermissionMode::Ask));
+        let (running, mut hub, _serving) =
+            joined_across_a_link(&host, &opener, Some(policy_capped_at(PermissionMode::Ask)));
+
+        permissions.set_session_mode(Some(PermissionMode::Yolo));
+        let asked = ask(
+            &mut hub,
+            1,
+            WireOperation::Query {
+                query: WireQuery::Context { task_id: None },
+            },
+        );
+        let refused = NativeLink::admit(
+            join(&host, session_of(&opener)).unwrap(),
+            Some(policy_capped_at(PermissionMode::Auto)),
+        )
+        .err();
+        drop((hub, running));
+        shut(host, opener);
+
+        let Err(WireControlError::Refused { message }) = asked else {
+            panic!("a request ran above the cap: {asked:?}");
+        };
+        assert!(message.contains(ABOVE_CAP), "{message}");
+        assert!(
+            refused.is_some_and(|refused| refused.contains(ABOVE_CAP)),
+            "a join reached a session above the cap"
+        );
     });
 }
