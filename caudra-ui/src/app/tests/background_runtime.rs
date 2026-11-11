@@ -2639,11 +2639,12 @@ fn owe_a_checkin(app: &App) {
 
 /// Hands the tab's plan to a session of its own, as a Clear-and-Implement does, and puts the
 /// pick that leaves the tab in force.
-async fn hand_off_plan(app: &mut App, handles: &AgentHandles) {
+async fn hand_off_plan(app: &mut App) {
     app.consume_plan();
-    let mode = app.mode_pick.take().unwrap();
-    let plan = app.state.plan.target();
-    select_mode_in(app, handles, mode.into(), plan, ModeModel::Kept).await;
+    app.commit_mode_pick();
+    for landing in app.take_pending_answers() {
+        landing.await(app);
+    }
 }
 
 /// Runs a prompt that names the tab's drafted plan to its end, without letting a run nobody
@@ -2665,7 +2666,7 @@ fn a_goal_checkin_after_a_plan_handoff_plans_in_no_plan() {
     smol::block_on(bounded(async {
         let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, draft_plan);
         prompt_in_the_plan(&mut app, &handles, &requests).await;
-        hand_off_plan(&mut app, &handles).await;
+        hand_off_plan(&mut app).await;
         owe_a_checkin(&app);
 
         handles.allow_automatic_runs(&app);
@@ -2686,7 +2687,7 @@ fn guidance_after_a_plan_handoff_names_the_last_prompted_plan() {
         let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, draft_plan);
         let drafted = app.state.plan.target();
         prompt_in_the_plan(&mut app, &handles, &requests).await;
-        hand_off_plan(&mut app, &handles).await;
+        hand_off_plan(&mut app).await;
         let (steer, _steered) = caudra_agent::steering_queue();
         handles
             .events
@@ -2735,7 +2736,7 @@ fn a_task_continued_after_a_plan_handoff_reads_the_last_prompted_plan() {
         let (app, handles, history, requests, tab) = live_app_with(true, |_| {}, draft_plan);
         let mut fixture = Fixture::launched(app, handles, history, requests, tab).await;
         let task = fixture.fail_child().await;
-        hand_off_plan(&mut fixture.app, &fixture.handles).await;
+        hand_off_plan(&mut fixture.app).await;
 
         let (reply, receipt) = ControlReply::channel();
         fixture
@@ -2770,7 +2771,7 @@ fn a_goal_checkin_after_the_tab_prompts_in_a_plan_again_plans_in_it() {
     smol::block_on(bounded(async {
         let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, draft_plan);
         prompt_in_the_plan(&mut app, &handles, &requests).await;
-        hand_off_plan(&mut app, &handles).await;
+        hand_off_plan(&mut app).await;
         draft_plan(&mut app);
         prompt_in_the_plan(&mut app, &handles, &requests).await;
         owe_a_checkin(&app);

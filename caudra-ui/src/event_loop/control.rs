@@ -39,7 +39,7 @@ use crate::app::queue::{
     HELD_QUEUE_ERR, NO_QUEUE_ERR, REPLACE_BUSY_ERR, SubmissionEffect, SubmitOutcome, UNTAGGED_RUN,
 };
 use crate::app::step::{Finish, Landed, Restore, Restoring, Step};
-use crate::app::{App, Mode, Msg};
+use crate::app::{App, Msg};
 use crate::components::{Action, LoadedSession, Status};
 
 use super::restore_hold::{RestoreHoldRequest, RuntimeRestoreHold};
@@ -898,16 +898,7 @@ impl SessionRuntime {
         let state = &self.app.state;
         self.handles
             .commit_selection(&state.model, &state.thinking, state.fast);
-        if let Some(mode) = self.app.mode_pick.take()
-            && let Err(error) =
-                self.select_mode(mode.into(), self.app.state.plan.target(), ModeModel::Kept)
-        {
-            self.app.state.mode = match mode {
-                Mode::Build => Mode::Plan,
-                Mode::Plan => Mode::Build,
-            };
-            self.app.flash(error.to_string());
-        }
+        self.app.commit_mode_pick();
     }
 
     /// Has the session's runtime select `mode`, planning in `plan` if the tab names one and
@@ -8469,6 +8460,61 @@ mod tests {
         runtime.handles.cancel();
     }
 
+    /// Lands what the tab asked its session's runtime once the runtime answered.
+    fn land_answers(runtime: &mut SessionRuntime) {
+        for landing in runtime.app.take_pending_answers() {
+            smol::block_on(landing)(&mut runtime.app);
+        }
+    }
+
+    fn picks_modes(request: &SessionRequest) -> bool {
+        matches!(
+            request,
+            SessionRequest::Command(SessionCommand::SetMode { .. })
+        )
+    }
+
+    /// The session of a tab answers the mode the person picked late: meanwhile the loop goes
+    /// on, and the tab shows the mode and plan the runtime selected once it answered.
+    #[test]
+    fn a_mode_pick_never_waits_on_the_loop_for_the_runtime() {
+        const PICK_STALLED: &str = "a mode pick must not wait on the loop for its session's reply";
+        const PICK_UNLANDED: &str = "the tab never showed the plan its session selected late";
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        runtime.app.state.mode = Mode::Build;
+        runtime.app.state.plan = PlanState::None;
+        let (release, gate) = flume::bounded::<()>(0);
+        let held = runtime.app.session_runtime.take().map(|runtime| {
+            Arc::new(Gated {
+                runtime,
+                gate,
+                held: picks_modes,
+            }) as Arc<dyn SessionControl>
+        });
+        runtime.app.session_runtime = held;
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let (picked, watchdog) = release_after(release);
+
+        event_loop.sessions[0].handle_native_input(Msg::Key(key(KeyCode::Tab)));
+        event_loop
+            .ctx
+            .replies
+            .await_answers(&mut event_loop.sessions[0]);
+        let _ = picked.send(());
+
+        assert!(!watchdog.join().unwrap(), "{PICK_STALLED}");
+        drive_while(&mut event_loop, |event_loop| {
+            event_loop.sessions[0].app.state.plan.target().is_none()
+        });
+        assert!(
+            event_loop.sessions[0].app.state.plan.target().is_some(),
+            "{PICK_UNLANDED}"
+        );
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
     /// A toggle into plan has the session's runtime pick the plan: the tab plans in it, and a
     /// controller's pick of plan mode later revises the same one.
     #[test]
@@ -8480,6 +8526,7 @@ mod tests {
         runtime.app.state.plan = PlanState::None;
 
         runtime.handle_native_input(Msg::Key(key(KeyCode::Tab)));
+        land_answers(&mut runtime);
         let picked = runtime.app.state.plan.target();
         let ModeSelected { mode, .. } = runtime
             .control(
