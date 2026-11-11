@@ -827,3 +827,169 @@ fn listing(events: &SessionEvents) -> QueueListing {
         |listing| *listing,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    use caudra_agent::session::control::Leave;
+    use caudra_agent::session::query::SessionQuery;
+    use caudra_agent::session::snapshot::SessionSnapshot;
+    use caudra_storage::id::CaudraId;
+    use flume::Receiver;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::native::rpc::WireRequest;
+
+    const QUEUE_REVISION: u64 = 4;
+    const SENT: &str = "what a remote tab answers itself must never reach the host";
+    const NOT_AT_ONCE: &str = "a remote tab answers this itself, at once";
+
+    fn remote(snapshot: SessionSnapshot) -> (RemoteControl, Receiver<WireRequest>) {
+        let (requests, sent) = Requests::unserved();
+        (
+            RemoteControl::new(requests, SessionEvents::new(snapshot)),
+            sent,
+        )
+    }
+
+    /// What a remote tab answered `command` with, and whether it sent the host nothing.
+    fn answered_alone<T>(
+        command: impl FnOnce(ControlReply<T>) -> SessionCommand,
+    ) -> (Result<T, ControlError>, bool) {
+        let (control, sent) = remote(SessionSnapshot::default());
+        let (reply, replied) = ControlReply::channel();
+        control
+            .request(SessionRequest::Command(command(reply)))
+            .unwrap();
+        (replied.try_recv().expect(NOT_AT_ONCE), sent.is_empty())
+    }
+
+    fn refusal<T>(command: impl FnOnce(ControlReply<T>) -> SessionCommand) -> (String, bool) {
+        let (answer, unsent) = answered_alone(command);
+        (
+            answer
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default(),
+            unsent,
+        )
+    }
+
+    #[test_case(
+        || refusal(|reply| SessionCommand::Vacate {
+            root: PathBuf::new(),
+            destination: None,
+            deadline: Instant::now(),
+            leave: Leave::pair().1,
+            reply,
+        }),
+        UnsupportedControl::Vacate ;
+        "vacate"
+    )]
+    #[test_case(
+        || refusal(|reply| SessionCommand::SaveClientState { state: Box::default(), reply }),
+        UnsupportedControl::ClientState ;
+        "save_client_state"
+    )]
+    #[test_case(
+        || refusal(|reply| SessionCommand::Transition {
+            transition: Transition::Restore {
+                history: Vec::new(),
+                rewrite_generation: 0,
+                model: None,
+            },
+            reply,
+        }),
+        UnsupportedControl::ResetHistory ;
+        "restore"
+    )]
+    #[test_case(
+        || refusal(|reply| SessionCommand::Goal(GoalRequest::Announce { reply })),
+        UnsupportedControl::GoalState ;
+        "goal_announce"
+    )]
+    #[test_case(
+        || refusal(|reply| SessionCommand::Queue(QueueRequest::ControllerHold {
+            controller: CaudraId::generate(),
+            generation: 0,
+            change: HoldChange::Release,
+            reply,
+        })),
+        UnsupportedControl::Queue ;
+        "hold_release"
+    )]
+    #[test_case(
+        || refusal(|reply| SessionCommand::Mcp {
+            command: McpCommand::Shutdown { ack: flume::unbounded().0 },
+            reply,
+        }),
+        UnsupportedControl::Mcp ;
+        "mcp_shutdown"
+    )]
+    #[test_case(
+        || refusal(|reply| SessionCommand::AutomationSignal { signal: SessionSignal::Saved, reply }),
+        UnsupportedControl::Automation ;
+        "derived_signal"
+    )]
+    #[test_case(
+        || refusal(|reply| SessionCommand::Run { command: AgentCommand::PrefixChanged, reply }),
+        UnsupportedControl::CacheWarming ;
+        "prefix_changed"
+    )]
+    #[test_case(
+        || refusal(|reply| SessionCommand::Query { query: SessionQuery::SubagentHistory, reply }),
+        UnsupportedControl::Query ;
+        "query"
+    )]
+    fn a_remote_tab_refuses_what_its_host_keeps_by_name(
+        refused: fn() -> (String, bool),
+        capability: UnsupportedControl,
+    ) {
+        let (refusal, unsent) = refused();
+
+        assert_eq!(refusal, ControlError::Unsupported(capability).to_string());
+        assert!(unsent, "{SENT}");
+    }
+
+    #[test]
+    fn a_remote_tab_lists_the_queue_its_copy_holds() {
+        let listing = QueueListing {
+            revision: QUEUE_REVISION,
+            delivery: QueueDelivery::TogetherNextTurn,
+            entries: Vec::new(),
+        };
+        let (control, sent) = remote(SessionSnapshot {
+            queue_revision: Some(QUEUE_REVISION),
+            queue: Some(Box::new(listing.clone())),
+            ..SessionSnapshot::default()
+        });
+        let (reply, replied) = ControlReply::channel();
+
+        control
+            .request(SessionRequest::Command(SessionCommand::Queue(
+                QueueRequest::List { reply },
+            )))
+            .unwrap();
+
+        assert_eq!(replied.try_recv().expect(NOT_AT_ONCE).unwrap(), listing);
+        assert!(sent.is_empty(), "{SENT}");
+    }
+
+    #[test]
+    fn a_remote_tab_sends_a_command_as_its_operation_once() {
+        let (control, sent) = remote(SessionSnapshot::default());
+
+        control
+            .request(SessionRequest::Command(SessionCommand::SetTitle {
+                title: SENT.into(),
+                reply: ControlReply::ignored(),
+            }))
+            .unwrap();
+
+        let operations: Vec<_> = sent.try_iter().map(|request| request.operation).collect();
+        assert_eq!(operations, [WireOperation::SetTitle { title: SENT.into() }]);
+    }
+}
