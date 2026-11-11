@@ -9,7 +9,7 @@ Integrations are part of the [web server](/docs/serve/), which is experimental. 
 
 | Service | What you can do |
 | --- | --- |
-| GitHub and GitHub Enterprise Server | Pull requests: read, review, comment, merge, close, reopen, mark ready or draft. Issues: find and read. |
+| GitHub and GitHub Enterprise Server | Pull requests: create, read, review, comment, merge, close, reopen, mark ready or draft. Issues: find and read. |
 | Jira Cloud | Issues: find and read. |
 
 ## Connect a service
@@ -35,13 +35,21 @@ A pull request opens in a [center tab](/docs/serve/#center-tabs) named after its
 
 - **Conversation** shows the description, comments, and reviews in order. You can add a comment.
 - **Checks** lists check runs and commit statuses with their results and links.
-- **Files** lists the changed files. A file shows its diff when you expand it. Review threads appear under the diff with their line and side. You can reply to a thread, resolve it, or reopen it. Outdated threads start collapsed.
+- **Files** lists the changed files. A file shows its diff when you expand it. Each review thread appears in the diff below the line it comments on, and a collapsed region around that line opens. Outdated threads, and threads on lines the diff does not show, appear under the diff and start collapsed. You can reply to a thread, resolve it, or reopen it.
 
-To review, add line comments with a line number and a side, then submit them as one review with **Approve**, **Request changes**, or **Comment**. The tab keeps unsent line comments in memory until you submit or discard them.
+To review, point at a line in the diff and select **+** in its gutter, or move focus to it with Tab. Shift+select **+** on a second line of the same side to comment on the lines between them. The comment box opens below the line. Add your line comments, then submit them as one review with **Approve**, **Request changes**, or **Comment**. GitHub accepts only **Comment** on your own pull request. The tab keeps unsent line comments in memory and shows them in the diff until you submit or discard them.
 
 **Merge** offers the methods the repository allows and lets you edit the commit title and message. Caudra sends the head commit the tab showed, so GitHub refuses the merge if someone pushed since then. The tab then shows the refusal and loads the pull request again. **Close**, **Reopen**, **Ready for review**, and **Convert to draft** follow your permissions on the repository.
 
 **Add to chat** puts a pull request, a review thread, or a failed check into the composer as text.
+
+### Create a pull request
+
+When the current branch has no pull request, is not the repository's default branch, and your connection may push to the repository, the Changes panel shows **Create pull request**. The form asks for the base branch, which starts as the default branch, a title, a description, and whether to open it as a draft. With one commit since the base, the title and description come from that commit. With several, the title comes from the branch name and the description lists the commit subjects.
+
+When the branch has no upstream or has commits its upstream lacks, the form says so and the button becomes **Push and create**. Caudra pushes the branch to the remote it tracks, or to `origin`, sets it as the upstream, and then creates the pull request. If the push fails, Caudra creates nothing. The new pull request opens in a tab. If the branch already has an open pull request, the form shows GitHub's refusal and offers to open it.
+
+Caudra creates pull requests only from a branch of the same repository, not from a fork.
 
 ## Issues
 
