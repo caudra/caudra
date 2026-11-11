@@ -49,6 +49,8 @@ use crate::{
 
 /// Why a session whose worktree a removal holds takes no new prompt.
 pub const BEING_REMOVED: &str = "The worktree this session works in is being removed";
+/// Why a request to a session on another host ended without its outcome.
+pub const OUTCOME_UNKNOWN: &str = "The connection to the session's host dropped before the host answered, so the request may or may not have run";
 /// Why a prompt with nothing to send is refused.
 pub const EMPTY_PROMPT_ERR: &str = "prompt is empty";
 /// Why a prompt is refused that plans for another target than the session's.
@@ -216,6 +218,10 @@ pub enum ControlError {
     StaleQueue { expected: u64, actual: u64 },
     #[error("Queued prompt {id} is being edited")]
     QueueEditing { id: QueueItemId },
+    /// The host never answered operation `op` before its link dropped, so the request may have
+    /// run there or not. Nothing sends it again.
+    #[error("{OUTCOME_UNKNOWN} (operation {op})")]
+    OutcomeUnknown { op: u64 },
     #[error("{0}")]
     Failed(String),
     #[error(transparent)]

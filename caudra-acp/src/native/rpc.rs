@@ -1024,7 +1024,8 @@ impl From<ControlError> for WireControlError {
             ControlError::StaleTask => Self::StaleTask,
             ControlError::StaleQueue { expected, actual } => Self::StaleQueue { expected, actual },
             ControlError::QueueEditing { id } => Self::QueueEditing { id },
-            error @ (ControlError::Failed(_)
+            error @ (ControlError::OutcomeUnknown { .. }
+            | ControlError::Failed(_)
             | ControlError::Title(_)
             | ControlError::Guide(_)
             | ControlError::Rewind(_)

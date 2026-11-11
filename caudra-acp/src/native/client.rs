@@ -11,7 +11,7 @@ use caudra_agent::native::{
     HeldReader, MirrorError, SessionCopy, StandIns, WireTranscriptChunk, WireTranscriptRef,
     WireValueChunk, WireValueRef,
 };
-use caudra_agent::session::control::{ControlCapabilities, SessionController};
+use caudra_agent::session::control::{ControlCapabilities, ControlError, SessionController};
 use caudra_agent::{CancelMap, GoalHandle};
 use flume::{Receiver, Sender};
 use smol::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -51,33 +51,93 @@ enum Downstream {
     Frame(Vec<u8>),
 }
 
-/// The client's end of the channel: the requests it writes, and who waits on each reply.
-struct Requests {
-    outgoing: Sender<WireRequest>,
-    waiting: Mutex<HashMap<OperationId, Sender<WireResult>>>,
+/// The client's end of the channel while it is open, `None` once it ended.
+pub(super) struct Requests {
+    open: Mutex<Option<OpenRequests>>,
     ids: Arc<OperationIds>,
 }
 
+/// The requests an open channel writes, and who waits on each reply.
+struct OpenRequests {
+    outgoing: Sender<WireRequest>,
+    waiting: HashMap<OperationId, Sender<WireResult>>,
+}
+
+/// Ends the channel's requests once whatever reads its replies stops, however it stops.
+struct EndsRequests(Arc<Requests>);
+
+impl Drop for EndsRequests {
+    fn drop(&mut self) {
+        self.0.ended();
+    }
+}
+
+/// A request handed to the channel, whose reply is still to come.
+pub(super) struct Asking {
+    op: OperationId,
+    replied: Receiver<WireResult>,
+}
+
 impl Requests {
-    /// What the host replied to `operation`: `None` once the channel ended first.
-    async fn ask(&self, operation: WireOperation) -> Option<WireResult> {
+    fn open(outgoing: Sender<WireRequest>, ids: Arc<OperationIds>) -> Self {
+        Self {
+            open: Mutex::new(Some(OpenRequests {
+                outgoing,
+                waiting: HashMap::new(),
+            })),
+            ids,
+        }
+    }
+
+    /// Hands `operation` to the channel in the order asked. Refused as closed once the channel
+    /// ended, as it was never sent.
+    pub(super) fn submit(&self, operation: WireOperation) -> Result<Asking, ControlError> {
         let op = self.ids.next();
         let (reply, replied) = flume::bounded(1);
-        locked(&self.waiting).insert(op, reply);
-        self.outgoing.send(WireRequest { op, operation }).ok()?;
-        replied.recv_async().await.ok()
+        let mut open = locked(&self.open);
+        let open = open.as_mut().ok_or(ControlError::Closed)?;
+        if open.outgoing.send(WireRequest { op, operation }).is_err() {
+            return Err(ControlError::Closed);
+        }
+        open.waiting.insert(op, reply);
+        Ok(Asking { op, replied })
     }
 
     async fn read(&self, read: WireRead) -> Option<WireChunk> {
-        match self.ask(WireOperation::Read { read }).await? {
+        match self
+            .submit(WireOperation::Read { read })
+            .ok()?
+            .outcome()
+            .await
+        {
             Ok(WireOutcome::Chunk { chunk }) => chunk,
             _ => None,
         }
     }
 
     fn replied(&self, op: OperationId, result: WireResult) {
-        if let Some(reply) = locked(&self.waiting).remove(&op) {
+        if let Some(reply) = locked(&self.open)
+            .as_mut()
+            .and_then(|open| open.waiting.remove(&op))
+        {
             let _ = reply.send(result);
+        }
+    }
+
+    /// Ends every wait, as nobody hears a reply from now on, and lets the writer end the
+    /// channel.
+    fn ended(&self) {
+        locked(&self.open).take();
+    }
+}
+
+impl Asking {
+    /// What the host answered. A channel that ended first leaves the outcome unknown, and
+    /// nothing sends the request again.
+    pub(super) async fn outcome(self) -> Result<WireOutcome, ControlError> {
+        match self.replied.recv_async().await {
+            Ok(result) => result.map_err(Into::into),
+            Err(_) => Err(ControlError::OutcomeUnknown { op: self.op.0 }),
         }
     }
 }
@@ -122,13 +182,13 @@ pub async fn attach(
     let permissions = tab.runtime.permissions.clone().ok_or(NO_PERMISSIONS)?;
     let (outgoing, requests) = flume::unbounded();
     let (frames, downstream) = flume::unbounded();
-    let requests_out = Arc::new(Requests {
-        outgoing,
-        waiting: Mutex::default(),
-        ids,
-    });
+    let requests_out = Arc::new(Requests::open(outgoing, ids));
     let writing = smol::spawn(write_requests(output, requests));
-    let reading = smol::spawn(read_frames(input, frames, Arc::clone(&requests_out)));
+    let reading = smol::spawn(read_frames(
+        input,
+        frames,
+        EndsRequests(Arc::clone(&requests_out)),
+    ));
     let reader = Reader(requests_out);
     let snapshot = match downstream.recv_async().await {
         Ok(Downstream::Snapshot(snapshot)) => snapshot,
@@ -193,16 +253,17 @@ async fn write_requests(mut output: impl AsyncWrite + Unpin, requests: Receiver<
 }
 
 /// Hands each reply to whoever waits on it and every other frame to `frames`, until the host
-/// ends the channel. Whoever still waits then hears it ended.
+/// ends the channel or the tab stops reading. Whoever still waits then hears it ended, and
+/// nobody asks anything more.
 async fn read_frames(
     mut input: impl AsyncRead + Unpin,
     frames: Sender<Downstream>,
-    requests: Arc<Requests>,
+    requests: EndsRequests,
 ) {
     loop {
         let downstream = match read_frame::<WireChannelFrame>(&mut input).await {
             Ok(Some(WireChannelFrame::Reply(reply))) => {
-                requests.replied(reply.op, reply.result);
+                requests.0.replied(reply.op, reply.result);
                 continue;
             }
             Ok(Some(WireChannelFrame::Snapshot(snapshot))) => {
@@ -221,7 +282,6 @@ async fn read_frames(
             break;
         }
     }
-    locked(&requests.waiting).clear();
 }
 
 /// Keeps `copy` current from every frame after its snapshot. A frame it cannot take ends the
@@ -240,4 +300,50 @@ async fn follow(mut copy: SessionCopy, frames: Receiver<Downstream>, reader: Rea
         }
     }
     copy.events().close();
+}
+
+#[cfg(test)]
+impl Requests {
+    /// Requests nobody serves: each one sent lands in the receiver returned.
+    pub(super) fn unserved() -> (Arc<Self>, Receiver<WireRequest>) {
+        let (outgoing, sent) = flume::unbounded();
+        (Arc::new(Self::open(outgoing, Arc::default())), sent)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RESENT: &str = "a request whose channel ended must never be sent again";
+
+    #[test]
+    fn a_request_the_channel_ended_under_has_an_unknown_outcome_and_is_never_resent() {
+        let (requests, sent) = Requests::unserved();
+        let asking = requests.submit(WireOperation::Compact).unwrap();
+        let first = sent.try_recv().unwrap();
+
+        requests.ended();
+        let outcome = smol::block_on(smol::future::poll_once(asking.outcome()));
+        let after = requests.submit(WireOperation::Compact).err();
+
+        assert!(
+            matches!(outcome, Some(Err(ControlError::OutcomeUnknown { op })) if op == first.op.0),
+            "{outcome:?}"
+        );
+        assert!(matches!(after, Some(ControlError::Closed)), "{after:?}");
+        assert!(sent.try_recv().is_err(), "{RESENT}");
+    }
+
+    #[test]
+    fn a_reply_answers_the_request_it_names() {
+        let (requests, sent) = Requests::unserved();
+        let asking = requests.submit(WireOperation::Compact).unwrap();
+        let request = sent.try_recv().unwrap();
+
+        requests.replied(request.op, Ok(WireOutcome::Done));
+
+        let outcome = smol::block_on(asking.outcome());
+        assert!(matches!(outcome, Ok(WireOutcome::Done)), "{outcome:?}");
+    }
 }
