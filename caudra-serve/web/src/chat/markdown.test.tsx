@@ -24,6 +24,7 @@ const REPLY = [
   "",
   "[click me](javascript:alert(1)) and [docs](https://caudra.ai/docs/)",
 ].join("\n")
+const ALIGNED_TABLE = ["| Name | Kind | Size |", "| :-- | :-: | --: |", "| a | file | 42 |"].join("\n")
 const RAW_IMAGE = "look <img src=x onerror=alert(1)> here"
 const REMOTE_IMAGE = "Remote image: "
 const FOOTNOTE = "The footnote itself."
@@ -100,6 +101,14 @@ describe("Markdown from the agent", () => {
     expect(markup).not.toContain("javascript:")
     expect(markup).toContain("<span>click me</span>")
     expect(markup).toContain('href="https://caudra.ai/docs/" target="_blank" rel="noopener noreferrer"')
+  })
+
+  test("a table keeps the alignment its columns ask for", () => {
+    const markup = said("agent", ALIGNED_TABLE)
+
+    expect(markup).toContain('<th style="text-align:left">Name</th>')
+    expect(markup).toContain('<th style="text-align:center">Kind</th>')
+    expect(markup).toContain('<td style="text-align:right">42</td>')
   })
 
   test("raw HTML in a reply renders as text", () => {

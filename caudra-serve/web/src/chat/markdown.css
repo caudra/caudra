@@ -1,0 +1,121 @@
+@layer components {
+  .markdown {
+    --md-gap: 0.5em;
+    --md-h1: 1.25em;
+    --md-h2: 1.125em;
+    --md-h3: 1em;
+    --md-h4: 1em;
+    --md-h5: 0.875em;
+    --md-h6: 0.85em;
+    --md-heading-rule: 0 solid transparent;
+    --md-heading-pad: 0;
+    --md-list-indent: 1.5em;
+    --md-hr: 1px;
+    --md-rule: color-mix(in oklab, var(--muted-foreground) 35%, transparent);
+    --md-code-fill: color-mix(in oklab, var(--muted-foreground) 15%, transparent);
+    --md-stripe: color-mix(in oklab, var(--muted-foreground) 6%, transparent);
+  }
+  .markdown[data-density="document"] {
+    --md-gap: 1em;
+    --md-h1: 2em;
+    --md-h2: 1.5em;
+    --md-h3: 1.25em;
+    --md-heading-rule: 1px solid var(--border);
+    --md-heading-pad: 0.3em;
+    --md-list-indent: 2em;
+    --md-hr: 0.25em;
+    line-height: 1.5;
+  }
+
+  .markdown > *,
+  .markdown blockquote > * {
+    margin-block: 0 var(--md-gap);
+  }
+  .markdown > :last-child,
+  .markdown blockquote > :last-child {
+    margin-bottom: 0;
+  }
+
+  .markdown :is(h1, h2, h3, h4, h5, h6) {
+    margin-block: calc(var(--md-gap) * 1.5) var(--md-gap);
+    font-weight: 600;
+    line-height: 1.25;
+  }
+  .markdown :is(h1, h2, h3, h4, h5, h6):first-child {
+    margin-top: 0;
+  }
+  .markdown :is(h1, h2) {
+    padding-bottom: var(--md-heading-pad);
+    border-bottom: var(--md-heading-rule);
+  }
+  .markdown h1 { font-size: var(--md-h1); }
+  .markdown h2 { font-size: var(--md-h2); }
+  .markdown h3 { font-size: var(--md-h3); }
+  .markdown h4 { font-size: var(--md-h4); }
+  .markdown h5 { font-size: var(--md-h5); }
+  .markdown h6 {
+    font-size: var(--md-h6);
+    color: var(--muted-foreground);
+  }
+
+  .markdown :is(ul, ol) { padding-left: var(--md-list-indent); }
+  .markdown ul { list-style: disc; }
+  .markdown ul ul { list-style: circle; }
+  .markdown ul ul ul { list-style: square; }
+  .markdown ol { list-style: decimal; }
+  .markdown ol ol { list-style: lower-roman; }
+  .markdown ol ol ol { list-style: lower-alpha; }
+  .markdown li + li,
+  .markdown li > * + * {
+    margin-top: 0.25em;
+  }
+  .markdown li > p + * { margin-top: var(--md-gap); }
+  .markdown .task-list-item { list-style: none; }
+  .markdown .task-list-item input {
+    margin: 0 0.2em 0.25em -1.4em;
+    vertical-align: middle;
+  }
+
+  .markdown :not(pre) > code {
+    padding: 0.2em 0.4em;
+    border-radius: 0.375em;
+    background: var(--md-code-fill);
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 85%;
+  }
+
+  .markdown blockquote {
+    padding: 0 1em;
+    border-left: 0.25em solid var(--md-rule);
+    color: var(--muted-foreground);
+  }
+
+  .markdown table {
+    border-collapse: collapse;
+    font-variant-numeric: tabular-nums;
+  }
+  .markdown :is(th, td) {
+    padding: 0.375em 0.8125em;
+    border: 1px solid var(--border);
+  }
+  .markdown th {
+    background: var(--md-code-fill);
+    font-weight: 600;
+    text-align: start;
+  }
+  .markdown tbody tr:nth-child(2n) { background: var(--md-stripe); }
+
+  .markdown hr {
+    height: var(--md-hr);
+    margin-block: calc(var(--md-gap) * 1.5);
+    border: 0;
+    background: var(--md-rule);
+  }
+
+  .markdown [data-footnotes] {
+    padding-top: var(--md-gap);
+    border-top: 1px solid var(--border);
+    color: var(--muted-foreground);
+    font-size: 0.85em;
+  }
+}

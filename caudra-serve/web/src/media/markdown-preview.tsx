@@ -25,7 +25,7 @@ export default function MarkdownPreview({
           <p role="status">{error ?? "Loading Markdown…"}</p>
         ) : (
           <LocalImages value={false}>
-            <Markdown text={text} />
+            <Markdown text={text} density="document" />
           </LocalImages>
         )}
         {truncated && (
