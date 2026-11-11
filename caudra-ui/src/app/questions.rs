@@ -282,14 +282,12 @@ impl App {
         let request_id = self.question_form.request_id().to_owned();
         self.discard_question_btw();
         self.question_form.close();
-        let answered = self
-            .answers
-            .as_ref()
-            .is_some_and(|answers| answers.answer(&request_id, reply));
-        if !answered {
-            tracing::debug!(%task_id, "a deferred answer found no open question");
-            self.flash(QUESTION_CLOSED_MSG.into());
-        }
+        self.answer_question(&request_id, reply, move |app, answered| {
+            if !answered {
+                tracing::debug!(%task_id, "a deferred answer found no open question");
+                app.flash(QUESTION_CLOSED_MSG.into());
+            }
+        });
         self.dock_next_question();
     }
 

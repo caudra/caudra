@@ -673,7 +673,6 @@ impl AgentHandles {
                 && stop_latch.refusal().is_none()
                 && sandbox.is_none_or(|id| gate.lock().is_ok_and(|gate| gate.blocker(id).is_none()))
         }));
-        app.answers = Some(Arc::clone(&self.answers));
         app.session_selection = self.events.snapshot().state.selection;
         app.run_control = Some(Arc::clone(&self.control) as Arc<dyn RunControl>);
         app.run_starts = Some(self.run_starts.clone());
@@ -685,6 +684,7 @@ impl AgentHandles {
         app.forget_merged_history();
         let in_process = self.copied.is_none();
         app.runtime_in_process = in_process;
+        app.answers = in_process.then(|| Arc::clone(&self.answers));
         app.btw_prompt = in_process.then(|| Arc::clone(&self.btw_prompt));
         app.record_writer = None;
         app.client_state_sink = self.client_state_runtime().map(ClientStateSink::new);

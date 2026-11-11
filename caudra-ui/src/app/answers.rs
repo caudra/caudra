@@ -2,6 +2,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use caudra_agent::session::control::{ControlError, ControlReply, SessionCommand, SessionControl};
+use caudra_agent::types::Answerer;
 use flume::TryRecvError;
 
 use super::App;
@@ -47,6 +48,35 @@ impl App {
                     Box::new(move |app: &mut App| land(app, answered)) as AnswerLanding
                 }),
             }),
+        }
+    }
+
+    /// Answers the question `request_id` names with `payload`: in place when the tab shares the
+    /// session's answers, else through its runtime. `answered` hears whether the question was
+    /// still open.
+    pub(super) fn answer_question(
+        &mut self,
+        request_id: &str,
+        payload: String,
+        answered: impl FnOnce(&mut App, bool) + Send + 'static,
+    ) {
+        match &self.answers {
+            Some(answers) => {
+                let open = answers.answer(request_id, payload);
+                answered(self, open);
+            }
+            None => {
+                let request_id = request_id.to_owned();
+                self.ask_runtime_then(
+                    |reply| SessionCommand::Answer {
+                        request_id,
+                        payload,
+                        by: Answerer::User,
+                        reply,
+                    },
+                    move |app, open| answered(app, open.unwrap_or(false)),
+                );
+            }
         }
     }
 

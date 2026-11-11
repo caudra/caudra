@@ -38,6 +38,9 @@ const PICK_UNSHOWN: &str = "a pick the run has yet to take must show as pending"
 const PICK_LOST: &str = "the host's runtime must keep a pick for the run that takes it";
 const PICK_LINGERED: &str = "a remote tab must stop showing a pick once its host's next run began";
 const NEXT_RUN_TEXT: &str = "next run";
+const ANSWER_TEXT: &str = "the answer";
+const ANSWER_DIVERGED: &str = "a remote tab must answer the host's question as the host's tab does";
+const NEVER_LANDED: &str = "the host never said whether the question was open";
 
 /// What a tab shows of its session from the handles it attached.
 fn sections(app: &App) -> String {
@@ -342,4 +345,56 @@ fn a_remote_tab_shows_a_pick_until_its_hosts_next_run_began() {
 
     assert_eq!(locally, (true, true), "{PICK_LOST}");
     assert_eq!(remotely, (true, false), "{PICK_LINGERED}");
+}
+
+/// Whether `app` found `request_id` open when it answered it.
+fn answer_from(app: &mut App, request_id: &str) -> bool {
+    let (heard, open) = flume::bounded(1);
+    app.answer_question(request_id, ANSWER_TEXT.into(), move |_, answered| {
+        let _ = heard.send(answered);
+    });
+    let landed = within(|| {
+        for landing in app.take_pending_answers() {
+            smol::block_on(landing)(app);
+        }
+        !open.is_empty()
+    });
+    assert!(landed, "{NEVER_LANDED}");
+    open.try_recv().unwrap()
+}
+
+/// What the host's question heard from `app`, and whether `app` found it open the first time
+/// and again after it was answered.
+fn answering(app: &mut App, host: &AgentHandles) -> (Option<String>, bool, bool) {
+    let question = smol::block_on(host.answers.ask(
+        &caudra_agent::EventSender::new(flume::unbounded().0, 0),
+        caudra_agent::types::QuestionEvent::default(),
+    ));
+    let first = answer_from(app, question.request_id());
+    let again = answer_from(app, question.request_id());
+    (question.try_recv().ok(), first, again)
+}
+
+#[test]
+fn a_remote_tab_answers_the_hosts_question_as_its_tab_does() {
+    let mut app = test_app();
+    let config = AgentConfig {
+        generate_titles: false,
+        summarize_memory: false,
+        ..AgentConfig::default()
+    };
+    let mut linked = Linked::open(&mut app, &config);
+
+    let locally = answering(&mut app, &linked.local);
+    let remotely = answering(&mut linked.remote_app, &linked.local);
+    let shared = linked.remote_app.answers.is_some();
+    linked.close();
+
+    assert_eq!(
+        locally,
+        (Some(ANSWER_TEXT.into()), true, false),
+        "{ANSWER_DIVERGED}"
+    );
+    assert_eq!(remotely, locally, "{ANSWER_DIVERGED}");
+    assert!(!shared, "{SHARED_LOCALLY}");
 }

@@ -2357,10 +2357,8 @@ impl App {
         Vec::new()
     }
 
-    fn send_answer(&self, request_id: &str, answer: String) {
-        if let Some(answers) = &self.answers {
-            answers.answer(request_id, answer);
-        }
+    fn send_answer(&mut self, request_id: &str, answer: String) {
+        self.answer_question(request_id, answer, |_, _| {});
     }
 
     /// A decision only clears the prompt once it is recorded. Transient
