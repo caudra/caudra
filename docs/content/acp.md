@@ -145,9 +145,10 @@ One side question runs at a time per session, and a second fails with `invalid_r
 | Method | What it does |
 | --- | --- |
 | `_caudra/session/changes` | Takes `sessionId`, and optionally `cursor` or `messageId`. Answers `{"source", "turns", "nextCursor"}`: the turns that changed files, oldest first, 50 per page. Each turn has the `messageId` of the prompt that started it, its `files` with `path`, `kind` (`added`, `modified`, or `deleted`), `additions`, and `deletions`, the count of `omittedFiles` past 500, and `mayMissEdits`. Pass `nextCursor` back as `cursor` for the next page. It is left out on the last page. With `messageId`, the answer holds only that turn |
-| `_caudra/session/changes/diff` | Takes `sessionId`, `messageId`, and `path`. Answers `{"source", "path", "kind", "patches", "truncated"}`: a unified diff for each edit that turn made to the file, in order, up to 256 KiB in total |
+| `_caudra/session/changes/diff` | Takes `sessionId`, `messageId`, and `path`. Answers `{"source", "path", "kind", "edits", "truncated"}`, with one entry in `edits` for each edit that turn made to the file, in order. An entry of `type: "shown"` has the edit's `before` and `after` text and its `structure`, plus an `excerpt` when the texts hold only the lines around each change. An edit that would take the reply past 256 KiB of text is `type: "tooLarge"` |
+| `_caudra/diff` | Takes one edit as `path`, `before`, and `after`, or as a unified `patch`. Answers `{"before", "after", "structure"}`, with an `excerpt` for a patch. An edit over 256 KiB fails with `invalid_params` |
 
-Both read the session as saved. `source` is `toolOutputs`, because the list comes from the results that file edit tools saved, including those inside `batch`. A shell command, a task, or a `code` snippet can change files without saying which, so a turn that ran one has `mayMissEdits: true` and appears in the list even when it shows no files. A `messageId` that names no prompt of the session fails with `invalid_params`, and so does a diff of a path that turn did not edit.
+`structure` has the shape the [Workbench API](/docs/serve/#workbench-api-experimental) describes. The two session methods read the session as saved. `source` is `toolOutputs`, because the list comes from the results that file edit tools saved, including those inside `batch`. A shell command, a task, or a `code` snippet can change files without saying which, so a turn that ran one has `mayMissEdits: true` and appears in the list even when it shows no files. A `messageId` that names no prompt of the session fails with `invalid_params`, and so does a diff of a path that turn did not edit.
 
 ### MCP resources (experimental)
 
@@ -397,6 +398,7 @@ The `initialize` answer to an opted-in client also carries `agentCapabilities._m
 | `btw` | [Side questions](#side-questions-experimental): `_caudra/btw/*` |
 | `btw/shared` | `_caudra/btw/started`, and side question notifications sent to every attached connection with `runId`, `threadId`, and `controller`, plus `taskId` and `clarifying` on native sessions |
 | `session/changes` | [Changed files](#changed-files-experimental): `_caudra/session/changes` and `_caudra/session/changes/diff` |
+| `diff` | `_caudra/diff` for [changed files](#changed-files-experimental) |
 | `mcp/resources` | [MCP resources](#mcp-resources-experimental): `_caudra/mcp/resources` and `_caudra/mcp/resource/read` |
 | `session/new/model` | An explicit model spec in the new-session request's `_meta.caudra.model` |
 | `workflow`, `automation`, `goal`, `autopilot` | The corresponding [native control](#native-session-controls-experimental) method |

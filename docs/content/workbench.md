@@ -244,11 +244,22 @@ Any number of commits can stay open at once, and a folder folded under one commi
 | `Left` / `Right` | Fold and unfold a folder, a commit, or a section |
 | `Ctrl+X ↑` / `Ctrl+X ↓` | Resize the section the cursor is in |
 
-Diffs open as read-only tabs. Discarding is destructive. On one file it asks for a second press of the same key or a second click of `↺`. On a folder or a whole section it raises a dialog instead, because a row says how many paths it covers and not what is in them.
+Diffs open as read-only tabs. In the diff of a change in the working tree, `S` stages the hunk under the caret and `X` discards it, after you confirm with `D`. In a staged change's diff, `U` unstages it. The tab then reads the diff again with the caret on the hunk that took its place. If the file changed after the tab read the diff, Caudra refuses the hunk and reads the diff again.
 
-A file with a merge conflict, marked `!`, opens as two diffs against the common ancestor git recorded. The first shows ours, which is `HEAD`, and the second shows theirs, the commit being merged. Each section header names the branch when Caudra can find one. When a hunk changes base lines that the other side also changed, its header says `conflicts with theirs` or `conflicts with ours`. A side that deleted the file is one row that says so. A remote workspace has no conflict view yet, so open the file itself to read its conflict markers.
+Discarding is destructive. On one file it asks for a second press of the same key or a second click of `↺`. On a folder or a whole section it raises a dialog instead, because a row says how many paths it covers and not what is in them.
 
-Caudra reads and writes the repository directly with [gix](https://github.com/GitoxideLabs/gitoxide). Only fetch, pull, and push run `git`. Staging works on whole files. Hunk-level staging, committing, and branch operations are not part of this view, so use the terminal or ask the agent.
+A file with a merge conflict, marked `!`, opens as a merge tab with the caret on its first conflict. Changes that only one side made are already merged. Each conflict shows its Current lines, from `HEAD`, its Incoming lines, from the commit being merged, and the Result it takes now. The headers name each branch when Caudra can find one.
+
+| Key | Action |
+|-----|--------|
+| `C` / `I` | Accept Current / Incoming. With both accepted, the Result keeps them in the order you pressed. Press again to take the side out |
+| `B` | Accept both, Current first. Press again to clear the conflict |
+| `N` / `Shift+N` | Next / previous conflict |
+| `M` | Write the Result and stage it, which closes the tab |
+
+`M` needs a side in every conflict. When one side deleted the file, or the file is not text, `M` opens a menu with **Keep Current**, **Keep Incoming**, and **Delete File**. If the conflict changed on disk after the tab read it, the tab reads it again and says so. When the file has no conflict markers left, the tab says that resolving it here replaces the file. A remote workspace has no merge tab yet, so open the file itself to read its conflict markers.
+
+Caudra reads and writes the repository directly with [gix](https://github.com/GitoxideLabs/gitoxide). Only fetch, pull, and push run `git`. Committing and branch operations are not part of this view, so use the terminal or ask the agent.
 
 In a [remote workspace](/docs/remote-workspaces/), the graph shows branch and tag names and the incoming and outgoing rows as it does locally. Fetch, pull, push, and picking the history need a repository on this machine, and the status row says so.
 
