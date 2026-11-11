@@ -20,8 +20,7 @@ import "./workbench.css"
 const Picker = lazy(() => import("./picker"))
 const PROJECT = "project"
 const CAUDRA = "caudra"
-/** Toolbar-sized options whose hit area still reaches 44px. */
-const VIEW_OPTION = "relative h-7 px-2.5 text-xs after:absolute after:inset-x-0 after:-inset-y-2"
+const VIEW_OPTION = "h-8 flex-1 rounded-none! text-xs text-muted-foreground not-first:border-l data-[state=on]:text-foreground pointer-coarse:h-11"
 
 /** The session's worktree: its file tree or its changes, with quick open and search. */
 export default function WorkbenchPanel() {
@@ -72,8 +71,8 @@ function WorktreePanel({ hosted }: { hosted: HostedWorkbench }) {
     {workbench.error && <div className="flex shrink-0 items-center border-b"><p role="alert" className="wb-error min-w-0 flex-1">{workbench.error}</p><button className="wb-action" onClick={() => { void workbench.refresh() }}>Retry</button></div>}
     <div className={panel === "files" ? "flex min-h-0 flex-1 flex-col" : "hidden"} data-testid="workbench-files">
       <WithOpenEditors>
-        <div className="flex shrink-0 items-center border-y px-2 py-1">
-          <ToggleGroup type="single" role="radiogroup" aria-label="Files to show" variant="outline" spacing={0} value={caudraView ? CAUDRA : PROJECT}
+        <div className="flex shrink-0 border-y">
+          <ToggleGroup type="single" role="radiogroup" aria-label="Files to show" spacing={0} className="w-full rounded-none" value={caudraView ? CAUDRA : PROJECT}
             onValueChange={value => { if (value) setCaudraView(value === CAUDRA) }}>
             <ToggleGroupItem value={PROJECT} className={VIEW_OPTION}>Project</ToggleGroupItem>
             <ToggleGroupItem value={CAUDRA} className={VIEW_OPTION}>Caudra</ToggleGroupItem>
