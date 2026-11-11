@@ -134,7 +134,7 @@ test("a renamed file's diff reads its old side at the path it left, and unstagin
   publishWorkbench(KEY, { worktree: {}, client: { worktreeId: WORKTREE.worktree, diff, unstage }, workbench } as unknown as HostedWorkbench)
   await mount(store, <DiffTab id={tabId(tab)} tab={tab} />)
 
-  expect(diff).toHaveBeenCalledWith({ path: "b.ts", from: "a.ts", target: "staged" })
+  expect(diff.mock.calls[0][0]).toEqual({ path: "b.ts", from: "a.ts", target: "staged" })
   expect(document.body.textContent).toContain("a.ts → b.ts")
   await act(async () => [...document.querySelectorAll("button")].find(button => button.textContent === "Unstage")!.click())
   expect(unstage).toHaveBeenCalledWith(["b.ts", "a.ts"])

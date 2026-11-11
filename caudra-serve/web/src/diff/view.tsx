@@ -1,0 +1,230 @@
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react"
+import { createPortal } from "react-dom"
+import { ChevronDownIcon, ChevronUpIcon } from "lucide-react"
+import { Compartment, EditorState, Text } from "@codemirror/state"
+import { EditorView, drawSelection, keymap, lineNumbers } from "@codemirror/view"
+import { history, historyKeymap, indentWithTab } from "@codemirror/commands"
+import { defaultHighlightStyle, syntaxHighlighting, type LanguageSupport } from "@codemirror/language"
+import { oneDarkHighlightStyle } from "@codemirror/theme-one-dark"
+import { getNonce } from "get-nonce"
+
+import { Button } from "@/components/ui/button"
+import { cn } from "@/lib/utils"
+import { language } from "@/workbench/language"
+import { oldNumbers, paintSide, paintUnified, painted, type Handlers } from "./editor"
+import { diffModel, engineNote, fallbackStructure, lineCount, splitLayout, unifiedLayout, type DiffStructure, type HunkRef, type MoveLink } from "./model"
+import "./diff.css"
+
+/** Narrower than this, a diff shows unified even when split is chosen. */
+const SPLIT_MIN_WIDTH = 720
+const LINE_BREAK = /\r?\n/
+const NO_FOLDS: ReadonlySet<string> = new Set()
+const syntaxSlot = new Compartment()
+const highlightSlot = new Compartment()
+
+export type DiffViewProps = {
+  path: string
+  old: string
+  next: string
+  /** The server's structure of `old` to `next`, compared here when absent. A new structure
+   * must describe the text `next` holds when it arrives; edits before the next one only move
+   * what the last one painted. */
+  structure?: DiffStructure | null
+  /** Both sides next to each other, where the pane is wide enough. */
+  split?: boolean
+  /** As tall as its rows rather than scrolling on its own. */
+  fit?: boolean
+  /** Without the bar of stats and change navigation. */
+  compact?: boolean
+  /** Makes the new side editable. */
+  onChange?: (text: string) => void
+  save?: () => void
+  /** Controls drawn in each hunk's header, on the new side. */
+  hunkActions?: (hunk: HunkRef) => ReactNode
+}
+
+const darkClass = () => document.documentElement.classList.contains("dark")
+function subscribeTheme(listener: () => void) {
+  const observer = new MutationObserver(listener)
+  observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] })
+  return () => observer.disconnect()
+}
+
+function useNarrow(root: RefObject<HTMLElement | null>) {
+  const [narrow, setNarrow] = useState(false)
+  useEffect(() => {
+    const element = root.current
+    if (!element) return
+    const observer = new ResizeObserver(() => setNarrow(element.clientWidth > 0 && element.clientWidth < SPLIT_MIN_WIDTH))
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [root])
+  return narrow
+}
+
+const theme = EditorView.theme({
+  "&": { backgroundColor: "var(--background)", color: "var(--foreground)" },
+  ".cm-scroller": { fontFamily: "var(--font-mono)", lineHeight: "1.6" },
+  ".cm-content": { caretColor: "var(--foreground)" },
+  ".cm-gutters": { backgroundColor: "var(--muted)", color: "var(--muted-foreground)", border: "none" },
+  ".cm-cursor, .cm-cursor-secondary": { borderLeftColor: "var(--foreground)" },
+  "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground": { backgroundColor: "color-mix(in srgb, var(--primary) 25%, transparent)" },
+  "&.cm-focused": { outline: "none" },
+})
+
+/** Native selection replacement copies syntax colors into inline styles the CSP blocks. */
+const typeOverSelection = EditorView.domEventHandlers({ beforeinput(event, view) {
+  if (view.state.readOnly || !event.cancelable || event.isComposing || view.composing || event.inputType !== "insertText" || event.data === null || view.state.selection.ranges.every(range => range.empty)) return false
+  event.preventDefault()
+  view.dispatch(view.state.replaceSelection(event.data), { userEvent: "input.type", scrollIntoView: true })
+  return true
+} })
+
+/** A file's diff in CodeMirror, from the structure the server sent: both sides next to each
+ * other or the new text with old lines between, moved code linked to where it went, layout-only
+ * and unchanged runs folded, and each hunk under a header. */
+export default function DiffView(props: DiffViewProps) {
+  const { path, old, next, fit = false, compact = false, onChange, hunkActions } = props
+  const root = useRef<HTMLDivElement>(null)
+  const oldHost = useRef<HTMLDivElement>(null)
+  const newHost = useRef<HTMLDivElement>(null)
+  const views = useRef<{ old: EditorView | null; new: EditorView | null }>({ old: null, new: null })
+  const latest = useRef(props)
+  latest.current = props
+  const narrow = useNarrow(root)
+  const mode = props.split && !narrow ? "split" : "unified"
+  const editable = onChange !== undefined
+  const actions = hunkActions !== undefined
+  const structure = useMemo(() => props.structure ?? fallbackStructure(old, latest.current.next), [props.structure, old, props.structure ? null : next])
+  const model = useMemo(() => diffModel(structure, { old: lineCount(old), new: lineCount(latest.current.next) }), [structure, old])
+  const [expanded, setExpanded] = useState(NO_FOLDS)
+  const [support, setSupport] = useState<LanguageSupport | null>(null)
+  const dark = useSyncExternalStore(subscribeTheme, darkClass)
+  const highlighter = dark ? oneDarkHighlightStyle : defaultHighlightStyle
+  const [slots, setSlots] = useState<ReadonlyMap<number, HTMLElement>>(new Map())
+  const [change, setChange] = useState(-1)
+  const shown = useRef({ model, mode, change, deleted: [] as { before: number; old: { start: number; end: number } }[] })
+  shown.current = { ...shown.current, model, mode, change }
+
+  const reveal = ({ side, line }: MoveLink["target"]) => {
+    const { mode, deleted } = shown.current
+    const view = mode === "split" ? views.current[side] : views.current.new
+    if (!view) return
+    const target = mode === "unified" && side === "old" ? deleted.find(block => line >= block.old.start && line < block.old.end)?.before ?? 1 : line
+    const { doc } = view.state
+    const at = target <= doc.lines ? doc.line(target).from : doc.length
+    view.dispatch({ selection: { anchor: at }, effects: EditorView.scrollIntoView(at, { y: "center" }) })
+  }
+  const go = (step: number) => {
+    const { model: { changes }, change } = shown.current
+    if (!changes.length) return
+    const index = Math.max(0, Math.min(changes.length - 1, change + step))
+    setChange(index)
+    reveal({ side: "new", line: changes[index].new })
+  }
+  const handlers = useRef<Handlers & { go: typeof go }>(null!)
+  handlers.current ??= {
+    expand: key => setExpanded(current => new Set(current).add(key)),
+    reveal: target => reveal(target),
+    slot: (hunk, element, mounted) => setSlots(current => {
+      if (mounted ? current.get(hunk) === element : current.get(hunk) !== element) return current
+      const next = new Map(current)
+      if (mounted) next.set(hunk, element)
+      else next.delete(hunk)
+      return next
+    }),
+    go: step => go(step),
+  }
+
+  useEffect(() => {
+    setSupport(null)
+    let disposed = false
+    void language(path).then(loaded => { if (!disposed) setSupport(loaded) })
+    return () => { disposed = true }
+  }, [path])
+
+  useEffect(() => {
+    const base = [
+      EditorView.cspNonce.of(getNonce() ?? ""), drawSelection(), theme, painted, syntaxSlot.of([]), highlightSlot.of([]),
+      keymap.of([
+        { key: "Alt-F5", run: () => { handlers.current.go(1); return true } },
+        { key: "Shift-Alt-F5", run: () => { handlers.current.go(-1); return true } },
+      ]),
+    ]
+    const created = {
+      old: mode === "split" && oldHost.current ? new EditorView({ parent: oldHost.current, state: EditorState.create({
+        doc: latest.current.old,
+        extensions: [base, lineNumbers(), EditorState.readOnly.of(true), EditorView.contentAttributes.of({ "aria-label": `Before ${path}` })],
+      }) }) : null,
+      new: newHost.current ? new EditorView({ parent: newHost.current, state: EditorState.create({
+        doc: latest.current.next,
+        extensions: [
+          base, mode === "unified" ? oldNumbers : [], lineNumbers(), EditorState.readOnly.of(!editable),
+          EditorState.lineSeparator.of(latest.current.next.includes("\r\n") ? "\r\n" : "\n"),
+          EditorView.contentAttributes.of({ "aria-label": `After ${path}`, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
+          editable ? [
+            history(), typeOverSelection,
+            keymap.of([{ key: "Mod-s", run: () => { latest.current.save?.(); return true } }, ...historyKeymap, indentWithTab]),
+            EditorView.updateListener.of(update => { if (update.docChanged) latest.current.onChange?.(update.state.sliceDoc()) }),
+          ] : [],
+        ],
+      }) }) : null,
+    }
+    views.current = created
+    return () => { created.old?.destroy(); created.new?.destroy(); views.current = { old: null, new: null } }
+  }, [path, mode, editable])
+
+  useEffect(() => {
+    for (const view of [views.current.old, views.current.new]) view?.dispatch({ effects: [
+      syntaxSlot.reconfigure(support ?? []), highlightSlot.reconfigure(syntaxHighlighting(highlighter)),
+    ] })
+  }, [support, highlighter, path, mode, editable])
+
+  useEffect(() => {
+    const view = views.current.old
+    if (view && view.state.sliceDoc() !== old) view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: old } })
+  }, [old, path, mode, editable])
+  useEffect(() => {
+    const view = views.current.new
+    if (view && view.state.sliceDoc() !== next) view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: next } })
+  }, [next, path, mode, editable])
+
+  const oldTree = useMemo(() => mode === "unified" && support ? support.language.parser.parse(old) : null, [mode, support, old])
+  const version = useRef(0)
+  useEffect(() => {
+    const { old: before, new: after } = views.current
+    if (!after) return
+    if (mode === "split") {
+      const layout = splitLayout(model, expanded)
+      shown.current.deleted = []
+      before?.dispatch({ effects: paintSide({ side: "old", doc: before.state.doc, model, layout: layout.old, actions: false }, handlers.current) })
+      after.dispatch({ effects: paintSide({ side: "new", doc: after.state.doc, model, layout: layout.new, actions }, handlers.current) })
+      return
+    }
+    const layout = unifiedLayout(model, expanded)
+    shown.current.deleted = layout.deleted
+    const text = { doc: Text.of(old.split(LINE_BREAK)), tree: oldTree, highlighter, version: ++version.current }
+    after.dispatch({ effects: paintUnified(after.state.doc, model, layout, text, actions, handlers.current) })
+  }, [model, expanded, mode, old, oldTree, highlighter, actions, path, editable])
+
+  const note = engineNote(structure.engine)
+  const changes = model.changes.length
+  return <div ref={root} role="region" aria-label={`Diff for ${path}`} data-layout={mode} className={cn("dv flex min-w-0 flex-col", !fit && "min-h-0 flex-1")}>
+    {!compact && <div className="flex min-h-11 shrink-0 flex-wrap items-center gap-2 border-b px-2 text-xs text-muted-foreground">
+      {structure.badge && <span className="rounded border px-1.5 py-0.5">{structure.badge}</span>}
+      <span className="font-mono"><span className="dv-stat-added">+{structure.stat.added}</span> <span className="dv-stat-removed">-{structure.stat.removed}</span></span>
+      {note && <span role="note">{note}</span>}
+      <span className="flex-1" />
+      <span aria-live="polite">{changes === 0 ? "No changes" : change < 0 ? `${changes} change${changes === 1 ? "" : "s"}` : `Change ${change + 1} of ${changes}`}</span>
+      <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Previous change" title="Previous change (Shift+Alt+F5)" disabled={change <= 0} onClick={() => go(-1)}><ChevronUpIcon /></Button>
+      <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Next change" title="Next change (Alt+F5)" disabled={change >= changes - 1} onClick={() => go(1)}><ChevronDownIcon /></Button>
+    </div>}
+    <div className={cn("dv-body", !fit && "min-h-0 flex-1 overflow-auto overscroll-contain")}>
+      <div className={mode === "split" ? "dv-split" : "dv-unified"}>
+        {mode === "split" && <div ref={oldHost} className="dv-side" />}
+        <div ref={newHost} className="dv-side" />
+      </div>
+    </div>
+    {hunkActions && [...slots].map(([index, slot]) => model.hunks[index] && createPortal(hunkActions(model.hunks[index]), slot, String(index)))}
+  </div>
+}

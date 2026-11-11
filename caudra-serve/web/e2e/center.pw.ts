@@ -138,11 +138,11 @@ test("files and diffs open as preview tabs that edits keep, split beside the cha
   await page.getByRole("navigation", { name: "Right panel", exact: true }).getByRole("button", { name: "Changes", exact: true }).click()
   await page.getByRole("region", { name: "Changes", exact: true }).getByRole("button", { name: "Git status M b.ts", exact: true }).click()
   await expect(diffTab("b.ts")).toHaveAttribute("data-preview", "true")
-  await expect(page.getByLabel("Diff for b.ts", { exact: true }).locator("diffs-container")).toContainText("changed b")
+  await expect(page.getByLabel("Diff for b.ts", { exact: true })).toContainText("changed b")
   await page.getByRole("button", { name: "Next changed file", exact: true }).click()
   await expect(diffTab("b.ts")).toHaveCount(0)
   await expect(diffTab("c.ts")).toHaveAttribute("data-preview", "true")
-  await expect(page.getByLabel("Diff for c.ts", { exact: true }).locator("diffs-container")).toContainText("changed c")
+  await expect(page.getByLabel("Diff for c.ts", { exact: true })).toContainText("changed c")
 
   const other = await repository(`center-other-${info.project.name}`, ["z.ts"])
   await page.getByRole("button", { name: "New session", exact: true }).click()

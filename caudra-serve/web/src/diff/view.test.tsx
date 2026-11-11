@@ -1,0 +1,172 @@
+import { afterEach, expect, jest, mock, test } from "bun:test"
+import { act, type ReactNode } from "react"
+import { createRoot, type Root } from "react-dom/client"
+import { EditorView } from "@codemirror/view"
+
+import { WorkbenchError, type workbenchClient } from "@/workbench/client"
+import type { FileDiff } from "@/workbench/schema"
+import { EDIT, FOLDS, MOVES, type Fixture } from "./fixtures"
+import { PREVIEW_DELAY, useLiveStructure } from "./live"
+import type { DiffStructure, HunkRef } from "./model"
+import DiffView, { type DiffViewProps } from "./view"
+
+const PATH = "lib.rs"
+const STALE = "stale reply"
+const FRESH = "fresh reply"
+const HUNK_ACTION = "Stage hunk"
+
+declare global {
+  var IS_REACT_ACT_ENVIRONMENT: boolean
+}
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+const mounted: Root[] = []
+
+afterEach(() => {
+  jest.useRealTimers()
+  for (const root of mounted.splice(0)) act(() => root.unmount())
+  document.body.replaceChildren()
+})
+
+async function mount(node: ReactNode) {
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  mounted.push(root)
+  await act(async () => root.render(node))
+  return { container, render: (next: ReactNode) => act(async () => root.render(next)) }
+}
+
+const view = (fixture: Fixture, props: Partial<DiffViewProps> = {}) =>
+  mount(<DiffView path={PATH} old={fixture.old} next={fixture.next} structure={fixture.structure} {...props} />)
+
+function editorOf(container: HTMLElement, label: string) {
+  const content = container.querySelector<HTMLElement>(`[aria-label="${label}"]`)
+  return content ? EditorView.findFromDOM(content) : null
+}
+
+const selectedLine = (editor: EditorView | null) => editor ? editor.state.doc.lineAt(editor.state.selection.main.head).number : null
+
+test("split shows both sides with gaps where the other side has more rows", async () => {
+  const { container } = await view(MOVES, { split: true })
+  expect(container.querySelector("[data-layout]")?.getAttribute("data-layout")).toBe("split")
+  expect(container.querySelectorAll(".cm-editor")).toHaveLength(2)
+  const [before, after] = container.querySelectorAll(".dv-side")
+  expect(before.querySelector(".dv-gap")?.getAttribute("style")).toContain("--dv-rows: 4")
+  expect(after.querySelector(".dv-gap")?.getAttribute("style")).toContain("--dv-rows: 4")
+  expect(container.querySelectorAll(".dv-hunk")).toHaveLength(2)
+  expect(after.querySelectorAll(".dv-line-moved")).toHaveLength(3)
+})
+
+test("unified shows the old lines above the new ones that replaced them, with their old numbers", async () => {
+  const { container } = await view(MOVES)
+  expect(container.querySelector("[data-layout]")?.getAttribute("data-layout")).toBe("unified")
+  expect([...container.querySelectorAll("[data-old-line]")].map(line => line.getAttribute("data-old-line"))).toEqual(["6", "7", "8", "9"])
+  expect(container.querySelector(".dv-old-numbers")?.textContent).toContain("6789")
+})
+
+test.each<[string, boolean]>([
+  ["split", true],
+  ["unified", false],
+])("changed spans are painted on both sides: %s", async (_, split) => {
+  const { container } = await view(EDIT, { split })
+  expect([...container.querySelectorAll(".dv-mark-changed")].map(mark => mark.textContent)).toEqual(["1", "2"])
+})
+
+test("a move link scrolls the other side to where the code went", async () => {
+  const { container } = await view(MOVES, { split: true })
+  const link = [...container.querySelectorAll<HTMLButtonElement>(".dv-move-link")].find(button => button.textContent === "Moved from L7")
+  expect(link === undefined).toBe(false)
+  await act(async () => link!.click())
+  expect(selectedLine(editorOf(container, `Before ${PATH}`))).toBe(7)
+})
+
+test("a moved block's old lines in the unified view link to its new place", async () => {
+  const { container } = await view(MOVES)
+  const link = [...container.querySelectorAll<HTMLButtonElement>(".dv-move-link")].find(button => button.textContent === "Moved to L1")
+  await act(async () => link!.click())
+  expect(selectedLine(editorOf(container, `After ${PATH}`))).toBe(1)
+})
+
+test("a folded run expands on click", async () => {
+  const { container } = await view(FOLDS)
+  const fold = container.querySelector<HTMLButtonElement>(".dv-fold")
+  expect(fold?.textContent).toBe("6 lines reformatted")
+  await act(async () => fold!.click())
+  expect(container.querySelector(".dv-fold")).toBeNull()
+  expect(container.querySelectorAll(".dv-line-reindented")).toHaveLength(6)
+})
+
+test("next and previous change step through the runs of changed rows", async () => {
+  const { container } = await view(MOVES)
+  const button = (label: string) => container.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!
+  await act(async () => button("Next change").click())
+  await act(async () => button("Next change").click())
+  expect(container.textContent).toContain("Change 2 of 2")
+  expect(selectedLine(editorOf(container, `After ${PATH}`))).toBe(10)
+  expect(button("Next change").disabled).toBe(true)
+  await act(async () => button("Previous change").click())
+  expect(container.textContent).toContain("Change 1 of 2")
+})
+
+test("each hunk header holds the actions its caller draws", async () => {
+  const actions = mock((_hunk: HunkRef) => <button>{HUNK_ACTION}</button>)
+  const { container } = await view(EDIT, { split: true, hunkActions: actions })
+  const headers = container.querySelectorAll(".dv-hunk")
+  expect(headers[0].textContent).not.toContain(HUNK_ACTION)
+  expect(headers[1].querySelector(".dv-hunk-actions")?.textContent).toBe(HUNK_ACTION)
+  expect(actions.mock.calls[0][0]).toEqual({ index: 0, kind: "Edited", scope: undefined, old: { start: 1, end: 4 }, new: { start: 1, end: 4 } })
+})
+
+test("a diff without a structure compares the texts here", async () => {
+  const { container } = await mount(<DiffView path="notes.txt" old={"a\nb\n"} next={"a\nc\n"} />)
+  expect([...container.querySelectorAll(".dv-mark-changed")].map(mark => mark.textContent)).toEqual(["b", "c"])
+})
+
+type Client = ReturnType<typeof workbenchClient>
+const BASE: FileDiff = { path: PATH, old: EDIT.old, new: EDIT.next, binary: false, structure: EDIT.structure }
+
+function Live({ client, text }: { client: Client; text: string }) {
+  const live = useLiveStructure(client, { path: PATH, target: "working" }, BASE, text)
+  return live.structure && <>
+    {live.error && <p role="alert">{live.error}</p>}
+    <DiffView path={PATH} old={BASE.old} next={text} structure={live.structure} onChange={() => undefined} />
+  </>
+}
+
+test("edits ask the server again once they rest, and a reply for an older draft is dropped", async () => {
+  jest.useFakeTimers()
+  const replies: ((structure: DiffStructure) => void)[] = []
+  const previewDiff = mock((_query: object) => new Promise<DiffStructure>(resolve => replies.push(resolve)))
+  const client = { previewDiff } as unknown as Client
+  const { container, render } = await mount(<Live client={client} text={EDIT.next} />)
+  await act(async () => jest.advanceTimersByTime(PREVIEW_DELAY))
+  expect(previewDiff).not.toHaveBeenCalled()
+  await render(<Live client={client} text={`${EDIT.next}first\n`} />)
+  await act(async () => jest.advanceTimersByTime(PREVIEW_DELAY))
+  await render(<Live client={client} text={`${EDIT.next}second\n`} />)
+  await act(async () => jest.advanceTimersByTime(PREVIEW_DELAY))
+  expect(previewDiff.mock.calls.map(([query]) => query)).toEqual([
+    { path: PATH, target: "working", text: `${EDIT.next}first\n` },
+    { path: PATH, target: "working", text: `${EDIT.next}second\n` },
+  ])
+  await act(async () => replies[1]({ ...EDIT.structure, badge: FRESH }))
+  await act(async () => replies[0]({ ...EDIT.structure, badge: STALE }))
+  expect(container.textContent).toContain(FRESH)
+  expect(container.textContent).not.toContain(STALE)
+})
+
+test("a refused preview asks again after the delay", async () => {
+  jest.useFakeTimers()
+  const previewDiff = mock((_query: object) => previewDiff.mock.calls.length === 1
+    ? Promise.reject(new WorkbenchError(429, "busy"))
+    : Promise.resolve({ ...EDIT.structure, badge: FRESH }))
+  const client = { previewDiff } as unknown as Client
+  const { container } = await mount(<Live client={client} text={`${EDIT.next}typed\n`} />)
+  await act(async () => jest.advanceTimersByTime(PREVIEW_DELAY))
+  expect(previewDiff).toHaveBeenCalledTimes(1)
+  await act(async () => jest.advanceTimersByTime(PREVIEW_DELAY))
+  expect(previewDiff).toHaveBeenCalledTimes(2)
+  expect(container.textContent).toContain(FRESH)
+  expect(container.querySelector('[role="alert"]')).toBeNull()
+})

@@ -1,10 +1,10 @@
 import { z } from "zod"
 import {
-  commandSchema, commitDetailSchema, conflictSchema, diffSchema, errorSchema, eventSchema, graphSchema, hashSchema,
+  commandSchema, commitDetailSchema, conflictSchema, diffSchema, diffStructureSchema, errorSchema, eventSchema, graphSchema, hashSchema,
   quickOpenSchema, rangeSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, ticketSchema,
   treeSchema, undoCommitSchema,
   type CommitRequest, type DiffQuery, type FetchRequest, type GraphQuery, type PullRequest, type PushRequest, type ReplaceApplyRequest, type ReplaceRequest, type ResolveRequest,
-  type SearchInput, type StashEntry, type StashRequest, type TagRequest, type WorkbenchEvent,
+  type FileDiff, type SearchInput, type StashEntry, type StashRequest, type TagRequest, type WorkbenchEvent,
 } from "./schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
 import { instancePath } from "@/nodes/routing"
@@ -36,6 +36,8 @@ type Options = {
   origin?: string
 }
 type ReadOptions = { include_ignored?: boolean; etag?: string; range?: string; signal?: AbortSignal }
+/** A diff with the ETag that names it, which a later read sends to skip an unchanged reply. */
+export type CachedDiff = { value: FileDiff; etag: string }
 
 export function workbenchClient(id: string, options: Options) {
   const prefix = `${nodePrefix(options.node)}/worktrees/${encodeURIComponent(id)}/`
@@ -78,7 +80,15 @@ export function workbenchClient(id: string, options: Options) {
     commitDetail: (commitId: string) => get(commitDetailSchema, "git/commit", { id: commitId }),
     range: (base: string, head: string) => get(rangeSchema, "git/range", { base, head }),
     stashes: () => get(stashesSchema, "git/stashes"),
-    diff: (query: DiffQuery) => get(diffSchema, "git/diff", { ...query }),
+    async diff(query: DiffQuery, cached?: CachedDiff): Promise<CachedDiff> {
+      const response = await request(path("git/diff", { ...query }), { headers: cached ? { "If-None-Match": cached.etag } : {} })
+      if (response.status === 304 && cached) return cached
+      return { value: diffSchema.parse(await response.json()), etag: response.headers.get("etag") ?? "" }
+    },
+    /** The structure of `text` against the old side of the diff `query` names. */
+    async previewDiff(query: DiffQuery & { text: string }) {
+      return diffStructureSchema.parse(await (await post("git/diff/preview", query)).json())
+    },
     conflict: (filePath: string) => get(conflictSchema, "git/conflict", { path: filePath }),
     async resolve(resolution: ResolveRequest) { await post("git/resolve", resolution) },
     async read(filePath: string, readOptions: ReadOptions = {}): Promise<FileRead> {

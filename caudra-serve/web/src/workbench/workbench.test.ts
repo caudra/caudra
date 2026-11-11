@@ -9,6 +9,7 @@ import {
 
 const HASH = "d".repeat(64)
 const TOKEN = "test-device-token"
+const ETAG = "\"1-etag\""
 const REFUSAL = "The file changed since it was read; reload it before saving"
 
 const fixtureSchema = z.strictObject({
@@ -93,13 +94,18 @@ describe("workbench client", () => {
   test("asks for a renamed file's old side at the path it moved from", async () => {
     const golden = await Bun.file(new URL("./fixtures/golden.json", import.meta.url)).json()
     const paths: string[] = []
-    const client = workbenchClient("id", { token: () => TOKEN, fetch: async path => {
+    const sent: (string | null)[] = []
+    const client = workbenchClient("id", { token: () => TOKEN, fetch: async (path, init) => {
       paths.push(path)
-      return Response.json(golden.diff)
+      sent.push(new Headers(init?.headers).get("If-None-Match"))
+      return sent.length === 1 ? Response.json(golden.diff, { headers: { ETag: ETAG } }) : new Response(null, { status: 304 })
     } })
-    const diff = await client.diff({ path: "b.txt", from: "a.txt", target: "staged" })
+    const query = { path: "b.txt", from: "a.txt", target: "staged" } as const
+    const diff = await client.diff(query)
     expect(paths).toEqual(["/api/n/self/worktrees/id/git/diff?path=b.txt&from=a.txt&target=staged"])
-    expect(diff.from).toBe(golden.diff.from)
+    expect(diff.value.from).toBe(golden.diff.from)
+    expect(await client.diff(query, diff)).toBe(diff)
+    expect(sent).toEqual([null, ETAG])
   })
 
   test("does not treat an HTTP refusal as a successful empty mutation", async () => {
