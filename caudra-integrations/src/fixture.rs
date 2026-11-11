@@ -27,6 +27,8 @@ const MAX_SLUG_CHARS: usize = 150;
 const SHORTENED_SLUG_CHARS: usize = 100;
 const DIGEST_HEX_CHARS: usize = 16;
 const OPERATION_FIELD: &str = "operationName";
+const VARIABLES_FIELD: &str = "variables";
+const VARIABLE_JOIN: char = '-';
 const MISSING_STATUS: u16 = 404;
 const MESSAGE_FIELD: &str = "message";
 const NO_FIXTURE: &str = "No fixture answers this request";
@@ -59,9 +61,11 @@ impl Fixtures {
     }
 }
 
-/// The files that may answer `request`, most specific first:
-/// `<method>_<slug>_<operationName>.json` for a JSON body naming a GraphQL
-/// operation, then `<method>_<slug>.json`. The method is lowercase; the slug
+/// The files that may answer `request`, most specific first. A JSON body
+/// naming a GraphQL operation tries `<method>_<slug>_<operationName>_<name>-<value>.json`
+/// for each top-level string or number variable, by name, then
+/// `<method>_<slug>_<operationName>.json`. Every request ends with
+/// `<method>_<slug>.json`. The method is lowercase; the slug
 /// is the URL's host, port, path and query with every character but ASCII
 /// letters, digits, `.` and `-` turned into `_`, so
 /// `GET https://api.github.com/repos/o/r/pulls/7/files?per_page=100&page=1`
@@ -79,31 +83,52 @@ pub fn fixture_names(request: &Request) -> Vec<String> {
         target.push(QUERY_MARK);
         target.push_str(query);
     }
-    let slug = shortened(
-        target
-            .chars()
-            .map(|char| {
-                if char.is_ascii_alphanumeric() || KEPT_PUNCTUATION.contains(&char) {
-                    char
-                } else {
-                    SEPARATOR
-                }
-            })
-            .collect(),
-    );
     let base = format!(
-        "{}{SEPARATOR}{slug}",
-        request.method.as_str().to_ascii_lowercase()
+        "{}{SEPARATOR}{}",
+        request.method.as_str().to_ascii_lowercase(),
+        shortened(sanitized(&target))
     );
-    let operation = request
+    let body = request
         .body
         .as_deref()
-        .and_then(|body| serde_json::from_slice::<Value>(body).ok())
-        .and_then(|body| body.get(OPERATION_FIELD)?.as_str().map(str::to_owned));
-    operation
-        .map(|operation| format!("{base}{SEPARATOR}{operation}{EXTENSION}"))
-        .into_iter()
-        .chain([format!("{base}{EXTENSION}")])
+        .and_then(|body| serde_json::from_slice::<Value>(body).ok());
+    let mut names = Vec::new();
+    if let Some(body) = &body
+        && let Some(operation) = body.get(OPERATION_FIELD).and_then(Value::as_str)
+    {
+        let mut variables: Vec<(&String, String)> = body
+            .get(VARIABLES_FIELD)
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, value)| match value {
+                Value::String(text) => Some((name, text.clone())),
+                Value::Number(number) => Some((name, number.to_string())),
+                _ => None,
+            })
+            .collect();
+        variables.sort();
+        names.extend(variables.into_iter().map(|(name, value)| {
+            format!(
+                "{base}{SEPARATOR}{operation}{SEPARATOR}{}{EXTENSION}",
+                sanitized(&format!("{name}{VARIABLE_JOIN}{value}"))
+            )
+        }));
+        names.push(format!("{base}{SEPARATOR}{operation}{EXTENSION}"));
+    }
+    names.push(format!("{base}{EXTENSION}"));
+    names
+}
+
+fn sanitized(text: &str) -> String {
+    text.chars()
+        .map(|char| {
+            if char.is_ascii_alphanumeric() || KEPT_PUNCTUATION.contains(&char) {
+                char
+            } else {
+                SEPARATOR
+            }
+        })
         .collect()
 }
 
@@ -178,6 +203,11 @@ mod tests {
     const GRAPHQL_URL: &str = "https://api.github.com/graphql";
     const OPERATION: &str = "ChangeRequestList";
     const OPERATION_FIXTURE: &str = "post_api.github.com_graphql_ChangeRequestList.json";
+    const HEAD: &str = "feature/two";
+    const NUMBER: u64 = 8;
+    const HEAD_FIXTURE: &str =
+        "post_api.github.com_graphql_ChangeRequestList_head-feature_two.json";
+    const NUMBER_FIXTURE: &str = "post_api.github.com_graphql_ChangeRequestList_number-8.json";
     const GRAPHQL_FIXTURE: &str = "post_api.github.com_graphql.json";
     const RAW_TEXT: &str = "fn main() {}\n";
     const ETAG_VALUE: &str = "\"v1\"";
@@ -188,19 +218,21 @@ mod tests {
     #[serde(rename_all = "camelCase")]
     struct GraphQl {
         operation_name: &'static str,
+        variables: Value,
     }
 
     fn get(url: &str) -> Request {
         Request::get(Url::parse(url).unwrap(), ACCEPT)
     }
 
-    fn graphql() -> Request {
+    fn graphql(variables: Value) -> Request {
         Request::json(
             Method::Post,
             Url::parse(GRAPHQL_URL).unwrap(),
             ACCEPT,
             &GraphQl {
                 operation_name: OPERATION,
+                variables,
             },
         )
         .unwrap()
@@ -215,8 +247,21 @@ mod tests {
     #[test]
     fn a_graphql_operation_names_its_own_fixture_first() {
         assert_eq!(
-            fixture_names(&graphql()),
+            fixture_names(&graphql(json!({ "after": null, "states": ["OPEN"] }))),
             [OPERATION_FIXTURE, GRAPHQL_FIXTURE]
+        );
+    }
+
+    #[test]
+    fn graphql_variables_name_fixtures_before_the_operation() {
+        assert_eq!(
+            fixture_names(&graphql(json!({ "number": NUMBER, "head": HEAD }))),
+            [
+                HEAD_FIXTURE,
+                NUMBER_FIXTURE,
+                OPERATION_FIXTURE,
+                GRAPHQL_FIXTURE
+            ]
         );
     }
 

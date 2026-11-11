@@ -89,7 +89,7 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
         </div>
         <CommitBox message={message} setMessage={setMessage} branch={branch} primary={primary} blocker={blocker} commit={mode => { void commit(mode) }}
           undoBlocked={git.running ? `Wait for ${git.running} to finish` : null} undo={undo} />
-        {status?.remote && <RepoPullRequests key={`${status.remote.host}/${status.remote.path}`} host={status.remote.host} repo={status.remote.path} branch={branch} />}
+        {status?.remote && <RepoPullRequests key={`${status.remote.host}/${status.remote.path}`} host={status.remote.host} repo={status.remote.path} branch={branch} creation={{ client, refs, git }} />}
         <IssuesButton />
         {drafts && <p className="px-2 pb-2 text-xs text-muted-foreground">Unsaved editor drafts are not included. Stage reads files from disk.</p>}
         {status?.truncated && <p className="wb-empty">Status is truncated. Group actions affect only the files shown.</p>}

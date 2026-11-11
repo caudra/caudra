@@ -6,7 +6,7 @@ export const sourceSchema = z.enum(["token", "cli"])
 export const mergeMethodSchema = z.enum(["merge", "squash", "rebase"])
 export const personSchema = z.object({ login: z.string(), name: z.string().nullable(), url: z.string().nullable() })
 export const capabilitiesSchema = z.object({
-  change_requests: z.boolean(), review: z.boolean(), issues: z.boolean(), merge_methods: z.array(mergeMethodSchema),
+  change_requests: z.boolean(), create_change_requests: z.boolean(), review: z.boolean(), issues: z.boolean(), merge_methods: z.array(mergeMethodSchema),
   resolve_threads: z.boolean(), drafts: z.boolean(), change_request_noun: z.string().nullable(),
 })
 export const credentialFieldSchema = z.object({ id: z.string(), label: z.string(), secret: z.boolean(), placeholder: z.string() })
@@ -79,9 +79,12 @@ export const reviewInputSchema = z.object({
 })
 export const mergeInputSchema = z.object({ method: mergeMethodSchema, title: z.string().nullable(), message: z.string().nullable(), expected_head_sha: z.string() })
 export const stateInputSchema = z.object({ state: z.enum(["open", "closed", "ready", "draft"]) })
+export const repositorySchema = z.object({ default_branch: z.string(), can_create: z.boolean() })
+export const createChangeRequestSchema = z.object({ head: z.string().trim().min(1), base: z.string().trim().min(1), title: z.string().trim().min(1), body: z.string(), draft: z.boolean() })
 
 export type Descriptor = z.infer<typeof descriptorSchema>
 export type Capabilities = z.infer<typeof capabilitiesSchema>
+export type CreateChangeRequest = z.infer<typeof createChangeRequestSchema>
 export type ReviewInput = z.infer<typeof reviewInputSchema>
 export type MergeInput = z.infer<typeof mergeInputSchema>
 export type RequestState = z.infer<typeof stateInputSchema>["state"]

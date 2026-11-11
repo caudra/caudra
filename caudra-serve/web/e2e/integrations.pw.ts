@@ -21,6 +21,8 @@ const ISSUE_CODE = "session 4711: resume refused: token expired"
 const GITHUB_ISSUE = "octo/hello#3: Greeting is not localized"
 const ISSUE_SITE = "acme.atlassian.net"
 const LINE_COMMENT = "Keep the greeting callable from this entry point."
+const CREATE_TITLE = "Add a farewell"
+const CREATE_BODY = "Say goodbye when the program finishes.\n"
 
 async function fixture(name: string) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -34,7 +36,7 @@ async function fixture(name: string) {
   await writeFile(join(root, MAIN), 'fn main() {\n    println!("Hello, world!");\n}\n')
   await git("add", MAIN)
   await git("commit", "-q", "-m", "Add greeting")
-  return { runtime, root }
+  return { runtime, root, git }
 }
 
 async function signIn(page: Page, runtime: { binary: string; env: Record<string, string>; project: string }, cwd: string) {
@@ -188,4 +190,44 @@ test("connects an issue tracker, attaches an issue and switches to repository is
   } finally {
     expect(errors).toEqual([])
   }
+})
+
+test("creates a pull request from a published branch with commit prefills", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const { runtime, root, git } = await fixture(`create-request-${info.project.name}`)
+  await git("branch", "main")
+  await git("switch", "-c", "feature2")
+  await writeFile(join(root, "src/farewell.rs"), 'pub fn farewell() -> &\'static str { "Goodbye" }\n')
+  await git("add", "src/farewell.rs")
+  await git("commit", "-q", "-m", CREATE_TITLE, "-m", CREATE_BODY)
+  await git("config", "branch.feature2.remote", "origin")
+  await git("config", "branch.feature2.merge", "refs/heads/feature2")
+  await git("update-ref", "refs/remotes/origin/feature2", "HEAD")
+  const errors: string[] = []
+  const pushes: string[] = []
+  page.on("pageerror", error => errors.push(error.message))
+  page.on("request", request => { if (new URL(request.url()).pathname.endsWith("/git/push")) pushes.push(request.url()) })
+  try {
+    const session = await signIn(page, runtime, root)
+    await openSettings(page)
+    await page.getByTestId("open-integrations").click()
+    const settings = page.getByRole("dialog", { name: "Integrations", exact: true })
+    const service = settings.locator("section").filter({ has: page.getByRole("heading", { name: "GitHub", exact: true }) })
+    await service.getByRole("radio", { name: "Token", exact: true }).check()
+    await service.locator('input[type="password"]').fill(TOKEN)
+    await write(page, "/api/integrations/connections", "POST", 201, () => service.getByRole("button", { name: "Connect", exact: true }).click())
+    await settings.getByRole("button", { name: "Close", exact: true }).click()
+    await hideSidebarSheet(page)
+    await page.goto(`${session}?panel=changes`)
+    await page.getByRole("button", { name: "Create pull request", exact: true }).filter({ visible: true }).click()
+    const dialog = page.getByRole("dialog", { name: "Create pull request", exact: true })
+    await expect(dialog.getByRole("textbox", { name: "Base branch", exact: true })).toHaveValue("main")
+    await expect(dialog.getByRole("textbox", { name: "Title", exact: true })).toHaveValue(CREATE_TITLE)
+    await expect(dialog.getByRole("textbox", { name: "Description", exact: true })).toHaveValue(CREATE_BODY)
+    const request = await write(page, "/api/integrations/change-requests", "POST", 201, () => dialog.getByRole("button", { name: "Create pull request", exact: true }).click())
+    expect(request).toEqual({ head: "feature2", base: "main", title: CREATE_TITLE, body: CREATE_BODY, draft: false })
+    await expect(dialog).not.toBeVisible()
+    await expect(page.getByRole("tab", { name: /^#8(?:\s|$)/ }).filter({ visible: true })).toHaveAttribute("aria-selected", "true")
+    expect(pushes).toEqual([])
+  } finally { expect(errors).toEqual([]) }
 })

@@ -1,6 +1,6 @@
 import { z } from "zod"
 import { SignedOut, UNAUTHORIZED } from "@/store/shell"
-import { changeRequestsSchema, checksSchema, commentSchema, connectionSchema, detailSchema, errorSchema, filesSchema, fileRevisionsSchema, integrationsSchema, issueDetailSchema, issuesSchema, reviewSchema, threadsSchema, IntegrationError, type Connect, type MergeInput, type Repo, type RequestRef, type RequestState, type ReviewInput } from "./schema"
+import { changeRequestSchema, changeRequestsSchema, checksSchema, commentSchema, connectionSchema, detailSchema, errorSchema, filesSchema, fileRevisionsSchema, integrationsSchema, issueDetailSchema, issuesSchema, repositorySchema, reviewSchema, threadsSchema, IntegrationError, type Connect, type CreateChangeRequest, type MergeInput, type Repo, type RequestRef, type RequestState, type ReviewInput } from "./schema"
 
 type Options = { token: () => string | null; fetch?: (path: string, init?: RequestInit) => Promise<Response> }
 type Query = Record<string, string | number | undefined>
@@ -42,6 +42,8 @@ export function integrationsClient(options: Options) {
     disconnect: async (id: string) => { await request(connectionPath(id), {}, { method: "DELETE" }) },
     probe: async (id: string) => connectionSchema.parse(await (await post(`${connectionPath(id)}/probe`)).json()),
     changeRequests: (repo: Repo, query: { state?: "open" | "closed" | "all"; branch?: string; cursor?: string } = {}) => read(changeRequestsSchema, "/change-requests", { ...repoQuery(repo), ...query }),
+    repository: (repo: Repo) => read(repositorySchema, "/repository", repoQuery(repo)),
+    createChangeRequest: async (repo: Repo, body: CreateChangeRequest) => changeRequestSchema.parse(await (await request("/change-requests", repoQuery(repo), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })).json()),
     detail: (ref: RequestRef) => read(detailSchema, requestPath(ref), repoQuery(ref)),
     checks: (ref: RequestRef) => read(checksSchema, requestPath(ref, "/checks"), repoQuery(ref)),
     files: (ref: RequestRef) => read(filesSchema, requestPath(ref, "/files"), repoQuery(ref)),

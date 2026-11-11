@@ -9,6 +9,7 @@ import { useIntegrations } from "../use-integrations"
 import { ChangeRequestChip } from "./chip"
 import { useOpenChangeRequest } from "./open"
 import { RequestBadges } from "./summary"
+import type { CreationContext } from "./create"
 
 export function ChangeRequestList({ host, repo, onOpen }: Repo & { onOpen?: () => void }) {
   const client = useApp(state => state.integrationsClient)
@@ -63,7 +64,7 @@ export function ChangeRequestList({ host, repo, onOpen }: Repo & { onOpen?: () =
   </div>
 }
 
-export function RepoPullRequests({ host, repo, branch, initiallyExpanded = false, onOpen }: Repo & { branch: string | null; initiallyExpanded?: boolean; onOpen?: () => void }) {
+export function RepoPullRequests({ host, repo, branch, initiallyExpanded = false, onOpen, creation }: Repo & { branch: string | null; initiallyExpanded?: boolean; onOpen?: () => void; creation?: CreationContext }) {
   const { data, error } = useIntegrations()
   const { openIntegrations } = useShell()
   const [expanded, setExpanded] = useState(initiallyExpanded)
@@ -71,9 +72,10 @@ export function RepoPullRequests({ host, repo, branch, initiallyExpanded = false
   if (error) return <IntegrationFailure error={error} />
   if (!data) return null
   if (!connection) return <Button variant="link" className="h-auto justify-start whitespace-normal px-2 text-left text-xs pointer-coarse:min-h-11" onClick={openIntegrations}>Connect {host} to view pull requests</Button>
-  if (!data.integrations.find(descriptor => descriptor.id === connection.integration)?.capabilities.change_requests) return null
+  const capabilities = data.integrations.find(descriptor => descriptor.id === connection.integration)?.capabilities
+  if (!capabilities?.change_requests) return null
   return <div className="border-b py-1">
-    {branch && <ChangeRequestChip host={host} repo={repo} branch={branch} onOpen={onOpen} />}
+    {branch && <ChangeRequestChip host={host} repo={repo} branch={branch} onOpen={onOpen} creation={capabilities.create_change_requests ? creation : undefined} />}
     <Section title="Pull requests" open={expanded} toggle={() => setExpanded(value => !value)}>
       {expanded && <ChangeRequestList host={host} repo={repo} onOpen={onOpen} />}
     </Section>
