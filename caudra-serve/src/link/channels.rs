@@ -111,6 +111,25 @@ pub(crate) struct Served {
     pub node_key: String,
 }
 
+impl Served {
+    fn native_host(&self) -> NativeHost {
+        NativeHost {
+            node: Arc::clone(&self.node),
+            sessions: Arc::clone(&self.sessions),
+            node_key: self.node_key.clone(),
+        }
+    }
+}
+
+/// A host whose sessions native channels join, under the key their
+/// addresses name.
+#[derive(Clone)]
+pub(crate) struct NativeHost {
+    pub node: Arc<dyn Node>,
+    pub sessions: Arc<dyn SessionSource>,
+    pub node_key: String,
+}
+
 /// Serves the hub at the other end of `link`, whose key is `hub`, until the
 /// link ends: every channel the hub opens, and the node's sessions as they
 /// change.
@@ -198,7 +217,8 @@ async fn serve_channel(
 ) {
     let kind = header.kind.as_str();
     if kind == ChannelKind::Native.as_str() {
-        return serve_native(header, responder, served, control, policy, activity).await;
+        let host = served.native_host();
+        return serve_native(header, responder, host, control, policy, activity).await;
     }
     let acp = kind == ChannelKind::Acp.as_str();
     let opened = if acp || kind == ChannelKind::Http.as_str() {
@@ -274,14 +294,14 @@ async fn serve_acp(channel: Channel, node: &dyn Node, controller: String) {
 async fn serve_native(
     header: OpenHeader,
     responder: Responder,
-    served: Arc<Served>,
+    host: NativeHost,
     control: Control,
     policy: Option<(LiveNodePolicy, Counter)>,
     activity: Option<(LinkActivity, Hub)>,
 ) {
     let live = policy.as_ref().map(|(policy, _)| policy);
-    let joined = match admitted_now(&header, &served, live).await {
-        Ok(session) => match served.node.join_native(session, header.controller.clone()) {
+    let joined = match admitted_now(&header, &host, live).await {
+        Ok(session) => match host.node.join_native(session, header.controller.clone()) {
             Some(joining) => joining.await.map_err(|error| {
                 tracing::debug!(%error, %session, "the host refused a native channel");
                 CloseCode::PolicyDenied
@@ -316,7 +336,7 @@ async fn serve_native(
         policy.disabled_since(*admitted).await;
         CloseCode::LinkDisabled
     };
-    let revoked = future::or(disabled, still_admitted(&header, &served, live));
+    let revoked = future::or(disabled, still_admitted(&header, &host, live));
     tokio::select! {
         () = serving => {},
         code = revoked => {
@@ -369,17 +389,17 @@ fn admit_native(
 /// and policy as they stand now.
 async fn admitted_now(
     header: &OpenHeader,
-    served: &Arc<Served>,
+    host: &NativeHost,
     policy: Option<&LiveNodePolicy>,
 ) -> Result<CaudraId, CloseCode> {
-    let (header, served) = (header.clone(), Arc::clone(served));
+    let (header, host) = (header.clone(), host.clone());
     let policy = policy.map(LiveNodePolicy::in_effect);
     task::spawn_blocking(move || {
         admit_native(
             &header,
-            &served.node_key,
+            &host.node_key,
             policy.as_deref(),
-            &served.sessions.sessions(),
+            &host.sessions.sessions(),
         )
     })
     .await
@@ -394,14 +414,14 @@ async fn admitted_now(
 /// hub reach it. Asks as often as the node announces its sessions.
 async fn still_admitted(
     header: &OpenHeader,
-    served: &Arc<Served>,
+    host: &NativeHost,
     policy: Option<&LiveNodePolicy>,
 ) -> CloseCode {
     let mut ticks = time::interval(ANNOUNCE_EVERY);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         ticks.tick().await;
-        if let Err(code) = admitted_now(header, served, policy).await {
+        if let Err(code) = admitted_now(header, host, policy).await {
             return code;
         }
     }
