@@ -130,13 +130,13 @@ export function PairDialog() {
           </p>
         )}
         {pairing?.kind === "minted" && <Minted invitation={pairing.invitation} mint={mint} />}
-        <DialogFooter>
-          {pairing?.kind === "refused" && (
+        {pairing?.kind === "refused" && (
+          <DialogFooter>
             <Button variant="outline" onClick={mint}>
               Try again
             </Button>
-          )}
-        </DialogFooter>
+          </DialogFooter>
+        )}
       </DialogContent>
     </Dialog>
   )
