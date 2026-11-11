@@ -45,7 +45,7 @@ const NOT_ROOT: &str = "The repository must be rooted at this worktree";
 pub(super) const GRAPH_RANGE: &str =
     "Use a graph page size of 1 to 200 and an offset at most 10000";
 pub(super) const NO_TEXT_DIFF: &str = "A binary file has no text diff to preview";
-const PREVIEW_LIMITED: &str = "Too many diff previews for this worktree; retry shortly";
+const PREVIEW_LIMITED: &str = "Too many diff previews for this worktree. Try again shortly";
 pub(super) const REF_REQUIRED: &str = "Name the branch, remote branch or tag whose history to show";
 pub(super) const HUNK_TARGET: &str =
     "Stage or revert a hunk of the working tree's changes, or unstage a hunk of the staged ones";

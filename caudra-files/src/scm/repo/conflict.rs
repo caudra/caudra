@@ -32,7 +32,7 @@ const REBASE_HEAD_NAME: &str = "head-name";
 const STASHED: &str = "stashed changes";
 const PARENT_OF: &str = "parent of ";
 pub const STALE_CONFLICT: &str =
-    "The conflict changed since it was read; reload it and resolve again";
+    "The conflict changed after it was read. Reload it and resolve again";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

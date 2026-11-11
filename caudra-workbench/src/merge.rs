@@ -138,7 +138,7 @@ impl Workbench {
             Some(resolution) => self.resolve_tab(index, &resolution),
             None => {
                 self.flash = Some(format!(
-                    "{} still {UNRESOLVED}. Accept a side in each with {}, {} or {}",
+                    "{} still {UNRESOLVED}. Accept a side in each with {}, {}, or {}",
                     resolver.unresolved(),
                     keys::ACCEPT_CURRENT.label,
                     keys::ACCEPT_INCOMING.label,

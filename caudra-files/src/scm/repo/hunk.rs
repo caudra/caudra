@@ -21,7 +21,7 @@ const CARRIAGE_RETURN: char = '\r';
 const LF: &str = "\n";
 const CRLF: &str = "\r\n";
 pub const STALE_HUNK: &str =
-    "The file changed since its diff was read; reload the diff and try again";
+    "The file changed after its diff was read. Reload the diff and try again";
 const HUNK_CONFLICTED: &str = "Resolve this file's merge conflict before changing it hunk by hunk";
 pub const HUNK_OUTSIDE: &str = "The hunk's line ranges fall outside the file";
 pub const NO_HUNK_SIDE: &str = "Neither side of this diff has the file";

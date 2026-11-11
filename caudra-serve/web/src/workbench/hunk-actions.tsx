@@ -9,7 +9,7 @@ import type { ActionDialog } from "./dialogs"
 import { errorMessage } from "./model"
 import type { HunkAction, HunkRequest } from "./schema"
 
-export const UNSAVED_HUNK = "Save or undo your edits to this file before you stage, unstage or revert a hunk of it."
+export const UNSAVED_HUNK = "Save or undo your edits to this file before you stage, unstage, or revert a hunk of it."
 const LABELS: Record<HunkAction, string> = { stage: "Stage", unstage: "Unstage", revert: "Revert" }
 const TARGET_ACTIONS: Record<HunkRequest["target"], HunkAction[]> = { working: ["stage", "revert"], staged: ["unstage"] }
 
@@ -57,7 +57,7 @@ export function useHunkActions({ client, path, from, target, shown, edited, refr
     if (action !== "revert" || before[1] > 0 || after[1] < lineCount(shown.next)) { void run(action, hunk, shown); return }
     confirm({
       title: "Revert hunk",
-      description: `This hunk is every line of ${path}. Reverting it empties the file, or deletes it if the index has no copy of it. You can't undo this.`,
+      description: `This hunk is every line of ${path}. Reverting it empties the file, or deletes it if the index has no copy of it. This cannot be undone.`,
       action: "Revert",
       destructive: true,
       run: () => run(action, hunk, shown),

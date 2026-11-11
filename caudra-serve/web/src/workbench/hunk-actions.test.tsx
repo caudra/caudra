@@ -13,7 +13,7 @@ import { UNSAVED_HUNK, useHunkActions } from "./hunk-actions"
 import type { HunkRequest } from "./schema"
 
 const PATH = "lib.rs"
-const STALE = "The file changed since its diff was read; reload the diff and try again"
+const STALE = "The file changed after its diff was read. Reload the diff and try again"
 const CONFLICT = 409
 const REVERTED_HASH = "reverted"
 const NEW_FILE: Fixture = {
