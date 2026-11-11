@@ -1691,6 +1691,7 @@ async fn a_hub_dropped_mid_handshake_again_and_again_keeps_the_nodes_pin() {
 
 mod headless;
 mod native;
+mod relay;
 mod stalled_disk;
 
 #[cfg(unix)]

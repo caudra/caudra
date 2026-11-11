@@ -55,10 +55,10 @@ const SAVED: &str = "saved";
 /// A host that joins every session it is asked for, serving the client by
 /// echoing what it sends, and notes each join.
 #[derive(Default)]
-struct Echo(Mutex<Vec<(CaudraId, String)>>);
+pub(super) struct Echo(Mutex<Vec<(CaudraId, String)>>);
 
 impl Echo {
-    fn joined(&self) -> Vec<(CaudraId, String)> {
+    pub(super) fn joined(&self) -> Vec<(CaudraId, String)> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -91,7 +91,7 @@ impl Node for Echo {
 }
 
 /// The one session the node shows its hub.
-struct Shown(CaudraId);
+pub(super) struct Shown(pub(super) CaudraId);
 
 impl SessionSource for Shown {
     fn sessions(&self) -> Vec<NodeSession> {

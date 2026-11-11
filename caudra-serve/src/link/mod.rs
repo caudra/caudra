@@ -14,6 +14,7 @@ mod linked;
 mod lists;
 mod policy;
 mod registry;
+mod relay;
 mod routing;
 #[cfg(test)]
 mod tests;
@@ -24,7 +25,7 @@ use std::mem;
 use std::path::Path;
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
@@ -60,6 +61,8 @@ pub(crate) use api::{
 };
 use api::{PolicyView, SessionCounts};
 pub use caudra_link::control::NodeLabel;
+pub(crate) use channels::HostedSessions;
+use channels::NativeHost;
 pub use command::{
     NO_HUB_LINE, NO_NODES_LINE, NODE_PAIR_LINE, SHELL_HISTORY_LINE, invite_node, node_lines,
     revoke_node,
@@ -249,6 +252,8 @@ pub(crate) struct LinkHub {
     seen_at_stop: Mutex<Vec<(String, u64)>>,
     /// Numbers each fetch of a node's lists.
     fetches: AtomicU64,
+    /// The server's own host, which joins native channels to its sessions.
+    own: OnceLock<NativeHost>,
 }
 
 impl LinkHub {
@@ -280,6 +285,7 @@ impl LinkHub {
             stop,
             seen_at_stop: Mutex::default(),
             fetches: AtomicU64::default(),
+            own: OnceLock::new(),
         })
     }
 
@@ -336,7 +342,7 @@ impl LinkHub {
         let options = LinkOptions {
             hello: self.hello.clone(),
             link_epoch: Counter(epoch),
-            authorize: Arc::new(|_| Err(LinkError::Closed(CloseCode::PolicyDenied))),
+            authorize: Arc::new(relay::native_only),
         };
         let (link, driver) = match Link::start(session, options) {
             Ok(started) => started,
@@ -351,7 +357,10 @@ impl LinkHub {
             Ok(negotiated) => {
                 let instance = negotiated.peer.instance.clone();
                 if self.attach(&id, kind, epoch, &negotiated.peer, &link).await {
-                    self.listen(&id, &instance, &link).await;
+                    tokio::select! {
+                        () = self.listen(&id, &instance, &link) => {}
+                        () = self.open_channels(&id, kind, &link) => {}
+                    }
                 }
                 Some(instance)
             }

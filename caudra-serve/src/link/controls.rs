@@ -1,12 +1,14 @@
 use std::mem;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use caudra_link::LinkError;
+use caudra_link::{Channel, CloseCode, Link, LinkError};
 use caudra_storage::StateDir;
+use caudra_storage::id::CaudraId;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use super::channels::open_native;
 use super::dial::{Dialer, Hub, HubEnd};
 use super::headless::{NodeError, chosen, hub_lines, pair_pin};
 use super::policy::PolicySnapshot;
@@ -43,23 +45,40 @@ pub struct ProcessLinkStatus {
     pub hubs: Vec<LinkedHubStatus>,
 }
 
+/// How each hub's link stands, and the link open to each now.
 #[derive(Clone)]
-pub(super) struct LinkActivity(watch::Sender<Vec<LinkedHubStatus>>);
+pub(super) struct LinkActivity {
+    statuses: watch::Sender<Vec<LinkedHubStatus>>,
+    links: Arc<Mutex<Vec<(String, Link)>>>,
+}
 
 impl Default for LinkActivity {
     fn default() -> Self {
-        Self(watch::Sender::new(Vec::new()))
+        Self {
+            statuses: watch::Sender::new(Vec::new()),
+            links: Arc::default(),
+        }
+    }
+}
+
+/// The id [`LinkedHubStatus`] gives `hub`.
+fn hub_id(hub: &Hub) -> String {
+    match hub {
+        Hub::Paired { id, .. } => id.clone(),
+        #[cfg(unix)]
+        Hub::Local(_) => LOCAL_ID.to_owned(),
     }
 }
 
 impl LinkActivity {
     pub(super) fn phase(&self, hub: &Hub, phase: LinkPhase) {
-        let (id, label) = match hub {
-            Hub::Paired { id, label } => (id.clone(), label.clone()),
+        let id = hub_id(hub);
+        let label = match hub {
+            Hub::Paired { label, .. } => label.clone(),
             #[cfg(unix)]
-            Hub::Local(_) => (LOCAL_ID.to_owned(), LOCAL_LABEL.to_owned()),
+            Hub::Local(_) => LOCAL_LABEL.to_owned(),
         };
-        self.0.send_if_modified(|hubs| {
+        self.statuses.send_if_modified(|hubs| {
             if let Some(status) = hubs.iter_mut().find(|hub| hub.id == id) {
                 if status.phase == phase {
                     return false;
@@ -78,12 +97,8 @@ impl LinkActivity {
     }
 
     pub(super) fn client(&self, hub: &Hub) -> Client {
-        let id = match hub {
-            Hub::Paired { id, .. } => id.clone(),
-            #[cfg(unix)]
-            Hub::Local(_) => LOCAL_ID.to_owned(),
-        };
-        self.0.send_modify(|hubs| {
+        let id = hub_id(hub);
+        self.statuses.send_modify(|hubs| {
             if let Some(hub) = hubs.iter_mut().find(|hub| hub.id == id) {
                 hub.clients += 1;
             }
@@ -92,6 +107,41 @@ impl LinkActivity {
             activity: self.clone(),
             id,
         }
+    }
+
+    /// Notes `link` as the one open to `hub` until the answer drops.
+    pub(super) fn linked(&self, hub: &Hub, link: Link) -> Opened {
+        let id = hub_id(hub);
+        let mut links = self.links();
+        links.retain(|(open, _)| *open != id);
+        links.push((id.clone(), link));
+        Opened {
+            activity: self.clone(),
+            id,
+        }
+    }
+
+    fn link(&self, id: &str) -> Option<Link> {
+        self.links()
+            .iter()
+            .find(|(open, _)| open == id)
+            .map(|(_, link)| link.clone())
+    }
+
+    fn links(&self) -> MutexGuard<'_, Vec<(String, Link)>> {
+        self.links.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A link open to a hub, noted until it drops.
+pub(super) struct Opened {
+    activity: LinkActivity,
+    id: String,
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        self.activity.links().retain(|(open, _)| *open != self.id);
     }
 }
 
@@ -102,7 +152,7 @@ pub(super) struct Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        self.activity.0.send_modify(|hubs| {
+        self.activity.statuses.send_modify(|hubs| {
             if let Some(hub) = hubs.iter_mut().find(|hub| hub.id == self.id) {
                 hub.clients = hub.clients.saturating_sub(1);
             }
@@ -133,7 +183,7 @@ impl LinkedControl {
 
     pub fn status(&self) -> ProcessLinkStatus {
         let policy = self.dialer.policy.snapshot();
-        let mut hubs = self.dialer.activity.0.borrow().clone();
+        let mut hubs = self.dialer.activity.statuses.borrow().clone();
         if !policy.enabled {
             for hub in &mut hubs {
                 hub.phase = LinkPhase::Disabled;
@@ -152,9 +202,35 @@ impl LinkedControl {
 
     pub fn watch(&self) -> LinkWatch {
         LinkWatch {
-            activity: self.dialer.activity.0.subscribe(),
+            activity: self.dialer.activity.statuses.subscribe(),
             policy: self.dialer.policy.subscribe(),
         }
+    }
+
+    /// Opens a `native` channel to session `session` on the node whose key
+    /// is `node_key`, over this process's link to the hub whose
+    /// [`LinkedHubStatus::id`] is `hub`, as controller `controller`. A paired
+    /// hub's key is its id, and the server of this machine shares this
+    /// process's key. The hub serves a session it holds itself, and relays
+    /// any other to the node that holds it, byte for byte. The channel
+    /// carries native frames both ways and ends when either side drops.
+    /// Fails with [`CloseCode::LinkLost`] while no link to `hub` is open,
+    /// and with the code the hub or node refused it with: `PolicyDenied`
+    /// for an address it does not show or a link without the `tui` grant,
+    /// `VersionMismatch` for another native protocol version.
+    pub async fn open_native(
+        &self,
+        hub: &str,
+        node_key: &str,
+        session: CaudraId,
+        controller: &str,
+    ) -> Result<Channel, LinkError> {
+        let link = self
+            .dialer
+            .activity
+            .link(hub)
+            .ok_or(LinkError::Closed(CloseCode::LinkLost))?;
+        open_native(&link, node_key, session, controller).await
     }
 
     pub fn list(&self) -> Result<String, NodeError> {
@@ -249,20 +325,20 @@ mod tests {
             id: HUB.into(),
             label: HUB.into(),
         };
-        let mut changes = activity.0.subscribe();
+        let mut changes = activity.statuses.subscribe();
         activity.phase(&hub, LinkPhase::Connected);
         changes.borrow_and_update();
         activity.phase(&hub, LinkPhase::Connected);
         assert!(!changes.has_changed().unwrap());
         let first = activity.client(&hub);
         let second = activity.client(&hub);
-        assert_eq!(activity.0.borrow()[0].clients, 2);
+        assert_eq!(activity.statuses.borrow()[0].clients, 2);
         activity.phase(&hub, phase.clone());
         drop(first);
-        assert_eq!(activity.0.borrow()[0].clients, 1);
-        assert_eq!(activity.0.borrow()[0].phase, phase);
+        assert_eq!(activity.statuses.borrow()[0].clients, 1);
+        assert_eq!(activity.statuses.borrow()[0].phase, phase);
         drop(second);
-        assert_eq!(activity.0.borrow()[0].clients, 0);
+        assert_eq!(activity.statuses.borrow()[0].clients, 0);
         assert!(changes.has_changed().unwrap());
     }
 }

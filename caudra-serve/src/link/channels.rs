@@ -12,8 +12,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::body::Body;
-use caudra_agent::native::check_version;
+use caudra_agent::native::{NATIVE_PROTOCOL_VERSION, check_version};
 use caudra_link::control::{Control, Counter, Holder, InventorySession, Message};
+use caudra_link::identity::random_id;
 use caudra_link::{
     Channel, ChannelKind, CloseCode, Link, LinkError, OpenHeader, PIPE_CAPACITY, PublicIdentity,
     Responder,
@@ -291,7 +292,7 @@ async fn serve_acp(channel: Channel, node: &dyn Node, controller: String) {
 /// Serves a native channel: admits it, joins its session on the node's host,
 /// then serves the host's frames until the channel ends, or until the hub may
 /// no longer reach the session, which closes it.
-async fn serve_native(
+pub(super) async fn serve_native(
     header: OpenHeader,
     responder: Responder,
     host: NativeHost,
@@ -348,11 +349,43 @@ async fn serve_native(
     }
 }
 
-/// The session `address` names on the node whose key is `node_key`:
+/// The address of `session` on the node whose key is `node_key`:
 /// `<node_key>/<caudra_id>` (S10).
-fn native_session(address: &str, node_key: &str) -> Option<CaudraId> {
+pub(super) fn native_address(node_key: &str, session: CaudraId) -> String {
+    format!("{node_key}{NATIVE_ADDRESS_SEPARATOR}{session}")
+}
+
+/// Opens a `native` channel over `link` to `session` on the node whose key
+/// is `node_key`, as controller `controller`.
+pub(super) async fn open_native(
+    link: &Link,
+    node_key: &str,
+    session: CaudraId,
+    controller: &str,
+) -> Result<Channel, LinkError> {
+    let header = OpenHeader {
+        session: Some(native_address(node_key, session)),
+        native_version: Some(NATIVE_PROTOCOL_VERSION),
+        ..OpenHeader::new(
+            ChannelKind::Native,
+            random_id()?.to_string(),
+            controller.to_owned(),
+        )
+    };
+    link.open(header).await
+}
+
+/// The node's key and the session's id `address` names.
+pub(super) fn native_target(address: &str) -> Option<(&str, CaudraId)> {
     let (node, session) = address.split_once(NATIVE_ADDRESS_SEPARATOR)?;
-    (node == node_key).then(|| session.parse().ok()).flatten()
+    Some((node, session.parse().ok()?))
+}
+
+/// The session `address` names on the node whose key is `node_key`.
+fn native_session(address: &str, node_key: &str) -> Option<CaudraId> {
+    native_target(address)
+        .filter(|(node, _)| *node == node_key)
+        .map(|(_, session)| session)
 }
 
 /// Admits a native channel of this release's protocol to the session its

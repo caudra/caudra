@@ -27,6 +27,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Error as SocketError;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
+use tokio_util::sync::CancellationToken;
 use url::form_urlencoded;
 
 use crate::acp_socket::{SOCKET_LIMITS, close_with_reason};
@@ -57,6 +58,7 @@ const WEBSOCKET: &str = "websocket";
 pub(crate) struct HubLink {
     pub(crate) link: Link,
     closed_with: Arc<OnceLock<CloseCode>>,
+    closed: CancellationToken,
 }
 
 impl HubLink {
@@ -64,12 +66,20 @@ impl HubLink {
         Self {
             link,
             closed_with: Arc::default(),
+            closed: CancellationToken::new(),
         }
     }
 
     pub(crate) fn close(&self, code: CloseCode) {
         let _ = self.closed_with.set(code.clone());
         self.link.close(code);
+        self.closed.cancel();
+    }
+
+    /// Resolves once the hub closed the link, or saw it end, with why.
+    pub(crate) async fn closed(&self) -> CloseCode {
+        self.closed.cancelled().await;
+        self.ended(CloseCode::LinkLost)
     }
 
     /// Why a channel that failed with `seen` ended: the code the hub closed

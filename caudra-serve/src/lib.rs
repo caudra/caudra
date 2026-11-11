@@ -90,8 +90,8 @@ use events::EventHub;
 use holder::{PortHolder, by_holder, port_holder};
 use instance::{SERVE_DIRECTORY, ServerUrl};
 use lifetime::Lifetime;
-use link::LinkHub;
-use node::{LocalNode, NodeState, Nodes, SELF_PREFIX};
+use link::{HostedSessions, LinkHub};
+use node::{LocalNode, Node, NodeState, Nodes, SELF_PREFIX};
 use projects::{Changing, WORKTREE_LIFETIME};
 use routes::{AppState, ServerInfo};
 use take_over::TakeOvers;
@@ -491,7 +491,7 @@ impl Server {
         let (serving, signals, events) = {
             let _context = runtime.enter();
             let events = EventHub::start(
-                status,
+                status.clone(),
                 Arc::clone(&acp),
                 state_dir.clone(),
                 links.as_ref().ok().cloned(),
@@ -522,7 +522,7 @@ impl Server {
             stop.clone(),
             Arc::clone(&changing),
         ));
-        let own_node = LocalNode::new(NodeState {
+        let own_node: Arc<dyn Node> = Arc::new(LocalNode::new(NodeState {
             auth: Arc::clone(&auth),
             stop: stop.clone(),
             sockets: Arc::clone(&sockets),
@@ -534,14 +534,21 @@ impl Server {
             prefix: SELF_PREFIX.to_owned(),
             policy: None,
             diffs: Arc::default(),
-        });
+        }));
+        if let Ok(links) = &links {
+            let sessions = HostedSessions {
+                host: Arc::clone(&acp),
+                feed: status,
+            };
+            links.host_natively(Arc::clone(&own_node), Arc::new(sessions));
+        }
         let router = routes::router(AppState {
             auth: Arc::clone(&auth),
             info,
             docs,
             stop: stop.clone(),
             sockets,
-            nodes: Nodes::new(Arc::new(own_node), links),
+            nodes: Nodes::new(own_node, links),
             events,
             hosts: Hosts::new(reachable, &access.allowed_hosts),
             allowed_origins: access.allowed_origins,
