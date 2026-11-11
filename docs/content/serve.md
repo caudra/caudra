@@ -336,7 +336,7 @@ When the session's MCP servers offer resources, `@` also lists them, grouped by 
 
 Paste an image, drop it anywhere in the chat, or use **Attach images**. PNG, JPEG, WebP, and GIF are supported. Thumbnails show above the prompt, with a remove button on each chip. **Attach PDF**, PDF drops, and PDF pastes require a server that advertises PDF prompt support. Otherwise the PDF control is disabled with **Needs a newer server**. A model that cannot read PDFs gets a note naming each attached PDF instead. The server refuses a prompt whose PDFs have more pages than the model reads in one request. PDFs show as document chips. Each message takes up to eight attachments, with a combined limit of 5 MiB. HEIC and other file types are refused. A text paste of 32 KiB or more becomes a text attachment. The text still goes to the model as context. Messages have a 512 KiB text limit, including text attachments.
 
-The pencil on an image chip opens the image editor, where you mark what the model should look at. **Arrow** and **Rectangle** draw as you drag, and **Pen** draws freehand. **Label** opens a text field where you click, and Enter places the label. **Numbered marker** places 1, 2, 3, and so on with each click. Marks are red, yellow, green, or blue, and the **Size** menu makes them **Small**, **Medium**, **Large**, or **Extra large**: lines, arrowheads, markers, and label text grow together. **Select** picks a mark you click. Drag it to move it, or drag a box's corner or an arrow's end to reshape it. A color or size then applies to it, and **Delete mark** or the Delete key removes it, renumbering the markers after it. Escape drops the selection. **Undo**, or `Mod+Z`, reverses the last change, and **Clear marks** removes every mark. An image takes up to 100 marks. **Save** draws the marks into the image, and the chip says **with marks**. The editor keeps the original, so opening it again changes the marks, and removing them all restores the image. The model receives the marked image followed by a list of its marks, with their positions in the image's pixels and the text of each label.
+The pencil on an image chip opens the [image editor](#image-editor), where you mark what the model should look at.
 
 While a turn runs, **Queue** is the default. Switch to **Steer** beside the send button to send into the running turn, or to **Interrupt** to replace the running turn with your prompt. Ctrl+Enter or Cmd+Enter uses the opposite of Queue or Steer. A steer waits in the **Guide** lane until the turn takes it in, and then shows in the conversation. The queue lives on the server and survives a tab reload or close. Every tab attached to the session, and the TUI that shares it, sees its changes. Queued prompts appear above the composer. Each shows its lane, such as **Up next**, **Guide**, or **Compact**, and who queued it. Edit or remove a prompt there, or move it with its **Up** and **Down** buttons. **Mode** switches between **Separate**, where each waiting prompt runs in its own turn, and **Together**, where compatible waiting prompts share the next turn before the mode goes back to **Separate**. Unsaved edits do not hold a prompt in the queue. If it starts before you save, your edit does not apply. When another tab or the TUI changed the queue first, your change does not apply either, and the queue shows the latest state. A prompt open in the TUI editor stays as it is. **Stop** drops every prompt queued behind the stopped turn. After a failed turn, waiting prompts stay queued. `/compact` sent while a turn runs waits in the **Compact** lane.
 
@@ -345,6 +345,44 @@ The model picker puts starred models in **Favorites** above the rest of the cata
 **Edit** on an earlier prompt asks before removing that prompt and everything after it from the conversation. Every attached tab sees the rewind. The returned text and attachments replace the current draft, and the composer receives focus. Files are not reverted. Editing is unavailable while a turn runs or a question waits for an answer. **Retry** reruns the last prompt when the server supports it. Otherwise it is disabled with **Needs a newer server**.
 
 Text drafts, quotes, and prompt history are saved per session in this browser's local storage. Other unsent attachments stay in memory and are lost on reload. History keeps up to 40 prompts per session, with prompts longer than 32,768 characters kept only until reload. Local storage keeps up to 30 sessions within a 2 MiB text budget. Drafts and prompt history do not sync to other browsers or the TUI.
+
+#### Image editor
+
+The image editor opens from the pencil on an image chip and from a [browser screenshot](#built-in-browser-experimental). **Arrow** and **Rectangle** draw as you drag, and **Pen** draws freehand. Hold Shift to keep a box square or an arrow at a multiple of 15°. **Label** opens a text field where you click, and Enter places the label. **Numbered marker** places 1, 2, 3, and so on with each click. Marks are red, yellow, green, or blue. The **Size** menu makes them **Small**, **Medium**, **Large**, or **Extra large**, which scales lines, arrowheads, markers, and label text together. **Highlight fill** fills boxes with a see-through tint of their color.
+
+**Select** picks the mark you click, and Shift+click adds a mark to the selection or takes it out. Drag over an empty area to select every mark inside the box. Drag the selection to move it, and hold Shift to keep the move straight. Drag a box's corner or an arrow's end to reshape it. A color, size, or fill then applies to the selection. **Delete mark** or the Delete key removes it, renumbering the markers after it. Double-click a label, or select it and press Enter, to change its text. Emptying the text deletes the label. **Eraser** deletes each mark you drag across. Escape drops the selection. **Undo** and **Redo** step through your changes, and **Clear marks** removes every mark. An image takes up to 100 marks.
+
+The wheel scrolls the image, and so does a drag with Space held or with the middle button. `Mod` with the wheel zooms at the pointer, as does a pinch on a trackpad. On a touch screen, two fingers pinch to zoom and drag to pan. The buttons in the corner zoom out and in, and the percentage between them fits the whole image in view again. Zoom goes up to eight times the fitted size, or to 100% when that is larger.
+
+**Save** draws the marks into the image, and the chip says **with marks**. The editor keeps the original, so opening it again changes the marks, and removing them all restores the image. The model receives the marked image followed by a list of its marks, with their positions in the image's pixels and the text of each label.
+
+The editor uses Excalidraw's keys. A button's tooltip names its keys, and `?` lists them all. Digits go by their place on the keyboard, so they work in any layout.
+
+| Shortcut | Action |
+|---|---|
+| `V` or `1` | Select |
+| `R` or `2` | Rectangle |
+| `A` or `5` | Arrow |
+| `P` or `7` | Pen |
+| `T` or `8` | Label |
+| `M` | Numbered marker |
+| `E` or `0` | Eraser |
+| `S`, then `Q`, `W`, `E`, or `R` | Red, yellow, green, or blue |
+| `G` | Highlight fill |
+| `Mod+Shift+<` or `Mod+Shift+>` | Smaller or larger |
+| `Mod+Z` | Undo |
+| `Mod+Shift+Z`, or `Ctrl+Y` off a Mac | Redo |
+| `Mod+A` | Select every mark |
+| `Mod+D` | Duplicate the selection |
+| Arrow keys | Move the selection 1 screen pixel, or 5 with Shift |
+| `Enter` | Edit the selected label |
+| `Delete` or `Backspace` | Delete the selection |
+| `Mod+Delete` or `Mod+Backspace` | Clear marks |
+| `Mod+=` or `Mod+-` | Zoom in or out |
+| `Mod+0` | Zoom to 100% |
+| `Shift+1` | Fit the image in view |
+| `Shift+2` | Zoom to the selection, or to every mark |
+| `?` | List the shortcuts |
 
 ### Session controls (experimental)
 
@@ -579,7 +617,7 @@ Click the page to send it mouse and keyboard input. Drag across text to select i
 
 Choose **Grab**, then click or tap an element in the page to add it to the composer as a chip. The page highlights the element under the pointer, and Escape cancels. Shift-click adds the element and keeps Grab on, so you can pick several in a row. The chip gives the model the element's selector, tag, size and position, visible text, the styles that differ from browser defaults, and up to 2,000 characters of its HTML. On a React page in development, it also names the component stack and the source file and line. In the screencast, Grab needs control of the tab. In the DOM view, picking sends the page no input, so Grab also works while the agent controls the tab.
 
-**Screenshot** captures the page and opens it in the [image editor](#composer). Choose **Select area** and drag a rectangle over the page, or choose **Visible page** or **Full page**. Escape cancels an area selection. In the editor, **Add** puts the screenshot in the composer as an image, with any marks you drew, and **Cancel** or Escape discards it. Each screenshot also adds a **Screenshot elements** chip, which lists up to 20 elements in the image with their selector, tag, role, text, and size and position in image pixels, plus the React component and source line when the page has them. For a selected area, the chip also describes the element that best matches the area the way Grab does, so a box drawn around a card gives the model that card. The list of marks the model receives names the page element each mark points at or surrounds. Remove the chip like any other to send the image alone. Screenshot works in both views and does not take control of the tab, so it also works while the agent controls it. Images are at most 2 pixels per CSS pixel and 4,096 pixels on their longest side. **Full page** captures up to 4,096 CSS pixels of the page's height, and a page that sizes itself to the window height may redraw during the capture. The server sends a JPEG when the PNG is over 4 MiB, and refuses the screenshot when the JPEG is over 4 MiB too.
+**Screenshot** captures the page and opens it in the [image editor](#image-editor). Choose **Select area** and drag a rectangle over the page, or choose **Visible page** or **Full page**. Escape cancels an area selection. In the editor, **Add** puts the screenshot in the composer as an image, with any marks you drew, and **Cancel** or Escape discards it. Each screenshot also adds a **Screenshot elements** chip, which lists up to 20 elements in the image with their selector, tag, role, text, and size and position in image pixels, plus the React component and source line when the page has them. For a selected area, the chip also describes the element that best matches the area the way Grab does, so a box drawn around a card gives the model that card. The list of marks the model receives names the page element each mark points at or surrounds. Remove the chip like any other to send the image alone. Screenshot works in both views and does not take control of the tab, so it also works while the agent controls it. Images are at most 2 pixels per CSS pixel and 4,096 pixels on their longest side. **Full page** captures up to 4,096 CSS pixels of the page's height, and a page that sizes itself to the window height may redraw during the capture. The server sends a JPEG when the PNG is over 4 MiB, and refuses the screenshot when the JPEG is over 4 MiB too.
 
 In the DOM view, right-click an element to add it or the selected text to the composer, or to copy its text or the address of the link it is in.
 
