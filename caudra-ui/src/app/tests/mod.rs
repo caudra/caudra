@@ -304,6 +304,8 @@ mod question_forms;
 mod queueing;
 #[cfg(unix)]
 mod remote_tab;
+#[cfg(unix)]
+mod remote_tasks;
 mod rendering;
 mod sessions;
 mod shell_commands;

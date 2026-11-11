@@ -101,7 +101,7 @@ fn context_counted(handles: &AgentHandles) -> bool {
 }
 
 /// Whether `reached` holds before [`COUNTED_WITHIN`] passes.
-fn within(mut reached: impl FnMut() -> bool) -> bool {
+pub(super) fn within(mut reached: impl FnMut() -> bool) -> bool {
     smol::block_on(future::or(
         async {
             while !reached() {
@@ -118,12 +118,12 @@ fn within(mut reached: impl FnMut() -> bool) -> bool {
 
 /// Opens a session on a host for `app`'s tab, publishes it, and attaches a remote tab to it,
 /// with `config` on both ends.
-struct Linked {
+pub(super) struct Linked {
     host: Arc<caudra_acp::AcpHost>,
     tab: Tab,
-    local: AgentHandles,
-    remote: AgentHandles,
-    remote_app: App,
+    pub(super) local: AgentHandles,
+    pub(super) remote: AgentHandles,
+    pub(super) remote_app: App,
     publication: caudra_acp::Publication,
 }
 
@@ -135,9 +135,20 @@ impl Linked {
     /// As [`Self::open`], with `before_join` run on the host's tab before the remote tab
     /// attaches.
     fn open_after(app: &mut App, config: &AgentConfig, before_join: impl FnOnce(&App)) -> Self {
+        Self::open_with(app, config, |_| {}, before_join)
+    }
+
+    /// As [`Self::open_after`], with `prepare` run on the host's tab before it opens the session.
+    pub(super) fn open_with(
+        app: &mut App,
+        config: &AgentConfig,
+        prepare: impl FnOnce(&mut Tab),
+        before_join: impl FnOnce(&App),
+    ) -> Self {
         let mut tab = Tab::new(&app.storage, app, Arc::new(PendingProvider));
         let host = serving_host(app.storage.clone(), test_model());
         tab.opener = opener_on(&host);
+        prepare(&mut tab);
         let local = tab.open_app(app, config.clone());
         local.attach_app(app);
         before_join(app);
@@ -165,7 +176,7 @@ impl Linked {
         }
     }
 
-    fn close(mut self) {
+    pub(super) fn close(mut self) {
         self.remote.close();
         drop(self.publication);
         self.local.close();
