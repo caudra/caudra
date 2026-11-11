@@ -16,8 +16,8 @@ use caudra_integrations::connection::Connection;
 use caudra_integrations::hub::{ConnectionView, NewConnection, Overview};
 use caudra_integrations::model::{
     ChangeRequest, ChangeRequestDetail, ChangeRequestRef, ChangedFiles, Check, Comment,
-    FileRevisions, Issue, IssueDetail, ListQuery, MergeSubmission, Page, RepoRef, Review,
-    ReviewSubmission, ReviewVerdict, StateFilter, TargetState, Thread,
+    FileRevisions, Issue, IssueDetail, ListQuery, MergeSubmission, NewChangeRequest, Page, RepoRef,
+    Repository, Review, ReviewSubmission, ReviewVerdict, StateFilter, TargetState, Thread,
 };
 use caudra_integrations::{IntegrationError, Reason};
 use http::StatusCode;
@@ -32,6 +32,7 @@ pub(crate) const INTEGRATIONS_PATH: &str = "/api/integrations";
 pub(crate) const CONNECTIONS_PATH: &str = "/api/integrations/connections";
 pub(crate) const CONNECTION_PATH: &str = "/api/integrations/connections/{id}";
 pub(crate) const CONNECTION_PROBE_PATH: &str = "/api/integrations/connections/{id}/probe";
+pub(crate) const REPOSITORY_PATH: &str = "/api/integrations/repository";
 pub(crate) const CHANGE_REQUESTS_PATH: &str = "/api/integrations/change-requests";
 pub(crate) const CHANGE_REQUEST_PATH: &str = "/api/integrations/change-requests/{number}";
 pub(crate) const CHECKS_PATH: &str = "/api/integrations/change-requests/{number}/checks";
@@ -52,6 +53,8 @@ pub(crate) const ISSUE_PATH: &str = "/api/integrations/issues/{key}";
 const COMMENT_BODY_LIMIT: usize = 64 * 1024;
 /// A review carries every line comment drafted for it.
 const REVIEW_BODY_LIMIT: usize = 256 * 1024;
+/// A new change request's description may be long.
+const CREATE_BODY_LIMIT: usize = 256 * 1024;
 const TASK_FAILED: &str = "The integration call stopped before it answered";
 const EMPTY_COMMENT: &str = "A comment needs some text";
 const EMPTY_REVIEW: &str = "A review that does not approve needs a summary or a line comment";
@@ -187,7 +190,13 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(CONNECTIONS_PATH, post(connect))
         .route(CONNECTION_PATH, delete(disconnect))
         .route(CONNECTION_PROBE_PATH, post(probe))
-        .route(CHANGE_REQUESTS_PATH, get(list))
+        .route(REPOSITORY_PATH, get(repository))
+        .route(
+            CHANGE_REQUESTS_PATH,
+            get(list)
+                .post(create)
+                .layer(DefaultBodyLimit::max(CREATE_BODY_LIMIT)),
+        )
         .route(CHANGE_REQUEST_PATH, get(detail))
         .route(CHECKS_PATH, get(checks))
         .route(FILES_PATH, get(files))
@@ -276,6 +285,38 @@ async fn list(
     })
     .await
     .map(Json)
+}
+
+/// `GET /api/integrations/repository?host&repo`: what opening a change
+/// request there starts from.
+async fn repository(
+    State(state): State<Arc<AppState>>,
+    query: Result<Query<RepoQuery>, QueryRejection>,
+) -> Result<Json<Repository>, Refusal> {
+    let Query(query) = query.map_err(|rejection| Refusal::invalid(rejection.body_text()))?;
+    let repo = RepoRef::parse(&query.repo)?;
+    on_change_requests(&state, query.host, move |service, connection| {
+        service.repository(connection, &repo)
+    })
+    .await
+    .map(Json)
+}
+
+/// `POST /api/integrations/change-requests?host&repo`: opens a change
+/// request from one branch of the repository into another.
+async fn create(
+    State(state): State<Arc<AppState>>,
+    query: Result<Query<RepoQuery>, QueryRejection>,
+    body: Result<Json<NewChangeRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ChangeRequest>), Refusal> {
+    let Query(query) = query.map_err(|rejection| Refusal::invalid(rejection.body_text()))?;
+    let repo = RepoRef::parse(&query.repo)?;
+    let Json(change) = body.map_err(rejected)?;
+    on_review(&state, query.host, move |review, connection| {
+        review.create(connection, &repo, &change)
+    })
+    .await
+    .map(|created| (StatusCode::CREATED, Json(created)))
 }
 
 /// `GET /api/integrations/change-requests/{number}?host&repo`.
@@ -598,7 +639,7 @@ mod tests {
 
     use super::{
         BACKWARD_RANGE, CHANGE_REQUESTS_PATH, COMMENT_BODY_LIMIT, CONNECTIONS_PATH, EMPTY_COMMENT,
-        EMPTY_REVIEW, INTEGRATIONS_PATH, ISSUES_PATH, NO_HEAD, REVIEW_BODY_LIMIT,
+        EMPTY_REVIEW, INTEGRATIONS_PATH, ISSUES_PATH, NO_HEAD, REPOSITORY_PATH, REVIEW_BODY_LIMIT,
     };
     use crate::test_server::{Reply, TestServer};
 
@@ -651,6 +692,15 @@ mod tests {
     const JIRA_EMAIL: &str = "ada@acme.example";
     const ISSUE_KEY_PATH: &str = "%2312";
     const ISSUE_TWELVE_URL: &str = "https://api.github.com/repos/octo/hello/issues/12";
+    const REPO_URL: &str = "https://api.github.com/repos/octo/hello";
+    const PULLS_URL: &str = "https://api.github.com/repos/octo/hello/pulls";
+    const NEW_HEAD: &str = "feature2";
+    const DEFAULT_BRANCH: &str = "main";
+    const NEW_TITLE: &str = "Add a farewell";
+    const UNPROCESSABLE: u16 = 422;
+    const ALREADY_EXISTS: &str = "A pull request already exists for octo:feature2.";
+    #[cfg(debug_assertions)]
+    const E2E_NEW_NUMBER: u64 = 8;
 
     #[derive(Default)]
     struct Recorder {
@@ -950,6 +1000,96 @@ mod tests {
         assert!(recorder.sent().is_empty());
     }
 
+    fn new_change(head: &str, title: &str) -> Value {
+        json!({ "head": head, "base": DEFAULT_BRANCH, "title": title, "body": TEXT, "draft": false })
+    }
+
+    fn create(server: &TestServer, token: &str, sent: Option<Value>) -> Reply {
+        send(server, token, Method::POST, &list_path(), sent)
+    }
+
+    #[test]
+    fn the_repository_names_its_default_branch() {
+        let (server, recorder, token) = start();
+        connect(&server, &token, TOKEN);
+        recorder.reply(
+            REPO_URL,
+            OK,
+            &[],
+            &json!({ "default_branch": DEFAULT_BRANCH, "permissions": { "push": false } }),
+        );
+
+        let reply = send(
+            &server,
+            &token,
+            Method::GET,
+            &format!("{REPOSITORY_PATH}?host={HOST}&repo={REPO}"),
+            None,
+        );
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert_eq!(
+            body(&reply),
+            json!({ "default_branch": DEFAULT_BRANCH, "can_create": false })
+        );
+    }
+
+    #[test]
+    fn creating_drops_the_kept_reads_and_answers_the_new_change_request() {
+        let (server, recorder, token) = start();
+        connect(&server, &token, TOKEN);
+        recorder.reply(GRAPHQL_URL, OK, &[], &detail());
+        recorder.reply(PULLS_URL, CREATED, &[], &json!({ "number": NUMBER }));
+        let read = || send(&server, &token, Method::GET, &change_path(""), None);
+
+        read();
+        read();
+        let created = create(&server, &token, Some(new_change(NEW_HEAD, NEW_TITLE)));
+        read();
+
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+        assert_eq!(body(&created)["number"], NUMBER);
+        assert_eq!(
+            sent_since_connect(&recorder),
+            [GRAPHQL_URL, PULLS_URL, GRAPHQL_URL, GRAPHQL_URL]
+        );
+    }
+
+    #[test]
+    fn a_pull_request_already_open_on_the_branches_is_a_conflict() {
+        let (server, recorder, token) = start();
+        connect(&server, &token, TOKEN);
+        recorder.reply(
+            PULLS_URL,
+            UNPROCESSABLE,
+            &[],
+            &json!({ "message": "Validation Failed", "errors": [
+                { "resource": "PullRequest", "code": "custom", "message": ALREADY_EXISTS }
+            ] }),
+        );
+
+        let refused = create(&server, &token, Some(new_change(NEW_HEAD, NEW_TITLE)));
+
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+        assert_eq!(body(&refused)["reason"], "conflict");
+        assert_eq!(body(&refused)["error"], ALREADY_EXISTS);
+    }
+
+    #[test_case(Some(new_change(NEW_HEAD, "")); "no_title")]
+    #[test_case(Some(new_change("octo:feature2", NEW_TITLE)); "head_in_a_fork")]
+    #[test_case(Some(json!({ "head": NEW_HEAD, "title": NEW_TITLE })); "missing_fields")]
+    #[test_case(None; "no_body")]
+    fn an_incomplete_create_is_invalid_and_unsent(sent: Option<Value>) {
+        let (server, recorder, token) = start();
+        connect(&server, &token, TOKEN);
+
+        let refused = create(&server, &token, sent);
+
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+        assert_eq!(body(&refused)["reason"], "invalid");
+        assert_eq!(sent_since_connect(&recorder), NOT_SENT);
+    }
+
     #[test]
     fn a_write_drops_the_kept_reads_of_its_connection() {
         let (server, recorder, token) = start();
@@ -1067,6 +1207,12 @@ mod tests {
             (Method::GET, list_path(), None, StatusCode::OK),
             (
                 Method::GET,
+                format!("{REPOSITORY_PATH}?host={HOST}&repo={REPO}"),
+                None,
+                StatusCode::OK,
+            ),
+            (
+                Method::GET,
                 format!("{}&state=all&branch=feature", list_path()),
                 None,
                 StatusCode::OK,
@@ -1119,6 +1265,13 @@ mod tests {
             let reply = send(&server, &token, method, &path, sent);
             assert_eq!(reply.status, status, "{path}: {}", reply.body);
         }
+        let created = create(&server, &token, Some(new_change(NEW_HEAD, NEW_TITLE)));
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+        let created = body(&created);
+        assert_eq!(
+            (&created["number"], &created["title"], &created["head_ref"]),
+            (&json!(E2E_NEW_NUMBER), &json!(NEW_TITLE), &json!(NEW_HEAD))
+        );
         let modified = body(&send(
             &server,
             &token,

@@ -777,8 +777,8 @@ mod tests {
     use crate::integrations::{
         CHANGE_REQUEST_PATH, CHANGE_REQUESTS_PATH, CHECKS_PATH, COMMENTS_PATH, CONNECTION_PATH,
         CONNECTION_PROBE_PATH, CONNECTIONS_PATH, FILE_PATH, FILES_PATH, INTEGRATIONS_PATH,
-        ISSUE_PATH, ISSUES_PATH, MERGE_PATH, REPLIES_PATH, RESOLVED_PATH, REVIEWS_PATH, STATE_PATH,
-        THREADS_PATH,
+        ISSUE_PATH, ISSUES_PATH, MERGE_PATH, REPLIES_PATH, REPOSITORY_PATH, RESOLVED_PATH,
+        REVIEWS_PATH, STATE_PATH, THREADS_PATH,
     };
     use crate::interfaces::pair_interfaces;
     use crate::projects::{self, PROJECT_WORKTREES_PATH, SESSION_PATH, WORKTREE_PATH};
@@ -818,7 +818,7 @@ mod tests {
     /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
     /// or these tests never check it.
     const DOCS_GUIDE_PAGE: &str = "/api/docs/pages/guide";
-    const HUB_ROUTES: [(Method, &str); 29] = [
+    const HUB_ROUTES: [(Method, &str); 31] = [
         (Method::GET, INFO_PATH),
         (Method::GET, DOCS_PATH),
         (Method::GET, DOCS_GUIDE_PAGE),
@@ -835,6 +835,8 @@ mod tests {
         (Method::DELETE, CONNECTION_PATH),
         (Method::POST, CONNECTION_PROBE_PATH),
         (Method::GET, CHANGE_REQUESTS_PATH),
+        (Method::POST, CHANGE_REQUESTS_PATH),
+        (Method::GET, REPOSITORY_PATH),
         (Method::GET, CHANGE_REQUEST_PATH),
         (Method::GET, CHECKS_PATH),
         (Method::GET, FILES_PATH),

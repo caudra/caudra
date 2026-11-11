@@ -4,7 +4,6 @@ use std::time::Duration;
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use test_case::test_case;
-
 use url::Url;
 
 use super::GitHub;
@@ -16,9 +15,9 @@ use crate::integration::Integration;
 use crate::issues::IssueTracker;
 use crate::model::{
     ChangeRequestRef, ChangeRequestState, CheckConclusion, CheckStatus, ChecksSummary,
-    DraftComment, FileStatus, Issue, ListQuery, MergeMethod, MergeSubmission, Mergeable, Page,
-    RepoRef, ReviewDecision, ReviewState, ReviewSubmission, ReviewVerdict, Side, StateFilter,
-    TargetState,
+    DraftComment, FileStatus, Issue, ListQuery, MergeMethod, MergeSubmission, Mergeable,
+    NewChangeRequest, Page, RepoRef, ReviewDecision, ReviewState, ReviewSubmission, ReviewVerdict,
+    Side, StateFilter, TargetState,
 };
 use crate::testing::{CONNECTION_ID, Fake, TOKEN, TOKEN_FIELD, connection, http};
 use crate::transport::Method;
@@ -78,6 +77,15 @@ const COMMENT_NODE: &str = "IC_comment1";
 const REVIEW_NODE: &str = "PRR_review1";
 const TEXT: &str = "Thanks, fixed";
 const WHEN: &str = "2026-01-02T03:04:05Z";
+const CREATE_PULLS: &str = "https://api.github.com/repos/octo/hello/pulls";
+const SUMMARY: &str = "ChangeRequestSummary";
+const NEW_HEAD: &str = "feature2";
+const NEW_BASE: &str = "main";
+const NEW_TITLE: &str = "Add a farewell";
+const NEW_NUMBER: u64 = 8;
+const UNPROCESSABLE: u16 = 422;
+const ALREADY_EXISTS: &str = "A pull request already exists for octo:feature2.";
+const NO_COMMITS: &str = "No commits between main and feature2";
 const REPO_ISSUES: &str = "https://api.github.com/repos/octo/hello/issues";
 const ISSUE_THREE: &str = "https://api.github.com/repos/octo/hello/issues/3";
 const ISSUE_SEVEN: &str = "https://api.github.com/repos/octo/hello/issues/7";
@@ -850,4 +858,125 @@ fn issues_need_a_repo() {
 #[test_case("twelve", None; "words")]
 fn an_issue_key_names_a_number_in_the_repo(key: &str, number: Option<u64>) {
     assert_eq!(number_in(&RepoRef::parse(REPO).unwrap(), key).ok(), number);
+}
+
+fn new_change(head: &str, title: &str) -> NewChangeRequest {
+    NewChangeRequest {
+        head: head.to_owned(),
+        base: NEW_BASE.to_owned(),
+        title: title.to_owned(),
+        body: TEXT.to_owned(),
+        draft: true,
+    }
+}
+
+#[test_case(json!({ "push": true }), true; "may_push")]
+#[test_case(json!({ "push": false, "pull": true }), false; "may_only_pull")]
+#[test_case(Value::Null, true; "permissions_left_out")]
+fn the_repository_says_whether_a_pull_request_can_be_opened(permissions: Value, can_create: bool) {
+    let fake = fake();
+    let mut repository = json!({ "default_branch": NEW_BASE });
+    if !permissions.is_null() {
+        repository["permissions"] = permissions;
+    }
+    fake.json(REPO_URL, &repository);
+
+    let found = GitHub
+        .repository(&connection(&fake, PUBLIC), &RepoRef::parse(REPO).unwrap())
+        .unwrap();
+
+    assert_eq!(found.default_branch, NEW_BASE);
+    assert_eq!(found.can_create, can_create);
+}
+
+#[test]
+fn creating_posts_the_branches_and_reads_the_pull_request_back() {
+    let fake = fake();
+    fake.reply(
+        CREATE_PULLS,
+        CREATED,
+        &[],
+        json!({ "number": NEW_NUMBER, "state": "open" })
+            .to_string()
+            .into_bytes(),
+    );
+    let mut created = summary("PENDING");
+    created["number"] = json!(NEW_NUMBER);
+    created["title"] = json!(NEW_TITLE);
+    created["headRefName"] = json!(NEW_HEAD);
+    fake.operation(
+        GRAPHQL,
+        SUMMARY,
+        &json!({ "data": { "repository": { "pullRequest": created } } }),
+    );
+
+    let change = GitHub
+        .create(
+            &connection(&fake, PUBLIC),
+            &RepoRef::parse(REPO).unwrap(),
+            &new_change(NEW_HEAD, NEW_TITLE),
+        )
+        .unwrap();
+
+    assert_eq!(
+        (change.number, change.title.as_str()),
+        (NEW_NUMBER, NEW_TITLE)
+    );
+    assert_eq!(change.head_ref, NEW_HEAD);
+    assert_eq!(change.checks, Some(ChecksSummary::Pending));
+    let sent = fake.sent();
+    assert_eq!(
+        (sent[0].method, sent[0].url.as_str()),
+        (Method::Post, CREATE_PULLS)
+    );
+    assert_eq!(
+        sent_body(&fake, 0),
+        json!({ "head": NEW_HEAD, "base": NEW_BASE, "title": NEW_TITLE, "body": TEXT, "draft": true })
+    );
+    assert_eq!(sent[1].operation.as_deref(), Some(SUMMARY));
+    assert_eq!(
+        sent_body(&fake, 1)["variables"],
+        json!({ "owner": "octo", "name": "hello", "number": NEW_NUMBER })
+    );
+}
+
+#[test_case(json!({ "message": "Validation Failed", "errors": [{ "resource": "PullRequest", "code": "custom", "message": ALREADY_EXISTS }] }), Reason::Conflict, ALREADY_EXISTS; "already_open")]
+#[test_case(json!({ "message": "Validation Failed", "errors": [{ "resource": "PullRequest", "code": "custom", "message": NO_COMMITS }] }), Reason::Failed, NO_COMMITS; "nothing_to_merge")]
+#[test_case(json!({ "message": "Validation Failed", "errors": [] }), Reason::Failed, "Validation Failed"; "no_reasons")]
+fn a_refused_create_keeps_githubs_reason(answer: Value, reason: Reason, message: &str) {
+    let fake = fake();
+    fake.reply(
+        CREATE_PULLS,
+        UNPROCESSABLE,
+        &[],
+        answer.to_string().into_bytes(),
+    );
+
+    let refused = GitHub
+        .create(
+            &connection(&fake, PUBLIC),
+            &RepoRef::parse(REPO).unwrap(),
+            &new_change(NEW_HEAD, NEW_TITLE),
+        )
+        .unwrap_err();
+
+    assert_eq!(refused.reason(), reason);
+    assert_eq!(refused.to_string(), message);
+    assert_eq!(fake.sent().len(), 1);
+}
+
+#[test_case("octo:feature2", NEW_TITLE; "head_in_a_fork")]
+#[test_case(NEW_HEAD, "  "; "blank_title")]
+#[test_case("", NEW_TITLE; "no_head")]
+fn an_incomplete_create_is_refused_unsent(head: &str, title: &str) {
+    let fake = fake();
+
+    let refused = GitHub.create(
+        &connection(&fake, PUBLIC),
+        &RepoRef::parse(REPO).unwrap(),
+        &new_change(head, title),
+    );
+
+    assert!(matches!(refused, Err(IntegrationError::Invalid(_))));
+    assert!(fake.sent().is_empty());
 }

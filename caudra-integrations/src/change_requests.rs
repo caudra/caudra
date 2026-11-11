@@ -5,11 +5,17 @@ use crate::IntegrationError;
 use crate::connection::Connection;
 use crate::model::{
     ChangeRequest, ChangeRequestDetail, ChangeRequestRef, ChangedFiles, Check, Comment,
-    FileRevisions, ListQuery, MergeSubmission, Page, RepoRef, Review, ReviewSubmission,
-    TargetState, Thread,
+    FileRevisions, ListQuery, MergeSubmission, NewChangeRequest, Page, RepoRef, Repository, Review,
+    ReviewSubmission, TargetState, Thread,
 };
 
 pub trait ChangeRequests: Send + Sync {
+    fn repository(
+        &self,
+        connection: &Connection,
+        repo: &RepoRef,
+    ) -> Result<Repository, IntegrationError>;
+
     /// Most recently updated first.
     fn list(
         &self,
@@ -54,6 +60,16 @@ pub trait ChangeRequests: Send + Sync {
 }
 
 pub trait ChangeRequestReview: Send + Sync {
+    /// Opens a change request from one branch of `repo` into another.
+    /// Refused with [`IntegrationError::Conflict`] when one is already open
+    /// for the same branches.
+    fn create(
+        &self,
+        connection: &Connection,
+        repo: &RepoRef,
+        change: &NewChangeRequest,
+    ) -> Result<ChangeRequest, IntegrationError>;
+
     fn comment(
         &self,
         connection: &Connection,

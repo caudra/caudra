@@ -3,11 +3,14 @@
 use jiff::Timestamp;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::model::{
     ChangeRequest, ChangeRequestState, CheckConclusion, CheckStatus, ChecksSummary, Comment,
     FileStatus, Mergeable, Person, Review, ReviewDecision, ReviewState, Side,
 };
+
+const MESSAGE_FIELD: &str = "message";
 
 #[derive(Deserialize)]
 pub(super) struct Message {
@@ -651,4 +654,40 @@ pub(super) struct RestIssue {
 pub(super) struct IssueSearch {
     pub total_count: u64,
     pub items: Vec<RestIssue>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RepositoryPermissions {
+    pub push: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RestRepository {
+    pub default_branch: String,
+    /// Absent when GitHub does not say what the credential may do.
+    pub permissions: Option<RepositoryPermissions>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CreatedPull {
+    pub number: u64,
+}
+
+/// A 422's body: a summary and the reasons under it, each an object with a
+/// `message` or a bare string.
+#[derive(Deserialize)]
+pub(super) struct ValidationFailure {
+    pub message: Option<String>,
+    #[serde(default)]
+    pub errors: Vec<Value>,
+}
+
+impl ValidationFailure {
+    pub fn reasons(&self) -> impl Iterator<Item = &str> {
+        self.errors.iter().filter_map(|error| {
+            error
+                .as_str()
+                .or_else(|| error.get(MESSAGE_FIELD)?.as_str())
+        })
+    }
 }

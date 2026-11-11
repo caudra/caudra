@@ -13,7 +13,7 @@ use super::queries::{COMMENTS, DETAIL, Document, LIST, REVIEWS, THREADS};
 use super::wire::{
     CheckRun, CheckRuns, CombinedStatus, CommitState, CommitStatus, Comparison, Conversation,
     DetailRepository, Nodes, Pull, PullFile, PullRequestOf, PullRequests, RepositoryData,
-    ReviewThreads, Reviews, ThreadNode,
+    RestRepository, ReviewThreads, Reviews, ThreadNode,
 };
 use crate::IntegrationError;
 use crate::change_requests::ChangeRequests;
@@ -21,7 +21,7 @@ use crate::connection::Connection;
 use crate::model::{
     ChangeRequest, ChangeRequestDetail, ChangeRequestRef, ChangedFile, ChangedFiles, Check,
     CheckConclusion, CheckStatus, FileRevisions, FileStatus, ListQuery, Page, Permissions, RepoRef,
-    StateFilter, Thread,
+    Repository, StateFilter, Thread,
 };
 
 pub(super) const REPOS: &str = "repos";
@@ -92,6 +92,23 @@ enum Fetched {
 }
 
 impl ChangeRequests for GitHub {
+    /// The credential may open a pull request when it may push the head
+    /// branch, which lives in the same repository. GitHub leaves out
+    /// `permissions` where it does not say, and then the create itself
+    /// decides.
+    fn repository(
+        &self,
+        connection: &Connection,
+        repo: &RepoRef,
+    ) -> Result<Repository, IntegrationError> {
+        let (owner, name) = owner_and_name(repo)?;
+        let found: RestRepository = Api::new(connection)?.get(&[REPOS, owner, name], &[])?;
+        Ok(Repository {
+            default_branch: found.default_branch,
+            can_create: found.permissions.is_none_or(|permissions| permissions.push),
+        })
+    }
+
     fn list(
         &self,
         connection: &Connection,
@@ -317,7 +334,7 @@ pub(super) fn pull(api: &Api<'_>, change: &ChangeRequestRef) -> Result<Pull, Int
 }
 
 /// A query under `repository.pullRequest`, one page of it.
-fn pull_query<T: DeserializeOwned>(
+pub(super) fn pull_query<T: DeserializeOwned>(
     api: &Api<'_>,
     document: &Document,
     change: &ChangeRequestRef,

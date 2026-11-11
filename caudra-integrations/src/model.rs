@@ -335,6 +335,25 @@ pub struct MergeSubmission {
     pub expected_head_sha: String,
 }
 
+/// A change request to open from `head` into `base`, both branches of the
+/// same repository.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct NewChangeRequest {
+    pub head: String,
+    pub base: String,
+    pub title: String,
+    pub body: String,
+    pub draft: bool,
+}
+
+/// What a repository offers someone about to open a change request in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Repository {
+    pub default_branch: String,
+    /// Whether the credential may open change requests from its branches.
+    pub can_create: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetState {

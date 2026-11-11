@@ -1,0 +1,28 @@
+{
+  "status": 200,
+  "body": {
+    "id": 70001,
+    "node_id": "R_kgDOhello",
+    "name": "hello",
+    "full_name": "octo/hello",
+    "private": false,
+    "owner": {
+      "login": "octo",
+      "id": 2001,
+      "node_id": "O_kgDOocto",
+      "html_url": "https://github.com/octo",
+      "type": "Organization"
+    },
+    "html_url": "https://github.com/octo/hello",
+    "description": "A small program that greets",
+    "default_branch": "main",
+    "visibility": "public",
+    "permissions": {
+      "admin": false,
+      "maintain": false,
+      "push": true,
+      "triage": true,
+      "pull": true
+    }
+  }
+}

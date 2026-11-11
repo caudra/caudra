@@ -51,6 +51,7 @@ static DESCRIPTOR: Descriptor = Descriptor {
         merge_methods: &[],
         resolve_threads: false,
         drafts: false,
+        create_change_requests: false,
         change_request_noun: None,
     },
 };

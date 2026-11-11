@@ -58,6 +58,7 @@ static DESCRIPTOR: Descriptor = Descriptor {
         merge_methods: &[MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase],
         resolve_threads: true,
         drafts: true,
+        create_change_requests: true,
         change_request_noun: Some("pull request"),
     },
 };

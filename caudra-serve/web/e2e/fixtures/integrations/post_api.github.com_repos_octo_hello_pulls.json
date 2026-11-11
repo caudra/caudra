@@ -1,0 +1,42 @@
+{
+  "status": 201,
+  "body": {
+    "id": 80008,
+    "node_id": "PR_kwDOhello0008",
+    "number": 8,
+    "state": "open",
+    "locked": false,
+    "title": "Add a farewell",
+    "body": "Says goodbye when the program ends.",
+    "draft": false,
+    "html_url": "https://github.com/octo/hello/pull/8",
+    "url": "https://api.github.com/repos/octo/hello/pulls/8",
+    "user": {
+      "login": "ada",
+      "id": 1001,
+      "node_id": "U_kgDOada0001",
+      "html_url": "https://github.com/ada",
+      "type": "User"
+    },
+    "created_at": "2026-11-10T11:30:00Z",
+    "updated_at": "2026-11-10T11:30:00Z",
+    "head": {
+      "label": "octo:feature2",
+      "ref": "feature2",
+      "sha": "fa2e110000000000000000000000000000000008"
+    },
+    "base": {
+      "label": "octo:main",
+      "ref": "main",
+      "sha": "ba5e000000000000000000000000000000000002"
+    },
+    "merged": false,
+    "mergeable": null,
+    "comments": 0,
+    "review_comments": 0,
+    "commits": 1,
+    "additions": 4,
+    "deletions": 0,
+    "changed_files": 1
+  }
+}

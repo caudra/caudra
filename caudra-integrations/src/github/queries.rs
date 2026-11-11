@@ -43,6 +43,16 @@ pub(super) const LIST: Document = Document {
     fragments: &[SUMMARY_FIELDS, PERSON_FIELDS],
 };
 
+pub(super) const SUMMARY: Document = Document {
+    operation: "ChangeRequestSummary",
+    text: "query ChangeRequestSummary($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) { ...SummaryFields }
+  }
+}",
+    fragments: &[SUMMARY_FIELDS, PERSON_FIELDS],
+};
+
 pub(super) const DETAIL: Document = Document {
     operation: "ChangeRequestDetail",
     text: "query ChangeRequestDetail($owner: String!, $name: String!, $number: Int!) {

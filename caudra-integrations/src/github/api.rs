@@ -227,7 +227,7 @@ fn refusal(response: &Response) -> IntegrationError {
     IntegrationError::from_status(response.status, refusal_message(response))
 }
 
-fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, IntegrationError> {
+pub(super) fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, IntegrationError> {
     serde_json::from_slice(body).map_err(|error| {
         IntegrationError::Failed(format!("GitHub's answer could not be read: {error}"))
     })

@@ -29,6 +29,8 @@ pub struct Capabilities {
     pub merge_methods: &'static [MergeMethod],
     pub resolve_threads: bool,
     pub drafts: bool,
+    /// Whether a change request can be opened from the web UI.
+    pub create_change_requests: bool,
     /// What the service calls a change request, such as "pull request".
     pub change_request_noun: Option<&'static str>,
 }
