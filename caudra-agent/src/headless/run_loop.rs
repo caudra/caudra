@@ -167,7 +167,7 @@ fn adopt_conversation_route(
 
 /// The plan a run nobody prompted plans in: the one a tab named last, else the one the record
 /// binds. A tab that named none yet plans in the one it opened on, which an older record names
-/// by its path alone.
+/// by its path alone. A tab opens on none when that local file is gone.
 async fn unprompted_plan(
     route: &InteractiveModeRoute,
     store: &Mutex<Option<SessionStore>>,
@@ -179,7 +179,10 @@ async fn unprompted_plan(
     let store = store.lock().await;
     let meta = &store.as_ref()?.session.meta;
     if deferred {
-        record_plan(meta)
+        record_plan(meta).filter(|plan| match plan {
+            PlanTarget::Local(path) => path.exists(),
+            PlanTarget::Remote(_) => true,
+        })
     } else {
         meta.plan_target.as_ref().map(PlanTarget::from)
     }
@@ -3629,7 +3632,8 @@ mod tests {
     use caudra_storage::plans::PlanFile;
     use caudra_storage::sessions::{
         MAX_TITLE_BYTES, PermissionMode, RuntimeRetry, SessionDatabase, StoredMode, StoredOpenRun,
-        StoredPasteRange, StoredPromptAdmission, StoredQueuedDraft, StoredQueuedPrompt,
+        StoredPasteRange, StoredPlanTarget, StoredPromptAdmission, StoredQueuedDraft,
+        StoredQueuedPrompt,
     };
     use caudra_storage::thinking::StoredThinking;
     use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
@@ -8289,6 +8293,37 @@ mod tests {
             );
             shutdown_interactive(handle).await;
         });
+    }
+
+    /// A tab opens on no plan when the local file its record names is gone, so a run nobody
+    /// prompted before the tab names one plans in none.
+    #[test_case(true, true; "bound_and_kept")]
+    #[test_case(true, false; "bound_and_gone")]
+    #[test_case(false, true; "by_path_and_kept")]
+    #[test_case(false, false; "by_path_and_gone")]
+    fn a_run_nobody_prompted_plans_in_the_plan_the_tab_opened_on(bound: bool, kept: bool) {
+        const OPENED_ON: &str = "a run nobody prompted must plan in the plan the tab opened on";
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(PLAN_FILE_NAME);
+        if kept {
+            std::fs::write(&path, PROMPT).unwrap();
+        }
+        let mut store = store_in(&tmp);
+        let named = path.to_string_lossy().into_owned();
+        let meta = &mut store.session.meta;
+        if bound {
+            meta.plan_target = Some(StoredPlanTarget::LocalPath { path: named });
+        } else {
+            meta.plan_path = Some(named);
+        }
+        let route = InteractiveModeRoute {
+            policy: AdoptionPolicy::Deferred,
+            ..InteractiveModeRoute::default()
+        };
+
+        let plan = smol::block_on(unprompted_plan(&route, &Mutex::new(Some(store))));
+
+        assert_eq!(plan, kept.then_some(PlanTarget::Local(path)), "{OPENED_ON}");
     }
 
     /// The record carries the plan a selection picked before any run takes it, so a return to
