@@ -1,9 +1,16 @@
 import type { DiffTarget } from "@/center/model"
-import type { Project, Worktree } from "@/projects/api"
+import { placeLabel, type Project, type Worktree } from "@/projects/api"
 import type { FileRead } from "./client"
 import type { GitEntry, GitStatus, Tree, TreeEntry } from "./schema"
 
 export const SHORT_HASH = 7
+export const PICK_WORKTREE = "Pick a project or worktree to browse its files and changes."
+export const OUTSIDE_GIT =
+  "This session runs outside a Git worktree. Pick a project or worktree to browse its files and changes. The session keeps running."
+
+export function notInGit(label: string): string {
+  return `${label} is not in a Git repository. Pick a worktree to browse its files and changes.`
+}
 
 export type TreeRow = TreeEntry & { label: string; depth: number; parents: string[]; expanded: boolean }
 export type TextSnapshot = { kind: "text"; contents: string; hash: string }
@@ -23,6 +30,13 @@ export function selectedWorktree(projects: Project[] | null, sessionId: string |
   if (listed) return listed
   return worktrees.filter(tree => cwd === tree.root || cwd?.startsWith(`${tree.root}/`))
     .sort((a, b) => b.root.length - a.root.length)[0] ?? null
+}
+
+/** Why {@link selectedWorktree} found none, or null while the projects are listed. */
+export function noWorktreeReason(projects: Project[] | null, sessionId: string | null, cwd: string | null): string | null {
+  if (sessionId === null && cwd === null) return PICK_WORKTREE
+  if (projects === null) return null
+  return cwd === null || sessionId !== null ? OUTSIDE_GIT : notInGit(placeLabel(cwd, projects))
 }
 
 export function fileLocation(value: string): { path: string; line: number } {

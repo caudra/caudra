@@ -3,7 +3,7 @@ import type { StateCreator } from "zustand/vanilla"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { instanceKey, selectTarget } from "@/nodes/routing"
 import { covers, placed, projectGroup, projectsApi, worktreeGroup, type Project, type SessionGroup, type Worktree } from "@/projects/api"
-import { linkedMachines, type AppState } from "@/store"
+import { linkedMachines, remoteMachines, type AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
 /** Where a refusal to add a project shows, beside the rows it would add. */
@@ -12,6 +12,11 @@ export const ADDING = "adding"
 /** The projects of `node`, once listed. */
 export function projectsOf(state: Pick<ProjectsState, "projectTree" | "nodeProjects">, node: NodeId): Project[] | null {
   return node === SELF_NODE ? state.projectTree : (state.nodeProjects[node] ?? null)
+}
+
+/** Every machine's listed projects, the server's own first. */
+export function everyProject(state: AppState): Project[] {
+  return [SELF_NODE, ...remoteMachines(state).map((machine) => machine.id)].flatMap((node) => projectsOf(state, node) ?? [])
 }
 
 /** Where `refusals` keeps what `node` refused for `row`: under the row

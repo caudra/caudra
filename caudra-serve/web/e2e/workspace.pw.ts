@@ -81,7 +81,8 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   const tabs = page.getByRole("navigation", { name: phone ? "Workspace" : "Right panel", exact: true })
   for (const label of ["Files", "Changes"]) {
     await tabs.getByRole("button", { name: label, exact: true }).click()
-    await expect(page.getByTestId("workbench-unavailable")).toContainText("Choose a session in a Git worktree")
+    await expect(page.getByTestId("workbench-unavailable")).toContainText("This session runs outside a Git worktree")
+    await expect(page.getByTestId("workbench-unavailable").getByTestId("worktree-choice")).toBeVisible()
   }
   if (phone) {
     await expect(page.getByRole("heading", { name: "Changes", exact: true })).toBeVisible()

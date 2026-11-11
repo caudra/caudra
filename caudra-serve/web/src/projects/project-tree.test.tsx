@@ -9,6 +9,7 @@ import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import { instancePath } from "@/nodes/routing"
 import {
+  NO_PROJECTS,
   projectsPath,
   projectGroup,
   projectWorktreesPath,
@@ -17,7 +18,7 @@ import {
   type Project,
   type Worktree,
 } from "@/projects/api"
-import { NO_PROJECTS, ProjectTree, removalQuestion } from "@/projects/project-tree"
+import { ProjectTree, removalQuestion } from "@/projects/project-tree"
 import { appRouter, type AppRouter } from "@/router"
 import { createAppStore, OFFLINE, StoreContext, type AppStore } from "@/store"
 

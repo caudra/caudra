@@ -1,0 +1,149 @@
+import { afterEach, expect, mock, test } from "bun:test"
+import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
+import { act } from "react"
+import { createRoot, type Root } from "react-dom/client"
+
+import { CenterArea } from "@/center/center-area"
+import { NEW_BROWSER_TAB_IN, NEW_TERMINAL_IN } from "@/center/tab-group"
+import { TooltipProvider } from "@/components/ui/tooltip"
+import { EVENTS_PATH } from "@/events/stream"
+import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
+import type { LinkedNode } from "@/nodes/api"
+import { instancePath } from "@/nodes/routing"
+import { projectsPath, type Project } from "@/projects/api"
+import { appRouter } from "@/router"
+import { createAppStore, StoreContext, type AppStore } from "@/store"
+import { NO_TERMINALS_REFUSAL } from "@/store/terminals"
+
+const MAIN = "/work/app"
+const LINKED = "/work/app.worktrees/login"
+const NOTES = "/work/notes"
+const REMOTE_ROOT = "/srv/build"
+const NODE = nodeIdSchema.parse("r".repeat(43))
+const INSTANCE = "i-node"
+const SEEN = Date.UTC(2026, 9, 30, 12)
+const OPEN_IN = '[data-testid="open-in"]'
+
+const APP: Project = {
+  id: "app",
+  root: MAIN,
+  name: "app",
+  worktrees: [
+    { id: "main", root: MAIN, branch: "main", main: true, sessions: [] },
+    { id: "login", root: LINKED, branch: "feature/login", main: false, sessions: [] },
+  ],
+  sessions: [],
+}
+const NOT_GIT: Project = { id: "notes", root: NOTES, name: "notes", worktrees: null, sessions: [] }
+const REMOTE: Project = { id: "build", root: REMOTE_ROOT, name: "build", worktrees: null, sessions: [] }
+const NO_TERMINALS_NODE: LinkedNode = {
+  id: NODE,
+  label: "build box",
+  kind: "remote",
+  online: true,
+  instances: [{ instance: INSTANCE, process_kind: "headless", pid: 1, app_version: "0.2.0", linked_at: SEEN, policy: {
+    revision: 1,
+    paused: false,
+    allow_new_sessions: true,
+    max_permission_mode: "auto",
+    services: ["workbench"],
+    roots: [REMOTE_ROOT],
+  } }],
+  sessions: { total: 0, offline: 0 },
+  scopes: [],
+  created_at: SEEN,
+  last_seen: SEEN,
+  revoked_at: null,
+}
+
+declare global {
+  var IS_REACT_ACT_ENVIRONMENT: boolean
+}
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+const realFetch = globalThis.fetch
+const mounted: Root[] = []
+
+afterEach(() => {
+  for (const root of mounted.splice(0)) act(() => root.unmount())
+  document.body.replaceChildren()
+  globalThis.fetch = realFetch
+})
+
+/** An online page with no session open nor project picked, listing the
+ * server's projects and a linked machine's that runs no terminals. */
+async function nowhere() {
+  const remotePath = instancePath(projectsPath(NODE), INSTANCE)
+  globalThis.fetch = (() => new Promise<Response>(() => undefined)) as unknown as typeof globalThis.fetch
+  const store: AppStore = createAppStore({
+    fetch: (async (path: string) => {
+      if (path === EVENTS_PATH) return new Promise<Response>(() => undefined)
+      if (path === projectsPath()) return Response.json([APP, NOT_GIT])
+      if (path === remotePath) return Response.json([REMOTE])
+      return Response.json([])
+    }) as unknown as typeof globalThis.fetch,
+    storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => undefined,
+  })
+  const openTerminal = mock(async (_cwd: string, _command?: string, _node?: NodeId) => undefined)
+  store.setState({ connection: "online", openTerminal, nodeListing: { kind: "listed", nodes: [NO_TERMINALS_NODE] } })
+  await store.getState().refreshProjects()
+  const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
+  await router.load()
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  mounted.push(root)
+  await act(async () =>
+    root.render(
+      <RouterContextProvider router={router}>
+        <StoreContext.Provider value={store}>
+          <TooltipProvider>
+            <CenterArea flat={false} />
+          </TooltipProvider>
+        </StoreContext.Provider>
+      </RouterContextProvider>
+    )
+  )
+  const trigger = document.querySelector<HTMLElement>('[aria-label="New tab"]')!
+  await act(async () => trigger.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 })))
+  return { store, openTerminal }
+}
+
+async function openSubmenu(testId: string): Promise<HTMLElement[]> {
+  await act(async () => document.querySelector<HTMLElement>(`[data-testid="${testId}"]`)!.click())
+  return [...document.querySelectorAll<HTMLElement>(OPEN_IN)]
+}
+
+test("with nowhere to open in, the menu offers to pick the place", async () => {
+  await nowhere()
+
+  expect(document.querySelector('[data-testid="new-terminal"]')?.textContent).toContain(NEW_TERMINAL_IN)
+  expect(document.querySelector('[data-testid="new-browser-tab"]')?.textContent).toContain(NEW_BROWSER_TAB_IN)
+})
+
+test("a new terminal opens in the checkout chosen, and a machine that runs none greys out its own", async () => {
+  const { openTerminal } = await nowhere()
+
+  const places = await openSubmenu("new-terminal")
+  expect(places.map((place) => place.getAttribute("data-disabled") !== null)).toEqual([false, false, false, true])
+  expect(places.at(-1)!.textContent).toContain(NO_TERMINALS_REFUSAL)
+  await act(async () => places[1]!.click())
+
+  expect(openTerminal.mock.calls).toEqual([[LINKED, undefined, SELF_NODE]])
+})
+
+test("a new browser tab opens for the project chosen, on its machine", async () => {
+  const { store } = await nowhere()
+
+  const places = await openSubmenu("new-browser-tab")
+  expect(places.map((place) => place.firstElementChild?.textContent)).toEqual([APP.name, NOT_GIT.name, REMOTE.name])
+  await act(async () => places[2]!.click())
+
+  const tabs = Object.values(store.getState().center.tabs)
+  expect(tabs).toContainEqual(expect.objectContaining({ kind: "browser-new", node: NODE, project: REMOTE.id }))
+})

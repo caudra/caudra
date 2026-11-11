@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react"
+import { useShallow } from "zustand/react/shallow"
 
 import {
   Dialog,
@@ -12,6 +13,8 @@ import { docsApi, hitPlace, hitTitle, PALETTE_HITS, type DocsHit } from "@/docs/
 import { useDocsNavigation } from "@/docs/navigation"
 import { SELF_NODE } from "@/lib/node"
 import { rankSessions, readVisits } from "@/palette/ranking"
+import { checkouts } from "@/projects/api"
+import { usePick } from "@/projects/project-tree"
 import {
   sessionsApi,
   type ListedSession,
@@ -20,13 +23,15 @@ import {
   type SessionSearch,
 } from "@/sessions/api"
 import { INDEXING, Snippet } from "@/sessions/session-list"
-import { useApp } from "@/store"
+import { everyProject, useApp } from "@/store"
 import { useOpenInTab } from "@/workbench/open"
 import { useWorkbenchClient, useWorktree, worktreeRefOf } from "@/workbench/use-worktree"
 
 const SEARCH_DELAY = 180
 const GROUP_LIMIT = 20
 export const NO_RESULTS = "No results. Try another search."
+export const PROJECTS_GROUP = "Projects"
+export const PICK_TO_SEARCH = "Pick a project to search its files."
 export interface PaletteAction {
   id: string
   label: string
@@ -45,6 +50,8 @@ export default function Palette({
   const listed = useApp((state) => state.listed)
   const list = useApp((state) => state.listSessions)
   const worktree = useWorktree()
+  const projects = useApp(useShallow(everyProject))
+  const pick = usePick()
   const client = useWorkbenchClient(worktree?.id ?? "", worktree?.node, worktree?.instance)
   const openInTab = useOpenInTab()
   const docs = useDocsNavigation()
@@ -170,6 +177,20 @@ export default function Palette({
           })),
         },
         {
+          label: PROJECTS_GROUP,
+          results: worktree
+            ? []
+            : checkouts(projects)
+                .filter(({ project, label }) => project.worktrees !== null && label.toLowerCase().includes(query.trim().toLowerCase()))
+                .slice(0, GROUP_LIMIT)
+                .map(({ label, group }) => ({
+                  id: `project-${group.instance ?? ""}${group.sessions}`,
+                  label,
+                  detail: group.root,
+                  run: () => pick(group),
+                })),
+        },
+        {
           label: "Files",
           results: paths.map((path) => ({
             id: `file-${path}`,
@@ -290,7 +311,7 @@ export default function Palette({
         <div className="text-xs text-muted-foreground" role="status">
           {searching ? "Searching messages…" : `${flat.length} results`}
           {!searching && indexing && ` · ${INDEXING}`}
-          {!worktree && !actionQuery && " · Open a session in a Git worktree to search files."}
+          {!worktree && !actionQuery && ` · ${PICK_TO_SEARCH}`}
         </div>
         {errors.map((error, index) => (
           <p key={index} role="alert" className="text-xs text-destructive">

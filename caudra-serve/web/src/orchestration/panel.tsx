@@ -3,8 +3,13 @@ import { useCallback, useMemo, useState } from "react"
 import { BoundedText } from "@/chat/tool-card"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { SidebarMenu } from "@/components/ui/sidebar"
 import { TaskControls } from "@/controls/task-controls"
+import { saveLayout } from "@/lib/layout"
 import { usePanel } from "@/router"
+import { shownOrder } from "@/sessions/organization"
+import { SESSION_ROW, SessionRow } from "@/sessions/session-row"
+import { useOrganized } from "@/sessions/use-organized"
 import { chatConnectionOf, sessionFeatures, sessionNode, useApp } from "@/store"
 import { errorMessage } from "@/workbench/model"
 import { Guide } from "./guide"
@@ -30,6 +35,9 @@ import { useRemote } from "./use-remote"
 const PAGE_ENTRIES = 50
 const TEXT_STYLE = "max-h-64 overflow-auto whitespace-pre-wrap break-words text-xs"
 const INDENTS = ["pl-0", "pl-3", "pl-6", "pl-9"]
+export const OPEN_SESSION = "Open a session to inspect its tasks."
+const LISTED_SESSIONS = 8
+const TASKS_PANEL = "tasks"
 const TASK_REFUSAL =
   "This server does not support the Tasks panel. Update Caudra on the server to use it."
 
@@ -461,6 +469,30 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
   )
 }
 
+/** The sidebar's first sessions, each opening on this panel to inspect its tasks. */
+function NoSession() {
+  const sessions = shownOrder(useOrganized()).slice(0, LISTED_SESSIONS)
+  return (
+    <div
+      className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-2"
+      data-testid="tasks-no-session"
+      onClickCapture={(event) => {
+        const id = (event.target as Element).closest(SESSION_ROW)?.getAttribute("data-session-id")
+        if (id) saveLayout(localStorage, id, { panel: TASKS_PANEL })
+      }}
+    >
+      <p className="px-2 pt-2 text-sm text-muted-foreground">{OPEN_SESSION}</p>
+      {sessions.length > 0 && (
+        <SidebarMenu className="rounded-md bg-sidebar p-1 text-sidebar-foreground">
+          {sessions.map((session) => (
+            <SessionRow key={session.id} session={session} />
+          ))}
+        </SidebarMenu>
+      )}
+    </div>
+  )
+}
+
 export default function OrchestrationPanel() {
   const sessionId = useApp((state) => state.activeSessionId)
   const supported = useApp((state) => sessionFeatures(state, sessionId).includes(LIST_FEATURE))
@@ -468,8 +500,7 @@ export default function OrchestrationPanel() {
   const readiness = useApp((state) =>
     sessionId ? state.sessions[sessionId]?.readiness : undefined
   )
-  if (!sessionId)
-    return <p className="p-4 text-sm text-muted-foreground">Open a session to inspect its tasks.</p>
+  if (!sessionId) return <NoSession />
   if (connection !== "open" || readiness === "loading")
     return (
       <p role="status" className="p-4 text-sm text-muted-foreground">

@@ -9,7 +9,8 @@ import { errorMessage } from "./model"
 import { useOpenInTab } from "./open"
 import { Replacements } from "./replace"
 import type { SearchRequest, WorkbenchEvent } from "./schema"
-import { keyOf, useWorkbenchClient, useWorktree, worktreeRefOf } from "./use-worktree"
+import { keyOf, useNoWorktreeReason, useWorkbenchClient, useWorktree, worktreeRefOf } from "./use-worktree"
+import { WorktreeChoice } from "./worktree-choice"
 import "./workbench.css"
 
 const SEARCH_DELAY = 180
@@ -19,12 +20,13 @@ export type PickerKind = "quick" | "search"
 
 export default function WorkbenchPicker({ kind, link, close }: { kind: PickerKind; link?: SearchLink; close: () => void }) {
   const worktree = useWorktree()
+  const reason = useNoWorktreeReason()
   const [busy, setBusy] = useState(false)
   const title = kind === "quick" ? "Quick open" : "Search project"
   return <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
     <DialogContent className="workbench wb-picker flex max-h-[85dvh] flex-col sm:max-w-xl" showCloseButton={!busy}>
-      <DialogHeader className="shrink-0"><DialogTitle>{title}</DialogTitle><DialogDescription className="break-all">{worktree ? worktree.root : "Choose a session in a Git worktree to browse its files."}</DialogDescription></DialogHeader>
-      {worktree && <Picker key={keyOf(worktree)} worktree={worktree} kind={kind} link={link} close={close} busy={busy} setBusy={setBusy} />}
+      <DialogHeader className="shrink-0"><DialogTitle>{title}</DialogTitle><DialogDescription className="break-all">{worktree ? worktree.root : reason}</DialogDescription></DialogHeader>
+      {worktree ? <Picker key={keyOf(worktree)} worktree={worktree} kind={kind} link={link} close={close} busy={busy} setBusy={setBusy} /> : <WorktreeChoice />}
     </DialogContent>
   </Dialog>
 }

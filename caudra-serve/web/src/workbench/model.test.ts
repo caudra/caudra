@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 
 import type { Project } from "@/projects/api"
 import { WorkbenchError } from "./client"
-import { dirty, fileLocation, projectTree, receiveSnapshot, savedDocument, saveFailure, selectedWorktree, snapshot, statusDecorations, type Document } from "./model"
+import { dirty, fileLocation, notInGit, noWorktreeReason, OUTSIDE_GIT, PICK_WORKTREE, projectTree, receiveSnapshot, savedDocument, saveFailure, selectedWorktree, snapshot, statusDecorations, type Document } from "./model"
 import type { GitStatus, Tree, TreeEntry } from "./schema"
 
 const HASH = "a".repeat(64)
@@ -92,4 +92,15 @@ test("resolves the server-listed session worktree before directory heuristics", 
   expect(selectedWorktree(projects, "s", "/main/src")?.id).toBe("branch")
   expect(selectedWorktree(projects, null, "/main/src")?.id).toBe("main")
   expect(selectedWorktree(projects, null, "/main-other")).toBeNull()
+})
+
+const OUTSIDE: Project = { id: "notes", name: "notes", root: "/notes", sessions: [], worktrees: null }
+
+test.each<[string, Project[] | null, string | null, string | null, string | null]>([
+  ["nothing open or picked asks for a pick", null, null, null, PICK_WORKTREE],
+  ["a picked project outside git names it", [OUTSIDE], null, "/notes", notInGit("notes")],
+  ["a session outside git says it keeps running", [OUTSIDE], "s", "/notes", OUTSIDE_GIT],
+  ["projects still being listed say nothing yet", null, "s", "/notes", null],
+])("%s", (_name, projects, sessionId, cwd, reason) => {
+  expect(noWorktreeReason(projects, sessionId, cwd)).toBe(reason)
 })

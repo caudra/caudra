@@ -4,7 +4,8 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { DOCS_PATH, type DocsFound, type DocsHit } from "@/docs/api"
-import Palette, { NO_RESULTS } from "@/palette/palette"
+import Palette, { NO_RESULTS, PICK_TO_SEARCH, PROJECTS_GROUP } from "@/palette/palette"
+import { worktreeGroup, type Project, type Worktree } from "@/projects/api"
 import { appRouter } from "@/router"
 import { searchPath, type SessionMatch, type SessionSearch } from "@/sessions/api"
 import { INDEXING } from "@/sessions/session-list"
@@ -20,6 +21,16 @@ const MATCH: SessionMatch = {
   time: "2026-11-03T10:00:00Z",
   snippet: [{ text: WORDS, matched: true }],
 }
+const LOGIN_BRANCH = "feature/login"
+const LOGIN: Worktree = { id: "login", root: "/work/app.worktrees/login", branch: LOGIN_BRANCH, main: false, sessions: [] }
+const APP: Project = {
+  id: "app",
+  root: "/work/app",
+  name: "app",
+  worktrees: [{ id: "main", root: "/work/app", branch: "main", main: true, sessions: [] }, LOGIN],
+  sessions: [],
+}
+const NOT_GIT: Project = { id: "notes", root: "/work/notes", name: "notes", worktrees: null, sessions: [] }
 const DOCS_SEARCHED = `${DOCS_PATH}/search?`
 const NOTHING_IN_DOCS: DocsFound = { matched: 0, corrections: [], hits: [] }
 const DOCS_HIT: DocsHit = {
@@ -136,6 +147,21 @@ test("a search the index has caught up with says when nothing matched", async ()
   await settled(() => shown().includes(NO_RESULTS))
 
   expect(searched).toEqual([SEARCHED])
+})
+
+test("with no worktree, a checkout the search names is listed under Projects, and choosing it picks it", async () => {
+  serving([Promise.resolve({ matches: [], indexing: false })])
+  const { store } = await mountPalette()
+  act(() => store.setState({ projectTree: [APP, NOT_GIT] }))
+
+  type(LOGIN_BRANCH)
+  const options = () => [...document.querySelectorAll<HTMLButtonElement>(`[role="group"][aria-label="${PROJECTS_GROUP}"] [role="option"]`)]
+  await settled(() => options().length > 0)
+  expect(options().map((option) => option.textContent)).toEqual([expect.stringContaining(LOGIN.root)])
+  expect(shown()).toContain(PICK_TO_SEARCH)
+  await act(async () => options()[0]!.click())
+
+  expect(store.getState().group).toEqual(worktreeGroup(LOGIN))
 })
 
 test("a docs section the search finds opens in the Docs panel", async () => {

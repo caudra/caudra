@@ -21,7 +21,7 @@ import {
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { REACH_TEXT } from "@/nodes/machine"
 import { THIS_MACHINE } from "@/nodes/nodes-panel"
-import { placeOf, projectGroup, worktreeGroup, worktreeName, type Project, type SessionGroup, type Worktree } from "@/projects/api"
+import { NO_PROJECTS, placeOf, projectGroup, worktreeGroup, worktreeName, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import { useLeaveSession } from "@/router"
 import { ATTENTION_LABELS, rollUp, sessionAttention } from "@/sessions/organization"
 import { Note } from "@/sessions/session-list"
@@ -39,7 +39,6 @@ import {
 } from "@/store"
 
 export const PROJECTS_LABEL = "Projects"
-export const NO_PROJECTS = "No projects yet."
 export const ALL_PROJECTS = "All projects"
 export const ADD_PROJECT = "Add project"
 export const NEW_WORKTREE = "New worktree"
@@ -67,7 +66,7 @@ function usePicked(row: { root: string; node?: NodeId; instance?: string }): boo
 }
 
 /** Picks a group to list, and leaves any open session so the page shows the group. */
-function usePick(): (group: SessionGroup | null) => void {
+export function usePick(): (group: SessionGroup | null) => void {
   const pickProject = useApp((state) => state.pickProject)
   const leaveSession = useLeaveSession()
   const picked = useContext(PickedContext)
@@ -332,7 +331,7 @@ function machineHeading(state: AppState, node: NodeId, alone: boolean): string {
 /** One machine's projects, each repository's worktrees under it. The
  * server's own come first and offer every project; a machine the page
  * cannot reach keeps what it listed, read-only. */
-function MachineProjects({ node, alone }: { node: NodeId; alone: boolean }) {
+function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; all: boolean }) {
   const heading = useApp((state) => machineHeading(state, node, alone))
   const projects = useApp((state) => projectsOf(state, node))
   const projectsError = useApp((state) => (node === SELF_NODE ? state.projectsError : null))
@@ -372,7 +371,7 @@ function MachineProjects({ node, alone }: { node: NodeId; alone: boolean }) {
           <Note text={NO_PROJECTS} />
         ) : (
           <SidebarMenu data-testid="projects">
-            {own && (
+            {own && all && (
               <SidebarMenuItem>
                 <SidebarMenuButton size="sm" isActive={allPicked} onClick={() => pick(null)} data-testid="all-projects">
                   <span>{ALL_PROJECTS}</span>
@@ -391,14 +390,15 @@ function MachineProjects({ node, alone }: { node: NodeId; alone: boolean }) {
 
 /** Every machine's projects, the server's own first, then each paired
  * machine's. Picking a row lists every session it groups, in its
- * directory or any below it. */
-export function ProjectTree() {
+ * directory or any below it. `all` offers the row that lists every
+ * project. */
+export function ProjectTree({ all = true }: { all?: boolean }) {
   const machines = useApp(useShallow((state) => remoteMachines(state).map((node) => node.id)))
   return (
     <>
-      <MachineProjects node={SELF_NODE} alone={machines.length === 0} />
+      <MachineProjects node={SELF_NODE} alone={machines.length === 0} all={all} />
       {machines.map((node) => (
-        <MachineProjects key={node} node={node} alone={false} />
+        <MachineProjects key={node} node={node} alone={false} all={all} />
       ))}
     </>
   )

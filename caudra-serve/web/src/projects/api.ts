@@ -5,6 +5,7 @@ import { baseName } from "@/lib/paths"
 import { instancePath } from "@/nodes/routing"
 
 export const PLACE_SEPARATOR = " · "
+export const NO_PROJECTS = "No projects yet."
 
 export function projectsPath(node?: NodeId): string {
   return `${nodePrefix(node)}/projects`
@@ -80,6 +81,26 @@ export function worktreeName(worktree: Worktree): string {
 export interface Place {
   root: string
   label: string
+}
+
+/** A directory to work in: a worktree of a repository, or a project outside git. */
+export interface Checkout {
+  label: string
+  group: SessionGroup
+  project: Project
+}
+
+/** Each repository's worktrees, the main one first, and each project outside git. */
+export function checkouts(projects: Project[]): Checkout[] {
+  return projects.flatMap((project) =>
+    project.worktrees === null
+      ? [{ label: project.name, group: projectGroup(project), project }]
+      : project.worktrees.map((tree) => ({
+          label: `${project.name}${PLACE_SEPARATOR}${worktreeName(tree)}`,
+          group: worktreeGroup(tree),
+          project,
+        }))
+  )
 }
 
 /** The project or checkout that holds `cwd`, by the longest root that

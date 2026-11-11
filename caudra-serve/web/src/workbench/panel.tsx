@@ -10,7 +10,8 @@ import { useHostedWorkbench, type HostedWorkbench } from "./editors"
 import type { PickerKind } from "./picker"
 import { SourceControl } from "./source-control"
 import { FileTree } from "./tree"
-import { keyOf, useWorktree } from "./use-worktree"
+import { keyOf, useNoWorktreeReason, useWorktree } from "./use-worktree"
+import { WorktreeChoice } from "./worktree-choice"
 import "./workbench.css"
 
 const Picker = lazy(() => import("./picker"))
@@ -19,14 +20,24 @@ const Picker = lazy(() => import("./picker"))
 export default function WorkbenchPanel() {
   const worktree = useWorktree()
   const online = useApp(state => state.connection === "online")
-  const projectsError = useApp(state => state.projectsError)
-  const refreshProjects = useApp(state => state.refreshProjects)
   const hosted = useHostedWorkbench(worktree && keyOf(worktree))
   return <div className="workbench flex min-h-0 flex-1 flex-col">
     {!online ? <p className="wb-empty">Sign in to open the workbench.</p>
-      : !worktree ? <div className="wb-empty space-y-3" data-testid="workbench-unavailable"><p>{projectsError ?? "Choose a session in a Git worktree to browse files and changes."}</p><button className="wb-action border" onClick={() => { void refreshProjects() }}>Refresh projects</button></div>
+      : !worktree ? <Unavailable />
       : !hosted ? <p className="wb-empty">Loading files…</p>
       : <WorktreePanel key={keyOf(worktree)} hosted={hosted} />}
+  </div>
+}
+
+/** Why no worktree shows, and the projects and worktrees to pick one from. */
+function Unavailable() {
+  const reason = useNoWorktreeReason()
+  const failed = useApp(state => state.projectsError !== null)
+  const refreshProjects = useApp(state => state.refreshProjects)
+  return <div className="flex min-h-0 flex-1 flex-col gap-2 p-2" data-testid="workbench-unavailable">
+    {reason && <p className="px-2 pt-2 text-sm text-muted-foreground">{reason}</p>}
+    {failed && <button className="wb-action self-start border" onClick={() => { void refreshProjects() }}>Refresh projects</button>}
+    <WorktreeChoice />
   </div>
 }
 
