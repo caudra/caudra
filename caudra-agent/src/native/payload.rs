@@ -43,6 +43,9 @@ use crate::types::{
     SubagentEnd, SubagentProgress,
 };
 
+/// The most of an answer's frame one value takes inline.
+pub const INLINE_VALUE_BYTES: usize = super::stream::NATIVE_FRAME_BYTES / 2;
+
 wire_unit_enum!(WireDoneReason from DoneReason {
     EndTurn,
     MaxTokens,
@@ -1003,6 +1006,22 @@ pub struct WireValueChunk {
 }
 
 impl<T: DeserializeOwned> WireLarge<T> {
+    /// Sends the value by reference, held with `hold`, when inline it would take more than
+    /// [`INLINE_VALUE_BYTES`] of an answer's frame.
+    pub fn fit(&mut self, hold: impl FnOnce(String) -> WireValueRef) -> serde_json::Result<()>
+    where
+        T: Serialize,
+    {
+        let Self::Inline(value) = self else {
+            return Ok(());
+        };
+        let json = serde_json::to_string(value)?;
+        if json.len() > INLINE_VALUE_BYTES {
+            *self = Self::Reference(hold(json));
+        }
+        Ok(())
+    }
+
     /// The value, reading a referenced one from its first byte to its last with `read`, one
     /// chunk at a time.
     pub fn resolve(

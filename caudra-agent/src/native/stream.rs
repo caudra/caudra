@@ -177,6 +177,11 @@ impl NativeEncoder {
         self.fit(self.boundary_frame(snapshot).map_err(io::Error::other)?)
     }
 
+    /// Holds `json` for the link to read, under the reference it answers.
+    pub fn hold(&self, json: String) -> WireValueRef {
+        self.held().hold_json(json)
+    }
+
     /// `frame`'s JSON when it fits in [`NATIVE_FRAME_BYTES`], else a [`WireFrameRef`] to it,
     /// held for the link to read.
     pub fn fit(&self, frame: Vec<u8>) -> io::Result<Vec<u8>> {

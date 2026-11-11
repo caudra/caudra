@@ -98,6 +98,7 @@ mod query;
 mod report;
 mod snapshot;
 mod stream;
+mod tasks;
 mod unproject;
 
 pub use buffer::{BUFFER_CLICK_ACTION, BufferFeed, WireBuffer, WireBufferChange, WireBufferUpdate};
@@ -156,6 +157,11 @@ pub use snapshot::{
 pub use stream::{
     BoundarySections, MirrorError, Mirrored, NATIVE_FRAME_BYTES, NativeEncoder, NativeMirror,
     StreamFrame, WireFrameRef, resolve_frame,
+};
+pub use tasks::{
+    ShellOutputRead, TaskArchive, TaskWatch, UNKNOWN_SHELL, WireSessionWork, WireShellKept,
+    WireShellOutput, WireShellView, WireTaskPage, WireTaskSections, read_transcript, task_change,
+    wire_transcript,
 };
 pub use unproject::{FromWire, inline};
 

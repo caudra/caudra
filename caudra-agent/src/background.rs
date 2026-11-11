@@ -1494,6 +1494,14 @@ impl BackgroundTasks {
     }
 
     #[cfg(test)]
+    pub(crate) fn hold_for_test(&self, record: TaskRecord) {
+        self.lock()
+            .records
+            .insert(record.invocation_id.clone(), record);
+        self.0.changed.notify(usize::MAX);
+    }
+
+    #[cfg(test)]
     pub(crate) fn pause_admission_for_test(
         &self,
         committed: flume::Sender<()>,

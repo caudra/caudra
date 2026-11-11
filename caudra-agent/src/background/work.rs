@@ -53,6 +53,14 @@ impl BackgroundTasks {
             .map(TaskCard::from)
     }
 
+    /// Every invocation the runtime holds, as [`Self::resident_status`] reads it, oldest first.
+    pub fn resident_cards(&self) -> Vec<TaskCard> {
+        let state = self.lock();
+        let mut records: Vec<_> = state.records.values().collect();
+        records.sort_by_key(|record| record.sequence);
+        records.into_iter().map(TaskCard::from).collect()
+    }
+
     /// A held workspace transition is left out: it is its holder's admission
     /// lock, taken only once every job has joined, and the holder waits for
     /// the session to go idle before releasing it.

@@ -19,7 +19,7 @@ use caudra_storage::{
         ShellExecutionOwner, ShellExecutionRecord, ShellExecutionState, ShellWorkflowOwner,
     },
 };
-use event_listener::Event;
+use event_listener::{Event, EventListener};
 use serde_json::Value;
 use tracing::warn;
 
@@ -187,6 +187,11 @@ impl ShellExecutions {
         self.0.published.load_full()
     }
 
+    /// Resolves after the next change.
+    pub fn listen(&self) -> EventListener {
+        self.0.changed.listen()
+    }
+
     pub(super) fn pending(&self) -> bool {
         let state = self.lock();
         !state.active.is_empty() || state.writes > 0
@@ -233,32 +238,39 @@ impl ShellExecutions {
         let executions = self.clone();
         let execution_id = execution_id.to_owned();
         smol::spawn(async move {
-            let dir = executions.0.dir.clone();
-            let session = executions.0.session;
-            let id = execution_id.clone();
-            let loaded = smol::unblock(move || {
-                let retry = RuntimeRetry::new(None, &|| false);
-                SessionDatabase::runtime(&dir, &retry)
-                    .and_then(|database| database.shell_execution_output(session, &id))
-                    .map_err(|error| error.to_string())
-            })
-            .await;
-            let output = match loaded.and_then(|output| {
-                output
-                    .map(serde_json::from_value::<ToolOutput>)
-                    .transpose()
-                    .map_err(|error| error.to_string())
-            }) {
-                Ok(Some(output)) => ShellOutputView::Kept(Arc::new(output)),
-                Ok(None) => ShellOutputView::Missing,
-                Err(error) => {
-                    warn!(%execution_id, %error, "shell history output unreadable");
-                    ShellOutputView::Missing
-                }
-            };
+            let output = executions.read_kept(&execution_id).await;
             executions.update_settled(&execution_id, |view| view.output = output);
         })
         .detach();
+    }
+
+    /// What an earlier runtime kept of a settled execution, read from history without
+    /// changing what the snapshot shows: [`ShellOutputView::Kept`] or
+    /// [`ShellOutputView::Missing`].
+    pub async fn read_kept(&self, execution_id: &str) -> ShellOutputView {
+        let dir = self.0.dir.clone();
+        let session = self.0.session;
+        let id = execution_id.to_owned();
+        let loaded = smol::unblock(move || {
+            let retry = RuntimeRetry::new(None, &|| false);
+            SessionDatabase::runtime(&dir, &retry)
+                .and_then(|database| database.shell_execution_output(session, &id))
+                .map_err(|error| error.to_string())
+        })
+        .await;
+        match loaded.and_then(|output| {
+            output
+                .map(serde_json::from_value::<ToolOutput>)
+                .transpose()
+                .map_err(|error| error.to_string())
+        }) {
+            Ok(Some(output)) => ShellOutputView::Kept(Arc::new(output)),
+            Ok(None) => ShellOutputView::Missing,
+            Err(error) => {
+                warn!(%execution_id, %error, "shell history output unreadable");
+                ShellOutputView::Missing
+            }
+        }
     }
 
     fn update_settled(&self, execution_id: &str, update: impl FnOnce(&mut ShellView)) {

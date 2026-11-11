@@ -321,6 +321,18 @@ async fn read_value(
     Ok(json)
 }
 
+impl<T: DeserializeOwned> WireLarge<T> {
+    /// The value, reading a referenced one through `reader` first.
+    pub async fn read(self, reader: &dyn HeldReader) -> Result<T, NativeError> {
+        match self {
+            Self::Inline(value) => Ok(value),
+            Self::Reference(reference) => {
+                Ok(serde_json::from_str(&read_value(reference, reader).await?)?)
+            }
+        }
+    }
+}
+
 async fn read_large<T: DeserializeOwned>(
     large: &mut WireLarge<T>,
     reader: &dyn HeldReader,
