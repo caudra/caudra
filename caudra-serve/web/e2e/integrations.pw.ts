@@ -24,6 +24,8 @@ const LINE_COMMENT = "Keep the greeting callable from this entry point."
 const CREATE_TITLE = "Add a farewell"
 const CREATE_BODY = "Say goodbye when the program finishes.\n"
 
+test.skip(!!process.env.CAUDRA_E2E_GITHUB_LIVE_REPO, "The server answers from GitHub, not from fixtures, while CAUDRA_E2E_GITHUB_LIVE_REPO is set")
+
 async function fixture(name: string) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const root = join(runtime.project, name)

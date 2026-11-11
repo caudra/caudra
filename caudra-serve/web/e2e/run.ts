@@ -28,7 +28,7 @@ const env: NodeJS.ProcessEnv = {
   CAUDRA_NAMESPACE: NAMESPACE,
   CAUDRA_MODELS_REFRESH: "0",
   CAUDRA_ENABLE_TELEMETRY: "0",
-  CAUDRA_INTEGRATIONS_FIXTURES: resolve(import.meta.dirname, "fixtures/integrations"),
+  ...(process.env.CAUDRA_E2E_GITHUB_LIVE_REPO ? {} : { CAUDRA_INTEGRATIONS_FIXTURES: resolve(import.meta.dirname, "fixtures/integrations") }),
   NO_PROXY: "127.0.0.1,localhost",
 }
 const project = join(ROOT, "project")
