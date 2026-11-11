@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use caudra_acp::Open;
 use caudra_agent::context::ContextKey;
+use caudra_agent::permissions::PERMISSION_NOT_SAVED;
 use caudra_agent::prompt::profile::SystemPromptProfile;
 use caudra_agent::session::query::SessionQuery;
 use caudra_agent::{AgentConfig, McpConfigErrors, SettingsChange};
@@ -41,6 +42,12 @@ const NEXT_RUN_TEXT: &str = "next run";
 const ANSWER_TEXT: &str = "the answer";
 const ANSWER_DIVERGED: &str = "a remote tab must answer the host's question as the host's tab does";
 const NEVER_LANDED: &str = "the host never said whether the question was open";
+const PERMISSION_REQUEST: &str = "remote-tab-permission";
+const LOCAL_COMMAND: &str = "alpha-tool run";
+const REMOTE_COMMAND: &str = "beta-tool run";
+const ANSWER_REFUSED: &str = "may not save a permission rule";
+const PROMPT_DIVERGED: &str =
+    "a remote tab must answer the host's permission prompt as the host's tab does";
 
 /// What a tab shows of its session from the handles it attached.
 fn sections(app: &App) -> String {
@@ -397,4 +404,166 @@ fn a_remote_tab_answers_the_hosts_question_as_its_tab_does() {
     );
     assert_eq!(remotely, locally, "{ANSWER_DIVERGED}");
     assert!(!shared, "{SHARED_LOCALLY}");
+}
+
+/// What `app`'s `answer` to the host's prompt for `command` showed and did: whether the call
+/// ran, the lifetimes of the rules it filed in the host's `permissions`, whether the prompt
+/// stayed, and what the tab flashed.
+fn permission_answered(
+    app: &mut App,
+    permissions: &Arc<PermissionManager>,
+    command: &str,
+    answer: PermissionAnswer,
+) -> (bool, Vec<PermissionLifetime>, bool, Option<String>) {
+    let filed = || {
+        permissions
+            .structured_rule_inventory()
+            .unwrap()
+            .into_iter()
+            .map(|record| record.rule.lifetime)
+            .collect::<Vec<_>>()
+    };
+    let before = filed();
+    let manager = Arc::clone(permissions);
+    let (event_tx, event_rx) = flume::unbounded();
+    let event_sender = EventSender::new(event_tx, app.run_id);
+    let (abandon, cancel) = CancelToken::new();
+    let input = serde_json::json!({"command": command});
+    let scopes = PermissionScopes::single(command.into());
+    let enforcing = smol::spawn(async move {
+        manager
+            .enforce(
+                &ToolKey::native(SHELL_TOOL_NAME),
+                &scopes,
+                &input,
+                &event_sender,
+                Some(&caudra_agent::AnswerBroker::default()),
+                PERMISSION_REQUEST,
+                &cancel,
+                None,
+            )
+            .await
+    });
+    let envelope = event_rx.recv_timeout(COUNTED_WITHIN).unwrap();
+    assert!(matches!(envelope.event, AgentEvent::PermissionRequest(_)));
+    app.finish_permission_jobs();
+    app.permission_prompt.open(
+        PERMISSION_REQUEST.into(),
+        ToolKey::native(SHELL_TOOL_NAME),
+        vec![command.into()],
+        None,
+    );
+    app.request_permission_answer(PermissionDecision {
+        request_id: PERMISSION_REQUEST.into(),
+        answer,
+    });
+    app.finish_permission_jobs();
+    let open = app.permission_prompt.is_open();
+    let flashed = app.status_bar.flash_text().map(String::from);
+    drop(abandon);
+    let ran = smol::block_on(enforcing).is_ok();
+    let mut rules = filed();
+    for lifetime in before {
+        if let Some(kept) = rules.iter().position(|rule| *rule == lifetime) {
+            rules.remove(kept);
+        }
+    }
+    (ran, rules, open, flashed)
+}
+
+#[test_case(PermissionAnswer::AllowOnce, true, true, &[] ; "allow_once")]
+#[test_case(PermissionAnswer::AllowSession, true, true, &[PermissionLifetime::Conversation] ; "allow_session")]
+#[test_case(PermissionAnswer::AllowAlwaysLocal, true, true, &[PermissionLifetime::Project] ; "allow_always_local")]
+#[test_case(PermissionAnswer::AllowAlwaysGlobal, true, true, &[PermissionLifetime::Global] ; "allow_always_global")]
+#[test_case(PermissionAnswer::Deny, true, false, &[] ; "deny")]
+#[test_case(PermissionAnswer::DenyWithGuidance(ANSWER_TEXT.into()), true, false, &[] ; "deny_with_guidance")]
+#[test_case(PermissionAnswer::DenyAlwaysLocal, true, false, &[PermissionLifetime::Project] ; "deny_always_local")]
+#[test_case(PermissionAnswer::DenyAlwaysGlobal, true, false, &[PermissionLifetime::Global] ; "deny_always_global")]
+#[test_case(PermissionAnswer::AllowAlwaysLocal, false, false, &[] ; "allow_always_unsaved")]
+#[test_case(PermissionAnswer::DenyAlwaysGlobal, false, false, &[] ; "deny_always_unsaved")]
+fn a_remote_tab_answers_the_hosts_permission_prompt_as_its_tab_does(
+    answer: PermissionAnswer,
+    persistent: bool,
+    ran: bool,
+    filed: &[PermissionLifetime],
+) {
+    let mut app = test_app();
+    if persistent {
+        app.permissions = Arc::new(PermissionManager::new_persistent_in(
+            PermissionsConfig::default(),
+            app.permissions.project_cwd(),
+            Arc::default(),
+            app.storage.clone(),
+        ));
+    }
+    let config = AgentConfig {
+        generate_titles: false,
+        summarize_memory: false,
+        ..AgentConfig::default()
+    };
+    let mut linked = Linked::open(&mut app, &config);
+    let permissions = Arc::clone(&app.permissions);
+
+    let locally = permission_answered(&mut app, &permissions, LOCAL_COMMAND, answer.clone());
+    let remotely =
+        permission_answered(&mut linked.remote_app, &permissions, REMOTE_COMMAND, answer);
+    let shared = Arc::ptr_eq(&linked.remote_app.permissions, &permissions);
+    linked.close();
+
+    let unsaved = (!persistent).then(|| PERMISSION_NOT_SAVED.to_owned());
+    assert_eq!(
+        locally,
+        (ran, filed.to_vec(), !persistent, unsaved),
+        "{PROMPT_DIVERGED}"
+    );
+    assert_eq!(remotely, locally, "{PROMPT_DIVERGED}");
+    assert!(!shared, "{SHARED_LOCALLY}");
+}
+
+/// A host that refuses an answer, as one does a rule its link may not file, leaves the remote
+/// tab's prompt as a rule the tab could not save leaves it, and closes one for a single call or
+/// for a request the host no longer holds, as the tab closes one its manager no longer holds.
+#[test_case(PermissionAnswer::AllowAlwaysLocal, true, true ; "an_allow_rule")]
+#[test_case(PermissionAnswer::DenyAlwaysGlobal, true, true ; "a_deny_rule")]
+#[test_case(PermissionAnswer::AllowOnce, true, false ; "a_single_call")]
+#[test_case(PermissionAnswer::AllowAlwaysLocal, false, false ; "a_request_gone")]
+fn a_remote_tab_shows_an_answer_its_host_did_not_take_as_its_tab_does(
+    answer: PermissionAnswer,
+    refused: bool,
+    kept: bool,
+) {
+    let mut app = test_app();
+    let (control, session) = SessionController::channel(ControlCapabilities::all());
+    app.session_runtime = Some(Arc::new(control));
+    app.runtime_in_process = false;
+    app.permission_prompt.open(
+        PERMISSION_REQUEST.into(),
+        ToolKey::native(SHELL_TOOL_NAME),
+        vec![REMOTE_COMMAND.into()],
+        None,
+    );
+    let host = std::thread::spawn(move || {
+        let Ok(SessionRequest::Command(SessionCommand::PermissionAnswer { reply, .. })) =
+            session.recv()
+        else {
+            panic!("{UNASKED}");
+        };
+        reply.send(match refused {
+            true => Err(ControlError::Failed(ANSWER_REFUSED.into())),
+            false => Ok(false),
+        });
+    });
+
+    app.request_permission_answer(PermissionDecision {
+        request_id: PERMISSION_REQUEST.into(),
+        answer,
+    });
+    app.finish_permission_jobs();
+    host.join().unwrap();
+
+    assert_eq!(
+        (app.status_bar.flash_text(), app.permission_prompt.is_open()),
+        (kept.then_some(PERMISSION_NOT_SAVED), kept),
+        "{PROMPT_DIVERGED}"
+    );
 }

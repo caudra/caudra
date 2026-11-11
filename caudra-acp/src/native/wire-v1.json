@@ -56,6 +56,7 @@
     { "type": "cancel_run", "run_id": 3 },
     { "type": "set_title", "title": "A title" },
     { "type": "answer", "request_id": "request-1", "payload": "{}" },
+    { "type": "permission_answer", "request_id": "permission-1", "answer": { "type": "allow_option", "option_id": "git-status", "lifetime": "global" } },
     { "type": "reload_settings" },
     { "type": "commit_selection", "spec": "anthropic/claude", "thinking": "high", "fast": false },
     { "type": "mcp", "command": { "type": "toggle", "server": "docs", "enabled": true } },
@@ -314,6 +315,23 @@
   "WireTaskOperation": [
     "kill",
     "promote"
+  ],
+  "WirePermissionAnswer": [
+    { "type": "allow_once" },
+    { "type": "allow_session" },
+    { "type": "allow_always_local" },
+    { "type": "allow_always_global" },
+    { "type": "allow_option", "option_id": "git-status", "lifetime": "project" },
+    { "type": "allow_composed", "rows": [null, { "grant": { "type": "offered", "option_id": "git-status" }, "lifetime": "once" }, { "grant": { "type": "written", "pattern": "git status *" }, "lifetime": "conversation" }, { "grant": { "type": "pattern", "option_id": "git-status", "definition": { "version": 1, "name": "Observed command pattern", "context": { "tool_identity": "native/shell/v1", "executable_identity": "/bin/git", "effective_workdir": "/project", "path_binding": "local/project", "analysis_version": "static/v1" }, "argv": [{ "kind": "exact", "value": "git", "role": "executable" }, { "kind": "slot", "id": "1", "role": "data" }], "slots": [{ "id": "1", "label": "<pattern1>", "domain": { "kind": "exact", "value": "status" }, "option_like": "reject" }], "combinations": { "kind": "independent" } } }, "lifetime": "global" }] },
+    { "type": "deny" },
+    { "type": "deny_with_guidance", "guidance": "use the read tool instead" },
+    { "type": "deny_always_local" },
+    { "type": "deny_always_global" }
+  ],
+  "WireRowGrant": [
+    { "type": "offered", "option_id": "git-status" },
+    { "type": "written", "pattern": "git status *" },
+    { "type": "pattern", "option_id": "git-status", "definition": { "version": 1, "name": "Observed command pattern", "context": { "tool_identity": "native/shell/v1", "executable_identity": "/bin/git", "effective_workdir": "/project", "path_binding": "local/project", "analysis_version": "static/v1" }, "argv": [{ "kind": "exact", "value": "git", "role": "executable" }, { "kind": "slot", "id": "1", "role": "data" }], "slots": [{ "id": "1", "label": "<pattern1>", "domain": { "kind": "exact", "value": "status" }, "option_like": "reject" }], "combinations": { "kind": "independent" } } }
   ],
   "WireDocument": [
     { "url": "media://brief.pdf", "filename": "brief.pdf", "page_count": 2, "data": "JVBERi0xLjQ=" },

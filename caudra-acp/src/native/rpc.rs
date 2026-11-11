@@ -16,7 +16,9 @@ use caudra_agent::native::{
     Project, WireBoundPrefix, WireContextSnapshot, WireSelectedMode, WireSubagentHistory,
     WireTranscriptChunk, WireTranscriptRef, WireValueChunk, WireValueRef,
 };
-use caudra_agent::permissions::PermissionRequest;
+use caudra_agent::permissions::{
+    ComposedRow, PermissionAnswer, PermissionRequest, PermissionRowGrant,
+};
 use caudra_agent::session::changes::{ConversationMove, RestoreReport};
 use caudra_agent::session::control::{
     AsideAdmission, AsideRefusal, CancelOutcome, ControlError, ForkDraft, GoalAdmission,
@@ -33,6 +35,8 @@ use caudra_config::CacheWarmingMode;
 use caudra_providers::{Billing, DocumentSource, ImageSource, TokenUsage};
 use caudra_storage::autopilot::{AutopilotStopper, DecisionOutcome};
 use caudra_storage::id::CaudraId;
+use caudra_storage::permission_patterns::PatternDefinition;
+use caudra_storage::permission_state::PermissionLifetime;
 use caudra_storage::sessions::{PendingConversationRevert, StoredMode, StoredSubagentTaskSpec};
 use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowResponse};
 use serde::{Deserialize, Serialize};
@@ -162,6 +166,140 @@ impl From<WireTaskOperation> for TaskOperation {
     }
 }
 
+/// A controller's answer to a permission request, as the host's own prompt gives it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
+pub enum WirePermissionAnswer {
+    AllowOnce,
+    AllowSession,
+    AllowAlwaysLocal,
+    AllowAlwaysGlobal,
+    AllowOption {
+        option_id: String,
+        lifetime: PermissionLifetime,
+    },
+    AllowComposed {
+        rows: Vec<Option<WireComposedRow>>,
+    },
+    Deny,
+    DenyWithGuidance {
+        guidance: String,
+    },
+    DenyAlwaysLocal,
+    DenyAlwaysGlobal,
+}
+
+/// One remembered row of a composed answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireComposedRow {
+    pub grant: WireRowGrant,
+    pub lifetime: PermissionLifetime,
+}
+
+/// What one resource row of a composed answer grants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
+pub enum WireRowGrant {
+    Offered {
+        option_id: String,
+    },
+    Written {
+        pattern: String,
+    },
+    Pattern {
+        option_id: String,
+        definition: Box<PatternDefinition>,
+    },
+}
+
+impl From<PermissionAnswer> for WirePermissionAnswer {
+    fn from(answer: PermissionAnswer) -> Self {
+        match answer {
+            PermissionAnswer::AllowOnce => Self::AllowOnce,
+            PermissionAnswer::AllowSession => Self::AllowSession,
+            PermissionAnswer::AllowAlwaysLocal => Self::AllowAlwaysLocal,
+            PermissionAnswer::AllowAlwaysGlobal => Self::AllowAlwaysGlobal,
+            PermissionAnswer::AllowOption {
+                option_id,
+                lifetime,
+            } => Self::AllowOption {
+                option_id,
+                lifetime,
+            },
+            PermissionAnswer::AllowComposed { rows } => Self::AllowComposed {
+                rows: rows.into_iter().map(|row| row.map(Into::into)).collect(),
+            },
+            PermissionAnswer::Deny => Self::Deny,
+            PermissionAnswer::DenyWithGuidance(guidance) => Self::DenyWithGuidance { guidance },
+            PermissionAnswer::DenyAlwaysLocal => Self::DenyAlwaysLocal,
+            PermissionAnswer::DenyAlwaysGlobal => Self::DenyAlwaysGlobal,
+        }
+    }
+}
+
+impl From<WirePermissionAnswer> for PermissionAnswer {
+    fn from(answer: WirePermissionAnswer) -> Self {
+        match answer {
+            WirePermissionAnswer::AllowOnce => Self::AllowOnce,
+            WirePermissionAnswer::AllowSession => Self::AllowSession,
+            WirePermissionAnswer::AllowAlwaysLocal => Self::AllowAlwaysLocal,
+            WirePermissionAnswer::AllowAlwaysGlobal => Self::AllowAlwaysGlobal,
+            WirePermissionAnswer::AllowOption {
+                option_id,
+                lifetime,
+            } => Self::AllowOption {
+                option_id,
+                lifetime,
+            },
+            WirePermissionAnswer::AllowComposed { rows } => Self::AllowComposed {
+                rows: rows.into_iter().map(|row| row.map(Into::into)).collect(),
+            },
+            WirePermissionAnswer::Deny => Self::Deny,
+            WirePermissionAnswer::DenyWithGuidance { guidance } => Self::DenyWithGuidance(guidance),
+            WirePermissionAnswer::DenyAlwaysLocal => Self::DenyAlwaysLocal,
+            WirePermissionAnswer::DenyAlwaysGlobal => Self::DenyAlwaysGlobal,
+        }
+    }
+}
+
+impl From<ComposedRow> for WireComposedRow {
+    fn from(row: ComposedRow) -> Self {
+        let ComposedRow { grant, lifetime } = row;
+        let grant = match grant {
+            PermissionRowGrant::Offered(option_id) => WireRowGrant::Offered { option_id },
+            PermissionRowGrant::Written(pattern) => WireRowGrant::Written { pattern },
+            PermissionRowGrant::Pattern {
+                option_id,
+                definition,
+            } => WireRowGrant::Pattern {
+                option_id,
+                definition,
+            },
+        };
+        Self { grant, lifetime }
+    }
+}
+
+impl From<WireComposedRow> for ComposedRow {
+    fn from(row: WireComposedRow) -> Self {
+        let WireComposedRow { grant, lifetime } = row;
+        let grant = match grant {
+            WireRowGrant::Offered { option_id } => PermissionRowGrant::Offered(option_id),
+            WireRowGrant::Written { pattern } => PermissionRowGrant::Written(pattern),
+            WireRowGrant::Pattern {
+                option_id,
+                definition,
+            } => PermissionRowGrant::Pattern {
+                option_id,
+                definition,
+            },
+        };
+        Self { grant, lifetime }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
@@ -252,6 +390,10 @@ pub enum WireOperation {
     Answer {
         request_id: String,
         payload: String,
+    },
+    PermissionAnswer {
+        request_id: String,
+        answer: WirePermissionAnswer,
     },
     /// Has the session take up the host's settings as they stand.
     ReloadSettings,

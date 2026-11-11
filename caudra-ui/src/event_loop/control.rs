@@ -800,6 +800,7 @@ impl SessionRuntime {
                     .forward(SessionCommand::ReloadSettings { settings, reply });
             }
             command @ (SessionCommand::Answer { .. }
+            | SessionCommand::PermissionAnswer { .. }
             | SessionCommand::Mcp { .. }
             | SessionCommand::ClientSpend(_)) => {
                 self.handles.forward(command);

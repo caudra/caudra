@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use caudra_agent::agent::aside::AsideQuestion;
 use caudra_agent::context::ContextKey;
 use caudra_agent::native::WireSelectedMode;
+use caudra_agent::permissions::PermissionAnswer;
 use caudra_agent::session::control::{
     AgentCommand, AsideAsk, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
     CancelTarget, ClientImplement, ClientSpend, ControlError, ControlReply, Controller,
@@ -52,6 +53,9 @@ pub const RESUME_WORKFLOW: &str = "Resuming workflow run";
 pub const TRUST_WORKFLOW: &str = "Trusting workflow";
 pub const ARM_AUTOMATION: &str = "Arming automation";
 pub const TRUST_AUTOMATION: &str = "Trusting automation";
+/// What an answer that files a permission rule on the host does, held to the link's policy as
+/// what runs code is: the rule lets code run there unasked.
+pub const SAVE_PERMISSION_RULE: &str = "Saving a permission rule";
 
 /// What the host resolves a request's intent into, from its own config and workspace.
 pub type Resolving<T> = BoxFuture<'static, Result<T, String>>;
@@ -572,6 +576,24 @@ impl HostRpc {
                     |reply| SessionCommand::Answer {
                         request_id,
                         payload,
+                        by,
+                        reply,
+                    },
+                    flag,
+                )
+            }
+            WireOperation::PermissionAnswer { request_id, answer } => {
+                let answer = PermissionAnswer::from(answer);
+                if answer.writes_rule() {
+                    self.admit_code(Some(SAVE_PERMISSION_RULE.to_owned()))?;
+                }
+                let by = Answerer::Controller {
+                    label: self.controller.label.clone(),
+                };
+                self.ask(
+                    |reply| SessionCommand::PermissionAnswer {
+                        request_id,
+                        answer,
                         by,
                         reply,
                     },
@@ -1107,13 +1129,18 @@ mod tests {
     use caudra_agent::session::session_queue::SessionQueue;
 
     use super::*;
-    use crate::native::rpc::{WireRestoreMode, WireTaskOperation, WireTaskTarget};
+    use caudra_storage::permission_state::PermissionLifetime;
+
+    use crate::native::rpc::{
+        WireComposedRow, WirePermissionAnswer, WireRestoreMode, WireRowGrant, WireTaskOperation,
+        WireTaskTarget,
+    };
     use crate::native::{OperationLedger, Settled};
     use crate::policy::RUNS_CODE;
     use crate::test_support::OFFLINE_SPEC;
     use caudra_agent::native::{WireValueChunk, WireValueRef};
 
-    const SESSION_COMMANDS: usize = 32;
+    const SESSION_COMMANDS: usize = 33;
     const QUEUE_REQUESTS: usize = 15;
     const GENERATION: u64 = 3;
     const CONTROLLER_LABEL: &str = "remote laptop";
@@ -1237,6 +1264,10 @@ mod tests {
             Kind::Answer => Row::Remote(Op::Answer {
                 request_id: TASK.into(),
                 payload: PROMPT.into(),
+            }),
+            Kind::PermissionAnswer => Row::Remote(Op::PermissionAnswer {
+                request_id: TASK.into(),
+                answer: WirePermissionAnswer::AllowOnce,
             }),
             Kind::ReloadSettings => Row::Remote(Op::ReloadSettings),
             Kind::CommitSelection => Row::Remote(Op::CommitSelection {
@@ -1551,7 +1582,8 @@ mod tests {
                 SessionCommand::RunLearner { reply } => reply.send(Ok(true)),
                 SessionCommand::SwitchTask { reply, .. } => reply.send(Ok(TaskSwitched::Live)),
                 SessionCommand::CancelRun { reply, .. } => reply.send(Ok(CancelOutcome::Idle)),
-                SessionCommand::Answer { by, reply, .. } => {
+                SessionCommand::Answer { by, reply, .. }
+                | SessionCommand::PermissionAnswer { by, reply, .. } => {
                     assert_eq!(by, Answerer::Controller { label });
                     reply.send(Ok(true));
                 }
@@ -2239,6 +2271,94 @@ mod tests {
                 })
             );
             assert!(reached, "{OTHER_REQUEST}");
+        });
+    }
+
+    fn permission_answer(answer: WirePermissionAnswer) -> WireOperation {
+        WireOperation::PermissionAnswer {
+            request_id: TASK.into(),
+            answer,
+        }
+    }
+
+    fn option_for(lifetime: PermissionLifetime) -> WirePermissionAnswer {
+        WirePermissionAnswer::AllowOption {
+            option_id: NAME.into(),
+            lifetime,
+        }
+    }
+
+    fn composed_for(lifetime: PermissionLifetime) -> WirePermissionAnswer {
+        WirePermissionAnswer::AllowComposed {
+            rows: vec![
+                None,
+                Some(WireComposedRow {
+                    grant: WireRowGrant::Offered {
+                        option_id: NAME.into(),
+                    },
+                    lifetime,
+                }),
+            ],
+        }
+    }
+
+    /// A link whose policy keeps its sessions asking before they run shell commands answers a
+    /// permission request only for the call or the conversation, and a denial always: a rule
+    /// filed on the host lets code run there unasked.
+    #[test_case(WirePermissionAnswer::AllowOnce, false ; "allow_once")]
+    #[test_case(WirePermissionAnswer::AllowSession, false ; "allow_session")]
+    #[test_case(WirePermissionAnswer::Deny, false ; "deny")]
+    #[test_case(WirePermissionAnswer::DenyWithGuidance { guidance: PROMPT.into() }, false ; "deny_with_guidance")]
+    #[test_case(option_for(PermissionLifetime::Conversation), false ; "option_for_the_conversation")]
+    #[test_case(composed_for(PermissionLifetime::Once), false ; "composed_for_the_call")]
+    #[test_case(WirePermissionAnswer::AllowAlwaysLocal, true ; "allow_always_local")]
+    #[test_case(WirePermissionAnswer::AllowAlwaysGlobal, true ; "allow_always_global")]
+    #[test_case(WirePermissionAnswer::DenyAlwaysLocal, true ; "deny_always_local")]
+    #[test_case(WirePermissionAnswer::DenyAlwaysGlobal, true ; "deny_always_global")]
+    #[test_case(option_for(PermissionLifetime::Project), true ; "option_for_the_project")]
+    #[test_case(composed_for(PermissionLifetime::Global), true ; "composed_for_every_project")]
+    fn a_capped_link_files_no_permission_rule(answer: WirePermissionAnswer, files_rule: bool) {
+        smol::block_on(async {
+            let expected = PermissionAnswer::from(answer.clone());
+            let answered = Ok(WireOutcome::Flag { value: true });
+            let reached = |request: SessionRequest| {
+                let SessionRequest::Command(SessionCommand::PermissionAnswer {
+                    answer, reply, ..
+                }) = request
+                else {
+                    panic!("{OTHER_REQUEST}");
+                };
+                reply.send(Ok(true));
+                answer
+            };
+            let mut capped_reached = None;
+            let capped = match files_rule {
+                true => refused(&Host::linked(true), permission_answer(answer.clone())).await,
+                false => {
+                    requested(
+                        &Host::linked(true),
+                        permission_answer(answer.clone()),
+                        |request| capped_reached = Some(reached(request)),
+                    )
+                    .await
+                }
+            };
+            let mut uncapped_reached = None;
+            let uncapped = requested(&Host::new(), permission_answer(answer), |request| {
+                uncapped_reached = Some(reached(request));
+            })
+            .await;
+
+            let expected_capped = match files_rule {
+                true => Err(WireControlError::Refused {
+                    message: format!("{SAVE_PERMISSION_RULE} {RUNS_CODE}"),
+                }),
+                false => answered.clone(),
+            };
+            assert_eq!(capped, expected_capped);
+            assert_eq!(capped_reached, (!files_rule).then(|| expected.clone()));
+            assert_eq!(uncapped, answered);
+            assert_eq!(uncapped_reached, Some(expected));
         });
     }
 

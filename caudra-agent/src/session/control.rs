@@ -32,6 +32,7 @@ use crate::agent::aside::{AsideQuestion, AsideReply, catch_up_question};
 use crate::automation::handle::AutomationHandle;
 use crate::background::{BackgroundTasks, MAX_REQUEST_BYTES};
 use crate::headless::{GuideError, RewindError, TitleError};
+use crate::permissions::PermissionAnswer;
 use crate::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
 use crate::remote_project_context::RemoteProjectContext;
 use crate::session::changes::RestoreReport;
@@ -927,6 +928,14 @@ pub enum SessionCommand {
         by: Answerer,
         reply: ControlReply<bool>,
     },
+    /// Answers the permission request `request_id` names. False when no such request waits,
+    /// an error when it waits on and the answer could not be filed.
+    PermissionAnswer {
+        request_id: String,
+        answer: PermissionAnswer,
+        by: Answerer,
+        reply: ControlReply<bool>,
+    },
     ReloadSettings {
         settings: Box<SessionSettings>,
         reply: ControlReply<()>,
@@ -1207,7 +1216,7 @@ impl SessionCommand {
             Self::Run { command, .. } => command.capability(),
             Self::CancelRun { .. } => UnsupportedControl::CancelRun,
             Self::SetTitle { .. } => UnsupportedControl::Title,
-            Self::Answer { .. } => UnsupportedControl::Answer,
+            Self::Answer { .. } | Self::PermissionAnswer { .. } => UnsupportedControl::Answer,
             Self::ReloadSettings { .. } => UnsupportedControl::ReloadSettings,
             Self::Mcp { .. } => UnsupportedControl::Mcp,
             Self::AutomationSignal { .. } => UnsupportedControl::Automation,
@@ -1247,7 +1256,9 @@ impl SessionCommand {
             | Self::AutomationSignal { reply, .. }
             | Self::Vacate { reply, .. }
             | Self::SaveClientState { reply, .. } => reply.send(Err(error)),
-            Self::Answer { reply, .. } | Self::RunLearner { reply } => reply.send(Err(error)),
+            Self::Answer { reply, .. }
+            | Self::PermissionAnswer { reply, .. }
+            | Self::RunLearner { reply } => reply.send(Err(error)),
             Self::Query { reply, .. } => reply.send(Err(error)),
             Self::ClientSpend(_) => {}
         }

@@ -12,12 +12,14 @@ use caudra_agent::permissions::editor::{
     TemplateSource,
 };
 use caudra_agent::permissions::{
-    ActivePolicyRule, PermissionAnswer, PermissionManager, PermissionProjectFilter,
-    PermissionResourceAccess, PermissionResourceKind, PermissionRuleRecord,
-    VerifiedLocalSourceLocator,
+    ActivePolicyRule, PERMISSION_NOT_SAVED, PermissionAnswer, PermissionManager,
+    PermissionProjectFilter, PermissionResourceAccess, PermissionResourceKind,
+    PermissionRuleRecord, VerifiedLocalSourceLocator,
 };
+use caudra_agent::session::control::{ControlError, ControlReply, SessionCommand, SessionControl};
 use caudra_agent::session::persist::{PermissionMutationWriter, SessionWriter};
 use caudra_agent::tools::ToolFilter;
+use caudra_agent::types::Answerer;
 use caudra_config::PermissionReviewCandidate;
 use caudra_providers::Model;
 use caudra_storage::StateDir;
@@ -1095,12 +1097,18 @@ impl App {
             self.resolve_permission_prompt(&decision.request_id);
             return;
         }
-        let pending = if Arc::ptr_eq(&manager, &self.permissions) {
-            self.session_pending_request(&decision.request_id)
-        } else {
-            manager.pending_request(&decision.request_id)
-        };
-        if pending.is_none() {
+        let session_owned = Arc::ptr_eq(&manager, &self.permissions);
+        let elsewhere = self
+            .session_runtime
+            .clone()
+            .filter(|_| session_owned && !self.runtime_in_process);
+        let pending = elsewhere.is_some()
+            || if session_owned {
+                self.session_pending_request(&decision.request_id).is_some()
+            } else {
+                manager.pending_request(&decision.request_id).is_some()
+            };
+        if !pending {
             self.resolve_permission_prompt(&decision.request_id);
             return;
         }
@@ -1131,9 +1139,16 @@ impl App {
                     | PermissionAnswer::Deny
                     | PermissionAnswer::DenyWithGuidance(_)
             );
-            let accepted = manager.answer(&decision.request_id, decision.answer)
-                || transient
-                || manager.pending_request(&decision.request_id).is_none();
+            let request_id = decision.request_id.clone();
+            let accepted = match elsewhere {
+                Some(runtime) => answer_elsewhere(runtime.as_ref(), request_id, decision.answer)
+                    .unwrap_or(transient),
+                None => {
+                    manager.answer(&request_id, decision.answer)
+                        || transient
+                        || manager.pending_request(&request_id).is_none()
+                }
+            };
             Ok(PermissionReply::Answered {
                 request: decision.request_id,
                 accepted,
@@ -1461,7 +1476,7 @@ impl App {
                 if accepted {
                     self.resolve_permission_prompt(&request);
                 } else {
-                    self.flash("Could not save permission decision".into());
+                    self.flash(PERMISSION_NOT_SAVED.into());
                 }
             }
             Ok(PermissionReply::Refreshed(changed)) => {
@@ -1477,6 +1492,30 @@ impl App {
         }
         Dirty::YES
     }
+}
+
+/// Answers a permission request of a runtime in another process, waiting for it to say whether
+/// it took the answer: true too when the request no longer waits, as the tab's own manager
+/// counts it.
+fn answer_elsewhere(
+    runtime: &dyn SessionControl,
+    request_id: String,
+    answer: PermissionAnswer,
+) -> Result<bool, ControlError> {
+    let (reply, answered) = ControlReply::channel();
+    runtime.request(
+        SessionCommand::PermissionAnswer {
+            request_id,
+            answer,
+            by: Answerer::User,
+            reply,
+        }
+        .into(),
+    )?;
+    answered
+        .recv()
+        .unwrap_or(Err(ControlError::Closed))
+        .map(|_| true)
 }
 
 #[cfg(test)]

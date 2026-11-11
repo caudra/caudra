@@ -340,19 +340,36 @@ impl Requests {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
+    use crate::native::rpc::WirePermissionAnswer;
 
     const RESENT: &str = "a request whose channel ended must never be sent again";
+    const REQUEST_ID: &str = "request-1";
 
-    #[test]
-    fn a_request_the_channel_ended_under_has_an_unknown_outcome_and_is_never_resent() {
+    fn permission_answer() -> WireOperation {
+        WireOperation::PermissionAnswer {
+            request_id: REQUEST_ID.into(),
+            answer: WirePermissionAnswer::AllowAlwaysGlobal,
+        }
+    }
+
+    #[test_case(WireOperation::Compact ; "compact")]
+    #[test_case(WireOperation::CancelRun { run_id: Some(1) } ; "cancel_run")]
+    #[test_case(WireOperation::Answer { request_id: REQUEST_ID.into(), payload: String::new() } ; "answer")]
+    #[test_case(permission_answer() ; "permission_answer")]
+    #[test_case(WireOperation::SwitchConversation { task_id: None, model: None, thinking: None } ; "switch_conversation")]
+    fn a_request_the_channel_ended_under_has_an_unknown_outcome_and_is_never_resent(
+        operation: WireOperation,
+    ) {
         let (requests, sent) = Requests::unserved();
-        let asking = requests.submit(WireOperation::Compact).unwrap();
+        let asking = requests.submit(operation.clone()).unwrap();
         let first = sent.try_recv().unwrap();
 
         requests.ended();
         let outcome = smol::block_on(smol::future::poll_once(asking.outcome()));
-        let after = requests.submit(WireOperation::Compact).err();
+        let after = requests.submit(operation).err();
 
         assert!(
             matches!(outcome, Some(Err(ControlError::OutcomeUnknown { op })) if op == first.op.0),

@@ -51,7 +51,7 @@ use crate::cancel::{CancelMap, CancelToken};
 use crate::context::ContextStore;
 use crate::learning::LearnerHandle;
 use crate::native::TabReportChannels;
-use crate::permissions::PermissionManager;
+use crate::permissions::{PERMISSION_NOT_SAVED, PermissionAnswer, PermissionManager};
 use crate::restart::{HeldNotice, RestoredInterruption};
 #[cfg(debug_assertions)]
 use crate::session::BtwPrompt;
@@ -95,7 +95,7 @@ use crate::session_fork::BeforePrompt;
 #[cfg(debug_assertions)]
 use crate::tools::PathLocks;
 use crate::tools::native::plan::PlanTarget;
-use crate::types::BACKGROUND_EVENT_RUN_ID;
+use crate::types::{Answerer, BACKGROUND_EVENT_RUN_ID};
 use crate::workflow::WorkflowHandle;
 #[cfg(debug_assertions)]
 use crate::{AgentConfig, SharedHistory, SubagentHistoryStore};
@@ -104,6 +104,23 @@ use crate::{
     EventSender, GoalHandle, GuidanceOrigin, McpHandle, PromptAdmission, QueueItemId, Replacement,
     SettingsChange, TaskCard, ThinkingConfig,
 };
+
+/// A controller's answer to the permission request `request_id`: true once answered, false when
+/// no such request waits, an error when it waits on and the answer could not be filed.
+fn answer_permission(
+    permissions: &PermissionManager,
+    request_id: &str,
+    answer: PermissionAnswer,
+    by: Answerer,
+) -> Result<bool, ControlError> {
+    if permissions.answer_as(request_id, answer, by) {
+        return Ok(true);
+    }
+    match permissions.pending_request(request_id) {
+        Some(_) => Err(ControlError::Failed(PERMISSION_NOT_SAVED.to_owned())),
+        None => Ok(false),
+    }
+}
 
 /// Moves within a session's remote workspace, each resolved from where the workspace stands
 /// when it is asked, as `cd` resolves one.
@@ -621,6 +638,17 @@ impl InteractiveHandle {
             } => {
                 reply.send(Ok(self.answers.answer_as(&request_id, payload, by)));
             }
+            SessionCommand::PermissionAnswer {
+                request_id,
+                answer,
+                by,
+                reply,
+            } => reply.send(answer_permission(
+                &self.permissions,
+                &request_id,
+                answer,
+                by,
+            )),
             SessionCommand::SetModel { spec, reply } => {
                 let selecting = self.select_model(&spec);
                 let keeping = self.keep_pick();

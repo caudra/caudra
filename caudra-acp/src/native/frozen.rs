@@ -17,9 +17,9 @@ use super::rpc::{
     WireAgentCommand, WireAsideAdmission, WireAsideKind, WireAsideRefusal, WireAutomationSignal,
     WireAutopilotRequest, WireCancelOutcome, WireChunk, WireControlError, WireDocument,
     WireGoalAdmission, WireHold, WireMcpCommand, WireOperation, WireOperationStatus, WireOutcome,
-    WireQuery, WireQueryAnswer, WireQueueOutcome, WireQueueRefusal, WireRead, WireReply,
-    WireRequest, WireRestoreMode, WireRestoreOutcome, WireRestoreRefusal, WireTaskGuideState,
-    WireTaskOperation, WireTaskSwitched, WireTaskTarget, WireTransition,
+    WirePermissionAnswer, WireQuery, WireQueryAnswer, WireQueueOutcome, WireQueueRefusal, WireRead,
+    WireReply, WireRequest, WireRestoreMode, WireRestoreOutcome, WireRestoreRefusal, WireRowGrant,
+    WireTaskGuideState, WireTaskOperation, WireTaskSwitched, WireTaskTarget, WireTransition,
 };
 
 const FROZEN: &str = include_str!("wire-v1.json");
@@ -107,6 +107,8 @@ fn the_frozen_samples_are_this_versions() {
 #[test_case(reads_back::<WireDocument>, "WireDocument" ; "wire_document")]
 #[test_case(reads_back::<WireTaskTarget>, "WireTaskTarget" ; "wire_task_target")]
 #[test_case(every_variant::<WireTaskOperation>, "WireTaskOperation" ; "wire_task_operation")]
+#[test_case(every_variant::<WirePermissionAnswer>, "WirePermissionAnswer" ; "wire_permission_answer")]
+#[test_case(every_variant::<WireRowGrant>, "WireRowGrant" ; "wire_row_grant")]
 #[test_case(every_contract_variant::<WorkflowRequest>, "WorkflowRequest" ; "workflow_request")]
 #[test_case(every_contract_variant::<WorkflowResponse>, "WorkflowResponse" ; "workflow_response")]
 #[test_case(every_contract_variant::<WorkflowError>, "WorkflowError" ; "workflow_error")]

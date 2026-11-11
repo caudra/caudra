@@ -9,6 +9,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use caudra_agent::context::ContextKey;
 use caudra_agent::native::{Project, TRANSCRIPT_CHUNK_ITEMS};
+use caudra_agent::permissions::PermissionAnswer;
 use caudra_agent::session::control::{
     AgentCommand, AsideRequest, AutopilotRequest, CancelTarget, ControlError, ControlReply,
     Controller, GoalRequest, LiveCommand, QueuePrompt, QueueRequest, Restored, SessionCommand,
@@ -549,6 +550,7 @@ fn a_remote_tab_whose_channel_dropped_closes_asks_nothing_more_and_is_never_serv
 #[test_case(|control, _| answer(control, |reply| SessionCommand::SwitchConversation { task_id: None, model: None, thinking: Some(ThinkingConfig::Off.to_string()), reply }) ; "switch_conversation")]
 #[test_case(|control, _| answer(control, |reply| SessionCommand::Queue(QueueRequest::Pause { paused: true, reply })) ; "queue")]
 #[test_case(|control, _| answer(control, |reply| SessionCommand::Answer { request_id: NOT_A_SERVER.into(), payload: SAID.into(), by: Answerer::User, reply }) ; "answer")]
+#[test_case(|control, _| answer(control, |reply| SessionCommand::PermissionAnswer { request_id: NOT_A_SERVER.into(), answer: PermissionAnswer::AllowOnce, by: Answerer::User, reply }) ; "permission_answer")]
 #[test_case(|control, _| answer(control, |reply| SessionCommand::Mcp { command: McpCommand::Reconnect { server: NOT_A_SERVER.into() }, reply }) ; "mcp")]
 #[test_case(|control, _| answer(control, |reply| SessionCommand::AutomationSignal { signal: SessionSignal::HumanInput, reply }) ; "automation_signal")]
 #[test_case(|control, _| asked(control, |reply| SessionRequest::Task { target: no_task(), operation: TaskOperation::Kill, reply }) ; "task")]

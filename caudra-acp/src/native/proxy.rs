@@ -269,6 +269,19 @@ impl RemoteControl {
                 reply,
                 flag,
             ),
+            SessionCommand::PermissionAnswer {
+                request_id,
+                answer,
+                reply,
+                ..
+            } => self.ask(
+                Ok(Op::PermissionAnswer {
+                    request_id,
+                    answer: answer.into(),
+                }),
+                reply,
+                flag,
+            ),
             SessionCommand::ReloadSettings { reply, .. } => {
                 self.ask(Ok(Op::ReloadSettings), reply, done)
             }
