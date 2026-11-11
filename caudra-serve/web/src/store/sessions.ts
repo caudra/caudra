@@ -1,8 +1,9 @@
+import { z } from "zod"
 import type { StateCreator } from "zustand/vanilla"
 
-import { nodeOf, type NodeId } from "@/lib/node"
+import { nodeIdSchema, nodeOf, type NodeId } from "@/lib/node"
 import { undoToast } from "@/lib/toast"
-import type { SessionGroup } from "@/projects/api"
+import { projectGroup, worktreeGroup, type SessionGroup } from "@/projects/api"
 import {
   sessionsApi,
   type HeldSession,
@@ -14,7 +15,25 @@ import {
 import { pinOrder } from "@/sessions/organization"
 import { renameSession } from "@/sessions/rename"
 import type { AppState } from "@/store"
+import { projectsOf } from "@/store/projects"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
+
+export const GROUP_KEY = "caudra-picked-project"
+const groupSchema = z.object({
+  root: z.string(),
+  sessions: z.string(),
+  node: nodeIdSchema.optional(),
+  instance: z.string().optional(),
+})
+
+/** The row this browser last picked. */
+function storedGroup(storage: TokenStorage): SessionGroup | null {
+  try {
+    return groupSchema.parse(JSON.parse(storage.getItem(GROUP_KEY) ?? "null"))
+  } catch {
+    return null
+  }
+}
 
 /** How long a told change waits for the changes after it, so a burst of
  * them lists the sessions once. */
@@ -69,7 +88,12 @@ export interface SessionsState {
   /** Lists every project's newest sessions for the `ids` no list showed,
    * once for each. */
   learnSessions: (ids: string[]) => Promise<void>
+  /** Lists the sessions of `group`, which this browser picks again when
+   * the page next loads. */
   pickProject: (group: SessionGroup | null) => void
+  /** Lists every project when the row picked on an earlier load is not
+   * among those `node` now lists. */
+  projectsListed: (node: NodeId) => void
   refreshSessions: () => Promise<void>
   /** Lists the sessions again, once the burst of changes `node` told of
    * settled and no list is on its way, when the sidebar lists them. */
@@ -103,6 +127,9 @@ export function createSessionsSlice({ fetch, storage, setTimeout }: SessionsDeps
      * it continues. */
     let revision = 0
     let archiveRequest = 0
+    /** The row picked on an earlier load, until its node lists its projects
+     * or the user picks another. */
+    let restored = storedGroup(storage)
     let mutation: Promise<unknown> = Promise.resolve()
     function serialize<T>(run: () => Promise<T>): Promise<T> {
       const next = mutation
@@ -408,7 +435,7 @@ export function createSessionsSlice({ fetch, storage, setTimeout }: SessionsDeps
           }
           undoToast("Pinned sessions reordered", () => serialize(restore))
         }),
-      group: null,
+      group: restored,
       listed: null,
       nextCursor: null,
       held: {},
@@ -416,7 +443,20 @@ export function createSessionsSlice({ fetch, storage, setTimeout }: SessionsDeps
       search: null,
       known: {},
       learnSessions,
+      projectsListed: (node) => {
+        if (restored === null || nodeOf(restored) !== node) return
+        const { sessions, instance } = restored
+        restored = null
+        const rows = (projectsOf(get(), node) ?? []).flatMap((project) => [
+          projectGroup(project),
+          ...(project.worktrees ?? []).map(worktreeGroup),
+        ])
+        if (!rows.some((row) => row.sessions === sessions && row.instance === instance)) get().pickProject(null)
+      },
       pickProject: (group) => {
+        restored = null
+        if (group === null) storage.removeItem(GROUP_KEY)
+        else storage.setItem(GROUP_KEY, JSON.stringify(group))
         archiveRequest++
         showList({
           group,

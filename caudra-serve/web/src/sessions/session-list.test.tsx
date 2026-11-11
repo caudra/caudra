@@ -28,7 +28,7 @@ import { ARCHIVE_KEY, RENAME_KEY } from "@/sessions/session-row"
 import { titled, useOrganized, useTitleCount } from "@/sessions/use-organized"
 import { IN_TERMINAL, STOPPING, subagentsLabel } from "@/status/session-status"
 import type { SessionStatus } from "@/events/stream"
-import { createAppStore, SESSIONS_SETTLE_MS, StoreContext, type AppStore } from "@/store"
+import { createAppStore, GROUP_KEY, SESSIONS_SETTLE_MS, StoreContext, type AppStore, type TokenStorage } from "@/store"
 
 const HELD_PATH = heldPath()
 const SEARCH_PATH = searchPath()
@@ -96,14 +96,31 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
-function sessionsStore(answer: Answer, listSessions: ListSessions, setTimeout: SetTimeout = () => () => undefined) {
+/** A storage that outlives a store, as the browser's outlives a page. */
+function browserStorage(): TokenStorage {
+  const saved = new Map<string, string>()
+  return {
+    getItem: (key) => saved.get(key) ?? null,
+    setItem: (key, value) => void saved.set(key, value),
+    removeItem: (key) => void saved.delete(key),
+  }
+}
+
+const NO_STORAGE: TokenStorage = { getItem: () => null, setItem: () => undefined, removeItem: () => undefined }
+
+function sessionsStore(
+  answer: Answer,
+  listSessions: ListSessions,
+  setTimeout: SetTimeout = () => () => undefined,
+  storage = NO_STORAGE
+) {
   const fetched: string[] = []
   const store = createAppStore({
     fetch: (async (path: string, init?: RequestInit) => {
       fetched.push(path)
       return answer(path, init)
     }) as typeof globalThis.fetch,
-    storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    storage,
     openSocket: () => new Promise(() => undefined),
     route: { read: () => null, write: () => undefined },
     schedule: (flush) => queueMicrotask(flush),
@@ -320,6 +337,61 @@ test("picking a row lists every session the server groups under it, below its ro
   expect(new Set(sessions.map((session) => session.cwd))).toEqual(
     new Set([APP, `${APP}/src`, LINKED_APP])
   )
+})
+
+/** The projects that list `APP_GROUP`, as its main checkout. */
+const APP_TREE: Project[] = [
+  { id: "app", name: "App", root: APP, sessions: [], worktrees: [{ id: "app", root: APP, branch: "main", main: true, sessions: [] }] },
+]
+const UNLISTED_GROUP: SessionGroup = { root: DOCS, sessions: "/api/n/self/worktrees/docs/sessions" }
+
+test("a page that loads again lists the row picked before it, and every project once that was picked", async () => {
+  const storage = browserStorage()
+  const { sessions, answer } = groupedUnderApp(SHOWN_GROUPED)
+  const load = () => sessionsStore(answer, async () => onePage(NEWEST_FIRST), undefined, storage).store
+  load().getState().pickProject(APP_GROUP)
+
+  const again = load()
+  await again.getState().refreshSessions()
+  expect(again.getState().group).toEqual(APP_GROUP)
+  expect(again.getState().listed).toEqual(sessions)
+
+  again.getState().pickProject(null)
+  expect(load().getState().group).toBeNull()
+})
+
+test.each<[string, Project[], SessionGroup | null]>([
+  ["stays picked while its node lists it", APP_TREE, APP_GROUP],
+  ["gives way to every project once its node lists it no more", PROJECTS, null],
+])("a row picked before the page loaded %s", (_name, tree, group) => {
+  const storage = browserStorage()
+  storage.setItem(GROUP_KEY, JSON.stringify(APP_GROUP))
+  const { store } = sessionsStore(heldAnswer, async () => onePage(NEWEST_FIRST), undefined, storage)
+
+  store.getState().hearProjects(OTHER_NODE, [])
+  expect(store.getState().group).toEqual(APP_GROUP)
+  store.getState().hearProjects(SELF_NODE, tree)
+
+  expect(store.getState().group).toEqual(group)
+  expect(storage.getItem(GROUP_KEY)).toBe(group && JSON.stringify(group))
+})
+
+test("a row picked since the page loaded stays picked though its node does not list it", () => {
+  const storage = browserStorage()
+  storage.setItem(GROUP_KEY, JSON.stringify(APP_GROUP))
+  const { store } = sessionsStore(heldAnswer, async () => onePage(NEWEST_FIRST), undefined, storage)
+
+  store.getState().pickProject(UNLISTED_GROUP)
+  store.getState().hearProjects(SELF_NODE, APP_TREE)
+
+  expect(store.getState().group).toEqual(UNLISTED_GROUP)
+})
+
+test("a stored row that is not one lists every project", () => {
+  const storage = browserStorage()
+  storage.setItem(GROUP_KEY, JSON.stringify({ root: APP }))
+
+  expect(sessionsStore(heldAnswer, async () => onePage(NEWEST_FIRST), undefined, storage).store.getState().group).toBeNull()
 })
 
 test("a row with more sessions than a page lists one page, and Show more adds the next of the same row", async () => {

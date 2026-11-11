@@ -73,6 +73,7 @@ export function createProjectsSlice(
         if (!machine) return
         const listed = await Promise.all(machine.instances.map(({ instance }) => projectsApi(fetch, storage, node, instance).list()))
         set({ nodeProjects: { ...get().nodeProjects, [node]: listed.flat() } })
+        get().projectsListed(node)
       } catch (error) {
         console.debug("Caudra did not list a node's projects", node, error)
       }
@@ -84,6 +85,7 @@ export function createProjectsSlice(
         const projectTree = await api.list()
         if (attempt === listing) {
           set({ projectTree, projectsError: null })
+          get().projectsListed(SELF_NODE)
         }
       } catch (error) {
         if (attempt === listing) {
@@ -128,6 +130,7 @@ export function createProjectsSlice(
         } else {
           set({ nodeProjects: { ...get().nodeProjects, [node]: tree.map((project) => placed(project, node, project.instance)) } })
         }
+        get().projectsListed(node)
       },
       refreshProjectsFor: async (cwd, node = SELF_NODE) => {
         if (node === SELF_NODE) return

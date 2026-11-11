@@ -262,6 +262,9 @@ test("manage conversations, search messages, fork and finish a background turn",
   expect(forks[0]?.sessionId).toBe(first)
   expect(forks[0]?.messageId).toBeTruthy()
   await sidebar()
+  await expect(page.getByTestId("scope-label").filter({ visible: true })).toContainText(
+    `sessions-${info.project.name}`
+  )
   await pickProject()
   await row(first).click()
   await input.fill(HOLD_PROMPT)
