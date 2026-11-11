@@ -10,6 +10,7 @@ use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use caudra_diff::wire::{VERSION, content_hash};
+use caudra_diff::{ENGINE_REVISION, Effort};
 use caudra_files::fs::confined::{self, MAX_FILE_BYTES, Root};
 use caudra_files::fs::tree::GitMark;
 use caudra_files::scm::ops::{
@@ -432,16 +433,22 @@ pub(super) async fn diff(
     if not_modified(&headers, &etag) {
         return Ok((StatusCode::NOT_MODIFIED, [(ETAG, etag)]).into_response());
     }
-    let (structure, old, new) = match sides.binary {
-        true => (None, sides.old, sides.new),
+    let (structure, old, new, lasting) = match sides.binary {
+        true => (None, sides.old, sides.new, true),
         false => {
             let key = StructureKey {
                 old_hash: sides.old_hash,
                 new_hash: sides.new_hash,
                 path: query.path.clone(),
+                effort: Effort::Full,
             };
-            let (structure, old, new) = diffs.structure(key, sides.old, sides.new).await?;
-            (Some(structure), old, new)
+            let computed = diffs.structure(key, sides.old, sides.new).await?;
+            (
+                Some(computed.structure),
+                computed.old,
+                computed.new,
+                computed.lasting,
+            )
         }
     };
     let reply = DiffReply {
@@ -452,11 +459,15 @@ pub(super) async fn diff(
         binary: sides.binary,
         structure,
     };
-    Ok(([(ETAG, etag)], Json(reply)).into_response())
+    Ok(match lasting {
+        true => ([(ETAG, etag)], Json(reply)).into_response(),
+        false => Json(reply).into_response(),
+    })
 }
 
-/// Names one reply: both sides, the paths, and the structure's wire version,
-/// which can change between two servers a browser talks to.
+/// Names one reply: both sides, the paths, the structure's wire version, and
+/// the engine revision, any of which can change between two servers a browser
+/// talks to.
 fn etag(query: &DiffQuery, sides: &Sides) -> String {
     let identity = [
         sides.old_hash.as_str(),
@@ -465,7 +476,10 @@ fn etag(query: &DiffQuery, sides: &Sides) -> String {
         query.from.as_deref().unwrap_or_default(),
     ]
     .join("\0");
-    format!("\"{VERSION}-{}\"", content_hash(identity.as_bytes()))
+    format!(
+        "\"{VERSION}.{ENGINE_REVISION}-{}\"",
+        content_hash(identity.as_bytes())
+    )
 }
 
 /// The structure of a draft against the old side of a diff, for an editor
@@ -508,9 +522,10 @@ pub(super) async fn preview(
         old_hash: sides.old_hash,
         new_hash: content_hash(request.text.as_bytes()),
         path: request.query.path,
+        effort: Effort::Live,
     };
-    let (structure, _, _) = diffs.structure(key, sides.old, request.text).await?;
-    Ok(Json(structure))
+    let computed = diffs.structure(key, sides.old, request.text).await?;
+    Ok(Json(computed.structure))
 }
 
 fn read_sides(root: &Root, query: &DiffQuery) -> Result<Sides, ApiError> {

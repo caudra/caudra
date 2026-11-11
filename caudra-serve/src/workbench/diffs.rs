@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use caudra_diff::wire::Structure;
-use caudra_diff::{Engine, FallbackReason, diff};
+use caudra_diff::{Effort, Engine, FallbackReason, diff_with};
 use http::StatusCode;
 use lru::LruCache;
 use serde_json::value::{RawValue, to_raw_value};
@@ -22,14 +22,26 @@ const CACHE_BYTES: usize = 32 * 1024 * 1024;
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(50);
 const PREVIEW_BURST: u32 = 10;
 
-/// What a structure depends on: both texts and the path its grammar comes
-/// from. The wire version needs no place here, since it cannot change while
-/// a process runs.
+/// What a structure depends on: both texts, the path its grammar comes from,
+/// and the budget it was worked out within. The wire version and the engine
+/// revision need no place here, since neither can change while a process
+/// runs.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct StructureKey {
     pub old_hash: String,
     pub new_hash: String,
     pub path: String,
+    pub effort: Effort,
+}
+
+/// A structure with both texts it was worked out from.
+pub(super) struct Computed {
+    pub structure: Arc<RawValue>,
+    pub old: String,
+    pub new: String,
+    /// Whether a later request for the same texts gets the same structure,
+    /// which it may not when the clock stopped the syntax engine.
+    pub lasting: bool,
 }
 
 #[derive(Default)]
@@ -93,25 +105,36 @@ impl Diffs {
     }
 
     /// The structure of `old` to `new`, cached or computed on a blocking
-    /// thread, handed back with both texts.
+    /// thread.
     pub(super) async fn structure(
         self: Arc<Self>,
         key: StructureKey,
         old: String,
         new: String,
-    ) -> Result<(Arc<RawValue>, String, String), ApiError> {
+    ) -> Result<Computed, ApiError> {
         if let Some(structure) = self.cached(&key) {
-            return Ok((structure, old, new));
+            return Ok(Computed {
+                structure,
+                old,
+                new,
+                lasting: true,
+            });
         }
         spawn_blocking(move || {
-            let diff = diff(Some(key.path.as_ref()), &old, &new);
+            let diff = diff_with(Some(key.path.as_ref()), &old, &new, key.effort);
             let structure: Arc<RawValue> = to_raw_value(&Structure::new(&diff, &old, &new))
                 .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
                 .into();
-            if !ran_out_of_time(diff.engine) {
+            let lasting = !ran_out_of_time(diff.engine);
+            if lasting {
                 self.remember(key, Arc::clone(&structure));
             }
-            Ok((structure, old, new))
+            Ok(Computed {
+                structure,
+                old,
+                new,
+                lasting,
+            })
         })
         .await
         .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
@@ -142,12 +165,15 @@ mod tests {
     const LIMITED_APART: &str = "each worktree must have a budget of its own";
     const CACHED: &str = "a second request must reuse the structure the first computed";
     const EVICTED: &str = "the cache must drop its least recently used structures past its bound";
+    const SEPARATE_BUDGETS: &str =
+        "a structure worked out within the live budget must not answer a full diff";
 
     fn key(old: &str) -> StructureKey {
         StructureKey {
             old_hash: old.to_owned(),
             new_hash: NEW.to_owned(),
             path: PATH.to_owned(),
+            effort: Effort::Full,
         }
     }
 
@@ -166,13 +192,26 @@ mod tests {
             OLD.to_owned(),
             NEW.to_owned(),
         ));
-        let (first, _, _) = first.unwrap();
+        let first = first.unwrap().structure;
         let second = runtime.block_on(Arc::clone(&diffs).structure(
             key(OLD),
             OLD.to_owned(),
             NEW.to_owned(),
         ));
-        assert!(Arc::ptr_eq(&first, &second.unwrap().0), "{CACHED}");
+        assert!(Arc::ptr_eq(&first, &second.unwrap().structure), "{CACHED}");
+    }
+
+    #[test_case((); "live then full")]
+    fn a_live_structure_never_stands_in_for_a_full_one(_: ()) {
+        let diffs = Diffs::default();
+        diffs.remember(
+            StructureKey {
+                effort: Effort::Live,
+                ..key(OLD)
+            },
+            raw(CACHE_BYTES / 2),
+        );
+        assert!(diffs.cached(&key(OLD)).is_none(), "{SEPARATE_BUDGETS}");
     }
 
     #[test_case((); "evicts")]
