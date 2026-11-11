@@ -1,6 +1,7 @@
 import { LinkIcon } from "lucide-react"
 import { useRef, useState } from "react"
 
+import { QrCode } from "@/components/qr-code"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -15,9 +16,10 @@ import { linkCommand, type Invitation } from "@/nodes/api"
 import { useApp } from "@/store"
 import { copyText } from "@/lib/clipboard"
 import { countdown, useNow } from "@/lib/countdown"
+import type { Qr } from "@/lib/qr"
 
 export const PAIR_DETAIL =
-  "Run one of these commands where the Caudra process to link runs. A command links one node, once."
+  "Run one of these commands where the Caudra process to link runs, or scan its code there. A command links one node, once."
 export const SHELL_HISTORY =
   "Your shell's history may keep the command you run. Its secret pairs a node until it is used or expires."
 export const EXPIRED = "This invitation expired. Mint a new one to pair a node."
@@ -25,24 +27,28 @@ export const MINTING = "Minting an invitation…"
 
 type Pairing = { kind: "minting" } | { kind: "minted"; invitation: Invitation } | { kind: "refused"; reason: string }
 
-function CopyCommand({ command }: { command: string }) {
+function CopyCommand({ url, qr }: { url: string; qr: Qr | undefined }) {
   const [copied, setCopied] = useState(false)
+  const command = linkCommand(url)
   return (
-    <li className="flex items-center gap-2 rounded-md border bg-muted/30 p-2" data-testid="link-command">
-      <code className="min-w-0 flex-1 break-all font-mono text-xs">{command}</code>
-      <Button
-        size="sm"
-        variant="outline"
-        onClick={() =>
-          void copyText(command).then(
-            () => setCopied(true),
-            () => setCopied(false)
-          )
-        }
-        data-testid="copy-link-command"
-      >
-        {copied ? "Copied" : "Copy"}
-      </Button>
+    <li className="flex flex-col items-center gap-2 rounded-md border bg-muted/30 p-2" data-testid="link-command">
+      {qr && <QrCode qr={qr} label={`QR code of the invitation for ${new URL(url).host}`} />}
+      <div className="flex w-full items-center gap-2">
+        <code className="min-w-0 flex-1 break-all font-mono text-xs">{command}</code>
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() =>
+            void copyText(command).then(
+              () => setCopied(true),
+              () => setCopied(false)
+            )
+          }
+          data-testid="copy-link-command"
+        >
+          {copied ? "Copied" : "Copy"}
+        </Button>
+      </div>
     </li>
   )
 }
@@ -65,8 +71,8 @@ function Minted({ invitation, mint }: { invitation: Invitation; mint: () => void
   return (
     <div className="flex min-w-0 flex-col gap-3">
       <ul className="flex flex-col gap-2">
-        {invitation.urls.map((url) => (
-          <CopyCommand key={url} command={linkCommand(url)} />
+        {invitation.urls.map((url, index) => (
+          <CopyCommand key={url} url={url} qr={invitation.qr_codes[index]} />
         ))}
       </ul>
       <p className="text-sm" data-testid="invitation-expiry">
@@ -111,7 +117,7 @@ export function PairDialog() {
           Pair a node
         </Button>
       </DialogTrigger>
-      <DialogContent className="sm:max-w-xl">
+      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>Pair a node</DialogTitle>
           <DialogDescription>{PAIR_DETAIL}</DialogDescription>

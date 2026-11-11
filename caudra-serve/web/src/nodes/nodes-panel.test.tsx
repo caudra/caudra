@@ -64,6 +64,7 @@ const LOCAL: LinkedNode = {
   last_seen: null,
 }
 const INVITATION_URLS = ["http://192.0.2.7:4610#v=1&id=a&secret=s&hub=h", "http://[2001:db8::7]:4610#v=1&id=a&secret=s&hub=h"]
+const QR_PATHS = ["M0 0h7v1h-7z", "M1 1h5v1h-5z"]
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
@@ -76,9 +77,10 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
-/** A hub that pairs `nodes`, mints invitations that live five minutes, and
- * records what each request asked; with `unavailable` it links nothing. */
-function fakeHub(nodes: LinkedNode[], unavailable: string | null = null) {
+/** A hub that pairs `nodes`, mints invitations that live five minutes, with
+ * QR codes while `drawn`, and records what each request asked; with
+ * `unavailable` it links nothing. */
+function fakeHub(nodes: LinkedNode[], unavailable: string | null = null, drawn = true) {
   const paired = new Map(nodes.map((node) => [node.id, node]))
   const asked: { method: string; path: string; body?: unknown }[] = []
   const fetch = async (path: string, init?: RequestInit) => {
@@ -94,7 +96,11 @@ function fakeHub(nodes: LinkedNode[], unavailable: string | null = null) {
       return Response.json([...paired.values()])
     }
     if (path === INVITATIONS_PATH && method === "POST") {
-      const invitation: Invitation = { urls: INVITATION_URLS, expires_at: Date.now() + LIFETIME_MS }
+      const invitation: Invitation = {
+        urls: INVITATION_URLS,
+        qr_codes: drawn ? QR_PATHS.map((path) => ({ size: 21, path })) : [],
+        expires_at: Date.now() + LIFETIME_MS,
+      }
       return Response.json(invitation)
     }
     const node = [...paired.values()].find((node) => path === nodePath(node.id))
@@ -280,6 +286,11 @@ test("the pair dialog shows a copyable command per address and counts down to it
   await click(document.querySelector('[data-testid="copy-link-command"]'))
 
   expect(commands).toEqual(INVITATION_URLS.map(linkCommand))
+  expect(
+    [...document.querySelectorAll('[data-testid="link-command"] [data-testid="qr-code"] path')].map((path) =>
+      path.getAttribute("d")
+    )
+  ).toEqual(QR_PATHS)
   expect(copied).toEqual([linkCommand(INVITATION_URLS[0]!)])
   expect(document.querySelector('[data-testid="copy-link-command"]')?.textContent).toBe("Copied")
   expect(document.querySelector('[data-testid="invitation-expiry"]')?.textContent).toBe("Expires in 5:00")
@@ -306,4 +317,15 @@ test("the pair dialog shows why the hub refused to mint", async () => {
   await act(async () => undefined)
 
   expect(document.querySelector('[data-testid="pair-error"]')?.textContent).toBe(REASON)
+})
+
+test("the pair dialog draws no QR code when only this machine reaches the server", async () => {
+  const store = hubStore(fakeHub([], null, false).fetch)
+  mount(store, <PairDialog />)
+
+  await click(document.querySelector('[data-testid="pair-node"]'))
+  await act(async () => undefined)
+
+  expect(document.querySelectorAll('[data-testid="link-command"]')).toHaveLength(INVITATION_URLS.length)
+  expect(document.querySelector('[data-testid="qr-code"]')).toBeNull()
 })

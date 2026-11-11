@@ -337,7 +337,7 @@ test("pairing a device shows a QR code and a copyable link per address, and coun
     "192.168.1.20:22837",
     "[fd7a:115c:a1e0::2]:22837",
   ])
-  expect(links.map((link) => link.querySelector('[data-testid="pair-qr"] path')?.getAttribute("d"))).toEqual([
+  expect(links.map((link) => link.querySelector('[data-testid="qr-code"] path')?.getAttribute("d"))).toEqual([
     QR.path,
     QR.path,
   ])

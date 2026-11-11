@@ -1,5 +1,6 @@
 import { z } from "zod"
 
+import { qrSchema } from "@/lib/qr"
 import { DEVICE_TOKEN, refusalOf, type Fetch, type TokenStorage } from "@/store/shell"
 
 export const DEVICES_PATH = "/api/devices"
@@ -37,9 +38,7 @@ export const devicePairingSchema = z.object({
     .array(
       z.object({
         url: z.string(),
-        /** `size` modules a side, without the quiet zone, and SVG path data
-         * that fills the dark ones. */
-        qr: z.object({ size: z.number().int().positive(), path: z.string() }),
+        qr: qrSchema,
       })
     )
     .min(1),

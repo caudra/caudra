@@ -1,6 +1,7 @@
 import { QrCodeIcon } from "lucide-react"
 import { useRef, useState } from "react"
 
+import { QrCode } from "@/components/qr-code"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -21,29 +22,9 @@ export const PAIR_DEVICE_DETAIL =
 export const LINK_SECRET = "Whoever opens a link first signs in, so show it only to the device you pair."
 export const LINK_EXPIRED = "This link expired. Make a new one to pair a device."
 export const MAKING_LINK = "Making a sign-in link…"
-/** Light modules around the code, which scanners need to find it. */
-const QUIET_ZONE = 4
 
 type Pairing = { kind: "minting" } | { kind: "minted"; invitation: DevicePairing } | { kind: "refused"; reason: string }
 type PairLink = DevicePairing["links"][number]
-
-/** Dark on light whatever the theme, since some scanners read no inverted code. */
-function QrCode({ qr, label }: { qr: PairLink["qr"]; label: string }) {
-  const side = qr.size + 2 * QUIET_ZONE
-  return (
-    <svg
-      viewBox={`${-QUIET_ZONE} ${-QUIET_ZONE} ${side} ${side}`}
-      shapeRendering="crispEdges"
-      role="img"
-      aria-label={label}
-      className="size-50 rounded-md"
-      data-testid="pair-qr"
-    >
-      <rect x={-QUIET_ZONE} y={-QUIET_ZONE} width={side} height={side} fill="#fff" />
-      <path d={qr.path} fill="#000" />
-    </svg>
-  )
-}
 
 function LinkCode({ link }: { link: PairLink }) {
   const [copied, setCopied] = useState(false)

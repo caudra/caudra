@@ -2,6 +2,7 @@ import { z } from "zod"
 
 import { Refused, signedIn } from "@/lib/api"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
+import { qrSchema } from "@/lib/qr"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
 export const NODES_PATH = "/api/nodes"
@@ -47,6 +48,9 @@ export const nodeSchema = z.object({
 export const invitationSchema = z.object({
   /** One URL for each address the node may dial, all for the same single use. */
   urls: z.array(z.string()).min(1),
+  /** A code of each URL, in the same order, or none when only this machine
+   * reaches the server. */
+  qr_codes: z.array(qrSchema).default([]),
   expires_at: millis,
 })
 

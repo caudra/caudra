@@ -26,7 +26,9 @@ use url::{Url, form_urlencoded};
 use super::{LinkHub, NodeKind};
 use crate::Peer;
 use crate::acp_socket::{CONNECTION_UPGRADE, WEBSOCKET, handshake_key};
+use crate::auth::Principal;
 use crate::instance::HTTP_SCHEME;
+use crate::qr::{self, QrView};
 use crate::routes::AppState;
 
 pub(crate) const LINK_PATH: &str = "/api/link";
@@ -51,6 +53,17 @@ pub(crate) struct NodeInvitation {
     pub urls: Vec<String>,
     /// UTC milliseconds.
     pub expires_at: u64,
+}
+
+/// The invitation, and for a browser on a server other devices reach, a QR
+/// code of each URL, in the same order. The command line prints no code, and
+/// no other device opens a URL on loopback.
+#[derive(Serialize)]
+struct InvitationReply {
+    #[serde(flatten)]
+    invitation: NodeInvitation,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    qr_codes: Vec<QrView>,
 }
 
 /// A node, as `GET /api/nodes` lists it.
@@ -150,7 +163,10 @@ async fn list(State(state): State<Arc<AppState>>) -> Response {
 /// `POST /api/nodes/invitations`: an invitation for each address another
 /// device reaches the server at, or its own address for a server on
 /// loopback alone, which pairs a node of this machine.
-async fn invite(State(state): State<Arc<AppState>>) -> Response {
+async fn invite(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
     let links = match links(&state) {
         Ok(links) => links,
         Err(refusal) => return *refusal,
@@ -162,13 +178,30 @@ async fn invite(State(state): State<Arc<AppState>>) -> Response {
     .iter()
     .filter_map(|address| dial_url(*address))
     .collect();
-    match links.invite(&addresses).await {
-        Ok(invitation) => Json(invitation).into_response(),
+    let invitation = match links.invite(&addresses).await {
+        Ok(invitation) => invitation,
         Err(error) => {
             tracing::error!(%error, "could not mint a node invitation");
-            (StatusCode::INTERNAL_SERVER_ERROR, NO_INVITATION).into_response()
+            return (StatusCode::INTERNAL_SERVER_ERROR, NO_INVITATION).into_response();
         }
-    }
+    };
+    let drawn = matches!(principal, Principal::Device(_)) && !state.pair_addresses.is_empty();
+    let qr_codes = if drawn {
+        match invitation.urls.iter().map(|url| qr::view(url)).collect() {
+            Ok(qr_codes) => qr_codes,
+            Err(error) => {
+                tracing::error!(%error, "no QR code for a node invitation");
+                return (StatusCode::INTERNAL_SERVER_ERROR, NO_INVITATION).into_response();
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    Json(InvitationReply {
+        invitation,
+        qr_codes,
+    })
+    .into_response()
 }
 
 /// The route of node `id`, which no character of `id` can leave.

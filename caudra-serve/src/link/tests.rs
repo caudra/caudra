@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::process::{self, Command};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -60,7 +60,7 @@ use super::{
 use crate::acp_socket::{
     ACP_PATH, ACP_PROTOCOL, NODE_FIELD, SOCKET_LIMITS, Sockets, TICKET_PATH, TICKET_PROTOCOL_PREFIX,
 };
-use crate::auth::{Auth, Secret};
+use crate::auth::{Auth, Secret, reachable_addresses};
 use crate::browser::status_path;
 use crate::devices::{DEVICES_PATH, Devices};
 use crate::events::{
@@ -70,6 +70,7 @@ use crate::events::{
 use crate::instance::{HTTP_SCHEME, SERVE_DIRECTORY};
 use crate::node::{AcpClient, LocalNode, NODES_PREFIX, Node, NodeState, SELF_NODE};
 use crate::projects::{PROJECTS_PATH, Projects};
+use crate::qr;
 use crate::roots::Roots;
 use crate::routes::{NODE_OFFLINE, UNKNOWN_NODE};
 use crate::take_over::TakeOvers;
@@ -113,6 +114,7 @@ const REVOKED: u16 = 4003;
 const ID_FIELD: &str = "id";
 const PID_FIELD: &str = "pid";
 const URLS_FIELD: &str = "urls";
+const QR_CODES_FIELD: &str = "qr_codes";
 const ONLINE_FIELD: &str = "online";
 const REVOKED_FIELD: &str = "revoked";
 const POLICY_FIELD: &str = "policy";
@@ -1089,6 +1091,40 @@ fn node_requests_check_the_credential_before_the_node() {
         (unlinked.status, unlinked.body.as_str()),
         (StatusCode::SERVICE_UNAVAILABLE, NODE_OFFLINE)
     );
+}
+
+/// Only a browser draws codes, and no other device opens a URL on
+/// loopback.
+#[test_case(Ipv4Addr::LOCALHOST.into(), true ; "browser_on_loopback")]
+#[test_case(Ipv4Addr::UNSPECIFIED.into(), true ; "browser_on_wildcard")]
+#[test_case(Ipv4Addr::UNSPECIFIED.into(), false ; "command_line_on_wildcard")]
+fn invitation_has_a_qr_code_per_url_for_a_browser_another_device_reaches(
+    ip: IpAddr,
+    browser: bool,
+) {
+    let hub = TestServer::start_bound(ip);
+    let token = if browser {
+        hub.device_token()
+    } else {
+        hub.server.secret().expose().to_owned()
+    };
+
+    let reply = hub.send(Method::POST, INVITATIONS_PATH, |request| {
+        request.bearer_auth(&token)
+    });
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let invitation: Value = serde_json::from_str(&reply.body).unwrap();
+    let drawn = browser && !reachable_addresses(ip, false).is_empty();
+    let expected = drawn.then(|| {
+        invitation[URLS_FIELD]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|url| serde_json::to_value(qr::view(url.as_str().unwrap()).unwrap()).unwrap())
+            .collect::<Value>()
+    });
+    assert_eq!(invitation.get(QR_CODES_FIELD), expected.as_ref());
 }
 
 #[test]
