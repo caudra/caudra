@@ -10,6 +10,7 @@ import {
   MAX_LABEL_CHARS,
   MAX_MARKS,
   beginMark,
+  constrain,
   dragMark,
   drawn,
   duplicateMarks,
@@ -20,6 +21,7 @@ import {
   nextMarker,
   removeMarks,
   spanned,
+  straight,
   type Grab,
   type Mark,
   type MarkStyle,
@@ -49,10 +51,11 @@ const NUDGE_DIRECTIONS: Record<string, Point> = {
 const OWN_KEYS = 'input, textarea, [role="menu"]'
 
 /** What a press that is still down is doing: drawing a mark, dragging marks or a handle, or
- * spanning a selection box that adds to the marks `kept` selected. */
+ * spanning a selection box that adds to the marks `kept` selected. A Shift+press on a selected mark
+ * that never moves takes it out of the selection (`deselect`). */
 type Gesture = { id: number; from: Point } & (
   | { kind: "draw"; mark: Mark }
-  | { kind: "drag"; grab: Grab; indices: number[]; to: Point }
+  | { kind: "drag"; grab: Grab; indices: number[]; to: Point; constrained: boolean; deselect: boolean }
   | { kind: "box"; kept: number[]; to: Point }
 )
 type Drag = Extract<Gesture, { kind: "drag" }>
@@ -60,9 +63,16 @@ type SelectionBox = Extract<Gesture, { kind: "box" }>
 type Typing = { at: Point; left: number; top: number; text: string }
 
 /** `list` as `drag` leaves it: the held marks moved together, or one mark reshaped by a handle. */
-function dragged(list: Mark[], { grab, indices, from, to }: Drag, image: Size): Mark[] {
-  if (grab.handle === "move") return moveMarks(list, indices, to.x - from.x, to.y - from.y, image)
-  return list.with(grab.index, dragMark(list[grab.index], grab.handle, from, to, image))
+function dragged(list: Mark[], { grab, indices, from, to, constrained }: Drag, image: Size): Mark[] {
+  if (grab.handle !== "move")
+    return list.with(grab.index, dragMark(list[grab.index], grab.handle, from, to, image, constrained))
+  const end = constrained ? straight(from, to) : to
+  return moveMarks(list, indices, end.x - from.x, end.y - from.y, image)
+}
+
+/** `mark` drawn on to `to`, constrained while Shift is held. */
+function drawnTo(mark: Mark, from: Point, to: Point, constrained: boolean, image: Size): Mark {
+  return extendMark(mark, from, constrained ? constrain(mark.kind, from, to, image) : to)
 }
 
 export type EditorProps = {
@@ -327,12 +337,11 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
                     return setGesture({ kind: "box", id, from: point, to: point, kept })
                   }
                   const held = selected.includes(grab.index)
-                  if (event.shiftKey && held && grab.handle === "move")
-                    return setSelected(selected.filter((index) => index !== grab.index))
                   const picked = held ? selected : event.shiftKey ? [...selected, grab.index] : [grab.index]
+                  const deselect = event.shiftKey && held && grab.handle === "move"
                   setSelected(picked)
                   setStyle({ color: list[grab.index].color, size: list[grab.index].size })
-                  setGesture({ kind: "drag", id, from: point, to: point, grab, indices: picked })
+                  setGesture({ kind: "drag", id, from: point, to: point, grab, indices: picked, constrained: false, deselect })
                 } else if (tool === "text") {
                   const box = stage.current?.getBoundingClientRect()
                   change(withTyped())
@@ -353,21 +362,26 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
                 const point = pointAt(event)
                 if (!point || !bitmap || gesture?.id !== event.pointerId) return
                 if (gesture.kind === "draw")
-                  setGesture({ ...gesture, mark: extendMark(gesture.mark, gesture.from, point) })
-                else setGesture({ ...gesture, to: point })
-                if (gesture.kind === "box") setSelected(boxed(gesture, point, bitmap))
+                  setGesture({ ...gesture, mark: drawnTo(gesture.mark, gesture.from, point, event.shiftKey, bitmap) })
+                else if (gesture.kind === "drag") setGesture({ ...gesture, to: point, constrained: event.shiftKey })
+                else {
+                  setGesture({ ...gesture, to: point })
+                  setSelected(boxed(gesture, point, bitmap))
+                }
               }}
               onPointerUp={(event) => {
                 const point = pointAt(event)
                 if (!bitmap || gesture?.id !== event.pointerId) return
                 setGesture(null)
                 if (gesture.kind === "draw") {
-                  const mark = point ? extendMark(gesture.mark, gesture.from, point) : gesture.mark
+                  const mark = point ? drawnTo(gesture.mark, gesture.from, point, event.shiftKey, bitmap) : gesture.mark
                   if (drawn(mark)) add(mark)
                 } else if (gesture.kind === "drag") {
                   const to = point ?? gesture.to
-                  const next = dragged(list, { ...gesture, to }, bitmap)
-                  if ((to.x !== gesture.from.x || to.y !== gesture.from.y) && drawn(next[gesture.grab.index])) change(next)
+                  const next = dragged(list, { ...gesture, to, constrained: event.shiftKey }, bitmap)
+                  const moved = to.x !== gesture.from.x || to.y !== gesture.from.y
+                  if (moved && drawn(next[gesture.grab.index])) change(next)
+                  else if (!moved && gesture.deselect) setSelected(selected.filter((index) => index !== gesture.grab.index))
                 } else if (point) setSelected(boxed(gesture, point, bitmap))
               }}
               onPointerCancel={() => setGesture(null)}

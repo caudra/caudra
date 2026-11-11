@@ -227,6 +227,21 @@ test("redo puts back what undo took, from its button, Mod+Shift+Z and Ctrl+Y", a
   expect(view.button("Redo").disabled).toBe(true)
 })
 
+test("Shift draws a square and moves a mark along one axis", async () => {
+  const view = await mount()
+  const shiftDrag = (from: [number, number], to: [number, number]) => {
+    view.pointer("pointerdown", from, { shiftKey: true })
+    view.pointer("pointermove", to, { shiftKey: true })
+    view.pointer("pointerup", to, { shiftKey: true })
+  }
+  view.click(view.button("Rectangle"))
+  shiftDrag([70, 70], [120, 90])
+  view.click(view.button("Select"))
+  view.drag([70, 80], [70, 80])
+  shiftDrag([70, 80], [100, 85])
+  expect(view.confirmed()).toEqual([{ kind: "rect", color: "red", size: "medium", x: 160, y: 100, width: 100, height: 100 }])
+})
+
 test("tool keys switch tools", async () => {
   const view = await mount()
   const pressed = () => document.querySelector('[aria-label="Tools"] [aria-pressed="true"]')?.getAttribute("aria-label")

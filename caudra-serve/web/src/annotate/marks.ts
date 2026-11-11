@@ -20,6 +20,8 @@ export const MIN_PEN_STEP = 2
 export const MAX_LABEL_CHARS = 200
 /** The shortest drag, in image pixels, that draws an arrow or a rectangle. */
 const MIN_DRAG = 4
+/** The steps a Shift-drawn arrow turns in. */
+const SNAP_ANGLE = Math.PI / 12
 /** Marks are sized in units of the image's long side, so they look the same on any image. */
 const UNIT_FRACTION = 1 / 400
 const MIN_UNIT_PX = 3
@@ -88,6 +90,30 @@ export function beginMark(tool: DragTool, style: MarkStyle, at: Point): Mark {
     case "pen":
       return { kind: "pen", ...style, points: [at] }
   }
+}
+
+/** Where a drag from `from` to `to` ends with Shift held: a box turns square on its longer side, and
+ * an arrow turns to the nearest 15°. Either shrinks toward `from` to stay inside `image`. */
+export function constrain(kind: Tool, from: Point, to: Point, image: Size): Point {
+  const [dx, dy] = [to.x - from.x, to.y - from.y]
+  if (kind === "rect") {
+    const [sx, sy] = [Math.sign(dx) || 1, Math.sign(dy) || 1]
+    const side = Math.min(
+      Math.max(Math.abs(dx), Math.abs(dy)),
+      sx < 0 ? from.x : image.width - from.x,
+      sy < 0 ? from.y : image.height - from.y
+    )
+    return { x: from.x + sx * side, y: from.y + sy * side }
+  }
+  if (kind === "arrow") {
+    const angle = Math.round(Math.atan2(dy, dx) / SNAP_ANGLE) * SNAP_ANGLE
+    const [cos, sin] = [Math.cos(angle), Math.sin(angle)]
+    const room = (step: number, at: number, limit: number) =>
+      step > 0 ? (limit - at) / step : step < 0 ? -at / step : Infinity
+    const length = Math.min(Math.hypot(dx, dy), room(cos, from.x, image.width), room(sin, from.y, image.height))
+    return { x: from.x + cos * length, y: from.y + sin * length }
+  }
+  return to
 }
 
 /** `mark` as a drag that started at `from` now reaches `to`. */
@@ -281,16 +307,24 @@ export function moveMarks(list: Mark[], indices: number[], dx: number, dy: numbe
   return list.map((mark, index) => (indices.includes(index) ? shiftMark(mark, shift) : mark))
 }
 
-/** `mark` with `handle` dragged from `from` to `to`, kept inside `image`. */
-export function dragMark(mark: Mark, handle: Handle, from: Point, to: Point, image: Size): Mark {
+/** Where a move from `from` to `to` ends with Shift held: along the axis it went further on. */
+export function straight(from: Point, to: Point): Point {
+  return Math.abs(to.x - from.x) >= Math.abs(to.y - from.y) ? { x: to.x, y: from.y } : { x: from.x, y: to.y }
+}
+
+/** `mark` with `handle` dragged from `from` to `to`, kept inside `image`. With `constrained`, as
+ * Shift holds it, a box corner or an arrow end follows `constrain` around the point that stays. */
+export function dragMark(mark: Mark, handle: Handle, from: Point, to: Point, image: Size, constrained = false): Mark {
   const [dx, dy] = [to.x - from.x, to.y - from.y]
   const shifted = (point: Point) => ({ x: within(point.x + dx, 0, image.width), y: within(point.y + dy, 0, image.height) })
+  const around = (anchor: Point, point: Point) =>
+    constrained ? constrain(mark.kind, anchor, shifted(point), image) : shifted(point)
   if (handle === "move") return shiftMark(mark, shiftWithin([mark], dx, dy, image))
-  if (mark.kind === "arrow" && handle === "from") return { ...mark, from: shifted(mark.from) }
-  if (mark.kind === "arrow" && handle === "to") return { ...mark, to: shifted(mark.to) }
+  if (mark.kind === "arrow" && handle === "from") return { ...mark, from: around(mark.to, mark.from) }
+  if (mark.kind === "arrow" && handle === "to") return { ...mark, to: around(mark.from, mark.to) }
   if (mark.kind === "rect" && handle !== "from" && handle !== "to") {
-    const opposite = CORNERS[(CORNERS.indexOf(handle) + 2) % CORNERS.length]
-    return extendMark(mark, corner(mark, opposite), shifted(corner(mark, handle)))
+    const opposite = corner(mark, CORNERS[(CORNERS.indexOf(handle) + 2) % CORNERS.length])
+    return extendMark(mark, opposite, around(opposite, corner(mark, handle)))
   }
   return mark
 }

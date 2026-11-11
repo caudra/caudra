@@ -6,6 +6,7 @@ import {
   addPenPoint,
   arrowHead,
   beginMark,
+  constrain,
   describeMarks,
   dragMark,
   drawn,
@@ -17,6 +18,7 @@ import {
   moveMarks,
   nextMarker,
   removeMarks,
+  straight,
   type Box,
   type Grab,
   type Handle,
@@ -24,7 +26,8 @@ import {
   type MarkSizeName,
   type MarkStyle,
   type Point,
-  type ShotElement
+  type ShotElement,
+  type Tool
 } from "./marks"
 
 const IMAGE = { name: "Screenshot of localhost, visible page", width: 1280, height: 800 }
@@ -119,6 +122,24 @@ describe("select", () => {
   ])("%s", (_, mark, handle, by, moved) => {
     const from = { x: 640, y: 400 }
     expect(dragMark(mark, handle, from, { x: from.x + by.x, y: from.y + by.y }, SIZE)).toEqual(moved)
+  })
+
+  test.each<[string, Tool, Point, Point, Point]>([
+    ["a box turns square on its longer side", "rect", { x: 100, y: 100 }, { x: 150, y: 120 }, { x: 150, y: 150 }],
+    ["a square keeps the drag's direction", "rect", { x: 100, y: 100 }, { x: 40, y: 130 }, { x: 40, y: 160 }],
+    ["a square shrinks to stay inside the image", "rect", { x: 1250, y: 100 }, { x: 1280, y: 200 }, { x: 1280, y: 130 }],
+    ["an arrow turns to the nearest 15° and keeps its length", "arrow", { x: 100, y: 100 }, { x: 200, y: 110 }, { x: 100 + Math.hypot(100, 10), y: 100 }],
+    ["a turned arrow shortens to stay inside the image", "arrow", { x: 1200, y: 50 }, { x: 1260, y: 0 }, { x: 1250, y: 0 }],
+    ["the pen ignores it", "pen", { x: 0, y: 0 }, { x: 10, y: 3 }, { x: 10, y: 3 }]
+  ])("with Shift, %s", (_, kind, from, to, end) => {
+    const point = constrain(kind, from, to, SIZE)
+    expect(point.x).toBeCloseTo(end.x)
+    expect(point.y).toBeCloseTo(end.y)
+  })
+
+  test("with Shift, a corner makes a square around the opposite corner, and a move keeps to one axis", () => {
+    expect(dragMark(box, "se", { x: 640, y: 400 }, { x: 690, y: 410 }, SIZE, true)).toEqual({ ...box, width: 250, height: 250 })
+    expect(straight({ x: 0, y: 0 }, { x: 30, y: -10 })).toEqual({ x: 30, y: 0 })
   })
 
   test.each<[string, Mark[], number[], Mark[]]>([
