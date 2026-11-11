@@ -527,6 +527,7 @@ mod tests {
     #[test_case("script.rhai" => "Rhai"; "rhai_extension")]
     #[test_case("missing/directory/script.rhai" => "Rhai"; "rhai_without_local_file")]
     #[test_case("Makefile" => "Makefile"; "makefile_no_ext")]
+    #[test_case("Cargo.toml" => "TOML"; "toml_extension")]
     #[test_case(TLA_PATH => TLA_NAME; "tla_extension")]
     #[test_case("specs/Counter.cfg" => INI_NAME; "cfg_stays_ini")]
     fn syntax_for_path_resolves(path: &str) -> String {
