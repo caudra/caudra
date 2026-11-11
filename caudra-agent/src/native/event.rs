@@ -1733,7 +1733,7 @@ pub(crate) mod tests {
     }
 
     /// One event of every variant.
-    fn samples() -> Vec<AgentEvent> {
+    pub(crate) fn samples() -> Vec<AgentEvent> {
         vec![
             AgentEvent::UserExchangeAdmitted {
                 group_id: CaudraId::generate(),

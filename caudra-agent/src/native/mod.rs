@@ -84,6 +84,7 @@ macro_rules! wire_unit_enum {
 
 mod buffer;
 mod card;
+mod client;
 mod event;
 mod frame;
 #[cfg(debug_assertions)]
@@ -104,6 +105,7 @@ pub use card::{
     WireCodeOutput, WireCodeProgress, WireHostedResult, WireMcpOutput, WireToolAccounting,
     WireToolDone, WireToolOutput, WireToolOutputLimits, WireToolStart,
 };
+pub use client::{HeldReader, SessionCopy};
 pub use event::{WireEnvelope, WireEvent, WireQueueConsumedItem, WireSubagentInfo};
 pub use frame::{
     DecodedFrame, NATIVE_PROTOCOL_VERSION, NativeDecoder, NativeError, WireFrame, check_version,

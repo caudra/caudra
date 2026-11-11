@@ -34,7 +34,7 @@ const CHUNK_HEADROOM_BYTES: usize = 1024;
 const VALUE_CHUNK_BYTES: usize = NATIVE_FRAME_BYTES - CHUNK_HEADROOM_BYTES;
 
 const BOUNDARY_KEY: &str = "snapshot";
-const FRAME_REF_KEY: &str = "frame";
+pub(super) const FRAME_REF_KEY: &str = "frame";
 
 /// What a boundary frame reads beside the session's snapshot: the host's sections and the
 /// attachment's tab sections. It runs under the session's publication lock, so it must never
@@ -231,7 +231,7 @@ impl NativeDecoder {
         self.decode_held(resolve_frame(serde_json::from_slice(bytes)?, read)?)
     }
 
-    fn decode_held(&mut self, frame: Value) -> Result<StreamFrame, NativeError> {
+    pub(super) fn decode_held(&mut self, frame: Value) -> Result<StreamFrame, NativeError> {
         if frame.get(BOUNDARY_KEY).is_some() {
             return Ok(StreamFrame::Boundary(Box::new(serde_json::from_value(
                 frame,

@@ -26,6 +26,8 @@ pub enum NativeError {
     Released { id: u64 },
     #[error("native value {id} reached the front end unread")]
     Unread { id: u64 },
+    #[error("the host rewrote the transcript it named under epoch {epoch}")]
+    Rewritten { epoch: u64 },
 }
 
 /// Refuses every peer version but this build's own.

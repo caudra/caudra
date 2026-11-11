@@ -4190,6 +4190,31 @@ pub struct SessionShares {
 }
 
 impl SessionShares {
+    /// The shares of a front end's copy of a session its host runs, which shows the front end's
+    /// own model and writes under its own locks. The rest are inert stand-ins for what only the
+    /// host's loop drives, until the host's snapshot fills them. A swap handed here is refused
+    /// as closed.
+    pub(crate) fn copied(model_slot: Arc<ArcSwap<ModelSlot>>, path_locks: Arc<PathLocks>) -> Self {
+        Self {
+            history: SharedHistory::default(),
+            effective_model_slot: Arc::new(ArcSwap::new(model_slot.load_full())),
+            model_slot,
+            execution_mode: Arc::default(),
+            subagent_history: SubagentHistoryStore::default(),
+            path_locks,
+            mailbox: None,
+            learner: Arc::default(),
+            task_host: None,
+            swaps: SessionSwaps::new(flume::bounded(0).0, Live::default()),
+            peer: PeerSlot::default(),
+            settings: LiveSettings::default(),
+            cache_warmer: WarmerRef::default(),
+            stop_latch: Arc::default(),
+            #[cfg(debug_assertions)]
+            asides: None,
+        }
+    }
+
     /// Hands the session new settings: its cache warming takes their mode at once, and its
     /// next run adopts the rest.
     pub fn publish_settings(&self, settings: SessionSettings) {
