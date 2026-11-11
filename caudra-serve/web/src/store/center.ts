@@ -33,20 +33,29 @@ import {
   type TabId,
   type WorktreeRef,
 } from "@/center/model"
-import { nodeIdSchema, type NodeId } from "@/lib/node"
+import { nodeIdSchema, nodeOf, type NodeId } from "@/lib/node"
 import { randomId } from "@/lib/random-id"
 import type { Worktree } from "@/projects/api"
 import type { AppState } from "@/store"
 import { projectsOf } from "@/store/projects"
 import type { TokenStorage } from "@/store/shell"
 import type { OpenTarget } from "@/terminal/open"
+import { CAUDRA_KINDS, type CaudraKind, type CaudraMount } from "@/workbench/schema"
 
 export const LOOSE_WORKTREES_KEY = "caudra-loose-worktrees"
+export const CAUDRA_MOUNTS_KEY = "caudra-mounts"
 
 const looseSchema = z.record(
   z.string(),
   z.object({ id: z.string().min(1), root: z.string().min(1), branch: z.string().nullable(), node: nodeIdSchema })
 )
+const mountsSchema = z.record(
+  z.string(),
+  z.object({ id: z.string().min(1), root: z.string().min(1), kind: z.enum(CAUDRA_KINDS), node: nodeIdSchema, instance: z.string().optional() })
+)
+
+/** One of Caudra's own directories, which the workbench serves as a worktree of its own. */
+export type CaudraWorktree = Worktree & { kind: CaudraKind }
 
 /** Where a file tab's editor scrolls to: a new `nonce` scrolls again to the same line. */
 export interface Reveal {
@@ -98,6 +107,14 @@ export interface CenterState {
   /** Folders outside every listed worktree that terminals opened files in,
    * keyed by `worktreeKey`, kept in this browser while a tab shows one. */
   looseWorktrees: Record<string, Worktree>
+  /** Caudra's directories the Files panel listed or a tab shows, keyed by
+   * `worktreeKey`, kept in this browser so a restored tab finds its own. */
+  caudraMounts: Record<string, CaudraWorktree>
+  /** The keys of the Caudra directories each worktree listed last, in the
+   * order the panel stacks them, keyed by the worktree's `worktreeKey`. */
+  caudraListings: Record<string, string[]>
+  /** Keeps the Caudra directories the worktree `parent` lists. */
+  setCaudraMounts: (parent: WorktreeRef, mounts: CaudraMount[]) => void
   /** Opens the file a program in terminal tab `terminal` on `node` asked
    * for, pinned, beside the terminal. */
   openFromTerminal: (terminal: TabId, node: NodeId, target: OpenTarget) => void
@@ -135,6 +152,17 @@ function parseLoose(text: string | null): Record<string, Worktree> {
   return Object.fromEntries(Object.entries(parsed).map(([key, tree]) => [key, { ...tree, main: false, sessions: [] }]))
 }
 
+function parseMounts(text: string | null): Record<string, CaudraWorktree> {
+  if (text === null) return {}
+  const parsed = mountsSchema.parse(JSON.parse(text))
+  return Object.fromEntries(Object.entries(parsed).map(([key, tree]) => [key, { ...tree, branch: null, main: false, sessions: [] }]))
+}
+
+function storedMount(tree: CaudraWorktree): z.input<typeof mountsSchema>[string] {
+  const { id, root, kind, instance } = tree
+  return { id, root, kind, node: nodeOf(tree), ...(instance === undefined ? {} : { instance }) }
+}
+
 export function createCenterSlice(
   storage: TokenStorage,
   newId: () => string = randomId
@@ -151,6 +179,12 @@ export function createCenterSlice(
       looseWorktrees = parseLoose(storage.getItem(LOOSE_WORKTREES_KEY))
     } catch {
       looseWorktrees = {}
+    }
+    let caudraMounts: Record<string, CaudraWorktree>
+    try {
+      caudraMounts = parseMounts(storage.getItem(CAUDRA_MOUNTS_KEY))
+    } catch {
+      caudraMounts = {}
     }
 
     function update(change: (layout: CenterLayout) => CenterLayout) {
@@ -173,6 +207,24 @@ export function createCenterSlice(
       revealPath: {},
       closingTabs: null,
       looseWorktrees,
+      caudraMounts,
+      caudraListings: {},
+      setCaudraMounts: (parent, mounts) => {
+        const node = parent.node
+        const listed = Object.fromEntries(mounts.map(({ id, root, kind }): [string, CaudraWorktree] => {
+          const tree: CaudraWorktree = { id, root, kind, branch: null, main: false, sessions: [], node, ...(parent.instance === undefined ? {} : { instance: parent.instance }) }
+          return [worktreeKey(worktreeRef({ node, instance: parent.instance, worktree: id })), tree]
+        }))
+        const caudraListings = { ...get().caudraListings, [worktreeKey(parent)]: Object.keys(listed) }
+        const kept = new Set([...Object.values(caudraListings).flat(), ...Object.values(get().center.tabs).filter(isWorktreeTab).map(worktreeKey)])
+        const next = Object.fromEntries(Object.entries({ ...get().caudraMounts, ...listed }).filter(([key]) => kept.has(key)))
+        set({ caudraListings, caudraMounts: next })
+        try {
+          storage.setItem(CAUDRA_MOUNTS_KEY, JSON.stringify(Object.fromEntries(Object.entries(next).map(([key, tree]) => [key, storedMount(tree)]))))
+        } catch {
+          // Private browsing and full storage keep them for this page only.
+        }
+      },
       openFromTerminal: (terminal, node, target) => {
         const listed = projectsOf(get(), node)?.flatMap((project) => project.worktrees ?? []).find((tree) => tree.id === target.worktree)
         const ref = worktreeRef({ node, instance: listed?.instance, worktree: target.worktree })

@@ -17,6 +17,7 @@ import { draggedWidths, PANEL_IDS, readLayout, saveLayout, SIDEBAR_RAIL_PX, type
 import { undoToast } from "@/lib/toast"
 import { usePanel } from "@/router"
 import { useApp } from "@/store"
+import { useCaudraFilesView } from "@/workbench/files-view-setting"
 import { fileLocation } from "@/workbench/model"
 import { useWorktree, worktreeRefOf } from "@/workbench/use-worktree"
 
@@ -175,6 +176,7 @@ export function Workspace() {
   const { panel, setPanel, sessionId } = usePanel()
   const workbenchVisited = useWorkbenchVisited(panel)
   const tabbed = useApp((state) => Object.values(state.center.tabs).some(isWorktreeTab))
+  const [caudraView] = useCaudraFilesView()
   useFileLinks(isMobile)
   useEffect(() => { saveLayout(localStorage, sessionId, { panel }) }, [sessionId, panel])
   useEffect(() => { if (sessionId !== null) setOpenMobile(false) }, [sessionId, setOpenMobile])
@@ -188,7 +190,7 @@ export function Workspace() {
       <PanelNavigation phone />
     </> : <div className="min-h-0 flex-1"><DesktopWorkspace workbenchLoaded={workbenchVisited} /></div>}
     {(workbenchVisited || tabbed) && <Suspense fallback={null}>
-      <WorkbenchHosts withCurrent={workbenchVisited} surfaces={{ panel: isWorkbenchPanel(panel), center: !isMobile || panel === "chat" }} />
+      <WorkbenchHosts withCurrent={workbenchVisited} surfaces={{ panel: isWorkbenchPanel(panel), caudra: panel === "files" && caudraView, center: !isMobile || panel === "chat" }} />
     </Suspense>}
   </DocsLinks.Provider>
 }

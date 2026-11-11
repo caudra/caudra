@@ -5,9 +5,11 @@ import { nodeOf, type NodeId } from "@/lib/node"
 import type { Worktree } from "@/projects/api"
 import { usePanel } from "@/router"
 import { projectsOf, sessionNode, useApp, type AppState } from "@/store"
+import type { CaudraWorktree } from "@/store/center"
 import { DEVICE_TOKEN } from "@/store/shell"
 import { workbenchClient } from "./client"
 import { noWorktreeReason, selectedWorktree } from "./model"
+import type { CaudraKind } from "./schema"
 
 /** The open session, else the picked row: its directory, and the projects of its process. */
 function useWorkingPlace() {
@@ -48,9 +50,21 @@ function listedWorktree(state: AppState, ref: WorktreeRef): Worktree | null {
 }
 
 /** The listed worktree `ref` names, else the folder outside them a terminal
- * opened a file in, or null while its machine has not listed it. */
+ * opened a file in, else one of Caudra's own directories, or null while its
+ * machine has not listed it. */
 export function findWorktree(state: AppState, ref: WorktreeRef): Worktree | null {
-  return listedWorktree(state, ref) ?? state.looseWorktrees[worktreeKey(ref)] ?? null
+  const key = worktreeKey(ref)
+  return listedWorktree(state, ref) ?? state.looseWorktrees[key] ?? state.caudraMounts[key] ?? null
+}
+
+/** Which of Caudra's directories `ref` names, if it names one. */
+export function caudraKind(state: AppState, ref: WorktreeRef): CaudraKind | null {
+  return state.caudraMounts[worktreeKey(ref)]?.kind ?? null
+}
+
+/** The Caudra directories `tree` listed last, in the order the panel stacks them. */
+export function caudraMountsOf(state: AppState, tree: Worktree): CaudraWorktree[] {
+  return (state.caudraListings[keyOf(tree)] ?? []).flatMap(key => state.caudraMounts[key] ?? [])
 }
 
 /** Whether `ref` names a folder outside every listed worktree, which a

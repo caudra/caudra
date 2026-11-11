@@ -4,6 +4,7 @@ import { CENTER_LAYOUT_KEY, CHAT_TAB, DEFAULT_LAYOUT, groupOrder, tabId, worktre
 import { SELF_NODE } from "@/lib/node"
 import { createAppStore, terminalTab, type TokenStorage } from "@/store"
 import type { OpenTarget } from "@/terminal/open"
+import { caudraKind, findWorktree } from "@/workbench/use-worktree"
 
 const TERMINAL = terminalTab(4, SELF_NODE)
 const PAGE: CenterTab = { kind: "browser", node: SELF_NODE, project: "app", page: "page-1" }
@@ -13,6 +14,10 @@ const FILE = "src/app.ts"
 const LOOSE = "loose-1"
 const OTHER_LOOSE = "loose-2"
 const ROOT = "/elsewhere"
+const PLANS = "caudra.plans.main"
+const PLANS_ROOT = "/state/projects/app/plans"
+const SCRATCH = "caudra.scratch.main"
+const SCRATCH_ROOT = "/tmp/caudra/app"
 const LINE = 3
 const COLUMN = 5
 
@@ -125,6 +130,24 @@ test("a folder outside every project comes back in the next page, while a tab sh
 
   expect(first.getState().looseWorktrees[worktreeKey(loose)]).toMatchObject({ id: LOOSE, root: ROOT, node: SELF_NODE })
   expect(Object.keys(second.getState().looseWorktrees)).toEqual([worktreeKey({ node: SELF_NODE, worktree: OTHER_LOOSE })])
+})
+
+test("a Caudra directory a tab shows comes back in the next page, and one nothing shows goes with the next listing", () => {
+  const storage = memoryStorage()
+  const first = store(storage)
+  first.getState().setCaudraMounts(WORKTREE, [
+    { kind: "plans", id: PLANS, root: PLANS_ROOT },
+    { kind: "scratch", id: SCRATCH, root: SCRATCH_ROOT },
+  ])
+  const plans = { node: SELF_NODE, worktree: PLANS }
+  first.getState().openFile(plans, FILE, { keep: true })
+
+  const second = store(storage)
+  expect(findWorktree(second.getState(), plans)).toMatchObject({ id: PLANS, root: PLANS_ROOT, kind: "plans" })
+  expect(caudraKind(second.getState(), plans)).toBe("plans")
+  second.getState().setCaudraMounts(WORKTREE, [])
+
+  expect(Object.keys(store(storage).getState().caudraMounts)).toEqual([worktreeKey(plans)])
 })
 
 test("a preview comes back in the next page, and a kept file or diff is no preview", () => {

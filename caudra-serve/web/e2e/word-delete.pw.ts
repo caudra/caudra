@@ -19,7 +19,7 @@ test("ctrl+w deletes a word in the composer and the terminal, the browser never 
   await page.addInitScript(() => {
     const seen: boolean[] = []
     ;(window as unknown as { ctrlW: boolean[] }).ctrlW = seen
-    addEventListener("keydown", (event) => {
+    addEventListener("keydown", (event: KeyboardEvent) => {
       if (event.ctrlKey && event.code === "KeyW") setTimeout(() => seen.push(event.defaultPrevented))
     }, { capture: true })
   })
