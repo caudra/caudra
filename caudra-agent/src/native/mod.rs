@@ -131,7 +131,7 @@ pub use snapshot::{
 };
 pub use stream::{
     BoundarySections, MirrorError, Mirrored, NATIVE_FRAME_BYTES, NativeEncoder, NativeMirror,
-    StreamFrame,
+    StreamFrame, WireFrameRef,
 };
 
 #[cfg(test)]

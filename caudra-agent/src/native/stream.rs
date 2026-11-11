@@ -4,18 +4,17 @@
 //! An event goes out as a [`WireFrame`] and a boundary as a [`WireBoundaryFrame`] carrying the
 //! whole snapshot. No frame is larger than [`NATIVE_FRAME_BYTES`]: a large tool output or
 //! subagent transcript goes out as a reference the front end reads in chunks, and any other
-//! frame over the cap cuts the link to a resync. A link that falls behind its budget is cut to a
-//! resync too, after which the front end installs a fresh snapshot and hears no event from
-//! before it again.
+//! frame still over the cap goes out as a [`WireFrameRef`] to the whole frame. Only a link that
+//! falls behind its budget is cut to a resync, after which the front end installs a fresh
+//! snapshot and hears no event from before it again.
 
 use std::collections::VecDeque;
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
-use tracing::warn;
 
 use super::event::{WireEnvelope, WireEvent};
 use super::frame::{DecodedFrame, NativeDecoder, NativeError, WireFrame};
@@ -35,6 +34,7 @@ const CHUNK_HEADROOM_BYTES: usize = 1024;
 const VALUE_CHUNK_BYTES: usize = NATIVE_FRAME_BYTES - CHUNK_HEADROOM_BYTES;
 
 const BOUNDARY_KEY: &str = "snapshot";
+const FRAME_REF_KEY: &str = "frame";
 
 /// What a boundary frame reads beside the session's snapshot: the host's sections and the
 /// attachment's tab sections. It runs under the session's publication lock, so it must never
@@ -59,7 +59,11 @@ impl HeldValues {
         let WireLarge::Inline(value) = large else {
             return Ok(());
         };
-        let json = serde_json::to_string(value)?;
+        *large = WireLarge::Reference(self.hold_json(serde_json::to_string(value)?));
+        Ok(())
+    }
+
+    fn hold_json(&mut self, json: String) -> WireValueRef {
         let reference = WireValueRef {
             id: self.next_id,
             length: json.len(),
@@ -73,8 +77,7 @@ impl HeldValues {
         {
             self.bytes -= released.len();
         }
-        *large = WireLarge::Reference(reference);
-        Ok(())
+        reference
     }
 
     fn read(&self, reference: &WireValueRef, start: usize) -> Option<WireValueChunk> {
@@ -108,8 +111,15 @@ fn escaped_bytes(character: char) -> usize {
     }
 }
 
+/// A frame over [`NATIVE_FRAME_BYTES`] even with its large values held, sent in its place: a
+/// reference to the whole frame's JSON, which the front end reads before it applies the frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireFrameRef {
+    pub frame: WireValueRef,
+}
+
 /// Writes each event a link subscribes to as the native frame a front end reads, and holds the
-/// values it sent references to for the front end to read.
+/// values and frames it sent references to for the front end to read.
 pub struct NativeEncoder {
     sections: Arc<dyn BoundarySections>,
     held: Mutex<HeldValues>,
@@ -123,14 +133,15 @@ impl NativeEncoder {
         }
     }
 
-    /// A chunk of a value this link was sent a reference to, from byte `start` of its JSON:
-    /// empty past its end, and `None` once newer values released it or when no character starts
-    /// at `start`.
+    /// A chunk of a value or frame this link was sent a reference to, from byte `start` of its
+    /// JSON: empty past its end, and `None` once newer values released it or when no character
+    /// starts at `start`.
     pub fn read(&self, reference: &WireValueRef, start: usize) -> Option<WireValueChunk> {
-        self.held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .read(reference, start)
+        self.held().read(reference, start)
+    }
+
+    fn held(&self) -> MutexGuard<'_, HeldValues> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The frame `event` goes out as, its large value held for the link when inline it would
@@ -141,7 +152,7 @@ impl NativeEncoder {
         if inline.len() <= NATIVE_FRAME_BYTES {
             return Ok(inline);
         }
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = self.held();
         match &mut frame.envelope.event {
             WireEvent::ToolDone(done) => match &mut done.model_output {
                 Some(output) => held.hold(output)?,
@@ -168,16 +179,12 @@ impl EventEncoder for NativeEncoder {
             SessionEvent::Boundary(snapshot) => self.boundary_frame(snapshot),
         }
         .map_err(io::Error::other)?;
-        if frame.len() > NATIVE_FRAME_BYTES {
-            warn!(
-                sequence = event.sequence(),
-                bytes = frame.len(),
-                cap = NATIVE_FRAME_BYTES,
-                "native frame over the frame cap, link cut to a resync"
-            );
-            return Err(io::ErrorKind::FileTooLarge.into());
+        if frame.len() <= NATIVE_FRAME_BYTES {
+            return output.write_all(&frame);
         }
-        output.write_all(&frame)
+        let json = String::from_utf8(frame).map_err(io::Error::other)?;
+        let frame = self.held().hold_json(json);
+        serde_json::to_writer(output, &WireFrameRef { frame }).map_err(io::Error::other)
     }
 }
 
@@ -189,9 +196,23 @@ pub enum StreamFrame {
 }
 
 impl NativeDecoder {
-    /// Reads a frame of a session's stream, an event or a boundary.
-    pub fn decode_stream(&mut self, bytes: &[u8]) -> Result<StreamFrame, NativeError> {
+    /// Reads a frame of a session's stream, an event or a boundary, reading one sent as a
+    /// [`WireFrameRef`] with `read` first.
+    pub fn decode_stream(
+        &mut self,
+        bytes: &[u8],
+        read: impl FnMut(&WireValueRef, usize) -> Option<WireValueChunk>,
+    ) -> Result<StreamFrame, NativeError> {
         let frame: Value = serde_json::from_slice(bytes)?;
+        if frame.get(FRAME_REF_KEY).is_none() {
+            return self.decode_held(frame);
+        }
+        let WireFrameRef { frame } = serde_json::from_value(frame)?;
+        let held = WireLarge::<Value>::Reference(frame).resolve(read)?;
+        self.decode_held(held)
+    }
+
+    fn decode_held(&mut self, frame: Value) -> Result<StreamFrame, NativeError> {
         if frame.get(BOUNDARY_KEY).is_some() {
             return Ok(StreamFrame::Boundary(Box::new(serde_json::from_value(
                 frame,
@@ -241,9 +262,14 @@ impl NativeMirror {
         &self.snapshot
     }
 
-    /// Applies the frame after the last one applied.
-    pub fn apply(&mut self, bytes: &[u8]) -> Result<Mirrored, MirrorError> {
-        let frame = self.decoder.decode_stream(bytes)?;
+    /// Applies the frame after the last one applied, reading one sent as a [`WireFrameRef`]
+    /// with `read` first.
+    pub fn apply(
+        &mut self,
+        bytes: &[u8],
+        read: impl FnMut(&WireValueRef, usize) -> Option<WireValueChunk>,
+    ) -> Result<Mirrored, MirrorError> {
+        let frame = self.decoder.decode_stream(bytes, read)?;
         let held = self.snapshot.session.sequence;
         let sequence = match &frame {
             StreamFrame::Event(event) => event.sequence,
@@ -316,7 +342,8 @@ mod tests {
     const INLINE_LOST: &str = "a value that fits in a frame must stay inline";
     const READ_DIVERGED: &str = "a referenced value must read back byte for byte";
     const OVER_THE_CAP: &str = "no frame a link takes may exceed the frame cap";
-    const NOT_CUT: &str = "an event no reference brings under the frame cap must cut the link";
+    const FRAME_CUT: &str =
+        "a frame over the cap must reach a healthy link as a reference to it, with no resync";
     const RELEASED: &str = "a value released for newer ones must fail to resolve";
 
     struct Sections;
@@ -324,6 +351,21 @@ mod tests {
     impl BoundarySections for Sections {
         fn host(&self) -> WireHostSections {
             host_sections()
+        }
+
+        fn tab(&self) -> WireTabSections {
+            tab_sections()
+        }
+    }
+
+    /// Host sections that take a boundary frame over the cap.
+    struct LargeSections;
+
+    impl BoundarySections for LargeSections {
+        fn host(&self) -> WireHostSections {
+            let mut host = host_sections();
+            host.effective_model.model = large_output();
+            host
         }
 
         fn tab(&self) -> WireTabSections {
@@ -369,7 +411,9 @@ mod tests {
         while let Ok(event) = remote.try_recv() {
             match event {
                 RemoteEvent::Envelope(frame) => {
-                    if let Mirrored::Event(envelope) = mirror.apply(&frame.bytes).unwrap() {
+                    if let Mirrored::Event(envelope) =
+                        mirror.apply(&frame.bytes, |_, _| None).unwrap()
+                    {
                         shown.push(serde_json::to_value(envelope).unwrap());
                     }
                 }
@@ -538,12 +582,20 @@ mod tests {
         let remote = hub.subscribe_remote(NETWORK_BUDGET_BYTES, encoder.clone());
         let mut mirror = mirror(&remote);
         hub.publish(published(event)).unwrap();
-        let (shown, cut) = drain(&remote, &mut mirror);
-        assert!(!cut, "{LARGE_EVENT_CUT}");
-        let shown = shown
-            .into_iter()
-            .next()
-            .map(|shown| serde_json::from_value(shown).unwrap());
+        let mut shown = None;
+        while let Ok(event) = remote.try_recv() {
+            let RemoteEvent::Envelope(frame) = event else {
+                panic!("{LARGE_EVENT_CUT}");
+            };
+            let applied = mirror
+                .apply(&frame.bytes, |reference, start| {
+                    encoder.read(reference, start)
+                })
+                .unwrap();
+            if let Mirrored::Event(envelope) = applied {
+                shown = Some(*envelope);
+            }
+        }
         (encoder, shown)
     }
 
@@ -608,12 +660,15 @@ mod tests {
         referenced
     }
 
-    /// Every frame a link takes fits the frame cap. An event that still would not once its
-    /// large value travels as a reference cuts the link to a resync.
+    /// Every frame a link takes fits the frame cap, and no frame's size cuts the link. An event
+    /// still over the cap once its large value travels as a reference goes out as a reference
+    /// to the whole frame, which the front end reads before it applies the frame.
     #[test]
     fn every_frame_a_link_takes_fits_the_frame_cap() {
         let hub = hub();
-        let remote = hub.subscribe_remote(NETWORK_BUDGET_BYTES, encoder());
+        let encoder = encoder();
+        let remote = hub.subscribe_remote(NETWORK_BUDGET_BYTES, encoder.clone());
+        let mut mirror = mirror(&remote);
         let output = large_output();
         for event in [
             done_with(&output),
@@ -622,31 +677,78 @@ mod tests {
             AgentEvent::TextDelta {
                 text: SAID.to_owned(),
             },
-            AgentEvent::TextDelta { text: output },
+            AgentEvent::TextDelta {
+                text: output.clone(),
+            },
         ] {
             hub.publish(published(event)).unwrap();
         }
 
-        let mut taken = Vec::new();
+        let mut frames = Vec::new();
         while let Ok(event) = remote.try_recv() {
-            taken.push(event);
+            let RemoteEvent::Envelope(frame) = event else {
+                panic!("{FRAME_CUT}");
+            };
+            frames.push(frame);
         }
 
-        let frames: Vec<usize> = taken
+        let sizes: Vec<usize> = frames.iter().map(|frame| frame.bytes.len()).collect();
+        assert!(
+            sizes.iter().all(|bytes| *bytes <= NATIVE_FRAME_BYTES),
+            "{OVER_THE_CAP}: {sizes:?}"
+        );
+        let shown: Vec<Mirrored> = frames
             .iter()
-            .filter_map(|event| match event {
-                RemoteEvent::Envelope(frame) => Some(frame.bytes.len()),
-                RemoteEvent::Resync { .. } => None,
+            .map(|frame| {
+                mirror
+                    .apply(&frame.bytes, |reference, start| {
+                        chunk_in_a_frame(&encoder, reference, start)
+                    })
+                    .unwrap()
             })
             .collect();
+        let Some(Mirrored::Event(last)) = shown.last() else {
+            panic!("{FRAME_CUT}");
+        };
+        let WireEvent::TextDelta { text } = &last.event else {
+            panic!("{FRAME_CUT}");
+        };
+        assert_eq!(shown.len(), 5, "{FRAME_CUT}");
+        assert!(*text == output, "{READ_DIVERGED}");
+    }
+
+    /// A boundary whose snapshot is over the frame cap reaches a healthy link as a reference to
+    /// the frame, and the front end installs what it carried.
+    #[test]
+    fn a_boundary_over_the_frame_cap_reaches_a_link_as_a_frame_reference() {
+        let hub = hub();
+        let encoder = Arc::new(NativeEncoder::new(Arc::new(LargeSections)));
+        let remote = hub.subscribe_remote(NETWORK_BUDGET_BYTES, encoder.clone());
+        let mut mirror = mirror(&remote);
+        hub.reset_with(None, BOUNDARY_RUN, REWRITE_GENERATION, None, || {});
+
+        let Ok(RemoteEvent::Envelope(frame)) = remote.try_recv() else {
+            panic!("{FRAME_CUT}");
+        };
+        let sent: Value = serde_json::from_slice(&frame.bytes).unwrap();
+        let installed = mirror.apply(&frame.bytes, |reference, start| {
+            chunk_in_a_frame(&encoder, reference, start)
+        });
+
         assert!(
-            frames.iter().all(|bytes| *bytes <= NATIVE_FRAME_BYTES),
-            "{OVER_THE_CAP}: {frames:?}"
+            frame.bytes.len() <= NATIVE_FRAME_BYTES && sent.get(FRAME_REF_KEY).is_some(),
+            "{FRAME_CUT}"
         );
-        assert_eq!(frames.len(), 4, "{LARGE_EVENT_CUT}");
+        assert!(matches!(installed, Ok(Mirrored::Installed)), "{FRAME_CUT}");
         assert!(
-            matches!(taken.last(), Some(RemoteEvent::Resync { .. })),
-            "{NOT_CUT}"
+            serde_json::to_value(mirror.snapshot()).unwrap()
+                == serde_json::to_value(WireSnapshot::new(
+                    &hub.snapshot(),
+                    LargeSections.host(),
+                    tab_sections(),
+                ))
+                .unwrap(),
+            "{READ_DIVERGED}"
         );
     }
 
@@ -690,9 +792,9 @@ mod tests {
             panic!("{HEALTHY_CUT}");
         };
 
-        let skipped = mirror.apply(&second.bytes);
-        mirror.apply(&first.bytes).unwrap();
-        let repeated = mirror.apply(&first.bytes);
+        let skipped = mirror.apply(&second.bytes, |_, _| None);
+        mirror.apply(&first.bytes, |_, _| None).unwrap();
+        let repeated = mirror.apply(&first.bytes, |_, _| None);
 
         assert!(matches!(
             skipped,
