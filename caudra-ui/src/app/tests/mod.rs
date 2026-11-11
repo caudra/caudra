@@ -302,6 +302,8 @@ mod overlay_scrollbar_selection;
 mod permissions;
 mod question_forms;
 mod queueing;
+#[cfg(unix)]
+mod remote_tab;
 mod rendering;
 mod sessions;
 mod shell_commands;

@@ -153,6 +153,9 @@ pub(crate) struct AgentHandles {
     /// Whether a `next` delivery may take its turn, as the app last said.
     client_automations: Arc<ClientAutomations>,
     session_id: CaudraId,
+    /// Whether the session's runtime runs in the tab's process, where the tab reads what the
+    /// runtime shares in place of asking it.
+    in_process: bool,
     background_wake: Option<BackgroundWake>,
     /// The close [`Self::begin_close`] started, which exit joins, and what stands until the
     /// session's runtime has stopped.
@@ -332,6 +335,7 @@ impl Attaching {
             restored,
             resources,
             shares,
+            intents,
             ..
         } = reads;
         events.hear_boundaries(&mut agent_rx);
@@ -377,6 +381,7 @@ impl Attaching {
             shares,
             client_automations,
             session_id,
+            in_process: intents.is_some(),
             background_wake,
             closing: None,
             person_prompts,
@@ -674,14 +679,19 @@ impl AgentHandles {
         app.agent_rewrite_generation = self.history.load().rewrite_generation;
         app.agent_first_run_id = app.run_id;
         app.forget_merged_history();
-        app.btw_prompt = Some(Arc::clone(&self.btw_prompt));
+        app.runtime_in_process = self.in_process;
+        app.btw_prompt = self.in_process.then(|| Arc::clone(&self.btw_prompt));
         app.record_writer = None;
         app.client_state_sink = self.client_state_runtime().map(ClientStateSink::new);
-        app.subagent_history = Some(self.shares.subagent_history.clone());
+        app.subagent_history = self
+            .in_process
+            .then(|| self.shares.subagent_history.clone());
         app.learner = Some(Arc::clone(&self.shares.learner));
-        app.context_store = Some(self.context_store.clone());
+        app.context_store = self.in_process.then(|| self.context_store.clone());
         app.main_context_pending = self.context_store.latest(&ContextKey::Main).is_none();
-        app.tools_preview_source = Some(Arc::clone(&self.tools_preview_source));
+        app.tools_preview_source = self
+            .in_process
+            .then(|| Arc::clone(&self.tools_preview_source));
         if app
             .execution_mode
             .as_ref()

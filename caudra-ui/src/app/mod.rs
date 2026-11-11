@@ -742,6 +742,9 @@ pub struct App {
     pub(crate) task_host: Option<Arc<WorkflowHostContext>>,
     /// The tab's session runtime, which continues a stopped task for it.
     pub(crate) session_runtime: Option<Arc<dyn SessionControl>>,
+    /// Whether that runtime runs in the tab's process, reading the tab's own permissions and
+    /// profile. One on another host is asked for each read.
+    pub(crate) runtime_in_process: bool,
     /// The answers the tab asked the session's runtime for and has yet to have.
     pending_answers: Vec<answers::PendingAnswer>,
     session_reads: session_reads::SessionReads,
@@ -1184,6 +1187,7 @@ impl App {
             background: None,
             task_host: None,
             session_runtime: None,
+            runtime_in_process: true,
             pending_answers: Vec::new(),
             session_reads: session_reads::SessionReads::default(),
             task_continuation: None,
@@ -4980,8 +4984,10 @@ impl App {
             .as_ref()
             .map(|prompt| Arc::from(prompt.system.as_str()))
             .unwrap_or_else(|| Arc::from(""));
-        let edited = bound
-            .is_some_and(|prompt| prompt.outdated_by(self.state.system_prompt_profile.as_deref()));
+        let edited = self.runtime_in_process
+            && bound.is_some_and(|prompt| {
+                prompt.outdated_by(self.state.system_prompt_profile.as_deref())
+            });
         self.system_prompt_modal
             .open(system, &self.state.system_prompt_profile_name, edited);
     }

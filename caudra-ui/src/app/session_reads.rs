@@ -70,7 +70,7 @@ impl App {
             tools_preview: self.tools_preview_source.as_deref(),
             btw_prompt: self.btw_prompt.as_ref().map(|prompt| prompt.load_full()),
             subagent_history: self.subagent_history.as_ref(),
-            permissions: Some(&self.permissions),
+            permissions: self.runtime_in_process.then_some(&self.permissions),
         }
     }
 
