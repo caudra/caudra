@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { answeredText } from "@/acp/controls"
-import { UNSHOWN_TEXT } from "@/chat/reducer"
+import { itemsOf, UNSHOWN_TEXT } from "@/chat/reducer"
 import type { Readiness } from "@/chat/types"
 import {
   DIRECTORY_ASKS_AT_ONCE,
@@ -126,7 +126,7 @@ test("what arrives while a session loads shows after its replay, in order", () =
     readiness("ready")
   )
 
-  const texts = final.sessions[SESSION]!.items.flatMap((item) => ("text" in item ? [item.text] : []))
+  const texts = itemsOf(final.sessions[SESSION]!).flatMap((item) => ("text" in item ? [item.text] : []))
   expect(texts).toEqual([UNSHOWN_TEXT, answeredText(null, "permission")])
   expect(final.held).toEqual({})
 })
@@ -377,7 +377,7 @@ test("a session held by an unlinked TUI offers Move to server without replaying 
     ...held(),
     effects.none(),
     model((current) => {
-      expect(current.sessions[SESSION]).toMatchObject({ readiness: "held", items: [], blockedBy: { pid: HOLDER_PID, kind: "tui", takeOver: true } })
+      expect(current.sessions[SESSION]).toMatchObject({ readiness: "held", entities: {}, blockedBy: { pid: HOLDER_PID, kind: "tui", takeOver: true } })
       expect(current.chatError).toBeNull()
     }),
     prompted,

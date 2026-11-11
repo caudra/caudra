@@ -23,6 +23,7 @@ import {
   transcript,
   type ChatStep,
 } from "@/chat/machine/fixtures"
+import { itemsOf } from "@/chat/reducer"
 
 const OLD_RUN = 1
 const NEW_RUN = 2
@@ -76,12 +77,13 @@ test("a stop crossed by a boundary into a newer run names the old run, loads onc
     effects.ignore("RefreshProjects"),
     message({ type: "CancelAnswered", key: SELF, channel: 1, sessionId: SESSION, outcome: { status: "stale", currentRunId: NEW_RUN } }),
     effects.expect("Held", { sessionId: SESSION, count: 1 }),
+    effects.expect("Held", { sessionId: SESSION, count: 2 }),
     loads(SESSION),
     effects.expectNo("Load"),
     effects.ignore(...LOAD_SIDE_EFFECTS)
   )
 
-  expect(final.sessions[SESSION]!.items.flatMap((item) => ("text" in item ? [item.text] : []))).toEqual([CANCEL_STALE_TEXT])
+  expect(itemsOf(final.sessions[SESSION]!).flatMap((item) => ("text" in item ? [item.text] : []))).toEqual([CANCEL_STALE_TEXT])
 })
 
 test("a stop on a host without fenced cancel cancels the turn", () => {
@@ -120,7 +122,7 @@ test("a turn's late end for an earlier prompt leaves the newer turn running", ()
     sent("p2", SECOND),
     effects.expect("Send", { promptId: "p2", steer: false }),
     message({ type: "TurnEnded", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1", stopReason: "end_turn", error: null }),
-    effects.expectExact([{ type: "EndRun", sessionId: SESSION }, { type: "ScheduleFlush" }]),
+    effects.expectExact([{ type: "EndRun", sessionId: SESSION }]),
     message({ type: "FlushDue" }),
     turnOf("p2")
   )
@@ -135,14 +137,14 @@ test("a prompt during a turn steers it, showing nothing until the server echoes 
     message({ type: "FlushDue" }),
     effects.ignore("ScheduleFlush"),
     model((current) => {
-      items = current.sessions[SESSION]!.items.length
+      items = itemsOf(current.sessions[SESSION]!).length
     }),
     sent("p1", STEER),
     effects.expectExact([
       { type: "Send", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1", messageId: "m-p1", content: content(STEER), steer: true },
     ]),
     model((current) => {
-      expect(current.sessions[SESSION]!.items).toHaveLength(items)
+      expect(itemsOf(current.sessions[SESSION]!)).toHaveLength(items)
       expect(current.sent["m-p1"]).toBe(true)
       expect(current.queued).toBeNull()
     }),
@@ -262,7 +264,7 @@ test("the originating tab shows sent images before the server replays the prompt
     message({ type: "SentPrompt", sessionId: SESSION, promptId: "p1", messageId: "m-p1", text: FIRST, content: sentContent }),
     effects.expectExact([{ type: "Send", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1", messageId: "m-p1", content: sentContent, steer: false }]),
     model((current) =>
-      expect(current.sessions[SESSION]!.items[0]).toMatchObject({
+      expect(itemsOf(current.sessions[SESSION]!)[0]).toMatchObject({
         type: "message",
         role: "user",
         text: FIRST,

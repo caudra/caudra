@@ -1,4 +1,3 @@
-import type { PlanEntryStatus } from "@agentclientprotocol/sdk"
 import { MessageSquareIcon, SquareTerminalIcon } from "lucide-react"
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react"
 
@@ -13,10 +12,10 @@ import { CiteSelection } from "@/chat/cite"
 import { brief } from "@/chat/budget"
 import { InterruptedBanner } from "@/chat/interrupted-banner"
 import { MessageList } from "@/chat/message-list"
-import { CardContext } from "@/chat/cards"
 import { SessionControls, SessionControlsPanel } from "@/controls/button"
-import type { ChatSession, Subagent, ToolItem } from "@/chat/types"
-import { Badge } from "@/components/ui/badge"
+import { ServicesContext, useSessionTranscript, type ChatServices } from "@/chat/transcript"
+import { lastPrompt } from "@/chat/turns"
+import type { ChatSession } from "@/chat/types"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { baseName } from "@/lib/paths"
@@ -35,66 +34,12 @@ import {
   type AppState,
   type Reach,
 } from "@/store"
-import { TaskLink } from "@/orchestration/task-link"
 
 export { HELD_PLACEHOLDER, CLOSED_PLACEHOLDER } from "@/composer/composer"
 export { omittedNote, omittedSettingsNote } from "@/composer/pickers"
-const PLAN_MARKS: Record<PlanEntryStatus, string> = {
-  pending: "○",
-  in_progress: "◐",
-  completed: "●",
-}
-const SUBAGENT_LABELS: Record<Subagent["state"], string> = {
-  working: "Working",
-  completed: "Done",
-  failed: "Failed",
-  stopped: "Stopped",
-}
 const BtwPanel = lazy(() => import("@/btw/panel"))
 const CWD_PLACEHOLDER = "/path/to/project"
 export const UNTITLED_SESSION = "New session"
-
-function Plan({ session }: { session: ChatSession }) {
-  if (session.plan.length === 0) {
-    return null
-  }
-  return (
-    <ol className="flex flex-col gap-0.5 rounded-lg border px-3 py-2 text-xs" data-testid="plan">
-      {session.plan.map((entry, index) => (
-        <li key={index} data-status={entry.status} className="flex gap-2">
-          <span aria-hidden>{PLAN_MARKS[entry.status]}</span>
-          <span className={entry.status === "completed" ? "text-muted-foreground line-through" : ""}>
-            {entry.content}
-          </span>
-        </li>
-      ))}
-    </ol>
-  )
-}
-
-function Subagents({ rows }: { rows: Subagent[] }) {
-  if (rows.length === 0) {
-    return null
-  }
-  return (
-    <ul className="flex flex-col gap-1 text-xs" data-testid="subagents">
-      {rows.map((row) => (
-        <li key={row.id} className="flex items-center gap-2" data-testid="subagent" data-state={row.state}>
-          <Badge variant={row.state === "failed" ? "destructive" : "secondary"}>
-            {SUBAGENT_LABELS[row.state]}
-          </Badge>
-          <span className="min-w-0 flex-1 truncate">
-            <TaskLink taskId={row.id}>{row.label}</TaskLink>
-          </span>
-          {row.activity && row.state === "working" && (
-            <span className="truncate text-muted-foreground">{row.activity}</span>
-          )}
-          {row.tokens !== null && <span className="text-muted-foreground">{row.tokens} tokens</span>}
-        </li>
-      ))}
-    </ul>
-  )
-}
 
 interface DirectoryFormProps {
   action: string
@@ -249,23 +194,23 @@ function Session({ session }: { session: ChatSession }) {
   const outputPage = useApp((state) => state.outputPage)
   const stopChild = useApp((state) => state.stopChild)
   const editDiff = useApp((state) => state.editDiff)
-  const context = useMemo(() => {
-    const childTools = new Map<string, ToolItem[]>()
-    for (const item of session.items) {
-      if (item.type !== "tool" || !item.call.subagentId) continue
-      const tools = childTools.get(item.call.subagentId) ?? []
-      tools.push(item)
-      childTools.set(item.call.subagentId, tools)
-    }
-    return { sessionId: session.id, outputPage: (id: string, handle: string, offset: number) => outputPage(session.id, id, handle, offset), stopChild: ready ? (id: string, kind: "subagent" | "task") => stopChild(session.id, id, kind) : undefined, editDiff: (request: EditRequest) => editDiff(session.id, request), childTools }
-  }, [session.id, session.items, outputPage, stopChild, editDiff, ready])
+  const transcript = useSessionTranscript(session.id)
+  const services = useMemo<ChatServices>(
+    () => ({
+      sessionId: session.id,
+      outputPage: (id, handle, offset) => outputPage(session.id, id, handle, offset),
+      stopChild: ready ? (id, kind) => stopChild(session.id, id, kind) : undefined,
+      editDiff: (request: EditRequest) => editDiff(session.id, request),
+    }),
+    [session.id, outputPage, stopChild, editDiff, ready]
+  )
   const turnFooter = useCallback(
     (messageId: string) => <TurnChanges sessionId={session.id} messageId={messageId} />,
     [session.id]
   )
-  useTurnEndRefresh(session.id, session.items, running)
+  useTurnEndRefresh(session.id, lastPrompt(session.turns), running)
   const [controlsOpen, setControlsOpen] = useState(false)
-  const totals = useMemo(() => session.items.reduce((sum, item) => item.type === "usage" ? { tokens: sum.tokens + item.event.usage.input_tokens + item.event.usage.output_tokens, cost: sum.cost + (item.event.costUsd ?? 0), priced: sum.priced + (item.event.costUsd === null ? 0 : 1), turns: sum.turns + 1 } : sum, { tokens: 0, cost: 0, priced: 0, turns: 0 }), [session.items])
+  const { totals } = session
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="chat" data-busy={running}>
       <header className="chat-header border-b px-4 py-1">
@@ -280,12 +225,12 @@ function Session({ session }: { session: ChatSession }) {
           <SideQuestion sessionId={session.id} />
           <SessionControls sessionId={session.id} open={() => setControlsOpen(true)} />
           <OpenInTerminal session={session} />
-          {totals.turns > 0 && <details className="relative text-xs"><summary className="py-1.5">Usage</summary><div className="absolute right-0 z-20 mt-1 w-56 rounded-lg border bg-popover p-3 shadow-md"><p>{totals.turns} reported turns</p><p>{totals.tokens.toLocaleString()} tokens{totals.priced > 0 && ` · $${totals.cost.toFixed(4)}`}</p>{totals.priced < totals.turns && <p>Some turns have no reported price.</p>}{session.usage && <p>Context · {session.usage.used.toLocaleString()} / {session.usage.size.toLocaleString()}</p>}</div></details>}
+          {totals.reports > 0 && <details className="relative text-xs"><summary className="py-1.5">Usage</summary><div className="absolute right-0 z-20 mt-1 w-56 rounded-lg border bg-popover p-3 shadow-md"><p>{totals.reports} reported turns</p><p>{(totals.inputTokens + totals.outputTokens).toLocaleString()} tokens{totals.priced > 0 && ` · $${totals.costUsd.toFixed(4)}`}</p>{totals.priced < totals.reports && <p>Some turns have no reported price.</p>}{session.usage && <p>Context · {session.usage.used.toLocaleString()} / {session.usage.size.toLocaleString()}</p>}</div></details>}
         </div>
         <SideQuestionPanel sessionId={session.id} />
         {controlsOpen && <SessionControlsPanel sessionId={session.id} close={() => setControlsOpen(false)} />}
       </header>
-      <CardContext value={context}><MessageList key={session.id} items={session.items} sessionId={session.id} running={running} turnFooter={turnFooter} /></CardContext>
+      <ServicesContext value={services}><MessageList key={session.id} transcript={transcript} sessionId={session.id} running={running} turnFooter={turnFooter} /></ServicesContext>
       <div className="flex flex-col gap-2 px-4 empty:hidden">
         {session.readiness === "held" && session.blockedBy !== null && (
           <HeldBanner session={session} holder={session.blockedBy} />
@@ -298,8 +243,6 @@ function Session({ session }: { session: ChatSession }) {
             Catching up…
           </p>
         )}
-        {!session.items.some((item) => item.type === "plan") && <Plan session={session} />}
-        {!session.items.some((item) => item.type === "subagent") && <Subagents rows={session.subagents} />}
         <fieldset disabled={!writable} className="contents">
           {session.asks.map((ask) => (
             <AskCard key={String(ask.requestId)} ask={ask} />

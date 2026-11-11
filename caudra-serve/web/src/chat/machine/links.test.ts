@@ -222,6 +222,7 @@ test("an instance that leaves the listing has its socket closed, its questions c
       { type: "CloseSocket", key: LINKED_KEY, channel: 1 },
       { type: "AbortDirectories", key: LINKED_KEY },
       { type: "AnswerAsk", requestId: `${LINKED_KEY}:ask-1`, answer: CANCELLED },
+      { type: "ScheduleFlush" },
     ]),
     model((current) => {
       expect(current.nodeChats[LINKED_KEY]?.connection).toBe("idle")

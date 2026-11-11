@@ -1,16 +1,16 @@
 import { createContext, memo, useContext, useState, type ReactNode } from "react"
 import { useRouter } from "@tanstack/react-router"
 
-import type { ChangeView, EditRequest } from "@/acp/changes"
-import { toolOutputSchema, type ToolOutput, type OutputPage } from "@/acp/structured"
+import { toolOutputSchema, type ToolOutput } from "@/acp/structured"
 import { ChangeDiff, useEditView } from "@/chat/change-diff"
 import { CodeBlock } from "@/chat/code-block"
 import { DiffPending } from "@/diff/pending"
 import { MediaRow } from "@/media/row"
 import { outputMedia } from "@/media/model"
 import { Markdown, linkable } from "@/chat/markdown"
-import { BoundedText, ToolCard } from "@/chat/tool-card"
-import type { Subagent, ToolItem } from "@/chat/types"
+import { BoundedText, ToolRow } from "@/chat/tool-card"
+import { ServicesContext, useChildCalls } from "@/chat/transcript"
+import type { Subagent } from "@/chat/types"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { TaskLink } from "@/orchestration/task-link"
@@ -50,15 +50,6 @@ const TEXT_STYLE =
   "max-h-96 overflow-auto rounded-md bg-muted/30 p-2 font-mono text-xs whitespace-pre-wrap break-words"
 const MAX_NESTING = 8
 const PAGE_ENTRIES = 50
-
-export const CardContext = createContext<{
-  sessionId?: string
-  outputPage?: (id: string, handle: string, offset: number) => Promise<OutputPage>
-  stopChild?: (id: string, kind: "subagent" | "task") => Promise<void>
-  /** One edit's change as the server diffs it, or null where it cannot. */
-  editDiff?: (request: EditRequest) => Promise<ChangeView | null>
-  childTools?: ReadonlyMap<string, ToolItem[]>
-}>({})
 
 /** Set around a call's output while it is still being written, which the server is not asked to
  * diff yet. */
@@ -139,7 +130,7 @@ function Entries<T>({
   )
 }
 function DiffBody({ path, before = "", after = "", patch }: { path: string; before?: string; after?: string; patch?: string }) {
-  const { editDiff } = useContext(CardContext)
+  const { editDiff } = useContext(ServicesContext)
   const live = useContext(LiveOutput)
   const oversized = before.length + after.length + (patch?.length ?? 0) > MAX_DIFF_CHARS
   const view = useEditView(editDiff, oversized || live ? null : patch === undefined ? { path, before, after } : { patch })
@@ -166,15 +157,15 @@ export function ChildControls({
   kind: "subagent" | "task"
   active: boolean
 }) {
-  const { stopChild, childTools } = useContext(CardContext)
+  const { stopChild } = useContext(ServicesContext)
   const [stopping, setStopping] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const tools = childTools?.get(id) ?? []
+  const tools = useChildCalls(id)
   return (
     <div className="flex flex-col gap-2">
       {tools.length > 0 && (
         <Details title={`Open transcript · ${tools.length} calls`}>
-          <Entries entries={tools}>{(item) => <ToolCard key={item.key} item={item} />}</Entries>
+          <Entries entries={tools}>{(key) => <ToolRow key={key} id={key} />}</Entries>
         </Details>
       )}
       {active && stopChild && (

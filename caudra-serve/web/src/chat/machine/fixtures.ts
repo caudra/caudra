@@ -1,7 +1,7 @@
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
 
 import type { Ask } from "@/chat/types"
-import { emptySession } from "@/chat/reducer"
+import { emptySession, itemsOf } from "@/chat/reducer"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode, NodeInstance } from "@/nodes/api"
 import { instanceKey } from "@/nodes/routing"
@@ -162,7 +162,7 @@ export function replays(sessionId: string = SESSION, turns: [string, string][] =
 
 /** What `sessionId` shows: each message as its role and text, anything else as its type. */
 export function transcript(current: ChatModel, sessionId: string = SESSION): (string | [string, string])[] {
-  return current.sessions[sessionId]!.items.map((item) => (item.type === "message" ? [item.role, item.text] : item.type))
+  return itemsOf(current.sessions[sessionId]!).map((item) => (item.type === "message" ? [item.role, item.text] : item.type))
 }
 
 /** Closes the current socket to `key` with `code`. */

@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test"
+import { test, expect, type Page } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -11,16 +11,20 @@ const STREAM_FRAMES = 90
 const RUNS = 5
 const MARKER = "Long timeline replay is visible."
 const CHUNK = "Streaming the next line of the long conversation.\n"
+const PARAGRAPHS = 4000
+/** One page of a long reply: `SHOWN_LINES` in `src/chat/budget.ts`. */
+const PAGE_LINES = 500
+/** Every element the list may hold for one page of paragraphs and what frames them. */
+const PAGE_NODES = 2 * PAGE_LINES
+const LONG_REPLY_CHUNKS = 30
 
 interface FixtureWindow extends Window {
   fixtureSocket: WebSocket
   fixtureLoaded: boolean
 }
 
-test("5000-call replay bounds the DOM and measures streaming frames", async ({ page }, info) => {
-  test.setTimeout(120_000)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
+/** Keeps the page's chat socket where a test can speak on it as the server would. */
+async function tapSocket(page: Page) {
   await page.addInitScript(() => {
     const state = window as unknown as FixtureWindow
     const NativeSocket = WebSocket
@@ -44,6 +48,9 @@ test("5000-call replay bounds the DOM and measures streaming frames", async ({ p
       }
     }
   })
+}
+
+async function newSession(page: Page) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], {
     env: runtime.env,
@@ -55,6 +62,15 @@ test("5000-call replay bounds the DOM and measures streaming frames", async ({ p
   await page.getByTestId("cwd").fill(runtime.project)
   await page.getByTestId("new-session").click()
   await expect(page.getByTestId("prompt")).toBeVisible()
+  await expect.poll(() => page.evaluate(() => (window as unknown as FixtureWindow).fixtureLoaded)).toBe(true)
+}
+
+test("5000-call replay bounds the DOM and measures streaming frames", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  await tapSocket(page)
+  await newSession(page)
   const results: unknown[] = []
   for (let run = 0; run < RUNS; run++) {
     if (run > 0) await page.reload()
@@ -132,6 +148,16 @@ test("5000-call replay bounds the DOM and measures streaming frames", async ({ p
           longTasks.push(...list.getEntries().map((entry) => entry.duration))
         )
         observer.observe({ type: "longtask", buffered: false })
+        const rows = [...document.querySelectorAll(".timeline-row")]
+        const streamed = rows.find((row) => row.textContent?.includes(marker))
+        let redrawnSiblings = 0
+        const redraws = new MutationObserver((records) => {
+          for (const { target } of records) {
+            const row = (target instanceof Element ? target : target.parentElement)?.closest(".timeline-row")
+            if (row && row !== streamed) redrawnSiblings++
+          }
+        })
+        redraws.observe(document.querySelector('[data-testid="message-list"]')!, { subtree: true, childList: true, characterData: true, attributes: true })
         const deltas: number[] = []
         let last = await paint()
         for (let index = 0; index < streamFrames; index++) {
@@ -148,10 +174,12 @@ test("5000-call replay bounds the DOM and measures streaming frames", async ({ p
         }
         await paint()
         observer.disconnect()
+        redraws.disconnect()
         deltas.sort((a, b) => a - b)
         return {
           initialMs,
           renderedRows,
+          redrawnSiblings,
           frameP50Ms: deltas[Math.floor(deltas.length * 0.5)],
           frameP95Ms: deltas[Math.floor(deltas.length * 0.95)],
           frameMaxMs: deltas.at(-1),
@@ -164,6 +192,7 @@ test("5000-call replay bounds the DOM and measures streaming frames", async ({ p
       (MARKER + CHUNK.repeat(STREAM_FRAMES)).trim()
     )
     expect(sample.renderedRows).toBeLessThan(50)
+    expect(sample.redrawnSiblings).toBe(0)
     results.push(sample)
     await page.getByTestId("message-list").hover()
     await page.mouse.wheel(0, -1000000)
@@ -226,5 +255,48 @@ test("5000-call replay bounds the DOM and measures streaming frames", async ({ p
     JSON.stringify(report, null, 2)
   )
   console.log(`${info.project.name} timeline perf ${JSON.stringify(report)}`)
+  expect(errors).toEqual([])
+})
+
+test("a reply of thousands of paragraphs mounts one page of them however long it grows", async ({ page }) => {
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  await tapSocket(page)
+  await newSession(page)
+  const say = (text: string) =>
+    page.evaluate((said) => {
+      const sessionId = decodeURIComponent(location.pathname.split("/").at(-1)!)
+      ;(window as unknown as FixtureWindow).fixtureSocket.dispatchEvent(
+        new MessageEvent("message", {
+          data: JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { sessionId, update: { sessionUpdate: "agent_message_chunk", messageId: "long-reply", content: { type: "text", text: said } } }
+          })
+        })
+      )
+    }, text)
+  const mounted = () =>
+    page.getByTestId("message-list").evaluate((list) => ({ nodes: list.querySelectorAll("*").length, paragraphs: list.querySelectorAll("p").length }))
+  const paragraphs = (from: number, count: number) =>
+    Array.from({ length: count }, (_, index) => `Paragraph ${from + index} of the long reply.\n\n`).join("")
+
+  await say(paragraphs(0, PARAGRAPHS))
+  await expect(page.getByTestId("agent-message")).toContainText("Paragraph 0 of the long reply.")
+  await expect(page.getByTestId("show-more")).toBeVisible()
+  const first = await mounted()
+  for (let chunk = 0; chunk < LONG_REPLY_CHUNKS; chunk++) await say(paragraphs(PARAGRAPHS + chunk, 1))
+  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+  const grown = await mounted()
+
+  expect(first.paragraphs).toBeGreaterThan(0)
+  expect(first.paragraphs).toBeLessThanOrEqual(PAGE_LINES)
+  expect(first.nodes).toBeLessThan(PAGE_NODES)
+  expect(grown).toEqual(first)
+  await page.getByTestId("show-more").click()
+  await expect.poll(async () => (await mounted()).paragraphs).toBeGreaterThan(first.paragraphs)
+  const paged = await mounted()
+  expect(paged.paragraphs).toBeLessThanOrEqual(2 * PAGE_LINES)
+  expect(paged.nodes).toBeLessThan(2 * PAGE_NODES)
   expect(errors).toEqual([])
 })

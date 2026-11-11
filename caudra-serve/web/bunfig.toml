@@ -1,2 +1,2 @@
 [test]
-preload = ["./src/test/dom.ts"]
+preload = ["./src/test/dom.ts", "./src/test/plain-list.tsx"]

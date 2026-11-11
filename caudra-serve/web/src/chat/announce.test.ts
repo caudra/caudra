@@ -3,19 +3,17 @@ import { expect, test } from "bun:test"
 import { NEEDS_ANSWER, TURN_FINISHED, turnAnnouncement } from "@/chat/announce"
 import { emptySession } from "@/chat/reducer"
 import type { ChatSession } from "@/chat/types"
+import { sessionOf } from "@/test/transcript"
 
 const REPLY = "The fixture says hello."
 const RUNNING = { promptId: "prompt-1" }
 const ASK = {} as ChatSession["asks"][number]
 const idle = emptySession("session-1", "/project")
-const replied: ChatSession = {
-  ...idle,
-  items: [
-    { type: "message", key: "user-1", role: "user", text: "Read the fixture." },
-    { type: "message", key: "agent-1", role: "agent", text: REPLY },
-    { type: "message", key: "thought-1", role: "thought", text: "Thinking after the reply." }
-  ]
-}
+const replied = sessionOf([
+  { type: "message", key: "user-1", role: "user", text: "Read the fixture." },
+  { type: "message", key: "agent-1", role: "agent", text: REPLY },
+  { type: "message", key: "thought-1", role: "thought", text: "Thinking after the reply." }
+])
 
 test.each<[string, ChatSession, boolean, number, string | null]>([
   ["streaming says nothing", { ...replied, turn: RUNNING }, true, 0, null],

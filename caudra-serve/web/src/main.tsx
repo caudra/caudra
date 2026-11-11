@@ -7,6 +7,7 @@ import "./index.css"
 import { RouterProvider } from "@tanstack/react-router"
 import { openAcpSocket, socketUrl } from "@/acp/socket"
 import { appRouter, routerSessionRoute, syncSessionRoute } from "@/router"
+import { frameScheduler } from "@/lib/frame"
 import { takeLoginCode } from "@/lib/login-link"
 import { randomId } from "@/lib/random-id"
 import { createAppStore, StoreContext } from "@/store"
@@ -22,6 +23,11 @@ if (styleNonce) {
   setNonce(styleNonce)
 }
 
+function later(run: () => void, ms: number): () => void {
+  const timer = setTimeout(run, ms)
+  return () => clearTimeout(timer)
+}
+
 const loginCode = takeLoginCode()
 const router = appRouter()
 const store = createAppStore({
@@ -30,12 +36,9 @@ const store = createAppStore({
   tabStorage: sessionStorage,
   openSocket: (ticket, node, instance) => openAcpSocket(socketUrl(location, node, instance), ticket),
   route: routerSessionRoute(router, localStorage),
-  schedule: (flush) => requestAnimationFrame(flush),
+  schedule: frameScheduler({ requestFrame: (run) => requestAnimationFrame(run), setTimeout: later }),
   newPromptId: randomId,
-  setTimeout: (run, ms) => {
-    const timer = setTimeout(run, ms)
-    return () => clearTimeout(timer)
-  },
+  setTimeout: later,
 })
 const redeem = () => void store.getState().connect(takeLoginCode())
 syncSessionRoute(router, store)

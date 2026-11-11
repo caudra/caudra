@@ -1,14 +1,15 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react"
 
-import { CardContext } from "@/chat/cards"
+import { deriveRows } from "@/chat/timeline"
 import { TimelineItem } from "@/chat/timeline-row"
-import { timelineProjection } from "@/chat/timeline"
+import { fixedTranscript, ServicesContext, TranscriptContext, type ChatServices } from "@/chat/transcript"
 import { Button } from "@/components/ui/button"
 import { sessionFeatures, useApp } from "@/store"
 import {
   TRANSCRIPT_PAGE_MESSAGES,
   TRANSCRIPT_TAIL_FEATURE,
   transcriptSession,
+  type TranscriptPage,
   type TranscriptPosition
 } from "./model"
 import { transcriptStart } from "./refresh"
@@ -16,6 +17,14 @@ import { useRemote, useTailTranscript } from "./use-remote"
 
 const TRANSCRIPT_ROWS = 50
 const FOLLOW_END_PX = 24
+/** A saved transcript is read, never acted on. */
+const READ_ONLY: ChatServices = {}
+
+/** One saved page as the transcript its rows read, and those rows. */
+function pageRows(page: TranscriptPage, cursor: number) {
+  const session = transcriptSession(page, cursor)
+  return { cursor, source: fixedTranscript(session), rows: deriveRows(null, session).rows }
+}
 
 interface TranscriptProps {
   sessionId: string
@@ -81,17 +90,8 @@ function TailTranscript({ sessionId, taskId, invocationId, terminal = false }: T
     terminal,
     captureScroll
   )
-  const rows = useMemo(
-    () =>
-      data?.pages.flatMap((page) => {
-        const cursor = transcriptStart(page)
-        return timelineProjection()(transcriptSession(page, cursor).items).map((row) => ({
-          ...row,
-          key: `${cursor}/${row.key}`
-        }))
-      }) ?? [],
-    [data]
-  )
+  const pages = useMemo(() => data?.pages.map((page) => pageRows(page, transcriptStart(page))) ?? [], [data])
+  const empty = pages.every((page) => page.rows.length === 0)
   useLayoutEffect(() => {
     const before = scroll.current
     if (!before) return
@@ -146,18 +146,20 @@ function TailTranscript({ sessionId, taskId, invocationId, terminal = false }: T
           Loading transcript…
         </p>
       )}
-      {data && rows.length === 0 && (
-        <p className="text-sm text-muted-foreground">No saved messages yet.</p>
-      )}
-      <CardContext.Provider value={{}}>
+      {data && empty && <p className="text-sm text-muted-foreground">No saved messages yet.</p>}
+      <ServicesContext value={READ_ONLY}>
         <div className="flex min-w-0 flex-col gap-4" data-testid="task-transcript-rows">
-          {rows.map((row) => (
-            <div key={row.key} data-transcript-row={row.key}>
-              <TimelineItem row={row} />
-            </div>
+          {pages.map(({ cursor, source, rows }) => (
+            <TranscriptContext key={cursor} value={source}>
+              {rows.map((row) => (
+                <div key={row.key} data-transcript-row={`${cursor}/${row.key}`}>
+                  <TimelineItem row={row} />
+                </div>
+              ))}
+            </TranscriptContext>
           ))}
         </div>
-      </CardContext.Provider>
+      </ServicesContext>
     </section>
   )
 }
@@ -171,10 +173,8 @@ function ForwardTranscript({ sessionId, taskId, revision }: TranscriptProps) {
     [read, sessionId, taskId, cursor]
   )
   const { data: page, error, refresh } = useRemote(fetchTranscriptPage, revision)
-  const rows = useMemo(
-    () => (page ? timelineProjection()(transcriptSession(page, cursor).items) : []),
-    [page, cursor]
-  )
+  const shownPage = useMemo(() => (page ? pageRows(page, cursor) : null), [page, cursor])
+  const rows = shownPage?.rows ?? []
   function navigate(position: number) {
     setCursor(position)
     setShown(TRANSCRIPT_ROWS)
@@ -232,13 +232,17 @@ function ForwardTranscript({ sessionId, taskId, revision }: TranscriptProps) {
       {page && rows.length === 0 && (
         <p className="text-sm text-muted-foreground">No saved messages yet.</p>
       )}
-      <CardContext.Provider value={{}}>
-        <div className="flex min-w-0 flex-col gap-4" data-testid="task-transcript-rows">
-          {rows.slice(0, shown).map((row) => (
-            <TimelineItem key={row.key} row={row} />
-          ))}
-        </div>
-      </CardContext.Provider>
+      {shownPage && (
+        <ServicesContext value={READ_ONLY}>
+          <TranscriptContext value={shownPage.source}>
+            <div className="flex min-w-0 flex-col gap-4" data-testid="task-transcript-rows">
+              {rows.slice(0, shown).map((row) => (
+                <TimelineItem key={row.key} row={row} />
+              ))}
+            </div>
+          </TranscriptContext>
+        </ServicesContext>
+      )}
       {rows.length > shown && (
         <Button
           variant="outline"

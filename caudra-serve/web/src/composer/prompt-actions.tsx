@@ -3,6 +3,7 @@ import { toast } from "sonner"
 
 import { NEWER_SERVER, RETRY_FEATURE, REWIND_FEATURE } from "@/acp/composer"
 import { REVERT_FEATURE } from "@/acp/controls"
+import { lastPrompt } from "@/chat/turns"
 import { RESTORE_MODES } from "@/controls/model"
 import { SaidLine, SELECT_STYLE, useControl } from "@/controls/parts"
 import { Button } from "@/components/ui/button"
@@ -145,11 +146,10 @@ export function RevertPromptAction({ sessionId, messageKey }: { sessionId: strin
 
 export function RetryPromptAction({ sessionId, messageKey }: { sessionId: string; messageKey: string }) {
   const supported = useApp((state) => sessionFeatures(state, sessionId).includes(RETRY_FEATURE))
-  const last = useApp(
-    (state) =>
-      state.sessions[sessionId]?.items.findLast((item) => item.type === "message" && item.role === "user")
-        ?.key === messageKey
-  )
+  const last = useApp((state) => {
+    const session = state.sessions[sessionId]
+    return session !== undefined && lastPrompt(session.turns) === messageKey
+  })
   const ready = useApp(
     (state) =>
       chatOpenFor(state, sessionId) &&

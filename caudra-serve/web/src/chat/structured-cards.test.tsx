@@ -4,9 +4,9 @@ import { renderToStaticMarkup } from "react-dom/server"
 
 import { toolOutputSchema, structuredEventNotificationSchema } from "@/acp/structured"
 import { StructuredOutput } from "@/chat/cards"
-import { emptySession, reduce } from "@/chat/reducer"
-import { timelineProjection } from "@/chat/timeline"
-import type { ChatEvent, ToolItem } from "@/chat/types"
+import { emptySession, itemsOf, reduce } from "@/chat/reducer"
+import { groupFacts, rowDeriver, type GroupRow } from "@/chat/timeline"
+import type { ChatEvent, ChatSession, ToolItem } from "@/chat/types"
 
 const fixtures = new URL("./fixtures/structured/", import.meta.url)
 const card = {
@@ -27,6 +27,8 @@ const call = (id: string, extra = {}): ChatEvent => ({
     _meta: { caudra: { toolName: "file_read", card, ...extra } }
   }
 })
+
+const toolsOf = (session: ChatSession, row: GroupRow) => row.ids.map((id) => session.entities[id] as ToolItem)
 
 describe("structured cards", () => {
   for (const name of readdirSync(fixtures).filter((name) => /^[A-Z].*\.json$/.test(name))) {
@@ -60,7 +62,7 @@ describe("structured cards", () => {
         }
       }
     ])
-    const item = session.items[0] as ToolItem
+    const item = itemsOf(session)[0] as ToolItem
     expect(item.call.tail).toBe("hello\n")
     expect(item.call.structured?.card).toEqual(card)
     expect(item.call.structured?.annotation).toBe("about 2s")
@@ -79,7 +81,7 @@ describe("structured cards", () => {
       },
       call("a")
     ])
-    expect((session.items[0] as ToolItem).call.status).toBe("completed")
+    expect((itemsOf(session)[0] as ToolItem).call.execution).toBe("succeeded")
   })
   test("an early result keeps its output and acquires the announcement's hints", () => {
     const session = reduce(emptySession("s", null), [
@@ -94,8 +96,8 @@ describe("structured cards", () => {
       },
       call("a")
     ])
-    expect((session.items[0] as ToolItem).call).toMatchObject({
-      status: "completed",
+    expect((itemsOf(session)[0] as ToolItem).call).toMatchObject({
+      execution: "succeeded",
       structured: { card, output: { Plain: { text: "early" } } }
     })
   })
@@ -119,7 +121,7 @@ describe("structured cards", () => {
       progress(0, "Running"),
       progress(2, "Running")
     ])
-    const output = (session.items[0] as ToolItem).call.structured?.output
+    const output = (itemsOf(session)[0] as ToolItem).call.structured?.output
     expect(output && "Batch" in output && output.Batch.entries[0].tool).toBe("call-0")
     expect(output && "Batch" in output && output.Batch.entries[2].status).toBe("Success")
   })
@@ -134,20 +136,20 @@ describe("structured cards", () => {
         report: { sessionId: "s", taskId: "job", state: "completed", output: "done", exitCode: 0 }
       }
     ])
-    expect(session.items).toHaveLength(1)
-    expect(session.items[0]).toMatchObject({
+    expect(itemsOf(session)).toHaveLength(1)
+    expect(itemsOf(session)[0]).toMatchObject({
       type: "task",
       task: { command: "build", state: "completed", exitCode: 0 }
     })
   })
   test("groups keep identity when a different message streams and writes stay separate", () => {
-    const project = timelineProjection()
+    const rows = rowDeriver()
     const session = reduce(emptySession("s", null), [
       call("read-1"),
       call("read-2"),
       call("write", { card: { ...card, write: true } })
     ])
-    const before = project(session.items)
+    const before = rows(session)
     const next = reduce(session, [
       {
         type: "update",
@@ -158,26 +160,27 @@ describe("structured cards", () => {
         }
       }
     ])
-    const after = project(next.items)
+    const after = rows(next)
     expect(before).toHaveLength(2)
-    expect(before[0]).toMatchObject({ kind: "work-group", summary: "Read 2 files" })
-    expect(before[1]).toMatchObject({ kind: "live-tool" })
+    expect(before[0]).toMatchObject({ kind: "work-group", ids: ["tool:read-1", "tool:read-2"] })
+    expect(groupFacts(toolsOf(session, before[0] as GroupRow)).summary).toBe("Read 2 files")
+    expect(before[1]).toMatchObject({ kind: "tool", size: "tool:open" })
     expect(after[0]).toBe(before[0])
     expect(after[1]).toBe(before[1])
   })
-  test("a grouped live call settles without changing its row key or parent", () => {
-    const project = timelineProjection()
+  test("a grouped live call settles without changing its row or parent", () => {
+    const rows = rowDeriver()
     const session = reduce(emptySession("s", null), [call("a"), call("b")])
-    const before = project(session.items)
+    const before = rows(session)
     const next = reduce(session, [
       {
         type: "update",
         update: { sessionUpdate: "tool_call_update", toolCallId: "a", status: "failed" }
       }
     ])
-    const after = project(next.items)
-    expect(after[0].key).toBe(before[0].key)
-    expect(after[0]).toMatchObject({ kind: "work-group", failed: true })
+    const after = rows(next)
+    expect(after).toBe(before)
+    expect(groupFacts(toolsOf(next, after[0] as GroupRow))).toMatchObject({ failed: true, active: true, count: 2 })
   })
   test("compaction finishes in place and usage is replaced, not counted twice", () => {
     const notification = (event: unknown) =>
@@ -203,8 +206,8 @@ describe("structured cards", () => {
         notification(usage)
       ].map((notification) => ({ type: "structured", notification }))
     )
-    expect(session.items).toHaveLength(2)
-    expect(session.items[0]).toMatchObject({ type: "compaction", complete: true })
-    expect(session.items[1]).toMatchObject({ type: "usage", event: usage })
+    expect(itemsOf(session)).toHaveLength(2)
+    expect(itemsOf(session)[0]).toMatchObject({ type: "compaction", complete: true })
+    expect(itemsOf(session)[1]).toMatchObject({ type: "usage", event: usage })
   })
 })

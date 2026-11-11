@@ -1,60 +1,112 @@
-import { memo, useContext, useState } from "react"
+import { memo, useContext, useMemo, useState } from "react"
 
 import { CITE_PROMPT, CITE_REPLY } from "@/chat/cite-source"
-import type { TimelineRow } from "@/chat/timeline"
-import type { ToolItem } from "@/chat/types"
+import { groupFacts, type GroupRow, type TimelineRow } from "@/chat/timeline"
 import { Markdown } from "@/chat/markdown"
 import { Thinking } from "@/chat/thinking"
-import { BoundedText, ToolCard } from "@/chat/tool-card"
-import { CardContext, ChildControls, StructuredOutput, SubagentCard } from "@/chat/cards"
+import { BoundedText, ToolRow } from "@/chat/tool-card"
+import { ServicesContext, TranscriptContext, useItem, useMessageText, useTools, useTranscript } from "@/chat/transcript"
+import type { MessageItem, Transcript } from "@/chat/types"
+import { ChildControls, StructuredOutput, SubagentCard } from "@/chat/cards"
 import { CodeBlock } from "@/chat/code-block"
 import { DeferredBody } from "@/chat/deferred-output"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { MediaRow } from "@/media/row"
-import { documentMedia, mediaKey } from "@/media/model"
+import { mediaKey } from "@/media/model"
 import { EditPromptAction, PromptAttribution, RetryPromptAction, RevertPromptAction } from "@/composer/prompt-actions"
 import { ForkButton } from "@/sessions/fork-button"
 import { TaskLink } from "@/orchestration/task-link"
 import { copyText } from "@/lib/clipboard"
 
-function ToolWithDocuments({ item }: { item: ToolItem }) {
-  return <><ToolCard item={item} />{documentMedia(item.call.structured?.documents).map(document => <MediaRow key={mediaKey(document)} item={document} />)}</>
+/** A run of collapsed calls under one header, which reads what it says from
+ * the calls themselves, so a call that changes redraws the header and that call alone. */
+const WorkGroup = memo(function WorkGroup({ row }: { row: GroupRow }) {
+  const [expanded, setExpanded] = useState<boolean | null>(null)
+  const tools = useTools(row.ids)
+  const facts = useMemo(() => groupFacts(tools), [tools])
+  const open = expanded ?? facts.active
+  return (
+    <section className="rounded-lg border bg-muted/20" data-testid="work-group">
+      <button
+        className="flex min-h-11 w-full items-center gap-2 px-3 py-2 text-left text-xs"
+        aria-expanded={open}
+        onClick={() => setExpanded(!open)}
+      >
+        <span aria-hidden>{open ? "▾" : "▸"}</span>
+        <span className="min-w-0 flex-1 break-words">{facts.summary}</span>
+        <Badge variant={facts.failed ? "destructive" : "secondary"}>
+          {facts.failed ? "Needs attention" : facts.active ? "Working" : `${facts.count} calls`}
+        </Badge>
+      </button>
+      {open && (
+        <div className="flex flex-col gap-2 border-t p-2">
+          {row.ids.map((id) => (
+            <ToolRow key={id} id={id} />
+          ))}
+        </div>
+      )}
+    </section>
+  )
+})
+
+function messageOf(transcript: Transcript, id: string): MessageItem | undefined {
+  const item = transcript.entities[id]
+  return item?.type === "message" ? item : undefined
 }
 
-export const TimelineItem = memo(function TimelineItem({ row }: { row: TimelineRow }) {
-  const { sessionId } = useContext(CardContext)
-  const [expanded, setExpanded] = useState<boolean | null>(null)
+/** The one reader of a message's text, so a chunk of it redraws nothing else. */
+const MessageText = memo(function MessageText({ id }: { id: string }) {
+  return <Markdown text={useMessageText(id)} />
+})
+
+const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt: boolean }) {
+  const { sessionId } = useContext(ServicesContext)
+  const transcript = useContext(TranscriptContext)
+  const media = useTranscript((shown) => messageOf(shown, id)?.media)
   const [copied, setCopied] = useState(false)
-  if (row.kind === "work-group") {
-    const open = expanded ?? row.active
-    return (
-      <section className="rounded-lg border bg-muted/20" data-testid="work-group">
-        <button
-          className="flex min-h-11 w-full items-center gap-2 px-3 py-2 text-left text-xs"
-          aria-expanded={open}
-          onClick={() => setExpanded(!open)}
-        >
-          <span aria-hidden>{open ? "▾" : "▸"}</span>
-          <span className="min-w-0 flex-1 break-words">{row.summary}</span>
-          <Badge variant={row.failed ? "destructive" : "secondary"}>
-            {row.failed ? "Needs attention" : row.active ? "Working" : `${row.tools.length} calls`}
-          </Badge>
-        </button>
-        {open && (
-          <div className="flex flex-col gap-2 border-t p-2">
-            {row.tools.map((item) => (
-              <ToolWithDocuments key={item.key} item={item} />
-            ))}
-          </div>
-        )}
-      </section>
-    )
-  }
-  const item = row.item
+  return (
+    <article
+      className={prompt ? "ml-auto w-fit max-w-[90%] rounded-lg bg-muted px-3 py-2 text-sm" : "text-sm leading-6"}
+      data-testid={prompt ? "user-message" : "agent-message"}
+      data-cite={prompt ? CITE_PROMPT : CITE_REPLY}
+    >
+      {prompt && sessionId && <PromptAttribution sessionId={sessionId} messageKey={id} />}
+      <MessageText id={id} />
+      {media?.map((item) => <MediaRow key={mediaKey(item)} item={item} />)}
+      <Button
+        size="sm"
+        variant="ghost"
+        className="mt-1 px-1 text-xs text-muted-foreground"
+        aria-label={`Copy ${prompt ? "prompt" : "response"}`}
+        onClick={() => {
+          void copyText(messageOf(transcript.get(), id)?.text ?? "").then(
+            () => setCopied(true),
+            () => setCopied(false)
+          )
+        }}
+      >
+        {copied ? "Copied" : "Copy"}
+      </Button>
+      {prompt && sessionId && <EditPromptAction sessionId={sessionId} messageKey={id} />}
+      {prompt && sessionId && <RetryPromptAction sessionId={sessionId} messageKey={id} />}
+      {prompt && sessionId && <RevertPromptAction sessionId={sessionId} messageKey={id} />}
+      {prompt && <ForkButton messageKey={id} />}
+    </article>
+  )
+})
+
+const ThinkingRow = memo(function ThinkingRow({ id }: { id: string }) {
+  const item = useItem(id)
+  return item?.type === "message" ? <Thinking item={item} /> : null
+})
+
+/** Every other kind of row, which shows one item whole. */
+const EventRow = memo(function EventRow({ id }: { id: string }) {
+  const item = useItem(id)
+  const [expanded, setExpanded] = useState(false)
+  if (item === undefined) return null
   switch (item.type) {
-    case "tool":
-      return <ToolWithDocuments item={item} />
     case "notice":
       return (
         <p className="text-center text-xs text-muted-foreground" data-testid="notice">
@@ -159,40 +211,23 @@ export const TimelineItem = memo(function TimelineItem({ row }: { row: TimelineR
         </footer>
       )
     }
-    case "message":
-      if (item.role === "thought") return <Thinking item={item} />
-      return (
-        <article
-          className={
-            item.role === "user"
-              ? "ml-auto w-fit max-w-[90%] rounded-lg bg-muted px-3 py-2 text-sm"
-              : "text-sm leading-6"
-          }
-          data-testid={item.role === "user" ? "user-message" : "agent-message"}
-          data-cite={item.role === "user" ? CITE_PROMPT : CITE_REPLY}
-        >
-          {item.role === "user" && sessionId && <PromptAttribution sessionId={sessionId} messageKey={item.key} />}
-          <Markdown text={item.text} />
-          {item.media?.map(media => <MediaRow key={mediaKey(media)} item={media} />)}
-          <Button
-            size="sm"
-            variant="ghost"
-            className="mt-1 px-1 text-xs text-muted-foreground"
-            aria-label={`Copy ${item.role === "user" ? "prompt" : "response"}`}
-            onClick={() => {
-              void copyText(item.text).then(
-                () => setCopied(true),
-                () => setCopied(false)
-              )
-            }}
-          >
-            {copied ? "Copied" : "Copy"}
-          </Button>
-          {item.role === "user" && sessionId && <EditPromptAction sessionId={sessionId} messageKey={item.key} />}
-          {item.role === "user" && sessionId && <RetryPromptAction sessionId={sessionId} messageKey={item.key} />}
-          {item.role === "user" && sessionId && <RevertPromptAction sessionId={sessionId} messageKey={item.key} />}
-          {item.role === "user" && <ForkButton messageKey={item.key} />}
-        </article>
-      )
+    default:
+      return null
+  }
+})
+
+export const TimelineItem = memo(function TimelineItem({ row }: { row: TimelineRow }) {
+  switch (row.kind) {
+    case "work-group":
+      return <WorkGroup row={row} />
+    case "prompt":
+    case "reply":
+      return <MessageRow id={row.id} prompt={row.kind === "prompt"} />
+    case "thinking":
+      return <ThinkingRow id={row.id} />
+    case "tool":
+      return <ToolRow id={row.id} />
+    default:
+      return <EventRow id={row.id} />
   }
 })

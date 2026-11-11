@@ -11,6 +11,7 @@ import { draftsOf, fieldsOf, submission } from "@/chat/form"
 import { More } from "@/chat/show-more"
 import { BoundedText, Diff, ToolCard, ToolContent } from "@/chat/tool-card"
 import type { ToolCallState } from "@/chat/types"
+import { runAt } from "@/test/transcript"
 
 const SHOW_MORE = 'data-testid="show-more"'
 /** A page of markup around the shown text: headers, classes, the button. */
@@ -24,7 +25,7 @@ const CALL: ToolCallState = {
   title: "",
   toolName: null,
   kind: null,
-  status: "completed",
+  ...runAt("completed"),
   content: [],
   rawInput: null,
   rawOutput: null,

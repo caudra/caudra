@@ -1,7 +1,7 @@
 import { XIcon } from "lucide-react"
 import { useContext, useState } from "react"
 
-import { CardContext } from "@/chat/cards"
+import { ServicesContext } from "@/chat/transcript"
 import { Button } from "@/components/ui/button"
 import { actionFailed } from "@/sessions/session-row"
 import { FORK_FEATURE } from "@/acp/composer"
@@ -9,7 +9,7 @@ import { controlsOf, machineReachable, sessionNode, StoreContext, useApp, withhe
 
 export function ForkButton({ messageKey }: { messageKey: string }) {
   const store = useContext(StoreContext)
-  const { sessionId: id } = useContext(CardContext)
+  const { sessionId: id } = useContext(ServicesContext)
   if (!store || !id) return null
   return <Fork id={id} messageKey={messageKey} />
 }

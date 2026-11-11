@@ -9,25 +9,35 @@ import {
   CollapsibleTrigger,
 } from "@/components/ui/collapsible"
 import { brief, clipLines } from "@/chat/budget"
+import { isOpen } from "@/chat/calls"
+import { formatElapsed } from "@/chat/clock"
+import { Clock } from "@/chat/clock-leaf"
 import { toolCiteLabel } from "@/chat/cite-source"
 import { lineDiff } from "@/chat/diff"
 import { Markdown } from "@/chat/markdown"
 import { BoundedText, More } from "@/chat/show-more"
-import type { ToolItem } from "@/chat/types"
+import { useItem } from "@/chat/transcript"
+import type { Execution, ToolItem } from "@/chat/types"
 import { cn } from "@/lib/utils"
+import { documentMedia, mediaKey } from "@/media/model"
+import { MediaRow } from "@/media/row"
 import { LiveOutput, StructuredOutput } from "@/chat/cards"
 import { CodeBlock } from "@/chat/code-block"
 import { DeferredBody } from "@/chat/deferred-output"
 
 export { BoundedText }
 
-const STATUS_LABELS = {
-  pending: "Pending",
-  in_progress: "Running",
-  completed: "Done",
+export const EXECUTION_LABELS: Record<Execution, string> = {
+  drafting: "Drafting",
+  queued: "Queued",
+  awaitingApproval: "Approval needed",
+  running: "Running",
+  cancelling: "Cancelling",
+  succeeded: "Done",
   failed: "Failed",
-  interrupted: "Interrupted",
-} as const
+  cancelled: "Cancelled",
+  unknown: "Status unavailable",
+}
 
 const DIFF_STYLES = {
   same: "text-muted-foreground",
@@ -88,7 +98,7 @@ export const ToolCard = memo(function ToolCard({ item }: { item: ToolItem }) {
   const open = chosenOpen ?? (hints ? hints.write || !hints.collapsed : false)
   const output = call.structured?.output
   const preview = call.structured?.preview
-  const live = call.status === "pending" || call.status === "in_progress"
+  const live = isOpen(call.execution)
   const command = commandOf(call.rawInput)
   return (
     <Collapsible
@@ -98,14 +108,19 @@ export const ToolCard = memo(function ToolCard({ item }: { item: ToolItem }) {
       data-testid="tool-card"
       data-cite={toolCiteLabel(call.toolName)}
       data-tool={call.toolName ?? ""}
-      data-status={call.status}
+      data-status={call.execution}
     >
       <CollapsibleTrigger className="flex min-h-11 w-full items-center gap-2 px-3 py-2 text-left">
         <ChevronRightIcon className={cn("size-4 shrink-0", open && "rotate-90")} />
         {call.toolName && <span className="font-mono text-xs font-medium">{call.toolName}</span>}
         <span className="min-w-0 flex-1 truncate text-muted-foreground">{live && hints?.label ? hints.label : summary(call)}</span>
-        <Badge variant={call.status === "failed" ? "destructive" : "secondary"}>
-          {STATUS_LABELS[call.status]}
+        {call.execution === "running" && call.startedAt !== undefined ? (
+          <Clock since={call.startedAt} className="shrink-0 text-xs text-muted-foreground tabular-nums" />
+        ) : (
+          call.durationMs !== undefined && <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{formatElapsed(call.durationMs)}</span>
+        )}
+        <Badge variant={call.execution === "failed" ? "destructive" : "secondary"}>
+          {EXECUTION_LABELS[call.execution]}
         </Badge>
       </CollapsibleTrigger>
       {(call.structured?.annotation || call.decisions?.length) && <div className="flex flex-wrap items-center gap-2 px-3 pb-2 text-xs text-muted-foreground">
@@ -128,5 +143,19 @@ export const ToolCard = memo(function ToolCard({ item }: { item: ToolItem }) {
         {live && call.tail && <BoundedText text={call.tail} className="max-h-64 overflow-auto font-mono text-xs whitespace-pre-wrap" />}
       </CollapsibleContent>
     </Collapsible>
+  )
+})
+
+/** The call `id` names in the transcript around it, with the documents it made. */
+export const ToolRow = memo(function ToolRow({ id }: { id: string }) {
+  const item = useItem(id)
+  if (item?.type !== "tool") return null
+  return (
+    <>
+      <ToolCard item={item} />
+      {documentMedia(item.call.structured?.documents).map((document) => (
+        <MediaRow key={mediaKey(document)} item={document} />
+      ))}
+    </>
   )
 })

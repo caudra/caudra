@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 
 import { answeredText, questionReply } from "@/acp/controls"
 import { PermissionCard } from "@/chat/ask-card"
-import { UNSHOWN_TEXT } from "@/chat/reducer"
+import { itemsOf, UNSHOWN_TEXT } from "@/chat/reducer"
 import type { Ask } from "@/chat/types"
 import { scopedRequestId } from "@/chat/machine/asks"
 import {
@@ -14,6 +14,7 @@ import {
   ASKED,
   CANCELLED,
   chatStory,
+  chunk,
   effects,
   given,
   linkedNode,
@@ -23,13 +24,16 @@ import {
   message,
   model,
   permission,
+  says,
   SECOND_SESSION,
   SELF,
   selfReady,
   SESSION,
+  transcript,
 } from "@/chat/machine/fixtures"
 
 const NATIVE = "native-1"
+const SAID_FIRST = "Let me check the build."
 const PICKED = questionReply([["Yes"]])
 const REFUSED = "That question is no longer open."
 const PAUSED = "Remote control is paused in this process"
@@ -60,7 +64,7 @@ test("a question asked again after it was settled is answered as cancelled unsee
     given(),
     ...selfReady(),
     message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: permission() }),
-    effects.expectExact([{ type: "ScheduleFlush" }]),
+    effects.none(),
     message({ type: "FlushDue" }),
     model((current) => expect(current.sessions[SESSION]!.asks.map((ask) => ask.requestId)).toEqual([ASKED])),
     message({ type: "AnsweredAsk", requestId: ASKED, answer: ALLOWED }),
@@ -130,7 +134,7 @@ test("a question answered on this page tells no one it was answered, and one ans
     message({ type: "FlushDue" })
   )
 
-  expect(final.sessions[SESSION]!.items.map(textOf).filter((text) => text !== undefined)).toEqual([answeredText("user", "question")])
+  expect(itemsOf(final.sessions[SESSION]!).map(textOf).filter((text) => text !== undefined)).toEqual([answeredText("user", "question")])
 })
 
 test("what arrives between flushes applies in one pass, in order", () => {
@@ -144,7 +148,7 @@ test("what arrives between flushes applies in one pass, in order", () => {
     effects.none()
   )
 
-  expect(final.sessions[SESSION]!.items.map(textOf)).toEqual([expect.any(String), answeredText(null, "permission")])
+  expect(itemsOf(final.sessions[SESSION]!).map(textOf)).toEqual([expect.any(String), answeredText(null, "permission")])
   expect(final.queued).toBeNull()
 })
 
@@ -160,7 +164,7 @@ test("a turn told it was not all shown says so, and a permission standing in for
   )
 
   const session = final.sessions[SESSION]!
-  expect(session.items.some((item) => item.type === "notice" && item.text === UNSHOWN_TEXT)).toBe(true)
+  expect(itemsOf(session).some((item) => item.type === "notice" && item.text === UNSHOWN_TEXT)).toBe(true)
   expect(session.asks[0]).toMatchObject({ kind: "permission", replaced: true })
 })
 
@@ -218,7 +222,7 @@ test("a paused answer is reopened by refusal and can be answered once after resu
     effects.ignore("ScheduleFlush")
   )
 
-  expect(final.sessions[SESSION]!.items.some((item) => item.type === "notice" && item.text === PAUSED)).toBe(true)
+  expect(itemsOf(final.sessions[SESSION]!).some((item) => item.type === "notice" && item.text === PAUSED)).toBe(true)
 })
 
 test.each([true, false])("a stand-in that crosses the answer to its permission shows no card and waits on nothing (resolved: %s)", (resolved) => {
@@ -255,8 +259,28 @@ test("a permission answered as its session was released is shown when the reopen
     effects.expect("Done", { request: RELEASE }),
     ...alsoReady(SESSION),
     message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: permission() }),
-    effects.expectExact([{ type: "ScheduleFlush" }]),
+    effects.none(),
     message({ type: "FlushDue" }),
     model((current) => expect(current.sessions[SESSION]!.asks.map((ask) => ask.requestId)).toEqual([ASKED]))
+  )
+})
+
+test("a question is shown the moment it arrives, after everything said before it, without waiting for a frame", () => {
+  chatStory(
+    given(),
+    ...selfReady(),
+    says(SESSION, chunk("agent_message_chunk", SAID_FIRST)),
+    effects.expectExact([{ type: "ScheduleFlush" }]),
+    model((current) => expect(transcript(current)).toEqual([])),
+    message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: permission() }),
+    effects.none(),
+    model((current) => {
+      expect(transcript(current)).toEqual([["agent", SAID_FIRST], "ask"])
+      expect(current.sessions[SESSION]!.asks.map((ask) => ask.requestId)).toEqual([ASKED])
+      expect(current.queued).toBeNull()
+    }),
+    message({ type: "FlushDue" }),
+    effects.none(),
+    model((current) => expect(transcript(current)).toEqual([["agent", SAID_FIRST], "ask"]))
   )
 })

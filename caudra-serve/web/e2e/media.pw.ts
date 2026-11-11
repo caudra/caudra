@@ -6,14 +6,13 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { IMAGE_PROMPT, IMAGE_REPLY, MEDIA_PROMPT, MEDIA_REPLY, PREVIEW_SVG, previewWav } from "./model"
+import { backToLatest, revealEarlier } from "./timeline"
 import { NEAR_MARGIN } from "../src/chat/near"
 
-/** Rows that keep the timeline a plain scroller, and the total that makes it virtual (past 100). */
-const PLAIN_FILLER_ROWS = 30
-const VIRTUAL_FILLER_ROWS = 120
-/** Within the timeline's loading margin, and well past it. */
+/** Rows enough to push the image far out of what the timeline draws. */
+const FILLER_ROWS = 120
+/** Within the timeline's loading margin. */
 const NEAR_GAP_PX = Number.parseInt(NEAR_MARGIN) / 2
-const FAR_GAP_PX = Number.parseInt(NEAR_MARGIN) * 2.5
 const ATTACHED_IMAGE = "Open image: Attached image"
 
 interface MediaWindow extends Window {
@@ -157,9 +156,11 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
   await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
   const promptImage = page
     .getByTestId("user-message")
-    .getByRole("button", { name: "Open image: Attached image" })
+    .filter({ hasText: MEDIA_PROMPT })
+    .getByRole("button", { name: ATTACHED_IMAGE })
     .first()
   const openPromptImage = async () => {
+    await revealEarlier(page, promptImage)
     await promptImage.scrollIntoViewIfNeeded()
     await expect(promptImage.locator("canvas")).toBeVisible()
     await expect(promptImage.locator(".media-placeholder")).toHaveCount(0)
@@ -196,6 +197,7 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
   })
   await page.keyboard.press("Escape")
   await expect(promptImage).toBeFocused()
+  await backToLatest(page)
 
   const pdf = pdfFixture()
   const hash = createHash("sha256").update(pdf).digest("hex")
@@ -375,6 +377,7 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
   await openPromptImage()
   await expect(dialog.getByRole("button", { name: "Download", exact: true })).toBeEnabled()
   await page.keyboard.press("Escape")
+  await backToLatest(page)
   await attachDocument()
   await page.getByRole("button", { name: /media-review.pdf/ }).click()
   await expect(pdfDialog.getByTestId("pdf-page").locator(".textLayer")).toContainText(
@@ -414,21 +417,21 @@ test("timeline images load once they come within the margin of the visible timel
   await expect(page.getByText(IMAGE_REPLY, { exact: true })).toBeVisible()
   await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
   const timeline = page.getByTestId("message-list")
-  const addFiller = (from: number, to: number) =>
-    page.evaluate(({ from, to }) => {
+  const addFiller = (rows: number) =>
+    page.evaluate((rows) => {
       const socket = (window as unknown as MediaWindow).mediaSocket
       const sessionId = decodeURIComponent(location.pathname.split("/").at(-1)!)
-      for (let row = from; row < to; row++)
+      for (let row = 0; row < rows; row++)
         socket.dispatchEvent(new MessageEvent("message", {
           data: JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: {
             sessionId,
             update: { sessionUpdate: "user_message_chunk", messageId: `filler-${row}`, content: { type: "text", text: `Filler row ${row}.\n\nIt pushes the image above the visible timeline.\n\nOne more line.` } }
           } })
         }))
-    }, { from, to })
-  /** Keeps the image's bottom edge `gap` px above the visible timeline until it shows the expected state there.
+    }, rows)
+  /** Keeps the image's bottom edge `gap` px above the visible timeline until it has loaded there.
    * A virtual list settles its rows' positions as it measures them, so each poll scrolls again. */
-  const expectAbove = (gap: number, loaded: boolean) =>
+  const expectLoadedAbove = (gap: number) =>
     expect(async () => {
       const placed = await timeline.evaluate((list, { gap, label }) => {
         list.dispatchEvent(new WheelEvent("wheel", { deltaY: -1, bubbles: true }))
@@ -442,18 +445,14 @@ test("timeline images load once they come within the margin of the visible timel
         const canvas = image.querySelector("canvas") !== null
         return { offset: Math.round(offset()), loaded: canvas && !image.querySelector(".media-placeholder"), canvas }
       }, { gap, label: ATTACHED_IMAGE })
-      expect(placed).toEqual({ offset: gap, loaded, canvas: loaded })
+      expect(placed).toEqual({ offset: gap, loaded: true, canvas: true })
     }).toPass()
 
-  await addFiller(0, PLAIN_FILLER_ROWS)
-  await expectAbove(FAR_GAP_PX, false)
-  await expectAbove(NEAR_GAP_PX, true)
-
-  await addFiller(PLAIN_FILLER_ROWS, VIRTUAL_FILLER_ROWS)
+  await addFiller(FILLER_ROWS)
   await timeline.evaluate((list) => { list.scrollTop = list.scrollHeight })
   const image = page.getByTestId("user-message").getByRole("button", { name: ATTACHED_IMAGE })
   await expect(image).toHaveCount(0)
-  await expectAbove(NEAR_GAP_PX, true)
+  await expectLoadedAbove(NEAR_GAP_PX)
 
   await expect(async () => {
     await timeline.evaluate((list) => { list.scrollTop = 0 })

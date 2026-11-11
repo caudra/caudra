@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { SHOWN_CHARS } from "@/chat/budget"
 import { linkable, markdownBlocks } from "@/chat/markdown"
 import { MessageList } from "@/chat/message-list"
+import { sourceOf } from "@/test/transcript"
 import { ToolContent } from "@/chat/tool-card"
 import type { Role } from "@/chat/types"
 
@@ -45,12 +46,12 @@ const NOTED = (note: string) => `A claim.[^1]\n\n[^1]: ${note}`
 const NOTES = ["The first reply's note.", "The second reply's note."]
 
 const said = (role: Role, text: string) =>
-  renderToStaticMarkup(<MessageList items={[{ type: "message", key: "m", role, text }]} />)
+  renderToStaticMarkup(<MessageList transcript={sourceOf([{ type: "message", key: "m", role, text }])} />)
 
 /** The rendered markup of each agent reply in `texts`, rendered together. */
 function replies(texts: string[]): string[] {
   const items = texts.map((text, index) => ({ type: "message" as const, key: `m${index}`, role: "agent" as const, text }))
-  return renderToStaticMarkup(<MessageList items={items} />).split('data-testid="agent-message"').slice(1)
+  return renderToStaticMarkup(<MessageList transcript={sourceOf(items)} />).split('data-testid="agent-message"').slice(1)
 }
 
 /** The ids the footnote reference and the footnote of `markup` carry. */

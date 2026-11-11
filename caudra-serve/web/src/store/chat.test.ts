@@ -25,6 +25,7 @@ import { instanceKey } from "@/nodes/routing"
 import { heldPath, sessionPath, takeOverPath } from "@/sessions/api"
 import { terminalsPath } from "@/terminal/api"
 import { CLOSE_UNANSWERED, NOT_CONNECTED, openFailure, SESSION_IN_USE, TOO_BIG_TO_SHOW } from "@/store/chat"
+import { itemsOf } from "@/chat/reducer"
 
 const HELD_PATH = heldPath()
 const TERMINALS_PATH = terminalsPath()
@@ -280,7 +281,7 @@ async function running(store: AppStore, agent: ScriptedAgent) {
 }
 
 const transcript = (store: AppStore, sessionId: string = SESSION) =>
-  store.getState().sessions[sessionId]!.items.map((item) => (item.type === "message" ? [item.role, item.text] : item.type))
+  itemsOf(store.getState().sessions[sessionId]!).map((item) => (item.type === "message" ? [item.role, item.text] : item.type))
 
 const heldSession = (store: AppStore) => store.getState().sessions[HELD_SESSION]!
 
@@ -460,7 +461,7 @@ test("a large held replay shows at a cost that grows with its length, not its sq
 
   const steps = await iteratorSteps(async () => {
     agent.heldLoads!.shift()!()
-    await until(() => transcript(store).length === 2 && store.getState().sessions[SESSION]!.items[1]!.type === "message")
+    await until(() => transcript(store).length === 2 && itemsOf(store.getState().sessions[SESSION]!)[1]!.type === "message")
     await tick()
   })
 
@@ -549,7 +550,7 @@ test("an interruption end that names no session ends no notice", async () => {
 
   agent.push({ jsonrpc: "2.0", method: INTERRUPTION_ENDED, params: { sessionId: 7 } })
   agent.push({ jsonrpc: "2.0", method: SESSION_UNSHOWN, params: { sessionId: SESSION } })
-  await until(() => store.getState().sessions[SESSION]!.items.some((item) => item.type === "notice"))
+  await until(() => itemsOf(store.getState().sessions[SESSION]!).some((item) => item.type === "notice"))
 
   expect(store.getState().sessions[SESSION]!.interrupted).toEqual(INTERRUPTED)
 })

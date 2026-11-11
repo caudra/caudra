@@ -14,8 +14,9 @@ import type {
 
 import type { AskedQuestion, QuestionSource } from "@/acp/controls"
 import type { Interrupted, SubagentReport, SubagentState } from "@/acp/meta"
-import type { StructuredTool, StructuredEvent, StructuredNotification } from "@/acp/structured"
+import type { StructuredTool, StructuredEvent, StructuredNotification, ToolOutcome, ToolStage } from "@/acp/structured"
 import type { TaskReport } from "@/acp/tasks"
+import type { Turns, UsageTotals } from "@/chat/turns"
 import type { NodeId } from "@/lib/node"
 import type { MediaItem } from "@/media/model"
 import type { ProcessKind } from "@/events/stream"
@@ -31,10 +32,38 @@ export interface MessageItem {
   media?: MediaItem[]
   local?: "pending" | "echoed"
   durationMs?: number
+  /** The model that wrote it, and its thinking level where it has one. */
+  model?: string
+  thinking?: string | null
 }
 
-/** A call still pending or running when its turn ended is shown ended. */
-export type ToolCardStatus = ToolCallStatus | "interrupted"
+/** Where a call is in its run. `cancelling` is this page's own, between the
+ * person pressing stop and the server settling the call. `unknown` is a call
+ * the server never settled before its turn or subagent ended. */
+export type Execution =
+  | "drafting"
+  | "queued"
+  | "awaitingApproval"
+  | "running"
+  | "cancelling"
+  | "succeeded"
+  | "failed"
+  | "cancelled"
+  | "unknown"
+
+/** How a call came to run: asked for and then run, or started before the
+ * model finished asking, which it then took or left. */
+export type Provenance = "ordinary" | "early" | "adopted" | "abandoned"
+
+/** What more there is to say of how a call ended. */
+export type OutcomeDetail = "denied" | "timeout" | "invalidInput" | "notFound" | "revised" | "empty" | "other"
+
+/** What the server last said of a call, which its execution is read from. */
+export interface CallWire {
+  status: ToolCallStatus
+  stage: ToolStage | null
+  outcome?: ToolOutcome
+}
 
 export interface ToolCallState {
   structured?: StructuredTool
@@ -43,7 +72,14 @@ export interface ToolCallState {
   title: string
   toolName: string | null
   kind: ToolKind | null
-  status: ToolCardStatus
+  wire: CallWire
+  execution: Execution
+  provenance: Provenance
+  outcome?: OutcomeDetail
+  /** How long the call ran, as the server measured it. */
+  durationMs?: number
+  /** When this page saw the call start running, for a clock while it runs. */
+  startedAt?: number
   content: ToolCallContent[]
   rawInput: unknown
   rawOutput: unknown
@@ -56,8 +92,11 @@ export interface ToolItem {
   id: string
   call: ToolCallState
   /** What updates set before the `tool_call` itself arrived, if it has not. */
-  early: Partial<ToolCallState> | null
+  early: Partial<CallDetail> | null
 }
+
+/** What a call shows apart from where it is in its run. */
+export type CallDetail = Omit<ToolCallState, "wire" | "execution" | "provenance" | "outcome" | "durationMs" | "startedAt">
 
 export interface NoticeItem {
   type: "notice"
@@ -121,8 +160,22 @@ export interface Subagent {
   error: string | null
 }
 
-export interface Turn {
+/** The turn running now, as the server names it. */
+export interface RunningTurn {
   promptId: string | null
+}
+
+/** What a conversation shows: its items by key, the turns that order them,
+ * and what the reducer keeps beside them so no view scans the items. */
+export interface Transcript {
+  entities: Readonly<Record<string, ChatItem>>
+  turns: Turns
+  /** The calls each subagent made, as item keys in the order they arrived. */
+  children: Readonly<Record<string, readonly string[]>>
+  /** The calls no word of their end has come for, as item keys. */
+  openCalls: readonly string[]
+  /** Counts every change to an item, so a reader away from the end knows it grew. */
+  revision: number
 }
 
 /** Whether a session takes prompts: only once what it shows is current.
@@ -142,7 +195,7 @@ export interface Holder {
  * or at once, stopping it. */
 export type TakeOverWhen = "idle" | "now"
 
-export interface ChatSession {
+export interface ChatSession extends Transcript {
   id: string
   /** The node that holds the session, which every request about it goes to. */
   node: NodeId
@@ -165,15 +218,16 @@ export interface ChatSession {
    * host says it is open: no later load says what it was again. */
   interrupted: Interrupted | null
   title: string | null
-  items: ChatItem[]
-  /** Item position by key, so a chunk finds its message without a scan. */
-  positions: Record<string, number>
+  /** How many item keys the session made up for items the server gave no id. */
+  minted: number
+  /** What every turn's usage reports add up to. */
+  totals: UsageTotals
   plan: PlanEntry[]
   configOptions: SessionConfigOption[]
   /** How many settings the host left out of the browser's line limit. */
   configOmitted: number | null
   /** The turn running now, whoever prompted it. */
-  turn: Turn | null
+  turn: RunningTurn | null
   asks: Ask[]
   subagents: Subagent[]
   usage: { used: number; size: number } | null
@@ -186,6 +240,10 @@ export type ChatEvent =
   | { type: "update"; update: SessionUpdate; meta?: unknown }
   | { type: "prompt-sent"; promptId: string; messageId?: string; text: string; content?: ContentBlock[] }
   | { type: "turn-started"; promptId: string | null }
+  /** The person pressed stop, so every open call is being cancelled until the server says how it ended. */
+  | { type: "stop-requested" }
+  /** The stop did not reach the run, so its calls run on. */
+  | { type: "stop-refused" }
   | {
       type: "turn-ended"
       promptId: string | null

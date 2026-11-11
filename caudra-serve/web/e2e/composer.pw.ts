@@ -18,6 +18,7 @@ import {
   STEER_PROMPT,
   STEER_REPLY
 } from "./model"
+import { revealEarlier } from "./timeline"
 import { UNSUPPORTED_IMAGE } from "../src/composer/draft"
 import { NEWER_SERVER, PDF_FEATURE, QUEUE_MESSAGE_IDS_FEATURE, RETRY_FEATURE } from "../src/acp/composer"
 
@@ -298,11 +299,9 @@ test("composer shares its server queue, favourites, file context and rewind acro
     await expect(page.getByRole("button", { name: "Retry", exact: true })).toBeEnabled()
   else
     await expect(page.getByRole("button", { name: `Retry · ${NEWER_SERVER}`, exact: true })).toBeDisabled()
-  await page
-    .getByTestId("user-message")
-    .filter({ hasText: imagePrompt })
-    .getByRole("button", { name: "Edit", exact: true })
-    .click()
+  const imageTurn = page.getByTestId("user-message").filter({ hasText: imagePrompt })
+  await revealEarlier(page, imageTurn)
+  await imageTurn.getByRole("button", { name: "Edit", exact: true }).click()
   await expect(page.getByRole("dialog", { name: "Edit this prompt?" })).toContainText(
     "Files are not reverted."
   )

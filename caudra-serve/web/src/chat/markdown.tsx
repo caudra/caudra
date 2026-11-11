@@ -22,7 +22,7 @@ import { CodeBlock } from "@/chat/code-block"
 
 import { clipText } from "@/chat/budget"
 import { DocsLinks, followDocsLink } from "@/docs/links"
-import { FollowOutput } from "@/chat/follow"
+import { FollowOutput } from "@/chat/follow-output"
 import { fenceAfter, mathDelimiters, remarkMathGuards } from "@/chat/math-syntax"
 import { More } from "@/chat/show-more"
 import { cn } from "@/lib/utils"

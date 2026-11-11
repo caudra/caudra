@@ -2,7 +2,7 @@ import { expect, mock, test } from "bun:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 
-import { CardContext } from "@/chat/cards"
+import { ServicesContext } from "@/chat/transcript"
 import { ForkButton } from "@/sessions/fork-button"
 import { createAppStore, StoreContext } from "@/store"
 
@@ -31,9 +31,9 @@ test.each([`user:${MESSAGE_ID}`, "prompt:unsaved-client-id"])(
       await act(async () =>
         root.render(
           <StoreContext.Provider value={store}>
-            <CardContext.Provider value={{ sessionId: SOURCE_SESSION }}>
+            <ServicesContext value={{ sessionId: SOURCE_SESSION }}>
               <ForkButton messageKey={messageKey} />
-            </CardContext.Provider>
+            </ServicesContext>
           </StoreContext.Provider>
         )
       )

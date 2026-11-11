@@ -2,27 +2,25 @@ import { lazy, Suspense, useEffect, useMemo, useState } from "react"
 
 import { usePanel } from "@/router"
 import { useApp } from "@/store"
-import type { ChatItem } from "@/chat/types"
+import { EMPTY_TRANSCRIPT, itemsOf } from "@/chat/reducer"
 import { useMediaNode } from "./context"
 import { mediaError, mediaRequest } from "./client"
 import { previewKind, sessionMedia, type MediaItem } from "./model"
 import { mediaUrl } from "./schema"
 const Preview = lazy(() => import("./preview"))
-const EMPTY_ITEMS: ChatItem[] = []
 
 export default function PreviewPanel() {
   const { search, sessionId } = usePanel()
   const node = useMediaNode(sessionId)
   const online = useApp((state) => state.connection === "online")
-  const items = useApp(
-    (state) => (sessionId ? state.sessions[sessionId]?.items : null) ?? EMPTY_ITEMS
-  )
+  const entities = useApp((state) => ((sessionId ? state.sessions[sessionId] : null) ?? EMPTY_TRANSCRIPT).entities)
+  const turns = useApp((state) => ((sessionId ? state.sessions[sessionId] : null) ?? EMPTY_TRANSCRIPT).turns)
   const known = useMemo(
     () =>
-      sessionMedia(items).find(
+      sessionMedia(itemsOf({ entities, turns })).find(
         (item) => item.source?.type === "media" && item.source.sha256 === search.media
       ),
-    [items, search.media]
+    [entities, turns, search.media]
   )
   const [resolved, setResolved] = useState<{
     hash: string

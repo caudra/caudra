@@ -9,7 +9,7 @@ import {
   contextAttachment,
   type Draft
 } from "@/composer/draft"
-import { emptySession, reduce } from "@/chat/reducer"
+import { emptySession, itemsOf, reduce } from "@/chat/reducer"
 import { insecureOrigin } from "@/test/insecure"
 import { promptBlocks } from "@/composer/draft"
 import {
@@ -293,8 +293,8 @@ test("sent prompts and their replay use the same message key for Edit", async ()
       update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: FIRST }, messageId }
     }
   ])
-  expect(store.getState().sessions[SESSION].items[0].key).toBe(`user:${messageId}`)
-  expect(replay.items[0].key).toBe(store.getState().sessions[SESSION].items[0].key)
+  expect(itemsOf(store.getState().sessions[SESSION])[0].key).toBe(`user:${messageId}`)
+  expect(itemsOf(replay)[0].key).toBe(itemsOf(store.getState().sessions[SESSION])[0].key)
 })
 
 test("rewind removes the shared timeline tail and refills only the requesting tab's draft", async () => {
@@ -311,7 +311,7 @@ test("rewind removes the shared timeline tail and refills only the requesting ta
   ]
   store.getState().setDraft(SESSION, draft(FOLLOWUP))
   await push("_caudra/session/rewound", { sessionId: SESSION, messageId: meta.caudra.messageId })
-  expect(store.getState().sessions[SESSION].items).toEqual([])
+  expect(itemsOf(store.getState().sessions[SESSION])).toEqual([])
   expect(store.getState().drafts[SESSION].text).toBe(FOLLOWUP)
   replies.set("_caudra/session/rewind", { prompt: blocks })
   await store.getState().rewindPrompt(SESSION, meta.caudra.messageId)

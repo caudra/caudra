@@ -1,0 +1,152 @@
+import { expect, test } from "bun:test"
+import type { SessionUpdate } from "@agentclientprotocol/sdk"
+
+import { emptySession, reduce } from "@/chat/reducer"
+import { deriveRows, promptMessageId, rowDeriver, rowText, type DerivedRows } from "@/chat/timeline"
+import type { ChatEvent, ChatSession } from "@/chat/types"
+
+const GROUPED = { collapsed: true, compact: false, write: false, row: true, live: null, label: "Reading" }
+const GROUP_LIMIT = 50
+const FIRST_BUCKET = 512
+
+function says(update: SessionUpdate): ChatEvent {
+  return { type: "update", update }
+}
+
+const prompt = (id: string, text = "Do it."): ChatEvent => says({ sessionUpdate: "user_message_chunk", messageId: id, content: { type: "text", text } })
+const reply = (id: string, text: string): ChatEvent => says({ sessionUpdate: "agent_message_chunk", messageId: id, content: { type: "text", text } })
+const thought = (id: string, text: string): ChatEvent => says({ sessionUpdate: "agent_thought_chunk", messageId: id, content: { type: "text", text } })
+
+function call(id: string, card: Record<string, unknown> | null = GROUPED, toolName = "file_read"): ChatEvent {
+  return says({ sessionUpdate: "tool_call", toolCallId: id, title: `${toolName} ${id}`, status: "in_progress", _meta: { caudra: { toolName, ...(card === null ? {} : { card }) } } })
+}
+
+const done = (id: string): ChatEvent => says({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" })
+
+function session(...events: ChatEvent[]): ChatSession {
+  return reduce(emptySession("s", null), events)
+}
+
+const shape = (derived: DerivedRows) => derived.rows.map((row) => (row.kind === "work-group" ? [row.kind, row.ids] : [row.kind, row.id]))
+
+/** A finished turn and an open one, each a prompt, a reply, two grouped reads, and a reply. */
+function twoTurns(): ChatSession {
+  return session(
+    prompt("u1"), reply("a1", "Looking."), call("r1"), call("r2"), reply("a2", "Found."),
+    prompt("u2"), reply("a3", "Again."), call("r3"), call("r4"), reply("a4", "Still looking.")
+  )
+}
+
+test("rows keep the order their items arrived in, and calls that collapse share one row", () => {
+  const derived = deriveRows(null, twoTurns())
+
+  expect(shape(derived)).toEqual([
+    ["prompt", "user:u1"], ["reply", "agent:a1"], ["work-group", ["tool:r1", "tool:r2"]], ["reply", "agent:a2"],
+    ["prompt", "user:u2"], ["reply", "agent:a3"], ["work-group", ["tool:r3", "tool:r4"]], ["reply", "agent:a4"],
+  ])
+  expect(derived.rows.map((row) => row.turn)).toEqual([...Array(4).fill("turn:0"), ...Array(4).fill("turn:1")])
+})
+
+test("every kind of item gets a row of its kind, sized by kind", () => {
+  const derived = deriveRows(null, session(
+    prompt("u1"), thought("a1", "Hmm."), reply("a1", "Yes."), call("w1", { ...GROUPED, write: true }), call("s1", { ...GROUPED, collapsed: false }, "shell"), call("m1", null, "mcp"),
+    says({ sessionUpdate: "plan", entries: [{ content: "Step", priority: "medium", status: "pending" }] }),
+    { type: "notice", text: "Noted." },
+    { type: "subagent", report: { sessionId: "s", subagentId: "child", state: "working" } },
+    { type: "background-task", report: { sessionId: "s", taskId: "job", command: "build" } }
+  ))
+
+  expect(derived.rows.map((row) => [row.kind, row.size])).toEqual([
+    ["prompt", "prompt:0"], ["thinking", "thinking"], ["reply", "reply:0"], ["tool", "tool:open"], ["tool", "tool:open"], ["tool", "tool"],
+    ["plan", "plan"], ["notice", "notice"], ["subagent", "subagent"], ["task", "task"],
+  ])
+})
+
+test("text streaming into a message changes no row and not the list of rows", () => {
+  const before = twoTurns()
+  const first = deriveRows(null, before)
+  const second = deriveRows(first, reduce(before, [reply("a4", " Nearly there.")]))
+
+  expect(second.rows).toBe(first.rows)
+  expect(second.turns.get("turn:1")!.rows).toBe(first.turns.get("turn:1")!.rows)
+})
+
+test("a call that settles inside a group changes no row", () => {
+  const before = twoTurns()
+  const first = deriveRows(null, before)
+
+  expect(deriveRows(first, reduce(before, [done("r3")])).rows).toBe(first.rows)
+})
+
+test("a new row re-derives the open turn only, and every row that did not change is the same object", () => {
+  const before = twoTurns()
+  const first = deriveRows(null, before)
+  const second = deriveRows(first, reduce(before, [call("w1", { ...GROUPED, write: true })]))
+
+  expect(second.rows).not.toBe(first.rows)
+  expect(second.rows).toHaveLength(first.rows.length + 1)
+  expect(second.turns.get("turn:0")).toBe(first.turns.get("turn:0")!)
+  expect(second.turns.get("turn:1")).not.toBe(first.turns.get("turn:1")!)
+  expect(second.rows.slice(0, 7).map((row, index) => row === first.rows[index])).toEqual(Array(7).fill(true))
+  expect(second.rows[7]).toMatchObject({ key: "agent:a4", footer: null })
+  expect(second.rows[8]).toMatchObject({ kind: "tool", id: "tool:w1", footer: "u2" })
+})
+
+test("a turn's last row carries the prompt its footer is for, and a turn no prompt started carries none", () => {
+  const derived = deriveRows(null, twoTurns())
+  const unprompted = deriveRows(null, session(reply("a1", "Hello.")))
+
+  expect(derived.rows.map((row) => row.footer)).toEqual([null, null, null, "u1", null, null, null, "u2"])
+  expect(unprompted.rows.map((row) => row.footer)).toEqual([null])
+  expect(promptMessageId("user:u1")).toBe("u1")
+  expect(promptMessageId("agent:a1")).toBeNull()
+})
+
+test("a message that grows into the next size class is the only row replaced", () => {
+  const before = twoTurns()
+  const first = deriveRows(null, before)
+  const second = deriveRows(first, reduce(before, [reply("a3", "x".repeat(FIRST_BUCKET))]))
+
+  expect(second.rows[5]).toMatchObject({ key: "agent:a3", size: "reply:1" })
+  expect(second.rows.map((row, index) => row === first.rows[index])).toEqual([true, true, true, true, true, false, true, true])
+})
+
+test("a call joins the group open when it arrived and never moves, and a group fills at its limit", () => {
+  const before = session(prompt("u1"), call("r1"), reply("a1", "Between."), call("r2"))
+  const first = deriveRows(null, before)
+  const second = deriveRows(first, reduce(before, [call("r3")]))
+  const many = deriveRows(null, session(prompt("u1"), ...Array.from({ length: GROUP_LIMIT + 1 }, (_, index) => call(`r${index}`))))
+
+  expect(shape(first)).toEqual([["prompt", "user:u1"], ["work-group", ["tool:r1"]], ["reply", "agent:a1"], ["work-group", ["tool:r2"]]])
+  expect(second.rows[1]).toBe(first.rows[1])
+  expect(second.rows[3]).toMatchObject({ key: first.rows[3].key, ids: ["tool:r2", "tool:r3"] })
+  expect(many.rows.map((row) => (row.kind === "work-group" ? row.ids.length : 0))).toEqual([0, GROUP_LIMIT, 1])
+})
+
+test("a rewound transcript drops the rows of the turns it lost and keeps the others", () => {
+  const before = twoTurns()
+  const first = deriveRows(null, before)
+  const rewound = deriveRows(first, session(prompt("u1"), reply("a1", "Looking."), call("r1"), call("r2"), reply("a2", "Found.")))
+
+  expect(rewound.rows).toHaveLength(4)
+  expect([...rewound.turns.keys()]).toEqual(["turn:0"])
+})
+
+test("a deriver hands back the same rows for the same transcript and for one whose text alone changed", () => {
+  const rows = rowDeriver()
+  const before = twoTurns()
+  const first = rows(before)
+
+  expect(rows(before)).toBe(first)
+  expect(rows({ ...before })).toBe(first)
+  expect(rows(reduce(before, [reply("a4", " More.")]))).toBe(first)
+  expect(rows(reduce(before, [prompt("u3")]))).not.toBe(first)
+})
+
+test("a search reads a row's text, and a group's calls", () => {
+  const shown = twoTurns()
+  const { rows } = deriveRows(null, shown)
+
+  expect(rowText(rows[1], shown.entities)).toBe("Looking.")
+  expect(rowText(rows[2], shown.entities)).toBe("Read 2 files file_read r1 file_read r2")
+})

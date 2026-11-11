@@ -135,9 +135,10 @@ export function createChatRuntime(
 
   function step(msg: Msg) {
     const before = current()
-    const next = update(before, msg, worldOf(get()))
+    const now = Date.now()
+    const next = update(before, msg, worldOf(get()), now)
     model = next.model
-    log?.record(msg, next.effects, Date.now())
+    log?.record(msg, next.effects, now)
     const changed = changedView(before, next.model)
     if (changed !== null) (set as (partial: Partial<AppState>, replace: false, action: string) => void)(changed, false, msg.type)
     for (const effect of next.effects) run(effect)

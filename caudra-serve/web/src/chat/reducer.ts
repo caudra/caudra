@@ -1,28 +1,16 @@
-import type {
-  ContentBlock,
-  ToolCall,
-  ToolCallUpdate,
-} from "@agentclientprotocol/sdk"
+import type { ContentBlock } from "@agentclientprotocol/sdk"
 
-import { caudraMeta, omittedCount } from "@/acp/meta"
-import { structuredTool, type StructuredNotification } from "@/acp/structured"
+import { omittedCount } from "@/acp/meta"
+import { attribution, type Attribution, type StructuredEvent, type StructuredNotification } from "@/acp/structured"
+import { executionOf, isOpen } from "@/chat/calls"
+import { applyTool, callFields, defined, draftOf, markOpen, mint, notice, put, remove, settled, tool, type Draft } from "@/chat/draft"
+import { addUsage, lastKey, lastTurn, NO_TURNS, NO_USAGE, transcriptKeys, turnKeys, turnsBefore, type UsageTotals } from "@/chat/turns"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { mediaKey, promptMedia, type MediaItem } from "@/media/model"
-import type {
-  ChatEvent,
-  ChatItem,
-  ChatSession,
-  MessageItem,
-  Role,
-  ToolCallState,
-  ToolCardStatus,
-  ToolItem,
-} from "@/chat/types"
+import type { ChatEvent, ChatItem, ChatSession, MessageItem, Role, Transcript } from "@/chat/types"
 
-const STOPPED_TEXT = "Stopped."
+export const STOPPED_TEXT = "Stopped."
 export const UNSHOWN_TEXT = "Part of this turn was too long to show in the browser."
-const UNSETTLED: ReadonlySet<ToolCardStatus> = new Set(["pending", "in_progress"])
-const STATUS_ORDER: Record<ToolCardStatus, number> = { pending: 0, in_progress: 1, completed: 2, failed: 2, interrupted: 2 }
 const MAX_PROGRESS_ENTRIES = 1024
 const SETTLED_CHILDREN = new Set(["Success", "Error", "Stopped", "success", "error"])
 const THOUGHT_INFIX = ":thought:"
@@ -32,8 +20,11 @@ const CHUNK_ROLES = {
   agent_thought_chunk: "thought",
 } as const satisfies Record<string, Role>
 
+export const EMPTY_TRANSCRIPT: Transcript = { entities: {}, turns: NO_TURNS, children: {}, openCalls: [], revision: 0 }
+
 export function emptySession(id: string, cwd: string | null, node: NodeId = SELF_NODE): ChatSession {
   return {
+    ...EMPTY_TRANSCRIPT,
     id,
     node,
     cwd,
@@ -45,8 +36,8 @@ export function emptySession(id: string, cwd: string | null, node: NodeId = SELF
     closedFor: null,
     interrupted: null,
     title: null,
-    items: [],
-    positions: {},
+    minted: 0,
+    totals: NO_USAGE,
     plan: [],
     configOptions: [],
     configOmitted: null,
@@ -72,6 +63,33 @@ export function clearedSession(session: ChatSession): ChatSession {
   }
 }
 
+/** Every item of the transcript in order. It walks the whole transcript, so
+ * nothing that draws a frame calls it. */
+export function itemsOf(transcript: Pick<Transcript, "entities" | "turns">): ChatItem[] {
+  return transcriptKeys(transcript.turns).map((key) => transcript.entities[key])
+}
+
+/** The session as it was before the prompt `key` and all that followed it. */
+export function sessionBefore(session: ChatSession, key: string): ChatSession | null {
+  const turns = turnsBefore(session.turns, key)
+  if (turns === null) return null
+  const entities: Record<string, ChatItem> = {}
+  const children: Record<string, string[]> = {}
+  const openCalls: string[] = []
+  let totals = NO_USAGE
+  for (const id of turns.order) {
+    totals = addUsage(totals, turns.byId[id].usage)
+    for (const kept of turnKeys(turns.byId[id])) {
+      const item = session.entities[kept]
+      entities[kept] = item
+      if (item.type !== "tool") continue
+      if (item.call.subagentId !== null) (children[item.call.subagentId] ??= []).push(kept)
+      if (isOpen(item.call.execution)) openCalls.push(kept)
+    }
+  }
+  return { ...session, entities, turns, children, openCalls, totals, revision: session.revision + 1 }
+}
+
 /** The stored message a message item's key names: `<role>:<id>`, or `thought:<id>:thought:<n>`
  * for a run of its thinking. */
 function storedMessage(key: string): string {
@@ -94,228 +112,178 @@ function blockText(block: ContentBlock): string {
 }
 
 /**
- * Applies `events` in order. Each call copies the item list once and
- * replaces only the items that changed, so a batch of chunks costs one copy
- * and React re-renders only those items.
+ * Applies `events` in order, as they happened at `now`: null for events a
+ * load replays, whose times nobody knows. Each call copies what it writes
+ * once and replaces only the items that changed, so a batch of chunks costs
+ * one copy and React re-renders only those items. A reset starts a replay,
+ * which runs until the session is ready.
  */
-export function reduce(session: ChatSession, events: readonly ChatEvent[]): ChatSession {
-  let next: ChatSession = {
-    ...session,
-    items: session.items.slice(),
-    positions: { ...session.positions },
-  }
+export function reduce(session: ChatSession, events: readonly ChatEvent[], now: number | null = null): ChatSession {
+  let draft = draftOf(session, now, now)
   for (const event of events) {
-    if (event.type === "reset") {
-      next = clearedSession(next)
-    } else {
-      apply(next, event)
-    }
+    if (event.type === "reset") draft = draftOf(clearedSession(settled(draft)), null, now)
+    else apply(draft, event)
   }
-  return next
+  return settled(draft)
 }
 
-function push(session: ChatSession, item: ChatItem) {
-  session.positions[item.key] = session.items.length
-  session.items.push(item)
+/** Who wrote the stored message `messageId`, where the thinking just before
+ * its text said: only the first chunk of a message names its writer. */
+function writerOf(draft: Draft, messageId: string): Attribution {
+  const items = lastTurn(draft.turns.done())?.items ?? []
+  for (let index = items.length - 1; index >= 0; index--) {
+    const item = draft.entities[items[index]]
+    if (item.type !== "message" || item.role !== "thought" || storedMessage(item.key) !== messageId) return {}
+    if (item.model !== undefined) return { model: item.model, ...(item.thinking === undefined ? {} : { thinking: item.thinking }) }
+  }
+  return {}
 }
 
-function upsert(session: ChatSession, item: ChatItem) {
-  const position = session.positions[item.key]
-  if (position === undefined) push(session, item)
-  else session.items[position] = item
-}
-
-function appendText(session: ChatSession, role: Role, messageId: string | null, text: string, media: MediaItem[] = []) {
+function appendText(draft: Draft, role: Role, messageId: string | null, text: string, media: MediaItem[], by: Attribution) {
   if (text === "" && media.length === 0) {
     return
   }
-  const last = session.items.at(-1)
+  const last = messageId === null ? draft.entities[lastKey(draft.turns.done()) ?? ""] : undefined
   const key =
     messageId === null
       ? last?.type === "message" && last.role === role
         ? last.key
-        : `${role}:${session.items.length}`
+        : mint(draft, role)
       : `${role}:${messageId}`
-  const position = session.positions[key]
-  if (position === undefined) {
-    push(session, { type: "message", key, role, text, ...(media.length ? { media } : {}) })
+  const message = draft.entities[key] as MessageItem | undefined
+  if (message === undefined) {
+    const writer = role === "agent" && messageId !== null && by.model === undefined ? writerOf(draft, messageId) : by
+    put(draft, { type: "message", key, role, text, ...(media.length ? { media } : {}), ...(role === "user" ? {} : writer) })
     return
   }
-  const message = session.items[position] as MessageItem
   const merged = media.length ? { media: [...new Map([...(message.media ?? []), ...media].map(item => [mediaKey(item), item])).values()] } : {}
-  session.items[position] = message.local === "pending"
+  put(draft, message.local === "pending"
     ? { ...message, local: "echoed", text, ...merged }
-    : { ...message, text: message.text + text, ...merged }
+    : { ...message, text: message.text + text, ...merged, ...(role === "user" ? {} : by) })
 }
 
-function defined<T extends object>(fields: T): Partial<T> {
-  return Object.fromEntries(
-    Object.entries(fields).filter(([, value]) => value !== undefined && value !== null)
-  ) as Partial<T>
+/** Shows every open call whose maker `ended` names as one the server never
+ * settled, so no card spins after the turn or subagent whose end it missed. */
+function unsettle(draft: Draft, ended: (subagentId: string | null) => boolean) {
+  markOpen(draft, (item) => ended(item.call.subagentId), (run) => ({ ...run, execution: "unknown" }))
 }
 
-function callFields(update: ToolCall | ToolCallUpdate, meta: unknown): Partial<ToolCallState> {
-  const caudra = caudraMeta(meta)
-  return defined({
-    structured: structuredTool(meta),
-    title: update.title ?? undefined,
-    kind: update.kind ?? undefined,
-    status: update.status ?? undefined,
-    content: update.content ?? undefined,
-    rawInput: update.rawInput,
-    rawOutput: update.rawOutput,
-    toolName: caudra.toolName ?? update.name ?? undefined,
-    subagentId: caudra.subagentId ?? undefined,
-  })
-}
-
-const UNANNOUNCED: ToolCallState = {
-  title: "",
-  toolName: null,
-  kind: null,
-  status: "pending",
-  content: [],
-  rawInput: undefined,
-  rawOutput: undefined,
-  subagentId: null,
-}
-
-/**
- * A `tool_call` names a call, and each `tool_call_update` moves it on. An
- * update can overtake its call, as when a session attaches mid-turn, so an
- * unknown id gets a card from the update, and the call arriving later sits
- * under what the updates already set.
- */
-function applyTool(
-  session: ChatSession,
-  id: string,
-  fields: Partial<ToolCallState>,
-  announces: boolean
-) {
-  const key = `tool:${id}`
-  const position = session.positions[key]
-  if (position === undefined) {
-    push(session, {
-      type: "tool",
-      key,
-      id,
-      early: announces ? null : fields,
-      call: { ...UNANNOUNCED, ...fields },
-    })
-    return
+function usageOf(event: Extract<StructuredEvent, { type: "turnUsage" }>): UsageTotals {
+  return {
+    inputTokens: event.usage.input_tokens,
+    outputTokens: event.usage.output_tokens,
+    cacheReadTokens: event.usage.cache_read_input_tokens,
+    cacheWriteTokens: event.usage.cache_creation_input_tokens,
+    costUsd: event.costUsd ?? 0,
+    priced: event.costUsd === null ? 0 : 1,
+    reports: 1,
   }
-  const item = session.items[position] as ToolItem
-  if (fields.status && STATUS_ORDER[fields.status] < STATUS_ORDER[item.call.status]) {
-    fields = { ...fields, status: item.call.status }
-  }
-  if (fields.structured) fields = { ...fields, structured: { ...item.call.structured, ...fields.structured } }
-  session.items[position] =
-    announces && item.early !== null
-      ? { ...item, early: null, call: { ...UNANNOUNCED, ...fields, ...item.early, structured: fields.structured ?? item.early.structured } }
-      : {
-          ...item,
-          early: item.early === null ? null : { ...item.early, ...fields },
-          call: { ...item.call, ...fields },
-        }
 }
 
-function structured(session: ChatSession, notification: StructuredNotification) {
+/** A run reports its usage as it goes, each report replacing its last, so the
+ * totals take the difference. */
+function reportUsage(draft: Draft, key: string, event: Extract<StructuredEvent, { type: "turnUsage" }>) {
+  const previous = draft.entities[key]
+  if (previous?.type === "usage") {
+    const reported = usageOf(previous.event)
+    draft.turns.addUsage(key, addUsage(NO_USAGE, reported, -1))
+    draft.session.totals = addUsage(draft.session.totals, reported, -1)
+    remove(draft, key)
+  }
+  put(draft, { type: "usage", key, event })
+  const reported = usageOf(event)
+  draft.turns.addUsage(key, reported)
+  draft.session.totals = addUsage(draft.session.totals, reported)
+}
+
+function structured(draft: Draft, notification: StructuredNotification) {
   const { event, runId } = notification
-  const turnKey = String(runId ?? session.turn?.promptId ?? "replay")
+  const turnKey = String(runId ?? draft.session.turn?.promptId ?? "replay")
   if ("deferred" in event) {
-    upsert(session, { type: "deferred-event", key: `event:${notification.eventId ?? event.handle}`, notification })
+    put(draft, { type: "deferred-event", key: `event:${notification.eventId ?? event.handle}`, notification })
     return
   }
   switch (event.type) {
     case "shellOutput":
-      applyTool(session, event.toolCallId, { tail: event.tail }, false)
+      applyTool(draft, event.toolCallId, { tail: event.tail }, false)
       return
     case "tool_annotation":
-      applyTool(session, event.id, { structured: { annotation: event.annotation } }, false)
+      applyTool(draft, event.id, { structured: { annotation: event.annotation } }, false)
       return
-    case "turnUsage": {
-      const key = `usage:${turnKey}`
-      const previous = session.positions[key]
-      if (previous !== undefined) {
-        session.items.splice(previous, 1)
-        for (let index = previous; index < session.items.length; index++) session.positions[session.items[index].key] = index
-      }
-      push(session, { type: "usage", key, event })
+    case "turnUsage":
+      reportUsage(draft, `usage:${turnKey}`, event)
       return
-    }
     case "thinkingDuration":
-      session.items.forEach((item, index) => {
-        if (item.type === "message" && item.role === "thought" && storedMessage(item.key) === event.messageId) {
-          session.items[index] = { ...item, durationMs: event.durationMs }
-        }
-      })
+      for (const item of thoughtsOf(draft, event.messageId)) put(draft, { ...item, durationMs: event.durationMs })
       return
     case "compacting":
     case "compaction_done":
-      upsert(session, { type: "compaction", key: `compaction:${turnKey}`, complete: event.type === "compaction_done" })
+      put(draft, { type: "compaction", key: `compaction:${turnKey}`, complete: event.type === "compaction_done" })
       return
     case "decision":
     case "decision_pending":
     case "decision_settled": {
       if (!("tool" in event.anchor)) return
-      const item = session.items[session.positions[`tool:${event.anchor.tool}`]]
-      const decisions = item?.type === "tool" ? item.call.decisions ?? [] : []
+      const decisions = tool(draft, event.anchor.tool)?.call.decisions ?? []
       const next = decisions.filter((decision) => decision.feature !== event.feature)
       if (event.type !== "decision_settled") next.push(event)
       else next.push(...decisions.filter((decision) => decision.feature === event.feature && decision.type === "decision"))
-      applyTool(session, event.anchor.tool, { decisions: next }, false)
+      applyTool(draft, event.anchor.tool, { decisions: next }, false)
       return
     }
     case "batch_progress":
     case "code_progress": {
-      const item = session.items[session.positions[`tool:${event.id}`]]
-      if (item?.type === "tool" && !UNSETTLED.has(item.call.status)) return
+      const item = tool(draft, event.id)
+      if (item !== undefined && !isOpen(item.call.execution)) return
       if (event.index >= MAX_PROGRESS_ENTRIES) {
-        applyTool(session, event.id, { structured: { annotation: "Additional live calls omitted. The completed output includes the full result." } }, false)
+        applyTool(draft, event.id, { structured: { annotation: "Additional live calls omitted. The completed output includes the full result." } }, false)
         return
       }
-      const output = item?.type === "tool" ? item.call.structured?.output : undefined
+      const output = item?.call.structured?.output
       if (event.type === "batch_progress") {
         const entries = output && "Batch" in output ? output.Batch.entries.slice() : []
         if (entries[event.index] && SETTLED_CHILDREN.has(entries[event.index].status) && !SETTLED_CHILDREN.has(event.entry.status)) return
         entries[event.index] = event.entry
-        applyTool(session, event.id, { structured: { output: { Batch: { entries, text: "" } } } }, false)
+        applyTool(draft, event.id, { structured: { output: { Batch: { entries, text: "" } } } }, false)
       } else {
         const code = output && "Code" in output ? output.Code : { code: "", outcome: { status: "running" as const } }
         const calls = code.calls?.slice() ?? []
         if (calls[event.index] && SETTLED_CHILDREN.has(calls[event.index].status) && !SETTLED_CHILDREN.has(event.call.status)) return
         calls[event.index] = event.call
-        applyTool(session, event.id, { structured: { output: { Code: { ...code, calls } } } }, false)
+        applyTool(draft, event.id, { structured: { output: { Code: { ...code, calls } } } }, false)
       }
       return
     }
     case "task_guidance_queued":
-      upsert(session, { type: "notice", key: `guidance:${event.task_id}:${event.id}`, text: `Guidance queued for ${event.task_id}.` })
+      put(draft, { type: "notice", key: `guidance:${event.task_id}:${event.id}`, text: `Guidance queued for ${event.task_id}.` })
       return
   }
 }
 
-/** Shows every call still pending or running whose maker `ended` names as
- * interrupted, so no card spins after the turn or subagent whose end it
- * missed. */
-function interruptTools(session: ChatSession, ended: (subagentId: string | null) => boolean) {
-  session.items.forEach((item, position) => {
-    if (item.type === "tool" && UNSETTLED.has(item.call.status) && ended(item.call.subagentId)) {
-      session.items[position] = { ...item, call: { ...item.call, status: "interrupted" } }
-    }
-  })
+/** The runs of thinking the stored message `messageId` holds, found in the latest turn that has any. */
+function thoughtsOf(draft: Draft, messageId: string): MessageItem[] {
+  const turns = draft.turns.done()
+  for (let index = turns.order.length - 1; index >= 0; index--) {
+    const found = turns.byId[turns.order[index]].items.flatMap((key) => {
+      const item = draft.entities[key]
+      return item.type === "message" && item.role === "thought" && storedMessage(key) === messageId ? [item] : []
+    })
+    if (found.length > 0) return found
+  }
+  return []
 }
 
-function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }>) {
+function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
+  const { session } = draft
   switch (event.type) {
     case "background-task": {
       const key = `task:${event.report.taskId}`
-      const previous = session.items[session.positions[key]]
-      upsert(session, { type: "task", key, task: { ...(previous?.type === "task" ? previous.task : {}), ...event.report } })
+      const previous = draft.entities[key]
+      put(draft, { type: "task", key, task: { ...(previous?.type === "task" ? previous.task : {}), ...event.report } })
       return
     }
     case "structured":
-      structured(session, event.notification)
+      structured(draft, event.notification)
       return
     case "update": {
       const update = event.update
@@ -324,22 +292,23 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
         case "agent_message_chunk":
         case "agent_thought_chunk":
           appendText(
-            session,
+            draft,
             CHUNK_ROLES[update.sessionUpdate],
             update.messageId ?? null,
             blockText(update.content),
-            update.sessionUpdate === "user_message_chunk" ? promptMedia(update.content, update._meta) : []
+            update.sessionUpdate === "user_message_chunk" ? promptMedia(update.content, update._meta) : [],
+            attribution(update._meta)
           )
           return
         case "tool_call":
-          applyTool(session, update.toolCallId, callFields(update, update._meta), true)
+        case "tool_call_update": {
+          const { detail, said } = callFields(update, update._meta)
+          applyTool(draft, update.toolCallId, detail, update.sessionUpdate === "tool_call", said)
           return
-        case "tool_call_update":
-          applyTool(session, update.toolCallId, callFields(update, update._meta), false)
-          return
+        }
         case "plan":
           session.plan = update.entries
-          upsert(session, { type: "plan", key: `plan:${session.turn?.promptId ?? "session"}`, entries: update.entries })
+          put(draft, { type: "plan", key: `plan:${session.turn?.promptId ?? "session"}`, entries: update.entries })
           return
         case "config_option_update":
           session.configOptions = update.configOptions
@@ -366,7 +335,9 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
     }
     case "prompt-sent": {
       const media = event.content?.flatMap(block => promptMedia(block)) ?? []
-      push(session, {
+      session.turn = { promptId: event.promptId }
+      session.interrupted = null
+      put(draft, {
         type: "message",
         key: event.messageId ? `user:${event.messageId}` : `prompt:${event.promptId}`,
         role: "user",
@@ -374,48 +345,52 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
         text: event.text,
         ...(media.length ? { media } : {}),
       })
-      session.turn = { promptId: event.promptId }
-      session.interrupted = null
       return
     }
     case "turn-started":
       session.turn = { promptId: event.promptId }
       session.interrupted = null
+      draft.turns.run(draft.now)
+      return
+    case "stop-requested":
+      markOpen(draft, () => true, (run) => ({ ...run, execution: "cancelling" }))
+      return
+    case "stop-refused":
+      markOpen(draft, (item) => item.call.execution === "cancelling", (run) => ({ ...run, execution: executionOf(run.wire) }))
       return
     case "turn-ended": {
       if (session.turn !== null && event.promptId !== null && session.turn.promptId !== event.promptId) {
         return
       }
       session.turn = null
-      session.asks = []
-      session.items.forEach((item, index) => {
-        if (item.type === "ask" && !item.settled) session.items[index] = { ...item, settled: true }
-      })
-      const working = new Set(session.subagents.filter((row) => row.state === "working").map((row) => row.id))
-      interruptTools(session, (subagentId) => subagentId === null || !working.has(subagentId))
-      if (event.error !== null) {
-        push(session, { type: "notice", key: `notice:${session.items.length}`, text: event.error })
-      } else if (event.stopReason === "cancelled") {
-        push(session, { type: "notice", key: `notice:${session.items.length}`, text: STOPPED_TEXT })
+      for (const ask of session.asks) {
+        const item = draft.entities[`ask:${ask.requestId}`]
+        if (item?.type === "ask") put(draft, { ...item, settled: true })
       }
+      session.asks = []
+      const working = new Set(session.subagents.filter((row) => row.state === "working").map((row) => row.id))
+      unsettle(draft, (subagentId) => subagentId === null || !working.has(subagentId))
+      if (event.error !== null) notice(draft, event.error)
+      else if (event.stopReason === "cancelled") notice(draft, STOPPED_TEXT)
+      draft.turns.end(event.error !== null ? "failed" : event.stopReason === "cancelled" ? "cancelled" : "finished", draft.now)
       return
     }
     case "ask":
       session.asks = [...session.asks.filter((ask) => ask.requestId !== event.ask.requestId), event.ask]
-      upsert(session, { type: "ask", key: `ask:${event.ask.requestId}`, ask: event.ask, settled: false })
+      put(draft, { type: "ask", key: `ask:${event.ask.requestId}`, ask: event.ask, settled: false })
       return
     case "ask-settled": {
       session.asks = session.asks.filter((ask) => ask.requestId !== event.requestId)
-      const item = session.items[session.positions[`ask:${event.requestId}`]]
-      if (item?.type === "ask") upsert(session, { ...item, settled: true })
+      const item = draft.entities[`ask:${event.requestId}`]
+      if (item?.type === "ask") put(draft, { ...item, settled: true })
       return
     }
     case "ask-refused": {
-      const item = session.items[session.positions[`ask:${event.requestId}`]]
+      const item = draft.entities[`ask:${event.requestId}`]
       if (item?.type !== "ask") return
       session.asks = [...session.asks.filter((ask) => ask.requestId !== event.requestId), item.ask]
-      upsert(session, { ...item, settled: false })
-      upsert(session, { type: "notice", key: `ask-refused:${event.requestId}`, text: event.message })
+      put(draft, { ...item, settled: false })
+      put(draft, { type: "notice", key: `ask-refused:${event.requestId}`, text: event.message })
       return
     }
     case "subagent": {
@@ -434,9 +409,9 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
       session.subagents = known
         ? session.subagents.map((existing) => (existing === known ? row : existing))
         : [...session.subagents, row]
-      upsert(session, { type: "subagent", key: `subagent:${row.id}`, subagent: row })
+      put(draft, { type: "subagent", key: `subagent:${row.id}`, subagent: row })
       if (row.state !== "working") {
-        interruptTools(session, (subagentId) => subagentId === row.id)
+        unsettle(draft, (subagentId) => subagentId === row.id)
       }
       return
     }
@@ -447,6 +422,7 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
     case "ready":
       session.readiness = "ready"
       session.blockedBy = null
+      draft.now = draft.live
       return
     case "closed":
       session.readiness = "closed"
@@ -454,7 +430,7 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
       session.interrupted = null
       return
     case "notice":
-      push(session, { type: "notice", key: `notice:${session.items.length}`, text: event.text })
+      notice(draft, event.text)
       return
     case "interruption":
       session.interrupted = event.open ? (event.told ?? session.interrupted) : null

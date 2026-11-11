@@ -3,6 +3,7 @@ import { PROTOCOL_VERSION, type AnyMessage } from "@agentclientprotocol/sdk"
 import { CANCEL_FEATURE, COMPACT_FEATURE, QUEUE_LANES_FEATURE, QUEUE_LIST } from "@/acp/controls"
 import type { AcpSocket } from "@/acp/socket"
 import { createAppStore, type AppStore } from "@/store"
+import { itemsOf } from "@/chat/reducer"
 
 export const SESSION = "s1"
 export const REVISION = 3
@@ -120,5 +121,5 @@ export async function opened(agent = new OwnerAgent()): Promise<[AppStore, Owner
 }
 
 export function notices(store: AppStore): string[] {
-  return store.getState().sessions[SESSION].items.flatMap((item) => (item.type === "notice" ? [item.text] : []))
+  return itemsOf(store.getState().sessions[SESSION]).flatMap((item) => (item.type === "notice" ? [item.text] : []))
 }

@@ -14,7 +14,15 @@ export interface Ctx {
   m: ChatModel
   world: World
   fx: Effect[]
+  /** When the message arrived, or null where nobody says. */
+  now: number | null
+  /** An event was queued that the person must see at once, so the queue is applied before the update ends. */
+  urgent: boolean
 }
+
+/** What does not wait for the next frame: a request for an answer, the end
+ * of a turn, and what a press of stop did. */
+const URGENT: ReadonlySet<ChatEvent["type"]> = new Set(["ask", "turn-ended", "stop-requested", "stop-refused"])
 
 export function emit(ctx: Ctx, effect: Effect) {
   ctx.fx.push(effect)
@@ -94,6 +102,7 @@ export function supports(ctx: Ctx, sessionId: string, feature: string): boolean 
 export function enqueue(ctx: Ctx, sessionId: string, event: ChatEvent) {
   if (event.type === "turn-ended") ctx.m.settledAsks = without(ctx.m.settledAsks, sessionId)
   ctx.m.queued = { sessionId, event, next: ctx.m.queued }
+  ctx.urgent ||= URGENT.has(event.type)
 }
 
 /** Holds `event` while the session's load is answered, else queues it. */
@@ -162,7 +171,7 @@ export function flush(ctx: Ctx) {
     const session = sessions[sessionId]
     if (!session) continue
     const events = reversed.reverse()
-    sessions[sessionId] = reduce(session, events)
+    sessions[sessionId] = reduce(session, events, ctx.now)
     for (const event of events) {
       const saved = transcriptSave(event)
       if (!saved) continue

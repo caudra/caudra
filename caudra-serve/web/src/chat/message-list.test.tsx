@@ -1,0 +1,273 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import type { SessionUpdate } from "@agentclientprotocol/sdk"
+import { act, type ReactNode } from "react"
+import { createRoot, type Root } from "react-dom/client"
+
+import { ChatPane } from "@/chat/chat-pane"
+import { MessageList } from "@/chat/message-list"
+import { emptySession, reduce } from "@/chat/reducer"
+import type { ChatEvent, ChatSession } from "@/chat/types"
+import { createAppStore, StoreContext, type AppStore } from "@/store"
+import { shownList } from "@/test/plain-list"
+import { liveTranscript } from "@/test/transcript"
+
+const SESSION = "s1"
+const DIR = "/proj"
+const BURST = 40
+const JUMP = "Jump to latest"
+const SPACE_LEFT_PX = 120
+const VIEW_TOP_PX = 100
+const MORE_THAN_A_VIEW = 80
+const TIMELINE = '[data-testid="timeline"]'
+const OPEN_CARD = { collapsed: false, compact: false, write: false, row: true, live: null, label: "Running" }
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+const mounted: Root[] = []
+
+function mount(node: ReactNode): HTMLElement {
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  mounted.push(root)
+  act(() => root.render(node))
+  return container
+}
+
+function says(update: SessionUpdate): ChatEvent {
+  return { type: "update", update }
+}
+
+const prompt = (id: string): ChatEvent => says({ sessionUpdate: "user_message_chunk", messageId: id, content: { type: "text", text: `Prompt ${id}` } })
+const reply = (id: string, text: string): ChatEvent => says({ sessionUpdate: "agent_message_chunk", messageId: id, content: { type: "text", text } })
+const call = (id: string): ChatEvent =>
+  says({ sessionUpdate: "tool_call", toolCallId: id, title: id, status: "in_progress", _meta: { caudra: { toolName: "shell", card: OPEN_CARD } } })
+const done = (id: string): ChatEvent => says({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" })
+
+/** A turn with a reply, two calls still running, and a second reply. */
+function working(): ChatSession {
+  return reduce({ ...emptySession(SESSION, DIR), readiness: "ready" }, [prompt("u1"), reply("a1", "Looking."), call("c1"), call("c2"), reply("a2", "So far")])
+}
+
+/** What React committed inside each row, and how often the list drew, since the last call. */
+function committed(): { list: number; rows: Record<string, number> } {
+  const seen = { list: shownList.renders, rows: shownList.commits }
+  shownList.renders = 0
+  shownList.commits = {}
+  return seen
+}
+
+beforeEach(() => {
+  shownList.scrolls.length = 0
+})
+
+afterEach(() => {
+  for (const root of mounted.splice(0)) act(() => root.unmount())
+  document.body.replaceChildren()
+})
+
+describe("what a change to the transcript draws again", () => {
+  function shown(session: ChatSession): { store: AppStore; container: HTMLElement } {
+    const store = createAppStore({
+      fetch: () => new Promise(() => undefined),
+      storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+      openSocket: () => new Promise(() => undefined),
+      route: { read: () => null, write: () => undefined },
+      schedule: (flush) => queueMicrotask(flush),
+      newPromptId: () => crypto.randomUUID(),
+      setTimeout: () => () => undefined,
+    })
+    store.setState({ chatConnection: "open", sessions: { [SESSION]: session }, activeSessionId: SESSION })
+    const container = mount(
+      <StoreContext value={store}>
+        <ChatPane intro={null} />
+      </StoreContext>
+    )
+    committed()
+    return { store, container }
+  }
+
+  function publish(store: AppStore, events: ChatEvent[]) {
+    act(() => store.setState({ sessions: { [SESSION]: reduce(store.getState().sessions[SESSION]!, events) } }))
+  }
+
+  test("a burst of text commits the message it streams into, and neither the list nor any other row", () => {
+    const { store, container } = shown(working())
+
+    for (let chunk = 0; chunk < BURST; chunk++) publish(store, [reply("a2", ` word${chunk}`)])
+
+    expect(container.textContent).toContain(`word${BURST - 1}`)
+    expect(committed()).toEqual({ list: 0, rows: { "agent:a2": BURST } })
+  })
+
+  test("a call that settles commits its own card, and no other call's", () => {
+    const { store, container } = shown(working())
+
+    publish(store, [done("c1")])
+
+    expect([...container.querySelectorAll('[data-testid="tool-card"]')].map((card) => card.getAttribute("data-status"))).toEqual(["succeeded", "running"])
+    expect(committed()).toEqual({ list: 0, rows: { "tool:c1": 1 } })
+  })
+
+  test("a new row draws the list once, and commits no row that was already there but the one whose footer it took", () => {
+    const { store } = shown(working())
+
+    publish(store, [call("c3")])
+
+    const { list, rows } = committed()
+    expect(list).toBe(1)
+    expect(Object.keys(rows).sort()).toEqual(["agent:a2", "tool:c3"])
+  })
+})
+
+describe("following the transcript's end", () => {
+  let session = 0
+  const view = (source: ReturnType<typeof liveTranscript>["source"], id = `followed-${session}`) => <MessageList transcript={source} sessionId={id} />
+  const timeline = (container: HTMLElement) => container.querySelector<HTMLElement>(TIMELINE)!
+  const follows = (container: HTMLElement) => timeline(container).getAttribute("data-follow")
+  const jump = (container: HTMLElement) => [...container.querySelectorAll("button")].find((button) => button.textContent?.startsWith(JUMP))
+
+  /** Gives the list more rows than fit, so there is somewhere earlier to go, then wheels toward it. */
+  function wheelUp(container: HTMLElement) {
+    Object.defineProperty(container.querySelector('[data-testid="message-list"]')!, "scrollHeight", { configurable: true, value: 500 })
+    act(() => void timeline(container).dispatchEvent(new WheelEvent("wheel", { deltaY: -40, bubbles: true })))
+  }
+
+  function key(container: HTMLElement, name: string) {
+    act(() => void timeline(container).dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true })))
+  }
+
+  beforeEach(() => void session++)
+
+  test("a wheel toward earlier rows lets go, and nothing but the reader takes the end up again", () => {
+    const live = liveTranscript(working())
+    const container = mount(view(live.source))
+    expect(follows(container)).toBe("following")
+    expect(jump(container)).toBeUndefined()
+
+    wheelUp(container)
+    act(() => live.set(reduce(live.source.get() as ChatSession, [reply("a2", " and more"), { type: "turn-ended", promptId: null, stopReason: "end_turn", error: null }])))
+    act(() => void window.dispatchEvent(new Event("resize")))
+
+    expect(follows(container)).toBe("released")
+    expect(shownList.props.maintainScrollAtEnd).toBe(false)
+    expect(jump(container)?.textContent).toBe(`${JUMP} · new activity`)
+    act(() => jump(container)!.click())
+    expect(follows(container)).toBe("following")
+    expect(shownList.scrolls.at(-1)).toBe("end")
+    expect(jump(container)).toBeUndefined()
+  })
+
+  test("a wheel over a transcript that fits its view, or toward later rows, lets go of nothing", () => {
+    const container = mount(view(liveTranscript(working()).source))
+
+    act(() => void timeline(container).dispatchEvent(new WheelEvent("wheel", { deltaY: -40, bubbles: true })))
+    act(() => void timeline(container).dispatchEvent(new WheelEvent("wheel", { deltaY: 40, bubbles: true })))
+
+    expect(follows(container)).toBe("following")
+  })
+
+  test.each(["PageUp", "Home", "ArrowUp"])("%s lets go, and End follows again", (name) => {
+    const container = mount(view(liveTranscript(working()).source))
+
+    key(container, name)
+    expect(follows(container)).toBe("released")
+    key(container, "End")
+
+    expect(follows(container)).toBe("following")
+  })
+
+  test("rows that arrive while the reader is away are counted on the way back", () => {
+    const live = liveTranscript(working())
+    const container = mount(view(live.source))
+
+    wheelUp(container)
+    act(() => live.set(reduce(live.source.get() as ChatSession, [call("c3"), call("c4")])))
+
+    expect(jump(container)?.textContent).toBe(`${JUMP} · 2 new`)
+  })
+
+  test("a view that follows goes to the end for each new row and on End, wherever something else scrolled it", () => {
+    const live = liveTranscript(working())
+    const container = mount(view(live.source))
+    shownList.scrolls.length = 0
+
+    act(() => live.set(reduce(live.source.get() as ChatSession, [done("c2"), call("c3")])))
+    const afterRow = shownList.scrolls.splice(0)
+    key(container, "End")
+
+    expect(afterRow).toEqual(["end"])
+    expect(shownList.scrolls).toEqual(["end"])
+    expect(follows(container)).toBe("following")
+  })
+
+  test("focus that moves to a row above the view lets go, and focus within the view does not", () => {
+    const container = mount(view(liveTranscript(working()).source))
+    const [above, within] = container.querySelectorAll<HTMLElement>("[data-row-key] button")
+    container.querySelector<HTMLElement>('[data-testid="message-list"]')!.getBoundingClientRect = () => new DOMRect(0, VIEW_TOP_PX, 10, 400)
+    above.getBoundingClientRect = () => new DOMRect(0, VIEW_TOP_PX - 60, 10, 20)
+    within.getBoundingClientRect = () => new DOMRect(0, VIEW_TOP_PX + 60, 10, 20)
+
+    act(() => within.focus())
+    const whileWithin = follows(container)
+    act(() => above.focus())
+
+    expect(whileWithin).toBe("following")
+    expect(follows(container)).toBe("released")
+  })
+
+  test("a prompt sent from this page follows again from wherever the reader was", () => {
+    const live = liveTranscript(working())
+    const container = mount(view(live.source))
+    wheelUp(container)
+
+    act(() => live.set(reduce(live.source.get() as ChatSession, [{ type: "prompt-sent", promptId: "p2", messageId: "u2", text: "Next." }])))
+
+    expect(follows(container)).toBe("following")
+    expect(shownList.props.anchoredEndSpace).toMatchObject({ anchorIndex: 5 })
+  })
+
+  test("the list holds a sent prompt, and every row after it, only until they fill the view", () => {
+    const live = liveTranscript(working())
+    mount(view(live.source))
+    act(() => live.set(reduce(live.source.get() as ChatSession, [{ type: "prompt-sent", promptId: "p2", messageId: "u2", text: "Next." }])))
+    const held = shownList.props.anchoredEndSpace as { onSizeChanged: (space: number) => void }
+
+    act(() => held.onSizeChanged(SPACE_LEFT_PX))
+    const fitting = shownList.props.anchoredEndSpace
+    act(() => held.onSizeChanged(0))
+
+    expect(fitting).toBe(held)
+    expect(shownList.props.anchoredEndSpace).toBeUndefined()
+  })
+
+  test("a sent prompt with more rows after it than a view shows is not held", () => {
+    const live = liveTranscript(working())
+    const container = mount(view(live.source))
+    const burst = Array.from({ length: MORE_THAN_A_VIEW }, (_, index) => call(`burst-${index}`))
+
+    act(() => live.set(reduce(live.source.get() as ChatSession, [{ type: "prompt-sent", promptId: "p2", messageId: "u2", text: "Next." }])))
+    const held = shownList.props.anchoredEndSpace
+    act(() => live.set(reduce(live.source.get() as ChatSession, burst)))
+
+    expect(held).toBeDefined()
+    expect(shownList.props.anchoredEndSpace).toBeUndefined()
+    expect(follows(container)).toBe("following")
+  })
+
+  test("a session opens again where the reader left it: at the row they were reading, or at the end", () => {
+    const transcript = liveTranscript(working()).source
+    const left = mount(view(transcript))
+    wheelUp(left)
+    left.querySelector<HTMLElement>('[data-row-key="tool:c1"]')!.getBoundingClientRect = () => new DOMRect(0, -30, 10, 80)
+    act(() => mounted.pop()!.unmount())
+
+    const reopened = mount(view(transcript))
+    const opened = shownList.props
+    const elsewhere = mount(view(transcript, "another-session"))
+
+    expect(follows(reopened)).toBe("released")
+    expect(opened).toMatchObject({ initialScrollAtEnd: false, initialScrollIndex: { index: 2, viewOffset: -30 } })
+    expect(follows(elsewhere)).toBe("following")
+    expect(shownList.props).toMatchObject({ initialScrollAtEnd: true, initialScrollIndex: undefined })
+  })
+})

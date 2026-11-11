@@ -10,11 +10,10 @@ import {
   type ReactNode
 } from "react"
 
-import type { ChatItem } from "@/chat/types"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { projectsOf, sessionNode, StoreContext } from "@/store"
 import { selectedWorktree } from "@/workbench/model"
-import { sessionMedia, type MediaItem } from "./model"
+import type { MediaItem } from "./model"
 import "./media.css"
 
 const Lightbox = lazy(() => import("./lightbox"))
@@ -24,16 +23,16 @@ const MediaContext = createContext<{ sessionId: string; open: (item: MediaItem) 
 )
 
 export function MediaProvider({
-  items,
+  media,
   sessionId,
   children
 }: {
-  items: ChatItem[]
+  /** Every media item of the conversation, read only once one is opened. */
+  media: () => MediaItem[]
   sessionId: string
   children: ReactNode
 }) {
   const [selected, setSelected] = useState<MediaItem | null>(null)
-  const media = useMemo(() => sessionMedia(items), [items])
   const value = useMemo(() => ({ sessionId, open: setSelected }), [sessionId])
   return (
     <MediaContext value={value}>
@@ -48,7 +47,7 @@ export function MediaProvider({
         >
           <Lightbox
             item={selected}
-            items={media}
+            items={media()}
             select={setSelected}
             close={() => setSelected(null)}
           />

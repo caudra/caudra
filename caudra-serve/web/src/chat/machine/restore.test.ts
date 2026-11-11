@@ -352,7 +352,7 @@ test("a question is answered while its session catches up", () => {
     loadFails(TRY_AGAIN, REFUSED),
     effects.expect("StartTimer", { ms: TRY_AGAIN_FIRST_MS }),
     message({ type: "AskArrived", key: SELF, channel: 2, sessionId: SESSION, ask: permission() }),
-    effects.expectExact([{ type: "ScheduleFlush" }]),
+    effects.none(),
     message({ type: "FlushDue" }),
     model((current) => {
       expect(current.sessions[SESSION]!.asks).toHaveLength(1)

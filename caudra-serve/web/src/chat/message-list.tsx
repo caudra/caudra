@@ -1,181 +1,182 @@
 import { LegendList, type LegendListRef } from "@legendapp/list/react"
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 
 import { CITE_CONVERSATION } from "@/chat/cite-source"
-import { FollowOutput } from "@/chat/follow"
+import { follow, FOLLOWING, unseenLabel, type FollowEvent, type FollowState, type ReadingPosition } from "@/chat/follow"
+import { FollowOutput } from "@/chat/follow-output"
 import { NearRoot } from "@/chat/near"
-import { promptMessageId, timelineProjection, rowText, type TimelineRow } from "@/chat/timeline"
+import { itemsOf } from "@/chat/reducer"
+import { rowText, type TimelineRow } from "@/chat/timeline"
 import { TimelineItem } from "@/chat/timeline-row"
-import type { ChatItem } from "@/chat/types"
+import { TranscriptContext, usePicked, useRows, useTranscript, type TranscriptSource } from "@/chat/transcript"
+import { lastPrompt } from "@/chat/turns"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { dispatchKey, keyContext } from "@/lib/keybindings"
 import { MediaProvider } from "@/media/context"
+import { sessionMedia } from "@/media/model"
 import "@/chat/timeline.css"
 
-const NEAR_BOTTOM_PX = 80
-const VIRTUALIZE_AFTER = 100
 const ESTIMATED_ROW_PX = 90
-const MAX_SCROLL_POSITIONS = 50
-const scrollPositions = new Map<string, { offset: number; following: boolean }>()
-type FollowState = "following" | "reading" | "anchored"
+const DRAW_DISTANCE_PX = 400
+const MAX_REMEMBERED_SESSIONS = 50
+/** How far a finger moves toward earlier rows before the reader has let go of the end. */
+const TOUCH_SLOP_PX = 4
+/** More rows than one view shows. The list draws every row from a held
+ * prompt on and keeps them drawn, so a prompt with more after it is not held. */
+const HELD_ROWS_MAX = 64
+const TURN_TITLE_CHARS = 200
+const EARLIER_KEYS = ["PageUp", "Home", "ArrowUp"]
+const END_KEY = "End"
+/** How each session's view was left, to open it there again. */
+const remembered = new Map<string, FollowState>()
 const rowKey = (row: TimelineRow) => row.key
-const isPrompt = (row: TimelineRow) =>
-  row.kind === "message" && row.item.type === "message" && row.item.role === "user"
+const rowSize = (row: TimelineRow) => row.size
 /** `TurnAnnouncer` announces turns, so the streamed text stays silent. */
 const TIMELINE_ROLE = { role: "log", "aria-label": "Conversation", "aria-live": "off" } as const
 
-export function MessageList({
-  items,
+/** Where the reader is: the first row in view, and how far its top is below the view's. */
+function readingPosition(scroller: HTMLElement | null | undefined): ReadingPosition | null {
+  if (!scroller) return null
+  const top = scroller.getBoundingClientRect().top
+  for (const row of scroller.querySelectorAll<HTMLElement>("[data-row-key]")) {
+    const bounds = row.getBoundingClientRect()
+    if (bounds.bottom > top) return { row: row.dataset.rowKey!, offset: bounds.top - top }
+  }
+  return null
+}
+
+/** Whether there are earlier rows to scroll to. The offset says nothing of
+ * it: by the time a wheel is heard, the browser may have scrolled already. */
+function overflows(scroller: HTMLElement | null): boolean {
+  return scroller !== null && scroller.scrollHeight > scroller.clientHeight
+}
+
+/** Whether the browser scrolls toward earlier rows to show `target`, as it does for whatever takes focus. */
+function isAbove(scroller: HTMLElement | null, target: Element): boolean {
+  return scroller !== null && scroller !== target && scroller.contains(target) && target.getBoundingClientRect().top < scroller.getBoundingClientRect().top
+}
+
+function TurnJump({ id, index, go }: { id: string; index: number; go: () => void }) {
+  const title = useTranscript((transcript) => {
+    const item = transcript.entities[id]
+    return item?.type === "message" ? item.text.slice(0, TURN_TITLE_CHARS) : ""
+  })
+  return (
+    <button
+      title={title}
+      aria-label={`Go to turn ${index + 1}`}
+      className="min-h-6 text-[10px] text-muted-foreground hover:bg-accent"
+      onClick={go}
+    >
+      {index + 1}
+    </button>
+  )
+}
+
+/** The conversation as one virtual list. It draws again when a row is added,
+ * removed, or reshaped, and when the reader's follow state changes; what a
+ * row shows reaches the row itself. */
+export const MessageList = memo(function MessageList({
+  transcript,
   sessionId = "",
   running = false,
   turnFooter
 }: {
-  items: ChatItem[]
+  transcript: TranscriptSource
   sessionId?: string
   running?: boolean
   /** What shows under the last row of the turn the prompt `messageId` started. */
   turnFooter?: (messageId: string) => ReactNode
 }) {
-  const derive = useMemo(timelineProjection, [sessionId])
-  const rows = useMemo(() => derive(items), [derive, items])
-  const virtual = rows.length > VIRTUALIZE_AFTER
+  const rows = useRows(transcript)
+  const prompt = usePicked(transcript, (shown) => lastPrompt(shown.turns))
   const list = useRef<LegendListRef>(null)
-  const scroller = useRef<HTMLDivElement>(null)
   const root = useRef<HTMLDivElement>(null)
-  const [scrollRoot, setScrollRoot] = useState<Element | null>(null)
+  const scroller = useRef<HTMLElement | null>(null)
+  const [scrollRoot, setScrollRoot] = useState<HTMLElement | null>(null)
   const findInput = useRef<HTMLInputElement>(null)
-  const saved = useRef(scrollPositions.get(sessionId))
-  const lastOffset = useRef(saved.current?.offset ?? 0)
-  const [followState, setFollowState] = useState<FollowState>(
-    saved.current?.following === false ? "reading" : "following"
-  )
-  const state = useRef(followState)
-  const seen = useRef(items.length)
-  const [unseen, setUnseen] = useState(0)
-  const [anchorSpace, setAnchorSpace] = useState(0)
+  const [opened] = useState(() => remembered.get(sessionId) ?? FOLLOWING)
+  const [state, setState] = useState(opened)
+  const current = useRef(state)
+  const seen = useRef({ prompt, rows: rows.length })
+  const touchStart = useRef<number | null>(null)
   const [finding, setFinding] = useState(false)
   const [query, setQuery] = useState("")
   const [hit, setHit] = useState(0)
-  const lastPromptItem = items.findLast((item) => item.type === "message" && item.role === "user")
-  const lastPrompt = lastPromptItem?.key
-  const previousPrompt = useRef({ key: lastPrompt, length: items.length })
-  const search = useMemo(
-    () =>
-      query.trim()
-        ? rows
-            .map((row, index) =>
-              rowText(row).toLocaleLowerCase().includes(query.toLocaleLowerCase()) ? index : -1
-            )
-            .filter((index) => index >= 0)
-        : [],
-    [query, rows]
-  )
-  const turns = useMemo(
-    () =>
-      rows.flatMap((row, index) =>
-        row.kind === "message" &&
-        "item" in row &&
-        row.item.type === "message" &&
-        row.item.role === "user"
-          ? [{ index, title: row.item.text, key: row.key }]
-          : []
-      ),
-    [rows]
-  )
-  /** The prompt each turn's last row ends, by that row's key. */
-  const turnEnds = useMemo(() => {
-    const ends = new Map<string, string>()
-    if (!turnFooter) return ends
-    let messageId: string | null = null
-    rows.forEach((row, index) => {
-      if (isPrompt(row)) messageId = promptMessageId(row.key)
-      const next = rows[index + 1]
-      if (messageId && (!next || isPrompt(next))) ends.set(row.key, messageId)
-    })
-    return ends
-  }, [rows, turnFooter])
-  const setFollow = useCallback((next: FollowState) => {
-    state.current = next
-    setFollowState(next)
+  const dispatch = useCallback((event: FollowEvent) => {
+    const next = follow(current.current, event)
+    if (next === current.current) return
+    current.current = next
+    setState(next)
   }, [])
-  const follow = useCallback(() => {
-    if (state.current !== "following") return
-    if (list.current) void list.current.scrollToEnd({ animated: false })
-    else if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight
-  }, [])
-  const scrollToRow = useCallback((index: number) => {
-    if (list.current) void list.current.scrollToIndex({ index, animated: false, viewPosition: 0 })
-    else {
-      const element = scroller.current?.querySelector<HTMLElement>(`[data-row-index="${index}"]`)
-      if (element && scroller.current)
-        scroller.current.scrollTop +=
-          element.getBoundingClientRect().top - scroller.current.getBoundingClientRect().top
+  const search = useMemo(() => {
+    const wanted = query.trim().toLocaleLowerCase()
+    if (!wanted) return []
+    const { entities } = transcript.get()
+    return rows.flatMap((row, index) => (rowText(row, entities).toLocaleLowerCase().includes(wanted) ? [index] : []))
+  }, [query, rows, transcript])
+  const turns = useMemo(() => rows.flatMap((row, index) => (row.kind === "prompt" ? [{ index, id: row.id }] : [])), [rows])
+  const anchorIndex = useMemo(() => {
+    if (state.anchor === null) return -1
+    const index = rows.findIndex((row) => row.key === state.anchor)
+    return rows.length - index > HELD_ROWS_MAX ? -1 : index
+  }, [rows, state.anchor])
+  const anchoredEndSpace = useMemo(() => {
+    if (anchorIndex < 0) return undefined
+    const letGo = (space: number) => {
+      if (space === 0) dispatch({ type: "filled" })
     }
-  }, [])
+    return { anchorIndex, onSizeChanged: letGo, onReady: ({ size }: { size: number }) => letGo(size) }
+  }, [anchorIndex, dispatch])
+  const toEnd = useCallback(() => void list.current?.scrollToEnd({ animated: false }), [])
+  const followOutput = useCallback(() => {
+    if (current.current.mode === "following") toEnd()
+  }, [toEnd])
   const goTo = useCallback(
     (index: number) => {
-      setFollow("reading")
-      scrollToRow(index)
+      dispatch({ type: "released" })
+      void list.current?.scrollToIndex({ index, animated: false, viewPosition: 0 })
     },
-    [setFollow, scrollToRow]
+    [dispatch]
   )
+  const media = useCallback(() => sessionMedia(itemsOf(transcript.get())), [transcript])
   useLayoutEffect(() => {
-    if (lastPromptItem?.type === "message" && lastPromptItem.local && lastPrompt !== previousPrompt.current.key && items.length > previousPrompt.current.length) {
-      const index = rows.findIndex((row) => row.key === lastPrompt)
-      const prompt = root.current?.querySelector<HTMLElement>(`[data-row-index="${index}"]`)
-      setAnchorSpace(
-        Math.max(
-          0,
-          (root.current?.clientHeight ?? 0) -
-            (prompt?.getBoundingClientRect().height ?? ESTIMATED_ROW_PX)
-        )
-      )
-      setFollow("anchored")
-    }
-    previousPrompt.current = { key: lastPrompt, length: items.length }
-    if (state.current === "following") {
-      seen.current = items.length
-      setUnseen(0)
-    } else setUnseen(Math.max(0, items.length - seen.current))
-  }, [items, rows, lastPrompt, lastPromptItem, setFollow])
+    const added = rows.length - seen.current.rows
+    const local = prompt !== null && prompt !== seen.current.prompt && added > 0
+    const sent = local ? transcript.get().entities[prompt] : undefined
+    seen.current = { prompt, rows: rows.length }
+    if (sent?.type === "message" && sent.local) dispatch({ type: "sent", row: prompt! })
+    else if (current.current.mode === "released") dispatch({ type: "activity", rows: added, grew: false })
+    else if (added > 0) toEnd()
+  }, [rows, prompt, transcript, dispatch, toEnd])
   useLayoutEffect(() => {
-    if (followState === "anchored") {
-      const index = rows.findIndex((row) => row.key === lastPrompt)
-      if (index >= 0) scrollToRow(index)
-    } else follow()
-  }, [followState, anchorSpace, lastPrompt, rows, scrollToRow, follow])
+    if (state.mode === "following") toEnd()
+  }, [state.mode, state.anchor, toEnd])
+  useLayoutEffect(() => {
+    if (state.anchor !== null && anchorIndex < 0) dispatch({ type: "filled" })
+  }, [state.anchor, anchorIndex, dispatch])
   useEffect(() => {
-    if (state.current === "anchored" && !running) {
-      setFollow("following")
-    }
-  }, [running, setFollow])
+    if (state.mode !== "released") return
+    let revision = transcript.get().revision
+    return transcript.subscribe(() => {
+      const next = transcript.get().revision
+      if (next === revision) return
+      revision = next
+      dispatch({ type: "activity", rows: 0, grew: true })
+    })
+  }, [state.mode, transcript, dispatch])
   useLayoutEffect(() => {
-    setScrollRoot(list.current?.getScrollableNode() ?? scroller.current)
-  }, [virtual])
-  useEffect(() => {
-    if (saved.current && scroller.current) scroller.current.scrollTop = saved.current.offset
-    return () => {
-      if (scrollPositions.size > MAX_SCROLL_POSITIONS)
-        scrollPositions.delete(scrollPositions.keys().next().value!)
-    }
-  }, [])
-  const recordScroll = useCallback(
-    (offset: number, height: number, viewport: number) => {
-      if (state.current !== "anchored") {
-        const nearEnd = height - offset - viewport < NEAR_BOTTOM_PX
-        if (!virtual && !nearEnd) setFollow("reading")
-        else if (nearEnd && (state.current === "following" || offset > lastOffset.current))
-          setFollow("following")
-      }
-      lastOffset.current = offset
-      if (state.current === "following") {
-        seen.current = items.length
-        setUnseen(0)
-      }
-      scrollPositions.set(sessionId, { offset, following: state.current === "following" })
+    scroller.current = list.current?.getScrollableNode() ?? null
+    setScrollRoot(scroller.current)
+  })
+  useLayoutEffect(
+    () => () => {
+      remembered.delete(sessionId)
+      remembered.set(sessionId, follow(current.current, { type: "closed", position: readingPosition(scroller.current) }))
+      if (remembered.size > MAX_REMEMBERED_SESSIONS) remembered.delete(remembered.keys().next().value!)
     },
-    [sessionId, items.length, setFollow, virtual]
+    [sessionId]
   )
   useEffect(() => {
     const onKey = (event: KeyboardEvent) =>
@@ -207,35 +208,47 @@ export function MessageList({
     goTo(search[index])
   }
   const renderRow = useCallback(
-    ({ item: row, index }: { item: TimelineRow; index: number }) => {
-      const ended = turnEnds.get(row.key)
-      return (
-        <div className="timeline-row px-4 pb-3" data-row-key={row.key} data-row-index={index}>
-          <TimelineItem row={row} />
-          {ended && turnFooter?.(ended)}
-        </div>
-      )
-    },
-    [turnEnds, turnFooter]
+    ({ item: row, index }: { item: TimelineRow; index: number }) => (
+      <div className="timeline-row px-4 pb-3" data-row-key={row.key} data-row-index={index}>
+        <TimelineItem row={row} />
+        {row.footer !== null && turnFooter?.(row.footer)}
+      </div>
+    ),
+    [turnFooter]
   )
+  const unseen = unseenLabel(state)
+  const restored = opened.mode === "released" && opened.position !== null ? rows.findIndex((row) => row.key === opened.position!.row) : -1
   return (
-    <MediaProvider key={sessionId} items={items} sessionId={sessionId}><FollowOutput value={follow}><NearRoot value={scrollRoot}>
+    <TranscriptContext value={transcript}><MediaProvider key={sessionId} media={media} sessionId={sessionId}><FollowOutput value={followOutput}><NearRoot value={scrollRoot}>
       <div
         ref={root}
         className="relative flex min-h-0 flex-1 flex-col"
         data-testid="timeline"
         data-cite={CITE_CONVERSATION}
+        data-follow={state.mode}
         onKeyDownCapture={(event) => {
-          if (
-            ["PageUp", "Home", "ArrowUp"].includes(event.key) &&
-            !keyContext(event.target, true).typing
-          )
-            setFollow("reading")
+          if (keyContext(event.target, true).typing) return
+          if (EARLIER_KEYS.includes(event.key)) dispatch({ type: "released" })
+          if (event.key !== END_KEY) return
+          if (current.current.mode === "following") toEnd()
+          else dispatch({ type: "resumed" })
+        }}
+        onFocusCapture={(event) => {
+          if (isAbove(scroller.current, event.target)) dispatch({ type: "released" })
         }}
         onWheel={(event) => {
-          if (event.deltaY < 0) setFollow("reading")
+          if (event.deltaY < 0 && overflows(scroller.current)) dispatch({ type: "released" })
         }}
-        onTouchStart={() => setFollow("reading")}
+        onTouchStart={(event) => {
+          touchStart.current = event.touches[0]?.clientY ?? null
+        }}
+        onTouchMove={(event) => {
+          const at = event.touches[0]?.clientY
+          if (touchStart.current !== null && at !== undefined && at - touchStart.current > TOUCH_SLOP_PX) dispatch({ type: "released" })
+        }}
+        onPointerDown={(event) => {
+          if (event.target === scroller.current && event.nativeEvent.offsetX >= scroller.current.clientWidth) dispatch({ type: "released" })
+        }}
       >
         {finding && (
           <div
@@ -289,87 +302,46 @@ export function MessageList({
             </Button>
           </div>
         )}
-        {virtual ? (
-          <LegendList
-            ref={list}
-            data={rows}
-            keyExtractor={rowKey}
-            renderItem={renderRow}
-            recycleItems={false}
-            estimatedItemSize={ESTIMATED_ROW_PX}
-            drawDistance={400}
-            maintainScrollAtEnd={followState === "following"}
-            maintainVisibleContentPosition
-            contentInsetEndAdjustment={followState === "anchored" ? anchorSpace : 0}
-            initialScrollAtEnd={!saved.current || saved.current.following}
-            initialScrollOffset={saved.current?.offset}
-            className="min-h-0 flex-1 overflow-y-auto pt-4"
-            data-testid="message-list"
-            {...TIMELINE_ROLE}
-            aria-busy={running}
-            onScroll={({ nativeEvent }) =>
-              recordScroll(
-                nativeEvent.contentOffset.y,
-                nativeEvent.contentSize.height,
-                nativeEvent.layoutMeasurement.height
-              )
-            }
-          />
-        ) : (
-          <div
-            ref={scroller}
-            className="min-h-0 flex-1 overflow-y-auto pt-4"
-            data-testid="message-list"
-            {...TIMELINE_ROLE}
-            aria-busy={running}
-            onScroll={(event) =>
-              recordScroll(
-                event.currentTarget.scrollTop,
-                event.currentTarget.scrollHeight,
-                event.currentTarget.clientHeight
-              )
-            }
-          >
-            {rows.map((row, index) => (
-              <div key={row.key}>{renderRow({ item: row, index })}</div>
-            ))}
-            {followState === "anchored" && <div aria-hidden style={{ height: anchorSpace }} />}
-          </div>
-        )}
+        <LegendList
+          ref={list}
+          data={rows}
+          keyExtractor={rowKey}
+          getItemType={rowSize}
+          renderItem={renderRow}
+          recycleItems={false}
+          estimatedItemSize={ESTIMATED_ROW_PX}
+          drawDistance={DRAW_DISTANCE_PX}
+          maintainScrollAtEnd={state.mode === "following"}
+          maintainVisibleContentPosition
+          anchoredEndSpace={anchoredEndSpace}
+          initialScrollAtEnd={restored < 0}
+          initialScrollIndex={restored < 0 ? undefined : { index: restored, viewOffset: opened.position!.offset }}
+          className="min-h-0 flex-1 overflow-y-auto pt-4"
+          data-testid="message-list"
+          {...TIMELINE_ROLE}
+          aria-busy={running}
+        />
         {turns.length > 1 && (
           <nav
             aria-label="Conversation turns"
             className="absolute top-3 right-0 hidden max-h-48 w-6 flex-col gap-1 overflow-y-auto bg-background/80 lg:flex"
           >
             {turns.map((turn, index) => (
-              <button
-                key={turn.key}
-                title={turn.title.slice(0, 200)}
-                aria-label={`Go to turn ${index + 1}`}
-                className="min-h-6 text-[10px] text-muted-foreground hover:bg-accent"
-                onClick={() => goTo(turn.index)}
-              >
-                {index + 1}
-              </button>
+              <TurnJump key={turn.id} id={turn.id} index={index} go={() => goTo(turn.index)} />
             ))}
           </nav>
         )}
-        {followState !== "following" && (
+        {state.mode === "released" && (
           <Button
             size="sm"
             variant="secondary"
             className="absolute bottom-3 left-1/2 -translate-x-1/2 shadow-sm"
-            onClick={() => {
-              setFollow("following")
-              seen.current = items.length
-              setUnseen(0)
-              follow()
-            }}
+            onClick={() => dispatch({ type: "resumed" })}
           >
-            Jump to latest{unseen > 0 ? ` · ${unseen} new` : ""}
+            Jump to latest{unseen === null ? "" : ` · ${unseen}`}
           </Button>
         )}
       </div>
-    </NearRoot></FollowOutput></MediaProvider>
+    </NearRoot></FollowOutput></MediaProvider></TranscriptContext>
   )
-}
+})

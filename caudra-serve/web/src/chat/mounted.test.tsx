@@ -19,9 +19,9 @@ import {
 } from "@/chat/chat-pane"
 import { Markdown, WHOLE_PARSE_MS } from "@/chat/markdown"
 import { MessageList } from "@/chat/message-list"
-import { CardContext } from "@/chat/cards"
 import { DeferredBody } from "@/chat/deferred-output"
 import { emptySession } from "@/chat/reducer"
+import { ServicesContext } from "@/chat/transcript"
 import type { ChatItem, ChatSession, Holder, Readiness } from "@/chat/types"
 import { Refused } from "@/lib/api"
 import { nodeIdSchema } from "@/lib/node"
@@ -34,6 +34,8 @@ import {
   TAKING_OVER,
 } from "@/sessions/held-banner"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
+import { shownList } from "@/test/plain-list"
+import { sourceOf } from "@/test/transcript"
 
 const SHOW_MORE = '[data-testid="show-more"]'
 const REPLIES = [1, 2]
@@ -107,7 +109,7 @@ describe("deferred structured output", () => {
     const offset = new TextEncoder().encode(first).length
     const bytes = new TextEncoder().encode(text).length
     const outputPage = mock(async (_id: string, handle: string, start: number) => ({ handle, bytes, offset: start, nextOffset: start === 0 ? offset : null, text: start === 0 ? first : text.slice(split) }))
-    const { container } = mount(<CardContext value={{ outputPage }}><DeferredBody id="call" deferred={{ deferred: true, bytes, handle: "output" }} /></CardContext>)
+    const { container } = mount(<ServicesContext value={{ outputPage }}><DeferredBody id="call" deferred={{ deferred: true, bytes, handle: "output" }} /></ServicesContext>)
     await act(async () => {})
     expect(outputPage).toHaveBeenCalledTimes(1)
     expect(container.textContent).not.toContain("A complete result")
@@ -119,7 +121,7 @@ describe("deferred structured output", () => {
 
   test("a changed handle fails visibly instead of appending another call's output", async () => {
     const outputPage = mock(async () => ({ handle: "other", bytes: 2, offset: 0, nextOffset: null, text: "{}" }))
-    const { container } = mount(<CardContext value={{ outputPage }}><DeferredBody id="call" deferred={{ deferred: true, bytes: 2, handle: "output" }} /></CardContext>)
+    const { container } = mount(<ServicesContext value={{ outputPage }}><DeferredBody id="call" deferred={{ deferred: true, bytes: 2, handle: "output" }} /></ServicesContext>)
     await act(async () => {})
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("The output changed")
     expect(container.querySelector('[data-card-kind]')).toBeNull()
@@ -234,58 +236,53 @@ describe("a reply's footnotes", () => {
 
 describe("a transcript the reader follows", () => {
   const reply = (text: string): ChatItem[] => [{ type: "message", key: "reply", role: "agent", text }]
-
-  /** Gives `element` a height that grows with its text and a scroll offset
-   * the test reads, since the test page lays nothing out. */
-  function measured(element: HTMLElement): { top: () => number; height: () => number } {
-    let top = 0
-    const height = () => element.textContent?.length ?? 0
-    Object.defineProperty(element, "scrollHeight", { get: height })
-    Object.defineProperty(element, "clientHeight", { get: () => 0 })
-    Object.defineProperty(element, "scrollTop", { get: () => top, set: (value: number) => (top = value) })
-    return { top: () => top, height }
-  }
+  /** Each test reads its own session, since a session's view opens as it was left. */
+  let session = 0
+  const list = (items: ChatItem[], running = false) => <MessageList transcript={sourceOf(items)} sessionId={`followed-${session}`} running={running} />
+  beforeEach(() => void session++)
+  const follows = (container: HTMLElement) => container.querySelector('[data-testid="timeline"]')?.getAttribute("data-follow")
 
   test("ends at the last line when a reply's whole-document parse lands after its last chunk", () => {
     const start = noted(1)
-    const { container, render } = mount(<MessageList items={reply(start)} />)
-    const scroller = measured(container.querySelector<HTMLElement>('[data-testid="message-list"]')!)
+    const { container, render } = mount(list(reply(start)))
 
-    render(<MessageList items={reply(`${start}\n\n${MORE}`)} />)
+    render(list(reply(`${start}\n\n${MORE}`)))
+    shownList.scrolls.length = 0
     settle()
 
     expect(container.textContent).toContain(MORE)
-    expect(scroller.top()).toBe(scroller.height())
+    expect(shownList.scrolls).toContain("end")
   })
 
-  test.each(["pending", "echoed", undefined] as const)("only a newly sent local prompt anchors the viewport, local=%s", (local) => {
+  test.each(["pending", "echoed", undefined] as const)("only a newly sent local prompt is held at the top of the view, local=%s", (local) => {
     const before = reply(MORE)
-    const { container, render } = mount(<MessageList items={before} />)
-    const scroller = measured(container.querySelector<HTMLElement>('[data-testid="message-list"]')!)
-    const promptOffset = 100
-    spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
-      return new DOMRect(0, this.dataset.rowIndex === "1" ? promptOffset - scroller.top() : 0, 0, 0)
-    })
+    const { container, render } = mount(list(before))
     const sent: ChatItem = { type: "message", key: "user:message-id", role: "user", text: DRAFT, ...(local ? { local } : {}) }
-    render(<MessageList items={[...before, sent]} running />)
-    settle()
-    expect(scroller.top()).toBe(local ? promptOffset : scroller.height())
-    render(<MessageList items={[...before, sent, { type: "message", key: "reply-2", role: "agent", text: MORE }]} running />)
-    settle()
-    expect(scroller.top()).toBe(local ? promptOffset : scroller.height())
+    const heldAt = () => (shownList.props.anchoredEndSpace as { anchorIndex: number } | undefined)?.anchorIndex
+    const held = local ? 1 : undefined
+
+    render(list([...before, sent], true))
+    expect(heldAt()).toBe(held)
+    render(list([...before, sent, { type: "message", key: "reply-2", role: "agent", text: MORE }], true))
+    expect(heldAt()).toBe(held)
+    render(list([...before, sent, { type: "message", key: "reply-2", role: "agent", text: MORE }]))
+
+    expect(heldAt()).toBe(held)
+    expect(shownList.props.maintainScrollAtEnd).toBe(true)
+    expect(follows(container)).toBe("following")
   })
 
-  test("replayed prompts and a rewind to an older local prompt keep following", () => {
+  test("replayed prompts and a rewind to an older local prompt keep following and hold nothing", () => {
     const earlier: ChatItem = { type: "message", key: "user:earlier", role: "user", text: DRAFT, local: "echoed" }
     const replayed: ChatItem = { type: "message", key: "user:replayed", role: "user", text: MORE }
-    const { container, render } = mount(<MessageList items={[earlier, replayed]} />)
-    const scroller = measured(container.querySelector<HTMLElement>('[data-testid="message-list"]')!)
-    render(<MessageList items={[earlier, replayed, ...reply(MORE)]} />)
-    settle()
-    expect(scroller.top()).toBe(scroller.height())
-    render(<MessageList items={[earlier]} />)
-    settle()
-    expect(scroller.top()).toBe(scroller.height())
+    const { container, render } = mount(list([earlier, replayed]))
+
+    render(list([earlier, replayed, ...reply(MORE)]))
+    expect(shownList.props.anchoredEndSpace).toBeUndefined()
+    render(list([earlier]))
+
+    expect(shownList.props.anchoredEndSpace).toBeUndefined()
+    expect(follows(container)).toBe("following")
   })
 })
 

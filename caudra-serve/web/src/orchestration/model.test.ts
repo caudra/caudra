@@ -18,6 +18,7 @@ import {
   taskState,
   transcriptSession
 } from "./model"
+import { itemsOf } from "@/chat/reducer"
 
 const fixture = (name: string) =>
   JSON.parse(
@@ -78,12 +79,12 @@ describe("orchestration projection of R9 fixtures", () => {
       { ...page, updates: page.updates.map((update) => ({ ...update, messageId: "regenerated" })) },
       0
     )
-    expect(refreshed.items).toEqual(first.items)
-    expect(first.items.map((item) => item.type === "message" && item.text)).toEqual([
+    expect(itemsOf(refreshed)).toEqual(itemsOf(first))
+    expect(itemsOf(first).map((item) => item.type === "message" && item.text)).toEqual([
       "Also cover the error path.",
       "Done."
     ])
-    expect(transcriptSession(page, 50).items[0].key).not.toBe(first.items[0].key)
+    expect(itemsOf(transcriptSession(page, 50))[0].key).not.toBe(itemsOf(first)[0].key)
     expect(first.id).toBe(page.invocationId)
   })
   test("transcript preserves multiple chunks of one message and distinct messages", () => {
@@ -92,7 +93,7 @@ describe("orchestration projection of R9 fixtures", () => {
       { ...page, updates: [message, message, { ...message, messageId: "other" }] },
       0
     )
-    expect(result.items.map((item) => item.type === "message" && item.text)).toEqual([
+    expect(itemsOf(result).map((item) => item.type === "message" && item.text)).toEqual([
       "Done.Done.",
       "Done."
     ])

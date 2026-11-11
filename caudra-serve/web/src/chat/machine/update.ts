@@ -40,11 +40,12 @@ function mayChangeSockets(before: ChatModel, after: ChatModel, msg: Msg): boolea
 
 /** The chat's one transition: what `msg` makes of `model`, and what the
  * runtime is to do about it. */
-export function update(model: ChatModel, msg: Msg, world: World): Updated {
-  const ctx: Ctx = { m: { ...model }, world, fx: [] }
+export function update(model: ChatModel, msg: Msg, world: World, now: number | null = null): Updated {
+  const ctx: Ctx = { m: { ...model }, world, fx: [], now, urgent: false }
   if (msg.type === "FlushDue") flush(ctx)
   else if (msg.type === "WorldChanged") routeOwner(ctx)
   else handleLink(ctx, msg) || handleAsk(ctx, msg) || handleLoad(ctx, msg) || handlePrompt(ctx, msg) || handleInbound(ctx, msg)
+  if (ctx.urgent) flush(ctx)
   if (mayChangeSockets(model, ctx.m, msg)) reconcileSockets(ctx)
   if (model.queued === null && ctx.m.queued !== null) emit(ctx, { type: "ScheduleFlush" })
   return { model: ctx.m, effects: ctx.fx.length === 0 ? NO_EFFECTS : ctx.fx }

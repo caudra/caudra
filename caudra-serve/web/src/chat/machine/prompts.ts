@@ -157,15 +157,20 @@ export function handlePrompt(ctx: Ctx, msg: Msg): boolean {
       if (over === null) return true
       if (!supports(ctx, msg.sessionId, CANCEL_FEATURE)) emit(ctx, { type: "CancelTurn", ...over, sessionId: msg.sessionId })
       else emit(ctx, { type: "CancelRun", ...over, sessionId: msg.sessionId, runId: ctx.world.sessionControls[msg.sessionId]?.runId ?? null })
+      enqueue(ctx, msg.sessionId, { type: "stop-requested" })
       return true
     }
     case "CancelAnswered": {
       const text = msg.outcome === null ? null : cancelText(msg.outcome)
-      if (text !== null) deliverSession(ctx, msg.sessionId, { type: "notice", text })
+      if (text === null) return true
+      deliverSession(ctx, msg.sessionId, { type: "notice", text })
+      deliverSession(ctx, msg.sessionId, { type: "stop-refused" })
       return true
     }
     case "CancelFailed":
-      if (live(ctx.m, msg.key, msg.channel)) ctx.m.chatError = shown(ctx, msg.error)
+      if (!live(ctx.m, msg.key, msg.channel)) return true
+      ctx.m.chatError = shown(ctx, msg.error)
+      deliverSession(ctx, msg.sessionId, { type: "stop-refused" })
       return true
     case "ChangedOption": {
       const over = readyOver(ctx, msg.sessionId)

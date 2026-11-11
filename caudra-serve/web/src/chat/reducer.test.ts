@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
 
-import { emptySession, reduce } from "@/chat/reducer"
+import { emptySession, itemsOf, reduce } from "@/chat/reducer"
 import type { Ask, ChatEvent, ChatSession, ToolItem } from "@/chat/types"
 import mediaPrompt from "@/media/fixtures/prompt.json"
 
@@ -21,20 +21,20 @@ test("a refused answer reopens the pending card and shows why until its native a
 
   expect(answered.asks).toEqual([])
   expect(refused.asks).toEqual([ask])
-  expect(refused.items[refused.positions[`ask:${REQUEST}`]]).toMatchObject({ settled: false })
-  expect(refused.items.at(-1)).toMatchObject({ type: "notice", text: PAUSED })
+  expect(refused.entities[`ask:${REQUEST}`]).toMatchObject({ settled: false })
+  expect(itemsOf(refused).at(-1)).toMatchObject({ type: "notice", text: PAUSED })
   const settled = reduce(refused, [{ type: "ask-settled", requestId: REQUEST }])
   expect(settled.asks).toEqual([])
-  expect(settled.items[settled.positions[`ask:${REQUEST}`]]).toMatchObject({ settled: true })
+  expect(settled.entities[`ask:${REQUEST}`]).toMatchObject({ settled: true })
 })
 
 test("prompt image and document metadata survives replay without changing row identity", () => {
   const events = mediaPrompt.map(update => ({ type: "update" as const, update: update as SessionUpdate }))
   const first = reduce(emptySession(SESSION, DIR), events)
   const replayed = reduce(first, [{ type: "reset" }, ...events])
-  expect(replayed.items).toEqual(first.items)
-  expect(replayed.items).toHaveLength(1)
-  expect(replayed.items[0]).toMatchObject({
+  expect(itemsOf(replayed)).toEqual(itemsOf(first))
+  expect(itemsOf(replayed)).toHaveLength(1)
+  expect(itemsOf(replayed)[0]).toMatchObject({
     key: "user:media-prompt", text: "Inspect these attachments.[image]",
     media: [
       { kind: "image", source: { type: "media", sha256: "a".repeat(64), bytes: 2048, width: 640, height: 480 } },
@@ -55,7 +55,7 @@ function chunk(messageId: string, text: string): ChatEvent {
 test("chunks of one message join, and another message starts its own", () => {
   const session = reduce(emptySession(SESSION, DIR), [chunk("m1", "Hel"), chunk("m1", "lo"), chunk("m2", "Bye")])
 
-  expect(session.items.map((item) => (item.type === "message" ? item.text : ""))).toEqual(["Hello", "Bye"])
+  expect(itemsOf(session).map((item) => (item.type === "message" ? item.text : ""))).toEqual(["Hello", "Bye"])
 })
 
 test("a turn ends only for its own prompt, and a cancelled one says so", () => {
@@ -68,7 +68,7 @@ test("a turn ends only for its own prompt, and a cancelled one says so", () => {
 
   expect(stale.turn).toEqual({ promptId: PROMPT })
   expect(ended.turn).toBeNull()
-  expect(ended.items.at(-1)).toMatchObject({ type: "notice", text: STOPPED_TEXT })
+  expect(itemsOf(ended).at(-1)).toMatchObject({ type: "notice", text: STOPPED_TEXT })
 })
 
 function toolCall(toolCallId: string, subagentId: string | null = null): ChatEvent {
@@ -86,10 +86,10 @@ function toolDone(toolCallId: string): ChatEvent {
   return { type: "update", update: { sessionUpdate: "tool_call_update", toolCallId, status: "completed" } }
 }
 
-const statuses = (session: ChatSession) =>
-  session.items.filter((item): item is ToolItem => item.type === "tool").map((item) => [item.id, item.call.status])
+const executions = (session: ChatSession) =>
+  itemsOf(session).filter((item): item is ToolItem => item.type === "tool").map((item) => [item.id, item.call.execution])
 
-test("a turn's end shows every call it left running as interrupted, but a working subagent's", () => {
+test("a turn's end leaves every call it left running with no known end, but a working subagent's", () => {
   const running = reduce(emptySession(SESSION, DIR), [
     { type: "prompt-sent", promptId: PROMPT, text: "hi" },
     toolCall("missed-end"),
@@ -101,15 +101,17 @@ test("a turn's end shows every call it left running as interrupted, but a workin
 
   const ended = reduce(running, [{ type: "turn-ended", promptId: PROMPT, stopReason: "end_turn", error: null }])
 
-  expect(statuses(running)[0]).toEqual(["missed-end", "in_progress"])
-  expect(statuses(ended)).toEqual([
-    ["missed-end", "interrupted"],
-    ["done", "completed"],
-    ["child-call", "in_progress"],
+  expect(executions(running)[0]).toEqual(["missed-end", "running"])
+  expect(executions(ended)).toEqual([
+    ["missed-end", "unknown"],
+    ["done", "succeeded"],
+    ["child-call", "running"],
   ])
+  expect(running.openCalls).toEqual(["tool:missed-end", "tool:child-call"])
+  expect(ended.openCalls).toEqual(["tool:child-call"])
 })
 
-test("a subagent's end shows the calls it left running as interrupted, after its turn's end too, but not another's", () => {
+test("a subagent's end leaves the calls it left running with no known end, after its turn's end too, but not another's", () => {
   const subagent = (subagentId: string, state: "working" | "completed"): ChatEvent => ({
     type: "subagent",
     report: { sessionId: SESSION, subagentId, state },
@@ -126,11 +128,12 @@ test("a subagent's end shows the calls it left running as interrupted, after its
   const finished = reduce(running, [subagent("child", "completed")])
 
   expect(running.turn).toBeNull()
-  expect(statuses(running)[0]).toEqual(["missed-end", "in_progress"])
-  expect(statuses(finished)).toEqual([
-    ["missed-end", "interrupted"],
-    ["sibling-call", "in_progress"],
+  expect(executions(running)[0]).toEqual(["missed-end", "running"])
+  expect(executions(finished)).toEqual([
+    ["missed-end", "unknown"],
+    ["sibling-call", "running"],
   ])
+  expect(finished.children).toEqual({ child: ["tool:missed-end"], sibling: ["tool:sibling-call"] })
 })
 
 test("a settings list the host cut short counts the settings left out, and a full list clears it", () => {
@@ -167,7 +170,7 @@ test("a sender echo replaces the optimistic prompt and appends its remaining blo
   expect(texts(optimistic)).toEqual([["user", first + rest]])
   expect(texts(echoed)).toEqual([["user", first]])
   expect(texts(complete)).toEqual([["user", first + rest]])
-  expect(complete.items[0]?.key).toBe(`user:${messageId}`)
+  expect(itemsOf(complete)[0]?.key).toBe(`user:${messageId}`)
   expect(complete.turn).toEqual({ promptId: PROMPT })
 })
 
@@ -181,11 +184,11 @@ test("a consumed queue prompt with an unknown message id inserts one message", (
   ])
 
   expect(texts(session)).toEqual([["user", first + rest]])
-  expect(session.items[0]?.key).toBe(`user:${messageId}`)
+  expect(itemsOf(session)[0]?.key).toBe(`user:${messageId}`)
 })
 
 const texts = (session: ChatSession) =>
-  session.items.map((item) => (item.type === "message" ? [item.role, item.text] : [item.type, item.key]))
+  itemsOf(session).map((item) => (item.type === "message" ? [item.role, item.text] : [item.type, item.key]))
 
 test("a reset clears the transcript and live state but keeps the pickers", () => {
   const configOptions = [
@@ -204,7 +207,190 @@ test("a reset clears the transcript and live state but keeps the pickers", () =>
     { type: "reset" },
   ])
 
-  expect(session.items).toEqual([])
+  expect(itemsOf(session)).toEqual([])
   expect(session.turn).toBeNull()
   expect(session.configOptions).toEqual(configOptions)
+})
+
+const CALL = "call"
+const STARTED_AT = 1_000
+const SETTLED_AT = 4_000
+const MODEL = "claude-opus"
+const THINKING = "high"
+
+function said(status: "pending" | "in_progress" | "completed" | "failed" | null, caudra: Record<string, unknown> = {}, announces = false): ChatEvent {
+  return {
+    type: "update",
+    update: {
+      sessionUpdate: announces ? "tool_call" : "tool_call_update",
+      toolCallId: CALL,
+      ...(announces ? { title: CALL } : {}),
+      ...(status === null ? {} : { status }),
+      _meta: { caudra },
+    } as SessionUpdate,
+  }
+}
+
+const callOf = (session: ChatSession) => (session.entities[`tool:${CALL}`] as ToolItem).call
+
+test.each<[string, ChatEvent[], string, string | undefined]>([
+  ["a call still being written is drafting", [said("pending", { stage: "drafting" }, true)], "drafting", undefined],
+  ["a call whose arguments are complete is queued", [said("pending", { stage: "drafting" }, true), said(null, { stage: null })], "queued", undefined],
+  ["a call waiting for permission is awaiting approval", [said("pending", {}, true), said(null, { stage: "awaitingApproval" })], "awaitingApproval", undefined],
+  ["a call that starts has no stage left", [said("pending", { stage: "awaitingApproval" }, true), said("in_progress")], "running", undefined],
+  ["a call that ends well succeeded", [said("in_progress", {}, true), said("completed")], "succeeded", undefined],
+  ["a call that fails failed, and says why", [said("in_progress", {}, true), said("failed", { outcome: "timeout" })], "failed", "timeout"],
+  ["a call the person refused failed as denied", [said("pending", {}, true), said("failed", { outcome: "denied" })], "failed", "denied"],
+  ["a call the turn ended under was cancelled, not failed", [said("in_progress", {}, true), said("failed", { outcome: "cancelled" })], "cancelled", undefined],
+  ["an outcome this page does not know is some other failure", [said("in_progress", {}, true), said("failed", { outcome: "exploded" })], "failed", "other"],
+  ["a status never goes back", [said("in_progress", {}, true), said("completed"), said("in_progress")], "succeeded", undefined],
+])("%s", (_, events, execution, outcome) => {
+  const call = callOf(reduce(emptySession(SESSION, DIR), events, STARTED_AT))
+
+  expect(call.execution).toBe(execution as typeof call.execution)
+  expect(call.outcome).toBe(outcome as typeof call.outcome)
+  expect(call.provenance).toBe("ordinary")
+})
+
+test("a call keeps when this page saw it start and how long the server says it took", () => {
+  const started = reduce(emptySession(SESSION, DIR), [said("pending", {}, true), said("in_progress")], STARTED_AT)
+  const settled = reduce(started, [said("completed", { durationMs: 2_500 })], SETTLED_AT)
+  const replayed = reduce(emptySession(SESSION, DIR), [said("pending", {}, true), said("in_progress"), said("completed", { durationMs: 2_500 })])
+
+  expect(callOf(started)).toMatchObject({ execution: "running", startedAt: STARTED_AT })
+  expect(callOf(settled)).toMatchObject({ execution: "succeeded", startedAt: STARTED_AT, durationMs: 2_500 })
+  expect(callOf(replayed).startedAt).toBeUndefined()
+  expect(callOf(replayed).durationMs).toBe(2_500)
+})
+
+test("a stop marks the open calls as cancelling until the server says how each ended, and a refused stop takes the mark back", () => {
+  const running = reduce(emptySession(SESSION, DIR), [{ type: "prompt-sent", promptId: PROMPT, text: "hi" }, said("in_progress", {}, true), toolCall("done"), toolDone("done")])
+  const stopping = reduce(running, [{ type: "stop-requested" }])
+  const stillStopping = reduce(stopping, [said("in_progress", { preview: null })])
+  const refused = reduce(stopping, [{ type: "stop-refused" }])
+  const cancelled = reduce(stopping, [said("failed", { outcome: "cancelled" })])
+  const unanswered = reduce(stopping, [{ type: "turn-ended", promptId: PROMPT, stopReason: "cancelled", error: null }])
+
+  expect(executions(stopping)).toEqual([[CALL, "cancelling"], ["done", "succeeded"]])
+  expect(callOf(stillStopping).execution).toBe("cancelling")
+  expect(callOf(refused).execution).toBe("running")
+  expect(callOf(cancelled).execution).toBe("cancelled")
+  expect(callOf(unanswered).execution).toBe("unknown")
+  expect(unanswered.openCalls).toEqual([])
+})
+
+test("a message says which model wrote it and how hard it thought, where its first chunk does", () => {
+  const attributed: SessionUpdate = { sessionUpdate: "agent_message_chunk", messageId: "m1", content: { type: "text", text: "Hel" }, _meta: { caudra: { model: MODEL, thinking: THINKING } } }
+  const session = reduce(emptySession(SESSION, DIR), [{ type: "update", update: attributed }, chunk("m1", "lo"), chunk("m2", "Bye")])
+
+  expect(session.entities["agent:m1"]).toMatchObject({ text: "Hello", model: MODEL, thinking: THINKING })
+  expect(session.entities["agent:m2"]).not.toHaveProperty("model")
+})
+
+function usage(input: number, output: number, costUsd: number | null): ChatEvent {
+  return {
+    type: "structured",
+    notification: { sessionId: SESSION, event: { type: "turnUsage", usage: { input_tokens: input, output_tokens: output, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }, costUsd, model: MODEL, provider: "anthropic" } },
+  } as ChatEvent
+}
+
+test("a turn holds its prompt, its work in the order it arrived, how it ended, and what it used", () => {
+  const first = reduce(emptySession(SESSION, DIR), [
+    { type: "prompt-sent", promptId: PROMPT, messageId: "u1", text: "hi" },
+    chunk("m1", "Looking."),
+    said("in_progress", {}, true),
+    chunk("m2", "Found it."),
+    usage(10, 5, 0.5),
+  ], STARTED_AT)
+  const reported = reduce(first, [usage(30, 7, 0.75)], STARTED_AT)
+  const ended = reduce(reported, [{ type: "turn-ended", promptId: PROMPT, stopReason: "end_turn", error: null }], SETTLED_AT)
+  const second = reduce(ended, [{ type: "prompt-sent", promptId: OTHER_PROMPT, messageId: "u2", text: "more" }, usage(1, 1, null), { type: "turn-ended", promptId: OTHER_PROMPT, stopReason: "cancelled", error: null }], SETTLED_AT)
+  const [one, two] = second.turns.order.map((id) => second.turns.byId[id])
+
+  expect(first.turns.order).toHaveLength(1)
+  expect(one).toMatchObject({ prompt: "user:u1", items: ["agent:m1", `tool:${CALL}`, "agent:m2", `usage:${PROMPT}`], state: "finished", startedAt: STARTED_AT, endedAt: SETTLED_AT })
+  expect(one.usage).toMatchObject({ inputTokens: 30, outputTokens: 7, costUsd: 0.75, priced: 1, reports: 1 })
+  expect(two).toMatchObject({ prompt: "user:u2", state: "cancelled" })
+  expect(two.usage).toMatchObject({ inputTokens: 1, outputTokens: 1, priced: 0, reports: 1 })
+  expect(second.totals).toMatchObject({ inputTokens: 31, outputTokens: 8, costUsd: 0.75, priced: 1, reports: 2 })
+  expect(second.turns.owner[`tool:${CALL}`]).toBe(one.id)
+})
+
+test("a turn that fails says so, and a replayed turn reads as finished with no times", () => {
+  const failed = reduce(emptySession(SESSION, DIR), [{ type: "prompt-sent", promptId: PROMPT, text: "hi" }, { type: "turn-ended", promptId: PROMPT, stopReason: null, error: "The model refused." }], STARTED_AT)
+  const replayed = reduce(emptySession(SESSION, DIR), [
+    { type: "reset" },
+    { type: "update", update: { sessionUpdate: "user_message_chunk", messageId: "u1", content: { type: "text", text: "hi" } } },
+    chunk("m1", "Hello"),
+  ], STARTED_AT)
+
+  expect(failed.turns.byId[failed.turns.order[0]].state).toBe("failed")
+  expect(replayed.turns.byId[replayed.turns.order[0]]).toMatchObject({ prompt: "user:u1", items: ["agent:m1"], state: "finished", startedAt: null, endedAt: null })
+})
+
+test("text streaming into a message replaces that item alone and leaves the turn as it was", () => {
+  const before = reduce(emptySession(SESSION, DIR), [{ type: "prompt-sent", promptId: PROMPT, messageId: "u1", text: "hi" }, chunk("m1", "Hel"), said("in_progress", {}, true)])
+  const after = reduce(before, [chunk("m1", "lo")])
+  const turn = before.turns.order[0]
+
+  expect(after.entities["agent:m1"]).not.toBe(before.entities["agent:m1"])
+  expect(after.entities[`tool:${CALL}`]).toBe(before.entities[`tool:${CALL}`])
+  expect(after.entities["user:u1"]).toBe(before.entities["user:u1"])
+  expect(after.turns.byId[turn]).toBe(before.turns.byId[turn])
+  expect(after.turns.order).toBe(before.turns.order)
+  expect(after.revision).toBeGreaterThan(before.revision)
+})
+
+test("a call first seen as a draft with no status is drafting, then queued, approved, run, and settled as the server says", () => {
+  const steps: [ChatEvent, string][] = [
+    [said(null, { structuredOnly: true, stage: "drafting" }, true), "drafting"],
+    [said(null, { structuredOnly: true, stage: "drafting", preview: null }), "drafting"],
+    [said(null, { structuredOnly: true, stage: null }), "queued"],
+    [said(null, { structuredOnly: true, stage: "awaitingApproval" }), "awaitingApproval"],
+    [said(null, { structuredOnly: true, stage: null }), "queued"],
+    [said("in_progress", { stage: null }), "running"],
+    [said("completed", { stage: null, durationMs: 0 }), "succeeded"],
+  ]
+  let session = emptySession(SESSION, DIR)
+  for (const [event, execution] of steps) {
+    session = reduce(session, [event], STARTED_AT)
+    expect(callOf(session).execution).toBe(execution as ReturnType<typeof callOf>["execution"])
+  }
+  expect(callOf(session).durationMs).toBe(0)
+})
+
+test("an approval asked of a call already running shows over its status until it is answered", () => {
+  const asked = reduce(emptySession(SESSION, DIR), [said("in_progress", {}, true), said(null, { stage: "awaitingApproval" })], STARTED_AT)
+  const answered = reduce(asked, [said(null, { stage: null })], SETTLED_AT)
+
+  expect(callOf(asked).execution).toBe("awaitingApproval")
+  expect(callOf(answered)).toMatchObject({ execution: "running", startedAt: STARTED_AT })
+})
+
+test("a draft cancelled by a retry starts over in place when the model writes it again under the same id", () => {
+  const cancelled = said("failed", { structuredOnly: true, outcome: "cancelled", stage: null })
+  const drafted = reduce(emptySession(SESSION, DIR), [{ type: "prompt-sent", promptId: PROMPT, text: "hi" }, said(null, { stage: "drafting" }, true), chunk("m1", "After.")], STARTED_AT)
+  const reset = reduce(drafted, [cancelled], STARTED_AT)
+  const rewritten = reduce(reset, [said(null, { stage: "drafting" }, true)], SETTLED_AT)
+  const ran = reduce(rewritten, [said(null, { stage: null }), said("in_progress"), said("completed", { durationMs: 12 })], SETTLED_AT)
+  const cancelledAgain = reduce(reset, [cancelled], SETTLED_AT)
+
+  expect(callOf(reset)).toMatchObject({ execution: "cancelled", wire: { status: "failed", outcome: "cancelled" } })
+  expect(cancelledAgain.entities[`tool:${CALL}`]).toEqual(reset.entities[`tool:${CALL}`])
+  expect(cancelledAgain.openCalls).toEqual([])
+  expect(callOf(rewritten)).toMatchObject({ execution: "drafting", wire: { status: "pending", stage: "drafting" } })
+  expect(callOf(rewritten).wire).not.toHaveProperty("outcome")
+  expect(rewritten.openCalls).toEqual([`tool:${CALL}`])
+  expect(itemsOf(rewritten).map((item) => item.key)).toEqual(itemsOf(drafted).map((item) => item.key))
+  expect(callOf(ran)).toMatchObject({ execution: "succeeded", durationMs: 12, startedAt: SETTLED_AT })
+  expect(ran.openCalls).toEqual([])
+})
+
+test("a reply inherits its writer from the thinking that came first under the same message, and from nothing else", () => {
+  const thinks: SessionUpdate = { sessionUpdate: "agent_thought_chunk", messageId: "m1", content: { type: "text", text: "Hmm." }, _meta: { caudra: { model: MODEL, thinking: null } } }
+  const session = reduce(emptySession(SESSION, DIR), [{ type: "update", update: thinks }, chunk("m1", "Yes."), chunk("m2", "And more.")])
+
+  expect(session.entities["thought:m1"]).toMatchObject({ model: MODEL, thinking: null })
+  expect(session.entities["agent:m1"]).toMatchObject({ model: MODEL, thinking: null })
+  expect(session.entities["agent:m2"]).not.toHaveProperty("model")
 })

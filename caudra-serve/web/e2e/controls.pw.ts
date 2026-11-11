@@ -6,6 +6,7 @@ import { promisify } from "node:util"
 
 import { loggedEffects } from "./actions"
 import { AFTER_COMPACT_PROMPT, AFTER_COMPACT_REPLY, CANCEL_PROMPT, CANCEL_STATUS, UNSCRIPTED_REPLY } from "./model"
+import { textsInOrder } from "./timeline"
 import {
   AUTOMATION_FEATURE,
   AUTOPILOT_FEATURE,
@@ -136,7 +137,7 @@ test("a server session offers only its own controls, fences Stop to the seen run
     await input.press("Enter")
     await expect(page.getByRole("status").filter({ hasText: COMPACTED })).toBeVisible()
     await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
-    const rows = await page.getByTestId("chat").locator('[data-testid="notice"], [data-testid="agent-message"]').allTextContents()
+    const rows = await textsInOrder(page.getByTestId("chat").locator('[data-testid="notice"], [data-testid="agent-message"]'))
     const stopped = rows.lastIndexOf(STOPPED)
     expect(stopped).toBeGreaterThanOrEqual(0)
     expect(rows.findIndex((text) => text.includes(UNSCRIPTED_REPLY))).toBeGreaterThan(stopped)

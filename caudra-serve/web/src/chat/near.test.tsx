@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { CHANGES_FEATURE } from "@/acp/changes"
 import { TurnChanges } from "@/changes/turn-changes"
 import { MessageList } from "@/chat/message-list"
+import { sourceOf } from "@/test/transcript"
 import { NEAR_MARGIN, useNear } from "@/chat/near"
 import type { ChatItem } from "@/chat/types"
 import { createAppStore, StoreContext } from "@/store"
@@ -77,7 +78,7 @@ afterEach(() => {
 describe("near the visible timeline", () => {
   test("a timeline measures nearness against its own scroller", () => {
     const container = mount(
-      <MessageList items={prompts(TURNS)} sessionId={SESSION} turnFooter={() => <Probe />} />
+      <MessageList transcript={sourceOf(prompts(TURNS))} sessionId={SESSION} turnFooter={() => <Probe />} />
     )
     const scroller = container.querySelector('[data-testid="message-list"]')
     expect(

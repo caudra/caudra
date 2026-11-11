@@ -10,7 +10,7 @@ import {
 } from "lucide-react"
 
 import { usePanel } from "@/router"
-import { FollowOutput } from "@/chat/follow"
+import { FollowOutput } from "@/chat/follow-output"
 import { useMediaNode } from "./context"
 import { frameTicket, mediaError, mediaRequest } from "./client"
 import { previewLink, type HtmlMedia } from "./model"

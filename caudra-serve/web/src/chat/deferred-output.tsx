@@ -6,14 +6,15 @@ import {
   toolPreviewSchema,
   structuredEventSchema
 } from "@/acp/structured"
-import { CardContext, StructuredOutput } from "@/chat/cards"
+import { StructuredOutput } from "@/chat/cards"
+import { ServicesContext } from "@/chat/transcript"
 import { Button } from "@/components/ui/button"
 import { BoundedText } from "@/chat/tool-card"
 
 const MAX_OUTPUT_BYTES = 32 * 1024 * 1024
 
 export function DeferredBody({ id, deferred }: { id: string; deferred: DeferredOutput }) {
-  const { outputPage } = useContext(CardContext)
+  const { outputPage } = useContext(ServicesContext)
   const parts = useRef<string[]>([])
   const busy = useRef(false)
   const alive = useRef(true)

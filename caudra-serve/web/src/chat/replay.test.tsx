@@ -5,8 +5,9 @@ import { renderToStaticMarkup } from "react-dom/server"
 import type { AcpSocket } from "@/acp/socket"
 import { CLIENT_CAPABILITIES } from "@/acp/wire"
 import { MessageList } from "@/chat/message-list"
-import { emptySession, reduce } from "@/chat/reducer"
-import type { ChatSession, ToolCallState, ToolCardStatus } from "@/chat/types"
+import { emptySession, itemsOf, reduce } from "@/chat/reducer"
+import { fixedTranscript } from "@/chat/transcript"
+import type { ChatSession, ToolCallState } from "@/chat/types"
 import { createAppStore, type AppStore, type TokenStorage } from "@/store"
 
 /** What a second tab saw while the first prompted, recorded from `caudra serve`
@@ -14,7 +15,7 @@ import { createAppStore, type AppStore, type TokenStorage } from "@/store"
  * prompt runs an approval-gated shell call, and the first tab allows it. */
 const RECORDING = new URL("./fixtures/second-tab.jsonl", import.meta.url)
 const SETTLE_TIMEOUT_MS = 2000
-const STATUS_RANK: Record<ToolCardStatus, number> = { pending: 0, in_progress: 1, completed: 2, failed: 2, interrupted: 2 }
+const STATUS_RANK: Record<ToolCallState["wire"]["status"], number> = { pending: 0, in_progress: 1, completed: 2, failed: 2 }
 const TICKET = "ticket"
 
 interface Recorded {
@@ -125,9 +126,9 @@ async function until(store: AppStore, done: (session: ChatSession) => boolean): 
 }
 
 const turnOver = (session: ChatSession) =>
-  session.items.some((item) => item.type === "message" && item.role === "agent") &&
+  itemsOf(session).some((item) => item.type === "message" && item.role === "agent") &&
   session.turn === null &&
-  session.items.some((item) => item.type === "tool" && item.call.status === "completed")
+  itemsOf(session).some((item) => item.type === "tool" && item.call.execution === "succeeded")
 
 async function replay(frames: Recorded[]) {
   const { store, sent } = attachedStore(frames)
@@ -142,11 +143,11 @@ async function replay(frames: Recorded[]) {
   })
   store.getState().resume()
   const session = await until(store, turnOver)
-  return { session, asked, shown, sent, markup: renderToStaticMarkup(<MessageList items={session.items} />) }
+  return { session, asked, shown, sent, markup: renderToStaticMarkup(<MessageList transcript={fixedTranscript(session)} />) }
 }
 
 function toolOf(session: ChatSession): ToolCallState | null {
-  const tool = session.items.find((item) => item.type === "tool")
+  const tool = itemsOf(session).find((item) => item.type === "tool")
   return tool?.type === "tool" ? tool.call : null
 }
 
@@ -177,8 +178,8 @@ function expectNothingLost(states: (ToolCallState | null)[]) {
       expect(rank).toBe(-1)
       continue
     }
-    expect(STATUS_RANK[call.status]).toBeGreaterThanOrEqual(rank)
-    rank = STATUS_RANK[call.status]
+    expect(STATUS_RANK[call.wire.status]).toBeGreaterThanOrEqual(rank)
+    rank = STATUS_RANK[call.wire.status]
     hadInput ||= call.rawInput !== undefined
     hadTitle ||= call.title !== ""
     expect(call.rawInput !== undefined).toBe(hadInput)
@@ -207,11 +208,11 @@ describe("a recorded second tab", () => {
   test("renders the prompt, the reply, and the finished shell card, and ends idle", async () => {
     const { session, markup } = await replay(await recording())
 
-    expect(session.items.map((item) => item.type)).toContain("tool")
+    expect(itemsOf(session).map((item) => item.type)).toContain("tool")
     expect(markup).toContain('data-testid="user-message"')
     expect(markup).toContain('data-testid="agent-message"')
     expect(markup).toContain('data-tool="shell"')
-    expect(markup).toContain('data-status="completed"')
+    expect(markup).toContain('data-status="succeeded"')
     expect(session.turn).toBeNull()
   })
 
@@ -229,7 +230,7 @@ describe("a recorded second tab", () => {
     const overtaken = await replay(updateFirst(frames))
 
     expect(overtaken.markup).toBe(inOrder.markup)
-    const tools = overtaken.session.items.filter((item) => item.type === "tool")
+    const tools = itemsOf(overtaken.session).filter((item) => item.type === "tool")
     expect(tools.every((item) => item.early === null)).toBe(true)
     expectNothingLost(inOrder.shown)
     expectNothingLost(overtaken.shown)
@@ -243,7 +244,7 @@ describe("a recorded second tab", () => {
     expectNothingLost(inOrder)
     expectNothingLost(overtaken)
     const announced = overtaken.findIndex((call) => call !== null && call.title === "touch made-by-tool" && call.kind === "execute")
-    expect(overtaken[announced]).toMatchObject({ status: "in_progress", rawInput: expect.anything() })
+    expect(overtaken[announced]).toMatchObject({ execution: "running", rawInput: expect.anything() })
     expect(overtaken.at(-1)).toEqual(inOrder.at(-1)!)
   })
 

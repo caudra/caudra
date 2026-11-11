@@ -5,7 +5,8 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { changeDiffSchema, type ChangeView, type EditRequest } from "@/acp/changes"
 import TurnFiles from "@/changes/turn-files"
-import { CardContext, LiveOutput, StructuredOutput } from "@/chat/cards"
+import { LiveOutput, StructuredOutput } from "@/chat/cards"
+import { ServicesContext } from "@/chat/transcript"
 import { createAppStore, StoreContext, type AppState } from "@/store"
 
 const SESSION = "session"
@@ -59,7 +60,7 @@ async function mount(node: ReactNode, editDiff?: EditDiff, store = storeWith({})
   document.body.append(container)
   const root = createRoot(container)
   mounted.push(root)
-  await act(async () => root.render(<StoreContext value={store}><CardContext value={{ editDiff }}>{node}</CardContext></StoreContext>))
+  await act(async () => root.render(<StoreContext value={store}><ServicesContext value={{ editDiff }}>{node}</ServicesContext></StoreContext>))
   await settle()
   return container
 }
