@@ -533,6 +533,7 @@ impl Server {
             take_overs,
             prefix: SELF_PREFIX.to_owned(),
             policy: None,
+            diffs: Arc::default(),
         });
         let router = routes::router(AppState {
             auth: Arc::clone(&auth),

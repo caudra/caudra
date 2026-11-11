@@ -39,7 +39,8 @@ use crate::terminal::{
     self, TERMINAL_CONNECT_PATH, TERMINAL_OPEN_PATH, TERMINAL_PATH, TERMINAL_TICKET_PATH,
     TERMINALS_PATH, Terminals,
 };
-use crate::{browser, media, workbench};
+use crate::workbench::{self, Diffs};
+use crate::{browser, media};
 
 /// The node `caudra serve` holds in its own process.
 pub(crate) const SELF_NODE: &str = "self";
@@ -224,6 +225,7 @@ pub(crate) struct NodeState {
     pub prefix: String,
     /// What a hub across a link may use besides sessions, `None` for all.
     pub policy: Option<LiveNodePolicy>,
+    pub diffs: Arc<Diffs>,
 }
 
 impl NodeState {

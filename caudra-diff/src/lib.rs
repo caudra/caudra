@@ -22,6 +22,7 @@ mod line;
 mod line_moves;
 mod merge;
 mod syntax;
+pub mod wire;
 
 pub use line::compute_hunks;
 pub use merge::{Merge, MergeRegion, RegionKind, Take, merge3};
@@ -370,15 +371,19 @@ pub fn counterpart(
 /// answers a different question: what a reader should look at, not how many
 /// bytes moved.
 pub fn stat(before: &str, after: &str) -> String {
-    let (added, removed) = TextDiff::from_lines(before, after).iter_all_changes().fold(
+    let (added, removed) = line_counts(before, after);
+    format_stat(added, removed)
+}
+
+fn line_counts(before: &str, after: &str) -> (usize, usize) {
+    TextDiff::from_lines(before, after).iter_all_changes().fold(
         (0, 0),
         |(added, removed), change| match change.tag() {
             ChangeTag::Insert => (added + 1, removed),
             ChangeTag::Delete => (added, removed + 1),
             ChangeTag::Equal => (added, removed),
         },
-    );
-    format_stat(added, removed)
+    )
 }
 
 /// The same summary for an edit that only ever produced a patch, so both

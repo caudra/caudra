@@ -15,12 +15,13 @@ use http::header::{
 };
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::{Access, ApiError, PLAY_PATH, SVG_FRAME_PATH, file_scope, run};
 use crate::auth::Principal;
 use crate::media::{self, FrameTicketReply, Kind, PlayTicketReply, TicketQuery};
 use crate::node::NodeState;
+
+pub(super) use caudra_diff::wire::content_hash as hash;
 
 const STALE: &str = "The file changed since it was read; reload it before saving";
 const BINARY: &str = "Binary files cannot be edited as text";
@@ -118,11 +119,16 @@ pub(super) async fn tree(
     .await
 }
 
-pub(super) fn hash(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+/// Whether `headers` ask for a body the client already holds as `etag`.
+pub(super) fn not_modified(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get(IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|tag| tag.trim().trim_start_matches("W/") == etag || tag.trim() == "*")
+        })
 }
 
 fn binary(bytes: &[u8]) -> bool {
@@ -152,15 +158,7 @@ pub(super) async fn read(
         let bytes = root.read(&query.path)?;
         let digest = hash(&bytes);
         let etag = format!("\"{digest}\"");
-        let not_modified = headers
-            .get(IF_NONE_MATCH)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| {
-                value
-                    .split(',')
-                    .any(|tag| tag.trim().trim_start_matches("W/") == etag || tag.trim() == "*")
-            });
-        let mut response = if not_modified {
+        let mut response = if not_modified(&headers, &etag) {
             StatusCode::NOT_MODIFIED.into_response()
         } else {
             let requested = headers.get(RANGE).filter(|_| {

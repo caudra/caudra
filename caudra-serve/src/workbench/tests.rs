@@ -7,7 +7,9 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use caudra_files::fs::confined::EntryKind;
+use caudra_diff::diff_untimed;
+use caudra_diff::wire::Structure;
+use caudra_files::fs::confined::{EntryKind, MAX_FILE_BYTES};
 use caudra_files::scm::graph::{GraphLayout, GraphRow, Lane, LaneColor, RowKind};
 use caudra_files::scm::ops::{
     BRANCH_EXISTS, CURRENT_BRANCH, DEEPEN_EXCLUSIVE, DETACHED, GitOutput, INVALID_BRANCH,
@@ -20,8 +22,12 @@ use caudra_files::scm::repo::{
     Upstream,
 };
 use futures_util::{SinkExt, StreamExt};
-use http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, RANGE, REFERRER_POLICY};
-use http::{Method, Request, StatusCode};
+use http::header::{
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH, RANGE,
+    REFERRER_POLICY,
+};
+use http::{HeaderValue, Method, Request, StatusCode};
+use serde_json::value::to_raw_value;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
@@ -35,8 +41,8 @@ use url::form_urlencoded;
 use super::ErrorReply;
 use super::files::{HashReply, TreeEntry, TreeReply, hash};
 use super::git::{
-    CommitDetail, CommitFile, DiffReply, GRAPH_RANGE, REF_REQUIRED, RangeReply, RefsReply,
-    StashesReply, StatusEntry, StatusReply,
+    CommitDetail, CommitFile, DiffReply, GRAPH_RANGE, NO_TEXT_DIFF, PATHS_REQUIRED, REF_REQUIRED,
+    RangeReply, RefsReply, StashesReply, StatusEntry, StatusReply,
 };
 use super::replace::{MAX_PREVIEW_BYTES, MAX_PREVIEW_MATCHES};
 use super::streams::{Output, PROTOCOL};
@@ -105,6 +111,7 @@ const UNKNOWN_ID: &str = "f";
 const HOSTED_REMOTE: &str = "git@example.com:team/repo.git";
 const HOSTED_COMMITS: &str = "https://example.com/team/repo/commit/";
 const MERGE_DID_NOT_CONFLICT: &str = "the fixture merge was meant to stop on a conflict";
+const CACHE_STABLE: &str = "a repeated diff must send the same structure";
 const UNDO_NOT_WARNED: &str = "undoing a pushed commit must say it was pushed";
 const STYLED_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>rect{fill:red}</style><rect style=\"stroke:blue\" width=\"4\" height=\"4\"/></svg>";
 
@@ -573,15 +580,9 @@ fn git_status_mutations_diff_graph_and_refs(_: ()) {
         StatusCode::NO_CONTENT
     );
     assert_eq!(fixture.json("git/status")["staged"][0]["path"], FILE);
-    let diff = fixture.json("git/diff?path=hello.txt&target=staged&unified=true");
+    let diff = fixture.json("git/diff?path=hello.txt&target=staged");
     assert_eq!(diff["old"], ORIGINAL);
     assert_eq!(diff["new"], CHANGED);
-    assert!(
-        diff["unified"]
-            .as_str()
-            .unwrap()
-            .contains("+ edited workbench")
-    );
     assert_eq!(
         fixture.post("git/unstage", json!({"paths": [FILE]})).status,
         StatusCode::NO_CONTENT
@@ -611,6 +612,98 @@ fn git_status_mutations_diff_graph_and_refs(_: ()) {
         fixture.json("git/diff?path=hello.txt&target=range&base=HEAD")["old"],
         ORIGINAL
     );
+}
+
+fn structure_of(old: &str, new: &str) -> Value {
+    let diff = diff_untimed(Some(Path::new(FILE)), old, new);
+    serde_json::to_value(Structure::new(&diff, old, new)).unwrap()
+}
+
+/// HEAD~1 holds ORIGINAL, HEAD holds CHANGED, the index TWO_LINES, and the
+/// working tree ORIGINAL again, so every target diffs a different pair.
+#[test_case("target=working", TWO_LINES, ORIGINAL; "working")]
+#[test_case("target=staged", CHANGED, TWO_LINES; "staged")]
+#[test_case("target=commit&revision=HEAD", ORIGINAL, CHANGED; "commit")]
+#[test_case("target=range&base=HEAD~1&revision=HEAD", ORIGINAL, CHANGED; "range")]
+fn every_diff_target_carries_its_structure(target: &str, old: &str, new: &str) {
+    let fixture = Fixture::new();
+    fixture.commit_file(CHANGED, SECOND);
+    fs::write(fixture.root.path().join(FILE), TWO_LINES).unwrap();
+    git(fixture.root.path(), &["add", FILE]);
+    fs::write(fixture.root.path().join(FILE), ORIGINAL).unwrap();
+    let diff = fixture.json(&format!("git/diff?path={FILE}&{target}"));
+    assert_eq!(
+        (diff["old"].as_str(), diff["new"].as_str()),
+        (Some(old), Some(new))
+    );
+    assert_eq!(diff["structure"], structure_of(old, new));
+}
+
+#[test_case((); "binary")]
+fn a_binary_diff_has_no_structure(_: ()) {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(FILE), BINARY).unwrap();
+    let diff = fixture.json(&format!("git/diff?path={FILE}"));
+    assert_eq!(diff["binary"], true);
+    assert_eq!(diff["structure"], Value::Null);
+}
+
+#[test_case((); "etag")]
+fn a_diff_is_not_sent_again_while_its_sides_are_unchanged(_: ()) {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(FILE), CHANGED).unwrap();
+    let suffix = format!("git/diff?path={FILE}");
+    let conditional = |etag: &HeaderValue| {
+        fixture
+            .server
+            .send(Method::GET, &fixture.url(&suffix), |request| {
+                request
+                    .bearer_auth(&fixture.token)
+                    .header(IF_NONE_MATCH, etag)
+            })
+    };
+    let first = fixture.get(&suffix);
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    let etag = first.headers[ETAG].clone();
+    let repeated = conditional(&etag);
+    assert_eq!(
+        repeated.status,
+        StatusCode::NOT_MODIFIED,
+        "{}",
+        repeated.body
+    );
+    assert_eq!(repeated.headers[ETAG], etag);
+    assert!(repeated.body.is_empty(), "{}", repeated.body);
+    assert_eq!(fixture.get(&suffix).body, first.body, "{CACHE_STABLE}");
+    fs::write(fixture.root.path().join(FILE), TWO_LINES).unwrap();
+    let changed = conditional(&etag);
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+    assert_ne!(changed.headers[ETAG], etag);
+    let diff: Value = serde_json::from_str(&changed.body).unwrap();
+    assert_eq!(diff["structure"], structure_of(ORIGINAL, TWO_LINES));
+}
+
+#[test_case(json!({"path": FILE, "text": TWO_LINES}), CHANGED; "working")]
+#[test_case(json!({"path": FILE, "target": "commit", "revision": "HEAD", "text": TWO_LINES}), ORIGINAL; "commit")]
+fn a_preview_diffs_a_draft_against_the_old_side(body: Value, old: &str) {
+    let fixture = Fixture::new();
+    fixture.commit_file(CHANGED, SECOND);
+    assert_eq!(
+        fixture.ok("git/diff/preview", body),
+        structure_of(old, TWO_LINES)
+    );
+}
+
+#[test_case(json!({"path": FILE, "text": "a\0b"}), StatusCode::UNSUPPORTED_MEDIA_TYPE, NO_TEXT_DIFF; "binary draft")]
+#[test_case(json!({"path": NESTED_FILE, "text": ORIGINAL}), StatusCode::UNSUPPORTED_MEDIA_TYPE, NO_TEXT_DIFF; "binary base")]
+#[test_case(json!({"path": FILE, "text": "x".repeat(MAX_FILE_BYTES as usize + 1)}), StatusCode::PAYLOAD_TOO_LARGE, ""; "too large")]
+#[test_case(json!({"path": "", "text": ORIGINAL}), StatusCode::BAD_REQUEST, PATHS_REQUIRED; "no path")]
+fn a_preview_refuses_what_it_cannot_diff(body: Value, status: StatusCode, message: &str) {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.root.path().join(NESTED_FILE).parent().unwrap()).unwrap();
+    fs::write(fixture.root.path().join(NESTED_FILE), BINARY).unwrap();
+    git(fixture.root.path(), &["add", NESTED_FILE]);
+    fixture.refused("git/diff/preview", body, status, message);
 }
 
 #[test_case(false; "moved_on_disk")]
@@ -2053,7 +2146,7 @@ fn write_and_check_web_contract_fixture(_: ()) {
         "commit": CommitDetail { commit: commit.clone(), refs: vec![Ref { kind: RefKind::Head, name: MAIN.to_owned() }], files: vec![CommitFile { path: FILE.to_owned(), from: None, status: "A".to_owned(), stats: Some(LineStats { additions: 1, deletions: 0 }) }, CommitFile { path: "image.png".to_owned(), from: None, status: "M".to_owned(), stats: None }, CommitFile { path: RENAMED.to_owned(), from: Some(UNTRACKED.to_owned()), status: "R".to_owned(), stats: Some(LineStats { additions: 0, deletions: 0 }) }], truncated: false, web_url: Some(format!("{HOSTED_COMMITS}{}", "a".repeat(40))), boundary: true },
         "range": RangeReply { files: vec![CommitFile { path: RENAMED.to_owned(), from: Some(FILE.to_owned()), status: "R".to_owned(), stats: Some(LineStats { additions: 1, deletions: 1 }) }], truncated: true },
         "stashes": StashesReply { stashes: vec![Stash { index: 0, id: "c".repeat(40), message: STASH_MESSAGE.to_owned(), branch: None, committed: 1 }] },
-        "diff": DiffReply { path: RENAMED.to_owned(), from: Some(FILE.to_owned()), old: ORIGINAL.to_owned(), new: CHANGED.to_owned(), binary: false, unified: None },
+        "diff": DiffReply { path: RENAMED.to_owned(), from: Some(FILE.to_owned()), old: ORIGINAL.to_owned(), new: CHANGED.to_owned(), binary: false, structure: Some(to_raw_value(&Structure::new(&diff_untimed(Some(Path::new(RENAMED)), ORIGINAL, CHANGED), ORIGINAL, CHANGED)).unwrap().into()) },
         "command": GitOutput { stdout: "committed".to_owned(), stderr: String::new(), truncated: false },
         "undo": Undone { output: GitOutput { stdout: String::new(), stderr: String::new(), truncated: false }, commit, pushed: true },
         "error": ErrorReply { error: HOOK_MESSAGE.to_owned() },

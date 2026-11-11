@@ -379,6 +379,7 @@ impl TestNode {
                 take_overs: TakeOvers::new(feed.terminals()),
                 prefix,
                 policy: None,
+                diffs: Arc::default(),
             });
             let sessions = HostedSessions { host: agent, feed };
             (

@@ -62,8 +62,26 @@ export const stashesSchema = z.strictObject({
     index: natural, id: z.string(), message: z.string(), branch: z.string().nullable(), committed: z.number().int(),
   })),
 })
+const span = z.union([z.tuple([natural, natural, z.enum(["c", "w"])]), z.tuple([natural, natural, z.literal("m"), natural])])
+const spans = z.array(span)
+const extent = z.tuple([natural, natural])
+const row = z.union([
+  z.tuple([z.literal("="), natural, natural]),
+  z.tuple([z.literal("~"), natural, natural, spans, spans]),
+  z.tuple([z.enum(["-", "+"]), natural, spans]),
+])
+/** Coordinates are documented once, in `caudra-diff/src/wire.rs`. */
+export const diffStructureSchema = z.strictObject({
+  version: z.literal(1), engine: z.string(), badge: z.string().optional(),
+  stat: z.strictObject({ added: natural, removed: natural }), old_hash: hash, new_hash: hash,
+  moves: z.array(z.strictObject({ id: natural, before: extent, after: extent })),
+  hunks: z.array(z.strictObject({
+    before_start: natural, after_start: natural, kind: z.enum(["Whitespace", "Formatting", "Moved", "Rewritten", "Edited"]),
+    scope: z.string().optional(), folds: z.array(extent), rows: z.array(row),
+  })),
+})
 export const diffSchema = z.strictObject({
-  path: z.string(), from: z.string().optional(), old: z.string(), new: z.string(), binary: z.boolean(), unified: z.string().nullable(),
+  path: z.string(), from: z.string().optional(), old: z.string(), new: z.string(), binary: z.boolean(), structure: diffStructureSchema.nullable(),
 })
 const commandFields = { stdout: z.string(), stderr: z.string(), truncated: z.boolean() }
 export const commandSchema = z.strictObject(commandFields)
@@ -132,7 +150,6 @@ export type DiffQuery = {
   path: string
   /** Where a rename moved the file from, which is where its old side is read. */
   from?: string
-  unified?: boolean
 } & (
   | { target?: "working" | "staged" }
   | { target: "commit"; revision: string }

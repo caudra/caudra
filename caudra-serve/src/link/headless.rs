@@ -313,6 +313,7 @@ impl LinkedProcess {
             projects: Arc::clone(&projects),
             prefix: format!("{NODES_PREFIX}{}", node_id(&identity)),
             policy: Some(policy.clone()),
+            diffs: Arc::default(),
         }));
         let sessions = Arc::new(HostedSessions {
             host: Arc::clone(&acp),

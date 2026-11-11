@@ -97,7 +97,7 @@ async function mount(detail = DETAIL) {
   const client = {
     worktreeId: WORKTREE.worktree,
     commitDetail: mock(async (_id: string) => detail),
-    diff: mock(async (query: DiffQuery) => ({ path: query.path, old: "same\n", new: "same\n", binary: query.path === "a.ts", unified: null })),
+    diff: mock(async (query: DiffQuery) => ({ path: query.path, old: "same\n", new: "same\n", binary: query.path === "a.ts", structure: null })),
   }
   const workbench = { status: null, children: { "": { entries: [{ path: "a.ts", kind: "file", symlink: false, bytes: 0 }], truncated: false } }, loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
   publishWorkbench(KEY, { worktree: { id: "w1", root: "/repo" }, client, workbench } as unknown as HostedWorkbench)

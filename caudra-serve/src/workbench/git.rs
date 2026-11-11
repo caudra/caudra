@@ -4,10 +4,12 @@ use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, Query, State};
+use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use caudra_diff::wire::{VERSION, content_hash};
 use caudra_files::fs::confined::{self, MAX_FILE_BYTES, Root};
 use caudra_files::fs::tree::GitMark;
 use caudra_files::scm::ops::{
@@ -20,9 +22,13 @@ use caudra_files::scm::repo::{
     LineStats, Ref, RefKind, Refs, Repo, Stash, Upstream,
 };
 use caudra_terminal_host::bounded_process::{ProcessGroups, run_apart};
-use http::StatusCode;
+use http::header::ETAG;
+use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
+use super::diffs::StructureKey;
+use super::files::not_modified;
 use super::{Access, ApiError, run};
 use crate::lifetime::Lifetime;
 use crate::node::NodeState;
@@ -34,10 +40,12 @@ const MAX_GRAPH_PAGE: usize = 200;
 /// How long a git operation holds the connection open: past
 /// [`ops::GIT_TIMEOUT`], so the reply reports git's own deadline.
 const GIT_LIFETIME: Duration = Duration::from_secs(125);
-const PATHS_REQUIRED: &str = "Provide between 1 and 1000 file paths";
+pub(super) const PATHS_REQUIRED: &str = "Provide between 1 and 1000 file paths";
 const NOT_ROOT: &str = "The repository must be rooted at this worktree";
 pub(super) const GRAPH_RANGE: &str =
     "Use a graph page size of 1 to 200 and an offset at most 10000";
+pub(super) const NO_TEXT_DIFF: &str = "A binary file has no text diff to preview";
+const PREVIEW_LIMITED: &str = "Too many diff previews for this worktree; retry shortly";
 pub(super) const REF_REQUIRED: &str = "Name the branch, remote branch or tag whose history to show";
 
 #[derive(Clone, Serialize, PartialEq, Eq)]
@@ -159,8 +167,6 @@ pub(super) struct DiffQuery {
     target: DiffTarget,
     revision: Option<String>,
     base: Option<String>,
-    #[serde(default)]
-    unified: bool,
 }
 
 #[derive(Serialize)]
@@ -171,7 +177,27 @@ pub(super) struct DiffReply {
     pub old: String,
     pub new: String,
     pub binary: bool,
-    pub unified: Option<String>,
+    /// The [`Structure`](caudra_diff::wire::Structure) of `old` to `new`,
+    /// `None` for a binary file.
+    pub structure: Option<Arc<RawValue>>,
+}
+
+/// A draft to diff against the old side of the target `query` names.
+#[derive(Deserialize)]
+pub(super) struct PreviewRequest {
+    #[serde(flatten)]
+    query: DiffQuery,
+    text: String,
+}
+
+/// Both sides of a diff, read and hashed. A binary side leaves both texts
+/// empty.
+struct Sides {
+    old: String,
+    new: String,
+    binary: bool,
+    old_hash: String,
+    new_hash: String,
 }
 
 #[derive(Deserialize)]
@@ -383,82 +409,162 @@ pub(super) async fn diff(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Query(query): Query<DiffQuery>,
-) -> Result<Json<DiffReply>, ApiError> {
-    run(state, id, Access::Read, move |root, _| {
-        if query.path.is_empty() {
-            return Err(ApiError::bad(PATHS_REQUIRED));
-        }
-        root.entry_path(&query.path, true)?;
-        if let Some(from) = &query.from {
-            root.entry_path(from, true)?;
-        }
-        let from = query.from.as_deref();
-        let before = from.unwrap_or(&query.path);
-        let repo = repository(root)?;
-        let (old, new) = match query.target {
-            DiffTarget::Working => {
-                let old = repo
-                    .indexed_file(before)?
-                    .map(|file| file.bytes)
-                    .unwrap_or_default();
-                let new = working_file(root, &query.path)?
-                    .map(|file| file.bytes)
-                    .unwrap_or_default();
-                (old, new)
-            }
-            DiffTarget::Staged => (
-                repo.head_bytes(before)?,
-                repo.indexed_file(&query.path)?
-                    .map(|file| file.bytes)
-                    .unwrap_or_default(),
-            ),
-            DiffTarget::Commit => repo.commit_bytes(
-                query
-                    .revision
-                    .as_deref()
-                    .ok_or_else(|| ApiError::bad("A commit revision is required"))?,
-                &query.path,
-                from,
-            )?,
-            DiffTarget::Range => repo.range_sides(
-                query
-                    .base
-                    .as_deref()
-                    .ok_or_else(|| ApiError::bad("A base revision is required"))?,
-                query.revision.as_deref().unwrap_or("HEAD"),
-                &query.path,
-                from,
-            )?,
-        };
-        if old.len() as u64 > MAX_FILE_BYTES || new.len() as u64 > MAX_FILE_BYTES {
-            return Err(confined::Error::TooLarge.into());
-        }
-        let binary = old.contains(&0)
-            || new.contains(&0)
-            || str::from_utf8(&old).is_err()
-            || str::from_utf8(&new).is_err();
-        let old = if binary {
-            String::new()
-        } else {
-            String::from_utf8(old).map_err(ApiError::bad)?
-        };
-        let new = if binary {
-            String::new()
-        } else {
-            String::from_utf8(new).map_err(ApiError::bad)?
-        };
-        let unified = (query.unified && !binary)
-            .then(|| caudra_diff::unified_text(&old, &new, "", &query.path));
-        Ok(Json(DiffReply {
-            from: query.from,
-            path: query.path,
-            old,
-            new,
-            binary,
-            unified,
-        }))
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let diffs = Arc::clone(&state.diffs);
+    let (query, sides) = run(state, id, Access::Read, move |root, _| {
+        let sides = read_sides(root, &query)?;
+        Ok((query, sides))
     })
-    .await
+    .await?;
+    let etag = etag(&query, &sides);
+    if not_modified(&headers, &etag) {
+        return Ok((StatusCode::NOT_MODIFIED, [(ETAG, etag)]).into_response());
+    }
+    let (structure, old, new) = match sides.binary {
+        true => (None, sides.old, sides.new),
+        false => {
+            let key = StructureKey {
+                old_hash: sides.old_hash,
+                new_hash: sides.new_hash,
+                path: query.path.clone(),
+            };
+            let (structure, old, new) = diffs.structure(key, sides.old, sides.new).await?;
+            (Some(structure), old, new)
+        }
+    };
+    let reply = DiffReply {
+        from: query.from,
+        path: query.path,
+        old,
+        new,
+        binary: sides.binary,
+        structure,
+    };
+    Ok(([(ETAG, etag)], Json(reply)).into_response())
+}
+
+/// Names one reply: both sides, the paths, and the structure's wire version,
+/// which can change between two servers a browser talks to.
+fn etag(query: &DiffQuery, sides: &Sides) -> String {
+    let identity = [
+        sides.old_hash.as_str(),
+        &sides.new_hash,
+        &query.path,
+        query.from.as_deref().unwrap_or_default(),
+    ]
+    .join("\0");
+    format!("\"{VERSION}-{}\"", content_hash(identity.as_bytes()))
+}
+
+/// The structure of a draft against the old side of a diff, for an editor
+/// that re-diffs while its document changes.
+pub(super) async fn preview(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Json(request): Json<PreviewRequest>,
+) -> Result<Json<Arc<RawValue>>, ApiError> {
+    if request.text.len() as u64 > MAX_FILE_BYTES {
+        return Err(confined::Error::TooLarge.into());
+    }
+    if request.text.contains('\0') {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            NO_TEXT_DIFF,
+        ));
+    }
+    let diffs = Arc::clone(&state.diffs);
+    let limiter = Arc::clone(&diffs);
+    let worktree = id.clone();
+    let (request, sides) = run(state, id, Access::Read, move |root, _| {
+        if !limiter.admit_preview(&worktree, Instant::now()) {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                PREVIEW_LIMITED,
+            ));
+        }
+        let sides = read_sides(root, &request.query)?;
+        Ok((request, sides))
+    })
+    .await?;
+    if sides.binary {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            NO_TEXT_DIFF,
+        ));
+    }
+    let key = StructureKey {
+        old_hash: sides.old_hash,
+        new_hash: content_hash(request.text.as_bytes()),
+        path: request.query.path,
+    };
+    let (structure, _, _) = diffs.structure(key, sides.old, request.text).await?;
+    Ok(Json(structure))
+}
+
+fn read_sides(root: &Root, query: &DiffQuery) -> Result<Sides, ApiError> {
+    if query.path.is_empty() {
+        return Err(ApiError::bad(PATHS_REQUIRED));
+    }
+    root.entry_path(&query.path, true)?;
+    if let Some(from) = &query.from {
+        root.entry_path(from, true)?;
+    }
+    let from = query.from.as_deref();
+    let before = from.unwrap_or(&query.path);
+    let repo = repository(root)?;
+    let (old, new) = match query.target {
+        DiffTarget::Working => {
+            let old = repo
+                .indexed_file(before)?
+                .map(|file| file.bytes)
+                .unwrap_or_default();
+            let new = working_file(root, &query.path)?
+                .map(|file| file.bytes)
+                .unwrap_or_default();
+            (old, new)
+        }
+        DiffTarget::Staged => (
+            repo.head_bytes(before)?,
+            repo.indexed_file(&query.path)?
+                .map(|file| file.bytes)
+                .unwrap_or_default(),
+        ),
+        DiffTarget::Commit => repo.commit_bytes(
+            query
+                .revision
+                .as_deref()
+                .ok_or_else(|| ApiError::bad("A commit revision is required"))?,
+            &query.path,
+            from,
+        )?,
+        DiffTarget::Range => repo.range_sides(
+            query
+                .base
+                .as_deref()
+                .ok_or_else(|| ApiError::bad("A base revision is required"))?,
+            query.revision.as_deref().unwrap_or("HEAD"),
+            &query.path,
+            from,
+        )?,
+    };
+    if old.len() as u64 > MAX_FILE_BYTES || new.len() as u64 > MAX_FILE_BYTES {
+        return Err(confined::Error::TooLarge.into());
+    }
+    let (old_hash, new_hash) = (content_hash(&old), content_hash(&new));
+    let texts = String::from_utf8(old)
+        .ok()
+        .zip(String::from_utf8(new).ok())
+        .filter(|(old, new)| !old.contains('\0') && !new.contains('\0'));
+    let binary = texts.is_none();
+    let (old, new) = texts.unwrap_or_default();
+    Ok(Sides {
+        old,
+        new,
+        binary,
+        old_hash,
+        new_hash,
+    })
 }
 
 enum Mutation {
