@@ -1,4 +1,6 @@
-import { useEffect, useSyncExternalStore } from "react"
+import { useEffect } from "react"
+
+import { choiceSetting } from "@/lib/choice-setting"
 
 export const THEMES = [
   ["light", "Light"],
@@ -8,38 +10,14 @@ export const THEMES = [
 export type Theme = (typeof THEMES)[number][0]
 export const THEME_KEY = "caudra-theme"
 
-const listeners = new Set<() => void>()
-let chosen: Theme | null = null
+const theme = choiceSetting<Theme>(
+  THEME_KEY,
+  THEMES.map(([value]) => value),
+  "system"
+)
 
-function savedTheme(): Theme {
-  try {
-    const saved = localStorage.getItem(THEME_KEY)
-    return saved === "dark" || saved === "light" ? saved : "system"
-  } catch {
-    return "system"
-  }
-}
-
-function subscribe(listener: () => void) {
-  listeners.add(listener)
-  return () => void listeners.delete(listener)
-}
-
-const theme = () => (chosen ??= savedTheme())
-
-export function setTheme(next: Theme) {
-  chosen = next
-  try {
-    localStorage.setItem(THEME_KEY, next)
-  } catch {
-    // The current page can still change theme.
-  }
-  for (const listener of listeners) listener()
-}
-
-export function useTheme(): Theme {
-  return useSyncExternalStore(subscribe, theme, theme)
-}
+export const setTheme = theme.set
+export const useTheme = theme.use
 
 /** Shows the page in the chosen theme, following the system's while that is the choice. */
 export function useAppliedTheme() {

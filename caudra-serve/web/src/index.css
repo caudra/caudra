@@ -214,3 +214,11 @@ button, [role="button"] { touch-action: manipulation; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
 }
+
+/* Set by useAppliedEffects where a blur would be painted on the CPU every frame. */
+[data-reduced-effects] :is([data-slot="dialog-overlay"], [data-slot="alert-dialog-overlay"], [data-slot="sheet-overlay"]) {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background-color: rgb(0 0 0 / 0.4);
+}
+[data-reduced-effects] *, [data-reduced-effects] *::before, [data-reduced-effects] *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }

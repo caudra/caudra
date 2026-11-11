@@ -1,5 +1,6 @@
 import { Brand } from "@/components/brand"
 import { ConnectionBanner } from "@/components/connection-banner"
+import { useAppliedEffects } from "@/components/effects"
 import { NewSessionButton, SearchEverythingButton, SidebarToggle } from "@/components/shell"
 import { Shortcuts } from "@/components/shortcuts"
 import { useAppliedTheme } from "@/components/theme"
@@ -15,6 +16,7 @@ const PHONE_TOAST_OFFSET = { bottom: "calc(4.5rem + env(safe-area-inset-bottom))
 export function App() {
   useVisualViewport()
   useAppliedTheme()
+  useAppliedEffects()
   const phone = usePhoneLayout()
   return (
     <TooltipProvider>

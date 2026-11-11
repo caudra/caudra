@@ -1,6 +1,7 @@
 import { useRef } from "react"
 import { KeyboardIcon, MonitorSmartphoneIcon, NetworkIcon, SettingsIcon } from "lucide-react"
 
+import { EFFECTS, setEffects, useEffects, type Effects } from "@/components/effects"
 import { useShell, type Shell } from "@/components/shell"
 import { setTheme, THEMES, useTheme, type Theme } from "@/components/theme"
 import { Button } from "@/components/ui/button"
@@ -33,6 +34,7 @@ export function settingsActions(shell: Shell, online: boolean): PaletteAction[] 
         ]
       : []),
     ...THEMES.map(([theme, label]) => ({ id: `theme-${theme}`, label: `Theme: ${label}`, run: () => setTheme(theme) })),
+    ...EFFECTS.map(([effects, label]) => ({ id: `effects-${effects}`, label: `Effects: ${label}`, run: () => setEffects(effects) })),
   ]
 }
 
@@ -43,6 +45,7 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
   const online = useApp((state) => state.connection === "online")
   const version = useApp(serverVersion)
   const theme = useTheme()
+  const effects = useEffects()
   const opening = useRef(false)
   const opens = (dialog: () => void) => () => {
     opening.current = true
@@ -87,6 +90,15 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
         <DropdownMenuLabel>Theme</DropdownMenuLabel>
         <DropdownMenuRadioGroup aria-label="Theme" value={theme} onValueChange={(value) => setTheme(value as Theme)}>
           {THEMES.map(([value, label]) => (
+            <DropdownMenuRadioItem key={value} value={value}>
+              {label}
+            </DropdownMenuRadioItem>
+          ))}
+        </DropdownMenuRadioGroup>
+        <DropdownMenuSeparator />
+        <DropdownMenuLabel>Effects</DropdownMenuLabel>
+        <DropdownMenuRadioGroup aria-label="Effects" value={effects} onValueChange={(value) => setEffects(value as Effects)}>
+          {EFFECTS.map(([value, label]) => (
             <DropdownMenuRadioItem key={value} value={value}>
               {label}
             </DropdownMenuRadioItem>

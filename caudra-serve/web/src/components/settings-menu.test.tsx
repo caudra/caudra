@@ -3,6 +3,7 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { EFFECTS_KEY, REDUCED_EFFECTS, setEffects, useAppliedEffects } from "@/components/effects"
 import { SettingsMenu, settingsActions, SETTINGS } from "@/components/settings-menu"
 import type { Shell } from "@/components/shell"
 import { Shortcuts } from "@/components/shortcuts"
@@ -35,10 +36,14 @@ afterEach(() => {
   act(() => setTheme("system"))
   localStorage.removeItem(THEME_KEY)
   document.documentElement.classList.remove(DARK_CLASS)
+  act(() => setEffects("auto"))
+  localStorage.removeItem(EFFECTS_KEY)
+  document.documentElement.removeAttribute(REDUCED_EFFECTS)
 })
 
 function Page() {
   useAppliedTheme()
+  useAppliedEffects()
   return (
     <Shortcuts>
       <SettingsMenu />
@@ -129,6 +134,21 @@ test("picking a theme saves it and shows the page in it", async () => {
   expect(menuItem(DARK).getAttribute("aria-checked")).toBe("true")
 })
 
+test("picking effects saves them, and Full keeps blurs and animations on a browser without a GPU", async () => {
+  await mount("online")
+  await openMenu()
+  expect(menuItem("Auto").getAttribute("aria-checked")).toBe("true")
+
+  await select(menuItem("Reduced"))
+  expect(localStorage.getItem(EFFECTS_KEY)).toBe("reduced")
+  expect(document.documentElement.hasAttribute(REDUCED_EFFECTS)).toBe(true)
+
+  await openMenu()
+  await select(menuItem("Full"))
+  expect(localStorage.getItem(EFFECTS_KEY)).toBe("full")
+  expect(document.documentElement.hasAttribute(REDUCED_EFFECTS)).toBe(false)
+})
+
 test.each([DEVICES, NODES])("%s opens its sheet, which returns the keyboard to the settings button", async (title) => {
   await mount("online")
   await openMenu()
@@ -153,15 +173,18 @@ test("a server out of reach greys out Devices and Nodes, in the menu and the pal
   expect(menuItem("Keyboard shortcuts").hasAttribute("data-disabled")).toBe(false)
 })
 
-test("the palette opens Devices and Nodes only while the server answers, and sets the theme", () => {
+test("the palette opens Devices and Nodes only while the server answers, and sets the theme and effects", () => {
   const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openNodes: mock() }
   const labels = (online: boolean) => settingsActions(shell, online).map((action) => action.label)
-  const themes = ["Theme: Light", "Theme: Dark", "Theme: System"]
+  const page = ["Theme: Light", "Theme: Dark", "Theme: System", "Effects: Auto", "Effects: Full", "Effects: Reduced"]
+  const run = (label: string) => settingsActions(shell, false).find((action) => action.label === label)!.run()
 
-  expect(labels(true)).toEqual(["Open Devices", "Open Nodes", ...themes])
-  expect(labels(false)).toEqual(themes)
+  expect(labels(true)).toEqual(["Open Devices", "Open Nodes", ...page])
+  expect(labels(false)).toEqual(page)
   settingsActions(shell, true).find((action) => action.label === "Open Nodes")!.run()
   expect(shell.openNodes).toHaveBeenCalledTimes(1)
-  settingsActions(shell, false).find((action) => action.label === "Theme: Dark")!.run()
+  run("Theme: Dark")
   expect(localStorage.getItem(THEME_KEY)).toBe("dark")
+  run("Effects: Reduced")
+  expect(localStorage.getItem(EFFECTS_KEY)).toBe("reduced")
 })
