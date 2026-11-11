@@ -3,6 +3,7 @@ import {
   BrushCleaningIcon,
   EraserIcon,
   HashIcon,
+  HighlighterIcon,
   KeyboardIcon,
   MousePointer2Icon,
   MoveUpRightIcon,
@@ -60,11 +61,14 @@ function KeyHint({ keys }: { keys: string }) {
 function ActionButton({
   action,
   run,
+  pressed,
   children
 }: {
   action: EditorAction
   /** Absent while there is nothing to act on. */
   run?: () => void
+  /** Set for a toggle. */
+  pressed?: boolean
   children: ReactNode
 }) {
   return (
@@ -73,6 +77,7 @@ function ActionButton({
       size="icon"
       className="annotate-button"
       aria-label={editorKey(action).label}
+      aria-pressed={pressed}
       aria-keyshortcuts={ariaKeys(action, MAC)}
       title={keyTitle(action, MAC)}
       disabled={!run}
@@ -89,6 +94,9 @@ export type ToolbarProps = {
   onTool: (tool: EditorTool) => void
   style: MarkStyle
   onStyle: (update: Partial<MarkStyle>) => void
+  /** Whether boxes take a highlight fill. */
+  fill: boolean
+  onFill: () => void
   /** Whether Q, W, E and R pick a color now. */
   picking: boolean
   onUndo?: () => void
@@ -107,6 +115,8 @@ export function Toolbar({
   onTool,
   style,
   onStyle,
+  fill,
+  onFill,
   picking,
   onUndo,
   onRedo,
@@ -177,6 +187,9 @@ export function Toolbar({
           </DropdownMenuRadioGroup>
         </DropdownMenuContent>
       </DropdownMenu>
+      <ActionButton action="fill" run={onFill} pressed={fill}>
+        <HighlighterIcon />
+      </ActionButton>
       <ActionButton action="undo" run={onUndo}>
         <Undo2Icon />
       </ActionButton>

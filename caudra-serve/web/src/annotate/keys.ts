@@ -57,6 +57,7 @@ export const EDITOR_KEYS = [
   { id: "tool-eraser", label: "Eraser", group: "Tools", keys: ["e", "0"] },
   { id: "constrain", label: "Square box, 15° arrow, straight move", group: "Tools", keys: ["shift+drag"] },
   { id: "pick-color", label: "Color: press S, then Q, W, E or R", group: "Style", keys: ["s"] },
+  { id: "fill", label: "Highlight fill", group: "Style", keys: ["g"] },
   { id: "size-down", label: "Smaller", group: "Style", keys: ["mod+shift+<"] },
   { id: "size-up", label: "Larger", group: "Style", keys: ["mod+shift+>"] },
   { id: "undo", label: "Undo", group: "Edit", keys: ["mod+z"] },

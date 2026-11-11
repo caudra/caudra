@@ -280,6 +280,20 @@ test("the eraser takes every mark a drag touches in one step, and markers count 
   expect(view.confirmed()).toEqual([marker(1), marker(2), marker(3)])
 })
 
+test("G and the fill button highlight new boxes and the selected ones", async () => {
+  const view = await mount()
+  view.click(view.button("Rectangle"))
+  view.key(view.canvas, { key: "g", code: "KeyG" })
+  expect(view.button("Highlight fill").getAttribute("aria-pressed")).toBe("true")
+  view.drag([70, 70], [120, 120])
+  const box: Mark = { kind: "rect", color: "red", size: "medium", x: 100, y: 100, width: 100, height: 100 }
+  expect(view.confirmed()).toEqual([{ ...box, fill: true }])
+  view.click(view.button("Select"))
+  view.drag([95, 95], [95, 95])
+  view.click(view.button("Highlight fill"))
+  expect(view.confirmed()).toEqual([box])
+})
+
 test("tool keys switch tools", async () => {
   const view = await mount()
   const pressed = () => document.querySelector('[aria-label="Tools"] [aria-pressed="true"]')?.getAttribute("aria-label")

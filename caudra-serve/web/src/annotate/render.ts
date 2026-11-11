@@ -30,6 +30,8 @@ const SELECTION_FILL = "rgba(255, 255, 255, 0.15)"
 const SELECTION_LINE_RADII = 0.3
 const SELECTION_DASH_RADII = 1
 const ERASED_ALPHA = 0.3
+/** How strongly a highlighted box tints what it covers. */
+const HIGHLIGHT_ALPHA = 0.25
 
 /** An image as the composer holds it: base64 data and its type. */
 export type Picture = { mimeType: string; data: string }
@@ -119,6 +121,13 @@ export function drawMarks(context: CanvasRenderingContext2D, list: Mark[], image
         break
       }
       case "rect":
+        if (mark.fill) {
+          context.save()
+          context.globalAlpha *= HIGHLIGHT_ALPHA
+          context.shadowColor = "transparent"
+          context.fillRect(mark.x, mark.y, mark.width, mark.height)
+          context.restore()
+        }
         context.strokeRect(mark.x, mark.y, mark.width, mark.height)
         break
       case "pen": {

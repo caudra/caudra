@@ -23,6 +23,7 @@ import {
   removeMarks,
   spanned,
   straight,
+  withFill,
   type Grab,
   type Mark,
   type MarkStyle,
@@ -91,6 +92,7 @@ export type EditorProps = {
 export default function AnnotateEditor({ title, image, initial, confirmLabel, onConfirm, onCancel }: EditorProps) {
   const [tool, setTool] = useState<EditorTool>("arrow")
   const [style, setStyle] = useState<MarkStyle>({ color: "red", size: "medium" })
+  const [fill, setFill] = useState(false)
   const [changes, setChanges] = useState(() => startHistory(initial))
   const [selected, setSelected] = useState<number[]>([])
   const [gesture, setGesture] = useState<Gesture | null>(null)
@@ -222,6 +224,12 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
     const next = list.map((mark, index) => (selected.includes(index) ? { ...mark, ...update } : mark))
     if (next.some((mark, index) => mark.color !== list[index].color || mark.size !== list[index].size)) change(next)
   }
+  /** Turns the highlight fill of new boxes, and of the selected boxes, on or off. */
+  const toggleFill = () => {
+    setFill(!fill)
+    const boxes = selected.filter((index) => list[index].kind === "rect")
+    if (boxes.length) change(list.map((mark, index) => (boxes.includes(index) ? withFill(mark, !fill) : mark)))
+  }
   const resize = (step: number) => {
     const size = SIZES[Math.min(SIZES.length - 1, Math.max(0, SIZES.indexOf(style.size) + step))]
     restyle({ size })
@@ -252,6 +260,8 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
     switch (action) {
       case "pick-color":
         return setPicking(true)
+      case "fill":
+        return toggleFill()
       case "size-down":
         return resize(-1)
       case "size-up":
@@ -325,6 +335,8 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
           onTool={choose}
           style={style}
           onStyle={restyle}
+          fill={fill}
+          onFill={toggleFill}
           picking={picking}
           onUndo={canUndo(changes) || typing ? stepBack : undefined}
           onRedo={canRedo(changes) ? stepForward : undefined}
@@ -387,7 +399,9 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
                   const picked = held ? selected : event.shiftKey ? [...selected, grab.index] : [grab.index]
                   const deselect = event.shiftKey && held && grab.handle === "move"
                   setSelected(picked)
-                  setStyle({ color: list[grab.index].color, size: list[grab.index].size })
+                  const mark = list[grab.index]
+                  setStyle({ color: mark.color, size: mark.size })
+                  if (mark.kind === "rect") setFill(!!mark.fill)
                   setGesture({ kind: "drag", id, from: point, to: point, grab, indices: picked, constrained: false, deselect })
                 } else if (tool === "eraser") {
                   event.currentTarget.setPointerCapture(id)
@@ -397,7 +411,7 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
                 else if (list.length >= MAX_MARKS) toast.error(TOO_MANY_MARKS)
                 else {
                   event.currentTarget.setPointerCapture(id)
-                  setGesture({ kind: "draw", id, from: point, mark: beginMark(tool, style, point) })
+                  setGesture({ kind: "draw", id, from: point, mark: beginMark(tool, style, point, fill) })
                 }
               }}
               onPointerMove={(event) => {

@@ -41,7 +41,7 @@ export type Point = { x: number; y: number }
 export type Box = { x: number; y: number; width: number; height: number }
 export type Mark = MarkStyle & (
   | { kind: "arrow"; from: Point; to: Point }
-  | ({ kind: "rect" } & Box)
+  | ({ kind: "rect"; fill?: boolean } & Box)
   | { kind: "pen"; points: Point[] }
   | { kind: "text"; at: Point; text: string }
   | { kind: "marker"; at: Point; n: number }
@@ -81,15 +81,23 @@ export function addPenPoint(points: Point[], point: Point): Point[] {
   return [...points, point]
 }
 
-export function beginMark(tool: DragTool, style: MarkStyle, at: Point): Mark {
+/** A new mark at `at`. Only a box takes `fill`. */
+export function beginMark(tool: DragTool, style: MarkStyle, at: Point, fill = false): Mark {
   switch (tool) {
     case "arrow":
       return { kind: "arrow", ...style, from: at, to: at }
     case "rect":
-      return { kind: "rect", ...style, ...at, width: 0, height: 0 }
+      return withFill({ kind: "rect", ...style, ...at, width: 0, height: 0 }, fill)
     case "pen":
       return { kind: "pen", ...style, points: [at] }
   }
+}
+
+/** `mark` with its highlight fill on or off. Only a box has one. */
+export function withFill(mark: Mark, fill: boolean): Mark {
+  if (mark.kind !== "rect") return mark
+  const { fill: _, ...empty } = mark
+  return fill ? { ...empty, fill } : empty
 }
 
 /** Where a drag from `from` to `to` ends with Shift held: a box turns square on its longer side, and
@@ -236,6 +244,13 @@ function pathDistance(point: Point, path: Point[]) {
   return Math.min(...path.map((to, index) => segmentDistance(point, path[Math.max(0, index - 1)], to)))
 }
 
+const grown = (box: Box, by: number): Box => ({
+  x: box.x - by,
+  y: box.y - by,
+  width: box.width + by * 2,
+  height: box.height + by * 2
+})
+
 function hits(mark: Mark, point: Point, reach: number, image: Size, measure: Measure) {
   const { stroke, head, marker, font } = markSize(image, mark.size)
   const line = reach + stroke
@@ -243,20 +258,21 @@ function hits(mark: Mark, point: Point, reach: number, image: Size, measure: Mea
     case "arrow":
       return segmentDistance(point, mark.from, mark.to) <= line || distance(point, mark.to) <= head + reach
     case "rect":
-      return pathDistance(point, [...CORNERS, "nw" as const].map((which) => corner(mark, which))) <= line
+      return mark.fill
+        ? contains(grown(mark, line), point)
+        : pathDistance(point, [...CORNERS, "nw" as const].map((which) => corner(mark, which))) <= line
     case "pen":
       return pathDistance(point, mark.points) <= line
-    case "text": {
-      const box = labelBox(mark.at, mark.text, font, measure)
-      return contains({ x: box.x - reach, y: box.y - reach, width: box.width + reach * 2, height: box.height + reach * 2 }, point)
-    }
+    case "text":
+      return contains(grown(labelBox(mark.at, mark.text, font, measure), reach), point)
     case "marker":
       return distance(point, mark.at) <= marker + reach
   }
 }
 
 /** What a press at `point` takes hold of: a handle of the selected mark first, else the topmost
- * mark within `reach` image pixels. A box is held by its edge, so marks inside it stay reachable. */
+ * mark within `reach` image pixels. An empty box is held by its edge, so marks inside it stay
+ * reachable, and a filled one anywhere on it. */
 export function grabAt(
   list: Mark[],
   selected: number | null,
@@ -433,7 +449,7 @@ function markText(mark: Mark): [string, string] {
     case "arrow":
       return [`arrow from ${at(mark.from)} to ${at(mark.to)}`, "pointing at"]
     case "rect":
-      return [`rectangle ${size(mark)} at ${at(mark)}`, "around"]
+      return [`${mark.fill ? "highlighted " : ""}rectangle ${size(mark)} at ${at(mark)}`, "around"]
     case "pen":
       return [`pen stroke within ${size(bounds(mark))} at ${at(bounds(mark))}`, "around"]
     case "text":

@@ -20,6 +20,7 @@ import {
   nextMarker,
   removeMarks,
   straight,
+  withFill,
   type Box,
   type Grab,
   type Handle,
@@ -172,6 +173,13 @@ describe("select", () => {
     expect(duplicateMarks([edge], [0], 10, SIZE).list[1]).toEqual({ ...edge, y: box.y + 10 })
   })
 
+  test("a filled box is held anywhere inside, and an empty one only by its edge", () => {
+    const inside = { x: 200, y: 150 }
+    expect(grabAt([withFill(box, true)], null, inside, REACH, SIZE, measure)).toEqual({ index: 0, handle: "move" })
+    expect(grabAt([box], null, inside, REACH, SIZE, measure)).toBeNull()
+    expect(withFill(withFill(box, true), false)).toEqual(box)
+  })
+
   test("an eraser drag catches a thin stroke it crosses between its ends, and nothing it misses", () => {
     const stroke: Mark = { kind: "pen", color: "red", size: "small", points: [{ x: 500, y: 0 }, { x: 500, y: 800 }] }
     expect(marksAlong([box, stroke], { x: 400, y: 400 }, { x: 600, y: 400 }, REACH, SIZE, measure)).toEqual([1])
@@ -218,6 +226,11 @@ describe("description", () => {
       "a rectangle names the element it covers best",
       { kind: "rect", color: "blue", size: "medium", x: 90, y: 95, width: 420, height: 310 },
       "- blue rectangle 420×310 at (90, 95), around <div> .card"
+    ],
+    [
+      "a highlight says so",
+      { kind: "rect", color: "yellow", size: "medium", x: 110, y: 330, width: 100, height: 50, fill: true },
+      `- yellow highlighted rectangle 100×50 at (110, 330), around <button> .save "Save"`
     ],
     [
       "a marker names the element it sits on",
