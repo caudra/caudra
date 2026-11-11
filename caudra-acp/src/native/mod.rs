@@ -18,8 +18,8 @@ pub use host::{
 };
 pub(crate) use intents::NodeSession;
 pub use intents::{
-    BUFFER_ACTION_INTENT, FORK_ADOPTION_INTENT, IMAGE_NOT_HELD, LOCAL_ON_REMOTE, NOT_ON_HOST,
-    NodeIntents, REMOTE_ON_LOCAL, UNRESOLVED_INTENT,
+    BUFFER_ACTION_INTENT, FORK_ADOPTION_INTENT, HostLua, IMAGE_NOT_HELD, LOCAL_ON_REMOTE,
+    NO_HOST_LUA, NOT_ON_HOST, NodeIntents, REMOTE_ON_LOCAL,
 };
 pub use ledger::{OperationLedger, Settled};
 pub use rpc::{

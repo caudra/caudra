@@ -1,9 +1,13 @@
 use std::env;
+use std::future::ready;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use caudra_acp::{AcpAccounts, AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver};
+use caudra_acp::native::{FORK_ADOPTION_INTENT, Resolving};
+use caudra_acp::{
+    AcpAccounts, AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, HostLua,
+};
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 
@@ -11,15 +15,17 @@ use caudra_agent::headless;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::session::changes::ChangeStores;
+use caudra_agent::session::control::ForkedSession;
 use caudra_agent::tools::ToolRegistry;
 use caudra_config::{
     BrowserConfig, FeatureFlags, LinkConfig, ProviderConfig, ServeConfig, WorktreesConfig,
     load_permissions,
 };
-use caudra_lua::PluginHost;
+use caudra_lua::{EventHandle, PluginHost};
 use caudra_providers::Timeouts;
 use caudra_providers::model::Model;
 use caudra_providers::provider::available_model_specs;
+use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::StoredMode;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{EphemeralRoot, StateDir, hold_instance};
@@ -29,6 +35,10 @@ use super::workcell_runtime::WorkcellRuntime;
 use crate::cli::{Cli, WorkcellSelectorArgs};
 use crate::setup::{self, LoggingGuard};
 use crate::startup::Startup;
+
+/// Why a host with no front end refuses a fork a controller across a link asked for, after
+/// the intent's name.
+const NO_FORK_FRONT_END: &str = "needs a front end on the host to open the fork in";
 
 struct SessionResources {
     plugin_host: Option<PluginHost>,
@@ -49,6 +59,23 @@ impl Drop for SessionResources {
         if let Err(error) = self.shutdown() {
             tracing::error!(%error, "ACP plugin shutdown failed");
         }
+    }
+}
+
+/// The Lua of one session `caudra acp` or `caudra serve` runs, which clicks the buffers its
+/// tools show. Such a host has no front end to open a fork in.
+struct SessionLua(EventHandle);
+
+impl HostLua for SessionLua {
+    fn click(&self, buffer_id: u64, row: usize) -> Resolving<bool> {
+        let lua = self.0.clone();
+        Box::pin(async move { Ok(lua.click_buffer(buffer_id, row).await) })
+    }
+
+    fn adopt_fork(&self, _: ForkedSession) -> Resolving<CaudraId> {
+        Box::pin(ready(Err(format!(
+            "{FORK_ADOPTION_INTENT} {NO_FORK_FRONT_END}"
+        ))))
     }
 }
 
@@ -179,6 +206,9 @@ fn runtime_resolver(
                             .event_handle()
                             .collect_prompt_slots(&config.agent),
                     ),
+                    host_lua: runs_lua.then(|| {
+                        Arc::new(SessionLua(plugin_host.event_handle())) as Arc<dyn HostLua>
+                    }),
                     prompt_profiles: Arc::new(PromptProfileCatalog::discover_user(
                         config.agent.builtin_skills.pstack,
                     )),

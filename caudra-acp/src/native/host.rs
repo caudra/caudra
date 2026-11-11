@@ -64,7 +64,7 @@ pub trait HostIntents: Send + Sync {
     fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId>;
     /// Runs `action` of the live buffer `buffer_id` at `row`. False when the host knows no
     /// such buffer or action.
-    fn buffer_action(&self, buffer_id: u64, action: &str, row: usize) -> Result<bool, String>;
+    fn buffer_action(&self, buffer_id: u64, action: &str, row: usize) -> Resolving<bool>;
 }
 
 /// What a link answers a [`WireRead`] from: what it holds for the attachment, never the
@@ -594,10 +594,7 @@ impl HostRpc {
                 action,
                 row,
             } => {
-                let value = self
-                    .intents
-                    .buffer_action(buffer_id, &action, row)
-                    .map_err(|message| WireControlError::Refused { message })?;
+                let value = resolved(self.intents.buffer_action(buffer_id, &action, row)).await?;
                 Box::pin(future::ready(Ok(WireOutcome::Flag { value })))
             }
             WireOperation::ControllerHold { hold } => {
@@ -1307,8 +1304,8 @@ mod tests {
             ready(Err(NO_FORK.into()))
         }
 
-        fn buffer_action(&self, buffer_id: u64, _: &str, _: usize) -> Result<bool, String> {
-            Ok(buffer_id == KNOWN_BUFFER)
+        fn buffer_action(&self, buffer_id: u64, _: &str, _: usize) -> Resolving<bool> {
+            ready(Ok(buffer_id == KNOWN_BUFFER))
         }
     }
 

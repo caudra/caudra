@@ -1378,7 +1378,15 @@ impl Starter<'_> {
             pending,
             outbound,
             remote,
-            runtime: SessionView::from(&runtime),
+            runtime: SessionView {
+                host_lua: self
+                    .ctx
+                    .tab
+                    .as_ref()
+                    .and_then(|tab| tab.host_lua.clone())
+                    .or_else(|| runtime.host_lua.clone()),
+                ..SessionView::from(&runtime)
+            },
             model_policy: Arc::clone(&self.ctx.params.model_policy),
             btw: Btw::default(),
         };

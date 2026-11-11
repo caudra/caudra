@@ -262,6 +262,13 @@ pub enum Request {
         /// `row`) instead of dropping the click.
         fallback: Option<Box<ClickFallback>>,
     },
+    /// Clicks the live or warm buf `buffer_id` as [`Request::ClickTool`] clicks its tool's,
+    /// answering whether a handler took it.
+    ClickBuffer {
+        buffer_id: u64,
+        row: usize,
+        reply: flume::Sender<bool>,
+    },
     RunKeybindCallback {
         id: u64,
         /// The directory of the session the key was pressed in.
@@ -2139,6 +2146,24 @@ impl LuaRuntime {
         self.warm_tools.borrow_mut().retain(|w| w.id != tool_use_id);
     }
 
+    /// The live or warm tool whose root buf is `buffer_id`, by its call id.
+    fn holder_of(&self, buffer_id: u64) -> Option<(String, TaskHandle)> {
+        let holds =
+            |handle: &TaskHandle| resolve_root_buf(handle).is_some_and(|buf| buf.id() == buffer_id);
+        self.live_tasks
+            .borrow()
+            .iter()
+            .find(|(_, handle)| holds(handle))
+            .map(|(id, handle)| (id.clone(), Arc::clone(handle)))
+            .or_else(|| {
+                self.warm_tools
+                    .borrow()
+                    .iter()
+                    .find(|warm| holds(&warm.handle))
+                    .map(|warm| (warm.id.clone(), Arc::clone(&warm.handle)))
+            })
+    }
+
     async fn compute_permission_scopes(
         &self,
         plugin: &str,
@@ -2445,6 +2470,41 @@ async fn run_inline_tasks(lua: &Lua, scope: &TaskScope) {
 /// Spawns one restore item as a gated task. The restore supersedes any
 /// warm click handle, so evict it first: a later click must not resurface
 /// the stale view.
+/// Runs the click handler of `handle`'s root buf at `row` behind the in-flight gate. False
+/// when its buf has no handler.
+fn spawn_click(
+    ex: &Rc<smol::LocalExecutor<'_>>,
+    gate: &Rc<InflightGate>,
+    rt: &LuaRuntime,
+    tool_use_id: String,
+    handle: TaskHandle,
+    row: usize,
+) -> bool {
+    let Some(func) =
+        resolve_root_buf(&handle).and_then(|root| crate::api::ui::buf::click_fn(&root))
+    else {
+        return false;
+    };
+    let lua = rt.lua.clone();
+    let g = Rc::clone(gate);
+    let arg = match rt.lua.create_table() {
+        Ok(t) => {
+            let _ = t.set("row", row);
+            LuaValue::Table(t)
+        }
+        Err(_) => LuaValue::Nil,
+    };
+    ex.spawn(async move {
+        let _gate_guard = g.acquire().await;
+        let call = ScopedFuture::new(lua.clone(), handle, func.call_async::<()>(arg));
+        if let Err(e) = call.await {
+            tracing::warn!(tool_use_id, error = %e, "live click failed");
+        }
+    })
+    .detach();
+    true
+}
+
 fn spawn_restore(
     ex: &Rc<smol::LocalExecutor<'_>>,
     gate: &Rc<InflightGate>,
@@ -3170,41 +3230,31 @@ pub fn spawn(
                                         .find(|w| w.id == tool_use_id)
                                         .map(|w| Arc::clone(&w.handle))
                                 });
-                            let func = handle
-                                .as_ref()
-                                .and_then(resolve_root_buf)
-                                .and_then(|root| crate::api::ui::buf::click_fn(&root));
-                            let (Some(handle), Some(func)) = (handle, func) else {
-                                // No handle, or a buf without a click handler
-                                // (some plugins wire clicks only in restore):
-                                // either way the fallback restore serves it.
-                                if let Some(fb) = fallback {
-                                    spawn_restore(
-                                        &ex, &gate, &restores, &rt, fb.item, fb.event_tx,
-                                    );
-                                } else {
+                            let clicked = handle.is_some_and(|handle| {
+                                spawn_click(&ex, &gate, &rt, tool_use_id.clone(), handle, row)
+                            });
+                            // No handle, or a buf without a click handler (some
+                            // plugins wire clicks only in restore): either way the
+                            // fallback restore serves it.
+                            match fallback {
+                                Some(fb) if !clicked => spawn_restore(
+                                    &ex, &gate, &restores, &rt, fb.item, fb.event_tx,
+                                ),
+                                None if !clicked => {
                                     tracing::debug!(tool_use_id, "unhandled click ignored");
                                 }
-                                continue;
-                            };
-                            let lua = rt.lua.clone();
-                            let g = Rc::clone(&gate);
-                            let arg = match rt.lua.create_table() {
-                                Ok(t) => {
-                                    let _ = t.set("row", row);
-                                    LuaValue::Table(t)
-                                }
-                                Err(_) => LuaValue::Nil,
-                            };
-                            ex.spawn(async move {
-                                let _gate_guard = g.acquire().await;
-                                let call =
-                                    ScopedFuture::new(lua.clone(), handle, func.call_async::<()>(arg));
-                                if let Err(e) = call.await {
-                                    tracing::warn!(tool_use_id, error = %e, "live click failed");
-                                }
-                            })
-                            .detach();
+                                _ => {}
+                            }
+                        }
+                        Request::ClickBuffer {
+                            buffer_id,
+                            row,
+                            reply,
+                        } => {
+                            let clicked = rt.holder_of(buffer_id).is_some_and(|(tool_use_id, handle)| {
+                                spawn_click(&ex, &gate, &rt, tool_use_id, handle, row)
+                            });
+                            let _ = reply.send(clicked);
                         }
                         Request::FireAutocmd {
                             event,

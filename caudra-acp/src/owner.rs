@@ -37,7 +37,7 @@ use flume::{Receiver, WeakSender};
 use smol::{Timer, future};
 
 use crate::lifecycle::LeaseRelease;
-use crate::native::NodeIntents;
+use crate::native::{HostLua, NodeIntents};
 use crate::server::Incoming;
 use crate::session::SessionState;
 use crate::{AcpRuntime, AcpRuntimeGuard};
@@ -52,6 +52,8 @@ pub struct SessionView {
     pub workspace_session: Option<WorkspaceSession>,
     pub local_documents: Option<Arc<LocalDocumentStore>>,
     pub prompt_profiles: Arc<PromptProfileCatalog>,
+    /// Runs what only the host's own Lua runs for a controller across a link.
+    pub host_lua: Option<Arc<dyn HostLua>>,
 }
 
 impl From<&AcpRuntime> for SessionView {
@@ -62,6 +64,7 @@ impl From<&AcpRuntime> for SessionView {
             workspace_session: runtime.workspace_session.clone(),
             local_documents: runtime.local_documents.clone(),
             prompt_profiles: Arc::clone(&runtime.prompt_profiles),
+            host_lua: runtime.host_lua.clone(),
         }
     }
 }

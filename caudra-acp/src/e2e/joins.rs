@@ -12,7 +12,7 @@ use caudra_agent::native::{
 };
 use caudra_agent::session::changes::{ChangeServiceFactory, ChangeStores};
 use caudra_agent::session::choice::ModelChoice;
-use caudra_agent::session::control::{ControlError, ControlReply, SessionCommand};
+use caudra_agent::session::control::{ControlError, ControlReply, ForkedSession, SessionCommand};
 use caudra_agent::session::{
     NativeSubscription, SessionEvents, SessionSelection, SessionStateChange,
 };
@@ -36,9 +36,9 @@ use crate::errors::NOT_SERVED;
 use crate::lifecycle::STOP_WITHIN;
 use crate::locked;
 use crate::native::{
-    BUFFER_ACTION_INTENT, LinkControllers, NativeLink, OperationId, UNRESOLVED_INTENT,
-    WireChannelFrame, WireChunk, WireControlError, WireOperation, WireOutcome, WirePrompt,
-    WireQuery, WireRead, WireRequest, WireResult, read_frame, write_frame,
+    BUFFER_ACTION_INTENT, HostLua, LinkControllers, NO_HOST_LUA, NativeLink, OperationId,
+    Resolving, WireChannelFrame, WireChunk, WireControlError, WireOperation, WireOutcome,
+    WirePrompt, WireQuery, WireRead, WireRequest, WireResult, read_frame, write_frame,
 };
 use crate::owner::NativeAttachment;
 use crate::policy::{ABOVE_CAP, ConnectionPolicy, PolicySource, RemotePolicy};
@@ -73,6 +73,9 @@ const NEVER_ANSWERED: &str = "the session answered its front end's command";
 const NO_SELECTION: &str = "the session announces a pick to every controller";
 const THINKING_OFF: &str = "off";
 const TASK: &str = "toolu_absent";
+const CLICKED_BUFFER: u64 = 7;
+const CLICKED_ROW: usize = 3;
+const UNOFFERED_ACTION: &str = "unoffered";
 
 /// How the host serves the session a client joins.
 #[derive(Clone, Copy)]
@@ -138,17 +141,20 @@ fn opened(host: &Host, serving: Serving, cwd: &Path) -> (NativeAttachment, Optio
 
 /// A tab's session never stored, which the host runs unpublished in a slot.
 fn tab(host: &Host, cwd: &Path) -> NativeAttachment {
+    tab_asking(host, cwd, TabParams::default())
+}
+
+/// [`tab`], for a tab that asks `params` of its session.
+fn tab_asking(host: &Host, cwd: &Path, params: TabParams) -> NativeAttachment {
     let session = StoredSession::new(SELECTED_SPEC, &cwd.to_string_lossy());
     let lease = Arc::new(SessionLease::acquire(&StateDir::resolve().unwrap(), session.id).unwrap());
-    open(
-        host,
-        Open::Attach {
-            session: Box::new(session),
-            lease,
-            cwd: cwd.into(),
-            plan: None,
-        },
-    )
+    let open = Open::Attach {
+        session: Box::new(session),
+        lease,
+        cwd: cwd.into(),
+        plan: None,
+    };
+    smol::block_on(host.host.open_native(open, params)).unwrap()
 }
 
 fn open(host: &Host, open: Open) -> NativeAttachment {
@@ -445,8 +451,9 @@ fn policy_capped_at(cap: PermissionMode) -> PolicySource {
 }
 
 /// A client a link joined to a running session installs it from a snapshot, hears its events,
-/// reads a frame over the cap a chunk at a time, runs a control RPC with no intent, and has an
-/// intent the node does not resolve yet refused by name. Its link letting go ends the serving.
+/// reads a frame over the cap a chunk at a time, runs a control RPC with no intent, and has a
+/// buffer click refused by name, as its host runs no Lua (S3). Its link letting go ends the
+/// serving.
 #[test]
 fn a_client_joined_across_a_link_streams_reads_and_controls_the_session() {
     super::isolated(|| {
@@ -537,7 +544,7 @@ fn a_client_joined_across_a_link_streams_reads_and_controls_the_session() {
         assert_eq!(
             clicked,
             Err(WireControlError::Refused {
-                message: format!("{BUFFER_ACTION_INTENT} {UNRESOLVED_INTENT}"),
+                message: format!("{BUFFER_ACTION_INTENT} {NO_HOST_LUA}"),
             })
         );
         assert!(served, "{STILL_SERVING}");
@@ -683,6 +690,81 @@ fn remote_picks_and_settings_run_as_the_front_end_s_do() {
             "{NOT_AS_IN_PROCESS}"
         );
         assert_eq!(reloaded, Ok(WireOutcome::Done));
+    });
+}
+
+/// The Lua of a tab's host, which records each click it runs and adopts each fork as the
+/// session it already is.
+#[derive(Default)]
+struct TabLua {
+    clicks: Mutex<Vec<(u64, usize)>>,
+    forks: Mutex<Vec<CaudraId>>,
+}
+
+impl HostLua for TabLua {
+    fn click(&self, buffer_id: u64, row: usize) -> Resolving<bool> {
+        locked(&self.clicks).push((buffer_id, row));
+        Box::pin(future::ready(Ok(true)))
+    }
+
+    fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId> {
+        let session = fork.session.id;
+        locked(&self.forks).push(session);
+        Box::pin(future::ready(Ok(session)))
+    }
+}
+
+/// R-4RLUA: a buffer click and a fork across a link reach the Lua of the tab whose host runs
+/// the session, as the tab's own click and fork do, and an action no buffer offers reaches
+/// nothing.
+#[test]
+fn a_remote_click_and_fork_reach_the_lua_of_the_tab_s_host() {
+    super::isolated(|| {
+        let host = host(Serving::PublishedTab, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let lua = Arc::new(TabLua::default());
+        let opener = tab_asking(
+            &host,
+            &cwd,
+            TabParams {
+                host_lua: Some(Arc::clone(&lua) as Arc<dyn HostLua>),
+                ..TabParams::default()
+            },
+        );
+        let publication = publish(&host, session_of(&opener));
+        let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, None);
+
+        let clicked = ask(
+            &mut hub,
+            1,
+            WireOperation::BufferAction {
+                buffer_id: CLICKED_BUFFER,
+                action: BUFFER_CLICK_ACTION.into(),
+                row: CLICKED_ROW,
+            },
+        );
+        let unoffered = ask(
+            &mut hub,
+            2,
+            WireOperation::BufferAction {
+                buffer_id: CLICKED_BUFFER,
+                action: UNOFFERED_ACTION.into(),
+                row: CLICKED_ROW,
+            },
+        );
+        let forked = ask(&mut hub, 3, WireOperation::Fork { item_id: None });
+        drop((hub, running, publication));
+        shut(host, opener);
+
+        assert_eq!(clicked, Ok(WireOutcome::Flag { value: true }));
+        assert_eq!(unoffered, Ok(WireOutcome::Flag { value: false }));
+        assert_eq!(*locked(&lua.clicks), [(CLICKED_BUFFER, CLICKED_ROW)]);
+        let adopted = locked(&lua.forks).clone();
+        assert!(
+            matches!((&forked, adopted.as_slice()), (Ok(WireOutcome::Forked { session, .. }), [fork]) if session == fork),
+            "{forked:?}"
+        );
     });
 }
 

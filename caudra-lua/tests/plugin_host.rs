@@ -2368,6 +2368,27 @@ fn warm_click_reaches_finished_tool(is_error: bool) {
     );
 }
 
+/// A click a front end sends by the buffer's id alone, as a controller across
+/// a link does, runs the handler a click by the tool's call id runs. A buffer
+/// no plugin holds answers false.
+#[test]
+fn a_click_by_buffer_id_runs_the_handler_a_click_by_call_id_runs() {
+    const WARM_ID: &str = "warm-buffer-1";
+    const UNHELD_BUFFER: u64 = u64::MAX;
+    let (reg, host) = warm_host(false, true);
+    let (ctx, rx) = warm_ctx(WARM_ID);
+    exec_warm_tool(&reg, WARM_TOOL_NAME, &ctx).unwrap();
+    let body = recv_live_buf(&rx, WARM_ID).expect("live buf published");
+    let eh = host.event_handle();
+
+    let clicked = smol::block_on(eh.click_buffer(body.id(), 0));
+    let unheld = smol::block_on(eh.click_buffer(UNHELD_BUFFER, 0));
+    barrier(&host);
+
+    assert_eq!((clicked, unheld), (true, false));
+    assert_eq!(body.read()[0].spans[0].text, WARM_CLICK_LINE);
+}
+
 /// A click that misses both the live and warm maps restores from the
 /// fallback item (replaying its recorded clicks), so an evicted or
 /// desynced warm cache costs latency, never a dropped click.

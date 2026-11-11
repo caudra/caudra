@@ -591,6 +591,21 @@ impl EventHandle {
         });
     }
 
+    /// Clicks the live or warm buffer `buffer_id` at `row` as [`Self::request_click`] clicks
+    /// its tool's, for a front end that knows the buffer by its id alone. False when no
+    /// plugin holds a handler for it, or no runtime is there to ask.
+    pub async fn click_buffer(&self, buffer_id: u64, row: usize) -> bool {
+        let (reply, rx) = flume::bounded(1);
+        match self.tx.send(Request::ClickBuffer {
+            buffer_id,
+            row,
+            reply,
+        }) {
+            Ok(()) => self.await_reply_async(&rx).await,
+            Err(_) => false,
+        }
+    }
+
     /// Clears `flag` once every restore queued before it has landed. With no
     /// runtime to deliver the barrier to there is nothing to wait for, so it
     /// clears at once rather than leaving the caller restoring forever.

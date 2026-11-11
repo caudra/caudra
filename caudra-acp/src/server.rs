@@ -60,7 +60,7 @@ use crate::lifecycle::{
     StartContext, StartOutcome, StartRequest, Started, close_session, close_unrun,
     spawn_quiet_close, spawn_start, spawn_tab_close, stop_on,
 };
-use crate::native::{NodeIntents, NodeSession};
+use crate::native::{HostLua, NodeIntents, NodeSession};
 use crate::outbound::{Caller, ConnectionId, Frames, Outbound};
 use crate::owner::{AttachedSession, NativeAttachment};
 use crate::ownership::SessionOwnership;
@@ -410,6 +410,8 @@ pub struct TabParams {
     pub runtime: TabRuntime,
     /// Collected again for every turn, so a change reaches the next prompt the session builds.
     pub prompt_slots: Option<Arc<dyn PromptSlotSource>>,
+    /// Runs what only the tab's Lua runs for a controller across a link.
+    pub host_lua: Option<Arc<dyn HostLua>>,
     pub mcp: Option<TabMcp>,
     pub change_stores: Option<ChangeStores>,
     pub automations: Option<AutomationsConfig>,
@@ -1389,6 +1391,7 @@ impl Server {
             prompt_profiles: Arc::clone(&state.runtime.prompt_profiles),
             registry: Arc::clone(&state.runtime.registry),
             mcp: state.mcp.clone(),
+            lua: state.runtime.host_lua.clone(),
         })
     }
 

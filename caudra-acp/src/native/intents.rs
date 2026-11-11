@@ -8,6 +8,7 @@ use std::sync::Arc;
 use caudra_agent::headless::Live;
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::mentions::{Mention, MentionTarget};
+use caudra_agent::native::BUFFER_CLICK_ACTION;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::session::choice::{ModelChoice, Reasoning};
 use caudra_agent::session::control::{
@@ -28,8 +29,8 @@ use super::rpc::{WirePrompt, WireTransition};
 use crate::policy::PolicySource;
 use crate::session::LiveMode;
 
-/// Why the node refuses an intent it does not resolve yet, after the intent's name.
-pub const UNRESOLVED_INTENT: &str = "is not resolved for a controller across a link yet";
+/// Why a host refuses what only its own Lua runs, after the intent's name (S3).
+pub const NO_HOST_LUA: &str = "needs the host's Lua, and this host runs none";
 pub const FORK_ADOPTION_INTENT: &str = "A fork's adoption";
 pub const BUFFER_ACTION_INTENT: &str = "A buffer action";
 /// Why a mention is refused, after the mention as typed.
@@ -40,6 +41,17 @@ pub const REMOTE_ON_LOCAL: &str =
     "names a path in a remote workspace, and the session works on the host";
 /// Why an image is refused: it came as a reference to a media store the host does not hold.
 pub const IMAGE_NOT_HELD: &str = "An image reached the host without its bytes";
+
+/// What only the host's own Lua runs for a controller across a link, never the client's (S3).
+/// The front end that runs the host's plugins supplies it.
+pub trait HostLua: Send + Sync {
+    /// Clicks the live buffer `buffer_id` at `row` as the host's own front end does. False
+    /// when no plugin of the host holds a handler for it.
+    fn click(&self, buffer_id: u64, row: usize) -> Resolving<bool>;
+    /// Opens `fork` as the host's own front end opens a fork it asked for, answering the
+    /// session it became.
+    fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId>;
+}
 
 /// Resolves the intents of a session's link controllers from what the node runs it with.
 #[derive(Clone)]
@@ -59,6 +71,7 @@ pub(crate) struct NodeSession {
     pub(crate) prompt_profiles: Arc<PromptProfileCatalog>,
     pub(crate) registry: Arc<ToolRegistry>,
     pub(crate) mcp: Live<McpHandle>,
+    pub(crate) lua: Option<Arc<dyn HostLua>>,
 }
 
 impl From<NodeSession> for NodeIntents {
@@ -197,8 +210,9 @@ fn unblocked<T: Send + 'static>(
     Box::pin(smol::unblock(resolve))
 }
 
-fn refused<T: Send + 'static>(intent: &str) -> Resolving<T> {
-    Box::pin(future::ready(Err(format!("{intent} {UNRESOLVED_INTENT}"))))
+/// Refuses `intent` on a host whose front end runs no Lua.
+fn without_lua<T: Send + 'static>(intent: &str) -> Resolving<T> {
+    Box::pin(future::ready(Err(format!("{intent} {NO_HOST_LUA}"))))
 }
 
 impl HostIntents for NodeIntents {
@@ -239,12 +253,19 @@ impl HostIntents for NodeIntents {
         Box::pin(async move { models.change(model, thinking).await })
     }
 
-    fn adopt_fork(&self, _: ForkedSession) -> Resolving<CaudraId> {
-        refused(FORK_ADOPTION_INTENT)
+    fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId> {
+        match &self.session.lua {
+            Some(lua) => lua.adopt_fork(fork),
+            None => without_lua(FORK_ADOPTION_INTENT),
+        }
     }
 
-    fn buffer_action(&self, _: u64, _: &str, _: usize) -> Result<bool, String> {
-        Err(format!("{BUFFER_ACTION_INTENT} {UNRESOLVED_INTENT}"))
+    fn buffer_action(&self, buffer_id: u64, action: &str, row: usize) -> Resolving<bool> {
+        match &self.session.lua {
+            Some(lua) if action == BUFFER_CLICK_ACTION => lua.click(buffer_id, row),
+            Some(_) => Box::pin(future::ready(Ok(false))),
+            None => without_lua(BUFFER_ACTION_INTENT),
+        }
     }
 }
 
