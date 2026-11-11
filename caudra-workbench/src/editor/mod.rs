@@ -28,6 +28,7 @@ use text_field::{FieldKind, TextCommand, decode};
 use crate::ImageViewport;
 use crate::fs::backend::{LoadedFile, ResourceEntry, WorkbenchPath};
 use crate::fs::read::{self, LineEnding, LoadError, ReadOnly, SaveError, Source};
+use crate::scm::conflict::Resolver;
 use crate::scm::diff::DiffRow;
 
 /// The extensions a tab is read as Markdown by, matched without regard to case.
@@ -86,6 +87,8 @@ pub struct Tab {
     /// The syntax diff a diff tab opened on line rows is waiting for. A tab
     /// that took over the path, or none at all, leaves its rows unclaimed.
     awaited_diff: Option<u64>,
+    /// Set on a diff tab over a conflict, which its rows are drawn from.
+    merge: Option<Resolver>,
     modified: Option<SystemTime>,
     snapshot: Option<String>,
     source: Option<Source>,
@@ -135,6 +138,7 @@ impl Tab {
             notice: loaded.read_only,
             diff_rows: None,
             awaited_diff: None,
+            merge: None,
             modified: loaded.modified,
             snapshot: None,
             source: None,
@@ -193,6 +197,7 @@ impl Tab {
             notice: None,
             diff_rows: None,
             awaited_diff: None,
+            merge: None,
             modified: None,
             snapshot: None,
             source: None,
@@ -246,6 +251,7 @@ impl Tab {
             notice: None,
             diff_rows: Some(rows),
             awaited_diff: None,
+            merge: None,
             modified: None,
             snapshot: None,
             source: None,
@@ -259,6 +265,19 @@ impl Tab {
             scroll_row: 0,
             h_scroll: 0,
         }
+    }
+
+    /// A diff tab over a conflict, drawn from `resolver` and redrawn whenever
+    /// it changes.
+    pub(crate) fn merge(
+        path: &Path,
+        title: String,
+        resolver: Resolver,
+        theme_generation: u64,
+    ) -> Self {
+        let mut tab = Self::synthetic(path, title, resolver.rows(), theme_generation);
+        tab.merge = Some(resolver);
+        tab
     }
 
     /// A tab over text the host keeps, filed under `path`: a name no file has
@@ -419,6 +438,58 @@ impl Tab {
 
     pub fn diff_rows(&self) -> Option<&[DiffRow]> {
         self.diff_rows.as_deref()
+    }
+
+    pub(crate) fn resolver(&self) -> Option<&Resolver> {
+        self.merge.as_ref()
+    }
+
+    /// Hands the tab a resolver, which takes over from the one it had, and
+    /// redraws it.
+    pub(crate) fn set_resolver(&mut self, resolver: Resolver) {
+        self.merge = Some(resolver);
+        self.redraw_merge();
+    }
+
+    /// Lets `change` act on the tab's resolver, then redraws the tab.
+    pub(crate) fn change_resolver(&mut self, change: impl FnOnce(&mut Resolver)) {
+        if let Some(resolver) = &mut self.merge {
+            change(resolver);
+            self.redraw_merge();
+        }
+    }
+
+    /// The conflict the row at `line` belongs to.
+    pub(crate) fn conflict_at(&self, line: usize) -> Option<usize> {
+        self.diff_rows()?.get(line)?.conflict
+    }
+
+    /// The rows of a merge tab drawn again. The caret keeps its place within
+    /// the conflict it was in, and the scroll moves with it, wherever folds
+    /// above it closed again.
+    fn redraw_merge(&mut self) {
+        let Some(rows) = self.merge.as_ref().map(Resolver::rows) else {
+            return;
+        };
+        let line = self.buffer.cursor().line;
+        let shown = self.diff_rows.take().unwrap_or_default();
+        let start = |rows: &[DiffRow], conflict: usize| {
+            rows.iter().position(|row| row.conflict == Some(conflict))
+        };
+        let (from, to) = shown
+            .get(line)
+            .and_then(|row| row.conflict)
+            .and_then(|conflict| start(&shown, conflict).zip(start(&rows, conflict)))
+            .unwrap_or((line, line));
+        let last = rows.len().saturating_sub(1);
+        self.buffer = Buffer::new(rows.iter().map(|row| row.text.clone()).collect());
+        self.diff_rows = Some(rows);
+        self.changed();
+        self.buffer
+            .set_cursor(Cursor::new((to + line - from).min(last), 0), false);
+        self.scroll = (self.scroll + to).saturating_sub(from).min(last);
+        self.scroll_row = 0;
+        self.refresh_find();
     }
 
     pub(crate) fn awaiting_diff(mut self, token: u64) -> Self {

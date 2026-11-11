@@ -29,12 +29,14 @@ use caudra_workspace::{
     WorkspacePath,
 };
 
+use crate::fs::confined::Root;
 use crate::fs::tree::GitMark;
+use conflict::Resolver;
 use diff::DiffSides;
 use graph::{History, Range};
 use repo::{
-    Change, Commit, CommitFiles, CommitPath, HistoryCommit, HistorySource, Ref, RefKind, Repo,
-    ScmError, Upstream,
+    Change, Commit, CommitFiles, CommitPath, Expected, HistoryCommit, HistorySource, Ref, RefKind,
+    Repo, Resolution, ResolveError, ScmError, Upstream,
 };
 use tree::{Dir, Layout, Node, SEPARATOR};
 
@@ -1178,25 +1180,61 @@ impl Scm {
         self.armed = None;
     }
 
-    /// The selected change, and what its diff compares: its two sides, or the
-    /// stages of a conflict.
+    /// The selected change, and the two sides its diff compares.
     pub fn selected_sides(&self) -> Result<Option<(Change, DiffSides)>, ScmError> {
         let Some((repo, change)) = self.repo.as_ref().zip(self.selected_change()) else {
             return Ok(None);
         };
-        let conflict = match change.mark {
-            GitMark::Conflicted => repo.conflict_sides(&change.relative)?,
-            _ => None,
+        let (old, new) = repo.sides(&change.relative, change.from.as_deref(), change.staged)?;
+        Ok(Some((change.clone(), DiffSides { old, new })))
+    }
+
+    /// The selected change when git left it conflicted, read as a merge.
+    pub fn selected_conflict(&self) -> Result<Option<(Change, Resolver)>, ResolveError> {
+        let Some(change) = self
+            .selected_change()
+            .filter(|change| change.mark == GitMark::Conflicted)
+        else {
+            return Ok(None);
         };
-        let sides = match conflict {
-            Some(conflict) => DiffSides::Conflict(conflict),
-            None => {
-                let (old, new) =
-                    repo.sides(&change.relative, change.from.as_deref(), change.staged)?;
-                DiffSides::Change { old, new }
-            }
+        Ok(self
+            .conflict(&change.relative)?
+            .map(|resolver| (change.clone(), resolver)))
+    }
+
+    /// The merge stages of `relative` and the file on disk a resolution
+    /// replaces, or `None` once nothing is conflicted there.
+    pub fn conflict(&self, relative: &str) -> Result<Option<Resolver>, ResolveError> {
+        let Some(repo) = &self.repo else {
+            return Ok(None);
         };
-        Ok(Some((change.clone(), sides)))
+        let Some(sides) = repo.conflict_sides(relative)? else {
+            return Ok(None);
+        };
+        let on_disk = repo.working_result(&Root::new(repo.workdir())?, relative)?;
+        Ok(Some(Resolver::new(relative.to_owned(), sides, on_disk)))
+    }
+
+    /// Writes `resolution` to `relative` and stages it, which ends the
+    /// conflict, unless the stages or the file moved since `expected` was read.
+    pub fn resolve(
+        &mut self,
+        relative: &str,
+        resolution: &Resolution,
+        expected: &Expected,
+    ) -> Result<(), ResolveError> {
+        let Some(repo) = &self.repo else {
+            return Ok(());
+        };
+        repo.resolve(
+            &Root::new(repo.workdir())?,
+            relative,
+            resolution,
+            expected,
+            true,
+        )?;
+        self.refresh();
+        Ok(())
     }
 
     /// The path under a commit the cursor is on, and the commit listing it.

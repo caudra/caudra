@@ -67,6 +67,18 @@ pub struct MergeRegion {
     pub result: Range<usize>,
 }
 
+impl MergeRegion {
+    /// How many lines the region holds once it takes `take`.
+    pub fn taken_lines(&self, take: Take) -> usize {
+        match take {
+            Take::Base => self.base.len(),
+            Take::Ours => self.ours.len(),
+            Take::Theirs => self.theirs.len(),
+            Take::OursThenTheirs | Take::TheirsThenOurs => self.ours.len() + self.theirs.len(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Merge {
     /// In base order, together covering every line of each input.
@@ -210,26 +222,21 @@ impl Cursor {
         ours: Range<usize>,
         theirs: Range<usize>,
     ) {
-        let result_length = match kind.taken() {
-            Take::Base => base.len(),
-            Take::Ours => ours.len(),
-            Take::Theirs => theirs.len(),
-            Take::OursThenTheirs | Take::TheirsThenOurs => ours.len() + theirs.len(),
-        };
-        let result = self.result..self.result + result_length;
-        *self = Self {
-            base: base.end,
-            ours: ours.end,
-            theirs: theirs.end,
-            result: result.end,
-        };
-        regions.push(MergeRegion {
+        let mut region = MergeRegion {
             kind,
             base,
             ours,
             theirs,
-            result,
-        });
+            result: self.result..self.result,
+        };
+        region.result.end += region.taken_lines(kind.taken());
+        *self = Self {
+            base: region.base.end,
+            ours: region.ours.end,
+            theirs: region.theirs.end,
+            result: region.result.end,
+        };
+        regions.push(region);
     }
 }
 

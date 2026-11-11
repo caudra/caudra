@@ -1537,7 +1537,7 @@ impl Workbench {
                 let token = self.syntax_diffs.send(
                     &preview.path,
                     title.clone(),
-                    DiffSides::Change {
+                    DiffSides {
                         old: local.to_owned(),
                         new: remote.to_owned(),
                     },

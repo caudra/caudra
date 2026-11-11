@@ -49,6 +49,9 @@ pub(crate) enum Action {
     GraphSource,
     /// Walks the history at this index of the ones the menu lists.
     Source(usize),
+    KeepCurrent,
+    KeepIncoming,
+    DeleteFile,
 }
 
 impl Action {
@@ -79,6 +82,9 @@ impl Action {
             Self::Pull => "Pull",
             Self::Push => "Push",
             Self::GraphSource => "Graph Source\u{2026}",
+            Self::KeepCurrent => "Keep Current",
+            Self::KeepIncoming => "Keep Incoming",
+            Self::DeleteFile => "Delete File",
             Self::Source(_) => return None,
         })
     }
@@ -128,6 +134,8 @@ pub(crate) enum Target {
     Scm,
     /// The histories the graph can walk, in the order listed.
     Source(Vec<HistorySource>),
+    /// A conflict tab, by its index, whose sides cannot merge line by line.
+    Conflict(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,6 +240,17 @@ impl Menu {
             Item::Action(Action::GraphSource),
         ];
         Self::new(items, at, Target::Scm)
+    }
+
+    /// The ways to settle a conflict tab's file whole.
+    pub(crate) fn for_conflict(at: (u16, u16), index: usize) -> Self {
+        let items = vec![
+            Item::Action(Action::KeepCurrent),
+            Item::Action(Action::KeepIncoming),
+            Item::Separator,
+            Item::Action(Action::DeleteFile),
+        ];
+        Self::new(items, at, Target::Conflict(index))
     }
 
     /// The histories the graph can walk: its own and everything, then the

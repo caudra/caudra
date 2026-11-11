@@ -192,6 +192,15 @@ pub const PUSH: Bind = bind!(KeyCode::Char('P'), KeyModifiers::SHIFT, "Shift+P")
 
 pub const COLLAPSE_ALL: Bind = bind!(KeyCode::Char('c'), NONE, "C");
 
+/// A conflict tab's own keys. It takes no typing, so bare characters are free
+/// there, and they only have to stay clear of the editor's chords.
+pub const ACCEPT_CURRENT: Bind = bind!(KeyCode::Char('c'), NONE, "C");
+pub const ACCEPT_INCOMING: Bind = bind!(KeyCode::Char('i'), NONE, "I");
+pub const ACCEPT_BOTH: Bind = bind!(KeyCode::Char('b'), NONE, "B");
+pub const NEXT_CONFLICT: Bind = bind!(KeyCode::Char('n'), NONE, "N");
+pub const PREVIOUS_CONFLICT: Bind = bind!(KeyCode::Char('N'), KeyModifiers::SHIFT, "Shift+N");
+pub const MARK_RESOLVED: Bind = bind!(KeyCode::Char('m'), NONE, "M");
+
 /// Transfer's own keys. The view takes every key while it is up, so these only
 /// have to stay clear of each other and of the leader, not of the other panes.
 pub const SELECT: Bind = bind!(KeyCode::Char(' '), NONE, "Space");
@@ -306,6 +315,19 @@ const SOURCE_CONTROL_BINDS: &[Bind] = &[
 #[cfg(test)]
 const EXPLORER_BINDS: &[Bind] = &[COLLAPSE_ALL];
 
+/// Binds that only reach a conflict tab. They share letters with the source
+/// control and explorer sets, which never reach the editor, so they are
+/// checked against the chords the editor does read.
+#[cfg(test)]
+const MERGE_BINDS: &[Bind] = &[
+    ACCEPT_CURRENT,
+    ACCEPT_INCOMING,
+    ACCEPT_BOTH,
+    NEXT_CONFLICT,
+    PREVIOUS_CONFLICT,
+    MARK_RESOLVED,
+];
+
 /// Every key the transfer view answers to, the shared ones it reuses included.
 /// Checked as a set of its own, with the leader in it because the view hands
 /// that one back.
@@ -372,8 +394,8 @@ pub const LEADER_BINDS: &[Bind] = &[
 mod tests {
     use super::{
         Bind, EXPLORER_BINDS, GLOBAL_BINDS, KeyCode, KeyEvent, KeyModifiers, LEADER_BINDS,
-        LEADER_LABEL, LIST_FIRST, LIST_LAST, ListEnd, NONE, SOURCE_CONTROL_BINDS, STAGE_TOGGLE,
-        TEXT_BINDS, TRANSFER_BINDS, list_end,
+        LEADER_LABEL, LIST_FIRST, LIST_LAST, ListEnd, MERGE_BINDS, NONE, SOURCE_CONTROL_BINDS,
+        STAGE_TOGGLE, TEXT_BINDS, TRANSFER_BINDS, list_end,
     };
     use test_case::test_case;
 
@@ -399,6 +421,7 @@ mod tests {
             .into_iter()
             .chain(leader_binds())
             .chain(TRANSFER_BINDS.iter().copied())
+            .chain(MERGE_BINDS.iter().copied())
             .collect()
     }
 
@@ -427,6 +450,17 @@ mod tests {
     #[test]
     fn no_two_leader_binds_share_a_second_key() {
         assert_no_shared_chord(&leader_binds());
+    }
+
+    #[test]
+    fn no_merge_bind_shares_a_chord_with_the_editor() {
+        let binds: Vec<Bind> = MERGE_BINDS
+            .iter()
+            .chain(GLOBAL_BINDS)
+            .chain(TEXT_BINDS)
+            .copied()
+            .collect();
+        assert_no_shared_chord(&binds);
     }
 
     #[test]

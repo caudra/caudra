@@ -2247,6 +2247,25 @@ pub const KEYBINDS: &[Keybind] = &[
         context: KeybindContext::WorkbenchEditor,
     },
     Keybind {
+        label: KeyLabel::Multi(&[
+            wb::ACCEPT_CURRENT.label,
+            wb::ACCEPT_INCOMING.label,
+            wb::ACCEPT_BOTH.label,
+        ]),
+        description: "Accept current / incoming / both in a conflict, or press again to undo",
+        context: KeybindContext::WorkbenchEditor,
+    },
+    Keybind {
+        label: KeyLabel::Alt(wb::NEXT_CONFLICT.label, wb::PREVIOUS_CONFLICT.label),
+        description: "Next / previous conflict",
+        context: KeybindContext::WorkbenchEditor,
+    },
+    Keybind {
+        label: KeyLabel::Single(wb::MARK_RESOLVED.label),
+        description: "Write a conflict's result and stage it",
+        context: KeybindContext::WorkbenchEditor,
+    },
+    Keybind {
         label: KeyLabel::Single(wb::STAGE_TOGGLE.label),
         description: "Stage or unstage the file, folder, or whole section",
         context: KeybindContext::WorkbenchSourceControl,

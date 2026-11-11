@@ -184,6 +184,18 @@ pub(crate) const PALETTE_HINTS: [Hint; 2] = [(keys::ACCEPT, "open"), (keys::CLOS
 pub(crate) const GOTO_HINTS: [Hint; 2] = [(keys::ACCEPT, "go"), (keys::CLOSE, "cancel")];
 pub(crate) const FIND_HINTS: [Hint; 2] = [(keys::ACCEPT, "next"), (keys::CLOSE, "close")];
 pub(crate) const GRAPH_FIND_HINTS: [Hint; 2] = [(keys::ACCEPT, "search"), (keys::CLOSE, "cancel")];
+/// A conflict tab offers its accepts as hints, so a click on one accepts the
+/// side for the conflict the caret is in.
+pub(crate) const MERGE_HINTS: [Hint; 6] = [
+    (keys::ACCEPT_CURRENT, "current"),
+    (keys::ACCEPT_INCOMING, "incoming"),
+    (keys::ACCEPT_BOTH, "both"),
+    (keys::NEXT_CONFLICT, "next"),
+    (keys::MARK_RESOLVED, "resolve"),
+    (keys::CLOSE, "back"),
+];
+pub(crate) const CHOOSER_HINTS: [Hint; 2] =
+    [(keys::MARK_RESOLVED, "choose"), (keys::CLOSE, "back")];
 
 /// A key the status row offers, and what pressing it does. The key travels
 /// with its label, so a click on a hint presses exactly the key it reads.
@@ -1300,6 +1312,14 @@ impl Workbench {
                 (keys::TOGGLE_WORD, "word"),
                 (keys::TOGGLE_REGEX, "regex"),
             ];
+        }
+        if self.focus == Focus::Editor
+            && let Some(resolver) = self.editor.active().and_then(Tab::resolver)
+        {
+            return match resolver.is_text() {
+                true => MERGE_HINTS.to_vec(),
+                false => CHOOSER_HINTS.to_vec(),
+            };
         }
         if self.focus == Focus::Editor {
             let mut offered = vec![(keys::SAVE, "save"), (keys::FIND, "find")];

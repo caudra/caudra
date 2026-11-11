@@ -1,68 +1,330 @@
-//! A conflicted path as git's merge stages describe it: what each side did to
-//! the base they share, one section each, with the hunks that collide marked.
+//! A conflicted path read as a three-way merge: the regions each side changed,
+//! what the reader accepted in each conflict, and the result that makes.
 //!
-//! Each section is an ordinary diff against the base, so a reader gets the
-//! same scope headers, moves and emphasis a change of one side would show.
+//! The tab is one column. Each conflict shows its Current and Incoming lines
+//! and the Result it takes now, while a change only one side made is merged
+//! already. A side that is not text, or that deleted the file, is never merged
+//! line by line: the conflict is settled by keeping one side whole.
 
 use std::ops::Range;
-use std::path::Path;
+use std::slice;
 
-use caudra_diff::{Diff as ComputedDiff, DiffHunk, DiffLine, diff};
+use caudra_diff::{Merge, MergeRegion, RegionKind, Take, merge3};
 
-use super::diff::{Diff, rendered};
-use super::repo::{ConflictKind, ConflictSides};
+use super::diff::{DiffRow, MAX_HIGHLIGHT_LINES, colours_at, parsed_lines, side_colours, windows};
+use super::repo::{ConflictKind, ConflictSides, Expected, Resolution, WorkingResult};
 use crate::editor::DiffKind;
 
-const OURS: &str = "ours";
-pub(crate) const THEIRS: &str = "theirs";
-pub(crate) const AGAINST_BASE: &str = "vs base";
-const DELETED: &str = "deleted the file";
-const CONFLICTS_WITH_OURS: &str = "conflicts with ours";
-pub(crate) const CONFLICTS_WITH_THEIRS: &str = "conflicts with theirs";
-const BINARY: &str = "both sides changed this binary file";
+pub(crate) const CURRENT: &str = "Current";
+pub(crate) const INCOMING: &str = "Incoming";
+pub(crate) const RESULT: &str = "Result";
+const HEADER_OPEN: &str = "@@ ";
+const HEADER_CLOSE: &str = " @@";
+const SEPARATOR: &str = " \u{b7} ";
+pub(crate) const UNRESOLVED: &str = "unresolved";
+const ACCEPTED_CURRENT: &str = "accepted current";
+const ACCEPTED_INCOMING: &str = "accepted incoming";
+const ACCEPTED_CURRENT_FIRST: &str = "accepted current, then incoming";
+const ACCEPTED_INCOMING_FIRST: &str = "accepted incoming, then current";
+const MERGES_CLEANLY: &str = "no conflicts: every change merges cleanly";
+const CONFLICT: &str = "conflict";
+const CONFLICTS: &str = "conflicts";
+const CONFLICT_HEADING: &str = "Conflict";
+const NO_LINES: &str = "no lines";
+const UNCHANGED_LINES: &str = "unchanged lines";
+pub(crate) const HAND_RESOLVED: &str =
+    "the file on disk has no conflict markers left, and resolving here replaces it";
+pub(crate) const DELETED: &str = "deleted the file";
+const NOT_TEXT: &str = "not text";
+const DELETED_BY_CURRENT: &str = "Current deleted the file and Incoming changed it";
+const DELETED_BY_INCOMING: &str = "Current changed the file and Incoming deleted it";
+const BOTH_NOT_TEXT: &str = "The sides are not text";
+pub(crate) const SETTLE_WHOLE: &str = "keep one side, or delete the file";
+/// How git opens a conflict it wrote into the file.
+const MARKER: &[u8] = b"<<<<<<<";
+const LINE_END: [char; 2] = ['\n', '\r'];
+/// Unchanged lines kept beside a change, the rest of the run folded away.
+const CONTEXT: usize = 3;
 
-/// The runs of base lines one hunk changed. A line only inserted is an empty
-/// range at the base line it went in above.
-type Spans = Vec<Range<usize>>;
+/// What a key asks a conflict to take. The two sides toggle like checkboxes,
+/// so accepting both one at a time keeps them in the order they were picked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Accept {
+    Current,
+    Incoming,
+    Both,
+}
 
-/// Ours against the base, then theirs against the base. A side with no stage
-/// deleted the file, and a conflict with no base is two sides adding the same
-/// path, read against an empty file.
-pub fn sections(path: &str, sides: &ConflictSides, language: Option<&Path>) -> Diff {
-    let mut rows = Diff::default();
-    if sides.kind == ConflictKind::Binary {
-        rows.push(BINARY.to_owned(), DiffKind::Header);
-        return rows;
+pub struct Resolver {
+    relative: String,
+    sides: ConflictSides,
+    /// `None` for a conflict settled whole, which has no regions.
+    merge: Option<Merge>,
+    /// What each conflict region takes, in order: `None` until accepted.
+    takes: Vec<Option<Take>>,
+    expected: Expected,
+    /// The file on disk holds no conflict markers, so it was settled by hand
+    /// and a resolution from here replaces that work.
+    hand_resolved: bool,
+}
+
+impl Resolver {
+    pub fn new(relative: String, sides: ConflictSides, on_disk: Option<WorkingResult>) -> Self {
+        let merge = match (sides.kind.is_text(), &sides.current, &sides.incoming) {
+            (true, Some(current), Some(incoming)) => Some(merge3(
+                sides.base.as_deref().unwrap_or_default(),
+                current,
+                incoming,
+            )),
+            _ => None,
+        };
+        let conflicts = merge.as_ref().map_or(0, |merge| {
+            merge
+                .regions
+                .iter()
+                .filter(|region| region.kind == RegionKind::Conflict)
+                .count()
+        });
+        let hand_resolved = merge.is_some()
+            && on_disk
+                .as_ref()
+                .is_some_and(|file| !has_markers(&file.bytes));
+        Self {
+            relative,
+            expected: Expected {
+                stage_ids: sides.stages.clone(),
+                result_hash: on_disk.map(|file| file.hash),
+            },
+            sides,
+            merge,
+            takes: vec![None; conflicts],
+            hand_resolved,
+        }
     }
-    let base = sides.base.as_deref().unwrap_or_default();
-    let against_base = |text: &str| diff(language, base, text);
-    let ours = sides
-        .current
-        .as_deref()
-        .map(|text| (text, against_base(text)));
-    let theirs = sides
-        .incoming
-        .as_deref()
-        .map(|text| (text, against_base(text)));
-    let (ours_spans, theirs_spans) = (changed(ours.as_ref(), base), changed(theirs.as_ref(), base));
 
-    section(
-        &mut rows,
-        path,
-        base,
-        heading(OURS, sides.labels.current.as_deref()),
-        ours,
-        &clashes(&ours_spans, &theirs_spans, CONFLICTS_WITH_THEIRS),
-    );
-    section(
-        &mut rows,
-        path,
-        base,
-        heading(THEIRS, sides.labels.incoming.as_deref()),
-        theirs,
-        &clashes(&theirs_spans, &ours_spans, CONFLICTS_WITH_OURS),
-    );
-    rows
+    pub fn relative(&self) -> &str {
+        &self.relative
+    }
+
+    pub fn expected(&self) -> &Expected {
+        &self.expected
+    }
+
+    /// Whether the sides merge line by line rather than being kept whole.
+    pub fn is_text(&self) -> bool {
+        self.merge.is_some()
+    }
+
+    pub fn unresolved(&self) -> usize {
+        self.takes.iter().filter(|take| take.is_none()).count()
+    }
+
+    pub fn accept(&mut self, conflict: usize, accept: Accept) {
+        if let Some(take) = self.takes.get_mut(conflict) {
+            *take = toggled(*take, accept);
+        }
+    }
+
+    /// The merged text, once every conflict has taken something.
+    pub fn resolution(&self) -> Option<Resolution> {
+        let merge = self.merge.as_ref()?;
+        (self.unresolved() == 0).then(|| Resolution::Contents(self.result(merge)))
+    }
+
+    pub fn rows(&self) -> Vec<DiffRow> {
+        let mut rows = Rows {
+            path: &self.relative,
+            rows: Vec::new(),
+            parsed: 0,
+        };
+        match &self.merge {
+            Some(merge) => self.merged(merge, &mut rows),
+            None => self.chooser(&mut rows),
+        }
+        rows.rows
+    }
+
+    fn texts(&self) -> (&str, &str, &str) {
+        (
+            self.sides.base.as_deref().unwrap_or_default(),
+            self.sides.current.as_deref().unwrap_or_default(),
+            self.sides.incoming.as_deref().unwrap_or_default(),
+        )
+    }
+
+    /// The text every region makes now, the base standing in for a conflict
+    /// nothing was accepted in yet.
+    fn result(&self, merge: &Merge) -> String {
+        let (base, current, incoming) = self.texts();
+        let mut takes = self.takes.iter();
+        merge.compose(base, current, incoming, |region| match region.kind {
+            RegionKind::Conflict => takes.next().copied().flatten().unwrap_or(Take::Base),
+            kind => kind.taken(),
+        })
+    }
+
+    fn merged(&self, merge: &Merge, rows: &mut Rows) {
+        let (_, current, incoming) = self.texts();
+        let result = self.result(merge);
+        let texts = Texts {
+            current: Text::new(current),
+            incoming: Text::new(incoming),
+            result: Text::new(&result),
+        };
+        rows.header(summary(self.takes.len(), self.unresolved()), None);
+        if self.hand_resolved {
+            rows.header(HAND_RESOLVED.to_owned(), None);
+        }
+        let last = merge.regions.len().saturating_sub(1);
+        let mut conflicts = self.takes.iter().copied().enumerate();
+        let mut at = 0;
+        for (index, region) in merge.regions.iter().enumerate() {
+            let (conflict, take) = match region.kind {
+                RegionKind::Conflict => conflicts
+                    .next()
+                    .map_or((None, None), |(conflict, take)| (Some(conflict), take)),
+                kind => (None, Some(kind.taken())),
+            };
+            let taken = at..at + region.taken_lines(take.unwrap_or(Take::Base));
+            at = taken.end;
+            match (region.kind, conflict) {
+                (RegionKind::Unchanged, _) => {
+                    rows.unchanged(&texts.result, taken, index == 0, index == last);
+                }
+                (_, Some(conflict)) => {
+                    self.conflict(rows, &texts, region, (conflict, take), taken);
+                }
+                _ => {
+                    let block =
+                        rows.block(&texts.result, taken, DiffKind::Added, Gutter::Result, None);
+                    rows.rows.extend(block);
+                }
+            }
+        }
+    }
+
+    fn conflict(
+        &self,
+        rows: &mut Rows,
+        texts: &Texts,
+        region: &MergeRegion,
+        (conflict, take): (usize, Option<Take>),
+        taken: Range<usize>,
+    ) {
+        let tag = Some(conflict);
+        let labels = &self.sides.labels;
+        rows.header(
+            format!(
+                "{CONFLICT_HEADING} {} of {}{SEPARATOR}{}",
+                conflict + 1,
+                self.takes.len(),
+                state(take)
+            ),
+            tag,
+        );
+        rows.section(
+            heading(CURRENT, labels.current.as_deref()),
+            &texts.current,
+            region.ours.clone(),
+            (DiffKind::Context, Gutter::Side),
+            tag,
+        );
+        rows.section(
+            heading(INCOMING, labels.incoming.as_deref()),
+            &texts.incoming,
+            region.theirs.clone(),
+            (DiffKind::Context, Gutter::Side),
+            tag,
+        );
+        let kind = match take {
+            Some(_) => DiffKind::Added,
+            None => DiffKind::Removed,
+        };
+        rows.section(
+            RESULT.to_owned(),
+            &texts.result,
+            taken,
+            (kind, Gutter::Result),
+            tag,
+        );
+    }
+
+    /// A conflict settled whole: why, then what each side holds.
+    fn chooser(&self, rows: &mut Rows) {
+        let dilemma = match self.sides.kind {
+            ConflictKind::DeletedByUs => DELETED_BY_CURRENT,
+            ConflictKind::DeletedByThem => DELETED_BY_INCOMING,
+            ConflictKind::Binary | ConflictKind::Text | ConflictKind::AddedByBoth => BOTH_NOT_TEXT,
+        };
+        rows.header(format!("{dilemma}: {SETTLE_WHOLE}"), None);
+        let (sides, stages) = (&self.sides, &self.sides.stages);
+        for (side, label, staged, text) in [
+            (
+                CURRENT,
+                &sides.labels.current,
+                stages.current.is_some(),
+                &sides.current,
+            ),
+            (
+                INCOMING,
+                &sides.labels.incoming,
+                stages.incoming.is_some(),
+                &sides.incoming,
+            ),
+        ] {
+            let heading = heading(side, label.as_deref());
+            match (text, staged) {
+                (Some(text), _) => {
+                    let text = Text::new(text);
+                    let lines = 0..text.lines.len();
+                    rows.section(
+                        heading,
+                        &text,
+                        lines,
+                        (DiffKind::Context, Gutter::Side),
+                        None,
+                    );
+                }
+                (None, false) => rows.header(format!("{heading}{SEPARATOR}{DELETED}"), None),
+                (None, true) => rows.header(format!("{heading}{SEPARATOR}{NOT_TEXT}"), None),
+            }
+        }
+    }
+}
+
+/// What a conflict takes once `accept` is pressed on it.
+fn toggled(take: Option<Take>, accept: Accept) -> Option<Take> {
+    match (accept, take) {
+        (Accept::Both, Some(Take::OursThenTheirs)) => None,
+        (Accept::Both, _) => Some(Take::OursThenTheirs),
+        (Accept::Current, None | Some(Take::Base)) => Some(Take::Ours),
+        (Accept::Current, Some(Take::Ours)) => None,
+        (Accept::Current, Some(Take::Theirs)) => Some(Take::TheirsThenOurs),
+        (Accept::Current, Some(Take::OursThenTheirs | Take::TheirsThenOurs)) => Some(Take::Theirs),
+        (Accept::Incoming, None | Some(Take::Base)) => Some(Take::Theirs),
+        (Accept::Incoming, Some(Take::Theirs)) => None,
+        (Accept::Incoming, Some(Take::Ours)) => Some(Take::OursThenTheirs),
+        (Accept::Incoming, Some(Take::OursThenTheirs | Take::TheirsThenOurs)) => Some(Take::Ours),
+    }
+}
+
+fn state(take: Option<Take>) -> &'static str {
+    match take {
+        None | Some(Take::Base) => UNRESOLVED,
+        Some(Take::Ours) => ACCEPTED_CURRENT,
+        Some(Take::Theirs) => ACCEPTED_INCOMING,
+        Some(Take::OursThenTheirs) => ACCEPTED_CURRENT_FIRST,
+        Some(Take::TheirsThenOurs) => ACCEPTED_INCOMING_FIRST,
+    }
+}
+
+fn summary(conflicts: usize, unresolved: usize) -> String {
+    let noun = match conflicts {
+        0 => return MERGES_CLEANLY.to_owned(),
+        1 => CONFLICT,
+        _ => CONFLICTS,
+    };
+    format!("{conflicts} {noun}{SEPARATOR}{unresolved} {UNRESOLVED}")
 }
 
 fn heading(side: &str, label: Option<&str>) -> String {
@@ -72,125 +334,176 @@ fn heading(side: &str, label: Option<&str>) -> String {
     }
 }
 
-fn section(
-    diff: &mut Diff,
-    path: &str,
-    base: &str,
-    heading: String,
-    side: Option<(&str, ComputedDiff)>,
-    notes: &[Option<&str>],
-) {
-    let Some((text, computed)) = side else {
-        diff.push(format!("{heading} {DELETED}"), DiffKind::Header);
-        return;
-    };
-    diff.push(format!("{heading} {AGAINST_BASE}"), DiffKind::Header);
-    diff.rows
-        .extend(rendered(path, base, text, computed, notes).rows);
+fn has_markers(bytes: &[u8]) -> bool {
+    bytes
+        .split(|byte| *byte == b'\n')
+        .any(|line| line.starts_with(MARKER))
 }
 
-/// What each hunk of a side changed in the base. A side that deleted the file
-/// changed all of it.
-fn changed(side: Option<&(&str, ComputedDiff)>, base: &str) -> Vec<Spans> {
-    match side {
-        Some((_, computed)) => computed.hunks.iter().map(spans).collect(),
-        None => vec![vec![1..base.lines().count() + 1]],
-    }
+/// A text and its lines, each keeping its terminator the way the merge counts
+/// them.
+struct Text<'a> {
+    text: &'a str,
+    lines: Vec<&'a str>,
 }
 
-fn spans(hunk: &DiffHunk) -> Spans {
-    let mut spans: Spans = Vec::new();
-    let mut line = hunk.before_start;
-    let mut in_run = false;
-    for diff_line in &hunk.lines {
-        let (on_before, _) = diff_line.sides();
-        let next = line + usize::from(on_before);
-        match diff_line {
-            DiffLine::Unchanged(_) => in_run = false,
-            _ => {
-                match spans.last_mut() {
-                    Some(span) if in_run => span.end = next,
-                    _ => spans.push(line..next),
-                }
-                in_run = true;
-            }
+impl<'a> Text<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            lines: text.split_inclusive('\n').collect(),
         }
-        line = next;
     }
-    spans
 }
 
-/// `note` for each hunk of `own` that changed base lines a hunk of `other`
-/// changed too.
-fn clashes(own: &[Spans], other: &[Spans], note: &'static str) -> Vec<Option<&'static str>> {
-    own.iter()
-        .map(|spans| {
-            spans
-                .iter()
-                .any(|span| other.iter().flatten().any(|theirs| overlaps(span, theirs)))
-                .then_some(note)
-        })
-        .collect()
+struct Texts<'a> {
+    current: Text<'a>,
+    incoming: Text<'a>,
+    result: Text<'a>,
 }
 
-/// Whether two changes to the base collide. Changed lines collide when they
-/// share a line; an insertion collides with any change it sits inside or
-/// touches, since nothing says which of the two goes first.
-fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
-    match a.is_empty() || b.is_empty() {
-        true => a.start <= b.end && b.start <= a.end,
-        false => a.start < b.end && b.start < a.end,
+/// Which gutter column numbers a block: the side its lines come from, or the
+/// merged file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gutter {
+    Side,
+    Result,
+}
+
+struct Rows<'a> {
+    path: &'a str,
+    rows: Vec<DiffRow>,
+    /// Lines parsed for colour so far, which stops at the same budget a diff
+    /// tab keeps.
+    parsed: usize,
+}
+
+impl Rows<'_> {
+    fn header(&mut self, text: String, conflict: Option<usize>) {
+        self.rows.push(DiffRow {
+            text: format!("{HEADER_OPEN}{text}{HEADER_CLOSE}"),
+            kind: DiffKind::Header,
+            conflict,
+            ..DiffRow::default()
+        });
+    }
+
+    fn section(
+        &mut self,
+        heading: String,
+        text: &Text,
+        lines: Range<usize>,
+        (kind, gutter): (DiffKind, Gutter),
+        conflict: Option<usize>,
+    ) {
+        let heading = match lines.is_empty() {
+            true => format!("{heading}{SEPARATOR}{NO_LINES}"),
+            false => heading,
+        };
+        self.header(heading, conflict);
+        let block = self.block(text, lines, kind, gutter, conflict);
+        self.rows.extend(block);
+    }
+
+    /// A run neither side changed, folded down to the lines next to the
+    /// changes around it.
+    fn unchanged(&mut self, text: &Text, lines: Range<usize>, first: bool, last: bool) {
+        let mut block = self.block(text, lines, DiffKind::Context, Gutter::Result, None);
+        let lead = if first { 0 } else { CONTEXT };
+        let tail = if last { 0 } else { CONTEXT };
+        if block.len() > lead + tail + 1 {
+            let folded: Vec<DiffRow> = block.drain(lead..block.len() - tail).collect();
+            block.insert(
+                lead,
+                DiffRow {
+                    text: format!("{} {UNCHANGED_LINES}", folded.len()),
+                    kind: DiffKind::Folded,
+                    folded,
+                    ..DiffRow::default()
+                },
+            );
+        }
+        self.rows.extend(block);
+    }
+
+    fn block(
+        &mut self,
+        text: &Text,
+        lines: Range<usize>,
+        kind: DiffKind,
+        gutter: Gutter,
+        conflict: Option<usize>,
+    ) -> Vec<DiffRow> {
+        if lines.is_empty() {
+            return Vec::new();
+        }
+        let numbers = lines.start + 1..lines.end + 1;
+        let windows = windows(slice::from_ref(&numbers));
+        self.parsed += parsed_lines(&windows);
+        let colours = (self.parsed <= MAX_HIGHLIGHT_LINES)
+            .then(|| side_colours(self.path, text.text, &windows));
+        text.lines[lines]
+            .iter()
+            .zip(numbers)
+            .map(|(line, number)| DiffRow {
+                text: line.trim_end_matches(LINE_END).to_owned(),
+                kind,
+                before: (gutter == Gutter::Side).then_some(number),
+                after: (gutter == Gutter::Result).then_some(number),
+                segments: colours
+                    .as_ref()
+                    .map_or_else(Vec::new, |colours| colours_at(colours, number)),
+                conflict,
+                ..DiffRow::default()
+            })
+            .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::ops::Range;
-    use std::path::Path;
-
     use test_case::test_case;
 
     use super::{
-        AGAINST_BASE, CONFLICTS_WITH_OURS, CONFLICTS_WITH_THEIRS, DELETED, OURS, THEIRS, overlaps,
-        sections,
+        Accept, DELETED, HAND_RESOLVED, Resolver, SETTLE_WHOLE, UNCHANGED_LINES, UNRESOLVED,
+        toggled,
     };
     use crate::editor::DiffKind;
-    use crate::scm::diff::unified;
-    use crate::scm::repo::{ConflictKind, ConflictLabels, ConflictSides, ConflictStages};
+    use crate::scm::diff::DiffRow;
+    use crate::scm::repo::{
+        ConflictKind, ConflictLabels, ConflictSides, ConflictStages, Resolution, WorkingResult,
+    };
+    use caudra_diff::Take;
 
     const PATH: &str = "x.txt";
     const BRANCH: &str = "feature";
-    const WRONG_OVERLAP: &str = "two changes collide exactly when they touch the same base lines";
-    const WRONG_SECTIONS: &str = "a conflict shows ours, then theirs, each against the base";
-    const WRONG_MARKS: &str = "only a hunk that collides with the other side is marked";
-    const NOT_DELETED: &str = "a side with no stage is one row saying it deleted the file";
-    const BASE: &str = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn\n";
+    const STAGE_ID: &str = "0123456789abcdef";
+    const HASH: &str = "fedcba9876543210";
+    const BASE: &str = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n";
+    const CURRENT: &str = "a\nb-current\nc\nd\ne\nf\ng\nh-current\ni\nj\n";
+    const INCOMING: &str = "a\nb-incoming\nc\nd\ne-incoming\nf\ng\nh-incoming\ni\nj\n";
+    const MARKED: &str = "a\n<<<<<<< HEAD\nb-current\n=======\nb-incoming\n>>>>>>> feature\n";
+    const LONG_RUN: usize = 20;
+    const WRONG_TOGGLE: &str = "the sides toggle like checkboxes, kept in the order picked";
+    const WRONG_RESULT: &str = "the result must take what each conflict accepted";
+    const RESOLVED_EARLY: &str = "a conflict nothing was accepted in leaves no result to write";
+    const WRONG_ROWS: &str = "each conflict shows current, incoming and the result it takes";
+    const NOT_FOLDED: &str = "a long unchanged run folds down to the lines beside the changes";
+    const NO_NOTE: &str = "a file settled by hand says that resolving here replaces it";
+    const NOT_CHOOSER: &str = "a conflict settled whole says which side deleted the file";
 
-    #[test_case(1..3, 5..7, false ; "disjoint")]
-    #[test_case(1..4, 3..6, true ; "overlapping")]
-    #[test_case(1..3, 3..5, false ; "touching but not overlapping")]
-    #[test_case(3..3, 3..3, true ; "insertions at the same position")]
-    #[test_case(3..3, 5..5, false ; "insertions apart")]
-    #[test_case(4..4, 3..6, true ; "insertion inside a change")]
-    #[test_case(3..3, 3..6, true ; "insertion where a change starts")]
-    #[test_case(6..6, 3..6, true ; "insertion where a change ends")]
-    #[test_case(8..8, 3..6, false ; "insertion away from a change")]
-    fn changes_collide_when_they_share_base_lines(
-        a: Range<usize>,
-        b: Range<usize>,
-        expected: bool,
-    ) {
-        assert_eq!(overlaps(&a, &b), expected, "{WRONG_OVERLAP}");
-        assert_eq!(overlaps(&b, &a), expected, "{WRONG_OVERLAP}");
-    }
-
-    fn sides(base: Option<&str>, ours: Option<&str>, theirs: Option<&str>) -> ConflictSides {
+    fn sides(kind: ConflictKind, current: Option<&str>, incoming: Option<&str>) -> ConflictSides {
+        let stage = |text: Option<&str>| text.map(|_| STAGE_ID.to_owned());
         ConflictSides {
-            kind: ConflictKind::Text,
-            base: base.map(str::to_owned),
-            current: ours.map(str::to_owned),
-            incoming: theirs.map(str::to_owned),
-            stages: ConflictStages::default(),
+            kind,
+            base: Some(BASE.to_owned()),
+            current: current.map(str::to_owned),
+            incoming: incoming.map(str::to_owned),
+            stages: ConflictStages {
+                base: Some(STAGE_ID.to_owned()),
+                current: stage(current),
+                incoming: stage(incoming),
+            },
             labels: ConflictLabels {
                 incoming: Some(BRANCH.to_owned()),
                 ..ConflictLabels::default()
@@ -198,153 +511,208 @@ mod tests {
         }
     }
 
-    fn headers(sides: &ConflictSides) -> Vec<String> {
-        sections(PATH, sides, None)
-            .rows
-            .into_iter()
-            .filter(|row| row.kind == DiffKind::Header)
-            .map(|row| row.text)
+    fn on_disk(text: &str) -> Option<WorkingResult> {
+        Some(WorkingResult {
+            bytes: text.as_bytes().to_vec(),
+            hash: HASH.to_owned(),
+        })
+    }
+
+    fn resolver() -> Resolver {
+        Resolver::new(
+            PATH.to_owned(),
+            sides(ConflictKind::Text, Some(CURRENT), Some(INCOMING)),
+            on_disk(MARKED),
+        )
+    }
+
+    fn texts(rows: &[DiffRow], conflict: usize) -> Vec<(String, DiffKind)> {
+        rows.iter()
+            .filter(|row| row.conflict == Some(conflict))
+            .map(|row| (row.text.clone(), row.kind))
             .collect()
     }
 
-    #[test]
-    fn each_side_is_a_section_read_against_the_base() {
-        let ours = BASE.replace("b\n", "B\n");
-        let theirs = BASE.replace("m\n", "M\n");
-        let diff = sections(PATH, &sides(Some(BASE), Some(&ours), Some(&theirs)), None);
-        let texts: Vec<(&str, DiffKind)> = diff
-            .rows
-            .iter()
-            .map(|row| (row.text.as_str(), row.kind))
-            .collect();
+    fn header(text: &str) -> (String, DiffKind) {
+        (format!("@@ {text} @@"), DiffKind::Header)
+    }
 
-        let ours_at = texts
-            .iter()
-            .position(|row| *row == (&*format!("{OURS} {AGAINST_BASE}"), DiffKind::Header));
-        let theirs_at = texts.iter().position(|row| {
-            *row == (
-                &*format!("{THEIRS} ({BRANCH}) {AGAINST_BASE}"),
-                DiffKind::Header,
-            )
-        });
-        let added = |text| texts.iter().position(|row| *row == (text, DiffKind::Added));
+    fn line(text: &str, kind: DiffKind) -> (String, DiffKind) {
+        (text.to_owned(), kind)
+    }
 
-        assert_eq!(ours_at, Some(0), "{WRONG_SECTIONS}: {texts:?}");
-        let theirs_at = theirs_at.expect(WRONG_SECTIONS);
-        assert!(
-            added("B").is_some_and(|at| at < theirs_at),
-            "{WRONG_SECTIONS}"
-        );
-        assert!(
-            added("M").is_some_and(|at| at > theirs_at),
-            "{WRONG_SECTIONS}"
+    #[test_case(None, Accept::Current, Some(Take::Ours) ; "current")]
+    #[test_case(None, Accept::Incoming, Some(Take::Theirs) ; "incoming")]
+    #[test_case(None, Accept::Both, Some(Take::OursThenTheirs) ; "both")]
+    #[test_case(Some(Take::Ours), Accept::Current, None ; "current again clears it")]
+    #[test_case(Some(Take::Theirs), Accept::Incoming, None ; "incoming again clears it")]
+    #[test_case(Some(Take::OursThenTheirs), Accept::Both, None ; "both again clears it")]
+    #[test_case(Some(Take::Ours), Accept::Incoming, Some(Take::OursThenTheirs) ; "incoming after current")]
+    #[test_case(Some(Take::Theirs), Accept::Current, Some(Take::TheirsThenOurs) ; "current after incoming")]
+    #[test_case(Some(Take::TheirsThenOurs), Accept::Current, Some(Take::Theirs) ; "unticking current keeps incoming")]
+    #[test_case(Some(Take::OursThenTheirs), Accept::Incoming, Some(Take::Ours) ; "unticking incoming keeps current")]
+    #[test_case(Some(Take::Theirs), Accept::Both, Some(Take::OursThenTheirs) ; "both over one side")]
+    fn the_sides_toggle_like_checkboxes(
+        take: Option<Take>,
+        accept: Accept,
+        expected: Option<Take>,
+    ) {
+        assert_eq!(toggled(take, accept), expected, "{WRONG_TOGGLE}");
+    }
+
+    #[test_case(Accept::Current, "a\nb-current\nc\nd\ne-incoming\nf\ng\nh-current\ni\nj\n" ; "current")]
+    #[test_case(Accept::Incoming, "a\nb-incoming\nc\nd\ne-incoming\nf\ng\nh-incoming\ni\nj\n" ; "incoming")]
+    #[test_case(Accept::Both, "a\nb-current\nb-incoming\nc\nd\ne-incoming\nf\ng\nh-current\nh-incoming\ni\nj\n" ; "both")]
+    fn every_conflict_accepted_makes_the_result(accept: Accept, expected: &str) {
+        let mut resolver = resolver();
+        resolver.accept(0, accept);
+        assert_eq!(resolver.resolution(), None, "{RESOLVED_EARLY}");
+
+        resolver.accept(1, accept);
+
+        assert_eq!(resolver.unresolved(), 0, "{WRONG_RESULT}");
+        assert_eq!(
+            resolver.resolution(),
+            Some(Resolution::Contents(expected.to_owned())),
+            "{WRONG_RESULT}"
         );
     }
 
     #[test]
-    fn a_section_renders_as_the_plain_diff_of_its_side() {
-        let ours = BASE.replace("b\n", "B\n");
-        let theirs = BASE.replace("m\n", "M\n");
-        let diff = sections(
-            PATH,
-            &sides(Some(BASE), Some(&ours), Some(&theirs)),
-            Some(Path::new(PATH)),
-        );
-        let plain = unified(PATH, BASE, &ours).rows;
+    fn a_conflict_shows_both_sides_and_the_result_it_takes() {
+        let mut resolver = resolver();
+        let unresolved = texts(&resolver.rows(), 0);
+        resolver.accept(0, Accept::Incoming);
+        let accepted = texts(&resolver.rows(), 0);
 
         assert_eq!(
-            &diff.rows[1..=plain.len()],
-            plain.as_slice(),
-            "{WRONG_SECTIONS}"
-        );
-    }
-
-    #[test]
-    fn only_the_hunks_that_collide_are_marked() {
-        let ours = BASE.replace("b\n", "ours\n").replace("m\n", "M\n");
-        let theirs = BASE.replace("b\n", "theirs\n");
-        let marked: Vec<String> = headers(&sides(Some(BASE), Some(&ours), Some(&theirs)))
-            .into_iter()
-            .filter(|header| {
-                header.contains(CONFLICTS_WITH_THEIRS) || header.contains(CONFLICTS_WITH_OURS)
-            })
-            .collect();
-
-        assert_eq!(
-            marked,
+            unresolved,
             vec![
-                format!("@@ {CONFLICTS_WITH_THEIRS} @@"),
-                format!("@@ {CONFLICTS_WITH_OURS} @@"),
+                header(&format!("Conflict 1 of 2 \u{b7} {UNRESOLVED}")),
+                header("Current"),
+                line("b-current", DiffKind::Context),
+                header(&format!("Incoming ({BRANCH})")),
+                line("b-incoming", DiffKind::Context),
+                header("Result"),
+                line("b", DiffKind::Removed),
             ],
-            "{WRONG_MARKS}"
+            "{WRONG_ROWS}"
+        );
+        assert_eq!(
+            [accepted[0].clone(), accepted[6].clone()],
+            [
+                header("Conflict 1 of 2 \u{b7} accepted incoming"),
+                line("b-incoming", DiffKind::Added),
+            ],
+            "{WRONG_ROWS}"
         );
     }
 
     #[test]
-    fn changes_apart_mark_nothing() {
-        let ours = BASE.replace("b\n", "B\n");
-        let theirs = BASE.replace("m\n", "M\n");
-        let headers = headers(&sides(Some(BASE), Some(&ours), Some(&theirs)));
+    fn a_change_only_one_side_made_is_merged_already() {
+        let rows = resolver().rows();
+        let merged = rows
+            .iter()
+            .find(|row| row.text == "e-incoming")
+            .expect(WRONG_ROWS);
+
+        assert_eq!(
+            (merged.kind, merged.conflict, merged.after),
+            (DiffKind::Added, None, Some(5)),
+            "{WRONG_ROWS}"
+        );
+    }
+
+    #[test_case(0, 0 ; "a run that opens the file keeps only its end")]
+    #[test_case(LONG_RUN, 3 ; "a run between changes keeps both ends")]
+    fn a_long_unchanged_run_folds(at: usize, kept_before: usize) {
+        let lines: Vec<String> = (0..LONG_RUN * 2)
+            .map(|index| format!("{index}\n"))
+            .collect();
+        let base = lines.concat();
+        let edit = |text: &str| {
+            let mut edited = lines.clone();
+            edited[at] = format!("{text}\n");
+            edited.concat()
+        };
+        let mut sides = sides(
+            ConflictKind::Text,
+            Some(&edit("ours")),
+            Some(&edit("theirs")),
+        );
+        sides.base = Some(base);
+        let rows = Resolver::new(PATH.to_owned(), sides, None).rows();
+        let folds: Vec<&DiffRow> = rows
+            .iter()
+            .filter(|row| row.kind == DiffKind::Folded)
+            .collect();
+        let first = rows
+            .iter()
+            .position(|row| row.conflict.is_some())
+            .expect(WRONG_ROWS);
+
+        let before = rows[1..first]
+            .iter()
+            .filter(|row| row.kind == DiffKind::Context)
+            .count();
+        assert_eq!(before, kept_before, "{NOT_FOLDED}");
+        assert!(
+            folds
+                .iter()
+                .all(|row| row.text.ends_with(UNCHANGED_LINES) && row.folded.len() > 1),
+            "{NOT_FOLDED}"
+        );
+        assert_eq!(
+            rows.last().map(|row| row.kind),
+            Some(DiffKind::Folded),
+            "{NOT_FOLDED}"
+        );
+    }
+
+    #[test_case(MARKED, false ; "markers left")]
+    #[test_case(CURRENT, true ; "settled by hand")]
+    fn a_file_settled_by_hand_is_flagged(on: &str, flagged: bool) {
+        let resolver = Resolver::new(
+            PATH.to_owned(),
+            sides(ConflictKind::Text, Some(CURRENT), Some(INCOMING)),
+            on_disk(on),
+        );
+
+        assert_eq!(
+            resolver
+                .rows()
+                .iter()
+                .any(|row| row.text.contains(HAND_RESOLVED)),
+            flagged,
+            "{NO_NOTE}"
+        );
+    }
+
+    #[test_case(ConflictKind::DeletedByUs, None, Some(INCOMING), "Current" ; "deleted by current")]
+    #[test_case(ConflictKind::DeletedByThem, Some(CURRENT), None, "Incoming" ; "deleted by incoming")]
+    fn a_deleted_side_is_settled_whole(
+        kind: ConflictKind,
+        current: Option<&str>,
+        incoming: Option<&str>,
+        deleted: &str,
+    ) {
+        let resolver = Resolver::new(PATH.to_owned(), sides(kind, current, incoming), None);
+        let rows = resolver.rows();
+        let headers: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.kind == DiffKind::Header)
+            .map(|row| row.text.as_str())
+            .collect();
+
+        assert!(!resolver.is_text(), "{NOT_CHOOSER}");
+        assert_eq!(resolver.resolution(), None, "{NOT_CHOOSER}");
+        assert!(headers[0].contains(SETTLE_WHOLE), "{NOT_CHOOSER}");
         assert!(
             headers
                 .iter()
-                .all(|header| !header.contains(CONFLICTS_WITH_THEIRS)
-                    && !header.contains(CONFLICTS_WITH_OURS)),
-            "{WRONG_MARKS}: {headers:?}"
-        );
-    }
-
-    /// The edit that survived collides with the deletion, which changed every
-    /// line of the base.
-    #[test_case(false, THEIRS, CONFLICTS_WITH_THEIRS ; "deleted by them")]
-    #[test_case(true, OURS, CONFLICTS_WITH_OURS ; "deleted by us")]
-    fn a_side_that_deleted_the_file_is_one_row(ours_deleted: bool, deleted: &str, mark: &str) {
-        let edited = BASE.replace("b\n", "B\n");
-        let sides = match ours_deleted {
-            true => sides(Some(BASE), None, Some(&edited)),
-            false => sides(Some(BASE), Some(&edited), None),
-        };
-        let diff = sections(PATH, &sides, None);
-        let row = diff
-            .rows
-            .iter()
-            .position(|row| row.text.starts_with(deleted) && row.text.ends_with(DELETED))
-            .expect(NOT_DELETED);
-
-        assert_eq!(diff.rows[row].kind, DiffKind::Header, "{NOT_DELETED}");
-        assert!(
-            diff.rows
-                .get(row + 1)
-                .is_none_or(|next| next.kind == DiffKind::Header),
-            "{NOT_DELETED}"
-        );
-        assert!(
-            diff.rows.iter().any(|row| row.text.contains(mark)),
-            "{WRONG_MARKS}: {:?}",
-            diff.lines()
-        );
-    }
-
-    #[test]
-    fn a_file_both_sides_added_is_read_against_an_empty_base() {
-        let diff = sections(PATH, &sides(None, Some("ours\n"), Some("theirs\n")), None);
-        let kinds: Vec<(&str, DiffKind)> = diff
-            .rows
-            .iter()
-            .filter(|row| row.kind != DiffKind::Header)
-            .map(|row| (row.text.as_str(), row.kind))
-            .collect();
-
-        assert_eq!(
-            kinds,
-            vec![("ours", DiffKind::Added), ("theirs", DiffKind::Added)],
-            "{WRONG_SECTIONS}"
-        );
-        assert!(
-            headers(&sides(None, Some("ours\n"), Some("theirs\n")))
-                .iter()
-                .any(|header| header.contains(CONFLICTS_WITH_THEIRS)),
-            "{WRONG_MARKS}"
+                .any(|header| header.starts_with(&format!("@@ {deleted}"))
+                    && header.contains(DELETED)),
+            "{NOT_CHOOSER}: {headers:?}"
         );
     }
 }

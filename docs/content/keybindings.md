@@ -383,6 +383,9 @@ Some pickers add extra bindings on top of the defaults:
 | Workbench Editor | `Ctrl+PageUp` / `Ctrl+PageDown` | Previous / next tab |
 | Workbench Editor | `Ctrl+X k` | Close the active tab |
 | Workbench Editor | `Ctrl+X v` | Show a Markdown file rendered, or its source again |
+| Workbench Editor | `C` / `I` / `B` | Accept current / incoming / both in a conflict, or press again to undo |
+| Workbench Editor | `N` / `Shift+N` | Next / previous conflict |
+| Workbench Editor | `M` | Write a conflict's result and stage it |
 | Workbench Source Control | `Space` | Stage or unstage the file, folder, or whole section |
 | Workbench Source Control | `D` | Open the diff, or the commit under the cursor |
 | Workbench Source Control | `O` | Open the file and reveal it in the explorer |

@@ -19,8 +19,6 @@ use caudra_diff::{
 use caudra_highlight::{Highlighter, StyledSegment};
 use caudra_workspace::{ScmDiffLine, ScmDiffLineKind};
 
-use super::conflict;
-use super::repo::ConflictSides;
 use crate::editor::DiffKind;
 use crate::editor::highlight::MAX_LOOKBACK;
 
@@ -32,7 +30,7 @@ const BADGE_SEPARATOR: &str = " \u{b7} ";
 /// Past this many lines parsed, colouring costs more than the colour is worth.
 /// Only what the hunks reach is parsed, so this is reached by a change scattered
 /// through a file rather than merely by a large one.
-const MAX_HIGHLIGHT_LINES: usize = 20_000;
+pub(super) const MAX_HIGHLIGHT_LINES: usize = 20_000;
 
 /// One row of a rendered diff: the text without any `-`/`+` prefix, which side
 /// or sides it belongs to, the characters within it that changed or moved, and
@@ -52,6 +50,8 @@ pub struct DiffRow {
     /// The rows a [`DiffKind::Folded`] row stands for, which opening it puts
     /// back in its place.
     pub folded: Vec<DiffRow>,
+    /// The conflict of a merge tab the row belongs to, by its index.
+    pub conflict: Option<usize>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -95,7 +95,7 @@ impl Diff {
 /// rather than with the change. The lines a lookback did not truly fold over
 /// are at risk only of being coloured as if a block comment or raw string that
 /// opened above it had closed.
-fn side_colours(path: &str, content: &str, windows: &[Range<usize>]) -> SideColours {
+pub(super) fn side_colours(path: &str, content: &str, windows: &[Range<usize>]) -> SideColours {
     let lines: Vec<&str> = content.lines().collect();
     let mut colours = HashMap::new();
     for window in windows {
@@ -134,7 +134,7 @@ fn touched(hunks: &[DiffHunk]) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
 /// What has to be parsed to colour `wanted`: every range reached back by the
 /// lookback, and anything that then overlaps merged, since walking through a
 /// short gap costs less than starting a parser over above the next hunk.
-fn windows(wanted: &[Range<usize>]) -> Vec<Range<usize>> {
+pub(super) fn windows(wanted: &[Range<usize>]) -> Vec<Range<usize>> {
     let mut windows: Vec<Range<usize>> = Vec::new();
     for range in wanted {
         let start = range.start.saturating_sub(MAX_LOOKBACK).max(1);
@@ -146,40 +146,33 @@ fn windows(wanted: &[Range<usize>]) -> Vec<Range<usize>> {
     windows
 }
 
-fn parsed_lines(windows: &[Range<usize>]) -> usize {
+pub(super) fn parsed_lines(windows: &[Range<usize>]) -> usize {
     windows.iter().map(|window| window.end - window.start).sum()
 }
 
 /// The colours of a 1-indexed line on one side.
-fn colours_at(side: &SideColours, line: usize) -> Vec<StyledSegment> {
+pub(super) fn colours_at(side: &SideColours, line: usize) -> Vec<StyledSegment> {
     side.get(&line).cloned().unwrap_or_default()
 }
 
-type SideColours = HashMap<usize, Vec<StyledSegment>>;
+pub(super) type SideColours = HashMap<usize, Vec<StyledSegment>>;
 type Sides = (SideColours, SideColours);
 
-/// What a diff tab compares: two versions of a file, or the stages a merge
-/// left behind for a conflicted one.
-pub enum DiffSides {
-    Change { old: String, new: String },
-    Conflict(ConflictSides),
+/// What a diff tab compares: two versions of a file.
+pub struct DiffSides {
+    pub old: String,
+    pub new: String,
 }
 
 impl DiffSides {
     /// See [`unified`].
     pub fn unified(&self, path: &str) -> Diff {
-        match self {
-            Self::Change { old, new } => unified(path, old, new),
-            Self::Conflict(sides) => conflict::sections(path, sides, Some(Path::new(path))),
-        }
+        unified(path, &self.old, &self.new)
     }
 
     /// See [`line_unified`].
     pub fn line_unified(&self, path: &str) -> Diff {
-        match self {
-            Self::Change { old, new } => line_unified(path, old, new),
-            Self::Conflict(sides) => conflict::sections(path, sides, None),
-        }
+        line_unified(path, &self.old, &self.new)
     }
 }
 
@@ -187,24 +180,17 @@ impl DiffSides {
 /// That can take half a second, so a tab opens on [`line_unified`] and takes
 /// these from a worker.
 pub fn unified(path: &str, old: &str, new: &str) -> Diff {
-    rendered(path, old, new, diff(Some(Path::new(path)), old, new), &[])
+    rendered(path, old, new, diff(Some(Path::new(path)), old, new))
 }
 
 /// The rows of a change matched line by line, which is quick enough to open a
 /// tab on.
 pub fn line_unified(path: &str, old: &str, new: &str) -> Diff {
-    rendered(path, old, new, diff(None, old, new), &[])
+    rendered(path, old, new, diff(None, old, new))
 }
 
-/// The rows of `computed`, each hunk's heading followed by the note `notes`
-/// holds at the hunk's index, if any.
-pub(super) fn rendered(
-    path: &str,
-    old: &str,
-    new: &str,
-    computed: ComputedDiff,
-    notes: &[Option<&str>],
-) -> Diff {
+/// The rows of `computed`, each hunk under its heading.
+fn rendered(path: &str, old: &str, new: &str, computed: ComputedDiff) -> Diff {
     let mut diff = Diff {
         badge: computed.badge(),
         ..Diff::default()
@@ -230,10 +216,6 @@ pub(super) fn rendered(
             Some(scope) => Some(scope.as_str()),
             None if index > 0 => Some(GAP),
             None => None,
-        };
-        let heading = match (heading, notes.get(index).copied().flatten()) {
-            (Some(heading), Some(note)) => Some(format!("{heading}{BADGE_SEPARATOR}{note}")),
-            (heading, note) => heading.or(note).map(str::to_owned),
         };
         if let Some(heading) = heading {
             diff.push(
@@ -361,6 +343,7 @@ fn row(
         counterpart: counterpart(moves, before, after),
         segments,
         folded: Vec::new(),
+        conflict: None,
     }
 }
 

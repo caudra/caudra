@@ -14,6 +14,7 @@ use caudra_files::fs;
 mod image_viewport;
 pub mod keys;
 mod menu;
+mod merge;
 mod pointer;
 mod quick_open;
 mod scm;
@@ -70,7 +71,7 @@ use scm::backend::{
 use scm::diff::DiffSides;
 use scm::graph::Range;
 use scm::remote::{RemoteOp, RemoteOps};
-use scm::repo::Commit;
+use scm::repo::{Change, Commit};
 use scm::syntax_diffs::SyntaxDiffs;
 use scm::{MIN_SECTION_ROWS, Scm, Section};
 use scroll::{Scrollbar, ScrollbarMouse};
@@ -2579,6 +2580,10 @@ impl Workbench {
                 }
                 WorkbenchAction::Consumed
             }
+            Target::Conflict(index) => {
+                self.settle_whole(action, *index);
+                WorkbenchAction::Consumed
+            }
         }
     }
 
@@ -4201,6 +4206,17 @@ impl Workbench {
             self.open_remote_change_diff();
             return;
         }
+        match self.scm.selected_conflict() {
+            Ok(Some((change, resolver))) => {
+                self.open_conflict(&change, resolver);
+                return;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.flash = Some(error.to_string());
+                return;
+            }
+        }
         let (change, sides) = match self.scm.selected_sides() {
             Ok(Some(selected)) => selected,
             Ok(None) => return,
@@ -4209,21 +4225,26 @@ impl Workbench {
                 return;
             }
         };
-        let side = match (&sides, change.staged) {
-            (DiffSides::Conflict(_), _) => CONFLICT,
-            (DiffSides::Change { .. }, true) => STAGED,
-            (DiffSides::Change { .. }, false) => WORKING,
+        let side = match change.staged {
+            true => STAGED,
+            false => WORKING,
         };
-        let name = self.relative(&change.path).display().to_string();
-        let title = format!(
-            "{} \u{2194} {side}",
-            diff_name(name, change.from.as_deref())
-        );
+        let title = self.change_title(&change, side);
         self.push_diff_tab(&change.path, &change.relative, title, sides);
         self.focus = Focus::Editor;
         // A diff names a real file, so the explorer has somewhere to go even
         // though the pane it was opened from is the one already in place.
         self.reveal_active();
+    }
+
+    /// What a tab over `change` is called: its name, and the `side` it is
+    /// read against.
+    fn change_title(&self, change: &Change, side: &str) -> String {
+        let name = self.relative(&change.path).display().to_string();
+        format!(
+            "{} \u{2194} {side}",
+            diff_name(name, change.from.as_deref())
+        )
     }
 
     /// Opens the commit under the cursor as a read-only tab: everything the
@@ -4317,7 +4338,7 @@ impl Workbench {
             commit.id
         );
         let path = workdir.join(&commit.id).join(&file.relative);
-        self.push_diff_tab(&path, &file.relative, title, DiffSides::Change { old, new });
+        self.push_diff_tab(&path, &file.relative, title, DiffSides { old, new });
         self.focus = Focus::Editor;
     }
 
@@ -4342,7 +4363,7 @@ impl Workbench {
             diff_name(file.relative.clone(), file.from.as_deref()),
         );
         let path = workdir.join(&key).join(&file.relative);
-        self.push_diff_tab(&path, &file.relative, title, DiffSides::Change { old, new });
+        self.push_diff_tab(&path, &file.relative, title, DiffSides { old, new });
         self.focus = Focus::Editor;
     }
 
@@ -4588,6 +4609,9 @@ impl Workbench {
     }
 
     fn editor_key(&mut self, key: KeyEvent) -> WorkbenchAction {
+        if let Some(action) = self.merge_key(key) {
+            return action;
+        }
         let rows = self.panes.text.height as usize;
         let Some(tab) = self.editor.active_mut() else {
             return WorkbenchAction::Consumed;
@@ -5480,7 +5504,7 @@ mod tests {
     const MARKED_TEXT: &str = "one\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feature\nthree\n";
     const MARKER: &str = "<<<<<<<";
     const NOT_A_CONFLICT_VIEW: &str =
-        "a conflicted change opens on each side against the base, collisions marked";
+        "a conflicted change opens on its merge, each conflict showing both sides and the result";
     const WRONG_REMOTE_SIDES: &str =
         "a workspace change reads the sides it has, which for a conflict is HEAD and the disk";
     /// What [`nested_repository`] commits.
@@ -8408,19 +8432,25 @@ mod tests {
         }
     }
 
-    /// The active tab shows both sides against the base, with the edit to the
-    /// line both sides rewrote marked as a collision.
+    /// The active tab is the merge of the stages: the line both sides
+    /// rewrote is a conflict showing each side and the result, and none of
+    /// git's markers are read in from the file.
     fn shows_conflict(workbench: &Workbench) -> bool {
         let Some(rows) = workbench.editor.active().and_then(Tab::diff_rows) else {
             return false;
         };
-        let has = |text: &str| rows.iter().any(|row| row.text.contains(text));
-        has(&format!(
-            "{} {}",
-            scm::conflict::THEIRS,
-            scm::conflict::AGAINST_BASE
-        )) && has(scm::conflict::CONFLICTS_WITH_THEIRS)
-            && !has(MARKER)
+        let has = |text: &str| {
+            rows.iter()
+                .any(|row| row.conflict == Some(0) && row.text.contains(text))
+        };
+        [
+            scm::conflict::CURRENT,
+            scm::conflict::INCOMING,
+            scm::conflict::RESULT,
+        ]
+        .into_iter()
+        .all(has)
+            && !rows.iter().any(|row| row.text.contains(MARKER))
     }
 
     #[test]
@@ -8446,12 +8476,9 @@ mod tests {
         );
 
         workbench.open_diff();
-        assert!(shows_conflict(&workbench), "{LINE_ROWS_FIRST}");
 
-        workbench.syntax_diffs.finish_next();
-        workbench.tick();
-        assert!(shows_conflict(&workbench), "{SYNTAX_ROWS_LANDED}");
-        assert!(!workbench.is_diffing(), "{SYNTAX_ROWS_LANDED}");
+        assert!(shows_conflict(&workbench), "{NOT_A_CONFLICT_VIEW}");
+        assert!(!workbench.is_diffing(), "{NOT_A_CONFLICT_VIEW}");
     }
 
     #[test_case(true, GitMark::Conflicted, ScmSide::Head, ScmSide::Index ; "staged")]
