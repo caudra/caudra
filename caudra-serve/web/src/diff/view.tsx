@@ -4,8 +4,7 @@ import { ChevronDownIcon, ChevronUpIcon, InfoIcon, LoaderCircleIcon } from "luci
 import { Compartment, EditorState, Text } from "@codemirror/state"
 import { EditorView, drawSelection, keymap, lineNumbers } from "@codemirror/view"
 import { history, historyKeymap, indentWithTab } from "@codemirror/commands"
-import { defaultHighlightStyle, syntaxHighlighting, type LanguageSupport } from "@codemirror/language"
-import { oneDarkHighlightStyle } from "@codemirror/theme-one-dark"
+import { syntaxHighlighting, type LanguageSupport } from "@codemirror/language"
 import { getNonce } from "get-nonce"
 
 import { Button } from "@/components/ui/button"
@@ -13,6 +12,7 @@ import { cn } from "@/lib/utils"
 import { language } from "@/workbench/language"
 import type { HunkAction } from "@/workbench/schema"
 import { oldNumbers, paintSide, paintUnified, painted, type Handlers } from "./editor"
+import { diffHighlight, diffLanguage } from "./highlight"
 import { HUNK_KEYS, hunkAt } from "./hunk"
 import { diffModel, engineNote, fallbackStructure, fileLine, splitLayout, unifiedLayout, withoutFinalBreak, type DiffStructure, type Excerpt, type HunkRef, type MoveLink, type Side } from "./model"
 import "./diff.css"
@@ -81,7 +81,7 @@ function useNarrow(root: RefObject<HTMLElement | null>) {
 const theme = EditorView.theme({
   "&": { backgroundColor: "var(--background)", color: "var(--foreground)" },
   ".cm-scroller": { fontFamily: "var(--font-mono)", lineHeight: "1.6" },
-  ".cm-content": { caretColor: "var(--foreground)" },
+  ".cm-content": { caretColor: "var(--foreground)", color: "var(--dv-text)" },
   ".cm-gutters": { backgroundColor: "var(--background)", color: "var(--dv-number)", border: "none", borderRight: "2px solid var(--background)" },
   ".cm-cursor, .cm-cursor-secondary": { borderLeftColor: "var(--foreground)" },
   "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground": { backgroundColor: "color-mix(in srgb, var(--primary) 25%, transparent)" },
@@ -117,7 +117,7 @@ export default function DiffView(props: DiffViewProps) {
   const [expanded, setExpanded] = useState(NO_FOLDS)
   const [support, setSupport] = useState<LanguageSupport | null>(null)
   const dark = useSyncExternalStore(subscribeTheme, darkClass)
-  const highlighter = dark ? oneDarkHighlightStyle : defaultHighlightStyle
+  const highlighter = diffHighlight(dark)
   const [slots, setSlots] = useState<ReadonlyMap<number, HTMLElement>>(new Map())
   const [change, setChange] = useState(-1)
   const shown = useRef({ model, mode, change, deleted: [] as { before: number; old: { start: number; end: number } }[] })
@@ -163,7 +163,7 @@ export default function DiffView(props: DiffViewProps) {
   useEffect(() => {
     setSupport(null)
     let disposed = false
-    void language(path).then(loaded => { if (!disposed) setSupport(loaded) })
+    void language(path).then(loaded => { if (!disposed) setSupport(loaded && diffLanguage(loaded)) })
     return () => { disposed = true }
   }, [path])
 

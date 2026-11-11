@@ -10,6 +10,7 @@
   --dv-separator-mix: 96%;
   --dv-gutter-gap-mix: 98.65%;
   --dv-gap-mix: 92%;
+  --dv-text: #24292e;
   --dv-base: var(--dv-moved-base);
   --dv-number: color-mix(in lab, var(--foreground) 65%, var(--background));
   --dv-separator: color-mix(in lab, var(--background) var(--dv-separator-mix), var(--dv-mixer));
@@ -30,6 +31,7 @@
   --dv-emphasis-alpha: 20%;
   --dv-separator-mix: 85%;
   --dv-gutter-gap-mix: 96.6%;
+  --dv-text: #e1e4e8;
 }
 .dv-split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 .dv-side { min-width: 0; overflow: hidden; }
