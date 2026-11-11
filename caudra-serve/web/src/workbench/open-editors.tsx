@@ -53,7 +53,7 @@ function OpenEditors({ open, toggle }: { open: boolean; toggle: () => void }) {
   const close = useCloseTabs()
   const listings = useMemo<Listing[]>(() => groupOrder(center.root).map(group => ({ group, ids: center.groups[group]?.tabs.filter(id => isEditor(center.tabs[id])) ?? [] })), [center])
   const ids = listings.flatMap(listing => listing.ids)
-  const editors = ids.map(id => center.tabs[id] as EditorTab)
+  const editors = ids.map(id => center.tabs[id]).filter(isEditor)
   const edited = useHosted(() => editors.filter(unsaved).length)
   const toSave = useHosted(() => new Set(editors.map(savable).filter(key => key !== null)).size)
   const list = useRef<HTMLDivElement>(null)
