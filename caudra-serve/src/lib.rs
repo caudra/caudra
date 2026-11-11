@@ -140,10 +140,11 @@ pub const SIGNED_IN_LINE: &str = "A browser signed in";
 /// What `caudra serve pair` prints before a link for each address.
 pub const PAIR_LINE: &str = "Open one of these links on the other device. A link signs in one device, once, within 5 minutes:";
 /// What `caudra serve pair` prints on a terminal before the link it shows.
-pub const PAIR_SCREEN_LINE: &str = "Scan this code with the other device, or open its link there. It signs in one device, once, within 5 minutes:";
-pub const PAIR_PROMPT: &str = "Number for another interface's code, Enter to quit: ";
+pub const PAIR_SCREEN_LINE: &str = "Scan this code with the other device, or open the link there. The link signs in one device, once, within 5 minutes:";
+pub const PAIR_PROMPT: &str =
+    "Type a number to show another interface's code, or press Enter to quit: ";
 /// What a started server prints under the QR code of its likeliest link.
-pub const PAIR_HINT: &str = "Run caudra serve pair for another interface's code.";
+pub const PAIR_HINT: &str = "Run caudra serve pair to show another interface's code.";
 const SHOWN_MARKER: char = '*';
 const NO_INTERFACE: &str = "No interface has the name or address ";
 const CHOOSE_INTERFACE: &str = "Choose one of: ";
