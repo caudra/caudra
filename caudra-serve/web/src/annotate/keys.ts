@@ -18,7 +18,9 @@ const KEY_NAMES: Record<string, string> = {
   arrowright: "→",
   delete: "Delete",
   backspace: "Backspace",
-  drag: "drag"
+  enter: "Enter",
+  drag: "drag",
+  dblclick: "Double-click"
 }
 const ARIA_NAMES: Record<string, string> = {
   shift: "Shift",
@@ -60,6 +62,7 @@ export const EDITOR_KEYS = [
   { id: "redo", label: "Redo", group: "Edit", keys: ["mod+shift+z", "ctrl+y"], mac: ["mod+shift+z"] },
   { id: "select-all", label: "Select all", group: "Edit", keys: ["mod+a"] },
   { id: "duplicate", label: "Duplicate", group: "Edit", keys: ["mod+d"] },
+  { id: "edit-label", label: "Edit label", group: "Edit", keys: ["enter", "dblclick"] },
   { id: "delete", label: "Delete mark", group: "Edit", keys: ["delete", "backspace"] },
   { id: "clear", label: "Clear marks", group: "Edit", keys: ["mod+delete", "mod+backspace"] },
   { id: "nudge", label: "Nudge", group: "Edit", keys: ["arrowup", "arrowdown", "arrowleft", "arrowright"] },

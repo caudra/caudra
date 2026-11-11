@@ -60,7 +60,8 @@ type Gesture = { id: number; from: Point } & (
 )
 type Drag = Extract<Gesture, { kind: "drag" }>
 type SelectionBox = Extract<Gesture, { kind: "box" }>
-type Typing = { at: Point; left: number; top: number; text: string }
+/** A label being typed: a new one at `at`, or the one at `index` in the list. */
+type Typing = { at: Point; text: string; index: number | null }
 
 /** `list` as `drag` leaves it: the held marks moved together, or one mark reshaped by a handle. */
 function dragged(list: Mark[], { grab, indices, from, to, constrained }: Drag, image: Size): Mark[] {
@@ -128,6 +129,8 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
     return bitmap && width ? bitmap.width / width : 1
   }
   const context = () => canvas.current?.getContext("2d") ?? null
+  /** How far from a mark, in image pixels, a press still reaches it. */
+  const reach = (touch: boolean) => (touch ? TOUCH_REACH_PX : MOUSE_REACH_PX) * scale()
 
   useEffect(() => {
     const drawing = context()
@@ -135,16 +138,45 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
     const handle = HANDLE_RADIUS_PX * scale()
     drawing.clearRect(0, 0, bitmap.width, bitmap.height)
     drawing.drawImage(bitmap, 0, 0)
-    drawMarks(drawing, shown, bitmap)
+    drawMarks(drawing, typing?.index == null ? shown : shown.toSpliced(typing.index, 1), bitmap)
     drawSelection(drawing, selected.map((index) => shown[index]), bitmap, handle)
     if (gesture?.kind === "box") drawSelectionBox(drawing, spanned(gesture.from, gesture.to), handle)
-  }, [bitmap, list, gesture, selected])
+  }, [bitmap, list, gesture, selected, typing?.index])
 
   const change = (next: Mark[]) => setChanges(commit(changes, next))
-  const withTyped = () =>
-    typing?.text.trim() && list.length < MAX_MARKS
-      ? [...list, { kind: "text", ...style, at: typing.at, text: typing.text.trim() } satisfies Mark]
-      : list
+  /** The marks with the label being typed in place: added, rewritten, or removed when emptied. */
+  const typed = () => {
+    if (!typing) return list
+    const text = typing.text.trim()
+    if (typing.index === null)
+      return text && list.length < MAX_MARKS ? [...list, { kind: "text", ...style, at: typing.at, text } satisfies Mark] : list
+    const label = list[typing.index]
+    if (!text) return removeMarks(list, [typing.index])
+    return label.kind === "text" && label.text !== text ? list.with(typing.index, { ...label, text }) : list
+  }
+  const editLabel = (marks: Mark[], index: number) => {
+    const label = marks[index]
+    if (label.kind !== "text") return
+    setSelected([])
+    setTyping({ at: label.at, text: label.text, index })
+  }
+  /** The label a press at `point` lands on, if any. */
+  const labelAt = (marks: Mark[], point: Point, touch: boolean) => {
+    const drawing = context()
+    if (!bitmap || !drawing) return null
+    const grab = grabAt(marks, null, point, reach(touch), bitmap, measureWith(drawing))
+    return grab && marks[grab.index].kind === "text" ? grab.index : null
+  }
+  /** Where an image point sits in the stage, in CSS pixels. */
+  const inStage = (at: Point) => {
+    const shownAt = canvas.current?.getBoundingClientRect()
+    const box = stage.current?.getBoundingClientRect()
+    if (!bitmap || !shownAt || !box) return { left: 0, top: 0 }
+    return {
+      left: shownAt.left - box.left + (at.x * shownAt.width) / bitmap.width,
+      top: shownAt.top - box.top + (at.y * shownAt.height) / bitmap.height
+    }
+  }
   const add = (mark: Mark) => {
     if (list.length >= MAX_MARKS) toast.error(TOO_MANY_MARKS)
     else change([...list, mark])
@@ -201,7 +233,7 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
     const inside = drawing ? marksInBox(list, spanned(from, to), image, measureWith(drawing)) : []
     return [...kept, ...inside.filter((index) => !kept.includes(index))]
   }
-  const pointAt = (event: React.PointerEvent): Point | null => {
+  const pointAt = (event: React.MouseEvent): Point | null => {
     const rect = canvas.current?.getBoundingClientRect()
     if (!bitmap || !rect?.width || !rect.height) return null
     const along = (offset: number, shown: number, pixels: number) =>
@@ -232,6 +264,8 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
         return duplicate()
       case "delete":
         return remove()
+      case "edit-label":
+        return selected.length === 1 ? editLabel(list, selected[0]) : undefined
       case "clear":
         return clear()
       case "nudge":
@@ -277,7 +311,7 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
             }
           }
           const action = editorAction(event.nativeEvent, MAC)
-          if (!action) return
+          if (!action || (action === "edit-label" && target !== canvas.current)) return
           event.preventDefault()
           run(action, event.key)
         }}
@@ -298,7 +332,7 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
           <Button variant="ghost" className="annotate-text-button" onClick={onCancel}>
             Cancel
           </Button>
-          <Button className="annotate-text-button" onClick={() => onConfirm(withTyped())}>
+          <Button className="annotate-text-button" onClick={() => onConfirm(typed())}>
             {confirmLabel}
           </Button>
         </Toolbar>
@@ -326,10 +360,20 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
                 event.preventDefault()
                 event.currentTarget.focus()
                 const id = event.pointerId
-                if (tool === "select") {
-                  const reach = (event.pointerType === "touch" ? TOUCH_REACH_PX : MOUSE_REACH_PX) * scale()
+                const touch = event.pointerType === "touch"
+                const marks = typed()
+                if (typing) {
+                  change(marks)
+                  setTyping(null)
+                  if (tool !== "text") return
+                }
+                if (tool === "text") {
+                  const label = labelAt(marks, point, touch)
+                  if (label === null) setTyping({ at: point, text: "", index: null })
+                  else editLabel(marks, label)
+                } else if (tool === "select") {
                   const single = selected.length === 1 ? selected[0] : null
-                  const grab = grabAt(list, single, point, reach, bitmap, measureWith(drawing))
+                  const grab = grabAt(list, single, point, reach(touch), bitmap, measureWith(drawing))
                   event.currentTarget.setPointerCapture(id)
                   if (!grab) {
                     const kept = event.shiftKey ? selected : []
@@ -342,15 +386,6 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
                   setSelected(picked)
                   setStyle({ color: list[grab.index].color, size: list[grab.index].size })
                   setGesture({ kind: "drag", id, from: point, to: point, grab, indices: picked, constrained: false, deselect })
-                } else if (tool === "text") {
-                  const box = stage.current?.getBoundingClientRect()
-                  change(withTyped())
-                  setTyping({
-                    at: point,
-                    left: event.clientX - (box?.left ?? 0),
-                    top: event.clientY - (box?.top ?? 0),
-                    text: ""
-                  })
                 } else if (tool === "marker") add({ kind: "marker", ...style, at: point, n: nextMarker(list) })
                 else if (list.length >= MAX_MARKS) toast.error(TOO_MANY_MARKS)
                 else {
@@ -385,6 +420,11 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
                 } else if (point) setSelected(boxed(gesture, point, bitmap))
               }}
               onPointerCancel={() => setGesture(null)}
+              onDoubleClick={(event) => {
+                const point = pointAt(event)
+                const label = point && tool === "select" ? labelAt(list, point, false) : null
+                if (label !== null) editLabel(list, label)
+              }}
               onContextMenu={(event) => event.preventDefault()}
             />
           )}
@@ -392,16 +432,17 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
             <input
               autoFocus
               className="annotate-label"
-              style={{ left: typing.left, top: typing.top }}
+              style={inStage(typing.at)}
               aria-label="Label text"
               placeholder="Type a label and press Enter"
               maxLength={MAX_LABEL_CHARS}
               value={typing.text}
+              onFocus={(event) => event.currentTarget.select()}
               onChange={(event) => setTyping({ ...typing, text: event.target.value })}
               onKeyDown={(event) => {
                 if (event.key === "Enter") {
                   event.preventDefault()
-                  change(withTyped())
+                  change(typed())
                   setTyping(null)
                 } else if (event.key === "Escape") {
                   event.preventDefault()

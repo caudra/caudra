@@ -75,11 +75,20 @@ async function mount(initial: Mark[] = []) {
     act(() => {
       target.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }))
     })
+  const labelInput = () => document.querySelector<HTMLInputElement>("input[aria-label='Label text']")
+  const typeLabel = (text: string, done: string) => {
+    const input = labelInput()!
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, text)
+      input.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    key(input, { key: done })
+  }
   const confirmed = () => {
     click([...document.querySelectorAll("button")].find((element) => element.textContent === "Add")!)
     return confirm.mock.calls.at(-1)?.[0]
   }
-  return { canvas, button, click, pointer, drag, shiftClick, key, confirmed, cancel }
+  return { canvas, button, click, pointer, drag, shiftClick, key, labelInput, typeLabel, confirmed, cancel }
 }
 
 test("a drag on the half-size image draws in image pixels", async () => {
@@ -115,20 +124,33 @@ test("markers count up with each click", async () => {
 test("a label commits on Enter and is dropped on Escape", async () => {
   const view = await mount()
   view.click(view.button("Label"))
-  const type = (at: [number, number], text: string, key: string) => {
-    view.pointer("pointerdown", at)
-    const input = document.querySelector<HTMLInputElement>("input[aria-label='Label text']")!
-    act(() => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, text)
-      input.dispatchEvent(new Event("input", { bubbles: true }))
-    })
-    view.key(input, { key })
-  }
-  type([70, 70], "too wide", "Enter")
-  type([90, 90], "never mind", "Escape")
+  view.pointer("pointerdown", [70, 70])
+  view.typeLabel("too wide", "Enter")
+  view.pointer("pointerdown", [90, 90])
+  view.typeLabel("never mind", "Escape")
   expect(view.cancel).not.toHaveBeenCalled()
-  expect(document.querySelector("input[aria-label='Label text']")).toBeNull()
+  expect(view.labelInput()).toBeNull()
   expect(view.confirmed()).toEqual([{ kind: "text", color: "red", size: "medium", at: { x: 100, y: 100 }, text: "too wide" }])
+})
+
+test("a label is edited by double-click, Enter or the Label tool, and emptying it removes it", async () => {
+  const label = (text: string): Mark => ({ kind: "text", color: "red", size: "medium", at: { x: 100, y: 100 }, text })
+  const view = await mount([label("first")])
+  view.click(view.button("Select"))
+  act(() => {
+    view.canvas.dispatchEvent(new MouseEvent("dblclick", { clientX: 72, clientY: 72, bubbles: true }))
+  })
+  expect(view.labelInput()?.value).toBe("first")
+  view.typeLabel("second", "Enter")
+  view.click(view.button("Label"))
+  view.pointer("pointerdown", [72, 72])
+  view.typeLabel("never mind", "Escape")
+  expect(view.confirmed()).toEqual([label("second")])
+  view.click(view.button("Select"))
+  view.drag([72, 72], [72, 72])
+  view.key(view.canvas, { key: "Enter" })
+  view.typeLabel(" ", "Enter")
+  expect(view.confirmed()).toEqual([])
 })
 
 test("undo takes back the last mark, and clear takes them all", async () => {
