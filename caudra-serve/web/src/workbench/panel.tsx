@@ -1,7 +1,9 @@
 import { lazy, Suspense, useEffect, useState } from "react"
 
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { CLEARED_SEARCH_LINK, type SearchLink } from "@/lib/layout"
+import { HelpButton } from "@/docs/help-button"
+import { usePhoneLayout } from "@/hooks/use-mobile"
+import { CLEARED_SEARCH_LINK, type PanelSelection, type SearchLink } from "@/lib/layout"
 import { nodeOf } from "@/lib/node"
 import { MachineName } from "@/nodes/machine"
 import { usePanel } from "@/router"
@@ -41,11 +43,22 @@ function Unavailable() {
   const reason = useNoWorktreeReason()
   const failed = useApp(state => state.projectsError !== null)
   const refreshProjects = useApp(state => state.refreshProjects)
+  const phone = usePhoneLayout()
+  const { panel } = usePanel()
   return <div className="flex min-h-0 flex-1 flex-col gap-2 p-2" data-testid="workbench-unavailable">
-    {reason && <p className="px-2 pt-2 text-sm text-muted-foreground">{reason}</p>}
+    <div className="flex items-start">
+      {reason && <p className="flex-1 px-2 pt-2 text-sm text-muted-foreground">{reason}</p>}
+      {phone && <PhoneHelp panel={panel} />}
+    </div>
     {failed && <button className="wb-action self-start border" onClick={() => { void refreshProjects() }}>Refresh projects</button>}
     <WorktreeChoice />
   </div>
+}
+
+/** On a phone, Files and Changes have no title row, so their help sits in the panel. */
+function PhoneHelp({ panel }: { panel: PanelSelection }) {
+  if (panel !== "files" && panel !== "changes") return null
+  return <HelpButton className="ml-auto" topic={panel} label={panel === "files" ? "Files" : "Changes"} />
 }
 
 function WorktreePanel({ hosted }: { hosted: HostedWorkbench }) {
@@ -54,6 +67,7 @@ function WorktreePanel({ hosted }: { hosted: HostedWorkbench }) {
   const [picker, setPicker] = useState<{ kind: PickerKind; link?: SearchLink } | null>(null)
   const shownFile = useShownFile(worktree)
   const [caudraView, setCaudraView] = useCaudraFilesView()
+  const phone = usePhoneLayout()
   useEffect(() => {
     if (panel !== "files" || search.search === undefined) return
     setPicker({ kind: "search", link: search })
@@ -70,6 +84,7 @@ function WorktreePanel({ hosted }: { hosted: HostedWorkbench }) {
       <MachineName node={nodeOf(worktree)} />
       <button className="wb-action" onClick={() => setPicker({ kind: "quick" })}>Quick open</button>
       <button className="wb-action" onClick={() => setPicker({ kind: "search" })}>Search</button>
+      {phone && <PhoneHelp panel={panel} />}
     </div>
     {workbench.watch && <p role="status" className="shrink-0 px-3 py-2 text-xs text-muted-foreground">{workbench.watch}</p>}
     {workbench.backupFailed && <p role="alert" className="wb-error">Browser draft backup is unavailable. Save your edits before reloading or changing the window layout.</p>}

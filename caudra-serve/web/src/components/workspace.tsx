@@ -112,11 +112,11 @@ function RightPanel({ phone = false, workbenchLoaded }: { phone?: boolean; workb
     undoToast("Panel closed", () => setPanel(panel))
   }
   return <section aria-label="Workspace panel" className="flex h-full min-h-0 min-w-0 flex-col">
-    <div className="flex shrink-0 border-b">
+    {!(phone && isWorkbenchPanel(panel)) && <div className="flex shrink-0 border-b">
       {phone ? <h2 className="flex min-w-0 flex-1 items-center px-3 text-sm font-medium">{PANELS[panel].label}</h2> : <PanelNavigation />}
       {isHelpTopic(panel) && <HelpButton topic={panel} label={PANELS[panel].label} className={PANEL_BUTTON} />}
       <Button className={PANEL_BUTTON} variant="ghost" size="icon-sm" aria-label="Close panel" onClick={close}><XIcon /></Button>
-    </div>
+    </div>}
     {workbenchLoaded && <div className={isWorkbenchPanel(panel) ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
       <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading workbench…</p>}><WorkbenchPanel /></Suspense>
     </div>}

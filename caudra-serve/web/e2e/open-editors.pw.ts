@@ -44,8 +44,8 @@ test("Open Editors lists the open files, marks an edited one, and saves it", asy
   const header = files.getByRole("button", { name: /^Open Editors/i })
 
   await page.goto(`${session}?panel=files`)
-  await expect(header).toHaveAttribute("aria-expanded", phone ? "true" : "false")
-  if (!phone) await header.click()
+  await expect(header, "with no editor tabs, Open Editors starts collapsed").toHaveAttribute("aria-expanded", "false")
+  await header.click()
   await expect(files.getByText("No open editors.", { exact: true })).toBeVisible()
 
   await tree.getByRole("treeitem", { name: FIRST, exact: true }).click()
