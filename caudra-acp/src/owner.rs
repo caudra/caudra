@@ -147,6 +147,23 @@ impl AttachedSession {
         }
     }
 
+    /// A tab's session the host runs in `slot`, which the tab reaches across `channel`: closing
+    /// lets go of the channel, then closes the slot as told.
+    #[cfg(debug_assertions)]
+    pub fn across(channel: Self, slot: Self) -> Self {
+        let stopped = slot.stopped.clone();
+        let close = move |release| -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            Box::pin(async move {
+                channel.close().await;
+                slot.stop(release).await;
+            })
+        };
+        Self {
+            close: Some(Box::new(close)),
+            stopped,
+        }
+    }
+
     /// What tells when the session's runtime has stopped, which may be long after
     /// [`Self::close`] ended.
     pub fn fence(&self) -> StopFence {

@@ -16,7 +16,7 @@ include scripts/cargo-cache.mk
 # Cargo targets share one host-wide jobserver (scripts/host-jobserver.py) unless JOBSERVER is empty
 # or the caller already set CARGO_MAKEFLAGS. The flags are computed once, on the first Cargo target.
 JOBSERVER ?= 1
-CARGO_TARGETS := build check run test test-all test-mcp-servers lint lint-all lint-fix install \
+CARGO_TARGETS := build check run test test-all test-mcp-servers test-ui-hosts lint lint-all lint-fix install \
 	install-fast gen-docs gen-docs-check workcell-build workcell-run workcell-release \
 	workcell-check-native workcell-doc-test
 ifeq ($(origin CARGO_MAKEFLAGS),undefined)
@@ -32,7 +32,7 @@ export WORKCELL_JS_GUEST_WASM := $(CURDIR)/target/js-guest/js-guest.wasm
 export WORKCELL_TYPESCRIPT_JS_GZ := $(CURDIR)/target/js-guest/typescript.js.gz
 JS_GUEST_MANIFEST := workcell/crates/js-guest/Cargo.toml
 
-.PHONY: help hooks js-guest incremental-sweep jobserver-status jobserver-reset install install-fast build check run test test-all test-mcp-servers lint lint-all lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
+.PHONY: help hooks js-guest incremental-sweep jobserver-status jobserver-reset install install-fast build check run test test-all test-mcp-servers test-ui-hosts lint lint-all lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
 
 help:
 	@printf '%s\n' \
@@ -53,6 +53,7 @@ help:
 		'  make test           Build every test, then run those of changed crates and their dependents' \
 		'  make test-all       Run every workspace test with nextest' \
 		'  make test-mcp-servers  Run the MCP server tests against pinned servers in Docker' \
+		'  make test-ui-hosts  Run the caudra-ui tests with tabs in their slots, then across native channels' \
 		'  make fmt            Format Rust, Lua, and Python' \
 		'  make fmt-check      Check Rust, Lua, and Python formatting' \
 		'  make pylint         Check Python lint and types' \
@@ -119,6 +120,10 @@ test: js-guest incremental-sweep
 
 test-all: js-guest incremental-sweep
 	$(CARGO) nextest run --workspace $(WEB_UI_FEATURES) $(ARGS)
+
+test-ui-hosts: js-guest incremental-sweep
+	CAUDRA_UI_TEST_HOST=slots $(CARGO) nextest run -p caudra-ui $(ARGS)
+	CAUDRA_UI_TEST_HOST=native $(CARGO) nextest run -p caudra-ui $(ARGS)
 
 test-mcp-servers: export CARGO := $(CARGO)
 test-mcp-servers: js-guest incremental-sweep

@@ -10,6 +10,8 @@ use std::time::Instant;
 
 use arc_swap::ArcSwap;
 #[cfg(unix)]
+use caudra_acp::AttachedSession;
+#[cfg(unix)]
 use caudra_acp::PolicySource;
 #[cfg(unix)]
 use caudra_acp::native::{LinkControllers, NativeLink, OperationIds, attach};
@@ -56,6 +58,14 @@ const NO_ASIDES: &str = "the app must ask a test's runtime its side questions";
 const HOST_STOPPED: &str = "the test's host stopped";
 #[cfg(unix)]
 const REMOTE_CONTROLLER: &str = "a tab of another process";
+#[cfg(unix)]
+const TAB_CONTROLLER: &str = "the tab whose slot this is";
+/// Picks how a test's tabs reach the slots their sessions run in: [`NATIVE_HOST`] serves each
+/// across a native channel, anything else hands it over in place.
+#[cfg(unix)]
+const HOST_ENV: &str = "CAUDRA_UI_TEST_HOST";
+#[cfg(unix)]
+const NATIVE_HOST: &str = "native";
 
 /// Makes the guard each session a tab opens stops its runtime through.
 pub(crate) type StopGuards = Arc<dyn Fn() -> Box<dyn AcpRuntimeGuard> + Send + Sync>;
@@ -111,10 +121,129 @@ impl AcpAccounts for ModelAccounts {
 /// outlives its tabs.
 pub(crate) fn opener(storage: StateDir, model: Model) -> TabOpener {
     let host = serving_host(storage, model);
+    slots(move || Ok(Arc::clone(&host)))
+}
+
+/// Opens each tab's session in a slot of the host `host` names while it runs: in place, or
+/// across a native channel when [`HOST_ENV`] says [`NATIVE_HOST`].
+fn slots(
+    host: impl Fn() -> Result<Arc<AcpHost>, &'static str> + Send + Sync + 'static,
+) -> TabOpener {
+    #[cfg(unix)]
+    if std::env::var(HOST_ENV).as_deref() == Ok(NATIVE_HOST) {
+        return native_slots(host);
+    }
     Arc::new(move |open, tab| {
-        let opening = host.open_native(open, tab);
-        Box::pin(async move { opening.await.map_err(|error| error.to_string()) })
+        let opening = host().map(|host| host.open_native(open, tab));
+        Box::pin(async move {
+            opening
+                .map_err(str::to_owned)?
+                .await
+                .map_err(|error| error.to_string())
+        })
     })
+}
+
+/// Opens each tab's session in a slot of the host `host` names, and serves it to the tab over
+/// a native channel, as a tab of another process reaches it: the tab keeps a copy built from
+/// what the channel carries, and the host keeps its own of everything the tab hands it.
+#[cfg(unix)]
+fn native_slots(
+    host: impl Fn() -> Result<Arc<AcpHost>, &'static str> + Send + Sync + 'static,
+) -> TabOpener {
+    let ids = Arc::new(OperationIds::default());
+    Arc::new(move |open, tab| {
+        let (hosted, tab) = hosted(tab);
+        let opening = host().map(|host| host.open_native(open, hosted));
+        let ids = Arc::clone(&ids);
+        Box::pin(async move {
+            let mut slot = opening
+                .map_err(str::to_owned)?
+                .await
+                .map_err(|error| error.to_string())?;
+            let session = slot.session.take();
+            let link = NativeLink::admit(slot, None)?;
+            let (tab_end, host_end) = UnixStream::pair().map_err(|error| error.to_string())?;
+            smol::spawn(async move {
+                let controllers = LinkControllers::default();
+                link.serve(
+                    &controllers,
+                    TAB_CONTROLLER.into(),
+                    host_end.clone(),
+                    host_end,
+                )
+                .await;
+            })
+            .detach();
+            let mut attachment = attach(tab_end.clone(), tab_end, &tab, ids).await?;
+            attachment.session = match (attachment.session.take(), session) {
+                (Some(channel), Some(slot)) => Some(AttachedSession::across(channel, slot)),
+                (channel, slot) => channel.or(slot),
+            };
+            Ok(attachment)
+        })
+    })
+}
+
+/// Splits what a tab hands the host into what the host runs its session with, and what the
+/// tab keeps to read the session's copy through. The host gets its own permissions, model slot
+/// and file locks, and hears nothing the tab hears but across the channel: its reports, holds
+/// and refusals reach the session as the channel carries them.
+#[cfg(unix)]
+fn hosted(tab: TabParams) -> (TabParams, TabParams) {
+    let TabParams {
+        runtime,
+        prompt_slots,
+        host_lua,
+        mcp,
+        change_stores,
+        automations,
+        automation_launch,
+        autopilot,
+        peer_host,
+        workspace,
+        resolver,
+    } = tab;
+    let hosted = TabRuntime {
+        permissions: runtime
+            .permissions
+            .as_ref()
+            .map(|permissions| Arc::new(permissions.fork())),
+        model: runtime
+            .model
+            .as_ref()
+            .map(|slot| Arc::new(ArcSwap::new(slot.load_full()))),
+        path_locks: None,
+        resources: None,
+        run_starts: Default::default(),
+        reconcile_reports: Default::default(),
+        delivery_reports: Default::default(),
+        person_prompts: Default::default(),
+        client_automations: None,
+        submission_refusal: None,
+        controller: None,
+        peer_hold: None,
+        ..runtime.clone()
+    };
+    (
+        TabParams {
+            runtime: hosted,
+            prompt_slots,
+            host_lua,
+            mcp,
+            change_stores,
+            automations,
+            automation_launch,
+            autopilot,
+            peer_host,
+            workspace,
+            resolver,
+        },
+        TabParams {
+            runtime,
+            ..TabParams::default()
+        },
+    )
 }
 
 /// A host over `storage` that serves each tab's session to its clients while the tab publishes
@@ -198,18 +327,7 @@ pub(crate) fn tab_host(storage: StateDir, model: Model, tabs: TabChannel) -> Arc
 /// Opens tabs' sessions on `host` while it runs, leaving the test to shut it down.
 pub(crate) fn opener_on(host: &Arc<AcpHost>) -> TabOpener {
     let host = Arc::downgrade(host);
-    Arc::new(move |open, tab| {
-        let opening = host
-            .upgrade()
-            .ok_or(HOST_STOPPED)
-            .map(|host| host.open_native(open, tab));
-        Box::pin(async move {
-            match opening {
-                Ok(opening) => opening.await.map_err(|error| error.to_string()),
-                Err(stopped) => Err(stopped.to_owned()),
-            }
-        })
-    })
+    slots(move || host.upgrade().ok_or(HOST_STOPPED))
 }
 
 fn params(model: Model) -> AcpParams {
@@ -563,4 +681,31 @@ pub(crate) fn app_session(app: &App) -> AppSession {
 
 pub(crate) fn lease(app: &App) -> Arc<SessionLease> {
     Arc::new(SessionLease::acquire(&app.storage, app.state.session.id).unwrap())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::app::tests::{PendingProvider, test_app};
+
+    const NOT_A_COPY: &str = "a tab across a native channel must read a copy of its session";
+    const SLOT_KEPT: &str = "a tab across a native channel must let go of its slot as it does";
+
+    /// A tab whose slot it reaches across a native channel reads the copy the channel builds,
+    /// and releasing it closes the slot, so the session is free once the tab let go.
+    #[test]
+    fn a_native_slots_tab_reads_a_copy_and_releases_its_slot() {
+        let mut app = test_app();
+        let host = serving_host(app.storage.clone(), test_model());
+        let mut tab = Tab::new(&app.storage, &app, Arc::new(PendingProvider));
+        tab.opener = native_slots(move || Ok(Arc::clone(&host)));
+        let handles = tab.open_app(&app, AgentConfig::default());
+        handles.attach_app(&mut app);
+        let copied = !app.runtime_in_process;
+        smol::block_on(handles.release());
+        let free = SessionLease::acquire(&app.storage, app.state.session.id);
+
+        assert!(copied, "{NOT_A_COPY}");
+        assert!(free.is_ok(), "{SLOT_KEPT}");
+    }
 }
