@@ -22,6 +22,7 @@ import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { REACH_TEXT } from "@/nodes/machine"
 import { THIS_MACHINE } from "@/nodes/nodes-panel"
 import { NO_PROJECTS, placeOf, projectGroup, worktreeGroup, worktreeName, type Project, type SessionGroup, type Worktree } from "@/projects/api"
+import { RemoveProjectDialog } from "@/projects/remove-project"
 import { useLeaveSession } from "@/router"
 import { ATTENTION_LABELS, rollUp, sessionAttention } from "@/sessions/organization"
 import { Note } from "@/sessions/session-list"
@@ -257,6 +258,7 @@ function ProjectRow({ project, reachable }: { project: Project; reachable: boole
   const chatIn = useApp((state) => state.chatIn)
   const createWorktree = useApp((state) => state.createWorktree)
   const [creating, setCreating] = useState(false)
+  const [removing, setRemoving] = useState(false)
   const linked = project.worktrees?.filter((worktree) => !worktree.main) ?? []
   const forming = creating && reachable
   return (
@@ -285,6 +287,9 @@ function ProjectRow({ project, reachable }: { project: Project; reachable: boole
             <GitBranchPlusIcon />
           </RowAction>
         )}
+        <RowAction label={`${REMOVE} ${project.name}`} testId="remove-project" disabled={!reachable} onClick={() => setRemoving(true)}>
+          <Trash2Icon />
+        </RowAction>
         <RowAction
           label={`${NEW_CHAT} in ${project.name}`}
           testId="project-new-chat"
@@ -294,6 +299,7 @@ function ProjectRow({ project, reachable }: { project: Project; reachable: boole
           <MessageSquarePlusIcon />
         </RowAction>
       </div>
+      {removing && reachable && <RemoveProjectDialog project={project} close={() => setRemoving(false)} />}
       {(linked.length > 0 || forming) && (
         <SidebarMenuSub data-testid="worktrees">
           {linked.map((worktree) => (

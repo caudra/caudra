@@ -2287,6 +2287,40 @@ impl Terminals {
         Ok(())
     }
 
+    /// Closes every terminal started inside one of `roots`, counted where
+    /// its directory is written or leads, as [`Self::claim`] counts them,
+    /// and says how many. Refused, closing none, while one is still starting
+    /// there.
+    pub(crate) fn close_inside(&self, roots: &[&FsPath]) -> Result<usize, TerminalRefusal> {
+        let resolved: Vec<PathBuf> = roots.iter().map(|root| judged(root)).collect();
+        let below: Vec<&FsPath> = roots
+            .iter()
+            .copied()
+            .chain(resolved.iter().map(PathBuf::as_path))
+            .collect();
+        let closing: Vec<Arc<Terminal>> = {
+            let mut open = self.open();
+            let inside: Vec<TerminalId> = open
+                .places
+                .iter()
+                .filter(|(_, place)| place.working.below(&below).is_some())
+                .map(|(id, _)| *id)
+                .collect();
+            if let Some(starting) = inside.iter().find(|id| open.places[*id].terminal.is_none()) {
+                return Err(TerminalRefusal::Starting(*starting));
+            }
+            inside
+                .iter()
+                .filter_map(|id| open.places.remove(id)?.terminal)
+                .collect()
+        };
+        if !closing.is_empty() {
+            self.changes.terminals();
+            close_all(&closing.iter().map(Arc::as_ref).collect::<Vec<_>>());
+        }
+        Ok(closing.len())
+    }
+
     /// Closes every terminal, as the server stops, and starts none from
     /// then on, then ends the reaper once it reaped what it holds. One still
     /// starting is closed as its start ends.

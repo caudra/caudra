@@ -1,3 +1,4 @@
+import { isWorktreeTab, type CenterTab } from "@/center/model"
 import { signedIn } from "@/lib/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
 import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
@@ -11,8 +12,12 @@ export function projectsPath(node?: NodeId): string {
   return `${nodePrefix(node)}/projects`
 }
 
+export function projectPath(projectId: string, node?: NodeId): string {
+  return `${projectsPath(node)}/${encodeURIComponent(projectId)}`
+}
+
 export function projectWorktreesPath(projectId: string, node?: NodeId): string {
-  return `${projectsPath(node)}/${encodeURIComponent(projectId)}/worktrees`
+  return `${projectPath(projectId, node)}/worktrees`
 }
 
 export function worktreePath(worktreeId: string, node?: NodeId): string {
@@ -30,7 +35,7 @@ export interface SessionGroup {
 }
 
 export function projectGroup(project: Project): SessionGroup {
-  const sessions = `${projectsPath(project.node)}/${encodeURIComponent(project.id)}/sessions`
+  const sessions = `${projectPath(project.id, project.node)}/sessions`
   return { root: project.root, sessions, ...(project.node ? { node: project.node, instance: project.instance } : {}) }
 }
 
@@ -113,8 +118,7 @@ export function placeOf(cwd: string, projects: Project[]): Place | null {
       ...(project.worktrees ?? []).map((tree) => ({ root: tree.root, label: `${project.name}${PLACE_SEPARATOR}${worktreeName(tree)}` })),
     ]
     for (const place of places) {
-      const holds = cwd === place.root || cwd.startsWith(`${place.root}/`)
-      if (holds && place.root.length >= (found?.root.length ?? 0)) found = place
+      if (holds(place.root, cwd) && place.root.length >= (found?.root.length ?? 0)) found = place
     }
   }
   return found
@@ -125,16 +129,57 @@ export function placeLabel(cwd: string, projects: Project[]): string {
   return placeOf(cwd, projects)?.label ?? baseName(cwd)
 }
 
+export function holds(root: string, path: string): boolean {
+  return path === root || path.startsWith(`${root}/`)
+}
+
+/** The roots of a repository's checkouts, or the project's own outside git. */
+export function checkoutRoots(project: Project): string[] {
+  return project.worktrees?.map((tree) => tree.root) ?? [project.root]
+}
+
+/** Whether `cwd` is in the project, in its directory or one of its checkouts. */
+export function inProject(project: Project, cwd: string): boolean {
+  return [project.root, ...checkoutRoots(project)].some((root) => holds(root, cwd))
+}
+
 /** Whether a listed checkout, or a project outside git, holds `cwd`. */
 export function covers(projects: Project[], cwd: string): boolean {
-  return projects
-    .flatMap((project) => project.worktrees?.map((tree) => tree.root) ?? [project.root])
-    .some((root) => cwd === root || cwd.startsWith(`${root}/`))
+  return projects.flatMap(checkoutRoots).some((root) => holds(root, cwd))
+}
+
+function listedKey(row: { id: string; instance?: string }): string {
+  return `${row.instance ?? ""}/${row.id}`
+}
+
+/** Which tabs on `node` showed what its listing `before` held and `after`
+ * no longer does: a gone checkout's files, diffs, graph, commits and
+ * merges, a gone project's browser, and the chats of the sessions in a gone
+ * project, wherever `cwdOf` places them. */
+export function goneTabs(
+  node: NodeId,
+  before: Project[],
+  after: Project[],
+  cwdOf: (session: string) => string | undefined
+): (tab: CenterTab) => boolean {
+  const kept = new Set(after.flatMap((project) => [project, ...(project.worktrees ?? [])].map(listedKey)))
+  const projects = before.filter((project) => !kept.has(listedKey(project)))
+  const trees = new Set(before.flatMap((project) => project.worktrees ?? []).map(listedKey).filter((key) => !kept.has(key)))
+  return (tab) => {
+    if (!("node" in tab) || tab.node !== node) return false
+    if (isWorktreeTab(tab)) return trees.has(listedKey({ id: tab.worktree, instance: tab.instance }))
+    if (tab.kind === "browser" || tab.kind === "browser-new") return projects.some((project) => project.id === tab.project)
+    if (tab.kind !== "chat") return false
+    const cwd = cwdOf(tab.session)
+    return cwd !== undefined && projects.some((project) => project.instance === tab.instance && inProject(project, cwd))
+  }
 }
 
 export interface ProjectsApi {
   list: () => Promise<Project[]>
   add: (path: string) => Promise<Project>
+  /** Hides the project, archives its sessions, and closes its sessions, terminals and browser. */
+  remove: (projectId: string) => Promise<void>
   /** A worktree on `branch`, or on a branch named for it when empty. */
   createWorktree: (projectId: string, branch: string, base?: string) => Promise<Worktree>
   removeWorktree: (worktreeId: string) => Promise<void>
@@ -159,6 +204,9 @@ export function projectsApi(fetch: Fetch, storage: TokenStorage, node: NodeId, i
   return {
     list: async () => ((await (await send(projectsPath(node))).json()) as Project[]).map((project) => placed(project, node, instance)),
     add: async (path) => placed(await post(projectsPath(node), { path }), node, instance),
+    remove: async (projectId) => {
+      await send(projectPath(projectId, node), { method: "DELETE" })
+    },
     createWorktree: async (projectId, branch, base) => {
       const created = await post<Worktree>(projectWorktreesPath(projectId, node), { branch, ...(base ? { base } : {}) })
       return node === SELF_NODE ? created : { ...created, node, instance }

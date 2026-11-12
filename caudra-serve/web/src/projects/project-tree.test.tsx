@@ -10,6 +10,7 @@ import type { LinkedNode } from "@/nodes/api"
 import { instancePath } from "@/nodes/routing"
 import {
   NO_PROJECTS,
+  projectPath,
   projectsPath,
   projectGroup,
   projectWorktreesPath,
@@ -19,6 +20,7 @@ import {
   type Worktree,
 } from "@/projects/api"
 import { ProjectTree, removalQuestion } from "@/projects/project-tree"
+import { REMOVAL_EFFECT, SESSIONS_TO_ARCHIVE, TABS_TO_CLOSE, TERMINALS_TO_CLOSE, WORKING, WORKING_REFUSES } from "@/projects/remove-project"
 import { appRouter, type AppRouter } from "@/router"
 import { createAppStore, OFFLINE, StoreContext, type AppStore } from "@/store"
 
@@ -351,6 +353,92 @@ test.each([
   expect(store.getState().group).toEqual(LINKED_GROUP)
   click(container, `${REFUSAL} button`)
   expect(container.querySelector(REFUSAL)).toBeNull()
+})
+
+const APP_SESSION = { id: OPEN_SESSION, title: "Fix the login", cwd: LINKED, updated_at: 1 }
+const ARCHIVED_SESSION = { id: "s-archived", title: "Old", cwd: MAIN, updated_at: 1 }
+const APP_WITH_SESSIONS: Project = {
+  ...APP,
+  worktrees: [{ ...APP.worktrees![0]!, sessions: [ARCHIVED_SESSION] }, { ...APP.worktrees![1]!, sessions: [APP_SESSION] }],
+}
+const LINKED_FILE = { kind: "file", node: SELF_NODE, worktree: "login", path: "src/login.ts" } as const
+const DIALOG = '[data-testid="remove-project-dialog"]'
+
+/** Lists `APP_WITH_SESSIONS` and `NOT_GIT` until a removal succeeds, then `NOT_GIT` alone. */
+async function removable(refusal?: Response, router?: AppRouter) {
+  let removed = false
+  const answer: Answer = (asked) => {
+    if (asked.method === "DELETE") {
+      if (refusal) return refusal
+      removed = true
+      return new Response(null, { status: 204 })
+    }
+    return listing(removed ? [NOT_GIT] : [APP_WITH_SESSIONS, NOT_GIT])(asked)
+  }
+  const store = projectsStore(answer)
+  await store.store.getState().refreshProjects()
+  store.store.setState({ known: { [ARCHIVED_SESSION.id]: { id: ARCHIVED_SESSION.id, cwd: MAIN, title: "Old", name: "Old", archivedAt: 1 } } })
+  return { ...store, container: mount(store.store, router) }
+}
+
+function dialog(): HTMLElement | null {
+  return document.body.querySelector(DIALOG)
+}
+
+test("removing a project asks first, listing what it archives and closes, and Cancel removes nothing", async () => {
+  const { store, container, changes } = await removable()
+  act(() => {
+    store.getState().openCenterTab(LINKED_FILE)
+    store.getState().hearTerminals(SELF_NODE, [{ id: 3, cwd: `${LINKED}/src`, command: null, exited: false }])
+    store.setState({ statuses: { [OPEN_SESSION]: { session: OPEN_SESSION, state: "working", subagents: [], more: 0, holder: { kind: "self" } } as unknown as SessionStatus } })
+  })
+
+  click(container, `[data-project-id="${APP.id}"] ~ [data-testid="remove-project"]`)
+  const groups = [...dialog()!.querySelectorAll('[data-testid="removal-group"]')].map((group) => group.textContent)
+
+  expect(groups).toEqual([
+    `${SESSIONS_TO_ARCHIVE} (1)${APP_SESSION.title}${WORKING}`,
+    `${TERMINALS_TO_CLOSE} (1)src`,
+    `${TABS_TO_CLOSE} (1)login.ts`,
+  ])
+  expect(dialog()!.textContent).toContain(REMOVAL_EFFECT)
+  expect(dialog()!.textContent).toContain(WORKING_REFUSES)
+  act(() => [...dialog()!.querySelectorAll("button")].find((button) => button.textContent === "Cancel")!.click())
+
+  expect(dialog()).toBeNull()
+  expect(changes()).toEqual([])
+})
+
+test("removing the project of the picked worktree and the open session leaves both and closes its tabs", async () => {
+  const router = routerAt(`/sessions/${OPEN_SESSION}?panel=${PANEL}`)
+  await router.load()
+  const { store, container, changes } = await removable(undefined, router)
+  act(() => {
+    store.getState().pickProject(LINKED_GROUP)
+    store.getState().openCenterTab(LINKED_FILE)
+    store.setState({ known: { ...store.getState().known, [OPEN_SESSION]: { id: OPEN_SESSION, cwd: LINKED, title: null, name: APP_SESSION.title } } })
+  })
+
+  click(container, `[data-project-id="${APP.id}"] ~ [data-testid="remove-project"]`)
+  act(() => (dialog()!.querySelector('[data-testid="confirm-remove-project"]') as HTMLElement).click())
+  await settle()
+
+  expect(changes()).toEqual([{ path: projectPath(APP.id), method: "DELETE", body: null }])
+  expect(store.getState().group).toBeNull()
+  expect(Object.values(store.getState().center.tabs)).not.toContainEqual(LINKED_FILE)
+  expect(router.state.location.pathname).toBe(HOME)
+  expect([...container.querySelectorAll(PROJECT_ROW)].map((row) => row.getAttribute("title"))).toEqual([NOTES])
+})
+
+test("a refused project removal keeps the project and shows why on its row", async () => {
+  const { store, container } = await removable(new Response(`${HELD}\n`, { status: CONFLICT }))
+
+  click(container, `[data-project-id="${APP.id}"] ~ [data-testid="remove-project"]`)
+  act(() => (dialog()!.querySelector('[data-testid="confirm-remove-project"]') as HTMLElement).click())
+  await settle()
+
+  expect(store.getState().refusals).toEqual({ [APP.id]: HELD })
+  expect(container.querySelector(`[data-project-id="${APP.id}"]`)?.closest("li")?.querySelector(REFUSAL)?.textContent).toBe(HELD)
 })
 
 test.each([

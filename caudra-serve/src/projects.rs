@@ -5,9 +5,11 @@
 //! it. Worktrees are created and removed through the same code as
 //! `/worktree`, and a removal is refused while the worktree has uncommitted
 //! changes, a session open in any Caudra, or a terminal of the server's
-//! started in it.
+//! started in it. A removed project leaves the listing, its sessions
+//! archived, until it is used again.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::{self, Display, Formatter};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -27,9 +29,9 @@ use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{
     SessionDatabase, SessionError, SessionLease, SessionLocation, StoredCwd,
 };
-use caudra_storage::state::{self, SCOPE_GLOBAL, StateKey};
+use caudra_storage::state::{self, SCOPE_GLOBAL, StateKey, StateStore};
 use caudra_storage::worktrees::{self as recorded, LeasedMove};
-use caudra_storage::{StateClass, StateDir, StorageError};
+use caudra_storage::{StateClass, StateDir, StorageError, now_epoch};
 use caudra_terminal_host::bounded_process::ProcessGroups;
 use http::StatusCode;
 use serde::{Deserialize, Serialize, Serializer};
@@ -53,6 +55,7 @@ use crate::terminal::{Terminals, Unclaimed};
 use crate::workbench::CaudraDirs;
 
 pub(crate) const PROJECTS_PATH: &str = "/projects";
+pub(crate) const PROJECT_PATH: &str = "/projects/{id}";
 pub(crate) const PROJECT_WORKTREES_PATH: &str = "/projects/{id}/worktrees";
 pub(crate) const WORKTREE_PATH: &str = "/worktrees/{id}";
 pub(crate) const SESSION_PATH: &str = "/sessions/{id}";
@@ -60,6 +63,12 @@ pub(crate) const SESSION_PATH: &str = "/sessions/{id}";
 /// directory, so they outlive the server.
 const ADDED_PROJECTS: StateKey = StateKey {
     name: "serve.projects",
+    class: StateClass::Persistent,
+};
+/// The roots a user removed, each listed again once it is used after its
+/// removal.
+const REMOVED_PROJECTS: StateKey = StateKey {
+    name: "serve.removed_projects",
     class: StateClass::Persistent,
 };
 /// Enough of a path's SHA-256 that two listed paths never share an ID.
@@ -119,6 +128,8 @@ pub(crate) enum ProjectError {
     MainCheckout(PathBuf),
     #[error("worktree {0} is already being removed")]
     BeingRemoved(String),
+    #[error("project {0}, or one of its worktrees, is already being removed")]
+    ProjectBeingRemoved(String),
     #[error("worktree {name} stays: its checkouts could not be recorded first: {source}")]
     Unrecorded {
         name: String,
@@ -130,15 +141,25 @@ pub(crate) enum ProjectError {
     )]
     Dirty { name: String, files: String },
     #[error(
-        "worktree {name} has a session open: {sessions}. Let the turns finish, or close the sessions, first"
+        "{subject} {name} has a session open: {sessions}. Let the turns finish, or close the sessions, first"
     )]
-    Held { name: String, sessions: String },
+    Held {
+        subject: Subject,
+        name: String,
+        sessions: String,
+    },
     #[error("worktree {name} has {}", terminals_open(*.count))]
     TerminalsOpen { name: String, count: usize },
+    #[error("project {0} has a terminal still starting. Try again once it has started")]
+    TerminalStarting(String),
     #[error(
         "the server is stopping, so no worktree was created or removed. Try again once it has restarted"
     )]
     ServerStopping,
+    #[error(
+        "the server is stopping, so the project was not removed. Try again once it has restarted"
+    )]
+    StoppingKeptProject,
     #[error(
         "worktree changes are stuck: too much of the git they ran is still running, so no worktree was created or removed. Restart the server"
     )]
@@ -185,12 +206,15 @@ impl ProjectError {
             Self::NotARepository(_)
             | Self::MainCheckout(_)
             | Self::BeingRemoved(_)
+            | Self::ProjectBeingRemoved(_)
             | Self::Dirty { .. }
             | Self::Held { .. }
-            | Self::TerminalsOpen { .. } => StatusCode::CONFLICT,
-            Self::ServerStopping | Self::ChangesStuck | Self::StillMoving(_) => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            | Self::TerminalsOpen { .. }
+            | Self::TerminalStarting(_) => StatusCode::CONFLICT,
+            Self::ServerStopping
+            | Self::StoppingKeptProject
+            | Self::ChangesStuck
+            | Self::StillMoving(_) => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 
@@ -269,6 +293,30 @@ impl IntoResponse for ProjectError {
         }
         (status, format!("{}\n", self.message())).into_response()
     }
+}
+
+/// What a removal refused for an open session would have removed.
+#[derive(Debug)]
+pub(crate) enum Subject {
+    Worktree,
+    Project,
+}
+
+impl Display for Subject {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Worktree => "worktree",
+            Self::Project => "project",
+        })
+    }
+}
+
+/// A project root a user removed, and when, in Unix seconds as a session's
+/// `updated_at` counts them.
+#[derive(Debug, Serialize, Deserialize)]
+struct RemovedProject {
+    root: PathBuf,
+    removed_at: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -381,6 +429,21 @@ pub(crate) async fn remove(
 ) -> Result<StatusCode, ProjectError> {
     let _hold = lifetime.hold(WORKTREE_LIFETIME);
     change(state, move |projects| projects.remove(&id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /api/n/<node>/projects/{id}`: removes the project from the
+/// listing, as [`Projects::remove_project`] does, then stops its browser.
+pub(crate) async fn remove_project(
+    State(state): State<Arc<NodeState>>,
+    Extension(lifetime): Extension<Lifetime>,
+    extract::Path(id): extract::Path<String>,
+) -> Result<StatusCode, ProjectError> {
+    let _hold = lifetime.hold(WORKTREE_LIFETIME);
+    let browsers = state.projects.browsers();
+    let removed = id.clone();
+    change(state, move |projects| projects.remove_project(&removed)).await?;
+    browsers.stop(&id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -620,27 +683,30 @@ struct Found {
     sessions: Vec<(SessionLocation, PathBuf)>,
 }
 
-/// A saved session working in a worktree being removed.
+/// A saved session working in a worktree or a project being removed.
 enum Leaving {
     /// Moves to the directory once the worktree is gone.
     Moves(ProjectSession, PathBuf),
     /// Saved in the persistent state, which an ephemeral server only reads,
     /// so it stays where it is.
     Stays(ProjectSession),
+    /// Stays where it is, archived once its project is removed.
+    Archives(ProjectSession),
 }
 
 impl Leaving {
     fn session(&self) -> &ProjectSession {
         match self {
-            Self::Moves(session, _) | Self::Stays(session) => session,
+            Self::Moves(session, _) | Self::Stays(session) | Self::Archives(session) => session,
         }
     }
 }
 
-/// The leases a removal holds until its sessions have moved.
+/// The leases a removal holds until its sessions have moved, or have been
+/// archived.
 struct Holding {
     moves: Vec<LeasedMove>,
-    _kept: Vec<SessionLease>,
+    kept: Vec<SessionLease>,
 }
 
 impl Projects {
@@ -827,21 +893,35 @@ impl Projects {
         self.list()
     }
 
-    /// Every project, ordered by root.
+    /// Every project, ordered by root. A removed one is left out until a
+    /// session the server has open works in it, or one of its saved
+    /// sessions is unarchived or saved after the removal.
     pub(crate) fn list(&self) -> Result<Vec<Project>, ProjectError> {
         let added: Vec<PathBuf> =
             state::get(&self.storage, SCOPE_GLOBAL, ADDED_PROJECTS)?.unwrap_or_default();
+        let removed: Vec<RemovedProject> =
+            state::get(&self.storage, SCOPE_GLOBAL, REMOVED_PROJECTS)?.unwrap_or_default();
         let open = self.host.open_sessions().unwrap_or_default();
-        let sessions = SessionDatabase::open_state(&self.storage)?.local_session_locations()?;
+        let database = SessionDatabase::open_state(&self.storage)?;
+        let sessions = database.local_session_locations()?;
+        let archived = if removed.is_empty() {
+            HashMap::new()
+        } else {
+            database.arrangements()?
+        };
         let visible = self.host.session_visibility().snapshot(&self.storage)?;
         let mut found: BTreeMap<PathBuf, Found> = BTreeMap::new();
-        let directories = added.iter().map(PathBuf::as_path).chain(
-            open.iter()
-                .filter(|session| visible.contains(session.id))
-                .filter_map(|session| session.cwd.as_deref()),
-        );
-        for (root, repository) in directories.filter_map(locate) {
+        for (root, repository) in added.iter().filter_map(|root| locate(root)) {
             found.entry(root).or_default().repository = repository;
+        }
+        let mut in_use = HashSet::new();
+        let opened = open
+            .iter()
+            .filter(|session| visible.contains(session.id))
+            .filter_map(|session| session.cwd.as_deref());
+        for (root, repository) in opened.filter_map(locate) {
+            found.entry(root.clone()).or_default().repository = repository;
+            in_use.insert(root);
         }
         let mut located: HashMap<String, Option<(PathBuf, Option<RepositoryKey>)>> = HashMap::new();
         for session in sessions
@@ -856,6 +936,24 @@ impl Projects {
                 project.repository = repository;
                 let working = judged(Path::new(&session.cwd));
                 project.sessions.push((session, working));
+            }
+        }
+        for gone in &removed {
+            let used_since = |session: &SessionLocation| {
+                session.updated_at > gone.removed_at
+                    || archived
+                        .get(&session.id)
+                        .is_none_or(|arrangement| arrangement.archived_at.is_none())
+            };
+            let used = in_use.contains(&gone.root)
+                || found.get(&gone.root).is_some_and(|project| {
+                    project
+                        .sessions
+                        .iter()
+                        .any(|(session, _)| used_since(session))
+                });
+            if !used {
+                found.remove(&gone.root);
             }
         }
         let listed = found.into_iter().map(|(root, found)| project(root, found));
@@ -890,15 +988,16 @@ impl Projects {
         if self.roots.as_ref().is_some_and(|roots| !roots.holds(&root)) {
             return Err(ProjectError::OutsideRoots(root));
         }
-        state::update(
-            &self.storage,
+        let mut store = StateStore::open(&self.storage, ADDED_PROJECTS.class)?;
+        store.update(SCOPE_GLOBAL, ADDED_PROJECTS, |roots: &mut Vec<PathBuf>| {
+            if !roots.contains(&root) {
+                roots.push(root.clone());
+            }
+        })?;
+        store.update(
             SCOPE_GLOBAL,
-            ADDED_PROJECTS,
-            |roots: &mut Vec<PathBuf>| {
-                if !roots.contains(&root) {
-                    roots.push(root.clone());
-                }
-            },
+            REMOVED_PROJECTS,
+            |removed: &mut Vec<RemovedProject>| removed.retain(|gone| gone.root != root),
         )?;
         self.changes.projects();
         let id = path_id(&root);
@@ -983,10 +1082,12 @@ impl Projects {
             .claim(&worktree.root)
             .ok_or_else(|| ProjectError::BeingRemoved(name.clone()))?;
         unchanged(&self.backend, &worktree.root, worktree_id, &name)?;
-        let claim = self
-            .host
-            .claim(&worktree.root)
-            .ok_or(ProjectError::ServerStopping)?;
+        let claims = [(
+            worktree.root.clone(),
+            self.host
+                .claim(&worktree.root)
+                .ok_or(ProjectError::ServerStopping)?,
+        )];
         let _terminals =
             self.terminals
                 .claim(&worktree.root)
@@ -1007,7 +1108,7 @@ impl Projects {
             return Err(ProjectError::UnknownWorktree(worktree_id.to_owned()));
         }
         let destination = (!bare).then_some(project.root.as_path());
-        let holding = self.hold(&name, &worktree.root, destination, leaving, &claim)?;
+        let holding = self.hold(Subject::Worktree, &name, &claims, destination, leaving)?;
         removing.moving(holding.moves.iter().map(|moving| moving.lease.id()));
         #[cfg(test)]
         self.paused(Step::Changing, &worktree.root);
@@ -1056,6 +1157,121 @@ impl Projects {
         drop(holding);
         recorded::reconcile_repository(&self.storage, &repository).map_err(unmoved)?;
         Ok(())
+    }
+
+    /// Leaves project `id`, its worktrees with it, out of the listing until
+    /// it is used again, as [`Self::list`] says, changing nothing on disk:
+    /// the host's idle sessions in it close, its saved sessions are
+    /// archived, and the server's terminals in it close. Refused as a
+    /// worktree removal is while one of its sessions is busy or open in
+    /// another Caudra, or while a terminal is still starting in it, and then
+    /// nothing is archived or left out. Its sessions stay leased until they
+    /// are archived.
+    pub(crate) fn remove_project(&self, id: &str) -> Result<(), ProjectError> {
+        let project = self.project(id)?;
+        let roots = outermost(&project);
+        let _removing = roots
+            .iter()
+            .map(|root| {
+                self.removals
+                    .claim(root)
+                    .ok_or_else(|| ProjectError::ProjectBeingRemoved(project.name.clone()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let claims = roots
+            .iter()
+            .map(|root| {
+                let claim = self
+                    .host
+                    .claim(root)
+                    .ok_or(ProjectError::StoppingKeptProject)?;
+                Ok((root.clone(), claim))
+            })
+            .collect::<Result<Vec<_>, ProjectError>>()?;
+        let leaving = self.archiving(&project, &roots)?;
+        let holding = self
+            .hold(Subject::Project, &project.name, &claims, None, leaving)
+            .map_err(|error| match error {
+                ProjectError::ServerStopping => ProjectError::StoppingKeptProject,
+                error => error,
+            })?;
+        let inside: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        let terminals = self
+            .terminals
+            .close_inside(&inside)
+            .map_err(|_| ProjectError::TerminalStarting(project.name.clone()))?;
+        let database = SessionDatabase::open_state(&self.storage)?;
+        for lease in &holding.kept {
+            match database.set_archived(lease.id(), true) {
+                Ok(()) | Err(SessionError::Storage(StorageError::NotFound(_))) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let mut store = StateStore::open(&self.storage, REMOVED_PROJECTS.class)?;
+        store.update(SCOPE_GLOBAL, ADDED_PROJECTS, |added: &mut Vec<PathBuf>| {
+            added.retain(|root| *root != project.root);
+        })?;
+        let removed_at = now_epoch();
+        store.update(
+            SCOPE_GLOBAL,
+            REMOVED_PROJECTS,
+            |removed: &mut Vec<RemovedProject>| {
+                removed.retain(|gone| gone.root != project.root);
+                removed.push(RemovedProject {
+                    root: project.root.clone(),
+                    removed_at,
+                });
+            },
+        )?;
+        self.changes.projects();
+        tracing::info!(
+            project = %project.root.display(),
+            archived = holding.kept.len(),
+            terminals,
+            "removed a project"
+        );
+        Ok(())
+    }
+
+    /// Every visible saved session `project` groups, and every other one
+    /// working below `roots`, which the listing leaves out once its
+    /// directory is gone, each archived once the project is removed.
+    fn archiving(
+        &self,
+        project: &Project,
+        roots: &[PathBuf],
+    ) -> Result<Vec<Leaving>, ProjectError> {
+        let listed: HashSet<CaudraId> = project
+            .sessions
+            .iter()
+            .chain(
+                project
+                    .worktrees
+                    .iter()
+                    .flatten()
+                    .flat_map(|worktree| &worktree.sessions),
+            )
+            .map(|session| session.id)
+            .collect();
+        let resolved: Vec<PathBuf> = roots.iter().map(|root| judged(root)).collect();
+        let below: Vec<&Path> = roots
+            .iter()
+            .chain(&resolved)
+            .map(PathBuf::as_path)
+            .collect();
+        let visible = self.host.session_visibility().snapshot(&self.storage)?;
+        Ok(SessionDatabase::open_state(&self.storage)?
+            .local_session_locations()?
+            .into_iter()
+            .filter(|session| visible.contains(session.id))
+            .filter(|session| {
+                listed.contains(&session.id)
+                    || Working::new(Path::new(&session.cwd))
+                        .below(&below)
+                        .is_some()
+            })
+            .map(|session| Leaving::Archives(session.into()))
+            .collect())
     }
 
     #[cfg(test)]
@@ -1186,42 +1402,54 @@ impl Projects {
         }
     }
 
-    /// Has the ACP host close its sessions inside `root`, or move those
-    /// another process owns to `destination`, the main checkout, then leases
-    /// every session in `leaving` that did not move. Refused when the host
-    /// has one there busy or starting, which keeps the rest open, when one
-    /// closed but has not stopped, when one is still open once
-    /// [`caudra_agent::worktree::CLOSING_WITHIN`] runs out, when another
-    /// process has one open, or when the host is stopping. Any answer but
-    /// closed or moved holds it, naming the sessions asked about when the
-    /// host named none. The host is
-    /// asked once its claim is in place, so the sessions it has there can
-    /// only leave meanwhile.
+    /// Has the ACP host close its sessions inside each claimed root, or move
+    /// those another process owns to `destination`, the main checkout, then
+    /// leases every session in `leaving` that did not move. Refused when the
+    /// host has one there busy or starting, which keeps the rest open and
+    /// asks about no root after, when one closed but has not stopped, when
+    /// one is still open once [`caudra_agent::worktree::CLOSING_WITHIN`]
+    /// runs out, when another process has one open, or when the host is
+    /// stopping. Any answer but closed or moved holds it, naming the sessions
+    /// asked about when the host named none. The host is asked once its
+    /// claims are in place, so the sessions it has there can only leave
+    /// meanwhile.
     fn hold(
         &self,
+        subject: Subject,
         name: &str,
-        root: &Path,
+        claims: &[(PathBuf, HostClaim)],
         destination: Option<&Path>,
         leaving: Vec<Leaving>,
-        claim: &HostClaim,
     ) -> Result<Holding, ProjectError> {
-        let hosted = inside(
-            self.host
-                .open_sessions()
-                .ok_or(ProjectError::ServerStopping)?,
-            root,
-        );
-        let (holders, moved) = match claim.close_idle(&hosted, destination) {
-            IdleClose::Closed => (None, Vec::new()),
-            IdleClose::Moved(moved) => (None, moved),
-            IdleClose::Busy(holders) | IdleClose::StillClosing(holders) if holders.is_empty() => {
-                (Some(Holders::open(hosted.clone())), Vec::new())
+        let open_now = self
+            .host
+            .open_sessions()
+            .ok_or(ProjectError::ServerStopping)?;
+        let places: Vec<(&HostClaim, Vec<CaudraId>)> = claims
+            .iter()
+            .map(|(root, claim)| (claim, inside(open_now.clone(), root)))
+            .collect();
+        let hosted: Vec<CaudraId> = places
+            .iter()
+            .flat_map(|(_, here)| here.iter().copied())
+            .collect();
+        let mut holders = None;
+        let mut moved = Vec::new();
+        for (claim, here) in &places {
+            match claim.close_idle(here, destination) {
+                IdleClose::Closed => {}
+                IdleClose::Moved(left) => moved.extend(left),
+                IdleClose::Busy(named) | IdleClose::StillClosing(named) => {
+                    holders = Some(if named.is_empty() {
+                        Holders::open(here.clone())
+                    } else {
+                        named
+                    });
+                    break;
+                }
+                IdleClose::Stopping => return Err(ProjectError::ServerStopping),
             }
-            IdleClose::Busy(holders) | IdleClose::StillClosing(holders) => {
-                (Some(holders), Vec::new())
-            }
-            IdleClose::Stopping => return Err(ProjectError::ServerStopping),
-        };
+        }
         let held = holders.is_some();
         let Holders {
             working,
@@ -1254,22 +1482,23 @@ impl Projects {
                 continue;
             }
             let state_dir = match &leaving {
-                Leaving::Moves(..) => &self.storage,
+                Leaving::Moves(..) | Leaving::Archives(_) => &self.storage,
                 Leaving::Stays(_) => &persistent,
             };
             match SessionLease::acquire(state_dir, session.id) {
                 Ok(lease) => match leaving {
                     Leaving::Moves(_, destination) => moves.push(LeasedMove { lease, destination }),
-                    Leaving::Stays(_) => kept.push(lease),
+                    Leaving::Stays(_) | Leaving::Archives(_) => kept.push(lease),
                 },
                 Err(SessionError::SessionInUse { .. }) => open.push(session_name(session)),
                 Err(error) => return Err(error.into()),
             }
         }
         if open.is_empty() {
-            Ok(Holding { moves, _kept: kept })
+            Ok(Holding { moves, kept })
         } else {
             Err(ProjectError::Held {
+                subject,
                 name: name.to_owned(),
                 sessions: named(&open),
             })
@@ -1287,6 +1516,26 @@ fn reachable(roots: &Roots, mut project: Project) -> Option<Project> {
         worktrees.retain(|worktree| roots.holds(&worktree.root));
     }
     Some(project)
+}
+
+/// The roots of `project` and of its checkouts, none inside another, so a
+/// removal claims each place once.
+fn outermost(project: &Project) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = project
+        .worktrees
+        .iter()
+        .flatten()
+        .map(|worktree| worktree.root.clone())
+        .chain([project.root.clone()])
+        .collect();
+    roots.sort();
+    let mut kept: Vec<PathBuf> = Vec::with_capacity(roots.len());
+    for root in roots {
+        if !kept.iter().any(|outer| root.starts_with(outer)) {
+            kept.push(root);
+        }
+    }
+    kept
 }
 
 /// The id of the project `path` belongs to, `None` when it is gone.
@@ -1462,12 +1711,12 @@ mod tests {
     use caudra_agent::worktree::git::recording::Recording;
     use caudra_agent::worktree::git::{Git, GitError};
     use caudra_agent::worktree::{Backend, GENERATED_BRANCH_PREFIX, WorktreeError};
-    use caudra_storage::StateDir;
     use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::sessions::{
         OpenSession, Session, SessionDatabase, SessionError, SessionLease, TitleSource,
     };
     use caudra_storage::worktrees;
+    use caudra_storage::{StateDir, now_epoch};
     use caudra_terminal_host::bounded_process::{MAX_IN_FLIGHT, ProcessError};
     use http::{Method, StatusCode};
     use serde::{Deserialize, Serialize};
@@ -1476,9 +1725,9 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Changing, Failing, LISTING_MOVES_THEM, NAMED, PROJECT_WORKTREES_PATH, PROJECTS_PATH,
-        Project, ProjectError, Projects, SESSION_PATH, STILL_OPEN, STILL_STOPPING, Step,
-        WORKTREE_LIFETIME, WORKTREE_PATH, Worktree, named, path_id, worktree_status,
+        Changing, Failing, LISTING_MOVES_THEM, NAMED, PROJECT_PATH, PROJECT_WORKTREES_PATH,
+        PROJECTS_PATH, Project, ProjectError, Projects, SESSION_PATH, STILL_OPEN, STILL_STOPPING,
+        Step, Subject, WORKTREE_LIFETIME, WORKTREE_PATH, Worktree, named, path_id, worktree_status,
     };
     use crate::auth::LOCALHOST;
     use crate::grouped::{PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
@@ -1621,6 +1870,9 @@ mod tests {
     const NOT_CLAIMED: &str = "a removal must claim its worktree from the host";
     const CLAIM_KEPT: &str = "a removal must let go of its claim once it ends";
     const CLOSED_BUSY: &str = "a removal held off must close none of the host's sessions";
+    const STILL_LISTED: &str = "a removed project must leave the listing until it is used again";
+    const NOT_ARCHIVED: &str = "removing a project must archive its sessions";
+    const ARCHIVED_ON_REFUSAL: &str = "a refused project removal must archive nothing";
     const CLAIMED_DIRTY: &str =
         "a worktree with changes must be refused before the host is claimed";
     const SERVER_STOPPING: &str = "the server is stopping";
@@ -1772,6 +2024,15 @@ mod tests {
                 .unwrap()
                 .map(PathBuf::from)
                 .unwrap()
+        }
+
+        fn archived(&self, id: CaudraId) -> bool {
+            SessionDatabase::open_state(&self.state_dir)
+                .unwrap()
+                .arrangements()
+                .unwrap()
+                .get(&id)
+                .is_some_and(|arrangement| arrangement.archived_at.is_some())
         }
 
         fn only_project(&self) -> Project {
@@ -3335,6 +3596,178 @@ mod tests {
             .map(|project| project.root)
             .collect();
         assert_eq!(roots, [main]);
+    }
+
+    #[test]
+    fn an_added_project_leaves_the_list_once_removed_until_added_again() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let added = fixture.projects.add(&main).unwrap();
+        let mut changes = fixture.projects.changes().subscribe();
+        changes.borrow_and_update();
+
+        fixture.projects.remove_project(&added.id).unwrap();
+
+        assert!(changes.has_changed().unwrap());
+        assert!(
+            fixture.projects.list().unwrap().is_empty(),
+            "{STILL_LISTED}"
+        );
+        assert!(
+            projects_of(&fixture.state_dir).list().unwrap().is_empty(),
+            "{STILL_LISTED}"
+        );
+        assert!(main.join(TRACKED).is_file());
+        fixture.projects.add(&main).unwrap();
+        assert_eq!(fixture.only_project().root, main);
+    }
+
+    fn saved_again(fixture: &Fixture, id: CaudraId, _: &Path) {
+        let mut session = TestSession::load(id, &fixture.state_dir).unwrap();
+        session.updated_at = now_epoch() + 1;
+        SessionDatabase::open(&fixture.state_dir)
+            .unwrap()
+            .save(&session, None)
+            .unwrap();
+    }
+
+    fn unarchived(fixture: &Fixture, id: CaudraId, _: &Path) {
+        SessionDatabase::open_state(&fixture.state_dir)
+            .unwrap()
+            .set_archived(id, false)
+            .unwrap();
+    }
+
+    fn opened(fixture: &Fixture, _: CaudraId, cwd: &Path) {
+        fixture.hosting(CaudraId::generate(), cwd, false, false);
+    }
+
+    /// Removing a project archives the sessions of every checkout and hides
+    /// it, until a session in any of its checkouts is saved after the
+    /// removal, is unarchived, or is open on the server.
+    #[test_case(saved_again ; "saved_after_the_removal")]
+    #[test_case(unarchived ; "unarchived")]
+    #[test_case(opened ; "open_on_the_server")]
+    fn a_removed_project_comes_back_once_used_again(used_again: fn(&Fixture, CaudraId, &Path)) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        let in_main = fixture.session_in(&main);
+        let in_linked = fixture.session_in(&linked);
+
+        fixture.projects.remove_project(&path_id(&main)).unwrap();
+
+        assert!(fixture.archived(in_main), "{NOT_ARCHIVED}");
+        assert!(fixture.archived(in_linked), "{NOT_ARCHIVED}");
+        assert!(
+            fixture.projects.list().unwrap().is_empty(),
+            "{STILL_LISTED}"
+        );
+        assert!(linked.is_dir());
+        used_again(&fixture, in_linked, &linked);
+        assert_eq!(fixture.only_project().root, main);
+    }
+
+    /// A session busy on the server, or open in another Caudra, refuses
+    /// the removal, which names it and leaves everything as it was.
+    #[test_case(true ; "busy_on_the_server")]
+    #[test_case(false ; "open_elsewhere")]
+    fn a_project_with_an_open_session_stays_and_the_refusal_names_it(hosted: bool) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let id = fixture.session_in(&main);
+        let idle = fixture.session_in(&main);
+        let _elsewhere = if hosted {
+            fixture.hosting(id, &main, true, true);
+            None
+        } else {
+            Some(SessionLease::acquire(&fixture.state_dir, id).unwrap())
+        };
+
+        let error = fixture
+            .projects
+            .remove_project(&path_id(&main))
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                &error,
+                ProjectError::Held { subject: Subject::Project, sessions, .. }
+                    if *sessions == format!("\"{TITLE}\" ({id})")
+            ),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("project {MAIN} has a session open")),
+            "{error}"
+        );
+        assert_eq!(error.status(), StatusCode::CONFLICT);
+        assert!(!fixture.archived(id), "{ARCHIVED_ON_REFUSAL}");
+        assert!(!fixture.archived(idle), "{ARCHIVED_ON_REFUSAL}");
+        assert_eq!(fixture.only_project().root, main);
+        assert!(fixture.host.closed().is_empty(), "{CLOSED_BUSY}");
+        assert!(fixture.host.claimed().is_empty(), "{CLAIM_KEPT}");
+        assert!(
+            SessionLease::acquire(&fixture.state_dir, idle).is_ok(),
+            "{LEASE_KEPT}"
+        );
+    }
+
+    /// The host's idle sessions in the project close, and so do the
+    /// server's terminals in any of its checkouts, while one elsewhere runs
+    /// on.
+    #[cfg(unix)]
+    #[test]
+    fn removing_a_project_closes_its_idle_sessions_and_terminals() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        let elsewhere = fixture.repository(LIBRARY);
+        let id = fixture.session_in(&main);
+        fixture.hosting(id, &main, false, true);
+        let terminals = fixture.projects.terminals();
+        open_terminal(&terminals, &linked).unwrap();
+        let kept = open_terminal(&terminals, &elsewhere).unwrap();
+
+        fixture.projects.remove_project(&path_id(&main)).unwrap();
+        let running: Vec<TerminalId> = terminals.list().into_iter().map(|info| info.id).collect();
+        terminals.close(kept).unwrap();
+
+        assert_eq!(fixture.host.closed(), [id]);
+        assert!(fixture.archived(id), "{NOT_ARCHIVED}");
+        assert_eq!(running, [kept]);
+        assert!(fixture.host.claimed().is_empty(), "{CLAIM_KEPT}");
+    }
+
+    #[test]
+    fn a_project_is_removed_over_the_api_and_an_unknown_one_is_not_found() {
+        let server = TestServer::start();
+        let fixture = Fixture::new();
+        let root = fixture.repository(MAIN);
+        let (status, body) = signed_in(
+            &server,
+            Method::POST,
+            PROJECTS_PATH,
+            Some(json!({ PATH_FIELD: root })),
+        );
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let project: Value = serde_json::from_str(&body).unwrap();
+        let path = PROJECT_PATH.replace("{id}", project[ID_FIELD].as_str().unwrap());
+
+        let (removed, body) = signed_in(&server, Method::DELETE, &path, None);
+        assert_eq!(removed, StatusCode::NO_CONTENT, "{body}");
+        let (status, body) = signed_in(&server, Method::GET, PROJECTS_PATH, None);
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!([]));
+        let (again, body) = signed_in(&server, Method::DELETE, &path, None);
+
+        assert_eq!(again, StatusCode::NOT_FOUND, "{body}");
+        let unknown = project[ID_FIELD].as_str().unwrap().to_owned();
+        assert_eq!(body, format!("{}\n", ProjectError::UnknownProject(unknown)));
     }
 
     #[test_case("" ; "empty")]

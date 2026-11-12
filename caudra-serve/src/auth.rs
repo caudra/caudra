@@ -781,7 +781,9 @@ mod tests {
         REVIEWS_PATH, STATE_PATH, THREADS_PATH,
     };
     use crate::interfaces::pair_interfaces;
-    use crate::projects::{self, PROJECT_WORKTREES_PATH, SESSION_PATH, WORKTREE_PATH};
+    use crate::projects::{
+        self, PROJECT_PATH, PROJECT_WORKTREES_PATH, SESSION_PATH, WORKTREE_PATH,
+    };
     use crate::routes::{INFO_PATH, LOGIN_CODE_FIELD, LOGIN_CODE_PATH, LOGIN_PATH, SHUTDOWN_PATH};
     use crate::sessions::{HELD_PATH, PROJECTS_PATH, SEARCH_PATH, search_path};
     use crate::take_over::TAKE_OVER_PATH;
@@ -852,12 +854,13 @@ mod tests {
         (Method::GET, ISSUE_PATH),
     ];
     /// Every node route that a credential guards, relative to its node.
-    const NODE_ROUTES: [(Method, &str); 18] = [
+    const NODE_ROUTES: [(Method, &str); 19] = [
         (Method::GET, SEARCH_PATH),
         (Method::GET, HELD_PATH),
         (Method::GET, PROJECTS_PATH),
         (Method::GET, projects::PROJECTS_PATH),
         (Method::POST, projects::PROJECTS_PATH),
+        (Method::DELETE, PROJECT_PATH),
         (Method::GET, PROJECT_WORKTREES_PATH),
         (Method::POST, PROJECT_WORKTREES_PATH),
         (Method::DELETE, WORKTREE_PATH),
