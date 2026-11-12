@@ -12,7 +12,9 @@ mod wire;
 
 use crate::IntegrationError;
 use crate::connection::{Connection, CredentialSource};
-use crate::integration::{Capabilities, CredentialField, Descriptor, Integration};
+use crate::integration::{
+    Capabilities, CredentialField, Descriptor, Integration, TemplateLocations, ViewedFilesMode,
+};
 use crate::issues::IssueTracker;
 use crate::model::Account;
 use api::Api;
@@ -48,11 +50,36 @@ static DESCRIPTOR: Descriptor = Descriptor {
         change_requests: false,
         review: false,
         issues: true,
+        issues_need_repository: false,
         merge_methods: &[],
         resolve_threads: false,
         drafts: false,
         create_change_requests: false,
         change_request_noun: None,
+        change_request_short_noun: None,
+        change_request_sigil: None,
+        reactions: false,
+        edit_comments: false,
+        delete_comments: false,
+        edit_change_requests: false,
+        reviewers: false,
+        labels: false,
+        viewed_files: ViewedFilesMode::None,
+        update_methods: &[],
+        auto_merge: false,
+        delete_branch: false,
+        revert: false,
+        approve_workflows: false,
+        mentions: false,
+        media: false,
+        reference_sigils: &[],
+        autolinks: &[],
+        repositories: false,
+        change_request_templates: TemplateLocations {
+            files: &[],
+            directories: &[],
+            preferred: None,
+        },
     },
 };
 

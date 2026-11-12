@@ -17,14 +17,24 @@ export const DESCRIPTOR: Descriptor = {
   id: "forge", name: "Forge", default_host: HOST, host_label: "Host", host_placeholder: HOST, sources: ["token", "cli"],
   fields: [{ id: "token", label: "Access token", secret: true, placeholder: "Token" }, { id: "login", label: "Login", secret: false, placeholder: "Account" }],
   token_url: `https://${HOST}/tokens`,
-  capabilities: { change_requests: true, create_change_requests: true, review: true, issues: false, merge_methods: ["merge", "squash"], resolve_threads: true, drafts: true, change_request_noun: "pull request" },
+  capabilities: {
+    change_requests: true, create_change_requests: true, review: true, issues: false, issues_need_repository: true, merge_methods: ["merge", "squash"], resolve_threads: true, drafts: true,
+    change_request_noun: "pull request", change_request_short_noun: "PR", change_request_sigil: "#",
+    reactions: false, edit_comments: false, delete_comments: false, edit_change_requests: false, reviewers: false, labels: false, viewed_files: "none", update_methods: [],
+    auto_merge: false, delete_branch: false, revert: false, approve_workflows: false, mentions: false, media: false, reference_sigils: [], autolinks: [], repositories: false,
+    change_request_templates: { files: [], directories: [], preferred: null },
+  },
 }
 export const CONNECTION: Connection = { id: "connection", integration: DESCRIPTOR.id, host: HOST, source: "token", account: { login: "alex", name: null, url: null }, status: "connected", detail: null }
 export const REQUEST: ChangeRequest = {
   number: 12, title: "Fix reconnect", url: `https://${HOST}/${REPO}/pull/12`, state: "open", draft: false, author: CONNECTION.account,
-  head_ref: "fix-reconnect", head_sha: "abc123", base_ref: "main", created_at: TIME, updated_at: LATER, comments: 0, checks: "success", review_decision: "approved", additions: 4, deletions: 2, changed_files: 1,
+  head_ref: "fix-reconnect", head_sha: "abc123", base_ref: "main", created_at: TIME, updated_at: LATER, comments: 0, checks: "success", review_decision: "approved", additions: 4, deletions: 2, changed_files: 1, labels: [],
 }
-export const DETAIL: ChangeRequestDetail = { ...REQUEST, body: "A reconnect fix.", mergeable: "clean", permissions: { comment: true, review: true, merge: true, resolve: true, close: true }, comments_list: [], reviews: [] }
+export const DETAIL: ChangeRequestDetail = {
+  ...REQUEST, body: "A reconnect fix.", mergeable: "clean", permissions: { comment: true, review: true, merge: true, resolve: true, close: true },
+  viewer: { can_update: false, can_merge: false, can_triage: false, can_update_branch: false, can_delete_branch: false, can_approve_workflows: false, is_author: false },
+  reactions: [], reviewers: [], auto_merge: null, auto_merge_allowed: false, merge_queue: false, behind_by: null, merge_methods: null, verdicts: null, comments_list: [], reviews: [],
+}
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []

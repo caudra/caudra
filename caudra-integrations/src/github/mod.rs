@@ -22,9 +22,12 @@ use caudra_terminal_host::bounded_process::{self, ProcessError};
 use crate::IntegrationError;
 use crate::change_requests::{ChangeRequestReview, ChangeRequests};
 use crate::connection::{Connection, Credential, CredentialSource, Host, Secret};
-use crate::integration::{Capabilities, CredentialField, Descriptor, Integration};
+use crate::integration::{
+    Autolink, AutolinkForm, Capabilities, CredentialField, Descriptor, Integration, ReferenceSigil,
+    TemplateLocations, ViewedFilesMode,
+};
 use crate::issues::IssueTracker;
-use crate::model::{Account, MergeMethod};
+use crate::model::{Account, MergeMethod, ReferenceKind, UpdateMethod};
 use api::Api;
 use wire::User;
 
@@ -36,6 +39,10 @@ const GH_PROMPT_OFF: &str = "1";
 const GH_TIMEOUT: Duration = Duration::from_secs(10);
 const USER: &str = "user";
 const NO_GH: &str = "The gh command is not installed on the machine running the server";
+const NUMBER_SIGIL: &str = "#";
+const MENTION_SIGIL: &str = "@";
+const NUMBERED: &[ReferenceKind] = &[ReferenceKind::Issue, ReferenceKind::ChangeRequest];
+const NUMBER_URL: &str = "https://{host}/{repo}/issues/{number}";
 
 static DESCRIPTOR: Descriptor = Descriptor {
     id: "github",
@@ -55,11 +62,81 @@ static DESCRIPTOR: Descriptor = Descriptor {
         change_requests: true,
         review: true,
         issues: true,
+        issues_need_repository: true,
         merge_methods: &[MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase],
         resolve_threads: true,
         drafts: true,
         create_change_requests: true,
         change_request_noun: Some("pull request"),
+        change_request_short_noun: Some("PR"),
+        change_request_sigil: Some(NUMBER_SIGIL),
+        reactions: true,
+        edit_comments: true,
+        delete_comments: true,
+        edit_change_requests: true,
+        reviewers: true,
+        labels: true,
+        viewed_files: ViewedFilesMode::Host,
+        update_methods: &[UpdateMethod::Merge, UpdateMethod::Rebase],
+        auto_merge: true,
+        delete_branch: true,
+        revert: true,
+        approve_workflows: true,
+        mentions: true,
+        media: true,
+        reference_sigils: &[ReferenceSigil {
+            sigil: NUMBER_SIGIL,
+            kinds: NUMBERED,
+        }],
+        autolinks: &[
+            Autolink {
+                form: AutolinkForm::Number,
+                sigil: Some(NUMBER_SIGIL),
+                kinds: NUMBERED,
+                url: NUMBER_URL,
+            },
+            Autolink {
+                form: AutolinkForm::RepoNumber,
+                sigil: Some(NUMBER_SIGIL),
+                kinds: NUMBERED,
+                url: NUMBER_URL,
+            },
+            Autolink {
+                form: AutolinkForm::Commit,
+                sigil: None,
+                kinds: &[ReferenceKind::Commit],
+                url: "https://{host}/{repo}/commit/{sha}",
+            },
+            Autolink {
+                form: AutolinkForm::User,
+                sigil: Some(MENTION_SIGIL),
+                kinds: &[ReferenceKind::User],
+                url: "https://{host}/{login}",
+            },
+            Autolink {
+                form: AutolinkForm::Team,
+                sigil: Some(MENTION_SIGIL),
+                kinds: &[ReferenceKind::Team],
+                url: "https://{host}/orgs/{org}/teams/{team}",
+            },
+        ],
+        repositories: true,
+        change_request_templates: TemplateLocations {
+            files: &[
+                ".github/pull_request_template.md",
+                ".github/pull_request_template.txt",
+                "pull_request_template.md",
+                "pull_request_template.txt",
+                "docs/pull_request_template.md",
+                "docs/pull_request_template.txt",
+            ],
+            directories: &[
+                ".github/PULL_REQUEST_TEMPLATE",
+                "PULL_REQUEST_TEMPLATE",
+                "docs/PULL_REQUEST_TEMPLATE",
+            ],
+            preferred: None,
+        },
     },
 };
 

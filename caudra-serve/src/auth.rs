@@ -775,10 +775,14 @@ mod tests {
     use crate::grouped::{PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
     use crate::instance::SERVE_DIRECTORY;
     use crate::integrations::{
-        CHANGE_REQUEST_PATH, CHANGE_REQUESTS_PATH, CHECKS_PATH, COMMENTS_PATH, CONNECTION_PATH,
-        CONNECTION_PROBE_PATH, CONNECTIONS_PATH, FILE_PATH, FILES_PATH, INTEGRATIONS_PATH,
-        ISSUE_PATH, ISSUES_PATH, MERGE_PATH, REPLIES_PATH, REPOSITORY_PATH, RESOLVED_PATH,
-        REVIEWS_PATH, STATE_PATH, THREADS_PATH,
+        APPROVE_WORKFLOWS_PATH, AUTO_MERGE_PATH, BRANCH_PATH, CHANGE_LABELS_PATH,
+        CHANGE_REQUEST_PATH, CHANGE_REQUEST_SEARCH_PATH, CHANGE_REQUEST_STATS_PATH,
+        CHANGE_REQUESTS_PATH, CHECKOUT_SOURCE_PATH, CHECKS_PATH, COMMENT_PATH, COMMENTS_PATH,
+        CONNECTION_PATH, CONNECTION_PROBE_PATH, CONNECTIONS_PATH, FILE_PATH, FILES_PATH,
+        INTEGRATIONS_PATH, ISSUE_PATH, ISSUES_PATH, LABELS_PATH, MENTIONS_PATH, MERGE_PATH,
+        OWNERS_PATH, REACTIONS_PATH, REFERENCES_PATH, REPLIES_PATH, REPOSITORIES_PATH,
+        REPOSITORY_PATH, RESOLVED_PATH, REVERT_PATH, REVIEWER_CANDIDATES_PATH, REVIEWERS_PATH,
+        REVIEWS_PATH, STATE_PATH, THREADS_PATH, UPDATE_BRANCH_PATH, VIEWED_PATH,
     };
     use crate::interfaces::pair_interfaces;
     use crate::projects::{self, PROJECT_WORKTREES_PATH, SESSION_PATH, WORKTREE_PATH};
@@ -818,7 +822,7 @@ mod tests {
     /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
     /// or these tests never check it.
     const DOCS_GUIDE_PAGE: &str = "/api/docs/pages/guide";
-    const HUB_ROUTES: [(Method, &str); 31] = [
+    const HUB_ROUTES: [(Method, &str); 54] = [
         (Method::GET, INFO_PATH),
         (Method::GET, DOCS_PATH),
         (Method::GET, DOCS_GUIDE_PAGE),
@@ -850,6 +854,29 @@ mod tests {
         (Method::PUT, STATE_PATH),
         (Method::GET, ISSUES_PATH),
         (Method::GET, ISSUE_PATH),
+        (Method::PATCH, CHANGE_REQUEST_PATH),
+        (Method::PATCH, COMMENT_PATH),
+        (Method::DELETE, COMMENT_PATH),
+        (Method::PUT, REACTIONS_PATH),
+        (Method::GET, REVIEWER_CANDIDATES_PATH),
+        (Method::POST, REVIEWERS_PATH),
+        (Method::GET, LABELS_PATH),
+        (Method::POST, CHANGE_LABELS_PATH),
+        (Method::POST, UPDATE_BRANCH_PATH),
+        (Method::DELETE, BRANCH_PATH),
+        (Method::PUT, AUTO_MERGE_PATH),
+        (Method::POST, REVERT_PATH),
+        (Method::POST, APPROVE_WORKFLOWS_PATH),
+        (Method::GET, VIEWED_PATH),
+        (Method::PUT, VIEWED_PATH),
+        (Method::GET, CHECKOUT_SOURCE_PATH),
+        (Method::POST, CHANGE_REQUEST_SEARCH_PATH),
+        (Method::POST, CHANGE_REQUEST_STATS_PATH),
+        (Method::GET, REFERENCES_PATH),
+        (Method::GET, MENTIONS_PATH),
+        (Method::GET, REPOSITORIES_PATH),
+        (Method::POST, REPOSITORIES_PATH),
+        (Method::GET, OWNERS_PATH),
     ];
     /// Every node route that a credential guards, relative to its node.
     const NODE_ROUTES: [(Method, &str); 18] = [

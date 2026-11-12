@@ -48,7 +48,7 @@ async function form(ctx = context(), fetch: Parameters<typeof mount>[1] = async 
 
 test("creation schemas include the capability, repository permissions and required fields", () => {
   expect(capabilitiesSchema.parse(DESCRIPTOR.capabilities).create_change_requests).toBe(true)
-  expect(repositorySchema.parse({ default_branch: BASE, can_create: true })).toEqual({ default_branch: BASE, can_create: true })
+  expect(repositorySchema.parse({ default_branch: BASE, can_create: true })).toEqual({ default_branch: BASE, can_create: true, clone_urls: null })
   expect(createChangeRequestSchema.parse(INPUT)).toEqual(INPUT)
   for (const key of ["head", "base", "title"]) expect(createChangeRequestSchema.safeParse({ ...INPUT, [key]: " " }).success).toBe(false)
 })

@@ -14,7 +14,7 @@ const ISSUE: IssueDetail = {
   key: "TEAM-1", title: "Reconnect drops the session", url: `https://${HOST}/browse/TEAM-1`, state: "In Progress", done: false, kind: "Bug",
   assignee: CONNECTION.account, updated_at: TIME, labels: ["network"], reporter: null, created_at: TIME,
   body: "Use `Vec<String>` without removing the type.\n\n```rust\nlet values: Vec<String> = vec![];\n```",
-  comments_list: [{ id: "comment", author: null, body: "Preserve <T> in the report.", created_at: TIME, updated_at: TIME, url: null }],
+  comments_list: [{ id: "comment", author: null, body: "Preserve <T> in the report.", created_at: TIME, updated_at: TIME, url: null, can_edit: false, reactions: [] }],
 }
 const SECOND = { ...ISSUE, key: "TEAM-2", title: "Second issue", done: true, state: "Done", kind: null, assignee: null }
 const CAPABLE = { ...DESCRIPTOR, capabilities: { ...DESCRIPTOR.capabilities, issues: true } }

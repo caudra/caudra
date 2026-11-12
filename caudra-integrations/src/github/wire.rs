@@ -215,6 +215,7 @@ impl From<Summary> for ChangeRequest {
             additions: summary.additions,
             deletions: summary.deletions,
             changed_files: summary.changed_files,
+            labels: Vec::new(),
         }
     }
 }
@@ -320,6 +321,8 @@ impl From<CommentNode> for Comment {
             created_at: node.created_at,
             updated_at: node.updated_at,
             url: node.url,
+            can_edit: false,
+            reactions: Vec::new(),
         }
     }
 }
@@ -364,6 +367,7 @@ impl From<ReviewNode> for Review {
             state: node.state.into(),
             body: node.body,
             submitted_at: node.submitted_at,
+            reactions: Vec::new(),
         }
     }
 }
@@ -389,6 +393,8 @@ impl From<RestComment> for Comment {
             created_at: comment.created_at,
             updated_at: comment.updated_at,
             url: comment.html_url,
+            can_edit: false,
+            reactions: Vec::new(),
         }
     }
 }
@@ -410,6 +416,7 @@ impl From<RestReview> for Review {
             state: review.state.into(),
             body: review.body.unwrap_or_default(),
             submitted_at: review.submitted_at,
+            reactions: Vec::new(),
         }
     }
 }

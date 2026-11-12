@@ -22,9 +22,9 @@ const COMMIT_MESSAGE = "Keep the session alive."
 const CONFLICT = "The head changed. Reload before merging."
 const REFUSED = "The service refused this review."
 const SESSION = "review-session"
-const COMMENT = { id: "comment", author: CONNECTION.account, body: BODY, created_at: TIME, updated_at: TIME, url: null }
+const COMMENT = { id: "comment", author: CONNECTION.account, body: BODY, created_at: TIME, updated_at: TIME, url: null, can_edit: false, reactions: [] }
 const THREAD: Thread = { id: "thread/one", path: PATH, line: 2, start_line: null, side: "new", resolved: false, outdated: false, can_resolve: true, can_reply: true, comments: [COMMENT] }
-const FILE: ChangedFile = { path: PATH, previous_path: OLD_PATH, status: "renamed", additions: 1, deletions: 1, binary: false }
+const FILE: ChangedFile = { path: PATH, previous_path: OLD_PATH, status: "renamed", additions: 1, deletions: 1, binary: false, revision: null }
 const CHECK: Check = { name: "Build", status: "completed", conclusion: "failure", url: `https://${HOST}/checks/1`, started_at: TIME, completed_at: LATER, summary: "Compilation failed." }
 type Mutation = { path: string; method: string; body: Record<string, unknown> }
 

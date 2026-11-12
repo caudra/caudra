@@ -12,8 +12,8 @@ use super::api::{Api, Raw};
 use super::queries::{COMMENTS, DETAIL, Document, LIST, REVIEWS, THREADS};
 use super::wire::{
     CheckRun, CheckRuns, CombinedStatus, CommitState, CommitStatus, Comparison, Conversation,
-    DetailRepository, Nodes, Pull, PullFile, PullRequestOf, PullRequests, RepositoryData,
-    RestRepository, ReviewThreads, Reviews, ThreadNode,
+    DetailRepository, Nodes, Permission, Pull, PullFile, PullRequestOf, PullRequests,
+    RepositoryData, RestRepository, ReviewThreads, Reviews, ThreadNode,
 };
 use crate::IntegrationError;
 use crate::change_requests::ChangeRequests;
@@ -21,7 +21,7 @@ use crate::connection::Connection;
 use crate::model::{
     ChangeRequest, ChangeRequestDetail, ChangeRequestRef, ChangedFile, ChangedFiles, Check,
     CheckConclusion, CheckStatus, FileRevisions, FileStatus, ListQuery, Page, Permissions, RepoRef,
-    Repository, StateFilter, Thread,
+    Repository, StateFilter, Thread, Viewer,
 };
 
 pub(super) const REPOS: &str = "repos";
@@ -106,6 +106,7 @@ impl ChangeRequests for GitHub {
         Ok(Repository {
             default_branch: found.default_branch,
             can_create: found.permissions.is_none_or(|permissions| permissions.push),
+            clone_urls: None,
         })
     }
 
@@ -160,9 +161,9 @@ impl ChangeRequests for GitHub {
         )?;
         let repository = data.repository.ok_or_else(|| not_found(change))?;
         let detail = repository.pull_request.ok_or_else(|| not_found(change))?;
-        let writes = repository
-            .viewer_permission
-            .is_some_and(|permission| permission.writes());
+        let permission = repository.viewer_permission;
+        let writes = permission.as_ref().is_some_and(Permission::writes);
+        let triages = writes || permission == Some(Permission::Triage);
         let comments_list = all_pages(detail.conversation, |after| {
             Ok(pull_query::<Conversation>(&api, &COMMENTS, change, Some(after))?.conversation)
         })?;
@@ -181,6 +182,21 @@ impl ChangeRequests for GitHub {
                 resolve: writes || detail.viewer_did_author,
                 close: detail.viewer_can_update,
             },
+            viewer: Viewer {
+                can_update: detail.viewer_can_update,
+                can_merge: writes,
+                can_triage: triages,
+                is_author: detail.viewer_did_author,
+                ..Viewer::default()
+            },
+            reactions: Vec::new(),
+            reviewers: Vec::new(),
+            auto_merge: None,
+            auto_merge_allowed: false,
+            merge_queue: false,
+            behind_by: None,
+            merge_methods: None,
+            verdicts: None,
             comments_list: comments_list.into_iter().map(Into::into).collect(),
             reviews: reviews.into_iter().map(Into::into).collect(),
         })
@@ -442,6 +458,7 @@ fn changed_file(file: PullFile) -> ChangedFile {
         status,
         additions: file.additions,
         deletions: file.deletions,
+        revision: None,
     }
 }
 

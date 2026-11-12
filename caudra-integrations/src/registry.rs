@@ -28,6 +28,8 @@ mod tests {
 
     const CAPABILITIES: &str = "capabilities";
     const CREATE: &str = "create_change_requests";
+    const VIEWED_FILES: &str = "viewed_files";
+    const AUTOLINKS: &str = "autolinks";
 
     #[test_case("github", true; "github")]
     #[test_case("jira", false; "jira")]
@@ -35,5 +37,26 @@ mod tests {
         let descriptor = serde_json::to_value(integration(id).unwrap().descriptor()).unwrap();
 
         assert_eq!(descriptor[CAPABILITIES][CREATE], creates);
+    }
+
+    #[test_case("github", "host"; "github")]
+    #[test_case("jira", "none"; "jira")]
+    fn the_descriptor_says_where_viewed_marks_live(id: &str, mode: &str) {
+        let descriptor = serde_json::to_value(integration(id).unwrap().descriptor()).unwrap();
+
+        assert_eq!(descriptor[CAPABILITIES][VIEWED_FILES], mode);
+    }
+
+    #[test]
+    fn an_autolink_is_data_the_browser_fills_in() {
+        let descriptor = serde_json::to_value(integration("github").unwrap().descriptor()).unwrap();
+
+        assert_eq!(
+            descriptor[CAPABILITIES][AUTOLINKS][0],
+            serde_json::json!({
+                "form": "number", "sigil": "#", "kinds": ["issue", "change_request"],
+                "url": "https://{host}/{repo}/issues/{number}",
+            })
+        );
     }
 }

@@ -15,8 +15,11 @@ pub mod integration;
 pub mod issues;
 mod jira;
 pub mod limits;
+pub mod media;
 pub mod model;
+pub mod references;
 pub mod registry;
+pub mod repositories;
 #[cfg(test)]
 mod testing;
 pub mod transport;
