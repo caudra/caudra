@@ -9,7 +9,7 @@ import { terminalLabel } from "@/terminal/api"
 import { ServerText } from "@/components/server-text"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { CloneFromService, CloningProjects } from "@/integrations/repositories/clone"
+import { CloneForm, CloneFromService, CloningProjects } from "@/integrations/repositories/clone"
 import { PublishRepository } from "@/integrations/repositories/publish"
 import {
   SidebarGroup,
@@ -29,6 +29,7 @@ import { THIS_MACHINE } from "@/nodes/nodes-panel"
 import { baseName } from "@/lib/paths"
 import { NO_PROJECTS, PLACE_SEPARATOR, placeOf, projectGroup, worktreeGroup, worktreeName, type Blocker, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import { JumpLink, PickedContext, useFollowLayout, type Jump } from "@/projects/jump"
+import { FolderPicker } from "@/projects/folder-picker"
 import { RemoveProjectDialog } from "@/projects/remove-project"
 import { useLeaveSession } from "@/router"
 import { ATTENTION_LABELS, rollUp, sessionAttention } from "@/sessions/organization"
@@ -55,7 +56,7 @@ export const NEW_WORKTREE = "New worktree"
 export const NEW_CHAT = "New chat"
 export const REMOVE = "Remove"
 const LISTING_PROJECTS = "Listing projects…"
-const PROJECT_PATH = "Absolute path of a directory"
+const ADD = "Add"
 const BRANCH_NAME = "Branch, or empty for a new name"
 const CANCEL = "Cancel"
 const DISMISS = "Dismiss"
@@ -404,32 +405,46 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
   const allPicked = useApp((state) => state.group === null)
   const pick = usePick()
   const addProject = useApp((state) => state.addProject)
+  const store = useContext(StoreContext)!
   const [adding, setAdding] = useState(false)
+  const [cloning, setCloning] = useState<string | null>(null)
   const own = node === SELF_NODE
+  const addingRow = refusalRow(ADDING, node)
   return (
     <SidebarGroup data-testid="machine-projects" data-node={node}>
       <SidebarGroupLabel>{heading}</SidebarGroupLabel>
       {reachable && (
-        <SidebarGroupAction title={ADD_PROJECT} onClick={() => setAdding(!adding)} data-testid="add-project">
+        <SidebarGroupAction title={ADD_PROJECT} onClick={() => setAdding(true)} data-testid="add-project">
           <PlusIcon />
           <span className="sr-only">{own ? ADD_PROJECT : `${ADD_PROJECT} on ${heading}`}</span>
         </SidebarGroupAction>
       )}
       <SidebarGroupContent>
-        {adding && reachable && <>
-          <InlineForm
-            label={ADD_PROJECT}
-            placeholder={PROJECT_PATH}
-            action={ADD_PROJECT}
-            testId="add-project-form"
-            required
-            submit={(path) => addProject(path, node)}
+        {adding && reachable && (
+          <FolderPicker
+            node={node}
+            title={ADD_PROJECT}
+            action={ADD}
+            pick={async (path) => {
+              if (await addProject(path, node)) return null
+              const refused = store.getState().refusals[addingRow] ?? null
+              store.getState().dismissRefusal(addingRow)
+              return refused
+            }}
             close={() => setAdding(false)}
+            extra={(shown) => (
+              <CloneFromService
+                onClick={() => {
+                  setAdding(false)
+                  setCloning(shown ?? "")
+                }}
+              />
+            )}
           />
-          <CloneFromService node={node} />
-        </>}
+        )}
+        {cloning !== null && <CloneForm node={node} parent={cloning} close={() => setCloning(null)} />}
         <CloningProjects node={node} />
-        <Refusal row={refusalRow(ADDING, node)} />
+        <Refusal row={addingRow} />
         {projectsError !== null ? (
           <Note text={projectsError} testId="projects-error" />
         ) : projects === null ? (

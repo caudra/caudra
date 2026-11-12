@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use std::{fs, io};
 
-use axum::extract::{self, State};
+use axum::extract::{self, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use base64::Engine;
@@ -31,6 +31,7 @@ use caudra_files::scm::remote::NamedWebRemote;
 use caudra_files::scm::repo::Repo;
 use caudra_storage::checkout::{self, CheckoutMember, RepositoryKey};
 use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::paths::home;
 use caudra_storage::sessions::{
     SessionDatabase, SessionError, SessionLease, SessionLocation, StoredCwd,
 };
@@ -64,6 +65,10 @@ pub(crate) const PROJECT_PATH: &str = "/projects/{id}";
 pub(crate) const PROJECT_WORKTREES_PATH: &str = "/projects/{id}/worktrees";
 pub(crate) const WORKTREE_PATH: &str = "/worktrees/{id}";
 pub(crate) const SESSION_PATH: &str = "/sessions/{id}";
+pub(crate) const FOLDERS_PATH: &str = "/folders";
+/// The most subfolders one folder listing names.
+const MAX_FOLDERS: usize = 2000;
+const HIDDEN_PREFIX: char = '.';
 /// The roots a user added, kept beside the other small values of the state
 /// directory, so they outlive the server.
 const ADDED_PROJECTS: StateKey = StateKey {
@@ -163,6 +168,14 @@ pub(crate) enum ProjectError {
     },
     #[error("{} is outside the directories this machine lets a hub reach", .0.display())]
     OutsideRoots(PathBuf),
+    #[error("choose a folder: this machine has no home folder or allowed root")]
+    NoStart,
+    #[error("{} cannot be read: {source}", path.display())]
+    Unreadable {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("there is no project {0}")]
     UnknownProject(String),
     #[error("there is no worktree {0}")]
@@ -290,7 +303,7 @@ impl ProjectError {
             | Self::ChooseDestination
             | Self::DestinationNotDirectory(_)
             | Self::DestinationNotEmpty(_) => StatusCode::BAD_REQUEST,
-            Self::OutsideRoots(_) => StatusCode::FORBIDDEN,
+            Self::OutsideRoots(_) | Self::Unreadable { .. } => StatusCode::FORBIDDEN,
             Self::UnknownProject(_) | Self::UnknownWorktree(_) | Self::UnknownSession(_) => {
                 StatusCode::NOT_FOUND
             }
@@ -305,7 +318,8 @@ impl ProjectError {
             | Self::CheckedOutInMain(_)
             | Self::TracksAnother { .. }
             | Self::CloningThere(_)
-            | Self::CloneCancelled => StatusCode::CONFLICT,
+            | Self::CloneCancelled
+            | Self::NoStart => StatusCode::CONFLICT,
             Self::CloneFailed(_) => StatusCode::BAD_GATEWAY,
             Self::ServerStopping
             | Self::StoppingKeptProject
@@ -650,6 +664,35 @@ pub(crate) struct AddProject {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct FoldersQuery {
+    path: Option<PathBuf>,
+    #[serde(default)]
+    hidden: bool,
+}
+
+/// A folder's subfolders, as a page walks them to pick a project folder.
+#[derive(Debug, Serialize)]
+pub(crate) struct Folders {
+    pub path: PathBuf,
+    /// `None` at the filesystem's root, or where the roots stop.
+    pub parent: Option<PathBuf>,
+    pub repository: bool,
+    pub folders: Vec<Folder>,
+    /// Whether more subfolders than [`MAX_FOLDERS`] were left out.
+    pub truncated: bool,
+    /// The user's home folder, when the roots hold it.
+    pub home: Option<PathBuf>,
+    /// What a hub may reach, `None` for everything.
+    pub roots: Option<Vec<PathBuf>>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Folder {
+    pub name: String,
+    pub repository: bool,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct CreateWorktree {
     #[serde(default)]
     pub branch: Option<String>,
@@ -673,6 +716,19 @@ pub(crate) async fn add(
 ) -> Result<(StatusCode, Json<Project>), ProjectError> {
     let project = run(state, move |projects| projects.add(&request.path)).await?;
     Ok((StatusCode::CREATED, Json(project)))
+}
+
+/// `GET /api/n/<node>/folders`: the subfolders of `path`, or of where
+/// picking a project folder starts.
+pub(crate) async fn folders(
+    State(state): State<Arc<NodeState>>,
+    Query(query): Query<FoldersQuery>,
+) -> Result<Json<Folders>, ProjectError> {
+    run(state, move |projects| {
+        projects.folders(query.path.as_deref(), query.hidden)
+    })
+    .await
+    .map(Json)
 }
 
 pub(crate) async fn worktrees(
@@ -1320,22 +1376,7 @@ impl Projects {
     /// Adds the project `path` is in, its main checkout when it is a
     /// checkout of a repository, and keeps it listed from now on.
     pub(crate) fn add(&self, path: &Path) -> Result<Project, ProjectError> {
-        if !path.is_absolute() {
-            return Err(ProjectError::Relative(path.to_path_buf()));
-        }
-        let directory = path
-            .canonicalize()
-            .and_then(|canonical| {
-                if canonical.is_dir() {
-                    Ok(canonical)
-                } else {
-                    Err(io::ErrorKind::NotADirectory.into())
-                }
-            })
-            .map_err(|source| ProjectError::NotADirectory {
-                path: path.to_path_buf(),
-                source,
-            })?;
+        let directory = absolute_directory(path)?;
         let root = locate(&directory).map_or(directory, |(root, _)| root);
         if self.roots.as_ref().is_some_and(|roots| !roots.holds(&root)) {
             return Err(ProjectError::OutsideRoots(root));
@@ -1354,6 +1395,85 @@ impl Projects {
         self.changes.projects();
         let id = path_id(&root);
         self.project(&id)
+    }
+
+    /// The subfolders of `path`, its dot folders only when `hidden`. With no
+    /// `path`, those of the home folder, or of the first root when the roots
+    /// leave home out.
+    pub(crate) fn folders(
+        &self,
+        path: Option<&Path>,
+        hidden: bool,
+    ) -> Result<Folders, ProjectError> {
+        self.folders_within(path, hidden, home(), MAX_FOLDERS)
+    }
+
+    /// [`Self::folders`] with `home` as the home folder, naming at most
+    /// `most` subfolders.
+    fn folders_within(
+        &self,
+        path: Option<&Path>,
+        hidden: bool,
+        home: Option<PathBuf>,
+        most: usize,
+    ) -> Result<Folders, ProjectError> {
+        let roots = self.roots.as_deref();
+        let held = |path: &Path| roots.is_none_or(|roots| roots.holds(path));
+        let home = home
+            .and_then(|home| home.canonicalize().ok())
+            .filter(|home| held(home));
+        let root_paths = roots.map(|roots| roots.paths().into_owned());
+        let start = match path {
+            Some(path) => path.to_path_buf(),
+            None => home
+                .clone()
+                .or_else(|| root_paths.as_ref()?.first().cloned())
+                .ok_or(ProjectError::NoStart)?,
+        };
+        let directory = absolute_directory(&start)?;
+        if !held(&directory) {
+            return Err(ProjectError::OutsideRoots(directory));
+        }
+        let entries = fs::read_dir(&directory).map_err(|source| ProjectError::Unreadable {
+            path: directory.clone(),
+            source,
+        })?;
+        let mut names: Vec<String> = entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let shown = hidden || !name.starts_with(HIDDEN_PREFIX);
+                (shown && fs::metadata(entry.path()).is_ok_and(|metadata| metadata.is_dir()))
+                    .then_some(name)
+            })
+            .collect();
+        names.sort_by(|left, right| {
+            left.chars()
+                .flat_map(char::to_lowercase)
+                .cmp(right.chars().flat_map(char::to_lowercase))
+                .then_with(|| left.cmp(right))
+        });
+        let truncated = names.len() > most;
+        names.truncate(most);
+        let folders = names
+            .into_iter()
+            .map(|name| Folder {
+                repository: repository_at(&directory.join(&name)),
+                name,
+            })
+            .collect();
+        Ok(Folders {
+            parent: directory
+                .parent()
+                .filter(|parent| held(parent))
+                .map(Path::to_path_buf),
+            repository: repository_at(&directory),
+            path: directory,
+            folders,
+            truncated,
+            home,
+            roots: root_paths,
+        })
     }
 
     pub(crate) fn worktrees(&self, project_id: &str) -> Result<Vec<Worktree>, ProjectError> {
@@ -2098,6 +2218,30 @@ pub(crate) fn project_id(path: &Path) -> Option<String> {
     locate(path).map(|(root, _)| path_id(&root))
 }
 
+/// `path` resolved, when it is an absolute path to a directory.
+fn absolute_directory(path: &Path) -> Result<PathBuf, ProjectError> {
+    if !path.is_absolute() {
+        return Err(ProjectError::Relative(path.to_path_buf()));
+    }
+    path.canonicalize()
+        .and_then(|canonical| {
+            if canonical.is_dir() {
+                Ok(canonical)
+            } else {
+                Err(io::ErrorKind::NotADirectory.into())
+            }
+        })
+        .map_err(|source| ProjectError::NotADirectory {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
+/// Whether `directory` holds a repository's `.git`, a folder or a file.
+fn repository_at(directory: &Path) -> bool {
+    directory.join(GIT_ENTRY).exists()
+}
+
 /// The project root `path` belongs to and its repository: the bare
 /// repository it is, or the main checkout of the repository it is in, else
 /// the directory itself. `None` when it is gone.
@@ -2428,21 +2572,23 @@ mod tests {
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
+    use url::form_urlencoded;
 
     use super::{
         CHOOSE_DESTINATION, CLONE_ID, CLONE_PATH, CLONE_RUN_PATH, CLONE_THERE, Changing,
-        CloneProject, FOLDER_NAME, Failing, HeldSession, HeldState, LISTING_MOVES_THEM, NAMED,
-        NO_UPSTREAM, NOT_A_DIRECTORY, NOT_EMPTY, NamedRemoteRef, PROJECT_PATH,
-        PROJECT_WORKTREES_PATH, PROJECTS_PATH, Project, ProjectError, Projects, SESSION_PATH,
-        STILL_OPEN, STILL_STOPPING, Step, Subject, TRACKS_ANOTHER, UPSTREAM_OPTION,
-        WORKTREE_LIFETIME, WORKTREE_PATH, Worktree, clone_into, path_id, repository_name,
-        worktree_status,
+        CloneProject, FOLDER_NAME, FOLDERS_PATH, Failing, Folders, HeldSession, HeldState,
+        LISTING_MOVES_THEM, MAX_FOLDERS, NAMED, NO_UPSTREAM, NOT_A_DIRECTORY, NOT_EMPTY,
+        NamedRemoteRef, PROJECT_PATH, PROJECT_WORKTREES_PATH, PROJECTS_PATH, Project, ProjectError,
+        Projects, SESSION_PATH, STILL_OPEN, STILL_STOPPING, Step, Subject, TRACKS_ANOTHER,
+        UPSTREAM_OPTION, WORKTREE_LIFETIME, WORKTREE_PATH, Worktree, clone_into, path_id,
+        repository_name, worktree_status,
     };
     use crate::auth::LOCALHOST;
     use crate::grouped::{PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
     #[cfg(unix)]
     use crate::removals::Wait;
     use crate::removals::{Holders, IdleClose};
+    use crate::roots::Roots;
     use crate::sessions::{ARCHIVED_FIELD, HostSessions};
     #[cfg(unix)]
     use crate::terminal::{OpenRequest, TERMINALS_PATH, TerminalId, TerminalRefusal, Terminals};
@@ -2545,6 +2691,44 @@ mod tests {
     const NOT_GIT: &str = "notes";
     const RELATIVE: &str = "some/where";
     const FOREIGN: &str = "/elsewhere";
+    const BROWSED: &str = "browsed";
+    const ALLOWED: &str = "allowed";
+    const ALLOWED_FILE: &str = "allowed/notes.txt";
+    const OUTSIDE: &str = "outside";
+    const MACHINE: &str = "machine";
+    const HOME_FOLDER: &str = "machine/home";
+    const WORK_FOLDER: &str = "machine/work";
+    const DOT_FOLDER: &str = ".config";
+    /// A checkout whose `.git` is a file.
+    const CHECKOUT: &str = "Delta";
+    const CLONED: &str = "gamma";
+    const CAPITAL_ALPHA: &str = "Alpha";
+    const ALPHA: &str = "alpha";
+    const BETA: &str = "beta";
+    /// Byte order would put [`CHECKOUT`] before both alphas.
+    const SHOWN_FOLDERS: [(&str, bool); 5] = [
+        (CAPITAL_ALPHA, false),
+        (ALPHA, false),
+        (BETA, false),
+        (CHECKOUT, true),
+        (CLONED, true),
+    ];
+    const EVERY_FOLDER: [(&str, bool); 6] = [
+        (DOT_FOLDER, false),
+        (CAPITAL_ALPHA, false),
+        (ALPHA, false),
+        (BETA, false),
+        (CHECKOUT, true),
+        (CLONED, true),
+    ];
+    const GIT_FILE: &str = "gitdir: ../elsewhere";
+    const FEW_FOLDERS: usize = 2;
+    const PARENT_FIELD: &str = "parent";
+    const REPOSITORY_FIELD: &str = "repository";
+    const FOLDERS_FIELD: &str = "folders";
+    const TRUNCATED_FIELD: &str = "truncated";
+    const HOME_FIELD: &str = "home";
+    const ROOTS_FIELD: &str = "roots";
     const PATH_FIELD: &str = "path";
     const BRANCH_FIELD: &str = "branch";
     const ID_FIELD: &str = "id";
@@ -4698,6 +4882,188 @@ mod tests {
         }
         assert_eq!(error.status(), StatusCode::BAD_REQUEST);
         assert!(fixture.projects.list().unwrap().is_empty());
+    }
+
+    fn folders_path(path: &Path) -> String {
+        let query = form_urlencoded::Serializer::new(String::new())
+            .append_pair(PATH_FIELD, &path.to_string_lossy())
+            .finish();
+        format!("{FOLDERS_PATH}?{query}")
+    }
+
+    fn within(fixture: &Fixture, roots: &[&str]) -> Projects {
+        let roots: Vec<PathBuf> = roots.iter().map(|root| fixture.path(root)).collect();
+        projects_of(&fixture.state_dir).within(Arc::new(Roots::new(&roots).unwrap()))
+    }
+
+    fn listed(folders: &Folders) -> Vec<(&str, bool)> {
+        folders
+            .folders
+            .iter()
+            .map(|folder| (folder.name.as_str(), folder.repository))
+            .collect()
+    }
+
+    #[test_case(false, &SHOWN_FOLDERS ; "dot_folders_left_out")]
+    #[test_case(true, &EVERY_FOLDER ; "dot_folders_shown")]
+    fn a_listing_names_only_folders_in_order_and_marks_repositories(
+        hidden: bool,
+        expected: &[(&str, bool)],
+    ) {
+        let fixture = Fixture::new();
+        let browsed = fixture.path(BROWSED);
+        for folder in [BETA, ALPHA, CAPITAL_ALPHA, CHECKOUT, DOT_FOLDER] {
+            fs::create_dir_all(browsed.join(folder)).unwrap();
+        }
+        fs::create_dir_all(browsed.join(CLONED).join(GIT_DIR)).unwrap();
+        fs::write(browsed.join(CHECKOUT).join(GIT_DIR), GIT_FILE).unwrap();
+        fs::write(browsed.join(TRACKED), TITLE).unwrap();
+
+        let folders = fixture.projects.folders(Some(&browsed), hidden).unwrap();
+
+        assert_eq!(listed(&folders), expected);
+        assert_eq!(folders.path, browsed);
+        assert!(!folders.repository);
+        assert!(!folders.truncated);
+        let cloned = fixture
+            .projects
+            .folders(Some(&browsed.join(CLONED)), hidden)
+            .unwrap();
+        assert!(cloned.repository);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_folder_is_listed_and_a_link_to_a_file_is_not() {
+        let fixture = Fixture::new();
+        let browsed = fixture.path(BROWSED);
+        fs::create_dir(&browsed).unwrap();
+        fs::create_dir(fixture.path(NESTED)).unwrap();
+        fs::write(fixture.path(TRACKED), TITLE).unwrap();
+        symlink(fixture.path(NESTED), browsed.join(LINK)).unwrap();
+        symlink(fixture.path(TRACKED), browsed.join(PLAIN)).unwrap();
+
+        let folders = fixture.projects.folders(Some(&browsed), false).unwrap();
+
+        assert_eq!(listed(&folders), [(LINK, false)]);
+    }
+
+    #[test_case(None, Some(HOME_FOLDER), Some(HOME_FOLDER), true ; "home_without_roots")]
+    #[test_case(Some(&[MACHINE]), Some(HOME_FOLDER), Some(HOME_FOLDER), true ; "home_the_roots_hold")]
+    #[test_case(Some(&[WORK_FOLDER]), Some(HOME_FOLDER), Some(WORK_FOLDER), false ; "first_root_when_the_roots_leave_home_out")]
+    #[test_case(None, None, None, false ; "no_home_and_no_roots")]
+    #[test_case(Some(&[]), Some(HOME_FOLDER), None, false ; "roots_that_hold_nothing")]
+    fn picking_a_folder_starts_at_home_or_else_the_first_root(
+        roots: Option<&[&str]>,
+        home: Option<&str>,
+        start: Option<&str>,
+        home_listed: bool,
+    ) {
+        let fixture = Fixture::new();
+        for folder in [HOME_FOLDER, WORK_FOLDER] {
+            fs::create_dir_all(fixture.path(folder)).unwrap();
+        }
+        let projects = match roots {
+            Some(roots) => within(&fixture, roots),
+            None => fixture.rebuilt(),
+        };
+        let home = home.map(|home| fixture.path(home));
+
+        let answer = projects.folders_within(None, false, home.clone(), MAX_FOLDERS);
+
+        match start {
+            Some(start) => {
+                let folders = answer.unwrap();
+                assert_eq!(folders.path, fixture.path(start));
+                assert_eq!(folders.home, home.filter(|_| home_listed));
+            }
+            None => {
+                let error = answer.unwrap_err();
+                assert!(matches!(error, ProjectError::NoStart), "{error}");
+                assert_eq!(error.status(), StatusCode::CONFLICT);
+            }
+        }
+    }
+
+    #[test_case(FEW_FOLDERS, false ; "at_the_cap")]
+    #[test_case(FEW_FOLDERS + 1, true ; "past_the_cap")]
+    fn a_listing_past_its_cap_names_the_first_and_says_it_was_truncated(
+        count: usize,
+        truncated: bool,
+    ) {
+        let fixture = Fixture::new();
+        let browsed = fixture.path(BROWSED);
+        for index in 0..count {
+            fs::create_dir_all(browsed.join(index.to_string())).unwrap();
+        }
+
+        let folders = fixture
+            .projects
+            .folders_within(Some(&browsed), false, None, FEW_FOLDERS)
+            .unwrap();
+
+        assert_eq!(folders.truncated, truncated);
+        assert_eq!(folders.folders.len(), FEW_FOLDERS);
+    }
+
+    #[test_case(RELATIVE, false, StatusCode::BAD_REQUEST ; "relative")]
+    #[test_case(ALLOWED_FILE, true, StatusCode::BAD_REQUEST ; "a_file")]
+    #[test_case(OUTSIDE, true, StatusCode::FORBIDDEN ; "outside_the_roots")]
+    fn listing_what_is_no_folder_in_the_roots_is_refused_over_the_api(
+        asked: &str,
+        in_fixture: bool,
+        status: StatusCode,
+    ) {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.path(ALLOWED)).unwrap();
+        fs::create_dir(fixture.path(OUTSIDE)).unwrap();
+        fs::write(fixture.path(ALLOWED_FILE), TITLE).unwrap();
+        let server =
+            TestServer::start_with_projects(SERVE_LIMITS, |_| within(&fixture, &[ALLOWED]));
+        let asked = if in_fixture {
+            fixture.path(asked)
+        } else {
+            PathBuf::from(asked)
+        };
+
+        let (answered, body) = signed_in(&server, Method::GET, &folders_path(&asked), None);
+
+        assert_eq!(answered, status, "{body}");
+    }
+
+    #[test]
+    fn a_root_has_no_parent_over_the_api() {
+        let fixture = Fixture::new();
+        let allowed = fixture.path(ALLOWED);
+        fs::create_dir_all(allowed.join(CLONED).join(GIT_DIR)).unwrap();
+        let server =
+            TestServer::start_with_projects(SERVE_LIMITS, |_| within(&fixture, &[ALLOWED]));
+
+        let (status, body) = signed_in(&server, Method::GET, &folders_path(&allowed), None);
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            json!({
+                PATH_FIELD: allowed,
+                PARENT_FIELD: null,
+                REPOSITORY_FIELD: false,
+                FOLDERS_FIELD: [{ NAME_FIELD: CLONED, REPOSITORY_FIELD: true }],
+                TRUNCATED_FIELD: false,
+                HOME_FIELD: null,
+                ROOTS_FIELD: [allowed],
+            })
+        );
+        let (status, body) = signed_in(
+            &server,
+            Method::GET,
+            &folders_path(&allowed.join(CLONED)),
+            None,
+        );
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let inside: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(inside[PARENT_FIELD], json!(allowed));
+        assert_eq!(inside[REPOSITORY_FIELD], true);
     }
 
     fn signed_in(

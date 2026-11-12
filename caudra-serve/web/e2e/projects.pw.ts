@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test"
 import { execFile } from "node:child_process"
-import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
@@ -10,6 +10,8 @@ const exec = promisify(execFile)
 const FILE = "notes.txt"
 const BRANCH = "draft"
 const CHANGED = "draft.txt"
+const PICKED = "picked"
+const HIDDEN = ".hidden"
 
 test("a refusal and the removal dialog link what they name, and removing a project archives its session and closes its terminal and tabs", async ({ page }, info) => {
   test.skip(info.project.name !== "desktop", "the sidebar's rows and dialog are the same on a phone")
@@ -89,5 +91,37 @@ test("a refusal and the removal dialog link what they name, and removing a proje
   await page.keyboard.press("Escape")
   await page.getByText("Archived", { exact: true }).click()
   await expect(page.locator(`[data-testid="session-row"][data-session-id="${session.split("/").at(-1)}"]`)).toBeVisible()
+  expect(errors).toEqual([])
+})
+
+test("the folder browser adds the folder it shows as a project and picks it, and shows hidden folders on request", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "the folder browser is the same dialog on a phone")
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const parent = join(runtime.project, `folders-${info.project.name}`)
+  await mkdir(join(parent, PICKED), { recursive: true })
+  await mkdir(join(parent, HIDDEN))
+  const shown = await realpath(parent)
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await page.getByTestId("scope").filter({ visible: true }).click()
+  await page.getByTestId("add-project").first().click()
+  const picker = page.getByTestId("folder-picker")
+  const path = picker.getByTestId("folder-path")
+  await path.fill(parent)
+  await path.press("Enter")
+  await expect(picker.getByTestId("folder-row")).toHaveText([PICKED])
+  await picker.getByLabel("Show hidden", { exact: true }).check()
+  await expect(picker.getByTestId("folder-row")).toHaveText([HIDDEN, PICKED])
+  await picker.getByLabel("Show hidden", { exact: true }).uncheck()
+  await picker.getByTestId("folder-row").filter({ hasText: PICKED }).click()
+  await expect(path).toHaveValue(join(shown, PICKED))
+  await picker.getByTestId("folder-pick").click()
+
+  await expect(picker).toHaveCount(0)
+  await expect(page.getByTestId("project").filter({ hasText: PICKED })).toHaveAttribute("data-active", "true")
+  await expect(page.getByTestId("scope-label").filter({ visible: true })).toHaveText(PICKED)
   expect(errors).toEqual([])
 })

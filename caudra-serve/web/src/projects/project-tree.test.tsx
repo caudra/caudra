@@ -8,8 +8,10 @@ import { SidebarProvider } from "@/components/ui/sidebar"
 import type { SessionStatus } from "@/events/stream"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
+import { baseName } from "@/lib/paths"
 import { instancePath } from "@/nodes/routing"
 import {
+  foldersPath,
   NO_PROJECTS,
   projectPath,
   projectsPath,
@@ -100,6 +102,11 @@ const UNSEEN_PROJECT: Project = {
 const APP_GROUP = projectGroup(APP)
 const LINKED_GROUP = worktreeGroup(APP.worktrees![1]!)
 const NO_SESSIONS = { sessions: [], nextCursor: null }
+const WORK = "/work"
+const ADD_PROJECT_BUTTON = '[data-testid="add-project"]'
+const FOLDER_PICKER = '[data-testid="folder-picker"]'
+const FOLDER_ROW = '[data-testid="folder-row"]'
+const FOLDER_PICK = '[data-testid="folder-pick"]'
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -161,6 +168,11 @@ function listing(projects: Project[], change: Answer = () => new Response(null, 
     }
     if (asked.path === PROJECTS_PATH) {
       return Response.json(projects)
+    }
+    const url = new URL(asked.path, "http://localhost")
+    if (url.pathname === foldersPath()) {
+      const path = url.searchParams.get("path") ?? WORK
+      return Response.json({ path, parent: null, repository: false, folders: [{ name: baseName(NOTES), repository: false }], truncated: false, home: WORK, roots: null })
     }
     return Response.json(asked.path.endsWith("/sessions") ? NO_SESSIONS : [])
   }
@@ -302,29 +314,35 @@ test("picking a project with no session open stays where the page is", async () 
   expect(router.history.length).toBe(1)
 })
 
-test("a project added by path is picked, and listed once the event stream tells it", async () => {
+test("a project added from the folder browser is picked, and listed once the event stream tells it", async () => {
   const { store, container, changes } = await shown([], () => Response.json(NOT_GIT, { status: 201 }))
 
-  click(container, '[data-testid="add-project"]')
-  type(container, '[data-testid="add-project-form"]', NOTES)
+  click(container, ADD_PROJECT_BUTTON)
+  await settle()
+  click(document.body, FOLDER_ROW)
+  await settle()
+  click(document.body, FOLDER_PICK)
   await settle()
   act(() => store.getState().hearProjects(SELF_NODE, [NOT_GIT]))
 
   expect(changes()).toEqual([{ path: PROJECTS_PATH, method: "POST", body: { path: NOTES } }])
   expect(store.getState().group).toEqual(projectGroup(NOT_GIT))
-  expect(container.querySelector('[data-testid="add-project-form"]')).toBeNull()
+  expect(document.querySelector(FOLDER_PICKER)).toBeNull()
   expect(container.querySelector(`[data-project-id="${NOT_GIT.id}"]`)).not.toBeNull()
 })
 
-test("a path the server refuses keeps the form open and says why", async () => {
+test("a folder the server refuses to add keeps the browser open and says why there", async () => {
   const { container } = await shown([], () => new Response(`${NOT_A_DIRECTORY}\n`, { status: BAD_REQUEST }))
 
-  click(container, '[data-testid="add-project"]')
-  type(container, '[data-testid="add-project-form"]', "/nowhere")
+  click(container, ADD_PROJECT_BUTTON)
+  await settle()
+  type(document.body, `${FOLDER_PICKER} form`, "/nowhere")
+  await settle()
+  click(document.body, FOLDER_PICK)
   await settle()
 
-  expect(container.querySelector('[data-testid="add-project-form"]')).not.toBeNull()
-  expect(container.querySelector(REFUSAL)?.textContent).toBe(NOT_A_DIRECTORY)
+  expect(document.querySelector(`${FOLDER_PICKER} [role="alert"]`)?.textContent).toBe(NOT_A_DIRECTORY)
+  expect(container.querySelector(REFUSAL)).toBeNull()
 })
 
 test("a new worktree is created on its branch, picked, and opens a chat there", async () => {
@@ -649,14 +667,12 @@ test("a revoked machine leaves the sidebar", async () => {
 })
 
 test("a machine's refusal shows on its own row, never on the server's row of the same ID", async () => {
-  const { container, machine, changes } = await twoMachines(
+  const { store, container, machine, changes } = await twoMachines(
     REMOTE_NODE,
     () => new Response(`${STOPPING}\n`, { status: UNAVAILABLE })
   )
 
-  click(container, `${MACHINE_GROUP}[data-node="${NODE}"] [data-testid="add-project"]`)
-  type(container, `${MACHINE_GROUP}[data-node="${NODE}"] [data-testid="add-project-form"]`, REMOTE_ROOT)
-  await settle()
+  await act(() => store.getState().addProject(REMOTE_ROOT, NODE))
 
   expect(changes()).toEqual([{ path: instancePath(projectsPath(NODE), REMOTE_NODE.instances[0]!.instance), method: "POST", body: { path: REMOTE_ROOT } }])
   expect(machine()?.querySelector(REFUSAL)?.textContent).toBe(STOPPING)
