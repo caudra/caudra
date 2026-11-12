@@ -39,9 +39,9 @@ use super::{
     TaskConversations, TaskRestarter, TransitionRequest, WorkStop, acknowledge_workflow_messages,
     adopt_mode, announce_goal, announce_host, automatic_input, cancel_on_stop, cancel_session_run,
     completion_messages, count_autopilot_continuation, goal_kickoff_input, implement_message,
-    lock_selected, messaging_eligible, owe_save, peer_name, prepare_background_transition,
-    publish_stored_permissions, record_aside_spend, record_keeper, record_plan,
-    record_subagent_autopilot_spend, record_subagent_goal_usage, resting_continuation,
+    let_flushes_go, lock_selected, messaging_eligible, owe_save, peer_name,
+    prepare_background_transition, publish_stored_permissions, record_aside_spend, record_keeper,
+    record_plan, record_subagent_autopilot_spend, record_subagent_goal_usage, resting_continuation,
     restored_cost, routed_mode, serve_host_events, session_permissions, session_save,
     session_title, session_vars, settle_saved_delivery, start_background, start_interrupted,
     store_run, stored_selection, until_due,
@@ -105,6 +105,11 @@ use crate::{
     DoneReason, Envelope, EventSender, GoalHandle, HistorySnapshot, InterruptSource, McpHandle,
     McpSession, QueueItemId, SessionMailbox, SharedHistory, ThinkingConfig,
 };
+
+/// Logged as an event fails to record, before the background is stopped for it.
+const RECORD_FAILED: &str = "an event failed to record";
+/// Logged once that stop returned, with the flushes it let go meanwhile.
+const BACKGROUND_STOPPED: &str = "the background stopped after an event failed to record";
 
 /// Puts the model a host picked in force, reusing the provider already routed
 /// to it.
@@ -282,9 +287,7 @@ pub(super) async fn spawn_prepared_session(
     #[cfg(test)]
     let host_idle_watch = Arc::clone(&idle_watch);
     #[cfg(test)]
-    let forward_hold = Arc::new(ForwardHold::default());
-    #[cfg(test)]
-    let host_forward_hold = Arc::clone(&forward_hold);
+    let forward_hold = params.tab.forward_hold.clone().unwrap_or_default();
     let run_end = Arc::new(RunEndHold::default());
 
     let (run_tx, run_rx) = flume::unbounded();
@@ -931,6 +934,8 @@ pub(super) async fn spawn_prepared_session(
             let queue_rx = Arc::new(queue_rx);
             let event_forwarder = smol::spawn({
                 let store = Arc::clone(&store);
+                #[cfg(test)]
+                let forward_hold = Arc::clone(&forward_hold);
                 let raw_tx = raw_tx.clone();
                 let resources = owed.resources.clone();
                 let workflow_wake_tx = workflow_wake_tx.clone();
@@ -948,7 +953,9 @@ pub(super) async fn spawn_prepared_session(
                 let host_events = host_events.clone();
                 let plan_handoff = Arc::clone(&plan_handoff);
                 async move {
-                    let forward = async |mut envelope: Envelope| {
+                    // `asked` is the flush the envelope is recorded for, which a
+                    // failed record lets go rather than hold it on the background's stop.
+                    let forward = async |mut envelope: Envelope, asked: &mut Option<Sender<()>>| {
                         if (envelope.task.is_some() || envelope.run_id == BACKGROUND_EVENT_RUN_ID)
                             && !resources
                                 .load()
@@ -995,12 +1002,11 @@ pub(super) async fn spawn_prepared_session(
                         {
                             let _ = workflow_wake_tx.try_send(());
                         }
-                        if persistence_error.is_some()
-                            && let Some(background) = resources.load().background.clone()
-                            && let Err(error) = background.stop().await
-                        {
-                            warn!(%error, "background stop after persistence failure failed");
+                        if let Some(error) = &persistence_error {
+                            warn!(run_id, %error, "{RECORD_FAILED}");
                         }
+                        // The event goes before the error, which ends a client's turn, and both
+                        // go before the background stop, which may wait on a busy database.
                         if let Some(envelope) = run_end.hold(envelope) {
                             let _ = raw_tx.send_async(envelope).await;
                         }
@@ -1016,22 +1022,34 @@ pub(super) async fn spawn_prepared_session(
                                     workflow: None,
                                 })
                                 .await;
+                            if let Some(background) = resources.load().background.clone() {
+                                let mut released = usize::from(asked.take().is_some());
+                                let stopped = future::or(
+                                    background.stop(),
+                                    let_flushes_go(&flush_rx, &mut released),
+                                )
+                                .await;
+                                warn!(run_id, released, ?stopped, "{BACKGROUND_STOPPED}");
+                            }
                         }
                     };
                     #[cfg(test)]
-                    let held = || forward_hold.held();
+                    let passable = || forward_hold.passable();
                     #[cfg(not(test))]
-                    let held = || false;
-                    while let Some(next) = next_forwarding(&agent_rx, &flush_rx, held()).await {
+                    let passable = || future::ready(());
+                    while let Some(next) = next_forwarding(&agent_rx, &flush_rx, passable()).await {
                         match next {
-                            Forwarding::Envelope(envelope) => forward(*envelope).await,
+                            Forwarding::Envelope(envelope) => forward(envelope, &mut None).await,
                             Forwarding::Flush(ack) => {
+                                let mut asked = Some(ack);
                                 for envelope in agent_rx.drain() {
-                                    forward(envelope).await;
+                                    forward(envelope, &mut asked).await;
                                 }
                                 #[cfg(test)]
                                 forward_hold.release();
-                                let _ = ack.send(());
+                                if let Some(ack) = asked {
+                                    let _ = ack.send(());
+                                }
                             }
                         }
                     }
@@ -1067,6 +1085,8 @@ pub(super) async fn spawn_prepared_session(
                 closed,
                 code,
                 events,
+                #[cfg(test)]
+                forward_hold,
                 forwarder_flush,
                 generations,
                 goal,
@@ -1204,41 +1224,37 @@ pub(super) async fn spawn_prepared_session(
         pick_hold: host_pick_hold,
         #[cfg(test)]
         idle_watch: host_idle_watch,
-        #[cfg(test)]
-        forward_hold: host_forward_hold,
         task,
     })
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a forwarding is taken apart as soon as it is made, so boxing its envelope would only allocate once per event"
+)]
 enum Forwarding {
-    Envelope(Box<Envelope>),
+    Envelope(Envelope),
     /// The loop asks for every envelope sent so far to be recorded, and
     /// hears back once they are.
     Flush(Sender<()>),
 }
 
-/// What the forwarder takes up next: an envelope, or an ask to record all
-/// waiting. Only an ask while `held`. `None` once no envelope can come.
+/// What the forwarder takes up next: an envelope once `passable` resolves, or
+/// an ask to record all waiting. `None` once no envelope can come.
 async fn next_forwarding(
     envelopes: &Receiver<Envelope>,
     flushes: &Receiver<Sender<()>>,
-    held: bool,
+    passable: impl Future<Output = ()>,
 ) -> Option<Forwarding> {
+    let envelope = async {
+        passable.await;
+        envelopes.recv_async().await.ok().map(Forwarding::Envelope)
+    };
     let flush = async {
         match flushes.recv_async().await {
             Ok(ack) => Some(Forwarding::Flush(ack)),
             Err(_) => future::pending().await,
         }
-    };
-    if held {
-        return flush.await;
-    }
-    let envelope = async {
-        envelopes
-            .recv_async()
-            .await
-            .ok()
-            .map(|envelope| Forwarding::Envelope(Box::new(envelope)))
     };
     future::or(envelope, flush).await
 }
@@ -1365,6 +1381,8 @@ struct RunLoop<StartAt> {
     closed: Receiver<()>,
     code: CodeSession,
     events: SessionEvents,
+    #[cfg(test)]
+    forward_hold: Arc<ForwardHold>,
     /// Has the forwarder record what a run sent before the run is staged.
     forwarder_flush: ForwarderFlush,
     generations: Arc<QueueGenerations>,
@@ -3477,6 +3495,8 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             assembler,
             background,
             background_enabled,
+            #[cfg(test)]
+            forward_hold,
             forwarder_flush,
             held_wakes,
             history,
@@ -3525,6 +3545,8 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         } else {
             None
         };
+        #[cfg(test)]
+        forward_hold.release();
         // `None` without a store to save to, else whether the save went through.
         let mut saved = None;
         if let Some(staged) = staged {
@@ -3654,9 +3676,10 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::control::QueueControl;
+    use crate::session::control::{PENDING_MESSAGE_ERR, QueueControl, STORED_MESSAGE_ERR};
 
     use std::collections::HashMap;
+    use std::fmt::Debug;
     #[cfg(unix)]
     use std::fs::Permissions;
     use std::future::Future;
@@ -3669,7 +3692,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
-    use std::{io, thread};
+    use std::{fs, io, mem, thread};
 
     use caudra_automation::event::EventDetail;
     use caudra_automation::limits::ROLLING_WINDOW_MS;
@@ -3721,6 +3744,9 @@ mod tests {
     use smol::Timer;
     use tempfile::TempDir;
     use test_case::test_case;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event as TracingEvent, Level, Metadata, Subscriber};
 
     use crate::agent::aside::{
         AsideChange, AsideEnd, AsideEvent, AsideOutcome, AsideQuestion, AsideReply, AsideStep,
@@ -4267,6 +4293,112 @@ mod tests {
             &admission.outcome,
             QueueOutcome::Refused(QueueRefusal::AdmissionBlocked(detail)) if detail == PLAN_TARGET_ERR
         )
+    }
+
+    enum Held {
+        Active,
+        Compacted,
+        Nowhere,
+    }
+
+    #[test_case(Held::Active, false => true ; "a_prompt_naming_a_message_of_the_conversation")]
+    #[test_case(Held::Compacted, false => true ; "a_prompt_naming_a_message_a_compaction_replaced")]
+    #[test_case(Held::Nowhere, false => false ; "a_prompt_naming_a_new_message")]
+    #[test_case(Held::Active, true => true ; "a_compaction_naming_a_message_of_the_conversation")]
+    #[test_case(Held::Nowhere, true => false ; "a_compaction_naming_a_new_message")]
+    fn a_submission_naming_a_message_the_conversation_holds_is_refused(
+        held: Held,
+        compaction: bool,
+    ) -> bool {
+        let (_temp, mut handle, _cancel) = control_handle();
+        let _queue = handle.take_queue();
+        let items = History::new(vec![Message::user(PLANNING_PROMPT.into())]).into_items();
+        let stored = items[0].group_id;
+        let (snapshot, message) = match held {
+            Held::Active => (HistorySnapshot::new(items), stored),
+            Held::Compacted => (
+                HistorySnapshot {
+                    archived: Arc::new(items),
+                    ..HistorySnapshot::default()
+                },
+                stored,
+            ),
+            Held::Nowhere => (HistorySnapshot::new(items), CaudraId::generate()),
+        };
+        handle.shares.history.store(Arc::new(snapshot));
+
+        let admission = if compaction {
+            queue_request(&handle, |reply| QueueRequest::Compact {
+                message_id: message,
+                controller: controller(),
+                reply,
+            })
+        } else {
+            queue_request(&handle, |reply| QueueRequest::Submit {
+                prompt: QueuePrompt::Prepared(Box::new(AgentInput {
+                    message_id: Some(message),
+                    ..prompt(PLANNING_PROMPT)
+                })),
+                admission: PromptAdmission::Queue,
+                controller: None,
+                reply,
+            })
+        }
+        .unwrap();
+
+        let refused = matches!(
+            &admission.outcome,
+            QueueOutcome::Refused(QueueRefusal::AdmissionBlocked(detail))
+                if *detail == format!("{STORED_MESSAGE_ERR}: {message}")
+        );
+        assert_eq!(handle.queue.listing().entries.is_empty(), refused);
+        refused
+    }
+
+    /// A second prompt or compaction under the id of an entry still waiting is
+    /// refused, so it never runs, or counts its spend, twice.
+    #[test_case(false, false ; "a_prompt_after_a_prompt")]
+    #[test_case(false, true ; "a_compaction_after_a_prompt")]
+    #[test_case(true, false ; "a_prompt_after_a_compaction")]
+    fn a_submission_naming_a_waiting_message_is_refused(first: bool, second: bool) {
+        let (_temp, mut handle, _cancel) = control_handle();
+        let _queue = handle.take_queue();
+        let message = CaudraId::generate();
+        let submit = |compaction: bool| {
+            if compaction {
+                queue_request(&handle, |reply| QueueRequest::Compact {
+                    message_id: message,
+                    controller: controller(),
+                    reply,
+                })
+            } else {
+                queue_request(&handle, |reply| QueueRequest::Submit {
+                    prompt: QueuePrompt::Prepared(Box::new(AgentInput {
+                        message_id: Some(message),
+                        ..prompt(PLANNING_PROMPT)
+                    })),
+                    admission: PromptAdmission::Queue,
+                    controller: None,
+                    reply,
+                })
+            }
+            .unwrap()
+            .outcome
+        };
+
+        let queued = submit(first);
+        let again = submit(second);
+
+        assert!(matches!(queued, QueueOutcome::Queued(_)), "{queued:?}");
+        assert!(
+            matches!(
+                &again,
+                QueueOutcome::Refused(QueueRefusal::AdmissionBlocked(detail))
+                    if *detail == format!("{PENDING_MESSAGE_ERR}: {message}")
+            ),
+            "{again:?}"
+        );
+        assert_eq!(handle.queue.listing().entries.len(), 1);
     }
 
     #[test_case(false, false, true, true; "direct_rewind")]
@@ -10952,6 +11084,123 @@ mod tests {
                 "{STOP_FAILURE_UNREPORTED}: {stop_failed:?} {refused:?} {refused_again:?}"
             );
             assert!(saved.is_some(), "{REARM_KEPT_THE_BACKOFF}");
+        });
+    }
+
+    const FLUSH_HELD_ON_THE_STOP: &str =
+        "a record that fails lets the flush it was made for go while the background stops";
+
+    const TOLD_BEFORE_THE_STOP: &str =
+        "a record that fails is logged and told to clients before the background stop returns";
+
+    const UNOPENABLE_STATE: &str = "not-a-state-dir";
+
+    /// The forwarder's error for the failed record, then the loop's for the run it could not
+    /// store.
+    const ERRORS_WHILE_THE_STOP_HANGS: usize = 2;
+
+    const MESSAGE_FIELD: &str = "message";
+
+    /// The messages of every warning logged in the process.
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<StdMutex<Vec<String>>>);
+
+    impl Warnings {
+        fn logged(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    impl Visit for Warnings {
+        fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+            if field.name() == MESSAGE_FIELD {
+                self.0.lock().unwrap().push(format!("{value:?}"));
+            }
+        }
+    }
+
+    impl Subscriber for Warnings {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() == Level::WARN
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn event(&self, event: &TracingEvent<'_>) {
+            event.record(&mut self.clone());
+        }
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
+    }
+
+    /// The loop asks the forwarder to record the run before staging it. A record that fails
+    /// there is logged and told to clients at once, and stops the background. A stop that
+    /// never returns still lets the loop's ask go, so the loop goes on to stage the run.
+    #[test]
+    fn a_failed_record_lets_its_flush_go_while_the_background_stop_hangs() {
+        let warnings = Warnings::default();
+        tracing::subscriber::set_global_default(warnings.clone()).unwrap();
+        smol::block_on(async {
+            let hold = Arc::new(ForwardHold::default());
+            hold.arm();
+            let mut session = WorkflowSession::new(false);
+            session.tab.forward_hold = Some(hold);
+            let (responses, answers) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(answers);
+            let unopenable = session._temp.path().join(UNOPENABLE_STATE);
+            fs::write(&unopenable, PROMPT).unwrap();
+            let handle = session.spawn_session(false, None, true).await;
+            let stops = handle
+                .background
+                .as_ref()
+                .expect(NO_RUNTIME)
+                .hold_stops()
+                .await;
+            let store = handle.store.upgrade().unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            let state = {
+                let mut held = store.lock().await;
+                let record = held.as_mut().unwrap();
+                record.database = None;
+                mem::replace(&mut record.dir, StateDir::from_path(unopenable))
+            };
+            responses.send(text_answer()).unwrap();
+
+            let errors = within(FLUSH_HELD_ON_THE_STOP, async {
+                let mut errors = Vec::new();
+                while errors.len() < ERRORS_WHILE_THE_STOP_HANGS {
+                    let envelope = handle.event_rx.recv_async().await.expect(EVENTS_CLOSED);
+                    if let AgentEvent::Error { message } = envelope.event {
+                        errors.push(message);
+                    }
+                }
+                errors
+            })
+            .await;
+            let logged = warnings.logged();
+            store.lock().await.as_mut().unwrap().dir = state;
+            drop(store);
+            drop(stops);
+            shutdown_interactive(handle).await;
+
+            assert!(
+                errors.iter().all(|error| error.starts_with(PERSIST_FAILED)),
+                "{TOLD_BEFORE_THE_STOP}: {errors:?}"
+            );
+            assert!(
+                logged.iter().any(|message| message == RECORD_FAILED)
+                    && !logged.iter().any(|message| message == BACKGROUND_STOPPED),
+                "{TOLD_BEFORE_THE_STOP}: {logged:?}"
+            );
         });
     }
 

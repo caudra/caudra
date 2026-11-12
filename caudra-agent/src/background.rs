@@ -15,9 +15,9 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-#[cfg(test)]
-use async_lock::Semaphore;
 use async_lock::{Mutex as AsyncMutex, MutexGuardArc};
+#[cfg(test)]
+use async_lock::{MutexGuard as AsyncMutexGuard, Semaphore};
 use caudra_providers::{
     ContentBlock, HistoryItem, Message, Role, TaskEventOrigin, project_messages,
 };
@@ -1687,6 +1687,12 @@ impl BackgroundTasks {
         }
         drop(reservation);
         result
+    }
+
+    /// Holds every stop until the guard is dropped.
+    #[cfg(test)]
+    pub(crate) async fn hold_stops(&self) -> AsyncMutexGuard<'_, ()> {
+        self.0.drain_gate.lock().await
     }
 
     async fn stop_owned(&self) -> Result<(), String> {

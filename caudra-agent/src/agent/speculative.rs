@@ -68,10 +68,15 @@ struct Run {
     speculative: bool,
     progress: Arc<Mutex<Progress>>,
     result: Arc<OnceCell<ToolDoneEvent>>,
-    /// Dropping either of these stops the call: the token fires on drop and a
-    /// dropped task is a cancelled one.
-    cancel: CancelTrigger,
-    task: smol::Task<()>,
+    /// `None` once halted.
+    running: Option<Running>,
+}
+
+/// Dropping it stops the call: the token fires on drop and a dropped task is
+/// a cancelled one.
+struct Running {
+    _cancel: CancelTrigger,
+    _task: smol::Task<()>,
 }
 
 impl Run {
@@ -119,9 +124,17 @@ struct Progress {
     /// The front ends were told no dispatch will claim it, after which the
     /// run tells them nothing more.
     abandoned: bool,
+    /// Stopped with its attempt and told the front ends so, after which the
+    /// run tells them nothing more of itself. Its abandonment still follows.
+    halted: bool,
 }
 
 impl Progress {
+    /// Whether the run's own start and answer no longer reach the front ends.
+    fn silenced(&self) -> bool {
+        self.abandoned || self.halted
+    }
+
     fn provenance(&self) -> Option<Provenance> {
         match (self.adopted, &self.start) {
             (Some(_), _) => Some(Provenance::Adopted),
@@ -151,8 +164,7 @@ fn progress(shared: &Mutex<Progress>) -> MutexGuard<'_, Progress> {
 pub struct Adopted {
     progress: Arc<Mutex<Progress>>,
     result: Arc<OnceCell<ToolDoneEvent>>,
-    _cancel: CancelTrigger,
-    _task: smol::Task<()>,
+    _running: Option<Running>,
     revised: Option<String>,
 }
 
@@ -691,8 +703,10 @@ impl SpeculativeRuns {
             speculative,
             progress,
             result,
-            cancel,
-            task,
+            running: Some(Running {
+                _cancel: cancel,
+                _task: task,
+            }),
         });
     }
 
@@ -750,8 +764,7 @@ impl SpeculativeRuns {
             revised,
             progress: run.progress,
             result: run.result,
-            _cancel: run.cancel,
-            _task: run.task,
+            _running: run.running,
         })
     }
 
@@ -768,6 +781,40 @@ impl SpeculativeRuns {
             }
             finished
         });
+    }
+
+    /// Stops every run still going and tells the front ends it was cancelled,
+    /// for an attempt thrown away before it is known whether another follows.
+    /// [`Self::abandon`] says why once it is, and drops them.
+    pub fn halt_unfinished(&self) {
+        for run in self.lock().iter_mut() {
+            let shared = Arc::clone(&run.progress);
+            let mut progress = progress(&shared);
+            if run.finished() || progress.silenced() {
+                continue;
+            }
+            progress.halted = true;
+            let mut done = cancelled(run.id.clone());
+            match child_row(run) {
+                Some((parent, index)) => {
+                    done.tool = Arc::from(run.tool.as_str());
+                    if let Some(entry) = progress.peek(Some(done)).entry() {
+                        self.publish_row(parent, index, entry);
+                    }
+                }
+                None => {
+                    done.tool =
+                        Arc::from(self.ctx.resolve_tool_name_alias(
+                            super::streaming::canonical_tool_name(&run.tool),
+                        ));
+                    self.ctx
+                        .event_tx
+                        .try_send(AgentEvent::ToolDone(Box::new(done)));
+                }
+            }
+            drop(progress);
+            run.running = None;
+        }
     }
 
     /// [`Self::abandon_unfinished`] once no dispatch is left to claim
@@ -789,11 +836,7 @@ impl SpeculativeRuns {
         if mem::replace(&mut progress.abandoned, true) {
             return;
         }
-        let child = run
-            .parent
-            .as_deref()
-            .and_then(|parent| Some((parent, batch::child_index(parent, &run.id)?)));
-        let Some((parent, index)) = child else {
+        let Some((parent, index)) = child_row(run) else {
             let reason = match self.settled.load(Ordering::Acquire) {
                 true => AbandonReason::NotClaimed,
                 false => unsettled,
@@ -813,14 +856,18 @@ impl SpeculativeRuns {
             peeked.done = Some(done);
         }
         if let Some(entry) = peeked.entry() {
-            self.ctx
-                .event_tx
-                .try_send(AgentEvent::BatchProgress(Box::new(BatchProgressEvent {
-                    id: parent.to_owned(),
-                    index,
-                    entry,
-                })));
+            self.publish_row(parent, index, entry);
         }
+    }
+
+    fn publish_row(&self, parent: &str, index: usize, entry: BatchToolEntry) {
+        self.ctx
+            .event_tx
+            .try_send(AgentEvent::BatchProgress(Box::new(BatchProgressEvent {
+                id: parent.to_owned(),
+                index,
+                entry,
+            })));
     }
 
     /// Waits for everything started so far, so a test can assert on results
@@ -909,6 +956,12 @@ fn position(runs: &[Run], taken: &[bool], id: &str, tool: &str, params: &Value) 
     })
 }
 
+/// The batch and row index of `run` when it is a batch child.
+fn child_row(run: &Run) -> Option<(&str, usize)> {
+    let parent = run.parent.as_deref()?;
+    Some((parent, batch::child_index(parent, &run.id)?))
+}
+
 /// The answer of a run its turn stopped. Stated as a cancellation, so no row
 /// reads it as a failure of the call itself.
 fn cancelled(id: String) -> ToolDoneEvent {
@@ -962,7 +1015,7 @@ async fn run_child(
                     ctx,
                     Emit::Capture(&mut |event: &ToolStartEvent| {
                         let mut progress = progress(shared);
-                        if progress.abandoned {
+                        if progress.silenced() {
                             return;
                         }
                         let mut event = event.clone();
@@ -1009,12 +1062,26 @@ async fn run_child(
     }
     done.tool =
         Arc::from(ctx.resolve_tool_name_alias(super::streaming::canonical_tool_name(&tool)));
-    let progress = progress(&shared);
-    if !progress.abandoned {
+    conclude(&ctx, index, &progress(&shared), &result, done);
+}
+
+/// Tells the front ends how a run ended and answers it, under the lock on
+/// `progress` an abandonment reads it under, so a run is never said to be cut
+/// off after it said how it ended. A run halted as it ended was told it was
+/// cancelled, so it stays unanswered and its abandonment says it never
+/// finished.
+fn conclude(
+    ctx: &ToolContext,
+    index: Option<usize>,
+    progress: &Progress,
+    result: &OnceCell<ToolDoneEvent>,
+    done: ToolDoneEvent,
+) {
+    if !progress.silenced() {
         match index {
             Some(index) => {
                 if let Some(entry) = progress.peek(Some(done.clone())).entry() {
-                    batch::publish_child(&ctx, index, entry);
+                    batch::publish_child(ctx, index, entry);
                 }
             }
             None => ctx
@@ -1022,10 +1089,10 @@ async fn run_child(
                 .try_send(AgentEvent::ToolDone(Box::new(done.clone()))),
         }
     }
-    // Answered under the lock an abandonment reads it under, so a run is
-    // never said to be cut off after it said how it ended. Nothing else
-    // fills the cell, so this never waits.
-    let _ = result.set_blocking(done);
+    if !progress.halted {
+        // Nothing else fills the cell, so this never waits.
+        let _ = result.set_blocking(done);
+    }
 }
 
 #[cfg(test)]
@@ -2553,5 +2620,23 @@ mod tests {
                 "{told:?}"
             );
         });
+    }
+
+    /// A run that ends while a halt holds it was already told it was
+    /// cancelled, so its own end is neither shown nor kept for a retry to adopt.
+    #[test_case(false ; "still_going")]
+    #[test_case(true ; "halted_as_it_ended")]
+    fn a_run_ending_as_it_is_halted_stays_unanswered(halted: bool) {
+        let (ctx, received) = watched();
+        let progress = Progress {
+            halted,
+            ..Progress::default()
+        };
+        let result = OnceCell::new();
+
+        conclude(&ctx, None, &progress, &result, cancelled(BATCH_ID.into()));
+
+        assert_eq!(result.get().is_none(), halted);
+        assert_eq!(steps(&received).is_empty(), halted);
     }
 }

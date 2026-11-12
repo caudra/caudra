@@ -2100,7 +2100,6 @@ mod tests {
     const STAGE_OVER: &str = "over";
     const UNSAID: &str = "-";
     const STATUS: &str = "status";
-    const CARD: &str = "card";
     /// What [`lifecycle`] reads of a call's `_meta.caudra`.
     const LIFECYCLE_FIELDS: [&str; 4] = [
         structured::PROVENANCE,
@@ -3438,6 +3437,11 @@ mod tests {
         ; "cut_off_by_a_stop_and_left_behind_as_its_turn_ended"
     )]
     #[test_case(
+        vec![started_early(), finished(ToolOutcome::Cancelled, RAN_MS), abandoned(AbandonReason::StreamReset, false), AgentEvent::StreamReset, done(DoneReason::EndTurn)],
+        json!([{"status": "in_progress", "provenance": "early"}, {"status": "failed", "outcome": "cancelled"}, {"status": "failed", "provenance": "abandoned", "abandoned": {"reason": "stream_reset", "finished": false}}])
+        ; "stopped_as_a_backoff_starts_and_left_behind_by_the_retry"
+    )]
+    #[test_case(
         vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), abandoned(AbandonReason::TurnEnded, true), done(DoneReason::Cancelled)],
         json!([{"status": "in_progress", "provenance": "early"}, {"status": "completed"}, {"status": "completed", "provenance": "abandoned", "abandoned": {"reason": "turn_ended", "finished": true}}])
         ; "done_and_left_behind_as_its_turn_ended"
@@ -3462,7 +3466,7 @@ mod tests {
                 .iter()
                 .map(|update| {
                     let caudra = &update["_meta"][META_NAMESPACE];
-                    json!([caudra.get(structured::STAGE), caudra.get(CARD)])
+                    json!([caudra.get(structured::STAGE), caudra.get(structured::CARD)])
                 })
                 .collect()
         };
@@ -3703,10 +3707,11 @@ mod tests {
         {}
     }
 
-    /// A connection that attaches after two requests of a turn, before the
-    /// third, is told each request's spend once: by the totals its replay
-    /// carries when storage held the run, else by `turnUsage`, the first two
-    /// kept for it and the third live. Their sum is the turn's.
+    /// A connection is told each request of a turn's spend once: by the
+    /// totals its replay carries when it attaches after storage held the
+    /// whole run, else, attaching after two requests and before the third, by
+    /// `turnUsage`, the first two kept for it and the third live. Their sum is
+    /// the turn's.
     #[test_case(false, 0, REQUEST_INPUTS.len() ; "before_its_run_is_stored")]
     #[test_case(true, 1, 0 ; "once_its_run_is_stored")]
     fn a_connection_attaching_mid_turn_counts_each_request_once(
@@ -3726,6 +3731,10 @@ mod tests {
             test_pump(events, outbound.clone()).spawn();
             let [first, second, third] = requests.clone();
             pump_through(&event_tx, &opener_frames, [first, second]).await;
+            let rest = [third, done(DoneReason::EndTurn)];
+            if stored_first {
+                pump_through(&event_tx, &opener_frames, rest.clone()).await;
+            }
 
             let whole_turn: Vec<_> = requests
                 .iter()
@@ -3748,12 +3757,9 @@ mod tests {
             outbound
                 .attach_snapshot(&late, &SessionId::from(CALLS_SESSION), replay, through)
                 .unwrap();
-            pump_through(
-                &event_tx,
-                &opener_frames,
-                [third, done(DoneReason::EndTurn)],
-            )
-            .await;
+            if !stored_first {
+                pump_through(&event_tx, &opener_frames, rest).await;
+            }
 
             let told: Vec<Value> = late_frames
                 .queue
@@ -3787,6 +3793,79 @@ mod tests {
                 );
             }
         });
+    }
+
+    enum Spender {
+        BetweenTurns,
+        Subagent,
+    }
+
+    /// Spend no session run made, by work between turns or by a subagent
+    /// while its parent's run goes, reaches only connections attached when it
+    /// is made, and of a subagent's only those following its child session,
+    /// which the opener here does not. None attaching later is kept it.
+    #[test_case(Spender::BetweenTurns => (1, 0) ; "work_between_turns")]
+    #[test_case(Spender::Subagent => (0, 0) ; "a_subagent_while_its_parents_run_goes")]
+    fn spend_outside_a_run_reaches_only_connections_already_attached(
+        spender: Spender,
+    ) -> (usize, usize) {
+        smol::block_on(async {
+            let (event_tx, _, events) = SessionEvents::channel(Default::default());
+            let (opener, opener_frames) = Outbound::channel();
+            opener.structured(true);
+            let outbound = opener.session();
+            outbound.keep_runs(SavedRun::default());
+            test_pump(events, outbound.clone()).spawn();
+            let spend = envelope(request(
+                usage(FIRST_REQUEST_INPUT),
+                Some(FIRST_REQUEST_COST),
+                REPLY_MODEL,
+            ));
+            let spent = match spender {
+                Spender::BetweenTurns => Envelope {
+                    run_id: BACKGROUND_EVENT_RUN_ID,
+                    ..spend
+                },
+                Spender::Subagent => Envelope {
+                    subagent: Some(task_subagent()),
+                    ..spend
+                },
+            };
+            event_tx.send(spent).unwrap();
+            event_tx
+                .send(envelope(AgentEvent::TextDelta {
+                    text: END_MARKER.into(),
+                }))
+                .unwrap();
+            let mut shown = Vec::new();
+            loop {
+                let message = opener_frames.recv_async().await.unwrap().message();
+                if message["params"]["update"]["content"]["text"] == END_MARKER {
+                    break;
+                }
+                shown.push(message["params"]["event"]["type"].clone());
+            }
+
+            let (late, late_frames) =
+                Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+            late.structured(true);
+            outbound
+                .attach_snapshot(&late, &SessionId::from(CALLS_SESSION), Vec::new(), None)
+                .unwrap();
+
+            let usage_events = |types: &[Value]| {
+                types
+                    .iter()
+                    .filter(|kind| **kind == structured::TURN_USAGE)
+                    .count()
+            };
+            let kept: Vec<Value> = late_frames
+                .queue
+                .drain()
+                .map(|frame| frame.message()["params"]["event"]["type"].clone())
+                .collect();
+            (usage_events(&shown), usage_events(&kept))
+        })
     }
 
     /// Every line a plain client is replayed, compared as text with what it
@@ -4221,6 +4300,21 @@ mod tests {
         });
     }
 
+    /// The subagent the task call [`TASK_CALL`] runs.
+    fn task_subagent() -> SubagentInfo {
+        SubagentInfo {
+            parent_tool_use_id: TASK_CALL.into(),
+            task_id: TASK_CALL.into(),
+            name: TITLE.into(),
+            prompt: None,
+            model: None,
+            thinking: None,
+            fast: false,
+            steer_tx: None,
+            control: None,
+        }
+    }
+
     /// What a subagent does is kept for no connection attaching later, even
     /// when its event names the session run it came in, since no run holds
     /// it.
@@ -4232,17 +4326,7 @@ mod tests {
             let outbound = opener.session();
             outbound.keep_runs(SavedRun::default());
             test_pump(events, outbound.clone()).spawn();
-            let subagent = SubagentInfo {
-                parent_tool_use_id: TASK_CALL.into(),
-                task_id: TASK_CALL.into(),
-                name: TITLE.into(),
-                prompt: None,
-                model: None,
-                thinking: None,
-                fast: false,
-                steer_tx: None,
-                control: None,
-            };
+            let subagent = task_subagent();
             let child_call = Envelope {
                 subagent: Some(subagent),
                 ..run_envelope(shell_start(OPEN_CALL), PROMPTED_RUN)
@@ -4303,17 +4387,7 @@ mod tests {
             events,
             ..test.session_mut().event_pump(no_server(), None)
         };
-        let subagent = SubagentInfo {
-            parent_tool_use_id: TASK_CALL.into(),
-            task_id: TASK_CALL.into(),
-            name: TITLE.into(),
-            prompt: None,
-            model: None,
-            thinking: None,
-            fast: false,
-            steer_tx: None,
-            control: None,
-        };
+        let subagent = task_subagent();
         let late = Envelope {
             subagent: Some(subagent),
             ..envelope(AgentEvent::TextDelta { text: TITLE.into() })

@@ -29,6 +29,10 @@ pub enum AbandonReason {
     /// The turn ended, stopped or failed, before the response that asked for
     /// it was whole.
     TurnEnded,
+    /// A reason from a newer build. This build never gives it, and stores it
+    /// back as `other`.
+    #[serde(other)]
+    Other,
 }
 
 /// How an abandoned run was left.
@@ -88,6 +92,10 @@ mod tests {
         r#"{"provenance":"abandoned","abandoned":{"reason":"stream_reset","finished":false}}"#;
     const ENDED_WITH_ITS_TURN: &str =
         r#"{"provenance":"abandoned","abandoned":{"reason":"turn_ended","finished":true}}"#;
+    const FROM_A_NEWER_BUILD: &str =
+        r#"{"provenance":"abandoned","abandoned":{"reason":"superseded","finished":true}}"#;
+    const STORED_BACK_AS_OTHER: &str =
+        r#"{"provenance":"abandoned","abandoned":{"reason":"other","finished":true}}"#;
 
     fn started() -> ToolCallRecord {
         ToolCallRecord {
@@ -123,5 +131,13 @@ mod tests {
             record
         );
         assert_eq!(record.is_empty(), stored == NOTHING_RECORDED);
+    }
+
+    #[test]
+    fn a_reason_from_a_newer_build_reads_and_stores_back_as_other() {
+        let read = serde_json::from_str::<ToolCallRecord>(FROM_A_NEWER_BUILD).unwrap();
+
+        assert_eq!(read, abandoned(AbandonReason::Other, true));
+        assert_eq!(serde_json::to_string(&read).unwrap(), STORED_BACK_AS_OTHER);
     }
 }

@@ -51,6 +51,12 @@ use crate::{
 pub const BEING_REMOVED: &str = "The worktree this session works in is being removed";
 /// Why a prompt with nothing to send is refused.
 pub const EMPTY_PROMPT_ERR: &str = "prompt is empty";
+/// Why a prompt or compaction is refused whose message id the conversation
+/// already holds, followed by that id.
+pub const STORED_MESSAGE_ERR: &str = "the conversation already holds a message with this id";
+/// Why a prompt or compaction is refused whose message id an entry still
+/// waiting in the queue has, followed by that id.
+pub const PENDING_MESSAGE_ERR: &str = "a waiting prompt already has this id";
 /// Why a prompt is refused that plans for another target than the session's.
 pub const PLAN_TARGET_ERR: &str = "Plan target is unavailable; select Plan again before submitting";
 /// Why a fork is refused while a cancelled run is still ending. The TUI refuses a revert with

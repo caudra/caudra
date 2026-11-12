@@ -765,6 +765,9 @@ pub struct HistorySnapshot<M> {
     pub messages: Arc<Vec<M>>,
     /// The session's [`SessionMeta::rewrite_generation`] as of these messages.
     pub rewrite_generation: u64,
+    /// What compactions replaced before `messages`, oldest first, for readers
+    /// of the whole transcript. Saving never reads it.
+    pub archived: Arc<Vec<M>>,
 }
 
 impl<M> HistorySnapshot<M> {
@@ -773,6 +776,7 @@ impl<M> HistorySnapshot<M> {
             epoch: next_epoch(),
             messages: Arc::new(messages),
             rewrite_generation: 0,
+            archived: Arc::default(),
         }
     }
 }
@@ -3342,6 +3346,7 @@ mod tests {
             epoch: next_epoch(),
             messages: Arc::new(vec![user_message("hi")]),
             rewrite_generation: 0,
+            archived: Arc::default(),
         };
         let meta = session.meta.clone();
         Session::checkpoint(&mut session, Some(&run), meta.clone(), Value::Null);
@@ -3356,6 +3361,7 @@ mod tests {
             epoch: run.epoch,
             messages: Arc::new(vec![user_message("hi"), assistant_message("reply")]),
             rewrite_generation: 0,
+            archived: Arc::default(),
         };
         Session::checkpoint(&mut session, Some(&advanced), meta, Value::Null);
         write_through(&mut database, &mut cursor, &session);
@@ -3979,6 +3985,7 @@ mod tests {
                     epoch: session.epoch,
                     messages: Arc::new(items),
                     rewrite_generation: 0,
+                    archived: Arc::default(),
                 };
                 session.append_history(&produced, known);
             }
@@ -4148,6 +4155,7 @@ mod tests {
             epoch: next_epoch(),
             messages: Arc::new(session.messages().to_vec()),
             rewrite_generation: 0,
+            archived: Arc::default(),
         };
         session.append_history(&unchanged, session.messages().len());
 

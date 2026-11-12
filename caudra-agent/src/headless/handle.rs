@@ -37,12 +37,13 @@ use super::{
     cancel_session_run, fork_session, goal_kickoff_input, hold_siblings, kept, lock_selected,
     picking_mode, restored, running_prompt, stored_plan, user_title,
 };
-#[cfg(test)]
-use super::{ForwardHold, IdleWatch, PickHold};
 #[cfg(debug_assertions)]
 use super::{HeldRewinds, SessionSwaps, TEST_SUPPORT_MODEL, Unbound, detached_queue};
+#[cfg(test)]
+use super::{IdleWatch, PickHold};
 use crate::agent::aside::SessionAsides;
 use crate::agent::cache_warming::{WarmStop, WarmerRef};
+use crate::agent::holds_message;
 use crate::agent::task_runner::WorkflowHostContext;
 use crate::automation::handle::AutomationHandle;
 use crate::autopilot::AutopilotHandle;
@@ -91,7 +92,7 @@ use crate::session::{
 use crate::session::{
     LiveSettings, PlanEntry, SaveResponder, SessionReadResources, SessionSnapshot,
 };
-use crate::session_fork::BeforePrompt;
+use crate::session_fork::{BeforePrompt, last_prompt};
 #[cfg(debug_assertions)]
 use crate::tools::PathLocks;
 use crate::tools::native::plan::PlanTarget;
@@ -209,8 +210,6 @@ pub struct InteractiveHandle {
     pub(super) pick_hold: Arc<PickHold>,
     #[cfg(test)]
     pub(super) idle_watch: Arc<IdleWatch>,
-    #[cfg(test)]
-    pub(super) forward_hold: Arc<ForwardHold>,
     pub task: smol::Task<()>,
 }
 
@@ -811,9 +810,14 @@ impl InteractiveHandle {
                 controller,
                 reply,
             } => {
-                let queued = queue
-                    .compact(Some(message_id), Some(controller))
-                    .map(|id| QueueOutcome::Queued(self.receipt(id)));
+                let queued = match queue.admit(Some(message_id), &self.shares.history, || {
+                    Ok(queue.compact(Some(message_id), Some(controller)))
+                }) {
+                    Ok(queued) => queued.map(|id| QueueOutcome::Queued(self.receipt(id))),
+                    Err(refusal) => Ok(QueueOutcome::Refused(QueueRefusal::AdmissionBlocked(
+                        refusal,
+                    ))),
+                };
                 self.reply_queue_admission(reply, queued);
             }
             QueueRequest::Submit {
@@ -826,41 +830,49 @@ impl InteractiveHandle {
                     QueuePrompt::Draft(message) => drafted_input(message),
                     QueuePrompt::Prepared(input) => *input,
                 };
-                let refusal = if input.is_blank() && !input.resume {
-                    Some(EMPTY_PROMPT_ERR.into())
-                } else {
-                    queue
-                        .misses_plan_target(&input)
-                        .then(|| PLAN_TARGET_ERR.into())
-                        .or_else(|| self.front_end_refusal(Submitting::Prompt))
-                };
-                if let Some(refusal) = refusal {
-                    let refused = QueueRefusal::AdmissionBlocked(refusal);
-                    self.reply_queue_admission(reply, Ok(QueueOutcome::Refused(refused)));
-                    return;
-                }
-                let next_run = self
-                    .cancels
-                    .current()
-                    .map_or_else(|| self.cancels.min_run_id(), |run_id| run_id + 1);
                 let prompter = controller.clone();
-                let outcome = match admission {
-                    PromptAdmission::Queue => queue
-                        .submit(input, admission, controller)
-                        .map(|id| QueueOutcome::Queued(self.receipt(id))),
-                    PromptAdmission::Steer => queue
-                        .submit(input, admission, controller)
-                        .map(|id| QueueOutcome::Steered(self.receipt(id))),
-                    PromptAdmission::Interrupt => queue
-                        .interrupt_item(input, controller)
-                        .and_then(|item| match queue.update_interrupt(item) {
-                            Ok(id) => Ok(id),
-                            Err(item) => self.interrupt_running(*item),
+                let admitted = if input.is_blank() && !input.resume {
+                    Err(EMPTY_PROMPT_ERR.into())
+                } else {
+                    queue.admit(input.message_id, &self.shares.history, || {
+                        if let Some(refusal) = queue
+                            .misses_plan_target(&input)
+                            .then(|| PLAN_TARGET_ERR.into())
+                            .or_else(|| self.front_end_refusal(Submitting::Prompt))
+                        {
+                            return Err(refusal);
+                        }
+                        let next_run = self
+                            .cancels
+                            .current()
+                            .map_or_else(|| self.cancels.min_run_id(), |run_id| run_id + 1);
+                        Ok(match admission {
+                            PromptAdmission::Queue => queue
+                                .submit(input, admission, controller)
+                                .map(|id| QueueOutcome::Queued(self.receipt(id))),
+                            PromptAdmission::Steer => queue
+                                .submit(input, admission, controller)
+                                .map(|id| QueueOutcome::Steered(self.receipt(id))),
+                            PromptAdmission::Interrupt => queue
+                                .interrupt_item(input, controller)
+                                .and_then(|item| match queue.update_interrupt(item) {
+                                    Ok(id) => Ok(id),
+                                    Err(item) => self.interrupt_running(*item),
+                                })
+                                .map(|id| QueueOutcome::Replaced {
+                                    id,
+                                    run_id: next_run,
+                                }),
                         })
-                        .map(|id| QueueOutcome::Replaced {
-                            id,
-                            run_id: next_run,
-                        }),
+                    })
+                };
+                let outcome = match admitted {
+                    Ok(outcome) => outcome,
+                    Err(refusal) => {
+                        let refused = QueueRefusal::AdmissionBlocked(refusal);
+                        self.reply_queue_admission(reply, Ok(QueueOutcome::Refused(refused)));
+                        return;
+                    }
                 };
                 if outcome.is_ok()
                     && let Some(person_prompts) = &self.person_prompts
@@ -1064,8 +1076,6 @@ impl InteractiveHandle {
             pick_hold: Arc::default(),
             #[cfg(test)]
             idle_watch: Arc::default(),
-            #[cfg(test)]
-            forward_hold: Arc::default(),
             task: smol::spawn(async {}),
         }
     }
@@ -2072,6 +2082,17 @@ impl InteractiveHandle {
             .map_err(|_| "cd: session is no longer running".to_owned())?
             .map_err(|error| error.to_string())?;
         Ok(cwd)
+    }
+
+    /// Whether the conversation, compacted parts included, holds a message
+    /// stored under `group`.
+    pub fn holds_message(&self, group: CaudraId) -> bool {
+        holds_message(&self.shares.history.load(), group)
+    }
+
+    /// The prompt a [`Self::rewind`] with no target takes back.
+    pub fn last_prompt(&self) -> Option<CaudraId> {
+        last_prompt(&self.shares.history.load().messages)
     }
 
     /// Takes the conversation back to before the prompt committed as

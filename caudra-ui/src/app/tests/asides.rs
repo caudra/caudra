@@ -428,6 +428,7 @@ fn advance_main_history(app: &mut App, new_epoch: bool) {
             epoch: current.epoch,
             messages: Arc::new(messages),
             rewrite_generation: current.rewrite_generation,
+            archived: Arc::default(),
         }
     };
     history.store(Arc::new(next));

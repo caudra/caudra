@@ -20,7 +20,7 @@ use crate::outbound::{Caller, Outbound, PendingState};
 use crate::server::Server;
 use crate::session::{SessionState, Submission, mentions_in};
 use crate::translate::prompt_blocks;
-use crate::turn::{Prompt, PromptDirective};
+use crate::turn::{Prompt, PromptDirective, fresh_message};
 
 /// Takes a running session back to before one of its prompts, as the TUI's
 /// rewind does.
@@ -156,6 +156,8 @@ impl SessionState {
         meta: Option<&Meta>,
     ) -> Result<(), AcpError> {
         let directive = PromptDirective::of(meta)?;
+        let handle = self.owner.handle();
+        fresh_message(handle, directive.message, handle.last_prompt())?;
         let mut rerun = match edited {
             None => Rerun::Same(Box::new(self.input(
                 String::new(),
@@ -298,12 +300,12 @@ mod tests {
     use caudra_agent::mentions::Mention;
     use caudra_agent::session::changes::RestoreReport;
 
-    use caudra_agent::{History, ImageMediaType, ImageSource, StoredSession};
+    use caudra_agent::{History, HistorySnapshot, ImageMediaType, ImageSource, StoredSession};
     use caudra_providers::{DocumentSource, Message};
     use caudra_storage::id::SessionRef;
     use serde_json::json;
     use tempfile::TempDir;
-
+    use test_case::test_case;
     use url::Url;
 
     use super::*;
@@ -317,6 +319,7 @@ mod tests {
         PROMPT_ID, TestServer, project_dir, settled, state_dir, web_fixture,
     };
     use crate::translate::META_NAMESPACE;
+    use crate::turn::{DELIVERY_QUEUE, META_DELIVERY, STORED_MESSAGE};
 
     const SESSION_PROMPT: &str = "session/prompt";
     const PROMPT_TEXT: &str = "rename foo to bar";
@@ -569,5 +572,77 @@ mod tests {
         test.server.handle_message(request(SESSION_PROMPT, prompt));
 
         assert_eq!(inputs.next_prompt().unwrap().message_id, Some(message));
+    }
+
+    /// Two prompts in the session's conversation, the earlier first.
+    fn hold_two_prompts(test: &TestServer) -> [CaudraId; 2] {
+        let items = History::new(vec![
+            Message::user(PROMPT_TEXT.into()),
+            Message::user(EDITED_TEXT.into()),
+        ])
+        .into_items();
+        let prompts = [items[0].group_id, items[items.len() - 1].group_id];
+        test.session()
+            .owner
+            .handle()
+            .shares()
+            .history
+            .store(Arc::new(HistorySnapshot::new(items)));
+        prompts
+    }
+
+    #[test_case(None, PROMPT_TEXT.into() ; "sent_to_start_a_turn")]
+    #[test_case(Some(DELIVERY_QUEUE), PROMPT_TEXT.into() ; "sent_to_the_queue")]
+    #[test_case(None, format!("/{COMPACT_COMMAND}") ; "a_compaction")]
+    fn a_prompt_under_the_id_of_a_message_the_conversation_holds_is_refused(
+        delivery: Option<&str>,
+        text: String,
+    ) {
+        let mut test = TestServer::with_session();
+        let [earlier, _] = hold_two_prompts(&test);
+        let prompt = json!({
+            "sessionId": test.sid,
+            "prompt": [{"type": "text", "text": text}],
+            "_meta": {"caudra": {"messageId": earlier, META_DELIVERY: delivery}},
+        });
+
+        test.server.handle_message(request(SESSION_PROMPT, prompt));
+
+        let refused = test.next_message();
+        assert_eq!(refused["error"]["code"], code(ErrorCode::InvalidParams));
+        assert_eq!(
+            refused["error"]["message"],
+            format!("{STORED_MESSAGE}: {earlier}")
+        );
+        assert!(!test.session().busy());
+    }
+
+    #[test_case(false, false => true ; "a_retry_under_the_id_of_the_prompt_it_rewinds")]
+    #[test_case(false, true => true ; "an_edit_under_the_id_of_the_prompt_it_rewinds")]
+    #[test_case(true, false => false ; "a_retry_under_the_id_of_an_earlier_prompt")]
+    #[test_case(true, true => false ; "an_edit_under_the_id_of_an_earlier_prompt")]
+    fn a_retry_may_reuse_only_the_id_of_the_prompt_it_rewinds(earlier: bool, edited: bool) -> bool {
+        let (mut test, rewinds) = TestServer::with_held_rewinds();
+        let [first, last] = hold_two_prompts(&test);
+        let message = if earlier { first } else { last };
+        let mut retry = json!({"sessionId": test.sid, "_meta": {"caudra": {"messageId": message}}});
+        if edited {
+            retry["prompt"] = json!([{"type": "text", "text": EDITED_TEXT}]);
+        }
+
+        test.server.handle_message(request(SESSION_RETRY, retry));
+
+        let answer = test.awaited_message();
+        if answer["method"] != TURN_STARTED_METHOD {
+            assert_eq!(answer["error"]["code"], code(ErrorCode::InvalidParams));
+            assert_eq!(
+                answer["error"]["message"],
+                format!("{STORED_MESSAGE}: {message}")
+            );
+            assert!(!test.session().busy());
+            return false;
+        }
+        let (rewound, _reply) = smol::block_on(settled(RETRY_REWIND, rewinds.next()));
+        rewound.is_none()
     }
 }

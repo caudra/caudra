@@ -450,10 +450,10 @@ mod tests {
         record
     }
 
-    fn left_behind() -> ToolCallRecord {
+    fn left_behind(reason: AbandonReason) -> ToolCallRecord {
         let mut record = ended(ToolOutcome::Ok);
         record.abandon(Abandonment {
-            reason: AbandonReason::NotClaimed,
+            reason,
             finished: true,
         });
         record
@@ -473,11 +473,33 @@ mod tests {
     #[test_case(adopted(false), json!({META_DURATION_MS: RECORDED_MS, "provenance": "adopted"}) ; "an_early_call_its_dispatch_adopted")]
     #[test_case(adopted(true), json!({META_DURATION_MS: RECORDED_MS, "provenance": "adopted", "revised": true}) ; "an_adopted_call_with_revised_arguments")]
     #[test_case(
-        left_behind(),
+        left_behind(AbandonReason::NotClaimed),
         json!({META_DURATION_MS: RECORDED_MS, "provenance": "abandoned", "abandoned": {"reason": "not_claimed", "finished": true}})
         ; "a_call_nothing_claimed"
     )]
+    #[test_case(
+        left_behind(AbandonReason::Other),
+        json!({META_DURATION_MS: RECORDED_MS, "provenance": "abandoned", "abandoned": {"reason": "other", "finished": true}})
+        ; "a_call_left_behind_for_a_reason_from_a_newer_build"
+    )]
     fn a_replayed_call_states_what_was_recorded_of_it(record: ToolCallRecord, expected: Value) {
+        let ended = replayed_call(
+            RECORDED_TOOL,
+            ToolOutput::Plain(RECORDED_OUTPUT.into()),
+            record,
+        );
+        let caudra = &ended["_meta"][META_NAMESPACE];
+        assert!(caudra.get("output").is_some(), "{ended}");
+        let stated: Map<_, _> = RECORD_FIELDS
+            .iter()
+            .filter_map(|field| Some(((*field).to_owned(), caudra.get(field)?.clone())))
+            .collect();
+        assert_eq!(Value::Object(stated), expected);
+    }
+
+    /// The last update a stored session replays for its one call to `tool`,
+    /// which ended with `output` and was recorded as `record`.
+    fn replayed_call(tool: &str, output: ToolOutput, record: ToolCallRecord) -> Value {
         let tmp = TempDir::new().unwrap();
         let storage = StateDir::from_path(tmp.path().to_path_buf());
         let mut session = StoredSession::new(SELECTED_SPEC, PROJECT);
@@ -487,7 +509,7 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![MsgBlock::ToolUse {
                     id: RECORDED_CALL.into(),
-                    name: RECORDED_TOOL.into(),
+                    name: tool.into(),
                     input: json!({}),
                     thought_signature: None,
                 }],
@@ -504,34 +526,22 @@ mod tests {
                 ..Default::default()
             },
         ]));
-        session.insert_tool_output(
-            RECORDED_CALL.into(),
-            ToolOutput::Plain(RECORDED_OUTPUT.into()),
-        );
+        session.insert_tool_output(RECORDED_CALL.into(), output);
         session.amend_tool_record(RECORDED_CALL, |kept| *kept = record);
         session.save(&storage).unwrap();
 
-        let replayed = replay_stored(
+        replay_stored(
             &ToolRegistry::default(),
             &storage,
             session.id,
             Path::new(PROJECT),
             false,
         )
-        .unwrap();
-
-        let ended = replayed
-            .iter()
-            .map(|update| serde_json::to_value(update).unwrap())
-            .rfind(|update| update["toolCallId"] == RECORDED_CALL)
-            .unwrap();
-        let caudra = &ended["_meta"][META_NAMESPACE];
-        assert!(caudra.get("output").is_some(), "{ended}");
-        let stated: Map<_, _> = RECORD_FIELDS
-            .iter()
-            .filter_map(|field| Some(((*field).to_owned(), caudra.get(field)?.clone())))
-            .collect();
-        assert_eq!(Value::Object(stated), expected);
+        .unwrap()
+        .iter()
+        .map(|update| serde_json::to_value(update).unwrap())
+        .rfind(|update| update["toolCallId"] == RECORDED_CALL)
+        .unwrap()
     }
 
     fn replied() -> Message {

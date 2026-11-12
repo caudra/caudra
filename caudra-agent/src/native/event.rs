@@ -567,7 +567,7 @@ impl Project for AgentEvent {
                 // A v1 reader fails a reason it does not know, and v1 sent a
                 // turn's end as a reset.
                 reason: match reason {
-                    AbandonReason::TurnEnded => AbandonReason::StreamReset,
+                    AbandonReason::TurnEnded | AbandonReason::Other => AbandonReason::StreamReset,
                     reason => *reason,
                 },
                 finished: *finished,
@@ -1766,6 +1766,7 @@ pub(crate) mod tests {
     #[test_case(AbandonReason::StreamReset, "stream_reset" ; "a_reset_response")]
     #[test_case(AbandonReason::NotClaimed, "not_claimed" ; "an_unclaimed_call")]
     #[test_case(AbandonReason::TurnEnded, "stream_reset" ; "an_ended_turn_as_v1_sent_it")]
+    #[test_case(AbandonReason::Other, "stream_reset" ; "a_reason_from_a_newer_build")]
     fn an_abandonment_names_a_reason_v1_readers_know(reason: AbandonReason, sent_as: &str) {
         let sent = wire_json(&envelope(AgentEvent::ToolAbandoned {
             id: TOOL_ID.to_owned(),

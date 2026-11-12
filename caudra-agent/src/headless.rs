@@ -2198,9 +2198,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
 
             if let Err(e) = &result {
                 error!(error = %e, "agent error");
-                let _ = error_tx.send(AgentEvent::Error {
-                    message: e.user_message(),
-                });
+                forward_print_failure(&mut store, e.user_message(), &error_tx);
             }
             if matches!(result, Ok(DoneReason::Cancelled)) {
                 store.kill_unfinished_subagents();
@@ -2239,6 +2237,19 @@ fn forward_print_event(store: &mut SessionStore, envelope: Envelope, events: &Ev
         });
     }
     let _ = events.send_envelope(envelope);
+}
+
+/// Records a print run's failure as it tells it, so the turn the failure
+/// ends is stored with its length.
+fn forward_print_failure(store: &mut SessionStore, message: String, events: &EventSender) {
+    let failed = Envelope {
+        event: AgentEvent::Error { message },
+        subagent: None,
+        run_id: events.run_id(),
+        workflow: None,
+        task: None,
+    };
+    forward_print_event(store, failed, events);
 }
 
 /// Saves a print run's session row before anything can spill an output into
@@ -2869,7 +2880,9 @@ impl ForwarderFlush {
     }
 
     /// Waits until the forwarder recorded every envelope sent before this
-    /// call, or at once when it is gone.
+    /// call, or until it lets the ask go: when it is gone, or once a record
+    /// failed and it stops the background, which may take as long as the
+    /// database stays busy.
     async fn flushed(&self) {
         let (ack, acked) = flume::bounded(1);
         if self.0.send(ack).is_ok() {
@@ -2878,25 +2891,46 @@ impl ForwarderFlush {
     }
 }
 
-/// Holds the event forwarder back from every envelope until the loop next
-/// asks it to record them, so a test sees a run saved while its forwarder is
-/// behind.
+/// Lets every ask to flush go unanswered for as long as the forwarder is
+/// held up, so the loop stages its run without waiting on it, counting them
+/// in `released`.
+async fn let_flushes_go<T>(flushes: &Receiver<Sender<()>>, released: &mut usize) -> T {
+    while flushes.recv_async().await.is_ok() {
+        *released += 1;
+    }
+    futures_lite::future::pending().await
+}
+
+/// Holds the event forwarder back from every envelope until the loop asks
+/// it to record them or stages a run, so a test sees what a run stores while
+/// its forwarder is behind.
 #[cfg(test)]
 #[derive(Default)]
-struct ForwardHold(AtomicBool);
+struct ForwardHold {
+    held: AtomicBool,
+    released: Event,
+}
 
 #[cfg(test)]
 impl ForwardHold {
     fn arm(&self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-
-    fn held(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.held.store(true, Ordering::Relaxed);
     }
 
     fn release(&self) {
-        self.0.store(false, Ordering::Relaxed);
+        self.held.store(false, Ordering::Relaxed);
+        self.released.notify(usize::MAX);
+    }
+
+    /// Resolves once the forwarder may take envelopes.
+    async fn passable(&self) {
+        loop {
+            let released = self.released.listen();
+            if !self.held.load(Ordering::Relaxed) {
+                return;
+            }
+            released.await;
+        }
     }
 }
 
@@ -5344,6 +5378,8 @@ mod tests {
     const RUN_STORED_WHOLE: &str =
         "a stored run must hold the spend of every request it made, and its end";
 
+    const FLUSH_LET_GO: &str = "a flush no forwarder can answer must return";
+
     const QUEUED_PROMPT: &str = "queued while a controller held it";
 
     const FIRST_TODO_CALL: &str = "todo-1";
@@ -6200,12 +6236,16 @@ mod tests {
         assert_eq!(run, None);
     }
 
-    /// The forwarder records nothing of the run until the loop stages it, so
-    /// only a loop that waits for the forwarder stores the run's spend.
+    /// The forwarder records nothing of the run until the loop asks it to or
+    /// stages the run, so only a loop that waits for the forwarder stores the
+    /// run's spend.
     #[test]
     fn a_run_is_stored_with_every_request_its_forwarder_was_behind_on() {
         smol::block_on(async {
-            let session = WorkflowSession::new(false);
+            let hold = Arc::new(ForwardHold::default());
+            hold.arm();
+            let mut session = WorkflowSession::new(false);
+            session.tab.forward_hold = Some(hold);
             let (responses, answers) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(answers);
             for mut response in [unoffered_call(), text_answer()] {
@@ -6218,7 +6258,6 @@ mod tests {
             }
             let handle = session.spawn(false).await;
             let prompt_id = CaudraId::generate();
-            handle.forward_hold.arm();
 
             handle
                 .queue
@@ -6239,19 +6278,49 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            let totals = &stored.turn_totals()[&prompt_id];
+            let totals = stored.turn_totals().get(&prompt_id).map(|totals| {
+                (
+                    totals.input_tokens,
+                    totals.output_tokens,
+                    totals.duration_ms.is_some(),
+                )
+            });
             assert_eq!(fence, Some(run_id), "{RUN_STORED_WHOLE}");
             assert_eq!(requests.len(), REQUESTS_MADE, "{RUN_STORED_WHOLE}");
             assert_eq!(
-                (totals.input_tokens, totals.output_tokens),
-                (
+                totals,
+                Some((
                     requests.iter().map(|usage| usage.input).sum(),
-                    requests.iter().map(|usage| usage.output).sum()
-                ),
+                    requests.iter().map(|usage| usage.output).sum(),
+                    true
+                )),
                 "{RUN_STORED_WHOLE}"
             );
-            assert!(totals.duration_ms.is_some(), "{RUN_STORED_WHOLE}");
         });
+    }
+
+    enum Forwarder {
+        Gone,
+        StoppingTheBackground,
+    }
+
+    /// A loop never waits on a forwarder that is gone, or that a failed
+    /// record holds up stopping the background.
+    #[test_case(Forwarder::Gone ; "a_forwarder_that_is_gone")]
+    #[test_case(Forwarder::StoppingTheBackground ; "a_forwarder_stopping_the_background")]
+    fn a_flush_returns_without_a_forwarder_to_answer_it(forwarder: Forwarder) {
+        let (flush, asks) = ForwarderFlush::channel();
+        let _stopping = match forwarder {
+            Forwarder::Gone => {
+                drop(asks);
+                None
+            }
+            Forwarder::StoppingTheBackground => Some(smol::spawn(async move {
+                future::or(future::pending::<()>(), let_flushes_go(&asks, &mut 0)).await
+            })),
+        };
+
+        smol::block_on(within(FLUSH_LET_GO, flush.flushed()));
     }
 
     /// Who queued a prompt is never saved, so a restored prompt has no

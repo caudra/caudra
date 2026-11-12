@@ -52,8 +52,8 @@ pub use goal::{
 };
 pub(crate) use goal::{JudgeRole, ResolvedEvaluator, evaluator_request, resolve_evaluator};
 pub use history::{
-    History, HistorySnapshot, SharedHistory, UNAVAILABLE_RESULT, is_run_failure_marker,
-    stored_todos,
+    History, HistorySnapshot, SharedHistory, UNAVAILABLE_RESULT, holds_message,
+    is_run_failure_marker, stored_todos,
 };
 pub(crate) use instructions::{INSTRUCTION_FILES, LOCAL_INSTRUCTION_FILE};
 pub use instructions::{

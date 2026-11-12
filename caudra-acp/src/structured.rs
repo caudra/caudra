@@ -44,7 +44,7 @@ const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 64;
 const STRUCTURED_FIELDS: [&str; 11] = [
     "output",
-    "card",
+    CARD,
     "preview",
     "annotation",
     "documents",
@@ -58,6 +58,8 @@ const STRUCTURED_FIELDS: [&str; 11] = [
 /// What the first chunk of an assistant message says of the request that
 /// produced it, the only `_meta.caudra` a chunk of its text carries.
 const MESSAGE_FIELDS: [&str; 2] = [MODEL, THINKING];
+/// The hints a client draws a call's row with.
+pub(crate) const CARD: &str = "card";
 /// What a call that has not started waits on, `null` once it waits no more.
 pub(crate) const STAGE: &str = "stage";
 /// How a call that did not end well ended.
@@ -356,7 +358,7 @@ pub(crate) fn replay(
                     .unwrap_or(&call.title);
                 let effect = effect(registry, name, call.raw_input.as_ref());
                 let fields =
-                    json!({ "card": policy.hints(name, effect, &call.title, Tense::Plain, false) });
+                    json!({ CARD: policy.hints(name, effect, &call.title, Tense::Plain, false) });
                 calls.insert(
                     call.tool_call_id.to_string(),
                     (name.to_owned(), effect, call.title.clone()),
@@ -383,7 +385,7 @@ pub(crate) fn replay(
                 } else {
                     Tense::Past
                 };
-                let mut fields = json!({ "output": output, "card": policy.hints(name, *effect, title, tense, false) });
+                let mut fields = json!({ "output": output, CARD: policy.hints(name, *effect, title, tense, false) });
                 if let Some(documents) = documents.get(&id) {
                     fields["documents"] = json!(documents);
                 }
@@ -723,7 +725,7 @@ impl Stream {
                 self.calls.remove(id);
                 fields.insert(STAGE.into(), json!(Stage::Drafting));
                 fields.insert(
-                    "card".into(),
+                    CARD.into(),
                     json!(self.policy.hints(
                         name,
                         effect(registry, name, None),
@@ -745,7 +747,7 @@ impl Stream {
                 }
                 fields.insert("annotation".into(), json!(start.annotation));
                 fields.insert(
-                    "card".into(),
+                    CARD.into(),
                     json!(self.policy.hints(
                         &start.tool,
                         start.effect,
@@ -770,7 +772,7 @@ impl Stream {
                 fields.insert("annotation".into(), json!(done.annotation));
                 fields.insert(STAGE.into(), Value::Null);
                 fields.insert(
-                    "card".into(),
+                    CARD.into(),
                     json!(self.policy.hints(
                         &done.tool,
                         effect,
@@ -802,7 +804,7 @@ impl Stream {
                     }
                 };
                 fields.insert(
-                    "card".into(),
+                    CARD.into(),
                     json!(self.policy.hints(
                         name,
                         effect,

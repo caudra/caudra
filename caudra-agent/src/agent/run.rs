@@ -1744,11 +1744,13 @@ impl<'h> Agent<'h> {
             });
             return Err(error);
         };
-        self.abandon_speculative(AbandonReason::StreamReset);
         settle_failed_attempt(self.history, &error.user_message());
         self.count_continuation();
         if !autopilot.is_engaged() {
             return Err(error);
+        }
+        if let Some(runs) = &self.speculative {
+            runs.halt_unfinished();
         }
         self.prepare_resume(false, false);
         let wake = autopilot.sleep(delay);
@@ -1774,6 +1776,7 @@ impl<'h> Agent<'h> {
         if self.cancel.is_cancelled() {
             return Err(AgentError::Cancelled);
         }
+        self.abandon_speculative(AbandonReason::StreamReset);
         Ok(())
     }
 
@@ -5874,6 +5877,8 @@ mod tests {
     const EXPECTED_RETRY_BUDGET: u32 = 8;
     const PARTIAL_CALL_PREFIX: &str = "partial-call-";
     const STALLED_ATTEMPT: usize = 1;
+    /// The argument a partial stream's call names its request by.
+    const ATTEMPT_KEY: &str = "attempt";
     const TASK_EVENT_KEY: &str = "task_event";
     const AUTOMATION_EVENT_KEY: &str = "automation_event";
     const AUTOMATION: &str = "nightly-review";
@@ -8027,7 +8032,7 @@ mod tests {
                             source_ordinal: None,
                         })
                         .unwrap();
-                    let input = json!({"attempt": call});
+                    let input = json!({ ATTEMPT_KEY: call });
                     let delta = if self.batch {
                         format!(
                             "{{\"tool_calls\":[{{\"tool\":\"{TEST_TOOL}\",\"parameters\":{input}}},"
@@ -13398,7 +13403,7 @@ mod tests {
                         source_ordinal: None,
                     })
                     .unwrap();
-                let delta = json!({ "attempt": STALLED_ATTEMPT }).to_string();
+                let delta = json!({ ATTEMPT_KEY: STALLED_ATTEMPT }).to_string();
                 events
                     .send(ProviderEvent::ToolInputDelta { id, delta })
                     .unwrap();
@@ -13434,6 +13439,19 @@ mod tests {
             reason: AbandonReason,
             finished: bool,
         },
+    }
+
+    impl Told {
+        fn of(event: AgentEvent) -> Option<Self> {
+            match event {
+                AgentEvent::ToolDone(done) => Some(Self::Done(done.outcome())),
+                AgentEvent::ToolAdopted { revised, .. } => Some(Self::Adopted { revised }),
+                AgentEvent::ToolAbandoned {
+                    reason, finished, ..
+                } => Some(Self::Abandoned { reason, finished }),
+                _ => None,
+            }
+        }
     }
 
     /// Runs a turn whose stream stalls after admitting [`TEST_TOOL`] early,
@@ -13472,14 +13490,7 @@ mod tests {
                     if at && let Some(reached) = reached.take() {
                         reached(&mut trigger);
                     }
-                    told.extend(match envelope.event {
-                        AgentEvent::ToolDone(done) => Some(Told::Done(done.outcome())),
-                        AgentEvent::ToolAdopted { revised, .. } => Some(Told::Adopted { revised }),
-                        AgentEvent::ToolAbandoned {
-                            reason, finished, ..
-                        } => Some(Told::Abandoned { reason, finished }),
-                        _ => None,
-                    });
+                    told.extend(Told::of(envelope.event));
                 }
                 told
             });

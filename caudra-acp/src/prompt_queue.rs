@@ -20,7 +20,7 @@ use crate::outbound::{Caller, Outbound};
 use crate::owner::Owner;
 use crate::server::Server;
 use crate::session::{SessionState, Submission};
-use crate::turn::{Delivery, Prompt, PromptDirective};
+use crate::turn::{Delivery, Prompt, PromptDirective, fresh_message};
 
 pub(crate) const QUEUE_LIST: &str = "_caudra/queue/list";
 pub(crate) const META_QUEUE: &str = "queue";
@@ -293,6 +293,7 @@ impl SessionState {
             }
             pending.turns.admits(directive.delivery)?;
         }
+        fresh_message(self.owner.handle(), directive.message, None)?;
         let group = directive.message.unwrap_or_else(CaudraId::generate);
         let submission = self.submission(blocks, Some(group))?;
         let delivery = directive.delivery;

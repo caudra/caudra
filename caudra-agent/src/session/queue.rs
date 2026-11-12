@@ -181,6 +181,7 @@ pub struct QueueSender {
     queue: EditableQueue<QueueItem>,
     paused: Arc<AtomicU8>,
     claim_gate: Arc<Mutex<()>>,
+    admission: Arc<Mutex<()>>,
     active: Arc<AtomicBool>,
     active_run_id: Arc<AtomicU64>,
     execution_mode: Arc<Mutex<AgentMode>>,
@@ -259,6 +260,7 @@ pub fn queue_held_by(hold: DispatchHold) -> (QueueSender, QueueReceiver) {
             queue,
             paused: Arc::clone(&paused),
             claim_gate: Arc::clone(&claim_gate),
+            admission: Arc::default(),
             active: Arc::clone(&active),
             active_run_id: Arc::clone(&active_run_id),
             execution_mode: Arc::clone(&execution_mode),
@@ -636,6 +638,12 @@ impl QueueSender {
         })
     }
 
+    /// Whether an entry still waiting carries `message` as its message id.
+    pub fn waits_under(&self, message: CaudraId) -> bool {
+        self.queue
+            .has_matching(|item| item.message_id() == Some(message))
+    }
+
     /// Maps every item in queue order, with whether it is being edited.
     pub fn entries<R>(&self, map: impl FnMut(QueueItemId, &QueueItem, bool) -> R) -> Vec<R> {
         self.queue.entries(map)
@@ -736,6 +744,12 @@ impl QueueSender {
 
     pub fn lock_dispatch(&self) -> MutexGuard<'_, ()> {
         lock(&self.claim_gate)
+    }
+
+    /// Holds a controller's admission from the check that no entry waits under its message id
+    /// through the push of its own entry.
+    pub fn lock_admission(&self) -> MutexGuard<'_, ()> {
+        lock(&self.admission)
     }
 
     /// [`Self::lock_dispatch`] for a caller that must not wait on the runtime, as a tab's own

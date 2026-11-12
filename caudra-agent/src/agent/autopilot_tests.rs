@@ -20,10 +20,10 @@ mod autopilot_tests {
     #[cfg(unix)]
     use crate::peers::held_work;
     use crate::permissions::PermissionAnswer;
-    use crate::tools::test_support::{GUARDED_TOOL_NAME, GuardedMock};
     #[cfg(unix)]
     use crate::tools::native::peers::WorkAssignment;
     use crate::tools::native::tests::tempdir;
+    use crate::tools::test_support::{GUARDED_TOOL_NAME, GuardedMock};
     use crate::types::AutopilotEvent;
 
     const BIG_TURN_BYTES: usize = 8 * 1024;
@@ -130,6 +130,11 @@ mod autopilot_tests {
     const NOT_REPLAYED: &str = "a retry must not run a tool that already ran";
     const RETRY_COUNTED: &str = "each retry must count as a continuation";
     const RETRIES_END: &str = "spent retries must fail the run and end autopilot";
+    const LEFT_AS_WHAT_FOLLOWS: &str =
+        "a failed attempt's early call must be left behind as what follows its failure says";
+    const HALTED_READS_CANCELLED: &str =
+        "a call the backoff stopped must read as cancelled before the backoff ends";
+    const EARLY_CALL: &str = "early-call";
     const GOAL_KEPT: &str = "only an unrecoverable error clears the goal";
     const FAILS_AT_ONCE: &str = "an error autopilot does not retry must fail the run at once";
     const AS_TODAY: &str =
@@ -2233,6 +2238,126 @@ mod autopilot_tests {
             assert_eq!(requests.lock().unwrap().len(), ATTEMPT_REQUESTS);
             assert!(ends(&seen).is_empty(), "{CANCEL_KEEPS}");
             assert!(handle.is_engaged(), "{CANCEL_KEEPS}");
+        });
+    }
+
+    /// How an attempt autopilot would retry ends.
+    enum Exit {
+        RetryGoesOut,
+        StopInTheBackoff,
+        BudgetSpent,
+    }
+
+    /// An attempt autopilot would retry leaves what it started early behind
+    /// as a reset stream only once the retry goes out. A stop in the backoff
+    /// or a spent budget ends the turn instead, which is what it says. A call
+    /// still running when the backoff starts is stopped then, and reads as
+    /// cancelled for the whole backoff, which the manual clock never ends.
+    #[test_case(Exit::RetryGoesOut, true, AbandonReason::StreamReset ; "a_done_call_when_the_retry_goes_out")]
+    #[test_case(Exit::RetryGoesOut, false, AbandonReason::StreamReset ; "a_running_call_when_the_retry_goes_out")]
+    #[test_case(Exit::StopInTheBackoff, true, AbandonReason::TurnEnded ; "a_done_call_when_a_stop_lands_in_the_backoff")]
+    #[test_case(Exit::StopInTheBackoff, false, AbandonReason::TurnEnded ; "a_running_call_when_a_stop_lands_in_the_backoff")]
+    #[test_case(Exit::BudgetSpent, true, AbandonReason::TurnEnded ; "a_done_call_when_the_budget_is_spent")]
+    #[test_case(Exit::BudgetSpent, false, AbandonReason::TurnEnded ; "a_running_call_when_the_budget_is_spent")]
+    fn a_failed_attempt_leaves_its_early_call_behind_as_what_follows_says(
+        exit: Exit,
+        done: bool,
+        reason: AbandonReason,
+    ) {
+        smol::block_on(async {
+            let (_clock, handle) = clocked(RETRY_LIMIT);
+            if matches!(exit, Exit::BudgetSpent) {
+                handle.set_limits(AutopilotConfig {
+                    max_continuations: Some(LOWERED_LIMIT),
+                    ..handle.limits()
+                });
+                handle.try_continue(&handle.limits()).unwrap();
+            }
+            let mut history = History::default();
+            let (mut agent, events) =
+                make_agent(MockProvider::with_results(Vec::new()), &mut history);
+            install_partial_stream_tool(&mut agent);
+            if !done {
+                agent.local_tools = Arc::new(HashMap::from([(
+                    TEST_TOOL.into(),
+                    audited_local_tool(ToolEffect::Isolated, |_, _| Box::pin(future::pending())),
+                )]));
+            }
+            let (trigger, cancel) = CancelToken::new();
+            let retry_now = Nudge::default();
+            let mut agent = agent
+                .with_autopilot(handle)
+                .with_cancel(cancel)
+                .with_retry_now(retry_now.clone());
+            let runs = Arc::new(SpeculativeRuns::new(&agent.tool_context(), None));
+            runs.ready(EARLY_CALL, TEST_TOOL, json!({}));
+            if done {
+                runs.settled().await;
+            }
+            agent.speculative = Some(runs);
+
+            let seen = Mutex::new(Vec::<Envelope>::new());
+            let in_the_backoff = Mutex::new(None);
+            let mut trigger = Some(trigger);
+            let waited = futures_lite::future::race(
+                Box::pin(agent.wait_to_retry(1, budgeted_error())),
+                async {
+                    while let Ok(envelope) = events.recv_async().await {
+                        if let AgentEvent::Autopilot(AutopilotEvent::Retrying { .. }) =
+                            &envelope.event
+                        {
+                            let told_yet = seen
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .filter_map(|envelope| Told::of(envelope.event.clone()))
+                                .collect::<Vec<_>>();
+                            *in_the_backoff.lock().unwrap() = Some(told_yet);
+                            match exit {
+                                Exit::StopInTheBackoff => {
+                                    trigger.take().into_iter().for_each(CancelTrigger::cancel);
+                                }
+                                Exit::RetryGoesOut | Exit::BudgetSpent => retry_now.notify(),
+                            }
+                        }
+                        seen.lock().unwrap().push(envelope);
+                    }
+                    futures_lite::future::pending().await
+                },
+            )
+            .await;
+            if waited.is_err() {
+                agent.abandon_speculative(AbandonReason::TurnEnded);
+            }
+            drop(agent);
+
+            let mut seen = seen.into_inner().unwrap();
+            seen.extend(drain_events(&events));
+            let told: Vec<_> = seen
+                .into_iter()
+                .filter_map(|envelope| Told::of(envelope.event))
+                .collect();
+            let backs_off = !matches!(exit, Exit::BudgetSpent);
+            let answered = || match (done, backs_off) {
+                (true, _) => vec![Told::Done(ToolOutcome::Ok)],
+                (false, true) => vec![Told::Done(ToolOutcome::Cancelled)],
+                (false, false) => Vec::new(),
+            };
+            let mut expected = answered();
+            expected.push(Told::Abandoned {
+                reason,
+                finished: done,
+            });
+            assert_eq!(
+                (waited.is_ok(), told),
+                (matches!(exit, Exit::RetryGoesOut), expected),
+                "{LEFT_AS_WHAT_FOLLOWS}"
+            );
+            assert_eq!(
+                in_the_backoff.into_inner().unwrap(),
+                backs_off.then(answered),
+                "{HALTED_READS_CANCELLED}"
+            );
         });
     }
 

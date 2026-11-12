@@ -17,12 +17,13 @@ use caudra_storage::sessions::{SessionMeta, StoredPromptAdmission};
 use flume::Receiver;
 use tracing::warn;
 
+use crate::agent::{SharedHistory, holds_message};
 use crate::headless::Submitting;
 use crate::session::ClientAutomations;
 use crate::session::control::{
-    ClientImplement, ControlError, Controller, ControllerHold, HoldChange, PendingPrompt,
-    QueueControl, QueueDraft, QueueEntrySnapshot, QueueItem, QueueLane, QueueListing, QueueRemoval,
-    QueueWithdrawal, QueuedMessage,
+    ClientImplement, ControlError, Controller, ControllerHold, HoldChange, PENDING_MESSAGE_ERR,
+    PendingPrompt, QueueControl, QueueDraft, QueueEntrySnapshot, QueueItem, QueueLane,
+    QueueListing, QueueRemoval, QueueWithdrawal, QueuedMessage, STORED_MESSAGE_ERR,
 };
 use crate::session::peer_steward::PeerHold;
 use crate::session::queue::{QueueReceiver, QueueSender};
@@ -213,6 +214,40 @@ impl SessionQueue {
 
     pub fn generations(&self) -> &Arc<QueueGenerations> {
         &self.generations
+    }
+
+    /// Runs `queue` unless `message` names a message the conversation in
+    /// `history` holds or an entry waiting here has. Admissions take turns from
+    /// that check through `queue`, so of two controllers naming one id at once
+    /// the later finds the earlier waiting. Every host admits a controller's
+    /// prompts and compactions through this.
+    pub fn admit<T>(
+        &self,
+        message: Option<CaudraId>,
+        history: &SharedHistory,
+        queue: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _admission = self.sender.lock_admission();
+        match self.message_refusal(message, history) {
+            Some(refusal) => Err(refusal),
+            None => queue(),
+        }
+    }
+
+    fn message_refusal(
+        &self,
+        message: Option<CaudraId>,
+        history: &SharedHistory,
+    ) -> Option<String> {
+        let message = message?;
+        let error = if holds_message(&history.load(), message) {
+            STORED_MESSAGE_ERR
+        } else if self.sender.waits_under(message) {
+            PENDING_MESSAGE_ERR
+        } else {
+            return None;
+        };
+        Some(format!("{error}: {message}"))
     }
 
     /// Queues `input` to wait its turn, or to steer the running run.
@@ -1006,6 +1041,7 @@ mod tests {
     use crate::session::{SessionEvents, SessionSnapshot};
 
     const CONTENDERS: usize = 2;
+    const RACES: usize = 64;
     const STARTED_RUN: u64 = 5;
     const LISTED: &str = "an attach snapshot must list the queue as it stood, held lane included";
     const PROMPT: &str = "queued prompt";
@@ -1521,6 +1557,44 @@ mod tests {
 
         assert_ne!(removed, claimed == [id]);
         assert_eq!(*lock(&announced) == [id], removed);
+    }
+
+    /// Of two controllers naming one id at once, exactly one is admitted and the
+    /// other hears that an entry waits under it.
+    #[test]
+    fn two_admissions_racing_on_one_id_admit_exactly_one() {
+        let (queue, _receiver, _) = announcing();
+        let history = SharedHistory::default();
+        for _ in 0..RACES {
+            let message = CaudraId::generate();
+            let start = Barrier::new(CONTENDERS);
+            let admit = || {
+                start.wait();
+                queue.admit(Some(message), &history, || {
+                    Ok(queue.prompt(AgentInput {
+                        message_id: Some(message),
+                        ..input()
+                    }))
+                })
+            };
+
+            let outcomes = thread::scope(|scope| {
+                let rival = scope.spawn(admit);
+                [admit(), rival.join().unwrap()]
+            });
+
+            let pending = format!("{PENDING_MESSAGE_ERR}: {message}");
+            let admitted = outcomes
+                .iter()
+                .filter(|outcome| matches!(outcome, Ok(Ok(_))));
+            assert_eq!(admitted.count(), 1, "{outcomes:?}");
+            assert!(
+                outcomes
+                    .iter()
+                    .any(|outcome| outcome.as_ref().err() == Some(&pending)),
+                "{outcomes:?}"
+            );
+        }
     }
 
     #[test]

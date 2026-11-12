@@ -381,7 +381,7 @@ impl SessionCalls {
             false,
         );
         ToolCallUpdate::new(ToolCallId::from(call.to_owned()), fields).meta(Meta::from_iter([
-            (META_NAMESPACE.into(), json!({ "card": card, "stage": structured::Stage::AwaitingApproval, META_SUBAGENT_ID: info.task_id }))
+            (META_NAMESPACE.into(), json!({ structured::CARD: card, structured::STAGE: structured::Stage::AwaitingApproval, META_SUBAGENT_ID: info.task_id }))
         ]))
     }
 

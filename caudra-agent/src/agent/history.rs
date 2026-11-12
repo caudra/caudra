@@ -29,14 +29,20 @@ pub const UNAVAILABLE_RESULT: &str = "[Tool result not available]";
 pub type HistorySnapshot = caudra_storage::sessions::HistorySnapshot<HistoryItem>;
 pub type SharedHistory = Arc<ArcSwap<HistorySnapshot>>;
 
+/// Whether `history`, compacted parts included, holds a message stored under
+/// `group`.
+pub fn holds_message(history: &HistorySnapshot, group: CaudraId) -> bool {
+    history
+        .archived
+        .iter()
+        .chain(history.messages.iter())
+        .any(|item| item.group_id == group)
+}
+
 pub struct History {
     snapshot: HistorySnapshot,
     messages: Vec<Message>,
     mirror: Option<SharedHistory>,
-    /// What every compaction replaced, oldest first. Never part of a request:
-    /// it exists for readers that need what the user said before a seam,
-    /// which the request deliberately no longer carries.
-    archived: Vec<HistoryItem>,
     /// The plan as the last committed todo update left it. The model only ever
     /// saw "ok" for one, so this is the one place the list survives. `None`
     /// until an update lands, which is not the same as a list emptied by one.
@@ -55,7 +61,6 @@ impl History {
             snapshot: self.snapshot.clone(),
             messages: self.messages.clone(),
             mirror: None,
-            archived: self.archived.clone(),
             todos: self.todos.clone(),
             todos_call: self.todos_call.clone(),
             plan_written: self.plan_written,
@@ -80,7 +85,6 @@ impl History {
             snapshot: HistorySnapshot::new(expand_messages(&messages)),
             messages,
             mirror: None,
-            archived: Vec::new(),
             todos: None,
             todos_call: None,
             plan_written: false,
@@ -104,7 +108,6 @@ impl History {
             snapshot: HistorySnapshot::new(items),
             messages,
             mirror: None,
-            archived: Vec::new(),
             todos: None,
             todos_call: None,
             plan_written: false,
@@ -132,7 +135,7 @@ impl History {
     /// Seeds the archive with what earlier sessions' compactions replaced, so
     /// a resumed session reads back past its seams the same as a live one.
     pub fn with_archived(mut self, items: Vec<HistoryItem>) -> Self {
-        self.archived = items;
+        self.snapshot.archived = Arc::new(items);
         self
     }
 
@@ -181,7 +184,7 @@ impl History {
     }
 
     pub(super) fn transcript(&self) -> impl DoubleEndedIterator<Item = &HistoryItem> {
-        self.archived.iter().chain(self.active_items())
+        self.snapshot.archived.iter().chain(self.active_items())
     }
 
     /// Every call id the session used, across compaction seams.
@@ -292,7 +295,7 @@ impl History {
         {
             let (replaced, originals) = self.snapshot.messages.split_at(end + 1);
             stand_for_originals(&mut items, &replaced[end], originals);
-            self.archived.extend_from_slice(replaced);
+            Arc::make_mut(&mut self.snapshot.archived).extend_from_slice(replaced);
         }
         if let Some(root) = items.first_mut() {
             root.supersedes = supersedes;
@@ -301,6 +304,7 @@ impl History {
             epoch: next_epoch(),
             messages: Arc::new(items),
             rewrite_generation: self.snapshot.rewrite_generation + 1,
+            archived: Arc::clone(&self.snapshot.archived),
         };
         self.messages = messages;
         self.publish();

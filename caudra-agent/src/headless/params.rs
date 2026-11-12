@@ -12,6 +12,8 @@ use caudra_storage::sessions::{PermissionMode, StoredMode};
 use caudra_workspace::WorkspaceSession;
 use flume::Sender;
 
+#[cfg(test)]
+use super::ForwardHold;
 #[cfg(debug_assertions)]
 use super::PickHold;
 use super::{AdoptionPolicy, RemoteEnvironment, RunStarts, SubmissionRefusal};
@@ -163,4 +165,8 @@ pub struct TabRuntime {
     /// The hold a test arms to act between the session picking its next run and arming it.
     #[cfg(debug_assertions)]
     pub pick_hold: Option<Arc<PickHold>>,
+    /// The hold a test arms before the session starts, to stage a run while
+    /// its event forwarder is behind.
+    #[cfg(test)]
+    pub(super) forward_hold: Option<Arc<ForwardHold>>,
 }

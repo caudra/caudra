@@ -1738,12 +1738,12 @@ mod tests {
         AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
         BEING_REMOVED, CancelOutcome, CancelTarget, ControlCapabilities, ControlError,
         ControlReply, Controller, ForkInto, ForkPlace, GoalAdmission, GoalRequest, Leave,
-        LiveCommand, ModeModel, ModeSelected, QueueAdmission, QueueControl, QueueItem, QueueLane,
-        QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueuedMessage,
-        RemoteDirectoryChange, RestoreMode, RestoreOutcome, Restored, RunControl, SessionCommand,
-        SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState,
-        TaskOperation, TaskTarget, Transition, WorkflowControl, WorkflowFuture,
-        WorkspaceRebindTarget,
+        LiveCommand, ModeModel, ModeSelected, PENDING_MESSAGE_ERR, QueueAdmission, QueueControl,
+        QueueItem, QueueLane, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest,
+        QueuedMessage, RemoteDirectoryChange, RestoreMode, RestoreOutcome, Restored, RunControl,
+        STORED_MESSAGE_ERR, SessionCommand, SessionControl, SessionRequest, TaskControl,
+        TaskFuture, TaskGuideReceipt, TaskGuideState, TaskOperation, TaskTarget, Transition,
+        WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
     };
     #[cfg(unix)]
     use caudra_agent::session::control::{Departed, LeaveOrder};
@@ -1753,9 +1753,9 @@ mod tests {
         CLOSING_WITHIN, Changes, RemoveRequest, Request as WorktreeRequest,
     };
     use caudra_agent::{
-        AgentEvent, AgentInput, AgentMode, CancelToken, ConversationControl, Envelope, McpCommand,
-        McpConfigErrors, McpPromptRef, McpServerStatus, PromptAdmission, QueueDelivery,
-        QueueItemId, SettingsChange, SubagentInfo, steering_queue,
+        AgentEvent, AgentInput, AgentMode, CancelToken, ConversationControl, Envelope, History,
+        HistorySnapshot, McpCommand, McpConfigErrors, McpPromptRef, McpServerStatus,
+        PromptAdmission, QueueDelivery, QueueItemId, SettingsChange, SubagentInfo, steering_queue,
     };
     use caudra_automation::request::{AutomationRequest, SessionSignal};
     use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
@@ -5268,6 +5268,79 @@ mod tests {
         runtime.app.queue.set_shared(queue.clone());
         runtime.handles.queue = queue;
         receiver
+    }
+
+    /// Another controller's prompt or compaction in a session a tab hosts, under an id the
+    /// conversation holds or an entry still waiting has, is refused as a headless session
+    /// refuses it.
+    #[test_case(true, false ; "a_prompt_naming_a_stored_message")]
+    #[test_case(true, true ; "a_compaction_naming_a_stored_message")]
+    #[test_case(false, false ; "a_prompt_naming_a_waiting_message")]
+    #[test_case(false, true ; "a_compaction_naming_a_waiting_message")]
+    fn a_controller_submission_naming_a_known_message_is_refused(stored: bool, compaction: bool) {
+        let (runtime, ctx) = paused_runtime();
+        let mut runtime = Box::new(runtime);
+        let items = History::new(vec![Message::user(REMOTE_PROMPT.into())]).into_items();
+        let message = items[0].group_id;
+        let controller = Controller {
+            id: CaudraId::generate(),
+            label: EARLIER_TITLE.into(),
+        };
+        if stored {
+            runtime
+                .handles
+                .history
+                .store(Arc::new(HistorySnapshot::new(items)));
+        } else {
+            runtime
+                .handles
+                .queue
+                .compact(Some(message), Some(controller.clone()))
+                .unwrap();
+        }
+        let waiting = runtime.app.queue.snapshot_entries();
+        let mut input = runtime
+            .app
+            .build_agent_input(&queued_message(REMOTE_PROMPT));
+        input.message_id = Some(message);
+
+        let admission = runtime
+            .control(
+                |reply| {
+                    SessionCommand::Queue(if compaction {
+                        QueueRequest::Compact {
+                            message_id: message,
+                            controller,
+                            reply,
+                        }
+                    } else {
+                        QueueRequest::Submit {
+                            prompt: QueuePrompt::Prepared(Box::new(input)),
+                            admission: PromptAdmission::Queue,
+                            controller: Some(controller),
+                            reply,
+                        }
+                    })
+                },
+                &ctx,
+            )
+            .unwrap();
+
+        let error = if stored {
+            STORED_MESSAGE_ERR
+        } else {
+            PENDING_MESSAGE_ERR
+        };
+        assert!(
+            matches!(
+                &admission.outcome,
+                QueueOutcome::Refused(QueueRefusal::AdmissionBlocked(detail))
+                    if *detail == format!("{error}: {message}")
+            ),
+            "{:?}",
+            admission.outcome
+        );
+        assert_eq!(runtime.app.queue.snapshot_entries(), waiting);
     }
 
     #[test_case(false; "claim")]

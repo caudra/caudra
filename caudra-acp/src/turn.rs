@@ -6,6 +6,7 @@ use agent_client_protocol_schema::v1::{
     AgentResponse, Error as AcpError, Meta, PromptResponse, StopReason,
 };
 use caudra_agent::QueueItemId;
+use caudra_agent::headless::InteractiveHandle;
 use caudra_agent::session::control::{
     ControlError, Controller, QueueAdmission, QueueOutcome, QueueRefusal,
 };
@@ -35,6 +36,8 @@ const META_CONTROLLER: &str = "controller";
 const META_RUN_ID: &str = "runId";
 const MESSAGE_ID_INVALID: &str = "_meta.caudra.messageId takes 16 bytes in base58";
 const DUPLICATE_MESSAGE: &str = "a prompt with this message id is already pending";
+pub(crate) const STORED_MESSAGE: &str =
+    "_meta.caudra.messageId names a message the conversation already holds";
 const ADMISSION_REFUSED: &str = "the session did not accept the prompt";
 /// The longest `_meta.promptId` a client may give a prompt, which every
 /// update of its turn carries.
@@ -131,6 +134,22 @@ impl PromptDirective {
             delivery,
             message,
         })
+    }
+}
+
+/// Refuses `message` when the conversation holds it, unless it is `rewound`,
+/// the prompt a retry takes away before it runs again: a turn stored under
+/// an id the session already used would add its spend to that turn.
+pub(crate) fn fresh_message(
+    handle: &InteractiveHandle,
+    message: Option<CaudraId>,
+    rewound: Option<CaudraId>,
+) -> Result<(), AcpError> {
+    match message {
+        Some(message) if rewound != Some(message) && handle.holds_message(message) => {
+            Err(invalid_target(&format!("{STORED_MESSAGE}: {message}")))
+        }
+        _ => Ok(()),
     }
 }
 

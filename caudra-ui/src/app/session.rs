@@ -3288,6 +3288,7 @@ mod tests {
             epoch: merged.epoch,
             messages: Arc::new(messages),
             rewrite_generation: merged.rewrite_generation,
+            archived: Arc::default(),
         }
     }
 
