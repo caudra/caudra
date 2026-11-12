@@ -9,7 +9,7 @@
 use caudra_agent::background::{SessionWork, ShellSnapshot, TaskSnapshot};
 use caudra_agent::session::control::{
     ContinuationOutcome, ControlError, ControlReply, QueuedMessage, SessionCommand,
-    TASK_UNAVAILABLE, TaskFuture, TaskGuideState, TaskOperation, TaskTarget,
+    TASK_UNAVAILABLE, TaskFuture, TaskGuideReceipt, TaskGuideState, TaskOperation, TaskTarget,
 };
 #[cfg(test)]
 pub(crate) use caudra_agent::session::scheduler::WAKES_SUPPRESSED_RUN_CANCELLED;
@@ -27,6 +27,7 @@ use caudra_storage::background::{JobKind, JobOwner};
 use caudra_storage::id::CaudraId;
 use caudra_terminal_host::status::PaneSubagent;
 use caudra_workflow::{AgentRosterEntry, RosterState, RunSnapshot, RunStatus};
+use flume::{Receiver, TryRecvError};
 use serde::Serialize;
 use tracing::warn;
 
@@ -87,16 +88,60 @@ pub(super) struct TaskContinuation {
     session: CaudraId,
     epoch: u64,
     task: TaskCard,
-    request_id: String,
     prompt: String,
     draft: InputDraft,
-    outcome: ContinuationOutcome,
+    admission: Admission,
 }
 
 impl TaskContinuation {
     pub(super) fn task_id(&self) -> &str {
         &self.task.task_id
     }
+}
+
+/// Where a continuation's admission stands: the session still saying whether the guidance
+/// continues the task, which a joined tab hears from its host later, the task continuing
+/// under `request_id` until `outcome` settles, or the continued run `task` admitted before the
+/// tab lists it, as a joined tab's host can answer ahead of the tasks it sends.
+enum Admission {
+    Guiding(Receiver<Result<TaskGuideReceipt, ControlError>>),
+    Continuing {
+        request_id: String,
+        outcome: ContinuationOutcome,
+    },
+    Admitted {
+        request_id: String,
+        task: Box<TaskCard>,
+    },
+}
+
+impl Admission {
+    fn request_id(&self) -> Option<&str> {
+        match self {
+            Self::Guiding(_) => None,
+            Self::Continuing { request_id, .. } | Self::Admitted { request_id, .. } => {
+                Some(request_id)
+            }
+        }
+    }
+}
+
+/// The admission the session's answer to a guide starts, `None` when the guidance reached a
+/// task still running.
+fn continuing(
+    answered: Result<TaskGuideReceipt, ControlError>,
+) -> Result<Option<Admission>, ControlError> {
+    Ok(match answered?.state {
+        TaskGuideState::Continuing { call_id, outcome } => Some(Admission::Continuing {
+            request_id: call_id,
+            outcome,
+        }),
+        _ => None,
+    })
+}
+
+fn unavailable() -> ControlError {
+    ControlError::Failed(CONTINUATION_UNAVAILABLE.into())
 }
 
 /// How a chat ended, from the vaguest to the most specific. `SubagentHistory`
@@ -300,7 +345,7 @@ impl App {
             self.flash(CONTINUATION_UNAVAILABLE.into());
             return Err(CONTINUATION_UNAVAILABLE);
         };
-        if task.active() {
+        if task.active() && self.runtime_in_process {
             self.flash(CONTINUATION_SETTLING.into());
             return Err(CONTINUATION_SETTLING);
         }
@@ -325,13 +370,18 @@ impl App {
             .into(),
         );
         let answered = match (sent, answer.try_recv()) {
-            (Ok(()), Ok(answered)) => answered,
-            _ => Err(ControlError::Failed(CONTINUATION_UNAVAILABLE.into())),
+            (Ok(()), Err(TryRecvError::Empty)) => None,
+            (Ok(()), Ok(answered)) => Some(answered),
+            _ => Some(Err(unavailable())),
         };
-        let (call_id, outcome) = match answered.map(|receipt| receipt.state) {
-            Ok(TaskGuideState::Continuing { call_id, outcome }) => (call_id, outcome),
-            Ok(_) => return Ok(()),
-            Err(error) => {
+        let admission = match answered.map(continuing) {
+            None => Admission::Guiding(answer),
+            Some(Ok(Some(admission))) => admission,
+            Some(Ok(None)) => {
+                self.drop_sent_draft(task_id, &sub.draft);
+                return Ok(());
+            }
+            Some(Err(error)) => {
                 self.flash(error.to_string());
                 return Err(CONTINUATION_UNAVAILABLE);
             }
@@ -340,12 +390,48 @@ impl App {
             session: self.state.session.id,
             epoch: self.background_delivery.fence.epoch(),
             task,
-            request_id: call_id,
             prompt: sub.text,
             draft: sub.draft,
-            outcome,
+            admission,
         });
         Ok(())
+    }
+
+    /// Takes up the session's answer to the guide a continuation still waits on.
+    fn guide_answered(&mut self, answered: Result<TaskGuideReceipt, ControlError>) -> Dirty {
+        match continuing(answered) {
+            Ok(Some(admission)) => {
+                if let Some(pending) = &mut self.task_continuation {
+                    pending.admission = admission;
+                }
+            }
+            Ok(None) => {
+                if let Some(pending) = self.task_continuation.take() {
+                    self.drop_sent_draft(&pending.task.task_id, &pending.draft);
+                }
+            }
+            Err(error) => {
+                self.task_continuation = None;
+                self.flash(error.to_string());
+            }
+        }
+        Dirty::YES
+    }
+
+    fn poll_guide_answer(&mut self) -> Dirty {
+        let Some(TaskContinuation {
+            admission: Admission::Guiding(answer),
+            ..
+        }) = &self.task_continuation
+        else {
+            return Dirty::NO;
+        };
+        let answered = match answer.try_recv() {
+            Ok(answered) => answered,
+            Err(TryRecvError::Empty) => return Dirty::NO,
+            Err(TryRecvError::Disconnected) => Err(unavailable()),
+        };
+        self.guide_answered(answered)
     }
 
     pub(super) fn task_continuation_prompt(&self, task: &TaskCard) -> Option<String> {
@@ -355,31 +441,41 @@ impl App {
                 pending.session == self.state.session.id
                     && pending.task.generation == task.generation
                     && pending.task.task_id == task.task_id
-                    && pending.request_id == task.call_id
+                    && match &pending.admission {
+                        Admission::Guiding(_) => task.invocation_id != pending.task.invocation_id,
+                        admission => admission.request_id() == Some(task.call_id.as_str()),
+                    }
             })
             .map(|pending| pending.prompt.clone())
     }
 
     pub(super) fn poll_task_continuation(&mut self) -> Dirty {
+        let guided = self.poll_guide_answer();
         let Some(result) =
             self.task_continuation
                 .as_ref()
-                .and_then(|pending| match pending.outcome.try_recv() {
-                    Ok(result) => Some(result),
-                    Err(flume::TryRecvError::Empty) => None,
-                    Err(flume::TryRecvError::Disconnected) => {
-                        Some(Err(CONTINUATION_UNAVAILABLE.into()))
-                    }
+                .and_then(|pending| match &pending.admission {
+                    Admission::Guiding(_) => None,
+                    Admission::Continuing { outcome, .. } => match outcome.try_recv() {
+                        Ok(result) => Some(result),
+                        Err(TryRecvError::Empty) => None,
+                        Err(TryRecvError::Disconnected) => {
+                            Some(Err(CONTINUATION_UNAVAILABLE.into()))
+                        }
+                    },
+                    Admission::Admitted { task, .. } => Some(Ok(TaskCard::clone(task))),
                 })
         else {
-            return Dirty::NO;
+            return guided;
         };
         self.settle_task_continuation(result)
     }
 
     /// Takes the pending continuation's admission `result` up: a continued
     /// run gets its chat and drops the draft that started it, a refusal
-    /// flashes. Either way another continuation may start.
+    /// flashes. Either way another continuation may start. A run the tab does
+    /// not list yet keeps the continuation until the tab lists it, unless the
+    /// task moved on to another run first.
     fn settle_task_continuation(&mut self, result: Result<TaskCard, String>) -> Dirty {
         let Some(pending) = self.task_continuation.take() else {
             return Dirty::NO;
@@ -393,24 +489,30 @@ impl App {
         }
         match result {
             Ok(task) => {
-                if !self.task_history_cards().iter().any(|current| {
-                    current.task_id == task.task_id && current.invocation_id == task.invocation_id
-                }) {
+                let listed = self.task_history_cards();
+                let mut runs = listed
+                    .iter()
+                    .filter(|current| current.task_id == task.task_id);
+                if !runs
+                    .clone()
+                    .any(|current| current.invocation_id == task.invocation_id)
+                {
+                    if runs.all(|current| current.invocation_id == pending.task.invocation_id)
+                        && let Some(request_id) = pending.admission.request_id()
+                    {
+                        let request_id = request_id.to_owned();
+                        self.task_continuation = Some(TaskContinuation {
+                            admission: Admission::Admitted {
+                                request_id,
+                                task: Box::new(task),
+                            },
+                            ..pending
+                        });
+                        return Dirty::NO;
+                    }
                     return Dirty::YES;
                 }
-                if self.subagent_input_task.as_deref() == Some(&task.task_id) {
-                    if self.subagent_input_box.draft() == pending.draft
-                        && self.subagent_input_box.pending_images().is_empty()
-                    {
-                        self.subagent_input_box.discard();
-                    }
-                } else if let Some(state) = self.subagent_drafts.remove(&task.task_id) {
-                    let (draft, images) = state.into_parts();
-                    if draft != pending.draft || !images.is_empty() {
-                        self.subagent_drafts
-                            .insert(task.task_id.clone(), InputState::new(draft, images));
-                    }
-                }
+                self.drop_sent_draft(&task.task_id, &pending.draft);
                 if !self.chats.iter().any(|chat| {
                     chat.task_id().is_some_and(|id| id.as_ref() == task.task_id)
                         && chat
@@ -446,17 +548,60 @@ impl App {
         Dirty::YES
     }
 
+    /// Drops `sent` from the composer of `task_id` once it reached the task, unless the draft
+    /// changed since.
+    fn drop_sent_draft(&mut self, task_id: &str, sent: &InputDraft) {
+        if self.subagent_input_task.as_deref() == Some(task_id) {
+            if self.subagent_input_box.draft() == *sent
+                && self.subagent_input_box.pending_images().is_empty()
+            {
+                self.subagent_input_box.discard();
+            }
+        } else if let Some(state) = self.subagent_drafts.remove(task_id) {
+            let (draft, images) = state.into_parts();
+            if draft != *sent || !images.is_empty() {
+                self.subagent_drafts
+                    .insert(task_id.to_owned(), InputState::new(draft, images));
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(super) async fn flush_task_continuation(&mut self) {
-        let Some(pending) = &self.task_continuation else {
+        if let Some(TaskContinuation {
+            admission: Admission::Guiding(answer),
+            ..
+        }) = &self.task_continuation
+        {
+            let answered = answer.recv_async().await.unwrap_or(Err(unavailable()));
+            let _ = self.guide_answered(answered);
+        }
+        let Some(TaskContinuation {
+            admission: Admission::Continuing { outcome, .. },
+            ..
+        }) = &self.task_continuation
+        else {
             return;
         };
-        let result = pending
-            .outcome
+        let result = outcome
             .recv()
             .await
             .unwrap_or_else(|_| Err(CONTINUATION_UNAVAILABLE.into()));
         let _ = self.settle_task_continuation(result);
+        while let Some(tasks) = self.session_tasks().map(SessionTasks::held)
+            && matches!(
+                &self.task_continuation,
+                Some(TaskContinuation {
+                    admission: Admission::Admitted { .. },
+                    ..
+                })
+            )
+        {
+            let changed = tasks.listen();
+            if self.poll_task_continuation() == Dirty::NO {
+                changed.await;
+            }
+        }
     }
 
     #[cfg(test)]

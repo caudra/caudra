@@ -1,4 +1,5 @@
 use super::automation_runtime::LinkedAutomations;
+use super::remote_tasks::Following;
 use super::{AUTH_REQUEST, pending_answer};
 use std::cell::RefCell;
 use std::fs::{self, Permissions};
@@ -11,7 +12,7 @@ use std::time::Duration;
 
 use caudra_agent::background::{BackgroundTasks, ShellJobMetadata};
 use caudra_agent::headless::PickHold;
-use caudra_agent::native::QueueAsk;
+use caudra_agent::native::{QueueAsk, RemoteTasks, WireTaskSections};
 use caudra_agent::restart::NUDGE_OPEN;
 use caudra_agent::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotRequest, ContinuationOutcome,
@@ -112,6 +113,8 @@ const NEXT_TASK_DRAFT: &str = "Keep this newer guidance.";
 const ADMISSION_FAILED: &str = "The continued task could not start.";
 const HELD_CALL: &str = "held-continuation";
 const ONE_CONTINUATION: &str = "the test admits one continuation";
+const NOT_CONTINUED: &str = "guidance to a failed task continues it";
+const DRAFT_KEPT: &str = "a continued run the tab lists late still drops the draft that started it";
 const RESUME_MAX_AGE_HOURS: u64 = 24;
 const RESUMED_HEADING: &str = "# Resumed after interruption: main turn";
 const RESUMED_ONCE: &str =
@@ -433,6 +436,21 @@ impl Fixture {
         let _ = self.app.reconcile_tasks();
         assert!(!self.app.subagent_steers.contains_key(&task.task_id));
         background.resident_status(&task.task_id).unwrap()
+    }
+
+    /// Reads the session's events until the tab took one of the run `call_id`.
+    async fn read_run(&mut self, call_id: &str) {
+        loop {
+            let envelope = self.handles.agent_rx.recv_async().await.unwrap();
+            let run = envelope
+                .subagent
+                .as_ref()
+                .is_some_and(|info| info.parent_tool_use_id == call_id);
+            self.app.update(Msg::Agent(Box::new(envelope)));
+            if run {
+                return;
+            }
+        }
     }
 
     async fn drain_parent(&mut self) {
@@ -4054,24 +4072,20 @@ fn failed_background_task_composer_continues_same_history(
                 .first_text_content()
                 .is_some_and(|text| text.starts_with(RETRY_TASK))
         }));
-        if events_first {
-            while !fixture.app.subagent_steers.contains_key(&task.task_id) {
-                let envelope = fixture.handles.agent_rx.recv_async().await.unwrap();
-                fixture.app.update(Msg::Agent(Box::new(envelope)));
-            }
-        }
-        fixture.app.flush_task_continuation().await;
-        while !fixture.app.subagent_steers.contains_key(&task.task_id) {
-            let envelope = fixture.handles.agent_rx.recv_async().await.unwrap();
-            fixture.app.update(Msg::Agent(Box::new(envelope)));
-        }
-        assert!(fixture.app.subagent_input_box.is_empty());
-        assert_eq!(fixture.app.active_chat, chat_index);
-        assert_eq!(fixture.app.chats[0].message_count(), parent_messages);
         let resumed = fixture
             .runtime_tasks()
             .resident_status(&task.task_id)
             .unwrap();
+        if events_first {
+            fixture.read_run(&resumed.call_id).await;
+        }
+        fixture.app.flush_task_continuation().await;
+        if !events_first {
+            fixture.read_run(&resumed.call_id).await;
+        }
+        assert!(fixture.app.subagent_input_box.is_empty());
+        assert_eq!(fixture.app.active_chat, chat_index);
+        assert_eq!(fixture.app.chats[0].message_count(), parent_messages);
         assert_ne!(resumed.invocation_id, task.invocation_id);
         assert_ne!(resumed.call_id, task.call_id);
         let chat = &fixture.app.chats[chat_index];
@@ -4086,18 +4100,29 @@ fn failed_background_task_composer_continues_same_history(
                 .count(),
             1
         );
-        assert!(fixture.app.subagent_steers.contains_key(&task.task_id));
         fixture
             .app
             .subagent_input_box
             .set_input(NEXT_TASK_DRAFT.into());
         fixture.app.update(Msg::Key(super::key(KeyCode::Enter)));
-        assert_eq!(
-            fixture.app.subagent_steers[&task.task_id].entries()[0].text,
-            NEXT_TASK_DRAFT
-        );
+        fixture.app.flush_task_continuation().await;
+        assert!(fixture.app.subagent_input_box.is_empty());
         assert!(fixture.requests.is_empty());
-        drop(request);
+        request
+            .reply
+            .send(response(
+                ContentBlock::ToolUse {
+                    id: STEERED_CALL.into(),
+                    name: MISSING_TOOL.into(),
+                    input: json!({}),
+                    thought_signature: None,
+                },
+                StopReason::ToolUse,
+            ))
+            .unwrap();
+        let guided = fixture.requests.recv_async().await.unwrap();
+        assert!(mentions(&guided, NEXT_TASK_DRAFT));
+        drop(guided);
         fixture.close().await;
     }));
 }
@@ -4136,32 +4161,91 @@ fn task_continuation_admission_does_not_overwrite_newer_input(change_focus: bool
     }));
 }
 
-/// The tab's runtime, but for a continuation, which it admits at once
-/// and whose outcome the test hands over.
-struct HeldContinuation {
+/// The tab's runtime, but for guidance to a task, which `guide` answers.
+struct GuideHook {
     runtime: Arc<dyn SessionControl>,
-    outcome: Mutex<Option<ContinuationOutcome>>,
+    guide: Box<dyn Fn(SessionCommand) + Send + Sync>,
 }
 
-impl RunControl for HeldContinuation {
+impl GuideHook {
+    /// Admits a continuation at once, under an outcome the test hands over.
+    fn held(runtime: Arc<dyn SessionControl>, outcome: ContinuationOutcome) -> Self {
+        let outcome = Mutex::new(Some(outcome));
+        Self {
+            runtime,
+            guide: Box::new(move |command| {
+                if let SessionCommand::GuideTask { task_id, reply, .. } = command {
+                    let outcome = outcome.lock().unwrap().take().expect(ONE_CONTINUATION);
+                    reply.send(Ok(TaskGuideReceipt {
+                        task_id,
+                        state: TaskGuideState::Continuing {
+                            call_id: HELD_CALL.into(),
+                            outcome,
+                        },
+                    }));
+                }
+            }),
+        }
+    }
+
+    /// Guides the task through `runtime`, and hands the test the tab's reply with the
+    /// runtime's answer, for the test to deliver.
+    fn relayed(runtime: Arc<dyn SessionControl>, relay: flume::Sender<RelayedGuide>) -> Self {
+        let guided = Arc::clone(&runtime);
+        Self {
+            runtime,
+            guide: Box::new(move |command| {
+                if let SessionCommand::GuideTask {
+                    task_id,
+                    message,
+                    interrupt,
+                    reply,
+                } = command
+                {
+                    let (forwarded, answer) = ControlReply::channel();
+                    guided
+                        .request(
+                            SessionCommand::GuideTask {
+                                task_id,
+                                message,
+                                interrupt,
+                                reply: forwarded,
+                            }
+                            .into(),
+                        )
+                        .unwrap();
+                    relay.send((reply, answer)).unwrap();
+                }
+            }),
+        }
+    }
+}
+
+/// The tab's reply to a guide, and the runtime's answer to it.
+type RelayedGuide = (
+    ControlReply<TaskGuideReceipt>,
+    flume::Receiver<Result<TaskGuideReceipt, ControlError>>,
+);
+
+impl RunControl for GuideHook {
     fn run_command(&self, command: AgentCommand) -> Result<(), ControlError> {
         self.runtime.run_command(command)
     }
 }
 
-impl TaskControl for HeldContinuation {
+impl TaskControl for GuideHook {
     fn task_control(&self, target: TaskTarget, operation: TaskOperation) -> TaskFuture {
         self.runtime.task_control(target, operation)
     }
 }
 
-impl WorkflowControl for HeldContinuation {
+impl WorkflowControl for GuideHook {
     fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
         self.runtime.workflow_control(request)
     }
 }
 
-impl AutomationControl for HeldContinuation {
+impl AutomationControl for GuideHook {
     fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
         self.runtime.automation_control(request)
     }
@@ -4171,25 +4255,19 @@ impl AutomationControl for HeldContinuation {
     }
 }
 
-impl SessionControl for HeldContinuation {
+impl SessionControl for GuideHook {
     fn capabilities(&self) -> ControlCapabilities {
         self.runtime.capabilities()
     }
 
     fn request(&self, request: SessionRequest) -> Result<(), ControlError> {
-        let SessionRequest::Command(SessionCommand::GuideTask { task_id, reply, .. }) = request
-        else {
-            return self.runtime.request(request);
-        };
-        let outcome = self.outcome.lock().unwrap().take().expect(ONE_CONTINUATION);
-        reply.send(Ok(TaskGuideReceipt {
-            task_id,
-            state: TaskGuideState::Continuing {
-                call_id: HELD_CALL.into(),
-                outcome,
-            },
-        }));
-        Ok(())
+        match request {
+            SessionRequest::Command(command @ SessionCommand::GuideTask { .. }) => {
+                (self.guide)(command);
+                Ok(())
+            }
+            request => self.runtime.request(request),
+        }
     }
 }
 
@@ -4203,10 +4281,10 @@ fn a_continuation_that_never_starts_flashes_and_frees_the_composer(
         let mut fixture = Fixture::after_final().await;
         fixture.fail_child().await;
         let (sender, outcome) = ContinuationOutcome::channel();
-        fixture.app.session_runtime = Some(Arc::new(HeldContinuation {
-            runtime: fixture.app.session_runtime.clone().unwrap(),
-            outcome: Mutex::new(Some(outcome)),
-        }));
+        fixture.app.session_runtime = Some(Arc::new(GuideHook::held(
+            fixture.app.session_runtime.clone().unwrap(),
+            outcome,
+        )));
         fixture.app.subagent_input_box.set_input(RETRY_TASK.into());
         fixture.app.update(Msg::Key(super::key(KeyCode::Enter)));
         let _ = fixture.app.poll_task_continuation();
@@ -4222,6 +4300,65 @@ fn a_continuation_that_never_starts_flashes_and_frees_the_composer(
         assert!(fixture.app.task_continuation.is_none());
         assert_eq!(fixture.app.subagent_input_box.draft().text, RETRY_TASK);
         assert!(fixture.requests.is_empty());
+        fixture.close().await;
+    }));
+}
+
+/// A joined tab's host answers a continuation over the link ahead of the task frames that list
+/// the continued run. The test lists the session's tasks for the tab itself, and delivers the
+/// answer first.
+#[test]
+fn a_continuation_answered_before_its_run_is_listed_settles_once_it_is() {
+    smol::block_on(bounded(async {
+        let mut fixture = Fixture::after_final().await;
+        let task = fixture.fail_child().await;
+        let host = fixture.runtime_tasks();
+        let listed = RemoteTasks::new(
+            fixture.app.state.session.id,
+            Arc::new(Following(flume::unbounded().0)),
+            WireTaskSections::of(&host),
+        );
+        fixture.app.background = None;
+        fixture.app.remote_tasks = Some(listed.clone());
+        let (relay, relayed) = flume::unbounded();
+        fixture.app.session_runtime = Some(Arc::new(GuideHook::relayed(
+            fixture.app.session_runtime.clone().unwrap(),
+            relay,
+        )));
+        fixture.app.subagent_input_box.set_input(RETRY_TASK.into());
+        fixture.app.update(Msg::Key(super::key(KeyCode::Enter)));
+
+        let (reply, answer) = relayed.recv_async().await.unwrap();
+        let receipt = answer.recv_async().await.unwrap().unwrap();
+        let TaskGuideState::Continuing { call_id, outcome } = receipt.state else {
+            panic!("{NOT_CONTINUED}");
+        };
+        let continued = outcome.recv().await.unwrap().unwrap();
+        let (admit, admitted) = ContinuationOutcome::channel();
+        reply.send(Ok(TaskGuideReceipt {
+            task_id: task.task_id.clone(),
+            state: TaskGuideState::Continuing {
+                call_id,
+                outcome: admitted,
+            },
+        }));
+        admit.send(Ok(continued.clone())).unwrap();
+        let _ = fixture.app.poll_task_continuation();
+        let _ = fixture.app.poll_task_continuation();
+        assert_eq!(fixture.app.subagent_input_box.draft().text, RETRY_TASK);
+
+        let request = fixture.requests.recv_async().await.unwrap();
+        listed.mirror(WireTaskSections::of(&host));
+        let _ = fixture.app.poll_task_continuation();
+
+        assert!(fixture.app.subagent_input_box.is_empty(), "{DRAFT_KEPT}");
+        assert!(fixture.app.chats.iter().any(|chat| {
+            chat.task_id().is_some_and(|id| id.as_ref() == task.task_id)
+                && chat
+                    .parent_tool_use_id()
+                    .is_some_and(|id| id.as_ref() == continued.call_id)
+        }));
+        drop(request);
         fixture.close().await;
     }));
 }
@@ -4342,6 +4479,14 @@ fn nonfailed_background_task_does_not_keep_a_continuation_composer(cancelled: bo
         while let Ok(envelope) = fixture.handles.agent_rx.try_recv() {
             fixture.app.update(Msg::Agent(Box::new(envelope)));
         }
+        copy_holds(fixture.app.runtime_in_process, || {
+            fixture
+                .app
+                .session_tasks()
+                .and_then(|tasks| tasks.resident_status(&task.task_id))
+                .is_some_and(|shown| !shown.active())
+        })
+        .await;
         let _ = fixture.app.reconcile_tasks();
         assert!(!fixture.app.composer_is_visible());
         assert!(!fixture.app.composer_is_interactive());
