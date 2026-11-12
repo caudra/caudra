@@ -1,6 +1,6 @@
 import { useMemo } from "react"
 
-import { activeTab, worktreeKey, worktreeRef, type WorktreeRef } from "@/center/model"
+import { activeTab, isWorktreeTab, worktreeKey, worktreeRef, type WorktreeRef } from "@/center/model"
 import { nodeOf, type NodeId } from "@/lib/node"
 import type { Worktree } from "@/projects/api"
 import { usePanel } from "@/router"
@@ -62,11 +62,24 @@ export function caudraKind(state: AppState, ref: WorktreeRef): CaudraKind | null
   return state.caudraMounts[worktreeKey(ref)]?.kind ?? null
 }
 
+function shownTabOf(state: AppState, tree: Worktree) {
+  const tab = state.center.tabs[activeTab(state.center)]
+  return tab && isWorktreeTab(tab) && worktreeKey(tab) === keyOf(tree) ? tab : null
+}
+
 /** The file the shown tab holds, while it is a file of `tree`. */
 export function useShownFile(tree: Worktree): string | null {
   return useApp(state => {
-    const tab = state.center.tabs[activeTab(state.center)]
-    return tab?.kind === "file" && worktreeKey(tab) === keyOf(tree) ? tab.path : null
+    const tab = shownTabOf(state, tree)
+    return tab?.kind === "file" ? tab.path : null
+  })
+}
+
+/** The commit the shown tab holds, while it is a commit of `tree`. */
+export function useShownCommit(tree: Worktree): string | null {
+  return useApp(state => {
+    const tab = shownTabOf(state, tree)
+    return tab?.kind === "commit" ? tab.id : null
   })
 }
 

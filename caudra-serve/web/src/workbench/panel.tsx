@@ -83,7 +83,7 @@ function WorktreePanel({ hosted }: { hosted: HostedWorkbench }) {
           : <FileTree hosted={hosted} current={shownFile} shown={panel === "files"} />}
       </WithOpenEditors>
     </div>
-    <div className={panel === "changes" ? "flex min-h-0 flex-1 flex-col" : "hidden"}><SourceControl hosted={hosted} /></div>
+    <div className={panel === "changes" ? "flex min-h-0 flex-1 flex-col" : "hidden"}><SourceControl hosted={hosted} shown={panel === "changes"} /></div>
     {picker && <Suspense fallback={null}><Picker kind={picker.kind} link={picker.link} close={() => setPicker(null)} /></Suspense>}
   </>
 }

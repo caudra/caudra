@@ -9,7 +9,7 @@ import type { HostedWorkbench } from "../../editors"
 import { errorMessage } from "../../model"
 import { useOpenInTab } from "../../open"
 import type { GitRefs, GraphQuery, RangeFiles } from "../../schema"
-import { worktreeRefOf } from "../../use-worktree"
+import { useShownCommit, worktreeRefOf } from "../../use-worktree"
 import { FileViewAction, GRAPH_VIEW, useFileView, viewLabel } from "../file-view"
 import { changeRows, syncState, toggled, type ChangeRow } from "../model"
 import { Action, Section } from "../parts"
@@ -19,7 +19,7 @@ import { changesetFiles, changesetOf, commitActions, fileCommands, type Changese
 import { laneLines, LANE_WIDTH, ROW_HEIGHT, type RowGraph } from "./lanes"
 import { CommitFileRow, CommitFolderRow, CommitRow, FILE_INDENT, GRAPH_ROW, inHoverCard, Lanes, ShallowNotice, type LaneLines } from "./row"
 import { AUTO_SOURCE, SourceMenu } from "./source-menu"
-import { itemGraph, OVERSCAN, useGraph, type GraphCommit, type GraphItem } from "./use-graph"
+import { itemGraph, OVERSCAN, useGraph, useSeek, type GraphCommit, type GraphItem } from "./use-graph"
 
 type Detail = RangeFiles | { error: string }
 type Line =
@@ -28,15 +28,34 @@ type Line =
   | { kind: "note"; key: string; text: string; lanes: LaneLines }
   | { kind: "loading"; key: string }
 
+type GraphSectionProps = { hosted: HostedWorkbench; git: GitRunner; refs: GitRefs | null; shown: boolean; open: boolean; toggle: () => void; className?: string }
+
 /** The commit graph: HEAD and its upstream, every branch, or one ref. A
  * click on a commit, or on the incoming or outgoing changes, lists its files
- * below it, and a click on a file opens its change there. */
-export function GraphSection({ hosted, git, refs, open, toggle, className }: { hosted: HostedWorkbench; git: GitRunner; refs: GitRefs | null; open: boolean; toggle: () => void; className?: string }) {
+ * below it, and a click on a file opens its change there. The commit the
+ * shown tab holds is highlighted, and each time another shows, the graph
+ * lists its files and scrolls to it once `shown` and `open`, closing the
+ * commit it opened for the one before. */
+export function GraphSection({ hosted, git, refs, shown, open, toggle, className }: GraphSectionProps) {
   const { client, workbench, worktree } = hosted
   const openInTab = useOpenInTab()
   const [query, setQuery] = useState<GraphQuery>(AUTO_SOURCE)
   const graph = useGraph(client, query, `${workbench.batch.moved}:${git.generation}`)
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set())
+  const current = useShownCommit(worktree)
+  const [seen, setSeen] = useState<string | null>(null)
+  const [revealing, setRevealing] = useState<string | null>(null)
+  const [opened, setOpened] = useState<string | null>(null)
+  if (current !== seen) {
+    setSeen(current)
+    if (current !== null) {
+      setRevealing(current)
+      if (opened !== null && opened !== current) {
+        setExpanded(previous => new Set([...previous].filter(key => key !== opened)))
+        setOpened(null)
+      }
+    }
+  }
   const [details, setDetails] = useState<Record<string, Detail>>({})
   const [closed, setClosed] = useState<Record<string, ReadonlySet<string>>>({})
   const [tree, setTree] = useFileView(GRAPH_VIEW)
@@ -59,6 +78,7 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
   const toggleChangeset = (changeset: Changeset) => {
     loadDetail(changeset)
     setExpanded(previous => toggled(previous, changeset.key))
+    if (changeset.key === opened) setOpened(null)
   }
   const graphs = useMemo(() => graph.items.map(itemGraph), [graph.items])
   const lines = useMemo(() => {
@@ -86,10 +106,28 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
   const present = useInWorktree(workbench, useMemo(() => lines.flatMap(line => line.kind === "change" && line.row.kind === "file" ? [line.row.path] : []), [lines]))
 
   const virtualizer = useVirtualizer({ count: lines.length, getScrollElement: () => scroll.current, estimateSize: () => ROW_HEIGHT, overscan: OVERSCAN, getItemKey: index => lines[index]!.key })
-  const shown = virtualizer.getVirtualItems()
-  const last = shown.at(-1)?.index ?? -1
+  const rendered = virtualizer.getVirtualItems()
+  const last = rendered.at(-1)?.index ?? -1
   const { more } = graph
-  useEffect(() => { if (open && last >= 0 && last >= lines.length - shown.length * 2) more() }, [open, last, lines.length, shown.length, more])
+  useEffect(() => { if (open && last >= 0 && last >= lines.length - rendered.length * 2) more() }, [open, last, lines.length, rendered.length, more])
+
+  const visible = shown && open
+  const revealIndex = revealing === null ? -1 : lines.findIndex(line => line.kind === "commit" && line.item.commit?.id === revealing)
+  const exhausted = useSeek(visible && revealing !== null && revealIndex < 0 ? `reveal:${revealing}` : null, graph)
+  useEffect(() => {
+    if (!visible || revealing === null) return
+    const line = lines[revealIndex]
+    if (line?.kind === "commit") {
+      const { changeset } = line
+      if (changeset && !expanded.has(changeset.key)) {
+        loadDetail(changeset)
+        setExpanded(previous => new Set(previous).add(changeset.key))
+        setOpened(changeset.key)
+      }
+      virtualizer.scrollToIndex(revealIndex, { align: "center" })
+      setRevealing(null)
+    } else if (exhausted) setRevealing(null)
+  })
 
   const toggleFolder = (changeset: string, path: string) => setClosed(previous => ({ ...previous, [changeset]: toggled(previous[changeset] ?? new Set(), path) }))
   useEffect(() => {
@@ -127,11 +165,11 @@ export function GraphSection({ hosted, git, refs, open, toggle, className }: { h
       {graph.loading && graph.items.length === 0 && <p className="wb-empty">Loading history…</p>}
       {!graph.loading && !graph.error && graph.items.length === 0 && <p className="wb-empty">No commits yet.</p>}
       <div role="tree" aria-label="Commit graph" className="relative" style={{ height: virtualizer.getTotalSize() }}>
-        {shown.map(virtual => {
+        {rendered.map(virtual => {
           const line = lines[virtual.index]!
           return <div key={line.key} className="absolute left-0 w-full" style={{ top: virtual.start, height: ROW_HEIGHT }}>
             {line.kind === "commit" ? <CommitRow item={line.item} graph={line.graph} label={markerLabel(line.item)}
-              expanded={line.changeset ? expanded.has(line.changeset.key) : undefined} toggle={line.changeset ? () => toggleChangeset(line.changeset!) : undefined}
+              expanded={line.changeset ? expanded.has(line.changeset.key) : undefined} current={line.item.commit?.id === current} toggle={line.changeset ? () => toggleChangeset(line.changeset!) : undefined}
               card={!!line.item.commit && card === line.item.commit.id} setCard={line.item.commit ? cardFor(line.item.commit.id) : undefined}
               detail={line.changeset ? detailOf(details[line.changeset.key]) : undefined} loadDetail={() => { if (line.changeset) loadDetail(line.changeset) }}
               actions={line.item.commit ? lineActions(line.item.commit) : undefined} />

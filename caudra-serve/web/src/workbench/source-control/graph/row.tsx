@@ -35,6 +35,9 @@ const GRAPH_ROW_GAP = 6
 /** How far an expanded commit's files start past its lanes, in pixels. */
 export const FILE_INDENT = 12
 const TREE_ROW = cn(GRAPH_ROW, "h-[22px] cursor-default outline-none focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring")
+/** The selected commit's tint, as `--row-bg`, in the graph tab and in the panel's graph. */
+export const SELECTED = "[--row-bg:color-mix(in_oklab,var(--graph-current)_20%,var(--background))]"
+const CURRENT_ROW = cn(SELECTED, "bg-(--row-bg) [--graph-halo:var(--row-bg)]")
 
 export type LaneLines = { width: number; paths: GraphPath[] }
 
@@ -118,6 +121,8 @@ type CommitRowProps = {
   graph: RowGraph
   label?: string
   expanded?: boolean
+  /** Whether the shown tab holds this commit. */
+  current?: boolean
   toggle?: () => void
   detail?: RangeFiles
   loadDetail: () => void
@@ -134,11 +139,11 @@ export function inHoverCard(target: EventTarget | null): boolean {
 
 /** A commit, or the incoming or outgoing changes, on the graph. A commit
  * shows its details on hover and its commands on right-click. */
-export function CommitRow({ item: { row, commit }, graph, label, expanded, toggle, detail, loadDetail, actions, card, setCard }: CommitRowProps) {
+export function CommitRow({ item: { row, commit }, graph, label, expanded, current, toggle, detail, loadDetail, actions, card, setCard }: CommitRowProps) {
   const color = paint(row.color)
   const summary = commit?.summary ?? label
-  const line = <div role="treeitem" aria-level={1} aria-expanded={expanded} aria-label={summary} tabIndex={toggle ? 0 : -1} data-commit={commit?.id}
-    className={cn(TREE_ROW, expanded && "bg-accent/60")}
+  const line = <div role="treeitem" aria-level={1} aria-expanded={expanded} aria-current={current || undefined} aria-label={summary} tabIndex={toggle ? 0 : -1} data-commit={commit?.id}
+    className={cn(TREE_ROW, current ? CURRENT_ROW : expanded && "bg-accent/60")}
     onClick={toggle} onKeyDown={event => { if (toggle && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); toggle() } }}>
     <Lanes {...graph} />
     {commit ? <span className="flex min-w-0 flex-1 items-center gap-1.5">

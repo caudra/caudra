@@ -28,7 +28,7 @@ import { changesetOf, commitActions, fileCommands } from "../graph/actions"
 import { ROW_HEIGHT } from "../graph/lanes"
 import { ShallowNotice } from "../graph/row"
 import { AUTO_SOURCE, SourceMenu, sourceLabel } from "../graph/source-menu"
-import { itemGraph, MAX_SEEK_PAGES, OVERSCAN, useGraph, type GraphItem } from "../graph/use-graph"
+import { itemGraph, OVERSCAN, useGraph, useSeek, type GraphItem } from "../graph/use-graph"
 import { readColumns, writeColumns, type ColumnSettings } from "./columns"
 import { DetailPane, useChangesetFiles } from "./detail"
 import { matchPosition, searchMatches, stepMatch, type Search } from "./search"
@@ -46,20 +46,6 @@ export default function GraphTab({ id, tab }: GraphTabProps) {
 }
 
 const itemKey = ({ commit, row }: GraphItem) => commit?.id ?? row.kind
-
-/** Reads further pages while `seeking` names something the loaded rows lack,
- * up to `MAX_SEEK_PAGES` for each thing sought. */
-function useSeek(seeking: string | null, graph: ReturnType<typeof useGraph>) {
-  const [seek, setSeek] = useState({ key: "", pages: 0 })
-  const pages = seek.key === seeking ? seek.pages : 0
-  const { loading, next, more } = graph
-  useEffect(() => {
-    if (seeking === null || loading || next === null || pages >= MAX_SEEK_PAGES) return
-    setSeek({ key: seeking, pages: pages + 1 })
-    more()
-  }, [seeking, loading, next, more, pages])
-  return seeking !== null && (next === null || pages >= MAX_SEEK_PAGES) && !loading
-}
 
 function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const { client, workbench, worktree } = hosted

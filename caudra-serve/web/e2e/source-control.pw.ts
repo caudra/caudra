@@ -299,6 +299,17 @@ test("a commit opens in a tab of its own, with every file's diff, its parents an
   const header = page.locator('header[aria-label="Commit"]').filter({ visible: true })
   await expect(header).toContainText(head)
   const mergeTab = page.getByTestId("commit-tab").filter({ hasText: MERGE })
+  const sidebarGraph = page.getByRole("tree", { name: "Commit graph", exact: true })
+  const sidebarRow = (name: string) => sidebarGraph.getByRole("treeitem", { name, exact: true })
+  const followed = async (shown: string, gone?: string) => {
+    if (info.project.use.isMobile) return
+    await expect(sidebarRow(shown)).toHaveAttribute("aria-current", "true")
+    await expect(sidebarRow(shown)).toHaveAttribute("aria-expanded", "true")
+    await expect(sidebarRow(shown)).toBeInViewport()
+    if (gone) await expect(sidebarRow(gone)).toHaveAttribute("aria-expanded", "false")
+    expect(await sidebarGraph.evaluate(tree => tree.contains(document.activeElement))).toBe(false)
+  }
+  await followed(TWO_FILES)
   const stepsTo = async (button: string, step: () => Promise<void>, shown: typeof commitTab, gone: typeof commitTab) => {
     await expect(header.getByRole("button", { name: button, exact: true })).toBeEnabled()
     await step()
@@ -307,7 +318,9 @@ test("a commit opens in a tab of its own, with every file's diff, its parents an
   }
   await stepsTo(OLDER, () => page.keyboard.press("ArrowRight"), mergeTab, commitTab)
   await expect(header).toContainText(MERGE)
+  await followed(MERGE, TWO_FILES)
   await stepsTo(NEWER, () => page.keyboard.press("ArrowLeft"), commitTab, mergeTab)
+  await followed(TWO_FILES, MERGE)
   if (info.project.use.hasTouch) {
     const box = (await header.boundingBox())!
     const touch = await finger(page)

@@ -32,7 +32,7 @@ export function unmountAll() {
 export async function mountSourceControl(client: object, status: GitStatus, children: Record<string, Tree> = { "": { entries: [], truncated: false } }) {
   const workbench = { status, children, loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined, refresh: async () => undefined }
   const hosted = { worktree: { id: "w1", root: "/repo" }, client: { worktreeId: "w1", ...client }, workbench } as unknown as HostedWorkbench
-  return mountInApp(<SourceControl hosted={hosted} />)
+  return mountInApp(<SourceControl hosted={hosted} shown />)
 }
 
 /** Renders `node` with a store and a router at the page root, as the app does. */
