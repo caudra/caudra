@@ -190,6 +190,8 @@ pub enum UnsupportedControl {
     ClientSpend,
     #[error("read what the session's runtime holds")]
     Query,
+    #[error("change who sees the session")]
+    Privacy,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1011,6 +1013,13 @@ pub enum SessionCommand {
     /// Takes what a controller spent for the session outside its runs as the session's own
     /// side spend.
     ClientSpend(Box<ClientSpend>),
+    /// Hides the session from its host's other clients while `private`, as the tab that opened
+    /// it does with its own publication. Only a host serving the session across a link takes
+    /// it; the opener changes its publication itself.
+    SetPrivate {
+        private: bool,
+        reply: ControlReply<()>,
+    },
     /// Reads what the session's runtime holds, answered with the revision it read.
     Query {
         query: SessionQuery,
@@ -1278,6 +1287,7 @@ impl SessionCommand {
             Self::SaveClientState { .. } => UnsupportedControl::ClientState,
             Self::ClientSpend(_) => UnsupportedControl::ClientSpend,
             Self::Query { .. } => UnsupportedControl::Query,
+            Self::SetPrivate { .. } => UnsupportedControl::Privacy,
         }
     }
 
@@ -1310,6 +1320,7 @@ impl SessionCommand {
             | Self::Mcp { reply, .. }
             | Self::AutomationSignal { reply, .. }
             | Self::Vacate { reply, .. }
+            | Self::SetPrivate { reply, .. }
             | Self::SaveClientState { reply, .. } => reply.send(Err(error)),
             Self::Answer { reply, .. }
             | Self::PermissionAnswer { reply, .. }

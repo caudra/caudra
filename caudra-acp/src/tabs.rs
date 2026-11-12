@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use agent_client_protocol_schema::v1::{
     AgentResponse, Error as AcpError, ForkSessionRequest, NewSessionRequest, SessionId,
@@ -8,6 +8,7 @@ use caudra_agent::AgentMode;
 use caudra_agent::session::control::ForkedSession;
 use caudra_providers::provider::BoxFuture;
 use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::sessions::SessionLease;
 use flume::WeakSender;
 use serde_json::{Value, json};
 
@@ -99,6 +100,58 @@ impl Drop for Publication {
                 outbound: self.outbound.clone(),
             });
         }
+    }
+}
+
+/// Hides a session the host runs from its clients, or shows it again, for a controller across a
+/// link, as the tab that opened a session does with its publication.
+#[derive(Clone)]
+pub(crate) struct Privacy {
+    session: SessionId,
+    /// Kept weak, so a link that outlives the session keeps none of it.
+    lease: Weak<SessionLease>,
+    events: WeakSender<Incoming>,
+}
+
+impl Privacy {
+    pub(crate) fn of(state: &SessionState, events: WeakSender<Incoming>) -> Self {
+        Self {
+            session: state.id(),
+            lease: Arc::downgrade(&state.owner.lease()),
+            events,
+        }
+    }
+
+    /// Records `private` in the session's lease, then has the host hide the session from its
+    /// clients while it is private, else show it again.
+    pub(crate) async fn set(self, private: bool) -> Result<(), String> {
+        let lease = self
+            .lease
+            .upgrade()
+            .ok_or_else(|| PublishError::NotHosted.to_string())?;
+        if lease.is_private() != private {
+            smol::unblock(move || lease.set_private(private))
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        let (reply, applied) = flume::bounded(1);
+        let sent = self.events.upgrade().is_some_and(|events| {
+            events
+                .send(Incoming::Privacy {
+                    session: self.session,
+                    private,
+                    reply,
+                })
+                .is_ok()
+        });
+        if !sent {
+            return Err(PublishError::Closed.to_string());
+        }
+        applied
+            .recv_async()
+            .await
+            .unwrap_or(Err(PublishError::Closed))
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -229,6 +282,34 @@ impl Server {
         {
             state.tell_mode(mode);
         }
+    }
+
+    /// Hides `session` from the host's clients while `private`, telling each attached client it
+    /// closed as a dropped publication does, else shows it again. The links joined to it keep it.
+    pub(crate) fn set_private(
+        &mut self,
+        session: &SessionId,
+        private: bool,
+    ) -> Result<(), PublishError> {
+        let Some(SessionSlot::Active(state)) = self.sessions.get_mut(session) else {
+            return Err(PublishError::NotHosted);
+        };
+        if state.private == private {
+            return Ok(());
+        }
+        state.private = private;
+        if private {
+            state.outbound.close(withdrawn(session));
+            state.outbound.release();
+            state.outbound.end_activity();
+        } else if let Some(activity) = &self.activity
+            && (state.published || !matches!(self.ownership, SessionOwnership::Tabs(_)))
+        {
+            state
+                .outbound
+                .report_activity(session, Arc::clone(activity));
+        }
+        Ok(())
     }
 
     /// Hides the session of a dropped publication from the host's clients, which the

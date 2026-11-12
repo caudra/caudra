@@ -507,6 +507,11 @@ pub enum WireOperation {
     Automation {
         request: AutomationRequest,
     },
+    /// Hides the session from the host's other clients while `private`, or shows it again, as
+    /// the tab that opened it does with its own publication.
+    SetPrivate {
+        private: bool,
+    },
 }
 
 /// A chunk of a reference this link was sent, from `start`.

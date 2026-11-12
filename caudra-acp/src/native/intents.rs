@@ -28,6 +28,7 @@ use super::host::{HostIntents, Resolving};
 use super::rpc::{WireDocument, WirePrompt, WireTransition};
 use crate::policy::PolicySource;
 use crate::session::LiveMode;
+use crate::tabs::Privacy;
 
 /// Why a host refuses what only its own Lua runs, after the intent's name (S3).
 pub const NO_HOST_LUA: &str = "needs the host's Lua, and this host runs none";
@@ -77,6 +78,7 @@ pub(crate) struct NodeSession {
     pub(crate) registry: Arc<ToolRegistry>,
     pub(crate) mcp: Live<McpHandle>,
     pub(crate) lua: Option<Arc<dyn HostLua>>,
+    pub(crate) privacy: Privacy,
 }
 
 impl From<NodeSession> for NodeIntents {
@@ -320,6 +322,10 @@ impl HostIntents for NodeIntents {
             Some(_) => Box::pin(future::ready(Ok(false))),
             None => without_lua(BUFFER_ACTION_INTENT),
         }
+    }
+
+    fn set_private(&self, private: bool) -> Resolving<()> {
+        Box::pin(self.session.privacy.clone().set(private))
     }
 }
 

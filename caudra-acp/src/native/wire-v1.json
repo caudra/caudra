@@ -111,7 +111,8 @@
     { "type": "shell_stop", "execution_id": "exec-1" },
     { "type": "resume_interrupted" },
     { "type": "workflow", "request": { "kind": "start", "detail": { "name": "review", "args": {}, "agent_budget": 2 } } },
-    { "type": "automation", "request": { "kind": "arm", "detail": { "name": "watch", "args": {}, "origin": "manual" } } }
+    { "type": "automation", "request": { "kind": "arm", "detail": { "name": "watch", "args": {}, "origin": "manual" } } },
+    { "type": "set_private", "private": true }
   ],
   "WireRead": [
     { "type": "transcript", "reference": { "epoch": 1, "rewrite_generation": 0, "length": 2 }, "start": 0 },

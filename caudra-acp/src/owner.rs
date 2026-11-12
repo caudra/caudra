@@ -527,6 +527,10 @@ impl Owner {
         &self.handle.state_dir
     }
 
+    pub(crate) fn lease(&self) -> Arc<SessionLease> {
+        Arc::clone(&self.handle.session_lease)
+    }
+
     pub(crate) fn permissions(&self) -> &Arc<PermissionManager> {
         &self.handle.permissions
     }

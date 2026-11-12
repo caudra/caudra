@@ -789,6 +789,9 @@ impl InteractiveHandle {
             SessionCommand::ClientSpend(spend) => {
                 announce_host(&self.host_events, AgentEvent::from(*spend));
             }
+            SessionCommand::SetPrivate { reply, .. } => {
+                reply.send(Err(ControlError::Unsupported(capability)));
+            }
         }
     }
 
@@ -891,6 +894,7 @@ impl InteractiveHandle {
             | UnsupportedControl::ClientState
             | UnsupportedControl::ClientSpend
             | UnsupportedControl::Query => true,
+            UnsupportedControl::Privacy => false,
         };
         if supported {
             Ok(())

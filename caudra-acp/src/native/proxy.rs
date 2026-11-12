@@ -340,6 +340,9 @@ impl RemoteControl {
                     })
                     .map(drop)
             }
+            SessionCommand::SetPrivate { private, reply } => {
+                self.ask(Ok(Op::SetPrivate { private }), reply, done)
+            }
             SessionCommand::Query { query, reply } => {
                 let shown = Arc::clone(&self.shown);
                 self.ask(
@@ -1386,6 +1389,11 @@ mod tests {
         SessionRequest::Automation { request: AutomationRequest::List, reply: ControlReply::ignored() },
         WireOperation::Automation { request: AutomationRequest::List } ;
         "automation"
+    )]
+    #[test_case(
+        SessionCommand::SetPrivate { private: true, reply: ControlReply::ignored() }.into(),
+        WireOperation::SetPrivate { private: true } ;
+        "privacy"
     )]
     #[test_case(
         SessionCommand::Query { query: SessionQuery::Context(ContextKey::task(TASK)), reply: ControlReply::ignored() }.into(),

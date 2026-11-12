@@ -21,7 +21,8 @@ pub use channel::{
 };
 pub use client::{OperationIds, attach};
 pub use host::{
-    CONTINUATION_ENDED, HostIntents, HostRpc, OperationRegistry, Resolving, UNCOUNTABLE_SPEND,
+    CHANGE_PRIVACY, CONTINUATION_ENDED, HostIntents, HostRpc, OperationRegistry, Resolving,
+    UNCOUNTABLE_SPEND,
 };
 pub(crate) use intents::NodeSession;
 pub use intents::{

@@ -1366,6 +1366,7 @@ impl Starter<'_> {
             shares_mcp,
             tab: self.ctx.tab.is_some(),
             published: false,
+            private: false,
             stop_fence: None,
             current_mode: mode,
             told_mode: methods::MODE_BUILD,

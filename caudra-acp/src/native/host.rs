@@ -64,6 +64,10 @@ pub const ENGAGE_AUTOPILOT: &str = "Engaging autopilot";
 /// What an answer that files a permission rule on the host does, held to the link's policy as
 /// what runs code is: the rule lets code run there unasked.
 pub const SAVE_PERMISSION_RULE: &str = "Saving a permission rule";
+/// What a request that hides the session from the host's other clients, or shows it again,
+/// does, held to the link's policy as what runs code is: it changes who reaches the host's
+/// session.
+pub const CHANGE_PRIVACY: &str = "Changing who sees the session";
 
 /// What the host resolves a request's intent into, from its own config and workspace.
 pub type Resolving<T> = BoxFuture<'static, Result<T, String>>;
@@ -88,6 +92,9 @@ pub trait HostIntents: Send + Sync {
     /// Runs `action` of the live buffer `buffer_id` at `row`. False when the host knows no
     /// such buffer or action.
     fn buffer_action(&self, buffer_id: u64, action: &str, row: usize) -> Resolving<bool>;
+    /// Hides the session from the host's other clients while `private`, else shows it again,
+    /// once its lease records it.
+    fn set_private(&self, private: bool) -> Resolving<()>;
 }
 
 /// What a link answers a [`WireRead`] from: what it holds for the attachment, never the
@@ -932,6 +939,11 @@ impl HostRpc {
                     Ok(WireOutcome::Workflow { result })
                 })
             }
+            WireOperation::SetPrivate { private } => {
+                self.admit_code(Some(CHANGE_PRIVACY.to_owned()))?;
+                let setting = self.intents.set_private(private);
+                Box::pin(async move { resolved(setting).await.map(done) })
+            }
             WireOperation::Automation { request } => {
                 self.admit_code(automation_code(&request))?;
                 let controlling =
@@ -1299,7 +1311,7 @@ mod tests {
     use crate::test_support::OFFLINE_SPEC;
     use caudra_agent::native::{WireValueChunk, WireValueRef};
 
-    const SESSION_COMMANDS: usize = 33;
+    const SESSION_COMMANDS: usize = 34;
     const QUEUE_REQUESTS: usize = 18;
     const GENERATION: u64 = 3;
     const CONTROLLER_LABEL: &str = "remote laptop";
@@ -1331,6 +1343,9 @@ mod tests {
         Remote(WireOperation),
         /// A remote controller asks for it as this other operation, for the reason given.
         Folded(WireOperation, &'static str),
+        /// A remote controller asks for it as this operation, which the host serves itself and
+        /// never hands the session.
+        Served(WireOperation),
         /// No remote controller asks for it, for the reason given.
         HostOnly(#[expect(dead_code, reason = "the row table's reason")] &'static str),
         /// A remote controller reads it from the session's snapshot (RT6-1c).
@@ -1449,6 +1464,7 @@ mod tests {
                 query: WireQuery::SubagentHistory,
             }),
             Kind::Vacate => Row::HostOnly("a local worktree removal (C3)"),
+            Kind::SetPrivate => Row::Served(Op::SetPrivate { private: true }),
             Kind::SaveClientState => {
                 Row::HostOnly("only the controller that opened the slot saves its state (N4)")
             }
@@ -1615,6 +1631,10 @@ mod tests {
 
         fn buffer_action(&self, buffer_id: u64, _: &str, _: usize) -> Resolving<bool> {
             ready(Ok(buffer_id == KNOWN_BUFFER))
+        }
+
+        fn set_private(&self, _: bool) -> Resolving<()> {
+            ready(Ok(()))
         }
     }
 
@@ -1791,6 +1811,7 @@ mod tests {
                 }
                 SessionCommand::SendInput { .. }
                 | SessionCommand::Vacate { .. }
+                | SessionCommand::SetPrivate { .. }
                 | SessionCommand::SaveClientState { .. } => panic!("{HOST_ONLY_REACHED}"),
                 SessionCommand::Query { query, reply } => reply.send(Ok(Revisioned {
                     revision: QUERY_REVISION,
@@ -1906,6 +1927,14 @@ mod tests {
                 let (operation, folded) = match session_row(kind) {
                     Row::Remote(operation) => (operation, None),
                     Row::Folded(operation, why) => (operation, Some(why)),
+                    Row::Served(operation) => {
+                        let request = ledger.begin(operation);
+                        link.requests.send(request).expect("the host listens");
+                        let reply = link.replies.recv_async().await.expect("the host replies");
+                        assert!(host.session.is_empty(), "{kind:?} reached the session");
+                        assert_eq!(reply.result, Ok(WireOutcome::Done), "{kind:?}");
+                        continue;
+                    }
                     Row::HostOnly(_) | Row::Snapshot(_) => continue,
                 };
                 let ok = expected_result(&operation);
@@ -2653,6 +2682,28 @@ mod tests {
 
     fn named(action: &str) -> String {
         format!("{action} {NAME}")
+    }
+
+    /// Hiding the session from the host's other clients, or showing it again, changes who
+    /// reaches the host's session, so only a link whose policy lets it run shell commands asks
+    /// it, and the host serves it without the session.
+    #[test_case(true ; "private")]
+    #[test_case(false ; "public")]
+    fn privacy_needs_a_link_that_may_run_shell_commands(private: bool) {
+        smol::block_on(async {
+            let operation = WireOperation::SetPrivate { private };
+
+            let capped = refused(&Host::linked(true), operation.clone()).await;
+            let uncapped = refused(&Host::new(), operation).await;
+
+            assert_eq!(
+                capped,
+                Err(WireControlError::Refused {
+                    message: format!("{CHANGE_PRIVACY} {RUNS_CODE}"),
+                })
+            );
+            assert_eq!(uncapped, Ok(WireOutcome::Done));
+        });
     }
 
     /// What runs code on the host needs a link whose policy lets it run shell commands, and a
