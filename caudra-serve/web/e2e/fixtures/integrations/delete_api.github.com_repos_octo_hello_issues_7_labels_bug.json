@@ -1,0 +1,13 @@
+{
+  "status": 200,
+  "body": [
+    {
+      "id": 3,
+      "node_id": "LA_kwDOhello0003",
+      "name": "enhancement",
+      "color": "a2eeef",
+      "default": false,
+      "description": "New feature or request"
+    }
+  ]
+}

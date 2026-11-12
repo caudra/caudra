@@ -1,0 +1,25 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "updatePullRequestReviewComment": {
+        "pullRequestReviewComment": {
+          "id": "PRRC_kwDOhello0001",
+          "author": {
+            "login": "ada",
+            "url": "https://github.com/ada",
+            "name": "Ada Lovelace"
+          },
+          "body": "Should this greet the user by name?",
+          "createdAt": "2026-11-10T09:30:00Z",
+          "updatedAt": "2026-11-10T10:20:00Z",
+          "url": "https://github.com/octo/hello/pull/7#discussion_r2001",
+          "viewerDidAuthor": true,
+          "viewerCanUpdate": true,
+          "viewerCanDelete": true,
+          "reactionGroups": []
+        }
+      }
+    }
+  }
+}

@@ -12,6 +12,7 @@ export interface Scenario {
 
 export const SMOKE_PROMPT = "Read the local fixture for the web smoke test."
 export const SMOKE_REPLY = "The local fixture says hello. The scripted reply is complete."
+export const CHANGE_REQUEST_COMPOSED = { title: "Add a farewell function", body: "## Summary\n- Add a reusable farewell function.\n\n## Testing\n- Review the new function." }
 export const IMAGE_PROMPT = "Inspect the pasted composer image."
 export const IMAGE_REPLY = "The pasted image reached the scripted model."
 export const HOLD_PROMPT = "Hold this composer turn until released."
@@ -225,6 +226,9 @@ export function scriptedModel(record: (entry: unknown) => void) {
       const scenario = SCENARIOS.find((scenario) => promptIndex >= 0 && text(body.messages[promptIndex]).includes(scenario.prompt))
       const completedTools = body.messages.slice(promptIndex + 1).filter((message) => message.role === "tool").length
       let turn = body.tools?.length && scenario ? scenario.turns[Math.min(completedTools, scenario.turns.length - 1)] : { text: UNSCRIPTED_REPLY }
+      if (!body.tools?.length && body.messages.some(message => message.role === "system" && text(message).startsWith("You write the title and description of a change request"))) {
+        turn = { text: JSON.stringify(CHANGE_REQUEST_COMPOSED) }
+      }
       if (body.stream && body.tools?.length && scenario?.prompt === RETRY_PROMPT) {
         const prompt = text(body.messages[promptIndex])
         turn = { text: retried.has(prompt) ? RETRY_NEXT_REPLY : RETRY_FIRST_REPLY }

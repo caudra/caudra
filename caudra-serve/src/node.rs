@@ -318,6 +318,8 @@ fn services(state: Arc<NodeState>) -> Router {
             PROJECT_WORKTREES_PATH,
             get(projects::worktrees).post(projects::create),
         )
+        .route(projects::CLONE_PATH, post(projects::clone))
+        .route(projects::CLONE_RUN_PATH, delete(projects::cancel_clone))
         .route(PROJECT_PATH, delete(projects::remove_project))
         .route(WORKTREE_PATH, delete(projects::remove))
         .route(PROJECT_SESSIONS_PATH, get(grouped::of_project))

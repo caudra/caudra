@@ -1,0 +1,29 @@
+{
+  "status": 200,
+  "body": [
+    {
+      "old_path": "src/main.rs",
+      "new_path": "src/main.rs",
+      "a_mode": "100644",
+      "b_mode": "100644",
+      "new_file": false,
+      "renamed_file": false,
+      "deleted_file": false,
+      "diff": "@@ -1,3 +1,5 @@\n+mod greeting;\n+\n fn main() {\n-    println!(\"Hello, world!\");\n+    println!(\"{}\", greeting::hello(\"world\"));\n }\n",
+      "too_large": false,
+      "collapsed": false
+    },
+    {
+      "old_path": "src/greeting.rs",
+      "new_path": "src/greeting.rs",
+      "a_mode": "0",
+      "b_mode": "100644",
+      "new_file": true,
+      "renamed_file": false,
+      "deleted_file": false,
+      "diff": "@@ -0,0 +1,3 @@\n+pub fn hello(name: &str) -> String {\n+    format!(\"Hello, {name}!\")\n+}\n",
+      "too_large": false,
+      "collapsed": false
+    }
+  ]
+}

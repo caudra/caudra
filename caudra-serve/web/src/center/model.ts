@@ -44,6 +44,7 @@ export type CenterTab =
   /** A chat yet to start, which asks where, beside `cwd` on `node` when given. */
   | { kind: "chat-new"; nonce: string; node?: NodeId; cwd?: string }
   | { kind: "change-request"; host: string; repo: string; number: number }
+  | { kind: "pull-requests"; host?: string; repo?: string }
   | { kind: "terminal"; id: number; node: NodeId }
   | { kind: "browser"; node: NodeId; project: string; page: string; target?: string }
   | { kind: "browser-new"; node: NodeId; project: string; nonce: string; target?: string }
@@ -206,6 +207,8 @@ export function tabId(tab: CenterTab): TabId {
       return `${NEW_CHAT_PREFIX}${tab.nonce}`
     case "change-request":
       return `change-request:${encodeURIComponent(tab.host)}/${encodeURIComponent(tab.repo)}/${tab.number}`
+    case "pull-requests":
+      return `pull-requests:${encodeURIComponent(tab.host?.toLowerCase() ?? "")}/${encodeURIComponent(tab.repo ?? "")}`
     case "terminal":
       return `terminal:${tab.node}/${tab.id}`
     case "browser":
@@ -619,6 +622,7 @@ const tabSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("chat"), session: z.string().min(1), node: nodeIdSchema, instance: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal("chat-new"), nonce: z.string().min(1), node: nodeIdSchema.optional(), cwd: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal("change-request"), host: z.string().min(1), repo: z.string().min(1), number: z.number().int().positive() }),
+  z.strictObject({ kind: z.literal("pull-requests"), host: z.string().min(1).optional(), repo: z.string().min(1).optional() }).refine(tab => !tab.repo || !!tab.host),
   z.strictObject({ kind: z.literal("terminal"), id: z.number().int().nonnegative(), node: nodeIdSchema }),
   z.strictObject({ kind: z.literal("browser"), node: nodeIdSchema, project: z.string().min(1), page: z.string().min(1), target: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal("browser-new"), node: nodeIdSchema, project: z.string().min(1), nonce: z.string().min(1), target: z.string().min(1).optional() }),

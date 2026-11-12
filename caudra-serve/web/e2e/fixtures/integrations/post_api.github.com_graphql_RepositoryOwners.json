@@ -1,0 +1,25 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "viewer": {
+        "login": "ada",
+        "name": "Ada Lovelace",
+        "organizations": {
+          "nodes": [
+            {
+              "login": "octo",
+              "name": "Octo",
+              "viewerCanCreateRepositories": true
+            },
+            {
+              "login": "analytical",
+              "name": "Analytical Society",
+              "viewerCanCreateRepositories": false
+            }
+          ]
+        }
+      }
+    }
+  }
+}

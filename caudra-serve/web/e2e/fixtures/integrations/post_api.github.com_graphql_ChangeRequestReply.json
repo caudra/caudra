@@ -6,14 +6,18 @@
         "comment": {
           "id": "PRRC_kwDOhello0002",
           "author": {
-            "login": "grace",
-            "url": "https://github.com/grace",
-            "name": "Grace Hopper"
+            "login": "ada",
+            "url": "https://github.com/ada",
+            "name": "Ada Lovelace"
           },
           "body": "Good idea, done in the next commit.",
           "createdAt": "2026-11-10T10:05:00Z",
           "updatedAt": "2026-11-10T10:05:00Z",
-          "url": "https://github.com/octo/hello/pull/7#discussion_r2002"
+          "url": "https://github.com/octo/hello/pull/7#discussion_r2002",
+          "viewerDidAuthor": true,
+          "viewerCanUpdate": true,
+          "viewerCanDelete": true,
+          "reactionGroups": []
         }
       }
     }

@@ -43,6 +43,10 @@ import { useOrganized, useTitleCount } from "@/sessions/use-organized"
 import type { PickerKind } from "@/workbench/picker"
 import { useIntegrations } from "@/integrations/use-integrations"
 import { issueConnections } from "@/integrations/issues/model"
+import { useOpenPullRequests } from "@/integrations/change-requests/open"
+import { searchNoun } from "@/integrations/change-requests/search-model"
+import { sameHost } from "@/integrations/connection"
+import { useWorktree } from "@/workbench/use-worktree"
 import { useWordWrap } from "@/workbench/word-wrap-setting"
 import { useLeaveGuard } from "@/components/leave-guard"
 import { DELETE_WORD_KEY, deleteWordOnCtrlW } from "@/lib/word-delete"
@@ -50,7 +54,6 @@ import { DELETE_WORD_KEY, deleteWordOnCtrlW } from "@/lib/word-delete"
 const WorkbenchPicker = lazy(() => import("@/workbench/picker"))
 const Palette = lazy(() => import("@/palette/palette"))
 const IntegrationsDialog = lazy(() => import("@/integrations/settings-dialog"))
-const PullRequestsDialog = lazy(() => import("@/integrations/change-requests/dialog"))
 const IssuesDialog = lazy(() => import("@/integrations/issues/dialog"))
 const NewSession = lazy(() => import("@/sessions/new-session"))
 /** What the keyboard does in a text field or on a focused sidebar row, beside the shell's keys. */
@@ -71,8 +74,14 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const [palette, setPalette] = useState(false)
   const [creating, setCreating] = useState(false)
   const [starting, setStarting] = useState(false)
-  const [sheet, setSheet] = useState<"devices" | "nodes" | "integrations" | "pull-requests" | "issues" | null>(null)
+  const [sheet, setSheet] = useState<"devices" | "nodes" | "integrations" | "issues" | null>(null)
+  const worktree = useWorktree()
+  const openPullRequests = useOpenPullRequests()
   const { data: integrations } = useIntegrations()
+  const requestsNoun = searchNoun((integrations?.connections ?? []).filter(connection => !worktree?.remote || sameHost(connection.host, worktree.remote.host)).flatMap(connection => {
+    const descriptor = integrations?.integrations.find(descriptor => descriptor.id === connection.integration)
+    return descriptor?.capabilities.change_requests ? [{ descriptor }] : []
+  }))
   const returnFromHelp = useFocusReturn(help)
   const returnFromCreating = useFocusReturn(creating)
   const returnFromSheet = useFocusReturn(sheet !== null)
@@ -258,7 +267,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
                 .map((binding) => ({ id: binding.id, label: binding.label, run: binding.run! })),
               ...chatActions,
               ...settingsActions(shell, online),
-              ...(online ? [{ id: "pull-requests", label: "Open pull requests", run: () => setSheet("pull-requests") }] : []),
+              ...(online ? [{ id: "pull-requests", label: `${requestsNoun.charAt(0).toUpperCase()}${requestsNoun.slice(1)}s`, run: () => openPullRequests(worktree?.remote ? { host: worktree.remote.host, repo: worktree.remote.path } : undefined) }] : []),
               ...(online && integrations && issueConnections(integrations).length > 0 ? [{ id: "issues", label: "Find an issue", run: shell.openIssues }] : []),
             ]}
           />
@@ -275,7 +284,6 @@ export function Shortcuts({ children }: { children: ReactNode }) {
         onCloseAutoFocus={returnFromSheet}
       />
       {sheet === "integrations" && <Suspense fallback={null}><IntegrationsDialog open onOpenChange={open => setSheet(open ? "integrations" : null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
-      {sheet === "pull-requests" && <Suspense fallback={null}><PullRequestsDialog close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
       {sheet === "issues" && <Suspense fallback={null}><IssuesDialog close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
       <Dialog open={help} onOpenChange={setHelp}>
         <DialogContent

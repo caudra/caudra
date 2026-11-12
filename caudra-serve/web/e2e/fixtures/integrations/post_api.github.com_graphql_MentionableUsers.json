@@ -1,0 +1,25 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "repository": {
+        "mentionableUsers": {
+          "nodes": [
+            {
+              "login": "ada",
+              "name": "Ada Lovelace"
+            },
+            {
+              "login": "grace",
+              "name": "Grace Hopper"
+            },
+            {
+              "login": "octo",
+              "name": null
+            }
+          ]
+        }
+      }
+    }
+  }
+}

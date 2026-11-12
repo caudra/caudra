@@ -158,5 +158,7 @@ fn comment_of(host: &Host, key: &str, comment: JiraComment) -> Result<Comment, I
         body: comment.body.as_ref().map(to_markdown).unwrap_or_default(),
         created_at: comment.created,
         updated_at: comment.updated,
+        can_edit: false,
+        reactions: Vec::new(),
     })
 }

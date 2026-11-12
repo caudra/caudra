@@ -39,6 +39,7 @@ use crate::node::{Caller, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE};
 use crate::pairing::{self, DEVICE_INVITATIONS_PATH};
 #[cfg(not(feature = "web-ui"))]
 use crate::placeholder::pages;
+use crate::remote_media;
 use crate::{Peer, SIGNED_IN_LINE, print_line};
 
 pub(crate) const INFO_PATH: &str = "/api/info";
@@ -130,6 +131,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route(DEVICE_INVITATIONS_PATH, post(pairing::invite))
         .merge(docs::routes())
         .merge(integrations::routes())
+        .merge(remote_media::ticket_routes())
         .merge(link::routes())
         .merge(command_line)
         .route_layer(middleware::from_fn_with_state(
@@ -142,6 +144,7 @@ pub(crate) fn router(state: AppState) -> Router {
             post(login).layer(DefaultBodyLimit::max(LOGIN_BODY_LIMIT)),
         )
         .route(ACP_PATH, get(acp_socket::upgrade))
+        .merge(remote_media::media_routes())
         .merge(api)
         .with_state(Arc::clone(&state))
         .layer(middleware::from_fn_with_state(

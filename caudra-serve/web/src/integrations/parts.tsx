@@ -29,6 +29,6 @@ export function PersonLabel({ person }: { person: Person | null }) {
   return <span className="inline-flex items-center gap-2"><span aria-hidden className="flex size-6 shrink-0 items-center justify-center rounded-full bg-muted text-xs uppercase">{login.slice(0, 2)}</span>{login}</span>
 }
 
-export function IntegrationMarkdown({ text }: { text: string }) {
-  return <LocalImages.Provider value={false}><Markdown text={text} density="document" html /></LocalImages.Provider>
+export function IntegrationMarkdown({ text, onTaskToggle }: { text: string; onTaskToggle?: (offset: number) => void }) {
+  return <LocalImages.Provider value={false}><Markdown text={text} density="document" html onTaskToggle={onTaskToggle} /></LocalImages.Provider>
 }

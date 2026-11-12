@@ -3,7 +3,8 @@
 //! one: proxied as Caudra's own traffic is, bounded in time and size, and
 //! never following a redirect itself.
 
-use std::io::Read;
+use std::fmt;
+use std::io::{Cursor, Read};
 use std::ops::Range;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -12,9 +13,9 @@ use caudra_config::proxy_route;
 use caudra_proxy::{ProxyRoute, user_agent};
 use isahc::config::{Configurable, RedirectPolicy};
 use isahc::http::header::{
-    ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, IF_NONE_MATCH, USER_AGENT,
+    ACCEPT, ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, IF_NONE_MATCH, USER_AGENT,
 };
-use isahc::http::{HeaderValue, Method as HttpMethod};
+use isahc::http::{HeaderValue, Method as HttpMethod, Response as HttpResponse};
 use isahc::{Body, HttpClient};
 use serde::Serialize;
 use thiserror::Error;
@@ -25,6 +26,12 @@ use crate::connection::Secret;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long one streamed answer may take, as long as a remote-media ticket
+/// lasts: a video plays through, and a stalled one ends.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+/// A streamed body reaches the browser as the service sent it, so its
+/// length and byte ranges stay true.
+const IDENTITY: &str = "identity";
 /// The most a JSON answer may hold. Listing pages and comparisons stay well
 /// under it.
 pub const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
@@ -33,6 +40,7 @@ const STATUS_OK: u16 = 200;
 const STATUS_NOT_MODIFIED: u16 = 304;
 const SUCCESS: Range<u16> = 200..300;
 const BASE_SEPARATOR: char = '/';
+pub const AUTHORIZATION_HEADER: &str = "authorization";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Method {
@@ -72,14 +80,19 @@ pub struct Request {
     pub accept: &'static str,
     /// Extra headers a service asks every request to carry.
     pub headers: &'static [(&'static str, &'static str)],
-    /// The whole `Authorization` value.
+    /// The whole value of the header that carries the credential.
     pub authorization: Option<Secret>,
+    /// The header `authorization` goes in: `Authorization` unless a service
+    /// takes its credential in a header of its own.
+    pub credential_header: &'static str,
     pub if_none_match: Option<String>,
     /// A JSON body.
     pub body: Option<Vec<u8>>,
     pub max_body: usize,
     /// Whether the answer may be kept and revalidated: reads only.
     pub cacheable: bool,
+    /// Range and revalidation headers a browser sent, passed on as they are.
+    pub forwarded: Vec<(&'static str, String)>,
 }
 
 impl Request {
@@ -90,10 +103,12 @@ impl Request {
             accept,
             headers: &[],
             authorization: None,
+            credential_header: AUTHORIZATION_HEADER,
             if_none_match: None,
             body: None,
             max_body: MAX_JSON_BYTES,
             cacheable: true,
+            forwarded: Vec::new(),
         }
     }
 
@@ -150,6 +165,43 @@ impl Response {
     }
 }
 
+/// An answer whose body is read as it arrives, undecoded.
+pub struct StreamResponse {
+    pub status: u16,
+    /// Names lowercase.
+    pub headers: Vec<(String, String)>,
+    pub body: Box<dyn Read + Send>,
+}
+
+impl StreamResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+impl From<Response> for StreamResponse {
+    fn from(response: Response) -> Self {
+        Self {
+            status: response.status,
+            headers: response.headers,
+            body: Box::new(Cursor::new(response.body)),
+        }
+    }
+}
+
+impl fmt::Debug for StreamResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StreamResponse")
+            .field("status", &self.status)
+            .field("headers", &self.headers)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum TransportError {
     #[error("{0}")]
@@ -169,6 +221,12 @@ impl From<TransportError> for IntegrationError {
 
 pub trait Transport: Send + Sync {
     fn send(&self, request: &Request) -> Result<Response, TransportError>;
+
+    /// One exchange whose body is read as it arrives. A transport that
+    /// holds its answers whole streams what `send` answers.
+    fn stream(&self, request: &Request) -> Result<StreamResponse, TransportError> {
+        self.send(request).map(StreamResponse::from)
+    }
 }
 
 /// The root a service's API lives under. A request URL is built only by
@@ -242,25 +300,39 @@ impl HttpTransport {
         clients.push((route, client.clone()));
         Ok(client)
     }
-}
 
-impl Transport for HttpTransport {
-    fn send(&self, request: &Request) -> Result<Response, TransportError> {
+    /// Sends `request` through the client for its URL's proxy route and
+    /// answers once the headers arrived, refusing a body declared larger
+    /// than `max_body`. A streamed exchange asks for the body undecoded.
+    fn exchange(
+        &self,
+        request: &Request,
+        streamed: bool,
+    ) -> Result<HttpResponse<Body>, TransportError> {
         let client = self.client(proxy_route(&request.url))?;
         let mut builder = isahc::Request::builder()
             .method(request.method.http())
             .uri(request.url.as_str())
             .header(ACCEPT, request.accept)
             .header(USER_AGENT, user_agent());
+        if streamed {
+            builder = builder
+                .header(ACCEPT_ENCODING, IDENTITY)
+                .automatic_decompression(false)
+                .timeout(STREAM_TIMEOUT);
+        }
         for (name, value) in request.headers {
             builder = builder.header(*name, *value);
+        }
+        for (name, value) in &request.forwarded {
+            builder = builder.header(*name, value.as_str());
         }
         if let Some(authorization) = &request.authorization {
             let mut value = HeaderValue::from_str(authorization.expose()).map_err(|_| {
                 TransportError::Unreachable("The credential is not a valid header".to_owned())
             })?;
             value.set_sensitive(true);
-            builder = builder.header(AUTHORIZATION, value);
+            builder = builder.header(request.credential_header, value);
         }
         if let Some(etag) = &request.if_none_match {
             builder = builder.header(IF_NONE_MATCH, etag.as_str());
@@ -286,14 +358,15 @@ impl Transport for HttpTransport {
         if declared.is_some_and(|length| length > request.max_body) {
             return Err(TransportError::TooLarge(request.max_body));
         }
+        Ok(response)
+    }
+}
+
+impl Transport for HttpTransport {
+    fn send(&self, request: &Request) -> Result<Response, TransportError> {
+        let response = self.exchange(request, false)?;
         let status = response.status().as_u16();
-        let headers = response
-            .headers()
-            .iter()
-            .filter_map(|(name, value)| {
-                Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
-            })
-            .collect();
+        let headers = header_pairs(&response);
         let mut body = Vec::new();
         response
             .into_body()
@@ -309,6 +382,25 @@ impl Transport for HttpTransport {
             body,
         })
     }
+
+    fn stream(&self, request: &Request) -> Result<StreamResponse, TransportError> {
+        let response = self.exchange(request, true)?;
+        Ok(StreamResponse {
+            status: response.status().as_u16(),
+            headers: header_pairs(&response),
+            body: Box::new(response.into_body()),
+        })
+    }
+}
+
+fn header_pairs(response: &HttpResponse<Body>) -> Vec<(String, String)> {
+    response
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| {
+            Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+        })
+        .collect()
 }
 
 #[cfg(test)]

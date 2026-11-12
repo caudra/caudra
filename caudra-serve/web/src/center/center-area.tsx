@@ -24,6 +24,7 @@ const GraphTab = lazy(() => import("@/workbench/source-control/graph-tab"))
 const CommitTab = lazy(() => import("@/workbench/source-control/commit-tab"))
 const MergeTab = lazy(() => import("@/merge/merge-tab"))
 const ChangeRequestTab = lazy(() => import("@/integrations/change-requests/tab"))
+const PullRequestsTab = lazy(() => import("@/integrations/change-requests/search-tab"))
 const HOST_CLASS = "flex min-h-0 min-w-0 flex-1 flex-col"
 const MIN_PANE = "160px"
 const LOADING = "p-6 text-sm text-muted-foreground"
@@ -127,7 +128,9 @@ function TabContent({ id }: { id: TabId }) {
         </MainPane>
       )
     case "change-request":
-      return <Suspense fallback={<p className={LOADING}>Loading pull request…</p>}><ChangeRequestTab id={id} tab={tab} shown={shown} /></Suspense>
+      return <Suspense fallback={<p className={LOADING}>Loading change request…</p>}><ChangeRequestTab id={id} tab={tab} shown={shown} /></Suspense>
+    case "pull-requests":
+      return <Suspense fallback={<p className={LOADING}>Loading change requests…</p>}><PullRequestsTab tab={tab} shown={shown} /></Suspense>
     case "terminal":
       return <TerminalContent tab={tab} focused={focused} />
     case "browser":

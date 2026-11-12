@@ -1,0 +1,40 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "repository": {
+        "assignableUsers": {
+          "nodes": [
+            {
+              "login": "ada",
+              "name": "Ada Lovelace"
+            },
+            {
+              "login": "alan",
+              "name": "Alan Turing"
+            },
+            {
+              "login": "grace",
+              "name": "Grace Hopper"
+            }
+          ]
+        },
+        "pullRequest": {
+          "author": {
+            "login": "alan"
+          },
+          "reviewRequests": {
+            "nodes": [
+              {
+                "requestedReviewer": {
+                  "combinedSlug": "octo/core",
+                  "name": "Core"
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

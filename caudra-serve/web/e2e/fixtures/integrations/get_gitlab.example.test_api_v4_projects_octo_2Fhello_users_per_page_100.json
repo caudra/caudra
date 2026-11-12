@@ -1,0 +1,29 @@
+{
+  "status": 200,
+  "body": [
+    {
+      "id": 1,
+      "username": "ada",
+      "name": "Ada Lovelace",
+      "web_url": "https://gitlab.example.test/ada"
+    },
+    {
+      "id": 2,
+      "username": "grace",
+      "name": "Grace Hopper",
+      "web_url": "https://gitlab.example.test/grace"
+    },
+    {
+      "id": 3,
+      "username": "linus",
+      "name": "Linus Torvalds",
+      "web_url": "https://gitlab.example.test/linus"
+    },
+    {
+      "id": 4,
+      "username": "charles",
+      "name": "Charles Babbage",
+      "web_url": "https://gitlab.example.test/charles"
+    }
+  ]
+}

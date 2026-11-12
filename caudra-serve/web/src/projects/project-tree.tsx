@@ -7,6 +7,8 @@ import { focusedSession, scopeKey } from "@/center/model"
 import { ServerText } from "@/components/server-text"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { CloneFromService, CloningProjects } from "@/integrations/repositories/clone"
+import { PublishRepository } from "@/integrations/repositories/publish"
 import {
   SidebarGroup,
   SidebarGroupAction,
@@ -269,6 +271,7 @@ function ProjectRow({ project, reachable }: { project: Project; reachable: boole
   const [creating, setCreating] = useState(false)
   const [removing, setRemoving] = useState(false)
   const linked = project.worktrees?.filter((worktree) => !worktree.main) ?? []
+  const main = project.worktrees?.find(worktree => worktree.main)
   const forming = creating && reachable
   return (
     <SidebarMenuItem data-testid="project-item">
@@ -330,6 +333,7 @@ function ProjectRow({ project, reachable }: { project: Project; reachable: boole
         </SidebarMenuSub>
       )}
       <Refusal row={refusalRow(project.id, nodeOf(project), project.instance)} />
+      {reachable && main && <PublishRepository tree={main} />}
     </SidebarMenuItem>
   )
 }
@@ -366,7 +370,7 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
         </SidebarGroupAction>
       )}
       <SidebarGroupContent>
-        {adding && reachable && (
+        {adding && reachable && <>
           <InlineForm
             label={ADD_PROJECT}
             placeholder={PROJECT_PATH}
@@ -376,7 +380,9 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
             submit={(path) => addProject(path, node)}
             close={() => setAdding(false)}
           />
-        )}
+          <CloneFromService node={node} />
+        </>}
+        <CloningProjects node={node} />
         <Refusal row={refusalRow(ADDING, node)} />
         {projectsError !== null ? (
           <Note text={projectsError} testId="projects-error" />

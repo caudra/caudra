@@ -1,0 +1,19 @@
+{
+  "status": 200,
+  "body": [
+    {
+      "id": 1,
+      "name": "bug",
+      "color": "#d73a4a",
+      "description": "Something is broken",
+      "text_color": "#FFFFFF"
+    },
+    {
+      "id": 2,
+      "name": "enhancement",
+      "color": "#a2eeef",
+      "description": null,
+      "text_color": "#333333"
+    }
+  ]
+}

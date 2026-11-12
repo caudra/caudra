@@ -33,7 +33,11 @@
                       "body": "Should this greet the user by name rather than the world?",
                       "createdAt": "2026-11-10T09:30:00Z",
                       "updatedAt": "2026-11-10T09:30:00Z",
-                      "url": "https://github.com/octo/hello/pull/7#discussion_r2001"
+                      "url": "https://github.com/octo/hello/pull/7#discussion_r2001",
+                      "viewerDidAuthor": true,
+                      "viewerCanUpdate": true,
+                      "viewerCanDelete": true,
+                      "reactionGroups": []
                     }
                   ]
                 }

@@ -1,0 +1,83 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "viewer": {
+        "login": "ada"
+      },
+      "search": {
+        "pageInfo": {
+          "hasNextPage": false,
+          "endCursor": "search-page-2-end"
+        },
+        "nodes": [
+          {
+            "__typename": "PullRequest",
+            "number": 7,
+            "title": "Move the greeting into its own module",
+            "url": "https://github.com/octo/hello/pull/7",
+            "state": "OPEN",
+            "isDraft": false,
+            "author": {
+              "login": "alan",
+              "url": "https://github.com/alan",
+              "name": "Alan Turing"
+            },
+            "headRefName": "feature",
+            "headRefOid": "c0ffee0000000000000000000000000000000007",
+            "baseRefName": "main",
+            "createdAt": "2026-11-10T09:00:00Z",
+            "updatedAt": "2026-11-10T09:30:00Z",
+            "comments": {
+              "totalCount": 1
+            },
+            "reviewDecision": "REVIEW_REQUIRED",
+            "additions": 6,
+            "deletions": 1,
+            "changedFiles": 2,
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "SUCCESS"
+                    }
+                  }
+                }
+              ]
+            },
+            "labels": {
+              "nodes": [
+                {
+                  "name": "enhancement",
+                  "color": "a2eeef",
+                  "description": "New feature or request"
+                },
+                {
+                  "name": "bug",
+                  "color": "d73a4a",
+                  "description": "Something isn't working"
+                }
+              ]
+            },
+            "repository": {
+              "nameWithOwner": "octo/hello"
+            },
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "BEHIND",
+            "reviewRequests": {
+              "nodes": [
+                {
+                  "requestedReviewer": {
+                    "login": "ada",
+                    "name": "Ada Lovelace"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  }
+}

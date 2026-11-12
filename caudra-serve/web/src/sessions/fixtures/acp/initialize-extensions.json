@@ -20,6 +20,7 @@
     "session/changes",
     "mcp/resources",
     "session/new/model",
-    "diff"
+    "diff",
+    "changeRequestCompose"
   ]
 }

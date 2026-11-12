@@ -1,0 +1,12 @@
+{
+  "status": 201,
+  "body": {
+    "full_name": "octo/new-project",
+    "description": null,
+    "private": true,
+    "html_url": "https://github.com/octo/new-project",
+    "clone_url": "https://github.com/octo/new-project.git",
+    "ssh_url": "git@github.com:octo/new-project.git",
+    "updated_at": "2026-11-11T09:00:00Z"
+  }
+}

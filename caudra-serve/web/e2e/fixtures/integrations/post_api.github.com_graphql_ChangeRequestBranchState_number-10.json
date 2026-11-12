@@ -1,0 +1,33 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "repository": {
+        "pullRequest": {
+          "id": "PR_kwDOhello0010",
+          "state": "OPEN",
+          "headRefName": "revert-9-french",
+          "headRefOid": "7e7e470000000000000000000000000000000010",
+          "baseRefName": "main",
+          "isCrossRepository": false,
+          "headRef": {
+            "target": {
+              "oid": "7e7e470000000000000000000000000000000010"
+            }
+          },
+          "headRepository": {
+            "id": "R_kgDOhello",
+            "defaultBranchRef": {
+              "name": "main"
+            }
+          },
+          "baseRef": {
+            "compare": {
+              "behindBy": 0
+            }
+          }
+        }
+      }
+    }
+  }
+}

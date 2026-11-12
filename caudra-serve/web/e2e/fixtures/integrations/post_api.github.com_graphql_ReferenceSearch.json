@@ -1,0 +1,42 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "search": {
+        "nodes": [
+          {
+            "__typename": "Issue",
+            "number": 3,
+            "title": "Greeting is not localized",
+            "url": "https://github.com/octo/hello/issues/3",
+            "issueState": "OPEN"
+          },
+          {
+            "__typename": "PullRequest",
+            "number": 7,
+            "title": "Move the greeting into its own module",
+            "url": "https://github.com/octo/hello/pull/7",
+            "isDraft": false,
+            "pullState": "OPEN"
+          },
+          {
+            "__typename": "PullRequest",
+            "number": 8,
+            "title": "Greet in French",
+            "url": "https://github.com/octo/hello/pull/8",
+            "isDraft": false,
+            "pullState": "CLOSED"
+          },
+          {
+            "__typename": "PullRequest",
+            "number": 9,
+            "title": "Add a farewell",
+            "url": "https://github.com/octo/hello/pull/9",
+            "isDraft": false,
+            "pullState": "MERGED"
+          }
+        ]
+      }
+    }
+  }
+}

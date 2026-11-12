@@ -16,6 +16,7 @@ use std::time::Duration;
 use gix::ObjectId;
 use gix::Repository;
 use gix::bstr::{BStr, ByteSlice};
+use gix::config::File as ConfigFile;
 use gix::diff::Rewrites;
 use gix::diff::blob::Platform as DiffCache;
 use gix::index::entry::{Flags, Mode, Stage, Stat};
@@ -30,16 +31,18 @@ use gix::status::index_worktree::Item as WorktreeItem;
 use gix::status::tree_index::TrackRenames;
 use gix::traverse::commit::ParentIds;
 use gix::traverse::commit::simple::CommitTimeOrder;
+use gix::url::Scheme;
 use serde::Serialize;
 use tracing::{debug, warn};
 
 use crate::fs::confined::MAX_FILE_BYTES;
 use crate::fs::tree::GitMark;
 use crate::scm::graph::{self, GraphCommit, GraphContext, GraphLayout};
-use crate::scm::remote::WebRemote;
+use crate::scm::remote::{NamedWebRemote, WebRemote};
 
 mod conflict;
 mod hunk;
+mod templates;
 
 pub use conflict::{
     Choice, ConflictKind, ConflictLabels, ConflictSides, ConflictStages, Expected, Resolution,
@@ -48,6 +51,7 @@ pub use conflict::{
 pub use hunk::{
     HUNK_OUTSIDE, HunkAction, HunkEdit, HunkError, LineRange, NO_HUNK_SIDE, STALE_HUNK,
 };
+pub use templates::{MAX_TEMPLATE_BYTES, Template, TemplatePaths};
 
 const LOG_LIMIT: usize = 200;
 const ID_LENGTH: usize = 7;
@@ -517,6 +521,37 @@ impl Repo {
             .collect())
     }
 
+    /// Whether git's config for the repository, the user's and the
+    /// system's included, sets `key`.
+    pub fn configured(&self, key: &str) -> Result<bool, ScmError> {
+        Ok(self.open()?.config_snapshot().string(key).is_some())
+    }
+
+    /// The address the remote `name` fetches from as configured, before any
+    /// rewrite, `None` when there is no such remote or it has none.
+    pub fn remote_url(&self, name: &str) -> Result<Option<String>, ScmError> {
+        let repo = self.open()?;
+        let Some(Ok(remote)) = repo.try_find_remote_without_url_rewrite(name.as_bytes().as_bstr())
+        else {
+            return Ok(None);
+        };
+        Ok(remote
+            .url(Direction::Fetch)
+            .map(|url| url.to_bstring().to_string()))
+    }
+
+    /// Whether any remote fetches over SSH.
+    pub fn uses_ssh(&self) -> Result<bool, ScmError> {
+        let repo = self.open()?;
+        Ok(repo.remote_names().iter().any(|name| {
+            repo.find_remote(name.as_bstr()).is_ok_and(|remote| {
+                remote
+                    .url(Direction::Fetch)
+                    .is_some_and(|url| url.scheme == Scheme::Ssh)
+            })
+        }))
+    }
+
     /// The code host page of the remote the checked-out branch tracks, else of
     /// `origin`, else of the only remote. `None` when that remote has no web
     /// page or cannot be read.
@@ -540,6 +575,41 @@ impl Repo {
             None => return Ok(None),
         };
         Ok(remote.url(Direction::Fetch).and_then(WebRemote::from_url))
+    }
+
+    /// Every remote with a code host page, read from its fetch URL as
+    /// configured, before any rewrite: first the remote [`Self::web_remote`]
+    /// reads, then the rest by name.
+    pub fn web_remotes(&self) -> Result<Vec<NamedWebRemote>, ScmError> {
+        let repo = self.open()?;
+        let tracked = repo
+            .head_name()
+            .ok()
+            .flatten()
+            .and_then(|branch| repo.branch_remote_name(branch.shorten(), Direction::Fetch))
+            .map(|name| name.as_symbol().map(str::to_owned));
+        let first = tracked.unwrap_or_else(|| {
+            repo.remote_default_name(Direction::Fetch)
+                .map(|name| name.to_string())
+        });
+        let mut names: Vec<String> = repo
+            .remote_names()
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        if let Some(at) = names.iter().position(|name| Some(name) == first.as_ref()) {
+            names[..=at].rotate_right(1);
+        }
+        Ok(names
+            .into_iter()
+            .filter_map(|name| {
+                let remote = repo
+                    .try_find_remote_without_url_rewrite(name.as_bytes().as_bstr())?
+                    .ok()?;
+                let web = remote.url(Direction::Fetch).and_then(WebRemote::from_url)?;
+                Some(NamedWebRemote { name, web })
+            })
+            .collect())
     }
 
     /// The commit `revision` names, which is a full or abbreviated id or any
@@ -975,6 +1045,19 @@ impl Repo {
             .map_err(|error| ScmError::Read(error.to_string()))?;
         Ok(Some(object.data.clone()))
     }
+}
+
+/// Whether git's config outside any repository sets `key`: the system's,
+/// the user's, or the environment's overrides. Config that cannot be read
+/// sets nothing.
+pub fn configured_globally(key: &str) -> bool {
+    [
+        ConfigFile::from_globals(),
+        ConfigFile::from_environment_overrides(),
+    ]
+    .iter()
+    .flatten()
+    .any(|config| config.string(key).is_some())
 }
 
 /// Whether `name` can name a new local branch. A name git would read as an
@@ -1528,6 +1611,7 @@ mod tests {
     const LOCAL: &str = "local";
     const ORIGIN_PAGE: &str = "https://origin.example.com/team/repo/commit/";
     const MIRROR_PAGE: &str = "https://mirror.example.com/team/repo/commit/";
+    const FORK_PAGE: &str = "https://fork.example.com/team/repo/commit/";
     const WRONG_REMOTE: &str = "the commit links to the wrong remote's code host";
     /// Read as an absent file, which keeps the developer's own git settings,
     /// such as commit signing, out of the fixtures.
@@ -2733,6 +2817,32 @@ mod tests {
         assert_eq!(
             web.map(|web| web.commit_url(SUBJECT)),
             page.map(|page| format!("{page}{SUBJECT}")),
+            "{WRONG_REMOTE}"
+        );
+    }
+
+    #[test]
+    fn the_tracked_remote_leads_every_remote_with_a_page() {
+        let tmp = TempDir::new().unwrap();
+        let dir = git_repo(tmp.path(), MAIN);
+        for remote in [FORK, MIRROR, LOCAL] {
+            git(&dir, &["remote", "add", remote, &remote_url(remote)]);
+        }
+        git(&dir, &["config", &format!("branch.{MAIN}.remote"), MIRROR]);
+        git(&dir, &["config", "url./srv/git/.insteadOf", "git@"]);
+
+        let remotes = Repo::discover(&dir).unwrap().web_remotes().unwrap();
+
+        let listed: Vec<_> = remotes
+            .iter()
+            .map(|remote| (remote.name.as_str(), remote.web.commit_url(SUBJECT)))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (MIRROR, format!("{MIRROR_PAGE}{SUBJECT}")),
+                (FORK, format!("{FORK_PAGE}{SUBJECT}")),
+            ],
             "{WRONG_REMOTE}"
         );
     }

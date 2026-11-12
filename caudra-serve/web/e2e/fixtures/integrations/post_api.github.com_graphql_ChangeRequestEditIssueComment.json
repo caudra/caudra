@@ -1,0 +1,25 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "updateIssueComment": {
+        "issueComment": {
+          "id": "IC_kwDOhello0003",
+          "author": {
+            "login": "ada",
+            "url": "https://github.com/ada",
+            "name": "Ada Lovelace"
+          },
+          "body": "I will look at the tests and the docs next.",
+          "createdAt": "2026-11-10T09:10:00Z",
+          "updatedAt": "2026-11-10T10:20:00Z",
+          "url": "https://github.com/octo/hello/pull/7#issuecomment-1003",
+          "viewerDidAuthor": true,
+          "viewerCanUpdate": true,
+          "viewerCanDelete": true,
+          "reactionGroups": []
+        }
+      }
+    }
+  }
+}

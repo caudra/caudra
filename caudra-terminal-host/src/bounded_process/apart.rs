@@ -552,12 +552,40 @@ fn spawn(
 /// could reach a group whose ID came back; `caudra serve` resets both as
 /// it starts.
 pub fn run_apart(
-    mut command: Command,
+    command: Command,
     timeout: Duration,
     groups: &ProcessGroups,
 ) -> Result<Finished, ProcessError> {
+    run_in(command, timeout, groups, Session::Shared)
+}
+
+/// [`run_apart`], in a session of its own on Unix as well, with no
+/// controlling terminal: nothing it starts, such as `ssh`, can open the
+/// terminal to ask for a password or a passphrase, or to confirm a host key.
+/// Windows has no sessions, so there it is [`run_apart`].
+pub fn run_detached(
+    command: Command,
+    timeout: Duration,
+    groups: &ProcessGroups,
+) -> Result<Finished, ProcessError> {
+    run_in(command, timeout, groups, Session::Own)
+}
+
+/// Whether a command run apart stays in this process's session.
+#[derive(Clone, Copy)]
+enum Session {
+    Shared,
+    Own,
+}
+
+fn run_in(
+    mut command: Command,
+    timeout: Duration,
+    groups: &ProcessGroups,
+    session: Session,
+) -> Result<Finished, ProcessError> {
     let started = Instant::now();
-    own_group(piped(&mut command));
+    own_group(piped(&mut command), session);
     let starting = groups.reserve()?;
     let (handing, handed) = mpsc::sync_channel(0);
     let (exits, exit) = mpsc::channel();
@@ -959,13 +987,32 @@ impl Group {
     }
 }
 
+/// A new session makes the command the leader of a new process group too,
+/// and `setsid` fails for a process that leads one already, so it takes
+/// the place of `process_group`.
 #[cfg(unix)]
-fn own_group(command: &mut Command) {
-    command.process_group(0);
+fn own_group(command: &mut Command, session: Session) {
+    match session {
+        Session::Shared => {
+            command.process_group(0);
+        }
+        Session::Own => {
+            // SAFETY: the closure runs in the forked child before exec, and
+            // only calls `setsid`, which is async-signal-safe.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
-fn own_group(command: &mut Command) {
+fn own_group(command: &mut Command, _: Session) {
     command.creation_flags(CREATE_NEW_PROCESS_GROUP);
 }
 
@@ -1103,6 +1150,14 @@ mod tests {
     use super::*;
 
     const SLEEP: &str = "sleep";
+    #[cfg(target_os = "linux")]
+    const CAT: &str = "cat";
+    #[cfg(target_os = "linux")]
+    const SELF_STAT: &str = "/proc/self/stat";
+    #[cfg(target_os = "linux")]
+    const STAT_PID: usize = 0;
+    #[cfg(target_os = "linux")]
+    const STAT_SESSION: usize = 5;
     const SHELL: &str = "sh";
     const SHELL_COMMAND: &str = "-c";
     const SUCCEEDS: &str = "true";
@@ -1650,6 +1705,25 @@ mod tests {
             "{tail:?}"
         );
         assert!(tail.len() <= STDERR_TAIL);
+    }
+
+    /// `/proc/self/stat` of a process: its ID is the first field, its
+    /// session's the sixth.
+    #[cfg(target_os = "linux")]
+    #[test_case(run_apart, false ; "apart")]
+    #[test_case(run_detached, true ; "detached")]
+    fn only_a_detached_command_leads_a_session_of_its_own(
+        run: fn(Command, Duration, &ProcessGroups) -> Result<Finished, ProcessError>,
+        leads: bool,
+    ) {
+        let mut stat = Command::new(CAT);
+        stat.arg(SELF_STAT);
+
+        let finished = run(stat, HELD_FOR, &ProcessGroups::default()).unwrap();
+
+        let stat = String::from_utf8(finished.stdout).unwrap();
+        let fields: Vec<&str> = stat.split_whitespace().collect();
+        assert_eq!(fields[STAT_PID] == fields[STAT_SESSION], leads, "{stat}");
     }
 
     /// Standard error past the limit keeps its head, and its last

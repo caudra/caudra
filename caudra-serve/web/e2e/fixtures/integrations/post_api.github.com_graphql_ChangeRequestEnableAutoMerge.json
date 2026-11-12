@@ -1,0 +1,12 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "enablePullRequestAutoMerge": {
+        "pullRequest": {
+          "id": "PR_kwDOhello0007"
+        }
+      }
+    }
+  }
+}

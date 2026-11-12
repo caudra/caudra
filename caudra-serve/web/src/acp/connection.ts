@@ -27,6 +27,7 @@ import {
   type ClosedNotice,
   type SubagentReport,
   type TurnNotice,
+  type ComposeRequest,
 } from "@/acp/meta"
 import type { AcpSocket } from "@/acp/socket"
 import { rewoundSchema, rewindSchema, serverFeatures } from "@/acp/composer"
@@ -150,6 +151,7 @@ export interface AcpChannel {
   /** Asks a side question about the conversation, or about task `taskId`. */
   btwAsk: (sessionId: string, question: string, newThread: boolean, taskId?: string) => Promise<BtwAsked>
   btwCancel: (sessionId: string, runId?: number) => Promise<boolean>
+  composeChangeRequest: (request: ComposeRequest, signal: AbortSignal) => Promise<{ title: string; body: string }>
   sessionChanges: (sessionId: string, request: ChangesRequest) => Promise<ChangesPage>
   changeDiff: (sessionId: string, messageId: string, path: string) => Promise<ChangeDiff>
   /** One edit's change as the server diffs it. */
@@ -366,6 +368,7 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       btwAskedSchema.parse(await agent.request(BTW_ASK, { sessionId, question, ...(newThread ? { newThread } : {}), ...(taskId === undefined ? {} : { taskId }) })),
     btwCancel: async (sessionId, runId) =>
       btwCancelledSchema.parse(await agent.request(BTW_CANCEL, { sessionId, ...(runId === undefined ? {} : { runId }) })).cancelled,
+    composeChangeRequest: async (request, signal) => z.object({ title: z.string(), body: z.string() }).parse(await agent.request("_caudra/changeRequest/compose", request, { cancellationSignal: signal })),
     sessionChanges: async (sessionId, request) =>
       changesPageSchema.parse(await agent.request(SESSION_CHANGES, { sessionId, ...request })),
     changeDiff: async (sessionId, messageId, path) =>

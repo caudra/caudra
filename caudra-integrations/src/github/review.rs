@@ -18,7 +18,7 @@ use crate::model::{
 };
 use crate::transport::{Method, Response};
 
-const ISSUES: &str = "issues";
+pub(super) const ISSUES: &str = "issues";
 const COMMENTS: &str = "comments";
 const REVIEWS: &str = "reviews";
 const MERGE: &str = "merge";

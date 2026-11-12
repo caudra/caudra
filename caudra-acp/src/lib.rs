@@ -7,6 +7,7 @@ mod changes;
 mod child_work;
 mod claims;
 mod commands;
+mod compose;
 #[cfg(test)]
 mod conformance;
 mod controls;

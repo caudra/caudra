@@ -3,12 +3,13 @@ import type { StateCreator } from "zustand/vanilla"
 import { scopeKey } from "@/center/model"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { instanceKey, selectTarget } from "@/nodes/routing"
-import { covers, goneTabs, groupHolds, groupProject, inProject, placed, projectGroup, projectsApi, worktreeGroup, type Project, type SessionGroup, type Worktree } from "@/projects/api"
+import { covers, goneTabs, groupHolds, groupProject, inProject, placed, projectGroup, projectsApi, worktreeGroup, type CloneRequest, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import { linkedMachines, remoteMachines, type AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
 /** Where a refusal to add a project shows, beside the rows it would add. */
 export const ADDING = "adding"
+export type CloneJob = { request: CloneRequest; node: NodeId; instance?: string; running: boolean; error: string | null }
 
 /** The projects of `node`, once listed. */
 export function projectsOf(state: Pick<ProjectsState, "projectTree" | "nodeProjects">, node: NodeId): Project[] | null {
@@ -41,6 +42,10 @@ export function scopeHasProject(state: AppState, node: NodeId, project: string):
 }
 
 export interface ProjectsState {
+  clones: Record<string, CloneJob>
+  cloneProject: (request: CloneRequest, node?: NodeId, instance?: string) => Promise<void>
+  cancelClone: (id: string) => Promise<void>
+  dismissClone: (id: string) => void
   /** The projects of the server's own node, ordered by root, once listed. */
   projectTree: Project[] | null
   /** The projects of each linked node the page listed. */
@@ -63,7 +68,7 @@ export interface ProjectsState {
   addProject: (path: string, node?: NodeId, instance?: string) => Promise<boolean>
   /** Creates a worktree of the project on `branch`, named for it when
    * empty, picks it, and opens a chat there. */
-  createWorktree: (projectId: string, branch: string, node?: NodeId, instance?: string) => Promise<boolean>
+  createWorktree: (projectId: string, branch: string, node?: NodeId, instance?: string, options?: { base?: string; upstream?: string }) => Promise<boolean>
   /** Removes a worktree, keeping its branch; its sessions move to the main
    * checkout. */
   removeWorktree: (worktree: Worktree) => Promise<boolean>
@@ -157,6 +162,35 @@ export function createProjectsSlice(
     }
 
     return {
+      clones: {},
+      cloneProject: async (request, node = SELF_NODE, instance) => {
+        if (get().clones[request.id]?.running) return
+        let job: CloneJob = { request, node, instance, running: true, error: null }
+        set({ clones: { ...get().clones, [request.id]: job } })
+        try {
+          const target = selectTarget(get(), node, { instance, cwd: request.parent, http: true })
+          job = { ...job, instance: target.instance }
+          set({ clones: { ...get().clones, [request.id]: job } })
+          const added = await projectsApi(fetch, storage, node, target.instance).clone(request)
+          get().pickProject(projectGroup(added))
+          await refreshProjectsOf(node)
+          set({ clones: { ...get().clones, [request.id]: { ...job, running: false } } })
+          get().dismissClone(request.id)
+        } catch (error) {
+          set({ clones: { ...get().clones, [request.id]: { ...job, running: false, error: message(error) } } })
+        }
+      },
+      cancelClone: async id => {
+        const job = get().clones[id]
+        if (!job?.running) return
+        try { await projectsApi(fetch, storage, job.node, job.instance).cancelClone(id) }
+        catch (error) { if (get().clones[id]) set({ clones: { ...get().clones, [id]: { ...get().clones[id]!, error: message(error) } } }) }
+      },
+      dismissClone: id => {
+        if (get().clones[id]?.running) return
+        const { [id]: _dismissed, ...clones } = get().clones
+        set({ clones })
+      },
       projectTree: null,
       nodeProjects: {},
       projectsError: null,
@@ -188,13 +222,13 @@ export function createProjectsSlice(
         await refreshProjectsOf(node)
         return true
       },
-      createWorktree: async (projectId, branch, node = SELF_NODE, instance) => {
+      createWorktree: async (projectId, branch, node = SELF_NODE, instance, options) => {
         const row = refusalRow(projectId, node, instance)
         dismissRefusal(row)
         let created: Worktree
         try {
           const target = selectTarget(get(), node, { instance })
-          created = await projectsApi(fetch, storage, node, target.instance).createWorktree(projectId, branch.trim())
+          created = await projectsApi(fetch, storage, node, target.instance).createWorktree(projectId, branch.trim(), options?.base, options?.upstream)
         } catch (error) {
           return refuse(row, error)
         }

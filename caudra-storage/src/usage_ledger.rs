@@ -39,6 +39,7 @@ pub enum LedgerPurpose {
     Title,
     Btw,
     Extract,
+    ChangeRequest,
     ToolJsonRepair,
     Decision,
     Image,
@@ -57,6 +58,7 @@ impl LedgerPurpose {
             Self::Title => "title",
             Self::Btw => "btw",
             Self::Extract => "extract",
+            Self::ChangeRequest => "change_request",
             Self::ToolJsonRepair => "tool_json_repair",
             Self::Decision => "decision",
             Self::Image => "image",
@@ -75,6 +77,7 @@ impl LedgerPurpose {
             "title" => Some(Self::Title),
             "btw" => Some(Self::Btw),
             "extract" => Some(Self::Extract),
+            "change_request" => Some(Self::ChangeRequest),
             "tool_json_repair" => Some(Self::ToolJsonRepair),
             "decision" => Some(Self::Decision),
             "image" => Some(Self::Image),
@@ -573,6 +576,7 @@ mod tests {
     #[test_case(LedgerPurpose::Title ; "title")]
     #[test_case(LedgerPurpose::Btw ; "btw")]
     #[test_case(LedgerPurpose::Extract ; "extract")]
+    #[test_case(LedgerPurpose::ChangeRequest ; "change_request")]
     #[test_case(LedgerPurpose::ToolJsonRepair ; "tool_json_repair")]
     #[test_case(LedgerPurpose::Decision ; "decision")]
     #[test_case(LedgerPurpose::Image ; "image")]

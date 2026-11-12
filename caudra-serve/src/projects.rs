@@ -10,10 +10,12 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{self, Display, Formatter};
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+use std::{fs, io};
 
 use axum::extract::{self, State};
 use axum::response::{IntoResponse, Response};
@@ -24,6 +26,9 @@ use caudra_agent::worktree::git::{GitError, QUERY_TIMEOUT, TREE_TIMEOUT};
 use caudra_agent::worktree::{
     self, Backend, Changes, NewWorktree, Removal, RemoveRequest, WorktreeError, counterpart, label,
 };
+use caudra_files::scm::ops;
+use caudra_files::scm::remote::NamedWebRemote;
+use caudra_files::scm::repo::Repo;
 use caudra_storage::checkout::{self, CheckoutMember, RepositoryKey};
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{
@@ -32,7 +37,7 @@ use caudra_storage::sessions::{
 use caudra_storage::state::{self, SCOPE_GLOBAL, StateKey, StateStore};
 use caudra_storage::worktrees::{self as recorded, LeasedMove};
 use caudra_storage::{StateClass, StateDir, StorageError, now_epoch};
-use caudra_terminal_host::bounded_process::ProcessGroups;
+use caudra_terminal_host::bounded_process::{ProcessGroups, run_detached};
 use http::StatusCode;
 use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
@@ -52,7 +57,7 @@ use crate::removals::{
 use crate::roots::Roots;
 use crate::sessions::HostSessions;
 use crate::terminal::{Terminals, Unclaimed};
-use crate::workbench::CaudraDirs;
+use crate::workbench::{CaudraDirs, RemoteRef};
 
 pub(crate) const PROJECTS_PATH: &str = "/projects";
 pub(crate) const PROJECT_PATH: &str = "/projects/{id}";
@@ -85,10 +90,52 @@ const INJECTED_FAILURE: &str = "the test made this storage step fail";
 /// that branch exists. Removing one asks two: whether it has changes, before
 /// its idle sessions close and again before it is removed.
 const QUERIES_PER_CHANGE: u32 = 3;
+/// As long as git may take to create a worktree tracking nothing, or remove
+/// one.
+const CHANGE_LIFETIME: Duration =
+    TREE_TIMEOUT.saturating_add(QUERY_TIMEOUT.saturating_mul(QUERIES_PER_CHANGE));
+/// A worktree that tracks an upstream asks three more: whether the upstream
+/// names a commit, whether its branch exists, then what that branch tracks
+/// or to track it. Then it fast-forwards to it.
+const UPSTREAM_QUERIES: u32 = 3;
 /// As long as git may take to create or remove a worktree, which the request
 /// keeps its connection open for.
-pub(crate) const WORKTREE_LIFETIME: Duration =
-    TREE_TIMEOUT.saturating_add(QUERY_TIMEOUT.saturating_mul(QUERIES_PER_CHANGE));
+pub(crate) const WORKTREE_LIFETIME: Duration = CHANGE_LIFETIME
+    .saturating_add(TREE_TIMEOUT)
+    .saturating_add(QUERY_TIMEOUT.saturating_mul(UPSTREAM_QUERIES));
+const REMOTE_REFS: &str = "refs/remotes/";
+/// What a branch that existed tracks, when it tracks nothing.
+const NO_UPSTREAM: &str = "no remote branch";
+pub(crate) const TRACKS_ANOTHER: &str =
+    "Check it out without an upstream, or choose another branch name";
+pub(crate) const CLONE_PATH: &str = "/projects/clone";
+pub(crate) const CLONE_RUN_PATH: &str = "/projects/clone/{id}";
+/// A large repository over a slow link takes a while.
+const CLONE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+/// Over SSH, then over HTTPS.
+const CLONE_ATTEMPTS: u32 = 2;
+const CLONE_LIFETIME: Duration = CLONE_TIMEOUT.saturating_mul(CLONE_ATTEMPTS);
+const MAX_CLONE_ID: usize = 64;
+const MAX_FOLDER_NAME: usize = 255;
+const GIT_SUFFIX: &str = ".git";
+const GIT_ENTRY: &str = ".git";
+const URL_SEPARATOR: char = '/';
+/// Variables that would point git at another repository than the one asked.
+const FOREIGN_REPOSITORY: [&str; 4] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+];
+pub(crate) const UPSTREAM_OPTION: &str = "An upstream cannot start with a dash";
+pub(crate) const CHOOSE_DESTINATION: &str = "Choose a destination path";
+pub(crate) const NOT_A_DIRECTORY: &str = "is not a directory";
+pub(crate) const NOT_EMPTY: &str = "is not empty";
+pub(crate) const CLONE_CANCELLED: &str = "Cloning was cancelled";
+pub(crate) const CLONE_ID: &str = "Name the clone with 1 to 64 letters, digits or dashes";
+pub(crate) const CLONE_RUNNING: &str = "A clone with that id is already running";
+pub(crate) const FOLDER_NAME: &str = "Name the folder without slashes, colons or control characters, and do not start it with a dot or dash";
+pub(crate) const CLONE_THERE: &str = "already has a clone running into it";
 /// Follows the name of a session a removal is refused for that closed but
 /// has not stopped yet.
 const STILL_STOPPING: &str = "still stopping";
@@ -183,6 +230,34 @@ pub(crate) enum ProjectError {
         "session {0} is still moving out of a worktree being removed. Ask again once the removal ends"
     )]
     StillMoving(String),
+    #[error(
+        "Branch {0} is checked out in the main checkout. Open the main checkout, or use Switch there"
+    )]
+    CheckedOutInMain(String),
+    #[error("{UPSTREAM_OPTION}")]
+    OptionLikeUpstream,
+    #[error(
+        "Branch {branch} already exists and tracks {current}, not {requested}. {TRACKS_ANOTHER}"
+    )]
+    TracksAnother {
+        branch: String,
+        current: String,
+        requested: String,
+    },
+    #[error("{0}")]
+    BadClone(&'static str),
+    #[error("{CHOOSE_DESTINATION}")]
+    ChooseDestination,
+    #[error("{} {NOT_A_DIRECTORY}", .0.display())]
+    DestinationNotDirectory(PathBuf),
+    #[error("{} {NOT_EMPTY}", .0.display())]
+    DestinationNotEmpty(PathBuf),
+    #[error("{} {CLONE_THERE}", .0.display())]
+    CloningThere(PathBuf),
+    #[error("{CLONE_CANCELLED}")]
+    CloneCancelled,
+    #[error("{0}")]
+    CloneFailed(String),
 }
 
 impl ProjectError {
@@ -198,7 +273,12 @@ impl ProjectError {
             Self::Relative(_)
             | Self::NotADirectory { .. }
             | Self::BadCursor(_)
-            | Self::BadArchived(_) => StatusCode::BAD_REQUEST,
+            | Self::BadArchived(_)
+            | Self::OptionLikeUpstream
+            | Self::BadClone(_)
+            | Self::ChooseDestination
+            | Self::DestinationNotDirectory(_)
+            | Self::DestinationNotEmpty(_) => StatusCode::BAD_REQUEST,
             Self::OutsideRoots(_) => StatusCode::FORBIDDEN,
             Self::UnknownProject(_) | Self::UnknownWorktree(_) | Self::UnknownSession(_) => {
                 StatusCode::NOT_FOUND
@@ -210,7 +290,12 @@ impl ProjectError {
             | Self::Dirty { .. }
             | Self::Held { .. }
             | Self::TerminalsOpen { .. }
-            | Self::TerminalStarting(_) => StatusCode::CONFLICT,
+            | Self::TerminalStarting(_)
+            | Self::CheckedOutInMain(_)
+            | Self::TracksAnother { .. }
+            | Self::CloningThere(_)
+            | Self::CloneCancelled => StatusCode::CONFLICT,
+            Self::CloneFailed(_) => StatusCode::BAD_GATEWAY,
             Self::ServerStopping
             | Self::StoppingKeptProject
             | Self::ChangesStuck
@@ -343,6 +428,29 @@ pub(crate) struct Worktree {
     /// The main checkout, which stays.
     pub main: bool,
     pub sessions: Vec<ProjectSession>,
+    /// Where the checkout's branch lives on its code host.
+    pub remote: Option<RemoteRef>,
+    /// Every remote with a code host page, the one `remote` describes first.
+    pub remotes: Vec<NamedRemoteRef>,
+}
+
+/// A remote with a code host page, as its fetch URL is configured.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct NamedRemoteRef {
+    pub name: String,
+    /// Lowercase, with the port an HTTP(S) URL named.
+    pub host: String,
+    pub path: String,
+}
+
+impl From<NamedWebRemote> for NamedRemoteRef {
+    fn from(remote: NamedWebRemote) -> Self {
+        Self {
+            host: remote.web.authority().to_ascii_lowercase(),
+            path: remote.web.path().to_owned(),
+            name: remote.name,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -372,6 +480,53 @@ pub(crate) struct SessionDirectory {
     pub remote: bool,
 }
 
+/// A repository to clone. The browser makes up `id`, which a cancel names.
+#[derive(Deserialize)]
+pub(crate) struct CloneProject {
+    pub id: String,
+    pub https_url: String,
+    #[serde(default)]
+    pub ssh_url: Option<String>,
+    pub parent: PathBuf,
+    /// The folder's name, else the repository's.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// One clone running: where it goes, and the git it runs, which a cancel
+/// kills.
+struct CloneRun {
+    destination: PathBuf,
+    processes: ProcessGroups,
+    cancelled: AtomicBool,
+}
+
+impl CloneRun {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.processes.stop_within(Duration::ZERO);
+    }
+}
+
+/// A clone listed as running until dropped.
+struct CloneTicket {
+    changing: Arc<Changing>,
+    id: String,
+    run: Arc<CloneRun>,
+}
+
+impl Drop for CloneTicket {
+    fn drop(&mut self) {
+        self.changing.clones().remove(&self.id);
+    }
+}
+
+/// The worktree a check-out answers, and whether it was there already.
+pub(crate) struct Checkout {
+    pub worktree: Worktree,
+    pub reused: bool,
+}
+
 #[derive(Deserialize)]
 pub(crate) struct AddProject {
     pub path: PathBuf,
@@ -383,6 +538,10 @@ pub(crate) struct CreateWorktree {
     pub branch: Option<String>,
     #[serde(default)]
     pub base: Option<String>,
+    /// `<remote>/<branch>`: the branch starts there, when it does not exist
+    /// yet and no base is named, and tracks it.
+    #[serde(default)]
+    pub upstream: Option<String>,
 }
 
 pub(crate) async fn list(
@@ -415,11 +574,44 @@ pub(crate) async fn create(
     Json(request): Json<CreateWorktree>,
 ) -> Result<(StatusCode, Json<Worktree>), ProjectError> {
     let _hold = lifetime.hold(WORKTREE_LIFETIME);
-    let worktree = change(state, move |projects| {
-        projects.create(&id, request.branch.as_deref(), request.base.as_deref())
+    let checkout = change(state, move |projects| {
+        projects.check_out(
+            &id,
+            request.branch.as_deref(),
+            request.base.as_deref(),
+            request.upstream.as_deref(),
+        )
     })
     .await?;
-    Ok((StatusCode::CREATED, Json(worktree)))
+    let status = if checkout.reused {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok((status, Json(checkout.worktree)))
+}
+
+/// `POST /projects/clone`: clones a repository into a new folder under
+/// `parent` with the machine's own git credentials, then adds it as a
+/// project.
+pub(crate) async fn clone(
+    State(state): State<Arc<NodeState>>,
+    Extension(lifetime): Extension<Lifetime>,
+    Json(request): Json<CloneProject>,
+) -> Result<(StatusCode, Json<Project>), ProjectError> {
+    let _hold = lifetime.hold(CLONE_LIFETIME);
+    let project = change(state, move |projects| projects.clone_project(request)).await?;
+    Ok((StatusCode::CREATED, Json(project)))
+}
+
+/// `DELETE /projects/clone/{id}`: stops the clone, which then answers that
+/// it was cancelled. An id that names no clone running is no error.
+pub(crate) async fn cancel_clone(
+    State(state): State<Arc<NodeState>>,
+    extract::Path(id): extract::Path<String>,
+) -> StatusCode {
+    state.projects.changing.cancel_clone(&id);
+    StatusCode::NO_CONTENT
 }
 
 pub(crate) async fn remove(
@@ -498,6 +690,9 @@ pub(crate) struct Changing {
     changed: Condvar,
     /// The git the changes run, in process groups of its own.
     processes: ProcessGroups,
+    /// The clones running by the id their browser gave them, each in process
+    /// groups of its own, so a cancel stops that one only.
+    clones: Mutex<HashMap<String, Arc<CloneRun>>>,
 }
 
 #[derive(Default)]
@@ -549,7 +744,47 @@ impl Changing {
     /// Kills the git the changes still run, and waits up to `within` for it
     /// to end; whether it did.
     pub(crate) fn kill_within(&self, within: Duration) -> bool {
+        for run in self.clones().values() {
+            run.cancel();
+        }
         self.processes.stop_within(within)
+    }
+
+    /// Lists a clone into `destination` as running under `id`, unless one
+    /// already runs under that id or into that folder.
+    fn start_clone(
+        self: &Arc<Self>,
+        id: &str,
+        destination: &Path,
+    ) -> Result<CloneTicket, ProjectError> {
+        let mut clones = self.clones();
+        if clones.contains_key(id) {
+            return Err(ProjectError::BadClone(CLONE_RUNNING));
+        }
+        if clones.values().any(|run| run.destination == destination) {
+            return Err(ProjectError::CloningThere(destination.to_owned()));
+        }
+        let run = Arc::new(CloneRun {
+            destination: destination.to_owned(),
+            processes: ProcessGroups::default(),
+            cancelled: AtomicBool::new(false),
+        });
+        clones.insert(id.to_owned(), Arc::clone(&run));
+        Ok(CloneTicket {
+            changing: Arc::clone(self),
+            id: id.to_owned(),
+            run,
+        })
+    }
+
+    pub(crate) fn cancel_clone(&self, id: &str) {
+        if let Some(run) = self.clones().get(id) {
+            run.cancel();
+        }
+    }
+
+    fn clones(&self) -> MutexGuard<'_, HashMap<String, Arc<CloneRun>>> {
+        self.clones.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn processes(&self) -> &ProcessGroups {
@@ -1011,19 +1246,88 @@ impl Projects {
             .ok_or(ProjectError::NotARepository(project.root))
     }
 
-    /// Creates a worktree of the project's repository on `branch`, named for
-    /// it when `None`, starting at `base`, `HEAD` when `None`, then moves
-    /// the sessions left in its removed worktrees back out.
+    #[cfg(test)]
     pub(crate) fn create(
         &self,
         project_id: &str,
         branch: Option<&str>,
         base: Option<&str>,
     ) -> Result<Worktree, ProjectError> {
+        self.check_out(project_id, branch, base, None)
+            .map(|checkout| checkout.worktree)
+    }
+
+    /// Creates a worktree of the project's repository on `branch`, named for
+    /// it when `None`, starting at `base`, `HEAD` when `None`, the branch
+    /// tracking `upstream` when there is one, then moves the sessions left in
+    /// its removed worktrees back out. A branch a linked worktree has checked out already answers that
+    /// worktree, fast-forwarded to `upstream` where it can be. A branch the
+    /// main checkout has is refused. A branch that existed keeps what it tracks,
+    /// so `upstream` must be that already.
+    pub(crate) fn check_out(
+        &self,
+        project_id: &str,
+        branch: Option<&str>,
+        base: Option<&str>,
+        upstream: Option<&str>,
+    ) -> Result<Checkout, ProjectError> {
         let project = self.project(project_id)?;
         let Some(repository) = project.repository else {
             return Err(ProjectError::NotARepository(project.root));
         };
+        let branch = branch.filter(|branch| !branch.is_empty());
+        let git = self.backend.git_in(&project.root);
+        let tracked = upstream
+            .map(|upstream| {
+                if upstream.starts_with('-') {
+                    return Err(ProjectError::OptionLikeUpstream);
+                }
+                let reference = format!("{REMOTE_REFS}{upstream}");
+                git.commit(&reference)
+                    .map_err(|error| ProjectError::from(WorktreeError::Git(error)))?;
+                Ok(reference)
+            })
+            .transpose()?;
+        let existing = branch.and_then(|branch| {
+            project
+                .worktrees
+                .iter()
+                .flatten()
+                .find(|worktree| worktree.branch.as_deref() == Some(branch))
+        });
+        if let Some(existing) = existing
+            && existing.main
+        {
+            return Err(ProjectError::CheckedOutInMain(
+                branch.unwrap_or_default().to_owned(),
+            ));
+        }
+        let existed = match (branch, &tracked) {
+            (Some(branch), Some(_)) if existing.is_none() => git.has_branch(branch)?,
+            _ => existing.is_some(),
+        };
+        if let (Some(branch), Some(tracked)) = (branch, &tracked)
+            && existed
+        {
+            let current = git.upstream_of(branch)?;
+            if current.as_ref() != Some(tracked) {
+                return Err(ProjectError::TracksAnother {
+                    branch: branch.to_owned(),
+                    current: current
+                        .map_or_else(|| NO_UPSTREAM.to_owned(), |current| short_ref(&current)),
+                    requested: short_ref(tracked),
+                });
+            }
+        }
+        if let Some(existing) = existing {
+            if let Some(tracked) = &tracked {
+                self.fast_forward(&existing.root, tracked);
+            }
+            return Ok(Checkout {
+                worktree: existing.clone(),
+                reused: true,
+            });
+        }
         #[cfg(test)]
         self.paused(Step::Changing, &project.root);
         let created = worktree::create(
@@ -1031,11 +1335,25 @@ impl Projects {
             &NewWorktree {
                 source: &project.root,
                 main_root: &project.root,
-                branch: branch.filter(|branch| !branch.is_empty()),
-                base: base.unwrap_or(DEFAULT_BASE),
+                branch,
+                base: base.or(tracked.as_deref()).unwrap_or(DEFAULT_BASE),
                 carry: false,
             },
         )?;
+        if let Some(tracked) = &tracked {
+            let tracks = existed
+                || self
+                    .backend
+                    .git_in(&created.root)
+                    .set_upstream(tracked)
+                    .inspect_err(|error| {
+                        tracing::warn!(%error, root = %created.root.display(), "the worktree tracks nothing");
+                    })
+                    .is_ok();
+            if tracks {
+                self.fast_forward(&created.root, tracked);
+            }
+        }
         self.changes.projects();
         let visible = self.host.session_visibility().snapshot(&self.storage)?;
         if let Err(error) = recorded::reconcile_repository_where(&self.storage, &repository, |id| {
@@ -1043,13 +1361,128 @@ impl Projects {
         }) {
             tracing::warn!(%error, root = %created.root.display(), "could not record worktrees");
         }
-        Ok(Worktree {
-            id: path_id(&created.root),
-            root: created.root,
-            branch: created.branch,
-            main: false,
-            sessions: Vec::new(),
+        let (remote, remotes) = code_host(&created.root);
+        Ok(Checkout {
+            worktree: Worktree {
+                id: path_id(&created.root),
+                remote,
+                remotes,
+                root: created.root,
+                branch: created.branch,
+                main: false,
+                sessions: Vec::new(),
+            },
+            reused: false,
         })
+    }
+
+    /// Fast-forwards the worktree at `root` to `target`, the upstream its
+    /// branch tracks. A branch that moved past it or a change in the way
+    /// leaves it where it is: the worktree opens all the same.
+    fn fast_forward(&self, root: &Path, target: &str) {
+        if let Err(error) = self.backend.git_in(root).fast_forward(target) {
+            tracing::warn!(%error, root = %root.display(), target, "the worktree stays where it is");
+        }
+    }
+
+    /// Clones `request`'s repository into a new folder and adds it, trying
+    /// SSH first when the node's projects use it, then HTTPS. What a failed
+    /// or cancelled attempt left goes, as long as the folder holds nothing
+    /// else.
+    pub(crate) fn clone_project(&self, request: CloneProject) -> Result<Project, ProjectError> {
+        if !(1..=MAX_CLONE_ID).contains(&request.id.len())
+            || !request
+                .id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err(ProjectError::BadClone(CLONE_ID));
+        }
+        if !ops::is_https_url(&request.https_url)
+            || request
+                .ssh_url
+                .as_deref()
+                .is_some_and(|url| !ops::is_ssh_url(url))
+        {
+            return Err(ProjectError::BadClone(ops::INVALID_URL));
+        }
+        let destination = self.clone_destination(&request)?;
+        let ticket = self.changing.start_clone(&request.id, &destination)?;
+        let existed = claim(&destination)?;
+        let urls = match request.ssh_url {
+            Some(ssh) if self.prefers_ssh() => vec![ssh, request.https_url],
+            _ => vec![request.https_url],
+        };
+        let mut failures = Vec::new();
+        for url in urls {
+            match clone_into(&url, &destination, &ticket.run.processes) {
+                Ok(()) => return self.add(&destination),
+                Err(said) => {
+                    empty_partial(&destination);
+                    if ticket.run.cancelled.load(Ordering::SeqCst) {
+                        release(&destination, existed);
+                        return Err(ProjectError::CloneCancelled);
+                    }
+                    failures.push(format!("{url}: {said}"));
+                }
+            }
+        }
+        release(&destination, existed);
+        Err(ProjectError::CloneFailed(failures.join("\n\n")))
+    }
+
+    /// The folder a clone goes to, one folder below a directory this
+    /// machine lets a hub reach.
+    fn clone_destination(&self, request: &CloneProject) -> Result<PathBuf, ProjectError> {
+        if request.parent.as_os_str().is_empty() {
+            return Err(ProjectError::ChooseDestination);
+        }
+        if !request.parent.is_absolute() {
+            return Err(ProjectError::Relative(request.parent.clone()));
+        }
+        let parent = request
+            .parent
+            .canonicalize()
+            .ok()
+            .filter(|parent| parent.is_dir())
+            .ok_or_else(|| ProjectError::DestinationNotDirectory(request.parent.clone()))?;
+        if self
+            .roots
+            .as_ref()
+            .is_some_and(|roots| !roots.holds(&parent))
+        {
+            return Err(ProjectError::OutsideRoots(parent));
+        }
+        let name = match request.name.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() => name.to_owned(),
+            _ => repository_name(&request.https_url),
+        };
+        if !folder_name(&name) {
+            return Err(ProjectError::BadClone(FOLDER_NAME));
+        }
+        let destination = parent.join(name);
+        if destination.parent() != Some(parent.as_path()) {
+            return Err(ProjectError::BadClone(FOLDER_NAME));
+        }
+        Ok(destination)
+    }
+
+    /// Whether the node's projects reach their code hosts over SSH, so a new
+    /// remote tries SSH first.
+    pub(crate) fn prefers_ssh(&self) -> bool {
+        let projects = match self.list() {
+            Ok(projects) => projects,
+            Err(error) => {
+                tracing::warn!(%error, "could not list the projects to pick SSH or HTTPS");
+                return false;
+            }
+        };
+        projects
+            .iter()
+            .filter(|project| project.worktrees.is_some())
+            .any(|project| {
+                Repo::discover(&project.root).is_ok_and(|repo| repo.uses_ssh().unwrap_or(false))
+            })
     }
 
     /// Removes a linked worktree, keeping its branch, and moves its sessions
@@ -1598,12 +2031,17 @@ fn checkouts(
         .collect();
     let mut worktrees: Vec<Worktree> = members
         .iter()
-        .map(|member| Worktree {
-            id: path_id(&member.root),
-            root: member.root.clone(),
-            branch: member.branch.clone(),
-            main: member.admin.is_none(),
-            sessions: Vec::new(),
+        .map(|member| {
+            let (remote, remotes) = code_host(&member.root);
+            Worktree {
+                id: path_id(&member.root),
+                root: member.root.clone(),
+                branch: member.branch.clone(),
+                main: member.admin.is_none(),
+                sessions: Vec::new(),
+                remote,
+                remotes,
+            }
         })
         .collect();
     let mut elsewhere = Vec::new();
@@ -1614,6 +2052,144 @@ fn checkouts(
         }
     }
     (worktrees, elsewhere)
+}
+
+/// The folder name a clone of `url` takes: its last segment, without `.git`.
+fn repository_name(url: &str) -> String {
+    let last = url
+        .trim_end_matches(URL_SEPARATOR)
+        .rsplit([URL_SEPARATOR, ':'])
+        .next()
+        .unwrap_or_default();
+    last.strip_suffix(GIT_SUFFIX).unwrap_or(last).to_owned()
+}
+
+/// Whether `name` is one path component git never reads as an option, on
+/// every platform: no separator, no drive or stream colon, no `.` or `..`.
+fn folder_name(name: &str) -> bool {
+    let mut components = Path::new(name).components();
+    (1..=MAX_FOLDER_NAME).contains(&name.len())
+        && !name.starts_with(['.', '-'])
+        && !name
+            .chars()
+            .any(|character| matches!(character, '/' | '\\' | ':') || character.is_control())
+        && matches!(
+            (components.next(), components.next()),
+            (Some(Component::Normal(only)), None) if only == name
+        )
+}
+
+/// Clones `url` into `destination` with the machine's own credentials,
+/// never prompting: git runs with no terminal to ask on and ssh in batch
+/// mode. The error is what git said.
+fn clone_into(url: &str, destination: &Path, processes: &ProcessGroups) -> Result<(), String> {
+    let mut git = Command::new("git");
+    git.args(["clone", "--quiet", "--", url])
+        .arg(destination)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    for key in FOREIGN_REPOSITORY {
+        git.env_remove(key);
+    }
+    ops::batch_ssh(&mut git, None);
+    let finished =
+        run_detached(git, CLONE_TIMEOUT, processes).map_err(|error| error.to_string())?;
+    if finished.status.success() {
+        return Ok(());
+    }
+    Err(String::from_utf8_lossy(&finished.stderr_tail)
+        .trim()
+        .to_owned())
+}
+
+/// Makes `destination` the folder a clone fills: a new one, else one that
+/// is there and empty already, and answers whether it was there.
+fn claim(destination: &Path) -> Result<bool, ProjectError> {
+    let unusable = |source| ProjectError::NotADirectory {
+        path: destination.to_owned(),
+        source,
+    };
+    match fs::create_dir(destination) {
+        Ok(()) => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(unusable(error)),
+    }
+    if !destination
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
+        return Err(ProjectError::DestinationNotDirectory(
+            destination.to_owned(),
+        ));
+    }
+    match destination.read_dir().map_err(unusable)?.next() {
+        None => Ok(true),
+        Some(_) => Err(ProjectError::DestinationNotEmpty(destination.to_owned())),
+    }
+}
+
+/// Empties `destination` of what a failed attempt left, when it holds
+/// nothing but that: git's own directory and what git checked out beside
+/// it. The folder was empty when the clone claimed it, and no other clone
+/// fills it meanwhile.
+fn empty_partial(destination: &Path) {
+    let Ok(entries) = destination.read_dir() else {
+        return;
+    };
+    let entries: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    if !entries.is_empty()
+        && !entries
+            .iter()
+            .any(|entry| entry.file_name().is_some_and(|name| name == GIT_ENTRY))
+    {
+        tracing::warn!(destination = %destination.display(), "a failed clone left a folder holding more than it, which stays");
+        return;
+    }
+    let removed = entries.iter().try_for_each(|entry| {
+        if entry.is_dir() && !entry.is_symlink() {
+            fs::remove_dir_all(entry)
+        } else {
+            fs::remove_file(entry)
+        }
+    });
+    if let Err(error) = removed {
+        tracing::warn!(%error, destination = %destination.display(), "could not remove what a failed clone left");
+    }
+}
+
+/// Removes the folder a clone that failed made, once it is empty again. A
+/// folder that was there before stays.
+fn release(destination: &Path, existed: bool) {
+    if existed {
+        return;
+    }
+    if let Err(error) = fs::remove_dir(destination) {
+        tracing::warn!(%error, destination = %destination.display(), "could not remove the folder a failed clone made");
+    }
+}
+
+/// `reference` as a person names it: `origin/main` for a remote-tracking
+/// branch.
+fn short_ref(reference: &str) -> String {
+    reference
+        .strip_prefix(REMOTE_REFS)
+        .unwrap_or(reference)
+        .to_owned()
+}
+
+/// Where the branch checked out at `root` lives on its code host, and every
+/// remote with a code host page, read without running git.
+fn code_host(root: &Path) -> (Option<RemoteRef>, Vec<NamedRemoteRef>) {
+    let Ok(repo) = Repo::discover(root) else {
+        return (None, Vec::new());
+    };
+    let remote = repo.web_remote().ok().flatten().map(RemoteRef::from);
+    let remotes = repo
+        .web_remotes()
+        .unwrap_or_default()
+        .into_iter()
+        .map(NamedRemoteRef::from)
+        .collect();
+    (remote, remotes)
 }
 
 fn innermost(members: &[CheckoutMember], cwd: &Path) -> Option<usize> {
@@ -1702,22 +2278,21 @@ mod tests {
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::thread;
-    use std::time::Duration;
-    #[cfg(unix)]
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     #[cfg(unix)]
     use axum::response::IntoResponse;
     use caudra_agent::worktree::git::recording::Recording;
     use caudra_agent::worktree::git::{Git, GitError};
     use caudra_agent::worktree::{Backend, GENERATED_BRANCH_PREFIX, WorktreeError};
+    use caudra_files::scm::ops::INVALID_URL;
     use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::sessions::{
         OpenSession, Session, SessionDatabase, SessionError, SessionLease, TitleSource,
     };
     use caudra_storage::worktrees;
     use caudra_storage::{StateDir, now_epoch};
-    use caudra_terminal_host::bounded_process::{MAX_IN_FLIGHT, ProcessError};
+    use caudra_terminal_host::bounded_process::{MAX_IN_FLIGHT, ProcessError, ProcessGroups};
     use http::{Method, StatusCode};
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
@@ -1725,9 +2300,12 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Changing, Failing, LISTING_MOVES_THEM, NAMED, PROJECT_PATH, PROJECT_WORKTREES_PATH,
+        CHOOSE_DESTINATION, CLONE_ID, CLONE_PATH, CLONE_RUN_PATH, CLONE_THERE, Changing,
+        CloneProject, FOLDER_NAME, Failing, LISTING_MOVES_THEM, NAMED, NO_UPSTREAM,
+        NOT_A_DIRECTORY, NOT_EMPTY, NamedRemoteRef, PROJECT_PATH, PROJECT_WORKTREES_PATH,
         PROJECTS_PATH, Project, ProjectError, Projects, SESSION_PATH, STILL_OPEN, STILL_STOPPING,
-        Step, Subject, WORKTREE_LIFETIME, WORKTREE_PATH, Worktree, named, path_id, worktree_status,
+        Step, Subject, TRACKS_ANOTHER, UPSTREAM_OPTION, WORKTREE_LIFETIME, WORKTREE_PATH, Worktree,
+        clone_into, named, path_id, repository_name, worktree_status,
     };
     use crate::auth::LOCALHOST;
     use crate::grouped::{PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
@@ -1792,6 +2370,25 @@ mod tests {
     const VOLATILE: &str = "volatile";
     const BRANCH: &str = "feature/login";
     const OTHER_BRANCH: &str = "feature/signup";
+    const HEAD: &str = "HEAD";
+    const ORIGIN: &str = "origin";
+    const UPSTREAM: &str = "origin/feature/login";
+    const UPSTREAM_REF: &str = "refs/remotes/origin/feature/login";
+    const OTHER_UPSTREAM: &str = "origin/feature/signup";
+    const OTHER_UPSTREAM_REF: &str = "refs/remotes/origin/feature/signup";
+    const UPSTREAM_FORMAT: &str = "--format=%(upstream)";
+    const HOSTED_URL: &str = "https://github.com/team/repo.git";
+    const HOSTED_HOST: &str = "github.com";
+    const HOSTED_PATH: &str = "team/repo";
+    const TRACKED_REMOTE: &str = "upstream";
+    const PORTED_URL: &str = "https://Git.Example.com:8443/team/repo.git";
+    const PORTED_HOST: &str = "git.example.com:8443";
+    const LOCAL_REMOTE: &str = "backup";
+    const REPOSITORY: &str = "repo";
+    const CLONE_RUN: &str = "clone-1";
+    const OTHER_CLONE_RUN: &str = "clone-2";
+    /// Refused at once: nothing listens on port 1.
+    const UNREACHABLE_URL: &str = "https://127.0.0.1:1/team/repo.git";
     const LINKED: &str = "linked";
     #[cfg(unix)]
     const LINK: &str = "link";
@@ -1853,7 +2450,6 @@ mod tests {
     const EXCLUDE_FILE: &str = "exclude";
     const BROKEN_CONFIG: &str = "[[[\n";
     const SHORT_LIFETIME: Duration = Duration::from_millis(200);
-    #[cfg(unix)]
     const SHORT_WAIT: Duration = Duration::from_millis(20);
     /// Far past any answer a test waits for, and past the short lifetime and
     /// the drain budget after it, so a server that never answers or keeps a
@@ -3065,19 +3661,27 @@ mod tests {
 
     /// Every git command creating a worktree, or removing one, may take as
     /// long as its timeout, and the request holds its connection that long,
-    /// which a worktree on a named branch takes in full.
-    #[test_case(Some(BRANCH), true ; "named_branch")]
-    #[test_case(None, false ; "generated_branch")]
+    /// which a worktree on a named branch tracking an upstream takes in full.
+    #[test_case(Some(BRANCH), None, false ; "named_branch")]
+    #[test_case(None, None, false ; "generated_branch")]
+    #[test_case(Some(BRANCH), Some(UPSTREAM), true ; "tracking_an_upstream")]
     fn every_git_command_of_a_worktree_change_fits_the_time_its_request_holds(
         branch: Option<&str>,
+        upstream: Option<&str>,
         takes_it_all: bool,
     ) {
         let fixture = Fixture::new();
         let main = fixture.repository(MAIN);
+        git(&main, &["remote", "add", ORIGIN, HOSTED_URL]);
+        advanced(&main, HEAD);
         let added = fixture.projects.add(&main).unwrap();
 
         let creating = Recording::start();
-        let created = fixture.projects.create(&added.id, branch, None).unwrap();
+        let created = fixture
+            .projects
+            .check_out(&added.id, branch, None, upstream)
+            .unwrap()
+            .worktree;
         let creation = creating.longest();
         drop(creating);
         let removing = Recording::start();
@@ -4876,5 +5480,461 @@ mod tests {
             command: STATUS,
             source: ProcessError::Busy,
         }
+    }
+
+    fn output(root: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .envs(NO_CONFIG)
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    /// Moves `UPSTREAM` to a new commit on top of `from`, leaving the checkout
+    /// alone, and answers the commit.
+    fn advanced(root: &Path, from: &str) -> String {
+        let tree = output(root, &["rev-parse", &format!("{from}^{{tree}}")]);
+        let commit = output(root, &["commit-tree", &tree, "-p", from, "-m", OTHER_TITLE]);
+        git(root, &["update-ref", UPSTREAM_REF, &commit]);
+        commit
+    }
+
+    #[test]
+    fn a_worktree_tracking_an_upstream_starts_there_and_a_check_out_again_reuses_it() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        git(&main, &["remote", "add", ORIGIN, HOSTED_URL]);
+        let first = advanced(&main, HEAD);
+        let project = fixture.projects.add(&main).unwrap();
+        let check_out = |upstream| {
+            fixture
+                .projects
+                .check_out(&project.id, Some(BRANCH), None, upstream)
+                .unwrap()
+        };
+
+        let created = check_out(Some(UPSTREAM));
+        let root = created.worktree.root.clone();
+        assert!(!created.reused);
+        assert_eq!(output(&root, &["rev-parse", HEAD]), first);
+        assert_eq!(
+            output(&root, &["rev-parse", "--symbolic-full-name", "@{upstream}"]),
+            UPSTREAM_REF
+        );
+
+        let second = advanced(&main, UPSTREAM_REF);
+        let reused = check_out(Some(UPSTREAM));
+        assert!(reused.reused);
+        assert_eq!(reused.worktree, created.worktree);
+        assert_eq!(output(&root, &["rev-parse", HEAD]), second);
+
+        advanced(&main, UPSTREAM_REF);
+        assert!(check_out(None).reused);
+        assert_eq!(output(&root, &["rev-parse", HEAD]), second);
+    }
+
+    #[test]
+    fn a_branch_tracking_the_upstream_already_is_checked_out_and_fast_forwarded() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        git(&main, &["remote", "add", ORIGIN, HOSTED_URL]);
+        git(&main, &["branch", BRANCH]);
+        let ahead = advanced(&main, HEAD);
+        git(
+            &main,
+            &["branch", "--set-upstream-to", UPSTREAM_REF, BRANCH],
+        );
+        let project = fixture.projects.add(&main).unwrap();
+
+        let checkout = fixture
+            .projects
+            .check_out(&project.id, Some(BRANCH), None, Some(UPSTREAM))
+            .unwrap();
+
+        assert!(!checkout.reused);
+        assert_eq!(output(&checkout.worktree.root, &["rev-parse", HEAD]), ahead);
+    }
+
+    #[test_case(None, false, NO_UPSTREAM ; "local_branch_tracking_nothing")]
+    #[test_case(Some(OTHER_UPSTREAM_REF), false, OTHER_UPSTREAM ; "local_branch_tracking_another")]
+    #[test_case(Some(OTHER_UPSTREAM_REF), true, OTHER_UPSTREAM ; "worktree_tracking_another")]
+    fn a_check_out_never_moves_or_repoints_a_branch_that_exists(
+        tracks: Option<&str>,
+        in_worktree: bool,
+        current: &str,
+    ) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        git(&main, &["remote", "add", ORIGIN, HOSTED_URL]);
+        git(&main, &["branch", BRANCH]);
+        let start = output(&main, &["rev-parse", BRANCH]);
+        advanced(&main, HEAD);
+        git(&main, &["update-ref", OTHER_UPSTREAM_REF, HEAD]);
+        if let Some(tracks) = tracks {
+            git(&main, &["branch", "--set-upstream-to", tracks, BRANCH]);
+        }
+        let project = fixture.projects.add(&main).unwrap();
+        if in_worktree {
+            fixture
+                .projects
+                .create(&project.id, Some(BRANCH), None)
+                .unwrap();
+        }
+
+        let refused = fixture
+            .projects
+            .check_out(&project.id, Some(BRANCH), None, Some(UPSTREAM))
+            .err()
+            .unwrap();
+
+        assert!(
+            matches!(refused, ProjectError::TracksAnother { .. }),
+            "{refused}"
+        );
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            refused.message(),
+            format!(
+                "Branch {BRANCH} already exists and tracks {current}, not {UPSTREAM}. {TRACKS_ANOTHER}"
+            )
+        );
+        assert_eq!(
+            output(
+                &main,
+                &[
+                    "for-each-ref",
+                    UPSTREAM_FORMAT,
+                    &format!("refs/heads/{BRANCH}")
+                ]
+            ),
+            tracks.unwrap_or_default()
+        );
+        assert_eq!(output(&main, &["rev-parse", BRANCH]), start);
+        assert_eq!(
+            fixture.only_project().worktrees.unwrap().len(),
+            1 + usize::from(in_worktree)
+        );
+    }
+
+    #[test_case(MAIN, None, StatusCode::CONFLICT ; "branch_of_the_main_checkout")]
+    #[test_case(BRANCH, Some("-u"), StatusCode::BAD_REQUEST ; "option_like_upstream")]
+    #[test_case(BRANCH, Some("origin/nowhere"), StatusCode::BAD_REQUEST ; "upstream_naming_no_commit")]
+    fn a_check_out_git_cannot_make_here_is_refused(
+        branch: &str,
+        upstream: Option<&str>,
+        status: StatusCode,
+    ) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let project = fixture.projects.add(&main).unwrap();
+
+        let refused = fixture
+            .projects
+            .check_out(&project.id, Some(branch), None, upstream)
+            .err()
+            .unwrap();
+
+        assert_eq!(refused.status(), status, "{refused}");
+        match upstream {
+            None => assert!(
+                matches!(&refused, ProjectError::CheckedOutInMain(named) if named == MAIN),
+                "{refused}"
+            ),
+            Some(upstream) if upstream.starts_with('-') => {
+                assert_eq!(refused.message(), UPSTREAM_OPTION);
+            }
+            Some(upstream) => assert!(refused.message().contains(upstream), "{refused}"),
+        }
+        assert!(!has_branch(&main, BRANCH));
+    }
+
+    #[test_case(Some(HOSTED_URL) => Some((HOSTED_HOST.to_owned(), HOSTED_PATH.to_owned())) ; "hosted")]
+    #[test_case(None => None ; "unhosted")]
+    fn a_worktree_row_says_where_its_code_host_keeps_it(
+        url: Option<&str>,
+    ) -> Option<(String, String)> {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        if let Some(url) = url {
+            git(&main, &["remote", "add", ORIGIN, url]);
+        }
+        fixture.projects.add(&main).unwrap();
+
+        let worktrees = fixture.only_project().worktrees.unwrap();
+
+        worktrees[0]
+            .remote
+            .clone()
+            .map(|remote| (remote.host, remote.path))
+    }
+
+    #[test]
+    fn a_worktree_row_lists_every_remote_with_a_page_the_tracked_one_first() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        git(&main, &["remote", "add", ORIGIN, HOSTED_URL]);
+        git(&main, &["remote", "add", TRACKED_REMOTE, PORTED_URL]);
+        let local = fixture.path(LOCAL_REMOTE);
+        git(
+            &main,
+            &["remote", "add", LOCAL_REMOTE, &local.to_string_lossy()],
+        );
+        git(
+            &main,
+            &["config", &format!("branch.{MAIN}.remote"), TRACKED_REMOTE],
+        );
+        fixture.projects.add(&main).unwrap();
+
+        let worktrees = fixture.only_project().worktrees.unwrap();
+
+        assert_eq!(
+            worktrees[0].remotes,
+            [
+                NamedRemoteRef {
+                    name: TRACKED_REMOTE.to_owned(),
+                    host: PORTED_HOST.to_owned(),
+                    path: HOSTED_PATH.to_owned(),
+                },
+                NamedRemoteRef {
+                    name: ORIGIN.to_owned(),
+                    host: HOSTED_HOST.to_owned(),
+                    path: HOSTED_PATH.to_owned(),
+                },
+            ]
+        );
+    }
+
+    /// Where a clone request points its parent.
+    #[derive(Clone, Copy)]
+    enum Parent {
+        Unnamed,
+        File,
+        Directory,
+    }
+
+    fn clone_request(fixture: &Fixture, parent: Parent, name: Option<&str>) -> CloneProject {
+        let parent = match parent {
+            Parent::Unnamed => PathBuf::new(),
+            Parent::File => {
+                let file = fixture.path(TRACKED);
+                fs::write(&file, TITLE).unwrap();
+                file
+            }
+            Parent::Directory => fixture.temp.path().canonicalize().unwrap(),
+        };
+        CloneProject {
+            id: CLONE_RUN.into(),
+            https_url: UNREACHABLE_URL.into(),
+            ssh_url: None,
+            parent,
+            name: name.map(Into::into),
+        }
+    }
+
+    #[test_case(Parent::Unnamed, None, CHOOSE_DESTINATION ; "no_parent")]
+    #[test_case(Parent::File, None, NOT_A_DIRECTORY ; "parent_is_a_file")]
+    #[test_case(Parent::Directory, Some(BLOCKER), NOT_EMPTY ; "folder_not_empty")]
+    #[test_case(Parent::Directory, Some(".hidden"), FOLDER_NAME ; "dot_folder")]
+    #[test_case(Parent::Directory, Some("a/b"), FOLDER_NAME ; "nested_folder")]
+    #[test_case(Parent::Directory, Some("c:repo"), FOLDER_NAME ; "drive_or_stream_colon")]
+    #[test_case(Parent::Directory, Some("a\\.."), FOLDER_NAME ; "backslash_parent")]
+    fn a_clone_destination_that_cannot_take_it_is_refused(
+        parent: Parent,
+        name: Option<&str>,
+        sentence: &str,
+    ) {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.path(BLOCKER)).unwrap();
+        fs::write(fixture.path(BLOCKER).join(TRACKED), TITLE).unwrap();
+
+        let refused = fixture
+            .projects
+            .clone_project(clone_request(&fixture, parent, name))
+            .unwrap_err();
+
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{refused}");
+        assert!(refused.message().contains(sentence), "{refused}");
+    }
+
+    #[test_case("not an id", UNREACHABLE_URL, CLONE_ID ; "bad_id")]
+    #[test_case(CLONE_RUN, "http://127.0.0.1:1/team/repo.git", INVALID_URL ; "plain_http")]
+    #[test_case(CLONE_RUN, "--upload-pack=touch", INVALID_URL ; "option_like_url")]
+    fn a_clone_request_git_must_not_see_is_refused(id: &str, url: &str, sentence: &str) {
+        let fixture = Fixture::new();
+        let request = CloneProject {
+            id: id.into(),
+            https_url: url.into(),
+            ..clone_request(&fixture, Parent::Directory, None)
+        };
+
+        let refused = fixture.projects.clone_project(request).unwrap_err();
+
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused.message(), sentence);
+    }
+
+    #[test_case(false ; "new_folder")]
+    #[test_case(true ; "empty_folder")]
+    fn a_failed_clone_says_what_git_said_and_leaves_the_folder_as_it_was(existed: bool) {
+        let fixture = Fixture::new();
+        let destination = fixture.path(LIBRARY);
+        if existed {
+            fs::create_dir(&destination).unwrap();
+        }
+
+        let refused = fixture
+            .projects
+            .clone_project(clone_request(&fixture, Parent::Directory, Some(LIBRARY)))
+            .unwrap_err();
+
+        assert_eq!(refused.status(), StatusCode::BAD_GATEWAY, "{refused}");
+        assert!(
+            refused
+                .message()
+                .starts_with(&format!("{UNREACHABLE_URL}: ")),
+            "{refused}"
+        );
+        assert_eq!(destination.exists(), existed);
+        if existed {
+            assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+        }
+        assert!(fixture.projects.list().unwrap().is_empty());
+        assert!(fixture.projects.changing.clones().is_empty());
+    }
+
+    #[test]
+    fn a_second_clone_into_a_folder_one_fills_is_refused() {
+        let fixture = Fixture::new();
+        let destination = fixture.path(LIBRARY);
+        let _running = fixture
+            .projects
+            .changing
+            .start_clone(OTHER_CLONE_RUN, &destination)
+            .unwrap();
+
+        let refused = fixture
+            .projects
+            .clone_project(clone_request(&fixture, Parent::Directory, Some(LIBRARY)))
+            .unwrap_err();
+
+        assert!(
+            matches!(refused, ProjectError::CloningThere(_)),
+            "{refused}"
+        );
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            refused.message(),
+            format!("{} {CLONE_THERE}", destination.display())
+        );
+        assert!(!destination.exists());
+    }
+
+    #[test]
+    fn a_cancelled_clone_answers_cancelled_and_leaves_nothing() {
+        let fixture = Fixture::new();
+        let silent = std::net::TcpListener::bind((LOCALHOST, 0)).unwrap();
+        let request = CloneProject {
+            https_url: format!(
+                "https://{LOCALHOST}:{}/team/repo.git",
+                silent.local_addr().unwrap().port()
+            ),
+            ..clone_request(&fixture, Parent::Directory, Some(LIBRARY))
+        };
+
+        let refused = thread::scope(|scope| {
+            let cloning = scope.spawn(|| fixture.projects.clone_project(request));
+            let deadline = Instant::now() + HEARD_WITHIN;
+            while !fixture.projects.changing.clones().contains_key(CLONE_RUN) {
+                assert!(Instant::now() < deadline, "the clone never started");
+                thread::sleep(SHORT_WAIT);
+            }
+            fixture.projects.changing.cancel_clone(CLONE_RUN);
+            cloning.join().unwrap().unwrap_err()
+        });
+
+        assert!(matches!(refused, ProjectError::CloneCancelled), "{refused}");
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert!(!fixture.path(LIBRARY).exists());
+    }
+
+    #[test]
+    fn git_clones_into_the_folder_with_the_machines_own_access() {
+        let fixture = Fixture::new();
+        let source = fixture.repository(MAIN);
+        let destination = fixture.path(LIBRARY);
+
+        clone_into(
+            &format!("file://{}", source.display()),
+            &destination,
+            &ProcessGroups::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(destination.join(TRACKED)).unwrap(),
+            TITLE
+        );
+        assert_eq!(
+            fixture.projects.add(&destination).unwrap().root,
+            destination
+        );
+    }
+
+    #[test_case("https://github.com/team/repo.git" ; "https")]
+    #[test_case("git@github.com:team/repo.git" ; "scp_like")]
+    #[test_case("https://gitlab.com/group/sub/repo/" ; "trailing_slash")]
+    #[test_case("ssh://git@gitlab.com/group/repo" ; "no_suffix")]
+    fn a_clone_takes_the_repositorys_name_for_its_folder(url: &str) {
+        assert_eq!(repository_name(url), REPOSITORY);
+    }
+
+    #[test]
+    fn a_reused_worktree_and_a_cancel_answer_over_the_api() {
+        let server = TestServer::start();
+        let fixture = Fixture::new();
+        let root = fixture.repository(MAIN);
+        let (_, body) = signed_in(
+            &server,
+            Method::POST,
+            PROJECTS_PATH,
+            Some(json!({ PATH_FIELD: root })),
+        );
+        let project: Value = serde_json::from_str(&body).unwrap();
+        let worktrees_path =
+            PROJECT_WORKTREES_PATH.replace("{id}", project[ID_FIELD].as_str().unwrap());
+        let create = || {
+            signed_in(
+                &server,
+                Method::POST,
+                &worktrees_path,
+                Some(json!({ BRANCH_FIELD: BRANCH })),
+            )
+        };
+
+        let (created, first) = create();
+        let (reused, second) = create();
+        let (cancelled, _) = signed_in(
+            &server,
+            Method::DELETE,
+            &CLONE_RUN_PATH.replace("{id}", CLONE_RUN),
+            None,
+        );
+        let (refused, refusal) = signed_in(
+            &server,
+            Method::POST,
+            CLONE_PATH,
+            Some(json!({"id": CLONE_RUN, "https_url": UNREACHABLE_URL, "parent": ""})),
+        );
+
+        assert_eq!(created, StatusCode::CREATED, "{first}");
+        assert_eq!(reused, StatusCode::OK, "{second}");
+        assert_eq!(first, second);
+        assert_eq!(cancelled, StatusCode::NO_CONTENT);
+        assert_eq!(refused, StatusCode::BAD_REQUEST, "{refusal}");
+        assert!(refusal.contains(CHOOSE_DESTINATION), "{refusal}");
     }
 }

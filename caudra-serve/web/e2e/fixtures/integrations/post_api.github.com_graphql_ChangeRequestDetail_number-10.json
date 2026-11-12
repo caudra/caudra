@@ -1,0 +1,87 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "repository": {
+        "viewerPermission": "WRITE",
+        "autoMergeAllowed": true,
+        "mergeCommitAllowed": true,
+        "squashMergeAllowed": true,
+        "rebaseMergeAllowed": true,
+        "pullRequest": {
+          "number": 10,
+          "title": "Revert \"Greet in French\"",
+          "url": "https://github.com/octo/hello/pull/10",
+          "state": "OPEN",
+          "isDraft": false,
+          "author": {
+            "login": "ada",
+            "url": "https://github.com/ada",
+            "name": "Ada Lovelace"
+          },
+          "headRefName": "revert-9-french",
+          "headRefOid": "7e7e470000000000000000000000000000000010",
+          "baseRefName": "main",
+          "createdAt": "2026-11-10T12:00:00Z",
+          "updatedAt": "2026-11-10T12:00:00Z",
+          "comments": {
+            "totalCount": 0
+          },
+          "reviewDecision": "REVIEW_REQUIRED",
+          "additions": 4,
+          "deletions": 0,
+          "changedFiles": 1,
+          "commits": {
+            "nodes": [
+              {
+                "commit": {
+                  "statusCheckRollup": {
+                    "state": "SUCCESS"
+                  }
+                }
+              }
+            ]
+          },
+          "labels": {
+            "nodes": []
+          },
+          "body": "Reverts octo/hello#9",
+          "locked": false,
+          "mergeStateStatus": "CLEAN",
+          "viewerCanUpdate": true,
+          "viewerCanUpdateBranch": true,
+          "viewerDidAuthor": false,
+          "headRepository": {
+            "viewerPermission": "WRITE"
+          },
+          "isCrossRepository": false,
+          "isMergeQueueEnabled": false,
+          "autoMergeRequest": null,
+          "baseRef": {
+            "compare": {
+              "behindBy": 0
+            }
+          },
+          "reactionGroups": [],
+          "reviewRequests": {
+            "nodes": []
+          },
+          "conversation": {
+            "pageInfo": {
+              "hasNextPage": false,
+              "endCursor": null
+            },
+            "nodes": []
+          },
+          "reviews": {
+            "pageInfo": {
+              "hasNextPage": false,
+              "endCursor": null
+            },
+            "nodes": []
+          }
+        }
+      }
+    }
+  }
+}

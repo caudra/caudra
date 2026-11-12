@@ -113,6 +113,10 @@ const STATUS_ARGS: [&str; 5] = [
     "--ignore-submodules=none",
 ];
 const NUL_SEPARATED: &str = "-z";
+/// Each branch `for-each-ref` lists and the ref it tracks, separated by NUL.
+/// A pattern names every branch below it too.
+const UPSTREAM_FORMAT: &str = "--format=%(refname)%00%(upstream)";
+const UPSTREAM_SEPARATOR: char = '\0';
 /// Stands on a line of its own before the tail of what git printed on
 /// stderr, when some before it was cut.
 const CUT_OFF: &str = "[cut off]";
@@ -338,6 +342,29 @@ impl<'a> Git<'a> {
             .is_some())
     }
 
+    /// The remote-tracking branch `branch` tracks, as a full ref, or `None`
+    /// when it tracks none or does not exist.
+    pub fn upstream_of(&self, branch: &str) -> Result<Option<String>, GitError> {
+        let reference = format!("{BRANCH_REF_PREFIX}{branch}");
+        let listed = self.output(
+            "for-each-ref",
+            &[
+                "for-each-ref",
+                UPSTREAM_FORMAT,
+                "--end-of-options",
+                &reference,
+            ],
+            QUERY_TIMEOUT,
+        )?;
+        Ok(listed
+            .lines()
+            .filter_map(|line| line.split_once(UPSTREAM_SEPARATOR))
+            .find(|(name, _)| *name == reference)
+            .map(|(_, upstream)| upstream)
+            .filter(|upstream| !upstream.is_empty())
+            .map(str::to_owned))
+    }
+
     /// Adds a checkout at `path` on `branch`, starting the branch at `base`
     /// when it does not exist yet.
     pub fn add_worktree(&self, path: &Path, branch: &str, base: &str) -> Result<(), GitError> {
@@ -447,6 +474,28 @@ impl<'a> Git<'a> {
             TREE_TIMEOUT,
         )
         .map(drop)
+    }
+
+    /// Has the checked-out branch track `upstream`, a remote-tracking branch.
+    pub fn set_upstream(&self, upstream: &str) -> Result<(), GitError> {
+        self.output(
+            "branch",
+            &["branch", &format!("--set-upstream-to={upstream}")],
+            QUERY_TIMEOUT,
+        )
+        .map(drop)
+    }
+
+    /// Stdout of a read-only command, decoded lossily: what a model reads of the repository,
+    /// where output past what a command run apart keeps is cut rather than refused.
+    pub fn read(&self, command: &'static str, args: &[&str]) -> Result<String, GitError> {
+        let finished = self.run(command, args, QUERY_TIMEOUT)?;
+        if !finished.status.success() {
+            return Err(failure(command, &finished));
+        }
+        Ok(String::from_utf8_lossy(&finished.stdout)
+            .trim_end()
+            .to_owned())
     }
 
     fn stash_top(&self) -> Result<Option<String>, GitError> {
@@ -746,6 +795,10 @@ mod tests {
     const TAKEN: &str = "login";
     const ELSEWHERE: &str = "elsewhere";
     const OTHER_BRANCH: &str = "feature/signup";
+    const ORIGIN: &str = "origin";
+    const UPSTREAM_REF: &str = "refs/remotes/origin/main";
+    /// A pattern `for-each-ref` takes as naming [`BRANCH`] too.
+    const BRANCH_PARENT: &str = "feature";
     #[cfg(unix)]
     const HOOKS_DIR: &str = "hooks";
     /// Set in the repository, so a hooks path in the user's config does not
@@ -1148,6 +1201,26 @@ mod tests {
             .unwrap();
 
         assert_eq!(Git::new(&path).head().unwrap(), head);
+    }
+
+    #[test]
+    fn a_branch_names_only_the_upstream_it_tracks_itself() {
+        let repository = Repository::new();
+        let root = &repository.root;
+        git(root, &["remote", "add", ORIGIN, ELSEWHERE]);
+        git(root, &["update-ref", UPSTREAM_REF, MAIN_BRANCH]);
+        git(root, &["branch", OTHER_BRANCH]);
+        git(root, &["branch", BRANCH]);
+        git(root, &["branch", "--set-upstream-to", UPSTREAM_REF, BRANCH]);
+        let git = repository.git();
+
+        assert_eq!(
+            git.upstream_of(BRANCH).unwrap().as_deref(),
+            Some(UPSTREAM_REF)
+        );
+        assert_eq!(git.upstream_of(OTHER_BRANCH).unwrap(), None);
+        assert_eq!(git.upstream_of(BRANCH_PARENT).unwrap(), None);
+        assert_eq!(git.upstream_of(UNBORN).unwrap(), None);
     }
 
     #[test]

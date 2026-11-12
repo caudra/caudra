@@ -1,0 +1,19 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "node": {
+        "__typename": "IssueComment",
+        "viewerDidAuthor": false,
+        "viewerCanUpdate": false,
+        "viewerCanDelete": false,
+        "pullRequest": {
+          "number": 7,
+          "repository": {
+            "nameWithOwner": "octo/hello"
+          }
+        }
+      }
+    }
+  }
+}

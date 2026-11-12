@@ -3,17 +3,20 @@
 //! the repository first, then hands git to a [`Runner`], which bounds how
 //! long it runs and how much of its output is kept.
 
+use std::env;
 use std::num::NonZeroU32;
 use std::process::{Command, ExitStatus};
 use std::time::Duration;
 
+use gix::bstr::ByteSlice;
+use gix::url::Scheme;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::debug;
 
 use crate::fs::tree::GitMark;
 use crate::scm::repo::{
-    Commit, RefTarget, Refs, Repo, ScmError, valid_branch_name, valid_tag_name,
+    Commit, RefTarget, Refs, Repo, ScmError, configured_globally, valid_branch_name, valid_tag_name,
 };
 
 /// How long one git command may run.
@@ -22,6 +25,25 @@ const MAX_MESSAGE: usize = 64 * 1024;
 const MIN_ID: usize = 4;
 const MAX_ID: usize = 64;
 const DEFAULT_REMOTE: &str = "origin";
+const BRANCH_REFS: &str = "refs/heads/";
+const REMOTE_REFS: &str = "refs/remotes/";
+/// Where a code host keeps each change request's head, as a prefix and
+/// suffix around its number.
+const CHANGE_REQUEST_HEADS: [(&str, &str); 2] =
+    [("refs/pull/", "/head"), ("refs/merge-requests/", "/head")];
+const MAX_CHANGE_REQUEST_DIGITS: usize = 20;
+/// Where a change request's head may go: a branch of its own, `pr/<n>-<slug>`.
+const CHANGE_REQUEST_BRANCHES: &str = "pr/";
+const REFSPEC_SEPARATOR: char = ':';
+const SSH_COMMAND_VAR: &str = "GIT_SSH_COMMAND";
+/// Each names the ssh git starts, `GIT_SSH_COMMAND` ahead of `GIT_SSH`.
+const SSH_COMMAND_VARS: [&str; 2] = [SSH_COMMAND_VAR, "GIT_SSH"];
+const SSH_COMMAND_KEY: &str = "core.sshCommand";
+const BATCH_SSH: &str = "ssh -o BatchMode=yes";
+const MAX_SUBJECT_CHARS: usize = 200;
+const MAX_REMOTE_NAME: usize = 64;
+const REMOTE_NAME_PUNCTUATION: &[u8] = b"._-";
+const MAX_URL: usize = 2048;
 /// Variables that would point git at another repository than the one asked.
 const FOREIGN_REPOSITORY: [&str; 4] = [
     "GIT_DIR",
@@ -59,6 +81,13 @@ pub const STASH_EXCLUSIVE: &str =
     "Stash either the staged changes or everything including untracked files, not both";
 pub const DEEPEN_EXCLUSIVE: &str = "Fetch either some more history or all of it, not both";
 pub const NOT_SHALLOW: &str = "The history is complete; there is no older history to fetch";
+pub const INVALID_REFSPEC: &str = "That refspec cannot be fetched";
+pub const UNCOMMITTED_BEFORE: &str = "Commit or stash your changes before you check out";
+pub const UNCOMMITTED_AFTER: &str = "here";
+pub const INVALID_REMOTE: &str = "That is not a valid remote name";
+pub const INVALID_URL: &str = "That repository address cannot be used";
+pub const REMOTE_TAKEN: &str = "points to another repository already";
+pub const NOTHING_TO_PUSH: &str = "The repository has no commit yet, so nothing was pushed";
 
 #[derive(Debug, Error)]
 pub enum OpsError {
@@ -116,6 +145,18 @@ pub enum OpsError {
     TagExists(String),
     #[error("{STASH_CHANGED}")]
     StashChanged,
+    #[error("{INVALID_REFSPEC}")]
+    InvalidRefspec,
+    /// Tracked files have changes that a check-out of what the subject names
+    /// would carry along or refuse.
+    #[error("{UNCOMMITTED_BEFORE} {0} {UNCOMMITTED_AFTER}")]
+    Uncommitted(String),
+    #[error("{INVALID_REMOTE}")]
+    InvalidRemote,
+    #[error("{INVALID_URL}")]
+    InvalidUrl,
+    #[error("The remote \"{0}\" {REMOTE_TAKEN}")]
+    RemoteTaken(String),
     /// The runner could not run git to the end.
     #[error("{0}")]
     Run(String),
@@ -155,7 +196,10 @@ impl OpsError {
             | Self::InvalidBranch
             | Self::InvalidTag
             | Self::StashExclusive
-            | Self::DeepenExclusive => Refusal::Invalid,
+            | Self::DeepenExclusive
+            | Self::InvalidRefspec
+            | Self::InvalidRemote
+            | Self::InvalidUrl => Refusal::Invalid,
             Self::NoSuchRemote(_)
             | Self::NoSuchBranch(_)
             | Self::NoSuchStash(_)
@@ -175,7 +219,9 @@ impl OpsError {
             | Self::CurrentBranch
             | Self::Unmerged(_)
             | Self::NotShallow
-            | Self::StashChanged => Refusal::Conflict,
+            | Self::StashChanged
+            | Self::Uncommitted(_)
+            | Self::RemoteTaken(_) => Refusal::Conflict,
             Self::Run(_) | Self::Failed { .. } | Self::Scm(_) => Refusal::Failed,
         }
     }
@@ -237,6 +283,10 @@ pub struct FetchRequest {
     /// Fetches all the history a shallow clone is missing.
     #[serde(default)]
     pub unshallow: bool,
+    /// Fetches only this: a change request's head or a branch, into a local
+    /// or remote-tracking branch, never forced.
+    #[serde(default)]
+    pub refspec: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -251,6 +301,24 @@ pub struct PushRequest {
     pub force: bool,
 }
 
+/// Where to publish a repository with no remote there yet: the addresses of
+/// one a code host just made, and the name of the remote to give it.
+#[derive(Deserialize)]
+pub struct PublishRequest {
+    pub https_url: String,
+    pub ssh_url: Option<String>,
+    pub remote: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Published {
+    pub remote: String,
+    /// Whether the branch reached the remote. When it did not, `output` says
+    /// why, and the remote stays added.
+    pub pushed: bool,
+    pub output: String,
+}
+
 #[derive(Deserialize)]
 pub struct PullRequest {
     pub remote: Option<String>,
@@ -261,6 +329,10 @@ pub struct PullRequest {
 #[derive(Deserialize)]
 pub struct SwitchRequest {
     pub branch: String,
+    /// What the switch checks out, such as `pull request #12`, when it must
+    /// refuse while tracked files have uncommitted changes.
+    #[serde(default)]
+    pub refuse_dirty: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -352,6 +424,23 @@ fn checked_message(
 
 fn args(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|part| (*part).to_owned()).collect()
+}
+
+/// Has the git `command` runs start ssh that fails rather than asks for a
+/// password or a passphrase, or to trust a host key, unless the user chose
+/// the ssh git starts: in the environment, in `repo`'s config, or else in
+/// their own. Config that cannot be read counts as no choice.
+pub fn batch_ssh(command: &mut Command, repo: Option<&Repo>) {
+    let in_environment = SSH_COMMAND_VARS
+        .iter()
+        .any(|var| env::var_os(var).is_some_and(|value| !value.is_empty()));
+    let configured = match repo {
+        Some(repo) => repo.configured(SSH_COMMAND_KEY).unwrap_or(false),
+        None => configured_globally(SSH_COMMAND_KEY),
+    };
+    if !in_environment && !configured {
+        command.env(SSH_COMMAND_VAR, BATCH_SSH);
+    }
 }
 
 /// Runs git with `args` in the repository's worktree, never prompting and
@@ -481,7 +570,20 @@ pub fn fetch(
     runner: &dyn Runner,
     request: FetchRequest,
 ) -> Result<GitOutput, OpsError> {
-    let mut command = args(&["fetch", "--prune"]);
+    let fetched = match &request.refspec {
+        Some(refspec) => {
+            let remote = remote_for(repo, request.remote.as_deref());
+            if !fetchable(refspec, remote.as_deref().ok()) {
+                return Err(OpsError::InvalidRefspec);
+            }
+            Some([remote?, refspec.clone()])
+        }
+        None => None,
+    };
+    let mut command = args(&["fetch"]);
+    if fetched.is_none() {
+        command.push("--prune".to_owned());
+    }
     match (request.deepen, request.unshallow) {
         (Some(_), true) => return Err(OpsError::DeepenExclusive),
         (None, false) => {}
@@ -489,10 +591,42 @@ pub fn fetch(
         (Some(depth), false) => command.push(format!("--deepen={depth}")),
         (None, true) => command.push("--unshallow".to_owned()),
     }
-    if let Some(remote) = request.remote {
-        command.push(remote_for(repo, Some(&remote))?);
+    match (fetched, request.remote) {
+        (Some(fetched), _) => command.extend(fetched),
+        (None, Some(remote)) => command.push(remote_for(repo, Some(&remote))?),
+        (None, None) => {}
     }
     git(repo, runner, &command)
+}
+
+/// Whether `refspec`, fetched from `remote`, is one a check-out needs and
+/// nothing more, unforced and with nothing git could read as an option, a
+/// pattern or a range: a change request's head into a `pr/` branch, or a
+/// branch into its own remote-tracking branch of `remote`.
+fn fetchable(refspec: &str, remote: Option<&str>) -> bool {
+    let Some((source, destination)) = refspec.split_once(REFSPEC_SEPARATOR) else {
+        return false;
+    };
+    let change_request = CHANGE_REQUEST_HEADS.iter().any(|(prefix, suffix)| {
+        source
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(suffix))
+            .is_some_and(|number| {
+                (1..=MAX_CHANGE_REQUEST_DIGITS).contains(&number.len())
+                    && number.bytes().all(|byte| byte.is_ascii_digit())
+            })
+    });
+    if change_request {
+        return destination.strip_prefix(BRANCH_REFS).is_some_and(|branch| {
+            branch.starts_with(CHANGE_REQUEST_BRANCHES) && valid_branch_name(branch)
+        });
+    }
+    let Some(branch) = source.strip_prefix(BRANCH_REFS) else {
+        return false;
+    };
+    remote.is_some_and(|remote| {
+        valid_branch_name(branch) && destination == format!("{REMOTE_REFS}{remote}/{branch}")
+    })
 }
 
 pub fn push(repo: &Repo, runner: &dyn Runner, request: PushRequest) -> Result<GitOutput, OpsError> {
@@ -509,6 +643,118 @@ pub fn push(repo: &Repo, runner: &dyn Runner, request: PushRequest) -> Result<Gi
         command.extend([remote, branch]);
     }
     git(repo, runner, &command)
+}
+
+/// Adds the remote `request` names, unless it already points at one of the
+/// addresses, and pushes the checked-out branch there, tracking it. SSH goes
+/// first when `prefer_ssh` and the request has an SSH address, then HTTPS,
+/// the remote moved to each in turn. A push git refuses is no error: the
+/// remote stays, and the reply says what git said.
+pub fn publish(
+    repo: &Repo,
+    runner: &dyn Runner,
+    request: PublishRequest,
+    prefer_ssh: bool,
+) -> Result<Published, OpsError> {
+    if !valid_remote_name(&request.remote) {
+        return Err(OpsError::InvalidRemote);
+    }
+    if !is_https_url(&request.https_url)
+        || request
+            .ssh_url
+            .as_deref()
+            .is_some_and(|url| !is_ssh_url(url))
+    {
+        return Err(OpsError::InvalidUrl);
+    }
+    let branch = current_branch(repo)?;
+    let urls: Vec<String> = match request.ssh_url {
+        Some(ssh) if prefer_ssh => vec![ssh, request.https_url],
+        _ => vec![request.https_url],
+    };
+    let mut pointed = repo.remote_url(&request.remote)?;
+    if pointed.as_ref().is_some_and(|url| !urls.contains(url)) {
+        return Err(OpsError::RemoteTaken(request.remote));
+    }
+    let empty = repo.head_commit()?.is_none();
+    let mut failures = Vec::new();
+    for url in urls {
+        let verb = match &pointed {
+            Some(current) if *current == url => None,
+            Some(_) => Some("set-url"),
+            None => Some("add"),
+        };
+        if let Some(verb) = verb {
+            git(
+                repo,
+                runner,
+                &args(&["remote", verb, &request.remote, &url]),
+            )?;
+            pointed = Some(url.clone());
+        }
+        if empty {
+            return Ok(Published {
+                remote: request.remote,
+                pushed: false,
+                output: NOTHING_TO_PUSH.to_owned(),
+            });
+        }
+        let push = args(&["push", "--set-upstream", &request.remote, &branch]);
+        match git(repo, runner, &push) {
+            Ok(output) => {
+                return Ok(Published {
+                    remote: request.remote,
+                    pushed: true,
+                    output: format!("{}{}", output.stdout, output.stderr)
+                        .trim()
+                        .to_owned(),
+                });
+            }
+            Err(OpsError::Failed { stderr: said, .. } | OpsError::Run(said)) => {
+                failures.push(format!("{url}: {}", said.trim()));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Published {
+        remote: request.remote,
+        pushed: false,
+        output: failures.join("\n\n"),
+    })
+}
+
+/// Whether `name` can name a new remote without git reading it as an option.
+fn valid_remote_name(name: &str) -> bool {
+    (1..=MAX_REMOTE_NAME).contains(&name.len())
+        && !name.starts_with(['-', '.'])
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || REMOTE_NAME_PUNCTUATION.contains(&byte))
+        && valid_branch_name(name)
+}
+
+/// Whether `url` is an HTTPS address of a repository git can be handed.
+pub fn is_https_url(url: &str) -> bool {
+    plain_url(url) && parsed_scheme(url) == Some(Scheme::Https)
+}
+
+/// Whether `url` is an SSH address of a repository, `ssh://` or `user@host:path`.
+pub fn is_ssh_url(url: &str) -> bool {
+    plain_url(url) && parsed_scheme(url) == Some(Scheme::Ssh)
+}
+
+fn plain_url(url: &str) -> bool {
+    url.len() <= MAX_URL
+        && !url.starts_with('-')
+        && !url
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+}
+
+fn parsed_scheme(url: &str) -> Option<Scheme> {
+    gix::url::parse(url.as_bytes().as_bstr())
+        .ok()
+        .map(|parsed| parsed.scheme)
 }
 
 /// Pulls into the checked-out branch, fast-forward only unless it rebases.
@@ -536,6 +782,20 @@ pub fn switch(
     runner: &dyn Runner,
     request: SwitchRequest,
 ) -> Result<GitOutput, OpsError> {
+    if let Some(subject) = &request.refuse_dirty
+        && repo
+            .status()?
+            .iter()
+            .any(|change| change.mark != GitMark::Untracked)
+    {
+        return Err(OpsError::Uncommitted(
+            subject
+                .chars()
+                .filter(|character| !character.is_control())
+                .take(MAX_SUBJECT_CHARS)
+                .collect(),
+        ));
+    }
     let refs = repo.refs()?;
     let named = |targets: &[RefTarget]| targets.iter().any(|target| target.name == request.branch);
     let command = if named(&refs.branches) {
@@ -750,6 +1010,7 @@ mod tests {
     const ORIGIN: &str = "origin";
     const UPSTREAM: &str = "upstream";
     const FORK: &str = "fork";
+    const CHOSEN_SSH: &str = "ssh -i chosen_key";
     const REMOTE_URL: &str = "https://example.invalid/repo.git";
     const RAN_GIT: &str = "the operation must not run git";
     const UNTRACKED: &str = "untracked.txt";
@@ -897,7 +1158,7 @@ mod tests {
     #[test_case(|repo, git| delete_tag(repo, git, DeleteTagRequest { name: TAG.to_owned() }), Refusal::Missing ; "delete_unknown_tag")]
     #[test_case(|repo, git| tag(repo, git, TagRequest { name: "v1".to_owned(), id: "HEAD".to_owned(), message: None }), Refusal::Invalid ; "tag_symbolic_id")]
     #[test_case(|repo, git| cherry_pick(repo, git, RevisionRequest { id: "-n".to_owned() }), Refusal::Invalid ; "id_option")]
-    #[test_case(|repo, git| switch(repo, git, SwitchRequest { branch: "gone".to_owned() }), Refusal::Missing ; "unknown_branch")]
+    #[test_case(|repo, git| switch(repo, git, SwitchRequest { branch: "gone".to_owned(), refuse_dirty: None }), Refusal::Missing ; "unknown_branch")]
     #[test_case(|repo, git| stash(repo, git, StashRequest { message: None, staged_only: true, include_untracked: true }), Refusal::Invalid ; "stash_exclusive")]
     #[test_case(|repo, git| stash_entry(repo, git, StashEntryRequest { index: 0, id: None }, StashAction::Pop), Refusal::Missing ; "no_stash")]
     #[test_case(|repo, git| undo_commit(repo, git).map(|undone| undone.output), Refusal::Conflict ; "root_commit")]
@@ -998,6 +1259,7 @@ mod tests {
 
         let request = SwitchRequest {
             branch: ORIGIN_MAIN.to_owned(),
+            refuse_dirty: None,
         };
         switch(&repo, &runner, request).unwrap();
 
@@ -1101,5 +1363,289 @@ mod tests {
         assert!(matches!(error, OpsError::StashChanged), "{error}");
         assert!(runner.ran.borrow().is_empty(), "{RAN_GIT}");
         assert_eq!(repo.stashes().unwrap().len(), 1);
+    }
+
+    #[test_case("refs/pull/12/head:refs/heads/pr/12-fix-retry", true ; "pull_request_into_a_branch")]
+    #[test_case("refs/merge-requests/7/head:refs/heads/pr/7", true ; "merge_request_into_a_branch")]
+    #[test_case("refs/heads/topic:refs/remotes/origin/topic", true ; "branch_into_its_tracking_branch")]
+    #[test_case("refs/heads/topic:refs/heads/topic", false ; "branch_into_a_branch")]
+    #[test_case("refs/heads/topic:refs/remotes/origin/other", false ; "branch_into_another_tracking_branch")]
+    #[test_case("refs/pull/12/head:refs/remotes/origin/pr-12", false ; "pull_request_into_a_tracking_branch")]
+    #[test_case("refs/pull/12/head:refs/heads/main", false ; "pull_request_over_a_branch_outside_pr")]
+    #[test_case("refs/pull/12/head:refs/heads/pr/", false ; "pull_request_into_no_name")]
+    #[test_case("+refs/pull/12/head:refs/heads/pr/12", false ; "forced")]
+    #[test_case("--upload-pack=touch:refs/heads/x", false ; "option")]
+    #[test_case("-refs/heads/topic:refs/heads/topic", false ; "leading_dash")]
+    #[test_case("refs/pull/12/head", false ; "no_destination")]
+    #[test_case("refs/pull/12/head:refs/heads/pr/a..b", false ; "range_in_the_branch")]
+    #[test_case("refs/pull/12/head:refs/heads/pr/a b", false ; "whitespace")]
+    #[test_case("refs/pull/12/head:refs/heads/pr/a\tb", false ; "control_character")]
+    #[test_case("refs/pull/x/head:refs/heads/pr/x", false ; "number_not_digits")]
+    #[test_case("refs/pull//head:refs/heads/pr/x", false ; "number_missing")]
+    #[test_case("refs/pull/12/merge:refs/heads/pr/x", false ; "merge_ref")]
+    #[test_case("refs/heads/*:refs/remotes/origin/*", false ; "pattern")]
+    #[test_case("refs/tags/v1:refs/heads/pr/v1", false ; "tag_source")]
+    #[test_case("refs/heads/topic:refs/tags/topic", false ; "tag_destination")]
+    #[test_case("refs/heads/topic:refs/remotes/fork/topic", false ; "another_remote")]
+    #[test_case("refs/heads/-D:refs/remotes/origin/-D", false ; "option_like_branch")]
+    #[test_case("refs/heads/topic:refs/remotes/origin/topic:x", false ; "two_separators")]
+    #[test_case("refs/pull/12/head:refs/heads/pr/x.lock", false ; "lock_suffix")]
+    fn only_a_change_request_head_or_a_branch_is_fetchable(refspec: &str, fetchable_one: bool) {
+        assert_eq!(fetchable(refspec, Some(ORIGIN)), fetchable_one);
+    }
+
+    #[test_case("refs/heads/topic:refs/remotes/origin/topic", false ; "branch")]
+    #[test_case("refs/pull/12/head:refs/heads/pr/12", true ; "change_request")]
+    fn without_a_remote_only_a_change_request_head_is_fetchable(
+        refspec: &str,
+        fetchable_one: bool,
+    ) {
+        assert_eq!(fetchable(refspec, None), fetchable_one);
+    }
+
+    #[test_case(None, "+refs/pull/1/head:refs/heads/pr/1" ; "forced")]
+    #[test_case(Some(FORK), "refs/heads/topic:refs/remotes/origin/topic" ; "another_remotes_tracking_branch")]
+    fn a_refused_refspec_never_runs_git(remote: Option<&str>, refspec: &str) {
+        let (tmp, repo) = repository();
+        run_git(tmp.path(), &["remote", "add", ORIGIN, REMOTE_URL]);
+        run_git(tmp.path(), &["remote", "add", FORK, REMOTE_URL]);
+        let runner = Recording::default();
+        let request = FetchRequest {
+            remote: remote.map(str::to_owned),
+            refspec: Some(refspec.to_owned()),
+            ..FetchRequest::default()
+        };
+
+        let error = fetch(&repo, &runner, request).unwrap_err();
+
+        assert_eq!(error.to_string(), INVALID_REFSPEC);
+        assert_eq!(error.refusal(), Refusal::Invalid);
+        assert!(runner.ran.borrow().is_empty(), "{RAN_GIT}");
+    }
+
+    #[test]
+    fn a_change_requests_head_is_fetched_into_a_branch_of_its_own() {
+        let (origin, _) = repository();
+        let head = run_git(origin.path(), &["rev-parse", "HEAD"]);
+        run_git(origin.path(), &["update-ref", "refs/pull/3/head", &head]);
+        let (tmp, repo) = repository();
+        let url = format!("file://{}", origin.path().display());
+        run_git(tmp.path(), &["remote", "add", ORIGIN, &url]);
+        let runner = Recording::default();
+        let refspec = "refs/pull/3/head:refs/heads/pr/3";
+        let request = FetchRequest {
+            refspec: Some(refspec.to_owned()),
+            ..FetchRequest::default()
+        };
+
+        fetch(&repo, &runner, request).unwrap();
+
+        assert_eq!(runner.ran.borrow()[0].args, ["fetch", ORIGIN, refspec]);
+        assert_eq!(run_git(tmp.path(), &["rev-parse", "pr/3"]), head);
+    }
+
+    #[test]
+    fn ssh_the_repository_chose_is_left_alone() {
+        let (tmp, repo) = repository();
+        run_git(tmp.path(), &["config", SSH_COMMAND_KEY, CHOSEN_SSH]);
+        let mut command = Command::new("git");
+
+        batch_ssh(&mut command, Some(&repo));
+
+        assert!(command.get_envs().all(|(name, _)| name != SSH_COMMAND_VAR));
+    }
+
+    fn published_to(https_url: &str, ssh_url: Option<&str>, remote: &str) -> PublishRequest {
+        PublishRequest {
+            https_url: https_url.to_owned(),
+            ssh_url: ssh_url.map(str::to_owned),
+            remote: remote.to_owned(),
+        }
+    }
+
+    /// Has git reach [`REMOTE_URL`] at `local` instead, which only a test may
+    /// name.
+    fn redirect(root: &Path, local: &str) {
+        run_git(
+            root,
+            &["config", &format!("url.{local}.insteadOf"), REMOTE_URL],
+        );
+    }
+
+    #[test_case("https://example.invalid/o/r.git", true, false ; "https")]
+    #[test_case("git@example.invalid:o/r.git", false, true ; "scp_like_ssh")]
+    #[test_case("ssh://git@example.invalid/o/r.git", false, true ; "ssh")]
+    #[test_case("-uhttps://example.invalid/o/r.git", false, false ; "option")]
+    #[test_case("https://example.invalid/o r.git", false, false ; "whitespace")]
+    #[test_case("file:///tmp/r.git", false, false ; "file")]
+    #[test_case("ext::sh -c touch", false, false ; "transport_helper")]
+    fn only_https_or_ssh_addresses_are_used(url: &str, https: bool, ssh: bool) {
+        assert_eq!((is_https_url(url), is_ssh_url(url)), (https, ssh));
+    }
+
+    #[test_case("file:///tmp/r.git", None, ORIGIN, INVALID_URL ; "file_address")]
+    #[test_case(REMOTE_URL, Some("--upload-pack=x"), ORIGIN, INVALID_URL ; "option_like_ssh_address")]
+    #[test_case("ext::sh", None, ORIGIN, INVALID_URL ; "transport_helper")]
+    #[test_case(REMOTE_URL, None, "-f", INVALID_REMOTE ; "option_like_remote")]
+    fn a_publish_git_cannot_take_safely_never_runs_git(
+        https_url: &str,
+        ssh_url: Option<&str>,
+        remote: &str,
+        refusal: &str,
+    ) {
+        let (tmp, repo) = repository();
+        let runner = Recording::default();
+
+        let error = publish(
+            &repo,
+            &runner,
+            published_to(https_url, ssh_url, remote),
+            true,
+        )
+        .unwrap_err();
+
+        assert_eq!(error.to_string(), refusal);
+        assert!(runner.ran.borrow().is_empty(), "{RAN_GIT}");
+        assert_eq!(run_git(tmp.path(), &["remote"]), "");
+    }
+
+    #[test]
+    fn a_remote_that_points_elsewhere_is_never_moved() {
+        let (tmp, repo) = repository();
+        run_git(
+            tmp.path(),
+            &["remote", "add", ORIGIN, "https://example.invalid/a.git"],
+        );
+        let runner = Recording::default();
+
+        let error = publish(
+            &repo,
+            &runner,
+            published_to(REMOTE_URL, None, ORIGIN),
+            false,
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, OpsError::RemoteTaken(_)), "{error}");
+        assert_eq!(error.refusal(), Refusal::Conflict);
+        assert!(runner.ran.borrow().is_empty(), "{RAN_GIT}");
+    }
+
+    #[test]
+    fn publishing_adds_the_remote_and_pushes_the_branch_tracking_it() {
+        let (tmp, repo) = repository();
+        let remote = TempDir::new().unwrap();
+        run_git(remote.path(), &["init", "-q", "--bare"]);
+        redirect(tmp.path(), &format!("file://{}", remote.path().display()));
+
+        let published = publish(
+            &repo,
+            &Recording::default(),
+            published_to(REMOTE_URL, None, ORIGIN),
+            false,
+        )
+        .unwrap();
+
+        assert!(published.pushed, "{}", published.output);
+        assert_eq!(
+            repo.remote_url(ORIGIN).unwrap().as_deref(),
+            Some(REMOTE_URL)
+        );
+        assert_eq!(
+            run_git(remote.path(), &["rev-parse", MAIN]),
+            run_git(tmp.path(), &["rev-parse", "HEAD"])
+        );
+        assert_eq!(repo.upstream().unwrap().unwrap().name, ORIGIN_MAIN);
+    }
+
+    #[test]
+    fn a_push_that_fails_keeps_the_remote_and_says_what_git_said() {
+        let (tmp, repo) = repository();
+        redirect(
+            tmp.path(),
+            &format!("file://{}", tmp.path().join("missing.git").display()),
+        );
+
+        let published = publish(
+            &repo,
+            &Recording::default(),
+            published_to(REMOTE_URL, None, ORIGIN),
+            false,
+        )
+        .unwrap();
+
+        assert!(!published.pushed);
+        assert!(
+            published.output.starts_with(REMOTE_URL),
+            "{}",
+            published.output
+        );
+        assert_eq!(
+            repo.remote_url(ORIGIN).unwrap().as_deref(),
+            Some(REMOTE_URL)
+        );
+    }
+
+    #[test]
+    fn publishing_a_repository_with_no_commit_adds_the_remote_and_pushes_nothing() {
+        let tmp = TempDir::new().unwrap();
+        run_git(tmp.path(), &["init", "-q", "-b", MAIN]);
+        let repo = Repo::discover(tmp.path()).unwrap();
+        let runner = Recording::default();
+
+        let published = publish(
+            &repo,
+            &runner,
+            published_to(REMOTE_URL, None, ORIGIN),
+            false,
+        )
+        .unwrap();
+
+        assert!(!published.pushed);
+        assert_eq!(published.output, NOTHING_TO_PUSH);
+        assert_eq!(
+            repo.remote_url(ORIGIN).unwrap().as_deref(),
+            Some(REMOTE_URL)
+        );
+        assert_eq!(runner.ran.borrow().len(), 1);
+    }
+
+    #[test_case(SECOND, None, true ; "modified_file_refuses")]
+    #[test_case(FIRST, Some(UNTRACKED), false ; "untracked_file_goes_ahead")]
+    fn checking_out_a_change_request_here_refuses_uncommitted_changes(
+        tracked_text: &str,
+        untracked: Option<&str>,
+        refused: bool,
+    ) {
+        const SUBJECT: &str = "pull request #12";
+        let (tmp, repo) = repository();
+        run_git(tmp.path(), &["branch", BRANCH]);
+        fs::write(tmp.path().join(FILE), tracked_text).unwrap();
+        if let Some(untracked) = untracked {
+            fs::write(tmp.path().join(untracked), SECOND).unwrap();
+        }
+        let runner = Recording::default();
+        let request = SwitchRequest {
+            branch: BRANCH.to_owned(),
+            refuse_dirty: Some(SUBJECT.to_owned()),
+        };
+
+        let switched = switch(&repo, &runner, request);
+
+        match switched {
+            Err(error) => {
+                assert!(refused, "{error}");
+                assert_eq!(
+                    error.to_string(),
+                    format!("{UNCOMMITTED_BEFORE} {SUBJECT} {UNCOMMITTED_AFTER}")
+                );
+                assert_eq!(error.refusal(), Refusal::Conflict);
+                assert!(runner.ran.borrow().is_empty(), "{RAN_GIT}");
+            }
+            Ok(_) => {
+                assert!(!refused);
+                assert_eq!(repo.current_branch().unwrap().as_deref(), Some(BRANCH));
+            }
+        }
     }
 }

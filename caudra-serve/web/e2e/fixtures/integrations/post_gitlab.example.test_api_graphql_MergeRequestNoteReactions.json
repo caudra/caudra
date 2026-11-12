@@ -1,0 +1,38 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "project": {
+        "mergeRequest": {
+          "notes": {
+            "pageInfo": {
+              "hasNextPage": false,
+              "endCursor": null
+            },
+            "nodes": [
+              {
+                "id": "gid://gitlab/Note/101",
+                "awardEmoji": {
+                  "nodes": [
+                    {
+                      "name": "heart",
+                      "user": {
+                        "username": "ada"
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "gid://gitlab/DiffNote/201",
+                "awardEmoji": {
+                  "nodes": []
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

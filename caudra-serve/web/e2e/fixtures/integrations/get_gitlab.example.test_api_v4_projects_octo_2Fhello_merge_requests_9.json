@@ -1,0 +1,74 @@
+{
+  "status": 200,
+  "body": {
+    "id": 1009,
+    "iid": 9,
+    "project_id": 42,
+    "title": "Say goodbye",
+    "description": "Adds a farewell.",
+    "state": "merged",
+    "draft": false,
+    "work_in_progress": false,
+    "web_url": "https://gitlab.example.test/octo/hello/-/merge_requests/9",
+    "author": {
+      "id": 2,
+      "username": "grace",
+      "name": "Grace Hopper",
+      "web_url": "https://gitlab.example.test/grace"
+    },
+    "source_branch": "farewell",
+    "target_branch": "main",
+    "sha": "fa2e110000000000000000000000000000000009",
+    "source_project_id": 42,
+    "target_project_id": 42,
+    "created_at": "2026-01-02T03:04:05Z",
+    "updated_at": "2026-01-03T10:00:00Z",
+    "user_notes_count": 2,
+    "labels": [
+      {
+        "id": 1,
+        "name": "bug",
+        "color": "#d73a4a",
+        "description": "Something is broken",
+        "text_color": "#FFFFFF"
+      }
+    ],
+    "reviewers": [
+      {
+        "id": 3,
+        "username": "linus",
+        "name": "Linus Torvalds",
+        "web_url": "https://gitlab.example.test/linus"
+      }
+    ],
+    "assignees": [
+      {
+        "id": 2,
+        "username": "grace",
+        "name": "Grace Hopper",
+        "web_url": "https://gitlab.example.test/grace"
+      }
+    ],
+    "detailed_merge_status": "mergeable",
+    "merge_status": "can_be_merged",
+    "has_conflicts": false,
+    "merge_when_pipeline_succeeds": false,
+    "merge_user": null,
+    "squash": false,
+    "discussion_locked": null,
+    "changes_count": "2",
+    "diff_refs": {
+      "base_sha": "ba5e000000000000000000000000000000000001",
+      "start_sha": "ba5e000000000000000000000000000000000001",
+      "head_sha": "c0ffee0000000000000000000000000000000007"
+    },
+    "head_pipeline": {
+      "id": 77,
+      "status": "success",
+      "web_url": "https://gitlab.example.test/octo/hello/-/pipelines/77",
+      "created_at": "2026-01-02T03:04:05Z",
+      "started_at": "2026-01-02T03:04:05Z",
+      "finished_at": "2026-01-03T10:00:00Z"
+    }
+  }
+}

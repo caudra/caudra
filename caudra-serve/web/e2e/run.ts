@@ -67,6 +67,7 @@ async function serveWeb(host: string, server: URL, terminals: string) {
         [TERMINAL_SOCKETS]: { target: terminals, ws: true },
         "/api": { target: server.origin, ws: true },
         "/auth": { target: server.origin },
+        "/remote-media/": { target: server.origin },
       },
       headers: { "Content-Security-Policy": "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'nonce-__CAUDRA_STYLE_NONCE__'" },
     },

@@ -13,7 +13,9 @@ use thiserror::Error;
 use tracing::warn;
 use wait_timeout::ChildExt;
 
-pub use apart::{GroupHandle, MAX_IN_FLIGHT, OUTPUT_LIMIT, ProcessGroups, STDERR_TAIL, run_apart};
+pub use apart::{
+    GroupHandle, MAX_IN_FLIGHT, OUTPUT_LIMIT, ProcessGroups, STDERR_TAIL, run_apart, run_detached,
+};
 #[cfg(debug_assertions)]
 pub use apart::{KillsIgnored, stderr_tail_of};
 

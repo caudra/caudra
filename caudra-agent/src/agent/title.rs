@@ -111,7 +111,7 @@ async fn generate(
     }
 }
 
-fn response_text(message: &Message) -> String {
+pub(super) fn response_text(message: &Message) -> String {
     let mut text = String::new();
     for block in &message.content {
         if let ContentBlock::Text { text: chunk } = block {
@@ -134,7 +134,7 @@ fn clean(raw: &str) -> Option<String> {
 /// Reasoning models emit the block inline when the API does not carry it
 /// separately. An unterminated block means the answer never arrived, so
 /// everything after it goes too.
-fn strip_thinking(raw: &str) -> String {
+pub(super) fn strip_thinking(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(open) = rest.find(THINK_OPEN) {
@@ -149,7 +149,7 @@ fn strip_thinking(raw: &str) -> String {
     out
 }
 
-fn clamp(text: &str, max_bytes: usize) -> &str {
+pub(super) fn clamp(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
         return text;
     }
