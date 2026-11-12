@@ -4444,16 +4444,10 @@ impl<'t> EventLoop<'t> {
         let configured = self.ctx.config.resume_interrupted;
         let max_age_hours = self.ctx.config.resume_max_age_hours;
         for runtime in &mut self.sessions {
-            if let Some((work, dangling)) = runtime.handles.restored.take() {
-                runtime
-                    .app
-                    .restore_interruption(work, dangling, configured, max_age_hours);
-                dirty = Dirty::YES;
-            }
-            if runtime.handles.hand_over_reopened(&mut runtime.app) {
-                dirty = Dirty::YES;
-            }
-            if runtime.app.sync_interrupted() {
+            if runtime
+                .handles
+                .restore_interruption(&mut runtime.app, configured, max_age_hours)
+            {
                 dirty = Dirty::YES;
             }
         }

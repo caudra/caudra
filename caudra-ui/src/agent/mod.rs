@@ -42,6 +42,7 @@ use caudra_agent::{
 };
 use caudra_automation::request::{AutomationError, AutomationRequest, SessionSignal};
 use caudra_automation::snapshot::AutomationEvent;
+use caudra_config::ResumeInterrupted;
 #[cfg(test)]
 use caudra_providers::Message;
 use caudra_providers::{HistoryItem, Model, ThinkingConfig};
@@ -472,18 +473,29 @@ impl AgentHandles {
         task_runtime(self.background(), self.copied.as_ref())
     }
 
-    /// Hands `app` what the host's reopening found cut off, once, on a tab of a session another
-    /// host runs. Whether there was any.
-    pub(crate) fn hand_over_reopened(&self, app: &mut App) -> bool {
-        let Some(reopened) = self
+    /// Hands `app` once what the session's reopening found cut off, as its runtime found it or as
+    /// the host of a copied session shows it, then drops the resume `app` offers once another
+    /// tab resumed it. `configured` and `max_age_hours` are `[agent] resume_interrupted` and
+    /// `resume_max_age_hours`. Whether `app` changed.
+    pub(crate) fn restore_interruption(
+        &self,
+        app: &mut App,
+        configured: ResumeInterrupted,
+        max_age_hours: u64,
+    ) -> bool {
+        let found = self.restored.take();
+        let copied = self
             .copied
             .as_ref()
-            .and_then(|copied| copied.reopened.take())
-        else {
-            return false;
-        };
-        app.restore_reopened(reopened);
-        true
+            .and_then(|copied| copied.reopened.take());
+        let handed_over = found.is_some() || copied.is_some();
+        if let Some((work, dangling)) = found {
+            app.restore_interruption(work, dangling, configured, max_age_hours);
+        }
+        if let Some(reopened) = copied {
+            app.restore_reopened(reopened);
+        }
+        app.sync_interrupted() || handed_over
     }
 
     /// The path locks the session's tools write files under.

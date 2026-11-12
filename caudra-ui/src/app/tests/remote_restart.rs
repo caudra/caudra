@@ -2,7 +2,7 @@
 //! does, and its `/continue` resumes it once across every tab of the session.
 
 use caudra_agent::AgentConfig;
-use caudra_agent::restart::{NOTHING_AWAITS_RESUME, ResumeOffer};
+use caudra_agent::restart::{MainState, NOTHING_AWAITS_RESUME, ResumeOffer};
 use caudra_config::ResumeInterrupted;
 use caudra_storage::background::{StoredTranscript, TaskRecord, TranscriptWrite};
 use caudra_storage::now_epoch;
@@ -20,6 +20,8 @@ const TASK_PROMPT: &str = "Review the parser";
 const DIVERGED: &str = "a remote tab must show the cut-off work as the host's tab does";
 const RESUMED_TWICE: &str = "the cut-off work must resume once across the session's tabs";
 const PENDING_AFTER_RESUME: &str = "a tab joining after the resume must see none pending";
+const BACKGROUND_ONLY_KEPT: &str =
+    "a resume of background tasks alone must end the other tab's offer as it ends the host tab's";
 const UNREFUSED: &str = "a resume nothing awaits must be refused as a task kill is";
 
 fn config(configured: ResumeInterrupted) -> AgentConfig {
@@ -31,12 +33,12 @@ fn config(configured: ResumeInterrupted) -> AgentConfig {
     }
 }
 
-/// Saves `app`'s session as one a shutdown cut off mid-turn, with an agent task it started still
-/// running when `with_task`.
-fn cut_off(app: &mut App, with_task: bool) {
+/// Saves `app`'s session as one a shutdown cut off, mid-turn when `mid_turn`, with an agent task
+/// the main chat started still running when `with_task`.
+fn cut_off(app: &mut App, mid_turn: bool, with_task: bool) {
     let session = app.state.session_mut();
     session.updated_at = now_epoch();
-    session.meta.open_run = Some(StoredOpenRun {
+    session.meta.open_run = mid_turn.then_some(StoredOpenRun {
         started_at: 0,
         resume_attempts: 0,
         shut_down_at: Some(0),
@@ -84,24 +86,35 @@ fn cut_off(app: &mut App, with_task: bool) {
 /// The host's tab and a remote tab on a session reopened with cut-off work, each having taken
 /// it as the event loop hands it over.
 fn reopened(app: &mut App, configured: ResumeInterrupted, with_task: bool) -> Linked {
-    cut_off(app, with_task);
+    reopened_cut_off(app, configured, true, with_task)
+}
+
+/// [`reopened`], cut off mid-turn only when `mid_turn`.
+fn reopened_cut_off(
+    app: &mut App,
+    configured: ResumeInterrupted,
+    mid_turn: bool,
+    with_task: bool,
+) -> Linked {
+    cut_off(app, mid_turn, with_task);
     let mut linked = Linked::open_with(
         app,
         &config(configured),
         |tab| tab.without_background = !with_task,
         |_| {},
     );
-    if let Some((work, dangling)) = linked.local.restored.take() {
-        app.restore_interruption(work, dangling, configured, MAX_AGE_HOURS);
-    }
-    assert!(
-        linked.remote.hand_over_reopened(&mut linked.remote_app),
-        "{DIVERGED}"
-    );
-    assert!(
-        !linked.remote.hand_over_reopened(&mut linked.remote_app),
-        "{DIVERGED}"
-    );
+    let restored = [
+        linked
+            .local
+            .restore_interruption(app, configured, MAX_AGE_HOURS),
+        linked
+            .remote
+            .restore_interruption(&mut linked.remote_app, configured, MAX_AGE_HOURS),
+        linked
+            .remote
+            .restore_interruption(&mut linked.remote_app, configured, MAX_AGE_HOURS),
+    ];
+    assert_eq!(restored, [true, true, false], "{DIVERGED}");
     linked
 }
 
@@ -179,7 +192,7 @@ fn continue_on_either_tab_resumes_the_cut_off_turn_once(remote_first: bool) {
 #[test]
 fn a_remote_tab_joining_after_the_resume_shows_none_pending() {
     let mut app = test_app();
-    cut_off(&mut app, false);
+    cut_off(&mut app, true, false);
     let mut claimed = false;
     let mut linked = Linked::open_with(
         &mut app,
@@ -190,7 +203,11 @@ fn a_remote_tab_joining_after_the_resume_shows_none_pending() {
             claimed = within(|| reminder.view().is_some()) && reminder.claim_resume();
         },
     );
-    let handed_over = linked.remote.hand_over_reopened(&mut linked.remote_app);
+    let handed_over = linked.remote.restore_interruption(
+        &mut linked.remote_app,
+        ResumeInterrupted::Ask,
+        MAX_AGE_HOURS,
+    );
     let notices = shown(&mut linked.remote_app).0;
     let offers = linked.remote_app.remote_resume.is_some();
     linked.close();
@@ -215,4 +232,56 @@ fn a_remote_tabs_resume_nothing_awaits_is_refused_as_a_task_kill_is() {
         flashed.is_some_and(|text| text.contains(NOTHING_AWAITS_RESUME)),
         "{UNREFUSED}"
     );
+}
+
+/// What the tab that did not resume shows once the other resumed the main chat's background
+/// tasks alone, which starts no run, whether it dropped its offer, and whether any tab still
+/// offers one.
+fn resumed_on_the_other_tab(remote_resumes: bool) -> (Vec<String>, bool, bool) {
+    let mut app = test_app();
+    let mut linked = reopened_cut_off(&mut app, ResumeInterrupted::Ask, false, true);
+    let background_only = app.interrupted.as_ref().is_some_and(|interruption| {
+        interruption.main == MainState::AwaitingBackground
+            && interruption.work.resumable().next().is_some()
+    });
+    let dropped = if remote_resumes {
+        let _ = linked.remote_app.continue_run();
+        land_answers(&mut linked.remote_app);
+        within(|| {
+            linked
+                .local
+                .restore_interruption(&mut app, ResumeInterrupted::Ask, MAX_AGE_HOURS)
+        })
+    } else {
+        let _ = app.continue_run();
+        within(|| {
+            linked.remote.restore_interruption(
+                &mut linked.remote_app,
+                ResumeInterrupted::Ask,
+                MAX_AGE_HOURS,
+            )
+        })
+    };
+    let observer = match remote_resumes {
+        true => shown(&mut app).0,
+        false => shown(&mut linked.remote_app).0,
+    };
+    let offers = app.interrupted.is_some() || linked.remote_app.remote_resume.is_some();
+    linked.close();
+    (observer, background_only && dropped, offers)
+}
+
+#[test]
+fn a_background_only_resume_ends_a_remote_tabs_offer_as_it_ends_the_host_tabs() {
+    let (on_remote, remote_dropped) = {
+        let (shown, dropped, offers) = resumed_on_the_other_tab(false);
+        assert!(!offers, "{BACKGROUND_ONLY_KEPT}");
+        (shown, dropped)
+    };
+    let (on_host, host_dropped, host_offers) = resumed_on_the_other_tab(true);
+
+    assert!(remote_dropped && host_dropped, "{BACKGROUND_ONLY_KEPT}");
+    assert!(!host_offers, "{BACKGROUND_ONLY_KEPT}");
+    assert_eq!(on_remote, on_host, "{DIVERGED}");
+    assert_eq!(on_host.len(), 2, "{DIVERGED}");
 }

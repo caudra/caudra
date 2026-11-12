@@ -169,15 +169,21 @@ impl App {
     /// Drops the resume this tab offers once another tab resumed the work, or a run started
     /// before anything did.
     pub(crate) fn sync_interrupted(&mut self) -> bool {
-        let offer = match (&self.interrupted, &self.session_reminder) {
-            (Some(_), Some(reminder)) => reminder.resume_offer(),
+        let offer = match &self.session_reminder {
+            Some(reminder) if self.interrupted.is_some() || self.remote_resume.is_some() => {
+                reminder.resume_offer()
+            }
             _ => ResumeOffer::Open,
         };
-        let Some(interruption) = self.interrupted.take_if(|_| offer != ResumeOffer::Open) else {
+        if offer == ResumeOffer::Open {
             return false;
-        };
-        if offer == ResumeOffer::Resumed {
+        }
+        let resumed = offer == ResumeOffer::Resumed;
+        if let Some(interruption) = self.interrupted.take().filter(|_| resumed) {
             self.resumed_by_session(&interruption);
+        }
+        if let Some(view) = self.remote_resume.take().filter(|_| resumed) {
+            self.resumed_elsewhere(&view);
         }
         true
     }
