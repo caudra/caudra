@@ -50,6 +50,9 @@ pub const NATIVE_CHANNEL_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const FRAME_TOO_LARGE: &str = "a native channel frame is over its size limit";
 pub(crate) const COPY_NOT_SERVED: &str =
     "a copy of a session another host runs is served by that host";
+/// The first run a tab numbers: one that takes a session up starts counting past its current
+/// run, which before the session ran any is 0.
+const FIRST_TAB_RUN: u64 = 1;
 
 /// One frame the host sends a native client.
 #[derive(Debug, Serialize, Deserialize)]
@@ -159,7 +162,8 @@ pub struct NativeLink {
 
 impl NativeLink {
     /// Admits `attachment` while `policy` lets a hub reach the session as it runs now, as it
-    /// does again for each request the client makes.
+    /// does again for each request the client makes. The session hands the client's runs no id
+    /// below the first a tab numbers, as a tab taking it up in place retires them.
     pub fn admit(
         attachment: NativeAttachment,
         policy: Option<PolicySource>,
@@ -169,6 +173,7 @@ impl NativeLink {
         } = attachment;
         let intents = reads.intents.take().ok_or(COPY_NOT_SERVED)?;
         admitted(policy.as_ref(), &reads.permissions)?;
+        reads.cancels.retire_unstarted_below(FIRST_TAB_RUN);
         Ok(Self {
             control,
             reads,

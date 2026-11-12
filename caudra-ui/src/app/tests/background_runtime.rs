@@ -1,5 +1,6 @@
 use super::automation_runtime::LinkedAutomations;
 use super::{AUTH_REQUEST, pending_answer};
+use std::cell::RefCell;
 use std::fs::{self, Permissions};
 use std::iter;
 use std::os::unix::fs::PermissionsExt;
@@ -10,6 +11,7 @@ use std::time::Duration;
 
 use caudra_agent::background::ShellJobMetadata;
 use caudra_agent::headless::PickHold;
+use caudra_agent::native::QueueAsk;
 use caudra_agent::restart::NUDGE_OPEN;
 use caudra_agent::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotRequest, ContinuationOutcome,
@@ -72,12 +74,12 @@ use crate::components::goal_panel::{PanelAction, PanelCommand};
 use crate::components::mode_submission::{ModeSubmissionAction, ModeSubmissionChoice};
 use crate::components::queue_actions::QueueActionKind;
 use crate::components::status_bar::StatusBarHitTarget;
-use crate::components::{Action, DisplayRole, key};
+use crate::components::{Action, DisplayRole, key, test_model};
 use crate::repaint::{
     Dirty,
     expect::{OWED, QUIET},
 };
-use crate::test_host::{Tab, app_session, attaching, lease};
+use crate::test_host::{Tab, app_session, attaching, lease, opener_hosted};
 
 const NO_HISTORY_HERE: &str = "only a tab running its session in place holds its subagent history";
 const PARENT: &str = "Implement the change and launch the independent audit.";
@@ -102,6 +104,7 @@ const COMPACT_COMMAND: &str = "/compact";
 const REVIEW_WORKFLOW: &str = "review-changes";
 const WORKFLOW_BUDGET: u32 = 1;
 const TIMEOUT: Duration = Duration::from_secs(30);
+const FIRST_RUN_UNFOLLOWED: &str = "a joined tab follows the first run it prompts to its end";
 const FAILED: &str = "failed";
 const RETRY_TASK: &str = "Retry the audit using its existing context.";
 const NEXT_TASK_DRAFT: &str = "Keep this newer guidance.";
@@ -487,17 +490,28 @@ fn enqueue<T: Into<Action>>(app: &App, handles: &AgentHandles, actions: Vec<T>) 
         let Action::SendMessage(input) = action.into() else {
             panic!("expected parent run");
         };
-        handles.queue.sender().push(QueueItem::Message {
-            text: input.message.clone(),
-            image_count: input.images.len(),
-            paste_ranges: Vec::new(),
-            input,
-            run_id: app.run_id,
-            admission: caudra_agent::PromptAdmission::Queue,
-            displayed: true,
-            prepared: false,
-            controller: None,
-        });
+        let asked = app.queue.remote.as_ref().map(|_| input.clone());
+        let id = handles
+            .queue
+            .push(QueueItem::Message {
+                text: input.message.clone(),
+                image_count: input.images.len(),
+                paste_ranges: Vec::new(),
+                input,
+                run_id: app.run_id,
+                admission: PromptAdmission::Queue,
+                displayed: true,
+                prepared: false,
+                controller: None,
+            })
+            .unwrap();
+        if let Some(input) = asked {
+            app.queue.ask_host(QueueAsk::Submit {
+                id,
+                input,
+                admission: PromptAdmission::Queue,
+            });
+        }
     }
 }
 
@@ -507,6 +521,43 @@ async fn bounded(test: impl Future<Output = ()>) {
         panic!("background TUI test did not reach its event barrier");
     })
     .await;
+}
+
+/// A tab joined to a session its host owns, with no tab of the host's running it, shows the
+/// first run it prompts as its own: the host numbers the run past the one the tab is on, as a
+/// tab's own runtime does.
+#[test]
+fn a_tab_joined_to_a_session_its_host_owns_follows_the_first_run_it_prompts() {
+    smol::block_on(bounded(async {
+        let storage = RefCell::new(None);
+        let (mut app, handles, _history, requests, _tab) = live_app_with(
+            false,
+            |tab| tab.opener = opener_hosted(storage.take().unwrap(), test_model(), true),
+            |app| *storage.borrow_mut() = Some(app.storage.clone()),
+        );
+        let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
+            text: PARENT.into(),
+            images: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            paste_ranges: Vec::new(),
+        }) else {
+            panic!("parent prompt was not admitted");
+        };
+        enqueue(&app, &handles, actions);
+        let request = requests.recv_async().await.unwrap();
+        request.reply.send(final_response()).unwrap();
+        loop {
+            let envelope = handles.agent_rx.recv_async().await.unwrap();
+            let drained = matches!(envelope.event, AgentEvent::QueueDrained);
+            app.update(Msg::Agent(Box::new(envelope)));
+            if drained {
+                break;
+            }
+        }
+
+        assert_eq!(app.status, Status::Idle, "{FIRST_RUN_UNFOLLOWED}");
+    }));
 }
 
 const SPEND_GOAL: &str = "Ship the audited change.";
