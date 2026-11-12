@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test"
 import { EditorSelection, EditorState } from "@codemirror/state"
-import { EditorView } from "@codemirror/view"
+import { CompletionContext, completionStatus, type CompletionSource } from "@codemirror/autocomplete"
+import { EditorView, runScopeHandlers } from "@codemirror/view"
 import { undo } from "@codemirror/commands"
 
 import { editing, reading } from "./editing"
@@ -56,6 +57,22 @@ test("typing at a cursor is left to the browser", () => {
   const view = create([[NAME[0], NAME[0]]])
   expect(type(view, "(").defaultPrevented).toBe(false)
   expect(view.state.sliceDoc()).toBe(DOC)
+})
+
+test("typing never opens completion and Ctrl-Space does", () => {
+  const view = create([[DOC.length, DOC.length]])
+  view.dispatch(view.state.update(view.state.replaceSelection(" v"), { userEvent: "input.type" }))
+  expect(completionStatus(view.state)).toBeNull()
+  expect(runScopeHandlers(view, new KeyboardEvent("keydown", { key: " ", ctrlKey: true }), "editor")).toBe(true)
+  expect(completionStatus(view.state)).not.toBeNull()
+})
+
+test("completion offers the document's words", async () => {
+  const { state } = create([[DOC.length, DOC.length]])
+  const typed = state.update(state.replaceSelection(" va")).state
+  const context = new CompletionContext(typed, typed.doc.length, true)
+  const results = await Promise.all(typed.languageDataAt<CompletionSource>("autocomplete", typed.doc.length).map(source => source(context)))
+  expect(results.flatMap(result => result?.options.map(option => option.label) ?? [])).toContain("value")
 })
 
 function show(doc: string, path = PATH) {
