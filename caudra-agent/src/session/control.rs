@@ -1433,6 +1433,7 @@ impl SessionControl for SessionController {
     }
 }
 
+#[derive(Clone)]
 pub struct QueuedMessage {
     pub text: String,
     pub images: Vec<ImageSource>,

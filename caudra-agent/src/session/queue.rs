@@ -608,7 +608,7 @@ impl QueueControl for QueueSender {
 impl QueueSender {
     pub(crate) fn mirror(
         &self,
-        items: impl IntoIterator<Item = (QueueItemId, QueueItem)>,
+        items: impl IntoIterator<Item = (QueueItemId, QueueItem, bool)>,
         delivery: QueueDelivery,
     ) {
         self.queue.mirror(items, delivery);

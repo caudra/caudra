@@ -975,7 +975,7 @@ impl SessionQueue {
     }
 
     /// Shows `listing` in place of what it held, as a copy's stand-in for its host's queue,
-    /// keeping each edit begun on an id the listing still holds.
+    /// marking each entry edited on the host or by an edit begun here on an id it still holds.
     pub fn mirror(&self, listing: &QueueListing) {
         let (held, waiting): (Vec<_>, Vec<_>) = listing
             .entries
@@ -1001,14 +1001,14 @@ impl SessionQueue {
                         controller: entry.controller.clone(),
                     },
                     input: None,
-                    editing: editing.contains(&entry.id),
+                    editing: entry.editing || editing.contains(&entry.id),
                 })
                 .collect();
         }
         self.sender.mirror(
             waiting
                 .into_iter()
-                .map(|entry| (entry.id, mirrored_item(entry))),
+                .map(|entry| (entry.id, mirrored_item(entry), entry.editing)),
             listing.delivery,
         );
     }
@@ -1072,6 +1072,7 @@ impl SessionQueue {
 #[cfg(test)]
 mod tests {
     use std::sync::Barrier;
+    use std::thread;
     use std::time::Duration;
 
     use test_case::test_case;
@@ -1102,6 +1103,8 @@ mod tests {
     const OTHER_RELEASED: &str = "a controller letting go must leave every other controller's hold";
     const DROPPED_KEPT: &str = "a controller letting go must lift its own hold";
     const STALE_APPLIED: &str = "a change from an older or released attachment must be ignored";
+    const HELD_UNLISTED: &str =
+        "a hold must move the revision once its prompt is held, past a listing that missed it";
 
     #[derive(Clone, Copy, Debug)]
     enum Kind {
@@ -1287,6 +1290,27 @@ mod tests {
         let id = queue.prompt(input).unwrap();
         assert!(queue.hold(id));
         id
+    }
+
+    /// A listing read while a hold moves its prompt to the held lane shows it in neither, so the
+    /// hold moves the revision again once the prompt is held.
+    #[test]
+    fn a_hold_moves_the_revision_once_its_prompt_is_held() {
+        let (queue, _receiver, _) = announcing();
+        let id = queue.prompt(input()).unwrap();
+        let revision = queue.sender().revision();
+        let before = revision.get();
+        let shown = lock(&queue.held);
+        let holding = thread::spawn({
+            let queue = queue.clone();
+            move || queue.hold(id)
+        });
+        smol::block_on(revision.moved_from(before));
+        let missed = revision.get();
+        drop(shown);
+
+        assert!(holding.join().unwrap());
+        assert_ne!(revision.get(), missed, "{HELD_UNLISTED}");
     }
 
     /// A controller's withdrawal and the runtime's claim of its prompt, in either order: exactly

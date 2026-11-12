@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use flume::{Receiver, Sender};
 
 use crate::session::control::{QueueEntrySnapshot, QueueLane, QueueListing, QueuedMessage};
-use crate::session::queue::queue;
+use crate::session::queue::{QueueReceiver, queue};
 use crate::session::session_queue::SessionQueue;
 use crate::{AgentInput, PromptAdmission, QueueDelivery, QueueItemId};
 
@@ -157,6 +157,8 @@ pub enum QueueNotice {
 #[derive(Clone)]
 pub struct CopiedQueue {
     shown: SessionQueue,
+    /// Keeps `shown` open to the tab's prompts, which reach the host's queue as asks.
+    _taken: Arc<QueueReceiver>,
     mirror: Arc<Mutex<Mirror>>,
     asks: (Sender<Asked>, Receiver<Asked>),
     notices: (Sender<QueueNotice>, Receiver<QueueNotice>),
@@ -181,8 +183,10 @@ struct OwnEdit {
 
 impl Default for CopiedQueue {
     fn default() -> Self {
+        let (sender, receiver) = queue();
         Self {
-            shown: SessionQueue::new(queue().0, Arc::default(), Arc::new(|| None)),
+            shown: SessionQueue::new(sender, Arc::default(), Arc::new(|| None)),
+            _taken: Arc::new(receiver),
             mirror: Arc::default(),
             asks: flume::unbounded(),
             notices: flume::unbounded(),
@@ -292,13 +296,6 @@ impl CopiedQueue {
     /// host's listings once one shows it, or one read after the host's reply to it arrived.
     pub fn install(&self, number: u64, listing: QueueListing) {
         let mut mirror = self.lock();
-        if mirror
-            .listing
-            .as_ref()
-            .is_some_and(|shown| shown.revision > listing.revision)
-        {
-            return;
-        }
         mirror.own.retain(|own| {
             !own.edit.reflected(&listing) && own.replied_after.is_none_or(|after| after >= number)
         });
@@ -351,6 +348,7 @@ mod tests {
     const KEPT: &str = "a listing read after the reply must replace an own edit";
     const UNREVERTED: &str = "a refused edit must show the host's queue again";
     const MOVED_TWICE: &str = "a move the listing already shows must not move again";
+    const OVERLAID: &str = "a listing showing an own edit must end it, so a later host edit shows";
 
     fn entry(id: QueueItemId, summary: &str) -> QueueEntrySnapshot {
         QueueEntrySnapshot {
@@ -475,5 +473,23 @@ mod tests {
 
         let order: Vec<_> = shown(&queue).into_iter().map(|(id, _)| id).collect();
         assert_eq!(order, [second, first], "{MOVED_TWICE}");
+    }
+
+    #[test]
+    fn a_listing_showing_an_own_edit_ends_it_before_its_reply() {
+        let ids = [QueueItemId::new(), QueueItemId::new()];
+        let queue = hosting(ids);
+        asked(&queue, edit(ids[0]));
+        queue.install(
+            queue.read_listing(),
+            listing(2, vec![entry(ids[0], EDITED), entry(ids[1], SECOND)]),
+        );
+
+        queue.install(
+            queue.read_listing(),
+            listing(3, vec![entry(ids[0], ELSEWHERE), entry(ids[1], SECOND)]),
+        );
+
+        assert_eq!(shown(&queue)[0].1, ELSEWHERE, "{OVERLAID}");
     }
 }

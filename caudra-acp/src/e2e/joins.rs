@@ -75,6 +75,9 @@ const NEVER_FRAMED: &str = "the host sent no frame in time";
 const SNAPSHOT_FIRST: &str = "a link's first frame is the session's snapshot";
 const TASKS_AFTER_SNAPSHOT: &str = "a link sends the session's tasks right after its snapshot";
 const QUEUE_AFTER_SNAPSHOT: &str = "a link sends the session's queue after its snapshot";
+const QUEUE_AFTER_REPLY: &str = "a link sends the session's queue after a queue operation's reply";
+const NEVER_RESYNCED: &str = "a link that fell behind sends the session's snapshot again";
+const BURST_BYTES: usize = 8 * 1024 * 1024;
 const RELEASED_EARLY: &str = "the link let go of a frame its client was still reading";
 const STILL_SERVING: &str = "the node kept serving a link its hub let go of";
 const NOT_AS_IN_PROCESS: &str = "an intent across a link ran otherwise than its front end's";
@@ -744,6 +747,96 @@ fn a_client_joined_across_a_link_streams_reads_and_controls_the_session() {
             })
         );
         assert!(served, "{STILL_SERVING}");
+    });
+}
+
+/// What `hub` reads next past the goal, task and automation frames a write carries along.
+fn past_mirrors(hub: &mut Channel) -> WireChannelFrame {
+    loop {
+        match next_frame(hub) {
+            WireChannelFrame::Goal(_)
+            | WireChannelFrame::Tasks(_)
+            | WireChannelFrame::Automations(_) => {}
+            frame => return frame,
+        }
+    }
+}
+
+/// The frames a joined link sends first: the snapshot, then whatever follows it until the
+/// queue.
+fn joined_frames(hub: &mut Channel) {
+    let WireChannelFrame::Snapshot(_) = next_frame(hub) else {
+        panic!("{SNAPSHOT_FIRST}");
+    };
+    let WireChannelFrame::Queue(_) = past_mirrors(hub) else {
+        panic!("{QUEUE_AFTER_SNAPSHOT}");
+    };
+}
+
+/// A client tells its own queue edit's reply from the listings before it by the listing after
+/// it, so a link sends the queue after each queue operation's reply, though the operation
+/// moved nothing.
+#[test]
+fn a_link_sends_the_queue_after_each_queue_reply() {
+    super::isolated(|| {
+        let host = host(Serving::Spawned, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (opener, _) = opened(&host, Serving::Spawned, &cwd);
+        let events = opener.reads.events.clone();
+        let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, None);
+        joined_frames(&mut hub);
+
+        let unchanged = ask(
+            &mut hub,
+            1,
+            WireOperation::QueueSetDelivery {
+                together: false,
+                expected_revision: None,
+            },
+        );
+        say(&events, STREAMED);
+        let after_reply = past_mirrors(&mut hub);
+        drop((hub, running));
+        shut(host, opener);
+
+        assert!(unchanged.is_ok(), "{unchanged:?}");
+        assert!(
+            matches!(after_reply, WireChannelFrame::Queue(_)),
+            "{QUEUE_AFTER_REPLY}"
+        );
+    });
+}
+
+/// A link the session cut for falling behind sends the snapshot again, and the queue after it,
+/// though the queue never moved.
+#[test]
+fn a_link_sends_the_queue_after_the_snapshot_a_resync_sends() {
+    super::isolated(|| {
+        let host = host(Serving::Spawned, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (opener, _) = opened(&host, Serving::Spawned, &cwd);
+        let events = opener.reads.events.clone();
+        let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, None);
+        joined_frames(&mut hub);
+
+        let chunk = STREAMED.repeat(NATIVE_FRAME_BYTES / STREAMED.len() / 2);
+        for _ in 0..BURST_BYTES / chunk.len() {
+            say(&events, &chunk);
+        }
+        let resynced = (0..BURST_BYTES / chunk.len())
+            .any(|_| matches!(next_frame(&mut hub), WireChannelFrame::Snapshot(_)));
+        say(&events, STREAMED);
+        let after_snapshot = resynced.then(|| past_mirrors(&mut hub));
+        drop((hub, running));
+        shut(host, opener);
+
+        assert!(resynced, "{NEVER_RESYNCED}");
+        assert!(
+            matches!(after_snapshot, Some(WireChannelFrame::Queue(_))),
+            "{QUEUE_AFTER_SNAPSHOT}"
+        );
     });
 }
 

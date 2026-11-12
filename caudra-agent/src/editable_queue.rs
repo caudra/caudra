@@ -200,10 +200,11 @@ impl<T> EditableQueue<T> {
         lock(&self.state).items.len()
     }
 
-    /// Holds `items` in place of what it held, keeping each edit begun on an id it still holds.
+    /// Holds `items` in place of what it held, each marked edited when its flag says so or an
+    /// edit was begun here on an id it still holds.
     pub fn mirror(
         &self,
-        items: impl IntoIterator<Item = (QueueItemId, T)>,
+        items: impl IntoIterator<Item = (QueueItemId, T, bool)>,
         delivery: QueueDelivery,
     ) {
         let mut state = lock(&self.state);
@@ -215,8 +216,8 @@ impl<T> EditableQueue<T> {
             .collect();
         state.items = items
             .into_iter()
-            .map(|(id, value)| Item {
-                editing: editing.contains(&id),
+            .map(|(id, value, edited)| Item {
+                editing: edited || editing.contains(&id),
                 id,
                 value,
             })
