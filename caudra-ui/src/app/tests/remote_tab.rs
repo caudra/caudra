@@ -15,7 +15,7 @@ use caudra_config::{AutopilotConfig, Feature, FeatureFlags};
 use caudra_providers::ThinkingConfig;
 use caudra_storage::autopilot::AutopilotStopper;
 use caudra_storage::sessions::PermissionMode;
-use smol::{Timer, future};
+use smol::{LocalExecutor, Timer, future};
 use test_case::test_case;
 
 use super::*;
@@ -488,7 +488,9 @@ fn permission_answered(
     let (abandon, cancel) = CancelToken::new();
     let input = serde_json::json!({"command": command});
     let scopes = PermissionScopes::single(command.into());
-    let enforcing = smol::spawn(async move {
+    // The call runs only while this thread drives it, so nothing it does races the answer.
+    let executor = LocalExecutor::new();
+    let enforcing = executor.spawn(async move {
         manager
             .enforce(
                 &ToolKey::native(SHELL_TOOL_NAME),
@@ -502,7 +504,7 @@ fn permission_answered(
             )
             .await
     });
-    let envelope = event_rx.recv_timeout(COUNTED_WITHIN).unwrap();
+    let envelope = smol::block_on(executor.run(event_rx.recv_async())).unwrap();
     assert!(matches!(envelope.event, AgentEvent::PermissionRequest(_)));
     app.finish_permission_jobs();
     app.permission_prompt.open(
@@ -518,8 +520,12 @@ fn permission_answered(
     app.finish_permission_jobs();
     let open = app.permission_prompt.is_open();
     let flashed = app.status_bar.flash_text().map(String::from);
-    drop(abandon);
-    let ran = smol::block_on(enforcing).is_ok();
+    // Only a call still asking waits for its run to be abandoned. An answered one ends by
+    // itself, and abandoning it before it acted on an allow would refuse the call.
+    if open {
+        drop(abandon);
+    }
+    let ran = smol::block_on(executor.run(enforcing)).is_ok();
     let mut rules = filed();
     for lifetime in before {
         if let Some(kept) = rules.iter().position(|rule| *rule == lifetime) {
