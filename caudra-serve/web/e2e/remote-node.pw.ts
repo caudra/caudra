@@ -220,6 +220,7 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
       await socket
       await expect(page.locator(`[data-testid="terminal-tab"][data-node="${id}"]`).filter({ visible: true })).toBeVisible()
       const input = page.locator(".xterm-helper-textarea").filter({ visible: true })
+      if (phone) await page.getByTestId("terminal-keyboard").filter({ visible: true }).click()
       await expect(input).toBeFocused()
       await page.keyboard.type(`pwd > ${join(machine.dir, PWD_FILE)}`)
       await page.keyboard.press("Enter")
