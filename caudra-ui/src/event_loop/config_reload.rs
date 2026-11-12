@@ -858,7 +858,11 @@ impl EventLoop<'_> {
                 if packs_switched {
                     self.apply_skill_packs(cwd, local, report);
                 }
-                for runtime in &self.sessions {
+                for runtime in self
+                    .sessions
+                    .iter()
+                    .filter(|runtime| runtime.app.runtime_in_process)
+                {
                     runtime
                         .app
                         .state

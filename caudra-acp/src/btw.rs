@@ -97,6 +97,15 @@ struct Started<'a> {
 #[derive(Clone, Default)]
 pub(crate) struct Btw(Arc<Mutex<Option<u64>>>);
 
+/// What an ACP client asks: a question or a new thread, never a clarification of a question
+/// form, which only a native controller asks.
+fn asked(question: String, new_thread: bool) -> AsidePrompt {
+    match new_thread {
+        true => AsidePrompt::NewThread(question.into()),
+        false => AsidePrompt::Question(question.into()),
+    }
+}
+
 fn validated(question: &str) -> Result<(), AcpError> {
     if question.trim().is_empty() {
         return Err(invalid_params(EMPTY_QUESTION));
@@ -163,10 +172,7 @@ impl Server {
             Err(error) => return self.respond(caller, Err(error)),
         };
         let controller = state.outbound.controller(caller.connection);
-        let prompt = match ask.new_thread {
-            true => AsidePrompt::NewThread(ask.question.into()),
-            false => AsidePrompt::Question(ask.question.into()),
-        };
+        let prompt = asked(ask.question, ask.new_thread);
         let starting = state.owner.command(|reply| {
             SessionCommand::Aside(AsideRequest::Start {
                 task_id: ask.task_id,
@@ -370,6 +376,23 @@ mod tests {
     #[test_case(json!({"question": "x".repeat(MAX_QUESTION_BYTES + 1)}), QUESTION_TOO_LARGE ; "too_large")]
     fn a_question_the_server_cannot_put_is_refused(params: Value, reason: &str) {
         assert_eq!(ask(params)["error"]["data"], json!(reason));
+    }
+
+    /// An ACP client asks as before R-V1AMEND: a form it names never makes its question a
+    /// clarification, which only a native controller asks.
+    #[test_case(false ; "question")]
+    #[test_case(true ; "new_thread")]
+    fn an_acp_question_never_clarifies(new_thread: bool) {
+        let ask: Ask = serde_json::from_value(json!({
+            "sessionId": SID, "question": QUESTION, "newThread": new_thread,
+            "context": "the question form", "kind": "clarify",
+        }))
+        .unwrap();
+        let prompt = asked(ask.question, ask.new_thread);
+        assert!(match new_thread {
+            true => matches!(prompt, AsidePrompt::NewThread(_)),
+            false => matches!(prompt, AsidePrompt::Question(_)),
+        });
     }
 
     #[test]

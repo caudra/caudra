@@ -535,7 +535,8 @@ impl SessionRuntime {
     /// messages and work: blocked while the app or a `transition` holds it, `paused` by the
     /// loop, a dialog, or the tab's own scheduler.
     fn publish_peer_hold(&self, transition: bool, paused: bool) {
-        self.app.peer_hold.set(
+        self.handles.hold_peer(
+            &self.app.peer_hold,
             self.peer_blocked() || transition,
             paused || self.app.has_modal_overlay() || !self.admits(AutomaticInput::Peer),
         );

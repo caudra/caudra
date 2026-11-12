@@ -196,6 +196,18 @@ impl SubagentHistorySnapshot {
     pub fn records(&self) -> &HashMap<String, Arc<SubagentHistoryRecord>> {
         &self.records
     }
+
+    /// The records another process read at `revision`.
+    pub(crate) fn read(
+        revision: u64,
+        records: HashMap<String, Arc<SubagentHistoryRecord>>,
+    ) -> Self {
+        Self {
+            revision,
+            records: Arc::new(records),
+            legacy_histories: OnceLock::new(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]

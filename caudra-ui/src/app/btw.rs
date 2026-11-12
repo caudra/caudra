@@ -490,7 +490,6 @@ fn refusal(admission: Option<Result<AsideAdmission, ControlError>>) -> String {
             AsideRefusal::NoConversation => TASK_HISTORY_UNAVAILABLE.to_owned(),
             AsideRefusal::Unreadable(error) => format!("{HISTORY_UNREADABLE}{error}"),
             AsideRefusal::NothingToCatchUp => NOTHING_TO_CATCH_UP.to_owned(),
-            AsideRefusal::FrontEndOnly => RUN_LOST.to_owned(),
         },
         Some(Ok(AsideAdmission::Started { .. })) => RUN_LOST.to_owned(),
         Some(Err(error)) => error.to_string(),
@@ -978,7 +977,7 @@ impl App {
         self.session_runtime.as_ref()?;
         match self.session_prefix(task)? {
             BoundPrefix::Task(prefix) => Some(prefix),
-            BoundPrefix::Main(prompt) => (!prompt.system.is_empty()).then(|| {
+            BoundPrefix::Main { prompt, .. } => (!prompt.system.is_empty()).then(|| {
                 Arc::new(prompt.prefix(CacheKey::session(&SessionRef::from(self.state.session.id))))
             }),
         }

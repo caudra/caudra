@@ -3729,6 +3729,15 @@ impl SharedBuf {
         }
     }
 
+    /// A front end's copy of the buffer a host holds as `id`, standing at `state`.
+    pub fn restored(id: u64, state: BufferState) -> Self {
+        Self {
+            id,
+            committed: Mutex::new(state),
+            ..Self::new()
+        }
+    }
+
     pub fn set_click(&self, f: Arc<dyn Any + Send + Sync>) {
         *self.click.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
     }

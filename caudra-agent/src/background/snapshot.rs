@@ -44,7 +44,43 @@ impl TaskSnapshot {
                 Reverse(*sequence),
             )
         });
-        let cards = cards.into_iter().map(|(_, card)| card).collect::<Vec<_>>();
+        Self::indexed(
+            state.revision(),
+            cards.into_iter().map(|(_, card)| card).collect(),
+            state
+                .records
+                .values()
+                .map(|record: &TaskRecord| {
+                    (record.invocation_id.clone(), TaskCard::summary(record))
+                })
+                .collect(),
+        )
+    }
+
+    /// A host's snapshot as its link sent it, `resident` holding the full card of every
+    /// invocation the host's runtime holds, which the copy keeps as summaries too.
+    pub fn copied(revision: u64, cards: Vec<TaskCard>, resident: &[TaskCard]) -> Self {
+        Self::indexed(
+            revision,
+            cards,
+            resident
+                .iter()
+                .map(|card| {
+                    let summary = TaskCard {
+                        result: None,
+                        result_preview: None,
+                        result_truncated: false,
+                        reports: Vec::new(),
+                        reports_truncated: false,
+                        ..card.clone()
+                    };
+                    (card.invocation_id.clone(), summary)
+                })
+                .collect(),
+        )
+    }
+
+    fn indexed(revision: u64, cards: Vec<TaskCard>, resident: HashMap<String, TaskCard>) -> Self {
         let index = |key: fn(&TaskCard) -> &String| {
             cards
                 .iter()
@@ -53,16 +89,10 @@ impl TaskSnapshot {
                 .collect()
         };
         Self {
-            revision: state.revision(),
+            revision,
             by_task: index(|card| &card.task_id),
             by_invocation: index(|card| &card.invocation_id),
-            resident: state
-                .records
-                .values()
-                .map(|record: &TaskRecord| {
-                    (record.invocation_id.clone(), TaskCard::summary(record))
-                })
-                .collect(),
+            resident,
             cards,
         }
     }

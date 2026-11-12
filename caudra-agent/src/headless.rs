@@ -28,11 +28,11 @@ use caudra_providers::pricing::settle_session;
 use caudra_providers::provider::{self, Provider};
 use caudra_providers::{
     AutomationEventOrigin, AutopilotMessageKind, AutopilotOrigin, CacheKey, HistoryItem,
-    HistoryItemKind, HistoryProjectionError, Message, Timeouts, UserOrigin, WorkflowEventOrigin,
-    active_history_items, resolve_history_head, transcript_history_items,
+    HistoryItemKind, HistoryProjectionError, Message, RequestOptions, Timeouts, UserOrigin,
+    WorkflowEventOrigin, active_history_items, resolve_history_head, transcript_history_items,
 };
 #[cfg(debug_assertions)]
-use caudra_providers::{ModelInfo, ProviderEvent, RequestOptions, StreamResponse};
+use caudra_providers::{ModelInfo, ProviderEvent, StreamResponse};
 use caudra_storage::autopilot::{AutopilotEnd, StoredAutopilotDecision, StoredAutopilotEngagement};
 use caudra_storage::goal_log::GoalLogWrite;
 use caudra_storage::id::{CaudraId, SessionRef};
@@ -57,8 +57,8 @@ use caudra_workspace::{
     OperationStatus, WorkspaceError, WorkspaceSession,
 };
 use event_listener::Event;
-use flume::{Receiver, Sender};
-use run_loop::spawn_prepared_session;
+use flume::Receiver;
+use run_loop::{spawn_prepared_session, unprompted_plan};
 use serde::Deserialize;
 use serde_json::Value;
 use tracing::{error, info, warn};
@@ -89,7 +89,9 @@ use crate::peers::{PeerDescriptor, PeerHost, PeerSession, bound_label};
 use crate::permissions::editor::{PermissionEditError, PermissionPublication};
 use crate::permissions::{PermissionManager, PluginRuleStore};
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile};
-use crate::restart::{HeldResume, InterruptedJob, InterruptedNotice, Interruption, MainState};
+use crate::restart::{
+    HeldResume, InterruptedJob, InterruptedNotice, Interruption, MainState, Resumer,
+};
 use crate::secrets::SecretVaults;
 use crate::session::changes::{
     ChangeStores, ConversationMove, ReconcileReport, RestoreReport, RestoreStep, SessionChanges,
@@ -111,6 +113,7 @@ use crate::session::queue::{QueueReceiver, queue};
 use crate::session::restore_guard::{RestoreGuard, SiblingHold};
 use crate::session::scheduler::{DeliveryReport, DeliveryRetry, StopLatch};
 use crate::session::session_queue::{SessionQueue, drafted_input};
+use crate::session::sidecars::task_context;
 use crate::session::transition::{BoundarySwap, Swap};
 use crate::session::turn::{
     ModelSlot, PromptSlotSource, SessionCwd, ToolSurface, TurnAssembler, TurnSession, TurnWiring,
@@ -129,7 +132,7 @@ use crate::session_fork::{
 };
 use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use crate::tools::{
-    FileReadTracker, LocalTools, PathLocks, ToolAudience, ToolFilter, ToolRegistry,
+    FileReadTracker, LocalTools, PathLocks, ToolAudience, ToolContext, ToolFilter, ToolRegistry,
 };
 use crate::types::{AutopilotEvent, BatchToolEntry, HOST_EVENT_RUN_ID, TodoItem};
 use crate::workflow::{KeepRecord, WorkflowHandle};
@@ -149,7 +152,7 @@ mod run_loop;
 #[cfg(test)]
 mod test_support;
 
-pub use handle::InteractiveHandle;
+pub use handle::{InteractiveHandle, RemoteDirectories};
 pub use params::{HeadlessParams, TabRuntime};
 
 /// Bytes of a run's report or result carried into the next prompt.
@@ -2433,23 +2436,55 @@ pub struct InteractiveRun {
     pub automation_events: Vec<AutomationEventOrigin>,
 }
 
-/// A session's run starts, each sent to every reader from when it subscribed.
-#[derive(Clone, Default)]
-pub struct RunStarts(Arc<StdMutex<Vec<flume::Sender<InteractiveRun>>>>);
+/// What a session's runtime tells the tabs that show it, each value sent to every reader from
+/// when it subscribed. The latest stays for a reader that comes later.
+pub struct Broadcast<T>(Arc<StdMutex<Readers<T>>>);
 
-impl RunStarts {
-    pub fn subscribe(&self) -> Receiver<InteractiveRun> {
+struct Readers<T> {
+    senders: Vec<flume::Sender<T>>,
+    latest: Option<T>,
+}
+
+/// A session's run starts.
+pub type RunStarts = Broadcast<InteractiveRun>;
+
+impl<T> Default for Broadcast<T> {
+    fn default() -> Self {
+        Self(Arc::new(StdMutex::new(Readers {
+            senders: Vec::new(),
+            latest: None,
+        })))
+    }
+}
+
+impl<T> Clone for Broadcast<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T: Clone> Broadcast<T> {
+    pub fn subscribe(&self) -> Receiver<T> {
+        self.follow().1
+    }
+
+    /// The latest value sent, and every value after it.
+    pub fn follow(&self) -> (Option<T>, Receiver<T>) {
         let (sender, receiver) = flume::unbounded();
-        self.readers().push(sender);
-        receiver
+        let mut readers = self.readers();
+        readers.senders.push(sender);
+        (readers.latest.clone(), receiver)
     }
 
-    pub fn publish(&self, run: &InteractiveRun) {
-        self.readers()
-            .retain(|reader| reader.send(run.clone()).is_ok());
+    pub fn publish(&self, value: &T) {
+        let mut readers = self.readers();
+        readers
+            .senders
+            .retain(|reader| reader.send(value.clone()).is_ok());
+        readers.latest = Some(value.clone());
     }
 
-    fn readers(&self) -> MutexGuard<'_, Vec<flume::Sender<InteractiveRun>>> {
+    fn readers(&self) -> MutexGuard<'_, Readers<T>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -3465,29 +3500,88 @@ fn record_subagent_goal_usage(goal: &GoalHandle, envelope: &Envelope) {
 }
 
 /// What restarts the tasks the main chat started, and the `code` runs its open calls left running.
+#[derive(Clone)]
 struct TaskRestarter {
     background: BackgroundTasks,
     host: WorkflowHostContext,
     events: EventSender,
     state_dir: StateDir,
+    /// What a tab's resume restarts under, as the host's tab restarts its own. A restart the
+    /// session starts as it opens has none and runs in the host's context alone.
+    selection: Option<RestartSelection>,
 }
 
-impl TaskRestarter {
+/// The session's own selection a tab's resume restarts work under: the plan its tab named, its
+/// reasoning, and the workflow runtime a remote workspace's context refreshes against.
+#[derive(Clone)]
+struct RestartSelection {
+    opts: RequestOptions,
+    route: Arc<InteractiveModeRoute>,
+    store: Weak<Mutex<Option<SessionStore>>>,
+    workflow: Option<WorkflowHandle>,
+}
+
+impl RestartSelection {
+    /// `host`'s context with a remote workspace's read afresh, planning in the plan its mode
+    /// plans in, else the one the session names now.
+    async fn context(
+        &self,
+        host: &WorkflowHostContext,
+        events: EventSender,
+        call_id: &str,
+    ) -> Result<ToolContext, String> {
+        let mut ctx = task_context(
+            host,
+            self.workflow.as_ref(),
+            CancelToken::none(),
+            events,
+            call_id,
+        )
+        .await?;
+        ctx.plan = match (ctx.mode.plan_target(), self.store.upgrade()) {
+            (Some(plan), _) => Some(plan),
+            (None, Some(store)) => unprompted_plan(&self.route, &store).await,
+            (None, None) => None,
+        };
+        Ok(ctx)
+    }
+}
+
+/// The context `selection` restarts work in, else `host`'s own.
+async fn restart_context(
+    host: &WorkflowHostContext,
+    selection: Option<&RestartSelection>,
+    events: EventSender,
+    call_id: &str,
+) -> Result<ToolContext, String> {
+    match selection {
+        Some(selection) => selection.context(host, events, call_id).await,
+        None => {
+            host.tool_context(CancelToken::none(), events, call_id)
+                .await
+        }
+    }
+}
+
+impl Resumer for TaskRestarter {
     /// Admits the restart as a task of its own: awaited inside the session's
     /// start, the admission future overflows the executor thread's stack.
-    fn restart(&self, job: &InterruptedJob, prompt: String) {
-        let (background, host, events, job) = (
+    fn resume_task(&mut self, job: &InterruptedJob, prompt: String) {
+        let (background, host, events, selection, job) = (
             self.background.clone(),
             self.host.clone(),
             self.events.clone(),
+            self.selection.clone(),
             job.clone(),
         );
         smol::spawn(async move {
             let call_id = CaudraId::generate().to_string();
             let resumed = async {
-                let mut ctx = host
-                    .tool_context(CancelToken::none(), events, &call_id)
-                    .await?;
+                let mut ctx =
+                    restart_context(&host, selection.as_ref(), events, &call_id).await?;
+                if let Some(selection) = &selection {
+                    ctx.opts = selection.opts.clone();
+                }
                 ctx.jobs = Some(background.main_scope());
                 background
                     .resume_interrupted(&ctx, &job, call_id.clone(), prompt)
@@ -3507,17 +3601,16 @@ impl TaskRestarter {
 
     /// Picks a `code` run a crash cut off back up from its journal, its result mailed to the main
     /// chat as a report.
-    fn resume_code(&self, code_resume: CodeResume) {
-        let (host, events, state_dir, session) = (
+    fn resume_code(&mut self, code_resume: CodeResume) {
+        let (host, events, state_dir, session, selection) = (
             self.host.clone(),
             self.events.clone(),
             self.state_dir.clone(),
             self.background.session_id(),
+            self.selection.clone(),
         );
         smol::spawn(async move {
-            match host
-                .tool_context(CancelToken::none(), events, &code_resume.call_id)
-                .await
+            match restart_context(&host, selection.as_ref(), events, &code_resume.call_id).await
             {
                 Ok(ctx) => interrupted_code::resume(&ctx, state_dir, session, code_resume).await,
                 Err(error) => {
@@ -3528,7 +3621,9 @@ impl TaskRestarter {
         })
         .detach();
     }
+}
 
+impl TaskRestarter {
     fn abandon_code(&self, run_ids: Vec<String>) {
         if !run_ids.is_empty() {
             smol::spawn(interrupted_code::abandon(self.state_dir.clone(), run_ids)).detach();
@@ -3545,18 +3640,13 @@ impl TaskRestarter {
 fn start_interrupted(
     interruption: &Interruption,
     config: &AgentConfig,
-    restarter: Option<TaskRestarter>,
+    mut restarter: Option<TaskRestarter>,
     wakes_suppressed: bool,
     handed_resume: bool,
 ) -> (Option<HeldResume>, InterruptedNotice) {
-    let choice = interruption.choice(
-        config.resume_interrupted,
-        config.resume_max_age_hours,
-        now_epoch(),
-        wakes_suppressed,
-    );
+    let choice = resume_choice(interruption, config, wakes_suppressed);
     let auto = choice == ResumeInterrupted::Auto;
-    if let Some(restarter) = &restarter {
+    if let Some(restarter) = &mut restarter {
         let (resumes, mut abandoned) =
             interrupted_code::plan(&interruption.work, &interruption.dangling);
         match auto {
@@ -3567,7 +3657,7 @@ fn start_interrupted(
         }
         restarter.abandon_code(abandoned);
     }
-    let restarter = restarter.filter(|_| auto);
+    let mut restarter = restarter.filter(|_| auto);
     info!(
         main = ?interruption.main,
         cause = ?interruption.cause,
@@ -3578,9 +3668,9 @@ fn start_interrupted(
         resuming = restarter.is_some(),
         "session reopened with interrupted work"
     );
-    if let Some(restarter) = &restarter {
+    if let Some(restarter) = &mut restarter {
         for job in interruption.work.resumable() {
-            restarter.restart(job, interruption.task_nudge(job));
+            restarter.resume_task(job, interruption.task_nudge(job));
         }
     }
     let working = interruption.main == MainState::Working;
@@ -3594,6 +3684,20 @@ fn start_interrupted(
         resume: resuming && working,
     });
     (held, InterruptedNotice::new(interruption, resuming))
+}
+
+/// What `[agent] resume_interrupted` comes to for `interruption` now.
+fn resume_choice(
+    interruption: &Interruption,
+    config: &AgentConfig,
+    wakes_suppressed: bool,
+) -> ResumeInterrupted {
+    interruption.choice(
+        config.resume_interrupted,
+        config.resume_max_age_hours,
+        now_epoch(),
+        wakes_suppressed,
+    )
 }
 
 /// `mode`, unless a control has set the session's mode since.
@@ -4190,6 +4294,31 @@ pub struct SessionShares {
 }
 
 impl SessionShares {
+    /// The shares of a front end's copy of a session its host runs, which shows the front end's
+    /// own model and writes under its own locks. The rest are inert stand-ins for what only the
+    /// host's loop drives, until the host's snapshot fills them. A swap handed here is refused
+    /// as closed.
+    pub(crate) fn copied(model_slot: Arc<ArcSwap<ModelSlot>>, path_locks: Arc<PathLocks>) -> Self {
+        Self {
+            history: SharedHistory::default(),
+            effective_model_slot: Arc::new(ArcSwap::new(model_slot.load_full())),
+            model_slot,
+            execution_mode: Arc::default(),
+            subagent_history: SubagentHistoryStore::default(),
+            path_locks,
+            mailbox: None,
+            learner: Arc::default(),
+            task_host: None,
+            swaps: SessionSwaps::new(flume::bounded(0).0, Live::default()),
+            peer: PeerSlot::default(),
+            settings: LiveSettings::default(),
+            cache_warmer: WarmerRef::default(),
+            stop_latch: Arc::default(),
+            #[cfg(debug_assertions)]
+            asides: None,
+        }
+    }
+
     /// Hands the session new settings: its cache warming takes their mode at once, and its
     /// next run adopts the rest.
     pub fn publish_settings(&self, settings: SessionSettings) {
@@ -4680,14 +4809,12 @@ pub async fn prepare_interactive(
     for notice in &reconciled.notices {
         warn!(%session_id, notice, "file revert reconciled at start");
     }
-    if let Some(reports) = &params.tab.reconcile_reports {
-        let meta = &store.session.meta;
-        let _ = reports.send(ReconcileReport {
-            notices: reconciled.notices,
-            pending_revert: meta.pending_revert.clone(),
-            unrecorded: meta.unrecorded.clone(),
-        });
-    }
+    let meta = &store.session.meta;
+    params.tab.reconcile_reports.publish(&ReconcileReport {
+        notices: reconciled.notices,
+        pending_revert: meta.pending_revert.clone(),
+        unrecorded: meta.unrecorded.clone(),
+    });
     store
         .barrier()
         .acked()
@@ -5001,7 +5128,7 @@ pub(crate) async fn stop_session_work(
 /// session's tab what its deliveries and stops came to.
 struct WorkStop {
     latch: Arc<StopLatch>,
-    reports: Option<Sender<DeliveryReport>>,
+    reports: Broadcast<DeliveryReport>,
 }
 
 impl WorkStop {
@@ -5014,14 +5141,8 @@ impl WorkStop {
             background.rearm();
         }
         if let Err(error) = stopped {
-            report_delivery(self.reports.as_ref(), DeliveryReport::StopFailed(error));
+            self.reports.publish(&DeliveryReport::StopFailed(error));
         }
-    }
-}
-
-fn report_delivery(reports: Option<&Sender<DeliveryReport>>, report: DeliveryReport) {
-    if let Some(reports) = reports {
-        let _ = reports.send(report);
     }
 }
 
@@ -5068,10 +5189,9 @@ async fn settle_saved_delivery(
             attempts = recovered.attempts,
             "session save recovered; deliveries resume"
         );
-        report_delivery(
-            work_stop.reports.as_ref(),
-            DeliveryReport::Recovered(recovered),
-        );
+        work_stop
+            .reports
+            .publish(&DeliveryReport::Recovered(recovered));
     }
     if let Some(peer) = peer {
         peer.checkpoint(history.active_items());
@@ -5092,7 +5212,7 @@ async fn settle_saved_delivery(
 
 /// Backs delivery off after a failed save, leaving running work alone: what the save
 /// held stays claimed until a later one goes through.
-fn owe_save(retry: &mut DeliveryRetry, error: &str, reports: Option<&Sender<DeliveryReport>>) {
+fn owe_save(retry: &mut DeliveryRetry, error: &str, reports: &Broadcast<DeliveryReport>) {
     let scheduled = retry.fail(Instant::now());
     warn!(
         attempt = scheduled.attempt,
@@ -5100,13 +5220,10 @@ fn owe_save(retry: &mut DeliveryRetry, error: &str, reports: Option<&Sender<Deli
         %error,
         "session save failed; delivery retrying"
     );
-    report_delivery(
-        reports,
-        DeliveryReport::Retrying {
-            retry: scheduled,
-            error: error.to_owned(),
-        },
-    );
+    reports.publish(&DeliveryReport::Retrying {
+        retry: scheduled,
+        error: error.to_owned(),
+    });
 }
 
 pub async fn spawn_interactive(
@@ -7491,7 +7608,7 @@ mod tests {
             });
             let work_stop = WorkStop {
                 latch: Arc::default(),
-                reports: None,
+                reports: Broadcast::default(),
             };
             work_stop.stop(None, Some(&workflow)).await;
             let failed = work_stop.latch.refusal();
@@ -7535,7 +7652,7 @@ mod tests {
             });
             let work_stop = WorkStop {
                 latch: Arc::default(),
-                reports: None,
+                reports: Broadcast::default(),
             };
             work_stop.latch.request();
             assert!(work_stop.latch.rearm(), "{REARM_LOST}");
@@ -7555,10 +7672,11 @@ mod tests {
 
     #[test]
     fn each_failed_save_reports_its_retry() {
-        let (reports, received) = flume::unbounded();
+        let reports = Broadcast::default();
+        let received = reports.subscribe();
         let mut retry = DeliveryRetry::default();
         for _ in 0..DELIVERY_NOTICE_AFTER {
-            owe_save(&mut retry, EVENT_WRITE_FAILED, Some(&reports));
+            owe_save(&mut retry, EVENT_WRITE_FAILED, &reports);
         }
 
         let reported: Vec<_> = received
@@ -7589,10 +7707,11 @@ mod tests {
         recovered: Option<Recovered>,
     ) {
         smol::block_on(async {
-            let (reports, received) = flume::unbounded();
+            let reports = Broadcast::default();
+            let received = reports.subscribe();
             let work_stop = WorkStop {
                 latch: Arc::default(),
-                reports: Some(reports),
+                reports,
             };
             let mut retry = DeliveryRetry::default();
             for _ in 0..failures {
@@ -7633,10 +7752,11 @@ mod tests {
                     Ok(WorkflowResponse::Runs(Vec::new()))
                 }
             });
-            let (reports, received) = flume::unbounded();
+            let reports = Broadcast::default();
+            let received = reports.subscribe();
             let work_stop = WorkStop {
                 latch: Arc::default(),
-                reports: Some(reports),
+                reports,
             };
             work_stop.stop(None, Some(&workflow)).await;
             fails.store(false, Ordering::Release);

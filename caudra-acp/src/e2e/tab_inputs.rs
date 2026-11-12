@@ -54,8 +54,8 @@ const INSTRUCTIONS_FILE: &str = "AGENTS.md";
 const MANIFEST_VERSION: &str = "project-assets.v1";
 const MANIFEST_REVISION: &str = "manifest-1";
 const ASSET_REVISION: &str = "revision-1";
-const SANDBOX_CWD: &str = ".";
-const TAB_SANDBOX: Sandbox = Sandbox {
+pub(super) const SANDBOX_CWD: &str = ".";
+pub(super) const TAB_SANDBOX: Sandbox = Sandbox {
     subject: "tab",
     rule: "Rule from the tab's sandbox.",
     platform: "tab-sandbox-os",
@@ -91,7 +91,7 @@ const WRITTEN_CONTENT: &str = "ship it\n";
 const RECORDED_WHILE_OFF: &str = "a tab session records its writes only while snapshots are on";
 
 /// A sandbox whose project holds one instruction file, saying `rule`.
-struct Sandbox {
+pub(super) struct Sandbox {
     subject: &'static str,
     rule: &'static str,
     platform: &'static str,
@@ -99,7 +99,7 @@ struct Sandbox {
 
 impl Sandbox {
     /// The workspace a tab hands the host for this sandbox, with Caudra running in `host_cwd`.
-    fn workspace(&self, host_cwd: &Path) -> TabWorkspace {
+    pub(super) fn workspace(&self, host_cwd: &Path) -> TabWorkspace {
         let authority = AuthorityIdentity::new(
             SourceTrustAnchor::new(self.subject).unwrap(),
             "authority",

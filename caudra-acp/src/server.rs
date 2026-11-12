@@ -1386,6 +1386,7 @@ impl Server {
             mode: state.current_mode.clone(),
             cwd: state.cwd.clone(),
             remote: state.remote,
+            directories: state.owner.handle().remote_directories(),
             storage: state.owner.storage().clone(),
             config: state.runtime.config.clone(),
             prompt_profiles: Arc::clone(&state.runtime.prompt_profiles),

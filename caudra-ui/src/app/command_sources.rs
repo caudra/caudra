@@ -43,7 +43,7 @@ impl App {
     }
 
     /// `None` for a source the event loop answers instead.
-    fn command_source_values(&mut self, source: Source) -> Option<Vec<SourceValue>> {
+    pub(super) fn command_source_values(&mut self, source: Source) -> Option<Vec<SourceValue>> {
         Some(match source {
             Source::ThinkingLevels => self.thinking_values(),
             Source::Tasks => self.task_values(),
@@ -93,12 +93,11 @@ impl App {
     }
 
     fn shell_values(&self) -> Vec<SourceValue> {
-        let Some(runtime) = self.background.as_ref() else {
+        let Some(runtime) = self.session_tasks() else {
             return Vec::new();
         };
         runtime
-            .shells()
-            .snapshot()
+            .shells_snapshot()
             .executions
             .iter()
             .map(|view| {
@@ -111,11 +110,10 @@ impl App {
     }
 
     fn automation_values(&self) -> Vec<SourceValue> {
-        let Some(handle) = self.automation_handle() else {
+        let Some(state) = self.automation_state() else {
             return Vec::new();
         };
-        handle
-            .state()
+        state
             .automations
             .iter()
             .map(|automation| {

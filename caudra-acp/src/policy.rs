@@ -20,6 +20,11 @@ pub(crate) const OUTSIDE_ROOTS: &str =
 pub(crate) const ABOVE_CAP: &str = "is above the permission mode [link] max_permission_mode \
      lets a hub use on this machine";
 pub(crate) const REMOTE_CONTROL_OFF: &str = "Remote control is off in this process";
+/// Why a hub may not ask what runs code on this machine, after what it asked.
+pub(crate) const RUNS_CODE: &str = "runs code on this machine, which a hub may ask only when \
+     [link] max_permission_mode lets its sessions run shell commands unasked: auto or yolo";
+/// The mode in which a session runs shell commands without asking first.
+const RUNS_SHELL_UNASKED: PermissionMode = PermissionMode::Auto;
 
 #[derive(Clone)]
 pub struct RemotePolicy {
@@ -101,6 +106,16 @@ impl ConnectionPolicy {
         )))
     }
 
+    /// Refuses `action`, which runs code on this machine, unless the cap lets the hub's
+    /// sessions run shell commands unasked. Only the cap counts, never the mode a session runs
+    /// in, so a session started with `--yolo` raises nothing.
+    pub(crate) fn admit_code(&self, action: &str) -> Result<(), String> {
+        if authority(&self.max_permission_mode) >= authority(&RUNS_SHELL_UNASKED) {
+            return Ok(());
+        }
+        Err(format!("{action} {RUNS_CODE}"))
+    }
+
     /// Lowers a session's mode to the cap when it starts above it, as the
     /// node's own config or flags may have it.
     pub(crate) fn cap(&self, permissions: &PermissionManager) {
@@ -145,7 +160,7 @@ mod tests {
 
     use super::{
         ABOVE_CAP, ConnectionPolicy, NEW_SESSIONS_OFF, OUTSIDE_ROOTS, REMOTE_CONTROL_OFF,
-        RemotePolicy,
+        RUNS_CODE, RemotePolicy,
     };
     use crate::errors::PAUSED;
     use crate::lifecycle::StartRequest;
@@ -156,6 +171,7 @@ mod tests {
     const INSIDE: &str = "root/project";
     const LINK: &str = "root/escape";
     const TRAVERSAL: &str = "root/project/../../elsewhere";
+    const RUNS_A_WORKFLOW: &str = "Starting workflow review";
 
     struct Tree(TempDir);
 
@@ -257,6 +273,24 @@ mod tests {
 
         assert!(refused.contains(ABOVE_CAP), "{refused}");
         assert_eq!(policy.admit_native(&cap), Ok(()));
+    }
+
+    /// What runs code on the host takes a link whose cap lets its sessions run shell commands
+    /// unasked. The cap alone decides, so a session running `--yolo` raises nothing.
+    #[test_case(PermissionMode::Ask, false ; "ask")]
+    #[test_case(PermissionMode::Auto, true ; "auto")]
+    #[test_case(PermissionMode::Yolo, true ; "yolo")]
+    fn code_runs_only_under_a_cap_that_runs_shell_commands(cap: PermissionMode, admitted: bool) {
+        let tree = Tree::new();
+        let policy = ConnectionPolicy {
+            max_permission_mode: cap,
+            ..tree.policy(true)
+        };
+
+        let checked = policy.admit_code(RUNS_A_WORKFLOW);
+
+        let refused = format!("{RUNS_A_WORKFLOW} {RUNS_CODE}");
+        assert_eq!(checked, if admitted { Ok(()) } else { Err(refused) });
     }
 
     #[test_case(false, true, REMOTE_CONTROL_OFF ; "off")]

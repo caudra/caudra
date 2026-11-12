@@ -6,7 +6,7 @@
 use std::mem;
 
 use caudra_agent::SettingsChange;
-use caudra_agent::session::control::{LiveCommand, LiveControl, TaskSwitched};
+use caudra_agent::session::control::{LiveCommand, LiveControl, SessionCommand, TaskSwitched};
 use caudra_agent::session::query::SessionQuery;
 use caudra_providers::{Model, ThinkingConfig};
 use caudra_storage::sessions::StoredSubagentTaskSpec;
@@ -234,7 +234,7 @@ impl App {
     /// Forwards a model the user picked to the main run, unless the run is
     /// on a route the pick does not replace, such as a Plan job's model, or
     /// the pick rides on a mode toggle that waits for the run to settle.
-    pub(crate) fn forward_main_model(&self, replaced: &str, change: SettingsChange) {
+    pub(crate) fn forward_main_model(&mut self, replaced: &str, change: SettingsChange) {
         let on_replaced = self
             .effective_model_slot
             .as_ref()
@@ -244,11 +244,43 @@ impl App {
         }
     }
 
-    pub(crate) fn forward_main(&self, change: SettingsChange) {
-        if self.status == Status::Streaming
+    /// A runtime in another process takes the change through its control. The tab's own
+    /// control keeps it too, so the pick shows as pending until the runtime reports it taken.
+    pub(crate) fn forward_main(&mut self, change: SettingsChange) {
+        if self.status != Status::Streaming {
+            return;
+        }
+        let Some(control) = self.main_control.clone() else {
+            return;
+        };
+        if !self.runtime_in_process {
+            let model = change.model_spec();
+            let thinking = change.thinking.as_ref().map(ToString::to_string);
+            self.ask_runtime_then(
+                |reply| SessionCommand::SwitchConversation {
+                    task_id: None,
+                    model,
+                    thinking,
+                    reply,
+                },
+                |app, switched| {
+                    if let Err(error) = switched {
+                        app.drop_remote_switch();
+                        app.flash(error.to_string());
+                    }
+                },
+            );
+        }
+        control.live_command(LiveCommand::Switch(Box::new(change)));
+    }
+
+    /// Forgets the pick a runtime in another process was handed, once it took it or its run
+    /// ended, as that runtime's own agent takes it.
+    pub(super) fn drop_remote_switch(&self) {
+        if !self.runtime_in_process
             && let Some(control) = &self.main_control
         {
-            control.live_command(LiveCommand::Switch(Box::new(change)));
+            drop(control.live.take_pending());
         }
     }
 
@@ -262,6 +294,7 @@ impl App {
     ) -> Vec<Action> {
         let settled = describe_settled(&model, thinking.as_deref());
         if main_agent {
+            self.drop_remote_switch();
             self.flash(format!("{NOW_ON} {settled}"));
             return vec![Action::AdoptLiveSwitch(model)];
         }

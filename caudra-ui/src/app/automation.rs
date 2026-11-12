@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwapOption;
 use caudra_agent::GoalResult;
 use caudra_agent::automation::busy::pause_reason;
 pub(crate) use caudra_agent::automation::frontend::InputWait;
@@ -23,7 +24,7 @@ use caudra_agent::automation::frontend::{
 use caudra_agent::automation::handle::AutomationHandle;
 use caudra_agent::peers::{AssignedWork, WorkPause, WorkReported, WorkState};
 use caudra_agent::permissions::AutopilotNote;
-use caudra_agent::session::control::AutomationControl;
+use caudra_agent::session::control::{AutomationControl, AutomationFuture};
 use caudra_agent::session::{ObservedSession, SessionAutomations};
 use caudra_automation::event::{
     GoalView, HeldWork, InputKind, PausedWork, SessionStatus, SessionView, StartedBy, TurnOutcome,
@@ -33,7 +34,8 @@ use caudra_automation::request::{
     AutomationError, AutomationRequest, AutomationResponse, SessionSignal,
 };
 use caudra_automation::snapshot::{
-    ArmOrigin, AutomationEvent, FiringStatus, FiringSummary, PauseSource, SettleBlocker,
+    ArmOrigin, AutomationEvent, AutomationState, FiringStatus, FiringSummary, PauseSource,
+    SettleBlocker,
 };
 use caudra_automation::untrusted::Untrusted;
 use caudra_config::{Feature, ToolKey};
@@ -69,7 +71,7 @@ const REPLY_MISSING: &str = "the automation runtime must answer a request in fli
 /// The session's running automations, and what only the TUI keeps of them.
 #[derive(Default)]
 pub(crate) struct AutomationLink {
-    automations: Option<Arc<SessionAutomations>>,
+    automations: Option<Served>,
     /// The consumer groups the session takes work from, as its peer registration last had them.
     groups: Vec<String>,
     /// The item a run took in, and the paused items the history last answered with, both moved
@@ -80,6 +82,71 @@ pub(crate) struct AutomationLink {
     unseen_failures: usize,
     /// When each automation's failure last flashed.
     failure_flashes: HashMap<String, Instant>,
+}
+
+/// A host's automations as a remote tab reads them: the mirror its copy keeps, and the control
+/// its requests and signals go out through.
+pub(crate) struct RemoteAutomations {
+    pub(crate) session_id: CaudraId,
+    pub(crate) state: Arc<ArcSwapOption<AutomationState>>,
+    pub(crate) control: Arc<dyn AutomationControl>,
+}
+
+/// The automations a link serves.
+enum Served {
+    /// The runtime runs in the tab's process, and the tab observes the session for it.
+    Local(Arc<SessionAutomations>),
+    /// A host runs it, and the host's own client observes the session for it.
+    Remote(RemoteAutomations),
+}
+
+impl Served {
+    fn session_id(&self) -> CaudraId {
+        match self {
+            Self::Local(automations) => automations.handle().session_id(),
+            Self::Remote(remote) => remote.session_id,
+        }
+    }
+
+    /// Whether the session runs automations: a host's copy holds a mirror only while it does.
+    fn running(&self) -> bool {
+        match self {
+            Self::Local(_) => true,
+            Self::Remote(remote) => remote.state.load().is_some(),
+        }
+    }
+
+    fn state(&self) -> Option<Arc<AutomationState>> {
+        match self {
+            Self::Local(automations) => Some(automations.handle().state()),
+            Self::Remote(remote) => remote.state.load_full(),
+        }
+    }
+
+    /// The mirror once the runtime booted, `None` while it boots. A host sends one only then.
+    fn booted(&self) -> Option<Arc<AutomationState>> {
+        match self {
+            Self::Local(automations) => {
+                let handle = automations.handle();
+                handle.is_booted().then(|| handle.state())
+            }
+            Self::Remote(remote) => remote.state.load_full(),
+        }
+    }
+
+    fn ask(&self, request: AutomationRequest) -> AutomationFuture {
+        match self {
+            Self::Local(automations) => automations.handle().automation_control(request),
+            Self::Remote(remote) => remote.control.automation_control(request),
+        }
+    }
+
+    fn signal(&self, signal: SessionSignal) {
+        match self {
+            Self::Local(automations) => automations.handle().automation_signal(signal),
+            Self::Remote(remote) => remote.control.automation_signal(signal),
+        }
+    }
 }
 
 /// Where an answer lands: in the inspector, or as a flash for the command that asked.
@@ -119,7 +186,14 @@ impl Replies {
 impl AutomationLink {
     pub(crate) fn new(automations: Arc<SessionAutomations>) -> Self {
         Self {
-            automations: Some(automations),
+            automations: Some(Served::Local(automations)),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn remote(automations: RemoteAutomations) -> Self {
+        Self {
+            automations: Some(Served::Remote(automations)),
             ..Self::default()
         }
     }
@@ -127,9 +201,15 @@ impl AutomationLink {
     /// Whether the link serves `current`, the automations the session runs now.
     pub(crate) fn serves(&self, current: Option<&Arc<SessionAutomations>>) -> bool {
         match (&self.automations, current) {
-            (Some(served), Some(current)) => Arc::ptr_eq(served, current),
+            (Some(Served::Local(served)), Some(current)) => Arc::ptr_eq(served, current),
             (served, current) => served.is_none() && current.is_none(),
         }
+    }
+
+    /// Whether the link serves the automations of the copy `remote` reads.
+    pub(crate) fn serves_remote(&self, remote: &RemoteAutomations) -> bool {
+        matches!(&self.automations, Some(Served::Remote(served))
+            if served.session_id == remote.session_id && Arc::ptr_eq(&served.state, &remote.state))
     }
 
     /// Whether `automation`'s failure may flash at `now`: once a minute at most, each.
@@ -147,27 +227,41 @@ impl AutomationLink {
 }
 
 impl App {
-    /// The automations serving this session, never ones a session change left behind.
-    pub(super) fn session_automations(&self) -> Option<&Arc<SessionAutomations>> {
+    /// The automations serving this session while it runs any, never ones a session change
+    /// left behind.
+    fn served_automations(&self) -> Option<&Served> {
         self.automation
             .automations
             .as_ref()
-            .filter(|automations| automations.handle().session_id() == self.state.session.id)
+            .filter(|served| served.session_id() == self.state.session.id && served.running())
     }
 
-    /// The runtime serving this session, never one a session change left behind.
+    /// The automations running in this process for this session, which the tab observes it for.
+    pub(super) fn session_automations(&self) -> Option<&Arc<SessionAutomations>> {
+        match self.served_automations()? {
+            Served::Local(automations) => Some(automations),
+            Served::Remote(_) => None,
+        }
+    }
+
+    /// The runtime running in this process for this session.
     pub(super) fn automation_handle(&self) -> Option<&AutomationHandle> {
         self.session_automations()
             .map(|automations| automations.handle())
     }
 
     pub(crate) fn has_automations(&self) -> bool {
-        self.automation_handle().is_some()
+        self.served_automations().is_some()
+    }
+
+    /// The mirror the session's runtime published.
+    pub(super) fn automation_state(&self) -> Option<Arc<AutomationState>> {
+        self.served_automations().and_then(Served::state)
     }
 
     fn signal_automations(&self, signal: SessionSignal) {
-        if let Some(handle) = self.automation_handle() {
-            handle.automation_signal(signal);
+        if let Some(served) = self.served_automations() {
+            served.signal(signal);
         }
     }
 
@@ -301,7 +395,7 @@ impl App {
         if !self.automation_inspector.is_open() {
             return;
         }
-        let Some(state) = self.automation_handle().map(AutomationHandle::state) else {
+        let Some(state) = self.automation_state() else {
             return;
         };
         for request in self.automation_inspector.sync(state) {
@@ -325,9 +419,8 @@ impl App {
 
     /// `[auto · N]` counts what the mirror holds armed, and the failures nobody has looked at.
     fn refresh_automation_chip(&mut self) -> Dirty {
-        let armed = self.automation_handle().map_or(0, |handle| {
-            handle
-                .state()
+        let armed = self.automation_state().map_or(0, |state| {
+            state
                 .automations
                 .iter()
                 .filter(|automation| automation.armed.is_some())
@@ -357,11 +450,7 @@ impl App {
         if !self.automation_inspector.awaits_boot() {
             return Dirty::NO;
         }
-        let Some(state) = self
-            .automation_handle()
-            .filter(|handle| handle.is_booted())
-            .map(AutomationHandle::state)
-        else {
+        let Some(state) = self.served_automations().and_then(Served::booted) else {
             return Dirty::NO;
         };
         for request in self.automation_inspector.booted(state) {
@@ -403,15 +492,16 @@ impl App {
 
     /// Sends `request` from a task of its own; the answer comes back through the replies.
     fn request_automations(&mut self, to: ReplyTo, request: AutomationRequest) {
-        let Some(handle) = self.automation_handle().cloned() else {
+        let Some(served) = self.served_automations() else {
             self.flash(UNAVAILABLE_MSG.into());
             return;
         };
+        let (session_id, asking) = (served.session_id(), served.ask(request.clone()));
         let replies = self.automation.replies.tx.clone();
         smol::spawn(async move {
-            let result = handle.automation_control(request.clone()).await;
+            let result = asking.await;
             let _ = replies.send(AutomationReply {
-                session_id: handle.session_id(),
+                session_id,
                 to,
                 request,
                 result,
@@ -481,10 +571,7 @@ impl App {
         if self.refuse_disabled(Feature::Automations) {
             return;
         }
-        let Some(booted) = self
-            .automation_handle()
-            .map(|handle| handle.is_booted().then(|| handle.state()))
-        else {
+        let Some(booted) = self.served_automations().map(Served::booted) else {
             self.flash(UNAVAILABLE_MSG.into());
             return;
         };
@@ -674,15 +761,19 @@ impl App {
     /// Whether a `next` item could start a turn now as far as this session knows: it is idle
     /// with no modal up, a turn would be admitted, the runtime heard it settle, so a claim never
     /// joins the period that settle closes, and an item waits on nothing that still holds.
-    /// Suppressed automatic wakes do not hold it: the runtime's own latch and limits do.
+    /// Suppressed automatic wakes do not hold it: the runtime's own latch and limits do. A host's
+    /// own client hears its session settle, so a remote tab leaves that to it.
     pub(crate) fn automation_delivery_due(&self) -> bool {
-        let Some(automations) = self.session_automations() else {
+        let Some(served) = self.served_automations() else {
             return false;
         };
         self.status == Status::Idle
             && !self.has_modal_overlay()
             && self.check_run_admission().is_ok()
-            && automations.due()
+            && match served {
+                Served::Local(automations) => automations.due(),
+                Served::Remote(_) => true,
+            }
     }
 }
 

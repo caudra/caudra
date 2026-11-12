@@ -547,6 +547,9 @@ impl App {
     fn follow_run_id(&mut self, envelope: &Envelope) {
         if at_top_level(envelope) && (self.run_id..LEARNING_EVENT_RUN_ID).contains(&envelope.run_id)
         {
+            if self.run_id_issued || envelope.run_id != self.run_id {
+                self.drop_remote_switch();
+            }
             self.run_id = envelope.run_id;
             self.run_id_issued = false;
         }

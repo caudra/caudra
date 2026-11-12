@@ -407,6 +407,7 @@ pub struct TurnAssembler {
 impl TurnAssembler {
     pub fn new(session: TurnSession) -> Self {
         let chat_model = session.model_slot.load().model.clone();
+        session.settings.adopt_profile(session.profile.as_ref());
         Self {
             bound_profile: session.profile.clone(),
             base: session.base,
@@ -605,6 +606,7 @@ impl TurnAssembler {
         self.base.prompt_profiles =
             Arc::clone(&self.base.prompt_profiles).keeping(profile.as_ref());
         self.bound_profile.clone_from(&profile);
+        self.settings.adopt_profile(profile.as_ref());
         self.profile = profile;
         let name: Arc<str> = Arc::from(self.profile_name());
         self.base.profile_tool_policy = Arc::new(self.profile_tool_policy());
@@ -680,6 +682,7 @@ impl TurnAssembler {
             return;
         };
         prompt_profiles.refresh(&mut self.profile);
+        self.settings.adopt_profile(self.profile.as_ref());
         if self.mcp.is_none() {
             self.mcp =
                 mcp.map(|handle| McpSession::new(handle).with_elicitors(self.elicitors.clone()));

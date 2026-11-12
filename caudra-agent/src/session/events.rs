@@ -327,7 +327,7 @@ impl State {
                 let listing = queue.listing();
                 (Some(listing.revision), Some(Box::new(listing)))
             }
-            None => (self.snapshot.queue_revision, None),
+            None => (self.snapshot.queue_revision, self.snapshot.queue.clone()),
         };
         SessionSnapshot {
             queue_revision,
@@ -568,6 +568,22 @@ impl SessionEvents {
         retired
     }
 
+    /// Takes up `snapshot` whole, as a front end's copy of a session does at a boundary its host
+    /// opened, and has every subscriber that hears boundaries hear it. `held` is the host's
+    /// sequence this hub last took an event at: what the front end published here since moves
+    /// the snapshot's sequences past it, so they never run back.
+    pub fn install(&self, mut snapshot: SessionSnapshot, held: u64) {
+        let mut state = lock(&self.0);
+        let shift = state.snapshot.sequence.saturating_sub(held);
+        snapshot.sequence += shift;
+        if let Some(boundary) = &mut snapshot.run_boundary {
+            boundary.sequence += shift;
+        }
+        state.snapshot = snapshot;
+        let event = SessionEvent::Boundary(state.snapshot());
+        state.broadcast(event);
+    }
+
     pub fn publish(&self, envelope: Envelope) -> Result<(), Box<SendError<Envelope>>> {
         let mut state = lock(&self.0);
         if state.closed {
@@ -749,10 +765,12 @@ mod tests {
         BacklogLimits, EventEncoder, LOCAL_BACKLOG_ALARM, NativeSubscription, RemoteEvent,
         SequencedEnvelope, SessionEvent, SessionEvents,
     };
+    use crate::session::control::QueueListing;
     use crate::session::{SessionSnapshot, SessionStateChange};
     use crate::types::HOST_EVENT_RUN_ID;
     use crate::{
-        AgentEvent, BufferSnapshot, DoneReason, Envelope, SharedBuf, SnapshotLine, editable_queue,
+        AgentEvent, BufferSnapshot, DoneReason, Envelope, QueueDelivery, SharedBuf, SnapshotLine,
+        editable_queue,
     };
 
     const EVENT_COUNT: u64 = 256;
@@ -775,8 +793,31 @@ mod tests {
     /// Room for the longer sequences of later events beside the first event's encoding.
     const DIGIT_SLACK: usize = 8;
     const WRITER_CUT: &str = "a link that writes every event it takes must never be cut";
+    const QUEUE_LOST: &str = "an installed snapshot must keep the queue its host listed";
+    const RAN_BACK: &str = "an installed snapshot must follow what the front end published";
     const STALLED_LINK_KEPT: &str =
         "a link holding its budget unwritten must be cut to a resync at the next event";
+
+    #[test]
+    fn an_installed_snapshot_keeps_its_queue_and_never_runs_the_sequence_back() {
+        let hub = SessionEvents::new(SessionSnapshot::default());
+        hub.publish(envelope(FIRST_RUN)).unwrap();
+        hub.publish(envelope(FIRST_RUN)).unwrap();
+        let queue = Some(Box::new(QueueListing {
+            revision: NEXT_REVISION,
+            delivery: QueueDelivery::default(),
+            entries: Vec::new(),
+        }));
+        let installed = SessionSnapshot {
+            sequence: 1,
+            queue: queue.clone(),
+            ..SessionSnapshot::default()
+        };
+        hub.install(installed, 0);
+        let snapshot = hub.snapshot();
+        assert_eq!(snapshot.queue, queue, "{QUEUE_LOST}");
+        assert_eq!(snapshot.sequence, 3, "{RAN_BACK}");
+    }
 
     #[test]
     fn queue_revision_follows_mutations_claims_and_replacement() {

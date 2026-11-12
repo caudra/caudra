@@ -13,25 +13,34 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 use caudra_agent::native::{
-    Project, WireBoundPrefix, WireContextSnapshot, WireSelectedMode, WireSubagentHistory,
-    WireTranscriptChunk, WireTranscriptRef, WireValueChunk, WireValueRef,
+    Project, WireBoundPrefix, WireContextSnapshot, WireLarge, WireMessage, WireSelectedMode,
+    WireShellOutput, WireSubagentHistory, WireTaskPage, WireTranscriptChunk, WireTranscriptRef,
+    WireValueChunk, WireValueRef,
 };
-use caudra_agent::permissions::PermissionRequest;
+use caudra_agent::permissions::{
+    ComposedRow, PermissionAnswer, PermissionRequest, PermissionRowGrant,
+};
 use caudra_agent::session::changes::{ConversationMove, RestoreReport};
 use caudra_agent::session::control::{
     AsideAdmission, AsideRefusal, CancelOutcome, ControlError, ForkDraft, GoalAdmission,
     ModeSelected, QueueDraft, QueueOutcome, QueueReceipt, QueueRefusal, QueueRemoval,
-    QueueWithdrawal, RestoreMode, RestoreOutcome, RestoreRefusal, SessionModel, TaskSwitched,
+    QueueWithdrawal, RestoreMode, RestoreOutcome, RestoreRefusal, SessionModel, TaskOperation,
+    TaskSwitched, TaskTarget,
 };
 use caudra_agent::session::query::{QueryAnswer, Revisioned};
 use caudra_agent::session::snapshot::SelectedMode;
 use caudra_agent::session_fork::BeforePrompt;
 use caudra_agent::{CommitRef, Mention, PromptAdmission, QueueItemId, TaskCard};
+use caudra_automation::request::{AutomationError, AutomationRequest, AutomationResponse};
 use caudra_config::CacheWarmingMode;
 use caudra_providers::{Billing, DocumentSource, ImageSource, TokenUsage};
 use caudra_storage::autopilot::{AutopilotStopper, DecisionOutcome};
+use caudra_storage::background::BackgroundCursor;
 use caudra_storage::id::CaudraId;
+use caudra_storage::permission_patterns::PatternDefinition;
+use caudra_storage::permission_state::PermissionLifetime;
 use caudra_storage::sessions::{PendingConversationRevert, StoredMode, StoredSubagentTaskSpec};
+use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowResponse};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use strum::VariantNames;
@@ -61,9 +70,236 @@ pub struct WirePrompt {
     pub text: String,
     pub message_id: Option<CaudraId>,
     pub images: Vec<ImageSource>,
+    pub documents: Vec<WireDocument>,
     pub mentions: Vec<Mention>,
     pub commits: Vec<CommitRef>,
     pub paste_ranges: Vec<Range<usize>>,
+}
+
+/// A PDF a controller attached, with its bytes as base64, which the host keeps for the run
+/// (S5). The controller's media store means nothing on the host, so it never comes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireDocument {
+    pub url: String,
+    pub filename: Option<String>,
+    pub page_count: usize,
+    pub data: Option<String>,
+}
+
+impl From<&DocumentSource> for WireDocument {
+    fn from(document: &DocumentSource) -> Self {
+        let DocumentSource {
+            url,
+            filename,
+            page_count,
+            stored: _,
+            data,
+        } = document;
+        Self {
+            url: url.clone(),
+            filename: filename.clone(),
+            page_count: *page_count,
+            data: data.as_deref().map(str::to_owned),
+        }
+    }
+}
+
+/// The background task a task operation names, as one run of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireTaskTarget {
+    pub task_id: String,
+    pub invocation_id: String,
+    pub generation: u64,
+}
+
+impl From<TaskTarget> for WireTaskTarget {
+    fn from(target: TaskTarget) -> Self {
+        let TaskTarget {
+            task_id,
+            invocation_id,
+            generation,
+        } = target;
+        Self {
+            task_id,
+            invocation_id,
+            generation,
+        }
+    }
+}
+
+impl From<WireTaskTarget> for TaskTarget {
+    fn from(target: WireTaskTarget) -> Self {
+        let WireTaskTarget {
+            task_id,
+            invocation_id,
+            generation,
+        } = target;
+        Self {
+            task_id,
+            invocation_id,
+            generation,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
+pub enum WireTaskOperation {
+    Kill,
+    Promote,
+}
+
+impl From<TaskOperation> for WireTaskOperation {
+    fn from(operation: TaskOperation) -> Self {
+        match operation {
+            TaskOperation::Kill => Self::Kill,
+            TaskOperation::Promote => Self::Promote,
+        }
+    }
+}
+
+impl From<WireTaskOperation> for TaskOperation {
+    fn from(operation: WireTaskOperation) -> Self {
+        match operation {
+            WireTaskOperation::Kill => Self::Kill,
+            WireTaskOperation::Promote => Self::Promote,
+        }
+    }
+}
+
+/// A controller's answer to a permission request, as the host's own prompt gives it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
+pub enum WirePermissionAnswer {
+    AllowOnce,
+    AllowSession,
+    AllowAlwaysLocal,
+    AllowAlwaysGlobal,
+    AllowOption {
+        option_id: String,
+        lifetime: PermissionLifetime,
+    },
+    AllowComposed {
+        rows: Vec<Option<WireComposedRow>>,
+    },
+    Deny,
+    DenyWithGuidance {
+        guidance: String,
+    },
+    DenyAlwaysLocal,
+    DenyAlwaysGlobal,
+}
+
+/// One remembered row of a composed answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireComposedRow {
+    pub grant: WireRowGrant,
+    pub lifetime: PermissionLifetime,
+}
+
+/// What one resource row of a composed answer grants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
+pub enum WireRowGrant {
+    Offered {
+        option_id: String,
+    },
+    Written {
+        pattern: String,
+    },
+    Pattern {
+        option_id: String,
+        definition: Box<PatternDefinition>,
+    },
+}
+
+impl From<PermissionAnswer> for WirePermissionAnswer {
+    fn from(answer: PermissionAnswer) -> Self {
+        match answer {
+            PermissionAnswer::AllowOnce => Self::AllowOnce,
+            PermissionAnswer::AllowSession => Self::AllowSession,
+            PermissionAnswer::AllowAlwaysLocal => Self::AllowAlwaysLocal,
+            PermissionAnswer::AllowAlwaysGlobal => Self::AllowAlwaysGlobal,
+            PermissionAnswer::AllowOption {
+                option_id,
+                lifetime,
+            } => Self::AllowOption {
+                option_id,
+                lifetime,
+            },
+            PermissionAnswer::AllowComposed { rows } => Self::AllowComposed {
+                rows: rows.into_iter().map(|row| row.map(Into::into)).collect(),
+            },
+            PermissionAnswer::Deny => Self::Deny,
+            PermissionAnswer::DenyWithGuidance(guidance) => Self::DenyWithGuidance { guidance },
+            PermissionAnswer::DenyAlwaysLocal => Self::DenyAlwaysLocal,
+            PermissionAnswer::DenyAlwaysGlobal => Self::DenyAlwaysGlobal,
+        }
+    }
+}
+
+impl From<WirePermissionAnswer> for PermissionAnswer {
+    fn from(answer: WirePermissionAnswer) -> Self {
+        match answer {
+            WirePermissionAnswer::AllowOnce => Self::AllowOnce,
+            WirePermissionAnswer::AllowSession => Self::AllowSession,
+            WirePermissionAnswer::AllowAlwaysLocal => Self::AllowAlwaysLocal,
+            WirePermissionAnswer::AllowAlwaysGlobal => Self::AllowAlwaysGlobal,
+            WirePermissionAnswer::AllowOption {
+                option_id,
+                lifetime,
+            } => Self::AllowOption {
+                option_id,
+                lifetime,
+            },
+            WirePermissionAnswer::AllowComposed { rows } => Self::AllowComposed {
+                rows: rows.into_iter().map(|row| row.map(Into::into)).collect(),
+            },
+            WirePermissionAnswer::Deny => Self::Deny,
+            WirePermissionAnswer::DenyWithGuidance { guidance } => Self::DenyWithGuidance(guidance),
+            WirePermissionAnswer::DenyAlwaysLocal => Self::DenyAlwaysLocal,
+            WirePermissionAnswer::DenyAlwaysGlobal => Self::DenyAlwaysGlobal,
+        }
+    }
+}
+
+impl From<ComposedRow> for WireComposedRow {
+    fn from(row: ComposedRow) -> Self {
+        let ComposedRow { grant, lifetime } = row;
+        let grant = match grant {
+            PermissionRowGrant::Offered(option_id) => WireRowGrant::Offered { option_id },
+            PermissionRowGrant::Written(pattern) => WireRowGrant::Written { pattern },
+            PermissionRowGrant::Pattern {
+                option_id,
+                definition,
+            } => WireRowGrant::Pattern {
+                option_id,
+                definition,
+            },
+        };
+        Self { grant, lifetime }
+    }
+}
+
+impl From<WireComposedRow> for ComposedRow {
+    fn from(row: WireComposedRow) -> Self {
+        let WireComposedRow { grant, lifetime } = row;
+        let grant = match grant {
+            WireRowGrant::Offered { option_id } => PermissionRowGrant::Offered(option_id),
+            WireRowGrant::Written { pattern } => PermissionRowGrant::Written(pattern),
+            WireRowGrant::Pattern {
+                option_id,
+                definition,
+            } => PermissionRowGrant::Pattern {
+                option_id,
+                definition,
+            },
+        };
+        Self { grant, lifetime }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -157,6 +393,10 @@ pub enum WireOperation {
         request_id: String,
         payload: String,
     },
+    PermissionAnswer {
+        request_id: String,
+        answer: WirePermissionAnswer,
+    },
     /// Has the session take up the host's settings as they stand.
     ReloadSettings,
     CommitSelection {
@@ -243,6 +483,26 @@ pub enum WireOperation {
     /// it holds, so it never reaches the session.
     Read {
         read: WireRead,
+    },
+    /// Kills or promotes a run of one of the session's background tasks.
+    Task {
+        target: WireTaskTarget,
+        operation: WireTaskOperation,
+    },
+    /// Stops one foreground shell command, under the gate a task's kill takes.
+    ShellStop {
+        execution_id: String,
+    },
+    /// Resumes what the session's reopening found cut off and left to a tab's `/continue`,
+    /// under the gate a task's kill takes.
+    ResumeInterrupted,
+    /// What the workflow runtime's public request carries, as an SDK sends it.
+    Workflow {
+        request: WorkflowRequest,
+    },
+    /// What the automation runtime's public request carries, as an SDK sends it.
+    Automation {
+        request: AutomationRequest,
     },
 }
 
@@ -345,13 +605,17 @@ pub enum WireTransition {
     Rebind { cwd: PathBuf },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
 pub enum WireAsideKind {
     Question,
     NewThread,
     CatchUp,
+    /// A question about the question form waiting on an answer, with the form as `context`.
+    Clarify {
+        context: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -373,6 +637,7 @@ pub enum WireAgentCommand {
     CancelSubagent { tool_use_id: String },
     RetryNow,
     CacheWarming { mode: CacheWarmingMode },
+    PrefixChanged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -483,6 +748,17 @@ pub enum WireOutcome {
     Chunk {
         chunk: Option<WireChunk>,
     },
+    Task {
+        card: Box<TaskCard>,
+    },
+    /// The workflow runtime's answer, its refusal included, as its public contract says.
+    Workflow {
+        result: Result<WorkflowResponse, WorkflowError>,
+    },
+    /// The automation runtime's answer, its refusal included, as its public contract says.
+    Automation {
+        result: Result<AutomationResponse, AutomationError>,
+    },
 }
 
 /// A read a controller asks of the session's runtime. The host resolves a preview's models and
@@ -511,6 +787,27 @@ pub enum WireQuery {
     PendingRequest {
         request_id: String,
     },
+    /// A page of the task archive, older than `before` or from the newest.
+    TaskHistory {
+        before: Option<BackgroundCursor>,
+    },
+    /// A task's latest invocation, archived or not.
+    TaskStatus {
+        id: String,
+    },
+    /// The transcript an invocation last saved.
+    TaskTranscript {
+        invocation: String,
+    },
+    /// The transcript an interrupted task saved before the session's reopening, as its chat
+    /// shows it, answered as a [`WireQueryAnswer::TaskTranscript`].
+    InterruptedTranscript {
+        task_id: String,
+    },
+    /// A shell command's output, live or kept, or a background shell job's live output.
+    ShellOutput {
+        execution_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -531,6 +828,18 @@ pub enum WireQueryAnswer {
     },
     PendingRequest {
         request: Option<Box<PermissionRequest>>,
+    },
+    TaskHistory {
+        page: WireTaskPage,
+    },
+    TaskStatus {
+        card: Box<TaskCard>,
+    },
+    TaskTranscript {
+        transcript: Option<WireLarge<Vec<WireMessage>>>,
+    },
+    ShellOutput {
+        output: WireShellOutput,
     },
 }
 
@@ -820,7 +1129,6 @@ pub enum WireAsideRefusal {
     NoConversation,
     Unreadable { detail: String },
     NothingToCatchUp,
-    FrontEndOnly,
 }
 
 impl From<AsideRefusal> for WireAsideRefusal {
@@ -829,7 +1137,6 @@ impl From<AsideRefusal> for WireAsideRefusal {
             AsideRefusal::NoConversation => Self::NoConversation,
             AsideRefusal::Unreadable(detail) => Self::Unreadable { detail },
             AsideRefusal::NothingToCatchUp => Self::NothingToCatchUp,
-            AsideRefusal::FrontEndOnly => Self::FrontEndOnly,
         }
     }
 }
@@ -1024,7 +1331,8 @@ impl From<ControlError> for WireControlError {
             ControlError::StaleTask => Self::StaleTask,
             ControlError::StaleQueue { expected, actual } => Self::StaleQueue { expected, actual },
             ControlError::QueueEditing { id } => Self::QueueEditing { id },
-            error @ (ControlError::Failed(_)
+            error @ (ControlError::OutcomeUnknown { .. }
+            | ControlError::Failed(_)
             | ControlError::Title(_)
             | ControlError::Guide(_)
             | ControlError::Rewind(_)

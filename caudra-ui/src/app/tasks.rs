@@ -6,10 +6,10 @@
 //! Both `caudra.task.list()` and the `TaskStatusChanged` autocmd serialize the
 //! types below, so the two can never spell a status differently.
 
-use caudra_agent::background::{BackgroundTasks, SessionWork, ShellSnapshot, TaskSnapshot};
+use caudra_agent::background::{SessionWork, ShellSnapshot, TaskSnapshot};
 use caudra_agent::session::control::{
     ContinuationOutcome, ControlError, ControlReply, QueuedMessage, SessionCommand,
-    TASK_UNAVAILABLE, TaskControl, TaskFuture, TaskGuideState, TaskOperation, TaskTarget,
+    TASK_UNAVAILABLE, TaskFuture, TaskGuideState, TaskOperation, TaskTarget,
 };
 #[cfg(test)]
 pub(crate) use caudra_agent::session::scheduler::WAKES_SUPPRESSED_RUN_CANCELLED;
@@ -31,6 +31,7 @@ use serde::Serialize;
 use tracing::warn;
 
 use crate::app::App;
+use crate::app::session_tasks::SessionTasks;
 
 use crate::components::command::words::{BACKGROUND_ARG, CANCEL_ARG, LIST_ARG, STATUS_ARG};
 use crate::components::input::{InputState, Submission};
@@ -256,7 +257,7 @@ impl App {
         target: TaskTarget,
         operation: TaskOperation,
     ) -> TaskFuture {
-        let Some(tasks) = &self.background else {
+        let Some(tasks) = self.session_tasks() else {
             return Box::pin(async { Err(ControlError::Failed(TASK_UNAVAILABLE.into())) });
         };
         let future = tasks.task_control(target, operation);
@@ -267,7 +268,7 @@ impl App {
     }
 
     pub(super) fn task_continuation_target(&self, task_id: &str) -> Option<TaskCard> {
-        let runtime = self.background.as_ref()?;
+        let runtime = self.session_tasks()?;
         if runtime.session_id() != self.state.session.id {
             return None;
         }
@@ -385,8 +386,7 @@ impl App {
         };
         if pending.session != self.state.session.id
             || self
-                .background
-                .as_ref()
+                .session_tasks()
                 .is_none_or(|runtime| runtime.generation() != pending.task.generation)
         {
             return Dirty::YES;
@@ -482,7 +482,7 @@ impl App {
         promote: bool,
         modal: ControlModal,
     ) {
-        let Some(runtime) = self.background.clone() else {
+        let Some(runtime) = self.session_tasks() else {
             self.flash(TASK_UNAVAILABLE.into());
             return;
         };
@@ -524,12 +524,9 @@ impl App {
     /// A refusal is flashed on the tick that hears it.
     pub(crate) fn kill_task(&mut self, task: &TaskCard) {
         let future = self.task_operation(TaskTarget::from(task), TaskOperation::Kill);
-        let failed = self.task_controls.kill_failed.clone();
-        self.task_controls.jobs.push(smol::spawn(async move {
-            if let Err(error) = future.await {
-                let _ = failed.send(error.to_string());
-            }
-        }));
+        self.task_controls.report_refusal(async move {
+            future.await.map(drop).map_err(|error| error.to_string())
+        });
     }
 
     pub(super) fn poll_task_controls(&mut self) -> Dirty {
@@ -547,7 +544,7 @@ impl App {
                     .map_or(MAIN_TASK_ID, |id| id.as_ref())
                     != reply.focus
                 || self.control_selection(reply.modal) != reply.selection
-                || self.background.as_ref().is_none_or(|runtime| {
+                || self.session_tasks().is_none_or(|runtime| {
                     runtime.generation() != reply.generation
                         || !runtime
                             .resident_status(&reply.task.task_id)
@@ -566,7 +563,7 @@ impl App {
     }
 
     pub(super) fn task_response_current(&self, origin: &Arc<TaskProvenance>) -> bool {
-        task_response_current(self.background.as_ref(), origin)
+        task_response_current(self.session_tasks(), origin)
     }
     pub(crate) fn has_session_work(&self) -> bool {
         self.stepping() || self.session_work().pending()
@@ -579,10 +576,10 @@ impl App {
             .iter()
             .filter(|chat| chat.task_id().is_some() && chat.task_status() == TaskStatus::Working)
             .count();
-        let mut work = SessionWork::capture(
-            self.background.as_ref(),
-            workflow.as_ref(),
-            foreground_tasks,
+        let mut work = SessionWork::capture(None, workflow.as_ref(), foreground_tasks).with(
+            self.session_tasks()
+                .map(SessionTasks::work)
+                .unwrap_or_default(),
         );
         work.running |= self
             .workflow
@@ -626,7 +623,7 @@ impl App {
         warn!(
             session = %self.state.session.id,
             site,
-            active_tasks = self.background.as_ref().map_or(0, BackgroundTasks::active_count),
+            active_tasks = self.session_tasks().map_or(0, SessionTasks::active_count),
             "background wakes suppressed"
         );
         self.background_delivery.invalidate();
@@ -648,7 +645,7 @@ impl App {
                 if !self.show_shell(id) {
                     self.tasks_browse();
                     if !self.task_picker.select(id) {
-                        if self.background.is_some() {
+                        if self.session_tasks().is_some() {
                             self.load_task_status(id);
                         } else {
                             self.flash(format!("{UNKNOWN_TASK_ERR}{id}"));
@@ -659,8 +656,7 @@ impl App {
             }
             Some(command @ (TaskCommand::Background(id) | TaskCommand::Cancel(id))) => {
                 match self
-                    .background
-                    .as_ref()
+                    .session_tasks()
                     .ok_or_else(|| TASK_UNAVAILABLE.to_owned())
                     .and_then(|runtime| {
                         runtime
@@ -675,7 +671,7 @@ impl App {
                     Err(error) => self.flash(error),
                 }
             }
-            None => self.flash(if self.background.is_some() {
+            None => self.flash(if self.session_tasks().is_some() {
                 AUTO_TASK_USAGE.into()
             } else {
                 TASK_USAGE.into()
@@ -685,17 +681,15 @@ impl App {
     }
 
     pub(super) fn session_owns_task(&self, task_id: &str) -> bool {
-        self.background
-            .as_ref()
-            .is_some_and(|background| background.resident_status(task_id).is_some())
+        self.session_tasks()
+            .is_some_and(|tasks| tasks.resident_status(task_id).is_some())
     }
 
     pub(super) fn retain_session_task_routes(&mut self) {
         let owned = self
-            .background
-            .as_ref()
-            .map(|background| {
-                background
+            .session_tasks()
+            .map(|tasks| {
+                tasks
                     .list()
                     .into_iter()
                     .map(|task| task.task_id)
@@ -720,7 +714,7 @@ impl App {
 
     /// Subagent chats only, in chat order.
     pub(crate) fn task_snapshot(&self) -> Option<Arc<TaskSnapshot>> {
-        self.background.as_ref().map(BackgroundTasks::snapshot)
+        self.session_tasks().map(SessionTasks::snapshot)
     }
 
     pub(crate) fn task_states(&self) -> impl Iterator<Item = TaskState<'_>> {
@@ -945,7 +939,7 @@ pub(super) struct PickerInputs {
 
 impl PickerInputs {
     fn scalars(app: &App) -> (Option<(CaudraId, u64, u64)>, [u64; 3]) {
-        let runtime = app.background.as_ref().map(|runtime| {
+        let runtime = app.session_tasks().map(|runtime| {
             (
                 runtime.session_id(),
                 runtime.generation(),
@@ -1029,6 +1023,21 @@ pub(super) struct TaskControls {
     kill_failures: flume::Receiver<String>,
 }
 
+impl TaskControls {
+    /// Runs `control` off the loop. Its refusal is flashed on the tick that hears it.
+    pub(super) fn report_refusal(
+        &mut self,
+        control: impl Future<Output = Result<(), String>> + Send + 'static,
+    ) {
+        let failed = self.kill_failed.clone();
+        self.jobs.push(smol::spawn(async move {
+            if let Err(error) = control.await {
+                let _ = failed.send(error);
+            }
+        }));
+    }
+}
+
 impl Default for TaskControls {
     fn default() -> Self {
         let (sender, replies) = flume::unbounded();
@@ -1068,7 +1077,7 @@ pub(crate) fn runtime_status(task: &TaskCard) -> TaskStatus {
 }
 
 pub(super) fn task_response_current(
-    background: Option<&BackgroundTasks>,
+    background: Option<SessionTasks<'_>>,
     origin: &Arc<TaskProvenance>,
 ) -> bool {
     background.is_some_and(|background| {
@@ -1092,7 +1101,7 @@ impl App {
         self.shell_modal.close();
         self.load_task_history(false);
         self.task_picker
-            .set_promotion_enabled(self.background.is_some());
+            .set_promotion_enabled(self.session_tasks().is_some());
         let _ = self.reconcile_tasks();
         if self.task_picker.is_open() {
             let _ = self.refresh_task_picker();
@@ -1117,7 +1126,7 @@ impl App {
             return Dirty::NO;
         }
         self.task_picker
-            .set_promotion_enabled(self.background.is_some());
+            .set_promotion_enabled(self.session_tasks().is_some());
         let tasks = self.picker_tasks();
         let dirty = Dirty::from(self.task_picker.refresh(tasks));
         self.task_picker_inputs = Some(PickerInputs::capture(self));
@@ -1266,8 +1275,7 @@ impl App {
 
     /// A deferred question has a form, never a transcript to preview.
     fn is_question_job(&self, id: &str) -> bool {
-        self.background
-            .as_ref()
+        self.session_tasks()
             .and_then(|runtime| runtime.resident_status(id))
             .is_some_and(|card| card.kind == JobKind::Question)
     }

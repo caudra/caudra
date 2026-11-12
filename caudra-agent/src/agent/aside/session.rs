@@ -349,9 +349,6 @@ impl SessionAsides {
         controller: Option<Controller>,
     ) -> AsideAdmission {
         let clarifying = matches!(prompt, AsidePrompt::Clarify { .. });
-        if clarifying && controller.is_some() {
-            return AsideAdmission::Refused(AsideRefusal::FrontEndOnly);
-        }
         let mut state = locked(&self.state);
         if state.run.is_some() && controller.is_some() {
             return AsideAdmission::Busy;

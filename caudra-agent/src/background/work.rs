@@ -17,13 +17,19 @@ impl SessionWork {
     ) -> Self {
         let mut work = background.map(BackgroundTasks::work).unwrap_or_default();
         work.running |= foreground_tasks > 0;
-        if let Some(workflow) = workflow {
-            let workflow = workflow.work();
-            work.running |= workflow.running;
-            work.settling |= workflow.settling;
-            work.unavailable |= workflow.unavailable;
+        match workflow {
+            Some(workflow) => work.with(workflow.work()),
+            None => work,
         }
-        work
+    }
+
+    /// This work and `other`'s together.
+    pub fn with(self, other: Self) -> Self {
+        Self {
+            running: self.running || other.running,
+            settling: self.settling || other.settling,
+            unavailable: self.unavailable || other.unavailable,
+        }
     }
 
     pub fn pending(&self) -> bool {
@@ -51,6 +57,14 @@ impl BackgroundTasks {
             .get(invocation_id)
             .filter(|record| record.task_id == task_id)
             .map(TaskCard::from)
+    }
+
+    /// Every invocation the runtime holds, as [`Self::resident_status`] reads it, oldest first.
+    pub fn resident_cards(&self) -> Vec<TaskCard> {
+        let state = self.lock();
+        let mut records: Vec<_> = state.records.values().collect();
+        records.sort_by_key(|record| record.sequence);
+        records.into_iter().map(TaskCard::from).collect()
     }
 
     /// A held workspace transition is left out: it is its holder's admission

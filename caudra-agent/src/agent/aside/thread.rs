@@ -62,6 +62,11 @@ impl ConversationMark {
     pub fn parts(self) -> (Option<u64>, usize) {
         (self.epoch, self.len)
     }
+
+    /// The mark [`Self::parts`] came from.
+    pub fn from_parts(epoch: Option<u64>, len: usize) -> Self {
+        Self { epoch, len }
+    }
 }
 
 /// The text of a message, without its reasoning or tool calls.

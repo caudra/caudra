@@ -12,16 +12,20 @@ use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::{BackgroundTasks, BackgroundTransition};
 use caudra_agent::context::{ContextKey, ContextStore};
-use caudra_agent::headless::{InteractiveRun, RunStarts, SessionShares, SubmissionRefusal};
+use caudra_agent::headless::{
+    Broadcast, InteractiveRun, RunStarts, SessionShares, SubmissionRefusal, Submitting,
+};
+use caudra_agent::native::{CopiedReads, QueueNotice};
 use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::changes::ReconcileReport;
 pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
-    AutomationControl, AutomationFuture, ControlError, ControlReply, Controller, QueueControl,
-    RunControl, SessionCommand, SessionControl, SessionModel, Transition, TransitionReceipt,
-    UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
+    AutomationControl, AutomationFuture, ControlError, ControlReply, Controller, ControllerHold,
+    HoldChange, QueueControl, QueueRequest, RunControl, SessionCommand, SessionControl,
+    SessionModel, Transition, TransitionReceipt, UnsupportedControl, WorkflowControl,
+    WorkflowFuture, WorkspaceRebindTarget,
 };
-use caudra_agent::session::peer_steward::PeerSlot;
+use caudra_agent::session::peer_steward::{PeerHold, PeerSlot};
 use caudra_agent::session::scheduler::DeliveryReport;
 use caudra_agent::session::session_queue::SessionQueue;
 pub(crate) use caudra_agent::session::sidecars::task_context;
@@ -38,18 +42,20 @@ use caudra_agent::{
 };
 use caudra_automation::request::{AutomationError, AutomationRequest, SessionSignal};
 use caudra_automation::snapshot::AutomationEvent;
+use caudra_config::ResumeInterrupted;
 #[cfg(test)]
 use caudra_providers::Message;
 use caudra_providers::{HistoryItem, Model, ThinkingConfig};
 use caudra_storage::id::CaudraId;
 use caudra_storage::thinking::StoredThinking;
-use caudra_workflow::{WorkflowError, WorkflowRequest};
+use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowState};
 use futures_lite::future;
 use tracing::{info, warn};
 
 use crate::TabOpener;
-use crate::app::automation::AutomationLink;
-use crate::app::{App, ClientStateSink};
+use crate::app::automation::{AutomationLink, RemoteAutomations};
+use crate::app::session_tasks::TaskRuntime;
+use crate::app::{App, ClientStateSink, ImplementHandoff};
 
 pub(crate) use self::shared_queue::QueuedMessage;
 #[cfg(test)]
@@ -69,6 +75,36 @@ pub(crate) const REOPEN_ABANDONED: &str = "the session stopped opening before it
 /// Numbers every attachment a tab takes up, so a reply that comes after its tab attached anew
 /// lands nowhere.
 static ATTACHMENTS: AtomicU64 = AtomicU64::new(0);
+
+/// Notes `now` in `said`, answering whether it differs from what `said` held.
+fn note<T: Clone + PartialEq>(said: &mut Option<T>, now: &T) -> bool {
+    if said.as_ref() == Some(now) {
+        return false;
+    }
+    *said = Some(now.clone());
+    true
+}
+
+/// What a copy's tab last told its host it holds of the session, so it tells each change once.
+/// A tab in process holds the session in place instead.
+#[derive(Default)]
+struct HostHolds {
+    next_turn: Option<bool>,
+    automatic_runs: Option<(bool, Option<u64>)>,
+    peer: Option<(bool, bool)>,
+    submissions: Option<(Option<&'static str>, Option<&'static str>)>,
+    automation_delivery: Option<bool>,
+}
+
+/// The session's tasks as a tab reads them: its runtime in process, or a copy's of its host's.
+fn task_runtime(
+    background: Option<BackgroundTasks>,
+    copied: Option<&CopiedReads>,
+) -> Option<TaskRuntime> {
+    background
+        .map(TaskRuntime::Local)
+        .or_else(|| copied?.tasks.clone().map(TaskRuntime::Remote))
+}
 
 /// Whether `selection` announces `pick`.
 fn announces(selection: &SessionSelection, pick: &SessionModel) -> bool {
@@ -153,6 +189,10 @@ pub(crate) struct AgentHandles {
     /// Whether a `next` delivery may take its turn, as the app last said.
     client_automations: Arc<ClientAutomations>,
     session_id: CaudraId,
+    /// What the tab's copy keeps current of the host's runtimes, `None` when the session's
+    /// runtime runs in the tab's process, where the tab reads what the runtime shares in place
+    /// of asking it.
+    copied: Option<CopiedReads>,
     background_wake: Option<BackgroundWake>,
     /// The close [`Self::begin_close`] started, which exit joins, and what stands until the
     /// session's runtime has stopped.
@@ -167,6 +207,7 @@ pub(crate) struct AgentHandles {
     committed_selection: Option<SessionModel>,
     /// Which of the tab's attachments this is, in the process.
     attachment: u64,
+    host_holds: Mutex<HostHolds>,
 }
 
 impl RunControl for AgentHandles {
@@ -274,12 +315,12 @@ impl Attaching {
         let run_starts = tab.runtime.run_starts.subscribe();
         #[cfg(test)]
         let run_publisher = tab.runtime.run_starts.clone();
-        let (prompted, person_prompts) = flume::unbounded();
-        tab.runtime.person_prompts = Some(prompted);
-        let (reconciled, reconcile_reports) = flume::bounded(1);
-        tab.runtime.reconcile_reports = Some(reconciled);
-        let (reported, delivery_reports) = flume::unbounded();
-        tab.runtime.delivery_reports = Some(reported);
+        tab.runtime.person_prompts = Broadcast::default();
+        let person_prompts = tab.runtime.person_prompts.subscribe();
+        tab.runtime.reconcile_reports = Broadcast::default();
+        let reconcile_reports = tab.runtime.reconcile_reports.subscribe();
+        tab.runtime.delivery_reports = Broadcast::default();
+        let delivery_reports = tab.runtime.delivery_reports.subscribe();
         Self {
             mcp_handle,
             mcp_config_errors,
@@ -332,6 +373,7 @@ impl Attaching {
             restored,
             resources,
             shares,
+            copied,
             ..
         } = reads;
         events.hear_boundaries(&mut agent_rx);
@@ -339,8 +381,8 @@ impl Attaching {
             .snapshot
             .session_id
             .ok_or("the host attached no session")?;
-        queue.allow_next_turn(turn_gate, true);
-        let background_wake = resources.load().background.clone().map(BackgroundWake::new);
+        let background_wake = task_runtime(resources.load().background.clone(), copied.as_ref())
+            .map(BackgroundWake::new);
         let handles = AgentHandles {
             control,
             session: Mutex::new(session),
@@ -371,12 +413,15 @@ impl Attaching {
             autopilot,
             submission_refusal,
             subagent_cancels,
-            automation_events: automation_events.take(),
+            automation_events: automation_events
+                .take()
+                .or_else(|| Some(copied.as_ref()?.automations.events.clone())),
             restored,
             task_host: shares.task_host.clone(),
             shares,
             client_automations,
             session_id,
+            copied,
             background_wake,
             closing: None,
             person_prompts,
@@ -384,7 +429,9 @@ impl Attaching {
             delivery_reports,
             committed_selection: None,
             attachment: ATTACHMENTS.fetch_add(1, Ordering::Relaxed),
+            host_holds: Mutex::default(),
         };
+        handles.allow_next_turn(true);
         handles.bound(&TAB_BACKLOG);
         Ok(handles)
     }
@@ -413,13 +460,47 @@ impl AgentHandles {
         self.runtimes.workflow()
     }
 
-    fn automations(&self) -> Option<Arc<SessionAutomations>> {
+    pub(crate) fn automations(&self) -> Option<Arc<SessionAutomations>> {
         self.runtimes.automations()
     }
 
     /// The session's background tasks, as the runtime last started them.
     pub(crate) fn background(&self) -> Option<BackgroundTasks> {
         self.read_resources.load().background.clone()
+    }
+
+    fn task_runtime(&self) -> Option<TaskRuntime> {
+        task_runtime(self.background(), self.copied.as_ref())
+    }
+
+    /// Hands `app` once what the session's reopening found cut off, as its runtime found it or as
+    /// the host of a copied session shows it, then drops the resume `app` offers once another
+    /// tab resumed it. `configured` and `max_age_hours` are `[agent] resume_interrupted` and
+    /// `resume_max_age_hours`. Whether `app` changed.
+    pub(crate) fn restore_interruption(
+        &self,
+        app: &mut App,
+        configured: ResumeInterrupted,
+        max_age_hours: u64,
+    ) -> bool {
+        let found = self.restored.take();
+        let copied = self
+            .copied
+            .as_ref()
+            .and_then(|copied| copied.reopened.take());
+        let handed_over = found.is_some() || copied.is_some();
+        if let Some((work, dangling)) = found {
+            app.restore_interruption(work, dangling, configured, max_age_hours);
+        }
+        if let Some(reopened) = copied {
+            app.restore_reopened(reopened);
+        }
+        app.sync_interrupted() || handed_over
+    }
+
+    /// What the copy of a session another host runs tells the tab of the host's queue.
+    pub(crate) fn queue_notices(&self) -> Option<&flume::Receiver<QueueNotice>> {
+        Some(self.copied.as_ref()?.queue.notices())
     }
 
     /// The path locks the session's tools write files under.
@@ -432,25 +513,105 @@ impl AgentHandles {
         self.attachment
     }
 
+    /// Tells the host of a copy `now`, which `said` keeps, as `hold`, unless the tab said it last.
+    /// A drop leaves it untold: the host lets go of a dropped link's holds.
+    fn tell_host<T: Clone + PartialEq>(
+        &self,
+        said: fn(&mut HostHolds) -> &mut Option<T>,
+        now: T,
+        hold: impl FnOnce(T) -> ControllerHold,
+    ) {
+        let mut holds = self
+            .host_holds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !note(said(&mut holds), &now) {
+            return;
+        }
+        drop(holds);
+        let told = self.control.request(
+            SessionCommand::Queue(QueueRequest::ControllerHold {
+                controller: self.turn_gate,
+                generation: self.attachment,
+                change: HoldChange::Set(hold(now)),
+                reply: ControlReply::ignored(),
+            })
+            .into(),
+        );
+        if let Err(error) = told {
+            warn!(%error, session = %self.session_id, "the host never heard the tab's hold");
+        }
+    }
+
     /// Lets the session's next turn go once `ready`, or holds it.
     pub(crate) fn allow_next_turn(&self, ready: bool) {
-        self.queue.allow_next_turn(self.turn_gate, ready);
+        match self.copied {
+            Some(_) => self.tell_host(
+                |holds| &mut holds.next_turn,
+                ready,
+                ControllerHold::NextTurn,
+            ),
+            None => self.queue.allow_next_turn(self.turn_gate, ready),
+        }
     }
 
     /// Lets the session's runs nobody prompted go once `app` may take one in, as of the last
     /// run it heard start, or holds them.
     pub(crate) fn allow_automatic_runs(&self, app: &App) {
-        self.queue.allow_automatic_runs(
-            self.turn_gate,
-            app.automatic_runs_ready(Instant::now()),
-            app.last_run_start,
+        let (ready, heard) = (app.automatic_runs_ready(Instant::now()), app.last_run_start);
+        match self.copied {
+            Some(_) => self.tell_host(
+                |holds| &mut holds.automatic_runs,
+                (ready, heard),
+                |(ready, heard)| ControllerHold::AutomaticRuns { ready, heard },
+            ),
+            None => self
+                .queue
+                .allow_automatic_runs(self.turn_gate, ready, heard),
+        }
+    }
+
+    /// Holds what the session's peer takes in: `blocked` holds what peers send, `paused` only
+    /// the turns they start. In process the tab's `hold` is the session's own.
+    pub(crate) fn hold_peer(&self, hold: &PeerHold, blocked: bool, paused: bool) {
+        match self.copied {
+            Some(_) => self.tell_host(
+                |holds| &mut holds.peer,
+                (blocked, paused),
+                |(blocked, paused)| ControllerHold::Peer { blocked, paused },
+            ),
+            None => hold.set(blocked, paused),
+        }
+    }
+
+    /// Tells a copy's host why `app` refuses a person's prompt or goal now, which a session in
+    /// process reads from `app` itself.
+    pub(crate) fn refuse_submissions(&self, app: &App) {
+        if self.copied.is_none() {
+            return;
+        }
+        let refusal = app.submission_refusal();
+        self.tell_host(
+            |holds| &mut holds.submissions,
+            (refusal(Submitting::Prompt), refusal(Submitting::Goal)),
+            |(prompt, goal)| ControllerHold::Submissions {
+                prompt: prompt.map(String::from),
+                goal: goal.map(String::from),
+            },
         );
     }
 
     /// Lets the session start the turn its next `next` delivery asks for once `ready`, or holds
     /// it.
     pub(crate) fn allow_automation_delivery(&self, ready: bool) {
-        self.client_automations.set_ready(ready);
+        match self.copied {
+            Some(_) => self.tell_host(
+                |holds| &mut holds.automation_delivery,
+                ready,
+                ControllerHold::AutomationDelivery,
+            ),
+            None => self.client_automations.set_ready(ready),
+        }
     }
 
     #[cfg(test)]
@@ -602,9 +763,9 @@ impl AgentHandles {
 
     /// Follows the background tasks the session runs now, which a boundary may have started.
     pub(crate) fn follow_background(&mut self) {
-        let current = self.background();
+        let current = self.task_runtime();
         let followed = match (&self.background_wake, &current) {
-            (Some(wake), Some(tasks)) => wake.tasks.same_runtime(tasks),
+            (Some(wake), Some(tasks)) => wake.tasks.same(tasks),
             (None, None) => true,
             _ => false,
         };
@@ -664,7 +825,6 @@ impl AgentHandles {
                 && stop_latch.refusal().is_none()
                 && sandbox.is_none_or(|id| gate.lock().is_ok_and(|gate| gate.blocker(id).is_none()))
         }));
-        app.answers = Some(Arc::clone(&self.answers));
         app.session_selection = self.events.snapshot().state.selection;
         app.run_control = Some(Arc::clone(&self.control) as Arc<dyn RunControl>);
         app.run_starts = Some(self.run_starts.clone());
@@ -674,14 +834,17 @@ impl AgentHandles {
         app.agent_rewrite_generation = self.history.load().rewrite_generation;
         app.agent_first_run_id = app.run_id;
         app.forget_merged_history();
-        app.btw_prompt = Some(Arc::clone(&self.btw_prompt));
+        let in_process = self.copied.is_none();
+        app.runtime_in_process = in_process;
+        app.answers = in_process.then(|| Arc::clone(&self.answers));
+        app.btw_prompt = in_process.then(|| Arc::clone(&self.btw_prompt));
         app.record_writer = None;
         app.client_state_sink = self.client_state_runtime().map(ClientStateSink::new);
-        app.subagent_history = Some(self.shares.subagent_history.clone());
+        app.subagent_history = in_process.then(|| self.shares.subagent_history.clone());
         app.learner = Some(Arc::clone(&self.shares.learner));
-        app.context_store = Some(self.context_store.clone());
+        app.context_store = in_process.then(|| self.context_store.clone());
         app.main_context_pending = self.context_store.latest(&ContextKey::Main).is_none();
-        app.tools_preview_source = Some(Arc::clone(&self.tools_preview_source));
+        app.tools_preview_source = in_process.then(|| Arc::clone(&self.tools_preview_source));
         if app
             .execution_mode
             .as_ref()
@@ -698,19 +861,27 @@ impl AgentHandles {
         app.main_control = Some(self.cancels.control().clone());
         app.run_cancels = Some(Arc::clone(&self.cancels));
         app.queue.set_shared(self.queue.clone());
-        if self.goal.status().is_none() {
+        app.queue.remote = self.copied.as_ref().map(|copied| copied.queue.clone());
+        if in_process && self.goal.status().is_none() {
             self.goal.adopt(&app.state.goal);
         }
         app.state.goal = self.goal.clone();
         let (queue, controller) = (self.queue.clone(), self.turn_gate);
-        app.implement_handoff = Some(Arc::new(move |decided| {
-            queue.decide_implement(controller, decided);
-        }));
+        app.implement_handoff = in_process.then(|| {
+            Arc::new(move |decided| queue.decide_implement(controller, decided)) as ImplementHandoff
+        });
         if let Some(autopilot) = &self.autopilot {
             app.state.autopilot = autopilot.clone();
         }
-        app.workflow.set_handle(self.workflow_handle());
+        match &self.copied {
+            Some(copied) => app.workflow.set_remote(
+                copied.workflows.load_full(),
+                Arc::clone(&self.control) as Arc<dyn WorkflowControl>,
+            ),
+            None => app.workflow.set_handle(self.workflow_handle()),
+        }
         app.background = self.background();
+        app.remote_tasks = self.copied.as_ref().and_then(|copied| copied.tasks.clone());
         app.task_host = self.task_host.clone();
         app.session_runtime = Some(Arc::clone(&self.control));
         app.background_delivery.invalidate();
@@ -719,9 +890,24 @@ impl AgentHandles {
             .submission_refusal
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(app.submission_refusal());
-        let current = self.automations();
-        if !app.automation.serves(current.as_ref()) {
-            app.automation = current.map_or_else(AutomationLink::default, AutomationLink::new);
+        match &self.copied {
+            Some(copied) => {
+                let remote = RemoteAutomations {
+                    session_id: self.session_id,
+                    state: Arc::clone(&copied.automations.state),
+                    control: Arc::clone(&self.control) as Arc<dyn AutomationControl>,
+                };
+                if !app.automation.serves_remote(&remote) {
+                    app.automation = AutomationLink::remote(remote);
+                }
+            }
+            None => {
+                let current = self.automations();
+                if !app.automation.serves(current.as_ref()) {
+                    app.automation =
+                        current.map_or_else(AutomationLink::default, AutomationLink::new);
+                }
+            }
         }
         let restore_tx = EventSender::new(self.restore_lane.0.clone(), crate::app::RESTORE_RUN_ID);
         app.restore_event_tx = Some(restore_tx.clone());
@@ -760,15 +946,31 @@ impl AgentHandles {
         self.subagent_cancels.active_count()
             + self.active_workflow_runs()
             + self
-                .background()
-                .as_ref()
-                .map_or(0, BackgroundTasks::active_count)
+                .task_runtime()
+                .map_or(0, |tasks| tasks.view().active_count())
+    }
+
+    /// [`Self::active_background_tasks`] the tab's process must see settle before it exits: a
+    /// copy's host keeps running its own.
+    pub(crate) fn background_tasks_to_settle(&self) -> usize {
+        match self.copied {
+            Some(_) => 0,
+            None => self.active_background_tasks(),
+        }
     }
 
     /// Runs whose script is executing right now, which no agent turn owns.
     pub(crate) fn active_workflow_runs(&self) -> usize {
-        self.workflow_handle()
-            .map_or(0, |workflow| workflow.active_count())
+        match &self.copied {
+            Some(copied) => copied
+                .workflows
+                .load()
+                .as_deref()
+                .map_or(0, WorkflowState::active_count),
+            None => self
+                .workflow_handle()
+                .map_or(0, |workflow| workflow.active_count()),
+        }
     }
 
     pub(crate) fn runs_session(&self, id: CaudraId) -> bool {
@@ -1031,13 +1233,13 @@ pub(crate) fn join_all(mut tasks: Vec<smol::Task<()>>, timeout: Duration) -> boo
 
 /// Wakes the app whenever `tasks` change.
 struct BackgroundWake {
-    tasks: BackgroundTasks,
+    tasks: TaskRuntime,
     rx: flume::Receiver<()>,
     _notifier: smol::Task<()>,
 }
 
 impl BackgroundWake {
-    fn new(tasks: BackgroundTasks) -> Self {
+    fn new(tasks: TaskRuntime) -> Self {
         let (wake_tx, rx) = flume::bounded(1);
         let watched = tasks.clone();
         let notifier = smol::spawn(async move {
@@ -1115,6 +1317,8 @@ mod tests {
     use crate::app::{Mode, PlanState};
     use crate::components::Action;
     use crate::test_host::{Tab, app_session, attaching, lease, stop_barrier};
+    #[cfg(unix)]
+    use crate::test_host::{opener_on, remote_opener, serving_host};
     use crate::{AppSession, SessionTab, await_stops};
 
     use super::shared_queue::{QueueItem, QueuedMessage};
@@ -1122,6 +1326,7 @@ mod tests {
     use super::*;
 
     const LONG_TIMEOUT: Duration = Duration::from_secs(60);
+    const HOLD_RETOLD: &str = "a copy's tab must tell its host each change of a hold once";
     const SHORT_TIMEOUT: Duration = Duration::from_millis(50);
     const EXECUTOR_DEADLINE: Duration = Duration::from_secs(10);
     const LEASE_POLL: Duration = Duration::from_millis(10);
@@ -1169,6 +1374,9 @@ mod tests {
     /// The run a fresh session's first prompt queues under.
     const FIRST_RUN: u64 = 0;
     const PROFILE_NAME: &str = "review";
+    const SYSTEM_PROMPT_COMMAND: &str = "/system-prompt";
+    const EDIT_DIVERGED: &str =
+        "a remote tab must note an edit to its host's profile as the host's own tab does";
     const LOADED_PROFILE: &str = "Review carefully.";
     const EDITED_PROFILE: &str = "Review every line.";
     /// Frontmatter that is never closed.
@@ -1222,6 +1430,17 @@ mod tests {
         fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
             Box::pin(async { Ok(Vec::new()) })
         }
+    }
+
+    #[test]
+    fn a_hold_said_again_goes_untold() {
+        let mut said = None;
+        let told: Vec<bool> = [true, true, false, false, true]
+            .iter()
+            .map(|now| note(&mut said, now))
+            .collect();
+
+        assert_eq!(told, [true, false, true, false, true], "{HOLD_RETOLD}");
     }
 
     /// Opens a session other than `app`'s, holding `history`, so the next respawn switches
@@ -2031,6 +2250,65 @@ mod tests {
 
     /// Takes up `app`'s session as the event loop's restore does: in place when the tab runs it
     /// already, else on a session the tab opens for it.
+    /// Whether `/system-prompt` notes an edit to the profile the bound prompt was built from,
+    /// once the reads it asked for landed.
+    fn notes_an_edit(app: &mut App) -> bool {
+        app.run_cmdline(SYSTEM_PROMPT_COMMAND, 0).unwrap();
+        for landing in app.take_pending_answers() {
+            smol::block_on(landing)(app);
+        }
+        app.run_cmdline(SYSTEM_PROMPT_COMMAND, 0).unwrap();
+        app.system_prompt_modal.edited()
+    }
+
+    /// A remote tab learns from its host whether the profile its host's prompt was built from
+    /// was edited since, as the host's own tab reads it from the profile it holds.
+    #[cfg(unix)]
+    #[test_case(EDITED_PROFILE => true ; "edited")]
+    #[test_case(LOADED_PROFILE => false ; "saved_unchanged")]
+    fn a_remote_tab_notes_an_edited_profile_as_the_hosts_tab_does(saved: &str) -> bool {
+        let dir = TempDir::new().unwrap();
+        crate::components::register_native_tools();
+        let (requests, received) = flume::unbounded();
+        let (mut app, mut tab) = tab_on(Arc::new(PrefixRecorder(requests)));
+        let host = serving_host(app.storage.clone(), crate::components::test_model());
+        tab.opener = opener_on(&host);
+        let mut handles = open_elsewhere(&tab, &app, &[]);
+        let loaded = reread_profiles(&dir, Some(LOADED_PROFILE));
+        app.state.system_prompt_profile = loaded.get(PROFILE_NAME);
+        app.state.system_prompt_profile_name = PROFILE_NAME.into();
+        reload_profiles(&mut handles, &mut tab, &mut app, loaded);
+        respawn(&mut handles, &tab, &mut app);
+        ask(&handles, &received, &mut app.run_id);
+        reload_profiles(
+            &mut handles,
+            &mut tab,
+            &mut app,
+            reread_profiles(&dir, Some(saved)),
+        );
+        let session = app.state.session.id;
+        let publication =
+            smol::block_on(host.publisher().publish(session, AgentMode::Build)).unwrap();
+        let mut remote_app = test_app();
+        let mut remote = AgentHandles::attach(
+            &remote_opener(&host),
+            Open::Running { session },
+            tab.params(&remote_app, turns_only(), Arc::default()),
+            McpConfigErrors::new(PathBuf::new()),
+        )
+        .unwrap();
+        remote.attach_app(&mut remote_app);
+
+        let noted_locally = notes_an_edit(&mut app);
+        let noted_remotely = notes_an_edit(&mut remote_app);
+        remote.close();
+        drop(publication);
+        handles.close();
+
+        assert_eq!(noted_remotely, noted_locally, "{EDIT_DIVERGED}");
+        noted_locally
+    }
+
     fn respawn(handles: &mut AgentHandles, tab: &Tab, app: &mut App) {
         if handles.runs_session(app.state.session.id) {
             let events = handles.events.subscribe();

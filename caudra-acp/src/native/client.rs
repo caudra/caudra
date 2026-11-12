@@ -1,0 +1,501 @@
+//! The client half of a native channel: what a front end opens a session its host runs
+//! through, as a tab's [`NativeAttachment`]. It installs the host's snapshot, reads what the
+//! host held for the link, and keeps the session's copy current from every frame after it.
+
+use std::collections::HashMap;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use caudra_agent::CancelMap;
+use caudra_agent::native::{
+    CopiedQueue, HeldReader, MirrorError, QueueAsk, SessionCopy, StandIns, TabReportChannels,
+    WireTabReport, WireTabReportFrame, WireTranscriptChunk, WireTranscriptRef, WireValueChunk,
+    WireValueRef,
+};
+use caudra_agent::restart::RestoredInterruption;
+use caudra_agent::session::control::ControlError;
+use flume::{Receiver, Sender};
+use smol::future;
+use smol::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+
+use super::channel::{WireChannelFrame, read_frame, write_frame};
+use super::proxy::{RemoteControl, queue_operation};
+use super::rpc::{
+    OperationId, WireChunk, WireOperation, WireOutcome, WireQueueOutcome, WireRead, WireRequest,
+    WireResult,
+};
+use super::tasks::HostTasks;
+use crate::locked;
+use crate::owner::{AttachedSession, NativeAttachment, NativeReads};
+use crate::server::TabParams;
+
+const NO_SNAPSHOT: &str = "the host ended the channel before it sent the session's snapshot";
+const NOT_A_SNAPSHOT: &str = "the host's first frame was not the session's snapshot";
+const NO_SESSION: &str = "the host's snapshot named no session";
+const NO_MODEL: &str = "a remote tab shows its own model, and this tab named none";
+const NO_PERMISSIONS: &str =
+    "a remote tab asks through its own permissions, and this tab named none";
+
+/// A chunk of what the host held, once read.
+type Held<T> = Pin<Box<dyn Future<Output = Option<T>> + Send>>;
+
+/// The ids a front end's operations take on one host, which never repeat across the channels
+/// it opens there, as the host refuses an id its controller used already.
+#[derive(Default)]
+pub struct OperationIds(AtomicU64);
+
+impl OperationIds {
+    fn next(&self) -> OperationId {
+        OperationId(self.0.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+}
+
+/// A frame the host sent besides a reply.
+enum Downstream {
+    Snapshot(Vec<u8>),
+    Frame(Vec<u8>),
+    Report(WireTabReportFrame),
+    Goal(Vec<u8>),
+    Tasks(Vec<u8>),
+    Automations(Vec<u8>),
+    /// A queue listing, numbered as the channel read it among the others.
+    Queue(u64, Vec<u8>),
+}
+
+/// The client's end of the channel while it is open, `None` once it ended.
+pub(super) struct Requests {
+    open: Mutex<Option<OpenRequests>>,
+    ids: Arc<OperationIds>,
+}
+
+/// The requests an open channel writes, and who waits on each reply.
+struct OpenRequests {
+    outgoing: Sender<WireRequest>,
+    waiting: HashMap<OperationId, Sender<WireResult>>,
+}
+
+/// Ends the channel's requests once whatever reads its replies stops, however it stops.
+struct EndsRequests(Arc<Requests>);
+
+impl Drop for EndsRequests {
+    fn drop(&mut self) {
+        self.0.ended();
+    }
+}
+
+/// A request handed to the channel, whose reply is still to come.
+pub(super) struct Asking {
+    op: OperationId,
+    replied: Receiver<WireResult>,
+}
+
+impl Requests {
+    fn open(outgoing: Sender<WireRequest>, ids: Arc<OperationIds>) -> Self {
+        Self {
+            open: Mutex::new(Some(OpenRequests {
+                outgoing,
+                waiting: HashMap::new(),
+            })),
+            ids,
+        }
+    }
+
+    /// Hands `operation` to the channel in the order asked. Refused as closed once the channel
+    /// ended, as it was never sent.
+    pub(super) fn submit(&self, operation: WireOperation) -> Result<Asking, ControlError> {
+        let op = self.ids.next();
+        let (reply, replied) = flume::bounded(1);
+        let mut open = locked(&self.open);
+        let open = open.as_mut().ok_or(ControlError::Closed)?;
+        if open.outgoing.send(WireRequest { op, operation }).is_err() {
+            return Err(ControlError::Closed);
+        }
+        open.waiting.insert(op, reply);
+        Ok(Asking { op, replied })
+    }
+
+    async fn read(&self, read: WireRead) -> Option<WireChunk> {
+        match self
+            .submit(WireOperation::Read { read })
+            .ok()?
+            .outcome()
+            .await
+        {
+            Ok(WireOutcome::Chunk { chunk }) => chunk,
+            _ => None,
+        }
+    }
+
+    fn replied(&self, op: OperationId, result: WireResult) {
+        if let Some(reply) = locked(&self.open)
+            .as_mut()
+            .and_then(|open| open.waiting.remove(&op))
+        {
+            let _ = reply.send(result);
+        }
+    }
+
+    /// Ends every wait, as nobody hears a reply from now on, and lets the writer end the
+    /// channel.
+    fn ended(&self) {
+        locked(&self.open).take();
+    }
+}
+
+impl Asking {
+    /// What the host answered. A channel that ended first leaves the outcome unknown, and
+    /// nothing sends the request again.
+    pub(super) async fn outcome(self) -> Result<WireOutcome, ControlError> {
+        match self.replied.recv_async().await {
+            Ok(result) => result.map_err(Into::into),
+            Err(_) => Err(ControlError::OutcomeUnknown { op: self.op.0 }),
+        }
+    }
+}
+
+pub(super) struct Reader(pub(super) Arc<Requests>);
+
+impl HeldReader for Reader {
+    fn value(&self, reference: WireValueRef, start: usize) -> Held<WireValueChunk> {
+        let requests = Arc::clone(&self.0);
+        Box::pin(async move {
+            match requests.read(WireRead::Value { reference, start }).await? {
+                WireChunk::Value(chunk) => Some(chunk),
+                WireChunk::Transcript(_) => None,
+            }
+        })
+    }
+
+    fn transcript(&self, reference: WireTranscriptRef, start: usize) -> Held<WireTranscriptChunk> {
+        let requests = Arc::clone(&self.0);
+        Box::pin(async move {
+            match requests
+                .read(WireRead::Transcript { reference, start })
+                .await?
+            {
+                WireChunk::Transcript(chunk) => Some(chunk),
+                WireChunk::Value(_) => None,
+            }
+        })
+    }
+}
+
+/// Opens the session the host serves over `input` and `output` as `tab`'s, which shows the
+/// tab's model and asks through its permissions. Every operation takes its id from `ids`.
+/// Closing the attachment's session lets go of the channel.
+pub async fn attach(
+    input: impl AsyncRead + Unpin + Send + 'static,
+    output: impl AsyncWrite + Unpin + Send + 'static,
+    tab: &TabParams,
+    ids: Arc<OperationIds>,
+) -> Result<NativeAttachment, String> {
+    let model_slot = tab.runtime.model.clone().ok_or(NO_MODEL)?;
+    let permissions = tab.runtime.permissions.clone().ok_or(NO_PERMISSIONS)?;
+    let (outgoing, requests) = flume::unbounded();
+    let (frames, downstream) = flume::unbounded();
+    let requests_out = Arc::new(Requests::open(outgoing, ids));
+    let writing = smol::spawn(write_requests(output, requests));
+    let listings = CopiedQueue::default();
+    let reading = smol::spawn(read_frames(
+        input,
+        frames,
+        EndsRequests(Arc::clone(&requests_out)),
+        listings.clone(),
+    ));
+    let asking = Arc::clone(&requests_out);
+    let reader = Reader(requests_out);
+    let snapshot = match downstream.recv_async().await {
+        Ok(Downstream::Snapshot(snapshot)) => snapshot,
+        Ok(
+            Downstream::Frame(_)
+            | Downstream::Report(_)
+            | Downstream::Goal(_)
+            | Downstream::Tasks(_)
+            | Downstream::Automations(_)
+            | Downstream::Queue(..),
+        ) => {
+            return Err(NOT_A_SNAPSHOT.into());
+        }
+        Err(_) => return Err(NO_SNAPSHOT.into()),
+    };
+    let path_locks = tab.runtime.path_locks.clone().unwrap_or_default();
+    let mut copy = SessionCopy::open(&snapshot, &reader, model_slot, path_locks)
+        .await
+        .map_err(|error| error.to_string())?;
+    let tab_reports = TabReportChannels::of(
+        &tab.runtime,
+        Arc::clone(&copy.shares().stop_latch),
+        RestoredInterruption::default(),
+    );
+    let reconciled = copy.tab().reconcile.clone().map(WireTabReport::Reconcile);
+    let offer = WireTabReport::ResumeOffer(copy.tab().resume_offer);
+    for report in reconciled.into_iter().chain([offer]) {
+        tab_reports
+            .deliver(report)
+            .map_err(|error| error.to_string())?;
+    }
+    let events = copy.events().subscribe_envelopes();
+    let session_id = events.snapshot.session_id.ok_or(NO_SESSION)?;
+    let host_tasks = Arc::new(HostTasks::new(Arc::clone(&asking)));
+    copy.copy_reopened(|task_id| host_tasks.interrupted_transcript(task_id))
+        .await
+        .map_err(|error| error.to_string())?;
+    copy.serve_tasks(session_id, host_tasks);
+    copy.copy_queue(listings.clone());
+    let StandIns {
+        queue,
+        btw_prompt,
+        tools_preview,
+        runtimes,
+        resources,
+        copied,
+    } = copy.stand_ins(session_id);
+    let control = RemoteControl::new(
+        asking,
+        copy.events().clone(),
+        Arc::clone(&copy.shares().model_slot),
+    );
+    let reads = NativeReads {
+        events: copy.events().clone(),
+        queue,
+        cancels: Arc::default(),
+        subagent_cancels: Arc::new(CancelMap::new()),
+        answers: Arc::clone(&resources.load().answers),
+        permissions,
+        goal: copied.goal.clone(),
+        autopilot: Some(copied.autopilot.clone()),
+        context: Default::default(),
+        btw_prompt,
+        tools_preview,
+        background: None,
+        workflow: None,
+        runtimes,
+        automation_events: Default::default(),
+        mcp: Default::default(),
+        restored: tab_reports.restored.clone(),
+        resources,
+        shares: copy.shares().clone(),
+        intents: None,
+        tab_reports: tab_reports.clone(),
+        copied: Some(copied),
+    };
+    let following = smol::spawn(follow(copy, downstream, reader, tab_reports, listings));
+    Ok(NativeAttachment {
+        control: Arc::new(control),
+        events,
+        reads,
+        session: Some(AttachedSession::channel([reading, following], writing)),
+    })
+}
+
+/// Writes each request until nobody can ask any more, then ends the channel, which the host
+/// hears as the client letting go.
+async fn write_requests(mut output: impl AsyncWrite + Unpin, requests: Receiver<WireRequest>) {
+    while let Ok(request) = requests.recv_async().await {
+        if let Err(error) = write_frame(&mut output, &request).await {
+            tracing::debug!(%error, "a native channel stopped taking requests");
+            return;
+        }
+    }
+    let _ = output.close().await;
+}
+
+/// Hands each reply to whoever waits on it and every other frame to `frames`, until the host
+/// ends the channel or the tab stops reading. Whoever still waits then hears it ended, and
+/// nobody asks anything more.
+async fn read_frames(
+    mut input: impl AsyncRead + Unpin,
+    frames: Sender<Downstream>,
+    requests: EndsRequests,
+    queue: CopiedQueue,
+) {
+    loop {
+        let downstream = match read_frame::<WireChannelFrame>(&mut input).await {
+            Ok(Some(WireChannelFrame::Reply(reply))) => {
+                queue.replied(reply.op.0);
+                requests.0.replied(reply.op, reply.result);
+                continue;
+            }
+            Ok(Some(WireChannelFrame::Queue(frame))) => {
+                Downstream::Queue(queue.read_listing(), frame.get().as_bytes().to_vec())
+            }
+            Ok(Some(WireChannelFrame::Snapshot(snapshot))) => {
+                Downstream::Snapshot(snapshot.get().as_bytes().to_vec())
+            }
+            Ok(Some(WireChannelFrame::Frame(frame))) => {
+                Downstream::Frame(frame.get().as_bytes().to_vec())
+            }
+            Ok(Some(WireChannelFrame::Report(frame))) => Downstream::Report(frame),
+            Ok(Some(WireChannelFrame::Goal(frame))) => {
+                Downstream::Goal(frame.get().as_bytes().to_vec())
+            }
+            Ok(Some(WireChannelFrame::Tasks(frame))) => {
+                Downstream::Tasks(frame.get().as_bytes().to_vec())
+            }
+            Ok(Some(WireChannelFrame::Automations(frame))) => {
+                Downstream::Automations(frame.get().as_bytes().to_vec())
+            }
+            Ok(None) => break,
+            Err(error) => {
+                tracing::debug!(%error, "a native host sent a frame the client cannot read");
+                break;
+            }
+        };
+        if frames.send(downstream).is_err() {
+            break;
+        }
+    }
+}
+
+/// Keeps `copy` current from every frame after its snapshot, and hands the tab each report the
+/// host's runtime made to it. A frame it cannot take ends the copy, which a front end shows as
+/// the session closing, never as a guess.
+async fn follow(
+    mut copy: SessionCopy,
+    frames: Receiver<Downstream>,
+    reader: Reader,
+    tab_reports: TabReportChannels,
+    queue: CopiedQueue,
+) {
+    enum Next {
+        Frame(Downstream),
+        Ask(u64, QueueAsk),
+    }
+    loop {
+        let next = future::or(
+            async { frames.recv_async().await.ok().map(Next::Frame) },
+            async {
+                let (token, ask) = queue.asks().recv_async().await.ok()?;
+                Some(Next::Ask(token, ask))
+            },
+        )
+        .await;
+        let frame = match next {
+            Some(Next::Frame(frame)) => frame,
+            Some(Next::Ask(token, ask)) => {
+                ask_host(&queue, &reader.0, token, ask);
+                continue;
+            }
+            None => break,
+        };
+        let taken: Result<(), MirrorError> = match frame {
+            Downstream::Snapshot(snapshot) => {
+                copy.resync(&snapshot, &reader).await.map_err(Into::into)
+            }
+            Downstream::Frame(frame) => copy.take(&frame, &reader).await,
+            Downstream::Report(frame) => copy
+                .report(frame)
+                .map_or(Ok(()), |report| tab_reports.deliver(report))
+                .map_err(Into::into),
+            Downstream::Goal(frame) => copy.goals(&frame, &reader).await.map_err(Into::into),
+            Downstream::Tasks(frame) => copy.tasks(&frame, &reader).await.map_err(Into::into),
+            Downstream::Automations(frame) => {
+                copy.automations(&frame, &reader).await.map_err(Into::into)
+            }
+            Downstream::Queue(number, frame) => copy
+                .queue(number, &frame, &reader)
+                .await
+                .map_err(Into::into),
+        };
+        if let Err(error) = taken {
+            tracing::warn!(%error, "a remote session's copy took a frame it cannot follow, closing it");
+            break;
+        }
+    }
+    copy.events().close();
+}
+
+/// Asks the host what the tab asked of the queue it shows, and tells `queue` what it answered.
+fn ask_host(queue: &CopiedQueue, requests: &Requests, token: u64, ask: QueueAsk) {
+    let mut asking = None;
+    let asked = queue.ask(token, || {
+        let submitted = requests.submit(queue_operation(ask))?;
+        let op = submitted.op.0;
+        asking = Some(submitted);
+        Ok::<_, ControlError>(op)
+    });
+    let Some(asking) = asking.filter(|_| asked.is_ok()) else {
+        queue.answered(token, false);
+        return;
+    };
+    let queue = queue.clone();
+    smol::spawn(async move { queue.answered(token, applied(asking.outcome().await)) }).detach();
+}
+
+/// Whether the host did what a queue operation it answered with `outcome` asked.
+fn applied(outcome: Result<WireOutcome, ControlError>) -> bool {
+    match outcome {
+        Ok(WireOutcome::Flag { value }) => value,
+        Ok(WireOutcome::QueueRemoved { removed }) => removed.is_some(),
+        Ok(WireOutcome::QueueDraft { draft }) => draft.is_some(),
+        Ok(WireOutcome::QueueAdmission { outcome, .. }) => {
+            !matches!(outcome, WireQueueOutcome::Refused { .. })
+        }
+        Ok(WireOutcome::Done) => true,
+        Ok(_) | Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+impl Requests {
+    /// Requests nobody serves: each one sent lands in the receiver returned.
+    pub(super) fn unserved() -> (Arc<Self>, Receiver<WireRequest>) {
+        let (outgoing, sent) = flume::unbounded();
+        (Arc::new(Self::open(outgoing, Arc::default())), sent)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+    use crate::native::rpc::WirePermissionAnswer;
+
+    const RESENT: &str = "a request whose channel ended must never be sent again";
+    const REQUEST_ID: &str = "request-1";
+
+    fn permission_answer() -> WireOperation {
+        WireOperation::PermissionAnswer {
+            request_id: REQUEST_ID.into(),
+            answer: WirePermissionAnswer::AllowAlwaysGlobal,
+        }
+    }
+
+    #[test_case(WireOperation::Compact ; "compact")]
+    #[test_case(WireOperation::CancelRun { run_id: Some(1) } ; "cancel_run")]
+    #[test_case(WireOperation::Answer { request_id: REQUEST_ID.into(), payload: String::new() } ; "answer")]
+    #[test_case(permission_answer() ; "permission_answer")]
+    #[test_case(WireOperation::SwitchConversation { task_id: None, model: None, thinking: None } ; "switch_conversation")]
+    fn a_request_the_channel_ended_under_has_an_unknown_outcome_and_is_never_resent(
+        operation: WireOperation,
+    ) {
+        let (requests, sent) = Requests::unserved();
+        let asking = requests.submit(operation.clone()).unwrap();
+        let first = sent.try_recv().unwrap();
+
+        requests.ended();
+        let outcome = smol::block_on(smol::future::poll_once(asking.outcome()));
+        let after = requests.submit(operation).err();
+
+        assert!(
+            matches!(outcome, Some(Err(ControlError::OutcomeUnknown { op })) if op == first.op.0),
+            "{outcome:?}"
+        );
+        assert!(matches!(after, Some(ControlError::Closed)), "{after:?}");
+        assert!(sent.try_recv().is_err(), "{RESENT}");
+    }
+
+    #[test]
+    fn a_reply_answers_the_request_it_names() {
+        let (requests, sent) = Requests::unserved();
+        let asking = requests.submit(WireOperation::Compact).unwrap();
+        let request = sent.try_recv().unwrap();
+
+        requests.replied(request.op, Ok(WireOutcome::Done));
+
+        let outcome = smol::block_on(asking.outcome());
+        assert!(matches!(outcome, Ok(WireOutcome::Done)), "{outcome:?}");
+    }
+}

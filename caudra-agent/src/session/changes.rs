@@ -236,6 +236,7 @@ pub struct RestoreReport {
 
 /// What reconciling a session's file reverts at start left in its record, for a tab that shows
 /// the session and leaves the reconcile to the runtime that writes the record.
+#[derive(Clone)]
 pub struct ReconcileReport {
     pub notices: Vec<&'static str>,
     pub pending_revert: Option<PendingConversationRevert>,

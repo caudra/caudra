@@ -136,6 +136,17 @@ impl From<&AgentMode> for SelectedMode {
     }
 }
 
+impl From<SelectedMode> for AgentMode {
+    fn from(mode: SelectedMode) -> Self {
+        match mode {
+            SelectedMode::Build => Self::Build,
+            SelectedMode::ReadOnly => Self::ReadOnly,
+            SelectedMode::Plan { path } => Self::Plan(path),
+            SelectedMode::RemotePlan { plan } => Self::RemotePlan(plan),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionGoal {
     /// The goal's number in the session's goal log.

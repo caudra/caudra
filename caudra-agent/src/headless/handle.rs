@@ -20,8 +20,9 @@ use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{PermissionMode, SessionLease, StoredMode};
 use caudra_workflow::{WorkflowError, WorkflowRequest};
-use caudra_workspace::{DirectoryNavigation, WorkspaceSession};
-use flume::{Receiver, SendError, Sender, TrySendError};
+use caudra_workspace::{DirectoryNavigation, WorkspaceCursor, WorkspaceSession};
+use flume::{Receiver, SendError, TrySendError};
+use futures_lite::future::Boxed;
 #[cfg(debug_assertions)]
 use serde_json::Value;
 use smol::Task;
@@ -50,7 +51,8 @@ use crate::background::{BackgroundTasks, GuidanceAttachments, SessionWork, guida
 use crate::cancel::{CancelMap, CancelToken};
 use crate::context::ContextStore;
 use crate::learning::LearnerHandle;
-use crate::permissions::PermissionManager;
+use crate::native::TabReportChannels;
+use crate::permissions::{PERMISSION_NOT_SAVED, PermissionAnswer, PermissionManager};
 use crate::restart::{HeldNotice, RestoredInterruption};
 #[cfg(debug_assertions)]
 use crate::session::BtwPrompt;
@@ -61,15 +63,14 @@ use crate::session::choice::{PlanPlace, Reasoning};
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
     CancelOutcome, CancelTarget, ClientState, ContinuationOutcome, ControlCapabilities,
-    ControlError, ControlReply, Controller, Departed, EMPTY_PROMPT_ERR, FORK_WHILE_CANCELLING,
-    ForkInto, ForkedSession, GoalAdmission, GoalRequest, LearnerControl, Leave, LiveCommand,
-    LiveControl, ModeModel, ModeSelected, PLAN_TARGET_ERR, QUESTION_WAITING, QueueAdmission,
-    QueueControl, QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest,
-    QueuedMessage, RemoteDirectoryChange, RestoreOutcome, RunControl, SessionCommand,
-    SessionControl, SessionModel, SessionRequest, TASK_UNAVAILABLE, TaskControl, TaskFuture,
-    TaskGuideReceipt, TaskGuideState, TaskOperation, TaskSwitched, TaskTarget, Transition,
-    UnsupportedControl, VacateHook, VacateRequest, WorkflowControl, WorkflowFuture,
-    WorkspaceRebindTarget,
+    ControlError, ControlReply, Departed, EMPTY_PROMPT_ERR, FORK_WHILE_CANCELLING, ForkInto,
+    ForkedSession, GoalAdmission, GoalRequest, LearnerControl, Leave, LiveCommand, LiveControl,
+    ModeModel, ModeSelected, PLAN_TARGET_ERR, QUESTION_WAITING, QueueAdmission, QueueControl,
+    QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueuedMessage,
+    RemoteDirectoryChange, RestoreOutcome, RunControl, SessionCommand, SessionControl,
+    SessionModel, SessionRequest, TASK_UNAVAILABLE, TaskControl, TaskFuture, TaskGuideReceipt,
+    TaskGuideState, TaskOperation, TaskSwitched, TaskTarget, Transition, UnsupportedControl,
+    VacateHook, VacateRequest, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
 use crate::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use crate::session::peer_steward::PeerSlot;
@@ -95,7 +96,7 @@ use crate::session_fork::BeforePrompt;
 #[cfg(debug_assertions)]
 use crate::tools::PathLocks;
 use crate::tools::native::plan::PlanTarget;
-use crate::types::BACKGROUND_EVENT_RUN_ID;
+use crate::types::{Answerer, BACKGROUND_EVENT_RUN_ID};
 use crate::workflow::WorkflowHandle;
 #[cfg(debug_assertions)]
 use crate::{AgentConfig, SharedHistory, SubagentHistoryStore};
@@ -104,6 +105,86 @@ use crate::{
     EventSender, GoalHandle, GuidanceOrigin, McpHandle, PromptAdmission, QueueItemId, Replacement,
     SettingsChange, TaskCard, ThinkingConfig,
 };
+
+/// A controller's answer to the permission request `request_id`: true once answered, false when
+/// no such request waits, an error when it waits on and the answer could not be filed.
+fn answer_permission(
+    permissions: &PermissionManager,
+    request_id: &str,
+    answer: PermissionAnswer,
+    by: Answerer,
+) -> Result<bool, ControlError> {
+    if permissions.answer_as(request_id, answer, by) {
+        return Ok(true);
+    }
+    match permissions.pending_request(request_id) {
+        Some(_) => Err(ControlError::Failed(PERMISSION_NOT_SAVED.to_owned())),
+        None => Ok(false),
+    }
+}
+
+/// Moves within a session's remote workspace, each resolved from where the workspace stands
+/// when it is asked, as `cd` resolves one.
+#[derive(Clone)]
+pub struct RemoteDirectories(Arc<StdMutex<RemoteWorkspaceState>>);
+
+impl RemoteDirectories {
+    /// The cursor the workspace stands at and the move to `path` from it, with the project
+    /// context the directory there holds.
+    pub async fn resolve(
+        &self,
+        path: &str,
+    ) -> Result<(WorkspaceCursor, RemoteDirectoryChange), String> {
+        let (workspace, stored_binding, features) = {
+            let state = self
+                .0
+                .lock()
+                .map_err(|_| "cd: remote workspace state is unavailable".to_owned())?;
+            (state.session.clone(), state.binding.clone(), state.features)
+        };
+        let path = DirectoryNavigation::new(path)
+            .map_err(|_| "cd: invalid remote workspace path".to_owned())?;
+        let service = workspace
+            .workspace()
+            .services()
+            .read
+            .as_ref()
+            .ok_or_else(|| "cd: remote directory resolution is unavailable".to_owned())?;
+        let resolved = service
+            .navigate_directory(workspace.binding(), workspace.cursor(), &path)
+            .await
+            .map_err(|_| "cd: remote directory could not be resolved".to_owned())?;
+        let display_path = resolved
+            .resource
+            .path
+            .as_ref()
+            .map(ToString::to_string)
+            .ok_or_else(|| "cd: remote directory response is invalid".to_owned())?;
+        let workspace = workspace
+            .with_cursor(resolved)
+            .map_err(|_| "cd: remote directory response is invalid or stale".to_owned())?;
+        let binding = stored_binding
+            .with_cursor(workspace.cursor().clone())
+            .map_err(|_| "cd: remote workspace identity changed".to_owned())?;
+        let context =
+            crate::remote_project_context::load_remote_project_context(&workspace, features)
+                .await
+                .map_err(|_| "cd: remote project context could not be refreshed".to_owned())?;
+        let previous = stored_binding
+            .cursor()
+            .ok_or("cd: remote cursor is unavailable")?
+            .clone();
+        Ok((
+            previous,
+            RemoteDirectoryChange {
+                workspace,
+                binding,
+                context,
+                display_path,
+            },
+        ))
+    }
+}
 
 pub struct InteractiveHandle {
     pub event_rx: NativeSubscription,
@@ -194,8 +275,8 @@ pub struct InteractiveHandle {
     pub(super) vacate_hook: Option<Arc<dyn VacateHook>>,
     /// See [`TabRuntime::submission_refusal`].
     pub(super) submission_refusal: Option<SubmissionRefusal>,
-    /// See [`TabRuntime::person_prompts`].
-    pub(super) person_prompts: Option<Sender<Option<Controller>>>,
+    /// Where the session reports to the tab that shows it, and to each link that joins it.
+    pub(super) tab_reports: TabReportChannels,
     /// Whether a tab drives the session, which then answers as the tab did: it refuses a
     /// system prompt or directory switch while a question waits, so the question stays
     /// answerable once, and its forks keep their item ids.
@@ -243,6 +324,21 @@ impl TaskControl for InteractiveHandle {
         };
         self.cancels
             .fence_task(tasks.task_control(target, operation))
+    }
+}
+
+impl InteractiveHandle {
+    /// Stops the command behind the gate [`TaskControl::task_control`] puts a kill behind.
+    fn shell_stop(&self, execution_id: String) -> Boxed<Result<(), ControlError>> {
+        let Some(tasks) = self.background.clone() else {
+            return Box::pin(async { Err(ControlError::Failed(TASK_UNAVAILABLE.into())) });
+        };
+        self.cancels.fence_task(async move {
+            tasks
+                .shells()
+                .cancel(&execution_id)
+                .map_err(ControlError::Failed)
+        })
     }
 }
 
@@ -314,6 +410,26 @@ impl SessionControl for InteractiveHandle {
                 let future = self.task_control(target, operation);
                 smol::spawn(async move {
                     reply.send(future.await);
+                })
+                .detach();
+            }
+            SessionRequest::ShellStop {
+                execution_id,
+                reply,
+            } => {
+                let stopping = self.shell_stop(execution_id);
+                smol::spawn(async move {
+                    reply.send(stopping.await);
+                })
+                .detach();
+            }
+            SessionRequest::ResumeInterrupted { reply } => {
+                let restored = self.restored.clone();
+                let resuming = self
+                    .cancels
+                    .fence_task(async move { restored.resume().map_err(ControlError::Failed) });
+                smol::spawn(async move {
+                    reply.send(resuming.await);
                 })
                 .detach();
             }
@@ -492,6 +608,7 @@ impl InteractiveHandle {
                     btw_prompt: Some(self.btw_prompt.load_full()),
                     subagent_history: Some(&self.shares.subagent_history),
                     permissions: Some(&self.permissions),
+                    profile: self.shares.settings.profile(),
                 }
                 .answer(query)
                 .ok_or(ControlError::Unsupported(capability)),
@@ -557,6 +674,17 @@ impl InteractiveHandle {
             } => {
                 reply.send(Ok(self.answers.answer_as(&request_id, payload, by)));
             }
+            SessionCommand::PermissionAnswer {
+                request_id,
+                answer,
+                by,
+                reply,
+            } => reply.send(answer_permission(
+                &self.permissions,
+                &request_id,
+                answer,
+                by,
+            )),
             SessionCommand::SetModel { spec, reply } => {
                 let selecting = self.select_model(&spec);
                 let keeping = self.keep_pick();
@@ -710,6 +838,11 @@ impl InteractiveHandle {
         self.work.workflow()
     }
 
+    /// Where the session reports to the tab that shows it, which each link to it follows too.
+    pub fn tab_reports(&self) -> &TabReportChannels {
+        &self.tab_reports
+    }
+
     /// The session's workflow and automation runtimes and the binding of its background tasks,
     /// which the session alone starts.
     pub fn runtimes(&self) -> SessionRuntimes {
@@ -752,6 +885,7 @@ impl InteractiveHandle {
             | UnsupportedControl::Fork
             | UnsupportedControl::Vacate
             | UnsupportedControl::ClientState
+            | UnsupportedControl::ClientSpend
             | UnsupportedControl::Query => true,
         };
         if supported {
@@ -860,10 +994,8 @@ impl InteractiveHandle {
                             run_id: next_run,
                         }),
                 };
-                if outcome.is_ok()
-                    && let Some(person_prompts) = &self.person_prompts
-                {
-                    let _ = person_prompts.try_send(prompter);
+                if outcome.is_ok() {
+                    self.tab_reports.person_prompts.publish(&prompter);
                 }
                 let outcome = match outcome {
                     Err(ControlError::Closed) => Ok(QueueOutcome::Refused(QueueRefusal::Closed)),
@@ -1052,7 +1184,7 @@ impl InteractiveHandle {
             restore_guard: None,
             vacate_hook: None,
             submission_refusal: None,
-            person_prompts: None,
+            tab_reports: TabReportChannels::default(),
             tab_driven: false,
             mode_route: Arc::default(),
             transition_tx,
@@ -1998,64 +2130,25 @@ impl InteractiveHandle {
         was_engaged
     }
 
+    /// How moves within the session's remote workspace resolve, `None` for a session on this
+    /// machine.
+    pub fn remote_directories(&self) -> Option<RemoteDirectories> {
+        self.remote_workspace.clone().map(RemoteDirectories)
+    }
+
     pub async fn change_remote_directory(&self, path: &str) -> Result<String, String> {
-        let state = self
-            .remote_workspace
-            .as_ref()
-            .ok_or_else(|| "cd: remote workspace is unavailable".to_owned())?;
-        let (workspace, stored_binding, features) = {
-            let state = state
-                .lock()
-                .map_err(|_| "cd: remote workspace state is unavailable".to_owned())?;
-            (state.session.clone(), state.binding.clone(), state.features)
-        };
-        let path = DirectoryNavigation::new(path)
-            .map_err(|_| "cd: invalid remote workspace path".to_owned())?;
-        let service = workspace
-            .workspace()
-            .services()
-            .read
-            .as_ref()
-            .ok_or_else(|| "cd: remote directory resolution is unavailable".to_owned())?;
-        let resolved = service
-            .navigate_directory(workspace.binding(), workspace.cursor(), &path)
-            .await
-            .map_err(|_| "cd: remote directory could not be resolved".to_owned())?;
-        let cwd = resolved
-            .resource
-            .path
-            .as_ref()
-            .map(ToString::to_string)
-            .ok_or_else(|| "cd: remote directory response is invalid".to_owned())?;
-        let workspace = workspace
-            .with_cursor(resolved)
-            .map_err(|_| "cd: remote directory response is invalid or stale".to_owned())?;
-        let binding = stored_binding
-            .with_cursor(workspace.cursor().clone())
-            .map_err(|_| "cd: remote workspace identity changed".to_owned())?;
-        let context =
-            match crate::remote_project_context::load_remote_project_context(&workspace, features)
-                .await
-            {
-                Ok(context) => context,
-                Err(_) => {
-                    return Err("cd: remote project context could not be refreshed".to_owned());
-                }
-            };
+        let (previous, change) = self
+            .remote_directories()
+            .ok_or_else(|| "cd: remote workspace is unavailable".to_owned())?
+            .resolve(path)
+            .await?;
+        let cwd = change.display_path.clone();
         let (reply, response) = ControlReply::channel();
         self.request(
             SessionCommand::Transition {
                 transition: Transition::Rebind(Box::new(WorkspaceRebindTarget::Remote {
-                    previous: stored_binding
-                        .cursor()
-                        .ok_or("cd: remote cursor is unavailable")?
-                        .clone(),
-                    change: Box::new(RemoteDirectoryChange {
-                        workspace,
-                        binding,
-                        context,
-                        display_path: cwd.clone(),
-                    }),
+                    previous,
+                    change: Box::new(change),
                 })),
                 reply,
             }
@@ -2471,9 +2564,36 @@ mod tests {
         assert!(cancel.is_empty());
     }
 
-    #[test_case(TaskOperation::Kill; "kill")]
-    #[test_case(TaskOperation::Promote; "promote")]
-    fn task_control_without_background_runtime_fails_as_the_tui_does(operation: TaskOperation) {
+    type TaskAsk = fn(&InteractiveHandle, TaskTarget) -> Boxed<Result<(), ControlError>>;
+
+    fn asked_task(
+        handle: &InteractiveHandle,
+        target: TaskTarget,
+        operation: TaskOperation,
+    ) -> Boxed<Result<(), ControlError>> {
+        let asked = handle.task_control(target, operation);
+        Box::pin(async move { asked.await.map(drop) })
+    }
+
+    fn kill(handle: &InteractiveHandle, target: TaskTarget) -> Boxed<Result<(), ControlError>> {
+        asked_task(handle, target, TaskOperation::Kill)
+    }
+
+    fn promote(handle: &InteractiveHandle, target: TaskTarget) -> Boxed<Result<(), ControlError>> {
+        asked_task(handle, target, TaskOperation::Promote)
+    }
+
+    fn stop_shell(
+        handle: &InteractiveHandle,
+        target: TaskTarget,
+    ) -> Boxed<Result<(), ControlError>> {
+        handle.shell_stop(target.task_id)
+    }
+
+    #[test_case(kill; "kill")]
+    #[test_case(promote; "promote")]
+    #[test_case(stop_shell; "shell_stop")]
+    fn task_control_without_background_runtime_fails_as_the_tui_does(ask: TaskAsk) {
         let (_temp, handle, cancel) = control_handle();
         let target = TaskTarget {
             task_id: CONTROL_TASK_ID.into(),
@@ -2481,10 +2601,53 @@ mod tests {
             generation: CONTROL_RUN_ID,
         };
         assert!(matches!(
-            smol::block_on(handle.task_control(target, operation)),
+            smol::block_on(ask(&handle, target)),
             Err(ControlError::Failed(message)) if message == TASK_UNAVAILABLE
         ));
         assert!(cancel.is_empty());
+    }
+
+    /// A shell stop needs what a task's kill needs: a front end that cannot control tasks
+    /// refuses both.
+    #[test]
+    fn a_shell_stop_takes_the_capability_a_kill_takes() {
+        let (kill_reply, _) = ControlReply::channel();
+        let (stop_reply, _) = ControlReply::channel();
+        let kill = SessionRequest::Task {
+            target: TaskTarget {
+                task_id: CONTROL_TASK_ID.into(),
+                invocation_id: CONTROL_TASK_ID.into(),
+                generation: CONTROL_RUN_ID,
+            },
+            operation: TaskOperation::Kill,
+            reply: kill_reply,
+        };
+        let stop = SessionRequest::ShellStop {
+            execution_id: CONTROL_TASK_ID.into(),
+            reply: stop_reply,
+        };
+        assert_eq!(stop.capability(), kill.capability());
+    }
+
+    /// Resuming what a reopening cut off restarts tasks: a front end that cannot kill one cannot
+    /// resume them either.
+    #[test]
+    fn a_resume_of_interrupted_work_takes_the_capability_a_kill_takes() {
+        let (kill_reply, _) = ControlReply::channel();
+        let (resume_reply, _) = ControlReply::channel();
+        let kill = SessionRequest::Task {
+            target: TaskTarget {
+                task_id: CONTROL_TASK_ID.into(),
+                invocation_id: CONTROL_TASK_ID.into(),
+                generation: CONTROL_RUN_ID,
+            },
+            operation: TaskOperation::Kill,
+            reply: kill_reply,
+        };
+        let resume = SessionRequest::ResumeInterrupted {
+            reply: resume_reply,
+        };
+        assert_eq!(resume.capability(), kill.capability());
     }
 
     /// A task request asked before the session stopped, started a run or opened a boundary is
@@ -2493,6 +2656,12 @@ mod tests {
     #[test_case(|cancels| drop(cancels.arm(CONTROL_RUN_ID)); "started_a_run")]
     #[test_case(|cancels| { cancels.open_boundary(); }; "opened_a_boundary")]
     fn a_task_request_after_the_session_stopped_is_stale(move_on: fn(&Arc<RunCancels>)) {
+        for ask in [kill as TaskAsk, stop_shell] {
+            a_request_asked_before_the_move_is_stale(ask, move_on);
+        }
+    }
+
+    fn a_request_asked_before_the_move_is_stale(ask: TaskAsk, move_on: fn(&Arc<RunCancels>)) {
         let (temp, mut handle, _cancel) = control_handle();
         let tasks = smol::block_on(BackgroundTasks::spawn(
             StateDir::from_path(temp.path().to_path_buf()),
@@ -2505,8 +2674,8 @@ mod tests {
             invocation_id: CONTROL_TASK_ID.into(),
             generation: tasks.generation(),
         };
-        let unmoved = smol::block_on(handle.task_control(target.clone(), TaskOperation::Kill));
-        let asked = handle.task_control(target, TaskOperation::Kill);
+        let unmoved = smol::block_on(ask(&handle, target.clone()));
+        let asked = ask(&handle, target);
         move_on(&handle.cancels);
 
         assert!(matches!(

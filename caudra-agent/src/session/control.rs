@@ -32,6 +32,7 @@ use crate::agent::aside::{AsideQuestion, AsideReply, catch_up_question};
 use crate::automation::handle::AutomationHandle;
 use crate::background::{BackgroundTasks, MAX_REQUEST_BYTES};
 use crate::headless::{GuideError, RewindError, TitleError};
+use crate::permissions::PermissionAnswer;
 use crate::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
 use crate::remote_project_context::RemoteProjectContext;
 use crate::session::changes::RestoreReport;
@@ -49,6 +50,8 @@ use crate::{
 
 /// Why a session whose worktree a removal holds takes no new prompt.
 pub const BEING_REMOVED: &str = "The worktree this session works in is being removed";
+/// Why a request to a session on another host ended without its outcome.
+pub const OUTCOME_UNKNOWN: &str = "The connection to the session's host dropped before the host answered, so the request may or may not have run";
 /// Why a prompt with nothing to send is refused.
 pub const EMPTY_PROMPT_ERR: &str = "prompt is empty";
 /// Why a prompt is refused that plans for another target than the session's.
@@ -173,6 +176,8 @@ pub enum UnsupportedControl {
     Vacate,
     #[error("save a controller's draft and unsent work")]
     ClientState,
+    #[error("count a controller's side spend as the session's")]
+    ClientSpend,
     #[error("read what the session's runtime holds")]
     Query,
 }
@@ -216,6 +221,10 @@ pub enum ControlError {
     StaleQueue { expected: u64, actual: u64 },
     #[error("Queued prompt {id} is being edited")]
     QueueEditing { id: QueueItemId },
+    /// The host never answered operation `op` before its link dropped, so the request may have
+    /// run there or not. Nothing sends it again.
+    #[error("{OUTCOME_UNKNOWN} (operation {op})")]
+    OutcomeUnknown { op: u64 },
     #[error("{0}")]
     Failed(String),
     #[error(transparent)]
@@ -586,8 +595,9 @@ pub enum AsidePrompt {
     /// the conversation to catch up on.
     CatchUp(AsideAsk),
     /// A question about the question form waiting on an answer, asked in a
-    /// thread of its own with `context`, the form as it stands. Only the
-    /// session's own front end shows the form, so only it asks one.
+    /// thread of its own with `context`, the form as it stands. Only a front
+    /// end that shows the form asks one: the session's own, or a native
+    /// client across a link, which mirrors it.
     Clarify {
         ask: AsideAsk,
         context: String,
@@ -616,8 +626,6 @@ pub enum AsideRefusal {
     Unreadable(String),
     /// A catch-up over a conversation that holds no prompt yet.
     NothingToCatchUp,
-    /// A controller asked what only the session's own front end asks.
-    FrontEndOnly,
 }
 
 pub enum AsideRequest {
@@ -922,6 +930,14 @@ pub enum SessionCommand {
         by: Answerer,
         reply: ControlReply<bool>,
     },
+    /// Answers the permission request `request_id` names. False when no such request waits,
+    /// an error when it waits on and the answer could not be filed.
+    PermissionAnswer {
+        request_id: String,
+        answer: PermissionAnswer,
+        by: Answerer,
+        reply: ControlReply<bool>,
+    },
     ReloadSettings {
         settings: Box<SessionSettings>,
         reply: ControlReply<()>,
@@ -1048,6 +1064,16 @@ pub enum SessionRequest {
         target: TaskTarget,
         operation: TaskOperation,
         reply: ControlReply<TaskCard>,
+    },
+    /// Stops one foreground shell command and nothing else, under the gate a task's kill takes.
+    ShellStop {
+        execution_id: String,
+        reply: ControlReply<()>,
+    },
+    /// Resumes what the session's reopening found cut off and left to a tab's `/continue`,
+    /// under the gate a task's kill takes.
+    ResumeInterrupted {
+        reply: ControlReply<()>,
     },
     Workflow {
         request: WorkflowRequest,
@@ -1202,12 +1228,13 @@ impl SessionCommand {
             Self::Run { command, .. } => command.capability(),
             Self::CancelRun { .. } => UnsupportedControl::CancelRun,
             Self::SetTitle { .. } => UnsupportedControl::Title,
-            Self::Answer { .. } => UnsupportedControl::Answer,
+            Self::Answer { .. } | Self::PermissionAnswer { .. } => UnsupportedControl::Answer,
             Self::ReloadSettings { .. } => UnsupportedControl::ReloadSettings,
             Self::Mcp { .. } => UnsupportedControl::Mcp,
             Self::AutomationSignal { .. } => UnsupportedControl::Automation,
             Self::Vacate { .. } => UnsupportedControl::Vacate,
-            Self::SaveClientState { .. } | Self::ClientSpend(_) => UnsupportedControl::ClientState,
+            Self::SaveClientState { .. } => UnsupportedControl::ClientState,
+            Self::ClientSpend(_) => UnsupportedControl::ClientSpend,
             Self::Query { .. } => UnsupportedControl::Query,
         }
     }
@@ -1242,7 +1269,9 @@ impl SessionCommand {
             | Self::AutomationSignal { reply, .. }
             | Self::Vacate { reply, .. }
             | Self::SaveClientState { reply, .. } => reply.send(Err(error)),
-            Self::Answer { reply, .. } | Self::RunLearner { reply } => reply.send(Err(error)),
+            Self::Answer { reply, .. }
+            | Self::PermissionAnswer { reply, .. }
+            | Self::RunLearner { reply } => reply.send(Err(error)),
             Self::Query { reply, .. } => reply.send(Err(error)),
             Self::ClientSpend(_) => {}
         }
@@ -1268,7 +1297,9 @@ impl SessionRequest {
     pub fn capability(&self) -> UnsupportedControl {
         match self {
             Self::Command(command) => command.capability(),
-            Self::Task { .. } => UnsupportedControl::Tasks,
+            Self::Task { .. } | Self::ShellStop { .. } | Self::ResumeInterrupted { .. } => {
+                UnsupportedControl::Tasks
+            }
             Self::Workflow { .. } => UnsupportedControl::Workflow,
             Self::Automation { .. } => UnsupportedControl::Automation,
         }
@@ -1278,6 +1309,9 @@ impl SessionRequest {
         match self {
             Self::Command(command) => command.reject(error),
             Self::Task { reply, .. } => reply.send(Err(error)),
+            Self::ShellStop { reply, .. } | Self::ResumeInterrupted { reply } => {
+                reply.send(Err(error))
+            }
             Self::Workflow { reply, .. } => reply.send(Err(error)),
             Self::Automation { reply, .. } => reply.send(Err(error)),
         }
@@ -1399,6 +1433,7 @@ impl SessionControl for SessionController {
     }
 }
 
+#[derive(Clone)]
 pub struct QueuedMessage {
     pub text: String,
     pub images: Vec<ImageSource>,

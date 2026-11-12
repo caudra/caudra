@@ -9,6 +9,7 @@ use super::sidecars::{BtwPrompt, ToolsPreviewSource};
 use crate::AgentMode;
 use crate::context::{ContextKey, ContextSnapshot, ContextStore, RequestPrefix};
 use crate::permissions::{PermissionManager, PermissionRequest};
+use crate::prompt::profile::SystemPromptProfile;
 use crate::subagent_history::{SubagentHistorySnapshot, SubagentHistoryStore};
 
 /// What a read answered, with the revision of the source it read.
@@ -74,18 +75,24 @@ pub enum QueryAnswer {
     PendingRequest(Option<Box<PermissionRequest>>),
 }
 
-/// The prefix a side question continues: the task's own, or the main conversation's prompt.
+/// The prefix a side question continues: the task's own, or the main conversation's prompt,
+/// `edited` while the session's profile builds another prompt than it now.
 #[derive(Clone)]
 pub enum BoundPrefix {
     Task(Arc<RequestPrefix>),
-    Main(Arc<BtwPrompt>),
+    Main {
+        prompt: Arc<BtwPrompt>,
+        edited: bool,
+    },
 }
 
 /// The prefix a side question over `task` would continue: the task's own while the store
-/// keeps it, else the main conversation's prompt. Its revision counts both sources' writes.
+/// keeps it, else the main conversation's prompt, weighed against `profile`, the session's
+/// own. Its revision counts both sources' writes.
 pub fn bound_prefix(
     context: Option<&ContextStore>,
     main: Option<Arc<BtwPrompt>>,
+    profile: Option<&SystemPromptProfile>,
     task: Option<&str>,
 ) -> Option<Revisioned<BoundPrefix>> {
     let task = task
@@ -95,7 +102,13 @@ pub fn bound_prefix(
         + main.as_ref().map_or(0, |main| main.revision);
     let value = match task.and_then(|task| task.value) {
         Some(prefix) => BoundPrefix::Task(prefix),
-        None => BoundPrefix::Main(main?),
+        None => {
+            let prompt = main?;
+            BoundPrefix::Main {
+                edited: prompt.outdated_by(profile),
+                prompt,
+            }
+        }
     };
     Some(Revisioned { revision, value })
 }
@@ -109,6 +122,8 @@ pub struct QuerySources<'a> {
     pub btw_prompt: Option<Arc<BtwPrompt>>,
     pub subagent_history: Option<&'a SubagentHistoryStore>,
     pub permissions: Option<&'a PermissionManager>,
+    /// The profile the session builds its prompt from now.
+    pub profile: Option<Arc<SystemPromptProfile>>,
 }
 
 impl QuerySources<'_> {
@@ -139,10 +154,13 @@ impl QuerySources<'_> {
                     value: QueryAnswer::SubagentHistory(snapshot),
                 }
             }
-            SessionQuery::RequestPrefix(task) => {
-                bound_prefix(self.context, self.btw_prompt, task.as_deref())?
-                    .map(QueryAnswer::RequestPrefix)
-            }
+            SessionQuery::RequestPrefix(task) => bound_prefix(
+                self.context,
+                self.btw_prompt,
+                self.profile.as_deref(),
+                task.as_deref(),
+            )?
+            .map(QueryAnswer::RequestPrefix),
             SessionQuery::PendingRequest(request_id) => self
                 .permissions?
                 .pending_request_at(&request_id)

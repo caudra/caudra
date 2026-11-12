@@ -16,6 +16,7 @@ use caudra_config::{Feature, ModelPolicy, SnapshotsConfig};
 use caudra_providers::model::Model;
 use caudra_providers::provider::{self, Provider};
 use caudra_providers::{CacheKey, Message, RequestOptions, Timeouts, TokenUsage};
+use caudra_storage::StateDir;
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
@@ -34,18 +35,18 @@ use super::{
     InteractiveRun, InteractiveStartError, LOCAL_CD_BUSY, LOCAL_CD_REVERT_PENDING, Live, LiveMeta,
     LiveModel, McpStart, OwedRuntimes, PERSIST_FAILED, PendingAutomations, PlanHandoff,
     PreparedInteractive, RECOVERED_WAKES, RESTORE_FAILED, RemoteEnvironment, RemoteWorkspaceState,
-    RevertAction, RewindError, RunEndHold, RunStarts, SESSION_DATABASE_UNAVAILABLE, SavedRun,
-    Saving, SdkAutomations, Selected, SelectionNews, SessionChoices, SessionShares, SessionStore,
-    SessionSwaps, SwapLedger, SwapsEnded, TaskConversations, TaskRestarter, TransitionRequest,
-    WorkStop, acknowledge_workflow_messages, adopt_mode, announce_goal, announce_host,
-    automatic_input, cancel_on_stop, cancel_session_run, completion_messages,
-    count_autopilot_continuation, goal_kickoff_input, implement_message, lock_selected,
-    messaging_eligible, owe_save, peer_name, prepare_background_transition,
+    RestartSelection, RevertAction, RewindError, RunEndHold, RunStarts,
+    SESSION_DATABASE_UNAVAILABLE, SavedRun, Saving, SdkAutomations, Selected, SelectionNews,
+    SessionChoices, SessionShares, SessionStore, SessionSwaps, SwapLedger, SwapsEnded,
+    TaskConversations, TaskRestarter, TransitionRequest, WorkStop, acknowledge_workflow_messages,
+    adopt_mode, announce_goal, announce_host, automatic_input, cancel_on_stop, cancel_session_run,
+    completion_messages, count_autopilot_continuation, goal_kickoff_input, implement_message,
+    lock_selected, messaging_eligible, owe_save, peer_name, prepare_background_transition,
     publish_stored_permissions, record_aside_spend, record_keeper, record_plan,
     record_subagent_autopilot_spend, record_subagent_goal_usage, resting_continuation,
-    restored_cost, routed_mode, serve_host_events, session_permissions, session_save,
-    session_title, session_vars, settle_saved_delivery, start_background, start_interrupted,
-    store_run, stored_selection, until_due,
+    restored_cost, resume_choice, routed_mode, serve_host_events, session_permissions,
+    session_save, session_title, session_vars, settle_saved_delivery, start_background,
+    start_interrupted, store_run, stored_selection, until_due,
 };
 #[cfg(debug_assertions)]
 use super::{PickHold, Refusable, refused};
@@ -65,6 +66,7 @@ use crate::code::render::RenderHost;
 use crate::code::resume as interrupted_code;
 use crate::context::{ContextKey, ContextStore};
 use crate::memory::compactor::Ledger;
+use crate::native::TabReportChannels;
 use crate::peers::{PeerDescriptor, PeerSession, WORK_POLL};
 use crate::permissions::PermissionManager;
 use crate::prompt::profile::BUILTIN_PROFILE_NAME;
@@ -168,7 +170,7 @@ fn adopt_conversation_route(
 /// The plan a run nobody prompted plans in: the one a tab named last, else the one the record
 /// binds. A tab that named none yet plans in the one it opened on, which an older record names
 /// by its path alone. A tab opens on none when that local file is gone.
-async fn unprompted_plan(
+pub(super) async fn unprompted_plan(
     route: &InteractiveModeRoute,
     store: &Mutex<Option<SessionStore>>,
 ) -> Option<PlanTarget> {
@@ -185,6 +187,60 @@ async fn unprompted_plan(
         })
     } else {
         meta.plan_target.as_ref().map(PlanTarget::from)
+    }
+}
+
+/// The model work the session starts outside a turn runs on: the one `slot` names when a client
+/// that hands over its model slot routes it, else the session's live model.
+fn work_model(
+    live_model: &Arc<ArcSwap<LiveModel>>,
+    tab_routes: bool,
+    slot: &Arc<ArcSwap<ModelSlot>>,
+) -> ModelResolver {
+    if tab_routes {
+        return slot_resolver(slot);
+    }
+    let live_model = Arc::clone(live_model);
+    Arc::new(move || {
+        let live = live_model.load();
+        (Arc::clone(&live.0), Arc::clone(&live.1))
+    })
+}
+
+/// The host the session restarts cut-off work on when no tab built it one: its tools, MCP and
+/// instructions, in `mode`.
+fn restart_host(
+    assembler: &TurnAssembler,
+    model: ModelResolver,
+    answers: &Arc<AnswerBroker>,
+    mode: ModeResolver,
+) -> WorkflowHostContext {
+    WorkflowHostContext::from_agent_params(
+        assembler.base(),
+        HostExtras {
+            mcp: assembler.mcp().cloned(),
+            loaded_instructions: assembler.loaded_instructions().clone(),
+            answers: Some(Arc::clone(answers)),
+        },
+        model,
+        mode,
+        Arc::clone(&assembler.base().subagent_cancels),
+    )
+}
+
+fn task_restarter(
+    background: &BackgroundTasks,
+    host: WorkflowHostContext,
+    agent_tx: &Sender<Envelope>,
+    state_dir: &StateDir,
+    selection: Option<RestartSelection>,
+) -> TaskRestarter {
+    TaskRestarter {
+        background: background.clone(),
+        host,
+        events: EventSender::new(agent_tx.clone(), BACKGROUND_EVENT_RUN_ID),
+        state_dir: state_dir.clone(),
+        selection,
     }
 }
 
@@ -444,16 +500,7 @@ pub(super) async fn spawn_prepared_session(
     let tab_routes = params.tab.model.is_some();
     let live_resolver = {
         let live_model = Arc::clone(&live_model);
-        move |slot: &Arc<ArcSwap<ModelSlot>>| -> ModelResolver {
-            if tab_routes {
-                return slot_resolver(slot);
-            }
-            let live_model = Arc::clone(&live_model);
-            Arc::new(move || {
-                let live = live_model.load();
-                (Arc::clone(&live.0), Arc::clone(&live.1))
-            })
-        }
+        move |slot: &Arc<ArcSwap<ModelSlot>>| work_model(&live_model, tab_routes, slot)
     };
     let store_cwd = store.session.cwd.clone();
     let host_writer = Arc::downgrade(&store.writer);
@@ -735,21 +782,14 @@ pub(super) async fn spawn_prepared_session(
     }
     let (held, interrupted) = match interruption {
         Some(interruption) => {
-            let restarter = background.as_ref().map(|background| TaskRestarter {
-                background: background.clone(),
-                host: WorkflowHostContext::from_agent_params(
-                    assembler.base(),
-                    HostExtras {
-                        mcp: mcp.clone(),
-                        loaded_instructions: assembler.loaded_instructions().clone(),
-                        answers: Some(Arc::clone(&answer_rx)),
-                    },
+            let restarter = background.as_ref().map(|background| {
+                let host = restart_host(
+                    &assembler,
                     live_resolver(assembler.effective_model_slot()),
+                    &answer_rx,
                     routed_mode(&mode_route, Arc::new(|| AgentMode::Build)),
-                    Arc::clone(&assembler.base().subagent_cancels),
-                ),
-                events: EventSender::new(agent_tx.clone(), BACKGROUND_EVENT_RUN_ID),
-                state_dir: state_dir.clone(),
+                );
+                task_restarter(background, host, &agent_tx, &state_dir, None)
             });
             let (held, notice) = start_interrupted(
                 &interruption,
@@ -758,6 +798,8 @@ pub(super) async fn spawn_prepared_session(
                 held_wakes.suppressed(),
                 params.tab.handed_resume,
             );
+            let choice = resume_choice(&interruption, &params.config, held_wakes.suppressed());
+            restored_interruption.reopen(interruption.reopened(choice), interruption);
             (held, HeldNotice::new(notice))
         }
         None => (None, HeldNotice::default()),
@@ -843,7 +885,7 @@ pub(super) async fn spawn_prepared_session(
         path_locks: Arc::clone(&assembler.base().path_locks),
         mailbox: assembler.base().mailbox.clone(),
         learner,
-        task_host,
+        task_host: task_host.clone(),
         swaps: SessionSwaps::new(transition_tx.clone(), live_mcp.clone()),
         peer: peer.clone(),
         settings,
@@ -852,6 +894,11 @@ pub(super) async fn spawn_prepared_session(
         #[cfg(debug_assertions)]
         asides: Some(aside.clone()),
     };
+    let tab_reports = TabReportChannels::of(
+        &params.tab,
+        Arc::clone(&shares.stop_latch),
+        restored_interruption.clone(),
+    );
     let owed = OwedRuntimes {
         background_enabled,
         state_dir: state_dir.clone(),
@@ -1102,6 +1149,7 @@ pub(super) async fn spawn_prepared_session(
                 store,
                 subagent_cancels,
                 swap_ledger,
+                task_host,
                 transition_rx,
                 wait_fallback,
                 work,
@@ -1170,7 +1218,7 @@ pub(super) async fn spawn_prepared_session(
         restore_guard: params.tab.restore_guard.clone(),
         vacate_hook: params.tab.vacate_hook.clone(),
         submission_refusal: host_submission_refusal,
-        person_prompts: params.tab.person_prompts.clone(),
+        tab_reports,
         tab_driven: tab_routes,
         mode_route,
         transition_tx,
@@ -1345,6 +1393,8 @@ struct RunLoop<StartAt> {
     store: Arc<Mutex<Option<SessionStore>>>,
     subagent_cancels: Arc<CancelMap<String>>,
     swap_ledger: Arc<SwapLedger>,
+    /// What the tab's task continuations start on, which a tab's resume restarts work on too.
+    task_host: Option<Arc<WorkflowHostContext>>,
     transition_rx: Receiver<TransitionRequest>,
     wait_fallback: Option<(ModeResolver, bool)>,
     work: SessionRuntimes,
@@ -1638,6 +1688,9 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             queue_rx,
             goal_gate,
             client_automations,
+            answer_rx,
+            agent_tx,
+            assembler,
             automation_rewake,
             automation_wake_rx,
             automations,
@@ -1655,17 +1708,22 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             held_wakes,
             #[cfg(test)]
             idle_watch,
+            live_model,
             mailbox,
             mode_route,
+            owed,
+            params,
             peer,
             #[cfg(debug_assertions)]
             pick_hold,
             plan_handoff,
             queue_tx,
             resumed_checkin,
+            selected,
             session_queue,
             store,
             subagent_cancels,
+            task_host,
             transition_rx,
             wait_fallback,
             work_stop,
@@ -1897,9 +1955,49 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             }
         };
         let resume = async {
-            if !held_resume.resume_owed() {
-                return futures_lite::future::pending().await;
-            }
+            // A tab's resume restarts the work as the host's tab does: on the session's
+            // background tasks and task host as they are now, in its mode, reasoning and plan.
+            held_resume
+                .owed(|| {
+                    let host = match task_host {
+                        Some(host) => WorkflowHostContext::clone(host),
+                        None => restart_host(
+                            assembler,
+                            work_model(
+                                live_model,
+                                params.tab.model.is_some(),
+                                assembler.effective_model_slot(),
+                            ),
+                            answer_rx,
+                            Arc::new({
+                                let mode = assembler.shared_mode();
+                                move || AgentMode::clone(&mode.load())
+                            }),
+                        ),
+                    };
+                    let opts = {
+                        let selected = lock_selected(selected);
+                        RequestOptions {
+                            thinking: selected.reasoning.thinking.clone(),
+                            fast: selected.reasoning.fast,
+                            ..RequestOptions::default()
+                        }
+                    };
+                    let selection = RestartSelection {
+                        opts,
+                        route: Arc::clone(mode_route),
+                        store: Arc::downgrade(store),
+                        workflow: workflow.clone(),
+                    };
+                    Some(task_restarter(
+                        background.as_ref()?,
+                        host,
+                        agent_tx,
+                        &owed.state_dir,
+                        Some(selection),
+                    ))
+                })
+                .await;
             until_due(
                 resume_due,
                 goal_deferral,
@@ -2276,7 +2374,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 .await;
             }
             Err(error) => {
-                owe_save(retry, &error, work_stop.reports.as_ref());
+                owe_save(retry, &error, &work_stop.reports);
                 *owed_save = Some((owed_run, owed_workflow));
             }
         }
@@ -3187,6 +3285,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         }
         input.preamble.extend(workflow_delivery.iter().cloned());
         let closes_interruption = run_notice.close();
+        held_resume.supersede();
         let resumed = held_resume.take_reminder().is_some_and(|(nudge, resume)| {
             input.preamble.insert(0, nudge);
             input.resume |= resume;
@@ -3468,7 +3567,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 let _ = EventSender::new(raw_tx.clone(), *run_id).send(AgentEvent::Error {
                     message: format!("{PERSIST_FAILED}: {error}"),
                 });
-                owe_save(retry, &error.to_string(), work_stop.reports.as_ref());
+                owe_save(retry, &error.to_string(), &work_stop.reports);
             }
             saved = Some(stored.is_ok());
         }
@@ -3589,6 +3688,8 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::subagent::BUILD_FROM_READ_ONLY;
+    use crate::restart::{NOTHING_AWAITS_RESUME, ResumeOffer};
     use crate::session::control::QueueControl;
 
     use std::collections::HashMap;
@@ -3677,8 +3778,6 @@ mod tests {
         ScriptRunner, install,
     };
     use crate::context::ContextReadiness;
-    #[cfg(debug_assertions)]
-    use crate::headless::Refuse;
     use crate::headless::params::TabRuntime;
     use crate::headless::test_support::{
         ANSWER, ARM_ALWAYS, ARMED_TRIGGER, ASIDE_QUESTION, AUTOMATION_MESSAGE, AutomatedSession,
@@ -3707,6 +3806,8 @@ mod tests {
         told, tool_done, transition, trust_and_start, turn_events, turn_run_id, unoffered_call,
         user_texts, vacate_async, wait_for_run, wait_for_turn, within,
     };
+    #[cfg(debug_assertions)]
+    use crate::headless::{Broadcast, Refuse};
     use crate::headless::{SessionStore, SubmissionRefusal, Submitting, stored_mode};
     use crate::mcp::start_with_config;
     use crate::peers::PeerHost;
@@ -5196,6 +5297,7 @@ mod tests {
 
     const LEFT_FOR_A_PROMPT: &str =
         "without automatic resuming, what was cut off waits for a client's prompt";
+    const PROMPT_ENDS_OFFER: &str = "a client's prompt must end the resume a tab offers";
 
     const STOP_HOLDS_WAKES: &str = "a stop must hold wakes and save why, at rest or mid-run";
 
@@ -5440,6 +5542,37 @@ mod tests {
         });
     }
 
+    /// Under `ask` a tab that resumes nothing itself has the session resume the cut-off turn:
+    /// one run, which a second ask, from another tab, does not repeat.
+    #[test]
+    fn an_interrupted_turn_a_tab_asks_the_session_to_resume_runs_once() {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                history: vec![Message::user(PROMPT.into())],
+                resume_interrupted: ResumeInterrupted::Ask,
+                ..WorkflowSession::new(false)
+            };
+            store_interrupted(&session);
+            let handle = session.spawn_session(false, None, true).await;
+            handle.restored.resume().unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            handle.restored.resume().unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
+            let (open, _) = handle.interrupted.read(false);
+            shutdown_interactive(handle).await;
+
+            assert_eq!(runs, [true, false], "{RESUMED_ONCE}");
+            assert!(!open, "{RESUMED_ONCE}");
+            assert_eq!(
+                session.provider.requests.lock().unwrap().len(),
+                2,
+                "{RESUMED_ONCE}"
+            );
+        });
+    }
+
     /// With no person to ask, `ask` and `off` leave what was cut off open
     /// until a client's prompt starts a run.
     #[test_case(ResumeInterrupted::Ask ; "ask")]
@@ -5469,6 +5602,127 @@ mod tests {
                 "{LEFT_FOR_A_PROMPT}"
             );
             assert!(open_before && !open_after, "{LEFT_FOR_A_PROMPT}");
+        });
+    }
+
+    #[test]
+    fn a_prompt_before_any_resume_ends_the_resume_tabs_offer() {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                history: vec![Message::user(PROMPT.into())],
+                resume_interrupted: ResumeInterrupted::Ask,
+                ..WorkflowSession::new(false)
+            };
+            store_interrupted(&session);
+            let handle = session.spawn_session(false, None, true).await;
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            let offer = handle.restored.resume_offer();
+            let asked = handle.restored.resume();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(offer, ResumeOffer::Superseded, "{PROMPT_ENDS_OFFER}");
+            assert_eq!(
+                asked,
+                Err(NOTHING_AWAITS_RESUME.to_owned()),
+                "{PROMPT_ENDS_OFFER}"
+            );
+            assert_eq!(
+                session.provider.user_prompts(),
+                [SECOND_PROMPT],
+                "{PROMPT_ENDS_OFFER}"
+            );
+        });
+    }
+
+    const CUT_OFF_TASK: &str = "cut-off-task";
+
+    const PLAN_FILE: &str = "plan.md";
+
+    const FALLBACK_REFUSED: &str = "a session no tab built a task host for must restart a resumed task in its own mode and plan, refused in plan mode as a tab's task host refuses it";
+
+    /// A build task of the main chat a shutdown cut off while it ran.
+    fn cut_off_task(store: &mut SessionStore) {
+        store.save().unwrap();
+        let transcript = serde_json::json!([Message::user(PROMPT.into())]).to_string();
+        SessionDatabase::open(&store.dir)
+            .unwrap()
+            .save_background_task_runtime(
+                session_id(),
+                &TaskRecord {
+                    payload: Default::default(),
+                    owner: Default::default(),
+                    created_at: 1,
+                    updated_at: 1,
+                    sequence: 1,
+                    task_id: CUT_OFF_TASK.into(),
+                    invocation_id: CUT_OFF_TASK.into(),
+                    root_call_id: CUT_OFF_TASK.into(),
+                    generation: 1,
+                    state: "running".into(),
+                    background: true,
+                    receipt_accepted: true,
+                    mode: "build".into(),
+                    request: serde_json::json!({"call_id": CUT_OFF_TASK, "label": CUT_OFF_TASK, "prompt": PROMPT}),
+                    outcome: None,
+                    output_ref: None,
+                    spec: serde_json::json!({}),
+                    events: Vec::new(),
+                },
+                &TranscriptWrite::Save(StoredTranscript::new(&transcript).unwrap()),
+                &RuntimeRetry::new(None, &|| false),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_resume_without_a_tab_task_host_restarts_in_the_sessions_mode_and_plan() {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                resume_interrupted: ResumeInterrupted::Ask,
+                seed_store: Some(cut_off_task),
+                ..WorkflowSession::new(false)
+            };
+            let handle = session.spawn_session(false, None, true).await;
+            let planning = AgentMode::Plan(session.project.join(PLAN_FILE));
+            handle
+                .shares()
+                .execution_mode
+                .store(Arc::new(planning.clone()));
+            let background = handle.background.clone().expect(FALLBACK_REFUSED);
+            handle.restored.resume().unwrap();
+            let restarts = within(FALLBACK_REFUSED, async {
+                loop {
+                    let restarts = background.restarts_seen();
+                    if !restarts.is_empty() {
+                        return restarts;
+                    }
+                    smol::future::yield_now().await;
+                }
+            })
+            .await;
+            let built_host = handle.task_host().is_some();
+            shutdown_interactive(handle).await;
+
+            assert!(!built_host, "{FALLBACK_REFUSED}");
+            let [restart] = restarts.as_slice() else {
+                panic!("{FALLBACK_REFUSED}: {restarts:?}");
+            };
+            assert_eq!(
+                (
+                    &restart.task_id,
+                    &restart.mode,
+                    &restart.plan,
+                    &restart.refusal
+                ),
+                (
+                    &CUT_OFF_TASK.to_owned(),
+                    &planning,
+                    &planning.plan_target(),
+                    &Some(BUILD_FROM_READ_ONLY.to_owned()),
+                ),
+                "{FALLBACK_REFUSED}"
+            );
         });
     }
 
@@ -6400,8 +6654,7 @@ mod tests {
     fn a_controller_prompt_tells_the_tab(text: &str, stop_failed: bool) -> bool {
         let (_temp, mut handle, _cancel) = control_handle();
         let _queue = handle.take_queue();
-        let (prompted, person_prompts) = flume::bounded(1);
-        handle.person_prompts = Some(prompted);
+        let person_prompts = handle.tab_reports.person_prompts.subscribe();
         if stop_failed {
             let latch = StopLatch::default();
             latch.settle_for_test(false);
@@ -7529,37 +7782,37 @@ mod tests {
     }
 
     /// A question about the waiting form asks in a thread of its own, with
-    /// the form, and only the session's own front end asks one.
-    #[test]
-    fn a_clarification_asks_in_a_thread_of_its_own() {
+    /// the form, from the session's own front end or from a native client
+    /// that mirrors the form across a link (R-V1AMEND: a controller's was
+    /// refused before).
+    #[test_case(false ; "from_the_front_end")]
+    #[test_case(true ; "from_a_native_client")]
+    fn a_clarification_asks_in_a_thread_of_its_own(remote: bool) {
         const CLARIFY: &str = "what does the second option change?";
-        let clarify = || AsidePrompt::Clarify {
-            ask: CLARIFY.into(),
-            context: ASIDE_FORM.into(),
-        };
         smol::block_on(async {
             let session = WorkflowSession::new(false);
             let handle = spawn_after_a_turn(&session).await;
-            let controller = Controller {
+            let controller = remote.then(|| Controller {
                 id: CaudraId::generate(),
                 label: CONTROLLER_LABEL.into(),
-            };
+            });
 
             let main =
                 answered_aside(&handle, None, AsidePrompt::Question(ASIDE_QUESTION.into())).await;
-            let remote = ask_aside(&handle, None, clarify(), Some(&controller));
-            let (run_id, _completion) = aside_started(ask_aside(&handle, None, clarify(), None));
+            let clarify = AsidePrompt::Clarify {
+                ask: CLARIFY.into(),
+                context: ASIDE_FORM.into(),
+            };
+            let (run_id, _completion) =
+                aside_started(ask_aside(&handle, None, clarify, controller.as_ref()));
             let events = aside_events_through(&handle.event_rx, run_id).await;
             let clarified = last_request(&session);
             let back =
                 answered_aside(&handle, None, AsidePrompt::Question(ASIDE_FOLLOW_UP.into())).await;
             shutdown_interactive(handle).await;
 
-            assert!(matches!(
-                remote,
-                AsideAdmission::Refused(AsideRefusal::FrontEndOnly)
-            ));
             let started = started_of(&events, run_id);
+            assert_eq!(started.controller, controller);
             assert!(started.clarifying);
             assert_ne!(started.thread_id, main.thread_id);
             assert!(steps_of(&events, run_id).iter().all(|step| step.clarifying));
@@ -10834,9 +11087,10 @@ mod tests {
     #[test]
     fn a_prompt_ends_the_save_backoff() {
         smol::block_on(async {
-            let (reports, received) = flume::unbounded();
+            let reports = Broadcast::default();
+            let received = reports.subscribe();
             let session = tab_session(TabRuntime {
-                delivery_reports: Some(reports),
+                delivery_reports: reports,
                 ..TabRuntime::default()
             });
             let (responses, rx) = flume::unbounded();
@@ -11436,6 +11690,56 @@ mod tests {
                     assert_eq!(cwd, Some(PathBuf::from(NESTED)), "{SWAP_TAKEN}");
                 }
             }
+        });
+    }
+
+    const PROFILE_UNFOLLOWED: &str = "a tab reads the profile the session's next turn builds from";
+    const EDITED_PROFILE_BODY: &str = "the swapped profile, as edited since";
+
+    fn swapped_profile(body: &str) -> Arc<SystemPromptProfile> {
+        Arc::new(SystemPromptProfile::builtin(
+            SWAPPED_PROFILE,
+            CONTROL_LABEL,
+            body.into(),
+            SWAPPED_PROFILE,
+        ))
+    }
+
+    #[test]
+    fn the_profile_a_tab_reads_follows_the_sessions_swaps_and_settings() {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime::default());
+            let handle = session.spawn_in(false, None).await;
+            let settings = handle.shares().settings.clone();
+            let body = || settings.profile().map(|profile| profile.body().to_owned());
+
+            hand_over(
+                &handle,
+                Swap::Profile(Some(swapped_profile(SWAPPED_PROFILE_BODY))),
+            )
+            .await;
+            let swapped = body();
+            settings.publish(SessionSettings {
+                config: session.config(),
+                prompt_profiles: Arc::new(PromptProfileCatalog::default())
+                    .keeping(Some(&swapped_profile(EDITED_PROFILE_BODY))),
+                mcp: None,
+            });
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, turn_run_id(&handle.event_rx)).await;
+            let adopted = body();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                swapped.as_deref(),
+                Some(SWAPPED_PROFILE_BODY),
+                "{PROFILE_UNFOLLOWED}"
+            );
+            assert_eq!(
+                adopted.as_deref(),
+                Some(EDITED_PROFILE_BODY),
+                "{PROFILE_UNFOLLOWED}"
+            );
         });
     }
 

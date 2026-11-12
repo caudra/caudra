@@ -189,12 +189,9 @@ pub(super) fn run_event(row: &WorkflowEventRow) -> RunEvent {
 /// stays newest-first like the store's own listing, then wakes every feed.
 pub(super) fn publish(published: &Published, snapshot: &RunSnapshot) {
     published.state.rcu(|state| {
-        let mut runs = state.runs.clone();
-        match runs.iter().position(|run| run.run_id == snapshot.run_id) {
-            Some(index) => runs[index] = snapshot.clone(),
-            None => runs.insert(0, snapshot.clone()),
-        }
-        WorkflowState { runs }
+        let mut state = WorkflowState::clone(state);
+        state.file(snapshot.clone());
+        state
     });
     published.wake();
 }

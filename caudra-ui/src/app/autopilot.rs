@@ -180,7 +180,11 @@ impl App {
     /// was stored engaged, and hands it to the root permission manager the
     /// session's agents read it from. An engaged session with a goal owes the
     /// goal one check-in once it settles.
+    /// A tab whose session runs on another host keeps the host's engagement as it mirrors it.
     pub(crate) fn restore_autopilot(&mut self, limits: AutopilotConfig) {
+        if !self.runtime_in_process {
+            return;
+        }
         let restored = self.state.session.meta.autopilot.is_some().then(|| {
             AutopilotHandle::from_meta(
                 &self.state.session.meta,
@@ -928,11 +932,14 @@ impl App {
     /// is done, and hands the session its opening, which the session starts in build mode. A
     /// stop, input queued meanwhile, or a plan the user already took leaves the plan to the
     /// user, which the session hears too.
+    /// A tab with no handoff leaves the plan to the session's host, whose own controllers
+    /// decide it.
     pub(super) fn implement_for_autopilot(&mut self, chosen_by: u64, seq: u32) {
+        let Some(handoff) = self.implement_handoff.clone() else {
+            return;
+        };
         let opening = self.autopilot_implement_opening(seq);
-        if let Some(handoff) = &self.implement_handoff {
-            handoff(ClientImplement { chosen_by, opening });
-        }
+        handoff(ClientImplement { chosen_by, opening });
     }
 
     /// The implement run's opening, an autopilot observation rather than a message, so the
