@@ -4,14 +4,19 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use caudra_providers::{RequestOptions, ThinkingConfig};
 use caudra_storage::sessions::StoredSubagentTaskSpec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::client::shown_model;
+use super::frame::NativeError;
 use super::message::WireMessage;
 use super::payload::WireSelectedMode;
 use super::project::Project;
+use super::unproject::FromWire;
 use crate::context::{
     ContextBuiltinInventory, ContextBuiltinState, ContextBuiltinTool, ContextInventory,
     ContextMcpInventory, ContextMcpStatus, ContextMcpTool, ContextMemoryFile,
@@ -19,8 +24,8 @@ use crate::context::{
     ContextProfileSource, ContextReadiness, ContextReserve, ContextSkill, ContextSkillInventory,
     ContextSnapshot, ContextUsage, ContextWindow, RequestPrefix,
 };
-use crate::session::BtwPrompt;
 use crate::session::query::BoundPrefix;
+use crate::session::{BtwPrompt, ModelSlot};
 use crate::subagent_history::{SubagentHistoryRecord, SubagentHistorySnapshot};
 use crate::tools::ToolAudience;
 use crate::tools::native::plan::PlanTarget;
@@ -30,6 +35,12 @@ impl Project for ToolAudience {
 
     fn project(&self) -> u8 {
         self.bits()
+    }
+}
+
+impl FromWire for ToolAudience {
+    fn from_wire(wire: u8) -> Result<Self, NativeError> {
+        Ok(Self::from_bits_retain(wire))
     }
 }
 
@@ -61,6 +72,15 @@ impl Project for ContextReserve {
             Self::Disabled => WireContextReserve::Disabled,
             Self::Enabled(tokens) => WireContextReserve::Enabled { tokens },
         }
+    }
+}
+
+impl FromWire for ContextReserve {
+    fn from_wire(wire: WireContextReserve) -> Result<Self, NativeError> {
+        Ok(match wire {
+            WireContextReserve::Disabled => Self::Disabled,
+            WireContextReserve::Enabled { tokens } => Self::Enabled(tokens),
+        })
     }
 }
 
@@ -246,6 +266,18 @@ impl Project for SubagentHistorySnapshot {
     }
 }
 
+impl WireSubagentHistory {
+    /// The records as the host read them at `revision`.
+    pub fn read(self, revision: u64) -> Result<SubagentHistorySnapshot, NativeError> {
+        let records = self
+            .records
+            .into_iter()
+            .map(|(task_id, record)| Ok((task_id, Arc::new(FromWire::from_wire(record)?))))
+            .collect::<Result<_, NativeError>>()?;
+        Ok(SubagentHistorySnapshot::read(revision, records))
+    }
+}
+
 /// What a request sent ahead of its messages, its route named by the model's spec.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WirePrefix {
@@ -282,7 +314,7 @@ impl Project for RequestPrefix {
 }
 
 /// The prefix a side question continues: a task's own, or the main conversation's prompt with
-/// the profile it was built from.
+/// the profile it was built from, `edited` while that profile builds another prompt now.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WireBoundPrefix {
@@ -292,34 +324,107 @@ pub enum WireBoundPrefix {
     Main {
         prefix: WirePrefix,
         profile: Option<String>,
+        edited: bool,
     },
 }
 
-impl Project for BtwPrompt {
-    type Wire = WireBoundPrefix;
+/// The thinking `ThinkingConfig`'s display names, whichever spelling the host's model declared.
+fn thinking(setting: &str) -> ThinkingConfig {
+    match setting {
+        "off" => ThinkingConfig::Off,
+        "adaptive" => ThinkingConfig::Adaptive,
+        _ => setting.parse().map_or_else(
+            |_| ThinkingConfig::Effort(setting.into()),
+            ThinkingConfig::Budget,
+        ),
+    }
+}
 
-    fn project(&self) -> WireBoundPrefix {
+impl WirePrefix {
+    /// The prefix on `shown`'s provider, the front end's own: the host's provider never leaves
+    /// it. The cache it was read from stays the host's.
+    fn read(self, shown: &ModelSlot) -> RequestPrefix {
         let Self {
-            provider: _,
             model,
             system,
             tools,
-            opts,
-            profile,
+            thinking: setting,
+            fast,
             plan,
-            revision: _,
         } = self;
-        WireBoundPrefix::Main {
-            prefix: WirePrefix {
-                model: model.spec(),
-                system: system.clone(),
-                tools: tools.clone(),
-                thinking: opts.thinking.to_string(),
-                fast: opts.fast,
-                plan: plan.clone(),
+        RequestPrefix {
+            provider: Arc::clone(&shown.provider),
+            model: shown_model(&model, shown),
+            system,
+            tools,
+            opts: RequestOptions {
+                thinking: thinking(&setting),
+                fast,
+                cross: None,
             },
-            profile: profile.as_ref().map(|profile| profile.name().to_owned()),
+            cache_key: None,
+            plan,
         }
+    }
+}
+
+impl WireBoundPrefix {
+    /// The prefix the host answered at `revision`, on `shown`'s provider. The main prompt's
+    /// profile names the host's, which only the host reads, so it carries none.
+    pub fn read(self, revision: u64, shown: &ModelSlot) -> BoundPrefix {
+        match self {
+            Self::Task { prefix } => BoundPrefix::Task(Arc::new(prefix.read(shown))),
+            Self::Main { prefix, edited, .. } => {
+                let RequestPrefix {
+                    provider,
+                    model,
+                    system,
+                    tools,
+                    opts,
+                    plan,
+                    ..
+                } = prefix.read(shown);
+                BoundPrefix::Main {
+                    prompt: Arc::new(BtwPrompt {
+                        provider,
+                        model,
+                        system,
+                        tools,
+                        opts,
+                        profile: None,
+                        plan,
+                        revision,
+                    }),
+                    edited,
+                }
+            }
+        }
+    }
+}
+
+/// The main conversation's prompt, `edited` as the host weighed it.
+fn main_prefix(prompt: &BtwPrompt, edited: bool) -> WireBoundPrefix {
+    let BtwPrompt {
+        provider: _,
+        model,
+        system,
+        tools,
+        opts,
+        profile,
+        plan,
+        revision: _,
+    } = prompt;
+    WireBoundPrefix::Main {
+        prefix: WirePrefix {
+            model: model.spec(),
+            system: system.clone(),
+            tools: tools.clone(),
+            thinking: opts.thinking.to_string(),
+            fast: opts.fast,
+            plan: plan.clone(),
+        },
+        profile: profile.as_ref().map(|profile| profile.name().to_owned()),
+        edited,
     }
 }
 
@@ -331,7 +436,23 @@ impl Project for BoundPrefix {
             Self::Task(prefix) => WireBoundPrefix::Task {
                 prefix: prefix.project(),
             },
-            Self::Main(prompt) => prompt.project(),
+            Self::Main { prompt, edited } => main_prefix(prompt, *edited),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    #[test_case(ThinkingConfig::Off ; "off")]
+    #[test_case(ThinkingConfig::Adaptive ; "adaptive")]
+    #[test_case(ThinkingConfig::Effort("high".into()) ; "a_level_caudra_ranks")]
+    #[test_case(ThinkingConfig::Effort("max-ultra".into()) ; "a_spelling_only_the_model_declares")]
+    #[test_case(ThinkingConfig::Budget(8_000) ; "a_budget")]
+    fn thinking_reads_back_as_the_host_named_it(config: ThinkingConfig) {
+        assert_eq!(thinking(&config.to_string()), config);
     }
 }

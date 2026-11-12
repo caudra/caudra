@@ -33,6 +33,8 @@ use caudra_workflow::{WorkflowEvent, WorkflowState};
 use caudra_workspace::PlanRef;
 use serde_json::Value;
 
+use super::frame::NativeError;
+use super::unproject::FromWire;
 use crate::agent::GoalVerdict;
 use crate::code::output::{CodeCallStatus, CodeOutcome};
 use crate::editable_queue::QueueItemId;
@@ -119,6 +121,12 @@ macro_rules! carried {
 
                 fn project(&self) -> Self {
                     self.clone()
+                }
+            }
+
+            impl FromWire for $ty {
+                fn from_wire(wire: Self) -> Result<Self, NativeError> {
+                    Ok(wire)
                 }
             }
         )+

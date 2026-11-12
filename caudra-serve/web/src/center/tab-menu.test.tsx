@@ -4,15 +4,17 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { CenterContext } from "@/center/context"
-import { CHAT_TAB, DEFAULT_LAYOUT, tabId, worktreeKey, type CenterTab, type TabId } from "@/center/model"
+import { FIRST_CHAT_TAB, DEFAULT_LAYOUT, tabId, worktreeKey, type CenterTab, type TabId } from "@/center/model"
 import { TabActionItems, useTabBindings } from "@/center/tab-menu"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { EVENTS_PATH } from "@/events/stream"
-import { TAB_KEYS, type Keybinding } from "@/lib/keybindings"
+import { EDITOR_KEYS, TAB_KEYS, type Keybinding } from "@/lib/keybindings"
 import { SELF_NODE } from "@/lib/node"
 import { appRouter } from "@/router"
 import { createAppStore, StoreContext, type AppState, type AppStore } from "@/store"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "@/workbench/editors"
+import { MINIMAP } from "@/workbench/minimap-button"
+import { WRAP } from "@/workbench/wrap-button"
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 const KEY = worktreeKey(WORKTREE)
@@ -33,6 +35,7 @@ const mounted: Root[] = []
 afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
   retractWorkbench(KEY)
+  localStorage.clear()
   document.body.replaceChildren()
 })
 
@@ -80,7 +83,7 @@ async function openMenu(store: AppStore, id: TabId) {
 
 function entries(): string[] {
   const menu = document.querySelector('[role="menu"]')!
-  return [...menu.querySelectorAll('[role="menuitem"], [role="separator"], [data-slot="dropdown-menu-label"]')].map((element) => {
+  return [...menu.querySelectorAll('[role="menuitem"], [role="menuitemcheckbox"], [role="separator"], [data-slot="dropdown-menu-label"]')].map((element) => {
     if (element.getAttribute("role") === "separator") return SEPARATOR
     const hint = element.querySelector('[data-slot="dropdown-menu-shortcut"]')?.textContent
     const text = element.textContent!
@@ -90,16 +93,18 @@ function entries(): string[] {
 
 const item = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((element) => element.textContent!.startsWith(label))!
 
-test("a file tab's menu groups close, copy, files, pin and split, with hints", async () => {
+test("a file tab's menu shows its path and groups close, copy, files, editor, pin and split, with hints", async () => {
   const store = setup()
   await openMenu(store, tabId(file(CHANGED)))
 
   expect(entries()).toEqual([
+    CHANGED,
+    SEPARATOR,
     "Close tab (alt+w)",
-    "Close others (1 tab)",
+    "Close others (2 tabs)",
     "Close to the right (1 tab)",
-    "Close saved (2 tabs)",
-    "Close all (2 tabs · alt+shift+w)",
+    "Close saved (3 tabs)",
+    "Close all (3 tabs · alt+shift+w)",
     SEPARATOR,
     "Copy path (alt+shift+c)",
     "Copy relative path (mod+alt+shift+c)",
@@ -108,6 +113,9 @@ test("a file tab's menu groups close, copy, files, pin and split, with hints", a
     "Open changes",
     "Add to chat",
     SEPARATOR,
+    `${WRAP} (${EDITOR_KEYS.wordWrap})`,
+    MINIMAP,
+    SEPARATOR,
     "Pin tab (alt+shift+p)",
     SEPARATOR,
     "Split right",
@@ -115,6 +123,16 @@ test("a file tab's menu groups close, copy, files, pin and split, with hints", a
     "Split left",
     "Split up",
   ])
+})
+
+test.each([WRAP, MINIMAP])("%s in a file tab's menu turns the setting over for every editor", async (label) => {
+  await openMenu(setup(), tabId(file(CHANGED)))
+  const setting = () => [...document.querySelectorAll<HTMLElement>('[role="menuitemcheckbox"]')].find((element) => element.textContent!.startsWith(label))!
+  const before = setting().getAttribute("aria-checked")
+
+  await act(async () => setting().click())
+
+  expect(setting().getAttribute("aria-checked")).not.toBe(before)
 })
 
 test("Open changes opens the file's working tree diff", async () => {
@@ -126,23 +144,24 @@ test("Open changes opens the file's working tree diff", async () => {
   expect(store.getState().center.tabs[tabId({ kind: "diff", ...WORKTREE, path: CHANGED, target: "working" })]).toBeDefined()
 })
 
-test("the chat's menu offers no Close tab, and notes that bulk closing skips pinned tabs", async () => {
+test("a chat's menu closes it like any tab, and notes that bulk closing skips pinned tabs", async () => {
   const store = setup()
   store.getState().pinCenterTab(tabId(file(OTHER)))
-  await openMenu(store, CHAT_TAB)
+  await openMenu(store, FIRST_CHAT_TAB)
 
-  expect(entries().slice(0, 7)).toEqual([
+  expect(entries().slice(0, 8)).toEqual([
+    "Close tab (alt+w)",
     "Close others (1 tab)",
     "Close to the right (1 tab)",
-    "Close saved (1 tab)",
-    "Close all (1 tab · alt+shift+w)",
+    "Close saved (2 tabs)",
+    "Close all (2 tabs · alt+shift+w)",
     "Skips pinned tabs",
     SEPARATOR,
     "Pin tab (alt+shift+p)",
   ])
   await act(async () => item("Close all").click())
 
-  expect(Object.keys(store.getState().center.tabs).sort()).toEqual([CHAT_TAB, tabId(file(OTHER))].sort())
+  expect(Object.keys(store.getState().center.tabs)).toEqual([tabId(file(OTHER))])
 })
 
 async function shortcut(store: AppStore, keys: string) {

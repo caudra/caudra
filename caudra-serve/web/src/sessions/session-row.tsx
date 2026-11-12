@@ -12,10 +12,12 @@ import { cn } from "cn"
 import { lazy, Suspense, useContext, useEffect, useRef, useState, type ComponentProps } from "react"
 import { toast } from "sonner"
 
+import { endDrag, startSessionDrag } from "@/center/dnd"
 import { Button } from "@/components/ui/button"
 import { SidebarMenuButton, SidebarMenuItem, useSidebar } from "@/components/ui/sidebar"
 import { useTouchTargets } from "@/hooks/use-mobile"
 import { useNow } from "@/hooks/use-now"
+import { HOLD_FOR_MENU, useLongPress } from "@/lib/long-press"
 import { nodeOf } from "@/lib/node"
 import { placeLabel } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
@@ -26,6 +28,7 @@ import { machineReachable, projectsOf, useApp } from "@/store"
 
 const SessionActions = lazy(() => import("@/sessions/session-actions"))
 export const PIN_DRAG_TYPE = "application/x-caudra-session"
+const MIDDLE_BUTTON = 1
 export const ARCHIVE = "Archive"
 export const SESSION_ARCHIVED = "Session archived"
 export const ARCHIVE_KEY = "e"
@@ -163,6 +166,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
   }, [renaming])
   const selection = useContext(SelectionContext)
   const archive = useArchive(session)
+  const press = useLongPress(() => setActivated(true))
   const title = session.title || session.name
   const word = stopping
     ? STOPPING
@@ -174,6 +178,17 @@ export function SessionRow({ session }: { session: ListedSession }) {
       ref={button}
       size="lg"
       isActive={active}
+      draggable={!touch && !renaming}
+      onDragStart={(event) => startSessionDrag(event.dataTransfer, session)}
+      onDragEnd={endDrag}
+      onMouseDown={(event) => {
+        if (event.button === MIDDLE_BUTTON) event.preventDefault()
+      }}
+      onAuxClick={(event) => {
+        if (event.button !== MIDDLE_BUTTON) return
+        event.preventDefault()
+        open(session, "tab")
+      }}
       onClick={(event) => {
         if (selection !== null && (event.shiftKey || event.metaKey || event.ctrlKey)) {
           selection.pick(session.id, event.shiftKey)
@@ -244,6 +259,8 @@ export function SessionRow({ session }: { session: ListedSession }) {
   )
   const plain = (
     <SidebarMenuItem
+      {...press}
+      className={HOLD_FOR_MENU}
       onContextMenu={(event) => {
         event.preventDefault()
         setActivated(true)

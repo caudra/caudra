@@ -3,6 +3,8 @@ import { useState, type ReactNode } from "react"
 import { toast } from "sonner"
 
 import { SidebarMenuItem, useSidebar } from "@/components/ui/sidebar"
+import { useCoarsePointer } from "@/hooks/use-mobile"
+import { HOLD_FOR_MENU, useLongPress } from "@/lib/long-press"
 import type { ListedSession } from "@/sessions/api"
 import { pinOrder } from "@/sessions/organization"
 import RenameSession from "@/sessions/rename-form"
@@ -20,6 +22,9 @@ import { FORK_FEATURE } from "@/acp/composer"
 import { machineReachable, useApp, withheld } from "@/store"
 import { copyText } from "@/lib/clipboard"
 
+export const OPEN_IN_CHAT_TAB = "Open in new chat tab"
+export const OPEN_BESIDE = "Open to the side"
+const OPEN_IN_BROWSER_TAB = "Open in new browser tab"
 const MENU_ITEM =
   "flex min-h-11 cursor-default items-center rounded-sm px-3 text-sm outline-none focus:bg-accent data-disabled:opacity-40"
 
@@ -38,6 +43,8 @@ export default function SessionActions({
 }) {
   const change = useApp((state) => state.changeSession)
   const fork = useApp((state) => state.forkSession)
+  const open = useApp((state) => state.open)
+  const pane = useApp((state) => state.center.activeGroup)
   const reorder = useApp((state) => state.reorderPin)
   const listed = useApp((state) => state.listed)
   const busy = useApp((state) => state.sessionActionBusy)
@@ -46,6 +53,8 @@ export default function SessionActions({
   const blocked = busy || !reachable
   const { isMobile, setOpenMobile } = useSidebar()
   const [menu, setMenu] = useState(initiallyOpen)
+  const press = useLongPress(() => setMenu(true))
+  const coarse = useCoarsePointer()
   const pins = (listed ?? []).filter((row) => row.pinned).sort(pinOrder)
   const index = pins.findIndex((row) => row.id === session.id)
   const move = (direction: -1 | 1) => {
@@ -60,11 +69,13 @@ export default function SessionActions({
   return (
     <DropdownMenu.Root open={menu} onOpenChange={setMenu}>
       <SidebarMenuItem
+        {...press}
+        className={HOLD_FOR_MENU}
         onContextMenu={(event) => {
           event.preventDefault()
           setMenu(true)
         }}
-        draggable={session.pinned && !renaming && !blocked}
+        draggable={session.pinned && !renaming && !blocked && !coarse}
         onDragStart={(event) => {
           event.dataTransfer.setData(PIN_DRAG_TYPE, session.id)
           event.dataTransfer.effectAllowed = "move"
@@ -114,6 +125,21 @@ export default function SessionActions({
               if (renaming) event.preventDefault()
             }}
           >
+            <DropdownMenu.Item
+              className={MENU_ITEM}
+              onSelect={() => {
+                open(session, "tab")
+                if (isMobile) setOpenMobile(false)
+              }}
+            >
+              {OPEN_IN_CHAT_TAB}
+            </DropdownMenu.Item>
+            {!isMobile && (
+              <DropdownMenu.Item className={MENU_ITEM} onSelect={() => open(session, { split: "right", beside: pane })}>
+                {OPEN_BESIDE}
+              </DropdownMenu.Item>
+            )}
+            <DropdownMenu.Separator className="my-1 h-px bg-border" />
             <DropdownMenu.Item
               className={MENU_ITEM}
               disabled={blocked}
@@ -170,7 +196,7 @@ export default function SessionActions({
                 className={MENU_ITEM}
                 disabled={!reachable}
                 onSelect={() => {
-                  void fork(session.id)
+                  void fork(session.id, undefined, isMobile ? "tab" : undefined)
                     .then(() => {
                       if (isMobile) setOpenMobile(false)
                     })
@@ -193,7 +219,7 @@ export default function SessionActions({
             </DropdownMenu.Item>
             <DropdownMenu.Item asChild className={MENU_ITEM}>
               <a href={href} target="_blank" rel="noopener noreferrer">
-                Open in new tab
+                {OPEN_IN_BROWSER_TAB}
               </a>
             </DropdownMenu.Item>
           </DropdownMenu.Content>

@@ -4,10 +4,12 @@ import { act } from "react"
 import { tabId, worktreeKey } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
 import { WorkbenchError } from "../../client"
-import type { CommitDetail, FetchRequest, GitGraph, GitStatus, Tree } from "../../schema"
+import type { CommitDetail, FetchRequest, GitGraph, GitStatus, GraphQuery, Tree } from "../../schema"
 import { GRAPH_VIEW } from "../file-view"
 import { mountSourceControl, unmountAll } from "../testing"
 import { FETCH_MORE_COMMITS } from "../use-git"
+import { AUTO_SOURCE } from "./source-menu"
+import { MAX_SEEK_PAGES, PAGE } from "./use-graph"
 
 const STATUS: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [], untracked: [], truncated: false }
 const COMMIT = { body: null, author: "Ada", email: "ada@example.invalid", committed: 1_700_000_000, boundary: false }
@@ -54,10 +56,10 @@ afterAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", cl
 const SHALLOW: GitGraph = { ...GRAPH, shallow: true, commits: [GRAPH.commits[0]!, { ...GRAPH.commits[1]!, boundary: true }] }
 const SHALLOW_NOTICE = "History is shallow: older commits were not cloned"
 
-async function mount(children = WORKTREE_FILES, graph = GRAPH, detail: CommitDetail = DETAIL) {
+async function mount(children = WORKTREE_FILES, graph: GitGraph | ((query: GraphQuery) => GitGraph) = GRAPH, detail: CommitDetail = DETAIL) {
   const client = {
     refs: async () => ({ branches: [], remotes: [], tags: [], current: "main", upstream: UPSTREAM, remote_names: ["origin"] }),
-    graph: mock(async () => graph),
+    graph: mock(async (query: GraphQuery) => typeof graph === "function" ? graph(query) : graph),
     fetchRemote: mock(async (_request?: FetchRequest) => COMMAND),
     commitDetail: mock(async (_id: string) => detail),
     range: mock(async (_base: string, _head: string) => ({ files: DETAIL.files, truncated: false })),
@@ -259,26 +261,140 @@ test("a commit's menu opens its tab, and its page on the code host once the comm
   } finally { opened.mockRestore() }
 })
 
+const FEATURE_WORK = "feature work"
+const shown = (name: string) => ({ current: row(name).getAttribute("aria-current"), expanded: row(name).getAttribute("aria-expanded") })
+const commitTabId = (id: string) => tabId({ kind: "commit", ...WORKTREE, id })
+
+test("the shown commit tab's commit is highlighted and lists its files, without taking focus", async () => {
+  const { store } = await mount()
+  await act(async () => store.getState().openCommit(WORKTREE, "c2"))
+
+  expect(shown(MERGE)).toEqual({ current: "true", expanded: "true" })
+  expect(row("src/a.ts, M")).toBeDefined()
+  expect(shown(FEATURE_WORK).current).toBeNull()
+  expect(row(MERGE).closest('[role="tree"]')!.contains(document.activeElement)).toBe(false)
+})
+
+test("stepping to another commit closes the one the graph opened for the last", async () => {
+  const { store } = await mount()
+  await act(async () => store.getState().openCommit(WORKTREE, "c2"))
+  await act(async () => store.getState().replaceCenterTab(commitTabId("c2"), { kind: "commit", ...WORKTREE, id: "f1" }))
+
+  expect(shown(MERGE)).toEqual({ current: null, expanded: "false" })
+  expect(shown(FEATURE_WORK)).toEqual({ current: "true", expanded: "true" })
+})
+
+test.each([
+  ["opened by a click", async () => { await act(async () => row(MERGE).click()) }, async () => undefined],
+  ["closed and opened again by clicks", async () => undefined, async () => { await act(async () => row(MERGE).click()); await act(async () => row(MERGE).click()) }],
+])("a commit %s stays open when another commit shows", async (_name, before, after) => {
+  const { store } = await mount()
+  await before()
+  await act(async () => store.getState().openCommit(WORKTREE, "c2"))
+  await after()
+  await act(async () => store.getState().openCommit(WORKTREE, "f1"))
+
+  expect(shown(MERGE)).toEqual({ current: null, expanded: "true" })
+  expect(shown(FEATURE_WORK)).toEqual({ current: "true", expanded: "true" })
+})
+
+test("opening a file from the shown commit keeps the commit open, and showing the commit again keeps it so", async () => {
+  const { store } = await mount()
+  await act(async () => store.getState().openCommit(WORKTREE, "c2"))
+  await act(async () => row("src/a.ts, M").click())
+
+  expect(shown(MERGE)).toEqual({ current: null, expanded: "true" })
+  await act(async () => store.getState().focusCenterTab(commitTabId("c2")))
+  expect(shown(MERGE)).toEqual({ current: "true", expanded: "true" })
+})
+
+/** Pages of `PAGE` commits named by their place in the history, `pages` of them in all. */
+const pagedGraph = (pages: number) => ({ offset = 0 }: GraphQuery): GitGraph => {
+  const ids = Array.from({ length: PAGE }, (_, index) => `p${offset + index}`)
+  return {
+    ...GRAPH,
+    commits: ids.map(id => ({ ...COMMIT, id, summary: `commit ${id}`, parents: [], refs: [] })),
+    next: offset + PAGE < pages * PAGE ? offset + PAGE : null,
+    layout: { rows: ids.map(id => ({ id, kind: "node", column: 0, color: "current", input: [], output: [] })), max_lanes: 1 },
+    upstream: null,
+  }
+}
+
+/** Lets the graph read pages until it reads no more. */
+async function settle(client: { graph: { mock: { calls: unknown[] } } }) {
+  for (let before = -1; before !== client.graph.mock.calls.length;) {
+    before = client.graph.mock.calls.length
+    await act(async () => { await Bun.sleep(0) })
+  }
+}
+
+const sources = (client: { graph: { mock: { calls: [GraphQuery][] } } }) => new Set(client.graph.mock.calls.map(([query]) => query.source))
+
+test("a commit past the pages read is read for in the graph's own source, then opened", async () => {
+  const { client, store } = await mount(WORKTREE_FILES, pagedGraph(3))
+  await settle(client)
+  const target = `p${PAGE * 2 + PAGE / 2}`
+
+  await act(async () => store.getState().openCommit(WORKTREE, target))
+  await settle(client)
+
+  expect(client.commitDetail.mock.calls).toEqual([[target]])
+  expect(sources(client)).toEqual(new Set([AUTO_SOURCE.source]))
+})
+
+test(`a commit missing from the graph's source stops the search after ${MAX_SEEK_PAGES} pages`, async () => {
+  const { client, store } = await mount(WORKTREE_FILES, pagedGraph(MAX_SEEK_PAGES * 2))
+  await settle(client)
+  const before = client.graph.mock.calls.length
+
+  await act(async () => store.getState().openCommit(WORKTREE, "missing"))
+  await settle(client)
+
+  expect(client.graph.mock.calls.length - before).toBe(MAX_SEEK_PAGES)
+  expect(sources(client)).toEqual(new Set([AUTO_SOURCE.source]))
+})
+
+const cards = () => [...document.querySelectorAll<HTMLElement>('[data-slot="hover-card-content"]')]
+const hoverRow = (name: string) => act(async () => {
+  row(name).dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }))
+  jest.advanceTimersByTime(HOVER_DELAY_MS)
+})
+const cardButton = (label: string) => [...cards()[0]!.querySelectorAll("button")].find(button => button.textContent === label)!
+
+test.each([
+  ["View Commit in its hover card", async () => { await hoverRow(MERGE); await act(async () => cardButton("View Commit").click()) }],
+  ["the short hash in its hover card", async () => { await hoverRow(MERGE); await act(async () => cardButton("c2").click()) }],
+  ["a double-click on its row", async () => { await act(async () => { row(MERGE).dispatchEvent(new MouseEvent("dblclick", { bubbles: true })) }) }],
+])("%s opens the commit in a tab", async (_name, open) => {
+  jest.useFakeTimers()
+  try {
+    const { store } = await mount()
+    await open()
+
+    const commit = { kind: "commit" as const, ...WORKTREE, id: "c2" }
+    expect(store.getState().center.tabs[tabId(commit)]).toEqual(commit)
+    expect(cards()).toEqual([])
+  } finally {
+    jest.useRealTimers()
+  }
+})
+
 test("one commit's hover card shows at a time, and leaving the graph or the window closes it", async () => {
   jest.useFakeTimers()
   try {
     await mount()
-    const cards = () => [...document.querySelectorAll<HTMLElement>('[data-slot="hover-card-content"]')].map(card => card.textContent)
-    const hover = (name: string) => act(async () => {
-      row(name).dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }))
-      jest.advanceTimersByTime(HOVER_DELAY_MS)
-    })
+    const texts = () => cards().map(card => card.textContent)
 
-    await hover(MERGE)
-    expect(cards()).toEqual([expect.stringContaining(MERGE)])
-    await hover("feature work")
-    expect(cards()).toEqual([expect.stringContaining("feature work")])
+    await hoverRow(MERGE)
+    expect(texts()).toEqual([expect.stringContaining(MERGE)])
+    await hoverRow(FEATURE_WORK)
+    expect(texts()).toEqual([expect.stringContaining(FEATURE_WORK)])
 
     const list = row(MERGE).closest<HTMLElement>(".overflow-auto")!
     await act(async () => { list.dispatchEvent(new PointerEvent("pointerout", { bubbles: true, pointerType: "mouse", relatedTarget: document.body })) })
     expect(cards()).toEqual([])
 
-    await hover(MERGE)
+    await hoverRow(MERGE)
     expect(cards()).toHaveLength(1)
     await act(async () => { window.dispatchEvent(new Event("blur")) })
     expect(cards()).toEqual([])

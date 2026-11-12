@@ -99,6 +99,11 @@ impl SystemPromptModal {
         self.open
     }
 
+    #[cfg(test)]
+    pub(crate) fn edited(&self) -> bool {
+        self.edited
+    }
+
     pub fn contains(&self, pos: Position) -> bool {
         self.open && self.popup.contains(pos)
     }

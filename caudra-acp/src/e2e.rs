@@ -59,6 +59,7 @@ mod child_sessions;
 mod joins;
 mod lifetime;
 mod native;
+pub(crate) mod remote;
 mod reverts;
 mod start_stack;
 mod tab_inputs;

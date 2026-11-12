@@ -1,4 +1,5 @@
 import { interrupted, interruptionOpen, omittedCount, workingDirectory } from "@/acp/meta"
+import type { ChatPlacement } from "@/center/model"
 import { rewoundSession } from "@/composer/rewind"
 import { emptySession } from "@/chat/reducer"
 import type { ChatEvent, Holder } from "@/chat/types"
@@ -281,7 +282,7 @@ function followOwner(ctx: Ctx, restoration: Restoration, error: Failure) {
     return
   }
   finish(ctx, restoration)
-  openSession(ctx, { id: session.id, cwd: restoration.placed, title: session.title, node: owner.node, instance: owner.instance })
+  openSession(ctx, { id: session.id, cwd: restoration.placed, title: session.title, node: owner.node, instance: owner.instance }, shownPlacement(ctx, session.id))
 }
 
 function loadFailed(ctx: Ctx, restoration: Restoration, error: Failure) {
@@ -357,15 +358,18 @@ export function restore(ctx: Ctx, target: InstanceTarget, sessionId: string, ask
   else if (routable(ctx.m, ctx.world, target)) kick(ctx, key, target)
 }
 
-/** Shows a session the server lists, loading it unless it shows already;
- * one that failed or was held elsewhere is loaded again. */
-export function openSession(ctx: Ctx, listed: OpenTarget) {
+/** Loads a session the server lists unless it is loaded already, and
+ * shows it as `placement` says, or leaves the shown one when null; one that
+ * failed or was held elsewhere is loaded again. */
+export function openSession(ctx: Ctx, listed: OpenTarget, placement: ChatPlacement | null) {
   const shown = ctx.m.sessions[listed.id]
   const owner = ctx.world.statuses[listed.id]?.held_by
   const node = owner?.node ?? listed.node ?? shown?.node ?? SELF_NODE
-  ctx.m.activeSessionId = listed.id
-  ctx.m.chatError = null
-  emit(ctx, { type: "WriteRoute", sessionId: listed.id })
+  if (placement !== null) {
+    ctx.m.activeSessionId = listed.id
+    ctx.m.chatError = null
+    emit(ctx, { type: "ShowSession", sessionId: listed.id, placement })
+  }
   let target: InstanceTarget
   try {
     target = selectTarget(ctx.world, node, {
@@ -415,7 +419,9 @@ function reopenPlaced(ctx: Ctx, sessionId: string, cwd: string | null) {
   restore(ctx, sessionTarget(ctx.m, sessionId), sessionId)
 }
 
+/** Stops showing a session the page let go of, its chat tab too. */
 function removeSession(ctx: Ctx, sessionId: string) {
+  emit(ctx, { type: "CloseChat", sessionId })
   ctx.m.latest = without(ctx.m.latest, sessionId)
   ctx.m.tooBig = without(ctx.m.tooBig, sessionId)
   ctx.m.settledAsks = without(ctx.m.settledAsks, sessionId)
@@ -444,28 +450,43 @@ function reload(ctx: Ctx, key: string, sessionId: string) {
   if (openChannel(ctx.m, key) !== null && ctx.m.sessions[sessionId]) startLoad(ctx, sessionId, false)
 }
 
-function active(ctx: Ctx) {
-  const id = ctx.m.activeSessionId
-  return id === null ? undefined : ctx.m.sessions[id]
+/** Following an owner keeps the address on the session the page shows,
+ * and loads any other in the background. */
+export function shownPlacement(ctx: Ctx, sessionId: string): ChatPlacement | null {
+  return ctx.m.activeSessionId === sessionId ? "route" : null
+}
+
+/** The address names `sessionId` now: its chat shows, in the focused chat
+ * unless a tab shows it already. */
+function resumed(ctx: Ctx, sessionId: string | null) {
+  if (sessionId !== null && ctx.m.sessions[sessionId] === undefined) {
+    openSession(ctx, { id: sessionId, cwd: null, title: null, node: nodeOf(ctx.world.statuses[sessionId]) }, "follow")
+    return
+  }
+  if (ctx.m.activeSessionId === sessionId) return
+  ctx.m.activeSessionId = sessionId
+  if (sessionId !== null) emit(ctx, { type: "ShowSession", sessionId, placement: "follow" })
 }
 
 export function handleLoad(ctx: Ctx, msg: Msg): boolean {
   const restoration = "restoration" in msg ? ctx.m.restorations[msg.restoration] : undefined
   switch (msg.type) {
     case "OpenedSession":
-      openSession(ctx, msg.listed)
+      openSession(ctx, msg.listed, msg.placement)
+      return true
+    case "OpenedInBackground":
+      if (ctx.m.sessions[msg.listed.id] === undefined) openSession(ctx, msg.listed, null)
       return true
     case "Resumed":
-      if (msg.sessionId === null || ctx.m.sessions[msg.sessionId]) ctx.m.activeSessionId = msg.sessionId
-      else openSession(ctx, { id: msg.sessionId, cwd: null, title: null, node: nodeOf(ctx.world.statuses[msg.sessionId]) })
+      resumed(ctx, msg.sessionId)
       return true
     case "ClickedReopen": {
-      const session = active(ctx)
+      const session = ctx.m.sessions[msg.sessionId]
       if (session?.readiness === "closed") reopenSession(ctx, session.id)
       return true
     }
     case "PickedDirectory": {
-      const session = active(ctx)
+      const session = ctx.m.sessions[msg.sessionId]
       if (session === undefined || session.cwd !== null) return true
       patchSession(ctx, session.id, { cwd: msg.cwd, missing: false })
       restore(ctx, sessionTarget(ctx.m, session.id), session.id)

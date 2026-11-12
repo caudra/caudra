@@ -282,6 +282,49 @@ pub struct WorkflowState {
     pub runs: Vec<RunSnapshot>,
 }
 
+impl WorkflowState {
+    /// Replaces the run's entry, or files a new run at the front, which keeps the runs newest
+    /// first.
+    pub fn file(&mut self, snapshot: RunSnapshot) {
+        match self
+            .runs
+            .iter()
+            .position(|run| run.run_id == snapshot.run_id)
+        {
+            Some(index) => self.runs[index] = snapshot,
+            None => self.runs.insert(0, snapshot),
+        }
+    }
+
+    /// Runs whose script is executing right now.
+    pub fn active_count(&self) -> usize {
+        self.runs
+            .iter()
+            .filter(|run| run.status == RunStatus::Active)
+            .count()
+    }
+
+    /// Takes up `event` as the runtime that emitted it published it.
+    pub fn apply(&mut self, event: &WorkflowEvent) {
+        match event {
+            WorkflowEvent::Snapshot(snapshot) => self.file(RunSnapshot::clone(snapshot)),
+            WorkflowEvent::Log {
+                run_id,
+                at,
+                message,
+                ..
+            } => {
+                if let Some(run) = self.runs.iter_mut().find(|run| run.run_id == *run_id) {
+                    run.push_log(LogLine {
+                        at: *at,
+                        message: message.clone(),
+                    });
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WorkflowEvent {
@@ -295,6 +338,14 @@ pub enum WorkflowEvent {
 }
 
 impl RunSnapshot {
+    /// Appends `line`, keeping the last [`MAX_RUN_LOG_ENTRIES`] lines.
+    pub fn push_log(&mut self, line: LogLine) {
+        if self.logs.len() >= MAX_RUN_LOG_ENTRIES {
+            self.logs.remove(0);
+        }
+        self.logs.push(line);
+    }
+
     /// Seconds the run has been going, or took: a settled run stops at its
     /// last update.
     pub fn elapsed_secs(&self, now: u64) -> u64 {
@@ -399,6 +450,36 @@ mod tests {
         assert!(preview.ends_with(CALL_PREVIEW_MARKER));
         assert!(preview.len() <= MAX_CALL_PREVIEW_BYTES + CALL_PREVIEW_MARKER.len());
         assert_eq!(call_preview("short"), "short");
+    }
+
+    fn log(at: u64) -> WorkflowEvent {
+        WorkflowEvent::Log {
+            run_id: RUN_ID.into(),
+            revision: 0,
+            at,
+            message: MESSAGE.into(),
+        }
+    }
+
+    #[test]
+    fn applied_events_file_the_run_and_keep_the_runtimes_log_tail() {
+        let mut state = WorkflowState::default();
+        state.apply(&log(0));
+        state.apply(&WorkflowEvent::Snapshot(Box::new(snapshot(
+            RunStatus::Active,
+            None,
+        ))));
+        let last = u64::try_from(MAX_RUN_LOG_ENTRIES).unwrap();
+        for at in 0..=last {
+            state.apply(&log(at));
+        }
+
+        let logs = &state.runs[0].logs;
+        assert_eq!(state.runs.len(), 1);
+        assert_eq!(state.active_count(), 1);
+        assert_eq!(logs.len(), MAX_RUN_LOG_ENTRIES);
+        assert_eq!(logs.first().map(|line| line.at), Some(1));
+        assert_eq!(logs.last().map(|line| line.at), Some(last));
     }
 
     #[test]

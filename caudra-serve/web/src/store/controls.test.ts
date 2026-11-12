@@ -88,7 +88,7 @@ test.each([
   agent.push(runUpdate(RUN))
   await until(() => controlsOf(store.getState(), SESSION).runId === RUN)
 
-  store.getState().stop()
+  store.getState().stop(SESSION)
   await until(() => notices(store).length > 0)
 
   expect(agent.requests(SESSION_CANCEL)).toEqual([{ sessionId: SESSION, _meta: { caudra: { runId: RUN } } }])
@@ -102,7 +102,7 @@ test("stop in a session that fences no cancel cancels whatever runs", async () =
   agent.answers["session/new"] = { sessionId: SESSION, _meta: { caudra: { features: [QUEUE_LANES_FEATURE] } } }
   const [store] = await opened(agent)
 
-  store.getState().stop()
+  store.getState().stop(SESSION)
   await until(() => agent.requests(PLAIN_CANCEL).length === 1)
 
   expect(agent.requests(SESSION_CANCEL)).toEqual([])

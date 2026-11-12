@@ -1,6 +1,7 @@
 import { XIcon } from "lucide-react"
-import { useState } from "react"
+import { useContext, useState } from "react"
 
+import { CenterContext } from "@/center/context"
 import { Button } from "@/components/ui/button"
 import { actionFailed } from "@/sessions/session-row"
 import { FORK_FEATURE } from "@/acp/composer"
@@ -14,6 +15,7 @@ const USER_KEY = "user:"
  * saved prompt's id, never from the id this page gave a prompt it sent. */
 export function useFork(sessionId: string, messageKey: string) {
   const forkSession = useApp((state) => state.forkSession)
+  const flat = useContext(CenterContext)?.flat ?? false
   const reachable = useApp((state) => machineReachable(state, sessionNode(state, sessionId), sessionId))
   const hidden = useApp((state) => withheld(state, sessionId, FORK_FEATURE))
   const [busy, setBusy] = useState(false)
@@ -26,7 +28,7 @@ export function useFork(sessionId: string, messageKey: string) {
     fork: () => {
       if (!messageId) return
       setBusy(true)
-      void forkSession(sessionId, messageId)
+      void forkSession(sessionId, messageId, flat ? "tab" : undefined)
         .catch(actionFailed)
         .finally(() => setBusy(false))
     },

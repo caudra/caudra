@@ -10,13 +10,12 @@ use caudra_storage::id::CaudraId;
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::{PermissionMode, StoredMode};
 use caudra_workspace::WorkspaceSession;
-use flume::Sender;
 
 #[cfg(test)]
 use super::ForwardHold;
 #[cfg(debug_assertions)]
 use super::PickHold;
-use super::{AdoptionPolicy, RemoteEnvironment, RunStarts, SubmissionRefusal};
+use super::{AdoptionPolicy, Broadcast, RemoteEnvironment, RunStarts, SubmissionRefusal};
 use crate::agent::change_recording::RecorderSlot;
 use crate::autopilot::AutopilotHandle;
 use crate::decisions::Decisions;
@@ -134,10 +133,10 @@ pub struct TabRuntime {
     pub drops_empty: Option<StoredMode>,
     /// Where a runtime that writes the tab's record reports what reconciling it at start
     /// left, since such a tab reconciles nothing itself.
-    pub reconcile_reports: Option<Sender<ReconcileReport>>,
+    pub reconcile_reports: Broadcast<ReconcileReport>,
     /// Where the session reports a delivery save that failed or recovered and work that failed
     /// to stop, which a tab tells its user.
-    pub delivery_reports: Option<Sender<DeliveryReport>>,
+    pub delivery_reports: Broadcast<DeliveryReport>,
     /// The client that observes what the session's automations see itself, and says when a
     /// `next` delivery may take a turn.
     pub client_automations: Option<Arc<ClientAutomations>>,
@@ -147,7 +146,7 @@ pub struct TabRuntime {
     /// Where the session tells the front end that another controller queued a person's
     /// prompt, and which one, so the front end names it and lifts the hold a cancel left on
     /// the next turn, as a prompt typed in the front end does.
-    pub person_prompts: Option<Sender<Option<Controller>>>,
+    pub person_prompts: Broadcast<Option<Controller>>,
     /// Starts the session without background tasks, as a front end that exits once its work
     /// is done asks.
     pub without_background: bool,

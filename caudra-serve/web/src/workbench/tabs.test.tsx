@@ -3,7 +3,8 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { CHAT_TAB, tabId, worktreeKey, type CenterTab, type WorktreeTab } from "@/center/model"
+import { FIRST_CHAT_TAB, tabId, worktreeKey, type CenterTab, type WorktreeTab } from "@/center/model"
+import { fallbackStructure } from "@/diff/model"
 import { EVENTS_PATH } from "@/events/stream"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { Worktree } from "@/projects/api"
@@ -102,6 +103,30 @@ test("an unedited preview stays a preview", async () => {
   expect(store.getState().center.groups.main!.preview).toBe(FILE_ID)
 })
 
+test.each<[string, string, "tracked" | "untracked" | "conflicts" | "truncated" | "ignored", boolean]>([
+  ["tracked", "# Saved", "tracked", true],
+  ["empty tracked", "", "tracked", true],
+  ["ignored", "", "ignored", false],
+  ["untracked", "", "untracked", false],
+  ["conflicted", "# Saved", "conflicts", false],
+  ["incomplete status", "# Saved", "truncated", false],
+])("the change gutter handles a %s file", async (_, old, kind, marked) => {
+  const store = onlineStore()
+  store.getState().openFile(WORKTREE, PATH)
+  store.getState().setSourceOpen(FILE_ID, true)
+  const status: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [], untracked: [], truncated: kind === "truncated" }
+  if (kind === "untracked" || kind === "conflicts") status[kind].push({ path: PATH, status: "M" })
+  const file: Document = { path: PATH, snapshot: { kind: "text", contents: old, hash: "h1" }, draft: "# Draft", saving: false, issue: null, error: null }
+  const diff = mock(async () => ({ etag: "v1", value: { path: PATH, old, new: old, binary: false, structure: fallbackStructure(old, old) } }))
+  const tree = mock(async () => ({ entries: kind === "ignored" ? [] : [{ path: PATH, kind: "file", symlink: false, bytes: 0 }], truncated: false }))
+  const client = { worktreeId: WORKTREE.worktree, diff, tree, previewDiff: () => new Promise(() => undefined) }
+  const workbench = { documents: { [PATH]: file }, status, batch: { sequence: 0, paths: new Set(), git: false, all: false }, update: () => undefined }
+  publishWorkbench(KEY, { worktree: {}, client, workbench } as unknown as HostedWorkbench)
+  await mountFile(store)
+  expect(document.querySelector(".cm-change-marker") !== null).toBe(marked)
+  expect(diff.mock.calls.length).toBe(kind === "untracked" || kind === "conflicts" || kind === "truncated" ? 0 : 1)
+})
+
 test("a file outside every project says so, and adds its folder as a project", async () => {
   const store = onlineStore()
   const addProject = mock(async (_path: string, _node?: NodeId) => true)
@@ -170,7 +195,7 @@ test("the next changed file takes the diff's place and stays a preview", async (
   await act(async () => document.querySelector<HTMLButtonElement>(NEXT)!.click())
 
   const main = store.getState().center.groups.main!
-  expect(main.tabs).toEqual([CHAT_TAB, tabId(WORKING)])
+  expect(main.tabs).toEqual([FIRST_CHAT_TAB, tabId(WORKING)])
   expect(main.active).toBe(tabId(WORKING))
   expect(main.preview).toBe(tabId(WORKING))
 })

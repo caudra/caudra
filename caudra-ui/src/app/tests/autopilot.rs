@@ -127,6 +127,7 @@ const NO_CHECK_UNENGAGED: &str = "a session never engaged owes no readiness chec
 const CHECK_ON_ENGAGE: &str = "an engagement must be checked for what it runs without";
 const CHECKED_ONCE: &str = "an engagement is checked once";
 const CAVEAT_CHANGES_NOTHING: &str = "a caveat must leave autopilot engaged";
+const LEFT_TO_THE_HOST: &str = "a tab with no implement handoff must leave the plan to its host";
 
 fn enable(app: &mut App) {
     app.restore_autopilot(AutopilotConfig::default());
@@ -526,6 +527,24 @@ fn the_user_gets_the_plan_back(before_the_end: fn(&mut App), left_to_you: bool) 
         app.status_bar.flash_text() == Some(PLAN_LEFT_TO_YOU),
         left_to_you
     );
+}
+
+/// A tab with no handoff, as one whose session another host runs, leaves the plan to the
+/// host's own controllers: it captures nothing and starts nothing.
+#[test]
+fn a_tab_with_no_handoff_leaves_the_plan_to_its_host() {
+    let mut app = plan_app();
+    enable(&mut app);
+    app.engage_autopilot(false);
+    app.update(agent_msg(AgentEvent::Autopilot(
+        AutopilotEvent::ImplementPlan { seq: SEQ },
+    )));
+
+    let actions = app.update(done_event());
+
+    assert!(actions.is_empty(), "{LEFT_TO_THE_HOST}");
+    assert!(app.implementing.is_none(), "{LEFT_TO_THE_HOST}");
+    assert!(app.state.plan.is_ready(), "{LEFT_TO_THE_HOST}");
 }
 
 fn noted_request(note: Option<AutopilotNote>) -> Box<PermissionRequest> {

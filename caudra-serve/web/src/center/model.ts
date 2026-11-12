@@ -3,9 +3,13 @@ import { z } from "zod"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
 
 export const CENTER_LAYOUT_KEY = "caudra-center-layout"
-export const CHAT_TAB = "chat"
 export const MAX_GROUPS = 8
-const LAYOUT_VERSION = 1
+const LAYOUT_VERSION = 2
+const SINGLE_CHAT_VERSION = 1
+const SINGLE_CHAT_TAB = "chat"
+const CHAT_PREFIX = "chat:"
+const NEW_CHAT_PREFIX = "chat-new:"
+const FIRST_CHAT_NONCE = "first"
 const MAX_RECENT = 32
 const FULL = 100
 const HALF = 50
@@ -28,7 +32,10 @@ export interface WorktreeRef {
 export type DiffTarget = "working" | "staged" | "commit" | "range" | "revision"
 
 export type CenterTab =
-  | { kind: "chat" }
+  /** A session's chat, on the machine and instance it was shown on. */
+  | { kind: "chat"; session: string; node: NodeId; instance?: string }
+  /** A chat yet to start, which asks where, beside `cwd` on `node` when given. */
+  | { kind: "chat-new"; nonce: string; node?: NodeId; cwd?: string }
   | { kind: "change-request"; host: string; repo: string; number: number }
   | { kind: "terminal"; id: number; node: NodeId }
   | { kind: "browser"; node: NodeId; project: string; page: string; target?: string }
@@ -45,6 +52,26 @@ export type CenterTab =
   | ({ kind: "merge"; path: string } & WorktreeRef)
 
 export type WorktreeTab = Extract<CenterTab, { kind: "file" | "diff" | "graph" | "commit" | "merge" }>
+export type ChatTab = Extract<CenterTab, { kind: "chat" }>
+
+/** Where a session's chat shows when the page shows it:
+ * - `route`: the address only, the tabs as they are
+ * - `follow`: the address changed, so its tab comes to the front unless it
+ *   is the focused chat already, else the focused chat shows it
+ * - `retarget`: its tab comes to the front, else the focused chat shows it
+ * - `tab`: its tab comes to the front, else the focused chat shows it when
+ *   it is a new chat, else a new tab opens
+ * - `group`: in that pane, at `index` among its tabs when given
+ * - `split`: in a new pane on the `split` edge of pane `beside`
+ * - `bind`: in place of the new chat tab that started it */
+export type ChatPlacement =
+  | "route"
+  | "follow"
+  | "retarget"
+  | "tab"
+  | { group: GroupId; index?: number }
+  | { split: Edge; beside: GroupId }
+  | { bind: TabId }
 
 export interface TabGroup {
   tabs: TabId[]
@@ -68,14 +95,47 @@ export interface CenterLayout {
   groups: Record<GroupId, TabGroup>
   tabs: Record<TabId, CenterTab>
   activeGroup: GroupId
+  /** The chat tab focused last, whose session the address names. */
+  chat: TabId | null
 }
+
+/** The new chat tab a layout with no other tab shows. */
+export const FIRST_CHAT: CenterTab = { kind: "chat-new", nonce: FIRST_CHAT_NONCE }
+export const FIRST_CHAT_TAB = tabId(FIRST_CHAT)
 
 export const DEFAULT_LAYOUT: CenterLayout = {
   version: LAYOUT_VERSION,
   root: { kind: "group", id: MAIN_GROUP },
-  groups: { [MAIN_GROUP]: { tabs: [CHAT_TAB], active: CHAT_TAB, recent: [CHAT_TAB] } },
-  tabs: { [CHAT_TAB]: { kind: "chat" } },
+  groups: { [MAIN_GROUP]: { tabs: [FIRST_CHAT_TAB], active: FIRST_CHAT_TAB, recent: [FIRST_CHAT_TAB] } },
+  tabs: { [FIRST_CHAT_TAB]: FIRST_CHAT },
   activeGroup: MAIN_GROUP,
+  chat: FIRST_CHAT_TAB,
+}
+
+export function chatTab(session: string, node: NodeId, instance?: string): ChatTab {
+  return instance === undefined ? { kind: "chat", session, node } : { kind: "chat", session, node, instance }
+}
+
+export function chatTabId(session: string): TabId {
+  return `${CHAT_PREFIX}${encodeURIComponent(session)}`
+}
+
+export function isChatTab(tab: CenterTab | undefined): tab is Extract<CenterTab, { kind: "chat" | "chat-new" }> {
+  return tab?.kind === "chat" || tab?.kind === "chat-new"
+}
+
+/** The sessions whose chats their panes show now. */
+export function shownSessions(layout: CenterLayout): string[] {
+  return Object.values(layout.groups).flatMap(({ active }) => {
+    const tab = layout.tabs[active]
+    return tab?.kind === "chat" ? [tab.session] : []
+  })
+}
+
+/** The session the focused chat shows, or null for a new chat or none. */
+export function focusedSession(layout: CenterLayout): string | null {
+  const tab = layout.chat === null ? undefined : layout.tabs[layout.chat]
+  return tab?.kind === "chat" ? tab.session : null
 }
 
 export function browserProjectKey(node: NodeId, project: string): string {
@@ -97,7 +157,9 @@ export function worktreeRef({ node, instance, worktree }: WorktreeRef): Worktree
 export function tabId(tab: CenterTab): TabId {
   switch (tab.kind) {
     case "chat":
-      return CHAT_TAB
+      return chatTabId(tab.session)
+    case "chat-new":
+      return `${NEW_CHAT_PREFIX}${tab.nonce}`
     case "change-request":
       return `change-request:${encodeURIComponent(tab.host)}/${encodeURIComponent(tab.repo)}/${tab.number}`
     case "terminal":
@@ -160,8 +222,25 @@ function withGroup(layout: CenterLayout, group: GroupId, update: TabGroup): Cent
   return { ...layout, groups: { ...layout.groups, [group]: update } }
 }
 
+function isChatId(layout: CenterLayout, id: TabId): boolean {
+  return isChatTab(layout.tabs[id])
+}
+
+/** Keeps `chat` naming the chat focused last: the active pane's shown tab
+ * when it is a chat, else the one it named while it is open, else the
+ * active pane's chat shown last, else the first chat. */
+function settleChat(layout: CenterLayout): CenterLayout {
+  const shown = activeTab(layout)
+  const chat = isChatId(layout, shown)
+    ? shown
+    : layout.chat !== null && isChatId(layout, layout.chat)
+      ? layout.chat
+      : (layout.groups[layout.activeGroup]!.recent.find((id) => isChatId(layout, id)) ?? flatTabs(layout).find((id) => isChatId(layout, id)) ?? null)
+  return chat === layout.chat ? layout : { ...layout, chat }
+}
+
 export function focusGroup(layout: CenterLayout, group: GroupId): CenterLayout {
-  return layout.groups[group] && layout.activeGroup !== group ? { ...layout, activeGroup: group } : layout
+  return layout.groups[group] && layout.activeGroup !== group ? settleChat({ ...layout, activeGroup: group }) : layout
 }
 
 export function focusTab(layout: CenterLayout, id: TabId): CenterLayout {
@@ -169,7 +248,7 @@ export function focusTab(layout: CenterLayout, id: TabId): CenterLayout {
   if (group === undefined) return layout
   const current = layout.groups[group]!
   if (current.active === id && layout.activeGroup === group) return layout
-  return { ...withGroup(layout, group, { ...current, active: id, recent: remember(current.recent, id) }), activeGroup: group }
+  return settleChat({ ...withGroup(layout, group, { ...current, active: id, recent: remember(current.recent, id) }), activeGroup: group })
 }
 
 export interface OpenOptions {
@@ -197,7 +276,7 @@ export function openTab(layout: CenterLayout, tab: CenterTab, options: OpenOptio
   const index = Math.max(current.tabs.indexOf(current.active) + 1, pinnedCount(current))
   const tabs = [...current.tabs.slice(0, index), id, ...current.tabs.slice(index)]
   const opened = withGroup({ ...layout, tabs: { ...layout.tabs, [id]: tab } }, group, options.preview ? { ...current, tabs, preview: id } : { ...current, tabs })
-  return options.focus ? focusTab(opened, id) : opened
+  return options.focus ? focusTab(opened, id) : settleChat(opened)
 }
 
 /** Keeps `id` open when the next preview opens. */
@@ -246,8 +325,8 @@ export function unpinTab(layout: CenterLayout, id: TabId): CenterLayout {
 
 export type CloseScope = "others" | "right" | "saved" | "all"
 
-/** The tabs of `id`'s group that a bulk close closes: never a pinned tab or
- * the chat, and for `saved`, none that `unsaved` names. */
+/** The tabs of `id`'s group that a bulk close closes: never a pinned tab,
+ * and for `saved`, none that `unsaved` names. */
 export function closeTargets(layout: CenterLayout, id: TabId, scope: CloseScope, unsaved: (id: TabId) => boolean = () => false): TabId[] {
   const group = groupOf(layout, id)
   if (group === undefined) return []
@@ -259,7 +338,7 @@ export function closeTargets(layout: CenterLayout, id: TabId, scope: CloseScope,
     saved: (other) => !unsaved(other),
     all: () => true,
   }
-  return current.tabs.filter((other, position) => position >= pinnedCount(current) && other !== CHAT_TAB && chosen[scope](other, position))
+  return current.tabs.filter((other, position) => position >= pinnedCount(current) && chosen[scope](other, position))
 }
 
 /** Gives `from` the identity of `tab` where it stands: its place, focus,
@@ -274,7 +353,7 @@ function renameTab(layout: CenterLayout, from: TabId, id: TabId, tab: CenterTab)
   )
   const tabs = { ...layout.tabs, [id]: tab }
   delete tabs[from]
-  return { ...layout, groups, tabs }
+  return settleChat({ ...layout, groups, tabs, chat: layout.chat === null ? null : rename(layout.chat) })
 }
 
 /** Shows `tab` in place of `from`, keeping its place, focus and preview, or
@@ -304,13 +383,15 @@ function detach(layout: CenterLayout, id: TabId): CenterLayout {
   return withGroup(layout, group, current.preview === undefined || current.preview === id ? kept : { ...kept, preview: current.preview })
 }
 
-/** Closes `id`. Chat never closes. */
+/** Closes `id`. The last tab of all becomes a new chat instead, so the
+ * layout always shows one. */
 export function closeTab(layout: CenterLayout, id: TabId): CenterLayout {
-  if (id === CHAT_TAB || layout.tabs[id] === undefined) return layout
+  if (layout.tabs[id] === undefined) return layout
+  if (Object.keys(layout.tabs).length === 1) return replaceTab(layout, id, FIRST_CHAT)
   const detached = detach(layout, id)
   const tabs = { ...detached.tabs }
   delete tabs[id]
-  return { ...detached, tabs }
+  return settleChat({ ...detached, tabs })
 }
 
 function removeGroup(layout: CenterLayout, group: GroupId): CenterLayout {
@@ -363,7 +444,36 @@ export function splitWith(layout: CenterLayout, id: TabId, target: GroupId, edge
   const leaf: LayoutNode = { kind: "group", id: group }
   const root = insertBeside(detached.root, target, leaf, orientation, before, newId)
   const groups = { ...detached.groups, [group]: withPinned({ tabs: [id], active: id, recent: [id] }, Number(isPinned(layout, id))) }
-  return { ...detached, root, groups, activeGroup: group }
+  return settleChat({ ...detached, root, groups, activeGroup: group })
+}
+
+/** Shows the chat `tab` as `placement` says. */
+export function placeChat(layout: CenterLayout, tab: ChatTab, placement: ChatPlacement, newId: () => string): CenterLayout {
+  if (placement === "route") return layout
+  const id = tabId(tab)
+  const open = layout.tabs[id] !== undefined
+  if (typeof placement === "object") {
+    if ("bind" in placement) {
+      return layout.tabs[placement.bind] === undefined ? placeChat(layout, tab, "tab", newId) : focusTab(bindTab(layout, placement.bind, tab), id)
+    }
+    if ("group" in placement) {
+      const { group, index } = placement
+      if (!layout.groups[group]) return placeChat(layout, tab, "tab", newId)
+      if (index === undefined) return open && groupOf(layout, id) !== group ? moveTab(layout, id, group, layout.groups[group]!.tabs.length) : openTab(layout, tab, { group, focus: true })
+      if (open) return moveTab(layout, id, group, index)
+      const opened = openTab(layout, tab, { group })
+      return moveTab(opened, id, group, index > opened.groups[group]!.tabs.indexOf(id) ? index + 1 : index)
+    }
+    if (!layout.groups[placement.beside]) return placeChat(layout, tab, "tab", newId)
+    const opened = open ? layout : openTab(layout, tab, { group: placement.beside })
+    const split = splitWith(opened, id, placement.beside, placement.split, newId)
+    return split === opened ? focusTab(opened, id) : split
+  }
+  if (open) return placement === "follow" && layout.chat === id ? layout : focusTab(layout, id)
+  if (layout.chat !== null && (placement !== "tab" || layout.tabs[layout.chat]?.kind === "chat-new")) {
+    return focusTab(replaceTab(layout, layout.chat, tab), id)
+  }
+  return openTab(layout, tab, { focus: true })
 }
 
 function insertBeside(
@@ -462,7 +572,8 @@ const commitId = z.string().regex(/^[0-9a-f]+$/)
 const worktreeRefFields = { node: nodeIdSchema, instance: z.string().min(1).optional(), worktree: z.string().min(1) }
 const worktreeFields = { ...worktreeRefFields, path: z.string().min(1) }
 const tabSchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("chat") }),
+  z.strictObject({ kind: z.literal("chat"), session: z.string().min(1), node: nodeIdSchema, instance: z.string().min(1).optional() }),
+  z.strictObject({ kind: z.literal("chat-new"), nonce: z.string().min(1), node: nodeIdSchema.optional(), cwd: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal("change-request"), host: z.string().min(1), repo: z.string().min(1), number: z.number().int().positive() }),
   z.strictObject({ kind: z.literal("terminal"), id: z.number().int().nonnegative(), node: nodeIdSchema }),
   z.strictObject({ kind: z.literal("browser"), node: nodeIdSchema, project: z.string().min(1), page: z.string().min(1), target: z.string().min(1).optional() }),
@@ -494,7 +605,24 @@ const layoutSchema = z.strictObject({
   ),
   tabs: z.record(z.string(), tabSchema),
   activeGroup: z.string(),
+  chat: z.string().nullable().optional(),
 })
+
+/** A layout from before chats were tabs of their own, its one chat tab a
+ * new chat that the session the address names then fills. */
+function upgradeSingleChat(stored: unknown): unknown {
+  const layout = stored as { version?: unknown; groups: Record<string, Partial<TabGroup>>; tabs: Record<TabId, unknown> }
+  if (layout?.version !== SINGLE_CHAT_VERSION) return stored
+  const rename = (id: TabId) => (id === SINGLE_CHAT_TAB ? FIRST_CHAT_TAB : id)
+  const groups = Object.fromEntries(
+    Object.entries(layout.groups).map(([group, { tabs, recent, active, preview, ...rest }]) => [
+      group,
+      { ...rest, tabs: tabs?.map(rename), recent: recent?.map(rename), active: active && rename(active), ...(preview === undefined ? {} : { preview: rename(preview) }) },
+    ])
+  )
+  const tabs = Object.fromEntries(Object.entries(layout.tabs).map(([id, tab]) => (id === SINGLE_CHAT_TAB ? [FIRST_CHAT_TAB, FIRST_CHAT] : [id, tab])))
+  return { ...layout, version: LAYOUT_VERSION, groups, tabs }
+}
 
 /** The layout `text` holds, repaired to keep every rule the operations
  * keep, or the default one. A placeholder for a page never made goes, since
@@ -503,7 +631,7 @@ export function parseLayout(text: string | null): CenterLayout {
   if (text === null) return DEFAULT_LAYOUT
   let parsed: z.infer<typeof layoutSchema>
   try {
-    const result = layoutSchema.safeParse(JSON.parse(text))
+    const result = layoutSchema.safeParse(upgradeSingleChat(JSON.parse(text)))
     if (!result.success) return DEFAULT_LAYOUT
     parsed = result.data
   } catch {
@@ -535,15 +663,8 @@ export function parseLayout(text: string | null): CenterLayout {
   }
   const root = prune(repairSizes(parsed.root), placeOnce)
   if (root === null || Object.keys(groups).length > MAX_GROUPS) return DEFAULT_LAYOUT
-  const order = groupOrder(root)
-  if (tabs[CHAT_TAB] === undefined) {
-    const first = groups[order[0]!]!
-    tabs[CHAT_TAB] = { kind: "chat" }
-    const pinned = pinnedCount(first)
-    groups[order[0]!] = { ...first, tabs: [...first.tabs.slice(0, pinned), CHAT_TAB, ...first.tabs.slice(pinned)] }
-  }
-  const activeGroup = groups[parsed.activeGroup] ? parsed.activeGroup : order[0]!
-  return { version: LAYOUT_VERSION, root, groups, tabs, activeGroup }
+  const activeGroup = groups[parsed.activeGroup] ? parsed.activeGroup : groupOrder(root)[0]!
+  return settleChat({ version: LAYOUT_VERSION, root, groups, tabs, activeGroup, chat: parsed.chat ?? null })
 }
 
 function repairSizes(node: LayoutNode): LayoutNode {

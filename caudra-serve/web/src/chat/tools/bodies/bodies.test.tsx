@@ -207,6 +207,15 @@ describe("bodies", () => {
     expect(container.textContent).not.toContain("early")
   })
 
+  test.each<[string, boolean, ToolOutput]>([
+    ["a picture it made", true, fixture("media").output],
+    ["text it read", false, { Plain: { text: "deepest" } }],
+  ])("a call inside a batch that returned %s shows it open: %p", (_name, open, output) => {
+    const container = mount(<OutputBody output={{ Batch: { entries: [{ ...READ_ENTRY, effect: "read_only", output }], text: "" } }} scope={`shown-${open}`} />)
+
+    expect(container.querySelector('[data-testid="nested-call"] .tool-body') !== null).toBe(open)
+  })
+
   test("a call inside a batch reads with the verb the registry gives the same call at the top", () => {
     const read = body("batch").querySelector('[data-testid="nested-call"][data-tool="file_read"]')
 

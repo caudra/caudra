@@ -4,6 +4,8 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+import { finger } from "./finger"
+
 const GIT_TIMEOUT = 20_000
 const MERGE = "Merge branch 'feature/login'"
 const COMMITTED = "Add c"
@@ -17,8 +19,6 @@ const PATCH = "v1.0.1"
 const TWO_FILES = "Add x and y"
 const OLDER = "Older Commit (→)"
 const NEWER = "Newer Commit (←)"
-/** How long a finger rests before it lifts so the page reads no flick, past the pager's 100 ms velocity window. */
-const STILL_FINGER_MS = 250
 const HOSTED_REMOTE = "https://github.com/example/demo.git"
 const OPEN_ON_HOST = "Open on github.com"
 const SHALLOW_DEPTH = "2"
@@ -299,6 +299,17 @@ test("a commit opens in a tab of its own, with every file's diff, its parents an
   const header = page.locator('header[aria-label="Commit"]').filter({ visible: true })
   await expect(header).toContainText(head)
   const mergeTab = page.getByTestId("commit-tab").filter({ hasText: MERGE })
+  const sidebarGraph = page.getByRole("tree", { name: "Commit graph", exact: true })
+  const sidebarRow = (name: string) => sidebarGraph.getByRole("treeitem", { name, exact: true })
+  const followed = async (shown: string, gone?: string) => {
+    if (info.project.use.isMobile) return
+    await expect(sidebarRow(shown)).toHaveAttribute("aria-current", "true")
+    await expect(sidebarRow(shown)).toHaveAttribute("aria-expanded", "true")
+    await expect(sidebarRow(shown)).toBeInViewport()
+    if (gone) await expect(sidebarRow(gone)).toHaveAttribute("aria-expanded", "false")
+    expect(await sidebarGraph.evaluate(tree => tree.contains(document.activeElement))).toBe(false)
+  }
+  await followed(TWO_FILES)
   const stepsTo = async (button: string, step: () => Promise<void>, shown: typeof commitTab, gone: typeof commitTab) => {
     await expect(header.getByRole("button", { name: button, exact: true })).toBeEnabled()
     await step()
@@ -307,30 +318,26 @@ test("a commit opens in a tab of its own, with every file's diff, its parents an
   }
   await stepsTo(OLDER, () => page.keyboard.press("ArrowRight"), mergeTab, commitTab)
   await expect(header).toContainText(MERGE)
+  await followed(MERGE, TWO_FILES)
   await stepsTo(NEWER, () => page.keyboard.press("ArrowLeft"), commitTab, mergeTab)
+  await followed(TWO_FILES, MERGE)
   if (info.project.use.hasTouch) {
     const box = (await header.boundingBox())!
-    const cdp = await page.context().newCDPSession(page)
-    const touch = (type: "touchStart" | "touchMove" | "touchEnd", x = 0) =>
-      cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x: box.x + box.width * x, y: box.y + box.height / 2, id: 1 }] })
-    const hold = async (...xs: number[]) => {
-      await touch("touchStart", xs[0])
-      for (const x of xs.slice(1)) await touch("touchMove", x)
-    }
+    const touch = await finger(page)
+    const hold = (...xs: number[]) => touch.hold(...xs.map(x => [box.x + box.width * x, box.y + box.height / 2] as const))
     const peek = page.getByTestId("commit-peek")
 
     await expect(header.getByRole("button", { name: OLDER, exact: true })).toBeEnabled()
     await hold(0.8, 0.75, 0.65, 0.55)
     await expect(peek.filter({ hasText: MERGE })).toBeInViewport()
     await page.screenshot({ path: info.outputPath("mid-drag.png") })
-    await page.waitForTimeout(STILL_FINGER_MS)
-    await touch("touchEnd")
+    await touch.lift()
     await expect(peek).toHaveCount(0)
     await expect(commitTab).toHaveAttribute("aria-selected", "true")
 
-    await stepsTo(OLDER, async () => { await hold(0.8, 0.6, 0.4, 0.2); await touch("touchEnd") }, mergeTab, commitTab)
-    await stepsTo(NEWER, async () => { await hold(0.2, 0.4, 0.6, 0.8); await touch("touchEnd") }, commitTab, mergeTab)
-    await cdp.detach()
+    await stepsTo(OLDER, async () => { await hold(0.8, 0.6, 0.4, 0.2); await touch.lift() }, mergeTab, commitTab)
+    await stepsTo(NEWER, async () => { await hold(0.2, 0.4, 0.6, 0.8); await touch.lift() }, commitTab, mergeTab)
+    await touch.detach()
   }
   const file = (path: string) => page.getByRole("region", { name: path, exact: true }).filter({ visible: true })
   await expect(file("x.ts").getByLabel("Diff for x.ts")).toBeVisible()
@@ -346,7 +353,16 @@ test("a commit opens in a tab of its own, with every file's diff, its parents an
   await (await popup).close()
 
   await header.getByRole("button", { name: /^Open parent / }).click()
-  await expect(page.getByTestId("commit-tab").filter({ hasText: MERGE })).toHaveAttribute("aria-selected", "true")
+  await expect(mergeTab).toHaveAttribute("aria-selected", "true")
+  if (!info.project.use.isMobile) {
+    await sidebarRow(TWO_FILES).hover()
+    const card = page.locator('[data-slot="hover-card-content"]').filter({ hasText: TWO_FILES })
+    await card.screenshot({ path: info.outputPath("hover-card.png") })
+    await card.getByRole("button", { name: "View Commit", exact: true }).click()
+    await expect(commitTab).toHaveAttribute("aria-selected", "true")
+    await expect(card).toHaveCount(0)
+    await followed(TWO_FILES, MERGE)
+  }
   expect(errors).toEqual([])
 })
 

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_acp::NativeAttachment;
+use caudra_agent::native::QueueAsk;
 #[cfg(test)]
 use caudra_agent::session::SessionEvent;
 use caudra_agent::session::SessionSelection;
@@ -800,6 +801,7 @@ impl SessionRuntime {
                     .forward(SessionCommand::ReloadSettings { settings, reply });
             }
             command @ (SessionCommand::Answer { .. }
+            | SessionCommand::PermissionAnswer { .. }
             | SessionCommand::Mcp { .. }
             | SessionCommand::ClientSpend(_)) => {
                 self.handles.forward(command);
@@ -851,7 +853,8 @@ impl SessionRuntime {
     ) -> Result<QueueItemId, ControlError> {
         self.reset_run_notifications();
         prepend_preamble(&mut input.preamble, self.app.shell.drain_results());
-        self.handles.queue.push(QueueItem::Message {
+        let asked = self.app.queue.remote.as_ref().map(|_| input.clone());
+        let id = self.handles.queue.push(QueueItem::Message {
             text: input.message.clone(),
             image_count: input.images.len(),
             paste_ranges: Vec::new(),
@@ -861,7 +864,15 @@ impl SessionRuntime {
             displayed: true,
             prepared: false,
             controller,
-        })
+        })?;
+        if let Some(input) = asked {
+            self.app.queue.ask_host(QueueAsk::Submit {
+                id,
+                input,
+                admission: PromptAdmission::Queue,
+            });
+        }
+        Ok(id)
     }
 
     pub(super) fn change_model_with(
@@ -1264,8 +1275,10 @@ impl SessionRuntime {
     }
 
     pub(super) fn cancel_task(&mut self, task_id: String) {
-        if let Some(background) = self.handles.background()
-            && let Some(task) = background.resident_status(&task_id)
+        if let Some(task) = self
+            .app
+            .session_tasks()
+            .and_then(|tasks| tasks.resident_status(&task_id))
         {
             self.app.kill_task(&task);
             return;

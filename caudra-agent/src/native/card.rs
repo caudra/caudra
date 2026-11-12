@@ -11,8 +11,10 @@ use caudra_storage::tool_outputs::ToolOutputRef;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::frame::NativeError;
 use super::payload::{WireBufferSnapshot, WireLarge};
 use super::project::Project;
+use super::unproject::{FromWire, inline};
 use crate::code::output::{
     CodeCall, CodeCallStatus, CodeOutcome, CodeOutput, CodeProgressEvent, HostedResult,
 };
@@ -75,6 +77,21 @@ impl Project for ToolOutput {
     }
 }
 
+impl FromWire for ToolOutput {
+    fn from_wire(wire: WireToolOutput) -> Result<Self, NativeError> {
+        Ok(match wire {
+            WireToolOutput::Answers(sheet) => Self::Answers(FromWire::from_wire(sheet)?),
+            WireToolOutput::Batch { entries, text } => Self::Batch {
+                entries: FromWire::from_wire(entries)?,
+                text,
+            },
+            WireToolOutput::Mcp(output) => Self::Mcp(FromWire::from_wire(output)?),
+            WireToolOutput::Code(output) => Self::Code(FromWire::from_wire(*output)?),
+            WireToolOutput::Card(output) => output,
+        })
+    }
+}
+
 wire_struct!(
     /// An answer with the form it was picked against, which its stored form
     /// leaves to the tool call's input.
@@ -107,6 +124,14 @@ impl Project for McpOutput {
             output: self.clone(),
             helper: self.helper,
         }
+    }
+}
+
+impl FromWire for McpOutput {
+    fn from_wire(wire: WireMcpOutput) -> Result<Self, NativeError> {
+        let WireMcpOutput { mut output, helper } = wire;
+        output.helper = helper;
+        Ok(output)
     }
 }
 
@@ -260,5 +285,44 @@ impl Project for ToolDoneEvent {
             documents: documents.project(),
             accounting: accounting.project(),
         }
+    }
+}
+
+impl FromWire for ToolDoneEvent {
+    fn from_wire(wire: WireToolDone) -> Result<Self, NativeError> {
+        let WireToolDone {
+            id,
+            tool,
+            output,
+            is_error,
+            annotation,
+            written_path,
+            written_paths,
+            remote_written_paths,
+            output_ref,
+            output_limits,
+            model_suffix,
+            model_output,
+            model_output_from_ref,
+            documents,
+            accounting,
+        } = wire;
+        Ok(Self {
+            id,
+            tool: FromWire::from_wire(tool)?,
+            output: FromWire::from_wire(output)?,
+            is_error,
+            annotation,
+            written_path,
+            written_paths,
+            remote_written_paths,
+            output_ref,
+            output_limits: FromWire::from_wire(output_limits)?,
+            model_suffix,
+            model_output: model_output.map(inline).transpose()?,
+            model_output_from_ref,
+            documents,
+            accounting: FromWire::from_wire(accounting)?,
+        })
     }
 }

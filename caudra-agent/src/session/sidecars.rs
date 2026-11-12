@@ -642,7 +642,6 @@ impl ToolsPreviewSource {
     }
 
     /// A source over `registry` alone, under `config` and `profile`.
-    #[cfg(debug_assertions)]
     pub fn detached(
         registry: Arc<ToolRegistry>,
         config: AgentConfig,

@@ -1,6 +1,6 @@
 import type { EditorState, Extension } from "@codemirror/state"
 import { EditorView, ViewPlugin, type PluginValue, type ViewUpdate } from "@codemirror/view"
-import { highlightingFor, language, syntaxTree } from "@codemirror/language"
+import { foldedRanges, highlightingFor, language, syntaxTree } from "@codemirror/language"
 import type { SyntaxNode } from "@lezer/common"
 import { highlightTree } from "@lezer/highlight"
 
@@ -89,6 +89,19 @@ function sections(state: EditorState, from: number, to: number): Scope[] {
   return all.filter(scope => scope.end > scope.line && scope.line <= last && scope.end >= first)
 }
 
+/** Whether a fold hides `scope`'s header, or folds its body into its header's line. */
+export function foldedAway(state: EditorState, { line, end }: Scope): boolean {
+  const { doc } = state
+  const header = doc.line(line)
+  const last = doc.line(end).from
+  let hidden = false
+  foldedRanges(state).between(header.from, last, (from, to) => {
+    hidden = (from < header.from && header.from <= to) || (from <= header.to && last <= to)
+    if (hidden) return false
+  })
+  return hidden
+}
+
 /** Which candidates stick, following VS Code: the scope at depth `d` takes the slot `d` lines
  * below the top once its header has scrolled above that slot, until its end passes it. A scope
  * ending inside its slot slides the last line up. */
@@ -112,7 +125,11 @@ export function maxStickyLines(height: number, lineHeight: number): number {
   return Math.min(MAX_STICKY_LINES, Math.floor(height * MAX_BAND_SHARE / lineHeight))
 }
 
-type Measured = { placement: Placement; lineHeight: number; gutter: number; indent: number; width: number }
+/** The space between a pinned header's number and the right edge of the line numbers, as CodeMirror pads them. */
+const NUMBER_PADDING = 3
+
+/** `numbersEnd` is how far the line numbers reach into the gutters, which the change and fold gutters follow. */
+type Measured = { placement: Placement; lineHeight: number; gutter: number; numbersEnd: number; indent: number; width: number }
 
 class StickyScroll implements PluginValue {
   readonly view: EditorView
@@ -165,12 +182,15 @@ class StickyScroll implements PluginValue {
     const max = maxStickyLines(scroller.clientHeight, lineHeight)
     const { doc } = view.state
     const block = (line: number) => view.lineBlockAt(doc.line(line).from)
-    const candidates = scopes(view.state, view.lineBlockAtHeight(top).from, view.lineBlockAtHeight(top + max * lineHeight).to)
+    const candidates = scopes(view.state, view.lineBlockAtHeight(top).from, view.lineBlockAtHeight(top + max * lineHeight).to).filter(scope => !foldedAway(view.state, scope))
     const placement = stickyLayout(candidates, { top, lineHeight, lineTop: line => block(line).top, lineBottom: line => block(line).bottom }, max)
     const line = view.contentDOM.querySelector(".cm-line")
+    const gutters = scroller.querySelector<HTMLElement>(":scope > .cm-gutters")
+    const numbers = gutters?.querySelector(".cm-lineNumbers")
+    const gutter = gutters?.offsetWidth ?? 0
     return {
-      placement, lineHeight,
-      gutter: scroller.querySelector<HTMLElement>(":scope > .cm-gutters")?.offsetWidth ?? 0,
+      placement, lineHeight, gutter,
+      numbersEnd: gutters && numbers ? numbers.getBoundingClientRect().right - gutters.getBoundingClientRect().left : gutter,
       indent: view.contentDOM.getBoundingClientRect().left - scroller.getBoundingClientRect().left + (line ? parseFloat(getComputedStyle(line).paddingLeft) : 0),
       width: scroller.clientWidth,
     }
@@ -178,7 +198,7 @@ class StickyScroll implements PluginValue {
 
   write(measured: Measured | null) {
     if (!measured) return
-    const { placement: { lines, shift }, lineHeight, gutter, indent, width } = measured
+    const { placement: { lines, shift }, lineHeight, gutter, numbersEnd, indent, width } = measured
     this.lineHeight = lineHeight
     this.height = lines.length ? lines.length * lineHeight + shift : 0
     this.band.hidden = !lines.length
@@ -196,6 +216,7 @@ class StickyScroll implements PluginValue {
       row.style.zIndex = String(rows.length - index)
       row.style.transform = index === rows.length - 1 && shift ? `translateY(${shift}px)` : ""
       number.style.width = `${gutter}px`
+      number.style.paddingRight = `${gutter - numbersEnd + NUMBER_PADDING}px`
       text.style.paddingLeft = `${Math.max(indent - gutter, 0)}px`
     })
   }
@@ -271,7 +292,7 @@ const theme = EditorView.theme({
   },
   ".cm-sticky-line": { position: "relative", display: "flex", backgroundColor: "var(--background)" },
   ".cm-sticky-gutter": {
-    flex: "none", boxSizing: "border-box", padding: "0 3px 0 5px", textAlign: "right",
+    flex: "none", boxSizing: "border-box", paddingLeft: "5px", textAlign: "right",
     color: "var(--muted-foreground)", backgroundColor: "var(--muted)",
   },
   ".cm-sticky-text": { flex: "1", minWidth: 0, whiteSpace: "pre", overflow: "hidden", textOverflow: "ellipsis" },

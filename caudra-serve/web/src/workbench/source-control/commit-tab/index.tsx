@@ -8,6 +8,7 @@ import { FileTypeIcon } from "@/components/file-icon"
 import { Button } from "@/components/ui/button"
 import { copy } from "@/lib/clipboard"
 import { dispatchKey, keyContext, shellContext } from "@/lib/keybindings"
+import { useSwipePager } from "@/lib/swipe-pager"
 import { useApp } from "@/store"
 import { DiffBody, useFileDiff } from "../../diff-body"
 import type { HostedWorkbench } from "../../editors"
@@ -25,7 +26,6 @@ import { paint } from "../graph/lanes"
 import { Badge, sum } from "../graph/row"
 import { FileStats, Linked, Parents } from "../graph-tab/detail"
 import { useCommitNeighbours } from "./history"
-import { useSwipePager } from "./pager"
 
 const LINE_PX = 20
 const MAX_PLACEHOLDER_LINES = 30
@@ -61,7 +61,7 @@ function CommitView({ id, tab, shown, focused, hosted }: CommitTabProps & { host
   const step = (target: string | null | undefined) => target ? () => replace(id, { ...tab, id: target }) : undefined
   const newer = step(neighbours?.newer)
   const older = step(neighbours?.older)
-  const pager = useSwipePager({ newer: !!newer, older: !!older, onTurn: to => (to === "newer" ? newer : older)?.() })
+  const pager = useSwipePager({ previous: !!newer, next: !!older, onTurn: to => (to === "previous" ? newer : older)?.() })
   const onKey = useEffectEvent((event: KeyboardEvent) => {
     if (event.target !== document.body && !(event.target instanceof Node && scroller?.contains(event.target))) return
     dispatchKey(event, [

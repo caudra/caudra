@@ -11,8 +11,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use super::frame::NativeError;
 use super::payload::WireSnapshotLine;
 use super::project::Project;
+use super::unproject::FromWire;
 use crate::types::{BufferState, SharedBuf};
 
 /// The action a buffer with a click handler offers.
@@ -44,6 +46,33 @@ impl Project for SharedBuf {
                 .into_iter()
                 .collect(),
         }
+    }
+}
+
+/// The click handler of a buffer a front end copied from a host that offers
+/// [`BUFFER_CLICK_ACTION`]: the host runs the click, addressed by the buffer's id.
+pub struct RemoteClick;
+
+impl FromWire for SharedBuf {
+    fn from_wire(wire: WireBuffer) -> Result<Self, NativeError> {
+        let WireBuffer {
+            buffer_id,
+            revision,
+            lines,
+            actions,
+        } = wire;
+        let buffer = Self::restored(
+            buffer_id,
+            BufferState {
+                lines: Arc::new(FromWire::from_wire(lines)?),
+                revision,
+                replacements: 0,
+            },
+        );
+        if actions.iter().any(|action| action == BUFFER_CLICK_ACTION) {
+            buffer.set_click(Arc::new(RemoteClick));
+        }
+        Ok(buffer)
     }
 }
 
@@ -214,5 +243,25 @@ mod tests {
         assert!(buffer.project().actions.is_empty());
         buffer.set_click(Arc::new(()));
         assert_eq!(buffer.project().actions, [BUFFER_CLICK_ACTION]);
+    }
+
+    /// A front end's copy keeps the host's id, so a click it sends back names the host's
+    /// buffer, and offers the host's click without running anything itself.
+    #[test]
+    fn a_reversed_buffer_is_the_hosts_by_id_and_click() {
+        let buffer = SharedBuf::new();
+        buffer.append(line(FIRST));
+        let plain = SharedBuf::from_wire(buffer.project()).expect("a buffer reverses");
+        assert!(plain.click().is_none());
+
+        buffer.set_click(Arc::new(()));
+        let sent = buffer.project();
+        let copy = SharedBuf::from_wire(sent.clone()).expect("a buffer reverses");
+        assert_eq!(copy.id(), buffer.id());
+        assert!(copy.click().is_some_and(|click| click.is::<RemoteClick>()));
+        assert_eq!(
+            serde_json::to_value(copy.project()).expect("a buffer serializes"),
+            serde_json::to_value(sent).expect("a buffer serializes"),
+        );
     }
 }

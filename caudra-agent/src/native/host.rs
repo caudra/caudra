@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
+use caudra_automation::snapshot::AutomationState;
 use caudra_config::InboundPolicy;
 use caudra_providers::HistoryItem;
 use caudra_storage::background::{JobKind, JobOwner};
@@ -16,19 +17,25 @@ use caudra_workflow::WorkflowState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::automations::automation_section;
+use super::frame::NativeError;
+use super::goal::{GoalReads, WireAutopilotState, WireGoalSections, WireGoalState};
 use super::payload::WireSelectedMode;
 use super::project::Project;
+use super::unproject::FromWire;
 use crate::AgentMode;
 use crate::HistorySnapshot;
 use crate::background::TaskSnapshot;
 use crate::peers::PeerDescriptor;
 use crate::restart::{
-    DanglingCall, InterruptedCodeRun, InterruptedJob, OwedCodeReport, RestoredInterruption,
-    RestoredWork, RunDeadline, StopCause,
+    DanglingCall, InterruptedCodeRun, InterruptedJob, OwedCodeReport, Reopened, ReopenedView,
+    RestoredInterruption, RestoredWork, RunDeadline, StopCause,
 };
 use crate::session::peer_steward::PeerSlot;
 use crate::session::session_queue::SessionQueue;
-use crate::session::{BtwPrompt, ModelSlot, RunCancels, SelectedMode, SessionReadResources};
+use crate::session::{
+    BtwPrompt, ModelSlot, RunCancels, SelectedMode, SessionReadResources, SessionRuntimes,
+};
 use crate::types::TaskCard;
 
 /// The most transcript items one chunk carries.
@@ -39,6 +46,12 @@ impl Project for AgentMode {
 
     fn project(&self) -> WireSelectedMode {
         SelectedMode::from(self).project()
+    }
+}
+
+impl FromWire for AgentMode {
+    fn from_wire(wire: WireSelectedMode) -> Result<Self, NativeError> {
+        SelectedMode::from_wire(wire).map(Self::from)
     }
 }
 
@@ -177,13 +190,94 @@ impl Project for RestoredWork {
     }
 }
 
+/// What a tab does with what the session's reopening found cut off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireReopened {
+    Told,
+    Awaiting,
+    Resuming { at_once: bool },
+}
+
+impl Project for Reopened {
+    type Wire = WireReopened;
+
+    fn project(&self) -> WireReopened {
+        match *self {
+            Self::Told => WireReopened::Told,
+            Self::Awaiting => WireReopened::Awaiting,
+            Self::Resuming { at_once } => WireReopened::Resuming { at_once },
+        }
+    }
+}
+
+impl FromWire for Reopened {
+    fn from_wire(wire: WireReopened) -> Result<Self, NativeError> {
+        Ok(match wire {
+            WireReopened::Told => Self::Told,
+            WireReopened::Awaiting => Self::Awaiting,
+            WireReopened::Resuming { at_once } => Self::Resuming { at_once },
+        })
+    }
+}
+
+/// Where the resume of what the session's reopening found cut off stands, as a joining tab
+/// shows it. Each interrupted task's transcript stays on the host, for the tab to read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireReopenedView {
+    pub summary: String,
+    pub reopened: Option<WireReopened>,
+    pub at_once: bool,
+    pub chats: Vec<WireInterruptedJob>,
+}
+
+impl Project for ReopenedView {
+    type Wire = WireReopenedView;
+
+    fn project(&self) -> WireReopenedView {
+        let Self {
+            summary,
+            reopened,
+            at_once,
+            chats,
+        } = self;
+        WireReopenedView {
+            summary: summary.clone(),
+            reopened: reopened.as_ref().map(Project::project),
+            at_once: *at_once,
+            chats: chats.project(),
+        }
+    }
+}
+
+impl FromWire for ReopenedView {
+    fn from_wire(wire: WireReopenedView) -> Result<Self, NativeError> {
+        let WireReopenedView {
+            summary,
+            reopened,
+            at_once,
+            chats,
+        } = wire;
+        Ok(Self {
+            summary,
+            reopened: reopened.map(Reopened::from_wire).transpose()?,
+            at_once,
+            chats: chats
+                .into_iter()
+                .map(InterruptedJob::from_wire)
+                .collect::<Result<_, _>>()?,
+        })
+    }
+}
+
 /// What a reopened session found cut off and nobody took yet, the calls the main transcript
-/// left open, and whether the session resumes it on its own.
+/// left open, whether the session resumes it on its own, and where its resume stands.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireRestored {
     pub work: Option<WireRestoredWork>,
     pub dangling: Vec<WireDanglingCall>,
     pub resumes: bool,
+    pub reopened: Option<WireReopenedView>,
 }
 
 impl Project for RestoredInterruption {
@@ -198,6 +292,7 @@ impl Project for RestoredInterruption {
             work,
             dangling,
             resumes: self.session_resumes(),
+            reopened: self.view().as_ref().map(Project::project),
         }
     }
 }
@@ -282,7 +377,11 @@ pub struct WireHostSections {
     pub restored: WireRestored,
     pub tasks: Option<WireTasks>,
     pub workflows: Option<WorkflowState>,
+    /// The mirror the session's automation runtime published once it booted.
+    pub automations: Option<AutomationState>,
     pub transcript: WireTranscriptRef,
+    pub goal: WireGoalState,
+    pub autopilot: Option<WireAutopilotState>,
 }
 
 /// The host handles a native snapshot reads its [`WireHostSections`] from.
@@ -295,6 +394,9 @@ pub struct HostReads<'a> {
     pub peer: &'a PeerSlot,
     pub restored: &'a RestoredInterruption,
     pub resources: &'a SessionReadResources,
+    /// `None` once the session's runtimes stopped.
+    pub runtimes: Option<&'a SessionRuntimes>,
+    pub goals: GoalReads<'a>,
 }
 
 impl HostReads<'_> {
@@ -308,7 +410,10 @@ impl HostReads<'_> {
             peer,
             restored,
             resources,
+            runtimes,
+            goals,
         } = self;
+        let WireGoalSections { goal, autopilot } = goals.sections();
         WireHostSections {
             queue_generation: queue.generations().current(),
             task_epoch: cancels.task_epoch(),
@@ -325,7 +430,10 @@ impl HostReads<'_> {
                 .workflow
                 .as_ref()
                 .map(|workflow| WorkflowState::clone(&workflow.state())),
+            automations: runtimes.and_then(automation_section),
             transcript: WireTranscriptRef::of(&resources.history.load()),
+            goal,
+            autopilot,
         }
     }
 }
@@ -340,6 +448,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::restart::Interruption;
 
     const TOOL: &str = "bash";
     const CALL: &str = "call-1";
@@ -349,6 +458,8 @@ mod tests {
     const READ_TOOK: &str = "projecting a cut-off must leave it for the front end that takes it";
     const PAST_SNAPSHOT: &str = "a transcript ref must read no item appended after its snapshot";
     const STALE_READ: &str = "a rewritten transcript must void the reference to it";
+    const OFFERED: &str = "a joining tab must see the resume the session offers";
+    const NONE_PENDING: &str = "a tab joining after the resume must see none pending";
 
     fn item() -> HistoryItem {
         expand_message(&Message::user(TOOL.to_owned()), None).remove(0)
@@ -426,5 +537,34 @@ mod tests {
         restored.take();
         let taken = restored.project();
         assert!(taken.work.is_none() && taken.dangling.is_empty(), "{TAKEN}");
+    }
+
+    #[test]
+    fn a_joining_tab_reads_the_offered_resume_until_a_tab_takes_it() {
+        let open = DanglingCall {
+            call_id: CALL.to_owned(),
+            tool: TOOL.to_owned(),
+            input: json!({}),
+        };
+        let interruption = Interruption::new(RestoredWork::default(), vec![open], None, 0)
+            .expect("the main turn was cut off");
+        let summary = interruption.summary();
+        let restored = RestoredInterruption::default();
+        restored.reopen(Reopened::Awaiting, interruption);
+
+        let offered = restored.project().reopened;
+        restored.resume().unwrap();
+        let resumed = restored.project().reopened;
+
+        assert_eq!(
+            offered.map(|view| (view.summary, view.reopened)),
+            Some((summary, Some(WireReopened::Awaiting))),
+            "{OFFERED}"
+        );
+        assert_eq!(
+            resumed.map(|view| view.reopened),
+            Some(None),
+            "{NONE_PENDING}"
+        );
     }
 }

@@ -1,17 +1,19 @@
 import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { createPortal } from "react-dom"
-import { ChevronDownIcon, ChevronUpIcon, InfoIcon, LoaderCircleIcon } from "lucide-react"
+import { ChevronDownIcon, ChevronUpIcon, InfoIcon, LoaderCircleIcon, SearchIcon } from "lucide-react"
 import { Compartment, EditorState, Text } from "@codemirror/state"
 import { EditorView, drawSelection, keymap, lineNumbers } from "@codemirror/view"
-import { history, historyKeymap, indentWithTab } from "@codemirror/commands"
 import { syntaxHighlighting, type LanguageSupport } from "@codemirror/language"
 import { getNonce } from "get-nonce"
 
 import { Button } from "@/components/ui/button"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
 import { cn } from "@/lib/utils"
-import { deleteWordKeymap } from "@/workbench/delete-word"
+import { editing, reading } from "@/workbench/editing"
 import { language } from "@/workbench/language"
+import { MinimapButton } from "@/workbench/minimap-button"
+import { minimapHighlight } from "@/workbench/minimap-frame"
+import { useMinimap } from "@/workbench/minimap-setting"
 import { OCCURRENCE_BACKGROUND, mirrorOccurrences, occurrences } from "@/workbench/occurrences"
 import type { HunkAction } from "@/workbench/schema"
 import { setWordWrap, wordWrap, wrapSlot } from "@/workbench/word-wrap"
@@ -19,8 +21,11 @@ import { useWordWrap } from "@/workbench/word-wrap-setting"
 import { WrapButton } from "@/workbench/wrap-button"
 import { align, aligner, clearSpacers, spacers } from "./align"
 import { lineActions, oldNumbers, paintSide, paintUnified, painted, type Handlers, type LineWidgetSpec } from "./editor"
+import { FindBar, useDiffFind } from "./find-bar"
+import { deletedFind, deletedFindRows, findMarks, setFindMarks } from "./find-highlights"
 import { diffHighlight, diffLanguage } from "./highlight"
 import { HUNK_KEYS, hunkAt } from "./hunk"
+import { DiffMinimap, minimapFeed, type OldDoc } from "./minimap"
 import { DELETED_OCCURRENCE, deletedOccurrences } from "./occurrences"
 import { EVEN_SHARE, keepSidesShare, sidesShare, WHOLE } from "./split-setting"
 import { diffModel, engineNote, fallbackStructure, fileLine, lineCount, splitAlignment, splitLayout, unifiedLayout, withoutFinalBreak, type Alignment, type DiffStructure, type Excerpt, type HunkRef, type MoveLink, type Side, type SideLayout } from "./model"
@@ -99,14 +104,6 @@ const theme = EditorView.theme({
   [`& ::highlight(${DELETED_OCCURRENCE})`]: { backgroundColor: OCCURRENCE_BACKGROUND },
 })
 
-/** Native selection replacement copies syntax colors into inline styles the CSP blocks. */
-const typeOverSelection = EditorView.domEventHandlers({ beforeinput(event, view) {
-  if (view.state.readOnly || !event.cancelable || event.isComposing || view.composing || event.inputType !== "insertText" || event.data === null || view.state.selection.ranges.every(range => range.empty)) return false
-  event.preventDefault()
-  view.dispatch(view.state.replaceSelection(event.data), { userEvent: "input.type", scrollIntoView: true })
-  return true
-} })
-
 /** A file's diff in CodeMirror, from the structure the server sent: both sides next to each
  * other or the new text with old lines between, moved code linked to where it went, layout-only
  * and unchanged runs folded, and each hunk under a header. */
@@ -114,6 +111,9 @@ export default function DiffView(props: DiffViewProps) {
   const { path, old, next, fit = false, compact = false, onChange, hunkActions } = props
   const oldHost = useRef<HTMLDivElement>(null)
   const newHost = useRef<HTMLDivElement>(null)
+  const main = useRef<HTMLDivElement>(null)
+  const body = useRef<HTMLDivElement>(null)
+  const map = useRef<DiffMinimap | null>(null)
   const views = useRef<{ old: EditorView | null; new: EditorView | null }>({ old: null, new: null })
   const latest = useRef(props)
   latest.current = props
@@ -149,13 +149,17 @@ export default function DiffView(props: DiffViewProps) {
   const structure = useMemo(() => props.structure ?? fallbackStructure(old, latest.current.next), [props.structure, old, props.structure ? null : next])
   const model = useMemo(() => diffModel(structure, { old, new: latest.current.next }, props.excerpt), [structure, old, props.excerpt])
   const [expanded, setExpanded] = useState(NO_FOLDS)
+  const find = useDiffFind(withoutFinalBreak(old), shownText(next, editable), model, mode)
+  const revealed = useRef<number | null>(null)
   const [support, setSupport] = useState<LanguageSupport | null>(null)
   const dark = useSyncExternalStore(subscribeTheme, darkClass)
   const highlighter = diffHighlight(dark)
   const [slots, setSlots] = useState<ReadonlyMap<number, HTMLElement>>(new Map())
   const [change, setChange] = useState(-1)
   const [wrap] = useWordWrap()
-  const shown = useRef({ model, mode, change, deleted: [] as { before: number; old: { start: number; end: number } }[], alignment: null as Alignment | null })
+  const [showMinimap] = useMinimap()
+  const minimapShown = showMinimap && !fit
+  const shown = useRef({ model, mode, change, deleted: [] as { before: number; old: { start: number; end: number } }[], alignment: null as Alignment | null, old: null as OldDoc | null })
   shown.current = { ...shown.current, model, mode, change }
 
   const reveal = ({ side, line }: MoveLink["target"]) => {
@@ -191,7 +195,7 @@ export default function DiffView(props: DiffViewProps) {
     })
   }
   useEffect(() => () => cancelAnimationFrame(measuring.current), [])
-  const handlers = useRef<Handlers & { go: typeof go; hunkKey: typeof hunkKey; measure: typeof measure }>(null!)
+  const handlers = useRef<Handlers & { go: typeof go; hunkKey: typeof hunkKey; measure: typeof measure; minimap: () => void }>(null!)
   handlers.current ??= {
     expand: key => setExpanded(current => new Set(current).add(key)),
     reveal: target => reveal(target),
@@ -205,6 +209,7 @@ export default function DiffView(props: DiffViewProps) {
     go: step => go(step),
     hunkKey: (action, view) => hunkKey(action, view),
     measure: () => measure(),
+    minimap: () => map.current?.changed(),
     lineSlot: key => lineSlots.current.get(key)!,
     lineGap: key => {
       const gap = document.createElement("div")
@@ -238,40 +243,47 @@ export default function DiffView(props: DiffViewProps) {
 
   useEffect(() => {
     const base = [
-      EditorView.cspNonce.of(getNonce() ?? ""), drawSelection(), theme, painted, occurrences, syntaxSlot.of([]), highlightSlot.of([]),
+      EditorView.cspNonce.of(getNonce() ?? ""), drawSelection(), theme, painted, occurrences, findMarks, syntaxSlot.of([]), highlightSlot.of([]),
       keymap.of([
         { key: "Alt-F5", run: () => { handlers.current.go(1); return true } },
         { key: "Shift-Alt-F5", run: () => { handlers.current.go(-1); return true } },
       ]),
       hunkKeySlot.of([]), wrapSlot.of(wordWrap(wrap)), spacers, aligner(() => handlers.current.measure()),
-      lineActionSlot.of([]),
+      lineActionSlot.of([]), minimapFeed(() => handlers.current.minimap()),
     ]
     const created = {
       old: mode === "split" && oldHost.current ? new EditorView({ parent: oldHost.current, state: EditorState.create({
         doc: withoutFinalBreak(latest.current.old),
-        extensions: [base, numbered("old", () => latest.current.excerpt), EditorState.readOnly.of(true), mirrorOccurrences(() => views.current.new), EditorView.contentAttributes.of({ "aria-label": `Before ${path}` })],
+        extensions: [base, reading({ path }), numbered("old", () => latest.current.excerpt), EditorState.readOnly.of(true), mirrorOccurrences(() => views.current.new), EditorView.contentAttributes.of({ "aria-label": `Before ${path}` })],
       }) }) : null,
       new: newHost.current ? new EditorView({ parent: newHost.current, state: EditorState.create({
         doc: shownText(latest.current.next, editable),
         extensions: [
-          base, mode === "unified" ? [oldNumbers, deletedOccurrences] : mirrorOccurrences(() => views.current.old), numbered("new", () => latest.current.excerpt), EditorState.readOnly.of(!editable),
+          base, mode === "unified" ? [oldNumbers, deletedOccurrences, deletedFind] : mirrorOccurrences(() => views.current.old), numbered("new", () => latest.current.excerpt), EditorState.readOnly.of(!editable),
           EditorState.lineSeparator.of(latest.current.next.includes("\r\n") ? "\r\n" : "\n"),
           EditorView.contentAttributes.of({ "aria-label": `After ${path}`, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
           editable ? [
-            history(), typeOverSelection,
-            keymap.of([{ key: "Mod-s", run: () => { latest.current.save?.(); return true } }, ...historyKeymap, ...deleteWordKeymap, indentWithTab]),
+            editing({ path, save: () => latest.current.save?.() }),
             EditorView.updateListener.of(update => { if (update.docChanged) latest.current.onChange?.(update.state.sliceDoc()) }),
-          ] : [],
+          ] : reading({ path }),
         ],
       }) }) : null,
     }
     views.current = created
+    revealed.current = null
     return () => { created.old?.destroy(); created.new?.destroy(); views.current = { old: null, new: null } }
   }, [path, mode, editable])
 
   useEffect(() => {
+    if (!minimapShown || !main.current || !body.current) return
+    const created = new DiffMinimap(main.current, body.current, () => ({ views: views.current, model: shown.current.model, old: shown.current.old }))
+    map.current = created
+    return () => { created.destroy(); map.current = null }
+  }, [minimapShown, path, mode, editable])
+
+  useEffect(() => {
     for (const view of [views.current.old, views.current.new]) view?.dispatch({ effects: [
-      syntaxSlot.reconfigure(support ?? []), highlightSlot.reconfigure(syntaxHighlighting(highlighter)),
+      syntaxSlot.reconfigure(support ?? []), highlightSlot.reconfigure([syntaxHighlighting(highlighter), minimapHighlight.of(highlighter)]),
     ] })
   }, [support, highlighter, path, mode, editable])
 
@@ -316,8 +328,9 @@ export default function DiffView(props: DiffViewProps) {
       const spaced = (side: SideLayout) => measured ? { ...side, gaps: [] } : side
       shown.current.deleted = []
       shown.current.alignment = measured
-      before?.dispatch({ effects: [paintSide({ side: "old", doc: before.state.doc, model, layout: spaced(layout.old), actions: false, widgets: widgetLines.filter(widget => widget.side === "old") }, handlers.current), ...measured ? [] : [clearSpacers]] })
-      after.dispatch({ effects: [paintSide({ side: "new", doc: after.state.doc, model, layout: spaced(layout.new), actions, widgets: widgetLines.filter(widget => widget.side === "new") }, handlers.current), ...measured ? [] : [clearSpacers]] })
+      shown.current.old = null
+      before?.dispatch({ effects: [paintSide({ side: "old", doc: before.state.doc, model, layout: spaced(layout.old), actions: false, lineHeight: before.defaultLineHeight, widgets: widgetLines.filter(widget => widget.side === "old") }, handlers.current), ...measured ? [] : [clearSpacers]] })
+      after.dispatch({ effects: [paintSide({ side: "new", doc: after.state.doc, model, layout: spaced(layout.new), actions, lineHeight: after.defaultLineHeight, widgets: widgetLines.filter(widget => widget.side === "new") }, handlers.current), ...measured ? [] : [clearSpacers]] })
       measure()
       return
     }
@@ -325,8 +338,26 @@ export default function DiffView(props: DiffViewProps) {
     const layout = unifiedLayout(model, open)
     shown.current.deleted = layout.deleted
     const text = { doc: Text.of(old.split(LINE_BREAK)), tree: oldTree, highlighter, version: ++version.current, fileLine: (line: number) => fileLine(props.excerpt, "old", line) }
-    after.dispatch({ effects: paintUnified(after.state.doc, model, layout, text, actions, handlers.current, widgetLines, commentActions) })
+    shown.current.old = text
+    after.dispatch({ effects: paintUnified(after.state.doc, model, layout, text, actions, handlers.current, after.defaultLineHeight, widgetLines, commentActions) })
   }, [model, expanded, mode, old, oldTree, highlighter, actions, path, editable, props.excerpt, widgetLines, commentActions, wrap])
+
+  useEffect(() => {
+    const deleted = mode === "unified" && find.result.matches.some(match => match.side === "old")
+      ? deletedFindRows(Text.of(old.split(LINE_BREAK)), find.result.matches, find.match, props.excerpt) : new Map()
+    for (const side of ["old", "new"] as const) views.current[side]?.dispatch({ effects: setFindMarks.of({
+      matches: find.result.matches.filter(match => match.side === side), current: find.match, deleted,
+    }) })
+  }, [find.result, find.match, mode, old, props.excerpt, path, editable])
+
+  useEffect(() => {
+    const match = find.match
+    if (!find.open || !match || revealed.current === find.revision) return
+    if (match.fold && !expanded.has(match.fold)) { handlers.current.expand(match.fold); return }
+    revealed.current = find.revision
+    if (mode === "unified" && match.side === "old") { reveal(match); return }
+    views.current[match.side]?.dispatch({ selection: { anchor: match.from, head: match.to }, effects: EditorView.scrollIntoView(match.from, { y: "center" }) })
+  }, [find.open, find.match, find.revision, expanded, mode, path, editable])
 
   useEffect(() => {
     const keys = new Set(lineWidgets.map(widget => widget.key))
@@ -340,7 +371,21 @@ export default function DiffView(props: DiffViewProps) {
   const changes = model.changes.length
   const sides = { old: `${sideIds}old`, new: `${sideIds}new` }
   const share = useMemo(() => mode === "split" ? sidesShare() : 0, [mode])
-  return <div role="region" aria-label={`Diff for ${path}`} data-layout={mode} className={cn("dv flex min-w-0 flex-col", !fit && "min-h-0 flex-1")}>
+  const content = <div ref={body} className={cn("dv-body", !fit && "min-h-0 min-w-0 flex-1 overflow-auto overscroll-contain")}>
+    {mode === "split"
+      ? <ResizablePanelGroup
+        orientation="horizontal"
+        style={GROUP_STYLE}
+        defaultLayout={{ [sides.old]: share, [sides.new]: WHOLE - share }}
+        onLayoutChanged={(layout, { requestedLayout }) => keepSidesShare((requestedLayout ?? layout)[sides.old])}
+      >
+        <ResizablePanel id={sides.old} defaultSize={EVEN} minSize={SIDE_MIN} style={SIDE_STYLE}><div ref={oldHost} className="dv-side" /></ResizablePanel>
+        <ResizableHandle aria-label={RESIZE_SIDES} />
+        <ResizablePanel id={sides.new} minSize={SIDE_MIN} style={SIDE_STYLE}><div ref={newHost} className="dv-side" /></ResizablePanel>
+      </ResizablePanelGroup>
+      : <div ref={newHost} className="dv-side" />}
+  </div>
+  return <div role="region" aria-label={`Diff for ${path}`} data-layout={mode} onKeyDownCapture={compact ? undefined : find.keyDown} className={cn("dv flex min-w-0 flex-col", !fit && "min-h-0 flex-1")}>
     {!compact && <div className="flex min-h-11 shrink-0 flex-wrap items-center gap-2 border-b px-2 text-xs text-muted-foreground">
       {structure.badge && <span className="rounded border px-1.5 py-0.5">{structure.badge}</span>}
       <span className="font-mono"><span className="dv-stat-added">+{structure.stat.added}</span> <span className="dv-stat-removed">-{structure.stat.removed}</span></span>
@@ -351,24 +396,14 @@ export default function DiffView(props: DiffViewProps) {
       </span>}
       <span aria-live="polite">{changes === 0 ? "No changes" : change < 0 ? `${changes} change${changes === 1 ? "" : "s"}` : `Change ${change + 1} of ${changes}`}</span>
       <WrapButton />
+      {!fit && <MinimapButton />}
+      <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Find in diff" title="Find in diff (Ctrl/Cmd+F)" aria-expanded={find.open} onClick={event => find.show(event.currentTarget)}><SearchIcon /></Button>
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Previous change" title="Previous change (Shift+Alt+F5)" disabled={change <= 0} onClick={() => go(-1)}><ChevronUpIcon /></Button>
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Next change" title="Next change (Alt+F5)" disabled={change >= changes - 1} onClick={() => go(1)}><ChevronDownIcon /></Button>
+      {find.open && <FindBar find={find} />}
     </div>}
     {compact && noteLine}
-    <div className={cn("dv-body", !fit && "min-h-0 flex-1 overflow-auto overscroll-contain")}>
-      {mode === "split"
-        ? <ResizablePanelGroup
-          orientation="horizontal"
-          style={GROUP_STYLE}
-          defaultLayout={{ [sides.old]: share, [sides.new]: WHOLE - share }}
-          onLayoutChanged={(layout, { requestedLayout }) => keepSidesShare((requestedLayout ?? layout)[sides.old])}
-        >
-          <ResizablePanel id={sides.old} defaultSize={EVEN} minSize={SIDE_MIN} style={SIDE_STYLE}><div ref={oldHost} className="dv-side" /></ResizablePanel>
-          <ResizableHandle aria-label={RESIZE_SIDES} />
-          <ResizablePanel id={sides.new} minSize={SIDE_MIN} style={SIDE_STYLE}><div ref={newHost} className="dv-side" /></ResizablePanel>
-        </ResizablePanelGroup>
-        : <div ref={newHost} className="dv-side" />}
-    </div>
+    {fit ? content : <div ref={main} className="flex min-h-0 flex-1">{content}</div>}
     {hunkActions && [...slots].map(([index, slot]) => model.hunks[index] && createPortal(hunkActions(model.hunks[index]), slot, String(index)))}
     {lineWidgets.map(widget => createPortal(widget.render(), lineSlots.current.get(widget.key)!, widget.key))}
   </div>

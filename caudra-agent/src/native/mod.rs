@@ -40,6 +40,13 @@ macro_rules! wire_struct {
                 $wire { $($field: $field.project()),+ }
             }
         }
+
+        impl $crate::native::FromWire for $source {
+            fn from_wire(wire: $wire) -> Result<Self, $crate::native::NativeError> {
+                let $wire { $($field),+ } = wire;
+                Ok($source { $($field: $crate::native::FromWire::from_wire($field)?),+ })
+            }
+        }
     };
 }
 
@@ -64,33 +71,52 @@ macro_rules! wire_unit_enum {
                 }
             }
         }
+
+        impl $crate::native::FromWire for $source {
+            fn from_wire(wire: $wire) -> Result<Self, $crate::native::NativeError> {
+                Ok(match wire {
+                    $($wire::$variant => $source::$variant),+
+                })
+            }
+        }
     };
 }
 
+mod automations;
 mod buffer;
 mod card;
+mod client;
 mod event;
 mod frame;
 #[cfg(debug_assertions)]
 pub mod frozen;
+mod goal;
 mod host;
 mod message;
 mod payload;
 pub mod project;
 mod query;
+mod queue;
 mod report;
 mod snapshot;
 mod stream;
+mod tasks;
+mod unproject;
 
+pub use automations::{AutomationFeed, CopiedAutomations, WireAutomations, automation_section};
 pub use buffer::{BUFFER_CLICK_ACTION, BufferFeed, WireBuffer, WireBufferChange, WireBufferUpdate};
 pub use card::{
     WireAnswer, WireAnswerSheet, WireBatchProgress, WireBatchToolEntry, WireCodeCall,
     WireCodeOutput, WireCodeProgress, WireHostedResult, WireMcpOutput, WireToolAccounting,
     WireToolDone, WireToolOutput, WireToolOutputLimits, WireToolStart,
 };
+pub use client::{CopiedReads, CopiedReopened, HeldReader, SessionCopy, StandIns, TakenReopened};
 pub use event::{WireEnvelope, WireEvent, WireQueueConsumedItem, WireSubagentInfo};
 pub use frame::{
     DecodedFrame, NATIVE_PROTOCOL_VERSION, NativeDecoder, NativeError, WireFrame, check_version,
+};
+pub use goal::{
+    GoalReads, GoalWatch, WireAutopilotLimits, WireAutopilotState, WireGoalSections, WireGoalState,
 };
 pub use host::{
     HostReads, TRANSCRIPT_CHUNK_ITEMS, WireDanglingCall, WireHostSections, WireInterruptedCodeRun,
@@ -121,10 +147,11 @@ pub use query::{
     WireContextReserve, WireContextSkill, WireContextSkillInventory, WireContextSnapshot,
     WireContextUsage, WireContextWindow, WirePrefix, WireSubagentHistory, WireSubagentRecord,
 };
+pub use queue::{CopiedQueue, QueueAsk, QueueNotice};
 pub use report::{
-    TabReportSources, TabReports, WireDeliveryReport, WireReconcileReport, WireRecovered,
-    WireRunStarted, WireScheduledRetry, WireStopLatch, WireTabReport, WireTabReportFrame,
-    WireTabSections,
+    TabReportChannels, TabReports, TabSections, WireDeliveryReport, WireReconcileReport,
+    WireRecovered, WireResumeOffer, WireRunStarted, WireScheduledRetry, WireStopLatch,
+    WireTabReport, WireTabReportFrame, WireTabSections,
 };
 pub use snapshot::{
     WireBoundaryFrame, WireOpenAside, WirePendingAsk, WireQueueDelivery, WireQueueEntry,
@@ -135,6 +162,12 @@ pub use stream::{
     BoundarySections, MirrorError, Mirrored, NATIVE_FRAME_BYTES, NativeEncoder, NativeMirror,
     StreamFrame, WireFrameRef, resolve_frame,
 };
+pub use tasks::{
+    RemoteTaskHost, RemoteTasks, ShellOutputRead, TaskArchive, TaskWatch, UNKNOWN_SHELL,
+    WireSessionWork, WireShellKept, WireShellOutput, WireShellView, WireTaskPage, WireTaskSections,
+    read_transcript, task_change, wire_transcript,
+};
+pub use unproject::{FromWire, inline};
 
 #[cfg(test)]
 pub(crate) use event::tests::wire_json;

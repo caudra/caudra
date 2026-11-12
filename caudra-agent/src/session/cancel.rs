@@ -1,7 +1,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::control::{CancelOutcome, CancelTarget, ControlError, TaskFuture};
+use futures_lite::future::Boxed;
+
+use super::control::{CancelOutcome, CancelTarget, ControlError};
 use crate::{CancelMap, CancelToken, ConversationControl};
 
 /// How every front end cancels its runs. A run is armed under its id before
@@ -234,7 +236,10 @@ impl RunCancels {
 
     /// `task` as a request asked now, which answers `StaleTask` instead of acting once a run
     /// started, a boundary opened or the session stopped before it runs.
-    pub fn fence_task(self: &Arc<Self>, task: TaskFuture) -> TaskFuture {
+    pub fn fence_task<T: Send + 'static>(
+        self: &Arc<Self>,
+        task: impl Future<Output = Result<T, ControlError>> + Send + 'static,
+    ) -> Boxed<Result<T, ControlError>> {
         let cancels = Arc::clone(self);
         let asked = cancels.task_epoch.load(Ordering::Acquire);
         Box::pin(async move {

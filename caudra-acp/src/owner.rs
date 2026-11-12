@@ -8,6 +8,7 @@ use caudra_agent::background::BackgroundTasks;
 use caudra_agent::context::ContextStore;
 use caudra_agent::headless::{InteractiveHandle, Live, SessionRun, SessionShares, SharedSession};
 use caudra_agent::mcp::McpHandle;
+use caudra_agent::native::{CopiedReads, TabReportChannels};
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::restart::RestoredInterruption;
@@ -34,7 +35,7 @@ use caudra_storage::sessions::SessionLease;
 use caudra_workflow::{WorkflowError, WorkflowRequest};
 use caudra_workspace::WorkspaceSession;
 use flume::{Receiver, WeakSender};
-use smol::{Timer, future};
+use smol::{Task, Timer, future};
 
 use crate::lifecycle::LeaseRelease;
 use crate::native::{HostLua, NodeIntents};
@@ -126,6 +127,26 @@ impl AttachedSession {
         }
     }
 
+    /// A session a host runs for a tab across a native channel, which closing lets go of: it
+    /// stops what `following` the channel does, then waits until `ending` ended it. The host's
+    /// session runs on.
+    pub(crate) fn channel<const N: usize>(following: [Task<()>; N], ending: Task<()>) -> Self {
+        let (in_flight, stopped) = flume::bounded::<()>(0);
+        let close = move |_| -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            Box::pin(async move {
+                for task in following {
+                    task.cancel().await;
+                }
+                ending.await;
+                drop(in_flight);
+            })
+        };
+        Self {
+            close: Some(Box::new(close)),
+            stopped,
+        }
+    }
+
     /// What tells when the session's runtime has stopped, which may be long after
     /// [`Self::close`] ended.
     pub fn fence(&self) -> StopFence {
@@ -207,8 +228,14 @@ pub struct NativeReads {
     /// subagent histories, path locks, mailbox and task host, and where its swaps and settings
     /// go.
     pub shares: SessionShares,
-    /// How the host resolves what a controller across a link asks by intent.
-    pub intents: NodeIntents,
+    /// How the host resolves what a controller across a link asks by intent: `None` for a
+    /// front end's copy of a session another host runs, which only that host serves.
+    pub intents: Option<NodeIntents>,
+    /// Where the session's runtime reports to the tab that shows it.
+    pub tab_reports: TabReportChannels,
+    /// What a front end's copy keeps current of the host's runtimes: `None` in process, where
+    /// the runtimes are read in place.
+    pub copied: Option<CopiedReads>,
 }
 
 impl NativeReads {
@@ -233,7 +260,9 @@ impl NativeReads {
             restored: handle.restored.clone(),
             resources: handle.resources.clone(),
             shares: handle.shares(),
-            intents,
+            intents: Some(intents),
+            tab_reports: handle.tab_reports().clone(),
+            copied: None,
         }
     }
 }

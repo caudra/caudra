@@ -66,3 +66,17 @@ export function useGraph(client: ReturnType<typeof workbenchClient>, query: Grap
   }, [client, key, state.loading, state.next])
   return { ...state, more }
 }
+
+/** Reads further pages while `seeking` names something the loaded rows lack,
+ * up to `MAX_SEEK_PAGES` for each thing sought. True once it gave up. */
+export function useSeek(seeking: string | null, graph: ReturnType<typeof useGraph>) {
+  const [seek, setSeek] = useState({ key: "", pages: 0 })
+  const pages = seek.key === seeking ? seek.pages : 0
+  const { loading, next, more } = graph
+  useEffect(() => {
+    if (seeking === null || loading || next === null || pages >= MAX_SEEK_PAGES) return
+    setSeek({ key: seeking, pages: pages + 1 })
+    more()
+  }, [seeking, loading, next, more, pages])
+  return seeking !== null && (next === null || pages >= MAX_SEEK_PAGES) && !loading
+}

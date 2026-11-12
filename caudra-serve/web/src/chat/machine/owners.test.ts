@@ -41,6 +41,7 @@ const IN_USE = "session is in use by another process"
 const REFUSED = "still sending an earlier replay"
 const HOST_REFUSED = -32004
 const FIRST = "first"
+const OTHER = "s9"
 
 const prompted = message({ type: "SentPrompt", sessionId: SESSION, promptId: "p1", messageId: "m1", text: FIRST, content: [{ type: "text", text: FIRST }] })
 
@@ -51,8 +52,8 @@ function refused(key: string, code: number, text: string): ChatStep {
 /** Opens `SESSION` on the server's own node, up to its load there, unanswered. */
 function selfLoading(): ChatStep[] {
   return [
-    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null } }),
-    effects.expect("WriteRoute"),
+    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null }, placement: "retarget" }),
+    effects.expect("ShowSession"),
     opens(SELF),
     effects.ignore("SetServerFeatures"),
     staysPut(SESSION),
@@ -76,21 +77,21 @@ const unwanted = [effects.expect("CloseSocket", { key: LINKED_KEY }), effects.ex
 const onOwner = model((current) => expect(current.sessions[SESSION]).toMatchObject({ node: LINKED, instance: INSTANCE, blockedBy: null, readiness: "ready" }))
 
 test.each([false, true])("a linked owner overrides a self listing, including an in-flight held refusal (%s)", (late) => {
-  const openedOnSelf = message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null, node: SELF, instance: SECOND_INSTANCE } })
+  const openedOnSelf = message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null, node: SELF, instance: SECOND_INSTANCE }, placement: "retarget" })
   const routed: ChatStep[] = late
     ? [
         openedOnSelf,
-        effects.expect("WriteRoute"),
+        effects.expect("ShowSession"),
         opens(SELF),
         effects.ignore("SetServerFeatures"),
         staysPut(SESSION),
         effects.ignore("RefreshProjects"),
         world(OWNED),
-        effects.expect("WriteRoute"),
+        effects.expect("ShowSession"),
         refused(SELF, SESSION_IN_USE, IN_USE),
         effects.expectNo("FetchHolder"),
       ]
-    : [world(OWNED), effects.none(), openedOnSelf, effects.expect("WriteRoute")]
+    : [world(OWNED), effects.none(), openedOnSelf, effects.expect("ShowSession")]
   chatStory(
     given({}, LINKED_LISTING),
     ...routed,
@@ -108,7 +109,7 @@ test("a linked owner arriving during the holder lookup supersedes the held notic
     ...selfLoading(),
     refused(SELF, SESSION_IN_USE, IN_USE),
     world(OWNED),
-    effects.expect("WriteRoute"),
+    effects.expect("ShowSession"),
     effects.resolve("FetchHolder", ({ restoration }) => ({ type: "HolderFound", restoration, holder: { pid: HOLDER_PID, takeOver: true } })),
     model((current) => expect(current.sessions[SESSION]).toMatchObject({ readiness: "loading", blockedBy: null })),
     ...linkedLoads(),
@@ -119,8 +120,8 @@ test("a linked owner arriving during the holder lookup supersedes the held notic
 test("a linked owner's held refusal never offers Move to server", () => {
   chatStory(
     given({}, { ...LINKED_LISTING, ...OWNED }),
-    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null, node: SELF } }),
-    effects.expect("WriteRoute"),
+    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null, node: SELF }, placement: "retarget" }),
+    effects.expect("ShowSession"),
     ...linkedLoading(),
     refused(LINKED_KEY, SESSION_IN_USE, IN_USE),
     ...unwanted,
@@ -134,8 +135,8 @@ test("a linked owner's held refusal never offers Move to server", () => {
 test("a selected host's refusal does not open another instance", () => {
   chatStory(
     given({}, { nodeListing: listing(linkedNode([instanceRow(INSTANCE), instanceRow(SECOND_INSTANCE)])) }),
-    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null, node: LINKED, instance: INSTANCE } }),
-    effects.expect("WriteRoute"),
+    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null, node: LINKED, instance: INSTANCE }, placement: "retarget" }),
+    effects.expect("ShowSession"),
     ...linkedLoading(),
     refused(LINKED_KEY, HOST_REFUSED, REFUSED),
     ...unwanted,
@@ -150,7 +151,7 @@ test("the first status snapshot routes a restored tab to its owner before nodes 
   chatStory(
     given({ sessions: { [SESSION]: emptySession(SESSION, DIR) }, activeSessionId: SESSION }),
     world(OWNED),
-    effects.expect("WriteRoute"),
+    effects.expect("ShowSession"),
     model((current) => expect(Object.keys(current.links)).toEqual([LINKED_KEY])),
     ...linkedLoads(),
     onOwner
@@ -177,8 +178,8 @@ const flushed: ChatStep[] = [effects.ignore("ScheduleFlush"), message({ type: "F
 function twoOwners(): ChatStep[] {
   return [
     ...selfReady(SECOND_SESSION),
-    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null, node: LINKED, instance: INSTANCE } }),
-    effects.expect("WriteRoute", { sessionId: SESSION }),
+    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null, node: LINKED, instance: INSTANCE }, placement: "retarget" }),
+    effects.expect("ShowSession", { sessionId: SESSION }),
     ...linkedLoads(),
     onOwner,
   ]
@@ -223,8 +224,8 @@ test("a child's ask waits in its parent's seat, named for the child, and not in 
 test("a child first heard of while its parent loads is read from its saved pages once the load is in", () => {
   chatStory(
     given({}, LINKED_LISTING),
-    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null, node: LINKED, instance: INSTANCE } }),
-    effects.expect("WriteRoute", { sessionId: SESSION }),
+    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null, node: LINKED, instance: INSTANCE }, placement: "retarget" }),
+    effects.expect("ShowSession", { sessionId: SESSION }),
     ...linkedLoading(),
     (run) => message({ type: "ReceivedSubagent", key: LINKED_KEY, channel: run.model.links[LINKED_KEY]!.channel!, report: { sessionId: SESSION, subagentId: CHILD, childSessionId: CHILD_SESSION, parentToolCallId: "first-child" } })(run),
     effects.ignore("Held"),
@@ -232,5 +233,20 @@ test("a child first heard of while its parent loads is read from its saved pages
     effects.ignore(...LOAD_SIDE_EFFECTS),
     effects.expect("ReadChildPage", { key: LINKED_KEY, sessionId: SESSION, subagentId: CHILD, read: { position: "end", have: [] } }),
     model((current) => expect(current.sessions[SESSION]!.delegations).toEqual({ "first-child": CHILD }))
+  )
+})
+
+test("a session loaded beside the shown one follows its owner in the background", () => {
+  chatStory(
+    given({ sessions: { [SESSION]: emptySession(SESSION, DIR), [OTHER]: emptySession(OTHER, DIR) }, activeSessionId: OTHER }),
+    world(OWNED),
+    effects.expectNo("ShowSession"),
+    effects.expect("OpenSocket", { key: SELF }),
+    model((current) => {
+      expect(current.activeSessionId).toBe(OTHER)
+      expect(Object.keys(current.links)).toContain(LINKED_KEY)
+    }),
+    ...linkedLoads(),
+    onOwner
   )
 })

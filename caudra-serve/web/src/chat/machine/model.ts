@@ -1,3 +1,4 @@
+import type { ChatPlacement } from "@/center/model"
 import type { Failure } from "@/chat/machine/messages"
 import type { Ask, ChatEvent, ChatSession } from "@/chat/types"
 import type { ModelCatalog } from "@/composer/catalog"
@@ -82,6 +83,8 @@ export interface Start {
   node: NodeId
   cwd: string
   model?: string
+  /** Where its chat shows once it starts. */
+  placement: ChatPlacement
   attempt: number
   /** The channel it was sent on, while it waits for the answer. */
   sentOn: number | null

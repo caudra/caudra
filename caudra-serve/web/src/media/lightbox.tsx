@@ -1,8 +1,9 @@
-import { lazy, Suspense, useRef } from "react"
+import { lazy, Suspense, useEffect, useRef, useState } from "react"
 import { ChevronLeftIcon, ChevronRightIcon, PanelRightIcon, XIcon } from "lucide-react"
 
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { usePanel } from "@/router"
+import { imageCache } from "./image-cache"
 import { mediaKey, type MediaItem } from "./model"
 import ImageViewer from "./image-viewer"
 
@@ -24,9 +25,12 @@ export default function Lightbox({
   const images = items.filter((entry) => entry.kind === "image")
   const position = images.findIndex((entry) => mediaKey(entry) === mediaKey(item))
   const browsable = position >= 0 && images.length > 1
+  const beside = (direction: number) => images[(position + direction + images.length) % images.length]
   const move = (direction: number) => {
-    if (browsable) select(images[(position + direction + images.length) % images.length])
+    if (browsable) select(beside(direction))
   }
+  const [decoded] = useState(imageCache)
+  useEffect(() => decoded.forget, [decoded])
   return (
     <Dialog
       open
@@ -82,7 +86,15 @@ export default function Lightbox({
             <XIcon className="size-5" />
           </button>
         </div>
-        {item.kind === "image" && <ImageViewer item={item} move={move} />}
+        {item.kind === "image" && (
+          <ImageViewer
+            key={mediaKey(item)}
+            item={item}
+            neighbours={browsable ? { previous: beside(-1), next: beside(1) } : undefined}
+            move={move}
+            images={decoded}
+          />
+        )}
         {item.kind !== "image" && (
           <Suspense fallback={<p className="media-placeholder">Loading preview…</p>}>
             <Preview item={item} />

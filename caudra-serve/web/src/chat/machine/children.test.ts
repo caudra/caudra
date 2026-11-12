@@ -78,8 +78,8 @@ function oneCard(tier: ChildTier): ChatStep {
 /** Opens the session with `replayed` arriving before its load is answered, as a reload replays it. */
 function reloads(...replayed: ChatStep[]): ChatStep[] {
   return [
-    message({ type: "OpenedSession", listed: { id: SESSION, cwd: "/proj", title: null } }),
-    effects.expect("WriteRoute", { sessionId: SESSION }),
+    message({ type: "OpenedSession", listed: { id: SESSION, cwd: "/proj", title: null }, placement: "retarget" }),
+    effects.expect("ShowSession", { sessionId: SESSION }),
     opens(SELF),
     effects.ignore("SetServerFeatures"),
     staysPut(SESSION),
@@ -211,6 +211,7 @@ test("a closed session forgets the child it showed, so reopening it shows the pa
     message({ type: "ReleasedSession", request: "release-1", sessionId: SESSION }),
     effects.resolve("CloseSession", ({ request }) => ({ type: "CloseAnswered", request, sessionId: SESSION })),
     effects.expect("Done", { request: "release-1" }),
+    effects.expect("CloseChat", { sessionId: SESSION }),
     effects.ignore("ScheduleFlush"),
     model((current) => expect(current.openChildren).toEqual({}))
   )

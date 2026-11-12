@@ -39,6 +39,8 @@ mod sandbox;
 mod search;
 mod session;
 mod session_reads;
+pub(crate) mod session_tasks;
+use session_tasks::SessionTasks;
 pub(crate) mod session_state;
 mod settings;
 pub(crate) mod shell;
@@ -206,9 +208,10 @@ use caudra_agent::context::{ContextKey, ContextSnapshot, ContextStore};
 use caudra_agent::headless::InteractiveRun;
 use caudra_agent::learning::LearnerHandle;
 use caudra_agent::mentions;
+use caudra_agent::native::RemoteTasks;
 use caudra_agent::permissions::{AutopilotNote, PermissionManager, PermissionPolicyError};
 use caudra_agent::prompt::profile::PromptProfileCatalog;
-use caudra_agent::restart::RestoredInterruption;
+use caudra_agent::restart::{ReopenedView, RestoredInterruption};
 use caudra_agent::session::RunCancels;
 use caudra_agent::session::control::{
     ClientImplement, ClientSpend, ControlError, ControlReply, GoalRequest, RunControl,
@@ -739,9 +742,14 @@ pub struct App {
     pub exit_request: ExitRequest,
     pub(crate) exit_on_done: bool,
     pub(crate) background: Option<BackgroundTasks>,
+    /// A remote tab's copy of its host's tasks, read in place of a runtime of its own.
+    pub(crate) remote_tasks: Option<RemoteTasks>,
     pub(crate) task_host: Option<Arc<WorkflowHostContext>>,
     /// The tab's session runtime, which continues a stopped task for it.
     pub(crate) session_runtime: Option<Arc<dyn SessionControl>>,
+    /// Whether that runtime runs in the tab's process, reading the tab's own permissions. One
+    /// on another host is asked for each read.
+    pub(crate) runtime_in_process: bool,
     /// The answers the tab asked the session's runtime for and has yet to have.
     pending_answers: Vec<answers::PendingAnswer>,
     session_reads: session_reads::SessionReads,
@@ -749,6 +757,9 @@ pub struct App {
     /// Work Caudra stopping cut off that `/continue` resumes, until it is resumed or a new turn
     /// supersedes it.
     interrupted: Option<caudra_agent::restart::Interruption>,
+    /// What the host's reopening left to `/continue` on a tab of a session another host runs,
+    /// which asks that session to resume it.
+    remote_resume: Option<ReopenedView>,
     /// Where the session holds the reminder a reopened main chat reads with its next run, which
     /// a resume the app runs replaces with its own.
     pub(crate) session_reminder: Option<RestoredInterruption>,
@@ -1182,12 +1193,15 @@ impl App {
             exit_request: ExitRequest::None,
             exit_on_done: false,
             background: None,
+            remote_tasks: None,
             task_host: None,
             session_runtime: None,
+            runtime_in_process: true,
             pending_answers: Vec::new(),
             session_reads: session_reads::SessionReads::default(),
             task_continuation: None,
             interrupted: None,
+            remote_resume: None,
             session_reminder: None,
             shell_snapshot: Watch::default(),
             task_interactions: tasks::TaskInteractions::default(),
@@ -2353,10 +2367,8 @@ impl App {
         Vec::new()
     }
 
-    fn send_answer(&self, request_id: &str, answer: String) {
-        if let Some(answers) = &self.answers {
-            answers.answer(request_id, answer);
-        }
+    fn send_answer(&mut self, request_id: &str, answer: String) {
+        self.answer_question(request_id, answer, |_, _| {});
     }
 
     /// A decision only clears the prompt once it is recorded. Transient
@@ -4975,13 +4987,12 @@ impl App {
     /// published one. Rebuilding it here would show a prompt nothing was sent,
     /// so an edit to its profile since is noted above it instead.
     fn execute_system_prompt(&mut self) {
-        let bound = self.main_prompt();
+        let bound = self.bound_main_prompt();
         let system = bound
             .as_ref()
-            .map(|prompt| Arc::from(prompt.system.as_str()))
+            .map(|(prompt, _)| Arc::from(prompt.system.as_str()))
             .unwrap_or_else(|| Arc::from(""));
-        let edited = bound
-            .is_some_and(|prompt| prompt.outdated_by(self.state.system_prompt_profile.as_deref()));
+        let edited = bound.is_some_and(|(_, edited)| edited);
         self.system_prompt_modal
             .open(system, &self.state.system_prompt_profile_name, edited);
     }
@@ -5420,15 +5431,14 @@ impl App {
         self.follow_runs(&mut envelope);
         self.note_session_ask(&envelope);
         let session_owned = self
-            .background
-            .as_ref()
-            .is_some_and(|background| background.owns_event(&envelope));
+            .session_tasks()
+            .is_some_and(|tasks| tasks.owns_event(&envelope));
         if (envelope.task.is_some() || envelope.run_id == BACKGROUND_EVENT_RUN_ID) && !session_owned
         {
             return Vec::new();
         }
         if let Some(origin) = &envelope.task
-            && let Some(runtime) = &self.background
+            && let Some(runtime) = self.session_tasks()
             && let Some(card) =
                 runtime.resident_invocation_status(&origin.task_id, &origin.invocation_id)
             && card.kind == JobKind::Shell
@@ -6142,7 +6152,7 @@ impl App {
         if let AgentEvent::SubagentProgress { progress } = envelope.event {
             if let Some(origin) = &envelope.task {
                 if self.task_response_current(origin)
-                    && let Some(runtime) = &self.background
+                    && let Some(runtime) = self.session_tasks()
                     && let Some(card) =
                         runtime.resident_invocation_status(&origin.task_id, &origin.invocation_id)
                     && card.active()
@@ -8317,7 +8327,7 @@ impl App {
         if let Some(runtime) = self.session_runtime.as_ref().filter(|runtime| {
             runtime
                 .capabilities()
-                .supports(&UnsupportedControl::ClientState)
+                .supports(&UnsupportedControl::ClientSpend)
         }) {
             match runtime.request(SessionCommand::ClientSpend(Box::new(spend.clone())).into()) {
                 Ok(()) => return,
@@ -8393,11 +8403,12 @@ impl App {
         self.discard_all_pending_delegations();
         self.retain_resolved_subagents(TaskOutcome::Error, ERROR_TEXT, true);
         self.chats[0].fail_in_progress_except(message.into(), self.shell.active_ids());
+        let tasks = self.session_tasks().map(SessionTasks::held);
         for chat in self.chats.iter_mut().skip(1) {
             if chat.task_id().is_some_and(|id| {
-                self.background
+                tasks
                     .as_ref()
-                    .is_some_and(|background| background.resident_status(id).is_some())
+                    .is_some_and(|tasks| tasks.view().resident_status(id).is_some())
             }) {
                 continue;
             }
@@ -8415,13 +8426,14 @@ impl App {
         text: &str,
         preserve_session_tasks: bool,
     ) {
+        let tasks = self.session_tasks().map(SessionTasks::held);
         self.chat_index.retain(|_, &mut sub_idx| {
             if self.chats[sub_idx].is_finished()
                 || preserve_session_tasks
                     && self.chats[sub_idx].task_id().is_some_and(|id| {
-                        self.background
+                        tasks
                             .as_ref()
-                            .is_some_and(|background| background.resident_status(id).is_some())
+                            .is_some_and(|tasks| tasks.view().resident_status(id).is_some())
                     })
             {
                 true

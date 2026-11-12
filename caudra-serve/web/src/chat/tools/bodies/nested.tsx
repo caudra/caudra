@@ -3,7 +3,7 @@ import { useContext, useMemo } from "react"
 import { toolOutputSchema } from "@/acp/structured"
 import { brief } from "@/chat/budget"
 import { CodeBlock } from "@/chat/code-block"
-import { Entries, Text } from "@/chat/tools/bodies/kit"
+import { Entries, kindOf, Text, type OutputKind } from "@/chat/tools/bodies/kit"
 import { FallbackBody, OutputBody } from "@/chat/tools/bodies/output"
 import { ToolHeader } from "@/chat/tools/header"
 import { exitLabel, foundNothing, isFailure, outputProblem, PROBLEM_LABELS, provenanceParts, STATE_LABELS, verbFor, type HeaderParts, type LeftBehind, type Tone } from "@/chat/tools/model"
@@ -12,6 +12,9 @@ import { ProvenanceNote } from "@/chat/tools/provenance"
 import { toolEntry } from "@/chat/tools/registry"
 import { ServicesContext } from "@/chat/transcript"
 import type { Execution, Provenance } from "@/chat/types"
+
+/** Outputs made to be looked at, which a call inside another one shows open. */
+const SHOWN_OUTPUTS: ReadonlySet<OutputKind> = new Set(["Image", "SavedImage", "HtmlRender"])
 
 /** A call made inside another one, by a batch or a snippet, in the shape the row draws. */
 export interface NestedCall {
@@ -46,7 +49,7 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
     const parsed = call.output === undefined ? null : toolOutputSchema.safeParse(call.output)
     return parsed?.success ? parsed.data : null
   }, [call.output])
-  const [open, setOpen] = useOpen(`${sessionId}:${scope}`, call.opened || isFailure(call))
+  const [open, setOpen] = useOpen(`${sessionId}:${scope}`, call.opened || isFailure(call) || (output !== null && SHOWN_OUTPUTS.has(kindOf(output))))
   const entry = toolEntry(null, call.tool)
   const problem = call.execution === "succeeded" ? outputProblem(output) : null
   const parts: HeaderParts = {

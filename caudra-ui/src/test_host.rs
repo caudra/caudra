@@ -7,6 +7,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
+#[cfg(unix)]
+use caudra_acp::PolicySource;
+#[cfg(unix)]
+use caudra_acp::native::{LinkControllers, NativeLink, OperationIds, attach};
 use caudra_acp::{
     AcpAccounts, AcpHost, AcpParams, AcpRuntime, AcpRuntimeGuard, Open, SharedMcp, TabAutomations,
     TabChannel, TabMcp, TabParams,
@@ -36,6 +40,8 @@ use caudra_storage::id::SessionRef;
 use caudra_storage::sessions::SessionLease;
 use caudra_workflow::WorkflowRequest;
 use flume::{Receiver, RecvTimeoutError, Sender};
+#[cfg(unix)]
+use smol::net::unix::UnixStream;
 
 use crate::agent::AgentHandles;
 use crate::app::App;
@@ -45,6 +51,8 @@ use crate::{AppSession, TabOpener};
 const TABS_ONLY: &str = "a test host opens only the sessions its tabs hand it";
 const NO_ASIDES: &str = "the app must ask a test's runtime its side questions";
 const HOST_STOPPED: &str = "the test's host stopped";
+#[cfg(unix)]
+const REMOTE_CONTROLLER: &str = "a tab of another process";
 
 /// Makes the guard each session a tab opens stops its runtime through.
 pub(crate) type StopGuards = Arc<dyn Fn() -> Box<dyn AcpRuntimeGuard> + Send + Sync>;
@@ -99,10 +107,50 @@ impl AcpAccounts for ModelAccounts {
 /// whoever holds the opener holds it until the tabs it opened are gone, as the TUI's host
 /// outlives its tabs.
 pub(crate) fn opener(storage: StateDir, model: Model) -> TabOpener {
-    let host = Arc::new(AcpHost::for_tabs(params(model), storage, None, None));
+    let host = serving_host(storage, model);
     Arc::new(move |open, tab| {
         let opening = host.open_native(open, tab);
         Box::pin(async move { opening.await.map_err(|error| error.to_string()) })
+    })
+}
+
+/// A host over `storage` that serves each tab's session to its clients while the tab publishes
+/// it.
+pub(crate) fn serving_host(storage: StateDir, model: Model) -> Arc<AcpHost> {
+    Arc::new(AcpHost::for_tabs(params(model), storage, None, None))
+}
+
+/// Opens what `host` runs as a tab of another process does: joined on the host, served over a
+/// native channel, and kept as a copy on the tab's end, with no handle shared between the two.
+#[cfg(unix)]
+pub(crate) fn remote_opener(host: &Arc<AcpHost>) -> TabOpener {
+    remote_opener_under(host, None)
+}
+
+/// [`remote_opener`], over links held to `policy`.
+#[cfg(unix)]
+pub(crate) fn remote_opener_under(host: &Arc<AcpHost>, policy: Option<PolicySource>) -> TabOpener {
+    let host = Arc::clone(host);
+    let ids = Arc::new(OperationIds::default());
+    Arc::new(move |open, tab| {
+        let joining = host.open_native(open, TabParams::default());
+        let (ids, policy) = (Arc::clone(&ids), policy.clone());
+        Box::pin(async move {
+            let joined = joining.await.map_err(|error| error.to_string())?;
+            let link = NativeLink::admit(joined, policy)?;
+            let (tab_end, host_end) = UnixStream::pair().map_err(|error| error.to_string())?;
+            smol::spawn(async move {
+                link.serve(
+                    &LinkControllers::default(),
+                    REMOTE_CONTROLLER.into(),
+                    host_end.clone(),
+                    host_end,
+                )
+                .await;
+            })
+            .detach();
+            attach(tab_end.clone(), tab_end, &tab, ids).await
+        })
     })
 }
 

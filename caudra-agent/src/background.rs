@@ -47,6 +47,10 @@ use self::transcript::{
     TranscriptMessage,
 };
 
+#[cfg(debug_assertions)]
+use crate::AgentMode;
+#[cfg(debug_assertions)]
+use crate::tools::native::plan::PlanTarget;
 use crate::{
     AgentEvent, AgentInput, CancelToken, CancelTrigger, CommitRef, Envelope, EventSender,
     GuidanceOrigin, History, ImageSource, Mention, QueueItemId, Replacement, SharedHistory,
@@ -65,6 +69,8 @@ use crate::{
     },
     types::{BACKGROUND_EVENT_RUN_ID, TASK_DURATION_FIELD, task_output_access},
 };
+#[cfg(debug_assertions)]
+use caudra_providers::ThinkingConfig;
 
 const MAX_ACTIVE: usize = 32;
 pub const MAX_REQUEST_BYTES: usize = 128 * 1024;
@@ -272,6 +278,20 @@ struct Inner {
     /// What the previous process left unfinished, until a frontend takes it.
     restored: Mutex<RestoredWork>,
     transcript_cache: Mutex<HashMap<String, Option<TranscriptSnapshot>>>,
+    #[cfg(debug_assertions)]
+    restarts: Mutex<Vec<RestartSeen>>,
+}
+
+/// What a restart of interrupted work ran under, and what refused it.
+#[cfg(debug_assertions)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RestartSeen {
+    pub task_id: String,
+    pub mode: AgentMode,
+    pub plan: Option<PlanTarget>,
+    pub thinking: ThinkingConfig,
+    pub fast: bool,
+    pub refusal: Option<String>,
 }
 
 struct State {
@@ -803,6 +823,8 @@ impl BackgroundTasks {
         }
         Ok(Self(Arc::new(Inner {
             restored: Mutex::new(restored),
+            #[cfg(debug_assertions)]
+            restarts: Mutex::default(),
             shells: ShellExecutions::restore(dir.clone(), session, shells),
             dir,
             session,
@@ -1593,6 +1615,15 @@ impl BackgroundTasks {
         self.lock().generation
     }
 
+    /// Lists `record` as resident without saving it and tells whoever listens.
+    #[cfg(debug_assertions)]
+    pub fn hold_for_test(&self, record: TaskRecord) {
+        self.lock()
+            .records
+            .insert(record.invocation_id.clone(), record);
+        self.0.changed.notify(usize::MAX);
+    }
+
     #[cfg(test)]
     pub(crate) fn pause_admission_for_test(
         &self,
@@ -2159,17 +2190,8 @@ impl BackgroundTasks {
 
     pub fn owns_event(&self, envelope: &Envelope) -> bool {
         let state = self.lock();
-        self.event_record(&state, envelope).is_some_and(|record| {
-            !matches!(
-                envelope.event,
-                AgentEvent::Question(_)
-                    | AgentEvent::QuestionClosed { .. }
-                    | AgentEvent::QuestionResolved { .. }
-                    | AgentEvent::PermissionRequest(_)
-                    | AgentEvent::PermissionRequestUpdated(_)
-                    | AgentEvent::AuthRequired { .. }
-            ) || current_event(&state, record)
-        })
+        self.event_record(&state, envelope)
+            .is_some_and(|record| !asks_a_person(&envelope.event) || current_event(&state, record))
     }
 
     pub fn event_is_current(&self, envelope: &Envelope) -> bool {
@@ -2959,15 +2981,40 @@ impl BackgroundTasks {
         request_id: String,
         prompt: String,
     ) -> Result<TaskCard, String> {
-        self.continue_task(
-            ctx,
-            Continuation::Restart(job),
-            &job.task_id,
-            &job.label,
-            request_id,
-            prompt,
-        )
-        .await
+        let restarted = self
+            .continue_task(
+                ctx,
+                Continuation::Restart(job),
+                &job.task_id,
+                &job.label,
+                request_id,
+                prompt,
+            )
+            .await;
+        #[cfg(debug_assertions)]
+        self.0
+            .restarts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(RestartSeen {
+                task_id: job.task_id.clone(),
+                mode: ctx.mode.clone(),
+                plan: ctx.plan.clone(),
+                thinking: ctx.opts.thinking.clone(),
+                fast: ctx.opts.fast,
+                refusal: restarted.as_ref().err().cloned(),
+            });
+        restarted
+    }
+
+    /// The restarts of interrupted work this runtime ran, oldest first.
+    #[cfg(debug_assertions)]
+    pub fn restarts_seen(&self) -> Vec<RestartSeen> {
+        self.0
+            .restarts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     async fn continue_task(
@@ -4267,6 +4314,19 @@ fn eligible(record: &TaskRecord, generation: u64) -> bool {
 /// what its own jobs report, or it would wait on them forever.
 fn wakes_held(state: &State, owner: &JobOwner) -> bool {
     state.wakes_paused && *owner == JobOwner::Main
+}
+
+/// Whether `event` asks a person something, which only a run still going may.
+pub(crate) fn asks_a_person(event: &AgentEvent) -> bool {
+    matches!(
+        event,
+        AgentEvent::Question(_)
+            | AgentEvent::QuestionClosed { .. }
+            | AgentEvent::QuestionResolved { .. }
+            | AgentEvent::PermissionRequest(_)
+            | AgentEvent::PermissionRequestUpdated(_)
+            | AgentEvent::AuthRequired { .. }
+    )
 }
 
 fn current_event(state: &State, record: &TaskRecord) -> bool {

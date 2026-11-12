@@ -1,5 +1,5 @@
 .workbench { min-width: 0; min-height: 0; }
-.workbench .wb-action { min-height: 44px; min-width: 44px; padding: 0.5rem 0.75rem; border-radius: 0.375rem; font-size: 0.75rem; touch-action: manipulation; user-select: none; }
+.workbench .wb-action { min-height: 1.75rem; min-width: 1.75rem; padding: 0.25rem 0.5rem; border-radius: 0.375rem; font-size: 0.75rem; touch-action: manipulation; user-select: none; }
 .workbench .wb-action:disabled { opacity: 0.5; cursor: not-allowed; }
 .workbench .wb-action:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
 .workbench .wb-action:active { background: var(--accent); }
@@ -22,5 +22,6 @@
   .workbench.wb-picker { width: 100%; max-width: 100%; height: 100dvh; max-height: 100dvh; animation: none; border-radius: 0; padding: max(1rem, env(safe-area-inset-top)) 1rem max(1rem, env(safe-area-inset-bottom)); gap: 0.75rem; }
   .workbench .wb-minimap-toggle { display: none; }
 }
+@media (max-width: 767px), (pointer: coarse) { .workbench .wb-action { min-height: 44px; min-width: 44px; padding: 0.5rem 0.75rem; } }
 @media (hover: hover) { .workbench .wb-action:not(:disabled):hover { background: var(--accent); } }
 @media (pointer: coarse) { .workbench input, .workbench textarea, .workbench .wb-editor { font-size: 16px; } }

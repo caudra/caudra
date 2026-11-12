@@ -117,8 +117,8 @@ export const LOAD_SIDE_EFFECTS = ["ReceiveSessionMeta", "RefreshQueue", "Refresh
 /** Opens `sessionId`, the first on the server's own node, and loads it to ready. */
 export function selfReady(sessionId: string = SESSION, cwd: string = DIR): ChatStep[] {
   return [
-    message({ type: "OpenedSession", listed: { id: sessionId, cwd, title: null } }),
-    effects.expect("WriteRoute", { sessionId }),
+    message({ type: "OpenedSession", listed: { id: sessionId, cwd, title: null }, placement: "retarget" }),
+    effects.expect("ShowSession", { sessionId }),
     opens(SELF),
     effects.ignore("SetServerFeatures"),
     staysPut(sessionId),
@@ -133,8 +133,8 @@ export function selfReady(sessionId: string = SESSION, cwd: string = DIR): ChatS
 /** Opens `sessionId` on the server's own socket, already open, and loads it to ready. */
 export function alsoReady(sessionId: string, cwd: string = DIR): ChatStep[] {
   return [
-    message({ type: "OpenedSession", listed: { id: sessionId, cwd, title: null } }),
-    effects.expect("WriteRoute", { sessionId }),
+    message({ type: "OpenedSession", listed: { id: sessionId, cwd, title: null }, placement: "retarget" }),
+    effects.expect("ShowSession", { sessionId }),
     loads(sessionId),
     effects.ignore(...LOAD_SIDE_EFFECTS),
     model((current) => {
@@ -185,8 +185,8 @@ export function reconnects(key: string = SELF): ChatStep[] {
 export function linkedReady(sessionId: string = SESSION, instance: string = INSTANCE): ChatStep[] {
   const key = instanceKey(LINKED, instance)
   return [
-    message({ type: "OpenedSession", listed: { id: sessionId, cwd: DIR, title: null, node: LINKED, instance } }),
-    effects.expect("WriteRoute", { sessionId }),
+    message({ type: "OpenedSession", listed: { id: sessionId, cwd: DIR, title: null, node: LINKED, instance }, placement: "retarget" }),
+    effects.expect("ShowSession", { sessionId }),
     opens(key),
     staysPut(sessionId),
     loads(sessionId),

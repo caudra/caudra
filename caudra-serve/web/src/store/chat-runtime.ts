@@ -4,8 +4,10 @@ import type { StoreApi } from "zustand/vanilla"
 import { connectAcp, type AcpChannel, type AcpEvents, type AskAnswer } from "@/acp/connection"
 import type { OpenSocket } from "@/acp/socket"
 import { TICKET_PATH } from "@/acp/wire"
+import { chatTab, chatTabId } from "@/center/model"
 import type { ModelCatalog } from "@/composer/catalog"
 import { Refused } from "@/lib/api"
+import { nodeOf } from "@/lib/node"
 import { ActionLog, actionLogEnabled, exposeActionLog } from "@/lib/action-log"
 import type { RequestId } from "@/chat/types"
 import { keyOf, sessionKey } from "@/chat/machine/ctx"
@@ -450,9 +452,15 @@ export function createChatRuntime(
       case "RefreshProjects":
         void (effect.cwd === undefined ? get().refreshProjects() : get().refreshProjectsFor(effect.cwd, effect.node))
         return
-      case "WriteRoute":
-        deps.route.write(effect.sessionId)
+      case "CloseChat":
+        get().dropCenterTab(chatTabId(effect.sessionId))
         return
+      case "ShowSession": {
+        deps.route.write(effect.sessionId)
+        const shown = get().sessions[effect.sessionId]
+        get().placeChat(chatTab(effect.sessionId, nodeOf(shown), shown?.instance), effect.placement)
+        return
+      }
       case "Attribute":
         get().attribute(effect.sessionId, effect.messageId, effect.label)
         return

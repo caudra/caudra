@@ -70,12 +70,12 @@ impl PeerHold {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn blocked(&self) -> bool {
+    pub fn blocked(&self) -> bool {
         self.0.blocked.load(Ordering::Acquire)
             || self.controllers().values().any(|(blocked, _)| *blocked)
     }
 
-    pub(crate) fn paused(&self) -> bool {
+    pub fn paused(&self) -> bool {
         self.0.paused.load(Ordering::Acquire)
             || self.controllers().values().any(|(_, paused)| *paused)
     }

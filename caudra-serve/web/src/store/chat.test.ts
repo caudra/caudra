@@ -276,7 +276,7 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 async function running(store: AppStore, agent: ScriptedAgent) {
   await store.getState().newSession(DIR)
-  void store.getState().send(FIRST_PROMPT)
+  void store.getState().send(SESSION, FIRST_PROMPT)
   await until(() => agent.methods().includes("session/prompt") && store.getState().sessions[SESSION]?.turn !== null)
 }
 
@@ -332,9 +332,9 @@ test("new sessions open on the server's default or the chosen model, and prompts
   await store.getState().newSession(DIR)
   await store.getState().newSession(DIR, CHOSEN_MODEL)
 
-  void store.getState().send(FIRST_PROMPT)
+  void store.getState().send(SECOND_SESSION, FIRST_PROMPT)
   await until(() => agent.requests("session/prompt").length === 1 && store.getState().sessions[SECOND_SESSION]?.turn !== null)
-  void store.getState().send(STEER_PROMPT)
+  void store.getState().send(SECOND_SESSION, STEER_PROMPT)
   await until(() => agent.requests("session/prompt").length === 2)
 
   expect(agent.requests("session/new")).toEqual([
@@ -608,7 +608,7 @@ test("taking over a held session asks its terminal to let go as asked, keeps the
     ["user", SAID],
     ["agent", REPLIED],
   ])
-  expect(store.getState().send(FIRST_PROMPT)).toBe(true)
+  expect(store.getState().send(HELD_SESSION, FIRST_PROMPT)).toBe(true)
 })
 
 test.each([

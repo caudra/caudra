@@ -278,8 +278,8 @@ const RECORDED_ROWS: Record<string, Partial<ToolCallState>> = {
 /** Opens the session and answers its load with the recorded replay `lines`. */
 function reloads(lines: readonly string[]): ChatStep[] {
   return [
-    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null } }),
-    effects.expect("WriteRoute", { sessionId: SESSION }),
+    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null }, placement: "retarget" }),
+    effects.expect("ShowSession", { sessionId: SESSION }),
     opens(SELF),
     effects.ignore("SetServerFeatures"),
     staysPut(SESSION),

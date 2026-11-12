@@ -158,6 +158,44 @@ pub(crate) fn drafted_input(message: QueuedMessage) -> AgentInput {
     }
 }
 
+/// The item a copy shows for `entry` of its host's queue.
+fn mirrored_item(entry: &QueueEntrySnapshot) -> QueueItem {
+    let controller = entry.controller.clone();
+    let admission = match entry.lane {
+        QueueLane::Compact => {
+            return QueueItem::Compact {
+                run_id: 0,
+                message_id: entry.message_id,
+                controller,
+            };
+        }
+        QueueLane::Steer => PromptAdmission::Steer,
+        QueueLane::Interrupt => PromptAdmission::Interrupt,
+        QueueLane::Submitted | QueueLane::Queue | QueueLane::Held => PromptAdmission::Queue,
+    };
+    let input = AgentInput {
+        message_id: entry.message_id,
+        ..drafted_input(QueuedMessage {
+            text: entry.summary.clone(),
+            images: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            paste_ranges: Vec::new(),
+        })
+    };
+    QueueItem::Message {
+        text: entry.summary.clone(),
+        image_count: 0,
+        paste_ranges: Vec::new(),
+        input: Box::new(input),
+        run_id: 0,
+        admission,
+        displayed: entry.lane == QueueLane::Submitted,
+        prepared: false,
+        controller,
+    }
+}
+
 impl SessionQueue {
     /// Prompts wait in the mode `route` selects when they are queued, so a
     /// steer reaches a run only in the mode the session was in when it came.
@@ -930,6 +968,7 @@ impl SessionQueue {
             input,
             editing: false,
         });
+        self.sender.revision().advance();
         true
     }
 
@@ -968,6 +1007,45 @@ impl SessionQueue {
             editing: held.editing,
         }));
         entries
+    }
+
+    /// Shows `listing` in place of what it held, as a copy's stand-in for its host's queue,
+    /// marking each entry edited on the host or by an edit begun here on an id it still holds.
+    pub fn mirror(&self, listing: &QueueListing) {
+        let (held, waiting): (Vec<_>, Vec<_>) = listing
+            .entries
+            .iter()
+            .partition(|entry| entry.lane == QueueLane::Held);
+        {
+            let mut shown = lock(&self.held);
+            let editing: Vec<QueueItemId> = shown
+                .iter()
+                .filter(|held| held.editing)
+                .map(|held| held.id)
+                .collect();
+            *shown = held
+                .into_iter()
+                .map(|entry| HeldPrompt {
+                    id: entry.id,
+                    prompt: PendingPrompt {
+                        text: entry.summary.clone(),
+                        images: Vec::new(),
+                        paste_ranges: Vec::new(),
+                        admission: PromptAdmission::Queue,
+                        mode: None,
+                        controller: entry.controller.clone(),
+                    },
+                    input: None,
+                    editing: entry.editing || editing.contains(&entry.id),
+                })
+                .collect();
+        }
+        self.sender.mirror(
+            waiting
+                .into_iter()
+                .map(|entry| (entry.id, mirrored_item(entry), entry.editing)),
+            listing.delivery,
+        );
     }
 
     pub fn listing(&self) -> QueueListing {
@@ -1029,6 +1107,7 @@ impl SessionQueue {
 #[cfg(test)]
 mod tests {
     use std::sync::Barrier;
+    use std::thread;
     use std::time::Duration;
 
     use test_case::test_case;
@@ -1060,6 +1139,8 @@ mod tests {
     const OTHER_RELEASED: &str = "a controller letting go must leave every other controller's hold";
     const DROPPED_KEPT: &str = "a controller letting go must lift its own hold";
     const STALE_APPLIED: &str = "a change from an older or released attachment must be ignored";
+    const HELD_UNLISTED: &str =
+        "a hold must move the revision once its prompt is held, past a listing that missed it";
 
     #[derive(Clone, Copy, Debug)]
     enum Kind {
@@ -1245,6 +1326,27 @@ mod tests {
         let id = queue.prompt(input).unwrap();
         assert!(queue.hold(id));
         id
+    }
+
+    /// A listing read while a hold moves its prompt to the held lane shows it in neither, so the
+    /// hold moves the revision again once the prompt is held.
+    #[test]
+    fn a_hold_moves_the_revision_once_its_prompt_is_held() {
+        let (queue, _receiver, _) = announcing();
+        let id = queue.prompt(input()).unwrap();
+        let revision = queue.sender().revision();
+        let before = revision.get();
+        let shown = lock(&queue.held);
+        let holding = thread::spawn({
+            let queue = queue.clone();
+            move || queue.hold(id)
+        });
+        smol::block_on(revision.moved_from(before));
+        let missed = revision.get();
+        drop(shown);
+
+        assert!(holding.join().unwrap());
+        assert_ne!(revision.get(), missed, "{HELD_UNLISTED}");
     }
 
     /// A controller's withdrawal and the runtime's claim of its prompt, in either order: exactly

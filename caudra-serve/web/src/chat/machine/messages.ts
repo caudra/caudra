@@ -1,6 +1,7 @@
 import type { ContentBlock, SessionConfigOption, SessionUpdate } from "@agentclientprotocol/sdk"
 
 import type { AskAnswer } from "@/acp/connection"
+import type { ChatPlacement } from "@/center/model"
 import type { CancelOutcome, QueuedDelivery, QuestionResolved } from "@/acp/controls"
 import type { SubagentReport } from "@/acp/meta"
 import type { StructuredNotification } from "@/acp/structured"
@@ -37,15 +38,16 @@ interface Over {
 
 /** What the page asks of the chat. */
 export type Intent =
-  | { type: "OpenedSession"; listed: OpenTarget }
+  | { type: "OpenedSession"; listed: OpenTarget; placement: ChatPlacement }
+  | { type: "OpenedInBackground"; listed: OpenTarget }
   | { type: "Resumed"; sessionId: string | null }
-  | { type: "StartedNewSession"; request: string; cwd: string; model?: string; node: NodeId; instance?: string }
+  | { type: "StartedNewSession"; request: string; cwd: string; model?: string; node: NodeId; instance?: string; placement: ChatPlacement }
   | { type: "SentPrompt"; sessionId: string; promptId: string; messageId: string; text: string; content: ContentBlock[] }
   | { type: "QueuedPrompt"; sessionId: string; messageId: string; content: ContentBlock[]; delivery: QueuedDelivery }
   | { type: "ClickedStop"; sessionId: string }
   | { type: "AnsweredAsk"; requestId: RequestId; answer: AskAnswer }
-  | { type: "ClickedReopen" }
-  | { type: "PickedDirectory"; cwd: string }
+  | { type: "ClickedReopen"; sessionId: string }
+  | { type: "PickedDirectory"; sessionId: string; cwd: string }
   | { type: "ClickedReconnectNode"; target: InstanceTarget }
   | { type: "ReleasedSession"; request: string; sessionId: string }
   | { type: "ChangedOption"; request: string; sessionId: string; configId: string; value: string }

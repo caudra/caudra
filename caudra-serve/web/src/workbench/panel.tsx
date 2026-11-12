@@ -1,7 +1,9 @@
 import { lazy, Suspense, useEffect, useState } from "react"
 
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { CLEARED_SEARCH_LINK, type SearchLink } from "@/lib/layout"
+import { HelpButton } from "@/docs/help-button"
+import { usePhoneLayout } from "@/hooks/use-mobile"
+import { CLEARED_SEARCH_LINK, type PanelSelection, type SearchLink } from "@/lib/layout"
 import { nodeOf } from "@/lib/node"
 import { MachineName } from "@/nodes/machine"
 import { usePanel } from "@/router"
@@ -20,7 +22,7 @@ import "./workbench.css"
 const Picker = lazy(() => import("./picker"))
 const PROJECT = "project"
 const CAUDRA = "caudra"
-const VIEW_OPTION = "h-8 flex-1 rounded-none! text-xs text-muted-foreground not-first:border-l data-[state=on]:text-foreground pointer-coarse:h-11"
+const VIEW_OPTION = "h-6 px-3! text-xs text-muted-foreground data-[state=on]:text-foreground pointer-coarse:h-11"
 
 /** The session's worktree: its file tree or its changes, with quick open and search. */
 export default function WorkbenchPanel() {
@@ -41,11 +43,22 @@ function Unavailable() {
   const reason = useNoWorktreeReason()
   const failed = useApp(state => state.projectsError !== null)
   const refreshProjects = useApp(state => state.refreshProjects)
+  const phone = usePhoneLayout()
+  const { panel } = usePanel()
   return <div className="flex min-h-0 flex-1 flex-col gap-2 p-2" data-testid="workbench-unavailable">
-    {reason && <p className="px-2 pt-2 text-sm text-muted-foreground">{reason}</p>}
+    <div className="flex items-start">
+      {reason && <p className="flex-1 px-2 pt-2 text-sm text-muted-foreground">{reason}</p>}
+      {phone && <PhoneHelp panel={panel} />}
+    </div>
     {failed && <button className="wb-action self-start border" onClick={() => { void refreshProjects() }}>Refresh projects</button>}
     <WorktreeChoice />
   </div>
+}
+
+/** On a phone, Files and Changes have no title row, so their help sits in the panel. */
+function PhoneHelp({ panel }: { panel: PanelSelection }) {
+  if (panel !== "files" && panel !== "changes") return null
+  return <HelpButton className="ml-auto" topic={panel} label={panel === "files" ? "Files" : "Changes"} />
 }
 
 function WorktreePanel({ hosted }: { hosted: HostedWorkbench }) {
@@ -54,36 +67,39 @@ function WorktreePanel({ hosted }: { hosted: HostedWorkbench }) {
   const [picker, setPicker] = useState<{ kind: PickerKind; link?: SearchLink } | null>(null)
   const shownFile = useShownFile(worktree)
   const [caudraView, setCaudraView] = useCaudraFilesView()
+  const phone = usePhoneLayout()
   useEffect(() => {
     if (panel !== "files" || search.search === undefined) return
     setPicker({ kind: "search", link: search })
     setPanel("files", CLEARED_SEARCH_LINK)
   }, [panel, search.search])
+  const viewToggle = <ToggleGroup type="single" role="radiogroup" aria-label="Files to show" variant="outline" size="sm" spacing={0} value={caudraView ? CAUDRA : PROJECT}
+    onValueChange={value => { if (value) setCaudraView(value === CAUDRA) }}>
+    <ToggleGroupItem value={PROJECT} className={VIEW_OPTION}>Project</ToggleGroupItem>
+    <ToggleGroupItem value={CAUDRA} className={VIEW_OPTION}>Caudra</ToggleGroupItem>
+  </ToggleGroup>
   return <>
-    <div className="flex min-h-11 shrink-0 items-center border-b px-2">
+    <div className="flex min-h-8 shrink-0 items-center border-b px-2">
       <span className="min-w-0 flex-1 truncate px-1 text-xs text-muted-foreground" title={worktree.root}>{worktree.root.split("/").at(-1)}</span>
       <MachineName node={nodeOf(worktree)} />
       <button className="wb-action" onClick={() => setPicker({ kind: "quick" })}>Quick open</button>
       <button className="wb-action" onClick={() => setPicker({ kind: "search" })}>Search</button>
+      {phone && <PhoneHelp panel={panel} />}
     </div>
     {workbench.watch && <p role="status" className="shrink-0 px-3 py-2 text-xs text-muted-foreground">{workbench.watch}</p>}
     {workbench.backupFailed && <p role="alert" className="wb-error">Browser draft backup is unavailable. Save your edits before reloading or changing the window layout.</p>}
     {workbench.error && <div className="flex shrink-0 items-center border-b"><p role="alert" className="wb-error min-w-0 flex-1">{workbench.error}</p><button className="wb-action" onClick={() => { void workbench.refresh() }}>Retry</button></div>}
     <div className={panel === "files" ? "flex min-h-0 flex-1 flex-col" : "hidden"} data-testid="workbench-files">
       <WithOpenEditors>
-        <div className="flex shrink-0 border-y">
-          <ToggleGroup type="single" role="radiogroup" aria-label="Files to show" spacing={0} className="w-full rounded-none" value={caudraView ? CAUDRA : PROJECT}
-            onValueChange={value => { if (value) setCaudraView(value === CAUDRA) }}>
-            <ToggleGroupItem value={PROJECT} className={VIEW_OPTION}>Project</ToggleGroupItem>
-            <ToggleGroupItem value={CAUDRA} className={VIEW_OPTION}>Caudra</ToggleGroupItem>
-          </ToggleGroup>
-        </div>
         {caudraView
-          ? <CaudraPanel hosted={hosted} shown={panel === "files"} />
-          : <FileTree hosted={hosted} current={shownFile} shown={panel === "files"} />}
+          ? <>
+            <div className="flex min-h-8 shrink-0 items-center border-y px-2">{viewToggle}</div>
+            <CaudraPanel hosted={hosted} shown={panel === "files"} />
+          </>
+          : <FileTree hosted={hosted} current={shownFile} shown={panel === "files"} lead={viewToggle} />}
       </WithOpenEditors>
     </div>
-    <div className={panel === "changes" ? "flex min-h-0 flex-1 flex-col" : "hidden"}><SourceControl hosted={hosted} /></div>
+    <div className={panel === "changes" ? "flex min-h-0 flex-1 flex-col" : "hidden"}><SourceControl hosted={hosted} shown={panel === "changes"} /></div>
     {picker && <Suspense fallback={null}><Picker kind={picker.kind} link={picker.link} close={() => setPicker(null)} /></Suspense>}
   </>
 }

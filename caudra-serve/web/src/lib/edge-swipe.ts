@@ -10,8 +10,8 @@ const FLICK_SPEED = 0.4
 const STRETCH_FRACTION = 0.25
 
 export type Point = { x: number; y: number }
-/** Where a released page goes: to the newer commit on its left, the older one on its right, or back. */
-export type Settle = "newer" | "older" | "back"
+/** Where a released page goes: to the page on its left, the one on its right, or back. */
+export type Settle = "previous" | "next" | "back"
 
 export function isEdgeSwipe(start: Point, end: Point): boolean {
   const distance = end.x - start.x
@@ -27,12 +27,19 @@ export function rubberBand(offset: number, width: number): number {
   return Math.sign(offset) * limit * (1 - 1 / (Math.abs(offset) / limit + 1))
 }
 
-/** Where a page let go at `offset`, moving at `velocity` pixels per
- * millisecond, goes. A page dragged right shows the newer commit. */
-export function settleSwipe({ offset, velocity, width, newer, older }: { offset: number; velocity: number; width: number; newer: boolean; older: boolean }): Settle {
-  const target = offset > 0 ? "newer" : "older"
-  if (offset === 0 || !(target === "newer" ? newer : older)) return "back"
+/** Whether something dragged `offset` pixels and let go moving at `velocity`
+ * pixels per millisecond goes the rest of the way toward `direction`: past
+ * a share of its `size`, or flicked that way. */
+export function finishes({ offset, velocity, size, direction }: { offset: number; velocity: number; size: number; direction: 1 | -1 }): boolean {
   const flick = Math.abs(velocity) >= FLICK_SPEED
-  if (flick && Math.sign(velocity) !== Math.sign(offset)) return "back"
-  return flick || Math.abs(offset) >= width * TURN_FRACTION ? target : "back"
+  if (offset * direction <= 0 || (flick && Math.sign(velocity) !== direction)) return false
+  return flick || Math.abs(offset) >= size * TURN_FRACTION
+}
+
+/** Where a page let go at `offset`, moving at `velocity` pixels per
+ * millisecond, goes. A page dragged right shows the previous page. */
+export function settleSwipe({ offset, velocity, width, previous, next }: { offset: number; velocity: number; width: number; previous: boolean; next: boolean }): Settle {
+  const direction = offset > 0 ? 1 : -1
+  const target = direction > 0 ? "previous" : "next"
+  return (direction > 0 ? previous : next) && finishes({ offset, velocity, size: width, direction }) ? target : "back"
 }

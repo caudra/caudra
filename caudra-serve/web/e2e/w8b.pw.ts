@@ -5,10 +5,13 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { W8B_PROMPT, W8B_REPLY } from "./model"
+import { openLatestRenderedPage } from "./timeline"
 
 const exec = promisify(execFile)
 const SEARCH_TOKEN = "DeepLinkNeedle"
-const DESKTOP_SIZES = [{ width: 1440, height: 900 }, { width: 1024, height: 768 }]
+const WIDE_DESKTOP_PX = 1440
+const DESKTOP_SIZES = [{ width: WIDE_DESKTOP_PX, height: 900 }, { width: 1024, height: 768 }]
+const RIGHT_PANEL_MIN_PX = 240
 const TAB_LABELS = ["Files", "Changes", "Preview", "Tasks"]
 
 async function chartPng(page: Page, label: string, color: string) {
@@ -25,18 +28,6 @@ async function chartPng(page: Page, label: string, color: string) {
     return canvas.toDataURL("image/png").split(",")[1]
   }, [label, color])
   return Buffer.from(data, "base64")
-}
-
-async function expandWork(page: Page) {
-  for (const group of await page.getByTestId("work-group").all()) {
-    const button = group.getByRole("button").first()
-    if ((await button.getAttribute("aria-expanded")) === "false") await button.click()
-  }
-  for (const card of await page.getByTestId("tool-card").all()) {
-    const button = card.getByRole("button").first()
-    if ((await button.getAttribute("aria-expanded")) === "false") await button.click()
-  }
-  for (const summary of await page.locator('[data-tool="code"] details:not([open]) > summary').all()) await summary.click()
 }
 
 test("Markdown images, fullscreen HTML, a search link and the panel tabs", async ({ page, context }, info) => {
@@ -98,8 +89,7 @@ test("Markdown images, fullscreen HTML, a search link and the panel tabs", async
   await page.keyboard.press("Escape")
   await expect(viewer).toHaveCount(0)
 
-  await expandWork(page)
-  const inline = page.getByTestId("html-preview").first()
+  const inline = await openLatestRenderedPage(page)
   await inline.scrollIntoViewIfNeeded()
   const frame = inline.locator("iframe")
   await expect(frame.contentFrame().locator("#report")).toHaveText("Fullscreen report")
@@ -134,10 +124,10 @@ test("Markdown images, fullscreen HTML, a search link and the panel tabs", async
   await expect(page.getByRole("textbox", { name: "Editor for docs/notes.txt", exact: true })).toContainText(SEARCH_TOKEN)
 
   if (info.project.name === "desktop") {
+    const tabs = page.getByRole("navigation", { name: "Right panel", exact: true })
     for (const size of DESKTOP_SIZES) {
       await page.setViewportSize(size)
       await page.goto(`${session}?panel=files`)
-      const tabs = page.getByRole("navigation", { name: "Right panel", exact: true })
       const panel = (await page.getByRole("region", { name: "Workspace panel", exact: true }).boundingBox())!
       for (const label of [...TAB_LABELS, "Close panel"]) {
         const target = label === "Close panel" ? page.getByRole("button", { name: label, exact: true }) : tabs.getByRole("button", { name: label, exact: true })
@@ -146,12 +136,28 @@ test("Markdown images, fullscreen HTML, a search link and the panel tabs", async
         expect(bounds.x + bounds.width).toBeLessThanOrEqual(panel.x + panel.width + 0.5)
       }
       expect(await tabs.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
-      if (size.width === 1024) {
-        await tabs.getByRole("button", { name: "Preview", exact: true }).hover()
-        await expect(page.getByRole("tooltip", { name: "Preview" })).toBeVisible()
+      for (const label of TAB_LABELS) {
+        const tab = tabs.getByRole("button", { name: label, exact: true })
+        await expect(tab.getByText(label, { exact: true })).toBeVisible()
+        if (size.width === WIDE_DESKTOP_PX) await expect(tab.locator("svg")).toBeVisible()
       }
       await screenshot(`tabs-${size.width}`)
     }
+    const right = page.locator('#right[data-panel]')
+    const separator = page.getByRole("separator", { name: "Resize right panel" })
+    await separator.focus()
+    for (let width = (await right.boundingBox())!.width; width > RIGHT_PANEL_MIN_PX + 1; width = (await right.boundingBox())!.width) {
+      await separator.press("ArrowRight")
+      await expect.poll(async () => (await right.boundingBox())!.width).toBeLessThan(width)
+    }
+    for (const label of TAB_LABELS) {
+      const tab = tabs.getByRole("button", { name: label, exact: true })
+      await expect(tab.getByText(label, { exact: true })).toBeHidden()
+      await expect(tab.locator("svg")).toBeVisible()
+    }
+    await tabs.getByRole("button", { name: "Preview", exact: true }).hover()
+    await expect(page.getByRole("tooltip", { name: "Preview" })).toBeVisible()
+    await screenshot("tabs-narrow")
   } else {
     await page.goto(`${session}?panel=files`)
     await expect(page.getByRole("navigation", { name: "Workspace", exact: true }).getByRole("button", { name: "Files", exact: true })).toBeVisible()

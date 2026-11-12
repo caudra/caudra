@@ -35,6 +35,7 @@
   --dv-text: #e1e4e8;
 }
 .dv-side { min-width: 0; overflow: hidden; }
+.dv .dv-minimap { position: relative; flex: none; }
 .dv .cm-editor { height: auto; }
 .dv .cm-editor .cm-scroller { overflow-x: auto; overflow-y: hidden; }
 .dv .cm-content .cm-line, .dv .dv-deleted-line { padding: 0 1ch; }
@@ -107,6 +108,10 @@
 }
 .dv .dv-deleted-line { white-space: pre; min-height: 1lh; }
 .dv .cm-lineWrapping .dv-deleted-line { white-space: break-spaces; overflow-wrap: anywhere; }
+.dv .dv-find-match, .dv ::highlight(dv-find) { background-color: color-mix(in srgb, var(--primary) 22%, transparent); }
+.dv .dv-find-current, .dv ::highlight(dv-find-current) { background-color: color-mix(in srgb, var(--primary) 45%, transparent); }
+.dv .dv-find-current { outline: 1px solid var(--primary); }
+.dv-find button[aria-pressed="true"] { background: var(--accent); color: var(--accent-foreground); }
 .dv-stat-added { color: #16a34a; }
 .dv-stat-removed { color: #dc2626; }
 .dv .dv-line-widget { white-space: normal; font-family: var(--font-sans); color: var(--foreground); background: var(--background); padding: 0.75rem; }

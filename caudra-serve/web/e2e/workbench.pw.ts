@@ -101,9 +101,14 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
   await tree.getByRole("treeitem", { name: "main.ts", exact: true }).click()
   const editor = page.getByRole("textbox", { name: "Editor for src/app/main.ts", exact: true })
   await expect(editor).toContainText("Hello workbench")
+  const tabRow = (await page.getByRole("tablist", { name: "Open tabs", exact: true }).filter({ visible: true }).locator("..").boundingBox())!
+  expect((await editor.boundingBox())!.y, "the editor starts under the tab row, with no toolbar between").toBeCloseTo(tabRow.y + tabRow.height, 0)
+  await expect(page.getByRole("button", { name: "Save", exact: true })).toHaveCount(0)
   await editor.press("Control+a")
   await page.keyboard.type(EDITED.trimEnd())
   await editor.press("Enter")
+  await expect(page.getByRole("button", { name: "Save", exact: true }).filter({ visible: true })).toBeEnabled()
+  await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-workbench-unsaved.png`), animations: "disabled" })
   await editor.press("Control+s")
   await expect.poll(() => readFile(join(root, "src", "app", "main.ts"), "utf8"), { timeout: DISK_TIMEOUT }).toBe(EDITED)
   await expect(page.getByLabel("Unsaved changes", { exact: true })).not.toBeVisible()
@@ -136,6 +141,11 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
     const bounds = (await editor.boundingBox())!
     expect(bounds.y).toBeLessThan(500)
     expect(await editor.evaluate(element => getComputedStyle(element).fontSize)).toBe("16px")
+    const chrome = [page.getByRole("banner"), page.getByRole("navigation", { name: "Workspace", exact: true })]
+    for (const part of chrome) await expect(part, "a focused editor above the keyboard hides the header and the bottom bar").toBeHidden()
+    await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, "phone-editor-keyboard.png"), animations: "disabled" })
+    await editor.blur()
+    for (const part of chrome) await expect(part).toBeVisible()
     await page.setViewportSize({ width: 390, height: 844 })
   }
   await page.keyboard.press("Control+p")
@@ -259,16 +269,20 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
     await page.mouse.wheel(0, map.height)
     await expect.poll(scrollTop).toBeGreaterThan(0)
     await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-workbench-minimap.png`), animations: "disabled" })
-    const toggle = page.getByRole("button", { name: "Minimap", exact: true }).filter({ visible: true })
-    await expect(toggle).toHaveAttribute("aria-pressed", "true")
-    await toggle.click()
-    await expect(toggle).toHaveAttribute("aria-pressed", "false")
+    const minimapItem = async () => {
+      await page.getByRole("button", { name: "Tab actions", exact: true }).click()
+      return page.getByRole("menuitemcheckbox", { name: "Minimap", exact: true })
+    }
+    const shown = await minimapItem()
+    await expect(shown).toHaveAttribute("aria-checked", "true")
+    await shown.click()
     await expect(minimap).toHaveCount(0)
     await page.reload()
     await expect(longEditor).toBeVisible()
-    await expect(toggle).toHaveAttribute("aria-pressed", "false")
     await expect(minimap).toHaveCount(0)
-    await toggle.click()
+    const hidden = await minimapItem()
+    await expect(hidden).toHaveAttribute("aria-checked", "false")
+    await hidden.click()
     await expect(minimap).toBeVisible()
   }
   await page.goto(`${session}?panel=files&file=sticky.rs:100`)

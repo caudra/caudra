@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { CENTER_LAYOUT_KEY, CHAT_TAB, DEFAULT_LAYOUT, groupOrder, tabId, worktreeKey, type CenterTab } from "@/center/model"
+import { CENTER_LAYOUT_KEY, chatTab, chatTabId, DEFAULT_LAYOUT, FIRST_CHAT_TAB, focusedSession, groupOrder, tabId, worktreeKey, type CenterTab } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
 import { createAppStore, terminalTab, type TokenStorage } from "@/store"
 import type { OpenTarget } from "@/terminal/open"
@@ -64,9 +64,21 @@ test("a pinned tab comes back pinned in the next page, and unpins there", () => 
   first.getState().pinCenterTab(tabId(TERMINAL))
 
   const second = store(storage)
-  expect(second.getState().center.groups.main).toMatchObject({ tabs: [tabId(TERMINAL), CHAT_TAB], pinned: 1 })
+  expect(second.getState().center.groups.main).toMatchObject({ tabs: [tabId(TERMINAL), FIRST_CHAT_TAB], pinned: 1 })
   second.getState().unpinCenterTab(tabId(TERMINAL))
   expect(store(storage).getState().center.groups.main!.pinned).toBeUndefined()
+})
+
+test("chats side by side come back in the next page, the one focused last still focused", () => {
+  const storage = memoryStorage()
+  const first = store(storage)
+  first.getState().placeChat(chatTab("a", SELF_NODE), "retarget")
+  first.getState().placeChat(chatTab("b", SELF_NODE), { split: "right", beside: "main" })
+  first.getState().focusCenterTab(chatTabId("a"))
+
+  const second = store(storage).getState().center
+  expect(groupOrder(second.root).map((group) => second.groups[group]!.tabs)).toEqual([[chatTabId("a")], [chatTabId("b")]])
+  expect(focusedSession(second)).toBe("a")
 })
 
 test("a split layout comes back in the next page this browser opens", () => {
@@ -167,15 +179,15 @@ test("storage that refuses leaves the layout working for this page", () => {
 
   center.getState().openCenterTab(TERMINAL, { focus: true })
 
-  expect(center.getState().center.groups.main!.tabs).toEqual([CHAT_TAB, tabId(TERMINAL)])
+  expect(center.getState().center.groups.main!.tabs).toEqual([FIRST_CHAT_TAB, tabId(TERMINAL)])
 })
 
 test("an action that changes nothing writes nothing", () => {
   const storage = memoryStorage()
   const center = store(storage)
 
-  center.getState().focusCenterTab(CHAT_TAB)
-  center.getState().dropCenterTab(CHAT_TAB)
+  center.getState().focusCenterTab(FIRST_CHAT_TAB)
+  center.getState().dropCenterTab(FIRST_CHAT_TAB)
 
   expect(storage.items.has(CENTER_LAYOUT_KEY)).toBe(false)
   expect(center.getState().center).toBe(DEFAULT_LAYOUT)

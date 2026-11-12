@@ -274,7 +274,7 @@ test("stop leaves the queue to the server rather than resending it", async () =>
   store.getState().submitDraft(SESSION, draft(FIRST), "queue")
   store.getState().submitDraft(SESSION, draft(FOLLOWUP), "queue")
   await settled()
-  store.getState().stop()
+  store.getState().stop(SESSION)
   await settled()
   const promptId = (prompts()[0].params._meta as { promptId: string }).promptId
   await push(TURN_ENDED, { sessionId: SESSION, promptId, stopReason: "cancelled" })

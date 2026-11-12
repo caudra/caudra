@@ -49,7 +49,7 @@ test("the Files panel shows Caudra's folders, keeps their split, lists plans new
   const header = (title: string) => caudra.getByRole("button", { name: new RegExp(`^${title}$`, "i") })
 
   await page.goto(`${session}?panel=files`)
-  if (phone) await files.getByRole("button", { name: /^Open Editors/i }).click()
+  await expect(files.getByRole("button", { name: /^Open Editors/i })).toHaveAttribute("aria-expanded", "false")
   await files.getByRole("radio", { name: "Caudra", exact: true }).click()
   for (const title of SECTIONS) await expect(header(title)).toHaveAttribute("aria-expanded", "true")
   await expect(files.getByText("Connecting to file watcher…", { exact: true })).toHaveCount(0)

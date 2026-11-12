@@ -6,43 +6,64 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use caudra_agent::agent::aside::AsideQuestion;
+use caudra_agent::background::BackgroundTasks;
 use caudra_agent::context::ContextKey;
-use caudra_agent::native::WireSelectedMode;
+use caudra_agent::native::{
+    TaskArchive, WireSelectedMode, WireShellOutput, WireTaskPage, WireValueRef, wire_transcript,
+};
+use caudra_agent::permissions::PermissionAnswer;
 use caudra_agent::session::control::{
     AgentCommand, AsideAsk, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
     CancelTarget, ClientImplement, ClientSpend, ControlError, ControlReply, Controller,
     ControllerHold, ForkedSession, GoalRequest, HoldChange, LiveCommand, ModeModel, QueueAdmission,
     QueuePrompt, QueueRequest, QueuedMessage, Restored, SessionCommand, SessionControl,
-    SessionModel, SessionSettings, TaskGuideReceipt, TaskGuideState, Transition, TransitionReceipt,
-    UnsupportedControl,
+    SessionModel, SessionRequest, SessionSettings, TASK_UNAVAILABLE, TaskGuideReceipt,
+    TaskGuideState, Transition, TransitionReceipt, UnsupportedControl,
 };
 use caudra_agent::session::query::{SessionQuery, ToolsPreviewSelection};
 use caudra_agent::types::Answerer;
 use caudra_agent::{AgentInput, AgentMode, McpCommand, QueueDelivery, SettingsChange};
-use caudra_automation::request::SessionSignal;
+use caudra_automation::request::{AutomationRequest, SessionSignal};
 use caudra_automation::snapshot::PauseSource;
 use caudra_providers::provider::BoxFuture;
 use caudra_providers::{AutopilotMessageKind, AutopilotOrigin, Message};
+use caudra_storage::background::BackgroundCursor;
 use caudra_storage::id::CaudraId;
 use caudra_storage::usage_ledger::LedgerPurpose;
+use caudra_workflow::WorkflowRequest;
 use flume::{Receiver, Sender};
 use smol::future;
 
 use super::rpc::{
     OperationId, WireAgentCommand, WireAsideKind, WireAutomationSignal, WireAutopilotRequest,
     WireChunk, WireClientSpend, WireControlError, WireHold, WireImplementOpening, WireMcpCommand,
-    WireOperation, WireOperationStatus, WireOutcome, WirePrompt, WireQuery, WireRead, WireReply,
-    WireRequest, WireRestored, WireResult, WireTaskGuideState, WireTransition,
+    WireOperation, WireOperationStatus, WireOutcome, WirePrompt, WireQuery, WireQueryAnswer,
+    WireRead, WireReply, WireRequest, WireRestored, WireResult, WireTaskGuideState, WireTransition,
 };
 use crate::locked;
 
 /// How many settled operations the host remembers per controller for a status check.
 const SETTLED_KEPT: usize = 256;
+/// What the session's reopening found never changes, so a read of it carries no revision.
+const REOPENED_REVISION: u64 = 0;
 /// Why a controller's spend is refused: the session counts it toward its goal and autopilot.
 pub const UNCOUNTABLE_SPEND: &str =
     "a controller's spend must cost a finite amount of zero or more";
 /// What a continuation answers when its admission ended without saying how.
 pub const CONTINUATION_ENDED: &str = "the continuation ended before it was admitted";
+/// Why a controller may not stop the host's workflow runtime: only the host does.
+pub const HOST_SHUTS_WORKFLOWS: &str = "Only the host shuts its workflow runtime down";
+/// What runs code on the host, before what it names, each held to the link's policy.
+pub const START_WORKFLOW: &str = "Starting workflow";
+pub const RESUME_WORKFLOW: &str = "Resuming workflow run";
+pub const TRUST_WORKFLOW: &str = "Trusting workflow";
+pub const ARM_AUTOMATION: &str = "Arming automation";
+pub const TRUST_AUTOMATION: &str = "Trusting automation";
+/// Autopilot answers the session's prompts and continues its runs unasked.
+pub const ENGAGE_AUTOPILOT: &str = "Engaging autopilot";
+/// What an answer that files a permission rule on the host does, held to the link's policy as
+/// what runs code is: the rule lets code run there unasked.
+pub const SAVE_PERMISSION_RULE: &str = "Saving a permission rule";
 
 /// What the host resolves a request's intent into, from its own config and workspace.
 pub type Resolving<T> = BoxFuture<'static, Result<T, String>>;
@@ -60,6 +81,8 @@ pub trait HostIntents: Send + Sync {
         model: Option<String>,
         thinking: Option<String>,
     ) -> Resolving<SettingsChange>;
+    /// Refuses `action`, which runs code on the host, unless the link may run shell commands.
+    fn admit_code(&self, action: &str) -> Result<(), String>;
     /// Runs the fork on the host, answering the session it became.
     fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId>;
     /// Runs `action` of the live buffer `buffer_id` at `row`. False when the host knows no
@@ -68,9 +91,64 @@ pub trait HostIntents: Send + Sync {
 }
 
 /// What a link answers a [`WireRead`] from: what it holds for the attachment, never the
-/// session.
+/// session. It reads the session's task archive and commands' output too, and holds what is too
+/// large to answer inline.
 pub trait ChunkSource: Send + Sync {
     fn read(&self, read: &WireRead) -> Option<WireChunk>;
+    /// The session's task runtime as it stands.
+    fn tasks(&self) -> Option<BackgroundTasks>;
+    /// Holds `json` for the link to read a chunk at a time.
+    fn hold(&self, json: String) -> WireValueRef;
+    /// The transcript an interrupted task saved before the session's reopening.
+    fn interrupted_transcript(&self, task_id: &str) -> Option<Arc<Vec<Message>>>;
+}
+
+/// What a query reads: what the session's runtime answers, or what the link reads of the
+/// session's task runtime, as a tab of the host reads it of its own.
+enum HostQuery {
+    Session(SessionQuery),
+    Tasks(TaskRead),
+    Interrupted(String),
+}
+
+enum TaskRead {
+    History(Option<BackgroundCursor>),
+    Status(String),
+    Transcript(String),
+    ShellOutput(String),
+}
+
+impl TaskRead {
+    async fn answer(
+        self,
+        tasks: &BackgroundTasks,
+        hold: impl FnOnce(String) -> WireValueRef,
+    ) -> Result<WireQueryAnswer, String> {
+        let archive = TaskArchive(tasks);
+        let fitted = |error: serde_json::Error| error.to_string();
+        Ok(match self {
+            Self::History(before) => {
+                let mut page = WireTaskPage::of(archive.page(before).await?);
+                page.fit(hold).map_err(fitted)?;
+                WireQueryAnswer::TaskHistory { page }
+            }
+            Self::Status(id) => WireQueryAnswer::TaskStatus {
+                card: Box::new(archive.status(&id).await?),
+            },
+            Self::Transcript(invocation) => {
+                let mut transcript = wire_transcript(archive.transcript(&invocation).await?);
+                if let Some(transcript) = &mut transcript {
+                    transcript.fit(hold).map_err(fitted)?;
+                }
+                WireQueryAnswer::TaskTranscript { transcript }
+            }
+            Self::ShellOutput(execution_id) => {
+                let mut output = WireShellOutput::of(&archive.shell_output(&execution_id).await?);
+                output.fit(hold).map_err(fitted)?;
+                WireQueryAnswer::ShellOutput { output }
+            }
+        })
+    }
 }
 
 type Pending = BoxFuture<'static, WireResult>;
@@ -252,14 +330,23 @@ impl HostRpc {
         &self,
         command: impl FnOnce(ControlReply<T>) -> SessionCommand,
     ) -> BoxFuture<'static, Result<T, WireControlError>> {
+        let answer = self.answer(|reply| command(reply).into());
+        Box::pin(async move { Ok(answer.await?) })
+    }
+
+    /// What the session answers `request`, as its own front end asks it.
+    fn answer<T: Send + 'static>(
+        &self,
+        request: impl FnOnce(ControlReply<T>) -> SessionRequest,
+    ) -> BoxFuture<'static, Result<T, ControlError>> {
         let (reply, answer) = ControlReply::channel();
-        let sent = self.control.request(command(reply).into());
+        let sent = self.control.request(request(reply));
         Box::pin(async move {
             sent?;
-            Ok(answer
+            answer
                 .recv_async()
                 .await
-                .map_err(|_| ControlError::Closed)??)
+                .map_err(|_| ControlError::Closed)?
         })
     }
 
@@ -282,6 +369,13 @@ impl HostRpc {
 
     fn stamped(&self) -> Option<Controller> {
         Some(self.controller.clone())
+    }
+
+    /// Refuses `action`, when the request runs code on the host, as the link's policy says.
+    fn admit_code(&self, action: Option<String>) -> Result<(), WireControlError> {
+        action
+            .map_or(Ok(()), |action| self.intents.admit_code(&action))
+            .map_err(|message| WireControlError::Refused { message })
     }
 
     /// Resolves `operation`'s intent and hands it to the session.
@@ -384,6 +478,7 @@ impl HostRpc {
                     WireAsideKind::Question => AsidePrompt::Question(ask),
                     WireAsideKind::NewThread => AsidePrompt::NewThread(ask),
                     WireAsideKind::CatchUp => AsidePrompt::CatchUp(ask),
+                    WireAsideKind::Clarify { context } => AsidePrompt::Clarify { ask, context },
                 };
                 let controller = self.stamped();
                 self.ask(
@@ -431,16 +526,19 @@ impl HostRpc {
                 |reply| SessionCommand::Goal(GoalRequest::SetContinuationLimit { limit, reply }),
                 done,
             ),
-            WireOperation::Autopilot { request } => self.ask(
-                |reply| SessionCommand::Autopilot {
-                    request: request.into(),
-                    reply,
-                },
-                |AutopilotReceipt { engaged, goal }| WireOutcome::Autopilot {
-                    engaged,
-                    goal: goal.map(Into::into),
-                },
-            ),
+            WireOperation::Autopilot { request } => {
+                self.admit_code(autopilot_code(&request))?;
+                self.ask(
+                    |reply| SessionCommand::Autopilot {
+                        request: request.into(),
+                        reply,
+                    },
+                    |AutopilotReceipt { engaged, goal }| WireOutcome::Autopilot {
+                        engaged,
+                        goal: goal.map(Into::into),
+                    },
+                )
+            }
             WireOperation::GuideTask {
                 task_id,
                 prompt,
@@ -544,6 +642,24 @@ impl HostRpc {
                     |reply| SessionCommand::Answer {
                         request_id,
                         payload,
+                        by,
+                        reply,
+                    },
+                    flag,
+                )
+            }
+            WireOperation::PermissionAnswer { request_id, answer } => {
+                let answer = PermissionAnswer::from(answer);
+                if answer.writes_rule() {
+                    self.admit_code(Some(SAVE_PERMISSION_RULE.to_owned()))?;
+                }
+                let by = Answerer::Controller {
+                    label: self.controller.label.clone(),
+                };
+                self.ask(
+                    |reply| SessionCommand::PermissionAnswer {
+                        request_id,
+                        answer,
                         by,
                         reply,
                     },
@@ -755,22 +871,121 @@ impl HostRpc {
                 },
                 flag,
             ),
-            WireOperation::Query { query } => {
-                let query = self.session_query(query).await?;
-                self.ask(
+            WireOperation::Query { query } => match self.host_query(query).await? {
+                HostQuery::Session(query) => self.ask(
                     |reply| SessionCommand::Query { query, reply },
                     WireOutcome::from,
-                )
-            }
+                ),
+                HostQuery::Tasks(read) => self.read_tasks(read),
+                HostQuery::Interrupted(task_id) => self.read_interrupted(&task_id),
+            },
             WireOperation::Read { read } => Box::pin(future::ready(Ok(WireOutcome::Chunk {
                 chunk: self.chunks.read(&read),
             }))),
+            WireOperation::Task { target, operation } => {
+                let controlling = self.answer(|reply| SessionRequest::Task {
+                    target: target.into(),
+                    operation: operation.into(),
+                    reply,
+                });
+                Box::pin(async move {
+                    Ok(WireOutcome::Task {
+                        card: Box::new(controlling.await?),
+                    })
+                })
+            }
+            WireOperation::ShellStop { execution_id } => {
+                let stopping = self.answer(|reply| SessionRequest::ShellStop {
+                    execution_id,
+                    reply,
+                });
+                Box::pin(async move {
+                    stopping.await?;
+                    Ok(WireOutcome::Done)
+                })
+            }
+            WireOperation::ResumeInterrupted => {
+                let resuming = self.answer(|reply| SessionRequest::ResumeInterrupted { reply });
+                Box::pin(async move {
+                    resuming.await?;
+                    Ok(WireOutcome::Done)
+                })
+            }
+            WireOperation::Workflow { request } => {
+                if matches!(request, WorkflowRequest::Shutdown) {
+                    return Err(WireControlError::Refused {
+                        message: HOST_SHUTS_WORKFLOWS.into(),
+                    });
+                }
+                self.admit_code(workflow_code(&request))?;
+                let controlling = self.answer(|reply| SessionRequest::Workflow { request, reply });
+                Box::pin(async move {
+                    let result = match controlling.await {
+                        Err(ControlError::Workflow(refused)) => Err(refused),
+                        answered => Ok(answered?),
+                    };
+                    Ok(WireOutcome::Workflow { result })
+                })
+            }
+            WireOperation::Automation { request } => {
+                self.admit_code(automation_code(&request))?;
+                let controlling =
+                    self.answer(|reply| SessionRequest::Automation { request, reply });
+                Box::pin(async move {
+                    let result = match controlling.await {
+                        Err(ControlError::Automation(refused)) => Err(refused),
+                        answered => Ok(answered?),
+                    };
+                    Ok(WireOutcome::Automation { result })
+                })
+            }
+        })
+    }
+
+    /// The interrupted task's transcript, read from what the session's reopening found.
+    fn read_interrupted(&self, task_id: &str) -> Pending {
+        let mut transcript = wire_transcript(
+            self.chunks
+                .interrupted_transcript(task_id)
+                .map(|messages| messages.to_vec()),
+        );
+        let fitted = transcript
+            .as_mut()
+            .map(|transcript| transcript.fit(|json| self.chunks.hold(json)))
+            .transpose()
+            .map_err(|error| WireControlError::Failed {
+                message: error.to_string(),
+            });
+        Box::pin(future::ready(fitted.map(|_| WireOutcome::Query {
+            revision: REOPENED_REVISION,
+            answer: Box::new(WireQueryAnswer::TaskTranscript { transcript }),
+        })))
+    }
+
+    /// What `query` reads of the task runtime, read on the link and answered with the revision of
+    /// the tasks it read.
+    fn read_tasks(&self, read: TaskRead) -> Pending {
+        let chunks = Arc::clone(&self.chunks);
+        Box::pin(async move {
+            let failed = |message| WireControlError::Failed { message };
+            let tasks = chunks
+                .tasks()
+                .ok_or_else(|| failed(TASK_UNAVAILABLE.to_owned()))?;
+            let revision = tasks.snapshot().revision();
+            let answer = read
+                .answer(&tasks, |json| chunks.hold(json))
+                .await
+                .map_err(failed)?;
+            Ok(WireOutcome::Query {
+                revision,
+                answer: Box::new(answer),
+            })
         })
     }
 
     /// Resolves what `query` reads under: a preview's models and thinking from the host's config.
-    async fn session_query(&self, query: WireQuery) -> Result<SessionQuery, WireControlError> {
-        Ok(match query {
+    async fn host_query(&self, query: WireQuery) -> Result<HostQuery, WireControlError> {
+        Ok(HostQuery::Session(match query {
             WireQuery::ToolsPreview {
                 profile,
                 model,
@@ -805,7 +1020,20 @@ impl HostRpc {
                 SessionQuery::RequestPrefix(task_id.map(Arc::from))
             }
             WireQuery::PendingRequest { request_id } => SessionQuery::PendingRequest(request_id),
-        })
+            WireQuery::TaskHistory { before } => {
+                return Ok(HostQuery::Tasks(TaskRead::History(before)));
+            }
+            WireQuery::TaskStatus { id } => return Ok(HostQuery::Tasks(TaskRead::Status(id))),
+            WireQuery::TaskTranscript { invocation } => {
+                return Ok(HostQuery::Tasks(TaskRead::Transcript(invocation)));
+            }
+            WireQuery::ShellOutput { execution_id } => {
+                return Ok(HostQuery::Tasks(TaskRead::ShellOutput(execution_id)));
+            }
+            WireQuery::InterruptedTranscript { task_id } => {
+                return Ok(HostQuery::Interrupted(task_id));
+            }
+        }))
     }
 
     /// `prompt` as guidance or a queued draft, resolved as a prompt is.
@@ -840,9 +1068,9 @@ impl HostRpc {
         if !self
             .control
             .capabilities()
-            .supports(&UnsupportedControl::ClientState)
+            .supports(&UnsupportedControl::ClientSpend)
         {
-            return Err(ControlError::Unsupported(UnsupportedControl::ClientState).into());
+            return Err(ControlError::Unsupported(UnsupportedControl::ClientSpend).into());
         }
         self.control
             .request(
@@ -859,6 +1087,39 @@ impl HostRpc {
             )
             .map_err(WireControlError::from)?;
         Ok(Box::pin(future::ready(Ok(WireOutcome::Done))))
+    }
+}
+
+/// What `request` is called when it runs code on the host: a start, a resume or a trust.
+fn workflow_code(request: &WorkflowRequest) -> Option<String> {
+    match request {
+        WorkflowRequest::Start(launch) => Some(format!("{START_WORKFLOW} {}", launch.name)),
+        WorkflowRequest::Resume { run_id, .. } => Some(format!("{RESUME_WORKFLOW} {run_id}")),
+        WorkflowRequest::Trust { name, .. } => Some(format!("{TRUST_WORKFLOW} {name}")),
+        _ => None,
+    }
+}
+
+/// What `request` is called when it runs code on the host: an arming, new args arming again,
+/// or a trust.
+fn automation_code(request: &AutomationRequest) -> Option<String> {
+    match request {
+        AutomationRequest::Arm { name, .. } | AutomationRequest::SetArgs { name, .. } => {
+            Some(format!("{ARM_AUTOMATION} {name}"))
+        }
+        AutomationRequest::Trust { name, .. } => Some(format!("{TRUST_AUTOMATION} {name}")),
+        _ => None,
+    }
+}
+
+/// What `request` is called when it engages autopilot, which runs code on the host as the
+/// session's own front end would let it.
+fn autopilot_code(request: &WireAutopilotRequest) -> Option<String> {
+    match request {
+        WireAutopilotRequest::Engage { .. } | WireAutopilotRequest::EngageOwningGoal => {
+            Some(ENGAGE_AUTOPILOT.to_owned())
+        }
+        WireAutopilotRequest::Stop { .. } | WireAutopilotRequest::Settle { .. } => None,
     }
 }
 
@@ -948,6 +1209,7 @@ impl From<WireAgentCommand> for AgentCommand {
             }
             WireAgentCommand::RetryNow => Self::RetryNow,
             WireAgentCommand::CacheWarming { mode } => Self::CacheWarming(mode),
+            WireAgentCommand::PrefixChanged => Self::PrefixChanged,
         }
     }
 }
@@ -979,10 +1241,12 @@ impl From<WireAutomationSignal> for SessionSignal {
 mod tests {
     use std::sync::Arc;
 
+    use caudra_agent::TaskCard;
     use caudra_agent::context::{
         ContextInventory, ContextModel, ContextReadiness, ContextReserve, ContextSnapshot,
         ContextUsage, ContextWindow, RequestPrefix,
     };
+    use caudra_agent::restart::NOTHING_AWAITS_RESUME;
     use caudra_agent::session::changes::RestoreReport;
     use caudra_agent::session::control::{
         AsideAdmission, AutopilotReceipt, CancelOutcome, ControlCapabilities, ControlError,
@@ -992,7 +1256,11 @@ mod tests {
         TransitionReceipt,
     };
     use caudra_agent::session::query::{BoundPrefix, QueryAnswer, Revisioned};
+    use caudra_automation::request::{AutomationError, AutomationResponse};
+    use caudra_automation::snapshot::ArmOrigin;
+    use caudra_workflow::{LaunchRequest, WorkflowError, WorkflowResponse};
 
+    use caudra_agent::StoredSession;
     use caudra_agent::tools::ToolAudience;
     use caudra_agent::{
         AgentConfig, AgentInput, PromptAdmission, QueueItemId, SubagentHistoryStore,
@@ -1002,26 +1270,37 @@ mod tests {
     use caudra_providers::{
         Billing, Message, RequestOptions, ThinkingConfig, Timeouts, TokenUsage,
     };
+    use caudra_storage::StateDir;
     use caudra_storage::autopilot::AutopilotStopper;
-    use caudra_storage::sessions::StoredMode;
-    use serde_json::Value;
+    use caudra_storage::background::TaskRecord;
+    use caudra_storage::sessions::{RuntimeRetry, SessionDatabase, StoredMode};
+    use serde_json::{Value, json};
     use strum::IntoEnumIterator;
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use caudra_agent::session::queue::queue;
     use caudra_agent::session::session_queue::SessionQueue;
 
     use super::*;
-    use crate::native::rpc::WireRestoreMode;
+    use caudra_storage::permission_state::PermissionLifetime;
+
+    use crate::native::rpc::{
+        WireComposedRow, WirePermissionAnswer, WireRestoreMode, WireRowGrant, WireTaskOperation,
+        WireTaskTarget,
+    };
     use crate::native::{OperationLedger, Settled};
+    use crate::policy::RUNS_CODE;
     use crate::test_support::OFFLINE_SPEC;
     use caudra_agent::native::{WireValueChunk, WireValueRef};
 
-    const SESSION_COMMANDS: usize = 32;
+    const SESSION_COMMANDS: usize = 33;
     const QUEUE_REQUESTS: usize = 15;
     const GENERATION: u64 = 3;
     const CONTROLLER_LABEL: &str = "remote laptop";
     const PROMPT: &str = "rename foo to bar";
+    const INTERRUPTED_TASK: &str = "brave-otter";
+    const OTHER_TASK: &str = "quiet-heron";
     const TASK: &str = "task-1";
     const FORK_FAILED: &str = "the fork could not be written";
     const KNOWN_BUFFER: u64 = 7;
@@ -1034,6 +1313,12 @@ mod tests {
     const QUERY_REVISION: u64 = 7;
     const PROVIDER: &str = "openai";
     const HOLDS_KEPT: &str = "a dropped link must let go of its attachment's holds";
+    const INVOCATION: &str = "invocation-1";
+    const NAME: &str = "review";
+    const DIGEST: &str = "sha256:ab12";
+    const FORM: &str = "Which branch? [main] [release]";
+    const CODE_RAN: &str = "what runs code reached the session from a capped link";
+    const OTHER_REQUEST: &str = "the operation reached the session as another request";
 
     /// How a session command or queue request reaches a remote controller.
     enum Row {
@@ -1136,6 +1421,10 @@ mod tests {
                 request_id: TASK.into(),
                 payload: PROMPT.into(),
             }),
+            Kind::PermissionAnswer => Row::Remote(Op::PermissionAnswer {
+                request_id: TASK.into(),
+                answer: WirePermissionAnswer::AllowOnce,
+            }),
             Kind::ReloadSettings => Row::Remote(Op::ReloadSettings),
             Kind::CommitSelection => Row::Remote(Op::CommitSelection {
                 spec: OFFLINE_SPEC.into(),
@@ -1233,7 +1522,10 @@ mod tests {
         }
     }
 
-    struct Intents;
+    /// Resolves as the host would, refusing what runs code when the link is `capped`.
+    struct Intents {
+        capped: bool,
+    }
 
     fn input(prompt: WirePrompt) -> AgentInput {
         AgentInput {
@@ -1300,6 +1592,13 @@ mod tests {
             ready(Ok(SettingsChange::thinking(ThinkingConfig::Off)))
         }
 
+        fn admit_code(&self, action: &str) -> Result<(), String> {
+            match self.capped {
+                true => Err(format!("{action} {RUNS_CODE}")),
+                false => Ok(()),
+            }
+        }
+
         fn adopt_fork(&self, _: ForkedSession) -> Resolving<CaudraId> {
             ready(Err(NO_FORK.into()))
         }
@@ -1309,8 +1608,8 @@ mod tests {
         }
     }
 
-    /// Answers every read with the one value chunk it holds.
-    struct Held;
+    /// Answers every read with the one value chunk it holds, over the task runtime it holds.
+    struct Held(Option<BackgroundTasks>);
 
     fn held_chunk() -> WireChunk {
         WireChunk::Value(WireValueChunk {
@@ -1323,6 +1622,25 @@ mod tests {
         fn read(&self, _: &WireRead) -> Option<WireChunk> {
             Some(held_chunk())
         }
+
+        fn tasks(&self) -> Option<BackgroundTasks> {
+            self.0.clone()
+        }
+
+        fn hold(&self, json: String) -> WireValueRef {
+            WireValueRef {
+                id: 0,
+                length: json.len(),
+            }
+        }
+
+        fn interrupted_transcript(&self, task_id: &str) -> Option<Arc<Vec<Message>>> {
+            (task_id == INTERRUPTED_TASK).then(|| Arc::new(interrupted_transcript()))
+        }
+    }
+
+    fn interrupted_transcript() -> Vec<Message> {
+        vec![Message::user(PROMPT.into())]
     }
 
     fn controller() -> Controller {
@@ -1347,15 +1665,24 @@ mod tests {
 
     impl Host {
         fn new() -> Self {
+            Self::linked(false)
+        }
+
+        /// A host whose link's policy lets it run code unless `capped`.
+        fn linked(capped: bool) -> Self {
+            Self::serving(capped, None)
+        }
+
+        fn serving(capped: bool, tasks: Option<BackgroundTasks>) -> Self {
             let (control, session) = SessionController::channel(ControlCapabilities::all());
             let controller = controller();
             let rpc = Arc::new(HostRpc::new(
                 Arc::new(control),
                 controller.clone(),
                 GENERATION,
-                Arc::new(Intents),
+                Arc::new(Intents { capped }),
                 Arc::default(),
-                Arc::new(Held),
+                Arc::new(Held(tasks)),
             ));
             Self {
                 rpc,
@@ -1434,7 +1761,8 @@ mod tests {
                 SessionCommand::RunLearner { reply } => reply.send(Ok(true)),
                 SessionCommand::SwitchTask { reply, .. } => reply.send(Ok(TaskSwitched::Live)),
                 SessionCommand::CancelRun { reply, .. } => reply.send(Ok(CancelOutcome::Idle)),
-                SessionCommand::Answer { by, reply, .. } => {
+                SessionCommand::Answer { by, reply, .. }
+                | SessionCommand::PermissionAnswer { by, reply, .. } => {
                     assert_eq!(by, Answerer::Controller { label });
                     reply.send(Ok(true));
                 }
@@ -1923,6 +2251,606 @@ mod tests {
                     "{kind:?} was not answered"
                 );
             }
+        });
+    }
+
+    fn task_card() -> TaskCard {
+        serde_json::from_value(serde_json::json!({
+            "task_id": TASK, "invocation_id": INVOCATION, "call_id": "c", "root_call_id": "c",
+            "label": PROMPT, "state": "killed", "background": true, "mode": "build",
+            "generation": GENERATION, "created_at": 0, "updated_at": 0,
+        }))
+        .expect("a task card reads")
+    }
+
+    /// Sends `operation` from a fresh link, has `answer` answer the request it became, and
+    /// returns what the client got.
+    async fn requested(
+        host: &Host,
+        operation: WireOperation,
+        answer: impl FnOnce(SessionRequest),
+    ) -> WireResult {
+        let link = host.link();
+        let mut ledger = OperationLedger::default();
+        link.requests
+            .send(ledger.begin(operation))
+            .expect("the host listens");
+        answer(
+            host.session
+                .recv_async()
+                .await
+                .expect("the host keeps its control"),
+        );
+        link.replies
+            .recv_async()
+            .await
+            .expect("the host replies")
+            .result
+    }
+
+    /// What the host answers `operation` with when it never reaches the session.
+    async fn refused(host: &Host, operation: WireOperation) -> WireResult {
+        let link = host.link();
+        let mut ledger = OperationLedger::default();
+        link.requests
+            .send(ledger.begin(operation))
+            .expect("the host listens");
+        let result = link
+            .replies
+            .recv_async()
+            .await
+            .expect("the host replies")
+            .result;
+        assert!(host.session.is_empty(), "{CODE_RAN}");
+        result
+    }
+
+    #[test_case(WireTaskOperation::Kill ; "kill")]
+    #[test_case(WireTaskOperation::Promote ; "promote")]
+    fn a_task_operation_reaches_the_session_as_the_run_it_names(operation: WireTaskOperation) {
+        let target = WireTaskTarget {
+            task_id: TASK.into(),
+            invocation_id: INVOCATION.into(),
+            generation: GENERATION,
+        };
+        smol::block_on(async {
+            let host = Host::new();
+            let asked = WireOperation::Task {
+                target: target.clone(),
+                operation,
+            };
+
+            let result = requested(&host, asked, |request| {
+                let SessionRequest::Task {
+                    target: reached,
+                    operation: operated,
+                    reply,
+                } = request
+                else {
+                    panic!("{OTHER_REQUEST}");
+                };
+                assert_eq!(
+                    (
+                        WireTaskTarget::from(reached),
+                        WireTaskOperation::from(operated)
+                    ),
+                    (target, operation)
+                );
+                reply.send(Ok(task_card()));
+            })
+            .await;
+
+            assert_eq!(
+                result,
+                Ok(WireOutcome::Task {
+                    card: Box::new(task_card())
+                })
+            );
+        });
+    }
+
+    /// R-4CTASKARCHIVE: a shell stop reaches the session as the stop it names, behind the gate a
+    /// kill takes there, and answers as the session answered.
+    #[test_case(|| Ok(()) ; "stopped")]
+    #[test_case(|| Err(ControlError::StaleTask) ; "stale")]
+    fn a_shell_stop_reaches_the_session_as_the_command_it_names(
+        answered: fn() -> Result<(), ControlError>,
+    ) {
+        smol::block_on(async {
+            let host = Host::new();
+            let asked = WireOperation::ShellStop {
+                execution_id: INVOCATION.into(),
+            };
+            let expected = answered().map(done).map_err(WireControlError::from);
+
+            let result = requested(&host, asked, |request| {
+                let SessionRequest::ShellStop {
+                    execution_id,
+                    reply,
+                } = request
+                else {
+                    panic!("{OTHER_REQUEST}");
+                };
+                assert_eq!(execution_id, INVOCATION);
+                reply.send(answered());
+            })
+            .await;
+
+            assert_eq!(result, expected);
+        });
+    }
+
+    /// R-4CRESUME: a resume of interrupted work reaches the session as that request, behind the
+    /// gate a kill takes there, and answers as the session answered.
+    #[test_case(|| Ok(()) ; "resumed")]
+    #[test_case(|| Err(ControlError::Failed(NOTHING_AWAITS_RESUME.into())) ; "nothing_awaits")]
+    fn a_resume_of_interrupted_work_reaches_the_session_as_the_request_it_names(
+        answered: fn() -> Result<(), ControlError>,
+    ) {
+        smol::block_on(async {
+            let host = Host::new();
+            let expected = answered().map(done).map_err(WireControlError::from);
+
+            let result = requested(&host, WireOperation::ResumeInterrupted, |request| {
+                let SessionRequest::ResumeInterrupted { reply } = request else {
+                    panic!("{OTHER_REQUEST}");
+                };
+                reply.send(answered());
+            })
+            .await;
+
+            assert_eq!(result, expected);
+        });
+    }
+
+    const HISTORY: usize = 0;
+    const STATUS: usize = 1;
+    const TRANSCRIPT: usize = 2;
+    const SHELL_OUTPUT: usize = 3;
+    const HISTORY_BEFORE: usize = 4;
+
+    fn first_record() -> BackgroundCursor {
+        BackgroundCursor {
+            sequence: 1,
+            invocation_id: INVOCATION.into(),
+        }
+    }
+
+    fn task_reads() -> [WireQuery; 5] {
+        [
+            WireQuery::TaskHistory { before: None },
+            WireQuery::TaskStatus { id: TASK.into() },
+            WireQuery::TaskTranscript {
+                invocation: INVOCATION.into(),
+            },
+            WireQuery::ShellOutput {
+                execution_id: INVOCATION.into(),
+            },
+            WireQuery::TaskHistory {
+                before: Some(first_record()),
+            },
+        ]
+    }
+
+    /// What a tab of the host reads of `tasks` for the read at `index` of [`task_reads`].
+    async fn read_in_process(
+        tasks: &BackgroundTasks,
+        index: usize,
+    ) -> Result<WireQueryAnswer, String> {
+        let archive = TaskArchive(tasks);
+        Ok(match index {
+            HISTORY => WireQueryAnswer::TaskHistory {
+                page: WireTaskPage::of(archive.page(None).await?),
+            },
+            STATUS => WireQueryAnswer::TaskStatus {
+                card: Box::new(archive.status(TASK).await?),
+            },
+            HISTORY_BEFORE => WireQueryAnswer::TaskHistory {
+                page: WireTaskPage::of(archive.page(Some(first_record())).await?),
+            },
+            TRANSCRIPT => WireQueryAnswer::TaskTranscript {
+                transcript: wire_transcript(archive.transcript(INVOCATION).await?),
+            },
+            _ => WireQueryAnswer::ShellOutput {
+                output: WireShellOutput::of(&archive.shell_output(INVOCATION).await?),
+            },
+        })
+    }
+
+    async fn task_runtime(temp: &TempDir) -> BackgroundTasks {
+        let dir = StateDir::from_path(temp.path().to_path_buf());
+        let mut session = StoredSession::new(OFFLINE_SPEC, temp.path().to_str().unwrap());
+        session.save(&dir).unwrap();
+        let card = task_card();
+        let record = TaskRecord {
+            payload: Default::default(),
+            owner: Default::default(),
+            created_at: 1,
+            updated_at: 1,
+            sequence: 1,
+            task_id: card.task_id.to_string(),
+            invocation_id: card.invocation_id.to_string(),
+            root_call_id: card.root_call_id.to_string(),
+            generation: GENERATION,
+            state: card.state.clone(),
+            background: true,
+            receipt_accepted: true,
+            mode: card.mode.clone(),
+            request: Value::Null,
+            outcome: Some(json!({ "result": PROMPT })),
+            output_ref: None,
+            spec: Value::Null,
+            events: Vec::new(),
+        };
+        let database = SessionDatabase::open(&dir).unwrap();
+        database.save_background_task(session.id, &record).unwrap();
+        database
+            .archive_background_task_runtime(
+                session.id,
+                &record,
+                &RuntimeRetry::new(None, &|| false),
+            )
+            .unwrap();
+        BackgroundTasks::spawn(dir, session.id).await.unwrap()
+    }
+
+    /// R-4CTASKARCHIVE: the link reads the session's task runtime itself, as a tab of the host
+    /// reads its own, and never asks the session.
+    #[test_case(HISTORY ; "history")]
+    #[test_case(HISTORY_BEFORE ; "history_before")]
+    #[test_case(STATUS ; "status")]
+    #[test_case(TRANSCRIPT ; "transcript")]
+    #[test_case(SHELL_OUTPUT ; "shell_output")]
+    fn a_task_read_answers_what_the_hosts_runtime_holds(index: usize) {
+        smol::block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let tasks = task_runtime(&temp).await;
+            let host = Host::serving(false, Some(tasks.clone()));
+            let query = task_reads()[index].clone();
+            let expected = match read_in_process(&tasks, index).await {
+                Ok(answer) => Ok(WireOutcome::Query {
+                    revision: tasks.snapshot().revision(),
+                    answer: Box::new(answer),
+                }),
+                Err(message) => Err(WireControlError::Failed { message }),
+            };
+
+            assert_eq!(
+                refused(&host, WireOperation::Query { query }).await,
+                expected
+            );
+            tasks.shutdown().await.unwrap();
+        });
+    }
+
+    /// A remote tab reads an interrupted task's transcript from what the session's reopening
+    /// kept, as the host tab shows it in the task's chat.
+    #[test_case(INTERRUPTED_TASK => true ; "kept")]
+    #[test_case(OTHER_TASK => false ; "not_interrupted")]
+    fn an_interrupted_tasks_transcript_reads_what_the_reopening_kept(task_id: &str) -> bool {
+        smol::block_on(async {
+            let host = Host::new();
+            let kept = task_id == INTERRUPTED_TASK;
+            let query = WireQuery::InterruptedTranscript {
+                task_id: task_id.into(),
+            };
+
+            assert_eq!(
+                refused(&host, WireOperation::Query { query }).await,
+                Ok(WireOutcome::Query {
+                    revision: REOPENED_REVISION,
+                    answer: Box::new(WireQueryAnswer::TaskTranscript {
+                        transcript: wire_transcript(kept.then(interrupted_transcript)),
+                    }),
+                })
+            );
+            kept
+        })
+    }
+
+    #[test_case(HISTORY ; "history")]
+    #[test_case(SHELL_OUTPUT ; "shell_output")]
+    fn a_task_read_without_a_task_runtime_fails_as_the_tui_does(index: usize) {
+        smol::block_on(async {
+            let host = Host::new();
+            let query = task_reads()[index].clone();
+            assert_eq!(
+                refused(&host, WireOperation::Query { query }).await,
+                Err(WireControlError::Failed {
+                    message: TASK_UNAVAILABLE.into()
+                })
+            );
+        });
+    }
+
+    #[test_case(Ok(WorkflowResponse::Acked(true)) ; "an_answer")]
+    #[test_case(Err(WorkflowError::UnknownRun { run_id: NAME.into() }) ; "a_typed_refusal")]
+    fn a_workflow_request_answers_as_the_runtime_answered(
+        answered: Result<WorkflowResponse, WorkflowError>,
+    ) {
+        let asked = WorkflowRequest::AckCompletion {
+            run_id: NAME.into(),
+            revision: QUERY_REVISION,
+        };
+        smol::block_on(async {
+            let host = Host::new();
+
+            let result = requested(
+                &host,
+                WireOperation::Workflow {
+                    request: asked.clone(),
+                },
+                |request| {
+                    let SessionRequest::Workflow { request, reply } = request else {
+                        panic!("{OTHER_REQUEST}");
+                    };
+                    assert_eq!(request, asked);
+                    reply.send(answered.clone().map_err(ControlError::Workflow));
+                },
+            )
+            .await;
+
+            assert_eq!(result, Ok(WireOutcome::Workflow { result: answered }));
+        });
+    }
+
+    #[test_case(Ok(AutomationResponse::State { revision: QUERY_REVISION }) ; "an_answer")]
+    #[test_case(Err(AutomationError::UnknownAutomation { name: NAME.into() }) ; "a_typed_refusal")]
+    fn an_automation_request_answers_as_the_runtime_answered(
+        answered: Result<AutomationResponse, AutomationError>,
+    ) {
+        let asked = AutomationRequest::ClearState {
+            name: NAME.into(),
+            expected_revision: QUERY_REVISION,
+        };
+        smol::block_on(async {
+            let host = Host::new();
+
+            let result = requested(
+                &host,
+                WireOperation::Automation {
+                    request: asked.clone(),
+                },
+                |request| {
+                    let SessionRequest::Automation { request, reply } = request else {
+                        panic!("{OTHER_REQUEST}");
+                    };
+                    assert_eq!(request, asked);
+                    reply.send(answered.clone().map_err(ControlError::Automation));
+                },
+            )
+            .await;
+
+            assert_eq!(result, Ok(WireOutcome::Automation { result: answered }));
+        });
+    }
+
+    fn workflow(request: WorkflowRequest) -> WireOperation {
+        WireOperation::Workflow { request }
+    }
+
+    fn automation(request: AutomationRequest) -> WireOperation {
+        WireOperation::Automation { request }
+    }
+
+    fn autopilot(request: WireAutopilotRequest) -> WireOperation {
+        WireOperation::Autopilot { request }
+    }
+
+    fn named(action: &str) -> String {
+        format!("{action} {NAME}")
+    }
+
+    /// What runs code on the host needs a link whose policy lets it run shell commands, and a
+    /// capped link hears the request named.
+    #[test_case(workflow(WorkflowRequest::Start(LaunchRequest { name: NAME.into(), args: Value::Null, agent_budget: None })), named(START_WORKFLOW) ; "workflow_start")]
+    #[test_case(workflow(WorkflowRequest::Resume { run_id: NAME.into(), agent_budget: None }), named(RESUME_WORKFLOW) ; "workflow_resume")]
+    #[test_case(workflow(WorkflowRequest::Trust { name: NAME.into(), digest: DIGEST.into() }), named(TRUST_WORKFLOW) ; "workflow_trust")]
+    #[test_case(automation(AutomationRequest::Arm { name: NAME.into(), args: None, origin: ArmOrigin::Manual }), named(ARM_AUTOMATION) ; "automation_arm")]
+    #[test_case(automation(AutomationRequest::SetArgs { name: NAME.into(), args: Value::Null }), named(ARM_AUTOMATION) ; "automation_args_arm_again")]
+    #[test_case(automation(AutomationRequest::Trust { name: NAME.into(), digest: DIGEST.into() }), named(TRUST_AUTOMATION) ; "automation_trust")]
+    #[test_case(autopilot(WireAutopilotRequest::Engage { goal: None }), ENGAGE_AUTOPILOT.into() ; "autopilot_engage")]
+    #[test_case(autopilot(WireAutopilotRequest::EngageOwningGoal), ENGAGE_AUTOPILOT.into() ; "autopilot_engage_owning_goal")]
+    fn what_runs_code_needs_a_link_that_may_run_shell_commands(
+        operation: WireOperation,
+        action: String,
+    ) {
+        smol::block_on(async {
+            let capped = refused(&Host::linked(true), operation.clone()).await;
+            let mut reached = false;
+            requested(&Host::new(), operation, |request| {
+                reached = matches!(
+                    request,
+                    SessionRequest::Workflow { .. }
+                        | SessionRequest::Automation { .. }
+                        | SessionRequest::Command(SessionCommand::Autopilot { .. })
+                );
+            })
+            .await
+            .ok();
+
+            assert_eq!(
+                capped,
+                Err(WireControlError::Refused {
+                    message: format!("{action} {RUNS_CODE}"),
+                })
+            );
+            assert!(reached, "{OTHER_REQUEST}");
+        });
+    }
+
+    fn permission_answer(answer: WirePermissionAnswer) -> WireOperation {
+        WireOperation::PermissionAnswer {
+            request_id: TASK.into(),
+            answer,
+        }
+    }
+
+    fn option_for(lifetime: PermissionLifetime) -> WirePermissionAnswer {
+        WirePermissionAnswer::AllowOption {
+            option_id: NAME.into(),
+            lifetime,
+        }
+    }
+
+    fn composed_for(lifetime: PermissionLifetime) -> WirePermissionAnswer {
+        WirePermissionAnswer::AllowComposed {
+            rows: vec![
+                None,
+                Some(WireComposedRow {
+                    grant: WireRowGrant::Offered {
+                        option_id: NAME.into(),
+                    },
+                    lifetime,
+                }),
+            ],
+        }
+    }
+
+    /// A link whose policy keeps its sessions asking before they run shell commands answers a
+    /// permission request only for the call or the conversation, and a denial always: a rule
+    /// filed on the host lets code run there unasked.
+    #[test_case(WirePermissionAnswer::AllowOnce, false ; "allow_once")]
+    #[test_case(WirePermissionAnswer::AllowSession, false ; "allow_session")]
+    #[test_case(WirePermissionAnswer::Deny, false ; "deny")]
+    #[test_case(WirePermissionAnswer::DenyWithGuidance { guidance: PROMPT.into() }, false ; "deny_with_guidance")]
+    #[test_case(option_for(PermissionLifetime::Conversation), false ; "option_for_the_conversation")]
+    #[test_case(composed_for(PermissionLifetime::Once), false ; "composed_for_the_call")]
+    #[test_case(WirePermissionAnswer::AllowAlwaysLocal, true ; "allow_always_local")]
+    #[test_case(WirePermissionAnswer::AllowAlwaysGlobal, true ; "allow_always_global")]
+    #[test_case(WirePermissionAnswer::DenyAlwaysLocal, true ; "deny_always_local")]
+    #[test_case(WirePermissionAnswer::DenyAlwaysGlobal, true ; "deny_always_global")]
+    #[test_case(option_for(PermissionLifetime::Project), true ; "option_for_the_project")]
+    #[test_case(composed_for(PermissionLifetime::Global), true ; "composed_for_every_project")]
+    fn a_capped_link_files_no_permission_rule(answer: WirePermissionAnswer, files_rule: bool) {
+        smol::block_on(async {
+            let expected = PermissionAnswer::from(answer.clone());
+            let answered = Ok(WireOutcome::Flag { value: true });
+            let reached = |request: SessionRequest| {
+                let SessionRequest::Command(SessionCommand::PermissionAnswer {
+                    answer, reply, ..
+                }) = request
+                else {
+                    panic!("{OTHER_REQUEST}");
+                };
+                reply.send(Ok(true));
+                answer
+            };
+            let mut capped_reached = None;
+            let capped = match files_rule {
+                true => refused(&Host::linked(true), permission_answer(answer.clone())).await,
+                false => {
+                    requested(
+                        &Host::linked(true),
+                        permission_answer(answer.clone()),
+                        |request| capped_reached = Some(reached(request)),
+                    )
+                    .await
+                }
+            };
+            let mut uncapped_reached = None;
+            let uncapped = requested(&Host::new(), permission_answer(answer), |request| {
+                uncapped_reached = Some(reached(request));
+            })
+            .await;
+
+            let expected_capped = match files_rule {
+                true => Err(WireControlError::Refused {
+                    message: format!("{SAVE_PERMISSION_RULE} {RUNS_CODE}"),
+                }),
+                false => answered.clone(),
+            };
+            assert_eq!(capped, expected_capped);
+            assert_eq!(capped_reached, (!files_rule).then(|| expected.clone()));
+            assert_eq!(uncapped, answered);
+            assert_eq!(uncapped_reached, Some(expected));
+        });
+    }
+
+    #[test]
+    fn no_controller_shuts_the_hosts_workflow_runtime_down() {
+        smol::block_on(async {
+            let result = refused(&Host::new(), workflow(WorkflowRequest::Shutdown)).await;
+
+            assert_eq!(
+                result,
+                Err(WireControlError::Refused {
+                    message: HOST_SHUTS_WORKFLOWS.into(),
+                })
+            );
+        });
+    }
+
+    /// R-V1AMEND: a native client mirrors the question form, so it asks about it as the host's
+    /// own front end does.
+    #[test]
+    fn a_clarification_reaches_the_session_with_its_form_and_asker() {
+        smol::block_on(async {
+            let host = Host::new();
+            let link = host.link();
+            let mut ledger = OperationLedger::default();
+            link.requests
+                .send(ledger.begin(WireOperation::AsideStart {
+                    task_id: None,
+                    kind: WireAsideKind::Clarify {
+                        context: FORM.into(),
+                    },
+                    header: CONTROLLER_LABEL.into(),
+                    prompt: prompt(),
+                }))
+                .expect("the host listens");
+
+            let SessionCommand::Aside(AsideRequest::Start {
+                prompt: AsidePrompt::Clarify { ask, context },
+                controller,
+                reply,
+                ..
+            }) = host.command().await
+            else {
+                panic!("{OTHER_REQUEST}");
+            };
+            reply.send(Ok(AsideAdmission::Busy));
+
+            assert_eq!(
+                (ask.question.text.as_str(), context.as_str()),
+                (PROMPT, FORM)
+            );
+            assert_eq!(controller.as_ref(), Some(&host.controller));
+            assert!(
+                link.replies
+                    .recv_async()
+                    .await
+                    .expect("the host replies")
+                    .result
+                    .is_ok()
+            );
+        });
+    }
+
+    #[test]
+    fn a_changed_prefix_reaches_the_session_as_the_run_command() {
+        smol::block_on(async {
+            let host = Host::new();
+            let link = host.link();
+            let mut ledger = OperationLedger::default();
+            link.requests
+                .send(ledger.begin(WireOperation::Run {
+                    command: WireAgentCommand::PrefixChanged,
+                }))
+                .expect("the host listens");
+
+            let command = host.command().await;
+
+            assert!(
+                matches!(
+                    command,
+                    SessionCommand::Run {
+                        command: AgentCommand::PrefixChanged,
+                        ..
+                    }
+                ),
+                "{OTHER_REQUEST}"
+            );
         });
     }
 }

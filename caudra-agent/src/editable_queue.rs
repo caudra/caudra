@@ -1,8 +1,9 @@
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering, fence};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use event_listener::Event;
 use serde::{Deserialize, Serialize};
 
 use crate::{AgentInput, CancelTrigger, ExtractedCommand, InterruptSource};
@@ -44,26 +45,51 @@ struct State<T> {
 }
 
 #[derive(Clone, Debug)]
-pub struct QueueRevision(Arc<AtomicU64>);
+pub struct QueueRevision(Arc<Revision>);
+
+#[derive(Debug)]
+struct Revision {
+    value: AtomicU64,
+    /// Set by the first waiter, so a queue nobody watches advances without allocating a wake.
+    moved: OnceLock<Event>,
+}
 
 impl Default for QueueRevision {
     fn default() -> Self {
-        Self(Arc::new(AtomicU64::new(
-            NEXT_QUEUE_REVISION.fetch_add(1, Ordering::Relaxed),
-        )))
+        Self(Arc::new(Revision {
+            value: AtomicU64::new(NEXT_QUEUE_REVISION.fetch_add(1, Ordering::Relaxed)),
+            moved: OnceLock::new(),
+        }))
     }
 }
 
 impl QueueRevision {
     pub fn get(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
+        self.0.value.load(Ordering::Acquire)
     }
 
     pub fn advance(&self) {
-        self.0.fetch_max(
+        self.0.value.fetch_max(
             NEXT_QUEUE_REVISION.fetch_add(1, Ordering::Relaxed),
             Ordering::AcqRel,
         );
+        fence(Ordering::SeqCst);
+        if let Some(moved) = self.0.moved.get() {
+            moved.notify(usize::MAX);
+        }
+    }
+
+    /// Returns once the revision is no longer `seen`.
+    pub async fn moved_from(&self, seen: u64) {
+        let moved = self.0.moved.get_or_init(Event::new);
+        loop {
+            let listener = moved.listen();
+            fence(Ordering::SeqCst);
+            if self.get() != seen {
+                return;
+            }
+            listener.await;
+        }
     }
 }
 
@@ -172,6 +198,32 @@ impl<T> EditableQueue<T> {
 
     pub fn len(&self) -> usize {
         lock(&self.state).items.len()
+    }
+
+    /// Holds `items` in place of what it held, each marked edited when its flag says so or an
+    /// edit was begun here on an id it still holds.
+    pub fn mirror(
+        &self,
+        items: impl IntoIterator<Item = (QueueItemId, T, bool)>,
+        delivery: QueueDelivery,
+    ) {
+        let mut state = lock(&self.state);
+        let editing: Vec<QueueItemId> = state
+            .items
+            .iter()
+            .filter(|item| item.editing)
+            .map(|item| item.id)
+            .collect();
+        state.items = items
+            .into_iter()
+            .map(|(id, value, edited)| Item {
+                editing: edited || editing.contains(&id),
+                id,
+                value,
+            })
+            .collect();
+        state.delivery = delivery;
+        state.revision.advance();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1203,5 +1255,32 @@ mod tests {
         );
         assert_eq!(receiver.take_replacement().map(|(id, _)| id), Some(later));
         assert_eq!(queue.promote(later), None);
+    }
+
+    const WAKE_ALLOCATED: &str = "a queue revision nobody watches must not allocate a wake";
+    const MOVE_UNHEARD: &str = "a watched queue revision must wake its watcher when it moves";
+
+    #[test]
+    fn an_unwatched_revision_moves_without_allocating_a_wake() {
+        let (queue, _receiver) = editable_queue();
+        let revision = queue.revision();
+
+        queue.push(1);
+        queue.clear();
+
+        assert!(revision.0.moved.get().is_none(), "{WAKE_ALLOCATED}");
+    }
+
+    #[test]
+    fn a_watched_revision_wakes_its_watcher_when_it_moves() {
+        let (queue, _receiver) = editable_queue();
+        let revision = queue.revision();
+        let mut moved = Box::pin(revision.moved_from(revision.get()));
+        let waited = smol::block_on(futures_lite::future::poll_once(&mut moved)).is_none();
+
+        queue.push(1);
+
+        let woken = smol::block_on(futures_lite::future::poll_once(&mut moved)).is_some();
+        assert!(waited && woken, "{MOVE_UNHEARD}");
     }
 }

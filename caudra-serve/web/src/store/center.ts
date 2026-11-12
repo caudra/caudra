@@ -15,6 +15,7 @@ import {
   parseLayout,
   keepTab,
   pinTab,
+  placeChat,
   reconcileTabs,
   replaceTab,
   resize,
@@ -26,6 +27,8 @@ import {
   worktreeRef,
   type CenterLayout,
   type CenterTab,
+  type ChatPlacement,
+  type ChatTab,
   type DiffTarget,
   type Edge,
   type GroupId,
@@ -97,6 +100,10 @@ export interface PathReveal {
 export interface CenterState {
   center: CenterLayout
   reveal: Record<TabId, Reveal>
+  /** The file tabs that show their text in the editor rather than its preview. */
+  sourceOpen: Record<TabId, boolean>
+  /** A nonce per file tab that opens its editor's find panel whenever it changes. */
+  find: Record<TabId, number>
   revealCommit: Record<TabId, CommitReveal>
   revealConflict: Record<TabId, ConflictReveal>
   /** Keyed by `worktreeKey`. */
@@ -119,6 +126,7 @@ export interface CenterState {
    * for, pinned, beside the terminal. */
   openFromTerminal: (terminal: TabId, node: NodeId, target: OpenTarget) => void
   openCenterTab: (tab: CenterTab, options?: OpenOptions) => void
+  placeChat: (tab: ChatTab, placement: ChatPlacement) => void
   openFile: (worktree: WorktreeRef, path: string, options?: OpenFileOptions) => void
   openDiff: (worktree: WorktreeRef, path: string, target: DiffTarget, options?: DiffOptions) => void
   /** Opens the worktree's commit graph, or shows the one open, at `commit` when given. */
@@ -128,6 +136,8 @@ export interface CenterState {
   openMerge: (worktree: WorktreeRef, path: string, conflict?: number) => void
   /** Asks the worktree's Files tree to show `path`. */
   revealInFiles: (worktree: WorktreeRef, path: string) => void
+  setSourceOpen: (id: TabId, open: boolean) => void
+  openFind: (id: TabId) => void
   keepCenterTab: (id: TabId) => void
   pinCenterTab: (id: TabId) => void
   unpinCenterTab: (id: TabId) => void
@@ -202,6 +212,8 @@ export function createCenterSlice(
     return {
       center,
       reveal: {},
+      sourceOpen: {},
+      find: {},
       revealCommit: {},
       revealConflict: {},
       revealPath: {},
@@ -248,6 +260,7 @@ export function createCenterSlice(
         })
       },
       openCenterTab: (tab, options) => update((layout) => openTab(layout, tab, options)),
+      placeChat: (tab, placement) => update((layout) => placeChat(layout, tab, placement, newId)),
       openFile: (worktree, path, { line, column, keep, group } = {}) => {
         const tab: CenterTab = { kind: "file", ...worktreeRef(worktree), path }
         update((layout) => openTab(layout, tab, { group, focus: true, preview: !keep }))
@@ -280,6 +293,8 @@ export function createCenterSlice(
         const nonce = (get().revealPath[key]?.nonce ?? 0) + 1
         set({ revealPath: { ...get().revealPath, [key]: { path, nonce } } })
       },
+      setSourceOpen: (id, open) => set({ sourceOpen: { ...get().sourceOpen, [id]: open } }),
+      openFind: (id) => set({ find: { ...get().find, [id]: (get().find[id] ?? 0) + 1 } }),
       keepCenterTab: (id) => update((layout) => keepTab(layout, id)),
       pinCenterTab: (id) => update((layout) => pinTab(layout, id)),
       unpinCenterTab: (id) => update((layout) => unpinTab(layout, id)),

@@ -1,5 +1,5 @@
 import { MessageSquareIcon, SquareTerminalIcon } from "lucide-react"
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react"
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 
 import { BTW_FEATURE } from "@/acp/btw"
 import type { EditRequest } from "@/acp/changes"
@@ -43,6 +43,7 @@ export { HELD_PLACEHOLDER, CLOSED_PLACEHOLDER } from "@/composer/composer"
 export { omittedNote, omittedSettingsNote } from "@/composer/pickers"
 const BtwPanel = lazy(() => import("@/btw/panel"))
 const CWD_PLACEHOLDER = "/path/to/project"
+export const LOADING_SESSION = "Loading the session…"
 export const UNTITLED_SESSION = "New session"
 /** What progress frames change, which the meters read on their own. */
 const PREFILL_KEYS: ReadonlySet<keyof ChatSession> = new Set(["prefill", "childPrefill"])
@@ -79,14 +80,14 @@ function DirectoryForm({ action, testId, onOpen }: DirectoryFormProps) {
 
 /** The server does not list the session the address names, so the user
  * says where it runs; the address never does. */
-function MissingSession() {
+function MissingSession({ sessionId }: { sessionId: string }) {
   const openIn = useApp((state) => state.openIn)
   return (
     <div className="flex flex-col gap-2 rounded-lg border px-3 py-2 text-sm" data-testid="missing-session">
       <p className="text-muted-foreground">
         The server does not list this session. Pick the project directory it runs in.
       </p>
-      <DirectoryForm action="Open session" testId="open-session" onOpen={openIn} />
+      <DirectoryForm action="Open session" testId="open-session" onOpen={(cwd) => openIn(sessionId, cwd)} />
     </div>
   )
 }
@@ -99,12 +100,12 @@ export function closedNotice(worktree: string): string {
 
 /** The server closed the session so its worktree could be removed; reopening
  * loads it from where it moved. */
-function ClosedBanner({ worktree }: { worktree: string }) {
+function ClosedBanner({ sessionId, worktree }: { sessionId: string; worktree: string }) {
   const reopen = useApp((state) => state.reopen)
   return (
     <div className="flex items-center gap-2 rounded-lg border px-3 py-2 text-sm" role="status" data-testid="closed-session">
       <p className="min-w-0 flex-1 text-muted-foreground">{closedNotice(worktree)}</p>
-      <Button size="sm" variant="outline" onClick={reopen} data-testid="reopen-session">
+      <Button size="sm" variant="outline" onClick={() => reopen(sessionId)} data-testid="reopen-session">
         {REOPEN}
       </Button>
     </div>
@@ -241,7 +242,7 @@ function Session({ session }: { session: ChatSession }) {
   const childView = child !== null && <ChildView key={child} sessionId={session.id} subagentId={child} mode={mode} ready={ready} seat={seatInChild ? seat : undefined} />
   return (
     <ParentContext value={parent}>
-      <div ref={setPane} className="flex min-h-0 flex-1 flex-col" data-testid="chat" data-busy={running}>
+      <div ref={setPane} className="flex min-h-0 flex-1 flex-col" data-testid="chat" data-session-id={session.id} data-busy={running}>
         <header className="chat-header border-b px-4 py-1">
           <div className="@container flex flex-wrap items-center gap-x-3 gap-y-1">
             <div className="flex min-w-0 flex-1 basis-40 items-center gap-2 @max-md:pointer-coarse:basis-full">
@@ -261,15 +262,15 @@ function Session({ session }: { session: ChatSession }) {
         <div className="relative flex min-h-0 flex-1">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={covered} data-testid="parent-lane">
             <ServicesContext value={services}>
-              <MessageList key={session.id} transcript={transcript} sessionId={session.id} running={running} turnFooter={turnFooter} />
+              <MessageList transcript={transcript} sessionId={session.id} running={running} turnFooter={turnFooter} />
             </ServicesContext>
             <div className="flex flex-col gap-2 px-4 empty:hidden">
               {session.readiness === "held" && session.blockedBy !== null && (
                 <HeldBanner session={session} holder={session.blockedBy} />
               )}
-              {session.readiness === "closed" && session.closedFor !== null && <ClosedBanner worktree={session.closedFor} />}
+              {session.readiness === "closed" && session.closedFor !== null && <ClosedBanner sessionId={session.id} worktree={session.closedFor} />}
               {session.interrupted !== null && <InterruptedBanner interrupted={session.interrupted} />}
-              {session.missing && <MissingSession />}
+              {session.missing && <MissingSession sessionId={session.id} />}
               {session.catchingUp && (
                 <p className="text-xs text-muted-foreground" role="status" data-testid="catching-up">
                   Catching up…
@@ -278,11 +279,11 @@ function Session({ session }: { session: ChatSession }) {
               {!seatInChild && seat}
             </div>
             <StatusStrip session={session} />
-            <Composer key={session.id} session={session} ready={ready} />
+            <Composer session={session} ready={ready} />
           </div>
           {mode !== "sheet" && childView}
         </div>
-        <TurnAnnouncer key={session.id} session={session} />
+        <TurnAnnouncer session={session} />
         {mode === "sheet" && childView}
         <CiteSelection sessionId={session.id} />
       </div>
@@ -296,25 +297,24 @@ function onlyPrefillChanged(shown: ChatSession, next: ChatSession): boolean {
   return keys.length === Object.keys(shown).length && keys.every((key) => PREFILL_KEYS.has(key) || shown[key] === next[key])
 }
 
-/** The open session, the same object across progress frames, so they never draw the pane again. */
-function useShownSession(): ChatSession | null {
+/** `sessionId`'s session, the same object across progress frames, so they never draw the pane again. */
+function useShownSession(sessionId: string): ChatSession | null {
   const shown = useRef<ChatSession | null>(null)
   return useApp((state) => {
-    const next = state.activeSessionId === null ? null : (state.sessions[state.activeSessionId] ?? null)
+    const next = state.sessions[sessionId] ?? null
     if (next === null || shown.current === null || !onlyPrefillChanged(shown.current, next)) shown.current = next
     return shown.current
   })
 }
 
-/** The open session, or `intro` and a field to open one in a directory. */
-export function ChatPane({ intro }: { intro: ReactNode }) {
-  const session = useShownSession()
-  const newSession = useApp((state) => state.newSession)
-  const error = useApp((state) => session?.failure ?? state.chatError)
-  const node = useApp((state) => sessionNode(state, state.activeSessionId))
+/** The chat of `sessionId`, with what keeps it from working now. */
+export function ChatPane({ sessionId }: { sessionId: string }) {
+  const session = useShownSession(sessionId)
+  const error = useApp((state) => session?.failure ?? (state.activeSessionId === sessionId ? state.chatError : null))
+  const node = useApp((state) => sessionNode(state, sessionId))
   const connection = useApp((state) => chatConnectionOf(state, node, session?.instance))
   const ended = useApp((state) => linkEndedText(state, node, session?.instance))
-  const reach = useApp((state) => machineOf(state, node, state.activeSessionId)?.reach ?? "online")
+  const reach = useApp((state) => machineOf(state, node, sessionId)?.reach ?? "online")
   const notice = MACHINE_NOTICES[reach]
   const reconnectNode = useApp((state) => state.reconnectNode)
   return (
@@ -338,11 +338,9 @@ export function ChatPane({ intro }: { intro: ReactNode }) {
         )
       )}
       {session === null ? (
-        <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-sm">
-          {intro}
-          <p className="text-muted-foreground">Start a session in a project directory.</p>
-          <DirectoryForm action="New session" testId="new-session" onOpen={(cwd) => void newSession(cwd)} />
-        </div>
+        <p role="status" className="p-6 text-sm text-muted-foreground" data-testid="chat-loading">
+          {LOADING_SESSION}
+        </p>
       ) : (
         <Session session={session} />
       )}

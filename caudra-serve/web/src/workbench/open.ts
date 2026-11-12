@@ -1,6 +1,6 @@
 import { toast } from "sonner"
 
-import { CHAT_TAB, type DiffTarget, type WorktreeRef } from "@/center/model"
+import { chatTabId, type DiffTarget, type WorktreeRef } from "@/center/model"
 import type { Attachment } from "@/composer/draft"
 import { usePhoneLayout } from "@/hooks/use-mobile"
 import { usePanel } from "@/router"
@@ -39,7 +39,7 @@ export function useAddToChat() {
   const focusTab = useApp(state => state.focusCenterTab)
   return (attachment: Attachment) => {
     if (!sessionId || !addAttachments(sessionId, [attachment])) return false
-    toast.success(`Added ${attachment.name} to the chat`, { action: { label: "Open chat", onClick: () => { focusTab(CHAT_TAB); if (phone) setPanel("chat") } } })
+    toast.success(`Added ${attachment.name} to the chat`, { action: { label: "Open chat", onClick: () => { focusTab(chatTabId(sessionId)); if (phone) setPanel("chat") } } })
     return true
   }
 }

@@ -196,9 +196,11 @@ test("a held prompt, a turn jump, a find hit and a reopened view keep the list's
   await paint(page)
   const left = (await topGap(page, FIND_HIT))!
 
-  await page.evaluate(() => history.back())
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  await page.evaluate(() => history.forward())
+  const session = decodeURIComponent(new URL(page.url()).pathname.split("/").at(-1)!)
+  await page.locator(`[data-testid="chat-tab"][data-session-id="${session}"]`).locator("..").getByTestId("close-tab").click()
+  await expect(page.getByTestId("message-list")).toHaveCount(0)
+  if (info.project.use.isMobile === true) await page.getByRole("button", { name: "Toggle Sidebar", exact: true }).click()
+  await page.locator(`[data-testid="session-row"][data-session-id="${session}"]`).click()
   await expect(page.getByTestId("prompt")).toBeVisible()
   await startsAt(page, FIND_HIT, left)
 })

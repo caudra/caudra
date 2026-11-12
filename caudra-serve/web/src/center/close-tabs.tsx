@@ -42,8 +42,6 @@ function useCloseNow(): (id: TabId, tab: CenterTab) => void {
   const drop = useApp((state) => state.dropCenterTab)
   return (id, tab) => {
     switch (tab.kind) {
-      case "chat":
-        return
       case "terminal":
         void closeTerminal(tab.id, tab.node)
         return
@@ -60,7 +58,8 @@ function useCloseNow(): (id: TabId, tab: CenterTab) => void {
 }
 
 /** Closes tabs, but asks first when that loses unsaved edits, or ends a
- * terminal among several tabs. The chat and a file still saving stay. */
+ * terminal among several tabs. A file still saving stays, and a chat's
+ * session goes on without its tab. */
 export function useCloseTabs(): (ids: TabId[]) => void {
   const store = useContext(StoreContext)!
   const closeNow = useCloseNow()
@@ -68,7 +67,7 @@ export function useCloseTabs(): (ids: TabId[]) => void {
     const { center, setClosingTabs } = store.getState()
     const targets = ids.flatMap((id) => {
       const tab = center.tabs[id]
-      return tab === undefined || tab.kind === "chat" || closeWaits(tab) ? [] : [{ id, tab }]
+      return tab === undefined || closeWaits(tab) ? [] : [{ id, tab }]
     })
     const asks = targets.some(({ tab }) => unsaved(tab) || (targets.length > 1 && tab.kind === "terminal"))
     if (asks) setClosingTabs(targets.map(({ id }) => id))

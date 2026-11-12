@@ -539,6 +539,13 @@
     "node_only": {
       "@napi-rs/canvas": "pdfjs-dist lists it as an optional dependency and loads it through createRequire only when it runs under Node. The browser bundle keeps that call as a string and carries none of the package's code or its platform binaries."
     },
-    "license_reviews": {}
+    "license_reviews": {
+      "entities@9.0.0": {
+        "license": "BSD-2-Clause",
+        "path": "LICENSE",
+        "sha256": "cb992345949ccd6e8394b2cd6c465f7b897c864f845937dbf64e8997f389e164",
+        "reason": "The text is the BSD 2-Clause license that package.json declares, with both conditions and the disclaimer, but its disclaimer reads \"THIS IS PROVIDED BY\" where the standard text reads \"THIS SOFTWARE IS PROVIDED BY\". parse5 depends on it, and the Markdown HTML preview bundles parse5."
+      }
+    }
   }
 }

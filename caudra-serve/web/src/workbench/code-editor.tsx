@@ -1,17 +1,21 @@
 import { useEffect, useRef } from "react"
 import { Compartment, EditorState } from "@codemirror/state"
-import { EditorView, drawSelection, highlightActiveLine, keymap, lineNumbers } from "@codemirror/view"
-import { history, historyKeymap, indentWithTab } from "@codemirror/commands"
-import { bracketMatching, defaultHighlightStyle, indentOnInput, syntaxHighlighting } from "@codemirror/language"
+import { EditorView, drawSelection, highlightActiveLine, lineNumbers } from "@codemirror/view"
+import { defaultHighlightStyle, syntaxHighlighting } from "@codemirror/language"
+import { openSearchPanel } from "@codemirror/search"
 import { oneDarkHighlightStyle } from "@codemirror/theme-one-dark"
 import { getNonce } from "get-nonce"
 
 import { watchEditorSelection } from "@/chat/cite-source"
+import { changeGutter, setChanges, type FileChanges } from "./change-gutter"
 import { compareConflict, conflictMarkers } from "./conflict-markers"
+import { editing, reading } from "./editing"
+import { find } from "./find"
+import { folding } from "./fold"
 import { language } from "./language"
-import { minimap, minimapHighlight } from "./minimap"
+import { minimap } from "./minimap"
+import { minimapHighlight } from "./minimap-frame"
 import { useMinimap } from "./minimap-setting"
-import { editorKeymap, multiCursor } from "./multi-cursor"
 import { occurrences } from "./occurrences"
 import { stickyScroll } from "./sticky-scroll"
 import { setWordWrap, wordWrap, wrapSlot } from "./word-wrap"
@@ -20,9 +24,9 @@ import { useWordWrap } from "./word-wrap-setting"
 const minimapSlot = new Compartment()
 const compareSlot = new Compartment()
 
-/** `reveal` scrolls to `line` again whenever it changes. Without `onChange` the text is read-only.
- * With `compare`, each conflict block offers to open the merge editor at it. */
-type Props = { path: string; value: string; line: number; column?: number; reveal: number; onChange?: (value: string) => void; save?: () => void; compare?: (index: number) => void }
+/** `reveal` scrolls to `line` again whenever it changes, and `find` opens the find panel. Without
+ * `onChange` the text is read-only. With `compare`, each conflict block offers to open the merge editor at it. */
+type Props = { path: string; value: string; line: number; column?: number; reveal: number; find?: number; onChange?: (value: string) => void; save?: () => void; compare?: (index: number) => void; changes?: FileChanges }
 
 export const editorTheme = EditorView.theme({
   "&": { height: "100%", backgroundColor: "var(--background)", color: "var(--foreground)" },
@@ -35,14 +39,6 @@ export const editorTheme = EditorView.theme({
   "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground": { backgroundColor: "color-mix(in srgb, var(--primary) 25%, transparent)" },
   "&.cm-focused": { outline: "none" },
 })
-
-export const typeOverSelection = EditorView.domEventHandlers({ beforeinput(event, view) {
-  if (view.state.readOnly || !event.cancelable || event.isComposing || view.composing || event.inputType !== "insertText" || event.data === null || view.state.selection.ranges.every(range => range.empty)) return false
-  // Native selection replacement copies syntax colors into inline styles blocked by CSP.
-  event.preventDefault()
-  view.dispatch(view.state.replaceSelection(event.data), { userEvent: "input.type", scrollIntoView: true })
-  return true
-} })
 
 export function highlighting() {
   const style = document.documentElement.classList.contains("dark") ? oneDarkHighlightStyle : defaultHighlightStyle
@@ -70,12 +66,11 @@ export default function CodeEditor(props: Props) {
     const editor = new EditorView({ parent: host.current, state: EditorState.create({
       doc: current.current.value,
       extensions: [
-        EditorView.cspNonce.of(getNonce() ?? ""), EditorState.readOnly.of(!current.current.onChange), lineNumbers(), history(), drawSelection(), highlightActiveLine(),
-        indentOnInput(), bracketMatching(), highlight.of(highlighting()), wrapSlot.of(wordWrap(wrap)), multiCursor, occurrences,
+        EditorView.cspNonce.of(getNonce() ?? ""), EditorState.readOnly.of(!current.current.onChange), lineNumbers(), changeGutter, folding, drawSelection(), highlightActiveLine(),
+        highlight.of(highlighting()), wrapSlot.of(wordWrap(wrap)), occurrences,
         EditorState.lineSeparator.of(current.current.value.includes("\r\n") ? "\r\n" : "\n"),
-        keymap.of([{ key: "Mod-s", run: () => { current.current.save?.(); return true } }, ...editorKeymap, ...historyKeymap, indentWithTab]),
+        find, current.current.onChange ? editing({ path: props.path, save: () => current.current.save?.() }) : reading({ path: props.path }),
         EditorView.contentAttributes.of({ "aria-label": `Editor for ${props.path}`, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
-        typeOverSelection,
         EditorView.updateListener.of(update => { if (update.docChanged) current.current.onChange?.(update.state.sliceDoc()) }),
         editorTheme, syntax.of([]), minimapSlot.of([]), compareSlot.of([]), stickyScroll, conflictMarkers,
       ],
@@ -106,11 +101,17 @@ export default function CodeEditor(props: Props) {
     if (editor && editor.state.sliceDoc() !== props.value) editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: props.value } })
   }, [props.value])
   useEffect(() => {
+    view.current?.dispatch({ effects: setChanges.of(props.changes ?? null) })
+  }, [props.changes, props.path])
+  useEffect(() => {
     const editor = view.current
     if (!editor) return
     const line = editor.state.doc.line(Math.min(props.line, editor.state.doc.lines))
     const position = line.from + Math.min((props.column ?? 1) - 1, line.length)
     editor.dispatch({ selection: { anchor: position }, effects: EditorView.scrollIntoView(position, { y: "center" }) })
   }, [props.line, props.column, props.reveal, props.path])
+  useEffect(() => {
+    if (props.find && view.current) openSearchPanel(view.current)
+  }, [props.find])
   return <div className="wb-editor min-h-0 flex-1" ref={host} data-cite={props.path} />
 }

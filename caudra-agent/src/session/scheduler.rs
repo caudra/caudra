@@ -10,6 +10,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use caudra_storage::sessions::SessionMeta;
+use flume::{Receiver, Sender, TrySendError};
 
 use crate::{AgentEvent, DoneReason, GoalHandle};
 
@@ -41,6 +42,8 @@ pub struct StopLatch(Mutex<LatchState>);
 #[derive(Debug, Default)]
 struct LatchState {
     failed: bool,
+    /// Who hears the latch move.
+    watchers: Vec<Sender<()>>,
     /// The stops the front end asked for, counted.
     requested: u64,
     /// The last of those a finished stop covered.
@@ -73,6 +76,18 @@ impl StopLatch {
         !state.failed
     }
 
+    /// Wakes each time the latch moves, for a reader that cannot read it in place.
+    pub fn watch(&self) -> Receiver<()> {
+        let (moved, moves) = flume::bounded(1);
+        self.state().watchers.push(moved);
+        moves
+    }
+
+    /// Latches as the host of a copied session said it stands.
+    pub(crate) fn latch(&self, failed: bool) {
+        self.state().latch(failed);
+    }
+
     /// The front end's stops that a stop starting now covers.
     pub(crate) fn begin(&self) -> u64 {
         self.state().requested
@@ -82,7 +97,7 @@ impl StopLatch {
     /// background work for the front end.
     pub(crate) fn settle(&self, stopped: bool, covered: u64) -> bool {
         let mut state = self.state();
-        state.failed = !stopped;
+        state.latch(!stopped);
         state.settled = state.settled.max(covered);
         if state.rearm_after.is_some_and(|after| after <= covered) {
             state.rearm_after = None;
@@ -99,6 +114,14 @@ impl StopLatch {
 
     fn state(&self) -> MutexGuard<'_, LatchState> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl LatchState {
+    fn latch(&mut self, failed: bool) {
+        self.failed = failed;
+        self.watchers
+            .retain(|watcher| !matches!(watcher.try_send(()), Err(TrySendError::Disconnected(_))));
     }
 }
 
@@ -296,7 +319,7 @@ struct Backoff {
 }
 
 /// The retry a failure scheduled.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduledRetry {
     pub attempt: u32,
     pub delay: Duration,
@@ -305,7 +328,7 @@ pub struct ScheduledRetry {
 }
 
 /// A delivery that saved after failing.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recovered {
     pub attempts: u32,
     /// Whether the user was told it was retrying.
@@ -313,7 +336,7 @@ pub struct Recovered {
 }
 
 /// What a session's deliveries and stops came to, for the tab that tells its user.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeliveryReport {
     /// A save holding what runs delivered failed, so delivery backs off.
     Retrying {

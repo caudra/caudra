@@ -1,24 +1,30 @@
 //! A native client joining a session the host already runs, beside whoever opened it.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
 use arc_swap::ArcSwapOption;
+use caudra_agent::automation::testing::BootHold;
 use caudra_agent::headless::TabRuntime;
 use caudra_agent::native::{
-    BUFFER_CLICK_ACTION, NATIVE_FRAME_BYTES, WireBoundaryFrame, WireEvent, WireFrame, WireFrameRef,
-    WireValueRef,
+    BUFFER_CLICK_ACTION, NATIVE_FRAME_BYTES, WireAutomations, WireBoundaryFrame, WireEvent,
+    WireFrame, WireFrameRef, WireValueRef,
 };
 use caudra_agent::session::changes::{ChangeServiceFactory, ChangeStores};
 use caudra_agent::session::choice::ModelChoice;
-use caudra_agent::session::control::{ControlError, ControlReply, ForkedSession, SessionCommand};
+use caudra_agent::session::control::{
+    ControlError, ControlReply, ForkedSession, SessionCommand, Transition, WorkspaceRebindTarget,
+};
 use caudra_agent::session::{
     NativeSubscription, SessionEvents, SessionSelection, SessionStateChange,
 };
 use caudra_agent::types::{AgentEvent, HOST_EVENT_RUN_ID};
 use caudra_agent::{AgentMode, PromptAdmission, StoredSession};
-use caudra_config::ModelPolicy;
+use caudra_automation::request::AutomationRequest;
+use caudra_automation::snapshot::{AutomationEvent, AutomationState, PauseSource};
+use caudra_config::{ModelPolicy, PermissionsConfig};
 use caudra_link::Channel;
 use caudra_providers::Timeouts;
 use caudra_storage::StateDir;
@@ -29,6 +35,7 @@ use futures::io::AsyncReadExt;
 use smol::{Task, Timer, future};
 use test_case::test_case;
 
+use super::automations::{automate, automating_host};
 use super::native::{PROJECT, PROMPT, REPLY, queue, said, texts_until_reply};
 use super::{Host, Reply, params};
 use crate::AcpParams;
@@ -66,6 +73,11 @@ const UNREADABLE: &str = "the host sent a frame its client cannot read";
 const CHANNEL_ENDED: &str = "the host ended the channel";
 const NEVER_FRAMED: &str = "the host sent no frame in time";
 const SNAPSHOT_FIRST: &str = "a link's first frame is the session's snapshot";
+const TASKS_AFTER_SNAPSHOT: &str = "a link sends the session's tasks right after its snapshot";
+const QUEUE_AFTER_SNAPSHOT: &str = "a link sends the session's queue after its snapshot";
+const QUEUE_AFTER_REPLY: &str = "a link sends the session's queue after a queue operation's reply";
+const NEVER_RESYNCED: &str = "a link that fell behind sends the session's snapshot again";
+const BURST_BYTES: usize = 8 * 1024 * 1024;
 const RELEASED_EARLY: &str = "the link let go of a frame its client was still reading";
 const STILL_SERVING: &str = "the node kept serving a link its hub let go of";
 const NOT_AS_IN_PROCESS: &str = "an intent across a link ran otherwise than its front end's";
@@ -76,6 +88,18 @@ const TASK: &str = "toolu_absent";
 const CLICKED_BUFFER: u64 = 7;
 const CLICKED_ROW: usize = 3;
 const UNOFFERED_ACTION: &str = "unoffered";
+const NO_AUTOMATIONS: &str = "the session runs automations";
+const MIRROR_UNSENT: &str = "a link's snapshot carries the mirror the host's runtime published";
+const BOOT_UNSENT: &str = "a link sends the mirror a runtime booting at the join published";
+const MOVED_TO: &str = "moved";
+const LEFT_SCRIPT: &str = "kept-where-the-session-was";
+const PROJECT_CONFIG_DIR: &str = ".caudra";
+const AUTOMATIONS_SUBDIR: &str = "automations";
+const SCRIPT_EXTENSION: &str = "ts";
+const RESTART_ANNOUNCED: &str = "a runtime a move restarted announces nothing as it boots";
+const NOT_RESTARTED: &str = "a move restarts the session's automation runtime";
+const EVENT_UNSENT: &str =
+    "a link sends each event the host's runtime announced, with the mirror after it";
 
 /// How the host serves the session a client joins.
 #[derive(Clone, Copy)]
@@ -365,6 +389,175 @@ fn a_join_never_claims_the_session_with_what_it_hands_in() {
     });
 }
 
+/// A link's snapshot carries the mirror the host's automation runtime published, and the link
+/// then sends each event the runtime announces with the mirror as it stands after it.
+#[test]
+fn a_link_sends_the_hosts_automations_and_each_event_its_runtime_announces() {
+    super::isolated(|| {
+        let host = automating_host();
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let opener = open(&host, Open::New { cwd });
+        let automations = opener.reads.runtimes.automations().expect(NO_AUTOMATIONS);
+        smol::block_on(automations.handle().booted());
+        let joined_at = automations.handle().state();
+        let (running, mut hub, serving) = joined_across_a_link(&host, &opener, None);
+
+        let WireChannelFrame::Snapshot(snapshot) = next_frame(&mut hub) else {
+            panic!("{SNAPSHOT_FIRST}");
+        };
+        let boundary: WireBoundaryFrame = serde_json::from_str(snapshot.get()).unwrap();
+        smol::block_on(automations.handle().request(AutomationRequest::Pause {
+            by: PauseSource::User,
+        }))
+        .unwrap();
+        let paused = automations.handle().state();
+        let mut sent = Vec::new();
+        let mut mirror = None;
+        while mirror.as_ref() != Some(&*paused) {
+            if let WireChannelFrame::Automations(frame) = next_frame(&mut hub) {
+                let frame: WireAutomations = serde_json::from_str(frame.get()).unwrap();
+                sent.extend(frame.events);
+                mirror = frame.state;
+            }
+        }
+        drop((hub, running));
+        smol::block_on(serving);
+        shut(host, opener);
+
+        assert_eq!(
+            boundary.snapshot.host.automations.as_ref(),
+            Some(&*joined_at),
+            "{MIRROR_UNSENT}"
+        );
+        assert_eq!(
+            sent,
+            [AutomationEvent::Session(Box::new(paused.session.clone()))],
+            "{EVENT_UNSENT}"
+        );
+    });
+}
+
+/// A link joined while the host's automation runtime boots sends no mirror in its snapshot,
+/// then the one the runtime published once it booted, which announces nothing to say so.
+#[test]
+fn a_link_sends_the_mirror_a_runtime_booting_at_the_join_published() {
+    super::isolated(|| {
+        let host = host(Serving::PublishedTab, automate);
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let session = StoredSession::new(SELECTED_SPEC, &cwd.to_string_lossy());
+        let booting = BootHold::of(session.id);
+        let lease =
+            Arc::new(SessionLease::acquire(&StateDir::resolve().unwrap(), session.id).unwrap());
+        let opener = smol::block_on(host.host.open_native(
+            Open::Attach {
+                session: Box::new(session),
+                lease,
+                cwd,
+                plan: None,
+            },
+            TabParams::default(),
+        ))
+        .unwrap();
+        let automations = opener.reads.runtimes.automations().expect(NO_AUTOMATIONS);
+        let publication = publish(&host, session_of(&opener));
+        let (running, mut hub, serving) = joined_across_a_link(&host, &opener, None);
+
+        let WireChannelFrame::Snapshot(snapshot) = next_frame(&mut hub) else {
+            panic!("{SNAPSHOT_FIRST}");
+        };
+        let boundary: WireBoundaryFrame = serde_json::from_str(snapshot.get()).unwrap();
+        drop(booting);
+        smol::block_on(automations.handle().booted());
+        let booted = automations.handle().state();
+        let mut mirror = None;
+        while mirror.as_ref() != Some(&*booted) {
+            if let WireChannelFrame::Automations(frame) = next_frame(&mut hub) {
+                mirror = serde_json::from_str::<WireAutomations>(frame.get())
+                    .unwrap()
+                    .state;
+            }
+        }
+        drop((hub, running, publication));
+        smol::block_on(serving);
+        shut(host, opener);
+
+        assert_eq!(boundary.snapshot.host.automations, None, "{BOOT_UNSENT}");
+    });
+}
+
+/// A move to another directory restarts the host's automation runtime there, which announces
+/// nothing as it boots: the link still sends the mirror the new runtime published, here one that
+/// no longer lists the script of the project the session left.
+#[test]
+fn a_link_sends_the_mirror_a_runtime_restarted_by_a_move_published() {
+    super::isolated(|| {
+        let host = automating_host();
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (moved_to, _moved) = client.project(MOVED_TO);
+        let scripts = cwd.join(PROJECT_CONFIG_DIR).join(AUTOMATIONS_SUBDIR);
+        fs::create_dir_all(&scripts).unwrap();
+        fs::write(
+            scripts.join(format!("{LEFT_SCRIPT}.{SCRIPT_EXTENSION}")),
+            format!("export const meta = {{ name: \"{LEFT_SCRIPT}\", description: \"{LEFT_SCRIPT}\", triggers: [{{ kind: \"armed\" }}] }};\n"),
+        )
+        .unwrap();
+        let opener = open(&host, Open::New { cwd });
+        let automations = opener.reads.runtimes.automations().expect(NO_AUTOMATIONS);
+        smol::block_on(automations.handle().booted());
+        let (running, mut hub, serving) = joined_across_a_link(&host, &opener, None);
+        let WireChannelFrame::Snapshot(snapshot) = next_frame(&mut hub) else {
+            panic!("{SNAPSHOT_FIRST}");
+        };
+        let boundary: WireBoundaryFrame = serde_json::from_str(snapshot.get()).unwrap();
+        let joined_with = boundary.snapshot.host.automations;
+
+        let (reply, replied) = ControlReply::channel();
+        opener
+            .control
+            .request(
+                SessionCommand::Transition {
+                    transition: Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
+                        cwd: moved_to,
+                        permissions: PermissionsConfig::default(),
+                    })),
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+        replied.recv().unwrap().unwrap();
+        let mut mirror: Option<AutomationState> = None;
+        while !mirror
+            .as_ref()
+            .is_some_and(|state| state.find(LEFT_SCRIPT).is_none())
+        {
+            if let WireChannelFrame::Automations(frame) = next_frame(&mut hub) {
+                let frame: WireAutomations = serde_json::from_str(frame.get()).unwrap();
+                assert!(frame.events.is_empty(), "{RESTART_ANNOUNCED}");
+                mirror = frame.state;
+            }
+        }
+        let restarted = opener.reads.runtimes.automations().expect(NO_AUTOMATIONS);
+        drop((hub, running));
+        smol::block_on(serving);
+        shut(host, opener);
+
+        assert!(
+            joined_with.is_some_and(|state| state.find(LEFT_SCRIPT).is_some()),
+            "{MIRROR_UNSENT}"
+        );
+        assert!(!Arc::ptr_eq(&restarted, &automations), "{NOT_RESTARTED}");
+        assert_eq!(
+            mirror.as_ref(),
+            Some(&*restarted.handle().state()),
+            "{MIRROR_UNSENT}"
+        );
+    });
+}
+
 /// What a hub's end of a native channel reads next, within [`FRAME_TIMEOUT`].
 pub(super) fn next_frame(hub: &mut Channel) -> WireChannelFrame {
     smol::block_on(future::or(
@@ -468,6 +661,12 @@ fn a_client_joined_across_a_link_streams_reads_and_controls_the_session() {
             panic!("{SNAPSHOT_FIRST}");
         };
         let boundary: WireBoundaryFrame = serde_json::from_str(snapshot.get()).unwrap();
+        let WireChannelFrame::Tasks(_) = next_frame(&mut hub) else {
+            panic!("{TASKS_AFTER_SNAPSHOT}");
+        };
+        let WireChannelFrame::Queue(_) = next_frame(&mut hub) else {
+            panic!("{QUEUE_AFTER_SNAPSHOT}");
+        };
         say(&events, STREAMED);
         let WireChannelFrame::Frame(streamed) = next_frame(&mut hub) else {
             panic!("{NO_EVENT}");
@@ -548,6 +747,96 @@ fn a_client_joined_across_a_link_streams_reads_and_controls_the_session() {
             })
         );
         assert!(served, "{STILL_SERVING}");
+    });
+}
+
+/// What `hub` reads next past the goal, task and automation frames a write carries along.
+fn past_mirrors(hub: &mut Channel) -> WireChannelFrame {
+    loop {
+        match next_frame(hub) {
+            WireChannelFrame::Goal(_)
+            | WireChannelFrame::Tasks(_)
+            | WireChannelFrame::Automations(_) => {}
+            frame => return frame,
+        }
+    }
+}
+
+/// The frames a joined link sends first: the snapshot, then whatever follows it until the
+/// queue.
+fn joined_frames(hub: &mut Channel) {
+    let WireChannelFrame::Snapshot(_) = next_frame(hub) else {
+        panic!("{SNAPSHOT_FIRST}");
+    };
+    let WireChannelFrame::Queue(_) = past_mirrors(hub) else {
+        panic!("{QUEUE_AFTER_SNAPSHOT}");
+    };
+}
+
+/// A client tells its own queue edit's reply from the listings before it by the listing after
+/// it, so a link sends the queue after each queue operation's reply, though the operation
+/// moved nothing.
+#[test]
+fn a_link_sends_the_queue_after_each_queue_reply() {
+    super::isolated(|| {
+        let host = host(Serving::Spawned, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (opener, _) = opened(&host, Serving::Spawned, &cwd);
+        let events = opener.reads.events.clone();
+        let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, None);
+        joined_frames(&mut hub);
+
+        let unchanged = ask(
+            &mut hub,
+            1,
+            WireOperation::QueueSetDelivery {
+                together: false,
+                expected_revision: None,
+            },
+        );
+        say(&events, STREAMED);
+        let after_reply = past_mirrors(&mut hub);
+        drop((hub, running));
+        shut(host, opener);
+
+        assert!(unchanged.is_ok(), "{unchanged:?}");
+        assert!(
+            matches!(after_reply, WireChannelFrame::Queue(_)),
+            "{QUEUE_AFTER_REPLY}"
+        );
+    });
+}
+
+/// A link the session cut for falling behind sends the snapshot again, and the queue after it,
+/// though the queue never moved.
+#[test]
+fn a_link_sends_the_queue_after_the_snapshot_a_resync_sends() {
+    super::isolated(|| {
+        let host = host(Serving::Spawned, |_| {});
+        let client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (opener, _) = opened(&host, Serving::Spawned, &cwd);
+        let events = opener.reads.events.clone();
+        let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, None);
+        joined_frames(&mut hub);
+
+        let chunk = STREAMED.repeat(NATIVE_FRAME_BYTES / STREAMED.len() / 2);
+        for _ in 0..BURST_BYTES / chunk.len() {
+            say(&events, &chunk);
+        }
+        let resynced = (0..BURST_BYTES / chunk.len())
+            .any(|_| matches!(next_frame(&mut hub), WireChannelFrame::Snapshot(_)));
+        say(&events, STREAMED);
+        let after_snapshot = resynced.then(|| past_mirrors(&mut hub));
+        drop((hub, running));
+        shut(host, opener);
+
+        assert!(resynced, "{NEVER_RESYNCED}");
+        assert!(
+            matches!(after_snapshot, Some(WireChannelFrame::Queue(_))),
+            "{QUEUE_AFTER_SNAPSHOT}"
+        );
     });
 }
 

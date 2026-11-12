@@ -2,7 +2,8 @@ import { afterEach, expect, jest, mock, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { act, useState, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
-import { EditorView } from "@codemirror/view"
+import { EditorView, runScopeHandlers } from "@codemirror/view"
+import { getIndentUnit, indentString } from "@codemirror/language"
 
 import { WorkbenchError, type workbenchClient } from "@/workbench/client"
 import { language } from "@/workbench/language"
@@ -111,6 +112,58 @@ test("a folded run expands on click", async () => {
   expect(container.querySelectorAll(".dv-line-reindented")).toHaveLength(6)
 })
 
+test.each([false, true])("find opens folds, steps, closes and returns focus (split=%s)", async split => {
+  const { container } = await view(FOLDS, { split })
+  const editor = editorOf(container, `After ${PATH}`)!
+  editor.focus()
+  const escaped = mock(() => {})
+  window.addEventListener("keydown", escaped)
+  const key = (target: HTMLElement, key: string, options: KeyboardEventInit = {}) => act(async () => {
+    target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options }))
+  })
+  try {
+    await key(editor.contentDOM, "f", { ctrlKey: true })
+    expect(escaped).not.toHaveBeenCalled()
+    const input = container.querySelector<HTMLInputElement>('input[aria-label="Find in diff"]')!
+    expect(document.activeElement).toBe(input)
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "value_")
+      input.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    expect(container.querySelector(".dv-fold")).toBeNull()
+    expect(container.querySelectorAll(".dv-find-match")).toHaveLength(split ? 12 : 6)
+    expect(container.querySelector(".dv-find-current")?.textContent).toBe("value_")
+    expect(container.querySelector('[role="search"] [role="status"]')?.textContent).toBe(split ? "1 of 12" : "1 of 6")
+    await key(input, "Enter")
+    expect(container.querySelector('[role="search"] [role="status"]')?.textContent).toBe(split ? "2 of 12" : "2 of 6")
+    await key(input, "F3", { shiftKey: true })
+    await key(input, "Enter", { shiftKey: true })
+    expect(container.querySelector('[role="search"] [role="status"]')?.textContent).toBe(split ? "12 of 12" : "6 of 6")
+    await key(input, "Escape")
+    expect(container.querySelector('[role="search"]')).toBeNull()
+    expect(container.querySelectorAll(".dv-find-match")).toHaveLength(0)
+    expect(document.activeElement).toBe(editor.contentDOM)
+  } finally { window.removeEventListener("keydown", escaped) }
+})
+
+test("compact diffs do not offer find", async () => {
+  const { container } = await view(EDIT, { compact: true })
+  expect(container.querySelector('[aria-label="Find in diff"]')).toBeNull()
+  const editor = editorOf(container, `After ${PATH}`)!
+  await act(async () => editor.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true })))
+  expect(container.querySelector('[role="search"]')).toBeNull()
+})
+
+test("closing find after switching layouts focuses the replacement editor", async () => {
+  const { container, render } = await view(EDIT, { split: true })
+  const before = editorOf(container, `Before ${PATH}`)!
+  before.focus()
+  await act(async () => before.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true })))
+  await render(<DiffView path={PATH} old={EDIT.old} next={EDIT.next} structure={EDIT.structure} />)
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Close find"]')!.click())
+  expect(document.activeElement).toBe(editorOf(container, `After ${PATH}`)!.contentDOM)
+})
+
 test("next and previous change step through the runs of changed rows", async () => {
   const { container } = await view(MOVES)
   const button = (label: string) => container.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!
@@ -160,6 +213,22 @@ test.each<[string, boolean]>([
   const marks = [...container.querySelectorAll(".dv-mark-changed")]
   expect(marks.map(mark => mark.textContent)).toEqual(['b", 2, false', 'a", 1, true'])
   for (const mark of marks) expect(mark.querySelectorAll("span").length).toBeGreaterThanOrEqual(3)
+})
+
+const MOD = /Mac/.test(navigator.platform) ? { metaKey: true } : { ctrlKey: true }
+const press = (editor: EditorView, key: string, modifiers: KeyboardEventInit = {}) =>
+  act(async () => { runScopeHandlers(editor, new KeyboardEvent("keydown", { key, ...modifiers }), "editor") })
+
+test("the editable side indents a new line and toggles line comments by key", async () => {
+  const { container } = await view(CALL, { onChange: () => undefined })
+  await act(async () => { await language(PATH) })
+  const editor = editorOf(container, `After ${PATH}`)!
+  await act(async () => { editor.dispatch({ selection: { anchor: editor.state.doc.line(1).to } }) })
+  await press(editor, "Enter")
+  expect(editor.state.doc.line(2).text).toBe(indentString(editor.state, getIndentUnit(editor.state)))
+  await act(async () => { editor.dispatch({ selection: { anchor: editor.state.doc.line(3).from } }) })
+  await press(editor, "/", MOD)
+  expect(editor.state.doc.line(3).text).toBe('    // let total = ("a", 1, true);')
 })
 
 type Client = ReturnType<typeof workbenchClient>

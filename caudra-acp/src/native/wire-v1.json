@@ -2,7 +2,17 @@
   "WireChannelFrame": [
     { "snapshot": { "sequence": 1, "epoch": 0 } },
     { "frame": { "sequence": 2, "epoch": 0 } },
-    { "reply": { "op": 1, "result": { "Ok": { "type": "done" } } } }
+    { "reply": { "op": 1, "result": { "Ok": { "type": "done" } } } },
+    {
+      "report": {
+        "sequence": 1,
+        "report": { "report": "stop_latch", "body": { "failed": true } }
+      }
+    },
+    { "goal": { "goal": { "active": null, "result": null, "continuation_limit": 0 }, "autopilot": null } },
+    { "tasks": { "revision": 3, "generation": 2, "active": 1, "work": { "running": true, "settling": false, "unavailable": false }, "cards": [ { "kind": "agent", "owner": { "kind": "main" }, "task_id": "quiet-amber-heron", "invocation_id": "first-invocation", "call_id": "c", "root_call_id": "c", "label": "Review", "state": "completed", "background": true, "mode": "build", "generation": 2, "created_at": 1, "updated_at": 2, "result_truncated": false, "reports_truncated": false } ], "resident": [], "shells": [ { "record": { "execution_id": "exec-1", "owner": { "job": { "kind": "main" } }, "call_id": "exec-1", "command": "cargo build", "workdir": "/work/project", "created_at_ms": 1, "state": "running", "started": true }, "output": "live", "history_error": null }, { "record": { "execution_id": "exec-2", "owner": { "job": { "kind": "main" } }, "call_id": "exec-2", "command": "cargo build", "workdir": "/work/project", "created_at_ms": 1, "state": "running", "started": true }, "output": "stored", "history_error": null } ], "shell_jobs": [ "quiet-amber-heron" ] } },
+    { "automations": {"state": null, "events": [{"kind": "notice", "detail": {"automation": "ci-watch", "text": "checked the build"}}]} },
+    { "queue": {"revision": 7, "delivery": "together_next_turn", "entries": [{"id": 3, "message_id": null, "lane": "steer", "controller": null, "summary": "run the tests", "editing": false}, {"id": 4, "message_id": null, "lane": "held", "controller": null, "summary": "then the docs", "editing": true}]} }
   ],
   "WireRequest": [
     { "op": 1, "operation": { "type": "unrevert" } }
@@ -27,7 +37,7 @@
       "task_id": null,
       "kind": "question",
       "header": "Why",
-      "prompt": { "text": "why", "message_id": null, "images": [], "mentions": [], "commits": [], "paste_ranges": [{ "start": 0, "end": 3 }] }
+      "prompt": { "text": "why", "message_id": null, "images": [], "documents": [], "mentions": [], "commits": [], "paste_ranges": [{ "start": 0, "end": 3 }] }
     },
     { "type": "aside_stop", "run_id": 3 },
     { "type": "aside_forget", "task_id": "task-1", "clarifying": false },
@@ -38,7 +48,7 @@
     {
       "type": "guide_task",
       "task_id": "task-1",
-      "prompt": { "text": "go on", "message_id": "CGw4ifARhGjBNex5waXiy", "images": [], "mentions": [], "commits": [], "paste_ranges": [] },
+      "prompt": { "text": "go on", "message_id": "CGw4ifARhGjBNex5waXiy", "images": [], "documents": [], "mentions": [], "commits": [], "paste_ranges": [] },
       "interrupt": true
     },
     { "type": "run_learner" },
@@ -50,6 +60,7 @@
     { "type": "cancel_run", "run_id": 3 },
     { "type": "set_title", "title": "A title" },
     { "type": "answer", "request_id": "request-1", "payload": "{}" },
+    { "type": "permission_answer", "request_id": "permission-1", "answer": { "type": "allow_option", "option_id": "git-status", "lifetime": "global" } },
     { "type": "reload_settings" },
     { "type": "commit_selection", "spec": "anthropic/claude", "thinking": "high", "fast": false },
     { "type": "mcp", "command": { "type": "toggle", "server": "docs", "enabled": true } },
@@ -69,7 +80,7 @@
     { "type": "queue_withdraw" },
     {
       "type": "queue_submit",
-      "prompt": { "text": "next", "message_id": null, "images": [], "mentions": [], "commits": [], "paste_ranges": [] },
+      "prompt": { "text": "next", "message_id": null, "images": [], "documents": [{ "url": "media://brief.pdf", "filename": "brief.pdf", "page_count": 2, "data": "JVBERi0xLjQ=" }], "mentions": [], "commits": [], "paste_ranges": [] },
       "admission": "steer"
     },
     { "type": "queue_compact", "message_id": "CGw4ifARhGjBNex5waXix" },
@@ -77,14 +88,14 @@
       "type": "queue_edit",
       "id": 7,
       "expected_revision": 2,
-      "prompt": { "text": "edited", "message_id": null, "images": [], "mentions": [], "commits": [], "paste_ranges": [] }
+      "prompt": { "text": "edited", "message_id": null, "images": [], "documents": [], "mentions": [], "commits": [], "paste_ranges": [] }
     },
     { "type": "queue_begin_edit", "id": 7, "expected_revision": null },
     {
       "type": "queue_finish_edit",
       "id": 7,
       "expected_revision": 2,
-      "prompt": { "text": "edited", "message_id": null, "images": [], "mentions": [], "commits": [], "paste_ranges": [] }
+      "prompt": { "text": "edited", "message_id": null, "images": [], "documents": [], "mentions": [], "commits": [], "paste_ranges": [] }
     },
     { "type": "queue_cancel_edit", "id": 7, "expected_revision": 2 },
     { "type": "queue_move", "id": 7, "expected_revision": 2, "up": true },
@@ -95,7 +106,12 @@
     { "type": "queue_hold", "id": 7, "expected_revision": 2 },
     { "type": "controller_hold", "hold": { "type": "next_turn", "ready": true } },
     { "type": "query", "query": { "type": "subagent_history" } },
-    { "type": "read", "read": { "type": "value", "reference": { "id": 1, "length": 10 }, "start": 0 } }
+    { "type": "read", "read": { "type": "value", "reference": { "id": 1, "length": 10 }, "start": 0 } },
+    { "type": "task", "target": { "task_id": "task-1", "invocation_id": "i", "generation": 2 }, "operation": "kill" },
+    { "type": "shell_stop", "execution_id": "exec-1" },
+    { "type": "resume_interrupted" },
+    { "type": "workflow", "request": { "kind": "start", "detail": { "name": "review", "args": {}, "agent_budget": 2 } } },
+    { "type": "automation", "request": { "kind": "arm", "detail": { "name": "watch", "args": {}, "origin": "manual" } } }
   ],
   "WireRead": [
     { "type": "transcript", "reference": { "epoch": 1, "rewrite_generation": 0, "length": 2 }, "start": 0 },
@@ -120,7 +136,7 @@
     { "type": "profile", "name": "review" },
     { "type": "rebind", "cwd": "/work/project" }
   ],
-  "WireAsideKind": ["question", "new_thread", "catch_up"],
+  "WireAsideKind": ["question", "new_thread", "catch_up", { "clarify": { "context": "Which file? 1. a.rs 2. b.rs" } }],
   "WireAutopilotRequest": [
     { "type": "engage", "goal": "the tests pass" },
     { "type": "engage_owning_goal" },
@@ -132,7 +148,8 @@
     { "type": "cancel_all" },
     { "type": "cancel_subagent", "tool_use_id": "tool-1" },
     { "type": "retry_now" },
-    { "type": "cache_warming", "mode": "idle" }
+    { "type": "cache_warming", "mode": "idle" },
+    { "type": "prefix_changed" }
   ],
   "WireMcpCommand": [
     { "type": "toggle", "server": "docs", "enabled": false },
@@ -169,7 +186,10 @@
     { "type": "queue_draft", "draft": null },
     { "type": "queue_removed", "removed": null },
     { "type": "query", "revision": 2, "answer": { "type": "pending_request", "request": null } },
-    { "type": "chunk", "chunk": null }
+    { "type": "chunk", "chunk": null },
+    { "type": "task", "card": { "kind": "agent", "owner": { "kind": "main" }, "task_id": "task-1", "invocation_id": "i", "call_id": "c", "root_call_id": "c", "label": "build", "state": "running", "background": true, "mode": "build", "generation": 2, "created_at": 0, "updated_at": 0, "result_truncated": false, "reports_truncated": false } },
+    { "type": "workflow", "result": { "Ok": { "kind": "trusted", "detail": { "name": "review" } } } },
+    { "type": "automation", "result": { "Err": { "kind": "unknown_automation", "detail": { "name": "watch" } } } }
   ],
   "WireQuery": [
     {
@@ -185,7 +205,13 @@
     { "type": "context", "task_id": null },
     { "type": "subagent_history" },
     { "type": "request_prefix", "task_id": "task-1" },
-    { "type": "pending_request", "request_id": "request-1" }
+    { "type": "pending_request", "request_id": "request-1" },
+    { "type": "task_history", "before": null },
+    { "type": "task_history", "before": { "sequence": 2, "invocation_id": "first-invocation" } },
+    { "type": "task_status", "id": "quiet-amber-heron" },
+    { "type": "task_transcript", "invocation": "first-invocation" },
+    { "type": "interrupted_transcript", "task_id": "brave-otter" },
+    { "type": "shell_output", "execution_id": "exec-1" }
   ],
   "WireQueryAnswer": [
     { "type": "tools_preview", "snapshot": null },
@@ -198,7 +224,26 @@
         "prefix": { "model": "anthropic/claude", "system": "You help.", "tools": [], "thinking": "high", "fast": false, "plan": null }
       }
     },
-    { "type": "pending_request", "request": null }
+    {
+      "type": "request_prefix",
+      "prefix": {
+        "type": "main",
+        "prefix": { "model": "anthropic/claude", "system": "You help.", "tools": [], "thinking": "high", "fast": false, "plan": null },
+        "profile": "review",
+        "edited": true
+      }
+    },
+    { "type": "pending_request", "request": null },
+    { "type": "task_history", "page": { "tasks": [ { "kind": "agent", "owner": { "kind": "main" }, "task_id": "quiet-amber-heron", "invocation_id": "first-invocation", "call_id": "c", "root_call_id": "c", "label": "Review", "state": "completed", "background": true, "mode": "build", "generation": 2, "created_at": 1, "updated_at": 2, "result_truncated": false, "reports_truncated": false } ], "next": { "sequence": 2, "invocation_id": "first-invocation" } } },
+    { "type": "task_history", "page": { "tasks": { "id": 4, "length": 90000 }, "next": null } },
+    { "type": "task_status", "card": { "kind": "agent", "owner": { "kind": "main" }, "task_id": "quiet-amber-heron", "invocation_id": "first-invocation", "call_id": "c", "root_call_id": "c", "label": "Review", "state": "completed", "background": true, "mode": "build", "generation": 2, "created_at": 1, "updated_at": 2, "result_truncated": false, "reports_truncated": false } },
+    { "type": "task_transcript", "transcript": null },
+    { "type": "task_transcript", "transcript": [] },
+    { "type": "task_transcript", "transcript": { "id": 5, "length": 120000 } },
+    { "type": "shell_output", "output": { "type": "live", "lines": [ { "spans": [ { "text": "compiling", "style": "Default" } ] } ] } },
+    { "type": "shell_output", "output": { "type": "kept", "output": { "Card": { "Plain": { "text": "kept output" } } } } },
+    { "type": "shell_output", "output": { "type": "kept", "output": { "id": 3, "length": 70000 } } },
+    { "type": "shell_output", "output": { "type": "missing" } }
   ],
   "WireOperationStatus": [
     { "type": "settled", "result": { "Ok": { "type": "done" } } },
@@ -232,13 +277,12 @@
     { "type": "started", "run_id": 3 },
     { "type": "busy" },
     { "type": "unready" },
-    { "type": "refused", "refusal": { "type": "front_end_only" } }
+    { "type": "refused", "refusal": { "type": "nothing_to_catch_up" } }
   ],
   "WireAsideRefusal": [
     { "type": "no_conversation" },
     { "type": "unreadable", "detail": "the transcript is unreadable" },
-    { "type": "nothing_to_catch_up" },
-    { "type": "front_end_only" }
+    { "type": "nothing_to_catch_up" }
   ],
   "WireGoalAdmission": [
     { "type": "started", "run_id": 3 },
@@ -286,5 +330,124 @@
     { "kind": "failed", "message": "it failed" },
     { "kind": "refused", "message": "prompt is resolved by the host" },
     { "kind": "duplicate", "op": 1 }
+  ],
+  "WireTaskTarget": [
+    { "task_id": "task-1", "invocation_id": "i", "generation": 2 }
+  ],
+  "WireTaskOperation": [
+    "kill",
+    "promote"
+  ],
+  "WirePermissionAnswer": [
+    { "type": "allow_once" },
+    { "type": "allow_session" },
+    { "type": "allow_always_local" },
+    { "type": "allow_always_global" },
+    { "type": "allow_option", "option_id": "git-status", "lifetime": "project" },
+    { "type": "allow_composed", "rows": [null, { "grant": { "type": "offered", "option_id": "git-status" }, "lifetime": "once" }, { "grant": { "type": "written", "pattern": "git status *" }, "lifetime": "conversation" }, { "grant": { "type": "pattern", "option_id": "git-status", "definition": { "version": 1, "name": "Observed command pattern", "context": { "tool_identity": "native/shell/v1", "executable_identity": "/bin/git", "effective_workdir": "/project", "path_binding": "local/project", "analysis_version": "static/v1" }, "argv": [{ "kind": "exact", "value": "git", "role": "executable" }, { "kind": "slot", "id": "1", "role": "data" }], "slots": [{ "id": "1", "label": "<pattern1>", "domain": { "kind": "exact", "value": "status" }, "option_like": "reject" }], "combinations": { "kind": "independent" } } }, "lifetime": "global" }] },
+    { "type": "deny" },
+    { "type": "deny_with_guidance", "guidance": "use the read tool instead" },
+    { "type": "deny_always_local" },
+    { "type": "deny_always_global" }
+  ],
+  "WireRowGrant": [
+    { "type": "offered", "option_id": "git-status" },
+    { "type": "written", "pattern": "git status *" },
+    { "type": "pattern", "option_id": "git-status", "definition": { "version": 1, "name": "Observed command pattern", "context": { "tool_identity": "native/shell/v1", "executable_identity": "/bin/git", "effective_workdir": "/project", "path_binding": "local/project", "analysis_version": "static/v1" }, "argv": [{ "kind": "exact", "value": "git", "role": "executable" }, { "kind": "slot", "id": "1", "role": "data" }], "slots": [{ "id": "1", "label": "<pattern1>", "domain": { "kind": "exact", "value": "status" }, "option_like": "reject" }], "combinations": { "kind": "independent" } } }
+  ],
+  "WireDocument": [
+    { "url": "media://brief.pdf", "filename": "brief.pdf", "page_count": 2, "data": "JVBERi0xLjQ=" },
+    { "url": "media://notes.pdf", "filename": null, "page_count": 1, "data": null }
+  ],
+  "WorkflowRequest": [
+    { "kind": "list" },
+    { "kind": "validate", "detail": { "name": "review" } },
+    { "kind": "start", "detail": { "name": "review", "args": {}, "agent_budget": 2 } },
+    { "kind": "status", "detail": {} },
+    { "kind": "inspect", "detail": { "run_id": "run-1" } },
+    { "kind": "call_bodies", "detail": { "run_id": "run-1", "call_key": 3 } },
+    { "kind": "history", "detail": { "limit": 5 } },
+    { "kind": "pause", "detail": { "run_id": "run-1" } },
+    { "kind": "resume", "detail": { "run_id": "run-1", "agent_budget": 4 } },
+    { "kind": "stop", "detail": { "run_id": "run-1" } },
+    { "kind": "trust", "detail": { "name": "review", "digest": "sha256:ab" } },
+    { "kind": "ack_completion", "detail": { "run_id": "run-1", "revision": 2 } },
+    { "kind": "shutdown" }
+  ],
+  "WorkflowResponse": [
+    { "kind": "catalog", "detail": { "entries": [], "invalid": [] } },
+    { "kind": "validation", "detail": { "name": "review", "ok": true, "report": "ok" } },
+    { "kind": "started", "detail": { "run_id": "run-1", "display_name": "Review", "workflow_name": "review", "source_kind": "project", "status": "active", "revision": 1, "execution_epoch": 0, "phases": [], "phase_history": [], "agent_budget": 2, "usage": { "agents_admitted": 0, "tokens_used": 0 }, "roster": [], "logs": [], "outbox_pending": false, "created_at": 1, "updated_at": 2 } },
+    { "kind": "runs", "detail": [] },
+    { "kind": "run", "detail": { "run_id": "run-1", "display_name": "Review", "workflow_name": "review", "source_kind": "project", "status": "active", "revision": 1, "execution_epoch": 0, "phases": [], "phase_history": [], "agent_budget": 2, "usage": { "agents_admitted": 0, "tokens_used": 0 }, "roster": [], "logs": [], "outbox_pending": false, "created_at": 1, "updated_at": 2 } },
+    { "kind": "detail", "detail": { "run": { "run_id": "run-1", "display_name": "Review", "workflow_name": "review", "source_kind": "project", "status": "active", "revision": 1, "execution_epoch": 0, "phases": [], "phase_history": [], "agent_budget": 2, "usage": { "agents_admitted": 0, "tokens_used": 0 }, "roster": [], "logs": [], "outbox_pending": false, "created_at": 1, "updated_at": 2 }, "calls": [], "events": [], "journal_trimmed": false } },
+    { "kind": "call_bodies", "detail": [] },
+    { "kind": "history", "detail": [] },
+    { "kind": "trusted", "detail": { "name": "review" } },
+    { "kind": "acked", "detail": true },
+    { "kind": "ack" }
+  ],
+  "WorkflowError": [
+    { "kind": "unavailable" },
+    { "kind": "unknown_workflow", "detail": { "name": "review" } },
+    { "kind": "ambiguous", "detail": { "name": "review", "scopes": ["project", "user"] } },
+    { "kind": "trust_required", "detail": { "name": "review", "digest": "sha256:ab", "path": "workflows/review.ts" } },
+    { "kind": "invalid", "detail": { "name": "review", "error": "no meta" } },
+    { "kind": "budget", "detail": { "requested": 9, "max": 4 } },
+    { "kind": "too_many_runs", "detail": { "max": 4 } },
+    { "kind": "unknown_run", "detail": { "run_id": "run-1" } },
+    { "kind": "invalid_transition", "detail": { "run_id": "run-1", "status": "completed" } },
+    { "kind": "not_admitted", "detail": "workspace transition in progress" },
+    { "kind": "storage", "detail": "locked" },
+    { "kind": "internal", "detail": "gone" }
+  ],
+  "AutomationRequest": [
+    { "kind": "list" },
+    { "kind": "validate", "detail": { "name": "watch" } },
+    { "kind": "arm", "detail": { "name": "watch", "args": {}, "origin": "manual" } },
+    { "kind": "disarm", "detail": { "name": "watch" } },
+    { "kind": "delete", "detail": { "name": "watch" } },
+    { "kind": "trust", "detail": { "name": "watch", "digest": "sha256:ab" } },
+    { "kind": "inspect", "detail": { "name": "watch", "session_id": "s-1" } },
+    { "kind": "firing", "detail": { "fire_id": "fire-1" } },
+    { "kind": "action_body", "detail": { "fire_id": "fire-1", "seq": 1 } },
+    { "kind": "set_args", "detail": { "name": "watch", "args": {} } },
+    { "kind": "set_state", "detail": { "name": "watch", "state": {}, "expected_revision": 1 } },
+    { "kind": "clear_state", "detail": { "name": "watch", "expected_revision": 1 } },
+    { "kind": "drop", "detail": { "kind": "firing", "fire_id": "fire-1" } },
+    { "kind": "pause", "detail": { "by": { "kind": "user" } } },
+    { "kind": "resume" },
+    { "kind": "dry_run", "detail": { "fire_id": "fire-1" } },
+    { "kind": "history", "detail": { "name": "watch", "limit": 5 } },
+    { "kind": "sessions", "detail": { "limit": 5 } }
+  ],
+  "AutomationResponse": [
+    { "kind": "automations", "detail": [] },
+    { "kind": "validation", "detail": { "name": "watch", "ok": true, "report": "ok" } },
+    { "kind": "automation", "detail": { "name": "watch", "description": "Watches the build.", "scope": "project", "path": "automations/watch.ts", "digest": "sha256:ab", "trust": "approved", "availability": { "kind": "available" }, "armed": null, "args": null, "declared_args": [], "status": { "kind": "idle" }, "last_firing": null, "triggers": [], "limits": null, "limiter": { "acting": [], "failure_streak": 0, "backoff_until": null }, "capabilities": { "network": [], "secrets": [], "messaging": { "reply": false, "send": [], "publish": [] }, "workflows": [] }, "host_functions": [], "warnings": [], "shadowed": [] } },
+    { "kind": "detail", "detail": { "session_id": "s-1", "name": "watch", "binding": null, "state": null, "firings": [] } },
+    { "kind": "firing", "detail": { "firing": { "fire_id": "fire-1", "automation": "watch", "digest": "sha256:ab", "trigger": "idle", "trigger_index": 0, "event_key": null, "consumed": false, "status": "completed", "reason": null, "error": null, "repeats": 1, "attempts": 0, "polls": 0, "state_outcome": null, "queued_at": 1, "deferred_until": null, "started_at": null, "finished_at": null, "action_count": 0, "first_action": null }, "event": {}, "event_cut": false, "state_patch": null, "patch_cut": false, "actions": [], "error_source": null } },
+    { "kind": "dry_run", "detail": { "fire_id": "fire-1", "trace": { "firing": { "fire_id": "fire-1", "automation": "watch", "digest": "sha256:ab", "trigger": "idle", "trigger_index": 0, "event_key": null, "consumed": false, "status": "completed", "reason": null, "error": null, "repeats": 1, "attempts": 0, "polls": 0, "state_outcome": null, "queued_at": 1, "deferred_until": null, "started_at": null, "finished_at": null, "action_count": 0, "first_action": null }, "event": {}, "event_cut": false, "state_patch": null, "patch_cut": false, "actions": [], "error_source": null }, "answers": [], "limited": null, "state_revision": 0 } },
+    { "kind": "firings", "detail": [{ "fire_id": "fire-1", "automation": "watch", "digest": "sha256:ab", "trigger": "idle", "trigger_index": 0, "event_key": null, "consumed": false, "status": "completed", "reason": null, "error": null, "repeats": 1, "attempts": 0, "polls": 0, "state_outcome": null, "queued_at": 1, "deferred_until": null, "started_at": null, "finished_at": null, "action_count": 0, "first_action": null }] },
+    { "kind": "action_body", "detail": { "fire_id": "fire-1", "seq": 1, "request": {}, "request_cut": false, "result": null, "result_cut": false } },
+    { "kind": "state", "detail": { "revision": 2 } },
+    { "kind": "controls", "detail": { "controls": { "turn_window": { "turns": [] }, "unattended": { "count": 0 }, "delivery_backoff": { "errors": 0, "until": null } }, "turns_per_hour": 20, "max_unattended_turns": null, "blockers": [{ "kind": "busy" }] } },
+    { "kind": "sessions", "detail": [] },
+    { "kind": "ack" }
+  ],
+  "AutomationError": [
+    { "kind": "unavailable" },
+    { "kind": "unknown_automation", "detail": { "name": "watch" } },
+    { "kind": "trust_required", "detail": { "name": "watch", "digest": "sha256:ab", "path": "automations/watch.ts" } },
+    { "kind": "invalid", "detail": { "name": "watch", "reason": "no meta" } },
+    { "kind": "delete_refused", "detail": { "name": "watch", "reason": "bundled" } },
+    { "kind": "args", "detail": { "name": "watch", "reason": "missing" } },
+    { "kind": "state_conflict", "detail": { "name": "watch", "current": 3 } },
+    { "kind": "unknown_firing", "detail": { "fire_id": "fire-1" } },
+    { "kind": "not_replayable", "detail": { "fire_id": "fire-1", "reason": "unfinished" } },
+    { "kind": "not_waiting", "detail": { "fire_id": "fire-1", "seq": 1 } },
+    { "kind": "session_not_saved", "detail": { "session_id": "s-1" } },
+    { "kind": "storage", "detail": "locked" },
+    { "kind": "internal", "detail": "gone" }
   ]
 }

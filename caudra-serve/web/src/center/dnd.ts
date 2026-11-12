@@ -1,8 +1,10 @@
 import { useSyncExternalStore } from "react"
 
 import type { Edge, TabId } from "@/center/model"
+import type { OpenTarget } from "@/chat/machine/messages"
 
 const TAB_DRAG_TYPE = "application/x-caudra-tab"
+const SESSION_DRAG_TYPE = "application/x-caudra-chat"
 /** How far into a pane, as a share of its size, a drop splits it. */
 const EDGE_SHARE = 0.25
 
@@ -15,10 +17,13 @@ interface Box {
   height: number
 }
 
-let dragged: TabId | null = null
+/** What this page drags onto its panes: a tab, or a session from the list. */
+export type Dragged = { tab: TabId } | { session: OpenTarget }
+
+let dragged: Dragged | null = null
 const listeners = new Set<() => void>()
 
-function publish(next: TabId | null) {
+function publish(next: Dragged | null) {
   if (dragged === next) return
   dragged = next
   for (const listener of listeners) listener()
@@ -27,17 +32,25 @@ function publish(next: TabId | null) {
 export function startTabDrag(dataTransfer: DataTransfer, id: TabId) {
   dataTransfer.setData(TAB_DRAG_TYPE, id)
   dataTransfer.effectAllowed = "move"
-  publish(id)
+  publish({ tab: id })
 }
 
-export function endTabDrag() {
+/** Drags `session` from the session list, to show its chat where it drops. */
+export function startSessionDrag(dataTransfer: DataTransfer, session: OpenTarget) {
+  dataTransfer.setData(SESSION_DRAG_TYPE, session.id)
+  dataTransfer.effectAllowed = "copyMove"
+  publish({ session })
+}
+
+export function endDrag() {
   publish(null)
 }
 
-/** The tab this page drags, while it drags one. A drag from another page
- * carries the type but no tab here. */
-export function draggedTab(dataTransfer: DataTransfer | null): TabId | null {
-  return dataTransfer?.types.includes(TAB_DRAG_TYPE) ? dragged : null
+/** What this page drags, while it drags something. A drag from another
+ * page carries the type but nothing here. */
+export function draggedItem(dataTransfer: DataTransfer | null): Dragged | null {
+  if (dragged === null || dataTransfer === null) return null
+  return dataTransfer.types.includes("tab" in dragged ? TAB_DRAG_TYPE : SESSION_DRAG_TYPE) ? dragged : null
 }
 
 function subscribe(listener: () => void) {
@@ -45,7 +58,7 @@ function subscribe(listener: () => void) {
   return () => listeners.delete(listener)
 }
 
-export function useDraggedTab(): TabId | null {
+export function useDragged(): Dragged | null {
   return useSyncExternalStore(subscribe, () => dragged)
 }
 

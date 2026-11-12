@@ -104,7 +104,7 @@ function paneOf(prefill: Prefill, session: ChatSession = ready(), state: Partial
   const store = storeWith({ ...session, prefill }, state)
   const container = mount(
     <StoreContext value={store}>
-      <ChatPane intro={null} />
+      <ChatPane sessionId={SESSION} />
     </StoreContext>
   )
   return { store, container, session: () => store.getState().sessions[SESSION]! }

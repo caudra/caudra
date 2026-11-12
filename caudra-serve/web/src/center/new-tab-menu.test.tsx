@@ -4,6 +4,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { CenterArea } from "@/center/center-area"
+import { activeTab, FIRST_CHAT_TAB } from "@/center/model"
 import { NEW_BROWSER_TAB_IN, NEW_TERMINAL_IN } from "@/center/tab-group"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { EVENTS_PATH } from "@/events/stream"
@@ -124,6 +125,20 @@ test("with nowhere to open in, the menu offers to pick the place", async () => {
 
   expect(document.querySelector('[data-testid="new-terminal"]')?.textContent).toContain(NEW_TERMINAL_IN)
   expect(document.querySelector('[data-testid="new-browser-tab"]')?.textContent).toContain(NEW_BROWSER_TAB_IN)
+})
+
+test("New chat leads the menu and opens a new chat tab in the pane, shown and focused", async () => {
+  const { store } = await nowhere()
+  const items = [...document.querySelectorAll('[role="menuitem"]')]
+  expect(items[0]?.getAttribute("data-testid")).toBe("new-chat")
+
+  await act(async () => document.querySelector<HTMLElement>('[data-testid="new-chat"]')!.click())
+
+  const center = store.getState().center
+  const opened = activeTab(center)!
+  expect(center.tabs[opened]).toMatchObject({ kind: "chat-new", node: SELF_NODE })
+  expect(opened).not.toBe(FIRST_CHAT_TAB)
+  expect(center.chat).toBe(opened)
 })
 
 test("a new terminal opens in the checkout chosen, and a machine that runs none greys out its own", async () => {

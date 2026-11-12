@@ -4,6 +4,9 @@ import { join } from "node:path"
 import { CLOSE_CONVERSATION, OPEN_CONVERSATION } from "../src/chat/children/words"
 import { JUMP_TO_LATEST } from "../src/chat/follow"
 
+/** The label of a call's rendered HTML page, from `HtmlRender` in `src/chat/tools/bodies/registry.ts`. */
+const RENDERED_PAGE = "Rendered page"
+
 /** The jump button, whatever count of new rows it adds. */
 export const jumpToLatest = new RegExp(`^${JUMP_TO_LATEST}`)
 
@@ -65,6 +68,26 @@ export async function lastTurnMenu(page: Page): Promise<Locator> {
     Math.max(...elements.map((element) => Number(element.closest<HTMLElement>("[data-row-index]")?.dataset.rowIndex)))
   )
   return page.locator(`[data-row-index="${index}"]`).getByTestId("turn-usage").getByRole("button")
+}
+
+/** Opens the latest call that is still closed, scrolling up to it from the end, and returns its card. */
+async function openLatestClosedCall(page: Page): Promise<Locator> {
+  const closed = page.locator('[data-testid="tool-card"][data-open="false"]')
+  await revealEarlier(page, closed)
+  const index = await closed.evaluateAll((elements) =>
+    Math.max(...elements.map((element) => Number(element.closest<HTMLElement>("[data-row-index]")?.dataset.rowIndex)))
+  )
+  const card = page.locator(`[data-row-index="${index}"]`).getByTestId("tool-card")
+  await card.locator(".tool-toggle").first().click()
+  await expect(card).toHaveAttribute("data-open", "true")
+  return card
+}
+
+/** The page the latest closed call rendered, with that call opened and scrolled to: a preview loads only near the view. */
+export async function openLatestRenderedPage(page: Page): Promise<Locator> {
+  const card = await openLatestClosedCall(page)
+  await card.getByRole("group", { name: RENDERED_PAGE, exact: true }).scrollIntoViewIfNeeded()
+  return card.getByTestId("html-preview")
 }
 
 /** Takes the timeline back to its end if the reader let go of it. */

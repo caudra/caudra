@@ -123,13 +123,14 @@ function useFocusHandoff(view: RefObject<HTMLElement | null>, subagentId: string
   useLayoutEffect(() => {
     const active = document.activeElement
     const opener = active instanceof HTMLElement && active !== document.body && active.closest(CHILD_VIEW) === null ? active : null
+    const chat = view.current?.closest(CHAT_PANE) ?? document
     focusClose(view.current)
     return () => {
       const focused = document.activeElement
       if (focused !== null && focused !== document.body && focused.closest(CHILD_VIEW) === null) return
       queueMicrotask(() => {
         if (document.activeElement?.closest(CHILD_VIEW)) return
-        const openers = document.querySelectorAll<HTMLElement>(`[${OPENS_CHILD}="${CSS.escape(subagentId)}"]`)
+        const openers = chat.querySelectorAll<HTMLElement>(`[${OPENS_CHILD}="${CSS.escape(subagentId)}"]`)
         const target = [opener, ...openers].find((candidate) => candidate?.isConnected && candidate.checkVisibility({ visibilityProperty: true }))
         target?.focus()
       })

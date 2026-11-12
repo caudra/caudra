@@ -11,6 +11,7 @@ import {
   isPinned,
   MAX_GROUPS,
   pinnedCount,
+  tabId,
   worktreeKey,
   type CenterTab,
   type CloseScope,
@@ -21,6 +22,7 @@ import {
 } from "@/center/model"
 import { worktreeFileMention } from "@/composer/draft"
 import {
+  ContextMenuCheckboxItem,
   ContextMenuItem,
   ContextMenuLabel,
   ContextMenuRadioGroup,
@@ -32,6 +34,7 @@ import {
   ContextMenuSubTrigger,
 } from "@/components/ui/context-menu"
 import {
+  DropdownMenuCheckboxItem,
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuRadioGroup,
@@ -44,16 +47,23 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { usePhoneLayout } from "@/hooks/use-mobile"
 import { copy } from "@/lib/clipboard"
-import { shellContext, TAB_KEYS, type Keybinding } from "@/lib/keybindings"
+import { EDITOR_KEYS, shellContext, TAB_KEYS, type Keybinding } from "@/lib/keybindings"
 import { nodeOf, type NodeId } from "@/lib/node"
+import { randomId } from "@/lib/random-id"
+import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
 import { usePanel } from "@/router"
-import { newTerminalRefusal, StoreContext, terminalKey, useApp, type AppState } from "@/store"
+import { LOADING_SESSION, OPEN_IN_TERMINAL } from "@/chat/chat-pane"
+import { newTerminalRefusal, StoreContext, terminalKey, terminalRefusal, useApp, type AppState } from "@/store"
 import { MODE_SETTINGS, type ModeSetting } from "@/terminal/adapt"
 import { PREDICT_SETTINGS, type PredictSetting } from "@/terminal/predict"
 import { hostedWorkbench, useHostedWorkbench } from "@/workbench/editors"
+import { MINIMAP } from "@/workbench/minimap-button"
+import { useMinimap } from "@/workbench/minimap-setting"
 import { OPEN_IN_MERGE_EDITOR, useAddToChat, useOpenInTab } from "@/workbench/open"
 import type { GitStatus } from "@/workbench/schema"
 import { findWorktree, keyOf, useWorktree } from "@/workbench/use-worktree"
+import { useWordWrap } from "@/workbench/word-wrap-setting"
+import { WRAP } from "@/workbench/wrap-button"
 
 export const NOTIFY_ME = "Notify me when terminals ring"
 export const NEW_TERMINAL_HERE = "New terminal here"
@@ -77,6 +87,10 @@ export const COPY_RELATIVE_PATH = "Copy relative path"
 export const REVEAL_IN_FILES = "Reveal in Files"
 export const PIN_TAB = "Pin tab"
 export const UNPIN_TAB = "Unpin tab"
+export const NEW_CHAT = "New chat"
+export const NEW_CHAT_TAB = "New chat tab"
+export const NEW_CHAT_BESIDE = "New chat to the side"
+export const CLOSE_CHAT_TAB = "Close chat tab"
 const BULK: { scope: CloseScope; label: string }[] = [
   { scope: "others", label: "Close others" },
   { scope: "right", label: "Close to the right" },
@@ -90,6 +104,7 @@ const SPLITS: { edge: Edge; label: string }[] = [
   { edge: "top", label: "Split up" },
 ]
 const AT_END = Infinity
+const NO_MINIMAP = "(max-width: 639px)"
 
 export type MenuKind = "context" | "dropdown"
 
@@ -150,6 +165,36 @@ export function usePreview(id: TabId): boolean {
     const group = groupOf(state.center, id)
     return group !== undefined && state.center.groups[group]!.preview === id
   })
+}
+
+/** A new chat tab, offering where the focused chat works, or the picked project. */
+export function newChatTab(state: AppState): CenterTab {
+  const cwd = newTerminalDirectory(state)
+  return { kind: "chat-new", nonce: randomId(), node: newTerminalNode(state), ...(cwd === null ? {} : { cwd }) }
+}
+
+/** The palette's commands for chat tabs: a new chat, in the active pane or
+ * beside it, and closing the focused chat. */
+export function useChatActions(online: boolean): { id: string; label: string; run: () => void }[] {
+  const store = useContext(StoreContext)!
+  const close = useCloseTabs()
+  const focused = useApp((state) => state.center.chat)
+  const openChat = (beside: boolean) => {
+    const state = store.getState()
+    const tab = newChatTab(state)
+    const group = state.center.activeGroup
+    state.openCenterTab(tab, { group, focus: true })
+    if (beside) state.splitCenterTab(tabId(tab), group, "right")
+  }
+  return [
+    ...(online
+      ? [
+          { id: "new-chat-tab", label: NEW_CHAT_TAB, run: () => openChat(false) },
+          { id: "new-chat-beside", label: NEW_CHAT_BESIDE, run: () => openChat(true) },
+        ]
+      : []),
+    ...(focused === null ? [] : [{ id: "close-chat-tab", label: CLOSE_CHAT_TAB, run: () => close([focused]) }]),
+  ]
 }
 
 /** The shortcuts for the active pane's shown tab. */
@@ -232,13 +277,12 @@ export function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId;
   const copies = tabCopies(store.getState(), tab)
   const full = others.length >= MAX_GROUPS
   const sections: ReactNode[] = [
+    tab.kind === "file" && <Note className="max-w-72 font-mono text-xs font-normal break-all text-muted-foreground">{tab.path}</Note>,
     <>
-      {tab.kind !== "chat" && (
-        <Item disabled={closeWaits(tab)} onSelect={() => close([id])}>
-          {CLOSE_TAB}
-          <Hint>{TAB_KEYS.close}</Hint>
-        </Item>
-      )}
+      <Item disabled={closeWaits(tab)} onSelect={() => close([id])}>
+        {CLOSE_TAB}
+        <Hint>{TAB_KEYS.close}</Hint>
+      </Item>
       {BULK.map(({ scope, label }, index) => (
         <Item key={scope} disabled={counts[index] === 0} onSelect={() => close(bulkTargets(store.getState().center, id, scope))}>
           {label}
@@ -255,6 +299,7 @@ export function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId;
         </Item>
       )),
     (tab.kind === "file" || tab.kind === "diff" || tab.kind === "merge") && <FileItems tab={tab} kind={kind} />,
+    tab.kind === "file" && <EditorItems kind={kind} />,
     <>
       {preview && <Item onSelect={() => keep(id)}>{KEEP_OPEN}</Item>}
       <Item onSelect={() => (pinned ? unpin(id) : pin(id))}>
@@ -280,6 +325,7 @@ export function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId;
       </>
     ),
     tab.kind === "terminal" && <TerminalItems id={tab.id} node={tab.node} kind={kind} />,
+    tab.kind === "chat" && <ChatItems sessionId={tab.session} kind={kind} />,
   ]
   return sections
     .filter((section) => section !== false)
@@ -325,6 +371,39 @@ function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "di
         </Item>
       )}
     </>
+  )
+}
+
+/** The editor settings a file's toolbar once held, which every editor shares. */
+function EditorItems({ kind }: { kind: MenuKind }) {
+  const Item = kind === "context" ? ContextMenuCheckboxItem : DropdownMenuCheckboxItem
+  const Hint = kind === "context" ? ContextMenuShortcut : DropdownMenuShortcut
+  const [wrap, setWrap] = useWordWrap()
+  const [minimap, setMinimap] = useMinimap()
+  const [narrow] = useState(() => matchMedia(NO_MINIMAP).matches)
+  return (
+    <>
+      <Item checked={wrap} onCheckedChange={setWrap}>
+        {WRAP}
+        <Hint>{EDITOR_KEYS.wordWrap}</Hint>
+      </Item>
+      {!narrow && <Item checked={minimap} onCheckedChange={setMinimap}>{MINIMAP}</Item>}
+    </>
+  )
+}
+
+/** A chat tab's own items: its session in Caudra's terminal UI. */
+function ChatItems({ sessionId, kind }: { sessionId: string; kind: MenuKind }) {
+  const Item = kind === "context" ? ContextMenuItem : DropdownMenuItem
+  const refusal = useApp((state) => {
+    const session = state.sessions[sessionId]
+    return session === undefined ? LOADING_SESSION : terminalRefusal(state, session)
+  })
+  const openInTerminal = useApp((state) => state.openInTerminal)
+  return (
+    <Item disabled={refusal !== null} onSelect={() => void openInTerminal(sessionId)}>
+      {OPEN_IN_TERMINAL}
+    </Item>
   )
 }
 

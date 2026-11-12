@@ -1,28 +1,13 @@
-import { expect, test, type Locator, type Page } from "@playwright/test"
+import { expect, test, type Locator } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { PREVIEWS_PROMPT, PREVIEWS_REPLY, previewWav } from "./model"
+import { openLatestRenderedPage, revealEarlier } from "./timeline"
 
 const exec = promisify(execFile)
-
-async function expandPreviews(page: Page) {
-  await expect(page.getByText(PREVIEWS_REPLY, { exact: true })).toBeVisible()
-  for (const group of await page.getByTestId("work-group").all()) {
-    const button = group.getByRole("button").first()
-    if ((await button.getAttribute("aria-expanded")) === "false") await button.click()
-  }
-  for (const card of await page.getByTestId("tool-card").all()) {
-    const button = card.getByRole("button").first()
-    if ((await button.getAttribute("aria-expanded")) === "false") await button.click()
-  }
-  for (const summary of await page
-    .locator('[data-tool="code"] details:not([open]) > summary')
-    .all())
-    await summary.click()
-}
 
 async function checkPreview(scope: Locator, extension: string) {
   if (extension === "csv") {
@@ -177,15 +162,15 @@ test("shared previews in Files and chat, with themed auto-sized HTML", async ({
   ).toHaveCount(0)
 
   await page.goto(`${session}?panel=chat`)
-  await page.getByTestId("center-pane").getByRole("tab", { name: "Chat", exact: true }).click()
+  await page.getByTestId("center-pane").getByTestId("chat-tab").click()
   for (const extension of ["csv", "svg", "wav", "md"]) {
-    await expandPreviews(page)
-    await page
-      .getByRole("button", {
-        name: `preview.${extension} ${extension === "md" ? "Markdown" : extension === "wav" ? "AUDIO" : extension.toUpperCase()}`,
-        exact: true
-      })
-      .click()
+    const chip = page.getByRole("button", {
+      name: `preview.${extension} ${extension === "md" ? "Markdown" : extension === "wav" ? "AUDIO" : extension.toUpperCase()}`,
+      exact: true
+    })
+    await expect(page.getByText(PREVIEWS_REPLY, { exact: true })).toBeVisible()
+    await revealEarlier(page, chip)
+    await chip.click()
     const dialog = page.getByRole("dialog", { name: `preview.${extension}`, exact: true })
     await checkPreview(dialog, extension)
     await screenshot(`chat-${extension}`)
@@ -193,9 +178,8 @@ test("shared previews in Files and chat, with themed auto-sized HTML", async ({
     await page.reload()
   }
   expect(await readFile(join(root, "preview.wav"))).toEqual(previewWav())
-  await expandPreviews(page)
-  const inline = page.getByTestId("html-preview").first()
-  await expect(inline).toBeAttached()
+  await expect(page.getByText(PREVIEWS_REPLY, { exact: true })).toBeVisible()
+  const inline = await openLatestRenderedPage(page)
   await inline.scrollIntoViewIfNeeded()
   const frame = inline.locator("iframe")
   await expect(frame.contentFrame().locator("#theme")).toHaveText(/theme$/)

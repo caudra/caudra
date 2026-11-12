@@ -16,6 +16,9 @@ use std::fmt::Display;
 use std::path::Path;
 use tracing::warn;
 
+/// Why an answer to a permission request that still waits was not taken.
+pub const PERMISSION_NOT_SAVED: &str = "Could not save permission decision";
+
 pub const DEFAULT_DENY_GUIDANCE: &str =
     "Do not retry. Try a different approach or ask the user for guidance.";
 
@@ -59,16 +62,25 @@ pub enum PermissionAnswer {
 }
 
 impl PermissionAnswer {
-    pub fn decision_source(&self) -> &'static str {
-        let lifetime = match self {
+    /// How long what the answer decides lasts: its longest row for a composed one.
+    pub fn lifetime(&self) -> PermissionLifetime {
+        match self {
             Self::AllowOnce | Self::Deny | Self::DenyWithGuidance(_) => PermissionLifetime::Once,
             Self::AllowSession => PermissionLifetime::Conversation,
             Self::AllowAlwaysLocal | Self::DenyAlwaysLocal => PermissionLifetime::Project,
             Self::AllowAlwaysGlobal | Self::DenyAlwaysGlobal => PermissionLifetime::Global,
             Self::AllowOption { lifetime, .. } => lifetime.clone(),
             Self::AllowComposed { rows } => ComposedRow::longest(rows),
-        };
-        match lifetime {
+        }
+    }
+
+    /// Whether the answer files a rule in a permissions config, which outlives the session.
+    pub fn writes_rule(&self) -> bool {
+        self.lifetime() >= PermissionLifetime::Project
+    }
+
+    pub fn decision_source(&self) -> &'static str {
+        match self.lifetime() {
             PermissionLifetime::Once => DECISION_SOURCE_USER_ONCE,
             PermissionLifetime::Conversation => DECISION_SOURCE_USER_SESSION,
             PermissionLifetime::Project | PermissionLifetime::Global => DECISION_SOURCE_USER_ALWAYS,
@@ -529,6 +541,8 @@ mod tests {
 
     #[test_case::test_case(PermissionAnswer::AllowSession, Answerer::User, DECISION_SOURCE_USER_SESSION; "a_user_keeps_the_lifetime_source")]
     #[test_case::test_case(PermissionAnswer::Deny, Answerer::User, DECISION_SOURCE_USER_ONCE; "a_user_denial")]
+    #[test_case::test_case(PermissionAnswer::AllowAlwaysLocal, Answerer::Controller { label: GUIDANCE.into() }, DECISION_SOURCE_USER_ALWAYS; "a_controller_answers_as_its_user")]
+    #[test_case::test_case(PermissionAnswer::DenyAlwaysGlobal, Answerer::Controller { label: GUIDANCE.into() }, DECISION_SOURCE_USER_ALWAYS; "a_controller_files_a_denial_as_its_user")]
     #[test_case::test_case(PermissionAnswer::AllowOnce, Answerer::Autopilot, DECISION_SOURCE_AUTOPILOT_ONCE; "an_autopilot_approval")]
     #[test_case::test_case(PermissionAnswer::Deny, Answerer::Autopilot, DECISION_SOURCE_AUTOPILOT_DENY; "an_autopilot_denial")]
     #[test_case::test_case(PermissionAnswer::DenyWithGuidance(GUIDANCE.into()), Answerer::Autopilot, DECISION_SOURCE_AUTOPILOT_DENY; "an_autopilot_denial_with_guidance")]

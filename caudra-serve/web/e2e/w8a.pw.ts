@@ -11,7 +11,7 @@ const exec = promisify(execFile)
 const SAVE_MARGIN = { x: 135, y: 28 }
 const SELECTED = "Text selected in the built-in browser"
 const COPIED_TEXT = "Copied the text"
-const WAITING = "Chat, 2 attachments waiting"
+const WAITING = /, 2 attachments waiting$/
 
 const sessionOf = (url: string) => decodeURIComponent(new URL(url).pathname.split("/")[2] ?? "")
 
@@ -214,7 +214,7 @@ test("Send to adds a screenshot to the session chosen for the browser tab", asyn
     if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
     await page.getByTestId("cwd").fill(project)
     await page.getByTestId("new-session").click()
-    const input = page.getByTestId("prompt")
+    const input = page.getByTestId("prompt").filter({ visible: true })
     await input.fill(CITE_PROMPT)
     await input.press("Enter")
     await expect(page.getByTestId("agent-message").filter({ hasText: CITE_REPLY })).toBeVisible()
@@ -229,6 +229,7 @@ test("Send to adds a screenshot to the session chosen for the browser tab", asyn
     await page.getByRole("menuitem", { name: /^New session in / }).click()
     await expect.poll(() => sessionOf(page.url())).not.toBe(first)
     const second = sessionOf(page.url())
+    await page.locator(`[data-tab-id="${browserTab}"] [role="tab"]`).click()
 
     await sendTo()
     await expect(page.getByRole("menuitemradio", { name: /^Open chat/ })).toHaveAttribute("aria-checked", "true")
@@ -246,19 +247,20 @@ test("Send to adds a screenshot to the session chosen for the browser tab", asyn
     await shot(page, `${info.project.name}-w8a-send-to`)
     await added.getByRole("button", { name: "Open chat" }).click()
     await expect.poll(() => sessionOf(page.url())).toBe(first)
-    await expect(page.getByRole("tab", { name: "Chat", exact: true })).toHaveAttribute("aria-selected", "true")
+    await expect(page.locator(`[data-testid="chat-tab"][data-session-id="${first}"]`)).toHaveAttribute("aria-selected", "true")
     await expect(page.getByTestId("attachment-chip").filter({ hasText: "Screenshot of" })).toHaveCount(1)
     await expect(page.getByTestId("context-chip").filter({ hasText: "Screenshot elements" })).toHaveCount(1)
 
     await page.locator(`[data-tab-id="${browserTab}"] [role="tab"]`).click()
-    await expect(page.getByRole("tab", { name: WAITING })).toBeVisible()
+    await expect(page.locator(`[data-testid="chat-tab"][data-session-id="${first}"]`)).toHaveAccessibleName(WAITING)
     await shot(page, `${info.project.name}-w8a-chat-waiting`)
     await page.goBack()
     await expect.poll(() => sessionOf(page.url())).toBe(second)
-    await page.getByRole("tab", { name: "Chat", exact: true }).click()
+    await page.locator(`[data-testid="chat-tab"][data-session-id="${second}"]`).click()
     await expect(input).toBeVisible()
-    await expect(page.getByTestId("attachment-chip")).toHaveCount(0)
-    await expect(page.getByTestId("context-chip")).toHaveCount(0)
+    const secondChat = page.locator(`[data-testid="chat"][data-session-id="${second}"]`)
+    await expect(secondChat.getByTestId("attachment-chip")).toHaveCount(0)
+    await expect(secondChat.getByTestId("context-chip")).toHaveCount(0)
     expect(errors).toEqual([])
   } finally {
     await app.close()

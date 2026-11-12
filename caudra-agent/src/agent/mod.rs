@@ -50,7 +50,9 @@ pub use goal::{
     GoalVerdict, MAX_GOAL_CHARS, MAX_GOAL_CONTINUATION_LIMIT, goal_checkin_message,
     goal_kickoff_message, goal_wait_message,
 };
-pub(crate) use goal::{JudgeRole, ResolvedEvaluator, evaluator_request, resolve_evaluator};
+pub(crate) use goal::{
+    JudgeRole, ResolvedEvaluator, StoredGoal, evaluator_request, resolve_evaluator,
+};
 pub use history::{
     History, HistorySnapshot, SharedHistory, UNAVAILABLE_RESULT, holds_message,
     is_run_failure_marker, stored_todos,

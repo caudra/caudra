@@ -145,6 +145,58 @@ pub struct GoalWait {
     pub until_ms: u64,
 }
 
+impl From<StoredGoalWait> for GoalWait {
+    fn from(wait: StoredGoalWait) -> Self {
+        Self {
+            attempt: wait.attempt,
+            until_ms: wait.until_ms,
+        }
+    }
+}
+
+impl From<&StoredGoalResult> for GoalResult {
+    fn from(stored: &StoredGoalResult) -> Self {
+        Self {
+            goal: stored.goal,
+            set_at_ms: stored.set_at_ms,
+            condition: Arc::from(stored.condition.as_str()),
+            verdict: stored.verdict.into(),
+            reason: Arc::from(stored.reason.as_str()),
+            evaluations: stored.evaluations,
+            duration: Duration::from_millis(stored.duration_ms),
+            usage: stored.usage.into(),
+            cost: stored.usage.cost,
+            subscription_cost: stored.usage.subscription_cost,
+        }
+    }
+}
+
+/// The active goal `stored` holds, as goal `goal` set at `set_at_ms`, its clock running on from
+/// now.
+fn resumed_goal(
+    stored: &StoredActiveGoal,
+    goal: u32,
+    set_at_ms: u64,
+    condition: Arc<str>,
+    generation: u64,
+) -> GoalSnapshot {
+    GoalSnapshot {
+        goal,
+        set_at_ms,
+        condition,
+        evaluations: stored.evaluations,
+        last_verdict: stored.last_verdict.map(Into::into),
+        last_reason: stored.last_reason.as_deref().map(Arc::from),
+        started_at: Instant::now(),
+        elapsed_before: Duration::from_millis(stored.elapsed_ms),
+        usage: stored.usage.into(),
+        cost: stored.usage.cost,
+        subscription_cost: stored.usage.subscription_cost,
+        kickoff_pending: stored.kickoff_pending,
+        generation,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum GoalStatus {
     Active(GoalSnapshot),
@@ -301,32 +353,21 @@ impl GoalHandle {
                 state.last_goal.max(stored.goal)
             };
             state.generation = state.generation.wrapping_add(1);
-            let snapshot = GoalSnapshot {
-                goal: if legacy { state.last_goal } else { stored.goal },
-                set_at_ms: if stored.set_at_ms == 0 {
+            let snapshot = resumed_goal(
+                stored,
+                if legacy { state.last_goal } else { stored.goal },
+                if stored.set_at_ms == 0 {
                     now_ms.saturating_sub(stored.elapsed_ms)
                 } else {
                     stored.set_at_ms
                 },
                 condition,
-                evaluations: stored.evaluations,
-                last_verdict: stored.last_verdict.map(Into::into),
-                last_reason: stored.last_reason.as_deref().map(Arc::from),
-                started_at: Instant::now(),
-                elapsed_before: Duration::from_millis(stored.elapsed_ms),
-                usage: stored.usage.into(),
-                cost: stored.usage.cost,
-                subscription_cost: stored.usage.subscription_cost,
-                kickoff_pending: stored.kickoff_pending,
-                generation: state.generation,
-            };
+                state.generation,
+            );
             if legacy {
                 state.journal(GoalLogWrite::Begun(begun_record(&snapshot)));
             }
-            state.wait = stored.wait.map(|wait| GoalWait {
-                attempt: wait.attempt,
-                until_ms: wait.until_ms,
-            });
+            state.wait = stored.wait.map(GoalWait::from);
             state.stalls =
                 StallTracker::resumed(state.generation, state.wait.map(|wait| wait.attempt));
             state.active = Some(snapshot);
@@ -334,21 +375,32 @@ impl GoalHandle {
         if let Some(stored) = meta.goal_result.as_deref()
             && state.active.is_none()
         {
-            state.finished = Some(GoalResult {
-                goal: stored.goal,
-                set_at_ms: stored.set_at_ms,
-                condition: Arc::from(stored.condition.as_str()),
-                verdict: stored.verdict.into(),
-                reason: Arc::from(stored.reason.as_str()),
-                evaluations: stored.evaluations,
-                duration: Duration::from_millis(stored.duration_ms),
-                usage: stored.usage.into(),
-                cost: stored.usage.cost,
-                subscription_cost: stored.usage.subscription_cost,
-            });
+            state.finished = Some(GoalResult::from(stored));
         }
         drop(state);
         handle
+    }
+
+    /// Shows the goal another host keeps, as a copy of its session does: nothing is journaled,
+    /// and only another goal moves the generation.
+    pub fn mirror(
+        &self,
+        active: Option<&StoredActiveGoal>,
+        result: Option<&StoredGoalResult>,
+        continuation_limit: u32,
+    ) {
+        let mut state = self.lock();
+        if state.active.as_ref().map(|goal| goal.goal) != active.map(|goal| goal.goal) {
+            state.generation = state.generation.wrapping_add(1);
+        }
+        let generation = state.generation;
+        state.active = active.map(|stored| {
+            let condition = Arc::from(stored.condition.as_str());
+            resumed_goal(stored, stored.goal, stored.set_at_ms, condition, generation)
+        });
+        state.wait = active.and_then(|stored| stored.wait).map(GoalWait::from);
+        state.finished = result.map(GoalResult::from);
+        state.continuation_limit = continuation_limit;
     }
 
     /// The goal as [`Self::from_meta`] reads it back. A finished result is

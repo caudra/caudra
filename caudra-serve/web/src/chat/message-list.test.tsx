@@ -107,7 +107,7 @@ describe("what a change to the transcript draws again", () => {
     store.setState({ chatConnection: "open", sessions: { [SESSION]: session }, activeSessionId: SESSION })
     const container = mount(
       <StoreContext value={store}>
-        <ChatPane intro={null} />
+        <ChatPane sessionId={SESSION} />
       </StoreContext>
     )
     committed()

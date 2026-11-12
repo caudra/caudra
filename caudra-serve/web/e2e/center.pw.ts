@@ -63,7 +63,7 @@ test("a tab dragged to a pane's edge splits it, the split resizes and survives a
   await expect(panes).toHaveCount(2)
   const first = page.getByRole("region", { name: "Pane 1", exact: true })
   const second = page.getByRole("region", { name: "Pane 2", exact: true })
-  await expect(first.getByRole("tab", { name: "Chat", exact: true })).toBeVisible()
+  await expect(first.getByTestId("chat-tab")).toBeVisible()
   await expect(second.getByTestId("terminal-tab")).toBeVisible()
   await expect(page.getByTestId("terminal-screen")).toBeVisible()
   await expect(page.getByTestId("prompt")).toBeVisible()
@@ -88,7 +88,7 @@ test("a tab dragged to a pane's edge splits it, the split resizes and survives a
   await expect(terminalTab).toHaveAttribute("aria-selected", "true")
   await page.getByTestId("close-terminal").click()
   await expect(terminalTab).toHaveCount(0)
-  await expect(page.getByRole("tab", { name: "Chat", exact: true })).toHaveAttribute("aria-selected", "true")
+  await expect(page.getByTestId("chat-tab")).toHaveAttribute("aria-selected", "true")
   expect(errors).toEqual([])
 })
 
@@ -125,7 +125,7 @@ test("files and diffs open as preview tabs that edits keep, split beside the cha
   await expect(panes).toHaveCount(2)
   const second = page.getByRole("region", { name: "Pane 2", exact: true })
   await expect(second.locator('[data-testid="file-tab"][data-path="a.ts"]')).toBeVisible()
-  await page.getByRole("region", { name: "Pane 1", exact: true }).getByRole("tab", { name: "Chat", exact: true }).click()
+  await page.getByRole("region", { name: "Pane 1", exact: true }).getByTestId("chat-tab").click()
   await expect(page.getByTestId("prompt")).toBeVisible()
   await expect(editor).toBeVisible()
   await page.reload()
@@ -209,7 +209,9 @@ test("pinned tabs lead the bar, survive bulk closing and a reload, and answer th
   if (await dialog.isVisible()) await dialog.getByRole("button", { name: "Close tabs", exact: true }).click()
   await expect(fileTab("d.ts")).toHaveCount(0)
   expect(await paths()).toEqual(["a.ts", "b.ts", "c.ts"])
-  await expect(page.getByRole("tab", { name: /^Chat/ })).toHaveCount(1)
+  await expect(page.getByTestId("chat-tab")).toHaveCount(0)
+  await page.goto(session)
+  await expect(page.getByTestId("chat-tab")).toHaveAttribute("aria-selected", "true")
 
   if (!phone) {
     await page.context().grantPermissions(["clipboard-read", "clipboard-write"])

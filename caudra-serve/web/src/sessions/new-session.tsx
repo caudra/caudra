@@ -1,6 +1,7 @@
 import { useContext, useEffect, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
 
+import type { ChatPlacement } from "@/center/model"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
@@ -18,17 +19,23 @@ const ROOT = "root:"
 const MODEL_KEY = "caudra.new-session-model"
 const SELECT = "h-11 w-full min-w-0 rounded-md border bg-background px-3 text-base sm:text-sm"
 
+/** Starts a session, its chat shown as `placement` says, in a new tab
+ * unless given, offering `place` first when given. */
 export default function NewSession({
   complete,
   onBusyChange,
+  placement,
+  place,
 }: {
   complete?: (id: string) => void
   onBusyChange?: (busy: boolean) => void
+  placement?: ChatPlacement
+  place?: { node?: NodeId; cwd?: string }
 }) {
   const store = useContext(StoreContext)!
   const remotes = useApp(useShallow(remoteMachines))
   const [node, setNode] = useState<NodeId>(() => {
-    const initial = newTerminalNode(store.getState())
+    const initial = place?.node ?? newTerminalNode(store.getState())
     const remote = remotes.find((machine) => machine.id === initial)
     return remote !== undefined && newSessionRefusal(remote) === null ? initial : SELF_NODE
   })
@@ -39,7 +46,9 @@ export default function NewSession({
   const listedProjects = useApp((state) => projectsOf(state, node))
   const projects = listedProjects?.filter((project) => !needsInstance && (instance === undefined || project.instance === instance))
   const roots = (instancePolicy(machine, instance)?.roots ?? []).filter((root) => !projects?.some((project) => project.root === root))
-  const directory = useApp((state) => (newTerminalNode(state) === node ? newTerminalDirectory(state) : null))
+  const directory = useApp((state) =>
+    place?.cwd !== undefined ? ((place.node ?? SELF_NODE) === node ? place.cwd : null) : newTerminalNode(state) === node ? newTerminalDirectory(state) : null
+  )
   const catalog = useApp((state) => modelsOf(state, node, instance))
   const refreshModels = useApp((state) => state.refreshModels)
   const initial = projects?.find((project) => directory?.startsWith(project.root)) ?? projects?.[0]
@@ -123,7 +132,7 @@ export default function NewSession({
       }
       if (!target) throw new Error("Choose a project or enter its directory")
       const previous = store.getState().activeSessionId
-      await store.getState().newSession(target, chosen || undefined, node, instance)
+      await store.getState().newSession(target, chosen || undefined, node, instance, placement)
       const state = store.getState()
       if (state.chatError || !state.activeSessionId || state.activeSessionId === previous)
         throw new Error(state.chatError ?? "Could not start the session")

@@ -39,15 +39,19 @@ const TIMELINE_ROLE = { role: "log", "aria-label": "Conversation", "aria-live": 
  * is a header it counts, and each scroll to a row keeps the same room. */
 const LIST_TOP = <div style={{ height: LIST_TOP_PX }} aria-hidden />
 
-/** Where the reader is: the first row in view, and how far its top is below the view's. */
+/** Where the reader is: the topmost row in view, and how far its top is below
+ * the view's. The list recycles its containers, so their order in the
+ * document is not the order on screen. */
 function readingPosition(scroller: HTMLElement | null | undefined): ReadingPosition | null {
   if (!scroller) return null
   const top = scroller.getBoundingClientRect().top
+  let reading: ReadingPosition | null = null
   for (const row of scroller.querySelectorAll<HTMLElement>("[data-row-key]")) {
     const bounds = row.getBoundingClientRect()
-    if (bounds.bottom > top) return { row: row.dataset.rowKey!, offset: bounds.top - top }
+    const offset = bounds.top - top
+    if (bounds.bottom > top && (reading === null || offset < reading.offset)) reading = { row: row.dataset.rowKey!, offset }
   }
-  return null
+  return reading
 }
 
 /** Whether there are earlier rows to scroll to. The offset says nothing of

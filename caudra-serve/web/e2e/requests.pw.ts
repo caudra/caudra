@@ -80,7 +80,7 @@ test("an idle page asks the server nothing it is told", async ({ page }, info) =
   await page.getByRole("button", { name: "New tab", exact: true }).click()
   await page.getByTestId("new-browser-tab").click()
   await expect(page.getByRole("heading", { name: "No browser found" })).toBeVisible()
-  await page.getByRole("tab", { name: "Chat", exact: true }).click()
+  await page.getByTestId("chat-tab").click()
   await expect(page.getByRole("region", { name: "Built-in browser" })).toHaveCount(0)
 
   const seen = record(page)
