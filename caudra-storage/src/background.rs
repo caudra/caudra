@@ -145,6 +145,10 @@ pub enum StoredTranscriptError {
 }
 
 impl StoredTranscript {
+    pub fn text(&self) -> Result<String, SessionError> {
+        decompress_payload(&self.compressed, TRANSCRIPT_FIELD)
+    }
+
     pub fn new(text: &str) -> Result<Self, StoredTranscriptError> {
         Self::within(text, MAX_STORED_TRANSCRIPT_BYTES)
     }

@@ -1473,6 +1473,8 @@ impl<'h> Agent<'h> {
                 ..message
             };
             let group_id = input.message_id.unwrap_or_else(CaudraId::generate);
+            let child_text = (!self.is_main_session() && self.task_id.is_some())
+                .then(|| message.user_text().unwrap_or_default().to_owned());
             self.history.push_in(message, group_id);
             if self.is_main_session() {
                 let _ = self
@@ -1484,6 +1486,11 @@ impl<'h> Agent<'h> {
                         documents,
                     });
                 }
+            }
+            if let Some(text) = child_text {
+                let _ = self
+                    .event_tx
+                    .send(AgentEvent::ChildUserMessage { id: group_id, text });
             }
         }
         if !telemetry.is_empty()
@@ -5441,6 +5448,17 @@ fn main_run_automation(params: &AgentParams) -> Option<AutomationHandle> {
 /// message with display text, such as a peer message, shows that instead of
 /// the framing the model reads.
 pub(super) fn push_injected(history: &mut History, event_tx: &EventSender, message: Message) {
+    let group_id = CaudraId::generate();
+    if event_tx.task().is_some()
+        && !message.is_observation()
+        && !message.is_mention()
+        && let Some(text) = message.user_text()
+    {
+        let _ = event_tx.send(AgentEvent::ChildUserMessage {
+            id: group_id,
+            text: text.to_owned(),
+        });
+    }
     if !message.is_mention()
         && let Some(ContentBlock::Text { text }) = message.content.first()
     {
@@ -5457,7 +5475,7 @@ pub(super) fn push_injected(history: &mut History, event_tx: &EventSender, messa
             autopilot_event: message.autopilot_event.clone(),
         });
     }
-    history.push(message);
+    history.push_in(message, group_id);
 }
 
 /// The text of the most recent standing reminder of the kind `markers` name.

@@ -30,7 +30,8 @@ use crate::asks::{ClientProfile, cancel_unsent, settle};
 use crate::auth::{AUTHENTICATE, auth_method};
 use crate::catalog::{MODELS_FAVORITE, MODELS_LIST};
 use crate::child_work::{
-    SUBAGENT_CANCEL, StopOutcome, TASK_KILL, shell_stop, split_child_session, unknown_task,
+    ChildTier, SUBAGENT_CANCEL, StopOutcome, TASK_KILL, shell_stop, split_child_session,
+    unknown_task,
 };
 use crate::errors::{
     INITIALIZE_FIRST, SHUTTING_DOWN, being_removed, busy_starting, control_error, control_paused,
@@ -400,11 +401,14 @@ impl Server {
         let request: InitializeRequest = parse_params(raw)?;
         let client = ClientProfile::from_initialize(&request);
         let catalog = serde_json::to_value(self.model_catalog()).map_err(|e| internal(&e))?;
-        let response = methods::initialize_response(
+        let mut response = methods::initialize_response(
             auth_method(client.terminal_auth),
             catalog,
             client.structured,
         );
+        if ChildTier::of(&request.client_capabilities) == ChildTier::Sessions {
+            methods::advertise_child_sessions(&mut response);
+        }
         if let Some(connection) = self.connections.get_mut(&connection) {
             connection.outbound.structured(client.structured);
             connection.outbound.renders(&client.ask_caps());
@@ -424,10 +428,17 @@ impl Server {
         {
             return self.respond(caller, Err(invalid_request(structured::REQUIRED)));
         }
-        let request = match parse_params::<OutputRequest>(raw) {
+        let mut request = match parse_params::<OutputRequest>(raw) {
             Ok(request) => request,
             Err(error) => return self.respond(caller, Err(error)),
         };
+        if let Some((parent, _)) = split_child_session(&request.session_id)
+            && self
+                .active(&parent)
+                .is_ok_and(|state| state.child_tier == ChildTier::Sessions)
+        {
+            request.session_id = parent;
+        }
         let session = self
             .active(&request.session_id)
             .ok()

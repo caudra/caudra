@@ -3289,6 +3289,12 @@ pub enum AgentEvent {
     UserExchangeAdmitted {
         group_id: CaudraId,
     },
+    /// A task's user text under the id its saved history keeps, without
+    /// admitting a main-session exchange or changing session activity.
+    ChildUserMessage {
+        id: CaudraId,
+        text: String,
+    },
     /// The PDFs an admitted user's message carries once the media store holds
     /// them, the ones it was sent with and the ones its mentions attached.
     /// Follows its [`AgentEvent::UserExchangeAdmitted`], when it carries any.

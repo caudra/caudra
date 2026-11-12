@@ -36,6 +36,8 @@ use crate::turn::{META_DURATION_MS, META_USAGE, PromptIdentity};
 
 /// Where Caudra's own fields live in an ACP `_meta`.
 pub(crate) const META_NAMESPACE: &str = "caudra";
+pub(crate) const MESSAGE_INDEX: &str = "messageIndex";
+pub(crate) const MESSAGE_ID: &str = "messageId";
 pub(crate) const META_RETRY: &str = "retry";
 pub(crate) const META_ATTEMPT: &str = "attempt";
 pub(crate) const META_DELAY_MS: &str = "delayMs";
@@ -47,7 +49,7 @@ pub(crate) const META_DOCUMENTS: &str = "documents";
 /// What a call still open when its turn ended reports.
 pub(crate) const CANCELLED_TOOL_TEXT: &str = "Cancelled";
 /// A thinking block's id is its message's id, this, and its position.
-const THOUGHT_ID_INFIX: &str = ":thought:";
+pub(crate) const THOUGHT_ID_INFIX: &str = ":thought:";
 const RAW_STDOUT: &str = "stdout";
 const RAW_STDERR: &str = "stderr";
 const RAW_EXIT_CODE: &str = "exitCode";
@@ -137,6 +139,9 @@ pub struct MessageCursor {
 }
 
 impl MessageCursor {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
     pub fn new(id: String) -> Self {
         Self {
             id,
@@ -761,6 +766,18 @@ pub fn replay_history_from(
     media: Option<&MediaStore>,
     from: usize,
 ) -> Vec<SessionUpdate> {
+    replay_history_indexed(registry, history, cwd, home, media, from, false)
+}
+
+pub(crate) fn replay_history_indexed(
+    registry: &ToolRegistry,
+    history: &History,
+    cwd: &Path,
+    home: Option<&Path>,
+    media: Option<&MediaStore>,
+    from: usize,
+    indexed: bool,
+) -> Vec<SessionUpdate> {
     let ids = message_ids(history);
     let mut replay = Replay {
         registry,
@@ -778,7 +795,16 @@ pub fn replay_history_from(
         let shown = replay.updates.len();
         match msg.role {
             MsgRole::User => replay.user(msg, &id),
-            MsgRole::Assistant => replay.assistant(msg, id),
+            MsgRole::Assistant => replay.assistant(msg, id.clone()),
+        }
+        if indexed {
+            for update in &mut replay.updates[shown..] {
+                let mut fields = json!({ MESSAGE_INDEX: index });
+                if matches!(update, SessionUpdate::ToolCall(_)) {
+                    fields[MESSAGE_ID] = json!(id);
+                }
+                structured::extend(update, fields);
+            }
         }
         if index < from {
             replay.updates.truncate(shown);

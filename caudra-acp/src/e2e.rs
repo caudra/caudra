@@ -55,6 +55,7 @@ use crate::transport::UNLIMITED_LINE_BYTES;
 use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
 
 mod automations;
+mod child_sessions;
 mod joins;
 mod lifetime;
 mod native;
@@ -158,6 +159,15 @@ fn run_isolated(name: &str, vars: &[(&str, &str)], advice: Option<&str>, transpo
 /// One model turn as the scripted provider plays it.
 enum Reply {
     Text(&'static str),
+    HeldText {
+        prefix: &'static str,
+        suffix: &'static str,
+        release: Receiver<()>,
+    },
+    TwoTasks {
+        first: &'static str,
+        second: &'static str,
+    },
     Tool {
         id: &'static str,
     },
@@ -254,6 +264,29 @@ impl Provider for ScriptedModel {
                         StopReason::EndTurn,
                     )
                 }
+                Reply::HeldText {
+                    prefix,
+                    suffix,
+                    release,
+                } => {
+                    let _ = event_tx.send(ProviderEvent::TextDelta {
+                        text: prefix.into(),
+                    });
+                    let _ = release.recv_async().await;
+                    let _ = event_tx.send(ProviderEvent::TextDelta {
+                        text: suffix.into(),
+                    });
+                    (
+                        ContentBlock::Text {
+                            text: format!("{prefix}{suffix}"),
+                        },
+                        StopReason::EndTurn,
+                    )
+                }
+                Reply::TwoTasks { first, second } => {
+                    let content = [first, second].into_iter().map(|id| call(event_tx, id, TASK_TOOL_NAME, json!({"description": SUBAGENT_DESCRIPTION, "prompt": SUBAGENT_PROMPT})).0).collect();
+                    return Ok(scripted_response(content, StopReason::ToolUse));
+                }
                 Reply::Tool { id } => call(event_tx, id, GUARDED_TOOL_NAME, json!({})),
                 Reply::ViewImage { id, path } => {
                     call(event_tx, id, VIEW_IMAGE_TOOL_NAME, json!({ "path": path }))
@@ -312,25 +345,29 @@ impl Provider for ScriptedModel {
                 }
                 Reply::Hang => smol::future::pending().await,
             };
-            Ok(StreamResponse {
-                message: Message {
-                    role: Role::Assistant,
-                    content: vec![content],
-                    ..Default::default()
-                },
-                usage: TokenUsage {
-                    input: INPUT_TOKENS,
-                    output: OUTPUT_TOKENS,
-                    ..Default::default()
-                },
-                stop_reason: Some(stop_reason),
-                ..Default::default()
-            })
+            Ok(scripted_response(vec![content], stop_reason))
         })
     }
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+fn scripted_response(content: Vec<ContentBlock>, stop_reason: StopReason) -> StreamResponse {
+    StreamResponse {
+        message: Message {
+            role: Role::Assistant,
+            content,
+            ..Default::default()
+        },
+        usage: TokenUsage {
+            input: INPUT_TOKENS,
+            output: OUTPUT_TOKENS,
+            ..Default::default()
+        },
+        stop_reason: Some(stop_reason),
+        ..Default::default()
     }
 }
 

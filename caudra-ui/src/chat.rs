@@ -418,6 +418,7 @@ impl Chat {
             | AgentEvent::QueueCompactStarted { .. }
             | AgentEvent::QueueCompactFinished { .. }
             | AgentEvent::UserExchangeAdmitted { .. }
+            | AgentEvent::ChildUserMessage { .. }
             | AgentEvent::UserDocumentsStored { .. }
             | AgentEvent::TaskGuidanceQueued { .. }
             | AgentEvent::SessionTitle { .. }

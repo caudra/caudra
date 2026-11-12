@@ -46,6 +46,10 @@ pub enum WireEvent {
     UserExchangeAdmitted {
         group_id: CaudraId,
     },
+    ChildUserMessage {
+        id: CaudraId,
+        text: String,
+    },
     UserDocumentsStored {
         group_id: CaudraId,
         documents: Vec<DocumentSource>,
@@ -344,6 +348,7 @@ impl WireEvent {
     /// events that feed counters and never change what a front end draws or
     /// decides are optional, and the two that say where an early call ended
     /// up: a reader without them draws the call as it did before they existed.
+    /// Older frontends also omit the child-session user-message stream.
     pub fn is_optional(&self) -> bool {
         matches!(
             self,
@@ -353,6 +358,7 @@ impl WireEvent {
                 | Self::PromptProgress { .. }
                 | Self::ToolAdopted { .. }
                 | Self::ToolAbandoned { .. }
+                | Self::ChildUserMessage { .. }
         )
     }
 }
@@ -488,6 +494,10 @@ impl Project for AgentEvent {
         match self {
             Self::UserExchangeAdmitted { group_id } => WireEvent::UserExchangeAdmitted {
                 group_id: *group_id,
+            },
+            Self::ChildUserMessage { id, text } => WireEvent::ChildUserMessage {
+                id: *id,
+                text: text.clone(),
             },
             Self::UserDocumentsStored {
                 group_id,
@@ -1285,6 +1295,10 @@ pub(crate) mod tests {
             AgentEvent::UserExchangeAdmitted {
                 group_id: CaudraId::generate(),
             },
+            AgentEvent::ChildUserMessage {
+                id: CaudraId::generate(),
+                text: TEXT.to_owned(),
+            },
             AgentEvent::UserDocumentsStored {
                 group_id: CaudraId::generate(),
                 documents: vec![document()],
@@ -1803,7 +1817,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_counters_and_early_call_lifecycle_are_optional() {
+    fn optional_events_preserve_older_frontends() {
         let optional: BTreeMap<String, bool> = samples()
             .iter()
             .map(|event| {
@@ -1821,6 +1835,7 @@ pub(crate) mod tests {
             [
                 "cache_hit_samples",
                 "cache_warm_episode",
+                "child_user_message",
                 "prompt_progress",
                 "token_calibration",
                 "tool_abandoned",

@@ -284,9 +284,15 @@ pub(crate) fn only_plain(mut update: SessionUpdate) -> SessionUpdate {
 }
 
 pub(crate) fn extend(update: &mut SessionUpdate, fields: Value) {
+    if fields.as_object().is_none_or(Map::is_empty) {
+        return;
+    }
     let meta = match update {
         SessionUpdate::ToolCall(call) => &mut call.meta,
         SessionUpdate::ToolCallUpdate(call) => &mut call.meta,
+        SessionUpdate::AgentMessageChunk(chunk)
+        | SessionUpdate::AgentThoughtChunk(chunk)
+        | SessionUpdate::UserMessageChunk(chunk) => &mut chunk.meta,
         _ => return,
     };
     let namespace = meta
@@ -412,6 +418,19 @@ fn revised_status(record: &ToolCallRecord) -> Option<ToolCallStatus> {
     } else {
         ToolCallStatus::Completed
     })
+}
+
+pub(crate) fn structured_replay(updates: &mut Vec<SessionUpdate>) {
+    updates.retain_mut(|update| {
+        let Some(meta) = replayed_meta(update).and_then(Option::as_mut) else {
+            return true;
+        };
+        let Some(fields) = meta.get_mut(META_NAMESPACE).and_then(Value::as_object_mut) else {
+            return true;
+        };
+        fields.remove(STRUCTURED_ONLY);
+        fields.remove(PLAIN_ONLY).and_then(|value| value.as_bool()) != Some(true)
+    });
 }
 
 fn replayed_meta(update: &mut SessionUpdate) -> Option<&mut Option<Meta>> {
@@ -540,6 +559,7 @@ pub(crate) fn event(event: &AgentEvent) -> Option<Value> {
         | AgentEvent::PromptProgress { .. }
         | AgentEvent::AuthRestored => serde_json::to_value(event).ok(),
         AgentEvent::UserExchangeAdmitted { .. }
+        | AgentEvent::ChildUserMessage { .. }
         | AgentEvent::UserDocumentsStored { .. }
         | AgentEvent::TaskAdmitted(_)
         | AgentEvent::MessageStarted { .. }
@@ -606,20 +626,52 @@ impl Stream {
         session: &SessionId,
         run: Option<u64>,
     ) -> Value {
+        self.notices(event, outbound, session, run, None);
+        self.fields(event, registry, outbound)
+    }
+
+    pub(crate) fn observe_child(
+        &mut self,
+        event: &AgentEvent,
+        registry: &ToolRegistry,
+        outbound: &Outbound,
+        session: &SessionId,
+        subagent: &str,
+    ) -> Value {
+        if !matches!(event, AgentEvent::Injected { .. }) {
+            self.notices(event, outbound, session, None, Some(subagent));
+        }
+        self.fields(event, registry, outbound)
+    }
+
+    fn notices(
+        &mut self,
+        event: &AgentEvent,
+        outbound: &Outbound,
+        session: &SessionId,
+        run: Option<u64>,
+        subagent: Option<&str>,
+    ) {
+        let send = |params| match subagent {
+            Some(subagent) => outbound.subagent_notice(subagent, EVENT_METHOD, params),
+            None => outbound.notify_ext(EVENT_METHOD, params),
+        };
         if let Some(notice) = self.thinking_notice(event) {
-            outbound.notify_ext(
-                EVENT_METHOD,
-                json!({ "sessionId": session, "runId": run, "event": notice }),
-            );
+            send(json!({ "sessionId": session, "runId": run, "event": notice }));
         }
         if let Some(notice) = self::event(event) {
             let id = CaudraId::generate().to_string();
             let notice = self.payload(&id, &notice, outbound);
-            outbound.notify_ext(
-                EVENT_METHOD,
-                json!({ "sessionId": session, "runId": run, "eventId": id, "event": notice }),
-            );
+            send(json!({ "sessionId": session, "runId": run, "eventId": id, "event": notice }));
         }
+    }
+
+    fn fields(
+        &mut self,
+        event: &AgentEvent,
+        registry: &ToolRegistry,
+        outbound: &Outbound,
+    ) -> Value {
         let mut fields = Map::new();
         match event {
             AgentEvent::ToolPending { name, .. } => {

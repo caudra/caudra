@@ -1,30 +1,32 @@
 //! What a client reads of a session's tasks and how it guides one, beside
 //! `_caudra/task/kill`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{Error as AcpError, SessionId, SessionUpdate};
 use caudra_agent::background::TranscriptSave;
+use caudra_agent::background::transcript::{self, TranscriptMessage};
 use caudra_agent::headless::GuideError;
 use caudra_agent::session::control::{TaskGuideReceipt, TaskGuideState};
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::WorkflowRunCard;
 use caudra_agent::{History, TaskCard};
-use caudra_providers::Message;
+use caudra_providers::{ContentBlock, Message};
+use caudra_storage::id::CaudraId;
 use caudra_storage::media::MediaStore;
 use caudra_storage::{StateDir, paths};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::child_work::unknown_task;
+use crate::child_work::{ChildTier, META_SUBAGENT_ID, unknown_task};
 use crate::dispatch::ext_response;
 use crate::errors::{internal, invalid_params, invalid_target, parse_params};
 use crate::outbound::Caller;
 use crate::server::Server;
-use crate::translate;
+use crate::{restore, structured, translate};
 
 /// Sends a running agent task a message, or with `interrupt` replaces its
 /// current turn with one, as the `task_control` tool's guide does.
@@ -42,6 +44,9 @@ pub(crate) const TRANSCRIPT_SAVED_INTERVAL: Duration = Duration::from_secs(1);
 const LIVE_SUBAGENT_STATE: &str = "running";
 /// A stopped task the guidance continues waits to run again on it.
 const CONTINUING_STATE: &str = "queued";
+const MAX_RECONCILE_IDS: usize = 256;
+const MAX_RECONCILE_ID_BYTES: usize = 256;
+const INVALID_RECONCILE_IDS: &str = "have must contain at most 256 ids of at most 256 bytes each";
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -174,6 +179,30 @@ struct TranscriptPage {
     total: usize,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReconcileRequest {
+    #[serde(default)]
+    snapshot_id: Option<CaudraId>,
+    #[serde(default)]
+    have: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChildTranscriptPage {
+    #[serde(flatten)]
+    page: TranscriptPage,
+    snapshot_id: Option<CaudraId>,
+    snapshot_changed: bool,
+    stable_ids: bool,
+    start: usize,
+    end: usize,
+    saved: Vec<String>,
+    settled: Vec<String>,
+    finished: bool,
+}
+
 /// What a structured client hears when a running task's transcript saved.
 #[derive(Serialize)]
 #[serde(
@@ -192,6 +221,8 @@ struct TranscriptSaved<'a> {
 pub(crate) struct TranscriptSaves {
     parent: SessionId,
     told: HashMap<String, (Instant, u64)>,
+    sessions: bool,
+    snapshots: HashMap<String, CaudraId>,
 }
 
 impl TranscriptSaves {
@@ -199,7 +230,46 @@ impl TranscriptSaves {
         Self {
             parent,
             told: HashMap::new(),
+            sessions: false,
+            snapshots: HashMap::new(),
         }
+    }
+
+    pub(crate) fn child_sessions(&mut self) {
+        self.sessions = true;
+    }
+
+    pub(crate) fn observe_snapshots(
+        &mut self,
+        saves: &HashMap<String, TranscriptSave>,
+        snapshots: HashMap<String, CaudraId>,
+        now: Instant,
+    ) -> (Vec<Value>, Option<Instant>) {
+        if !self.sessions {
+            return self.observe(saves, now);
+        }
+        let rewritten: HashSet<_> = self
+            .snapshots
+            .iter()
+            .filter_map(|(invocation, snapshot)| {
+                (saves.contains_key(invocation) && snapshots.get(invocation) != Some(snapshot))
+                    .then_some(invocation.clone())
+            })
+            .collect();
+        for invocation in &rewritten {
+            self.told.remove(invocation);
+        }
+        let (mut notices, due) = self.observe(saves, now);
+        for notice in &mut notices {
+            let invocation = notice["event"]["invocationId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            notice["event"]["snapshotId"] = json!(snapshots.get(&invocation));
+            notice["event"]["rewritten"] = json!(rewritten.contains(&invocation));
+        }
+        self.snapshots = snapshots;
+        (notices, due)
     }
 
     /// The `_caudra/event` params `saves` call for at `now`, and when the
@@ -297,12 +367,69 @@ impl Server {
         let cwd = state.cwd.clone();
         let storage = state.owner.storage().clone();
         let outbound = state.outbound.clone();
+        let sessions = state.child_tier == ChildTier::Sessions;
+        let reconciliation = if sessions {
+            match parse_params::<ReconcileRequest>(raw) {
+                Ok(options)
+                    if options.have.len() <= MAX_RECONCILE_IDS
+                        && options
+                            .have
+                            .iter()
+                            .all(|id| id.len() <= MAX_RECONCILE_ID_BYTES) =>
+                {
+                    options
+                }
+                Ok(_) => return self.respond(caller, Err(invalid_params(INVALID_RECONCILE_IDS))),
+                Err(error) => return self.respond(caller, Err(error)),
+            }
+        } else {
+            ReconcileRequest::default()
+        };
+        let session = state.owner.session().id();
         smol::spawn(async move {
             let result = async {
                 let card = background
                     .status_async(&request.task_id)
                     .await
                     .map_err(|_| unknown_task(&request.task_id))?;
+                if sessions {
+                    let finished = !card.active();
+                    let messages = background
+                        .transcript_with_identity(&card.invocation_id)
+                        .await
+                        .map_err(|error| internal(&error))?
+                        .unwrap_or_default();
+                    return smol::unblock(move || {
+                        let page = child_transcript_page(
+                            &registry,
+                            messages,
+                            &request,
+                            &reconciliation,
+                            &cwd,
+                            &storage,
+                            session,
+                        )?;
+                        ext_response(&ChildTranscriptPage {
+                            page: TranscriptPage {
+                                task_id: card.task_id,
+                                invocation_id: card.invocation_id,
+                                updates: page.updates,
+                                next_cursor: page.span.next_cursor(),
+                                prev_cursor: page.span.prev_cursor(),
+                                total: page.span.total,
+                            },
+                            snapshot_id: page.snapshot_id,
+                            snapshot_changed: page.snapshot_changed,
+                            stable_ids: page.stable_ids,
+                            start: page.span.start,
+                            end: page.span.end,
+                            saved: page.saved,
+                            settled: page.settled,
+                            finished,
+                        })
+                    })
+                    .await;
+                }
                 let messages = background
                     .transcript(&card.invocation_id)
                     .await
@@ -359,14 +486,129 @@ fn transcript_page(
     Ok((updates, span))
 }
 
+struct Reconciled {
+    updates: Vec<SessionUpdate>,
+    span: PageSpan,
+    snapshot_id: Option<CaudraId>,
+    snapshot_changed: bool,
+    stable_ids: bool,
+    saved: Vec<String>,
+    settled: Vec<String>,
+}
+
+fn child_transcript_page(
+    registry: &ToolRegistry,
+    mut messages: Vec<TranscriptMessage>,
+    request: &TranscriptRequest,
+    options: &ReconcileRequest,
+    cwd: &Path,
+    storage: &StateDir,
+    session: CaudraId,
+) -> Result<Reconciled, AcpError> {
+    let snapshot_id = transcript::snapshot(&messages);
+    let stable_ids = messages
+        .iter()
+        .all(|message| message.caudra_identity.is_some());
+    let snapshot_changed = options.snapshot_id.is_some() && options.snapshot_id != snapshot_id;
+    let span = if snapshot_changed {
+        PageSpan {
+            start: 0,
+            end: 0,
+            total: messages.len(),
+        }
+    } else {
+        PageSpan::of(request, messages.len())?
+    };
+    let mut known_messages = HashSet::new();
+    let mut known_calls = HashSet::new();
+    let mut terminal_calls = HashSet::new();
+    for message in &messages {
+        if let Some(identity) = &message.caudra_identity {
+            known_messages.insert(identity.id.to_string());
+        }
+        for block in &message.message.content {
+            match block {
+                ContentBlock::ToolUse { id, .. } => {
+                    known_calls.insert(id.clone());
+                }
+                ContentBlock::ToolResult { tool_use_id, .. } => {
+                    known_calls.insert(tool_use_id.clone());
+                    terminal_calls.insert(tool_use_id.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    let saved = options
+        .have
+        .iter()
+        .filter(|id| {
+            let owner = id
+                .split_once(translate::THOUGHT_ID_INFIX)
+                .map_or(id.as_str(), |(owner, _)| owner);
+            known_messages.contains(owner) || known_calls.contains(*id)
+        })
+        .cloned()
+        .collect();
+    let settled = options
+        .have
+        .iter()
+        .filter(|id| terminal_calls.contains(*id))
+        .cloned()
+        .collect();
+    messages.truncate(span.end);
+    let history = transcript::history(messages);
+    let mut updates = translate::replay_history_indexed(
+        registry,
+        &history,
+        cwd,
+        paths::home().as_deref(),
+        Some(&MediaStore::new(storage)),
+        span.start,
+        true,
+    );
+    if updates.iter().any(|update| {
+        matches!(
+            update,
+            SessionUpdate::ToolCall(_) | SessionUpdate::ToolCallUpdate(_)
+        )
+    }) {
+        let stored = restore::read_history_from(storage, session)?;
+        structured::replay(
+            &mut updates,
+            &stored.outputs,
+            &stored.records,
+            &history,
+            registry,
+            &structured::policy(cwd),
+        );
+        structured::structured_replay(&mut updates);
+    }
+    for update in &mut updates {
+        structured::extend(update, json!({ META_SUBAGENT_ID: request.task_id }));
+    }
+    Ok(Reconciled {
+        updates,
+        span,
+        snapshot_id,
+        snapshot_changed,
+        stable_ids,
+        saved,
+        settled,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::ops::Range;
 
     use agent_client_protocol_schema::v1::ErrorCode;
     use caudra_agent::session::control::{ContinuationOutcome, TaskGuideReceipt};
+    use caudra_agent::{StoredSession, ToolOutput};
     use caudra_providers::{ContentBlock, Role};
     use caudra_storage::background::{JobKind, JobOwner};
+    use caudra_storage::tool_calls::Provenance;
+    use caudra_storage::tool_ledger::ToolOutcome;
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -392,6 +634,231 @@ mod tests {
     const CONTINUED_CALL: &str = "continued-call";
     const MODE: &str = "build";
     const MAX_GUIDANCE_BYTES: usize = 128 * 1024;
+    const STORED_MODEL: &str = "test/model";
+    const STORED_CWD: &str = "/project";
+    const STORED_TOOL: &str = "file_read";
+    const STORED_DURATION: u64 = 42;
+
+    #[test_case(false; "current_ids")]
+    #[test_case(true; "legacy_ids_explicitly_unstable")]
+    fn child_pages_keep_ids_and_replay_parent_structured_fields(legacy: bool) {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().into());
+        let mut stored = StoredSession::new(STORED_MODEL, STORED_CWD);
+        stored.insert_tool_output(CALL.into(), ToolOutput::Plain(REPLY.into()));
+        stored.amend_tool_record(CALL, |record| {
+            record.duration_ms = Some(STORED_DURATION);
+            record.outcome = Some(ToolOutcome::Cancelled);
+            record.adopt(true);
+        });
+        stored.save(&storage).unwrap();
+        let mut history = History::default();
+        let id = CaudraId::generate();
+        history.push_in(
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: CALL.into(),
+                    name: STORED_TOOL.into(),
+                    input: json!({}),
+                    thought_signature: None,
+                }],
+                ..Message::default()
+            },
+            id,
+        );
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: CALL.into(),
+                content: REPLY.into(),
+                is_error: true,
+                output_ref: None,
+            }],
+            ..Message::default()
+        });
+        let messages = if legacy {
+            serde_json::from_value(serde_json::to_value(history.as_slice()).unwrap()).unwrap()
+        } else {
+            transcript::encode(history.active_items()).unwrap()
+        };
+        let request = TranscriptRequest {
+            session_id: SessionId::from(stored.id.to_string()),
+            task_id: TASK.into(),
+            cursor: None,
+            from: None,
+        };
+        let options = ReconcileRequest {
+            snapshot_id: None,
+            have: vec![id.to_string(), CALL.into()],
+        };
+        let page = child_transcript_page(
+            &ToolRegistry::default(),
+            messages,
+            &request,
+            &options,
+            Path::new(STORED_CWD),
+            &storage,
+            stored.id,
+        )
+        .unwrap();
+        assert_eq!(page.stable_ids, !legacy);
+        assert_eq!(page.snapshot_id.is_some(), !legacy);
+        assert!(page.saved.contains(&CALL.to_owned()));
+        assert_eq!(page.settled, [CALL.to_owned()]);
+        assert_eq!(page.saved.contains(&id.to_string()), !legacy);
+        let updates = serde_json::to_value(page.updates).unwrap();
+        let done = updates
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|update| update["sessionUpdate"] == "tool_call_update")
+            .unwrap();
+        let fields = &done["_meta"][translate::META_NAMESPACE];
+        assert_eq!(fields["durationMs"], STORED_DURATION);
+        assert_eq!(fields["outcome"], json!(ToolOutcome::Cancelled));
+        assert_eq!(fields["provenance"], json!(Provenance::Adopted));
+        assert_eq!(fields["revised"], true);
+        assert!(fields["card"].is_object());
+        assert!(fields["output"].is_object());
+    }
+
+    #[test_case(false; "read_from_end_matches_ids_outside_page")]
+    #[test_case(true; "stale_snapshot_refused_before_cursor_validation")]
+    fn child_pages_anchor_live_ids_against_the_whole_snapshot(stale: bool) {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().into());
+        let mut history = History::default();
+        let first = CaudraId::generate();
+        history.push_in(Message::user(GUIDANCE.into()), first);
+        for _ in 0..TRANSCRIPT_PAGE_MESSAGES {
+            history.push(Message::user(REPLY.into()));
+        }
+        let messages = transcript::encode(history.active_items()).unwrap();
+        let snapshot = transcript::snapshot(&messages).unwrap();
+        let request = TranscriptRequest {
+            session_id: SessionId::from(FIXTURE_SESSION_ID),
+            task_id: TASK.into(),
+            cursor: stale.then_some(usize::MAX),
+            from: (!stale).then_some(ReadFrom::End),
+        };
+        let options = ReconcileRequest {
+            snapshot_id: Some(if stale {
+                CaudraId::generate()
+            } else {
+                snapshot
+            }),
+            have: vec![first.to_string(), CALL.into()],
+        };
+        let page = child_transcript_page(
+            &ToolRegistry::default(),
+            messages,
+            &request,
+            &options,
+            Path::new(STORED_CWD),
+            &storage,
+            CaudraId::generate(),
+        )
+        .unwrap();
+        assert_eq!(page.snapshot_changed, stale);
+        assert_eq!(page.snapshot_id, Some(snapshot));
+        assert_eq!(page.saved, [first.to_string()]);
+        if stale {
+            assert!(page.updates.is_empty());
+        } else {
+            assert_eq!(page.span.start, TRANSCRIPT_PAGE_MESSAGES);
+            let update = serde_json::to_value(&page.updates[0]).unwrap();
+            assert_eq!(
+                update["_meta"][translate::META_NAMESPACE][translate::MESSAGE_INDEX],
+                TRANSCRIPT_PAGE_MESSAGES
+            );
+            assert_ne!(update["messageId"], first.to_string());
+        }
+    }
+
+    #[test_case(STORED_TOOL; "creation_does_not_supersede_a_later_live_terminal")]
+    fn saved_call_membership_is_distinct_from_terminal_membership(tool: &str) {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().into());
+        let mut stored = StoredSession::new(STORED_MODEL, STORED_CWD);
+        stored.save(&storage).unwrap();
+        let id = CaudraId::generate();
+        let mut history = History::default();
+        history.push_in(
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: CALL.into(),
+                    name: tool.into(),
+                    input: json!({}),
+                    thought_signature: None,
+                }],
+                ..Message::default()
+            },
+            id,
+        );
+        let request = TranscriptRequest {
+            session_id: SessionId::from(stored.id.to_string()),
+            task_id: TASK.into(),
+            cursor: None,
+            from: None,
+        };
+        let options = ReconcileRequest {
+            snapshot_id: None,
+            have: vec![CALL.into(), id.to_string()],
+        };
+        let page = child_transcript_page(
+            &ToolRegistry::default(),
+            transcript::encode(history.active_items()).unwrap(),
+            &request,
+            &options,
+            Path::new(STORED_CWD),
+            &storage,
+            stored.id,
+        )
+        .unwrap();
+        assert_eq!(page.saved, options.have);
+        assert!(page.settled.is_empty());
+        let call = serde_json::to_value(&page.updates[0]).unwrap();
+        assert_eq!(
+            call["_meta"][translate::META_NAMESPACE][translate::MESSAGE_ID],
+            id.to_string()
+        );
+    }
+
+    #[test_case(false; "append_is_throttled")]
+    #[test_case(true; "rewrite_is_immediate")]
+    fn child_snapshot_rewrites_bypass_the_save_notice_interval(rewritten: bool) {
+        let now = Instant::now();
+        let old = CaudraId::generate();
+        let next = if rewritten { CaudraId::generate() } else { old };
+        let mut saves = HashMap::from([(
+            INVOCATION.to_owned(),
+            TranscriptSave {
+                task_id: TASK.into(),
+                saves: 1,
+                messages: 1,
+                ended: false,
+            },
+        )]);
+        let mut notices = TranscriptSaves::new(SessionId::from(FIXTURE_SESSION_ID));
+        notices.child_sessions();
+        assert_eq!(
+            notices
+                .observe_snapshots(&saves, HashMap::from([(INVOCATION.to_owned(), old)]), now)
+                .0
+                .len(),
+            1
+        );
+        saves.get_mut(INVOCATION).unwrap().saves += 1;
+        let (sent, _) =
+            notices.observe_snapshots(&saves, HashMap::from([(INVOCATION.to_owned(), next)]), now);
+        assert_eq!(sent.len(), usize::from(rewritten));
+        if rewritten {
+            assert_eq!(sent[0]["event"]["snapshotId"], next.to_string());
+            assert_eq!(sent[0]["event"]["rewritten"], true);
+        }
+    }
 
     fn request(method: &str, params: Value) -> Value {
         json!({"jsonrpc": "2.0", "id": PROMPT_ID, "method": method, "params": params})

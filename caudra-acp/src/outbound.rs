@@ -232,6 +232,8 @@ struct Member {
     /// The subagents still running this connection was never introduced
     /// to, which it is shown nothing of.
     strangers: HashSet<String>,
+    waiting_children: HashSet<String>,
+    child_calls: HashMap<String, HashSet<String>>,
     during_replay: Option<DuringReplay>,
     boundary: bool,
     /// The session's event sequence when this connection's last stored replay began. A
@@ -277,6 +279,8 @@ impl Member {
             controller,
             loaded_through: None,
             strangers: HashSet::new(),
+            waiting_children: HashSet::new(),
+            child_calls: HashMap::new(),
             during_replay: None,
             boundary: false,
             replayed_at: None,
@@ -295,10 +299,9 @@ impl Member {
                 .filter_map(|entry| {
                     let keep = !succeeded
                         || (!entry.replayed
-                            && entry
-                                .subagent
-                                .as_deref()
-                                .is_none_or(|child| self.knows(child)));
+                            && entry.subagent.as_deref().is_none_or(|child| {
+                                self.knows(child) && !self.waiting_children.contains(child)
+                            }));
                     keep.then_some(entry.line)
                 })
                 .collect::<Vec<_>>();
@@ -361,6 +364,7 @@ struct Unshown<'a> {
 
 #[derive(Default)]
 struct Audience {
+    session_children: HashSet<String>,
     outputs: OutputCache,
     members: BTreeMap<ConnectionId, Member>,
     attachments: usize,
@@ -497,6 +501,8 @@ impl Audience {
         };
         member.loaded_through = loaded_through;
         member.strangers = strangers;
+        member.waiting_children = self.session_children.clone();
+        member.child_calls.clear();
         for ask in self.asks.values() {
             if let Ask::Open {
                 sent_to, subagent, ..
@@ -1482,9 +1488,90 @@ impl Outbound {
         update: SessionUpdate,
         meta: Option<Meta>,
     ) {
-        self.send_of_run(sid, None, update, meta, Some(subagent), |_, member| {
+        let mut audience = locked(&self.0);
+        if let SessionUpdate::ToolCall(call) = &update
+            && !call
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get(crate::translate::META_NAMESPACE))
+                .and_then(|meta| meta.get(structured::PLAIN_ONLY))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            for member in audience.members.values_mut() {
+                if member.knows(subagent)
+                    && !member.waiting_children.contains(subagent)
+                    && let Some(calls) = member.child_calls.get_mut(subagent)
+                {
+                    calls.insert(call.tool_call_id.to_string());
+                }
+            }
+        }
+        let call = match &update {
+            SessionUpdate::ToolCallUpdate(call) => Some(call.tool_call_id.to_string()),
+            _ => None,
+        };
+        let Some(line) = frame(session_notification(sid, update, meta)) else {
+            return;
+        };
+        let unshown = audience.deliver_transcript(&line, false, Some(subagent), |_, member| {
             member.knows(subagent)
+                && !member.waiting_children.contains(subagent)
+                && call.as_ref().is_none_or(|call| {
+                    member
+                        .child_calls
+                        .get(subagent)
+                        .is_none_or(|calls| calls.contains(call))
+                })
         });
+        audience.tell_unshown(sid, &unshown);
+    }
+
+    pub(crate) fn sessions_child_started(&self, subagent: &str) {
+        locked(&self.0).session_children.insert(subagent.to_owned());
+    }
+
+    pub(crate) fn subagent_notice(&self, subagent: &str, method: &str, params: Value) {
+        let call = params
+            .get("event")
+            .and_then(|event| event.get("toolCallId").or_else(|| event.get("id")))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let Some(line) = frame(Notification {
+            method: Arc::from(method),
+            params: Some(params),
+        }) else {
+            return;
+        };
+        locked(&self.0).deliver_transcript(&line, false, Some(subagent), |_, member| {
+            member.knows(subagent)
+                && !member.waiting_children.contains(subagent)
+                && call.as_ref().is_none_or(|call| {
+                    member
+                        .child_calls
+                        .get(subagent)
+                        .is_none_or(|calls| calls.contains(call))
+                })
+        });
+    }
+
+    pub(crate) fn sessions_message_started(&self, subagent: &str) {
+        for member in locked(&self.0).members.values_mut() {
+            if member.waiting_children.remove(subagent) {
+                member
+                    .child_calls
+                    .insert(subagent.to_owned(), HashSet::new());
+            }
+        }
+    }
+
+    pub(crate) fn sessions_child_ended(&self, subagent: &str) {
+        let mut audience = locked(&self.0);
+        audience.session_children.remove(subagent);
+        for member in audience.members.values_mut() {
+            member.waiting_children.remove(subagent);
+            member.child_calls.remove(subagent);
+        }
     }
 
     /// Sends `update`, which changes what the open requests `asks` show, as
@@ -1850,6 +1937,7 @@ impl Outbound {
 /// renders it and still reads could be, which nobody can answer.
 fn admit(audience: &mut Audience, id: ConnectionId, mut member: Member) -> Vec<i64> {
     member.strangers = audience.unkept_children();
+    member.waiting_children = audience.session_children.clone();
     audience.joined = true;
     let Audience {
         members,

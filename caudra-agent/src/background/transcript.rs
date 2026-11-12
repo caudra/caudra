@@ -1,0 +1,203 @@
+use std::collections::BTreeMap;
+
+use caudra_providers::{DocumentSource, HistoryItem, Message, ReasoningSource, project_messages};
+use caudra_storage::id::CaudraId;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::History;
+
+const IDENTITY_MISMATCH: &str = "task transcript message identities do not match its history";
+const IDENTITY_FIELD: &str = "caudra_identity";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct MessageIdentity {
+    pub id: CaudraId,
+    pub generation: CaudraId,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct TranscriptMessage {
+    #[serde(flatten)]
+    pub message: Message,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caudra_identity: Option<MessageIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caudra_reasoning_source: Option<ReasoningSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caudra_documents: Vec<DocumentSource>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub caudra_tool_documents: BTreeMap<String, Vec<DocumentSource>>,
+}
+
+pub fn encode(items: &[HistoryItem]) -> Result<Vec<TranscriptMessage>, String> {
+    let generation = CaudraId::generate();
+    let messages = project_messages(items).map_err(|error| error.to_string())?;
+    let ids: Vec<_> = items
+        .chunk_by(|left, right| left.group_id == right.group_id)
+        .map(|group| group[0].group_id)
+        .collect();
+    if messages.len() != ids.len() {
+        return Err(IDENTITY_MISMATCH.into());
+    }
+    Ok(messages
+        .into_iter()
+        .zip(ids)
+        .map(|(message, id)| TranscriptMessage {
+            caudra_reasoning_source: message.reasoning_source.clone(),
+            caudra_documents: message.documents.clone(),
+            caudra_tool_documents: message.tool_result_documents.clone(),
+            message,
+            caudra_identity: Some(MessageIdentity { id, generation }),
+        })
+        .collect())
+}
+
+pub fn history(messages: Vec<TranscriptMessage>) -> History {
+    let mut history = History::default();
+    for mut message in messages {
+        message.message.reasoning_source = message.caudra_reasoning_source;
+        message.message.documents = message.caudra_documents;
+        message.message.tool_result_documents = message.caudra_tool_documents;
+        match message.caudra_identity {
+            Some(identity) => history.push_in(message.message, identity.id),
+            None => history.push(message.message),
+        }
+    }
+    history
+}
+
+pub fn snapshot(messages: &[TranscriptMessage]) -> Option<CaudraId> {
+    let generation = messages.first()?.caudra_identity.as_ref()?.generation;
+    messages
+        .iter()
+        .all(|message| {
+            message
+                .caudra_identity
+                .as_ref()
+                .is_some_and(|identity| identity.generation == generation)
+        })
+        .then_some(generation)
+}
+
+pub(crate) fn retain_snapshot(
+    messages: &mut [TranscriptMessage],
+    previous: &[TranscriptMessage],
+) -> Result<(), serde_json::Error> {
+    let Some(generation) = snapshot(previous) else {
+        return Ok(());
+    };
+    if previous.len() > messages.len() {
+        return Ok(());
+    }
+    for (old, new) in previous.iter().zip(messages.iter()) {
+        if old.caudra_identity.as_ref().map(|identity| identity.id)
+            != new.caudra_identity.as_ref().map(|identity| identity.id)
+            || content(old)? != content(new)?
+        {
+            return Ok(());
+        }
+    }
+    for message in messages {
+        if let Some(identity) = &mut message.caudra_identity {
+            identity.generation = generation;
+        }
+    }
+    Ok(())
+}
+
+fn content(message: &TranscriptMessage) -> Result<Value, serde_json::Error> {
+    let mut value = serde_json::to_value(message)?;
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove(IDENTITY_FIELD);
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use caudra_providers::{ContentBlock, Message, Role};
+    use caudra_storage::id::CaudraId;
+    use serde_json::json;
+    use test_case::test_case;
+
+    use super::{TranscriptMessage, encode, history, retain_snapshot, snapshot};
+    use crate::History;
+
+    const PROMPT: &str = "inspect the child";
+    const ANSWER: &str = "checked";
+    const CALL: &str = "child-call";
+    const TOOL: &str = "file_read";
+
+    #[test_case(false, false; "append_preserves_snapshot")]
+    #[test_case(true, false; "rewrite_changes_snapshot")]
+    #[test_case(true, true; "changed_content_under_same_id_changes_snapshot")]
+    fn snapshots_distinguish_appends_from_rewrites(rewrite: bool, same_id: bool) {
+        let mut source = History::default();
+        source.push(Message::user(PROMPT.into()));
+        let id = source.active_items()[0].group_id;
+        let previous = encode(source.active_items()).unwrap();
+        if rewrite {
+            source.truncate(0);
+        }
+        if same_id {
+            source.push_in(Message::user(ANSWER.into()), id);
+        } else {
+            source.push(Message::user(ANSWER.into()));
+        }
+        let mut current = encode(source.active_items()).unwrap();
+        retain_snapshot(&mut current, &previous).unwrap();
+        assert_eq!(snapshot(&current) == snapshot(&previous), !rewrite);
+    }
+
+    #[test_case(false; "current_transcript")]
+    #[test_case(true; "legacy_reader")]
+    fn task_transcript_keeps_announced_message_and_call_ids(legacy: bool) {
+        let prompt = CaudraId::generate();
+        let assistant = CaudraId::generate();
+        let mut original = History::default();
+        original.push_in(Message::user(PROMPT.into()), prompt);
+        let mut answer = Message::user(ANSWER.into());
+        answer.role = Role::Assistant;
+        answer.content.push(ContentBlock::ToolUse {
+            id: CALL.into(),
+            name: TOOL.into(),
+            input: json!({}),
+            thought_signature: None,
+        });
+        original.push_in(answer, assistant);
+        let encoded = encode(original.active_items()).unwrap();
+        let generation = encoded[0].caudra_identity.as_ref().unwrap().generation;
+        let saved = serde_json::to_string(&encoded).unwrap();
+        if legacy {
+            let messages: Vec<Message> = serde_json::from_str(&saved).unwrap();
+            assert_eq!(
+                serde_json::to_value(messages).unwrap(),
+                serde_json::to_value(original.as_slice()).unwrap()
+            );
+        } else {
+            let messages: Vec<TranscriptMessage> = serde_json::from_str(&saved).unwrap();
+            assert!(
+                messages.iter().all(
+                    |message| message.caudra_identity.as_ref().unwrap().generation == generation
+                )
+            );
+            let restored = history(messages);
+            assert_eq!(restored.active_items()[0].group_id, prompt);
+            assert_eq!(restored.active_items()[1].group_id, assistant);
+            assert_eq!(
+                serde_json::to_value(restored.as_slice()).unwrap(),
+                serde_json::to_value(original.as_slice()).unwrap()
+            );
+        }
+    }
+
+    #[test_case(PROMPT; "prompt")]
+    #[test_case(ANSWER; "answer")]
+    fn old_task_transcripts_have_no_stable_identity(text: &str) {
+        let saved = serde_json::to_string(&vec![Message::user(text.into())]).unwrap();
+        let messages: Vec<TranscriptMessage> = serde_json::from_str(&saved).unwrap();
+        assert!(messages[0].caudra_identity.is_none());
+        assert_eq!(history(messages).as_slice()[0].user_text(), Some(text));
+    }
+}

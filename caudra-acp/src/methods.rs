@@ -14,7 +14,7 @@ use caudra_providers::model::Model;
 use caudra_storage::sessions::PermissionMode;
 use serde_json::{Value, json};
 
-use crate::child_work::META_CHILD_WORK;
+use crate::child_work::{META_CHILD_SESSIONS, META_CHILD_WORK};
 use crate::session::SessionState;
 use crate::translate::META_NAMESPACE;
 use crate::turn::META_STEERING;
@@ -199,6 +199,18 @@ pub fn initialize_response(
         .auth_methods(vec![auth_method])
         .agent_info(Implementation::new(AGENT_NAME, VERSION).title(AGENT_TITLE.to_owned()))
         .meta(Meta::from_iter([(META_NAMESPACE.to_owned(), catalog)]))
+}
+
+pub(crate) fn advertise_child_sessions(response: &mut InitializeResponse) {
+    if let Some(extensions) = response
+        .agent_capabilities
+        .meta
+        .as_mut()
+        .and_then(|meta| meta.get_mut(META_NAMESPACE))
+        .and_then(Value::as_object_mut)
+    {
+        extensions.insert(META_CHILD_SESSIONS.into(), true.into());
+    }
 }
 
 pub fn mode_state(current: &str) -> SessionModeState {

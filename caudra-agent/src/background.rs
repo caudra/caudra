@@ -1,3 +1,5 @@
+pub mod transcript;
+
 #[cfg(test)]
 use std::cell::Cell;
 use std::cmp::Reverse;
@@ -39,6 +41,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use smol::Timer;
 use tracing::{info, warn};
+
+use self::transcript::{MessageIdentity, TranscriptMessage};
 
 use crate::{
     AgentEvent, AgentInput, CancelToken, CancelTrigger, CommitRef, Envelope, EventSender,
@@ -301,6 +305,7 @@ struct State {
     checkpoints: HashMap<String, HeldCheckpoint>,
     /// The latest transcript each resident or recent invocation committed.
     transcript_saves: HashMap<String, TranscriptSave>,
+    transcript_snapshots: HashMap<String, CaudraId>,
     steering: Option<SharedSteering>,
     #[cfg(test)]
     permits: Option<Arc<Semaphore>>,
@@ -825,6 +830,7 @@ impl BackgroundTasks {
                 terminals: HashMap::new(),
                 checkpoints: HashMap::new(),
                 transcript_saves: HashMap::new(),
+                transcript_snapshots: HashMap::new(),
                 steering: None,
                 #[cfg(test)]
                 permits: None,
@@ -1069,6 +1075,7 @@ impl BackgroundTasks {
             records,
             recent,
             transcript_saves,
+            transcript_snapshots,
             ..
         } = &mut *state;
         transcript_saves.retain(|invocation, _| {
@@ -1077,6 +1084,7 @@ impl BackgroundTasks {
                     .iter()
                     .any(|record| &record.invocation_id == invocation)
         });
+        transcript_snapshots.retain(|invocation, _| transcript_saves.contains_key(invocation));
         state.jobs.retain(|_, job| !job.is_finished());
         failure.map_or(Ok(()), Err)
     }
@@ -1134,6 +1142,24 @@ impl BackgroundTasks {
             let retry = RuntimeRetry::new(None, &|| false);
             let db = SessionDatabase::runtime(&dir, &retry).map_err(|error| error.to_string())?;
             load_transcript(&db, session, &invocation_id, &retry)
+        })
+        .await
+    }
+
+    pub async fn transcript_with_identity(
+        &self,
+        invocation_id: &str,
+    ) -> Result<Option<Vec<transcript::TranscriptMessage>>, String> {
+        let dir = self.0.dir.clone();
+        let session = self.0.session;
+        let invocation_id = invocation_id.to_owned();
+        smol::unblock(move || {
+            let retry = RuntimeRetry::new(None, &|| false);
+            let db = SessionDatabase::runtime(&dir, &retry).map_err(|error| error.to_string())?;
+            db.background_transcript_runtime(session, &invocation_id, &retry)
+                .map_err(|error| error.to_string())?
+                .map(|text| serde_json::from_str(&text).map_err(|error| error.to_string()))
+                .transpose()
         })
         .await
     }
@@ -1273,7 +1299,7 @@ impl BackgroundTasks {
                 .map(|(record, _, transcript, _)| (record, transcript))
                 .collect::<Vec<_>>();
             let saved = save_records(&dir, session, &rows);
-            (unwritable, saved.map(|()| saves))
+            (unwritable, saved.map(|snapshots| (saves, snapshots)))
         })
         .await;
         {
@@ -1283,11 +1309,11 @@ impl BackgroundTasks {
             }
         }
         match saved {
-            Ok(saves) => self.adopt_saved(
-                saves
-                    .into_iter()
-                    .map(|(record, items, _, messages)| (record, Some(items), Some(messages))),
-            ),
+            Ok((saves, snapshots)) => self.adopt_saved(saves.into_iter().zip(snapshots).map(
+                |((record, items, _, messages), snapshot)| {
+                    (record, Some(items), Some(messages), snapshot)
+                },
+            )),
             Err(error) => warn!(%session, %error, "task checkpoints kept for the next write"),
         }
     }
@@ -1298,15 +1324,32 @@ impl BackgroundTasks {
     /// latest [`TranscriptSave`], ended once its record is.
     fn adopt_saved(
         &self,
-        saved: impl IntoIterator<Item = (TaskRecord, Option<Arc<Vec<HistoryItem>>>, Option<usize>)>,
+        saved: impl IntoIterator<
+            Item = (
+                TaskRecord,
+                Option<Arc<Vec<HistoryItem>>>,
+                Option<usize>,
+                Option<CaudraId>,
+            ),
+        >,
     ) {
         {
             let mut state = self.lock();
-            for (record, written, messages) in saved {
+            for (record, written, messages, snapshot) in saved {
                 if let Some(written) = written {
                     forget_checkpoint(&mut state, &record.invocation_id, &written);
                 }
                 if let Some(messages) = messages {
+                    match snapshot {
+                        Some(snapshot) => {
+                            state
+                                .transcript_snapshots
+                                .insert(record.invocation_id.clone(), snapshot);
+                        }
+                        None => {
+                            state.transcript_snapshots.remove(&record.invocation_id);
+                        }
+                    }
                     let save = state
                         .transcript_saves
                         .entry(record.invocation_id.clone())
@@ -1333,6 +1376,14 @@ impl BackgroundTasks {
     /// invocation.
     pub fn transcript_saves(&self) -> HashMap<String, TranscriptSave> {
         self.lock().transcript_saves.clone()
+    }
+
+    pub fn transcript_state(&self) -> (HashMap<String, TranscriptSave>, HashMap<String, CaudraId>) {
+        let state = self.lock();
+        (
+            state.transcript_saves.clone(),
+            state.transcript_snapshots.clone(),
+        )
     }
 
     /// Saves `record`. A save that keeps its transcript writes the one held
@@ -1366,7 +1417,7 @@ impl BackgroundTasks {
         let session = self.0.session;
         #[cfg(test)]
         let save_checked = self.lock().save_checked.clone();
-        let (saved, held, messages) = smol::unblock(move || {
+        let (saved, held, messages, snapshot) = smol::unblock(move || {
             let (transcript, messages) = match transcript {
                 TranscriptWrite::Keep => held
                     .as_ref()
@@ -1399,6 +1450,8 @@ impl BackgroundTasks {
             let db = SessionDatabase::runtime(&dir, &retry).map_err(|error| {
                 SaveError::session(&format!("{stage} connection setup"), &error)
             })?;
+            let (transcript, snapshot) =
+                prepare_transcript(&db, session, &record.invocation_id, &transcript, &retry)?;
             #[cfg(test)]
             saving.set(true);
             db.save_background_task_runtime(session, &record, &transcript, &retry)
@@ -1408,10 +1461,10 @@ impl BackgroundTasks {
                 let _ = committed.send(());
                 let _ = resume.recv();
             }
-            Ok::<_, SaveError>((record, held, messages))
+            Ok::<_, SaveError>((record, held, messages, snapshot))
         })
         .await?;
-        self.adopt_saved([(saved, held, messages)]);
+        self.adopt_saved([(saved, held, messages, snapshot)]);
         Ok(())
     }
 
@@ -3286,6 +3339,7 @@ impl BackgroundTasks {
                 let checkpoints = smol::spawn({
                     let tasks = tasks.clone();
                     let invocation = driver_id.clone();
+                    let mirror = Arc::clone(&mirror);
                     async move { tasks.keep_checkpoint(&invocation, mirror, stopped).await }
                 });
                 #[cfg(not(test))]
@@ -3306,6 +3360,7 @@ impl BackgroundTasks {
                             outcome,
                             &reporter,
                             cancel.is_cancelled(),
+                            Some(&mirror),
                         )
                         .await
                 };
@@ -3388,6 +3443,7 @@ impl BackgroundTasks {
         mut outcome: TaskOutcome,
         reporter: &TaskReporter,
         cancelled: bool,
+        mirror: Option<&SharedHistory>,
     ) -> Result<(), String> {
         let guidance = self.lock().guidance.remove(invocation);
         outcome.undelivered_guidance = guidance.map(Guidance::unread).unwrap_or_default();
@@ -3420,11 +3476,25 @@ impl BackgroundTasks {
         let terminal = outcome_text(&value);
         let max_stored = self.max_stored_transcript();
         let invocation_id = invocation.to_owned();
+        let stamped = mirror.map(|mirror| {
+            let snapshot = mirror.load();
+            transcript::encode(&snapshot.messages)
+        });
         let (value, output, (transcript, saved)) = smol::unblock(move || {
             let output = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
-            let transcript = match messages.map(|messages| {
-                serde_json::to_string(&*messages).map(|text| (text, messages.len()))
-            }) {
+            let serialized = match stamped {
+                Some(stamped) => Some(stamped.and_then(|messages| {
+                    serde_json::to_string(&messages)
+                        .map(|text| (text, messages.len()))
+                        .map_err(|error| error.to_string())
+                })),
+                None => messages.map(|messages| {
+                    serde_json::to_string(&*messages)
+                        .map(|text| (text, messages.len()))
+                        .map_err(|error| error.to_string())
+                }),
+            };
+            let transcript = match serialized {
                 None => (TranscriptWrite::Keep, None),
                 Some(Ok((text, count))) => fit_transcript(&text, max_stored, &invocation_id)
                     .map_or((TranscriptWrite::Remove, Some(0)), |stored| {
@@ -3802,14 +3872,36 @@ fn close_checkpoint_calls(
     retry: &RuntimeRetry<'_>,
     max_stored: usize,
 ) -> Result<(Vec<Message>, Vec<DanglingCall>, TranscriptWrite), String> {
-    let Some(mut messages) = load_transcript(db, session, &record.invocation_id, retry)? else {
+    let Some(text) = db
+        .background_transcript_runtime(session, &record.invocation_id, retry)
+        .map_err(|error| error.to_string())?
+    else {
         return Ok((Vec::new(), Vec::new(), TranscriptWrite::Keep));
     };
+    let mut saved: Vec<TranscriptMessage> =
+        serde_json::from_str(&text).map_err(|error| error.to_string())?;
+    let mut messages = saved
+        .iter()
+        .map(|message| message.message.clone())
+        .collect::<Vec<_>>();
     let dangling = restart::close_interrupted_calls(&mut messages, restored);
     let write = if dangling.is_empty() {
         TranscriptWrite::Keep
     } else {
-        let text = serde_json::to_string(&messages).map_err(|error| error.to_string())?;
+        let generation = transcript::snapshot(&saved).unwrap_or_else(CaudraId::generate);
+        for message in messages.iter().skip(saved.len()) {
+            saved.push(TranscriptMessage {
+                message: message.clone(),
+                caudra_identity: Some(MessageIdentity {
+                    id: CaudraId::generate(),
+                    generation,
+                }),
+                caudra_reasoning_source: None,
+                caudra_documents: Vec::new(),
+                caudra_tool_documents: BTreeMap::new(),
+            });
+        }
+        let text = serde_json::to_string(&saved).map_err(|error| error.to_string())?;
         fit_transcript(&text, max_stored, &record.invocation_id)
             .map_or(TranscriptWrite::Remove, TranscriptWrite::Save)
     };
@@ -3823,13 +3915,11 @@ fn checkpoint(
     items: &[HistoryItem],
     max_stored: usize,
 ) -> Option<(TranscriptWrite, usize)> {
-    let (history, messages) = match project_messages(items)
-        .map_err(|error| error.to_string())
-        .and_then(|messages| {
-            serde_json::to_string(&messages)
-                .map(|history| (history, messages.len()))
-                .map_err(|error| error.to_string())
-        }) {
+    let (history, messages) = match transcript::encode(items).and_then(|messages| {
+        serde_json::to_string(&messages)
+            .map(|history| (history, messages.len()))
+            .map_err(|error| error.to_string())
+    }) {
         Ok(projected) => projected,
         Err(error) => {
             warn!(invocation, %error, "task checkpoint skipped: transcript unreadable");
@@ -3865,12 +3955,61 @@ fn save_records(
     dir: &StateDir,
     session: CaudraId,
     rows: &[(&TaskRecord, &TranscriptWrite)],
-) -> Result<(), SessionError> {
+) -> Result<Vec<Option<CaudraId>>, SaveError> {
     if rows.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let retry = RuntimeRetry::new(None, &|| false);
-    SessionDatabase::runtime(dir, &retry)?.save_background_tasks_runtime(session, rows, &retry)
+    let db = SessionDatabase::runtime(dir, &retry)
+        .map_err(|error| SaveError::session(OUTCOME_SAVE, &error))?;
+    let prepared = rows
+        .iter()
+        .map(|(record, write)| {
+            prepare_transcript(&db, session, &record.invocation_id, write, &retry)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let rows = rows
+        .iter()
+        .zip(&prepared)
+        .map(|((record, _), (write, _))| (*record, write))
+        .collect::<Vec<_>>();
+    db.save_background_tasks_runtime(session, &rows, &retry)
+        .map_err(|error| SaveError::session(OUTCOME_SAVE, &error))?;
+    Ok(prepared.into_iter().map(|(_, snapshot)| snapshot).collect())
+}
+
+fn prepare_transcript(
+    db: &SessionDatabase,
+    session: CaudraId,
+    invocation: &str,
+    write: &TranscriptWrite,
+    retry: &RuntimeRetry<'_>,
+) -> Result<(TranscriptWrite, Option<CaudraId>), SaveError> {
+    let TranscriptWrite::Save(stored) = write else {
+        return Ok((write.clone(), None));
+    };
+    let previous = db
+        .background_transcript_runtime(session, invocation, retry)
+        .map_err(|error| SaveError::session(OUTCOME_SAVE, &error))?;
+    let prepared = || -> Result<_, String> {
+        let mut messages: Vec<transcript::TranscriptMessage> =
+            serde_json::from_str(&stored.text().map_err(|error| error.to_string())?)
+                .map_err(|error| error.to_string())?;
+        if let Some(previous) = previous {
+            let previous = serde_json::from_str::<Vec<transcript::TranscriptMessage>>(&previous)
+                .map_err(|error| error.to_string())?;
+            transcript::retain_snapshot(&mut messages, &previous)
+                .map_err(|error| error.to_string())?;
+        }
+        let snapshot = transcript::snapshot(&messages);
+        let text = serde_json::to_string(&messages).map_err(|error| error.to_string())?;
+        let stored = StoredTranscript::new(&text).map_err(|error| error.to_string())?;
+        Ok((TranscriptWrite::Save(stored), snapshot))
+    };
+    prepared().map_err(|message| SaveError {
+        message,
+        contention: false,
+    })
 }
 
 /// The stored form of `text`, or `None` with a warning when its row could not
@@ -5539,7 +5678,7 @@ mod tests {
             };
             fixture
                 .tasks
-                .finish(&fixture.ctx, INVOCATION, outcome, &reporter, false)
+                .finish(&fixture.ctx, INVOCATION, outcome, &reporter, false, None)
                 .await
                 .unwrap();
             fixture.tasks.settle(INVOCATION).await.unwrap();
@@ -7514,7 +7653,9 @@ mod tests {
             .unwrap()
             .background_transcript(fixture.session.id, invocation_id)
             .unwrap()
-            .map_or(Value::Null, |text| serde_json::from_str(&text).unwrap())
+            .map_or(Value::Null, |text| {
+                wire(&serde_json::from_str::<Vec<Message>>(&text).unwrap())
+            })
     }
 
     fn wire(messages: &[Message]) -> Value {

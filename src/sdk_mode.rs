@@ -3538,6 +3538,7 @@ impl EventPump {
             | AgentEvent::QuestionResolved { .. }
             | AgentEvent::MessageStarted { .. }
             | AgentEvent::UserExchangeAdmitted { .. }
+            | AgentEvent::ChildUserMessage { .. }
             | AgentEvent::UserDocumentsStored { .. }
             | AgentEvent::QueueItemConsumed { .. }
             | AgentEvent::QueueBatchConsumed { .. }

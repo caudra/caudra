@@ -33,7 +33,8 @@ use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::tools::native::skill::{self, SkillServe};
 use caudra_agent::types::{
     Abandonment, AgentEvent, Answerer, BACKGROUND_EVENT_RUN_ID, CompactOutcome, HOST_EVENT_RUN_ID,
-    LEARNING_EVENT_RUN_ID, MEMORY_EVENT_RUN_ID, WORKFLOW_EVENT_RUN_ID,
+    LEARNING_EVENT_RUN_ID, MEMORY_EVENT_RUN_ID, ToolDoneEvent, ToolStartEvent,
+    WORKFLOW_EVENT_RUN_ID,
 };
 use caudra_agent::{
     AgentInput, AgentMode, Envelope, History, ImageMediaType, ImageSource, McpPromptRef, Message,
@@ -594,8 +595,11 @@ impl SessionState {
         let background = self.owner.background();
         let ends = background
             .clone()
-            .filter(|_| self.child_tier == ChildTier::Vendor)
-            .map(|tasks| TaskEnds::new(tasks, self.id()));
+            .filter(|_| self.child_tier.vendor())
+            .map(|tasks| {
+                TaskEnds::new(tasks, self.id())
+                    .child_sessions(self.child_tier == ChildTier::Sessions)
+            });
         let source = self.pump_source();
         EventPump {
             events: self.owner.pump_events(),
@@ -1050,7 +1054,7 @@ impl EventPump {
             if let AgentEvent::AsideStep(_) = &event {
                 continue;
             }
-            if source.tab {
+            if source.tab && !(subagent.is_some() && child.sessions()) {
                 match &event {
                     AgentEvent::Question(question) => {
                         present_native_question(
@@ -1209,14 +1213,10 @@ impl EventPump {
                 AgentEvent::TextDelta { text } => streamed(&mut reply).text(&text),
                 AgentEvent::ThinkingDelta { text } => streamed(&mut reply).thought(&text),
                 AgentEvent::ToolPending { id, name } => {
-                    if calls.kept(&id) {
+                    let Some(update) = calls.pending(&registry, &id, &name) else {
                         continue;
-                    }
-                    let title = card::label(&name, Tense::Plain, true).to_owned();
-                    calls.drafts.insert(id.clone(), Arc::from(name.as_str()));
-                    let mut draft = translate::tool_preview(&registry, &id, &name, title, true);
-                    calls.rewritten(&id, &mut draft);
-                    structured::only_structured(draft)
+                    };
+                    update
                 }
                 AgentEvent::ToolInputDelta {
                     id,
@@ -1242,30 +1242,14 @@ impl EventPump {
                     if let Some(plan) = plan {
                         turn.update(plan, answers, run);
                     }
-                    let kept = calls.kept(&id);
-                    let Some(preview) = preview else {
-                        if previewed && (announced || drafted) && !kept {
-                            let mut update = translate::tool_delta(&id, &name);
-                            structured::extend(&mut update, card_fields);
-                            turn.update(structured::only_structured(update), answers, run);
-                        }
+                    let mut updates = calls.preview(&registry, &id, &name, preview, &card_fields);
+                    let Some(update) = updates.pop() else {
                         continue;
                     };
-                    calls.announced.insert(id.clone(), Arc::from(name.as_str()));
-                    if kept {
-                        structured::only_plain(translate::tool_preview(
-                            &registry, &id, &name, preview, !announced,
-                        ))
-                    } else if drafted && !announced {
-                        let creation =
-                            translate::tool_preview(&registry, &id, &name, preview.clone(), true);
-                        turn.update(structured::only_plain(creation), answers, run);
-                        structured::only_structured(translate::tool_preview(
-                            &registry, &id, &name, preview, false,
-                        ))
-                    } else {
-                        translate::tool_preview(&registry, &id, &name, preview, !announced)
+                    for update in updates {
+                        turn.update(update, answers, run);
                     }
+                    update
                 }
                 AgentEvent::StreamReset => match plans.abandon() {
                     Some(plan) => plan,
@@ -1273,27 +1257,12 @@ impl EventPump {
                 },
                 AgentEvent::ToolStart(event) => {
                     interrupt(&mut reply);
-                    let drafted = calls.drafts.remove(&event.id).is_some();
-                    let first = calls
-                        .announced
-                        .insert(event.id.clone(), Arc::clone(&event.tool))
-                        .is_none();
-                    let start = |first| {
-                        translate::tool_start(&registry, &event, &cwd, home.as_deref(), first)
+                    let mut updates = calls.started(&registry, &event, &cwd, home.as_deref());
+                    let Some(update) = updates.pop() else {
+                        continue;
                     };
-                    let mut update = if drafted && first {
-                        turn.update(structured::only_plain(start(true)), answers, run);
-                        structured::only_structured(start(false))
-                    } else {
-                        start(first)
-                    };
-                    calls.rewritten(&event.id, &mut update);
-                    if event.early {
-                        let call = EarlyCall {
-                            tool: Arc::clone(&event.tool),
-                            ended: None,
-                        };
-                        calls.early.insert(event.id.clone(), call);
+                    for update in updates {
+                        turn.update(update, answers, run);
                     }
                     update
                 }
@@ -1314,14 +1283,7 @@ impl EventPump {
                     translate::tool_output(&id, name, &content)
                 }
                 AgentEvent::ToolDone(event) => {
-                    calls.drafts.remove(&event.id);
-                    calls.announced.remove(&event.id);
-                    if let Some(call) = calls.early.get_mut(&event.id) {
-                        call.ended = Some(match event.is_error {
-                            true => ToolCallStatus::Failed,
-                            false => ToolCallStatus::Completed,
-                        });
-                    }
+                    calls.finished(&event);
                     // A finished todo_write is the agent's plan changing, which
                     // ACP reports separately from the call that caused it.
                     if let Some(plan) = plans.finished(&event.id, &event.output) {
@@ -1471,13 +1433,13 @@ impl EventPump {
 
 /// The calls of the turn in flight, as each kind of client was told of them.
 #[derive(Default)]
-struct Calls {
+pub(crate) struct Calls {
     /// Calls whose `tool_call` creation every client was sent. An id leaves
     /// when the call finishes.
-    announced: OpenCalls,
+    pub(crate) announced: OpenCalls,
     /// Calls a structured client was told are being written, which have not
     /// started. One whose arguments revealed a title is announced as well.
-    drafts: OpenCalls,
+    pub(crate) drafts: OpenCalls,
     /// The call each open permission request is shown on, by request id.
     asking: HashMap<String, String>,
     /// Calls that started before their response was whole, until a dispatch
@@ -1495,6 +1457,111 @@ struct EarlyCall {
 }
 
 impl Calls {
+    pub(crate) fn pending(
+        &mut self,
+        registry: &ToolRegistry,
+        id: &str,
+        name: &str,
+    ) -> Option<SessionUpdate> {
+        if self.kept(id) {
+            return None;
+        }
+        let title = card::label(name, Tense::Plain, true).to_owned();
+        self.drafts.insert(id.to_owned(), Arc::from(name));
+        let mut draft = translate::tool_preview(registry, id, name, title, true);
+        self.rewritten(id, &mut draft);
+        Some(structured::only_structured(draft))
+    }
+
+    pub(crate) fn preview(
+        &mut self,
+        registry: &ToolRegistry,
+        id: &str,
+        name: &str,
+        preview: Option<String>,
+        fields: &Value,
+    ) -> Vec<SessionUpdate> {
+        let announced = self.announced.contains_key(id);
+        let drafted = self.drafts.contains_key(id);
+        let kept = self.kept(id);
+        let Some(preview) = preview else {
+            if fields.get("preview").is_some() && (announced || drafted) && !kept {
+                let mut update = translate::tool_delta(id, name);
+                structured::extend(&mut update, fields.clone());
+                return vec![structured::only_structured(update)];
+            }
+            return Vec::new();
+        };
+        self.announced.insert(id.to_owned(), Arc::from(name));
+        if kept {
+            vec![structured::only_plain(translate::tool_preview(
+                registry, id, name, preview, !announced,
+            ))]
+        } else if drafted && !announced {
+            vec![
+                structured::only_plain(translate::tool_preview(
+                    registry,
+                    id,
+                    name,
+                    preview.clone(),
+                    true,
+                )),
+                structured::only_structured(translate::tool_preview(
+                    registry, id, name, preview, false,
+                )),
+            ]
+        } else {
+            vec![translate::tool_preview(
+                registry, id, name, preview, !announced,
+            )]
+        }
+    }
+
+    pub(crate) fn started(
+        &mut self,
+        registry: &ToolRegistry,
+        event: &ToolStartEvent,
+        cwd: &Path,
+        home: Option<&Path>,
+    ) -> Vec<SessionUpdate> {
+        let drafted = self.drafts.remove(&event.id).is_some();
+        let first = self
+            .announced
+            .insert(event.id.clone(), Arc::clone(&event.tool))
+            .is_none();
+        let start = |first| translate::tool_start(registry, event, cwd, home, first);
+        let mut updates = Vec::new();
+        let mut update = if drafted && first {
+            updates.push(structured::only_plain(start(true)));
+            structured::only_structured(start(false))
+        } else {
+            start(first)
+        };
+        self.rewritten(&event.id, &mut update);
+        if event.early {
+            self.early.insert(
+                event.id.clone(),
+                EarlyCall {
+                    tool: Arc::clone(&event.tool),
+                    ended: None,
+                },
+            );
+        }
+        updates.push(update);
+        updates
+    }
+
+    pub(crate) fn finished(&mut self, event: &ToolDoneEvent) {
+        self.drafts.remove(&event.id);
+        self.announced.remove(&event.id);
+        if let Some(call) = self.early.get_mut(&event.id) {
+            call.ended = Some(if event.is_error {
+                ToolCallStatus::Failed
+            } else {
+                ToolCallStatus::Completed
+            });
+        }
+    }
     /// Whether the early call `id` finished and waits to be taken over. A
     /// structured client keeps its row as the run left it while a retried
     /// response writes the call again.
@@ -1505,7 +1572,7 @@ impl Calls {
     /// Tells a structured client the dispatch of its response took the early
     /// call `id` over. One that had finished states how again, since a retried
     /// response may have drawn it as a draft since.
-    fn adopted(&mut self, id: &str, revised: bool) -> Option<SessionUpdate> {
+    pub(crate) fn adopted(&mut self, id: &str, revised: bool) -> Option<SessionUpdate> {
         let call = self.early.remove(id)?;
         self.drafts.remove(id);
         let mut update = match call.ended {
@@ -1522,7 +1589,11 @@ impl Calls {
     /// Tells a structured client no dispatch will take the early call `id`
     /// over, which ends it there: cancelled when it was still running, as it
     /// ended when it had finished.
-    fn abandoned(&mut self, id: &str, abandonment: Abandonment) -> Option<SessionUpdate> {
+    pub(crate) fn abandoned(
+        &mut self,
+        id: &str,
+        abandonment: Abandonment,
+    ) -> Option<SessionUpdate> {
         let call = self.early.remove(id)?;
         self.drafts.remove(id);
         let mut update = match call.ended {
@@ -1549,7 +1620,7 @@ impl Calls {
     }
 
     /// Shows the call `request_id` asks under waiting for its approval.
-    fn asked(&mut self, request_id: &str) -> Option<SessionUpdate> {
+    pub(crate) fn asked(&mut self, request_id: &str) -> Option<SessionUpdate> {
         let call = shown_call(&self.announced, request_id);
         let update = staged(call, self.tool(call)?, Some(Stage::AwaitingApproval));
         self.asking.insert(request_id.to_owned(), call.to_owned());
@@ -1558,7 +1629,7 @@ impl Calls {
 
     /// Shows the call `request_id` asked under waiting no longer, once no
     /// other request is open on it.
-    fn answered(&mut self, request_id: &str) -> Option<SessionUpdate> {
+    pub(crate) fn answered(&mut self, request_id: &str) -> Option<SessionUpdate> {
         let call = self.asking.remove(request_id)?;
         if self.asking.values().any(|asking| *asking == call) {
             return None;
@@ -1576,7 +1647,7 @@ fn staged(id: &str, tool: &str, stage: Option<Stage>) -> SessionUpdate {
 }
 
 /// The end of a call only a structured client was told of.
-fn unstaged(mut update: SessionUpdate) -> SessionUpdate {
+pub(crate) fn unstaged(mut update: SessionUpdate) -> SessionUpdate {
     structured::extend(&mut update, structured::stage(None));
     structured::only_structured(update)
 }
