@@ -11,10 +11,22 @@ import { useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 
 import { tabId } from "@/center/model"
+import { TerminalItems } from "@/center/tab-menu"
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuLabel,
+  ContextMenuSeparator,
+  ContextMenuShortcut,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu"
+import { copy, copyText } from "@/lib/clipboard"
 import type { NodeId } from "@/lib/node"
 import { pressedWithoutPointer } from "@/lib/drag"
 import { COARSE_POINTER, moveKeyboardTo } from "@/lib/soft-keyboard"
 import { terminalTab, useApp } from "@/store"
+import { COPY, PASTE, SELECT_ALL, onMac, opensMenu, pasteHint, pasteKeys, pasteRefused, pastesOnKey } from "@/terminal/clipboard"
 import { HIDE_KEYBOARD, KEY_ROW, SHOW_KEYBOARD, extraKeyBytes, withControl, type ExtraKey } from "@/terminal/extra-keys"
 import { silenceNotice, type TerminalLink } from "@/terminal/link"
 import { fileLinks, lineText, type FileRef } from "@/terminal/file-links"
@@ -49,6 +61,9 @@ const SILENCE_CHECK_MS = 1000
 const PREDICT_TICK_MS = 250
 const ALTERNATE_BUFFER = "alternate"
 const SCROLL_KEPT = { preventScroll: true }
+const NO_MOUSE_TRACKING = "none"
+const MOUSE = "mouse"
+const SELECTION = "Selection"
 
 /** Whether the page coming back may hand the keyboard to the terminal on
  * `screen`: not while a dialog is open, nor away from a field the reader was
@@ -123,6 +138,7 @@ function seen(shown: boolean): boolean {
  * never raises an on-screen keyboard nobody tapped for. */
 export function TerminalView({ id, node, shown }: { id: number; node: NodeId; shown: boolean }) {
   const host = useRef<HTMLDivElement>(null)
+  const terminal = useRef<XTerm | null>(null)
   const field = useRef<HTMLTextAreaElement | null>(null)
   const press = useRef<(key: ExtraKey) => void>(() => undefined)
   const control = useRef(false)
@@ -135,6 +151,8 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
   const [typing, setTyping] = useState(false)
   const [silence, setSilence] = useState<string | null>(null)
   const [touch] = useState(() => matchMedia(COARSE_POINTER).matches)
+  const [mac] = useState(onMac)
+  const [selected, setSelected] = useState(false)
   const linkTerminal = useApp((state) => state.linkTerminal)
   const resizeTerminal = useApp((state) => state.resizeTerminal)
   const updateStatus = useApp((state) => state.updateTerminalStatus)
@@ -159,6 +177,8 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       fontSize: FONT_SIZE,
       scrollback: SCROLLBACK_LINES,
       allowProposedApi: true,
+      macOptionClickForcesSelection: true,
+      rightClickSelectsWord: false,
       linkHandler: linkHandler((url, target, features) => window.open(url, target, features), openFile),
     })
     const files = xterm.registerLinkProvider({
@@ -248,6 +268,8 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       marks
     )
     xterm.attachCustomKeyEventHandler((event) => {
+      // Left to the browser, which pastes into xterm's field.
+      if (pastesOnKey(event, mac)) return false
       const direction = PROMPT_JUMPS[event.key]
       if (direction === undefined || event.type !== "keydown" || !event.shiftKey || !(event.ctrlKey || event.metaKey)) {
         return true
@@ -274,6 +296,10 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       control.current = false
       setControlHeld(false)
     })
+    const copied = xterm.onSelectionChange(() => {
+      const selection = xterm.getSelection()
+      if (selection !== "") copyText(selection).catch((error: unknown) => console.debug("Caudra did not copy the terminal's selection", error))
+    })
     const binary = xterm.onBinary((data) => typedIn(data, link.input(Uint8Array.from(data, (char) => char.charCodeAt(0)))))
     const switched = xterm.buffer.onBufferChange((buffer) => predict.current({ kind: "screen", alternate: buffer.type === ALTERNATE_BUFFER }))
     const resized = xterm.onResize(() => predict.current({ kind: "resize" }))
@@ -297,6 +323,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
     const observer = new ResizeObserver(refit)
     observer.observe(element)
     refit()
+    terminal.current = xterm
     field.current = xterm.textarea ?? null
     press.current = (key) =>
       xterm.input(
@@ -308,6 +335,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       )
     return () => {
       linked.current = null
+      terminal.current = null
       field.current = null
       press.current = () => undefined
       predict.current = () => undefined
@@ -315,6 +343,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       window.clearInterval(ticking)
       files.dispose()
       typed.dispose()
+      copied.dispose()
       binary.dispose()
       switched.dispose()
       resized.dispose()
@@ -323,7 +352,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       link.dispose()
       xterm.dispose()
     }
-  }, [id, node, linkTerminal, resizeTerminal, updateStatus, focusTab, openFromTerminal, openClickedFile])
+  }, [id, node, mac, linkTerminal, resizeTerminal, updateStatus, focusTab, openFromTerminal, openClickedFile])
   useEffect(() => {
     latestSetting.current = predictSetting
     predict.current({ kind: "setting", setting: predictSetting })
@@ -369,16 +398,54 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       element.removeEventListener("focusout", typed)
     }
   }, [shown, id, node, updateStatus])
+  const readsClipboard = typeof navigator.clipboard?.readText === "function"
+  const paste = () =>
+    void navigator.clipboard?.readText().then(
+      (text) => terminal.current?.paste(text),
+      () => toast.error(pasteRefused(mac))
+    )
   return (
     <>
-      <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-black" data-testid="terminal-screen" data-keyboard-surface>
-        <div ref={host} className="absolute inset-1" />
-        {silence !== null && (
-          <div role="status" className="pointer-events-none absolute top-2 right-2 rounded bg-background/90 px-2 py-1 text-xs text-muted-foreground shadow">
-            {silence}
+      <ContextMenu onOpenChange={(open) => open && setSelected(terminal.current?.hasSelection() ?? false)}>
+        <ContextMenuTrigger asChild>
+          <div
+            className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-black"
+            data-testid="terminal-screen"
+            data-keyboard-surface
+            onContextMenu={(event) => {
+              const click = event.nativeEvent
+              const mouseTracking = (terminal.current?.modes.mouseTrackingMode ?? NO_MOUSE_TRACKING) !== NO_MOUSE_TRACKING
+              const pointerType = click instanceof PointerEvent ? click.pointerType : MOUSE
+              if (!opensMenu({ mouseTracking, shiftKey: click.shiftKey, altKey: click.altKey, pointerType }, mac)) event.preventDefault()
+            }}
+          >
+            <div ref={host} className="absolute inset-1" />
+            {silence !== null && (
+              <div role="status" className="pointer-events-none absolute top-2 right-2 rounded bg-background/90 px-2 py-1 text-xs text-muted-foreground shadow">
+                {silence}
+              </div>
+            )}
           </div>
-        )}
-      </div>
+        </ContextMenuTrigger>
+        <ContextMenuContent
+          onCloseAutoFocus={(event) => {
+            event.preventDefault()
+            moveKeyboardTo(field.current, SCROLL_KEPT)
+          }}
+        >
+          <ContextMenuItem disabled={!selected} onSelect={() => copy(terminal.current?.getSelection() ?? "", SELECTION)}>
+            {COPY}
+          </ContextMenuItem>
+          <ContextMenuItem disabled={!readsClipboard} onSelect={paste}>
+            {PASTE}
+            <ContextMenuShortcut>{pasteKeys(mac)}</ContextMenuShortcut>
+          </ContextMenuItem>
+          {!readsClipboard && <ContextMenuLabel className="font-normal text-muted-foreground">{pasteHint(mac)}</ContextMenuLabel>}
+          <ContextMenuItem onSelect={() => terminal.current?.selectAll()}>{SELECT_ALL}</ContextMenuItem>
+          <ContextMenuSeparator />
+          <TerminalItems id={id} node={node} kind="context" />
+        </ContextMenuContent>
+      </ContextMenu>
       {touch && (
         <div
           role="group"
