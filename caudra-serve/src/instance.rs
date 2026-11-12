@@ -509,6 +509,8 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::mpsc::{self, Receiver, Sender};
 
+    use caudra_agent::peers::ReleaseWhen;
+    use caudra_storage::id::CaudraId;
     use caudra_storage::sessions::OpenSession;
     #[cfg(unix)]
     use caudra_terminal_host::bounded_process::{ProcessError, ProcessGroups, run_apart};
@@ -520,6 +522,7 @@ mod tests {
     #[cfg(unix)]
     use crate::Limits;
     use crate::acp_socket::SocketLimits;
+    use crate::take_over::{NOT_SERVING, TakeOverRefusal, move_to_server};
     use crate::test_server::{
         answer_always, answer_once, closed, docs, echo, no_status, offline, projects_of, raw_reply,
     };
@@ -1059,6 +1062,42 @@ mod tests {
         #[cfg(unix)]
         assert!(!record.socket.exists());
         server.wait().unwrap();
+    }
+
+    /// A terminal moving a session to the server asks the server's take-over over its socket,
+    /// and hears why the server refused it in the server's words.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn moving_a_session_to_the_server_asks_its_take_over() {
+        let (_temp, state_dir) = state_dir();
+        let server = won(&state_dir)
+            .serve(
+                ANY_PORT,
+                Access::default(),
+                echo(),
+                projects_of(&state_dir),
+                no_status(),
+                docs,
+            )
+            .unwrap();
+
+        let moved = move_to_server(&state_dir, CaudraId::generate(), ReleaseWhen::Now);
+
+        assert_eq!(moved, Err(TakeOverRefusal::Unknown.to_string()));
+        Client::new()
+            .unwrap()
+            .shutdown(&recorded(&state_dir).unwrap(), REQUEST_TIMEOUT)
+            .unwrap();
+        server.wait().unwrap();
+    }
+
+    #[test]
+    fn moving_a_session_without_a_server_says_none_runs() {
+        let (_temp, state_dir) = state_dir();
+
+        let moved = move_to_server(&state_dir, CaudraId::generate(), ReleaseWhen::Idle);
+
+        assert_eq!(moved, Err(NOT_SERVING.to_owned()));
     }
 
     #[test]

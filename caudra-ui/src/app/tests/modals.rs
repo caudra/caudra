@@ -624,6 +624,24 @@ fn linking_commands_are_native_actions_behind_serve(command: &str, enabled: bool
     assert!(app.state.session.messages().is_empty());
 }
 
+#[test_case("/move-to-server", Some(ReleaseWhen::Idle); "idle")]
+#[test_case("/move-to-server now", Some(ReleaseWhen::Now); "now")]
+#[test_case("/move-to-server later", None; "unknown_word")]
+fn moving_to_the_server_waits_for_idle_unless_told_now(command: &str, when: Option<ReleaseWhen>) {
+    let mut app = test_app();
+    app.features = FeatureFlags::NONE.with(Feature::Serve);
+    let actions = app.execute_command(cmd(command), 0);
+    match when {
+        Some(expected) => assert!(
+            matches!(actions.as_slice(), [Action::MoveToServer(actual)] if *actual == expected)
+        ),
+        None => {
+            assert!(actions.is_empty());
+            assert_eq!(app.status_bar.flash_text(), Some(MOVE_TO_SERVER_USAGE));
+        }
+    }
+}
+
 #[test]
 fn an_open_link_modal_follows_the_status_and_closes_with_linking() {
     use crate::components::link_modal::{LinkCondition, LinkStatus, PRIVATE_TAB};

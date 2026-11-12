@@ -9,6 +9,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use caudra_acp::{NativeAttachment, TabParams};
 use caudra_agent::headless::TabRuntime;
+use caudra_agent::peers::ReleaseWhen;
 use caudra_agent::permissions::PermissionManager;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::SessionLease;
@@ -33,6 +34,10 @@ pub(super) const NOT_REMOTE: &str =
     "This tab's session runs in this TUI, so there is nothing to detach from";
 pub(super) const ONLY_TAB: &str = "Open another tab before detaching the only one";
 pub(super) const DETACHED: &str = "Detached from";
+pub(super) const NO_MOVER: &str =
+    "Moving to the server needs [experimental] serve and this TUI linked to it";
+const MOVING: &str = "Moving this session to the server";
+const MOVE_FAILED: &str = "The session stays here";
 /// Why a remote tab refuses what only the process that runs a session may do to it.
 pub(super) const RUNS_ELSEWHERE: &str = "Only the node that runs this tab's session can do that";
 
@@ -76,12 +81,26 @@ impl fmt::Display for SessionAddress {
 pub type TabAttacher =
     Arc<dyn Fn(SessionAddress, TabParams) -> Boxed<Result<NativeAttachment, String>> + Send + Sync>;
 
-/// What opens remote tabs, and the attachments still on their way to a tab.
+/// Hands a session this process runs to the server of its state directory, which takes it
+/// over as a browser's take-over does, as `ReleaseWhen` says, and names where it runs there.
+pub type ServerMover =
+    Arc<dyn Fn(CaudraId, ReleaseWhen) -> Boxed<Result<SessionAddress, String>> + Send + Sync>;
+
+/// What opens remote tabs, and the attachments and moves still on their way to a tab.
 pub(super) struct Attachments {
     attacher: Option<TabAttacher>,
     attached_tx: Sender<Attached>,
     pub(super) attached: Receiver<Attached>,
+    mover: Option<ServerMover>,
+    moved_tx: Sender<Moved>,
+    pub(super) moved: Receiver<Moved>,
     leases: Option<RemoteLeases>,
+}
+
+/// A move to the server that ended: where the session runs now, or why it stayed.
+pub(super) struct Moved {
+    session: CaudraId,
+    landed: Result<SessionAddress, String>,
 }
 
 /// The leases remote tabs hold their sessions under, in a volatile root of their own: the
@@ -114,16 +133,21 @@ pub(super) fn runs_in_process(action: &Action) -> bool {
             | Action::RevertSession { .. }
             | Action::RewindSession(_)
             | Action::UnrevertSession
+            | Action::MoveToServer(_)
     )
 }
 
 impl Attachments {
-    pub(super) fn new(attacher: Option<TabAttacher>) -> Self {
+    pub(super) fn new(attacher: Option<TabAttacher>, mover: Option<ServerMover>) -> Self {
         let (attached_tx, attached) = flume::unbounded();
+        let (moved_tx, moved) = flume::unbounded();
         Self {
             attacher,
             attached_tx,
             attached,
+            mover,
+            moved_tx,
+            moved,
             leases: None,
         }
     }
@@ -250,6 +274,39 @@ impl EventLoop<'_> {
         }
     }
 
+    /// Hands the session of the tab at `index` to the server, off the loop. The server asks this
+    /// process to let go of it as `when` says, which closes the tab here as a browser's
+    /// take-over does, then the session opens again in a remote tab.
+    pub(super) fn move_to_server(&mut self, index: usize, when: ReleaseWhen) {
+        let Some(mover) = self.ctx.attachments.mover.clone() else {
+            return self.sessions[index].app.flash(NO_MOVER.into());
+        };
+        let session = self.sessions[index].id();
+        let moving = mover(session, when);
+        let moved = self.ctx.attachments.moved_tx.clone();
+        self.sessions[index].app.flash(MOVING.into());
+        info!(%session, ?when, "moving a session to the server");
+        smol::spawn(async move {
+            let landed = moving.await;
+            let _ = moved.send(Moved { session, landed });
+        })
+        .detach();
+    }
+
+    /// Attaches a remote tab to the session a move handed to the server, or says why it stayed.
+    pub(super) fn land_move(&mut self, Moved { session, landed }: Moved) {
+        match landed {
+            Ok(address) => self.attach_session(self.focused, address),
+            Err(error) => {
+                warn!(%session, %error, "a session did not move to the server");
+                let index = self.position(session).unwrap_or(self.focused);
+                self.sessions[index]
+                    .app
+                    .flash(format!("{MOVE_FAILED}: {error}"));
+            }
+        }
+    }
+
     /// Closes the remote tab at `index`, letting go of its copy while its session runs on, or
     /// says a tab in process has nothing to detach from.
     pub(super) fn detach_tab(&mut self, index: usize) {
@@ -334,15 +391,17 @@ mod tests {
     use std::sync::Arc;
 
     use caudra_acp::{AcpHost, Open, Publication};
+    use caudra_agent::peers::ReleaseWhen;
     use caudra_agent::{AgentConfig, AgentMode};
     use caudra_providers::Message;
     use caudra_storage::id::CaudraId;
     use caudra_terminal_host::status::PaneState;
+    use flume::Sender;
     use test_case::test_case;
 
     use super::{
-        ATTACH_USAGE, Attachments, DETACHED, NO_ATTACHER, NOT_REMOTE, RUNS_ELSEWHERE,
-        SessionAddress, TabAttacher,
+        ATTACH_USAGE, Attachments, DETACHED, MOVE_FAILED, NO_ATTACHER, NO_MOVER, NOT_REMOTE,
+        RUNS_ELSEWHERE, ServerMover, SessionAddress, TabAttacher,
     };
     use crate::agent::AgentHandles;
     use crate::app::App;
@@ -359,6 +418,7 @@ mod tests {
     const HOSTED_PROMPT: &str = "what the host's session holds";
     const NEVER_LANDED: &str = "the remote tab never opened";
     const ELSEWHERE: &str = "/elsewhere";
+    const SERVER_REFUSAL: &str = "The terminal holding this session kept it";
 
     /// A session another process runs and shows its hubs, with what it holds so far.
     struct Hosted {
@@ -428,9 +488,13 @@ mod tests {
         }
     }
 
-    fn with_loop(attacher: Option<TabAttacher>, run: impl FnOnce(&mut EventLoop<'_>)) {
+    fn with_loop(
+        attacher: Option<TabAttacher>,
+        mover: Option<ServerMover>,
+        run: impl FnOnce(&mut EventLoop<'_>),
+    ) {
         let (runtime, mut ctx): (_, SpawnCtx) = idle_runtime_with_context();
-        ctx.attachments = Attachments::new(attacher);
+        ctx.attachments = Attachments::new(attacher, mover);
         let reload = tab_roots_only(&PathBuf::from(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
@@ -456,7 +520,7 @@ mod tests {
         let hosted = Hosted::start();
         let address = hosted.address();
 
-        with_loop(Some(hosted.attacher()), |event_loop| {
+        with_loop(Some(hosted.attacher()), None, |event_loop| {
             let own = event_loop.sessions[0].id();
             attach(event_loop, &address);
             let landed_focus = event_loop.focused;
@@ -484,7 +548,7 @@ mod tests {
         let hosted = Hosted::start();
         let address = hosted.address();
 
-        with_loop(Some(hosted.attacher()), |event_loop| {
+        with_loop(Some(hosted.attacher()), None, |event_loop| {
             event_loop.dispatch(0, vec![Action::Detach]);
             assert_eq!(flashed(event_loop, 0).as_deref(), Some(NOT_REMOTE));
             attach(event_loop, &address);
@@ -515,7 +579,7 @@ mod tests {
         let hosted = Hosted::start();
         let address = hosted.address();
 
-        with_loop(Some(hosted.attacher()), |event_loop| {
+        with_loop(Some(hosted.attacher()), None, |event_loop| {
             attach(event_loop, &address);
             let cwd = event_loop.sessions[1].app.state.session.cwd.clone();
 
@@ -535,7 +599,7 @@ mod tests {
         let hosted = Hosted::start();
         let address = hosted.address();
         let (runtime, mut ctx) = idle_runtime_with_context();
-        ctx.attachments = Attachments::new(Some(hosted.attacher()));
+        ctx.attachments = Attachments::new(Some(hosted.attacher()), None);
         let own = runtime.id();
         let reload = tab_roots_only(&PathBuf::from(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
@@ -558,7 +622,7 @@ mod tests {
 
     #[test]
     fn attaching_without_a_link_says_what_it_needs() {
-        with_loop(None, |event_loop| {
+        with_loop(None, None, |event_loop| {
             event_loop.dispatch(
                 0,
                 vec![Action::Attach(SessionAddress {
@@ -569,6 +633,76 @@ mod tests {
 
             assert_eq!(event_loop.sessions.len(), 1);
             assert_eq!(flashed(event_loop, 0).as_deref(), Some(NO_ATTACHER));
+        });
+    }
+
+    /// Hands the session it is asked to move to the server as `landed` says, telling `asked`
+    /// what it was asked.
+    fn mover(
+        landed: Result<SessionAddress, String>,
+        asked: Sender<(CaudraId, ReleaseWhen)>,
+    ) -> ServerMover {
+        Arc::new(move |session, when| {
+            let _ = asked.send((session, when));
+            let landed = landed.clone();
+            Box::pin(async move { landed })
+        })
+    }
+
+    #[test]
+    fn a_session_moved_to_the_server_opens_again_in_a_remote_tab() {
+        let hosted = Hosted::start();
+        let address = hosted.address();
+        let (asked, asks) = flume::unbounded();
+
+        with_loop(
+            Some(hosted.attacher()),
+            Some(mover(Ok(address.clone()), asked)),
+            |event_loop| {
+                let own = event_loop.sessions[0].id();
+                event_loop.dispatch(0, vec![Action::MoveToServer(ReleaseWhen::Now)]);
+                drive_while(event_loop, |event_loop| event_loop.sessions.len() == 1);
+                event_loop.dispatch(1, vec![Action::MoveToServer(ReleaseWhen::Idle)]);
+
+                assert_eq!(
+                    asks.try_iter().collect::<Vec<_>>(),
+                    [(own, ReleaseWhen::Now)]
+                );
+                assert_eq!(event_loop.focused, 1);
+                assert_eq!(event_loop.sessions[1].remote.as_ref(), Some(&address));
+                assert_eq!(flashed(event_loop, 1).as_deref(), Some(RUNS_ELSEWHERE));
+            },
+        );
+        hosted.stop();
+    }
+
+    #[test]
+    fn a_move_the_server_refused_leaves_the_tab_saying_why() {
+        let (asked, _asks) = flume::unbounded();
+        let refused = format!("{MOVE_FAILED}: {SERVER_REFUSAL}");
+
+        with_loop(
+            None,
+            Some(mover(Err(SERVER_REFUSAL.to_owned()), asked)),
+            |event_loop| {
+                event_loop.dispatch(0, vec![Action::MoveToServer(ReleaseWhen::Idle)]);
+                drive_while(event_loop, |event_loop| {
+                    flashed(event_loop, 0).as_deref() != Some(refused.as_str())
+                });
+
+                assert_eq!(flashed(event_loop, 0).as_deref(), Some(refused.as_str()));
+                assert_eq!(event_loop.sessions.len(), 1);
+                assert_eq!(event_loop.sessions[0].remote, None);
+            },
+        );
+    }
+
+    #[test]
+    fn moving_without_a_link_says_what_it_needs() {
+        with_loop(None, None, |event_loop| {
+            event_loop.dispatch(0, vec![Action::MoveToServer(ReleaseWhen::Idle)]);
+
+            assert_eq!(flashed(event_loop, 0).as_deref(), Some(NO_MOVER));
         });
     }
 

@@ -9,13 +9,13 @@ use caudra_config::{Config, Feature, FeatureDisabled};
 use caudra_providers::{Model, Timeouts};
 use caudra_serve::{
     AcpConnector, HostSessions, LinkPhase, LinkStore, LinkedControl, LinkedProcess, LiveNodePolicy,
-    NodeError, NodeParts, NodePolicy, Projects, Roots, StatusFeed,
+    NodeError, NodeParts, NodePolicy, Projects, Roots, StatusFeed, move_to_server,
 };
 use caudra_storage::id::CaudraId;
 use caudra_storage::{StateDir, paths};
 use caudra_ui::{
     ClientsSeen, HubPhase, LinkCondition, LinkControl, LinkStatus, LinkedHub, LinkedTabs,
-    ModelsListed, SessionAddress, TabAttacher, TabHandoff,
+    ModelsListed, ServerMover, SessionAddress, TabAttacher, TabHandoff,
 };
 use color_eyre::Result;
 use futures_lite::io::split;
@@ -82,6 +82,18 @@ fn attacher(control: LinkedControl, controller: RemoteController) -> TabAttacher
     })
 }
 
+/// Hands sessions to the server of `state_dir`, which this process's sessions reach under
+/// `node_key` once it runs them.
+fn mover(state_dir: StateDir, node_key: String) -> ServerMover {
+    Arc::new(move |session, when| {
+        let (state_dir, node) = (state_dir.clone(), node_key.clone());
+        Box::pin(async move {
+            smol::unblock(move || move_to_server(&state_dir, session, when)).await?;
+            Ok(SessionAddress { node, session })
+        })
+    })
+}
+
 impl LinkState {
     pub(super) fn follow(&mut self, process: &LinkedProcess) {
         let policy = process.policy().snapshot();
@@ -98,6 +110,7 @@ pub(super) struct Embedded {
     pub(super) process: Option<LinkedProcess>,
     pub(super) tabs: Option<LinkedTabs>,
     pub(super) attacher: Option<TabAttacher>,
+    pub(super) mover: Option<ServerMover>,
 }
 
 /// Builds the host, then links it when `[experimental] serve` is on and the
@@ -125,6 +138,7 @@ pub(super) fn start(
         process: None,
         tabs: None,
         attacher: None,
+        mover: None,
     };
     if !config.agent.features.enabled(Feature::Serve) {
         if !hubs.is_empty() {
@@ -152,12 +166,14 @@ pub(super) fn start(
                 process: None,
                 tabs: None,
                 attacher: None,
+                mover: None,
             };
         }
     };
     let control = process.control();
     let mut watch = control.watch();
     let attacher = attacher(control.clone(), state.controller.clone());
+    let mover = mover(storage.clone(), control.node_key());
     let controls = Controls {
         control,
         clients_seen: Arc::clone(&state.clients_seen),
@@ -171,6 +187,7 @@ pub(super) fn start(
         process: Some(process),
         tabs: Some(tabs),
         attacher: Some(attacher),
+        mover: Some(mover),
     }
 }
 

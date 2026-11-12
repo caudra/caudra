@@ -2633,7 +2633,8 @@ mod tests {
         use test_case::test_case;
 
         use super::super::super::tests::{
-            idle_runtime, idle_runtime_with_context, open_a_permission_prompt, start_a_run,
+            NO_BACKGROUND, idle_runtime, idle_runtime_with_background, idle_runtime_with_context,
+            open_a_permission_prompt, start_a_run,
         };
         use super::super::super::{SessionRuntime, SpawnCtx};
         use super::super::{
@@ -2641,6 +2642,7 @@ mod tests {
             answer_once_stored, stored_write_version,
         };
         use crate::app::Msg;
+        use crate::app::tests::gated_provider;
         use crate::components::Action;
         use crate::load_app_session;
         use crate::sandbox::transfer;
@@ -2691,6 +2693,10 @@ mod tests {
         const ANSWERED_BEFORE_FREE: &str =
             "the taker heard the answer while the session's lease was still held";
         const TAKER_FOUND_IT_HELD: &str = "the taker found the session still leased once answered";
+        const BACKGROUND_TASK: &str = "nightly-audit";
+        const CANCELLED_STATE: &str = "cancelled";
+        const NOT_ADMITTED: &str = "the background task was never admitted";
+        const CHILD_NEVER_ASKED: &str = "the background task never asked its model";
         /// How long an answer must keep waiting while another process holds the lock every
         /// lease takes.
         const LOCK_HELD_FOR: Duration = Duration::from_secs(1);
@@ -3254,6 +3260,51 @@ mod tests {
             assert!(!answered_while_locked, "{ANSWERED_BEFORE_FREE}");
             assert!(matches!(answered, Ok(Some(_))), "{answered:?}");
             assert!(leased_again, "{TAKER_FOUND_IT_HELD}");
+        }
+
+        /// A tab moved to the server now cancels the background tasks it runs, as closing the
+        /// tab does, rather than leaving them interrupted for the server to resume
+        /// (FU-MOVEHANDOVER).
+        #[test]
+        fn a_tab_moved_to_the_server_now_cancels_its_background_tasks() {
+            let (mut runtime, ctx) = idle_runtime_with_background();
+            let background = runtime.handles.background().expect(NO_BACKGROUND);
+            runtime.app.checkpoint_now();
+            let stored = runtime.app.save_answered().recv_timeout(WAIT);
+            assert!(matches!(stored, Ok(Ok(_))), "{NOT_SAVED}");
+            let (provider, child) = gated_provider();
+            let task = smol::block_on(background.admit_for_test(BACKGROUND_TASK, provider))
+                .expect(NOT_ADMITTED);
+            child.requests.recv_timeout(WAIT).expect(CHILD_NEVER_ASKED);
+            let (mut release, answer) = asked(&runtime, ReleaseWhen::Now);
+            let until = Instant::now() + WAIT;
+
+            let request = loop {
+                assert!(Instant::now() < until, "{NOT_CLOSED}");
+                let (pending, actions) = match runtime.advance_release(release, None, false) {
+                    ReleaseProgress::Close(request, None) => break request,
+                    ReleaseProgress::Pending(pending, actions) => (pending, actions),
+                    ReleaseProgress::Close(_, Some(_)) | ReleaseProgress::Ended => {
+                        panic!("{NOT_CLOSED}")
+                    }
+                };
+                release = pending;
+                for action in actions {
+                    if let Action::CancelAgent { run_id } = action {
+                        runtime.cancel_run(run_id);
+                    }
+                }
+                match release.stage {
+                    Stage::Saving(_) => landed(&mut release),
+                    _ => thread::sleep(LEASE_POLL),
+                }
+            };
+            answer_once_stored(request, runtime.retire(), &ctx);
+            let answered = answer.recv_timeout(WAIT).expect(NOT_ANSWERED);
+            let state = background.status(&task).map(|card| card.state);
+
+            assert!(matches!(answered, Ok(Some(_))), "{answered:?}");
+            assert_eq!(state.as_deref(), Ok(CANCELLED_STATE));
         }
 
         /// The only tab moved to the server answers only once the session it

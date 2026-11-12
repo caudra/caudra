@@ -123,6 +123,7 @@ pub use removals::{Holders, HostClaim, IdleClose};
 pub use roots::Roots;
 pub use routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
 pub use sessions::{HostSessions, SessionVisibility};
+pub use take_over::move_to_server;
 
 /// "CAUDR" on a phone keypad. Unassigned at IANA and below the ephemeral
 /// ranges of Linux (32768 and up), macOS and Windows (49152 and up), so an

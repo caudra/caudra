@@ -24,8 +24,11 @@ use serde_json::{Value, json};
 use tokio::task::{self, JoinError};
 use tokio::time::{self, Instant};
 
+use crate::ServeError;
 use crate::acp_socket::{AcpConnector, SOCKET_LIMITS};
+use crate::client::Client;
 use crate::events::TerminalSessions;
+use crate::instance::{read_record, record_path};
 use crate::lifetime::Lifetime;
 use crate::link::spawn_blocking;
 use crate::node::NodeState;
@@ -94,6 +97,8 @@ const LEASE_LOCKED: &str = "Another Caudra process is holding the session lock a
 const TAKE_OVERS_CROWDED: &str =
     "Too many take-overs are under way on this server. Try again once one ends.";
 const UNKNOWN_SESSION: &str = "No session has that id";
+pub(crate) const NOT_SERVING: &str =
+    "No Caudra server runs for this state directory. Start one with caudra serve, then try again.";
 const STORE_UNREADABLE: &str = "the session store could not be read";
 const OPEN_TIMED_OUT: &str = "it did not open in time";
 const HOST_HUNG_UP: &str = "the server's host closed the connection";
@@ -204,10 +209,38 @@ impl IntoResponse for TakeOverRefusal {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub(crate) struct TakeOverRequest {
     #[serde(default)]
     when: ReleaseWhen,
+}
+
+/// Moves `session`, which a terminal of this machine holds, to the server of `state_dir`: the
+/// server asks the terminal to let go of it as `when` says, then opens it in its own host.
+/// Blocks until the server answered; the error is why the session stayed where it was.
+pub fn move_to_server(
+    state_dir: &StateDir,
+    session: CaudraId,
+    when: ReleaseWhen,
+) -> Result<(), String> {
+    let record = match read_record(&record_path(state_dir)) {
+        Ok(Some(record)) => record,
+        Ok(None) => return Err(NOT_SERVING.to_owned()),
+        Err(error) => return Err(error.to_string()),
+    };
+    Client::new()
+        .and_then(|client| {
+            client.take_over(
+                &record,
+                session,
+                &TakeOverRequest { when },
+                HAND_OVER_WITHIN + ANSWER_SLACK,
+            )
+        })
+        .map_err(|error| match error {
+            ServeError::Refused { said, .. } if !said.is_empty() => said,
+            error => error.to_string(),
+        })
 }
 
 /// The session is open here for the page to attach to, its last save at

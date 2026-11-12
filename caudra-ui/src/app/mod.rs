@@ -59,6 +59,7 @@ pub(crate) mod workflow;
 
 use caudra_agent::AnswerBroker;
 use caudra_agent::agent::change_recording::RecorderSlot;
+use caudra_agent::peers::ReleaseWhen;
 use caudra_agent::session::changes::{ChangeStores, RecordIndex, SessionChanges};
 use caudra_agent::session::choice;
 #[cfg(test)]
@@ -105,7 +106,7 @@ use crate::components::changelog_modal::{
 };
 use crate::components::command::words::{
     ALL_ARG, CHAT_ARG, CLEAR_ARG, DISCOVER_ARG, DISMISS_ARG, GOAL_CLEAR_ALIASES, IMAGES_ARG,
-    LIST_ARG, LOG_ARG, MIGRATE_ARG, MODEL_ARG, MOVE_ARG, NEXT_ARG, POP_ARG, PROJECT_ARG,
+    LIST_ARG, LOG_ARG, MIGRATE_ARG, MODEL_ARG, MOVE_ARG, NEXT_ARG, NOW_ARG, POP_ARG, PROJECT_ARG,
     REFRESH_ARG, SUGGESTED_ARG,
 };
 use crate::components::command::{
@@ -310,6 +311,7 @@ const UPDATE_USAGE: &str = "Usage: /update [dismiss]";
 const MODEL_USAGE: &str = "Usage: /model [next|refresh|images]";
 const SESSIONS_USAGE: &str = "Usage: /sessions [move|migrate [directory]]";
 const PERMISSIONS_USAGE: &str = "Usage: /permissions [discover]";
+const MOVE_TO_SERVER_USAGE: &str = "Usage: /move-to-server [now]";
 const AUTH_EXPIRED_MSG: &str = "Authentication failed. Run `caudra auth login` in another terminal; Caudra will resume automatically, or press Enter to retry now.";
 const WORKFLOW_AUTH_REQUIRED: &str =
     "A workflow agent needs authentication. Run `caudra auth login` in another terminal.";
@@ -6831,6 +6833,11 @@ impl App {
                 Err(usage) => self.flash_usage(usage),
             },
             "/detach" => vec![Action::Detach],
+            "/move-to-server" => match cmd.args.trim() {
+                "" => vec![Action::MoveToServer(ReleaseWhen::Idle)],
+                NOW_ARG => vec![Action::MoveToServer(ReleaseWhen::Now)],
+                _ => self.flash_usage(MOVE_TO_SERVER_USAGE),
+            },
             "/compact" => {
                 if self.status == Status::Streaming {
                     self.queue_compact();

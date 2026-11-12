@@ -113,7 +113,7 @@ use std::time::{Duration, Instant};
 
 use caudra_agent::AgentInput;
 use caudra_agent::decisions::{DecisionFeature, NoteOutcome};
-use caudra_agent::peers::{PeerDecision, PeerReviewToken};
+use caudra_agent::peers::{PeerDecision, PeerReviewToken, ReleaseWhen};
 use caudra_agent::tools::ToolEffect;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::worktree::Request as WorktreeRequest;
@@ -1151,6 +1151,9 @@ pub enum Action {
     Attach(SessionAddress),
     /// Closes the tab when it is remote, its session running on.
     Detach,
+    /// Hands the tab's session to the server of this state directory, then shows it again in a
+    /// remote tab.
+    MoveToServer(ReleaseWhen),
     SendMessage(Box<AgentInput>),
     ClearAndImplement(Box<PlanHandoff>),
     ManualExit,

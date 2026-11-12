@@ -71,6 +71,11 @@ use crate::{
 };
 #[cfg(debug_assertions)]
 use caudra_providers::ThinkingConfig;
+#[cfg(debug_assertions)]
+use caudra_providers::provider::Provider;
+
+#[cfg(debug_assertions)]
+use crate::tools::test_support::stub_ctx_with;
 
 const MAX_ACTIVE: usize = 32;
 pub const MAX_REQUEST_BYTES: usize = 128 * 1024;
@@ -1652,6 +1657,44 @@ impl BackgroundTasks {
     #[cfg(debug_assertions)]
     pub fn fail_for_test(&self, error: &str) {
         self.lock().failure = Some(error.into());
+    }
+
+    /// Admits background task `id`, whose requests go to `provider`, and settles its launch as
+    /// the turn that called it would. Answers its task id.
+    #[cfg(debug_assertions)]
+    pub async fn admit_for_test(
+        &self,
+        id: &str,
+        provider: Arc<dyn Provider>,
+    ) -> Result<String, String> {
+        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(id));
+        ctx.provider = provider;
+        let request = TaskRequest {
+            prompt: Some(id.into()),
+            label: id.into(),
+            task: TaskIdentity::Derive,
+            mode: None,
+            profile: None,
+            model: Default::default(),
+            output_schema: None,
+            call_id: id.into(),
+            provenance: None,
+        };
+        let TaskDelivery::Background(card) = self.execute(&ctx, request, true).await? else {
+            return Err(RESUME_NOT_BACKGROUND.into());
+        };
+        let launched = Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: id.into(),
+                content: id.into(),
+                is_error: false,
+                output_ref: None,
+            }],
+            ..Default::default()
+        };
+        self.settle_launches(&[launched]).await?;
+        Ok(card.task_id)
     }
 
     pub async fn workflow_admission(&self) -> Result<MutexGuardArc<()>, String> {

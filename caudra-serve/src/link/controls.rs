@@ -12,6 +12,7 @@ use super::channels::open_native;
 use super::dial::{Dialer, Hub, HubEnd};
 use super::headless::{NodeError, chosen, hub_lines, pair_pin};
 use super::policy::PolicySnapshot;
+use super::registry::node_id;
 
 #[cfg(unix)]
 const LOCAL_ID: &str = "local";
@@ -260,6 +261,12 @@ impl LinkedControl {
                 .await
                 .unwrap_or(Err(LinkError::Closed(CloseCode::LinkLost)))
         }
+    }
+
+    /// The key this process's sessions are addressed under, which the server of this machine
+    /// shares.
+    pub fn node_key(&self) -> String {
+        node_id(self.dialer.store.identity().public())
     }
 
     pub fn list(&self) -> Result<String, NodeError> {

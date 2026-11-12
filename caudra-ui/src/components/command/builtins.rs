@@ -405,6 +405,10 @@ const OPERATION_ID: &[Arg] = &[
     )
     .required(),
 ];
+const MOVE_NOW: &[Choice] = &[Choice::new(
+    words::NOW_ARG,
+    "Cancel the running turn and background tasks instead of waiting for them",
+)];
 const ACCEPT_EFFECTS: &[Choice] = &[Choice::new(
     "--accept-possible-effects",
     "Clear it without cancelling, undoing, or resending it",
@@ -470,6 +474,8 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     BuiltinCommand::new("/attach", "Open a session another node runs in a tab", Node::args(&[Arg::text("address", "<node>/<session>", None)]))
         .requires(&[Feature::Serve]),
     BuiltinCommand::new("/detach", "Close this remote tab, leaving its session running", LEAF)
+        .requires(&[Feature::Serve]),
+    BuiltinCommand::new("/move-to-server", "Hand this session to caudra serve and keep it open here as a remote tab", Node::args(&[Arg::words("when", "", MOVE_NOW)]))
         .requires(&[Feature::Serve]),
     BuiltinCommand::new("/compact", COMPACT_DESCRIPTION, LEAF).main_only(),
     BuiltinCommand::new(
