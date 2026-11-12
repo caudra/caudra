@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { dragScrollTop, layout, lineAt, MIN_SLIDER_HEIGHT, pixelViewport, type Layout, type Viewport } from "./minimap-layout"
+import { dragScrollTop, layout, lineAt, MIN_SLIDER_HEIGHT, pixelViewport, rowMap, type FoldedLines, type Layout, type Viewport } from "./minimap-layout"
 
 const MAP_HEIGHT = 600
 const CLIENT_HEIGHT = 500
@@ -42,6 +42,38 @@ test.each<[string, Parameters<typeof pixelViewport>[0], number, Omit<Viewport, "
     { lineCount: 101, firstLine: 1.5, lastLine: 26.5, scrollTop: 30, scrollHeight: 2010, clientHeight: CLIENT_HEIGHT }],
 ])("a scroller's pixels become rows for %s", (_, scroll, lineHeight, expected) => {
   expect(pixelViewport(scroll, lineHeight)).toEqual(expected)
+})
+
+const FOLD_LINES = 20
+const FOLDS: Record<string, FoldedLines[]> = {
+  none: [],
+  one: [{ first: 3, last: 6 }],
+  two: [{ first: 3, last: 6 }, { first: 10, last: 12 }],
+  nested: [{ first: 3, last: 15 }, { first: 5, last: 8 }],
+  adjacent: [{ first: 3, last: 6 }, { first: 6, last: 9 }],
+  overlapping: [{ first: 3, last: 6 }, { first: 5, last: 9 }],
+}
+
+test.each<[string, FoldedLines[], number, number[]]>([
+  ["no folds keep a row per line", FOLDS.none, FOLD_LINES, [0, 1, 2, 3, 4, 5, 6]],
+  ["a fold merges its lines into its header's row", FOLDS.one, FOLD_LINES - 3, [0, 1, 2, 2, 2, 2, 3]],
+  ["a second fold skips its lines after the first's", FOLDS.two, FOLD_LINES - 5, [0, 1, 2, 2, 2, 2, 3, 4, 5, 6, 6, 6, 7]],
+  ["a fold inside a folded one adds nothing", FOLDS.nested, FOLD_LINES - 12, [0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3]],
+  ["a fold starting on a folded line joins its row", FOLDS.adjacent, FOLD_LINES - 6, [0, 1, 2, 2, 2, 2, 2, 2, 2, 3]],
+  ["overlapping folds hide their union", FOLDS.overlapping, FOLD_LINES - 6, [0, 1, 2, 2, 2, 2, 2, 2, 2, 3]],
+])("the row map: %s", (_, folds, rows, rowOfLine) => {
+  const map = rowMap(FOLD_LINES, folds)
+  expect(map.rows).toBe(rows)
+  expect(rowOfLine.map((_, line) => map.row(line))).toEqual(rowOfLine)
+})
+
+test.each(Object.entries(FOLDS))("each row maps back to the first line shown in it: %s folds", (_, folds) => {
+  const map = rowMap(FOLD_LINES, folds)
+  for (let row = 0; row < map.rows; row++) {
+    const line = map.line(row)
+    expect(map.row(line)).toBe(row)
+    if (line > 0) expect(map.row(line - 1)).toBe(row - 1)
+  }
 })
 
 test.each<[string, number, number, number, number]>([

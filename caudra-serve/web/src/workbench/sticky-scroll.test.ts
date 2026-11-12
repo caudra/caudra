@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { ensureSyntaxTree } from "@codemirror/language"
+import { codeFolding, ensureSyntaxTree, foldable, foldEffect } from "@codemirror/language"
 import { css } from "@codemirror/lang-css"
 import { javascript } from "@codemirror/lang-javascript"
 import { json } from "@codemirror/lang-json"
@@ -8,7 +8,7 @@ import { python } from "@codemirror/lang-python"
 import { rust } from "@codemirror/lang-rust"
 import { EditorState, type Extension } from "@codemirror/state"
 
-import { maxStickyLines, scopes, stickyLayout, type Placement, type Scope } from "./sticky-scroll"
+import { foldedAway, maxStickyLines, scopes, stickyLayout, type Placement, type Scope } from "./sticky-scroll"
 
 const PARSE_TIMEOUT_MS = 5_000
 const LINE_HEIGHT = 10
@@ -79,4 +79,18 @@ test.each<[string, number, number]>([
   ["an editor shorter than three lines", 20, 0],
 ])("%s pins up to its cap", (_, height, max) => {
   expect(maxStickyLines(height, LINE_HEIGHT)).toBe(max)
+})
+
+test.each<[string, number | null, boolean[]]>([
+  ["no fold keeps every scope", null, [false, false, false]],
+  ["a folded method hides only its own scope", 3, [false, false, true]],
+  ["a folded impl hides itself and the method inside it", 2, [false, true, true]],
+  ["a folded module hides every scope", 1, [true, true, true]],
+])("folds and sticky scopes: %s", (_, folded, expected) => {
+  let state = parsed(NESTED_RUST, [rust(), codeFolding()])
+  if (folded !== null) {
+    const line = state.doc.line(folded)
+    state = state.update({ effects: foldEffect.of(foldable(state, line.from, line.to)!) }).state
+  }
+  expect(scopes(state, 0, state.doc.length).map(scope => foldedAway(state, scope))).toEqual(expected)
 })

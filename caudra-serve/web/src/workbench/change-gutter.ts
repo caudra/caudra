@@ -1,11 +1,12 @@
 import { isolateHistory } from "@codemirror/commands"
-import { defaultHighlightStyle, language } from "@codemirror/language"
+import { defaultHighlightStyle, foldedRanges, language, unfoldEffect } from "@codemirror/language"
 import { EditorState, RangeSet, StateEffect, StateField, type Text } from "@codemirror/state"
 import { Decoration, EditorView, GutterMarker, WidgetType, gutter, keymap, type DecorationSet } from "@codemirror/view"
 
 import { renderOldLines } from "@/diff/editor"
 import { HUNK_KEYS } from "@/diff/hunk"
 import { diffModel, type DiffModel, type DiffStructure, type HunkRef } from "@/diff/model"
+import { gutterButtons } from "./gutter-buttons"
 import { minimapHighlight } from "./minimap-frame"
 import "./change-gutter.css"
 
@@ -17,6 +18,7 @@ type Changes = { source: FileChanges | null; model: DiffModel | null; hunks: Cha
 export const setChanges = StateEffect.define<FileChanges | null>()
 const openChange = StateEffect.define<number | null>()
 const lineStart = (doc: Text, line: number) => line > doc.lines ? doc.length : doc.line(Math.max(1, line)).from
+const peekPosition = (doc: Text, hunk: ChangeHunk) => doc.lineAt(Math.max(hunk.from, hunk.to - 1)).to
 
 export function changeHunks(state: EditorState, source: FileChanges, model = diffModel(source.structure, { old: source.old, new: state.sliceDoc() })): ChangeHunk[] {
   const old = EditorState.create({ doc: source.old, extensions: EditorState.lineSeparator.of(state.lineBreak) })
@@ -57,7 +59,7 @@ export const changeState = StateField.define<Changes>({
     const hunk = open === null ? undefined : hunks[open]
     const decorations = hunk && source && model ? Decoration.set([Decoration.widget({
       widget: new ChangePeek(hunk, hunks.length, source, model), block: true, side: 1,
-    }).range(transaction.newDoc.lineAt(Math.max(hunk.from, hunk.to - 1)).to)]) : Decoration.none
+    }).range(peekPosition(transaction.newDoc, hunk))]) : Decoration.none
     return { source, model, hunks, open, decorations }
   },
   provide: field => EditorView.decorations.from(field, value => value.decorations),
@@ -73,7 +75,12 @@ function closePeek(view: EditorView) {
 function showPeek(view: EditorView, index: number, focus: boolean) {
   const hunk = view.state.field(changeState).hunks[index]
   if (!hunk) return false
-  view.dispatch({ effects: [openChange.of(index), EditorView.scrollIntoView(Math.max(hunk.from, hunk.to - 1), { y: "center" })] })
+  const peek = peekPosition(view.state.doc, hunk)
+  const unfold: StateEffect<unknown>[] = []
+  foldedRanges(view.state).between(hunk.from, hunk.to, (from, to) => {
+    if ((from <= peek && peek < to) || hunk.marks.some(mark => from < mark.at && mark.at <= to)) unfold.push(unfoldEffect.of({ from, to }))
+  })
+  view.dispatch({ effects: [...unfold, openChange.of(index), EditorView.scrollIntoView(Math.max(hunk.from, hunk.to - 1), { y: "center" })] })
   if (focus) {
     const peek = view.dom.querySelector<HTMLElement>(".cm-change-peek")
     if (peek) peek.focus()
@@ -191,15 +198,32 @@ class ChangePeek extends WidgetType {
   }
 }
 
+/** The start of the line that shows `position`: a folded line shows on its fold's first line. */
+function shownLine(state: EditorState, position: number) {
+  let start = state.doc.lineAt(position).from
+  foldedRanges(state).between(start, start, (from, to) => {
+    if (from >= start || start > to) return
+    start = state.doc.lineAt(from).from
+    return false
+  })
+  return start
+}
+
+/** One marker per shown line, the first of its marks, so a folded change marks its fold's first line. */
+export function changeMarkers(state: EditorState) {
+  const marked = new Set<number>()
+  return RangeSet.of(state.field(changeState).hunks.flatMap((hunk, index) => hunk.marks.flatMap(mark => {
+    const line = shownLine(state, mark.at)
+    if (marked.has(line)) return []
+    marked.add(line)
+    return [new ChangeMarker(index, mark).range(line)]
+  })), true)
+}
+
 export const changeGutter = [changeState, gutter({
   class: "cm-change-gutter",
-  markers: view => RangeSet.of(view.state.field(changeState).hunks.flatMap((hunk, index) => hunk.marks.map(mark =>
-    new ChangeMarker(index, mark).range(view.state.doc.lineAt(mark.at).from))), true),
-}), EditorView.updateListener.of(({ view, state }) => {
-  if (!state.field(changeState).hunks.length) return
-  view.dom.querySelector(".cm-gutters")?.removeAttribute("aria-hidden")
-  view.dom.querySelector(".cm-lineNumbers")?.setAttribute("aria-hidden", "true")
-}), keymap.of([
+  markers: view => changeMarkers(view.state),
+}), gutterButtons, keymap.of([
   { key: "Alt-F3", run: view => moveChange(view, 1) },
   { key: "Alt-Shift-F3", run: view => moveChange(view, -1) },
   { key: HUNK_KEYS.stage, run: view => atCursor(view, stageChange) },

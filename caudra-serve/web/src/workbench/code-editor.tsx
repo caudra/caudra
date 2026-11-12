@@ -11,6 +11,7 @@ import { changeGutter, setChanges, type FileChanges } from "./change-gutter"
 import { compareConflict, conflictMarkers } from "./conflict-markers"
 import { editing, reading } from "./editing"
 import { find } from "./find"
+import { folding } from "./fold"
 import { language } from "./language"
 import { minimap } from "./minimap"
 import { minimapHighlight } from "./minimap-frame"
@@ -65,7 +66,7 @@ export default function CodeEditor(props: Props) {
     const editor = new EditorView({ parent: host.current, state: EditorState.create({
       doc: current.current.value,
       extensions: [
-        EditorView.cspNonce.of(getNonce() ?? ""), EditorState.readOnly.of(!current.current.onChange), lineNumbers(), changeGutter, drawSelection(), highlightActiveLine(),
+        EditorView.cspNonce.of(getNonce() ?? ""), EditorState.readOnly.of(!current.current.onChange), lineNumbers(), changeGutter, folding, drawSelection(), highlightActiveLine(),
         highlight.of(highlighting()), wrapSlot.of(wordWrap(wrap)), occurrences,
         EditorState.lineSeparator.of(current.current.value.includes("\r\n") ? "\r\n" : "\n"),
         find, current.current.onChange ? editing({ path: props.path, save: () => current.current.save?.() }) : reading({ path: props.path }),
