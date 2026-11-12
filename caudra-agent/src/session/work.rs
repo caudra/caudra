@@ -166,6 +166,8 @@ struct Inner {
     plan_entry: PlanEntry,
     save: SaveResponder,
     subscribers: Arc<Subscribers>,
+    /// Woken each time the session starts an automation runtime.
+    starts: Subscribers<()>,
     owned: StdMutex<Owned>,
 }
 
@@ -197,8 +199,13 @@ impl HeldAutomationEvents {
 }
 
 /// The in-process subscribers, each lossless.
-#[derive(Default)]
-struct Subscribers(StdMutex<Vec<flume::Sender<AutomationEvent>>>);
+struct Subscribers<T = AutomationEvent>(StdMutex<Vec<flume::Sender<T>>>);
+
+impl<T> Default for Subscribers<T> {
+    fn default() -> Self {
+        Self(StdMutex::default())
+    }
+}
 
 /// A session's running automation runtime, as its front end reports to it: what the runtime
 /// last heard, so each signal goes out on a change only, and what it announces.
@@ -223,6 +230,7 @@ impl SessionRuntimes {
             plan_entry,
             save,
             subscribers: Arc::default(),
+            starts: Subscribers::default(),
             owned: StdMutex::default(),
         }))
     }
@@ -243,6 +251,12 @@ impl SessionRuntimes {
     /// Subscribe before the runtime starts to see its first events.
     pub fn subscribe(&self) -> Receiver<AutomationEvent> {
         self.0.subscribers.subscribe()
+    }
+
+    /// A wake each time the session starts an automation runtime from now on, which announces
+    /// no event of its own.
+    pub fn watch_starts(&self) -> Receiver<()> {
+        self.0.starts.subscribe()
     }
 
     /// [`Self::subscribe`] now, for a client that takes the events later.
@@ -324,10 +338,13 @@ impl SessionRuntimes {
             stopped,
             self.0.save.clone(),
         ));
-        let mut owned = self.owned();
-        owned.automation = Some(runtime);
-        owned.automations = Some(Arc::clone(&automations));
-        owned.events = Some(EventsTask { stop, task });
+        {
+            let mut owned = self.owned();
+            owned.automation = Some(runtime);
+            owned.automations = Some(Arc::clone(&automations));
+            owned.events = Some(EventsTask { stop, task });
+        }
+        self.0.starts.publish(());
         Some(automations)
     }
 
@@ -406,6 +423,7 @@ impl SessionRuntimes {
             ..
         } = std::mem::take(&mut *self.owned());
         self.0.subscribers.close();
+        self.0.starts.close();
         interrupt();
         let stopped = match &background {
             Some(background) => background.shutdown().await,
@@ -418,18 +436,18 @@ impl SessionRuntimes {
     }
 }
 
-impl Subscribers {
-    fn lock(&self) -> MutexGuard<'_, Vec<flume::Sender<AutomationEvent>>> {
+impl<T: Clone> Subscribers<T> {
+    fn lock(&self) -> MutexGuard<'_, Vec<flume::Sender<T>>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn subscribe(&self) -> Receiver<AutomationEvent> {
+    fn subscribe(&self) -> Receiver<T> {
         let (sender, receiver) = flume::unbounded();
         self.lock().push(sender);
         receiver
     }
 
-    fn publish(&self, event: AutomationEvent) {
+    fn publish(&self, event: T) {
         self.lock()
             .retain(|subscriber| subscriber.send(event.clone()).is_ok());
     }

@@ -1,16 +1,21 @@
 //! A remote tab reads its host's automations, hears what their runtime announces, and asks and
 //! holds the runtime as the host's own tab does.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_acp::{ConnectionPolicy, RemotePolicy};
 use caudra_agent::AgentConfig;
 use caudra_agent::automation::testing::AutomationFixture;
+use caudra_agent::session::control::{
+    ControlReply, SessionCommand, Transition, WorkspaceRebindTarget,
+};
 use caudra_automation::request::ProfileArming;
 use caudra_automation::snapshot::{AutomationState, PauseSource};
-use caudra_config::{Feature, FeatureFlags};
+use caudra_config::{Feature, FeatureFlags, PermissionsConfig};
 use caudra_storage::sessions::PermissionMode;
+use tempfile::TempDir;
 use test_case::test_case;
 
 use super::remote_tab::{Linked, unclocked, within};
@@ -44,6 +49,13 @@ const CAP_IGNORED: &str = "a link held below auto must refuse to arm a script";
 const SIGNAL_DIVERGED: &str =
     "a remote tab must pause and resume its host's automations as its tab does";
 const DUE_DIVERGED: &str = "a remote tab must hold a delivery while it could not take one in";
+/// A project script of the directory the session starts in, which a move leaves behind.
+const LEFT_BEHIND: &str = "left-behind";
+const PROJECT_SCRIPTS: &str = ".caudra/automations";
+const NOT_MOVED: &str = "the host's session moved";
+const NOT_RESTARTED: &str = "a move restarts the host's automation runtime where it moved";
+const RESTART_UNSHOWN: &str =
+    "a remote tab must show the runtime a move restarted, as the host's tab does at the boundary";
 
 /// Which tab acts.
 #[derive(Clone, Copy, Debug)]
@@ -360,4 +372,61 @@ fn a_remote_tab_finds_no_automations_where_its_host_runs_none() {
         (false, Some(UNAVAILABLE_MSG.to_owned())),
         "{SHOWN_DIVERGED}"
     );
+}
+
+/// Moves the session `app` runs to `cwd`, as a person's `cd` there does.
+fn move_to(app: &App, cwd: &Path) {
+    let (reply, replied) = ControlReply::channel();
+    app.session_runtime
+        .as_ref()
+        .unwrap()
+        .request(
+            SessionCommand::Transition {
+                transition: Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
+                    cwd: cwd.to_path_buf(),
+                    permissions: PermissionsConfig::default(),
+                })),
+                reply,
+            }
+            .into(),
+        )
+        .unwrap();
+    replied.recv().unwrap().expect(NOT_MOVED);
+}
+
+/// A move restarts the host's automation runtime where the session moved, and the runtime
+/// announces nothing as it boots there with no script: a remote tab still shows its mirror, as
+/// the host's tab does once it took the boundary.
+#[test]
+fn a_remote_tab_shows_the_runtime_a_move_restarted_as_the_hosts_tab_does() {
+    let mut app = test_app();
+    let fixture = AutomationFixture::default();
+    let scripts = Path::new(&app.state.session.cwd).join(PROJECT_SCRIPTS);
+    fixture.script(&scripts, LEFT_BEHIND, ARMED_TRIGGER, "");
+    let mut linked = linked(&mut app, &fixture, &[], None);
+    let first = linked.local.automations().expect(NEVER_BOOTED);
+    let listed = |app: &App| {
+        app.automation_state()
+            .is_some_and(|state| state.find(LEFT_BEHIND).is_some())
+    };
+    let joined_listing = within(|| listed(&linked.remote_app));
+    let moved_to = TempDir::new().unwrap();
+
+    move_to(&app, moved_to.path());
+    let restarted = within(|| {
+        linked.local.automations().is_some_and(|automations| {
+            !Arc::ptr_eq(&automations, &first) && automations.handle().is_booted()
+        })
+    });
+    linked.local.apply_to_app(&mut app);
+    let followed = within(|| mirrored(&linked.remote_app, &app));
+    let locally = automations_shown(&mut app, LEFT_BEHIND);
+    let remotely = automations_shown(&mut linked.remote_app, LEFT_BEHIND);
+    let left = listed(&linked.remote_app);
+    linked.close();
+
+    assert!(joined_listing, "{MIRROR_DIVERGED}");
+    assert!(restarted, "{NOT_RESTARTED}");
+    assert!(followed && !left, "{RESTART_UNSHOWN}");
+    assert_eq!(remotely, locally, "{RESTART_UNSHOWN}");
 }

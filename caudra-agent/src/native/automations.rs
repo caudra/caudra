@@ -45,6 +45,7 @@ pub struct WireAutomations {
 pub struct AutomationFeed {
     runtimes: WeakRuntimes,
     events: Receiver<AutomationEvent>,
+    starts: Receiver<()>,
     pending: Vec<AutomationEvent>,
     sent: Option<Option<Arc<AutomationState>>>,
     closed: bool,
@@ -59,6 +60,7 @@ impl AutomationFeed {
         Self {
             runtimes: runtimes.downgrade(),
             events: runtimes.subscribe(),
+            starts: runtimes.watch_starts(),
             pending: Vec::new(),
             sent: None,
             closed: false,
@@ -67,16 +69,19 @@ impl AutomationFeed {
         }
     }
 
-    /// Resolves once the runtime announced an event or booted. Never resolves once the session
-    /// stopped announcing.
+    /// Resolves once the runtime announced an event or booted, or the session started another.
+    /// Never resolves once the session stopped announcing.
     pub async fn woken(&mut self) {
         if self.closed {
             return future::pending().await;
         }
-        let announced = future::or(async { Some(self.events.recv_async().await) }, async {
-            let _ = self.boots.1.recv_async().await;
-            None
-        })
+        let announced = future::or(
+            async { Some(self.events.recv_async().await) },
+            future::or(
+                async { self.boots.1.recv_async().await.ok().and(None) },
+                async { self.starts.recv_async().await.err().map(Err) },
+            ),
+        )
         .await;
         match announced {
             Some(Ok(event)) => self.pending.push(event),
