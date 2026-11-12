@@ -7,6 +7,8 @@ import { CHAR_WIDTH, dragScrollTop, layout, lineAt, MINIMAP_WIDTH, ROW_HEIGHT, t
 import "./minimap.css"
 
 const DRAGGING = "cm-minimap-dragging"
+/** How far, in CSS pixels, a press on the slider may move and still count as a click. */
+const CLICK_SLOP = 3
 
 export type Palette = { highlighter: Highlighter; colors: string[] }
 type Span = { from: number; to: number; color: string }
@@ -18,7 +20,7 @@ export type Reading<T> = { viewport: Omit<Viewport, "mapHeight">; key: string; d
 export type Canvas = { layout: Layout; width: number; height: number; pixelRatio: number }
 type Measured<T> = Canvas & { lineCount: number; key: string; data: T }
 type MeasureRequest<R> = { key: unknown; read: () => R; write: (measured: R) => void }
-type Drag = { pointer: number; startY: number; startScroll: number; layout: Layout }
+type Drag = { pointer: number; startY: number; startScroll: number; layout: Layout; moved: boolean }
 
 /** What a minimap draws and scrolls. */
 export interface Surface<T> {
@@ -95,8 +97,8 @@ export function paintLine(context: CanvasRenderingContext2D, doc: Text, number: 
   paintRow(context, doc.sliceString(line.from, end), line.from, spans, x, y, glyphHeight, foreground, tabSize, columns)
 }
 
-/** A minimap's canvas and slider over `surface`: a click shows that row, and dragging the
- * slider or scrolling over the map scrolls the surface. */
+/** A minimap's canvas and slider over `surface`: a click anywhere shows that row, and dragging
+ * the slider or scrolling over the map scrolls the surface. */
 export class MinimapFrame<T> {
   readonly surface: Surface<T>
   readonly root = document.createElement("div")
@@ -178,27 +180,35 @@ export class MinimapFrame<T> {
     this.surface.paint(context, measured, measured.data)
   }
 
+  /** Shows the row drawn at `clientY` as `placed` lays the rows out. */
+  revealAt(clientY: number, placed: Layout) {
+    this.surface.reveal(lineAt(clientY - this.root.getBoundingClientRect().top, placed, this.lineCount) - 1)
+  }
+
   pointerDown = (event: PointerEvent) => {
     if (event.button !== 0 || !this.placed) return
     event.preventDefault()
-    if (event.target === this.slider) {
-      this.root.setPointerCapture(event.pointerId)
-      this.drag = { pointer: event.pointerId, startY: event.clientY, startScroll: this.surface.scroller.scrollTop, layout: this.placed }
-      this.slider.classList.add(DRAGGING)
-      return
-    }
-    this.surface.reveal(lineAt(event.clientY - this.root.getBoundingClientRect().top, this.placed, this.lineCount) - 1)
+    if (event.target !== this.slider) return this.revealAt(event.clientY, this.placed)
+    this.root.setPointerCapture(event.pointerId)
+    this.drag = { pointer: event.pointerId, startY: event.clientY, startScroll: this.surface.scroller.scrollTop, layout: this.placed, moved: false }
+    this.slider.classList.add(DRAGGING)
   }
 
   pointerMove = (event: PointerEvent) => {
-    if (this.drag?.pointer !== event.pointerId) return
-    this.surface.scroller.scrollTop = dragScrollTop(this.drag.startScroll, event.clientY - this.drag.startY, this.drag.layout)
+    const { drag } = this
+    if (drag?.pointer !== event.pointerId) return
+    const delta = event.clientY - drag.startY
+    if (!drag.moved && Math.abs(delta) <= CLICK_SLOP) return
+    drag.moved = true
+    this.surface.scroller.scrollTop = dragScrollTop(drag.startScroll, delta, drag.layout)
   }
 
   pointerEnd = (event: PointerEvent) => {
-    if (this.drag?.pointer !== event.pointerId) return
+    const { drag } = this
+    if (drag?.pointer !== event.pointerId) return
     this.drag = null
     this.slider.classList.remove(DRAGGING)
+    if (!drag.moved && event.type === "pointerup") this.revealAt(drag.startY, drag.layout)
   }
 
   wheel = (event: WheelEvent) => {

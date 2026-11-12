@@ -270,6 +270,10 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
     await page.mouse.up()
     await expect.poll(scrollTop).toBe(0)
     await expect(longEditor.locator(".cm-activeLine")).toContainText("line50")
+    const box = (await minimap.locator(".cm-minimap-slider").boundingBox())!
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height - 2)
+    await expect.poll(scrollTop).toBeGreaterThan(0)
+    await expect(longEditor.locator(".cm-activeLine")).toContainText("line50")
     await page.mouse.move(map.x + map.width / 2, map.y + map.height / 2)
     await page.mouse.wheel(0, map.height)
     await expect.poll(scrollTop).toBeGreaterThan(0)

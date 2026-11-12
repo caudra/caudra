@@ -99,6 +99,6 @@ const theme = EditorView.theme({
   [`@container (max-width: ${MIN_EDITOR_WIDTH - 1}px)`]: { ".cm-minimap": { display: "none" }, ".cm-scroller, .cm-panels": { marginRight: 0 } },
 })
 
-/** A scaled-down view of the file beside the editor, without the lines folds hide: a click shows
- * that line, and dragging its slider or scrolling over it scrolls the editor. */
+/** A scaled-down view of the file beside the editor, without the lines folds hide: a click
+ * anywhere shows that line, and dragging its slider or scrolling over it scrolls the editor. */
 export const minimap: Extension = [ViewPlugin.fromClass(Minimap), theme]
