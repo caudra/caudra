@@ -69,7 +69,7 @@ use caudra_agent::tools::PathLocks;
 use caudra_agent::tools::native::html_render;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, Report, eyre};
-use flume::TryRecvError;
+use flume::{Sender, TryRecvError};
 use peers::{MovingOut, PeerRegistration, Release, Vacating};
 
 use crate::sandbox::{
@@ -91,8 +91,9 @@ use caudra_agent::remote_project_context::{RemoteProjectContext, load_remote_pro
 use caudra_agent::session::control::{
     BEING_REMOVED, ControlError, Controller, QueueControl, QueueOutcome, QueuePrompt, QueueRefusal,
     QueueRequest, RunControl, SessionCommand as ControlRequest, Transition, TransitionReceipt,
-    WorkspaceRebindTarget,
+    VacateHook, WorkspaceRebindTarget,
 };
+use caudra_agent::session::restore_guard::RestoreGuard;
 use caudra_agent::session::scheduler::{AutomaticInput, DeliveryReport, SessionFacts, Verdict};
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::AutopilotEvent;
@@ -1590,7 +1591,49 @@ struct SpawnCtx {
     replies: PendingReplies,
 }
 
+/// Where the runtimes of a loop's tabs ask it for restore holds and hand back removals' requests.
+#[derive(Clone)]
+pub(crate) struct LoopAsks {
+    restore_holds: Sender<RestoreHoldRequest>,
+    vacates: Sender<VacateAsk>,
+}
+
+impl LoopAsks {
+    /// The guard and the hook the runtime of the tab showing `session` asks the loop through.
+    pub(crate) fn tab_hooks(
+        &self,
+        session: CaudraId,
+    ) -> (Arc<dyn RestoreGuard>, Arc<dyn VacateHook>) {
+        (
+            Arc::new(TabRestoreGuard {
+                session,
+                requests: self.restore_holds.clone(),
+            }),
+            Arc::new(TabVacateHook {
+                session,
+                requests: self.vacates.clone(),
+            }),
+        )
+    }
+
+    /// The asks of a loop that has gone, which a restore hears as busy and a removal as closed.
+    #[cfg(test)]
+    pub(crate) fn unheard() -> Self {
+        Self {
+            restore_holds: RestoreHolds::default().requests,
+            vacates: VacateAsks::default().requests,
+        }
+    }
+}
+
 impl SpawnCtx {
+    fn loop_asks(&self) -> LoopAsks {
+        LoopAsks {
+            restore_holds: self.restore_holds.requests.clone(),
+            vacates: self.vacates.requests.clone(),
+        }
+    }
+
     fn resolve_model(&self, spec: &str) -> Result<(Model, Arc<dyn Provider>), String> {
         if !self.model_policy.allows(spec) {
             return Err(format!("{MODEL_POLICY_ERR}: {spec}"));
@@ -1760,6 +1803,7 @@ impl SpawnCtx {
         path_locks: Arc<PathLocks>,
         armings: Vec<ProfileArming>,
     ) -> TabParams {
+        let (restore_guard, vacate_hook) = self.loop_asks().tab_hooks(app.state.session.id);
         TabParams {
             runtime: TabRuntime {
                 permissions: Some(Arc::clone(&app.permissions)),
@@ -1774,14 +1818,8 @@ impl SpawnCtx {
                 peer_checkpoint: true,
                 handed_resume: true,
                 peer_hold: Some(app.peer_hold.clone()),
-                restore_guard: Some(Arc::new(TabRestoreGuard {
-                    session: app.state.session.id,
-                    requests: self.restore_holds.requests.clone(),
-                })),
-                vacate_hook: Some(Arc::new(TabVacateHook {
-                    session: app.state.session.id,
-                    requests: self.vacates.requests.clone(),
-                })),
+                restore_guard: Some(restore_guard),
+                vacate_hook: Some(vacate_hook),
                 drops_empty: Some(app.ui_config.default_mode),
                 without_background: !self.background_enabled,
                 plan_entry: PlanEntry::Keep,
@@ -7223,7 +7261,7 @@ mod tests {
     use caudra_agent::permissions::{AutopilotNote, PermissionRequest};
     use caudra_agent::resume_testing::{gated_remote_workspace, remote_workspace};
     use caudra_agent::session::BacklogLimits;
-    use caudra_agent::session::control::{CancelTarget, ControlReply, SessionCommand};
+    use caudra_agent::session::control::{CancelTarget, ControlReply, Leave, SessionCommand};
     use caudra_agent::session::scheduler::{STOP_FAILED_REFUSAL, WAKES_SUPPRESSED_STOP_FAILED};
     use caudra_agent::tools::native::plan::PlanTarget;
     use caudra_agent::types::{AskedQuestion, QuestionEvent};
@@ -10276,6 +10314,52 @@ mod tests {
         assert!(lease.is_ok(), "{LEASE_KEPT}");
     }
 
+    const HOLD_UNASKED: &str =
+        "a test tab's runtime must ask its loop to hold the tabs it restores";
+    const REMOVAL_KEPT: &str = "a test tab's runtime must hand a removal's request to its loop";
+
+    /// A test's tab hands its runtime the restore guard and the vacate hook a running TUI's tab
+    /// hands it, so the runtime asks the loop the tab runs in as a tab's runtime asks.
+    #[test]
+    fn a_test_tabs_runtime_asks_its_loop_as_a_running_tabs_does() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let mut tab = test_host::Tab::new(&ctx.storage, &runtime.app, Arc::new(PlanProvider));
+        tab.loop_asks = ctx.loop_asks();
+        runtime.handles.close();
+        runtime.handles = tab.attach(
+            test_host::app_session(&runtime.app),
+            Arc::clone(&runtime.lease),
+            &runtime.app,
+            ctx.config.clone(),
+        );
+        let session = runtime.id();
+        let (restored, _) = ControlReply::channel();
+        runtime
+            .handles
+            .forward(SessionCommand::Unrevert { reply: restored });
+        let hold = ctx.restore_holds.received.recv_timeout(OPEN_DEADLINE);
+        let (_order, leave) = Leave::pair();
+        let (left, _) = ControlReply::channel();
+        runtime.handles.forward(SessionCommand::Vacate {
+            root: PathBuf::from(&runtime.app.state.session.cwd),
+            destination: None,
+            deadline: Instant::now() + OPEN_DEADLINE,
+            leave,
+            reply: left,
+        });
+        let ask = ctx.vacates.received.recv_timeout(OPEN_DEADLINE);
+        runtime.handles.close();
+
+        assert!(
+            matches!(hold, Ok(RestoreHoldRequest::Hold { session: held, .. }) if held == session),
+            "{HOLD_UNASKED}"
+        );
+        assert!(
+            matches!(ask, Ok(VacateAsk { session: asked, .. }) if asked == session),
+            "{REMOVAL_KEPT}"
+        );
+    }
+
     /// The UI restarts around a worktree move, so a tab whose stop outlasts the UI's deadline
     /// ends the move with the relocation error instead of reaching a new host beside the
     /// runtime still stopping it.
@@ -10285,6 +10369,7 @@ mod tests {
         let (guards, reached, lift) = test_host::stop_barrier();
         let mut tab = test_host::Tab::new(&ctx.storage, &runtime.app, Arc::new(PlanProvider));
         tab.stop_guards = Some(guards);
+        tab.loop_asks = ctx.loop_asks();
         runtime.handles.close();
         runtime.handles = tab.attach(
             test_host::app_session(&runtime.app),
@@ -10335,6 +10420,7 @@ mod tests {
         let (guards, reached, lift) = test_host::stop_barrier();
         let mut tab = test_host::Tab::new(&ctx.storage, &runtime.app, Arc::new(PlanProvider));
         tab.stop_guards = Some(guards);
+        tab.loop_asks = ctx.loop_asks();
         runtime.handles.close();
         runtime.handles = tab.attach(
             test_host::app_session(&runtime.app),

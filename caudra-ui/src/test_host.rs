@@ -48,6 +48,7 @@ use smol::net::unix::UnixStream;
 use crate::agent::AgentHandles;
 use crate::app::App;
 use crate::components::test_model;
+use crate::event_loop::LoopAsks;
 use crate::{AppSession, TabOpener};
 
 const TABS_ONLY: &str = "a test host opens only the sessions its tabs hand it";
@@ -239,6 +240,9 @@ pub(crate) struct Tab {
     pub(crate) pick_hold: Option<Arc<PickHold>>,
     /// What the tab's sessions stop their runtime through, none unless a test says so.
     pub(crate) stop_guards: Option<StopGuards>,
+    /// The loop the tab's runtimes ask for restore holds and hand removals back to, as the
+    /// event loop's tabs ask theirs: one gone unless a test runs the tab in a loop.
+    pub(crate) loop_asks: LoopAsks,
 }
 
 impl Tab {
@@ -262,6 +266,7 @@ impl Tab {
             },
             pick_hold: None,
             stop_guards: None,
+            loop_asks: LoopAsks::unheard(),
         }
     }
 
@@ -275,6 +280,7 @@ impl Tab {
             Arc::clone(&self.prompt_profiles).keeping(app.state.system_prompt_profile.as_ref());
         let registry = Arc::clone(&self.registry);
         let stop_guards = self.stop_guards.clone();
+        let (restore_guard, vacate_hook) = self.loop_asks.tab_hooks(app.state.session.id);
         TabParams {
             runtime: TabRuntime {
                 permissions: Some(Arc::clone(&self.permissions)),
@@ -288,6 +294,8 @@ impl Tab {
                 peer_checkpoint: true,
                 handed_resume: true,
                 peer_hold: Some(app.peer_hold.clone()),
+                restore_guard: Some(restore_guard),
+                vacate_hook: Some(vacate_hook),
                 drops_empty: Some(app.ui_config.default_mode),
                 without_background: self.without_background,
                 plan_entry: PlanEntry::Keep,
