@@ -11,7 +11,7 @@ const HOST = "github.com"
 const REPO = "octo/hello"
 const REMOTE = `https://${HOST}/${REPO}.git`
 const TOKEN = "fixture-token"
-const LAYOUT_KEY = "caudra-center-layout"
+const LAYOUTS_KEY = "caudra-center-layouts"
 type Runtime = { binary: string; env: Record<string, string>; project: string }
 
 test.skip(!!process.env.CAUDRA_E2E_GITHUB_LIVE_REPO, "Checkout tests require service fixtures and a local bare remote")
@@ -49,6 +49,11 @@ async function fixture(name: string, conflict: boolean) {
   return { runtime, root, head, git, gitAt }
 }
 
+interface SavedLayout {
+  used: number
+  layout: { tabs: Record<string, unknown>, activeGroup: string, groups: Record<string, { tabs: string[], active: string, recent: string[] }> }
+}
+
 async function openRequest(page: Page, runtime: Runtime, root: string, number: number) {
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
@@ -69,13 +74,14 @@ async function openRequest(page: Page, runtime: Runtime, root: string, number: n
   await settings.getByRole("button", { name: "Close", exact: true }).click()
   await hideSidebarSheet(page)
   await page.evaluate(({ key, host, repo, number }) => {
-    const layout = JSON.parse(localStorage.getItem(key)!)
+    const stored = JSON.parse(localStorage.getItem(key)!)
+    const { layout } = Object.values<SavedLayout>(stored.sets).sort((a, b) => b.used - a.used)[0]
     const id = `change-request:${encodeURIComponent(host)}/${encodeURIComponent(repo)}/${number}`
     layout.tabs[id] = { kind: "change-request", host, repo, number }
     const group = layout.groups[layout.activeGroup]
     group.tabs.push(id); group.active = id; group.recent.unshift(id)
-    localStorage.setItem(key, JSON.stringify(layout))
-  }, { key: LAYOUT_KEY, host: HOST, repo: REPO, number })
+    localStorage.setItem(key, JSON.stringify(stored))
+  }, { key: LAYOUTS_KEY, host: HOST, repo: REPO, number })
   await page.reload()
   await hideSidebarSheet(page)
   await expect(page.getByRole("heading", { name: new RegExp(`^#${number} `) }).filter({ visible: true })).toBeVisible()
