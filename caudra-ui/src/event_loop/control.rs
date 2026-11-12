@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_acp::NativeAttachment;
+use caudra_agent::native::QueueAsk;
 #[cfg(test)]
 use caudra_agent::session::SessionEvent;
 use caudra_agent::session::SessionSelection;
@@ -852,7 +853,8 @@ impl SessionRuntime {
     ) -> Result<QueueItemId, ControlError> {
         self.reset_run_notifications();
         prepend_preamble(&mut input.preamble, self.app.shell.drain_results());
-        self.handles.queue.push(QueueItem::Message {
+        let asked = self.app.queue.remote.as_ref().map(|_| input.clone());
+        let id = self.handles.queue.push(QueueItem::Message {
             text: input.message.clone(),
             image_count: input.images.len(),
             paste_ranges: Vec::new(),
@@ -862,7 +864,15 @@ impl SessionRuntime {
             displayed: true,
             prepared: false,
             controller,
-        })
+        })?;
+        if let Some(input) = asked {
+            self.app.queue.ask_host(QueueAsk::Submit {
+                id,
+                input,
+                admission: PromptAdmission::Queue,
+            });
+        }
+        Ok(id)
     }
 
     pub(super) fn change_model_with(

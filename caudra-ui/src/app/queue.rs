@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 
 use caudra_agent::autopilot::ActionName;
 use caudra_agent::headless::{SubmissionRefusal, Submitting};
+use caudra_agent::native::{CopiedQueue, QueueAsk, QueueNotice};
 use caudra_agent::session::control::{
     BEING_REMOVED, ControlError, Controller, EMPTY_PROMPT_ERR, GoalRequest, PLAN_TARGET_ERR,
     QueueControl, QueueEntrySnapshot, QueueLane, QueueReceipt, QueueRemoval, SessionCommand,
@@ -148,6 +149,9 @@ pub(crate) struct MessageQueue {
     /// Its held lane is shown after the live lanes and never dispatched on its own, so the live
     /// queue's emptiness, which gates every automatic run, ignores it.
     shared: Option<SessionQueue>,
+    /// The host's queue, when `shared` stands in for the queue of a session another host runs,
+    /// which hears each change the tab makes to it.
+    pub(crate) remote: Option<CopiedQueue>,
     /// Set by a restore from the stored session, so the next flush holds what
     /// it brings back instead of dispatching it.
     hold_next_restore: bool,
@@ -248,6 +252,14 @@ impl MessageQueue {
         self.sender().map_or(0, |s| s.len())
     }
 
+    /// Asks the host of a session another host runs for what the tab just did to the queue
+    /// that stands in for its own.
+    pub(crate) fn ask_host(&self, ask: QueueAsk) {
+        if let Some(remote) = &self.remote {
+            remote.ask_host(ask);
+        }
+    }
+
     pub(crate) fn remove_id(&mut self, id: QueueItemId) -> Option<QueueRemoval> {
         let message_id = if let Some(item) = self.take_id(id) {
             item.message_id()
@@ -256,6 +268,7 @@ impl MessageQueue {
             self.clamp_focus();
             removal.message_id
         };
+        self.ask_host(QueueAsk::Remove(id));
         Some(QueueRemoval { id, message_id })
     }
 
@@ -263,6 +276,7 @@ impl MessageQueue {
         let held = self.shared.as_ref().is_some_and(|shared| shared.hold(id));
         if held {
             self.select(id);
+            self.ask_host(QueueAsk::Hold(id));
         }
         held
     }
@@ -327,7 +341,9 @@ impl MessageQueue {
     }
 
     pub(crate) fn begin_edit(&mut self, id: QueueItemId) -> Option<InputState> {
-        self.shared.as_ref()?.begin_edit(id).map(Into::into)
+        let draft = self.shared.as_ref()?.begin_edit(id)?;
+        self.ask_host(QueueAsk::BeginEdit(id));
+        Some(draft.into())
     }
 
     pub(crate) fn edit_prepared(&mut self, id: QueueItemId, replacement: Box<AgentInput>) -> bool {
@@ -337,22 +353,40 @@ impl MessageQueue {
     }
 
     pub(crate) fn finish_edit(&mut self, id: QueueItemId, message: QueuedMessage) -> bool {
-        !message.text.trim().is_empty()
+        let asked = self.remote.as_ref().map(|_| QueueAsk::FinishEdit {
+            id,
+            message: message.clone(),
+        });
+        let finished = !message.text.trim().is_empty()
             && self
                 .shared
                 .as_ref()
-                .is_some_and(|shared| shared.finish_edit(id, message))
+                .is_some_and(|shared| shared.finish_edit(id, message));
+        if let Some(ask) = asked.filter(|_| finished) {
+            self.ask_host(ask);
+        }
+        finished
     }
 
     pub(crate) fn cancel_edit(&mut self, id: QueueItemId) -> bool {
-        self.shared
+        let cancelled = self
+            .shared
             .as_ref()
-            .is_some_and(|shared| shared.cancel_edit(id))
+            .is_some_and(|shared| shared.cancel_edit(id));
+        if cancelled {
+            self.ask_host(QueueAsk::CancelEdit(id));
+        }
+        cancelled
     }
 
     pub(crate) fn set_admission(&self, id: QueueItemId, admission: PromptAdmission) -> bool {
-        self.sender()
-            .is_some_and(|shared| shared.set_admission(id, admission))
+        let set = self
+            .sender()
+            .is_some_and(|shared| shared.set_admission(id, admission));
+        if set {
+            self.ask_host(QueueAsk::Admission { id, admission });
+        }
+        set
     }
 
     pub(crate) fn move_item(&mut self, id: QueueItemId, up: bool) -> bool {
@@ -365,6 +399,7 @@ impl MessageQueue {
         });
         if moved {
             self.select(id);
+            self.ask_host(QueueAsk::Move { id, up });
         }
         moved
     }
@@ -377,12 +412,17 @@ impl MessageQueue {
     pub(crate) fn set_delivery(&self, delivery: QueueDelivery) {
         if let Some(shared) = self.sender() {
             shared.set_delivery(delivery);
+            self.ask_host(QueueAsk::Delivery(delivery));
         }
     }
 
     pub(crate) fn toggle_delivery(&self) -> QueueDelivery {
-        self.sender()
-            .map_or(QueueDelivery::Separate, |shared| shared.toggle_delivery())
+        let Some(shared) = self.sender() else {
+            return QueueDelivery::Separate;
+        };
+        let delivery = shared.toggle_delivery();
+        self.ask_host(QueueAsk::Delivery(delivery));
+        delivery
     }
 
     pub(crate) fn viewport(&self) -> usize {
@@ -1428,6 +1468,15 @@ impl App {
         outcome
     }
 
+    /// Takes what the copy of a session another host runs said of the host's queue: a refused
+    /// edit flashes as the tab's own refusal does.
+    pub(crate) fn hear_queue_notice(&mut self, notice: QueueNotice) {
+        self.queue.clamp_focus();
+        if notice == QueueNotice::Refused {
+            self.flash(ALREADY_SENT_ERR.into());
+        }
+    }
+
     /// Hears that the session's runtime took a person's prompt from another controller,
     /// which names that controller as a prompt submitted here does.
     pub(crate) fn hear_person_prompt(&mut self, prompter: Option<&Controller>) {
@@ -1736,9 +1785,17 @@ impl App {
         }
         self.human_input();
         let _dispatch = shared.sender().lock_dispatch();
+        let input = self.queue.remote.as_ref().map(|_| submission.input.clone());
         let id = shared
             .push(submission.into_queue_item(admission))
             .map_err(queue_refusal)?;
+        if let Some(input) = input {
+            self.queue.ask_host(QueueAsk::Submit {
+                id,
+                input,
+                admission,
+            });
+        }
         let position = shared
             .sender()
             .panel_entries()

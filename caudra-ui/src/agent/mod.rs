@@ -15,7 +15,7 @@ use caudra_agent::context::{ContextKey, ContextStore};
 use caudra_agent::headless::{
     Broadcast, InteractiveRun, RunStarts, SessionShares, SubmissionRefusal, Submitting,
 };
-use caudra_agent::native::CopiedReads;
+use caudra_agent::native::{CopiedReads, QueueNotice};
 use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::changes::ReconcileReport;
 pub(crate) use caudra_agent::session::control::AgentCommand;
@@ -498,6 +498,11 @@ impl AgentHandles {
         app.sync_interrupted() || handed_over
     }
 
+    /// What the copy of a session another host runs tells the tab of the host's queue.
+    pub(crate) fn queue_notices(&self) -> Option<&flume::Receiver<QueueNotice>> {
+        Some(self.copied.as_ref()?.queue.notices())
+    }
+
     /// The path locks the session's tools write files under.
     pub(crate) fn path_locks(&self) -> &Arc<caudra_agent::tools::PathLocks> {
         &self.shares.path_locks
@@ -856,6 +861,7 @@ impl AgentHandles {
         app.main_control = Some(self.cancels.control().clone());
         app.run_cancels = Some(Arc::clone(&self.cancels));
         app.queue.set_shared(self.queue.clone());
+        app.queue.remote = self.copied.as_ref().map(|copied| copied.queue.clone());
         if in_process && self.goal.status().is_none() {
             self.goal.adopt(&app.state.goal);
         }

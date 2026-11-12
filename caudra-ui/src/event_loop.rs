@@ -79,6 +79,7 @@ use caudra_agent::code::runner as code_runner;
 use caudra_agent::command::CustomCommand;
 use caudra_agent::config_watch::ConfigSource;
 use caudra_agent::decisions::{DecisionFeature, Decisions};
+use caudra_agent::native::QueueNotice;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::{
     BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile,
@@ -2547,6 +2548,7 @@ enum Wake {
     Ui(UiAction),
     Agent(usize, Box<caudra_agent::Envelope>),
     PersonPrompted(usize, Option<Controller>),
+    QueueNotice(usize, QueueNotice),
     Boundary(usize, Box<SessionSnapshot>),
     Automation(usize, Box<AutomationEvent>),
     Background,
@@ -3390,6 +3392,11 @@ impl<'t> EventLoop<'t> {
                     res.ok().map(|prompter| Wake::PersonPrompted(i, prompter))
                 });
             }
+            if let Some(notices) = rt.handles.queue_notices() {
+                sel = sel.recv(notices, move |res| {
+                    res.ok().map(|notice| Wake::QueueNotice(i, notice))
+                });
+            }
             if !rt.handles.agent_rx.is_disconnected() {
                 sel = rt.handles.agent_rx.select(sel, move |res| {
                     res.ok().map(|event| match event {
@@ -3422,6 +3429,7 @@ impl<'t> EventLoop<'t> {
             Wake::PersonPrompted(i, prompter) => {
                 self.sessions[i].app.hear_person_prompt(prompter.as_ref());
             }
+            Wake::QueueNotice(i, notice) => self.sessions[i].app.hear_queue_notice(notice),
             Wake::Boundary(i, snapshot) => {
                 if let Some(actions) = self.sessions[i].follow_session_boundary(&snapshot) {
                     self.dispatch(i, actions);
