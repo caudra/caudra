@@ -374,6 +374,14 @@ function oldLines(old: OldText, model: DiffModel, lines: Lines): DeletedLine[] {
   })
 }
 
+export function renderOldLines(parent: HTMLElement, old: OldText, model: DiffModel, lines: Lines) {
+  for (const line of oldLines(old, model, lines)) {
+    const row = element("div", "cm-change-old-line")
+    fill(row, line.text, 0, line.text.length, line.tokens)
+    parent.append(row)
+  }
+}
+
 /** The new text with the old lines between, in the unified view. */
 export function paintUnified(doc: Text, model: DiffModel, layout: UnifiedLayout, old: OldText, actions: boolean, handlers: Handlers, lineHeight: number, widgets: LineWidgetSpec[] = [], lineActions = false) {
   const paired = new Map([...layout.oldLines].map(([next, before]) => [before, next]))

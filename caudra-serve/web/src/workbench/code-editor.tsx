@@ -7,6 +7,7 @@ import { oneDarkHighlightStyle } from "@codemirror/theme-one-dark"
 import { getNonce } from "get-nonce"
 
 import { watchEditorSelection } from "@/chat/cite-source"
+import { changeGutter, setChanges, type FileChanges } from "./change-gutter"
 import { compareConflict, conflictMarkers } from "./conflict-markers"
 import { editing, reading } from "./editing"
 import { find } from "./find"
@@ -24,7 +25,7 @@ const compareSlot = new Compartment()
 
 /** `reveal` scrolls to `line` again whenever it changes, and `find` opens the find panel. Without
  * `onChange` the text is read-only. With `compare`, each conflict block offers to open the merge editor at it. */
-type Props = { path: string; value: string; line: number; column?: number; reveal: number; find?: number; onChange?: (value: string) => void; save?: () => void; compare?: (index: number) => void }
+type Props = { path: string; value: string; line: number; column?: number; reveal: number; find?: number; onChange?: (value: string) => void; save?: () => void; compare?: (index: number) => void; changes?: FileChanges }
 
 export const editorTheme = EditorView.theme({
   "&": { height: "100%", backgroundColor: "var(--background)", color: "var(--foreground)" },
@@ -64,7 +65,7 @@ export default function CodeEditor(props: Props) {
     const editor = new EditorView({ parent: host.current, state: EditorState.create({
       doc: current.current.value,
       extensions: [
-        EditorView.cspNonce.of(getNonce() ?? ""), EditorState.readOnly.of(!current.current.onChange), lineNumbers(), drawSelection(), highlightActiveLine(),
+        EditorView.cspNonce.of(getNonce() ?? ""), EditorState.readOnly.of(!current.current.onChange), lineNumbers(), changeGutter, drawSelection(), highlightActiveLine(),
         highlight.of(highlighting()), wrapSlot.of(wordWrap(wrap)), occurrences,
         EditorState.lineSeparator.of(current.current.value.includes("\r\n") ? "\r\n" : "\n"),
         find, current.current.onChange ? editing({ path: props.path, save: () => current.current.save?.() }) : reading({ path: props.path }),
@@ -98,6 +99,9 @@ export default function CodeEditor(props: Props) {
     const editor = view.current
     if (editor && editor.state.sliceDoc() !== props.value) editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: props.value } })
   }, [props.value])
+  useEffect(() => {
+    view.current?.dispatch({ effects: setChanges.of(props.changes ?? null) })
+  }, [props.changes, props.path])
   useEffect(() => {
     const editor = view.current
     if (!editor) return

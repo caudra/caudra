@@ -9,6 +9,7 @@ import { documentMedia, hasTextPreview, useSaveFile } from "./file-tab-tools"
 import { HostedTab } from "./hosted-tab"
 import { dirty, errorMessage, snapshot } from "./model"
 import { useOpenInTab } from "./open"
+import { useFileChanges } from "./use-file-changes"
 
 const CodeEditor = lazy(() => import("./code-editor"))
 const DiffView = lazy(() => import("./diff-view"))
@@ -38,6 +39,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
   const open = useOpenInTab()
   const conflicted = workbench.status?.conflicts.some(entry => entry.path === path) ?? false
   const save = useSaveFile(id, path, workbench)
+  const changes = useFileChanges({ path, workbench, client, report: setError, confirm: setAction })
   useEffect(() => { if (edited) keep(id) }, [edited, id, keep])
   useEffect(() => {
     if (!focused) return
@@ -81,7 +83,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
         <div className="flex shrink-0 items-center justify-between border-b px-3 text-xs"><span>Disk compared with your draft</span><button className="wb-action" onClick={() => setComparison(null)}>Back to editor</button></div>
         <DiffView path={path} old={comparison} next={document.draft} />
       </> : media && (!sourceOpen || !textPreview) ? shown && <Preview key={media.kind === "svg" ? `${path}:${document.snapshot.hash}` : path} item={media} contents={document.draft} />
-        : <CodeEditor path={path} line={reveal.line} column={reveal.column} reveal={reveal.nonce} find={find} value={document.draft} onChange={draft => workbench.update(path, current => ({ ...current, draft }))} save={() => { void save() }} compare={conflicted ? index => open.merge(tab, path, index) : undefined} />}
+        : <CodeEditor path={path} line={reveal.line} column={reveal.column} reveal={reveal.nonce} find={find} value={document.draft} onChange={draft => workbench.update(path, current => ({ ...current, draft }))} save={() => { void save() }} compare={conflicted ? index => open.merge(tab, path, index) : undefined} changes={changes} />}
     </Suspense>}
     {action && <WorkbenchDialog action={action} close={() => setAction(null)} />}
   </>
