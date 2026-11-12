@@ -1796,6 +1796,8 @@ mod tests {
     use std::time::SystemTime;
     use std::time::{Duration, Instant};
 
+    #[cfg(unix)]
+    use caudra_acp::native::VACATE_WORKTREE;
     use caudra_agent::background::{BackgroundTasks, MAX_REQUEST_BYTES};
     use caudra_agent::headless::{GuideError, RewindError, TitleError};
     use caudra_agent::learning::LearnerHandle;
@@ -1843,6 +1845,8 @@ mod tests {
     use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::local_documents::LocalDocumentStore;
     use caudra_storage::projects::workspace_key;
+    #[cfg(unix)]
+    use caudra_storage::sessions::PermissionMode;
     use caudra_storage::sessions::{
         MAX_TITLE_BYTES, RecordCoverage, SessionDatabase, SessionLease, SessionMeta,
         SessionRelocation, StoredMode,
@@ -1899,7 +1903,7 @@ mod tests {
     };
     use crate::loading_screen::LoadProgress;
     #[cfg(unix)]
-    use crate::test_host::opener_hosted;
+    use crate::test_host::{capped, joined_opener_on, opener_hosted, serving_host};
     use crate::{AppSession, SessionTab};
 
     const EARLIER_TITLE: &str = "earlier controller";
@@ -4600,18 +4604,105 @@ mod tests {
         let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        let (agreed, order) = removal_asked(&mut event_loop, &destination);
+        let gone = told_to_go(&mut event_loop, order);
+
+        assert!(matches!(agreed, Ok(Ok(()))), "{NEVER_AGREED}");
+        assert!(
+            matches!(&gone, Some(Ok(Departed::Moved(cwd))) if *cwd == destination),
+            "{gone:?}"
+        );
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    /// R-6VACATE: a removal moves the only tab to the main checkout as the tab decides, and the
+    /// session works on there, whether the tab holds the session's slot or joined a session
+    /// its host owns.
+    #[cfg(unix)]
+    #[test_case(false ; "in_place")]
+    #[test_case(true ; "joined")]
+    fn a_removal_moves_the_session_out_wherever_it_runs(joined: bool) {
+        let (runtime, ctx) = hosted_runtime(joined);
+        let main = tempfile::tempdir().unwrap();
+        let destination = canonical_cwd(main.path()).unwrap();
+        let watcher = runtime.handles.events.subscribe();
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        let (agreed, order) = removal_asked(&mut event_loop, &destination);
+        let gone = told_to_go(&mut event_loop, order);
+        let moved = within_deadline(async {
+            while let Ok(event) = watcher.recv_event_async().await {
+                if let SessionEvent::Boundary(snapshot) = event
+                    && snapshot.cwd.as_ref() == Some(&destination)
+                {
+                    return true;
+                }
+            }
+            false
+        });
+        event_loop.sessions.remove(0).handles.cancel();
+
+        assert!(matches!(agreed, Ok(Ok(()))), "{NEVER_AGREED}");
+        assert!(
+            matches!(&gone, Some(Ok(Departed::Moved(cwd))) if *cwd == destination),
+            "{gone:?}"
+        );
+        assert_eq!(moved, Some(true), "{MOVE_NOT_TAKEN}");
+    }
+
+    /// R-6VACATE: a link whose policy keeps it from running shell commands refuses a removal
+    /// of the worktree a joined tab's session works in, naming why, and the tab stays and
+    /// takes prompts.
+    #[cfg(unix)]
+    #[test]
+    fn a_capped_link_refuses_a_removal_for_a_joined_tab() {
+        let mut host = None;
+        let (runtime, ctx) = idle_runtime_configured(|ctx| {
+            let serving = serving_host(ctx.storage.clone(), test_model());
+            ctx.opener = joined_opener_on(&serving, Some(capped(PermissionMode::Ask)));
+            host = Some(serving);
+        });
+        let main = tempfile::tempdir().unwrap();
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        let (agreed, _order) = removal_asked(&mut event_loop, main.path());
+
+        assert!(
+            matches!(&agreed, Ok(Err(ControlError::Failed(reason))) if reason.starts_with(VACATE_WORKTREE)),
+            "{agreed:?}"
+        );
+        let tab = &event_loop.sessions[0];
+        assert!(tab.vacating.is_none());
+        assert!(!tab.app.being_removed);
+        assert_eq!(tab.app.check_run_admission(), Ok(()));
+        event_loop.sessions.remove(0).handles.cancel();
+        drop(host);
+    }
+
+    /// Has a removal ask the first tab's runtime to leave `REMOVED_ROOT` for `destination`, as
+    /// a host serving the tab asks, and the loop take it up until the tab answered whether it
+    /// agrees.
+    #[cfg(unix)]
+    fn removal_asked(
+        event_loop: &mut EventLoop<'_>,
+        destination: &Path,
+    ) -> (Result<Result<(), ControlError>, TryRecvError>, LeaveOrder) {
         let (order, leave) = Leave::pair();
         let (reply, agreed) = ControlReply::channel();
         event_loop.sessions[0]
             .handles
             .forward(SessionCommand::Vacate {
                 root: PathBuf::from(REMOVED_ROOT),
-                destination: Some(destination.clone()),
+                destination: Some(destination.to_path_buf()),
                 deadline: Instant::now() + CLOSING_WITHIN,
                 leave,
                 reply,
             });
-
         let ask = loop {
             match event_loop
                 .next_wake(REPLY_DEADLINE)
@@ -4622,20 +4713,21 @@ mod tests {
             }
         };
         event_loop.handle_wake(Wake::Vacate(ask)).unwrap();
-        advance_departures(&mut event_loop);
-        let agreed = agreed.try_recv();
+        advance_departures(event_loop);
+        (agreed.try_recv(), order)
+    }
+
+    /// Tells the first tab, agreed to leave, to go, and answers how it left.
+    #[cfg(unix)]
+    fn told_to_go(
+        event_loop: &mut EventLoop<'_>,
+        order: LeaveOrder,
+    ) -> Option<Result<Departed, ControlError>> {
         let gone = order.go();
         let _ = event_loop.advance_vacates();
         event_loop.sessions[0].wait_held(REPLY_DEADLINE);
         let _ = event_loop.advance_vacates();
-        let gone = within_deadline(gone);
-
-        assert!(matches!(agreed, Ok(Ok(()))), "{NEVER_AGREED}");
-        assert!(
-            matches!(&gone, Some(Ok(Departed::Moved(cwd))) if *cwd == destination),
-            "{gone:?}"
-        );
-        event_loop.sessions.remove(0).handles.cancel();
+        within_deadline(gone)
     }
 
     /// A take-over of the first tab another process asks for now, answered on the receiver.

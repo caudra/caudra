@@ -12,13 +12,13 @@ use arc_swap::ArcSwap;
 #[cfg(unix)]
 use caudra_acp::AttachedSession;
 #[cfg(unix)]
-use caudra_acp::PolicySource;
-#[cfg(unix)]
 use caudra_acp::native::{LinkControllers, NativeLink, OperationIds, attach};
 use caudra_acp::{
     AcpAccounts, AcpHost, AcpParams, AcpRuntime, AcpRuntimeGuard, Open, SharedMcp, TabAutomations,
     TabChannel, TabMcp, TabParams,
 };
+#[cfg(unix)]
+use caudra_acp::{ConnectionPolicy, PolicySource, RemotePolicy};
 #[cfg(unix)]
 use caudra_agent::AgentMode;
 use caudra_agent::agent::aside::{AsideThread, SessionAsides};
@@ -44,6 +44,8 @@ use caudra_providers::provider::Provider;
 use caudra_providers::{CacheKey, Model, ThinkingConfig, Timeouts};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionRef;
+#[cfg(unix)]
+use caudra_storage::sessions::PermissionMode;
 use caudra_storage::sessions::SessionLease;
 #[cfg(unix)]
 use caudra_storage::sessions::StoredMode;
@@ -159,6 +161,20 @@ pub(crate) fn opener_hosted(storage: StateDir, model: Model, native: bool) -> Ta
 pub(crate) fn joined_opener_on(host: &Arc<AcpHost>, policy: Option<PolicySource>) -> TabOpener {
     let host = Arc::downgrade(host);
     native_slots(move || host.upgrade().ok_or(HOST_STOPPED), policy)
+}
+
+/// A link's policy whose sessions run at most in `cap`.
+#[cfg(unix)]
+pub(crate) fn capped(cap: PermissionMode) -> PolicySource {
+    Arc::new(move || RemotePolicy {
+        connection: ConnectionPolicy {
+            allow_new_sessions: false,
+            roots: Vec::new(),
+            max_permission_mode: cap.clone(),
+        },
+        paused: false,
+        enabled: true,
+    })
 }
 
 /// Hands each tab the slot of the host `host` names its session runs in, in place.

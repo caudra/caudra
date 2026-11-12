@@ -611,10 +611,7 @@ pub(super) mod tests {
     use std::time::Duration;
 
     use caudra_acp::native::CHANGE_PRIVACY;
-    use caudra_acp::{
-        AcpHost, ConnectionPolicy, NewSession, PolicySource, PublishError, RemotePolicy,
-        TabChannel, TabOpen,
-    };
+    use caudra_acp::{AcpHost, NewSession, PublishError, TabChannel, TabOpen};
     use caudra_agent::AgentMode;
     use caudra_agent::session::control::{SessionCommand, Transition};
     use caudra_config::PermissionsConfig;
@@ -1277,8 +1274,10 @@ pub(super) mod tests {
             let mut served = None;
             let (mut runtime, ctx) = idle_runtime_configured(|ctx| {
                 let on = Served::on(ctx);
-                ctx.opener =
-                    test_host::joined_opener_on(&on.host, Some(capped(PermissionMode::Ask)));
+                ctx.opener = test_host::joined_opener_on(
+                    &on.host,
+                    Some(test_host::capped(PermissionMode::Ask)),
+                );
                 served = Some(on);
             });
             let served = served.unwrap();
@@ -1303,20 +1302,6 @@ pub(super) mod tests {
             served.shut_down().await;
             runtime.handles.cancel();
         });
-    }
-
-    /// A link's policy whose sessions run at most in `cap`.
-    #[cfg(unix)]
-    fn capped(cap: PermissionMode) -> PolicySource {
-        Arc::new(move || RemotePolicy {
-            connection: ConnectionPolicy {
-                allow_new_sessions: false,
-                roots: Vec::new(),
-                max_permission_mode: cap.clone(),
-            },
-            paused: false,
-            enabled: true,
-        })
     }
 
     /// The host can answer before `sync_link` settles, as when the UI thread
