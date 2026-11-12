@@ -3,7 +3,7 @@ import { useMemo, useState } from "react"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { HexView } from "@/hex/hex-view"
 import type { HexSource } from "@/hex/source"
-import { SIDES, type BinarySideName, type BinarySource } from "./source"
+import { PANE, SIDES, type BinarySideName, type BinarySource } from "./source"
 
 export const JUMP_TO_DIFFERENCE = "Jump to first difference"
 export const NO_BYTES = "This side has no bytes to show."
@@ -17,12 +17,12 @@ export function BinaryHex({ source }: { source: BinarySource }) {
   const [chosen, setChosen] = useState<BinarySideName>(present.at(-1) ?? "new")
   const side = present.includes(chosen) ? chosen : present[0]
   const [jumpTo, setJumpTo] = useState<{ offset: number; nonce: number } | undefined>()
-  const size = side ? source.side(side)?.size ?? 0 : 0
-  const hex = useMemo<HexSource | null>(() => side && source.read
+  const size = side ? source.side(side)?.size ?? null : null
+  const hex = useMemo<HexSource | null>(() => side && source.read && size !== null
     ? { size, read: (offset, length, signal) => source.read!(side, offset, length, signal) }
     : null, [source, side, size])
   const difference = source.firstDifference
-  return <div className="flex min-h-96 flex-col">
+  return <div className={PANE}>
     <div className="flex flex-wrap items-center gap-2 border-b p-2">
       {present.length > 1 && <ToggleGroup type="single" role="radiogroup" aria-label="Side" variant="outline" size="sm" spacing={0} value={side}
         onValueChange={value => { if (value) setChosen(value as BinarySideName) }}>

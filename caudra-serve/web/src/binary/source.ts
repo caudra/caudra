@@ -1,8 +1,9 @@
 import type { MediaSource } from "@/media/model"
 
 export type BinarySideName = "old" | "new"
-/** What a side holds, without its bytes: `kind` is the content type its bytes sniff as. */
-export type BinarySideInfo = { size: number; kind: string; hash?: string }
+/** What a side holds, without its bytes: `kind` is the content type its bytes sniff as, and
+ * a null `size` one nothing could find out, whose bytes are not read. */
+export type BinarySideInfo = { size: number | null; kind: string; hash?: string }
 
 /** Where a binary diff reads its two sides from, whatever serves them. */
 export type BinarySource = {
@@ -20,3 +21,6 @@ export type BinarySource = {
 }
 
 export const SIDES: readonly BinarySideName[] = ["old", "new"]
+/** A view of the sides' bytes, which scrolls on its own: it fills a pane that has a height,
+ * and stays a usable size in one that grows with its content. */
+export const PANE = "flex min-h-96 max-h-[80dvh] flex-1 flex-col"

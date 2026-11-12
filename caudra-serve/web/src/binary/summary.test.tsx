@@ -3,7 +3,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import type { BinarySideInfo } from "./source"
-import { BINARY_CHANGED, BinarySummary, binaryStatus, formatBytes } from "./summary"
+import { BINARY_CHANGED, BinarySummary, binaryStatus, formatBytes, UNKNOWN_SIZE } from "./summary"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -11,8 +11,8 @@ declare global {
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
-const OLD: BinarySideInfo = { size: 16, kind: "image/png", hash: "a".repeat(64) }
-const NEW: BinarySideInfo = { size: 2048, kind: "image/png", hash: "b".repeat(64) }
+const OLD = { size: 16, kind: "image/png", hash: "a".repeat(64) }
+const NEW = { size: 2048, kind: "image/png", hash: "b".repeat(64) }
 const mounted: Root[] = []
 
 afterEach(() => {
@@ -63,6 +63,13 @@ test("an added file shows only its new side", () => {
   expect(summary.textContent).toContain("Added")
   expect(summary.textContent).not.toContain("→")
   expect(summary.textContent).toContain(formatBytes(NEW.size))
+})
+
+test("a side of unknown size says so and leaves out how the size moved", () => {
+  const summary = render({ ...OLD, size: null }, NEW)
+
+  expect(summary.textContent).toContain(`${UNKNOWN_SIZE} → ${formatBytes(NEW.size!)}`)
+  expect(summary.textContent).not.toContain("(+")
 })
 
 test("the summary keeps the sentence for assistive technology", () => {

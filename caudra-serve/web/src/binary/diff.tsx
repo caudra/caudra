@@ -4,12 +4,14 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { svgDataUrl } from "@/media/client"
 import { previewKind, type MediaItem, type MediaSource, type PreviewKind } from "@/media/model"
 import "@/media/media.css"
+import { readableAsText } from "./encoding"
 import { SIDES, type BinarySideName, type BinarySource } from "./source"
 import { BinarySummary, formatBytes } from "./summary"
 
 const Preview = lazy(() => import("@/media/preview"))
+const BinaryText = lazy(async () => ({ default: (await import("./text")).BinaryText }))
 
-export const MODE_LABELS = { preview: "Preview", "2-up": "2-up", swipe: "Swipe", onion: "Onion skin", difference: "Difference", hex: "Hex" }
+export const MODE_LABELS = { preview: "Preview", "2-up": "2-up", swipe: "Swipe", onion: "Onion skin", difference: "Difference", hex: "Hex", text: "Text" }
 export const SIDE_LABELS: Record<BinarySideName, string> = { old: "Before", new: "After" }
 /** What an absent side says: no old side means the file was added. */
 export const ABSENT: Record<BinarySideName, string> = { old: "Added", new: "Deleted" }
@@ -40,13 +42,14 @@ export function binaryPreviewKind(source: BinarySource): PreviewKind | null {
 }
 
 /** The modes a diff of `kind` offers: an image compares its sides four ways, the last only
- * when both are there at the same size; anything else that previews shows side by side. */
-export function binaryModes(kind: PreviewKind | null, sizes: Sides<Size>, both: boolean, hex: boolean): BinaryMode[] {
+ * when both are there at the same size; anything else that previews shows side by side. Hex
+ * and text views of the bytes follow when offered. */
+export function binaryModes(kind: PreviewKind | null, sizes: Sides<Size>, both: boolean, { hex, text }: { hex: boolean; text: boolean }): BinaryMode[] {
   const sameSize = !!sizes.old && !!sizes.new && sizes.old.width === sizes.new.width && sizes.old.height === sizes.new.height
   const modes: BinaryMode[] = kind && IMAGE_KINDS.has(kind)
     ? ["2-up", ...both ? ["swipe", "onion"] as const : [], ...both && sameSize ? ["difference"] as const : []]
     : kind ? ["preview"] : []
-  return hex ? [...modes, "hex"] : modes
+  return [...modes, ...hex ? ["hex"] as const : [], ...text ? ["text"] as const : []]
 }
 
 function failure(error: unknown): string {
@@ -103,10 +106,10 @@ export function BinaryDiff({ source, hex }: BinaryDiffProps) {
   const [sizes, setSizes] = useState<Sides<Size>>({})
   useEffect(() => setSizes({}), [source])
   const measured = (side: BinarySideName) => (size: Size) => setSizes(previous => ({ ...previous, [side]: size }))
-  const modes = binaryModes(kind, sizes, !!old && !!next, !!hex)
+  const modes = binaryModes(kind, sizes, !!old && !!next, { hex: !!hex, text: readableAsText(source) })
   const [chosen, setChosen] = useState<BinaryMode | null>(null)
   const mode = chosen && modes.includes(chosen) ? chosen : modes[0]
-  return <div className="flex min-w-0 flex-col">
+  return <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto">
     <div className="flex flex-wrap items-center gap-2 border-b pr-2">
       <div className="min-w-0 flex-1"><BinarySummary old={old} next={next} /></div>
       {modes.length > 1 && <ToggleGroup type="single" role="radiogroup" aria-label="Binary view" variant="outline" size="sm" spacing={0} value={mode}
@@ -115,6 +118,7 @@ export function BinaryDiff({ source, hex }: BinaryDiffProps) {
       </ToggleGroup>}
     </div>
     {mode === "hex" ? hex?.(source)
+      : mode === "text" ? <Suspense fallback={<p className={NOTE}>{LOADING}</p>}><BinaryText source={source} /></Suspense>
       : mode === "swipe" || mode === "onion" ? <Overlay mode={mode} urls={urls} measured={measured} />
       : mode === "difference" && sizes.new ? <Difference old={urls.old?.url} next={urls.new?.url} size={sizes.new} />
       : mode ? <SideBySide source={source} kind={kind!} urls={urls} sizes={sizes} measured={measured} />
@@ -144,7 +148,7 @@ function SideBySide({ source, kind, urls, sizes, measured }: { source: BinarySou
               <SideImage loaded={urls[side]} alt={`${SIDE_LABELS[side]}: ${source.path}`} measured={measured(side)} className="max-w-full" />
             </div>
             : <SidePreview source={source} kind={kind} side={side} loaded={urls[side]} />}
-          {info && <span className="text-xs tabular-nums text-muted-foreground">{size && `${size.width} × ${size.height} · `}{formatBytes(info.size)}</span>}
+          {info && <span className="text-xs tabular-nums text-muted-foreground">{[size && `${size.width} × ${size.height}`, info.size !== null && formatBytes(info.size)].filter(Boolean).join(" · ")}</span>}
         </figure>
       })}
     </div>

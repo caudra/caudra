@@ -3,6 +3,7 @@ import { useId } from "react"
 import type { BinarySideInfo } from "./source"
 
 export const BINARY_CHANGED = "Binary file changed. A text diff is not available."
+export const UNKNOWN_SIZE = "unknown size"
 const SHORT_HASH = 8
 const BYTE_UNITS = [["megabyte", 1024 ** 2], ["kilobyte", 1024], ["byte", 1]] as const
 const STATUS_COLORS = { Added: "text-(--git-added)", Deleted: "text-destructive", Modified: "text-muted-foreground" }
@@ -28,14 +29,14 @@ function pair(old: string | undefined, next: string | undefined): string {
 }
 
 const contentType = (side: BinarySideInfo | null) => side?.kind.split(";")[0].trim()
-const size = (side: BinarySideInfo | null) => side ? formatBytes(side.size) : undefined
+const size = (side: BinarySideInfo | null) => side ? side.size === null ? UNKNOWN_SIZE : formatBytes(side.size) : undefined
 
 /** A binary file's change in a line: added, deleted or modified, its size and
  * how it moved, its type, and a short hash of each side. */
 export function BinarySummary({ old, next }: { old: BinarySideInfo | null; next: BinarySideInfo | null }) {
   const description = useId()
   const status = binaryStatus(old, next)
-  const delta = old && next && old.size !== next.size ? formatBytes(next.size - old.size, true) : null
+  const delta = old?.size != null && next?.size != null && old.size !== next.size ? formatBytes(next.size - old.size, true) : null
   const hash = pair(old?.hash?.slice(0, SHORT_HASH), next?.hash?.slice(0, SHORT_HASH))
   return <div role="group" aria-label="Binary file" aria-describedby={description} className="flex flex-wrap items-baseline gap-x-4 gap-y-1 px-3 py-2 text-xs">
     <span id={description} className="sr-only">{BINARY_CHANGED}</span>

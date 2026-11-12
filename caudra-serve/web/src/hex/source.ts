@@ -1,4 +1,4 @@
-import { signedIn } from "@/lib/api"
+import { signedIn, type Send } from "@/lib/api"
 import { CHUNK_SIZE, chunkRange, chunksFor } from "./model"
 
 export const SHORT_READ = "The file ended before the requested bytes were received."
@@ -17,7 +17,7 @@ export function bytesSource(bytes: Uint8Array): HexSource {
   } }
 }
 
-export function rangeSource(url: string, size: number, send?: typeof fetch): HexSource {
+export function rangeSource(url: string, size: number, send?: Send): HexSource {
   return { size, async read(offset, length, signal) {
     signal.throwIfAborted()
     const count = Math.max(0, Math.min(length, size - offset))

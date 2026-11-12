@@ -80,6 +80,7 @@ const BINARY: &[u8] = b"binary\0contents";
 const AFTER_NUL: &[u8] = b"binary\0contentz";
 const AFTER_NUL_DIFFERS_AT: u64 = 14;
 const IMAGE: &str = "image.png";
+const GITATTRIBUTES: &str = ".gitattributes";
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
 const OTHER_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDX";
 const GROWN_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0";
@@ -698,6 +699,23 @@ fn a_binary_diff_has_no_structure(_: ()) {
     assert_eq!(diff["binary"], true);
     assert_eq!(diff["structure"], Value::Null);
     assert_eq!(diff["sides"]["new"]["kind"], OCTET_STREAM);
+}
+
+/// `.gitattributes` holding `attributes` decide whether the UTF-8 change to
+/// [`FILE`] diffs as text or as bytes.
+#[test_case("*.txt binary", true; "binary_attribute")]
+#[test_case("*.txt -diff", true; "diff_unset")]
+#[test_case("*.md binary", false; "other_path_unaffected")]
+fn gitattributes_mark_a_text_file_binary(attributes: &str, binary: bool) {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(GITATTRIBUTES), attributes).unwrap();
+    fs::write(fixture.root.path().join(FILE), CHANGED).unwrap();
+
+    let diff = fixture.json(&format!("git/diff?path={FILE}"));
+
+    assert_eq!(diff["binary"], binary);
+    assert_eq!(diff["sides"].is_object(), binary);
+    assert_eq!(diff["structure"].is_null(), binary);
 }
 
 fn commit_image(fixture: &Fixture, bytes: &[u8], message: &str) {

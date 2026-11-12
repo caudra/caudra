@@ -111,6 +111,10 @@ export function workbenchClient(id: string, options: Options) {
       const status = z.union([z.literal(200), z.literal(206)]).parse(response.status)
       return { status, hash, etag: response.headers.get("etag") ?? "", binary: response.headers.get("x-caudra-binary") === "true", contentType: response.headers.get("content-type") ?? "application/octet-stream", contentRange: response.headers.get("content-range"), bytes: await response.arrayBuffer() }
     },
+    /** Where `read` fetches `filePath` from, for a reader that asks for its own ranges through `send`. */
+    readUrl: (filePath: string, include_ignored = false) => path("read", { path: filePath, include_ignored }),
+    /** A request on this worktree's node as this device, which throws the server's refusal. */
+    send: request,
     async write(path: string, contents: string, expected_hash: string, include_ignored = false) {
       return hashSchema.parse(await (await post("write", { path, contents, expected_hash, include_ignored })).json())
     },

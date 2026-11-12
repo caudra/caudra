@@ -3,7 +3,7 @@ import { act, StrictMode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { COPIED, COPY_BASE64, COPY_HEX, COPY_TEXT, EMPTY_FILE, GO_TO_OFFSET, HEX_LABEL, HexView, type HexViewProps } from "./hex-view"
 import { CHUNK_SIZE, COPY_LIMIT, COPY_TOO_LARGE, INVALID_OFFSET, MISSING_VALUE } from "./model"
-import { INSPECTOR_LABEL } from "./inspector"
+import { BYTE_ORDER, INSPECTOR_LABEL } from "./inspector"
 import { bytesSource, type HexSource } from "./source"
 
 const HEIGHT = 280
@@ -221,12 +221,13 @@ test("inspector spans a chunk boundary and switches byte order", async () => {
   const bytes = new Uint8Array(CHUNK_SIZE + 1)
   bytes.set([0x34, 0x12], CHUNK_SIZE - 1)
   const view = await mount(bytesSource(bytes), { jumpTo: { offset: CHUNK_SIZE - 1, nonce: 0 } })
-  const inspector = view.container.querySelector(`[aria-label="${INSPECTOR_LABEL}"]`)!
+  const inspector = view.container.querySelector<HTMLDetailsElement>(`[aria-label="${INSPECTOR_LABEL}"]`)!
+  expect(inspector.open).toBe(false)
   const value = (type: string) => [...inspector.querySelectorAll("tr")].find(row => row.querySelector("th")!.textContent === type)!.querySelector("td")!.textContent
   expect(value("u16")).toBe("4660")
   expect(value("u32")).toBe(MISSING_VALUE)
   await act(async () => {
-    const select = inspector.querySelector("select")!
+    const select = inspector.querySelector<HTMLSelectElement>(`select[aria-label="${BYTE_ORDER}"]`)!
     select.value = "big"
     select.dispatchEvent(new Event("change", { bubbles: true }))
   })

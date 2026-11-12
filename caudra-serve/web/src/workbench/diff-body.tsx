@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
 
+import type { BinarySource } from "@/binary/source"
 import { BINARY_CHANGED } from "@/binary/summary"
 import { DiffPending } from "@/diff/pending"
 import type { DiffViewProps } from "@/diff/view"
@@ -10,6 +11,7 @@ import type { BinarySides, DiffQuery, FileDiff } from "./schema"
 
 const DiffView = lazy(() => import("./diff-view"))
 const BinaryDiff = lazy(async () => ({ default: (await import("@/binary/diff")).BinaryDiff }))
+const BinaryHex = lazy(async () => ({ default: (await import("@/binary/hex")).BinaryHex }))
 
 type Client = ReturnType<typeof workbenchClient>
 export type DiffState = { kind: "loading" } | { kind: "error"; error: string } | { kind: "ready"; value: FileDiff }
@@ -56,5 +58,9 @@ export function DiffBody({ path, diff, origin, split = false, fit = false, edit,
 function WorkbenchBinaryDiff({ origin: { client, query }, sides }: { origin: DiffOrigin; sides: BinarySides }) {
   const key = JSON.stringify(query)
   const source = useMemo(() => workbenchBinarySource(client, JSON.parse(key) as DiffQuery, sides), [client, key, sides])
-  return <Suspense fallback={<DiffPending />}><BinaryDiff source={source} /></Suspense>
+  return <Suspense fallback={<DiffPending />}><BinaryDiff source={source} hex={source.read ? hexView : undefined} /></Suspense>
+}
+
+function hexView(source: BinarySource) {
+  return <Suspense fallback={<DiffPending />}><BinaryHex source={source} /></Suspense>
 }

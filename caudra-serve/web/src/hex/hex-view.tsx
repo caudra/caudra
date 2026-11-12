@@ -1,5 +1,6 @@
 import { useEffect, useEffectEvent, useId, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import { useVirtualizer } from "@tanstack/react-virtual"
+import { copyText } from "@/lib/clipboard"
 import { Inspector } from "./inspector"
 import { CHUNK_SIZE, COPY_LIMIT, COPY_TOO_LARGE, INVALID_OFFSET, chunksFor, clampOffset, encodeSelection, formatByte, formatOffset, parseOffset, printable, type CopyFormat } from "./model"
 import { ChunkCache, readSelection, type HexSource } from "./source"
@@ -121,7 +122,7 @@ export function HexView({ source, jumpTo, label = HEX_LABEL, className = "" }: H
     try {
       const bytes = await readSelection(source, start, length, controller.signal)
       controller.signal.throwIfAborted()
-      await navigator.clipboard.writeText(encodeSelection(bytes, format))
+      await copyText(encodeSelection(bytes, format))
       if (!controller.signal.aborted) setMessage(COPIED)
     } catch {
       if (!controller.signal.aborted) setMessage(COPY_FAILED)

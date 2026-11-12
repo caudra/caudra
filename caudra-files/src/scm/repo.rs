@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use gix::ObjectId;
 use gix::Repository;
+use gix::attrs::StateRef;
 use gix::bstr::{BStr, ByteSlice};
 use gix::config::File as ConfigFile;
 use gix::diff::Rewrites;
@@ -32,6 +33,7 @@ use gix::status::tree_index::TrackRenames;
 use gix::traverse::commit::ParentIds;
 use gix::traverse::commit::simple::CommitTimeOrder;
 use gix::url::Scheme;
+use gix::worktree::stack::state::attributes::Source as AttributeSource;
 use serde::Serialize;
 use tracing::{debug, warn};
 
@@ -80,6 +82,8 @@ const OPTION_PREFIX: char = '-';
 /// How long an index write waits, backing off, for another git process to
 /// release `index.lock`. `git status` takes it briefly to refresh stat data.
 const INDEX_LOCK_WAIT: Duration = Duration::from_secs(1);
+/// The attribute `binary` unsets, and `-diff` unsets on its own.
+const DIFF_ATTRIBUTE: &str = "diff";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScmError {
@@ -909,6 +913,25 @@ impl Repo {
     pub fn head_bytes(&self, relative: &str) -> Result<Option<Vec<u8>>, ScmError> {
         let repo = self.open()?;
         optional_blob(&repo, self.head_entry(&repo, relative)?.map(|(id, _)| id))
+    }
+
+    /// Whether `.gitattributes` keep the path out of text diffs: `binary`,
+    /// or `diff` unset. A `diff=<driver>` names a textconv driver, which this
+    /// never runs, so the file still diffs as its bytes decode.
+    pub fn diff_unset(&self, relative: &str) -> Result<bool, ScmError> {
+        let repo = self.open()?;
+        let index = repo.index_or_empty().map_err(read_error)?;
+        let mut stack = repo
+            .attributes_only(&index, AttributeSource::WorktreeThenIdMapping)
+            .map_err(read_error)?;
+        let mut outcome = stack.selected_attribute_matches([DIFF_ATTRIBUTE]);
+        stack
+            .at_entry(relative, None)
+            .map_err(read_error)?
+            .matching_attributes(&mut outcome);
+        Ok(outcome
+            .iter_selected()
+            .any(|matched| matched.assignment.state == StateRef::Unset))
     }
 
     /// One path's side before and after `commit`, `None` for a side
@@ -2885,5 +2908,20 @@ mod tests {
             repo.workdir().canonicalize().unwrap(),
             Path::new(tmp.path()).canonicalize().unwrap()
         );
+    }
+
+    #[test_case("*.dat binary", "data/blob.dat", true; "binary_attribute")]
+    #[test_case("*.dat -diff", "blob.dat", true; "diff_unset")]
+    #[test_case("*.dat diff=hex", "blob.dat", false; "diff_driver")]
+    #[test_case("*.dat binary", "notes.txt", false; "other_path")]
+    #[test_case("", "blob.dat", false; "no_attributes")]
+    fn gitattributes_decide_whether_a_path_diffs_as_text(
+        attributes: &str,
+        path: &str,
+        unset: bool,
+    ) {
+        let (tmp, repo) = repository();
+        fs::write(tmp.path().join(".gitattributes"), attributes).unwrap();
+        assert_eq!(repo.diff_unset(path).unwrap(), unset);
     }
 }

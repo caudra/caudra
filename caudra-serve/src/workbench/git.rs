@@ -685,8 +685,10 @@ fn read_sides(root: &Root, query: &DiffQuery) -> Result<Sides, ApiError> {
     let (old, new) = side_bytes(root, query)?;
     let hash = |side: &Option<Vec<u8>>| side.as_deref().map(content_hash).unwrap_or_default();
     let (old_hash, new_hash) = (hash(&old), hash(&new));
-    Ok(match (text(old), text(new)) {
-        (Ok(old), Ok(new)) => Sides {
+    let (old, new) = (text(old), text(new));
+    let marked_binary = old.is_ok() && new.is_ok() && repository(root)?.diff_unset(&query.path)?;
+    Ok(match (old, new) {
+        (Ok(old), Ok(new)) if !marked_binary => Sides {
             old: old.unwrap_or_default(),
             new: new.unwrap_or_default(),
             binary: None,
