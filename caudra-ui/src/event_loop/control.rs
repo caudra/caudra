@@ -1798,6 +1798,8 @@ mod tests {
 
     #[cfg(unix)]
     use caudra_acp::native::VACATE_WORKTREE;
+    #[cfg(unix)]
+    use caudra_agent::agent::aside::AsideChange;
     use caudra_agent::background::{BackgroundTasks, MAX_REQUEST_BYTES};
     use caudra_agent::headless::{GuideError, RewindError, TitleError};
     use caudra_agent::learning::LearnerHandle;
@@ -1874,6 +1876,8 @@ mod tests {
         WORKSPACE_CURSOR_CHANGED, prepare_workspace_rebind,
     };
     use crate::agent::{ModelSlot, shared_queue};
+    #[cfg(unix)]
+    use crate::app::ASKED_FROM_PREFIX;
     use crate::app::file_revert::tests::{Call, PROMPT, ScriptedChanges, Turns, script, two_turns};
     use crate::app::mode::{Mode, PlanState};
     use crate::app::prefs::Prefs;
@@ -1971,6 +1975,12 @@ mod tests {
     const NEVER_AGREED: &str = "a tab leaving its worktree never agreed";
     #[cfg(unix)]
     const NEVER_HANDED_BACK: &str = "the tab's runtime never handed the removal back to the loop";
+    #[cfg(unix)]
+    const ASIDE_NEVER_STARTED: &str = "the tab never heard the side question it asked start";
+    #[cfg(unix)]
+    const ASIDE_NOT_SHOWN: &str = "the side question the tab asked has no window";
+    #[cfg(unix)]
+    const ASKED_ELSEWHERE: &str = "a side question the tab asked showed as asked elsewhere";
     #[cfg(unix)]
     const LEFT_MID_STEP: &str = "a tab was taken away while its step was pending";
     const CD_STALLED: &str = "a remote cd must not wait on the session's runtime";
@@ -4682,6 +4692,51 @@ mod tests {
         assert_eq!(tab.app.check_run_admission(), Ok(()));
         event_loop.sessions.remove(0).handles.cancel();
         drop(host);
+    }
+
+    /// A side question the tab asks shows once, as the tab's own, whether the tab holds the
+    /// session's slot or joined a session its host owns, where the run's start can reach the
+    /// tab before the runtime's answer that it took the question.
+    #[cfg(unix)]
+    #[test_case(false ; "in_place")]
+    #[test_case(true ; "joined")]
+    fn a_side_question_shows_once_as_the_tabs_own_wherever_it_runs(joined: bool) {
+        let (mut runtime, ctx) = hosted_runtime(joined);
+        runtime.open_session(&ctx).unwrap();
+        runtime.app.start_btw(REMOTE_PROMPT.into());
+        loop {
+            let envelope = runtime
+                .handles
+                .agent_rx
+                .recv_timeout(REPLY_DEADLINE)
+                .expect(ASIDE_NEVER_STARTED);
+            let started = matches!(
+                &envelope.event,
+                AgentEvent::Aside(aside) if matches!(aside.change, AsideChange::Started { .. })
+            );
+            drop(runtime.handle_agent(Box::new(envelope)));
+            if started {
+                break;
+            }
+        }
+        smol::block_on(runtime.app.land_answers());
+
+        let window = runtime.app.btw.window().expect(ASIDE_NOT_SHOWN).chat();
+        let rows: Vec<_> = (0..window.message_count())
+            .filter_map(|index| window.message_at(index))
+            .collect();
+        let questions: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.role == DisplayRole::User)
+            .map(|row| row.text.as_str())
+            .collect();
+        assert_eq!(questions, [REMOTE_PROMPT]);
+        assert!(
+            rows.iter()
+                .all(|row| !row.text.starts_with(ASKED_FROM_PREFIX)),
+            "{ASKED_ELSEWHERE}"
+        );
+        runtime.handles.cancel();
     }
 
     /// Has a removal ask the first tab's runtime to leave `REMOVED_ROOT` for `destination`, as
@@ -7508,7 +7563,7 @@ mod tests {
                 let started = service(&mut runtime, &ctx, client.response(ASIDE)).await;
                 let run_id = started["result"]["runId"].as_u64().unwrap();
                 drain_native(&mut runtime);
-                assert!(runtime.app.btw.is_running());
+                runtime.follow_until(|app| app.btw.is_running());
                 client.send(json!({"id": CONTROL, "method": "_caudra/btw/cancel", "params": {"sessionId": runtime.id(), "runId": run_id + 1}})).await;
                 let stale = service(&mut runtime, &ctx, client.response(CONTROL)).await;
                 assert_eq!(stale["result"]["cancelled"], false);
@@ -7547,7 +7602,7 @@ mod tests {
                 assert_eq!(ended["params"]["asideId"], run_id.to_string());
                 assert_eq!(ended["params"]["outcome"], CANCELLED);
                 drain_native(&mut runtime);
-                assert!(!runtime.app.btw.is_running());
+                runtime.follow_until(|app| !app.btw.is_running());
                 leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));

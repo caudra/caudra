@@ -10,6 +10,8 @@ pub(crate) mod automation;
 pub(crate) mod autopilot;
 pub(crate) mod background_delivery;
 mod btw;
+#[cfg(test)]
+pub(crate) use btw::ASKED_FROM_PREFIX;
 mod command_sources;
 pub(crate) mod decisions;
 mod delegation;
@@ -7205,6 +7207,7 @@ impl App {
 
     /// What the session's runtime answers `request` with, which it does before this returns.
     /// `None` while no runtime runs the session, leaving the request to the app.
+    #[cfg(test)]
     pub(super) fn ask_runtime<T>(
         &self,
         request: impl FnOnce(ControlReply<T>) -> SessionCommand,

@@ -82,6 +82,14 @@ impl App {
         }
     }
 
+    /// Lands every answer the tab waits on once it came, as the event loop does.
+    #[cfg(test)]
+    pub(crate) async fn land_answers(&mut self) {
+        for landing in self.take_pending_answers() {
+            (landing.await)(self);
+        }
+    }
+
     /// The answers the tab waits on from the runtime it runs now. Those another runtime owes
     /// land nowhere.
     pub(crate) fn take_pending_answers(&mut self) -> Vec<AnswerFuture> {

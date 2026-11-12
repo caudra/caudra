@@ -2996,7 +2996,7 @@ fn rendered_question(app: &mut App) -> String {
 
 fn question_btw_streaming(app: &mut App) {
     app.open_question_btw();
-    app.continue_btw(BTW_QUESTION.into(), AsideQuestion::text(BTW_QUESTION));
+    app.continue_btw(BTW_QUESTION.into(), AsideQuestion::text(BTW_QUESTION), None);
     assert!(app.btw.is_clarifying());
     assert!(app.btw.is_running());
 }

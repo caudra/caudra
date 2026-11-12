@@ -1559,6 +1559,7 @@ pub(super) mod tests {
 
                 for runtime in [&mut private, &mut shared] {
                     runtime.app.start_btw(QUESTION.into());
+                    runtime.app.land_answers().await;
                     assert!(runtime.app.btw.is_running());
                 }
                 let started = client.until(|frame| frame["method"] == BTW_STARTED).await;

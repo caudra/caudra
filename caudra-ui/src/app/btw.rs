@@ -51,7 +51,7 @@ const CHAT_NAME: &str = "/btw";
 pub(super) const PERMISSION_ORIGIN: &str = "/btw";
 const STOPPED_NOTE: &str = "Stopped.";
 /// Heads a question another controller of the session asked.
-pub(super) const ASKED_FROM_PREFIX: &str = "Asked from ";
+pub(crate) const ASKED_FROM_PREFIX: &str = "Asked from ";
 pub(super) const NOT_IN_BTW: &str = " does not run in /btw";
 pub(super) const STILL_ANSWERING: &str = "/btw is still answering. Send this once it finishes.";
 pub(super) const BACKGROUND_ANSWERED: &str = "/btw answered in the background";
@@ -263,6 +263,28 @@ impl AsideRun {
     }
 }
 
+/// What the runtime reported of side questions while this screen waited to hear of its own.
+enum HeldAside {
+    Event(AsideEvent),
+    Step(AsideStep),
+}
+
+/// A question this screen asked the runtime, to show once the runtime took it.
+struct Asking {
+    header: String,
+    images: Arc<[ImageSource]>,
+    owner: RunOwner,
+    unasked: Unasked,
+}
+
+/// What a question the runtime did not take puts back.
+struct Unasked {
+    /// The line the composer sent, with what it attached.
+    draft: Option<InputState>,
+    /// The window was opened for this question, so it goes with it.
+    fresh_window: bool,
+}
+
 /// Every side question: the one shown, or the clarification kept behind its
 /// form, and the ones closed and kept per conversation. The session's
 /// runtime answers them and reports on the session's stream.
@@ -271,6 +293,9 @@ pub(crate) struct Btw {
     side: Option<SideQuestion>,
     parked: HashMap<Option<String>, SideQuestion>,
     run: Option<AsideRun>,
+    /// While the runtime has yet to say whether it took this screen's question, what it reports
+    /// of side questions, kept for once it has: its own run's start may come first.
+    admitting: Option<Vec<HeldAside>>,
     /// Pictures still loading, each for the side question it was pasted into.
     images: Vec<(RunOwner, ImageLoad)>,
     /// The runtime a test asks on, and what it reports.
@@ -482,17 +507,17 @@ pub(super) fn background_flash(outcome: &str) -> String {
 }
 
 /// Why the session's runtime did not take a question this screen asked.
-fn refusal(admission: Option<Result<AsideAdmission, ControlError>>) -> String {
+fn refusal(admission: Result<AsideAdmission, ControlError>) -> String {
     match admission {
-        None | Some(Ok(AsideAdmission::Unready)) => PROMPT_INITIALIZING.to_owned(),
-        Some(Ok(AsideAdmission::Busy)) => STILL_ANSWERING.to_owned(),
-        Some(Ok(AsideAdmission::Refused(refusal))) => match refusal {
+        Ok(AsideAdmission::Unready) => PROMPT_INITIALIZING.to_owned(),
+        Ok(AsideAdmission::Busy) => STILL_ANSWERING.to_owned(),
+        Ok(AsideAdmission::Refused(refusal)) => match refusal {
             AsideRefusal::NoConversation => TASK_HISTORY_UNAVAILABLE.to_owned(),
             AsideRefusal::Unreadable(error) => format!("{HISTORY_UNREADABLE}{error}"),
             AsideRefusal::NothingToCatchUp => NOTHING_TO_CATCH_UP.to_owned(),
         },
-        Some(Ok(AsideAdmission::Started { .. })) => RUN_LOST.to_owned(),
-        Some(Err(error)) => error.to_string(),
+        Ok(AsideAdmission::Started { .. }) => RUN_LOST.to_owned(),
+        Err(error) => error.to_string(),
     }
 }
 
@@ -771,42 +796,37 @@ impl App {
     /// the line when nothing is.
     fn submit_btw(&mut self, submission: Submission) {
         let line = submission.text.clone();
-        let asked = if self.btw.is_clarifying() || !line.starts_with('/') {
+        let unsent = InputState::new(submission.draft.clone(), submission.images.clone());
+        if self.btw.is_clarifying() || !line.starts_with('/') {
             let question = aside_question(&submission, line.clone());
-            self.continue_btw(line, question)
-        } else {
-            let command = self.btw_palette.parse(&line);
-            match command.name.as_str() {
-                ASIDE_NEW => {
-                    self.clear_btw_thread();
-                    true
-                }
-                ASIDE_CATCHUP => {
-                    let (header, text) = catch_up_question(command.args.trim());
-                    let question = aside_question(&submission, text);
-                    self.open_btw(
-                        self.active_subagent_id().map(str::to_owned),
-                        header,
-                        question,
-                        true,
-                    )
-                }
-                name => {
-                    if let Some(custom) = self.btw_palette.find_custom_command(name) {
-                        let question = aside_question(&submission, custom.render(&command.args));
-                        self.continue_btw(line, question)
-                    } else if self.command_palette.resolve(name).is_some() {
-                        self.flash(format!("{name}{NOT_IN_BTW}"));
-                        false
-                    } else {
-                        let question = aside_question(&submission, line.clone());
-                        self.continue_btw(line, question)
-                    }
+            return self.continue_btw(line, question, Some(unsent));
+        }
+        let command = self.btw_palette.parse(&line);
+        match command.name.as_str() {
+            ASIDE_NEW => self.clear_btw_thread(),
+            ASIDE_CATCHUP => {
+                let (header, text) = catch_up_question(command.args.trim());
+                let question = aside_question(&submission, text);
+                self.open_btw(
+                    self.active_subagent_id().map(str::to_owned),
+                    header,
+                    question,
+                    true,
+                    Some(unsent),
+                );
+            }
+            name => {
+                if let Some(custom) = self.btw_palette.find_custom_command(name) {
+                    let question = aside_question(&submission, custom.render(&command.args));
+                    self.continue_btw(line, question, Some(unsent));
+                } else if self.command_palette.resolve(name).is_some() {
+                    self.flash(format!("{name}{NOT_IN_BTW}"));
+                    self.restore_btw_draft(unsent);
+                } else {
+                    let question = aside_question(&submission, line.clone());
+                    self.continue_btw(line, question, Some(unsent));
                 }
             }
-        };
-        if !asked {
-            self.restore_btw_draft(InputState::new(submission.draft, submission.images));
         }
     }
 
@@ -1108,13 +1128,12 @@ impl App {
     pub(crate) fn start_btw(&mut self, question: String) {
         let task = self.active_subagent_id().map(str::to_owned);
         let asked = AsideQuestion::text(question.clone());
-        if !self.open_btw(task, question.clone(), asked, false) {
-            let draft = InputDraft {
-                text: question,
-                ..InputDraft::default()
-            };
-            self.restore_btw_draft(InputState::new(draft, Vec::new()));
-        }
+        let draft = InputDraft {
+            text: question.clone(),
+            ..InputDraft::default()
+        };
+        let unsent = InputState::new(draft, Vec::new());
+        self.open_btw(task, question, asked, false, Some(unsent));
     }
 
     /// A `/btw` with a canned question, headed by a short label rather than
@@ -1126,41 +1145,57 @@ impl App {
             header,
             AsideQuestion::text(question),
             true,
+            None,
         );
     }
 
     /// Asks `question` in the thread the target conversation kept, or in a
-    /// new one, as a catch-up when `catch_up` says so. False, with the
-    /// reason flashed, when it was not asked.
+    /// new one, as a catch-up when `catch_up` says so. When it was not asked,
+    /// the reason is flashed and `unsent` goes back in the window.
     fn open_btw(
         &mut self,
         task: Option<String>,
         header: String,
         question: AsideQuestion,
         catch_up: bool,
-    ) -> bool {
+        unsent: Option<InputState>,
+    ) {
+        let kept = Unasked {
+            draft: unsent,
+            fresh_window: false,
+        };
+        if self.btw.admitting.is_some() {
+            return self.unasked(STILL_ANSWERING.into(), kept);
+        }
         self.close_extract();
         self.close_btw();
         let resumed = match self.resume_btw(task.clone()) {
             Ok(resumed) => resumed,
-            Err(error) => {
-                self.status_bar.flash(error);
-                return false;
-            }
+            Err(error) => return self.unasked(error, kept),
         };
         if resumed && self.btw.runs_shown() {
-            self.status_bar.flash(STILL_ANSWERING.into());
-            return false;
+            return self.unasked(STILL_ANSWERING.into(), kept);
         }
         if !resumed {
             let window = self.btw_window(TITLE, SideFooter::FollowUp);
             self.btw.side = Some(SideQuestion::new(task, window));
         }
-        let asked = self.ask_btw(header, question, catch_up);
-        if !asked && !resumed {
+        let unasked = Unasked {
+            fresh_window: !resumed,
+            ..kept
+        };
+        self.ask_btw(header, question, catch_up, unasked);
+    }
+
+    /// Says why a question was not asked, and puts back what it took.
+    fn unasked(&mut self, reason: String, unasked: Unasked) {
+        self.status_bar.flash(reason);
+        if unasked.fresh_window {
             self.btw.side = None;
         }
-        asked
+        if let Some(draft) = unasked.draft {
+            self.restore_btw_draft(draft);
+        }
     }
 
     /// Puts back what was not asked, in the window that shows the thread.
@@ -1172,20 +1207,41 @@ impl App {
     }
 
     /// Asks the next question over the shown window's thread, so it stays
-    /// one cached lineage. False, with the reason flashed, when it was not
-    /// asked.
-    pub(crate) fn continue_btw(&mut self, header: String, question: AsideQuestion) -> bool {
-        self.ask_btw(header, question, false)
+    /// one cached lineage. When it was not asked, the reason is flashed and
+    /// `unsent` goes back in the window.
+    pub(crate) fn continue_btw(
+        &mut self,
+        header: String,
+        question: AsideQuestion,
+        unsent: Option<InputState>,
+    ) {
+        let unasked = Unasked {
+            draft: unsent,
+            fresh_window: false,
+        };
+        self.ask_btw(header, question, false, unasked);
     }
 
     /// Has the session's runtime answer `question` in the shown window's
     /// thread, caught up with its conversation, or in a new one when the
-    /// window has none, and shows it as `header`. A clarification asks about
-    /// the form as it stands. False, with the reason flashed, when the
-    /// runtime did not take it.
-    fn ask_btw(&mut self, header: String, question: AsideQuestion, catch_up: bool) -> bool {
+    /// window has none, and shows it as `header` once the runtime took it. A
+    /// clarification asks about the form as it stands. One the runtime did not
+    /// take puts back what `unasked` says.
+    fn ask_btw(
+        &mut self,
+        header: String,
+        question: AsideQuestion,
+        catch_up: bool,
+        unasked: Unasked,
+    ) {
+        if self.btw.admitting.is_some() {
+            return self.unasked(STILL_ANSWERING.into(), unasked);
+        }
+        if self.session_runtime.is_none() {
+            return self.unasked(PROMPT_INITIALIZING.into(), unasked);
+        }
         let Some(side) = &self.btw.side else {
-            return false;
+            return;
         };
         let owner = RunOwner::of(side);
         let fresh = side.thread.is_none();
@@ -1207,28 +1263,57 @@ impl App {
             AsidePrompt::Question(ask)
         };
         let task_id = owner.task.clone();
-        let admission = self.ask_runtime(|reply| {
-            SessionCommand::Aside(AsideRequest::Start {
-                task_id,
-                prompt,
-                controller: None,
-                reply,
-            })
-        });
-        let run_id = match admission {
-            Some(Ok(AsideAdmission::Started { run_id, .. })) => run_id,
-            refused => {
-                self.status_bar.flash(refusal(refused));
-                return false;
-            }
+        let asking = Asking {
+            header,
+            images,
+            owner,
+            unasked,
         };
+        self.btw.admitting = Some(Vec::new());
+        self.ask_runtime_then(
+            |reply| {
+                SessionCommand::Aside(AsideRequest::Start {
+                    task_id,
+                    prompt,
+                    controller: None,
+                    reply,
+                })
+            },
+            |app, admission| app.aside_admitted(asking, admission),
+        );
+    }
+
+    /// Shows the question this screen asked once the runtime took it, else
+    /// why it did not, then what the runtime reported meanwhile.
+    fn aside_admitted(&mut self, asking: Asking, admission: Result<AsideAdmission, ControlError>) {
+        let held = self.btw.admitting.take().unwrap_or_default();
+        match admission {
+            Ok(AsideAdmission::Started { run_id, .. }) => self.aside_asked(run_id, asking),
+            refused => self.unasked(refusal(refused), asking.unasked),
+        }
+        for aside in held {
+            match aside {
+                HeldAside::Event(event) => self.on_aside_event(event),
+                HeldAside::Step(step) => self.on_aside_step(step),
+            }
+        }
+    }
+
+    /// The window of the question this screen asked shows it running as `run_id`.
+    fn aside_asked(&mut self, run_id: u64, asking: Asking) {
+        let Asking {
+            header,
+            images,
+            owner,
+            ..
+        } = asking;
         self.renew_question_wait();
         self.settle_stopped_run();
         let task = owner.task.as_deref();
         let mark = self.btw_mark(task).ok();
         let fork = self.btw_fork_point(task, self.btw_model(task));
-        let Some(side) = self.btw.side.as_mut() else {
-            return false;
+        let Some(side) = self.btw.owner_mut(&owner) else {
+            return;
         };
         let behind = side
             .thread
@@ -1259,11 +1344,13 @@ impl App {
             self.mark_btw_cutoff(owner.task.as_deref());
         }
         let _ = self.refresh_btw_header();
-        true
     }
 
     /// What the session's runtime says of a side question's run.
     pub(super) fn on_aside_event(&mut self, event: AsideEvent) {
+        if let Some(held) = self.btw.admitting.as_mut() {
+            return held.push(HeldAside::Event(event));
+        }
         match event.change {
             AsideChange::Started { question } if !event.clarifying => {
                 self.aside_started(
@@ -1380,6 +1467,9 @@ impl App {
 
     /// A step of a run's answer, as only this process's front ends read it.
     pub(super) fn on_aside_step(&mut self, step: AsideStep) {
+        if let Some(held) = self.btw.admitting.as_mut() {
+            return held.push(HeldAside::Step(step));
+        }
         let live = self.btw.live(step.aside_id);
         match step.step {
             AsideStepKind::Opened {
