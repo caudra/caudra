@@ -1491,7 +1491,13 @@ impl SessionRuntime {
                 self.app.state.system_prompt_profile.clone_from(&profile);
                 self.app.invalidate_permission_authority();
                 self.app.checkpoint_now();
-                let receipt = self.take_transition(Swap::Profile(profile))?;
+                let receipt = self.take_transition(
+                    Swap::Profile(profile.clone()),
+                    Transition::Profile {
+                        name: name.clone(),
+                        profile,
+                    },
+                )?;
                 self.app.flash(format!("System prompt: {name}"));
                 self.app.sync_automation_profile();
                 Ok(receipt)
@@ -1545,6 +1551,10 @@ impl SessionRuntime {
         match target {
             WorkspaceRebindTarget::Local { cwd, permissions } => {
                 self.refuse_busy_rebind()?;
+                let on_host = Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
+                    cwd: cwd.clone(),
+                    permissions: permissions.clone(),
+                }));
                 self.app.install_working_directory(&cwd, permissions);
                 self.app.checkpoint_now();
                 let mcp = ctx.mcp_for(&cwd);
@@ -1552,10 +1562,13 @@ impl SessionRuntime {
                 self.handles.mcp_config_errors = mcp.errors();
                 self.app.adopt_mcp_reader(self.handles.mcp_reader());
                 self.app.set_mcp_config_errors(mcp.errors());
-                let receipt = self.take_transition(Swap::Local {
-                    cwd,
-                    mcp: Some(mcp.handle.clone()),
-                });
+                let receipt = self.take_transition(
+                    Swap::Local {
+                        cwd,
+                        mcp: Some(mcp.handle.clone()),
+                    },
+                    on_host,
+                );
                 self.mcp = mcp;
                 receipt
             }
@@ -1681,8 +1694,14 @@ impl SessionRuntime {
         Ok(None)
     }
 
-    fn take_transition(&mut self, swap: Swap) -> Result<TransitionReceipt, ControlError> {
-        self.open_transition(|handles, app| handles.transition(swap, app))
+    /// Moves the session at a new boundary: it takes `swap` up in process, and a copy's host
+    /// takes `on_host` up as it resolves it.
+    fn take_transition(
+        &mut self,
+        swap: Swap,
+        on_host: Transition,
+    ) -> Result<TransitionReceipt, ControlError> {
+        self.open_transition(|handles, app| handles.transition_or_ask_host(swap, on_host, app))
     }
 
     /// Opens a transition's boundary through `open`, at which the session
@@ -1794,7 +1813,9 @@ mod tests {
     #[cfg(unix)]
     use caudra_agent::session::control::{Departed, LeaveOrder};
     use caudra_agent::session::persist::SessionWriter;
-    use caudra_agent::session::{SessionEvent, SessionReadResources, SessionStateChange};
+    use caudra_agent::session::{
+        SessionEvent, SessionReadResources, SessionSnapshot, SessionStateChange,
+    };
     use caudra_agent::worktree::{
         CLOSING_WITHIN, Changes, RemoveRequest, Request as WorktreeRequest,
     };
@@ -1855,26 +1876,33 @@ mod tests {
         App, FAST_UNSUPPORTED_MSG, Msg, REVERT_BUSY_MSG, THINKING_UNSUPPORTED_MSG, prefs,
     };
     use crate::components::goal_panel::NO_GOAL;
+    #[cfg(unix)]
+    use crate::components::test_model;
     use crate::components::usage_modal::UsageFetchState;
     use crate::components::{Action, DisplayRole, DisplaySource, Status, key};
     use crate::event_loop::config_reload::tests::tab_roots_only;
     use crate::event_loop::restore_hold::RestoreHoldRequest;
     use crate::event_loop::root_mcp::RootMcp;
     use crate::event_loop::tests::{
-        drive_while, idle_runtime_tripwired, idle_runtime_with_context, quiet_event_loop,
-        stored_runtime_prepared, tripwire_writer, undrawn_terminal,
+        drive_while, idle_runtime_configured, idle_runtime_tripwired, idle_runtime_with_context,
+        quiet_event_loop, stored_runtime_prepared, tripwire_writer, undrawn_terminal,
     };
     use crate::event_loop::{
         CWD_BUSY_ERR, EventLoop, GeneratedTitle, Handoff, PendingRelocation, RemovalProgress,
         SessionRuntime, SessionTransition, SpawnCtx, WORKSPACE_UNSETTLED, Wake, canonical_cwd,
     };
     use crate::loading_screen::LoadProgress;
+    #[cfg(unix)]
+    use crate::test_host::opener_hosted;
     use crate::{AppSession, SessionTab};
 
     const EARLIER_TITLE: &str = "earlier controller";
     const LOCAL_TITLE: &str = "local controller";
     const LATER_TITLE: &str = "later controller";
     const PREVIOUS_PROFILE: &str = "previous";
+    #[cfg(unix)]
+    const MOVE_NOT_TAKEN: &str =
+        "the session must take up a move its tab made wherever the session runs";
     const INPUT_TEXT: &str = "prepared input";
     const INPUT_PREAMBLE: &str = "existing preamble";
     const SHELL_RESULT: &str = "shell result";
@@ -9743,5 +9771,94 @@ mod tests {
         ));
         runtime.follow_until(|app| app.state.session.title == LOCAL_TITLE);
         runtime.handles.cancel();
+    }
+
+    /// A tab over a host whose sessions it holds the slots of in place, or one that joined the
+    /// sessions the host owns when `joined`.
+    #[cfg(unix)]
+    fn hosted_runtime(joined: bool) -> (SessionRuntime, SpawnCtx) {
+        idle_runtime_configured(|ctx| {
+            ctx.opener = opener_hosted(ctx.storage.clone(), test_model(), joined);
+        })
+    }
+
+    /// The boundary the session opened for `transition` the tab made, as long as a reply may
+    /// take.
+    #[cfg(unix)]
+    fn boundary_of(
+        runtime: &mut SessionRuntime,
+        ctx: &SpawnCtx,
+        transition: Transition,
+    ) -> Option<SessionSnapshot> {
+        let watcher = runtime.handles.events.subscribe();
+        let receipt = runtime
+            .own(
+                |reply| SessionCommand::Transition { transition, reply },
+                ctx,
+            )
+            .unwrap();
+        smol::block_on(future::or(
+            async {
+                while let Ok(event) = watcher.recv_event_async().await {
+                    if let SessionEvent::Boundary(snapshot) = event
+                        && snapshot.first_run_id == receipt.boundary_run_id
+                    {
+                        return Some(snapshot);
+                    }
+                }
+                None
+            },
+            async {
+                Timer::after(REPLY_DEADLINE).await;
+                None
+            },
+        ))
+    }
+
+    /// A local `/cd` moves the session there, whether its tab holds the session's slot or
+    /// joined a session its host owns.
+    #[cfg(unix)]
+    #[test_case(false ; "in_place")]
+    #[test_case(true ; "joined")]
+    fn a_local_cd_moves_the_session_wherever_it_runs(joined: bool) {
+        let (mut runtime, ctx) = hosted_runtime(joined);
+        let destination = tempfile::tempdir().unwrap();
+        let cwd = canonical_cwd(destination.path()).unwrap();
+        let moved = Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
+            cwd: cwd.clone(),
+            permissions: PermissionsConfig::default(),
+        }));
+
+        let boundary = boundary_of(&mut runtime, &ctx, moved);
+        runtime.handles.cancel();
+
+        assert_eq!(
+            boundary.and_then(|snapshot| snapshot.cwd),
+            Some(cwd),
+            "{MOVE_NOT_TAKEN}"
+        );
+    }
+
+    /// A profile switch reaches the session, whether its tab holds the session's slot or
+    /// joined a session its host owns.
+    #[cfg(unix)]
+    #[test_case(false ; "in_place")]
+    #[test_case(true ; "joined")]
+    fn a_profile_switch_reaches_the_session_wherever_it_runs(joined: bool) {
+        let (mut runtime, ctx) = hosted_runtime(joined);
+        runtime.app.state.system_prompt_profile_name = PREVIOUS_PROFILE.into();
+        let switched = Transition::Profile {
+            name: BUILTIN_PROFILE_NAME.into(),
+            profile: None,
+        };
+
+        let boundary = boundary_of(&mut runtime, &ctx, switched);
+        runtime.handles.cancel();
+
+        assert!(boundary.is_some(), "{MOVE_NOT_TAKEN}");
+        assert_eq!(
+            runtime.app.state.system_prompt_profile_name,
+            BUILTIN_PROFILE_NAME
+        );
     }
 }

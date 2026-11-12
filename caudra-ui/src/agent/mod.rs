@@ -1069,6 +1069,25 @@ impl AgentHandles {
         Ok(receipt)
     }
 
+    /// [`Self::transition`] in process. A copy's host takes `on_host` up instead, as it
+    /// resolves it, and the app follows the boundary once the host opened it.
+    pub(crate) fn transition_or_ask_host(
+        &mut self,
+        swap: Swap,
+        on_host: Transition,
+        app: &mut App,
+    ) -> Result<TransitionReceipt, ControlError> {
+        if self.copied.is_none() {
+            return self.transition(swap, app);
+        }
+        let receipt = self
+            .request_transition(on_host, app)?
+            .recv()
+            .unwrap_or(Err(ControlError::Closed))?;
+        self.follow_boundary(&receipt, app);
+        Ok(receipt)
+    }
+
     /// Has the session's runtime move it to `target`, reserving its work and recording the
     /// move itself. The boundary the move opens comes on the receiver.
     pub(crate) fn request_rebind(
@@ -1076,15 +1095,18 @@ impl AgentHandles {
         target: WorkspaceRebindTarget,
         app: &App,
     ) -> Result<flume::Receiver<Result<TransitionReceipt, ControlError>>, ControlError> {
+        self.request_transition(Transition::Rebind(Box::new(target)), app)
+    }
+
+    fn request_transition(
+        &self,
+        transition: Transition,
+        app: &App,
+    ) -> Result<flume::Receiver<Result<TransitionReceipt, ControlError>>, ControlError> {
         self.cancels.issue(app.run_id);
         let (reply, response) = ControlReply::channel();
-        self.control.request(
-            SessionCommand::Transition {
-                transition: Transition::Rebind(Box::new(target)),
-                reply,
-            }
-            .into(),
-        )?;
+        self.control
+            .request(SessionCommand::Transition { transition, reply }.into())?;
         Ok(response)
     }
 
