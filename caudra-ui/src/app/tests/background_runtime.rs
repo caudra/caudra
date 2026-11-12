@@ -424,6 +424,12 @@ impl Fixture {
         while let Ok(envelope) = self.handles.agent_rx.try_recv() {
             self.app.update(Msg::Agent(Box::new(envelope)));
         }
+        copy_holds(self.app.runtime_in_process, || {
+            self.app
+                .task_continuation_target(&task.task_id)
+                .is_some_and(|shown| shown.state == FAILED)
+        })
+        .await;
         let _ = self.app.reconcile_tasks();
         assert!(!self.app.subagent_steers.contains_key(&task.task_id));
         background.resident_status(&task.task_id).unwrap()
