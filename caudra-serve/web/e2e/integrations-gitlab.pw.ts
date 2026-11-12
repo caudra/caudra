@@ -11,6 +11,7 @@ const REPO = "octo/hello"
 const TITLE = "Add a greeting"
 const BODY = "Says hello by name."
 const MAIN = "src/main.rs"
+const LOGO = "assets/logo.png"
 const THREAD = "Should this name be configurable?"
 const LINE_COMMENT = "Looks good"
 const REVIEW = "Approved after reviewing the diff and checks."
@@ -20,12 +21,11 @@ const API = "/api/integrations/change-requests/7"
 const ISSUE_TITLE = "Greet people by name"
 type Runtime = { binary: string; env: Record<string, string>; project: string }
 
-test.skip(({ isMobile }) => isMobile, "Desktop integration coverage")
 test.skip(!!process.env.CAUDRA_E2E_GITHUB_LIVE_REPO, "This test needs fixture responses")
 
 async function fixture() {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8")) as Runtime
-  const root = join(runtime.project, `gitlab-review-${test.info().retry}`)
+  const root = join(runtime.project, `gitlab-review-${test.info().project.name}-${test.info().retry}`)
   const env = { ...runtime.env, GIT_AUTHOR_NAME: "Ada Lovelace", GIT_AUTHOR_EMAIL: "ada@example.invalid", GIT_COMMITTER_NAME: "Ada Lovelace", GIT_COMMITTER_EMAIL: "ada@example.invalid" }
   const git = async (...args: string[]) => exec("git", args, { cwd: root, env })
   await mkdir(join(root, "src"), { recursive: true })
@@ -89,6 +89,23 @@ test("connects GitLab, reviews and merges !7, and finds repository issue #3", as
   await expect(page.getByRole("link", { name: /compile/ }).filter({ visible: true })).toHaveAttribute("href", `https://${HOST}/${REPO}/-/jobs/901`)
   await expect(page.getByRole("link", { name: /unit/ }).filter({ visible: true })).toHaveCount(1)
   await section("Files").click()
+  const logo = page.getByRole("button", { name: /^assets\/logo\.png modified/ }).filter({ visible: true })
+  await logo.click()
+  const binary = logo.locator("xpath=ancestor::section[1]")
+  await expect(binary.getByRole("group", { name: "Binary file", exact: true })).toContainText("73 bytes → 72 bytes")
+  const modes = binary.getByRole("radiogroup", { name: "Binary view", exact: true })
+  await expect(modes.getByText("2-up", { exact: true })).toBeVisible()
+  for (const side of ["Before", "After"]) {
+    const image = binary.getByRole("img", { name: `${side}: ${LOGO}`, exact: true })
+    await expect(image).toBeVisible()
+    await expect.poll(() => image.evaluate(image => (image as HTMLImageElement).naturalWidth)).toBe(4)
+  }
+  await modes.getByText("Swipe", { exact: true }).click()
+  await expect(binary.getByRole("slider")).toBeVisible()
+  await modes.getByText("Hex", { exact: true }).click()
+  const hex = binary.getByRole("grid", { name: `After: ${LOGO}`, exact: true })
+  for (const [offset, byte] of ["89", "50", "4E", "47"].entries()) await expect(hex.locator(`[data-column="hex"][data-offset="${offset}"]`)).toHaveText(byte)
+  await logo.click()
   await page.getByRole("button", { name: "About viewed files", exact: true }).filter({ visible: true }).focus()
   await expect(page.getByRole("tooltip")).toContainText("Caudra keeps these marks. GitLab does not show them.")
   const main = page.getByRole("button", { name: new RegExp(`^${MAIN} `) }).filter({ visible: true })

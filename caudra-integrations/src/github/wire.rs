@@ -851,6 +851,20 @@ pub(super) struct Comparison {
     pub merge_base_commit: Sha,
 }
 
+/// Each side is left out when it was not asked for.
+#[derive(Default, Deserialize)]
+pub(super) struct BlobSizes {
+    pub old: Option<BlobSize>,
+    pub new: Option<BlobSize>,
+}
+
+/// `byteSize` is left out when the object is not a blob.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct BlobSize {
+    pub byte_size: Option<u64>,
+}
+
 #[derive(Deserialize)]
 pub(super) struct CheckRuns {
     pub total_count: u64,

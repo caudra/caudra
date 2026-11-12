@@ -5,13 +5,14 @@
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use url::Url;
 
 use super::TOKEN_FIELD;
 use super::queries::Document;
 use super::wire::{GraphQlError, GraphQlReply, ValidationFailure};
 use crate::IntegrationError;
 use crate::connection::{Connection, Host, Secret};
-use crate::transport::{ApiBase, Method, Request, Response};
+use crate::transport::{ApiBase, Method, Request, Response, StreamResponse};
 
 const PUBLIC_HOST: &str = "github.com";
 const PUBLIC_REST: &str = "https://api.github.com";
@@ -90,8 +91,29 @@ impl<'a> Api<'a> {
         segments: &[&str],
         query: &[(&str, &str)],
     ) -> Result<T, IntegrationError> {
-        let url = self.rest.url(segments.iter().copied(), query);
+        let url = self.rest_url(segments, query);
         decode(&self.send(Request::get(url, REST_ACCEPT))?.body)
+    }
+
+    pub(super) fn rest_url(&self, segments: &[&str], query: &[(&str, &str)]) -> Url {
+        self.rest.url(segments.iter().copied(), query)
+    }
+
+    /// Streams the raw bytes of the file at `url`, which lies under the REST
+    /// root, passing on `forwarded` range and revalidation headers. The
+    /// token goes to the API on the first hop alone.
+    pub(super) fn stream_raw(
+        &self,
+        url: Url,
+        forwarded: &[(&'static str, String)],
+    ) -> Result<StreamResponse, IntegrationError> {
+        let mut request = Request::get(url, RAW_ACCEPT);
+        request.max_body = usize::MAX;
+        request.cacheable = false;
+        request.forwarded = forwarded.to_vec();
+        request.headers = HEADERS;
+        request.authorization = Some(self.authorization.clone());
+        self.connection.stream_api(request, &self.rest)
     }
 
     /// A file's bytes, read no further than `max_bytes`.

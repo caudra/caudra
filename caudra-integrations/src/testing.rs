@@ -79,6 +79,17 @@ impl Fake {
         );
     }
 
+    /// Answers only `method` requests to `url` with `headers` and no body,
+    /// before any reply to `url` alone.
+    pub(crate) fn method_headers(&self, method: Method, url: &str, headers: &[(&str, &str)]) {
+        self.reply(
+            &format!("{}{METHOD_MARK}{url}", method.as_str()),
+            OK,
+            headers,
+            Vec::new(),
+        );
+    }
+
     /// Answers the next request to `url` with `body`, once, before any
     /// lasting reply to it.
     pub(crate) fn json_once(&self, url: &str, body: &Value) {

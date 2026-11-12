@@ -109,6 +109,19 @@ pub(super) const DETAIL: Document = Document {
     ],
 };
 
+/// The sizes of a changed file's two blobs, each `$old` or `$new` a
+/// `commit:path` expression asked for only when its flag is set.
+pub(super) const BLOB_SIZES: Document = Document {
+    operation: "ChangeRequestBlobSizes",
+    text: "query ChangeRequestBlobSizes($owner: String!, $name: String!, $old: String, $new: String, $withOld: Boolean!, $withNew: Boolean!) {
+  repository(owner: $owner, name: $name) {
+    old: object(expression: $old) @include(if: $withOld) { ... on Blob { byteSize } }
+    new: object(expression: $new) @include(if: $withNew) { ... on Blob { byteSize } }
+  }
+}",
+    fragments: &[],
+};
+
 pub(super) const COMMENTS: Document = Document {
     operation: "ChangeRequestComments",
     text: "query ChangeRequestComments($owner: String!, $name: String!, $number: Int!, $after: String) {

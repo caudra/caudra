@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 
 import { parseDelimited, TABLE_BYTES, TABLE_COLUMNS, TABLE_ROWS } from "./delimited"
 import { frameHeight, frameThemeSchema, THEME_COLORS } from "./frame-messages"
-import { fileMedia, outputMedia, previewKind } from "./model"
+import { fileMedia, mediaKey, outputMedia, previewKind, type RevisionSource } from "./model"
 import { boundedBlob } from "./resource"
 import { sourceUrl } from "./client"
 
@@ -49,6 +49,21 @@ test("explicit worktree sources remain relative and preserve ignored-file access
     sourceUrl({ type: "file", path: "ignored.csv", worktreeId: "tree", includeIgnored: true })
   ).toBe("/api/n/self/worktrees/tree/read?path=ignored.csv&include_ignored=true")
   expect(() => sourceUrl({ type: "file", path: "/outside.csv", worktreeId: "tree" })).toThrow()
+})
+
+test("a revision source reads one side of its diff from the blob route", () => {
+  const old: RevisionSource = {
+    type: "revision", worktreeId: "tree 1", path: "b.png", from: "a.png", target: "range",
+    base: "main", revision: "HEAD", side: "old", instance: "one"
+  }
+  const next: RevisionSource = { ...old, side: "new" }
+
+  expect(sourceUrl(old)).toBe(
+    "/api/n/self/worktrees/tree%201/git/blob?path=b.png&target=range&side=old&from=a.png&revision=HEAD&base=main&instance=one"
+  )
+  expect(mediaKey({ kind: "image", title: "b.png", source: old })).not.toBe(
+    mediaKey({ kind: "image", title: "b.png", source: next })
+  )
 })
 
 test.each([",", "\t"] as const)(

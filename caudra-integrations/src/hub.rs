@@ -20,7 +20,7 @@ use crate::connection::{Connection, Credential, CredentialSource, Host, Http, Se
 use crate::integration::{Descriptor, Integration, ViewedFilesMode};
 use crate::issues::IssueTracker;
 use crate::media::Media;
-use crate::model::{Account, RepoRef};
+use crate::model::{Account, ChangeRequestRef, RepoRef, Side};
 use crate::references::References;
 use crate::repositories::Repositories;
 use crate::transport::StreamResponse;
@@ -492,6 +492,27 @@ impl Hub {
             };
             media
                 .fetch_media(connection, repo, request, forwarded)
+                .map(Some)
+        })
+    }
+
+    /// Streams the `side` of `path`, a file `change` changes, from the
+    /// service on `host` with `forwarded` range and revalidation headers.
+    /// `None` when the file is absent on that side.
+    pub fn revision_media(
+        &self,
+        host: &str,
+        change: &ChangeRequestRef,
+        path: &str,
+        side: Side,
+        forwarded: &[(&'static str, String)],
+    ) -> Result<Option<StreamResponse>, IntegrationError> {
+        self.with_media(host, |media, connection| {
+            let Some(request) = media.revision_media(connection, change, path, side)? else {
+                return Ok(None);
+            };
+            media
+                .fetch_media(connection, &change.repo, request, forwarded)
                 .map(Some)
         })
     }

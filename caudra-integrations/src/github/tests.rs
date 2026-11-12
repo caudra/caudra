@@ -24,6 +24,7 @@ use crate::change_requests::{
 use crate::connection::{Connection, Credential, Host, Secret};
 use crate::integration::Integration;
 use crate::issues::IssueTracker;
+use crate::media::{Media, MediaRequest};
 use crate::model::{
     AutoMergeChange, BranchUpdate, ChangeRequestEdit, ChangeRequestRef, ChangeRequestState,
     CheckConclusion, CheckStatus, CheckoutSource, ChecksSummary, DraftComment, FileStatus, Issue,
@@ -65,6 +66,19 @@ const OLD_CONTENT: &str =
     "https://api.github.com/repos/octo/hello/contents/src/lib.rs?ref=mergebasesha";
 const NEW_CONTENT: &str = "https://api.github.com/repos/octo/hello/contents/src/lib.rs?ref=headsha";
 const CHANGED_PATH: &str = "src/lib.rs";
+const RENAMED_FROM: &str = "src/old.rs";
+const RENAMED_CONTENT: &str =
+    "https://api.github.com/repos/octo/hello/contents/src/old.rs?ref=mergebasesha";
+const ENTERPRISE_NEW_CONTENT: &str =
+    "https://ghe.example.com/api/v3/repos/octo/hello/contents/src/lib.rs?ref=headsha";
+const BLOB_SIZES: &str = "ChangeRequestBlobSizes";
+const MERGE_BASE_EXPRESSION: &str = "mergebasesha:src/lib.rs";
+const HEAD_EXPRESSION: &str = "headsha:src/lib.rs";
+const OLD_SIZE: u64 = 2048;
+const NEW_SIZE: u64 = 4096;
+const PNG: &[u8] = b"\x89PNG bytes";
+const RANGE: &str = "range";
+const FIRST_BYTES: &str = "bytes=0-99";
 const OLD_TEXT: &str = "fn old() {}\n";
 const NEW_TEXT: &str = "fn new() {}\n";
 const LOGIN: &str = "octo";
@@ -248,6 +262,11 @@ fn pull_file(name: &str, status: &str, patch: Option<&str>, changes: u64) -> Val
         "filename": name, "previous_filename": null, "status": status,
         "additions": changes, "deletions": 0, "changes": changes, "patch": patch,
     })
+}
+
+fn blob_sizes(old: Option<u64>, new: Option<u64>) -> Value {
+    let blob = |size: Option<u64>| size.map(|size| json!({ "byteSize": size }));
+    json!({ "data": { "repository": { "old": blob(old), "new": blob(new) } } })
 }
 
 fn revisions_setup(fake: &Fake, file: Value) {
@@ -524,6 +543,16 @@ fn revisions_read_the_merge_base_and_the_head() {
     assert_eq!(revisions.old.as_deref(), Some(OLD_TEXT));
     assert_eq!(revisions.new.as_deref(), Some(NEW_TEXT));
     assert!(!revisions.binary && !revisions.too_large);
+    assert_eq!(
+        (revisions.old_size, revisions.new_size),
+        (Some(OLD_TEXT.len() as u64), Some(NEW_TEXT.len() as u64))
+    );
+    assert!(
+        fake.sent()
+            .iter()
+            .all(|sent| sent.operation.as_deref() != Some(BLOB_SIZES)),
+        "a read side needs no blob"
+    );
 }
 
 #[test_case(vec![b'a'; MAX_SIDE_BYTES + SPARE], false, true; "past_the_cap")]
@@ -532,7 +561,9 @@ fn a_side_that_cannot_be_shown_hides_both(new: Vec<u8>, binary: bool, too_large:
     let fake = fake();
     revisions_setup(&fake, pull_file(CHANGED_PATH, "modified", Some("@@"), 2));
     fake.reply(OLD_CONTENT, OK, &[], OLD_TEXT.as_bytes().to_vec());
+    let new_size = new.len() as u64;
     fake.reply(NEW_CONTENT, OK, &[], new);
+    fake.operation(GRAPHQL, BLOB_SIZES, &blob_sizes(None, Some(new_size)));
 
     let revisions = GitHub
         .file_revisions(&connection(&fake, PUBLIC), &change(), CHANGED_PATH)
@@ -540,6 +571,144 @@ fn a_side_that_cannot_be_shown_hides_both(new: Vec<u8>, binary: bool, too_large:
 
     assert_eq!((revisions.binary, revisions.too_large), (binary, too_large));
     assert_eq!((revisions.old, revisions.new), (None, None));
+    assert_eq!(
+        (revisions.old_size, revisions.new_size),
+        (Some(OLD_TEXT.len() as u64), Some(new_size))
+    );
+}
+
+#[test_case("modified", Some((MERGE_BASE_EXPRESSION, OLD_SIZE)), Some((HEAD_EXPRESSION, NEW_SIZE)); "modified")]
+#[test_case("added", None, Some((HEAD_EXPRESSION, NEW_SIZE)); "added")]
+#[test_case("removed", Some((MERGE_BASE_EXPRESSION, OLD_SIZE)), None; "removed")]
+fn a_binary_file_is_sized_from_its_blobs_unread(
+    status: &str,
+    old: Option<(&str, u64)>,
+    new: Option<(&str, u64)>,
+) {
+    let fake = fake();
+    revisions_setup(&fake, pull_file(CHANGED_PATH, status, None, 0));
+    fake.operation(
+        GRAPHQL,
+        BLOB_SIZES,
+        &blob_sizes(old.map(|(_, size)| size), new.map(|(_, size)| size)),
+    );
+
+    let revisions = GitHub
+        .file_revisions(&connection(&fake, PUBLIC), &change(), CHANGED_PATH)
+        .unwrap();
+
+    assert!(revisions.binary);
+    assert_eq!(
+        (revisions.old_size, revisions.new_size),
+        (old.map(|(_, size)| size), new.map(|(_, size)| size))
+    );
+    let sent = fake.sent();
+    assert!(
+        sent.iter()
+            .all(|sent| ![OLD_CONTENT, NEW_CONTENT].contains(&sent.url.as_str())),
+        "{sent:?}"
+    );
+    let query = sent
+        .iter()
+        .find(|sent| sent.operation.as_deref() == Some(BLOB_SIZES))
+        .unwrap();
+    let variables = &query.body.as_ref().unwrap()["variables"];
+    assert_eq!(
+        (&variables["old"], &variables["withOld"]),
+        (
+            &json!(old.map(|(expression, _)| expression)),
+            &json!(old.is_some())
+        )
+    );
+    assert_eq!(
+        (&variables["new"], &variables["withNew"]),
+        (
+            &json!(new.map(|(expression, _)| expression)),
+            &json!(new.is_some())
+        )
+    );
+}
+
+#[test]
+fn a_size_github_cannot_tell_is_unknown() {
+    let fake = fake();
+    revisions_setup(&fake, pull_file(CHANGED_PATH, "modified", None, 0));
+
+    let revisions = GitHub
+        .file_revisions(&connection(&fake, PUBLIC), &change(), CHANGED_PATH)
+        .unwrap();
+
+    assert!(revisions.binary);
+    assert_eq!((revisions.old_size, revisions.new_size), (None, None));
+}
+
+#[test_case("modified", None, Side::Old, Some(OLD_CONTENT); "old_at_the_merge_base")]
+#[test_case("modified", None, Side::New, Some(NEW_CONTENT); "new_at_the_head")]
+#[test_case("renamed", Some(RENAMED_FROM), Side::Old, Some(RENAMED_CONTENT); "old_under_its_earlier_path")]
+#[test_case("renamed", Some(RENAMED_FROM), Side::New, Some(NEW_CONTENT); "renamed_new_at_the_head")]
+#[test_case("added", None, Side::Old, None; "added_has_no_old")]
+#[test_case("removed", None, Side::New, None; "removed_has_no_new")]
+fn revision_media_reads_each_side_through_the_api(
+    status: &str,
+    previous: Option<&str>,
+    side: Side,
+    url: Option<&str>,
+) {
+    let fake = fake();
+    let mut file = pull_file(CHANGED_PATH, status, None, 0);
+    file["previous_filename"] = json!(previous);
+    revisions_setup(&fake, file);
+
+    let media = GitHub
+        .revision_media(&connection(&fake, PUBLIC), &change(), CHANGED_PATH, side)
+        .unwrap();
+
+    assert_eq!(
+        media
+            .as_ref()
+            .map(|media| (media.url.as_str(), media.credentialed)),
+        url.map(|url| (url, true))
+    );
+}
+
+#[test_case("src/other.rs", Reason::NotFound; "not_changed")]
+#[test_case("../src/lib.rs", Reason::Invalid; "outside_the_repository")]
+fn revision_media_refuses_a_file_the_pull_request_does_not_change(path: &str, reason: Reason) {
+    let fake = fake();
+    revisions_setup(&fake, pull_file(CHANGED_PATH, "modified", None, 0));
+
+    let refused = GitHub
+        .revision_media(&connection(&fake, PUBLIC), &change(), path, Side::New)
+        .unwrap_err();
+
+    assert_eq!(refused.reason(), reason);
+}
+
+#[test_case(PUBLIC, NEW_CONTENT; "github_com")]
+#[test_case(ENTERPRISE, ENTERPRISE_NEW_CONTENT; "enterprise")]
+fn a_revision_streams_raw_from_the_api_with_the_token(host: &str, url: &str) {
+    let fake = fake();
+    fake.reply(url, OK, &[], PNG.to_vec());
+    let connection = connection(&fake, host);
+    let media = MediaRequest {
+        url: Url::parse(url).unwrap(),
+        credentialed: true,
+    };
+    let range = [(RANGE, FIRST_BYTES.to_owned())];
+
+    let response = GitHub
+        .fetch_media(&connection, &change().repo, media, &range)
+        .unwrap();
+
+    assert_eq!(response.status, OK);
+    let sent = fake.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].url, url);
+    assert_eq!(
+        sent[0].authorization.as_deref(),
+        Some(format!("{BEARER} {TOKEN}").as_str())
+    );
+    assert_eq!(sent[0].forwarded, range);
 }
 
 #[test]

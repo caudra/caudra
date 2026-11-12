@@ -288,6 +288,7 @@ export const MessageList = memo(function MessageList({
               size="sm"
               variant="ghost"
               aria-label="Previous match"
+              data-keeps-keyboard
               onClick={() => moveHit(hit - 1)}
             >
               ↑
@@ -296,6 +297,7 @@ export const MessageList = memo(function MessageList({
               size="sm"
               variant="ghost"
               aria-label="Next match"
+              data-keeps-keyboard
               onClick={() => moveHit(hit + 1)}
             >
               ↓

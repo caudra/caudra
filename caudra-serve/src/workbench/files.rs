@@ -11,7 +11,7 @@ use caudra_files::fs::confined::{self, EntryKind, MAX_FILE_BYTES, Root};
 use caudra_files::quick_open::{self, MAX_MATCHES, PathMatcher};
 use http::header::{
     ACCEPT_RANGES, CONTENT_RANGE, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
-    IF_RANGE, RANGE,
+    IF_RANGE, RANGE, X_CONTENT_TYPE_OPTIONS,
 };
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,7 @@ use super::{Access, ApiError, PLAY_PATH, SVG_FRAME_PATH, file_scope, run};
 use crate::auth::Principal;
 use crate::media::{self, FrameTicketReply, Kind, PlayTicketReply, TicketQuery};
 use crate::node::NodeState;
+use crate::routes::NO_SNIFF;
 
 pub(super) use caudra_diff::wire::content_hash as hash;
 
@@ -32,6 +33,8 @@ const HASH_HEADER: &str = "x-caudra-content-hash";
 const MAX_QUERY_BYTES: usize = 4096;
 const QUICK_LIMIT: usize = 50;
 const IMAGE_TYPE: &str = "image/";
+const OCTET_STREAM: &str = "application/octet-stream";
+const SANDBOX: &str = "sandbox; default-src 'none'";
 
 #[derive(Default, Deserialize)]
 pub(super) struct FileQuery {
@@ -137,15 +140,30 @@ fn binary(bytes: &[u8]) -> bool {
     bytes.contains(&0) || str::from_utf8(bytes).is_err()
 }
 
+fn raster_or_pdf(kind: Kind) -> bool {
+    kind == media::PDF_KIND || kind.0.starts_with(IMAGE_TYPE) && kind != media::SVG_KIND
+}
+
 /// The type a raster image or PDF sniffs as; any other file is text or bytes.
 fn content_type(bytes: &[u8]) -> &'static str {
     let kind = media::content_type(bytes);
-    if kind == media::PDF_KIND || kind.0.starts_with(IMAGE_TYPE) && kind != media::SVG_KIND {
+    if raster_or_pdf(kind) {
         kind.0
     } else if binary(bytes) {
-        "application/octet-stream"
+        OCTET_STREAM
     } else {
         "text/plain; charset=utf-8"
+    }
+}
+
+/// The type a raster image, PDF, audio or video sniffs as; anything else is
+/// bytes, whose viewer the client picks from the path.
+pub(super) fn preview_type(bytes: &[u8]) -> &'static str {
+    let kind = media::content_type(bytes);
+    if raster_or_pdf(kind) || media::playable(kind) {
+        kind.0
+    } else {
+        OCTET_STREAM
     }
 }
 
@@ -159,63 +177,73 @@ pub(super) async fn read(
         require_file(root, &query.path, query.include_ignored)?;
         let bytes = root.read(&query.path)?;
         let digest = hash(&bytes);
-        let etag = format!("\"{digest}\"");
-        let mut response = if not_modified(&headers, &etag) {
-            StatusCode::NOT_MODIFIED.into_response()
-        } else {
-            let requested = headers.get(RANGE).filter(|_| {
-                headers
-                    .get(IF_RANGE)
-                    .is_none_or(|value| value == etag.as_str())
-            });
-            let selected = requested.map(|value| {
-                value
-                    .to_str()
-                    .ok()
-                    .and_then(|value| byte_range(value, bytes.len()))
-            });
-            let mut response = match selected {
-                Some(Some(range)) => {
-                    let content_range =
-                        format!("bytes {}-{}/{}", range.start, range.end - 1, bytes.len());
-                    (
-                        StatusCode::PARTIAL_CONTENT,
-                        [(CONTENT_RANGE, content_range)],
-                        bytes[range].to_vec(),
-                    )
-                        .into_response()
-                }
-                Some(None) => (
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    [(CONTENT_RANGE, format!("bytes */{}", bytes.len()))],
-                    RANGE_ERROR,
-                )
-                    .into_response(),
-                None => bytes.clone().into_response(),
-            };
-            response
-                .headers_mut()
-                .insert(CONTENT_TYPE, HeaderValue::from_static(content_type(&bytes)));
-            response
-        };
-        let headers = response.headers_mut();
-        headers.insert(ETAG, HeaderValue::from_str(&etag).map_err(ApiError::bad)?);
-        headers.insert(
+        let binary = binary(&bytes);
+        let content_type = content_type(&bytes);
+        let mut response = bytes_response(bytes, &headers, content_type, &format!("\"{digest}\""))?;
+        let sent = response.headers_mut();
+        sent.insert(
             HASH_HEADER,
             HeaderValue::from_str(&digest).map_err(ApiError::bad)?,
         );
-        headers.insert(
+        sent.insert(
             BINARY_HEADER,
-            HeaderValue::from_static(if binary(&bytes) { "true" } else { "false" }),
-        );
-        headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-        headers.insert(
-            CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static("sandbox; default-src 'none'"),
+            HeaderValue::from_static(if binary { "true" } else { "false" }),
         );
         Ok(response)
     })
     .await
+}
+
+/// `bytes` as `etag` names them, sandboxed: nothing when `headers` say the
+/// client holds them, else the one range they ask for or the whole.
+pub(super) fn bytes_response(
+    bytes: Vec<u8>,
+    headers: &HeaderMap,
+    content_type: &'static str,
+    etag: &str,
+) -> Result<Response, ApiError> {
+    let mut response = if not_modified(headers, etag) {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        let requested = headers
+            .get(RANGE)
+            .filter(|_| headers.get(IF_RANGE).is_none_or(|value| value == etag));
+        let selected = requested.map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| byte_range(value, bytes.len()))
+        });
+        let mut response = match selected {
+            Some(Some(range)) => {
+                let content_range =
+                    format!("bytes {}-{}/{}", range.start, range.end - 1, bytes.len());
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    [(CONTENT_RANGE, content_range)],
+                    bytes[range].to_vec(),
+                )
+                    .into_response()
+            }
+            Some(None) => (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(CONTENT_RANGE, format!("bytes */{}", bytes.len()))],
+                RANGE_ERROR,
+            )
+                .into_response(),
+            None => bytes.into_response(),
+        };
+        response
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        response
+    };
+    let sent = response.headers_mut();
+    sent.insert(ETAG, HeaderValue::from_str(etag).map_err(ApiError::bad)?);
+    sent.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    sent.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(SANDBOX));
+    sent.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static(NO_SNIFF));
+    Ok(response)
 }
 
 fn byte_range(value: &str, size: usize) -> Option<Range<usize>> {

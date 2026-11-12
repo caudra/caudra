@@ -6,7 +6,7 @@ import { undoHistory } from "@/lib/undo"
 import type { Capabilities, ChangedFile, ChangeRequestDetail, Check, Thread } from "../schema"
 import { button, cleanup, click, CONNECTION, DESCRIPTOR, DETAIL, HOST, LATER, mount, REPO, TIME } from "../testing"
 import { checkText, requestText, textAttachment, threadText } from "./add-to-chat"
-import { BINARY_DIFF, LARGE_DIFF } from "./files"
+import { LARGE_DIFF } from "./files"
 import { mergeWarning } from "./merge"
 import { DRAFT_DISCARDED } from "./review"
 import ChangeRequestTab from "./tab"
@@ -208,12 +208,13 @@ test("file revisions load on expansion and show renames with a real diff", async
   expect(document.querySelector(`[aria-label="Diff for ${PATH}"]`)).not.toBeNull()
 })
 
-test.each(["binary", "too_large"])("%s revisions show a sentence instead of a text diff", async kind => {
+test.each(["binary", "too_large"])("%s revisions do not show a text diff", async kind => {
   const { reads } = await setup({ files: [{ ...FILE, binary: kind === "binary" }], tooLarge: kind === "too_large" })
   await showFile()
-  expect(document.body.textContent).toContain(kind === "binary" ? BINARY_DIFF : LARGE_DIFF)
+  if (kind === "binary") await act(async () => { await import("@/binary/hex") })
+  expect(document.body.textContent).toContain(kind === "binary" ? "Before" : LARGE_DIFF)
   expect(document.querySelector(`[aria-label="Diff for ${PATH}"]`)).toBeNull()
-  if (kind === "binary") expect(reads.some(path => path.includes("/file?"))).toBe(false)
+  expect(reads.some(path => path.includes("/file?"))).toBe(true)
 })
 
 test("merge confirms the selected method and sends edited text with the loaded head SHA", async () => {

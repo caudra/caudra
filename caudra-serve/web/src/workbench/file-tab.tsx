@@ -14,6 +14,7 @@ import { useFileChanges } from "./use-file-changes"
 const CodeEditor = lazy(() => import("./code-editor"))
 const DiffView = lazy(() => import("./diff-view"))
 const Preview = lazy(() => import("@/media/preview"))
+const BinaryFile = lazy(() => import("./binary-file"))
 const NO_REVEAL = { line: 1, nonce: 0 }
 
 type FileTabProps = { id: TabId; tab: Extract<WorktreeTab, { kind: "file" }>; shown: boolean; focused: boolean }
@@ -75,9 +76,10 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
     {(document?.error || error) && <p role="alert" className="wb-error">{document?.error ?? error}</p>}
     {document && media?.kind === "svg" && !sourceOpen && dirty(document) && <p role="status" className="shrink-0 border-b px-3 py-2 text-xs text-muted-foreground">The SVG preview shows the saved file. Save to preview your edits.</p>}
     {(!document || (!document.snapshot && !document.error)) && <p className="wb-empty">Loading file…</p>}
-    {document?.snapshot?.kind === "binary" && (media ? shown && <Suspense fallback={<p className="wb-empty">Loading preview…</p>}>
-      <Preview key={`${path}:${document.snapshot.hash}`} item={media} />
-    </Suspense> : <div className="wb-empty space-y-2"><h3 className="font-medium text-foreground">Binary or non-UTF-8 file</h3><p>{document.snapshot.bytes.toLocaleString()} bytes · {document.snapshot.contentType}</p><p>This file cannot be edited as text.</p></div>)}
+    {document?.snapshot?.kind === "binary" && <Suspense fallback={<p className="wb-empty">Loading preview…</p>}>
+      {media && !sourceOpen ? shown && <Preview key={`${path}:${document.snapshot.hash}`} item={media} />
+        : <BinaryFile client={client} path={path} includeIgnored={workbench.includeIgnored} snapshot={document.snapshot} />}
+    </Suspense>}
     {document?.snapshot?.kind === "text" && <Suspense fallback={<p className="wb-empty">Loading editor…</p>}>
       {comparison !== null ? <>
         <div className="flex shrink-0 items-center justify-between border-b px-3 text-xs"><span>Disk compared with your draft</span><button className="wb-action" onClick={() => setComparison(null)}>Back to editor</button></div>

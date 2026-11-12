@@ -24,6 +24,18 @@
       "diff": "@@ -0,0 +1,3 @@\n+pub fn hello(name: &str) -> String {\n+    format!(\"Hello, {name}!\")\n+}\n",
       "too_large": false,
       "collapsed": false
+    },
+    {
+      "old_path": "assets/logo.png",
+      "new_path": "assets/logo.png",
+      "a_mode": "100644",
+      "b_mode": "100644",
+      "new_file": false,
+      "renamed_file": false,
+      "deleted_file": false,
+      "diff": "",
+      "too_large": false,
+      "collapsed": false
     }
   ]
 }

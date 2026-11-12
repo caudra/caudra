@@ -253,7 +253,7 @@ impl Repo {
             return Ok(Side::default());
         };
         Ok(Side {
-            bytes: bounded_blob(repo, Some(id))?,
+            bytes: bounded_blob(repo, id)?,
             mode: Some(mode),
         })
     }
@@ -265,7 +265,7 @@ fn index_side(repo: &Repository, relative: &str) -> Result<Side, ScmError> {
         return Ok(Side::default());
     };
     Ok(Side {
-        bytes: bounded_blob(repo, Some(entry.id))?,
+        bytes: bounded_blob(repo, entry.id)?,
         mode: Some(entry.mode),
     })
 }
@@ -441,7 +441,7 @@ mod tests {
         }
 
         fn head(&self, path: &str) -> Vec<u8> {
-            self.repo.head_bytes(path).unwrap()
+            self.repo.head_bytes(path).unwrap().unwrap_or_default()
         }
 
         fn index(&self, path: &str) -> Vec<u8> {

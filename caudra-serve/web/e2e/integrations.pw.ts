@@ -10,6 +10,7 @@ const exec = promisify(execFile)
 const TITLE = "Move the greeting into its own module"
 const MAIN = "src/main.rs"
 const GREETING = "src/greeting.rs"
+const LOGO = "assets/logo.png"
 const BODY = "no behaviour change"
 const THREAD = "Should this greet the user by name rather than the world?"
 const REPLY = "The next change will add the user name."
@@ -131,6 +132,23 @@ test("connects an integration, reviews a pull request, replies, resolves and mer
     await expect(page.getByRole("link", { name: "test", exact: true }).filter({ visible: true })).toBeVisible()
 
     await section("Files").click()
+    const logo = page.getByRole("button", { name: /^assets\/logo\.png modified/ }).filter({ visible: true })
+    await logo.click()
+    const binary = logo.locator("xpath=ancestor::section[1]")
+    await expect(binary.getByRole("group", { name: "Binary file", exact: true })).toContainText("73 bytes → 72 bytes")
+    const modes = binary.getByRole("radiogroup", { name: "Binary view", exact: true })
+    await expect(modes.getByText("2-up", { exact: true })).toBeVisible()
+    for (const side of ["Before", "After"]) {
+      const image = binary.getByRole("img", { name: `${side}: ${LOGO}`, exact: true })
+      await expect(image).toBeVisible()
+      await expect.poll(() => image.evaluate(image => (image as HTMLImageElement).naturalWidth)).toBe(4)
+    }
+    await modes.getByText("Swipe", { exact: true }).click()
+    await expect(binary.getByRole("slider")).toBeVisible()
+    await modes.getByText("Hex", { exact: true }).click()
+    const hex = binary.getByRole("grid", { name: `After: ${LOGO}`, exact: true })
+    for (const [offset, byte] of ["89", "50", "4E", "47"].entries()) await expect(hex.locator(`[data-column="hex"][data-offset="${offset}"]`)).toHaveText(byte)
+    await logo.click()
     const main = page.getByRole("button", { name: /^src\/main\.rs modified/ }).filter({ visible: true })
     await expect(main).toBeVisible()
     await expect(page.getByRole("button", { name: new RegExp(`^${GREETING.replace(".", "\\.")} added`) }).filter({ visible: true })).toBeVisible()

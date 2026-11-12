@@ -6,6 +6,7 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
+use url::Url;
 
 use super::GitLab;
 use super::api::{Api, Document, Raw};
@@ -57,6 +58,8 @@ const REPOSITORY: &str = "repository";
 const FILES: &str = "files";
 const RAW: &str = "raw";
 const REF: &str = "ref";
+/// What GitLab's file metadata names a file's size in.
+const SIZE_HEADER: &str = "x-gitlab-size";
 const VERSION: &str = "version";
 const DIVERGED: &str = "include_diverged_commits_count";
 const SOURCE_BRANCH: &str = "source_branch";
@@ -366,59 +369,58 @@ impl ChangeRequests for GitLab {
         })
     }
 
+    /// A side's size comes from its bytes where they were read, else from
+    /// GitLab's file metadata, so a binary file is never downloaded for it.
     fn file_revisions(
         &self,
         connection: &Connection,
         change: &ChangeRequestRef,
         path: &str,
     ) -> Result<FileRevisions, IntegrationError> {
-        let valid = !path.is_empty()
-            && path.split(PATH_SEPARATOR).all(|component| {
-                !component.is_empty()
-                    && component != CURRENT_DIRECTORY
-                    && component != PARENT_DIRECTORY
-            });
-        if !valid {
-            return Err(IntegrationError::Invalid(INVALID_PATH.to_owned()));
-        }
         let api = Api::new(connection)?;
-        let merge_request = merge_request(&api, change)?;
-        let refs = diff_refs(&merge_request)?;
-        let (files, _) = diff_files(&api, change)?;
-        let file = files
-            .iter()
-            .find(|file| file.new_path == path)
-            .ok_or_else(|| IntegrationError::NotFound(format!("{path} {NOT_CHANGED}")))?;
-        let changed = changed_file(file, &refs.head_sha);
-        if changed.binary {
+        let ChangedAt { file, old, new } = changed_file_at(&api, change, path)?;
+        let size = |revision: Option<&Revision>| {
+            revision.and_then(|revision| blob_size(&api, &change.repo, revision))
+        };
+        if file.binary {
             return Ok(FileRevisions {
-                path: changed.path,
+                path: file.path,
                 old: None,
                 new: None,
                 binary: true,
                 too_large: false,
+                old_size: size(old.as_ref()),
+                new_size: size(new.as_ref()),
             });
         }
-        let old = match changed.status {
-            FileStatus::Added => Fetched::Absent,
-            _ => read(&api, &change.repo, &file.old_path, &refs.base_sha)?,
+        let fetched = |revision: Option<&Revision>| match revision {
+            Some(revision) => read(&api, &change.repo, revision),
+            None => Ok(Fetched::Absent),
         };
-        let new = match changed.status {
-            FileStatus::Removed => Fetched::Absent,
-            _ => read(&api, &change.repo, &file.new_path, &refs.head_sha)?,
+        let old_side = fetched(old.as_ref())?;
+        let new_side = fetched(new.as_ref())?;
+        let side_size = |side: &Fetched, revision: Option<&Revision>| match side {
+            Fetched::TooLarge => size(revision),
+            _ => side.size(),
         };
-        let binary = matches!(old, Fetched::Binary) || matches!(new, Fetched::Binary);
-        let too_large = matches!(old, Fetched::TooLarge) || matches!(new, Fetched::TooLarge);
+        let old_size = side_size(&old_side, old.as_ref());
+        let new_size = side_size(&new_side, new.as_ref());
+        let binary =
+            matches!(old_side, Fetched::Binary(_)) || matches!(new_side, Fetched::Binary(_));
+        let too_large =
+            matches!(old_side, Fetched::TooLarge) || matches!(new_side, Fetched::TooLarge);
         let shown = |side: Fetched| match side {
             Fetched::Text(text) if !binary && !too_large => Some(text),
             _ => None,
         };
         Ok(FileRevisions {
-            path: changed.path,
-            old: shown(old),
-            new: shown(new),
+            path: file.path,
+            old: shown(old_side),
+            new: shown(new_side),
             binary,
             too_large,
+            old_size,
+            new_size,
         })
     }
 
@@ -537,8 +539,33 @@ impl ChangeRequests for GitLab {
 enum Fetched {
     Absent,
     Text(String),
-    Binary,
+    /// Its size in bytes.
+    Binary(u64),
     TooLarge,
+}
+
+impl Fetched {
+    fn size(&self) -> Option<u64> {
+        match self {
+            Self::Text(text) => Some(text.len() as u64),
+            Self::Binary(size) => Some(*size),
+            Self::Absent | Self::TooLarge => None,
+        }
+    }
+}
+
+/// Where one side of a changed file is: the path it has at a commit.
+pub(super) struct Revision {
+    path: String,
+    commit: String,
+}
+
+/// A changed file and where each of its sides is, `None` for a side the
+/// merge request adds or removes it on.
+pub(super) struct ChangedAt {
+    pub file: ChangedFile,
+    pub old: Option<Revision>,
+    pub new: Option<Revision>,
 }
 
 pub(super) fn project(api: &Api<'_>, repo: &RepoRef) -> Result<Project, IntegrationError> {
@@ -862,26 +889,100 @@ pub(super) fn outdated(position: &Position, refs: Option<&DiffRefs>) -> bool {
     .any(|(at, current)| at.as_ref().is_some_and(|at| at != current))
 }
 
-fn read(
+/// The file at `path` that `change` changes, the old side at the diff's base
+/// under the path it had before a rename and the new at its head. Refused
+/// unless `path` names a file inside the repository.
+pub(super) fn changed_file_at(
     api: &Api<'_>,
-    repo: &RepoRef,
+    change: &ChangeRequestRef,
     path: &str,
-    revision: &str,
-) -> Result<Fetched, IntegrationError> {
+) -> Result<ChangedAt, IntegrationError> {
+    let valid = !path.is_empty()
+        && path.split(PATH_SEPARATOR).all(|component| {
+            !component.is_empty() && component != CURRENT_DIRECTORY && component != PARENT_DIRECTORY
+        });
+    if !valid {
+        return Err(IntegrationError::Invalid(INVALID_PATH.to_owned()));
+    }
+    let merge_request = merge_request(api, change)?;
+    let refs = diff_refs(&merge_request)?;
+    let (files, _) = diff_files(api, change)?;
+    let diff = files
+        .into_iter()
+        .find(|file| file.new_path == path)
+        .ok_or_else(|| IntegrationError::NotFound(format!("{path} {NOT_CHANGED}")))?;
+    let file = changed_file(&diff, &refs.head_sha);
+    Ok(ChangedAt {
+        old: (file.status != FileStatus::Added).then(|| Revision {
+            path: diff.old_path,
+            commit: refs.base_sha.clone(),
+        }),
+        new: (file.status != FileStatus::Removed).then(|| Revision {
+            path: diff.new_path,
+            commit: refs.head_sha.clone(),
+        }),
+        file,
+    })
+}
+
+/// Where GitLab serves the bytes of `revision`.
+pub(super) fn raw_url(api: &Api<'_>, repo: &RepoRef, revision: &Revision) -> Url {
+    api.url(
+        &[
+            PROJECTS,
+            repo.as_str(),
+            REPOSITORY,
+            FILES,
+            &revision.path,
+            RAW,
+        ],
+        &[(REF, &revision.commit)],
+    )
+}
+
+fn read(api: &Api<'_>, repo: &RepoRef, revision: &Revision) -> Result<Fetched, IntegrationError> {
     Ok(
         match api.raw(
-            &[PROJECTS, repo.as_str(), REPOSITORY, FILES, path, RAW],
-            &[(REF, revision)],
+            &[
+                PROJECTS,
+                repo.as_str(),
+                REPOSITORY,
+                FILES,
+                &revision.path,
+                RAW,
+            ],
+            &[(REF, &revision.commit)],
             MAX_SIDE_BYTES,
         )? {
             Raw::Missing => Fetched::Absent,
             Raw::TooLarge => Fetched::TooLarge,
             Raw::Content(bytes) if bytes.iter().take(BINARY_SNIFF_BYTES).any(|byte| *byte == 0) => {
-                Fetched::Binary
+                Fetched::Binary(bytes.len() as u64)
             }
-            Raw::Content(bytes) => String::from_utf8(bytes).map_or(Fetched::Binary, Fetched::Text),
+            Raw::Content(bytes) => String::from_utf8(bytes).map_or_else(
+                |error| Fetched::Binary(error.as_bytes().len() as u64),
+                Fetched::Text,
+            ),
         },
     )
+}
+
+/// The size GitLab's file metadata tells of `revision`, without its bytes.
+/// A size GitLab could not tell is unknown rather than a failure of the
+/// whole read.
+fn blob_size(api: &Api<'_>, repo: &RepoRef, revision: &Revision) -> Option<u64> {
+    match api.head(
+        &[PROJECTS, repo.as_str(), REPOSITORY, FILES, &revision.path],
+        &[(REF, &revision.commit)],
+    ) {
+        Ok(response) => response
+            .header(SIZE_HEADER)
+            .and_then(|size| size.parse().ok()),
+        Err(error) => {
+            tracing::debug!(%error, "changed file size unknown");
+            None
+        }
+    }
 }
 
 pub(super) fn note_url(connection: &Connection, change: &ChangeRequestRef, note: u64) -> String {

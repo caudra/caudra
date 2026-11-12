@@ -1,5 +1,7 @@
 import { useLayoutEffect, useRef } from "react"
 
+import { wouldOpenKeyboard } from "@/lib/soft-keyboard"
+
 /** The button that opened the menu `element` is an item of. The item goes when its menu closes. */
 function menuTrigger(element: HTMLElement): HTMLElement | null {
   const id = element.closest('[role="menu"]')?.getAttribute("aria-labelledby")
@@ -8,7 +10,8 @@ function menuTrigger(element: HTMLElement): HTMLElement | null {
 
 // Radix returns focus only to its own Trigger, so a dialog opened from state records its opener.
 // The layout effect reads it before the dialog moves focus inside. If focus already moved elsewhere,
-// such as to the composer a dialog action focused, it stays there.
+// such as to the composer a dialog action focused, it stays there. A text field whose keyboard is
+// down stays unfocused, since only a finger on it raises the keyboard.
 export function useFocusReturn(open: boolean) {
   const opener = useRef<HTMLElement | null>(null)
   useLayoutEffect(() => {
@@ -21,7 +24,7 @@ export function useFocusReturn(open: boolean) {
     const focused = document.activeElement
     const moved =
       focused && focused !== document.body && !(event.target as Node | null)?.contains(focused)
-    if (!target?.isConnected || moved) return
+    if (!target?.isConnected || moved || wouldOpenKeyboard(target)) return
     event.preventDefault()
     target.focus()
   }

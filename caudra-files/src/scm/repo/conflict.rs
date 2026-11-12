@@ -330,7 +330,7 @@ fn stage_text(repo: &Repository, stage: StageEntry) -> Result<Option<String>, Sc
 
 fn blob(repo: &Repository, stage: StageEntry) -> Result<IndexedFile, ScmError> {
     Ok(IndexedFile {
-        bytes: super::bounded_blob(repo, Some(stage.id))?,
+        bytes: super::bounded_blob(repo, stage.id)?,
         kind: index_kind(stage.mode),
     })
 }

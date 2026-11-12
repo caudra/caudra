@@ -41,7 +41,7 @@ A pull request opens in a [center tab](/docs/serve/#center-tabs) named after its
 
 - **Conversation** shows the description, comments, and reviews in order. You can add a comment.
 - **Checks** lists check runs and commit statuses with their results and links.
-- **Files** lists the changed files. A file shows its diff when you expand it. Each review thread appears in the diff below the line it comments on, and a collapsed region around that line opens. Outdated threads, and threads on lines the diff does not show, appear under the diff and start collapsed. You can reply to a thread, resolve it, or reopen it.
+- **Files** lists the changed files. A file shows its diff when you expand it. Each review thread appears in the diff below the line it comments on, and a collapsed region around that line opens. Outdated threads, and threads on lines the diff does not show, appear under the diff and start collapsed. You can reply to a thread, resolve it, or reopen it. A binary file shows the same view as a binary diff in [Files and Changes](/docs/serve/#files-and-changes-experimental), with its bytes fetched through `caudra serve`. PDFs from a pull request show no preview.
 
 To review, point at a line in the diff and select **+** in its gutter, or move focus to it with Tab. Shift+select **+** on a second line of the same side to comment on the lines between them. The comment box opens below the line. Add your line comments, then submit them as one review with **Approve**, **Request changes**, or **Comment**. GitHub accepts only **Comment** on your own pull request. The tab keeps unsent line comments in memory and shows them in the diff until you submit or discard them.
 

@@ -7,16 +7,17 @@ use lru::LruCache;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
+use url::Url;
 
 use super::GitHub;
 use super::api::{Api, Raw};
 use super::branches::waiting_checks;
-use super::queries::{COMMENTS, DETAIL, Document, LIST, REVIEWS, THREADS};
+use super::queries::{BLOB_SIZES, COMMENTS, DETAIL, Document, LIST, REVIEWS, THREADS};
 use super::search;
 use super::wire::{
-    BaseRef, CheckRun, CheckRuns, CombinedStatus, CommitState, CommitStatus, Comparison,
-    Conversation, DetailRepository, Nodes, Permission, Pull, PullFile, PullRequestOf, PullRequests,
-    RepositoryData, RestRepository, ReviewThreads, Reviews, ThreadNode, reactions,
+    BaseRef, BlobSize, BlobSizes, CheckRun, CheckRuns, CombinedStatus, CommitState, CommitStatus,
+    Comparison, Conversation, DetailRepository, Nodes, Permission, Pull, PullFile, PullRequestOf,
+    PullRequests, RepositoryData, RestRepository, ReviewThreads, Reviews, ThreadNode, reactions,
 };
 use crate::IntegrationError;
 use crate::change_requests::ChangeRequests;
@@ -26,7 +27,7 @@ use crate::model::{
     ChangedFile, ChangedFiles, Check, CheckConclusion, CheckStatus, CheckoutSource, CloneUrls,
     FileRevisions, FileStatus, ListQuery, Page, Participant, Permissions, Person, RepoRef,
     Repository, Review, ReviewState, ReviewVerdict, Reviewer, ReviewerOutcome, SearchQuery,
-    SearchResult, StateFilter, Thread, Viewer,
+    SearchResult, Side, StateFilter, Thread, Viewer,
 };
 
 pub(super) const REPOS: &str = "repos";
@@ -119,8 +120,36 @@ impl<'a> HeadVariables<'a> {
 enum Fetched {
     Absent,
     Text(String),
-    Binary,
+    /// Its size in bytes.
+    Binary(u64),
     TooLarge,
+}
+
+impl Fetched {
+    fn size(&self) -> Option<u64> {
+        match self {
+            Self::Text(text) => Some(text.len() as u64),
+            Self::Binary(size) => Some(*size),
+            Self::Absent | Self::TooLarge => None,
+        }
+    }
+}
+
+/// Where one side of a changed file is: the path it has at a commit.
+pub(super) struct Revision {
+    path: String,
+    commit: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BlobSizeVariables<'a> {
+    owner: &'a str,
+    name: &'a str,
+    old: Option<String>,
+    new: Option<String>,
+    with_old: bool,
+    with_new: bool,
 }
 
 impl ChangeRequests for GitHub {
@@ -307,62 +336,63 @@ impl ChangeRequests for GitHub {
         Ok(ChangedFiles { items, truncated })
     }
 
+    /// A side's size comes from its bytes where they were read, else from
+    /// GitHub's blob, so a binary file is never downloaded for it.
     fn file_revisions(
         &self,
         connection: &Connection,
         change: &ChangeRequestRef,
         path: &str,
     ) -> Result<FileRevisions, IntegrationError> {
-        let valid = !path.is_empty()
-            && path.split(PATH_SEPARATOR).all(|component| {
-                !component.is_empty()
-                    && component != CURRENT_DIRECTORY
-                    && component != PARENT_DIRECTORY
-            });
-        if !valid {
-            return Err(IntegrationError::Invalid(INVALID_PATH.to_owned()));
-        }
-        let file = self
-            .files(connection, change)?
-            .items
-            .into_iter()
-            .find(|file| file.path == path)
-            .ok_or_else(|| IntegrationError::NotFound(format!("{path} {NOT_CHANGED}")))?;
+        let file = changed_file_at(connection, change, path)?;
+        let api = Api::new(connection)?;
+        let pull = pull(&api, change)?;
+        let old = revision(&api, connection, change, &pull, &file, Side::Old)?;
+        let new = revision(&api, connection, change, &pull, &file, Side::New)?;
         if file.binary {
+            let (old_size, new_size) = blob_sizes(&api, change, old.as_ref(), new.as_ref());
             return Ok(FileRevisions {
                 path: file.path,
                 old: None,
                 new: None,
                 binary: true,
                 too_large: false,
+                old_size,
+                new_size,
             });
         }
-        let api = Api::new(connection)?;
-        let pull = pull(&api, change)?;
-        let old = match file.status {
-            FileStatus::Added => Fetched::Absent,
-            _ => {
-                let base = merge_base(&api, connection, change, &pull)?;
-                let old_path = file.previous_path.as_deref().unwrap_or(&file.path);
-                read(&api, change, old_path, &base)?
-            }
+        let fetched = |revision: Option<&Revision>| match revision {
+            Some(revision) => read(&api, change, revision),
+            None => Ok(Fetched::Absent),
         };
-        let new = match file.status {
-            FileStatus::Removed => Fetched::Absent,
-            _ => read(&api, change, &file.path, &pull.head.sha)?,
-        };
-        let binary = matches!(old, Fetched::Binary) || matches!(new, Fetched::Binary);
-        let too_large = matches!(old, Fetched::TooLarge) || matches!(new, Fetched::TooLarge);
+        let old_side = fetched(old.as_ref())?;
+        let new_side = fetched(new.as_ref())?;
+        let (old_size, new_size) = blob_sizes(
+            &api,
+            change,
+            old.as_ref()
+                .filter(|_| matches!(old_side, Fetched::TooLarge)),
+            new.as_ref()
+                .filter(|_| matches!(new_side, Fetched::TooLarge)),
+        );
+        let binary =
+            matches!(old_side, Fetched::Binary(_)) || matches!(new_side, Fetched::Binary(_));
+        let too_large =
+            matches!(old_side, Fetched::TooLarge) || matches!(new_side, Fetched::TooLarge);
+        let old_size = old_size.or(old_side.size());
+        let new_size = new_size.or(new_side.size());
         let shown = |side: Fetched| match side {
             Fetched::Text(text) if !binary && !too_large => Some(text),
             _ => None,
         };
         Ok(FileRevisions {
             path: file.path,
-            old: shown(old),
-            new: shown(new),
+            old: shown(old_side),
+            new: shown(new_side),
             binary,
             too_large,
+            old_size,
+            new_size,
         })
     }
 
@@ -517,27 +547,137 @@ fn merge_bases() -> MutexGuard<'static, LruCache<String, String>> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The file at `path` that `change` changes, refused unless `path` names a
+/// file inside the repository.
+pub(super) fn changed_file_at(
+    connection: &Connection,
+    change: &ChangeRequestRef,
+    path: &str,
+) -> Result<ChangedFile, IntegrationError> {
+    let valid = !path.is_empty()
+        && path.split(PATH_SEPARATOR).all(|component| {
+            !component.is_empty() && component != CURRENT_DIRECTORY && component != PARENT_DIRECTORY
+        });
+    if !valid {
+        return Err(IntegrationError::Invalid(INVALID_PATH.to_owned()));
+    }
+    GitHub
+        .files(connection, change)?
+        .items
+        .into_iter()
+        .find(|file| file.path == path)
+        .ok_or_else(|| IntegrationError::NotFound(format!("{path} {NOT_CHANGED}")))
+}
+
+/// Where `side` of `file` is: the old at the merge base, under the path it
+/// had before a rename, and the new at the head. `None` when the pull
+/// request adds or removes it.
+pub(super) fn revision(
+    api: &Api<'_>,
+    connection: &Connection,
+    change: &ChangeRequestRef,
+    pull: &Pull,
+    file: &ChangedFile,
+    side: Side,
+) -> Result<Option<Revision>, IntegrationError> {
+    Ok(match (side, file.status) {
+        (Side::Old, FileStatus::Added) | (Side::New, FileStatus::Removed) => None,
+        (Side::Old, _) => Some(Revision {
+            path: file
+                .previous_path
+                .clone()
+                .unwrap_or_else(|| file.path.clone()),
+            commit: merge_base(api, connection, change, pull)?,
+        }),
+        (Side::New, _) => Some(Revision {
+            path: file.path.clone(),
+            commit: pull.head.sha.clone(),
+        }),
+    })
+}
+
+/// Where GitHub serves the contents of `revision`.
+pub(super) fn contents_url(
+    api: &Api<'_>,
+    change: &ChangeRequestRef,
+    revision: &Revision,
+) -> Result<Url, IntegrationError> {
+    let (owner, name) = owner_and_name(&change.repo)?;
+    Ok(api.rest_url(
+        &contents_segments(owner, name, &revision.path),
+        &[(REF, &revision.commit)],
+    ))
+}
+
+fn contents_segments<'a>(owner: &'a str, name: &'a str, path: &'a str) -> Vec<&'a str> {
+    [REPOS, owner, name, CONTENTS]
+        .into_iter()
+        .chain(path.split(PATH_SEPARATOR))
+        .collect()
+}
+
 fn read(
     api: &Api<'_>,
     change: &ChangeRequestRef,
-    path: &str,
-    revision: &str,
+    revision: &Revision,
 ) -> Result<Fetched, IntegrationError> {
     let (owner, name) = owner_and_name(&change.repo)?;
-    let segments: Vec<&str> = [REPOS, owner, name, CONTENTS]
-        .into_iter()
-        .chain(path.split(PATH_SEPARATOR))
-        .collect();
     Ok(
-        match api.raw(&segments, &[(REF, revision)], MAX_SIDE_BYTES)? {
+        match api.raw(
+            &contents_segments(owner, name, &revision.path),
+            &[(REF, &revision.commit)],
+            MAX_SIDE_BYTES,
+        )? {
             Raw::Missing => Fetched::Absent,
             Raw::TooLarge => Fetched::TooLarge,
             Raw::Content(bytes) if bytes.iter().take(BINARY_SNIFF_BYTES).any(|byte| *byte == 0) => {
-                Fetched::Binary
+                Fetched::Binary(bytes.len() as u64)
             }
-            Raw::Content(bytes) => String::from_utf8(bytes).map_or(Fetched::Binary, Fetched::Text),
+            Raw::Content(bytes) => String::from_utf8(bytes).map_or_else(
+                |error| Fetched::Binary(error.as_bytes().len() as u64),
+                Fetched::Text,
+            ),
         },
     )
+}
+
+/// The sizes of the blobs at `old` and `new`, asked for in one query and
+/// only for those given. A size GitHub could not tell is unknown rather
+/// than a failure of the whole read.
+fn blob_sizes(
+    api: &Api<'_>,
+    change: &ChangeRequestRef,
+    old: Option<&Revision>,
+    new: Option<&Revision>,
+) -> (Option<u64>, Option<u64>) {
+    if old.is_none() && new.is_none() {
+        return (None, None);
+    }
+    let expression = |revision: &Revision| format!("{}:{}", revision.commit, revision.path);
+    let sizes = owner_and_name(&change.repo).and_then(|(owner, name)| {
+        api.query::<RepositoryData<BlobSizes>, _>(
+            &BLOB_SIZES,
+            &BlobSizeVariables {
+                owner,
+                name,
+                old: old.map(expression),
+                new: new.map(expression),
+                with_old: old.is_some(),
+                with_new: new.is_some(),
+            },
+        )
+    });
+    match sizes {
+        Ok(data) => {
+            let sizes = data.repository.unwrap_or_default();
+            let size = |blob: Option<BlobSize>| blob.and_then(|blob| blob.byte_size);
+            (size(sizes.old), size(sizes.new))
+        }
+        Err(error) => {
+            tracing::debug!(%error, "changed file sizes unknown");
+            (None, None)
+        }
+    }
 }
 
 fn changed_file(file: PullFile) -> ChangedFile {

@@ -19,6 +19,7 @@ import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import { useClickOutside } from "@/hooks/use-click-outside"
 import { usePhoneLayout } from "@/hooks/use-mobile"
+import { moveKeyboardTo } from "@/lib/soft-keyboard"
 import { chatOpenFor, sessionFeatures, useApp } from "@/store"
 
 const NEAR_END_PX = 80
@@ -123,7 +124,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
   useLayoutEffect(() => {
     if (!open) return
     if (document.activeElement instanceof HTMLElement) opener.current = document.activeElement
-    input.current?.focus()
+    moveKeyboardTo(input.current)
   }, [open])
 
   useEffect(() => {
@@ -136,7 +137,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
 
   function close() {
     setBtwOpen(null)
-    if (opener.current?.isConnected) opener.current.focus()
+    if (opener.current?.isConnected) moveKeyboardTo(opener.current)
   }
 
   function ask() {
@@ -156,7 +157,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
       data-testid="btw-panel"
       className={`fixed z-40 flex flex-col bg-popover text-sm text-popover-foreground shadow-lg duration-200 animate-in fade-in-0 ${
         phone
-          ? "inset-x-0 bottom-0 max-h-[85dvh] rounded-t-xl border-t pb-[env(safe-area-inset-bottom)] slide-in-from-bottom-10"
+          ? "bottom-sheet inset-x-0 rounded-t-xl border-t pb-[env(safe-area-inset-bottom)] slide-in-from-bottom-10"
           : "inset-y-0 right-0 w-full max-w-lg border-l slide-in-from-right-10"
       }`}
       onKeyDown={(event) => {
@@ -253,6 +254,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
               type="button"
               variant="outline"
               className="min-h-11"
+              data-keeps-keyboard
               onClick={() =>
                 void stopBtw(sessionId).catch((error: unknown) =>
                   toast.error(
@@ -267,6 +269,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
           <Button
             type="submit"
             className="min-h-11"
+            data-keeps-keyboard
             disabled={!ready || running || !question.trim()}
           >
             Ask

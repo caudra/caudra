@@ -69,7 +69,7 @@ async function serveWeb(host: string, server: URL, terminals: string) {
         "/auth": { target: server.origin },
         "/remote-media/": { target: server.origin },
       },
-      headers: { "Content-Security-Policy": "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'nonce-__CAUDRA_STYLE_NONCE__'" },
+      headers: { "Content-Security-Policy": "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self' 'nonce-__CAUDRA_STYLE_NONCE__'" },
     },
   })
   servers.push(web)

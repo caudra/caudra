@@ -45,6 +45,7 @@ pub const AUTHORIZATION_HEADER: &str = "authorization";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Method {
     Get,
+    Head,
     Post,
     Put,
     Patch,
@@ -55,6 +56,7 @@ impl Method {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Get => "GET",
+            Self::Head => "HEAD",
             Self::Post => "POST",
             Self::Put => "PUT",
             Self::Patch => "PATCH",
@@ -65,6 +67,7 @@ impl Method {
     fn http(self) -> HttpMethod {
         match self {
             Self::Get => HttpMethod::GET,
+            Self::Head => HttpMethod::HEAD,
             Self::Post => HttpMethod::POST,
             Self::Put => HttpMethod::PUT,
             Self::Patch => HttpMethod::PATCH,
@@ -303,7 +306,8 @@ impl HttpTransport {
 
     /// Sends `request` through the client for its URL's proxy route and
     /// answers once the headers arrived, refusing a body declared larger
-    /// than `max_body`. A streamed exchange asks for the body undecoded.
+    /// than `max_body`. A `HEAD` answer declares the length of a body it
+    /// never sends. A streamed exchange asks for the body undecoded.
     fn exchange(
         &self,
         request: &Request,
@@ -355,7 +359,9 @@ impl HttpTransport {
             .get(CONTENT_LENGTH)
             .and_then(|length| length.to_str().ok())
             .and_then(|length| length.parse::<usize>().ok());
-        if declared.is_some_and(|length| length > request.max_body) {
+        if request.method != Method::Head
+            && declared.is_some_and(|length| length > request.max_body)
+        {
             return Err(TransportError::TooLarge(request.max_body));
         }
         Ok(response)

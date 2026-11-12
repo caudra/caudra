@@ -281,7 +281,7 @@ export default function Screencast({
         event.clipboardData.setData("text/plain", selectionRef.current)
       }}
     >
-      <div ref={stage} className="browser-stage">
+      <div ref={stage} className="browser-stage" data-keyboard-surface>
         <canvas
           ref={canvas}
           tabIndex={enabled ? 0 : -1}

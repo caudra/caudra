@@ -1,16 +1,17 @@
-//! Images, video and audio that a service's markdown links to, fetched by
-//! this server and served to the page under a ticket. The browser never
-//! calls the service and never holds its credential, and an `<img>` or
-//! `<video>` loads the bytes from this server under `default-src 'self'`.
+//! Images, video and audio that a service's markdown links to, and either
+//! side of a file a change request changes, fetched by this server and
+//! served to the page under a ticket. The browser never calls the service
+//! and never holds its credential, and an `<img>` or `<video>` loads the
+//! bytes from this server under `default-src 'self'`.
 //!
-//! A ticket is the source and URL it opens, the device that minted it, and
-//! the time it expires, sealed by the server secret. It holds no device
-//! token. It lasts an hour, unless its device or every device is signed out
-//! first.
+//! A ticket is the source it opens, with the URL for markdown media, the
+//! device that minted it, and the time it expires, sealed by the server
+//! secret. It holds no device token. It lasts an hour, unless its device or
+//! every device is signed out first.
 
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Read};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -21,7 +22,8 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use caudra_integrations::model::RepoRef;
+use caudra_files::fs::confined::MAX_FILE_BYTES;
+use caudra_integrations::model::{ChangeRequestRef, RepoRef, Side};
 use caudra_integrations::transport::StreamResponse;
 use caudra_integrations::{Hub, IntegrationError, Reason};
 use futures_util::{StreamExt, stream};
@@ -100,10 +102,27 @@ const CHUNKS_IN_FLIGHT: usize = 4;
 const NOT_MODIFIED: u16 = 304;
 const SERVER_ERRORS: u16 = 500;
 const DELIVERED: [u16; 2] = [200, 206];
+/// The most of a changed file read whole: as much as the workbench edits.
+const MAX_REVISION_BYTES: usize = MAX_FILE_BYTES as usize;
+const OCTET_STREAM: &str = "application/octet-stream";
+const PDF: (&str, &str) = ("pdf", "application/pdf");
+/// What a changed file streams as rather than whole.
+const STREAMED_TYPES: [&str; 2] = ["video/", "audio/"];
+const PATH_SEPARATOR: char = '/';
 const URL_COUNT: &str = "Ask for tickets for 1 to 50 URLs at a time";
+const REVISION_URLS: &str = "A revision ticket names its file and takes no URLs";
 const BUSY: &str = "Too much media is loading. Try again in a moment";
 
 static FETCHES: Semaphore = Semaphore::const_new(MAX_FETCHES);
+/// What a changed file keeps as its type: the media types but SVG, and
+/// PDF. Any other is served as [`OCTET_STREAM`].
+static PREVIEW_TYPES: LazyLock<Vec<(&str, &str)>> = LazyLock::new(|| {
+    EXTENSION_TYPES
+        .into_iter()
+        .filter(|(_, kind)| *kind != SVG_TYPE)
+        .chain([PDF])
+        .collect()
+});
 
 /// Where the media a ticket opens came from. A later kind, such as a public
 /// page, adds a variant and no route.
@@ -112,11 +131,23 @@ static FETCHES: Semaphore = Semaphore::const_new(MAX_FETCHES);
 pub(crate) enum MediaSource {
     /// Markdown of `repo` on the service connected for `host`.
     Integration { host: String, repo: String },
+    /// The `side` of `path`, a file that change request `number` of `repo`
+    /// changes, on the service connected for `host`.
+    Revision {
+        host: String,
+        repo: String,
+        number: u64,
+        path: String,
+        side: Side,
+    },
 }
 
 #[derive(Deserialize)]
 struct TicketRequest {
     source: MediaSource,
+    /// What an `integration` source's markdown links to. A `revision` source
+    /// names its one file and takes none.
+    #[serde(default)]
     urls: Vec<String>,
 }
 
@@ -125,11 +156,20 @@ struct TicketReply {
     tickets: BTreeMap<String, Option<String>>,
 }
 
+/// The one ticket a `revision` source gets.
+#[derive(Serialize)]
+struct RevisionTicketReply {
+    ticket: String,
+}
+
 /// What a ticket carries, sealed.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Sealed {
     source: MediaSource,
-    url: String,
+    /// The URL an `integration` ticket opens. A `revision` source names its
+    /// file itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
     /// The device that minted it, or `None` for the command line.
     device: Option<DeviceId>,
     expires: i64,
@@ -141,6 +181,14 @@ enum Delivery {
     /// A body still being read, with the fetch slot it holds until it ends.
     Streamed(Upstream, Box<dyn Read + Send>, SemaphorePermit<'static>),
     NotModified(Vec<(String, String)>),
+}
+
+/// How an answer may be served, by the file name its type falls back to.
+enum Served {
+    /// Media that markdown links to.
+    Markdown(String),
+    /// Either side of a changed file.
+    Revision(String),
 }
 
 /// The status, media type and headers of an answer that holds bytes.
@@ -160,9 +208,11 @@ pub(crate) fn media_routes() -> Router<Arc<AppState>> {
     Router::new().route(MEDIA_PATH, get(media))
 }
 
-/// `POST /api/remote-media/tickets`: a ticket path for each URL the source's
-/// service hosts as media, and `null` for any other. A host with no
-/// connection hosts none.
+/// `POST /api/remote-media/tickets`: for an `integration` source, a ticket
+/// path for each URL the source's service hosts as media, and `null` for any
+/// other, where a host with no connection hosts none. For a `revision`
+/// source, the one ticket path that opens its file, which the service
+/// checks only once it is opened.
 async fn tickets(
     State(state): State<Arc<AppState>>,
     Extension(holder): Extension<Principal>,
@@ -177,14 +227,19 @@ async fn tickets(
         Ok(body) => body,
         Err(rejection) => return (StatusCode::BAD_REQUEST, rejection.body_text()).into_response(),
     };
-    if request.urls.is_empty() || request.urls.len() > MAX_URLS {
-        return (StatusCode::BAD_REQUEST, URL_COUNT).into_response();
-    }
-    let MediaSource::Integration { host, repo } = request.source.clone();
-    let repo = match RepoRef::parse(&repo) {
+    let (MediaSource::Integration { repo, .. } | MediaSource::Revision { repo, .. }) =
+        &request.source;
+    let repo = match RepoRef::parse(repo) {
         Ok(repo) => repo,
         Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
     };
+    let MediaSource::Integration { host, .. } = &request.source else {
+        return revision_ticket(&state.auth, request, device);
+    };
+    let host = host.clone();
+    if request.urls.is_empty() || request.urls.len() > MAX_URLS {
+        return (StatusCode::BAD_REQUEST, URL_COUNT).into_response();
+    }
     let parsed: Vec<Option<Url>> = request
         .urls
         .iter()
@@ -215,7 +270,7 @@ async fn tickets(
                 .and_then(|url| {
                     let sealed = Sealed {
                         source: request.source.clone(),
-                        url: url.into(),
+                        url: Some(url.into()),
                         device: device.clone(),
                         expires,
                     };
@@ -225,6 +280,26 @@ async fn tickets(
         })
         .collect();
     Json(TicketReply { tickets }).into_response()
+}
+
+/// The ticket path that opens the file a `revision` source names.
+fn revision_ticket(auth: &Auth, request: TicketRequest, device: Option<DeviceId>) -> Response {
+    if !request.urls.is_empty() {
+        return (StatusCode::BAD_REQUEST, REVISION_URLS).into_response();
+    }
+    let sealed = Sealed {
+        source: request.source,
+        url: None,
+        device,
+        expires: Timestamp::now().as_second() + TICKET_SECONDS,
+    };
+    match mint(auth, &sealed) {
+        Some(ticket) => Json(RevisionTicketReply {
+            ticket: format!("{MEDIA_PREFIX}{ticket}"),
+        })
+        .into_response(),
+        None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 /// `GET /remote-media/{ticket}`: the media a fresh ticket opens, fetched
@@ -305,11 +380,14 @@ async fn fetch_slot(fetches: &Semaphore, wait: Duration) -> Option<SemaphorePerm
     timeout(wait, fetches.acquire()).await.ok()?.ok()
 }
 
-/// Fetches what `sealed` names and decides what the browser gets: a refusal
-/// unless the service answered image, video or audio bytes, and an image
-/// only whole and no larger than [`MAX_IMAGE_BYTES`]. `slot` is freed once
-/// the service's body is read, and the read stops once the browser is
-/// `gone`.
+/// Fetches what `sealed` names and decides what the browser gets. Markdown
+/// media is refused unless the service answered image, video or audio
+/// bytes, and an image comes only whole and no larger than
+/// [`MAX_IMAGE_BYTES`]. A changed file may be any bytes: one of
+/// [`PREVIEW_TYPES`] keeps its type and any other, an SVG too, is
+/// [`OCTET_STREAM`], and all but video and audio come only whole and no
+/// larger than [`MAX_REVISION_BYTES`]. `slot` is freed once the service's
+/// body is read, and the read stops once the browser is `gone`.
 fn deliver(
     hub: &Hub,
     sealed: Sealed,
@@ -317,14 +395,7 @@ fn deliver(
     slot: SemaphorePermit<'static>,
     gone: &CancellationToken,
 ) -> Result<Delivery, StatusCode> {
-    let MediaSource::Integration { host, repo } = sealed.source;
-    let repo = RepoRef::parse(&repo).map_err(|_| StatusCode::NOT_FOUND)?;
-    let url = Url::parse(&sealed.url).map_err(|_| StatusCode::NOT_FOUND)?;
-    let answer = match hub.media(&host, &repo, &url, forwarded) {
-        Ok(Some(answer)) => answer,
-        Ok(None) => return Err(StatusCode::NOT_FOUND),
-        Err(error) => return Err(refusal(&error)),
-    };
+    let (answer, served) = fetch_source(hub, sealed, forwarded)?;
     if answer.status >= SERVER_ERRORS {
         tracing::debug!(status = answer.status, "remote media service failed");
         return Err(StatusCode::BAD_GATEWAY);
@@ -336,7 +407,21 @@ fn deliver(
         tracing::debug!(status = answer.status, "remote media service refused");
         return Err(StatusCode::NOT_FOUND);
     }
-    let kind = media_type(&answer, &url).ok_or(StatusCode::UNSUPPORTED_MEDIA_TYPE)?;
+    let (kind, whole) = match served {
+        Served::Markdown(name) => {
+            let kind = media_type(&answer, &name, &EXTENSION_TYPES)
+                .ok_or(StatusCode::UNSUPPORTED_MEDIA_TYPE)?;
+            (
+                kind,
+                kind.starts_with(IMAGE_TYPE).then_some(MAX_IMAGE_BYTES),
+            )
+        }
+        Served::Revision(name) => {
+            let kind = media_type(&answer, &name, &PREVIEW_TYPES).unwrap_or(OCTET_STREAM);
+            let streamed = STREAMED_TYPES.iter().any(|prefix| kind.starts_with(prefix));
+            (kind, (!streamed).then_some(MAX_REVISION_BYTES))
+        }
+    };
     let StreamResponse {
         status,
         headers,
@@ -347,22 +432,75 @@ fn deliver(
         kind,
         headers,
     };
-    if !upstream.kind.starts_with(IMAGE_TYPE) {
+    let Some(cap) = whole else {
         return Ok(Delivery::Streamed(upstream, body, slot));
-    }
+    };
     let declared = header(&upstream.headers, CONTENT_LENGTH.as_str())
         .and_then(|length| length.parse::<usize>().ok());
-    if declared.is_some_and(|length| length > MAX_IMAGE_BYTES) {
+    if declared.is_some_and(|length| length > cap) {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
-    let bytes = read_image(body, gone)?;
+    let bytes = read_whole(body, cap, gone)?;
     Ok(Delivery::Whole(upstream, bytes))
 }
 
-/// All of an image's `body`, read a chunk at a time, refused once it passes
-/// [`MAX_IMAGE_BYTES`] and dropped once the browser is `gone`.
-fn read_image(
+/// What the source of `sealed` answered, with how it may be served.
+fn fetch_source(
+    hub: &Hub,
+    sealed: Sealed,
+    forwarded: &[(&'static str, String)],
+) -> Result<(StreamResponse, Served), StatusCode> {
+    let (answer, served) = match sealed.source {
+        MediaSource::Integration { host, repo } => {
+            let repo = RepoRef::parse(&repo).map_err(|_| StatusCode::NOT_FOUND)?;
+            let url = sealed
+                .url
+                .and_then(|url| Url::parse(&url).ok())
+                .ok_or(StatusCode::NOT_FOUND)?;
+            let name = url
+                .path_segments()
+                .and_then(|mut segments| segments.next_back())
+                .unwrap_or_default()
+                .to_owned();
+            (
+                hub.media(&host, &repo, &url, forwarded),
+                Served::Markdown(name),
+            )
+        }
+        MediaSource::Revision {
+            host,
+            repo,
+            number,
+            path,
+            side,
+        } => {
+            let change = ChangeRequestRef {
+                repo: RepoRef::parse(&repo).map_err(|_| StatusCode::NOT_FOUND)?,
+                number,
+            };
+            let name = path
+                .rsplit(PATH_SEPARATOR)
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            (
+                hub.revision_media(&host, &change, &path, side, forwarded),
+                Served::Revision(name),
+            )
+        }
+    };
+    match answer {
+        Ok(Some(answer)) => Ok((answer, served)),
+        Ok(None) => Err(StatusCode::NOT_FOUND),
+        Err(error) => Err(refusal(&error)),
+    }
+}
+
+/// All of `body`, read a chunk at a time, refused once it passes `cap` bytes
+/// and dropped once the browser is `gone`.
+fn read_whole(
     mut body: Box<dyn Read + Send>,
+    cap: usize,
     gone: &CancellationToken,
 ) -> Result<Vec<u8>, StatusCode> {
     let mut bytes = Vec::new();
@@ -373,7 +511,7 @@ fn read_image(
         let Some(chunk) = next_chunk(&mut body).map_err(|_| StatusCode::BAD_GATEWAY)? else {
             return Ok(bytes);
         };
-        if bytes.len() + chunk.len() > MAX_IMAGE_BYTES {
+        if bytes.len() + chunk.len() > cap {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
         bytes.extend_from_slice(&chunk);
@@ -396,13 +534,16 @@ fn next_chunk(body: &mut dyn Read) -> io::Result<Option<Bytes>> {
     }
 }
 
-/// The media type the service declared when its essence is exactly one
-/// this server serves, else the one the file name's extension names. Never
-/// the service's own text, which could name a type a browser renders as a
-/// page.
-fn media_type(answer: &StreamResponse, url: &Url) -> Option<&'static str> {
+/// The media type the service declared when its essence is exactly one of
+/// `types`, else the one `name`'s extension names there. Never the
+/// service's own text, which could name a type a browser renders as a page.
+fn media_type(
+    answer: &StreamResponse,
+    name: &str,
+    types: &[(&str, &'static str)],
+) -> Option<&'static str> {
     let served = |essence: &str| {
-        EXTENSION_TYPES
+        types
             .iter()
             .map(|(_, kind)| *kind)
             .find(|kind| *kind == essence)
@@ -414,9 +555,8 @@ fn media_type(answer: &StreamResponse, url: &Url) -> Option<&'static str> {
             served(&essence.trim().to_ascii_lowercase())
         })
         .or_else(|| {
-            let name = url.path_segments()?.next_back()?;
             let (_, extension) = name.rsplit_once(EXTENSION_SEPARATOR)?;
-            EXTENSION_TYPES
+            types
                 .iter()
                 .find(|(known, _)| known.eq_ignore_ascii_case(extension))
                 .map(|(_, kind)| *kind)
@@ -590,6 +730,23 @@ mod tests {
     const SERVER_ERROR: u16 = 503;
     const UNREACHED: &str = "the service did not answer";
     const MINUTE: i64 = 60;
+    const NUMBER: u64 = 7;
+    const HEAD: &str = "headsha";
+    const BASE: &str = "basesha";
+    const PULL_NODE: &str = "PR_node7";
+    const PULL: &str = "https://api.github.com/repos/octo/hello/pulls/7";
+    const PULL_FILES: &str =
+        "https://api.github.com/repos/octo/hello/pulls/7/files?per_page=100&page=1";
+    const CONTENTS: &str = "https://api.github.com/repos/octo/hello/contents";
+    const LOGO: &str = "assets/logo.png";
+    const DRAWING: &str = "assets/logo.svg";
+    const TOOL: &str = "bin/tool";
+    const SPEC: &str = "docs/spec.pdf";
+    const CLIP: &str = "media/clip.webm";
+    const PDF_TYPE: &str = "application/pdf";
+    const GITHUB_RAW_TYPE: &str = "application/vnd.github.raw";
+    const MODIFIED: &str = "modified";
+    const ADDED: &str = "added";
 
     #[derive(Default)]
     struct Service {
@@ -651,10 +808,68 @@ mod tests {
                 host: HOST.to_owned(),
                 repo: repo.to_owned(),
             },
-            url: url.to_owned(),
+            url: Some(url.to_owned()),
             device: None,
             expires,
         }
+    }
+
+    fn revision_source(path: &str, side: Side) -> MediaSource {
+        MediaSource::Revision {
+            host: HOST.to_owned(),
+            repo: REPO.to_owned(),
+            number: NUMBER,
+            path: path.to_owned(),
+            side,
+        }
+    }
+
+    /// A pull request that changes `path` as `status`.
+    fn changes(service: &Service, path: &str, status: &str) {
+        let file = json!([{
+            "filename": path, "previous_filename": null, "status": status,
+            "additions": 0, "deletions": 0, "changes": 0, "patch": null,
+        }]);
+        let pull =
+            json!({ "node_id": PULL_NODE, "head": { "sha": HEAD }, "base": { "sha": BASE } });
+        service.answer(PULL_FILES, OK, &[], file.to_string().into_bytes());
+        service.answer(PULL, OK, &[], pull.to_string().into_bytes());
+    }
+
+    fn head_contents(path: &str) -> String {
+        format!("{CONTENTS}/{path}?ref={HEAD}")
+    }
+
+    fn ask_revision(
+        server: &TestServer,
+        token: &str,
+        source: &MediaSource,
+        urls: &[&str],
+    ) -> Reply {
+        server.send(Method::POST, TICKETS_PATH, |request| {
+            request
+                .bearer_auth(token)
+                .json(&json!({ "source": source, "urls": urls }))
+        })
+    }
+
+    fn fetch_revision(
+        server: &TestServer,
+        token: &str,
+        path: &str,
+        side: Side,
+        range: Option<&str>,
+    ) -> Reply {
+        let reply = ask_revision(server, token, &revision_source(path, side), &[]);
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let ticket = serde_json::from_str::<Value>(&reply.body).unwrap()["ticket"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        server.send(Method::GET, &ticket, |request| match range {
+            Some(range) => request.header(RANGE, range),
+            None => request,
+        })
     }
 
     fn start(service: &Arc<Service>) -> (TestServer, String) {
@@ -1024,11 +1239,156 @@ mod tests {
         assert_eq!(reply.status, StatusCode::NOT_FOUND);
     }
 
-    #[cfg(debug_assertions)]
     #[test]
-    fn the_browser_fixtures_serve_the_issue_media() {
+    fn a_revision_ticket_opens_its_file_until_it_expires() {
+        let (_dir, auth) = fresh_auth();
+        let now = Timestamp::now().as_second();
+        let minted = Sealed {
+            source: revision_source(LOGO, Side::Old),
+            url: None,
+            device: None,
+            expires: now + TICKET_SECONDS,
+        };
+        let ticket = mint(&auth, &minted).unwrap();
+        let (_, seal) = ticket.split_once(SEAL_SEPARATOR).unwrap();
+        let other_side = Sealed {
+            source: revision_source(LOGO, Side::New),
+            ..sealed(REPO, IMAGE, now + TICKET_SECONDS)
+        };
+        let forged = format!(
+            "{}{SEAL_SEPARATOR}{seal}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&other_side).unwrap())
+        );
+
+        assert_eq!(open(&auth, &ticket, now), Some(minted));
+        assert_eq!(open(&auth, &ticket, now + TICKET_SECONDS), None);
+        assert_eq!(open(&auth, &forged, now), None);
+    }
+
+    #[test]
+    fn a_revision_ticket_comes_alone_for_its_file() {
+        let service = Arc::new(Service::default());
+        let (server, token) = start(&service);
+
+        let reply = ask_revision(&server, &token, &revision_source(LOGO, Side::New), &[]);
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let reply = serde_json::from_str::<Value>(&reply.body).unwrap();
+        assert!(
+            reply["ticket"].as_str().unwrap().starts_with(MEDIA_PREFIX),
+            "{reply}"
+        );
+        assert_eq!(reply.get("tickets"), None);
+    }
+
+    #[test]
+    fn a_revision_ticket_takes_no_urls() {
+        let service = Arc::new(Service::default());
+        let (server, token) = start(&service);
+
+        let reply = ask_revision(&server, &token, &revision_source(LOGO, Side::New), &[IMAGE]);
+
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert_eq!(reply.body, REVISION_URLS);
+    }
+
+    #[test_case(LOGO, GITHUB_RAW_TYPE, PNG_TYPE; "an_image_named_by_its_extension")]
+    #[test_case(LOGO, PNG_TYPE, PNG_TYPE; "an_image_the_service_declares")]
+    #[test_case(SPEC, GITHUB_RAW_TYPE, PDF_TYPE; "a_pdf")]
+    #[test_case(DRAWING, GITHUB_RAW_TYPE, OCTET_TYPE; "an_svg_by_its_extension")]
+    #[test_case(DRAWING, SVG_TYPE, OCTET_TYPE; "an_svg_the_service_declares")]
+    #[test_case(TOOL, GITHUB_RAW_TYPE, OCTET_TYPE; "an_unknown_type")]
+    #[test_case(TOOL, TEXT_TYPE, OCTET_TYPE; "text")]
+    fn a_changed_file_keeps_a_preview_type_else_is_octet_stream(
+        path: &str,
+        declared: &str,
+        kind: &str,
+    ) {
+        let service = Arc::new(Service::default());
+        changes(&service, path, MODIFIED);
+        service.answer(
+            &head_contents(path),
+            OK,
+            &[("content-type", declared)],
+            IMAGE_BYTES.into(),
+        );
+        let (server, token) = start(&service);
+
+        let reply = fetch_revision(&server, &token, path, Side::New, None);
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert_eq!(reply.body, IMAGE_BYTES);
+        assert_eq!(sent_header(&reply, CONTENT_TYPE), Some(kind));
+        assert_eq!(sent_header(&reply, X_CONTENT_TYPE_OPTIONS), Some(NO_SNIFF));
+        assert_eq!(
+            sent_header(&reply, CONTENT_SECURITY_POLICY),
+            Some(MEDIA_CSP)
+        );
+        assert_eq!(
+            sent_header(&reply, CROSS_ORIGIN_RESOURCE_POLICY),
+            Some(SAME_ORIGIN)
+        );
+    }
+
+    #[test_case(LOGO, MAX_REVISION_BYTES + 1, false; "an_image_read_past_the_cap")]
+    #[test_case(TOOL, MAX_REVISION_BYTES + 1, false; "bytes_read_past_the_cap")]
+    #[test_case(TOOL, 1, true; "declared_past_the_cap")]
+    fn a_changed_file_past_8_mib_is_refused(path: &str, bytes: usize, declare: bool) {
+        let service = Arc::new(Service::default());
+        changes(&service, path, MODIFIED);
+        let declared = (MAX_REVISION_BYTES + 1).to_string();
+        let headers: Vec<(&str, &str)> = declare
+            .then_some(("content-length", declared.as_str()))
+            .into_iter()
+            .collect();
+        service.answer(&head_contents(path), OK, &headers, vec![0; bytes]);
+        let (server, token) = start(&service);
+
+        let reply = fetch_revision(&server, &token, path, Side::New, None);
+
+        assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn a_changed_video_range_passes_through() {
+        let service = Arc::new(Service::default());
+        changes(&service, CLIP, MODIFIED);
+        service.answer(
+            &head_contents(CLIP),
+            PARTIAL,
+            &[("content-range", PART_RANGE), ("accept-ranges", "bytes")],
+            VIDEO_PART.into(),
+        );
+        let (server, token) = start(&service);
+
+        let reply = fetch_revision(&server, &token, CLIP, Side::New, Some(FIRST_BYTES));
+
+        assert_eq!(reply.status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(reply.body, VIDEO_PART);
+        assert_eq!(sent_header(&reply, CONTENT_RANGE), Some(PART_RANGE));
+        assert_eq!(sent_header(&reply, CONTENT_TYPE), Some(WEBM_TYPE));
+        assert_eq!(
+            service.forwarded.lock().unwrap().last().unwrap(),
+            &[("range", FIRST_BYTES.to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_side_the_file_is_absent_on_is_not_found() {
+        let service = Arc::new(Service::default());
+        changes(&service, LOGO, ADDED);
+        let (server, token) = start(&service);
+
+        let reply = fetch_revision(&server, &token, LOGO, Side::Old, None);
+
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    }
+
+    /// A server answered by the browser fixtures, its device token, and the
+    /// id of its GitHub connection.
+    #[cfg(debug_assertions)]
+    fn fixture_server() -> (TestServer, String, String) {
         const E2E_FIXTURES: &str = "web/e2e/fixtures/integrations";
-        const ISSUE_KEY: &str = "octo%2Fhello%233";
         let directory = FilePath::new(env!("CARGO_MANIFEST_DIR")).join(E2E_FIXTURES);
         let server = TestServer::start_with_integrations(Arc::new(Fixtures::new(directory)));
         let token = server.device_token();
@@ -1038,6 +1398,27 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
+        (server, token, connection)
+    }
+
+    #[cfg(debug_assertions)]
+    #[test_case(Side::Old; "old")]
+    #[test_case(Side::New; "new")]
+    fn the_browser_fixtures_serve_a_changed_file(side: Side) {
+        const CHANGED: &str = "src/main.rs";
+        let (server, token, _) = fixture_server();
+
+        let reply = fetch_revision(&server, &token, CHANGED, side, None);
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert_eq!(sent_header(&reply, CONTENT_TYPE), Some(OCTET_TYPE));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_browser_fixtures_serve_the_issue_media() {
+        const ISSUE_KEY: &str = "octo%2Fhello%233";
+        let (server, token, connection) = fixture_server();
         let issue = server.send(
             Method::GET,
             &format!("{ISSUES_PATH}/{ISSUE_KEY}?connection={connection}&repo={REPO}"),
