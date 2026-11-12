@@ -74,6 +74,7 @@ const CHANNEL_ENDED: &str = "the host ended the channel";
 const NEVER_FRAMED: &str = "the host sent no frame in time";
 const SNAPSHOT_FIRST: &str = "a link's first frame is the session's snapshot";
 const TASKS_AFTER_SNAPSHOT: &str = "a link sends the session's tasks right after its snapshot";
+const QUEUE_AFTER_SNAPSHOT: &str = "a link sends the session's queue after its snapshot";
 const RELEASED_EARLY: &str = "the link let go of a frame its client was still reading";
 const STILL_SERVING: &str = "the node kept serving a link its hub let go of";
 const NOT_AS_IN_PROCESS: &str = "an intent across a link ran otherwise than its front end's";
@@ -659,6 +660,9 @@ fn a_client_joined_across_a_link_streams_reads_and_controls_the_session() {
         let boundary: WireBoundaryFrame = serde_json::from_str(snapshot.get()).unwrap();
         let WireChannelFrame::Tasks(_) = next_frame(&mut hub) else {
             panic!("{TASKS_AFTER_SNAPSHOT}");
+        };
+        let WireChannelFrame::Queue(_) = next_frame(&mut hub) else {
+            panic!("{QUEUE_AFTER_SNAPSHOT}");
         };
         say(&events, STREAMED);
         let WireChannelFrame::Frame(streamed) = next_frame(&mut hub) else {

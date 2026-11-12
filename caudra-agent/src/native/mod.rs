@@ -96,6 +96,7 @@ mod message;
 mod payload;
 pub mod project;
 mod query;
+mod queue;
 mod report;
 mod snapshot;
 mod stream;
@@ -146,6 +147,7 @@ pub use query::{
     WireContextReserve, WireContextSkill, WireContextSkillInventory, WireContextSnapshot,
     WireContextUsage, WireContextWindow, WirePrefix, WireSubagentHistory, WireSubagentRecord,
 };
+pub use queue::{CopiedQueue, QueueAsk, QueueNotice};
 pub use report::{
     TabReportChannels, TabReports, TabSections, WireDeliveryReport, WireReconcileReport,
     WireRecovered, WireResumeOffer, WireRunStarted, WireScheduledRetry, WireStopLatch,

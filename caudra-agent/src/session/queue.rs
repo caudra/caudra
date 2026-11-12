@@ -606,6 +606,14 @@ impl QueueControl for QueueSender {
 }
 
 impl QueueSender {
+    pub(crate) fn mirror(
+        &self,
+        items: impl IntoIterator<Item = (QueueItemId, QueueItem)>,
+        delivery: QueueDelivery,
+    ) {
+        self.queue.mirror(items, delivery);
+    }
+
     pub fn edit_prepared(&self, id: QueueItemId, replacement: AgentInput) -> bool {
         if replacement.is_blank()
             || self

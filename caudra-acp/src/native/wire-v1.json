@@ -11,7 +11,8 @@
     },
     { "goal": { "goal": { "active": null, "result": null, "continuation_limit": 0 }, "autopilot": null } },
     { "tasks": { "revision": 3, "generation": 2, "active": 1, "work": { "running": true, "settling": false, "unavailable": false }, "cards": [ { "kind": "agent", "owner": { "kind": "main" }, "task_id": "quiet-amber-heron", "invocation_id": "first-invocation", "call_id": "c", "root_call_id": "c", "label": "Review", "state": "completed", "background": true, "mode": "build", "generation": 2, "created_at": 1, "updated_at": 2, "result_truncated": false, "reports_truncated": false } ], "resident": [], "shells": [ { "record": { "execution_id": "exec-1", "owner": { "job": { "kind": "main" } }, "call_id": "exec-1", "command": "cargo build", "workdir": "/work/project", "created_at_ms": 1, "state": "running", "started": true }, "output": "live", "history_error": null }, { "record": { "execution_id": "exec-2", "owner": { "job": { "kind": "main" } }, "call_id": "exec-2", "command": "cargo build", "workdir": "/work/project", "created_at_ms": 1, "state": "running", "started": true }, "output": "stored", "history_error": null } ], "shell_jobs": [ "quiet-amber-heron" ] } },
-    { "automations": {"state": null, "events": [{"kind": "notice", "detail": {"automation": "ci-watch", "text": "checked the build"}}]} }
+    { "automations": {"state": null, "events": [{"kind": "notice", "detail": {"automation": "ci-watch", "text": "checked the build"}}]} },
+    { "queue": {"revision": 7, "delivery": "together_next_turn", "entries": [{"id": 3, "message_id": null, "lane": "steer", "controller": null, "summary": "run the tests", "editing": false}, {"id": 4, "message_id": null, "lane": "held", "controller": null, "summary": "then the docs", "editing": true}]} }
   ],
   "WireRequest": [
     { "op": 1, "operation": { "type": "unrevert" } }

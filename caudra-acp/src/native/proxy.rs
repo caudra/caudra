@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use caudra_agent::context::ContextKey;
-use caudra_agent::native::Project;
+use caudra_agent::native::{Project, QueueAsk};
 use caudra_agent::session::control::{
     AgentCommand, AsidePrompt, AsideRequest, AutomationControl, AutomationFuture, AutopilotReceipt,
     AutopilotRequest, CancelTarget, ControlCapabilities, ControlError, ControlReply,
@@ -889,6 +889,54 @@ fn inlined(images: &[caudra_providers::ImageSource]) -> Vec<caudra_providers::Im
 
 /// What `input` asks, its images and PDFs with their bytes, for the host to resolve as its own
 /// front end's prompt (C5, S5).
+/// The operation that asks the host's queue what a copy's tab asked of the queue it shows.
+pub(super) fn queue_operation(ask: QueueAsk) -> WireOperation {
+    use WireOperation as Op;
+    match ask {
+        QueueAsk::Remove(id) => Op::QueueRemove {
+            id,
+            expected_revision: None,
+        },
+        QueueAsk::Hold(id) => Op::QueueHold {
+            id,
+            expected_revision: None,
+        },
+        QueueAsk::BeginEdit(id) => Op::QueueBeginEdit {
+            id,
+            expected_revision: None,
+        },
+        QueueAsk::CancelEdit(id) => Op::QueueCancelEdit {
+            id,
+            expected_revision: None,
+        },
+        QueueAsk::FinishEdit { id, message } => Op::QueueFinishEdit {
+            id,
+            expected_revision: None,
+            prompt: queued_prompt(message),
+        },
+        QueueAsk::Admission { id, admission } => Op::QueueSetAdmission {
+            id,
+            expected_revision: None,
+            admission,
+        },
+        QueueAsk::Move { id, up } => Op::QueueMove {
+            id,
+            expected_revision: None,
+            up,
+        },
+        QueueAsk::Delivery(delivery) => Op::QueueSetDelivery {
+            together: delivery == QueueDelivery::TogetherNextTurn,
+            expected_revision: None,
+        },
+        QueueAsk::Submit {
+            input, admission, ..
+        } => Op::QueueSubmit {
+            prompt: input_prompt(&input),
+            admission,
+        },
+    }
+}
+
 fn input_prompt(input: &AgentInput) -> WirePrompt {
     WirePrompt {
         text: input.message.clone(),

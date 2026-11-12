@@ -1,0 +1,479 @@
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use flume::{Receiver, Sender};
+
+use crate::session::control::{QueueEntrySnapshot, QueueLane, QueueListing, QueuedMessage};
+use crate::session::queue::queue;
+use crate::session::session_queue::SessionQueue;
+use crate::{AgentInput, PromptAdmission, QueueDelivery, QueueItemId};
+
+/// What a copy's tab asks of its host's queue, as it asked its own.
+pub enum QueueAsk {
+    Remove(QueueItemId),
+    Hold(QueueItemId),
+    BeginEdit(QueueItemId),
+    CancelEdit(QueueItemId),
+    FinishEdit {
+        id: QueueItemId,
+        message: QueuedMessage,
+    },
+    Admission {
+        id: QueueItemId,
+        admission: PromptAdmission,
+    },
+    Move {
+        id: QueueItemId,
+        up: bool,
+    },
+    Delivery(QueueDelivery),
+    /// A prompt the tab queued, or started, as `id` in what it shows.
+    Submit {
+        id: QueueItemId,
+        input: Box<AgentInput>,
+        admission: PromptAdmission,
+    },
+}
+
+/// An edit a copy's tab made to its host's queue, which the copy shows until the host's
+/// listings do. Each one lands the same way again on any listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum QueueEdit {
+    Remove(QueueItemId),
+    Hold(QueueItemId),
+    Text {
+        id: QueueItemId,
+        text: String,
+    },
+    Lane {
+        id: QueueItemId,
+        lane: QueueLane,
+    },
+    /// `id` moved to wait before `before`, or after every waiting prompt when `None`.
+    Place {
+        id: QueueItemId,
+        before: Option<QueueItemId>,
+    },
+    Delivery(QueueDelivery),
+    /// A prompt the tab queued, as it shows it until the host lists its message id.
+    Submit(QueueEntrySnapshot),
+}
+
+impl QueueEdit {
+    fn apply(&self, listing: &mut QueueListing) {
+        let entries = &mut listing.entries;
+        let position = |entries: &[QueueEntrySnapshot], id: QueueItemId| {
+            entries.iter().position(|entry| entry.id == id)
+        };
+        let waiting_end = |entries: &[QueueEntrySnapshot]| {
+            entries
+                .iter()
+                .position(|entry| entry.lane == QueueLane::Held)
+                .unwrap_or(entries.len())
+        };
+        match self {
+            Self::Remove(id) => entries.retain(|entry| entry.id != *id),
+            Self::Hold(id) => {
+                if let Some(index) = position(entries, *id)
+                    && entries[index].lane != QueueLane::Held
+                {
+                    let mut held = entries.remove(index);
+                    held.lane = QueueLane::Held;
+                    entries.push(held);
+                }
+            }
+            Self::Text { id, text } => {
+                if let Some(index) = position(entries, *id) {
+                    entries[index].summary.clone_from(text);
+                }
+            }
+            Self::Lane { id, lane } => {
+                if let Some(index) = position(entries, *id)
+                    && entries[index].lane != QueueLane::Held
+                {
+                    entries[index].lane = lane.clone();
+                }
+            }
+            Self::Place { id, before } => {
+                if let Some(index) = position(entries, *id) {
+                    let placed = entries.remove(index);
+                    let at = before
+                        .and_then(|before| position(entries, before))
+                        .unwrap_or_else(|| waiting_end(entries));
+                    entries.insert(at, placed);
+                }
+            }
+            Self::Delivery(delivery) => listing.delivery = *delivery,
+            Self::Submit(entry) => {
+                if !self.reflected(listing) {
+                    let at = waiting_end(&listing.entries);
+                    listing.entries.insert(at, entry.clone());
+                }
+            }
+        }
+    }
+
+    /// Whether `listing` shows the edit already, or shows nothing it could still change.
+    fn reflected(&self, listing: &QueueListing) -> bool {
+        let entries = &listing.entries;
+        let entry = |id: &QueueItemId| entries.iter().find(|entry| entry.id == *id);
+        match self {
+            Self::Remove(id) => entry(id).is_none(),
+            Self::Hold(id) => entry(id).is_none_or(|entry| entry.lane == QueueLane::Held),
+            Self::Text { id, text } => entry(id).is_none_or(|entry| entry.summary == *text),
+            Self::Lane { id, lane } => entry(id).is_none_or(|entry| entry.lane == *lane),
+            Self::Place { id, before } => entries
+                .iter()
+                .position(|entry| entry.id == *id)
+                .is_none_or(|index| {
+                    let next = entries
+                        .get(index + 1)
+                        .filter(|next| next.lane != QueueLane::Held);
+                    next.map(|next| next.id) == *before
+                }),
+            Self::Delivery(delivery) => listing.delivery == *delivery,
+            Self::Submit(submitted) => submitted.message_id.is_some_and(|message_id| {
+                entries
+                    .iter()
+                    .any(|entry| entry.message_id == Some(message_id))
+            }),
+        }
+    }
+}
+
+/// What the tab asked, under the token the copy keeps it by.
+pub type Asked = (u64, QueueAsk);
+
+/// What a copy tells its tab of the host's queue as the tab shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueNotice {
+    /// The queue the tab shows changed.
+    Changed,
+    /// The host refused one of the tab's edits, which the tab no longer shows.
+    Refused,
+}
+
+/// The host's queue as a copy shows it: the last listing the host's link sent, with the edits
+/// the copy's tab made laid over it until the host's listings show them.
+#[derive(Clone)]
+pub struct CopiedQueue {
+    shown: SessionQueue,
+    mirror: Arc<Mutex<Mirror>>,
+    asks: (Sender<Asked>, Receiver<Asked>),
+    notices: (Sender<QueueNotice>, Receiver<QueueNotice>),
+}
+
+#[derive(Default)]
+struct Mirror {
+    listing: Option<QueueListing>,
+    /// How many listings the channel read, its own edits' replies numbered among them.
+    read: u64,
+    own: Vec<OwnEdit>,
+    asked: u64,
+}
+
+struct OwnEdit {
+    token: u64,
+    edit: QueueEdit,
+    op: Option<u64>,
+    /// How many listings the channel read before the host's reply to the edit.
+    replied_after: Option<u64>,
+}
+
+impl Default for CopiedQueue {
+    fn default() -> Self {
+        Self {
+            shown: SessionQueue::new(queue().0, Arc::default(), Arc::new(|| None)),
+            mirror: Arc::default(),
+            asks: flume::unbounded(),
+            notices: flume::unbounded(),
+        }
+    }
+}
+
+impl CopiedQueue {
+    /// The queue the tab reads in place of the host's.
+    pub fn shown(&self) -> &SessionQueue {
+        &self.shown
+    }
+
+    pub fn notices(&self) -> &Receiver<QueueNotice> {
+        &self.notices.1
+    }
+
+    /// What the tab asked, numbered, for the channel to ask of the host in the order asked.
+    pub fn asks(&self) -> &Receiver<Asked> {
+        &self.asks.1
+    }
+
+    /// Hands `ask`, which the tab already applied to what it shows, to the channel, and keeps
+    /// what it changed over every listing until the host's show it.
+    pub fn ask_host(&self, ask: QueueAsk) {
+        let edit = self.shown_edit(&ask);
+        let mut mirror = self.lock();
+        mirror.asked += 1;
+        let token = mirror.asked;
+        if let Some(edit) = edit {
+            mirror.own.push(OwnEdit {
+                token,
+                edit,
+                op: None,
+                replied_after: None,
+            });
+        }
+        let _ = self.asks.0.send((token, ask));
+    }
+
+    fn shown_edit(&self, ask: &QueueAsk) -> Option<QueueEdit> {
+        Some(match ask {
+            QueueAsk::Remove(id) => QueueEdit::Remove(*id),
+            QueueAsk::Hold(id) => QueueEdit::Hold(*id),
+            QueueAsk::FinishEdit { id, message } => QueueEdit::Text {
+                id: *id,
+                text: message.text.clone(),
+            },
+            QueueAsk::Admission { id, admission } => QueueEdit::Lane {
+                id: *id,
+                lane: match admission {
+                    PromptAdmission::Queue => QueueLane::Queue,
+                    PromptAdmission::Steer => QueueLane::Steer,
+                    PromptAdmission::Interrupt => QueueLane::Interrupt,
+                },
+            },
+            QueueAsk::Move { id, .. } => {
+                let entries = self.shown.entries();
+                let index = entries.iter().position(|entry| entry.id == *id)?;
+                QueueEdit::Place {
+                    id: *id,
+                    before: entries
+                        .get(index + 1)
+                        .filter(|next| next.lane != QueueLane::Held)
+                        .map(|next| next.id),
+                }
+            }
+            QueueAsk::Delivery(delivery) => QueueEdit::Delivery(*delivery),
+            QueueAsk::Submit { id, .. } => QueueEdit::Submit(
+                self.shown
+                    .entries()
+                    .into_iter()
+                    .find(|entry| entry.id == *id)?,
+            ),
+            QueueAsk::BeginEdit(_) | QueueAsk::CancelEdit(_) => return None,
+        })
+    }
+
+    /// Asks the host what `token` names through `submit`, which answers the request's
+    /// operation id. Its reply cannot be heard before the id is kept.
+    pub fn ask<E>(&self, token: u64, submit: impl FnOnce() -> Result<u64, E>) -> Result<(), E> {
+        let mut mirror = self.lock();
+        let op = submit()?;
+        if let Some(own) = mirror.own.iter_mut().find(|own| own.token == token) {
+            own.op = Some(op);
+        }
+        Ok(())
+    }
+
+    /// The channel read the host's reply to `op`.
+    pub fn replied(&self, op: u64) {
+        let mut mirror = self.lock();
+        let read = mirror.read;
+        if let Some(own) = mirror.own.iter_mut().find(|own| own.op == Some(op)) {
+            own.replied_after = Some(read);
+        }
+    }
+
+    /// The channel read a listing, which it hands on under the number this answers.
+    pub fn read_listing(&self) -> u64 {
+        let mut mirror = self.lock();
+        mirror.read += 1;
+        mirror.read
+    }
+
+    /// Shows the listing the channel read as `number`. An edit stops being laid over the
+    /// host's listings once one shows it, or one read after the host's reply to it arrived.
+    pub fn install(&self, number: u64, listing: QueueListing) {
+        let mut mirror = self.lock();
+        if mirror
+            .listing
+            .as_ref()
+            .is_some_and(|shown| shown.revision > listing.revision)
+        {
+            return;
+        }
+        mirror.own.retain(|own| {
+            !own.edit.reflected(&listing) && own.replied_after.is_none_or(|after| after >= number)
+        });
+        mirror.listing = Some(listing);
+        self.show(&mirror);
+        let _ = self.notices.0.send(QueueNotice::Changed);
+    }
+
+    /// The host answered what `token` names, which it refused unless `applied`.
+    pub fn answered(&self, token: u64, applied: bool) {
+        if applied {
+            return;
+        }
+        let mut mirror = self.lock();
+        mirror.own.retain(|own| own.token != token);
+        self.show(&mirror);
+        let _ = self.notices.0.send(QueueNotice::Refused);
+    }
+
+    fn show(&self, mirror: &Mirror) {
+        let mut shown = mirror.listing.clone().unwrap_or(QueueListing {
+            revision: 0,
+            delivery: QueueDelivery::default(),
+            entries: Vec::new(),
+        });
+        for own in &mirror.own {
+            own.edit.apply(&mut shown);
+        }
+        self.shown.mirror(&shown);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Mirror> {
+        self.mirror.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+    use crate::session::control::QueueControl;
+
+    const OP: u64 = 9;
+    const FIRST: &str = "first";
+    const SECOND: &str = "second";
+    const EDITED: &str = "edited";
+    const ELSEWHERE: &str = "edited on the host's tab";
+    const FLICKERED: &str = "an own edit must stay shown over a listing read before its reply";
+    const KEPT: &str = "a listing read after the reply must replace an own edit";
+    const UNREVERTED: &str = "a refused edit must show the host's queue again";
+    const MOVED_TWICE: &str = "a move the listing already shows must not move again";
+
+    fn entry(id: QueueItemId, summary: &str) -> QueueEntrySnapshot {
+        QueueEntrySnapshot {
+            id,
+            message_id: None,
+            lane: QueueLane::Queue,
+            controller: None,
+            summary: summary.to_owned(),
+            editing: false,
+        }
+    }
+
+    fn listing(revision: u64, entries: Vec<QueueEntrySnapshot>) -> QueueListing {
+        QueueListing {
+            revision,
+            delivery: QueueDelivery::Separate,
+            entries,
+        }
+    }
+
+    /// A copy showing the host's `first` then `second` prompt, under `ids`.
+    fn hosting(ids: [QueueItemId; 2]) -> CopiedQueue {
+        let queue = CopiedQueue::default();
+        queue.install(
+            queue.read_listing(),
+            listing(1, vec![entry(ids[0], FIRST), entry(ids[1], SECOND)]),
+        );
+        queue
+    }
+
+    /// Asks the host `ask` as operation [`OP`], answering the token it went under.
+    fn asked(queue: &CopiedQueue, ask: QueueAsk) -> u64 {
+        queue.ask_host(ask);
+        let (token, _) = queue.asks().try_recv().unwrap();
+        queue.ask(token, || Ok::<_, ()>(OP)).unwrap();
+        token
+    }
+
+    fn shown(queue: &CopiedQueue) -> Vec<(QueueItemId, String)> {
+        queue
+            .shown()
+            .entries()
+            .into_iter()
+            .map(|entry| (entry.id, entry.summary))
+            .collect()
+    }
+
+    fn edit(id: QueueItemId) -> QueueAsk {
+        QueueAsk::FinishEdit {
+            id,
+            message: QueuedMessage {
+                text: EDITED.to_owned(),
+                images: Vec::new(),
+                mentions: Vec::new(),
+                commits: Vec::new(),
+                paste_ranges: Vec::new(),
+            },
+        }
+    }
+
+    #[test_case(false ; "a_listing_read_before_the_reply")]
+    #[test_case(true ; "a_listing_read_after_the_reply")]
+    fn an_own_edit_shows_until_a_listing_read_after_its_reply(after_reply: bool) {
+        let ids = [QueueItemId::new(), QueueItemId::new()];
+        let queue = hosting(ids);
+        asked(&queue, edit(ids[0]));
+        let before_reply = queue.read_listing();
+        queue.replied(OP);
+        let number = if after_reply {
+            queue.read_listing()
+        } else {
+            before_reply
+        };
+
+        queue.install(
+            number,
+            listing(2, vec![entry(ids[0], ELSEWHERE), entry(ids[1], SECOND)]),
+        );
+
+        let (expected, message) = if after_reply {
+            (ELSEWHERE, KEPT)
+        } else {
+            (EDITED, FLICKERED)
+        };
+        assert_eq!(shown(&queue)[0].1, expected, "{message}");
+    }
+
+    #[test]
+    fn a_refused_edit_shows_the_hosts_queue_again() {
+        let ids = [QueueItemId::new(), QueueItemId::new()];
+        let queue = hosting(ids);
+        queue.shown().sender().remove_id(ids[0]);
+        let removal = asked(&queue, QueueAsk::Remove(ids[0]));
+
+        queue.answered(removal, false);
+
+        assert_eq!(shown(&queue)[0].0, ids[0], "{UNREVERTED}");
+        assert_eq!(
+            queue.notices().try_iter().last(),
+            Some(QueueNotice::Refused),
+            "{UNREVERTED}"
+        );
+    }
+
+    #[test]
+    fn a_move_a_listing_already_shows_lands_once() {
+        let [first, second] = [QueueItemId::new(), QueueItemId::new()];
+        let queue = hosting([first, second]);
+        queue.shown().sender().move_down(first);
+        asked(
+            &queue,
+            QueueAsk::Move {
+                id: first,
+                up: false,
+            },
+        );
+
+        queue.install(
+            queue.read_listing(),
+            listing(2, vec![entry(second, SECOND), entry(first, FIRST)]),
+        );
+
+        let order: Vec<_> = shown(&queue).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(order, [second, first], "{MOVED_TWICE}");
+    }
+}

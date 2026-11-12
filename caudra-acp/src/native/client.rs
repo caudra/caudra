@@ -9,18 +9,21 @@ use std::sync::{Arc, Mutex};
 
 use caudra_agent::CancelMap;
 use caudra_agent::native::{
-    HeldReader, MirrorError, SessionCopy, StandIns, TabReportChannels, WireTabReport,
-    WireTabReportFrame, WireTranscriptChunk, WireTranscriptRef, WireValueChunk, WireValueRef,
+    CopiedQueue, HeldReader, MirrorError, QueueAsk, SessionCopy, StandIns, TabReportChannels,
+    WireTabReport, WireTabReportFrame, WireTranscriptChunk, WireTranscriptRef, WireValueChunk,
+    WireValueRef,
 };
 use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::control::ControlError;
 use flume::{Receiver, Sender};
+use smol::future;
 use smol::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use super::channel::{WireChannelFrame, read_frame, write_frame};
-use super::proxy::RemoteControl;
+use super::proxy::{RemoteControl, queue_operation};
 use super::rpc::{
-    OperationId, WireChunk, WireOperation, WireOutcome, WireRead, WireRequest, WireResult,
+    OperationId, WireChunk, WireOperation, WireOutcome, WireQueueOutcome, WireRead, WireRequest,
+    WireResult,
 };
 use super::tasks::HostTasks;
 use crate::locked;
@@ -56,6 +59,8 @@ enum Downstream {
     Goal(Vec<u8>),
     Tasks(Vec<u8>),
     Automations(Vec<u8>),
+    /// A queue listing, numbered as the channel read it among the others.
+    Queue(u64, Vec<u8>),
 }
 
 /// The client's end of the channel while it is open, `None` once it ended.
@@ -191,10 +196,12 @@ pub async fn attach(
     let (frames, downstream) = flume::unbounded();
     let requests_out = Arc::new(Requests::open(outgoing, ids));
     let writing = smol::spawn(write_requests(output, requests));
+    let listings = CopiedQueue::default();
     let reading = smol::spawn(read_frames(
         input,
         frames,
         EndsRequests(Arc::clone(&requests_out)),
+        listings.clone(),
     ));
     let asking = Arc::clone(&requests_out);
     let reader = Reader(requests_out);
@@ -205,7 +212,8 @@ pub async fn attach(
             | Downstream::Report(_)
             | Downstream::Goal(_)
             | Downstream::Tasks(_)
-            | Downstream::Automations(_),
+            | Downstream::Automations(_)
+            | Downstream::Queue(..),
         ) => {
             return Err(NOT_A_SNAPSHOT.into());
         }
@@ -234,6 +242,7 @@ pub async fn attach(
         .await
         .map_err(|error| error.to_string())?;
     copy.serve_tasks(session_id, host_tasks);
+    copy.copy_queue(listings.clone());
     let StandIns {
         queue,
         btw_prompt,
@@ -271,7 +280,7 @@ pub async fn attach(
         tab_reports: tab_reports.clone(),
         copied: Some(copied),
     };
-    let following = smol::spawn(follow(copy, downstream, reader, tab_reports));
+    let following = smol::spawn(follow(copy, downstream, reader, tab_reports, listings));
     Ok(NativeAttachment {
         control: Arc::new(control),
         events,
@@ -299,12 +308,17 @@ async fn read_frames(
     mut input: impl AsyncRead + Unpin,
     frames: Sender<Downstream>,
     requests: EndsRequests,
+    queue: CopiedQueue,
 ) {
     loop {
         let downstream = match read_frame::<WireChannelFrame>(&mut input).await {
             Ok(Some(WireChannelFrame::Reply(reply))) => {
+                queue.replied(reply.op.0);
                 requests.0.replied(reply.op, reply.result);
                 continue;
+            }
+            Ok(Some(WireChannelFrame::Queue(frame))) => {
+                Downstream::Queue(queue.read_listing(), frame.get().as_bytes().to_vec())
             }
             Ok(Some(WireChannelFrame::Snapshot(snapshot))) => {
                 Downstream::Snapshot(snapshot.get().as_bytes().to_vec())
@@ -342,8 +356,29 @@ async fn follow(
     frames: Receiver<Downstream>,
     reader: Reader,
     tab_reports: TabReportChannels,
+    queue: CopiedQueue,
 ) {
-    while let Ok(frame) = frames.recv_async().await {
+    enum Next {
+        Frame(Downstream),
+        Ask(u64, QueueAsk),
+    }
+    loop {
+        let next = future::or(
+            async { frames.recv_async().await.ok().map(Next::Frame) },
+            async {
+                let (token, ask) = queue.asks().recv_async().await.ok()?;
+                Some(Next::Ask(token, ask))
+            },
+        )
+        .await;
+        let frame = match next {
+            Some(Next::Frame(frame)) => frame,
+            Some(Next::Ask(token, ask)) => {
+                ask_host(&queue, &reader.0, token, ask);
+                continue;
+            }
+            None => break,
+        };
         let taken: Result<(), MirrorError> = match frame {
             Downstream::Snapshot(snapshot) => {
                 copy.resync(&snapshot, &reader).await.map_err(Into::into)
@@ -358,6 +393,10 @@ async fn follow(
             Downstream::Automations(frame) => {
                 copy.automations(&frame, &reader).await.map_err(Into::into)
             }
+            Downstream::Queue(number, frame) => copy
+                .queue(number, &frame, &reader)
+                .await
+                .map_err(Into::into),
         };
         if let Err(error) = taken {
             tracing::warn!(%error, "a remote session's copy took a frame it cannot follow, closing it");
@@ -365,6 +404,37 @@ async fn follow(
         }
     }
     copy.events().close();
+}
+
+/// Asks the host what the tab asked of the queue it shows, and tells `queue` what it answered.
+fn ask_host(queue: &CopiedQueue, requests: &Requests, token: u64, ask: QueueAsk) {
+    let mut asking = None;
+    let asked = queue.ask(token, || {
+        let submitted = requests.submit(queue_operation(ask))?;
+        let op = submitted.op.0;
+        asking = Some(submitted);
+        Ok::<_, ControlError>(op)
+    });
+    let Some(asking) = asking.filter(|_| asked.is_ok()) else {
+        queue.answered(token, false);
+        return;
+    };
+    let queue = queue.clone();
+    smol::spawn(async move { queue.answered(token, applied(asking.outcome().await)) }).detach();
+}
+
+/// Whether the host did what a queue operation it answered with `outcome` asked.
+fn applied(outcome: Result<WireOutcome, ControlError>) -> bool {
+    match outcome {
+        Ok(WireOutcome::Flag { value }) => value,
+        Ok(WireOutcome::QueueRemoved { removed }) => removed.is_some(),
+        Ok(WireOutcome::QueueDraft { draft }) => draft.is_some(),
+        Ok(WireOutcome::QueueAdmission { outcome, .. }) => {
+            !matches!(outcome, WireQueueOutcome::Refused { .. })
+        }
+        Ok(WireOutcome::Done) => true,
+        Ok(_) | Err(_) => false,
+    }
 }
 
 #[cfg(test)]

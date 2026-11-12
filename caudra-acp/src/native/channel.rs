@@ -14,9 +14,9 @@ use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::headless::SessionShares;
 use caudra_agent::native::{
-    AutomationFeed, BoundarySections, GoalReads, GoalWatch, HostReads, NativeEncoder, TabReports,
-    TabSections, TaskWatch, WireHostSections, WireTabReportFrame, WireTabSections, WireValueRef,
-    task_change,
+    AutomationFeed, BoundarySections, GoalReads, GoalWatch, HostReads, NativeEncoder, Project,
+    TabReports, TabSections, TaskWatch, WireHostSections, WireTabReportFrame, WireTabSections,
+    WireValueRef, task_change,
 };
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::restart::RestoredInterruption;
@@ -37,7 +37,7 @@ use strum::VariantNames;
 
 use super::host::{ChunkSource, HostRpc, OperationRegistry};
 use super::intents::NodeIntents;
-use super::rpc::{WireChunk, WireControlError, WireRead, WireReply, WireRequest};
+use super::rpc::{WireChunk, WireControlError, WireOutcome, WireRead, WireReply, WireRequest};
 use crate::locked;
 use crate::owner::{NativeAttachment, NativeReads};
 use crate::policy::PolicySource;
@@ -74,6 +74,10 @@ pub enum WireChannelFrame {
     /// time either changed since the link last sent them, as a
     /// [`WireAutomations`](caudra_agent::native::WireAutomations) frame.
     Automations(Box<RawValue>),
+    /// What waits in the session's queue, after the snapshot and each time the queue's
+    /// revision moved since the link last sent it, and again after each queue operation's
+    /// reply, as a [`WireQueueListing`](caudra_agent::native::WireQueueListing) frame.
+    Queue(Box<RawValue>),
 }
 
 /// Writes `frame` as its JSON's length, then its JSON.
@@ -208,6 +212,10 @@ impl NativeLink {
         let (controller, generation, operations) = controllers.attach(controller);
         let reports = TabReports::new(&tab_reports, Some(controller.id));
         let goals = Goals { goal, autopilot };
+        let mut listings = Listings {
+            queue: queue.clone(),
+            sent: None,
+        };
         let encoder = Arc::new(NativeEncoder::new(Arc::new(JoinedSections {
             queue,
             cancels,
@@ -263,6 +271,7 @@ impl NativeLink {
             let mut snapshot = Some(subscription.snapshot.clone());
             let mut watch = GoalWatch::default();
             let mut task_wakes = tasks.wakes();
+            let queue_wakes = listings.wakes();
             loop {
                 let frames = if let Some(snapshot) = snapshot.take() {
                     // Taken before the snapshot reads them, so a change made in between still
@@ -270,6 +279,7 @@ impl NativeLink {
                     watch.changed(goals.reads());
                     tasks.watch.forget();
                     automations.snapshot_taken();
+                    listings.sent = None;
                     encoder
                         .snapshot_frame(&snapshot)
                         .and_then(raw)
@@ -291,7 +301,13 @@ impl NativeLink {
                             async { Downstream::Reply(answered.recv_async().await) },
                             future::or(
                                 async { Downstream::Reports(reports.next().await) },
-                                future::or(woken, announced),
+                                future::or(
+                                    woken,
+                                    future::or(announced, async {
+                                        let _ = queue_wakes.recv_async().await;
+                                        Downstream::Queue
+                                    }),
+                                ),
                             ),
                         ),
                     )
@@ -307,7 +323,12 @@ impl NativeLink {
                             snapshot = Some(subscription.snapshot.clone());
                             continue;
                         }
-                        Downstream::Reply(Ok(reply)) => Ok(vec![WireChannelFrame::Reply(reply)]),
+                        Downstream::Reply(Ok(reply)) => {
+                            if answers_queue(&reply) {
+                                listings.sent = None;
+                            }
+                            Ok(vec![WireChannelFrame::Reply(reply)])
+                        }
                         Downstream::Reports(frames) => {
                             Ok(frames.into_iter().map(WireChannelFrame::Report).collect())
                         }
@@ -317,7 +338,7 @@ impl NativeLink {
                             }
                             Ok(Vec::new())
                         }
-                        Downstream::Automations => Ok(Vec::new()),
+                        Downstream::Automations | Downstream::Queue => Ok(Vec::new()),
                         Downstream::Event(Err(_)) | Downstream::Reply(Err(_)) => return,
                     }
                 };
@@ -325,6 +346,7 @@ impl NativeLink {
                     frames.extend(goals.frame(&mut watch, &encoder)?);
                     frames.extend(tasks.frame(&encoder)?);
                     frames.extend(automation_frame(&mut automations, &encoder)?);
+                    frames.extend(listings.frame(&encoder)?);
                     Ok(frames)
                 }) {
                     Ok(frames) => write_frames(&mut output, &frames).await,
@@ -346,6 +368,8 @@ enum Downstream<E, R> {
     Reports(Vec<WireTabReportFrame>),
     /// The task runtime may have changed, `false` once it stopped telling.
     Tasks(bool),
+    /// The session's queue may have changed.
+    Queue,
     /// The automation runtime announced an event or booted.
     Automations,
 }
@@ -524,6 +548,56 @@ impl Tasks {
                 raw(encoder.fit(json)?).map(WireChannelFrame::Tasks)
             })
             .transpose()
+    }
+}
+
+/// Whether `reply` answers an operation on the session's queue, which a client tells apart from
+/// the listings before it by the listing after it.
+fn answers_queue(reply: &WireReply) -> bool {
+    matches!(
+        reply.result,
+        Ok(WireOutcome::Flag { .. }
+            | WireOutcome::Done
+            | WireOutcome::QueueAdmission { .. }
+            | WireOutcome::QueueDraft { .. }
+            | WireOutcome::QueueRemoved { .. })
+    )
+}
+
+/// The session's queue, which a link sends again each time its revision moved.
+struct Listings {
+    queue: SessionQueue,
+    /// The revision the link sent last, `None` when it owes the client a listing.
+    sent: Option<u64>,
+}
+
+impl Listings {
+    /// Wakes once at first, then after each move of the queue's revision.
+    fn wakes(&self) -> Receiver<()> {
+        let revision = self.queue.sender().revision();
+        let (wake, wakes) = flume::bounded(1);
+        smol::spawn(async move {
+            loop {
+                let seen = revision.get();
+                if wake.send_async(()).await.is_err() {
+                    return;
+                }
+                revision.moved_from(seen).await;
+            }
+        })
+        .detach();
+        wakes
+    }
+
+    /// The queue frame, when the link owes one or the revision moved since it sent one.
+    fn frame(&mut self, encoder: &NativeEncoder) -> io::Result<Option<WireChannelFrame>> {
+        let listing = self.queue.listing();
+        if self.sent == Some(listing.revision) {
+            return Ok(None);
+        }
+        self.sent = Some(listing.revision);
+        let json = serde_json::to_vec(&listing.project())?;
+        raw(encoder.fit(json)?).map(|frame| Some(WireChannelFrame::Queue(frame)))
     }
 }
 

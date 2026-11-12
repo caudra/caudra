@@ -157,6 +157,44 @@ pub(crate) fn drafted_input(message: QueuedMessage) -> AgentInput {
     }
 }
 
+/// The item a copy shows for `entry` of its host's queue.
+fn mirrored_item(entry: &QueueEntrySnapshot) -> QueueItem {
+    let controller = entry.controller.clone();
+    let admission = match entry.lane {
+        QueueLane::Compact => {
+            return QueueItem::Compact {
+                run_id: 0,
+                message_id: entry.message_id,
+                controller,
+            };
+        }
+        QueueLane::Steer => PromptAdmission::Steer,
+        QueueLane::Interrupt => PromptAdmission::Interrupt,
+        QueueLane::Submitted | QueueLane::Queue | QueueLane::Held => PromptAdmission::Queue,
+    };
+    let input = AgentInput {
+        message_id: entry.message_id,
+        ..drafted_input(QueuedMessage {
+            text: entry.summary.clone(),
+            images: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            paste_ranges: Vec::new(),
+        })
+    };
+    QueueItem::Message {
+        text: entry.summary.clone(),
+        image_count: 0,
+        paste_ranges: Vec::new(),
+        input: Box::new(input),
+        run_id: 0,
+        admission,
+        displayed: entry.lane == QueueLane::Submitted,
+        prepared: false,
+        controller,
+    }
+}
+
 impl SessionQueue {
     /// Prompts wait in the mode `route` selects when they are queued, so a
     /// steer reaches a run only in the mode the session was in when it came.
@@ -895,6 +933,7 @@ impl SessionQueue {
             input,
             editing: false,
         });
+        self.sender.revision().advance();
         true
     }
 
@@ -933,6 +972,45 @@ impl SessionQueue {
             editing: held.editing,
         }));
         entries
+    }
+
+    /// Shows `listing` in place of what it held, as a copy's stand-in for its host's queue,
+    /// keeping each edit begun on an id the listing still holds.
+    pub fn mirror(&self, listing: &QueueListing) {
+        let (held, waiting): (Vec<_>, Vec<_>) = listing
+            .entries
+            .iter()
+            .partition(|entry| entry.lane == QueueLane::Held);
+        {
+            let mut shown = lock(&self.held);
+            let editing: Vec<QueueItemId> = shown
+                .iter()
+                .filter(|held| held.editing)
+                .map(|held| held.id)
+                .collect();
+            *shown = held
+                .into_iter()
+                .map(|entry| HeldPrompt {
+                    id: entry.id,
+                    prompt: PendingPrompt {
+                        text: entry.summary.clone(),
+                        images: Vec::new(),
+                        paste_ranges: Vec::new(),
+                        admission: PromptAdmission::Queue,
+                        mode: None,
+                        controller: entry.controller.clone(),
+                    },
+                    input: None,
+                    editing: editing.contains(&entry.id),
+                })
+                .collect();
+        }
+        self.sender.mirror(
+            waiting
+                .into_iter()
+                .map(|entry| (entry.id, mirrored_item(entry))),
+            listing.delivery,
+        );
     }
 
     pub fn listing(&self) -> QueueListing {

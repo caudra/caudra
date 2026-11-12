@@ -24,15 +24,16 @@ use super::frame::{NativeDecoder, NativeError};
 use super::goal::WireGoalSections;
 use super::host::{WireHostSections, WireModelRoute, WireTranscriptChunk, WireTranscriptRef};
 use super::payload::{WireLarge, WireValueChunk, WireValueRef};
+use super::queue::CopiedQueue;
 use super::report::{WireTabReport, WireTabReportFrame, WireTabSections};
-use super::snapshot::{WireBoundaryFrame, WireSnapshot};
+use super::snapshot::{WireBoundaryFrame, WireQueueListing, WireSnapshot};
 use super::stream::{FRAME_REF_KEY, MirrorError, StreamFrame, WireFrameRef};
 use super::tasks::{RemoteTaskHost, RemoteTasks, WireTaskSections};
 use super::unproject::FromWire;
 use crate::autopilot::AutopilotHandle;
 use crate::headless::SessionShares;
 use crate::restart::ReopenedView;
-use crate::session::queue::queue;
+use crate::session::control::QueueListing;
 use crate::session::session_queue::SessionQueue;
 use crate::session::{
     BtwPrompt, ModelSlot, PlanEntry, SaveResponder, SessionEvents, SessionReadResources,
@@ -82,6 +83,8 @@ pub struct CopiedReads {
     pub automations: CopiedAutomations,
     /// What the host's reopening found cut off, for the tab to take once.
     pub reopened: CopiedReopened,
+    /// The host's queue, with the tab's own edits until the host shows them.
+    pub queue: CopiedQueue,
 }
 
 /// What the host's reopening found cut off as the copy opened on it, with the saved transcript
@@ -158,7 +161,7 @@ impl SessionCopy {
     pub fn stand_ins(&self, id: CaudraId) -> StandIns {
         let shown = self.shares.model_slot.load();
         StandIns {
-            queue: SessionQueue::new(queue().0, Arc::default(), Arc::new(|| None)),
+            queue: self.copied.queue.shown().clone(),
             btw_prompt: Arc::new(ArcSwap::from_pointee(BtwPrompt {
                 provider: Arc::clone(&shown.provider),
                 model: shown.model.clone(),
@@ -223,6 +226,12 @@ impl SessionCopy {
         Some(frame.report)
     }
 
+    /// Shows the host's queue through `queue`, which the channel stamps as it reads, in place
+    /// of the one the copy opened with. Before [`Self::stand_ins`].
+    pub fn copy_queue(&mut self, queue: CopiedQueue) {
+        self.copied.queue = queue;
+    }
+
     /// Reads the host's tasks through `host` from now on, when the host runs any.
     pub fn serve_tasks(&mut self, session: CaudraId, host: Arc<dyn RemoteTaskHost>) {
         self.copied.tasks = self
@@ -271,6 +280,21 @@ impl SessionCopy {
         if let Some(tasks) = &self.copied.tasks {
             tasks.mirror(sections);
         }
+        Ok(())
+    }
+
+    /// Takes the host's queue as its link sent it, the `number`th listing the channel read,
+    /// reading a frame sent by reference first.
+    pub async fn queue(
+        &self,
+        number: u64,
+        frame: &[u8],
+        reader: &dyn HeldReader,
+    ) -> Result<(), NativeError> {
+        let listing: WireQueueListing = serde_json::from_value(resolve(frame, reader).await?)?;
+        self.copied
+            .queue
+            .install(number, QueueListing::from_wire(listing)?);
         Ok(())
     }
 
