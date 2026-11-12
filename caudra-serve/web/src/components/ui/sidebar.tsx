@@ -6,6 +6,7 @@ import { cn } from "cn"
 import { Slot } from "radix-ui"
 
 import { useFocusReturn } from "@/hooks/use-focus-return"
+import { useDragToDismiss } from "@/lib/drag-dismiss"
 import { usePhoneLayout } from "@/hooks/use-mobile"
 import { Button } from "@/components/ui/button"
 import { Separator } from "@/components/ui/separator"
@@ -140,6 +141,7 @@ function Sidebar({
 }) {
   const { isMobile, state, openMobile, setOpenMobile } = useSidebar()
   const returnFocus = useFocusReturn(isMobile && openMobile)
+  const drag = useDragToDismiss<HTMLDivElement>({ axis: "x", direction: side === "left" ? -1 : 1, onDismiss: () => setOpenMobile(false) })
 
   if (collapsible === "none") {
     return (
@@ -160,6 +162,7 @@ function Sidebar({
     return (
       <Sheet open={openMobile} onOpenChange={setOpenMobile} {...props}>
         <SheetContent
+          ref={drag.target}
           dir={dir}
           data-sidebar="sidebar"
           data-slot="sidebar"
@@ -177,7 +180,7 @@ function Sidebar({
             <SheetTitle>Sidebar</SheetTitle>
             <SheetDescription>Displays the mobile sidebar.</SheetDescription>
           </SheetHeader>
-          <div className="flex h-full w-full flex-col">{children}</div>
+          <div {...drag.surface} data-testid="sidebar-sheet" className="flex h-full w-full touch-pan-y touch-pinch-zoom flex-col">{children}</div>
         </SheetContent>
       </Sheet>
     )

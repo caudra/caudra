@@ -5,6 +5,7 @@ import { readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+import { finger } from "./finger"
 import { IMAGE_PROMPT, IMAGE_REPLY, MEDIA_PROMPT, MEDIA_REPLY, PREVIEW_SVG, previewWav } from "./model"
 import { NEAR_MARGIN } from "../src/chat/near"
 
@@ -187,6 +188,20 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
     await expect(dialog).toContainText("200%")
     await dialog.getByRole("button", { name: "Fit", exact: true }).click()
     await session.detach()
+
+    const lightbox = page.getByRole("dialog").filter({ has: page.getByTestId("image-stage") })
+    const touch = await finger(page)
+    const across = (...xs: number[]) => xs.map(x => [box.x + box.width * x, box.y + box.height / 2] as const)
+    await touch.hold(...across(0.8, 0.75, 0.6, 0.45))
+    await expect(page.getByTestId("image-peek").and(page.locator('[data-side="next"]'))).toBeInViewport()
+    await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-media-lightbox-drag.png`) })
+    await touch.move(...across(0.3, 0.2))
+    await touch.lift()
+    await expect(lightbox).toContainText("3 / 3")
+    await touch.hold(...across(0.2, 0.25, 0.4, 0.55, 0.8))
+    await touch.lift()
+    await expect(dialog).toContainText("2 / 3")
+    await touch.detach()
   }
   const download = page.waitForEvent("download")
   await dialog.getByRole("button", { name: "Download", exact: true }).click()

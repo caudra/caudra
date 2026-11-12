@@ -7,6 +7,7 @@ import { toast } from "sonner"
 import { worktreeKey } from "@/center/model"
 import { worktreeFileMention, type Attachment } from "@/composer/draft"
 import { FileTypeIcon } from "@/components/file-icon"
+import { HOLD_FOR_MENU, useLongPress } from "@/lib/long-press"
 import { undoToast } from "@/lib/toast"
 import { usePanel } from "@/router"
 import { useApp } from "@/store"
@@ -48,6 +49,10 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   const scroll = useRef<HTMLDivElement>(null)
   const [menu, setMenu] = useState<TreeRow | "root" | null>(null)
   const [action, setAction] = useState<ActionDialog | null>(null)
+  const press = useLongPress(target => {
+    const row = rows[Number(target.closest<HTMLElement>("[data-row]")?.dataset.row)]
+    if (row) setMenu(row)
+  })
   const virtualizer = useVirtualizer({ count: rows.length, getScrollElement: () => scroll.current, estimateSize: () => rowHeight, overscan: 8, getItemKey: index => rows[index].path })
   useEffect(() => virtualizer.measure(), [rowHeight])
   const [active, setActive] = useState<string | null>(null)
@@ -106,8 +111,8 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     <div ref={scroll} className="min-h-0 flex-1 overflow-auto overscroll-contain" aria-label="File tree">
       {!children[""] && <p className="wb-empty">Loading files…</p>}
       {children[""] && rows.length === 0 && <p className="wb-empty">No files in this folder.</p>}
-      <div role="tree" aria-label={section ? `${section.title} files` : "Worktree files"} tabIndex={activeShown || rows.length === 0 ? undefined : 0} onFocus={event => { if (event.target === event.currentTarget) focusRow(activeIndex) }}
-        style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
+      <div {...press} role="tree" aria-label={section ? `${section.title} files` : "Worktree files"} tabIndex={activeShown || rows.length === 0 ? undefined : 0} onFocus={event => { if (event.target === event.currentTarget) focusRow(activeIndex) }}
+        className={HOLD_FOR_MENU} style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
         {virtualItems.map(item => {
           const row = rows[item.index]
           const status = decoration.get(row.path)

@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
+import { finger } from "./finger"
 import { MOBILE_PROMPT, MOBILE_REPLY_START, MOBILE_WIDE_LINE } from "./model"
 
 const exec = promisify(execFile)
@@ -12,6 +13,7 @@ const PHONES = ["phone", "phone-small"]
 const KEYBOARD_HEIGHT_RATIO = 0.55
 const MIN_TOUCH_TARGET = 44
 const LANDSCAPE_TABLET_HEIGHT = 768
+const ARCHIVE = /^Archive/
 
 type CspWindow = Window & { violations: string[] }
 
@@ -122,6 +124,16 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   const tree = page.getByRole("tree", { name: "Worktree files" })
   await expect(tree).toBeVisible()
   await shot("files")
+  if (touch) {
+    const holdRow = await finger(page)
+    const item = (await tree.getByRole("treeitem").first().boundingBox())!
+    await holdRow.hold([item.x + item.width / 2, item.y + item.height / 2])
+    await expect(page.getByLabel("File actions")).toBeVisible()
+    await holdRow.lift()
+    await holdRow.detach()
+    await expect(page.getByLabel("File actions")).toBeVisible()
+    await page.getByLabel("File actions").getByRole("button", { name: "Close", exact: true }).click()
+  }
   if (!touch) {
     await expect(tree.locator('[tabindex="0"]')).toHaveCount(1)
     await tree.locator('[tabindex="0"]').focus()
@@ -146,8 +158,24 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
     await swipe()
     await expect(page).toHaveURL(/panel=chat/)
     await swipe()
-    await expect(page.getByRole("dialog", { name: "Sidebar" })).toBeVisible()
+    const sidebar = page.getByRole("dialog", { name: "Sidebar" })
+    await expect(sidebar).toBeVisible()
+    const touchRow = await finger(page)
+    const row = (await sidebar.getByTestId("session-row").first().boundingBox())!
+    await touchRow.hold([row.x + row.width / 2, row.y + row.height / 2])
+    await expect(page.getByRole("menuitem", { name: ARCHIVE })).toBeVisible()
+    await touchRow.lift()
+    await expect(page.getByRole("menuitem", { name: ARCHIVE })).toBeVisible()
+    await shot("session-menu")
     await page.keyboard.press("Escape")
+    await expect(page.getByRole("menu")).toHaveCount(0)
+    await expect(sidebar).toBeVisible()
+    const sheet = (await sidebar.boundingBox())!
+    const across = (...xs: number[]) => xs.map(x => [sheet.x + sheet.width * x, sheet.y + sheet.height / 2] as const)
+    await touchRow.hold(...across(0.8, 0.75, 0.5, 0.3))
+    await touchRow.lift()
+    await expect(sidebar).toHaveCount(0)
+    await touchRow.detach()
     await tabs.getByRole("button", { name: "Files", exact: true }).click()
   }
   await tabs.getByRole("button", { name: "Changes", exact: true }).click()

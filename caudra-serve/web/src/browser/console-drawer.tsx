@@ -3,6 +3,7 @@ import { TerminalIcon } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet"
 import { usePhoneLayout } from "@/hooks/use-mobile"
+import { useDragToDismiss } from "@/lib/drag-dismiss"
 import { Control } from "./control"
 import { levelCounts, shownLines, type ConsoleFilter, type ConsoleLine } from "./console"
 
@@ -62,11 +63,15 @@ export function ConsoleButton({ lines, id, open, setOpen }: Pick<Props, "lines">
 
 /** The console's messages on a phone, as a bottom sheet. */
 export function ConsoleSheet({ open, setOpen, ...props }: Props & Omit<Toggle, "id">) {
+  const drag = useDragToDismiss<HTMLDivElement>({ axis: "y", direction: 1, onDismiss: () => setOpen(false) })
   return (
     <Sheet open={open} onOpenChange={setOpen}>
-      <SheetContent side="bottom" className="browser-console-sheet">
-        <SheetTitle className="px-3 pt-3">Console</SheetTitle>
-        <SheetDescription className="px-3">{SCOPE_NOTE}</SheetDescription>
+      <SheetContent ref={drag.target} side="bottom" className="browser-console-sheet">
+        <div {...drag.surface} className="browser-console-grab" data-testid="console-sheet-header">
+          <span className="browser-console-handle" aria-hidden />
+          <SheetTitle className="px-3">Console</SheetTitle>
+          <SheetDescription className="px-3">{SCOPE_NOTE}</SheetDescription>
+        </div>
         <ConsoleBody {...props} />
       </SheetContent>
     </Sheet>

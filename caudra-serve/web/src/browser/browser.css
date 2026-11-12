@@ -428,6 +428,21 @@
   gap: 0.5rem;
   font-size: 0.8125rem;
 }
+.browser-console-grab {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  padding-top: 0.5rem;
+  touch-action: pan-x pinch-zoom;
+}
+.browser-console-handle {
+  align-self: center;
+  width: 36px;
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--muted-foreground);
+  opacity: 0.4;
+}
 .browser-console-tools {
   display: flex;
   flex-wrap: wrap;

@@ -5,6 +5,7 @@ import { createServer } from "node:http"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+import { finger } from "./finger"
 import { openBrowserMenu, showScreencast } from "./grab-page"
 
 /** `AGENT_PROTOCOL_VERSION` in caudra-browser/src/agent.rs. */
@@ -260,6 +261,16 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
       } finally {
         await touch.detach()
       }
+      await page.getByRole("button", { name: /^Console,/ }).click()
+      const consoleSheet = page.getByRole("dialog", { name: "Console", exact: true })
+      await expect(consoleSheet).toBeVisible()
+      const header = (await page.getByTestId("console-sheet-header").boundingBox())!
+      const down = await finger(page)
+      const x = header.x + header.width / 2
+      await down.hold(...[0, 12, 80, 160, 260].map(y => [x, header.y + header.height / 2 + y] as const))
+      await down.lift()
+      await down.detach()
+      await expect(consoleSheet).toHaveCount(0)
     }
     await (await openBrowserMenu(page)).getByRole("menuitem", { name: "Local ports…", exact: true }).click()
     await expect(page.getByRole("dialog", { name: "Open a local dev server" })).toContainText(

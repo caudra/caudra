@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { isEdgeSwipe, rubberBand, settleSwipe, type Point, type Settle } from "@/lib/edge-swipe"
+import { finishes, isEdgeSwipe, rubberBand, settleSwipe, type Point, type Settle } from "@/lib/edge-swipe"
 
 const WIDTH = 400
 
@@ -27,19 +27,30 @@ test("a page with nothing beside it moves further the further the finger goes", 
 })
 
 test.each<[string, number, number, Settle]>([
-  ["a page dragged left past the threshold turns to the older commit", -160, 0, "older"],
-  ["a page dragged right past the threshold turns to the newer commit", 160, 0, "newer"],
+  ["a page dragged left past the threshold turns to the next page", -160, 0, "next"],
+  ["a page dragged right past the threshold turns to the previous page", 160, 0, "previous"],
   ["a short slow drag goes back", -60, -0.1, "back"],
-  ["a short fast flick turns the page", -40, -0.8, "older"],
+  ["a short fast flick turns the page", -40, -0.8, "next"],
   ["a flick against the drag goes back", -200, 0.8, "back"],
   ["a page that never moved goes back", 0, 0, "back"],
 ])("%s", (_, offset, velocity, settle) => {
-  expect(settleSwipe({ offset, velocity, width: WIDTH, newer: true, older: true })).toBe(settle)
+  expect(settleSwipe({ offset, velocity, width: WIDTH, previous: true, next: true })).toBe(settle)
 })
 
 test.each([
-  ["newer", 300, 1],
-  ["older", -300, -1],
-])("with no %s commit, a long fast drag toward it goes back", (side, offset, velocity) => {
-  expect(settleSwipe({ offset, velocity, width: WIDTH, newer: side !== "newer", older: side !== "older" })).toBe("back")
+  ["previous", 300, 1],
+  ["next", -300, -1],
+])("with no %s page, a long fast drag toward it goes back", (side, offset, velocity) => {
+  expect(settleSwipe({ offset, velocity, width: WIDTH, previous: side !== "previous", next: side !== "next" })).toBe("back")
+})
+
+test.each<[string, number, number, 1 | -1, boolean]>([
+  ["a sheet dragged down past the threshold closes", 160, 0, 1, true],
+  ["a sheet dragged left past the threshold closes", -160, 0, -1, true],
+  ["a short slow drag stays", 60, 0.1, 1, false],
+  ["a short flick closes", 40, 0.8, 1, true],
+  ["a flick back the other way stays", 200, -0.8, 1, false],
+  ["a drag the other way stays", -200, -0.8, 1, false],
+])("%s", (_, offset, velocity, direction, closes) => {
+  expect(finishes({ offset, velocity, size: WIDTH, direction })).toBe(closes)
 })

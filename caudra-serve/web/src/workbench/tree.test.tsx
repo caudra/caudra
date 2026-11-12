@@ -1,9 +1,11 @@
-import { afterAll, afterEach, beforeAll, expect, test } from "bun:test"
+import { afterAll, afterEach, beforeAll, expect, jest, test } from "bun:test"
 import { act, useState } from "react"
 
 import { activeTab, worktreeKey } from "@/center/model"
+import { LONG_PRESS_MS } from "@/lib/long-press"
 import { SELF_NODE } from "@/lib/node"
 import { useApp } from "@/store"
+import { hold, lift, tap, type At } from "@/test/touch"
 import type { HostedWorkbench } from "./editors"
 import type { Tree } from "./schema"
 import { mountInApp, unmountAll } from "./source-control/testing"
@@ -20,8 +22,13 @@ const LISTINGS: Record<string, Tree> = {
 const VIEWPORT_PX = 600
 const clientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight")!
 
+const AT: At = [40, 30]
+
 beforeAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => VIEWPORT_PX }) })
-afterEach(unmountAll)
+afterEach(() => {
+  jest.useRealTimers()
+  unmountAll()
+})
 afterAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", clientHeight) })
 
 /** The Files tree over a worktree whose folders list only once read, as the workbench reads them. */
@@ -54,4 +61,22 @@ test("a reveal opens the folders above the file, reading them, and selects the f
   const main = item("main.ts")!
   expect(main.getAttribute("aria-current")).toBe("true")
   expect(main.tabIndex).toBe(0)
+})
+
+const fileActions = () => document.querySelector('[aria-label="File actions"]')
+
+test.each<[string, At[], boolean]>([
+  ["a finger resting on a row opens its actions, and the tap it lifts with opens no file", [AT], true],
+  ["a finger that scrolls opens no actions", [AT, [AT[0], AT[1] + 20]], false],
+])("%s", async (_, points, opens) => {
+  jest.useFakeTimers()
+  const { store } = await mountInApp(<Files />)
+  const finger = { target: item("README.md")! }
+  await hold(points, finger)
+  await act(async () => jest.advanceTimersByTime(LONG_PRESS_MS))
+  await lift(points.at(-1)!, finger)
+  await tap(item("README.md")!)
+
+  expect(fileActions()?.textContent?.includes("README.md") ?? false).toBe(opens)
+  expect(Object.values(store.getState().center.tabs).some(tab => tab.kind === "file")).toBe(!opens)
 })

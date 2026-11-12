@@ -17,6 +17,7 @@ import { Button } from "@/components/ui/button"
 import { SidebarMenuButton, SidebarMenuItem, useSidebar } from "@/components/ui/sidebar"
 import { useTouchTargets } from "@/hooks/use-mobile"
 import { useNow } from "@/hooks/use-now"
+import { HOLD_FOR_MENU, useLongPress } from "@/lib/long-press"
 import { nodeOf } from "@/lib/node"
 import { placeLabel } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
@@ -165,6 +166,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
   }, [renaming])
   const selection = useContext(SelectionContext)
   const archive = useArchive(session)
+  const press = useLongPress(() => setActivated(true))
   const title = session.title || session.name
   const word = stopping
     ? STOPPING
@@ -257,6 +259,8 @@ export function SessionRow({ session }: { session: ListedSession }) {
   )
   const plain = (
     <SidebarMenuItem
+      {...press}
+      className={HOLD_FOR_MENU}
       onContextMenu={(event) => {
         event.preventDefault()
         setActivated(true)
