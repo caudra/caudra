@@ -2016,7 +2016,9 @@ impl App {
     /// reaches the transcript. What the request tail still needs is the
     /// agent's call, since it is the only side that owns history.
     pub(super) fn continue_run(&mut self) -> Vec<Action> {
-        if self.interrupted.is_some() && self.status == Status::Idle {
+        if (self.interrupted.is_some() || self.remote_resume.is_some())
+            && self.status == Status::Idle
+        {
             return self.resume_interrupted();
         }
         if self.cancelling_run.is_some()

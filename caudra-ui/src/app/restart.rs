@@ -9,10 +9,12 @@ use std::sync::Arc;
 use caudra_agent::CancelToken;
 use caudra_agent::automation::clock::{Clock, SystemClock};
 use caudra_agent::code::resume::{self, CodeResume};
+use caudra_agent::native::TakenReopened;
 use caudra_agent::restart::{
-    DanglingCall, InterruptedJob, Interruption, MainState, Reopened, RestoredInterruption,
-    RestoredWork, ResumeOffer, Resumer,
+    DanglingCall, InterruptedJob, Interruption, MainState, Reopened, ReopenedView,
+    RestoredInterruption, RestoredWork, ResumeOffer, Resumer,
 };
+use caudra_agent::session::control::SessionRequest;
 use caudra_automation::event::StartedBy;
 use caudra_config::ResumeInterrupted;
 use caudra_providers::{Message, RequestOptions};
@@ -117,6 +119,43 @@ impl App {
         }
     }
 
+    /// Takes what the host's reopening found cut off, on a tab of a session another host runs,
+    /// as the host's own tab shows it. Work a tab already resumed shows no notice.
+    pub(crate) fn restore_reopened(&mut self, TakenReopened { view, transcripts }: TakenReopened) {
+        self.restore_interrupted_chats(&RestoredWork {
+            jobs: view.chats.clone(),
+            transcripts,
+            ..RestoredWork::default()
+        });
+        match view.reopened {
+            Some(Reopened::Told) => self.notice(format!("{INTERRUPTED_NOTICE}{}", view.summary)),
+            Some(Reopened::Awaiting) => {
+                self.notice(format!("{INTERRUPTED_NOTICE}{} ({ASK_HINT})", view.summary));
+                self.remote_resume = Some(view);
+            }
+            Some(Reopened::Resuming { .. }) => self.resumed_elsewhere(&view),
+            None => {}
+        }
+    }
+
+    /// Asks the host's session to resume what `/continue` offers, which it does once whichever
+    /// tab asks first. A refusal is flashed as a task kill's is.
+    fn ask_host_to_resume(&mut self, view: ReopenedView) {
+        self.ask_runtime_then(
+            |reply| SessionRequest::ResumeInterrupted { reply },
+            move |app, resumed| match resumed {
+                Ok(()) => app.resumed_elsewhere(&view),
+                Err(error) => app.flash(error.to_string()),
+            },
+        );
+    }
+
+    fn resumed_elsewhere(&mut self, view: &ReopenedView) {
+        if !view.at_once {
+            self.notice(format!("{RESUMED_NOTICE}{}", view.summary));
+        }
+    }
+
     /// What the session resumed on its own, or another tab resumed, leaves to this one.
     fn resumed_by_session(&mut self, interruption: &Interruption) {
         if interruption.main != MainState::Working {
@@ -149,6 +188,10 @@ impl App {
     /// sends starts. The reminder's row names what resumed, so the notice
     /// saying it shows only while the reminder is held back.
     pub(crate) fn resume_interrupted(&mut self) -> Vec<Action> {
+        if let Some(view) = self.remote_resume.take() {
+            self.ask_host_to_resume(view);
+            return Vec::new();
+        }
         let Some(interruption) = self.interrupted.take() else {
             return Vec::new();
         };
@@ -204,6 +247,9 @@ impl App {
         self.state.session_mut().set_open_run(Some(run));
         if !resumed {
             self.interrupted = None;
+            self.remote_resume = None;
+        } else if let Some(view) = self.remote_resume.take() {
+            self.resumed_elsewhere(&view);
         }
     }
 
@@ -379,8 +425,8 @@ impl Resumer for App {
 #[cfg(test)]
 mod tests {
     use caudra_agent::restart::{
-        InterruptedJob, Interruption, Reopened, RestoredInterruption, RestoredWork, ResumeOffer,
-        StopCause,
+        InterruptedJob, Interruption, Reopened, ReopenedView, RestoredInterruption, RestoredWork,
+        ResumeOffer, StopCause,
     };
     use caudra_agent::{AgentEvent, DoneReason, QueueConsumedItem, QueueItemId};
     use caudra_config::ResumeInterrupted;
@@ -409,6 +455,7 @@ mod tests {
     const ONE_RESUME: &str = "a tab must resume nothing another tab resumed";
     const OFFER_DROPPED: &str = "a tab must drop its resume once another tab resumed the work";
     const OFFER_ENDED: &str = "a run another tab started must end this tab's resume unannounced";
+    const REMOTE_OFFER_ENDED: &str = "a run starting on the host must end a remote tab's resume, announced as the host's tab does";
 
     fn reopened(open_run: Option<u32>, work: RestoredWork, configured: ResumeInterrupted) -> App {
         let mut app = test_app();
@@ -687,6 +734,27 @@ mod tests {
         assert!(app.interrupted.is_none(), "{OFFER_DROPPED}");
         assert_eq!(resumed_notices(&mut app), 1, "{OFFER_DROPPED}");
         assert!(app.resume_interrupted().is_empty(), "{ONE_RESUME}");
+    }
+
+    #[test_case(true, false => 1; "a_resume_that_waits_on_tasks")]
+    #[test_case(true, true => 0; "a_resume_that_starts_the_turn")]
+    #[test_case(false, false => 0; "a_new_turn")]
+    fn a_remote_tab_drops_its_resume_once_a_run_starts_on_its_host(
+        resumed: bool,
+        at_once: bool,
+    ) -> usize {
+        let mut app = test_app();
+        app.remote_resume = Some(ReopenedView {
+            summary: MAIN_TASK.into(),
+            reopened: Some(Reopened::Awaiting),
+            at_once,
+            chats: Vec::new(),
+        });
+
+        app.open_run(resumed);
+
+        assert!(app.remote_resume.is_none(), "{REMOTE_OFFER_ENDED}");
+        resumed_notices(&mut app)
     }
 
     #[test]

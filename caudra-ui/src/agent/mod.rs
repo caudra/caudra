@@ -472,6 +472,20 @@ impl AgentHandles {
         task_runtime(self.background(), self.copied.as_ref())
     }
 
+    /// Hands `app` what the host's reopening found cut off, once, on a tab of a session another
+    /// host runs. Whether there was any.
+    pub(crate) fn hand_over_reopened(&self, app: &mut App) -> bool {
+        let Some(reopened) = self
+            .copied
+            .as_ref()
+            .and_then(|copied| copied.reopened.take())
+        else {
+            return false;
+        };
+        app.restore_reopened(reopened);
+        true
+    }
+
     /// The path locks the session's tools write files under.
     pub(crate) fn path_locks(&self) -> &Arc<caudra_agent::tools::PathLocks> {
         &self.shares.path_locks

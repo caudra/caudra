@@ -1,7 +1,9 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
-use caudra_agent::session::control::{ControlError, ControlReply, SessionCommand, SessionControl};
+use caudra_agent::session::control::{
+    ControlError, ControlReply, SessionCommand, SessionControl, SessionRequest,
+};
 use caudra_agent::types::Answerer;
 use flume::TryRecvError;
 
@@ -23,9 +25,9 @@ impl App {
     /// Asks the session's runtime through `request` and lands its answer on the tab through
     /// `land`: at once when the runtime answered before this returns, else once the loop has
     /// it, without the loop waiting for it. With no runtime, `land` hears it closed.
-    pub(super) fn ask_runtime_then<T: Send + 'static>(
+    pub(super) fn ask_runtime_then<T: Send + 'static, R: Into<SessionRequest>>(
         &mut self,
-        request: impl FnOnce(ControlReply<T>) -> SessionCommand,
+        request: impl FnOnce(ControlReply<T>) -> R,
         land: impl FnOnce(&mut App, Result<T, ControlError>) + Send + 'static,
     ) {
         let Some(runtime) = self.session_runtime.clone() else {

@@ -211,7 +211,7 @@ use caudra_agent::mentions;
 use caudra_agent::native::RemoteTasks;
 use caudra_agent::permissions::{AutopilotNote, PermissionManager, PermissionPolicyError};
 use caudra_agent::prompt::profile::PromptProfileCatalog;
-use caudra_agent::restart::RestoredInterruption;
+use caudra_agent::restart::{ReopenedView, RestoredInterruption};
 use caudra_agent::session::RunCancels;
 use caudra_agent::session::control::{
     ClientImplement, ClientSpend, ControlError, ControlReply, GoalRequest, RunControl,
@@ -757,6 +757,9 @@ pub struct App {
     /// Work Caudra stopping cut off that `/continue` resumes, until it is resumed or a new turn
     /// supersedes it.
     interrupted: Option<caudra_agent::restart::Interruption>,
+    /// What the host's reopening left to `/continue` on a tab of a session another host runs,
+    /// which asks that session to resume it.
+    remote_resume: Option<ReopenedView>,
     /// Where the session holds the reminder a reopened main chat reads with its next run, which
     /// a resume the app runs replaces with its own.
     pub(crate) session_reminder: Option<RestoredInterruption>,
@@ -1198,6 +1201,7 @@ impl App {
             session_reads: session_reads::SessionReads::default(),
             task_continuation: None,
             interrupted: None,
+            remote_resume: None,
             session_reminder: None,
             shell_snapshot: Watch::default(),
             task_interactions: tasks::TaskInteractions::default(),

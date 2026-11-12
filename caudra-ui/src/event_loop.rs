@@ -4450,6 +4450,9 @@ impl<'t> EventLoop<'t> {
                     .restore_interruption(work, dangling, configured, max_age_hours);
                 dirty = Dirty::YES;
             }
+            if runtime.handles.hand_over_reopened(&mut runtime.app) {
+                dirty = Dirty::YES;
+            }
             if runtime.app.sync_interrupted() {
                 dirty = Dirty::YES;
             }
