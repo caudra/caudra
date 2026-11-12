@@ -603,6 +603,14 @@ pub(crate) fn event(event: &AgentEvent) -> Option<Value> {
     }
 }
 
+/// Whether the event `event` sends adds to what a stored run replays, so a
+/// connection gets it exactly once, from the replay or live: a request's
+/// `turnUsage` adds to the turn's replayed `turnTotals`. Every other event
+/// shows progress a later one or the stored transcript supersedes.
+fn run_scoped(event: &AgentEvent) -> bool {
+    matches!(event, AgentEvent::TurnComplete(_))
+}
+
 pub(crate) struct Stream {
     policy: CardPolicy,
     calls: HashMap<String, (ToolEffect, String)>,
@@ -679,17 +687,24 @@ impl Stream {
         run: Option<u64>,
         subagent: Option<&str>,
     ) {
-        let send = |params| match subagent {
-            Some(subagent) => outbound.subagent_notice(subagent, EVENT_METHOD, params),
-            None => outbound.notify_ext(EVENT_METHOD, params),
+        let send = |params, fenced: bool| match (subagent, run) {
+            (Some(subagent), _) => outbound.subagent_notice(subagent, EVENT_METHOD, params),
+            (None, Some(run)) if fenced => outbound.run_notice(session, run, EVENT_METHOD, params),
+            (None, _) => outbound.notify_ext(EVENT_METHOD, params),
         };
         if let Some(notice) = self.thinking_notice(event) {
-            send(json!({ "sessionId": session, "runId": run, "event": notice }));
+            send(
+                json!({ "sessionId": session, "runId": run, "event": notice }),
+                false,
+            );
         }
         if let Some(notice) = self::event(event) {
             let id = CaudraId::generate().to_string();
             let notice = self.payload(&id, &notice, outbound);
-            send(json!({ "sessionId": session, "runId": run, "eventId": id, "event": notice }));
+            send(
+                json!({ "sessionId": session, "runId": run, "eventId": id, "event": notice }),
+                run_scoped(event),
+            );
         }
     }
 
@@ -701,7 +716,11 @@ impl Stream {
     ) -> Value {
         let mut fields = Map::new();
         match event {
-            AgentEvent::ToolPending { name, .. } => {
+            AgentEvent::ToolPending { id, name } => {
+                // A retried response writes a call under the id of one it
+                // already started, and the run of that one is no longer this
+                // draft's.
+                self.calls.remove(id);
                 fields.insert(STAGE.into(), json!(Stage::Drafting));
                 fields.insert(
                     "card".into(),

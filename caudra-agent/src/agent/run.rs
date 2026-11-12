@@ -96,7 +96,7 @@ use crate::tools::{
     BATCH_TOOL_NAME, MEMORY_TOOL_NAME, QUESTION_TOOL_NAME, SKILL_TOOL_NAME, TASK_TOOL_NAME,
 };
 use crate::tools::{Deadline, FileReadTracker, LocalTools, PathLocks, ToolAudience, ToolContext};
-use crate::types::{AutopilotEvent, CompactOutcome, TodoItem, TodoStatus};
+use crate::types::{AbandonReason, AutopilotEvent, CompactOutcome, TodoItem, TodoStatus};
 use crate::workflow::WorkflowHandle;
 use crate::{
     AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, BackgroundReminderContext,
@@ -1198,7 +1198,7 @@ impl<'h> Agent<'h> {
                 warn!(%message, "owned command cleanup failed after agent error");
             }
         }
-        self.abandon_speculative();
+        self.abandon_speculative(AbandonReason::TurnEnded);
         if top_level {
             caudra_otel::emit::active_time(busy_since.elapsed());
         }
@@ -1744,7 +1744,7 @@ impl<'h> Agent<'h> {
             });
             return Err(error);
         };
-        self.abandon_speculative();
+        self.abandon_speculative(AbandonReason::StreamReset);
         settle_failed_attempt(self.history, &error.user_message());
         self.count_continuation();
         if !autopilot.is_engaged() {
@@ -1778,10 +1778,11 @@ impl<'h> Agent<'h> {
     }
 
     /// Drops what a finished attempt started early and never settled,
-    /// keeping the repair spend it made.
-    fn abandon_speculative(&mut self) {
+    /// keeping the repair spend it made. `unsettled` is why, when the
+    /// attempt's response was not whole.
+    fn abandon_speculative(&mut self, unsettled: AbandonReason) {
         if let Some(runs) = self.speculative.clone() {
-            runs.abandon();
+            runs.abandon(unsettled);
             self.drain_repair_usage(&runs.repair_state());
         }
     }
@@ -5789,6 +5790,7 @@ mod tests {
     use caudra_storage::decision_log::{DecisionFilter, DecisionLog, StatsThresholds};
     use caudra_storage::goal_log::GoalLogWrite;
     use caudra_storage::sessions::SessionLease;
+    use caudra_storage::tool_ledger::ToolOutcome;
     use caudra_workspace::{
         AuthenticatedPrincipalId, AuthorityIdentity, PlanRef, ProjectIdentity, ProjectKey,
         ResourceId, ResourceRevision, SourceTrustAnchor, WorkspacePath,
@@ -5871,6 +5873,7 @@ mod tests {
     const RETRY_REASON: &str = "Rate limited: rate_limit_error: input tokens per minute exceeded";
     const EXPECTED_RETRY_BUDGET: u32 = 8;
     const PARTIAL_CALL_PREFIX: &str = "partial-call-";
+    const STALLED_ATTEMPT: usize = 1;
     const TASK_EVENT_KEY: &str = "task_event";
     const AUTOMATION_EVENT_KEY: &str = "automation_event";
     const AUTOMATION: &str = "nightly-review";
@@ -13366,6 +13369,176 @@ mod tests {
                     .any(|event| matches!(event.event, AgentEvent::Retry { .. }))
             );
         });
+    }
+
+    /// Admits one call early, then writes nothing more. Once `moved` is
+    /// sent, the provider asks to move the conversation; until then, or
+    /// without it, only the turn's stop ends the stream.
+    struct StalledStreamProvider {
+        moved: Option<flume::Receiver<()>>,
+    }
+
+    impl Provider for StalledStreamProvider {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            events: &'a flume::Sender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a CacheKey>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async move {
+                let id = format!("{PARTIAL_CALL_PREFIX}{STALLED_ATTEMPT}");
+                events
+                    .send(ProviderEvent::ToolUseStart {
+                        id: id.clone(),
+                        name: TEST_TOOL.into(),
+                        source_ordinal: None,
+                    })
+                    .unwrap();
+                let delta = json!({ "attempt": STALLED_ATTEMPT }).to_string();
+                events
+                    .send(ProviderEvent::ToolInputDelta { id, delta })
+                    .unwrap();
+                let Some(moved) = &self.moved else {
+                    return future::pending().await;
+                };
+                let _ = moved.recv_async().await;
+                Err(AgentError::Rerouted(Box::new(Reroute {
+                    from: FAVORITE_SPEC.into(),
+                    to: PLAN_MODEL_SPEC.into(),
+                    reason: accounts::RerouteReason::Spent {
+                        window: None,
+                        used_percent: None,
+                    },
+                    cached_tokens: 0,
+                })))
+            })
+        }
+
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    /// What the front ends are told of an early call after it started.
+    #[derive(Debug, PartialEq)]
+    enum Told {
+        Done(ToolOutcome),
+        Adopted {
+            revised: bool,
+        },
+        Abandoned {
+            reason: AbandonReason,
+            finished: bool,
+        },
+    }
+
+    /// Runs a turn whose stream stalls after admitting [`TEST_TOOL`] early,
+    /// calling `reached` once that call started, or once it answered when
+    /// `done_first`. Without `done_first` the call never answers by itself.
+    fn early_call_told(
+        provider: StalledStreamProvider,
+        done_first: bool,
+        prepare: impl FnOnce(&mut Agent<'_>),
+        reached: impl FnOnce(&mut Option<CancelTrigger>) + Send + 'static,
+    ) -> (Result<DoneReason, AgentError>, Vec<Told>) {
+        smol::block_on(async {
+            let mut history = History::default();
+            let (mut agent, events) = make_agent(provider, &mut history);
+            Arc::make_mut(&mut agent.config.steering).enabled = Some(false);
+            install_partial_stream_tool(&mut agent);
+            if !done_first {
+                agent.local_tools = Arc::new(HashMap::from([(
+                    TEST_TOOL.into(),
+                    audited_local_tool(ToolEffect::Isolated, |_, _| Box::pin(future::pending())),
+                )]));
+            }
+            prepare(&mut agent);
+            let (trigger, cancel) = CancelToken::new();
+            let mut agent = agent.with_cancel(cancel);
+            let pump = smol::spawn(async move {
+                let mut trigger = Some(trigger);
+                let mut reached = Some(reached);
+                let mut told = Vec::new();
+                while let Ok(envelope) = events.recv_async().await {
+                    let at = match &envelope.event {
+                        AgentEvent::ToolStart(start) => start.early && !done_first,
+                        AgentEvent::ToolDone(_) => done_first,
+                        _ => false,
+                    };
+                    if at && let Some(reached) = reached.take() {
+                        reached(&mut trigger);
+                    }
+                    told.extend(match envelope.event {
+                        AgentEvent::ToolDone(done) => Some(Told::Done(done.outcome())),
+                        AgentEvent::ToolAdopted { revised, .. } => Some(Told::Adopted { revised }),
+                        AgentEvent::ToolAbandoned {
+                            reason, finished, ..
+                        } => Some(Told::Abandoned { reason, finished }),
+                        _ => None,
+                    });
+                }
+                told
+            });
+            let result = agent.run(default_input()).await;
+            drop(agent);
+            (result, pump.await)
+        })
+    }
+
+    /// A stop mid-stream settles the response it cut short with the calls it
+    /// had admitted, so its dispatch takes over the early call, running or
+    /// done, and nothing is left behind for the turn's end to abandon.
+    #[test_case(false ; "with_the_call_running")]
+    #[test_case(true ; "with_the_call_done")]
+    fn a_stop_mid_stream_adopts_its_early_call(done_first: bool) {
+        let (result, told) = early_call_told(
+            StalledStreamProvider { moved: None },
+            done_first,
+            |_| {},
+            |trigger| trigger.take().into_iter().for_each(CancelTrigger::cancel),
+        );
+        assert_eq!(result.unwrap(), DoneReason::Cancelled);
+        let outcome = if done_first {
+            ToolOutcome::Ok
+        } else {
+            ToolOutcome::Cancelled
+        };
+        assert_eq!(
+            told,
+            [Told::Done(outcome), Told::Adopted { revised: false }]
+        );
+    }
+
+    /// A turn that ends before its response is whole, here because the
+    /// provider move the stream asked for cannot be made, leaves the early
+    /// call behind as the turn ended, finished only if it answered.
+    #[test_case(false ; "with_the_call_running")]
+    #[test_case(true ; "with_the_call_done")]
+    fn a_turn_ended_mid_stream_abandons_its_early_call(done_first: bool) {
+        let (move_now, moved) = flume::bounded(1);
+        let (result, told) = early_call_told(
+            StalledStreamProvider { moved: Some(moved) },
+            done_first,
+            |agent| agent.reroutes = MAX_REROUTES,
+            move |_| {
+                let _ = move_now.try_send(());
+            },
+        );
+        assert!(matches!(result, Err(AgentError::Rerouted(_))), "{result:?}");
+        let abandoned = Told::Abandoned {
+            reason: AbandonReason::TurnEnded,
+            finished: done_first,
+        };
+        let expected = if done_first {
+            vec![Told::Done(ToolOutcome::Ok), abandoned]
+        } else {
+            vec![abandoned]
+        };
+        assert_eq!(told, expected);
     }
 
     #[test_case(

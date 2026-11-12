@@ -21,32 +21,33 @@ use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workflow::WorkflowEvent;
 use flume::{Receiver, Sender, WeakSender};
+use futures_lite::future;
 use smol::{Task, Timer};
 use tracing::{error, info, warn};
 
-#[cfg(test)]
-use super::IdleWatch;
 use super::handle::InteractiveHandle;
 use super::next_input::{NextInput, QueuedPrompts, QueuedRun, next_claim};
 use super::{
     AdoptionPolicy, AutomationLaunch, AutopilotCheck, AutopilotParams, BackgroundDelivery,
-    CloseAnswers, FileScope, GoalDeferral, InteractiveModeRoute, InteractiveModelRoute,
-    InteractiveRun, InteractiveStartError, LOCAL_CD_BUSY, LOCAL_CD_REVERT_PENDING, Live, LiveMeta,
-    LiveModel, McpStart, OwedRuntimes, PERSIST_FAILED, PendingAutomations, PlanHandoff,
-    PreparedInteractive, RECOVERED_WAKES, RESTORE_FAILED, RemoteEnvironment, RemoteWorkspaceState,
-    RevertAction, RewindError, RunEndHold, RunStarts, SESSION_DATABASE_UNAVAILABLE, SavedRun,
-    Saving, SdkAutomations, Selected, SelectionNews, SessionChoices, SessionShares, SessionStore,
-    SessionSwaps, SwapLedger, SwapsEnded, TaskConversations, TaskRestarter, TransitionRequest,
-    WorkStop, acknowledge_workflow_messages, adopt_mode, announce_goal, announce_host,
-    automatic_input, cancel_on_stop, cancel_session_run, completion_messages,
-    count_autopilot_continuation, goal_kickoff_input, implement_message, lock_selected,
-    messaging_eligible, owe_save, peer_name, prepare_background_transition,
+    CloseAnswers, FileScope, ForwarderFlush, GoalDeferral, InteractiveModeRoute,
+    InteractiveModelRoute, InteractiveRun, InteractiveStartError, LOCAL_CD_BUSY,
+    LOCAL_CD_REVERT_PENDING, Live, LiveMeta, LiveModel, McpStart, OwedRuntimes, PERSIST_FAILED,
+    PendingAutomations, PlanHandoff, PreparedInteractive, RECOVERED_WAKES, RESTORE_FAILED,
+    RemoteEnvironment, RemoteWorkspaceState, RevertAction, RewindError, RunEndHold, RunStarts,
+    SESSION_DATABASE_UNAVAILABLE, SavedRun, Saving, SdkAutomations, Selected, SelectionNews,
+    SessionChoices, SessionShares, SessionStore, SessionSwaps, SwapLedger, SwapsEnded,
+    TaskConversations, TaskRestarter, TransitionRequest, WorkStop, acknowledge_workflow_messages,
+    adopt_mode, announce_goal, announce_host, automatic_input, cancel_on_stop, cancel_session_run,
+    completion_messages, count_autopilot_continuation, goal_kickoff_input, implement_message,
+    lock_selected, messaging_eligible, owe_save, peer_name, prepare_background_transition,
     publish_stored_permissions, record_aside_spend, record_keeper, record_plan,
     record_subagent_autopilot_spend, record_subagent_goal_usage, resting_continuation,
     restored_cost, routed_mode, serve_host_events, session_permissions, session_save,
     session_title, session_vars, settle_saved_delivery, start_background, start_interrupted,
     store_run, stored_selection, until_due,
 };
+#[cfg(test)]
+use super::{ForwardHold, IdleWatch};
 #[cfg(debug_assertions)]
 use super::{PickHold, Refusable, refused};
 use crate::agent::aside::{AsideSource, SessionAsides};
@@ -280,6 +281,10 @@ pub(super) async fn spawn_prepared_session(
     let idle_watch = Arc::new(IdleWatch::default());
     #[cfg(test)]
     let host_idle_watch = Arc::clone(&idle_watch);
+    #[cfg(test)]
+    let forward_hold = Arc::new(ForwardHold::default());
+    #[cfg(test)]
+    let host_forward_hold = Arc::clone(&forward_hold);
     let run_end = Arc::new(RunEndHold::default());
 
     let (run_tx, run_rx) = flume::unbounded();
@@ -871,6 +876,7 @@ pub(super) async fn spawn_prepared_session(
         .then(|| RenderHost::new(session_id, || true));
 
     let saved_run = SavedRun::default();
+    let (forwarder_flush, flush_rx) = ForwarderFlush::channel();
     let autopilot_check = autopilot.clone().map(|autopilot| AutopilotCheck {
         autopilot,
         permissions: Arc::clone(&permissions),
@@ -942,7 +948,7 @@ pub(super) async fn spawn_prepared_session(
                 let host_events = host_events.clone();
                 let plan_handoff = Arc::clone(&plan_handoff);
                 async move {
-                    while let Ok(mut envelope) = agent_rx.recv_async().await {
+                    let forward = async |mut envelope: Envelope| {
                         if (envelope.task.is_some() || envelope.run_id == BACKGROUND_EVENT_RUN_ID)
                             && !resources
                                 .load()
@@ -950,7 +956,7 @@ pub(super) async fn spawn_prepared_session(
                                 .as_ref()
                                 .is_some_and(|tasks| tasks.owns_event(&envelope))
                         {
-                            continue;
+                            return;
                         }
                         record_subagent_goal_usage(&goal, &envelope);
                         if let Some(autopilot) = &autopilot {
@@ -1011,6 +1017,23 @@ pub(super) async fn spawn_prepared_session(
                                 })
                                 .await;
                         }
+                    };
+                    #[cfg(test)]
+                    let held = || forward_hold.held();
+                    #[cfg(not(test))]
+                    let held = || false;
+                    while let Some(next) = next_forwarding(&agent_rx, &flush_rx, held()).await {
+                        match next {
+                            Forwarding::Envelope(envelope) => forward(*envelope).await,
+                            Forwarding::Flush(ack) => {
+                                for envelope in agent_rx.drain() {
+                                    forward(envelope).await;
+                                }
+                                #[cfg(test)]
+                                forward_hold.release();
+                                let _ = ack.send(());
+                            }
+                        }
                     }
                 }
             });
@@ -1044,6 +1067,7 @@ pub(super) async fn spawn_prepared_session(
                 closed,
                 code,
                 events,
+                forwarder_flush,
                 generations,
                 goal,
                 goal_deferral,
@@ -1180,8 +1204,43 @@ pub(super) async fn spawn_prepared_session(
         pick_hold: host_pick_hold,
         #[cfg(test)]
         idle_watch: host_idle_watch,
+        #[cfg(test)]
+        forward_hold: host_forward_hold,
         task,
     })
+}
+
+enum Forwarding {
+    Envelope(Box<Envelope>),
+    /// The loop asks for every envelope sent so far to be recorded, and
+    /// hears back once they are.
+    Flush(Sender<()>),
+}
+
+/// What the forwarder takes up next: an envelope, or an ask to record all
+/// waiting. Only an ask while `held`. `None` once no envelope can come.
+async fn next_forwarding(
+    envelopes: &Receiver<Envelope>,
+    flushes: &Receiver<Sender<()>>,
+    held: bool,
+) -> Option<Forwarding> {
+    let flush = async {
+        match flushes.recv_async().await {
+            Ok(ack) => Some(Forwarding::Flush(ack)),
+            Err(_) => future::pending().await,
+        }
+    };
+    if held {
+        return flush.await;
+    }
+    let envelope = async {
+        envelopes
+            .recv_async()
+            .await
+            .ok()
+            .map(|envelope| Forwarding::Envelope(Box::new(envelope)))
+    };
+    future::or(envelope, flush).await
 }
 
 /// Where the loop goes from a turn that ends before a run does.
@@ -1306,6 +1365,8 @@ struct RunLoop<StartAt> {
     closed: Receiver<()>,
     code: CodeSession,
     events: SessionEvents,
+    /// Has the forwarder record what a run sent before the run is staged.
+    forwarder_flush: ForwarderFlush,
     generations: Arc<QueueGenerations>,
     goal: GoalHandle,
     goal_deferral: Arc<GoalDeferral>,
@@ -2296,6 +2357,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             background,
             cancel_rx,
             cancels,
+            forwarder_flush,
             goal,
             history,
             live_model,
@@ -2433,6 +2495,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             return;
         }
         sidecars.after_compaction(assembler, history);
+        forwarder_flush.flushed().await;
         let staged = store.lock().await.as_mut().map(|store| {
             store.stage_run(
                 saved_run,
@@ -3414,6 +3477,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             assembler,
             background,
             background_enabled,
+            forwarder_flush,
             held_wakes,
             history,
             peer,
@@ -3436,6 +3500,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             mut delivery,
             ..
         } = deliveries;
+        forwarder_flush.flushed().await;
         let staged = if let Some(store) = &mut *store.lock().await {
             store.set_mode(&input_mode);
             store.set_reasoning(&input_reasoning.0, input_reasoning.1);

@@ -37,10 +37,10 @@ use super::{
     cancel_session_run, fork_session, goal_kickoff_input, hold_siblings, kept, lock_selected,
     picking_mode, restored, running_prompt, stored_plan, user_title,
 };
+#[cfg(test)]
+use super::{ForwardHold, IdleWatch, PickHold};
 #[cfg(debug_assertions)]
 use super::{HeldRewinds, SessionSwaps, TEST_SUPPORT_MODEL, Unbound, detached_queue};
-#[cfg(test)]
-use super::{IdleWatch, PickHold};
 use crate::agent::aside::SessionAsides;
 use crate::agent::cache_warming::{WarmStop, WarmerRef};
 use crate::agent::task_runner::WorkflowHostContext;
@@ -209,6 +209,8 @@ pub struct InteractiveHandle {
     pub(super) pick_hold: Arc<PickHold>,
     #[cfg(test)]
     pub(super) idle_watch: Arc<IdleWatch>,
+    #[cfg(test)]
+    pub(super) forward_hold: Arc<ForwardHold>,
     pub task: smol::Task<()>,
 }
 
@@ -1062,6 +1064,8 @@ impl InteractiveHandle {
             pick_hold: Arc::default(),
             #[cfg(test)]
             idle_watch: Arc::default(),
+            #[cfg(test)]
+            forward_hold: Arc::default(),
             task: smol::spawn(async {}),
         }
     }

@@ -564,7 +564,12 @@ impl Project for AgentEvent {
                 finished,
             } => WireEvent::ToolAbandoned {
                 id: id.clone(),
-                reason: *reason,
+                // A v1 reader fails a reason it does not know, and v1 sent a
+                // turn's end as a reset.
+                reason: match reason {
+                    AbandonReason::TurnEnded => AbandonReason::StreamReset,
+                    reason => *reason,
+                },
                 finished: *finished,
             },
             Self::BatchProgress(progress) => WireEvent::BatchProgress(progress.project()),
@@ -1756,6 +1761,18 @@ pub(crate) mod tests {
         let sent = wire_json(&envelope(event));
         let body = &sent["envelope"]["event"]["body"];
         assert_eq!(body.pointer(pointer), Some(&expected), "{body}");
+    }
+
+    #[test_case(AbandonReason::StreamReset, "stream_reset" ; "a_reset_response")]
+    #[test_case(AbandonReason::NotClaimed, "not_claimed" ; "an_unclaimed_call")]
+    #[test_case(AbandonReason::TurnEnded, "stream_reset" ; "an_ended_turn_as_v1_sent_it")]
+    fn an_abandonment_names_a_reason_v1_readers_know(reason: AbandonReason, sent_as: &str) {
+        let sent = wire_json(&envelope(AgentEvent::ToolAbandoned {
+            id: TOOL_ID.to_owned(),
+            reason,
+            finished: true,
+        }));
+        assert_eq!(sent["envelope"]["event"]["body"]["reason"], json!(sent_as));
     }
 
     #[test]

@@ -1984,7 +1984,7 @@ mod tests {
     use caudra_agent::headless::SavedRun;
     use caudra_agent::permissions::{EngineFlag, PermissionAdvisory, PermissionRequest};
 
-    use caudra_agent::session::{SessionEvents, SessionGoal, SessionReadResources};
+    use caudra_agent::session::{EnvelopeSender, SessionEvents, SessionGoal, SessionReadResources};
     use caudra_agent::tools::test_support::stub_ctx;
     use caudra_agent::tools::{QUESTION_TOOL_NAME, ToolEffect, VIEW_IMAGE_TOOL_NAME, native};
     use caudra_agent::types::{
@@ -2100,6 +2100,7 @@ mod tests {
     const STAGE_OVER: &str = "over";
     const UNSAID: &str = "-";
     const STATUS: &str = "status";
+    const CARD: &str = "card";
     /// What [`lifecycle`] reads of a call's `_meta.caudra`.
     const LIFECYCLE_FIELDS: [&str; 4] = [
         structured::PROVENANCE,
@@ -2120,6 +2121,12 @@ mod tests {
     const FIRST_MODEL: &str = "anthropic/claude-first";
     const FIRST_REQUEST_INPUT: u64 = 100;
     const SECOND_REQUEST_INPUT: u64 = 40;
+    const THIRD_REQUEST_INPUT: u64 = 7;
+    const REQUEST_INPUTS: [u64; 3] = [
+        FIRST_REQUEST_INPUT,
+        SECOND_REQUEST_INPUT,
+        THIRD_REQUEST_INPUT,
+    ];
     const FIRST_REQUEST_COST: f64 = 0.5;
     const SECOND_REQUEST_COST: f64 = 0.25;
     const USAGE_FIELDS: [&str; 4] = [
@@ -3265,7 +3272,8 @@ mod tests {
     #[test_case(vec![started_early(), adopted(false), finished(ToolOutcome::Ok, RAN_MS), done(DoneReason::EndTurn)] ; "an_early_call_adopted_while_it_ran")]
     #[test_case(vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), adopted(true), done(DoneReason::EndTurn)] ; "an_early_call_adopted_with_revised_arguments")]
     #[test_case(vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), abandoned(AbandonReason::NotClaimed, true), done(DoneReason::EndTurn)] ; "an_early_call_nothing_claimed")]
-    #[test_case(vec![started_early(), abandoned(AbandonReason::StreamReset, false), done(DoneReason::Cancelled)] ; "an_early_call_abandoned_under_an_ended_turn")]
+    #[test_case(vec![started_early(), abandoned(AbandonReason::TurnEnded, false), done(DoneReason::Cancelled)] ; "an_early_call_abandoned_under_an_ended_turn")]
+    #[test_case(vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), abandoned(AbandonReason::TurnEnded, true), done(DoneReason::Cancelled)] ; "an_early_call_done_when_its_turn_ended")]
     #[test_case(vec![started_early(), abandoned(AbandonReason::StreamReset, false), AgentEvent::StreamReset, drafted(), closed(), started(), finished(ToolOutcome::Ok, RAN_MS), done(DoneReason::EndTurn)] ; "an_abandoned_early_call_a_retry_wrote_again")]
     #[test_case(vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), AgentEvent::StreamReset, drafted(), written(Some(DRAFT_TITLE), None, false), adopted(false), done(DoneReason::EndTurn)] ; "a_finished_early_call_a_retry_adopted")]
     #[test_case(vec![AgentEvent::UserExchangeAdmitted { group_id: CaudraId::generate() }, request(usage(FIRST_REQUEST_INPUT), Some(FIRST_REQUEST_COST), FIRST_MODEL), request(usage(SECOND_REQUEST_INPUT), None, REPLY_MODEL), done(DoneReason::EndTurn)] ; "a_turn_of_two_requests")]
@@ -3425,12 +3433,44 @@ mod tests {
         ; "abandoned_then_started_early_again_by_a_retry"
     )]
     #[test_case(
+        vec![started_early(), finished(ToolOutcome::Cancelled, RAN_MS), abandoned(AbandonReason::TurnEnded, false), done(DoneReason::Cancelled)],
+        json!([{"status": "in_progress", "provenance": "early"}, {"status": "failed", "outcome": "cancelled"}, {"status": "failed", "provenance": "abandoned", "abandoned": {"reason": "turn_ended", "finished": false}}])
+        ; "cut_off_by_a_stop_and_left_behind_as_its_turn_ended"
+    )]
+    #[test_case(
+        vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), abandoned(AbandonReason::TurnEnded, true), done(DoneReason::Cancelled)],
+        json!([{"status": "in_progress", "provenance": "early"}, {"status": "completed"}, {"status": "completed", "provenance": "abandoned", "abandoned": {"reason": "turn_ended", "finished": true}}])
+        ; "done_and_left_behind_as_its_turn_ended"
+    )]
+    #[test_case(
         vec![started(), finished(ToolOutcome::Ok, RAN_MS)],
         json!([{"status": "in_progress"}, {"status": "completed"}])
         ; "a_call_its_whole_response_started_says_nothing"
     )]
     fn a_structured_client_follows_an_early_call(events: Vec<AgentEvent>, expected: Value) {
         assert_eq!(lifecycle(&sent_updates(true, events)), expected);
+    }
+
+    /// A retried response draws a call it writes again under an id it already
+    /// started as a draft, not as the run that id had.
+    #[test_case(vec![started_early(), abandoned(AbandonReason::StreamReset, false)] ; "after_its_early_run_was_abandoned")]
+    #[test_case(vec![started_early(), abandoned(AbandonReason::StreamReset, false), AgentEvent::StreamReset] ; "after_a_reset_abandoned_its_early_run")]
+    fn a_redraft_carries_the_hints_of_a_first_draft(before: Vec<AgentEvent>) {
+        let draft = || vec![drafted(), written(Some(DRAFT_TITLE), None, false)];
+        let hints = |updates: &[Value]| -> Vec<Value> {
+            updates
+                .iter()
+                .map(|update| {
+                    let caudra = &update["_meta"][META_NAMESPACE];
+                    json!([caudra.get(structured::STAGE), caudra.get(CARD)])
+                })
+                .collect()
+        };
+        let first = hints(&sent_updates(true, draft()));
+        let again = sent_updates(true, before.into_iter().chain(draft()).collect());
+
+        assert!(first.iter().all(|hint| hint[1].is_object()));
+        assert_eq!(hints(&again[again.len() - first.len()..]), first);
     }
 
     /// The turn of [`STORED_PROMPT`] with the call `events` tell of. Its
@@ -3549,6 +3589,8 @@ mod tests {
     #[test_case(vec![started_early(), adopted(false), finished(ToolOutcome::Ok, RAN_MS)] ; "an_early_call_adopted_while_it_ran")]
     #[test_case(vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), adopted(true)] ; "an_early_call_adopted_with_revised_arguments")]
     #[test_case(vec![started_early(), finished(ToolOutcome::Cancelled, RAN_MS), adopted(false)] ; "an_early_call_cancelled_mid_flight")]
+    #[test_case(vec![started_early(), finished(ToolOutcome::Cancelled, RAN_MS), abandoned(AbandonReason::TurnEnded, false), done(DoneReason::Cancelled)] ; "an_early_call_a_stop_cut_off")]
+    #[test_case(vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), abandoned(AbandonReason::TurnEnded, true), done(DoneReason::Cancelled)] ; "an_early_call_done_when_its_turn_ended")]
     fn a_reloaded_call_ends_as_its_live_updates_left_it(events: Vec<AgentEvent>) {
         let reloaded = reloaded(&events);
 
@@ -3641,6 +3683,110 @@ mod tests {
             (&last["model"], &last["provider"])
         );
         assert!(totals[META_DURATION_MS].is_u64(), "{totals}");
+    }
+
+    /// Sends `events` through the pump, then waits for `frames` to hear the
+    /// end of them.
+    async fn pump_through(
+        event_tx: &EnvelopeSender,
+        frames: &Receiver<Frame>,
+        events: impl IntoIterator<Item = AgentEvent>,
+    ) {
+        let end = AgentEvent::TextDelta {
+            text: END_MARKER.into(),
+        };
+        for event in events.into_iter().chain([end]) {
+            event_tx.send(envelope(event)).unwrap();
+        }
+        while frames.recv_async().await.unwrap().message()["params"]["update"]["content"]["text"]
+            != END_MARKER
+        {}
+    }
+
+    /// A connection that attaches after two requests of a turn, before the
+    /// third, is told each request's spend once: by the totals its replay
+    /// carries when storage held the run, else by `turnUsage`, the first two
+    /// kept for it and the third live. Their sum is the turn's.
+    #[test_case(false, 0, REQUEST_INPUTS.len() ; "before_its_run_is_stored")]
+    #[test_case(true, 1, 0 ; "once_its_run_is_stored")]
+    fn a_connection_attaching_mid_turn_counts_each_request_once(
+        stored_first: bool,
+        totals_sent: usize,
+        usage_sent: usize,
+    ) {
+        smol::block_on(async {
+            let requests = REQUEST_INPUTS
+                .map(|input| request(usage(input), Some(FIRST_REQUEST_COST), REPLY_MODEL));
+            let (event_tx, _, events) = SessionEvents::channel(Default::default());
+            let (opener, opener_frames) = Outbound::channel();
+            opener.structured(true);
+            let outbound = opener.session();
+            let saved = SavedRun::default();
+            outbound.keep_runs(saved.clone());
+            test_pump(events, outbound.clone()).spawn();
+            let [first, second, third] = requests.clone();
+            pump_through(&event_tx, &opener_frames, [first, second]).await;
+
+            let whole_turn: Vec<_> = requests
+                .iter()
+                .cloned()
+                .chain([done(DoneReason::EndTurn)])
+                .collect();
+            let (_temp, replay, through) = if stored_first {
+                let (temp, storage, id) = stored(call_history(&whole_turn), &whole_turn, true);
+                let replay =
+                    replay_stored(&ToolRegistry::default(), &storage, id, temp.path(), false)
+                        .unwrap();
+                saved.begin().stored(ENVELOPE_RUN);
+                (Some(temp), replay, Some(ENVELOPE_RUN))
+            } else {
+                (None, Vec::new(), None)
+            };
+            let (late, late_frames) =
+                Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+            late.structured(true);
+            outbound
+                .attach_snapshot(&late, &SessionId::from(CALLS_SESSION), replay, through)
+                .unwrap();
+            pump_through(
+                &event_tx,
+                &opener_frames,
+                [third, done(DoneReason::EndTurn)],
+            )
+            .await;
+
+            let told: Vec<Value> = late_frames
+                .queue
+                .drain()
+                .map(|frame| frame.message()["params"]["event"].clone())
+                .filter(|event| event.is_object())
+                .collect();
+            let of_type = |kind: &str| {
+                told.iter()
+                    .filter(|event| event["type"] == kind)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(of_type(structured::TURN_TOTALS).len(), totals_sent);
+            assert_eq!(of_type(structured::TURN_USAGE).len(), usage_sent);
+            let live: Vec<Value> = sent(true, requests.to_vec())
+                .into_iter()
+                .map(|frame| frame["params"]["event"].clone())
+                .filter(|event| event["type"] == structured::TURN_USAGE)
+                .collect();
+            for field in USAGE_FIELDS {
+                let sum = |events: &[&Value]| -> u64 {
+                    events
+                        .iter()
+                        .map(|event| event["usage"][field].as_u64().unwrap())
+                        .sum()
+                };
+                assert_eq!(
+                    sum(&of_type(structured::TURN_TOTALS)) + sum(&of_type(structured::TURN_USAGE)),
+                    sum(&live.iter().collect::<Vec<_>>()),
+                    "{field}"
+                );
+            }
+        });
     }
 
     /// Every line a plain client is replayed, compared as text with what it

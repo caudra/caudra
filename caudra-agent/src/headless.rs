@@ -2857,6 +2857,49 @@ impl RunEndHold {
     }
 }
 
+/// Asks the event forwarder to record every envelope sent before the ask,
+/// so a run is staged for storage only with everything it said, the spend
+/// of each of its requests and its end among them.
+struct ForwarderFlush(Sender<Sender<()>>);
+
+impl ForwarderFlush {
+    fn channel() -> (Self, Receiver<Sender<()>>) {
+        let (asks, asked) = flume::unbounded();
+        (Self(asks), asked)
+    }
+
+    /// Waits until the forwarder recorded every envelope sent before this
+    /// call, or at once when it is gone.
+    async fn flushed(&self) {
+        let (ack, acked) = flume::bounded(1);
+        if self.0.send(ack).is_ok() {
+            let _ = acked.recv_async().await;
+        }
+    }
+}
+
+/// Holds the event forwarder back from every envelope until the loop next
+/// asks it to record them, so a test sees a run saved while its forwarder is
+/// behind.
+#[cfg(test)]
+#[derive(Default)]
+struct ForwardHold(AtomicBool);
+
+#[cfg(test)]
+impl ForwardHold {
+    fn arm(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    fn held(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn release(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
 /// Resolves once `goal`'s wait on an outside change is over, never while it
 /// is not waiting or already over.
 async fn goal_wait_over(goal: &GoalHandle) {
@@ -5260,9 +5303,10 @@ mod tests {
         OTHER_GOAL, PAUSING, PERMISSION_COMMAND, PERMISSION_REQUEST_ID, PERMISSION_TOOL,
         PLAN_ANNOUNCED, PLAN_FILE, PLAN_TEXT, PLAN_WRITE_CALL, PLANNING_PROMPT, PROMPT,
         REFUSAL_NOTICED, RETRY_UNREPORTED, STOP_FAILURE_UNREPORTED, STOP_LATCH_IGNORED, WATCHER,
-        WORKFLOW_NAME, answered, arm, barrier, child, displayed, ended, fired_on, firing, load,
-        message_body, notice, pending_permission, permission_manager, prompt, served,
-        served_beside, session_id, store_in, stored, within, write_script,
+        WORKFLOW_NAME, WorkflowSession, answered, arm, barrier, child, displayed, ended, fired_on,
+        firing, load, message_body, notice, pending_permission, permission_manager, prompt,
+        run_turn, served, served_beside, session_id, shutdown_interactive, store_in, stored,
+        text_answer, unoffered_call, within, write_script,
     };
     use crate::permissions::{PermissionAnswer, PermissionLifetime, PermissionRequest};
     use crate::prompt::ResolvedSlots;
@@ -5291,6 +5335,14 @@ mod tests {
     const AT_SOURCE_COST: f64 = 4.0;
 
     const FENCED_RUN: u64 = 7;
+
+    const REQUEST_TOKENS: u64 = 100;
+
+    /// The unoffered call, then the answer.
+    const REQUESTS_MADE: usize = 2;
+
+    const RUN_STORED_WHOLE: &str =
+        "a stored run must hold the spend of every request it made, and its end";
 
     const QUEUED_PROMPT: &str = "queued while a controller held it";
 
@@ -6146,6 +6198,60 @@ mod tests {
         let (revision, run) = saved.snapshot();
         assert_eq!(revision % 2, 0);
         assert_eq!(run, None);
+    }
+
+    /// The forwarder records nothing of the run until the loop stages it, so
+    /// only a loop that waits for the forwarder stores the run's spend.
+    #[test]
+    fn a_run_is_stored_with_every_request_its_forwarder_was_behind_on() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (responses, answers) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(answers);
+            for mut response in [unoffered_call(), text_answer()] {
+                response.usage = TokenUsage {
+                    input: REQUEST_TOKENS,
+                    output: REQUEST_TOKENS,
+                    ..TokenUsage::default()
+                };
+                responses.send(response).unwrap();
+            }
+            let handle = session.spawn(false).await;
+            let prompt_id = CaudraId::generate();
+            handle.forward_hold.arm();
+
+            handle
+                .queue
+                .prompt(AgentInput {
+                    message_id: Some(prompt_id),
+                    ..prompt(PROMPT)
+                })
+                .unwrap();
+            let (run_id, events) = within(RUN_STORED_WHOLE, run_turn(&handle.event_rx)).await;
+            let fence = handle.saved_run.snapshot().1;
+            let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
+            shutdown_interactive(handle).await;
+
+            let requests: Vec<&TokenUsage> = events
+                .iter()
+                .filter_map(|event| match event {
+                    AgentEvent::TurnComplete(turn) => Some(&turn.usage),
+                    _ => None,
+                })
+                .collect();
+            let totals = &stored.turn_totals()[&prompt_id];
+            assert_eq!(fence, Some(run_id), "{RUN_STORED_WHOLE}");
+            assert_eq!(requests.len(), REQUESTS_MADE, "{RUN_STORED_WHOLE}");
+            assert_eq!(
+                (totals.input_tokens, totals.output_tokens),
+                (
+                    requests.iter().map(|usage| usage.input).sum(),
+                    requests.iter().map(|usage| usage.output).sum()
+                ),
+                "{RUN_STORED_WHOLE}"
+            );
+            assert!(totals.duration_ms.is_some(), "{RUN_STORED_WHOLE}");
+        });
     }
 
     /// Who queued a prompt is never saved, so a restored prompt has no

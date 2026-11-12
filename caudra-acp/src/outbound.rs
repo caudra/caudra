@@ -1353,15 +1353,39 @@ impl Outbound {
         subagent: Option<&str>,
         wanted: impl Fn(ConnectionId, &Member) -> bool,
     ) {
-        let Some(line) = frame(session_notification(sid, update, meta)) else {
-            return;
+        if let Some(line) = frame(session_notification(sid, update, meta)) {
+            self.send_line_of_run(sid, run, &line, subagent, wanted);
+        }
+    }
+
+    /// Sends the extension notification `method` of session run `run` as
+    /// [`Self::run_update`] sends that run's output: it skips the connections
+    /// whose replay held the run, waits behind a replay being read, and is
+    /// kept for those that attach before storage holds the run.
+    pub(crate) fn run_notice(&self, sid: &SessionId, run: u64, method: &str, params: Value) {
+        let notice = Notification {
+            method: Arc::from(method),
+            params: Some(params),
         };
+        if let Some(line) = frame(notice) {
+            self.send_line_of_run(sid, Some(run), &line, None, |_, member| member.missed(run));
+        }
+    }
+
+    fn send_line_of_run(
+        &self,
+        sid: &SessionId,
+        run: Option<u64>,
+        line: &Line,
+        subagent: Option<&str>,
+        wanted: impl Fn(ConnectionId, &Member) -> bool,
+    ) {
         let mut audience = locked(&self.0);
         if let Some(run) = run {
-            audience.keep(run, &line);
+            audience.keep(run, line);
         }
         let replayed = run.is_some() && audience.buffer.is_some();
-        let unshown = audience.deliver_transcript(&line, replayed, subagent, wanted);
+        let unshown = audience.deliver_transcript(line, replayed, subagent, wanted);
         audience.tell_unshown(sid, &unshown);
     }
 
@@ -2615,6 +2639,104 @@ mod tests {
 
         let audience = locked(&session.0);
         assert!(audience.buffer.as_ref().unwrap().entries.is_empty());
+    }
+
+    /// When a request's usage is sent, against the load of a connection.
+    #[derive(Clone, Copy, PartialEq)]
+    enum UsageSent {
+        BeforeTheLoad,
+        WhileTheLoadReads,
+        AfterTheLoad,
+    }
+
+    /// The event type or the text of each frame `frames` holds.
+    fn events_and_texts(frames: &Receiver<Frame>) -> Vec<String> {
+        frames
+            .drain()
+            .map(|frame| {
+                let message = frame.message();
+                let params = &message["params"];
+                let event = params["event"]["type"].as_str();
+                let text = params["update"]["content"]["text"].as_str();
+                event.or(text).expect("an event or a text").to_owned()
+            })
+            .collect()
+    }
+
+    /// A request's `turnUsage` reaches a loading connection exactly once:
+    /// in the replayed `turnTotals` when its replay held the run, else live
+    /// or from what the session kept of the run, after the replay. A
+    /// connection loading again holds what arrives meanwhile as it does the
+    /// run's other frames.
+    #[test_case(UsageSent::BeforeTheLoad, true, false ; "sent_before_a_load_that_held_its_run")]
+    #[test_case(UsageSent::WhileTheLoadReads, true, false ; "sent_while_a_load_that_held_its_run_reads")]
+    #[test_case(UsageSent::AfterTheLoad, true, false ; "sent_after_a_load_that_held_its_run")]
+    #[test_case(UsageSent::BeforeTheLoad, false, false ; "sent_before_a_load_without_its_run")]
+    #[test_case(UsageSent::WhileTheLoadReads, false, false ; "sent_while_a_load_without_its_run_reads")]
+    #[test_case(UsageSent::AfterTheLoad, false, false ; "sent_after_a_load_without_its_run")]
+    #[test_case(UsageSent::WhileTheLoadReads, true, true ; "sent_while_a_reload_that_held_its_run_reads")]
+    #[test_case(UsageSent::AfterTheLoad, true, true ; "sent_after_a_reload_that_held_its_run")]
+    #[test_case(UsageSent::WhileTheLoadReads, false, true ; "sent_while_a_reload_without_its_run_reads")]
+    #[test_case(UsageSent::AfterTheLoad, false, true ; "sent_after_a_reload_without_its_run")]
+    fn a_requests_usage_reaches_a_loading_connection_once(
+        sent: UsageSent,
+        stored: bool,
+        reload: bool,
+    ) {
+        let (_, opener, opener_frames) = connection(&AskCaps::default());
+        opener.structured(true);
+        let session = opener.session();
+        let saved = SavedRun::default();
+        session.keep_runs(saved.clone());
+        let (loader, frames) = if reload {
+            (opener, opener_frames)
+        } else {
+            let (_, late, late_frames) = connection(&AskCaps::default());
+            late.structured(true);
+            (late, late_frames)
+        };
+        let send_usage = || {
+            let usage = json!({ "sessionId": sid(), "runId": RUN, "event": { "type": structured::TURN_USAGE } });
+            session.run_notice(&sid(), RUN, structured::EVENT_METHOD, usage);
+        };
+        let store = || {
+            if stored {
+                saved.begin().stored(RUN);
+            }
+        };
+        let mut replay = chunk(STORED);
+        if stored {
+            let totals = json!({ "type": structured::TURN_TOTALS });
+            assert!(structured::carry_turn_totals(&mut replay, &totals));
+        }
+        let through = Some(if stored { RUN } else { RUN - 1 });
+
+        if sent == UsageSent::BeforeTheLoad {
+            send_usage();
+        }
+        if sent != UsageSent::WhileTheLoadReads {
+            store();
+        }
+        let mut reading = session.begin_replay();
+        reading.pause(&loader, 0);
+        if sent == UsageSent::WhileTheLoadReads {
+            send_usage();
+            store();
+        }
+        reading
+            .attach(&loader, &sid(), vec![replay], through)
+            .unwrap();
+        drop(reading);
+        if sent == UsageSent::AfterTheLoad {
+            send_usage();
+        }
+
+        let counted = if stored {
+            structured::TURN_TOTALS
+        } else {
+            structured::TURN_USAGE
+        };
+        assert_eq!(events_and_texts(&frames), [STORED, counted]);
     }
 
     /// When storage holds the run [`CHILD_FRAMES`] are sent in.

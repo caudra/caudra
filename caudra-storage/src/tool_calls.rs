@@ -26,14 +26,18 @@ pub enum AbandonReason {
     StreamReset,
     /// The response arrived whole and nothing in it took the run.
     NotClaimed,
+    /// The turn ended, stopped or failed, before the response that asked for
+    /// it was whole.
+    TurnEnded,
 }
 
 /// How an abandoned run was left.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Abandonment {
     pub reason: AbandonReason,
-    /// Whether it had answered, so its effects are in place. A run still
-    /// going was cancelled.
+    /// Whether it ended without being cancelled. A run that errored, timed
+    /// out or was denied counts, and may have left partial effects or none.
+    /// A run still going, or one the turn's stop cut off, was cancelled.
     pub finished: bool,
 }
 
@@ -82,6 +86,8 @@ mod tests {
         r#"{"duration_ms":2,"outcome":"ok","provenance":"adopted","revised":true}"#;
     const ABANDONED: &str =
         r#"{"provenance":"abandoned","abandoned":{"reason":"stream_reset","finished":false}}"#;
+    const ENDED_WITH_ITS_TURN: &str =
+        r#"{"provenance":"abandoned","abandoned":{"reason":"turn_ended","finished":true}}"#;
 
     fn started() -> ToolCallRecord {
         ToolCallRecord {
@@ -100,18 +106,16 @@ mod tests {
         record
     }
 
-    fn abandoned() -> ToolCallRecord {
+    fn abandoned(reason: AbandonReason, finished: bool) -> ToolCallRecord {
         let mut record = started();
-        record.abandon(Abandonment {
-            reason: AbandonReason::StreamReset,
-            finished: false,
-        });
+        record.abandon(Abandonment { reason, finished });
         record
     }
 
     #[test_case(ToolCallRecord::default(), NOTHING_RECORDED ; "nothing_recorded")]
     #[test_case(adopted(), ADOPTED ; "an_adopted_call_with_revised_arguments")]
-    #[test_case(abandoned(), ABANDONED ; "a_call_abandoned_mid_flight")]
+    #[test_case(abandoned(AbandonReason::StreamReset, false), ABANDONED ; "a_call_abandoned_mid_flight")]
+    #[test_case(abandoned(AbandonReason::TurnEnded, true), ENDED_WITH_ITS_TURN ; "a_finished_call_its_turn_ended_under")]
     fn a_record_is_stored_as_the_json_it_reads_back(record: ToolCallRecord, stored: &str) {
         assert_eq!(serde_json::to_string(&record).unwrap(), stored);
         assert_eq!(

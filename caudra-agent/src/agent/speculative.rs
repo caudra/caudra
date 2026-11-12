@@ -20,6 +20,7 @@ use crate::types::{
     ToolOutput, ToolStartEvent,
 };
 use caudra_providers::{ContentBlock, Message, Role, StreamResponse, ToolNameAliases};
+use caudra_storage::tool_ledger::ToolOutcome;
 
 const PANICKED: &str = "internal error: tool panicked";
 const CANCELLED_EFFECTS: &str = "Tool execution was cancelled. Effects applied before cancellation may remain; do not blindly repeat this call.";
@@ -76,6 +77,14 @@ struct Run {
 impl Run {
     fn finished(&self) -> bool {
         self.result.get().is_some()
+    }
+
+    /// Whether it ran to its end, so its effects are in place. An answer
+    /// its turn's stop gave it says only that it was cut off.
+    fn ran_out(&self) -> bool {
+        self.result
+            .get()
+            .is_some_and(|done| done.outcome() != ToolOutcome::Cancelled)
     }
 
     fn started(&self) -> Option<ToolStartEvent> {
@@ -755,7 +764,7 @@ impl SpeculativeRuns {
             let mut progress = progress(&run.progress);
             let finished = run.finished();
             if !finished {
-                self.announce(run, &mut progress);
+                self.announce(run, &mut progress, AbandonReason::StreamReset);
             }
             finished
         });
@@ -763,10 +772,11 @@ impl SpeculativeRuns {
 
     /// [`Self::abandon_unfinished`] once no dispatch is left to claim
     /// anything, so what already answered is reported as left behind too.
-    pub fn abandon(&self) {
+    /// `unsettled` is why, when the response asking for them was not whole.
+    pub fn abandon(&self, unsettled: AbandonReason) {
         self.lock().retain(|run| {
             let mut progress = progress(&run.progress);
-            self.announce(run, &mut progress);
+            self.announce(run, &mut progress, unsettled);
             run.finished()
         });
     }
@@ -775,11 +785,10 @@ impl SpeculativeRuns {
     /// top-level call by its own event, a batch child on the row its batch
     /// drew for it. `progress` is the run's own, held, so nothing the run
     /// says of itself lands between what was read here and what is sent.
-    fn announce(&self, run: &Run, progress: &mut Progress) {
+    fn announce(&self, run: &Run, progress: &mut Progress, unsettled: AbandonReason) {
         if mem::replace(&mut progress.abandoned, true) {
             return;
         }
-        let finished = run.finished();
         let child = run
             .parent
             .as_deref()
@@ -787,12 +796,12 @@ impl SpeculativeRuns {
         let Some((parent, index)) = child else {
             let reason = match self.settled.load(Ordering::Acquire) {
                 true => AbandonReason::NotClaimed,
-                false => AbandonReason::StreamReset,
+                false => unsettled,
             };
             self.ctx.event_tx.try_send(AgentEvent::ToolAbandoned {
                 id: run.id.clone(),
                 reason,
-                finished,
+                finished: run.ran_out(),
             });
             return;
         };
@@ -836,7 +845,7 @@ impl SpeculativeRuns {
         for run in &runs {
             let answered = {
                 let mut progress = progress(&run.progress);
-                self.announce(run, &mut progress);
+                self.announce(run, &mut progress, AbandonReason::StreamReset);
                 run.result.get()
             };
             let Some(done) = answered else {
@@ -2276,7 +2285,7 @@ mod tests {
         });
     }
 
-    #[test_case(false, AbandonReason::StreamReset ; "its_response_was_thrown_away")]
+    #[test_case(false, AbandonReason::TurnEnded ; "its_turn_ended_before_the_response_was_whole")]
     #[test_case(true, AbandonReason::NotClaimed ; "its_response_arrived_whole")]
     fn a_finished_run_nothing_claims_is_abandoned_once(whole: bool, reason: AbandonReason) {
         smol::block_on(async {
@@ -2287,7 +2296,7 @@ mod tests {
             if whole {
                 runs.settle();
             }
-            runs.abandon();
+            runs.abandon(AbandonReason::TurnEnded);
             assert!(runs.drain_report().is_some());
             assert_eq!(
                 steps(&received),
@@ -2297,6 +2306,37 @@ mod tests {
                     Step::Abandoned {
                         reason,
                         finished: true,
+                    },
+                ]
+            );
+        });
+    }
+
+    /// The answer a stop gives a running call comes before the turn leaves
+    /// it behind, and still says it never finished.
+    #[test]
+    fn a_call_a_stop_cut_off_is_abandoned_unfinished() {
+        smol::block_on(async {
+            let (mut ctx, received) = watched();
+            let (cancel, token) = CancelToken::new();
+            ctx.cancel = token;
+            let (running, _release) = gated(&mut ctx);
+            let runs = SpeculativeRuns::new(&ctx, None);
+            runs.ready(BATCH_ID, PARK, Value::Null);
+            running.recv_async().await.unwrap();
+            cancel.cancel();
+            runs.settled().await;
+            runs.abandon(AbandonReason::TurnEnded);
+            assert_eq!(
+                steps(&received),
+                [
+                    Step::Start { early: true },
+                    Step::Done {
+                        outcome: Some(ToolOutcome::Cancelled)
+                    },
+                    Step::Abandoned {
+                        reason: AbandonReason::TurnEnded,
+                        finished: false,
                     },
                 ]
             );
