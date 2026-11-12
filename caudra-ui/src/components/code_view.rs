@@ -6824,6 +6824,8 @@ mod tests {
             annotation: None,
             refused: false,
             accounting: Default::default(),
+            provenance: None,
+            revised: false,
         }
     }
 
@@ -7044,6 +7046,8 @@ mod tests {
             annotation: None,
             refused: false,
             accounting: Default::default(),
+            provenance: None,
+            revised: false,
         }
     }
 

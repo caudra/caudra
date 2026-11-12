@@ -1,0 +1,123 @@
+//! How one tool call went, kept beside its stored output so a reload draws
+//! its row the way the live session did.
+
+use serde::{Deserialize, Serialize};
+
+use crate::tool_ledger::ToolOutcome;
+
+/// Where a call that ran before its response was whole ended up. A call with
+/// none started once the response carrying it had arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Provenance {
+    /// It started while its response was still being written.
+    Early,
+    /// The dispatch of the finished response took the run over.
+    Adopted,
+    /// No dispatch will ever claim the run.
+    Abandoned,
+}
+
+/// Why no dispatch claimed a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AbandonReason {
+    /// The response that asked for it was thrown away before it was whole.
+    StreamReset,
+    /// The response arrived whole and nothing in it took the run.
+    NotClaimed,
+}
+
+/// How an abandoned run was left.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Abandonment {
+    pub reason: AbandonReason,
+    /// Whether it had answered, so its effects are in place. A run still
+    /// going was cancelled.
+    pub finished: bool,
+}
+
+/// What a call's row shows beyond its output. Every field is absent from a
+/// session stored before the record existed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<ToolOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Provenance>,
+    /// The provider changed the arguments after the run was admitted, and the
+    /// result belongs to the arguments that ran.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revised: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abandoned: Option<Abandonment>,
+}
+
+impl ToolCallRecord {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn adopt(&mut self, revised: bool) {
+        self.provenance = Some(Provenance::Adopted);
+        self.revised = revised;
+    }
+
+    pub fn abandon(&mut self, abandonment: Abandonment) {
+        self.provenance = Some(Provenance::Abandoned);
+        self.abandoned = Some(abandonment);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    const NOTHING_RECORDED: &str = "{}";
+    const ADOPTED: &str =
+        r#"{"duration_ms":2,"outcome":"ok","provenance":"adopted","revised":true}"#;
+    const ABANDONED: &str =
+        r#"{"provenance":"abandoned","abandoned":{"reason":"stream_reset","finished":false}}"#;
+
+    fn started() -> ToolCallRecord {
+        ToolCallRecord {
+            provenance: Some(Provenance::Early),
+            ..ToolCallRecord::default()
+        }
+    }
+
+    fn adopted() -> ToolCallRecord {
+        let mut record = ToolCallRecord {
+            duration_ms: Some(2),
+            outcome: Some(ToolOutcome::Ok),
+            ..started()
+        };
+        record.adopt(true);
+        record
+    }
+
+    fn abandoned() -> ToolCallRecord {
+        let mut record = started();
+        record.abandon(Abandonment {
+            reason: AbandonReason::StreamReset,
+            finished: false,
+        });
+        record
+    }
+
+    #[test_case(ToolCallRecord::default(), NOTHING_RECORDED ; "nothing_recorded")]
+    #[test_case(adopted(), ADOPTED ; "an_adopted_call_with_revised_arguments")]
+    #[test_case(abandoned(), ABANDONED ; "a_call_abandoned_mid_flight")]
+    fn a_record_is_stored_as_the_json_it_reads_back(record: ToolCallRecord, stored: &str) {
+        assert_eq!(serde_json::to_string(&record).unwrap(), stored);
+        assert_eq!(
+            serde_json::from_str::<ToolCallRecord>(stored).unwrap(),
+            record
+        );
+        assert_eq!(record.is_empty(), stored == NOTHING_RECORDED);
+    }
+}

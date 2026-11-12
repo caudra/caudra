@@ -15,6 +15,7 @@ use caudra_storage::sessions::{
     StoredSubagentTaskSpec,
 };
 use caudra_storage::tool_outputs::ToolOutputId;
+use caudra_storage::turn_totals::TurnTotals;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{StateDir, StorageError};
 use caudra_workspace::{LocalDocumentRef, WorkspaceSession};
@@ -385,15 +386,47 @@ fn fork_history(
             rebase_history(items)
         }
     };
+    let prompts = prompt_groups(&active);
     let history = copy(active)?;
+    let turn_totals = prompts
+        .iter()
+        .zip(prompt_groups(&history))
+        .filter_map(|(kept, prompt)| Some((prompt, source.turn_totals().get(kept)?.clone())))
+        .collect();
     let subagent_histories = tasks
         .histories(source)
         .map(|(task_id, items)| {
             copy(items.as_ref().clone()).map(|history| (task_id.clone(), history))
         })
         .collect::<Result<HashMap<_, _>, _>>()?;
-    save_fork(storage, source, &target, &history, subagent_histories)?;
+    save_fork(
+        storage,
+        source,
+        &target,
+        &history,
+        subagent_histories,
+        turn_totals,
+    )?;
     Ok(history)
+}
+
+/// The group of each prompt `items` hold, in order, which a copy that
+/// rebases the items keeps in the same order under new ids.
+fn prompt_groups(items: &[HistoryItem]) -> Vec<CaudraId> {
+    let mut groups = Vec::new();
+    for item in items {
+        if matches!(
+            item.kind,
+            HistoryItemKind::User {
+                origin: UserOrigin::Turn,
+                ..
+            }
+        ) && groups.last() != Some(&item.group_id)
+        {
+            groups.push(item.group_id);
+        }
+    }
+    groups
 }
 
 fn ensure_fork_target_available(
@@ -452,6 +485,7 @@ fn save_fork(
     target: &ForkTarget<'_>,
     history: &[HistoryItem],
     subagent_histories: HashMap<String, Vec<HistoryItem>>,
+    turn_totals: HashMap<CaudraId, TurnTotals>,
 ) -> Result<(), SessionForkError> {
     let mut fork = target.workspace_binding.map_or_else(
         || StoredSession::new(&source.model, target.cwd),
@@ -481,6 +515,9 @@ fn save_fork(
         fork.meta.input_draft_images = draft.images.iter().map(StoredImage::from).collect();
     }
     fork.replace_messages(history.to_vec());
+    for (prompt, totals) in turn_totals {
+        fork.set_turn_totals(prompt, totals);
+    }
     fork.set_title(
         next_fork_title(storage, source)
             .map_err(|error| SessionForkError::Number(Box::new(error)))?,
@@ -522,6 +559,9 @@ fn save_fork(
             .collect(),
     );
     for tool_id in stored_tool_ids {
+        if let Some(record) = source.tool_records().get(&tool_id) {
+            fork.amend_tool_record(&tool_id, |kept| kept.clone_from(record));
+        }
         if let Some(output) = source.tool_outputs().get(&tool_id) {
             fork.insert_tool_output(tool_id, output.as_ref().clone());
         }
@@ -783,6 +823,10 @@ mod tests {
     const FORK_HISTORY: &str = "history retained without source authority";
     const FORK_REPLY: &str = "the reply the fork keeps";
     const LATER_PROMPT: &str = "the prompt the fork leaves out";
+    const TURN_TOKENS: u64 = 12;
+    const TURN_COST_USD: f64 = 0.75;
+    const TURN_DURATION_MS: u64 = 900;
+    const TURN_PROVIDER: &str = "provider";
     const SOURCE_PLAN: &str = "/source/plan.md";
     const FORK_LEVEL: &str = "high";
     const PHRASE_TASK: &str = "happy-cute-tick";
@@ -1088,6 +1132,7 @@ mod tests {
             &target(&target_id),
             &history,
             HashMap::from([(PHRASE_TASK.into(), compacted)]),
+            HashMap::new(),
         )
         .unwrap();
 
@@ -1140,6 +1185,7 @@ mod tests {
             &target(&target_id),
             &forked,
             HashMap::new(),
+            HashMap::new(),
         )
         .unwrap();
 
@@ -1175,6 +1221,7 @@ mod tests {
             &target(&target_id),
             &history,
             HashMap::new(),
+            HashMap::new(),
         );
 
         assert!(matches!(result, Err(SessionForkError::Save { .. })));
@@ -1185,9 +1232,10 @@ mod tests {
         ));
     }
 
-    #[test_case(false; "direct")]
-    #[test_case(true; "batch")]
-    fn fork_preserves_selected_task_version_stream(batch: bool) {
+    #[test_case(false, false; "direct")]
+    #[test_case(true, false; "batch")]
+    #[test_case(false, true; "direct_adopted_with_revised_arguments")]
+    fn fork_preserves_selected_task_version_stream(batch: bool, revised: bool) {
         const ROOT_CALL: &str = "root-launch";
         const SELECTED: &str = "selected earlier history";
         const LATEST: &str = "latest must not replace selected";
@@ -1205,6 +1253,7 @@ mod tests {
             output
         };
         source.insert_tool_output(ROOT_CALL.into(), output);
+        source.amend_tool_record(ROOT_CALL, |record| record.adopt(revised));
         source.set_subagent_history(
             PHRASE_TASK.into(),
             History::new(vec![Message::user(LATEST.into())]).into_items(),
@@ -1224,6 +1273,7 @@ mod tests {
             &target(&target_id),
             &history,
             HashMap::from([(PHRASE_TASK.into(), selected.clone())]),
+            HashMap::new(),
         )
         .unwrap();
 
@@ -1232,6 +1282,7 @@ mod tests {
             restored.tool_outputs().get(call_id).map(Arc::as_ref)
         });
         assert_eq!(versions[PHRASE_TASK], TASK_CALL);
+        assert_eq!(restored.tool_records(), source.tool_records());
         assert_eq!(restored.subagent_messages()[TASK_CALL].as_ref(), &selected);
         assert!(restored.subagent_task_specs()[TASK_CALL].is_version());
         assert_eq!(
@@ -1282,6 +1333,7 @@ mod tests {
             &target(&target_id),
             &history,
             HashMap::from([("task-1".into(), subagent.clone())]),
+            HashMap::new(),
         )
         .unwrap();
 
@@ -1454,6 +1506,66 @@ mod tests {
             assert!(matches!(result, Err(SessionForkError::UnknownPrompt(id)) if id == message));
             assert!(fork.is_err());
         }
+    }
+
+    fn turn_spend(cost_usd: Option<f64>) -> TurnTotals {
+        TurnTotals {
+            input_tokens: TURN_TOKENS,
+            output_tokens: TURN_TOKENS,
+            cache_creation_input_tokens: TURN_TOKENS,
+            cache_read_input_tokens: TURN_TOKENS,
+            cost_usd,
+            model: MODEL_SPEC.into(),
+            provider: TURN_PROVIDER.into(),
+            duration_ms: Some(TURN_DURATION_MS),
+        }
+    }
+
+    /// A fork keeps the totals of the turns it copies, under the prompts it
+    /// copies them as, and none of the turn it leaves behind.
+    #[test_case(false; "rebased")]
+    #[test_case(true; "keeping_item_ids")]
+    fn a_fork_keeps_the_totals_of_the_turns_it_copies(keeps_item_ids: bool) {
+        let temp = TempDir::new().unwrap();
+        let storage = storage(&temp);
+        let mut source = StoredSession::new(MODEL_SPEC, CWD);
+        source.replace_messages(
+            History::new(vec![
+                Message::user(FORK_HISTORY.into()),
+                Message::user(LATER_PROMPT.into()),
+            ])
+            .into_items(),
+        );
+        let [copied, later] = prompt_groups(source.messages())[..] else {
+            panic!("the source holds two prompts");
+        };
+        source.set_turn_totals(copied, turn_spend(Some(TURN_COST_USD)));
+        source.set_turn_totals(later, turn_spend(None));
+        let target_id = SessionRef::generate();
+
+        fork_stored_session_before(
+            &storage,
+            &source,
+            ForkTarget {
+                start: ForkStart {
+                    keeps_item_ids,
+                    ..ForkStart::default()
+                },
+                ..target(&target_id)
+            },
+            later,
+        )
+        .unwrap();
+
+        let fork = crate::open_stored_session(target_id.id(), &storage).unwrap();
+        let [prompt] = prompt_groups(fork.messages())[..] else {
+            panic!("the fork holds the prompt before the one it was forked at");
+        };
+        assert_eq!(
+            fork.turn_totals(),
+            &HashMap::from([(prompt, turn_spend(Some(TURN_COST_USD)))])
+        );
+        assert_eq!(prompt == copied, keeps_item_ids);
     }
 
     #[test]

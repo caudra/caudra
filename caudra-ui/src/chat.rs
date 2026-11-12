@@ -369,6 +369,10 @@ impl Chat {
             | AgentEvent::TokenCalibration(_)
             | AgentEvent::Learned(_)
             | AgentEvent::LearnerActivity(_) => {}
+            // The card of an early call already shows all this changes: a
+            // takeover keeps its clock and result, and a stream reset settles
+            // whatever was still running as cancelled.
+            AgentEvent::ToolAdopted { .. } | AgentEvent::ToolAbandoned { .. } => {}
             AgentEvent::GoalEvaluating { .. }
             | AgentEvent::GoalSkipped { .. }
             | AgentEvent::GoalEvaluation { .. }
@@ -1251,6 +1255,7 @@ impl Chat {
             input: None,
             raw_input: None,
             output: Some(ToolOutput::WorkflowRun(Box::new(card))),
+            early: false,
         });
     }
 
@@ -2116,6 +2121,7 @@ mod tests {
             raw_input: None,
             output: None,
             render_header: None,
+            early: false,
         }))
     }
 
@@ -2335,6 +2341,8 @@ mod tests {
                     annotation: None,
                     refused: false,
                     accounting: Default::default(),
+                    provenance: None,
+                    revised: false,
                 })
                 .collect(),
             text: String::new(),
@@ -2600,6 +2608,8 @@ mod tests {
             model_suffix: None,
             refused: false,
             accounting: Default::default(),
+            provenance: None,
+            revised: false,
         };
         for index in [1, 0] {
             let event = || {
@@ -3073,6 +3083,8 @@ mod tests {
                     model_suffix: None,
                     refused: false,
                     accounting: Default::default(),
+                    provenance: None,
+                    revised: false,
                 }],
                 text: RETRIEVED_TEXT.into(),
             };

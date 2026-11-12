@@ -42,8 +42,9 @@ use crate::permissions::PermissionRequest;
 use crate::tools::native::plan::PlanWriteResult;
 use crate::tools::{ToolEffect, ToolFailure};
 use crate::types::{
-    Answerer, BatchToolStatus, PatchedFile, QuestionEvent, QuestionOption, SnapshotSpan, TaskCard,
-    TaskProvenance, TodoItem, ToolInput, WorkflowProvenance,
+    AbandonReason, Answerer, BatchToolStatus, PatchedFile, Provenance, QuestionEvent,
+    QuestionOption, SnapshotSpan, TaskCard, TaskProvenance, TodoItem, ToolInput,
+    WorkflowProvenance,
 };
 
 pub trait Project {
@@ -159,6 +160,8 @@ carried!(
     ToolOutcome,
     ToolFailure,
     BatchToolStatus,
+    Provenance,
+    AbandonReason,
     SnapshotSpan,
     CodeCallStatus,
     CodeOutcome,

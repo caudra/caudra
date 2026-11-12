@@ -9,9 +9,112 @@ use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workspace::{WorkspacePath, WorkspaceSession};
 
 use crate::ToolOutput;
+use crate::types::{Abandonment, AgentEvent, Envelope, Provenance, TurnCompleteEvent};
+use caudra_storage::tool_calls::ToolCallRecord;
+use caudra_storage::turn_totals::TurnTotals;
 use std::collections::HashSet;
+use std::time::Instant;
 
 pub type StoredSession = Session<HistoryItem, TokenUsage, ToolOutput>;
+
+/// Keeps what `event` says of how a call went beside the output the call
+/// stores, so a reload draws its row as the live session did. A call written
+/// again under the id of an abandoned one starts its record over. `session`
+/// is asked for only by an event that says something of a call, since a host
+/// may have to copy its session to hand it out.
+pub fn record_tool_call<'a>(event: &AgentEvent, session: impl FnOnce() -> &'a mut StoredSession) {
+    match event {
+        AgentEvent::ToolStart(start) => session().amend_tool_record(&start.id, |record| {
+            *record = ToolCallRecord {
+                provenance: start.early.then_some(Provenance::Early),
+                ..ToolCallRecord::default()
+            };
+        }),
+        AgentEvent::ToolDone(done) => session().amend_tool_record(&done.id, |record| {
+            record.duration_ms = done.timed_ms();
+            record.outcome = Some(done.outcome());
+        }),
+        AgentEvent::ToolAdopted { id, revised } => {
+            session().amend_tool_record(id, |record| record.adopt(*revised));
+        }
+        AgentEvent::ToolAbandoned {
+            id,
+            reason,
+            finished,
+        } => session().amend_tool_record(id, |record| {
+            record.abandon(Abandonment {
+                reason: *reason,
+                finished: *finished,
+            });
+        }),
+        _ => {}
+    }
+}
+
+/// The user turn the main conversation is answering: the prompt that
+/// started it and when that prompt was admitted. Work no prompt started,
+/// such as a wake for a delivered result, belongs to no turn.
+#[derive(Debug, Default)]
+pub struct OpenTurn(Option<(CaudraId, Instant)>);
+
+impl OpenTurn {
+    /// Keeps in `session` what `envelope` adds to the open turn: each model
+    /// request's spend as it completes, so a crash loses at most the request
+    /// in flight, and the turn's length once it ends. A later prompt ends the
+    /// turn before it, as the turn it starts is drawn apart from it. The end
+    /// of a turn also forgets the records of calls that stored no output.
+    pub fn record<'a>(
+        &mut self,
+        envelope: &Envelope,
+        session: impl FnOnce() -> &'a mut StoredSession,
+    ) {
+        if envelope.subagent.is_some() {
+            return;
+        }
+        match &envelope.event {
+            AgentEvent::UserExchangeAdmitted { group_id } => {
+                if self.0.is_some_and(|(prompt, _)| prompt == *group_id) {
+                    return;
+                }
+                if let Some((prompt, admitted)) = self.0.replace((*group_id, Instant::now())) {
+                    session().end_turn(prompt, elapsed_ms(admitted));
+                }
+            }
+            AgentEvent::TurnComplete(turn) => {
+                if let Some((prompt, _)) = self.0 {
+                    session().add_turn_request(prompt, request_totals(turn));
+                }
+            }
+            AgentEvent::Done { .. } | AgentEvent::Error { .. } => {
+                let session = session();
+                if let Some((prompt, admitted)) = self.0.take() {
+                    session.end_turn(prompt, elapsed_ms(admitted));
+                }
+                session.drop_unstored_tool_records();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn elapsed_ms(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// What one model request adds to its turn, as the live `turnUsage` event
+/// built from the same `turn` reports it.
+fn request_totals(turn: &TurnCompleteEvent) -> TurnTotals {
+    TurnTotals {
+        input_tokens: turn.usage.input,
+        output_tokens: turn.usage.output,
+        cache_creation_input_tokens: turn.usage.cache_creation,
+        cache_read_input_tokens: turn.usage.cache_read,
+        cost_usd: turn.cost,
+        model: turn.model.clone(),
+        provider: turn.provider.clone(),
+        duration_ms: None,
+    }
+}
 
 #[cfg(debug_assertions)]
 pub mod testing;
@@ -275,16 +378,22 @@ pub(crate) mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::DoneReason;
     use crate::mcp::kind::McpServerKind;
-    use crate::types::{Answer, AnswerSheet, Answerer, QuestionOption};
+    use crate::tools::{ToolEffect, ToolFailure};
+    use crate::types::{
+        AbandonReason, Answer, AnswerSheet, Answerer, QuestionOption, ToolDoneEvent, ToolStartEvent,
+    };
     use crate::{
         IndexDirectoryEntry, IndexDirectoryEntryKind, IndexLine, IndexLineSemantic, IndexOutput,
         IndexSourceRange, ShellFilterInfo, ShellOutput,
     };
     use crate::{McpBlock, McpOutput};
-    use caudra_providers::{ContentBlock, Message, Role};
+    use caudra_providers::{Billing, ContentBlock, Message, Role};
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::sessions::StoredSubagentTaskSpec;
+    use caudra_storage::tool_ledger::ToolOutcome;
+    use caudra_storage::usage_ledger::LedgerPurpose;
 
     const CWD: &str = "/repo";
     const MODEL: &str = "anthropic/test";
@@ -300,6 +409,240 @@ pub(crate) mod tests {
     const FORM_COMES_FROM_INPUT: &str = "a bare answer is filled in from the input on restore";
     const ANSWER_NOTE: &str = "Keep the bucket private";
     const NOTE_PERSISTED: &str = "the note the user wrote is stored with the picks";
+    const RECORDED_CALL: &str = "recorded-call";
+    const RECORDED_TOOL: &str = "shell";
+    const RECORDED_DURATION_MS: u64 = 42;
+    const STORED_CALL: &str = "stored-call";
+    const REQUEST_TOKENS: u64 = 10;
+    const REQUEST_COST: f64 = 0.5;
+    const REQUEST_PROVIDER: &str = "anthropic";
+    const LAST_REQUEST_MODEL: &str = "anthropic/last";
+
+    fn call_started(early: bool) -> AgentEvent {
+        AgentEvent::ToolStart(Box::new(ToolStartEvent {
+            id: RECORDED_CALL.into(),
+            tool: RECORDED_TOOL.into(),
+            effect: ToolEffect::Unknown,
+            summary: RECORDED_TOOL.into(),
+            render_header: None,
+            annotation: None,
+            input: None,
+            raw_input: None,
+            output: None,
+            early,
+        }))
+    }
+
+    fn call_done(failure: Option<ToolFailure>) -> AgentEvent {
+        let mut done = ToolDoneEvent::error(RECORDED_CALL.into(), "");
+        done.is_error = false;
+        done.accounting.source = Some(RECORDED_TOOL.into());
+        done.accounting.duration_ms = RECORDED_DURATION_MS;
+        if let Some(failure) = failure {
+            done = done.with_failure(failure);
+        }
+        AgentEvent::ToolDone(Box::new(done))
+    }
+
+    fn call_abandoned(finished: bool) -> AgentEvent {
+        AgentEvent::ToolAbandoned {
+            id: RECORDED_CALL.into(),
+            reason: AbandonReason::StreamReset,
+            finished,
+        }
+    }
+
+    fn finished(outcome: ToolOutcome) -> ToolCallRecord {
+        ToolCallRecord {
+            duration_ms: Some(RECORDED_DURATION_MS),
+            outcome: Some(outcome),
+            ..ToolCallRecord::default()
+        }
+    }
+
+    fn adopted(revised: bool) -> ToolCallRecord {
+        let mut record = finished(ToolOutcome::Ok);
+        record.adopt(revised);
+        record
+    }
+
+    fn abandoned(mut record: ToolCallRecord, finished: bool) -> ToolCallRecord {
+        record.abandon(Abandonment {
+            reason: AbandonReason::StreamReset,
+            finished,
+        });
+        record
+    }
+
+    #[test_case(vec![call_started(false), call_done(None)], finished(ToolOutcome::Ok) ; "an_ordinary_call")]
+    #[test_case(
+        vec![call_started(false), call_done(Some(ToolFailure::Cancelled))],
+        finished(ToolOutcome::Cancelled)
+        ; "a_cancelled_call"
+    )]
+    #[test_case(
+        vec![call_started(true), call_done(None)],
+        ToolCallRecord { provenance: Some(Provenance::Early), ..finished(ToolOutcome::Ok) }
+        ; "an_early_call_nothing_took_yet"
+    )]
+    #[test_case(
+        vec![
+            call_started(true),
+            call_done(None),
+            AgentEvent::ToolAdopted { id: RECORDED_CALL.into(), revised: true },
+        ],
+        adopted(true)
+        ; "an_early_call_adopted_with_revised_arguments"
+    )]
+    #[test_case(
+        vec![call_started(true), call_done(None), call_abandoned(true)],
+        abandoned(finished(ToolOutcome::Ok), true)
+        ; "an_early_call_abandoned_once_finished"
+    )]
+    #[test_case(
+        vec![call_started(true), call_abandoned(false)],
+        abandoned(ToolCallRecord::default(), false)
+        ; "an_early_call_abandoned_mid_flight"
+    )]
+    #[test_case(
+        vec![call_started(true), call_abandoned(false), call_started(false), call_done(None)],
+        finished(ToolOutcome::Ok)
+        ; "a_call_written_again_under_an_abandoned_id"
+    )]
+    fn the_events_of_a_call_are_kept_as_its_record(events: Vec<AgentEvent>, kept: ToolCallRecord) {
+        let mut session = StoredSession::new(MODEL, CWD);
+
+        for event in &events {
+            record_tool_call(event, || &mut session);
+        }
+
+        assert_eq!(session.tool_records()[RECORDED_CALL], kept);
+    }
+
+    fn main_run(event: AgentEvent) -> Envelope {
+        Envelope {
+            event,
+            subagent: None,
+            run_id: 0,
+            workflow: None,
+            task: None,
+        }
+    }
+
+    fn admitted(prompt: CaudraId) -> AgentEvent {
+        AgentEvent::UserExchangeAdmitted { group_id: prompt }
+    }
+
+    fn request(cost: Option<f64>, model: &str) -> AgentEvent {
+        AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+            message: Message::default(),
+            usage: TokenUsage {
+                input: REQUEST_TOKENS,
+                output: REQUEST_TOKENS,
+                cache_creation: REQUEST_TOKENS,
+                cache_read: REQUEST_TOKENS,
+            },
+            model: model.into(),
+            provider: REQUEST_PROVIDER.into(),
+            purpose: LedgerPurpose::Chat,
+            interrupted: false,
+            cost,
+            billing: Billing::Api,
+            account: None,
+            context_size: None,
+            context_window: 0,
+        }))
+    }
+
+    fn turn_done() -> AgentEvent {
+        AgentEvent::Done {
+            usage: TokenUsage::default(),
+            num_turns: 1,
+            reason: DoneReason::EndTurn,
+        }
+    }
+
+    /// `requests` model requests of one turn, summed, each costing
+    /// [`REQUEST_COST`] when `priced`.
+    fn spent(requests: u32, priced: bool, ended: bool) -> TurnTotals {
+        let requests_made = u64::from(requests);
+        TurnTotals {
+            input_tokens: requests_made * REQUEST_TOKENS,
+            output_tokens: requests_made * REQUEST_TOKENS,
+            cache_creation_input_tokens: requests_made * REQUEST_TOKENS,
+            cache_read_input_tokens: requests_made * REQUEST_TOKENS,
+            cost_usd: priced.then(|| f64::from(requests) * REQUEST_COST),
+            model: LAST_REQUEST_MODEL.into(),
+            provider: REQUEST_PROVIDER.into(),
+            duration_ms: ended.then_some(0),
+        }
+    }
+
+    #[test_case(
+        |first, _| vec![admitted(first), request(Some(REQUEST_COST), MODEL), request(Some(REQUEST_COST), LAST_REQUEST_MODEL), turn_done()],
+        |first, _| vec![(first, spent(2, true, true))]
+        ; "a_turn_that_ended"
+    )]
+    #[test_case(
+        |first, _| vec![admitted(first), request(None, LAST_REQUEST_MODEL)],
+        |first, _| vec![(first, spent(1, false, false))]
+        ; "a_turn_still_running"
+    )]
+    #[test_case(
+        |first, later| vec![admitted(first), request(Some(REQUEST_COST), LAST_REQUEST_MODEL), admitted(later), request(None, LAST_REQUEST_MODEL)],
+        |first, later| vec![(first, spent(1, true, true)), (later, spent(1, false, false))]
+        ; "a_turn_a_later_prompt_ended"
+    )]
+    #[test_case(
+        |first, _| vec![admitted(first), request(Some(REQUEST_COST), LAST_REQUEST_MODEL), turn_done(), request(Some(REQUEST_COST), MODEL)],
+        |first, _| vec![(first, spent(1, true, true))]
+        ; "a_request_after_the_turn_ended"
+    )]
+    #[test_case(
+        |first, _| vec![admitted(first), turn_done()],
+        |_, _| vec![]
+        ; "a_turn_that_made_no_request"
+    )]
+    fn a_turn_keeps_what_its_requests_spent_and_how_long_it_ran(
+        events: fn(CaudraId, CaudraId) -> Vec<AgentEvent>,
+        kept: fn(CaudraId, CaudraId) -> Vec<(CaudraId, TurnTotals)>,
+    ) {
+        let (first, later) = (CaudraId::generate(), CaudraId::generate());
+        let mut session = StoredSession::new(MODEL, CWD);
+        let mut turn = OpenTurn::default();
+
+        for event in events(first, later) {
+            turn.record(&main_run(event), || &mut session);
+        }
+
+        let mut stored = session.turn_totals().clone();
+        for totals in stored.values_mut() {
+            totals.duration_ms = totals.duration_ms.map(|_| 0);
+        }
+        assert_eq!(stored, kept(first, later).into_iter().collect());
+    }
+
+    #[test]
+    fn the_end_of_a_turn_forgets_the_records_of_calls_that_stored_no_output() {
+        let mut session = StoredSession::new(MODEL, CWD);
+        let mut turn = OpenTurn::default();
+        session.insert_tool_output(STORED_CALL.into(), ToolOutput::Plain(RECORDED_TOOL.into()));
+        session.amend_tool_record(STORED_CALL, |record| *record = finished(ToolOutcome::Ok));
+
+        for event in [
+            admitted(CaudraId::generate()),
+            call_started(true),
+            turn_done(),
+        ] {
+            record_tool_call(&event, || &mut session);
+            turn.record(&main_run(event), || &mut session);
+        }
+
+        assert_eq!(
+            session.tool_records().keys().collect::<Vec<_>>(),
+            [STORED_CALL]
+        );
+    }
 
     #[test_case(0; "legacy_zero")]
     #[test_case(29; "legacy_nonzero")]

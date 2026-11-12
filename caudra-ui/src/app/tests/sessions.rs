@@ -1,4 +1,5 @@
 use super::*;
+use caudra_storage::turn_totals::TurnTotals;
 use test_case::test_case;
 
 const SETUP_MEDIUM_EFFORT: &str = "medium";
@@ -386,6 +387,8 @@ fn a_batch_counts_each_child_it_ran(
                     outcome: Some(outcome),
                     model_tokens,
                 },
+                provenance: None,
+                revised: false,
             },
         )
         .collect();
@@ -2275,6 +2278,9 @@ fn fork_copies_only_reachable_tool_and_subagent_state_without_mutating_source() 
             outcome: StoredSubagentOutcome::Unknown,
         },
     ]);
+    let (kept_turn, later_turn) = (items[0].group_id, items[3].group_id);
+    session.set_turn_totals(kept_turn, TurnTotals::default());
+    session.set_turn_totals(later_turn, TurnTotals::default());
     let before = serde_json::to_value(&*app.state.session).unwrap();
 
     let forked = app
@@ -2295,6 +2301,10 @@ fn fork_copies_only_reachable_tool_and_subagent_state_without_mutating_source() 
     assert!(forked.session.tool_outputs().contains_key("task-live"));
     assert!(forked.session.tool_outputs().contains_key("nested-tool"));
     assert!(!forked.session.tool_outputs().contains_key("task-late"));
+    assert_eq!(
+        forked.session.turn_totals().keys().collect::<Vec<_>>(),
+        [&kept_turn]
+    );
     assert_eq!(forked.session.token_usage, TokenUsage::default());
     assert!(forked.session.meta.pending_revert.is_none());
     assert!(forked.session.meta.queued_messages.is_empty());

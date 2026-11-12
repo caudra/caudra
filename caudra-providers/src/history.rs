@@ -64,6 +64,10 @@ impl TitleSource for HistoryItem {
             None => None,
         }
     }
+
+    fn turn(&self) -> Option<CaudraId> {
+        Some(self.group_id)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

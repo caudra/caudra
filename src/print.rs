@@ -513,6 +513,8 @@ pub fn run(
             | AgentEvent::MemoryChanged
             | AgentEvent::SessionTitle { .. }
             | AgentEvent::StreamReset
+            | AgentEvent::ToolAdopted { .. }
+            | AgentEvent::ToolAbandoned { .. }
             | AgentEvent::SettingsChanged { .. }
             | AgentEvent::SessionState(_)
             | AgentEvent::Automation(_)

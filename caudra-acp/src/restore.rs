@@ -20,18 +20,27 @@ use caudra_storage::sessions::{
     PermissionMode, SessionDatabase, SessionError, StoredMode, StoredPlanTarget, StoredTokenUsage,
 };
 use caudra_storage::thinking::StoredThinking;
+use caudra_storage::tool_calls::ToolCallRecord;
+use caudra_storage::turn_totals::TurnTotals;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{StateDir, StorageError, paths};
 use caudra_workspace::LocalDocumentRef;
+use serde_json::{Value, json};
 use tracing::{debug, warn};
 
 use crate::errors::{internal, json_str};
 use crate::listing::rfc3339;
-use crate::{SessionView, translate};
+use crate::turn::META_DURATION_MS;
+use crate::{SessionView, structured, translate};
 
 #[derive(Debug)]
 pub(crate) struct Restored {
     pub(crate) outputs: HashMap<String, Arc<ToolOutput>>,
+    /// How each stored call went, for the calls stored since that was kept.
+    pub(crate) records: HashMap<String, ToolCallRecord>,
+    /// What each user turn spent, by its prompt, for the turns that made a
+    /// request since that was kept.
+    pub(crate) turn_totals: HashMap<CaudraId, TurnTotals>,
     pub(crate) history: Vec<HistoryItem>,
     /// Only set when the session recorded an absolute cwd.
     pub(crate) cwd: Option<PathBuf>,
@@ -148,6 +157,8 @@ pub(crate) fn restored(session: &StoredSession) -> Result<Restored, AcpError> {
     let history = active_history_items(session.messages(), head).map_err(|e| internal(&e))?;
     Ok(Restored {
         outputs: session.tool_outputs().clone(),
+        records: session.tool_records().clone(),
+        turn_totals: session.turn_totals().clone(),
         cwd: recorded,
         usage: session.token_usage,
         by_model: session.usage_by_model().clone(),
@@ -176,6 +187,8 @@ pub(crate) fn replay(
     cwd: &Path,
     storage: &StateDir,
     outputs: &HashMap<String, Arc<ToolOutput>>,
+    records: &HashMap<String, ToolCallRecord>,
+    turn_totals: &HashMap<CaudraId, TurnTotals>,
 ) -> Vec<SessionUpdate> {
     let mut updates = translate::replay_history(
         registry,
@@ -184,14 +197,80 @@ pub(crate) fn replay(
         paths::home().as_deref(),
         Some(&MediaStore::new(storage)),
     );
-    crate::structured::replay(
+    structured::replay(
         &mut updates,
         outputs,
+        records,
         history,
         registry,
-        &crate::structured::policy(cwd),
+        &structured::policy(cwd),
     );
+    carry_turn_totals(&mut updates, turn_totals);
     updates
+}
+
+/// Puts on the last update of each replayed user turn the totals storage
+/// kept of it. A turn stored before totals were kept, or one that made no
+/// request, states none.
+fn carry_turn_totals(updates: &mut [SessionUpdate], kept: &HashMap<CaudraId, TurnTotals>) {
+    if kept.is_empty() {
+        return;
+    }
+    let kept: HashMap<_, _> = kept
+        .iter()
+        .map(|(prompt, totals)| (prompt.to_string(), totals))
+        .collect();
+    let mut turns: Vec<(usize, String)> = Vec::new();
+    for (at, update) in updates.iter().enumerate() {
+        if let SessionUpdate::UserMessageChunk(chunk) = update
+            && let Some(id) = &chunk.message_id
+        {
+            let id = id.to_string();
+            if turns.last().is_none_or(|(_, last)| *last != id) {
+                turns.push((at, id));
+            }
+        }
+    }
+    let ends: Vec<_> = turns
+        .iter()
+        .skip(1)
+        .map(|(at, _)| *at)
+        .chain([updates.len()])
+        .collect();
+    for ((start, prompt), end) in turns.iter().zip(ends) {
+        let Some(totals) = kept.get(prompt) else {
+            continue;
+        };
+        let event = turn_totals(prompt, totals);
+        let carried = updates[*start..end]
+            .iter_mut()
+            .rev()
+            .any(|update| structured::carry_turn_totals(update, &event));
+        debug_assert!(
+            carried,
+            "a replayed turn has an update that carries its totals"
+        );
+    }
+}
+
+/// The `turnTotals` event of the turn whose prompt is `message_id`, as
+/// storage kept it.
+fn turn_totals(message_id: &str, totals: &TurnTotals) -> Value {
+    let usage = TokenUsage {
+        input: totals.input_tokens,
+        output: totals.output_tokens,
+        cache_creation: totals.cache_creation_input_tokens,
+        cache_read: totals.cache_read_input_tokens,
+    };
+    json!({
+        "type": structured::TURN_TOTALS,
+        "messageId": message_id,
+        "usage": usage,
+        "costUsd": totals.cost_usd,
+        "model": totals.model,
+        "provider": totals.provider,
+        META_DURATION_MS: totals.duration_ms,
+    })
 }
 
 /// Replays a session this process already runs, from what it has stored so far. A tab's
@@ -216,6 +295,8 @@ pub(crate) fn replay_stored(
         restored.cwd.as_deref().unwrap_or(request_cwd),
         storage,
         &restored.outputs,
+        &restored.records,
+        &restored.turn_totals,
     ))
 }
 
@@ -306,10 +387,16 @@ mod tests {
 
     use caudra_agent::ToolOutput;
     use caudra_agent::permissions::PermissionRequest;
-    use caudra_providers::{ContentBlock as MsgBlock, Message, Role, expand_message};
+    use caudra_providers::{
+        ContentBlock as MsgBlock, Message, ReasoningSource, ReasoningTransport, Role,
+        expand_message,
+    };
     use caudra_storage::sessions::{SESSIONS_DB_LOCK_FILE, Session};
+    use caudra_storage::tool_calls::{AbandonReason, Abandonment, Provenance};
+    use caudra_storage::tool_ledger::ToolOutcome;
     use caudra_storage::usage_ledger::LedgerPurpose;
     use caudra_workspace::PlanRef;
+    use serde_json::Map;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -317,6 +404,7 @@ mod tests {
     use crate::test_support::{
         FRAME_TIMEOUT, OFFLINE_SPEC, PLAN_FILE, SELECTED_SPEC, history_items, stored_local_plan,
     };
+    use crate::translate::META_NAMESPACE;
 
     /// Neither resolves in the price tables, so nothing can re-price a restored
     /// session back onto the recorded number by luck.
@@ -325,6 +413,218 @@ mod tests {
     const RECORDED_COST: f64 = 1.25;
     const REMOTE_PLAN_REF: &str = "plan-test";
     const RESTORED_PROMPT: &str = "rename foo to bar";
+    const PROJECT: &str = "/project";
+    const RECORDED_CALL: &str = "recorded-call";
+    const RECORDED_TOOL: &str = "shell";
+    const RECORDED_OUTPUT: &str = "ok";
+    const RECORDED_MS: u64 = 42;
+    /// What a replayed call says of how it went, none of which a call stored
+    /// before its record was kept may state.
+    const RECORD_FIELDS: [&str; 5] = [
+        structured::OUTCOME,
+        META_DURATION_MS,
+        structured::PROVENANCE,
+        structured::REVISED,
+        structured::ABANDONED,
+    ];
+    const TURN_PROVIDER: &str = "anthropic";
+    const TURN_MODEL: &str = "test-model";
+    const FOLLOW_UP: &str = "and baz to qux";
+    const REPLY: &str = "done";
+    const TURN_INPUT_TOKENS: u64 = 120;
+    const TURN_OUTPUT_TOKENS: u64 = 30;
+    const EACH_TURN_ENDS_WITH_ITS_TOTALS: &str =
+        "the last update of each turn carries that turn's totals, and no other update any";
+
+    fn ended(outcome: ToolOutcome) -> ToolCallRecord {
+        ToolCallRecord {
+            duration_ms: Some(RECORDED_MS),
+            outcome: Some(outcome),
+            ..ToolCallRecord::default()
+        }
+    }
+
+    fn adopted(revised: bool) -> ToolCallRecord {
+        let mut record = ended(ToolOutcome::Ok);
+        record.adopt(revised);
+        record
+    }
+
+    fn left_behind() -> ToolCallRecord {
+        let mut record = ended(ToolOutcome::Ok);
+        record.abandon(Abandonment {
+            reason: AbandonReason::NotClaimed,
+            finished: true,
+        });
+        record
+    }
+
+    fn started_early() -> ToolCallRecord {
+        ToolCallRecord {
+            provenance: Some(Provenance::Early),
+            ..ended(ToolOutcome::Ok)
+        }
+    }
+
+    #[test_case(ToolCallRecord::default(), json!({}) ; "a_call_stored_before_its_record_was_kept")]
+    #[test_case(ended(ToolOutcome::Ok), json!({META_DURATION_MS: RECORDED_MS}) ; "a_call_that_ran")]
+    #[test_case(ended(ToolOutcome::Timeout), json!({"outcome": "timeout", META_DURATION_MS: RECORDED_MS}) ; "a_call_that_timed_out")]
+    #[test_case(started_early(), json!({META_DURATION_MS: RECORDED_MS}) ; "an_early_call_no_dispatch_settled")]
+    #[test_case(adopted(false), json!({META_DURATION_MS: RECORDED_MS, "provenance": "adopted"}) ; "an_early_call_its_dispatch_adopted")]
+    #[test_case(adopted(true), json!({META_DURATION_MS: RECORDED_MS, "provenance": "adopted", "revised": true}) ; "an_adopted_call_with_revised_arguments")]
+    #[test_case(
+        left_behind(),
+        json!({META_DURATION_MS: RECORDED_MS, "provenance": "abandoned", "abandoned": {"reason": "not_claimed", "finished": true}})
+        ; "a_call_nothing_claimed"
+    )]
+    fn a_replayed_call_states_what_was_recorded_of_it(record: ToolCallRecord, expected: Value) {
+        let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let mut session = StoredSession::new(SELECTED_SPEC, PROJECT);
+        session.replace_messages(history_items(&[
+            Message::user(RESTORED_PROMPT.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![MsgBlock::ToolUse {
+                    id: RECORDED_CALL.into(),
+                    name: RECORDED_TOOL.into(),
+                    input: json!({}),
+                    thought_signature: None,
+                }],
+                ..Default::default()
+            },
+            Message {
+                role: Role::User,
+                content: vec![MsgBlock::ToolResult {
+                    tool_use_id: RECORDED_CALL.into(),
+                    content: RECORDED_OUTPUT.into(),
+                    is_error: false,
+                    output_ref: None,
+                }],
+                ..Default::default()
+            },
+        ]));
+        session.insert_tool_output(
+            RECORDED_CALL.into(),
+            ToolOutput::Plain(RECORDED_OUTPUT.into()),
+        );
+        session.amend_tool_record(RECORDED_CALL, |kept| *kept = record);
+        session.save(&storage).unwrap();
+
+        let replayed = replay_stored(
+            &ToolRegistry::default(),
+            &storage,
+            session.id,
+            Path::new(PROJECT),
+            false,
+        )
+        .unwrap();
+
+        let ended = replayed
+            .iter()
+            .map(|update| serde_json::to_value(update).unwrap())
+            .rfind(|update| update["toolCallId"] == RECORDED_CALL)
+            .unwrap();
+        let caudra = &ended["_meta"][META_NAMESPACE];
+        assert!(caudra.get("output").is_some(), "{ended}");
+        let stated: Map<_, _> = RECORD_FIELDS
+            .iter()
+            .filter_map(|field| Some(((*field).to_owned(), caudra.get(field)?.clone())))
+            .collect();
+        assert_eq!(Value::Object(stated), expected);
+    }
+
+    fn replied() -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![MsgBlock::Text { text: REPLY.into() }],
+            reasoning_source: Some(ReasoningSource {
+                provider: TURN_PROVIDER.into(),
+                model: TURN_MODEL.into(),
+                transport: ReasoningTransport::Other,
+                thinking: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn kept_totals(cost_usd: Option<f64>, duration_ms: Option<u64>) -> TurnTotals {
+        TurnTotals {
+            input_tokens: TURN_INPUT_TOKENS,
+            output_tokens: TURN_OUTPUT_TOKENS,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            cost_usd,
+            model: TURN_MODEL.into(),
+            provider: TURN_PROVIDER.into(),
+            duration_ms,
+        }
+    }
+
+    /// Of three stored turns, the first ended, the second was stored before
+    /// totals were kept, and the third still runs.
+    #[test]
+    fn each_replayed_turn_ends_with_the_totals_storage_keeps_of_it() {
+        let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let items = history_items(&[
+            Message::user(RESTORED_PROMPT.into()),
+            replied(),
+            Message::user(FOLLOW_UP.into()),
+            replied(),
+            Message::user(RESTORED_PROMPT.into()),
+            replied(),
+        ]);
+        let [ended, _, running] = [items[0].group_id, items[2].group_id, items[4].group_id];
+        let kept = HashMap::from([
+            (ended, kept_totals(Some(RECORDED_COST), Some(RECORDED_MS))),
+            (running, kept_totals(None, None)),
+        ]);
+        let history = History::restored(items).unwrap();
+
+        let mut updates = replay(
+            &ToolRegistry::default(),
+            &history,
+            Path::new(PROJECT),
+            &storage,
+            &HashMap::new(),
+            &HashMap::new(),
+            &kept,
+        );
+
+        let carried: Vec<_> = updates
+            .iter_mut()
+            .map(structured::take_turn_totals)
+            .collect();
+        let totals = |prompt: CaudraId, cost_usd: Option<f64>, duration_ms: Option<u64>| {
+            Some(json!({
+                "type": structured::TURN_TOTALS,
+                "messageId": prompt.to_string(),
+                "usage": {
+                    "input_tokens": TURN_INPUT_TOKENS,
+                    "output_tokens": TURN_OUTPUT_TOKENS,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                },
+                "costUsd": cost_usd,
+                "model": TURN_MODEL,
+                "provider": TURN_PROVIDER,
+                META_DURATION_MS: duration_ms,
+            }))
+        };
+        assert_eq!(
+            carried,
+            [
+                None,
+                totals(ended, Some(RECORDED_COST), Some(RECORDED_MS)),
+                None,
+                None,
+                None,
+                totals(running, None, None),
+            ],
+            "{EACH_TURN_ENDS_WITH_ITS_TOTALS}"
+        );
+    }
 
     #[test_case(true; "missing_local_file")]
     #[test_case(false; "remote_plan_without_a_workspace")]

@@ -1774,7 +1774,7 @@ impl<'h> Agent<'h> {
     /// keeping the repair spend it made.
     fn abandon_speculative(&mut self) {
         if let Some(runs) = self.speculative.clone() {
-            runs.abandon_unfinished();
+            runs.abandon();
             self.drain_repair_usage(&runs.repair_state());
         }
     }

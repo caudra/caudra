@@ -204,6 +204,8 @@ impl Child {
             annotation: None,
             refused: false,
             accounting: Default::default(),
+            provenance: None,
+            revised: false,
         })
     }
 }

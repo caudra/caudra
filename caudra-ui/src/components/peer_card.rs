@@ -1182,6 +1182,8 @@ mod tests {
                 model_suffix: None,
                 refused: false,
                 accounting: Default::default(),
+                provenance: None,
+                revised: false,
             }],
             text: RAW_JSON.into(),
         };

@@ -136,10 +136,10 @@ use crate::workflow::{KeepRecord, WorkflowHandle};
 use crate::{
     AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AnswerBroker,
     ConversationControl, DoneReason, Envelope, EventSender, GoalHandle, GoalSnapshot, McpHandle,
-    McpSession, PermissionsConfig, SessionMailbox, SettingsChange, SharedHistory, SteeringQueue,
-    StoredSession, SubagentHistorySnapshot, SubagentHistoryStore, SubagentTaskSpec, ThinkingConfig,
-    ToolDoneEvent, ToolOutput, ToolOutputLines, commits, mentions, open_stored_session_with_cursor,
-    template,
+    McpSession, OpenTurn, PermissionsConfig, SessionMailbox, SettingsChange, SharedHistory,
+    SteeringQueue, StoredSession, SubagentHistorySnapshot, SubagentHistoryStore, SubagentTaskSpec,
+    ThinkingConfig, ToolDoneEvent, ToolOutput, ToolOutputLines, commits, mentions,
+    open_stored_session_with_cursor, record_tool_call, template,
 };
 
 mod handle;
@@ -327,6 +327,7 @@ struct SessionStore {
     wrote: bool,
     /// The session's runs: an emptied record stays while one goes.
     cancels: Option<Arc<RunCancels>>,
+    turn: OpenTurn,
 }
 
 /// The session's permission mode, the mode it is in and runs in, and its peer's controls, as
@@ -511,6 +512,7 @@ impl SessionStore {
             drops_empty: None,
             wrote: false,
             cancels: None,
+            turn: OpenTurn::default(),
         }
     }
 
@@ -1331,6 +1333,8 @@ impl SessionStore {
         self.write_goal_log();
         self.record_ledgers(&envelope.event);
         let folded = self.fold_usage(envelope);
+        record_tool_call(&envelope.event, || &mut self.session);
+        self.turn.record(envelope, || &mut self.session);
         match &envelope.event {
             AgentEvent::UserExchangeAdmitted { group_id } if envelope.subagent.is_none() => {
                 self.session

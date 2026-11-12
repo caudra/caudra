@@ -19,7 +19,7 @@ use crate::code::output::{
 use crate::mcp::output::{McpHelper, McpInteraction, McpOutput};
 use crate::tools::{ToolEffect, ToolFailure};
 use crate::types::{
-    Answer, AnswerSheet, Answerer, BatchProgressEvent, BatchToolEntry, BatchToolStatus,
+    Answer, AnswerSheet, Answerer, BatchProgressEvent, BatchToolEntry, BatchToolStatus, Provenance,
     QuestionOption, ToolAccounting, ToolDoneEvent, ToolInput, ToolOutput, ToolOutputLimits,
     ToolStartEvent,
 };
@@ -134,6 +134,10 @@ wire_struct!(WireBatchToolEntry from BatchToolEntry {
     model_suffix: Option<String>,
     refused: bool,
     accounting: WireToolAccounting,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provenance: Option<Provenance>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    revised: bool,
 });
 
 wire_struct!(WireBatchProgress from BatchProgressEvent {
@@ -195,6 +199,8 @@ wire_struct!(WireToolStart from ToolStartEvent {
     input: Option<ToolInput>,
     raw_input: Option<Value>,
     output: Option<WireToolOutput>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    early: bool,
 });
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

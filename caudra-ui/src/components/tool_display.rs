@@ -4032,6 +4032,8 @@ mod tests {
                     annotation: None,
                     refused: false,
                     accounting: Default::default(),
+                    provenance: None,
+                    revised: false,
                 }],
                 text: String::new(),
             };
@@ -5462,6 +5464,8 @@ mod tests {
                     model_suffix: None,
                     refused: false,
                     accounting: Default::default(),
+                    provenance: None,
+                    revised: false,
                 }],
                 text: BODY.into(),
             }
@@ -7016,6 +7020,8 @@ mod tests {
             model_suffix: None,
             refused: false,
             accounting: Default::default(),
+            provenance: None,
+            revised: false,
         }
     }
 

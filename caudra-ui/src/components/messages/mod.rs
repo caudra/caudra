@@ -7291,6 +7291,8 @@ mod shell_receipt_tests {
                 model_suffix: None,
                 refused: false,
                 accounting: Default::default(),
+                provenance: None,
+                revised: false,
             }],
             text: String::new(),
         }
@@ -7323,6 +7325,7 @@ mod shell_receipt_tests {
             input: None,
             raw_input: None,
             output: Some(output.clone()),
+            early: false,
         });
         let buf = Arc::new(SharedBuf::new());
         panel.register_live_buf(call_id.clone(), buf.clone());
@@ -7608,9 +7611,12 @@ mod retained_progress_tests {
                     model_suffix: None,
                     refused: false,
                     accounting: Default::default(),
+                    provenance: None,
+                    revised: false,
                 }],
                 text: String::new(),
             }),
+            early: false,
         });
         panel
     }

@@ -2143,6 +2143,8 @@ mod tests {
             model_suffix: None,
             refused: false,
             accounting: ToolAccounting::default(),
+            provenance: None,
+            revised: false,
         };
         ToolDoneEvent {
             output: ToolOutput::Batch {

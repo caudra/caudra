@@ -606,6 +606,8 @@ fn saved_output_replays_with_the_same_structured_body(kind: &str) {
             Path::new(CWD),
             &storage,
             session.tool_outputs(),
+            session.tool_records(),
+            session.turn_totals(),
         );
         let (outbound, frames) = Outbound::channel();
         outbound.structured(true);
@@ -794,6 +796,7 @@ fn start() -> AgentEvent {
         input: None,
         raw_input: None,
         output: None,
+        early: false,
     }))
 }
 
@@ -839,6 +842,34 @@ fn a_call_is_carded_from_its_announcement(events: Vec<AgentEvent>, label: &str) 
     assert_eq!(card["window"], true);
 }
 
+/// A batch child's row reaches a structured client as its batch reported it,
+/// both as the row moves and on the batch's output, and says nothing of an
+/// early run when the batch started the child itself.
+#[test_case(json!({}) ; "a_child_its_batch_started")]
+#[test_case(json!({"provenance": "early"}) ; "a_child_started_early")]
+#[test_case(json!({"provenance": "adopted"}) ; "a_child_its_batch_adopted")]
+#[test_case(json!({"provenance": "adopted", "revised": true}) ; "a_child_adopted_with_revised_arguments")]
+#[test_case(json!({"provenance": "abandoned"}) ; "a_child_no_batch_claimed")]
+fn a_batch_childs_row_says_where_its_early_run_ended_up(lifecycle: Value) {
+    let mut row = json!({"tool": "file_read", "effect": "read_only", "summary": "main.rs", "status": "Success"});
+    row.as_object_mut()
+        .unwrap()
+        .extend(lifecycle.as_object().unwrap().clone());
+    let moved = AgentEvent::BatchProgress(Box::new(BatchProgressEvent {
+        id: CALL.into(),
+        index: 0,
+        entry: serde_json::from_value(row.clone()).unwrap(),
+    }));
+    let output: ToolOutput =
+        serde_json::from_value(json!({"Batch": {"entries": [&row], "text": ""}})).unwrap();
+
+    assert_eq!(super::event(&moved).unwrap()["entry"], row);
+    assert_eq!(
+        serde_json::to_value(&output).unwrap()["Batch"]["entries"][0],
+        row
+    );
+}
+
 fn update_line(kind: &str, meta: Option<Value>) -> String {
     let mut update = json!({"sessionUpdate": kind, "toolCallId": CALL});
     if let Some(meta) = meta {
@@ -859,6 +890,18 @@ fn update_line(kind: &str, meta: Option<Value>) -> String {
     json!({"caudra": {"toolName": SHELL, "plainOnly": true}}),
     Some(json!({"caudra": {"toolName": SHELL}}));
     "the_plain_marker_goes"
+)]
+#[test_case(
+    CALL_UPDATE,
+    json!({"caudra": {"toolName": SHELL, "provenance": "early"}}),
+    Some(json!({"caudra": {"toolName": SHELL}}));
+    "an_early_start_reads_as_any_start"
+)]
+#[test_case(
+    CALL_UPDATE,
+    json!({"caudra": {"toolName": SHELL, "provenance": "abandoned", "abandoned": {"reason": "not_claimed", "finished": true}, "revised": true}}),
+    Some(json!({"caudra": {"toolName": SHELL}}));
+    "a_replayed_call_says_nothing_of_its_early_run"
 )]
 #[test_case(
     MESSAGE_CHUNK,

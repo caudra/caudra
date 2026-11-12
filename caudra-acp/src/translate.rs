@@ -23,12 +23,15 @@ use caudra_providers::{
     PDF_MEDIA_TYPE, Role as MsgRole, TokenUsage, add_cost,
 };
 use caudra_storage::media::MediaStore;
+use caudra_storage::tool_calls::{Provenance, ToolCallRecord};
 use caudra_storage::tool_ledger::ToolOutcome;
 use serde_json::{Map, Value, json};
 use tracing::warn;
 use url::Url;
 
-use crate::structured::{self, MODEL, OUTCOME, STRUCTURED_ONLY, THINKING};
+use crate::structured::{
+    self, ABANDONED, MODEL, OUTCOME, PROVENANCE, REVISED, STRUCTURED_ONLY, THINKING,
+};
 use crate::turn::{META_DURATION_MS, META_USAGE, PromptIdentity};
 
 /// Where Caudra's own fields live in an ACP `_meta`.
@@ -535,22 +538,40 @@ pub fn tool_done(event: &ToolDoneEvent, cwd: &Path, home: Option<&Path>) -> Sess
 /// reads them. A call that ended well states no outcome, and one its
 /// dispatch never timed, such as a refused repeat, states no duration.
 fn settlement(event: &ToolDoneEvent) -> Value {
+    ended(Some(event.outcome()), event.timed_ms()).into()
+}
+
+/// What `record` kept of a stored call, as the call's live updates said it.
+/// Only an adoption or an abandonment is replayed: `early` describes a
+/// start, and a replayed call has ended.
+pub(crate) fn recorded(record: &ToolCallRecord) -> Map<String, Value> {
+    let mut fields = ended(record.outcome, record.duration_ms);
+    if let Some(provenance) = record
+        .provenance
+        .filter(|provenance| *provenance != Provenance::Early)
+    {
+        fields.insert(PROVENANCE.to_owned(), json!(provenance));
+    }
+    if record.revised {
+        fields.insert(REVISED.to_owned(), true.into());
+    }
+    if let Some(abandonment) = &record.abandoned {
+        fields.insert(ABANDONED.to_owned(), json!(abandonment));
+    }
+    fields
+}
+
+/// [`settlement`] from what was kept of a call: its outcome when it did not
+/// end well, and how long it ran when that was timed.
+fn ended(outcome: Option<ToolOutcome>, duration_ms: Option<u64>) -> Map<String, Value> {
     let mut fields = Map::new();
-    if event.is_error {
-        let outcome = event
-            .accounting
-            .outcome
-            .filter(|outcome| outcome.is_error())
-            .unwrap_or(ToolOutcome::Other);
+    if let Some(outcome) = outcome.filter(|outcome| outcome.is_error()) {
         fields.insert(OUTCOME.to_owned(), outcome.storage_name().into());
     }
-    if event.accounting.source.is_some() {
-        fields.insert(
-            META_DURATION_MS.to_owned(),
-            event.accounting.duration_ms.into(),
-        );
+    if let Some(duration_ms) = duration_ms {
+        fields.insert(META_DURATION_MS.to_owned(), duration_ms.into());
     }
-    fields.into()
+    fields
 }
 
 pub fn map_done_reason(reason: DoneReason) -> StopReason {
@@ -1229,6 +1250,7 @@ mod tests {
             input: None,
             raw_input,
             output: None,
+            early: false,
         }
     }
 

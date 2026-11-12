@@ -56,12 +56,23 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use tracing::{field, warn};
 
-/// Undoes schema 52, for the tests here and in the modules below that
+/// Undoes schema 53.
+#[cfg(test)]
+macro_rules! tool_call_record_downgrade {
+    () => {
+        "ALTER TABLE tool_outputs DROP COLUMN record; DROP TABLE turn_totals;"
+    };
+}
+
+/// Undoes schemas 53 and 52, for the tests here and in the modules below that
 /// start from an older schema.
 #[cfg(test)]
 macro_rules! session_arrangement_downgrade {
     () => {
-        "ALTER TABLE sessions DROP COLUMN archived_at; ALTER TABLE sessions DROP COLUMN pin_order;"
+        concat!(
+            tool_call_record_downgrade!(),
+            "ALTER TABLE sessions DROP COLUMN archived_at; ALTER TABLE sessions DROP COLUMN pin_order;"
+        )
     };
 }
 
@@ -99,8 +110,10 @@ use crate::script_runs::{SESSION_SCRIPT_BYTES, trim_script_runs};
 use crate::state::{
     WorkspaceTabs, remove_relocated_workspace_tabs, write_relocated_workspace_tabs,
 };
+use crate::tool_calls::ToolCallRecord;
 use crate::tool_ledger::{Latency, ToolOutcome};
 use crate::tool_outputs::{copy_saved_outputs, delete_session_outputs};
+use crate::turn_totals::TurnTotals;
 use crate::usage_ledger::LedgerPurpose;
 use crate::workflow::{
     SESSION_WORKFLOW_BYTES, WorkflowRunStatus, interrupt_runs, trim_workflow_runs, workflow_totals,
@@ -116,7 +129,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 52;
+const SCHEMA_VERSION: i64 = 53;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1064,7 +1077,35 @@ const MIGRATIONS: &[Migration] = &[
         to: 52,
         sql: SESSION_ARRANGEMENT_COLUMNS,
     },
+    Migration {
+        from: 52,
+        to: 53,
+        sql: CALL_AND_TURN_RECORDS,
+    },
 ];
+
+/// How a call went, as [`ToolCallRecord`] JSON beside the output it produced,
+/// and what each user turn spent and how long it took, keyed by the id of
+/// the message that prompted it. A call stored before the record existed has
+/// `NULL`, and a turn from then no row, so a reload states nothing of either.
+/// The record is written by this crate alone, so its validity is its
+/// serializer's; one this build cannot read loads as no record.
+const CALL_AND_TURN_RECORDS: &str = r#"
+ALTER TABLE tool_outputs ADD COLUMN record TEXT;
+CREATE TABLE turn_totals (
+    session_id                  BLOB NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    prompt_id                   BLOB NOT NULL,
+    input_tokens                INTEGER NOT NULL,
+    output_tokens               INTEGER NOT NULL,
+    cache_creation_input_tokens INTEGER NOT NULL,
+    cache_read_input_tokens     INTEGER NOT NULL,
+    cost_usd                    REAL,
+    model                       TEXT NOT NULL,
+    provider                    TEXT NOT NULL,
+    duration_ms                 INTEGER,
+    PRIMARY KEY(session_id, prompt_id)
+) STRICT, WITHOUT ROWID;
+"#;
 
 /// Which automation sent a message for its session, a stamp ordering every
 /// insert and state change of group work that is never reused, and the
@@ -1342,7 +1383,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1518,6 +1559,9 @@ struct RewriteTargets {
 struct RowDigests {
     task_specs: HashMap<String, Option<RowDigest>>,
     auxiliary: Option<RowDigest>,
+    /// Kept whole rather than digested: a turn's row is smaller than its
+    /// encoding, and only the turn under way changes between saves.
+    turn_totals: HashMap<CaudraId, TurnTotals>,
 }
 
 /// Where a stored session works, and whether that is a remote workspace,
@@ -4689,9 +4733,19 @@ impl SessionDatabase {
             insert_history(&transaction, session.id, history_start + offset, payload)?;
         }
         for (id, payload) in &tool_outputs {
-            insert_tool_output(&transaction, session.id, id, payload)?;
+            insert_tool_output(&transaction, session, id, payload)?;
         }
         upsert_streams(&transaction, session.id, changed_streams, &task_specs)?;
+        delete_turn_totals(
+            &transaction,
+            session.id,
+            digests.dropped_turns(&cursor.digests),
+        )?;
+        upsert_turn_totals(
+            &transaction,
+            session.id,
+            digests.changed_turns(&cursor.digests),
+        )?;
         for (id, payloads) in &subagent_messages {
             let start = subagent_starts[id.as_str()];
             for (offset, payload) in payloads.iter().enumerate() {
@@ -5223,6 +5277,7 @@ where
     let StoredToolOutputs {
         readable: tool_outputs,
         unreadable: unreadable_tool_ids,
+        records: tool_records,
     } = query_tool_outputs::<T>(connection, id)?;
     let tool_outputs = tool_outputs
         .into_iter()
@@ -5265,6 +5320,7 @@ where
     let usage_by_model = query_usage(connection, &MODEL_USAGE, id)?;
     let usage_by_purpose = query_usage(connection, &PURPOSE_USAGE, id)?;
     let tool_usage = query_tool_usage(connection, id)?;
+    let turn_totals = query_turn_totals(connection, id)?;
     let subagent_item_count = subagent_messages.values().map(|items| items.len()).sum();
     for (field, actual, expected) in [
         (
@@ -5323,6 +5379,8 @@ where
         messages: Arc::new(messages),
         token_usage,
         tool_outputs,
+        tool_records,
+        turn_totals,
         subagent_messages,
         subagent_task_specs,
         subagents,
@@ -5566,7 +5624,24 @@ impl RowDigests {
                 })
                 .collect(),
             auxiliary: auxiliary_digest(session),
+            turn_totals: session.turn_totals.clone(),
         }
+    }
+
+    fn changed_turns<'a>(
+        &'a self,
+        saved: &'a RowDigests,
+    ) -> impl Iterator<Item = (&'a CaudraId, &'a TurnTotals)> {
+        self.turn_totals
+            .iter()
+            .filter(|(prompt, totals)| saved.turn_totals.get(*prompt) != Some(*totals))
+    }
+
+    fn dropped_turns<'a>(&'a self, saved: &'a RowDigests) -> impl Iterator<Item = &'a CaudraId> {
+        saved
+            .turn_totals
+            .keys()
+            .filter(|prompt| !self.turn_totals.contains_key(*prompt))
     }
 
     fn changed_streams<'a>(&'a self, saved: &RowDigests) -> impl Iterator<Item = &'a String> {
@@ -7442,6 +7517,7 @@ fn clear_children(transaction: &Transaction<'_>, id: CaudraId) -> Result<(), Ses
         "subagents",
         MODEL_USAGE.name,
         PURPOSE_USAGE.name,
+        "turn_totals",
     ] {
         transaction.execute(
             &format!("DELETE FROM {table} WHERE session_id = ?1"),
@@ -7511,7 +7587,7 @@ fn insert_children<M, U, T>(
         insert_history(transaction, session.id, ordinal, payload)?;
     }
     for (id, payload) in &serialized.tool_outputs {
-        insert_tool_output(transaction, session.id, id, payload)?;
+        insert_tool_output(transaction, session, id, payload)?;
     }
     upsert_streams(
         transaction,
@@ -7524,7 +7600,101 @@ fn insert_children<M, U, T>(
             insert_subagent_history(transaction, session.id, id, ordinal, payload)?;
         }
     }
+    upsert_turn_totals(transaction, session.id, &session.turn_totals)?;
     replace_auxiliary(transaction, session)
+}
+
+fn upsert_turn_totals<'a>(
+    transaction: &Transaction<'_>,
+    session_id: CaudraId,
+    turns: impl IntoIterator<Item = (&'a CaudraId, &'a TurnTotals)>,
+) -> Result<(), SessionError> {
+    let mut statement = transaction.prepare_cached(
+        "INSERT INTO turn_totals (\
+             session_id, prompt_id, input_tokens, output_tokens, cache_creation_input_tokens,\
+             cache_read_input_tokens, cost_usd, model, provider, duration_ms\
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+         ON CONFLICT(session_id, prompt_id) DO UPDATE SET \
+             input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens,\
+             cache_creation_input_tokens = excluded.cache_creation_input_tokens,\
+             cache_read_input_tokens = excluded.cache_read_input_tokens,\
+             cost_usd = excluded.cost_usd, model = excluded.model,\
+             provider = excluded.provider, duration_ms = excluded.duration_ms",
+    )?;
+    for (prompt, totals) in turns {
+        statement.execute(params![
+            session_id.as_bytes().as_slice(),
+            prompt.as_bytes().as_slice(),
+            to_i64(totals.input_tokens, "turn_totals.input_tokens")?,
+            to_i64(totals.output_tokens, "turn_totals.output_tokens")?,
+            to_i64(
+                totals.cache_creation_input_tokens,
+                "turn_totals.cache_creation_input_tokens"
+            )?,
+            to_i64(
+                totals.cache_read_input_tokens,
+                "turn_totals.cache_read_input_tokens"
+            )?,
+            totals.cost_usd,
+            totals.model,
+            totals.provider,
+            totals
+                .duration_ms
+                .map(|duration| to_i64(duration, "turn_totals.duration_ms"))
+                .transpose()?,
+        ])?;
+    }
+    Ok(())
+}
+
+fn delete_turn_totals<'a>(
+    transaction: &Transaction<'_>,
+    session_id: CaudraId,
+    prompts: impl IntoIterator<Item = &'a CaudraId>,
+) -> Result<(), SessionError> {
+    let mut statement = transaction
+        .prepare_cached("DELETE FROM turn_totals WHERE session_id = ?1 AND prompt_id = ?2")?;
+    for prompt in prompts {
+        statement.execute(params![
+            session_id.as_bytes().as_slice(),
+            prompt.as_bytes().as_slice()
+        ])?;
+    }
+    Ok(())
+}
+
+fn query_turn_totals(
+    connection: &Connection,
+    id: CaudraId,
+) -> Result<HashMap<CaudraId, TurnTotals>, SessionError> {
+    let mut statement = connection.prepare(
+        "SELECT prompt_id, input_tokens, output_tokens, cache_creation_input_tokens, \
+         cache_read_input_tokens, cost_usd, model, provider, duration_ms \
+         FROM turn_totals WHERE session_id = ?1",
+    )?;
+    let mut rows = statement.query(params![id.as_bytes().as_slice()])?;
+    let mut turns = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let prompt = id_from_bytes(&row.get::<_, Vec<u8>>(0)?, "turn_totals.prompt_id")?;
+        let totals = TurnTotals {
+            input_tokens: from_i64(row.get(1)?, "turn_totals.input_tokens")?,
+            output_tokens: from_i64(row.get(2)?, "turn_totals.output_tokens")?,
+            cache_creation_input_tokens: from_i64(
+                row.get(3)?,
+                "turn_totals.cache_creation_input_tokens",
+            )?,
+            cache_read_input_tokens: from_i64(row.get(4)?, "turn_totals.cache_read_input_tokens")?,
+            cost_usd: row.get(5)?,
+            model: row.get(6)?,
+            provider: row.get(7)?,
+            duration_ms: row
+                .get::<_, Option<i64>>(8)?
+                .map(|duration| from_i64(duration, "turn_totals.duration_ms"))
+                .transpose()?,
+        };
+        turns.insert(prompt, totals);
+    }
+    Ok(turns)
 }
 
 fn insert_history(
@@ -7555,20 +7725,28 @@ fn insert_history(
     Ok(())
 }
 
-fn insert_tool_output(
+fn insert_tool_output<M, U, T>(
     transaction: &Transaction<'_>,
-    session_id: CaudraId,
+    session: &Session<M, U, T>,
     id: &str,
     payload: &PreparedPayload,
 ) -> Result<(), SessionError> {
+    let record = session
+        .tool_records
+        .get(id)
+        .filter(|record| !record.is_empty())
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(StorageError::from)?;
     transaction.execute(
-        "INSERT INTO tool_outputs (session_id, tool_id, payload, byte_count) \
-         VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO tool_outputs (session_id, tool_id, payload, byte_count, record) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
-            session_id.as_bytes().as_slice(),
+            session.id.as_bytes().as_slice(),
             id,
             payload.stored,
-            to_i64(payload.bytes, "tool output payload bytes")?
+            to_i64(payload.bytes, "tool output payload bytes")?,
+            record
         ],
     )?;
     Ok(())
@@ -7698,6 +7876,7 @@ fn query_json_rows<T: DeserializeOwned + Send>(
 struct StoredToolOutputs<T> {
     readable: Vec<(String, T)>,
     unreadable: Vec<String>,
+    records: HashMap<String, ToolCallRecord>,
 }
 
 /// Unreadable outputs are left out rather than failing the session: the call
@@ -7707,19 +7886,33 @@ fn query_tool_outputs<T: DeserializeOwned + Send>(
     id: CaudraId,
 ) -> Result<StoredToolOutputs<T>, SessionError> {
     let mut statement = connection.prepare(
-        "SELECT tool_id, payload FROM tool_outputs WHERE session_id = ?1 ORDER BY tool_id",
+        "SELECT tool_id, payload, record FROM tool_outputs WHERE session_id = ?1 \
+         ORDER BY tool_id",
     )?;
     let mut rows = statement.query(params![id.as_bytes().as_slice()])?;
     let mut keys = Vec::new();
     let mut stored = Vec::new();
+    let mut records = HashMap::new();
     while let Some(row) = rows.next()? {
-        keys.push(row.get::<_, String>(0)?);
+        let tool_id = row.get::<_, String>(0)?;
         stored.push(row.get::<_, Vec<u8>>(1)?);
+        if let Some(record) = row.get::<_, Option<String>>(2)? {
+            match serde_json::from_str(&record) {
+                Ok(record) => {
+                    records.insert(tool_id.clone(), record);
+                }
+                Err(error) => {
+                    warn!(session_id = %id, tool_id, %error, "loading a tool call without the record this build cannot read");
+                }
+            }
+        }
+        keys.push(tool_id);
     }
     let decoded = decode_payloads_with(stored, "payload", decode_readable_payload::<T>)?;
     let mut outputs = StoredToolOutputs {
         readable: Vec::with_capacity(keys.len()),
         unreadable: Vec::new(),
+        records,
     };
     for (tool_id, decoded) in keys.into_iter().zip(decoded) {
         match decoded {
@@ -8120,6 +8313,7 @@ mod tests {
     use crate::shell_runs::reading::{Call, encode, read};
     use crate::shell_runs::{RunOutcome, ShellRun, ShellRuns};
     use crate::state::{WorkspaceTabs, project_scope, read_workspace_tabs, write_workspace_tabs};
+    use crate::tool_calls::Provenance;
     use crate::usage_ledger::BUCKET_SECONDS;
     use crate::workflow::{
         WorkflowCallKind, WorkflowEventKind, WorkflowRunPatch, WorkflowRunRow, WorkflowUpdate,
@@ -8266,6 +8460,24 @@ mod tests {
     const OTHER_CHILD_INVOCATION: &str = "other-child-invocation";
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
+    const TOOL_CALL_RECORD_DOWNGRADE: &str = tool_call_record_downgrade!();
+    const TOOL_CALL_RECORD_PREVIOUS_SCHEMA: i64 = 52;
+    const RECORDED_CALL: &str = "recorded-call";
+    const TURN_MODEL: &str = "turn-model";
+    const TURN_PROVIDER: &str = "turn-provider";
+    const TURN_COST_USD: f64 = 0.25;
+    const TURN_DURATION_MS: u64 = 1_500;
+    const UNKNOWN_OUTCOME_RECORD: &str = r#"{"outcome":"outcome_of_a_later_build"}"#;
+    const TURN_TOTALS_KEPT: &str = "a turn's totals must load as they were last saved";
+    const DROPPED_TURN_FORGOTTEN: &str =
+        "a rewind that drops a turn's items must drop the turn's stored totals";
+    const OLD_TURN_HAS_NO_TOTALS: &str =
+        "a turn stored before schema 53 must load with no totals made up for it";
+    const UNREADABLE_RECORD_LOADS: &str = "a record this build cannot read must load as no record, keeping the session and the output";
+    const RECORDED_DURATION_MS: u64 = 42;
+    const RECORD_KEPT: &str = "a call's record must load as it was last saved";
+    const OLD_CALL_HAS_NO_RECORD: &str =
+        "a call stored before schema 53 must load with nothing recorded of it";
     const SESSION_ARRANGEMENT_DOWNGRADE: &str = session_arrangement_downgrade!();
     const SESSION_ARRANGEMENT_PREVIOUS_SCHEMA: i64 = 51;
     const RENAMED: &str = "renamed";
@@ -9658,6 +9870,10 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     impl TitleSource for TestMessage {
         fn first_user_text(&self) -> Option<&str> {
             Some(&self.0)
+        }
+
+        fn turn(&self) -> Option<CaudraId> {
+            self.0.parse().ok()
         }
     }
 
@@ -14181,7 +14397,15 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .connection
             .execute_batch(USAGE_NO_COST_ESTIMATE_COLUMNS)
             .unwrap();
+        database
+            .connection
+            .execute_batch(CALL_AND_TURN_RECORDS)
+            .unwrap();
         database.save(session, None).unwrap();
+        database
+            .connection
+            .execute_batch(tool_call_record_downgrade!())
+            .unwrap();
         database
             .connection
             .execute_batch(usage_no_cost_estimate_downgrade!())
@@ -14830,7 +15054,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             let payload = output.to_string();
             connection
                 .execute(
-                    "INSERT INTO tool_outputs VALUES (?1, ?2, ?3, ?4)",
+                    "INSERT INTO tool_outputs (session_id, tool_id, payload, byte_count) \
+                     VALUES (?1, ?2, ?3, ?4)",
                     params![
                         id,
                         tool_id,
@@ -15963,6 +16188,185 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         );
     }
 
+    #[test]
+    fn tool_call_record_migration_keeps_outputs_and_backs_up_the_old_schema() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        session.insert_tool_output(RECORDED_CALL.into(), json!(ARTIFACT_NAME));
+        database.save(&session, None).unwrap();
+        database
+            .connection
+            .execute_batch(TOOL_CALL_RECORD_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", TOOL_CALL_RECORD_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let kept: TestSession = migrated.load(session.id).unwrap();
+        assert_eq!(
+            kept.tool_outputs().get(RECORDED_CALL).map(Arc::as_ref),
+            Some(&json!(ARTIFACT_NAME))
+        );
+        assert!(kept.tool_records().is_empty(), "{OLD_CALL_HAS_NO_RECORD}");
+        assert!(kept.turn_totals().is_empty(), "{OLD_TURN_HAS_NO_TOTALS}");
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let backup = Connection::open(state.path().join(BACKUPS_DIR).join(format!(
+            "{SESSIONS_DB_FILE}.v{TOOL_CALL_RECORD_PREVIOUS_SCHEMA}.bak"
+        )))
+        .unwrap();
+        assert!(
+            backup.prepare("SELECT record FROM tool_outputs").is_err(),
+            "{BACKUP_KEEPS_ORIGIN}"
+        );
+        assert!(
+            backup.prepare("SELECT 1 FROM turn_totals").is_err(),
+            "{BACKUP_KEEPS_ORIGIN}"
+        );
+    }
+
+    fn turn_request(cost_usd: Option<f64>) -> TurnTotals {
+        TurnTotals {
+            input_tokens: 10,
+            output_tokens: 20,
+            cache_creation_input_tokens: 30,
+            cache_read_input_tokens: 40,
+            cost_usd,
+            model: TURN_MODEL.into(),
+            provider: TURN_PROVIDER.into(),
+            duration_ms: None,
+        }
+    }
+
+    #[test_case(false ; "rewritten_whole")]
+    #[test_case(true ; "saved_request_by_request")]
+    fn a_turns_totals_are_stored_as_they_grow(delta: bool) {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        let (prompt, later) = (CaudraId::generate(), CaudraId::generate());
+        session.push_message(TestMessage(prompt.to_string()));
+        session.add_turn_request(prompt, turn_request(Some(TURN_COST_USD)));
+        let cursor = database.save(&session, None).unwrap();
+        session.add_turn_request(prompt, turn_request(Some(TURN_COST_USD)));
+        let cursor = database.save(&session, delta.then_some(&cursor)).unwrap();
+        session.end_turn(prompt, TURN_DURATION_MS);
+        session.push_message(TestMessage(later.to_string()));
+        session.add_turn_request(later, turn_request(None));
+        let cursor = database.save(&session, delta.then_some(&cursor)).unwrap();
+        let grown: TestSession = database.load(session.id).unwrap();
+        session.truncate_messages(1);
+        database.save(&session, delta.then_some(&cursor)).unwrap();
+
+        let rewound: TestSession = database.load(session.id).unwrap();
+
+        assert_eq!(
+            grown.turn_totals()[&prompt].duration_ms,
+            Some(TURN_DURATION_MS)
+        );
+        assert_eq!(grown.turn_totals()[&later].cost_usd, None);
+        assert_eq!(
+            rewound.turn_totals(),
+            session.turn_totals(),
+            "{TURN_TOTALS_KEPT}"
+        );
+        assert_eq!(
+            rewound.turn_totals().keys().collect::<Vec<_>>(),
+            [&prompt],
+            "{DROPPED_TURN_FORGOTTEN}"
+        );
+    }
+
+    #[test]
+    fn a_record_this_build_cannot_read_loads_as_none() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        session.insert_tool_output(RECORDED_CALL.into(), json!(ARTIFACT_NAME));
+        database.save(&session, None).unwrap();
+        database
+            .connection
+            .execute(
+                "UPDATE tool_outputs SET record = ?1",
+                params![UNKNOWN_OUTCOME_RECORD],
+            )
+            .unwrap();
+
+        let loaded: TestSession = database.load(session.id).expect(UNREADABLE_RECORD_LOADS);
+
+        assert!(
+            loaded.tool_records().is_empty(),
+            "{UNREADABLE_RECORD_LOADS}"
+        );
+        assert_eq!(
+            loaded.tool_outputs().get(RECORDED_CALL).map(Arc::as_ref),
+            Some(&json!(ARTIFACT_NAME)),
+            "{UNREADABLE_RECORD_LOADS}"
+        );
+    }
+
+    #[test_case(false ; "with_the_first_save_of_its_output")]
+    #[test_case(true ; "amended_after_its_output_was_saved")]
+    fn a_tool_call_record_is_stored_beside_its_output(amended_later: bool) {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        session.amend_tool_record(RECORDED_CALL, |record| {
+            record.provenance = Some(Provenance::Early);
+        });
+        session.insert_tool_output(RECORDED_CALL.into(), json!(ARTIFACT_NAME));
+        let cursor = amended_later.then(|| database.save(&session, None).unwrap());
+        session.amend_tool_record(RECORDED_CALL, |record| {
+            record.duration_ms = Some(RECORDED_DURATION_MS);
+            record.outcome = Some(ToolOutcome::Ok);
+            record.adopt(true);
+        });
+        database.save(&session, cursor.as_ref()).unwrap();
+
+        let loaded: TestSession = database.load(session.id).unwrap();
+
+        assert_eq!(
+            loaded.tool_records().get(RECORDED_CALL),
+            Some(&ToolCallRecord {
+                duration_ms: Some(RECORDED_DURATION_MS),
+                outcome: Some(ToolOutcome::Ok),
+                provenance: Some(Provenance::Adopted),
+                revised: true,
+                abandoned: None,
+            }),
+            "{RECORD_KEPT}"
+        );
+    }
+
+    #[test]
+    fn a_call_nothing_was_recorded_of_stores_no_record() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        session.insert_tool_output(RECORDED_CALL.into(), json!(ARTIFACT_NAME));
+        database.save(&session, None).unwrap();
+
+        let stored: Option<String> = database
+            .connection
+            .query_row("SELECT record FROM tool_outputs", [], |row| row.get(0))
+            .unwrap();
+
+        assert_eq!(stored, None);
+        let loaded: TestSession = database.load(session.id).unwrap();
+        assert!(loaded.tool_records().is_empty());
+    }
+
     #[test_case(&[Pin::Pinned], Some(0) ; "first_pin_takes_the_first_place")]
     #[test_case(&[Pin::At(5), Pin::Pinned], Some(5) ; "pinning_again_keeps_the_place")]
     #[test_case(&[Pin::Pinned, Pin::At(-2)], Some(-2) ; "an_explicit_place_moves_it")]
@@ -16832,6 +17236,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(CALL_AND_TURN_RECORDS, "")
                     .replace(SESSION_ARRANGEMENT_COLUMNS, "")
                     .replace(USAGE_NO_COST_ESTIMATE_COLUMNS, "")
                     .replace(crate::tool_outputs::SAVED_OUTPUTS_SCHEMA, "")
@@ -16954,6 +17359,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(CALL_AND_TURN_RECORDS, "")
                     .replace(SESSION_ARRANGEMENT_COLUMNS, "")
                     .replace(USAGE_NO_COST_ESTIMATE_COLUMNS, "")
                     .replace(crate::tool_outputs::SAVED_OUTPUTS_SCHEMA, "")

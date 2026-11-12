@@ -35,7 +35,7 @@ use crate::activity::{Activity, ActivitySink, session_state};
 use crate::claims::SESSION_CLOSED_METHOD;
 use crate::errors::{PAUSED, PAUSED_KIND, not_served, replay_changed, still_replaying};
 use crate::locked;
-use crate::structured::{OutputCache, OutputRequest};
+use crate::structured::{self, OutputCache, OutputRequest};
 use crate::turn::{CancelSignal, Turns};
 
 const FIRST_OUTGOING_REQUEST_ID: i64 = 1000;
@@ -1940,10 +1940,22 @@ fn session_notification(
     }
 }
 
+/// The lines of a replay: each update, and after the last of a turn the
+/// totals it carried, as the event a structured client reads them from.
 fn replay_lines(sid: &SessionId, updates: Vec<SessionUpdate>) -> Vec<Line> {
     updates
         .into_iter()
-        .filter_map(|update| frame(session_notification(sid, update, None)))
+        .flat_map(|mut update| {
+            let totals = structured::take_turn_totals(&mut update).and_then(|totals| {
+                frame(Notification {
+                    method: Arc::from(structured::EVENT_METHOD),
+                    params: Some(json!({ "sessionId": sid, "runId": null, "event": totals })),
+                })
+            });
+            frame(session_notification(sid, update, None))
+                .into_iter()
+                .chain(totals)
+        })
         .collect()
 }
 
@@ -3154,6 +3166,44 @@ mod tests {
             .and_then(|next| next.recount(usize::MAX));
 
         assert!(whole.is_some() && next.is_some());
+    }
+
+    /// The totals a replayed turn carries follow its last update as an event
+    /// only a structured client reads. Any other client is sent the lines it
+    /// was before a turn carried totals.
+    #[test_case(true ; "structured_client")]
+    #[test_case(false ; "plain_client")]
+    fn a_replayed_turns_totals_follow_its_last_update_to_structured_clients_only(structured: bool) {
+        let (loader, frames) = Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+        loader.structured(structured);
+        let totals = json!({ "type": structured::TURN_TOTALS });
+        let mut last = chunk(STORED);
+        assert!(structured::carry_turn_totals(&mut last, &totals));
+
+        let mut replay = loader.reserve_load().unwrap();
+        replay.hold(&sid(), vec![chunk(STORED), last]);
+        replay.send();
+
+        let sent: Vec<_> = frames
+            .queue
+            .drain()
+            .filter_map(|frame| match frame {
+                Frame::Replay(line) => Some(line.to_string()),
+                Frame::Line { .. } | Frame::End => None,
+            })
+            .collect();
+        let mut expected: Vec<_> = replay_lines(&sid(), vec![chunk(STORED), chunk(STORED)])
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        if structured {
+            let event = Notification {
+                method: Arc::from(structured::EVENT_METHOD),
+                params: Some(json!({ "sessionId": sid(), "runId": null, "event": totals })),
+            };
+            expected.extend(frame(event).iter().map(ToString::to_string));
+        }
+        assert_eq!(sent, expected);
     }
 
     /// A load counts against its connection's budget from its admission:

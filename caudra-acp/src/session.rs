@@ -8,7 +8,7 @@ use agent_client_protocol_schema::v1::{
     AvailableCommand, AvailableCommandsUpdate, CompactionId, CompactionStatus, ConfigOptionUpdate,
     ContentBlock, CurrentModeUpdate, EmbeddedResourceResource, Error as AcpError, ImageContent,
     Meta, PromptRequest, SessionConfigOption, SessionId, SessionInfoUpdate, SessionModeState,
-    SessionUpdate, StopReason, TextContent,
+    SessionUpdate, StopReason, TextContent, ToolCallStatus,
 };
 use caudra_agent::agent::task_runner::ModeResolver;
 use caudra_agent::background::BackgroundTasks;
@@ -32,7 +32,7 @@ use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::tools::native::skill::{self, SkillServe};
 use caudra_agent::types::{
-    AgentEvent, Answerer, BACKGROUND_EVENT_RUN_ID, CompactOutcome, HOST_EVENT_RUN_ID,
+    Abandonment, AgentEvent, Answerer, BACKGROUND_EVENT_RUN_ID, CompactOutcome, HOST_EVENT_RUN_ID,
     LEARNING_EVENT_RUN_ID, MEMORY_EVENT_RUN_ID, WORKFLOW_EVENT_RUN_ID,
 };
 use caudra_agent::{
@@ -1209,11 +1209,14 @@ impl EventPump {
                 AgentEvent::TextDelta { text } => streamed(&mut reply).text(&text),
                 AgentEvent::ThinkingDelta { text } => streamed(&mut reply).thought(&text),
                 AgentEvent::ToolPending { id, name } => {
+                    if calls.kept(&id) {
+                        continue;
+                    }
                     let title = card::label(&name, Tense::Plain, true).to_owned();
                     calls.drafts.insert(id.clone(), Arc::from(name.as_str()));
-                    structured::only_structured(translate::tool_preview(
-                        &registry, &id, &name, title, true,
-                    ))
+                    let mut draft = translate::tool_preview(&registry, &id, &name, title, true);
+                    calls.rewritten(&id, &mut draft);
+                    structured::only_structured(draft)
                 }
                 AgentEvent::ToolInputDelta {
                     id,
@@ -1239,8 +1242,9 @@ impl EventPump {
                     if let Some(plan) = plan {
                         turn.update(plan, answers, run);
                     }
+                    let kept = calls.kept(&id);
                     let Some(preview) = preview else {
-                        if previewed && (announced || drafted) {
+                        if previewed && (announced || drafted) && !kept {
                             let mut update = translate::tool_delta(&id, &name);
                             structured::extend(&mut update, card_fields);
                             turn.update(structured::only_structured(update), answers, run);
@@ -1248,7 +1252,11 @@ impl EventPump {
                         continue;
                     };
                     calls.announced.insert(id.clone(), Arc::from(name.as_str()));
-                    if drafted && !announced {
+                    if kept {
+                        structured::only_plain(translate::tool_preview(
+                            &registry, &id, &name, preview, !announced,
+                        ))
+                    } else if drafted && !announced {
                         let creation =
                             translate::tool_preview(&registry, &id, &name, preview.clone(), true);
                         turn.update(structured::only_plain(creation), answers, run);
@@ -1273,13 +1281,34 @@ impl EventPump {
                     let start = |first| {
                         translate::tool_start(&registry, &event, &cwd, home.as_deref(), first)
                     };
-                    if drafted && first {
+                    let mut update = if drafted && first {
                         turn.update(structured::only_plain(start(true)), answers, run);
                         structured::only_structured(start(false))
                     } else {
                         start(first)
+                    };
+                    calls.rewritten(&event.id, &mut update);
+                    if event.early {
+                        let call = EarlyCall {
+                            tool: Arc::clone(&event.tool),
+                            ended: None,
+                        };
+                        calls.early.insert(event.id.clone(), call);
                     }
+                    update
                 }
+                AgentEvent::ToolAdopted { id, revised } => match calls.adopted(&id, revised) {
+                    Some(update) => update,
+                    None => continue,
+                },
+                AgentEvent::ToolAbandoned {
+                    id,
+                    reason,
+                    finished,
+                } => match calls.abandoned(&id, Abandonment { reason, finished }) {
+                    Some(update) => update,
+                    None => continue,
+                },
                 AgentEvent::ToolOutput { id, content } => {
                     let name = calls.announced.get(&id).map(|name| &**name);
                     translate::tool_output(&id, name, &content)
@@ -1287,6 +1316,12 @@ impl EventPump {
                 AgentEvent::ToolDone(event) => {
                     calls.drafts.remove(&event.id);
                     calls.announced.remove(&event.id);
+                    if let Some(call) = calls.early.get_mut(&event.id) {
+                        call.ended = Some(match event.is_error {
+                            true => ToolCallStatus::Failed,
+                            false => ToolCallStatus::Completed,
+                        });
+                    }
                     // A finished todo_write is the agent's plan changing, which
                     // ACP reports separately from the call that caused it.
                     if let Some(plan) = plans.finished(&event.id, &event.output) {
@@ -1445,9 +1480,70 @@ struct Calls {
     drafts: OpenCalls,
     /// The call each open permission request is shown on, by request id.
     asking: HashMap<String, String>,
+    /// Calls that started before their response was whole, until a dispatch
+    /// takes each over or none will.
+    early: HashMap<String, EarlyCall>,
+    /// Announced calls a structured client was told the end of, which every
+    /// other client holds open until the turn ends.
+    closed: HashSet<String>,
+}
+
+struct EarlyCall {
+    tool: Arc<str>,
+    /// How it ended, once it has.
+    ended: Option<ToolCallStatus>,
 }
 
 impl Calls {
+    /// Whether the early call `id` finished and waits to be taken over. A
+    /// structured client keeps its row as the run left it while a retried
+    /// response writes the call again.
+    fn kept(&self, id: &str) -> bool {
+        self.early.get(id).is_some_and(|call| call.ended.is_some())
+    }
+
+    /// Tells a structured client the dispatch of its response took the early
+    /// call `id` over. One that had finished states how again, since a retried
+    /// response may have drawn it as a draft since.
+    fn adopted(&mut self, id: &str, revised: bool) -> Option<SessionUpdate> {
+        let call = self.early.remove(id)?;
+        self.drafts.remove(id);
+        let mut update = match call.ended {
+            Some(status) => translate::tool_status(id, Some(&call.tool), status),
+            None => translate::tool_delta(id, &call.tool),
+        };
+        if call.ended.is_some() && self.announced.contains_key(id) {
+            self.closed.insert(id.to_owned());
+        }
+        structured::extend(&mut update, structured::adopted(revised));
+        Some(structured::only_structured(update))
+    }
+
+    /// Tells a structured client no dispatch will take the early call `id`
+    /// over, which ends it there: cancelled when it was still running, as it
+    /// ended when it had finished.
+    fn abandoned(&mut self, id: &str, abandonment: Abandonment) -> Option<SessionUpdate> {
+        let call = self.early.remove(id)?;
+        self.drafts.remove(id);
+        let mut update = match call.ended {
+            Some(status) => translate::tool_status(id, Some(&call.tool), status),
+            None => translate::tool_cancelled(id, &call.tool),
+        };
+        if self.announced.contains_key(id) {
+            self.closed.insert(id.to_owned());
+        }
+        structured::extend(&mut update, structured::abandoned(abandonment));
+        Some(structured::only_structured(update))
+    }
+
+    /// Clears what a structured client was told of an abandoned call when a
+    /// retried response writes a call under the same id.
+    fn rewritten(&mut self, id: &str, update: &mut SessionUpdate) {
+        if self.closed.remove(id) {
+            structured::extend(update, structured::rewritten());
+        }
+    }
+
     fn tool(&self, id: &str) -> Option<&Arc<str>> {
         self.announced.get(id).or_else(|| self.drafts.get(id))
     }
@@ -1538,13 +1634,24 @@ impl TurnOutput<'_> {
             announced,
             drafts,
             asking,
+            early,
+            closed,
         } = calls;
         asking.clear();
+        early.clear();
         drafts.retain(|id, _| !announced.contains_key(id));
         for mut update in translate::cancel_open_calls(announced) {
             structured::extend(&mut update, structured::stage(None));
+            let told = matches!(
+                &update,
+                SessionUpdate::ToolCallUpdate(call) if closed.contains(&*call.tool_call_id.0)
+            );
+            if told {
+                update = structured::only_plain(update);
+            }
             self.update(update, owned, run);
         }
+        closed.clear();
         for update in translate::cancel_open_calls(drafts) {
             self.update(unstaged(update), owned, run);
         }
@@ -1809,19 +1916,20 @@ mod tests {
     use caudra_agent::tools::test_support::stub_ctx;
     use caudra_agent::tools::{QUESTION_TOOL_NAME, ToolEffect, VIEW_IMAGE_TOOL_NAME, native};
     use caudra_agent::types::{
-        AnswerKind, Answerer, AskedQuestion, QuestionDelivery, QuestionEvent, QuestionSource,
-        ToolDoneEvent, ToolStartEvent, TurnCompleteEvent,
+        AbandonReason, AnswerKind, Answerer, AskedQuestion, QuestionDelivery, QuestionEvent,
+        QuestionSource, ToolDoneEvent, ToolStartEvent, TurnCompleteEvent,
     };
     use caudra_agent::{
-        DoneReason, EventSender, History, StoredSession, SubagentEnd, SubagentHistoryStore,
-        SubagentInfo, ToolAccounting,
+        DoneReason, EventSender, History, OpenTurn, StoredSession, SubagentEnd,
+        SubagentHistoryStore, SubagentInfo, ToolAccounting, record_tool_call,
     };
     use caudra_automation::meta::TriggerKind;
     use caudra_automation::snapshot::{FiringStatus, FiringSummary};
     use caudra_config::FeatureFlags;
     use caudra_providers::pdf::{AttachedPdfError, PDF_PAGES_OVER_BUDGET, PDFS_TOO_LARGE};
     use caudra_providers::{
-        Billing, ContentBlock as MsgBlock, Role, TokenUsage, expand_message_in,
+        Billing, ContentBlock as MsgBlock, HistoryItem, Message, Role, TokenUsage,
+        expand_message_in,
     };
     use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::sessions::{PermissionMode, StoredMode};
@@ -1829,7 +1937,7 @@ mod tests {
     use caudra_storage::usage_ledger::LedgerPurpose;
     use caudra_storage::{StateDir, background::ShellJobMetadata};
     use caudra_terminal_host::status::PaneState;
-    use serde_json::Value;
+    use serde_json::{Map, Value};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -1843,13 +1951,13 @@ mod tests {
         AskCaps, AskKind, BOUNDARY_METHOD, CANCEL_REQUEST_METHOD, ConnectionId, Frame,
         REQUEST_RESOLVED_METHOD,
     };
-    use crate::restore::{restored_mode, restored_plan};
+    use crate::restore::{replay_stored, restored_mode, restored_plan};
     use crate::server::SessionSlot;
     use crate::test_support::{
         ADVISORY_PROBABILITY, AgentQueue, CANCELLED, CAUDRA_REQUEST_ID, DELETE_CAUTION, FAST_SPEC,
         PDF_DATA, PDF_NAME, PDF_URI, PLAN_FILE, PROMPT_ID, TestServer, ZIP_MIME, blob_block,
-        caller, no_server, owe, owe_named, permission_manager, permission_request, settled,
-        state_dir, stored_local_plan,
+        caller, history_items, no_server, owe, owe_named, permission_manager, permission_request,
+        settled, state_dir, stored_local_plan,
     };
     use crate::turn::{META_DURATION_MS, META_PROMPT_ID};
 
@@ -1919,6 +2027,46 @@ mod tests {
     /// How [`stages`] spells a `stage` of `null`, and a field left unsaid.
     const STAGE_OVER: &str = "over";
     const UNSAID: &str = "-";
+    const STATUS: &str = "status";
+    /// What [`lifecycle`] reads of a call's `_meta.caudra`.
+    const LIFECYCLE_FIELDS: [&str; 4] = [
+        structured::PROVENANCE,
+        structured::REVISED,
+        structured::ABANDONED,
+        structured::OUTCOME,
+    ];
+    /// What a reload must say of a call as its live updates did.
+    const PARITY_FIELDS: [&str; 5] = [
+        structured::OUTCOME,
+        META_DURATION_MS,
+        structured::PROVENANCE,
+        structured::REVISED,
+        structured::ABANDONED,
+    ];
+    const STORED_PROMPT: &str = "run the tests";
+    const TURN_PROVIDER: &str = "anthropic";
+    const FIRST_MODEL: &str = "anthropic/claude-first";
+    const FIRST_REQUEST_INPUT: u64 = 100;
+    const SECOND_REQUEST_INPUT: u64 = 40;
+    const FIRST_REQUEST_COST: f64 = 0.5;
+    const SECOND_REQUEST_COST: f64 = 0.25;
+    const USAGE_FIELDS: [&str; 4] = [
+        "input_tokens",
+        "output_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ];
+    /// What no line a plain client is sent may hold.
+    const PLAIN_NEVER_READS: [&str; 8] = [
+        structured::STAGE,
+        structured::STRUCTURED_ONLY,
+        structured::PLAIN_ONLY,
+        structured::PROVENANCE,
+        structured::REVISED,
+        structured::ABANDONED,
+        structured::TURN_USAGE,
+        structured::TURN_TOTALS,
+    ];
     const EACH_ONCE_IN_ORDER: &str =
         "every subscriber must get each state change and automation event once, in order";
 
@@ -2672,6 +2820,11 @@ mod tests {
     }
 
     fn shell_start(id: &str) -> AgentEvent {
+        shell_start_when(id, false)
+    }
+
+    /// The shell call `id` starting, before its response was whole if `early`.
+    fn shell_start_when(id: &str, early: bool) -> AgentEvent {
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
             id: id.into(),
             effect: ToolEffect::Unknown,
@@ -2682,6 +2835,7 @@ mod tests {
             input: None,
             raw_input: None,
             output: None,
+            early,
         }))
     }
 
@@ -3036,11 +3190,30 @@ mod tests {
     #[test_case(vec![drafted(), written(Some(DRAFT_TITLE), None, false), retry(), drafted(), started(), done(DoneReason::EndTurn)] ; "a_retried_stream")]
     #[test_case(vec![started(), done(DoneReason::Cancelled)] ; "a_call_the_turn_ended_under")]
     #[test_case(vec![reply_started(CaudraId::generate()), AgentEvent::ThinkingDelta { text: REPLY_TEXT.into() }, AgentEvent::TextDelta { text: REPLY_TEXT.into() }] ; "a_reply")]
+    #[test_case(vec![started_early(), adopted(false), finished(ToolOutcome::Ok, RAN_MS), done(DoneReason::EndTurn)] ; "an_early_call_adopted_while_it_ran")]
+    #[test_case(vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), adopted(true), done(DoneReason::EndTurn)] ; "an_early_call_adopted_with_revised_arguments")]
+    #[test_case(vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), abandoned(AbandonReason::NotClaimed, true), done(DoneReason::EndTurn)] ; "an_early_call_nothing_claimed")]
+    #[test_case(vec![started_early(), abandoned(AbandonReason::StreamReset, false), done(DoneReason::Cancelled)] ; "an_early_call_abandoned_under_an_ended_turn")]
+    #[test_case(vec![started_early(), abandoned(AbandonReason::StreamReset, false), AgentEvent::StreamReset, drafted(), closed(), started(), finished(ToolOutcome::Ok, RAN_MS), done(DoneReason::EndTurn)] ; "an_abandoned_early_call_a_retry_wrote_again")]
+    #[test_case(vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), AgentEvent::StreamReset, drafted(), written(Some(DRAFT_TITLE), None, false), adopted(false), done(DoneReason::EndTurn)] ; "a_finished_early_call_a_retry_adopted")]
+    #[test_case(vec![AgentEvent::UserExchangeAdmitted { group_id: CaudraId::generate() }, request(usage(FIRST_REQUEST_INPUT), Some(FIRST_REQUEST_COST), FIRST_MODEL), request(usage(SECOND_REQUEST_INPUT), None, REPLY_MODEL), done(DoneReason::EndTurn)] ; "a_turn_of_two_requests")]
     fn a_plain_client_is_sent_the_lines_it_was_before(events: Vec<AgentEvent>) {
         let before = events
             .iter()
-            .filter(|event| !matches!(event, AgentEvent::ToolPending { .. }))
+            .filter(|event| {
+                !matches!(
+                    event,
+                    AgentEvent::ToolPending { .. }
+                        | AgentEvent::ToolAdopted { .. }
+                        | AgentEvent::ToolAbandoned { .. }
+                )
+            })
             .map(|event| match event {
+                AgentEvent::ToolStart(start) => {
+                    let mut start = start.clone();
+                    start.early = false;
+                    AgentEvent::ToolStart(start)
+                }
                 AgentEvent::MessageStarted { id, .. } => AgentEvent::MessageStarted {
                     id: *id,
                     model: String::new(),
@@ -3071,14 +3244,354 @@ mod tests {
         let now = lines(events);
 
         assert!(!now.is_empty());
-        for marker in [
-            structured::STAGE,
-            structured::STRUCTURED_ONLY,
-            structured::PLAIN_ONLY,
-        ] {
+        for marker in PLAIN_NEVER_READS {
             assert!(now.iter().all(|line| !line.contains(marker)), "{marker}");
         }
         assert_eq!(now, lines(before));
+    }
+
+    fn started_early() -> AgentEvent {
+        shell_start_when(CAUDRA_REQUEST_ID, true)
+    }
+
+    fn adopted(revised: bool) -> AgentEvent {
+        AgentEvent::ToolAdopted {
+            id: CAUDRA_REQUEST_ID.into(),
+            revised,
+        }
+    }
+
+    fn abandoned(reason: AbandonReason, finished: bool) -> AgentEvent {
+        AgentEvent::ToolAbandoned {
+            id: CAUDRA_REQUEST_ID.into(),
+            reason,
+            finished,
+        }
+    }
+
+    /// Each update of a call as its status and what it says of an early run,
+    /// a field it leaves unsaid left out.
+    fn lifecycle(updates: &[Value]) -> Value {
+        updates
+            .iter()
+            .filter(|update| update["toolCallId"].is_string())
+            .map(|update| {
+                let caudra = &update["_meta"][META_NAMESPACE];
+                let said = LIFECYCLE_FIELDS
+                    .iter()
+                    .filter_map(|field| Some((*field, caudra.get(field)?)));
+                update
+                    .get(STATUS)
+                    .map(|status| (STATUS, status))
+                    .into_iter()
+                    .chain(said)
+                    .map(|(field, value)| (field.to_owned(), value.clone()))
+                    .collect::<Map<_, _>>()
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    #[test_case(
+        vec![started_early(), adopted(false), finished(ToolOutcome::Ok, RAN_MS)],
+        json!([{"status": "in_progress", "provenance": "early"}, {"provenance": "adopted"}, {"status": "completed"}])
+        ; "adopted_while_it_runs"
+    )]
+    #[test_case(
+        vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), adopted(false)],
+        json!([{"status": "in_progress", "provenance": "early"}, {"status": "completed"}, {"status": "completed", "provenance": "adopted"}])
+        ; "adopted_once_it_finished"
+    )]
+    #[test_case(
+        vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), adopted(true)],
+        json!([{"status": "in_progress", "provenance": "early"}, {"status": "completed"}, {"status": "completed", "provenance": "adopted", "revised": true}])
+        ; "adopted_with_revised_arguments"
+    )]
+    #[test_case(
+        vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), AgentEvent::StreamReset, drafted(), closed(), adopted(false)],
+        json!([{"status": "in_progress", "provenance": "early"}, {"status": "completed"}, {"status": "completed", "provenance": "adopted"}])
+        ; "finished_then_adopted_by_the_retry_that_wrote_it_again"
+    )]
+    #[test_case(
+        vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), AgentEvent::StreamReset, drafted(), written(Some(DRAFT_TITLE), None, false), closed(), adopted(true)],
+        json!([{"status": "in_progress", "provenance": "early"}, {"status": "completed"}, {"status": "completed", "provenance": "adopted", "revised": true}])
+        ; "finished_then_adopted_by_the_retry_that_revised_it"
+    )]
+    #[test_case(
+        vec![started_early(), finished(ToolOutcome::Cancelled, RAN_MS), adopted(false)],
+        json!([{"status": "in_progress", "provenance": "early"}, {"status": "failed", "outcome": "cancelled"}, {"status": "failed", "provenance": "adopted"}])
+        ; "cancelled_mid_flight_then_adopted"
+    )]
+    #[test_case(
+        vec![started_early(), abandoned(AbandonReason::StreamReset, false), AgentEvent::StreamReset, done(DoneReason::EndTurn)],
+        json!([{"status": "in_progress", "provenance": "early"}, {"status": "failed", "provenance": "abandoned", "abandoned": {"reason": "stream_reset", "finished": false}, "outcome": "cancelled"}])
+        ; "abandoned_mid_flight_by_a_reset_stream"
+    )]
+    #[test_case(
+        vec![started_early(), abandoned(AbandonReason::StreamReset, false), finished(ToolOutcome::Cancelled, RAN_MS)],
+        json!([{"status": "in_progress", "provenance": "early"}, {"status": "failed", "provenance": "abandoned", "abandoned": {"reason": "stream_reset", "finished": false}, "outcome": "cancelled"}, {"status": "failed", "outcome": "cancelled"}])
+        ; "abandoned_mid_flight_before_its_run_answered"
+    )]
+    #[test_case(
+        vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), abandoned(AbandonReason::NotClaimed, true)],
+        json!([{"status": "in_progress", "provenance": "early"}, {"status": "completed"}, {"status": "completed", "provenance": "abandoned", "abandoned": {"reason": "not_claimed", "finished": true}}])
+        ; "finished_and_never_claimed"
+    )]
+    #[test_case(
+        vec![started_early(), finished(ToolOutcome::Timeout, RAN_MS), AgentEvent::StreamReset, abandoned(AbandonReason::StreamReset, true)],
+        json!([{"status": "in_progress", "provenance": "early"}, {"status": "failed", "outcome": "timeout"}, {"status": "failed", "provenance": "abandoned", "abandoned": {"reason": "stream_reset", "finished": true}}])
+        ; "failed_and_left_behind_by_a_reset_stream"
+    )]
+    #[test_case(
+        vec![started_early(), abandoned(AbandonReason::StreamReset, false), AgentEvent::StreamReset, drafted(), closed(), started(), finished(ToolOutcome::Ok, RAN_MS)],
+        json!([{"status": "in_progress", "provenance": "early"}, {"status": "failed", "provenance": "abandoned", "abandoned": {"reason": "stream_reset", "finished": false}, "outcome": "cancelled"}, {"provenance": null, "abandoned": null, "outcome": null}, {}, {"status": "in_progress"}, {"status": "completed"}])
+        ; "abandoned_then_written_again_by_a_retry"
+    )]
+    #[test_case(
+        vec![started_early(), abandoned(AbandonReason::StreamReset, false), started_early()],
+        json!([{"status": "in_progress", "provenance": "early"}, {"status": "failed", "provenance": "abandoned", "abandoned": {"reason": "stream_reset", "finished": false}, "outcome": "cancelled"}, {"status": "in_progress", "provenance": "early", "abandoned": null, "outcome": null}])
+        ; "abandoned_then_started_early_again_by_a_retry"
+    )]
+    #[test_case(
+        vec![started(), finished(ToolOutcome::Ok, RAN_MS)],
+        json!([{"status": "in_progress"}, {"status": "completed"}])
+        ; "a_call_its_whole_response_started_says_nothing"
+    )]
+    fn a_structured_client_follows_an_early_call(events: Vec<AgentEvent>, expected: Value) {
+        assert_eq!(lifecycle(&sent_updates(true, events)), expected);
+    }
+
+    /// The turn of [`STORED_PROMPT`] with the call `events` tell of. Its
+    /// result is an error when the call failed or its dispatch adopted it
+    /// with revised arguments, as the dispatch tells the model.
+    fn call_history(events: &[AgentEvent]) -> Vec<HistoryItem> {
+        let is_error = events.iter().any(|event| match event {
+            AgentEvent::ToolAdopted { revised, .. } => *revised,
+            AgentEvent::ToolDone(done) => done.is_error,
+            _ => false,
+        });
+        history_items(&[
+            Message::user(STORED_PROMPT.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![MsgBlock::ToolUse {
+                    id: CAUDRA_REQUEST_ID.into(),
+                    name: SHELL_TOOL.into(),
+                    input: json!({}),
+                    thought_signature: None,
+                }],
+                ..Default::default()
+            },
+            Message {
+                role: Role::User,
+                content: vec![MsgBlock::ToolResult {
+                    tool_use_id: CAUDRA_REQUEST_ID.into(),
+                    content: String::new(),
+                    is_error,
+                    output_ref: None,
+                }],
+                ..Default::default()
+            },
+        ])
+    }
+
+    fn stored(
+        history: Vec<HistoryItem>,
+        events: &[AgentEvent],
+        kept: bool,
+    ) -> (TempDir, StateDir, CaudraId) {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().to_path_buf());
+        let mut session = StoredSession::new(FAST_SPEC, &temp.path().to_string_lossy());
+        session.replace_messages(history);
+        let admitted = AgentEvent::UserExchangeAdmitted {
+            group_id: session.messages()[0].group_id,
+        };
+        let mut turn = OpenTurn::default();
+        for event in iter::once(&admitted).chain(events) {
+            if kept {
+                record_tool_call(event, || &mut session);
+                turn.record(&envelope(event.clone()), || &mut session);
+            }
+            if let AgentEvent::ToolDone(done) = event {
+                session.insert_tool_output(done.id.clone(), done.output.clone());
+            }
+        }
+        session.save(&storage).unwrap();
+        let id = session.id;
+        (temp, storage, id)
+    }
+
+    /// `history` stored with what `events` tell of its turn, as its owner
+    /// folds them when `kept`, or as a build that kept no record of a call
+    /// or a turn stored it.
+    fn replayed(
+        history: Vec<HistoryItem>,
+        events: &[AgentEvent],
+        kept: bool,
+    ) -> Vec<SessionUpdate> {
+        let (temp, storage, id) = stored(history, events, kept);
+        replay_stored(&ToolRegistry::default(), &storage, id, temp.path(), false).unwrap()
+    }
+
+    /// The last update a structured client is replayed of the call `events`
+    /// tell of.
+    fn reloaded(events: &[AgentEvent]) -> Value {
+        replayed(call_history(events), events, true)
+            .iter()
+            .map(|update| serde_json::to_value(update).unwrap())
+            .rfind(|update| {
+                update["toolCallId"] == CAUDRA_REQUEST_ID
+                    && update["_meta"][META_NAMESPACE][structured::PLAIN_ONLY].is_null()
+            })
+            .unwrap()
+    }
+
+    /// Every line a client, `structured` or not, is [`replayed`].
+    fn replayed_lines(
+        structured: bool,
+        history: Vec<HistoryItem>,
+        events: &[AgentEvent],
+        kept: bool,
+    ) -> Vec<String> {
+        let (loader, frames) = Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+        loader.structured(structured);
+        let mut replay = loader.reserve_load().unwrap();
+        replay.hold(
+            &SessionId::from(CALLS_SESSION),
+            replayed(history, events, kept),
+        );
+        replay.send();
+        frames
+            .queue
+            .drain()
+            .filter_map(|frame| match frame {
+                Frame::Replay(line) => Some(line.to_string()),
+                Frame::Line { .. } | Frame::End => None,
+            })
+            .collect()
+    }
+
+    #[test_case(vec![started(), finished(ToolOutcome::Ok, RAN_MS)] ; "an_ordinary_call")]
+    #[test_case(vec![started(), finished(ToolOutcome::Timeout, RAN_MS)] ; "a_call_that_timed_out")]
+    #[test_case(vec![started_early(), adopted(false), finished(ToolOutcome::Ok, RAN_MS)] ; "an_early_call_adopted_while_it_ran")]
+    #[test_case(vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), adopted(true)] ; "an_early_call_adopted_with_revised_arguments")]
+    #[test_case(vec![started_early(), finished(ToolOutcome::Cancelled, RAN_MS), adopted(false)] ; "an_early_call_cancelled_mid_flight")]
+    fn a_reloaded_call_ends_as_its_live_updates_left_it(events: Vec<AgentEvent>) {
+        let reloaded = reloaded(&events);
+
+        let mut live = Map::new();
+        let mut live_status = None;
+        for update in sent_updates(true, events) {
+            if let Some(Value::Object(said)) = update.pointer("/_meta/caudra") {
+                live.extend(said.clone());
+            }
+            live_status = update.get(STATUS).cloned().or(live_status);
+        }
+
+        let said = &reloaded["_meta"][META_NAMESPACE];
+        for field in PARITY_FIELDS {
+            assert_eq!(said.get(field), live.get(field), "{field}");
+        }
+        assert_eq!(reloaded.get(STATUS), live_status.as_ref(), "{STATUS}");
+        assert!(live.contains_key(META_DURATION_MS));
+    }
+
+    fn request(usage: TokenUsage, cost: Option<f64>, model: &str) -> AgentEvent {
+        AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+            interrupted: false,
+            message: Message::default(),
+            usage,
+            model: model.into(),
+            provider: TURN_PROVIDER.into(),
+            purpose: LedgerPurpose::Chat,
+            cost,
+            billing: Billing::Api,
+            account: None,
+            context_size: None,
+            context_window: CONTEXT_WINDOW,
+        }))
+    }
+
+    fn usage(input: u64) -> TokenUsage {
+        TokenUsage {
+            input,
+            output: input + 1,
+            cache_creation: input + 2,
+            cache_read: input + 3,
+        }
+    }
+
+    /// A reloaded turn states as its totals the sum of the `turnUsage` its
+    /// requests were sent live, under the model that answered last.
+    #[test_case(Some(SECOND_REQUEST_COST) ; "every_request_priced")]
+    #[test_case(None ; "a_request_with_no_known_cost")]
+    fn a_reloaded_turn_totals_what_its_requests_were_sent_live(second_cost: Option<f64>) {
+        let events = vec![
+            request(
+                usage(FIRST_REQUEST_INPUT),
+                Some(FIRST_REQUEST_COST),
+                FIRST_MODEL,
+            ),
+            request(usage(SECOND_REQUEST_INPUT), second_cost, REPLY_MODEL),
+            done(DoneReason::EndTurn),
+        ];
+        let (temp, storage, id) = stored(call_history(&events), &events, true);
+        let mut updates =
+            replay_stored(&ToolRegistry::default(), &storage, id, temp.path(), false).unwrap();
+        let totals: Vec<_> = updates
+            .iter_mut()
+            .filter_map(structured::take_turn_totals)
+            .collect();
+
+        let live: Vec<_> = sent(true, events)
+            .into_iter()
+            .map(|frame| frame["params"]["event"].clone())
+            .filter(|event| event["type"] == structured::TURN_USAGE)
+            .collect();
+
+        let [totals] = totals.as_slice() else {
+            panic!("one stored turn replays one set of totals: {totals:?}");
+        };
+        assert_eq!(live.len(), 2);
+        for field in USAGE_FIELDS {
+            let sum: u64 = live
+                .iter()
+                .map(|event| event["usage"][field].as_u64().unwrap())
+                .sum();
+            assert_eq!(totals["usage"][field], sum, "{field}");
+        }
+        let cost: Option<f64> = live.iter().map(|event| event["costUsd"].as_f64()).sum();
+        assert_eq!(totals["costUsd"].as_f64(), cost);
+        let last = live.last().unwrap();
+        assert_eq!(
+            (&totals["model"], &totals["provider"]),
+            (&last["model"], &last["provider"])
+        );
+        assert!(totals[META_DURATION_MS].is_u64(), "{totals}");
+    }
+
+    /// Every line a plain client is replayed, compared as text with what it
+    /// was replayed of the same turn stored before calls and turns kept
+    /// records and totals.
+    #[test_case(vec![started(), finished(ToolOutcome::Ok, RAN_MS), request(usage(FIRST_REQUEST_INPUT), Some(FIRST_REQUEST_COST), FIRST_MODEL), done(DoneReason::EndTurn)] ; "a_turn_whose_call_ran")]
+    #[test_case(vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), adopted(true), request(usage(FIRST_REQUEST_INPUT), None, FIRST_MODEL), done(DoneReason::EndTurn)] ; "a_turn_whose_early_call_was_adopted_with_revised_arguments")]
+    #[test_case(vec![started_early(), finished(ToolOutcome::Ok, RAN_MS), abandoned(AbandonReason::NotClaimed, true), request(usage(FIRST_REQUEST_INPUT), Some(FIRST_REQUEST_COST), FIRST_MODEL)] ; "a_running_turn_whose_early_call_nothing_claimed")]
+    fn a_plain_client_is_replayed_the_lines_it_was_before(events: Vec<AgentEvent>) {
+        let history = call_history(&events);
+
+        let now = replayed_lines(false, history.clone(), &events, true);
+
+        assert!(!now.is_empty());
+        for marker in PLAIN_NEVER_READS {
+            assert!(now.iter().all(|line| !line.contains(marker)), "{marker}");
+        }
+        assert_eq!(now, replayed_lines(false, history.clone(), &events, false));
+        assert!(
+            replayed_lines(true, history, &events, true)
+                .iter()
+                .any(|line| line.contains(structured::TURN_TOTALS))
+        );
     }
 
     #[test_case(vec![drafted(), AgentEvent::StreamReset] ; "a_reset_stream")]
@@ -3394,6 +3907,7 @@ mod tests {
                             input: None,
                             raw_input: None,
                             output: None,
+                            early: false,
                         })),
                         task: None,
                         subagent: None,

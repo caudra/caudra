@@ -758,6 +758,7 @@ fn parent_done_reconciles_unresolved_children_and_tools() {
         raw_input: None,
         output: None,
         render_header: None,
+        early: false,
     }))));
     app.update(subagent_msg(
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
@@ -770,6 +771,7 @@ fn parent_done_reconciles_unresolved_children_and_tools() {
             raw_input: None,
             output: None,
             render_header: None,
+            early: false,
         })),
         "task1",
         Some("research"),
@@ -910,6 +912,7 @@ fn agent_error_creates_synthetic_tool_done_with_message() {
         raw_input: None,
         output: None,
         render_header: None,
+        early: false,
     }))));
     assert_eq!(app.main_chat().in_progress_count(), 1);
 

@@ -4,6 +4,7 @@
 //! the turns it is about to drop so compaction and rewind stay recoverable.
 
 use std::cmp::{self, Reverse};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
@@ -23,8 +24,10 @@ use crate::goal_log::StoredGoalCursor;
 use crate::id::CaudraId;
 use crate::permission_state::PermissionRuleRecord;
 use crate::thinking::StoredThinking;
+use crate::tool_calls::ToolCallRecord;
 use crate::tool_ledger::{Latency, ToolOutcome};
 use crate::tool_outputs::ToolOutputId;
+use crate::turn_totals::TurnTotals;
 use crate::usage_ledger::LedgerPurpose;
 use crate::workspace_binding::StoredWorkspaceBinding;
 use serde::de::DeserializeOwned;
@@ -802,6 +805,14 @@ pub struct Session<M, U, T> {
     pub token_usage: U,
     #[serde(default = "HashMap::new")]
     tool_outputs: HashMap<String, Arc<T>>,
+    /// How each call went, by the id its output is stored under. A call that
+    /// never stored an output keeps its record in memory only.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    tool_records: HashMap<String, ToolCallRecord>,
+    /// What each user turn spent and how long it took, by the id of the
+    /// message that prompted it.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    turn_totals: HashMap<CaudraId, TurnTotals>,
     #[serde(default = "HashMap::new", skip_serializing_if = "HashMap::is_empty")]
     subagent_messages: HashMap<String, Arc<Vec<M>>>,
     #[serde(default = "HashMap::new", skip_serializing_if = "HashMap::is_empty")]
@@ -894,6 +905,8 @@ impl<M: Clone, U: Clone, T: Clone> Clone for Session<M, U, T> {
             messages: Arc::clone(&self.messages),
             token_usage: self.token_usage.clone(),
             tool_outputs: self.tool_outputs.clone(),
+            tool_records: self.tool_records.clone(),
+            turn_totals: self.turn_totals.clone(),
             subagent_messages: self.subagent_messages.clone(),
             subagent_task_specs: self.subagent_task_specs.clone(),
             subagents: self.subagents.clone(),
@@ -1245,6 +1258,12 @@ impl StoredSubagentOutcome {
 
 pub trait TitleSource {
     fn first_user_text(&self) -> Option<&str>;
+
+    /// The user turn the item belongs to, as turn totals are keyed. An item
+    /// that names none keeps no turn's totals.
+    fn turn(&self) -> Option<CaudraId> {
+        None
+    }
 }
 
 /// A pasted code block bakes `\n` into a title and skews width-based padding
@@ -1490,6 +1509,8 @@ where
             messages: Arc::default(),
             token_usage: U::default(),
             tool_outputs: HashMap::new(),
+            tool_records: HashMap::new(),
+            turn_totals: HashMap::new(),
             subagent_messages: HashMap::new(),
             subagent_task_specs: HashMap::new(),
             subagents: Vec::new(),
@@ -1524,6 +1545,49 @@ where
 
     pub fn tool_outputs(&self) -> &HashMap<String, Arc<T>> {
         &self.tool_outputs
+    }
+
+    pub fn tool_records(&self) -> &HashMap<String, ToolCallRecord> {
+        &self.tool_records
+    }
+
+    pub fn turn_totals(&self) -> &HashMap<CaudraId, TurnTotals> {
+        &self.turn_totals
+    }
+
+    /// Adds one model request to the totals of the turn `prompt` started.
+    pub fn add_turn_request(&mut self, prompt: CaudraId, request: TurnTotals) {
+        match self.turn_totals.entry(prompt) {
+            Entry::Occupied(mut totals) => totals.get_mut().add(request),
+            Entry::Vacant(totals) => {
+                totals.insert(request);
+            }
+        }
+        self.touch();
+    }
+
+    /// Ends the turn `prompt` started after `duration_ms`. A turn that made
+    /// no request has no totals to end.
+    pub fn end_turn(&mut self, prompt: CaudraId, duration_ms: u64) {
+        if let Some(totals) = self.turn_totals.get_mut(&prompt) {
+            totals.duration_ms = Some(duration_ms);
+            self.touch();
+        }
+    }
+
+    /// Keeps `totals` for the turn `prompt` started, as another session
+    /// kept them.
+    pub fn set_turn_totals(&mut self, prompt: CaudraId, totals: TurnTotals) {
+        self.turn_totals.insert(prompt, totals);
+        self.touch();
+    }
+
+    /// Forgets how the calls that never stored an output went. A record is
+    /// kept only for the output that carries it, so once their turn is over
+    /// nothing will.
+    pub fn drop_unstored_tool_records(&mut self) {
+        let outputs = &self.tool_outputs;
+        self.tool_records.retain(|id, _| outputs.contains_key(id));
     }
 
     pub fn subagent_messages(&self) -> &HashMap<String, Arc<Vec<M>>> {
@@ -1603,6 +1667,17 @@ where
         self.epoch = next_epoch();
         self.messages_revision += 1;
         self.rewritten.history = self.rewrite();
+        self.forget_dropped_turns();
+    }
+
+    /// Forgets the totals of the turns no stored item belongs to any more,
+    /// once a rewrite took their items out of `messages`.
+    fn forget_dropped_turns(&mut self) {
+        if self.turn_totals.is_empty() {
+            return;
+        }
+        let kept: HashSet<CaudraId> = self.messages.iter().filter_map(M::turn).collect();
+        self.turn_totals.retain(|prompt, _| kept.contains(prompt));
     }
 
     pub fn push_message(&mut self, msg: M) {
@@ -1634,6 +1709,7 @@ where
             self.touch();
         } else {
             self.rewritten.history = self.rewrite();
+            self.forget_dropped_turns();
         }
     }
 
@@ -1738,6 +1814,22 @@ where
             self.rewritten.tool_outputs.insert(id, tick);
         } else {
             self.touch();
+        }
+    }
+
+    /// Changes what is known of how call `id` went. A record whose output is
+    /// already stored is stamped for the next save to replace with it; one
+    /// without an output is written when its output is.
+    pub fn amend_tool_record(&mut self, id: &str, amend: impl FnOnce(&mut ToolCallRecord)) {
+        let mut record = self.tool_records.get(id).cloned().unwrap_or_default();
+        amend(&mut record);
+        if self.tool_records.get(id) == Some(&record) {
+            return;
+        }
+        self.tool_records.insert(id.to_owned(), record);
+        if self.tool_outputs.contains_key(id) {
+            let tick = self.rewrite();
+            self.rewritten.tool_outputs.insert(id.to_owned(), tick);
         }
     }
 
@@ -2026,6 +2118,7 @@ where
             }
             keep
         });
+        self.tool_records.retain(|id, _| live.contains(id));
     }
 
     pub fn save(&mut self, dir: &StateDir) -> Result<(), SessionError> {

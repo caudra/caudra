@@ -3748,6 +3748,7 @@ mod tests {
             input: None,
             raw_input: None,
             output: None,
+            early: false,
         }))
     }
 
@@ -3768,6 +3769,8 @@ mod tests {
             annotation: None,
             refused: false,
             accounting: Default::default(),
+            provenance: None,
+            revised: false,
         }
     }
 

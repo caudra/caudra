@@ -269,6 +269,7 @@ fn active_shell_survives_agent_error_while_agent_and_child_tools_fail() {
         raw_input: None,
         output: None,
         render_header: None,
+        early: false,
     }))));
     app.update(subagent_msg(
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
@@ -281,6 +282,7 @@ fn active_shell_survives_agent_error_while_agent_and_child_tools_fail() {
             raw_input: None,
             output: None,
             render_header: None,
+            early: false,
         })),
         "task1",
         Some("research"),
@@ -326,6 +328,7 @@ fn main_shell_exclusion_does_not_protect_same_id_in_child_chat() {
             raw_input: None,
             output: None,
             render_header: None,
+            early: false,
         })),
         "task1",
         Some("research"),

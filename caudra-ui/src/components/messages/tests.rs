@@ -1040,6 +1040,7 @@ fn start(id: &str, tool: &str) -> ToolStartEvent {
         raw_input: None,
         output: None,
         render_header: None,
+        early: false,
     }
 }
 
@@ -2161,6 +2162,7 @@ fn bash_code_start(panel: &mut MessagesPanel, id: &str, code: &str) {
         raw_input: None,
         output: None,
         render_header: None,
+        early: false,
     });
 }
 
@@ -4429,6 +4431,7 @@ fn panel_with_long_tool(tool: &'static str, line_count: usize) -> MessagesPanel 
         raw_input: None,
         output: None,
         render_header: None,
+        early: false,
     });
     panel.tool_done(ToolDoneEvent {
         tool: tool.into(),
@@ -9797,6 +9800,8 @@ fn batch_child(tool: &str, marker: &str) -> caudra_agent::BatchToolEntry {
         annotation: None,
         refused: false,
         accounting: Default::default(),
+        provenance: None,
+        revised: false,
     }
 }
 
@@ -11033,6 +11038,8 @@ fn pending_child(tool: &str) -> caudra_agent::BatchToolEntry {
         annotation: None,
         refused: false,
         accounting: Default::default(),
+        provenance: None,
+        revised: false,
     }
 }
 
@@ -11357,6 +11364,8 @@ fn eager_entry(status: BatchToolStatus) -> BatchToolEntry {
         annotation: Some(EAGER_ANNOTATION.into()),
         refused: false,
         accounting: Default::default(),
+        provenance: None,
+        revised: false,
     }
 }
 

@@ -1448,7 +1448,8 @@ mod tests {
         database
             .connection()
             .execute_batch(&format!(
-                "ALTER TABLE shell_runs DROP COLUMN host; \
+                "ALTER TABLE tool_outputs DROP COLUMN record; DROP TABLE turn_totals; \
+                 ALTER TABLE shell_runs DROP COLUMN host; \
                  ALTER TABLE model_usage DROP COLUMN no_cost_estimate;
                  ALTER TABLE session_purpose_usage DROP COLUMN no_cost_estimate;
                  ALTER TABLE sessions DROP COLUMN archived_at;

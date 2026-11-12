@@ -9,6 +9,7 @@ use agent_client_protocol_schema::v1::{
 };
 use caudra_agent::card::{CardPolicy, Tense};
 use caudra_agent::tools::{ToolEffect, ToolRegistry};
+use caudra_agent::types::{Abandonment, Provenance};
 use caudra_agent::{AgentEvent, History, ToolOutput};
 use caudra_config::UiConfig;
 use caudra_config::config_file::{
@@ -18,6 +19,7 @@ use caudra_config::config_file::{
 use caudra_providers::ContentBlock;
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{SessionDatabase, SessionError};
+use caudra_storage::tool_calls::ToolCallRecord;
 use caudra_storage::{StateDir, StorageError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -25,7 +27,7 @@ use tracing::warn;
 
 use crate::errors::{internal, invalid_params};
 use crate::outbound::Outbound;
-use crate::translate::META_NAMESPACE;
+use crate::translate::{self, META_NAMESPACE};
 use crate::turn::META_DURATION_MS;
 
 #[cfg(test)]
@@ -38,7 +40,7 @@ pub(crate) const INLINE_BYTES: usize = 256 * 1024;
 pub(crate) const PAGE_BYTES: usize = 64 * 1024;
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 64;
-const STRUCTURED_FIELDS: [&str; 8] = [
+const STRUCTURED_FIELDS: [&str; 11] = [
     "output",
     "card",
     "preview",
@@ -47,6 +49,9 @@ const STRUCTURED_FIELDS: [&str; 8] = [
     STAGE,
     OUTCOME,
     META_DURATION_MS,
+    PROVENANCE,
+    REVISED,
+    ABANDONED,
 ];
 /// What the first chunk of an assistant message says of the request that
 /// produced it, the only `_meta.caudra` a chunk of its text carries.
@@ -55,8 +60,21 @@ const MESSAGE_FIELDS: [&str; 2] = [MODEL, THINKING];
 pub(crate) const STAGE: &str = "stage";
 /// How a call that did not end well ended.
 pub(crate) const OUTCOME: &str = "outcome";
+/// Where a call that started before its response was whole ended up. A call
+/// that started once its response had arrived states none.
+pub(crate) const PROVENANCE: &str = "provenance";
+/// Set on a call whose arguments the provider changed after it started.
+pub(crate) const REVISED: &str = "revised";
+/// Why no dispatch took a call over, and whether it had finished.
+pub(crate) const ABANDONED: &str = "abandoned";
 pub(crate) const MODEL: &str = "model";
 pub(crate) const THINKING: &str = "thinking";
+/// What storage keeps of a replayed turn, both the key it rides its last
+/// update under and the type of the event a structured client reads it as.
+pub(crate) const TURN_TOTALS: &str = "turnTotals";
+/// The type of the event that tells a structured client what one model
+/// request of the running turn spent.
+pub(crate) const TURN_USAGE: &str = "turnUsage";
 /// Marks an update in `_meta.caudra` that only a structured client is sent.
 pub(crate) const STRUCTURED_ONLY: &str = "structuredOnly";
 /// Marks an update in `_meta.caudra` that no structured client is sent: the
@@ -234,6 +252,27 @@ pub(crate) fn stage(stage: Option<Stage>) -> Value {
     json!({ STAGE: stage })
 }
 
+/// The `_meta.caudra` fields of a call the dispatch of its response took
+/// over, which also ends any draft a retried response wrote of it.
+pub(crate) fn adopted(revised: bool) -> Value {
+    let mut fields = json!({ PROVENANCE: Provenance::Adopted, STAGE: null });
+    if revised {
+        fields[REVISED] = json!(true);
+    }
+    fields
+}
+
+/// The `_meta.caudra` fields of a call no dispatch will take over.
+pub(crate) fn abandoned(abandonment: Abandonment) -> Value {
+    json!({ PROVENANCE: Provenance::Abandoned, ABANDONED: abandonment, STAGE: null })
+}
+
+/// The `_meta.caudra` fields that clear what an abandoned call said of
+/// itself, for a retried response that writes a call under the same id.
+pub(crate) fn rewritten() -> Value {
+    json!({ PROVENANCE: null, ABANDONED: null, OUTCOME: null })
+}
+
 pub(crate) fn only_structured(mut update: SessionUpdate) -> SessionUpdate {
     extend(&mut update, json!({ STRUCTURED_ONLY: true }));
     update
@@ -260,8 +299,9 @@ pub(crate) fn extend(update: &mut SessionUpdate, fields: Value) {
 }
 
 pub(crate) fn replay(
-    updates: &mut [SessionUpdate],
+    updates: &mut Vec<SessionUpdate>,
     outputs: &HashMap<String, Arc<ToolOutput>>,
+    records: &HashMap<String, ToolCallRecord>,
     history: &History,
     registry: &ToolRegistry,
     policy: &CardPolicy,
@@ -292,7 +332,11 @@ pub(crate) fn replay(
             ))
         })
         .collect();
-    for update in updates {
+    let mut at = 0;
+    while at < updates.len() {
+        let update = &mut updates[at];
+        at += 1;
+        let mut restated = None;
         let fields = match update {
             SessionUpdate::ToolCall(call) => {
                 let name = call
@@ -322,7 +366,11 @@ pub(crate) fn replay(
                 let Ok((output, _)) = bounded(output) else {
                     continue;
                 };
-                let tense = if call.fields.status == Some(ToolCallStatus::Failed) {
+                let record = records.get(&id);
+                restated = record
+                    .and_then(revised_status)
+                    .filter(|status| call.fields.status != Some(*status));
+                let tense = if restated.or(call.fields.status) == Some(ToolCallStatus::Failed) {
                     Tense::Plain
                 } else {
                     Tense::Past
@@ -331,12 +379,81 @@ pub(crate) fn replay(
                 if let Some(documents) = documents.get(&id) {
                     fields["documents"] = json!(documents);
                 }
+                if let (Some(record), Some(fields)) = (record, fields.as_object_mut()) {
+                    fields.extend(translate::recorded(record));
+                }
                 fields
             }
             _ => continue,
         };
         extend(update, fields);
+        if let Some(status) = restated {
+            let mut ended = only_structured(update.clone());
+            if let SessionUpdate::ToolCallUpdate(call) = &mut ended {
+                call.fields.status = Some(status);
+            }
+            extend(update, json!({ PLAIN_ONLY: true }));
+            updates.insert(at, ended);
+            at += 1;
+        }
     }
+}
+
+/// How a call adopted with revised arguments ended, which its stored result
+/// does not say: that result is the error that told the model of the
+/// revision, while the call's row ran the arguments that came first. A
+/// plain client keeps the status the stored result gives it.
+fn revised_status(record: &ToolCallRecord) -> Option<ToolCallStatus> {
+    if record.provenance != Some(Provenance::Adopted) || !record.revised {
+        return None;
+    }
+    Some(if record.outcome?.is_error() {
+        ToolCallStatus::Failed
+    } else {
+        ToolCallStatus::Completed
+    })
+}
+
+fn replayed_meta(update: &mut SessionUpdate) -> Option<&mut Option<Meta>> {
+    match update {
+        SessionUpdate::UserMessageChunk(chunk)
+        | SessionUpdate::AgentMessageChunk(chunk)
+        | SessionUpdate::AgentThoughtChunk(chunk) => Some(&mut chunk.meta),
+        SessionUpdate::ToolCall(call) => Some(&mut call.meta),
+        SessionUpdate::ToolCallUpdate(call) => Some(&mut call.meta),
+        _ => None,
+    }
+}
+
+/// Puts a replayed turn's `totals` on `update`, the last of the turn, until
+/// the replay is framed and [`take_turn_totals`] sends them after it. Answers
+/// whether `update` can carry them.
+pub(crate) fn carry_turn_totals(update: &mut SessionUpdate, totals: &Value) -> bool {
+    let Some(meta) = replayed_meta(update) else {
+        return false;
+    };
+    let namespace = meta
+        .get_or_insert_with(Meta::new)
+        .entry(META_NAMESPACE.to_owned())
+        .or_insert_with(|| json!({}));
+    namespace[TURN_TOTALS] = totals.clone();
+    true
+}
+
+/// Takes the totals [`carry_turn_totals`] put on `update`, which leaves the
+/// update as it was before it carried them.
+pub(crate) fn take_turn_totals(update: &mut SessionUpdate) -> Option<Value> {
+    let meta = replayed_meta(update)?;
+    let fields = meta.as_mut()?;
+    let namespace = fields.get_mut(META_NAMESPACE)?.as_object_mut()?;
+    let totals = namespace.shift_remove(TURN_TOTALS)?;
+    if namespace.is_empty() {
+        fields.shift_remove(META_NAMESPACE);
+    }
+    if fields.is_empty() {
+        *meta = None;
+    }
+    Some(totals)
 }
 
 pub(crate) fn preview(event: &AgentEvent) -> Option<Value> {
@@ -379,7 +496,7 @@ pub(crate) fn event(event: &AgentEvent) -> Option<Value> {
             )
         }
         AgentEvent::TurnComplete(turn) => Some(
-            json!({ "type": "turnUsage", "usage": turn.usage, "costUsd": turn.cost, "model": turn.model, "provider": turn.provider }),
+            json!({ "type": TURN_USAGE, "usage": turn.usage, "costUsd": turn.cost, "model": turn.model, "provider": turn.provider }),
         ),
         AgentEvent::ToolPending { .. }
         | AgentEvent::ToolAnnotation { .. }
@@ -448,6 +565,8 @@ pub(crate) fn event(event: &AgentEvent) -> Option<Value> {
         | AgentEvent::PermissionRequestUpdated(_)
         | AgentEvent::PermissionRequestResolved { .. }
         | AgentEvent::StreamReset
+        | AgentEvent::ToolAdopted { .. }
+        | AgentEvent::ToolAbandoned { .. }
         | AgentEvent::AuthRequired { .. }
         | AgentEvent::SubagentProgress { .. }
         | AgentEvent::SubagentFinished { .. }
@@ -520,6 +639,9 @@ impl Stream {
                 self.calls
                     .insert(start.id.clone(), (start.effect, start.summary.clone()));
                 fields.insert(STAGE.into(), Value::Null);
+                if start.early {
+                    fields.insert(PROVENANCE.into(), json!(Provenance::Early));
+                }
                 if let Some(output) = &start.output {
                     fields.insert("output".into(), self.payload(&start.id, output, outbound));
                 }

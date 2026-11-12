@@ -23,7 +23,8 @@ use crate::tools::registry::{
 use crate::tools::schema::{ParamSchema, Property, to_json_schema, validate};
 use crate::tools::{DescriptionContext, ToolContext, ToolEffect};
 use crate::types::{
-    BatchProgressEvent, BatchToolEntry, BatchToolStatus, ToolDoneEvent, ToolOutput, ToolStartEvent,
+    BatchProgressEvent, BatchToolEntry, BatchToolStatus, Provenance, ToolDoneEvent, ToolOutput,
+    ToolStartEvent,
 };
 use crate::{AgentEvent, task_set::TaskSet};
 
@@ -271,6 +272,8 @@ impl Child {
             annotation: None,
             refused: false,
             accounting: Default::default(),
+            provenance: None,
+            revised: false,
         }
     }
 }
@@ -342,7 +345,8 @@ impl BatchCall {
                 set.spawn(async move {
                     if let Some(start) = adopted.start() {
                         publish(&entries, index, &ctx, |entry| {
-                            adopt_row(entry, started_entry(start));
+                            adopt_row(entry, started_entry(&start));
+                            adopted.mark(entry);
                         });
                     }
                     let done = adopted.finish().await;
@@ -354,7 +358,10 @@ impl BatchCall {
                     {
                         observations.finish(done.is_error);
                     }
-                    publish(&entries, index, &ctx, |entry| settle_entry(entry, &done));
+                    publish(&entries, index, &ctx, |entry| {
+                        settle_entry(entry, &done);
+                        adopted.mark(entry);
+                    });
                     (index, done.model_output, done.documents)
                 });
                 continue;
@@ -516,6 +523,8 @@ pub(crate) fn started_entry(start: &ToolStartEvent) -> BatchToolEntry {
         annotation: None,
         refused: false,
         accounting: Default::default(),
+        provenance: start.early.then_some(Provenance::Early),
+        revised: false,
     }
 }
 
@@ -1194,6 +1203,8 @@ mod tests {
             annotation: None,
             refused: false,
             accounting: Default::default(),
+            provenance: None,
+            revised: false,
         }
     }
 

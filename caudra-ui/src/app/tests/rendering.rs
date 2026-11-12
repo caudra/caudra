@@ -291,6 +291,7 @@ fn cancel_resets_all_chats_and_indices() {
             raw_input: None,
             output: None,
             render_header: None,
+            early: false,
         })),
         TASK_ID,
         None,

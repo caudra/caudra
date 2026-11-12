@@ -1,4 +1,5 @@
 use std::future::{Future, pending};
+use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -13,8 +14,11 @@ use crate::mcp::McpSession;
 use crate::permissions::canonical_json;
 use crate::tools::json_repair::RepairState;
 use crate::tools::native::batch;
-use crate::tools::{CODE_TOOL_NAME, ToolContext, ToolEffect, ToolLive};
-use crate::types::{BatchToolEntry, BatchToolStatus, ToolDoneEvent, ToolOutput, ToolStartEvent};
+use crate::tools::{CODE_TOOL_NAME, ToolContext, ToolEffect, ToolFailure, ToolLive};
+use crate::types::{
+    AbandonReason, BatchProgressEvent, BatchToolEntry, BatchToolStatus, Provenance, ToolDoneEvent,
+    ToolOutput, ToolStartEvent,
+};
 use caudra_providers::{ContentBlock, Message, Role, StreamResponse, ToolNameAliases};
 
 const PANICKED: &str = "internal error: tool panicked";
@@ -58,7 +62,10 @@ struct Run {
     /// because a call that never published a header has nothing else to be
     /// named by in the report.
     request: String,
-    start: Arc<Mutex<Option<ToolStartEvent>>>,
+    /// Admitted before the response naming it was whole, so the dispatch
+    /// that claims it takes over a run it did not start.
+    speculative: bool,
+    progress: Arc<Mutex<Progress>>,
     result: Arc<OnceCell<ToolDoneEvent>>,
     /// Dropping either of these stops the call: the token fires on drop and a
     /// dropped task is a cancelled one.
@@ -72,10 +79,11 @@ impl Run {
     }
 
     fn started(&self) -> Option<ToolStartEvent> {
-        self.start
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        progress(&self.progress).start.clone()
+    }
+
+    fn peek(&self) -> Peeked {
+        progress(&self.progress).peek(self.result.get().cloned())
     }
 
     /// What the report calls this run: the header it introduced itself with,
@@ -89,10 +97,50 @@ impl Run {
     }
 }
 
+/// What a run has shown so far. Its task, whoever claims it and whoever
+/// abandons it share this, and each tells the front ends what it changed
+/// while holding it, so they hear of the start, the takeover, the answer and
+/// the abandonment in the order those happened.
+#[derive(Default)]
+struct Progress {
+    start: Option<ToolStartEvent>,
+    /// Set by the dispatch that took over a run it did not start, with
+    /// whether the arguments have been revised since the run was admitted.
+    adopted: Option<bool>,
+    /// The front ends were told no dispatch will claim it, after which the
+    /// run tells them nothing more.
+    abandoned: bool,
+}
+
+impl Progress {
+    fn provenance(&self) -> Option<Provenance> {
+        match (self.adopted, &self.start) {
+            (Some(_), _) => Some(Provenance::Adopted),
+            (None, Some(start)) if start.early => Some(Provenance::Early),
+            (None, _) => None,
+        }
+    }
+
+    fn peek(&self, done: Option<ToolDoneEvent>) -> Peeked {
+        Peeked {
+            start: self.start.clone(),
+            done,
+            provenance: self.provenance(),
+            revised: self.adopted == Some(true),
+        }
+    }
+}
+
+fn progress(shared: &Mutex<Progress>) -> MutexGuard<'_, Progress> {
+    shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// A run the batch took over. Holding it keeps the call alive; dropping it
 /// without finishing cancels it.
 pub struct Adopted {
-    start: Option<ToolStartEvent>,
+    progress: Arc<Mutex<Progress>>,
     result: Arc<OnceCell<ToolDoneEvent>>,
     _cancel: CancelTrigger,
     _task: smol::Task<()>,
@@ -101,13 +149,20 @@ pub struct Adopted {
 
 impl Adopted {
     /// The header the call introduced itself with, once it has.
-    pub fn start(&self) -> Option<&ToolStartEvent> {
-        self.start.as_ref()
+    pub fn start(&self) -> Option<ToolStartEvent> {
+        progress(&self.progress).start.clone()
     }
 
-    pub async fn finish(self) -> ToolDoneEvent {
+    /// Stamps a roster row with how this run came to its batch.
+    pub fn mark(&self, entry: &mut BatchToolEntry) {
+        let progress = progress(&self.progress);
+        entry.provenance = progress.provenance();
+        entry.revised = progress.adopted == Some(true);
+    }
+
+    pub async fn finish(&self) -> ToolDoneEvent {
         let mut done = self.result.wait().await.clone();
-        if let Some(executed) = self.revised {
+        if let Some(executed) = &self.revised {
             append_report(
                 &mut done,
                 &format!("{REVISED_INPUT}\nExecuted request excerpt: {executed}"),
@@ -160,6 +215,8 @@ fn publish_live(ctx: &ToolContext, update: ToolLive) {
 pub struct Peeked {
     pub start: Option<ToolStartEvent>,
     pub done: Option<ToolDoneEvent>,
+    provenance: Option<Provenance>,
+    revised: bool,
 }
 
 impl Peeked {
@@ -181,11 +238,15 @@ impl Peeked {
                 annotation: None,
                 refused: false,
                 accounting: Default::default(),
+                provenance: None,
+                revised: false,
             }
         };
         if let Some(done) = &self.done {
             batch::settle_entry(&mut entry, done);
         }
+        entry.provenance = self.provenance;
+        entry.revised = self.revised;
         Some(entry)
     }
 }
@@ -596,16 +657,20 @@ impl SpeculativeRuns {
         let request = shortened(&canonical_json(&params));
         let id = ctx.tool_use_id.clone().unwrap_or_default();
         let observations = ctx.steering_observations.clone();
-        let start = Arc::new(Mutex::new(None));
+        let progress = Arc::new(Mutex::new(Progress::default()));
         let result = Arc::new(OnceCell::new());
+        let speculative = !self.settled.load(Ordering::Acquire);
         let task = smol::spawn(run_child(
             ctx,
             tool.to_owned(),
             params.clone(),
             child.as_ref().map(|(_, index)| *index),
             refusal,
-            Arc::clone(&start),
-            Arc::clone(&result),
+            Reporting {
+                progress: Arc::clone(&progress),
+                early: speculative,
+                result: Arc::clone(&result),
+            },
         ));
         self.lock().push(Run {
             id,
@@ -614,7 +679,8 @@ impl SpeculativeRuns {
             observations,
             tool: tool.to_owned(),
             request,
-            start,
+            speculative,
+            progress,
             result,
             cancel,
             task,
@@ -638,10 +704,7 @@ impl SpeculativeRuns {
                 let id = batch::child_tool_use_id(Some(parent), index);
                 let at = position(&runs, &taken, &id, tool, params)?;
                 taken[at] = true;
-                Some(Peeked {
-                    start: runs[at].started(),
-                    done: runs[at].result.get().cloned(),
-                })
+                Some(runs[at].peek())
             })
             .collect()
     }
@@ -659,22 +722,96 @@ impl SpeculativeRuns {
         let mut runs = self.lock();
         let at = runs.iter().position(|run| run.id == id)?;
         let run = runs.remove(at);
+        let revised = (canonical_name(&run.tool) != canonical_name(tool)
+            || canonical_json(&run.params) != canonical_json(params))
+        .then(|| format!("{} {}", run.tool, run.request));
+        if run.speculative {
+            let mut progress = progress(&run.progress);
+            progress.adopted = Some(revised.is_some());
+            // A run that has not started yet says it was taken over right
+            // after its start, which says it was early.
+            if run.parent.is_none() && progress.start.is_some() {
+                self.ctx.event_tx.try_send(AgentEvent::ToolAdopted {
+                    id: run.id.clone(),
+                    revised: revised.is_some(),
+                });
+            }
+        }
         Some(Adopted {
-            revised: (canonical_name(&run.tool) != canonical_name(tool)
-                || canonical_json(&run.params) != canonical_json(params))
-            .then(|| format!("{} {}", run.tool, run.request)),
-            start: run.started(),
+            revised,
+            progress: run.progress,
             result: run.result,
             _cancel: run.cancel,
             _task: run.task,
         })
     }
 
-    /// Drops every run still going. Called when the attempt that asked for
-    /// them is thrown away: their ids belong to a message that will not exist,
-    /// so nothing they went on to report could be shown.
+    /// Drops every run still going and says so. Called when the attempt that
+    /// asked for them is thrown away: their ids belong to a message that will
+    /// not exist, so nothing they went on to report could be shown. What
+    /// already answered is kept for the retried message to claim.
     pub fn abandon_unfinished(&self) {
-        self.lock().retain(Run::finished);
+        self.lock().retain(|run| {
+            let mut progress = progress(&run.progress);
+            let finished = run.finished();
+            if !finished {
+                self.announce(run, &mut progress);
+            }
+            finished
+        });
+    }
+
+    /// [`Self::abandon_unfinished`] once no dispatch is left to claim
+    /// anything, so what already answered is reported as left behind too.
+    pub fn abandon(&self) {
+        self.lock().retain(|run| {
+            let mut progress = progress(&run.progress);
+            self.announce(run, &mut progress);
+            run.finished()
+        });
+    }
+
+    /// Tells the front ends, once, that no dispatch will claim `run`: a
+    /// top-level call by its own event, a batch child on the row its batch
+    /// drew for it. `progress` is the run's own, held, so nothing the run
+    /// says of itself lands between what was read here and what is sent.
+    fn announce(&self, run: &Run, progress: &mut Progress) {
+        if mem::replace(&mut progress.abandoned, true) {
+            return;
+        }
+        let finished = run.finished();
+        let child = run
+            .parent
+            .as_deref()
+            .and_then(|parent| Some((parent, batch::child_index(parent, &run.id)?)));
+        let Some((parent, index)) = child else {
+            let reason = match self.settled.load(Ordering::Acquire) {
+                true => AbandonReason::NotClaimed,
+                false => AbandonReason::StreamReset,
+            };
+            self.ctx.event_tx.try_send(AgentEvent::ToolAbandoned {
+                id: run.id.clone(),
+                reason,
+                finished,
+            });
+            return;
+        };
+        let mut peeked = progress.peek(run.result.get().cloned());
+        peeked.provenance = Some(Provenance::Abandoned);
+        if peeked.done.is_none() {
+            let mut done = cancelled(run.id.clone());
+            done.tool = Arc::from(run.tool.as_str());
+            peeked.done = Some(done);
+        }
+        if let Some(entry) = peeked.entry() {
+            self.ctx
+                .event_tx
+                .try_send(AgentEvent::BatchProgress(Box::new(BatchProgressEvent {
+                    id: parent.to_owned(),
+                    index,
+                    entry,
+                })));
+        }
     }
 
     /// Waits for everything started so far, so a test can assert on results
@@ -694,10 +831,15 @@ impl SpeculativeRuns {
     /// Empties the store: a result kept past the response that produced it
     /// would be adopted by a later turn that deliberately asked again.
     pub fn drain_report(&self) -> Option<Message> {
-        let runs = std::mem::take(&mut *self.lock());
+        let runs = mem::take(&mut *self.lock());
         let mut lines = Vec::new();
         for run in &runs {
-            let Some(done) = run.result.get() else {
+            let answered = {
+                let mut progress = progress(&run.progress);
+                self.announce(run, &mut progress);
+                run.result.get()
+            };
+            let Some(done) = answered else {
                 continue;
             };
             let outcome = if done.is_error {
@@ -758,6 +900,21 @@ fn position(runs: &[Run], taken: &[bool], id: &str, tool: &str, params: &Value) 
     })
 }
 
+/// The answer of a run its turn stopped. Stated as a cancellation, so no row
+/// reads it as a failure of the call itself.
+fn cancelled(id: String) -> ToolDoneEvent {
+    ToolDoneEvent::error(id, CANCELLED_EFFECTS).with_failure(ToolFailure::Cancelled)
+}
+
+/// What a run shares with the runs that launched it.
+struct Reporting {
+    progress: Arc<Mutex<Progress>>,
+    /// Admitted before the response that asked for it was whole, which its
+    /// start says whenever it comes.
+    early: bool,
+    result: Arc<OnceCell<ToolDoneEvent>>,
+}
+
 /// One child, from its own dispatch to the slot the batch reads it from. The
 /// row is published as it moves, so a child that started early is watched
 /// early too, on the roster the stream has already drawn.
@@ -767,12 +924,16 @@ async fn run_child(
     params: Value,
     index: Option<usize>,
     refusal: Option<String>,
-    start: Arc<Mutex<Option<ToolStartEvent>>>,
-    result: Arc<OnceCell<ToolDoneEvent>>,
+    reporting: Reporting,
 ) {
+    let Reporting {
+        progress: shared,
+        early,
+        result,
+    } = reporting;
     let id = ctx.tool_use_id.clone().unwrap_or_default();
     let mut done = {
-        let (ctx, start, tool) = (&ctx, &start, &tool);
+        let (ctx, shared, tool) = (&ctx, &shared, &tool);
         let call_id = id.clone();
         let call = async {
             if let Some(message) = refusal {
@@ -791,14 +952,29 @@ async fn run_child(
                     &params,
                     ctx,
                     Emit::Capture(&mut |event: &ToolStartEvent| {
-                        *start
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(event.clone());
-                        if let Some(index) = index {
-                            batch::publish_child(ctx, index, batch::started_entry(event));
-                        } else {
-                            ctx.event_tx
-                                .try_send(AgentEvent::ToolStart(Box::new(event.clone())));
+                        let mut progress = progress(shared);
+                        if progress.abandoned {
+                            return;
+                        }
+                        let mut event = event.clone();
+                        event.early = early;
+                        progress.start = Some(event.clone());
+                        match index {
+                            Some(index) => {
+                                if let Some(entry) = progress.peek(None).entry() {
+                                    batch::publish_child(ctx, index, entry);
+                                }
+                            }
+                            None => {
+                                ctx.event_tx
+                                    .try_send(AgentEvent::ToolStart(Box::new(event)));
+                                if let Some(revised) = progress.adopted {
+                                    ctx.event_tx.try_send(AgentEvent::ToolAdopted {
+                                        id: call_id.clone(),
+                                        revised,
+                                    });
+                                }
+                            }
                         }
                     }),
                 )
@@ -808,7 +984,7 @@ async fn run_child(
         };
         let call = async {
             ctx.cancel.cancelled().await;
-            ToolDoneEvent::error(id.clone(), CANCELLED_EFFECTS)
+            cancelled(id.clone())
         }
         .or(call);
         std::panic::AssertUnwindSafe(call)
@@ -824,23 +1000,23 @@ async fn run_child(
     }
     done.tool =
         Arc::from(ctx.resolve_tool_name_alias(super::streaming::canonical_tool_name(&tool)));
-    if let Some(index) = index {
-        let peeked = Peeked {
-            start: start
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone(),
-            done: Some(done.clone()),
-        };
-        if let Some(entry) = peeked.entry() {
-            batch::publish_child(&ctx, index, entry);
+    let progress = progress(&shared);
+    if !progress.abandoned {
+        match index {
+            Some(index) => {
+                if let Some(entry) = progress.peek(Some(done.clone())).entry() {
+                    batch::publish_child(&ctx, index, entry);
+                }
+            }
+            None => ctx
+                .event_tx
+                .try_send(AgentEvent::ToolDone(Box::new(done.clone()))),
         }
     }
-    if index.is_none() {
-        ctx.event_tx
-            .try_send(AgentEvent::ToolDone(Box::new(done.clone())));
-    }
-    let _ = result.set(done).await;
+    // Answered under the lock an abandonment reads it under, so a run is
+    // never said to be cut off after it said how it ended. Nothing else
+    // fills the cell, so this never waits.
+    let _ = result.set_blocking(done);
 }
 
 #[cfg(test)]
@@ -858,6 +1034,7 @@ mod tests {
     use crate::agent::tool_roster::RosterStream;
     use crate::tools::test_support::stub_ctx;
     use caudra_providers::InvalidToolInput;
+    use caudra_storage::tool_ledger::ToolOutcome;
 
     const READ: &str = "read";
     const PARK: &str = "park";
@@ -1870,6 +2047,470 @@ mod tests {
                     &params("b.rs")
                 )
                 .is_none()
+            );
+        });
+    }
+
+    /// What a front end is told of the calls of one response, in order.
+    #[derive(Debug, PartialEq)]
+    enum Step {
+        Start {
+            early: bool,
+        },
+        Done {
+            outcome: Option<ToolOutcome>,
+        },
+        Adopted {
+            revised: bool,
+        },
+        Abandoned {
+            reason: AbandonReason,
+            finished: bool,
+        },
+        Row {
+            index: usize,
+            status: BatchToolStatus,
+            provenance: Option<Provenance>,
+            revised: bool,
+        },
+    }
+
+    fn row(index: usize, status: BatchToolStatus, provenance: Option<Provenance>) -> Step {
+        Step::Row {
+            index,
+            status,
+            provenance,
+            revised: false,
+        }
+    }
+
+    fn watched() -> (ToolContext, flume::Receiver<crate::Envelope>) {
+        let (mut ctx, _) = counting_ctx();
+        let (events, received) = flume::unbounded();
+        ctx.event_tx = crate::EventSender::new(events, 0);
+        (ctx, received)
+    }
+
+    fn steps(received: &flume::Receiver<crate::Envelope>) -> Vec<Step> {
+        received
+            .drain()
+            .filter_map(|envelope| match envelope.event {
+                AgentEvent::ToolStart(start) => Some(Step::Start { early: start.early }),
+                AgentEvent::ToolDone(done) => Some(Step::Done {
+                    outcome: done.accounting.outcome.filter(|_| done.is_error),
+                }),
+                AgentEvent::ToolAdopted { revised, .. } => Some(Step::Adopted { revised }),
+                AgentEvent::ToolAbandoned {
+                    reason, finished, ..
+                } => Some(Step::Abandoned { reason, finished }),
+                AgentEvent::BatchProgress(progress) => Some(Step::Row {
+                    index: progress.index,
+                    status: progress.entry.status,
+                    provenance: progress.entry.provenance,
+                    revised: progress.entry.revised,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Swaps `PARK` for a tool that says when it runs and answers when told.
+    fn gated(ctx: &mut ToolContext) -> (flume::Receiver<()>, flume::Sender<()>) {
+        let (started, running) = flume::unbounded();
+        let (release, released) = flume::unbounded::<()>();
+        Arc::make_mut(&mut ctx.local_tools).insert(
+            PARK.into(),
+            crate::tools::local_tool(move |_, _| {
+                let (started, released) = (started.clone(), released.clone());
+                Box::pin(async move {
+                    started.send(()).unwrap();
+                    let _ = released.recv_async().await;
+                    Ok(BODY.into())
+                })
+            }),
+        );
+        (running, release)
+    }
+
+    fn batch_of(children: &[Value]) -> Value {
+        json!({ "tool_calls": children })
+    }
+
+    fn whole(id: &str, name: &str, input: &Value) -> StreamResponse {
+        StreamResponse {
+            message: Message {
+                content: vec![ContentBlock::tool_use(id, name, input.clone())],
+                ..Message::default()
+            },
+            ..StreamResponse::default()
+        }
+    }
+
+    #[test_case(true ; "finished_before_the_response_settled")]
+    #[test_case(false ; "still_running_when_the_response_settled")]
+    fn an_early_call_is_adopted_by_the_dispatch_of_its_response(finished: bool) {
+        smol::block_on(async {
+            let (mut ctx, received) = watched();
+            let (running, release) = gated(&mut ctx);
+            let runs = SpeculativeRuns::new(&ctx, None);
+            runs.ready(BATCH_ID, PARK, Value::Null);
+            running.recv_async().await.unwrap();
+            if finished {
+                release.send(()).unwrap();
+                runs.settled().await;
+            }
+            runs.settle();
+            let adopted = runs.claim(BATCH_ID, PARK, &Value::Null).expect(NEVER_RAN);
+            release.send(()).unwrap();
+            assert!(!adopted.finish().await.is_error);
+            let done = Step::Done { outcome: None };
+            let taken = Step::Adopted { revised: false };
+            let mut expected = vec![Step::Start { early: true }];
+            expected.extend(if finished {
+                [done, taken]
+            } else {
+                [taken, done]
+            });
+            assert_eq!(steps(&received), expected);
+        });
+    }
+
+    #[test]
+    fn an_adopted_call_whose_arguments_changed_says_it_was_revised() {
+        smol::block_on(async {
+            let (ctx, received) = watched();
+            let runs = SpeculativeRuns::new(&ctx, None);
+            runs.ready(BATCH_ID, READ, params("a.rs"));
+            runs.settled().await;
+            runs.settle();
+            let done = runs
+                .claim(BATCH_ID, READ, &params("b.rs"))
+                .expect(NEVER_RAN)
+                .finish()
+                .await;
+            assert!(done.is_error);
+            assert!(done.output.as_text().contains(REVISED_INPUT));
+            assert_eq!(
+                steps(&received),
+                [
+                    Step::Start { early: true },
+                    Step::Done { outcome: None },
+                    Step::Adopted { revised: true },
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn a_call_started_by_the_whole_response_has_no_lifecycle_to_report() {
+        smol::block_on(async {
+            let (ctx, received) = watched();
+            let runs = SpeculativeRuns::new(&ctx, None);
+            runs.finalize(&mut whole(BATCH_ID, READ, &params("a.rs")));
+            let done = runs
+                .claim(BATCH_ID, READ, &params("a.rs"))
+                .expect(NEVER_RAN);
+            assert!(!done.finish().await.is_error);
+            assert_eq!(
+                steps(&received),
+                [Step::Start { early: false }, Step::Done { outcome: None }]
+            );
+        });
+    }
+
+    /// The finished run of a discarded attempt keeps its id, so the retried
+    /// message that names it again takes it over rather than running it twice.
+    #[test]
+    fn a_retried_response_adopts_what_the_discarded_attempt_finished() {
+        smol::block_on(async {
+            let (ctx, received) = watched();
+            let runs = SpeculativeRuns::new(&ctx, None);
+            runs.ready(BATCH_ID, READ, params("a.rs"));
+            runs.settled().await;
+            runs.abandon_unfinished();
+            runs.begin_attempt();
+            runs.finalize(&mut whole(BATCH_ID, READ, &params("a.rs")));
+            let done = runs
+                .claim(BATCH_ID, READ, &params("a.rs"))
+                .expect(NEVER_RAN);
+            assert!(!done.finish().await.is_error);
+            assert_eq!(
+                steps(&received),
+                [
+                    Step::Start { early: true },
+                    Step::Done { outcome: None },
+                    Step::Adopted { revised: false },
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn a_retried_response_abandons_what_the_discarded_attempt_left_running() {
+        smol::block_on(async {
+            let (mut ctx, received) = watched();
+            let (running, _release) = gated(&mut ctx);
+            let runs = SpeculativeRuns::new(&ctx, None);
+            runs.ready(BATCH_ID, PARK, Value::Null);
+            running.recv_async().await.unwrap();
+            runs.abandon_unfinished();
+            assert!(runs.claim(BATCH_ID, PARK, &Value::Null).is_none());
+            let told = steps(&received);
+            assert_eq!(
+                told[..2],
+                [
+                    Step::Start { early: true },
+                    Step::Abandoned {
+                        reason: AbandonReason::StreamReset,
+                        finished: false,
+                    },
+                ]
+            );
+            assert!(
+                told[2..].iter().all(|step| *step
+                    == Step::Done {
+                        outcome: Some(ToolOutcome::Cancelled)
+                    }),
+                "{told:?}"
+            );
+        });
+    }
+
+    #[test_case(false, AbandonReason::StreamReset ; "its_response_was_thrown_away")]
+    #[test_case(true, AbandonReason::NotClaimed ; "its_response_arrived_whole")]
+    fn a_finished_run_nothing_claims_is_abandoned_once(whole: bool, reason: AbandonReason) {
+        smol::block_on(async {
+            let (ctx, received) = watched();
+            let runs = SpeculativeRuns::new(&ctx, None);
+            runs.ready(BATCH_ID, READ, params("a.rs"));
+            runs.settled().await;
+            if whole {
+                runs.settle();
+            }
+            runs.abandon();
+            assert!(runs.drain_report().is_some());
+            assert_eq!(
+                steps(&received),
+                [
+                    Step::Start { early: true },
+                    Step::Done { outcome: None },
+                    Step::Abandoned {
+                        reason,
+                        finished: true,
+                    },
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn a_call_cancelled_in_flight_ends_cancelled_and_is_still_adopted() {
+        smol::block_on(async {
+            let (mut ctx, received) = watched();
+            let (cancel, token) = CancelToken::new();
+            ctx.cancel = token;
+            let (running, _release) = gated(&mut ctx);
+            let runs = SpeculativeRuns::new(&ctx, None);
+            runs.ready(BATCH_ID, PARK, Value::Null);
+            running.recv_async().await.unwrap();
+            cancel.cancel();
+            runs.settled().await;
+            runs.settle();
+            let done = runs
+                .claim(BATCH_ID, PARK, &Value::Null)
+                .expect(NEVER_RAN)
+                .finish()
+                .await;
+            assert_eq!(done.output.as_text(), CANCELLED_EFFECTS);
+            assert_eq!(
+                steps(&received),
+                [
+                    Step::Start { early: true },
+                    Step::Done {
+                        outcome: Some(ToolOutcome::Cancelled)
+                    },
+                    Step::Adopted { revised: false },
+                ]
+            );
+        });
+    }
+
+    #[test_case("a.rs", false ; "as_it_was_written")]
+    #[test_case("b.rs", true ; "with_revised_arguments")]
+    fn a_batch_adopts_the_child_its_stream_started(final_path: &str, revised: bool) {
+        smol::block_on(async {
+            let (ctx, received) = watched();
+            let runs = SpeculativeRuns::new(&ctx, None);
+            runs.register(BATCH_ID, crate::tools::BATCH_TOOL_NAME);
+            runs.start(BATCH_ID, 0, &element("a.rs"));
+            runs.settled().await;
+            let early = [
+                row(0, BatchToolStatus::Running, Some(Provenance::Early)),
+                row(0, BatchToolStatus::Success, Some(Provenance::Early)),
+            ];
+            assert_eq!(steps(&received), early);
+            let input = batch_of(&[
+                json!({ "tool": READ, "parameters": params(final_path) }),
+                json!({ "tool": READ, "parameters": params("c.rs") }),
+            ]);
+            runs.finalize(&mut whole(BATCH_ID, crate::tools::BATCH_TOOL_NAME, &input));
+            let done = runs
+                .claim(BATCH_ID, crate::tools::BATCH_TOOL_NAME, &input)
+                .expect(NEVER_RAN)
+                .finish()
+                .await;
+            let ToolOutput::Batch { entries, .. } = done.output else {
+                panic!("{EXPECT_BATCH}")
+            };
+            assert_eq!(entries[0].provenance, Some(Provenance::Adopted));
+            assert_eq!(entries[0].revised, revised);
+            assert_eq!(entries[1].provenance, None);
+            let told = steps(&received);
+            let status = match revised {
+                true => BatchToolStatus::Error,
+                false => BatchToolStatus::Success,
+            };
+            assert_eq!(entries[0].status, status);
+            assert!(
+                told.contains(&Step::Row {
+                    index: 0,
+                    status,
+                    provenance: Some(Provenance::Adopted),
+                    revised,
+                }),
+                "{told:?}"
+            );
+            assert!(
+                !told.iter().any(|step| matches!(step, Step::Adopted { .. })),
+                "the batch itself started once its response was whole: {told:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_child_the_final_batch_leaves_out_is_abandoned_on_its_row() {
+        smol::block_on(async {
+            let (ctx, received) = watched();
+            let runs = SpeculativeRuns::new(&ctx, None);
+            runs.register(BATCH_ID, crate::tools::BATCH_TOOL_NAME);
+            runs.start(BATCH_ID, 0, &element("a.rs"));
+            runs.start(BATCH_ID, 1, &element("b.rs"));
+            runs.settled().await;
+            let input = batch_of(&[json!({ "tool": READ, "parameters": params("a.rs") })]);
+            runs.finalize(&mut whole(BATCH_ID, crate::tools::BATCH_TOOL_NAME, &input));
+            let done = runs
+                .claim(BATCH_ID, crate::tools::BATCH_TOOL_NAME, &input)
+                .expect(NEVER_RAN)
+                .finish()
+                .await;
+            assert!(done.output.as_text().contains(NOTICE_INTRO));
+            let told = steps(&received);
+            assert!(
+                told.contains(&row(
+                    1,
+                    BatchToolStatus::Success,
+                    Some(Provenance::Abandoned)
+                )),
+                "{told:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn children_of_a_response_thrown_away_are_abandoned_on_their_rows() {
+        smol::block_on(async {
+            let (mut ctx, received) = watched();
+            let (running, _release) = gated(&mut ctx);
+            let runs = SpeculativeRuns::new(&ctx, None);
+            runs.register(BATCH_ID, crate::tools::BATCH_TOOL_NAME);
+            runs.start(BATCH_ID, 0, &element("a.rs"));
+            runs.settled().await;
+            runs.start(BATCH_ID, 1, &call(PARK, "b.rs"));
+            running.recv_async().await.unwrap();
+            steps(&received);
+            assert!(runs.drain_report().is_some());
+            assert_eq!(
+                steps(&received)[..2],
+                [
+                    row(0, BatchToolStatus::Success, Some(Provenance::Abandoned)),
+                    row(1, BatchToolStatus::Error, Some(Provenance::Abandoned)),
+                ]
+            );
+        });
+    }
+
+    /// However late its start lands, past the response settling or past the
+    /// claim, a run admitted early says so and is then said to be adopted.
+    #[test]
+    fn a_call_admitted_early_is_early_however_late_it_starts() {
+        smol::block_on(async {
+            let (mut ctx, received) = watched();
+            let (running, release) = gated(&mut ctx);
+            let runs = SpeculativeRuns::new(&ctx, None);
+            runs.ready(BATCH_ID, PARK, Value::Null);
+            runs.settle();
+            let adopted = runs.claim(BATCH_ID, PARK, &Value::Null).expect(NEVER_RAN);
+            running.recv_async().await.unwrap();
+            release.send(()).unwrap();
+            adopted.finish().await;
+            assert_eq!(
+                steps(&received),
+                [
+                    Step::Start { early: true },
+                    Step::Adopted { revised: false },
+                    Step::Done { outcome: None },
+                ]
+            );
+        });
+    }
+
+    /// A run refused before it started never told a front end it was early,
+    /// so its claim tells none it was taken over.
+    #[test]
+    fn a_call_that_never_started_is_not_said_to_be_adopted() {
+        smol::block_on(async {
+            let (ctx, received) = watched();
+            let runs = SpeculativeRuns::new(&ctx, None).with_recent(RecentCalls::with_threshold(2));
+            runs.ready(BATCH_ID, READ, params("a.rs"));
+            runs.settled().await;
+            steps(&received);
+            runs.ready(SECOND_ID, READ, params("a.rs"));
+            runs.settled().await;
+            runs.settle();
+            let done = runs
+                .claim(SECOND_ID, READ, &params("a.rs"))
+                .expect(NEVER_RAN)
+                .finish()
+                .await;
+            assert!(done.is_error);
+            let told = steps(&received);
+            assert!(
+                told.iter().all(|step| matches!(step, Step::Done { .. })),
+                "{told:?}"
+            );
+        });
+    }
+
+    /// An abandonment is the last a front end hears of a run, so a start
+    /// still on its way when the response was thrown away is never sent.
+    #[test]
+    fn nothing_of_a_run_follows_its_abandonment() {
+        smol::block_on(async {
+            let (mut ctx, received) = watched();
+            let (_running, _release) = gated(&mut ctx);
+            let runs = SpeculativeRuns::new(&ctx, None);
+            runs.ready(BATCH_ID, PARK, Value::Null);
+            runs.abandon_unfinished();
+            let told = steps(&received);
+            let abandoned = Step::Abandoned {
+                reason: AbandonReason::StreamReset,
+                finished: false,
+            };
+            assert_eq!(told.last(), Some(&abandoned), "{told:?}");
+            assert!(
+                told.iter()
+                    .all(|step| matches!(step, Step::Start { early: true }) || *step == abandoned),
+                "{told:?}"
             );
         });
     }

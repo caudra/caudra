@@ -1536,6 +1536,8 @@ fn batch_plan_completion_checks_authority(
                 model_suffix: None,
                 refused: false,
                 accounting: ToolAccounting::default(),
+                provenance: None,
+                revised: false,
             },
         }))
     };

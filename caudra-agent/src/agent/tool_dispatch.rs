@@ -1140,6 +1140,7 @@ async fn run_inner(
             input: invocation.start_input(),
             raw_input: Some(input.clone()),
             output: invocation.start_output(ctx),
+            early: false,
         };
         emit.deliver(ctx, start);
 
@@ -1940,6 +1941,7 @@ fn emit_raw_start(
         input: None,
         raw_input: Some(input.clone()),
         output: None,
+        early: false,
     };
     emit.deliver(ctx, start);
 }
@@ -2158,15 +2160,22 @@ pub(super) async fn process_tool_calls(
         for (id, name, input) in &tool_uses {
             runs.ready(id, name, input.clone());
         }
-        let mut results = Vec::with_capacity(tool_uses.len());
+        // Every run is claimed before the first is awaited, so a call is
+        // told it was taken over when the response settled rather than when
+        // the calls ahead of it finished.
+        let mut adopted = Vec::with_capacity(tool_uses.len());
         for (id, name, input) in tool_uses {
-            let Some(adopted) = runs.claim(&id, &name, &input) else {
+            let Some(run) = runs.claim(&id, &name, &input) else {
                 return Err(AgentError::Tool {
                     tool: name,
                     message: "eager tool slot was not available for adoption".into(),
                 });
             };
-            results.push(adopted.finish().await);
+            adopted.push(run);
+        }
+        let mut results = Vec::with_capacity(adopted.len());
+        for run in &adopted {
+            results.push(run.finish().await);
         }
         *recent_calls = runs.recent();
         history.record_results(&results);

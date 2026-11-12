@@ -799,6 +799,7 @@ fn tool_start(id: &str, tool: &str) -> AgentEvent {
         raw_input: None,
         output: None,
         render_header: None,
+        early: false,
     }))
 }
 
@@ -1165,6 +1166,8 @@ fn batch_roster(id: &str, children: usize) -> AgentEvent {
                 annotation: None,
                 refused: false,
                 accounting: ToolAccounting::default(),
+                provenance: None,
+                revised: false,
             })
             .collect(),
         text: String::new(),

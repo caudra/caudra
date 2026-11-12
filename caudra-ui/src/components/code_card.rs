@@ -102,6 +102,8 @@ fn entry(call: &CodeCall) -> BatchToolEntry {
             model_suffix: None,
             refused,
             accounting: Default::default(),
+            provenance: None,
+            revised: false,
         };
     }
     let output = shown_output(call);
@@ -131,6 +133,8 @@ fn entry(call: &CodeCall) -> BatchToolEntry {
         model_suffix: None,
         refused,
         accounting: Default::default(),
+        provenance: None,
+        revised: false,
     }
 }
 

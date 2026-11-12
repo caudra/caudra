@@ -1061,6 +1061,8 @@ mod tests {
                 annotation: None,
                 refused: false,
                 accounting: Default::default(),
+                provenance: None,
+                revised: false,
             }],
             text: (0..400)
                 .map(|line| format!("{line}: <p align=\"center\">"))

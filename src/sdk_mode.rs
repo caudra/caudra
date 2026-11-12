@@ -3554,6 +3554,8 @@ impl EventPump {
             | AgentEvent::SettingsChanged { .. }
             | AgentEvent::SessionState(_)
             | AgentEvent::Automation(_)
+            | AgentEvent::ToolAdopted { .. }
+            | AgentEvent::ToolAbandoned { .. }
             | AgentEvent::AuthRestored
             | AgentEvent::Aside(_)
             | AgentEvent::AsideStep(_)

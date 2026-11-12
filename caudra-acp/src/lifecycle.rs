@@ -1240,6 +1240,8 @@ impl Starter<'_> {
                         restored.cwd.as_deref().unwrap_or(&cwd),
                         &ctx.storage,
                         &restored.outputs,
+                        &restored.records,
+                        &restored.turn_totals,
                     );
                     replayed.hold(&SessionId::from(session.to_string()), updates);
                     (Some(replayed), emit::START_RESUME, load_response)

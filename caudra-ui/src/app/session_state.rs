@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
-use caudra_agent::{GoalHandle, recover_session_activity};
+use caudra_agent::{GoalHandle, OpenTurn, recover_session_activity};
 use caudra_config::ModelPolicy;
 use caudra_providers::provider::adjust_model;
 use caudra_providers::{Model, ThinkingConfig, Timeouts, TokenUsage, settle_session};
@@ -48,6 +48,7 @@ pub(crate) struct SessionState {
     /// Disengaged until the App restores the session's own, which needs the
     /// decision log.
     pub autopilot: AutopilotHandle,
+    pub turn: OpenTurn,
 }
 
 const PLAN_FILE_MISSING_WARNING: &str = "Plan file was deleted \u{2014} started a new plan";
@@ -155,6 +156,7 @@ impl SessionState {
             system_prompt_profile_override: false,
             goal,
             autopilot: AutopilotHandle::default(),
+            turn: OpenTurn::default(),
             session: Arc::new(session),
             model,
             token_usage,

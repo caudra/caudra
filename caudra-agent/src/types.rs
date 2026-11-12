@@ -23,6 +23,7 @@ use caudra_storage::id::CaudraId;
 use caudra_storage::media::{MediaStore, StoredMedia};
 use caudra_storage::sessions::UnrecordedCall;
 use caudra_storage::token_calibration::StoredCalibration;
+pub use caudra_storage::tool_calls::{AbandonReason, Abandonment, Provenance};
 use caudra_storage::tool_ledger::ToolOutcome;
 use caudra_storage::tool_outputs::ToolOutputRef;
 use caudra_storage::usage_ledger::LedgerPurpose;
@@ -634,6 +635,14 @@ pub struct BatchToolEntry {
     /// Host-only like `refused`; a child that never answered carries none.
     #[serde(skip)]
     pub accounting: ToolAccounting,
+    /// Where the child ended up when it ran before the response naming it
+    /// was whole, `None` for a child the batch started itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Provenance>,
+    /// The provider changed the child's arguments after it was admitted, so
+    /// its result belongs to the arguments that ran.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revised: bool,
 }
 
 /// One child of a running batch changing state. Only the child that moved is
@@ -2870,6 +2879,10 @@ pub struct ToolStartEvent {
     pub input: Option<ToolInput>,
     pub raw_input: Option<serde_json::Value>,
     pub output: Option<ToolOutput>,
+    /// The call started while the response carrying it was still being
+    /// written. Its permission checks ran as they always do.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub early: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2927,6 +2940,28 @@ const UNKNOWN_TOOL: &str = "unknown";
 const MODEL_SUFFIX_SEPARATOR: &str = "\n\n";
 
 impl ToolDoneEvent {
+    /// How the call ended, as its row says it. A failure its producer did
+    /// not name is [`ToolOutcome::Other`].
+    pub fn outcome(&self) -> ToolOutcome {
+        match self.is_error {
+            true => self
+                .accounting
+                .outcome
+                .filter(|outcome| outcome.is_error())
+                .unwrap_or(ToolOutcome::Other),
+            false => ToolOutcome::Ok,
+        }
+    }
+
+    /// How long the call ran, `None` for one its dispatch never timed, such
+    /// as a refused repeat.
+    pub fn timed_ms(&self) -> Option<u64> {
+        self.accounting
+            .source
+            .is_some()
+            .then_some(self.accounting.duration_ms)
+    }
+
     /// The result as text a calling plugin can read, `Err` when the call failed.
     pub fn text_result(&self) -> Result<String, String> {
         let text = match (&self.model_output, &self.output) {
@@ -3339,6 +3374,24 @@ pub enum AgentEvent {
         content: String,
     },
     ToolDone(Box<ToolDoneEvent>),
+    /// The dispatch of the finished response took over the run call `id`
+    /// was admitted under while that response was still being written. The
+    /// run keeps its clock, its output and its result. With `revised` the
+    /// provider changed the arguments after admission, and the result
+    /// belongs to the arguments that ran.
+    ToolAdopted {
+        id: String,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        revised: bool,
+    },
+    /// No dispatch will claim the run call `id` was admitted under. A run
+    /// that had `finished` left its effects in place and keeps the result it
+    /// reported; one still going was cancelled and reports nothing more.
+    ToolAbandoned {
+        id: String,
+        reason: AbandonReason,
+        finished: bool,
+    },
     BatchProgress(Box<BatchProgressEvent>),
     CodeProgress(Box<CodeProgressEvent>),
     Question(Box<QuestionEvent>),
@@ -4709,6 +4762,8 @@ mod tests {
                     model_suffix: None,
                     refused: false,
                     accounting: ToolAccounting::default(),
+                    provenance: None,
+                    revised: false,
                 })
                 .collect(),
             text: String::new(),
@@ -6532,6 +6587,8 @@ mod tests {
             model_suffix: None,
             refused: false,
             accounting: ToolAccounting::default(),
+            provenance: None,
+            revised: false,
         };
         assert_eq!(entry.plan_write_result(), expected.then_some(result));
     }
@@ -6967,6 +7024,7 @@ mod tests {
             input: None,
             raw_input: None,
             output: None,
+            early: false,
         }))
     }
 

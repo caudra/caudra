@@ -66,9 +66,11 @@ pub mod theme;
 pub mod thinking;
 #[path = "sessions/token_calibration.rs"]
 pub mod token_calibration;
+pub mod tool_calls;
 pub mod tool_ledger;
 pub mod tool_outputs;
 pub mod topics;
+pub mod turn_totals;
 pub mod usage_ledger;
 pub mod version;
 pub mod view;

@@ -2018,6 +2018,12 @@ impl App {
             ..SessionMeta::default()
         };
         child.replace_messages(ancestor.clone());
+        let kept_turns: HashSet<_> = ancestor.iter().map(|item| item.group_id).collect();
+        for (prompt, totals) in self.state.session.turn_totals() {
+            if kept_turns.contains(prompt) {
+                child.set_turn_totals(*prompt, totals.clone());
+            }
+        }
         child.set_title(self.next_fork_title()?);
 
         let mut output_histories = vec![ancestor.as_slice()];
@@ -2151,6 +2157,9 @@ impl App {
             }
         }
         for tool_id in &stored_tool_ids {
+            if let Some(record) = self.state.session.tool_records().get(tool_id) {
+                child.amend_tool_record(tool_id, |kept| kept.clone_from(record));
+            }
             if let Some(output) = self.state.session.tool_outputs().get(tool_id) {
                 child.insert_tool_output(tool_id.clone(), output.as_ref().clone());
             }

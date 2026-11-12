@@ -33,8 +33,8 @@ use crate::editable_queue::QueueItemId;
 use crate::learning::LearnedNotice;
 use crate::permissions::PermissionRequest;
 use crate::types::{
-    AgentEvent, Answerer, Envelope, PatchedFile, QuestionEvent, QueueConsumedItem, SubagentInfo,
-    TaskCard, TaskProvenance, TodoItem, WorkflowProvenance,
+    AbandonReason, AgentEvent, Answerer, Envelope, PatchedFile, QuestionEvent, QueueConsumedItem,
+    SubagentInfo, TaskCard, TaskProvenance, TodoItem, WorkflowProvenance,
 };
 
 /// An [`AgentEvent`] as a remote front end reads it. The tag is `type`, and
@@ -86,6 +86,15 @@ pub enum WireEvent {
         content: WireLarge<String>,
     },
     ToolDone(Box<WireToolDone>),
+    ToolAdopted {
+        id: String,
+        revised: bool,
+    },
+    ToolAbandoned {
+        id: String,
+        reason: AbandonReason,
+        finished: bool,
+    },
     BatchProgress(Box<WireBatchProgress>),
     CodeProgress(Box<WireCodeProgress>),
     Question(Box<QuestionEvent>),
@@ -333,7 +342,8 @@ pub enum WireEvent {
 impl WireEvent {
     /// Whether a reader that does not know this event may skip it. Only
     /// events that feed counters and never change what a front end draws or
-    /// decides are optional.
+    /// decides are optional, and the two that say where an early call ended
+    /// up: a reader without them draws the call as it did before they existed.
     pub fn is_optional(&self) -> bool {
         matches!(
             self,
@@ -341,6 +351,8 @@ impl WireEvent {
                 | Self::CacheHitSamples(_)
                 | Self::TokenCalibration(_)
                 | Self::PromptProgress { .. }
+                | Self::ToolAdopted { .. }
+                | Self::ToolAbandoned { .. }
         )
     }
 }
@@ -532,6 +544,19 @@ impl Project for AgentEvent {
                 content: WireLarge::Inline(content.clone()),
             },
             Self::ToolDone(done) => WireEvent::ToolDone(done.project()),
+            Self::ToolAdopted { id, revised } => WireEvent::ToolAdopted {
+                id: id.clone(),
+                revised: *revised,
+            },
+            Self::ToolAbandoned {
+                id,
+                reason,
+                finished,
+            } => WireEvent::ToolAbandoned {
+                id: id.clone(),
+                reason: *reason,
+                finished: *finished,
+            },
             Self::BatchProgress(progress) => WireEvent::BatchProgress(progress.project()),
             Self::CodeProgress(progress) => WireEvent::CodeProgress(progress.project()),
             Self::Question(question) => WireEvent::Question(question.clone()),
@@ -1050,6 +1075,8 @@ pub(crate) mod tests {
             model_suffix: None,
             refused: true,
             accounting: accounting(),
+            provenance: None,
+            revised: false,
         }
     }
 
@@ -1302,6 +1329,7 @@ pub(crate) mod tests {
                 input: None,
                 raw_input: Some(json!({ "command": TEXT })),
                 output: None,
+                early: false,
             })),
             AgentEvent::ToolOutput {
                 id: TOOL_ID.to_owned(),
@@ -1517,6 +1545,15 @@ pub(crate) mod tests {
             AgentEvent::PermissionRequestUpdated(Box::new(permission_request())),
             resolved(REQUEST_ID),
             AgentEvent::StreamReset,
+            AgentEvent::ToolAdopted {
+                id: TOOL_ID.to_owned(),
+                revised: true,
+            },
+            AgentEvent::ToolAbandoned {
+                id: TOOL_ID.to_owned(),
+                reason: AbandonReason::StreamReset,
+                finished: false,
+            },
             AgentEvent::AuthRequired {
                 request_id: REQUEST_ID.to_owned(),
             },
@@ -1766,7 +1803,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_counters_are_optional() {
+    fn only_counters_and_early_call_lifecycle_are_optional() {
         let optional: BTreeMap<String, bool> = samples()
             .iter()
             .map(|event| {
@@ -1786,6 +1823,8 @@ pub(crate) mod tests {
                 "cache_warm_episode",
                 "prompt_progress",
                 "token_calibration",
+                "tool_abandoned",
+                "tool_adopted",
             ]
         );
     }

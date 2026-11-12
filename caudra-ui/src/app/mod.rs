@@ -224,7 +224,7 @@ use caudra_agent::{
     AgentEvent, AgentInput, AgentMode, CommitRef, DoneReason, Envelope, GoalVerdict,
     GuidanceOrigin, ImageSource, McpConfigErrors, McpSnapshotReader, Mention, PromptAdmission,
     QueueItemId, SharedHistory, SteeringQueue, SubagentHistorySnapshot, SubagentHistoryStore,
-    SubagentInfo, ToolOutput, project_for_inspection,
+    SubagentInfo, ToolOutput, project_for_inspection, record_tool_call,
 };
 use caudra_automation::event::{StartedBy, TurnOutcome};
 use caudra_config::models::ModelsConfig;
@@ -5970,6 +5970,11 @@ impl App {
             self.observe_halted_claim(&envelope.event);
         }
 
+        record_tool_call(&envelope.event, || self.state.session_mut());
+        let state = &mut self.state;
+        state
+            .turn
+            .record(&envelope, || Arc::make_mut(&mut state.session));
         match &envelope.event {
             AgentEvent::ToolStart(event) => self.fire_session_autocmd(
                 "ToolStart",

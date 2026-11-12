@@ -1414,6 +1414,8 @@ mod tests {
             model_suffix: None,
             refused: false,
             accounting: Default::default(),
+            provenance: None,
+            revised: false,
         };
         let earlier = entry(EARLIER_PLAN);
         let later = entry(REWRITTEN_PLAN);
@@ -1441,6 +1443,7 @@ mod tests {
             raw_input: None,
             output: Some(roster),
             render_header: None,
+            early: false,
         }))));
         for (index, entry) in [(1, earlier.clone()), (0, later.clone()), (1, earlier)] {
             app.update(agent_msg(AgentEvent::BatchProgress(Box::new(

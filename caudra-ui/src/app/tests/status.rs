@@ -736,6 +736,7 @@ fn resolve_or_create_chat_sets_model_id_and_card_model() {
         raw_input: None,
         output: None,
         render_header: None,
+        early: false,
     }))));
 
     app.update(subagent_msg_with_model(
