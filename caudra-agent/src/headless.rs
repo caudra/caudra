@@ -28,11 +28,11 @@ use caudra_providers::pricing::settle_session;
 use caudra_providers::provider::{self, Provider};
 use caudra_providers::{
     AutomationEventOrigin, AutopilotMessageKind, AutopilotOrigin, CacheKey, HistoryItem,
-    HistoryItemKind, HistoryProjectionError, Message, Timeouts, UserOrigin, WorkflowEventOrigin,
-    active_history_items, resolve_history_head, transcript_history_items,
+    HistoryItemKind, HistoryProjectionError, Message, RequestOptions, Timeouts, UserOrigin,
+    WorkflowEventOrigin, active_history_items, resolve_history_head, transcript_history_items,
 };
 #[cfg(debug_assertions)]
-use caudra_providers::{ModelInfo, ProviderEvent, RequestOptions, StreamResponse};
+use caudra_providers::{ModelInfo, ProviderEvent, StreamResponse};
 use caudra_storage::autopilot::{AutopilotEnd, StoredAutopilotDecision, StoredAutopilotEngagement};
 use caudra_storage::goal_log::GoalLogWrite;
 use caudra_storage::id::{CaudraId, SessionRef};
@@ -58,7 +58,7 @@ use caudra_workspace::{
 };
 use event_listener::Event;
 use flume::Receiver;
-use run_loop::spawn_prepared_session;
+use run_loop::{spawn_prepared_session, unprompted_plan};
 use serde::Deserialize;
 use serde_json::Value;
 use tracing::{error, info, warn};
@@ -113,6 +113,7 @@ use crate::session::queue::{QueueReceiver, queue};
 use crate::session::restore_guard::{RestoreGuard, SiblingHold};
 use crate::session::scheduler::{DeliveryReport, DeliveryRetry, StopLatch};
 use crate::session::session_queue::{SessionQueue, drafted_input};
+use crate::session::sidecars::task_context;
 use crate::session::transition::{BoundarySwap, Swap};
 use crate::session::turn::{
     ModelSlot, PromptSlotSource, SessionCwd, ToolSurface, TurnAssembler, TurnSession, TurnWiring,
@@ -131,7 +132,7 @@ use crate::session_fork::{
 };
 use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use crate::tools::{
-    FileReadTracker, LocalTools, PathLocks, ToolAudience, ToolFilter, ToolRegistry,
+    FileReadTracker, LocalTools, PathLocks, ToolAudience, ToolContext, ToolFilter, ToolRegistry,
 };
 use crate::types::{AutopilotEvent, BatchToolEntry, HOST_EVENT_RUN_ID, TodoItem};
 use crate::workflow::{KeepRecord, WorkflowHandle};
@@ -3505,24 +3506,82 @@ struct TaskRestarter {
     host: WorkflowHostContext,
     events: EventSender,
     state_dir: StateDir,
+    /// What a tab's resume restarts under, as the host's tab restarts its own. A restart the
+    /// session starts as it opens has none and runs in the host's context alone.
+    selection: Option<RestartSelection>,
+}
+
+/// The session's own selection a tab's resume restarts work under: the plan its tab named, its
+/// reasoning, and the workflow runtime a remote workspace's context refreshes against.
+#[derive(Clone)]
+struct RestartSelection {
+    opts: RequestOptions,
+    route: Arc<InteractiveModeRoute>,
+    store: Weak<Mutex<Option<SessionStore>>>,
+    workflow: Option<WorkflowHandle>,
+}
+
+impl RestartSelection {
+    /// `host`'s context with a remote workspace's read afresh, planning in the plan its mode
+    /// plans in, else the one the session names now.
+    async fn context(
+        &self,
+        host: &WorkflowHostContext,
+        events: EventSender,
+        call_id: &str,
+    ) -> Result<ToolContext, String> {
+        let mut ctx = task_context(
+            host,
+            self.workflow.as_ref(),
+            CancelToken::none(),
+            events,
+            call_id,
+        )
+        .await?;
+        ctx.plan = match (ctx.mode.plan_target(), self.store.upgrade()) {
+            (Some(plan), _) => Some(plan),
+            (None, Some(store)) => unprompted_plan(&self.route, &store).await,
+            (None, None) => None,
+        };
+        Ok(ctx)
+    }
+}
+
+/// The context `selection` restarts work in, else `host`'s own.
+async fn restart_context(
+    host: &WorkflowHostContext,
+    selection: Option<&RestartSelection>,
+    events: EventSender,
+    call_id: &str,
+) -> Result<ToolContext, String> {
+    match selection {
+        Some(selection) => selection.context(host, events, call_id).await,
+        None => {
+            host.tool_context(CancelToken::none(), events, call_id)
+                .await
+        }
+    }
 }
 
 impl Resumer for TaskRestarter {
     /// Admits the restart as a task of its own: awaited inside the session's
     /// start, the admission future overflows the executor thread's stack.
     fn resume_task(&mut self, job: &InterruptedJob, prompt: String) {
-        let (background, host, events, job) = (
+        let (background, host, events, selection, job) = (
             self.background.clone(),
             self.host.clone(),
             self.events.clone(),
+            self.selection.clone(),
             job.clone(),
         );
         smol::spawn(async move {
             let call_id = CaudraId::generate().to_string();
             let resumed = async {
-                let mut ctx = host
-                    .tool_context(CancelToken::none(), events, &call_id)
-                    .await?;
+                let mut ctx =
+                    restart_context(&host, selection.as_ref(), events, &call_id).await?;
+                if let Some(selection) = &selection {
+                    ctx.opts = selection.opts.clone();
+                }
                 ctx.jobs = Some(background.main_scope());
                 background
                     .resume_interrupted(&ctx, &job, call_id.clone(), prompt)
@@ -3543,16 +3602,15 @@ impl Resumer for TaskRestarter {
     /// Picks a `code` run a crash cut off back up from its journal, its result mailed to the main
     /// chat as a report.
     fn resume_code(&mut self, code_resume: CodeResume) {
-        let (host, events, state_dir, session) = (
+        let (host, events, state_dir, session, selection) = (
             self.host.clone(),
             self.events.clone(),
             self.state_dir.clone(),
             self.background.session_id(),
+            self.selection.clone(),
         );
         smol::spawn(async move {
-            match host
-                .tool_context(CancelToken::none(), events, &code_resume.call_id)
-                .await
+            match restart_context(&host, selection.as_ref(), events, &code_resume.call_id).await
             {
                 Ok(ctx) => interrupted_code::resume(&ctx, state_dir, session, code_resume).await,
                 Err(error) => {

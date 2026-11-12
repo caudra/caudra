@@ -40,6 +40,10 @@ use serde_json::{Value, json};
 use smol::Timer;
 use tracing::{info, warn};
 
+#[cfg(debug_assertions)]
+use crate::AgentMode;
+#[cfg(debug_assertions)]
+use crate::tools::native::plan::PlanTarget;
 use crate::{
     AgentEvent, AgentInput, CancelToken, CancelTrigger, CommitRef, Envelope, EventSender,
     GuidanceOrigin, ImageSource, Mention, QueueItemId, Replacement, SharedHistory, SteeringQueue,
@@ -58,6 +62,8 @@ use crate::{
     },
     types::{BACKGROUND_EVENT_RUN_ID, TASK_DURATION_FIELD, task_output_access},
 };
+#[cfg(debug_assertions)]
+use caudra_providers::ThinkingConfig;
 
 const MAX_ACTIVE: usize = 32;
 pub const MAX_REQUEST_BYTES: usize = 128 * 1024;
@@ -263,6 +269,20 @@ struct Inner {
     shells: ShellExecutions,
     /// What the previous process left unfinished, until a frontend takes it.
     restored: Mutex<RestoredWork>,
+    #[cfg(debug_assertions)]
+    restarts: Mutex<Vec<RestartSeen>>,
+}
+
+/// What a restart of interrupted work ran under, and what refused it.
+#[cfg(debug_assertions)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RestartSeen {
+    pub task_id: String,
+    pub mode: AgentMode,
+    pub plan: Option<PlanTarget>,
+    pub thinking: ThinkingConfig,
+    pub fast: bool,
+    pub refusal: Option<String>,
 }
 
 struct State {
@@ -787,6 +807,8 @@ impl BackgroundTasks {
         }
         Ok(Self(Arc::new(Inner {
             restored: Mutex::new(restored),
+            #[cfg(debug_assertions)]
+            restarts: Mutex::default(),
             shells: ShellExecutions::restore(dir.clone(), session, shells),
             dir,
             session,
@@ -2826,15 +2848,40 @@ impl BackgroundTasks {
         request_id: String,
         prompt: String,
     ) -> Result<TaskCard, String> {
-        self.continue_task(
-            ctx,
-            Continuation::Restart(job),
-            &job.task_id,
-            &job.label,
-            request_id,
-            prompt,
-        )
-        .await
+        let restarted = self
+            .continue_task(
+                ctx,
+                Continuation::Restart(job),
+                &job.task_id,
+                &job.label,
+                request_id,
+                prompt,
+            )
+            .await;
+        #[cfg(debug_assertions)]
+        self.0
+            .restarts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(RestartSeen {
+                task_id: job.task_id.clone(),
+                mode: ctx.mode.clone(),
+                plan: ctx.plan.clone(),
+                thinking: ctx.opts.thinking.clone(),
+                fast: ctx.opts.fast,
+                refusal: restarted.as_ref().err().cloned(),
+            });
+        restarted
+    }
+
+    /// The restarts of interrupted work this runtime ran, oldest first.
+    #[cfg(debug_assertions)]
+    pub fn restarts_seen(&self) -> Vec<RestartSeen> {
+        self.0
+            .restarts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     async fn continue_task(

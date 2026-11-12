@@ -2,6 +2,8 @@
 //! does, and its `/continue` resumes it once across every tab of the session.
 
 use caudra_agent::AgentConfig;
+use caudra_agent::agent::subagent::BUILD_FROM_READ_ONLY;
+use caudra_agent::background::RestartSeen;
 use caudra_agent::restart::{MainState, NOTHING_AWAITS_RESUME, ResumeOffer};
 use caudra_agent::session::control::WorkspaceRebindTarget;
 use caudra_config::{PermissionsConfig, ResumeInterrupted};
@@ -24,6 +26,9 @@ const PENDING_AFTER_RESUME: &str = "a tab joining after the resume must see none
 const BACKGROUND_ONLY_KEPT: &str =
     "a resume of background tasks alone must end the other tab's offer as it ends the host tab's";
 const UNREFUSED: &str = "a resume nothing awaits must be refused as a task kill is";
+const RESTART_DIVERGED: &str = "a resume must restart the cut-off task in the mode, plan and reasoning the host's tab shows, on either tab";
+const RESTART_UNSEEN: &str = "a resume must restart the cut-off task, or be refused";
+const PICKED_THINKING: &str = "high";
 const MOVE_DIVERGED: &str = "a resume after a workspace move must restart the cut-off task on the session's background tasks, on either tab";
 
 fn config(configured: ResumeInterrupted) -> AgentConfig {
@@ -337,4 +342,83 @@ fn continue_after_a_move_restarts_the_cut_off_task_as_the_hosts_tab_does() {
 
     assert_eq!(on_remote, on_host, "{MOVE_DIVERGED}");
     assert_eq!(on_host, (true, true), "{MOVE_DIVERGED}");
+}
+
+/// How the cut-off task restarted once the remote tab, else the host's tab, resumed it, after
+/// `prepare` set the host's tab up, and what the host's tab showed it would restart under.
+fn restarted(
+    remote_resumes: bool,
+    prepare: impl FnOnce(&mut App, &mut Linked),
+) -> (RestartSeen, RestartSeen) {
+    let mut app = test_app();
+    let mut linked = reopened_cut_off(&mut app, ResumeInterrupted::Ask, false, true);
+    prepare(&mut app, &mut linked);
+    let runtime = linked.local.background().unwrap();
+    if remote_resumes {
+        let _ = linked.remote_app.continue_run();
+        land_answers(&mut linked.remote_app);
+    } else {
+        let _ = app.continue_run();
+    }
+    let seen = within(|| !runtime.restarts_seen().is_empty());
+    let restarts = runtime.restarts_seen();
+    let shown = RestartSeen {
+        task_id: TASK_ID.into(),
+        mode: app.execution_agent_mode(),
+        plan: app.state.plan.target(),
+        thinking: app.state.thinking.clone(),
+        fast: app.state.fast,
+        refusal: None,
+    };
+    linked.close();
+    assert!(seen, "{RESTART_UNSEEN}");
+    assert_eq!(restarts.len(), 1, "{RESUMED_TWICE}");
+    (restarts[0].clone(), shown)
+}
+
+/// Picks build mode on the host's tab, keeping the plan it drafted, at a thinking level of its
+/// own, as a person does before resuming. The session takes the mode up with its next run,
+/// which the resume does not wait for, so it is put in force here.
+fn picked_build_at_a_thinking_level(app: &mut App, linked: &mut Linked) {
+    app.set_thinking(PICKED_THINKING).unwrap();
+    app.select_mode(Mode::Build);
+    app.commit_mode_pick();
+    land_answers(app);
+    linked
+        .local
+        .execution_mode
+        .store(Arc::new(AgentMode::Build));
+    linked
+        .local
+        .commit_selection(&app.state.model, &app.state.thinking, app.state.fast);
+}
+
+#[test_case(false ; "on_the_hosts_tab")]
+#[test_case(true ; "on_a_remote_tab")]
+fn a_resume_restarts_the_cut_off_task_in_the_hosts_plan_and_reasoning(remote_resumes: bool) {
+    let (seen, shown) = restarted(remote_resumes, picked_build_at_a_thinking_level);
+
+    assert_eq!(seen, shown, "{RESTART_DIVERGED}");
+    assert!(seen.plan.is_some(), "{RESTART_DIVERGED}");
+    assert_eq!(
+        seen.thinking,
+        ThinkingConfig::Effort(PICKED_THINKING.into()),
+        "{RESTART_DIVERGED}"
+    );
+}
+
+#[test_case(false ; "on_the_hosts_tab")]
+#[test_case(true ; "on_a_remote_tab")]
+fn a_resume_in_plan_mode_is_refused_on_either_tab(remote_resumes: bool) {
+    let (seen, shown) = restarted(remote_resumes, |_, _| {});
+
+    assert!(shown.mode.is_planning(), "{RESTART_DIVERGED}");
+    assert_eq!(
+        seen,
+        RestartSeen {
+            refusal: Some(BUILD_FROM_READ_ONLY.into()),
+            ..shown
+        },
+        "{RESTART_DIVERGED}"
+    );
 }

@@ -35,13 +35,13 @@ use super::{
     InteractiveRun, InteractiveStartError, LOCAL_CD_BUSY, LOCAL_CD_REVERT_PENDING, Live, LiveMeta,
     LiveModel, McpStart, OwedRuntimes, PERSIST_FAILED, PendingAutomations, PlanHandoff,
     PreparedInteractive, RECOVERED_WAKES, RESTORE_FAILED, RemoteEnvironment, RemoteWorkspaceState,
-    RevertAction, RewindError, RunEndHold, RunStarts, SESSION_DATABASE_UNAVAILABLE, SavedRun,
-    Saving, SdkAutomations, Selected, SelectionNews, SessionChoices, SessionShares, SessionStore,
-    SessionSwaps, SwapLedger, SwapsEnded, TaskConversations, TaskRestarter, TransitionRequest,
-    WorkStop, acknowledge_workflow_messages, adopt_mode, announce_goal, announce_host,
-    automatic_input, cancel_on_stop, cancel_session_run, completion_messages,
-    count_autopilot_continuation, goal_kickoff_input, implement_message, lock_selected,
-    messaging_eligible, owe_save, peer_name, prepare_background_transition,
+    RestartSelection, RevertAction, RewindError, RunEndHold, RunStarts,
+    SESSION_DATABASE_UNAVAILABLE, SavedRun, Saving, SdkAutomations, Selected, SelectionNews,
+    SessionChoices, SessionShares, SessionStore, SessionSwaps, SwapLedger, SwapsEnded,
+    TaskConversations, TaskRestarter, TransitionRequest, WorkStop, acknowledge_workflow_messages,
+    adopt_mode, announce_goal, announce_host, automatic_input, cancel_on_stop, cancel_session_run,
+    completion_messages, count_autopilot_continuation, goal_kickoff_input, implement_message,
+    lock_selected, messaging_eligible, owe_save, peer_name, prepare_background_transition,
     publish_stored_permissions, record_aside_spend, record_keeper, record_plan,
     record_subagent_autopilot_spend, record_subagent_goal_usage, resting_continuation,
     restored_cost, resume_choice, routed_mode, serve_host_events, session_permissions,
@@ -170,7 +170,7 @@ fn adopt_conversation_route(
 /// The plan a run nobody prompted plans in: the one a tab named last, else the one the record
 /// binds. A tab that named none yet plans in the one it opened on, which an older record names
 /// by its path alone. A tab opens on none when that local file is gone.
-async fn unprompted_plan(
+pub(super) async fn unprompted_plan(
     route: &InteractiveModeRoute,
     store: &Mutex<Option<SessionStore>>,
 ) -> Option<PlanTarget> {
@@ -208,12 +208,12 @@ fn work_model(
 }
 
 /// The host the session restarts cut-off work on when no tab built it one: its tools, MCP and
-/// instructions, in the mode a tab routes, else build mode.
+/// instructions, in `mode`.
 fn restart_host(
     assembler: &TurnAssembler,
     model: ModelResolver,
     answers: &Arc<AnswerBroker>,
-    mode_route: &Arc<InteractiveModeRoute>,
+    mode: ModeResolver,
 ) -> WorkflowHostContext {
     WorkflowHostContext::from_agent_params(
         assembler.base(),
@@ -223,7 +223,7 @@ fn restart_host(
             answers: Some(Arc::clone(answers)),
         },
         model,
-        routed_mode(mode_route, Arc::new(|| AgentMode::Build)),
+        mode,
         Arc::clone(&assembler.base().subagent_cancels),
     )
 }
@@ -233,12 +233,14 @@ fn task_restarter(
     host: WorkflowHostContext,
     agent_tx: &Sender<Envelope>,
     state_dir: &StateDir,
+    selection: Option<RestartSelection>,
 ) -> TaskRestarter {
     TaskRestarter {
         background: background.clone(),
         host,
         events: EventSender::new(agent_tx.clone(), BACKGROUND_EVENT_RUN_ID),
         state_dir: state_dir.clone(),
+        selection,
     }
 }
 
@@ -785,9 +787,9 @@ pub(super) async fn spawn_prepared_session(
                     &assembler,
                     live_resolver(assembler.effective_model_slot()),
                     &answer_rx,
-                    &mode_route,
+                    routed_mode(&mode_route, Arc::new(|| AgentMode::Build)),
                 );
-                task_restarter(background, host, &agent_tx, &state_dir)
+                task_restarter(background, host, &agent_tx, &state_dir, None)
             });
             let (held, notice) = start_interrupted(
                 &interruption,
@@ -1717,6 +1719,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             plan_handoff,
             queue_tx,
             resumed_checkin,
+            selected,
             session_queue,
             store,
             subagent_cancels,
@@ -1953,7 +1956,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         };
         let resume = async {
             // A tab's resume restarts the work as the host's tab does: on the session's
-            // background tasks and task host as they are now.
+            // background tasks and task host as they are now, in its mode, reasoning and plan.
             held_resume
                 .owed(|| {
                     let host = match task_host {
@@ -1966,14 +1969,32 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                                 assembler.effective_model_slot(),
                             ),
                             answer_rx,
-                            mode_route,
+                            Arc::new({
+                                let mode = assembler.shared_mode();
+                                move || AgentMode::clone(&mode.load())
+                            }),
                         ),
+                    };
+                    let opts = {
+                        let selected = lock_selected(selected);
+                        RequestOptions {
+                            thinking: selected.reasoning.thinking.clone(),
+                            fast: selected.reasoning.fast,
+                            ..RequestOptions::default()
+                        }
+                    };
+                    let selection = RestartSelection {
+                        opts,
+                        route: Arc::clone(mode_route),
+                        store: Arc::downgrade(store),
+                        workflow: workflow.clone(),
                     };
                     Some(task_restarter(
                         background.as_ref()?,
                         host,
                         agent_tx,
                         &owed.state_dir,
+                        Some(selection),
                     ))
                 })
                 .await;
@@ -3667,6 +3688,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::subagent::BUILD_FROM_READ_ONLY;
     use crate::restart::{NOTHING_AWAITS_RESUME, ResumeOffer};
     use crate::session::control::QueueControl;
 
@@ -5609,6 +5631,97 @@ mod tests {
                 session.provider.user_prompts(),
                 [SECOND_PROMPT],
                 "{PROMPT_ENDS_OFFER}"
+            );
+        });
+    }
+
+    const CUT_OFF_TASK: &str = "cut-off-task";
+
+    const PLAN_FILE: &str = "plan.md";
+
+    const FALLBACK_REFUSED: &str = "a session no tab built a task host for must restart a resumed task in its own mode and plan, refused in plan mode as a tab's task host refuses it";
+
+    /// A build task of the main chat a shutdown cut off while it ran.
+    fn cut_off_task(store: &mut SessionStore) {
+        store.save().unwrap();
+        let transcript = serde_json::json!([Message::user(PROMPT.into())]).to_string();
+        SessionDatabase::open(&store.dir)
+            .unwrap()
+            .save_background_task_runtime(
+                session_id(),
+                &TaskRecord {
+                    payload: Default::default(),
+                    owner: Default::default(),
+                    created_at: 1,
+                    updated_at: 1,
+                    sequence: 1,
+                    task_id: CUT_OFF_TASK.into(),
+                    invocation_id: CUT_OFF_TASK.into(),
+                    root_call_id: CUT_OFF_TASK.into(),
+                    generation: 1,
+                    state: "running".into(),
+                    background: true,
+                    receipt_accepted: true,
+                    mode: "build".into(),
+                    request: serde_json::json!({"call_id": CUT_OFF_TASK, "label": CUT_OFF_TASK, "prompt": PROMPT}),
+                    outcome: None,
+                    output_ref: None,
+                    spec: serde_json::json!({}),
+                    events: Vec::new(),
+                },
+                &TranscriptWrite::Save(StoredTranscript::new(&transcript).unwrap()),
+                &RuntimeRetry::new(None, &|| false),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_resume_without_a_tab_task_host_restarts_in_the_sessions_mode_and_plan() {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                resume_interrupted: ResumeInterrupted::Ask,
+                seed_store: Some(cut_off_task),
+                ..WorkflowSession::new(false)
+            };
+            let handle = session.spawn_session(false, None, true).await;
+            let planning = AgentMode::Plan(session.project.join(PLAN_FILE));
+            handle
+                .shares()
+                .execution_mode
+                .store(Arc::new(planning.clone()));
+            let background = handle.background.clone().expect(FALLBACK_REFUSED);
+            handle.restored.resume().unwrap();
+            let restarts = within(FALLBACK_REFUSED, async {
+                loop {
+                    let restarts = background.restarts_seen();
+                    if !restarts.is_empty() {
+                        return restarts;
+                    }
+                    smol::future::yield_now().await;
+                }
+            })
+            .await;
+            let built_host = handle.task_host().is_some();
+            shutdown_interactive(handle).await;
+
+            assert!(!built_host, "{FALLBACK_REFUSED}");
+            let [restart] = restarts.as_slice() else {
+                panic!("{FALLBACK_REFUSED}: {restarts:?}");
+            };
+            assert_eq!(
+                (
+                    &restart.task_id,
+                    &restart.mode,
+                    &restart.plan,
+                    &restart.refusal
+                ),
+                (
+                    &CUT_OFF_TASK.to_owned(),
+                    &planning,
+                    &planning.plan_target(),
+                    &Some(BUILD_FROM_READ_ONLY.to_owned()),
+                ),
+                "{FALLBACK_REFUSED}"
             );
         });
     }
