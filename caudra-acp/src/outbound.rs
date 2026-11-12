@@ -410,6 +410,14 @@ impl Rendering {
 }
 
 impl Audience {
+    fn clear_session_children(&mut self) {
+        self.session_children.clear();
+        for member in self.members.values_mut() {
+            member.waiting_children.clear();
+            member.child_calls.clear();
+        }
+    }
+
     /// Whether the session was withdrawn, or released other than `releases` times.
     fn released_since(&self, releases: u64) -> bool {
         self.closed || self.releases != releases
@@ -1225,7 +1233,9 @@ impl Outbound {
 
     /// Stops each connection's writer once what is queued ahead is written.
     pub(crate) fn end(&self) {
-        for member in locked(&self.0).members.values() {
+        let mut audience = locked(&self.0);
+        audience.clear_session_children();
+        for member in audience.members.values() {
             member.queue.end();
         }
     }
@@ -1240,6 +1250,7 @@ impl Outbound {
             return;
         }
         audience.closed = true;
+        audience.clear_session_children();
         if let Some(line) = closed_frame(params) {
             audience.reach(&line, false, |_, _| true);
         }
@@ -1534,6 +1545,7 @@ impl Outbound {
     pub(crate) fn subagent_notice(&self, subagent: &str, method: &str, params: Value) {
         let call = params
             .get("event")
+            .filter(|event| event["type"] != structured::TOOL_PENDING)
             .and_then(|event| event.get("toolCallId").or_else(|| event.get("id")))
             .and_then(Value::as_str)
             .map(str::to_owned);
@@ -1572,6 +1584,10 @@ impl Outbound {
             member.waiting_children.remove(subagent);
             member.child_calls.remove(subagent);
         }
+    }
+
+    pub(crate) fn sessions_ended(&self) {
+        locked(&self.0).clear_session_children();
     }
 
     /// Sends `update`, which changes what the open requests `asks` show, as
@@ -2126,6 +2142,57 @@ mod tests {
         url: false,
         questions_as_permission: false,
     };
+
+    #[test_case(false; "event_stream_ended")]
+    #[test_case(true; "session_closed")]
+    fn stopped_sessions_leave_no_child_waiters(close: bool) {
+        let (connection, _) = Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+        let session = connection.session();
+        session.sessions_child_started(WORKING);
+        let (late, _) = Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+        session.join(&late);
+        assert!(
+            locked(&session.0)
+                .members
+                .values()
+                .any(|member| member.waiting_children.contains(WORKING))
+        );
+        if close {
+            session.close(json!({ "sessionId": SESSION }));
+            session.release();
+        } else {
+            session.sessions_ended();
+        }
+        let (next, _) = Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+        session.join(&next);
+        let audience = locked(&session.0);
+        assert!(audience.session_children.is_empty());
+        assert!(
+            audience
+                .members
+                .values()
+                .all(|member| member.waiting_children.is_empty() && member.child_calls.is_empty())
+        );
+    }
+
+    #[test_case(WORKING; "unpublish_and_republish")]
+    fn unpublished_sessions_keep_the_late_attach_gate(child: &str) {
+        let (connection, _) = Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+        let session = connection.session();
+        session.sessions_child_started(child);
+        session.release();
+        session.end_activity();
+        let (late, _) = Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+        session.join(&late);
+        let audience = locked(&session.0);
+        assert!(audience.session_children.contains(child));
+        assert!(
+            audience
+                .members
+                .values()
+                .all(|member| member.waiting_children.contains(child))
+        );
+    }
 
     fn sid() -> SessionId {
         SessionId::from(SESSION.to_owned())

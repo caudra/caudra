@@ -589,6 +589,13 @@ impl Subagent {
         Arc::clone(&self.mirror)
     }
 
+    pub(crate) fn restore_history(&mut self, history: History) -> Result<(), String> {
+        self.history = History::restored(history.into_items())
+            .map_err(|error| error.to_string())?
+            .with_mirror(Arc::clone(&self.mirror));
+        Ok(())
+    }
+
     pub(crate) fn report_ready(&self) -> bool {
         self.report_ready
             .as_ref()

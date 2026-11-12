@@ -27,7 +27,7 @@ use serde_json::{Map, Value, json};
 use tracing::warn;
 
 use super::SESSION_UPDATE_METHOD;
-use crate::asks::NATIVE_QUESTION;
+use crate::asks::{NATIVE_QUESTION, REQUEST_PERMISSION_METHOD};
 use crate::errors::internal;
 use crate::translate::META_NAMESPACE;
 
@@ -72,7 +72,6 @@ const SCHEMA_FIELD: &str = "requestedSchema";
 const TEXT_TYPE: &str = "text";
 const SELECT_TYPE: &str = "select";
 const TOOL_CONTENT_TYPE: &str = "content";
-const REQUEST_PERMISSION_METHOD: &str = "session/request_permission";
 const ELICITATION_METHOD: &str = "elicitation/create";
 const TOOL_CALL_KIND: &str = "tool_call";
 const TOOL_CALL_UPDATE_KIND: &str = "tool_call_update";

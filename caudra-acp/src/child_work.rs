@@ -11,11 +11,13 @@ use std::time::{Duration, Instant};
 use agent_client_protocol_schema::v1::{
     ClientCapabilities, Error as AcpError, ErrorCode, ErrorStopReason, IdleStateUpdate,
     IdleStopReason, Meta, RunningStateUpdate, SessionCancelCapabilities, SessionId, SessionUpdate,
-    StateUpdate, SubagentSessionCapabilities, SubagentUpdate, ToolCallId,
+    StateUpdate, SubagentSessionCapabilities, SubagentUpdate, ToolCallId, ToolCallUpdate,
+    ToolCallUpdateFields,
 };
 use caudra_agent::background::{BackgroundTasks, TaskSnapshot};
+use caudra_agent::card::Tense;
 use caudra_agent::permissions::PermissionManager;
-use caudra_agent::tools::ToolRegistry;
+use caudra_agent::tools::{QUESTION_TOOL_NAME, ToolRegistry};
 use caudra_agent::types::{Abandonment, AgentEvent};
 use caudra_agent::{SubagentActivity, SubagentEnd, SubagentInfo, TaskCard, ToolOutput};
 use caudra_storage::background::JobKind;
@@ -25,9 +27,10 @@ use serde_json::{Map, Value, json};
 use smol::{Timer, future};
 
 use crate::asks::{
-    NATIVE_PERMISSION_RESOLVED, NATIVE_QUESTION_RESOLVED, PermissionAsker, ask_permission,
-    present_native_question, present_permission_update, resolve_presented_permission,
-    resolve_presented_question, shown_call,
+    NATIVE_PERMISSION_RESOLVED, NATIVE_QUESTION_RESOLVED, PermissionAsker,
+    ask_permission_with_card, present_native_question_with_card,
+    present_permission_update_with_card, resolve_presented_permission, resolve_presented_question,
+    shown_call,
 };
 use crate::errors::invalid_target;
 use crate::locked;
@@ -75,6 +78,8 @@ const RESULT_SHELL: &str = "shell";
 const STATUS_COMPLETED: &str = "completed";
 const STATUS_FAILED: &str = "failed";
 const STATUS_CANCELLED: &str = "cancelled";
+const QUESTION_ANSWERED: &str = "answered";
+const QUESTION_CLOSED: &str = "closed";
 const PERCENT: u64 = 100;
 
 /// How a client sees child work, picked once from its `initialize`.
@@ -354,9 +359,32 @@ struct SessionCalls {
     calls: Calls,
     cards: structured::Stream,
     questions: HashMap<String, SessionId>,
+    permissions: HashMap<String, (SessionId, ToolCallUpdate)>,
 }
 
 impl SessionCalls {
+    fn ask_card(
+        ctx: &ChildContext,
+        info: &SubagentInfo,
+        call: &str,
+        name: &str,
+        title: &str,
+    ) -> ToolCallUpdate {
+        let fields = ToolCallUpdateFields::new()
+            .title(title)
+            .kind(translate::tool_kind(ctx.registry, name));
+        let card = structured::policy(ctx.cwd).hints(
+            name,
+            structured::effect(ctx.registry, name, None),
+            title,
+            Tense::Present,
+            false,
+        );
+        ToolCallUpdate::new(ToolCallId::from(call.to_owned()), fields).meta(Meta::from_iter([
+            (META_NAMESPACE.into(), json!({ "card": card, "stage": structured::Stage::AwaitingApproval, META_SUBAGENT_ID: info.task_id }))
+        ]))
+    }
+
     fn updates(
         &mut self,
         ctx: &ChildContext,
@@ -471,6 +499,7 @@ impl ChildWork {
     pub(crate) fn sessions(&self) -> bool {
         self.route.tier == ChildTier::Sessions
     }
+
     pub(crate) fn new(
         tier: ChildTier,
         parent: SessionId,
@@ -529,6 +558,7 @@ impl ChildWork {
                     calls: Calls::default(),
                     cards: structured::Stream::new(ctx.cwd),
                     questions: HashMap::new(),
+                    permissions: HashMap::new(),
                 });
             }
             tracked.insert(info.task_id.clone(), child);
@@ -661,23 +691,54 @@ impl ChildWork {
             }
             AgentEvent::PermissionRequest(request) => {
                 let (sid, call) = route.ask_target(ctx, info, &child.open, &request.id);
+                let card = child.session.as_mut().map(|session| {
+                    let card = SessionCalls::ask_card(
+                        ctx,
+                        info,
+                        &call,
+                        &request.tool.to_string(),
+                        &request.presentation.action,
+                    );
+                    session
+                        .permissions
+                        .insert(request.id.clone(), (sid.clone(), card.clone()));
+                    card
+                });
                 let asker = Some(info.task_id.as_str());
                 let by = PermissionAsker {
                     outbound: ctx.outbound,
                     pending: ctx.pending,
                     permissions: ctx.permissions,
                 };
-                ask_permission(&by, &sid, call, *request, asker);
+                ask_permission_with_card(&by, &sid, call, *request, asker, card.as_ref());
             }
             AgentEvent::PermissionRequestUpdated(request) => {
-                let (sid, _) = route.ask_target(ctx, info, &child.open, &request.id);
+                let remembered = child
+                    .session
+                    .as_ref()
+                    .and_then(|session| session.permissions.get(&request.id));
+                let sid = remembered
+                    .map(|(sid, _)| sid.clone())
+                    .unwrap_or_else(|| route.ask_target(ctx, info, &child.open, &request.id).0);
                 let asker = Some(info.task_id.as_str());
-                present_permission_update(ctx.outbound, ctx.pending, &sid, &request, asker);
+                present_permission_update_with_card(
+                    ctx.outbound,
+                    ctx.pending,
+                    &sid,
+                    &request,
+                    asker,
+                    remembered.map(|(_, card)| card),
+                );
             }
             AgentEvent::PermissionRequestResolved { request_id, by, .. } => {
                 resolve_presented_permission(ctx.outbound, ctx.pending, &request_id);
                 if route.tier == ChildTier::Sessions {
-                    let (sid, _) = route.ask_target(ctx, info, &child.open, &request_id);
+                    let sid = child
+                        .session
+                        .as_mut()
+                        .and_then(|session| session.permissions.remove(&request_id))
+                        .map(|(sid, _)| sid)
+                        .unwrap_or_else(|| route.child(info));
                     ctx.outbound.notify_ext(
                         NATIVE_PERMISSION_RESOLVED,
                         json!({ "sessionId": sid, "requestId": request_id, "by": by }),
@@ -685,7 +746,7 @@ impl ChildWork {
                 }
             }
             AgentEvent::Question(question) if route.tier == ChildTier::Sessions => {
-                let (sid, _) = route.ask_target(
+                let (sid, call) = route.ask_target(
                     ctx,
                     info,
                     &child.open,
@@ -696,12 +757,30 @@ impl ChildWork {
                         .questions
                         .insert(question.request_id.clone(), sid.clone());
                 }
-                present_native_question(
+                let name = child
+                    .open
+                    .get(&call)
+                    .map_or(QUESTION_TOOL_NAME, |name| &**name);
+                let title = question
+                    .questions
+                    .first()
+                    .map(|question| {
+                        if question.header.is_empty() {
+                            question.question.as_str()
+                        } else {
+                            question.header.as_str()
+                        }
+                    })
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or(name);
+                let card = SessionCalls::ask_card(ctx, info, &call, name, &capped(title));
+                present_native_question_with_card(
                     ctx.outbound,
                     ctx.pending,
                     &sid,
                     &question,
                     Some(&info.task_id),
+                    Some(&card),
                 );
             }
             AgentEvent::QuestionResolved { request_id, by }
@@ -713,7 +792,7 @@ impl ChildWork {
                     .as_mut()
                     .and_then(|session| session.questions.remove(&request_id))
                     .unwrap_or_else(|| route.child(info));
-                ctx.outbound.notify_ext(NATIVE_QUESTION_RESOLVED, json!({ "sessionId": sid, "requestId": request_id, "status": "answered", "by": by }));
+                ctx.outbound.notify_ext(NATIVE_QUESTION_RESOLVED, json!({ "sessionId": sid, "requestId": request_id, "status": QUESTION_ANSWERED, "by": by }));
             }
             AgentEvent::QuestionClosed { request_id } if route.tier == ChildTier::Sessions => {
                 resolve_presented_question(ctx.outbound, ctx.pending, &request_id);
@@ -722,7 +801,7 @@ impl ChildWork {
                     .as_mut()
                     .and_then(|session| session.questions.remove(&request_id))
                     .unwrap_or_else(|| route.child(info));
-                ctx.outbound.notify_ext(NATIVE_QUESTION_RESOLVED, json!({ "sessionId": sid, "requestId": request_id, "status": "closed", "by": null }));
+                ctx.outbound.notify_ext(NATIVE_QUESTION_RESOLVED, json!({ "sessionId": sid, "requestId": request_id, "status": QUESTION_CLOSED, "by": null }));
             }
             _ => {}
         }
@@ -878,8 +957,8 @@ impl Route {
             .subagent_update(&info.task_id, &self.child(info), update, None);
     }
 
-    /// A standard-tier client reads the call on the child's own session;
-    /// any other reads it on the parent's, named for the subagent.
+    /// Standard and Sessions clients read the call on the child's session;
+    /// other clients read it on the parent's, named for the subagent.
     fn send_call(
         &self,
         ctx: &ChildContext,
@@ -1155,7 +1234,9 @@ mod tests {
     use caudra_agent::CancelToken;
     use caudra_agent::headless::SavedRun;
     use caudra_agent::tools::ToolEffect;
-    use caudra_agent::types::{ShellOutput, ToolStartEvent, TurnCompleteEvent};
+    use caudra_agent::types::{
+        AskedQuestion, QuestionEvent, ShellOutput, ToolStartEvent, TurnCompleteEvent,
+    };
     use caudra_providers::{Billing, Message, TokenUsage};
     use caudra_storage::background::{JobOwner, ShellJobMetadata};
     use caudra_storage::usage_ledger::LedgerPurpose;
@@ -1163,6 +1244,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::asks::REQUEST_PERMISSION_METHOD;
     use crate::dispatch::SESSION_CANCEL;
     use crate::errors::unknown_session;
     use crate::outbound::{AskKind, ConnectionId, Frame, KEPT_CHILDREN};
@@ -1201,6 +1283,205 @@ mod tests {
     const FILLER: &str = "filler-";
     const UNSENT_ASK: i64 = 1;
     const NEXT_CALL: &str = "next-child-call";
+    const INJECTED: &str = "injected";
+    const QUESTION_TITLE: &str = "Which implementation should run?";
+    const QUESTION_UNICODE: &str = "é";
+    const VENDOR_FAILURE_BEFORE_SESSIONS: &str = r#"[{"jsonrpc":"2.0","method":"_caudra/subagent/spawned","params":{"sessionId":"parent-session","subagentId":"explore-1","description":"Find the bug","model":"openai/gpt-5"}},{"jsonrpc":"2.0","method":"_caudra/subagent/finished","params":{"sessionId":"parent-session","subagentId":"explore-1","status":"failed","error":"provider refused","durationMs":0,"toolCalls":0,"turns":0,"tokensUsed":0}}]"#;
+
+    #[test_case(true, false; "question_header")]
+    #[test_case(false, false; "question_text")]
+    #[test_case(true, true; "bounded_question_header")]
+    fn sessions_question_cards_use_bounded_descriptive_titles(header: bool, long: bool) {
+        let mut h = Harness::new(ChildTier::Sessions);
+        h.outbound.structured(true);
+        h.feed(read_start(), Duration::ZERO);
+        let text = if long {
+            QUESTION_UNICODE.repeat(MAX_TEXT_FIELD_BYTES)
+        } else {
+            QUESTION_TITLE.into()
+        };
+        h.feed(
+            AgentEvent::Question(Box::new(QuestionEvent {
+                request_id: CALL.into(),
+                call_id: Some(CALL.into()),
+                questions: vec![AskedQuestion {
+                    header: if header { text.clone() } else { String::new() },
+                    question: text.clone(),
+                    ..AskedQuestion::default()
+                }],
+                ..QuestionEvent::default()
+            })),
+            Duration::ZERO,
+        );
+        let frames = h.sent();
+        let asked = frames
+            .iter()
+            .find(|frame| frame["method"] == crate::asks::NATIVE_QUESTION)
+            .unwrap();
+        assert_eq!(asked["params"]["toolCall"]["title"], capped(&text));
+        assert_eq!(asked["params"]["toolCall"]["toolCallId"], CALL);
+        assert!(asked["params"]["toolCall"]["_meta"][META_NAMESPACE]["card"].is_object());
+    }
+
+    #[test_case(ChildTier::Vendor; "pre_sessions_vendor_failure_bytes")]
+    fn vendor_lifecycle_matches_the_pre_sessions_wire(tier: ChildTier) {
+        let mut h = Harness::new(tier);
+        h.feed(
+            finished(SubagentEnd::Failed {
+                error: FAILURE.into(),
+                partial: None,
+            }),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            serde_json::to_vec(&h.sent()).unwrap(),
+            VENDOR_FAILURE_BEFORE_SESSIONS.as_bytes()
+        );
+    }
+
+    #[test_case(false, false; "observation_is_live")]
+    #[test_case(true, false; "guidance_is_not_duplicated")]
+    #[test_case(true, true; "guidance_with_interleaved_tool_event")]
+    fn sessions_keep_observations_without_repeating_guidance(guidance: bool, interleaved: bool) {
+        let mut h = Harness::new(ChildTier::Sessions);
+        h.outbound.structured(true);
+        if guidance {
+            h.feed(
+                AgentEvent::ChildUserMessage {
+                    id: CaudraId::generate(),
+                    text: PROMPT.into(),
+                },
+                Duration::ZERO,
+            );
+        }
+        if interleaved {
+            h.feed(read_start(), Duration::ZERO);
+        }
+        h.feed(
+            AgentEvent::Injected {
+                text: PROMPT.into(),
+                task_event: None,
+                peer_event: None,
+                automation_event: None,
+                autopilot_event: None,
+            },
+            Duration::ZERO,
+        );
+        let frames = h.sent();
+        let notices: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["params"]["event"]["type"] == INJECTED)
+            .collect();
+        assert_eq!(notices.len(), usize::from(!guidance));
+        if !guidance {
+            assert_eq!(notices[0]["params"]["sessionId"], child_sid());
+            assert_eq!(notices[0]["params"]["event"]["text"], PROMPT);
+        }
+    }
+
+    #[test_case(PROMPT; "reset_names_the_discarded_message")]
+    fn sessions_reset_the_old_message_before_the_replacement(text: &str) {
+        let mut h = Harness::new(ChildTier::Sessions);
+        h.outbound.structured(true);
+        let old = CaudraId::generate();
+        let new = CaudraId::generate();
+        for event in [
+            AgentEvent::MessageStarted {
+                id: old,
+                model: MODEL.into(),
+                thinking: None,
+            },
+            AgentEvent::TextDelta { text: text.into() },
+            AgentEvent::StreamReset,
+            AgentEvent::MessageStarted {
+                id: new,
+                model: MODEL.into(),
+                thinking: None,
+            },
+            AgentEvent::TextDelta {
+                text: OUTPUT.into(),
+            },
+        ] {
+            h.feed(event, Duration::ZERO);
+        }
+        let frames = h.sent();
+        let conversation: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["params"]["sessionId"] == child_sid())
+            .collect();
+        assert_eq!(conversation.len(), 3);
+        assert_eq!(
+            conversation[0]["params"]["update"]["messageId"],
+            old.to_string()
+        );
+        assert_eq!(
+            conversation[1]["params"],
+            json!({ "sessionId": child_sid(), "runId": null, "event": { "type": structured::STREAM_RESET, "messageId": old.to_string() } })
+        );
+        assert_eq!(
+            conversation[2]["params"]["update"]["messageId"],
+            new.to_string()
+        );
+    }
+
+    #[test_case(false; "child_card_stays_on_child_after_call_disappears")]
+    #[test_case(true; "fallback_stays_on_parent_after_call_appears")]
+    fn sessions_permissions_remember_their_target_and_replay_a_complete_card(fallback: bool) {
+        let mut h = Harness::new(ChildTier::Sessions);
+        h.outbound.structured(true);
+        let mut request = permission_request();
+        request.id = CALL.into();
+        if !fallback {
+            h.feed(read_start(), Duration::ZERO);
+        }
+        h.feed(
+            AgentEvent::PermissionRequest(Box::new(request)),
+            Duration::ZERO,
+        );
+        let sid = if fallback {
+            PARENT.to_owned()
+        } else {
+            child_sid()
+        };
+        let (late, received) = Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+        late.structured(true);
+        h.outbound.join(&late);
+        let frames: Vec<_> = received
+            .queue
+            .drain()
+            .map(|frame| frame.message())
+            .collect();
+        let asked = frames
+            .iter()
+            .find(|frame| frame["method"] == REQUEST_PERMISSION_METHOD)
+            .unwrap();
+        let card = &asked["params"]["toolCall"];
+        assert_eq!(asked["params"]["sessionId"], sid);
+        assert!(card["title"].is_string());
+        assert!(card["kind"].is_string());
+        assert!(card["_meta"][META_NAMESPACE]["card"].is_object());
+        assert_eq!(card["_meta"][META_NAMESPACE][META_SUBAGENT_ID], SUBAGENT);
+        if fallback {
+            h.feed(read_start(), Duration::ZERO);
+        } else {
+            h.work.tracked.get_mut(SUBAGENT).unwrap().open.clear();
+        }
+        h.sent();
+        h.feed(
+            AgentEvent::PermissionRequestResolved {
+                request_id: CALL.into(),
+                source_request_id: CALL.into(),
+                by: None,
+            },
+            Duration::ZERO,
+        );
+        let resolved = h
+            .sent()
+            .into_iter()
+            .find(|frame| frame["method"] == NATIVE_PERMISSION_RESOLVED)
+            .unwrap();
+        assert_eq!(resolved["params"]["sessionId"], sid);
+    }
 
     #[test_case(DELEGATING_CALL; "direct_child")]
     #[test_case(CALL; "nested_child_links_to_its_own_delegating_call")]
@@ -1285,6 +1566,9 @@ mod tests {
                 .iter()
                 .any(|frame| frame["params"]["update"]["toolCallId"] == NEXT_CALL)
         );
+        assert!(frames.iter().any(|frame| frame["params"]["event"]["type"]
+            == structured::TOOL_PENDING
+            && frame["params"]["event"]["id"] == NEXT_CALL));
         assert!(
             !frames
                 .iter()
@@ -1381,6 +1665,23 @@ mod tests {
             json!(structured::Stage::Drafting)
         );
         assert!(updates[0]["params"]["update"]["_meta"][META_NAMESPACE]["card"].is_object());
+        let states: Vec<_> = updates
+            .iter()
+            .map(|frame| frame["params"]["update"]["status"].clone())
+            .collect();
+        let failed = states
+            .iter()
+            .filter(|status| **status == STATUS_FAILED)
+            .count();
+        assert_eq!(failed, if reset { 2 } else { 1 });
+        if reset {
+            assert_eq!(updates[1]["params"]["update"]["status"], STATUS_FAILED);
+            assert_eq!(
+                updates[1]["params"]["update"]["_meta"][META_NAMESPACE]["stage"],
+                Value::Null
+            );
+            assert_eq!(updates[2]["params"]["update"]["sessionUpdate"], "tool_call");
+        }
         assert!(h.work.tracked.is_empty());
     }
 

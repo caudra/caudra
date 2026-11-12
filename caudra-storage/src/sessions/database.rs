@@ -3742,6 +3742,25 @@ impl SessionDatabase {
             .ok())
     }
 
+    pub fn tool_record(
+        &self,
+        session: CaudraId,
+        tool_id: &str,
+    ) -> Result<Option<ToolCallRecord>, SessionError> {
+        let stored: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT record FROM tool_outputs WHERE session_id = ?1 AND tool_id = ?2",
+                params![session.as_bytes().as_slice(), tool_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(stored.and_then(|text| serde_json::from_str(&text)
+            .inspect_err(|error| warn!(session_id = %session, tool_id, %error, "skipping a stored tool record this build cannot read"))
+            .ok()))
+    }
+
     pub fn load_with_cursor_for_session<M, U, T>(
         &self,
         id: CaudraId,
@@ -16347,6 +16366,13 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             }),
             "{RECORD_KEPT}"
         );
+        assert_eq!(
+            database
+                .tool_record(session.id, RECORDED_CALL)
+                .unwrap()
+                .as_ref(),
+            loaded.tool_records().get(RECORDED_CALL)
+        );
     }
 
     #[test]
@@ -16363,6 +16389,10 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .unwrap();
 
         assert_eq!(stored, None);
+        assert_eq!(
+            database.tool_record(session.id, RECORDED_CALL).unwrap(),
+            None
+        );
         let loaded: TestSession = database.load(session.id).unwrap();
         assert!(loaded.tool_records().is_empty());
     }

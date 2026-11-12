@@ -59,7 +59,7 @@ use crate::tools::{
 };
 use crate::types::WorkflowProvenance;
 use crate::workflow::WorkspaceRebind;
-use crate::{AgentConfig, AgentMode, EventSender, SharedHistory, SteeringQueue};
+use crate::{AgentConfig, AgentMode, EventSender, History, SharedHistory, SteeringQueue};
 
 const STRUCTURED_OUTPUT_DESCRIPTION: &str =
     "Report your final result. Call it exactly once when your task is complete.";
@@ -322,6 +322,10 @@ impl PreparedTask {
 
     pub(crate) fn mirror(&self) -> SharedHistory {
         self.session.0.mirror()
+    }
+
+    pub(crate) fn restore_history(&mut self, history: History) -> Result<(), String> {
+        self.session.0.restore_history(history)
     }
 
     pub(crate) fn steering(&self) -> Option<(SteeringQueue, TurnSettings)> {

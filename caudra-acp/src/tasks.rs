@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{Error as AcpError, SessionId, SessionUpdate};
-use caudra_agent::background::TranscriptSave;
 use caudra_agent::background::transcript::{self, TranscriptMessage};
+use caudra_agent::background::{TRANSCRIPT_DROPPED_FIELD, TranscriptSave};
 use caudra_agent::headless::GuideError;
 use caudra_agent::session::control::{TaskGuideReceipt, TaskGuideState};
 use caudra_agent::tools::ToolRegistry;
@@ -17,16 +17,17 @@ use caudra_agent::{History, TaskCard};
 use caudra_providers::{ContentBlock, Message};
 use caudra_storage::id::CaudraId;
 use caudra_storage::media::MediaStore;
+use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::{StateDir, paths};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::child_work::{ChildTier, META_SUBAGENT_ID, unknown_task};
 use crate::dispatch::ext_response;
-use crate::errors::{internal, invalid_params, invalid_target, parse_params};
+use crate::errors::{internal, invalid_params, invalid_target, params, parse_params};
 use crate::outbound::Caller;
 use crate::server::Server;
-use crate::{restore, structured, translate};
+use crate::{structured, translate};
 
 /// Sends a running agent task a message, or with `interrupt` replaces its
 /// current turn with one, as the `task_control` tool's guide does.
@@ -46,7 +47,11 @@ const LIVE_SUBAGENT_STATE: &str = "running";
 const CONTINUING_STATE: &str = "queued";
 const MAX_RECONCILE_IDS: usize = 256;
 const MAX_RECONCILE_ID_BYTES: usize = 256;
-const INVALID_RECONCILE_IDS: &str = "have must contain at most 256 ids of at most 256 bytes each";
+const HAVE_FIELD: &str = "have";
+const EVENT_FIELD: &str = "event";
+const INVOCATION_ID_FIELD: &str = "invocationId";
+const SNAPSHOT_ID_FIELD: &str = "snapshotId";
+const REWRITTEN_FIELD: &str = "rewritten";
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -188,6 +193,23 @@ struct ReconcileRequest {
     have: Vec<String>,
 }
 
+impl ReconcileRequest {
+    fn parse(raw: &Value) -> Result<Self, AcpError> {
+        if let Some(have) = params(raw).get(HAVE_FIELD).and_then(Value::as_array)
+            && (have.len() > MAX_RECONCILE_IDS
+                || have.iter().any(|id| {
+                    id.as_str()
+                        .is_some_and(|id| id.len() > MAX_RECONCILE_ID_BYTES)
+                }))
+        {
+            return Err(invalid_params(&format!(
+                "have must contain at most {MAX_RECONCILE_IDS} ids of at most {MAX_RECONCILE_ID_BYTES} bytes each"
+            )));
+        }
+        parse_params(raw)
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ChildTranscriptPage {
@@ -201,6 +223,7 @@ struct ChildTranscriptPage {
     saved: Vec<String>,
     settled: Vec<String>,
     finished: bool,
+    dropped: bool,
 }
 
 /// What a structured client hears when a running task's transcript saved.
@@ -261,12 +284,12 @@ impl TranscriptSaves {
         }
         let (mut notices, due) = self.observe(saves, now);
         for notice in &mut notices {
-            let invocation = notice["event"]["invocationId"]
+            let invocation = notice[EVENT_FIELD][INVOCATION_ID_FIELD]
                 .as_str()
                 .unwrap_or_default()
                 .to_owned();
-            notice["event"]["snapshotId"] = json!(snapshots.get(&invocation));
-            notice["event"]["rewritten"] = json!(rewritten.contains(&invocation));
+            notice[EVENT_FIELD][SNAPSHOT_ID_FIELD] = json!(snapshots.get(&invocation));
+            notice[EVENT_FIELD][REWRITTEN_FIELD] = json!(rewritten.contains(&invocation));
         }
         self.snapshots = snapshots;
         (notices, due)
@@ -369,17 +392,8 @@ impl Server {
         let outbound = state.outbound.clone();
         let sessions = state.child_tier == ChildTier::Sessions;
         let reconciliation = if sessions {
-            match parse_params::<ReconcileRequest>(raw) {
-                Ok(options)
-                    if options.have.len() <= MAX_RECONCILE_IDS
-                        && options
-                            .have
-                            .iter()
-                            .all(|id| id.len() <= MAX_RECONCILE_ID_BYTES) =>
-                {
-                    options
-                }
-                Ok(_) => return self.respond(caller, Err(invalid_params(INVALID_RECONCILE_IDS))),
+            match ReconcileRequest::parse(raw) {
+                Ok(options) => options,
                 Err(error) => return self.respond(caller, Err(error)),
             }
         } else {
@@ -399,6 +413,13 @@ impl Server {
                         .await
                         .map_err(|error| internal(&error))?
                         .unwrap_or_default();
+                    let dropped = background
+                        .record_invocation(&card.invocation_id)
+                        .await
+                        .map_err(|error| internal(&error))?
+                        .request[TRANSCRIPT_DROPPED_FIELD]
+                        .as_bool()
+                        .unwrap_or(false);
                     return smol::unblock(move || {
                         let page = child_transcript_page(
                             &registry,
@@ -426,6 +447,7 @@ impl Server {
                             saved: page.saved,
                             settled: page.settled,
                             finished,
+                            dropped,
                         })
                     })
                     .await;
@@ -573,11 +595,35 @@ fn child_transcript_page(
             SessionUpdate::ToolCall(_) | SessionUpdate::ToolCallUpdate(_)
         )
     }) {
-        let stored = restore::read_history_from(storage, session)?;
+        let db = SessionDatabase::open_read_only(storage).map_err(|error| internal(&error))?;
+        let ids: HashSet<_> = updates
+            .iter()
+            .filter_map(|update| match update {
+                SessionUpdate::ToolCall(call) => Some(call.tool_call_id.to_string()),
+                SessionUpdate::ToolCallUpdate(call) => Some(call.tool_call_id.to_string()),
+                _ => None,
+            })
+            .collect();
+        let mut outputs = HashMap::new();
+        let mut records = HashMap::new();
+        for id in ids {
+            if let Some(output) = db
+                .tool_output(session, &id)
+                .map_err(|error| internal(&error))?
+            {
+                outputs.insert(id.clone(), Arc::new(output));
+            }
+            if let Some(record) = db
+                .tool_record(session, &id)
+                .map_err(|error| internal(&error))?
+            {
+                records.insert(id, record);
+            }
+        }
         structured::replay(
             &mut updates,
-            &stored.outputs,
-            &stored.records,
+            &outputs,
+            &records,
             &history,
             registry,
             &structured::policy(cwd),
@@ -603,10 +649,12 @@ mod tests {
     use std::ops::Range;
 
     use agent_client_protocol_schema::v1::ErrorCode;
+    use caudra_agent::background::BackgroundTasks;
+    use caudra_agent::session::SessionReadResources;
     use caudra_agent::session::control::{ContinuationOutcome, TaskGuideReceipt};
     use caudra_agent::{StoredSession, ToolOutput};
     use caudra_providers::{ContentBlock, Role};
-    use caudra_storage::background::{JobKind, JobOwner};
+    use caudra_storage::background::{JobKind, JobOwner, JobPayload, TaskRecord};
     use caudra_storage::tool_calls::Provenance;
     use caudra_storage::tool_ledger::ToolOutcome;
     use serde_json::json;
@@ -638,6 +686,93 @@ mod tests {
     const STORED_CWD: &str = "/project";
     const STORED_TOOL: &str = "file_read";
     const STORED_DURATION: u64 = 42;
+    const RECONCILE_FILL: &str = "x";
+    const RECONCILE_UNICODE: &str = "é";
+    const INVALID_RECONCILE_IDS: &str =
+        "have must contain at most 256 ids of at most 256 bytes each";
+    const SUCCEEDED: &str = "succeeded";
+
+    #[test_case(false; "empty_transcript")]
+    #[test_case(true; "dropped_final_transcript")]
+    fn child_pages_distinguish_dropped_transcripts_from_empty_ones(dropped: bool) {
+        let mut test = TestServer::with_session();
+        let sid = test.sid.clone();
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().into());
+        let mut stored = StoredSession::new(STORED_MODEL, STORED_CWD);
+        stored.id = test.session().owner.session().id();
+        stored.save(&storage).unwrap();
+        let background = smol::block_on(BackgroundTasks::spawn(storage, stored.id)).unwrap();
+        let resources = test.session().owner.handle().resources.clone();
+        resources.replace(Arc::new(SessionReadResources {
+            background: Some(background.clone()),
+            ..(*resources.load()).clone()
+        }));
+        test.session_mut().child_tier = ChildTier::Sessions;
+        background.insert_record_for_test(TaskRecord {
+            payload: JobPayload::Agent,
+            owner: JobOwner::Main,
+            created_at: 0,
+            updated_at: 0,
+            sequence: 0,
+            task_id: TASK.into(),
+            invocation_id: INVOCATION.into(),
+            root_call_id: CALL.into(),
+            generation: background.generation(),
+            state: SUCCEEDED.into(),
+            background: true,
+            receipt_accepted: true,
+            mode: MODE.into(),
+            request: json!({ "call_id": CALL, TRANSCRIPT_DROPPED_FIELD: dropped }),
+            outcome: Some(json!({})),
+            output_ref: None,
+            spec: Value::Null,
+            events: Vec::new(),
+        });
+        test.server.handle_message(request(
+            TASK_TRANSCRIPT,
+            json!({ "sessionId": sid, "taskId": TASK }),
+        ));
+        let response = test.awaited_message();
+        assert_eq!(response["result"]["dropped"], dropped);
+        assert_eq!(response["result"]["total"], 0);
+        assert_eq!(response["result"]["snapshotId"], Value::Null);
+        assert_eq!(response["result"]["finished"], true);
+        smol::block_on(background.shutdown()).unwrap();
+    }
+
+    #[test_case(MAX_RECONCILE_IDS, MAX_RECONCILE_ID_BYTES, true; "at_both_limits")]
+    #[test_case(MAX_RECONCILE_IDS + 1, MAX_RECONCILE_ID_BYTES, false; "too_many_ids")]
+    #[test_case(MAX_RECONCILE_IDS, MAX_RECONCILE_ID_BYTES + 1, false; "id_too_long")]
+    fn reconciliation_bounds_are_checked_before_deserializing(
+        count: usize,
+        bytes: usize,
+        valid: bool,
+    ) {
+        let raw = request(
+            TASK_TRANSCRIPT,
+            json!({HAVE_FIELD: vec![RECONCILE_FILL.repeat(bytes); count]}),
+        );
+        let parsed = ReconcileRequest::parse(&raw);
+        assert_eq!(parsed.is_ok(), valid);
+        if let Err(error) = parsed {
+            assert_eq!(error.data, Some(json!(INVALID_RECONCILE_IDS)));
+        }
+    }
+
+    #[test_case(false; "unicode_at_byte_limit")]
+    #[test_case(true; "unicode_over_byte_limit")]
+    fn reconciliation_counts_utf8_bytes(overflow: bool) {
+        let mut id = RECONCILE_UNICODE.repeat(MAX_RECONCILE_ID_BYTES / RECONCILE_UNICODE.len());
+        if overflow {
+            id.push_str(RECONCILE_FILL);
+        }
+        let parsed = ReconcileRequest::parse(&request(TASK_TRANSCRIPT, json!({HAVE_FIELD: [id]})));
+        assert_eq!(parsed.is_ok(), !overflow);
+        if let Err(error) = parsed {
+            assert_eq!(error.data, Some(json!(INVALID_RECONCILE_IDS)));
+        }
+    }
 
     #[test_case(false; "current_ids")]
     #[test_case(true; "legacy_ids_explicitly_unstable")]
@@ -748,7 +883,11 @@ mod tests {
             } else {
                 snapshot
             }),
-            have: vec![first.to_string(), CALL.into()],
+            have: vec![
+                first.to_string(),
+                format!("{first}{}0", translate::THOUGHT_ID_INFIX),
+                CALL.into(),
+            ],
         };
         let page = child_transcript_page(
             &ToolRegistry::default(),
@@ -762,7 +901,7 @@ mod tests {
         .unwrap();
         assert_eq!(page.snapshot_changed, stale);
         assert_eq!(page.snapshot_id, Some(snapshot));
-        assert_eq!(page.saved, [first.to_string()]);
+        assert_eq!(page.saved, options.have[..options.have.len() - 1]);
         if stale {
             assert!(page.updates.is_empty());
         } else {
@@ -858,6 +997,43 @@ mod tests {
             assert_eq!(sent[0]["event"]["snapshotId"], next.to_string());
             assert_eq!(sent[0]["event"]["rewritten"], true);
         }
+    }
+
+    #[test_case(0; "dropped_predecessor")]
+    #[test_case(1; "legacy_predecessor")]
+    fn a_continuation_first_snapshot_is_not_a_rewrite(previous_messages: usize) {
+        let now = Instant::now();
+        let mut notices = TranscriptSaves::new(SessionId::from(FIXTURE_SESSION_ID));
+        notices.child_sessions();
+        let mut saves = HashMap::from([(
+            PARENT_INVOCATION.into(),
+            TranscriptSave {
+                task_id: TASK.into(),
+                saves: 1,
+                messages: previous_messages,
+                ended: true,
+            },
+        )]);
+        notices.observe_snapshots(&saves, HashMap::new(), now);
+        saves.insert(
+            INVOCATION.into(),
+            TranscriptSave {
+                task_id: TASK.into(),
+                saves: 1,
+                messages: 1,
+                ended: false,
+            },
+        );
+        let snapshot = CaudraId::generate();
+        let (sent, _) =
+            notices.observe_snapshots(&saves, HashMap::from([(INVOCATION.into(), snapshot)]), now);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0][EVENT_FIELD][INVOCATION_ID_FIELD], INVOCATION);
+        assert_eq!(
+            sent[0][EVENT_FIELD][SNAPSHOT_ID_FIELD],
+            snapshot.to_string()
+        );
+        assert_eq!(sent[0][EVENT_FIELD][REWRITTEN_FIELD], false);
     }
 
     fn request(method: &str, params: Value) -> Value {

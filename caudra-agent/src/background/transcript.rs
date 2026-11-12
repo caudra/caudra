@@ -1,14 +1,79 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use caudra_providers::{DocumentSource, HistoryItem, Message, ReasoningSource, project_messages};
+use caudra_storage::background::TranscriptWrite;
 use caudra_storage::id::CaudraId;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::History;
 
 const IDENTITY_MISMATCH: &str = "task transcript message identities do not match its history";
-const IDENTITY_FIELD: &str = "caudra_identity";
+
+#[derive(Clone)]
+pub(crate) enum Pending {
+    Stored(TranscriptWrite),
+    Prepared(Arc<Prepared>),
+    Messages {
+        messages: Arc<[TranscriptMessage]>,
+        checkpoint: bool,
+    },
+}
+
+pub(crate) struct Prepared {
+    pub write: TranscriptWrite,
+    pub snapshot: Option<Snapshot>,
+    pub messages: Option<usize>,
+}
+
+impl From<TranscriptWrite> for Pending {
+    fn from(write: TranscriptWrite) -> Self {
+        Self::Stored(write)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Snapshot {
+    pub generation: CaudraId,
+    hashes: Arc<[[u8; 32]]>,
+}
+
+impl Snapshot {
+    pub fn of(messages: &[TranscriptMessage]) -> Result<Option<Self>, serde_json::Error> {
+        let Some(generation) = snapshot(messages) else {
+            return Ok(None);
+        };
+        let hashes = messages
+            .iter()
+            .map(|message| {
+                let bytes = serde_json::to_vec(&(
+                    message.caudra_identity.as_ref().map(|identity| identity.id),
+                    &message.message,
+                    &message.caudra_reasoning_source,
+                    &message.caudra_documents,
+                    &message.caudra_tool_documents,
+                ))?;
+                Ok(Sha256::digest(bytes).into())
+            })
+            .collect::<Result<Vec<_>, serde_json::Error>>()?;
+        Ok(Some(Self {
+            generation,
+            hashes: hashes.into(),
+        }))
+    }
+
+    pub fn retain(&mut self, messages: &mut [TranscriptMessage], previous: &Self) {
+        if self.hashes.starts_with(&previous.hashes) {
+            self.generation = previous.generation;
+            for message in messages {
+                if let Some(identity) = &mut message.caudra_identity {
+                    identity.generation = self.generation;
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MessageIdentity {
@@ -16,7 +81,7 @@ pub struct MessageIdentity {
     pub generation: CaudraId,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TranscriptMessage {
     #[serde(flatten)]
     pub message: Message,
@@ -80,40 +145,6 @@ pub fn snapshot(messages: &[TranscriptMessage]) -> Option<CaudraId> {
         .then_some(generation)
 }
 
-pub(crate) fn retain_snapshot(
-    messages: &mut [TranscriptMessage],
-    previous: &[TranscriptMessage],
-) -> Result<(), serde_json::Error> {
-    let Some(generation) = snapshot(previous) else {
-        return Ok(());
-    };
-    if previous.len() > messages.len() {
-        return Ok(());
-    }
-    for (old, new) in previous.iter().zip(messages.iter()) {
-        if old.caudra_identity.as_ref().map(|identity| identity.id)
-            != new.caudra_identity.as_ref().map(|identity| identity.id)
-            || content(old)? != content(new)?
-        {
-            return Ok(());
-        }
-    }
-    for message in messages {
-        if let Some(identity) = &mut message.caudra_identity {
-            identity.generation = generation;
-        }
-    }
-    Ok(())
-}
-
-fn content(message: &TranscriptMessage) -> Result<Value, serde_json::Error> {
-    let mut value = serde_json::to_value(message)?;
-    if let Some(fields) = value.as_object_mut() {
-        fields.remove(IDENTITY_FIELD);
-    }
-    Ok(value)
-}
-
 #[cfg(test)]
 mod tests {
     use caudra_providers::{ContentBlock, Message, Role};
@@ -121,13 +152,24 @@ mod tests {
     use serde_json::json;
     use test_case::test_case;
 
-    use super::{TranscriptMessage, encode, history, retain_snapshot, snapshot};
+    use super::{Snapshot, TranscriptMessage, encode, history, snapshot};
     use crate::History;
 
     const PROMPT: &str = "inspect the child";
     const ANSWER: &str = "checked";
     const CALL: &str = "child-call";
     const TOOL: &str = "file_read";
+
+    fn retain_snapshot(
+        messages: &mut [TranscriptMessage],
+        previous: &[TranscriptMessage],
+    ) -> Result<(), serde_json::Error> {
+        if let (Some(mut next), Some(previous)) = (Snapshot::of(messages)?, Snapshot::of(previous)?)
+        {
+            next.retain(messages, &previous);
+        }
+        Ok(())
+    }
 
     #[test_case(false, false; "append_preserves_snapshot")]
     #[test_case(true, false; "rewrite_changes_snapshot")]

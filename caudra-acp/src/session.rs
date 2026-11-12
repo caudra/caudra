@@ -1006,6 +1006,7 @@ impl EventPump {
                 }
                 Err(Wake::Announced(_) | Wake::Unannounced) => continue,
                 Err(Wake::Ended) => {
+                    outbound.sessions_ended();
                     if let Some(ends) = &ends {
                         ends.release_all(&outbound);
                     }

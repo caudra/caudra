@@ -47,6 +47,7 @@ pub(crate) const CLIENT_QUESTIONS_VIA_PERMISSION: &str = "caudra/questionsViaPer
 /// still matched by name.
 pub(crate) const PERMISSION_QUESTION_CLIENT: &str = "openmausbot";
 pub(crate) const NATIVE_QUESTION: &str = "_caudra/question";
+pub(crate) const REQUEST_PERMISSION_METHOD: &str = "session/request_permission";
 pub(crate) const NATIVE_QUESTION_RESOLVED: &str = "_caudra/question/resolved";
 pub(crate) const NATIVE_PERMISSION_RESOLVED: &str = "_caudra/permission/resolved";
 const DECISION_ADVISORY_GUIDANCE: &str = "Decision engine estimates do not authorize this action.";
@@ -59,6 +60,7 @@ const RESULT_FIELD: &str = "result";
 const ACTION_FIELD: &str = "action";
 const ACCEPT_ACTION: &str = "accept";
 const CANCEL_ACTION: &str = "cancel";
+const TOOL_CALL_FIELD: &str = "toolCall";
 
 /// How the client said, on `initialize`, it can be asked things.
 #[derive(Clone, Default)]
@@ -627,7 +629,18 @@ pub(crate) fn ask_permission(
     request: CaudraPermissionRequest,
     subagent: Option<&str>,
 ) {
-    let client_request = permission_request(sid, tool_call_id.clone(), &request);
+    ask_permission_with_card(asker, sid, tool_call_id, request, subagent, None);
+}
+
+pub(crate) fn ask_permission_with_card(
+    asker: &PermissionAsker<'_>,
+    sid: &SessionId,
+    tool_call_id: String,
+    request: CaudraPermissionRequest,
+    subagent: Option<&str>,
+    card: Option<&ToolCallUpdate>,
+) {
+    let client_request = permission_request(sid, tool_call_id.clone(), &request, card);
     let exact_project_deny = permissions::exact_project_deny_is_representable(&request);
     let kind = AskKind::Permission {
         request_id: request.id.clone(),
@@ -656,14 +669,20 @@ fn permission_request(
     sid: &SessionId,
     tool_call_id: String,
     request: &CaudraPermissionRequest,
+    card: Option<&ToolCallUpdate>,
 ) -> AgentRequest {
     let fields = ToolCallUpdateFields::new()
         .title(request.presentation.action.clone())
         .content(permission_content(request))
         .raw_input(request.input.clone());
+    let mut tool_call = ToolCallUpdate::new(ToolCallId::from(tool_call_id), fields);
+    if let Some(card) = card {
+        tool_call.fields.kind = card.fields.kind;
+        tool_call.meta.clone_from(&card.meta);
+    }
     AgentRequest::RequestPermissionRequest(RequestPermissionRequest::new(
         sid.clone(),
-        ToolCallUpdate::new(ToolCallId::from(tool_call_id), fields),
+        tool_call,
         permissions::permission_options(),
     ))
 }
@@ -710,6 +729,17 @@ pub(crate) fn present_permission_update(
     request: &CaudraPermissionRequest,
     subagent: Option<&str>,
 ) {
+    present_permission_update_with_card(outbound, pending, sid, request, subagent, None);
+}
+
+pub(crate) fn present_permission_update_with_card(
+    outbound: &Outbound,
+    pending: &PendingState,
+    sid: &SessionId,
+    request: &CaudraPermissionRequest,
+    subagent: Option<&str>,
+    card: Option<&ToolCallUpdate>,
+) {
     let mut by_card: BTreeMap<String, Vec<i64>> = BTreeMap::new();
     for (&id, kind) in &locked(pending).asks {
         if let AskKind::Permission {
@@ -723,7 +753,7 @@ pub(crate) fn present_permission_update(
         }
     }
     for (tool_call_id, asks) in by_card {
-        let amended = permission_request(sid, tool_call_id.clone(), request);
+        let amended = permission_request(sid, tool_call_id.clone(), request, card);
         let update = SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
             ToolCallId::from(tool_call_id),
             ToolCallUpdateFields::new().content(permission_content(request)),
@@ -788,7 +818,21 @@ pub(crate) fn present_native_question(
     question: &QuestionEvent,
     subagent: Option<&str>,
 ) {
-    let payload = json!({"sessionId": sid, "question": question, "subagentId": subagent});
+    present_native_question_with_card(outbound, pending, sid, question, subagent, None);
+}
+
+pub(crate) fn present_native_question_with_card(
+    outbound: &Outbound,
+    pending: &PendingState,
+    sid: &SessionId,
+    question: &QuestionEvent,
+    subagent: Option<&str>,
+    card: Option<&ToolCallUpdate>,
+) {
+    let mut payload = json!({"sessionId": sid, "question": question, "subagentId": subagent});
+    if let Some(card) = card {
+        payload[TOOL_CALL_FIELD] = json!(card);
+    }
     let Ok(params) = serde_json::value::to_raw_value(&payload) else {
         return;
     };

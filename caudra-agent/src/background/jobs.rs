@@ -889,7 +889,7 @@ impl JobScope {
         });
         self.tasks.stage_terminal(Terminal {
             record,
-            transcript: TranscriptWrite::Keep,
+            transcript: TranscriptWrite::Keep.into(),
             messages: None,
             output,
             busy: 0,

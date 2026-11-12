@@ -36,6 +36,8 @@ pub(crate) mod tests;
 pub(crate) const CAPABILITY: &str = "caudra/structuredOutput";
 pub(crate) const OUTPUT_METHOD: &str = "_caudra/tool/output";
 pub(crate) const EVENT_METHOD: &str = "_caudra/event";
+pub(crate) const TOOL_PENDING: &str = "tool_pending";
+pub(crate) const STREAM_RESET: &str = "stream_reset";
 pub(crate) const INLINE_BYTES: usize = 256 * 1024;
 pub(crate) const PAGE_BYTES: usize = 64 * 1024;
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -606,6 +608,7 @@ pub(crate) struct Stream {
     calls: HashMap<String, (ToolEffect, String)>,
     message: String,
     thinking: Option<Instant>,
+    injected_user: Option<String>,
 }
 
 impl Stream {
@@ -615,6 +618,7 @@ impl Stream {
             calls: HashMap::new(),
             message: String::new(),
             thinking: None,
+            injected_user: None,
         }
     }
 
@@ -638,7 +642,30 @@ impl Stream {
         session: &SessionId,
         subagent: &str,
     ) -> Value {
-        if !matches!(event, AgentEvent::Injected { .. }) {
+        let duplicate = match event {
+            AgentEvent::Injected { text, .. } => self.injected_user.take().as_ref() == Some(text),
+            AgentEvent::ChildUserMessage { text, .. } => {
+                self.injected_user = Some(text.clone());
+                false
+            }
+            AgentEvent::MessageStarted { .. } => {
+                self.injected_user = None;
+                false
+            }
+            _ => false,
+        };
+        if matches!(event, AgentEvent::StreamReset) && !self.message.is_empty() {
+            outbound.subagent_notice(
+                subagent,
+                EVENT_METHOD,
+                json!({
+                    "sessionId": session, "runId": null,
+                    "event": { "type": STREAM_RESET, "messageId": self.message }
+                }),
+            );
+            self.thinking = None;
+        }
+        if !duplicate {
             self.notices(event, outbound, session, None, Some(subagent));
         }
         self.fields(event, registry, outbound)
