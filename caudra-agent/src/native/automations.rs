@@ -187,3 +187,55 @@ impl CopiedAutomations {
         let _ = self.sender.try_send(event);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::automation::manager::RuntimeDeps;
+    use crate::automation::testing::AutomationFixture;
+    use crate::session::work::{PlanEntry, SaveResponder};
+
+    const GREETER: &str = "greeter";
+    const ARMED_FIELDS: &str = r#"triggers: [{ kind: "armed" }]"#;
+    const LOG_BODY: &str = r#"await log("seen");"#;
+    const NO_RUNTIME: &str = "the session runs no automations";
+    const NOT_RELAYED: &str = "the first runtime never announced its script";
+    const NO_FRAME: &str = "the replaced runtime's mirror never went out";
+
+    async fn boot(work: &SessionRuntimes, deps: RuntimeDeps) -> Arc<AutomationState> {
+        let automations = work.start_automations(deps).await.expect(NO_RUNTIME);
+        automations.handle().booted().await;
+        automations.handle().state()
+    }
+
+    /// A runtime that boots with none of the scripts the one it replaced ran announces nothing,
+    /// so only its swapped mirror tells the link to send it. The link subscribes once the first
+    /// runtime's one announcement went out, so the frame carries no event.
+    #[test]
+    fn a_runtime_replaced_between_frames_sends_its_mirror_once() {
+        smol::block_on(async {
+            let fixture = AutomationFixture::default();
+            let greeter = fixture.script(&fixture.user_scripts(), GREETER, ARMED_FIELDS, LOG_BODY);
+            let session_id = fixture.session_id();
+            let work =
+                SessionRuntimes::new(session_id, PlanEntry::Keep, SaveResponder::Subscribers);
+            let relayed = work.subscribe();
+            boot(&work, fixture.deps(session_id, &[])).await;
+            relayed.recv_async().await.expect(NOT_RELAYED);
+            let mut feed = AutomationFeed::subscribe(&work);
+            feed.snapshot_taken();
+
+            work.stop_automations().await;
+            fs::remove_file(greeter).unwrap();
+            let replaced = boot(&work, fixture.deps(session_id, &[])).await;
+
+            let frame = feed.frame().expect(NO_FRAME);
+            assert_eq!(frame.state.as_ref(), Some(&*replaced));
+            assert_eq!(frame.events, []);
+            assert_eq!(feed.frame(), None);
+            work.shutdown(|| ()).await.unwrap();
+        });
+    }
+}
