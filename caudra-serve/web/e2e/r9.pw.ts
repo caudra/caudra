@@ -6,6 +6,7 @@ import { promisify } from "node:util"
 
 import { QUEUE_MESSAGE_IDS_FEATURE, RETRY_FEATURE } from "../src/acp/composer"
 import { RENAME_FEATURE, RENAME_METHOD } from "../src/sessions/rename"
+import { lastTurnMenu } from "./timeline"
 import {
   HOLD_PROMPT,
   HOLD_STATUS,
@@ -97,7 +98,8 @@ test("retry replaces the last exchange in both open tabs", async ({ page, contex
   await expect(second.getByText(RETRY_FIRST_REPLY, { exact: true })).toBeVisible()
   await idle(second)
 
-  await page.getByRole("button", { name: "Retry", exact: true }).click()
+  await (await lastTurnMenu(page)).click()
+  await page.getByRole("menuitem", { name: "Retry", exact: true }).click()
   await expect
     .poll(() =>
       requests
@@ -168,7 +170,8 @@ test("rewind restores a whole-line file mention as a relative-path chip", async 
     { type: "text", text: prompt }
   ])
 
-  await page.getByTestId("user-message").getByRole("button", { name: "Edit", exact: true }).click()
+  await (await lastTurnMenu(page)).click()
+  await page.getByRole("menuitem", { name: "Edit", exact: true }).click()
   await page.getByRole("button", { name: "Edit prompt", exact: true }).click()
   await expect(page.getByTestId("prompt")).toHaveValue(MENTION_PROMPT)
   await expect(page.getByTestId("attachment-chip")).toHaveCount(1)

@@ -2,11 +2,15 @@ import { describe, expect, test } from "bun:test"
 import { readdirSync, readFileSync } from "node:fs"
 import { renderToStaticMarkup } from "react-dom/server"
 
-import { toolOutputSchema, structuredEventNotificationSchema } from "@/acp/structured"
+import { toolOutputSchema, structuredEventNotificationSchema, type StructuredTool } from "@/acp/structured"
 import { StructuredOutput } from "@/chat/cards"
 import { emptySession, itemsOf, reduce } from "@/chat/reducer"
-import { groupFacts, rowDeriver, type GroupRow } from "@/chat/timeline"
-import type { ChatEvent, ChatSession, ToolItem } from "@/chat/types"
+import { rowDeriver, type GroupRow } from "@/chat/timeline"
+import { STATE_LABELS, type Tier } from "@/chat/tools/model"
+import { REVIEW_APPROVAL, ToolView } from "@/chat/tools/row"
+import { workSummary } from "@/chat/tools/summary"
+import type { ChatEvent, ChatSession, Execution, Provenance, ToolCallState, ToolItem } from "@/chat/types"
+import { runAt } from "@/test/transcript"
 
 const fixtures = new URL("./fixtures/structured/", import.meta.url)
 const card = {
@@ -43,6 +47,17 @@ describe("structured cards", () => {
       expect(html).not.toContain("No output yet")
     })
   }
+  test.each([
+    [".", false],
+    ["packages/web", true],
+  ])("a shell body leaves its duration to the header and names workdir %p only when it is not the session's", (workdir, named) => {
+    const fixture = toolOutputSchema.parse(JSON.parse(readFileSync(new URL("Shell.json", fixtures), "utf8")).output)
+    if (!("Shell" in fixture)) throw new Error("Shell.json holds no shell output")
+    const html = renderToStaticMarkup(<StructuredOutput output={{ Shell: { ...fixture.Shell, relative_workdir: workdir, duration_ms: 1_800 } }} />)
+
+    expect(html).not.toContain("1.8s")
+    expect(html.includes(`>${workdir}<`)).toBe(named)
+  })
   test("retains live tail, hints and structured output across partial updates", () => {
     const events = structuredEventNotificationSchema
       .array()
@@ -163,7 +178,7 @@ describe("structured cards", () => {
     const after = rows(next)
     expect(before).toHaveLength(2)
     expect(before[0]).toMatchObject({ kind: "work-group", ids: ["tool:read-1", "tool:read-2"] })
-    expect(groupFacts(toolsOf(session, before[0] as GroupRow)).summary).toBe("Read 2 files")
+    expect(workSummary(toolsOf(session, before[0] as GroupRow)).text).toBe("Read 2 files · 2 running")
     expect(before[1]).toMatchObject({ kind: "tool", size: "tool:open" })
     expect(after[0]).toBe(before[0])
     expect(after[1]).toBe(before[1])
@@ -180,7 +195,7 @@ describe("structured cards", () => {
     ])
     const after = rows(next)
     expect(after).toBe(before)
-    expect(groupFacts(toolsOf(next, after[0] as GroupRow))).toMatchObject({ failed: true, active: true, count: 2 })
+    expect(workSummary(toolsOf(next, after[0] as GroupRow))).toMatchObject({ failed: 1, open: 1 })
   })
   test("compaction finishes in place and usage is replaced, not counted twice", () => {
     const notification = (event: unknown) =>
@@ -209,5 +224,51 @@ describe("structured cards", () => {
     expect(itemsOf(session)).toHaveLength(2)
     expect(itemsOf(session)[0]).toMatchObject({ type: "compaction", complete: true })
     expect(itemsOf(session)[1]).toMatchObject({ type: "usage", event: usage })
+  })
+})
+
+describe("a call's header in each state, from the Rust card fixtures", () => {
+  const hintsOf = (family: string) => JSON.parse(readFileSync(new URL(`card-${family}.json`, fixtures), "utf8")) as StructuredTool
+  const BASE: ToolCallState = { title: "src/main.rs", toolName: null, kind: null, ...runAt("completed"), content: [], rawInput: null, rawOutput: null, subagentId: null }
+  const render = (family: string, execution: Execution, provenance: Provenance = "ordinary") =>
+    renderToStaticMarkup(<ToolView item={{ type: "tool", key: `tool:${family}`, id: family, early: null, call: { ...BASE, toolName: family, execution, provenance, structured: hintsOf(family) } }} />)
+
+  test.each<[string, Execution, Tier]>([
+    ["file_read", "running", "row"],
+    ["file_read", "succeeded", "row"],
+    ["file_read", "failed", "card"],
+    ["shell", "running", "window"],
+    ["shell", "cancelling", "window"],
+    ["shell", "succeeded", "row"],
+    ["shell", "cancelled", "row"],
+    ["shell", "unknown", "row"],
+    ["file_write", "awaitingApproval", "card"],
+    ["file_write", "succeeded", "card"],
+    ["task", "queued", "window"],
+    ["code", "drafting", "window"],
+  ])("%s %s takes the %s tier and names its state", (family, execution, tier) => {
+    const markup = render(family, execution)
+
+    expect(markup).toContain(`data-tier="${tier}"`)
+    expect(markup).toContain(`data-status="${execution}"`)
+    expect(markup).toContain(`aria-label="${STATE_LABELS[execution]}"`)
+  })
+
+  test.each<Provenance>(["early", "adopted", "abandoned"])("a call that is %s carries its chip", (provenance) => {
+    expect(render("shell", "succeeded", provenance)).toContain(`data-chip="${provenance}"`)
+  })
+
+  test("a call waiting for approval marks its header as holding Review, whose state still names the wait", () => {
+    const markup = render("shell", "awaitingApproval")
+
+    expect(markup).toContain(`>${REVIEW_APPROVAL}</button>`)
+    expect(markup).toContain('data-has-action="true"')
+    expect(markup).toContain(`aria-label="${STATE_LABELS.awaitingApproval}"`)
+    expect(render("shell", "succeeded")).not.toContain("data-has-action")
+  })
+
+  test("a running call draws a spinner and a settled one its glyph, in the same slot", () => {
+    expect(render("shell", "running")).toContain('class="tool-spinner"')
+    expect(render("shell", "succeeded")).not.toContain('class="tool-spinner"')
   })
 })

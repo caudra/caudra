@@ -1,6 +1,8 @@
-import { isOpen } from "@/chat/calls"
+import { opensWide } from "@/chat/tools/model"
+import { toolEntry } from "@/chat/tools/registry"
+import { workSummary } from "@/chat/tools/summary"
 import { turnKeys, type Turn } from "@/chat/turns"
-import type { ChatItem, ToolItem, Transcript } from "@/chat/types"
+import type { ChatItem, Transcript } from "@/chat/types"
 
 export type SingleKind =
   | "prompt"
@@ -50,39 +52,9 @@ const PROMPT_KEY = "user:"
 /** Text lengths that part one size class from the next, so the list averages
  * the height of a long message apart from a short one's. */
 const TEXT_BUCKETS = [512, 2048, 8192, 32768]
-const WORK_LABELS: Record<string, [string, string, string]> = {
-  file_read: ["Read", "file", "files"],
-  file_grep: ["Searched", "time", "times"],
-  file_glob: ["Listed", "directory", "directories"],
-  file_index: ["Indexed", "file", "files"]
-}
 
 export function promptMessageId(key: string): string | null {
   return key.startsWith(PROMPT_KEY) ? key.slice(PROMPT_KEY.length) : null
-}
-
-export function workSummary(tools: readonly ToolItem[]): string {
-  const counts = new Map<string, number>()
-  for (const tool of tools) {
-    const name = tool.call.toolName ?? "tool"
-    counts.set(name, (counts.get(name) ?? 0) + 1)
-  }
-  return [...counts]
-    .map(([name, count]) => {
-      const label = WORK_LABELS[name]
-      return label ? `${label[0]} ${count} ${label[count === 1 ? 1 : 2]}` : `${name} × ${count}`
-    })
-    .join(", ")
-}
-
-/** What a group's header says of its calls. */
-export function groupFacts(tools: readonly ToolItem[]): { summary: string; active: boolean; failed: boolean; count: number } {
-  return {
-    summary: workSummary(tools),
-    active: tools.some((item) => isOpen(item.call.execution)),
-    failed: tools.some((item) => item.call.execution === "failed" || item.call.execution === "unknown"),
-    count: tools.length
-  }
 }
 
 function kindOf(item: ChatItem): SingleKind {
@@ -97,15 +69,21 @@ function textBucket(length: number): number {
 
 function sizeOf(item: ChatItem): string {
   if (item.type === "message" && item.role !== "thought") return `${kindOf(item)}:${textBucket(item.text.length)}`
-  if (item.type === "tool") {
-    const hints = item.call.structured?.card
-    return hints && (hints.write || !hints.collapsed) ? "tool:open" : "tool"
-  }
+  if (item.type === "tool") return opensWide(item.call) ? "tool:open" : "tool"
   return kindOf(item)
 }
 
+/** Whether a call joins the run of calls around it, decided when it is first
+ * seen: calls that read, search, fetch, look up or run, and write nothing. */
 function groups(item: ChatItem): boolean {
-  return item.type === "tool" && !!item.call.structured?.card?.collapsed && !item.call.structured.card.write
+  if (item.type !== "tool") return false
+  const card = item.call.structured?.card
+  return !card?.write && toolEntry(card?.family, item.call.toolName).work !== undefined
+}
+
+/** Usage reports are summed into their turn's footer, so they take no row. */
+function shown(item: ChatItem): boolean {
+  return item.type !== "usage"
 }
 
 function sameRow(old: TimelineRow, next: TimelineRow): boolean {
@@ -121,13 +99,14 @@ function deriveTurn(cached: TurnRows | undefined, turn: Turn, rev: number, entit
   let pendingGroup: string | null = null
   const flush = () => {
     if (pendingGroup === null) return
-    made.push({ kind: "work-group", key: pendingGroup, turn: turn.id, size: "work-group", footer: null, ids: pending })
+    const size = pending.some((key) => sizeOf(entities[key]) === "tool:open") ? "tool:open" : "work-group"
+    made.push({ kind: "work-group", key: pendingGroup, turn: turn.id, size, footer: null, ids: pending })
     pending = []
     pendingGroup = null
   }
   for (const key of turnKeys(turn)) {
     const item = entities[key]
-    if (item === undefined) continue
+    if (item === undefined || !shown(item)) continue
     if (!(key in grouping)) {
       if (grouping === cached?.groups) grouping = { ...grouping }
       ;(grouping as Record<string, string | null>)[key] = groups(item) ? (pendingGroup ?? `work:${key}`) : null
@@ -210,5 +189,5 @@ export function rowText(row: TimelineRow, entities: Transcript["entities"]): str
     const item = entities[id]
     return item?.type === "tool" ? [item] : []
   })
-  return `${workSummary(tools)} ${tools.map((tool) => tool.call.title).join(" ")}`
+  return `${workSummary(tools).text} ${tools.map((tool) => tool.call.title).join(" ")}`
 }

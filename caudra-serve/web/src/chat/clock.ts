@@ -1,13 +1,16 @@
 const SECOND_MS = 1000
+const TENTH_MS = 100
+const UNDER_A_TENTH = "<0.1s"
 const MINUTE_S = 60
 const HOUR_S = 3600
 /** Below this a clock shows tenths of a second, so it ticks that often. */
 const TENTHS_BELOW_S = 10
 export const TICK_MS = 100
 
-/** How long something took or has run: `3.2s`, `12s`, `1m 42s`, `1h 5m`. */
+/** How long something took or has run: `<0.1s`, `3.2s`, `12s`, `1m 42s`, `1h 5m`. */
 export function formatElapsed(ms: number): string {
-  const seconds = Math.max(0, ms) / SECOND_MS
+  if (ms < TENTH_MS) return UNDER_A_TENTH
+  const seconds = ms / SECOND_MS
   if (seconds < TENTHS_BELOW_S) return `${(Math.floor(seconds * 10) / 10).toFixed(1)}s`
   const whole = Math.floor(seconds)
   if (whole < MINUTE_S) return `${whole}s`

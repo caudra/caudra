@@ -1,12 +1,18 @@
-import { memo, useContext, useMemo, useState } from "react"
+import { CircleAlertIcon, HandIcon, InfoIcon, MessageCircleQuestionIcon, SquareIcon } from "lucide-react"
+import { memo, useContext, useState } from "react"
 
+import { attend } from "@/chat/attention"
+import { brief } from "@/chat/budget"
+import { toolKey } from "@/chat/draft"
 import { CITE_PROMPT, CITE_REPLY } from "@/chat/cite-source"
-import { groupFacts, type GroupRow, type TimelineRow } from "@/chat/timeline"
+import type { TimelineRow } from "@/chat/timeline"
 import { Markdown } from "@/chat/markdown"
 import { Thinking } from "@/chat/thinking"
-import { BoundedText, ToolRow } from "@/chat/tool-card"
-import { ServicesContext, TranscriptContext, useItem, useMessageText, useTools, useTranscript } from "@/chat/transcript"
-import type { MessageItem, Transcript } from "@/chat/types"
+import { BoundedText } from "@/chat/tool-card"
+import { WorkGroup } from "@/chat/tools/group"
+import { ToolRow } from "@/chat/tools/row"
+import { ServicesContext, TranscriptContext, useItem, useMessageText, useTranscript } from "@/chat/transcript"
+import type { Ask, MessageItem, NoticeItem, Transcript } from "@/chat/types"
 import { ChildControls, StructuredOutput, SubagentCard } from "@/chat/cards"
 import { CodeBlock } from "@/chat/code-block"
 import { DeferredBody } from "@/chat/deferred-output"
@@ -14,41 +20,14 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { MediaRow } from "@/media/row"
 import { mediaKey } from "@/media/model"
-import { EditPromptAction, PromptAttribution, RetryPromptAction, RevertPromptAction } from "@/composer/prompt-actions"
-import { ForkButton } from "@/sessions/fork-button"
+import { PromptAttribution } from "@/composer/prompt-actions"
 import { TaskLink } from "@/orchestration/task-link"
 import { copyText } from "@/lib/clipboard"
+import "@/chat/turn/turn.css"
 
-/** A run of collapsed calls under one header, which reads what it says from
- * the calls themselves, so a call that changes redraws the header and that call alone. */
-const WorkGroup = memo(function WorkGroup({ row }: { row: GroupRow }) {
-  const [expanded, setExpanded] = useState<boolean | null>(null)
-  const tools = useTools(row.ids)
-  const facts = useMemo(() => groupFacts(tools), [tools])
-  const open = expanded ?? facts.active
-  return (
-    <section className="rounded-lg border bg-muted/20" data-testid="work-group">
-      <button
-        className="flex min-h-11 w-full items-center gap-2 px-3 py-2 text-left text-xs"
-        aria-expanded={open}
-        onClick={() => setExpanded(!open)}
-      >
-        <span aria-hidden>{open ? "▾" : "▸"}</span>
-        <span className="min-w-0 flex-1 break-words">{facts.summary}</span>
-        <Badge variant={facts.failed ? "destructive" : "secondary"}>
-          {facts.failed ? "Needs attention" : facts.active ? "Working" : `${facts.count} calls`}
-        </Badge>
-      </button>
-      {open && (
-        <div className="flex flex-col gap-2 border-t p-2">
-          {row.ids.map((id) => (
-            <ToolRow key={id} id={id} />
-          ))}
-        </div>
-      )}
-    </section>
-  )
-})
+export const ANSWER_ASK = "Answer"
+export const ASK_CLOSED = "Closed"
+const ASK_KINDS: Record<Ask["kind"], string> = { permission: "Permission", form: "Question", question: "Question" }
 
 function messageOf(transcript: Transcript, id: string): MessageItem | undefined {
   const item = transcript.entities[id]
@@ -60,6 +39,8 @@ const MessageText = memo(function MessageText({ id }: { id: string }) {
   return <Markdown text={useMessageText(id)} />
 })
 
+/** A prompt on a quiet ground with a rail at its left, or an answer as flat
+ * prose; each copies itself from a control that shows on hover or focus. */
 const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt: boolean }) {
   const { sessionId } = useContext(ServicesContext)
   const transcript = useContext(TranscriptContext)
@@ -67,31 +48,29 @@ const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt
   const [copied, setCopied] = useState(false)
   return (
     <article
-      className={prompt ? "ml-auto w-fit max-w-[90%] rounded-lg bg-muted px-3 py-2 text-sm" : "text-sm leading-6"}
+      className={prompt ? "chat-prompt" : "chat-reply"}
       data-testid={prompt ? "user-message" : "agent-message"}
       data-cite={prompt ? CITE_PROMPT : CITE_REPLY}
     >
       {prompt && sessionId && <PromptAttribution sessionId={sessionId} messageKey={id} />}
       <MessageText id={id} />
       {media?.map((item) => <MediaRow key={mediaKey(item)} item={item} />)}
-      <Button
-        size="sm"
-        variant="ghost"
-        className="mt-1 px-1 text-xs text-muted-foreground"
-        aria-label={`Copy ${prompt ? "prompt" : "response"}`}
-        onClick={() => {
-          void copyText(messageOf(transcript.get(), id)?.text ?? "").then(
-            () => setCopied(true),
-            () => setCopied(false)
-          )
-        }}
-      >
-        {copied ? "Copied" : "Copy"}
-      </Button>
-      {prompt && sessionId && <EditPromptAction sessionId={sessionId} messageKey={id} />}
-      {prompt && sessionId && <RetryPromptAction sessionId={sessionId} messageKey={id} />}
-      {prompt && sessionId && <RevertPromptAction sessionId={sessionId} messageKey={id} />}
-      {prompt && <ForkButton messageKey={id} />}
+      <div className="chat-actions">
+        <Button
+          size="xs"
+          variant="ghost"
+          className="text-muted-foreground"
+          aria-label={`Copy ${prompt ? "prompt" : "response"}`}
+          onClick={() => {
+            void copyText(messageOf(transcript.get(), id)?.text ?? "").then(
+              () => setCopied(true),
+              () => setCopied(false)
+            )
+          }}
+        >
+          {copied ? "Copied" : "Copy"}
+        </Button>
+      </div>
     </article>
   )
 })
@@ -101,6 +80,48 @@ const ThinkingRow = memo(function ThinkingRow({ id }: { id: string }) {
   return item?.type === "message" ? <Thinking item={item} /> : null
 })
 
+/** A turn's error in full contrast, a stop said plainly, anything else
+ * quietly. Never a live region: the turn announcer says a failure once, and
+ * a row drawn again or replayed must not say it again. */
+export function NoticeRow({ item }: { item: NoticeItem }) {
+  const Icon = item.ended === "error" ? CircleAlertIcon : item.ended === "stopped" ? SquareIcon : InfoIcon
+  return (
+    <p className="chat-notice" data-testid="notice" data-ended={item.ended}>
+      <Icon aria-hidden />
+      <span className="min-w-0 flex-1 whitespace-pre-wrap">{item.text}</span>
+    </p>
+  )
+}
+
+function askSubject(ask: Ask): string {
+  if (ask.kind === "permission") return ask.toolCall.title || "Permission requested"
+  if (ask.kind === "question") return ask.source?.message ?? ask.questions[0]?.question ?? ask.message
+  return ask.message
+}
+
+/** An ask in the order it came: while open, the way to the seat that answers
+ * it, unless the call it asks about already shows that; once settled, what
+ * this page answered. */
+function AskRow({ ask, settled, answer }: { ask: Ask; settled: boolean; answer?: string }) {
+  const asked = useItem(ask.kind === "permission" ? toolKey(ask.toolCall.toolCallId) : "")
+  if (!settled && asked?.type === "tool" && asked.call.execution === "awaitingApproval") return null
+  const Icon = ask.kind === "permission" ? HandIcon : MessageCircleQuestionIcon
+  return (
+    <div className="chat-ask" data-testid="inline-ask" data-settled={settled}>
+      <Icon aria-hidden />
+      <span className="flex-none font-medium">{ASK_KINDS[ask.kind]}</span>
+      <span className="chat-ask-what">{brief(askSubject(ask))}</span>
+      {settled ? (
+        <span className="chat-ask-answer">{answer ?? ASK_CLOSED}</span>
+      ) : (
+        <Button type="button" size="xs" variant="outline" onClick={() => attend(ask.requestId)}>
+          {ANSWER_ASK}
+        </Button>
+      )}
+    </div>
+  )
+}
+
 /** Every other kind of row, which shows one item whole. */
 const EventRow = memo(function EventRow({ id }: { id: string }) {
   const item = useItem(id)
@@ -108,11 +129,7 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
   if (item === undefined) return null
   switch (item.type) {
     case "notice":
-      return (
-        <p className="text-center text-xs text-muted-foreground" data-testid="notice">
-          {item.text}
-        </p>
-      )
+      return <NoticeRow item={item} />
     case "compaction":
       return (
         <p className="border-y py-2 text-center text-xs text-muted-foreground" role="status">
@@ -164,23 +181,7 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
         </section>
       )
     case "ask":
-      return (
-        <section
-          className="rounded-lg border border-amber-500/50 p-3 text-xs"
-          data-testid="inline-ask"
-        >
-          <p className="font-medium">
-            {item.ask.kind === "permission"
-              ? item.ask.toolCall.title || "Permission requested"
-              : item.ask.message}
-          </p>
-          <p className="mt-1 text-muted-foreground">
-            {item.settled
-              ? "Request resolved."
-              : "Respond using the controls below the conversation."}
-          </p>
-        </section>
-      )
+      return <AskRow ask={item.ask} settled={item.settled} answer={item.answer} />
     case "deferred-event":
       return "deferred" in item.notification.event ? (
         <details>
@@ -193,24 +194,6 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
           </Button>
         </details>
       ) : null
-    case "usage": {
-      const { usage, costUsd, model } = item.event
-      return (
-        <footer
-          className="flex flex-wrap gap-x-3 gap-y-1 border-t pt-2 text-xs text-muted-foreground"
-          data-testid="turn-usage"
-        >
-          <span>{model}</span>
-          <span>
-            {usage.input_tokens.toLocaleString()} in · {usage.output_tokens.toLocaleString()} out
-          </span>
-          {usage.cache_read_input_tokens > 0 && (
-            <span>{usage.cache_read_input_tokens.toLocaleString()} cached</span>
-          )}
-          {costUsd !== null && <span>${costUsd.toFixed(4)}</span>}
-        </footer>
-      )
-    }
     default:
       return null
   }

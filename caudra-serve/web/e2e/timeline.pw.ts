@@ -10,6 +10,8 @@ import { chooseTheme } from "./settings"
 const DIAGRAM_WAIT_MS = 15000
 const DONE_FILL = "rgb(46, 125, 50)"
 const TIMELINE_MATH = 3
+/** The chat lane is narrower than a side-by-side diff needs. */
+const TOO_NARROW = "Too narrow for side by side"
 
 async function newSession(page: Page) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -76,8 +78,8 @@ test("structured cards, highlighted markdown, diagrams and find survive replay",
   })
   if (info.project.name === "desktop") {
     const split = page.getByRole("radiogroup", { name: "Diff layout", exact: true }).first().getByRole("radio", { name: "Split", exact: true })
-    await split.click()
-    await expect(split).toHaveAttribute("aria-checked", "true")
+    await expect(split).toBeDisabled()
+    await expect(split).toHaveAttribute("title", TOO_NARROW)
   } else {
     await expect(page.getByRole("radiogroup", { name: "Diff layout", exact: true })).toHaveCount(0)
   }

@@ -38,9 +38,9 @@ function OwnerQueueRow({
   const actions = laneActions(item)
   const disabled = !ready || saving
   return (
-    <li className="min-w-0 rounded-lg border p-2" data-testid="owner-queued-prompt" data-lane={item.lane}>
+    <li className="min-w-0 rounded-md bg-muted/50 px-2 py-1" data-testid="owner-queued-prompt" data-lane={item.lane}>
       <div className="flex min-w-0 items-center gap-1">
-        <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-xs">{LANE_NAMES[item.lane]}</span>
+        <span className="shrink-0 rounded-full border px-2 text-[11px] leading-5 text-muted-foreground">{LANE_NAMES[item.lane]}</span>
         <p className="min-w-0 flex-1 truncate text-sm" title={item.summary}>
           {item.summary}
         </p>
@@ -49,7 +49,7 @@ function OwnerQueueRow({
           <Button
             type="button"
             variant="ghost"
-            className="size-11 shrink-0"
+            className="size-8 shrink-0 pointer-coarse:size-11"
             disabled={disabled}
             aria-label="Edit queued prompt"
             onClick={() => setEdit(item.summary)}
@@ -61,7 +61,7 @@ function OwnerQueueRow({
           <Button
             type="button"
             variant="ghost"
-            className="size-11 shrink-0"
+            className="size-8 shrink-0 pointer-coarse:size-11"
             disabled={disabled}
             aria-label="Delete queued prompt"
             onClick={() => void change({ kind: "remove", id: item.id })}
@@ -78,7 +78,7 @@ function OwnerQueueRow({
                 type="button"
                 variant="ghost"
                 size="sm"
-                className="min-h-11"
+                className="min-h-8 pointer-coarse:min-h-11"
                 disabled={disabled || index === 0}
                 aria-label={`Move queued prompt ${index + 1} up`}
                 onClick={() => void change({ kind: "move", id: item.id, up: true })}
@@ -90,7 +90,7 @@ function OwnerQueueRow({
                 type="button"
                 variant="ghost"
                 size="sm"
-                className="min-h-11"
+                className="min-h-8 pointer-coarse:min-h-11"
                 disabled={disabled || index === count - 1}
                 aria-label={`Move queued prompt ${index + 1} down`}
                 onClick={() => void change({ kind: "move", id: item.id, up: false })}
@@ -106,7 +106,7 @@ function OwnerQueueRow({
               type="button"
               variant="ghost"
               size="sm"
-              className="min-h-11"
+              className="min-h-8 pointer-coarse:min-h-11"
               disabled={disabled}
               onClick={() => void change({ kind: "admission", id: item.id, admission })}
             >
@@ -130,7 +130,7 @@ function OwnerQueueRow({
             <Button
               type="button"
               size="sm"
-              className="min-h-11"
+              className="min-h-8 pointer-coarse:min-h-11"
               disabled={disabled || !edit.trim()}
               onClick={async () => {
                 setSaving(true)
@@ -140,7 +140,7 @@ function OwnerQueueRow({
             >
               Save queued prompt
             </Button>
-            <Button type="button" variant="ghost" size="sm" className="min-h-11" disabled={saving} onClick={() => setEdit(null)}>
+            <Button type="button" variant="ghost" size="sm" className="min-h-8 pointer-coarse:min-h-11" disabled={saving} onClick={() => setEdit(null)}>
               Cancel
             </Button>
           </div>
@@ -168,14 +168,14 @@ export function OwnerQueue({ sessionId }: { sessionId: string }) {
     }
   }
   return (
-    <section className="space-y-1 px-3 pt-2 pb-2" aria-label="Prompt queue">
+    <section className="mx-auto w-full max-w-[46rem] space-y-1 px-3 pt-2 pb-1" aria-label="Prompt queue">
       <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
         <span>{queue.items.length} queued</span>
         <Button
           type="button"
           variant="ghost"
           size="sm"
-          className="min-h-11 text-xs"
+          className="min-h-8 text-xs pointer-coarse:min-h-11"
           disabled={!ready}
           title={DELIVERY_TIPS[queue.delivery]}
           onClick={() => void change({ kind: "delivery", delivery: otherDelivery(queue.delivery) })}

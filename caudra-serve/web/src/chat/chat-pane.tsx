@@ -7,13 +7,14 @@ import { TurnChanges, useTurnEndRefresh } from "@/changes/turn-changes"
 
 import { Composer } from "@/composer/composer"
 import { turnAnnouncement } from "@/chat/announce"
-import { AskCard } from "@/chat/ask-card"
+import { AttentionSeat } from "@/chat/attention-seat"
 import { CiteSelection } from "@/chat/cite"
 import { brief } from "@/chat/budget"
 import { InterruptedBanner } from "@/chat/interrupted-banner"
 import { MessageList } from "@/chat/message-list"
 import { SessionControls, SessionControlsPanel } from "@/controls/button"
 import { ServicesContext, useSessionTranscript, type ChatServices } from "@/chat/transcript"
+import { TurnFooter } from "@/chat/turn/footer"
 import { lastPrompt } from "@/chat/turns"
 import type { ChatSession } from "@/chat/types"
 import { Button } from "@/components/ui/button"
@@ -22,6 +23,7 @@ import { baseName } from "@/lib/paths"
 import { MachineChip } from "@/nodes/machine"
 import { HeldBanner } from "@/sessions/held-banner"
 import { SessionTitle } from "@/sessions/session-title"
+import { StatusStrip } from "@/status/strip"
 import {
   chatConnectionOf,
   linkEndedText,
@@ -194,6 +196,7 @@ function Session({ session }: { session: ChatSession }) {
   const outputPage = useApp((state) => state.outputPage)
   const stopChild = useApp((state) => state.stopChild)
   const editDiff = useApp((state) => state.editDiff)
+  const answer = useApp((state) => state.answer)
   const transcript = useSessionTranscript(session.id)
   const services = useMemo<ChatServices>(
     () => ({
@@ -205,12 +208,16 @@ function Session({ session }: { session: ChatSession }) {
     [session.id, outputPage, stopChild, editDiff, ready]
   )
   const turnFooter = useCallback(
-    (messageId: string) => <TurnChanges sessionId={session.id} messageId={messageId} />,
+    (messageId: string) => (
+      <>
+        <TurnChanges sessionId={session.id} messageId={messageId} />
+        <TurnFooter sessionId={session.id} messageId={messageId} />
+      </>
+    ),
     [session.id]
   )
   useTurnEndRefresh(session.id, lastPrompt(session.turns), running)
   const [controlsOpen, setControlsOpen] = useState(false)
-  const { totals } = session
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="chat" data-busy={running}>
       <header className="chat-header border-b px-4 py-1">
@@ -225,7 +232,6 @@ function Session({ session }: { session: ChatSession }) {
           <SideQuestion sessionId={session.id} />
           <SessionControls sessionId={session.id} open={() => setControlsOpen(true)} />
           <OpenInTerminal session={session} />
-          {totals.reports > 0 && <details className="relative text-xs"><summary className="py-1.5">Usage</summary><div className="absolute right-0 z-20 mt-1 w-56 rounded-lg border bg-popover p-3 shadow-md"><p>{totals.reports} reported turns</p><p>{(totals.inputTokens + totals.outputTokens).toLocaleString()} tokens{totals.priced > 0 && ` · $${totals.costUsd.toFixed(4)}`}</p>{totals.priced < totals.reports && <p>Some turns have no reported price.</p>}{session.usage && <p>Context · {session.usage.used.toLocaleString()} / {session.usage.size.toLocaleString()}</p>}</div></details>}
         </div>
         <SideQuestionPanel sessionId={session.id} />
         {controlsOpen && <SessionControlsPanel sessionId={session.id} close={() => setControlsOpen(false)} />}
@@ -244,17 +250,11 @@ function Session({ session }: { session: ChatSession }) {
           </p>
         )}
         <fieldset disabled={!writable} className="contents">
-          {session.asks.map((ask) => (
-            <AskCard key={String(ask.requestId)} ask={ask} />
-          ))}
+          <AttentionSeat asks={session.asks} subagents={session.subagents} items={session.entities} answer={answer} />
         </fieldset>
-        {running && session.asks.length === 0 && (
-          <p className="text-xs text-muted-foreground" role="status" data-testid="working">
-            Working…
-          </p>
-        )}
       </div>
       <TurnAnnouncer key={session.id} session={session} />
+      <StatusStrip session={session} />
       <Composer key={session.id} session={session} ready={ready} />
       <CiteSelection sessionId={session.id} />
     </div>

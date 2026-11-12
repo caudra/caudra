@@ -103,7 +103,7 @@ function SecretCard({ ask, question, answer }: { ask: QuestionAsk; question: Ask
     if (!ask.replaced && value !== "") answer(ask.requestId, secretReply(value, everywhere))
   }
   return (
-    <Card size="sm" className="border-sky-500/50" data-testid="secret-card">
+    <Card size="sm" className="attention-card" data-testid="secret-card">
       <form onSubmit={save} className="contents">
         <CardHeader>
           <CardTitle>{brief(question.header)}</CardTitle>
@@ -134,7 +134,7 @@ function SecretCard({ ask, question, answer }: { ask: QuestionAsk; question: Ask
 /** A page an MCP server asks the user to open, answered once they are done there. */
 function LinkCard({ ask, url, answer }: { ask: QuestionAsk; url: string; answer: Answer }) {
   return (
-    <Card size="sm" className="border-sky-500/50" data-testid="question-card">
+    <Card size="sm" className="attention-card" data-testid="question-card">
       <CardHeader>
         <CardTitle>
           <BoundedText text={title(ask)} className="font-sans whitespace-pre-wrap" />
@@ -170,7 +170,7 @@ function FormCard({ ask, answer }: { ask: QuestionAsk; answer: Answer }) {
     else answer(ask.requestId, questionReply(checked.answers))
   }
   return (
-    <Card size="sm" className="border-sky-500/50" data-testid="question-card">
+    <Card size="sm" className="attention-card" data-testid="question-card">
       <form onSubmit={submit} noValidate className="contents">
         <CardHeader>
           <CardTitle>

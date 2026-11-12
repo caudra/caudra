@@ -9,6 +9,8 @@ const CALLS = 5000
 const TEXT_BYTES = 2 * 1024 * 1024
 const STREAM_FRAMES = 90
 const RUNS = 5
+/** The list's top padding, a new turn's gap above its prompt, and the prompt's own padding, with room to spare. */
+const HELD_PROMPT_TOP_PX = 64
 const MARKER = "Long timeline replay is visible."
 const CHUNK = "Streaming the next line of the long conversation.\n"
 const PARAGRAPHS = 4000
@@ -238,7 +240,7 @@ test("5000-call replay bounds the DOM and measures streaming frames", async ({ p
   await expect(page.getByText(HOLD_STATUS, { exact: true })).toBeVisible({ timeout: 15000 })
   const promptBox = await page.getByText(HOLD_PROMPT, { exact: true }).boundingBox()
   const viewportBox = await page.getByTestId("message-list").boundingBox()
-  expect(promptBox!.y - viewportBox!.y).toBeLessThan(48)
+  expect(promptBox!.y - viewportBox!.y).toBeLessThan(HELD_PROMPT_TOP_PX)
   expect(promptBox!.y - viewportBox!.y).toBeGreaterThanOrEqual(0)
   await page.getByTestId("stop").click()
   await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false", { timeout: 15000 })

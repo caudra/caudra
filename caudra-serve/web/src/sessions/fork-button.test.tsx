@@ -2,13 +2,17 @@ import { expect, mock, test } from "bun:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 
-import { ServicesContext } from "@/chat/transcript"
-import { ForkButton } from "@/sessions/fork-button"
+import { useFork } from "@/sessions/fork-button"
 import { createAppStore, StoreContext } from "@/store"
 
 const MESSAGE_ID = "3fVbFqrMhhuSMhtcqfmUXb"
 const SOURCE_SESSION = "source"
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+function ForkProbe({ messageKey }: { messageKey: string }) {
+  const { ready, fork } = useFork(SOURCE_SESSION, messageKey)
+  return <button disabled={!ready} onClick={fork} />
+}
 
 test.each([`user:${MESSAGE_ID}`, "prompt:unsaved-client-id"])(
   "fork uses a saved live or replayed group id, never an optimistic prompt id (%s)",
@@ -31,9 +35,7 @@ test.each([`user:${MESSAGE_ID}`, "prompt:unsaved-client-id"])(
       await act(async () =>
         root.render(
           <StoreContext.Provider value={store}>
-            <ServicesContext value={{ sessionId: SOURCE_SESSION }}>
-              <ForkButton messageKey={messageKey} />
-            </ServicesContext>
+            <ForkProbe messageKey={messageKey} />
           </StoreContext.Provider>
         )
       )

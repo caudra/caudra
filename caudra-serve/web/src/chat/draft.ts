@@ -4,7 +4,7 @@ import { caudraMeta } from "@/acp/meta"
 import { structuredTool } from "@/acp/structured"
 import { advance, isOpen, runOf, UNANNOUNCED_RUN, type CallRun, type Said } from "@/chat/calls"
 import { editTurns, type TurnsEdit } from "@/chat/turns"
-import type { CallDetail, ChatItem, ChatSession, ToolItem } from "@/chat/types"
+import type { CallDetail, ChatItem, ChatSession, NoticeItem, ToolItem } from "@/chat/types"
 
 const TOOL_PREFIX = "tool:"
 
@@ -69,8 +69,8 @@ export function mint(draft: Draft, prefix: string): string {
   return `${prefix}:${draft.session.minted++}`
 }
 
-export function notice(draft: Draft, text: string) {
-  put(draft, { type: "notice", key: mint(draft, "notice"), text })
+export function notice(draft: Draft, text: string, ended?: NoticeItem["ended"]) {
+  put(draft, { type: "notice", key: mint(draft, "notice"), text, ...(ended === undefined ? {} : { ended }) })
 }
 
 export function defined<T extends object>(fields: T): Partial<T> {
@@ -107,8 +107,13 @@ const UNANNOUNCED: CallDetail = {
   subagentId: null,
 }
 
+/** The transcript key of the call `id`. */
+export function toolKey(id: string): string {
+  return `${TOOL_PREFIX}${id}`
+}
+
 export function tool(draft: Draft, id: string): ToolItem | undefined {
-  const item = draft.entities[`${TOOL_PREFIX}${id}`]
+  const item = draft.entities[toolKey(id)]
   return item?.type === "tool" ? item : undefined
 }
 
@@ -138,7 +143,7 @@ function putTool(draft: Draft, item: ToolItem, previous: ToolItem | undefined) {
  * it anew: the card stays where it is and its run starts over.
  */
 export function applyTool(draft: Draft, id: string, detail: Partial<CallDetail>, announces: boolean, said: Said = {}) {
-  const key = `${TOOL_PREFIX}${id}`
+  const key = toolKey(id)
   const item = tool(draft, id)
   if (item === undefined) {
     putTool(draft, { type: "tool", key, id, early: announces ? null : detail, call: { ...UNANNOUNCED, ...detail, ...advance(UNANNOUNCED_RUN, said, draft.now) } }, undefined)

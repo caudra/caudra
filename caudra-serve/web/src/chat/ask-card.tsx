@@ -2,19 +2,20 @@ import type { EnumOption, PermissionOptionKind } from "@agentclientprotocol/sdk"
 import { useMemo, useState, type FormEvent, type ReactNode } from "react"
 
 import type { AskAnswer } from "@/acp/connection"
+import { choiceKey } from "@/chat/attention"
 import { brief } from "@/chat/budget"
 import { byField, draftsOf, fieldsOf, submission, withDraft, type Draft, type Drafts, type Field } from "@/chat/form"
 import { QuestionCard } from "@/chat/question-card"
-import { BoundedText, commandOf, Diff, ToolContent } from "@/chat/tool-card"
+import { BoundedText, Diff, ToolContent } from "@/chat/tool-card"
+import { commandOf } from "@/chat/tools/model"
 import type { Ask, RequestId } from "@/chat/types"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
-import { useApp } from "@/store"
 
 type PermissionAsk = Extract<Ask, { kind: "permission" }>
 type FormAsk = Extract<Ask, { kind: "form" }>
-type Answer = (requestId: RequestId, answer: AskAnswer) => void
+export type Answer = (requestId: RequestId, answer: AskAnswer) => void
 
 const REJECTS: ReadonlySet<PermissionOptionKind> = new Set(["reject_once", "reject_always"])
 const SUBMIT = "Answer"
@@ -64,7 +65,7 @@ export function PermissionCard({ ask, answer }: { ask: PermissionAsk; answer: An
   const command = commandOf(toolCall.rawInput)
   const diff = inputDiff(toolCall.rawInput)
   return (
-    <Card size="sm" className="border-amber-500/50" data-testid="permission-card">
+    <Card size="sm" className="attention-card" data-tone="approval" data-testid="permission-card">
       <CardHeader>
         <CardTitle>{brief(toolCall.title || UNTITLED_ASK)}</CardTitle>
       </CardHeader>
@@ -79,12 +80,13 @@ export function PermissionCard({ ask, answer }: { ask: PermissionAsk; answer: An
         <RawInput input={toolCall.rawInput} open={command === null && diff === null} />
       </CardContent>
       <CardFooter className="flex flex-wrap gap-2">
-        {options.map((option) => (
+        {options.map((option, index) => (
           <Button
             key={option.optionId}
             size="sm"
             variant={REJECTS.has(option.kind) ? "outline" : "default"}
             data-kind={option.kind}
+            {...choiceKey(index)}
             onClick={() => answer(ask.requestId, { outcome: { outcome: "selected", optionId: option.optionId } })}
           >
             {brief(option.name)}
@@ -219,7 +221,7 @@ export function FormCard({ ask, answer }: { ask: FormAsk; answer: Answer }) {
     }
   }
   return (
-    <Card size="sm" className="border-sky-500/50" data-testid="question-card">
+    <Card size="sm" className="attention-card" data-testid="question-card">
       <form onSubmit={submit} noValidate className="contents">
         <CardHeader>
           <CardTitle>
@@ -253,8 +255,7 @@ export function FormCard({ ask, answer }: { ask: FormAsk; answer: Answer }) {
 }
 
 /** A question the agent waits on: a tool to allow, or a form to fill. */
-export function AskCard({ ask }: { ask: Ask }) {
-  const answer = useApp((state) => state.answer)
+export function AskCard({ ask, answer }: { ask: Ask; answer: Answer }) {
   switch (ask.kind) {
     case "permission":
       return <PermissionCard ask={ask} answer={answer} />

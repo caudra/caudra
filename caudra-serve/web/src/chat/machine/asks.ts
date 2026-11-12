@@ -1,5 +1,6 @@
 import type { AskAnswer } from "@/acp/connection"
 import { answeredText, questionReply } from "@/acp/controls"
+import { answerSummary } from "@/chat/answered"
 import type { Ask, RequestId } from "@/chat/types"
 import { SELF_NODE } from "@/lib/node"
 import type { Msg } from "@/chat/machine/messages"
@@ -33,7 +34,8 @@ export function settle(ctx: Ctx, requestId: RequestId, answer: AskAnswer | null)
   ctx.m.settledAsks = { ...ctx.m.settledAsks, [open.sessionId]: { ...ctx.m.settledAsks[open.sessionId], [key]: true } }
   if (answer !== null && open.ask.kind === "question") ctx.m.answeredHere = { ...ctx.m.answeredHere, [open.ask.nativeId]: true }
   emit(ctx, { type: "AnswerAsk", requestId: open.ask.requestId, answer: answer ?? cancelAnswer(open.ask) })
-  for (const sessionId in ctx.m.sessions) deliverSession(ctx, sessionId, { type: "ask-settled", requestId: open.ask.requestId })
+  const settled = { type: "ask-settled", requestId: open.ask.requestId, ...(answer === null ? {} : { answer: answerSummary(open.ask, answer) }) } as const
+  for (const sessionId in ctx.m.sessions) deliverSession(ctx, sessionId, settled)
 }
 
 /** A question asked again after it was settled, as a change to it that

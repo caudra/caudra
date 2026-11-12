@@ -1,0 +1,86 @@
+import {
+  CheckIcon,
+  ChevronRightIcon,
+  CircleDashedIcon,
+  CircleHelpIcon,
+  CircleIcon,
+  HandIcon,
+  SquareIcon,
+  TriangleAlertIcon,
+  XIcon,
+  type LucideIcon,
+} from "lucide-react"
+import type { ReactNode } from "react"
+
+import { formatElapsed } from "@/chat/clock"
+import { Clock } from "@/chat/clock-leaf"
+import { CHIP_LABELS, type HeaderClock, type HeaderParts } from "@/chat/tools/model"
+import type { Execution } from "@/chat/types"
+import { cn } from "@/lib/utils"
+import "@/chat/tools/tools.css"
+
+/** The glyph each settled or waiting state draws; running and stopping draw the spinner. */
+const STATE_ICONS: Partial<Record<Execution, LucideIcon>> = {
+  drafting: CircleDashedIcon,
+  queued: CircleIcon,
+  awaitingApproval: HandIcon,
+  succeeded: CheckIcon,
+  failed: XIcon,
+  cancelled: SquareIcon,
+  unknown: CircleHelpIcon,
+}
+
+/** A call's state in a slot that never changes width, named for screen
+ * readers. A finished call that went wrong draws a warning, never a check. */
+export function StateSlot({ execution, label, problem = false }: { execution: Execution; label: string; problem?: boolean }) {
+  const Icon = problem ? TriangleAlertIcon : STATE_ICONS[execution]
+  return (
+    <span className="tool-state" role="img" aria-label={label} data-execution={execution} data-problem={problem || undefined}>
+      {Icon ? <Icon aria-hidden /> : <span className="tool-spinner" aria-hidden />}
+    </span>
+  )
+}
+
+function ClockColumn({ clock }: { clock: HeaderClock }) {
+  if (clock === null) return <span className="tool-clock" />
+  return "since" in clock ? <Clock since={clock.since} className="tool-clock" /> : <span className="tool-clock">{formatElapsed(clock.ms)}</span>
+}
+
+/** One line naming a call, the same wherever a call is named: chevron,
+ * state, icon, verb, target, why it stands there, chips, and its time. Every
+ * slot keeps its width as the state changes, so nothing moves sideways. */
+export function ToolHeader({
+  parts,
+  icon: Icon,
+  open,
+  onToggle,
+  action,
+}: {
+  parts: HeaderParts
+  icon: LucideIcon
+  open: boolean
+  onToggle: () => void
+  /** A control beside the line, such as the way to an open approval. */
+  action?: ReactNode
+}) {
+  return (
+    <div className="tool-header" data-tone={parts.tone ?? undefined} data-has-action={action ? true : undefined}>
+      <button type="button" className="tool-toggle" aria-expanded={open} onClick={onToggle}>
+        <ChevronRightIcon className="tool-chevron" aria-hidden />
+        <StateSlot execution={parts.execution} label={parts.state} problem={parts.problem !== null} />
+        <Icon className="tool-icon" aria-hidden />
+        <span className="tool-verb">{parts.verb}</span>
+        <span className={cn("tool-target", parts.literal && "font-mono")}>{parts.target}</span>
+        {parts.qualifier && <span className="tool-qualifier">{parts.qualifier}</span>}
+        {parts.annotation && <span className="tool-annotation">{parts.annotation}</span>}
+        {parts.chips.map((chip) => (
+          <span key={chip} className="tool-chip" data-chip={chip}>
+            {CHIP_LABELS[chip]}
+          </span>
+        ))}
+      </button>
+      {action}
+      <ClockColumn clock={parts.clock} />
+    </div>
+  )
+}

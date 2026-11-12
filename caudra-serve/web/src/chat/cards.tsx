@@ -3,12 +3,14 @@ import { useRouter } from "@tanstack/react-router"
 
 import { toolOutputSchema, type ToolOutput } from "@/acp/structured"
 import { ChangeDiff, useEditView } from "@/chat/change-diff"
+import { formatElapsed } from "@/chat/clock"
 import { CodeBlock } from "@/chat/code-block"
 import { DiffPending } from "@/diff/pending"
 import { MediaRow } from "@/media/row"
 import { outputMedia } from "@/media/model"
 import { Markdown, linkable } from "@/chat/markdown"
-import { BoundedText, ToolRow } from "@/chat/tool-card"
+import { BoundedText } from "@/chat/tool-card"
+import { ToolRow } from "@/chat/tools/row"
 import { ServicesContext, useChildCalls } from "@/chat/transcript"
 import type { Subagent } from "@/chat/types"
 import { Badge } from "@/components/ui/badge"
@@ -46,6 +48,9 @@ export const CARD_LABELS: Partial<Record<OutputKind, string>> = {
 }
 /** Past this many characters, an edit shows as text rather than as a diff. */
 const MAX_DIFF_CHARS = 256 * 1024
+/** How a shell call run in the session's own directory names it; the header
+ * already says how long it took. */
+const SESSION_WORKDIR = "."
 const TEXT_STYLE =
   "max-h-96 overflow-auto rounded-md bg-muted/30 p-2 font-mono text-xs whitespace-pre-wrap break-words"
 const MAX_NESTING = 8
@@ -213,7 +218,7 @@ export function SubagentCard({ subagent }: { subagent: Subagent }) {
       <p className="text-muted-foreground">
         {subagent.model}
         {subagent.toolCalls !== undefined && ` · ${subagent.toolCalls} calls`}
-        {subagent.durationMs !== undefined && ` · ${(subagent.durationMs / 1000).toFixed(1)}s`}
+        {subagent.durationMs !== undefined && ` · ${formatElapsed(subagent.durationMs)}`}
         {subagent.promptId && ` · prompt ${subagent.promptId}`}
       </p>
       {subagent.activity && <p>{subagent.activity}</p>}
@@ -538,8 +543,7 @@ function body(output: ToolOutput, depth: number): ReactNode {
     return (
       <>
         <div className="flex flex-wrap gap-2 text-muted-foreground">
-          <span>{value.relative_workdir || "."}</span>
-          <span>{(value.duration_ms / 1000).toFixed(1)}s</span>
+          {value.relative_workdir !== "" && value.relative_workdir !== SESSION_WORKDIR && <span className="font-mono">{value.relative_workdir}</span>}
           <Badge variant={value.exit_code === 0 ? "secondary" : "destructive"}>
             {value.timed_out
               ? "Timed out"
@@ -700,7 +704,7 @@ function body(output: ToolOutput, depth: number): ReactNode {
             <p className="font-mono text-muted-foreground">
               {task.task_id} · {task.root_call_id}
             </p>
-            {task.duration_ms !== undefined && <p>{(task.duration_ms / 1000).toFixed(1)}s</p>}
+            {task.duration_ms !== undefined && <p>{formatElapsed(task.duration_ms)}</p>}
             {task.result_preview && <Markdown text={task.result_preview} />}
             {task.reports?.map((report, index) => (
               <Markdown key={index} text={report} />

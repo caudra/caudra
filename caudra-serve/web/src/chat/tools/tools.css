@@ -1,0 +1,211 @@
+:root {
+  --tool-warning: oklch(0.53 0.12 70);
+  --tool-attention: oklch(0.52 0.15 55);
+}
+.dark {
+  --tool-warning: oklch(0.82 0.13 80);
+  --tool-attention: oklch(0.8 0.14 65);
+}
+
+.tool,
+.work-group {
+  min-width: 0;
+}
+
+.tool-header {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  font-size: 0.8125rem;
+  line-height: 1.25rem;
+}
+.tool-toggle {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 1.75rem;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0 0.375rem;
+  border-radius: var(--radius-md);
+  text-align: left;
+}
+.tool-toggle:hover {
+  background: color-mix(in oklab, var(--muted) 80%, transparent);
+}
+.tool-chevron,
+.tool-icon {
+  flex: none;
+  width: 0.875rem;
+  height: 0.875rem;
+  color: var(--muted-foreground);
+}
+.tool-chevron {
+  opacity: 0.6;
+  transition: transform 120ms ease-out;
+}
+.tool-toggle[aria-expanded="true"] .tool-chevron {
+  transform: rotate(90deg);
+}
+.tool-verb {
+  flex: none;
+  font-weight: 500;
+}
+.tool-target,
+.tool-summary {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted-foreground);
+}
+.tool-target.font-mono {
+  font-size: 0.75rem;
+}
+.tool-summary {
+  color: var(--foreground);
+}
+.tool-qualifier,
+.tool-annotation {
+  flex: none;
+  max-width: 14rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+}
+.tool-chip {
+  flex: none;
+  padding: 0 0.375rem;
+  border-radius: 9999px;
+  background: var(--muted);
+  font-size: 0.6875rem;
+  line-height: 1.125rem;
+  color: var(--muted-foreground);
+}
+.tool-action {
+  margin-left: 0.25rem;
+}
+.tool-clock {
+  flex: none;
+  width: 3.5rem;
+  padding-right: 0.375rem;
+  text-align: right;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground);
+}
+
+.tool-state {
+  display: inline-flex;
+  flex: none;
+  width: 0.875rem;
+  height: 0.875rem;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted-foreground);
+}
+.tool-state svg {
+  width: 0.875rem;
+  height: 0.875rem;
+  stroke-width: 2.25;
+}
+.tool-state[data-execution="running"] {
+  color: var(--foreground);
+}
+.tool-state[data-execution="cancelled"] svg {
+  width: 0.625rem;
+  height: 0.625rem;
+  fill: currentColor;
+}
+.tool-spinner {
+  width: 0.75rem;
+  height: 0.75rem;
+  border: 1.5px solid currentColor;
+  border-top-color: transparent;
+  border-radius: 9999px;
+  animation: tool-spin 0.9s linear infinite;
+}
+@keyframes tool-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.tool-header[data-tone="failed"] :is(.tool-state, .tool-qualifier) {
+  color: var(--destructive);
+}
+.tool-header[data-tone="warning"] :is(.tool-state, .tool-qualifier, .tool-annotation) {
+  color: var(--tool-warning);
+}
+.tool-header[data-tone="attention"] :is(.tool-state, .tool-qualifier) {
+  color: var(--tool-attention);
+}
+
+.tool[data-tier="card"],
+.tool[data-tier="window"] {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--card);
+}
+.tool[data-tier="card"] > .tool-header,
+.tool[data-tier="window"] > .tool-header {
+  padding: 0.125rem;
+}
+.tool-body {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.25rem 0.5rem 0.5rem 2.75rem;
+}
+.tool:is([data-tier="card"], [data-tier="window"]) > .tool-body {
+  padding: 0.5rem 0.75rem 0.75rem;
+  border-top: 1px solid var(--border);
+}
+.tool-tail {
+  max-height: 16rem;
+  overflow: auto;
+  padding: 0.5rem 0.75rem;
+  border-radius: var(--radius-md);
+  background: color-mix(in oklab, var(--muted) 60%, transparent);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 0.75rem;
+  line-height: 1.125rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.work-group-calls {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+  margin-left: 0.8125rem;
+  padding-left: 0.5rem;
+  border-left: 1px solid var(--border);
+}
+
+.work-group[data-single] > .work-group-calls {
+  margin-left: 0;
+  padding-left: 0;
+  border-left: 0;
+}
+
+@container (max-width: 30rem) {
+  .tool-annotation,
+  .tool-header[data-has-action] .tool-qualifier {
+    display: none;
+  }
+  .tool-body {
+    padding-left: 0.5rem;
+  }
+}
+@media (pointer: coarse) {
+  .timeline-row .tool-toggle {
+    min-height: 44px;
+  }
+  .tool-clock {
+    width: 3rem;
+  }
+}

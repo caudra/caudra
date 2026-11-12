@@ -49,7 +49,7 @@ test("rows keep the order their items arrived in, and calls that collapse share 
 
 test("every kind of item gets a row of its kind, sized by kind", () => {
   const derived = deriveRows(null, session(
-    prompt("u1"), thought("a1", "Hmm."), reply("a1", "Yes."), call("w1", { ...GROUPED, write: true }), call("s1", { ...GROUPED, collapsed: false }, "shell"), call("m1", null, "mcp"),
+    prompt("u1"), thought("a1", "Hmm."), reply("a1", "Yes."), call("w1", { ...GROUPED, write: true }), call("s1", { ...GROUPED, collapsed: false, window: true }, "python_execution"), call("m1", null, "mcp"),
     says({ sessionUpdate: "plan", entries: [{ content: "Step", priority: "medium", status: "pending" }] }),
     { type: "notice", text: "Noted." },
     { type: "subagent", report: { sessionId: "s", subagentId: "child", state: "working" } },
@@ -60,6 +60,13 @@ test("every kind of item gets a row of its kind, sized by kind", () => {
     ["prompt", "prompt:0"], ["thinking", "thinking"], ["reply", "reply:0"], ["tool", "tool:open"], ["tool", "tool:open"], ["tool", "tool"],
     ["plan", "plan"], ["notice", "notice"], ["subagent", "subagent"], ["task", "task"],
   ])
+})
+
+test("a run holding a shell window takes the open size its call would alone", () => {
+  const windowed = { ...GROUPED, collapsed: false, family: "shell", window: true }
+  const derived = deriveRows(null, session(prompt("u1"), call("r1"), call("s1", windowed, "shell"), reply("a1", "Ran."), call("r2")))
+
+  expect(derived.rows.map((row) => [row.kind, row.size])).toEqual([["prompt", "prompt:0"], ["work-group", "tool:open"], ["reply", "reply:0"], ["work-group", "work-group"]])
 })
 
 test("text streaming into a message changes no row and not the list of rows", () => {
@@ -148,5 +155,5 @@ test("a search reads a row's text, and a group's calls", () => {
   const { rows } = deriveRows(null, shown)
 
   expect(rowText(rows[1], shown.entities)).toBe("Looking.")
-  expect(rowText(rows[2], shown.entities)).toBe("Read 2 files file_read r1 file_read r2")
+  expect(rowText(rows[2], shown.entities)).toBe("Read 2 files · 2 running file_read r1 file_read r2")
 })

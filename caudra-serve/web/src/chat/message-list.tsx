@@ -209,7 +209,7 @@ export const MessageList = memo(function MessageList({
   }
   const renderRow = useCallback(
     ({ item: row, index }: { item: TimelineRow; index: number }) => (
-      <div className="timeline-row px-4 pb-3" data-row-key={row.key} data-row-index={index}>
+      <div className="timeline-row chat-lane" data-row-key={row.key} data-row-index={index} data-kind={row.kind}>
         <TimelineItem row={row} />
         {row.footer !== null && turnFooter?.(row.footer)}
       </div>

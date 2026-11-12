@@ -353,9 +353,11 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
       draft.turns.run(draft.now)
       return
     case "stop-requested":
+      if (session.turn !== null) session.turn = { ...session.turn, stopping: true }
       markOpen(draft, () => true, (run) => ({ ...run, execution: "cancelling" }))
       return
     case "stop-refused":
+      if (session.turn !== null) session.turn = { promptId: session.turn.promptId }
       markOpen(draft, (item) => item.call.execution === "cancelling", (run) => ({ ...run, execution: executionOf(run.wire) }))
       return
     case "turn-ended": {
@@ -370,8 +372,8 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
       session.asks = []
       const working = new Set(session.subagents.filter((row) => row.state === "working").map((row) => row.id))
       unsettle(draft, (subagentId) => subagentId === null || !working.has(subagentId))
-      if (event.error !== null) notice(draft, event.error)
-      else if (event.stopReason === "cancelled") notice(draft, STOPPED_TEXT)
+      if (event.error !== null) notice(draft, event.error, "error")
+      else if (event.stopReason === "cancelled") notice(draft, STOPPED_TEXT, "stopped")
       draft.turns.end(event.error !== null ? "failed" : event.stopReason === "cancelled" ? "cancelled" : "finished", draft.now)
       return
     }
@@ -382,7 +384,7 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
     case "ask-settled": {
       session.asks = session.asks.filter((ask) => ask.requestId !== event.requestId)
       const item = draft.entities[`ask:${event.requestId}`]
-      if (item?.type === "ask") put(draft, { ...item, settled: true })
+      if (item?.type === "ask") put(draft, { ...item, settled: true, ...(event.answer === undefined ? {} : { answer: event.answer }) })
       return
     }
     case "ask-refused": {

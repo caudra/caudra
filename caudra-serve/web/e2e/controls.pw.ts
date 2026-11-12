@@ -6,7 +6,7 @@ import { promisify } from "node:util"
 
 import { loggedEffects } from "./actions"
 import { AFTER_COMPACT_PROMPT, AFTER_COMPACT_REPLY, CANCEL_PROMPT, CANCEL_STATUS, UNSCRIPTED_REPLY } from "./model"
-import { textsInOrder } from "./timeline"
+import { lastTurnMenu, textsInOrder } from "./timeline"
 import {
   AUTOMATION_FEATURE,
   AUTOPILOT_FEATURE,
@@ -120,7 +120,9 @@ test("a server session offers only its own controls, fences Stop to the seen run
 
     await holdRun(page, CANCEL_PROMPT, 1)
     const first = await stopRun(page, answered)
-    await expect(page.getByRole("button", { name: "Revert", exact: true })).toHaveCount(1)
+    await (await lastTurnMenu(page)).click()
+    await expect(page.getByRole("menuitem", { name: "Revert", exact: true })).toHaveCount(1)
+    await page.keyboard.press("Escape")
 
     await holdRun(page, `${CANCEL_PROMPT} Once more.`, 2)
     await expect(page.getByRole("combobox", { name: "Follow-up action" }).locator("option")).toHaveText(["Queue", "Steer", "Interrupt"])

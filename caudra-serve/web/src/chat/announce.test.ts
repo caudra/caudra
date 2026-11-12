@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
-import { NEEDS_ANSWER, TURN_FINISHED, turnAnnouncement } from "@/chat/announce"
-import { emptySession } from "@/chat/reducer"
+import { NEEDS_ANSWER, TURN_CANCELLED, TURN_FAILED, TURN_FINISHED, turnAnnouncement } from "@/chat/announce"
+import { emptySession, STOPPED_TEXT } from "@/chat/reducer"
 import type { ChatSession } from "@/chat/types"
 import { sessionOf } from "@/test/transcript"
 
@@ -14,6 +14,15 @@ const replied = sessionOf([
   { type: "message", key: "agent-1", role: "agent", text: REPLY },
   { type: "message", key: "thought-1", role: "thought", text: "Thinking after the reply." }
 ])
+const ERROR = "The provider refused the request."
+const ended = (ended: "error" | "stopped", text: string) =>
+  sessionOf([
+    { type: "message", key: "user-1", role: "user", text: "Read the fixture." },
+    { type: "message", key: "agent-1", role: "agent", text: REPLY },
+    { type: "notice", key: "notice-1", text, ended }
+  ])
+const failed = ended("error", ERROR)
+const stopped = ended("stopped", STOPPED_TEXT)
 
 test.each<[string, ChatSession, boolean, number, string | null]>([
   ["streaming says nothing", { ...replied, turn: RUNNING }, true, 0, null],
@@ -33,7 +42,9 @@ test.each<[string, ChatSession, boolean, number, string | null]>([
     true,
     1,
     null
-  ]
+  ],
+  ["a turn that ends in an error says so and why", failed, true, 0, `${TURN_FAILED} ${ERROR}`],
+  ["a turn that was stopped says it was cancelled", stopped, true, 0, TURN_CANCELLED]
 ])("%s", (_, session, wasRunning, hadAsks, said) => {
   expect(turnAnnouncement(session, wasRunning, hadAsks)).toBe(said)
 })

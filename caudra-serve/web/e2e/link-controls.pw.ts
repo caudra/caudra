@@ -14,6 +14,9 @@ const DEVICE_TOKEN = "caudra-device-token"
 const TUI_TIMEOUT = 30_000
 const ALT_SCREEN = "\x1b[?1049h"
 const PRIVATE_CHIP = "ADE · private"
+const MIN_TOUCH_TARGET = 44
+const REVIEW_APPROVAL = "Review"
+const TURN_ACTIONS = /^Turn actions/
 
 interface Instance { instance: string; pid: number }
 
@@ -83,6 +86,20 @@ test("a same-state TUI accepts linked control, hides private tabs, and offers Mo
     await page.getByTestId("send").click()
     const approval = page.getByTestId("permission-card")
     await expect(approval).toBeVisible()
+    if (info.project.use.hasTouch) {
+      for (const target of [page.getByRole("button", { name: REVIEW_APPROVAL, exact: true }), approval.locator('[data-kind="allow_once"]'), page.getByRole("button", { name: TURN_ACTIONS }).last()]) {
+        const box = (await target.boundingBox())!
+        expect.soft(Math.min(box.width, box.height), await target.evaluate((element) => element.outerHTML.slice(0, 160))).toBeGreaterThanOrEqual(MIN_TOUCH_TARGET)
+      }
+    } else {
+      const allow = approval.locator('[data-kind="allow_once"]')
+      const sizes = async () => [await allow.evaluate((element) => element.getBoundingClientRect().width), await page.getByTestId("attention-seat").evaluate((element) => element.getBoundingClientRect().height)]
+      const unhinted = await sizes()
+      await page.keyboard.press("Shift")
+      await allow.focus()
+      await expect.poll(() => allow.evaluate((element) => getComputedStyle(element, "::after").content)).toBe('"1"')
+      expect.soft(await sizes(), "a digit hint moves nothing").toEqual(unhinted)
+    }
     await approval.locator('[data-kind="allow_once"]').click()
     await expect(page.getByText(NODE_REPLY, { exact: true })).toBeVisible()
     await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")

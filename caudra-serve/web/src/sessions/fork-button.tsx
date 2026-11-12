@@ -1,46 +1,36 @@
 import { XIcon } from "lucide-react"
-import { useContext, useState } from "react"
+import { useState } from "react"
 
-import { ServicesContext } from "@/chat/transcript"
 import { Button } from "@/components/ui/button"
 import { actionFailed } from "@/sessions/session-row"
 import { FORK_FEATURE } from "@/acp/composer"
-import { controlsOf, machineReachable, sessionNode, StoreContext, useApp, withheld } from "@/store"
+import { controlsOf, machineReachable, sessionNode, useApp, withheld } from "@/store"
 
-export function ForkButton({ messageKey }: { messageKey: string }) {
-  const store = useContext(StoreContext)
-  const { sessionId: id } = useContext(ServicesContext)
-  if (!store || !id) return null
-  return <Fork id={id} messageKey={messageKey} />
-}
+export const FORK_LABEL = "Fork from here"
+const FORKING = "Forking…"
+const USER_KEY = "user:"
 
-function Fork({ id, messageKey }: { id: string; messageKey: string }) {
+/** Starting a new session from before the prompt `messageKey`: only from a
+ * saved prompt's id, never from the id this page gave a prompt it sent. */
+export function useFork(sessionId: string, messageKey: string) {
   const forkSession = useApp((state) => state.forkSession)
-  const reachable = useApp((state) => machineReachable(state, sessionNode(state, id), id))
-  const hidden = useApp((state) => withheld(state, id, FORK_FEATURE))
+  const reachable = useApp((state) => machineReachable(state, sessionNode(state, sessionId), sessionId))
+  const hidden = useApp((state) => withheld(state, sessionId, FORK_FEATURE))
   const [busy, setBusy] = useState(false)
-  const messageId = messageKey.startsWith("user:") ? messageKey.slice("user:".length) : null
-  if (hidden) return null
-  return (
-    <Button
-      size="sm"
-      variant="ghost"
-      className="mt-1 px-1 text-xs text-muted-foreground"
-      disabled={!messageId || busy || !reachable}
-      title={
-        messageId ? "Start a new session before this prompt" : "Available once the prompt is saved"
-      }
-      onClick={() => {
-        if (!messageId) return
-        setBusy(true)
-        void forkSession(id, messageId)
-          .catch(actionFailed)
-          .finally(() => setBusy(false))
-      }}
-    >
-      {busy ? "Forking…" : "Fork from here"}
-    </Button>
-  )
+  const messageId = messageKey.startsWith(USER_KEY) ? messageKey.slice(USER_KEY.length) : null
+  return {
+    shown: !hidden,
+    ready: messageId !== null && !busy && reachable,
+    label: busy ? FORKING : FORK_LABEL,
+    title: messageId ? "Start a new session before this prompt" : "Available once the prompt is saved",
+    fork: () => {
+      if (!messageId) return
+      setBusy(true)
+      void forkSession(sessionId, messageId)
+        .catch(actionFailed)
+        .finally(() => setBusy(false))
+    },
+  }
 }
 
 /** What the owner warned of when it forked this session, until dismissed. */

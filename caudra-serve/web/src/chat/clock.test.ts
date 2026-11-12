@@ -3,8 +3,10 @@ import { expect, test } from "bun:test"
 import { createClock, formatElapsed, TICK_MS } from "@/chat/clock"
 
 test.each<[number, string]>([
-  [-50, "0.0s"],
-  [0, "0.0s"],
+  [-50, "<0.1s"],
+  [0, "<0.1s"],
+  [99, "<0.1s"],
+  [100, "0.1s"],
   [3_249, "3.2s"],
   [9_999, "9.9s"],
   [10_000, "10s"],
@@ -99,7 +101,7 @@ test("a hidden page stops the timer, and showing it again catches every clock up
   hide(true)
   advance(5_000)
   expect(state.timers).toBe(0)
-  expect(shown.text).toBe("0.0s")
+  expect(shown.text).toBe("<0.1s")
   hide(false)
 
   expect(state.timers).toBe(1)

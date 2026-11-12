@@ -28,6 +28,16 @@ export function textsInOrder(rows: Locator): Promise<string[]> {
   )
 }
 
+/** The menu of the latest turn drawn: the footer on the row furthest down. */
+export async function lastTurnMenu(page: Page): Promise<Locator> {
+  const footers = page.getByTestId("turn-usage")
+  await expect(footers.first()).toBeAttached()
+  const index = await footers.evaluateAll((elements) =>
+    Math.max(...elements.map((element) => Number(element.closest<HTMLElement>("[data-row-index]")?.dataset.rowIndex)))
+  )
+  return page.locator(`[data-row-index="${index}"]`).getByTestId("turn-usage").getByRole("button")
+}
+
 /** Takes the timeline back to its end if the reader let go of it. */
 export async function backToLatest(page: Page) {
   if ((await page.getByTestId("timeline").getAttribute("data-follow")) === "released")

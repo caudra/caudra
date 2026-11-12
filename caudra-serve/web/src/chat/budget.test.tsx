@@ -9,7 +9,8 @@ import { sessionTitle, UNTITLED_SESSION } from "@/chat/chat-pane"
 import { lineDiff, MAX_DIFF_CHARS } from "@/chat/diff"
 import { draftsOf, fieldsOf, submission } from "@/chat/form"
 import { More } from "@/chat/show-more"
-import { BoundedText, Diff, ToolCard, ToolContent } from "@/chat/tool-card"
+import { BoundedText, Diff, ToolContent } from "@/chat/tool-card"
+import { ToolView } from "@/chat/tools/row"
 import type { ToolCallState } from "@/chat/types"
 import { runAt } from "@/test/transcript"
 
@@ -254,7 +255,7 @@ describe("one-line summaries", () => {
     ["command", { title: "shell", toolName: "shell", rawInput: { command: huge } }],
   ])("a collapsed card shows the start of a huge %s", (_name, call) => {
     const markup = renderToStaticMarkup(
-      <ToolCard item={{ type: "tool", key: "t", id: "t", early: null, call: { ...CALL, ...call } }} />
+      <ToolView item={{ type: "tool", key: "t", id: "t", early: null, call: { ...CALL, ...call } }} />
     )
 
     expect(markup.length).toBeLessThan(SUMMARY_CHARS + MARKUP_SLACK)

@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+import { turnActionsLabel } from "../src/chat/turn/facts"
 import {
   HOLD_PROMPT,
   HOLD_STATUS,
@@ -254,11 +255,8 @@ test("manage conversations, search messages, fork and finish a background turn",
   await expect(page).toHaveURL(new RegExp(`/sessions/${first}`))
   await page.reload()
   await expect(page.getByTestId("prompt")).toBeEnabled()
-  await page
-    .getByTestId("user-message")
-    .filter({ hasText: IMAGE_PROMPT })
-    .getByRole("button", { name: "Fork from here", exact: true })
-    .click()
+  await page.getByRole("button", { name: turnActionsLabel(IMAGE_PROMPT), exact: true }).click()
+  await page.getByRole("menuitem", { name: "Fork from here", exact: true }).click()
   await expect.poll(() => new URL(page.url()).pathname.split("/").at(-1)).not.toBe(first)
   await expect(page.getByText(SMOKE_REPLY, { exact: true })).toBeVisible()
   await expect(page.getByText(IMAGE_REPLY, { exact: true })).not.toBeVisible()

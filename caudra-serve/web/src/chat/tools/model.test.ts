@@ -1,0 +1,131 @@
+import { describe, expect, test } from "bun:test"
+
+import type { CardHints, StructuredTool } from "@/acp/structured"
+import { headerOf, opensWide, PROBLEM_LABELS, problemOf, STATE_LABELS, tierOf, type HeaderParts, type Problem, type Tier } from "@/chat/tools/model"
+import type { Execution, OutcomeDetail, Provenance, ToolCallState } from "@/chat/types"
+import { runAt } from "@/test/transcript"
+
+const STARTED_AT = 1_000
+const TOOK_MS = 2_500
+const COMMAND = "bun test"
+const VERBS = { plain: "Run", present: "Running", past: "Ran" }
+const SHELL_CARD: CardHints = { collapsed: false, compact: false, write: false, row: false, live: null, label: "Shell", family: "shell", verbs: VERBS, window: true }
+const READ_CARD: CardHints = { collapsed: true, compact: false, write: false, row: true, live: null, label: "Read", family: "file_read", verbs: { plain: "Read", present: "Reading", past: "Read" } }
+const WRITE_CARD: CardHints = { ...READ_CARD, collapsed: false, row: false, write: true, family: "file_write", label: "Write" }
+const NO_FILES = "No files found"
+
+function shell(overrides: Partial<ToolCallState> = {}, structured: StructuredTool = { card: SHELL_CARD }): ToolCallState {
+  return {
+    title: "shell",
+    toolName: "shell",
+    kind: null,
+    ...runAt("completed"),
+    content: [],
+    rawInput: { command: COMMAND },
+    rawOutput: null,
+    subagentId: null,
+    structured,
+    ...overrides,
+  }
+}
+
+function shellOutput(fields: Record<string, unknown>): StructuredTool {
+  return { card: SHELL_CARD, output: { Shell: { command: COMMAND, stdout: "", stderr: "", exit_code: 0, signal: null, timed_out: false, ...fields } } } as unknown as StructuredTool
+}
+
+function header(execution: Execution, more: Partial<ToolCallState> = {}): HeaderParts {
+  return headerOf(shell({ execution, startedAt: STARTED_AT, durationMs: TOOK_MS, ...more }))
+}
+
+describe("a call's header", () => {
+  test.each<[Execution, string, string | null, HeaderParts["tone"], HeaderParts["clock"]]>([
+    ["drafting", "Shell", STATE_LABELS.drafting, null, null],
+    ["queued", "Run", STATE_LABELS.queued, null, null],
+    ["awaitingApproval", "Run", STATE_LABELS.awaitingApproval, "attention", null],
+    ["running", "Running", null, null, { since: STARTED_AT }],
+    ["cancelling", "Running", STATE_LABELS.cancelling, null, { since: STARTED_AT }],
+    ["succeeded", "Ran", null, null, { ms: TOOK_MS }],
+    ["failed", "Run", STATE_LABELS.failed, "failed", { ms: TOOK_MS }],
+    ["cancelled", "Run", STATE_LABELS.cancelled, null, { ms: TOOK_MS }],
+    ["unknown", "Run", STATE_LABELS.unknown, null, { ms: TOOK_MS }],
+  ])("%s says %s, qualified %p", (execution, verb, qualifier, tone, clock) => {
+    const parts = header(execution)
+
+    expect(parts).toMatchObject({ execution, state: STATE_LABELS[execution], verb, target: COMMAND, literal: true, qualifier, tone, clock })
+  })
+
+  test.each<[Provenance, HeaderParts["chips"]]>([
+    ["ordinary", []],
+    ["early", ["early"]],
+    ["adopted", ["adopted"]],
+    ["abandoned", ["abandoned"]],
+  ])("a %s call carries the chips %p", (provenance, chips) => {
+    expect(header("succeeded", { provenance }).chips).toEqual(chips)
+  })
+
+  test.each<[OutcomeDetail, string]>([
+    ["denied", "Denied"],
+    ["timeout", "Timed out"],
+    ["invalidInput", "Invalid input"],
+    ["notFound", "Not found"],
+    ["other", STATE_LABELS.failed],
+  ])("a call that failed as %s says %s", (outcome, qualifier) => {
+    expect(header("failed", { outcome }).qualifier).toBe(qualifier)
+  })
+
+  test("a command that exited badly names its exit code, and a clean one says nothing more", () => {
+    expect(headerOf(shell({ execution: "failed" }, shellOutput({ exit_code: 2 }))).qualifier).toBe("Exit 2")
+    expect(headerOf(shell({ execution: "succeeded" }, shellOutput({ exit_code: 0 }))).qualifier).toBeNull()
+  })
+
+  test.each<[string, StructuredTool, Problem, string]>([
+    ["a command that exited non-zero", shellOutput({ exit_code: 1 }), "exited", "Exit 1"],
+    ["a command stopped by a signal", shellOutput({ exit_code: null, signal: 9 }), "signalled", "Signal 9"],
+    ["a command that timed out", shellOutput({ exit_code: null, timed_out: true }), "timedOut", PROBLEM_LABELS.timedOut.state],
+    ["an MCP result marked as an error", { output: { Mcp: { content: [], is_error: true } } } as unknown as StructuredTool, "toolError", PROBLEM_LABELS.toolError.state],
+  ])("%s is a problem told in the warning colour, not a failure", (_name, structured, problem, qualifier) => {
+    const parts = headerOf(shell({ execution: "succeeded" }, structured))
+
+    expect(parts).toMatchObject({ execution: "succeeded", problem, tone: "warning", qualifier, state: PROBLEM_LABELS[problem].state })
+  })
+
+  test("a clean exit and an MCP result without an error are no problem", () => {
+    expect(problemOf(shell({ execution: "succeeded" }, shellOutput({ exit_code: 0 })))).toBeNull()
+    expect(problemOf(shell({ execution: "succeeded" }, { output: { Mcp: { content: [] } } } as unknown as StructuredTool))).toBeNull()
+  })
+
+  test("a search that found nothing is told in the warning colour", () => {
+    const empty = shell({ execution: "succeeded", toolName: "file_glob", title: "src/**/*.rs" }, { output: { Plain: { text: NO_FILES } } } as StructuredTool)
+
+    expect(headerOf(empty).tone).toBe("warning")
+  })
+
+  test("the target drops a verb its title repeats, and reads the command where the title only names the tool", () => {
+    expect(header("succeeded").target).toBe(COMMAND)
+    expect(headerOf(shell({ title: "Ran cargo check", execution: "succeeded" })).target).toBe("cargo check")
+  })
+
+  test("a call with no hints reads its tool name as its verb", () => {
+    expect(headerOf(shell({ toolName: "mcp__github__list_issues", title: "" }, {})).verb).toBe("List issues")
+  })
+})
+
+describe("a call's tier", () => {
+  test.each<[string, ToolCallState, Tier]>([
+    ["a running windowed call", shell({ execution: "running" }), "window"],
+    ["a settled windowed call", shell({ execution: "succeeded" }), "row"],
+    ["a failed read, whatever its hints", shell({ execution: "failed" }, { card: READ_CARD }), "card"],
+    ["a read", shell({ execution: "succeeded" }, { card: READ_CARD }), "row"],
+    ["a write", shell({ execution: "succeeded" }, { card: WRITE_CARD }), "card"],
+    ["a report", shell({ execution: "succeeded" }, { card: { ...READ_CARD, collapsed: false, family: "report_to_parent" } }), "card"],
+    ["a diff", shell({ execution: "succeeded" }, { output: { Diff: { path: "a", before: "", after: "" } } } as unknown as StructuredTool), "card"],
+  ])("%s takes the %s tier", (_name, call, tier) => {
+    expect(tierOf(call)).toBe(tier)
+  })
+
+  test("only a write or a window takes the wider size class, decided before the call settles", () => {
+    expect(opensWide(shell())).toBe(true)
+    expect(opensWide(shell({}, { card: WRITE_CARD }))).toBe(true)
+    expect(opensWide(shell({}, { card: READ_CARD }))).toBe(false)
+  })
+})

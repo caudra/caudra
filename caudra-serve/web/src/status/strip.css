@@ -1,0 +1,121 @@
+.status-strip {
+  display: flex;
+  height: 1.75rem;
+  flex: none;
+  overflow: hidden;
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+  font-variant-numeric: tabular-nums;
+}
+.status-lane {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0 1rem;
+}
+.status-activity {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 0.5rem;
+}
+.status-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.status-dot {
+  flex: none;
+  width: 0.4375rem;
+  height: 0.4375rem;
+  border-radius: 9999px;
+  background: color-mix(in oklab, var(--muted-foreground) 55%, transparent);
+}
+.status-activity[data-activity="working"] .status-dot {
+  background: var(--primary);
+  animation: status-pulse 1.4s ease-in-out infinite;
+}
+.status-activity[data-activity="stopping"] .status-dot {
+  background: var(--muted-foreground);
+}
+.status-activity[data-activity="waiting"] {
+  color: var(--foreground);
+}
+.status-activity[data-activity="waiting"] .status-dot {
+  background: var(--tool-attention);
+}
+@keyframes status-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+.status-clock {
+  flex: none;
+}
+
+.status-usage {
+  display: flex;
+  flex: none;
+  height: 1.5rem;
+  align-items: center;
+  gap: 0.625rem;
+  padding: 0 0.375rem;
+  border-radius: var(--radius-md);
+}
+.status-usage:hover,
+.status-usage[data-state="open"] {
+  background: var(--muted);
+  color: var(--foreground);
+}
+.status-usage:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}
+.status-gauge {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+}
+.status-gauge-bar {
+  display: block;
+  width: 2.5rem;
+  height: 0.25rem;
+  overflow: hidden;
+  border-radius: 9999px;
+  background: var(--muted);
+}
+.status-gauge-fill {
+  display: block;
+  width: 0;
+  height: 100%;
+  background: color-mix(in oklab, var(--foreground) 55%, transparent);
+}
+.status-details {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.25rem 1rem;
+  font-variant-numeric: tabular-nums;
+}
+.status-details > dt {
+  color: var(--muted-foreground);
+}
+.status-details > dd {
+  text-align: right;
+}
+
+@media (max-width: 639px) {
+  .status-context {
+    display: none;
+  }
+}
+@media (pointer: coarse) {
+  .status-strip {
+    height: 2.25rem;
+  }
+  .status-usage {
+    height: 2.25rem;
+  }
+}

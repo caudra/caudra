@@ -102,13 +102,16 @@ export interface NoticeItem {
   type: "notice"
   key: string
   text: string
+  /** How the turn it closes ended, where it closes one: with an error, or stopped. */
+  ended?: "error" | "stopped"
 }
 
 export type TimelineEventItem =
   | { type: "usage"; key: string; event: Extract<StructuredEvent, { type: "turnUsage" }> }
   | { type: "compaction"; key: string; complete: boolean }
   | { type: "plan"; key: string; entries: PlanEntry[] }
-  | { type: "ask"; key: string; ask: Ask; settled: boolean }
+  /** `answer` says what this page answered, where it answered. */
+  | { type: "ask"; key: string; ask: Ask; settled: boolean; answer?: string }
   | { type: "subagent"; key: string; subagent: Subagent }
   | { type: "task"; key: string; task: TaskReport }
   | { type: "deferred-event"; key: string; notification: StructuredNotification }
@@ -163,6 +166,8 @@ export interface Subagent {
 /** The turn running now, as the server names it. */
 export interface RunningTurn {
   promptId: string | null
+  /** This page asked it to stop, and the server has not refused. */
+  stopping?: boolean
 }
 
 /** What a conversation shows: its items by key, the turns that order them,
@@ -251,7 +256,7 @@ export type ChatEvent =
       error: string | null
     }
   | { type: "ask"; ask: Ask }
-  | { type: "ask-settled"; requestId: RequestId }
+  | { type: "ask-settled"; requestId: RequestId; answer?: string }
   | { type: "ask-refused"; requestId: RequestId; message: string }
   | { type: "subagent"; report: SubagentReport }
   | { type: "config"; configOptions: SessionConfigOption[]; omitted: number | null }

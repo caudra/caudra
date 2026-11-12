@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
+import { readFileSync } from "node:fs"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
@@ -20,6 +21,13 @@ const VIEW_TOP_PX = 100
 const MORE_THAN_A_VIEW = 80
 const TIMELINE = '[data-testid="timeline"]'
 const OPEN_CARD = { collapsed: false, compact: false, write: false, row: true, live: null, label: "Running" }
+const READ_CARD = { collapsed: true, compact: false, write: false, row: true, live: null, label: "Read", family: "file_read" }
+const SHELL_CARD = { collapsed: false, compact: false, write: false, row: false, live: null, label: "Shell", family: "shell", window: true }
+const SHELL_FIXTURE = JSON.parse(readFileSync(new URL("./fixtures/structured/Shell.json", import.meta.url), "utf8"))
+const TOOL_CARD = '[data-testid="tool-card"]'
+const WORK_GROUP = '[data-testid="work-group"]'
+const NOTICE = '[data-testid="notice"]'
+const TURN_ERROR = "The provider closed the stream"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
@@ -40,8 +48,14 @@ function says(update: SessionUpdate): ChatEvent {
 const prompt = (id: string): ChatEvent => says({ sessionUpdate: "user_message_chunk", messageId: id, content: { type: "text", text: `Prompt ${id}` } })
 const reply = (id: string, text: string): ChatEvent => says({ sessionUpdate: "agent_message_chunk", messageId: id, content: { type: "text", text } })
 const call = (id: string): ChatEvent =>
-  says({ sessionUpdate: "tool_call", toolCallId: id, title: id, status: "in_progress", _meta: { caudra: { toolName: "shell", card: OPEN_CARD } } })
+  says({ sessionUpdate: "tool_call", toolCallId: id, title: id, status: "in_progress", _meta: { caudra: { toolName: "python_execution", card: OPEN_CARD } } })
 const done = (id: string): ChatEvent => says({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" })
+const read = (id: string): ChatEvent =>
+  says({ sessionUpdate: "tool_call", toolCallId: id, title: id, status: "in_progress", _meta: { caudra: { toolName: "file_read", card: READ_CARD } } })
+const shell = (id: string): ChatEvent =>
+  says({ sessionUpdate: "tool_call", toolCallId: id, title: id, status: "in_progress", _meta: { caudra: { toolName: "shell", card: SHELL_CARD } } })
+const exited = (id: string): ChatEvent =>
+  says({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed", _meta: { caudra: { output: { Shell: { ...SHELL_FIXTURE.output.Shell, exit_code: 1 } } } } })
 
 /** A turn with a reply, two calls still running, and a second reply. */
 function working(): ChatSession {
@@ -106,6 +120,34 @@ describe("what a change to the transcript draws again", () => {
 
     expect([...container.querySelectorAll('[data-testid="tool-card"]')].map((card) => card.getAttribute("data-status"))).toEqual(["succeeded", "running"])
     expect(committed()).toEqual({ list: 0, rows: { "tool:c1": 1 } })
+  })
+
+  test("a call keeps its node when a second call joins its run", () => {
+    const { store, container } = shown(reduce({ ...emptySession(SESSION, DIR), readiness: "ready" }, [prompt("u1"), read("r1")]))
+    const first = container.querySelector(TOOL_CARD)
+
+    publish(store, [read("r2")])
+
+    expect(container.querySelectorAll(TOOL_CARD)).toHaveLength(2)
+    expect(container.querySelector(TOOL_CARD)).toBe(first)
+  })
+
+  test("a folded run still shows a command that exited non-zero", () => {
+    const events: ChatEvent[] = [prompt("u1"), { type: "turn-started", promptId: "p1" }, read("f1"), done("f1"), shell("x1"), exited("x1"), read("f2"), done("f2"), { type: "turn-ended", promptId: "p1", stopReason: "end_turn", error: null }]
+    const { container } = shown(reduce({ ...emptySession(SESSION, DIR), readiness: "ready" }, events))
+    const group = container.querySelector(WORK_GROUP)!
+
+    expect(group.querySelector("[aria-expanded]")?.getAttribute("aria-expanded")).toBe("false")
+    expect([...group.querySelectorAll(TOOL_CARD)].map((card) => card.getAttribute("data-tool"))).toEqual(["shell"])
+  })
+
+  test("an error notice leaves its announcement to the turn announcer, so drawing it again says nothing", () => {
+    const failed: ChatEvent[] = [prompt("u1"), { type: "turn-started", promptId: "p1" }, { type: "turn-ended", promptId: "p1", stopReason: null, error: TURN_ERROR }]
+    const { container } = shown(reduce({ ...emptySession(SESSION, DIR), readiness: "ready" }, failed))
+    const notice = container.querySelector(NOTICE)
+
+    expect(notice?.textContent).toContain(TURN_ERROR)
+    expect(notice?.closest('[role="alert"]')).toBeNull()
   })
 
   test("a new row draws the list once, and commits no row that was already there but the one whose footer it took", () => {

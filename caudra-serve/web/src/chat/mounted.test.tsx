@@ -59,7 +59,7 @@ const TAKE_OVER_PROGRESS = '[data-testid="take-over-progress"]'
 const TAKE_OVER_ERROR = '[data-testid="take-over-error"]'
 const KEPT = "The terminal holding this session (pid 4242) did not let go of it within 10 s, so it keeps it."
 const GATEWAY_TIMEOUT = 504
-const WORKING = '[data-testid="working"]'
+const WORKING = '[data-testid="status-activity"][data-activity="working"]'
 const STOP = '[data-testid="stop"]'
 const CLOSED_BANNER = '[data-testid="closed-session"]'
 const REOPEN_BUTTON = '[data-testid="reopen-session"]'

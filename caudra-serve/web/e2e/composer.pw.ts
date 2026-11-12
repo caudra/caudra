@@ -18,7 +18,8 @@ import {
   STEER_PROMPT,
   STEER_REPLY
 } from "./model"
-import { revealEarlier } from "./timeline"
+import { lastTurnMenu, revealEarlier } from "./timeline"
+import { turnActionsLabel } from "../src/chat/turn/facts"
 import { UNSUPPORTED_IMAGE } from "../src/composer/draft"
 import { NEWER_SERVER, PDF_FEATURE, QUEUE_MESSAGE_IDS_FEATURE, RETRY_FEATURE } from "../src/acp/composer"
 
@@ -295,13 +296,19 @@ test("composer shares its server queue, favourites, file context and rewind acro
       description: "Queue sender echo requires queue/messageId; today's server shows it after reload."
     })
   await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+  await (await lastTurnMenu(page)).click()
   if (features.includes(RETRY_FEATURE))
-    await expect(page.getByRole("button", { name: "Retry", exact: true })).toBeEnabled()
+    await expect(page.getByRole("menuitem", { name: "Retry", exact: true })).toBeEnabled()
   else
-    await expect(page.getByRole("button", { name: `Retry · ${NEWER_SERVER}`, exact: true })).toBeDisabled()
-  const imageTurn = page.getByTestId("user-message").filter({ hasText: imagePrompt })
-  await revealEarlier(page, imageTurn)
-  await imageTurn.getByRole("button", { name: "Edit", exact: true }).click()
+    await expect(page.getByRole("menuitem", { name: `Retry · ${NEWER_SERVER}`, exact: true })).toBeDisabled()
+  await page.keyboard.press("Escape")
+  await expect(page.getByRole("menu")).toHaveCount(0)
+  const imageTurnMenu = page.getByRole("button", { name: turnActionsLabel(imagePrompt) })
+  await revealEarlier(page, imageTurnMenu)
+  await imageTurnMenu.focus()
+  await page.keyboard.press("Enter")
+  await page.getByRole("menuitem", { name: "Edit", exact: true }).focus()
+  await page.keyboard.press("Enter")
   await expect(page.getByRole("dialog", { name: "Edit this prompt?" })).toContainText(
     "Files are not reverted."
   )
