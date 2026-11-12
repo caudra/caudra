@@ -3,7 +3,7 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { chatTab } from "@/center/model"
+import { chatTab, DEFAULT_LAYOUT, tabId } from "@/center/model"
 import { SidebarProvider } from "@/components/ui/sidebar"
 import type { SessionStatus } from "@/events/stream"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
@@ -21,10 +21,10 @@ import {
   type Worktree,
 } from "@/projects/api"
 import { ProjectTree, removalQuestion } from "@/projects/project-tree"
-import { REMOVAL_EFFECT, SESSIONS_TO_ARCHIVE, TABS_TO_CLOSE, TERMINALS_TO_CLOSE, WORKING, WORKING_REFUSES } from "@/projects/remove-project"
+import { removalPreview, REMOVAL_EFFECT, SESSIONS_TO_ARCHIVE, TABS_TO_CLOSE, TERMINALS_TO_CLOSE, WORKING, WORKING_REFUSES, type RemovalState } from "@/projects/remove-project"
 import { appRouter, type AppRouter } from "@/router"
 import type { ListedSession } from "@/sessions/api"
-import { createAppStore, OFFLINE, StoreContext, type AppStore } from "@/store"
+import { createAppStore, OFFLINE, StoreContext, terminalTab, type AppStore } from "@/store"
 
 const PROJECTS_PATH = projectsPath()
 
@@ -467,6 +467,91 @@ test("a refused project removal keeps the project and shows why on its row", asy
 
   expect(store.getState().refusals).toEqual({ [APP.id]: HELD })
   expect(container.querySelector(`[data-project-id="${APP.id}"]`)?.closest("li")?.querySelector(REFUSAL)?.textContent).toBe(HELD)
+})
+
+const jumps = (within: ParentNode) => [...within.querySelectorAll<HTMLElement>('[data-testid="jump"]')]
+const jumpTo = (within: ParentNode, name: string) => act(() => jumps(within).find((link) => link.textContent === name)!.click())
+
+test("the removal dialog links what it names, and a link closes it and shows that", async () => {
+  const router = routerAt(HOME)
+  await router.load()
+  const { store, container } = await removable(undefined, router)
+  act(() => store.getState().hearTerminals(SELF_NODE, [{ id: 3, cwd: `${LINKED}/src`, command: null, exited: false }]))
+
+  click(container, `[data-project-id="${APP.id}"] ~ [data-testid="remove-project"]`)
+  expect(jumps(dialog()!).map((link) => link.textContent)).toEqual([APP_SESSION.title, "src"])
+  jumpTo(dialog()!, "src")
+  const { center } = store.getState()
+
+  expect(dialog()).toBeNull()
+  expect(center.groups[center.activeGroup]!.active).toBe(tabId(terminalTab(3, SELF_NODE)))
+  click(container, `[data-project-id="${APP.id}"] ~ [data-testid="remove-project"]`)
+  jumpTo(dialog()!, APP_SESSION.title)
+  await settle()
+
+  expect(dialog()).toBeNull()
+  expect(router.state.location.pathname).toBe(`/sessions/${OPEN_SESSION}`)
+})
+
+test("a removal lists the sessions that refuse it first", () => {
+  const idle = { id: OTHER_SESSION, title: "Idle", cwd: MAIN, updated_at: 1 }
+  const project: Project = { ...APP, worktrees: [{ ...APP.worktrees![0]!, sessions: [idle] }, { ...APP.worktrees![1]!, sessions: [APP_SESSION] }] }
+  const state = { known: {}, sessions: {}, unseenSessions: {}, terminals: [], browserPages: {}, browserNews: {}, center: DEFAULT_LAYOUT }
+  const working = { [OPEN_SESSION]: { session: OPEN_SESSION, state: "working", subagents: [], more: 0, holder: { kind: "self" } } as unknown as SessionStatus }
+
+  const [sessions] = removalPreview({ ...state, statuses: working } as unknown as RemovalState, project)
+
+  expect(sessions!.items).toEqual([
+    { name: APP_SESSION.title, state: WORKING, jump: { kind: "session", id: OPEN_SESSION } },
+    { name: idle.title, jump: { kind: "session", id: OTHER_SESSION } },
+  ])
+})
+
+const TERMINAL_ID = 7
+const COMMAND = "bun dev"
+const CHANGED = "src/login.ts"
+const BLOCKED = {
+  error: DIRTY,
+  blockers: [
+    { kind: "session", id: OPEN_SESSION, name: APP_SESSION.title, state: "elsewhere" },
+    { kind: "file", path: CHANGED },
+    { kind: "terminal", id: TERMINAL_ID },
+    { kind: "terminal", id: TERMINAL_ID + 1 },
+  ],
+}
+
+test("a refusal links the sessions, changed files and listed terminals it names", async () => {
+  const router = routerAt(HOME)
+  await router.load()
+  const { store, container } = await shown([APP], () => Response.json(BLOCKED, { status: CONFLICT }), router)
+  act(() => {
+    store.getState().hearTerminals(SELF_NODE, [{ id: TERMINAL_ID, cwd: LINKED, command: COMMAND, exited: false }])
+    store.getState().pickProject(APP_GROUP)
+  })
+
+  click(container, '[data-testid="remove-worktree"]')
+  click(container, '[data-testid="confirm-remove"]')
+  await settle()
+  const blockers = container.querySelector(`${WORKTREE_ROW} [data-testid="refusal-blockers"]`)!
+
+  expect(container.querySelector(`${WORKTREE_ROW} ${REFUSAL}`)?.textContent).toBe(DIRTY)
+  expect(jumps(blockers).map((link) => [link.textContent, link.title])).toEqual([
+    [APP_SESSION.title, ""],
+    ["login.ts", CHANGED],
+    [COMMAND, ""],
+  ])
+  jumpTo(blockers, "login.ts")
+  const diff = tabId({ kind: "diff", node: SELF_NODE, worktree: "login", path: CHANGED, target: "working" })
+  const { center } = store.getState()
+
+  expect(center.groups[center.activeGroup]!.active).toBe(diff)
+  expect(store.getState().group).toEqual(LINKED_GROUP)
+  jumpTo(blockers, APP_SESSION.title)
+  await settle()
+
+  expect(router.state.location.pathname).toBe(`/sessions/${OPEN_SESSION}`)
+  click(container, `${REFUSAL} button`)
+  expect(store.getState().refusalBlockers).toEqual({})
 })
 
 test.each([

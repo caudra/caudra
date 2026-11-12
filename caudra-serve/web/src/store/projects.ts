@@ -3,7 +3,7 @@ import type { StateCreator } from "zustand/vanilla"
 import { scopeKey } from "@/center/model"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { instanceKey, selectTarget } from "@/nodes/routing"
-import { covers, goneTabs, groupHolds, groupProject, inProject, placed, projectGroup, projectsApi, worktreeGroup, type CloneRequest, type Project, type SessionGroup, type Worktree } from "@/projects/api"
+import { blockersOf, covers, goneTabs, groupHolds, groupProject, inProject, placed, projectGroup, projectsApi, worktreeGroup, type Blocker, type CloneRequest, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import { linkedMachines, remoteMachines, type AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
@@ -54,6 +54,8 @@ export interface ProjectsState {
   /** What a node last refused, by {@link refusalRow} of the project or
    * worktree ID it answers, or of {@link ADDING}. */
   refusals: Record<string, string>
+  /** What blocked each refusal in `refusals` that names its blockers. */
+  refusalBlockers: Record<string, Blocker[]>
   /** Lists the projects of the server's own node and of every linked machine. */
   refreshProjects: () => Promise<void>
   /** Shows the projects the event stream told `node` lists. */
@@ -147,13 +149,17 @@ export function createProjectsSlice(
     }
 
     function refuse(row: string, error: unknown): false {
-      set({ refusals: { ...get().refusals, [row]: message(error) } })
+      set({
+        refusals: { ...get().refusals, [row]: message(error) },
+        refusalBlockers: { ...get().refusalBlockers, [row]: blockersOf(error) },
+      })
       return false
     }
 
     function dismissRefusal(row: string) {
       const { [row]: _dismissed, ...refusals } = get().refusals
-      set({ refusals })
+      const { [row]: _blockers, ...refusalBlockers } = get().refusalBlockers
+      set({ refusals, refusalBlockers })
     }
 
     async function chatIn(group: SessionGroup) {
@@ -195,6 +201,7 @@ export function createProjectsSlice(
       nodeProjects: {},
       projectsError: null,
       refusals: {},
+      refusalBlockers: {},
       refreshProjects,
       hearProjects: (node, tree) => {
         if (node === SELF_NODE) listing++

@@ -8,8 +8,10 @@ import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
 
 const exec = promisify(execFile)
 const FILE = "notes.txt"
+const BRANCH = "draft"
+const CHANGED = "draft.txt"
 
-test("removing a project archives its session and closes its terminal and tabs", async ({ page }, info) => {
+test("a refusal and the removal dialog link what they name, and removing a project archives its session and closes its terminal and tabs", async ({ page }, info) => {
   test.skip(info.project.name !== "desktop", "the sidebar's rows and dialog are the same on a phone")
   test.setTimeout(120_000)
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -24,6 +26,9 @@ test("removing a project archives its session and closes its terminal and tabs",
   await git("config", "commit.gpgsign", "false")
   await git("add", ".")
   await git("commit", "-m", "test: project fixture")
+  const linked = `${root}.worktrees/${BRANCH}`
+  await git("worktree", "add", "-b", BRANCH, linked)
+  await writeFile(join(linked, CHANGED), "Keeps the worktree.\n")
   const errors: string[] = []
   page.on("pageerror", (error) => errors.push(error.message))
 
@@ -50,12 +55,31 @@ test("removing a project archives its session and closes its terminal and tabs",
 
   await page.getByTestId("scope").filter({ visible: true }).click()
   const row = page.getByTestId("project-item").filter({ has: page.getByTestId("project").filter({ hasText: name }) })
+  const worktree = row.getByTestId("worktree").filter({ hasText: BRANCH })
+  await expect(worktree).toBeVisible()
+  await worktree.hover()
+  await worktree.getByTestId("remove-worktree").click()
+  await row.getByTestId("confirm-remove").click()
+  await expect(row.getByTestId("refusal")).toContainText("uncommitted changes")
+  await row.getByTestId("refusal-blockers").getByRole("button", { name: CHANGED, exact: true }).click()
+  await expect(page.getByRole("tab", { name: new RegExp(CHANGED), selected: true })).toBeVisible()
+
+  await page.getByTestId("scope").filter({ visible: true }).click()
   await row.hover()
   await row.getByTestId("remove-project").click()
   const dialog = page.getByTestId("remove-project-dialog")
+  await expect(dialog).toContainText("Terminals (1)")
+  await dialog.getByRole("button", { name, exact: true }).click()
+  await expect(dialog).toHaveCount(0)
+  await expect(page.locator('[data-testid="terminal-tab"][aria-selected="true"]')).toBeVisible()
+
+  await page.getByTestId("scope").filter({ visible: true }).click()
+  await row.hover()
+  await row.getByTestId("remove-project").click()
   await expect(dialog).toContainText("Sessions to archive (1)")
   await expect(dialog).toContainText("Terminals (1)")
-  await expect(dialog).toContainText(`Tabs on this page (1)${FILE}`)
+  await expect(dialog).toContainText(`Tabs on this page (2)`)
+  await expect(dialog).toContainText(FILE)
   await dialog.getByTestId("confirm-remove-project").click()
 
   await expect(row).toHaveCount(0)

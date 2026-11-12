@@ -1,9 +1,11 @@
 import { FolderIcon, GitBranchIcon, GitBranchPlusIcon, MessageSquarePlusIcon, PlusIcon, Trash2Icon, XIcon } from "lucide-react"
 import { cn } from "cn"
-import { createContext, useContext, useState, type ComponentProps, type FormEvent } from "react"
+import { Fragment, useContext, useState, type ComponentProps, type FormEvent } from "react"
 import { useShallow } from "zustand/react/shallow"
 
-import { focusedSession, scopeKey } from "@/center/model"
+import { UNTITLED } from "@/browser/target"
+import { scopeKey, type WorktreeRef } from "@/center/model"
+import { terminalLabel } from "@/terminal/api"
 import { ServerText } from "@/components/server-text"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -24,12 +26,15 @@ import {
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { REACH_TEXT } from "@/nodes/machine"
 import { THIS_MACHINE } from "@/nodes/nodes-panel"
-import { NO_PROJECTS, placeOf, projectGroup, worktreeGroup, worktreeName, type Project, type SessionGroup, type Worktree } from "@/projects/api"
+import { baseName } from "@/lib/paths"
+import { NO_PROJECTS, PLACE_SEPARATOR, placeOf, projectGroup, worktreeGroup, worktreeName, type Blocker, type Project, type SessionGroup, type Worktree } from "@/projects/api"
+import { JumpLink, PickedContext, useFollowLayout, type Jump } from "@/projects/jump"
 import { RemoveProjectDialog } from "@/projects/remove-project"
-import { useLeaveSession, useOpenSession } from "@/router"
+import { useLeaveSession } from "@/router"
 import { ATTENTION_LABELS, rollUp, sessionAttention } from "@/sessions/organization"
 import { Note } from "@/sessions/session-list"
 import { TONES } from "@/sessions/session-row"
+import { worktreeRefOf } from "@/workbench/use-worktree"
 import {
   ADDING,
   machineOf,
@@ -58,9 +63,6 @@ const DISMISS = "Dismiss"
 /** Shows a row's actions once a pointer or the keyboard reaches the row; a small screen always shows them. */
 const ON_ROW = "md:opacity-0 group-hover/row:opacity-100 group-focus-within/row:opacity-100"
 
-/** What a pick also does where the tree is shown, as closing what holds it. */
-export const PickedContext = createContext<() => void>(() => undefined)
-
 export function removalQuestion(worktree: Worktree): string {
   return `Remove ${worktreeName(worktree)}? Its branch stays, and its sessions move to the main checkout.`
 }
@@ -76,15 +78,13 @@ function usePicked(row: SessionGroup): boolean {
 export function usePick(): (group: SessionGroup | null) => void {
   const store = useContext(StoreContext)!
   const leaveSession = useLeaveSession()
-  const openSession = useOpenSession()
+  const follow = useFollowLayout()
   const picked = useContext(PickedContext)
   return (group) => {
     const before = store.getState().center
     store.getState().pickProject(group)
-    const { center } = store.getState()
-    const focused = focusedSession(center)
-    if (center === before || focused === null) leaveSession()
-    else openSession(focused)
+    if (store.getState().center === before) leaveSession()
+    else follow()
     picked()
   }
 }
@@ -135,22 +135,68 @@ function RowAction({
   )
 }
 
-/** What a node refused for `row`, until dismissed. */
-function Refusal({ row }: { row: string }) {
+/** Where a refused row is: its node, its directory, and its checkout when it is one. */
+interface RefusedAt {
+  node: NodeId
+  root: string
+  worktree?: WorktreeRef
+}
+
+/** Links to what a refusal names: its sessions, the changed files of the
+ * checkout `at`, and the terminals still listed. */
+function BlockerLinks({ blockers, at }: { blockers: Blocker[]; at: RefusedAt }) {
+  const terminals = useApp((state) => state.terminals)
+  const links = blockers.flatMap((blocker): { key: string; name: string; title?: string; jump: Jump }[] => {
+    switch (blocker.kind) {
+      case "session":
+        return [{ key: `session:${blocker.id}`, name: blocker.name || UNTITLED, jump: { kind: "session", id: blocker.id } }]
+      case "file":
+        return at.worktree === undefined
+          ? []
+          : [{ key: `file:${blocker.path}`, name: baseName(blocker.path), title: blocker.path, jump: { kind: "tab", tab: { kind: "diff", ...at.worktree, path: blocker.path, target: "working" }, cwd: at.root } }]
+      case "terminal": {
+        const terminal = terminals.find((listed) => listed.id === blocker.id && nodeOf(listed) === at.node)
+        return terminal === undefined
+          ? []
+          : [{ key: `terminal:${blocker.id}`, name: terminalLabel(terminal), jump: { kind: "tab", tab: { kind: "terminal", id: terminal.id, node: at.node }, cwd: terminal.cwd } }]
+      }
+    }
+  })
+  if (links.length === 0) return null
+  return (
+    <p className="px-2 pb-1 text-xs text-muted-foreground" data-testid="refusal-blockers">
+      {links.map(({ key, name, title, jump }, index) => (
+        <Fragment key={key}>
+          {index > 0 && PLACE_SEPARATOR}
+          <JumpLink jump={jump} title={title}>
+            {name}
+          </JumpLink>
+        </Fragment>
+      ))}
+    </p>
+  )
+}
+
+/** What a node refused for `row`, until dismissed, with links to what it names. */
+function Refusal({ row, at }: { row: string; at?: RefusedAt }) {
   const refusal = useApp((state) => state.refusals[row])
+  const blockers = useApp((state) => state.refusalBlockers[row])
   const dismiss = useApp((state) => state.dismissRefusal)
   if (refusal === undefined) {
     return null
   }
   return (
-    <p role="alert" className="flex items-start gap-1 px-2 py-1 text-xs text-destructive" data-testid="refusal">
-      <span className="min-w-0 flex-1 break-words">
-        <ServerText message={refusal} />
-      </span>
-      <button type="button" onClick={() => dismiss(row)} aria-label={DISMISS} className="shrink-0">
-        <XIcon className="size-3" />
-      </button>
-    </p>
+    <>
+      <p role="alert" className="flex items-start gap-1 px-2 py-1 text-xs text-destructive" data-testid="refusal">
+        <span className="min-w-0 flex-1 break-words">
+          <ServerText message={refusal} />
+        </span>
+        <button type="button" onClick={() => dismiss(row)} aria-label={DISMISS} className="shrink-0">
+          <XIcon className="size-3" />
+        </button>
+      </p>
+      {at !== undefined && blockers !== undefined && <BlockerLinks blockers={blockers} at={at} />}
+    </>
   )
 }
 
@@ -256,7 +302,7 @@ function WorktreeRow({ worktree, reachable }: { worktree: Worktree; reachable: b
           </div>
         </div>
       )}
-      <Refusal row={refusalRow(worktree.id, nodeOf(worktree), worktree.instance)} />
+      <Refusal row={refusalRow(worktree.id, nodeOf(worktree), worktree.instance)} at={{ node: nodeOf(worktree), root: worktree.root, worktree: worktreeRefOf(worktree) }} />
     </SidebarMenuSubItem>
   )
 }
@@ -332,7 +378,7 @@ function ProjectRow({ project, reachable }: { project: Project; reachable: boole
           )}
         </SidebarMenuSub>
       )}
-      <Refusal row={refusalRow(project.id, nodeOf(project), project.instance)} />
+      <Refusal row={refusalRow(project.id, nodeOf(project), project.instance)} at={{ node: nodeOf(project), root: project.root }} />
       {reachable && main && <PublishRepository tree={main} />}
     </SidebarMenuItem>
   )

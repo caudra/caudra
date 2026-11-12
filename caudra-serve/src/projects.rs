@@ -56,7 +56,7 @@ use crate::removals::{
 };
 use crate::roots::Roots;
 use crate::sessions::HostSessions;
-use crate::terminal::{Terminals, Unclaimed};
+use crate::terminal::{TerminalId, Terminals, Unclaimed};
 use crate::workbench::{CaudraDirs, RemoteRef};
 
 pub(crate) const PROJECTS_PATH: &str = "/projects";
@@ -183,20 +183,31 @@ pub(crate) enum ProjectError {
         #[source]
         source: Box<SessionError>,
     },
+    /// `files` are the first [`NAMED`] changed, relative to the worktree,
+    /// and `more` counts the rest.
     #[error(
-        "worktree {name} has uncommitted changes: {files}. Commit, stash or discard them first"
+        "worktree {name} has uncommitted changes: {}. Commit, stash or discard them first",
+        named(.files, *.more)
     )]
-    Dirty { name: String, files: String },
+    Dirty {
+        name: String,
+        files: Vec<String>,
+        more: usize,
+    },
     #[error(
-        "{subject} {name} has a session open: {sessions}. Let the turns finish, or close the sessions, first"
+        "{subject} {name} has a session open: {}. Let the turns finish, or close the sessions, first",
+        held_names(.holders)
     )]
     Held {
         subject: Subject,
         name: String,
-        sessions: String,
+        holders: Vec<HeldSession>,
     },
-    #[error("worktree {name} has {}", terminals_open(*.count))]
-    TerminalsOpen { name: String, count: usize },
+    #[error("worktree {name} has {}", terminals_open(.terminals.len()))]
+    TerminalsOpen {
+        name: String,
+        terminals: Vec<TerminalId>,
+    },
     #[error("project {0} has a terminal still starting. Try again once it has started")]
     TerminalStarting(String),
     #[error(
@@ -308,6 +319,102 @@ impl ProjectError {
     pub(crate) fn message(&self) -> String {
         plain(&self.to_string())
     }
+
+    /// What keeps a removal from going ahead, each for the browser to link
+    /// to, for the refusals that name them.
+    pub(crate) fn blockers(&self) -> Option<Vec<Blocker<'_>>> {
+        match self {
+            Self::Held { holders, .. } => Some(
+                holders
+                    .iter()
+                    .map(|holder| Blocker::Session {
+                        id: holder.id,
+                        name: &holder.name,
+                        state: holder.state,
+                    })
+                    .collect(),
+            ),
+            Self::Dirty { files, .. } => {
+                Some(files.iter().map(|path| Blocker::File { path }).collect())
+            }
+            Self::TerminalsOpen { terminals, .. } => Some(
+                terminals
+                    .iter()
+                    .map(|&id| Blocker::Terminal { id })
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+}
+
+/// A session a removal is refused for, and what it was doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HeldSession {
+    pub id: CaudraId,
+    /// Its title, empty when it has none or was never saved.
+    pub name: String,
+    pub state: HeldState,
+}
+
+impl Display for HeldSession {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        if self.name.is_empty() {
+            write!(formatter, "{}", self.id)?;
+        } else {
+            write!(formatter, "\"{}\" ({})", self.name, self.id)?;
+        }
+        match self.state.said() {
+            Some(said) => write!(formatter, " {said}"),
+            None => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HeldState {
+    /// Runs a turn, waits on its client, or is starting, on the server.
+    Working,
+    /// Closed on the server, but has not stopped yet.
+    Stopping,
+    /// Still open on the server, doing what it could not say in time.
+    Open,
+    /// Open in another process.
+    Elsewhere,
+}
+
+impl HeldState {
+    /// What follows the session's name in the refusal.
+    fn said(self) -> Option<&'static str> {
+        match self {
+            Self::Working | Self::Elsewhere => None,
+            Self::Stopping => Some(STILL_STOPPING),
+            Self::Open => Some(STILL_OPEN),
+        }
+    }
+}
+
+/// One thing a refused removal names, as the browser reads it.
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Blocker<'a> {
+    Session {
+        id: CaudraId,
+        name: &'a str,
+        state: HeldState,
+    },
+    /// A changed file, relative to the worktree.
+    File { path: &'a str },
+    /// A terminal of the server's, by the id `GET /terminals` lists it with.
+    Terminal { id: TerminalId },
+}
+
+/// A refusal that names its blockers.
+#[derive(Serialize)]
+struct BlockedRefusal<'a> {
+    error: String,
+    blockers: Vec<Blocker<'a>>,
 }
 
 /// Git a stop kept from starting reads as the stopping server's refusal,
@@ -376,7 +483,17 @@ impl IntoResponse for ProjectError {
         if status.is_server_error() {
             tracing::error!(error = %self, "projects request failed");
         }
-        (status, format!("{}\n", self.message())).into_response()
+        match self.blockers() {
+            Some(blockers) => (
+                status,
+                Json(BlockedRefusal {
+                    error: self.message(),
+                    blockers,
+                }),
+            )
+                .into_response(),
+            None => (status, format!("{}\n", self.message())).into_response(),
+        }
     }
 }
 
@@ -1525,9 +1642,9 @@ impl Projects {
             self.terminals
                 .claim(&worktree.root)
                 .map_err(|unclaimed| match unclaimed {
-                    Unclaimed::Open(count) => ProjectError::TerminalsOpen {
+                    Unclaimed::Open(terminals) => ProjectError::TerminalsOpen {
                         name: name.clone(),
-                        count,
+                        terminals,
                     },
                     Unclaimed::Stopping => ProjectError::ServerStopping,
                 })?;
@@ -1889,23 +2006,24 @@ impl Projects {
             stopping,
             open: still_open,
         } = holders.unwrap_or_default();
-        let name_of = |id: &CaudraId| {
-            leaving
+        let held_as = |id: CaudraId, state| HeldSession {
+            id,
+            name: leaving
                 .iter()
                 .map(Leaving::session)
-                .find(|session| session.id == *id)
-                .map_or_else(|| id.to_string(), session_name)
+                .find(|session| session.id == id)
+                .map(|session| session.title.clone())
+                .unwrap_or_default(),
+            state,
         };
-        let named_as = |ids: Vec<CaudraId>, state: &'static str| {
-            ids.into_iter()
-                .map(move |id| format!("{} {state}", name_of(&id)))
-        };
-        let mut open: Vec<String> = working
-            .iter()
-            .map(name_of)
-            .chain(named_as(stopping, STILL_STOPPING))
-            .chain(named_as(still_open, STILL_OPEN))
-            .collect();
+        let mut open: Vec<HeldSession> = [
+            (working, HeldState::Working),
+            (stopping, HeldState::Stopping),
+            (still_open, HeldState::Open),
+        ]
+        .into_iter()
+        .flat_map(|(ids, state)| ids.into_iter().map(move |id| held_as(id, state)))
+        .collect();
         let persistent = self.storage.for_class(StateClass::Persistent);
         let mut moves = Vec::with_capacity(leaving.len());
         let mut kept = Vec::new();
@@ -1923,7 +2041,11 @@ impl Projects {
                     Leaving::Moves(_, destination) => moves.push(LeasedMove { lease, destination }),
                     Leaving::Stays(_) | Leaving::Archives(_) => kept.push(lease),
                 },
-                Err(SessionError::SessionInUse { .. }) => open.push(session_name(session)),
+                Err(SessionError::SessionInUse { .. }) => open.push(HeldSession {
+                    id: session.id,
+                    name: session.title.clone(),
+                    state: HeldState::Elsewhere,
+                }),
                 Err(error) => return Err(error.into()),
             }
         }
@@ -1933,7 +2055,7 @@ impl Projects {
             Err(ProjectError::Held {
                 subject,
                 name: name.to_owned(),
-                sessions: named(&open),
+                holders: open,
             })
         }
     }
@@ -2216,7 +2338,7 @@ fn unchanged(
     worktree_id: &str,
     name: &str,
 ) -> Result<(), ProjectError> {
-    let changed = backend.git_in(root).changed_files().map_err(|error| {
+    let mut changed = backend.git_in(root).changed_files().map_err(|error| {
         if root.is_dir() {
             error.into()
         } else {
@@ -2226,27 +2348,34 @@ fn unchanged(
     if changed.is_empty() {
         Ok(())
     } else {
+        let more = changed.len().saturating_sub(NAMED);
+        changed.truncate(NAMED);
         Err(ProjectError::Dirty {
             name: name.to_owned(),
-            files: named(&changed),
+            files: changed,
+            more,
         })
     }
 }
 
-fn named(names: &[String]) -> String {
-    let named = names[..names.len().min(NAMED)].join(", ");
-    match names.len().saturating_sub(NAMED) {
+fn named<T: Display>(names: &[T], more: usize) -> String {
+    let named = names
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    match more {
         0 => named,
         more => format!("{named} and {more} more"),
     }
 }
 
-fn session_name(session: &ProjectSession) -> String {
-    if session.title.is_empty() {
-        session.id.to_string()
-    } else {
-        format!("\"{}\" ({})", session.title, session.id)
-    }
+/// The first [`NAMED`] holders, and how many more there are.
+fn held_names(holders: &[HeldSession]) -> String {
+    named(
+        &holders[..holders.len().min(NAMED)],
+        holders.len().saturating_sub(NAMED),
+    )
 }
 
 fn lossy<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
@@ -2293,6 +2422,7 @@ mod tests {
     use caudra_storage::worktrees;
     use caudra_storage::{StateDir, now_epoch};
     use caudra_terminal_host::bounded_process::{MAX_IN_FLIGHT, ProcessError, ProcessGroups};
+    use http::header::CONTENT_TYPE;
     use http::{Method, StatusCode};
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
@@ -2301,11 +2431,12 @@ mod tests {
 
     use super::{
         CHOOSE_DESTINATION, CLONE_ID, CLONE_PATH, CLONE_RUN_PATH, CLONE_THERE, Changing,
-        CloneProject, FOLDER_NAME, Failing, LISTING_MOVES_THEM, NAMED, NO_UPSTREAM,
-        NOT_A_DIRECTORY, NOT_EMPTY, NamedRemoteRef, PROJECT_PATH, PROJECT_WORKTREES_PATH,
-        PROJECTS_PATH, Project, ProjectError, Projects, SESSION_PATH, STILL_OPEN, STILL_STOPPING,
-        Step, Subject, TRACKS_ANOTHER, UPSTREAM_OPTION, WORKTREE_LIFETIME, WORKTREE_PATH, Worktree,
-        clone_into, named, path_id, repository_name, worktree_status,
+        CloneProject, FOLDER_NAME, Failing, HeldSession, HeldState, LISTING_MOVES_THEM, NAMED,
+        NO_UPSTREAM, NOT_A_DIRECTORY, NOT_EMPTY, NamedRemoteRef, PROJECT_PATH,
+        PROJECT_WORKTREES_PATH, PROJECTS_PATH, Project, ProjectError, Projects, SESSION_PATH,
+        STILL_OPEN, STILL_STOPPING, Step, Subject, TRACKS_ANOTHER, UPSTREAM_OPTION,
+        WORKTREE_LIFETIME, WORKTREE_PATH, Worktree, clone_into, path_id, repository_name,
+        worktree_status,
     };
     use crate::auth::LOCALHOST;
     use crate::grouped::{PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
@@ -2314,9 +2445,9 @@ mod tests {
     use crate::removals::{Holders, IdleClose};
     use crate::sessions::{ARCHIVED_FIELD, HostSessions};
     #[cfg(unix)]
-    use crate::terminal::{OpenRequest, TerminalId, TerminalRefusal, Terminals};
+    use crate::terminal::{OpenRequest, TERMINALS_PATH, TerminalId, TerminalRefusal, Terminals};
     use crate::test_server::{
-        Echo, FakeHost, Hosted, Stops, TestServer, UNFINISHED_BODY, projects_hosted_by,
+        Echo, FakeHost, Hosted, Reply, Stops, TestServer, UNFINISHED_BODY, projects_hosted_by,
         projects_of, self_path,
     };
     use crate::{DRAIN_BUDGET, Limits, RUNTIME_STOP_BUDGET, SERVE_LIMITS, ServeError, Server};
@@ -2423,6 +2554,19 @@ mod tests {
     const SESSIONS_FIELD: &str = "sessions";
     const PIN_ORDER_FIELD: &str = "pinOrder";
     const ARCHIVED_AT_FIELD: &str = "archivedAt";
+    const ERROR_FIELD: &str = "error";
+    const BLOCKERS_FIELD: &str = "blockers";
+    const KIND_FIELD: &str = "kind";
+    const NAME_FIELD: &str = "name";
+    const STATE_FIELD: &str = "state";
+    const SESSION_KIND: &str = "session";
+    const FILE_KIND: &str = "file";
+    #[cfg(unix)]
+    const TERMINAL_KIND: &str = "terminal";
+    const WORKING_STATE: &str = "working";
+    const ELSEWHERE_STATE: &str = "elsewhere";
+    const JSON_TYPE: &str = "application/json";
+    const TEXT_TYPE: &str = "text/plain; charset=utf-8";
     #[cfg(unix)]
     const NEXT_CURSOR_FIELD: &str = "nextCursor";
     #[cfg(unix)]
@@ -2704,6 +2848,14 @@ mod tests {
         }
     }
 
+    fn held(id: CaudraId, name: &str, state: HeldState) -> HeldSession {
+        HeldSession {
+            id,
+            name: name.to_owned(),
+            state,
+        }
+    }
+
     #[test]
     fn linked_worktrees_group_under_their_main_checkout_with_their_sessions() {
         let fixture = Fixture::new();
@@ -2845,7 +2997,7 @@ mod tests {
         let error = fixture.projects.remove(&created.id).unwrap_err();
 
         assert!(
-            matches!(&error, ProjectError::Dirty { files, .. } if *files == format!("{TRACKED}, {CHANGED}")),
+            matches!(&error, ProjectError::Dirty { files, more: 0, .. } if *files == [TRACKED, CHANGED]),
             "{error}"
         );
         assert_eq!(error.status(), StatusCode::CONFLICT);
@@ -2868,7 +3020,7 @@ mod tests {
         let error = fixture.projects.remove(&created.id).unwrap_err();
 
         assert!(
-            matches!(&error, ProjectError::Held { sessions, .. } if *sessions == format!("\"{TITLE}\" ({id})")),
+            matches!(&error, ProjectError::Held { holders, .. } if *holders == [held(id, TITLE, HeldState::Elsewhere)]),
             "{error}"
         );
         assert!(created.root.is_dir());
@@ -2925,12 +3077,12 @@ mod tests {
             .collect();
 
         let error = fixture.projects.remove(&created.id).unwrap_err();
-        for id in started {
+        for &id in &started {
             terminals.close(id).unwrap();
         }
 
         assert!(
-            matches!(&error, ProjectError::TerminalsOpen { count, .. } if *count == starts.len()),
+            matches!(&error, ProjectError::TerminalsOpen { terminals, .. } if *terminals == started),
             "{error}"
         );
         assert!(error.to_string().ends_with(counted), "{error}");
@@ -3036,7 +3188,12 @@ mod tests {
         });
 
         match (&started, &removed) {
-            (Ok(id), Err(ProjectError::TerminalsOpen { count: 1, .. })) => {
+            (
+                Ok(id),
+                Err(ProjectError::TerminalsOpen {
+                    terminals: open, ..
+                }),
+            ) if *open == [*id] => {
                 assert!(created.root.is_dir(), "{REMOVED_UNDER_A_TERMINAL}");
                 terminals.close(*id).unwrap();
             }
@@ -3393,7 +3550,7 @@ mod tests {
 
         if open {
             assert!(
-                matches!(&removed, Err(ProjectError::Held { sessions, .. }) if sessions.contains(&id.to_string())),
+                matches!(&removed, Err(ProjectError::Held { holders, .. }) if *holders == [held(id, TITLE, HeldState::Elsewhere)]),
                 "{removed:?}"
             );
             assert!(created.root.is_dir());
@@ -3435,9 +3592,9 @@ mod tests {
 
         let error = fixture.projects.remove(&created.id).unwrap_err();
 
-        let expected = saved.map_or_else(|| id.to_string(), |title| format!("\"{title}\" ({id})"));
+        let expected = held(id, saved.unwrap_or_default(), HeldState::Working);
         assert!(
-            matches!(&error, ProjectError::Held { sessions, .. } if *sessions == expected),
+            matches!(&error, ProjectError::Held { holders, .. } if *holders == [expected]),
             "{error}"
         );
         assert_eq!(error.status(), StatusCode::CONFLICT);
@@ -3512,16 +3669,16 @@ mod tests {
     /// busy, though the host's answer saying so came too late, still
     /// stopping, or still open when the host could not say. Any answer but
     /// closed holds the worktree, one naming no session included.
-    #[test_case(Some(TITLE), |id| IdleClose::StillClosing(Holders { stopping: vec![id], ..Holders::default() }), Some(STILL_STOPPING) ; "still_stopping")]
-    #[test_case(None, |id| IdleClose::StillClosing(Holders { stopping: vec![id], ..Holders::default() }), Some(STILL_STOPPING) ; "unsaved_still_stopping")]
-    #[test_case(Some(TITLE), |id| IdleClose::StillClosing(Holders { working: vec![id], ..Holders::default() }), None ; "busy_said_too_late")]
-    #[test_case(Some(TITLE), |id| IdleClose::StillClosing(Holders::open(vec![id])), Some(STILL_OPEN) ; "unsaid")]
-    #[test_case(Some(TITLE), |_| IdleClose::StillClosing(Holders::default()), Some(STILL_OPEN) ; "still_closing_naming_none")]
-    #[test_case(Some(TITLE), |_| IdleClose::Busy(Holders::default()), Some(STILL_OPEN) ; "busy_naming_none")]
+    #[test_case(Some(TITLE), |id| IdleClose::StillClosing(Holders { stopping: vec![id], ..Holders::default() }), HeldState::Stopping ; "still_stopping")]
+    #[test_case(None, |id| IdleClose::StillClosing(Holders { stopping: vec![id], ..Holders::default() }), HeldState::Stopping ; "unsaved_still_stopping")]
+    #[test_case(Some(TITLE), |id| IdleClose::StillClosing(Holders { working: vec![id], ..Holders::default() }), HeldState::Working ; "busy_said_too_late")]
+    #[test_case(Some(TITLE), |id| IdleClose::StillClosing(Holders::open(vec![id])), HeldState::Open ; "unsaid")]
+    #[test_case(Some(TITLE), |_| IdleClose::StillClosing(Holders::default()), HeldState::Open ; "still_closing_naming_none")]
+    #[test_case(Some(TITLE), |_| IdleClose::Busy(Holders::default()), HeldState::Open ; "busy_naming_none")]
     fn a_session_still_there_once_the_wait_runs_out_keeps_the_worktree(
         saved: Option<&str>,
         answer: fn(CaudraId) -> IdleClose,
-        said: Option<&str>,
+        state: HeldState,
     ) {
         let fixture = Fixture::new();
         let main = fixture.repository(MAIN);
@@ -3534,10 +3691,9 @@ mod tests {
 
         let error = fixture.projects.remove(&created.id).unwrap_err();
 
-        let named = saved.map_or_else(|| id.to_string(), |title| format!("\"{title}\" ({id})"));
-        let expected = said.map_or_else(|| named.clone(), |said| format!("{named} {said}"));
+        let expected = held(id, saved.unwrap_or_default(), state);
         assert!(
-            matches!(&error, ProjectError::Held { sessions, .. } if *sessions == expected),
+            matches!(&error, ProjectError::Held { holders, .. } if *holders == [expected]),
             "{error}"
         );
         assert_eq!(error.status(), StatusCode::CONFLICT);
@@ -3565,11 +3721,10 @@ mod tests {
         fixture.host.hosts_none();
         fixture.projects.remove(&created.id).unwrap();
 
-        let named = saved.map_or_else(|| id.to_string(), |title| format!("\"{title}\" ({id})"));
-        let expected = format!("{named} {STILL_STOPPING}");
+        let expected = held(id, saved.unwrap_or_default(), HeldState::Stopping);
         for error in refusals {
             assert!(
-                matches!(&error, ProjectError::Held { sessions, .. } if *sessions == expected),
+                matches!(&error, ProjectError::Held { holders, .. } if *holders == [expected.clone()]),
                 "{error}"
             );
         }
@@ -3592,9 +3747,9 @@ mod tests {
 
         let error = fixture.projects.remove(&created.id).unwrap_err();
 
-        let expected = format!("\"{OTHER_TITLE}\" ({busy})");
+        let expected = held(busy, OTHER_TITLE, HeldState::Working);
         assert!(
-            matches!(&error, ProjectError::Held { sessions, .. } if *sessions == expected),
+            matches!(&error, ProjectError::Held { holders, .. } if *holders == [expected]),
             "{error}"
         );
         assert!(fixture.host.closed().is_empty(), "{CLOSED_BUSY}");
@@ -3622,7 +3777,7 @@ mod tests {
         let error = fixture.projects.remove(&created.id).unwrap_err();
 
         assert!(
-            matches!(&error, ProjectError::Dirty { files, .. } if files == CHANGED),
+            matches!(&error, ProjectError::Dirty { files, more: 0, .. } if *files == [CHANGED]),
             "{error}"
         );
         assert!(created.root.join(CHANGED).exists());
@@ -3750,12 +3905,55 @@ mod tests {
         );
     }
 
-    #[test_case(2, "f0, f1" ; "all_named")]
-    #[test_case(NAMED + 2, "f0, f1, f2, f3, f4, f5, f6, f7, f8, f9 and 2 more" ; "rest_counted")]
-    fn a_refusal_names_the_first_changed_files_and_counts_the_rest(count: usize, expected: &str) {
-        let changed: Vec<String> = (0..count).map(|index| format!("f{index}")).collect();
+    #[test_case(2, "f00, f01" ; "all_named")]
+    #[test_case(NAMED + 2, "f00, f01, f02, f03, f04, f05, f06, f07, f08, f09 and 2 more" ; "rest_counted")]
+    fn a_refusal_names_the_first_changed_files_and_counts_the_rest(count: usize, named: &str) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let changed: Vec<String> = (0..count).map(|index| format!("f{index:02}")).collect();
+        for file in &changed {
+            fs::write(created.root.join(file), TITLE).unwrap();
+        }
 
-        assert_eq!(named(&changed), expected);
+        let error = fixture.projects.remove(&created.id).unwrap_err();
+
+        assert!(
+            matches!(
+                &error,
+                ProjectError::Dirty { files, more, .. }
+                    if *files == changed[..count.min(NAMED)] && *more == count.saturating_sub(NAMED)
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "worktree {BRANCH} has uncommitted changes: {named}. Commit, stash or discard them first"
+            )
+        );
+    }
+
+    #[test]
+    fn a_held_refusal_says_what_each_session_is_doing() {
+        let [working, stopping, open, elsewhere] = [(); 4].map(|()| CaudraId::generate());
+        let error = ProjectError::Held {
+            subject: Subject::Worktree,
+            name: BRANCH.to_owned(),
+            holders: vec![
+                held(working, TITLE, HeldState::Working),
+                held(stopping, "", HeldState::Stopping),
+                held(open, OTHER_TITLE, HeldState::Open),
+                held(elsewhere, PLAIN, HeldState::Elsewhere),
+            ],
+        };
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "worktree {BRANCH} has a session open: \"{TITLE}\" ({working}), {stopping} {STILL_STOPPING}, \"{OTHER_TITLE}\" ({open}) {STILL_OPEN}, \"{PLAIN}\" ({elsewhere}). Let the turns finish, or close the sessions, first"
+            )
+        );
     }
 
     #[cfg(unix)]
@@ -3791,7 +3989,10 @@ mod tests {
         let error = fixture.projects.remove(&created.id).unwrap_err();
 
         let message = error.message();
-        assert!(matches!(error, ProjectError::Held { .. }), "{message}");
+        assert!(
+            matches!(&error, ProjectError::Held { holders, .. } if holders.len() == NAMED + 2),
+            "{message}"
+        );
         assert_eq!(
             message.matches(SHOWN_EVIL_TITLE).count(),
             NAMED,
@@ -4282,11 +4483,14 @@ mod tests {
         let main = fixture.repository(MAIN);
         let id = fixture.session_in(&main);
         let idle = fixture.session_in(&main);
-        let _elsewhere = if hosted {
+        let (_elsewhere, state) = if hosted {
             fixture.hosting(id, &main, true, true);
-            None
+            (None, HeldState::Working)
         } else {
-            Some(SessionLease::acquire(&fixture.state_dir, id).unwrap())
+            (
+                Some(SessionLease::acquire(&fixture.state_dir, id).unwrap()),
+                HeldState::Elsewhere,
+            )
         };
 
         let error = fixture
@@ -4297,8 +4501,8 @@ mod tests {
         assert!(
             matches!(
                 &error,
-                ProjectError::Held { subject: Subject::Project, sessions, .. }
-                    if *sessions == format!("\"{TITLE}\" ({id})")
+                ProjectError::Held { subject: Subject::Project, holders, .. }
+                    if *holders == [held(id, TITLE, state)]
             ),
             "{error}"
         );
@@ -4502,14 +4706,174 @@ mod tests {
         path: &str,
         body: Option<Value>,
     ) -> (StatusCode, String) {
-        let reply = server.send(method, &self_path(path), |request| {
+        let reply = signed_in_reply(server, method, path, body);
+        (reply.status, reply.body)
+    }
+
+    fn signed_in_reply(
+        server: &TestServer,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Reply {
+        server.send(method, &self_path(path), |request| {
             let request = request.bearer_auth(server.server.secret().expose());
             match body {
                 Some(body) => request.json(&body),
                 None => request,
             }
+        })
+    }
+
+    /// Starts a server listing a repository with a linked worktree, has
+    /// `block` keep that worktree, and asks the server to remove it.
+    fn removal_over_the_api<T>(
+        block: impl FnOnce(&StateDir, &FakeHost, &Projects, &Path) -> T,
+    ) -> (TestServer, Reply, T) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        let host = Arc::new(FakeHost::default());
+        let mut blocked = None;
+        let server = TestServer::start_with_projects(SERVE_LIMITS, |state_dir| {
+            let projects = projects_hosted_by(state_dir, Arc::clone(&host));
+            projects.add(&main).unwrap();
+            blocked = Some(block(state_dir, &host, &projects, &linked));
+            projects
         });
-        (reply.status, reply.body)
+        let worktree = WORKTREE_PATH.replace("{id}", &path_id(&linked));
+        let reply = signed_in_reply(&server, Method::DELETE, &worktree, None);
+        (server, reply, blocked.unwrap())
+    }
+
+    /// `reply` refuses as `refusal` does, as JSON naming `blockers`.
+    fn assert_blocked(reply: &Reply, refusal: &ProjectError, blockers: &Value) {
+        assert_eq!(reply.status, refusal.status(), "{}", reply.body);
+        assert_eq!(reply.headers[CONTENT_TYPE], JSON_TYPE, "{}", reply.body);
+        let body: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(
+            body,
+            json!({ ERROR_FIELD: refusal.message(), BLOCKERS_FIELD: blockers })
+        );
+    }
+
+    #[test_case(true, WORKING_STATE ; "working_on_the_server")]
+    #[test_case(false, ELSEWHERE_STATE ; "open_elsewhere")]
+    fn a_removal_held_by_a_session_names_it_as_json_over_the_api(hosted: bool, said: &str) {
+        let (_server, reply, (id, _lease)) =
+            removal_over_the_api(|state_dir, host, _, worktree| {
+                let id = save_session(state_dir, worktree, TITLE);
+                let lease = SessionLease::acquire(state_dir, id).unwrap();
+                if !hosted {
+                    return (id, Some(lease));
+                }
+                host.hosts(Hosted {
+                    open: open_in(id, worktree),
+                    busy: true,
+                    stopping: false,
+                    _lease: Some(lease),
+                });
+                (id, None)
+            });
+
+        let state = if hosted {
+            HeldState::Working
+        } else {
+            HeldState::Elsewhere
+        };
+        let refusal = ProjectError::Held {
+            subject: Subject::Worktree,
+            name: BRANCH.to_owned(),
+            holders: vec![held(id, TITLE, state)],
+        };
+        assert_blocked(
+            &reply,
+            &refusal,
+            &json!([{ KIND_FIELD: SESSION_KIND, ID_FIELD: id.to_string(), NAME_FIELD: TITLE, STATE_FIELD: said }]),
+        );
+    }
+
+    #[test]
+    fn a_dirty_removal_names_its_changed_files_as_json_over_the_api() {
+        let (_server, reply, ()) = removal_over_the_api(|_, _, _, worktree| {
+            fs::write(worktree.join(CHANGED), TITLE).unwrap();
+        });
+
+        let refusal = ProjectError::Dirty {
+            name: BRANCH.to_owned(),
+            files: vec![CHANGED.to_owned()],
+            more: 0,
+        };
+        assert_blocked(
+            &reply,
+            &refusal,
+            &json!([{ KIND_FIELD: FILE_KIND, PATH_FIELD: CHANGED }]),
+        );
+    }
+
+    /// Each terminal is named by the id the terminal list gives it.
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_held_by_terminals_names_them_as_json_over_the_api() {
+        let (server, reply, (terminals, started)) =
+            removal_over_the_api(|_, _, projects, worktree| {
+                let terminals = projects.terminals();
+                let nested = worktree.join(NESTED);
+                fs::create_dir(&nested).unwrap();
+                let started: Vec<TerminalId> = [worktree, nested.as_path()]
+                    .into_iter()
+                    .map(|cwd| open_terminal(&terminals, cwd).unwrap())
+                    .collect();
+                (terminals, started)
+            });
+        let (status, listing) = signed_in(&server, Method::GET, TERMINALS_PATH, None);
+        for &id in &started {
+            terminals.close(id).unwrap();
+        }
+
+        assert_eq!(status, StatusCode::OK, "{listing}");
+        let mut listed: Vec<u64> = serde_json::from_str::<Value>(&listing)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|terminal| terminal[ID_FIELD].as_u64().unwrap())
+            .collect();
+        listed.sort_unstable();
+        let refusal = ProjectError::TerminalsOpen {
+            name: BRANCH.to_owned(),
+            terminals: started,
+        };
+        let blockers: Vec<Value> = listed
+            .into_iter()
+            .map(|id| json!({ KIND_FIELD: TERMINAL_KIND, ID_FIELD: id }))
+            .collect();
+        assert_blocked(&reply, &refusal, &Value::from(blockers));
+    }
+
+    #[test]
+    fn a_refusal_naming_no_blockers_stays_plain_text_over_the_api() {
+        let server = TestServer::start();
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let (status, body) = signed_in(
+            &server,
+            Method::POST,
+            PROJECTS_PATH,
+            Some(json!({ PATH_FIELD: main })),
+        );
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+
+        let worktree = WORKTREE_PATH.replace("{id}", &path_id(&main));
+        let reply = signed_in_reply(&server, Method::DELETE, &worktree, None);
+
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+        assert_eq!(reply.headers[CONTENT_TYPE], TEXT_TYPE);
+        assert_eq!(
+            reply.body,
+            format!("{}\n", ProjectError::MainCheckout(main).message())
+        );
     }
 
     #[test_case(C1_BRANCH ; "control_outside_ascii")]

@@ -1,5 +1,7 @@
+import { z } from "zod"
+
 import { isWorktreeTab, type CenterTab } from "@/center/model"
-import { signedIn } from "@/lib/api"
+import { Refused, signedIn } from "@/lib/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
 import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
 import { baseName } from "@/lib/paths"
@@ -207,6 +209,23 @@ export function goneTabs(
     const cwd = cwdOf(tab.session)
     return cwd !== undefined && projects.some((project) => project.instance === tab.instance && inProject(project, cwd))
   }
+}
+
+const blockerSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("session"), id: z.string(), name: z.string(), state: z.enum(["working", "stopping", "open", "elsewhere"]) }),
+  z.object({ kind: z.literal("file"), path: z.string() }),
+  z.object({ kind: z.literal("terminal"), id: z.number() }),
+])
+
+/** What keeps a removal from going ahead, as a refusal names it. */
+export type Blocker = z.infer<typeof blockerSchema>
+
+const blockedSchema = z.object({ blockers: z.array(blockerSchema) })
+
+/** The blockers a refusal names, none for any other error. */
+export function blockersOf(error: unknown): Blocker[] {
+  if (!(error instanceof Refused)) return []
+  return blockedSchema.safeParse(error.details).data?.blockers ?? []
 }
 
 export interface ProjectsApi {

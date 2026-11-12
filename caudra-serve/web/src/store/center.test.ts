@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 
 import { CENTER_LAYOUT_KEY, CENTER_LAYOUTS_KEY, chatTab, chatTabId, DEFAULT_LAYOUT, FIRST_CHAT_TAB, focusedSession, groupOrder, tabId, worktreeKey, type CenterTab } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
+import type { Project } from "@/projects/api"
 import { createAppStore, terminalTab, type TokenStorage } from "@/store"
 import { GROUP_KEY } from "@/store/sessions"
 import type { OpenTarget } from "@/terminal/open"
@@ -262,4 +263,74 @@ test("a scope its machine no longer lists loses its tabs, and every project's ke
 
   expect(everyProject).toEqual([FIRST_CHAT_TAB, tabId(PAGE)])
   expect(tabsOf(page)).not.toContain(tabId(TERMINAL))
+})
+
+const REPOSITORY: Project = {
+  id: "work",
+  root: "/work",
+  name: "work",
+  sessions: [],
+  worktrees: [
+    { id: "main", root: "/work", branch: "main", main: true, sessions: [] },
+    { id: "app", root: APP.root, branch: "app", main: false, sessions: [] },
+    { id: "site", root: SITE.root, branch: "site", main: false, sessions: [] },
+  ],
+}
+const SITE_TERMINAL = { kind: "terminal", id: 9, node: SELF_NODE } as const
+const NODE_TERMINAL = { ...TERMINAL, node: SELF_NODE }
+const focusedTab = (page: ReturnType<typeof store>) => {
+  const { center } = page.getState()
+  return center.groups[center.activeGroup]!.active
+}
+const scopeOf = (page: ReturnType<typeof store>) => page.getState().group?.sessions ?? null
+
+function listed() {
+  const page = store(memoryStorage())
+  page.getState().hearProjects(SELF_NODE, [REPOSITORY])
+  return page
+}
+
+test("revealing a tab the shown layout holds focuses it there", () => {
+  const page = listed()
+  page.getState().pickProject(APP)
+  page.getState().openCenterTab(TERMINAL)
+  page.getState().focusCenterTab(FIRST_CHAT_TAB)
+
+  page.getState().revealCenterTab(NODE_TERMINAL, SITE.root)
+
+  expect(scopeOf(page)).toBe(APP.sessions)
+  expect(focusedTab(page)).toBe(tabId(TERMINAL))
+})
+
+test("revealing a tab a layout put aside holds shows that layout's scope, the one shown last of several", () => {
+  const page = listed()
+  page.getState().pickProject(SITE)
+  page.getState().openCenterTab(TERMINAL)
+  page.getState().pickProject(APP)
+  page.getState().openCenterTab(TERMINAL)
+  page.getState().pickProject(null)
+
+  page.getState().revealCenterTab(NODE_TERMINAL)
+
+  expect(scopeOf(page)).toBe(APP.sessions)
+  expect(focusedTab(page)).toBe(tabId(TERMINAL))
+})
+
+test("revealing a tab no layout holds picks the row that holds its directory and opens it there", () => {
+  const page = listed()
+  page.getState().pickProject(APP)
+
+  page.getState().revealCenterTab(SITE_TERMINAL, `${SITE.root}/src`)
+
+  expect(scopeOf(page)).toBe(SITE.sessions)
+  expect(focusedTab(page)).toBe(tabId(SITE_TERMINAL))
+})
+
+test("revealing a tab no layout holds while every project shows opens it in place", () => {
+  const page = listed()
+
+  page.getState().revealCenterTab(SITE_TERMINAL, SITE.root)
+
+  expect(scopeOf(page)).toBeNull()
+  expect(focusedTab(page)).toBe(tabId(SITE_TERMINAL))
 })

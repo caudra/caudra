@@ -1,6 +1,7 @@
 import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
 import { TerminalGone } from "@/terminal/link"
 import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
+import { baseName } from "@/lib/paths"
 import type { FileRef } from "@/terminal/file-links"
 import { openNoticeSchema, type OpenNotice } from "@/terminal/open"
 
@@ -14,6 +15,11 @@ export interface TerminalInfo {
   exited: boolean
   /** The node that runs it, the server's own when absent. */
   node?: NodeId
+}
+
+/** What a terminal's tab is named: its command, else its directory's name. */
+export function terminalLabel({ cwd, command }: Pick<TerminalInfo, "cwd" | "command">): string {
+  return command ?? baseName(cwd)
 }
 
 /** A terminal's size in cells, and in CSS pixels as its renderer measured
