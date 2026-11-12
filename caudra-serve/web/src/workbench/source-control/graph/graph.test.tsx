@@ -354,26 +354,47 @@ test(`a commit missing from the graph's source stops the search after ${MAX_SEEK
   expect(sources(client)).toEqual(new Set([AUTO_SOURCE.source]))
 })
 
+const cards = () => [...document.querySelectorAll<HTMLElement>('[data-slot="hover-card-content"]')]
+const hoverRow = (name: string) => act(async () => {
+  row(name).dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }))
+  jest.advanceTimersByTime(HOVER_DELAY_MS)
+})
+const cardButton = (label: string) => [...cards()[0]!.querySelectorAll("button")].find(button => button.textContent === label)!
+
+test.each([
+  ["View Commit in its hover card", async () => { await hoverRow(MERGE); await act(async () => cardButton("View Commit").click()) }],
+  ["the short hash in its hover card", async () => { await hoverRow(MERGE); await act(async () => cardButton("c2").click()) }],
+  ["a double-click on its row", async () => { await act(async () => { row(MERGE).dispatchEvent(new MouseEvent("dblclick", { bubbles: true })) }) }],
+])("%s opens the commit in a tab", async (_name, open) => {
+  jest.useFakeTimers()
+  try {
+    const { store } = await mount()
+    await open()
+
+    const commit = { kind: "commit" as const, ...WORKTREE, id: "c2" }
+    expect(store.getState().center.tabs[tabId(commit)]).toEqual(commit)
+    expect(cards()).toEqual([])
+  } finally {
+    jest.useRealTimers()
+  }
+})
+
 test("one commit's hover card shows at a time, and leaving the graph or the window closes it", async () => {
   jest.useFakeTimers()
   try {
     await mount()
-    const cards = () => [...document.querySelectorAll<HTMLElement>('[data-slot="hover-card-content"]')].map(card => card.textContent)
-    const hover = (name: string) => act(async () => {
-      row(name).dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }))
-      jest.advanceTimersByTime(HOVER_DELAY_MS)
-    })
+    const texts = () => cards().map(card => card.textContent)
 
-    await hover(MERGE)
-    expect(cards()).toEqual([expect.stringContaining(MERGE)])
-    await hover("feature work")
-    expect(cards()).toEqual([expect.stringContaining("feature work")])
+    await hoverRow(MERGE)
+    expect(texts()).toEqual([expect.stringContaining(MERGE)])
+    await hoverRow(FEATURE_WORK)
+    expect(texts()).toEqual([expect.stringContaining(FEATURE_WORK)])
 
     const list = row(MERGE).closest<HTMLElement>(".overflow-auto")!
     await act(async () => { list.dispatchEvent(new PointerEvent("pointerout", { bubbles: true, pointerType: "mouse", relatedTarget: document.body })) })
     expect(cards()).toEqual([])
 
-    await hover(MERGE)
+    await hoverRow(MERGE)
     expect(cards()).toHaveLength(1)
     await act(async () => { window.dispatchEvent(new Event("blur")) })
     expect(cards()).toEqual([])

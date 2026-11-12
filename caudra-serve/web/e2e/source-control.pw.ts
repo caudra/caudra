@@ -353,7 +353,16 @@ test("a commit opens in a tab of its own, with every file's diff, its parents an
   await (await popup).close()
 
   await header.getByRole("button", { name: /^Open parent / }).click()
-  await expect(page.getByTestId("commit-tab").filter({ hasText: MERGE })).toHaveAttribute("aria-selected", "true")
+  await expect(mergeTab).toHaveAttribute("aria-selected", "true")
+  if (!info.project.use.isMobile) {
+    await sidebarRow(TWO_FILES).hover()
+    const card = page.locator('[data-slot="hover-card-content"]').filter({ hasText: TWO_FILES })
+    await card.screenshot({ path: info.outputPath("hover-card.png") })
+    await card.getByRole("button", { name: "View Commit", exact: true }).click()
+    await expect(commitTab).toHaveAttribute("aria-selected", "true")
+    await expect(card).toHaveCount(0)
+    await followed(TWO_FILES, MERGE)
+  }
   expect(errors).toEqual([])
 })
 

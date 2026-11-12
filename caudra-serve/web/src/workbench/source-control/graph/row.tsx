@@ -1,6 +1,6 @@
 import { useState, type MouseEvent, type ReactNode, type SyntheticEvent } from "react"
 import { cn } from "cn"
-import { CloudIcon, CopyIcon, FileIcon, GitBranchIcon, TagIcon } from "lucide-react"
+import { CloudIcon, CopyIcon, FileIcon, GitBranchIcon, GitCommitHorizontalIcon, TagIcon } from "lucide-react"
 
 import { FileTypeIcon } from "@/components/file-icon"
 import { Button } from "@/components/ui/button"
@@ -28,6 +28,8 @@ import { paint, ROW_HEIGHT, type GraphPath, type RowGraph } from "./lanes"
 import type { GraphItem } from "./use-graph"
 
 const HOVER_DELAY = 500
+const VIEW_COMMIT = "View Commit"
+const CARD_ACTION = "inline-flex items-center gap-1 rounded px-1 hover:bg-accent"
 const DASH = "2 2"
 export const GRAPH_ROW = "flex items-center gap-1.5 pr-2 text-[13px] [--graph-halo:var(--background)] hover:bg-accent hover:[--graph-halo:var(--accent)]"
 /** `GRAPH_ROW`'s `gap-1.5`, in pixels. */
@@ -138,13 +140,15 @@ export function inHoverCard(target: EventTarget | null): boolean {
 }
 
 /** A commit, or the incoming or outgoing changes, on the graph. A commit
- * shows its details on hover and its commands on right-click. */
+ * shows its details on hover and its commands on right-click, and opens in
+ * a commit tab on a double-click. */
 export function CommitRow({ item: { row, commit }, graph, label, expanded, current, toggle, detail, loadDetail, actions, card, setCard }: CommitRowProps) {
   const color = paint(row.color)
   const summary = commit?.summary ?? label
+  const view = actions && (() => { setCard?.(false); actions.view() })
   const line = <div role="treeitem" aria-level={1} aria-expanded={expanded} aria-current={current || undefined} aria-label={summary} tabIndex={toggle ? 0 : -1} data-commit={commit?.id}
     className={cn(TREE_ROW, current ? CURRENT_ROW : expanded && "bg-accent/60")}
-    onClick={toggle} onKeyDown={event => { if (toggle && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); toggle() } }}>
+    onClick={toggle} onDoubleClick={view} onKeyDown={event => { if (toggle && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); toggle() } }}>
     <Lanes {...graph} />
     {commit ? <span className="flex min-w-0 flex-1 items-center gap-1.5">
       <Summary refs={commit.refs}>{summary}</Summary>
@@ -161,9 +165,10 @@ export function CommitRow({ item: { row, commit }, graph, label, expanded, curre
         <p className="text-muted-foreground"><span className="text-foreground">{commit.author}</span> &lt;{commit.email}&gt;</p>
         <p className="text-muted-foreground">{relativeTime(commit.committed)} ({new Date(commit.committed * 1000).toLocaleString()})</p>
         {commit.refs.length > 0 && <div className="flex flex-wrap gap-1">{commit.refs.map(ref => <Badge key={`${ref.kind}:${ref.name}`} reference={ref} color={color} />)}</div>}
-        <p className="flex items-center gap-2">
-          <code>{commit.id.slice(0, SHORT_HASH)}</code>
-          <button className="inline-flex items-center gap-1 rounded px-1 hover:bg-accent" onClick={actions.copyId}><CopyIcon className="size-3" />Copy</button>
+        <p className="flex flex-wrap items-center gap-2">
+          <button className="rounded hover:underline" title={VIEW_COMMIT} onClick={view}><code>{commit.id.slice(0, SHORT_HASH)}</code></button>
+          <button className={CARD_ACTION} onClick={actions.copyId}><CopyIcon className="size-3" />Copy</button>
+          <button className={CARD_ACTION} onClick={view}><GitCommitHorizontalIcon className="size-3" />{VIEW_COMMIT}</button>
           {detail && <span className="ml-auto text-muted-foreground">{detail.files.length} {detail.files.length === 1 ? "file" : "files"}, <span className="text-(--git-added)">+{sum(detail, "additions")}</span> <span className="text-destructive">−{sum(detail, "deletions")}</span></span>}
         </p>
       </HoverCardContent>
