@@ -71,8 +71,10 @@ class EditorSurface implements Surface<Picture> {
   }
 
   reveal(row: number) {
-    const { view } = this
-    view.dispatch({ effects: EditorView.scrollIntoView(view.state.doc.line(foldRows(view.state).line(row) + 1).from, { y: "center" }) })
+    const { view, scroller } = this
+    const block = view.lineBlockAt(view.state.doc.line(foldRows(view.state).line(row) + 1).from)
+    const documentTop = view.documentTop - scroller.getBoundingClientRect().top + scroller.scrollTop
+    scroller.scrollTop = documentTop + block.top + block.height / 2 - scroller.clientHeight / 2
   }
 
   lineHeight() { return this.view.defaultLineHeight }
@@ -100,5 +102,5 @@ const theme = EditorView.theme({
 })
 
 /** A scaled-down view of the file beside the editor, without the lines folds hide: a click
- * anywhere shows that line, and dragging its slider or scrolling over it scrolls the editor. */
+ * anywhere shows that line, and dragging from anywhere or scrolling over it scrolls the editor. */
 export const minimap: Extension = [ViewPlugin.fromClass(Minimap), theme]

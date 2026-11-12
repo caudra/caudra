@@ -29,7 +29,7 @@ export interface Surface<T> {
   requestMeasure(request: MeasureRequest<Measured<T> | null>): void
   read(): Reading<T> | null
   paint(context: CanvasRenderingContext2D, canvas: Canvas, data: T): void
-  /** Shows 0-based row `row` of the viewport's rows. */
+  /** Scrolls 0-based row `row` of the viewport's rows to the middle before it returns. */
   reveal(row: number): void
   lineHeight(): number
 }
@@ -98,7 +98,7 @@ export function paintLine(context: CanvasRenderingContext2D, doc: Text, number: 
 }
 
 /** A minimap's canvas and slider over `surface`: a click anywhere shows that row, and dragging
- * the slider or scrolling over the map scrolls the surface. */
+ * from anywhere or scrolling over the map scrolls the surface. */
 export class MinimapFrame<T> {
   readonly surface: Surface<T>
   readonly root = document.createElement("div")
@@ -188,9 +188,10 @@ export class MinimapFrame<T> {
   pointerDown = (event: PointerEvent) => {
     if (event.button !== 0 || !this.placed) return
     event.preventDefault()
-    if (event.target !== this.slider) return this.revealAt(event.clientY, this.placed)
+    const onSlider = event.target === this.slider
+    if (!onSlider) this.revealAt(event.clientY, this.placed)
     this.root.setPointerCapture(event.pointerId)
-    this.drag = { pointer: event.pointerId, startY: event.clientY, startScroll: this.surface.scroller.scrollTop, layout: this.placed, moved: false }
+    this.drag = { pointer: event.pointerId, startY: event.clientY, startScroll: this.surface.scroller.scrollTop, layout: this.placed, moved: !onSlider }
     this.slider.classList.add(DRAGGING)
   }
 
