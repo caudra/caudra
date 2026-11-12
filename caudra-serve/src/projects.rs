@@ -1147,9 +1147,7 @@ impl Projects {
             .ok_or(ProjectError::NotARepository(project.root))
     }
 
-    /// Creates a worktree of the project's repository on `branch`, named for
-    /// it when `None`, starting at `base`, `HEAD` when `None`, then moves
-    /// the sessions left in its removed worktrees back out.
+    #[cfg(test)]
     pub(crate) fn create(
         &self,
         project_id: &str,
@@ -1160,8 +1158,10 @@ impl Projects {
             .map(|checkout| checkout.worktree)
     }
 
-    /// [`Self::create`], the branch tracking `upstream` when there is one. A
-    /// branch a linked worktree has checked out already answers that
+    /// Creates a worktree of the project's repository on `branch`, named for
+    /// it when `None`, starting at `base`, `HEAD` when `None`, the branch
+    /// tracking `upstream` when there is one, then moves the sessions left in
+    /// its removed worktrees back out. A branch a linked worktree has checked out already answers that
     /// worktree, fast-forwarded to `upstream` where it can be. A branch the
     /// main checkout has is refused. A branch that existed keeps what it tracks,
     /// so `upstream` must be that already.
