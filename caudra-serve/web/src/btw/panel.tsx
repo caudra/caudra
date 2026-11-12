@@ -156,7 +156,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
       data-testid="btw-panel"
       className={`fixed z-40 flex flex-col bg-popover text-sm text-popover-foreground shadow-lg duration-200 animate-in fade-in-0 ${
         phone
-          ? "inset-x-0 bottom-0 max-h-[85dvh] rounded-t-xl border-t pb-[env(safe-area-inset-bottom)] slide-in-from-bottom-10"
+          ? "bottom-sheet inset-x-0 rounded-t-xl border-t pb-[env(safe-area-inset-bottom)] slide-in-from-bottom-10"
           : "inset-y-0 right-0 w-full max-w-lg border-l slide-in-from-right-10"
       }`}
       onKeyDown={(event) => {

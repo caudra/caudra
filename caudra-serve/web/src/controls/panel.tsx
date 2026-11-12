@@ -24,6 +24,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { useClickOutside } from "@/hooks/use-click-outside"
 import { usePhoneLayout } from "@/hooks/use-mobile"
+import { hideKeyboard } from "@/lib/soft-keyboard"
 import { chatOpenFor, controlsOf, sessionFeatures, useApp } from "@/store"
 
 export const AUTOPILOT_STOPPED_TEXT = "Autopilot stopped."
@@ -288,6 +289,7 @@ export default function ControlsPanel({ sessionId, close }: { sessionId: string;
   const titleId = useId()
   const panel = useRef<HTMLElement>(null)
   useClickOutside(panel, close)
+  useEffect(hideKeyboard, [])
   const has = (feature: string) => features.includes(feature)
   return (
     <aside
@@ -298,7 +300,7 @@ export default function ControlsPanel({ sessionId, close }: { sessionId: string;
       data-testid="controls-panel"
       className={`fixed z-40 flex flex-col bg-popover text-sm text-popover-foreground shadow-lg duration-200 animate-in fade-in-0 ${
         phone
-          ? "inset-x-0 bottom-0 max-h-[85dvh] rounded-t-xl border-t pb-[env(safe-area-inset-bottom)] slide-in-from-bottom-10"
+          ? "bottom-sheet inset-x-0 rounded-t-xl border-t pb-[env(safe-area-inset-bottom)] slide-in-from-bottom-10"
           : "inset-y-0 right-0 w-full max-w-lg border-l slide-in-from-right-10"
       }`}
       onKeyDown={(event) => {
