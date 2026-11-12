@@ -31,7 +31,6 @@ import { useMediaCwd } from "@/media/context"
 import { markdownImagePath } from "@/media/model"
 import { ImageThumbnail } from "@/media/row"
 import { MediaResolver, RemoteImage, RemoteVideo } from "@/media/remote"
-import "@/chat/markdown.css"
 
 const LINKED_PROTOCOLS = new Set(["http:", "https:", "mailto:"])
 const LIST_ITEM = /^ {0,3}([-*+]|\d{1,9}[.)])(\s|$)/
@@ -43,7 +42,7 @@ const DEFINITION = "]:"
 /** How often a streaming reply parsed as one document parses again: often
  * enough to read along, seldom enough that the page keeps drawing. */
 export const WHOLE_PARSE_MS = 150
-const LINK_STYLE = "text-primary underline underline-offset-2"
+export const LINK_STYLE = "text-primary underline underline-offset-2"
 export const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkMathGuards]
 const DOCUMENT_PLUGINS = [remarkGfm]
 const Diagram = lazy(() => import("@/chat/mermaid"))
