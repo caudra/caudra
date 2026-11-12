@@ -61,6 +61,7 @@ wire_unit_enum!(WireLedgerPurpose from LedgerPurpose {
     Title,
     Btw,
     Extract,
+    ChangeRequest,
     ToolJsonRepair,
     Decision,
     Image,

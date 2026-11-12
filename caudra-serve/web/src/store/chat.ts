@@ -3,6 +3,7 @@ import type { StateCreator } from "zustand/vanilla"
 
 import { DIFF_FEATURE, type ChangeView, type EditRequest } from "@/acp/changes"
 import type { AcpChannel, AskAnswer } from "@/acp/connection"
+import { CHANGE_REQUEST_COMPOSE_FEATURE, type ComposeRequest } from "@/acp/meta"
 import { messageId, RETRY_FEATURE, NEWER_SERVER } from "@/acp/composer"
 import { QUEUE_LANES_FEATURE, type QueuedDelivery } from "@/acp/controls"
 import { STRUCTURED_OUTPUT_PAGE_BYTES, type OutputPage } from "@/acp/structured"
@@ -18,8 +19,8 @@ import { keyOf } from "@/chat/machine/ctx"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { selectTarget, sessionTarget } from "@/nodes/routing"
 import { GUIDE_FEATURE, LIST_FEATURE, TRANSCRIPT_FEATURE, type TranscriptSaved } from "@/orchestration/model"
-import { listedSession, type SessionPage } from "@/sessions/api"
-import type { RenameParams } from "@/sessions/rename"
+import { listedSession, type ListedSession, type SessionPage } from "@/sessions/api"
+import { sessionFeatures as loadedFeatures, type RenameParams } from "@/sessions/rename"
 import type { AppState } from "@/store"
 import { createChatRuntime, explained, type ChatDeps } from "@/store/chat-runtime"
 
@@ -48,6 +49,7 @@ export { CLOSE_UNANSWERED, explained, type ChatDeps, type SessionRoute } from "@
 export const NOT_OPEN = "The chat is not connected to this session"
 
 export interface ChatState {
+  composeChangeRequest: (session: ListedSession, request: Omit<ComposeRequest, "sessionId">, signal: AbortSignal) => Promise<{ title: string; body: string }>
   listTasks: AcpChannel["listTasks"]
   guideTask: AcpChannel["guideTask"]
   taskTranscript: AcpChannel["taskTranscript"]
@@ -241,6 +243,13 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         return explained(through.taskTranscript(sessionId, taskId, cursor))
       },
       readyChannel: opened,
+      composeChangeRequest: async (session, request, signal) => runtime.withChannel(selectTarget(get(), session.node ?? SELF_NODE, { instance: session.instance, cwd: session.cwd }), async through => {
+        if (signal.aborted) throw signal.reason
+        const features = ready(session.id) ? sessionFeatures(get(), session.id) : loadedFeatures((await through.loadSession(session.id, session.cwd))._meta)
+        if (!features.includes(CHANGE_REQUEST_COMPOSE_FEATURE)) throw new Error(NEWER_SERVER)
+        if (signal.aborted) throw signal.reason
+        return explained(through.composeChangeRequest({ ...request, sessionId: session.id }, signal))
+      }),
       btwAsk: async (sessionId, question, newThread, taskId) => explained(opened(sessionId).btwAsk(sessionId, question, newThread, taskId)),
       btwCancel: async (sessionId, runId) => explained(opened(sessionId).btwCancel(sessionId, runId)),
       sessionChanges: async (sessionId, request) => explained(opened(sessionId).sessionChanges(sessionId, request)),

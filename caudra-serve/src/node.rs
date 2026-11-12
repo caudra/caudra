@@ -33,7 +33,9 @@ use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
 use crate::link::{
     LinkHub, LinkingUnavailable, LiveNodePolicy, PAUSED, PolicyAdmission, RoutingRefusal, Selection,
 };
-use crate::projects::{self, PROJECT_WORKTREES_PATH, Projects, SESSION_PATH, WORKTREE_PATH};
+use crate::projects::{
+    self, PROJECT_PATH, PROJECT_WORKTREES_PATH, Projects, SESSION_PATH, WORKTREE_PATH,
+};
 use crate::sessions::{self, HELD_PATH, PROJECTS_PATH, SEARCH_PATH};
 use crate::take_over::{self, TAKE_OVER_PATH, TakeOvers};
 use crate::terminal::{
@@ -316,6 +318,9 @@ fn services(state: Arc<NodeState>) -> Router {
             PROJECT_WORKTREES_PATH,
             get(projects::worktrees).post(projects::create),
         )
+        .route(projects::CLONE_PATH, post(projects::clone))
+        .route(projects::CLONE_RUN_PATH, delete(projects::cancel_clone))
+        .route(PROJECT_PATH, delete(projects::remove_project))
         .route(WORKTREE_PATH, delete(projects::remove))
         .route(PROJECT_SESSIONS_PATH, get(grouped::of_project))
         .route(WORKTREE_SESSIONS_PATH, get(grouped::of_worktree))

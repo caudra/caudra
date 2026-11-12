@@ -1,7 +1,8 @@
 //! The services the web UI is connected to. `integrations/connections.json`
 //! under the persistent root lists each connection without its secret; a
 //! connection that holds a token keeps it in one owner-only file of its own
-//! under `integrations/secrets/`.
+//! under `integrations/secrets/`. A connection whose service keeps no viewed
+//! marks itself has them in one owner-only file under `integrations/viewed/`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -18,9 +19,14 @@ use crate::{StateDir, StorageError, atomic_write};
 pub const INTEGRATIONS_DIR: &str = "integrations";
 pub const CONNECTIONS_FILE: &str = "connections.json";
 const SECRETS_DIR: &str = "secrets";
+const VIEWED_DIR: &str = "viewed";
+const VIEWED_EXTENSION: &str = ".json";
 pub const CONNECTIONS_VERSION: u32 = 1;
+pub const VIEWED_VERSION: u32 = 1;
 const MAX_CONNECTIONS_FILE_BYTES: usize = 1024 * 1024;
 const MAX_CREDENTIAL_FILE_BYTES: usize = 64 * 1024;
+/// Room for the 200 change requests of 1,000 paths each the hub keeps.
+const MAX_VIEWED_FILE_BYTES: usize = 64 * 1024 * 1024;
 const INVALID_ID: &str = "a connection id holds only ASCII letters and digits";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +61,23 @@ pub struct ConnectionRecord {
 struct ConnectionsFile {
     version: u32,
     connections: Vec<ConnectionRecord>,
+}
+
+/// The files one viewer marked viewed in one change request, each with the
+/// revision it had when marked, or `None` where the service named none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewedRecord {
+    pub repo: String,
+    pub number: u64,
+    pub viewer: String,
+    pub files: BTreeMap<String, Option<String>>,
+}
+
+/// Least recently written first.
+#[derive(Serialize, Deserialize)]
+struct ViewedFile {
+    version: u32,
+    change_requests: Vec<ViewedRecord>,
 }
 
 /// The credential fields of one connection, by field id. No `Debug`, so it
@@ -153,6 +176,58 @@ pub fn delete_credential(state_dir: &StateDir, id: &str) -> Result<bool, Storage
     remove_if_present(&credential_path(state_dir, id)?)
 }
 
+pub fn viewed_path(state_dir: &StateDir, id: &str) -> Result<PathBuf, StorageError> {
+    Ok(viewed_dir(state_dir).join(viewed_name(id)?))
+}
+
+fn viewed_dir(state_dir: &StateDir) -> PathBuf {
+    integrations_dir(state_dir).join(VIEWED_DIR)
+}
+
+fn viewed_name(id: &str) -> Result<String, StorageError> {
+    Ok(format!("{}{VIEWED_EXTENSION}", checked(id)?))
+}
+
+/// The viewed marks of the connection `id`, least recently written first,
+/// or none when it has no file yet.
+pub fn load_viewed(state_dir: &StateDir, id: &str) -> Result<Vec<ViewedRecord>, StorageError> {
+    let Some(data) = read_private_credential(
+        &viewed_path(state_dir, id)?,
+        MAX_VIEWED_FILE_BYTES,
+        StorageError::InvalidIntegrations,
+    )?
+    else {
+        return Ok(Vec::new());
+    };
+    let file: ViewedFile = serde_json::from_str(&data)?;
+    if file.version != VIEWED_VERSION {
+        return Err(StorageError::InvalidIntegrations(format!(
+            "unsupported viewed files version {}",
+            file.version
+        )));
+    }
+    Ok(file.change_requests)
+}
+
+pub fn save_viewed(
+    state_dir: &StateDir,
+    id: &str,
+    change_requests: &[ViewedRecord],
+) -> Result<(), StorageError> {
+    write_private(
+        &viewed_dir(state_dir),
+        &viewed_name(id)?,
+        &serde_json::to_vec(&ViewedFile {
+            version: VIEWED_VERSION,
+            change_requests: change_requests.to_vec(),
+        })?,
+    )
+}
+
+pub fn delete_viewed(state_dir: &StateDir, id: &str) -> Result<bool, StorageError> {
+    remove_if_present(&viewed_path(state_dir, id)?)
+}
+
 fn checked(id: &str) -> Result<&str, StorageError> {
     if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
         Ok(id)
@@ -179,6 +254,9 @@ mod tests {
     const LOGIN: &str = "octo";
     const EMAIL_FIELD: &str = "email";
     const EMAIL: &str = "ada@example.com";
+    const REPO: &str = "octo/hello";
+    const PATH: &str = "src/main.rs";
+    const REVISION: &str = "blob1";
     #[cfg(unix)]
     const FILE_MODE: u32 = 0o600;
     #[cfg(unix)]
@@ -319,6 +397,42 @@ mod tests {
             load_connections(&state),
             Err(StorageError::InvalidIntegrations(_))
         ));
+    }
+
+    fn viewed(number: u64) -> ViewedRecord {
+        ViewedRecord {
+            repo: REPO.to_owned(),
+            number,
+            viewer: LOGIN.to_owned(),
+            files: BTreeMap::from([(PATH.to_owned(), Some(REVISION.to_owned()))]),
+        }
+    }
+
+    #[test]
+    fn viewed_marks_load_back_in_order() {
+        let (_temp, state) = state();
+        let id = new_connection_id();
+        let marks = [viewed(2), viewed(1)];
+        save_viewed(&state, &id, &marks).unwrap();
+
+        assert_eq!(load_viewed(&state, &id).unwrap(), marks);
+        assert!(delete_viewed(&state, &id).unwrap());
+        assert!(load_viewed(&state, &id).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_viewed_file_is_owner_only() {
+        let (_temp, state) = state();
+        let id = new_connection_id();
+        save_viewed(&state, &id, &[viewed(1)]).unwrap();
+
+        let mode = fs::metadata(viewed_path(&state, &id).unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+
+        assert_eq!(mode & MODE_MASK, FILE_MODE);
     }
 
     #[test_case("../escape"; "traversal")]

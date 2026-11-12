@@ -1,0 +1,16 @@
+{
+  "status": 201,
+  "body": {
+    "approved": true,
+    "approved_by": [
+      {
+        "user": {
+          "id": 1,
+          "username": "ada",
+          "name": "Ada Lovelace",
+          "web_url": "https://gitlab.example.test/ada"
+        }
+      }
+    ]
+  }
+}

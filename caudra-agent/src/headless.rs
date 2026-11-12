@@ -3389,8 +3389,8 @@ fn record_subagent_autopilot_spend(
     }
 }
 
-/// What a side question, a controller's extraction or the session's title spent, which the
-/// goal and an engaged autopilot count as spend outside the agent's turns.
+/// What a side question, a controller's extraction or change request text, or the session's
+/// title spent, which the goal and an engaged autopilot count as spend outside the agent's turns.
 fn record_aside_spend(
     goal: &GoalHandle,
     autopilot: Option<&AutopilotHandle>,
@@ -3402,7 +3402,7 @@ fn record_aside_spend(
             usage,
             cost,
             billing,
-            purpose: LedgerPurpose::Btw | LedgerPurpose::Extract,
+            purpose: LedgerPurpose::Btw | LedgerPurpose::Extract | LedgerPurpose::ChangeRequest,
             ..
         } if envelope.run_id == HOST_EVENT_RUN_ID => (usage, cost, billing),
         AgentEvent::SessionTitle {

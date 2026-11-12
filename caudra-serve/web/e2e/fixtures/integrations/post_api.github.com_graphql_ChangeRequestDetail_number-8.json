@@ -1,0 +1,87 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "repository": {
+        "viewerPermission": "WRITE",
+        "autoMergeAllowed": true,
+        "mergeCommitAllowed": true,
+        "squashMergeAllowed": true,
+        "rebaseMergeAllowed": true,
+        "pullRequest": {
+          "number": 8,
+          "title": "Add a farewell",
+          "url": "https://github.com/octo/hello/pull/8",
+          "state": "CLOSED",
+          "isDraft": false,
+          "author": {
+            "login": "ada",
+            "url": "https://github.com/ada",
+            "name": "Ada Lovelace"
+          },
+          "headRefName": "feature2",
+          "headRefOid": "fa2e110000000000000000000000000000000008",
+          "baseRefName": "main",
+          "createdAt": "2026-11-10T11:30:00Z",
+          "updatedAt": "2026-11-10T11:30:00Z",
+          "comments": {
+            "totalCount": 0
+          },
+          "reviewDecision": null,
+          "additions": 4,
+          "deletions": 0,
+          "changedFiles": 1,
+          "commits": {
+            "nodes": [
+              {
+                "commit": {
+                  "statusCheckRollup": {
+                    "state": "SUCCESS"
+                  }
+                }
+              }
+            ]
+          },
+          "labels": {
+            "nodes": []
+          },
+          "body": "Say goodbye when the program finishes.\n",
+          "locked": false,
+          "mergeStateStatus": "UNKNOWN",
+          "viewerCanUpdate": true,
+          "viewerCanUpdateBranch": false,
+          "viewerDidAuthor": false,
+          "headRepository": {
+            "viewerPermission": "WRITE"
+          },
+          "isCrossRepository": false,
+          "isMergeQueueEnabled": false,
+          "autoMergeRequest": null,
+          "baseRef": {
+            "compare": {
+              "behindBy": 0
+            }
+          },
+          "reactionGroups": [],
+          "reviewRequests": {
+            "nodes": []
+          },
+          "conversation": {
+            "pageInfo": {
+              "hasNextPage": false,
+              "endCursor": null
+            },
+            "nodes": []
+          },
+          "reviews": {
+            "pageInfo": {
+              "hasNextPage": false,
+              "endCursor": null
+            },
+            "nodes": []
+          }
+        }
+      }
+    }
+  }
+}

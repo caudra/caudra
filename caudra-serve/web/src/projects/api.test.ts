@@ -1,0 +1,49 @@
+import { expect, test } from "bun:test"
+
+import type { CenterTab } from "@/center/model"
+import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { goneTabs, type Project, type Worktree } from "@/projects/api"
+
+const OTHER_NODE = nodeIdSchema.parse("o".repeat(43))
+const IN_APP = "s-app"
+const IN_NOTES = "s-notes"
+const UNKNOWN = "s-unknown"
+
+const tree = (id: string, root: string, main: boolean): Worktree => ({ id, root, branch: id, main, sessions: [] })
+const APP: Project = {
+  id: "app",
+  root: "/work/app",
+  name: "app",
+  worktrees: [tree("app", "/work/app", true), tree("login", "/work/app.worktrees/login", false)],
+  sessions: [],
+}
+const NOTES: Project = { id: "notes", root: "/work/notes", name: "notes", worktrees: null, sessions: [] }
+const CWDS: Record<string, string> = { [IN_APP]: "/work/app.worktrees/login/src", [IN_NOTES]: "/work/notes" }
+const cwdOf = (session: string) => CWDS[session]
+
+const file = (worktree: string, node = SELF_NODE): CenterTab => ({ kind: "file", node, worktree, path: "a.ts" })
+const chat = (session: string): CenterTab => ({ kind: "chat", session, node: SELF_NODE })
+const browser = (project: string): CenterTab => ({ kind: "browser", node: SELF_NODE, project, page: "p1" })
+const TERMINAL: CenterTab = { kind: "terminal", id: 1, node: SELF_NODE }
+
+test.each<[string, boolean, CenterTab]>([
+  ["a file in the gone project's linked worktree", true, file("login")],
+  ["a graph of its main checkout", true, { kind: "graph", node: SELF_NODE, worktree: "app" }],
+  ["its browser", true, browser("app")],
+  ["the chat of a session in one of its worktrees", true, chat(IN_APP)],
+  ["a file in a kept project", false, file("notes")],
+  ["the chat of a session in a kept project", false, chat(IN_NOTES)],
+  ["the chat of a session the page cannot place", false, chat(UNKNOWN)],
+  ["a file on another node", false, file("login", OTHER_NODE)],
+  ["another project's browser", false, browser("notes")],
+  ["a terminal", false, TERMINAL],
+])("whether removing a project closes %s: %p", (_, closes, tab) => {
+  expect(goneTabs(SELF_NODE, [APP, NOTES], [NOTES], cwdOf)(tab)).toBe(closes)
+})
+
+test("a removed worktree closes its own tabs but not its sessions' chats, which move to the main checkout", () => {
+  const kept: Project = { ...APP, worktrees: [APP.worktrees![0]!] }
+  const gone = goneTabs(SELF_NODE, [APP], [kept], cwdOf)
+
+  expect([file("login"), file("app"), chat(IN_APP), browser("app")].map(gone)).toEqual([true, false, false, false])
+})

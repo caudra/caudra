@@ -4,6 +4,7 @@ import type { DomFallbackReason, Tab, ViewerKind } from "@/browser/schema"
 import { browserProjectKey } from "@/center/model"
 import type { BrowserNews } from "@/events/stream"
 import type { NodeId } from "@/lib/node"
+import { scopeHasProject } from "@/store/projects"
 
 const VIEW_KEY = "caudra-browser-view"
 export type BrowserFallback = DomFallbackReason | "frameFailed"
@@ -57,7 +58,7 @@ export function createBrowserSlice(
           tab.node === node &&
           tab.project === project &&
           !pages.some((page) => page.id === tab.page),
-        pages.map((page) => ({ kind: "browser", node, project, page: page.id }))
+        scopeHasProject(get(), node, project) ? pages.map((page) => ({ kind: "browser", node, project, page: page.id })) : []
       )
     },
     browserNews: {},

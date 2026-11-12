@@ -1,37 +1,43 @@
 ---
 title: "Integrations"
-description: "Review GitHub pull requests and find GitHub and Jira issues in the Caudra web UI (experimental)."
+description: "Review GitHub pull requests and GitLab merge requests, and find GitHub, GitLab, and Jira issues in the Caudra web UI (experimental)."
 ---
 
-Integrations connect the [web UI](/docs/serve/#web-ui) to services outside Caudra. With GitHub you review and merge pull requests in a tab. With GitHub and Jira you find issues and hand them to a session.
+Integrations connect the [web UI](/docs/serve/#web-ui) to services outside Caudra. With GitHub and GitLab you review and merge pull requests and merge requests in a tab, check them out, and clone and publish repositories. With all three services you find issues and hand them to a session.
 
-Integrations are part of the [web server](/docs/serve/), which is experimental. The agent does not use them. It keeps using `gh`, its shell, and your [MCP servers](/docs/mcp/).
+Integrations are part of the [web server](/docs/serve/), which is experimental. The agent does not use them. It keeps using `gh`, `glab`, its shell, and your [MCP servers](/docs/mcp/).
 
 | Service | What you can do |
 | --- | --- |
-| GitHub and GitHub Enterprise Server | Pull requests: create, read, review, comment, merge, close, reopen, mark ready or draft. Issues: find and read. |
+| GitHub and GitHub Enterprise Server | Pull requests: create, read, review, comment, react, edit, merge, auto-merge, revert, close, reopen, mark ready or draft, check out. Issues: find and read. Repositories: clone and publish. |
+| GitLab.com and self-managed GitLab | Merge requests: the same as pull requests, except revert and workflow approval. Issues: find and read. Repositories: clone and publish. See [GitLab](#gitlab). |
 | Jira Cloud | Issues: find and read. |
+
+This page says pull request throughout. On GitLab, the same controls name merge requests, and numbers start with `!`, such as `!7`.
 
 ## Connect a service
 
 Open **Settings** > **Integrations**, or run **Integrations** from the command palette. Each service lists its connections and a form to add one.
 
 - **GitHub.** Enter the host, which is `github.com` or your GitHub Enterprise Server host. Then pick one way to sign in:
-  - **Token.** Paste a personal access token. **Create a token** opens GitHub's token page. The token needs read access to the repositories you open, and write access to pull requests and issues for reviews and merges.
+  - **Token.** Paste a personal access token. **Create a token** opens GitHub's token page. The token needs read access to the repositories you open, and write access to pull requests and issues for reviews and merges. Other actions need the matching permission on GitHub, and Caudra hides or disables an action your account cannot take.
   - **Use this machine's gh login.** Caudra runs `gh auth token --hostname <host>` on the machine that runs the server each time it needs a token, and saves nothing. Sign in with `gh auth login` first.
+- **GitLab.** Enter the host, which is `gitlab.com` or your self-managed GitLab host. Then pick one way to sign in:
+  - **Token.** Paste a personal access token with the `api` scope. A token with only `read_api` reads merge requests and issues but cannot change them. **Create a token** opens GitLab's token page with the name `Caudra` and the `api` scope filled in.
+  - **Use this machine's glab login.** Caudra runs `glab config get token --host <host>` on the machine that runs the server each time it needs a token, and saves nothing. When glab signed in through OAuth, Caudra first runs `glab auth status`, which renews an expired token. Sign in with `glab auth login --hostname <host>` first.
 - **Jira.** Enter your site, such as `your-team.atlassian.net`, the email of your Atlassian account, and an API token. **Create a token** opens Atlassian's API token page.
 
 Caudra checks the credentials before it saves the connection. A host has one connection per service, so connecting again replaces it. **Recheck** tests a saved connection, and **Disconnect** deletes it and its credentials.
 
 ## Pull requests
 
-Pull requests appear in the **Changes** panel when the current worktree has a remote on a connected GitHub host. Caudra reads the host and repository from the fetch URL of the branch's upstream remote, or from `origin`.
+Pull requests appear in the **Changes** panel when the current worktree has a remote on a connected GitHub or GitLab host. Caudra reads the host and repository from the fetch URL of the branch's upstream remote, or from `origin`.
 
 - The current branch's pull request shows at the top with its state, checks, and review decision.
-- **Pull requests** lists the repository's pull requests, filtered by open, closed, or all.
-- **Open pull requests** in the command palette lists them in a dialog.
+- **Pull requests** lists the repository's pull requests, filtered by open, closed, or all. **All pull requests** opens the [search tab](#search-pull-requests).
+- **Pull requests** in the command palette opens the search tab too.
 
-A pull request opens in a [center tab](/docs/serve/#center-tabs) named after its number and title. The tab refreshes when the window gets focus and every minute while you can see it.
+A pull request opens in a [center tab](/docs/serve/#center-tabs) named after its number and title. The tab refreshes when the window gets focus and every minute while you can see it. The header shows the author, the base and head branches, **Open on the web**, **Add to chat**, **Check out**, and the reviewers and labels.
 
 - **Conversation** shows the description, comments, and reviews in order. You can add a comment.
 - **Checks** lists check runs and commit statuses with their results and links.
@@ -39,34 +45,143 @@ A pull request opens in a [center tab](/docs/serve/#center-tabs) named after its
 
 To review, point at a line in the diff and select **+** in its gutter, or move focus to it with Tab. Shift+select **+** on a second line of the same side to comment on the lines between them. The comment box opens below the line. Add your line comments, then submit them as one review with **Approve**, **Request changes**, or **Comment**. GitHub accepts only **Comment** on your own pull request. The tab keeps unsent line comments in memory and shows them in the diff until you submit or discard them.
 
-**Merge** offers the methods the repository allows and lets you edit the commit title and message. Caudra sends the head commit the tab showed, so GitHub refuses the merge if someone pushed since then. The tab then shows the refusal and loads the pull request again. **Close**, **Reopen**, **Ready for review**, and **Convert to draft** follow your permissions on the repository.
-
 **Add to chat** puts a pull request, a review thread, or a failed check into the composer as text.
+
+### Edit, comment, and react
+
+If you may change the pull request, a pencil beside the title edits it. Enter saves and Escape cancels. **Edit description** opens the description with **Write** and **Preview** tabs. Ctrl+Enter, or Cmd+Enter on macOS, saves it. Selecting a task-list checkbox in the description ticks or clears it and saves the description at once.
+
+Your own comments have **Edit comment** and **Delete**. Delete asks you to confirm.
+
+The description, each comment, and each review show their reactions. Select a reaction to add or remove yours, or **Add a reaction** to pick one of the eight that GitHub and GitLab share.
+
+### Reviewers and labels
+
+**Change reviewers** searches the people and teams with access to the repository. Select one to request a review, and select a requested one again to remove the request. Each reviewer's ring shows whether they approved, requested changes, commented, or have yet to review. Requesting reviews needs write access to the repository.
+
+**Change labels** lists the repository's labels. Select a label to add or remove it. Changing labels needs triage access. When the repository has more labels than the list holds, apply the rest on the service.
+
+### Viewed files
+
+Each file in **Files** has a **Viewed** checkbox, and the top of the list counts the files you viewed. Marking a file collapses it. Shift+select a checkbox to mark every file between it and the one you marked last. A file that changed after you marked it shows **Changed**.
+
+On GitHub, the marks are GitHub's own, so they match what GitHub shows. GitLab keeps no marks, so Caudra keeps them in its state directory for each connection. GitLab does not show them, and **Disconnect** deletes them.
+
+### Merge
+
+**Merge method** offers the methods the repository allows, and Caudra remembers the last one you used in each repository. **Merge pull request** opens a dialog where you edit the commit title and message, unless the method is rebase. Select **Merge** twice to confirm. Caudra sends the head commit the tab showed, so the service refuses the merge if someone pushed since then. The tab then shows the refusal and loads the pull request again.
+
+The arrow beside the merge button offers **Merge now**, **Enable auto-merge**, and **Disable auto-merge**. Auto-merge merges with the chosen method once the required checks and reviews pass. When the repository merges through a merge queue, Caudra adds the pull request to the queue through auto-merge.
+
+**Close pull request** asks you to confirm. **Reopen pull request**, **Ready for review**, and **Convert to draft** follow your permissions on the repository.
+
+### Branch actions
+
+- **Update the branch.** When the base branch has commits the pull request lacks, the tab says how many. **Update branch** merges the base into the head branch, and **Update with rebase** rebases the head onto it.
+- **Delete the head branch.** After a pull request closes or merges, **Branch actions** offers to delete its head branch from the repository. Local branches and worktrees do not change.
+- **Revert.** A merged pull request has **Revert changes**, which opens a new pull request that reverts it. A toast links to the new one.
+- **Approve workflow runs.** GitHub Actions does not run workflows from a fork until a maintainer approves them. The tab counts the runs that wait, and **Approve workflows to run** approves them for the current head commit.
+
+Update, delete, and approve each send the head commit the tab showed, and the service refuses the action if the branch moved since then. Delete, revert, and approve ask you to select them a second time to confirm.
+
+### Close several pull requests
+
+Hold Shift over a list of pull requests, in the Changes panel or the search tab, to show each row's actions: **Close**, **Merge**, **Ready for review**, or **Reopen**. Hold Shift and drag across open pull requests from one row's **Close** to select several, then release to close them all. Escape cancels. A toast counts the pull requests Caudra closed and lists the reason for each one it could not close.
+
+### Check out a pull request
+
+**Check out** fetches the pull request's head branch into a project whose remote is its repository. The project must be open in the sidebar, on this machine or a [linked node](/docs/serve/#linked-processes-experimental).
+
+- **In a new worktree** creates a worktree with its own folder and session. If a linked worktree already has the branch, Caudra fast-forwards that worktree and uses it. If the main checkout has the branch, Caudra refuses and names it.
+- **In this worktree** switches the current worktree to the branch. Caudra refuses when the worktree has uncommitted changes.
+
+A branch from the same repository keeps its name and tracks the remote's branch. Caudra fetches a branch from a fork through the pull request's own ref, into a local branch named `pr/<number>-<slug>`, such as `pr/12-fix-login`.
 
 ### Create a pull request
 
 When the current branch has no pull request, is not the repository's default branch, and your connection may push to the repository, the Changes panel shows **Create pull request**. The form asks for the base branch, which starts as the default branch, a title, a description, and whether to open it as a draft. With one commit since the base, the title and description come from that commit. With several, the title comes from the branch name and the description lists the commit subjects.
 
-When the branch has no upstream or has commits its upstream lacks, the form says so and the button becomes **Push and create**. Caudra pushes the branch to the remote it tracks, or to `origin`, sets it as the upstream, and then creates the pull request. If the push fails, Caudra creates nothing. The new pull request opens in a tab. If the branch already has an open pull request, the form shows GitHub's refusal and offers to open it.
+When the base branch holds pull request templates, the description starts from the first one, and **Template** picks another when there are several. Caudra reads templates from the base branch as committed, never from your working tree:
+
+- GitHub: `pull_request_template.md` or `.txt` in `.github/`, the root, or `docs/`, and every `.md` file in a `PULL_REQUEST_TEMPLATE` folder in those places.
+- GitLab: every `.md` file in `.gitlab/merge_request_templates`, with `Default.md` first.
+
+**Generate** writes the title and description with the model of the session open in that worktree, from the commits and the diff between the base and the branch, following the chosen template. If you already edited either field, Caudra asks before it replaces them. **Cancel** stops it. The request counts toward the session's spend, and the usage ledger records it as `change_request`. See [Token economy](/docs/token-economy/).
+
+When the branch has no upstream or has commits its upstream lacks, the form says so and the button becomes **Push and create**. Caudra pushes the branch to the remote it tracks, or to `origin`, sets it as the upstream, and then creates the pull request. If the push fails, Caudra creates nothing. The new pull request opens in a tab. If the branch already has an open pull request, the form shows the service's refusal and offers to open it.
 
 Caudra creates pull requests only from a branch of the same repository, not from a fork.
+
+### References and mentions
+
+In every comment, reply, review, and description box, typing a sigil suggests what to insert:
+
+- `#` suggests issues on GitHub and GitLab, and pull requests on GitHub.
+- `!` suggests merge requests on GitLab.
+- `@` suggests people and teams with access to the repository.
+
+Arrow keys move through the suggestions, Enter or Tab inserts one, and Escape closes them. Suggestions do not open inside code.
+
+In text from the service, Caudra links issue and pull request references such as `#12` and `octo/hello#12`, commit hashes, `@user`, and `@org/team`, as the service itself does. A link to a pull request on a connected host opens it in a tab. Ctrl+select or Cmd+select opens it in a new browser tab instead.
+
+## Search pull requests
+
+The **Pull requests** tab searches every repository of the projects in the sidebar, on this machine and on linked nodes, whose remote is on a connected host. **Repository scope** narrows it to one host or one repository.
+
+- Type text to search. Qualifiers narrow the search: `label:bug`, `label:bug,docs` for any of several, `-label:wontfix`, `author:<login>`, `draft:true` or `draft:false`, `review:approved`, `review:changes_requested`, `review:required`, or `review:none`, and `checks:success`, `checks:failure`, or `checks:pending`. Quote a value that has spaces.
+- **Involvement** picks **All**, **Reviewing**, or **Authored**. **State** picks **Open**, **Closed**, **Merged**, or **All**.
+- **Draft**, **Review**, **Checks**, **Author**, and **Labels** set the same qualifiers in the search text. **Author** and **Labels** offer the values in the loaded results.
+- **Sort** orders by **Merge readiness**, **Blocked on me**, **Recently updated**, **Newest**, **Oldest**, **Largest**, or **Smallest**.
+
+Results come in three groups: **Authored**, **Review requested**, and **Others**. Each row shows its state, checks, review decision, lines added and removed, author, last update, and labels. The browser remembers involvement, state, and sort. A repository that cannot be read is listed with its error and **Retry**, and the others still show.
 
 ## Issues
 
 **Find an issue** in the command palette, or **Issues** in the Changes panel, opens the issue search. Pick a connection first. The dialog remembers it for the browser tab.
 
 - With an empty search, the dialog lists open issues assigned to you, most recently updated first.
-- A search for a key such as `ACME-12`, or a number such as `#12` on GitHub, opens that issue first. A text search follows it.
-- GitHub issue searches cover the repository of the current worktree. When the worktree has no remote on the connection's host, the dialog says so and does not search.
+- A search for a key such as `ACME-12`, or a number such as `#12` on GitHub and GitLab, opens that issue first. A text search follows it.
+- GitHub and GitLab issue searches cover the repository of the current worktree. When the worktree has no remote on the connection's host, the dialog says so and does not search.
 
 Select an issue to read its description and comments. **Add to chat** adds the issue as text to the open session's composer. **Start a session** starts a new session and attaches the issue to its composer.
 
+## Repositories
+
+Git clones and pushes with the credentials of the machine that runs it, such as its SSH keys or credential helper, never with the token of the connection. Git never prompts for a password. If the machine cannot authenticate, the clone or push fails with Git's output.
+
+### Clone a repository
+
+**Clone from a service** appears below the form that adds a project in the sidebar. Pick a connection, search its repositories, and select one. Enter the absolute path of the parent directory, pick the machine, and optionally a folder name, which defaults to the repository name. **Clone** runs in the background. The sidebar shows its progress with **Cancel**, and **Retry** or **Dismiss** after a failure. The finished clone appears as a project.
+
+The parent directory must exist, and the new folder must not exist or must be empty. On a linked node, the parent must lie inside the node's roots. Caudra clones over SSH first when the machine's other projects use SSH remotes and the service offers an SSH URL, and over HTTPS otherwise or when SSH fails.
+
+### Publish a project
+
+A project with no remote on a connected host shows **Publish to GitHub** or **Publish to GitLab** in the sidebar and the Changes panel. Pick the owner, which is your account or one of your organizations or groups, a name, an optional description, and whether it is private. **Publish** creates the repository, adds it as the remote `origin`, or as `github` or `gitlab` when `origin` exists, and pushes the current branch with its upstream set.
+
+If the repository was created but the push failed, the form says so and **Retry push** pushes again without creating another repository.
+
+## GitLab
+
+GitLab works as GitHub does, with these differences:
+
+- **Request changes** needs GitLab 18.9 or later. On an older GitLab, a review offers only **Approve** and **Comment**.
+- Reviewers are people. GitLab does not take teams as reviewers.
+- **Update with rebase** is the only way to update a branch.
+- Auto-merge needs a pipeline on the merge request.
+- Caudra keeps viewed marks itself, as [Viewed files](#viewed-files) describes.
+- Caudra does not revert merge requests or approve pipelines.
+- Caudra cannot delete the source branch of a merge request from a fork.
+- Issue searches need a project. A key is `12`, `#12`, or `group/name#12`.
+
 ## Credentials and network
 
-The machine that runs `caudra serve` makes every call to GitHub and Jira. The browser talks only to Caudra, and the page cannot load images from other sites. Images in descriptions and comments show as links, and people show as initials.
+The machine that runs `caudra serve` makes every call to GitHub, GitLab, and Jira. The browser talks only to Caudra, and the page cannot load images from other sites. People show as initials.
+
+Images and video that GitHub or GitLab hosts, in pull request and issue descriptions and comments, show in the page. The browser never fetches them from the service. It asks `caudra serve` for a ticket for each URL, and loads the file from the server under that ticket. A ticket opens one URL for one hour, holds no token, and stops working when the device that asked for it signs out. The server fetches the file with the connection's token, which stays on the server. An image larger than 25 MiB does not show. Video streams, so you can seek in it before it finishes loading. Images from any other site, and all media in Jira, show as links.
 
 Caudra keeps connections in its state directory. Tokens are in files that only your user can read, and no API reply contains them. Caudra sends a token only to the API of the host it was saved for. A repository remote cannot make Caudra send it anywhere else. A browser page that is not on HTTPS or `localhost` cannot send a token.
 
-When a session or project lives on a [linked node](/docs/serve/#linked-processes-experimental), the node reports the repository remote and the hub makes the calls. Connect services on the hub, and make sure the hub can reach your GitHub Enterprise Server or Jira site.
+When a session or project lives on a [linked node](/docs/serve/#linked-processes-experimental), the node reports the repository remote and the hub makes the calls. Connect services on the hub, and make sure the hub can reach your GitHub Enterprise Server, GitLab, or Jira site.
 
 When a service limits requests, Caudra pauses calls to that connection and shows the time to try again. Calls go through the [network proxy](/docs/cli/#network-proxies) that the server's environment names.

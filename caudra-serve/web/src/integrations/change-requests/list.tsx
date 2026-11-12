@@ -4,16 +4,20 @@ import { useShell } from "@/components/shell"
 import { useApp } from "@/store"
 import { Section } from "@/workbench/source-control/parts"
 import { IntegrationFailure } from "../parts"
-import type { ChangeRequest, Repo } from "../schema"
+import { connectionForHost } from "../connection"
+import type { Capabilities, ChangeRequest, Repo } from "../schema"
 import { useIntegrations } from "../use-integrations"
 import { ChangeRequestChip } from "./chip"
-import { useOpenChangeRequest } from "./open"
+import { useOpenChangeRequest, useOpenPullRequests } from "./open"
 import { RequestBadges } from "./summary"
 import type { CreationContext } from "./create"
+import { RowQuickActions, useCloseSweep } from "./quick-actions"
+import { requestKey } from "./sweep-model"
 
-export function ChangeRequestList({ host, repo, onOpen }: Repo & { onOpen?: () => void }) {
+export function ChangeRequestList({ host, repo, onOpen, capabilities }: Repo & { onOpen?: () => void; capabilities?: Capabilities }) {
   const client = useApp(state => state.integrationsClient)
   const open = useOpenChangeRequest()
+  const openAll = useOpenPullRequests()
   const [state, setState] = useState<"open" | "closed" | "all">("open")
   const [items, setItems] = useState<ChangeRequest[]>([])
   const [cursor, setCursor] = useState<string | null>(null)
@@ -21,6 +25,11 @@ export function ChangeRequestList({ host, repo, onOpen }: Repo & { onOpen?: () =
   const [error, setError] = useState<unknown>(null)
   const generation = useRef(0)
   const [attempt, setAttempt] = useState(0)
+  const refresh = () => setAttempt(value => value + 1)
+  const rows = capabilities ? items.map(request => ({ ref: { host, repo, number: request.number }, request, capabilities })) : []
+  const sweep = useCloseSweep(rows, refresh)
+  const noun = capabilities?.change_request_noun ?? "change request"
+  const sigil = capabilities?.change_request_sigil ?? "#"
   useEffect(() => {
     const current = ++generation.current
     setItems([])
@@ -47,19 +56,24 @@ export function ChangeRequestList({ host, repo, onOpen }: Repo & { onOpen?: () =
     finally { if (generation.current === current) setBusy(false) }
   }
   return <div className="space-y-2 px-2 py-1">
+    <Button variant="link" className="pointer-coarse:min-h-11" onClick={() => { openAll({ host, repo }); onOpen?.() }}>All {noun}s</Button>
     <label className="flex items-center gap-2 text-xs">State
-      <select aria-label="Pull request state" value={state} onChange={event => setState(event.target.value as typeof state)} className="min-h-8 rounded border bg-background px-2 pointer-coarse:min-h-11">
+      <select aria-label={`${noun[0]!.toUpperCase()}${noun.slice(1)} state`} value={state} onChange={event => { const value = event.target.value; if (value === "open" || value === "closed" || value === "all") setState(value) }} className="min-h-8 rounded border bg-background px-2 pointer-coarse:min-h-11">
         <option value="open">Open</option><option value="closed">Closed</option><option value="all">All</option>
       </select>
     </label>
     {error !== null && <><IntegrationFailure error={error} /><Button variant="outline" onClick={() => setAttempt(value => value + 1)}>Retry</Button></>}
-    <ul className="space-y-1">{items.map(request => <li key={request.number}>
+    {sweep.selected && <p role="status" className="text-xs">{sweep.selected.length} selected to close. Release to close them. Escape cancels.</p>}
+    <ul className="space-y-1">{items.map(request => {
+      const key = requestKey({ host, repo, number: request.number })
+      return <li key={request.number} data-close-key={key} className={sweep.selected?.includes(key) ? "rounded bg-destructive/10 ring-1 ring-destructive" : undefined} onPointerEnter={() => sweep.enter(key)}>
       <Button variant="ghost" className="h-auto w-full flex-wrap justify-start gap-1 whitespace-normal text-left pointer-coarse:min-h-11" onClick={() => { open({ host, repo, number: request.number }); onOpen?.() }}>
-        <span>#{request.number} {request.title}</span><RequestBadges request={request} />
+        <span>{sigil}{request.number} {request.title}</span><RequestBadges request={request} />
       </Button>
-    </li>)}</ul>
-    {busy && <p role="status" className="text-xs text-muted-foreground">Loading pull requests…</p>}
-    {!busy && error === null && items.length === 0 && <p className="text-xs text-muted-foreground">No pull requests.</p>}
+      {capabilities && sweep.visible && <RowQuickActions item={{ ref: { host, repo, number: request.number }, request, capabilities }} sweep={sweep} refresh={refresh} />}
+    </li>})}</ul>
+    {busy && <p role="status" className="text-xs text-muted-foreground">Loading {noun}s…</p>}
+    {!busy && error === null && items.length === 0 && <p className="text-xs text-muted-foreground">No {noun}s.</p>}
     {cursor !== null && <Button variant="outline" disabled={busy} className="pointer-coarse:min-h-11" onClick={() => { void more() }}>Load more</Button>}
   </div>
 }
@@ -68,16 +82,17 @@ export function RepoPullRequests({ host, repo, branch, initiallyExpanded = false
   const { data, error } = useIntegrations()
   const { openIntegrations } = useShell()
   const [expanded, setExpanded] = useState(initiallyExpanded)
-  const connection = data?.connections.find(connection => connection.host === host)
+  const connection = connectionForHost(data, host)
   if (error) return <IntegrationFailure error={error} />
   if (!data) return null
-  if (!connection) return <Button variant="link" className="h-auto justify-start whitespace-normal px-2 text-left text-xs pointer-coarse:min-h-11" onClick={openIntegrations}>Connect {host} to view pull requests</Button>
+  if (!connection) return <Button variant="link" className="h-auto justify-start whitespace-normal px-2 text-left text-xs pointer-coarse:min-h-11" onClick={openIntegrations}>Connect {host} to view change requests</Button>
   const capabilities = data.integrations.find(descriptor => descriptor.id === connection.integration)?.capabilities
   if (!capabilities?.change_requests) return null
+  const noun = capabilities.change_request_noun ?? "change request"
   return <div className="border-b py-1">
-    {branch && <ChangeRequestChip host={host} repo={repo} branch={branch} onOpen={onOpen} creation={capabilities.create_change_requests ? creation : undefined} />}
-    <Section title="Pull requests" open={expanded} toggle={() => setExpanded(value => !value)}>
-      {expanded && <ChangeRequestList host={host} repo={repo} onOpen={onOpen} />}
+    {branch && <ChangeRequestChip host={host} repo={repo} branch={branch} onOpen={onOpen} creation={capabilities.create_change_requests ? creation : undefined} capabilities={capabilities} />}
+    <Section title={`${noun[0]!.toUpperCase()}${noun.slice(1)}s`} open={expanded} toggle={() => setExpanded(value => !value)}>
+      {expanded && <ChangeRequestList host={host} repo={repo} onOpen={onOpen} capabilities={capabilities} />}
     </Section>
   </div>
 }

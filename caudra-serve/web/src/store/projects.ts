@@ -1,13 +1,15 @@
 import type { StateCreator } from "zustand/vanilla"
 
+import { scopeKey } from "@/center/model"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { instanceKey, selectTarget } from "@/nodes/routing"
-import { covers, placed, projectGroup, projectsApi, worktreeGroup, type Project, type SessionGroup, type Worktree } from "@/projects/api"
+import { covers, goneTabs, groupHolds, groupProject, inProject, placed, projectGroup, projectsApi, worktreeGroup, type CloneRequest, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import { linkedMachines, remoteMachines, type AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
 /** Where a refusal to add a project shows, beside the rows it would add. */
 export const ADDING = "adding"
+export type CloneJob = { request: CloneRequest; node: NodeId; instance?: string; running: boolean; error: string | null }
 
 /** The projects of `node`, once listed. */
 export function projectsOf(state: Pick<ProjectsState, "projectTree" | "nodeProjects">, node: NodeId): Project[] | null {
@@ -25,7 +27,25 @@ export function refusalRow(row: string, node: NodeId = SELF_NODE, instance?: str
   return node === SELF_NODE ? row : `${instanceKey(node, instance)}/${row}`
 }
 
+/** Whether the picked row lists sessions in `cwd` on `node`, as every
+ * place is while none is picked. */
+export function scopeHolds(state: AppState, node: NodeId, cwd: string): boolean {
+  const { group } = state
+  return group === null || (nodeOf(group) === node && groupHolds(group, cwd, projectsOf(state, node) ?? []))
+}
+
+/** Whether the picked row is project `project` on `node` or one of its
+ * checkouts, as every project is while none is picked. */
+export function scopeHasProject(state: AppState, node: NodeId, project: string): boolean {
+  const { group } = state
+  return group === null || (nodeOf(group) === node && groupProject(group, projectsOf(state, node) ?? [])?.id === project)
+}
+
 export interface ProjectsState {
+  clones: Record<string, CloneJob>
+  cloneProject: (request: CloneRequest, node?: NodeId, instance?: string) => Promise<void>
+  cancelClone: (id: string) => Promise<void>
+  dismissClone: (id: string) => void
   /** The projects of the server's own node, ordered by root, once listed. */
   projectTree: Project[] | null
   /** The projects of each linked node the page listed. */
@@ -48,10 +68,14 @@ export interface ProjectsState {
   addProject: (path: string, node?: NodeId, instance?: string) => Promise<boolean>
   /** Creates a worktree of the project on `branch`, named for it when
    * empty, picks it, and opens a chat there. */
-  createWorktree: (projectId: string, branch: string, node?: NodeId, instance?: string) => Promise<boolean>
+  createWorktree: (projectId: string, branch: string, node?: NodeId, instance?: string, options?: { base?: string; upstream?: string }) => Promise<boolean>
   /** Removes a worktree, keeping its branch; its sessions move to the main
    * checkout. */
   removeWorktree: (worktree: Worktree) => Promise<boolean>
+  /** Hides the project until it is used again, archiving its sessions and
+   * closing its sessions, terminals and browser. False when the node
+   * refused, which `refusals` then names. */
+  removeProject: (project: Project) => Promise<boolean>
   dismissRefusal: (row: string) => void
   /** Picks `group` and opens a new chat at its root. */
   chatIn: (group: SessionGroup) => Promise<void>
@@ -70,6 +94,25 @@ export function createProjectsSlice(
     /** Counts the lists asked for, so only the latest one shows. */
     let listing = 0
 
+    function cwdOf(session: string): string | undefined {
+      const { known, sessions } = get()
+      if (Object.hasOwn(known, session)) return known[session]!.cwd
+      return (Object.hasOwn(sessions, session) && sessions[session]!.cwd) || undefined
+    }
+
+    /** Shows what `node` lists now, closing the tabs of what it no longer
+     * lists. A linked process that went away keeps its tabs, as it may come
+     * back. */
+    function showListed(node: NodeId, tree: Project[]) {
+      const instances = linkedMachines(get()).find((machine) => machine.id === node)?.instances ?? []
+      const before = projectsOf(get(), node)?.filter((project) => node === SELF_NODE || instances.some(({ instance }) => instance === project.instance))
+      set(node === SELF_NODE ? { projectTree: tree, projectsError: null } : { nodeProjects: { ...get().nodeProjects, [node]: tree } })
+      if (before !== undefined) get().reconcileCenterTabs(goneTabs(node, before, tree, cwdOf), [])
+      const listed = new Set(tree.flatMap((project) => [projectGroup(project), ...(project.worktrees ?? []).map(worktreeGroup)]).map(scopeKey))
+      get().dropScopes((scope) => nodeOf(scope) === node && (node === SELF_NODE || instances.some(({ instance }) => instance === scope.instance)) && !listed.has(scopeKey(scope)))
+      get().projectsListed(node)
+    }
+
     /** A linked node's projects. A failure leaves what was listed, as the
      * node may be offline. */
     async function refreshNodeProjects(node: NodeId) {
@@ -77,8 +120,7 @@ export function createProjectsSlice(
         const machine = linkedMachines(get()).find((machine) => machine.id === node)
         if (!machine) return
         const listed = await Promise.all(machine.instances.map(({ instance }) => projectsApi(fetch, storage, node, instance).list()))
-        set({ nodeProjects: { ...get().nodeProjects, [node]: listed.flat() } })
-        get().projectsListed(node)
+        showListed(node, listed.flat())
       } catch (error) {
         console.debug("Caudra did not list a node's projects", node, error)
       }
@@ -88,10 +130,7 @@ export function createProjectsSlice(
       const attempt = ++listing
       try {
         const projectTree = await api.list()
-        if (attempt === listing) {
-          set({ projectTree, projectsError: null })
-          get().projectsListed(SELF_NODE)
-        }
+        if (attempt === listing) showListed(SELF_NODE, projectTree)
       } catch (error) {
         if (attempt === listing) {
           set({ projectsError: message(error) })
@@ -123,19 +162,43 @@ export function createProjectsSlice(
     }
 
     return {
+      clones: {},
+      cloneProject: async (request, node = SELF_NODE, instance) => {
+        if (get().clones[request.id]?.running) return
+        let job: CloneJob = { request, node, instance, running: true, error: null }
+        set({ clones: { ...get().clones, [request.id]: job } })
+        try {
+          const target = selectTarget(get(), node, { instance, cwd: request.parent, http: true })
+          job = { ...job, instance: target.instance }
+          set({ clones: { ...get().clones, [request.id]: job } })
+          const added = await projectsApi(fetch, storage, node, target.instance).clone(request)
+          get().pickProject(projectGroup(added))
+          await refreshProjectsOf(node)
+          set({ clones: { ...get().clones, [request.id]: { ...job, running: false } } })
+          get().dismissClone(request.id)
+        } catch (error) {
+          set({ clones: { ...get().clones, [request.id]: { ...job, running: false, error: message(error) } } })
+        }
+      },
+      cancelClone: async id => {
+        const job = get().clones[id]
+        if (!job?.running) return
+        try { await projectsApi(fetch, storage, job.node, job.instance).cancelClone(id) }
+        catch (error) { if (get().clones[id]) set({ clones: { ...get().clones, [id]: { ...get().clones[id]!, error: message(error) } } }) }
+      },
+      dismissClone: id => {
+        if (get().clones[id]?.running) return
+        const { [id]: _dismissed, ...clones } = get().clones
+        set({ clones })
+      },
       projectTree: null,
       nodeProjects: {},
       projectsError: null,
       refusals: {},
       refreshProjects,
       hearProjects: (node, tree) => {
-        if (node === SELF_NODE) {
-          listing++
-          set({ projectTree: tree, projectsError: null })
-        } else {
-          set({ nodeProjects: { ...get().nodeProjects, [node]: tree.map((project) => placed(project, node, project.instance)) } })
-        }
-        get().projectsListed(node)
+        if (node === SELF_NODE) listing++
+        showListed(node, node === SELF_NODE ? tree : tree.map((project) => placed(project, node, project.instance)))
       },
       refreshProjectsFor: async (cwd, node = SELF_NODE) => {
         if (node === SELF_NODE) return
@@ -159,13 +222,13 @@ export function createProjectsSlice(
         await refreshProjectsOf(node)
         return true
       },
-      createWorktree: async (projectId, branch, node = SELF_NODE, instance) => {
+      createWorktree: async (projectId, branch, node = SELF_NODE, instance, options) => {
         const row = refusalRow(projectId, node, instance)
         dismissRefusal(row)
         let created: Worktree
         try {
           const target = selectTarget(get(), node, { instance })
-          created = await projectsApi(fetch, storage, node, target.instance).createWorktree(projectId, branch.trim())
+          created = await projectsApi(fetch, storage, node, target.instance).createWorktree(projectId, branch.trim(), options?.base, options?.upstream)
         } catch (error) {
           return refuse(row, error)
         }
@@ -183,6 +246,22 @@ export function createProjectsSlice(
           return refuse(row, error)
         }
         if (get().group?.root === worktree.root) {
+          get().pickProject(null)
+        }
+        await refreshProjectsOf(node)
+        return true
+      },
+      removeProject: async (project) => {
+        const node = nodeOf(project)
+        const row = refusalRow(project.id, node, project.instance)
+        dismissRefusal(row)
+        try {
+          await projectsApi(fetch, storage, node, project.instance).remove(project.id)
+        } catch (error) {
+          return refuse(row, error)
+        }
+        const { group } = get()
+        if (group !== null && nodeOf(group) === node && group.instance === project.instance && inProject(project, group.root)) {
           get().pickProject(null)
         }
         await refreshProjectsOf(node)

@@ -1,0 +1,33 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "repository": {
+        "pullRequest": {
+          "id": "PR_kwDOhello0011",
+          "state": "OPEN",
+          "headRefName": "typo",
+          "headRefOid": "f0f0f00000000000000000000000000000000011",
+          "baseRefName": "main",
+          "isCrossRepository": true,
+          "headRef": {
+            "target": {
+              "oid": "f0f0f00000000000000000000000000000000011"
+            }
+          },
+          "headRepository": {
+            "id": "R_kgDOgracehello",
+            "defaultBranchRef": {
+              "name": "main"
+            }
+          },
+          "baseRef": {
+            "compare": {
+              "behindBy": 0
+            }
+          }
+        }
+      }
+    }
+  }
+}

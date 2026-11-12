@@ -6,22 +6,27 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use lru::LruCache;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
 
 use super::GitHub;
 use super::api::{Api, Raw};
+use super::branches::waiting_checks;
 use super::queries::{COMMENTS, DETAIL, Document, LIST, REVIEWS, THREADS};
+use super::search;
 use super::wire::{
-    CheckRun, CheckRuns, CombinedStatus, CommitState, CommitStatus, Comparison, Conversation,
-    DetailRepository, Nodes, Pull, PullFile, PullRequestOf, PullRequests, RepositoryData,
-    RestRepository, ReviewThreads, Reviews, ThreadNode,
+    BaseRef, CheckRun, CheckRuns, CombinedStatus, CommitState, CommitStatus, Comparison,
+    Conversation, DetailRepository, Nodes, Permission, Pull, PullFile, PullRequestOf, PullRequests,
+    RepositoryData, RestRepository, ReviewThreads, Reviews, ThreadNode, reactions,
 };
 use crate::IntegrationError;
 use crate::change_requests::ChangeRequests;
 use crate::connection::Connection;
 use crate::model::{
-    ChangeRequest, ChangeRequestDetail, ChangeRequestRef, ChangedFile, ChangedFiles, Check,
-    CheckConclusion, CheckStatus, FileRevisions, FileStatus, ListQuery, Page, Permissions, RepoRef,
-    Repository, StateFilter, Thread,
+    ChangeRequest, ChangeRequestDetail, ChangeRequestRef, ChangeRequestState, ChangeStats,
+    ChangedFile, ChangedFiles, Check, CheckConclusion, CheckStatus, CheckoutSource, CloneUrls,
+    FileRevisions, FileStatus, ListQuery, Page, Participant, Permissions, Person, RepoRef,
+    Repository, Review, ReviewState, ReviewVerdict, Reviewer, ReviewerOutcome, SearchQuery,
+    SearchResult, StateFilter, Thread, Viewer,
 };
 
 pub(super) const REPOS: &str = "repos";
@@ -44,6 +49,10 @@ const LIST_PAGE_SIZE: u32 = 30;
 const MAX_FILE_PAGES: usize = 30;
 const MAX_CHECK_PAGES: usize = 10;
 const MAX_CONNECTION_PAGES: usize = 20;
+/// Where GitHub keeps every pull request's head in the base repository.
+const PULL_REFS: &str = "refs/pull/";
+const PULL_HEAD_SUFFIX: &str = "/head";
+const REVISION_BYTES: usize = 20;
 pub(super) const MAX_SIDE_BYTES: usize = 1024 * 1024;
 /// As git decides: a NUL among the first bytes makes a file binary.
 const BINARY_SNIFF_BYTES: usize = 8000;
@@ -83,6 +92,29 @@ struct ChangeVariables<'a> {
     after: Option<&'a str>,
 }
 
+/// A pull request with the ref its head is kept under in the base
+/// repository, which `compare` measures against.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct HeadVariables<'a> {
+    owner: &'a str,
+    name: &'a str,
+    number: u64,
+    pull_head: String,
+}
+
+impl<'a> HeadVariables<'a> {
+    pub(super) fn of(change: &'a ChangeRequestRef) -> Result<Self, IntegrationError> {
+        let (owner, name) = owner_and_name(&change.repo)?;
+        Ok(Self {
+            owner,
+            name,
+            number: change.number,
+            pull_head: pull_head(change.number),
+        })
+    }
+}
+
 /// One side of a changed file.
 enum Fetched {
     Absent,
@@ -106,6 +138,10 @@ impl ChangeRequests for GitHub {
         Ok(Repository {
             default_branch: found.default_branch,
             can_create: found.permissions.is_none_or(|permissions| permissions.push),
+            clone_urls: found.clone_url.map(|https| CloneUrls {
+                https,
+                ssh: found.ssh_url,
+            }),
         })
     }
 
@@ -148,30 +184,35 @@ impl ChangeRequests for GitHub {
         change: &ChangeRequestRef,
     ) -> Result<ChangeRequestDetail, IntegrationError> {
         let api = Api::new(connection)?;
-        let (owner, name) = owner_and_name(&change.repo)?;
-        let data: RepositoryData<DetailRepository> = api.query(
-            &DETAIL,
-            &ChangeVariables {
-                owner,
-                name,
-                number: change.number,
-                after: None,
-            },
-        )?;
+        let data: RepositoryData<DetailRepository> =
+            api.query(&DETAIL, &HeadVariables::of(change)?)?;
         let repository = data.repository.ok_or_else(|| not_found(change))?;
         let detail = repository.pull_request.ok_or_else(|| not_found(change))?;
-        let writes = repository
-            .viewer_permission
-            .is_some_and(|permission| permission.writes());
-        let comments_list = all_pages(detail.conversation, |after| {
+        let permission = repository.viewer_permission;
+        let writes = permission.as_ref().is_some_and(Permission::writes);
+        let triages = writes || permission == Some(Permission::Triage);
+        let comments_list = all_pages(detail.conversation, MAX_CONNECTION_PAGES, |after| {
             Ok(pull_query::<Conversation>(&api, &COMMENTS, change, Some(after))?.conversation)
         })?;
-        let reviews = all_pages(detail.reviews, |after| {
+        let reviews: Vec<Review> = all_pages(detail.reviews, MAX_CONNECTION_PAGES, |after| {
             Ok(pull_query::<Reviews>(&api, &REVIEWS, change, Some(after))?.reviews)
-        })?;
+        })?
+        .into_iter()
+        .map(Into::into)
+        .collect();
         let comment = !detail.locked || writes;
+        let summary = ChangeRequest::from(detail.summary);
+        let requested = detail
+            .review_requests
+            .map(|requests| requests.nodes)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|request| request.requested_reviewer?.participant())
+            .collect();
+        let reviewers = reviewers(summary.author.as_ref(), &reviews, requested);
+        let merged_or_closed = summary.state != ChangeRequestState::Open;
         Ok(ChangeRequestDetail {
-            summary: detail.summary.into(),
+            summary,
             body: detail.body,
             mergeable: detail.merge_state_status.into(),
             permissions: Permissions {
@@ -181,8 +222,31 @@ impl ChangeRequests for GitHub {
                 resolve: writes || detail.viewer_did_author,
                 close: detail.viewer_can_update,
             },
+            viewer: Viewer {
+                can_update: detail.viewer_can_update,
+                can_merge: writes,
+                can_triage: triages,
+                can_update_branch: detail.viewer_can_update_branch,
+                can_delete_branch: detail
+                    .head_repository
+                    .and_then(|head| head.viewer_permission)
+                    .as_ref()
+                    .is_some_and(Permission::writes),
+                can_approve_workflows: writes && detail.is_cross_repository && !merged_or_closed,
+                is_author: detail.viewer_did_author,
+            },
+            reactions: reactions(detail.reaction_groups),
+            reviewers,
+            auto_merge: detail.auto_merge_request.map(Into::into),
+            auto_merge_allowed: repository.merge.auto_merge_allowed.unwrap_or(false),
+            merge_queue: detail.is_merge_queue_enabled,
+            behind_by: BaseRef::behind_by(detail.base_ref),
+            merge_methods: repository.merge.methods(),
+            verdicts: detail
+                .viewer_did_author
+                .then(|| vec![ReviewVerdict::Comment]),
             comments_list: comments_list.into_iter().map(Into::into).collect(),
-            reviews: reviews.into_iter().map(Into::into).collect(),
+            reviews,
         })
     }
 
@@ -193,12 +257,13 @@ impl ChangeRequests for GitHub {
     ) -> Result<Vec<Check>, IntegrationError> {
         let api = Api::new(connection)?;
         let (owner, name) = owner_and_name(&change.repo)?;
-        let sha = pull(&api, change)?.head.sha;
+        let pull = pull(&api, change)?;
+        let sha = &pull.head.sha;
         let mut checks = Vec::new();
         for page in 1..=MAX_CHECK_PAGES {
             let page = page.to_string();
             let runs: CheckRuns = api.get(
-                &[REPOS, owner, name, COMMITS, &sha, CHECK_RUNS],
+                &[REPOS, owner, name, COMMITS, sha, CHECK_RUNS],
                 &[(PER_PAGE, PAGE_SIZE_TEXT), (PAGE, &page)],
             )?;
             let full = runs.check_runs.len() == PAGE_SIZE;
@@ -208,10 +273,12 @@ impl ChangeRequests for GitHub {
             }
         }
         let combined: CombinedStatus = api.get(
-            &[REPOS, owner, name, COMMITS, &sha, STATUS],
+            &[REPOS, owner, name, COMMITS, sha, STATUS],
             &[(PER_PAGE, PAGE_SIZE_TEXT)],
         )?;
         checks.extend(combined.statuses.into_iter().map(status_check));
+        let waiting = waiting_checks(&api, change, &pull, &checks)?;
+        checks.extend(waiting);
         Ok(checks)
     }
 
@@ -308,9 +375,50 @@ impl ChangeRequests for GitHub {
         let page = |after: Option<&str>| {
             Ok(pull_query::<ReviewThreads>(&api, &THREADS, change, after)?.review_threads)
         };
-        let threads = all_pages(page(None)?, |after| page(Some(after)))?;
+        let threads = all_pages(page(None)?, MAX_CONNECTION_PAGES, |after| page(Some(after)))?;
         Ok(threads.into_iter().map(thread).collect())
     }
+
+    /// GitHub keeps every head, a fork's too, under `refs/pull/<number>/head`
+    /// in the base repository. A head whose repository is gone is not in the
+    /// same repository.
+    fn checkout_source(
+        &self,
+        connection: &Connection,
+        change: &ChangeRequestRef,
+    ) -> Result<CheckoutSource, IntegrationError> {
+        let pull = pull(&Api::new(connection)?, change)?;
+        let same_repository = match (&pull.head.repo, &pull.base.repo) {
+            (Some(head), Some(base)) => head.full_name.eq_ignore_ascii_case(&base.full_name),
+            _ => false,
+        };
+        Ok(CheckoutSource {
+            fetch_ref: pull_head(change.number),
+            head_ref: pull.head.branch.unwrap_or_default(),
+            head_sha: pull.head.sha,
+            same_repository,
+        })
+    }
+
+    fn search_change_requests(
+        &self,
+        connection: &Connection,
+        query: &SearchQuery,
+    ) -> Result<SearchResult, IntegrationError> {
+        search::search(&Api::new(connection)?, connection, query)
+    }
+
+    fn stats(
+        &self,
+        connection: &Connection,
+        changes: &[ChangeRequestRef],
+    ) -> Result<Vec<ChangeStats>, IntegrationError> {
+        search::stats(&Api::new(connection)?, changes)
+    }
+}
+
+fn pull_head(number: u64) -> String {
+    format!("{PULL_REFS}{number}{PULL_HEAD_SUFFIX}")
 }
 
 pub(super) fn owner_and_name(repo: &RepoRef) -> Result<(&str, &str), IntegrationError> {
@@ -321,7 +429,7 @@ pub(super) fn owner_and_name(repo: &RepoRef) -> Result<(&str, &str), Integration
     }
 }
 
-fn not_found(change: &ChangeRequestRef) -> IntegrationError {
+pub(super) fn not_found(change: &ChangeRequestRef) -> IntegrationError {
     IntegrationError::NotFound(format!("{}#{} {NOT_FOUND}", change.repo, change.number))
 }
 
@@ -355,14 +463,15 @@ pub(super) fn pull_query<T: DeserializeOwned>(
         .ok_or_else(|| not_found(change))
 }
 
-/// `first` and the pages after it, up to a cap.
-fn all_pages<T>(
+/// `first` and the pages after it, `max_pages` in all.
+pub(super) fn all_pages<T>(
     first: Nodes<T>,
+    max_pages: usize,
     mut page: impl FnMut(&str) -> Result<Nodes<T>, IntegrationError>,
 ) -> Result<Vec<T>, IntegrationError> {
     let mut items = first.nodes;
     let mut cursor = first.page_info.cursor();
-    for _ in 1..MAX_CONNECTION_PAGES {
+    for _ in 1..max_pages {
         let Some(after) = cursor else {
             break;
         };
@@ -442,7 +551,77 @@ fn changed_file(file: PullFile) -> ChangedFile {
         status,
         additions: file.additions,
         deletions: file.deletions,
+        revision: file
+            .sha
+            .or_else(|| file.patch.as_deref().map(patch_revision)),
     }
+}
+
+/// An id for a change GitHub names no blob for, which moves when its patch
+/// does.
+fn patch_revision(patch: &str) -> String {
+    Sha256::digest(patch.as_bytes())
+        .iter()
+        .take(REVISION_BYTES)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Who reviewed and who is asked to, each once. A reviewer's latest approval,
+/// change request or dismissal stands over a later comment, and a pending
+/// request over any review. The author never reviews their own change.
+fn reviewers(
+    author: Option<&Person>,
+    reviews: &[Review],
+    requested: Vec<Participant>,
+) -> Vec<Reviewer> {
+    let mut reviewers: Vec<Reviewer> = Vec::new();
+    for review in reviews {
+        let Some(login) = review.author.as_ref().map(|person| &person.login) else {
+            continue;
+        };
+        if author.is_some_and(|author| &author.login == login) {
+            continue;
+        }
+        let outcome = match review.state {
+            ReviewState::Approved => ReviewerOutcome::Approved,
+            ReviewState::ChangesRequested => ReviewerOutcome::ChangesRequested,
+            ReviewState::Dismissed => ReviewerOutcome::Dismissed,
+            ReviewState::Commented => ReviewerOutcome::Commented,
+            ReviewState::Pending => continue,
+        };
+        match reviewers
+            .iter_mut()
+            .find(|reviewer| !reviewer.participant.team && &reviewer.participant.login == login)
+        {
+            Some(known) if outcome != ReviewerOutcome::Commented => known.outcome = outcome,
+            Some(_) => {}
+            None => reviewers.push(Reviewer {
+                participant: Participant {
+                    login: login.clone(),
+                    name: review
+                        .author
+                        .as_ref()
+                        .and_then(|person| person.name.clone()),
+                    team: false,
+                },
+                outcome,
+            }),
+        }
+    }
+    for participant in requested {
+        match reviewers.iter_mut().find(|reviewer| {
+            reviewer.participant.team == participant.team
+                && reviewer.participant.login == participant.login
+        }) {
+            Some(known) => known.outcome = ReviewerOutcome::Requested,
+            None => reviewers.push(Reviewer {
+                participant,
+                outcome: ReviewerOutcome::Requested,
+            }),
+        }
+    }
+    reviewers
 }
 
 fn run_check(run: CheckRun) -> Check {

@@ -159,6 +159,31 @@ One side question runs at a time per session, and a second fails with `invalid_r
 
 A read is the user's own, as an `@server:uri` mention in the TUI is, so it asks no approval. The `uri` must be one the server lists or one its templates match, or the read fails with `invalid_params`. A session without MCP servers lists none and fails a read with `invalid_request`.
 
+### Change request text (experimental)
+
+| Method | What it does |
+| --- | --- |
+| `_caudra/changeRequest/compose` | Takes `sessionId`, `base`, `head`, `noun`, and optionally `template`. Answers `{"title", "body"}`, a title and Markdown description for a change request that proposes `head` for `base`, written by the session's model from the commits, the diffstat, and the diff between them. `noun` names the kind of change request, such as `pull request` or `merge request`. `template` is a description template for the model to follow |
+
+This is how the [web UI](/docs/integrations/#create-a-pull-request) fills in a new pull request. Git reads the branches in the session's directory. A branch that is not there resolves to a remote's branch of that name, `origin` first. The model reads at most 20 KiB of commit messages, 20 KiB of diffstat, 60 KiB of diff, and 8 KiB of template, and Caudra marks each part it cut. Like a [side question](#side-questions-experimental), the request never enters the transcript, and its spend counts toward the session's with the purpose `change_request`. `$/cancel_request` naming the request stops the model and Git, and the request fails with `request_cancelled` (`-32800`). Closing the session stops it too.
+
+A request fails with `invalid_params` and one of these messages:
+
+- `That branch name cannot be used`: `base` or `head` is empty, longer than 256 bytes, starts with `-`, or holds whitespace or a control character.
+- `Name the kind of change request, such as pull request`: `noun` is blank, longer than 64 characters, or holds a control character.
+- `The template is over 64 KiB`.
+- `There is no branch here named <name>`.
+
+It fails with `invalid_request` and one of these:
+
+- `The head branch has no commits that the base branch lacks`.
+- `Git could not read the changes: <reason>`.
+- `The model did not answer with a title and description`.
+- `Only a session that runs on this machine can generate the text`.
+- `This session cannot record what generating the text would spend`.
+
+A provider error fails it as a turn's would, as [Errors](#errors) describes. Sessions list `changeRequestCompose` in `_meta.caudra.features` only when they can run it.
+
 ### Native session controls (experimental)
 
 An ACP host can expose an existing native session through its own controller. Clients load that session by its existing id and share the owner's live conversation, queue, permissions, and questions. The owner still saves the session and controls its lifetime. Closing the session or disconnecting detaches that connection without stopping the native owner or another controller's work. Prompts it queued stay in the queue and run in their turn.
@@ -400,6 +425,7 @@ The `initialize` answer to an opted-in client also carries `agentCapabilities._m
 | `session/changes` | [Changed files](#changed-files-experimental): `_caudra/session/changes` and `_caudra/session/changes/diff` |
 | `diff` | `_caudra/diff` for [changed files](#changed-files-experimental) |
 | `mcp/resources` | [MCP resources](#mcp-resources-experimental): `_caudra/mcp/resources` and `_caudra/mcp/resource/read` |
+| `changeRequestCompose` | [Change request text](#change-request-text-experimental): `_caudra/changeRequest/compose` |
 | `session/new/model` | An explicit model spec in the new-session request's `_meta.caudra.model` |
 | `workflow`, `automation`, `goal`, `autopilot` | The corresponding [native control](#native-session-controls-experimental) method |
 | `session/revert`, `session/unrevert` | Conversation and file restore controls |

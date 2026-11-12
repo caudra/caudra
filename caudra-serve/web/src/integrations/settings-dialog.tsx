@@ -9,16 +9,30 @@ import { ExternalLink, IntegrationFailure } from "./parts"
 import { integrationIcon } from "./registry"
 import type { Connection, Descriptor } from "./schema"
 import { useIntegrations } from "./use-integrations"
+import { normalizeHost } from "./connection"
 
 export const DISCONNECT_WARNING = "Caudra deletes the saved connection and its credentials. To use this service again, connect again."
 export const SECURE_CONTEXT_REQUIRED = "Use HTTPS or localhost to send a token. This page is not a secure context, so Caudra will not send your credentials."
 const CONTROL = "pointer-coarse:min-h-11"
+
+export function tokenHelpUrl(template: string | null, host: string): string | null {
+  if (!template?.includes("{host}")) return template
+  const name = normalizeHost(host)
+  if (!name) return null
+  try {
+    const url = new URL(`https://${name}`)
+    if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) return null
+    return template.replaceAll("{host}", name)
+  } catch { return null }
+}
 
 export function ConnectForm({ descriptor }: { descriptor: Descriptor }) {
   const id = useId()
   const client = useApp(state => state.integrationsClient)
   const refresh = useApp(state => state.refreshIntegrations)
   const [source, setSource] = useState(descriptor.sources[0] ?? "token")
+  const [host, setHost] = useState(descriptor.default_host ?? "")
+  const tokenUrl = tokenHelpUrl(descriptor.token_url, host)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>(null)
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -37,6 +51,7 @@ export function ConnectForm({ descriptor }: { descriptor: Descriptor }) {
     try {
       await client.connect({ integration: descriptor.id, host, source, fields })
       form.reset()
+      setHost(descriptor.default_host ?? "")
       await refresh()
     } catch (error) { setError(error) }
     finally { setBusy(false) }
@@ -44,13 +59,13 @@ export function ConnectForm({ descriptor }: { descriptor: Descriptor }) {
   return <form onSubmit={event => { void submit(event) }} className="space-y-3">
     <div className="space-y-1">
       <label htmlFor={`${id}-host`} className="text-sm">{descriptor.host_label}</label>
-      <Input id={`${id}-host`} name="host" defaultValue={descriptor.default_host ?? ""} placeholder={descriptor.host_placeholder} required disabled={busy} className={CONTROL} autoCapitalize="none" spellCheck={false} />
+      <Input id={`${id}-host`} name="host" defaultValue={descriptor.default_host ?? ""} onChange={event => setHost(event.target.value)} placeholder={descriptor.host_placeholder} required disabled={busy} className={CONTROL} autoCapitalize="none" spellCheck={false} />
     </div>
     {descriptor.sources.length > 1 && <fieldset disabled={busy} className="space-y-1">
       <legend className="text-sm">Connect with</legend>
       {descriptor.sources.map(value => <label key={value} className="flex min-h-8 items-center gap-2 text-sm pointer-coarse:min-h-11">
         <input type="radio" name={`${id}-source`} value={value} checked={source === value} onChange={() => setSource(value)} />
-        {value === "cli" ? "Use this machine's gh login" : "Token"}
+        {value === "cli" ? `Use this machine's ${descriptor.cli_name ?? "CLI"} login` : "Token"}
       </label>)}
     </fieldset>}
     {source === "token" && <>
@@ -58,7 +73,7 @@ export function ConnectForm({ descriptor }: { descriptor: Descriptor }) {
         <label htmlFor={`${id}-${field.id}`} className="text-sm">{field.label}</label>
         <Input id={`${id}-${field.id}`} name={`field:${field.id}`} type={field.secret ? "password" : "text"} placeholder={field.placeholder} required disabled={busy} autoComplete="off" className={CONTROL} />
       </div>)}
-      {descriptor.token_url && <ExternalLink url={descriptor.token_url}>Create a token</ExternalLink>}
+      {tokenUrl && <ExternalLink url={tokenUrl}>Create a token</ExternalLink>}
       {!window.isSecureContext && descriptor.fields.some(field => field.secret) && <p className="text-sm text-muted-foreground">{SECURE_CONTEXT_REQUIRED}</p>}
     </>}
     {error !== null && <IntegrationFailure error={error} />}

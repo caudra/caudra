@@ -1,0 +1,32 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "repository": {
+        "labels": {
+          "pageInfo": {
+            "hasNextPage": false,
+            "endCursor": "Y3Vyc29yOjM="
+          },
+          "nodes": [
+            {
+              "name": "bug",
+              "color": "d73a4a",
+              "description": "Something is not working"
+            },
+            {
+              "name": "documentation",
+              "color": "0075ca",
+              "description": "Improvements or additions to documentation"
+            },
+            {
+              "name": "enhancement",
+              "color": "a2eeef",
+              "description": "New feature or request"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

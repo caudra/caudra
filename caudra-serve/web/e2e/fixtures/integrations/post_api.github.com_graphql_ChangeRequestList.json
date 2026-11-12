@@ -16,9 +16,9 @@
               "state": "OPEN",
               "isDraft": false,
               "author": {
-                "login": "grace",
-                "url": "https://github.com/grace",
-                "name": "Grace Hopper"
+                "login": "alan",
+                "url": "https://github.com/alan",
+                "name": "Alan Turing"
               },
               "headRefName": "feature",
               "headRefOid": "c0ffee0000000000000000000000000000000007",
@@ -42,6 +42,91 @@
                     }
                   }
                 ]
+              },
+              "labels": {
+                "nodes": [
+                  {
+                    "name": "enhancement",
+                    "color": "a2eeef",
+                    "description": "New feature or request"
+                  }
+                ]
+              }
+            },
+            {
+              "number": 8,
+              "title": "Add a farewell",
+              "url": "https://github.com/octo/hello/pull/8",
+              "state": "CLOSED",
+              "isDraft": false,
+              "author": {
+                "login": "ada",
+                "url": "https://github.com/ada",
+                "name": "Ada Lovelace"
+              },
+              "headRefName": "feature2",
+              "headRefOid": "fa2e110000000000000000000000000000000008",
+              "baseRefName": "main",
+              "createdAt": "2026-11-10T11:30:00Z",
+              "updatedAt": "2026-11-10T11:30:00Z",
+              "comments": {
+                "totalCount": 0
+              },
+              "reviewDecision": null,
+              "additions": 4,
+              "deletions": 0,
+              "changedFiles": 1,
+              "commits": {
+                "nodes": [
+                  {
+                    "commit": {
+                      "statusCheckRollup": {
+                        "state": "SUCCESS"
+                      }
+                    }
+                  }
+                ]
+              },
+              "labels": {
+                "nodes": []
+              }
+            },
+            {
+              "number": 9,
+              "title": "Greet in French",
+              "url": "https://github.com/octo/hello/pull/9",
+              "state": "MERGED",
+              "isDraft": false,
+              "author": {
+                "login": "alan",
+                "url": "https://github.com/alan",
+                "name": "Alan Turing"
+              },
+              "headRefName": "french",
+              "headRefOid": "f4e4c40000000000000000000000000000000009",
+              "baseRefName": "main",
+              "createdAt": "2026-11-09T15:00:00Z",
+              "updatedAt": "2026-11-09T15:00:00Z",
+              "comments": {
+                "totalCount": 0
+              },
+              "reviewDecision": null,
+              "additions": 4,
+              "deletions": 0,
+              "changedFiles": 1,
+              "commits": {
+                "nodes": [
+                  {
+                    "commit": {
+                      "statusCheckRollup": {
+                        "state": "SUCCESS"
+                      }
+                    }
+                  }
+                ]
+              },
+              "labels": {
+                "nodes": []
               }
             }
           ]

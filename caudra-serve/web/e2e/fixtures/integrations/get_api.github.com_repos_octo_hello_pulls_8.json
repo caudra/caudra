@@ -1,0 +1,29 @@
+{
+  "status": 200,
+  "body": {
+    "number": 8,
+    "node_id": "PR_kwDOhello0008",
+    "state": "closed",
+    "merged": false,
+    "head": {
+      "ref": "feature2",
+      "sha": "fa2e110000000000000000000000000000000008",
+      "repo": {
+        "full_name": "octo/hello",
+        "owner": {
+          "login": "octo"
+        }
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "ba5e000000000000000000000000000000000002",
+      "repo": {
+        "full_name": "octo/hello",
+        "owner": {
+          "login": "octo"
+        }
+      }
+    }
+  }
+}

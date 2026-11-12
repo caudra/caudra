@@ -1,10 +1,11 @@
 import { Button } from "@/components/ui/button"
 import { useApp } from "@/store"
-import { IntegrationMarkdown, PersonLabel } from "../parts"
+import { PersonLabel } from "../parts"
 import type { Capabilities, ChangeRequestDetail, RequestRef, Thread } from "../schema"
 import { AddToChat, threadText } from "./add-to-chat"
 import { CommentBox } from "./review"
 import type { WriteAction } from "./use-write"
+import { CommentContent } from "./editing"
 
 export function ReviewThread({ thread, request, detail, capabilities, write }: { thread: Thread; request: RequestRef; detail: ChangeRequestDetail; capabilities: Capabilities | undefined; write: WriteAction }) {
   const client = useApp(state => state.integrationsClient)
@@ -17,7 +18,7 @@ export function ReviewThread({ thread, request, detail, capabilities, write }: {
     </summary>
     <div className="mt-3 space-y-3">
       {thread.comments.map(comment => <article key={comment.id} className="space-y-2">
-        <PersonLabel person={comment.author} /><IntegrationMarkdown text={comment.body} />
+        <PersonLabel person={comment.author} /><CommentContent comment={comment} />
       </article>)}
       <div className="flex flex-wrap gap-2">
         <AddToChat name={`Review ${thread.path}:${thread.line ?? "unknown"}`} text={threadText(thread, detail.url)} />

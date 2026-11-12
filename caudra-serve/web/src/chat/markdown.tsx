@@ -13,6 +13,7 @@ import {
   useRef,
   useState,
   type ReactNode,
+  type ComponentType,
 } from "react"
 import { ImageIcon } from "lucide-react"
 import ReactMarkdown, { type Components, type ExtraProps, type Options } from "react-markdown"
@@ -31,6 +32,7 @@ import { cn } from "@/lib/utils"
 import { useMediaCwd } from "@/media/context"
 import { markdownImagePath } from "@/media/model"
 import { ImageThumbnail } from "@/media/row"
+import { MediaResolver, RemoteImage, RemoteVideo } from "@/media/remote"
 import "@/chat/markdown.css"
 import "@/chat/streaming.css"
 
@@ -95,9 +97,13 @@ function FootnoteLink({ href, id, children }: { href: string; id: string | undef
 
 /** Whether text renders inside a link, where another link cannot go. */
 const InsideLink = createContext(false)
+export const MarkdownPlugins = createContext<NonNullable<Options["rehypePlugins"]>>([])
+export const MarkdownLink = createContext<ComponentType<{ href: string; children: ReactNode }> | null>(null)
 
 function Link({ href, children }: { href: string; children: ReactNode }) {
   const openDocs = useContext(DocsLinks)
+  const Enhanced = useContext(MarkdownLink)
+  if (Enhanced) return <Enhanced href={href}><InsideLink value>{children}</InsideLink></Enhanced>
   return (
     <a
       href={href}
@@ -122,6 +128,9 @@ function MarkdownImage({ src, alt }: { src: unknown; alt: string | undefined }) 
   const cwd = useMediaCwd()
   const local = useContext(LocalImages)
   const insideLink = useContext(InsideLink)
+  const resolver = useContext(MediaResolver)
+  const resolved = typeof src === "string" ? resolver?.resolve(src) : null
+  if (resolved) return <RemoteImage url={resolved} alt={alt} linked={insideLink} />
   const remote = linkable(src)
   if (remote !== null) {
     const label = (
@@ -138,6 +147,14 @@ function MarkdownImage({ src, alt }: { src: unknown; alt: string | undefined }) 
 }
 
 export const COMPONENTS: Components = {
+  p: function Paragraph({ node, children, ...props }) {
+    const resolver = useContext(MediaResolver)
+    const child = node?.children.length === 1 ? node.children[0] : null
+    const href = child?.type === "element" && child.tagName === "a" ? child.properties.href : null
+    const bare = child?.type === "element" && child.children.length === 1 && child.children[0]?.type === "text" && child.children[0].value === href
+    const url = bare && typeof href === "string" ? resolver?.resolve(href) : null
+    return <p {...props}>{url ? <RemoteVideo url={url} fallback={children} /> : children}</p>
+  },
   a: ({ href, id, node, children }) => {
     if (href !== undefined && isFootnoteLink(node)) {
       return (
@@ -171,8 +188,9 @@ function InlineCode({ children, className }: { children?: ReactNode; className?:
 type Density = "compact" | "document"
 
 const Block = memo(function Block({ text, ids, skipHtml }: { text: string; ids: Options["remarkRehypeOptions"]; skipHtml?: boolean }) {
+  const plugins = useContext(MarkdownPlugins)
   return (
-    <ReactMarkdown remarkPlugins={REMARK_PLUGINS} remarkRehypeOptions={ids} components={COMPONENTS} skipHtml={skipHtml}>
+    <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={plugins} remarkRehypeOptions={ids} components={COMPONENTS} skipHtml={skipHtml}>
       {text}
     </ReactMarkdown>
   )
@@ -229,12 +247,14 @@ export function Markdown({
   density = "compact",
   streaming = false,
   html = false,
+  onTaskToggle,
 }: {
   text: string
   className?: string
   density?: Density
   streaming?: boolean
   html?: boolean
+  onTaskToggle?: (offset: number) => void
 }) {
   const [pages, setPages] = useState(1)
   const { shown: clipped, hidden, uncounted } = clipText(text, pages)
@@ -263,7 +283,7 @@ export function Markdown({
       <Streaming value={streaming}><div ref={host} className={cn("markdown relative min-w-0 break-words", className)} data-density={density} data-streaming={streaming || undefined}>
         {html ? (
           <Suspense fallback={<Block text={shown} ids={ids} skipHtml />}>
-            <HtmlMarkdown text={shown} prefix={ids.clobberPrefix} />
+            <HtmlMarkdown text={onTaskToggle ? clipped : shown} prefix={ids.clobberPrefix} onTaskToggle={onTaskToggle} />
           </Suspense>
         ) : (
           blocks.map((block, index) => <Block key={index} text={block} ids={ids} />)

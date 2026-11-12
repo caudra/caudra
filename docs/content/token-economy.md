@@ -199,6 +199,7 @@ Every row records why the model was called, so you can separate the conversation
 | `title` | Naming a session |
 | `btw` | `/btw` questions asked beside the conversation |
 | `extract` | `/extract` lists and the requirements section of a compaction summary |
+| `change_request` | Pull and merge request titles and descriptions that `caudra serve` generates |
 | `memory` | Summarizing [project memory](/docs/memory/#summaries-and-spend) in the background |
 | `autopilot` | [Autopilot](/docs/autopilot/) decisions about prompts, questions, plans, and stalls |
 | `decision` | [Decision engine](/docs/providers/#decision-endpoints) calls: Auto mode, advice, screening, reranking, and `decide()` / `rerank()` |

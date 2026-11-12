@@ -10,16 +10,21 @@ mod error;
 #[cfg(debug_assertions)]
 pub mod fixture;
 mod github;
+mod gitlab;
 pub mod hub;
 pub mod integration;
 pub mod issues;
 mod jira;
 pub mod limits;
+pub mod media;
 pub mod model;
+pub mod references;
 pub mod registry;
+pub mod repositories;
 #[cfg(test)]
 mod testing;
 pub mod transport;
+mod viewed_store;
 
 use std::sync::Arc;
 

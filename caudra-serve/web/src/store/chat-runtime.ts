@@ -4,7 +4,7 @@ import type { StoreApi } from "zustand/vanilla"
 import { connectAcp, type AcpChannel, type AcpEvents, type AskAnswer } from "@/acp/connection"
 import type { OpenSocket } from "@/acp/socket"
 import { TICKET_PATH } from "@/acp/wire"
-import { chatTab, chatTabId } from "@/center/model"
+import { chatTab } from "@/center/model"
 import type { ModelCatalog } from "@/composer/catalog"
 import { Refused } from "@/lib/api"
 import { nodeOf } from "@/lib/node"
@@ -453,9 +453,10 @@ export function createChatRuntime(
         void (effect.cwd === undefined ? get().refreshProjects() : get().refreshProjectsFor(effect.cwd, effect.node))
         return
       case "CloseChat":
-        get().dropCenterTab(chatTabId(effect.sessionId))
+        get().reconcileCenterTabs((tab) => tab.kind === "chat" && tab.session === effect.sessionId, [])
         return
       case "ShowSession": {
+        if (effect.placement === "follow" || effect.placement === "retarget") get().pickScopeOf(effect.sessionId)
         deps.route.write(effect.sessionId)
         const shown = get().sessions[effect.sessionId]
         get().placeChat(chatTab(effect.sessionId, nodeOf(shown), shown?.instance), effect.placement)

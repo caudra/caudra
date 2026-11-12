@@ -6,11 +6,23 @@
     "state": "open",
     "head": {
       "ref": "feature",
-      "sha": "c0ffee0000000000000000000000000000000007"
+      "sha": "c0ffee0000000000000000000000000000000007",
+      "repo": {
+        "full_name": "octo/hello",
+        "owner": {
+          "login": "octo"
+        }
+      }
     },
     "base": {
       "ref": "main",
-      "sha": "ba5e000000000000000000000000000000000002"
+      "sha": "ba5e000000000000000000000000000000000002",
+      "repo": {
+        "full_name": "octo/hello",
+        "owner": {
+          "login": "octo"
+        }
+      }
     }
   }
 }

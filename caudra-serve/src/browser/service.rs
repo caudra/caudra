@@ -329,6 +329,19 @@ impl Browsers {
         }
     }
 
+    /// Stops project `id`'s browser and tells of it no more, as once its
+    /// project is removed.
+    pub(crate) async fn stop(&self, id: &str) {
+        let supervisor = locked(&self.supervisors).remove(id);
+        let known = locked(&self.known).remove(id);
+        if let Some(supervisor) = &supervisor {
+            supervisor.stop().await;
+        }
+        if known || supervisor.is_some() {
+            self.changes.browsers();
+        }
+    }
+
     pub(crate) async fn stop_all(&self) {
         let supervisors: Vec<_> = locked(&self.supervisors).drain().map(|(_, s)| s).collect();
         for supervisor in supervisors {

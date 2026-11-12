@@ -35,7 +35,7 @@ export function attention(
 }
 
 /** What the session `id` wants, from all the page knows of it. */
-export function sessionAttention(state: AppState, id: string): Attention | null {
+export function sessionAttention(state: Pick<AppState, "statuses" | "sessions" | "unseenSessions">, id: string): Attention | null {
   return attention(
     Object.hasOwn(state.statuses, id) ? state.statuses[id] : undefined,
     Object.hasOwn(state.sessions, id) ? state.sessions[id] : undefined,

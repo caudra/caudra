@@ -1,13 +1,14 @@
-import { useMemo } from "react"
+import { createContext, useContext, useMemo } from "react"
 import type { Element, Root, RootContent } from "hast"
 import ReactMarkdown, { type Options } from "react-markdown"
 import rehypeRaw from "rehype-raw"
 import rehypeSanitize, { defaultSchema, type Options as Schema } from "rehype-sanitize"
 
-import { COMPONENTS, REMARK_PLUGINS } from "@/chat/markdown"
+import { COMPONENTS, MarkdownPlugins, REMARK_PLUGINS } from "@/chat/markdown"
 
 const UNPREFIXED_IDS = { clobberPrefix: "" }
 const MATH_CLASSES = ["math-inline", "math-display"]
+const TaskOffset = createContext<number | null>(null)
 
 /** GitHub's allow-list, with the classes remark-math gives `code` and ids
  * under `prefix`. */
@@ -38,17 +39,30 @@ function prefixFootnoteLinks(prefix: string) {
 
 /** Markdown with the HTML in it parsed and cut down to GitHub's allow-list.
  * Its own module, so the HTML parser loads only for a document that asks. */
-export default function HtmlMarkdown({ text, prefix }: { text: string; prefix: string }) {
+export default function HtmlMarkdown({ text, prefix, onTaskToggle }: { text: string; prefix: string; onTaskToggle?: (offset: number) => void }) {
+  const extraPlugins = useContext(MarkdownPlugins)
   const rehypePlugins = useMemo<Options["rehypePlugins"]>(
-    () => [rehypeRaw, [rehypeSanitize, schemaFor(prefix)], prefixFootnoteLinks(prefix)],
-    [prefix]
+    () => [rehypeRaw, [rehypeSanitize, schemaFor(prefix)], prefixFootnoteLinks(prefix), ...extraPlugins],
+    [prefix, extraPlugins]
   )
   return (
     <ReactMarkdown
       remarkPlugins={REMARK_PLUGINS}
       remarkRehypeOptions={UNPREFIXED_IDS}
       rehypePlugins={rehypePlugins}
-      components={COMPONENTS}
+      components={onTaskToggle ? {
+        ...COMPONENTS,
+        li: ({ node, children, ...props }) => {
+          const start = node?.position?.start.offset
+          const marker = start === undefined ? null : /^(?:[-+*]|\d+[.)])\s+(\[[ xX]\])/.exec(text.slice(start))
+          const offset = marker && start !== undefined ? start + marker[0].lastIndexOf("[") : null
+          return <TaskOffset.Provider value={offset}><li {...props}>{children}</li></TaskOffset.Provider>
+        },
+        input: function TaskInput({ node: _node, ...props }) {
+          const offset = useContext(TaskOffset)
+          return <input {...props} disabled={offset === null} aria-label="Toggle task" className="pointer-coarse:min-h-11 pointer-coarse:min-w-11" onChange={() => { if (offset !== null) onTaskToggle(offset) }} />
+        },
+      } : COMPONENTS}
     >
       {text}
     </ReactMarkdown>

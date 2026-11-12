@@ -60,7 +60,7 @@ use crate::server::{Incoming, Queued, Server, SessionSlot};
 use crate::session::SessionState;
 use crate::tabs::{TAB_SESSION, withdraw_client};
 use crate::translate::META_NAMESPACE;
-use crate::{btw, changes, controls, locked, mcp_resources, rename, rewind, tasks};
+use crate::{btw, changes, compose, controls, locked, mcp_resources, rename, rewind, tasks};
 
 pub(crate) const INITIALIZE: &str = "initialize";
 const SESSION_NEW: &str = "session/new";
@@ -379,6 +379,7 @@ impl Server {
             tasks::TASK_TRANSCRIPT => self.task_transcript(caller, &raw),
             btw::BTW_ASK => self.ask_btw(caller, &raw),
             btw::BTW_CANCEL => self.cancel_btw(caller, &raw),
+            compose::CHANGE_REQUEST_COMPOSE => self.compose_change_request(caller, &raw),
             changes::SESSION_CHANGES => self.session_changes(caller, &raw),
             changes::SESSION_CHANGES_DIFF => self.session_changes_diff(caller, &raw),
             changes::DIFF => self.edit_diff(caller, &raw),
@@ -1257,6 +1258,7 @@ impl Server {
         for slot in self.sessions.values_mut() {
             match slot {
                 SessionSlot::Active(state) if state.withdraw_queued(&caller) => return,
+                SessionSlot::Active(state) if state.composing.cancel(&caller) => return,
                 SessionSlot::Active(state) if state.owes(&caller) => {
                     return state.cancel_from(from, None, None);
                 }

@@ -6,6 +6,9 @@
 
 type Json = Record<string, unknown>
 
+export const CHANGE_REQUEST_COMPOSE_FEATURE = "changeRequestCompose"
+export type ComposeRequest = { sessionId: string; base: string; head: string; template?: string; noun: string }
+
 export interface CaudraMeta {
   promptId: string | null
   toolName: string | null

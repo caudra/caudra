@@ -1,0 +1,45 @@
+{
+  "status": 200,
+  "body": [
+    {
+      "id": 301,
+      "type": null,
+      "body": "Names come from the command line.",
+      "author": {
+        "id": 2,
+        "username": "grace",
+        "name": "Grace Hopper",
+        "web_url": "https://gitlab.example.test/grace"
+      },
+      "created_at": "2026-01-02T03:04:05Z",
+      "updated_at": "2026-01-02T03:04:05Z",
+      "system": false,
+      "noteable_id": 1007,
+      "noteable_type": "Issue",
+      "noteable_iid": 3,
+      "resolvable": false,
+      "resolved": false,
+      "position": null
+    },
+    {
+      "id": 302,
+      "type": null,
+      "body": "added ~enhancement label",
+      "author": {
+        "id": 2,
+        "username": "grace",
+        "name": "Grace Hopper",
+        "web_url": "https://gitlab.example.test/grace"
+      },
+      "created_at": "2026-01-02T03:04:05Z",
+      "updated_at": "2026-01-02T03:04:05Z",
+      "system": true,
+      "noteable_id": 1007,
+      "noteable_type": "Issue",
+      "noteable_iid": 3,
+      "resolvable": false,
+      "resolved": false,
+      "position": null
+    }
+  ]
+}

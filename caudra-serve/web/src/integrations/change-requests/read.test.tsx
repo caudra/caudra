@@ -27,12 +27,12 @@ test("branch chip chooses creation time, not response order or update time", asy
 
 test("merges reviews with comments by time and leaves unsubmitted reviews last", () => {
   const comments = [
-    { id: "later", author: null, body: "Later", created_at: LATER, updated_at: LATER, url: null },
-    { id: "first", author: null, body: "First", created_at: TIME, updated_at: TIME, url: null },
+    { id: "later", author: null, body: "Later", created_at: LATER, updated_at: LATER, url: null, can_edit: false, reactions: [] },
+    { id: "first", author: null, body: "First", created_at: TIME, updated_at: TIME, url: null, can_edit: false, reactions: [] },
   ]
   const reviews = [
-    { id: "pending", author: null, state: "pending" as const, body: "Draft", submitted_at: null },
-    { id: "between", author: null, state: "approved" as const, body: "Approved", submitted_at: "2026-11-11T00:00:00Z" },
+    { id: "pending", author: null, state: "pending" as const, body: "Draft", submitted_at: null, reactions: [] },
+    { id: "between", author: null, state: "approved" as const, body: "Approved", submitted_at: "2026-11-11T00:00:00Z", reactions: [] },
   ]
   expect(conversationItems(comments, reviews).map(item => item.id)).toEqual(["comment:first", "review:between", "comment:later", "review:pending"])
 })
@@ -58,7 +58,7 @@ test("rate-limited errors show the server sentence and retry time", async () => 
 
 test("list appends cursor pages, deduplicates and resets when the filter changes", async () => {
   const queries: URLSearchParams[] = []
-  await mount(<ChangeRequestList host={HOST} repo={REPO} />, async path => {
+  await mount(<ChangeRequestList host={HOST} repo={REPO} capabilities={DESCRIPTOR.capabilities} />, async path => {
     const query = new URL(path, "http://localhost").searchParams
     queries.push(query)
     return Response.json(query.get("state") === "closed" ? { items: [], next_cursor: null } : query.has("cursor") ? { items: [REQUEST, NEWEST], next_cursor: null } : { items: [REQUEST], next_cursor: "next-page" })

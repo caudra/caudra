@@ -1,6 +1,6 @@
 import { afterEach, expect, mock, test } from "bun:test"
 import { act } from "react"
-import IntegrationsDialog, { ConnectForm, DISCONNECT_WARNING, SECURE_CONTEXT_REQUIRED } from "./settings-dialog"
+import IntegrationsDialog, { ConnectForm, DISCONNECT_WARNING, SECURE_CONTEXT_REQUIRED, tokenHelpUrl } from "./settings-dialog"
 import { button, cleanup, click, CONNECTION, DESCRIPTOR, HOST, mount } from "./testing"
 
 const SECRET = "one-use-token"
@@ -104,4 +104,19 @@ test("site descriptors ask for a site, email and secret token without a default 
   input("field:token").value = SECRET
   await submit()
   expect(requests).toEqual([{ integration: descriptor.id, host: HOST, source: "token", fields: { email: "alex@example.test", token: SECRET } }])
+})
+
+test("CLI names and token links come from the descriptor and selected host", async () => {
+  setSecure(true)
+  const descriptor = { ...DESCRIPTOR, cli_name: "glab", token_url: "https://{host}/-/user_settings/personal_access_tokens?name=Caudra&scopes=api" }
+  await mount(<ConnectForm descriptor={descriptor} />, async () => Response.json(CONNECTION))
+  expect(document.body.textContent).toContain("Use this machine's glab login")
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input("host"), `${HOST.toUpperCase()}:8443`)
+    input("host").dispatchEvent(new Event("input", { bubbles: true }))
+  })
+  expect(document.querySelector<HTMLAnchorElement>("a")!.href).toBe(`https://${HOST}:8443/-/user_settings/personal_access_tokens?name=Caudra&scopes=api`)
+  expect(tokenHelpUrl(descriptor.token_url, "")).toBeNull()
+  expect(tokenHelpUrl(descriptor.token_url, `user@${HOST}`)).toBeNull()
+  expect(tokenHelpUrl(descriptor.token_url, `${HOST}/wrong`)).toBeNull()
 })

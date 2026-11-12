@@ -1,0 +1,39 @@
+{
+  "status": 201,
+  "body": {
+    "id": "f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0",
+    "individual_note": false,
+    "notes": [
+      {
+        "id": 202,
+        "type": "DiffNote",
+        "body": "Looks good",
+        "author": {
+          "id": 1,
+          "username": "ada",
+          "name": "Ada Lovelace",
+          "web_url": "https://gitlab.example.test/ada"
+        },
+        "created_at": "2026-01-02T03:04:05Z",
+        "updated_at": "2026-01-02T03:04:05Z",
+        "system": false,
+        "noteable_id": 1007,
+        "noteable_type": "MergeRequest",
+        "noteable_iid": 7,
+        "resolvable": true,
+        "resolved": false,
+        "position": {
+          "base_sha": "ba5e000000000000000000000000000000000001",
+          "start_sha": "ba5e000000000000000000000000000000000001",
+          "head_sha": "c0ffee0000000000000000000000000000000007",
+          "old_path": "src/main.rs",
+          "new_path": "src/main.rs",
+          "position_type": "text",
+          "old_line": null,
+          "new_line": 4,
+          "line_range": null
+        }
+      }
+    ]
+  }
+}

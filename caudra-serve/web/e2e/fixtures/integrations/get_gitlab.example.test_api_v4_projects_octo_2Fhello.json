@@ -1,0 +1,24 @@
+{
+  "status": 200,
+  "body": {
+    "id": 42,
+    "path_with_namespace": "octo/hello",
+    "default_branch": "main",
+    "web_url": "https://gitlab.example.test/octo/hello",
+    "http_url_to_repo": "https://gitlab.example.test/octo/hello.git",
+    "ssh_url_to_repo": "git@gitlab.example.test:octo/hello.git",
+    "description": "Says hello",
+    "visibility": "private",
+    "last_activity_at": "2026-01-03T10:00:00Z",
+    "empty_repo": false,
+    "merge_method": "merge",
+    "squash_option": "default_off",
+    "permissions": {
+      "project_access": {
+        "access_level": 40,
+        "notification_level": 3
+      },
+      "group_access": null
+    }
+  }
+}

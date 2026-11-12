@@ -1,3 +1,4 @@
+import { isWorktreeTab, type CenterTab } from "@/center/model"
 import { signedIn } from "@/lib/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
 import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
@@ -6,13 +7,18 @@ import { instancePath } from "@/nodes/routing"
 
 export const PLACE_SEPARATOR = " · "
 export const NO_PROJECTS = "No projects yet."
+export type CloneRequest = { id: string; https_url: string; ssh_url: string | null; parent: string; name?: string }
 
 export function projectsPath(node?: NodeId): string {
   return `${nodePrefix(node)}/projects`
 }
 
+export function projectPath(projectId: string, node?: NodeId): string {
+  return `${projectsPath(node)}/${encodeURIComponent(projectId)}`
+}
+
 export function projectWorktreesPath(projectId: string, node?: NodeId): string {
-  return `${projectsPath(node)}/${encodeURIComponent(projectId)}/worktrees`
+  return `${projectPath(projectId, node)}/worktrees`
 }
 
 export function worktreePath(worktreeId: string, node?: NodeId): string {
@@ -30,7 +36,7 @@ export interface SessionGroup {
 }
 
 export function projectGroup(project: Project): SessionGroup {
-  const sessions = `${projectsPath(project.node)}/${encodeURIComponent(project.id)}/sessions`
+  const sessions = `${projectPath(project.id, project.node)}/sessions`
   return { root: project.root, sessions, ...(project.node ? { node: project.node, instance: project.instance } : {}) }
 }
 
@@ -51,6 +57,8 @@ export interface Worktree {
   id: string
   root: string
   branch: string | null
+  remote?: { host: string; path: string } | null
+  remotes?: { name: string; host: string; path: string }[]
   /** The main checkout, which is never removed. */
   main: boolean
   sessions: ProjectSession[]
@@ -113,8 +121,7 @@ export function placeOf(cwd: string, projects: Project[]): Place | null {
       ...(project.worktrees ?? []).map((tree) => ({ root: tree.root, label: `${project.name}${PLACE_SEPARATOR}${worktreeName(tree)}` })),
     ]
     for (const place of places) {
-      const holds = cwd === place.root || cwd.startsWith(`${place.root}/`)
-      if (holds && place.root.length >= (found?.root.length ?? 0)) found = place
+      if (holds(place.root, cwd) && place.root.length >= (found?.root.length ?? 0)) found = place
     }
   }
   return found
@@ -125,18 +132,92 @@ export function placeLabel(cwd: string, projects: Project[]): string {
   return placeOf(cwd, projects)?.label ?? baseName(cwd)
 }
 
+export function holds(root: string, path: string): boolean {
+  return path === root || path.startsWith(`${root}/`)
+}
+
+/** The roots of a repository's checkouts, or the project's own outside git. */
+export function checkoutRoots(project: Project): string[] {
+  return project.worktrees?.map((tree) => tree.root) ?? [project.root]
+}
+
+/** Whether `cwd` is in the project, in its directory or one of its checkouts. */
+export function inProject(project: Project, cwd: string): boolean {
+  return [project.root, ...checkoutRoots(project)].some((root) => holds(root, cwd))
+}
+
+function projectRow(group: SessionGroup, projects: Project[]): Project | undefined {
+  return projects.find((project) => project.instance === group.instance && projectGroup(project).sessions === group.sessions)
+}
+
+/** The project whose row, or one of whose checkouts' rows, `group` is. */
+export function groupProject(group: SessionGroup, projects: Project[]): Project | undefined {
+  return projects.find(
+    (project) => project.instance === group.instance && [projectGroup(project), ...(project.worktrees ?? []).map(worktreeGroup)].some((row) => row.sessions === group.sessions)
+  )
+}
+
+/** Whether a project's row lists sessions in `cwd`: those in its main
+ * checkout and in its directories outside its linked worktrees. */
+function projectHolds(project: Project, cwd: string): boolean {
+  return inProject(project, cwd) && !(project.worktrees ?? []).some((tree) => !tree.main && holds(tree.root, cwd))
+}
+
+/** Whether the row `group` lists sessions in `cwd`. */
+export function groupHolds(group: SessionGroup, cwd: string, projects: Project[]): boolean {
+  const project = projectRow(group, projects)
+  return project === undefined ? holds(group.root, cwd) : projectHolds(project, cwd)
+}
+
+/** The rows of `projects` that hold `cwd`, the checkouts' first, the
+ * innermost first. */
+export function groupsHolding(cwd: string, projects: Project[]): SessionGroup[] {
+  const trees = projects.flatMap((project) => (project.worktrees ?? []).map(worktreeGroup)).filter((row) => holds(row.root, cwd))
+  const rows = projects.filter((project) => projectHolds(project, cwd)).map(projectGroup)
+  return [...trees.sort((a, b) => b.root.length - a.root.length), ...rows.sort((a, b) => b.root.length - a.root.length)]
+}
+
 /** Whether a listed checkout, or a project outside git, holds `cwd`. */
 export function covers(projects: Project[], cwd: string): boolean {
-  return projects
-    .flatMap((project) => project.worktrees?.map((tree) => tree.root) ?? [project.root])
-    .some((root) => cwd === root || cwd.startsWith(`${root}/`))
+  return projects.flatMap(checkoutRoots).some((root) => holds(root, cwd))
+}
+
+function listedKey(row: { id: string; instance?: string }): string {
+  return `${row.instance ?? ""}/${row.id}`
+}
+
+/** Which tabs on `node` showed what its listing `before` held and `after`
+ * no longer does: a gone checkout's files, diffs, graph, commits and
+ * merges, a gone project's browser, and the chats of the sessions in a gone
+ * project, wherever `cwdOf` places them. */
+export function goneTabs(
+  node: NodeId,
+  before: Project[],
+  after: Project[],
+  cwdOf: (session: string) => string | undefined
+): (tab: CenterTab) => boolean {
+  const kept = new Set(after.flatMap((project) => [project, ...(project.worktrees ?? [])].map(listedKey)))
+  const projects = before.filter((project) => !kept.has(listedKey(project)))
+  const trees = new Set(before.flatMap((project) => project.worktrees ?? []).map(listedKey).filter((key) => !kept.has(key)))
+  return (tab) => {
+    if (!("node" in tab) || tab.node !== node) return false
+    if (isWorktreeTab(tab)) return trees.has(listedKey({ id: tab.worktree, instance: tab.instance }))
+    if (tab.kind === "browser" || tab.kind === "browser-new") return projects.some((project) => project.id === tab.project)
+    if (tab.kind !== "chat") return false
+    const cwd = cwdOf(tab.session)
+    return cwd !== undefined && projects.some((project) => project.instance === tab.instance && inProject(project, cwd))
+  }
 }
 
 export interface ProjectsApi {
+  clone: (request: CloneRequest) => Promise<Project>
+  cancelClone: (id: string) => Promise<void>
   list: () => Promise<Project[]>
   add: (path: string) => Promise<Project>
+  /** Hides the project, archives its sessions, and closes its sessions, terminals and browser. */
+  remove: (projectId: string) => Promise<void>
   /** A worktree on `branch`, or on a branch named for it when empty. */
-  createWorktree: (projectId: string, branch: string, base?: string) => Promise<Worktree>
+  createWorktree: (projectId: string, branch: string, base?: string, upstream?: string) => Promise<Worktree>
   removeWorktree: (worktreeId: string) => Promise<void>
 }
 
@@ -157,10 +238,15 @@ export function projectsApi(fetch: Fetch, storage: TokenStorage, node: NodeId, i
     return (await response.json()) as T
   }
   return {
+    clone: async request => placed(await post(`${projectsPath(node)}/clone`, request), node, instance),
+    cancelClone: async id => { await send(`${projectsPath(node)}/clone/${encodeURIComponent(id)}`, { method: "DELETE" }) },
     list: async () => ((await (await send(projectsPath(node))).json()) as Project[]).map((project) => placed(project, node, instance)),
     add: async (path) => placed(await post(projectsPath(node), { path }), node, instance),
-    createWorktree: async (projectId, branch, base) => {
-      const created = await post<Worktree>(projectWorktreesPath(projectId, node), { branch, ...(base ? { base } : {}) })
+    remove: async (projectId) => {
+      await send(projectPath(projectId, node), { method: "DELETE" })
+    },
+    createWorktree: async (projectId, branch, base, upstream) => {
+      const created = await post<Worktree>(projectWorktreesPath(projectId, node), { branch, ...(base ? { base } : {}), ...(upstream ? { upstream } : {}) })
       return node === SELF_NODE ? created : { ...created, node, instance }
     },
     removeWorktree: async (worktreeId) => {

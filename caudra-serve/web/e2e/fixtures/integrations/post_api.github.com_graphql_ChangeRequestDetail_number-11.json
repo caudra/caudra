@@ -1,0 +1,87 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "repository": {
+        "viewerPermission": "WRITE",
+        "autoMergeAllowed": true,
+        "mergeCommitAllowed": true,
+        "squashMergeAllowed": true,
+        "rebaseMergeAllowed": true,
+        "pullRequest": {
+          "number": 11,
+          "title": "Fix a typo",
+          "url": "https://github.com/octo/hello/pull/11",
+          "state": "OPEN",
+          "isDraft": false,
+          "author": {
+            "login": "grace",
+            "url": "https://github.com/grace",
+            "name": "Grace Hopper"
+          },
+          "headRefName": "typo",
+          "headRefOid": "f0f0f00000000000000000000000000000000011",
+          "baseRefName": "main",
+          "createdAt": "2026-11-10T13:00:00Z",
+          "updatedAt": "2026-11-10T13:00:00Z",
+          "comments": {
+            "totalCount": 0
+          },
+          "reviewDecision": "REVIEW_REQUIRED",
+          "additions": 1,
+          "deletions": 1,
+          "changedFiles": 1,
+          "commits": {
+            "nodes": [
+              {
+                "commit": {
+                  "statusCheckRollup": {
+                    "state": "PENDING"
+                  }
+                }
+              }
+            ]
+          },
+          "labels": {
+            "nodes": []
+          },
+          "body": "helo -> hello in the README.",
+          "locked": false,
+          "mergeStateStatus": "BLOCKED",
+          "viewerCanUpdate": true,
+          "viewerCanUpdateBranch": false,
+          "viewerDidAuthor": false,
+          "headRepository": {
+            "viewerPermission": "READ"
+          },
+          "isCrossRepository": true,
+          "isMergeQueueEnabled": false,
+          "autoMergeRequest": null,
+          "baseRef": {
+            "compare": {
+              "behindBy": 0
+            }
+          },
+          "reactionGroups": [],
+          "reviewRequests": {
+            "nodes": []
+          },
+          "conversation": {
+            "pageInfo": {
+              "hasNextPage": false,
+              "endCursor": null
+            },
+            "nodes": []
+          },
+          "reviews": {
+            "pageInfo": {
+              "hasNextPage": false,
+              "endCursor": null
+            },
+            "nodes": []
+          }
+        }
+      }
+    }
+  }
+}

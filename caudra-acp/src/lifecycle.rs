@@ -49,6 +49,7 @@ use crate::asks::ClientProfile;
 use crate::btw::Btw;
 use crate::child_work::Children;
 use crate::claims::{ClaimedRoot, resolved_holder};
+use crate::compose::Composing;
 use crate::dispatch::MODEL_NOT_ALLOWED;
 use crate::errors::{
     SHUTTING_DOWN, START_FAILED, agent_failure, auth_required, being_removed, internal,
@@ -280,6 +281,7 @@ async fn stop_session(
     release: LeaseRelease,
 ) -> Option<FailedRuntime> {
     let outbound = state.outbound.clone();
+    state.composing.stop_all();
     let (lease, guard) = state.stop().await;
     let failure = match guard {
         Some(guard) => smol::unblock(move || shut_down(session, guard)).await,
@@ -1391,6 +1393,7 @@ impl Starter<'_> {
             },
             model_policy: Arc::clone(&self.ctx.params.model_policy),
             btw: Btw::default(),
+            composing: Composing::default(),
         };
         state.fit_reasoning();
         if let Some(policy) = &self.ctx.policy {

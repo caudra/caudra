@@ -1,0 +1,29 @@
+{
+  "status": 200,
+  "body": {
+    "number": 11,
+    "node_id": "PR_kwDOhello0011",
+    "state": "open",
+    "merged": false,
+    "head": {
+      "ref": "typo",
+      "sha": "f0f0f00000000000000000000000000000000011",
+      "repo": {
+        "full_name": "grace/hello",
+        "owner": {
+          "login": "grace"
+        }
+      }
+    },
+    "base": {
+      "ref": "main",
+      "sha": "ba5e000000000000000000000000000000000002",
+      "repo": {
+        "full_name": "octo/hello",
+        "owner": {
+          "login": "octo"
+        }
+      }
+    }
+  }
+}

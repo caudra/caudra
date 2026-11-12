@@ -2,6 +2,7 @@
   "status": 200,
   "body": [
     {
+      "sha": "b10b000000000000000000000000000000000001",
       "filename": "src/main.rs",
       "previous_filename": null,
       "status": "modified",
@@ -11,6 +12,7 @@
       "patch": "@@ -1,3 +1,5 @@\n+mod greeting;\n+\n fn main() {\n-    println!(\"Hello, world!\");\n+    println!(\"{}\", greeting::hello(\"world\"));\n }"
     },
     {
+      "sha": "b10b000000000000000000000000000000000002",
       "filename": "src/greeting.rs",
       "previous_filename": null,
       "status": "added",

@@ -5,6 +5,7 @@ mod call_ids;
 pub mod change_recording;
 pub mod commit_preamble;
 mod compaction;
+pub mod compose;
 pub(crate) mod favorites;
 mod goal;
 mod goal_progress;

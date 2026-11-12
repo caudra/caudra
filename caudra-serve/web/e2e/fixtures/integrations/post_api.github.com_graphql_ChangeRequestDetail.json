@@ -4,6 +4,10 @@
     "data": {
       "repository": {
         "viewerPermission": "WRITE",
+        "autoMergeAllowed": true,
+        "mergeCommitAllowed": true,
+        "squashMergeAllowed": true,
+        "rebaseMergeAllowed": true,
         "pullRequest": {
           "number": 7,
           "title": "Move the greeting into its own module",
@@ -11,9 +15,9 @@
           "state": "OPEN",
           "isDraft": false,
           "author": {
-            "login": "grace",
-            "url": "https://github.com/grace",
-            "name": "Grace Hopper"
+            "login": "alan",
+            "url": "https://github.com/alan",
+            "name": "Alan Turing"
           },
           "headRefName": "feature",
           "headRefOid": "c0ffee0000000000000000000000000000000007",
@@ -21,7 +25,7 @@
           "createdAt": "2026-11-10T09:00:00Z",
           "updatedAt": "2026-11-10T09:30:00Z",
           "comments": {
-            "totalCount": 1
+            "totalCount": 2
           },
           "reviewDecision": "REVIEW_REQUIRED",
           "additions": 6,
@@ -38,11 +42,64 @@
               }
             ]
           },
+          "labels": {
+            "nodes": [
+              {
+                "name": "enhancement",
+                "color": "a2eeef",
+                "description": "New feature or request"
+              }
+            ]
+          },
           "body": "Moves `hello` into `src/greeting.rs`.\n\n- `main` calls the new module\n- no behaviour change",
           "locked": false,
           "mergeStateStatus": "CLEAN",
           "viewerCanUpdate": true,
+          "viewerCanUpdateBranch": true,
           "viewerDidAuthor": false,
+          "headRepository": {
+            "viewerPermission": "WRITE"
+          },
+          "isCrossRepository": false,
+          "isMergeQueueEnabled": false,
+          "autoMergeRequest": null,
+          "baseRef": {
+            "compare": {
+              "behindBy": 2
+            }
+          },
+          "reactionGroups": [
+            {
+              "content": "THUMBS_UP",
+              "viewerHasReacted": false,
+              "reactors": {
+                "totalCount": 1,
+                "nodes": [
+                  {
+                    "login": "grace"
+                  }
+                ]
+              }
+            },
+            {
+              "content": "HEART",
+              "viewerHasReacted": false,
+              "reactors": {
+                "totalCount": 0,
+                "nodes": []
+              }
+            }
+          ],
+          "reviewRequests": {
+            "nodes": [
+              {
+                "requestedReviewer": {
+                  "combinedSlug": "octo/core",
+                  "name": "Core"
+                }
+              }
+            ]
+          },
           "conversation": {
             "pageInfo": {
               "hasNextPage": false,
@@ -59,7 +116,40 @@
                 "body": "This splits the greeting out so the next change can greet by name.",
                 "createdAt": "2026-11-10T09:00:00Z",
                 "updatedAt": "2026-11-10T09:00:00Z",
-                "url": "https://github.com/octo/hello/pull/7#issuecomment-1001"
+                "url": "https://github.com/octo/hello/pull/7#issuecomment-1001",
+                "viewerDidAuthor": false,
+                "viewerCanUpdate": false,
+                "viewerCanDelete": false,
+                "reactionGroups": [
+                  {
+                    "content": "HEART",
+                    "viewerHasReacted": true,
+                    "reactors": {
+                      "totalCount": 1,
+                      "nodes": [
+                        {
+                          "login": "ada"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "IC_kwDOhello0003",
+                "author": {
+                  "login": "ada",
+                  "url": "https://github.com/ada",
+                  "name": "Ada Lovelace"
+                },
+                "body": "I will look at the tests next.",
+                "createdAt": "2026-11-10T09:10:00Z",
+                "updatedAt": "2026-11-10T09:10:00Z",
+                "url": "https://github.com/octo/hello/pull/7#issuecomment-1003",
+                "viewerDidAuthor": true,
+                "viewerCanUpdate": true,
+                "viewerCanDelete": true,
+                "reactionGroups": []
               }
             ]
           },

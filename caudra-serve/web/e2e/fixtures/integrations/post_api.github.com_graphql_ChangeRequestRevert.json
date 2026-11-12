@@ -1,0 +1,45 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "revertPullRequest": {
+        "revertPullRequest": {
+          "number": 10,
+          "title": "Revert \"Greet in French\"",
+          "url": "https://github.com/octo/hello/pull/10",
+          "state": "OPEN",
+          "isDraft": false,
+          "author": {
+            "login": "ada",
+            "url": "https://github.com/ada",
+            "name": "Ada Lovelace"
+          },
+          "headRefName": "revert-9-french",
+          "headRefOid": "7e7e470000000000000000000000000000000010",
+          "baseRefName": "main",
+          "createdAt": "2026-11-10T12:00:00Z",
+          "updatedAt": "2026-11-10T12:00:00Z",
+          "comments": {
+            "totalCount": 0
+          },
+          "reviewDecision": "REVIEW_REQUIRED",
+          "additions": 4,
+          "deletions": 0,
+          "changedFiles": 1,
+          "commits": {
+            "nodes": [
+              {
+                "commit": {
+                  "statusCheckRollup": null
+                }
+              }
+            ]
+          },
+          "labels": {
+            "nodes": []
+          }
+        }
+      }
+    }
+  }
+}

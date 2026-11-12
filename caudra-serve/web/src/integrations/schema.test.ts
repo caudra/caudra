@@ -1,12 +1,14 @@
 import { expect, test } from "bun:test"
 import { SignedOut } from "@/store/shell"
 import { integrationsClient } from "./client"
-import { IntegrationError, detailSchema, integrationsSchema, errorSchema, checkSchema, fileRevisionsSchema, threadSchema } from "./schema"
-import { HOST, REPO, TIME, CONNECTION, DESCRIPTOR, DETAIL } from "./testing"
+import { IntegrationError, detailSchema, integrationsSchema, errorSchema, checkSchema, fileRevisionsSchema, threadSchema, capabilitiesSchema, searchResultSchema, viewedSchema, repositoriesSchema } from "./schema"
+import { HOST, REPO, TIME, CONNECTION, DESCRIPTOR, DETAIL, REQUEST } from "./testing"
 
 test("parses descriptors, connections and details without losing fields", () => {
   const catalog = { integrations: [DESCRIPTOR], connections: [CONNECTION] }
   expect(integrationsSchema.parse(catalog)).toEqual(catalog)
+  const { cli_name: _cli, ...older } = DESCRIPTOR
+  expect(integrationsSchema.parse({ ...catalog, integrations: [older] }).integrations[0]?.cli_name).toBeNull()
   expect(detailSchema.parse(DETAIL)).toEqual(DETAIL)
   expect(detailSchema.safeParse({ ...DETAIL, created_at: "yesterday" }).success).toBe(false)
   expect(detailSchema.safeParse({ ...DETAIL, permissions: { comment: true } }).success).toBe(false)
@@ -66,5 +68,76 @@ test("connection routes use exact methods, bodies and opaque ids", async () => {
     { path: "/api/integrations/connections", method: "POST", body },
     { path: "/api/integrations/connections/id%2Fwith%20space/probe", method: "POST", body: {} },
     { path: "/api/integrations/connections/id%2Fwith%20space", method: "DELETE", body: null },
+  ])
+})
+
+const REACTIONS = [{ reaction: "thumbs_up" as const, count: 2, viewer_reacted: true, users: ["alex", "sam"] }]
+
+test("parses the capabilities a code host describes as data", () => {
+  const capabilities = {
+    ...DESCRIPTOR.capabilities, reactions: true, viewed_files: "host" as const, update_methods: ["merge" as const, "rebase" as const],
+    reference_sigils: [{ sigil: "#", kinds: ["issue" as const, "change_request" as const] }],
+    autolinks: [{ form: "number" as const, sigil: "#", kinds: ["issue" as const, "change_request" as const], url: "https://{host}/{repo}/issues/{number}" }],
+    change_request_templates: { files: [".github/pull_request_template.md"], directories: [".github/PULL_REQUEST_TEMPLATE"], preferred: null },
+  }
+  expect(capabilitiesSchema.parse(capabilities)).toEqual(capabilities)
+  expect(capabilitiesSchema.safeParse({ ...capabilities, viewed_files: "browser" }).success).toBe(false)
+})
+
+test("parses review extras and fills them in for an answer without them", () => {
+  const detail = {
+    ...DETAIL, labels: [{ name: "bug", color: "d73a4a", description: null }], reactions: REACTIONS,
+    reviewers: [{ login: "sam", name: null, team: false, outcome: "approved" as const }, { login: "team/core", name: null, team: true, outcome: "requested" as const }],
+    viewer: { ...DETAIL.viewer, can_triage: true, is_author: true }, auto_merge: { method: "squash" as const, enabled_by: null }, behind_by: 3,
+    comments_list: [{ id: "comment", author: null, body: "Hi", created_at: TIME, updated_at: TIME, url: null, can_edit: true, reactions: REACTIONS }],
+  }
+  expect(detailSchema.parse(detail)).toEqual(detail)
+  const { labels: _labels, viewer: _viewer, reactions: _reactions, reviewers: _reviewers, ...older } = DETAIL
+  expect(detailSchema.parse(older)).toEqual(DETAIL)
+  expect(detailSchema.safeParse({ ...detail, reactions: [{ ...REACTIONS[0], reaction: "party" }] }).success).toBe(false)
+})
+
+test("parses search results, viewed marks and repositories", () => {
+  const result = {
+    entries: [{ ...REQUEST, repo: REPO, review_requested: true }],
+    errors_by_repo: { "team/gone": { error: "Not found", reason: "not_found" as const, retry_at: null } }, cursor: null,
+  }
+  expect(searchResultSchema.parse(result)).toEqual({ ...result, entries: [{ ...result.entries[0]!, mergeable: null }] })
+  expect(searchResultSchema.parse({ ...result, entries: [{ ...result.entries[0], mergeable: "conflicted" }] }).entries[0]?.mergeable).toBe("conflicted")
+  expect(viewedSchema.parse({ items: [{ path: "a.ts", state: "dismissed" }] }).items[0]?.state).toBe("dismissed")
+  expect(viewedSchema.safeParse({ items: [{ path: "a.ts", state: "seen" }] }).success).toBe(false)
+  const repositories = { items: [{ path: REPO, description: null, private: true, url: `https://${HOST}/${REPO}`, clone_urls: { https: `https://${HOST}/${REPO}.git`, ssh: null }, default_branch: null, updated_at: TIME }], next_cursor: null }
+  expect(repositoriesSchema.parse(repositories)).toEqual(repositories)
+})
+
+test("gap routes use exact methods, paths and bodies", async () => {
+  const requests: { path: string; method: string; body: unknown }[] = []
+  const client = integrationsClient({ token: () => null, fetch: async (path, init) => {
+    requests.push({ path, method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : null })
+    return new Response(null, { status: 204 })
+  } })
+  const ref = { host: HOST, repo: REPO, number: 12 }
+  const query = `host=${HOST}&repo=team%2Fproject`
+  await client.edit(ref, { title: "New title", body: null })
+  await client.deleteComment(ref, "IC/1")
+  await client.react(ref, { subject: null, reaction: "rocket", on: true })
+  await client.setReviewers(ref, { add: [{ login: "team/core", team: true }], remove: [] })
+  await client.setLabels(ref, { add: ["bug"], remove: [] })
+  await client.updateBranch(ref, { method: "rebase", expected_head_sha: "abc123" })
+  await client.deleteBranch(ref, "abc123")
+  await client.setAutoMerge(ref, { method: null, expected_head_sha: "abc123" })
+  await client.approveWorkflows(ref, "abc123")
+  await client.setViewed(ref, ["a.ts"], true)
+  expect(requests).toEqual([
+    { path: `/api/integrations/change-requests/12?${query}`, method: "PATCH", body: { title: "New title", body: null } },
+    { path: `/api/integrations/change-requests/12/comments/IC%2F1?${query}`, method: "DELETE", body: null },
+    { path: `/api/integrations/change-requests/12/reactions?${query}`, method: "PUT", body: { subject: null, reaction: "rocket", on: true } },
+    { path: `/api/integrations/change-requests/12/reviewers?${query}`, method: "POST", body: { add: [{ login: "team/core", team: true }], remove: [] } },
+    { path: `/api/integrations/change-requests/12/labels?${query}`, method: "POST", body: { add: ["bug"], remove: [] } },
+    { path: `/api/integrations/change-requests/12/update-branch?${query}`, method: "POST", body: { method: "rebase", expected_head_sha: "abc123" } },
+    { path: `/api/integrations/change-requests/12/branch?${query}&expected_head_sha=abc123`, method: "DELETE", body: null },
+    { path: `/api/integrations/change-requests/12/auto-merge?${query}`, method: "PUT", body: { method: null, expected_head_sha: "abc123" } },
+    { path: `/api/integrations/change-requests/12/approve-workflows?${query}`, method: "POST", body: { expected_head_sha: "abc123" } },
+    { path: `/api/integrations/change-requests/12/viewed?${query}`, method: "PUT", body: { paths: ["a.ts"], viewed: true } },
   ])
 })

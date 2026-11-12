@@ -7,12 +7,15 @@ import { AddToChat, textAttachment } from "../change-requests/add-to-chat"
 import { ExternalLink, IntegrationFailure, IntegrationMarkdown, PersonLabel } from "../parts"
 import { useIntegrationRead } from "../use-read"
 import { issueText } from "./model"
+import { IntegrationContentProvider } from "../content"
 
 const NewSession = lazy(() => import("@/sessions/new-session"))
 export const ATTACHMENT_REFUSED = "Caudra started the session. The issue is too large to attach, so add a shorter excerpt to its chat."
 
 export function IssueDetailPane({ connection, issueKey, repo, close, onBusyChange }: { connection: string; issueKey: string; repo?: string; close: () => void; onBusyChange: (busy: boolean) => void }) {
   const client = useApp(state => state.integrationsClient)
+  const connected = useApp(state => state.integrations?.connections.find(item => item.id === connection))
+  const capabilities = useApp(state => state.integrations?.integrations.find(item => item.id === connected?.integration)?.capabilities)
   const attach = useApp(state => state.addAttachments)
   const router = useRouter()
   const load = useCallback(() => client.issue(connection, issueKey, repo), [client, connection, issueKey, repo])
@@ -24,7 +27,7 @@ export function IssueDetailPane({ connection, issueKey, repo, close, onBusyChang
     {error !== null && <><IntegrationFailure error={error} /><Button variant="outline" onClick={refresh}>Retry</Button></>}
     {!data && error === null && <p role="status">Loading issue…</p>}
     {attachmentError && <IntegrationFailure error={attachmentError} />}
-    {data && <>
+    {data && <IntegrationContentProvider host={connected?.host ?? ""} repo={repo ?? ""} capabilities={capabilities}>
       <h2 className="text-lg font-semibold">{data.key}: {data.title}</h2>
       <div className="flex flex-wrap items-center gap-2"><Badge variant={data.done ? "secondary" : "outline"}>{data.state}</Badge>{data.kind && <span>{data.kind}</span>}<ExternalLink url={data.url}>Open on the web</ExternalLink></div>
       {creating ? <>
@@ -43,6 +46,6 @@ export function IssueDetailPane({ connection, issueKey, repo, close, onBusyChang
           <IntegrationMarkdown text={comment.body} />
         </article>)}
       </>}
-    </>}
+    </IntegrationContentProvider>}
   </section>
 }

@@ -1,0 +1,21 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "c0": {
+        "pullRequest": {
+          "additions": 4,
+          "deletions": 0,
+          "changedFiles": 1
+        }
+      },
+      "c1": {
+        "pullRequest": {
+          "additions": 6,
+          "deletions": 1,
+          "changedFiles": 2
+        }
+      }
+    }
+  }
+}

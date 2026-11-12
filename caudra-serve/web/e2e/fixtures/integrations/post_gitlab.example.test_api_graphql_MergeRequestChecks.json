@@ -1,0 +1,67 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "project": {
+        "mergeRequest": {
+          "headPipeline": {
+            "stages": {
+              "nodes": [
+                {
+                  "name": "build",
+                  "jobs": {
+                    "nodes": [
+                      {
+                        "name": "compile",
+                        "status": "SUCCESS",
+                        "allowFailure": false,
+                        "retried": false,
+                        "webPath": "/octo/hello/-/jobs/901",
+                        "startedAt": "2026-01-02T03:04:05Z",
+                        "finishedAt": "2026-01-03T10:00:00Z"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "name": "test",
+                  "jobs": {
+                    "nodes": [
+                      {
+                        "name": "unit",
+                        "status": "SUCCESS",
+                        "allowFailure": false,
+                        "retried": false,
+                        "webPath": "/octo/hello/-/jobs/902",
+                        "startedAt": "2026-01-02T03:04:05Z",
+                        "finishedAt": "2026-01-03T10:00:00Z"
+                      },
+                      {
+                        "name": "unit",
+                        "status": "FAILED",
+                        "allowFailure": false,
+                        "retried": true,
+                        "webPath": "/octo/hello/-/jobs/900",
+                        "startedAt": "2026-01-02T03:04:05Z",
+                        "finishedAt": "2026-01-02T03:04:05Z"
+                      },
+                      {
+                        "name": "lint",
+                        "status": "FAILED",
+                        "allowFailure": true,
+                        "retried": false,
+                        "webPath": "/octo/hello/-/jobs/903",
+                        "startedAt": "2026-01-02T03:04:05Z",
+                        "finishedAt": "2026-01-03T10:00:00Z"
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

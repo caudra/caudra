@@ -493,6 +493,11 @@ impl Owner {
         self.handle.as_ref()
     }
 
+    /// Reaches the session from work that outlives this borrow, without keeping it running.
+    pub(crate) fn detached_control(&self) -> Arc<dyn SessionControl> {
+        Arc::new(NativeControl(Arc::downgrade(&self.handle)))
+    }
+
     pub(crate) fn events(&self) -> &SessionEvents {
         &self.handle.events
     }

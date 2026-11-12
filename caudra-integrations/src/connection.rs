@@ -11,7 +11,7 @@ use url::Url;
 use crate::IntegrationError;
 use crate::cache::{Cache, CacheKey};
 use crate::limits::Limits;
-use crate::transport::{Method, Request, Response, Transport};
+use crate::transport::{Method, Request, Response, StreamResponse, Transport};
 
 const PORT_SEPARATOR: char = ':';
 const LABEL_SEPARATOR: char = '.';
@@ -27,6 +27,9 @@ const INVALID_HOST: &str =
 const NO_LOCATION: &str = "The service redirected without saying where";
 const REDIRECTED_AWAY: &str = "The service redirected to another host";
 const TOO_MANY_REDIRECTS: &str = "The service redirected too many times";
+const HTTPS: &str = "https";
+const INSECURE: &str = "Media must come over HTTPS from a URL without a user name";
+const CREDENTIAL_ELSEWHERE: &str = "A credential goes only to the connection's own host";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -204,6 +207,46 @@ impl Connection {
             request.url = location;
         }
         Err(IntegrationError::Failed(TOO_MANY_REDIRECTS.to_owned()))
+    }
+
+    /// Streams `request`, following up to three redirects to anywhere over
+    /// HTTPS. Its credential goes to the connection's own host on the first
+    /// hop alone, never to where a redirect leads, even on the same host.
+    pub fn stream(&self, mut request: Request) -> Result<StreamResponse, IntegrationError> {
+        if request.authorization.is_some() && !self.is_own(&request.url) {
+            return Err(IntegrationError::Invalid(CREDENTIAL_ELSEWHERE.to_owned()));
+        }
+        for _ in 0..=MAX_REDIRECTS {
+            let url = &request.url;
+            if url.scheme() != HTTPS || !url.username().is_empty() || url.password().is_some() {
+                return Err(IntegrationError::Invalid(INSECURE.to_owned()));
+            }
+            let response = {
+                let _permit = self.http.limits.admit(&self.id)?;
+                self.http.transport.stream(&request)?
+            };
+            if !REDIRECTS.contains(&response.status) {
+                return Ok(response);
+            }
+            request.url = response
+                .header(LOCATION)
+                .and_then(|location| request.url.join(location).ok())
+                .ok_or_else(|| IntegrationError::Failed(NO_LOCATION.to_owned()))?;
+            request.authorization = None;
+        }
+        Err(IntegrationError::Failed(TOO_MANY_REDIRECTS.to_owned()))
+    }
+
+    /// Whether `url` names this connection's host and port.
+    fn is_own(&self, url: &Url) -> bool {
+        let authority = match url.port() {
+            Some(port) => format!(
+                "{}{PORT_SEPARATOR}{port}",
+                url.host_str().unwrap_or_default()
+            ),
+            None => url.host_str().unwrap_or_default().to_owned(),
+        };
+        authority == self.host.as_str()
     }
 
     fn exchange(&self, request: &mut Request) -> Result<Response, IntegrationError> {

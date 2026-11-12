@@ -1,0 +1,10 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "f0": {
+        "clientMutationId": null
+      }
+    }
+  }
+}

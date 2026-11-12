@@ -10,18 +10,29 @@ use caudra_storage::integrations::{
 };
 use caudra_storage::{StateDir, StorageError};
 use serde::{Deserialize, Serialize};
+use url::Url;
 
-use crate::change_requests::{ChangeRequestReview, ChangeRequests};
+use crate::change_requests::{
+    ChangeRequestBranches, ChangeRequestEditing, ChangeRequestReview, ChangeRequestTriage,
+    ChangeRequests, ViewedFiles,
+};
 use crate::connection::{Connection, Credential, CredentialSource, Host, Http, Secret};
-use crate::integration::{Descriptor, Integration};
+use crate::integration::{Descriptor, Integration, ViewedFilesMode};
 use crate::issues::IssueTracker;
-use crate::model::Account;
+use crate::media::Media;
+use crate::model::{Account, RepoRef};
+use crate::references::References;
+use crate::repositories::Repositories;
+use crate::transport::StreamResponse;
+use crate::viewed_store::{KeptViewedFiles, ViewedStore};
 use crate::{IntegrationError, registry};
 
 const UNKNOWN_INTEGRATION: &str = "There is no integration";
 const UNKNOWN_CONNECTION: &str = "There is no connection";
 pub const NOT_CONNECTED: &str = "No account is connected for";
 const NO_ISSUES: &str = "does not track issues";
+const NO_REPOSITORIES: &str = "does not offer repositories to clone or create";
+pub const NOT_OFFERED: &str = "does not offer this";
 const UNKNOWN_FIELD: &str = "This service asks for no field";
 const MISSING_FIELD: &str = "is required";
 const MISSING_SECRET: &str = "The saved credential is missing, so connect again";
@@ -100,6 +111,7 @@ pub struct Hub {
     saved: Mutex<Vec<Saved>>,
     /// Command-line logins read since the last probe, in memory only.
     cli_credentials: Mutex<HashMap<String, Credential>>,
+    viewed: ViewedStore,
 }
 
 impl Hub {
@@ -111,6 +123,7 @@ impl Hub {
             Vec::new()
         });
         Self {
+            viewed: ViewedStore::new(state_dir.clone()),
             state_dir,
             http,
             saved: Mutex::new(
@@ -237,6 +250,7 @@ impl Hub {
         saved.remove(position);
         self.persist(&saved)?;
         delete_credential(&self.state_dir, id).map_err(unsaved)?;
+        self.viewed.forget(id);
         self.cli_credentials().remove(id);
         self.http.forget(id);
         Ok(())
@@ -311,14 +325,180 @@ impl Hub {
         self.with_capability(
             host,
             |service| service.review(),
-            |review, connection| {
-                let answer = call(review, connection);
-                connection.forget_answers();
-                answer
-            },
+            |review, connection| forgetting(connection, call(review, connection)),
         )
     }
 
+    /// Runs the write `call` that edits a description, a comment or a
+    /// reaction, then drops the connection's kept answers.
+    pub fn with_editing<T>(
+        &self,
+        host: &str,
+        call: impl FnOnce(&dyn ChangeRequestEditing, &Connection) -> Result<T, IntegrationError>,
+    ) -> Result<T, IntegrationError> {
+        self.with_capability(
+            host,
+            |service| service.editing(),
+            |editing, connection| forgetting(connection, call(editing, connection)),
+        )
+    }
+
+    /// Runs the read `call`, such as listing reviewer or label candidates.
+    pub fn with_triage<T>(
+        &self,
+        host: &str,
+        call: impl FnOnce(&dyn ChangeRequestTriage, &Connection) -> Result<T, IntegrationError>,
+    ) -> Result<T, IntegrationError> {
+        self.with_capability(
+            host,
+            |service| service.triage(),
+            |able, connection| call(able, connection),
+        )
+    }
+
+    /// Runs the write `call` that sets reviewers or labels, then drops the
+    /// connection's kept answers.
+    pub fn write_triage<T>(
+        &self,
+        host: &str,
+        call: impl FnOnce(&dyn ChangeRequestTriage, &Connection) -> Result<T, IntegrationError>,
+    ) -> Result<T, IntegrationError> {
+        self.with_capability(
+            host,
+            |service| service.triage(),
+            |triage, connection| forgetting(connection, call(triage, connection)),
+        )
+    }
+
+    /// Runs the write `call` on a head branch, then drops the connection's
+    /// kept answers.
+    pub fn with_branches<T>(
+        &self,
+        host: &str,
+        call: impl FnOnce(&dyn ChangeRequestBranches, &Connection) -> Result<T, IntegrationError>,
+    ) -> Result<T, IntegrationError> {
+        self.with_capability(
+            host,
+            |service| service.branches(),
+            |branches, connection| forgetting(connection, call(branches, connection)),
+        )
+    }
+
+    /// Runs the read `call` against the service's own viewed marks, or the
+    /// ones this hub keeps for a service whose descriptor says `server`.
+    pub fn with_viewed_files<T>(
+        &self,
+        host: &str,
+        call: impl FnOnce(&dyn ViewedFiles, &Connection) -> Result<T, IntegrationError>,
+    ) -> Result<T, IntegrationError> {
+        self.with_capability(host, viewed_source, |service, connection| {
+            self.on_viewed_files(service, connection, call)
+        })
+    }
+
+    /// Runs the write `call` that marks files, then drops the connection's
+    /// kept answers.
+    pub fn write_viewed_files<T>(
+        &self,
+        host: &str,
+        call: impl FnOnce(&dyn ViewedFiles, &Connection) -> Result<T, IntegrationError>,
+    ) -> Result<T, IntegrationError> {
+        self.with_capability(host, viewed_source, |service, connection| {
+            forgetting(connection, self.on_viewed_files(service, connection, call))
+        })
+    }
+
+    fn on_viewed_files<T>(
+        &self,
+        service: &dyn Integration,
+        connection: &Connection,
+        call: impl FnOnce(&dyn ViewedFiles, &Connection) -> Result<T, IntegrationError>,
+    ) -> Result<T, IntegrationError> {
+        if let Some(viewed) = service.viewed_files() {
+            return call(viewed, connection);
+        }
+        let change_requests = service.change_requests().ok_or_else(|| {
+            IntegrationError::Unsupported(format!("{} {NOT_OFFERED}", service.descriptor().name))
+        })?;
+        let viewer = self
+            .saved()
+            .iter()
+            .find(|saved| saved.record.id == connection.id())
+            .and_then(|saved| saved.record.account.as_ref())
+            .map(|account| account.login.clone())
+            .unwrap_or_default();
+        call(
+            &KeptViewedFiles {
+                store: &self.viewed,
+                change_requests,
+                viewer: &viewer,
+            },
+            connection,
+        )
+    }
+
+    pub fn with_references<T>(
+        &self,
+        host: &str,
+        call: impl FnOnce(&dyn References, &Connection) -> Result<T, IntegrationError>,
+    ) -> Result<T, IntegrationError> {
+        self.with_capability(
+            host,
+            |service| service.references(),
+            |able, connection| call(able, connection),
+        )
+    }
+
+    pub fn with_media<T>(
+        &self,
+        host: &str,
+        call: impl FnOnce(&dyn Media, &Connection) -> Result<T, IntegrationError>,
+    ) -> Result<T, IntegrationError> {
+        self.with_capability(
+            host,
+            |service| service.media(),
+            |able, connection| call(able, connection),
+        )
+    }
+
+    /// Which of `urls`, found in markdown of `repo`, the service on `host`
+    /// hosts as media. Deciding sends nothing.
+    pub fn hosts_media(
+        &self,
+        host: &str,
+        repo: &RepoRef,
+        urls: &[Url],
+    ) -> Result<Vec<bool>, IntegrationError> {
+        self.with_media(host, |media, connection| {
+            urls.iter()
+                .map(|url| Ok(media.media_request(connection, repo, url)?.is_some()))
+                .collect()
+        })
+    }
+
+    /// Streams the media at `url`, found in markdown of `repo`, from the
+    /// service on `host` with `forwarded` range and revalidation headers.
+    /// `None` when the service does not host it.
+    pub fn media(
+        &self,
+        host: &str,
+        repo: &RepoRef,
+        url: &Url,
+        forwarded: &[(&'static str, String)],
+    ) -> Result<Option<StreamResponse>, IntegrationError> {
+        self.with_media(host, |media, connection| {
+            let Some(request) = media.media_request(connection, repo, url)? else {
+                return Ok(None);
+            };
+            media
+                .fetch_media(connection, repo, request, forwarded)
+                .map(Some)
+        })
+    }
+
+    /// Runs `call` against the connection for exactly `host` that offers
+    /// `capability`. A host whose connections all lack it is refused as
+    /// unsupported, and one with no connection as not connected.
     fn with_capability<C: ?Sized + 'static, T>(
         &self,
         host: &str,
@@ -326,15 +506,27 @@ impl Hub {
         call: impl FnOnce(&C, &Connection) -> Result<T, IntegrationError>,
     ) -> Result<T, IntegrationError> {
         let host = Host::parse(host)?;
-        let (service, able, record) = self
+        let connected: Vec<(&'static dyn Integration, ConnectionRecord)> = self
             .saved()
             .iter()
             .filter(|saved| saved.record.host == host.as_str())
-            .find_map(|saved| {
-                let service = registry::integration(&saved.record.integration)?;
-                Some((service, capability(service)?, saved.record.clone()))
+            .filter_map(|saved| {
+                Some((
+                    registry::integration(&saved.record.integration)?,
+                    saved.record.clone(),
+                ))
             })
-            .ok_or_else(|| IntegrationError::NotConnected(format!("{NOT_CONNECTED} {host}")))?;
+            .collect();
+        let Some((first, _)) = connected.first() else {
+            return Err(IntegrationError::NotConnected(format!(
+                "{NOT_CONNECTED} {host}"
+            )));
+        };
+        let name = first.descriptor().name;
+        let (service, able, record) = connected
+            .into_iter()
+            .find_map(|(service, record)| Some((service, capability(service)?, record)))
+            .ok_or_else(|| IntegrationError::Unsupported(format!("{name} {NOT_OFFERED}")))?;
         self.call_on(service, &record, |connection| call(able, connection))
     }
 
@@ -344,6 +536,50 @@ impl Hub {
         id: &str,
         call: impl FnOnce(&dyn IssueTracker, &Connection) -> Result<T, IntegrationError>,
     ) -> Result<T, IntegrationError> {
+        self.with_connection(
+            id,
+            |service| service.issues(),
+            NO_ISSUES,
+            |able, connection| call(able, connection),
+        )
+    }
+
+    /// Runs the read `call` against the repositories of the connection `id`.
+    pub fn with_repositories<T>(
+        &self,
+        id: &str,
+        call: impl FnOnce(&dyn Repositories, &Connection) -> Result<T, IntegrationError>,
+    ) -> Result<T, IntegrationError> {
+        self.with_connection(
+            id,
+            |service| service.repositories(),
+            NO_REPOSITORIES,
+            |able, connection| call(able, connection),
+        )
+    }
+
+    /// Runs the write `call`, such as creating a repository, against the
+    /// connection `id`, then drops its kept answers.
+    pub fn write_repositories<T>(
+        &self,
+        id: &str,
+        call: impl FnOnce(&dyn Repositories, &Connection) -> Result<T, IntegrationError>,
+    ) -> Result<T, IntegrationError> {
+        self.with_connection(
+            id,
+            |service| service.repositories(),
+            NO_REPOSITORIES,
+            |repositories, connection| forgetting(connection, call(repositories, connection)),
+        )
+    }
+
+    fn with_connection<C: ?Sized + 'static, T>(
+        &self,
+        id: &str,
+        capability: impl Fn(&'static dyn Integration) -> Option<&'static C>,
+        missing: &str,
+        call: impl FnOnce(&C, &Connection) -> Result<T, IntegrationError>,
+    ) -> Result<T, IntegrationError> {
         let record = self
             .saved()
             .iter()
@@ -351,10 +587,10 @@ impl Hub {
             .map(|saved| saved.record.clone())
             .ok_or_else(|| unknown_connection(id))?;
         let service = known(&record)?;
-        let issues = service.issues().ok_or_else(|| {
-            IntegrationError::Unsupported(format!("{} {NO_ISSUES}", service.descriptor().name))
+        let able = capability(service).ok_or_else(|| {
+            IntegrationError::Unsupported(format!("{} {missing}", service.descriptor().name))
         })?;
-        self.call_on(service, &record, |connection| call(issues, connection))
+        self.call_on(service, &record, |connection| call(able, connection))
     }
 
     /// Runs `call` against the connection `record` saves, and marks it
@@ -442,6 +678,14 @@ impl Hub {
     }
 }
 
+/// The service itself when it keeps viewed marks, or when the hub keeps
+/// them for it.
+fn viewed_source(service: &'static dyn Integration) -> Option<&'static dyn Integration> {
+    let kept = service.descriptor().capabilities.viewed_files == ViewedFilesMode::Server
+        && service.change_requests().is_some();
+    (service.viewed_files().is_some() || kept).then_some(service)
+}
+
 fn known(record: &ConnectionRecord) -> Result<&'static dyn Integration, IntegrationError> {
     registry::integration(&record.integration).ok_or_else(|| {
         IntegrationError::Unsupported(format!("{UNKNOWN_INTEGRATION} {}", record.integration))
@@ -479,6 +723,16 @@ fn token_credential(
             .map(|(id, value)| (id, Secret::new(value.expose().trim().to_owned())))
             .collect(),
     ))
+}
+
+/// `answer` after dropping every answer kept for `connection`, whether the
+/// write went through or not, so the next read sees what the service holds.
+fn forgetting<T>(
+    connection: &Connection,
+    answer: Result<T, IntegrationError>,
+) -> Result<T, IntegrationError> {
+    connection.forget_answers();
+    answer
 }
 
 fn status_of(error: &IntegrationError) -> ConnectionStatus {

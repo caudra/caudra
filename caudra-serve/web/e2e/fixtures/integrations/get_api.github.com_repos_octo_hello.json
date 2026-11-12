@@ -14,6 +14,8 @@
       "type": "Organization"
     },
     "html_url": "https://github.com/octo/hello",
+    "clone_url": "https://github.com/octo/hello.git",
+    "ssh_url": "git@github.com:octo/hello.git",
     "description": "A small program that greets",
     "default_branch": "main",
     "visibility": "public",

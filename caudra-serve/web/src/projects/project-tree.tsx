@@ -3,9 +3,12 @@ import { cn } from "cn"
 import { createContext, useContext, useState, type ComponentProps, type FormEvent } from "react"
 import { useShallow } from "zustand/react/shallow"
 
+import { focusedSession, scopeKey } from "@/center/model"
 import { ServerText } from "@/components/server-text"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { CloneFromService, CloningProjects } from "@/integrations/repositories/clone"
+import { PublishRepository } from "@/integrations/repositories/publish"
 import {
   SidebarGroup,
   SidebarGroupAction,
@@ -22,7 +25,8 @@ import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { REACH_TEXT } from "@/nodes/machine"
 import { THIS_MACHINE } from "@/nodes/nodes-panel"
 import { NO_PROJECTS, placeOf, projectGroup, worktreeGroup, worktreeName, type Project, type SessionGroup, type Worktree } from "@/projects/api"
-import { useLeaveSession } from "@/router"
+import { RemoveProjectDialog } from "@/projects/remove-project"
+import { useLeaveSession, useOpenSession } from "@/router"
 import { ATTENTION_LABELS, rollUp, sessionAttention } from "@/sessions/organization"
 import { Note } from "@/sessions/session-list"
 import { TONES } from "@/sessions/session-row"
@@ -34,6 +38,7 @@ import {
   projectsOf,
   refusalRow,
   remoteMachines,
+  StoreContext,
   useApp,
   type AppState,
 } from "@/store"
@@ -60,19 +65,26 @@ export function removalQuestion(worktree: Worktree): string {
   return `Remove ${worktreeName(worktree)}? Its branch stays, and its sessions move to the main checkout.`
 }
 
-/** Whether `row` is the project or worktree picked now. */
-function usePicked(row: { root: string; node?: NodeId; instance?: string }): boolean {
-  return useApp((state) => state.group?.root === row.root && nodeOf(state.group) === nodeOf(row) && state.group?.instance === row.instance)
+/** Whether `row` is the project or worktree row picked now. */
+function usePicked(row: SessionGroup): boolean {
+  return useApp((state) => state.group !== null && scopeKey(state.group) === scopeKey(row))
 }
 
-/** Picks a group to list, and leaves any open session so the page shows the group. */
+/** Picks a group to list and shows its tabs, with the session of their
+ * focused chat open, else none. Picking the group picked already leaves
+ * any open session, so the page shows the group. */
 export function usePick(): (group: SessionGroup | null) => void {
-  const pickProject = useApp((state) => state.pickProject)
+  const store = useContext(StoreContext)!
   const leaveSession = useLeaveSession()
+  const openSession = useOpenSession()
   const picked = useContext(PickedContext)
   return (group) => {
-    pickProject(group)
-    leaveSession()
+    const before = store.getState().center
+    store.getState().pickProject(group)
+    const { center } = store.getState()
+    const focused = focusedSession(center)
+    if (center === before || focused === null) leaveSession()
+    else openSession(focused)
     picked()
   }
 }
@@ -195,7 +207,7 @@ function InlineForm({
 }
 
 function WorktreeRow({ worktree, reachable }: { worktree: Worktree; reachable: boolean }) {
-  const picked = usePicked(worktree)
+  const picked = usePicked(worktreeGroup(worktree))
   const pick = usePick()
   const chatIn = useApp((state) => state.chatIn)
   const removeWorktree = useApp((state) => state.removeWorktree)
@@ -252,12 +264,14 @@ function WorktreeRow({ worktree, reachable }: { worktree: Worktree; reachable: b
 /** A project, the main checkout of its repository, and its linked
  * worktrees under it. */
 function ProjectRow({ project, reachable }: { project: Project; reachable: boolean }) {
-  const picked = usePicked(project)
+  const picked = usePicked(projectGroup(project))
   const pick = usePick()
   const chatIn = useApp((state) => state.chatIn)
   const createWorktree = useApp((state) => state.createWorktree)
   const [creating, setCreating] = useState(false)
+  const [removing, setRemoving] = useState(false)
   const linked = project.worktrees?.filter((worktree) => !worktree.main) ?? []
+  const main = project.worktrees?.find(worktree => worktree.main)
   const forming = creating && reachable
   return (
     <SidebarMenuItem data-testid="project-item">
@@ -285,6 +299,9 @@ function ProjectRow({ project, reachable }: { project: Project; reachable: boole
             <GitBranchPlusIcon />
           </RowAction>
         )}
+        <RowAction label={`${REMOVE} ${project.name}`} testId="remove-project" disabled={!reachable} onClick={() => setRemoving(true)}>
+          <Trash2Icon />
+        </RowAction>
         <RowAction
           label={`${NEW_CHAT} in ${project.name}`}
           testId="project-new-chat"
@@ -294,6 +311,7 @@ function ProjectRow({ project, reachable }: { project: Project; reachable: boole
           <MessageSquarePlusIcon />
         </RowAction>
       </div>
+      {removing && reachable && <RemoveProjectDialog project={project} close={() => setRemoving(false)} />}
       {(linked.length > 0 || forming) && (
         <SidebarMenuSub data-testid="worktrees">
           {linked.map((worktree) => (
@@ -315,6 +333,7 @@ function ProjectRow({ project, reachable }: { project: Project; reachable: boole
         </SidebarMenuSub>
       )}
       <Refusal row={refusalRow(project.id, nodeOf(project), project.instance)} />
+      {reachable && main && <PublishRepository tree={main} />}
     </SidebarMenuItem>
   )
 }
@@ -351,7 +370,7 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
         </SidebarGroupAction>
       )}
       <SidebarGroupContent>
-        {adding && reachable && (
+        {adding && reachable && <>
           <InlineForm
             label={ADD_PROJECT}
             placeholder={PROJECT_PATH}
@@ -361,7 +380,9 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
             submit={(path) => addProject(path, node)}
             close={() => setAdding(false)}
           />
-        )}
+          <CloneFromService node={node} />
+        </>}
+        <CloningProjects node={node} />
         <Refusal row={refusalRow(ADDING, node)} />
         {projectsError !== null ? (
           <Note text={projectsError} testId="projects-error" />
