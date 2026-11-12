@@ -57,6 +57,16 @@ export function layout(viewport: Viewport): Layout {
   }
 }
 
+/** The viewport of a scroller whose content the minimap draws as rows `lineHeight` pixels tall. */
+export function pixelViewport({ scrollTop, scrollHeight, clientHeight }: Pick<Viewport, "scrollTop" | "scrollHeight" | "clientHeight">, lineHeight: number): Omit<Viewport, "mapHeight"> {
+  return {
+    lineCount: Math.ceil(scrollHeight / lineHeight),
+    firstLine: scrollTop / lineHeight,
+    lastLine: (scrollTop + clientHeight) / lineHeight,
+    scrollTop, scrollHeight, clientHeight,
+  }
+}
+
 /** The 1-based document line drawn at `y` pixels from the minimap's top. */
 export function lineAt(y: number, { mapOffset }: Layout, lineCount: number): number {
   return clamp(Math.floor((y + mapOffset) / ROW_HEIGHT), 0, lineCount - 1) + 1

@@ -12,6 +12,9 @@ import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/componen
 import { cn } from "@/lib/utils"
 import { deleteWordKeymap } from "@/workbench/delete-word"
 import { language } from "@/workbench/language"
+import { MinimapButton } from "@/workbench/minimap-button"
+import { minimapHighlight } from "@/workbench/minimap-frame"
+import { useMinimap } from "@/workbench/minimap-setting"
 import { OCCURRENCE_BACKGROUND, mirrorOccurrences, occurrences } from "@/workbench/occurrences"
 import type { HunkAction } from "@/workbench/schema"
 import { setWordWrap, wordWrap, wrapSlot } from "@/workbench/word-wrap"
@@ -21,6 +24,7 @@ import { align, aligner, clearSpacers, spacers } from "./align"
 import { lineActions, oldNumbers, paintSide, paintUnified, painted, type Handlers, type LineWidgetSpec } from "./editor"
 import { diffHighlight, diffLanguage } from "./highlight"
 import { HUNK_KEYS, hunkAt } from "./hunk"
+import { DiffMinimap, minimapFeed, type OldDoc } from "./minimap"
 import { DELETED_OCCURRENCE, deletedOccurrences } from "./occurrences"
 import { EVEN_SHARE, keepSidesShare, sidesShare, WHOLE } from "./split-setting"
 import { diffModel, engineNote, fallbackStructure, fileLine, lineCount, splitAlignment, splitLayout, unifiedLayout, withoutFinalBreak, type Alignment, type DiffStructure, type Excerpt, type HunkRef, type MoveLink, type Side, type SideLayout } from "./model"
@@ -114,6 +118,9 @@ export default function DiffView(props: DiffViewProps) {
   const { path, old, next, fit = false, compact = false, onChange, hunkActions } = props
   const oldHost = useRef<HTMLDivElement>(null)
   const newHost = useRef<HTMLDivElement>(null)
+  const main = useRef<HTMLDivElement>(null)
+  const body = useRef<HTMLDivElement>(null)
+  const map = useRef<DiffMinimap | null>(null)
   const views = useRef<{ old: EditorView | null; new: EditorView | null }>({ old: null, new: null })
   const latest = useRef(props)
   latest.current = props
@@ -155,7 +162,9 @@ export default function DiffView(props: DiffViewProps) {
   const [slots, setSlots] = useState<ReadonlyMap<number, HTMLElement>>(new Map())
   const [change, setChange] = useState(-1)
   const [wrap] = useWordWrap()
-  const shown = useRef({ model, mode, change, deleted: [] as { before: number; old: { start: number; end: number } }[], alignment: null as Alignment | null })
+  const [showMinimap] = useMinimap()
+  const minimapShown = showMinimap && !fit
+  const shown = useRef({ model, mode, change, deleted: [] as { before: number; old: { start: number; end: number } }[], alignment: null as Alignment | null, old: null as OldDoc | null })
   shown.current = { ...shown.current, model, mode, change }
 
   const reveal = ({ side, line }: MoveLink["target"]) => {
@@ -191,7 +200,7 @@ export default function DiffView(props: DiffViewProps) {
     })
   }
   useEffect(() => () => cancelAnimationFrame(measuring.current), [])
-  const handlers = useRef<Handlers & { go: typeof go; hunkKey: typeof hunkKey; measure: typeof measure }>(null!)
+  const handlers = useRef<Handlers & { go: typeof go; hunkKey: typeof hunkKey; measure: typeof measure; minimap: () => void }>(null!)
   handlers.current ??= {
     expand: key => setExpanded(current => new Set(current).add(key)),
     reveal: target => reveal(target),
@@ -205,6 +214,7 @@ export default function DiffView(props: DiffViewProps) {
     go: step => go(step),
     hunkKey: (action, view) => hunkKey(action, view),
     measure: () => measure(),
+    minimap: () => map.current?.changed(),
     lineSlot: key => lineSlots.current.get(key)!,
     lineGap: key => {
       const gap = document.createElement("div")
@@ -244,7 +254,7 @@ export default function DiffView(props: DiffViewProps) {
         { key: "Shift-Alt-F5", run: () => { handlers.current.go(-1); return true } },
       ]),
       hunkKeySlot.of([]), wrapSlot.of(wordWrap(wrap)), spacers, aligner(() => handlers.current.measure()),
-      lineActionSlot.of([]),
+      lineActionSlot.of([]), minimapFeed(() => handlers.current.minimap()),
     ]
     const created = {
       old: mode === "split" && oldHost.current ? new EditorView({ parent: oldHost.current, state: EditorState.create({
@@ -270,8 +280,15 @@ export default function DiffView(props: DiffViewProps) {
   }, [path, mode, editable])
 
   useEffect(() => {
+    if (!minimapShown || !main.current || !body.current) return
+    const created = new DiffMinimap(main.current, body.current, () => ({ views: views.current, model: shown.current.model, old: shown.current.old }))
+    map.current = created
+    return () => { created.destroy(); map.current = null }
+  }, [minimapShown, path, mode, editable])
+
+  useEffect(() => {
     for (const view of [views.current.old, views.current.new]) view?.dispatch({ effects: [
-      syntaxSlot.reconfigure(support ?? []), highlightSlot.reconfigure(syntaxHighlighting(highlighter)),
+      syntaxSlot.reconfigure(support ?? []), highlightSlot.reconfigure([syntaxHighlighting(highlighter), minimapHighlight.of(highlighter)]),
     ] })
   }, [support, highlighter, path, mode, editable])
 
@@ -316,8 +333,9 @@ export default function DiffView(props: DiffViewProps) {
       const spaced = (side: SideLayout) => measured ? { ...side, gaps: [] } : side
       shown.current.deleted = []
       shown.current.alignment = measured
-      before?.dispatch({ effects: [paintSide({ side: "old", doc: before.state.doc, model, layout: spaced(layout.old), actions: false, widgets: widgetLines.filter(widget => widget.side === "old") }, handlers.current), ...measured ? [] : [clearSpacers]] })
-      after.dispatch({ effects: [paintSide({ side: "new", doc: after.state.doc, model, layout: spaced(layout.new), actions, widgets: widgetLines.filter(widget => widget.side === "new") }, handlers.current), ...measured ? [] : [clearSpacers]] })
+      shown.current.old = null
+      before?.dispatch({ effects: [paintSide({ side: "old", doc: before.state.doc, model, layout: spaced(layout.old), actions: false, lineHeight: before.defaultLineHeight, widgets: widgetLines.filter(widget => widget.side === "old") }, handlers.current), ...measured ? [] : [clearSpacers]] })
+      after.dispatch({ effects: [paintSide({ side: "new", doc: after.state.doc, model, layout: spaced(layout.new), actions, lineHeight: after.defaultLineHeight, widgets: widgetLines.filter(widget => widget.side === "new") }, handlers.current), ...measured ? [] : [clearSpacers]] })
       measure()
       return
     }
@@ -325,7 +343,8 @@ export default function DiffView(props: DiffViewProps) {
     const layout = unifiedLayout(model, open)
     shown.current.deleted = layout.deleted
     const text = { doc: Text.of(old.split(LINE_BREAK)), tree: oldTree, highlighter, version: ++version.current, fileLine: (line: number) => fileLine(props.excerpt, "old", line) }
-    after.dispatch({ effects: paintUnified(after.state.doc, model, layout, text, actions, handlers.current, widgetLines, commentActions) })
+    shown.current.old = text
+    after.dispatch({ effects: paintUnified(after.state.doc, model, layout, text, actions, handlers.current, after.defaultLineHeight, widgetLines, commentActions) })
   }, [model, expanded, mode, old, oldTree, highlighter, actions, path, editable, props.excerpt, widgetLines, commentActions, wrap])
 
   useEffect(() => {
@@ -340,6 +359,20 @@ export default function DiffView(props: DiffViewProps) {
   const changes = model.changes.length
   const sides = { old: `${sideIds}old`, new: `${sideIds}new` }
   const share = useMemo(() => mode === "split" ? sidesShare() : 0, [mode])
+  const content = <div ref={body} className={cn("dv-body", !fit && "min-h-0 min-w-0 flex-1 overflow-auto overscroll-contain")}>
+    {mode === "split"
+      ? <ResizablePanelGroup
+        orientation="horizontal"
+        style={GROUP_STYLE}
+        defaultLayout={{ [sides.old]: share, [sides.new]: WHOLE - share }}
+        onLayoutChanged={(layout, { requestedLayout }) => keepSidesShare((requestedLayout ?? layout)[sides.old])}
+      >
+        <ResizablePanel id={sides.old} defaultSize={EVEN} minSize={SIDE_MIN} style={SIDE_STYLE}><div ref={oldHost} className="dv-side" /></ResizablePanel>
+        <ResizableHandle aria-label={RESIZE_SIDES} />
+        <ResizablePanel id={sides.new} minSize={SIDE_MIN} style={SIDE_STYLE}><div ref={newHost} className="dv-side" /></ResizablePanel>
+      </ResizablePanelGroup>
+      : <div ref={newHost} className="dv-side" />}
+  </div>
   return <div role="region" aria-label={`Diff for ${path}`} data-layout={mode} className={cn("dv flex min-w-0 flex-col", !fit && "min-h-0 flex-1")}>
     {!compact && <div className="flex min-h-11 shrink-0 flex-wrap items-center gap-2 border-b px-2 text-xs text-muted-foreground">
       {structure.badge && <span className="rounded border px-1.5 py-0.5">{structure.badge}</span>}
@@ -351,24 +384,12 @@ export default function DiffView(props: DiffViewProps) {
       </span>}
       <span aria-live="polite">{changes === 0 ? "No changes" : change < 0 ? `${changes} change${changes === 1 ? "" : "s"}` : `Change ${change + 1} of ${changes}`}</span>
       <WrapButton />
+      {!fit && <MinimapButton />}
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Previous change" title="Previous change (Shift+Alt+F5)" disabled={change <= 0} onClick={() => go(-1)}><ChevronUpIcon /></Button>
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Next change" title="Next change (Alt+F5)" disabled={change >= changes - 1} onClick={() => go(1)}><ChevronDownIcon /></Button>
     </div>}
     {compact && noteLine}
-    <div className={cn("dv-body", !fit && "min-h-0 flex-1 overflow-auto overscroll-contain")}>
-      {mode === "split"
-        ? <ResizablePanelGroup
-          orientation="horizontal"
-          style={GROUP_STYLE}
-          defaultLayout={{ [sides.old]: share, [sides.new]: WHOLE - share }}
-          onLayoutChanged={(layout, { requestedLayout }) => keepSidesShare((requestedLayout ?? layout)[sides.old])}
-        >
-          <ResizablePanel id={sides.old} defaultSize={EVEN} minSize={SIDE_MIN} style={SIDE_STYLE}><div ref={oldHost} className="dv-side" /></ResizablePanel>
-          <ResizableHandle aria-label={RESIZE_SIDES} />
-          <ResizablePanel id={sides.new} minSize={SIDE_MIN} style={SIDE_STYLE}><div ref={newHost} className="dv-side" /></ResizablePanel>
-        </ResizablePanelGroup>
-        : <div ref={newHost} className="dv-side" />}
-    </div>
+    {fit ? content : <div ref={main} className="flex min-h-0 flex-1">{content}</div>}
     {hunkActions && [...slots].map(([index, slot]) => model.hunks[index] && createPortal(hunkActions(model.hunks[index]), slot, String(index)))}
     {lineWidgets.map(widget => createPortal(widget.render(), lineSlots.current.get(widget.key)!, widget.key))}
   </div>

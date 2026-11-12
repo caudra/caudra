@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { dragScrollTop, layout, lineAt, MIN_SLIDER_HEIGHT, type Layout, type Viewport } from "./minimap-layout"
+import { dragScrollTop, layout, lineAt, MIN_SLIDER_HEIGHT, pixelViewport, type Layout, type Viewport } from "./minimap-layout"
 
 const MAP_HEIGHT = 600
 const CLIENT_HEIGHT = 500
@@ -33,6 +33,15 @@ test.each<[string, Viewport, number, number]>([
   ["a point above the minimap", { ...SHORT, firstLine: 0, lastLine: 25, scrollTop: 0 }, -5, 1],
 ])("a click on %s picks its line", (_, viewport, y, line) => {
   expect(lineAt(y, layout(viewport), viewport.lineCount)).toBe(line)
+})
+
+test.each<[string, Parameters<typeof pixelViewport>[0], number, Omit<Viewport, "mapHeight">]>([
+  ["content at its top", { scrollTop: 0, scrollHeight: 2000, clientHeight: CLIENT_HEIGHT }, 20,
+    { lineCount: 100, firstLine: 0, lastLine: 25, scrollTop: 0, scrollHeight: 2000, clientHeight: CLIENT_HEIGHT }],
+  ["content scrolled part of a row", { scrollTop: 30, scrollHeight: 2010, clientHeight: CLIENT_HEIGHT }, 20,
+    { lineCount: 101, firstLine: 1.5, lastLine: 26.5, scrollTop: 30, scrollHeight: 2010, clientHeight: CLIENT_HEIGHT }],
+])("a scroller's pixels become rows for %s", (_, scroll, lineHeight, expected) => {
+  expect(pixelViewport(scroll, lineHeight)).toEqual(expected)
 })
 
 test.each<[string, number, number, number, number]>([
