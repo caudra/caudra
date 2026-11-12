@@ -20,6 +20,15 @@
       "deletions": 0,
       "changes": 3,
       "patch": "@@ -0,0 +1,3 @@\n+pub fn hello(name: &str) -> String {\n+    format!(\"Hello, {name}!\")\n+}"
+    },
+    {
+      "sha": "b10b000000000000000000000000000000000003",
+      "filename": "assets/logo.png",
+      "previous_filename": null,
+      "status": "modified",
+      "additions": 0,
+      "deletions": 0,
+      "changes": 0
     }
   ]
 }

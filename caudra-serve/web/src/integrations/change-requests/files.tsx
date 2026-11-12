@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react"
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react"
 import { InfoIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
@@ -13,8 +13,11 @@ import { EMPTY_REVIEW } from "./drafts"
 import { ReviewThread } from "./threads"
 import type { WriteAction } from "./use-write"
 import { useViewed } from "./use-viewed"
+import { integrationBinarySource } from "./binary-source"
 
 const DiffView = lazy(() => import("@/diff/view"))
+const BinaryDiff = lazy(() => import("@/binary/diff").then(module => ({ default: module.BinaryDiff })))
+const BinaryHex = lazy(() => import("@/binary/hex").then(module => ({ default: module.BinaryHex })))
 export const BINARY_DIFF = "Binary file changed. A text diff is not available."
 export const LARGE_DIFF = "This file is too large to show a text diff."
 const MAX_DIFF_CHARACTERS = 1_048_576
@@ -29,8 +32,9 @@ function FileContents({ file, ...props }: FilesProps & { file: ChangedFile }) {
   const draft = useApp(state => state.reviewDrafts[tabId]) ?? EMPTY_REVIEW
   const [selection, setSelection] = useState<{ side: Side; anchor: number; line: number; start_line: number | null } | null>(null)
   const load = useCallback(() => client.file({ host, repo, number }, file.path), [client, host, repo, number, file.path])
-  const { data, error, refresh } = useIntegrationRead(load, props.shown && !file.binary)
+  const { data, error, refresh } = useIntegrationRead(load, props.shown)
   const binary = file.binary || data?.binary
+  const source = useMemo(() => integrationBinarySource({ host, repo, number }, file, data), [host, repo, number, file, data, detail.head_sha])
   const tooLarge = data?.too_large || (data?.old?.length ?? 0) > MAX_DIFF_CHARACTERS || (data?.new?.length ?? 0) > MAX_DIFF_CHARACTERS
   const present = (side: Side, line: number | null) => !!data && !binary && !tooLarge && line !== null && Number.isInteger(line) && line >= 1 && line <= lineCount((side === "old" ? data.old : data.new) ?? "")
   const threads = props.threads.filter(thread => thread.path === file.path || thread.path === file.previous_path)
@@ -49,7 +53,9 @@ function FileContents({ file, ...props }: FilesProps & { file: ChangedFile }) {
   }
   return <>
     {error !== null && <div className="p-3"><IntegrationFailure error={error} /><Button variant="outline" onClick={refresh}>Retry</Button></div>}
-    {binary ? <p className="p-3">{BINARY_DIFF}</p> : tooLarge ? <p className="p-3">{LARGE_DIFF}</p> : data ?
+    {binary ? !data ? error === null ? <p role="status" className="p-3">Loading diff…</p> : <p className="p-3">{BINARY_DIFF}</p>
+      : <Suspense fallback={<p className="p-3">{BINARY_DIFF}</p>}><BinaryDiff source={source} hex={source => <BinaryHex source={source} />} /></Suspense>
+      : tooLarge ? <p className="p-3">{LARGE_DIFF}</p> : data ?
       <Suspense fallback={<p className="p-3">Loading diff…</p>}><DiffView path={file.path} old={data.old ?? ""} next={data.new ?? ""} fit split lineWidgets={widgets} onLineAction={canReview ? selectLine : undefined} /></Suspense>
       : error === null && <p role="status" className="p-3">Loading diff…</p>}
     <div className="space-y-3 p-3">{threads.filter(thread => !inline.includes(thread)).map(renderThread)}</div>

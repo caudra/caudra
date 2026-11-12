@@ -1,0 +1,11 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "repository": {
+        "old": { "byteSize": 73 },
+        "new": { "byteSize": 72 }
+      }
+    }
+  }
+}

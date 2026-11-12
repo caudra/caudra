@@ -30,7 +30,7 @@
           "reviewDecision": "REVIEW_REQUIRED",
           "additions": 6,
           "deletions": 1,
-          "changedFiles": 2,
+          "changedFiles": 3,
           "commits": {
             "nodes": [
               {

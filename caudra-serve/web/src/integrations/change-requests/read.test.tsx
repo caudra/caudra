@@ -5,6 +5,8 @@ import { ChangeRequestChip } from "./chip"
 import { ChangeRequestList, RepoPullRequests } from "./list"
 import { conversationItems, newestChangeRequest } from "./model"
 import ChangeRequestTab from "./tab"
+import { BINARY_DIFF } from "./files"
+import { NO_PREVIEW } from "@/binary/diff"
 import { button, cleanup, click, CONNECTION, DESCRIPTOR, DETAIL, HOST, LATER, mount, REPO, REQUEST, TIME } from "../testing"
 
 afterEach(cleanup)
@@ -106,6 +108,33 @@ test("checks and file sections fetch independently and show their details", asyn
   expect(document.body.textContent).toContain("src/main.ts")
   expect(document.body.textContent).toContain("+4")
   expect(document.body.textContent).toContain("The file list is truncated.")
+})
+
+test.each([false, true])("binary files fetch revisions and retain the sentence only on failure: %s", async fails => {
+  const path = "assets/manual.pdf"
+  const tab = { kind: "change-request" as const, host: HOST, repo: REPO, number: REQUEST.number }
+  let reads = 0
+  await mount(<ChangeRequestTab id={tabId(tab)} tab={tab} />, async url => {
+    if (url === "/api/integrations") return Response.json({ integrations: [DESCRIPTOR], connections: [CONNECTION] })
+    if (url.includes("/threads?")) return Response.json({ items: [] })
+    if (url.includes("/files?")) return Response.json({ items: [{ path, previous_path: null, status: "modified", additions: 0, deletions: 0, binary: true }], truncated: false })
+    if (url.includes("/file?")) {
+      reads++
+      return fails ? Response.json({ error: "File unavailable", reason: "not_found", retry_at: null }, { status: 404 })
+        : Response.json({ path, old: null, new: null, old_size: 1024, new_size: 2048, binary: true, too_large: false })
+    }
+    return Response.json(DETAIL)
+  })
+  await click(button("Files"))
+  expect(reads).toBe(0)
+  await click(button(path))
+  expect(reads).toBe(1)
+  expect(document.body.textContent).toContain(fails ? BINARY_DIFF : NO_PREVIEW)
+  if (!fails) {
+    expect(document.body.textContent).toContain("1 kB")
+    expect(document.body.textContent).toContain("2 kB")
+    expect(button("Hex")).toBeDefined()
+  }
 })
 
 test("polls every minute only while visible and removes the timer on unmount", async () => {
