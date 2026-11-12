@@ -22,6 +22,7 @@ import {
 } from "@/center/model"
 import { worktreeFileMention } from "@/composer/draft"
 import {
+  ContextMenuCheckboxItem,
   ContextMenuItem,
   ContextMenuLabel,
   ContextMenuRadioGroup,
@@ -33,6 +34,7 @@ import {
   ContextMenuSubTrigger,
 } from "@/components/ui/context-menu"
 import {
+  DropdownMenuCheckboxItem,
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuRadioGroup,
@@ -45,7 +47,7 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { usePhoneLayout } from "@/hooks/use-mobile"
 import { copy } from "@/lib/clipboard"
-import { shellContext, TAB_KEYS, type Keybinding } from "@/lib/keybindings"
+import { EDITOR_KEYS, shellContext, TAB_KEYS, type Keybinding } from "@/lib/keybindings"
 import { nodeOf, type NodeId } from "@/lib/node"
 import { randomId } from "@/lib/random-id"
 import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
@@ -55,9 +57,13 @@ import { newTerminalRefusal, StoreContext, terminalKey, terminalRefusal, useApp,
 import { MODE_SETTINGS, type ModeSetting } from "@/terminal/adapt"
 import { PREDICT_SETTINGS, type PredictSetting } from "@/terminal/predict"
 import { hostedWorkbench, useHostedWorkbench } from "@/workbench/editors"
+import { MINIMAP } from "@/workbench/minimap-button"
+import { useMinimap } from "@/workbench/minimap-setting"
 import { OPEN_IN_MERGE_EDITOR, useAddToChat, useOpenInTab } from "@/workbench/open"
 import type { GitStatus } from "@/workbench/schema"
 import { findWorktree, keyOf, useWorktree } from "@/workbench/use-worktree"
+import { useWordWrap } from "@/workbench/word-wrap-setting"
+import { WRAP } from "@/workbench/wrap-button"
 
 export const NOTIFY_ME = "Notify me when terminals ring"
 export const NEW_TERMINAL_HERE = "New terminal here"
@@ -98,6 +104,7 @@ const SPLITS: { edge: Edge; label: string }[] = [
   { edge: "top", label: "Split up" },
 ]
 const AT_END = Infinity
+const NO_MINIMAP = "(max-width: 639px)"
 
 export type MenuKind = "context" | "dropdown"
 
@@ -270,6 +277,7 @@ export function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId;
   const copies = tabCopies(store.getState(), tab)
   const full = others.length >= MAX_GROUPS
   const sections: ReactNode[] = [
+    tab.kind === "file" && <Note className="max-w-72 font-mono text-xs font-normal break-all text-muted-foreground">{tab.path}</Note>,
     <>
       <Item disabled={closeWaits(tab)} onSelect={() => close([id])}>
         {CLOSE_TAB}
@@ -291,6 +299,7 @@ export function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId;
         </Item>
       )),
     (tab.kind === "file" || tab.kind === "diff" || tab.kind === "merge") && <FileItems tab={tab} kind={kind} />,
+    tab.kind === "file" && <EditorItems kind={kind} />,
     <>
       {preview && <Item onSelect={() => keep(id)}>{KEEP_OPEN}</Item>}
       <Item onSelect={() => (pinned ? unpin(id) : pin(id))}>
@@ -361,6 +370,24 @@ function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "di
           Add to chat
         </Item>
       )}
+    </>
+  )
+}
+
+/** The editor settings a file's toolbar once held, which every editor shares. */
+function EditorItems({ kind }: { kind: MenuKind }) {
+  const Item = kind === "context" ? ContextMenuCheckboxItem : DropdownMenuCheckboxItem
+  const Hint = kind === "context" ? ContextMenuShortcut : DropdownMenuShortcut
+  const [wrap, setWrap] = useWordWrap()
+  const [minimap, setMinimap] = useMinimap()
+  const [narrow] = useState(() => matchMedia(NO_MINIMAP).matches)
+  return (
+    <>
+      <Item checked={wrap} onCheckedChange={setWrap}>
+        {WRAP}
+        <Hint>{EDITOR_KEYS.wordWrap}</Hint>
+      </Item>
+      {!narrow && <Item checked={minimap} onCheckedChange={setMinimap}>{MINIMAP}</Item>}
     </>
   )
 }

@@ -1,0 +1,58 @@
+import { worktreeKey, type TabId } from "@/center/model"
+import { Button } from "@/components/ui/button"
+import { fileMedia, type MediaItem, type PreviewKind } from "@/media/model"
+import { useApp } from "@/store"
+import { useHostedWorkbench } from "./editors"
+import { dirty, type Document } from "./model"
+import type { Workbench } from "./use-workbench"
+
+export const SAVE = "Save"
+export const SAVING = "Saving…"
+export const SOURCE = "Source"
+export const PREVIEW = "Preview"
+export const FIND = "Find"
+const TEXT_PREVIEWS: ReadonlySet<PreviewKind> = new Set(["csv", "tsv", "svg", "markdown"])
+const TOOL = "min-h-9 text-xs pointer-coarse:min-h-11"
+
+/** The viewer a file tab's document opens in, if any. */
+export function documentMedia(path: string, document: Document | null, worktreeId: string, includeIgnored: boolean): MediaItem | null {
+  if (!document?.snapshot) return null
+  return fileMedia(path, { contentType: document.snapshot.kind === "binary" ? document.snapshot.contentType : undefined, worktreeId, includeIgnored })
+}
+
+/** Whether `media` is a text format whose source the editor also opens. */
+export function hasTextPreview(media: MediaItem | null): media is MediaItem {
+  return media !== null && TEXT_PREVIEWS.has(media.kind)
+}
+
+/** Saves the file a tab shows, and keeps the tab open. */
+export function useSaveFile(id: TabId, path: string, workbench: Workbench) {
+  const keep = useApp(state => state.keepCenterTab)
+  return (overwrite = false) => { keep(id); return workbench.save(path, overwrite) }
+}
+
+/** A file tab's actions in the tab bar: Find on touch screens while the editor shows,
+ * Save while it has unsaved edits, and Source or Preview for a text format with a viewer. */
+export function FileTabTools({ id }: { id: TabId }) {
+  const tab = useApp(state => state.center.tabs[id])
+  const file = tab?.kind === "file" ? tab : null
+  const hosted = useHostedWorkbench(file && worktreeKey(file))
+  if (!file || !hosted) return null
+  return <Tools id={id} path={file.path} workbench={hosted.workbench} worktreeId={hosted.client.worktreeId} />
+}
+
+function Tools({ id, path, workbench, worktreeId }: { id: TabId; path: string; workbench: Workbench; worktreeId: string }) {
+  const sourceOpen = useApp(state => state.sourceOpen[id] ?? false)
+  const setSourceOpen = useApp(state => state.setSourceOpen)
+  const openFind = useApp(state => state.openFind)
+  const save = useSaveFile(id, path, workbench)
+  const document = Object.hasOwn(workbench.documents, path) ? workbench.documents[path] : null
+  if (document?.snapshot?.kind !== "text") return null
+  const media = documentMedia(path, document, worktreeId, workbench.includeIgnored)
+  const textPreview = hasTextPreview(media)
+  return <>
+    {(media === null || (textPreview && sourceOpen)) && <Button variant="ghost" size="sm" className={`${TOOL} pointer-fine:hidden`} onClick={() => openFind(id)}>{FIND}</Button>}
+    {(document.saving || dirty(document)) && <Button variant="ghost" size="sm" className={TOOL} disabled={document.saving} onClick={() => { void save() }}>{document.saving ? SAVING : SAVE}</Button>}
+    {textPreview && <Button variant="ghost" size="sm" className={TOOL} aria-pressed={sourceOpen} onClick={() => setSourceOpen(id, !sourceOpen)}>{sourceOpen ? PREVIEW : SOURCE}</Button>}
+  </>
+}

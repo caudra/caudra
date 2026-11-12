@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { EditorState } from "@codemirror/state"
 
+import { findOccurrences } from "@/workbench/occurrences"
 import { rowRanges } from "./occurrences"
 
 const categorize = EditorState.create().charCategorizer(0)
@@ -17,9 +18,9 @@ test.each<[string, string, string, boolean, string[]]>([
   ["a word inside a longer one is not a match", `totals total`, "total", true, ["total"]],
   ["a selection matches inside words", `totals total`, "total", false, ["total", "total"]],
 ])("%s", (_, html, text, wholeWord, expected) => {
-  expect(rowRanges(row(html), { text, wholeWord }, categorize)!.map(range => range.toString())).toEqual(expected)
+  expect(rowRanges(row(html), doc => findOccurrences(doc, { text, wholeWord }, 0, doc.length, categorize))!.map(range => range.toString())).toEqual(expected)
 })
 
 test("more matches than the limit mark none", () => {
-  expect(rowRanges(row("a a a"), { text: "a", wholeWord: true }, categorize, 2)).toBeNull()
+  expect(rowRanges(row("a a a"), doc => findOccurrences(doc, { text: "a", wholeWord: true }, 0, doc.length, categorize, 2))).toBeNull()
 })

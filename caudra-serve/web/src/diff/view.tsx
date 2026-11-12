@@ -1,16 +1,15 @@
 import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { createPortal } from "react-dom"
-import { ChevronDownIcon, ChevronUpIcon, InfoIcon, LoaderCircleIcon } from "lucide-react"
+import { ChevronDownIcon, ChevronUpIcon, InfoIcon, LoaderCircleIcon, SearchIcon } from "lucide-react"
 import { Compartment, EditorState, Text } from "@codemirror/state"
 import { EditorView, drawSelection, keymap, lineNumbers } from "@codemirror/view"
-import { history, historyKeymap, indentWithTab } from "@codemirror/commands"
 import { syntaxHighlighting, type LanguageSupport } from "@codemirror/language"
 import { getNonce } from "get-nonce"
 
 import { Button } from "@/components/ui/button"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
 import { cn } from "@/lib/utils"
-import { deleteWordKeymap } from "@/workbench/delete-word"
+import { editing, reading } from "@/workbench/editing"
 import { language } from "@/workbench/language"
 import { MinimapButton } from "@/workbench/minimap-button"
 import { minimapHighlight } from "@/workbench/minimap-frame"
@@ -22,6 +21,8 @@ import { useWordWrap } from "@/workbench/word-wrap-setting"
 import { WrapButton } from "@/workbench/wrap-button"
 import { align, aligner, clearSpacers, spacers } from "./align"
 import { lineActions, oldNumbers, paintSide, paintUnified, painted, type Handlers, type LineWidgetSpec } from "./editor"
+import { FindBar, useDiffFind } from "./find-bar"
+import { deletedFind, deletedFindRows, findMarks, setFindMarks } from "./find-highlights"
 import { diffHighlight, diffLanguage } from "./highlight"
 import { HUNK_KEYS, hunkAt } from "./hunk"
 import { DiffMinimap, minimapFeed, type OldDoc } from "./minimap"
@@ -103,14 +104,6 @@ const theme = EditorView.theme({
   [`& ::highlight(${DELETED_OCCURRENCE})`]: { backgroundColor: OCCURRENCE_BACKGROUND },
 })
 
-/** Native selection replacement copies syntax colors into inline styles the CSP blocks. */
-const typeOverSelection = EditorView.domEventHandlers({ beforeinput(event, view) {
-  if (view.state.readOnly || !event.cancelable || event.isComposing || view.composing || event.inputType !== "insertText" || event.data === null || view.state.selection.ranges.every(range => range.empty)) return false
-  event.preventDefault()
-  view.dispatch(view.state.replaceSelection(event.data), { userEvent: "input.type", scrollIntoView: true })
-  return true
-} })
-
 /** A file's diff in CodeMirror, from the structure the server sent: both sides next to each
  * other or the new text with old lines between, moved code linked to where it went, layout-only
  * and unchanged runs folded, and each hunk under a header. */
@@ -156,6 +149,8 @@ export default function DiffView(props: DiffViewProps) {
   const structure = useMemo(() => props.structure ?? fallbackStructure(old, latest.current.next), [props.structure, old, props.structure ? null : next])
   const model = useMemo(() => diffModel(structure, { old, new: latest.current.next }, props.excerpt), [structure, old, props.excerpt])
   const [expanded, setExpanded] = useState(NO_FOLDS)
+  const find = useDiffFind(withoutFinalBreak(old), shownText(next, editable), model, mode)
+  const revealed = useRef<number | null>(null)
   const [support, setSupport] = useState<LanguageSupport | null>(null)
   const dark = useSyncExternalStore(subscribeTheme, darkClass)
   const highlighter = diffHighlight(dark)
@@ -248,7 +243,7 @@ export default function DiffView(props: DiffViewProps) {
 
   useEffect(() => {
     const base = [
-      EditorView.cspNonce.of(getNonce() ?? ""), drawSelection(), theme, painted, occurrences, syntaxSlot.of([]), highlightSlot.of([]),
+      EditorView.cspNonce.of(getNonce() ?? ""), drawSelection(), theme, painted, occurrences, findMarks, syntaxSlot.of([]), highlightSlot.of([]),
       keymap.of([
         { key: "Alt-F5", run: () => { handlers.current.go(1); return true } },
         { key: "Shift-Alt-F5", run: () => { handlers.current.go(-1); return true } },
@@ -259,23 +254,23 @@ export default function DiffView(props: DiffViewProps) {
     const created = {
       old: mode === "split" && oldHost.current ? new EditorView({ parent: oldHost.current, state: EditorState.create({
         doc: withoutFinalBreak(latest.current.old),
-        extensions: [base, numbered("old", () => latest.current.excerpt), EditorState.readOnly.of(true), mirrorOccurrences(() => views.current.new), EditorView.contentAttributes.of({ "aria-label": `Before ${path}` })],
+        extensions: [base, reading({ path }), numbered("old", () => latest.current.excerpt), EditorState.readOnly.of(true), mirrorOccurrences(() => views.current.new), EditorView.contentAttributes.of({ "aria-label": `Before ${path}` })],
       }) }) : null,
       new: newHost.current ? new EditorView({ parent: newHost.current, state: EditorState.create({
         doc: shownText(latest.current.next, editable),
         extensions: [
-          base, mode === "unified" ? [oldNumbers, deletedOccurrences] : mirrorOccurrences(() => views.current.old), numbered("new", () => latest.current.excerpt), EditorState.readOnly.of(!editable),
+          base, mode === "unified" ? [oldNumbers, deletedOccurrences, deletedFind] : mirrorOccurrences(() => views.current.old), numbered("new", () => latest.current.excerpt), EditorState.readOnly.of(!editable),
           EditorState.lineSeparator.of(latest.current.next.includes("\r\n") ? "\r\n" : "\n"),
           EditorView.contentAttributes.of({ "aria-label": `After ${path}`, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
           editable ? [
-            history(), typeOverSelection,
-            keymap.of([{ key: "Mod-s", run: () => { latest.current.save?.(); return true } }, ...historyKeymap, ...deleteWordKeymap, indentWithTab]),
+            editing({ path, save: () => latest.current.save?.() }),
             EditorView.updateListener.of(update => { if (update.docChanged) latest.current.onChange?.(update.state.sliceDoc()) }),
-          ] : [],
+          ] : reading({ path }),
         ],
       }) }) : null,
     }
     views.current = created
+    revealed.current = null
     return () => { created.old?.destroy(); created.new?.destroy(); views.current = { old: null, new: null } }
   }, [path, mode, editable])
 
@@ -348,6 +343,23 @@ export default function DiffView(props: DiffViewProps) {
   }, [model, expanded, mode, old, oldTree, highlighter, actions, path, editable, props.excerpt, widgetLines, commentActions, wrap])
 
   useEffect(() => {
+    const deleted = mode === "unified" && find.result.matches.some(match => match.side === "old")
+      ? deletedFindRows(Text.of(old.split(LINE_BREAK)), find.result.matches, find.match, props.excerpt) : new Map()
+    for (const side of ["old", "new"] as const) views.current[side]?.dispatch({ effects: setFindMarks.of({
+      matches: find.result.matches.filter(match => match.side === side), current: find.match, deleted,
+    }) })
+  }, [find.result, find.match, mode, old, props.excerpt, path, editable])
+
+  useEffect(() => {
+    const match = find.match
+    if (!find.open || !match || revealed.current === find.revision) return
+    if (match.fold && !expanded.has(match.fold)) { handlers.current.expand(match.fold); return }
+    revealed.current = find.revision
+    if (mode === "unified" && match.side === "old") { reveal(match); return }
+    views.current[match.side]?.dispatch({ selection: { anchor: match.from, head: match.to }, effects: EditorView.scrollIntoView(match.from, { y: "center" }) })
+  }, [find.open, find.match, find.revision, expanded, mode, path, editable])
+
+  useEffect(() => {
     const keys = new Set(lineWidgets.map(widget => widget.key))
     for (const key of lineSlots.current.keys()) if (!keys.has(key)) lineSlots.current.delete(key)
   }, [placement])
@@ -373,7 +385,7 @@ export default function DiffView(props: DiffViewProps) {
       </ResizablePanelGroup>
       : <div ref={newHost} className="dv-side" />}
   </div>
-  return <div role="region" aria-label={`Diff for ${path}`} data-layout={mode} className={cn("dv flex min-w-0 flex-col", !fit && "min-h-0 flex-1")}>
+  return <div role="region" aria-label={`Diff for ${path}`} data-layout={mode} onKeyDownCapture={compact ? undefined : find.keyDown} className={cn("dv flex min-w-0 flex-col", !fit && "min-h-0 flex-1")}>
     {!compact && <div className="flex min-h-11 shrink-0 flex-wrap items-center gap-2 border-b px-2 text-xs text-muted-foreground">
       {structure.badge && <span className="rounded border px-1.5 py-0.5">{structure.badge}</span>}
       <span className="font-mono"><span className="dv-stat-added">+{structure.stat.added}</span> <span className="dv-stat-removed">-{structure.stat.removed}</span></span>
@@ -385,8 +397,10 @@ export default function DiffView(props: DiffViewProps) {
       <span aria-live="polite">{changes === 0 ? "No changes" : change < 0 ? `${changes} change${changes === 1 ? "" : "s"}` : `Change ${change + 1} of ${changes}`}</span>
       <WrapButton />
       {!fit && <MinimapButton />}
+      <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Find in diff" title="Find in diff (Ctrl/Cmd+F)" aria-expanded={find.open} onClick={event => find.show(event.currentTarget)}><SearchIcon /></Button>
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Previous change" title="Previous change (Shift+Alt+F5)" disabled={change <= 0} onClick={() => go(-1)}><ChevronUpIcon /></Button>
       <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Next change" title="Next change (Alt+F5)" disabled={change >= changes - 1} onClick={() => go(1)}><ChevronDownIcon /></Button>
+      {find.open && <FindBar find={find} />}
     </div>}
     {compact && noteLine}
     {fit ? content : <div ref={main} className="flex min-h-0 flex-1">{content}</div>}

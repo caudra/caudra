@@ -85,7 +85,10 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
     await expect(page.getByTestId("workbench-unavailable").getByTestId("worktree-choice")).toBeVisible()
   }
   if (phone) {
-    await expect(page.getByRole("heading", { name: "Changes", exact: true })).toBeVisible()
+    await expect(tabs.getByRole("button", { name: "Changes", exact: true })).toHaveAttribute("aria-current", "page")
+    await expect(page.getByRole("heading", { name: "Changes", exact: true }), "the bottom bar names the panel, so it needs no heading").toHaveCount(0)
+    await expect(page.getByRole("button", { name: "Close panel", exact: true })).toHaveCount(0)
+    await expect(page.getByRole("button", { name: "Help with Changes", exact: true })).toBeVisible()
     await page.goto(`${new URL(page.url()).pathname}?panel=preview`)
   } else await tabs.getByRole("button", { name: "Preview", exact: true }).click()
   await expect(page.getByText("Open media from the conversation to preview it here.")).toBeVisible()

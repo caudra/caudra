@@ -150,7 +150,10 @@ export class MinimapFrame<T> {
     if (!measured) return
     const placed = measured.layout
     this.placed = placed
-    this.lineCount = measured.lineCount
+    if (this.lineCount !== measured.lineCount) {
+      this.lineCount = measured.lineCount
+      this.root.dataset.rows = String(measured.lineCount)
+    }
     this.slider.hidden = placed.maxScroll === 0
     this.slider.style.height = `${placed.sliderHeight}px`
     this.slider.style.transform = `translateY(${placed.sliderTop}px)`

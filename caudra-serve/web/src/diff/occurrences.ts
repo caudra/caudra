@@ -1,7 +1,7 @@
-import { Text, type CharCategory } from "@codemirror/state"
+import { Text } from "@codemirror/state"
 import { ViewPlugin, type EditorView, type ViewUpdate } from "@codemirror/view"
 
-import { MAX_MATCHES, findOccurrences, occurrence, occurrenceChanged, type Occurrence } from "@/workbench/occurrences"
+import { MAX_MATCHES, findOccurrences, occurrence, occurrenceChanged, type Match } from "@/workbench/occurrences"
 
 /** The CSS highlight that marks matches in the old lines a unified diff draws as widgets. */
 export const DELETED_OCCURRENCE = "dv-occurrence"
@@ -9,8 +9,8 @@ const DELETED_ROWS = ".dv-deleted-line"
 
 type Piece = { node: Node; start: number; end: number }
 
-/** The DOM ranges of `query`'s matches in a drawn old line, its move link left out, or null past `limit`. */
-export function rowRanges(row: HTMLElement, query: Occurrence, categorize: (char: string) => CharCategory, limit = MAX_MATCHES): Range[] | null {
+/** Maps text matches to DOM ranges across syntax tokens, leaving move links out. */
+export function rowRanges(row: HTMLElement, match: (text: Text) => Match[] | null): Range[] | null {
   const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT, {
     acceptNode: node => node.parentElement?.closest("button") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
   })
@@ -20,8 +20,8 @@ export function rowRanges(row: HTMLElement, query: Occurrence, categorize: (char
     pieces.push({ node, start: text.length, end: text.length + node.nodeValue!.length })
     text += node.nodeValue
   }
-  const matches = findOccurrences(Text.of([text]), query, 0, text.length, categorize, limit)
-  return matches && matches.map(({ from, to }) => {
+  const matches = match(Text.of([text]))
+  return matches && matches.filter(({ from, to }) => from < to).map(({ from, to }) => {
     const start = pieces.find(piece => from < piece.end)!
     const end = pieces.find(piece => to <= piece.end)!
     const range = document.createRange()
@@ -48,7 +48,7 @@ export const deletedOccurrences = ViewPlugin.fromClass(class {
     const categorize = this.view.state.charCategorizer(0)
     const ranges: Range[] = []
     for (const row of this.view.dom.querySelectorAll<HTMLElement>(DELETED_ROWS)) {
-      const found = rowRanges(row, query, categorize, MAX_MATCHES - ranges.length)
+      const found = rowRanges(row, doc => findOccurrences(doc, query, 0, doc.length, categorize, MAX_MATCHES - ranges.length))
       if (!found) return this.replace([])
       ranges.push(...found)
     }

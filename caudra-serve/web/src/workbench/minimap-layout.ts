@@ -72,6 +72,53 @@ export function lineAt(y: number, { mapOffset }: Layout, lineCount: number): num
   return clamp(Math.floor((y + mapOffset) / ROW_HEIGHT), 0, lineCount - 1) + 1
 }
 
+/** A fold that shows 1-based lines `first` to `last` as one row. */
+export type FoldedLines = { first: number; last: number }
+/** The rows of a document whose folded lines take one row each: `rows` in all, `row` maps a 0-based
+ * line to its row, and `line` maps a row back to the line it starts with. */
+export type RowMap = { rows: number; row: (line: number) => number; line: (row: number) => number }
+
+/** A run of hidden 0-based lines `start` to `end`, after the row of the line above it, and how many
+ * lines it and the runs before it hide. */
+type Hidden = { start: number; end: number; row: number; skipped: number }
+
+/** The last entry of the sorted `runs` that `before` holds for, or undefined. */
+function lastBefore(runs: readonly Hidden[], before: (run: Hidden) => boolean): Hidden | undefined {
+  let low = 0
+  let high = runs.length
+  while (low < high) {
+    const middle = (low + high) >> 1
+    if (before(runs[middle])) low = middle + 1
+    else high = middle
+  }
+  return runs[low - 1]
+}
+
+/** Maps `lineCount` lines to rows where `folds`, in document order and possibly nested, merge lines into one. */
+export function rowMap(lineCount: number, folds: readonly FoldedLines[]): RowMap {
+  const runs: Hidden[] = []
+  let skipped = 0
+  for (const { first, last } of folds) {
+    const previous = runs.at(-1)
+    const start = previous ? Math.max(first, previous.end + 1) : first
+    if (last <= start) continue
+    const hidden = last - start
+    skipped += hidden
+    if (previous && start === previous.end + 1) {
+      previous.end = last - 1
+      previous.skipped = skipped
+    } else runs.push({ start, end: last - 1, row: start - 1 - (skipped - hidden), skipped })
+  }
+  return {
+    rows: lineCount - skipped,
+    row: line => {
+      const run = lastBefore(runs, run => run.start <= line)
+      return !run ? line : line <= run.end ? run.row : line - run.skipped
+    },
+    line: row => row + (lastBefore(runs, run => run.row < row)?.skipped ?? 0),
+  }
+}
+
 /** The editor's scroll position after the slider moved `delta` pixels from where a drag began. */
 export function dragScrollTop(start: number, delta: number, { ratio, maxScroll }: Pick<Layout, "ratio" | "maxScroll">): number {
   return ratio > 0 ? clamp(start + delta / ratio, 0, maxScroll) : start

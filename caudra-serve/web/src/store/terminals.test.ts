@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { activeTab, FIRST_CHAT_TAB, CENTER_LAYOUT_KEY, DEFAULT_LAYOUT, openTab, tabId } from "@/center/model"
+import { activeTab, ALL_SCOPE, FIRST_CHAT_TAB, CENTER_LAYOUT_KEY, CENTER_LAYOUTS_KEY, DEFAULT_LAYOUT, openTab, parseLayouts, tabId } from "@/center/model"
 import { emptySession } from "@/chat/reducer"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
@@ -29,6 +29,8 @@ const TERMINALS_PATH = terminalsPath()
 const DIR = "/work/app"
 const PICKED = "/work/picked"
 const PICKED_SESSIONS = "/api/n/self/projects/picked/sessions"
+const APP_SESSIONS = "/api/n/self/worktrees/app/sessions"
+const TERMINAL_PREFIX = "terminal:"
 const SHOWN = 2
 const GONE = 9
 const SESSION = "s1"
@@ -133,7 +135,27 @@ test("closing the shown terminal deletes it and shows the chat", async () => {
   expect(requests.at(-1)).toEqual({ method: "DELETE", path: terminalPath(SHOWN), body: null })
   expect(store.getState().terminals).toEqual([])
   expect(activeTab(store.getState().center)).toBe(FIRST_CHAT_TAB)
-  expect(JSON.parse(storage.getItem(CENTER_LAYOUT_KEY)!)).toEqual(store.getState().center)
+  expect(parseLayouts(storage.getItem(CENTER_LAYOUTS_KEY))[ALL_SCOPE]!.layout).toEqual(store.getState().center)
+})
+
+test("a running terminal gets a tab only where the scope holds its directory and no other scope shows it, and a gone one leaves every scope", () => {
+  const { store } = rig([terminal(1)])
+  const elsewhere = { root: PICKED, sessions: PICKED_SESSIONS }
+  const app = { root: DIR, sessions: APP_SESSIONS }
+  const tabs = () => Object.keys(store.getState().center.tabs).filter((id) => id.startsWith(TERMINAL_PREFIX))
+  store.getState().hearTerminals(SELF_NODE, [terminal(1)])
+  const everyProject = tabs()
+
+  store.getState().pickProject(elsewhere)
+  store.getState().hearTerminals(SELF_NODE, [terminal(1), terminal(SHOWN)])
+  const outside = tabs()
+  store.getState().pickProject(app)
+  store.getState().hearTerminals(SELF_NODE, [terminal(1), terminal(SHOWN)])
+  const inside = tabs()
+  store.getState().hearTerminals(SELF_NODE, [])
+  store.getState().pickProject(null)
+
+  expect([everyProject, outside, inside, tabs()]).toEqual([[tabOf(1)], [], [tabOf(SHOWN)], []])
 })
 
 test("a terminal a node that did not answer listed keeps its tab", async () => {

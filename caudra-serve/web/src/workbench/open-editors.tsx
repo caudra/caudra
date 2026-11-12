@@ -36,12 +36,13 @@ function savable(tab: EditorTab): string | null {
   return document && dirty(document) && !document.saving ? `${worktreeKey(tab)}\n${tab.path}` : null
 }
 
-/** The Files panel's body under Open Editors, which starts as its header on
- * a desktop and open on a phone, until the split is moved. */
+/** The Files panel's body under Open Editors, which starts as its header,
+ * or open on a phone with editor tabs to list, until the split is moved. */
 export function WithOpenEditors({ children }: { children: ReactNode }) {
   const phone = usePhoneLayout()
+  const listed = useApp(state => Object.values(state.center.tabs).some(isEditor))
   return <SectionStack id={OPEN_EDITORS_SPLIT} sections={[
-    { id: "open-editors", title: "Open Editors", defaultSize: PHONE_SIZE, defaultCollapsed: !phone, render: (open, toggle) => <OpenEditors open={open} toggle={toggle} /> },
+    { id: "open-editors", title: "Open Editors", defaultSize: PHONE_SIZE, defaultCollapsed: !phone || !listed, render: (open, toggle) => <OpenEditors open={open} toggle={toggle} /> },
     { id: "files-body", title: "Files", fixed: true, render: () => children },
   ]} />
 }

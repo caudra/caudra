@@ -40,9 +40,7 @@ function host(documents: Document[]) {
 
 async function mount(phone: boolean, open: (store: AppStore) => void = () => undefined) {
   media = spyOn(window, "matchMedia").mockImplementation(query => ({ matches: phone, media: query, addEventListener: () => {}, removeEventListener: () => {} }) as unknown as MediaQueryList)
-  const mounted = await mountInApp(<WithOpenEditors><p>{BODY}</p></WithOpenEditors>)
-  await act(async () => open(mounted.store))
-  return mounted
+  return mountInApp(<WithOpenEditors><p>{BODY}</p></WithOpenEditors>, open)
 }
 
 const header = () => globalThis.document.querySelector<HTMLButtonElement>("button[aria-expanded]")!
@@ -65,8 +63,9 @@ test("files, diffs and merges list by pane in tab order, without chat, terminal 
   expect(groups).toEqual([["Group 1", [CLEAN, MERGED]], ["Group 2", [EDITED]]])
 })
 
-test("no tabs says so, and the files stay under it", async () => {
-  await mount(true)
+test("closing the last tab says so, and the files stay under it", async () => {
+  const { store } = await mount(true, store => store.getState().openFile(WORKTREE, EDITED, { keep: true }))
+  await act(async () => store.getState().dropCenterTab(tabId(file(EDITED))))
 
   expect(globalThis.document.body.textContent).toContain(NO_OPEN_EDITORS)
   expect(globalThis.document.body.textContent).toContain(BODY)
@@ -133,8 +132,12 @@ test("Close saved keeps edited and pinned tabs", async () => {
   expect(files.sort()).toEqual([EDITED, PINNED])
 })
 
-test.each([[false, "false"], [true, "true"]])("Open Editors starts open only on a phone (phone %p, open %p)", async (phone, expanded) => {
-  await mount(phone)
+test.each([
+  [false, true, "false"],
+  [true, false, "false"],
+  [true, true, "true"],
+])("Open Editors starts open only on a phone with editor tabs (phone %p, tabs %p, open %p)", async (phone, tabs, expanded) => {
+  await mount(phone, store => { if (tabs) store.getState().openFile(WORKTREE, EDITED, { keep: true }) })
 
   expect(header().getAttribute("aria-expanded")).toBe(expanded)
 })

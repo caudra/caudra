@@ -1130,7 +1130,7 @@ mod tests {
     use tokio::runtime::Builder;
 
     use super::*;
-    use crate::projects::PROJECTS_PATH;
+    use crate::projects::{PROJECT_PATH, PROJECTS_PATH, path_id};
     use crate::sessions::tests::{LeaseHolder, Message};
     use crate::test_server::{Echo, TestServer, no_status, projects_of, self_path};
     use crate::{DRAIN_BUDGET, Limits, RUNTIME_STOP_BUDGET, SERVE_LIMITS, ServeError};
@@ -2220,6 +2220,36 @@ mod tests {
         assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
         let told = events.next_named(&server, PROJECTS_EVENT);
         assert_eq!(told["tree"][0]["root"], json!(root));
+    }
+
+    /// A removed project leaves the tree, and the sessions it archived move
+    /// the session list clock, so open pages list their sessions again.
+    #[test]
+    fn a_project_removed_is_told_with_its_sessions_archived() {
+        let (server, _feed, _terminals) = serve(Vec::new(), SERVE_LIMITS);
+        let directory = TempDir::new().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let session = Session::<Message, Value, Value>::new(MODEL, &root.to_string_lossy());
+        SessionDatabase::open_state(&server.state_dir)
+            .unwrap()
+            .save(&session, None)
+            .unwrap();
+        let mut events = Events::open(&server);
+        let before = events.next_named(&server, SESSIONS_EVENT);
+
+        let removed = server.send(
+            Method::DELETE,
+            &self_path(&PROJECT_PATH.replace("{id}", &path_id(&root))),
+            |request| request.bearer_auth(server.server.secret().expose()),
+        );
+
+        assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.body);
+        let (mut emptied, mut clock_moved) = (false, false);
+        while !(emptied && clock_moved) {
+            let (name, data) = events.next(&server).expect(NEVER_SENT);
+            emptied |= name == PROJECTS_EVENT && data["tree"] == json!([]);
+            clock_moved |= name == SESSIONS_EVENT && data != before;
+        }
     }
 
     #[test]

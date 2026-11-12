@@ -17,10 +17,17 @@ import {
   groupBeside,
   groupOf,
   groupOrder,
+  ALL_SCOPE,
+  keepLayout,
   MAX_GROUPS,
+  MAX_SAVED_SCOPES,
   moveTab,
   openTab,
   parseLayout,
+  parseLayouts,
+  scopeKey,
+  scopeLayout,
+  storedLayouts,
   keepTab,
   pinTab,
   unpinTab,
@@ -513,4 +520,42 @@ test("placing a chat already open focuses it, unless the address follows the foc
 
 test("binding a new chat whose placeholder is gone places it as a new tab would", () => {
   expect(placeChat(withTerminals(1), SESSION_A, { bind: "chat-new:gone" }, ids()).groups.main!.tabs).toEqual([CHAT_A, T1])
+})
+
+const LINKED = nodeIdSchema.parse("L".repeat(43))
+const PROJECT_ROW = { root: "/work/app", sessions: "/api/n/self/projects/app/sessions" }
+const MAIN_ROW = { root: "/work/app", sessions: "/api/n/self/worktrees/main/sessions" }
+
+test("a project's row and its main checkout's row keep layouts apart, as do two instances, and no row is every project", () => {
+  const keys = [null, PROJECT_ROW, MAIN_ROW, { ...MAIN_ROW, node: LINKED, instance: "i-1" }, { ...MAIN_ROW, node: LINKED, instance: "i-2" }].map(scopeKey)
+  expect(keys[0]).toBe(ALL_SCOPE)
+  expect(new Set(keys).size).toBe(keys.length)
+})
+
+test("a scope never shown starts with a new chat at its root", () => {
+  const layout = scopeLayout(MAIN_ROW, "n1")
+  expect(Object.values(layout.tabs)).toEqual([{ kind: "chat-new", nonce: "n1", node: SELF_NODE, cwd: MAIN_ROW.root }])
+  expect(scopeLayout(null, "n1")).toBe(DEFAULT_LAYOUT)
+})
+
+test("saved layouts come back as kept, each repaired, and storage that holds something else keeps none", () => {
+  const layouts = keepLayout(keepLayout({}, null, withTerminals(1), 1), MAIN_ROW, withTerminals(2), 2)
+  const stored = JSON.parse(storedLayouts(layouts))
+  stored.sets[scopeKey(null)].layout.tabs = "broken"
+  stored.sets["elsewhere"] = stored.sets[scopeKey(MAIN_ROW)]
+
+  expect(parseLayouts(storedLayouts(layouts))).toEqual(layouts)
+  expect(parseLayouts(JSON.stringify(stored))).toEqual({ ...layouts, [scopeKey(null)]: { scope: null, layout: DEFAULT_LAYOUT, used: 1 } })
+  expect(parseLayouts("{\"version\":2,\"sets\":{}}")).toEqual({})
+  expect(parseLayouts("not json")).toEqual({})
+})
+
+test("past the limit the layout shown longest ago goes, never the one kept now", () => {
+  const rows = Array.from({ length: MAX_SAVED_SCOPES }, (_, index) => ({ root: `/work/${index}`, sessions: `/api/n/self/worktrees/${index}/sessions` }))
+  const full = rows.reduce((layouts, row, index) => keepLayout(layouts, row, DEFAULT_LAYOUT, index + 1), {} as ReturnType<typeof parseLayouts>)
+  const kept = keepLayout(full, null, DEFAULT_LAYOUT, 0)
+
+  expect(Object.keys(kept)).toHaveLength(MAX_SAVED_SCOPES)
+  expect(kept[scopeKey(rows[0]!)]).toBeUndefined()
+  expect(kept[ALL_SCOPE]).toBeDefined()
 })

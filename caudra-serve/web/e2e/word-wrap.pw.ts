@@ -70,16 +70,23 @@ for (const [platform, navigatorPlatform] of Object.entries(PLATFORMS)) {
     await page.goto(`${session}?file=${FILE}`)
     const editor = page.getByRole("textbox", { name: `Editor for ${FILE}`, exact: true })
     const long = editor.locator(".cm-line").nth(1)
-    const toggle = page.getByRole("button", { name: "Wrap", exact: true })
+    const wrapItem = async () => {
+      await page.getByRole("button", { name: "Tab actions", exact: true }).click()
+      return page.getByRole("menuitemcheckbox", { name: /^Wrap/ })
+    }
+    const expectWrap = async (checked: boolean) => {
+      await expect(await wrapItem()).toHaveAttribute("aria-checked", String(checked))
+      await page.keyboard.press("Escape")
+    }
     await expect(long).toContainText("word79")
-    await expect(toggle).toHaveAttribute("aria-pressed", "false")
+    await expectWrap(false)
     expect((await rows(long)).count).toBe(1)
 
     await editor.locator(".cm-line").first().click()
     if (platform === "mac") {
       await editor.evaluate(element => element.dispatchEvent(new KeyboardEvent("keydown", { key: "Ω", code: "KeyZ", altKey: true, bubbles: true, cancelable: true })))
     } else await editor.press("Alt+z")
-    await expect(toggle).toHaveAttribute("aria-pressed", "true")
+    await expectWrap(true)
     await expect.poll(async () => (await rows(long)).count).toBeGreaterThan(2)
     expect((await rows(long)).hang).toBeLessThan(LEVEL)
 
@@ -96,10 +103,10 @@ for (const [platform, navigatorPlatform] of Object.entries(PLATFORMS)) {
     await expect.poll(async () => (await long.textContent())!.endsWith("!")).toBe(true)
 
     await page.reload()
-    await expect(toggle).toHaveAttribute("aria-pressed", "true")
+    await expectWrap(true)
     await expect.poll(async () => (await rows(long)).count).toBeGreaterThan(2)
-    await toggle.click()
-    await expect(toggle).toHaveAttribute("aria-pressed", "false")
+    await (await wrapItem()).click()
+    await expectWrap(false)
     await expect.poll(async () => (await rows(long)).count).toBe(1)
     expect(errors).toEqual([])
   })
