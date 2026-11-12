@@ -1,12 +1,11 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test"
 import { act } from "react"
 import { integrationsClient } from "../client"
-import { ISSUE_REPOSITORY_REQUIRED } from "../registry"
 import { issueDetailSchema, issueSchema, type IssueDetail } from "../schema"
 import { button, cleanup, click, CONNECTION, DESCRIPTOR, HOST, mount, REPO, TIME } from "../testing"
 import { IssuePicker } from "./dialog"
 import { IssueDetailPane } from "./detail"
-import { issueConnections, issueText } from "./model"
+import { ISSUE_REPOSITORY_REQUIRED, issueConnections, issueText } from "./model"
 import { ISSUE_SEARCH_DELAY, IssueSearch } from "./search"
 
 const SESSION = "issue-session"
@@ -17,7 +16,8 @@ const ISSUE: IssueDetail = {
   comments_list: [{ id: "comment", author: null, body: "Preserve <T> in the report.", created_at: TIME, updated_at: TIME, url: null, can_edit: false, reactions: [] }],
 }
 const SECOND = { ...ISSUE, key: "TEAM-2", title: "Second issue", done: true, state: "Done", kind: null, assignee: null }
-const CAPABLE = { ...DESCRIPTOR, capabilities: { ...DESCRIPTOR.capabilities, issues: true } }
+const CAPABLE = { ...DESCRIPTOR, capabilities: { ...DESCRIPTOR.capabilities, issues: true, issues_need_repository: false } }
+const REPOSITORY_CAPABLE = { ...CAPABLE, capabilities: { ...CAPABLE.capabilities, issues_need_repository: true } }
 const CATALOG = { integrations: [CAPABLE, { ...DESCRIPTOR, id: "no-issues" }], connections: [CONNECTION, { ...CONNECTION, id: "excluded", integration: "no-issues" }] }
 const PROPS = { close: () => {}, busy: false, onBusyChange: () => {} }
 const field = () => document.querySelector<HTMLInputElement>('[role="combobox"]')!
@@ -66,7 +66,7 @@ test.each([null, { host: "wrong.example.test", path: REPO }])("repository-scoped
   const paths: string[] = []
   await mount(<IssuePicker remote={remote} {...PROPS} />, async path => {
     paths.push(path)
-    return Response.json({ integrations: [{ ...CAPABLE, id: "github" }], connections: [{ ...CONNECTION, integration: "github" }] })
+    return Response.json({ integrations: [REPOSITORY_CAPABLE], connections: [CONNECTION] })
   })
   expect(paths).toEqual(["/api/integrations"])
   expect(document.body.textContent).toContain(ISSUE_REPOSITORY_REQUIRED)
@@ -76,11 +76,25 @@ test("matching remote sends the repository and empty assigned query", async () =
   const paths: string[] = []
   await mount(<IssuePicker remote={{ host: HOST, path: REPO }} {...PROPS} />, async path => {
     paths.push(path)
-    return Response.json(path === "/api/integrations" ? { integrations: [{ ...CAPABLE, id: "github" }], connections: [{ ...CONNECTION, integration: "github" }] } : { items: [], next_cursor: null })
+    return Response.json(path === "/api/integrations" ? { integrations: [REPOSITORY_CAPABLE], connections: [CONNECTION] } : { items: [], next_cursor: null })
   })
   const query = new URL(paths[1]!, "http://localhost").searchParams
   expect(query.get("query")).toBe("")
   expect(query.get("repo")).toBe(REPO)
+})
+
+test("repository-scoped issues match host case and port and preserve nested group paths", async () => {
+  const repo = "group/sub/project"
+  const paths: string[] = []
+  const host = `${HOST}:8443`
+  await mount(<IssuePicker remote={{ host: host.toUpperCase(), path: repo }} {...PROPS} />, async path => {
+    paths.push(path)
+    return Response.json(path === "/api/integrations" ? { integrations: [REPOSITORY_CAPABLE], connections: [{ ...CONNECTION, host }] } : path.includes("/issues?") ? { items: [{ ...ISSUE, key: `${repo}#3` }], next_cursor: null } : { ...ISSUE, key: `${repo}#3` })
+  })
+  expect(new URL(paths[1]!, "http://localhost").searchParams.get("repo")).toBe(repo)
+  expect(document.querySelector('[role="option"]')?.textContent).toContain(`${repo}#3`)
+  await click(document.querySelector<HTMLElement>('[role="option"]')!)
+  expect(paths.at(-1)).toContain("group%2Fsub%2Fproject%233")
 })
 
 test("search debounces, appends cursor pages and opens keyboard selection", async () => {

@@ -2667,19 +2667,25 @@ mod tests {
             (&issues["items"][0]["kind"], &issues["items"][0]["number"]),
             (&json!("issue"), &json!(E2E_GITLAB_ISSUE))
         );
-        let merge_requests = references("!", &NUMBER.to_string());
-        let numbers: Vec<(u64, bool)> = merge_requests["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|item| {
-                (
-                    item["number"].as_u64().unwrap(),
-                    item["draft"].as_bool().unwrap(),
-                )
-            })
-            .collect();
-        assert_eq!(numbers, [(NUMBER, false), (E2E_GITLAB_DRAFT, true)]);
+        for query in [String::new(), NUMBER.to_string()] {
+            let merge_requests = references("!", &query);
+            let numbers: Vec<(u64, bool)> = merge_requests["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| {
+                    (
+                        item["number"].as_u64().unwrap(),
+                        item["draft"].as_bool().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                numbers,
+                [(NUMBER, false), (E2E_GITLAB_DRAFT, true)],
+                "{query}"
+            );
+        }
         let mentions = read(&format!(
             "{MENTIONS_PATH}?host={GITLAB_HOST}&repo={REPO}&query="
         ));

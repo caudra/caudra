@@ -16,7 +16,7 @@ export const LATER = "2026-11-11T12:00:00Z"
 export const DESCRIPTOR: Descriptor = {
   id: "forge", name: "Forge", default_host: HOST, host_label: "Host", host_placeholder: HOST, sources: ["token", "cli"],
   fields: [{ id: "token", label: "Access token", secret: true, placeholder: "Token" }, { id: "login", label: "Login", secret: false, placeholder: "Account" }],
-  token_url: `https://${HOST}/tokens`,
+  token_url: `https://${HOST}/tokens`, cli_name: null,
   capabilities: {
     change_requests: true, create_change_requests: true, review: true, issues: false, issues_need_repository: true, merge_methods: ["merge", "squash"], resolve_threads: true, drafts: true,
     change_request_noun: "pull request", change_request_short_noun: "PR", change_request_sigil: "#",

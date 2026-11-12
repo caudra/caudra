@@ -7,6 +7,8 @@ import { HOST, REPO, TIME, CONNECTION, DESCRIPTOR, DETAIL, REQUEST } from "./tes
 test("parses descriptors, connections and details without losing fields", () => {
   const catalog = { integrations: [DESCRIPTOR], connections: [CONNECTION] }
   expect(integrationsSchema.parse(catalog)).toEqual(catalog)
+  const { cli_name: _cli, ...older } = DESCRIPTOR
+  expect(integrationsSchema.parse({ ...catalog, integrations: [older] }).integrations[0]?.cli_name).toBeNull()
   expect(detailSchema.parse(DETAIL)).toEqual(DETAIL)
   expect(detailSchema.safeParse({ ...DETAIL, created_at: "yesterday" }).success).toBe(false)
   expect(detailSchema.safeParse({ ...DETAIL, permissions: { comment: true } }).success).toBe(false)
@@ -100,7 +102,8 @@ test("parses search results, viewed marks and repositories", () => {
     entries: [{ ...REQUEST, repo: REPO, review_requested: true }],
     errors_by_repo: { "team/gone": { error: "Not found", reason: "not_found" as const, retry_at: null } }, cursor: null,
   }
-  expect(searchResultSchema.parse(result)).toEqual(result)
+  expect(searchResultSchema.parse(result)).toEqual({ ...result, entries: [{ ...result.entries[0]!, mergeable: null }] })
+  expect(searchResultSchema.parse({ ...result, entries: [{ ...result.entries[0], mergeable: "conflicted" }] }).entries[0]?.mergeable).toBe("conflicted")
   expect(viewedSchema.parse({ items: [{ path: "a.ts", state: "dismissed" }] }).items[0]?.state).toBe("dismissed")
   expect(viewedSchema.safeParse({ items: [{ path: "a.ts", state: "seen" }] }).success).toBe(false)
   const repositories = { items: [{ path: REPO, description: null, private: true, url: `https://${HOST}/${REPO}`, clone_urls: { https: `https://${HOST}/${REPO}.git`, ssh: null }, default_branch: null, updated_at: TIME }], next_cursor: null }

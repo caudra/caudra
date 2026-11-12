@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import { hideSidebarSheet, openSettings } from "./settings"
+import { CHANGE_REQUEST_COMPOSED } from "./model"
 
 const exec = promisify(execFile)
 const TITLE = "Move the greeting into its own module"
@@ -23,6 +24,9 @@ const ISSUE_SITE = "acme.atlassian.net"
 const LINE_COMMENT = "Keep the greeting callable from this entry point."
 const CREATE_TITLE = "Add a farewell"
 const CREATE_BODY = "Say goodbye when the program finishes.\n"
+const EDITED_TITLE = "Move the greeting into a reusable module"
+const LABEL = "bug"
+const REVIEWER = "grace"
 
 test.skip(!!process.env.CAUDRA_E2E_GITHUB_LIVE_REPO, "The server answers from GitHub, not from fixtures, while CAUDRA_E2E_GITHUB_LIVE_REPO is set")
 
@@ -90,6 +94,37 @@ test("connects an integration, reviews a pull request, replies, resolves and mer
     await expect(page.getByRole("heading", { name: `#7 ${TITLE}`, exact: true }).filter({ visible: true })).toBeVisible()
     await expect(page.getByText(BODY, { exact: true }).filter({ visible: true })).toBeVisible()
 
+    await page.getByRole("button", { name: "Add a reaction", exact: true }).filter({ visible: true }).first().click()
+    const reaction = await write(page, `${API}/reactions`, "PUT", 204, () => page.getByRole("button", { name: "Rocket", exact: true }).click())
+    expect(reaction).toEqual({ subject: null, reaction: "rocket", on: true })
+    await expect(page.getByRole("button", { name: /^Rocket, / }).filter({ visible: true }).first()).toHaveAttribute("aria-pressed", "true")
+
+    await page.getByRole("button", { name: "Edit title", exact: true }).filter({ visible: true }).click()
+    await page.getByRole("textbox", { name: "Title", exact: true }).fill(EDITED_TITLE)
+    const titleEdit = await write(page, API, "PATCH", 204, () => page.getByRole("textbox", { name: "Title", exact: true }).press("Enter"))
+    expect(titleEdit).toEqual({ title: EDITED_TITLE, body: null })
+    await expect(page.getByRole("heading", { name: `#7 ${EDITED_TITLE}`, exact: true }).filter({ visible: true })).toBeVisible()
+
+    await page.getByRole("button", { name: "Change labels", exact: true }).filter({ visible: true }).click()
+    await page.getByRole("combobox", { name: "Search labels", exact: true }).fill(LABEL)
+    const labels = await write(page, `${API}/labels`, "POST", 204, () => page.getByRole("option", { name: LABEL, exact: true }).click())
+    expect(labels).toEqual({ add: [LABEL], remove: [] })
+    await expect(page.getByRole("option", { name: LABEL, exact: true })).toHaveAttribute("aria-selected", "true")
+    await page.getByRole("combobox", { name: "Search labels", exact: true }).press("Escape")
+
+    await page.getByRole("button", { name: "Change reviewers", exact: true }).filter({ visible: true }).click()
+    await page.getByRole("combobox", { name: "Search people with access", exact: true }).fill(REVIEWER)
+    const reviewers = await write(page, `${API}/reviewers`, "POST", 204, () => page.getByRole("option", { name: new RegExp(`^${REVIEWER}`) }).click())
+    expect(reviewers).toEqual({ add: [{ login: REVIEWER, team: false }], remove: [] })
+    await page.getByRole("combobox", { name: "Search people with access", exact: true }).press("Escape")
+
+    const update = await write(page, `${API}/update-branch`, "POST", 204, () => page.getByRole("button", { name: "Update branch", exact: true }).filter({ visible: true }).click())
+    expect(update).toEqual({ method: "merge", expected_head_sha: "c0ffee0000000000000000000000000000000007" })
+    await page.getByLabel("Merge method", { exact: true }).filter({ visible: true }).selectOption("squash")
+    await page.getByRole("button", { name: "Merge options", exact: true }).filter({ visible: true }).click()
+    const auto = await write(page, `${API}/auto-merge`, "PUT", 204, () => page.getByRole("menuitem", { name: "Enable auto-merge", exact: true }).click())
+    expect(auto).toEqual({ method: "squash", expected_head_sha: "c0ffee0000000000000000000000000000000007" })
+
     const section = (name: string) => page.getByRole("navigation", { name: "Pull request sections" }).filter({ visible: true }).getByRole("button", { name, exact: true })
     await section("Checks").click()
     await expect(page.getByRole("link", { name: "build", exact: true }).filter({ visible: true })).toBeVisible()
@@ -120,8 +155,23 @@ test("connects an integration, reviews a pull request, replies, resolves and mer
     await draft.getByRole("button", { name: "Add draft comment", exact: true }).click()
     await expect(diff.locator("[data-draft-id]")).toContainText(LINE_COMMENT)
 
+    const viewed = await write(page, `${API}/viewed`, "PUT", 204, () => page.getByRole("checkbox", { name: `Viewed ${MAIN}`, exact: true }).check())
+    expect(viewed).toEqual({ paths: [MAIN], viewed: true })
+    await expect(main).toHaveAttribute("aria-expanded", "false")
+    await expect(page.getByRole("checkbox", { name: `Viewed ${MAIN}`, exact: true })).toBeChecked()
+
     await section("Conversation").click()
-    await page.getByLabel("Conversation comment", { exact: true }).filter({ visible: true }).fill(COMMENT)
+    const comment = page.getByLabel("Conversation comment", { exact: true }).filter({ visible: true })
+    await comment.fill("#7")
+    const suggestions = page.getByRole("listbox", { name: "Markdown suggestions", exact: true })
+    await expect(suggestions.getByRole("option").first()).toContainText("#7")
+    await comment.press("Enter")
+    await expect(comment).toHaveValue("#7 ")
+    await comment.fill("@gra")
+    await expect(suggestions.getByRole("option", { name: /grace/ })).toBeVisible()
+    await suggestions.getByRole("option", { name: /grace/ }).click()
+    await expect(comment).toHaveValue("@grace ")
+    await comment.fill(COMMENT)
     await write(page, `${API}/comments`, "POST", 201, () => page.getByRole("button", { name: "Post comment", exact: true }).filter({ visible: true }).click())
     await page.getByLabel("Verdict", { exact: true }).filter({ visible: true }).selectOption("approve")
     await page.getByLabel("Review summary", { exact: true }).filter({ visible: true }).fill(REVIEW)
@@ -129,10 +179,12 @@ test("connects an integration, reviews a pull request, replies, resolves and mer
     expect(review).toEqual({ verdict: "approve", body: REVIEW, comments: [{ path: MAIN, line: 4, start_line: null, side: "new", body: LINE_COMMENT }] })
 
     await page.getByLabel("Merge method", { exact: true }).filter({ visible: true }).selectOption("squash")
-    await page.getByRole("button", { name: "Merge pull request", exact: true }).filter({ visible: true }).click()
+    await page.getByRole("button", { name: "Merge options", exact: true }).filter({ visible: true }).click()
+    await page.getByRole("menuitem", { name: "Merge now", exact: true }).click()
     const confirmation = page.getByRole("alertdialog", { name: "Merge pull request?", exact: true })
     await expect(confirmation).toBeVisible()
-    const merge = await write(page, `${API}/merge`, "POST", 204, () => confirmation.getByRole("button", { name: "Merge", exact: true }).click())
+    await confirmation.getByRole("button", { name: "Merge", exact: true }).click()
+    const merge = await write(page, `${API}/merge`, "POST", 204, () => confirmation.getByRole("button", { name: "Confirm merge?", exact: true }).click())
     expect(merge.method).toBe("squash")
     expect(merge.expected_head_sha).toBe("c0ffee0000000000000000000000000000000007")
     await expect(confirmation).not.toBeVisible()
@@ -141,10 +193,89 @@ test("connects an integration, reviews a pull request, replies, resolves and mer
   }
 })
 
+test("deletes a closed request's branch and opens a revert for a merged request", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const { runtime, root } = await fixture(`branch-actions-${info.project.name}`)
+  const session = await signIn(page, runtime, root)
+  await openSettings(page)
+  await page.getByTestId("open-integrations").click()
+  const settings = page.getByRole("dialog", { name: "Integrations", exact: true })
+  const service = settings.locator("section").filter({ has: page.getByRole("heading", { name: "GitHub", exact: true }) })
+  await service.getByRole("radio", { name: "Token", exact: true }).check()
+  await service.locator('input[type="password"]').fill(TOKEN)
+  await write(page, "/api/integrations/connections", "POST", 201, () => service.getByRole("button", { name: "Connect", exact: true }).click())
+  await settings.getByRole("button", { name: "Close", exact: true }).click()
+  await hideSidebarSheet(page)
+
+  const openFromList = async (number: number) => {
+    await page.goto(`${session}?panel=changes`)
+    const section = page.getByRole("button", { name: "Pull requests", exact: true }).filter({ visible: true })
+    if (await section.getAttribute("aria-expanded") === "false") await section.click()
+    await page.getByRole("combobox", { name: "Pull request state", exact: true }).filter({ visible: true }).selectOption("all")
+    const [response] = await Promise.all([
+      page.waitForResponse(response => new URL(response.url()).pathname === `/api/integrations/change-requests/${number}` && response.request().method() === "GET"),
+      page.getByRole("button", { name: new RegExp(`^#${number} `) }).filter({ visible: true }).click(),
+    ])
+    expect(response.status()).toBe(200)
+    return await response.json() as { head_ref: string; head_sha: string }
+  }
+  const closed = await openFromList(8)
+  await page.getByRole("button", { name: "Branch actions", exact: true }).filter({ visible: true }).click()
+  await page.getByRole("menuitem", { name: `Delete branch ${closed.head_ref}`, exact: true }).click()
+  await expect(page.getByText(`Delete branch ${closed.head_ref}? This deletes ${closed.head_ref} from octo/hello. Local branches and worktrees do not change.`, { exact: true })).toBeVisible()
+  const [deletion] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === "/api/integrations/change-requests/8/branch" && response.request().method() === "DELETE"),
+    page.getByRole("menuitem", { name: "Confirm delete?", exact: true }).click(),
+  ])
+  expect(deletion.status()).toBe(204)
+  expect(new URL(deletion.url()).searchParams.get("expected_head_sha")).toBe(closed.head_sha)
+  await expect(page.getByText("Branch deleted", { exact: true })).toBeVisible()
+
+  await openFromList(9)
+  await page.getByRole("button", { name: "Revert changes", exact: true }).filter({ visible: true }).click()
+  await write(page, "/api/integrations/change-requests/9/revert", "POST", 201, () => page.getByRole("button", { name: "Confirm revert?", exact: true }).filter({ visible: true }).click())
+  const notice = page.locator("[data-sonner-toast]").filter({ hasText: "Revert pull request opened" })
+  await notice.getByRole("button", { name: "Open PR", exact: true }).click()
+  await expect(page.getByRole("heading", { name: /^#10 / }).filter({ visible: true })).toBeVisible()
+})
+
+test("the palette opens repository search, filters by label, loads more and opens a request", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const { runtime, root } = await fixture(`request-search-${info.project.name}`)
+  const session = await signIn(page, runtime, root)
+  await openSettings(page)
+  await page.getByTestId("open-integrations").click()
+  const settings = page.getByRole("dialog", { name: "Integrations", exact: true })
+  const service = settings.locator("section").filter({ has: page.getByRole("heading", { name: "GitHub", exact: true }) })
+  await service.getByRole("radio", { name: "Token", exact: true }).check()
+  await service.locator('input[type="password"]').fill(TOKEN)
+  await write(page, "/api/integrations/connections", "POST", 201, () => service.getByRole("button", { name: "Connect", exact: true }).click())
+  await settings.getByRole("button", { name: "Close", exact: true }).click()
+  await hideSidebarSheet(page)
+  await page.goto(`${session}?panel=changes`)
+  await page.getByRole("button", { name: "Search everything", exact: true }).filter({ visible: true }).click()
+  const palette = page.getByRole("dialog", { name: "Go to anything", exact: true })
+  await palette.getByRole("combobox").fill(">Pull requests")
+  await palette.getByRole("option", { name: "Pull requests", exact: true }).click()
+  const search = page.getByRole("region", { name: "Pull requests", exact: true }).filter({ visible: true })
+  await expect(search.getByRole("combobox", { name: "Repository scope", exact: true })).toHaveValue(JSON.stringify({ host: "github.com", repo: "octo/hello" }))
+  const response = page.waitForResponse(response => new URL(response.url()).pathname === "/api/integrations/change-requests/search" && response.request().postDataJSON()?.labels?.includes(LABEL))
+  await search.getByRole("textbox", { name: "Search pull requests", exact: true }).fill(`label:${LABEL}`)
+  await search.getByRole("textbox", { name: "Search pull requests", exact: true }).press("Enter")
+  expect((await response).status()).toBe(200)
+  const more = page.waitForResponse(response => new URL(response.url()).pathname === "/api/integrations/change-requests/search" && response.request().postDataJSON()?.cursor != null)
+  await search.getByRole("button", { name: "Load more pull requests", exact: true }).click()
+  expect((await more).status()).toBe(200)
+  await search.getByRole("button", { name: new RegExp(`#7 ${TITLE}`) }).click()
+  await expect(page.getByRole("heading", { name: `#7 ${TITLE}`, exact: true }).filter({ visible: true })).toBeVisible()
+})
+
 test("connects an issue tracker, attaches an issue and switches to repository issues", async ({ page }, info) => {
   test.setTimeout(120_000)
   const { runtime, root } = await fixture(`issues-${info.project.name}`)
   const errors: string[] = []
+  const foreignMedia: string[] = []
+  page.on("request", request => { if (/^(?:.*\.)?github(?:usercontent)?\.com$/.test(new URL(request.url()).hostname)) foreignMedia.push(request.resourceType()) })
   page.on("pageerror", error => errors.push(error.message))
   try {
     const session = await signIn(page, runtime, root)
@@ -187,6 +318,16 @@ test("connects an issue tracker, attaches an issue and switches to repository is
     await connection.selectOption(forgeOption!)
     await picker.getByRole("option", { name: new RegExp(`^${GITHUB_ISSUE}`) }).click()
     await expect(picker.getByRole("heading", { name: GITHUB_ISSUE, exact: true })).toBeVisible()
+    const image = picker.getByRole("img", { name: "The greeting in English", exact: true })
+    await picker.getByText("The greeting on screen:", { exact: true }).scrollIntoViewIfNeeded()
+    await expect(image).toHaveAttribute("src", /^\/remote-media\//)
+    await expect.poll(() => image.evaluate(image => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0)
+    const video = picker.locator("video")
+    await picker.getByText("A recording of it:", { exact: true }).scrollIntoViewIfNeeded()
+    await expect(video).toHaveAttribute("src", /^\/remote-media\//)
+    await expect(video).toHaveAttribute("preload", "metadata")
+    await expect.poll(() => video.evaluate(video => (video as HTMLVideoElement).readyState)).toBeGreaterThanOrEqual(1)
+    expect(foreignMedia).toEqual([])
     await page.keyboard.press("Escape")
     await expect(picker).not.toBeVisible()
   } finally {
@@ -194,7 +335,7 @@ test("connects an issue tracker, attaches an issue and switches to repository is
   }
 })
 
-test("creates a pull request from a published branch with commit prefills", async ({ page }, info) => {
+test("creates a pull request from a published branch with commit prefills and generated text", async ({ page }, info) => {
   test.setTimeout(120_000)
   const { runtime, root, git } = await fixture(`create-request-${info.project.name}`)
   await git("branch", "main")
@@ -226,8 +367,11 @@ test("creates a pull request from a published branch with commit prefills", asyn
     await expect(dialog.getByRole("textbox", { name: "Base branch", exact: true })).toHaveValue("main")
     await expect(dialog.getByRole("textbox", { name: "Title", exact: true })).toHaveValue(CREATE_TITLE)
     await expect(dialog.getByRole("textbox", { name: "Description", exact: true })).toHaveValue(CREATE_BODY)
+    await dialog.getByRole("button", { name: "Generate", exact: true }).click()
+    await expect(dialog.getByRole("textbox", { name: "Title", exact: true })).toHaveValue(CHANGE_REQUEST_COMPOSED.title)
+    await expect(dialog.getByRole("textbox", { name: "Description", exact: true })).toHaveValue(CHANGE_REQUEST_COMPOSED.body)
     const request = await write(page, "/api/integrations/change-requests", "POST", 201, () => dialog.getByRole("button", { name: "Create pull request", exact: true }).click())
-    expect(request).toEqual({ head: "feature2", base: "main", title: CREATE_TITLE, body: CREATE_BODY, draft: false })
+    expect(request).toEqual({ head: "feature2", base: "main", ...CHANGE_REQUEST_COMPOSED, draft: false })
     await expect(dialog).not.toBeVisible()
     await expect(page.getByRole("tab", { name: /^#8(?:\s|$)/ }).filter({ visible: true })).toHaveAttribute("aria-selected", "true")
     expect(pushes).toEqual([])

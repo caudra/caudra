@@ -72,6 +72,10 @@ export function workbenchClient(id: string, options: Options) {
 
   return {
     worktreeId: id,
+    templates: (base: string, locations: { files: string[]; directories: string[]; preferred: string | null }) => get(z.object({ items: z.array(z.object({ name: z.string(), path: z.string(), body: z.string() })) }), "change-request-templates", { base, files: JSON.stringify(locations.files), directories: JSON.stringify(locations.directories), preferred: locations.preferred ?? undefined }),
+    async publish(body: { https_url: string; ssh_url: string | null; remote: string }) {
+      return z.object({ remote: z.string(), pushed: z.boolean(), output: z.string() }).parse(await (await post("git/publish", body)).json())
+    },
     tree: (filePath = "", include_ignored = false) => get(treeSchema, "tree", { path: filePath, include_ignored }),
     caudraMounts: () => get(caudraMountsSchema, "caudra"),
     quickOpen: (q: string, include_ignored = false, limit = 50) => get(quickOpenSchema, "quick-open", { q, include_ignored, limit }),
@@ -123,7 +127,7 @@ export function workbenchClient(id: string, options: Options) {
     fetchRemote: (request: FetchRequest = {}) => command("fetch", request),
     push: (request: PushRequest = {}) => command("push", request),
     pull: (request: PullRequest = {}) => command("pull", request),
-    switchBranch: (branch: string) => command("switch", { branch }),
+    switchBranch: (branch: string, refuse_dirty?: string) => command("switch", { branch, ...(refuse_dirty ? { refuse_dirty } : {}) }),
     createBranch: (name: string, from?: string) => command("branch", { name, from }),
     deleteBranch: (name: string, force = false) => command("branch/delete", { name, force }),
     deleteTag: (name: string) => command("tag/delete", { name }),

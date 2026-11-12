@@ -1,22 +1,27 @@
-import { lazy, Suspense, useCallback, useState } from "react"
+import { lazy, Suspense, useCallback, useEffect, useState } from "react"
+import { InfoIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useApp } from "@/store"
 import { lineCount, type Side } from "@/diff/model"
 import type { LineWidget } from "@/diff/view"
 import { IntegrationFailure } from "../parts"
-import type { Capabilities, ChangedFile, ChangeRequestDetail, RequestRef, Thread } from "../schema"
+import type { Capabilities, ChangedFile, ChangeRequestDetail, RequestRef, Thread, ViewedFile, ViewedState } from "../schema"
 import { useIntegrationRead } from "../use-read"
 import { DraftCommentForm, PendingComment } from "./review"
 import { EMPTY_REVIEW } from "./drafts"
 import { ReviewThread } from "./threads"
 import type { WriteAction } from "./use-write"
+import { useViewed } from "./use-viewed"
 
 const DiffView = lazy(() => import("@/diff/view"))
 export const BINARY_DIFF = "Binary file changed. A text diff is not available."
 export const LARGE_DIFF = "This file is too large to show a text diff."
 const MAX_DIFF_CHARACTERS = 1_048_576
+const NO_VIEWED: ViewedFile[] = []
+export const VIEWED_CHANGED = "This file changed since you marked it as viewed."
 
-type FilesProps = { tabId: string; request: RequestRef; detail: ChangeRequestDetail; capabilities: Capabilities | undefined; threads: Thread[]; write: WriteAction; shown: boolean }
+type FilesProps = { tabId: string; request: RequestRef; detail: ChangeRequestDetail; capabilities: Capabilities | undefined; threads: Thread[]; write: WriteAction; shown: boolean; service?: string }
 
 function FileContents({ file, ...props }: FilesProps & { file: ChangedFile }) {
   const { request: { host, repo, number }, tabId, detail, capabilities, write } = props
@@ -51,14 +56,19 @@ function FileContents({ file, ...props }: FilesProps & { file: ChangedFile }) {
   </>
 }
 
-function FileRow(props: FilesProps & { file: ChangedFile }) {
+function FileRow(props: FilesProps & { file: ChangedFile; viewed?: ViewedState; toggleViewed: (shift: boolean) => void }) {
   const [expanded, setExpanded] = useState(false)
   const { file } = props
+  useEffect(() => { if (props.viewed === "viewed") setExpanded(false) }, [props.viewed])
   return <section className="overflow-hidden rounded border">
-    <Button variant="ghost" aria-expanded={expanded} className="h-auto w-full flex-wrap justify-start gap-2 whitespace-normal rounded-none py-3 text-left" onClick={() => setExpanded(value => !value)}>
+    <div className="flex items-center gap-2 pr-3"><Button variant="ghost" aria-expanded={expanded} className="h-auto min-w-0 flex-1 flex-wrap justify-start gap-2 whitespace-normal rounded-none py-3 text-left" onClick={() => setExpanded(value => !value)}>
       <span className="break-all font-mono">{file.previous_path && <>{file.previous_path} → </>}{file.path}</span>
       <span>{file.status}</span><span className="text-(--git-added)">+{file.additions}</span><span className="text-destructive">−{file.deletions}</span>
     </Button>
+    {props.viewed !== undefined && <Tooltip><TooltipTrigger asChild><label className="flex shrink-0 cursor-pointer items-center gap-2 pointer-coarse:min-h-11">
+      <input type="checkbox" aria-label={`Viewed ${file.path}`} checked={props.viewed === "viewed"} onChange={() => {}} onClick={event => props.toggleViewed(event.shiftKey)} />{props.viewed === "dismissed" ? "Changed" : "Viewed"}
+    </label></TooltipTrigger><TooltipContent>{props.viewed === "dismissed" ? VIEWED_CHANGED : `Mark ${file.path} as viewed`}</TooltipContent></Tooltip>}
+    </div>
     {expanded && <FileContents {...props} />}
   </section>
 }
@@ -66,12 +76,19 @@ function FileRow(props: FilesProps & { file: ChangedFile }) {
 export function Files(props: FilesProps) {
   const { request: { host, repo, number }, detail } = props
   const client = useApp(state => state.integrationsClient)
-  const load = useCallback(() => client.files({ host, repo, number }), [client, host, repo, number, detail.head_sha])
+  const viewedMode = props.capabilities?.viewed_files ?? "none"
+  const load = useCallback(async () => {
+    const [files, viewed] = await Promise.all([client.files({ host, repo, number }), viewedMode === "none" ? Promise.resolve({ items: NO_VIEWED }) : client.viewed({ host, repo, number })])
+    return { ...files, viewed: viewed.items }
+  }, [client, host, repo, number, detail.head_sha, viewedMode])
   const { data, error } = useIntegrationRead(load, props.shown, true)
+  const viewed = useViewed(props.request, data?.viewed ?? NO_VIEWED)
+  const paths = data?.items.map(file => file.path) ?? []
   return <div className="space-y-3">
     {error !== null && <IntegrationFailure error={error} />}
     {!data && !error && <p role="status">Loading files…</p>}
-    {data?.items.map(file => <FileRow key={`${detail.head_sha}:${file.path}`} {...props} file={file} />)}
+    {data && viewedMode !== "none" && <div className="flex items-center gap-2 text-muted-foreground"><span>{paths.filter(path => viewed.state(path) === "viewed").length} / {paths.length} viewed</span>{viewedMode === "server" && <Tooltip><TooltipTrigger asChild><button aria-label="About viewed files" className="pointer-coarse:min-h-11 pointer-coarse:min-w-11"><InfoIcon className="size-4" /></button></TooltipTrigger><TooltipContent>Caudra keeps these marks. {props.service ?? "The service"} does not show them.</TooltipContent></Tooltip>}</div>}
+    {data?.items.map(file => <FileRow key={`${detail.head_sha}:${file.path}`} {...props} file={file} viewed={viewedMode === "none" ? undefined : viewed.state(file.path)} toggleViewed={shift => viewed.toggle(paths, file.path, shift)} />)}
     {data?.truncated && <p className="text-sm text-muted-foreground">The file list is truncated.</p>}
   </div>
 }

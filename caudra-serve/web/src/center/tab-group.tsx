@@ -39,6 +39,9 @@ import {
   type TabId,
 } from "@/center/model"
 import { FileTypeIcon } from "@/components/file-icon"
+import { collectRepositories, scopedRepositories, searchNoun } from "@/integrations/change-requests/search-model"
+import { requestNames } from "@/integrations/change-requests/naming"
+import { descriptorForHost } from "@/integrations/connection"
 import { Button } from "@/components/ui/button"
 import {
   ContextMenu,
@@ -151,6 +154,13 @@ function diffLabel({ target, revision = "", base = "" }: Extract<CenterTab, { ki
 
 /** What a tab shows of itself: an icon, a name, and a note on its state. */
 export function useTabFace(tab: CenterTab): TabFace {
+  const requestSigil = useApp(state => tab.kind === "change-request" ? requestNames(descriptorForHost(state.integrations, tab.host)?.capabilities).sigil : "")
+  const requestNoun = useApp(state => {
+    if (tab.kind !== "pull-requests" || !state.integrations) return "Change requests"
+    const repos = collectRepositories([...(state.projectTree ?? []), ...Object.values(state.nodeProjects).flat()], state.integrations)
+    const noun = searchNoun(scopedRepositories(repos, tab))
+    return `${noun.charAt(0).toUpperCase()}${noun.slice(1)}s`
+  })
   const requestTitle = useApp(state => tab.kind === "change-request" ? state.changeRequestTitles[tabId(tab)] : undefined)
   const terminal = useApp((state) =>
     tab.kind === "terminal" ? state.terminals.find((listed) => listed.id === tab.id && nodeOf(listed) === tab.node) : undefined
@@ -186,7 +196,9 @@ export function useTabFace(tab: CenterTab): TabFace {
     case "chat-new":
       return { icon: <MessageSquarePlusIcon aria-hidden />, label: NEW_CHAT, data: { "data-testid": "chat-tab" } }
     case "change-request":
-      return { icon: <GitPullRequestIcon aria-hidden />, label: `#${tab.number}${requestTitle ? ` ${requestTitle}` : ""}`, title: `${tab.host}/${tab.repo}` }
+      return { icon: <GitPullRequestIcon aria-hidden />, label: `${requestSigil}${tab.number}${requestTitle ? ` ${requestTitle}` : ""}`, title: `${tab.host}/${tab.repo}` }
+    case "pull-requests":
+      return { icon: <GitPullRequestIcon aria-hidden />, label: requestNoun, title: tab.repo ? `${tab.host}/${tab.repo}` : tab.host ?? "All projects" }
     case "terminal":
       return {
         icon: <SquareTerminalIcon aria-hidden />,

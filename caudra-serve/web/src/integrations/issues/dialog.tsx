@@ -5,10 +5,10 @@ import { useShell } from "@/components/shell"
 import { useApp } from "@/store"
 import { useWorkbenchClient, useWorktree } from "@/workbench/use-worktree"
 import { IntegrationFailure } from "../parts"
-import { ISSUE_REPOSITORY_REQUIRED, issueNeedsRepository } from "../registry"
+import { sameHost } from "../connection"
 import { useIntegrations } from "../use-integrations"
 import { useIntegrationRead } from "../use-read"
-import { issueConnections } from "./model"
+import { ISSUE_REPOSITORY_REQUIRED, issueConnections } from "./model"
 import { IssueSearch } from "./search"
 
 type Remote = { host: string; path: string } | null
@@ -22,7 +22,8 @@ export function IssuePicker({ remote, close, busy, onBusyChange }: { remote: Rem
   const connections = data ? issueConnections(data) : []
   const connection = connections.find(connection => connection.id === selected) ?? connections[0]
   useEffect(() => { if (connection && selected !== connection.id) select(connection.id) }, [connection, selected, select])
-  const repo = connection?.host === remote?.host ? remote?.path : undefined
+  const repo = sameHost(connection?.host, remote?.host) ? remote?.path : undefined
+  const descriptor = data?.integrations.find(descriptor => descriptor.id === connection?.integration)
   return <div className="space-y-4">
     {error && <IntegrationFailure error={error} />}
     {!data && !error && <p role="status">Loading integrations…</p>}
@@ -32,7 +33,7 @@ export function IssuePicker({ remote, close, busy, onBusyChange }: { remote: Rem
       <select id={`${id}-connection`} value={connection.id} disabled={busy} onChange={event => select(event.target.value)} className="block h-11 w-full rounded border bg-background px-3">
         {connections.map(connection => <option key={connection.id} value={connection.id}>{data?.integrations.find(descriptor => descriptor.id === connection.integration)?.name} · {connection.host}{connection.account ? ` · ${connection.account.login}` : ""}</option>)}
       </select>
-      {issueNeedsRepository(connection.integration) && !repo ? <p>{ISSUE_REPOSITORY_REQUIRED}</p>
+      {descriptor?.capabilities.issues_need_repository && !repo ? <p>{ISSUE_REPOSITORY_REQUIRED}</p>
         : <IssueSearch key={`${connection.id}:${repo ?? ""}`} connection={connection.id} repo={repo} close={close} busy={busy} onBusyChange={onBusyChange} />}
     </>}
   </div>

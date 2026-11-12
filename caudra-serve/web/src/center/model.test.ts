@@ -65,6 +65,15 @@ test("pull request tabs round trip without a node or worktree", () => {
   expect(parseLayout(JSON.stringify({ ...layout, tabs: { ...layout.tabs, [id]: { ...tab, number: -1 } } }))).toEqual(DEFAULT_LAYOUT)
 })
 
+test("search tabs round trip all-project and repository scopes without migrating existing layouts", () => {
+  for (const tab of [{ kind: "pull-requests" }, { kind: "pull-requests", host: "forge.example.test:8443", repo: "team/project" }] as const) {
+    const layout = openTab(DEFAULT_LAYOUT, tab, { focus: true })
+    expect(parseLayout(JSON.stringify(layout))).toEqual(layout)
+    expect(layout.version).toBe(DEFAULT_LAYOUT.version)
+  }
+  expect(tabId({ kind: "pull-requests", host: "FORGE.example.test:8443", repo: "team/project" })).toBe(tabId({ kind: "pull-requests", host: "forge.example.test:8443", repo: "team/project" }))
+})
+
 function ids(prefix = "g") {
   let next = 0
   return () => `${prefix}${++next}`

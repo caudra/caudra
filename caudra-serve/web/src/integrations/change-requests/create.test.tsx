@@ -1,12 +1,14 @@
 import { afterEach, expect, mock, test } from "bun:test"
 import { act } from "react"
+import { CHANGE_REQUEST_COMPOSE_FEATURE } from "@/acp/meta"
+import type { Worktree } from "@/projects/api"
 import { tabId } from "@/center/model"
 import type { GraphQuery, GitGraph, GitRefs } from "@/workbench/schema"
 import { integrationsClient } from "../client"
 import { capabilitiesSchema, createChangeRequestSchema, repositorySchema } from "../schema"
 import { button, cleanup, click, CONNECTION, DESCRIPTOR, HOST, mount, REPO, REQUEST } from "../testing"
-import { CreateRequestForm, UNPUBLISHED_BRANCH, UNPUSHED_COMMITS, type CreationContext } from "./create"
-import { baseRevision, branchPrefill, commitPrefill, pushRemote } from "./create-model"
+import { CreateRequestForm, unpublishedBranch, unpushedCommits, type CreationContext } from "./create"
+import { baseRevision, branchPrefill, commitPrefill, composeSession, pushRemote, replacementNeeded } from "./create-model"
 import { RepoPullRequests } from "./list"
 
 const BRANCH = "add-farewell"
@@ -24,10 +26,10 @@ const BASE_COMMIT = { ...COMMIT, id: "base", summary: "Initial commit", body: nu
 const graph = (commits: GitGraph["commits"], next: number | null = null): GitGraph => ({ commits, next, head: "head", shallow: false, layout: { rows: [], max_lanes: 0 }, upstream: REFS.upstream })
 afterEach(cleanup)
 
-function context(options: { refs?: GitRefs; push?: CreationContext["client"]["push"]; graph?: CreationContext["client"]["graph"] } = {}): CreationContext {
+function context(options: { refs?: GitRefs; push?: CreationContext["client"]["push"]; graph?: CreationContext["client"]["graph"]; templates?: CreationContext["client"]["templates"] } = {}): CreationContext {
   return {
     refs: options.refs ?? REFS,
-    client: { graph: options.graph ?? (async query => graph(query?.source === "ref" && query.ref === BASE ? [BASE_COMMIT] : [COMMIT, BASE_COMMIT])), push: options.push ?? mock(async () => ({ stdout: "", stderr: "", truncated: false })) } as CreationContext["client"],
+    client: { templates: options.templates ?? (async () => ({ items: [] })), graph: options.graph ?? (async query => graph(query?.source === "ref" && query.ref === BASE ? [BASE_COMMIT] : [COMMIT, BASE_COMMIT])), push: options.push ?? mock(async () => ({ stdout: "", stderr: "", truncated: false })) } as CreationContext["client"],
     git: { running: null, output: null, generation: 0, setOutput: () => {}, run: async (_label, task) => { try { await task(); return true } catch { return false } } },
   }
 }
@@ -40,10 +42,10 @@ async function change(element: HTMLInputElement | HTMLTextAreaElement, value: st
   })
 }
 const submit = () => act(async () => { document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })) })
-async function form(ctx = context(), fetch: Parameters<typeof mount>[1] = async () => Response.json(CREATED)) {
+async function form(ctx = context(), fetch: Parameters<typeof mount>[1] = async () => Response.json(CREATED), capabilities = DESCRIPTOR.capabilities) {
   const close = mock()
   const refresh = mock()
-  return { ...await mount(<CreateRequestForm host={HOST} repo={REPO} branch={BRANCH} context={ctx} defaultBranch={BASE} close={close} refresh={refresh} />, fetch), close, refresh }
+  return { ...await mount(<CreateRequestForm host={HOST} repo={REPO} branch={BRANCH} context={ctx} defaultBranch={BASE} close={close} refresh={refresh} capabilities={capabilities} />, fetch), close, refresh }
 }
 
 test("creation schemas include the capability, repository permissions and required fields", () => {
@@ -51,6 +53,70 @@ test("creation schemas include the capability, repository permissions and requir
   expect(repositorySchema.parse({ default_branch: BASE, can_create: true })).toEqual({ default_branch: BASE, can_create: true, clone_urls: null })
   expect(createChangeRequestSchema.parse(INPUT)).toEqual(INPUT)
   for (const key of ["head", "base", "title"]) expect(createChangeRequestSchema.safeParse({ ...INPUT, [key]: " " }).success).toBe(false)
+})
+
+const TREE: Worktree = { id: "tree", root: "/code/app", branch: BRANCH, main: true, sessions: [{ id: "recent", cwd: "/code/app", title: "Recent session", updated_at: 100 }] }
+const GENERATED = { title: "Generated title", body: "## Summary\nGenerated body\n\n## Testing\nReview the diff." }
+const TEMPLATE = { name: "Default", path: ".forge/Default.md", body: "## Summary\n\n## Testing" }
+
+test("templates prefill the description and multiple templates offer a selection", async () => {
+  const second = { name: "Fix", path: ".forge/Fix.md", body: "## Fix" }
+  const templates = mock<CreationContext["client"]["templates"]>(async () => ({ items: [TEMPLATE, second] }))
+  const locations = { files: [], directories: [".forge"], preferred: "Default.md" }
+  await form(context({ templates }), undefined, { ...DESCRIPTOR.capabilities, change_request_templates: locations })
+  expect(templates.mock.calls).toEqual([[BASE, locations]])
+  expect(field("Description").value).toBe(TEMPLATE.body)
+  const select = document.querySelector<HTMLSelectElement>("select")!
+  expect([...select.options].map(option => option.text)).toEqual(["Default", "Fix"])
+  await act(async () => { select.value = second.path; select.dispatchEvent(new Event("change", { bubbles: true })) })
+  expect(field("Description").value).toBe(second.body)
+})
+
+test("generation is gated by a worktree session and its advertised feature", async () => {
+  const { store } = await form()
+  expect(button("Generate").disabled).toBe(true)
+  expect(button("Generate").closest("[title]")?.getAttribute("title")).toBe("Open a session in this worktree to generate text")
+  await act(async () => store.setState({ serverFeatures: [CHANGE_REQUEST_COMPOSE_FEATURE] }))
+  expect(button("Generate").disabled).toBe(true)
+})
+
+test("Generate replaces untouched prefills but confirms edits, and Cancel ignores late results", async () => {
+  let finish!: (text: typeof GENERATED) => void
+  let signal!: AbortSignal
+  const ctx = { ...context(), worktree: TREE }
+  const { store } = await form(ctx)
+  const compose = mock(async (_session, _request, cancellation: AbortSignal) => { signal = cancellation; return new Promise<typeof GENERATED>(resolve => { finish = resolve }) })
+  await act(async () => store.setState({ serverFeatures: [CHANGE_REQUEST_COMPOSE_FEATURE], composeChangeRequest: compose }))
+  await click(button("Generate"))
+  expect(button("Generating…").disabled).toBe(true)
+  await act(async () => finish(GENERATED))
+  expect(field("Title").value).toBe(GENERATED.title)
+  await change(field("Title"), TITLE)
+  await click(button("Generate"))
+  await act(async () => finish(GENERATED))
+  expect(document.body.textContent).toContain("Replace the title and description you wrote?")
+  expect(field("Title").value).toBe(TITLE)
+  await click(button("Replace")); await click(button("Confirm replace?"))
+  expect(field("Title").value).toBe(GENERATED.title)
+  await click(button("Generate")); await click(button("Cancel"))
+  expect(signal.aborted).toBe(true)
+  await act(async () => finish({ title: "Late", body: "Late" }))
+  expect(field("Title").value).toBe(GENERATED.title)
+  expect(compose.mock.calls[0]?.[1]).toEqual({ base: BASE, head: BRANCH, noun: "pull request" })
+})
+
+test("the latest listed worktree session can generate, and replacement depends on changed fields", () => {
+  expect(composeSession(TREE, null, {}, {})?.id).toBe("recent")
+  expect(composeSession(null, null, {}, {})).toBeNull()
+  expect(replacementNeeded(GENERATED, GENERATED)).toBe(false)
+  expect(replacementNeeded({ ...GENERATED, title: TITLE }, GENERATED)).toBe(true)
+})
+
+test("creation and upstream notices use the descriptor noun", async () => {
+  await form(context({ refs: { ...REFS, upstream: null } }), undefined, { ...DESCRIPTOR.capabilities, change_request_noun: "merge request", change_request_sigil: "!" })
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Create merge request")
+  expect(document.body.textContent).toContain(unpublishedBranch("merge request"))
+  expect(document.body.textContent).not.toContain("pull request")
 })
 
 test("repository and create calls use hub paths and exact payloads", async () => {
@@ -129,7 +195,7 @@ test.each([null, { ...REFS.upstream!, ahead: 1 }])("push completes before create
   const push = mock<CreationContext["client"]["push"]>(async () => { order.push("push"); await new Promise<void>(resolve => { finish = resolve }); order.push("pushed"); return { stdout: "", stderr: "", truncated: false } })
   const ctx = context({ refs: { ...REFS, upstream }, push })
   await form(ctx, async () => { order.push("create"); return Response.json(CREATED) })
-  expect(document.body.textContent).toContain(upstream ? UNPUSHED_COMMITS : UNPUBLISHED_BRANCH)
+  expect(document.body.textContent).toContain(upstream ? unpushedCommits(DESCRIPTOR.capabilities.change_request_noun!) : unpublishedBranch(DESCRIPTOR.capabilities.change_request_noun!))
   expect(button("Push and create")).toBeDefined()
   await submit()
   await submit()

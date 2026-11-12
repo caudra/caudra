@@ -58,7 +58,7 @@ test("rate-limited errors show the server sentence and retry time", async () => 
 
 test("list appends cursor pages, deduplicates and resets when the filter changes", async () => {
   const queries: URLSearchParams[] = []
-  await mount(<ChangeRequestList host={HOST} repo={REPO} />, async path => {
+  await mount(<ChangeRequestList host={HOST} repo={REPO} capabilities={DESCRIPTOR.capabilities} />, async path => {
     const query = new URL(path, "http://localhost").searchParams
     queries.push(query)
     return Response.json(query.get("state") === "closed" ? { items: [], next_cursor: null } : query.has("cursor") ? { items: [REQUEST, NEWEST], next_cursor: null } : { items: [REQUEST], next_cursor: "next-page" })

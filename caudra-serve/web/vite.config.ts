@@ -116,6 +116,7 @@ export default defineConfig({
     proxy: {
       "/api": { target: server, ws: true },
       "/auth": { target: server },
+      "/remote-media/": { target: server },
     },
   },
 })

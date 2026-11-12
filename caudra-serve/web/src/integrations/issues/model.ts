@@ -1,5 +1,7 @@
 import type { Integrations, IssueDetail } from "../schema"
 
+export const ISSUE_REPOSITORY_REQUIRED = "Select a worktree with a repository on this connection's host to find issues."
+
 export function issueConnections(catalog: Integrations) {
   return catalog.connections.filter(connection => catalog.integrations.some(descriptor => descriptor.id === connection.integration && descriptor.capabilities.issues))
 }

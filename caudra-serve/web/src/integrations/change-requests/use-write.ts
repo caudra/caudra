@@ -1,7 +1,7 @@
 import { useRef, useState } from "react"
 import { IntegrationError } from "../schema"
 
-export type WriteAction = { busy: boolean; run: (operation: () => Promise<unknown>) => Promise<boolean> }
+export type WriteAction = { busy: boolean; error?: unknown; run: (operation: () => Promise<unknown>) => Promise<boolean> }
 
 export function useWrite(refresh: () => void) {
   const pending = useRef(false)

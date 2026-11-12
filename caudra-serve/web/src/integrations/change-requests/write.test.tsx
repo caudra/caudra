@@ -7,7 +7,7 @@ import type { Capabilities, ChangedFile, ChangeRequestDetail, Check, Thread } fr
 import { button, cleanup, click, CONNECTION, DESCRIPTOR, DETAIL, HOST, LATER, mount, REPO, TIME } from "../testing"
 import { checkText, requestText, textAttachment, threadText } from "./add-to-chat"
 import { BINARY_DIFF, LARGE_DIFF } from "./files"
-import { CLOSE_WARNING, MERGE_WARNING } from "./merge"
+import { mergeWarning } from "./merge"
 import { DRAFT_DISCARDED } from "./review"
 import ChangeRequestTab from "./tab"
 
@@ -220,12 +220,14 @@ test("merge confirms the selected method and sends edited text with the loaded h
   const { writes } = await setup()
   expect([...field("Merge method").querySelectorAll("option")].map(option => option.value)).toEqual(DESCRIPTOR.capabilities.merge_methods)
   await change(field("Merge method"), "squash")
+  await click(button("Merge pull request"))
   await change(field("Commit title"), COMMIT_TITLE)
   await change(field("Commit message"), COMMIT_MESSAGE)
-  await click(button("Merge pull request"))
   expect(writes).toHaveLength(0)
-  expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain(MERGE_WARNING)
+  expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain(mergeWarning(DESCRIPTOR.capabilities.change_request_noun!))
   await click(confirm("Merge"))
+  expect(writes).toHaveLength(0)
+  await click(confirm("Confirm merge?"))
   expect(writes[0]?.body).toEqual({ method: "squash", title: COMMIT_TITLE, message: COMMIT_MESSAGE, expected_head_sha: DETAIL.head_sha })
 })
 
@@ -234,6 +236,7 @@ test("rebase sends null text and a merge conflict shows the reason and reloads",
   const before = reads.length
   await click(button("Merge pull request"))
   await click(confirm("Merge"))
+  await click(confirm("Confirm merge?"))
   expect(writes[0]?.body).toEqual({ method: "rebase", title: null, message: null, expected_head_sha: DETAIL.head_sha })
   expect(document.querySelector('[role="alert"]')?.textContent).toBe(CONFLICT)
   expect(reads.slice(before).some(path => path.includes(`/${DETAIL.number}?`))).toBe(true)
@@ -244,11 +247,10 @@ test("close confirms, reopen and draft transitions use the state route", async (
   const { writes } = await setup()
   await click(button("Close pull request"))
   expect(writes).toHaveLength(0)
-  expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain(CLOSE_WARNING)
-  await click(confirm("Close pull request"))
+  await click(button("Confirm close?"))
   await click(button("Reopen pull request"))
   await click(button("Convert to draft"))
-  expect(button("Merge pull request").disabled).toBe(true)
+  expect(button("Merge pull request")).toBeUndefined()
   await click(button("Ready for review"))
   expect(writes.map(write => write.body)).toEqual([{ state: "closed" }, { state: "open" }, { state: "draft" }, { state: "ready" }])
   expect(writes.every(write => write.method === "PUT" && write.path.includes("/state?"))).toBe(true)
@@ -289,6 +291,6 @@ test("all three add-to-chat actions attach text to the active session", async ()
   expect(attachments).toHaveLength(3)
   expect(attachments.map(item => item.kind)).toEqual(["text", "text", "text"])
   expect(attachments.map(item => item.kind === "text" ? item.text : "")).toEqual([
-    requestText(DETAIL), threadText(THREAD, DETAIL.url), checkText(CHECK),
+    requestText(DETAIL, DESCRIPTOR.capabilities), threadText(THREAD, DETAIL.url), checkText(CHECK),
   ])
 })

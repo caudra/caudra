@@ -3,10 +3,12 @@ import { byteLength, type Attachment } from "@/composer/draft"
 import { randomId } from "@/lib/random-id"
 import { usePanel } from "@/router"
 import { useAddToChat } from "@/workbench/open"
-import type { ChangeRequestDetail, Check, Thread } from "../schema"
+import type { Capabilities, ChangeRequestDetail, Check, Thread } from "../schema"
+import { requestNames } from "./naming"
 
-export function requestText(request: ChangeRequestDetail): string {
-  return `Pull request #${request.number}: ${request.title}\n${request.url}\nBranch: ${request.head_ref} into ${request.base_ref}\nState: ${request.state}${request.draft ? " (draft)" : ""}\n\n${request.body}`
+export function requestText(request: ChangeRequestDetail, capabilities?: Capabilities): string {
+  const { noun, sigil } = requestNames(capabilities)
+  return `${noun.charAt(0).toUpperCase()}${noun.slice(1)} ${sigil}${request.number}: ${request.title}\n${request.url}\nBranch: ${request.head_ref} into ${request.base_ref}\nState: ${request.state}${request.draft ? " (draft)" : ""}\n\n${request.body}`
 }
 
 export function threadText(thread: Thread, url: string): string {

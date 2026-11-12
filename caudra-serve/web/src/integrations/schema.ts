@@ -25,7 +25,7 @@ export const capabilitiesSchema = z.object({
 export const credentialFieldSchema = z.object({ id: z.string(), label: z.string(), secret: z.boolean(), placeholder: z.string() })
 export const descriptorSchema = z.object({
   id: z.string(), name: z.string(), default_host: z.string().nullable(), host_label: z.string(), host_placeholder: z.string(),
-  sources: z.array(sourceSchema), fields: z.array(credentialFieldSchema), token_url: z.string().nullable(), capabilities: capabilitiesSchema,
+  sources: z.array(sourceSchema), fields: z.array(credentialFieldSchema), token_url: z.string().nullable(), cli_name: z.string().nullable().default(null), capabilities: capabilitiesSchema,
 })
 export const connectionSchema = z.object({
   id: z.string(), integration: z.string(), host: z.string(), source: sourceSchema, account: personSchema.nullable(),
@@ -72,8 +72,9 @@ export const reviewSchema = z.object({
   reactions: z.array(reactionGroupSchema).default([]),
 })
 export const permissionsSchema = z.object({ comment: z.boolean(), review: z.boolean(), merge: z.boolean(), resolve: z.boolean(), close: z.boolean() })
+export const mergeableSchema = z.enum(["clean", "blocked", "conflicted", "behind", "unknown"])
 export const detailSchema = changeRequestSchema.extend({
-  body: z.string(), mergeable: z.enum(["clean", "blocked", "conflicted", "behind", "unknown"]), permissions: permissionsSchema,
+  body: z.string(), mergeable: mergeableSchema, permissions: permissionsSchema,
   viewer: viewerSchema.default(NO_VIEWER), reactions: z.array(reactionGroupSchema).default([]), reviewers: z.array(reviewerSchema).default([]),
   auto_merge: autoMergeSchema.nullable().default(null), auto_merge_allowed: z.boolean().default(false), merge_queue: z.boolean().default(false),
   behind_by: natural.nullable().default(null), merge_methods: z.array(mergeMethodSchema).nullable().default(null), verdicts: z.array(verdictSchema).nullable().default(null),
@@ -146,7 +147,7 @@ export const searchQuerySchema = z.object({
   review: z.enum(["none", "required", "approved", "changes_requested"]).nullable(), checks: z.enum(["pending", "success", "failure"]).nullable(),
   cursor: z.string().nullable(), limit: z.number().int().min(1).max(100),
 })
-export const searchEntrySchema = changeRequestSchema.extend({ repo: z.string(), review_requested: z.boolean() })
+export const searchEntrySchema = changeRequestSchema.extend({ repo: z.string(), review_requested: z.boolean(), mergeable: mergeableSchema.nullable().default(null) })
 export const searchResultSchema = z.object({ entries: z.array(searchEntrySchema), errors_by_repo: z.record(z.string(), errorSchema), cursor: z.string().nullable() })
 export const changeRefSchema = z.object({ repo: z.string(), number: natural })
 export const statsSchema = z.object({ items: z.array(changeRefSchema.extend({ additions: natural.nullable(), deletions: natural.nullable(), changed_files: natural.nullable() })) })

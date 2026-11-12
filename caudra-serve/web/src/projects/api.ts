@@ -6,6 +6,7 @@ import { instancePath } from "@/nodes/routing"
 
 export const PLACE_SEPARATOR = " · "
 export const NO_PROJECTS = "No projects yet."
+export type CloneRequest = { id: string; https_url: string; ssh_url: string | null; parent: string; name?: string }
 
 export function projectsPath(node?: NodeId): string {
   return `${nodePrefix(node)}/projects`
@@ -51,6 +52,8 @@ export interface Worktree {
   id: string
   root: string
   branch: string | null
+  remote?: { host: string; path: string } | null
+  remotes?: { name: string; host: string; path: string }[]
   /** The main checkout, which is never removed. */
   main: boolean
   sessions: ProjectSession[]
@@ -133,10 +136,12 @@ export function covers(projects: Project[], cwd: string): boolean {
 }
 
 export interface ProjectsApi {
+  clone: (request: CloneRequest) => Promise<Project>
+  cancelClone: (id: string) => Promise<void>
   list: () => Promise<Project[]>
   add: (path: string) => Promise<Project>
   /** A worktree on `branch`, or on a branch named for it when empty. */
-  createWorktree: (projectId: string, branch: string, base?: string) => Promise<Worktree>
+  createWorktree: (projectId: string, branch: string, base?: string, upstream?: string) => Promise<Worktree>
   removeWorktree: (worktreeId: string) => Promise<void>
 }
 
@@ -157,10 +162,12 @@ export function projectsApi(fetch: Fetch, storage: TokenStorage, node: NodeId, i
     return (await response.json()) as T
   }
   return {
+    clone: async request => placed(await post(`${projectsPath(node)}/clone`, request), node, instance),
+    cancelClone: async id => { await send(`${projectsPath(node)}/clone/${encodeURIComponent(id)}`, { method: "DELETE" }) },
     list: async () => ((await (await send(projectsPath(node))).json()) as Project[]).map((project) => placed(project, node, instance)),
     add: async (path) => placed(await post(projectsPath(node), { path }), node, instance),
-    createWorktree: async (projectId, branch, base) => {
-      const created = await post<Worktree>(projectWorktreesPath(projectId, node), { branch, ...(base ? { base } : {}) })
+    createWorktree: async (projectId, branch, base, upstream) => {
+      const created = await post<Worktree>(projectWorktreesPath(projectId, node), { branch, ...(base ? { base } : {}), ...(upstream ? { upstream } : {}) })
       return node === SELF_NODE ? created : { ...created, node, instance }
     },
     removeWorktree: async (worktreeId) => {
