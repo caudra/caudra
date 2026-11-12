@@ -5,6 +5,7 @@ import { ChangeDiff, useEditView } from "@/chat/change-diff"
 import { FileLink } from "@/chat/file-link"
 import { More } from "@/chat/show-more"
 import { Entries, LiveOutput, NotApplied, Text, type BodyProps, type OutputOf } from "@/chat/tools/bodies/kit"
+import { PROBLEM_LABELS } from "@/chat/tools/model"
 import { ServicesContext } from "@/chat/transcript"
 import { DiffPending } from "@/diff/pending"
 import { outputMedia } from "@/media/model"
@@ -15,7 +16,8 @@ const MAX_DIFF_CHARS = 256 * 1024
 const LINE_KINDS: Record<string, string> = { "+": "added", "-": "removed", "@": "hunk" }
 const FILE_HEADERS = ["+++", "---"]
 export const PROPOSED = "Proposed"
-export const NOT_APPLIED = "Not applied"
+export const NOT_APPLIED = PROBLEM_LABELS.notApplied.state
+export const NOTHING_WRITTEN = "Nothing was written."
 
 type Edit = OutputOf<"Diff"> | OutputOf<"WriteCode"> | OutputOf<"Patch">
 interface FileEdit {
@@ -119,11 +121,15 @@ function FileChange({ edit }: { edit: FileEdit }) {
 
 /** Every kind of file change: an edit, a new file, a patch over many files,
  * proposed or applied. One body for all three kinds, its files kept by
- * position, so a proposed patch becomes the applied diff or new file in place. */
+ * position, so a proposed patch becomes the applied diff or new file in place.
+ * A patch the host says it did not write stays the proposal it was. */
 export function EditBody({ value }: BodyProps<Edit>) {
   const files = useMemo(() => filesOf(value), [value])
+  const inherited = useContext(NotApplied)
+  const unwritten = "applied" in value && value.applied === false
   return (
-    <>
+    <NotApplied value={inherited || unwritten}>
+      {unwritten && <p data-testid="nothing-written">{NOTHING_WRITTEN}</p>}
       {"byte_count" in value && (
         <>
           <p>{value.byte_count.toLocaleString()} bytes written</p>
@@ -133,6 +139,6 @@ export function EditBody({ value }: BodyProps<Edit>) {
         </>
       )}
       <Entries entries={files}>{(file, index) => <FileChange key={index} edit={file} />}</Entries>
-    </>
+    </NotApplied>
   )
 }

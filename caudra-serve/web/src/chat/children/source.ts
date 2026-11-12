@@ -5,7 +5,6 @@ import type { TranscriptSource } from "@/chat/transcript"
 import type { ChatItem, ChatSession, Subagent } from "@/chat/types"
 import { StoreContext } from "@/store"
 
-import type { ChildConversation } from "./reconcile"
 import { childAsking, childStanding, DELEGATING_TOOL, type Standing } from "./standing"
 
 /** The session whose children the rows around them belong to, read piece by piece. */
@@ -55,10 +54,6 @@ export function useStanding(subagentId: string): Standing {
   const subagent = useSubagent(subagentId)
   const asking = useParent((session) => childAsking(session, subagentId))
   return useMemo(() => childStanding(subagent, asking), [subagent, asking])
-}
-
-export function useConversation(subagentId: string): ChildConversation | undefined {
-  return useParent((session) => session?.childConversations[subagentId])
 }
 
 /** The conversation of the child `subagentId`, as a transcript its rows read. */

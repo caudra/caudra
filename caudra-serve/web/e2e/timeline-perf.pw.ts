@@ -4,6 +4,8 @@ import { readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import { HOLD_PROMPT, HOLD_STATUS } from "./model"
+import { jumpToLatest } from "./timeline"
+import { JUMP_TO_LATEST } from "../src/chat/follow"
 
 const CALLS = 5000
 const TEXT_BYTES = 2 * 1024 * 1024
@@ -198,7 +200,7 @@ test("5000-call replay bounds the DOM and measures streaming frames", async ({ p
     results.push(sample)
     await page.getByTestId("message-list").hover()
     await page.mouse.wheel(0, -1000000)
-    await expect(page.getByRole("button", { name: /Jump to latest/ })).toBeVisible()
+    await expect(page.getByRole("button", { name: jumpToLatest })).toBeVisible()
     await page.evaluate(() => {
       const sessionId = decodeURIComponent(location.pathname.split("/").at(-1)!)
       ;(window as unknown as FixtureWindow).fixtureSocket.dispatchEvent(
@@ -218,8 +220,8 @@ test("5000-call replay bounds the DOM and measures streaming frames", async ({ p
         })
       )
     })
-    await expect(page.getByRole("button", { name: /Jump to latest.*1 new/ })).toBeVisible()
-    await page.getByRole("button", { name: /Jump to latest/ }).click()
+    await expect(page.getByRole("button", { name: new RegExp(`${JUMP_TO_LATEST}.*1 new`) })).toBeVisible()
+    await page.getByRole("button", { name: jumpToLatest }).click()
     await expect(
       page.getByText("A new message arrived while reading earlier work.", { exact: true })
     ).toBeVisible()

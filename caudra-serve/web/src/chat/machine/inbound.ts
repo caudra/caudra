@@ -34,9 +34,16 @@ export function handleInbound(ctx: Ctx, msg: Msg): boolean {
       deliverOwn(ctx, msg.key, sessionId, { type: "update", update })
       return true
     }
-    case "ReceivedStructured":
-      deliverOwn(ctx, msg.key, msg.notification.sessionId, { type: "structured", notification: msg.notification })
+    case "ReceivedStructured": {
+      const { notification } = msg
+      const told = notification.event
+      const event: ChatEvent =
+        "type" in told && told.type === "prompt_progress"
+          ? { type: "prefill", progress: { processed: told.processed, total: told.total, cache: told.cache }, at: ctx.now }
+          : { type: "structured", notification }
+      deliverOwn(ctx, msg.key, notification.sessionId, event)
       return true
+    }
     case "ReceivedTask":
       deliverFrom(ctx, msg.key, msg.report.sessionId, { type: "background-task", report: msg.report })
       return true

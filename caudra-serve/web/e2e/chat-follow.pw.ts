@@ -3,13 +3,20 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
-import { HOLD_PROMPT, HOLD_STATUS } from "./model"
+import { HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, QUEUE_PROMPT, QUEUE_REPLY, STEER_PROMPT, STEER_REPLY } from "./model"
+import { LIST_TOP_PX } from "../src/chat/follow"
 import { backToLatest, revealEarlier } from "./timeline"
 
 const CODE_LINES = 2100
 const DELTAS = 12
 const SCROLL_SLOP = 3
 const END_SLOP = 80
+const REPLY_WAIT_MS = 15_000
+/** Rows land on whole pixels, the list's sizes need not. */
+const TOP_SLOP_PX = 1
+const LONG_REPLY_PARAGRAPHS = 30
+const FIND_HIT = "Second turn paragraph 0."
+const SECOND_TURN = "Go to turn 2"
 
 interface StreamWindow extends Window {
   streamSocket: WebSocket
@@ -17,7 +24,7 @@ interface StreamWindow extends Window {
   streamObserver: MutationObserver
 }
 
-async function start(page: Page) {
+async function start(page: Page, prompt = HOLD_PROMPT, reply = HOLD_STATUS) {
   await page.addInitScript(() => {
     const NativeSocket = WebSocket
     window.WebSocket = class extends NativeSocket {
@@ -34,9 +41,28 @@ async function start(page: Page) {
   if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
   await page.getByTestId("cwd").fill(runtime.project)
   await page.getByTestId("new-session").click()
-  await page.getByTestId("prompt").fill(HOLD_PROMPT)
+  await send(page, prompt, reply)
+}
+
+async function send(page: Page, prompt: string, reply: string) {
+  await page.getByTestId("prompt").fill(prompt)
   await page.getByTestId("send").click()
-  await expect(page.getByText(HOLD_STATUS, { exact: true })).toBeVisible({ timeout: 15000 })
+  await expect(page.getByText(reply, { exact: true })).toBeVisible({ timeout: REPLY_WAIT_MS })
+}
+
+const paragraphs = (label: string) => Array.from({ length: LONG_REPLY_PARAGRAPHS }, (_, i) => `${label} paragraph ${i}.\n\n`).join("")
+
+/** How far below the view's top the row holding `text` starts, or null while it is not drawn. */
+function topGap(page: Page, text: string): Promise<number | null> {
+  return page.getByTestId("message-list").evaluate((scroller, text) => {
+    const row = [...scroller.querySelectorAll<HTMLElement>("[data-row-key]")].find((candidate) => candidate.textContent?.includes(text))
+    return row === undefined ? null : row.getBoundingClientRect().top - scroller.getBoundingClientRect().top
+  }, text)
+}
+
+/** Waits until the row holding `text` starts `gap` below the view's top. */
+async function startsAt(page: Page, text: string, gap = LIST_TOP_PX) {
+  await expect.poll(async () => Math.abs(((await topGap(page, text)) ?? Infinity) - gap)).toBeLessThan(TOP_SLOP_PX)
 }
 
 async function say(page: Page, text: string, id = "stream-polish") {
@@ -141,4 +167,38 @@ test("thousands of code lines keep completed DOM unchanged per delta", async ({ 
   await page.evaluate(() => document.documentElement.setAttribute("data-reduced-effects", ""))
   expect(await reply.locator(".markdown > *").evaluateAll((nodes) => nodes.every((node) => getComputedStyle(node).animationName === "none"))).toBe(true)
   await page.getByTestId("stop").click()
+})
+
+test("a held prompt, a turn jump, a find hit and a reopened view keep the list's top room above the row", async ({ page }, info) => {
+  await start(page, STEER_PROMPT, STEER_REPLY)
+  await startsAt(page, STEER_PROMPT)
+  await say(page, paragraphs("First turn"), "first-turn-more")
+  await send(page, IMAGE_PROMPT, IMAGE_REPLY)
+  await startsAt(page, IMAGE_PROMPT)
+  await say(page, paragraphs("Second turn"), "second-turn-more")
+  await send(page, QUEUE_PROMPT, QUEUE_REPLY)
+  await atEnd(page)
+
+  if (info.project.use.isMobile !== true) {
+    await page.getByRole("button", { name: SECOND_TURN, exact: true }).click()
+    await expect(page.getByTestId("timeline")).toHaveAttribute("data-follow", "released")
+    await startsAt(page, IMAGE_PROMPT)
+    await backToLatest(page)
+    await atEnd(page)
+  }
+  await page.keyboard.press("ControlOrMeta+f")
+  const find = page.getByRole("textbox", { name: "Find in conversation" })
+  await find.fill(FIND_HIT)
+  await find.press("Enter")
+  await startsAt(page, FIND_HIT)
+  await find.press("Escape")
+  await expect(find).toHaveCount(0)
+  await paint(page)
+  const left = (await topGap(page, FIND_HIT))!
+
+  await page.evaluate(() => history.back())
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  await page.evaluate(() => history.forward())
+  await expect(page.getByTestId("prompt")).toBeVisible()
+  await startsAt(page, FIND_HIT, left)
 })

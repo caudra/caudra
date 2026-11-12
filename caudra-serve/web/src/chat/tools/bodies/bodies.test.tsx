@@ -10,7 +10,7 @@ import { OPEN_FULL } from "@/chat/file-link"
 import { LINK_STYLE } from "@/chat/markdown"
 import { emptySession, reduce } from "@/chat/reducer"
 import { PRINTED, RETURNED } from "@/chat/tools/bodies/code"
-import { NOT_APPLIED } from "@/chat/tools/bodies/edit"
+import { NOT_APPLIED, NOTHING_WRITTEN } from "@/chat/tools/bodies/edit"
 import { JsonTree, showWhole } from "@/chat/tools/bodies/json-tree"
 import { ExitInHeader, LiveOutput, MAX_NESTING, PAGE_ENTRIES } from "@/chat/tools/bodies/kit"
 import { FallbackBody, OutputBody, TOO_DEEP } from "@/chat/tools/bodies/output"
@@ -390,6 +390,64 @@ describe("a call's body", () => {
     expect(change?.getAttribute("data-state")).toBe("proposed")
     expect(change?.querySelector(".tool-change-state")?.textContent).toBe(NOT_APPLIED)
     expect(change?.querySelector('[data-kind="added"]')).not.toBeNull()
+  })
+
+  describe("a patch the host says it did not write", () => {
+    const patch = (edit.output as Extract<ToolOutput, { Patch: unknown }>).Patch
+    const verbs = edit.card!.verbs!
+    const row = (applied: boolean | undefined) => {
+      let asked = 0
+      const session = reduce(emptySession("s", null), [call("completed", { toolName: "file_edit", card: edit.card, output: { Patch: { ...patch, applied } } })])
+      const container = mount(
+        <ServicesContext value={{ editDiff: async () => (asked++, null) }}>
+          <TranscriptContext value={liveTranscript(session).source}>
+            <ToolRow id={`tool:${EDIT_ID}`} />
+          </TranscriptContext>
+        </ServicesContext>
+      )
+      return { container, asked: () => asked }
+    }
+
+    test("reads as an edit asked for, in the warning tone, and keeps its patch to read", () => {
+      const { container, asked } = row(false)
+      const header = container.querySelector(".tool-header")!
+      const change = container.querySelector(".tool-change")
+
+      expect(header.getAttribute("data-tone")).toBe("warning")
+      expect(header.querySelector(".tool-verb")?.textContent).toBe(verbs.plain)
+      expect(header.querySelector(".tool-qualifier")?.textContent).toBe(NOT_APPLIED)
+      expect(container.querySelector('[data-testid="nothing-written"]')?.textContent).toBe(NOTHING_WRITTEN)
+      expect(change?.getAttribute("data-state")).toBe("proposed")
+      expect(change?.querySelector(".tool-change-state")?.textContent).toBe(NOT_APPLIED)
+      expect(change?.querySelector('[data-kind="added"]')).not.toBeNull()
+      expect(asked()).toBe(0)
+    })
+
+    test.each([true, undefined])("with applied %p reads as the edit it made", (applied) => {
+      const { container } = row(applied)
+      const header = container.querySelector(".tool-header")!
+
+      expect(header.getAttribute("data-tone")).toBeNull()
+      expect(header.querySelector(".tool-verb")?.textContent).toBe(verbs.past)
+      expect(container.querySelector(".tool-change")?.getAttribute("data-state")).toBe("applied")
+      expect(container.querySelector('[data-testid="nothing-written"]')).toBeNull()
+    })
+
+    test("inside a batch reads the same, from the child's own output", () => {
+      const entry: BatchEntry = { tool: "file_edit", effect: "mutating", summary: "src/answer.ts", status: "Success", output: { Patch: { ...patch, applied: false } } }
+      const container = mount(<OutputBody output={{ Batch: { entries: [entry, { ...entry, summary: "src/landed.ts", output: edit.output }], text: "" } }} scope="unwritten-batch" />)
+      const [unwritten, landed] = [...container.querySelectorAll<HTMLElement>('[data-testid="nested-call"]')]
+
+      expect(unwritten.querySelector(".tool-header")?.getAttribute("data-tone")).toBe("warning")
+      expect(unwritten.querySelector(".tool-verb")?.textContent).toBe(verbs.plain)
+      expect(unwritten.querySelector(".tool-change")?.getAttribute("data-state")).toBe("proposed")
+      expect(landed.querySelector(".tool-header")?.getAttribute("data-tone")).toBeNull()
+      expect(landed.querySelector(".tool-change")?.getAttribute("data-state")).toBe("applied")
+    })
+
+    test("parses where a strict schema would have dropped the whole call", () => {
+      expect(toolOutputSchema.safeParse({ Patch: { ...patch, applied: false } }).success).toBe(true)
+    })
   })
 
   test("a settled call with a file offers Open full as its own link once the chevron opens the body", () => {

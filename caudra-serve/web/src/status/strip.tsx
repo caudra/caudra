@@ -1,17 +1,22 @@
 import { memo, useLayoutEffect, useRef } from "react"
 
 import { Clock } from "@/chat/clock-leaf"
+import { NO_PREFILL } from "@/chat/prefill"
 import { formatCost, formatTokens } from "@/chat/turn/facts"
 import { lastTurn, type UsageTotals } from "@/chat/turns"
 import type { ChatSession } from "@/chat/types"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
-import { activityOf } from "@/status/activity"
+import { activityOf, type Activity, type ActivityKind } from "@/status/activity"
+import { PrefillMeter } from "@/status/prefill"
+import { useApp } from "@/store"
 import "@/chat/turn/turn.css"
 import "@/status/strip.css"
 
 export const USAGE_DETAILS = "Session usage"
 export const UNPRICED_TURNS = "Some turns have no reported price."
 const PERCENT = 100
+/** The turn waits on the reader, whose ask the strip names rather than a prefill. */
+const WAITING: ActivityKind = "waiting"
 
 type Usage = ChatSession["usage"]
 
@@ -59,6 +64,15 @@ function UsageDetails({ usage, totals }: { usage: Usage; totals: UsageTotals }) 
   )
 }
 
+/** What the turn is doing, or how far the provider has read its prompt
+ * unless the turn waits on the reader, which matters more. It reads the
+ * prefill from the store itself, so a progress frame draws only this. */
+function ActivityText({ sessionId, activity }: { sessionId: string; activity: Activity }) {
+  const prefill = useApp((state) => state.sessions[sessionId]?.prefill ?? NO_PREFILL)
+  if (prefill.progress === null || activity.kind === WAITING) return <span className="status-text">{activity.text}</span>
+  return <PrefillMeter progress={prefill.progress} perSecond={prefill.rate.perSecond} />
+}
+
 /** One line over the composer that never changes height: what the turn is
  * doing and for how long, how full the context is, and what the session
  * spent, with the counts behind those a click away. */
@@ -72,7 +86,7 @@ export const StatusStrip = memo(function StatusStrip({ session }: { session: Cha
       <div className="status-lane chat-lane">
         <span className="status-activity" data-testid="status-activity" data-activity={activity.kind}>
           <span className="status-dot" aria-hidden />
-          <span className="status-text">{activity.text}</span>
+          <ActivityText sessionId={session.id} activity={activity} />
           {startedAt !== null && <Clock since={startedAt} className="status-clock" />}
         </span>
         {reported && (

@@ -105,16 +105,6 @@ const UNANNOUNCED: CallDetail = {
   subagentId: null,
 }
 
-/** A card that names the call's run while the call is still being written
- * keeps the label of the draft, so a call written again reads as one written
- * the first time. */
-function draftLabelKept(structured: StructuredTool, previous: StructuredTool | undefined): StructuredTool {
-  const card = structured.card
-  const label = previous?.card?.label
-  if (!card?.verbs || label === undefined || (card.label !== card.verbs.present && card.label !== card.verbs.past)) return structured
-  return { ...structured, card: { ...card, label } }
-}
-
 /** A batch's output lists only the calls its final response made, so the
  * children that response left out keep their rows, in place. Every such
  * child is still early when the batch starts, and abandoned before it ends. */
@@ -189,7 +179,6 @@ export function applyTool(draft: Draft, id: string, detail: Partial<CallDetail>,
     return
   }
   const run = advance(runOf(item.call), said, draft.now)
-  if (run.execution === "drafting" && detail.structured) detail = { ...detail, structured: draftLabelKept(detail.structured, item.call.structured) }
   putTool(
     draft,
     announces && item.early !== null

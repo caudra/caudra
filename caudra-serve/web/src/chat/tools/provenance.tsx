@@ -10,6 +10,7 @@ const UNUSED = "No response went on to use this call."
 export const ABANDON_REASONS: Record<AbandonReason, string> = {
   stream_reset: "The response was cut off and started over, which left this call behind.",
   not_claimed: UNUSED,
+  turn_ended: "The turn ended before its response was complete, which left this call behind.",
   other: UNUSED,
 }
 export const ABANDONED_EFFECTS = {

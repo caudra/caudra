@@ -1,4 +1,5 @@
 .status-strip {
+  --status-track: color-mix(in oklab, var(--foreground) 20%, transparent);
   display: flex;
   height: 1.75rem;
   flex: none;
@@ -15,11 +16,21 @@
   padding: 0 1rem;
 }
 .status-activity {
+  container: status-activity / inline-size;
   display: flex;
   min-width: 0;
   flex: 1 1 auto;
+  align-self: stretch;
   align-items: center;
   gap: 0.5rem;
+}
+.status-activity:has(+ .status-usage:not(:empty))::after {
+  content: "";
+  flex: none;
+  align-self: stretch;
+  width: 1px;
+  margin-block: 0.375rem;
+  background: var(--border);
 }
 .status-text {
   min-width: 0;
@@ -54,6 +65,8 @@
 }
 .status-clock {
   flex: none;
+  margin-inline-start: auto;
+  padding-inline-start: 0.5rem;
 }
 
 .status-usage {
@@ -85,7 +98,7 @@
   height: 0.25rem;
   overflow: hidden;
   border-radius: 9999px;
-  background: var(--muted);
+  background: var(--status-track);
 }
 .status-gauge-fill {
   display: block;
@@ -117,5 +130,56 @@
   }
   .status-usage {
     height: 2.25rem;
+  }
+}
+.status-prefill {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 0.5rem;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.status-prefill-label,
+.status-prefill-counts,
+.status-prefill-rate {
+  flex: none;
+}
+.status-prefill-bar {
+  position: relative;
+  display: block;
+  width: 4rem;
+  min-width: 2rem;
+  height: 0.25rem;
+  flex: 0 1 auto;
+  overflow: hidden;
+  border-radius: 9999px;
+  background: var(--status-track);
+}
+.status-prefill-bar:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.status-prefill-cached,
+.status-prefill-read {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  width: 0;
+}
+.status-prefill-cached {
+  background: var(--git-added);
+}
+.status-prefill-read {
+  background: var(--foreground);
+}
+@container status-activity (max-width: 22rem) {
+  .status-prefill-rate {
+    display: none;
+  }
+}
+@container status-activity (max-width: 17rem) {
+  .status-prefill-counts {
+    display: none;
   }
 }

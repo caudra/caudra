@@ -47,7 +47,7 @@ import {
 } from "@/acp/wire"
 import type { Ask, RequestId } from "@/chat/types"
 import { readCatalog, type ModelCatalog } from "@/composer/catalog"
-import { outputPageSchema, structuredEventNotificationSchema, type OutputPage, type StructuredNotification } from "@/acp/structured"
+import { outputPageSchema, RUNTIME_SHARED, structuredEventNotificationSchema, type OutputPage, type StructuredNotification } from "@/acp/structured"
 import { TASK_METHODS, taskReportSchema, type TaskReport } from "@/acp/tasks"
 import { FORK_METHOD, RENAME_METHOD, RENAME_FEATURE, ARRANGEMENT_FEATURE, RENAMED_NOTIFICATION, sessionFeatures, type ForkParams, type RenameParams } from "@/sessions/rename"
 import { taskGuideResultSchema, taskListResultSchema, taskTranscriptResultSchema } from "@/sessions/meta"
@@ -207,7 +207,7 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       if (seen.success && seen.data.runId != null) events.runSeen?.(seen.data.sessionId, seen.data.runId)
       const parsed = structuredEventNotificationSchema.safeParse(params)
       if (parsed.success) events.structured?.(parsed.data)
-      else if (seen.success) events.runtime?.(seen.data.sessionId, seen.data.event)
+      if (seen.success && (!parsed.success || ("type" in parsed.data.event && RUNTIME_SHARED.has(parsed.data.event.type)))) events.runtime?.(seen.data.sessionId, seen.data.event)
     })
     .onNotification(MODELS_CHANGED, identity, ({ params }) => {
       const catalog = readCatalog(params)

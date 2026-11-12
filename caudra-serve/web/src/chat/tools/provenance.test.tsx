@@ -31,7 +31,10 @@ describe("what a row's detail says of how its call came to run", () => {
     ["a finished call never claimed", { provenance: "abandoned", abandoned: { reason: "not_claimed", finished: true } }, { mark: PROVENANCE_LABELS.abandoned, lines: [ABANDON_REASONS.not_claimed, ABANDONED_EFFECTS.finished] }],
     ["a call left behind for a reason this page does not know", { provenance: "abandoned", abandoned: { reason: "other", finished: true } }, { mark: PROVENANCE_LABELS.abandoned, lines: [ABANDON_REASONS.other, ABANDONED_EFFECTS.finished] }],
     ["a call left behind with no word why", { provenance: "abandoned" }, { mark: PROVENANCE_LABELS.abandoned, lines: [ABANDON_REASONS.other] }],
-    ["a call stopped, then left behind as its turn ended", { provenance: "abandoned", execution: "cancelled", abandoned: { reason: "stream_reset", finished: true } }, { mark: PROVENANCE_LABELS.abandoned, lines: [ABANDON_REASONS.other, ABANDONED_EFFECTS.stopped] }],
+    ["a call stopped, then left behind as its turn ended, as an older server says it", { provenance: "abandoned", execution: "cancelled", abandoned: { reason: "stream_reset", finished: true } }, { mark: PROVENANCE_LABELS.abandoned, lines: [ABANDON_REASONS.other, ABANDONED_EFFECTS.stopped] }],
+    ["a call stopped, then left behind as its turn ended", { provenance: "abandoned", execution: "cancelled", abandoned: { reason: "turn_ended", finished: false } }, { mark: PROVENANCE_LABELS.abandoned, lines: [ABANDON_REASONS.turn_ended, ABANDONED_EFFECTS.stopped] }],
+    ["a finished call left behind as its turn ended", { provenance: "abandoned", abandoned: { reason: "turn_ended", finished: true } }, { mark: PROVENANCE_LABELS.abandoned, lines: [ABANDON_REASONS.turn_ended, ABANDONED_EFFECTS.finished] }],
+    ["a call adopted after a stop cut it off", { provenance: "adopted", execution: "cancelled" }, { mark: PROVENANCE_LABELS.adopted, lines: [ADOPTED_NOTE] }],
   ])("%s", (_name, call, note) => {
     expect(provenanceNote({ ...BASE, ...call })).toEqual(note)
   })

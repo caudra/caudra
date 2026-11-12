@@ -2,6 +2,10 @@ import { expect, type Locator, type Page, type TestInfo } from "@playwright/test
 import { join } from "node:path"
 
 import { CLOSE_CONVERSATION, OPEN_CONVERSATION } from "../src/chat/children/words"
+import { JUMP_TO_LATEST } from "../src/chat/follow"
+
+/** The jump button, whatever count of new rows it adds. */
+export const jumpToLatest = new RegExp(`^${JUMP_TO_LATEST}`)
 
 /** The delegation card of a child, found by its id, or by its label where a spec cannot know the id. */
 export function delegationCard(page: Page, child: { id: string } | { label: string }): Locator {
@@ -66,7 +70,7 @@ export async function lastTurnMenu(page: Page): Promise<Locator> {
 /** Takes the timeline back to its end if the reader let go of it. */
 export async function backToLatest(page: Page) {
   if ((await page.getByTestId("timeline").getAttribute("data-follow")) === "released")
-    await page.getByRole("button", { name: /^Jump to latest/ }).click()
+    await page.getByRole("button", { name: jumpToLatest }).click()
 }
 
 /** Saves the page, or only `part` of it, as it stands, light then dark, under `folder` of the run's

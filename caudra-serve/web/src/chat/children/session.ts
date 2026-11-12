@@ -1,5 +1,6 @@
 import type { SubagentReport, SubagentState } from "@/acp/meta"
 import { defined } from "@/chat/draft"
+import { NO_PREFILL, prefillAfter, stopped, type Prefill } from "@/chat/prefill"
 import type { ChatEvent, ChatSession, ChildTier, Subagent } from "@/chat/types"
 import type { Task, TranscriptPage } from "@/orchestration/model"
 
@@ -124,6 +125,7 @@ export function reduceChildren(session: ChatSession, events: readonly ChatEvent[
   let delegations = session.delegations
   let subagents = session.subagents
   let tier = session.childTier
+  let prefills = session.childPrefill
   let learned = false
   let ready = wasReady
   /** Only a session of the child's own is certain: a `spawned` naming one,
@@ -149,9 +151,28 @@ export function reduceChildren(session: ChatSession, events: readonly ChatEvent[
     })
     if (changed) subagents = next
   }
+  const dropPrefill = (subagentId: string) => {
+    if (!Object.hasOwn(prefills, subagentId)) return
+    const { [subagentId]: _dropped, ...rest } = prefills
+    prefills = rest
+  }
+  /** Whether the child is known to have ended, after which its late frames draw nothing. A child
+   * heard of first by its frames has no row yet and works. */
+  const ended = (subagentId: string) => {
+    const state = subagents.find((row) => row.id === subagentId)?.state
+    return state !== undefined && state !== "working"
+  }
+  const changePrefill = (subagentId: string, apply: (prefill: Prefill) => Prefill) => {
+    const known = prefills[subagentId] ?? NO_PREFILL
+    const next = apply(known)
+    if (next === known) return
+    if (next === NO_PREFILL) dropPrefill(subagentId)
+    else prefills = { ...prefills, [subagentId]: next }
+  }
   const working = (apply: (row: Subagent) => Subagent) => (row: Subagent) => (row.state === "working" ? apply(row) : row)
   const kept = (conversation: ChildConversation) => conversation
   const forget = (subagentId: string) => {
+    dropPrefill(subagentId)
     if (!Object.hasOwn(conversations, subagentId)) return
     const { [subagentId]: _forgotten, ...rest } = conversations
     conversations = rest
@@ -174,6 +195,7 @@ export function reduceChildren(session: ChatSession, events: readonly ChatEvent[
       case "reset":
         conversations = {}
         delegations = {}
+        prefills = {}
         tier = null
         ready = false
         break
@@ -192,17 +214,22 @@ export function reduceChildren(session: ChatSession, events: readonly ChatEvent[
         }
         if (parentToolCallId !== undefined && delegations[parentToolCallId] !== subagentId) delegations = { ...delegations, [parentToolCallId]: subagentId }
         if (subagents.find((row) => row.id === subagentId)?.childSessionId === undefined) delegations = unlinked(delegations, subagentId)
-        if (state !== undefined && state !== "working") change(subagentId, applyEnd)
+        if (state !== undefined && state !== "working") {
+          change(subagentId, applyEnd)
+          dropPrefill(subagentId)
+        }
         break
       }
       case "child": {
         learn("sessions", true)
+        if (!ended(event.subagentId)) changePrefill(event.subagentId, (prefill) => prefillAfter(prefill, event.event))
         change(event.subagentId, (conversation) => applyLive(conversation, event.event, now), () => compose(newConversation(event.subagentId, `${session.id}/${event.subagentId}`, null, !ready)))
         const text = userText(event.event)
         if (text !== null) patch(event.subagentId, (row) => tookGuidance(row, text))
         break
       }
       case "child-stopping":
+        changePrefill(event.subagentId, (prefill) => stopped(prefill, event.stopping))
         patch(event.subagentId, working((row) => {
           if (event.stopping) return row.stopping ? row : { ...row, stopping: true }
           const { stopping: _refused, ...rest } = row
@@ -263,9 +290,10 @@ export function reduceChildren(session: ChatSession, events: readonly ChatEvent[
       if (subagents.find((row) => row.id === subagentId)?.childSessionId === undefined) place(subagentId, callId, settled)
     }
   }
-  return conversations === session.childConversations && delegations === session.delegations && subagents === session.subagents && tier === session.childTier
+  const same = conversations === session.childConversations && delegations === session.delegations && subagents === session.subagents
+  return same && tier === session.childTier && prefills === session.childPrefill
     ? session
-    : { ...session, childConversations: conversations, delegations, subagents, childTier: tier }
+    : { ...session, childConversations: conversations, delegations, subagents, childTier: tier, childPrefill: prefills }
 }
 
 /** The reads each child of `session` needs now, marked as under way. A

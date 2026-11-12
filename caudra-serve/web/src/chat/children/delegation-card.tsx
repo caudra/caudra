@@ -16,7 +16,7 @@ import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 import { useApp } from "@/store"
 
-import { ParentContext, useConversation, useDelegated, useParent, useStanding, useSubagent } from "./source"
+import { ParentContext, useDelegated, useParent, useStanding, useSubagent } from "./source"
 import { childEnding, type Standing } from "./standing"
 import { BRIEF, DELEGATED, DELEGATING, earlierSteps, ENDINGS, OPEN_CONVERSATION, thinkingText, tokensText, toolCountText } from "./words"
 import "./children.css"
@@ -77,7 +77,7 @@ export function ChildFacts({ subagent }: { subagent: Subagent }) {
 
 /** What the child has used: its tokens, and what they cost where priced. */
 export function ChildUsage({ subagent }: { subagent: Subagent }) {
-  const totals = useConversation(subagent.id)?.live.totals
+  const totals = useParent((session) => session?.childConversations[subagent.id]?.live.totals)
   const tokens = Math.max(subagent.tokens ?? 0, totals === undefined ? 0 : totals.inputTokens + totals.outputTokens)
   return (
     <Facts

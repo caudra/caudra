@@ -17,6 +17,7 @@ import type { Interrupted, SubagentReport, SubagentState } from "@/acp/meta"
 import type { Abandonment, StructuredTool, StructuredEvent, StructuredNotification, ToolOutcome, ToolStage } from "@/acp/structured"
 import type { TaskReport } from "@/acp/tasks"
 import type { ChildConversation, PageRead } from "@/chat/children/reconcile"
+import type { Prefill, PrefillProgress } from "@/chat/prefill"
 import type { Turns, UsageTotals } from "@/chat/turns"
 import type { NodeId } from "@/lib/node"
 import type { MediaItem } from "@/media/model"
@@ -279,6 +280,10 @@ export interface ChatSession extends Transcript {
    * connection that opened the session fixed for all of them: a `spawned`
    * tells, or else the shape of a child's saved page. Null until one does. */
   childTier: ChildTier | null
+  prefill: Prefill
+  /** Each working child's prefill, apart from its conversation so a progress frame changes nothing
+   * else. A child's own `live.prefill` never takes progress. */
+  childPrefill: Readonly<Record<string, Prefill>>
 }
 
 /** Children with sessions of their own, or Vendor children, whose card is a timeline row. */
@@ -287,6 +292,8 @@ export type ChildTier = "sessions" | "vendor"
 export type ChatEvent =
   | { type: "reset" }
   | { type: "structured"; notification: StructuredNotification }
+  /** The provider read this much of the request's prompt, as heard at `at`. */
+  | { type: "prefill"; progress: PrefillProgress; at: number | null }
   | { type: "background-task"; report: TaskReport }
   | { type: "update"; update: SessionUpdate; meta?: unknown }
   | { type: "prompt-sent"; promptId: string; messageId?: string; text: string; content?: ContentBlock[] }

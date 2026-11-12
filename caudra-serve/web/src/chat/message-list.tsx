@@ -2,7 +2,7 @@ import { LegendList, type LegendListRef } from "@legendapp/list/react"
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 
 import { CITE_CONVERSATION } from "@/chat/cite-source"
-import { follow, FOLLOWING, unseenLabel, type FollowEvent, type FollowState, type ReadingPosition } from "@/chat/follow"
+import { follow, FOLLOWING, JUMP_TO_LATEST, LIST_TOP_PX, unseenLabel, type FollowEvent, type FollowState, type ReadingPosition } from "@/chat/follow"
 import { FollowOutput } from "@/chat/follow-output"
 import { inCapturedWindow } from "@/chat/following-window"
 import { NearRoot } from "@/chat/near"
@@ -35,6 +35,9 @@ const rowKey = (row: TimelineRow) => row.key
 const rowSize = (row: TimelineRow) => row.size
 /** `TurnAnnouncer` announces turns, so the streamed text stays silent. */
 const TIMELINE_ROLE = { role: "log", "aria-label": "Conversation", "aria-live": "off" } as const
+/** Padding on the scroller would be room the list never counts, so the room above the first row
+ * is a header it counts, and each scroll to a row keeps the same room. */
+const LIST_TOP = <div style={{ height: LIST_TOP_PX }} aria-hidden />
 
 /** Where the reader is: the first row in view, and how far its top is below the view's. */
 function readingPosition(scroller: HTMLElement | null | undefined): ReadingPosition | null {
@@ -128,7 +131,7 @@ export const MessageList = memo(function MessageList({
     const letGo = (space: number) => {
       if (space === 0) dispatch({ type: "filled" })
     }
-    return { anchorIndex, onSizeChanged: letGo, onReady: ({ size }: { size: number }) => letGo(size) }
+    return { anchorIndex, anchorOffset: LIST_TOP_PX, onSizeChanged: letGo, onReady: ({ size }: { size: number }) => letGo(size) }
   }, [anchorIndex, dispatch])
   const toEnd = useCallback(() => void list.current?.scrollToEnd({ animated: false }), [])
   const followOutput = useCallback(() => {
@@ -137,7 +140,7 @@ export const MessageList = memo(function MessageList({
   const goTo = useCallback(
     (index: number) => {
       dispatch({ type: "released" })
-      void list.current?.scrollToIndex({ index, animated: false, viewPosition: 0 })
+      void list.current?.scrollToIndex({ index, animated: false, viewPosition: 0, viewOffset: LIST_TOP_PX })
     },
     [dispatch]
   )
@@ -317,7 +320,9 @@ export const MessageList = memo(function MessageList({
           anchoredEndSpace={anchoredEndSpace}
           initialScrollAtEnd={restored < 0}
           initialScrollIndex={restored < 0 ? undefined : { index: restored, viewOffset: opened.position!.offset }}
-          className="min-h-0 flex-1 overflow-y-auto pt-4"
+          ListHeaderComponent={LIST_TOP}
+          estimatedHeaderSize={LIST_TOP_PX}
+          className="min-h-0 flex-1 overflow-y-auto"
           data-testid="message-list"
           {...TIMELINE_ROLE}
           aria-busy={running}
@@ -339,7 +344,7 @@ export const MessageList = memo(function MessageList({
             className="absolute bottom-3 left-1/2 -translate-x-1/2 shadow-sm"
             onClick={() => dispatch({ type: "resumed" })}
           >
-            Jump to latest{unseen === null ? "" : ` · ${unseen}`}
+            {JUMP_TO_LATEST}{unseen === null ? "" : ` · ${unseen}`}
           </Button>
         )}
       </div>

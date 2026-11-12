@@ -238,9 +238,11 @@ function pendingCall(id: string, name: string): ChatEvent {
   }
 }
 
-/** One frame of the child's own session, as it streamed. */
+/** One frame of the child's own session, as it streamed. Progress is its
+ * parent's `childPrefill`, never part of the conversation. */
 export function applyLive(conversation: ChildConversation, event: ChatEvent, now: number | null): ChildConversation {
-  let applied = event
+  if (event.type === "prefill") return conversation
+  let applied: ChatEvent = event
   if (event.type === "structured" && !("deferred" in event.notification.event)) {
     const told = event.notification.event
     if (told.type === "stream_reset") return compose(streamReset(conversation, told.messageId))

@@ -13,8 +13,9 @@ export type Tier = "row" | "card" | "window"
 export type Tone = "failed" | "warning" | "attention" | null
 
 /** How a call the server counts as finished still went wrong: a command that
- * exited non-zero, was signalled or timed out, or a tool that answered with an error. */
-export type Problem = "exited" | "signalled" | "timedOut" | "toolError"
+ * exited non-zero, was signalled or timed out, a tool that answered with an
+ * error, or a change a remote host did not write. */
+export type Problem = "exited" | "signalled" | "timedOut" | "toolError" | "notApplied"
 
 /** What a problem is called on its own, and counted in a run's sentence. */
 export const PROBLEM_LABELS: Record<Problem, { state: string; counted: string }> = {
@@ -22,6 +23,7 @@ export const PROBLEM_LABELS: Record<Problem, { state: string; counted: string }>
   signalled: { state: "Stopped by a signal", counted: "stopped by a signal" },
   timedOut: { state: "Timed out", counted: "timed out" },
   toolError: { state: "Returned an error", counted: "returned an error" },
+  notApplied: { state: "Not applied", counted: "not applied" },
 }
 
 export type HeaderClock = { since: number } | { ms: number } | null
@@ -121,19 +123,20 @@ export function foundNothing(output: ToolOutput | null): boolean {
  * registry's, before a card hint's label, since a label is only as current as
  * the last update that carried it and this page marks calls cancelling or
  * unknown on its own. While the model writes the call, a label that names the
- * draft wins, and a finished call's past tense never shows. */
-export function verbFor(execution: Execution, toolName: string | null, verbs: Verbs | undefined, label?: string): string {
+ * draft wins, and a finished call's past tense never shows. A change that did
+ * not land reads in the plain tense: it was asked for, never done. */
+export function verbFor(execution: Execution, toolName: string | null, verbs: Verbs | undefined, label?: string, landed = true): string {
   if (execution === "drafting") return label !== undefined && label !== verbs?.past ? label : (verbs?.present ?? fallbackVerb(toolName))
   if (verbs) {
-    if (execution === "succeeded") return verbs.past
+    if (execution === "succeeded") return landed ? verbs.past : verbs.plain
     return execution === "running" || execution === "cancelling" ? verbs.present : verbs.plain
   }
-  return label ?? fallbackVerb(toolName)
+  return landed ? (label ?? fallbackVerb(toolName)) : fallbackVerb(toolName)
 }
 
-function verbOf(call: ToolCallState): string {
+function verbOf(call: ToolCallState, problem: Problem | null): string {
   const card = call.structured?.card
-  return verbFor(call.execution, call.toolName, card?.verbs ?? toolEntry(card?.family, call.toolName).verbs, card?.label)
+  return verbFor(call.execution, call.toolName, card?.verbs ?? toolEntry(card?.family, call.toolName).verbs, card?.label, problem !== "notApplied")
 }
 
 /** What the server's preview of the call names, which outlives a start that clears the title. */
@@ -189,6 +192,7 @@ export function problemOf(call: ToolCallState): Problem | null {
 /** The problem a finished call's output reports, which a call inside another one shows too. */
 export function outputProblem(output: ToolOutput | null): Problem | null {
   if (output === null) return null
+  if ("Patch" in output) return output.Patch.applied === false ? "notApplied" : null
   if ("Mcp" in output) return output.Mcp.is_error ? "toolError" : null
   if (!("Shell" in output)) return null
   const shell = output.Shell
@@ -247,8 +251,8 @@ export function provenanceParts(parts: HeaderParts, marked: Marked): HeaderParts
 
 export function headerOf(call: ToolCallState): HeaderParts {
   const output = settledOutput(call)
-  const verb = verbOf(call)
   const problem = problemOf(call)
+  const verb = verbOf(call, problem)
   const parts: HeaderParts = {
     execution: call.execution,
     problem,

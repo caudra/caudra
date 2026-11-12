@@ -54,7 +54,7 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
     problem,
     abandoned: false,
     state: problem === null ? STATE_LABELS[call.execution] : PROBLEM_LABELS[problem].state,
-    verb: verbFor(call.execution, call.tool, entry.verbs),
+    verb: verbFor(call.execution, call.tool, entry.verbs, undefined, problem !== "notApplied"),
     target: brief(call.target),
     literal: !!entry.literal,
     qualifier: call.qualifier ?? exitLabel(output) ?? (call.execution === "failed" ? STATE_LABELS.failed : problem && PROBLEM_LABELS[problem].state),

@@ -44,6 +44,8 @@ export { omittedNote, omittedSettingsNote } from "@/composer/pickers"
 const BtwPanel = lazy(() => import("@/btw/panel"))
 const CWD_PLACEHOLDER = "/path/to/project"
 export const UNTITLED_SESSION = "New session"
+/** What progress frames change, which the meters read on their own. */
+const PREFILL_KEYS: ReadonlySet<keyof ChatSession> = new Set(["prefill", "childPrefill"])
 
 interface DirectoryFormProps {
   action: string
@@ -233,7 +235,7 @@ function Session({ session }: { session: ChatSession }) {
   const covered = child !== null && mode === "inplace"
   const seat = (
     <fieldset disabled={!writable} className="contents">
-      <AttentionSeat asks={session.asks} subagents={session.subagents} items={session.entities} answer={answer} openChild={(subagentId) => openChild(session.id, subagentId)} />
+      <AttentionSeat asks={session.asks} subagents={session.subagents} items={session.entities} answer={answer} openChild={(subagentId) => openChild(session.id, subagentId)} shownChild={child} />
     </fieldset>
   )
   const childView = child !== null && <ChildView key={child} sessionId={session.id} subagentId={child} mode={mode} ready={ready} seat={seatInChild ? seat : undefined} />
@@ -288,11 +290,25 @@ function Session({ session }: { session: ChatSession }) {
   )
 }
 
+/** Whether `next` differs from `shown` only in its prefills, which the meters read on their own. */
+function onlyPrefillChanged(shown: ChatSession, next: ChatSession): boolean {
+  const keys = Object.keys(next) as (keyof ChatSession)[]
+  return keys.length === Object.keys(shown).length && keys.every((key) => PREFILL_KEYS.has(key) || shown[key] === next[key])
+}
+
+/** The open session, the same object across progress frames, so they never draw the pane again. */
+function useShownSession(): ChatSession | null {
+  const shown = useRef<ChatSession | null>(null)
+  return useApp((state) => {
+    const next = state.activeSessionId === null ? null : (state.sessions[state.activeSessionId] ?? null)
+    if (next === null || shown.current === null || !onlyPrefillChanged(shown.current, next)) shown.current = next
+    return shown.current
+  })
+}
+
 /** The open session, or `intro` and a field to open one in a directory. */
 export function ChatPane({ intro }: { intro: ReactNode }) {
-  const session = useApp((state) =>
-    state.activeSessionId === null ? null : (state.sessions[state.activeSessionId] ?? null)
-  )
+  const session = useShownSession()
   const newSession = useApp((state) => state.newSession)
   const error = useApp((state) => session?.failure ?? state.chatError)
   const node = useApp((state) => sessionNode(state, state.activeSessionId))

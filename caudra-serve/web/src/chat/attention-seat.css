@@ -27,6 +27,7 @@
 }
 .attention-asker {
   display: flex;
+  min-width: 0;
   flex: 0 1 auto;
   white-space: pre;
   color: var(--muted-foreground);

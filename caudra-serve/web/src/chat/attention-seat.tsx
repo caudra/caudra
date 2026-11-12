@@ -47,6 +47,7 @@ export function AttentionSeat({
   items,
   answer,
   openChild,
+  shownChild = null,
 }: {
   asks: readonly Ask[]
   subagents: readonly Subagent[]
@@ -54,6 +55,8 @@ export function AttentionSeat({
   answer: Answer
   /** Shows the conversation of the child that asked, where the page can. */
   openChild?: (subagentId: string) => void
+  /** The child whose conversation the page shows now, which needs no way to open it. */
+  shownChild?: string | null
 }) {
   const seat = useRef<HTMLElement>(null)
   const [picked, setPicked] = useState<RequestId | null>(null)
@@ -76,7 +79,7 @@ export function AttentionSeat({
   const ask = asks[index]
   const child = askingChild(ask, items)
   const asker = child === null ? null : (subagents.find((subagent) => subagent.id === child)?.label ?? null)
-  const conversation = child !== null && subagents.some((subagent) => subagent.id === child && subagent.childSessionId !== undefined)
+  const conversation = child !== null && child !== shownChild && subagents.some((subagent) => subagent.id === child && subagent.childSessionId !== undefined)
   const Icon = ask.kind === "permission" ? HandIcon : MessageCircleQuestionIcon
   const step = (by: number) => setPicked(asks[(index + by + asks.length) % asks.length].requestId)
   return (

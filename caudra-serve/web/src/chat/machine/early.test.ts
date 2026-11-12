@@ -21,6 +21,8 @@ const SHELL = { toolName: "shell" }
 const STARTED_AT = 1_000
 const ADOPTED_AT = 5_000
 const PRINTED = "Compiling caudra\n"
+/** What the server labels a shell call while the model writes it, the first time or again. */
+const FIRST_DRAFT_LABEL = "Writing command"
 
 type Meta = Record<string, unknown>
 type ToolUpdate = Extract<SessionUpdate, { sessionUpdate: "tool_call" | "tool_call_update" }>
@@ -57,6 +59,10 @@ const resetFinished = wire("failed", { provenance: "abandoned", abandoned: { rea
 const clearedDraft = wire(null, { provenance: null, abandoned: null, outcome: null, stage: "drafting", structuredOnly: true }, "tool_call")
 const written = wire(null, { stage: null })
 const started = wire("in_progress", { stage: null })
+const stopLeft = wire("failed", { provenance: "abandoned", abandoned: { reason: "turn_ended", finished: false }, structuredOnly: true })
+const backoffLeft = wire("failed", { provenance: "abandoned", abandoned: { reason: "stream_reset", finished: false }, structuredOnly: true })
+const doneLeft = wire("completed", { provenance: "abandoned", abandoned: { reason: "turn_ended", finished: true }, structuredOnly: true })
+const newerReason = wire("completed", { provenance: "abandoned", abandoned: { reason: "a_reason_from_a_newer_build", finished: true }, structuredOnly: true })
 const earlyAgain = wire("in_progress", { provenance: "early", abandoned: null, outcome: null, stage: null }, "tool_call_update", { title: "" })
 
 const event = (update: SessionUpdate): ChatEvent => ({ type: "update", update })
@@ -84,6 +90,7 @@ function tells(updates: readonly ToolUpdate[]): ChatStep[] {
       const call = callOf(current)
       const parts = headerOf(call)
       expect(parts.chips.length > 0).toBe(call.provenance === "early")
+      if (call.wire.outcome === "cancelled") expect(parts.tone).not.toBe("failed")
       if (SETTLED_PROVENANCE.has(before) && !clears(callFields(update, update._meta).said)) expect(call.provenance).toBe(before)
       before = call.provenance
       if (call.provenance !== "abandoned") return
@@ -132,13 +139,17 @@ const SEQUENCES: [string, ToolUpdate[]][] = [
   ["abandoned, then written again by a retry", [early, resetMidFlight, clearedDraft, written, started, completed]],
   ["abandoned, then started early again by a retry", [early, resetMidFlight, earlyAgain]],
   ["started by its whole response", [started, completed]],
+  ["cut off by a stop, then left behind as its turn ended", [early, cancelled, stopLeft]],
+  ["running when a retry backoff starts, then left behind", [early, cancelled, backoffLeft]],
+  ["done, then left behind as its turn ended", [early, completed, doneLeft]],
+  ["left behind for a reason this page does not know", [early, completed, newerReason]],
 ]
 
 const ENDINGS: Record<string, Partial<ReturnType<typeof ending>>> = {
   "adopted while it runs": { execution: "succeeded", provenance: "adopted", revised: undefined, state: STATE_LABELS.succeeded, qualifier: null },
   "adopted once it finished": { execution: "succeeded", provenance: "adopted", revised: undefined, state: STATE_LABELS.succeeded, qualifier: null },
   "adopted with revised arguments": { execution: "succeeded", provenance: "adopted", revised: true, state: STATE_LABELS.succeeded, qualifier: ARGUMENTS_CHANGED },
-  "cancelled mid-flight, then adopted": { execution: "cancelled", provenance: "adopted", state: STATE_LABELS.cancelled },
+  "cancelled mid-flight, then adopted": { execution: "cancelled", provenance: "adopted", revised: undefined, state: STATE_LABELS.cancelled, qualifier: STATE_LABELS.cancelled, tone: null },
   "abandoned mid-flight by a reset stream": { execution: "cancelled", provenance: "abandoned", abandoned: { reason: "stream_reset", finished: false }, state: PROVENANCE_LABELS.abandoned, qualifier: PROVENANCE_LABELS.abandoned, tone: null },
   "abandoned mid-flight, then its run answered": { execution: "cancelled", provenance: "abandoned", abandoned: { reason: "stream_reset", finished: false }, state: PROVENANCE_LABELS.abandoned, tone: null },
   "finished, never claimed": { execution: "succeeded", provenance: "abandoned", abandoned: { reason: "not_claimed", finished: true }, state: ABANDONED_FINISHED, qualifier: ABANDONED_FINISHED, tone: null },
@@ -147,6 +158,10 @@ const ENDINGS: Record<string, Partial<ReturnType<typeof ending>>> = {
   "abandoned, then written again by a retry": { execution: "succeeded", provenance: "ordinary", abandoned: undefined, outcome: undefined, state: STATE_LABELS.succeeded, chips: [] },
   "abandoned, then started early again by a retry": { execution: "running", provenance: "early", abandoned: undefined, outcome: undefined, chips: ["early"] },
   "started by its whole response": { execution: "succeeded", provenance: "ordinary", state: STATE_LABELS.succeeded, chips: [] },
+  "cut off by a stop, then left behind as its turn ended": { execution: "cancelled", provenance: "abandoned", abandoned: { reason: "turn_ended", finished: false }, state: PROVENANCE_LABELS.abandoned, tone: null },
+  "running when a retry backoff starts, then left behind": { execution: "cancelled", provenance: "abandoned", abandoned: { reason: "stream_reset", finished: false }, state: PROVENANCE_LABELS.abandoned, tone: null },
+  "done, then left behind as its turn ended": { execution: "succeeded", provenance: "abandoned", abandoned: { reason: "turn_ended", finished: true }, state: ABANDONED_FINISHED, tone: null },
+  "left behind for a reason this page does not know": { execution: "succeeded", provenance: "abandoned", abandoned: { reason: "other", finished: true }, state: ABANDONED_FINISHED },
 }
 
 describe("an early call, told update by update in every order the wire can give", () => {
@@ -314,11 +329,12 @@ describe("the recorded early turn", () => {
     })
   })
 
-  test("a call the retry writes again reads, while it is written, as a call written the first time", () => {
+  test("a call the retry writes again reads, while it is written, as the server labels a first draft", () => {
     const drafting = chatStory(given(), ...turnStarts(), ...recorded("transcript.jsonl", false, ORDINARY_DRAFTED))
     const [again, first] = [callOf(drafting, "call-abandoned"), callOf(drafting, "call-ordinary")].map(headerOf)
 
     expect(again.execution).toBe("drafting")
+    expect(again.verb).toBe(FIRST_DRAFT_LABEL)
     expect({ verb: again.verb, qualifier: again.qualifier }).toEqual({ verb: first.verb, qualifier: first.qualifier })
   })
 

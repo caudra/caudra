@@ -157,3 +157,14 @@ describe("a parent's children", () => {
     expect(failed.childConversations).toEqual({})
   })
 })
+
+describe("a child's prefill", () => {
+  const frame: ChatEvent = { type: "child", subagentId: CHILD, event: { type: "prefill", progress: { processed: 1_000, total: 4_000, cache: 0 }, at: NOW } }
+
+  test.each<[string, ChatEvent[], boolean]>([
+    ["a frame keeps its own key", [frame], true],
+    ["a reload after a frame in the same batch starts without it", [frame, { type: "reset" }], false],
+  ])("%s", (_name, events, kept) => {
+    expect(Object.hasOwn(after(events).childPrefill, CHILD)).toBe(kept)
+  })
+})

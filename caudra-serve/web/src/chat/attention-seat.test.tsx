@@ -46,7 +46,7 @@ afterEach(() => {
 })
 
 /** The seat over `asks` beside a composer holding a draft, and every answer it gave. */
-function seat(asks: Ask[], items: Transcript["entities"] = {}, subagents: Subagent[] = [SUBAGENT]) {
+function seat(asks: Ask[], items: Transcript["entities"] = {}, subagents: Subagent[] = [SUBAGENT], shownChild: string | null = null) {
   const answers: [RequestId, AskAnswer][] = []
   const opened: string[] = []
   const container = document.createElement("div")
@@ -55,7 +55,7 @@ function seat(asks: Ask[], items: Transcript["entities"] = {}, subagents: Subage
   document.body.append(composer, container)
   const root = createRoot(container)
   mounted.push(root)
-  act(() => root.render(<AttentionSeat asks={asks} subagents={subagents} items={items} answer={(id, answer) => void answers.push([id, answer])} openChild={(id) => void opened.push(id)} />))
+  act(() => root.render(<AttentionSeat asks={asks} subagents={subagents} items={items} answer={(id, answer) => void answers.push([id, answer])} openChild={(id) => void opened.push(id)} shownChild={shownChild} />))
   const shown = () => container.querySelector<HTMLElement>("[data-shown=true]")!
   const press = (target: Element, key: string) => act(() => void target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true })))
   const openLink = () => [...container.querySelectorAll<HTMLElement>("button")].find((button) => button.textContent === OPEN_CONVERSATION)
@@ -167,6 +167,17 @@ describe("the attention seat", () => {
     expect(shown().querySelector('[data-testid="permission-card"]')).not.toBeNull()
     expect(container.querySelector(".attention-asker")).toBeNull()
     expect(openLink()).toBeUndefined()
+  })
+
+  test.each<[string, string | null, boolean]>([
+    ["the parent's", null, true],
+    ["another child's", "another-child", true],
+    ["the asking child's own", SUBAGENT.id, false],
+  ])("a child's ask offers its conversation from %s view only if it is not the one shown", (_name, shownChild, offered) => {
+    const { container, openLink } = seat([{ ...form, childSessionId: CHILD_SESSION }], {}, [STREAMING_SUBAGENT], shownChild)
+
+    expect(container.textContent).toContain(askedBy(SUBAGENT.label))
+    expect(openLink() !== undefined).toBe(offered)
   })
 
   test("a child that streams no conversation of its own gets its name and no link", () => {

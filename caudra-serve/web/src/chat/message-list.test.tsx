@@ -5,6 +5,7 @@ import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { ChatPane } from "@/chat/chat-pane"
+import { JUMP_TO_LATEST as JUMP } from "@/chat/follow"
 import { MessageList } from "@/chat/message-list"
 import { ARGUMENTS_CHANGED } from "@/chat/tools/model"
 import { ALL_ABANDONED } from "@/chat/tools/summary"
@@ -17,7 +18,6 @@ import { liveTranscript } from "@/test/transcript"
 const SESSION = "s1"
 const DIR = "/proj"
 const BURST = 40
-const JUMP = "Jump to latest"
 const SPACE_LEFT_PX = 120
 const VIEW_TOP_PX = 100
 const MORE_THAN_A_VIEW = 80

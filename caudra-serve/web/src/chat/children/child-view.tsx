@@ -11,6 +11,7 @@ import { TASK_CONTROL_FEATURES, TaskControls } from "@/controls/task-controls"
 import { useSmallScreen } from "@/hooks/use-mobile"
 import { Guide } from "@/orchestration/guide"
 import type { GuideTarget } from "@/orchestration/model"
+import { PrefillMeter } from "@/status/prefill"
 import { sessionFeatures, useApp } from "@/store"
 
 import { ChildFacts, ChildTime, ChildUsage, OPENS_CHILD, StandingIcons } from "./delegation-card"
@@ -84,6 +85,26 @@ export function ChildComposer({ sessionId, subagent, ready }: { sessionId: strin
           {error}
         </p>
       )}
+    </div>
+  )
+}
+
+/** What the child's provider has read of its prompt, on a row of its own
+ * over the composer that keeps its height while empty, as the parent's strip
+ * does, so nothing moves or hides as the bar comes and goes. */
+function ChildPrefill({ subagentId }: { subagentId: string }) {
+  const progress = useParent((session) => session?.childPrefill[subagentId]?.progress ?? null)
+  const perSecond = useParent((session) => session?.childPrefill[subagentId]?.rate.perSecond ?? null)
+  return (
+    <div className="status-strip" data-testid="child-prefill">
+      <div className="status-lane chat-lane">
+        {progress !== null && (
+          <span className="status-activity" data-activity="working">
+            <span className="status-dot" aria-hidden />
+            <PrefillMeter progress={progress} perSecond={perSecond} />
+          </span>
+        )}
+      </div>
     </div>
   )
 }
@@ -214,7 +235,12 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat }: { sessio
         <MessageList key={childSessionId} transcript={transcript} sessionId={childSessionId} running={subagent?.state === "working"} />
       </ServicesContext>
       {seat !== undefined && <div className="child-bar">{seat}</div>}
-      {subagent?.state === "working" && <ChildComposer sessionId={sessionId} subagent={subagent} ready={ready} />}
+      {subagent?.state === "working" && (
+        <>
+          <ChildPrefill subagentId={subagentId} />
+          <ChildComposer sessionId={sessionId} subagent={subagent} ready={ready} />
+        </>
+      )}
     </>
   )
   const marks = { "data-mode": mode, "data-testid": "child-view", "data-child": subagentId }

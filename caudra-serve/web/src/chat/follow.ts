@@ -1,3 +1,9 @@
+/** Room between the view's top and the row the view starts at: the first row, a held prompt, a
+ * turn or a find hit. */
+export const LIST_TOP_PX = 16
+/** What takes a released view back to the end. */
+export const JUMP_TO_LATEST = "Jump to latest"
+
 /** Whether the view keeps to the transcript's end or stays where the reader put it. */
 export type FollowMode = "following" | "released"
 

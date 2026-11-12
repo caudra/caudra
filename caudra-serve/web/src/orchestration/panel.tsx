@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useState } from "react"
 
 import { BoundedText } from "@/chat/show-more"
+import type { Subagent } from "@/chat/types"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { SidebarMenu } from "@/components/ui/sidebar"
@@ -36,6 +37,7 @@ const PAGE_ENTRIES = 50
 const TEXT_STYLE = "max-h-64 overflow-auto whitespace-pre-wrap break-words text-xs"
 const INDENTS = ["pl-0", "pl-3", "pl-6", "pl-9"]
 export const OPEN_SESSION = "Open a session to inspect its tasks."
+const NO_SUBAGENTS: readonly Subagent[] = []
 const LISTED_SESSIONS = 8
 const TASKS_PANEL = "tasks"
 const TASK_REFUSAL =
@@ -238,7 +240,8 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
   const { search, setPanel } = usePanel()
   const listTasks = useApp((state) => state.listTasks)
   const revision = useApp((state) => state.orchestrationRevision[sessionId] ?? 0)
-  const session = useApp((state) => state.sessions[sessionId])
+  const subagents = useApp((state) => state.sessions[sessionId]?.subagents ?? NO_SUBAGENTS)
+  const readiness = useApp((state) => state.sessions[sessionId]?.readiness)
   const features = useApp((state) => sessionFeatures(state, sessionId))
   const load = useCallback(() => listTasks(sessionId), [listTasks, sessionId])
   const { data, error, refresh } = useRemote(load, revision)
@@ -251,20 +254,20 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
           task,
           features.includes(TRANSCRIPT_TAIL_FEATURE)
             ? undefined
-            : taskAgent(task, session?.subagents ?? []),
+            : taskAgent(task, subagents),
           cancelling
         )
       ) ?? [],
-    [data, cancelling, session?.subagents, features]
+    [data, cancelling, subagents, features]
   )
   const rows = useMemo(() => flattened(lineage(tasks)), [tasks])
   const selected = tasks.find(
     (task) => task.task_id === search.task || task.invocation_id === search.task
   )
   const workflow = data?.workflows.find((workflow) => `workflow:${workflow.run_id}` === search.task)
-  const agent = selected ? taskAgent(selected, session?.subagents ?? []) : undefined
+  const agent = selected ? taskAgent(selected, subagents) : undefined
   const select = (task?: string) => setPanel("tasks", { task })
-  const readOnly = session?.readiness !== "ready"
+  const readOnly = readiness !== "ready"
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-testid="orchestration-panel">
       <header className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1">
@@ -418,7 +421,7 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
             )}
             <ol className="flex min-w-0 flex-col gap-2" aria-label="Task lineage">
               {rows.slice(0, shown).map(({ node, depth }) => {
-                const agent = taskAgent(node.task, session?.subagents ?? [])
+                const agent = taskAgent(node.task, subagents)
                 return (
                   <li
                     key={node.task.invocation_id}

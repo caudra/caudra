@@ -143,7 +143,7 @@ export const toolOutputSchema = z.union([
   z.strictObject({ TodoList: z.array(todoItemSchema) }),
   z.strictObject({ Answers: z.union([z.array(answer), z.strictObject({ answers: z.array(answer), note: z.string() })]) }),
   z.strictObject({ WriteCode: z.strictObject({ path: z.string(), byte_count: count, lines: strings }) }),
-  z.strictObject({ Patch: z.strictObject({ files: z.array(patchedFileSchema) }) }),
+  z.strictObject({ Patch: z.strictObject({ files: z.array(patchedFileSchema), applied: z.boolean().optional() }) }),
   z.strictObject({ GrepResult: z.strictObject({ entries: z.array(z.strictObject({ path: z.string(), groups: z.array(z.strictObject({ lines: z.array(z.strictObject({ line_nr: count, text: z.string(), is_match: z.boolean() })) })) })), capped: z.strictObject({ files_scanned: count, files_listed: count }).optional() }) }),
   z.strictObject({ Index: indexOutput }), z.strictObject({ Memory: memoryOutput }),
   z.strictObject({ Skill: z.strictObject({ location: z.string(), body: z.string() }) }),
@@ -172,7 +172,7 @@ export const cardHintsSchema = z.strictObject({
 export const toolStageSchema = z.enum(["drafting", "awaitingApproval"])
 export const toolOutcomeSchema = z.enum(["cancelled", "timeout", "denied", "not_found", "invalid_input", "other"])
 /** Why a run was left behind. A reason this page does not know reads as `other`. */
-const abandonReasonSchema = z.enum(["stream_reset", "not_claimed", "other"])
+const abandonReasonSchema = z.enum(["stream_reset", "not_claimed", "turn_ended", "other"])
 const abandonedSchema = z.object({ reason: abandonReasonSchema.catch("other"), finished: z.boolean() })
 export const toolPreviewSchema = z.strictObject({
   preview: z.string().nullable(), size: z.string().nullable(), body: z.string().nullable(),
@@ -220,7 +220,11 @@ export const structuredEventSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("tool_pending"), id: z.string(), name: z.string() }),
   z.strictObject({ type: z.literal("batch_progress"), id: z.string(), index: count, entry: batchEntrySchema }),
   z.strictObject({ type: z.literal("code_progress"), id: z.string(), index: count, call: codeCallSchema }),
+  z.strictObject({ type: z.literal("prompt_progress"), processed: count, total: count, cache: count }),
+  z.strictObject({ type: z.literal("retry"), attempt: count, message: z.string(), delay_ms: count }),
 ])
+/** Events the chat reads that the session's controls read too. */
+export const RUNTIME_SHARED: ReadonlySet<string> = new Set(["retry"])
 export const structuredEventNotificationSchema = z.strictObject({
   sessionId: z.string(), runId: count.nullable(), eventId: z.string().optional(), event: z.union([structuredEventSchema, deferredOutputSchema]),
 })

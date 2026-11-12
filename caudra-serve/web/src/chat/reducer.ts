@@ -4,6 +4,7 @@ import { omittedCount } from "@/acp/meta"
 import { attribution, type Attribution, type StructuredEvent, type StructuredNotification } from "@/acp/structured"
 import { executionOf, isOpen } from "@/chat/calls"
 import { applyTool, callFields, defined, draftOf, markOpen, mint, notice, put, settled, tool, type Draft } from "@/chat/draft"
+import { NO_PREFILL, prefillAfter } from "@/chat/prefill"
 import { addUsage, lastKey, lastTurn, NO_TURNS, NO_USAGE, transcriptKeys, turnKeys, turnsBefore, turnUsage, type UsageTotals } from "@/chat/turns"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { mediaKey, promptMedia, type MediaItem } from "@/media/model"
@@ -52,6 +53,8 @@ export function emptySession(id: string, cwd: string | null, node: NodeId = SELF
     childConversations: {},
     delegations: {},
     childTier: null,
+    prefill: NO_PREFILL,
+    childPrefill: {},
   }
 }
 
@@ -284,8 +287,15 @@ function thoughtsOf(draft: Draft, messageId: string): MessageItem[] {
   return []
 }
 
+/** Whether `event` ends a turn other than the one under way. */
+function endsAnother(session: ChatSession, event: ChatEvent): boolean {
+  return event.type === "turn-ended" && session.turn !== null && event.promptId !== null && session.turn.promptId !== event.promptId
+}
+
 function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
   const { session } = draft
+  if (endsAnother(session, event)) return
+  session.prefill = prefillAfter(session.prefill, event)
   switch (event.type) {
     case "background-task": {
       const key = `task:${event.report.taskId}`
@@ -372,9 +382,6 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
       markOpen(draft, (item) => item.call.execution === "cancelling", (run) => ({ ...run, execution: executionOf(run.wire) }))
       return
     case "turn-ended": {
-      if (session.turn !== null && event.promptId !== null && session.turn.promptId !== event.promptId) {
-        return
-      }
       session.turn = null
       for (const ask of session.asks) {
         const item = draft.entities[`ask:${ask.requestId}`]
