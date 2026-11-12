@@ -329,7 +329,23 @@
     { "kind": "queue_editing", "id": 7 },
     { "kind": "failed", "message": "it failed" },
     { "kind": "refused", "message": "prompt is resolved by the host" },
-    { "kind": "duplicate", "op": 1 }
+    { "kind": "duplicate", "op": 1 },
+    { "kind": "invalid", "error": { "type": "title_too_long" } }
+  ],
+  "WireInvalid": [
+    { "type": "title_ended" },
+    { "type": "title_unstored" },
+    { "type": "title_too_long" },
+    { "type": "guide_empty" },
+    { "type": "guide_too_large" },
+    { "type": "guide_unknown_task", "task": "task-1" },
+    { "type": "guide_refused", "message": "the task settled" },
+    { "type": "rewind_unknown_prompt", "prompt": "CGw4ifARhGjBNex5waXix" },
+    { "type": "rewind_no_prompt" },
+    { "type": "rewind_prompts_waiting" },
+    { "type": "rewind_busy" },
+    { "type": "rewind_ended" },
+    { "type": "rewind_unstored" }
   ],
   "WireTaskTarget": [
     { "task_id": "task-1", "invocation_id": "i", "generation": 2 }

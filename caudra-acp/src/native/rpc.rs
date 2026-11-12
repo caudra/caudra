@@ -12,6 +12,7 @@
 use std::ops::Range;
 use std::path::PathBuf;
 
+use caudra_agent::headless::{GuideError, RewindError, TitleError};
 use caudra_agent::native::{
     Project, WireBoundPrefix, WireContextSnapshot, WireLarge, WireMessage, WireSelectedMode,
     WireShellOutput, WireSubagentHistory, WireTaskPage, WireTranscriptChunk, WireTranscriptRef,
@@ -1318,10 +1319,64 @@ pub enum WireControlError {
     /// The request reused an id the host already took, so it did not run again.
     #[error("operation {} was already taken", op.0)]
     Duplicate { op: OperationId },
+    /// A refusal whose kind the front end acts on, as the session's own typed error names it.
+    #[error("{}", ControlError::from(error.clone()))]
+    Invalid { error: WireInvalid },
+}
+
+/// The typed refusals of a title, guidance or rewind, but for the ones that carry an error of
+/// storage or history, which reach the front end as their text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
+pub enum WireInvalid {
+    TitleEnded,
+    TitleUnstored,
+    TitleTooLong,
+    GuideEmpty,
+    GuideTooLarge,
+    GuideUnknownTask { task: String },
+    GuideRefused { message: String },
+    RewindUnknownPrompt { prompt: CaudraId },
+    RewindNoPrompt,
+    RewindPromptsWaiting,
+    RewindBusy,
+    RewindEnded,
+    RewindUnstored,
+}
+
+impl WireInvalid {
+    fn of(error: &ControlError) -> Option<Self> {
+        Some(match error {
+            ControlError::Title(TitleError::Ended) => Self::TitleEnded,
+            ControlError::Title(TitleError::Unstored) => Self::TitleUnstored,
+            ControlError::Title(TitleError::TooLong) => Self::TitleTooLong,
+            ControlError::Guide(GuideError::Empty) => Self::GuideEmpty,
+            ControlError::Guide(GuideError::TooLarge) => Self::GuideTooLarge,
+            ControlError::Guide(GuideError::UnknownTask(task)) => {
+                Self::GuideUnknownTask { task: task.clone() }
+            }
+            ControlError::Guide(GuideError::Refused(message)) => Self::GuideRefused {
+                message: message.clone(),
+            },
+            ControlError::Rewind(RewindError::UnknownPrompt(prompt)) => {
+                Self::RewindUnknownPrompt { prompt: *prompt }
+            }
+            ControlError::Rewind(RewindError::NoPrompt) => Self::RewindNoPrompt,
+            ControlError::Rewind(RewindError::PromptsWaiting) => Self::RewindPromptsWaiting,
+            ControlError::Rewind(RewindError::Busy) => Self::RewindBusy,
+            ControlError::Rewind(RewindError::Ended) => Self::RewindEnded,
+            ControlError::Rewind(RewindError::Unstored) => Self::RewindUnstored,
+            _ => return None,
+        })
+    }
 }
 
 impl From<ControlError> for WireControlError {
     fn from(error: ControlError) -> Self {
+        if let Some(error) = WireInvalid::of(&error) {
+            return Self::Invalid { error };
+        }
         match error {
             ControlError::Closed => Self::Closed,
             ControlError::Unsupported(capability) => Self::Unsupported {

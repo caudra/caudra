@@ -16,10 +16,11 @@ use super::channel::WireChannelFrame;
 use super::rpc::{
     WireAgentCommand, WireAsideAdmission, WireAsideKind, WireAsideRefusal, WireAutomationSignal,
     WireAutopilotRequest, WireCancelOutcome, WireChunk, WireControlError, WireDocument,
-    WireGoalAdmission, WireHold, WireMcpCommand, WireOperation, WireOperationStatus, WireOutcome,
-    WirePermissionAnswer, WireQuery, WireQueryAnswer, WireQueueOutcome, WireQueueRefusal, WireRead,
-    WireReply, WireRequest, WireRestoreMode, WireRestoreOutcome, WireRestoreRefusal, WireRowGrant,
-    WireTaskGuideState, WireTaskOperation, WireTaskSwitched, WireTaskTarget, WireTransition,
+    WireGoalAdmission, WireHold, WireInvalid, WireMcpCommand, WireOperation, WireOperationStatus,
+    WireOutcome, WirePermissionAnswer, WireQuery, WireQueryAnswer, WireQueueOutcome,
+    WireQueueRefusal, WireRead, WireReply, WireRequest, WireRestoreMode, WireRestoreOutcome,
+    WireRestoreRefusal, WireRowGrant, WireTaskGuideState, WireTaskOperation, WireTaskSwitched,
+    WireTaskTarget, WireTransition,
 };
 
 const FROZEN: &str = include_str!("wire-v1.json");
@@ -81,6 +82,7 @@ fn the_frozen_samples_are_this_versions() {
 #[test_case(every_variant::<WireOperation>, "WireOperation" ; "wire_operation")]
 #[test_case(every_variant::<WireOutcome>, "WireOutcome" ; "wire_outcome")]
 #[test_case(every_variant::<WireControlError>, "WireControlError" ; "wire_control_error")]
+#[test_case(every_variant::<WireInvalid>, "WireInvalid" ; "wire_invalid")]
 #[test_case(every_variant::<WireRead>, "WireRead" ; "wire_read")]
 #[test_case(every_variant::<WireChunk>, "WireChunk" ; "wire_chunk")]
 #[test_case(every_variant::<WireHold>, "WireHold" ; "wire_hold")]
