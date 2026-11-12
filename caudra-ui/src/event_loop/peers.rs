@@ -93,6 +93,8 @@ const RELEASE_NOW: &str =
 const RELEASE_ABANDONED: &str = "The move to the server gave up, so this session stays open here.";
 const TAKEN_OVER: &str = "Moved to the web server:";
 const RELEASE_KEPT: &str = "This session stays open here, as the move to the server was refused:";
+pub(super) const RELEASE_JOINED: &str =
+    "The session already runs on the server, so this terminal has nothing to move";
 pub(super) const RELEASE_TRANSITION: &str =
     "A sandbox transfer or workspace change is under way in this terminal";
 const RELEASE_WRITER_GONE: &str = "The session store stopped before the session was saved";
@@ -1968,6 +1970,11 @@ impl EventLoop<'_> {
             request.refuse(UNKNOWN_SESSION.into());
             return;
         };
+        if !self.sessions[index].app.runtime_in_process {
+            self.sessions[index].peer_notice(format!("{RELEASE_KEPT} {RELEASE_JOINED}"));
+            request.refuse(RELEASE_JOINED.into());
+            return;
+        }
         let notice = match request.when() {
             ReleaseWhen::Idle => RELEASE_WAITS,
             ReleaseWhen::Now => RELEASE_NOW,

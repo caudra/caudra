@@ -1899,6 +1899,8 @@ mod tests {
     #[cfg(unix)]
     use crate::event_loop::WORK_NOT_RESTARTED;
     use crate::event_loop::config_reload::tests::tab_roots_only;
+    #[cfg(unix)]
+    use crate::event_loop::peers::RELEASE_JOINED;
     use crate::event_loop::restore_hold::RestoreHoldRequest;
     use crate::event_loop::root_mcp::RootMcp;
     use crate::event_loop::tests::{
@@ -4846,6 +4848,37 @@ mod tests {
             .any(|row| row.role == DisplayRole::Error && row.text.starts_with(WORK_NOT_RESTARTED));
         assert_eq!(said, joined, "{RESTART_UNSAID}");
         runtime.handles.cancel();
+    }
+
+    /// R-6TAKEOVER: a take-over moves a session that runs here to the server that asked. A
+    /// joined tab's session already runs on its host, so the take-over is refused with why, and
+    /// the tab stays open.
+    #[cfg(unix)]
+    #[test_case(false ; "in_place")]
+    #[test_case(true ; "joined")]
+    fn a_take_over_moves_only_a_session_that_runs_here(joined: bool) {
+        let (runtime, ctx) = hosted_runtime(joined);
+        let other = ctx
+            .spawn_fresh_runtime(&runtime.app.state.session, None)
+            .unwrap();
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime, other], ctx, reload);
+
+        let taken = take_over_first(&mut event_loop);
+        advance_departures(&mut event_loop);
+        let answered = within_deadline(taken.recv_async());
+
+        if joined {
+            assert_eq!(answered, Some(Ok(Err(RELEASE_JOINED.into()))));
+            assert_eq!(event_loop.sessions.len(), 2);
+        } else {
+            assert!(matches!(answered, Some(Ok(Ok(_)))), "{answered:?}");
+            assert_eq!(event_loop.sessions.len(), 1, "{NEVER_LEFT}");
+        }
+        for runtime in event_loop.sessions.drain(..) {
+            runtime.handles.cancel();
+        }
     }
 
     /// Has a removal ask the first tab's runtime to leave `REMOVED_ROOT` for `destination`, as
