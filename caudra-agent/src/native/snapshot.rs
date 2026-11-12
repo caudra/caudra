@@ -589,6 +589,7 @@ pub(crate) mod tests {
                 work: None,
                 dangling: Vec::new(),
                 resumes: false,
+                reopened: None,
             },
             tasks: None,
             workflows: None,

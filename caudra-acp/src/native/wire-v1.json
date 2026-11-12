@@ -209,6 +209,7 @@
     { "type": "task_history", "before": { "sequence": 2, "invocation_id": "first-invocation" } },
     { "type": "task_status", "id": "quiet-amber-heron" },
     { "type": "task_transcript", "invocation": "first-invocation" },
+    { "type": "interrupted_transcript", "task_id": "brave-otter" },
     { "type": "shell_output", "execution_id": "exec-1" }
   ],
   "WireQueryAnswer": [

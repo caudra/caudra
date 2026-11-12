@@ -109,7 +109,7 @@ pub use card::{
     WireCodeOutput, WireCodeProgress, WireHostedResult, WireMcpOutput, WireToolAccounting,
     WireToolDone, WireToolOutput, WireToolOutputLimits, WireToolStart,
 };
-pub use client::{CopiedReads, HeldReader, SessionCopy, StandIns};
+pub use client::{CopiedReads, CopiedReopened, HeldReader, SessionCopy, StandIns, TakenReopened};
 pub use event::{WireEnvelope, WireEvent, WireQueueConsumedItem, WireSubagentInfo};
 pub use frame::{
     DecodedFrame, NATIVE_PROTOCOL_VERSION, NativeDecoder, NativeError, WireFrame, check_version,

@@ -4,12 +4,13 @@
 //! by reference or the transcript a snapshot names, the copy reads through a [`HeldReader`]
 //! before it takes the frame.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_config::ProfileToolPolicy;
-use caudra_providers::RequestOptions;
 use caudra_providers::model::Model;
+use caudra_providers::{Message, RequestOptions};
 use caudra_storage::id::CaudraId;
 use caudra_workflow::WorkflowState;
 use futures_lite::future::Boxed;
@@ -30,6 +31,7 @@ use super::tasks::{RemoteTaskHost, RemoteTasks, WireTaskSections};
 use super::unproject::FromWire;
 use crate::autopilot::AutopilotHandle;
 use crate::headless::SessionShares;
+use crate::restart::ReopenedView;
 use crate::session::queue::queue;
 use crate::session::session_queue::SessionQueue;
 use crate::session::{
@@ -78,6 +80,24 @@ pub struct CopiedReads {
     pub tasks: Option<RemoteTasks>,
     /// The host's automations, and the events its runtime announced for the tab.
     pub automations: CopiedAutomations,
+    /// What the host's reopening found cut off, for the tab to take once.
+    pub reopened: CopiedReopened,
+}
+
+/// What the host's reopening found cut off as the copy opened on it, with the saved transcript
+/// of each interrupted task, which the tab takes once.
+#[derive(Clone, Default)]
+pub struct CopiedReopened(Arc<Mutex<Option<TakenReopened>>>);
+
+pub struct TakenReopened {
+    pub view: ReopenedView,
+    pub transcripts: HashMap<String, Arc<Vec<Message>>>,
+}
+
+impl CopiedReopened {
+    pub fn take(&self) -> Option<TakenReopened> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
 }
 
 /// A session as a front end holds it over a native channel.
@@ -210,6 +230,38 @@ impl SessionCopy {
             .tasks
             .as_ref()
             .map(|tasks| RemoteTasks::new(session, host, WireTaskSections::listed(tasks)));
+    }
+
+    /// Keeps what the host's reopening found cut off, as the snapshot the copy opened with
+    /// shows it, for the tab to take, with each interrupted task's transcript read through
+    /// `transcript`. A transcript the host no longer reads leaves its chat out.
+    pub async fn copy_reopened(
+        &self,
+        transcript: impl Fn(String) -> Boxed<Result<Option<Vec<Message>>, String>>,
+    ) -> Result<(), NativeError> {
+        let Some(view) = self.host.restored.reopened.clone() else {
+            return Ok(());
+        };
+        let view = ReopenedView::from_wire(view)?;
+        let mut transcripts = HashMap::new();
+        for chat in &view.chats {
+            match transcript(chat.task_id.clone()).await {
+                Ok(Some(messages)) => {
+                    transcripts.insert(chat.task_id.clone(), Arc::new(messages));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    warn!(task_id = %chat.task_id, %error, "an interrupted task's transcript was not read");
+                }
+            }
+        }
+        *self
+            .copied
+            .reopened
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(TakenReopened { view, transcripts });
+        Ok(())
     }
 
     /// Takes the host's tasks and shell commands as its link sent them since they last changed,

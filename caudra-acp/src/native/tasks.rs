@@ -27,6 +27,22 @@ impl HostTasks {
         Self { requests }
     }
 
+    /// The transcript an interrupted task saved before the session's reopening.
+    pub(super) fn interrupted_transcript(
+        &self,
+        task_id: String,
+    ) -> BoxFuture<'static, Result<Option<Vec<Message>>, String>> {
+        let query = self.query(WireQuery::InterruptedTranscript { task_id });
+        Box::pin(async move {
+            match query.await? {
+                (WireQueryAnswer::TaskTranscript { transcript }, reader) => {
+                    read_transcript(transcript, &reader).await.map_err(text)
+                }
+                (answer, _) => answered(answer),
+            }
+        })
+    }
+
     /// What the host answers `query`, with what it held of the answer still to read.
     fn query(
         &self,

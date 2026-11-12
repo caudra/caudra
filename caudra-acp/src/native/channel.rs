@@ -24,6 +24,7 @@ use caudra_agent::session::control::{Controller, SessionControl};
 use caudra_agent::session::events::RemoteEvent;
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::{RunCancels, SessionResourceSlot, SharedBtwPrompt, WeakRuntimes};
+use caudra_providers::Message;
 use caudra_storage::id::CaudraId;
 use flume::Receiver;
 use serde::de::DeserializeOwned;
@@ -211,7 +212,7 @@ impl NativeLink {
             queue,
             cancels,
             btw_prompt,
-            restored,
+            restored: restored.clone(),
             resources: resources.clone(),
             runtimes: runtimes.downgrade(),
             shares,
@@ -231,6 +232,7 @@ impl NativeLink {
             Arc::new(LinkChunks {
                 encoder: Arc::clone(&encoder),
                 resources,
+                restored,
             }),
         );
         let (requests, incoming) = flume::unbounded();
@@ -457,6 +459,7 @@ impl BoundarySections for JoinedSections {
 struct LinkChunks {
     encoder: Arc<NativeEncoder>,
     resources: SessionResourceSlot,
+    restored: RestoredInterruption,
 }
 
 impl ChunkSource for LinkChunks {
@@ -477,6 +480,10 @@ impl ChunkSource for LinkChunks {
 
     fn hold(&self, json: String) -> WireValueRef {
         self.encoder.hold(json)
+    }
+
+    fn interrupted_transcript(&self, task_id: &str) -> Option<Arc<Vec<Message>>> {
+        self.restored.transcript(task_id)
     }
 }
 

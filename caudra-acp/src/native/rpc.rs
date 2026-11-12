@@ -799,6 +799,11 @@ pub enum WireQuery {
     TaskTranscript {
         invocation: String,
     },
+    /// The transcript an interrupted task saved before the session's reopening, as its chat
+    /// shows it, answered as a [`WireQueryAnswer::TaskTranscript`].
+    InterruptedTranscript {
+        task_id: String,
+    },
     /// A shell command's output, live or kept, or a background shell job's live output.
     ShellOutput {
         execution_id: String,

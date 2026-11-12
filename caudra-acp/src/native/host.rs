@@ -44,6 +44,8 @@ use crate::locked;
 
 /// How many settled operations the host remembers per controller for a status check.
 const SETTLED_KEPT: usize = 256;
+/// What the session's reopening found never changes, so a read of it carries no revision.
+const REOPENED_REVISION: u64 = 0;
 /// Why a controller's spend is refused: the session counts it toward its goal and autopilot.
 pub const UNCOUNTABLE_SPEND: &str =
     "a controller's spend must cost a finite amount of zero or more";
@@ -97,6 +99,8 @@ pub trait ChunkSource: Send + Sync {
     fn tasks(&self) -> Option<BackgroundTasks>;
     /// Holds `json` for the link to read a chunk at a time.
     fn hold(&self, json: String) -> WireValueRef;
+    /// The transcript an interrupted task saved before the session's reopening.
+    fn interrupted_transcript(&self, task_id: &str) -> Option<Arc<Vec<Message>>>;
 }
 
 /// What a query reads: what the session's runtime answers, or what the link reads of the
@@ -104,6 +108,7 @@ pub trait ChunkSource: Send + Sync {
 enum HostQuery {
     Session(SessionQuery),
     Tasks(TaskRead),
+    Interrupted(String),
 }
 
 enum TaskRead {
@@ -872,6 +877,7 @@ impl HostRpc {
                     WireOutcome::from,
                 ),
                 HostQuery::Tasks(read) => self.read_tasks(read),
+                HostQuery::Interrupted(task_id) => self.read_interrupted(&task_id),
             },
             WireOperation::Read { read } => Box::pin(future::ready(Ok(WireOutcome::Chunk {
                 chunk: self.chunks.read(&read),
@@ -934,6 +940,26 @@ impl HostRpc {
                 })
             }
         })
+    }
+
+    /// The interrupted task's transcript, read from what the session's reopening found.
+    fn read_interrupted(&self, task_id: &str) -> Pending {
+        let mut transcript = wire_transcript(
+            self.chunks
+                .interrupted_transcript(task_id)
+                .map(|messages| messages.to_vec()),
+        );
+        let fitted = transcript
+            .as_mut()
+            .map(|transcript| transcript.fit(|json| self.chunks.hold(json)))
+            .transpose()
+            .map_err(|error| WireControlError::Failed {
+                message: error.to_string(),
+            });
+        Box::pin(future::ready(fitted.map(|_| WireOutcome::Query {
+            revision: REOPENED_REVISION,
+            answer: Box::new(WireQueryAnswer::TaskTranscript { transcript }),
+        })))
     }
 
     /// What `query` reads of the task runtime, read on the link and answered with the revision of
@@ -1003,6 +1029,9 @@ impl HostRpc {
             }
             WireQuery::ShellOutput { execution_id } => {
                 return Ok(HostQuery::Tasks(TaskRead::ShellOutput(execution_id)));
+            }
+            WireQuery::InterruptedTranscript { task_id } => {
+                return Ok(HostQuery::Interrupted(task_id));
             }
         }))
     }
@@ -1270,6 +1299,8 @@ mod tests {
     const GENERATION: u64 = 3;
     const CONTROLLER_LABEL: &str = "remote laptop";
     const PROMPT: &str = "rename foo to bar";
+    const INTERRUPTED_TASK: &str = "brave-otter";
+    const OTHER_TASK: &str = "quiet-heron";
     const TASK: &str = "task-1";
     const FORK_FAILED: &str = "the fork could not be written";
     const KNOWN_BUFFER: u64 = 7;
@@ -1602,6 +1633,14 @@ mod tests {
                 length: json.len(),
             }
         }
+
+        fn interrupted_transcript(&self, task_id: &str) -> Option<Arc<Vec<Message>>> {
+            (task_id == INTERRUPTED_TASK).then(|| Arc::new(interrupted_transcript()))
+        }
+    }
+
+    fn interrupted_transcript() -> Vec<Message> {
+        vec![Message::user(PROMPT.into())]
     }
 
     fn controller() -> Controller {
@@ -2482,6 +2521,31 @@ mod tests {
             );
             tasks.shutdown().await.unwrap();
         });
+    }
+
+    /// A remote tab reads an interrupted task's transcript from what the session's reopening
+    /// kept, as the host tab shows it in the task's chat.
+    #[test_case(INTERRUPTED_TASK => true ; "kept")]
+    #[test_case(OTHER_TASK => false ; "not_interrupted")]
+    fn an_interrupted_tasks_transcript_reads_what_the_reopening_kept(task_id: &str) -> bool {
+        smol::block_on(async {
+            let host = Host::new();
+            let kept = task_id == INTERRUPTED_TASK;
+            let query = WireQuery::InterruptedTranscript {
+                task_id: task_id.into(),
+            };
+
+            assert_eq!(
+                refused(&host, WireOperation::Query { query }).await,
+                Ok(WireOutcome::Query {
+                    revision: REOPENED_REVISION,
+                    answer: Box::new(WireQueryAnswer::TaskTranscript {
+                        transcript: wire_transcript(kept.then(interrupted_transcript)),
+                    }),
+                })
+            );
+            kept
+        })
     }
 
     #[test_case(HISTORY ; "history")]

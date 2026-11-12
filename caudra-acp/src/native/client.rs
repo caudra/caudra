@@ -222,7 +222,11 @@ pub async fn attach(
     }
     let events = copy.events().subscribe_envelopes();
     let session_id = events.snapshot.session_id.ok_or(NO_SESSION)?;
-    copy.serve_tasks(session_id, Arc::new(HostTasks::new(Arc::clone(&asking))));
+    let host_tasks = Arc::new(HostTasks::new(Arc::clone(&asking)));
+    copy.copy_reopened(|task_id| host_tasks.interrupted_transcript(task_id))
+        .await
+        .map_err(|error| error.to_string())?;
+    copy.serve_tasks(session_id, host_tasks);
     let StandIns {
         queue,
         btw_prompt,
