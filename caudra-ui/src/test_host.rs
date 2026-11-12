@@ -14,6 +14,8 @@ use arc_swap::ArcSwap;
 #[cfg(unix)]
 use caudra_acp::AttachedSession;
 #[cfg(unix)]
+use caudra_acp::NativeReads;
+#[cfg(unix)]
 use caudra_acp::native::{LinkControllers, NativeLink, OperationIds, attach};
 use caudra_acp::{
     AcpAccounts, AcpHost, AcpParams, AcpRuntime, AcpRuntimeGuard, Open, SharedMcp, TabAutomations,
@@ -43,7 +45,7 @@ use caudra_agent::session::control::{
 use caudra_agent::session::turn::ModelSlot;
 use caudra_agent::session::{PlanEntry, SessionResourceSlot};
 use caudra_agent::tools::{PathLocks, ToolRegistry};
-use caudra_agent::{AgentConfig, AgentEvent, Envelope, McpConfigErrors};
+use caudra_agent::{AgentConfig, AgentEvent, Envelope, McpConfigErrors, SubagentHistoryStore};
 use caudra_automation::request::{AutomationRequest, SessionSignal};
 use caudra_providers::provider::Provider;
 use caudra_providers::{CacheKey, Model, ThinkingConfig, Timeouts};
@@ -358,7 +360,7 @@ fn native_slots(
                 .await
                 .map_err(|error| error.to_string())?;
             if let Some(told) = told {
-                told.hold(slot.reads.resources.clone());
+                told.hold(&slot.reads);
             }
             let owned = slot.session.take();
             let session = slot.events.snapshot.session_id.ok_or(UNNAMED_SESSION)?;
@@ -635,16 +637,23 @@ pub(crate) struct Tab {
 /// What a test reaches the runtime of a session the host owns for a tab through, as the host
 /// does: the tab joined to it reads only what the channel carries.
 #[derive(Clone, Default)]
-struct HostedRuntime(Arc<Mutex<Option<SessionResourceSlot>>>);
+struct HostedRuntime(Arc<Mutex<Option<(SessionResourceSlot, SubagentHistoryStore)>>>);
 
 impl HostedRuntime {
     #[cfg(unix)]
-    fn hold(&self, resources: SessionResourceSlot) {
-        *locked(&self.0) = Some(resources);
+    fn hold(&self, reads: &NativeReads) {
+        *locked(&self.0) = Some((
+            reads.resources.clone(),
+            reads.shares.subagent_history.clone(),
+        ));
     }
 
     fn background(&self) -> Option<BackgroundTasks> {
-        locked(&self.0).as_ref()?.load().background.clone()
+        locked(&self.0).as_ref()?.0.load().background.clone()
+    }
+
+    fn history(&self) -> Option<SubagentHistoryStore> {
+        Some(locked(&self.0).as_ref()?.1.clone())
     }
 }
 
@@ -679,6 +688,13 @@ impl Tab {
     /// place, or the one the host runs it with for the tab.
     pub(crate) fn runtime_tasks(&self, handles: &AgentHandles) -> Option<BackgroundTasks> {
         handles.background().or_else(|| self.hosted.background())
+    }
+
+    /// Where whoever runs the session `app` shows keeps its subagents' histories.
+    pub(crate) fn runtime_history(&self, app: &App) -> Option<SubagentHistoryStore> {
+        app.subagent_history
+            .clone()
+            .or_else(|| self.hosted.history())
     }
 
     pub(crate) fn params(

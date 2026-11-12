@@ -81,7 +81,7 @@ use crate::repaint::{
 };
 use crate::test_host::{Tab, app_session, attaching, lease, opener_hosted};
 
-const NO_HISTORY_HERE: &str = "only a tab running its session in place holds its subagent history";
+const NO_HISTORY_HERE: &str = "a test reaches the subagent history of whoever runs its session";
 const PARENT: &str = "Implement the change and launch the independent audit.";
 const CHILD: &str = "Audit the implementation independently.";
 const TASK: &str = "background-audit";
@@ -281,7 +281,7 @@ fn live_app_configured(
     tab(&mut live_tab);
     let handles = live_tab.open_app(&app, config);
     handles.attach_app(&mut app);
-    let history = app.subagent_history.clone();
+    let history = live_tab.runtime_history(&app);
     (app, handles, history, received, live_tab)
 }
 
@@ -2258,8 +2258,10 @@ fn reopened_holding(
                 .unwrap();
         },
     );
-    let (work, dangling) = handles.restored.take().unwrap();
-    app.restore_interruption(work, dangling, configured, RESUME_MAX_AGE_HOURS);
+    assert!(
+        handles.restore_interruption(&mut app, configured, RESUME_MAX_AGE_HOURS),
+        "{NOTHING_CUT_OFF}"
+    );
     handles.allow_automatic_runs(&app);
     (app, handles, requests, tab)
 }
@@ -2356,16 +2358,14 @@ async fn reopened_resuming(reopened_in: ReopenedIn) -> (Box<App>, AgentHandles, 
         at_top_level(envelope) && matches!(envelope.event, AgentEvent::TextDelta { .. })
     })
     .await;
-    let (work, dangling) = handles.restored.take().unwrap();
-    app.restore_interruption(
-        work,
-        dangling,
-        ResumeInterrupted::Auto,
-        RESUME_MAX_AGE_HOURS,
+    assert!(
+        handles.restore_interruption(&mut app, ResumeInterrupted::Auto, RESUME_MAX_AGE_HOURS),
+        "{NOTHING_CUT_OFF}"
     );
     (app, handles, request, resumed, tab)
 }
 
+const NOTHING_CUT_OFF: &str = "a reopened session hands its tab what was cut off";
 const ONE_NOTICE: &str =
     "a turn the session resumed on its own shows no second interruption to continue";
 const RESUMED_TURN_UNSTOPPED: &str = "Esc stops a turn the session resumed on its own";
