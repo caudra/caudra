@@ -11,6 +11,7 @@ use caudra_acp::{NativeAttachment, TabParams};
 use caudra_agent::headless::TabRuntime;
 use caudra_agent::peers::ReleaseWhen;
 use caudra_agent::permissions::PermissionManager;
+use caudra_agent::session::control::{ControlError, ForkDraft, HostFork};
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::SessionLease;
 use caudra_storage::{EphemeralRoot, StateDir};
@@ -23,6 +24,7 @@ use crate::AppSession;
 use crate::agent::{AgentHandles, ModelSlot, RemoteAttach};
 use crate::app::App;
 use crate::components::{Action, DisplayMessage, DisplayRole};
+use crate::input_document::InputDraft;
 
 const ADDRESS_SEPARATOR: char = '/';
 pub(crate) const ATTACH_USAGE: &str = "Usage: /attach <node>/<session>";
@@ -38,6 +40,7 @@ pub(super) const NO_MOVER: &str =
     "Moving to the server needs [experimental] serve and this TUI linked to it";
 const MOVING: &str = "Moving this session to the server";
 const MOVE_FAILED: &str = "The session stays here";
+const FORK_FAILED: &str = "The host did not fork this session";
 /// Why a remote tab refuses what only the process that runs a session may do to it.
 pub(super) const RUNS_ELSEWHERE: &str = "Only the node that runs this tab's session can do that";
 
@@ -94,7 +97,23 @@ pub(super) struct Attachments {
     mover: Option<ServerMover>,
     moved_tx: Sender<Moved>,
     pub(super) moved: Receiver<Moved>,
+    forked_tx: Sender<ForkedOnHost>,
+    pub(super) forked: Receiver<ForkedOnHost>,
     leases: Option<RemoteLeases>,
+}
+
+/// A fork the host of a remote tab's session made and runs, or why it made none.
+pub(super) struct ForkedOnHost {
+    source: SessionAddress,
+    forked: Result<HostFork, ControlError>,
+}
+
+/// What a remote tab starts from beyond what its host holds: the draft a fork handed back and
+/// what the tab says once it opens.
+#[derive(Default)]
+pub(super) struct TabStart {
+    draft: Option<ForkDraft>,
+    notice: Option<String>,
 }
 
 /// A move to the server that ended: where the session runs now, or why it stayed.
@@ -118,6 +137,7 @@ pub(super) struct Attached {
     model: Arc<ArcSwap<ModelSlot>>,
     permissions: Arc<PermissionManager>,
     opened: Result<NativeAttachment, String>,
+    start: TabStart,
 }
 
 /// Whether `action` changes what only the process that runs a tab's session holds: its
@@ -141,6 +161,7 @@ impl Attachments {
     pub(super) fn new(attacher: Option<TabAttacher>, mover: Option<ServerMover>) -> Self {
         let (attached_tx, attached) = flume::unbounded();
         let (moved_tx, moved) = flume::unbounded();
+        let (forked_tx, forked) = flume::unbounded();
         Self {
             attacher,
             attached_tx,
@@ -148,6 +169,8 @@ impl Attachments {
             mover,
             moved_tx,
             moved,
+            forked_tx,
+            forked,
             leases: None,
         }
     }
@@ -221,6 +244,11 @@ impl EventLoop<'_> {
     /// Opens the session `address` names in a remote tab of its own, off the loop, or focuses
     /// the tab that shows it already. `index` is the tab that asked, which hears a refusal.
     pub(super) fn attach_session(&mut self, index: usize, address: SessionAddress) {
+        self.open_remote(index, address, TabStart::default());
+    }
+
+    /// [`Self::attach_session`], starting the tab from `start`.
+    fn open_remote(&mut self, index: usize, address: SessionAddress, start: TabStart) {
         if let Some(shown) = self.position(address.session) {
             self.focused = shown;
             return;
@@ -251,9 +279,59 @@ impl EventLoop<'_> {
                 model,
                 permissions,
                 opened,
+                start,
             });
         })
         .detach();
+    }
+
+    /// Forks the session of the remote tab at `index`, which `source` names, on its host, off
+    /// the loop. The host runs the fork too, and it opens in a remote tab of its own.
+    pub(super) fn fork_on_host(
+        &mut self,
+        index: usize,
+        source: SessionAddress,
+        item_id: Option<CaudraId>,
+    ) {
+        let Some(forking) = self.sessions[index].handles.fork_on_host(item_id) else {
+            return self.sessions[index].app.flash(RUNS_ELSEWHERE.into());
+        };
+        let forked_tx = self.ctx.attachments.forked_tx.clone();
+        info!(%source, "forking a remote tab's session on its host");
+        smol::spawn(async move {
+            let forked = forking.await;
+            let _ = forked_tx.send(ForkedOnHost { source, forked });
+        })
+        .detach();
+    }
+
+    /// Opens the fork a host made in a remote tab of its own, or says on the tab it was asked
+    /// from why the host made none.
+    pub(super) fn land_host_fork(&mut self, ForkedOnHost { source, forked }: ForkedOnHost) {
+        let index = self.position(source.session).unwrap_or(self.focused);
+        match forked {
+            Ok(HostFork {
+                session,
+                draft,
+                warning,
+            }) => {
+                let address = SessionAddress {
+                    node: source.node,
+                    session,
+                };
+                let start = TabStart {
+                    draft,
+                    notice: warning,
+                };
+                self.open_remote(index, address, start);
+            }
+            Err(error) => {
+                warn!(%source, %error, "a host did not fork a remote tab's session");
+                self.sessions[index]
+                    .app
+                    .flash(format!("{FORK_FAILED}: {error}"));
+            }
+        }
     }
 
     /// Puts the remote tab an attachment opened beside the others and focuses it, or says why
@@ -261,9 +339,12 @@ impl EventLoop<'_> {
     pub(super) fn land_attachment(&mut self, attached: Attached) {
         let address = attached.address.clone();
         match self.remote_runtime(attached) {
-            Ok((runtime, actions)) => {
+            Ok((runtime, actions, notice)) => {
                 let index = self.push_runtime(runtime);
                 self.focused = index;
+                if let Some(notice) = notice {
+                    self.sessions[index].app.flash(notice);
+                }
                 self.dispatch(index, actions);
             }
             Err(error) => {
@@ -359,8 +440,9 @@ impl EventLoop<'_> {
             model,
             permissions,
             opened,
+            start: TabStart { draft, notice },
         }: Attached,
-    ) -> Result<(SessionRuntime, Vec<Action>), String> {
+    ) -> Result<(SessionRuntime, Vec<Action>, Option<String>), String> {
         let handles: AgentHandles = attach.attached(opened?)?;
         let snapshot = handles.agent_rx.snapshot.clone();
         let cwd = snapshot
@@ -377,12 +459,28 @@ impl EventLoop<'_> {
         let mut app = self.ctx.remote_app(session, &model, permissions)?;
         handles.attach_app(&mut app);
         let actions = app.reload_after_cut(&snapshot);
+        if let Some(draft) = draft {
+            compose(&mut app, draft);
+        }
         let mcp = Arc::clone(&self.ctx.mcp);
         Ok((
             SessionRuntime::new(app, lease, handles, mcp, Some(address)),
             actions,
+            notice,
         ))
     }
+}
+
+/// Puts the prompt a fork left out in `app`'s composer, which a remote tab keeps as its own.
+fn compose(app: &mut App, ForkDraft { text, images }: ForkDraft) {
+    app.input_box.set_draft(InputDraft {
+        text,
+        paste_ranges: Vec::new(),
+    });
+    for image in images {
+        app.input_box.attach_image(image);
+    }
+    app.input_box.move_to_end();
 }
 
 #[cfg(test)]
@@ -390,8 +488,10 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
+    use caudra_acp::native::{FORK_ADOPTION_INTENT, NO_HOST_LUA};
     use caudra_acp::{AcpHost, Open, Publication};
     use caudra_agent::peers::ReleaseWhen;
+    use caudra_agent::session::control::{ForkDraft, HostFork};
     use caudra_agent::{AgentConfig, AgentMode};
     use caudra_providers::Message;
     use caudra_storage::id::CaudraId;
@@ -400,8 +500,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        ATTACH_USAGE, Attachments, DETACHED, MOVE_FAILED, NO_ATTACHER, NO_MOVER, NOT_REMOTE,
-        RUNS_ELSEWHERE, ServerMover, SessionAddress, TabAttacher,
+        ATTACH_USAGE, Attachments, DETACHED, FORK_FAILED, ForkedOnHost, MOVE_FAILED, NO_ATTACHER,
+        NO_MOVER, NOT_REMOTE, RUNS_ELSEWHERE, ServerMover, SessionAddress, TabAttacher,
     };
     use crate::agent::AgentHandles;
     use crate::app::App;
@@ -419,6 +519,8 @@ mod tests {
     const NEVER_LANDED: &str = "the remote tab never opened";
     const ELSEWHERE: &str = "/elsewhere";
     const SERVER_REFUSAL: &str = "The terminal holding this session kept it";
+    const FORK_DRAFT: &str = "the prompt the fork left out";
+    const FORK_WARNING: &str = "The plan was not copied";
 
     /// A session another process runs and shows its hubs, with what it holds so far.
     struct Hosted {
@@ -704,6 +806,61 @@ mod tests {
 
             assert_eq!(flashed(event_loop, 0).as_deref(), Some(NO_MOVER));
         });
+    }
+
+    /// A fork the host made opens in a remote tab of its own at the same node, with the draft
+    /// the fork handed back in its composer and the host's warning said on it.
+    #[test]
+    fn a_fork_the_host_made_opens_in_a_remote_tab_with_its_draft_and_warning() {
+        let hosted = Hosted::start();
+        let fork = hosted.address();
+        let source = SessionAddress {
+            node: NODE.to_owned(),
+            session: CaudraId::generate(),
+        };
+
+        with_loop(Some(hosted.attacher()), None, |event_loop| {
+            event_loop.land_host_fork(ForkedOnHost {
+                source,
+                forked: Ok(HostFork {
+                    session: fork.session,
+                    draft: Some(ForkDraft {
+                        text: FORK_DRAFT.to_owned(),
+                        images: Vec::new(),
+                    }),
+                    warning: Some(FORK_WARNING.to_owned()),
+                }),
+            });
+            drive_while(event_loop, |event_loop| event_loop.sessions.len() == 1);
+
+            assert_eq!(event_loop.focused, 1);
+            let opened = &event_loop.sessions[1];
+            assert_eq!(opened.remote.as_ref(), Some(&fork));
+            assert_eq!(opened.app.input_box.expanded_text(), FORK_DRAFT);
+            assert_eq!(flashed(event_loop, 1).as_deref(), Some(FORK_WARNING));
+        });
+        hosted.stop();
+    }
+
+    /// A remote tab forks on its host, never in this process, and a fork the host refuses
+    /// leaves the tab saying why.
+    #[test]
+    fn a_remote_tab_forks_on_its_host_and_says_why_the_host_refused() {
+        let hosted = Hosted::start();
+        let address = hosted.address();
+        let refused = format!("{FORK_FAILED}: {FORK_ADOPTION_INTENT} {NO_HOST_LUA}");
+
+        with_loop(Some(hosted.attacher()), None, |event_loop| {
+            attach(event_loop, &address);
+            event_loop.dispatch(1, vec![Action::RequestFork(None)]);
+            drive_while(event_loop, |event_loop| {
+                flashed(event_loop, 1).as_deref() != Some(refused.as_str())
+            });
+
+            assert_eq!(flashed(event_loop, 1).as_deref(), Some(refused.as_str()));
+            assert_eq!(event_loop.sessions.len(), 2);
+        });
+        hosted.stop();
     }
 
     #[test]

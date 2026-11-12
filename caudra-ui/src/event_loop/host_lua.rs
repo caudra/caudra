@@ -9,12 +9,15 @@ use flume::{Receiver, Sender};
 /// closed first.
 pub(super) const TAB_CLOSED: &str = "the tab running the session closed before the fork opened";
 
+/// Who hears the session a fork asked across a link became, once the asker can reach it.
+pub(super) type AdoptedFork = Sender<Result<CaudraId, String>>;
+
 /// A fork a controller across a link asked of the tab holding `session`, which the loop opens
 /// as it opens the tab's own.
 pub(super) struct ForkAdoption {
     pub(super) session: CaudraId,
     pub(super) fork: ForkedSession,
-    pub(super) reply: Sender<Result<CaudraId, String>>,
+    pub(super) reply: AdoptedFork,
 }
 
 /// The channel the tabs' Lua hands forks asked across a link back to the loop on.

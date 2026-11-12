@@ -815,6 +815,16 @@ pub struct ForkedSession {
     pub warning: Option<String>,
 }
 
+/// A fork the host of a session that runs in another process made of it and runs itself:
+/// the session it became there, and what its tab starts from.
+pub struct HostFork {
+    pub session: CaudraId,
+    pub draft: Option<ForkDraft>,
+    pub warning: Option<String>,
+}
+
+pub type HostForking = Pin<Box<dyn Future<Output = Result<HostFork, ControlError>> + Send>>;
+
 /// The session a fork becomes when its caller names it, under the lease the
 /// caller holds for it. `place`, when given, is where the fork runs instead
 /// of where its source does: the directory and the workspace bound there.
@@ -1347,6 +1357,11 @@ impl SessionRequest {
 pub trait SessionControl: RunControl + TaskControl + WorkflowControl + AutomationControl {
     fn capabilities(&self) -> ControlCapabilities;
     fn request(&self, request: SessionRequest) -> Result<(), ControlError>;
+    /// Forks the session on the host that runs it in another process, which runs the fork
+    /// too. `None` for a session that runs in this process, where the tab forks it itself.
+    fn fork_on_host(&self, _item_id: Option<CaudraId>) -> Option<HostForking> {
+        None
+    }
 }
 
 #[derive(Clone)]

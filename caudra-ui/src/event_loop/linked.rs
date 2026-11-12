@@ -10,6 +10,7 @@ use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::SessionLease;
 use flume::{Receiver, Sender, TryRecvError};
 
+use super::host_lua::AdoptedFork;
 use super::{EventLoop, OpenThen, SessionRuntime, SpawnCtx, install_fork_draft};
 use crate::SessionTab;
 use crate::agent::ModelSlot;
@@ -447,6 +448,33 @@ impl EventLoop<'_> {
         self.publish_linked_tab(runtime, fork.answer)
     }
 
+    /// Puts the tab of a fork a controller across a link asked for beside the others. `adopted`
+    /// hears its session once the hubs can reach it, or at once when they never will.
+    pub(super) fn place_adopted_fork(
+        &mut self,
+        mut runtime: SessionRuntime,
+        adopted: AdoptedFork,
+    ) -> usize {
+        match &self.linked {
+            Some(linked) if !runtime.lease.is_private() => {
+                let (answer, answered) = flume::bounded(1);
+                runtime.publish(linked, Some(answer));
+                smol::spawn(async move {
+                    let published = answered
+                        .recv_async()
+                        .await
+                        .unwrap_or_else(|_| Err(NewSessionError::Failed(STOPPED.to_owned())));
+                    let _ = adopted.send(published.map_err(|error| error.to_string()));
+                })
+                .detach();
+            }
+            _ => {
+                let _ = adopted.send(Ok(runtime.id()));
+            }
+        }
+        self.push_runtime(runtime)
+    }
+
     /// Puts the tab a linked hub asked for beside the others and publishes its session, which
     /// `answer` hears once it did.
     fn publish_linked_tab(
@@ -574,10 +602,13 @@ pub(super) mod tests {
         TabRequest,
     };
     use crate::components::Action;
+    use crate::event_loop::config_reload::tests::tab_roots_only;
+    use crate::event_loop::host_lua::ForkAdoption;
     use crate::event_loop::tests::{
-        Landed, forked, idle_runtime_configured, idle_runtime_with_context,
+        Landed, drive_while, forked, idle_runtime_configured, idle_runtime_with_context,
+        quiet_event_loop, undrawn_terminal,
     };
-    use crate::event_loop::{EventLoop, SessionAddress, SessionRuntime, SpawnCtx};
+    use crate::event_loop::{EventLoop, SessionAddress, SessionRuntime, SpawnCtx, Wake};
     use crate::loading_screen::LoadProgress;
     use crate::test_host;
     use crate::{AppSession, SessionTab};
@@ -588,6 +619,8 @@ pub(super) mod tests {
     const UNANSWERED: &str = "the tab a hub asked for was never published";
     const NEVER_CAME: &str = "what the test waited for never came";
     const STILL_RUNNING: &str = "the test's host outlived the test";
+    const ANSWERED_BEFORE_SERVED: &str = "the fork answered before its tab opened";
+    const OPEN_REFUSED: &str = "the host refused to open the fork";
     const REMOTE_NODE: &str = "another-node";
 
     fn new_session(ctx: &SpawnCtx, cap: PermissionMode) -> NewSession {
@@ -687,6 +720,75 @@ pub(super) mod tests {
             }
             smol::block_on(Served::stop(host));
         })
+    }
+
+    /// Where the tab of a fork asked across a link opens.
+    enum ForkTab {
+        Served,
+        Elsewhere,
+        Nowhere,
+    }
+
+    /// A fork a controller across a link asks of a linked tab answers once the hubs serve its
+    /// tab, so the controller can open it at once, and one they never serve answers why.
+    #[test_case(ForkTab::Served; "served")]
+    #[test_case(ForkTab::Elsewhere; "never_served")]
+    #[test_case(ForkTab::Nowhere; "never_opened")]
+    fn a_fork_asked_across_a_link_answers_once_the_hubs_serve_it(tab: ForkTab) {
+        let (runtime, mut ctx) = idle_runtime_with_context();
+        let served = Served::on(&mut ctx);
+        let model = ctx.model_slot.load().model.clone();
+        match tab {
+            ForkTab::Served => {}
+            ForkTab::Elsewhere => {
+                ctx.opener = test_host::opener(ctx.storage.clone(), model.clone());
+            }
+            ForkTab::Nowhere => {
+                ctx.opener = Arc::new(|_, _| Box::pin(async { Err(OPEN_REFUSED.to_owned()) }));
+            }
+        }
+        let cwd = runtime.app.state.session.cwd.clone();
+        let stored = AppSession::new(&model.spec(), &cwd);
+        let id = stored.id;
+        ctx.storage_writer.save_sync(Arc::new(stored)).unwrap();
+        let reload = tab_roots_only(Path::new(&cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        event_loop.linked = Some(served.linked);
+        let (reply, replied) = flume::bounded(1);
+        let adoption = ForkAdoption {
+            session: event_loop.sessions[0].id(),
+            fork: forked(&event_loop, id),
+            reply,
+        };
+
+        event_loop
+            .handle_wake(Wake::ForkAdoption(Box::new(adoption)))
+            .unwrap();
+        if !matches!(tab, ForkTab::Nowhere) {
+            assert!(replied.is_empty(), "{ANSWERED_BEFORE_SERVED}");
+        }
+        drive_while(&mut event_loop, |_| replied.is_empty());
+
+        let answered = replied.recv().unwrap();
+        let hosted = smol::block_on(served.host.sessions());
+        match tab {
+            ForkTab::Served => {
+                assert_eq!(answered, Ok(id));
+                assert!(hosted.iter().any(|open| open.id == id), "{UNANSWERED}");
+            }
+            ForkTab::Elsewhere => {
+                assert_eq!(answered, Err(PublishError::NotHosted.to_string()));
+            }
+            ForkTab::Nowhere => {
+                let refused = answered.unwrap_err();
+                assert!(refused.contains(OPEN_REFUSED), "{refused}");
+            }
+        }
+        for runtime in &mut event_loop.sessions {
+            runtime.link.registration = None;
+        }
+        smol::block_on(Served::stop(served.host));
     }
 
     /// Waits for the tab's publication, which `sync_link` already holds when the

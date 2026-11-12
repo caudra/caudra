@@ -35,12 +35,12 @@ mod tab_saves;
 mod vacate_hook;
 mod worktree_removal;
 
-use attach::{Attached, Attachments, Moved, RUNS_ELSEWHERE, runs_in_process};
+use attach::{Attached, Attachments, ForkedOnHost, Moved, RUNS_ELSEWHERE, runs_in_process};
 pub use attach::{ServerMover, SessionAddress, TabAttacher};
 pub use config_reload::SettingsReloader;
 use config_reload::{ConfigChange, ConfigReload, PERMISSIONS_FAILED_CLOSED, PERMISSIONS_FILE};
 use fork_tab::ForkLaunch;
-use host_lua::{ForkAdoption, ForkAdoptions, TAB_CLOSED, TabLua};
+use host_lua::{AdoptedFork, ForkAdoption, ForkAdoptions, TAB_CLOSED, TabLua};
 pub use linked::{LinkCommand, LinkControl, LinkedTabs, TabHandoff};
 use linked::{LinkedFork, TabLink, TabRequest};
 use replies::{PendingReplies, TabReply, flash_refusal};
@@ -2202,10 +2202,12 @@ struct PendingOpen {
 enum OpenThen {
     /// A stored session brought up for focus.
     Focus(OpenTiming),
-    /// A fork from tab `source`, with what it tells the new tab.
+    /// A fork from tab `source`, with what it tells the new tab and, for a controller across
+    /// a link, who hears once it can reach it.
     Fork {
         source: CaudraId,
         notice: Option<String>,
+        adopted: Option<AdoptedFork>,
     },
     /// A busy tab's `/new`, then the actions that followed it.
     Fresh { source: CaudraId, rest: Vec<Action> },
@@ -2590,6 +2592,7 @@ enum Wake {
     Resumed(Box<Resumed>),
     Attached(Box<Attached>),
     Moved(Moved),
+    ForkedOnHost(Box<ForkedOnHost>),
     Stepped(usize, Box<Landed>),
     Retitled(Retitled),
     Caveats(AutopilotCaveats),
@@ -3404,6 +3407,9 @@ impl<'t> EventLoop<'t> {
                 res.ok().map(|attached| Wake::Attached(Box::new(attached)))
             });
             sel = sel.recv(&self.ctx.attachments.moved, |res| res.ok().map(Wake::Moved));
+            sel = sel.recv(&self.ctx.attachments.forked, |res| {
+                res.ok().map(|forked| Wake::ForkedOnHost(Box::new(forked)))
+            });
             sel = sel.recv(&self.ctx.vacates.received, |res| res.ok().map(Wake::Vacate));
             sel = sel.recv(&self.ctx.fork_adoptions.received, |res| {
                 res.ok()
@@ -3501,6 +3507,7 @@ impl<'t> EventLoop<'t> {
             Wake::Resumed(resumed) => self.finish_open(*resumed),
             Wake::Attached(attached) => self.land_attachment(*attached),
             Wake::Moved(moved) => self.land_move(moved),
+            Wake::ForkedOnHost(forked) => self.land_host_fork(*forked),
             Wake::Stepped(index, landed) => self.land_step(index, *landed),
             Wake::Retitled(Retitled { asker, outcome }) => self.answer(asker, outcome),
             Wake::Caveats(AutopilotCaveats { id, events }) => {
@@ -4921,7 +4928,8 @@ impl<'t> EventLoop<'t> {
         self.sessions.iter().position(|rt| rt.id() == id)
     }
 
-    /// Opens a fork a controller across a link asked of a tab, as the tab opens its own.
+    /// Opens a fork a controller across a link asked of a tab, as the tab opens its own. While
+    /// the TUI is linked, the controller hears once the hubs serve the fork, so it can open it.
     fn adopt_fork(
         &mut self,
         ForkAdoption {
@@ -4934,9 +4942,69 @@ impl<'t> EventLoop<'t> {
             let _ = reply.send(Err(TAB_CLOSED.to_owned()));
             return;
         };
+        if self.linked.is_some() {
+            return self.open_fork(index, fork, Some(reply));
+        }
         let fork_id = fork.session.id;
-        self.handle_action(index, Action::ForkSession(Box::new(fork)));
+        self.open_fork(index, fork, None);
         let _ = reply.send(Ok(fork_id));
+    }
+
+    /// Opens the fork of the session at `idx` in a tab, or in the terminal host's when it has
+    /// one. A fork a controller across a link asked for tells `adopted` its session once the
+    /// controller can reach it.
+    fn open_fork(&mut self, idx: usize, forked: ForkedSession, adopted: Option<AdoptedFork>) {
+        let ForkedSession {
+            mut session,
+            lease,
+            draft,
+            warning,
+        } = forked;
+        if let Some(draft) = draft {
+            install_fork_draft(&mut session, draft);
+        }
+        let id = session.id;
+        let (tab, host_warning) = match self.fork_host(idx, &session) {
+            Some(host) => match fork_tab::open_in_host_tab(
+                host,
+                &self.ctx.storage_writer,
+                &self.ctx.storage,
+                session,
+                lease,
+            ) {
+                ForkLaunch::Elsewhere(notice) => {
+                    if let Some(message) = fork_tab::joined([Some(notice), warning]) {
+                        self.sessions[idx].app.flash(message);
+                    }
+                    caudra_otel::emit::session_started(
+                        caudra_otel::emit::START_FORK,
+                        Some(&id.to_string()),
+                    );
+                    if let Some(adopted) = adopted {
+                        let _ = adopted.send(Ok(id));
+                    }
+                    return;
+                }
+                ForkLaunch::Here(tab, host_warning) => (*tab, Some(host_warning)),
+            },
+            None => (
+                SessionTab {
+                    session,
+                    lease,
+                    link_private: false,
+                    cursor: None,
+                    stopping: None,
+                },
+                None,
+            ),
+        };
+        let loading = self.show_loading(&tab.session.title);
+        let then = OpenThen::Fork {
+            source: self.sessions[idx].id(),
+            notice: fork_tab::joined([host_warning, warning]),
+            adopted,
+        };
+        self.open_tab(tab, then, Vec::new(), loading);
     }
 
     fn remove_runtime(&mut self, idx: usize) -> SessionRuntime {
@@ -5195,6 +5263,14 @@ impl<'t> EventLoop<'t> {
     fn refuse_open(&mut self, then: OpenThen, error: String) {
         match then {
             OpenThen::Focus(_) => {}
+            OpenThen::Fork {
+                source,
+                adopted: Some(adopted),
+                ..
+            } => {
+                let _ = adopted.send(Err(error.clone()));
+                self.flash_tab(Some(source), error);
+            }
             OpenThen::Fork { source, .. }
             | OpenThen::Fresh { source, .. }
             | OpenThen::Plan { source, .. } => self.flash_tab(Some(source), error),
@@ -5225,9 +5301,14 @@ impl<'t> EventLoop<'t> {
                 );
                 self.focused = self.push_runtime(runtime);
             }
-            OpenThen::Fork { notice, .. } => {
+            OpenThen::Fork {
+                notice, adopted, ..
+            } => {
                 self.loading = loading;
-                let child = self.push_runtime(runtime);
+                let child = match adopted {
+                    Some(adopted) => self.place_adopted_fork(runtime, adopted),
+                    None => self.push_runtime(runtime),
+                };
                 if let Some(message) = notice {
                     self.sessions[child].app.flash(message);
                 }
@@ -6189,6 +6270,9 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Action::RequestFork(item_id) => {
+                if let Some(source) = self.sessions[idx].remote.clone() {
+                    return self.fork_on_host(idx, source, item_id);
+                }
                 match self.apply_own(idx, |reply| ControlRequest::Fork {
                     item_id,
                     into: None,
@@ -6198,55 +6282,7 @@ impl<'t> EventLoop<'t> {
                     Err(error) => self.sessions[idx].app.flash(error.to_string()),
                 }
             }
-            Action::ForkSession(forked) => {
-                let ForkedSession {
-                    mut session,
-                    lease,
-                    draft,
-                    warning,
-                } = *forked;
-                if let Some(draft) = draft {
-                    install_fork_draft(&mut session, draft);
-                }
-                let id = session.id;
-                let (tab, host_warning) = match self.fork_host(idx, &session) {
-                    Some(host) => match fork_tab::open_in_host_tab(
-                        host,
-                        &self.ctx.storage_writer,
-                        &self.ctx.storage,
-                        session,
-                        lease,
-                    ) {
-                        ForkLaunch::Elsewhere(notice) => {
-                            if let Some(message) = fork_tab::joined([Some(notice), warning]) {
-                                self.sessions[idx].app.flash(message);
-                            }
-                            caudra_otel::emit::session_started(
-                                caudra_otel::emit::START_FORK,
-                                Some(&id.to_string()),
-                            );
-                            return;
-                        }
-                        ForkLaunch::Here(tab, host_warning) => (*tab, Some(host_warning)),
-                    },
-                    None => (
-                        SessionTab {
-                            session,
-                            lease,
-                            link_private: false,
-                            cursor: None,
-                            stopping: None,
-                        },
-                        None,
-                    ),
-                };
-                let loading = self.show_loading(&tab.session.title);
-                let then = OpenThen::Fork {
-                    source: self.sessions[idx].id(),
-                    notice: fork_tab::joined([host_warning, warning]),
-                };
-                self.open_tab(tab, then, Vec::new(), loading);
-            }
+            Action::ForkSession(forked) => self.open_fork(idx, *forked, None),
             Action::RevertSession { source, mode } => {
                 let item_id = crate::app::source_target_id(source);
                 self.start_restore(idx, Restore::Revert { item_id, mode });

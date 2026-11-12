@@ -22,9 +22,9 @@ use caudra_agent::session::changes::ReconcileReport;
 pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
     AutomationControl, AutomationFuture, ControlError, ControlReply, Controller, ControllerHold,
-    HoldChange, QueueControl, QueueRequest, RunControl, SessionCommand, SessionControl,
-    SessionModel, Transition, TransitionReceipt, UnsupportedControl, WorkflowControl,
-    WorkflowFuture, WorkspaceRebindTarget,
+    HoldChange, HostForking, QueueControl, QueueRequest, RunControl, SessionCommand,
+    SessionControl, SessionModel, Transition, TransitionReceipt, UnsupportedControl,
+    WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
 use caudra_agent::session::peer_steward::{PeerHold, PeerSlot};
 use caudra_agent::session::scheduler::DeliveryReport;
@@ -231,6 +231,11 @@ impl AgentHandles {
             .capabilities()
             .supports(&UnsupportedControl::ClientState)
             .then(|| Arc::clone(&self.control))
+    }
+
+    /// Forks the session on the host that runs it, when that is another process.
+    pub(crate) fn fork_on_host(&self, item_id: Option<CaudraId>) -> Option<HostForking> {
+        self.control.fork_on_host(item_id)
     }
 }
 
