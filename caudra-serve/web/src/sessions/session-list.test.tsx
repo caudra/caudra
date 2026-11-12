@@ -65,6 +65,9 @@ const MIDDLE = 1
 const MAIN_GROUP = "main"
 const MENU_ITEM = '[role="menuitem"]'
 const AT: At = [60, 40]
+/** The trigger Radix gives a row once its actions loaded; the row drawn before them has none. */
+const ACTIONS_MENU_TRIGGER = '[aria-haspopup="menu"]'
+const UNLOADED_ACTIONS = "unloaded-actions"
 
 const listedIn = (id: string, cwd: string): ListedSession => ({
   id,
@@ -788,6 +791,25 @@ test.each<[string, At[], boolean]>([
     await tap(row("s2"))
     expect(open).not.toHaveBeenCalled()
   }
+})
+
+test("a finger resting on a pinned row while its actions still load opens them once they arrive", async () => {
+  jest.useFakeTimers()
+  const { store } = sessionsStore(heldAnswer, async () => onePage(NEWEST_FIRST))
+  // A module of its own, so its lazy actions have not loaded yet, as on a phone whose sidebar first opens.
+  const { SessionRow } = await import(`@/sessions/session-row?${UNLOADED_ACTIONS}`)
+  const container = mount(store, <SessionRow session={{ ...listedIn("s2", APP), pinned: true }} />)
+  const row = container.querySelector<HTMLElement>(SESSION_ROW)!
+  expect(container.querySelector(ACTIONS_MENU_TRIGGER)).toBeNull()
+
+  const finger = { target: row }
+  await hold([AT], finger)
+  expect(await loaded(container, ACTIONS_MENU_TRIGGER)).not.toBeNull()
+  await act(async () => jest.advanceTimersByTime(LONG_PRESS_MS))
+  await lift(AT, finger)
+  await act(async () => jest.runOnlyPendingTimers())
+
+  expect(document.body.querySelector('[role="menu"]')?.textContent ?? "").toContain(ARCHIVE)
 })
 
 function Title() {

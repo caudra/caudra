@@ -14,6 +14,7 @@ const SESSION = "s1"
 const MESSAGE = "m0"
 const TURNS = 2
 const PROBE = "[data-near]"
+const DIALOG_HEIGHT = 760
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -100,6 +101,21 @@ describe("near the visible timeline", () => {
     expect(container.querySelector(PROBE)?.getAttribute("data-near")).toBe("true")
     observer.report(false)
     expect(container.querySelector(PROBE)?.getAttribute("data-near")).toBe("false")
+  })
+
+  test.each<[string, "auto" | "hidden", number, boolean]>([
+    ["a dialog taller than the screen", "auto", DIALOG_HEIGHT * 2, true],
+    ["a box that scrolls only sideways", "auto", DIALOG_HEIGHT, false],
+    ["a box that clips without scrolling", "hidden", DIALOG_HEIGHT * 2, false]
+  ])("outside a timeline, %s is the root only when it scrolls the content up and down", (_, overflowY, contentHeight, scroller) => {
+    const sized = (box: HTMLDivElement | null) => {
+      if (!box) return
+      Object.defineProperty(box, "clientHeight", { value: DIALOG_HEIGHT })
+      Object.defineProperty(box, "scrollHeight", { value: contentHeight })
+    }
+    const container = mount(<div data-scroller style={{ overflowY }} ref={sized}><Probe /></div>)
+    const [observer] = FakeObserver.live
+    expect(observer.options.root).toBe(scroller ? container.querySelector("[data-scroller]") : null)
   })
 
   test("a turn's changed files load once its row comes near", () => {

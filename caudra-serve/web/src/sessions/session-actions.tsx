@@ -1,5 +1,5 @@
 import { DropdownMenu } from "radix-ui"
-import { useState, type ReactNode } from "react"
+import type { ReactNode } from "react"
 import { toast } from "sonner"
 
 import { SidebarMenuItem, useSidebar } from "@/components/ui/sidebar"
@@ -30,13 +30,16 @@ const MENU_ITEM =
 
 export default function SessionActions({
   session,
-  initiallyOpen,
+  menu,
+  setMenu,
   renaming,
   setRenaming,
   children,
 }: {
   session: ListedSession
-  initiallyOpen: boolean
+  /** Held by the row, so a press that began before these actions loaded opens them. */
+  menu: boolean
+  setMenu: (open: boolean) => void
   renaming: boolean
   setRenaming: (renaming: boolean) => void
   children: ReactNode
@@ -52,7 +55,6 @@ export default function SessionActions({
   const forkWithheld = useApp((state) => withheld(state, session.id, FORK_FEATURE))
   const blocked = busy || !reachable
   const { isMobile, setOpenMobile } = useSidebar()
-  const [menu, setMenu] = useState(initiallyOpen)
   const press = useLongPress(() => setMenu(true))
   const coarse = useCoarsePointer()
   const pins = (listed ?? []).filter((row) => row.pinned).sort(pinOrder)

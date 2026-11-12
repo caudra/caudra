@@ -157,6 +157,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
   const { isMobile, setOpenMobile } = useSidebar()
   const touch = useTouchTargets()
   const [activated, setActivated] = useState(false)
+  const [menu, setMenu] = useState(false)
   const [renaming, setRenaming] = useState(false)
   const button = useRef<HTMLButtonElement>(null)
   const renamed = useRef(false)
@@ -166,7 +167,11 @@ export function SessionRow({ session }: { session: ListedSession }) {
   }, [renaming])
   const selection = useContext(SelectionContext)
   const archive = useArchive(session)
-  const press = useLongPress(() => setActivated(true))
+  const showMenu = () => {
+    setActivated(true)
+    setMenu(true)
+  }
+  const press = useLongPress(showMenu)
   const title = session.title || session.name
   const word = stopping
     ? STOPPING
@@ -263,20 +268,20 @@ export function SessionRow({ session }: { session: ListedSession }) {
       className={HOLD_FOR_MENU}
       onContextMenu={(event) => {
         event.preventDefault()
-        setActivated(true)
+        showMenu()
       }}
     >
       <div className="flex min-w-0 items-center">
         {content}
         <ArchiveButton session={session} />
-        <ActionsTrigger title={title} onClick={() => setActivated(true)} />
+        <ActionsTrigger title={title} onClick={showMenu} />
       </div>
       <OpenSubagents id={session.id} />
     </SidebarMenuItem>
   )
   return activated || renaming || session.pinned ? (
     <Suspense fallback={plain}>
-      <SessionActions session={session} initiallyOpen={activated} renaming={renaming} setRenaming={setRenaming}>
+      <SessionActions session={session} menu={menu} setMenu={setMenu} renaming={renaming} setRenaming={setRenaming}>
         {content}
       </SessionActions>
     </Suspense>
