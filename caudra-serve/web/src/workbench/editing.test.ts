@@ -3,11 +3,12 @@ import { EditorSelection, EditorState } from "@codemirror/state"
 import { EditorView } from "@codemirror/view"
 import { undo } from "@codemirror/commands"
 
-import { editing } from "./editing"
+import { editing, reading } from "./editing"
 
 const DOC = "let name = value"
 const NAME: [number, number] = [4, 8]
 const VALUE: [number, number] = [11, 16]
+const PATH = "src/main.ts"
 
 const views: EditorView[] = []
 
@@ -20,7 +21,7 @@ function create(ranges: [number, number][]) {
   const view = new EditorView({ parent: document.body, state: EditorState.create({
     doc: DOC,
     selection: EditorSelection.create(ranges.map(([anchor, head]) => EditorSelection.range(anchor, head))),
-    extensions: editing(),
+    extensions: editing({ path: PATH }),
   }) })
   views.push(view)
   return view
@@ -55,4 +56,32 @@ test("typing at a cursor is left to the browser", () => {
   const view = create([[NAME[0], NAME[0]]])
   expect(type(view, "(").defaultPrevented).toBe(false)
   expect(view.state.sliceDoc()).toBe(DOC)
+})
+
+function show(doc: string, path = PATH) {
+  const view = new EditorView({ parent: document.body, state: EditorState.create({ doc, extensions: reading({ path }) }) })
+  views.push(view)
+  return view.contentDOM
+}
+
+test.each([
+  ["zero width space", "\u200b"], ["left-to-right mark", "\u200e"], ["right-to-left mark", "\u200f"],
+  ["left-to-right embedding", "\u202a"], ["right-to-left embedding", "\u202b"], ["pop directional formatting", "\u202c"],
+  ["left-to-right override", "\u202d"], ["right-to-left override", "\u202e"],
+  ["left-to-right isolate", "\u2066"], ["right-to-left isolate", "\u2067"], ["first strong isolate", "\u2068"], ["pop directional isolate", "\u2069"],
+  ["byte order mark", "\ufeff"],
+])("a %s is shown", (_, character) => {
+  expect(show(`a${character}b`).querySelectorAll(".cm-specialChar")).toHaveLength(1)
+})
+
+test.each([["zero width non-joiner", "\u200c"], ["zero width joiner", "\u200d"]])("a %s is left as text", (_, character) => {
+  expect(show(`a${character}b`).querySelector(".cm-specialChar")).toBeNull()
+})
+
+test.each<[string, string, number]>([
+  ["code", PATH, 1],
+  ["Markdown", "README.md", 0],
+  ["MDX", "docs/page.mdx", 0],
+])("trailing spaces in %s", (_, path, marked) => {
+  expect(show("line  \nnext", path).querySelectorAll(".cm-trailingSpace")).toHaveLength(marked)
 })

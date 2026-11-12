@@ -2,11 +2,23 @@ import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete"
 import { history, historyKeymap, indentWithTab } from "@codemirror/commands"
 import { bracketMatching, indentOnInput } from "@codemirror/language"
 import type { Extension } from "@codemirror/state"
-import { EditorView, keymap, type KeyBinding } from "@codemirror/view"
+import { EditorView, highlightSpecialChars, highlightTrailingWhitespace, keymap, type KeyBinding } from "@codemirror/view"
 
+import { indentation } from "./indentation"
 import { editorKeymap, multiCursor } from "./multi-cursor"
 
-type EditingOptions = { save?: () => void }
+/** Bidirectional embeddings and the first-strong isolate, which CodeMirror's defaults leave out.
+ * The zero-width joiners stay unmarked, because emoji and several scripts need them. */
+const HIDDEN_CHARACTERS = /[\u202a-\u202c\u2068]/
+/** Markdown ends a line with two spaces to break it. */
+const MARKDOWN = /\.(md|mdx|markdown)$/i
+
+type ReadingOptions = { path: string }
+type EditingOptions = ReadingOptions & { save?: () => void }
+
+const readingTheme = EditorView.theme({
+  ".cm-trailingSpace": { backgroundColor: "color-mix(in srgb, var(--destructive) 10%, transparent)", borderBottom: "1px dashed color-mix(in srgb, var(--destructive) 50%, transparent)" },
+})
 
 /** Replaces a selection with typed text in a transaction, because native replacement copies
  * syntax colors into inline styles the CSP blocks. Input handlers see the text first, so
@@ -23,15 +35,18 @@ export const typeOverSelection = EditorView.domEventHandlers({ beforeinput(event
 } })
 
 /** What every pane shows, read-only or not. */
-export function reading(): Extension {
-  return [bracketMatching()]
+export function reading({ path }: ReadingOptions): Extension {
+  return [
+    bracketMatching(), indentation, highlightSpecialChars({ addSpecialChars: HIDDEN_CHARACTERS }),
+    MARKDOWN.test(path) ? [] : highlightTrailingWhitespace(), readingTheme,
+  ]
 }
 
 /** What an editable pane adds to `reading`. `save` runs on Mod-s. */
-export function editing({ save }: EditingOptions = {}): Extension {
+export function editing({ path, save }: EditingOptions): Extension {
   const saveKey: KeyBinding[] = save ? [{ key: "Mod-s", run: () => { save(); return true } }] : []
   return [
-    reading(), history(), multiCursor, typeOverSelection, indentOnInput(), closeBrackets(),
+    reading({ path }), history(), multiCursor, typeOverSelection, indentOnInput(), closeBrackets(),
     keymap.of([...saveKey, ...closeBracketsKeymap, ...editorKeymap, ...historyKeymap, indentWithTab]),
   ]
 }

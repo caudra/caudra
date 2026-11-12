@@ -65,7 +65,7 @@ export default function CodeEditor(props: Props) {
         EditorView.cspNonce.of(getNonce() ?? ""), EditorState.readOnly.of(!current.current.onChange), lineNumbers(), drawSelection(), highlightActiveLine(),
         highlight.of(highlighting()), wrapSlot.of(wordWrap(wrap)), occurrences,
         EditorState.lineSeparator.of(current.current.value.includes("\r\n") ? "\r\n" : "\n"),
-        editing({ save: () => current.current.save?.() }),
+        editing({ path: props.path, save: () => current.current.save?.() }),
         EditorView.contentAttributes.of({ "aria-label": `Editor for ${props.path}`, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
         EditorView.updateListener.of(update => { if (update.docChanged) current.current.onChange?.(update.state.sliceDoc()) }),
         editorTheme, syntax.of([]), minimapSlot.of([]), compareSlot.of([]), stickyScroll, conflictMarkers,

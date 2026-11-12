@@ -68,7 +68,7 @@ function mount(parent: HTMLElement, path: string, text: string, label: string, e
       highlight.of(highlighting()), syntax.of([]), editorTheme, wrapSlot.of(wordWrap(wrap)), occurrences,
       EditorState.lineSeparator.of(text.includes("\r\n") ? "\r\n" : "\n"),
       EditorView.contentAttributes.of({ "aria-label": label, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
-      editable ? editing() : reading(),
+      editable ? editing({ path }) : reading({ path }),
       extensions,
     ],
   }) })

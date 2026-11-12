@@ -250,7 +250,7 @@ export default function DiffView(props: DiffViewProps) {
     const created = {
       old: mode === "split" && oldHost.current ? new EditorView({ parent: oldHost.current, state: EditorState.create({
         doc: withoutFinalBreak(latest.current.old),
-        extensions: [base, reading(), numbered("old", () => latest.current.excerpt), EditorState.readOnly.of(true), mirrorOccurrences(() => views.current.new), EditorView.contentAttributes.of({ "aria-label": `Before ${path}` })],
+        extensions: [base, reading({ path }), numbered("old", () => latest.current.excerpt), EditorState.readOnly.of(true), mirrorOccurrences(() => views.current.new), EditorView.contentAttributes.of({ "aria-label": `Before ${path}` })],
       }) }) : null,
       new: newHost.current ? new EditorView({ parent: newHost.current, state: EditorState.create({
         doc: shownText(latest.current.next, editable),
@@ -259,9 +259,9 @@ export default function DiffView(props: DiffViewProps) {
           EditorState.lineSeparator.of(latest.current.next.includes("\r\n") ? "\r\n" : "\n"),
           EditorView.contentAttributes.of({ "aria-label": `After ${path}`, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
           editable ? [
-            editing({ save: () => latest.current.save?.() }),
+            editing({ path, save: () => latest.current.save?.() }),
             EditorView.updateListener.of(update => { if (update.docChanged) latest.current.onChange?.(update.state.sliceDoc()) }),
-          ] : reading(),
+          ] : reading({ path }),
         ],
       }) }) : null,
     }
