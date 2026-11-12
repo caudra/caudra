@@ -8,7 +8,10 @@ const ALIASES: Record<string, string> = {
   py: "python",
   rs: "rust",
   sh: "shellscript",
-  bash: "shellscript"
+  bash: "shellscript",
+  cu: "cpp",
+  cuh: "cpp",
+  cuda: "cpp"
 }
 const highlighter = createHighlighterCore({
   engine: createJavaScriptRegexEngine(),
