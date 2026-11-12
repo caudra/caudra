@@ -194,6 +194,7 @@ button, [role="button"] { touch-action: manipulation; }
     padding-right: env(safe-area-inset-right);
   }
   [data-short-viewport] .app-shell:has(.composer textarea:focus) .chat-header { display: none; }
+  [data-short-viewport] .app-shell:has(.workbench .cm-editor.cm-focused) :is(.app-header, .bottom-bar) { display: none; }
   [data-slot="sidebar"] { padding-bottom: env(safe-area-inset-bottom); }
 }
 

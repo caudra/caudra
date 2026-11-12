@@ -141,6 +141,11 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
     const bounds = (await editor.boundingBox())!
     expect(bounds.y).toBeLessThan(500)
     expect(await editor.evaluate(element => getComputedStyle(element).fontSize)).toBe("16px")
+    const chrome = [page.getByRole("banner"), page.getByRole("navigation", { name: "Workspace", exact: true })]
+    for (const part of chrome) await expect(part, "a focused editor above the keyboard hides the header and the bottom bar").toBeHidden()
+    await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, "phone-editor-keyboard.png"), animations: "disabled" })
+    await editor.blur()
+    for (const part of chrome) await expect(part).toBeVisible()
     await page.setViewportSize({ width: 390, height: 844 })
   }
   await page.keyboard.press("Control+p")
