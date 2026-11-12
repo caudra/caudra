@@ -144,10 +144,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::LinkCommand;
 use crate::animation::live_elapsed;
 use crate::pointer;
 use crate::selection::wrap_breaks;
+use crate::{LinkCommand, SessionAddress};
 use card_decisions::CardDecision;
 use keybindings::{Bind, key};
 use modal::FooterHits;
@@ -1147,6 +1147,10 @@ pub struct PlanHandoff {
 
 pub enum Action {
     Link(LinkCommand),
+    /// Opens the session another process runs at the address in a remote tab.
+    Attach(SessionAddress),
+    /// Closes the tab when it is remote, its session running on.
+    Detach,
     SendMessage(Box<AgentInput>),
     ClearAndImplement(Box<PlanHandoff>),
     ManualExit,

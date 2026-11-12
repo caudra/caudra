@@ -27,6 +27,8 @@ A command with an Experiment entry exists only while that switch is on under `[e
 |---------|-----------|-------------|-------|------------|
 | `/link` | `[status\|on\|off\|private\|public\|pause\|resume\|<invitation>]` | Control this TUI's links, or pair with an invitation |  | `serve` |
 | `/links` |  | List this machine's paired hubs |  | `serve` |
+| `/attach` | `[address]` | Open a session another node runs in a tab |  | `serve` |
+| `/detach` |  | Close this remote tab, leaving its session running |  | `serve` |
 | `/compact` |  | Summarize and compact conversation history | Main only |  |
 | `/continue` |  | Resume an interrupted turn without adding a message | Main only |  |
 | `/new` |  | Start a new session |  |  |

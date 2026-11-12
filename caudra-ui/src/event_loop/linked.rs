@@ -289,7 +289,8 @@ impl SessionRuntime {
     }
 
     pub(super) fn sync_link(&mut self, linked: Option<&LinkedTabs>) {
-        let Some(linked) = linked.filter(|_| !self.lease.is_private()) else {
+        let Some(linked) = linked.filter(|_| !self.lease.is_private() && self.remote.is_none())
+        else {
             self.link.registration = None;
             return;
         };
@@ -576,7 +577,7 @@ pub(super) mod tests {
     use crate::event_loop::tests::{
         Landed, forked, idle_runtime_configured, idle_runtime_with_context,
     };
-    use crate::event_loop::{EventLoop, SessionRuntime, SpawnCtx};
+    use crate::event_loop::{EventLoop, SessionAddress, SessionRuntime, SpawnCtx};
     use crate::loading_screen::LoadProgress;
     use crate::test_host;
     use crate::{AppSession, SessionTab};
@@ -587,6 +588,7 @@ pub(super) mod tests {
     const UNANSWERED: &str = "the tab a hub asked for was never published";
     const NEVER_CAME: &str = "what the test waited for never came";
     const STILL_RUNNING: &str = "the test's host outlived the test";
+    const REMOTE_NODE: &str = "another-node";
 
     fn new_session(ctx: &SpawnCtx, cap: PermissionMode) -> NewSession {
         new_session_in(
@@ -1086,6 +1088,21 @@ pub(super) mod tests {
             assert!(!runtime.lease.is_private());
             assert_eq!(served.host.sessions().await.len(), 1);
             runtime.withdraw_link();
+            served.shut_down().await;
+            runtime.handles.cancel();
+        });
+    }
+
+    #[test]
+    fn a_remote_tab_is_never_published_where_it_attaches() {
+        smol::block_on(async {
+            let (mut runtime, _ctx, served) = served_runtime();
+            runtime.remote = Some(SessionAddress {
+                node: REMOTE_NODE.into(),
+                session: runtime.id(),
+            });
+            runtime.sync_link(Some(&served.linked));
+            assert!(runtime.link.registration.is_none());
             served.shut_down().await;
             runtime.handles.cancel();
         });

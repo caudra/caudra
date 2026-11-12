@@ -30,6 +30,7 @@ use caudra_storage::messages::{MAX_ATTEMPTS, MAX_BACKLOG, MAX_CONCURRENCY, WorkS
 use caudra_storage::retention::{Duration as RetentionDuration, GroupBy, KeepPolicy};
 use caudra_storage::sessions::PermissionMode;
 use caudra_storage::version::UpdateChannel;
+use caudra_ui::SessionAddress;
 
 use crate::print::OutputFormat;
 use crate::startup::Startup;
@@ -198,6 +199,10 @@ pub struct Cli {
     /// Link this TUI only to the named paired hub; repeat for more hubs. Keeps the local auto-link setting
     #[arg(long, value_name = "HUB", conflicts_with = "print")]
     pub link: Vec<String>,
+
+    /// Open the session another node runs, addressed as <node>/<session>, in a tab of its own; repeat for more. Needs [experimental] serve and a link to a hub that reaches the node
+    #[arg(long, value_name = "NODE/SESSION", conflicts_with = "print")]
+    pub attach: Vec<SessionAddress>,
 
     /// Give the initial session this cross-session messaging name instead of a generated one; a new session also takes it as its title
     #[arg(long, value_name = "NAME", value_parser = parse_handle, conflicts_with = "print")]

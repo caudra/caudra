@@ -63,6 +63,7 @@ const DROPPED: &[&str] = &[
     "autopilot",
     "session_id",
     "fork_session",
+    "attach",
     "max_turns",
     "include_partial_messages",
     "permission_prompt_tool",

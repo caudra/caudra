@@ -266,8 +266,8 @@ pub(crate) fn push_history_message(session: &mut AppSession, message: Message) {
 pub(crate) use agent::AgentCommand;
 pub use components::link_modal::{ClientsSeen, HubPhase, LinkCondition, LinkStatus, LinkedHub};
 pub use event_loop::{
-    EventLoopParams, LinkCommand, LinkControl, LinkedTabs, ModelsListed, SettingsReloader,
-    TabHandoff, TabOpener,
+    EventLoopParams, LinkCommand, LinkControl, LinkedTabs, ModelsListed, SessionAddress,
+    SettingsReloader, TabAttacher, TabHandoff, TabOpener,
 };
 
 pub struct SessionTab {
@@ -328,6 +328,8 @@ pub enum RunOutcome {
     Reload {
         tabs: Vec<SessionTab>,
         focused: usize,
+        /// The remote tabs' sessions, which the next generation attaches again.
+        attached: Vec<SessionAddress>,
     },
     /// Every session is saved and stopped so the caller can install the
     /// release from `channel`, then start it on the same sessions.
@@ -473,6 +475,7 @@ pub fn run(mut params: EventLoopParams, initial_prompt: Option<String>) -> Resul
         components::ExitRequest::Reload => RunOutcome::Reload {
             tabs: report.tabs,
             focused: report.focused,
+            attached: report.attached,
         },
         components::ExitRequest::Update(channel) => RunOutcome::Update {
             tabs: report.tabs,

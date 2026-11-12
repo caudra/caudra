@@ -467,6 +467,10 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     BuiltinCommand::new("/link", "Control this TUI's links, or pair with an invitation", Node::with(LINK_SUBS, &[Arg::text("invitation", "The hub's one-time pairing invitation", None)]))
         .requires(&[Feature::Serve]),
     BuiltinCommand::new("/links", "List this machine's paired hubs", LEAF).requires(&[Feature::Serve]),
+    BuiltinCommand::new("/attach", "Open a session another node runs in a tab", Node::args(&[Arg::text("address", "<node>/<session>", None)]))
+        .requires(&[Feature::Serve]),
+    BuiltinCommand::new("/detach", "Close this remote tab, leaving its session running", LEAF)
+        .requires(&[Feature::Serve]),
     BuiltinCommand::new("/compact", COMPACT_DESCRIPTION, LEAF).main_only(),
     BuiltinCommand::new(
         "/continue",

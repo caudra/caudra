@@ -6826,6 +6826,11 @@ impl App {
                 Err(usage) => self.flash_usage(usage),
             },
             "/links" => vec![Action::Link(LinkCommand::List)],
+            "/attach" => match cmd.args.parse() {
+                Ok(address) => vec![Action::Attach(address)],
+                Err(usage) => self.flash_usage(usage),
+            },
+            "/detach" => vec![Action::Detach],
             "/compact" => {
                 if self.status == Status::Streaming {
                     self.queue_compact();
