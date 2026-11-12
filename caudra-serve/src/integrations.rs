@@ -1310,6 +1310,7 @@ mod tests {
     const E2E_TEAM: &str = "octo/core";
     const E2E_LABEL: &str = "bug";
     const E2E_MAIN: &str = "src/main.rs";
+    const E2E_LOGO: &str = "assets/logo.png";
     const E2E_GREETING: &str = "src/greeting.rs";
     /// #8 is closed, #9 merged and reverted by #10, #11 waits on workflow
     /// approval from a fork.
@@ -2093,6 +2094,7 @@ mod tests {
             json!([
                 { "path": E2E_MAIN, "state": "unviewed" },
                 { "path": E2E_GREETING, "state": "unviewed" },
+                { "path": E2E_LOGO, "state": "unviewed" },
             ])
         );
         let numbered = |number: u64, suffix: &str| {
@@ -2603,6 +2605,7 @@ mod tests {
             json!([
                 { "path": E2E_MAIN, "state": "unviewed" },
                 { "path": E2E_GREETING, "state": "viewed" },
+                { "path": E2E_LOGO, "state": "unviewed" },
             ])
         );
         let candidates = read(&format!("{}&query=", change("/reviewer-candidates")));
@@ -2653,7 +2656,7 @@ mod tests {
                 &stats["items"][0]["deletions"],
                 &stats["items"][0]["changed_files"],
             ),
-            (&json!(6), &json!(1), &json!(2))
+            (&json!(6), &json!(1), &json!(3))
         );
 
         let references = |sigil: &str, query: &str| {
