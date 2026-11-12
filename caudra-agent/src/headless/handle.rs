@@ -423,6 +423,16 @@ impl SessionControl for InteractiveHandle {
                 })
                 .detach();
             }
+            SessionRequest::ResumeInterrupted { reply } => {
+                let restored = self.restored.clone();
+                let resuming = self
+                    .cancels
+                    .fence_task(async move { restored.resume().map_err(ControlError::Failed) });
+                smol::spawn(async move {
+                    reply.send(resuming.await);
+                })
+                .detach();
+            }
             SessionRequest::Workflow { request, reply } => {
                 let future = self.workflow_control(request);
                 smol::spawn(async move {
@@ -2617,6 +2627,27 @@ mod tests {
             reply: stop_reply,
         };
         assert_eq!(stop.capability(), kill.capability());
+    }
+
+    /// Resuming what a reopening cut off restarts tasks: a front end that cannot kill one cannot
+    /// resume them either.
+    #[test]
+    fn a_resume_of_interrupted_work_takes_the_capability_a_kill_takes() {
+        let (kill_reply, _) = ControlReply::channel();
+        let (resume_reply, _) = ControlReply::channel();
+        let kill = SessionRequest::Task {
+            target: TaskTarget {
+                task_id: CONTROL_TASK_ID.into(),
+                invocation_id: CONTROL_TASK_ID.into(),
+                generation: CONTROL_RUN_ID,
+            },
+            operation: TaskOperation::Kill,
+            reply: kill_reply,
+        };
+        let resume = SessionRequest::ResumeInterrupted {
+            reply: resume_reply,
+        };
+        assert_eq!(resume.capability(), kill.capability());
     }
 
     /// A task request asked before the session stopped, started a run or opened a boundary is

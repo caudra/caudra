@@ -12,8 +12,12 @@ use caudra_providers::{ContentBlock, HistoryItem, HistoryItemKind, Message, Role
 use caudra_storage::background::{JobKind, JobOwner};
 use caudra_storage::sessions::StoredOpenRun;
 use caudra_storage::shell_history::ShellExecutionRecord;
+use event_listener::Event;
 use serde::Serialize;
 use serde_json::Value;
+use tracing::warn;
+
+use crate::code::resume::{self, CodeResume};
 
 pub const NUDGE_OPEN: &str = "<system-reminder>\n# Resumed after interruption";
 const HEADING_DETAIL_SEPARATOR: &str = ": ";
@@ -33,6 +37,7 @@ const MAIN_CHAT: &str = "main chat";
 const BACKGROUND_WORK: &str = "background work";
 const ONE_TASK: &str = "1 task";
 const SECS_PER_HOUR: u64 = 3600;
+pub const NOTHING_AWAITS_RESUME: &str = "nothing the session found cut off waits on a resume";
 
 /// Why the previous process left work unfinished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,10 +172,18 @@ impl RestoredWork {
 /// its transcript left open.
 pub type CutOff = (RestoredWork, Vec<DanglingCall>);
 
-/// The [`CutOff`] of a reopened session, for the one reader that takes it, and the main chat's
-/// reminder, held for the session's next run.
+/// The [`CutOff`] of a reopened session, for the one reader that takes it, the main chat's
+/// reminder, held for the session's next run, and what the session's tabs show of what was cut
+/// off.
 #[derive(Clone, Default)]
-pub struct RestoredInterruption(Arc<Mutex<Restored>>);
+pub struct RestoredInterruption(Arc<Shared>);
+
+#[derive(Default)]
+struct Shared {
+    restored: Mutex<Restored>,
+    /// Notified each time a reminder is held or a tab asks the session to resume.
+    changed: Event,
+}
 
 #[derive(Default)]
 struct Restored {
@@ -178,6 +191,65 @@ struct Restored {
     reminder: Option<HeldResume>,
     /// Whether the session starts the run that resumes what was cut off on its own.
     resumes: bool,
+    reopened: Option<ReopenedWork>,
+}
+
+/// What a session's reopening found cut off, and where its resume stands.
+struct ReopenedWork {
+    interruption: Arc<Interruption>,
+    resume: ResumeState,
+}
+
+enum ResumeState {
+    Settled(Reopened),
+    /// Waits on a tab's `/continue`.
+    Awaiting,
+    /// A tab asked the session to resume it.
+    Requested,
+    /// A tab resumed it, or the session did for one.
+    Claimed,
+    /// A run started before anything resumed it.
+    Superseded,
+}
+
+/// Where the resume a tab offers stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeOffer {
+    Open,
+    /// Another tab resumed the work, or asked the session to.
+    Resumed,
+    /// A run started before anything resumed it.
+    Superseded,
+}
+
+/// What a tab does with what its session's reopening found cut off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reopened {
+    /// Nothing resumes it, so the tab says what was cut off.
+    Told,
+    /// A tab's `/continue` resumes it.
+    Awaiting,
+    /// The session resumes it. `at_once` when the run that resumes it starts with the reminder,
+    /// whose row says what resumed.
+    Resuming { at_once: bool },
+}
+
+/// Where a reopened session's resume stands, as a tab joining it shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReopenedView {
+    pub summary: String,
+    /// `None` once a tab resumed it.
+    pub reopened: Option<Reopened>,
+    /// Whether the run that resumes it starts with the reminder.
+    pub at_once: bool,
+    /// The agent tasks whose saved transcripts show as chats of their own.
+    pub chats: Vec<InterruptedJob>,
+}
+
+/// What restarts each piece of cut-off work a resume picks back up.
+pub trait Resumer {
+    fn resume_task(&mut self, job: &InterruptedJob, prompt: String);
+    fn resume_code(&mut self, code_resume: CodeResume);
 }
 
 /// The main chat's reminder after a restart, held for its next run.
@@ -191,15 +263,20 @@ pub(crate) struct HeldResume {
 
 impl RestoredInterruption {
     pub fn new(work: RestoredWork, dangling: Vec<DanglingCall>) -> Self {
-        Self(Arc::new(Mutex::new(Restored {
-            cut_off: Some((work, dangling)),
-            reminder: None,
-            resumes: false,
-        })))
+        Self(Arc::new(Shared {
+            restored: Mutex::new(Restored {
+                cut_off: Some((work, dangling)),
+                ..Restored::default()
+            }),
+            changed: Event::new(),
+        }))
     }
 
     fn restored(&self) -> MutexGuard<'_, Restored> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0
+            .restored
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The work and the open calls for the first caller, `None` for every later one.
@@ -213,9 +290,157 @@ impl RestoredInterruption {
     }
 
     pub(crate) fn hold(&self, reminder: Option<HeldResume>) {
+        {
+            let mut restored = self.restored();
+            restored.resumes = reminder.as_ref().is_some_and(|held| held.starts);
+            restored.reminder = reminder;
+        }
+        self.0.changed.notify(usize::MAX);
+    }
+
+    /// Resolves once the session owes a run of its own that resumes what was cut off. A resume a
+    /// tab asked for meanwhile restarts the work through `resumer` first.
+    pub(crate) async fn owed(&self, resumer: Option<&(impl Resumer + Clone)>) {
+        loop {
+            let changed = self.0.changed.listen();
+            self.resume_requested(resumer);
+            if self.resume_owed() {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    fn resume_requested(&self, resumer: Option<&(impl Resumer + Clone)>) {
+        let interruption = {
+            let mut restored = self.restored();
+            let Some(reopened) = restored
+                .reopened
+                .as_mut()
+                .filter(|reopened| matches!(reopened.resume, ResumeState::Requested))
+            else {
+                return;
+            };
+            reopened.resume = ResumeState::Claimed;
+            Arc::clone(&reopened.interruption)
+        };
+        match resumer {
+            Some(resumer) => interruption.resume_work(&mut resumer.clone()),
+            None => warn!("interrupted work not resumed: background tasks are unavailable"),
+        }
+        self.hold(interruption.main_resume());
+    }
+
+    /// Records what the reopening found cut off and how the session takes it.
+    pub fn reopen(&self, reopened: Reopened, interruption: Interruption) {
+        let resume = match reopened {
+            Reopened::Awaiting => ResumeState::Awaiting,
+            settled => ResumeState::Settled(settled),
+        };
+        self.restored().reopened = Some(ReopenedWork {
+            interruption: Arc::new(interruption),
+            resume,
+        });
+    }
+
+    /// Claims the resume for a tab that resumes what was cut off itself: `false` once another
+    /// tab resumed it.
+    pub fn claim_resume(&self) -> bool {
         let mut restored = self.restored();
-        restored.resumes = reminder.as_ref().is_some_and(|held| held.starts);
-        restored.reminder = reminder;
+        let Some(reopened) = &mut restored.reopened else {
+            return true;
+        };
+        match reopened.resume {
+            ResumeState::Requested | ResumeState::Claimed | ResumeState::Superseded => false,
+            ResumeState::Settled(_) | ResumeState::Awaiting => {
+                reopened.resume = ResumeState::Claimed;
+                true
+            }
+        }
+    }
+
+    /// Where the resume a tab offers stands.
+    pub fn resume_offer(&self) -> ResumeOffer {
+        match self
+            .restored()
+            .reopened
+            .as_ref()
+            .map(|reopened| &reopened.resume)
+        {
+            Some(ResumeState::Requested | ResumeState::Claimed) => ResumeOffer::Resumed,
+            Some(ResumeState::Superseded) => ResumeOffer::Superseded,
+            _ => ResumeOffer::Open,
+        }
+    }
+
+    /// Ends the resume a tab's `/continue` offers as a run starts.
+    pub fn supersede(&self) {
+        if let Some(reopened) = self
+            .restored()
+            .reopened
+            .as_mut()
+            .filter(|reopened| matches!(reopened.resume, ResumeState::Awaiting))
+        {
+            reopened.resume = ResumeState::Superseded;
+        }
+    }
+
+    /// Has the session resume what waits on a tab's `/continue`, for a tab that resumes nothing
+    /// itself: the tasks and `code` runs restart, then the session starts the main chat's run.
+    /// Once another tab resumed it there is nothing left to do.
+    pub fn resume(&self) -> Result<(), String> {
+        {
+            let mut restored = self.restored();
+            let Some(reopened) = &mut restored.reopened else {
+                return Err(NOTHING_AWAITS_RESUME.into());
+            };
+            match reopened.resume {
+                ResumeState::Awaiting => reopened.resume = ResumeState::Requested,
+                ResumeState::Requested | ResumeState::Claimed => return Ok(()),
+                ResumeState::Settled(_) | ResumeState::Superseded => {
+                    return Err(NOTHING_AWAITS_RESUME.into());
+                }
+            }
+        }
+        self.0.changed.notify(usize::MAX);
+        Ok(())
+    }
+
+    /// What a tab joining the session shows of what its reopening found cut off.
+    pub fn view(&self) -> Option<ReopenedView> {
+        let restored = self.restored();
+        let ReopenedWork {
+            interruption,
+            resume,
+        } = restored.reopened.as_ref()?;
+        Some(ReopenedView {
+            summary: interruption.summary(),
+            reopened: match resume {
+                ResumeState::Settled(reopened) => Some(*reopened),
+                ResumeState::Awaiting => Some(Reopened::Awaiting),
+                ResumeState::Requested | ResumeState::Claimed | ResumeState::Superseded => None,
+            },
+            at_once: interruption.resumes_at_once(),
+            chats: interruption
+                .work
+                .jobs
+                .iter()
+                .filter(|job| interruption.work.transcripts.contains_key(&job.task_id))
+                .cloned()
+                .collect(),
+        })
+    }
+
+    /// The saved transcript of the interrupted task, as its chat shows it.
+    pub fn transcript(&self, task_id: &str) -> Option<Arc<Vec<Message>>> {
+        self.restored()
+            .reopened
+            .as_ref()?
+            .interruption
+            .work
+            .transcripts
+            .get(task_id)
+            .cloned()
     }
 
     /// Whether the session resumes what was cut off on its own, as it decided on reopening, also
@@ -331,6 +556,52 @@ impl Interruption {
     /// Whether a resume has anything to restart.
     pub fn resumable(&self) -> bool {
         self.main == MainState::Working || self.work.resumable().next().is_some()
+    }
+
+    /// What a tab does with this work under `choice`.
+    pub fn reopened(&self, choice: ResumeInterrupted) -> Reopened {
+        let wakes_main = self.main == MainState::AwaitingBackground;
+        if choice == ResumeInterrupted::Off || !(self.resumable() || wakes_main) {
+            return Reopened::Told;
+        }
+        if choice == ResumeInterrupted::Ask {
+            return Reopened::Awaiting;
+        }
+        Reopened::Resuming {
+            at_once: self.resumes_at_once(),
+        }
+    }
+
+    /// Whether the run that resumes this work starts with the reminder: a cut-off turn, or a
+    /// main chat that waited on work none of which restarts.
+    pub fn resumes_at_once(&self) -> bool {
+        match self.main {
+            MainState::Working => true,
+            MainState::AwaitingBackground => self.work.resumable().next().is_none(),
+            MainState::Idle => false,
+        }
+    }
+
+    /// Restarts the tasks the main chat started, then the `code` runs its open calls left
+    /// running.
+    pub fn resume_work(&self, resumer: &mut (impl Resumer + ?Sized)) {
+        for job in self.work.resumable() {
+            resumer.resume_task(job, self.task_nudge(job));
+        }
+        let (code_resumes, _) = resume::plan(&self.work, &self.dangling);
+        for code_resume in code_resumes {
+            resumer.resume_code(code_resume);
+        }
+    }
+
+    /// The main chat's reminder once its work restarted, which a run the session starts reads,
+    /// unless the main chat waits on tasks that restarted.
+    fn main_resume(&self) -> Option<HeldResume> {
+        Some(HeldResume {
+            nudge: Message::synthetic(self.main_nudge(true)?),
+            starts: self.resumes_at_once(),
+            resume: self.main == MainState::Working,
+        })
     }
 
     /// The main chat's reminder. `resuming` is whether the main-owned tasks
@@ -713,6 +984,11 @@ pub fn agent_lines(
 mod tests {
     use caudra_providers::CaudraId;
     use caudra_storage::shell_history::{ShellExecutionOwner, ShellExecutionState};
+    use std::pin::pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Wake, Waker};
+
+    use futures_lite::future;
     use serde_json::json;
     use test_case::test_case;
 
@@ -1068,5 +1344,151 @@ mod tests {
         let interruption = Interruption::new(work, Vec::new(), None, 0).unwrap();
         let nudge = interruption.task_nudge(&interruption.work.jobs[0]);
         assert!(nudge.contains(COMMAND));
+    }
+
+    #[derive(Clone, Default)]
+    struct CountingResumer(Arc<Mutex<usize>>);
+
+    impl Resumer for CountingResumer {
+        fn resume_task(&mut self, _: &InterruptedJob, _: String) {
+            *self.0.lock().unwrap() += 1;
+        }
+
+        fn resume_code(&mut self, _: CodeResume) {}
+    }
+
+    const ONE_RESUME: &str = "the work must restart once across the tabs that race to resume it";
+    const NO_PENDING_NOTICE: &str = "a tab joining after the resume must see none pending";
+    const REFUSED: &str = "a resume nothing awaits must be refused";
+    const RUN_ENDS_OFFER: &str =
+        "a run that starts before any resume must end the offer, never one already asked for";
+    const WOKEN: &str = "a session waiting on the work must wake when a tab asks to resume it";
+
+    #[derive(Default)]
+    struct WakeFlag(AtomicBool);
+
+    impl Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn awaiting() -> RestoredInterruption {
+        let run = StoredOpenRun {
+            started_at: 0,
+            resume_attempts: 0,
+            shut_down_at: None,
+        };
+        let interruption = Interruption::new(work(), Vec::new(), Some(&run), 0).unwrap();
+        let restored = RestoredInterruption::default();
+        restored.reopen(Reopened::Awaiting, interruption);
+        restored
+    }
+
+    /// The tab that resumes the work itself and the one that asks the session race: whichever
+    /// comes first resumes it, and the other resumes nothing.
+    #[test_case(true, false; "the_tab_claims_first")]
+    #[test_case(false, false; "the_session_is_asked_first")]
+    #[test_case(false, true; "the_session_resumed_first")]
+    fn a_resume_two_tabs_race_restarts_the_work_once(tab_first: bool, session_resumed: bool) {
+        let restored = awaiting();
+        let resumer = CountingResumer::default();
+        let session_resumes = || {
+            smol::block_on(future::poll_once(restored.owed(Some(&resumer))));
+        };
+        let mut restarted_by_tab = 0;
+        if tab_first {
+            restarted_by_tab += usize::from(restored.claim_resume());
+            restored.resume().unwrap();
+        } else {
+            restored.resume().unwrap();
+            if session_resumed {
+                session_resumes();
+            }
+            restarted_by_tab += usize::from(restored.claim_resume());
+        }
+        session_resumes();
+
+        let restarted_by_session = *resumer.0.lock().unwrap();
+        assert_eq!(restarted_by_tab + restarted_by_session, 1, "{ONE_RESUME}");
+        assert_eq!(restored.resume_owed(), !tab_first, "{ONE_RESUME}");
+        assert_eq!(
+            restored.resume_offer(),
+            ResumeOffer::Resumed,
+            "{ONE_RESUME}"
+        );
+    }
+
+    #[test]
+    fn a_tab_joining_after_the_resume_sees_none_pending() {
+        let restored = awaiting();
+        let pending = restored.view().and_then(|view| view.reopened);
+
+        restored.resume().unwrap();
+
+        assert_eq!(pending, Some(Reopened::Awaiting));
+        assert_eq!(
+            restored.view().map(|view| view.reopened),
+            Some(None),
+            "{NO_PENDING_NOTICE}"
+        );
+    }
+
+    #[test]
+    fn a_session_waiting_on_the_work_wakes_when_a_tab_asks_to_resume_it() {
+        let restored = awaiting();
+        let resumer = CountingResumer::default();
+        let flag = Arc::new(WakeFlag::default());
+        let waker = Waker::from(Arc::clone(&flag));
+        let mut owed = pin!(restored.owed(Some(&resumer)));
+        let waiting = owed
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending();
+
+        restored.resume().unwrap();
+
+        assert!(waiting, "{WOKEN}");
+        assert!(flag.0.load(Ordering::SeqCst), "{WOKEN}");
+    }
+
+    #[test_case(false => (ResumeOffer::Superseded, false, false); "nothing_asked")]
+    #[test_case(true => (ResumeOffer::Resumed, true, true); "a_tab_asked")]
+    fn a_run_starting_before_any_resume_ends_the_offer(asked: bool) -> (ResumeOffer, bool, bool) {
+        let restored = awaiting();
+        let resumer = CountingResumer::default();
+        if asked {
+            restored.resume().unwrap();
+        }
+
+        restored.supersede();
+
+        assert!(!restored.claim_resume(), "{RUN_ENDS_OFFER}");
+        assert_eq!(
+            restored.view().map(|view| view.reopened),
+            Some(None),
+            "{RUN_ENDS_OFFER}"
+        );
+        (
+            restored.resume_offer(),
+            restored.resume().is_ok(),
+            smol::block_on(future::poll_once(restored.owed(Some(&resumer)))).is_some(),
+        )
+    }
+
+    #[test_case(None; "nothing_found")]
+    #[test_case(Some(Reopened::Told); "told")]
+    #[test_case(Some(Reopened::Resuming { at_once: true }); "resumed_by_the_session")]
+    fn a_resume_nothing_awaits_is_refused(reopened: Option<Reopened>) {
+        let restored = RestoredInterruption::default();
+        if let Some(reopened) = reopened {
+            let interruption = Interruption::new(work(), Vec::new(), None, 0).unwrap();
+            restored.reopen(reopened, interruption);
+        }
+        assert_eq!(
+            restored.resume(),
+            Err(NOTHING_AWAITS_RESUME.to_owned()),
+            "{REFUSED}"
+        );
     }
 }

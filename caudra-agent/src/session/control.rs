@@ -1070,6 +1070,11 @@ pub enum SessionRequest {
         execution_id: String,
         reply: ControlReply<()>,
     },
+    /// Resumes what the session's reopening found cut off and left to a tab's `/continue`,
+    /// under the gate a task's kill takes.
+    ResumeInterrupted {
+        reply: ControlReply<()>,
+    },
     Workflow {
         request: WorkflowRequest,
         reply: ControlReply<WorkflowResponse>,
@@ -1292,7 +1297,9 @@ impl SessionRequest {
     pub fn capability(&self) -> UnsupportedControl {
         match self {
             Self::Command(command) => command.capability(),
-            Self::Task { .. } | Self::ShellStop { .. } => UnsupportedControl::Tasks,
+            Self::Task { .. } | Self::ShellStop { .. } | Self::ResumeInterrupted { .. } => {
+                UnsupportedControl::Tasks
+            }
             Self::Workflow { .. } => UnsupportedControl::Workflow,
             Self::Automation { .. } => UnsupportedControl::Automation,
         }
@@ -1302,7 +1309,9 @@ impl SessionRequest {
         match self {
             Self::Command(command) => command.reject(error),
             Self::Task { reply, .. } => reply.send(Err(error)),
-            Self::ShellStop { reply, .. } => reply.send(Err(error)),
+            Self::ShellStop { reply, .. } | Self::ResumeInterrupted { reply } => {
+                reply.send(Err(error))
+            }
             Self::Workflow { reply, .. } => reply.send(Err(error)),
             Self::Automation { reply, .. } => reply.send(Err(error)),
         }

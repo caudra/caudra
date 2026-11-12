@@ -493,6 +493,9 @@ pub enum WireOperation {
     ShellStop {
         execution_id: String,
     },
+    /// Resumes what the session's reopening found cut off and left to a tab's `/continue`,
+    /// under the gate a task's kill takes.
+    ResumeInterrupted,
     /// What the workflow runtime's public request carries, as an SDK sends it.
     Workflow {
         request: WorkflowRequest,

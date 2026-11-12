@@ -898,6 +898,13 @@ impl HostRpc {
                     Ok(WireOutcome::Done)
                 })
             }
+            WireOperation::ResumeInterrupted => {
+                let resuming = self.answer(|reply| SessionRequest::ResumeInterrupted { reply });
+                Box::pin(async move {
+                    resuming.await?;
+                    Ok(WireOutcome::Done)
+                })
+            }
             WireOperation::Workflow { request } => {
                 if matches!(request, WorkflowRequest::Shutdown) {
                     return Err(WireControlError::Refused {
@@ -1210,6 +1217,7 @@ mod tests {
         ContextInventory, ContextModel, ContextReadiness, ContextReserve, ContextSnapshot,
         ContextUsage, ContextWindow, RequestPrefix,
     };
+    use caudra_agent::restart::NOTHING_AWAITS_RESUME;
     use caudra_agent::session::changes::RestoreReport;
     use caudra_agent::session::control::{
         AsideAdmission, AutopilotReceipt, CancelOutcome, ControlCapabilities, ControlError,
@@ -2325,6 +2333,29 @@ mod tests {
                     panic!("{OTHER_REQUEST}");
                 };
                 assert_eq!(execution_id, INVOCATION);
+                reply.send(answered());
+            })
+            .await;
+
+            assert_eq!(result, expected);
+        });
+    }
+
+    /// R-4CRESUME: a resume of interrupted work reaches the session as that request, behind the
+    /// gate a kill takes there, and answers as the session answered.
+    #[test_case(|| Ok(()) ; "resumed")]
+    #[test_case(|| Err(ControlError::Failed(NOTHING_AWAITS_RESUME.into())) ; "nothing_awaits")]
+    fn a_resume_of_interrupted_work_reaches_the_session_as_the_request_it_names(
+        answered: fn() -> Result<(), ControlError>,
+    ) {
+        smol::block_on(async {
+            let host = Host::new();
+            let expected = answered().map(done).map_err(WireControlError::from);
+
+            let result = requested(&host, WireOperation::ResumeInterrupted, |request| {
+                let SessionRequest::ResumeInterrupted { reply } = request else {
+                    panic!("{OTHER_REQUEST}");
+                };
                 reply.send(answered());
             })
             .await;

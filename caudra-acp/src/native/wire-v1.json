@@ -108,6 +108,7 @@
     { "type": "read", "read": { "type": "value", "reference": { "id": 1, "length": 10 }, "start": 0 } },
     { "type": "task", "target": { "task_id": "task-1", "invocation_id": "i", "generation": 2 }, "operation": "kill" },
     { "type": "shell_stop", "execution_id": "exec-1" },
+    { "type": "resume_interrupted" },
     { "type": "workflow", "request": { "kind": "start", "detail": { "name": "review", "args": {}, "agent_budget": 2 } } },
     { "type": "automation", "request": { "kind": "arm", "detail": { "name": "watch", "args": {}, "origin": "manual" } } }
   ],

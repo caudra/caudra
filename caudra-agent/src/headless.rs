@@ -89,7 +89,9 @@ use crate::peers::{PeerDescriptor, PeerHost, PeerSession, bound_label};
 use crate::permissions::editor::{PermissionEditError, PermissionPublication};
 use crate::permissions::{PermissionManager, PluginRuleStore};
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile};
-use crate::restart::{HeldResume, InterruptedJob, InterruptedNotice, Interruption, MainState};
+use crate::restart::{
+    HeldResume, InterruptedJob, InterruptedNotice, Interruption, MainState, Resumer,
+};
 use crate::secrets::SecretVaults;
 use crate::session::changes::{
     ChangeStores, ConversationMove, ReconcileReport, RestoreReport, RestoreStep, SessionChanges,
@@ -3497,6 +3499,7 @@ fn record_subagent_goal_usage(goal: &GoalHandle, envelope: &Envelope) {
 }
 
 /// What restarts the tasks the main chat started, and the `code` runs its open calls left running.
+#[derive(Clone)]
 struct TaskRestarter {
     background: BackgroundTasks,
     host: WorkflowHostContext,
@@ -3504,10 +3507,10 @@ struct TaskRestarter {
     state_dir: StateDir,
 }
 
-impl TaskRestarter {
+impl Resumer for TaskRestarter {
     /// Admits the restart as a task of its own: awaited inside the session's
     /// start, the admission future overflows the executor thread's stack.
-    fn restart(&self, job: &InterruptedJob, prompt: String) {
+    fn resume_task(&mut self, job: &InterruptedJob, prompt: String) {
         let (background, host, events, job) = (
             self.background.clone(),
             self.host.clone(),
@@ -3539,7 +3542,7 @@ impl TaskRestarter {
 
     /// Picks a `code` run a crash cut off back up from its journal, its result mailed to the main
     /// chat as a report.
-    fn resume_code(&self, code_resume: CodeResume) {
+    fn resume_code(&mut self, code_resume: CodeResume) {
         let (host, events, state_dir, session) = (
             self.host.clone(),
             self.events.clone(),
@@ -3560,7 +3563,9 @@ impl TaskRestarter {
         })
         .detach();
     }
+}
 
+impl TaskRestarter {
     fn abandon_code(&self, run_ids: Vec<String>) {
         if !run_ids.is_empty() {
             smol::spawn(interrupted_code::abandon(self.state_dir.clone(), run_ids)).detach();
@@ -3577,18 +3582,13 @@ impl TaskRestarter {
 fn start_interrupted(
     interruption: &Interruption,
     config: &AgentConfig,
-    restarter: Option<TaskRestarter>,
+    mut restarter: Option<TaskRestarter>,
     wakes_suppressed: bool,
     handed_resume: bool,
 ) -> (Option<HeldResume>, InterruptedNotice) {
-    let choice = interruption.choice(
-        config.resume_interrupted,
-        config.resume_max_age_hours,
-        now_epoch(),
-        wakes_suppressed,
-    );
+    let choice = resume_choice(interruption, config, wakes_suppressed);
     let auto = choice == ResumeInterrupted::Auto;
-    if let Some(restarter) = &restarter {
+    if let Some(restarter) = &mut restarter {
         let (resumes, mut abandoned) =
             interrupted_code::plan(&interruption.work, &interruption.dangling);
         match auto {
@@ -3599,7 +3599,7 @@ fn start_interrupted(
         }
         restarter.abandon_code(abandoned);
     }
-    let restarter = restarter.filter(|_| auto);
+    let mut restarter = restarter.filter(|_| auto);
     info!(
         main = ?interruption.main,
         cause = ?interruption.cause,
@@ -3610,9 +3610,9 @@ fn start_interrupted(
         resuming = restarter.is_some(),
         "session reopened with interrupted work"
     );
-    if let Some(restarter) = &restarter {
+    if let Some(restarter) = &mut restarter {
         for job in interruption.work.resumable() {
-            restarter.restart(job, interruption.task_nudge(job));
+            restarter.resume_task(job, interruption.task_nudge(job));
         }
     }
     let working = interruption.main == MainState::Working;
@@ -3626,6 +3626,20 @@ fn start_interrupted(
         resume: resuming && working,
     });
     (held, InterruptedNotice::new(interruption, resuming))
+}
+
+/// What `[agent] resume_interrupted` comes to for `interruption` now.
+fn resume_choice(
+    interruption: &Interruption,
+    config: &AgentConfig,
+    wakes_suppressed: bool,
+) -> ResumeInterrupted {
+    interruption.choice(
+        config.resume_interrupted,
+        config.resume_max_age_hours,
+        now_epoch(),
+        wakes_suppressed,
+    )
 }
 
 /// `mode`, unless a control has set the session's mode since.

@@ -43,9 +43,9 @@ use super::{
     messaging_eligible, owe_save, peer_name, prepare_background_transition,
     publish_stored_permissions, record_aside_spend, record_keeper, record_plan,
     record_subagent_autopilot_spend, record_subagent_goal_usage, resting_continuation,
-    restored_cost, routed_mode, serve_host_events, session_permissions, session_save,
-    session_title, session_vars, settle_saved_delivery, start_background, start_interrupted,
-    store_run, stored_selection, until_due,
+    restored_cost, resume_choice, routed_mode, serve_host_events, session_permissions,
+    session_save, session_title, session_vars, settle_saved_delivery, start_background,
+    start_interrupted, store_run, stored_selection, until_due,
 };
 #[cfg(debug_assertions)]
 use super::{PickHold, Refusable, refused};
@@ -734,7 +734,7 @@ pub(super) async fn spawn_prepared_session(
         ))
         .detach();
     }
-    let (held, interrupted) = match interruption {
+    let (held, interrupted, interrupted_resumer) = match interruption {
         Some(interruption) => {
             let restarter = background.as_ref().map(|background| TaskRestarter {
                 background: background.clone(),
@@ -755,13 +755,15 @@ pub(super) async fn spawn_prepared_session(
             let (held, notice) = start_interrupted(
                 &interruption,
                 &params.config,
-                restarter,
+                restarter.clone(),
                 held_wakes.suppressed(),
                 params.tab.handed_resume,
             );
-            (held, HeldNotice::new(notice))
+            let choice = resume_choice(&interruption, &params.config, held_wakes.suppressed());
+            restored_interruption.reopen(interruption.reopened(choice), interruption);
+            (held, HeldNotice::new(notice), restarter)
         }
-        None => (None, HeldNotice::default()),
+        None => (None, HeldNotice::default(), None),
     };
     restored_interruption.hold(held);
     let aside_source = AsideSource::new(
@@ -1052,6 +1054,7 @@ pub(super) async fn spawn_prepared_session(
                 held_resume,
                 held_wakes,
                 history,
+                interrupted_resumer,
                 host_events,
                 #[cfg(test)]
                 idle_watch,
@@ -1314,6 +1317,8 @@ struct RunLoop<StartAt> {
     held_resume: RestoredInterruption,
     held_wakes: WakeSuppression,
     history: History,
+    /// What restarts the work a tab asks the session to resume.
+    interrupted_resumer: Option<TaskRestarter>,
     host_events: WeakSender<Envelope>,
     #[cfg(test)]
     idle_watch: Arc<IdleWatch>,
@@ -1657,6 +1662,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             held_wakes,
             #[cfg(test)]
             idle_watch,
+            interrupted_resumer,
             mailbox,
             mode_route,
             peer,
@@ -1899,9 +1905,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             }
         };
         let resume = async {
-            if !held_resume.resume_owed() {
-                return futures_lite::future::pending().await;
-            }
+            held_resume.owed(interrupted_resumer.as_ref()).await;
             until_due(
                 resume_due,
                 goal_deferral,
@@ -3189,6 +3193,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         }
         input.preamble.extend(workflow_delivery.iter().cloned());
         let closes_interruption = run_notice.close();
+        held_resume.supersede();
         let resumed = held_resume.take_reminder().is_some_and(|(nudge, resume)| {
             input.preamble.insert(0, nudge);
             input.resume |= resume;
@@ -3557,6 +3562,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         // Its warmer holds a sender for its last episode, which it emits
         // on drop.
         drop(self.sidecars);
+        drop(self.interrupted_resumer);
         drop(self.agent_tx);
         event_forwarder.await;
         if let Some(store) = &mut *self.store.lock().await {
@@ -3591,6 +3597,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::restart::{NOTHING_AWAITS_RESUME, ResumeOffer};
     use crate::session::control::QueueControl;
 
     use std::collections::HashMap;
@@ -5198,6 +5205,7 @@ mod tests {
 
     const LEFT_FOR_A_PROMPT: &str =
         "without automatic resuming, what was cut off waits for a client's prompt";
+    const PROMPT_ENDS_OFFER: &str = "a client's prompt must end the resume a tab offers";
 
     const STOP_HOLDS_WAKES: &str = "a stop must hold wakes and save why, at rest or mid-run";
 
@@ -5442,6 +5450,37 @@ mod tests {
         });
     }
 
+    /// Under `ask` a tab that resumes nothing itself has the session resume the cut-off turn:
+    /// one run, which a second ask, from another tab, does not repeat.
+    #[test]
+    fn an_interrupted_turn_a_tab_asks_the_session_to_resume_runs_once() {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                history: vec![Message::user(PROMPT.into())],
+                resume_interrupted: ResumeInterrupted::Ask,
+                ..WorkflowSession::new(false)
+            };
+            store_interrupted(&session);
+            let handle = session.spawn_session(false, None, true).await;
+            handle.restored.resume().unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            handle.restored.resume().unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
+            let (open, _) = handle.interrupted.read(false);
+            shutdown_interactive(handle).await;
+
+            assert_eq!(runs, [true, false], "{RESUMED_ONCE}");
+            assert!(!open, "{RESUMED_ONCE}");
+            assert_eq!(
+                session.provider.requests.lock().unwrap().len(),
+                2,
+                "{RESUMED_ONCE}"
+            );
+        });
+    }
+
     /// With no person to ask, `ask` and `off` leave what was cut off open
     /// until a client's prompt starts a run.
     #[test_case(ResumeInterrupted::Ask ; "ask")]
@@ -5471,6 +5510,36 @@ mod tests {
                 "{LEFT_FOR_A_PROMPT}"
             );
             assert!(open_before && !open_after, "{LEFT_FOR_A_PROMPT}");
+        });
+    }
+
+    #[test]
+    fn a_prompt_before_any_resume_ends_the_resume_tabs_offer() {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                history: vec![Message::user(PROMPT.into())],
+                resume_interrupted: ResumeInterrupted::Ask,
+                ..WorkflowSession::new(false)
+            };
+            store_interrupted(&session);
+            let handle = session.spawn_session(false, None, true).await;
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            let offer = handle.restored.resume_offer();
+            let asked = handle.restored.resume();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(offer, ResumeOffer::Superseded, "{PROMPT_ENDS_OFFER}");
+            assert_eq!(
+                asked,
+                Err(NOTHING_AWAITS_RESUME.to_owned()),
+                "{PROMPT_ENDS_OFFER}"
+            );
+            assert_eq!(
+                session.provider.user_prompts(),
+                [SECOND_PROMPT],
+                "{PROMPT_ENDS_OFFER}"
+            );
         });
     }
 

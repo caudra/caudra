@@ -667,6 +667,9 @@ impl SessionControl for RemoteControl {
                 execution_id,
                 reply,
             } => self.ask(Ok(WireOperation::ShellStop { execution_id }), reply, done),
+            SessionRequest::ResumeInterrupted { reply } => {
+                self.ask(Ok(WireOperation::ResumeInterrupted), reply, done)
+            }
             SessionRequest::Workflow { request, reply } => self.ask(
                 Ok(WireOperation::Workflow { request }),
                 reply,
