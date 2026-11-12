@@ -79,7 +79,7 @@ use acks::{
 use boundary::Boundaries;
 use open::{Opens, QUEUED_ASKS, Scanner};
 pub(crate) use open::{TERMINALS_OFF, open_clicked};
-use screen::{Poll, Screen, Syncing};
+use screen::{Pixels, Poll, Screen, Syncing};
 
 pub(crate) const TERMINALS_PATH: &str = "/terminals";
 pub(crate) const TERMINAL_PATH: &str = "/terminals/{id}";
@@ -379,6 +379,7 @@ struct Drawing {
     /// Sync sockets that show the screen.
     watchers: usize,
     size: PtySize,
+    pixels: Pixels,
 }
 
 /// What a page's socket reads at its cursor.
@@ -453,6 +454,7 @@ impl Shared {
                 drawn: None,
                 watchers: 0,
                 size: START_SIZE,
+                pixels: Pixels::default(),
             }),
             changes: watch::Sender::new(()),
             screen_changes: watch::Sender::new(false),
@@ -496,11 +498,14 @@ impl Shared {
     }
 
     /// Resizes the screen, and answers the size it had.
-    fn resize(&self, size: PtySize) -> PtySize {
+    fn resize(&self, size: PtySize, pixels: Pixels) -> (PtySize, Pixels) {
         let mut drawing = self.screen();
-        let previous = mem::replace(&mut drawing.size, size);
+        let previous = (
+            mem::replace(&mut drawing.size, size),
+            mem::replace(&mut drawing.pixels, pixels.clone()),
+        );
         if let Some(drawn) = &mut drawing.drawn {
-            drawn.screen.resize(size.rows, size.cols);
+            drawn.screen.resize(size.rows, size.cols, pixels);
         }
         drop(drawing);
         self.screen_changes.send_modify(|_| {});
@@ -535,7 +540,7 @@ impl Shared {
                 start.alternate && ring.start_offset() > 0,
             )
         };
-        let mut screen = Screen::new(drawing.size.rows, drawing.size.cols);
+        let mut screen = Screen::new(drawing.size.rows, drawing.size.cols, drawing.pixels.clone());
         screen.feed(&held);
         drawing.drawn = Some(Drawn { screen, at });
         redraw
@@ -700,10 +705,14 @@ pub(crate) struct TerminalInfo {
     pub exited: bool,
 }
 
+/// A page's terminal in cells, and in CSS pixels as its renderer measured
+/// it.
 #[derive(Deserialize)]
 pub(crate) struct TerminalSize {
     cols: u16,
     rows: u16,
+    #[serde(flatten)]
+    pixels: Pixels,
 }
 
 /// A shell on a pseudo terminal, in a session of its own, and the output it
@@ -850,21 +859,22 @@ impl Terminal {
 
     fn resize(&self, size: &TerminalSize) -> Result<(), TerminalRefusal> {
         let valid = 1..=MAX_DIMENSION;
-        if !(valid.contains(&size.cols) && valid.contains(&size.rows)) {
+        if !(valid.contains(&size.cols) && valid.contains(&size.rows) && size.pixels.valid()) {
             return Err(TerminalRefusal::BadSize);
         }
         let master = lock(&self.master);
         let Some(master) = master.as_ref() else {
             return Ok(());
         };
-        let size = PtySize {
+        let pty_size = PtySize {
             rows: size.rows,
             cols: size.cols,
-            ..START_SIZE
+            pixel_width: size.pixels.pixel_width.round() as u16,
+            pixel_height: size.pixels.pixel_height.round() as u16,
         };
-        let previous = self.shared.resize(size);
-        master.resize(size).map_err(|error| {
-            self.shared.resize(previous);
+        let (previous, previous_pixels) = self.shared.resize(pty_size, size.pixels.clone());
+        master.resize(pty_size).map_err(|error| {
+            self.shared.resize(previous, previous_pixels);
             TerminalRefusal::Resize(error.into())
         })
     }
@@ -3539,6 +3549,8 @@ mod tests {
     const LAST_TYPED: &str = "four";
     const NEW_COLS: u16 = 123;
     const NEW_ROWS: u16 = 45;
+    const CELL_WIDTH: f64 = 9.0;
+    const CELL_HEIGHT: f64 = 17.5;
     const NEW_SIZE: &str = "45 123";
     const ENTER: &[u8] = b"\n";
     const RELATIVE_DIR: &str = "relative/dir";
@@ -3948,6 +3960,19 @@ mod tests {
 
     fn at(template: &str, id: TerminalId) -> String {
         self_path(&template.replace(ID_PLACEHOLDER, &id.0.to_string()))
+    }
+
+    /// A resize as a page sends it, with cells of [`CELL_WIDTH`] by
+    /// [`CELL_HEIGHT`].
+    fn resize_to(cols: u16, rows: u16) -> Value {
+        json!({
+            "cols": cols,
+            "rows": rows,
+            "cellWidth": CELL_WIDTH,
+            "cellHeight": CELL_HEIGHT,
+            "pixelWidth": f64::from(cols) * CELL_WIDTH,
+            "pixelHeight": f64::from(rows) * CELL_HEIGHT,
+        })
     }
 
     fn contains(output: &[u8], text: &str) -> bool {
@@ -4619,7 +4644,7 @@ mod tests {
         let resized = rig.api(
             Method::PUT,
             &at(TERMINAL_PATH, id),
-            Some(json!({ "cols": WIDE_COLS, "rows": WIDE_ROWS })),
+            Some(resize_to(WIDE_COLS, WIDE_ROWS)),
         );
         assert_eq!(resized.status, StatusCode::NO_CONTENT, "{}", resized.body);
         let mut raw = rig.connect(id, 0);
@@ -5914,7 +5939,7 @@ mod tests {
         let reply = rig.api(
             Method::PUT,
             &at(TERMINAL_PATH, id),
-            Some(json!({ "cols": NEW_COLS, "rows": NEW_ROWS })),
+            Some(resize_to(NEW_COLS, NEW_ROWS)),
         );
         let mut client = rig.connect(id, 0);
         rig.type_in(&mut client, ENTER);
@@ -5929,18 +5954,15 @@ mod tests {
         );
     }
 
-    #[test_case(0, NEW_ROWS ; "no_columns")]
-    #[test_case(NEW_COLS, 0 ; "no_rows")]
-    #[test_case(MAX_DIMENSION + 1, NEW_ROWS ; "too_wide")]
-    fn size_outside_the_range_is_refused(cols: u16, rows: u16) {
+    #[test_case(resize_to(0, NEW_ROWS) ; "no_columns")]
+    #[test_case(resize_to(NEW_COLS, 0) ; "no_rows")]
+    #[test_case(resize_to(MAX_DIMENSION + 1, NEW_ROWS) ; "too_wide")]
+    #[test_case(json!({ "cols": NEW_COLS, "rows": NEW_ROWS, "cellWidth": -CELL_WIDTH, "cellHeight": CELL_HEIGHT, "pixelWidth": 0, "pixelHeight": 0 }) ; "negative_cell")]
+    fn size_outside_the_range_is_refused(size: Value) {
         let rig = Rig::start();
         let id = rig.open(Some(WAITS_FOR_INPUT));
 
-        let reply = rig.api(
-            Method::PUT,
-            &at(TERMINAL_PATH, id),
-            Some(json!({ "cols": cols, "rows": rows })),
-        );
+        let reply = rig.api(Method::PUT, &at(TERMINAL_PATH, id), Some(size));
 
         assert_eq!(reply.status, StatusCode::BAD_REQUEST);
         assert_eq!(reply.body, TerminalRefusal::BadSize.to_string());

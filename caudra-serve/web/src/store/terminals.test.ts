@@ -18,7 +18,7 @@ import {
   type AppStore,
   type TokenStorage,
 } from "@/store"
-import { terminalPath, terminalsPath, type TerminalInfo } from "@/terminal/api"
+import { terminalPath, terminalsPath, type TerminalInfo, type TerminalSize } from "@/terminal/api"
 import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
 import { DEFAULT_MODE } from "@/terminal/adapt"
 import { refusedText, type OpenNotice } from "@/terminal/open"
@@ -34,8 +34,7 @@ const TERMINAL_PREFIX = "terminal:"
 const SHOWN = 2
 const GONE = 9
 const SESSION = "s1"
-const COLS = 120
-const ROWS = 40
+const SIZE: TerminalSize = { cols: 120, rows: 40, cellWidth: 9, cellHeight: 17.5, pixelWidth: 1080, pixelHeight: 700 }
 const NOT_FOUND = 404
 const NO_CONTENT = 204
 const OPEN_SUFFIX = "/open"
@@ -226,10 +225,10 @@ test("a new terminal asks the server for a shell in the directory", async () => 
 test("a resize tells the server the new size", async () => {
   const { store, requests } = rig([terminal(SHOWN)])
 
-  store.getState().resizeTerminal(SHOWN, COLS, ROWS)
+  store.getState().resizeTerminal(SHOWN, SIZE)
   await new Promise((resolve) => setTimeout(resolve, 0))
 
-  expect(requests).toEqual([{ method: "PUT", path: terminalPath(SHOWN), body: { cols: COLS, rows: ROWS } }])
+  expect(requests).toEqual([{ method: "PUT", path: terminalPath(SHOWN), body: SIZE }])
 })
 
 test("a new terminal starts in the picked project or worktree, else where the open session runs", () => {
@@ -328,7 +327,7 @@ test("local echo starts adaptive, and the setting a page picks holds for the nex
   expect(rig([], storage).store.getState().terminalPredict).toBe("never")
 })
 
-test("screen updates start with every byte, and the setting a page picks holds for the next page", () => {
+test("screen updates start on slow connections, and the setting a page picks holds for the next page", () => {
   const storage = memoryStorage()
   storage.setItem(MODE_KEY, "sometimes")
   const { store } = rig([], storage)

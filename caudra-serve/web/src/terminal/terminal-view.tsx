@@ -4,7 +4,7 @@ import { FitAddon } from "@xterm/addon-fit"
 import { ImageAddon } from "@xterm/addon-image"
 import { Unicode11Addon } from "@xterm/addon-unicode11"
 import { WebglAddon } from "@xterm/addon-webgl"
-import { Terminal as XTerm, type ILink } from "@xterm/xterm"
+import { Terminal as XTerm, type IDisposable, type ILink } from "@xterm/xterm"
 import { getNonce } from "get-nonce"
 import { KeyboardIcon, KeyboardOffIcon } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
@@ -26,6 +26,7 @@ import type { NodeId } from "@/lib/node"
 import { pressedWithoutPointer } from "@/lib/drag"
 import { COARSE_POINTER, moveKeyboardTo } from "@/lib/soft-keyboard"
 import { terminalTab, useApp } from "@/store"
+import type { TerminalSize } from "@/terminal/api"
 import { COPY, PASTE, SELECT_ALL, onMac, opensMenu, pasteHint, pasteKeys, pasteRefused, pastesOnKey } from "@/terminal/clipboard"
 import { HIDE_KEYBOARD, KEY_ROW, SHOW_KEYBOARD, extraKeyBytes, withControl, type ExtraKey } from "@/terminal/extra-keys"
 import { silenceNotice, type TerminalLink } from "@/terminal/link"
@@ -118,6 +119,30 @@ function drawWithWebgl(xterm: XTerm) {
   } catch (error) {
     pageRenderer.failed()
     console.debug("Caudra draws the terminal without WebGL", error)
+  }
+}
+
+/** The part of xterm's renderer it keeps private, which sizes pictures. */
+interface RenderService {
+  dimensions?: { css: { cell: { width: number; height: number }; canvas: { width: number; height: number } } }
+  onDimensionsChange: (listener: () => void) => IDisposable
+}
+
+function renderService(xterm: XTerm): RenderService {
+  return (xterm as unknown as { _core: { _renderService: RenderService } })._core._renderService
+}
+
+/** The size the server keeps in step with: the cells, and the CSS pixels
+ * xterm's image support sizes pictures with. */
+function measuredSize(xterm: XTerm): TerminalSize {
+  const css = renderService(xterm).dimensions?.css
+  return {
+    cols: xterm.cols,
+    rows: xterm.rows,
+    cellWidth: css?.cell.width || 0,
+    cellHeight: css?.cell.height || 0,
+    pixelWidth: css?.canvas.width || 0,
+    pixelHeight: css?.canvas.height || 0,
   }
 }
 
@@ -314,12 +339,14 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
         return
       }
       fit.fit()
-      const next = `${xterm.cols}x${xterm.rows}`
-      if (next !== size) {
-        size = next
-        resizeTerminal(id, xterm.cols, xterm.rows, node)
+      const next = measuredSize(xterm)
+      const key = JSON.stringify(next)
+      if (key !== size) {
+        size = key
+        resizeTerminal(id, next, node)
       }
     }
+    const remeasured = renderService(xterm).onDimensionsChange(refit)
     const observer = new ResizeObserver(refit)
     observer.observe(element)
     refit()
@@ -347,6 +374,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       binary.dispose()
       switched.dispose()
       resized.dispose()
+      remeasured.dispose()
       overlay.dispose()
       osc.dispose()
       link.dispose()

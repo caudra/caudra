@@ -83,13 +83,13 @@ function control(cursor: number, truncated: boolean): Uint8Array {
  * set, which only `fire` runs. Its screen draws at once, or, with
  * `drawsLater`, only when `draw` says. A test may hand a screen of its own.
  * Each socket opens as soon as the link takes it, unless `opensLater`. The
- * link starts with the mode `setting`, else the default. */
+ * link starts with the mode `setting`, else every byte. */
 function rig(
   ticket: LinkDeps["ticket"] = async () => TICKET,
   drawsLater = false,
   screen?: Screen,
   opensLater = false,
-  setting?: ModeSetting
+  setting: ModeSetting = "raw"
 ) {
   const shown: string[] = []
   const modes: Mode[] = []

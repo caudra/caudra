@@ -1,5 +1,6 @@
 import { useContext, useEffect, type ReactNode } from "react"
-import { linkable, LocalImages, Markdown } from "@/chat/markdown"
+import { linkable } from "@/chat/markdown"
+import { MarkdownPreviewBody } from "@/media/markdown-preview"
 import { ShellContext } from "@/components/shell"
 import { Button } from "@/components/ui/button"
 import { useApp } from "@/store"
@@ -30,5 +31,5 @@ export function PersonLabel({ person }: { person: Person | null }) {
 }
 
 export function IntegrationMarkdown({ text, onTaskToggle }: { text: string; onTaskToggle?: (offset: number) => void }) {
-  return <LocalImages.Provider value={false}><Markdown text={text} density="document" html onTaskToggle={onTaskToggle} /></LocalImages.Provider>
+  return <MarkdownPreviewBody text={text} onTaskToggle={onTaskToggle} />
 }

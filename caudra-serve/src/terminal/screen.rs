@@ -7,6 +7,7 @@
 //! slow page gets the latest screen rather than every byte in between.
 
 mod pass;
+mod picture;
 mod render;
 
 use std::collections::VecDeque;
@@ -19,9 +20,10 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::Line;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::Parser;
-use alacritty_terminal::vte::ansi::{Processor, Timeout};
+use alacritty_terminal::vte::ansi::{Handler, Processor, Timeout};
 
 use pass::{Item, Kind, Pending, Place, Scan};
+pub(super) use picture::Pixels;
 use render::{PEN_RESET, move_to, same_row};
 
 /// The tag of a frame to a sync socket's page, or of its last part.
@@ -167,10 +169,12 @@ pub(super) struct Screen {
     /// Restarts of the emulator, resizes among them, after each of which
     /// every page gets a full screen.
     restarts: u64,
+    /// What sizes the pictures, as the page that last resized measured it.
+    pixels: Pixels,
 }
 
 impl Screen {
-    pub(super) fn new(rows: u16, columns: u16) -> Self {
+    pub(super) fn new(rows: u16, columns: u16, pixels: Pixels) -> Self {
         let rows = rows.into();
         Self {
             emulator: Emulator::new(rows, columns.into(), history_limit(rows)),
@@ -180,6 +184,7 @@ impl Screen {
             scrolled: 0,
             history: Some(0),
             restarts: 0,
+            pixels,
         }
     }
 
@@ -201,7 +206,8 @@ impl Screen {
 
     /// Resizes the emulator, which reflows the primary screen's history
     /// even while the alternate screen shows, so its rows count afresh.
-    pub(super) fn resize(&mut self, rows: u16, columns: u16) {
+    pub(super) fn resize(&mut self, rows: u16, columns: u16, pixels: Pixels) {
+        self.pixels = pixels;
         let rows = rows.into();
         self.emulator.term.resize(Size {
             rows,
@@ -267,17 +273,14 @@ impl Screen {
 
     fn pass(&mut self, mut item: Item) {
         let point = self.emulator.term.grid().cursor.point;
-        let column = match item.kind {
-            Kind::PromptStart => Some(0),
-            Kind::Image => Some(point.column.0),
+        item.place = match item.kind {
+            Kind::PromptStart => Some(self.place(point.line.0 as usize, 0)),
+            Kind::Image => match self.draw_picture(&item.bytes) {
+                Some(place) => Some(place),
+                None => return,
+            },
             _ => None,
         };
-        item.place = column.map(|column| Place {
-            row: point.line.0 as usize,
-            column,
-            scrolled: self.scrolled,
-            alternate: self.emulator.alternate(),
-        });
         if mem::take(&mut self.scan.at_cursor) {
             let mut bytes = Vec::with_capacity(item.bytes.len());
             move_to(point.line.0 as usize, point.column.0, &mut bytes);
@@ -285,6 +288,44 @@ impl Screen {
             item.bytes = bytes;
         }
         self.pending.push(item);
+    }
+
+    fn place(&self, row: usize, column: usize) -> Place {
+        Place {
+            row,
+            column,
+            scrolled: self.scrolled,
+            alternate: self.emulator.alternate(),
+        }
+    }
+
+    /// Moves the cursor past the picture in `bytes` as the page does: down a
+    /// line for each of its rows but the first, scrolling at the bottom, and
+    /// back to the column it started in. Answers where the picture goes, so
+    /// the page draws it with no scrolling of its own, or `None` when the
+    /// page would not draw it, or it is taller than the screen. The moves go
+    /// to the emulator's handler rather than its parser, which may be in
+    /// the middle of the string terminator that ended the picture.
+    fn draw_picture(&mut self, bytes: &[u8]) -> Option<Place> {
+        let rows = picture::rows(
+            bytes,
+            &self.pixels,
+            self.emulator.columns(),
+            self.emulator.rows(),
+        )?;
+        let column = self.emulator.term.grid().cursor.point.column;
+        let mut feeds = rows - 1;
+        while feeds > 0 {
+            let slice = feeds.min(FEED_SLICE);
+            for _ in 0..slice {
+                self.emulator.term.linefeed();
+            }
+            self.count_scrolled();
+            feeds -= slice;
+        }
+        self.emulator.term.goto_col(column.0);
+        let line = self.emulator.term.grid().cursor.point.line.0 as usize;
+        Some(self.place(line.checked_sub(rows - 1)?, column.0))
     }
 }
 
@@ -657,7 +698,11 @@ mod tests {
     const COMMAND_START: &[u8] = b"\x1b]133;C\x07";
     const COMMAND_END: &[u8] = b"\x1b]133;D;0\x07";
     const INLINE_IMAGE: &[u8] =
-        b"\x1b]1337;File=inline=1;size=2;width=2;height=1;preserveAspectRatio=0:aGk=\x07";
+        b"\x1b]1337;File=inline=1;size=24;width=2;height=1;preserveAspectRatio=0:iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB\x07";
+    const PICTURE_OF_THREE_ROWS: &[u8] =
+        b"\x1b]1337;File=inline=1;size=24;height=3:iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB\x07";
+    const PICTURE_OF_FIVE_ROWS: &[u8] = b"\x1bPq\"1;1;2;70#0~~\x1b\\";
+    const NOT_A_PICTURE: &[u8] = b"\x1b]1337;File=inline=1;size=2;height=1:aGk=\x07";
     const SIXEL: &[u8] = b"\x1bPq#0;2;0;0;0#0~~@@vv\x1b\\";
     /// The cell the images in these tests go.
     const IMAGE_PLACE: &[u8] = b"\x1b[2;5H";
@@ -724,7 +769,7 @@ mod tests {
     }
 
     fn screen_of(output: &[u8]) -> Screen {
-        let mut screen = Screen::new(ROWS, COLUMNS);
+        let mut screen = Screen::new(ROWS, COLUMNS, Pixels::default());
         screen.feed(output);
         screen
     }
@@ -752,7 +797,7 @@ mod tests {
     #[test]
     fn output_after_a_quiet_spell_goes_at_once_and_the_next_waits_a_pace() {
         let start = Instant::now();
-        let mut screen = Screen::new(ROWS, COLUMNS);
+        let mut screen = Screen::new(ROWS, COLUMNS, Pixels::default());
         let mut page = Page::new();
         page.poll(&screen, 0, start);
         page.syncing.acked(1, start);
@@ -770,7 +815,7 @@ mod tests {
     #[test]
     fn withheld_acks_hold_two_frames_and_output_meanwhile_goes_as_one() {
         let start = Instant::now();
-        let mut screen = Screen::new(ROWS, COLUMNS);
+        let mut screen = Screen::new(ROWS, COLUMNS, Pixels::default());
         let mut page = Page::new();
         let mut at = 0;
         let mut feed = |screen: &mut Screen, output: &[u8]| {
@@ -831,7 +876,7 @@ mod tests {
     #[test_case(b"wrapped once over the edge\x1b[1;1Hshort\x1b[K" ; "wrapped_line_rewritten")]
     fn page_shows_the_emulators_screen_after_every_frame(output: &[u8]) {
         let mut now = Instant::now();
-        let mut screen = Screen::new(ROWS, COLUMNS);
+        let mut screen = Screen::new(ROWS, COLUMNS, Pixels::default());
         let mut page = Page::new();
         let mut at = 0;
 
@@ -847,7 +892,7 @@ mod tests {
     #[test]
     fn pass_through_comes_before_the_drawing_in_the_order_written() {
         let mut page = Page::new();
-        let mut screen = Screen::new(ROWS, COLUMNS);
+        let mut screen = Screen::new(ROWS, COLUMNS, Pixels::default());
         let now = Instant::now();
         page.poll(&screen, 0, now);
         screen.feed(ORDERED);
@@ -893,7 +938,7 @@ mod tests {
     #[test]
     fn rows_scrolled_off_reach_the_page_scrollback_with_a_marker_for_those_skipped() {
         let mut now = Instant::now();
-        let mut screen = Screen::new(ROWS, COLUMNS);
+        let mut screen = Screen::new(ROWS, COLUMNS, Pixels::default());
         let mut page = Page::new();
         page.catch_up(&screen, 0, &mut now);
         let lines: Vec<String> = (0..20).map(|line| format!("line {line:02}")).collect();
@@ -920,7 +965,7 @@ mod tests {
     #[test]
     fn rows_that_scrolled_while_the_page_watched_keep_their_order() {
         let mut now = Instant::now();
-        let mut screen = Screen::new(ROWS, COLUMNS);
+        let mut screen = Screen::new(ROWS, COLUMNS, Pixels::default());
         let mut page = Page::new();
         let mut at = 0;
         let lines: Vec<String> = (0..10).map(|line| format!("row {line}")).collect();
@@ -942,7 +987,7 @@ mod tests {
     #[test]
     fn prompt_marks_follow_the_rows_on_the_lines_they_mark() {
         let mut now = Instant::now();
-        let mut screen = Screen::new(ROWS, COLUMNS);
+        let mut screen = Screen::new(ROWS, COLUMNS, Pixels::default());
         let mut page = Page::new();
         page.catch_up(&screen, 0, &mut now);
         let output = [
@@ -977,7 +1022,7 @@ mod tests {
     #[test]
     fn a_prompt_start_whose_line_scrolled_off_goes_unsent_but_later_marks_go() {
         let mut now = Instant::now();
-        let mut screen = Screen::new(ROWS, COLUMNS);
+        let mut screen = Screen::new(ROWS, COLUMNS, Pixels::default());
         let mut page = Page::new();
         page.catch_up(&screen, 0, &mut now);
         let output = [
@@ -1001,7 +1046,7 @@ mod tests {
     #[test_case(SIXEL ; "sixel")]
     fn an_image_follows_the_rows_where_it_was_drawn(image: &[u8]) {
         let mut now = Instant::now();
-        let mut screen = Screen::new(ROWS, COLUMNS);
+        let mut screen = Screen::new(ROWS, COLUMNS, Pixels::default());
         let mut page = Page::new();
         page.catch_up(&screen, 0, &mut now);
         let output = [
@@ -1034,7 +1079,7 @@ mod tests {
         place: Option<&[u8]>,
     ) {
         let mut now = Instant::now();
-        let mut screen = Screen::new(ROWS, COLUMNS);
+        let mut screen = Screen::new(ROWS, COLUMNS, Pixels::default());
         let mut page = Page::new();
         page.catch_up(&screen, 0, &mut now);
         let scrolling = "\n".repeat(scrolls);
@@ -1062,7 +1107,7 @@ mod tests {
     #[test]
     fn an_image_on_the_other_screen_goes_unsent() {
         let mut now = Instant::now();
-        let mut screen = Screen::new(ROWS, COLUMNS);
+        let mut screen = Screen::new(ROWS, COLUMNS, Pixels::default());
         let mut page = Page::new();
         page.catch_up(&screen, 0, &mut now);
         let output = [b"\x1b[?1049h".as_slice(), INLINE_IMAGE, ALTERNATE_OFF].concat();
@@ -1073,13 +1118,75 @@ mod tests {
         assert_eq!(count(&frame.body, INLINE_IMAGE), 0);
     }
 
+    /// As xterm's image support does, a picture leaves the cursor on its
+    /// last row, in the column it started in, scrolling the screen when it
+    /// reaches past the bottom, and the page gets it where it then fits.
+    #[test_case(b"\x1b[1;3H", 0, &[] ; "on_the_screen")]
+    #[test_case(b"\x1b[4;3H", 1, &["one", "two"] ; "past_the_bottom_row")]
+    fn a_picture_leaves_the_cursor_on_its_last_row(
+        start: &[u8],
+        top: usize,
+        scrolled_off: &[&str],
+    ) {
+        let mut now = Instant::now();
+        let mut screen = Screen::new(ROWS, COLUMNS, Pixels::default());
+        let mut page = Page::new();
+        page.catch_up(&screen, 0, &mut now);
+        let output = [
+            b"one\x1b[2;1Htwo".as_slice(),
+            start,
+            PICTURE_OF_THREE_ROWS,
+            b"after",
+        ]
+        .concat();
+        screen.feed(&output);
+
+        page.catch_up(&screen, output.len() as u64, &mut now);
+
+        let mut placed = Vec::new();
+        move_to(top, 2, &mut placed);
+        placed.extend_from_slice(PICTURE_OF_THREE_ROWS);
+        let sent: Vec<u8> = page
+            .frames
+            .iter()
+            .flat_map(|frame| frame.body.clone())
+            .collect();
+        position(&sent, &placed);
+        assert_eq!(page.shown.text(top as i32 + 2), "  after");
+        assert_eq!(page.history(), scrolled_off);
+    }
+
+    #[test]
+    fn a_picture_taller_than_the_screen_moves_the_cursor_but_goes_unsent() {
+        let mut now = Instant::now();
+        let mut screen = Screen::new(ROWS, COLUMNS, Pixels::default());
+        let mut page = Page::new();
+        page.catch_up(&screen, 0, &mut now);
+        let output = [PICTURE_OF_FIVE_ROWS, b"after"].concat();
+        screen.feed(&output);
+
+        page.catch_up(&screen, output.len() as u64, &mut now);
+
+        let body = &page.frames.last().unwrap().body;
+        assert_eq!(count(body, PICTURE_OF_FIVE_ROWS), 0);
+        assert_eq!(page.shown.text(i32::from(ROWS) - 1), "after");
+    }
+
+    #[test]
+    fn data_that_is_no_picture_goes_unsent_and_leaves_the_cursor() {
+        let screen = screen_of(&[NOT_A_PICTURE, b"after"].concat());
+
+        assert_eq!(screen.pending.end(), 0);
+        assert_eq!(screen.emulator.text(0), "after");
+    }
+
     /// A resize on the alternate screen reflows the primary screen's
     /// history, which is no scrolling to push once the app leaves.
     #[test_case(COLUMNS / 2 ; "narrower")]
     #[test_case(COLUMNS * 2 ; "wider")]
     fn leaving_the_alternate_screen_after_a_resize_pushes_no_rows(columns: u16) {
         let mut now = Instant::now();
-        let mut screen = Screen::new(ROWS, COLUMNS);
+        let mut screen = Screen::new(ROWS, COLUMNS, Pixels::default());
         let mut page = Page::new();
         let mut output = (0..10)
             .map(|line| format!("line {line} wraps past the edge\r\n"))
@@ -1089,7 +1196,7 @@ mod tests {
         screen.feed(&output);
         page.catch_up(&screen, output.len() as u64, &mut now);
 
-        screen.resize(ROWS, columns);
+        screen.resize(ROWS, columns, Pixels::default());
         page.shown.term.resize(Size {
             rows: ROWS.into(),
             columns: columns.into(),
@@ -1114,7 +1221,7 @@ mod tests {
         let mut page = Page::new();
         page.catch_up(&screen, 0, &mut now);
 
-        screen.resize(NEW_ROWS, NEW_COLUMNS);
+        screen.resize(NEW_ROWS, NEW_COLUMNS, Pixels::default());
         page.shown.term.resize(Size {
             rows: NEW_ROWS.into(),
             columns: NEW_COLUMNS.into(),
@@ -1169,7 +1276,7 @@ mod tests {
     fn sequences_that_each_scroll_a_screen_are_all_counted(sequence: &[u8]) {
         const TALL: u16 = 999;
         const TIMES: u64 = 100;
-        let mut screen = Screen::new(TALL, COLUMNS);
+        let mut screen = Screen::new(TALL, COLUMNS, Pixels::default());
 
         screen.feed(&sequence.repeat(TIMES as usize));
 
