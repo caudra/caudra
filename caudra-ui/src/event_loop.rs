@@ -4450,6 +4450,9 @@ impl<'t> EventLoop<'t> {
                     .restore_interruption(work, dangling, configured, max_age_hours);
                 dirty = Dirty::YES;
             }
+            if runtime.app.sync_interrupted() {
+                dirty = Dirty::YES;
+            }
         }
         dirty
     }
