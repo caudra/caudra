@@ -8,11 +8,13 @@ import { FIRST_CHAT_TAB, DEFAULT_LAYOUT, tabId, worktreeKey, type CenterTab, typ
 import { TabActionItems, useTabBindings } from "@/center/tab-menu"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { EVENTS_PATH } from "@/events/stream"
-import { TAB_KEYS, type Keybinding } from "@/lib/keybindings"
+import { EDITOR_KEYS, TAB_KEYS, type Keybinding } from "@/lib/keybindings"
 import { SELF_NODE } from "@/lib/node"
 import { appRouter } from "@/router"
 import { createAppStore, StoreContext, type AppState, type AppStore } from "@/store"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "@/workbench/editors"
+import { MINIMAP } from "@/workbench/minimap-button"
+import { WRAP } from "@/workbench/wrap-button"
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 const KEY = worktreeKey(WORKTREE)
@@ -33,6 +35,7 @@ const mounted: Root[] = []
 afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
   retractWorkbench(KEY)
+  localStorage.clear()
   document.body.replaceChildren()
 })
 
@@ -80,7 +83,7 @@ async function openMenu(store: AppStore, id: TabId) {
 
 function entries(): string[] {
   const menu = document.querySelector('[role="menu"]')!
-  return [...menu.querySelectorAll('[role="menuitem"], [role="separator"], [data-slot="dropdown-menu-label"]')].map((element) => {
+  return [...menu.querySelectorAll('[role="menuitem"], [role="menuitemcheckbox"], [role="separator"], [data-slot="dropdown-menu-label"]')].map((element) => {
     if (element.getAttribute("role") === "separator") return SEPARATOR
     const hint = element.querySelector('[data-slot="dropdown-menu-shortcut"]')?.textContent
     const text = element.textContent!
@@ -90,11 +93,13 @@ function entries(): string[] {
 
 const item = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((element) => element.textContent!.startsWith(label))!
 
-test("a file tab's menu groups close, copy, files, pin and split, with hints", async () => {
+test("a file tab's menu shows its path and groups close, copy, files, editor, pin and split, with hints", async () => {
   const store = setup()
   await openMenu(store, tabId(file(CHANGED)))
 
   expect(entries()).toEqual([
+    CHANGED,
+    SEPARATOR,
     "Close tab (alt+w)",
     "Close others (2 tabs)",
     "Close to the right (1 tab)",
@@ -108,6 +113,9 @@ test("a file tab's menu groups close, copy, files, pin and split, with hints", a
     "Open changes",
     "Add to chat",
     SEPARATOR,
+    `${WRAP} (${EDITOR_KEYS.wordWrap})`,
+    MINIMAP,
+    SEPARATOR,
     "Pin tab (alt+shift+p)",
     SEPARATOR,
     "Split right",
@@ -115,6 +123,16 @@ test("a file tab's menu groups close, copy, files, pin and split, with hints", a
     "Split left",
     "Split up",
   ])
+})
+
+test.each([WRAP, MINIMAP])("%s in a file tab's menu turns the setting over for every editor", async (label) => {
+  await openMenu(setup(), tabId(file(CHANGED)))
+  const setting = () => [...document.querySelectorAll<HTMLElement>('[role="menuitemcheckbox"]')].find((element) => element.textContent!.startsWith(label))!
+  const before = setting().getAttribute("aria-checked")
+
+  await act(async () => setting().click())
+
+  expect(setting().getAttribute("aria-checked")).not.toBe(before)
 })
 
 test("Open changes opens the file's working tree diff", async () => {

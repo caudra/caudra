@@ -1,0 +1,59 @@
+import { afterEach, expect, mock, test } from "bun:test"
+import { act } from "react"
+
+import { tabId, worktreeKey } from "@/center/model"
+import { SELF_NODE } from "@/lib/node"
+import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "./editors"
+import { FileTabTools, PREVIEW, SAVE, SOURCE } from "./file-tab-tools"
+import type { Document } from "./model"
+import { mountInApp, unmountAll } from "./source-control/testing"
+
+const WORKTREE = { node: SELF_NODE, worktree: "w1" }
+const KEY = worktreeKey(WORKTREE)
+const CODE = "a.ts"
+const NOTES = "notes.md"
+const SAVED = "saved"
+const document = (path: string, draft: string): Document => ({ path, snapshot: { kind: "text", contents: SAVED, hash: "h" }, draft, saving: false, issue: null, error: null })
+
+afterEach(() => {
+  unmountAll()
+  retractWorkbench(KEY)
+})
+
+async function mount(path: string, draft: string) {
+  const save = mock(async (_path: string, _overwrite?: boolean) => undefined)
+  const workbench = { documents: { [path]: document(path, draft) }, includeIgnored: false, save }
+  publishWorkbench(KEY, { worktree: { id: WORKTREE.worktree, root: "/repo", node: SELF_NODE }, client: { worktreeId: WORKTREE.worktree }, workbench } as unknown as HostedWorkbench)
+  const id = tabId({ kind: "file", ...WORKTREE, path })
+  const { store } = await mountInApp(<FileTabTools id={id} />, store => store.getState().openFile(WORKTREE, path))
+  return { store, save, id }
+}
+
+const buttons = () => [...globalThis.document.querySelectorAll("button")].map(button => button.textContent)
+const button = (label: string) => [...globalThis.document.querySelectorAll("button")].find(button => button.textContent === label)!
+
+test.each([[SAVED, []], ["edited", [SAVE]]])("a file with draft %p shows %p", async (draft, shown) => {
+  await mount(CODE, draft)
+
+  expect(buttons()).toEqual(shown)
+})
+
+test("Save saves the draft and keeps the preview tab open", async () => {
+  const { store, save, id } = await mount(CODE, "edited")
+  expect(store.getState().center.groups.main!.preview).toBe(id)
+
+  await act(async () => button(SAVE).click())
+
+  expect(save.mock.calls).toEqual([[CODE, false]])
+  expect(store.getState().center.groups.main!.preview).not.toBe(id)
+})
+
+test("Source opens the editor over a preview, and Preview returns to it", async () => {
+  const { store, id } = await mount(NOTES, SAVED)
+
+  await act(async () => button(SOURCE).click())
+  expect(store.getState().sourceOpen[id]).toBe(true)
+
+  await act(async () => button(PREVIEW).click())
+  expect(store.getState().sourceOpen[id]).toBe(false)
+})

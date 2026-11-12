@@ -67,6 +67,7 @@ import { everyProject, NO_STATUS, newTerminalRefusal, nodeLabel, StoreContext, t
 import type { TerminalInfo } from "@/terminal/api"
 import type { Progress } from "@/terminal/osc"
 import { useHostedWorkbench } from "@/workbench/editors"
+import { FileTabTools } from "@/workbench/file-tab-tools"
 import { dirty, SHORT_HASH } from "@/workbench/model"
 import { useCommitDetail } from "@/workbench/source-control/commit-detail"
 import { keyOf, useWorktree } from "@/workbench/use-worktree"
@@ -623,6 +624,7 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
             {tabs.slice(pinnedCount).map((id, position) => tabButton(id, pinnedCount + position))}
           </div>
         </div>
+        {shown !== undefined && <FileTabTools id={shown} />}
         <NewTabMenu group={ownGroup} />
         {shown !== undefined && (
           <DropdownMenu>

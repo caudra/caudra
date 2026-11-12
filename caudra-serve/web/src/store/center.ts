@@ -100,6 +100,8 @@ export interface PathReveal {
 export interface CenterState {
   center: CenterLayout
   reveal: Record<TabId, Reveal>
+  /** The file tabs that show their text in the editor rather than its preview. */
+  sourceOpen: Record<TabId, boolean>
   revealCommit: Record<TabId, CommitReveal>
   revealConflict: Record<TabId, ConflictReveal>
   /** Keyed by `worktreeKey`. */
@@ -132,6 +134,7 @@ export interface CenterState {
   openMerge: (worktree: WorktreeRef, path: string, conflict?: number) => void
   /** Asks the worktree's Files tree to show `path`. */
   revealInFiles: (worktree: WorktreeRef, path: string) => void
+  setSourceOpen: (id: TabId, open: boolean) => void
   keepCenterTab: (id: TabId) => void
   pinCenterTab: (id: TabId) => void
   unpinCenterTab: (id: TabId) => void
@@ -206,6 +209,7 @@ export function createCenterSlice(
     return {
       center,
       reveal: {},
+      sourceOpen: {},
       revealCommit: {},
       revealConflict: {},
       revealPath: {},
@@ -285,6 +289,7 @@ export function createCenterSlice(
         const nonce = (get().revealPath[key]?.nonce ?? 0) + 1
         set({ revealPath: { ...get().revealPath, [key]: { path, nonce } } })
       },
+      setSourceOpen: (id, open) => set({ sourceOpen: { ...get().sourceOpen, [id]: open } }),
       keepCenterTab: (id) => update((layout) => keepTab(layout, id)),
       pinCenterTab: (id) => update((layout) => pinTab(layout, id)),
       unpinCenterTab: (id) => update((layout) => unpinTab(layout, id)),
