@@ -13,6 +13,7 @@ import {
 } from "@/chat/cite-source"
 import type { Context } from "@/composer/draft"
 import { Button } from "@/components/ui/button"
+import { COARSE_POINTER } from "@/lib/soft-keyboard"
 import { useApp } from "@/store"
 
 const CITE_OFFER = "[data-cite-offer]"
@@ -20,7 +21,6 @@ const COMPOSER = ".composer"
 const OFFER_GAP_PX = 8
 const OFFER_WIDTH_PX = 184
 const OFFER_HEIGHT_PX = 44
-const TOUCH = "(pointer: coarse)"
 
 interface Offer {
   context: Context
@@ -37,7 +37,7 @@ function offerAt(): Offer | null {
   const above = first.top - OFFER_GAP_PX - OFFER_HEIGHT_PX
   const below = last.bottom + OFFER_GAP_PX
   const belowFits = below + OFFER_HEIGHT_PX + OFFER_GAP_PX <= window.innerHeight
-  const touch = window.matchMedia(TOUCH).matches
+  const touch = window.matchMedia(COARSE_POINTER).matches
   const anchor = touch ? last : first
   return {
     context: cited.context,

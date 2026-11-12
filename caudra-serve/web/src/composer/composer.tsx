@@ -422,7 +422,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   }
 
   return (
-    <div ref={root} className="composer" data-testid="composer">
+    <div ref={root} className="composer" data-testid="composer" data-keyboard-surface>
       <ForkWarning sessionId={session.id} />
       <OwnerQueue sessionId={session.id} />
       {trigger && (

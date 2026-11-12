@@ -11,6 +11,7 @@ import { toast } from "sonner"
 
 import { tabId } from "@/center/model"
 import type { NodeId } from "@/lib/node"
+import { COARSE_POINTER } from "@/lib/soft-keyboard"
 import { terminalTab, useApp } from "@/store"
 import { KEY_ROW, extraKeyBytes, withControl, type ExtraKey } from "@/terminal/extra-keys"
 import { silenceNotice, type TerminalLink } from "@/terminal/link"
@@ -34,7 +35,6 @@ const UNICODE_VERSION = "11"
 const IMAGE_STORAGE_MB = 16
 const OPEN_DIALOG = '[role="dialog"], [role="alertdialog"], dialog[open]'
 const VISIBLE = "visible"
-const COARSE_POINTER = "(pointer: coarse)"
 const REDUCED_MOTION = "(prefers-reduced-motion: reduce)"
 /** The fewest milliseconds between two notifications of one terminal. */
 export const NOTIFY_INTERVAL_MS = 5000
@@ -358,7 +358,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
   }, [shown, id, node, updateStatus])
   return (
     <>
-      <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-black" data-testid="terminal-screen">
+      <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-black" data-testid="terminal-screen" data-keyboard-surface>
         <div ref={host} className="absolute inset-1" />
         {silence !== null && (
           <div role="status" className="pointer-events-none absolute top-2 right-2 rounded bg-background/90 px-2 py-1 text-xs text-muted-foreground shadow">
