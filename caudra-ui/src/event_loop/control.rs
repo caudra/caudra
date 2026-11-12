@@ -1810,6 +1810,7 @@ mod tests {
     #[cfg(unix)]
     use caudra_agent::peers::{ReleaseRequest, ReleaseWhen};
     use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
+    use caudra_agent::resume_testing::remote_workspace;
     use caudra_agent::session::changes::{ChangeStores, REPEAT_TO_CONFIRM, REVERT_ADOPTED};
     use caudra_agent::session::control::{
         AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
@@ -1860,10 +1861,7 @@ mod tests {
     use caudra_storage::{StateDir, model, state};
     use caudra_terminal_host::status::PaneState;
     use caudra_workflow::WorkflowRequest;
-    use caudra_workspace::{
-        CwdHandle, WorkspaceCapabilities, WorkspaceChangeService, WorkspaceCursor, WorkspaceHandle,
-        WorkspaceServices, WorkspaceSession,
-    };
+    use caudra_workspace::{DirectoryNavigation, WorkspaceChangeService};
     use crossterm::event::{Event, KeyCode};
     use flume::TryRecvError;
     use futures_lite::future;
@@ -1885,9 +1883,7 @@ mod tests {
     use crate::app::prefs::Prefs;
     use crate::app::shell::ShellEvent;
     use crate::app::step::{Restore, Step};
-    use crate::app::tests::{
-        BtwScript, EmptyRemoteAssets, gated_provider, private_tempdir, remote_workspace_session,
-    };
+    use crate::app::tests::{BtwScript, gated_provider, private_tempdir, remote_workspace_session};
     use crate::app::{
         App, FAST_UNSUPPORTED_MSG, Msg, REVERT_BUSY_MSG, THINKING_UNSUPPORTED_MSG, prefs,
     };
@@ -1999,6 +1995,7 @@ mod tests {
     const NEVER_LEFT: &str = "a tab whose step landed was never taken away";
     const LIVE_TASK: &str = "live-task";
     const REMOTE_PLATFORM: &str = "linux";
+    const REMOTE_BINDING: &str = "tab";
     const OTHER_TASK: &str = "other-task";
     const NO_RETRY_WAKE: &str = "task retry did not wake the pending wait";
     const LEARNER_PROJECT: &str = "controlled-project";
@@ -2556,7 +2553,6 @@ mod tests {
         SpawnCtx,
         flume::Receiver<(ThinkingConfig, bool)>,
     ) {
-        let (mut runtime, ctx) = idle_runtime_with_context();
         let (requests, sent) = flume::unbounded();
         let model = Model::from_spec(REASONING_MODEL).unwrap();
         let slot = Arc::new(ModelSlot {
@@ -2564,7 +2560,8 @@ mod tests {
             provider: Arc::new(ReasoningRecorder { requests, hold }),
             home: None,
         });
-        runtime.handles.model_slot.store(Arc::clone(&slot));
+        let (mut runtime, ctx) =
+            idle_runtime_configured(|ctx| ctx.model_slot.store(Arc::clone(&slot)));
         runtime.handles.effective_model_slot.store(slot);
         runtime.app.update_model(&model);
         (runtime, ctx, sent)
@@ -2648,7 +2645,11 @@ mod tests {
 
     #[test]
     fn the_app_follows_the_selection_its_runtime_announces() {
-        let (mut runtime, _ctx, _sent) = reasoning_runtime(false);
+        let (mut runtime, _ctx) = idle_runtime_with_context();
+        assert_ne!(runtime.app.session_selection.model, REASONING_MODEL);
+        runtime
+            .app
+            .update_model(&Model::from_spec(REASONING_MODEL).unwrap());
         runtime
             .app
             .usage_slot
@@ -3224,26 +3225,13 @@ mod tests {
         }
     }
 
-    /// A rebind of `runtime`'s session, which the tab reopens on a remote workspace first.
+    /// A rebind of `runtime`'s session to `NEXT_DIRECTORY`, as the remote workspace the tab
+    /// reopens it on first resolves the move for whoever runs the session.
     fn remote_rebind_target(
         runtime: &mut SessionRuntime,
         ctx: &mut SpawnCtx,
     ) -> WorkspaceRebindTarget {
-        let original = remote_workspace_session();
-        let workspace = WorkspaceSession::new(
-            WorkspaceHandle::new(
-                original.binding().authority().clone(),
-                WorkspaceCapabilities::default(),
-                WorkspaceServices {
-                    assets: Some(Arc::new(EmptyRemoteAssets)),
-                    ..Default::default()
-                },
-            )
-            .unwrap(),
-            original.binding().clone(),
-            original.cursor().clone(),
-        )
-        .unwrap();
+        let (workspace, _) = remote_workspace(REMOTE_BINDING, "");
         let binding = StoredWorkspaceBinding::new_with_cursor(
             workspace.binding().clone(),
             workspace.cursor().clone(),
@@ -3265,19 +3253,23 @@ mod tests {
         ctx.remote_platform = Some(REMOTE_PLATFORM.into());
         ctx.host_cwd = Some(env::current_dir().unwrap());
         runtime.open_session(ctx).unwrap();
-        let next = WorkspaceCursor::new(
-            workspace.binding(),
-            workspace.cursor().scope().clone(),
-            workspace.cursor().generation(),
-            CwdHandle::new(NEXT_DIRECTORY).unwrap(),
-        );
+        let resolved = smol::block_on(
+            workspace
+                .workspace()
+                .services()
+                .read
+                .as_ref()
+                .unwrap()
+                .navigate_directory(
+                    workspace.binding(),
+                    workspace.cursor(),
+                    &DirectoryNavigation::new(NEXT_DIRECTORY).unwrap(),
+                ),
+        )
+        .unwrap();
+        let next = resolved.cursor.clone();
         let change = RemoteDirectoryChange {
-            workspace: WorkspaceSession::new(
-                workspace.workspace().clone(),
-                workspace.binding().clone(),
-                next.clone(),
-            )
-            .unwrap(),
+            workspace: workspace.with_cursor(resolved).unwrap(),
             binding: binding.with_cursor(next).unwrap(),
             context,
             display_path: NEXT_DIRECTORY.into(),

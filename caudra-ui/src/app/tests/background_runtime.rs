@@ -79,6 +79,7 @@ use crate::repaint::{
 };
 use crate::test_host::{Tab, app_session, attaching, lease};
 
+const NO_HISTORY_HERE: &str = "only a tab running its session in place holds its subagent history";
 const PARENT: &str = "Implement the change and launch the independent audit.";
 const CHILD: &str = "Audit the implementation independently.";
 const TASK: &str = "background-audit";
@@ -219,7 +220,7 @@ fn live_app(
 ) -> (
     Box<App>,
     AgentHandles,
-    SubagentHistoryStore,
+    Option<SubagentHistoryStore>,
     flume::Receiver<Request>,
     Tab,
 ) {
@@ -234,7 +235,7 @@ fn live_app_with(
 ) -> (
     Box<App>,
     AgentHandles,
-    SubagentHistoryStore,
+    Option<SubagentHistoryStore>,
     flume::Receiver<Request>,
     Tab,
 ) {
@@ -250,7 +251,7 @@ fn live_app_configured(
 ) -> (
     Box<App>,
     AgentHandles,
-    SubagentHistoryStore,
+    Option<SubagentHistoryStore>,
     flume::Receiver<Request>,
     Tab,
 ) {
@@ -277,14 +278,14 @@ fn live_app_configured(
     tab(&mut live_tab);
     let handles = live_tab.open_app(&app, config);
     handles.attach_app(&mut app);
-    let history = app.subagent_history.clone().unwrap();
+    let history = app.subagent_history.clone();
     (app, handles, history, received, live_tab)
 }
 
 struct Fixture {
     app: Box<App>,
     handles: AgentHandles,
-    history: SubagentHistoryStore,
+    history: Option<SubagentHistoryStore>,
     requests: flume::Receiver<Request>,
     child: Request,
     _tab: Tab,
@@ -313,7 +314,7 @@ impl Fixture {
     async fn launched(
         mut app: Box<App>,
         handles: AgentHandles,
-        history: SubagentHistoryStore,
+        history: Option<SubagentHistoryStore>,
         received: flume::Receiver<Request>,
         tab: Tab,
     ) -> Self {
@@ -4931,7 +4932,7 @@ fn activity_shell_click_opens_shell_modal_without_switching_chat(child: bool, st
                     mode: "build".into(),
                     eta: None,
                 },
-                &fixture.history,
+                fixture.history.as_ref().expect(NO_HISTORY_HERE),
                 |cancel, _| async move {
                     cancel.cancelled().await;
                     ToolDoneEvent::error(SHELL_CALL.into(), SHELL_PROGRESS)
@@ -5042,7 +5043,7 @@ fn shell_jobs_route_after_receipt_without_creating_chats(child: bool, batch: boo
                     mode: "build".into(),
                     eta: None,
                 },
-                &fixture.history,
+                fixture.history.as_ref().expect(NO_HISTORY_HERE),
                 |cancel, _| async move {
                     cancel.cancelled().await;
                     ToolDoneEvent::error(SHELL_CALL.into(), SHELL_PROGRESS)
