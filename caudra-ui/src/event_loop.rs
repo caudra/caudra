@@ -180,7 +180,8 @@ use crate::components::storage_modal::{StorageFetchState, StorageReport};
 use crate::components::usage_modal::UsageFetchState;
 use crate::components::worktree_picker::{WorktreeOverview, WorktreeView};
 use crate::components::{
-    Action, ExitRequest, ForkDraft, ForkedSession, PlanHandoff, Status, SubscriptionProvider,
+    Action, DisplayMessage, DisplayRole, ExitRequest, ForkDraft, ForkedSession, PlanHandoff,
+    Status, SubscriptionProvider,
 };
 use crate::config_problems::ConfigProblems;
 use crate::inline_image;
@@ -207,6 +208,7 @@ use caudra_terminal_host::workspaces::{PaneSite, Workspaces};
 /// Max events handled per frame so a flood cannot starve rendering.
 const DRAIN_BUDGET: usize = 256;
 const RESTORE_SAVE_LOST: &str = "The restored session's save never answered";
+const WORK_NOT_RESTARTED: &str = "The session stays, but its work did not restart: ";
 const NO_GLOBAL_CONFIG: &str = "No global config directory to save the decision feature in";
 /// Messages from other sessions wait for the user to let them in.
 const PEER_MESSAGES_BLOCKER: &str = "Peer messages await approval";
@@ -900,6 +902,10 @@ impl SessionRuntime {
             let rewrite_generation = self.app.state.session.meta.rewrite_generation;
             if let Err(error) = self.restore(history, rewrite_generation, None, ctx) {
                 warn!(%error, "the session that stays did not restart its work");
+                self.app.main_chat().push(DisplayMessage::new(
+                    DisplayRole::Error,
+                    format!("{WORK_NOT_RESTARTED}{error}"),
+                ));
             }
             self.install_peer();
         })

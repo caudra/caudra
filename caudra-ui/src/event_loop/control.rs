@@ -1788,6 +1788,8 @@ mod reverts;
 mod tests {
     use std::collections::HashMap;
     use std::env;
+    #[cfg(unix)]
+    use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::Arc;
@@ -1894,6 +1896,8 @@ mod tests {
     use crate::components::test_model;
     use crate::components::usage_modal::UsageFetchState;
     use crate::components::{Action, DisplayRole, DisplaySource, Status, key};
+    #[cfg(unix)]
+    use crate::event_loop::WORK_NOT_RESTARTED;
     use crate::event_loop::config_reload::tests::tab_roots_only;
     use crate::event_loop::restore_hold::RestoreHoldRequest;
     use crate::event_loop::root_mcp::RootMcp;
@@ -1975,6 +1979,11 @@ mod tests {
     const NEVER_AGREED: &str = "a tab leaving its worktree never agreed";
     #[cfg(unix)]
     const NEVER_HANDED_BACK: &str = "the tab's runtime never handed the removal back to the loop";
+    #[cfg(unix)]
+    const BLOCKED_STORE: &str = "not-a-directory";
+    #[cfg(unix)]
+    const RESTART_UNSAID: &str =
+        "a failed /clear must say on screen whether the session that stays restarted its work";
     #[cfg(unix)]
     const ASIDE_NEVER_STARTED: &str = "the tab never heard the side question it asked start";
     #[cfg(unix)]
@@ -3890,20 +3899,89 @@ mod tests {
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
 
+        let refused = sandbox_refusal(&mut event_loop);
+        let _ = stored.send(());
+
+        assert!(!watchdog.join().unwrap(), "{TAB_SAVED_ITSELF}");
+        assert_eq!(refused, None);
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    /// Why the loop refused a sandbox transition, once the saves it waits on landed.
+    fn sandbox_refusal(event_loop: &mut EventLoop<'_>) -> Option<String> {
         let deadline = Instant::now() + REPLY_DEADLINE;
-        let admitted = loop {
+        loop {
             match event_loop.sandbox_gate(true) {
                 Ok(None) => assert!(Instant::now() < deadline, "{TAB_SAVES_NEVER_LANDED}"),
-                gated => break gated,
+                gated => return gated.err(),
             }
             if let Some(wake) = event_loop.next_wake(SAVE_POLL) {
                 event_loop.handle_wake(wake).unwrap();
             }
-        };
-        let _ = stored.send(());
+        }
+    }
 
-        assert!(!watchdog.join().unwrap(), "{TAB_SAVED_ITSELF}");
-        assert_eq!(admitted.err(), None);
+    /// What a tab asks that waits on the tab's save first.
+    #[cfg(unix)]
+    #[derive(Debug, Clone, Copy)]
+    enum SavedFirst {
+        Relocation,
+        Sandbox,
+        LocalCd,
+        Exit,
+    }
+
+    /// R-6SAVE: only the tab that opened a session saves its client state, so a joined tab
+    /// answers its own save at once, and a relocation, a sandbox change, a local cd and an
+    /// exit each go through on it as on a tab that holds the session's slot.
+    #[cfg(unix)]
+    #[test_case(SavedFirst::Relocation, false ; "relocation_in_place")]
+    #[test_case(SavedFirst::Relocation, true ; "relocation_joined")]
+    #[test_case(SavedFirst::Sandbox, false ; "sandbox_in_place")]
+    #[test_case(SavedFirst::Sandbox, true ; "sandbox_joined")]
+    #[test_case(SavedFirst::LocalCd, false ; "local_cd_in_place")]
+    #[test_case(SavedFirst::LocalCd, true ; "local_cd_joined")]
+    #[test_case(SavedFirst::Exit, false ; "exit_in_place")]
+    #[test_case(SavedFirst::Exit, true ; "exit_joined")]
+    fn what_waits_on_the_tabs_save_goes_through_wherever_it_runs(asked: SavedFirst, joined: bool) {
+        let (runtime, ctx) = stored_runtime_prepared(|app, ctx| {
+            ctx.opener = opener_hosted(ctx.storage.clone(), test_model(), joined);
+            crate::push_history_message(app.state.session_mut(), Message::user(INPUT_TEXT.into()));
+        });
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let destination = tempfile::tempdir().unwrap();
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = match asked {
+            SavedFirst::Relocation => {
+                relocating_loop(&mut terminal, runtime, ctx, destination.path())
+            }
+            _ => quiet_event_loop(&mut terminal, vec![runtime], ctx, reload),
+        };
+
+        match asked {
+            SavedFirst::Relocation => {
+                land_tab_saves(&mut event_loop);
+                let flashed = event_loop.sessions[0].app.status_bar.flash_text();
+                assert!(event_loop.relocation.is_some(), "{flashed:?}");
+                event_loop.relocation = None;
+            }
+            SavedFirst::Sandbox => assert_eq!(sandbox_refusal(&mut event_loop), None),
+            SavedFirst::LocalCd => {
+                let cwd = canonical_cwd(destination.path()).unwrap();
+                assert!(event_loop.change_working_directory_now(0, cwd.clone()));
+                land_tab_saves(&mut event_loop);
+                let flashed = format!("cd {}", cwd.display());
+                assert_eq!(
+                    event_loop.sessions[0].app.status_bar.flash_text(),
+                    Some(flashed.as_str())
+                );
+            }
+            SavedFirst::Exit => {
+                let exited = event_loop.shutdown(PaneState::Idle);
+                assert!(exited.is_ok(), "{:?}", exited.err());
+                return;
+            }
+        }
         event_loop.sessions.remove(0).handles.cancel();
     }
 
@@ -4736,6 +4814,37 @@ mod tests {
                 .all(|row| !row.text.starts_with(ASKED_FROM_PREFIX)),
             "{ASKED_ELSEWHERE}"
         );
+        runtime.handles.cancel();
+    }
+
+    /// R-6RESTORE: a `/clear` whose commit fails keeps the session, and a joined tab, whose
+    /// host restarts no work in place, says on screen that the session's work did not restart.
+    #[cfg(unix)]
+    #[test_case(false ; "in_place")]
+    #[test_case(true ; "joined")]
+    fn a_failed_clear_says_when_the_session_that_stays_did_not_restart(joined: bool) {
+        let blocked = private_tempdir();
+        let file = blocked.path().join(BLOCKED_STORE);
+        fs::write(&file, BLOCKED_STORE).unwrap();
+        let (mut runtime, ctx) = idle_runtime_configured(|ctx| {
+            ctx.opener = opener_hosted(ctx.storage.clone(), test_model(), joined);
+            ctx.storage_writer = Arc::new(SessionWriter::new(
+                StateDir::from_path(file),
+                flume::unbounded().0,
+            ));
+        });
+        let session = runtime.id();
+
+        let refused =
+            runtime.replace_session(&ctx, App::prepare_session_reset, App::commit_session_reset);
+
+        assert!(refused.is_err());
+        assert_eq!(runtime.id(), session);
+        let chat = runtime.app.main_chat();
+        let said = (0..chat.message_count())
+            .filter_map(|index| chat.message_at(index))
+            .any(|row| row.role == DisplayRole::Error && row.text.starts_with(WORK_NOT_RESTARTED));
+        assert_eq!(said, joined, "{RESTART_UNSAID}");
         runtime.handles.cancel();
     }
 
