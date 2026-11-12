@@ -8,6 +8,7 @@ import { CITE_PROMPT, CITE_REPLY } from "@/chat/cite-source"
 import type { TimelineRow } from "@/chat/timeline"
 import { Markdown } from "@/chat/markdown"
 import { Thinking } from "@/chat/thinking"
+import { useStreaming } from "@/chat/streaming"
 import { BoundedText } from "@/chat/tool-card"
 import { WorkGroup } from "@/chat/tools/group"
 import { ToolRow } from "@/chat/tools/row"
@@ -36,7 +37,7 @@ function messageOf(transcript: Transcript, id: string): MessageItem | undefined 
 
 /** The one reader of a message's text, so a chunk of it redraws nothing else. */
 const MessageText = memo(function MessageText({ id }: { id: string }) {
-  return <Markdown text={useMessageText(id)} />
+  return <Markdown text={useMessageText(id)} streaming={useStreaming(id)} />
 })
 
 /** A prompt on a quiet ground with a rail at its left, or an answer as flat

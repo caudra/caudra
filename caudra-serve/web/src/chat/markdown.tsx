@@ -23,21 +23,20 @@ import { CodeBlock } from "@/chat/code-block"
 import { clipText } from "@/chat/budget"
 import { DocsLinks, followDocsLink } from "@/docs/links"
 import { FollowOutput } from "@/chat/follow-output"
-import { fenceAfter, mathDelimiters, remarkMathGuards } from "@/chat/math-syntax"
+import { mathDelimiters, remarkMathGuards } from "@/chat/math-syntax"
+import { markdownBlocks, streamingText, wholeDocument } from "@/chat/markdown-blocks"
+import { Streaming } from "@/chat/streaming"
 import { More } from "@/chat/show-more"
 import { cn } from "@/lib/utils"
 import { useMediaCwd } from "@/media/context"
 import { markdownImagePath } from "@/media/model"
 import { ImageThumbnail } from "@/media/row"
 import "@/chat/markdown.css"
+import "@/chat/streaming.css"
+
+export { markdownBlocks } from "@/chat/markdown-blocks"
 
 const LINKED_PROTOCOLS = new Set(["http:", "https:", "mailto:"])
-const LIST_ITEM = /^ {0,3}([-*+]|\d{1,9}[.)])(\s|$)/
-const INDENTED = /^\s/
-/** Marks text that may define a link reference or footnote, which may serve
- * any block. It also matches text that defines nothing, which only costs a
- * parse of the whole page. */
-const DEFINITION = "]:"
 /** How often a streaming reply parsed as one document parses again: often
  * enough to read along, seldom enough that the page keeps drawing. */
 export const WHOLE_PARSE_MS = 150
@@ -48,12 +47,13 @@ const Diagram = lazy(() => import("@/chat/mermaid"))
 const MathText = lazy(() => import("@/chat/math"))
 
 function Pre({ children }: { children?: ReactNode }) {
+  const streaming = useContext(Streaming)
   const child = Children.toArray(children)[0]
   if (!isValidElement<{ className?: string; children?: ReactNode }>(child)) return <pre>{children}</pre>
   const text = String(child.props.children ?? "").replace(/\n$/, "")
   const language = /language-([^\s]+)/.exec(child.props.className ?? "")?.[1] ?? "text"
-  if (language === "mermaid") return <Suspense fallback={<CodeBlock text={text} language={language} />}><Diagram text={text} /></Suspense>
-  if (language === "math") return <Suspense fallback={<pre>{text}</pre>}><MathText text={text} display /></Suspense>
+  if (language === "mermaid" && !streaming) return <Suspense fallback={<CodeBlock text={text} language={language} />}><Diagram text={text} /></Suspense>
+  if (language === "math") return <Suspense fallback={streaming ? null : <pre>{text}</pre>}><MathText text={text} display /></Suspense>
   return <CodeBlock text={text} language={language} />
 }
 
@@ -144,9 +144,7 @@ const COMPONENTS: Components = {
   },
   img: ({ src, alt }) => <MarkdownImage src={src} alt={alt} />,
   pre: Pre,
-  code: ({ children, className }) => className?.includes("math-inline") ? <Suspense fallback={<code>{children}</code>}><MathText text={String(children)} /></Suspense> : (
-    <code className={className}>{children}</code>
-  ),
+  code: InlineCode,
   table: ({ children }) => (
     <div className="overflow-x-auto">
       <table>{children}</table>
@@ -154,32 +152,14 @@ const COMPONENTS: Components = {
   ),
 }
 
-type Density = "compact" | "document"
-
-/**
- * Splits `text` where a blank line ends a top-level block, so a message that
- * grows re-parses only its last block. A blank line inside a code or `$$`
- * fence, or one followed by an indented line or a list item, keeps its block
- * together.
- */
-export function markdownBlocks(text: string): string[] {
-  const blocks: string[] = []
-  let start = 0
-  let offset = 0
-  let fence: string | null = null
-  let afterBlank = false
-  for (const line of text.split("\n")) {
-    if (afterBlank && line.trim() !== "" && !INDENTED.test(line) && !LIST_ITEM.test(line)) {
-      blocks.push(text.slice(start, offset))
-      start = offset
-    }
-    fence = fenceAfter(fence, line)
-    afterBlank = fence === null && line.trim() === ""
-    offset += line.length + 1
-  }
-  blocks.push(text.slice(start))
-  return blocks
+function InlineCode({ children, className }: { children?: ReactNode; className?: string }) {
+  const streaming = useContext(Streaming)
+  return className?.includes("math-inline")
+    ? <Suspense fallback={streaming ? null : <code>{children}</code>}><MathText text={String(children)} /></Suspense>
+    : <code className={className}>{children}</code>
 }
+
+type Density = "compact" | "document"
 
 const Block = memo(function Block({ text, ids }: { text: string; ids: Options["remarkRehypeOptions"] }) {
   return (
@@ -231,26 +211,36 @@ function useThrottled<T>(value: T, wait: number): T {
  * and keeps the transcript at its end when it lands. Footnote ids carry a
  * prefix of this text's own, so each jumps within it. `document` density
  * spaces it as a page, the compact default as a chat message. */
-export function Markdown({ text, className, density = "compact" }: { text: string; className?: string; density?: Density }) {
+export function Markdown({ text, className, density = "compact", streaming = false }: { text: string; className?: string; density?: Density; streaming?: boolean }) {
   const [pages, setPages] = useState(1)
   const { shown: clipped, hidden, uncounted } = clipText(text, pages)
-  const shown = useMemo(() => mathDelimiters(clipped), [clipped])
+  const shown = useMemo(() => {
+    const math = mathDelimiters(clipped)
+    return streaming ? streamingText(math) : math
+  }, [clipped, streaming])
   const prefix = useId()
   const ids = useMemo(() => ({ clobberPrefix: `${prefix}-` }), [prefix])
-  const whole = useThrottled(shown, WHOLE_PARSE_MS)
+  const document = wholeDocument(clipped)
+  const whole = useThrottled(document ? shown : "", WHOLE_PARSE_MS)
   const blocks = useMemo(
-    () => (whole.includes(DEFINITION) ? [whole] : markdownBlocks(shown)),
+    () => (wholeDocument(whole) ? [whole] : markdownBlocks(shown)),
     [whole, shown]
   )
   const follow = useContext(FollowOutput)
+  const host = useRef<HTMLDivElement>(null)
   useLayoutEffect(follow, [follow, blocks])
+  useEffect(() => {
+    const observer = new ResizeObserver(follow)
+    observer.observe(host.current!)
+    return () => observer.disconnect()
+  }, [follow])
   return (
     <div className="flex flex-col">
-      <div className={cn("markdown relative min-w-0 break-words", className)} data-density={density}>
+      <Streaming value={streaming}><div ref={host} className={cn("markdown relative min-w-0 break-words", className)} data-density={density} data-streaming={streaming || undefined}>
         {blocks.map((block, index) => (
           <Block key={index} text={block} ids={ids} />
         ))}
-      </div>
+      </div></Streaming>
       <More hidden={hidden} uncounted={uncounted} onMore={() => setPages(pages + 1)} />
     </div>
   )

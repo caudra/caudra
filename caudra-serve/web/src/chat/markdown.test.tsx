@@ -211,11 +211,12 @@ describe("Markdown from the agent", () => {
     expect(markup).not.toContain(absent)
   })
 
-  test("huge reasoning renders a bounded tail", () => {
+  test("huge reasoning stays collapsed with a bounded title", () => {
     const markup = said("thought", "r".repeat(HUGE_BYTES))
 
     expect(markup.length).toBeLessThan(SHOWN_CHARS + MARKUP_SLACK)
-    expect(markup).toContain("Earlier reasoning hidden")
+    expect(markup).toContain('aria-expanded="false"')
+    expect(markup).toContain("Thought about")
   })
 })
 

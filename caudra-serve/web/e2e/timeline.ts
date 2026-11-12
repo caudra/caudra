@@ -4,10 +4,10 @@ import { expect, type Locator, type Page } from "@playwright/test"
  * the rows near its view. The wheel lets go of the end first, as a reader's would. */
 export async function revealEarlier(page: Page, row: Locator) {
   const list = page.getByTestId("message-list")
+  await list.dispatchEvent("wheel", { deltaY: -1 })
   await expect(async () => {
     if ((await row.count()) === 0)
       await list.evaluate((scroller) => {
-        scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -1, bubbles: true }))
         scroller.scrollBy(0, -scroller.clientHeight)
       })
     await expect(row.first()).toBeAttached({ timeout: 1_000 })
