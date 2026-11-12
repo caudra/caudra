@@ -512,6 +512,12 @@ pub enum WireOperation {
     SetPrivate {
         private: bool,
     },
+    /// Holds the runs the session starts on its own account while the tab's removal of
+    /// `worktree` decides whether it leaves, answered with whether a run was current or picked
+    /// before the hold. `None` lets them go, as the link ending does.
+    Vacate {
+        worktree: Option<PathBuf>,
+    },
 }
 
 /// A chunk of a reference this link was sent, from `start`.

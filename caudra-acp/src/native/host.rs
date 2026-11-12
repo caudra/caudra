@@ -3,6 +3,7 @@
 //! operation ended so a client whose link dropped can ask.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use caudra_agent::agent::aside::AsideQuestion;
@@ -68,6 +69,9 @@ pub const SAVE_PERMISSION_RULE: &str = "Saving a permission rule";
 /// does, held to the link's policy as what runs code is: it changes who reaches the host's
 /// session.
 pub const CHANGE_PRIVACY: &str = "Changing who sees the session";
+/// What a request that holds the session's own runs for a worktree removal does, held to the
+/// link's policy as what runs code is: the removal deletes the session's files on the host.
+pub const VACATE_WORKTREE: &str = "Removing the session's worktree";
 
 /// What the host resolves a request's intent into, from its own config and workspace.
 pub type Resolving<T> = BoxFuture<'static, Result<T, String>>;
@@ -247,6 +251,9 @@ pub struct HostRpc {
     intents: Arc<dyn HostIntents>,
     operations: Arc<OperationRegistry>,
     chunks: Arc<dyn ChunkSource>,
+    /// Whether the attachment holds the session's own runs for a removal, which it lets go
+    /// of when the link drops.
+    holds_for_removal: AtomicBool,
 }
 
 impl HostRpc {
@@ -265,6 +272,7 @@ impl HostRpc {
             intents,
             operations,
             chunks,
+            holds_for_removal: AtomicBool::new(false),
         }
     }
 
@@ -282,6 +290,20 @@ impl HostRpc {
                 generation = self.generation,
                 "the session kept the holds of a dropped attachment"
             );
+        }
+        if self.holds_for_removal.load(Ordering::Acquire) {
+            let lifted = self.request(|reply| SessionCommand::HoldForRemoval {
+                worktree: None,
+                reply,
+            });
+            if let Err(error) = lifted.await {
+                tracing::warn!(
+                    ?error,
+                    controller = %self.controller.id,
+                    generation = self.generation,
+                    "the session kept holding its runs for a dropped attachment's removal"
+                );
+            }
         }
     }
 
@@ -944,6 +966,17 @@ impl HostRpc {
                 let setting = self.intents.set_private(private);
                 Box::pin(async move { resolved(setting).await.map(done) })
             }
+            WireOperation::Vacate { worktree } => {
+                if worktree.is_some() {
+                    self.admit_code(Some(VACATE_WORKTREE.to_owned()))?;
+                }
+                self.holds_for_removal
+                    .store(worktree.is_some(), Ordering::Release);
+                self.ask(
+                    |reply| SessionCommand::HoldForRemoval { worktree, reply },
+                    flag,
+                )
+            }
             WireOperation::Automation { request } => {
                 self.admit_code(automation_code(&request))?;
                 let controlling =
@@ -1256,6 +1289,7 @@ impl From<WireAutomationSignal> for SessionSignal {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     use caudra_agent::TaskCard;
@@ -1311,7 +1345,7 @@ mod tests {
     use crate::test_support::OFFLINE_SPEC;
     use caudra_agent::native::{WireValueChunk, WireValueRef};
 
-    const SESSION_COMMANDS: usize = 34;
+    const SESSION_COMMANDS: usize = 35;
     const QUEUE_REQUESTS: usize = 18;
     const GENERATION: u64 = 3;
     const CONTROLLER_LABEL: &str = "remote laptop";
@@ -1336,6 +1370,8 @@ mod tests {
     const FORM: &str = "Which branch? [main] [release]";
     const CODE_RAN: &str = "what runs code reached the session from a capped link";
     const OTHER_REQUEST: &str = "the operation reached the session as another request";
+    const WORKTREE: &str = "/projects/feature";
+    const REMOVAL_HOLD_KEPT: &str = "a dropped link must let go of the runs it held for a removal";
 
     /// How a session command or queue request reaches a remote controller.
     enum Row {
@@ -1463,7 +1499,12 @@ mod tests {
             Kind::Query => Row::Remote(Op::Query {
                 query: WireQuery::SubagentHistory,
             }),
-            Kind::Vacate => Row::HostOnly("a local worktree removal (C3)"),
+            Kind::Vacate => Row::HostOnly(
+                "a removal asks the tab's own front end, which holds the session's runs on the host through HoldForRemoval",
+            ),
+            Kind::HoldForRemoval => Row::Remote(Op::Vacate {
+                worktree: Some(PathBuf::from(WORKTREE)),
+            }),
             Kind::SetPrivate => Row::Served(Op::SetPrivate { private: true }),
             Kind::SaveClientState => {
                 Row::HostOnly("only the controller that opened the slot saves its state (N4)")
@@ -1817,6 +1858,7 @@ mod tests {
                     revision: QUERY_REVISION,
                     value: query_answer(&query),
                 })),
+                SessionCommand::HoldForRemoval { reply, .. } => reply.send(Ok(false)),
             }
         }
 
@@ -2703,6 +2745,57 @@ mod tests {
                 })
             );
             assert_eq!(uncapped, Ok(WireOutcome::Done));
+        });
+    }
+
+    /// Holding the session's runs for a removal comes before the removal deletes the session's
+    /// files on the host, so a link whose policy keeps it from running shell commands is
+    /// refused before the session hears of it.
+    #[test]
+    fn a_removal_needs_a_link_that_may_run_shell_commands() {
+        smol::block_on(async {
+            let capped = refused(
+                &Host::linked(true),
+                WireOperation::Vacate {
+                    worktree: Some(PathBuf::from(WORKTREE)),
+                },
+            )
+            .await;
+
+            assert_eq!(
+                capped,
+                Err(WireControlError::Refused {
+                    message: format!("{VACATE_WORKTREE} {RUNS_CODE}"),
+                })
+            );
+        });
+    }
+
+    /// A link that drops while it holds the session's runs for a removal lets go of them, as
+    /// it lets go of its other holds, so the session starts what it held.
+    #[test]
+    fn a_dropped_link_lets_go_of_the_runs_it_held_for_a_removal() {
+        smol::block_on(async {
+            let host = Host::new();
+            let link = host.link();
+            let mut ledger = OperationLedger::default();
+            let holding = WireOperation::Vacate {
+                worktree: Some(PathBuf::from(WORKTREE)),
+            };
+            let (_, held) = round_trip(&host, &link, &mut ledger, holding).await;
+
+            drop(link);
+            host.answer_release().await;
+            let lifted = host.command().await;
+
+            assert_eq!(held, Ok(WireOutcome::Flag { value: false }));
+            assert!(
+                matches!(
+                    lifted,
+                    SessionCommand::HoldForRemoval { worktree: None, .. }
+                ),
+                "{REMOVAL_HOLD_KEPT}"
+            );
         });
     }
 

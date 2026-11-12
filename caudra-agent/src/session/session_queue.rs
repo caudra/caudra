@@ -14,17 +14,16 @@ use std::thread;
 use caudra_providers::Message;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{SessionMeta, StoredMode, StoredPromptAdmission};
-use flume::Receiver;
 use tracing::warn;
 
 use crate::agent::{SharedHistory, holds_message};
 use crate::headless::Submitting;
 use crate::session::ClientAutomations;
 use crate::session::control::{
-    ClientImplement, ControlError, Controller, ControllerHold, HoldChange, PENDING_MESSAGE_ERR,
-    PendingPrompt, QueueAttachments, QueueControl, QueueDraft, QueueEntrySnapshot, QueueItem,
-    QueueLane, QueueListing, QueueRemoval, QueueWithdrawal, QueuedMessage, QueuedMode,
-    STORED_MESSAGE_ERR,
+    ClientImplement, ControlError, ControlReply, Controller, ControllerHold, HoldChange,
+    PENDING_MESSAGE_ERR, PendingPrompt, QueueAttachments, QueueControl, QueueDraft,
+    QueueEntrySnapshot, QueueItem, QueueLane, QueueListing, QueueRemoval, QueueWithdrawal,
+    QueuedMessage, QueuedMode, STORED_MESSAGE_ERR,
 };
 use crate::session::peer_steward::PeerHold;
 use crate::session::queue::{QueueReceiver, QueueSender};
@@ -463,12 +462,11 @@ impl SessionQueue {
 
     /// Holds every run the session would start on its own account (wakes, automation
     /// deliveries, goal check-ins and kickoffs) while a removal decides whether the session
-    /// leaves, until [`Self::end_vacate`]. Answers on the receiver whether the session already
-    /// had a run current or picked, which came before the hold and still runs. It never waits
-    /// on the runtime: while the runtime holds the dispatch lock, whatever it picks there is
-    /// answered from another thread once it lets go.
-    pub fn begin_vacate(&self) -> Receiver<bool> {
-        let (answer, answered) = flume::bounded(1);
+    /// leaves, until [`Self::end_vacate`]. Answers `reply` whether the session already had a
+    /// run current or picked, which came before the hold and still runs. It never waits on the
+    /// runtime: while the runtime holds the dispatch lock, whatever it picks there is answered
+    /// from another thread once it lets go.
+    pub fn begin_vacate(&self, reply: ControlReply<bool>) {
         let busy = match self.sender.try_lock_dispatch() {
             Some(_dispatch) => Some(self.begin_vacate_locked()),
             None => {
@@ -477,20 +475,18 @@ impl SessionQueue {
             }
         };
         if let Some(busy) = busy {
-            let _ = answer.send(busy);
-            return answered;
+            return reply.send(Ok(busy));
         }
         let sender = self.sender.clone();
         let checking = thread::Builder::new()
             .name(VACATE_CHECK_THREAD.into())
             .spawn(move || {
                 let _dispatch = sender.lock_dispatch();
-                let _ = answer.send(sender.is_processing());
+                reply.send(Ok(sender.is_processing()));
             });
         if let Err(error) = checking {
             warn!(%error, "could not check for a run picked as a removal held the session's runs");
         }
-        answered
     }
 
     /// [`Self::begin_vacate`] under the dispatch lock its caller holds.
@@ -2146,14 +2142,15 @@ mod tests {
         let (queue, receiver, _) = announcing();
         let dispatch = queue.sender().lock_dispatch();
 
-        let busy = queue.begin_vacate();
+        let (reply, busy) = ControlReply::channel();
+        queue.begin_vacate(reply);
         if picks {
             receiver.mark_picked_run_locked();
         }
         drop(dispatch);
 
         assert_eq!(
-            busy.recv_timeout(ANSWER_WAIT).ok(),
+            busy.recv_timeout(ANSWER_WAIT).ok().and_then(Result::ok),
             Some(picks),
             "{MISJUDGED_BY_THE_LOCK}"
         );

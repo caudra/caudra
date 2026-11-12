@@ -15,8 +15,8 @@ use caudra_agent::session::control::{
     ModeSelected, QueueAdmission, QueueListing, QueueOutcome, QueuePrompt, QueueRequest,
     QueueWithdrawal, QueuedMessage, Restored, RunControl, SessionCommand, SessionControl,
     SessionModel, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation,
-    TaskTarget, Transition, TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture,
-    WorkspaceRebindTarget,
+    TaskTarget, Transition, TransitionReceipt, UnsupportedControl, VacateHook, VacateRequest,
+    WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
 use caudra_agent::session::query::SessionQuery;
 use caudra_agent::session::{ModelSlot, SessionEvents};
@@ -41,11 +41,14 @@ pub const FORKED_ON_HOST: &str = "The host forked the session into";
 /// What a remote tab asks of the session its host runs, across the channel `requests` writes
 /// to. Its queue reads come from the host's last listing in `queue`, or before the first from
 /// the session's copy, `events`, and the prefixes it reads show on `shown`, the tab's own model.
+/// A removal asking the session to leave its worktree goes to the tab's `vacate_hook`, as it does
+/// for a session the tab runs, and the tab holds the session's runs on the host while it decides.
 pub struct RemoteControl {
     requests: Arc<Requests>,
     events: SessionEvents,
     queue: CopiedQueue,
     shown: Arc<ArcSwap<ModelSlot>>,
+    vacate_hook: Option<Arc<dyn VacateHook>>,
 }
 
 impl RemoteControl {
@@ -54,12 +57,14 @@ impl RemoteControl {
         events: SessionEvents,
         queue: CopiedQueue,
         shown: Arc<ArcSwap<ModelSlot>>,
+        vacate_hook: Option<Arc<dyn VacateHook>>,
     ) -> Self {
         Self {
             requests,
             events,
             queue,
             shown,
+            vacate_hook,
         }
     }
 
@@ -353,9 +358,32 @@ impl RemoteControl {
                     move |outcome| query_answer(outcome, &shown.load()),
                 )
             }
-            command @ (SessionCommand::Fork { .. }
-            | SessionCommand::Vacate { .. }
-            | SessionCommand::SaveClientState { .. }) => {
+            SessionCommand::Vacate {
+                root,
+                destination,
+                deadline,
+                leave,
+                reply,
+            } => {
+                let request = VacateRequest {
+                    root,
+                    destination,
+                    deadline,
+                    leave,
+                    reply,
+                };
+                match &self.vacate_hook {
+                    Some(hook) => hook.vacate(request),
+                    None => request
+                        .reply
+                        .send(Err(ControlError::Unsupported(UnsupportedControl::Vacate))),
+                }
+                Ok(())
+            }
+            SessionCommand::HoldForRemoval { worktree, reply } => {
+                self.ask(Ok(Op::Vacate { worktree }), reply, flag)
+            }
+            command @ (SessionCommand::Fork { .. } | SessionCommand::SaveClientState { .. }) => {
                 let capability = command.capability();
                 command.reject(ControlError::Unsupported(capability));
                 Ok(())
@@ -643,24 +671,23 @@ async fn answered<T>(
     reply.send(asking.outcome().await.and_then(answer));
 }
 
-/// Every control a remote tab asks of its host but what only the host's own front end does, and
-/// a Plan choice, which a host from before it drops without a word.
-fn remote_capabilities() -> ControlCapabilities {
-    ControlCapabilities::matching(|capability| {
-        !matches!(
-            capability,
-            UnsupportedControl::Vacate
-                | UnsupportedControl::ClientState
-                | UnsupportedControl::ResetHistory
-                | UnsupportedControl::QueuedPrompts
-                | UnsupportedControl::PlanChoice
-        )
+/// Every control a remote tab asks of its host but what only the host's own front end does, a
+/// Plan choice, which a host from before it drops without a word, and a removal's request to
+/// leave unless the tab `vacates` itself.
+fn remote_capabilities(vacates: bool) -> ControlCapabilities {
+    ControlCapabilities::matching(move |capability| match capability {
+        UnsupportedControl::Vacate => vacates,
+        UnsupportedControl::ClientState
+        | UnsupportedControl::ResetHistory
+        | UnsupportedControl::QueuedPrompts
+        | UnsupportedControl::PlanChoice => false,
+        _ => true,
     })
 }
 
 impl SessionControl for RemoteControl {
     fn capabilities(&self) -> ControlCapabilities {
-        remote_capabilities()
+        remote_capabilities(self.vacate_hook.is_some())
     }
 
     fn fork_on_host(&self, item_id: Option<CaudraId>) -> Option<HostForking> {
@@ -683,7 +710,7 @@ impl SessionControl for RemoteControl {
 
     fn request(&self, request: SessionRequest) -> Result<(), ControlError> {
         let capability = request.capability();
-        if !remote_capabilities().supports(&capability) {
+        if !self.capabilities().supports(&capability) {
             request.reject(ControlError::Unsupported(capability));
             return Ok(());
         }
@@ -1077,7 +1104,7 @@ mod tests {
     ) -> (RemoteControl, Receiver<WireRequest>) {
         let (requests, sent) = Requests::unserved();
         (
-            RemoteControl::new(requests, SessionEvents::new(snapshot), queue, shown()),
+            RemoteControl::new(requests, SessionEvents::new(snapshot), queue, shown(), None),
             sent,
         )
     }

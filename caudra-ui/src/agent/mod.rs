@@ -2,7 +2,7 @@ pub(crate) mod shared_queue;
 #[cfg(test)]
 mod turn_tests;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -653,14 +653,35 @@ impl AgentHandles {
     /// Holds the runs the session starts on its own account while a removal decides whether
     /// the tab leaves, and answers whether the session already had a run current or picked that
     /// the tab may not have heard of yet: at once, or once the runtime lets go of its dispatch
-    /// lock when it holds it. It never waits for the runtime.
-    pub(crate) fn begin_vacate(&self) -> flume::Receiver<bool> {
-        self.queue.begin_vacate()
+    /// lock when it holds it. It never waits for the runtime. A copy's host holds them for the
+    /// removal of `worktree`, and may refuse to, while the copy's queue holds as the tab reads
+    /// it.
+    pub(crate) fn begin_vacate(
+        &self,
+        worktree: &Path,
+    ) -> flume::Receiver<Result<bool, ControlError>> {
+        let (reply, busy) = ControlReply::channel();
+        if self.copied.is_none() {
+            self.queue.begin_vacate(reply);
+            return busy;
+        }
+        self.queue.begin_vacate(ControlReply::ignored());
+        self.forward(SessionCommand::HoldForRemoval {
+            worktree: Some(worktree.to_owned()),
+            reply,
+        });
+        busy
     }
 
     /// Lets the runs [`Self::begin_vacate`] held go, the tab staying.
     pub(crate) fn end_vacate(&self) {
         self.queue.end_vacate();
+        if self.copied.is_some() {
+            self.forward(SessionCommand::HoldForRemoval {
+                worktree: None,
+                reply: ControlReply::ignored(),
+            });
+        }
     }
 
     #[cfg(test)]

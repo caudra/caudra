@@ -256,6 +256,7 @@ pub async fn attach(
         copy.events().clone(),
         listings.clone(),
         Arc::clone(&copy.shares().model_slot),
+        tab.runtime.vacate_hook.clone(),
     );
     let reads = NativeReads {
         events: copy.events().clone(),

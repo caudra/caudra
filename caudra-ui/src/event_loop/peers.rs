@@ -1313,7 +1313,7 @@ enum VacateStage {
     Agreeing {
         reply: ControlReply<()>,
         leave: Leave,
-        busy: Option<Receiver<bool>>,
+        busy: Option<Receiver<Result<bool, ControlError>>>,
     },
     /// Agreed with its save stored, waiting on the removal's word.
     Agreed(Leave),
@@ -1686,11 +1686,15 @@ impl SessionRuntime {
         leave: Leave,
         reply: ControlReply<()>,
     ) {
-        let busy = self.handles.begin_vacate();
+        let busy = self.handles.begin_vacate(&root);
         let busy = match busy.try_recv() {
-            Ok(false) => None,
+            Ok(Ok(false)) => None,
             Err(TryRecvError::Empty) => Some(busy),
-            Ok(true) | Err(TryRecvError::Disconnected) => {
+            Ok(Err(refused)) => {
+                self.handles.end_vacate();
+                return reply.send(Err(refused));
+            }
+            Ok(Ok(true)) | Err(TryRecvError::Disconnected) => {
                 self.handles.end_vacate();
                 return reply.send(Err(self.busy()));
             }
@@ -1755,7 +1759,7 @@ impl SessionRuntime {
                 leave,
                 busy: Some(busy),
             } => match busy.try_recv() {
-                Ok(false) => VacateStage::Agreeing {
+                Ok(Ok(false)) => VacateStage::Agreeing {
                     reply,
                     leave,
                     busy: None,
@@ -1773,7 +1777,12 @@ impl SessionRuntime {
                     });
                     return None;
                 }
-                Ok(true) | Err(_) => {
+                Ok(Err(refused)) => {
+                    self.stay();
+                    reply.send(Err(refused));
+                    return None;
+                }
+                Ok(Ok(true)) | Err(_) => {
                     self.stay();
                     reply.send(Err(self.busy()));
                     return None;

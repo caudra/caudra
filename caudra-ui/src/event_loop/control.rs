@@ -822,6 +822,9 @@ impl SessionRuntime {
             SessionCommand::SetPrivate { reply, .. } => {
                 reply.send(Err(ControlError::Unsupported(UnsupportedControl::Privacy)))
             }
+            SessionCommand::HoldForRemoval { reply, .. } => {
+                reply.send(Err(ControlError::Unsupported(UnsupportedControl::Vacate)))
+            }
             SessionCommand::CommitSelection { reply, .. } => reply.send(Err(
                 ControlError::Unsupported(UnsupportedControl::SelectSettings),
             )),

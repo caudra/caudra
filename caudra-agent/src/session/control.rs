@@ -1005,6 +1005,16 @@ pub enum SessionCommand {
         leave: Leave,
         reply: ControlReply<()>,
     },
+    /// Holds the runs the session starts on its own account while a removal of `worktree`
+    /// decides whether the tab leaves it, answering whether a run was current or picked
+    /// before the hold, as [`SessionQueue::begin_vacate`] does. `None` lets them go. A tab
+    /// leaving a session another host runs holds them there.
+    ///
+    /// [`SessionQueue::begin_vacate`]: crate::session::session_queue::SessionQueue::begin_vacate
+    HoldForRemoval {
+        worktree: Option<PathBuf>,
+        reply: ControlReply<bool>,
+    },
     /// Keeps `state` in the session's record from now on, and answers once it is stored.
     SaveClientState {
         state: Box<ClientState>,
@@ -1283,7 +1293,7 @@ impl SessionCommand {
             Self::ReloadSettings { .. } => UnsupportedControl::ReloadSettings,
             Self::Mcp { .. } => UnsupportedControl::Mcp,
             Self::AutomationSignal { .. } => UnsupportedControl::Automation,
-            Self::Vacate { .. } => UnsupportedControl::Vacate,
+            Self::Vacate { .. } | Self::HoldForRemoval { .. } => UnsupportedControl::Vacate,
             Self::SaveClientState { .. } => UnsupportedControl::ClientState,
             Self::ClientSpend(_) => UnsupportedControl::ClientSpend,
             Self::Query { .. } => UnsupportedControl::Query,
@@ -1326,6 +1336,7 @@ impl SessionCommand {
             | Self::PermissionAnswer { reply, .. }
             | Self::RunLearner { reply } => reply.send(Err(error)),
             Self::Query { reply, .. } => reply.send(Err(error)),
+            Self::HoldForRemoval { reply, .. } => reply.send(Err(error)),
             Self::ClientSpend(_) => {}
         }
     }

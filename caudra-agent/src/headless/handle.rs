@@ -761,6 +761,17 @@ impl InteractiveHandle {
                 }),
                 None => self.vacate(leave, reply),
             },
+            SessionCommand::HoldForRemoval {
+                worktree: Some(_),
+                reply,
+            } => self.queue.begin_vacate(reply),
+            SessionCommand::HoldForRemoval {
+                worktree: None,
+                reply,
+            } => {
+                self.queue.end_vacate();
+                reply.send(Ok(false));
+            }
             SessionCommand::Mcp { command, reply } => {
                 if let Some(mcp) = self.mcp.current() {
                     mcp.send(command);
@@ -2510,6 +2521,8 @@ mod tests {
     const DESTINATION_ROOT: &str = "/projects/main";
 
     const NOT_HANDED_TO_HOOK: &str = "a removal its host decides must reach the host's hook";
+    const REMOVAL_RUNS_NOT_HELD: &str = "a removal's hold must hold the session's own runs";
+    const REMOVAL_RUNS_KEPT: &str = "a lifted removal hold must let the session's runs go";
 
     const FAR_RUN_ID: u64 = 1000;
 
@@ -3254,6 +3267,29 @@ mod tests {
         assert_eq!(request.root, PathBuf::from(VACATED_ROOT));
         assert_eq!(request.destination, Some(destination));
         assert!(answer.is_empty());
+    }
+
+    /// A tab deciding a removal of a session its host runs holds the runs the session starts
+    /// on its own account there, answered whether one was current, until it lets them go.
+    #[test]
+    fn a_removal_hold_holds_the_sessions_own_runs_until_let_go() {
+        let (_temp, handle, _cancel) = control_handle();
+        let hold = |worktree: Option<PathBuf>| {
+            let (reply, answer) = ControlReply::channel();
+            handle
+                .request(SessionCommand::HoldForRemoval { worktree, reply }.into())
+                .unwrap();
+            answer.try_recv()
+        };
+
+        let held = hold(Some(PathBuf::from(VACATED_ROOT)));
+        let holding = handle.queue.vacating();
+        let lifted = hold(None);
+
+        assert!(matches!(held, Ok(Ok(false))), "{held:?}");
+        assert!(holding, "{REMOVAL_RUNS_NOT_HELD}");
+        assert!(matches!(lifted, Ok(Ok(false))), "{lifted:?}");
+        assert!(!handle.queue.vacating(), "{REMOVAL_RUNS_KEPT}");
     }
 
     #[test]
