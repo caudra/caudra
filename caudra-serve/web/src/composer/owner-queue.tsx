@@ -64,6 +64,7 @@ function OwnerQueueRow({
             className="size-11 shrink-0"
             disabled={disabled}
             aria-label="Delete queued prompt"
+            data-keeps-keyboard
             onClick={() => void change({ kind: "remove", id: item.id })}
           >
             <XIcon />
@@ -81,6 +82,7 @@ function OwnerQueueRow({
                 className="min-h-11"
                 disabled={disabled || index === 0}
                 aria-label={`Move queued prompt ${index + 1} up`}
+                data-keeps-keyboard
                 onClick={() => void change({ kind: "move", id: item.id, up: true })}
               >
                 <ArrowUpIcon />
@@ -93,6 +95,7 @@ function OwnerQueueRow({
                 className="min-h-11"
                 disabled={disabled || index === count - 1}
                 aria-label={`Move queued prompt ${index + 1} down`}
+                data-keeps-keyboard
                 onClick={() => void change({ kind: "move", id: item.id, up: false })}
               >
                 <ArrowDownIcon />
@@ -108,6 +111,7 @@ function OwnerQueueRow({
               size="sm"
               className="min-h-11"
               disabled={disabled}
+              data-keeps-keyboard
               onClick={() => void change({ kind: "admission", id: item.id, admission })}
             >
               {ADMISSION_ACTIONS[admission]}
@@ -178,6 +182,7 @@ export function OwnerQueue({ sessionId }: { sessionId: string }) {
           className="min-h-11 text-xs"
           disabled={!ready}
           title={DELIVERY_TIPS[queue.delivery]}
+          data-keeps-keyboard
           onClick={() => void change({ kind: "delivery", delivery: otherDelivery(queue.delivery) })}
         >
           Mode: {DELIVERY_NAMES[queue.delivery]}

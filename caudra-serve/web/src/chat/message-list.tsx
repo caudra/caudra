@@ -267,6 +267,7 @@ export function MessageList({
               size="sm"
               variant="ghost"
               aria-label="Previous match"
+              data-keeps-keyboard
               onClick={() => moveHit(hit - 1)}
             >
               ↑
@@ -275,6 +276,7 @@ export function MessageList({
               size="sm"
               variant="ghost"
               aria-label="Next match"
+              data-keeps-keyboard
               onClick={() => moveHit(hit + 1)}
             >
               ↓

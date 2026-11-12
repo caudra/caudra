@@ -19,6 +19,7 @@ import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import { useClickOutside } from "@/hooks/use-click-outside"
 import { usePhoneLayout } from "@/hooks/use-mobile"
+import { moveKeyboardTo } from "@/lib/soft-keyboard"
 import { chatOpenFor, sessionFeatures, useApp } from "@/store"
 
 const NEAR_END_PX = 80
@@ -123,7 +124,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
   useLayoutEffect(() => {
     if (!open) return
     if (document.activeElement instanceof HTMLElement) opener.current = document.activeElement
-    input.current?.focus()
+    moveKeyboardTo(input.current)
   }, [open])
 
   useEffect(() => {
@@ -136,7 +137,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
 
   function close() {
     setBtwOpen(null)
-    if (opener.current?.isConnected) opener.current.focus()
+    if (opener.current?.isConnected) moveKeyboardTo(opener.current)
   }
 
   function ask() {
@@ -253,6 +254,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
               type="button"
               variant="outline"
               className="min-h-11"
+              data-keeps-keyboard
               onClick={() =>
                 void stopBtw(sessionId).catch((error: unknown) =>
                   toast.error(
@@ -267,6 +269,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
           <Button
             type="submit"
             className="min-h-11"
+            data-keeps-keyboard
             disabled={!ready || running || !question.trim()}
           >
             Ask

@@ -25,6 +25,7 @@ import { emptySession } from "@/chat/reducer"
 import type { ChatItem, ChatSession, Holder, Readiness } from "@/chat/types"
 import { Refused } from "@/lib/api"
 import { nodeIdSchema } from "@/lib/node"
+import { COARSE_POINTER } from "@/lib/soft-keyboard"
 import type { LinkedNode } from "@/nodes/api"
 import {
   HELD_DETAIL,
@@ -349,6 +350,32 @@ describe("a session's composer", () => {
 
     expect(send.mock.calls).toEqual([[SESSION, DRAFT]])
     expect(prompt(container)).toBe("")
+  })
+
+  test.each([
+    ["keeps_a_raised_keyboard_on_the_prompt", true],
+    ["never_raises_a_lowered_keyboard", false]
+  ])("send_on_a_touch_screen_%s", (_name, focused) => {
+    const media = spyOn(window, "matchMedia").mockImplementation(
+      (query) => ({ matches: query === COARSE_POINTER, media: query, addEventListener: () => {}, removeEventListener: () => {} }) as unknown as MediaQueryList
+    )
+    try {
+      const { container } = mount(
+        <StoreContext.Provider value={sessionStore("ready", () => true)}>
+          <ChatPane sessionId={SESSION} />
+        </StoreContext.Provider>
+      )
+      type(container, DRAFT)
+      const field = container.querySelector<HTMLTextAreaElement>(PROMPT)!
+      if (focused) act(() => field.focus())
+      else act(() => field.blur())
+      click(container.querySelector(SEND))
+
+      expect(prompt(container)).toBe("")
+      expect(document.activeElement === field).toBe(focused)
+    } finally {
+      media.mockRestore()
+    }
   })
 
   test("a session on a machine that went offline says so, sends nothing, and keeps the draft until it links again", () => {
