@@ -1,11 +1,12 @@
-//! Images and video that a service's markdown links to, fetched by the
-//! server so the browser never calls the service.
+//! Images and video that a service's markdown links to, and either side of a
+//! file a change request changes, fetched by the server so the browser never
+//! calls the service.
 
 use url::Url;
 
 use crate::IntegrationError;
 use crate::connection::{Connection, Secret};
-use crate::model::RepoRef;
+use crate::model::{ChangeRequestRef, RepoRef, Side};
 use crate::transport::{Request, StreamResponse};
 
 /// What a media request accepts: whatever the service has, which the server
@@ -42,8 +43,21 @@ pub trait Media: Send + Sync {
         url: &Url,
     ) -> Result<Option<MediaRequest>, IntegrationError>;
 
-    /// Streams what [`Media::media_request`] resolved for `repo`, passing
-    /// on `forwarded` range and revalidation headers.
+    /// How to fetch the `side` of `path`, a file `change` changes: the old
+    /// at the base of its diff, under its earlier path when it was renamed,
+    /// and the new at its head. `None` when the file is absent on that side.
+    /// Refused unless `change` changes `path`.
+    fn revision_media(
+        &self,
+        connection: &Connection,
+        change: &ChangeRequestRef,
+        path: &str,
+        side: Side,
+    ) -> Result<Option<MediaRequest>, IntegrationError>;
+
+    /// Streams what [`Media::media_request`] or [`Media::revision_media`]
+    /// resolved in `repo`, passing on `forwarded` range and revalidation
+    /// headers.
     fn fetch_media(
         &self,
         connection: &Connection,

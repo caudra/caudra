@@ -147,6 +147,18 @@ impl<'a> Api<'a> {
         }
     }
 
+    /// The headers GitLab answers a `HEAD` of a REST path with.
+    pub(super) fn head(
+        &self,
+        segments: &[&str],
+        query: &[(&str, &str)],
+    ) -> Result<Response, IntegrationError> {
+        let mut request = Request::get(self.url(segments, query), JSON_ACCEPT);
+        request.method = Method::Head;
+        request.cacheable = false;
+        self.send(request)
+    }
+
     /// Sends `body` to a REST path and decodes the answer.
     pub(super) fn send_json<T: DeserializeOwned>(
         &self,

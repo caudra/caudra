@@ -11,7 +11,7 @@ use url::Url;
 use crate::IntegrationError;
 use crate::cache::{Cache, CacheKey};
 use crate::limits::Limits;
-use crate::transport::{Method, Request, Response, StreamResponse, Transport};
+use crate::transport::{ApiBase, Method, Request, Response, StreamResponse, Transport};
 
 const PORT_SEPARATOR: char = ':';
 const LABEL_SEPARATOR: char = '.';
@@ -212,10 +212,29 @@ impl Connection {
     /// Streams `request`, following up to three redirects to anywhere over
     /// HTTPS. Its credential goes to the connection's own host on the first
     /// hop alone, never to where a redirect leads, even on the same host.
-    pub fn stream(&self, mut request: Request) -> Result<StreamResponse, IntegrationError> {
+    pub fn stream(&self, request: Request) -> Result<StreamResponse, IntegrationError> {
         if request.authorization.is_some() && !self.is_own(&request.url) {
             return Err(IntegrationError::Invalid(CREDENTIAL_ELSEWHERE.to_owned()));
         }
+        self.follow(request)
+    }
+
+    /// Streams `request` under `api`, the root of this connection's own API,
+    /// which a service such as github.com serves from another host. Its
+    /// credential goes there on the first hop alone, as with
+    /// [`Connection::stream`].
+    pub fn stream_api(
+        &self,
+        request: Request,
+        api: &ApiBase,
+    ) -> Result<StreamResponse, IntegrationError> {
+        if !api.admits(&request.url) {
+            return Err(IntegrationError::Invalid(CREDENTIAL_ELSEWHERE.to_owned()));
+        }
+        self.follow(request)
+    }
+
+    fn follow(&self, mut request: Request) -> Result<StreamResponse, IntegrationError> {
         for _ in 0..=MAX_REDIRECTS {
             let url = &request.url;
             if url.scheme() != HTTPS || !url.username().is_empty() || url.password().is_some() {
