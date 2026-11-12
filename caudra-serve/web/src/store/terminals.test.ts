@@ -327,7 +327,7 @@ test("local echo starts adaptive, and the setting a page picks holds for the nex
   expect(rig([], storage).store.getState().terminalPredict).toBe("never")
 })
 
-test("screen updates start with every byte, and the setting a page picks holds for the next page", () => {
+test("screen updates start on slow connections, and the setting a page picks holds for the next page", () => {
   const storage = memoryStorage()
   storage.setItem(MODE_KEY, "sometimes")
   const { store } = rig([], storage)

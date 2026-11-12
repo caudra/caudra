@@ -4,7 +4,7 @@ import type { Mode } from "@/terminal/flow"
  * connection warrants, never, or always. */
 export type ModeSetting = "adaptive" | "raw" | "sync"
 export const MODE_SETTINGS: readonly ModeSetting[] = ["raw", "adaptive", "sync"]
-export const DEFAULT_MODE: ModeSetting = "raw"
+export const DEFAULT_MODE: ModeSetting = "adaptive"
 
 /** A round trip that switches an adaptive link to sync once it lasted
  * [`SLOW_FOR_MS`]. */
