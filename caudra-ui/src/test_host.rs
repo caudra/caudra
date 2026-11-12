@@ -26,12 +26,12 @@ use caudra_agent::AgentMode;
 use caudra_agent::agent::aside::{AsideThread, SessionAsides};
 use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::automation::catalog::Frontend;
+use caudra_agent::background::BackgroundTasks;
 use caudra_agent::context::RequestPrefix;
 use caudra_agent::headless::{AdoptionPolicy, PickHold, TabRuntime};
 use caudra_agent::memory::compactor::Ledger;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
-use caudra_agent::session::PlanEntry;
 use caudra_agent::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, ControlCapabilities, ControlError,
     ControlReply, RunControl, SessionCommand, SessionControl, SessionController, SessionRequest,
@@ -39,6 +39,7 @@ use caudra_agent::session::control::{
     WorkflowFuture,
 };
 use caudra_agent::session::turn::ModelSlot;
+use caudra_agent::session::{PlanEntry, SessionResourceSlot};
 use caudra_agent::tools::{PathLocks, ToolRegistry};
 use caudra_agent::{AgentConfig, AgentEvent, Envelope, McpConfigErrors};
 use caudra_automation::request::{AutomationRequest, SessionSignal};
@@ -242,19 +243,25 @@ impl AcpAccounts for ModelAccounts {
 /// whoever holds the opener holds it until the tabs it opened are gone, as the TUI's host
 /// outlives its tabs.
 pub(crate) fn opener(storage: StateDir, model: Model) -> TabOpener {
+    hosting_opener(storage, model, None)
+}
+
+/// [`opener`], telling `hosted` of each session the host owns for its tabs.
+fn hosting_opener(storage: StateDir, model: Model, hosted: Option<HostedRuntime>) -> TabOpener {
     let host = serving_host(storage, model);
-    slots(move || Ok(Arc::clone(&host)))
+    slots(move || Ok(Arc::clone(&host)), hosted)
 }
 
 /// Opens each tab's session in a slot of the host `host` names while it runs: in place, or
 /// owned by the host and joined across a native channel when [`HOST_ENV`] says [`NATIVE_HOST`]
-/// and the test is not [`IN_PLACE_ONLY`].
+/// and the test is not [`IN_PLACE_ONLY`], telling `hosted` of each session the host owns.
 fn slots(
     host: impl Fn() -> Result<Arc<AcpHost>, &'static str> + Send + Sync + 'static,
+    #[cfg_attr(not(unix), expect(unused_variables))] hosted: Option<HostedRuntime>,
 ) -> TabOpener {
     #[cfg(unix)]
     if std::env::var(HOST_ENV).as_deref() == Ok(NATIVE_HOST) && !listed_in_place() {
-        return native_slots(host, None);
+        return native_slots(host, None, hosted);
     }
     in_place_slots(host)
 }
@@ -281,7 +288,7 @@ pub(crate) fn opener_hosted(storage: StateDir, model: Model, native: bool) -> Ta
     let host = serving_host(storage, model);
     let host = move || Ok(Arc::clone(&host));
     match native {
-        true => native_slots(host, None),
+        true => native_slots(host, None, None),
         false => in_place_slots(host),
     }
 }
@@ -291,7 +298,7 @@ pub(crate) fn opener_hosted(storage: StateDir, model: Model, native: bool) -> Ta
 #[cfg(unix)]
 pub(crate) fn joined_opener_on(host: &Arc<AcpHost>, policy: Option<PolicySource>) -> TabOpener {
     let host = Arc::downgrade(host);
-    native_slots(move || host.upgrade().ok_or(HOST_STOPPED), policy)
+    native_slots(move || host.upgrade().ok_or(HOST_STOPPED), policy, None)
 }
 
 /// A link's policy whose sessions run at most in `cap`.
@@ -327,11 +334,13 @@ fn in_place_slots(
 /// owns a session moved to it: no tab of the host's runs it, and the host serves it to its
 /// clients. The tab joins it over a native channel, as a tab of another process does, and
 /// keeps a copy built from what the channel carries, held to `policy`. Releasing the tab closes
-/// the slot, as the test's host outlives none of its tabs.
+/// the slot, as the test's host outlives none of its tabs. `owned` hears of each slot's
+/// session.
 #[cfg(unix)]
 fn native_slots(
     host: impl Fn() -> Result<Arc<AcpHost>, &'static str> + Send + Sync + 'static,
     policy: Option<PolicySource>,
+    owned: Option<HostedRuntime>,
 ) -> TabOpener {
     let ids = Arc::new(OperationIds::default());
     Arc::new(move |open, tab| {
@@ -339,13 +348,16 @@ fn native_slots(
         let private = matches!(&open, Open::Attach { lease, .. } if lease.is_private());
         let (hosted, tab) = hosted(tab);
         let host = host();
-        let (ids, policy) = (Arc::clone(&ids), policy.clone());
+        let (ids, policy, told) = (Arc::clone(&ids), policy.clone(), owned.clone());
         Box::pin(async move {
             let host = host.map_err(str::to_owned)?;
             let mut slot = host
                 .open_native(open, hosted)
                 .await
                 .map_err(|error| error.to_string())?;
+            if let Some(told) = told {
+                told.hold(slot.reads.resources.clone());
+            }
             let owned = slot.session.take();
             let session = slot.events.snapshot.session_id.ok_or(UNNAMED_SESSION)?;
             let served = host
@@ -563,7 +575,7 @@ pub(crate) fn tab_host(storage: StateDir, model: Model, tabs: TabChannel) -> Arc
 /// Opens tabs' sessions on `host` while it runs, leaving the test to shut it down.
 pub(crate) fn opener_on(host: &Arc<AcpHost>) -> TabOpener {
     let host = Arc::downgrade(host);
-    slots(move || host.upgrade().ok_or(HOST_STOPPED))
+    slots(move || host.upgrade().ok_or(HOST_STOPPED), None)
 }
 
 /// [`opener_on`], handing each tab its slot in place whatever [`HOST_ENV`] says, as the host's
@@ -604,13 +616,32 @@ pub(crate) struct Tab {
     /// The loop the tab's runtimes ask for restore holds and hand removals back to, as the
     /// event loop's tabs ask theirs: one gone unless a test runs the tab in a loop.
     pub(crate) loop_asks: LoopAsks,
+    /// The session the host last owned for the tab, `None` while the tab runs its own.
+    hosted: HostedRuntime,
+}
+
+/// What a test reaches the runtime of a session the host owns for a tab through, as the host
+/// does: the tab joined to it reads only what the channel carries.
+#[derive(Clone, Default)]
+struct HostedRuntime(Arc<Mutex<Option<SessionResourceSlot>>>);
+
+impl HostedRuntime {
+    #[cfg(unix)]
+    fn hold(&self, resources: SessionResourceSlot) {
+        *locked(&self.0) = Some(resources);
+    }
+
+    fn background(&self) -> Option<BackgroundTasks> {
+        locked(&self.0).as_ref()?.load().background.clone()
+    }
 }
 
 impl Tab {
     /// A tab over `storage` whose sessions run on `provider` under `app`'s permissions.
     pub(crate) fn new(storage: &StateDir, app: &App, provider: Arc<dyn Provider>) -> Self {
+        let hosted = HostedRuntime::default();
         Self {
-            opener: opener(storage.clone(), test_model()),
+            opener: hosting_opener(storage.clone(), test_model(), Some(hosted.clone())),
             model_slot: Arc::new(ArcSwap::from_pointee(ModelSlot {
                 model: test_model(),
                 provider,
@@ -628,7 +659,14 @@ impl Tab {
             pick_hold: None,
             stop_guards: None,
             loop_asks: LoopAsks::unheard(),
+            hosted,
         }
+    }
+
+    /// The background tasks of whoever runs the session `handles` reads: its own runtime in
+    /// place, or the one the host runs it with for the tab.
+    pub(crate) fn runtime_tasks(&self, handles: &AgentHandles) -> Option<BackgroundTasks> {
+        handles.background().or_else(|| self.hosted.background())
     }
 
     pub(crate) fn params(
@@ -942,7 +980,7 @@ mod tests {
         let mut app = test_app();
         let host = serving_host(app.storage.clone(), test_model());
         let mut tab = Tab::new(&app.storage, &app, Arc::new(PendingProvider));
-        tab.opener = native_slots(move || Ok(Arc::clone(&host)), None);
+        tab.opener = native_slots(move || Ok(Arc::clone(&host)), None, None);
         let handles = tab.open_app(&app, AgentConfig::default());
         handles.attach_app(&mut app);
         let copied = !app.runtime_in_process;
@@ -961,7 +999,7 @@ mod tests {
         let host = serving_host(app.storage.clone(), test_model());
         let mut tab = Tab::new(&app.storage, &app, Arc::new(PendingProvider));
         let serving = Arc::clone(&host);
-        tab.opener = native_slots(move || Ok(Arc::clone(&serving)), None);
+        tab.opener = native_slots(move || Ok(Arc::clone(&serving)), None, None);
         let handles = tab.open_app(&app, AgentConfig::default());
         handles.attach_app(&mut app);
         let session = app.state.session.id;
