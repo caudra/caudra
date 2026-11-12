@@ -1,9 +1,7 @@
 .cm-minimap { overflow: hidden; touch-action: none; background-color: var(--background); }
 .cm-minimap canvas { display: block; width: 100%; height: 100%; }
 .cm-minimap-slider {
-  position: absolute; top: 0; left: 0; right: 0; opacity: 0; transition: opacity 0.15s;
+  position: absolute; top: 0; left: 0; right: 0;
   background-color: color-mix(in srgb, var(--foreground) 12%, transparent);
 }
-.cm-minimap:hover .cm-minimap-slider, .cm-minimap-slider.cm-minimap-dragging { opacity: 1; }
 .cm-minimap-slider.cm-minimap-dragging { background-color: color-mix(in srgb, var(--foreground) 20%, transparent); }
-@media (hover: none) { .cm-minimap-slider { opacity: 1; } }
