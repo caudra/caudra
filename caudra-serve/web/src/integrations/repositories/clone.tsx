@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useId, useRef, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { SELF_NODE, type NodeId } from "@/lib/node"
+import { isAbsolute } from "@/lib/paths"
 import { randomId } from "@/lib/random-id"
+import { FolderPicker } from "@/projects/folder-picker"
 import { machineReachable, nodeLabel, remoteMachines, useApp } from "@/store"
 import { IntegrationFailure } from "../parts"
 import type { RepositorySummary } from "../schema"
@@ -12,37 +14,48 @@ import { useIntegrations } from "../use-integrations"
 import { repositoryConnections } from "./model"
 
 const SEARCH_DELAY = 250
+export const CLONE_FROM_SERVICE = "Clone from a service"
+export const PARENT_DIRECTORY = "Parent directory"
+export const BROWSE = "Browse…"
+export const CLONE_INTO = "Clone into"
+const CHOOSE = "Choose"
 
-export function CloneFromService({ node }: { node: NodeId }) {
+/** The services the page can clone from, none until one is connected. */
+function useCloneConnections() {
   const { data } = useIntegrations()
-  const connections = repositoryConnections(data)
-  const [open, setOpen] = useState(false)
-  if (!connections.length) return null
-  return <>
-    <Button type="button" variant="ghost" className="w-full justify-start text-xs pointer-coarse:min-h-11" onClick={() => setOpen(true)}>Clone from a service</Button>
-    {open && <CloneForm node={node} connections={connections} close={() => setOpen(false)} />}
-  </>
+  return repositoryConnections(data)
 }
 
-function CloneForm({ node: initialNode, connections, close }: { node: NodeId; connections: ReturnType<typeof repositoryConnections>; close: () => void }) {
+/** Asks for a repository to clone, once a service to clone from is connected. */
+export function CloneFromService({ onClick }: { onClick: () => void }) {
+  if (!useCloneConnections().length) return null
+  return <Button type="button" variant="ghost" className="pointer-coarse:min-h-11" onClick={onClick}>{CLONE_FROM_SERVICE}</Button>
+}
+
+/** Clones a repository a service lists into a folder of `node`, starting from `parent`. */
+export function CloneForm({ node: initialNode, parent: initialParent, close }: { node: NodeId; parent: string; close: () => void }) {
+  const connections = useCloneConnections()
   const client = useApp(state => state.integrationsClient)
   const clone = useApp(state => state.cloneProject)
   const [node, setNode] = useState(initialNode)
   const nodes = useApp(useShallow(state => [SELF_NODE, ...remoteMachines(state).map(machine => machine.id)]))
   const nodeNames = useApp(useShallow(state => nodes.map(node => nodeLabel(state, node))))
   const reachable = useApp(state => machineReachable(state, node))
-  const [connection, setConnection] = useState(connections[0]!.connection.id)
+  const [connection, setConnection] = useState(connections[0]?.connection.id ?? "")
   const [query, setQuery] = useState("")
   const [items, setItems] = useState<RepositorySummary[]>([])
   const [selected, setSelected] = useState<RepositorySummary | null>(null)
   const [cursor, setCursor] = useState<string | null>(null)
-  const [parent, setParent] = useState("")
+  const [parent, setParent] = useState(initialParent)
+  const [browsing, setBrowsing] = useState(false)
+  const parentId = useId()
   const [name, setName] = useState("")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>(null)
   const version = useRef(0)
   const paging = useRef(false)
   useEffect(() => {
+    if (!connection) return
     const current = ++version.current
     setItems([]); setCursor(null); setSelected(null); setError(null); setBusy(true)
     const timer = setTimeout(() => {
@@ -64,7 +77,7 @@ function CloneForm({ node: initialNode, connections, close }: { node: NodeId; co
     finally { paging.current = false; if (current === version.current) setBusy(false) }
   }
   return <Dialog open onOpenChange={value => { if (!value) close() }}><DialogContent className="max-h-[90dvh] overflow-auto">
-    <DialogHeader><DialogTitle>Clone from a service</DialogTitle><DialogDescription>Git uses this machine's credentials. Enter an absolute path to an allowed parent directory.</DialogDescription></DialogHeader>
+    <DialogHeader><DialogTitle>{CLONE_FROM_SERVICE}</DialogTitle><DialogDescription>Git uses this machine's credentials. Enter an absolute path to an allowed parent directory, or browse for one.</DialogDescription></DialogHeader>
     <form className="space-y-3" onSubmit={event => {
       event.preventDefault()
       if (!selected || !parent.trim() || !reachable) return
@@ -77,12 +90,16 @@ function CloneForm({ node: initialNode, connections, close }: { node: NodeId; co
       {busy && <p role="status" className="text-sm">Searching repositories…</p>}
       {!busy && !items.length && !error && <p className="text-sm text-muted-foreground">No repositories found.</p>}
       {cursor && <Button type="button" variant="ghost" className="pointer-coarse:min-h-11" disabled={busy} onClick={() => { void more() }}>Load more</Button>}
-      <label className="grid gap-1 text-sm">Parent directory<Input value={parent} onChange={event => setParent(event.target.value)} placeholder="Absolute path of a directory" required /></label>
+      <div className="grid gap-1 text-sm"><label htmlFor={parentId}>{PARENT_DIRECTORY}</label><div className="flex gap-1">
+        <Input id={parentId} value={parent} onChange={event => setParent(event.target.value)} placeholder="Absolute path of a directory" required />
+        <Button type="button" variant="outline" className="shrink-0 pointer-coarse:min-h-11" disabled={!reachable} onClick={() => setBrowsing(true)}>{BROWSE}</Button>
+      </div></div>
       <label className="grid gap-1 text-sm">Machine<select value={node} onChange={event => { const selected = nodes.find(node => node === event.target.value); if (selected) setNode(selected) }} className="h-9 rounded-md border bg-background px-2 pointer-coarse:min-h-11">{nodes.map((node, index) => <option key={node} value={node}>{nodeNames[index]}</option>)}</select></label>
       <label className="grid gap-1 text-sm">Folder name (optional)<Input value={name} onChange={event => setName(event.target.value)} placeholder={selected?.path.split("/").at(-1)} /></label>
       {error !== null && <IntegrationFailure error={error} />}
       <Button className="pointer-coarse:min-h-11" disabled={!selected || !parent.trim() || !reachable}>Clone</Button>
     </form>
+    {browsing && <FolderPicker node={node} title={CLONE_INTO} action={CHOOSE} {...(isAbsolute(parent.trim()) ? { start: parent.trim() } : {})} pick={async path => { setParent(path); return null }} close={() => setBrowsing(false)} />}
   </DialogContent></Dialog>
 }
 

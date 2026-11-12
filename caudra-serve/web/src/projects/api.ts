@@ -1,5 +1,7 @@
+import { z } from "zod"
+
 import { isWorktreeTab, type CenterTab } from "@/center/model"
-import { signedIn } from "@/lib/api"
+import { Refused, signedIn } from "@/lib/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
 import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
 import { baseName } from "@/lib/paths"
@@ -19,6 +21,10 @@ export function projectPath(projectId: string, node?: NodeId): string {
 
 export function projectWorktreesPath(projectId: string, node?: NodeId): string {
   return `${projectPath(projectId, node)}/worktrees`
+}
+
+export function foldersPath(node?: NodeId): string {
+  return `${nodePrefix(node)}/folders`
 }
 
 export function worktreePath(worktreeId: string, node?: NodeId): string {
@@ -209,11 +215,43 @@ export function goneTabs(
   }
 }
 
+const blockerSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("session"), id: z.string(), name: z.string(), state: z.enum(["working", "stopping", "open", "elsewhere"]) }),
+  z.object({ kind: z.literal("file"), path: z.string() }),
+  z.object({ kind: z.literal("terminal"), id: z.number() }),
+])
+
+/** What keeps a removal from going ahead, as a refusal names it. */
+export type Blocker = z.infer<typeof blockerSchema>
+
+const blockedSchema = z.object({ blockers: z.array(blockerSchema) })
+
+/** The blockers a refusal names, none for any other error. */
+export function blockersOf(error: unknown): Blocker[] {
+  if (!(error instanceof Refused)) return []
+  return blockedSchema.safeParse(error.details).data?.blockers ?? []
+}
+
+const foldersSchema = z.object({
+  path: z.string(),
+  parent: z.string().nullable(),
+  repository: z.boolean(),
+  folders: z.array(z.object({ name: z.string(), repository: z.boolean() })),
+  truncated: z.boolean(),
+  home: z.string().nullish(),
+  roots: z.array(z.string()).nullish(),
+})
+
+/** One folder of a machine, its subfolders, and where a browser of them starts. */
+export type Folders = z.infer<typeof foldersSchema>
+
 export interface ProjectsApi {
   clone: (request: CloneRequest) => Promise<Project>
   cancelClone: (id: string) => Promise<void>
   list: () => Promise<Project[]>
   add: (path: string) => Promise<Project>
+  /** The subfolders of `path`, or of the machine's home or first root when absent. */
+  folders: (path: string | undefined, hidden: boolean) => Promise<Folders>
   /** Hides the project, archives its sessions, and closes its sessions, terminals and browser. */
   remove: (projectId: string) => Promise<void>
   /** A worktree on `branch`, or on a branch named for it when empty. */
@@ -242,6 +280,10 @@ export function projectsApi(fetch: Fetch, storage: TokenStorage, node: NodeId, i
     cancelClone: async id => { await send(`${projectsPath(node)}/clone/${encodeURIComponent(id)}`, { method: "DELETE" }) },
     list: async () => ((await (await send(projectsPath(node))).json()) as Project[]).map((project) => placed(project, node, instance)),
     add: async (path) => placed(await post(projectsPath(node), { path }), node, instance),
+    folders: async (path, hidden) => {
+      const query = new URLSearchParams({ ...(path === undefined ? {} : { path }), hidden: String(hidden) })
+      return foldersSchema.parse(await (await send(`${foldersPath(node)}?${query}`)).json())
+    },
     remove: async (projectId) => {
       await send(projectPath(projectId, node), { method: "DELETE" })
     },

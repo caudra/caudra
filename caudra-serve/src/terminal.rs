@@ -208,7 +208,7 @@ static LEFT_RUNNING: AtomicUsize = AtomicUsize::new(0);
 #[cfg(unix)]
 type Shell = Box<dyn Child + Send + Sync>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub(crate) struct TerminalId(u64);
 
@@ -2070,8 +2070,8 @@ pub(crate) struct TerminalClaim<'a> {
 /// Why the terminals did not claim a worktree.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Unclaimed {
-    /// This many terminals started inside it, or are starting there.
-    Open(usize),
+    /// These terminals started inside it, or are starting there.
+    Open(Vec<TerminalId>),
     /// The server's stop closed the terminals.
     Stopping,
 }
@@ -2111,12 +2111,14 @@ impl Terminals {
         if open.closed {
             return Err(Unclaimed::Stopping);
         }
-        let inside = open
+        let mut inside: Vec<TerminalId> = open
             .places
-            .values()
-            .filter(|place| claimed.holds(&place.working))
-            .count();
-        if inside > 0 {
+            .iter()
+            .filter(|(_, place)| claimed.holds(&place.working))
+            .map(|(&id, _)| id)
+            .collect();
+        if !inside.is_empty() {
+            inside.sort_unstable();
             return Err(Unclaimed::Open(inside));
         }
         open.last_claim += 1;

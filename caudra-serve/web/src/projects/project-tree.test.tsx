@@ -3,13 +3,15 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { chatTab } from "@/center/model"
+import { chatTab, DEFAULT_LAYOUT, tabId } from "@/center/model"
 import { SidebarProvider } from "@/components/ui/sidebar"
 import type { SessionStatus } from "@/events/stream"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
+import { baseName } from "@/lib/paths"
 import { instancePath } from "@/nodes/routing"
 import {
+  foldersPath,
   NO_PROJECTS,
   projectPath,
   projectsPath,
@@ -21,10 +23,10 @@ import {
   type Worktree,
 } from "@/projects/api"
 import { ProjectTree, removalQuestion } from "@/projects/project-tree"
-import { REMOVAL_EFFECT, SESSIONS_TO_ARCHIVE, TABS_TO_CLOSE, TERMINALS_TO_CLOSE, WORKING, WORKING_REFUSES } from "@/projects/remove-project"
+import { removalPreview, REMOVAL_EFFECT, SESSIONS_TO_ARCHIVE, TABS_TO_CLOSE, TERMINALS_TO_CLOSE, WORKING, WORKING_REFUSES, type RemovalState } from "@/projects/remove-project"
 import { appRouter, type AppRouter } from "@/router"
 import type { ListedSession } from "@/sessions/api"
-import { createAppStore, OFFLINE, StoreContext, type AppStore } from "@/store"
+import { createAppStore, OFFLINE, StoreContext, terminalTab, type AppStore } from "@/store"
 
 const PROJECTS_PATH = projectsPath()
 
@@ -100,6 +102,11 @@ const UNSEEN_PROJECT: Project = {
 const APP_GROUP = projectGroup(APP)
 const LINKED_GROUP = worktreeGroup(APP.worktrees![1]!)
 const NO_SESSIONS = { sessions: [], nextCursor: null }
+const WORK = "/work"
+const ADD_PROJECT_BUTTON = '[data-testid="add-project"]'
+const FOLDER_PICKER = '[data-testid="folder-picker"]'
+const FOLDER_ROW = '[data-testid="folder-row"]'
+const FOLDER_PICK = '[data-testid="folder-pick"]'
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -161,6 +168,11 @@ function listing(projects: Project[], change: Answer = () => new Response(null, 
     }
     if (asked.path === PROJECTS_PATH) {
       return Response.json(projects)
+    }
+    const url = new URL(asked.path, "http://localhost")
+    if (url.pathname === foldersPath()) {
+      const path = url.searchParams.get("path") ?? WORK
+      return Response.json({ path, parent: null, repository: false, folders: [{ name: baseName(NOTES), repository: false }], truncated: false, home: WORK, roots: null })
     }
     return Response.json(asked.path.endsWith("/sessions") ? NO_SESSIONS : [])
   }
@@ -302,29 +314,35 @@ test("picking a project with no session open stays where the page is", async () 
   expect(router.history.length).toBe(1)
 })
 
-test("a project added by path is picked, and listed once the event stream tells it", async () => {
+test("a project added from the folder browser is picked, and listed once the event stream tells it", async () => {
   const { store, container, changes } = await shown([], () => Response.json(NOT_GIT, { status: 201 }))
 
-  click(container, '[data-testid="add-project"]')
-  type(container, '[data-testid="add-project-form"]', NOTES)
+  click(container, ADD_PROJECT_BUTTON)
+  await settle()
+  click(document.body, FOLDER_ROW)
+  await settle()
+  click(document.body, FOLDER_PICK)
   await settle()
   act(() => store.getState().hearProjects(SELF_NODE, [NOT_GIT]))
 
   expect(changes()).toEqual([{ path: PROJECTS_PATH, method: "POST", body: { path: NOTES } }])
   expect(store.getState().group).toEqual(projectGroup(NOT_GIT))
-  expect(container.querySelector('[data-testid="add-project-form"]')).toBeNull()
+  expect(document.querySelector(FOLDER_PICKER)).toBeNull()
   expect(container.querySelector(`[data-project-id="${NOT_GIT.id}"]`)).not.toBeNull()
 })
 
-test("a path the server refuses keeps the form open and says why", async () => {
+test("a folder the server refuses to add keeps the browser open and says why there", async () => {
   const { container } = await shown([], () => new Response(`${NOT_A_DIRECTORY}\n`, { status: BAD_REQUEST }))
 
-  click(container, '[data-testid="add-project"]')
-  type(container, '[data-testid="add-project-form"]', "/nowhere")
+  click(container, ADD_PROJECT_BUTTON)
+  await settle()
+  type(document.body, `${FOLDER_PICKER} form`, "/nowhere")
+  await settle()
+  click(document.body, FOLDER_PICK)
   await settle()
 
-  expect(container.querySelector('[data-testid="add-project-form"]')).not.toBeNull()
-  expect(container.querySelector(REFUSAL)?.textContent).toBe(NOT_A_DIRECTORY)
+  expect(document.querySelector(`${FOLDER_PICKER} [role="alert"]`)?.textContent).toBe(NOT_A_DIRECTORY)
+  expect(container.querySelector(REFUSAL)).toBeNull()
 })
 
 test("a new worktree is created on its branch, picked, and opens a chat there", async () => {
@@ -469,6 +487,91 @@ test("a refused project removal keeps the project and shows why on its row", asy
   expect(container.querySelector(`[data-project-id="${APP.id}"]`)?.closest("li")?.querySelector(REFUSAL)?.textContent).toBe(HELD)
 })
 
+const jumps = (within: ParentNode) => [...within.querySelectorAll<HTMLElement>('[data-testid="jump"]')]
+const jumpTo = (within: ParentNode, name: string) => act(() => jumps(within).find((link) => link.textContent === name)!.click())
+
+test("the removal dialog links what it names, and a link closes it and shows that", async () => {
+  const router = routerAt(HOME)
+  await router.load()
+  const { store, container } = await removable(undefined, router)
+  act(() => store.getState().hearTerminals(SELF_NODE, [{ id: 3, cwd: `${LINKED}/src`, command: null, exited: false }]))
+
+  click(container, `[data-project-id="${APP.id}"] ~ [data-testid="remove-project"]`)
+  expect(jumps(dialog()!).map((link) => link.textContent)).toEqual([APP_SESSION.title, "src"])
+  jumpTo(dialog()!, "src")
+  const { center } = store.getState()
+
+  expect(dialog()).toBeNull()
+  expect(center.groups[center.activeGroup]!.active).toBe(tabId(terminalTab(3, SELF_NODE)))
+  click(container, `[data-project-id="${APP.id}"] ~ [data-testid="remove-project"]`)
+  jumpTo(dialog()!, APP_SESSION.title)
+  await settle()
+
+  expect(dialog()).toBeNull()
+  expect(router.state.location.pathname).toBe(`/sessions/${OPEN_SESSION}`)
+})
+
+test("a removal lists the sessions that refuse it first", () => {
+  const idle = { id: OTHER_SESSION, title: "Idle", cwd: MAIN, updated_at: 1 }
+  const project: Project = { ...APP, worktrees: [{ ...APP.worktrees![0]!, sessions: [idle] }, { ...APP.worktrees![1]!, sessions: [APP_SESSION] }] }
+  const state = { known: {}, sessions: {}, unseenSessions: {}, terminals: [], browserPages: {}, browserNews: {}, center: DEFAULT_LAYOUT }
+  const working = { [OPEN_SESSION]: { session: OPEN_SESSION, state: "working", subagents: [], more: 0, holder: { kind: "self" } } as unknown as SessionStatus }
+
+  const [sessions] = removalPreview({ ...state, statuses: working } as unknown as RemovalState, project)
+
+  expect(sessions!.items).toEqual([
+    { name: APP_SESSION.title, state: WORKING, jump: { kind: "session", id: OPEN_SESSION } },
+    { name: idle.title, jump: { kind: "session", id: OTHER_SESSION } },
+  ])
+})
+
+const TERMINAL_ID = 7
+const COMMAND = "bun dev"
+const CHANGED = "src/login.ts"
+const BLOCKED = {
+  error: DIRTY,
+  blockers: [
+    { kind: "session", id: OPEN_SESSION, name: APP_SESSION.title, state: "elsewhere" },
+    { kind: "file", path: CHANGED },
+    { kind: "terminal", id: TERMINAL_ID },
+    { kind: "terminal", id: TERMINAL_ID + 1 },
+  ],
+}
+
+test("a refusal links the sessions, changed files and listed terminals it names", async () => {
+  const router = routerAt(HOME)
+  await router.load()
+  const { store, container } = await shown([APP], () => Response.json(BLOCKED, { status: CONFLICT }), router)
+  act(() => {
+    store.getState().hearTerminals(SELF_NODE, [{ id: TERMINAL_ID, cwd: LINKED, command: COMMAND, exited: false }])
+    store.getState().pickProject(APP_GROUP)
+  })
+
+  click(container, '[data-testid="remove-worktree"]')
+  click(container, '[data-testid="confirm-remove"]')
+  await settle()
+  const blockers = container.querySelector(`${WORKTREE_ROW} [data-testid="refusal-blockers"]`)!
+
+  expect(container.querySelector(`${WORKTREE_ROW} ${REFUSAL}`)?.textContent).toBe(DIRTY)
+  expect(jumps(blockers).map((link) => [link.textContent, link.title])).toEqual([
+    [APP_SESSION.title, ""],
+    ["login.ts", CHANGED],
+    [COMMAND, ""],
+  ])
+  jumpTo(blockers, "login.ts")
+  const diff = tabId({ kind: "diff", node: SELF_NODE, worktree: "login", path: CHANGED, target: "working" })
+  const { center } = store.getState()
+
+  expect(center.groups[center.activeGroup]!.active).toBe(diff)
+  expect(store.getState().group).toEqual(LINKED_GROUP)
+  jumpTo(blockers, APP_SESSION.title)
+  await settle()
+
+  expect(router.state.location.pathname).toBe(`/sessions/${OPEN_SESSION}`)
+  click(container, `${REFUSAL} button`)
+  expect(store.getState().refusalBlockers).toEqual({})
+})
+
 test.each([
   ["a list", (answer: (response: Response) => void) => answer(Response.json([NOT_GIT]))],
   ["a failure", (answer: (response: Response) => void) => answer(new Response("gone\n", { status: UNAVAILABLE }))],
@@ -564,14 +667,12 @@ test("a revoked machine leaves the sidebar", async () => {
 })
 
 test("a machine's refusal shows on its own row, never on the server's row of the same ID", async () => {
-  const { container, machine, changes } = await twoMachines(
+  const { store, container, machine, changes } = await twoMachines(
     REMOTE_NODE,
     () => new Response(`${STOPPING}\n`, { status: UNAVAILABLE })
   )
 
-  click(container, `${MACHINE_GROUP}[data-node="${NODE}"] [data-testid="add-project"]`)
-  type(container, `${MACHINE_GROUP}[data-node="${NODE}"] [data-testid="add-project-form"]`, REMOTE_ROOT)
-  await settle()
+  await act(() => store.getState().addProject(REMOTE_ROOT, NODE))
 
   expect(changes()).toEqual([{ path: instancePath(projectsPath(NODE), REMOTE_NODE.instances[0]!.instance), method: "POST", body: { path: REMOTE_ROOT } }])
   expect(machine()?.querySelector(REFUSAL)?.textContent).toBe(STOPPING)

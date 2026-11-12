@@ -12,10 +12,11 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
 import { browserProjectKey, isWorktreeTab, type CenterTab } from "@/center/model"
-import { terminalLabel } from "@/center/tab-group"
+import { terminalLabel } from "@/terminal/api"
 import { nodeOf } from "@/lib/node"
 import { baseName } from "@/lib/paths"
 import { goneTabs, inProject, type Project } from "@/projects/api"
+import { JumpLink, type Jump } from "@/projects/jump"
 import { usePanel, useLeaveSession } from "@/router"
 import { sessionAttention } from "@/sessions/organization"
 import { useApp, type AppState } from "@/store"
@@ -36,10 +37,13 @@ const GRAPH = "Commit graph"
 const SHOWN_NAMES = 5
 
 type SessionState = typeof WORKING | typeof OPEN
+/** Sessions that refuse the removal list first, so the names shown include them. */
+const STATE_ORDER: (SessionState | undefined)[] = [WORKING, OPEN, undefined]
 
 export interface RemovalItem {
   name: string
   state?: SessionState
+  jump: Jump
 }
 
 export interface RemovalGroup {
@@ -76,18 +80,22 @@ export function removalPreview(state: RemovalState, project: Project): RemovalGr
     .filter((session) => !(Object.hasOwn(state.known, session.id) && state.known[session.id]!.archivedAt != null))
     .map((session): RemovalItem => {
       const name = Object.hasOwn(state.known, session.id) ? state.known[session.id]!.name : session.title
-      if (busy(state, session.id)) return { name, state: WORKING }
-      return Object.hasOwn(state.statuses, session.id) ? { name, state: OPEN } : { name }
+      const jump: Jump = { kind: "session", id: session.id }
+      if (busy(state, session.id)) return { name, state: WORKING, jump }
+      return Object.hasOwn(state.statuses, session.id) ? { name, state: OPEN, jump } : { name, jump }
     })
+    .sort((a, b) => STATE_ORDER.indexOf(a.state) - STATE_ORDER.indexOf(b.state))
   const terminals = state.terminals
     .filter((terminal) => nodeOf(terminal) === node && inProject(project, terminal.cwd))
-    .map((terminal) => ({ name: terminalLabel(terminal) }))
+    .map((terminal): RemovalItem => ({ name: terminalLabel(terminal), jump: { kind: "tab", tab: { kind: "terminal", id: terminal.id, node }, cwd: terminal.cwd } }))
   const key = browserProjectKey(node, project.id)
-  const pages = (state.browserPages[key] ?? state.browserNews[key]?.tabs ?? []).map((page) => ({ name: page.title || page.url }))
+  const pages = (state.browserPages[key] ?? state.browserNews[key]?.tabs ?? []).map(
+    (page): RemovalItem => ({ name: page.title || page.url, jump: { kind: "tab", tab: { kind: "browser", node, project: project.id, page: page.id }, cwd: project.root } })
+  )
   const gone = goneTabs(node, [project], [], () => undefined)
   const tabs = Object.values(state.center.tabs)
     .filter((tab) => isWorktreeTab(tab) && gone(tab))
-    .map((tab) => ({ name: tabName(tab) }))
+    .map((tab): RemovalItem => ({ name: tabName(tab), jump: { kind: "tab", tab: { ...tab, node } } }))
   return [
     { label: SESSIONS_TO_ARCHIVE, items: sessions },
     { label: TERMINALS_TO_CLOSE, items: terminals },
@@ -96,7 +104,7 @@ export function removalPreview(state: RemovalState, project: Project): RemovalGr
   ].filter((group) => group.items.length > 0)
 }
 
-function Group({ group }: { group: RemovalGroup }) {
+function Group({ group, onJump }: { group: RemovalGroup; onJump: () => void }) {
   const more = group.items.length - SHOWN_NAMES
   return (
     <section data-testid="removal-group" className="text-sm">
@@ -105,9 +113,11 @@ function Group({ group }: { group: RemovalGroup }) {
       </h3>
       <ul className="text-muted-foreground">
         {group.items.slice(0, SHOWN_NAMES).map((item, index) => (
-          <li key={index} className="truncate">
-            {item.name}
-            {item.state && <span className="ml-1 text-xs font-medium text-foreground">{item.state}</span>}
+          <li key={index} className="flex min-w-0 items-baseline">
+            <JumpLink jump={item.jump} onJump={onJump}>
+              {item.name}
+            </JumpLink>
+            {item.state && <span className="ml-1 shrink-0 text-xs font-medium text-foreground">{item.state}</span>}
           </li>
         ))}
         {more > 0 && <li>and {more} more</li>}
@@ -151,7 +161,7 @@ export function RemoveProjectDialog({ project, close }: { project: Project; clos
           <AlertDialogDescription>{REMOVAL_EFFECT}</AlertDialogDescription>
         </AlertDialogHeader>
         {groups.map((group) => (
-          <Group key={group.label} group={group} />
+          <Group key={group.label} group={group} onJump={close} />
         ))}
         {working && <p className="text-sm text-destructive">{WORKING_REFUSES}</p>}
         <AlertDialogFooter>

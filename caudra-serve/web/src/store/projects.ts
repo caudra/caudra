@@ -3,7 +3,7 @@ import type { StateCreator } from "zustand/vanilla"
 import { scopeKey } from "@/center/model"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { instanceKey, selectTarget } from "@/nodes/routing"
-import { covers, goneTabs, groupHolds, groupProject, inProject, placed, projectGroup, projectsApi, worktreeGroup, type CloneRequest, type Project, type SessionGroup, type Worktree } from "@/projects/api"
+import { blockersOf, covers, goneTabs, groupHolds, groupProject, inProject, placed, projectGroup, projectsApi, worktreeGroup, type Blocker, type CloneRequest, type Folders, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import { linkedMachines, remoteMachines, type AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
@@ -54,6 +54,8 @@ export interface ProjectsState {
   /** What a node last refused, by {@link refusalRow} of the project or
    * worktree ID it answers, or of {@link ADDING}. */
   refusals: Record<string, string>
+  /** What blocked each refusal in `refusals` that names its blockers. */
+  refusalBlockers: Record<string, Blocker[]>
   /** Lists the projects of the server's own node and of every linked machine. */
   refreshProjects: () => Promise<void>
   /** Shows the projects the event stream told `node` lists. */
@@ -66,6 +68,8 @@ export interface ProjectsState {
   /** Lists the project `path` is in on `node` from now on and picks it.
    * False when the node refused, which `refusals` then names. */
   addProject: (path: string, node?: NodeId, instance?: string) => Promise<boolean>
+  /** The subfolders of `path` on `node`, or of where its folders start when absent. */
+  listFolders: (path: string | undefined, hidden: boolean, node?: NodeId) => Promise<Folders>
   /** Creates a worktree of the project on `branch`, named for it when
    * empty, picks it, and opens a chat there. */
   createWorktree: (projectId: string, branch: string, node?: NodeId, instance?: string, options?: { base?: string; upstream?: string }) => Promise<boolean>
@@ -147,13 +151,17 @@ export function createProjectsSlice(
     }
 
     function refuse(row: string, error: unknown): false {
-      set({ refusals: { ...get().refusals, [row]: message(error) } })
+      set({
+        refusals: { ...get().refusals, [row]: message(error) },
+        refusalBlockers: { ...get().refusalBlockers, [row]: blockersOf(error) },
+      })
       return false
     }
 
     function dismissRefusal(row: string) {
       const { [row]: _dismissed, ...refusals } = get().refusals
-      set({ refusals })
+      const { [row]: _blockers, ...refusalBlockers } = get().refusalBlockers
+      set({ refusals, refusalBlockers })
     }
 
     async function chatIn(group: SessionGroup) {
@@ -195,6 +203,7 @@ export function createProjectsSlice(
       nodeProjects: {},
       projectsError: null,
       refusals: {},
+      refusalBlockers: {},
       refreshProjects,
       hearProjects: (node, tree) => {
         if (node === SELF_NODE) listing++
@@ -221,6 +230,10 @@ export function createProjectsSlice(
         }
         await refreshProjectsOf(node)
         return true
+      },
+      listFolders: async (path, hidden, node = SELF_NODE) => {
+        const target = selectTarget(get(), node, { ...(path === undefined ? {} : { cwd: path }), http: true })
+        return projectsApi(fetch, storage, node, target.instance).folders(path, hidden)
       },
       createWorktree: async (projectId, branch, node = SELF_NODE, instance, options) => {
         const row = refusalRow(projectId, node, instance)

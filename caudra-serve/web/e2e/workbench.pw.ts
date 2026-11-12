@@ -260,6 +260,7 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
       return document.elementFromPoint(bounds.left + bounds.width / 2, bounds.top + bounds.height / 2)?.closest(".cm-line")?.textContent ?? ""
     })
     await expect(minimap).toBeVisible()
+    await expect(minimap.locator(".cm-minimap-slider")).toHaveCSS("opacity", "1")
     const map = (await minimap.boundingBox())!
     await minimap.click({ position: { x: map.width / 2, y: map.height - 4 } })
     await expect.poll(centerLine).toMatch(/^export const line3\d\d = /)
@@ -270,6 +271,12 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
     await page.mouse.up()
     await expect.poll(scrollTop).toBe(0)
     await expect(longEditor.locator(".cm-activeLine")).toContainText("line50")
+    await page.mouse.move(map.x + map.width / 2, map.y + map.height - 4)
+    await page.mouse.down()
+    await expect.poll(centerLine).toMatch(/^export const line3\d\d = /)
+    await page.mouse.move(map.x + map.width / 2, map.y - map.height, { steps: 5 })
+    await page.mouse.up()
+    await expect.poll(scrollTop).toBe(0)
     const box = (await minimap.locator(".cm-minimap-slider").boundingBox())!
     await page.mouse.click(box.x + box.width / 2, box.y + box.height - 2)
     await expect.poll(scrollTop).toBeGreaterThan(0)

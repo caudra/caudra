@@ -68,7 +68,7 @@ import { checkouts, NO_PROJECTS } from "@/projects/api"
 import { sessionTitle } from "@/chat/chat-pane"
 import { ATTENTION_LABELS, sessionAttention } from "@/sessions/organization"
 import { everyProject, NO_STATUS, newTerminalRefusal, nodeLabel, StoreContext, terminalKey, useApp } from "@/store"
-import type { TerminalInfo } from "@/terminal/api"
+import { terminalLabel } from "@/terminal/api"
 import type { Progress } from "@/terminal/osc"
 import { useHostedWorkbench } from "@/workbench/editors"
 import { FileTabTools } from "@/workbench/file-tab-tools"
@@ -101,10 +101,6 @@ const FOCUS_STEP: Record<string, (index: number, count: number) => number> = {
   ArrowRight: (index, count) => (index + 1) % count,
   Home: () => 0,
   End: (_, count) => count - 1,
-}
-
-export function terminalLabel({ cwd, command }: Pick<TerminalInfo, "cwd" | "command">): string {
-  return command ?? baseName(cwd)
 }
 
 /** A program's progress report, as its tab shows it. */
