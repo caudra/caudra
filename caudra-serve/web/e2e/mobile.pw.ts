@@ -5,12 +5,15 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
+import { HIDE_KEYBOARD, SHOW_KEYBOARD } from "../src/terminal/extra-keys"
 import { finger } from "./finger"
 import { MOBILE_PROMPT, MOBILE_REPLY_START, MOBILE_WIDE_LINE } from "./model"
 
 const exec = promisify(execFile)
 const PHONES = ["phone", "phone-small"]
 const KEYBOARD_HEIGHT_RATIO = 0.55
+/** How far a finger drags the transcript, well past the slop that tells a drag from a tap. */
+const DISMISS_DRAG_PX = 40
 const MIN_TOUCH_TARGET = 44
 const LANDSCAPE_TABLET_HEIGHT = 768
 const ARCHIVE = /^Archive/
@@ -118,6 +121,23 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   await shot("keyboard")
   await page.getByTestId("prompt").fill("")
   await page.setViewportSize(viewport)
+  if (touch) {
+    const prompt = page.getByTestId("prompt")
+    const list = (await page.getByTestId("message-list").filter({ visible: true }).boundingBox())!
+    const [x, y] = [list.x + list.width / 2, list.y + list.height / 2]
+    await prompt.focus()
+    const drag = await finger(page)
+    await drag.hold([x, y], [x, y + DISMISS_DRAG_PX])
+    await drag.lift()
+    await drag.detach()
+    await expect(prompt).not.toBeFocused()
+    await prompt.focus()
+    await page.getByTestId("open-controls").filter({ visible: true }).tap()
+    await expect(page.getByTestId("controls-panel")).toBeVisible()
+    await expect(prompt).not.toBeFocused()
+    await page.getByRole("button", { name: "Close session controls", exact: true }).tap()
+    await expect(page.getByTestId("controls-panel")).toHaveCount(0)
+  }
 
   await page.goto(`${new URL(page.url()).pathname}?panel=files`)
   const tabs = page.getByRole("navigation", { name: phoneLayout ? "Workspace" : "Right panel", exact: true })
@@ -201,15 +221,26 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   const keys = page.getByRole("group", { name: "Terminal keys" }).filter({ visible: true })
   await shot("terminal")
   if (touch) {
-    await expect(page.locator(".xterm-helper-textarea").filter({ visible: true })).toBeFocused()
-    await keys.getByRole("button", { name: "Escape" }).click()
-    await keys.getByRole("button", { name: "Control" }).click()
+    const terminalField = page.locator(".xterm-helper-textarea").filter({ visible: true })
+    const toggle = keys.getByTestId("terminal-keyboard")
+    await expect(terminalField).not.toBeFocused()
+    await expect(toggle).toHaveAccessibleName(SHOW_KEYBOARD)
+    await keys.getByRole("button", { name: "Escape" }).tap()
+    await expect(terminalField).not.toBeFocused()
+    await toggle.tap()
+    await expect(terminalField).toBeFocused()
+    await expect(toggle).toHaveAccessibleName(HIDE_KEYBOARD)
+    await keys.getByRole("button", { name: "Control" }).tap()
+    await expect(terminalField).toBeFocused()
     await expect(keys.getByRole("button", { name: "Control" })).toHaveAttribute("aria-pressed", "true")
     await page.keyboard.type("c")
     await expect(keys.getByRole("button", { name: "Control" })).toHaveAttribute("aria-pressed", "false")
     await keys.getByRole("button", { name: "Tab" }).click()
     await keys.getByRole("button", { name: "Up arrow" }).click()
     await expect.poll(() => Buffer.concat(sent).toString("latin1")).toMatch(/\x1b[\s\S]*\x03[\s\S]*\t[\s\S]*\x1b[[O]A/)
+    await toggle.tap()
+    await expect(terminalField).not.toBeFocused()
+    await expect(toggle).toHaveAccessibleName(SHOW_KEYBOARD)
   } else await expect(keys).toHaveCount(0)
 
   if (touch) for (const target of await page.locator("button:visible").all()) {

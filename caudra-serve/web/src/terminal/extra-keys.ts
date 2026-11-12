@@ -12,6 +12,9 @@ const CONTROL_MASK = 0x1f
 export type Arrow = keyof typeof ARROW_FINALS
 export type ExtraKey = "Escape" | "Tab" | Arrow
 
+export const SHOW_KEYBOARD = "Show keyboard"
+export const HIDE_KEYBOARD = "Hide keyboard"
+
 /** The keys a touch keyboard lacks. */
 export const KEY_ROW: { key: ExtraKey | "Control"; label: string; name: string }[] = [
   { key: "Escape", label: "Esc", name: "Escape" },

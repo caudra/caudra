@@ -6,14 +6,16 @@ import { Unicode11Addon } from "@xterm/addon-unicode11"
 import { WebglAddon } from "@xterm/addon-webgl"
 import { Terminal as XTerm, type ILink } from "@xterm/xterm"
 import { getNonce } from "get-nonce"
+import { KeyboardIcon, KeyboardOffIcon } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 
 import { tabId } from "@/center/model"
 import type { NodeId } from "@/lib/node"
-import { COARSE_POINTER } from "@/lib/soft-keyboard"
+import { pressedWithoutPointer } from "@/lib/drag"
+import { COARSE_POINTER, moveKeyboardTo } from "@/lib/soft-keyboard"
 import { terminalTab, useApp } from "@/store"
-import { KEY_ROW, extraKeyBytes, withControl, type ExtraKey } from "@/terminal/extra-keys"
+import { HIDE_KEYBOARD, KEY_ROW, SHOW_KEYBOARD, extraKeyBytes, withControl, type ExtraKey } from "@/terminal/extra-keys"
 import { silenceNotice, type TerminalLink } from "@/terminal/link"
 import { fileLinks, lineText, type FileRef } from "@/terminal/file-links"
 import { linkHandler } from "@/terminal/links"
@@ -46,6 +48,7 @@ const SILENCE_CHECK_MS = 1000
 /** How often a terminal ages its predictions and reads the round trip. */
 const PREDICT_TICK_MS = 250
 const ALTERNATE_BUFFER = "alternate"
+const SCROLL_KEPT = { preventScroll: true }
 
 /** Whether the page coming back may hand the keyboard to the terminal on
  * `screen`: not while a dialog is open, nor away from a field the reader was
@@ -116,16 +119,20 @@ function seen(shown: boolean): boolean {
 
 /** One terminal's screen, streamed from the server while it is mounted.
  * It fits its pane while `shown`, and tells the server each new size. Shown,
- * it takes the keyboard, and takes it back as the page regains focus. */
+ * it takes the keyboard, and takes it back as the page regains focus, but
+ * never raises an on-screen keyboard nobody tapped for. */
 export function TerminalView({ id, node, shown }: { id: number; node: NodeId; shown: boolean }) {
   const host = useRef<HTMLDivElement>(null)
-  const focus = useRef<() => void>(() => undefined)
+  const field = useRef<HTMLTextAreaElement | null>(null)
   const press = useRef<(key: ExtraKey) => void>(() => undefined)
   const control = useRef(false)
   const visible = useRef(shown)
   const linked = useRef<TerminalLink | null>(null)
   const predict = useRef<(event: PredictEvent) => void>(() => undefined)
   const [controlHeld, setControlHeld] = useState(false)
+  // Whether the terminal has the focus. Android's back key lowers the keyboard and keeps the focus,
+  // so after it the toggle offers to hide the keyboard once more.
+  const [typing, setTyping] = useState(false)
   const [silence, setSilence] = useState<string | null>(null)
   const [touch] = useState(() => matchMedia(COARSE_POINTER).matches)
   const linkTerminal = useApp((state) => state.linkTerminal)
@@ -290,7 +297,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
     const observer = new ResizeObserver(refit)
     observer.observe(element)
     refit()
-    focus.current = () => xterm.focus()
+    field.current = xterm.textarea ?? null
     press.current = (key) =>
       xterm.input(
         extraKeyBytes(key, {
@@ -301,7 +308,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       )
     return () => {
       linked.current = null
-      focus.current = () => undefined
+      field.current = null
       press.current = () => undefined
       predict.current = () => undefined
       observer.disconnect()
@@ -339,13 +346,17 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
     const listening = window.setInterval(() => setSilence(silenceNotice(linked.current?.silence ?? null)), SILENCE_CHECK_MS)
     // A click on a tab focuses the tab itself once its handlers ran, so the
     // terminal takes the keyboard on the next frame.
-    const frame = requestAnimationFrame(() => focus.current())
+    const frame = requestAnimationFrame(() => moveKeyboardTo(field.current, SCROLL_KEPT))
     const refocus = () => {
       noticed()
       if (mayRefocus(element)) {
-        focus.current()
+        moveKeyboardTo(field.current, SCROLL_KEPT)
       }
     }
+    const typed = () => setTyping(element.contains(document.activeElement))
+    typed()
+    element.addEventListener("focusin", typed)
+    element.addEventListener("focusout", typed)
     window.addEventListener("focus", refocus)
     document.addEventListener("visibilitychange", refocus)
     return () => {
@@ -354,6 +365,8 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       cancelAnimationFrame(frame)
       window.removeEventListener("focus", refocus)
       document.removeEventListener("visibilitychange", refocus)
+      element.removeEventListener("focusin", typed)
+      element.removeEventListener("focusout", typed)
     }
   }, [shown, id, node, updateStatus])
   return (
@@ -371,7 +384,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
           role="group"
           aria-label="Terminal keys"
           className="flex shrink-0 overflow-x-auto border-t bg-background"
-          onPointerDown={(event) => event.preventDefault()}
+          data-keeps-keyboard
         >
           {KEY_ROW.map(({ key, label, name }) => (
             <button
@@ -380,17 +393,28 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
               aria-label={name}
               aria-pressed={key === "Control" ? controlHeld : undefined}
               className="min-h-11 min-w-11 shrink-0 px-3 font-mono text-xs hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring aria-pressed:bg-accent aria-pressed:text-accent-foreground"
-              onClick={() => {
+              onClick={(event) => {
                 if (key === "Control") {
                   control.current = !control.current
                   setControlHeld(control.current)
                 } else press.current(key)
-                focus.current()
+                if (pressedWithoutPointer(event)) field.current?.focus(SCROLL_KEPT)
+                else moveKeyboardTo(field.current, SCROLL_KEPT)
               }}
             >
               {label}
             </button>
           ))}
+          <button
+            type="button"
+            aria-label={typing ? HIDE_KEYBOARD : SHOW_KEYBOARD}
+            title={typing ? HIDE_KEYBOARD : SHOW_KEYBOARD}
+            data-testid="terminal-keyboard"
+            className="ml-auto flex min-h-11 min-w-11 shrink-0 items-center justify-center px-3 hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring [&_svg]:size-4"
+            onClick={() => (typing ? field.current?.blur() : field.current?.focus(SCROLL_KEPT))}
+          >
+            {typing ? <KeyboardOffIcon /> : <KeyboardIcon />}
+          </button>
         </div>
       )}
     </>
