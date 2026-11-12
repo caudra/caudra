@@ -5,7 +5,8 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { changeDiffSchema, type ChangeView, type EditRequest } from "@/acp/changes"
 import TurnFiles from "@/changes/turn-files"
-import { LiveOutput, StructuredOutput } from "@/chat/cards"
+import { LiveOutput } from "@/chat/tools/bodies/kit"
+import { OutputBody } from "@/chat/tools/bodies/output"
 import { ServicesContext } from "@/chat/transcript"
 import { createAppStore, StoreContext, type AppState } from "@/store"
 
@@ -71,7 +72,7 @@ async function settle() {
 }
 
 /** A card of `patch`, which this page has not asked the server about yet unless a test before did. */
-const patchCard = (patch: string) => <StructuredOutput output={{ Patch: { files: [{ path: PATH, patch, additions: 1, deletions: 1, truncated: false }] } }} />
+const patchCard = (patch: string) => <OutputBody output={{ Patch: { files: [{ path: PATH, patch, additions: 1, deletions: 1, truncated: false }] } }} scope="patch" />
 const gutter = (container: HTMLElement) => [...container.querySelectorAll<HTMLElement>(".cm-lineNumbers .cm-gutterElement")].filter(element => element.style.visibility !== "hidden" && element.textContent !== "").map(element => element.textContent)
 
 test("a patch card draws the server's view, numbered from where its hunk sits in the file", async () => {

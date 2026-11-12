@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react"
 
 import type { ChangeDiff as TurnDiff, TurnChanges } from "@/acp/changes"
-import { FileLink } from "@/chat/cards"
+import { FileLink } from "@/chat/file-link"
 import { ChangeDiff } from "@/chat/change-diff"
 import { DiffPending } from "@/diff/pending"
 import { changeTree, type ChangeNode } from "@/changes/tree"

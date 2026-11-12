@@ -1,0 +1,83 @@
+{
+  "toolName": "code",
+  "card": {
+    "collapsed": false,
+    "compact": false,
+    "write": false,
+    "row": false,
+    "live": "script",
+    "label": "Code",
+    "family": null,
+    "verbs": null,
+    "window": true
+  },
+  "output": {
+    "Code": {
+      "code": "const files = await glob(\"src/**/*.ts\")\nconst issues = await github.list_issues({ owner: \"caudra\" })\nconsole.log(`${files.length} files`)\nreturn { files: files.length, open: issues.length, first: issues[0] }",
+      "calls": [
+        {
+          "server": "caudra",
+          "tool": "file_glob",
+          "called_as": "glob",
+          "input": {
+            "pattern": "src/**/*.ts"
+          },
+          "status": "success",
+          "duration_ms": 14,
+          "hosted": {
+            "tool": "file_glob",
+            "effect": "read_only",
+            "output": {
+              "Plain": {
+                "text": "src/main.ts\nsrc/lib.ts\nsrc/util.ts\n"
+              }
+            }
+          }
+        },
+        {
+          "server": "github",
+          "tool": "list_issues",
+          "called_as": "github.list_issues",
+          "input": {
+            "owner": "caudra"
+          },
+          "status": "success",
+          "duration_ms": 420,
+          "output": {
+            "blocks": [
+              {
+                "kind": "text",
+                "text": "2 open issues"
+              }
+            ],
+            "structured": [
+              {
+                "number": 12,
+                "title": "Wheel capture in tool windows"
+              },
+              {
+                "number": 14,
+                "title": "Hold row height while running"
+              }
+            ]
+          }
+        },
+        {
+          "server": "github",
+          "tool": "delete_repo",
+          "input": {
+            "repo": "caudra"
+          },
+          "status": "refused",
+          "error": "The session does not allow this tool."
+        }
+      ],
+      "stdout": "3 files\n",
+      "result": "{\n  \"files\": 3,\n  \"open\": 2,\n  \"first\": {\n    \"number\": 12,\n    \"title\": \"Wheel capture in tool windows\"\n  }\n}",
+      "outcome": {
+        "status": "completed"
+      },
+      "duration_ms": 612
+    }
+  }
+}

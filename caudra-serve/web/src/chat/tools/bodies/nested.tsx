@@ -1,0 +1,82 @@
+import { useContext, useMemo } from "react"
+
+import { toolOutputSchema } from "@/acp/structured"
+import { brief } from "@/chat/budget"
+import { CodeBlock } from "@/chat/code-block"
+import { Entries, Text } from "@/chat/tools/bodies/kit"
+import { FallbackBody, OutputBody } from "@/chat/tools/bodies/output"
+import { ToolHeader } from "@/chat/tools/header"
+import { exitLabel, foundNothing, outputProblem, PROBLEM_LABELS, STATE_LABELS, verbFor, type HeaderParts, type Tone } from "@/chat/tools/model"
+import { useOpen } from "@/chat/tools/pins"
+import { toolEntry } from "@/chat/tools/registry"
+import { ServicesContext } from "@/chat/transcript"
+import type { Execution } from "@/chat/types"
+
+/** A call made inside another one, by a batch or a snippet, in the shape the row draws. */
+export interface NestedCall {
+  tool: string
+  execution: Execution
+  target: string
+  qualifier?: string
+  annotation?: string
+  durationMs?: number
+  source?: { code: string; language: string }
+  output?: unknown
+  input?: unknown
+  error?: string
+  /** Open until the reader closes it, as a call that changed something is. */
+  opened: boolean
+}
+
+function toneOf(execution: Execution, warned: boolean): Tone {
+  if (execution === "failed") return "failed"
+  if (execution === "awaitingApproval") return "attention"
+  return execution === "succeeded" && warned ? "warning" : null
+}
+
+/** One call inside another, drawn by the same header and the same bodies as a
+ * call of the turn's own, its pin kept under its parent's `scope`. */
+function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; scope: string }) {
+  const { sessionId = "" } = useContext(ServicesContext)
+  const output = useMemo(() => {
+    const parsed = call.output === undefined ? null : toolOutputSchema.safeParse(call.output)
+    return parsed?.success ? parsed.data : null
+  }, [call.output])
+  const [open, setOpen] = useOpen(`${sessionId}:${scope}`, call.opened || call.execution === "failed")
+  const entry = toolEntry(null, call.tool)
+  const problem = call.execution === "succeeded" ? outputProblem(output) : null
+  const parts: HeaderParts = {
+    execution: call.execution,
+    problem,
+    state: problem === null ? STATE_LABELS[call.execution] : PROBLEM_LABELS[problem].state,
+    verb: verbFor(call.execution, call.tool, entry.verbs),
+    target: brief(call.target),
+    literal: !!entry.literal,
+    qualifier: call.qualifier ?? exitLabel(output) ?? (call.execution === "failed" ? STATE_LABELS.failed : problem && PROBLEM_LABELS[problem].state),
+    annotation: call.annotation ?? null,
+    chips: [],
+    tone: toneOf(call.execution, problem !== null || foundNothing(output)),
+    clock: call.durationMs === undefined ? null : { ms: call.durationMs },
+  }
+  return (
+    <section className="tool" data-testid="nested-call" data-nested data-status={call.execution} data-tool={call.tool}>
+      <ToolHeader parts={parts} icon={entry.icon} open={open} onToggle={() => setOpen(!open)} />
+      {open && (
+        <div className="tool-body">
+          {call.source && <CodeBlock text={call.source.code} language={call.source.language} />}
+          {output ? <OutputBody output={output} depth={depth + 1} scope={scope} input={call.input} /> : call.output !== undefined && <FallbackBody value={call.output} />}
+          {call.error && <Text text={call.error} />}
+        </div>
+      )}
+    </section>
+  )
+}
+
+/** Calls inside a call, a page at a time, each a row of its own. */
+export function NestedCalls({ calls, depth, scope }: { calls: readonly NestedCall[]; depth: number; scope: string }) {
+  return (
+    <div className="tool-nested">
+      <Entries entries={calls}>{(call, index) => <NestedRow key={index} call={call} depth={depth} scope={`${scope}/${index}`} />}</Entries>
+    </div>
+  )
+}

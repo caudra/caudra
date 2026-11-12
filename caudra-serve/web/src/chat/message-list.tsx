@@ -4,6 +4,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { CITE_CONVERSATION } from "@/chat/cite-source"
 import { follow, FOLLOWING, unseenLabel, type FollowEvent, type FollowState, type ReadingPosition } from "@/chat/follow"
 import { FollowOutput } from "@/chat/follow-output"
+import { inCapturedWindow } from "@/chat/following-window"
 import { NearRoot } from "@/chat/near"
 import { itemsOf } from "@/chat/reducer"
 import { rowText, type TimelineRow } from "@/chat/timeline"
@@ -227,7 +228,7 @@ export const MessageList = memo(function MessageList({
         data-cite={CITE_CONVERSATION}
         data-follow={state.mode}
         onKeyDownCapture={(event) => {
-          if (keyContext(event.target, true).typing) return
+          if (keyContext(event.target, true).typing || inCapturedWindow(event.target)) return
           if (EARLIER_KEYS.includes(event.key)) dispatch({ type: "released" })
           if (event.key !== END_KEY) return
           if (current.current.mode === "following") toEnd()

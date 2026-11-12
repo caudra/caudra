@@ -1,4 +1,4 @@
-import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 
 import { CITE_THINKING } from "@/chat/cite-source"
 import type { MessageItem } from "@/chat/types"
@@ -6,13 +6,14 @@ import { BoundedText } from "@/chat/show-more"
 import { Button } from "@/components/ui/button"
 import { Clock } from "@/chat/clock-leaf"
 import { formatElapsed } from "@/chat/clock"
-import { FollowOutput } from "@/chat/follow-output"
+import { useFollowingWindow } from "@/chat/following-window"
 import { useStreaming } from "@/chat/streaming"
 import { brief } from "@/chat/budget"
+import { WindowControl } from "@/chat/tools/window"
 import "@/chat/streaming.css"
 
 const THINKING_CHARS = 4096
-const AT_END_PX = 2
+export const LIVE_REASONING = "Live reasoning"
 
 export function thinkingTitle(text: string, live: boolean): string {
   const complete = live ? text.slice(0, text.lastIndexOf("\n") + 1) : text
@@ -25,17 +26,9 @@ export function thinkingTitle(text: string, live: boolean): string {
 export function Thinking({ item }: { item: MessageItem }) {
   const live = useStreaming(item.key)
   const [expanded, setExpanded] = useState(false)
-  const [active, setActive] = useState(false)
-  const [paused, setPaused] = useState<string | null>(null)
   const since = useRef(Date.now())
-  const window = useRef<HTMLPreElement>(null)
-  const follow = useContext(FollowOutput)
   const title = thinkingTitle(item.text, live)
-  const tail = item.text.slice(-THINKING_CHARS)
-  useLayoutEffect(() => {
-    if (window.current && live && paused === null) window.current.scrollTop = window.current.scrollHeight
-    follow()
-  }, [tail, expanded, live, paused, follow])
+  const window = useFollowingWindow(item.text.slice(-THINKING_CHARS), live)
   useEffect(() => {
     if (!live) setExpanded(false)
   }, [live])
@@ -61,24 +54,12 @@ export function Thinking({ item }: { item: MessageItem }) {
       </div>
       {expanded && (live ? <>
         <pre
-          ref={window}
-          tabIndex={0}
-          aria-label="Live reasoning"
-          className={`max-h-48 whitespace-pre-wrap font-sans ${active ? "overflow-auto overscroll-contain" : "overflow-hidden"}`}
-          onPointerDown={() => setActive(true)}
-          onFocus={() => setActive(true)}
-          onBlur={() => setActive(false)}
-          onWheel={(event) => {
-            if (!active) return
-            event.stopPropagation()
-            if (event.deltaY < 0) setPaused(paused ?? tail)
-          }}
-          onScroll={(event) => {
-            const node = event.currentTarget
-            if (active && node.scrollHeight - node.scrollTop - node.clientHeight > AT_END_PX) setPaused(paused ?? tail)
-          }}
-        >{paused ?? tail}</pre>
-        {paused !== null && <Button variant="ghost" size="sm" onClick={() => setPaused(null)}>Resume reasoning</Button>}
+          {...window.props}
+          role="group"
+          aria-label={LIVE_REASONING}
+          className="max-h-[10lh] overflow-hidden whitespace-pre-wrap font-sans data-[captured]:overflow-auto data-[captured]:overscroll-contain"
+        >{window.shown}</pre>
+        <WindowControl paused={window.paused} resume={window.resume} />
       </> : (
         <BoundedText
           text={item.text}

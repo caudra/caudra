@@ -1,0 +1,278 @@
+import { test, expect, type Locator, type Page, type TestInfo } from "@playwright/test"
+import { execFile } from "node:child_process"
+import { readFileSync } from "node:fs"
+import { readFile } from "node:fs/promises"
+import { join } from "node:path"
+import { promisify } from "node:util"
+
+import { HOLD_PROMPT, HOLD_STATUS } from "./model"
+
+const FIXTURES = new URL("../src/chat/fixtures/structured/", import.meta.url)
+const SHELL_ID = "chat-tools-shell"
+const DEFERRED_PREFIX = "chat-tools-deferred"
+const WINDOW_LINES = 10
+const MORE_LINES = 20
+const SIDE_PARAGRAPHS = 30
+const DEFERRED_LINES = 6000
+const SLOP_PX = 1.5
+const WHEEL_PX = 120
+const FOLLOWING = "Following"
+const PAUSED = "Paused"
+const SHOW_RAW = "Show raw"
+const LOAD_FULL = "Load full output"
+const NOT_APPLIED = "Not applied"
+
+interface ToolsWindow extends Window {
+  toolSocket: WebSocket
+  deferredText: string
+}
+
+const fixture = (family: string) => JSON.parse(readFileSync(new URL(`body-${family}.json`, FIXTURES), "utf8"))
+const lines = (from: number, to: number) => Array.from({ length: to - from }, (_, index) => `test case ${from + index} ... ok`).join("\n") + "\n"
+
+/** Opens a session whose turn holds, so what the page is sent next lands in a running turn. Requests
+ * for the output of a deferred call are answered here, from `deferredText`, a page at a time. */
+async function start(page: Page) {
+  await page.addInitScript((prefix) => {
+    const NativeSocket = WebSocket
+    window.WebSocket = class extends NativeSocket {
+      constructor(url: string | URL, protocols?: string | string[]) {
+        super(url, protocols)
+        if (String(url).includes("/api/acp?")) (window as unknown as ToolsWindow).toolSocket = this
+      }
+      send(data: Parameters<WebSocket["send"]>[0]) {
+        const message = typeof data === "string" ? JSON.parse(data) : null
+        if (message?.method !== "_caudra/tool/output" || !String(message.params.toolCallId).startsWith(prefix)) return super.send(data)
+        const bytes = new TextEncoder().encode((window as unknown as ToolsWindow).deferredText)
+        const { offset, limit, handle } = message.params
+        const end = Math.min(bytes.length, offset + limit)
+        const result = { handle, bytes: bytes.length, offset, nextOffset: end === bytes.length ? null : end, text: new TextDecoder().decode(bytes.slice(offset, end)) }
+        setTimeout(() => this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ jsonrpc: "2.0", id: message.id, result }) })))
+      }
+    }
+  }, DEFERRED_PREFIX)
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
+  await page.getByTestId("cwd").fill(runtime.project)
+  await page.getByTestId("new-session").click()
+  await page.getByTestId("prompt").fill(HOLD_PROMPT)
+  await page.getByTestId("send").click()
+  await expect(page.getByText(HOLD_STATUS, { exact: true })).toBeVisible({ timeout: 15000 })
+}
+
+/** Hands the page a notification as if the server had sent it. */
+async function heard(page: Page, method: string, params: Record<string, unknown>) {
+  await page.evaluate(({ method, params }) => {
+    const sessionId = decodeURIComponent(location.pathname.split("/").at(-1)!)
+    ;(window as unknown as ToolsWindow).toolSocket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ jsonrpc: "2.0", method, params: { sessionId, ...params } }) }))
+  }, { method, params })
+}
+
+const update = (page: Page, update: Record<string, unknown>) => heard(page, "session/update", { update })
+const reply = (page: Page, messageId: string, text: string) => update(page, { sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text } })
+const printed = (page: Page, toolCallId: string, tail: string) => heard(page, "_caudra/event", { runId: null, event: { type: "shellOutput", toolCallId, tail, bytes: tail.length } })
+
+function call(page: Page, toolCallId: string, status: string, meta: Record<string, unknown>, extra: Record<string, unknown> = {}) {
+  return update(page, { sessionUpdate: "tool_call", toolCallId, title: toolCallId, status, _meta: { caudra: meta }, ...extra })
+}
+
+function settle(page: Page, toolCallId: string, meta: Record<string, unknown>) {
+  return update(page, { sessionUpdate: "tool_call_update", toolCallId, status: "completed", _meta: { caudra: meta } })
+}
+
+async function paint(page: Page) {
+  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+}
+
+const paragraphs = (label: string) => Array.from({ length: SIDE_PARAGRAPHS }, (_, index) => `${label} paragraph ${index}.\n\n`).join("")
+const toolRow = (page: Page, id: string) => page.locator(`[data-row-key="work:tool:${id}"], [data-row-key="tool:${id}"]`)
+const top = async (row: Locator) => (await row.boundingBox())!.y
+
+/** A shell call that has printed `count` lines under a reply long enough that the timeline
+ * scrolls, and above `below`, if anything. */
+async function runningShell(page: Page, count: number, below: string | null = paragraphs("Later")) {
+  const shell = fixture("shell")
+  await reply(page, "tools-above", paragraphs("Earlier"))
+  await call(page, SHELL_ID, "in_progress", { toolName: "shell", card: shell.card }, { rawInput: { command: "cargo test" } })
+  if (below !== null) await reply(page, "tools-below", below)
+  await printed(page, SHELL_ID, lines(0, count))
+  const window = toolRow(page, SHELL_ID).getByTestId("tool-window")
+  await expect(window).toContainText(`test case ${count - 1} ... ok`)
+  return window
+}
+
+/** Lets go of the timeline's end and brings `row` into view, as a reader scrolling back would. */
+async function readAt(page: Page, row: Locator) {
+  await page.getByTestId("message-list").dispatchEvent("wheel", { deltaY: -1 })
+  await expect(page.getByTestId("timeline")).toHaveAttribute("data-follow", "released")
+  await row.evaluate((element) => element.scrollIntoView({ block: "center" }))
+  await paint(page)
+}
+
+test("a running shell keeps its place while it prints and when it settles", async ({ page }) => {
+  await start(page)
+  await runningShell(page, WINDOW_LINES + 2)
+  const shell = toolRow(page, SHELL_ID)
+  const below = page.locator('[data-row-key="agent:tools-below"]')
+  await readAt(page, shell)
+  const shellTop = await top(shell)
+  const belowTop = await top(below)
+
+  for (let line = WINDOW_LINES + 2; line < WINDOW_LINES + MORE_LINES; line++) {
+    await printed(page, SHELL_ID, lines(0, line + 1))
+    await paint(page)
+    expect(Math.abs((await top(shell)) - shellTop)).toBeLessThan(SLOP_PX)
+    expect(Math.abs((await top(below)) - belowTop)).toBeLessThan(SLOP_PX)
+  }
+  await printed(page, SHELL_ID, lines(0, 1))
+  await paint(page)
+  expect(Math.abs((await top(below)) - belowTop)).toBeLessThan(SLOP_PX)
+
+  await settle(page, SHELL_ID, { output: fixture("shell").output })
+  await expect(shell.getByTestId("tool-card")).toHaveAttribute("data-status", "succeeded")
+  await paint(page)
+  expect(Math.abs((await top(shell)) - shellTop)).toBeLessThan(SLOP_PX)
+  const settled = await top(below)
+  await paint(page)
+  expect(Math.abs((await top(below)) - settled)).toBeLessThan(SLOP_PX)
+  await expect(shell.locator('[data-testid="tool-window"][data-live]')).toHaveCount(0)
+  await page.getByTestId("stop").click()
+})
+
+test("a shell that ends a followed timeline keeps its place when it settles shorter", async ({ page }) => {
+  await start(page)
+  await runningShell(page, WINDOW_LINES + 2, null)
+  await expect(page.getByTestId("timeline")).toHaveAttribute("data-follow", "following")
+  const shell = toolRow(page, SHELL_ID)
+  const content = shell.locator(".tool-body > *")
+  const contentHeight = () => content.evaluateAll((nodes) => nodes.reduce((sum, node) => sum + node.getBoundingClientRect().height, 0))
+  await paint(page)
+  const shellTop = await top(shell)
+  const runningHeight = await contentHeight()
+  const { Shell } = fixture("shell").output
+
+  await settle(page, SHELL_ID, { output: { Shell: { ...Shell, filter: null, stdout: lines(0, 1), stderr: "" } } })
+  await expect(shell.getByTestId("tool-card")).toHaveAttribute("data-status", "succeeded")
+  await paint(page)
+
+  expect(await contentHeight()).toBeLessThan(runningHeight)
+  expect(Math.abs((await top(shell)) - shellTop)).toBeLessThan(SLOP_PX)
+  await page.getByTestId("stop").click()
+})
+
+test("the wheel over a window scrolls the timeline until the reader clicks inside", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "a wheel is a desktop pointer")
+  await start(page)
+  const window = await runningShell(page, WINDOW_LINES + MORE_LINES)
+  const scroller = window.getByRole("group", { name: "Live output", exact: true })
+  const list = page.getByTestId("message-list")
+  await readAt(page, toolRow(page, SHELL_ID))
+  const box = (await scroller.boundingBox())!
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+  const scrolled = () => list.evaluate((node) => node.scrollTop)
+  const inside = () => scroller.evaluate((node) => node.scrollTop)
+  const listBefore = await scrolled()
+  const windowBefore = await inside()
+
+  await page.mouse.wheel(0, -WHEEL_PX)
+  await expect.poll(scrolled).toBeLessThan(listBefore)
+  expect(await inside()).toBe(windowBefore)
+  await expect(window).toContainText(FOLLOWING)
+
+  const moved = (await scroller.boundingBox())!
+  await page.mouse.click(moved.x + moved.width / 2, moved.y + moved.height / 2)
+  await expect(scroller).toHaveAttribute("data-captured", "true")
+  const listHeld = await scrolled()
+  await page.mouse.wheel(0, -WHEEL_PX)
+  await expect.poll(inside).toBeLessThan(windowBefore)
+  expect(await scrolled()).toBe(listHeld)
+  await expect(window).toContainText(PAUSED)
+  await page.getByTestId("stop").click()
+})
+
+/** Each kind of body, drawn from its fixture, saved in both themes for a person to look at. */
+test("tool bodies draw their outputs", async ({ page }, info) => {
+  await start(page)
+  const shots: string[] = []
+  const shoot = async (name: string) => {
+    for (const scheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme: scheme })
+      await paint(page)
+      await page.getByTestId("timeline").screenshot({ path: shotPath(info, scheme, name), animations: "disabled" })
+    }
+    shots.push(name)
+  }
+  const opened = async (id: string) => {
+    const row = toolRow(page, id)
+    const toggle = row.locator(".tool-toggle").first()
+    if ((await toggle.getAttribute("aria-expanded")) === "false") await toggle.click()
+    return row
+  }
+
+  const window = await runningShell(page, WINDOW_LINES + 5, "Below the running shell.")
+  await expect(window).toContainText(FOLLOWING)
+  await shoot("shell-running")
+  await settle(page, SHELL_ID, { output: fixture("shell").output })
+  const shell = toolRow(page, SHELL_ID)
+  await shell.getByRole("button", { name: SHOW_RAW, exact: true }).click()
+  await expect(shell.getByRole("region", { name: "stderr", exact: true })).toContainText("error: test failed")
+  await expect(shell).toContainText("Exit 101")
+  await shoot("shell-settled")
+
+  const edit = fixture("edit")
+  await call(page, "chat-tools-edit", "pending", { toolName: "file_edit", card: edit.card, preview: edit.preview, stage: "drafting" })
+  const editRow = toolRow(page, "chat-tools-edit")
+  await expect(editRow.locator('.tool-change[data-state="proposed"]')).toBeVisible()
+  await shoot("edit-proposed")
+  await settle(page, "chat-tools-edit", { output: edit.output })
+  await expect(editRow.locator('.tool-change[data-state="applied"]')).toBeVisible()
+  await shoot("edit-applied")
+  await call(page, "chat-tools-edit-failed", "pending", { toolName: "file_edit", card: edit.card, preview: edit.preview, stage: "drafting" })
+  await update(page, { sessionUpdate: "tool_call_update", toolCallId: "chat-tools-edit-failed", status: "failed", _meta: { caudra: { outcome: "denied" } } })
+  await expect(toolRow(page, "chat-tools-edit-failed").locator('.tool-change[data-state="proposed"]')).toContainText(NOT_APPLIED)
+  await shoot("edit-not-applied")
+
+  const search = fixture("search")
+  await call(page, "chat-tools-search", "completed", search, { rawInput: { pattern: "(?i)follow" } })
+  const searchRow = await opened("chat-tools-search")
+  await expect(searchRow.locator("mark").first()).toBeVisible()
+  await shoot("search")
+
+  await call(page, "chat-tools-batch", "completed", fixture("batch"))
+  const batch = await opened("chat-tools-batch")
+  await expect(batch.getByTestId("nested-call")).toHaveCount(3)
+  await batch.getByTestId("nested-call").filter({ hasText: "2 reads" }).locator(".tool-toggle").click()
+  await expect(batch.getByTestId("nested-call")).toHaveCount(5)
+  await shoot("batch")
+
+  const code = fixture("code")
+  await call(page, "chat-tools-code", "in_progress", { toolName: "code", card: code.card })
+  await settle(page, "chat-tools-code", { output: code.output })
+  const codeRow = await opened("chat-tools-code")
+  await expect(codeRow.getByTestId("json-tree")).toBeVisible()
+  await shoot("code")
+
+  await call(page, "chat-tools-mcp", "completed", fixture("mcp"))
+  const mcp = await opened("chat-tools-mcp")
+  await expect(mcp.getByTestId("json-tree")).toBeVisible()
+  await shoot("mcp")
+
+  const deferredText = JSON.stringify({ Shell: { ...fixture("shell").output.Shell, filter: null, stdout: lines(0, DEFERRED_LINES), model_text: lines(0, DEFERRED_LINES) } })
+  await page.evaluate((text) => void ((window as unknown as ToolsWindow).deferredText = text), deferredText)
+  await call(page, `${DEFERRED_PREFIX}-1`, "completed", { toolName: "shell", card: fixture("shell").card, output: { deferred: true, bytes: Buffer.byteLength(deferredText), handle: "large" } })
+  const deferred = await opened(`${DEFERRED_PREFIX}-1`)
+  await expect(deferred.getByTestId("deferred-preview")).toContainText("test case 0 ... ok")
+  await shoot("deferred")
+  await deferred.getByRole("button", { name: LOAD_FULL, exact: true }).click()
+  await expect(deferred.locator('[data-card-kind="Shell"]')).toContainText("Exit 101")
+
+  expect(shots).toHaveLength(10)
+  await page.getByTestId("stop").click()
+})
+
+function shotPath(info: TestInfo, scheme: string, name: string) {
+  return join(process.env.E2E_ARTIFACTS!, "tools", `${info.project.name}-${scheme}-${name}.png`)
+}

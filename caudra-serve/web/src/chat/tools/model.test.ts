@@ -13,6 +13,7 @@ const SHELL_CARD: CardHints = { collapsed: false, compact: false, write: false, 
 const READ_CARD: CardHints = { collapsed: true, compact: false, write: false, row: true, live: null, label: "Read", family: "file_read", verbs: { plain: "Read", present: "Reading", past: "Read" } }
 const WRITE_CARD: CardHints = { ...READ_CARD, collapsed: false, row: false, write: true, family: "file_write", label: "Write" }
 const NO_FILES = "No files found"
+const EDIT_VERBS = { plain: "Edit", present: "Editing", past: "Edited" }
 
 function shell(overrides: Partial<ToolCallState> = {}, structured: StructuredTool = { card: SHELL_CARD }): ToolCallState {
   return {
@@ -103,6 +104,20 @@ describe("a call's header", () => {
   test("the target drops a verb its title repeats, and reads the command where the title only names the tool", () => {
     expect(header("succeeded").target).toBe(COMMAND)
     expect(headerOf(shell({ title: "Ran cargo check", execution: "succeeded" })).target).toBe("cargo check")
+  })
+
+  test.each<[string, Execution, string]>([
+    ["code", "succeeded", "Ran code"],
+    ["code", "running", "Running code"],
+    ["file_read", "succeeded", "Read"],
+  ])("a %s call the server sends no verbs for reads, %s, as the registry inflects it", (toolName, execution, verb) => {
+    expect(headerOf(shell({ toolName, execution }, {})).verb).toBe(verb)
+  })
+
+  test("an edit the model is still writing reads in the present, never as done", () => {
+    const card: CardHints = { ...WRITE_CARD, family: "file_edit", label: EDIT_VERBS.past, verbs: EDIT_VERBS }
+
+    expect(headerOf(shell({ toolName: "file_edit", execution: "drafting" }, { card })).verb).toBe(EDIT_VERBS.present)
   })
 
   test("a call with no hints reads its tool name as its verb", () => {

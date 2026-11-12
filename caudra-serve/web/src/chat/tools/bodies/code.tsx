@@ -1,0 +1,103 @@
+import { useMemo } from "react"
+
+import type { CodeCall } from "@/acp/structured"
+import { CodeBlock } from "@/chat/code-block"
+import { JsonTree } from "@/chat/tools/bodies/json-tree"
+import { Caption, Text, type BodyProps, type OutputOf } from "@/chat/tools/bodies/kit"
+import { NestedCalls, type NestedCall } from "@/chat/tools/bodies/nested"
+import type { Execution } from "@/chat/types"
+
+type Outcome = OutputOf<"Code">["outcome"]
+
+const SOURCE_LANGUAGE = "typescript"
+const EXECUTIONS: Record<CodeCall["status"], Execution> = {
+  running: "running",
+  success: "succeeded",
+  error: "failed",
+  refused: "failed",
+}
+const REFUSED = "Refused"
+export const PRINTED = "Printed"
+export const RETURNED = "Returned"
+/** How a run that did not finish well ended; a running or finished run says nothing here. */
+function endOf(outcome: Outcome): string | null {
+  switch (outcome.status) {
+    case "running":
+    case "completed":
+      return null
+    case "cancelled":
+      return "Cancelled"
+    case "raised":
+      return `Threw ${outcome.kind}: ${outcome.message}`
+    case "rejected":
+      return `Did not pass the type check: ${outcome.message}`
+    case "limited":
+      return `Stopped at a limit: ${outcome.message}`
+    case "unavailable":
+      return `Could not run: ${outcome.message}`
+    case "timed_out":
+      return `Timed out after ${outcome.after_secs}s`
+  }
+}
+
+/** The snippet a call runs, from its input, for a run whose output has not said it yet. */
+function sourceOf(input: unknown): string {
+  return typeof input === "object" && input !== null && "code" in input && typeof input.code === "string" ? input.code : ""
+}
+
+function hostCall(call: CodeCall): NestedCall {
+  return {
+    tool: call.hosted?.tool ?? `${call.server}.${call.tool}`,
+    execution: EXECUTIONS[call.status],
+    target: call.title ?? call.called_as ?? `${call.server}.${call.tool}`,
+    qualifier: call.status === "refused" ? REFUSED : undefined,
+    annotation: call.hosted?.annotation,
+    durationMs: call.duration_ms,
+    source: call.hosted?.input && ("Code" in call.hosted.input ? call.hosted.input.Code : call.hosted.input.Script),
+    output: call.hosted?.output ?? (call.output && { Mcp: call.output }),
+    input: call.input,
+    error: call.error ?? call.failure,
+    opened: call.hosted?.effect === "mutating",
+  }
+}
+
+/** A value the snippet returned: a tree where it reads as JSON, its text otherwise. */
+function Returned({ text }: { text: string }) {
+  const value = useMemo(() => {
+    try {
+      const parsed: unknown = JSON.parse(text)
+      return typeof parsed === "object" && parsed !== null ? parsed : undefined
+    } catch {
+      return undefined
+    }
+  }, [text])
+  return value === undefined ? <Text text={text} /> : <JsonTree value={value} />
+}
+
+/** A snippet: its source, the host calls it made as rows of their own, what
+ * it printed, what it returned, and how it ended where it did not end well. */
+export function CodeBody({ value, depth, scope, input }: BodyProps<OutputOf<"Code">>) {
+  const calls = useMemo(() => (value.calls ?? []).map(hostCall), [value.calls])
+  const source = value.code || sourceOf(input)
+  const outcome = endOf(value.outcome)
+  return (
+    <>
+      {source && <CodeBlock text={source} language={SOURCE_LANGUAGE} />}
+      {calls.length > 0 && <NestedCalls calls={calls} depth={depth} scope={scope} />}
+      {value.stdout && (
+        <>
+          <Caption>{PRINTED}</Caption>
+          <Text text={value.stdout} />
+        </>
+      )}
+      {value.result && (
+        <>
+          <Caption>{RETURNED}</Caption>
+          <Returned text={value.result} />
+        </>
+      )}
+      {outcome && <p className="text-destructive" data-outcome={value.outcome.status}>{outcome}</p>}
+      {value.state_note && <p className="text-muted-foreground">{value.state_note}</p>}
+    </>
+  )
+}

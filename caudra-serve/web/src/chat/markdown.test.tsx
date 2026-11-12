@@ -6,7 +6,7 @@ import { SHOWN_CHARS } from "@/chat/budget"
 import { linkable, markdownBlocks } from "@/chat/markdown"
 import { MessageList } from "@/chat/message-list"
 import { sourceOf } from "@/test/transcript"
-import { ToolContent } from "@/chat/tool-card"
+import { ToolContent } from "@/chat/tool-content"
 import type { Role } from "@/chat/types"
 
 const RECORDING = new URL("./fixtures/second-tab.jsonl", import.meta.url)

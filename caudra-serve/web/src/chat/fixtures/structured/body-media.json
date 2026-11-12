@@ -1,0 +1,28 @@
+{
+  "toolName": "view_image",
+  "card": {
+    "collapsed": false,
+    "compact": false,
+    "write": false,
+    "row": false,
+    "live": null,
+    "label": "Viewed image",
+    "family": "view_image",
+    "verbs": {
+      "plain": "View image",
+      "present": "Viewing image",
+      "past": "Viewed image"
+    },
+    "window": false
+  },
+  "output": {
+    "Image": {
+      "source": {
+        "type": "base64",
+        "media_type": "image/png",
+        "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+      },
+      "text": "screenshot.png · 1×1"
+    }
+  }
+}

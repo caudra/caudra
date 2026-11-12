@@ -1,0 +1,63 @@
+import { LINK_STYLE, linkable, Markdown } from "@/chat/markdown"
+import { JsonTree } from "@/chat/tools/bodies/json-tree"
+import { Entries, Text, type BodyProps, type OutputOf } from "@/chat/tools/bodies/kit"
+
+type Block = OutputOf<"Mcp">["blocks"][number]
+
+function ResourceLink({ uri }: { uri: string }) {
+  const href = linkable(uri)
+  return (
+    <p className="break-all">
+      {href ? (
+        <a href={href} target="_blank" rel="noopener noreferrer" className={LINK_STYLE}>
+          {uri}
+        </a>
+      ) : (
+        uri
+      )}
+    </p>
+  )
+}
+
+function BlockBody({ block }: { block: Block }) {
+  switch (block.kind) {
+    case "text":
+    case "excerpt":
+      return <Markdown text={block.text} />
+    case "structured":
+      return <JsonTree value={block.value} />
+    case "resource":
+    case "resource_link":
+      return (
+        <>
+          <ResourceLink uri={block.uri} />
+          {block.kind === "resource" && block.text && <Text text={block.text} />}
+        </>
+      )
+    case "image":
+    case "audio":
+      return (
+        <p>
+          {block.kind} · {block.bytes.toLocaleString()} bytes{block.mime_type && ` · ${block.mime_type}`}
+        </p>
+      )
+  }
+}
+
+/** What an MCP tool answered: its text as markdown, its structured content as a tree. */
+export function McpBody({ value }: BodyProps<OutputOf<"Mcp">>) {
+  return (
+    <>
+      {value.title && <h4>{value.title}</h4>}
+      <Entries entries={value.blocks}>
+        {(block, index) => (
+          <div key={index} data-block={block.kind}>
+            <BlockBody block={block} />
+          </div>
+        )}
+      </Entries>
+      {value.structured !== undefined && <JsonTree value={value.structured} />}
+      {value.schema_mismatch && <p>{value.schema_mismatch}</p>}
+    </>
+  )
+}

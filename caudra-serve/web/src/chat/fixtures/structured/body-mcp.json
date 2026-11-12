@@ -1,0 +1,39 @@
+{
+  "toolName": "mcp__github__get_issue",
+  "card": {
+    "collapsed": false,
+    "compact": false,
+    "write": false,
+    "row": false,
+    "live": null,
+    "label": "Get issue",
+    "family": null,
+    "verbs": null,
+    "window": false
+  },
+  "output": {
+    "Mcp": {
+      "title": "Issue 12",
+      "blocks": [
+        {
+          "kind": "text",
+          "text": "**Wheel capture in tool windows**\n\nThe wheel over a running window should scroll the timeline until the reader clicks inside."
+        },
+        {
+          "kind": "resource_link",
+          "uri": "https://github.com/caudra/caudra/issues/12",
+          "name": "Issue 12"
+        }
+      ],
+      "structured": {
+        "number": 12,
+        "state": "open",
+        "labels": [
+          "web",
+          "chat"
+        ],
+        "assignee": null
+      }
+    }
+  }
+}

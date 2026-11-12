@@ -6,7 +6,8 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { Markdown } from "@/chat/markdown"
 import { markdownBlocks, streamingText, wholeDocument } from "@/chat/markdown-blocks"
 import { mathDelimiters } from "@/chat/math-syntax"
-import { thinkingTitle, Thinking } from "@/chat/thinking"
+import { LIVE_REASONING, thinkingTitle, Thinking } from "@/chat/thinking"
+import { FOLLOWING, PAUSED, RESUME } from "@/chat/tools/window"
 import { TranscriptContext, fixedTranscript } from "@/chat/transcript"
 import { sessionOf } from "@/test/transcript"
 import type { MessageItem } from "@/chat/types"
@@ -147,9 +148,12 @@ describe("thinking summary", () => {
     const paused = window.textContent
     draw("# Inspecting cancellation\nEarlier reasoning.\nNewest reasoning.\nAppended while paused.")
     expect(window.textContent).toBe(paused)
-    const resume = [...host.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "Resume reasoning")!
+    expect(host.textContent).toContain(`${PAUSED} · ${RESUME}`)
+    const resume = [...host.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === RESUME)!
     act(() => resume.click())
     expect(window.textContent).toContain("Appended while paused.")
+    expect(host.textContent).toContain(FOLLOWING)
+    expect(host.querySelector(`[role="group"][aria-label="${LIVE_REASONING}"]`)).toBe(window)
     expect(host.querySelector('[data-testid="clock"]')).not.toBeNull()
   })
 })

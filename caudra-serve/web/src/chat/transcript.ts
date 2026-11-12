@@ -2,9 +2,10 @@ import { createContext, useContext, useMemo, useRef, useSyncExternalStore } from
 
 import type { EditRequest, ChangeView } from "@/acp/changes"
 import type { OutputPage } from "@/acp/structured"
+import { isOpen } from "@/chat/calls"
 import { EMPTY_TRANSCRIPT } from "@/chat/reducer"
 import { rowDeriver, type TimelineRow } from "@/chat/timeline"
-import type { ChatItem, ToolItem, Transcript } from "@/chat/types"
+import type { ChatItem, ToolCallState, ToolItem, Transcript } from "@/chat/types"
 import { StoreContext } from "@/store"
 
 /** A transcript a view reads piece by piece: each reader hears every change
@@ -26,6 +27,7 @@ export interface ChatServices {
 
 const NEVER_CHANGES = () => () => undefined
 const NO_KEYS: readonly string[] = []
+const LIVE_FIELD: keyof ToolCallState = "tail"
 
 const NO_TRANSCRIPT: TranscriptSource = { subscribe: NEVER_CHANGES, get: () => EMPTY_TRANSCRIPT }
 export const TranscriptContext = createContext<TranscriptSource>(NO_TRANSCRIPT)
@@ -64,6 +66,29 @@ export function useTranscript<T>(pick: (transcript: Transcript) => T, same?: (a:
 
 export function useItem(key: string): ChatItem | undefined {
   return useTranscript((transcript) => transcript.entities[key])
+}
+
+/** Whether two states of a call differ in more than the tail it prints while it runs. */
+function sameBesideTail(a: ChatItem | undefined, b: ChatItem | undefined): boolean {
+  if (a === b) return true
+  if (a?.type !== "tool" || b?.type !== "tool" || a.early !== b.early) return false
+  const fields = new Set([...Object.keys(a.call), ...Object.keys(b.call)])
+  fields.delete(LIVE_FIELD)
+  return [...fields].every((field) => a.call[field as keyof ToolCallState] === b.call[field as keyof ToolCallState])
+}
+
+/** The item `key` names, kept as it was while a call's live tail is all that
+ * changed: the window that draws the tail reads it with `useLiveTail`. */
+export function useShownItem(key: string): ChatItem | undefined {
+  return useTranscript((transcript) => transcript.entities[key], sameBesideTail)
+}
+
+/** What the call `key` printed so far, while it is still open. */
+export function useLiveTail(key: string): string {
+  return useTranscript((transcript) => {
+    const item = transcript.entities[key]
+    return item?.type === "tool" && isOpen(item.call.execution) ? (item.call.tail ?? "") : ""
+  })
 }
 
 /** The text of the message `key`, which only the leaf that draws it reads. */

@@ -1,0 +1,411 @@
+import { afterEach, describe, expect, test } from "bun:test"
+import { readdirSync, readFileSync } from "node:fs"
+import { act, type ReactNode } from "react"
+import { createRoot, type Root } from "react-dom/client"
+
+import type { ChangeView } from "@/acp/changes"
+import { toolOutputSchema, type BatchEntry, type StructuredTool, type ToolOutput } from "@/acp/structured"
+import { SUMMARY_CHARS } from "@/chat/budget"
+import { OPEN_FULL } from "@/chat/file-link"
+import { LINK_STYLE } from "@/chat/markdown"
+import { emptySession, reduce } from "@/chat/reducer"
+import { PRINTED, RETURNED } from "@/chat/tools/bodies/code"
+import { NOT_APPLIED } from "@/chat/tools/bodies/edit"
+import { JsonTree, showWhole } from "@/chat/tools/bodies/json-tree"
+import { ExitInHeader, LiveOutput, MAX_NESTING, PAGE_ENTRIES } from "@/chat/tools/bodies/kit"
+import { FallbackBody, OutputBody, TOO_DEEP } from "@/chat/tools/bodies/output"
+import { bodyOf } from "@/chat/tools/bodies/registry"
+import { MAX_MARKED_LINE, MAX_MARKED_LINES, MAX_MARKS_PER_LINE } from "@/chat/tools/bodies/search"
+import { cutLine, OUTPUT_LIMIT, SHOW_FILTERED, SHOW_RAW, STDERR } from "@/chat/tools/bodies/shell"
+import { toolEntry } from "@/chat/tools/registry"
+import { ToolRow } from "@/chat/tools/row"
+import { ServicesContext, TranscriptContext } from "@/chat/transcript"
+import { EDIT } from "@/diff/fixtures"
+import type { ChatEvent } from "@/chat/types"
+import { liveTranscript } from "@/test/transcript"
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+const fixtures = new URL("../../fixtures/structured/", import.meta.url)
+const BODY_FIXTURE = /^body-.+\.json$/
+const READ_ENTRY: BatchEntry = { tool: "file_read", effect: "mutating", summary: "a.rs", status: "Success", output: { Plain: { text: "deepest" } } }
+const EXIT = "Exit 101"
+const PRINTED_BYTES = 3 * 1024 * 1024
+/** Long enough that a backtracking match of a nested quantifier never ends. */
+const BACKTRACKING_RUN = 64
+/** Well under the second the engine backtracks for before it gives up on a match. */
+const PROMPT_MS = 500
+const mounted: Root[] = []
+
+afterEach(() => {
+  for (const root of mounted.splice(0)) act(() => root.unmount())
+  document.body.replaceChildren()
+})
+
+function mount(node: ReactNode): HTMLElement {
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  mounted.push(root)
+  act(() => root.render(node))
+  return container
+}
+
+function fixture(family: string): StructuredTool & { output: ToolOutput } {
+  return JSON.parse(readFileSync(new URL(`body-${family}.json`, fixtures), "utf8"))
+}
+
+function body(family: string, input?: unknown): HTMLElement {
+  return mount(<OutputBody output={fixture(family).output} scope={family} input={input} />)
+}
+
+function grep(groups: { line_nr: number; text: string; is_match: boolean }[][]): ToolOutput {
+  return { GrepResult: { entries: [{ path: "a.txt", groups: groups.map((lines) => ({ lines })) }] } }
+}
+
+function button(container: HTMLElement, text: string): HTMLButtonElement {
+  return [...container.querySelectorAll("button")].find((element) => element.textContent === text)!
+}
+
+/** A batch whose one entry is a batch, `levels` deep, each opened as a call that changed something is. */
+function nested(levels: number): ToolOutput {
+  let output: ToolOutput = { Batch: { entries: [READ_ENTRY], text: "" } }
+  for (let level = 1; level < levels; level++) output = { Batch: { entries: [{ ...READ_ENTRY, tool: "batch", output }], text: "" } }
+  return output
+}
+
+describe("body fixtures", () => {
+  const names = readdirSync(fixtures).filter((name) => BODY_FIXTURE.test(name))
+
+  test("cover every family a body is drawn for", () => {
+    expect(names.map((name) => name.slice("body-".length, -".json".length)).sort()).toEqual(["batch", "code", "edit", "mcp", "media", "read", "search", "shell", "task"])
+  })
+
+  test.each(names)("%s parses as a tool output and draws its own body", (name) => {
+    const output = toolOutputSchema.parse(JSON.parse(readFileSync(new URL(name, fixtures), "utf8")).output)
+    const container = mount(<OutputBody output={output} scope={name} />)
+
+    expect(container.querySelector("[data-card-kind]")?.getAttribute("aria-label")).toBe(bodyOf(Object.keys(output)[0]).label)
+    expect(container.textContent).not.toContain("[object Object]")
+  })
+})
+
+describe("bodies", () => {
+  test("a read links its file at the line it starts and says the range it covers", () => {
+    const container = body("read")
+
+    expect(container.querySelector("a")?.getAttribute("href")).toBe("?file=src%2Fchat%2Fclock.ts%3A12")
+    expect(container.textContent).toContain("Lines 12–15 of 88")
+  })
+
+  test("a search counts its matches and marks what the pattern found on matching lines only", () => {
+    const container = body("search", { pattern: "(?i)FOLLOW" })
+
+    expect(container.querySelector('[data-testid="search-counts"]')?.textContent).toBe("3 matches in 2 files")
+    expect([...container.querySelectorAll("mark")].map((mark) => mark.textContent)).toEqual(["follow", "Follow", "Follow", "Follow", "follow", "Follow", "follow"])
+    expect(container.querySelector('[data-hit="false"] mark')).toBeNull()
+  })
+
+  test("a search whose pattern this page cannot read still lists its lines unmarked", () => {
+    const container = body("search", { pattern: "(?P<name>follow" })
+
+    expect(container.querySelectorAll('[data-hit="true"]')).toHaveLength(3)
+    expect(container.querySelector("mark")).toBeNull()
+  })
+
+  test.each<[string, string, string]>([
+    ["repeats, even on a line it matches at once", "(a+)+$", "a".repeat(BACKTRACKING_RUN)],
+    ["can backtrack without end", "(a+)+$", `${"a".repeat(BACKTRACKING_RUN)}!`],
+    ["is literal but the line is too long to read", "a", "a".repeat(MAX_MARKED_LINE + 1)],
+  ])("a search whose pattern %s lists its lines unmarked, promptly", (_name, pattern, text) => {
+    const started = performance.now()
+    const container = mount(<OutputBody output={grep([[{ line_nr: 1, text, is_match: true }]])} scope="grep" input={{ pattern }} />)
+
+    expect(performance.now() - started).toBeLessThan(PROMPT_MS)
+    expect(container.querySelector('[data-hit="true"]')?.textContent).toContain(text)
+    expect(container.querySelector("mark")).toBeNull()
+  })
+
+  test("a search marks a bounded number of matches in a line and of lines in a body", () => {
+    const line = (line_nr: number) => ({ line_nr, text: "x ".repeat(MAX_MARKS_PER_LINE * 2), is_match: true })
+    const groups = Array.from({ length: Math.ceil((MAX_MARKED_LINES + 1) / PAGE_ENTRIES) }, (_, group) => Array.from({ length: PAGE_ENTRIES }, (_, index) => line(group * PAGE_ENTRIES + index)))
+    const container = mount(<OutputBody output={grep(groups)} scope="grep" input={{ pattern: "x" }} />)
+    const lines = [...container.querySelectorAll('[data-hit="true"]')]
+
+    expect(lines.length).toBeGreaterThan(MAX_MARKED_LINES)
+    expect(lines[0].querySelectorAll("mark")).toHaveLength(MAX_MARKS_PER_LINE)
+    expect(lines.filter((element) => element.querySelector("mark"))).toHaveLength(MAX_MARKED_LINES)
+  })
+
+  test("a filtered shell shows what the model read, the saving, and the raw stdout and stderr apart on request", () => {
+    const container = body("shell")
+
+    expect(container.textContent).not.toContain(EXIT)
+    expect(container.textContent).toContain("crates/web")
+    expect(container.querySelector('[data-testid="shell-filtered"]')?.textContent).toContain("Filtered · 75% smaller")
+    expect(container.textContent).toContain("[shell status: exit code 101]")
+    expect(container.querySelector(`[aria-label="${STDERR}"]`)).toBeNull()
+
+    act(() => button(container, SHOW_RAW).click())
+
+    expect(container.querySelector(`[aria-label="${STDERR}"]`)?.textContent).toContain("error: test failed")
+    expect(container.textContent).toContain("running 28 tests")
+    expect(container.textContent).not.toContain("[shell status")
+    expect(button(container, SHOW_FILTERED)).toBeDefined()
+  })
+
+  test("a shell loaded after its header says how it exited, in the header's warning tone and never twice", () => {
+    const { Shell } = fixture("shell").output as Extract<ToolOutput, { Shell: unknown }>
+    const container = mount(
+      <ExitInHeader value={false}>
+        <OutputBody output={{ Shell }} scope="loaded" />
+      </ExitInHeader>
+    )
+
+    expect(container.querySelector(".tool-exit")?.textContent).toBe(EXIT)
+    expect(container.textContent?.split(EXIT)).toHaveLength(2)
+  })
+
+  test("a shell whose output the server cut says how much of each stream shows, and a command stopped for printing too much says so", () => {
+    const { Shell } = fixture("shell").output as Extract<ToolOutput, { Shell: unknown }>
+    const cut = { ...Shell, filter: null, stdout_preview_truncated: true, stdout_utf8_bytes: PRINTED_BYTES, output_limit_exceeded: true }
+    const container = mount(<OutputBody output={{ Shell: cut }} scope="cut" />)
+
+    const captions = [...container.querySelectorAll(".tool-caption")].map((caption) => caption.textContent)
+    expect(captions).toContain(cutLine("stdout", cut.stdout, PRINTED_BYTES, true)!)
+    expect(captions).toContain(OUTPUT_LIMIT)
+    expect(captions.filter((caption) => caption?.startsWith(`${STDERR} cut`))).toEqual([])
+  })
+
+  test("a snippet shows its source, each host call as a row, what it printed and the value it returned as a tree", () => {
+    const container = body("code")
+    const rows = [...container.querySelectorAll<HTMLElement>('[data-testid="nested-call"]')]
+
+    expect(container.querySelector("pre code")?.textContent).toContain("await glob(")
+    expect(rows.map((row) => row.dataset.status)).toEqual(["succeeded", "succeeded", "failed"])
+    expect(rows[2].textContent).toContain("Refused")
+    expect(container.textContent).toContain(PRINTED)
+    expect(container.textContent).toContain(RETURNED)
+    expect(container.querySelector('[data-testid="json-tree"]')?.textContent).toContain('"Wheel capture in tool windows"')
+  })
+
+  test("a host call opens to its own output through the same body as any call", () => {
+    const container = body("code")
+    const issues = container.querySelectorAll<HTMLElement>('[data-testid="nested-call"]')[1]
+
+    act(() => issues.querySelector("button")!.click())
+
+    expect(issues.querySelector('[data-card-kind="Mcp"]')?.textContent).toContain("2 open issues")
+  })
+
+  test("a batch draws each entry as a row, opens the one that changed something, and leaves keys it does not know alone", () => {
+    const container = body("batch")
+    const rows = [...container.querySelectorAll<HTMLElement>(':scope [data-card-kind="Batch"] > .tool-nested > [data-testid="nested-call"]')]
+
+    expect(rows.map((row) => row.dataset.tool)).toEqual(["file_read", "shell", "batch"])
+    expect(rows.map((row) => row.querySelector(".tool-body") !== null)).toEqual([false, true, false])
+    expect(rows[1].querySelector("pre code")?.textContent).toContain("cargo fmt --check")
+    expect(container.textContent).not.toContain("early")
+  })
+
+  test("a call inside a batch reads with the verb the registry gives the same call at the top", () => {
+    const read = body("batch").querySelector('[data-testid="nested-call"][data-tool="file_read"]')
+
+    expect(read?.querySelector(".tool-verb")?.textContent).toBe(toolEntry(undefined, "file_read").verbs!.past)
+  })
+
+  test("batch entries with provenance a later server sends still parse", () => {
+    const entry = { ...READ_ENTRY, provenance: "sideways", revised: "yes" }
+
+    expect(toolOutputSchema.safeParse({ Batch: { entries: [entry], text: "" } }).success).toBe(true)
+  })
+
+  test("calls nest through the same rows down to the cap, and say so there", () => {
+    const container = mount(<OutputBody output={nested(MAX_NESTING + 2)} scope="deep" />)
+
+    expect(container.querySelectorAll('[data-card-kind="Batch"]')).toHaveLength(MAX_NESTING + 1)
+    expect(container.textContent).toContain(TOO_DEEP)
+    expect(container.textContent).not.toContain("deepest")
+  })
+
+  test("a long batch shows a page of rows and the rest on request", () => {
+    const extra = 5
+    const entries = Array.from({ length: PAGE_ENTRIES + extra }, (_, index) => ({ ...READ_ENTRY, effect: "read_only" as const, summary: `${index}.rs` }))
+    const container = mount(<OutputBody output={{ Batch: { entries, text: "" } }} scope="long" />)
+
+    expect(container.querySelectorAll('[data-testid="nested-call"]')).toHaveLength(PAGE_ENTRIES)
+    act(() => button(container, `Show more · ${extra} remaining`).click())
+    expect(container.querySelectorAll('[data-testid="nested-call"]')).toHaveLength(PAGE_ENTRIES + extra)
+  })
+
+  test("a proposed patch is drawn as text and never sent to the server to diff", () => {
+    const { output } = fixture("edit")
+    let asked = 0
+    const container = mount(
+      <ServicesContext value={{ editDiff: async () => (asked++, null) }}>
+        <LiveOutput value>
+          <OutputBody output={output} scope="edit" />
+        </LiveOutput>
+      </ServicesContext>
+    )
+
+    expect(asked).toBe(0)
+
+    expect(container.querySelector(".tool-change")?.getAttribute("data-state")).toBe("proposed")
+    expect(container.querySelector('[data-kind="added"]')?.textContent).toBe("+export const answer = 42")
+  })
+
+  test("an MCP result reads its text as markdown, links its resources and shows structured content as a tree", () => {
+    const container = body("mcp")
+
+    expect(container.querySelector("strong")?.textContent).toBe("Wheel capture in tool windows")
+    expect(container.querySelector('a[href="https://github.com/caudra/caudra/issues/12"]')?.className).toBe(LINK_STYLE)
+    expect(container.querySelector('[data-testid="json-tree"]')?.textContent).toContain('"open"')
+  })
+
+  test("a task list names each task and its result", () => {
+    const container = body("task")
+
+    expect(container.textContent).toContain("Review the diff")
+    expect(container.textContent).toContain("No blocking issues.")
+  })
+
+  test("a JSON tree cuts a long string to a summary and shows it whole on request", () => {
+    const long = "x".repeat(SUMMARY_CHARS * 4)
+    const container = mount(<JsonTree value={{ long }} />)
+
+    expect(container.textContent).not.toContain(long)
+    act(() => button(container, showWhole(JSON.stringify(long).length)).click())
+    expect(container.textContent).toContain(long)
+  })
+
+  test("a JSON tree shows a page of each level's keys and the rest on request, outside the list", () => {
+    const extra = 3
+    const container = mount(<JsonTree value={Object.fromEntries(Array.from({ length: PAGE_ENTRIES + extra }, (_, index) => [`k${index}`, index]))} />)
+    const more = button(container, `Show more · ${extra} remaining`)
+
+    expect(container.querySelectorAll(".json-level > li")).toHaveLength(PAGE_ENTRIES)
+    expect(more.parentElement?.tagName).not.toBe("UL")
+    act(() => more.click())
+    expect(container.querySelectorAll(".json-level > li")).toHaveLength(PAGE_ENTRIES + extra)
+  })
+
+  test.each<[string, unknown, string]>([
+    ["text", "plain words", "plain words"],
+    ["an object with text", { text: "readable", extra: 1 }, "readable"],
+  ])("an unknown output with %s reads as its text", (_name, value, text) => {
+    const container = mount(<FallbackBody value={value} />)
+
+    expect(container.textContent).toBe(text)
+    expect(container.querySelector('[data-testid="json-tree"]')).toBeNull()
+  })
+
+  test("an unknown kind takes the generic body, and a nested value no schema knows reads as a JSON tree", () => {
+    const container = mount(<FallbackBody value={{ NewVariant: { rows: [1, 2] } }} />)
+
+    expect(bodyOf("NewVariant")).toMatchObject({ label: "Tool output" })
+    expect(container.querySelector('[data-testid="json-tree"]')?.textContent).toContain("NewVariant")
+  })
+})
+
+describe("a call's body", () => {
+  const EDIT_ID = "edit"
+  const edit = fixture("edit")
+  const BEFORE = 'export const question = "life"\nexport const answer = 41\n'
+  const AFTER = 'export const question = "life"\nexport const answer = 42\n'
+  const call = (status: "pending" | "completed" | "failed", meta: object): ChatEvent => ({
+    type: "update",
+    update: { sessionUpdate: status === "pending" ? "tool_call" : "tool_call_update", toolCallId: EDIT_ID, title: "src/answer.ts", status, _meta: { caudra: meta } },
+  })
+
+  test("a proposed diff becomes the applied one in the same node, never empty in between", async () => {
+    const drafted = reduce(emptySession("s", null), [call("pending", { toolName: "file_edit", card: edit.card, preview: edit.preview, stage: "drafting" })])
+    const live = liveTranscript(drafted)
+    const container = mount(
+      <TranscriptContext value={live.source}>
+        <ToolRow id={`tool:${EDIT_ID}`} />
+      </TranscriptContext>
+    )
+    const output = container.querySelector('[data-card-kind="Patch"]')
+    const change = container.querySelector(".tool-change")
+    expect(change?.getAttribute("data-state")).toBe("proposed")
+
+    act(() => live.set(reduce(drafted, [call("completed", { output: edit.output })])))
+
+    expect(container.querySelector('[data-card-kind="Patch"]')).toBe(output)
+    expect(container.querySelector(".tool-change")).toBe(change)
+    expect(change?.getAttribute("data-state")).toBe("applied")
+    expect(change?.querySelector('[data-kind="added"]')).not.toBeNull()
+  })
+
+  test("a proposed patch stays as it is, never pending, until the server's view of the written file replaces it in the same node", async () => {
+    const [file] = (edit.output as Extract<ToolOutput, { Patch: unknown }>).Patch.files
+    const written = { Diff: { path: `/repo/${file.path}`, before: BEFORE, after: AFTER, summary: file.patch } }
+    let answer: (view: ChangeView) => void = () => {}
+    const editDiff = () => new Promise<ChangeView | null>((resolve) => (answer = resolve))
+    const drafted = reduce(emptySession("s", null), [call("pending", { toolName: "file_edit", card: edit.card, preview: edit.preview, stage: "drafting" })])
+    const live = liveTranscript(drafted)
+    const container = mount(
+      <ServicesContext value={{ editDiff }}>
+        <TranscriptContext value={live.source}>
+          <ToolRow id={`tool:${EDIT_ID}`} />
+        </TranscriptContext>
+      </ServicesContext>
+    )
+    const change = container.querySelector(".tool-change")
+    const named = change?.querySelector(".tool-change-roster a")?.textContent
+
+    act(() => live.set(reduce(drafted, [call("completed", { output: written })])))
+
+    expect(container.querySelector(".tool-change")).toBe(change)
+    expect(change?.querySelector(".tool-change-roster a")?.textContent).toBe(named!)
+    expect(change?.getAttribute("data-state")).toBe("applied")
+    expect(change?.querySelector('[role="status"]')).toBeNull()
+    expect([...(change?.querySelectorAll(".tool-patch > div") ?? [])].map((line) => line.textContent)).toEqual(file.patch.split("\n"))
+    expect(change?.querySelector(".tool-change-roster")?.textContent).toContain(`+${file.additions}−${file.deletions}`)
+
+    await act(async () => answer({ before: EDIT.old, after: EDIT.next, structure: EDIT.structure }))
+
+    expect(container.querySelector(".tool-change")).toBe(change)
+    expect(change?.querySelector(".tool-patch")).toBeNull()
+    expect(change?.querySelector('[data-testid="change-diff"]')).not.toBeNull()
+  })
+
+  test.each<[string, "completed" | "failed", object]>([
+    ["failed", "failed", {}],
+    ["failed after it returned a patch", "failed", { output: edit.output }],
+    ["was cancelled", "failed", { outcome: "cancelled" }],
+    ["settled with only its preview", "completed", {}],
+  ])("a write that %s keeps its proposed patch and says it was not applied", (_name, status, meta) => {
+    const drafted = reduce(emptySession("s", null), [call("pending", { toolName: "file_edit", card: edit.card, preview: edit.preview, stage: "drafting" })])
+    const live = liveTranscript(drafted)
+    const container = mount(
+      <TranscriptContext value={live.source}>
+        <ToolRow id={`tool:${EDIT_ID}`} />
+      </TranscriptContext>
+    )
+
+    act(() => live.set(reduce(drafted, [call(status, meta)])))
+
+    const change = container.querySelector(".tool-change")
+    expect(change?.getAttribute("data-state")).toBe("proposed")
+    expect(change?.querySelector(".tool-change-state")?.textContent).toBe(NOT_APPLIED)
+    expect(change?.querySelector('[data-kind="added"]')).not.toBeNull()
+  })
+
+  test("a settled call with a file offers Open full as its own link once the chevron opens the body", () => {
+    const read = fixture("read")
+    const session = reduce(emptySession("s", null), [
+      { type: "update", update: { sessionUpdate: "tool_call", toolCallId: "r", title: "clock.ts", status: "completed", _meta: { caudra: { ...read, card: { ...read.card, collapsed: false, row: false } } } } },
+    ])
+    const container = mount(
+      <TranscriptContext value={liveTranscript(session).source}>
+        <ToolRow id="tool:r" />
+      </TranscriptContext>
+    )
+    const open = () => [...container.querySelectorAll("a")].find((link) => link.textContent === OPEN_FULL)
+
+    expect(open()).toBeUndefined()
+    act(() => container.querySelector<HTMLButtonElement>(".tool-toggle")!.click())
+    expect(open()?.getAttribute("href")).toBe("?file=src%2Fchat%2Fclock.ts%3A12")
+  })
+})

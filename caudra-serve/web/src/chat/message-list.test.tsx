@@ -54,6 +54,7 @@ const read = (id: string): ChatEvent =>
   says({ sessionUpdate: "tool_call", toolCallId: id, title: id, status: "in_progress", _meta: { caudra: { toolName: "file_read", card: READ_CARD } } })
 const shell = (id: string): ChatEvent =>
   says({ sessionUpdate: "tool_call", toolCallId: id, title: id, status: "in_progress", _meta: { caudra: { toolName: "shell", card: SHELL_CARD } } })
+const printed = (id: string, tail: string): ChatEvent => ({ type: "structured", notification: { sessionId: SESSION, runId: 1, event: { type: "shellOutput", toolCallId: id, tail, bytes: tail.length } } })
 const exited = (id: string): ChatEvent =>
   says({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed", _meta: { caudra: { output: { Shell: { ...SHELL_FIXTURE.output.Shell, exit_code: 1 } } } } })
 
@@ -120,6 +121,17 @@ describe("what a change to the transcript draws again", () => {
 
     expect([...container.querySelectorAll('[data-testid="tool-card"]')].map((card) => card.getAttribute("data-status"))).toEqual(["succeeded", "running"])
     expect(committed()).toEqual({ list: 0, rows: { "tool:c1": 1 } })
+  })
+
+  test("output streaming into one window commits that row alone, and no other window", () => {
+    const { store, container } = shown(reduce({ ...emptySession(SESSION, DIR), readiness: "ready" }, [prompt("u1"), shell("x1"), reply("a1", "Between."), shell("x2")]))
+    const rows = committed().rows
+
+    for (let chunk = 0; chunk < BURST; chunk++) publish(store, [printed("x1", `line ${chunk}\n`)])
+
+    expect(container.querySelector('[data-tool="shell"] [data-testid="tool-window"]')?.textContent).toContain(`line ${BURST - 1}`)
+    expect(rows).toEqual({})
+    expect(committed()).toEqual({ list: 0, rows: { "work:tool:x1": BURST } })
   })
 
   test("a call keeps its node when a second call joins its run", () => {

@@ -58,10 +58,10 @@ async function expandMedia(page: Page) {
     const button = card.getByRole("button").first()
     if ((await button.getAttribute("aria-expanded")) === "false") await button.click()
   }
-  for (const summary of await page
-    .locator('[data-tool="code"] details:not([open]) > summary')
+  for (const toggle of await page
+    .locator('[data-tool="code"] [data-testid="nested-call"] .tool-toggle[aria-expanded="false"]')
     .all())
-    await summary.click()
+    await toggle.click()
 }
 
 /** Opens a new session in the runtime's project, keeping its ACP socket on `window.mediaSocket`. */

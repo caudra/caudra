@@ -1,0 +1,66 @@
+{
+  "toolName": "file_grep",
+  "card": {
+    "collapsed": true,
+    "compact": false,
+    "write": false,
+    "row": true,
+    "live": null,
+    "label": "Searched",
+    "family": "file_grep",
+    "verbs": {
+      "plain": "Search",
+      "present": "Searching",
+      "past": "Searched"
+    },
+    "window": false
+  },
+  "output": {
+    "GrepResult": {
+      "entries": [
+        {
+          "path": "src/chat/follow.ts",
+          "groups": [
+            {
+              "lines": [
+                {
+                  "line_nr": 41,
+                  "text": "export function follow(state: FollowState, event: FollowEvent): FollowState {",
+                  "is_match": true
+                },
+                {
+                  "line_nr": 42,
+                  "text": "  switch (event.type) {",
+                  "is_match": false
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "path": "src/chat/message-list.tsx",
+          "groups": [
+            {
+              "lines": [
+                {
+                  "line_nr": 133,
+                  "text": "  const followOutput = useCallback(() => {",
+                  "is_match": true
+                }
+              ]
+            },
+            {
+              "lines": [
+                {
+                  "line_nr": 222,
+                  "text": "<FollowOutput value={followOutput}>",
+                  "is_match": true
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

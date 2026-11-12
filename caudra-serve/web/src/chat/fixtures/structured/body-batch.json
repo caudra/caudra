@@ -1,0 +1,85 @@
+{
+  "toolName": "batch",
+  "card": {
+    "collapsed": false,
+    "compact": false,
+    "write": false,
+    "row": false,
+    "live": null,
+    "label": "Batch",
+    "family": "batch",
+    "verbs": {
+      "plain": "Run batch",
+      "present": "Running batch",
+      "past": "Ran batch"
+    },
+    "window": false
+  },
+  "output": {
+    "Batch": {
+      "entries": [
+        {
+          "tool": "file_read",
+          "effect": "read_only",
+          "summary": "README.md",
+          "status": "Success",
+          "provenance": "early",
+          "output": {
+            "Plain": {
+              "text": "# Caudra\n\nThe complete coding agent.\n"
+            }
+          }
+        },
+        {
+          "tool": "shell",
+          "effect": "mutating",
+          "summary": "cargo fmt --check",
+          "status": "Error",
+          "input": {
+            "Script": {
+              "language": "shellscript",
+              "code": "cargo fmt --check"
+            }
+          },
+          "output": {
+            "Plain": {
+              "text": "Diff in src/main.rs at line 3"
+            }
+          }
+        },
+        {
+          "tool": "batch",
+          "effect": "read_only",
+          "summary": "2 reads",
+          "status": "Success",
+          "revised": true,
+          "output": {
+            "Batch": {
+              "entries": [
+                {
+                  "tool": "file_read",
+                  "effect": "read_only",
+                  "summary": "Cargo.toml",
+                  "status": "Success",
+                  "output": {
+                    "Plain": {
+                      "text": "[workspace]\n"
+                    }
+                  }
+                },
+                {
+                  "tool": "file_read",
+                  "effect": "read_only",
+                  "summary": "Makefile",
+                  "status": "Success"
+                }
+              ],
+              "text": ""
+            }
+          }
+        }
+      ],
+      "text": "3 calls"
+    }
+  }
+}

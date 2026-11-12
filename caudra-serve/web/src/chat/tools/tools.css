@@ -177,6 +177,184 @@
   overflow-wrap: anywhere;
 }
 
+.tool-output {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0.5rem;
+  font-size: 0.75rem;
+}
+.tool-text {
+  max-height: 24rem;
+  overflow: auto;
+  padding: 0.5rem;
+  border-radius: var(--radius-md);
+  background: color-mix(in oklab, var(--muted) 30%, transparent);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 0.75rem;
+  line-height: 1.125rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.tool-caption {
+  font-size: 0.6875rem;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+.tool-economy {
+  display: flex;
+  align-items: baseline;
+  gap: 0.25rem;
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+}
+.tool-exit {
+  color: var(--tool-warning);
+}
+.tool-stderr {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding-left: 0.5rem;
+  border-left: 2px solid var(--destructive);
+}
+.tool-change {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+.tool-change[data-state="proposed"] {
+  padding-left: 0.5rem;
+  border-left: 2px dashed var(--border);
+}
+.tool-change-roster {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.5rem;
+}
+.tool-change-state {
+  font-size: 0.6875rem;
+  font-weight: 500;
+  font-style: italic;
+  color: var(--muted-foreground);
+}
+.tool-change-body {
+  min-width: 0;
+  overflow-x: auto;
+}
+.tool-patch > [data-kind="added"] {
+  background: color-mix(in oklab, oklch(0.7 0.15 150) 14%, transparent);
+}
+.tool-patch > [data-kind="removed"] {
+  background: color-mix(in oklab, var(--destructive) 14%, transparent);
+}
+.tool-patch > [data-kind="hunk"] {
+  color: var(--muted-foreground);
+}
+.tool-output mark {
+  border-radius: 0.125rem;
+  background: color-mix(in oklab, var(--tool-warning) 35%, transparent);
+  color: inherit;
+}
+.tool-open-full {
+  flex: none;
+  margin-left: 0.25rem;
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklab, var(--muted-foreground) 50%, transparent);
+  text-underline-offset: 4px;
+}
+.tool-open-full:hover {
+  color: var(--foreground);
+}
+
+.tool-nested {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0.125rem;
+  padding-left: 0.5rem;
+  border-left: 1px solid var(--border);
+}
+.tool[data-nested] > .tool-body {
+  padding-left: 1.5rem;
+}
+
+.tool-window {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+.tool-window-scroll {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+.tool-window[data-live] > .tool-window-scroll {
+  max-height: calc(10 * 1.125rem + 1rem);
+  overflow: hidden;
+  border-radius: var(--radius-md);
+  outline-offset: 2px;
+}
+.tool-window[data-live] > .tool-window-scroll[data-captured] {
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.tool-window[data-live] :is(.tool-text, .tool-tail) {
+  max-height: none;
+  overflow: visible;
+}
+.tool-window-control {
+  font-size: 0.6875rem;
+  color: var(--muted-foreground);
+}
+
+.json-tree,
+.json-level {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 0.75rem;
+  line-height: 1.125rem;
+}
+.json-level {
+  padding-left: 1rem;
+  border-left: 1px solid var(--border);
+}
+.json-tree li {
+  overflow-wrap: anywhere;
+}
+.json-toggle {
+  text-align: left;
+}
+.json-leaf-whole {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.json-key,
+.json-count {
+  color: var(--muted-foreground);
+}
+.json-leaf[data-type="string"] {
+  color: oklch(0.5 0.12 150);
+}
+.json-leaf:is([data-type="number"], [data-type="boolean"], [data-type="null"]) {
+  color: oklch(0.55 0.15 250);
+}
+.dark .json-leaf[data-type="string"] {
+  color: oklch(0.78 0.12 150);
+}
+.dark .json-leaf:is([data-type="number"], [data-type="boolean"], [data-type="null"]) {
+  color: oklch(0.78 0.12 250);
+}
+
 .work-group-calls {
   display: flex;
   flex-direction: column;
@@ -197,7 +375,8 @@
   .tool-header[data-has-action] .tool-qualifier {
     display: none;
   }
-  .tool-body {
+  .tool-body,
+  .tool[data-nested] > .tool-body {
     padding-left: 0.5rem;
   }
 }

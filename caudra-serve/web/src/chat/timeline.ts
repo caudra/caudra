@@ -1,7 +1,7 @@
 import { opensWide } from "@/chat/tools/model"
 import { toolEntry } from "@/chat/tools/registry"
 import { workSummary } from "@/chat/tools/summary"
-import { turnKeys, type Turn } from "@/chat/turns"
+import { lastTurn, turnKeys, type Turn } from "@/chat/turns"
 import type { ChatItem, Transcript } from "@/chat/types"
 
 export type SingleKind =
@@ -84,6 +84,17 @@ function groups(item: ChatItem): boolean {
 /** Usage reports are summed into their turn's footer, so they take no row. */
 function shown(item: ChatItem): boolean {
   return item.type !== "usage"
+}
+
+/** Whether `key` names the last item of the transcript that takes a row. */
+export function endsTimeline(transcript: Pick<Transcript, "entities" | "turns">, key: string): boolean {
+  const turn = lastTurn(transcript.turns)
+  if (turn === null) return false
+  for (let index = turn.items.length - 1; index >= 0; index--) {
+    const item = transcript.entities[turn.items[index]]
+    if (item && shown(item)) return turn.items[index] === key
+  }
+  return turn.prompt === key
 }
 
 function sameRow(old: TimelineRow, next: TimelineRow): boolean {

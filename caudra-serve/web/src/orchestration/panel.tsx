@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useState } from "react"
 
-import { BoundedText } from "@/chat/tool-card"
+import { BoundedText } from "@/chat/show-more"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { SidebarMenu } from "@/components/ui/sidebar"

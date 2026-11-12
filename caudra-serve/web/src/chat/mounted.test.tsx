@@ -19,7 +19,7 @@ import {
 } from "@/chat/chat-pane"
 import { Markdown, WHOLE_PARSE_MS } from "@/chat/markdown"
 import { MessageList } from "@/chat/message-list"
-import { DeferredBody } from "@/chat/deferred-output"
+import { DeferredBody, LOAD_FULL, readablePreview } from "@/chat/deferred-output"
 import { emptySession } from "@/chat/reducer"
 import { ServicesContext } from "@/chat/transcript"
 import type { ChatItem, ChatSession, Holder, Readiness } from "@/chat/types"
@@ -102,21 +102,35 @@ function settle() {
 }
 
 describe("deferred structured output", () => {
-  test("loads UTF-8 pages on demand and never displays partial JSON", async () => {
-    const text = JSON.stringify({ Plain: { text: "A complete result with a Unicode character λ." } })
-    const split = text.indexOf("λ") + 1
-    const first = text.slice(0, split)
-    const offset = new TextEncoder().encode(first).length
+  test("previews the first UTF-8 page as text, never as JSON, and loads the rest only when asked", async () => {
+    const result = "A complete result with a Unicode character λ.\nThen a second line, and a third page."
+    const text = JSON.stringify({ Plain: { text: result } })
+    const cuts = [text.indexOf("λ") + 1, text.indexOf("second")]
+    const starts = [0, ...cuts].map((cut) => new TextEncoder().encode(text.slice(0, cut)).length)
     const bytes = new TextEncoder().encode(text).length
-    const outputPage = mock(async (_id: string, handle: string, start: number) => ({ handle, bytes, offset: start, nextOffset: start === 0 ? offset : null, text: start === 0 ? first : text.slice(split) }))
+    const outputPage = mock(async (_id: string, handle: string, start: number) => {
+      const index = starts.indexOf(start)
+      return { handle, bytes, offset: start, nextOffset: starts[index + 1] ?? null, text: text.slice([0, ...cuts][index], cuts[index]) }
+    })
     const { container } = mount(<ServicesContext value={{ outputPage }}><DeferredBody id="call" deferred={{ deferred: true, bytes, handle: "output" }} /></ServicesContext>)
     await act(async () => {})
     expect(outputPage).toHaveBeenCalledTimes(1)
-    expect(container.textContent).not.toContain("A complete result")
-    await act(async () => { click(container.querySelector("button")) })
-    expect(outputPage.mock.calls[1]).toEqual(["call", "output", offset])
-    expect(container.textContent).toContain("A complete result with a Unicode character λ.")
-    expect(container.querySelector('[data-card-kind="Plain"]')).not.toBeNull()
+    expect(container.querySelector('[data-testid="deferred-preview"]')?.textContent).toBe("A complete result with a Unicode character λ")
+    expect(container.textContent).not.toContain('"Plain"')
+    expect(container.querySelector("[data-card-kind]")).toBeNull()
+    const load = [...container.querySelectorAll("button")].find((button) => button.textContent === LOAD_FULL)
+    await act(async () => { click(load) })
+    expect(outputPage.mock.calls.map(([, , start]) => start)).toEqual(starts)
+    expect(container.querySelector('[data-card-kind="Plain"]')?.textContent).toContain(result)
+    expect(container.querySelector('[data-testid="deferred-preview"]')).toBeNull()
+  })
+
+  test.each([
+    ['{"Shell":{"model_text":"line one\\nline tw', "line one\nline tw"],
+    ['{"Mcp":{"blocks":[{"kind":"text","text":"caf\\u00e9 \\u00', "text\ncafé "],
+    ['{"Plain":{"text":"done"},"x":"', "done"],
+  ])("a first page %p previews as %p", (page, preview) => {
+    expect(readablePreview(page)).toBe(preview)
   })
 
   test("a changed handle fails visibly instead of appending another call's output", async () => {

@@ -19,7 +19,7 @@ import {
   secretQuestion,
   type QuestionDraft,
 } from "@/chat/question"
-import { BoundedText } from "@/chat/tool-card"
+import { BoundedText } from "@/chat/show-more"
 import type { Ask, RequestId } from "@/chat/types"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from "@/components/ui/card"

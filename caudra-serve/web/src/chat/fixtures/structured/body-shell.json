@@ -1,0 +1,48 @@
+{
+  "toolName": "shell",
+  "card": {
+    "collapsed": false,
+    "compact": false,
+    "write": false,
+    "row": false,
+    "live": "script",
+    "label": "Ran tests",
+    "family": "shell",
+    "verbs": {
+      "plain": "Run",
+      "present": "Running",
+      "past": "Ran"
+    },
+    "window": true
+  },
+  "output": {
+    "Shell": {
+      "model_text": "stdout tail:\ncompiling 3 crates\ntest result: FAILED. 27 passed; 1 failed\nstderr tail:\nerror: test failed, to rerun pass `--lib`\n\n[shell status: exit code 101]",
+      "relative_workdir": "crates/web",
+      "timeout_ms": 120000,
+      "duration_ms": 8100,
+      "exit_code": 101,
+      "signal": null,
+      "timed_out": false,
+      "output_limit_exceeded": false,
+      "final_sequence": 42,
+      "stdout_utf8_bytes": 2048,
+      "stderr_utf8_bytes": 96,
+      "stdout": "   Compiling web v0.1.0\n   Compiling web-core v0.1.0\n   Compiling web-cli v0.1.0\nrunning 28 tests\ntest parse::empty ... ok\ntest parse::nested ... FAILED\ntest result: FAILED. 27 passed; 1 failed\n",
+      "stderr": "error: test failed, to rerun pass `--lib`\n",
+      "stdout_capture_truncated": false,
+      "stderr_capture_truncated": false,
+      "stdout_preview_truncated": false,
+      "stderr_preview_truncated": false,
+      "stdout_redraws_collapsed": 0,
+      "stderr_redraws_collapsed": 0,
+      "filter": {
+        "stages": [
+          "cargo"
+        ],
+        "unfiltered_utf8_bytes": 2144,
+        "filtered_utf8_bytes": 536
+      }
+    }
+  }
+}

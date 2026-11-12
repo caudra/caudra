@@ -3,7 +3,7 @@ import { readdirSync, readFileSync } from "node:fs"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import { toolOutputSchema, structuredEventNotificationSchema, type StructuredTool } from "@/acp/structured"
-import { StructuredOutput } from "@/chat/cards"
+import { OutputBody } from "@/chat/tools/bodies/output"
 import { emptySession, itemsOf, reduce } from "@/chat/reducer"
 import { rowDeriver, type GroupRow } from "@/chat/timeline"
 import { STATE_LABELS, type Tier } from "@/chat/tools/model"
@@ -41,7 +41,7 @@ describe("structured cards", () => {
         JSON.parse(readFileSync(new URL(name, fixtures), "utf8")).output
       )
       const kind = name.slice(0, -5)
-      const html = renderToStaticMarkup(<StructuredOutput output={output} />)
+      const html = renderToStaticMarkup(<OutputBody output={output} scope="fixture" />)
       expect(html).toContain(`data-card-kind="${kind}"`)
       expect(html).not.toContain("[object Object]")
       expect(html).not.toContain("No output yet")
@@ -53,7 +53,7 @@ describe("structured cards", () => {
   ])("a shell body leaves its duration to the header and names workdir %p only when it is not the session's", (workdir, named) => {
     const fixture = toolOutputSchema.parse(JSON.parse(readFileSync(new URL("Shell.json", fixtures), "utf8")).output)
     if (!("Shell" in fixture)) throw new Error("Shell.json holds no shell output")
-    const html = renderToStaticMarkup(<StructuredOutput output={{ Shell: { ...fixture.Shell, relative_workdir: workdir, duration_ms: 1_800 } }} />)
+    const html = renderToStaticMarkup(<OutputBody output={{ Shell: { ...fixture.Shell, relative_workdir: workdir, duration_ms: 1_800 } }} scope="shell" />)
 
     expect(html).not.toContain("1.8s")
     expect(html.includes(`>${workdir}<`)).toBe(named)
@@ -231,7 +231,7 @@ describe("a call's header in each state, from the Rust card fixtures", () => {
   const hintsOf = (family: string) => JSON.parse(readFileSync(new URL(`card-${family}.json`, fixtures), "utf8")) as StructuredTool
   const BASE: ToolCallState = { title: "src/main.rs", toolName: null, kind: null, ...runAt("completed"), content: [], rawInput: null, rawOutput: null, subagentId: null }
   const render = (family: string, execution: Execution, provenance: Provenance = "ordinary") =>
-    renderToStaticMarkup(<ToolView item={{ type: "tool", key: `tool:${family}`, id: family, early: null, call: { ...BASE, toolName: family, execution, provenance, structured: hintsOf(family) } }} />)
+    renderToStaticMarkup(<ToolView item={{ type: "tool", key: `tool:${family}:${execution}:${provenance}`, id: family, early: null, call: { ...BASE, toolName: family, execution, provenance, structured: hintsOf(family) } }} />)
 
   test.each<[string, Execution, Tier]>([
     ["file_read", "running", "row"],

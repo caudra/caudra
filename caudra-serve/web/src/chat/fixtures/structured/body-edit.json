@@ -1,0 +1,47 @@
+{
+  "toolName": "file_edit",
+  "card": {
+    "collapsed": false,
+    "compact": false,
+    "write": true,
+    "row": false,
+    "live": null,
+    "label": "Edited",
+    "family": "file_edit",
+    "verbs": {
+      "plain": "Edit",
+      "present": "Editing",
+      "past": "Edited"
+    },
+    "window": false
+  },
+  "preview": {
+    "preview": null,
+    "size": null,
+    "body": null,
+    "roster": null,
+    "todos": null,
+    "patch": [
+      {
+        "path": "src/answer.ts",
+        "patch": "@@ -1,2 +1,2 @@\n export const question = \"life\"\n-export const answer = 41\n+export const answer = 42\n",
+        "additions": 1,
+        "deletions": 1
+      }
+    ],
+    "delegations": [],
+    "complete": true
+  },
+  "output": {
+    "Patch": {
+      "files": [
+        {
+          "path": "src/answer.ts",
+          "patch": "@@ -1,2 +1,2 @@\n export const question = \"life\"\n-export const answer = 41\n+export const answer = 42\n",
+          "additions": 1,
+          "deletions": 1
+        }
+      ]
+    }
+  }
+}

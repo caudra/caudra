@@ -92,7 +92,7 @@ test("structured cards, highlighted markdown, diagrams and find survive replay",
   if ((await shell.getByRole("button").first().getAttribute("aria-expanded")) === "false")
     await shell.getByRole("button").first().click()
   await expect(shell).toContainText("timeline shell output")
-  await expect(shell).toContainText("Exit 0")
+  await expect(shell).toHaveAttribute("data-status", "succeeded")
   await page.getByTestId("prompt").focus()
   await page.keyboard.press("Control+f")
   await page

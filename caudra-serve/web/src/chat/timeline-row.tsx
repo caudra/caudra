@@ -9,12 +9,13 @@ import type { TimelineRow } from "@/chat/timeline"
 import { Markdown } from "@/chat/markdown"
 import { Thinking } from "@/chat/thinking"
 import { useStreaming } from "@/chat/streaming"
-import { BoundedText } from "@/chat/tool-card"
+import { BoundedText } from "@/chat/show-more"
+import { ChildControls, SubagentCard } from "@/chat/subagent-card"
+import { OutputBody } from "@/chat/tools/bodies/output"
 import { WorkGroup } from "@/chat/tools/group"
 import { ToolRow } from "@/chat/tools/row"
 import { ServicesContext, TranscriptContext, useItem, useMessageText, useTranscript } from "@/chat/transcript"
 import type { Ask, MessageItem, NoticeItem, Transcript } from "@/chat/types"
-import { ChildControls, StructuredOutput, SubagentCard } from "@/chat/cards"
 import { CodeBlock } from "@/chat/code-block"
 import { DeferredBody } from "@/chat/deferred-output"
 import { Badge } from "@/components/ui/badge"
@@ -140,7 +141,7 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
     case "plan":
       return (
         <div data-testid="plan">
-          <StructuredOutput output={{ TodoList: item.entries }} />
+          <OutputBody output={{ TodoList: item.entries }} scope={item.key} />
         </div>
       )
     case "subagent":

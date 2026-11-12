@@ -1,0 +1,32 @@
+{
+  "toolName": "file_read",
+  "card": {
+    "collapsed": true,
+    "compact": false,
+    "write": false,
+    "row": true,
+    "live": null,
+    "label": "Read",
+    "family": "file_read",
+    "verbs": {
+      "plain": "Read",
+      "present": "Reading",
+      "past": "Read"
+    },
+    "window": false
+  },
+  "output": {
+    "ReadCode": {
+      "path": "src/chat/clock.ts",
+      "start_line": 12,
+      "lines": [
+        "export function formatElapsed(ms: number): string {",
+        "  if (ms < 10_000) return `${(ms / 1000).toFixed(1)}s`",
+        "  return `${Math.round(ms / 1000)}s`",
+        "}"
+      ],
+      "total_lines": 88,
+      "instructions": null
+    }
+  }
+}

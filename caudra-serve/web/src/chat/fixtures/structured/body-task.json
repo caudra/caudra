@@ -1,0 +1,43 @@
+{
+  "toolName": "task_control",
+  "card": {
+    "collapsed": false,
+    "compact": false,
+    "write": false,
+    "row": false,
+    "live": null,
+    "label": "Task control",
+    "family": "task_control",
+    "verbs": {
+      "plain": "Check tasks",
+      "present": "Checking tasks",
+      "past": "Checked tasks"
+    },
+    "window": false
+  },
+  "output": {
+    "Tasks": [
+      {
+        "kind": "subagent",
+        "owner": {
+          "session": "s1"
+        },
+        "task_id": "review-1",
+        "invocation_id": "inv-1",
+        "call_id": "call-7",
+        "root_call_id": "call-7",
+        "label": "Review the diff",
+        "state": "completed",
+        "background": false,
+        "mode": "foreground",
+        "generation": 1,
+        "created_at": 1767225600000,
+        "updated_at": 1767225660000,
+        "result_preview": "No blocking issues. One nit in `follow.ts`.",
+        "result_truncated": false,
+        "reports_truncated": false,
+        "duration_ms": 60000
+      }
+    ]
+  }
+}

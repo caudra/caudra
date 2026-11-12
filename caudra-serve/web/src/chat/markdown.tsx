@@ -40,7 +40,7 @@ const LINKED_PROTOCOLS = new Set(["http:", "https:", "mailto:"])
 /** How often a streaming reply parsed as one document parses again: often
  * enough to read along, seldom enough that the page keeps drawing. */
 export const WHOLE_PARSE_MS = 150
-const LINK_STYLE = "text-primary underline underline-offset-2"
+export const LINK_STYLE = "text-primary underline underline-offset-2"
 const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkMathGuards]
 const DOCUMENT_PLUGINS = [remarkGfm]
 const Diagram = lazy(() => import("@/chat/mermaid"))

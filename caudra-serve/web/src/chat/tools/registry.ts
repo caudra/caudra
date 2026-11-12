@@ -36,6 +36,8 @@ import {
   type LucideIcon,
 } from "lucide-react"
 
+import type { CardHints } from "@/acp/structured"
+
 /** What a run of calls of one kind adds up to in a work summary. */
 export type WorkKind = "read" | "search" | "fetch" | "command" | "lookup"
 
@@ -45,36 +47,50 @@ export interface ToolEntry {
   work?: WorkKind
   /** Its target is a literal path, pattern, command or address, set in a mono face. */
   literal?: boolean
+  /** What its arguments read as while the model writes them: the command it
+   * will run, or a snippet the code body draws. */
+  drafts?: "command" | "snippet"
+  /** Its verb in each tense, as the server's card table has it, for a call that
+   * comes without a card: one made inside a batch or a snippet. */
+  verbs?: Verbs
 }
 
-/** By the family the server names a row with, or by tool name where it names none. */
+export type Verbs = NonNullable<CardHints["verbs"]>
+
+const inflected = (plain: string, present: string, past: string): Verbs => ({ plain, present, past })
+const READ = inflected("Read", "Reading", "Read")
+const RUN = inflected("Run", "Running", "Ran")
+const ASK = inflected("Ask", "Asking", "Asked")
+
+/** By the family the server names a row with, or by tool name where it names none.
+ * What a call's body draws is chosen by its output's kind, in `tools/bodies/registry.ts`. */
 const ENTRIES: Readonly<Record<string, ToolEntry>> = {
-  file_read: { icon: FileTextIcon, work: "read", literal: true },
-  file_glob: { icon: FolderSearchIcon, work: "search", literal: true },
-  file_grep: { icon: TextSearchIcon, work: "search", literal: true },
-  file_write: { icon: FilePlusIcon, literal: true },
-  file_edit: { icon: FilePenIcon, literal: true },
-  file_apply_patch: { icon: FileDiffIcon, literal: true },
-  file_index: { icon: ListTreeIcon, work: "read", literal: true },
-  websearch: { icon: SearchIcon, work: "search" },
-  webfetch: { icon: GlobeIcon, work: "fetch", literal: true },
-  tool_output: { icon: ScrollTextIcon, work: "lookup" },
-  shell: { icon: SquareTerminalIcon, work: "command", literal: true },
-  python_execution: { icon: SigmaIcon },
-  source_code_context: { icon: LocateIcon, work: "search" },
-  source_code_refs: { icon: WaypointsIcon, work: "search", literal: true },
-  execution_environment: { icon: CpuIcon, work: "lookup" },
-  task: { icon: BotIcon },
+  file_read: { icon: FileTextIcon, work: "read", literal: true, verbs: READ },
+  file_glob: { icon: FolderSearchIcon, work: "search", literal: true, verbs: inflected("Find", "Finding", "Found") },
+  file_grep: { icon: TextSearchIcon, work: "search", literal: true, verbs: inflected("Grep", "Grepping", "Grepped") },
+  file_write: { icon: FilePlusIcon, literal: true, verbs: inflected("Write", "Writing", "Wrote") },
+  file_edit: { icon: FilePenIcon, literal: true, verbs: inflected("Edit", "Editing", "Edited") },
+  file_apply_patch: { icon: FileDiffIcon, literal: true, verbs: inflected("Patch", "Patching", "Patched") },
+  file_index: { icon: ListTreeIcon, work: "read", literal: true, verbs: inflected("Index", "Indexing", "Indexed") },
+  websearch: { icon: SearchIcon, work: "search", verbs: inflected("Search", "Searching", "Searched") },
+  webfetch: { icon: GlobeIcon, work: "fetch", literal: true, verbs: inflected("Fetch", "Fetching", "Fetched") },
+  tool_output: { icon: ScrollTextIcon, work: "lookup", verbs: inflected("Retrieve output", "Retrieving output", "Retrieved output") },
+  shell: { icon: SquareTerminalIcon, work: "command", literal: true, drafts: "command", verbs: RUN },
+  python_execution: { icon: SigmaIcon, verbs: inflected("Compute", "Computing", "Computed") },
+  source_code_context: { icon: LocateIcon, work: "search", verbs: inflected("Locate", "Locating", "Located") },
+  source_code_refs: { icon: WaypointsIcon, work: "search", literal: true, verbs: inflected("Trace", "Tracing", "Traced") },
+  execution_environment: { icon: CpuIcon, work: "lookup", verbs: inflected("Inspect", "Inspecting", "Inspected") },
+  task: { icon: BotIcon, verbs: inflected("Delegate", "Delegating", "Delegated") },
   task_control: { icon: ActivityIcon },
   workflow: { icon: WorkflowIcon },
   automation: { icon: RepeatIcon },
-  batch: { icon: LayersIcon },
-  todo_write: { icon: ListTodoIcon },
-  skill: { icon: BookOpenIcon, work: "lookup" },
-  question: { icon: MessageCircleQuestionIcon },
-  request_secret: { icon: KeyRoundIcon },
-  report_to_parent: { icon: FlagIcon },
-  structured_output: { icon: CornerDownLeftIcon },
+  batch: { icon: LayersIcon, verbs: inflected("Batch", "Batching", "Batched") },
+  todo_write: { icon: ListTodoIcon, verbs: inflected("Update", "Updating", "Updated") },
+  skill: { icon: BookOpenIcon, work: "lookup", verbs: inflected("Load skill", "Loading skill", "Skill loaded") },
+  question: { icon: MessageCircleQuestionIcon, verbs: ASK },
+  request_secret: { icon: KeyRoundIcon, verbs: ASK },
+  report_to_parent: { icon: FlagIcon, verbs: inflected("Report", "Reporting", "Reported") },
+  structured_output: { icon: CornerDownLeftIcon, verbs: inflected("Return result", "Returning result", "Returned result") },
   memory: { icon: BookMarkedIcon, work: "lookup" },
   sessions: { icon: HistoryIcon, work: "lookup" },
   list_sessions: { icon: UsersIcon },
@@ -82,9 +98,9 @@ const ENTRIES: Readonly<Record<string, ToolEntry>> = {
   publish_message: { icon: UsersIcon },
   read_topic: { icon: UsersIcon },
   work_assignment: { icon: UsersIcon },
-  view_image: { icon: ImageIcon, literal: true },
-  image_generate: { icon: ImagePlusIcon },
-  code: { icon: BracesIcon },
+  view_image: { icon: ImageIcon, literal: true, verbs: inflected("View", "Viewing", "Viewed") },
+  image_generate: { icon: ImagePlusIcon, verbs: inflected("Generate image", "Generating image", "Generated image") },
+  code: { icon: BracesIcon, drafts: "snippet", verbs: inflected("Run code", "Running code", "Ran code") },
 }
 const GENERIC: ToolEntry = { icon: WrenchIcon }
 const MCP: ToolEntry = { icon: PlugIcon }

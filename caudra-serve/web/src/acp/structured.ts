@@ -34,6 +34,7 @@ export const batchEntrySchema = z.strictObject({
   status: z.enum(["Drafting", "Pending", "AwaitingApproval", "Running", "Success", "Error"]),
   input: toolInput.optional(), raw_input: json.optional(), output: nestedOutput.optional(),
   annotation: z.string().optional(), model_suffix: z.string().optional(),
+  provenance: z.enum(["early", "adopted", "abandoned"]).optional().catch(undefined), revised: z.boolean().optional().catch(undefined),
 })
 const range = z.strictObject({ start_line: count, end_line: count })
 const indexCommon = {
@@ -211,6 +212,8 @@ export const structuredEventNotificationSchema = z.strictObject({
 })
 
 export type ToolOutput = z.infer<typeof toolOutputSchema>
+export type BatchEntry = z.infer<typeof batchEntrySchema>
+export type CodeCall = z.infer<typeof codeCallSchema>
 export type CardHints = z.infer<typeof cardHintsSchema>
 export type ToolPreview = z.infer<typeof toolPreviewSchema>
 export type DeferredOutput = z.infer<typeof deferredOutputSchema>

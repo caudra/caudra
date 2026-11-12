@@ -1,7 +1,7 @@
 import type { ToolOutput } from "@/acp/structured"
 import { brief } from "@/chat/budget"
 import { isOpen } from "@/chat/calls"
-import { fallbackVerb, toolEntry } from "@/chat/tools/registry"
+import { fallbackVerb, toolEntry, type Verbs } from "@/chat/tools/registry"
 import type { Execution, OutcomeDetail, Provenance, ToolCallState } from "@/chat/types"
 
 /** How much of the timeline a call takes: one line, a header and its body,
@@ -97,18 +97,23 @@ export function foundNothing(output: ToolOutput | null): boolean {
   return "Plain" in output && output.Plain.text.trim() === NO_FILES_FOUND
 }
 
-/** The verb as the call stands. Verbs come first where the server sent them,
- * since a card hint's label is only as current as the last update that
- * carried it, and this page marks calls cancelling or unknown on its own. */
+/** The verb a call reads as where it stands: the server's verbs, else the
+ * registry's, before a card hint's label, since a label is only as current as
+ * the last update that carried it and this page marks calls cancelling or
+ * unknown on its own. While the model writes the call, a label that names the
+ * draft wins, and a finished call's past tense never shows. */
+export function verbFor(execution: Execution, toolName: string | null, verbs: Verbs | undefined, label?: string): string {
+  if (execution === "drafting") return label !== undefined && label !== verbs?.past ? label : (verbs?.present ?? fallbackVerb(toolName))
+  if (verbs) {
+    if (execution === "succeeded") return verbs.past
+    return execution === "running" || execution === "cancelling" ? verbs.present : verbs.plain
+  }
+  return label ?? fallbackVerb(toolName)
+}
+
 function verbOf(call: ToolCallState): string {
   const card = call.structured?.card
-  const verbs = card?.verbs
-  if (call.execution === "drafting") return card?.label ?? verbs?.present ?? fallbackVerb(call.toolName)
-  if (verbs) {
-    if (call.execution === "succeeded") return verbs.past
-    return call.execution === "running" || call.execution === "cancelling" ? verbs.present : verbs.plain
-  }
-  return card?.label ?? fallbackVerb(call.toolName)
+  return verbFor(call.execution, call.toolName, card?.verbs ?? toolEntry(card?.family, call.toolName).verbs, card?.label)
 }
 
 /** What the call works on: its title, or the command when the title only
@@ -120,7 +125,8 @@ function targetOf(call: ToolCallState, verb: string): string {
   return brief(text.trim())
 }
 
-function exitOf(output: ToolOutput | null): string | null {
+/** How a command that went wrong exited, as its header says it. */
+export function exitLabel(output: ToolOutput | null): string | null {
   if (output === null || !("Shell" in output)) return null
   const shell = output.Shell
   if (shell.timed_out) return OUTCOME_LABELS.timeout
@@ -129,14 +135,18 @@ function exitOf(output: ToolOutput | null): string | null {
 }
 
 function qualifierOf(call: ToolCallState, output: ToolOutput | null, problem: Problem | null): string | null {
-  if (call.execution === "failed") return (call.outcome && OUTCOME_LABELS[call.outcome]) ?? exitOf(output) ?? STATE_LABELS.failed
+  if (call.execution === "failed") return (call.outcome && OUTCOME_LABELS[call.outcome]) ?? exitLabel(output) ?? STATE_LABELS.failed
   if (STATE_QUALIFIED.has(call.execution)) return STATE_LABELS[call.execution]
-  return exitOf(output) ?? (problem === null ? null : PROBLEM_LABELS[problem].state)
+  return exitLabel(output) ?? (problem === null ? null : PROBLEM_LABELS[problem].state)
 }
 
 /** The problem a call the server counts as succeeded still had, from its output. */
 export function problemOf(call: ToolCallState): Problem | null {
-  const output = call.execution === "succeeded" ? settledOutput(call) : null
+  return call.execution === "succeeded" ? outputProblem(settledOutput(call)) : null
+}
+
+/** The problem a finished call's output reports, which a call inside another one shows too. */
+export function outputProblem(output: ToolOutput | null): Problem | null {
   if (output === null) return null
   if ("Mcp" in output) return output.Mcp.is_error ? "toolError" : null
   if (!("Shell" in output)) return null
