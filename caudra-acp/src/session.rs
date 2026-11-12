@@ -465,7 +465,7 @@ impl SessionState {
     ) {
         let current = locked(&self.pending).announced_run;
         let outcome = match run_id {
-            Some(run_id) => self.cancel_run(self.owner.handle(), run_id, current),
+            Some(run_id) => self.cancel_run(self.owner.handle(), connection, run_id, current),
             None => {
                 let running = self.busy();
                 self.cancel(connection);
@@ -482,18 +482,20 @@ impl SessionState {
     /// The agent decides whether `run_id` is still to stop, so a cancel meant
     /// for a run that ended never reaches the next one, and one naming a run
     /// not started yet waits for it. Stopping the announced run ends its
-    /// prompt as [`Self::cancel`] does; a run the session started on its own
-    /// goes alone. The prompts queued behind it wait on either way.
+    /// prompt and withdraws the prompts `connection` queued, as
+    /// [`Self::cancel`] does, and every other client's wait on. A run the
+    /// session started on its own goes alone, and every queued prompt waits on.
     fn cancel_run(
         &self,
         handle: &InteractiveHandle,
+        connection: ConnectionId,
         run_id: u64,
         announced: Option<u64>,
     ) -> CancelOutcome {
         let prompted = !handle.cancels.automatic(run_id);
         let outcome = handle.cancel_run(CancelTarget::Run(run_id));
         if announced == Some(run_id) && outcome == (CancelOutcome::Cancelled { run_id }) {
-            self.stop_turn(prompted, None, |_| {});
+            self.stop_turn(prompted, Some(connection), |_| {});
         }
         outcome
     }

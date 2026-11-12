@@ -1572,7 +1572,8 @@ mod tests {
     };
     use crate::translate::META_NAMESPACE;
     use crate::turn::{
-        DELIVERY_QUEUE, DELIVERY_STEER, META_DELIVERY, META_PROMPT_ID, META_STEERED_INTO,
+        DELIVERY_INTERRUPT, DELIVERY_QUEUE, DELIVERY_STEER, META_DELIVERY, META_PROMPT_ID,
+        META_STEERED_INTO,
     };
     use crate::{AcpRuntime, AcpRuntimeGuard, locked};
     use caudra_providers::model::Model;
@@ -1582,6 +1583,12 @@ mod tests {
     const OWN_QUEUED: &str = "the canceller queued this";
     const OTHER_QUEUED: &str = "another client queued this";
     const OTHERS_WAIT: &str = "a cancel never takes back another client's queued prompts";
+    const OWN_COMPACT_ID: i64 = 92;
+    const OWN_COMPACT: &str = "/compact";
+    const CANCEL_ID: i64 = 93;
+    const AUTOMATIC_STOPS_ALONE: &str = "a run nobody prompted stops without the queue";
+    const REPLACEMENT_RUNS: &str =
+        "a cancel naming a run never takes back the replacement another client sent for it";
     const MCP_SERVER: &str = "deploys";
     const BLANK_TEXT: &str = "   ";
     const INTERRUPTED_TASK: &str = "task-7";
@@ -2503,10 +2510,40 @@ mod tests {
         assert!(test.frames.is_empty(), "{ANSWERED_ONCE}");
     }
 
-    /// A client's cancel stops the run and takes back the prompts it queued, and the prompts
-    /// another client queued wait on for the next run.
-    #[test]
-    fn a_cancel_withdraws_only_its_senders_prompts() {
+    /// The cancel the client sends: `session/cancel`, or the fenced cancel naming `named`.
+    fn cancel_naming(sid: &SessionId, named: Option<u64>) -> Value {
+        match named {
+            Some(run_id) => request(
+                CANCEL_ID,
+                SESSION_CANCEL_FENCED,
+                json!({"sessionId": sid, "_meta": {"caudra": {"runId": run_id}}}),
+            ),
+            None => cancel(sid),
+        }
+    }
+
+    /// The next `count` prompt answers on `frames`, by request id, past the cancel's own reply.
+    fn prompt_answers(frames: &Receiver<Frame>, count: usize) -> Vec<(i64, Value)> {
+        let mut answered: Vec<_> = iter::repeat_with(|| next_answer(frames))
+            .filter(|answer| answer["id"] != CANCEL_ID)
+            .take(count)
+            .map(|answer| {
+                (
+                    answer["id"].as_i64().unwrap(),
+                    answer["result"]["stopReason"].clone(),
+                )
+            })
+            .collect();
+        answered.sort_by_key(|(id, _)| *id);
+        answered
+    }
+
+    /// A client's cancel stops the run and takes back the prompts and the compaction it queued,
+    /// and the prompts another client queued wait on for the next run. A cancel naming the run,
+    /// as the web's Stop sends, does the same.
+    #[test_case(None; "session_cancel")]
+    #[test_case(Some(TURN_RUN); "naming_the_run")]
+    fn a_cancel_withdraws_only_its_senders_prompts(named: Option<u64>) {
         let mut test = TestServer::with_session();
         let inputs = agent_inputs(&mut test);
         let stops = agent_stops(&mut test);
@@ -2516,8 +2553,12 @@ mod tests {
         let (other, other_frames) = test.connect();
         let joined = test.server.reach(other).unwrap().clone();
         test.session().outbound.join(&joined);
+        let cancels = Arc::clone(&test.session().headless().cancels);
+        cancels.retire_below(TURN_RUN);
+        let running = cancels.arm(TURN_RUN);
         test.server.handle_message(prompt(PROMPT_ID, &sid));
         inputs.started_turn(&test, &events, TURN_RUN);
+        locked(&test.session().pending).announced_run = Some(TURN_RUN);
         Server::handle_message(
             &mut test.server,
             other,
@@ -2525,26 +2566,24 @@ mod tests {
         );
         test.server
             .handle_message(queued(OWN_QUEUED_ID, &sid, OWN_QUEUED));
-        assert_eq!(inputs.prompts(), 2);
+        test.server
+            .handle_message(queued(OWN_COMPACT_ID, &sid, OWN_COMPACT));
+        assert_eq!((inputs.prompts(), inputs.compactions()), (2, 1));
 
-        test.server.handle_message(cancel(&sid));
+        test.server.handle_message(cancel_naming(&sid, named));
         events.send(turn_event(done(DoneReason::EndTurn))).unwrap();
 
-        assert_eq!(stops.try_recv(), Ok(()), "the agent is stopped");
-        let mut answered = [next_answer(&test.frames), next_answer(&test.frames)].map(|answer| {
-            (
-                answer["id"].as_i64().unwrap(),
-                answer["result"]["stopReason"].clone(),
-            )
-        });
-        answered.sort_by_key(|(id, _)| *id);
+        assert_eq!(stops.try_recv().is_ok(), named.is_none());
+        assert_eq!(running.token().is_cancelled(), named.is_some());
         assert_eq!(
-            answered,
+            prompt_answers(&test.frames, 3),
             [
                 (PROMPT_ID, json!(CANCELLED)),
-                (OWN_QUEUED_ID, json!(CANCELLED))
+                (OWN_QUEUED_ID, json!(CANCELLED)),
+                (OWN_COMPACT_ID, json!(CANCELLED))
             ]
         );
+        assert_eq!(inputs.compactions(), 0);
         assert_eq!(inputs.prompts(), 1, "{OTHERS_WAIT}");
         assert_eq!(
             inputs.next_prompt().map(|input| input.message),
@@ -2555,6 +2594,90 @@ mod tests {
                 .drain()
                 .all(|frame| frame.message()["id"] != SECOND_PROMPT_ID),
             "{OTHERS_WAIT}"
+        );
+    }
+
+    /// A cancel naming a run the session started on its own stops that run alone: the prompts
+    /// its sender queued wait on for the next run. It guards a regression: a cancel naming a run
+    /// withdrew nothing before, so only a lost check that a prompt started the run fails it.
+    #[test]
+    fn a_cancel_naming_a_run_nobody_prompted_withdraws_nothing() {
+        let mut test = TestServer::with_session();
+        let inputs = agent_inputs(&mut test);
+        let sid = test.sid.clone();
+        let events = test.pumped();
+        inputs.announce_removals(events);
+        let cancels = Arc::clone(&test.session().headless().cancels);
+        cancels.retire_below(TURN_RUN);
+        let running = cancels.arm_as(TURN_RUN, true);
+        locked(&test.session().pending).announced_run = Some(TURN_RUN);
+        test.server
+            .handle_message(queued(OWN_QUEUED_ID, &sid, OWN_QUEUED));
+        assert_eq!(inputs.prompts(), 1);
+
+        test.server
+            .handle_message(cancel_naming(&sid, Some(TURN_RUN)));
+
+        assert_eq!(
+            next_answer(&test.frames)["result"]["_meta"]["caudra"]["cancel"],
+            json!({"status": "cancelled", "runId": TURN_RUN})
+        );
+        assert!(running.token().is_cancelled());
+        assert_eq!(inputs.prompts(), 1, "{AUTOMATIC_STOPS_ALONE}");
+        assert_eq!(
+            owed_request(&test.session().pending),
+            Some(RequestId::Number(OWN_QUEUED_ID))
+        );
+    }
+
+    /// A cancel naming the run a prompt started takes back only its sender's prompts, while
+    /// the replacement another client sent for that run waits to run next.
+    #[test]
+    fn a_cancel_naming_the_run_leaves_another_clients_replacement() {
+        let mut test = TestServer::with_session();
+        let inputs = agent_inputs(&mut test);
+        let sid = test.sid.clone();
+        let events = test.pumped();
+        inputs.announce_removals(events.clone());
+        let (other, other_frames) = test.connect();
+        let joined = test.server.reach(other).unwrap().clone();
+        test.session().outbound.join(&joined);
+        let cancels = Arc::clone(&test.session().headless().cancels);
+        cancels.retire_below(TURN_RUN);
+        let _running = cancels.arm(TURN_RUN);
+        test.server.handle_message(prompt(PROMPT_ID, &sid));
+        inputs.started_turn(&test, &events, TURN_RUN);
+        locked(&test.session().pending).announced_run = Some(TURN_RUN);
+        test.server
+            .handle_message(queued(OWN_QUEUED_ID, &sid, OWN_QUEUED));
+        Server::handle_message(
+            &mut test.server,
+            other,
+            delivered(SECOND_PROMPT_ID, &sid, OTHER_QUEUED, DELIVERY_INTERRUPT),
+        );
+
+        test.server
+            .handle_message(cancel_naming(&sid, Some(TURN_RUN)));
+        events.send(turn_event(done(DoneReason::EndTurn))).unwrap();
+
+        assert_eq!(
+            prompt_answers(&test.frames, 2),
+            [
+                (PROMPT_ID, json!(CANCELLED)),
+                (OWN_QUEUED_ID, json!(CANCELLED))
+            ]
+        );
+        assert_eq!(inputs.prompts(), 0);
+        assert_eq!(
+            inputs.next_prompt().map(|input| input.message),
+            Some(OTHER_QUEUED.to_owned()),
+            "{REPLACEMENT_RUNS}"
+        );
+        assert!(
+            other_frames
+                .drain()
+                .all(|frame| frame.message()["id"] != SECOND_PROMPT_ID),
+            "{REPLACEMENT_RUNS}"
         );
     }
 
@@ -2706,13 +2829,17 @@ mod tests {
     }
 
     fn queued(id: i64, sid: &SessionId, text: &str) -> Value {
+        delivered(id, sid, text, DELIVERY_QUEUE)
+    }
+
+    fn delivered(id: i64, sid: &SessionId, text: &str, delivery: &str) -> Value {
         request(
             id,
             SESSION_PROMPT,
             json!({
                 "sessionId": sid,
                 "prompt": [{"type": "text", "text": text}],
-                "_meta": {META_NAMESPACE: {META_DELIVERY: DELIVERY_QUEUE}},
+                "_meta": {META_NAMESPACE: {META_DELIVERY: delivery}},
             }),
         )
     }
