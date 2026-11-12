@@ -26,6 +26,8 @@ use caudra_agent::AgentMode;
 use caudra_agent::agent::aside::{AsideThread, SessionAsides};
 use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::automation::catalog::Frontend;
+#[cfg(unix)]
+use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::context::RequestPrefix;
 use caudra_agent::headless::{AdoptionPolicy, PickHold, TabRuntime};
@@ -431,10 +433,10 @@ fn opening_mode(open: &Open) -> AgentMode {
 }
 
 /// Splits what a tab hands the host into what the host runs its session with, and what the
-/// tab keeps to read the session's copy through. The host gets its own permissions, model slot
-/// and file locks, and hears nothing the tab hears but across the channel: its reports, holds
-/// and refusals reach the session as the channel carries them. No loop of the host's runs the
-/// session, so the host asks none for restore holds or removals.
+/// tab keeps to read the session's copy through. The host gets its own permissions, autopilot,
+/// model slot and file locks, and hears nothing the tab hears but across the channel: its
+/// reports, holds and refusals reach the session as the channel carries them. No loop of the
+/// host's runs the session, so the host asks none for restore holds or removals.
 #[cfg(unix)]
 fn hosted(tab: TabParams) -> (TabParams, TabParams) {
     let TabParams {
@@ -451,10 +453,11 @@ fn hosted(tab: TabParams) -> (TabParams, TabParams) {
         resolver,
     } = tab;
     let hosted = TabRuntime {
-        permissions: runtime
-            .permissions
-            .as_ref()
-            .map(|permissions| Arc::new(permissions.fork())),
+        permissions: runtime.permissions.as_ref().map(|permissions| {
+            let forked = permissions.fork();
+            forked.set_autopilot(permissions.autopilot().as_ref().map(hosted_autopilot));
+            Arc::new(forked)
+        }),
         model: runtime
             .model
             .as_ref()
@@ -492,6 +495,15 @@ fn hosted(tab: TabParams) -> (TabParams, TabParams) {
             ..TabParams::default()
         },
     )
+}
+
+/// The engagement a host owning a tab's session runs it with, restored from what the tab held,
+/// as a host restores a session's from its record: a fork of the tab's permissions holds none.
+#[cfg(unix)]
+fn hosted_autopilot(tab: &AutopilotHandle) -> AutopilotHandle {
+    let hosted = AutopilotHandle::default();
+    hosted.mirror(tab.stored().as_ref(), tab.recent_decisions(), tab.limits());
+    hosted
 }
 
 /// A host over `storage` that serves each tab's session to its clients while the tab publishes
