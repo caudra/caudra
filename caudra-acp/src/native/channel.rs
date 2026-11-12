@@ -318,9 +318,13 @@ impl NativeLink {
                     )
                     .await
                     {
+                        // The goal goes out ahead of an event it changed with, so a client's
+                        // copy holds the goal an announcement names once the announcement lands.
                         Downstream::Event(Ok(RemoteEvent::Envelope(envelope))) => {
-                            raw(envelope.bytes.to_vec())
-                                .map(|frame| vec![WireChannelFrame::Frame(frame)])
+                            goals.frame(&mut watch, &encoder).and_then(|goal| {
+                                let event = WireChannelFrame::Frame(raw(envelope.bytes.to_vec())?);
+                                Ok(goal.into_iter().chain([event]).collect())
+                            })
                         }
                         Downstream::Event(Ok(RemoteEvent::Resync { .. })) => {
                             subscription =

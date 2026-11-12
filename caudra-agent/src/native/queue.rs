@@ -12,6 +12,7 @@ use crate::{AgentInput, PromptAdmission, QueueDelivery, QueueItemId};
 pub enum QueueAsk {
     Remove(QueueItemId),
     Hold(QueueItemId),
+    Release(QueueItemId),
     BeginEdit(QueueItemId),
     CancelEdit(QueueItemId),
     FinishEdit {
@@ -33,6 +34,8 @@ pub enum QueueAsk {
         input: Box<AgentInput>,
         admission: PromptAdmission,
     },
+    /// A compaction the tab queued as `id` in what it shows.
+    Compact(QueueItemId),
 }
 
 /// An edit a copy's tab made to its host's queue, which the copy shows until the host's
@@ -41,6 +44,8 @@ pub enum QueueAsk {
 enum QueueEdit {
     Remove(QueueItemId),
     Hold(QueueItemId),
+    /// The held prompt `id` waits last in the queue.
+    Release(QueueItemId),
     Text {
         id: QueueItemId,
         text: String,
@@ -82,6 +87,16 @@ impl QueueEdit {
                     entries.push(held);
                 }
             }
+            Self::Release(id) => {
+                if let Some(index) = position(entries, *id)
+                    && entries[index].lane == QueueLane::Held
+                {
+                    let mut released = entries.remove(index);
+                    released.lane = QueueLane::Queue;
+                    let at = waiting_end(entries);
+                    entries.insert(at, released);
+                }
+            }
             Self::Text { id, text } => {
                 if let Some(index) = position(entries, *id) {
                     entries[index].summary.clone_from(text);
@@ -120,6 +135,7 @@ impl QueueEdit {
         match self {
             Self::Remove(id) => entry(id).is_none(),
             Self::Hold(id) => entry(id).is_none_or(|entry| entry.lane == QueueLane::Held),
+            Self::Release(id) => entry(id).is_none_or(|entry| entry.lane != QueueLane::Held),
             Self::Text { id, text } => entry(id).is_none_or(|entry| entry.summary == *text),
             Self::Lane { id, lane } => entry(id).is_none_or(|entry| entry.lane == *lane),
             Self::Place { id, before } => entries
@@ -240,6 +256,7 @@ impl CopiedQueue {
         Some(match ask {
             QueueAsk::Remove(id) => QueueEdit::Remove(*id),
             QueueAsk::Hold(id) => QueueEdit::Hold(*id),
+            QueueAsk::Release(id) => QueueEdit::Release(*id),
             QueueAsk::FinishEdit { id, message } => QueueEdit::Text {
                 id: *id,
                 text: message.text.clone(),
@@ -264,7 +281,7 @@ impl CopiedQueue {
                 }
             }
             QueueAsk::Delivery(delivery) => QueueEdit::Delivery(*delivery),
-            QueueAsk::Submit { id, .. } => QueueEdit::Submit(
+            QueueAsk::Submit { id, .. } | QueueAsk::Compact(id) => QueueEdit::Submit(
                 self.shown
                     .entries()
                     .into_iter()

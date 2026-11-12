@@ -13,7 +13,8 @@ use caudra_agent::autopilot::{
 };
 use caudra_agent::permissions::AutopilotNote;
 use caudra_agent::session::control::{
-    AutopilotRequest, ClientImplement, SessionCommand, UnsupportedControl,
+    AutopilotReceipt, AutopilotRequest, ClientImplement, GoalAdmission, SessionCommand,
+    UnsupportedControl,
 };
 use caudra_agent::session::persist::AutopilotWrite;
 use caudra_agent::session::scheduler::{AutomaticInput, SessionFacts, Verdict};
@@ -36,6 +37,7 @@ use ratatui::layout::Rect;
 use tracing::warn;
 
 use super::goal::LogPlace;
+use super::queue::refusal_text;
 use super::tasks::MAIN_TASK_ID;
 use super::{
     App, CONFIRMATION_DURATION, FLASH_CANCEL, IMPLEMENT_CAPTURE_FAILED, Notification, Status,
@@ -291,6 +293,14 @@ impl App {
                 self.engage_autopilot_alone();
                 Vec::new()
             }
+            AutopilotCommand::Goal(condition)
+                if !self.runtime_in_process
+                    && self.forward_autopilot(AutopilotRequest::Engage {
+                        goal: Some(condition.into()),
+                    }) =>
+            {
+                Vec::new()
+            }
             AutopilotCommand::Goal(condition) => {
                 let actions = self.submit_goal(condition);
                 let owns_goal = self.state.goal.active_condition().as_deref() == Some(condition);
@@ -338,10 +348,13 @@ impl App {
         }
         self.ask_runtime_then(
             |reply| SessionCommand::Autopilot { request, reply },
-            |app, answered| {
-                if let Err(error) = answered {
-                    app.flash(error.to_string());
-                }
+            |app, answered| match answered {
+                Ok(AutopilotReceipt {
+                    goal: Some(GoalAdmission::Refused(refusal)),
+                    ..
+                }) => app.flash(refusal_text(refusal)),
+                Ok(_) => {}
+                Err(error) => app.flash(error.to_string()),
             },
         );
         true

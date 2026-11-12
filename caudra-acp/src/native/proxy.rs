@@ -973,6 +973,10 @@ pub(super) fn queue_operation(ask: QueueAsk) -> WireOperation {
             id,
             expected_revision: None,
         },
+        QueueAsk::Release(id) => Op::QueueRelease {
+            id,
+            expected_revision: None,
+        },
         QueueAsk::BeginEdit(id) => Op::QueueBeginEdit {
             id,
             expected_revision: None,
@@ -1007,6 +1011,7 @@ pub(super) fn queue_operation(ask: QueueAsk) -> WireOperation {
             admission,
             plan_choice: None,
         },
+        QueueAsk::Compact(_) => Op::Compact,
     }
 }
 

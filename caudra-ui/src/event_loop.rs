@@ -89,9 +89,9 @@ use caudra_agent::prompt::profile::{
 };
 use caudra_agent::remote_project_context::{RemoteProjectContext, load_remote_project_context};
 use caudra_agent::session::control::{
-    BEING_REMOVED, ControlError, Controller, QueueControl, QueueOutcome, QueuePrompt, QueueRefusal,
-    QueueRequest, RunControl, SessionCommand as ControlRequest, Transition, TransitionReceipt,
-    VacateHook, WorkspaceRebindTarget,
+    BEING_REMOVED, ControlError, Controller, QueueControl, QueueOutcome, QueuePrompt, QueueRequest,
+    RunControl, SessionCommand as ControlRequest, Transition, TransitionReceipt, VacateHook,
+    WorkspaceRebindTarget,
 };
 use caudra_agent::session::restore_guard::RestoreGuard;
 use caudra_agent::session::scheduler::{AutomaticInput, DeliveryReport, SessionFacts, Verdict};
@@ -163,6 +163,7 @@ use crate::app::permission_editor::{
     ConversationPermissions, GrantRow, attach_session_permissions,
 };
 use crate::app::prefs::{self, Prefs};
+use crate::app::queue::refusal_text;
 use crate::app::shell::{
     RemoteShellTarget, ShellEvent, spawn_remote_cd, spawn_remote_control, spawn_remote_shell,
     spawn_shell,
@@ -4964,13 +4965,7 @@ impl<'t> EventLoop<'t> {
             QueueOutcome::Queued(_) => Ok(json!("queued")),
             QueueOutcome::Steered(_) => Ok(json!("steered")),
             QueueOutcome::Replaced { .. } => Ok(json!("replacing")),
-            QueueOutcome::Refused(reason) => Err(match reason {
-                QueueRefusal::PlanChoice => crate::app::MODE_DECISION_ERR.into(),
-                QueueRefusal::Closed => crate::app::queue::NO_QUEUE_ERR.into(),
-                QueueRefusal::Busy => crate::app::queue::REPLACE_BUSY_ERR.into(),
-                QueueRefusal::Held => crate::app::queue::HELD_QUEUE_ERR.into(),
-                QueueRefusal::AdmissionBlocked(message) => message,
-            }),
+            QueueOutcome::Refused(reason) => Err(refusal_text(reason)),
         }
     }
 

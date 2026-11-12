@@ -673,6 +673,10 @@ impl SessionRuntime {
             }
             command @ SessionCommand::Aside(_) => self.handles.forward(command),
             SessionCommand::Goal(request) => self.apply_goal_request(request),
+            command @ SessionCommand::Autopilot {
+                request: AutopilotRequest::Engage { goal: Some(_) },
+                ..
+            } if !self.app.runtime_in_process => self.handles.forward(command),
             SessionCommand::Autopilot { request, reply } => {
                 let goal = match request {
                     AutopilotRequest::Engage {
@@ -776,7 +780,11 @@ impl SessionRuntime {
             }
             SessionCommand::Compact { reply } => {
                 self.reset_run_notifications();
-                reply.send(self.handles.queue.compact(None, None).map(drop));
+                let compacting = self.handles.queue.compact(None, None);
+                if let Ok(id) = compacting {
+                    self.app.queue.ask_host(QueueAsk::Compact(id));
+                }
+                reply.send(compacting.map(drop));
             }
             SessionCommand::Run { command, reply } => {
                 reply.send(self.handles.run_command(command));
@@ -1198,6 +1206,9 @@ impl SessionRuntime {
 
     fn apply_goal_request(&mut self, request: GoalRequest) {
         match request {
+            set @ GoalRequest::Set { .. } if !self.app.runtime_in_process => {
+                self.handles.forward(SessionCommand::Goal(set));
+            }
             GoalRequest::Set { condition, reply } => {
                 let outcome = self.app.admit_goal(condition.trim());
                 reply.send(Ok(self.finish_goal_submission(outcome)));
@@ -1887,6 +1898,8 @@ mod tests {
     use crate::app::{
         App, FAST_UNSUPPORTED_MSG, Msg, REVERT_BUSY_MSG, THINKING_UNSUPPORTED_MSG, prefs,
     };
+    #[cfg(unix)]
+    use crate::chat::COMPACTION_BORDER_TEXT;
     use crate::components::goal_panel::NO_GOAL;
     #[cfg(unix)]
     use crate::components::test_model;
@@ -4808,6 +4821,23 @@ mod tests {
                 .all(|row| !row.text.starts_with(ASKED_FROM_PREFIX)),
             "{ASKED_ELSEWHERE}"
         );
+        runtime.handles.cancel();
+    }
+
+    /// A `/compact` the tab asks compacts its session wherever it runs: a joined tab's host
+    /// takes it, as the queue the tab shows runs nothing.
+    #[cfg(unix)]
+    #[test_case(false ; "in_place")]
+    #[test_case(true ; "joined")]
+    fn a_compact_the_tab_asks_compacts_its_session_wherever_it_runs(joined: bool) {
+        let (mut runtime, ctx) = hosted_runtime(joined);
+        runtime.open_session(&ctx).unwrap();
+
+        runtime
+            .own(|reply| SessionCommand::Compact { reply }, &ctx)
+            .unwrap();
+
+        runtime.follow_until(|app| app.chats[0].last_message_text() == COMPACTION_BORDER_TEXT);
         runtime.handles.cancel();
     }
 

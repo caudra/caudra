@@ -481,6 +481,11 @@ pub enum WireOperation {
         id: QueueItemId,
         expected_revision: Option<u64>,
     },
+    /// Sends a held prompt to wait in the queue (native only).
+    QueueRelease {
+        id: QueueItemId,
+        expected_revision: Option<u64>,
+    },
     /// Changes what the attachment holds of the session, until it changes it again or the
     /// attachment ends.
     ControllerHold {

@@ -835,7 +835,11 @@ impl SessionQueue {
             HoldChange::Set(hold) => hold,
         };
         match hold {
-            ControllerHold::NextTurn(ready) => self.allow_next_turn(controller, ready),
+            ControllerHold::NextTurn(ready) => self.gate_next_turn(
+                controller,
+                ready,
+                QueueSender::allow_next_turn_unwoken_locked,
+            ),
             ControllerHold::AutomaticRuns { ready, heard } => {
                 self.allow_automatic_runs(controller, ready, heard);
             }
@@ -876,11 +880,17 @@ impl SessionQueue {
     /// each claim holds the turn after it until every gating controller lets it go again, as
     /// the TUI's own loop does. Withdrawing the controller lifts its gate.
     pub fn allow_next_turn(&self, controller: CaudraId, ready: bool) {
+        self.gate_next_turn(controller, ready, QueueSender::allow_next_turn_locked);
+    }
+
+    /// Records what `controller` said of the next turn, and has `allow` say what every gating
+    /// controller said together. A controller across a link hears no run finish to say it
+    /// again, so [`QueueSender::allow_next_turn_unwoken_locked`] speaks for it.
+    fn gate_next_turn(&self, controller: CaudraId, ready: bool, allow: fn(&QueueSender, bool)) {
         let _dispatch = self.sender.lock_dispatch();
         let mut gates = lock(&self.turn_gates);
         gates.insert(controller, ready);
-        self.sender
-            .allow_next_turn_locked(gates.values().all(|ready| *ready));
+        allow(&self.sender, gates.values().all(|ready| *ready));
     }
 
     /// Whether any controller gates the session's turns.
@@ -2132,6 +2142,35 @@ mod tests {
         queue.allow_automatic_runs(controller, true, heard);
 
         queue.automatic_held()
+    }
+
+    /// A controller says its next turn may go once it read the run's end, which reaches it
+    /// before the run stops processing. The tab in process says it again when the run finishes;
+    /// a controller across a link hears no finish, so the finish lets the turn go for it.
+    #[test_case(true => true ; "across_a_link_the_finish_lets_it_go")]
+    #[test_case(false => false ; "in_process_it_waits_to_be_said_again")]
+    fn readiness_said_while_a_run_processes(across: bool) -> bool {
+        let (queue, receiver, _) = announcing();
+        let controller = CaudraId::generate();
+        queue.allow_next_turn(controller, true);
+        queue.prompt(prompt(PROMPT)).unwrap();
+        queue.prompt(prompt(EDITED)).unwrap();
+        assert_eq!(claimed_ids(&receiver).len(), 1);
+        queue.hold_gated_turn(&receiver);
+
+        match across {
+            true => {
+                queue.change_holds(
+                    controller,
+                    FIRST_ATTACHMENT,
+                    HoldChange::Set(ControllerHold::NextTurn(true)),
+                );
+            }
+            false => queue.allow_next_turn(controller, true),
+        }
+        receiver.finish_run(0, false);
+
+        !claimed_ids(&receiver).is_empty()
     }
 
     /// A removal holds the session's runs while the runtime holds the dispatch lock: a run the

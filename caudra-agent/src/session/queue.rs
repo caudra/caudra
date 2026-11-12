@@ -178,6 +178,7 @@ impl QueueItem {
 pub struct QueueSender {
     dispatch_guard: SharedDispatchGuard,
     next_ready: Arc<AtomicBool>,
+    owed_next_turn: Arc<AtomicBool>,
     queue: EditableQueue<QueueItem>,
     paused: Arc<AtomicU8>,
     claim_gate: Arc<Mutex<()>>,
@@ -195,6 +196,9 @@ pub struct QueueReceiver {
     dispatch_guard: SharedDispatchGuard,
     hold: DispatchHold,
     next_ready: Arc<AtomicBool>,
+    /// Readiness a controller across a link asserted while a run processed, which it hears no
+    /// finish to assert again: finishing the run lets the next turn go for it.
+    owed_next_turn: Arc<AtomicBool>,
     queue: EditableQueueReceiver<QueueItem>,
     paused: Arc<AtomicU8>,
     claim_gate: Arc<Mutex<()>>,
@@ -250,6 +254,7 @@ pub fn queue_held_by(hold: DispatchHold) -> (QueueSender, QueueReceiver) {
     let processing = Arc::new(AtomicBool::new(false));
     let dispatch_guard = SharedDispatchGuard::default();
     let next_ready = Arc::new(AtomicBool::new(true));
+    let owed_next_turn = Arc::new(AtomicBool::new(false));
     let adoption = AdoptionSlot::default();
     let (run_finished_tx, run_finished_rx) = flume::bounded(1);
     let removals = RemovalSlot::default();
@@ -257,6 +262,7 @@ pub fn queue_held_by(hold: DispatchHold) -> (QueueSender, QueueReceiver) {
         QueueSender {
             dispatch_guard: dispatch_guard.clone(),
             next_ready: Arc::clone(&next_ready),
+            owed_next_turn: Arc::clone(&owed_next_turn),
             queue,
             paused: Arc::clone(&paused),
             claim_gate: Arc::clone(&claim_gate),
@@ -273,6 +279,7 @@ pub fn queue_held_by(hold: DispatchHold) -> (QueueSender, QueueReceiver) {
             dispatch_guard,
             hold,
             next_ready,
+            owed_next_turn,
             queue: receiver,
             paused,
             claim_gate,
@@ -775,8 +782,21 @@ impl QueueSender {
 
     /// [`QueueControl::allow_next_turn`] under the dispatch lock its caller holds.
     pub fn allow_next_turn_locked(&self, ready: bool) {
+        if !ready {
+            self.owed_next_turn.store(false, Ordering::Release);
+        }
         let ready = ready && !self.is_processing();
         self.set_next_ready(ready);
+    }
+
+    /// [`Self::allow_next_turn_locked`] for a controller across a link, which hears no finish
+    /// to assert readiness again: readiness the run still processing refuses is owed to it once
+    /// the run finishes.
+    pub fn allow_next_turn_unwoken_locked(&self, ready: bool) {
+        self.allow_next_turn_locked(ready);
+        if ready && self.is_processing() {
+            self.owed_next_turn.store(true, Ordering::Release);
+        }
     }
 
     /// Lets the next turn go even while a run is still processing, for a hold no one is left
@@ -936,6 +956,7 @@ impl QueueReceiver {
     }
 
     pub fn hold_next_turn(&self) {
+        self.owed_next_turn.store(false, Ordering::Release);
         self.next_ready.store(false, Ordering::Release);
     }
 
@@ -1117,6 +1138,9 @@ impl QueueReceiver {
             self.pause();
         }
         self.clear_active_run();
+        if self.owed_next_turn.swap(false, Ordering::AcqRel) {
+            self.next_ready.store(true, Ordering::Release);
+        }
         let _ = self.run_finished.try_send(());
         proceed
     }

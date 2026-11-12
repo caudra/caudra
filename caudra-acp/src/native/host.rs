@@ -908,6 +908,17 @@ impl HostRpc {
                 },
                 flag,
             ),
+            WireOperation::QueueRelease {
+                id,
+                expected_revision,
+            } => self.queue(
+                |reply| QueueRequest::Release {
+                    id,
+                    expected_revision,
+                    reply,
+                },
+                done,
+            ),
             WireOperation::Query { query } => match self.host_query(query).await? {
                 HostQuery::Session(query) => self.ask(
                     |reply| SessionCommand::Query { query, reply },

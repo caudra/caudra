@@ -105,6 +105,7 @@
     { "type": "queue_pause", "paused": true },
     { "type": "queue_set_delivery", "together": true, "expected_revision": 2 },
     { "type": "queue_hold", "id": 7, "expected_revision": 2 },
+    { "type": "queue_release", "id": 7, "expected_revision": 2 },
     { "type": "controller_hold", "hold": { "type": "next_turn", "ready": true } },
     { "type": "query", "query": { "type": "subagent_history" } },
     { "type": "read", "read": { "type": "value", "reference": { "id": 1, "length": 10 }, "start": 0 } },
