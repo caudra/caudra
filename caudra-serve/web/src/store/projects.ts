@@ -1,8 +1,9 @@
 import type { StateCreator } from "zustand/vanilla"
 
+import { scopeKey } from "@/center/model"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { instanceKey, selectTarget } from "@/nodes/routing"
-import { covers, goneTabs, inProject, placed, projectGroup, projectsApi, worktreeGroup, type Project, type SessionGroup, type Worktree } from "@/projects/api"
+import { covers, goneTabs, groupHolds, groupProject, inProject, placed, projectGroup, projectsApi, worktreeGroup, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import { linkedMachines, remoteMachines, type AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
@@ -23,6 +24,20 @@ export function everyProject(state: AppState): Project[] {
  * itself on the server's own node, so rows of two nodes never share one. */
 export function refusalRow(row: string, node: NodeId = SELF_NODE, instance?: string): string {
   return node === SELF_NODE ? row : `${instanceKey(node, instance)}/${row}`
+}
+
+/** Whether the picked row lists sessions in `cwd` on `node`, as every
+ * place is while none is picked. */
+export function scopeHolds(state: AppState, node: NodeId, cwd: string): boolean {
+  const { group } = state
+  return group === null || (nodeOf(group) === node && groupHolds(group, cwd, projectsOf(state, node) ?? []))
+}
+
+/** Whether the picked row is project `project` on `node` or one of its
+ * checkouts, as every project is while none is picked. */
+export function scopeHasProject(state: AppState, node: NodeId, project: string): boolean {
+  const { group } = state
+  return group === null || (nodeOf(group) === node && groupProject(group, projectsOf(state, node) ?? [])?.id === project)
 }
 
 export interface ProjectsState {
@@ -88,6 +103,8 @@ export function createProjectsSlice(
       const before = projectsOf(get(), node)?.filter((project) => node === SELF_NODE || instances.some(({ instance }) => instance === project.instance))
       set(node === SELF_NODE ? { projectTree: tree, projectsError: null } : { nodeProjects: { ...get().nodeProjects, [node]: tree } })
       if (before !== undefined) get().reconcileCenterTabs(goneTabs(node, before, tree, cwdOf), [])
+      const listed = new Set(tree.flatMap((project) => [projectGroup(project), ...(project.worktrees ?? []).map(worktreeGroup)]).map(scopeKey))
+      get().dropScopes((scope) => nodeOf(scope) === node && (node === SELF_NODE || instances.some(({ instance }) => instance === scope.instance)) && !listed.has(scopeKey(scope)))
       get().projectsListed(node)
     }
 

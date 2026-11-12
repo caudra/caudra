@@ -5,6 +5,7 @@ import type { ChatSession } from "@/chat/types"
 import { actionLogEnabled } from "@/lib/action-log"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { isRevoked, linkedMachines, machineReachable, remoteMachines, servesTerminals, type AppState } from "@/store"
+import { scopeHolds } from "@/store/projects"
 import type { Fetch, TokenStorage } from "@/store/shell"
 import { terminalsApi, type TerminalInfo } from "@/terminal/api"
 import type { FileRef } from "@/terminal/file-links"
@@ -200,7 +201,7 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
       const { [terminalKey(id, node)]: _, ...terminalStatus } = get().terminalStatus
       metrics?.delete(terminalKey(id, node))
       set({ terminals: get().terminals.filter((terminal) => !isTerminal(terminal, id, node)), terminalStatus })
-      get().dropCenterTab(tabId(terminalTab(id, node)))
+      get().reconcileCenterTabs((tab) => tab.kind === "terminal" && tab.id === id && tab.node === node, [])
     }
 
     function ended(id: number, node: NodeId) {
@@ -211,7 +212,8 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
       })
     }
 
-    /** Gives each terminal shown its tab, and closes the tabs of those
+    /** Gives each terminal shown a tab, in the layout shown when its scope
+     * holds the terminal's directory, and closes the tabs of those
      * `answered` nodes no longer run. */
     function reconcile(answered: NodeId[]) {
       const shown = shownTerminals(get())
@@ -220,7 +222,7 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
           tab.kind === "terminal" &&
           (answered.includes(tab.node) || isRevoked(get(), tab.node)) &&
           !shown.some((terminal) => isTerminal(terminal, tab.id, tab.node)),
-        shown.map((terminal) => terminalTab(terminal.id, nodeOf(terminal)))
+        shown.filter((terminal) => scopeHolds(get(), nodeOf(terminal), terminal.cwd)).map((terminal) => terminalTab(terminal.id, nodeOf(terminal)))
       )
     }
 

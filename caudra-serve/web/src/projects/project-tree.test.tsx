@@ -3,6 +3,7 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { chatTab } from "@/center/model"
 import { SidebarProvider } from "@/components/ui/sidebar"
 import type { SessionStatus } from "@/events/stream"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
@@ -22,6 +23,7 @@ import {
 import { ProjectTree, removalQuestion } from "@/projects/project-tree"
 import { REMOVAL_EFFECT, SESSIONS_TO_ARCHIVE, TABS_TO_CLOSE, TERMINALS_TO_CLOSE, WORKING, WORKING_REFUSES } from "@/projects/remove-project"
 import { appRouter, type AppRouter } from "@/router"
+import type { ListedSession } from "@/sessions/api"
 import { createAppStore, OFFLINE, StoreContext, type AppStore } from "@/store"
 
 const PROJECTS_PATH = projectsPath()
@@ -45,6 +47,7 @@ const REFUSAL = '[data-testid="refusal"]'
 const ALL_PROJECTS_ROW = '[data-testid="all-projects"]'
 const HOME = "/"
 const OPEN_SESSION = "s1"
+const OTHER_SESSION = "s2"
 const PANEL = "changes"
 const MACHINE_GROUP = '[data-testid="machine-projects"]'
 const MACHINE_LABEL = "build box"
@@ -260,6 +263,31 @@ test.each([
   expect(router.state.location.pathname).toBe(HOME)
   expect(router.state.location.search).toEqual({ panel: PANEL })
   expect(router.history.length).toBe(2)
+})
+
+test("picking a row again shows the session its tabs focused, and a session opened outside the row picks the row of it shown last, else the innermost", async () => {
+  const router = routerAt(HOME)
+  const { store, container } = await shown([APP], undefined, router)
+  const listed = (id: string, cwd: string): ListedSession => ({ id, cwd, title: null, name: id })
+  act(() => store.setState({ known: { [OPEN_SESSION]: listed(OPEN_SESSION, LINKED), [OTHER_SESSION]: listed(OTHER_SESSION, MAIN) } }))
+
+  click(container, `${WORKTREE_ROW} button[title="${LINKED}"]`)
+  act(() => store.getState().placeChat(chatTab(OPEN_SESSION, SELF_NODE), "retarget"))
+  click(container, ALL_PROJECTS_ROW)
+  await settle()
+  const everyProject = router.state.location.pathname
+  click(container, `${WORKTREE_ROW} button[title="${LINKED}"]`)
+  await settle()
+  const restored = router.state.location.pathname
+  act(() => store.getState().pickScopeOf(OTHER_SESSION))
+  const innermost = store.getState().group
+  act(() => store.getState().pickScopeOf(OPEN_SESSION))
+  const shownLast = store.getState().group
+  act(() => store.getState().pickProject(null))
+  act(() => store.getState().pickScopeOf(OTHER_SESSION))
+
+  expect([everyProject, restored]).toEqual([HOME, `/sessions/${OPEN_SESSION}`])
+  expect([innermost, shownLast, store.getState().group]).toEqual([worktreeGroup(APP.worktrees![0]!), LINKED_GROUP, null])
 })
 
 test("picking a project with no session open stays where the page is", async () => {

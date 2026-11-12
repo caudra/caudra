@@ -143,6 +143,37 @@ export function inProject(project: Project, cwd: string): boolean {
   return [project.root, ...checkoutRoots(project)].some((root) => holds(root, cwd))
 }
 
+function projectRow(group: SessionGroup, projects: Project[]): Project | undefined {
+  return projects.find((project) => project.instance === group.instance && projectGroup(project).sessions === group.sessions)
+}
+
+/** The project whose row, or one of whose checkouts' rows, `group` is. */
+export function groupProject(group: SessionGroup, projects: Project[]): Project | undefined {
+  return projects.find(
+    (project) => project.instance === group.instance && [projectGroup(project), ...(project.worktrees ?? []).map(worktreeGroup)].some((row) => row.sessions === group.sessions)
+  )
+}
+
+/** Whether a project's row lists sessions in `cwd`: those in its main
+ * checkout and in its directories outside its linked worktrees. */
+function projectHolds(project: Project, cwd: string): boolean {
+  return inProject(project, cwd) && !(project.worktrees ?? []).some((tree) => !tree.main && holds(tree.root, cwd))
+}
+
+/** Whether the row `group` lists sessions in `cwd`. */
+export function groupHolds(group: SessionGroup, cwd: string, projects: Project[]): boolean {
+  const project = projectRow(group, projects)
+  return project === undefined ? holds(group.root, cwd) : projectHolds(project, cwd)
+}
+
+/** The rows of `projects` that hold `cwd`, the checkouts' first, the
+ * innermost first. */
+export function groupsHolding(cwd: string, projects: Project[]): SessionGroup[] {
+  const trees = projects.flatMap((project) => (project.worktrees ?? []).map(worktreeGroup)).filter((row) => holds(row.root, cwd))
+  const rows = projects.filter((project) => projectHolds(project, cwd)).map(projectGroup)
+  return [...trees.sort((a, b) => b.root.length - a.root.length), ...rows.sort((a, b) => b.root.length - a.root.length)]
+}
+
 /** Whether a listed checkout, or a project outside git, holds `cwd`. */
 export function covers(projects: Project[], cwd: string): boolean {
   return projects.flatMap(checkoutRoots).some((root) => holds(root, cwd))

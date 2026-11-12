@@ -1,9 +1,10 @@
 import { z } from "zod"
 import type { StateCreator } from "zustand/vanilla"
 
+import { chatTabId } from "@/center/model"
 import { nodeIdSchema, nodeOf, type NodeId } from "@/lib/node"
 import { undoToast } from "@/lib/toast"
-import { projectGroup, worktreeGroup, type SessionGroup } from "@/projects/api"
+import { groupHolds, groupsHolding, projectGroup, worktreeGroup, type SessionGroup } from "@/projects/api"
 import {
   sessionsApi,
   type HeldSession,
@@ -29,7 +30,7 @@ const groupSchema = z
   .nullable()
 
 /** The row this tab last picked, else the one picked last in any tab. */
-function storedGroup(tab: TokenStorage, browser: TokenStorage): SessionGroup | null {
+export function storedGroup(tab: TokenStorage, browser: TokenStorage): SessionGroup | null {
   try {
     return groupSchema.parse(JSON.parse(tab.getItem(GROUP_KEY) ?? browser.getItem(GROUP_KEY) ?? "null"))
   } catch {
@@ -95,6 +96,10 @@ export interface SessionsState {
   /** Lists the sessions of `group`, which this tab picks again when it
    * next loads, as does a tab that has picked none. */
   pickProject: (group: SessionGroup | null) => void
+  /** Picks a row that lists the session `id` when neither the row picked
+   * nor its tabs hold it: of those, the one whose tabs showed last, else the
+   * innermost, else every project. */
+  pickScopeOf: (id: string) => void
   /** Lists every project when the row picked on an earlier load is not
    * among those `node` now lists. */
   projectsListed: (node: NodeId) => void
@@ -459,6 +464,7 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
       },
       pickProject: (group) => {
         restored = null
+        get().showScope(group)
         tabStorage.setItem(GROUP_KEY, JSON.stringify(group))
         if (group === null) storage.removeItem(GROUP_KEY)
         else storage.setItem(GROUP_KEY, JSON.stringify(group))
@@ -477,6 +483,18 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
         if (search !== null) {
           void get().searchSessions(search.words)
         }
+      },
+      pickScopeOf: (id) => {
+        const { group, known, sessions } = get()
+        const session = Object.hasOwn(known, id) ? known[id] : sessions[id]
+        if (group === null || !session?.cwd || get().center.tabs[chatTabId(id)] !== undefined) return
+        const node = nodeOf(session)
+        const projects = projectsOf(get(), node)?.filter((project) => project.instance === session.instance)
+        if (projects === undefined || projectsOf(get(), nodeOf(group)) === null) return
+        if (nodeOf(group) === node && group.instance === session.instance && groupHolds(group, session.cwd, projects)) return
+        const shownAt = (row: SessionGroup) => get().scopeShownAt(row) ?? -Infinity
+        const rows = groupsHolding(session.cwd, projects)
+        get().pickProject(rows.reduce<SessionGroup | null>((best, row) => (best === null || shownAt(row) > shownAt(best) ? row : best), null))
       },
       refreshSessions,
       hearSessions,

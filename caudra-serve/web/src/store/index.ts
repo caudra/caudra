@@ -71,7 +71,7 @@ export function createAppStore(deps: StoreDeps): AppStore {
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
     ...createBrowserSlice(deps.storage)(...slice),
     ...createBtwSlice()(...slice),
-    ...createCenterSlice(deps.storage)(...slice),
+    ...createCenterSlice(deps.storage, deps.tabStorage)(...slice),
     ...createChangesSlice()(...slice),
     ...createChatSlice(deps)(...slice),
     ...createComposerSlice(deps.fetch, deps.storage)(...slice),

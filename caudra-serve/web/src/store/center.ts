@@ -4,8 +4,8 @@ import { z } from "zod"
 import {
   bindTab,
   CENTER_LAYOUT_KEY,
+  CENTER_LAYOUTS_KEY,
   closeTab,
-  DEFAULT_LAYOUT,
   focusGroup,
   focusTab,
   groupBeside,
@@ -13,13 +13,19 @@ import {
   moveTab,
   openTab,
   parseLayout,
+  keepLayout,
   keepTab,
+  parseLayouts,
   pinTab,
   placeChat,
   reconcileTabs,
   replaceTab,
   resize,
+  savedTabs,
+  scopeKey,
+  scopeLayout,
   splitWith,
+  storedLayouts,
   tabId,
   targetTab,
   unpinTab,
@@ -33,14 +39,16 @@ import {
   type Edge,
   type GroupId,
   type OpenOptions,
+  type SavedLayouts,
   type TabId,
   type WorktreeRef,
 } from "@/center/model"
 import { nodeIdSchema, nodeOf, type NodeId } from "@/lib/node"
 import { randomId } from "@/lib/random-id"
-import type { Worktree } from "@/projects/api"
+import type { SessionGroup, Worktree } from "@/projects/api"
 import type { AppState } from "@/store"
 import { projectsOf } from "@/store/projects"
+import { storedGroup } from "@/store/sessions"
 import type { TokenStorage } from "@/store/shell"
 import type { OpenTarget } from "@/terminal/open"
 import { CAUDRA_KINDS, type CaudraKind, type CaudraMount } from "@/workbench/schema"
@@ -150,7 +158,15 @@ export interface CenterState {
   moveCenterTab: (id: TabId, group: GroupId, index: number) => void
   splitCenterTab: (id: TabId, group: GroupId, edge: Edge) => void
   resizeCenterSplit: (split: string, sizes: number[]) => void
+  /** Closes the tabs `drop` names in every scope's layout, and opens those of
+   * `add` that no layout holds in the one shown. */
   reconcileCenterTabs: (drop: (tab: CenterTab) => boolean, add: CenterTab[]) => void
+  /** Puts the layout shown aside and shows the one of `scope`. */
+  showScope: (scope: SessionGroup | null) => void
+  /** Forgets the layouts of the scopes `gone` names, but never the one shown. */
+  dropScopes: (gone: (scope: SessionGroup) => boolean) => void
+  /** When the layout of `scope` was shown last, if this browser keeps one. */
+  scopeShownAt: (scope: SessionGroup | null) => number | undefined
   bindCenterTab: (from: TabId, tab: CenterTab) => void
   /** The session a browser tab adds to; null follows the open chat. */
   setBrowserTarget: (id: TabId, sessionId: string | null) => void
@@ -175,15 +191,47 @@ function storedMount(tree: CaudraWorktree): z.input<typeof mountsSchema>[string]
 
 export function createCenterSlice(
   storage: TokenStorage,
-  newId: () => string = randomId
+  tabStorage: TokenStorage = storage,
+  newId: () => string = randomId,
+  now: () => number = Date.now
 ): StateCreator<AppState, [], [], CenterState> {
   return (set, get) => {
-    let center: CenterLayout
-    try {
-      center = parseLayout(storage.getItem(CENTER_LAYOUT_KEY))
-    } catch {
-      center = DEFAULT_LAYOUT
+    let scope = storedGroup(tabStorage, storage)
+    /** The layouts kept for this page alone while storage refuses or drops them. */
+    let unstored: SavedLayouts = {}
+
+    function savedLayouts(): SavedLayouts {
+      try {
+        const stored = storage.getItem(CENTER_LAYOUTS_KEY)
+        return stored === null ? unstored : parseLayouts(stored)
+      } catch {
+        return unstored
+      }
     }
+
+    function keepLayouts(layouts: SavedLayouts) {
+      unstored = layouts
+      try {
+        storage.setItem(CENTER_LAYOUTS_KEY, storedLayouts(layouts))
+      } catch {
+        // Private browsing and full storage keep the layouts for this page only.
+      }
+    }
+
+    /** The one layout an earlier version kept becomes this scope's. */
+    function upgradeLayout() {
+      try {
+        const single = storage.getItem(CENTER_LAYOUT_KEY)
+        if (single === null || storage.getItem(CENTER_LAYOUTS_KEY) !== null) return
+        keepLayouts(keepLayout({}, scope, parseLayout(single), now()))
+        storage.removeItem(CENTER_LAYOUT_KEY)
+      } catch {
+        // Storage that refuses leaves the old layout where it is.
+      }
+    }
+
+    upgradeLayout()
+    const center = savedLayouts()[scopeKey(scope)]?.layout ?? scopeLayout(scope, newId())
     let looseWorktrees: Record<string, Worktree>
     try {
       looseWorktrees = parseLoose(storage.getItem(LOOSE_WORKTREES_KEY))
@@ -202,11 +250,30 @@ export function createCenterSlice(
       const next = change(current)
       if (next === current) return
       set({ center: next })
-      try {
-        storage.setItem(CENTER_LAYOUT_KEY, JSON.stringify(next))
-      } catch {
-        // Private browsing and full storage keep the layout for this page only.
+      keepLayouts(keepLayout(savedLayouts(), scope, next, now()))
+    }
+
+    /** Every tab of the layout shown and of those put aside. */
+    function everyTab(): CenterTab[] {
+      return [...Object.values(get().center.tabs), ...savedTabs(savedLayouts())]
+    }
+
+    function reconcileCenterTabs(drop: (tab: CenterTab) => boolean, add: CenterTab[]) {
+      const shown = scopeKey(scope)
+      const layouts = savedLayouts()
+      let changed = false
+      const elsewhere = new Set<TabId>()
+      for (const [key, saved] of Object.entries(layouts)) {
+        if (key === shown) continue
+        const layout = reconcileTabs(saved.layout, drop, [])
+        if (layout !== saved.layout) {
+          layouts[key] = { ...saved, layout }
+          changed = true
+        }
+        for (const id of Object.keys(layout.tabs)) elsewhere.add(id)
       }
+      if (changed) keepLayouts(layouts)
+      update((layout) => reconcileTabs(layout, drop, add.filter((tab) => !elsewhere.has(tabId(tab)))))
     }
 
     return {
@@ -228,7 +295,7 @@ export function createCenterSlice(
           return [worktreeKey(worktreeRef({ node, instance: parent.instance, worktree: id })), tree]
         }))
         const caudraListings = { ...get().caudraListings, [worktreeKey(parent)]: Object.keys(listed) }
-        const kept = new Set([...Object.values(caudraListings).flat(), ...Object.values(get().center.tabs).filter(isWorktreeTab).map(worktreeKey)])
+        const kept = new Set([...Object.values(caudraListings).flat(), ...everyTab().filter(isWorktreeTab).map(worktreeKey)])
         const next = Object.fromEntries(Object.entries({ ...get().caudraMounts, ...listed }).filter(([key]) => kept.has(key)))
         set({ caudraListings, caudraMounts: next })
         try {
@@ -242,7 +309,7 @@ export function createCenterSlice(
         const ref = worktreeRef({ node, instance: listed?.instance, worktree: target.worktree })
         if (target.loose) {
           const key = worktreeKey(ref)
-          const shown = new Set(Object.values(get().center.tabs).filter(isWorktreeTab).map(worktreeKey))
+          const shown = new Set(everyTab().filter(isWorktreeTab).map(worktreeKey))
           const kept = Object.fromEntries(Object.entries(get().looseWorktrees).filter(([other]) => shown.has(other)))
           const next = { ...kept, [key]: { id: target.worktree, root: target.root, branch: target.branch, main: false, sessions: [], node } }
           set({ looseWorktrees: next })
@@ -306,7 +373,21 @@ export function createCenterSlice(
       moveCenterTab: (id, group, index) => update((layout) => moveTab(layout, id, group, index)),
       splitCenterTab: (id, group, edge) => update((layout) => splitWith(layout, id, group, edge, newId)),
       resizeCenterSplit: (split, sizes) => update((layout) => resize(layout, split, sizes)),
-      reconcileCenterTabs: (drop, add) => update((layout) => reconcileTabs(layout, drop, add)),
+      reconcileCenterTabs,
+      showScope: (next) => {
+        if (scopeKey(next) === scopeKey(scope)) return
+        const layouts = keepLayout(savedLayouts(), scope, get().center, now())
+        scope = next
+        const layout = layouts[scopeKey(next)]?.layout ?? scopeLayout(next, newId())
+        keepLayouts(keepLayout(layouts, next, layout, now()))
+        set({ center: layout })
+      },
+      dropScopes: (gone) => {
+        const layouts = savedLayouts()
+        const kept = Object.entries(layouts).filter(([key, saved]) => key === scopeKey(scope) || saved.scope === null || !gone(saved.scope))
+        if (kept.length < Object.keys(layouts).length) keepLayouts(Object.fromEntries(kept))
+      },
+      scopeShownAt: (other) => savedLayouts()[scopeKey(other)]?.used,
       bindCenterTab: (from, tab) => update((layout) => bindTab(layout, from, tab)),
       setBrowserTarget: (id, sessionId) => update((layout) => targetTab(layout, id, sessionId)),
     }

@@ -1,10 +1,17 @@
 import { z } from "zod"
 
-import { nodeIdSchema, type NodeId } from "@/lib/node"
+import { nodeIdSchema, nodeOf, type NodeId } from "@/lib/node"
+import type { SessionGroup } from "@/projects/api"
 
+/** Where a browser kept its one layout before each scope had its own. */
 export const CENTER_LAYOUT_KEY = "caudra-center-layout"
+export const CENTER_LAYOUTS_KEY = "caudra-center-layouts"
+export const MAX_SAVED_SCOPES = 32
 export const MAX_GROUPS = 8
+/** The key of the layout shown while no project or worktree is picked. */
+export const ALL_SCOPE = "all"
 const LAYOUT_VERSION = 2
+const LAYOUTS_VERSION = 1
 const SINGLE_CHAT_VERSION = 1
 const SINGLE_CHAT_TAB = "chat"
 const CHAT_PREFIX = "chat:"
@@ -110,6 +117,43 @@ export const DEFAULT_LAYOUT: CenterLayout = {
   tabs: { [FIRST_CHAT_TAB]: FIRST_CHAT },
   activeGroup: MAIN_GROUP,
   chat: FIRST_CHAT_TAB,
+}
+
+/** A layout put aside for the sidebar row `scope`, or for every project
+ * when null, and when it was shown last. */
+export interface SavedLayout {
+  scope: SessionGroup | null
+  layout: CenterLayout
+  used: number
+}
+
+/** The layouts this browser keeps, by {@link scopeKey}. */
+export type SavedLayouts = Record<string, SavedLayout>
+
+/** Tells a project row from its main checkout's row, which share a root. */
+export function scopeKey(scope: SessionGroup | null): string {
+  return scope === null ? ALL_SCOPE : `${scope.instance ?? ""}:${scope.sessions}`
+}
+
+/** What a scope never shown before shows: a new chat at its root. */
+export function scopeLayout(scope: SessionGroup | null, nonce: string): CenterLayout {
+  return scope === null ? DEFAULT_LAYOUT : replaceTab(DEFAULT_LAYOUT, FIRST_CHAT_TAB, { kind: "chat-new", nonce, node: nodeOf(scope), cwd: scope.root })
+}
+
+/** `layouts` with `layout` kept for `scope`, less the ones shown longest
+ * ago beyond {@link MAX_SAVED_SCOPES}. */
+export function keepLayout(layouts: SavedLayouts, scope: SessionGroup | null, layout: CenterLayout, used: number): SavedLayouts {
+  const key = scopeKey(scope)
+  const others = Object.entries(layouts)
+    .filter(([other]) => other !== key)
+    .sort(([, a], [, b]) => b.used - a.used)
+    .slice(0, MAX_SAVED_SCOPES - 1)
+  return Object.fromEntries([[key, { scope, layout, used }], ...others])
+}
+
+/** Every tab some layout in `layouts` holds. */
+export function savedTabs(layouts: SavedLayouts): CenterTab[] {
+  return Object.values(layouts).flatMap(({ layout }) => Object.values(layout.tabs))
 }
 
 export function chatTab(session: string, node: NodeId, instance?: string): ChatTab {
@@ -629,9 +673,48 @@ function upgradeSingleChat(stored: unknown): unknown {
  * opening it again would make another page. */
 export function parseLayout(text: string | null): CenterLayout {
   if (text === null) return DEFAULT_LAYOUT
+  try {
+    return repairLayout(JSON.parse(text))
+  } catch {
+    return DEFAULT_LAYOUT
+  }
+}
+
+const scopeSchema = z.strictObject({ root: z.string().min(1), sessions: z.string().min(1), node: nodeIdSchema.optional(), instance: z.string().min(1).optional() })
+const layoutsSchema = z.strictObject({
+  version: z.literal(LAYOUTS_VERSION),
+  sets: z.record(z.string(), z.strictObject({ scope: scopeSchema.nullable(), layout: z.unknown(), used: z.number() })),
+})
+
+/** The layouts `text` holds, each repaired as {@link parseLayout} does, at
+ * most {@link MAX_SAVED_SCOPES} of them, or none. */
+export function parseLayouts(text: string | null): SavedLayouts {
+  if (text === null) return {}
+  let parsed: z.infer<typeof layoutsSchema>
+  try {
+    const result = layoutsSchema.safeParse(JSON.parse(text))
+    if (!result.success) return {}
+    parsed = result.data
+  } catch {
+    return {}
+  }
+  const layouts: SavedLayouts = {}
+  const kept = Object.entries(parsed.sets)
+    .filter(([key, { scope }]) => key === scopeKey(scope))
+    .sort(([, a], [, b]) => b.used - a.used)
+    .slice(0, MAX_SAVED_SCOPES)
+  for (const [key, { scope, layout, used }] of kept) layouts[key] = { scope, layout: repairLayout(layout), used }
+  return layouts
+}
+
+export function storedLayouts(layouts: SavedLayouts): string {
+  return JSON.stringify({ version: LAYOUTS_VERSION, sets: layouts })
+}
+
+function repairLayout(stored: unknown): CenterLayout {
   let parsed: z.infer<typeof layoutSchema>
   try {
-    const result = layoutSchema.safeParse(upgradeSingleChat(JSON.parse(text)))
+    const result = layoutSchema.safeParse(upgradeSingleChat(stored))
     if (!result.success) return DEFAULT_LAYOUT
     parsed = result.data
   } catch {

@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test"
 
-import { CENTER_LAYOUT_KEY, chatTab, chatTabId, DEFAULT_LAYOUT, FIRST_CHAT_TAB, focusedSession, groupOrder, tabId, worktreeKey, type CenterTab } from "@/center/model"
+import { CENTER_LAYOUT_KEY, CENTER_LAYOUTS_KEY, chatTab, chatTabId, DEFAULT_LAYOUT, FIRST_CHAT_TAB, focusedSession, groupOrder, tabId, worktreeKey, type CenterTab } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
 import { createAppStore, terminalTab, type TokenStorage } from "@/store"
+import { GROUP_KEY } from "@/store/sessions"
 import type { OpenTarget } from "@/terminal/open"
 import { caudraKind, findWorktree } from "@/workbench/use-worktree"
 
@@ -45,10 +46,11 @@ const refusingStorage: TokenStorage = {
   removeItem: () => undefined,
 }
 
-function store(storage: TokenStorage) {
+function store(storage: TokenStorage, tabStorage: TokenStorage = storage) {
   return createAppStore({
     fetch: async () => Response.json([]),
     storage,
+    tabStorage,
     openSocket: () => new Promise(() => undefined),
     route: { read: () => null, write: () => undefined },
     schedule: (flush) => queueMicrotask(flush),
@@ -189,6 +191,75 @@ test("an action that changes nothing writes nothing", () => {
   center.getState().focusCenterTab(FIRST_CHAT_TAB)
   center.getState().dropCenterTab(FIRST_CHAT_TAB)
 
-  expect(storage.items.has(CENTER_LAYOUT_KEY)).toBe(false)
+  expect(storage.items.has(CENTER_LAYOUTS_KEY)).toBe(false)
   expect(center.getState().center).toBe(DEFAULT_LAYOUT)
+})
+
+const APP = { root: "/work/app", sessions: "/api/n/self/worktrees/app/sessions" }
+const SITE = { root: "/work/site", sessions: "/api/n/self/worktrees/site/sessions" }
+const tabsOf = (page: ReturnType<typeof store>) => Object.keys(page.getState().center.tabs)
+
+test("each scope keeps its own tabs, splits and focus, and one never shown starts with a new chat at its root", () => {
+  const page = store(memoryStorage())
+  page.getState().openCenterTab(TERMINAL)
+  page.getState().splitCenterTab(tabId(TERMINAL), "main", "right")
+  const everyProject = page.getState().center
+
+  page.getState().pickProject(APP)
+  const fresh = Object.values(page.getState().center.tabs)
+  page.getState().openCenterTab(PAGE, { focus: true })
+  page.getState().pickProject(SITE)
+  page.getState().pickProject(null)
+  const back = page.getState().center
+  page.getState().pickProject(APP)
+
+  expect(fresh).toEqual([{ kind: "chat-new", nonce: expect.any(String), node: SELF_NODE, cwd: APP.root }])
+  expect(back).toEqual(everyProject)
+  expect(tabsOf(page)).toContain(tabId(PAGE))
+  expect(page.getState().center.groups.main!.active).toBe(tabId(PAGE))
+})
+
+test("two pages on different scopes keep their own tabs", () => {
+  const storage = memoryStorage()
+  const [firstTab, secondTab] = [memoryStorage(), memoryStorage()]
+  const first = store(storage, firstTab)
+  const second = store(storage, secondTab)
+  first.getState().pickProject(APP)
+  first.getState().openCenterTab(TERMINAL)
+  second.getState().pickProject(null)
+  second.getState().openCenterTab(PAGE)
+
+  expect(tabsOf(store(storage, firstTab))).toContain(tabId(TERMINAL))
+  expect(tabsOf(store(storage, firstTab))).not.toContain(tabId(PAGE))
+  expect(tabsOf(store(storage, secondTab))).toEqual([FIRST_CHAT_TAB, tabId(PAGE)])
+})
+
+test("the one layout an earlier version kept becomes the picked scope's", () => {
+  const storage = memoryStorage()
+  const tabStorage = memoryStorage()
+  storage.setItem(CENTER_LAYOUT_KEY, JSON.stringify({ ...DEFAULT_LAYOUT, tabs: { ...DEFAULT_LAYOUT.tabs, [tabId(TERMINAL)]: TERMINAL }, groups: { main: { ...DEFAULT_LAYOUT.groups.main!, tabs: [FIRST_CHAT_TAB, tabId(TERMINAL)] } } }))
+  tabStorage.setItem(GROUP_KEY, JSON.stringify(APP))
+
+  const page = store(storage, tabStorage)
+  const upgraded = tabsOf(page)
+  page.getState().pickProject(null)
+
+  expect(upgraded).toEqual([FIRST_CHAT_TAB, tabId(TERMINAL)])
+  expect(storage.items.has(CENTER_LAYOUT_KEY)).toBe(false)
+  expect(tabsOf(page)).toEqual([FIRST_CHAT_TAB])
+})
+
+test("a scope its machine no longer lists loses its tabs, and every project's keep theirs", () => {
+  const page = store(memoryStorage())
+  page.getState().openCenterTab(PAGE)
+  page.getState().pickProject(APP)
+  page.getState().openCenterTab(TERMINAL)
+  page.getState().pickProject(null)
+
+  page.getState().hearProjects(SELF_NODE, [])
+  const everyProject = tabsOf(page)
+  page.getState().pickProject(APP)
+
+  expect(everyProject).toEqual([FIRST_CHAT_TAB, tabId(PAGE)])
+  expect(tabsOf(page)).not.toContain(tabId(TERMINAL))
 })
