@@ -80,11 +80,17 @@ impl LinkHub {
             return;
         }
         let target = header.session.as_deref().and_then(native_target);
-        let holder = target.and_then(|(node, session)| self.holder(node, session));
         let own = self
             .own
             .get()
             .filter(|own| target.is_some_and(|(node, _)| node == own.node_key));
+        let runs_here = match (own, target) {
+            (Some(own), Some((_, session))) => shows(own, session).await,
+            _ => false,
+        };
+        let holder = target
+            .filter(|_| !runs_here)
+            .and_then(|(node, session)| self.holder(node, session));
         match (holder, own) {
             (Some(holder), _) => relay(header, responder, control, holder).await,
             (None, Some(own)) => {
@@ -119,6 +125,16 @@ impl LinkHub {
             .holder(session)
             .map(|attached| attached.link.link.clone())
     }
+}
+
+/// Whether the server's own `host` runs `session`, so holds its lease. A process sharing the
+/// server's key that let the session go, as moving it to the server does, still announces it
+/// until its next inventory, and would refuse a channel relayed to it.
+async fn shows(host: &NativeHost, session: CaudraId) -> bool {
+    let sessions = Arc::clone(&host.sessions);
+    blocking(move || sessions.sessions().iter().any(|shown| shown.id == session))
+        .await
+        .unwrap_or(false)
 }
 
 /// Opens `header` on `holder` as the opener sent it, then copies what each

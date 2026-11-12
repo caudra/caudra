@@ -89,15 +89,12 @@ const EMBEDDED_ROLE: &str = "embedded";
 const REMOTE_ROLE: &str = "remote";
 const EMBEDDED_PROMPT: &str = "a-prompt-the-embedded-host-ran";
 const REMOTE_PROMPT: &str = "a-prompt-the-remote-host-ran";
-const SERVED_PROMPT: &str = "a-prompt-the-server-host-ran";
 const DETACHED: &str = "Detached";
-/// The node the server's own host is, in its API.
-const SELF_NODE: &str = "self";
+const ATTACH_FAILED: &str = "Could not attach";
+const SESSION_STAYS: &str = "The session stays here";
 const NO_AUTO_LOCAL: &str = "auto_local = false";
 const AUTO_LOCAL: &str = "auto_local = true";
 const NOT_SERVING: &str = "the server never ran for the TUIs' state";
-/// The model the sessions the server's own host opens run on.
-const SERVER_MODEL: &str = "[provider]\ndefault_model = \"fixture/model\"\n";
 
 fn mkdir(path: &Path) {
     DirBuilder::new()
@@ -1085,16 +1082,19 @@ fn announced(hub: &Hub, pid: u32) -> bool {
         .any(|instance| instance["pid"] == pid)
 }
 
-/// Attaches `tui` to `address`, detaches, and attaches and detaches again. The tab shows
-/// `prompt` and its reply each time it opens. The reply's words are matched one by one,
+/// Whether `screen` drew `prompt` and its reply. The reply's words are matched one by one,
 /// since a redraw skips the cells between them that already held a blank.
+fn shows_transcript(screen: &str, prompt: &str) -> bool {
+    screen.contains(prompt) && REPLY.split(' ').all(|word| screen.contains(word))
+}
+
+/// Attaches `tui` to `address`, detaches, and attaches and detaches again. The tab shows
+/// `prompt` and its reply each time it opens.
 fn attached_twice(tui: &mut Tui, check: &Check, address: &str, prompt: &str) {
     for _ in 0..2 {
         tui.command(&format!("/attach {address}"));
         check.wait("the attached session's transcript", || {
-            let screen = tui.output();
-            (screen.contains(prompt) && REPLY.split(' ').all(|word| screen.contains(word)))
-                .then_some(())
+            shows_transcript(&tui.output(), prompt).then_some(())
         });
         tui.command("/detach");
         check.wait("the remote tab detached", || {
@@ -1105,7 +1105,8 @@ fn attached_twice(tui: &mut Tui, check: &Check, address: &str, prompt: &str) {
 
 /// A TUI attaches a session on each kind of host, detaches, and attaches again to the same
 /// transcript. The server relays sessions that run on another TUI's embedded host on its own
-/// machine and on a paired node, and joins a session its own host opened for a page.
+/// machine and on a paired node. Once that TUI moves its session to the server, it opens there
+/// in a remote tab of that TUI, and the server joins it on its own host for both TUIs.
 #[test]
 fn a_tui_attaches_detaches_and_attaches_again_to_each_kind_of_host() {
     if let Ok(role) = env::var(ROLE) {
@@ -1157,11 +1158,6 @@ fn a_tui_attaches_detaches_and_attaches_again_to_each_kind_of_host() {
     let (remote_config, remote_cwd) = configured(remote.path(), REMOTE_ROLE);
     link_locally(&attacher_config);
     link_locally(&embedded_config);
-    let mut serving = OpenOptions::new()
-        .append(true)
-        .open(serve_config.join(NAMESPACE).join("caudra.toml"))
-        .unwrap();
-    write!(serving, "{SERVER_MODEL}").unwrap();
     let (wake, changed) = flume::bounded(1);
     let check = Check {
         until: Instant::now() + TEST_BUDGET,
@@ -1203,7 +1199,7 @@ fn a_tui_attaches_detaches_and_attaches_again_to_each_kind_of_host() {
     let pins = hub_lines(&remote_store).unwrap();
     let hub_key = pins.split_whitespace().next().unwrap();
 
-    let embedded = Tui::spawn_as(
+    let mut embedded = Tui::spawn_as(
         EMBEDDED_ROLE,
         ptys.pop().unwrap(),
         local.path(),
@@ -1235,22 +1231,6 @@ fn a_tui_attaches_detaches_and_attaches_again_to_each_kind_of_host() {
     let remote_session = check.wait("the paired node's session stored", || {
         session_ids(&remote_state)?.into_iter().next()
     });
-    let mut served = hub.acp(&runtime, SELF_NODE);
-    let opened = served.call(
-        &runtime,
-        super::NEW_SESSION,
-        json!({ "cwd": serve_cwd, "mcpServers": [] }),
-    );
-    let served_session = super::answer(&opened)["sessionId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let prompt = json!({
-        "sessionId": served_session,
-        "prompt": [{ "type": "text", "text": SERVED_PROMPT }],
-    });
-    let said = served.call(&runtime, super::PROMPT, prompt);
-    assert!(super::answer(&said).is_object(), "{said:?}");
     let mut attacher = Tui::spawn_as(
         ATTACHER_ROLE,
         ptys.pop().unwrap(),
@@ -1267,8 +1247,17 @@ fn a_tui_attaches_detaches_and_attaches_again_to_each_kind_of_host() {
     attached_twice(&mut attacher, &check, &on_embedded, EMBEDDED_PROMPT);
     let on_paired = format!("{remote_node}/{remote_session}");
     attached_twice(&mut attacher, &check, &on_paired, REMOTE_PROMPT);
-    let on_server = format!("{hub_key}/{served_session}");
-    attached_twice(&mut attacher, &check, &on_server, SERVED_PROMPT);
+
+    embedded.command("/move-to-server");
+    let landed = check.wait("the moved session opened in a remote tab", || {
+        let screen = embedded.output();
+        if screen.contains(ATTACH_FAILED) || screen.contains(SESSION_STAYS) {
+            return Some(Err(screen));
+        }
+        shows_transcript(&screen, EMBEDDED_PROMPT).then_some(Ok(()))
+    });
+    assert!(landed.is_ok(), "{landed:?}");
+    attached_twice(&mut attacher, &check, &on_embedded, EMBEDDED_PROMPT);
 }
 
 #[test_case(&[b"\x1b[c"], 1 ; "whole_request")]

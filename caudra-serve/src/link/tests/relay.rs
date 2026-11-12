@@ -5,11 +5,15 @@
 //! side drops. A session no process announced is refused before any node
 //! hears of it.
 
+#[cfg(unix)]
+use std::path::Path;
 use std::sync::Arc;
 
 use caudra_link::control::{Counter, Holder, InventorySession, Message, ProcessKind};
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::testing::awaiting_close_advisory;
+#[cfg(unix)]
+use caudra_link::transport::UnixTransport;
 use caudra_link::transport::memory_pair;
 use caudra_link::{
     Channel, ChannelKind, CloseCode, HubTrust, Invitation, Link, LinkError, LinkOptions,
@@ -21,6 +25,8 @@ use futures_lite::io::{AsyncReadExt, AsyncWriteExt};
 use futures_util::join;
 use tempfile::TempDir;
 use test_case::test_case;
+#[cfg(unix)]
+use tokio::net::UnixStream;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
@@ -29,6 +35,8 @@ use url::Url;
 
 use super::native::{Echo, Shown};
 use super::{FIRST_EPOCH, POLL, WAIT, WEBSOCKET_SCHEME, link_hub};
+#[cfg(unix)]
+use crate::link::api::local::own_uid;
 use crate::link::channels::open_native;
 use crate::link::registry::node_id;
 use crate::link::{LINK_PATH, LinkHub, hello, now_ms};
@@ -61,7 +69,7 @@ struct Process {
     instance: Locator,
     held: UnboundedReceiver<Held>,
     driven: JoinHandle<caudra_link::Result<()>>,
-    _state: TempDir,
+    _state: Option<TempDir>,
 }
 
 impl Process {
@@ -80,6 +88,35 @@ impl Process {
             hub.accept(hub_frames),
         )
         .unwrap();
+        Self::started(hub, &identity, node_session, hub_session, Some(state)).await
+    }
+
+    /// Links a process that shares the hub's state at `root`, and so its key, over the
+    /// server's local socket as a TUI on its machine does.
+    #[cfg(unix)]
+    async fn sharing(hub: &Arc<LinkHub>, root: &Path) -> Self {
+        let identity = NodeIdentity::load_or_create(root).unwrap();
+        let (node_end, hub_end) = UnixStream::pair().unwrap();
+        let transport = UnixTransport {
+            verify_uid: own_uid,
+        };
+        let (node_frames, hub_frames) =
+            futures_util::try_join!(transport.local(node_end), transport.local(hub_end)).unwrap();
+        let (node_session, hub_session) = futures_util::try_join!(
+            Session::local(node_frames, &identity, true),
+            hub.accept_local(hub_frames),
+        )
+        .unwrap();
+        Self::started(hub, &identity, node_session, hub_session, None).await
+    }
+
+    async fn started(
+        hub: &Arc<LinkHub>,
+        identity: &NodeIdentity,
+        node_session: Session,
+        hub_session: Session,
+        state: Option<TempDir>,
+    ) -> Self {
         tokio::spawn(Arc::clone(hub).serve(hub_session));
         let instance = random_id().unwrap();
         let options = LinkOptions {
@@ -327,6 +364,39 @@ async fn the_hubs_own_session_is_joined_on_its_own_host() {
 
     assert_eq!(echoed, ECHOED);
     assert_eq!(host.joined(), vec![(shown, CONTROLLER.to_owned())]);
+}
+
+/// A process sharing the server's state and key announces a session. Moving the session to the
+/// server opens it on the server's own host before that process sends the inventory that drops
+/// it. A channel opened in between joins the session where its lease is, and is never relayed
+/// to the process that let it go, which would refuse it. One the process still runs is relayed.
+#[cfg(unix)]
+#[test_case(true ; "moved_to_the_server")]
+#[test_case(false ; "still_held_by_the_process")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_on_the_servers_key_is_opened_where_its_lease_is(moved: bool) {
+    let session = CaudraId::generate();
+    let shown = if moved { session } else { CaudraId::generate() };
+    let (hub, host, state) = hub_hosting(shown);
+    let hub_key = node_id(hub.acceptor.identity());
+    let mut holder = Process::sharing(&hub, &state.path().canonicalize().unwrap()).await;
+    holder.announce(&hub, session).await;
+    let opener = Process::granted(&hub).await;
+
+    let opened = opener.open(&hub_key, session).await;
+
+    assert_eq!(holder.key, hub_key);
+    assert!(opened.is_ok(), "{:?}", opened.err());
+    if moved {
+        assert_eq!(host.joined(), vec![(session, CONTROLLER.to_owned())]);
+        assert!(holder.held_none());
+    } else {
+        assert_eq!(
+            holder.held().await.0.session,
+            Some(format!("{hub_key}/{session}"))
+        );
+        assert!(host.joined().is_empty());
+    }
 }
 
 #[test_case(true ; "the_opener")]
