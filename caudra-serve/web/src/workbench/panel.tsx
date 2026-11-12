@@ -20,7 +20,7 @@ import "./workbench.css"
 const Picker = lazy(() => import("./picker"))
 const PROJECT = "project"
 const CAUDRA = "caudra"
-const VIEW_OPTION = "h-8 flex-1 rounded-none! text-xs text-muted-foreground not-first:border-l data-[state=on]:text-foreground pointer-coarse:h-11"
+const VIEW_OPTION = "h-6 px-3! text-xs text-muted-foreground data-[state=on]:text-foreground pointer-coarse:h-11"
 
 /** The session's worktree: its file tree or its changes, with quick open and search. */
 export default function WorkbenchPanel() {
@@ -59,6 +59,11 @@ function WorktreePanel({ hosted }: { hosted: HostedWorkbench }) {
     setPicker({ kind: "search", link: search })
     setPanel("files", CLEARED_SEARCH_LINK)
   }, [panel, search.search])
+  const viewToggle = <ToggleGroup type="single" role="radiogroup" aria-label="Files to show" variant="outline" size="sm" spacing={0} value={caudraView ? CAUDRA : PROJECT}
+    onValueChange={value => { if (value) setCaudraView(value === CAUDRA) }}>
+    <ToggleGroupItem value={PROJECT} className={VIEW_OPTION}>Project</ToggleGroupItem>
+    <ToggleGroupItem value={CAUDRA} className={VIEW_OPTION}>Caudra</ToggleGroupItem>
+  </ToggleGroup>
   return <>
     <div className="flex min-h-8 shrink-0 items-center border-b px-2">
       <span className="min-w-0 flex-1 truncate px-1 text-xs text-muted-foreground" title={worktree.root}>{worktree.root.split("/").at(-1)}</span>
@@ -71,16 +76,12 @@ function WorktreePanel({ hosted }: { hosted: HostedWorkbench }) {
     {workbench.error && <div className="flex shrink-0 items-center border-b"><p role="alert" className="wb-error min-w-0 flex-1">{workbench.error}</p><button className="wb-action" onClick={() => { void workbench.refresh() }}>Retry</button></div>}
     <div className={panel === "files" ? "flex min-h-0 flex-1 flex-col" : "hidden"} data-testid="workbench-files">
       <WithOpenEditors>
-        <div className="flex shrink-0 border-y">
-          <ToggleGroup type="single" role="radiogroup" aria-label="Files to show" spacing={0} className="w-full rounded-none" value={caudraView ? CAUDRA : PROJECT}
-            onValueChange={value => { if (value) setCaudraView(value === CAUDRA) }}>
-            <ToggleGroupItem value={PROJECT} className={VIEW_OPTION}>Project</ToggleGroupItem>
-            <ToggleGroupItem value={CAUDRA} className={VIEW_OPTION}>Caudra</ToggleGroupItem>
-          </ToggleGroup>
-        </div>
         {caudraView
-          ? <CaudraPanel hosted={hosted} shown={panel === "files"} />
-          : <FileTree hosted={hosted} current={shownFile} shown={panel === "files"} />}
+          ? <>
+            <div className="flex min-h-8 shrink-0 items-center border-y px-2">{viewToggle}</div>
+            <CaudraPanel hosted={hosted} shown={panel === "files"} />
+          </>
+          : <FileTree hosted={hosted} current={shownFile} shown={panel === "files"} lead={viewToggle} />}
       </WithOpenEditors>
     </div>
     <div className={panel === "changes" ? "flex min-h-0 flex-1 flex-col" : "hidden"}><SourceControl hosted={hosted} shown={panel === "changes"} /></div>
