@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react"
 import type { Options } from "react-markdown"
-import { MarkdownLink, MarkdownPlugins } from "@/chat/markdown"
+import { LINK_STYLE, MarkdownLink, MarkdownPlugins } from "@/chat/markdown"
 import { createMediaResolver, MediaResolver } from "@/media/remote"
 import { useApp } from "@/store"
 import { connectionForHost, descriptorForHost, sameHost } from "./connection"
@@ -39,7 +39,7 @@ function IntegrationLink({ href, children }: { href: string; children: ReactNode
     }, () => {})
     return () => { live = false }
   }, [href, context, client, catalog])
-  return <a href={href} target="_blank" rel="noopener noreferrer" className="text-primary underline underline-offset-2" onClick={event => {
+  return <a href={href} target="_blank" rel="noopener noreferrer" className={LINK_STYLE} onClick={event => {
     if (request?.href === href && connectionForHost(catalog, request.ref.host) && event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) { event.preventDefault(); open(request.ref) }
   }}>{children}</a>
 }

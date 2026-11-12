@@ -1,6 +1,7 @@
 import { useContext, useId, useRef, useState, type FormEvent } from "react"
 import { Button } from "@/components/ui/button"
 import { MarkdownTextarea } from "../markdown-textarea"
+import { IntegrationMarkdown } from "../parts"
 import { randomId } from "@/lib/random-id"
 import { undoToast } from "@/lib/toast"
 import { StoreContext, useApp } from "@/store"
@@ -53,7 +54,7 @@ export function PendingComment({ comment }: { comment: DraftComment }) {
   return <article className="space-y-2 rounded border p-3" data-draft-id={comment.id}>
     <p className="text-xs text-muted-foreground">Pending review</p>
     <p className="font-mono text-xs">{comment.path}:{comment.start_line ? `${comment.start_line}-` : ""}{comment.line} ({comment.side} side)</p>
-    <p className="whitespace-pre-wrap">{comment.body}</p>
+    <IntegrationMarkdown text={comment.body} />
   </article>
 }
 
@@ -84,7 +85,7 @@ export function ReviewForm({ tabId, request, write, verdicts }: { tabId: string;
     <p className="text-xs text-muted-foreground">{REVIEW_DRAFT_NOTE}</p>
     <ul className="space-y-2">{draft.comments.map(comment => <li key={comment.id} className="rounded border p-2">
       <p className="font-mono text-xs">{comment.path}:{comment.start_line ? `${comment.start_line}–` : ""}{comment.line} ({comment.side})</p>
-      <p className="whitespace-pre-wrap">{comment.body}</p>
+      <IntegrationMarkdown text={comment.body} />
       <Button type="button" variant="ghost" disabled={write.busy} onClick={() => discard(comment)}>Discard draft</Button>
     </li>)}</ul>
     <label htmlFor={`${id}-verdict`}>Verdict</label>

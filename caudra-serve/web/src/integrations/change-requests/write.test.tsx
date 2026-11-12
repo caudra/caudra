@@ -8,7 +8,7 @@ import { button, cleanup, click, CONNECTION, DESCRIPTOR, DETAIL, HOST, LATER, mo
 import { checkText, requestText, textAttachment, threadText } from "./add-to-chat"
 import { LARGE_DIFF } from "./files"
 import { mergeWarning } from "./merge"
-import { DRAFT_DISCARDED } from "./review"
+import { DRAFT_DISCARDED, PendingComment, ReviewForm } from "./review"
 import ChangeRequestTab from "./tab"
 
 const TAB = { kind: "change-request" as const, host: HOST, repo: REPO, number: DETAIL.number }
@@ -16,6 +16,7 @@ const TAB_ID = tabId(TAB)
 const PATH = "src/new.ts"
 const OLD_PATH = "src/old.ts"
 const BODY = "Check the reconnect path."
+const MARKDOWN_BODY = "## Reconnect\n\nCheck **this path** and `resume()`.\n\n<details><summary>Details</summary>Keep the session.</details>\n\n- [ ] Add coverage"
 const SUMMARY = "Please address the reconnect case."
 const COMMIT_TITLE = "Fix reconnection"
 const COMMIT_MESSAGE = "Keep the session alive."
@@ -133,6 +134,25 @@ test("draft comments survive section changes, support undo, and submit as one re
   expect(writes[0]?.body).toEqual({ verdict: "request_changes", body: SUMMARY, comments: [{ path: PATH, line: 3, start_line: 2, side: "old", body: BODY }] })
   expect(store.getState().reviewDrafts[TAB_ID]).toBeUndefined()
   expect(store.getState().reviewDrafts[otherId]?.body).toBe(SUMMARY)
+})
+
+test("pending line comments and review drafts render document Markdown", async () => {
+  await import("@/chat/html-markdown")
+  const comment = { id: "draft", path: PATH, side: "new" as const, line: 2, start_line: null, body: MARKDOWN_BODY }
+  const { store } = await mount(<><PendingComment comment={comment} /><ReviewForm tabId={TAB_ID} request={TAB} write={{ busy: false, run: async () => true }} /></>, async () => Response.json({}))
+  await act(async () => { store.getState().setReviewDraft(TAB_ID, { verdict: "comment", body: "", comments: [comment] }) })
+  const pending = document.querySelector("[data-draft-id]")!
+  const review = button("Submit review").form!
+  for (const container of [pending, review]) {
+    const markdown = container.querySelector('[data-density="document"]')!
+    expect(markdown).not.toBeNull()
+    expect(markdown.querySelector("h2")?.textContent).toBe("Reconnect")
+    expect(markdown.querySelector("strong")?.textContent).toBe("this path")
+    expect(markdown.querySelector("code")?.textContent).toBe("resume()")
+    expect(markdown.querySelector("details summary")?.textContent).toBe("Details")
+    expect(markdown.querySelector<HTMLInputElement>('input[type="checkbox"]')?.disabled).toBe(true)
+  }
+  expect(store.getState().reviewDrafts[TAB_ID]?.comments[0]?.body).toBe(MARKDOWN_BODY)
 })
 
 test("a reversed range is normalized and switching sides starts a new range without losing text", async () => {

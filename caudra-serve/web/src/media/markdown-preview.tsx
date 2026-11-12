@@ -3,6 +3,26 @@ import { Download } from "./download"
 import type { FileMedia } from "./model"
 import { usePreviewText } from "./resource"
 
+export function MarkdownPreviewBody({
+  text,
+  onTaskToggle
+}: {
+  text: string
+  onTaskToggle?: (offset: number) => void
+}) {
+  return (
+    <LocalImages value={false}>
+      <Markdown
+        text={text}
+        density="document"
+        html
+        className="font-sans text-sm leading-normal text-foreground"
+        onTaskToggle={onTaskToggle}
+      />
+    </LocalImages>
+  )
+}
+
 export default function MarkdownPreview({
   item,
   contents
@@ -24,9 +44,7 @@ export default function MarkdownPreview({
         {text === undefined ? (
           <p role="status">{error ?? "Loading Markdown…"}</p>
         ) : (
-          <LocalImages value={false}>
-            <Markdown text={text} density="document" html />
-          </LocalImages>
+          <MarkdownPreviewBody text={text} />
         )}
         {truncated && (
           <p role="status">Showing the first 2 MiB. Download to read the whole file.</p>
