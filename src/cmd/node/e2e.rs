@@ -217,7 +217,7 @@ fn server_log() -> String {
 
 /// Runs `scenario` in a child copy of this test binary, so nothing it stores
 /// reaches the machine's own directories.
-fn isolated(scenario: impl FnOnce()) {
+pub(in crate::cmd) fn isolated(scenario: impl FnOnce()) {
     if env::var_os(CHILD_ENV).is_some() {
         return scenario();
     }

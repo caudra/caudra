@@ -86,6 +86,7 @@ fn node_parts(
         serve: _,
         browser,
         link,
+        forks: _,
     } = served;
     let roots = match (roots.is_empty(), link.roots.is_empty()) {
         (false, _) => roots,
@@ -126,4 +127,4 @@ fn node_parts(
 }
 
 #[cfg(all(test, unix))]
-mod e2e;
+pub(super) mod e2e;

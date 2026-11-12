@@ -36,7 +36,7 @@ use smol::{Task, Timer, future};
 use test_case::test_case;
 
 use super::automations::{automate, automating_host};
-use super::native::{PROJECT, PROMPT, REPLY, queue, said, texts_until_reply};
+use super::native::{PROJECT, PROMPT, REPLY, open_tab, queue, said, texts_until_reply};
 use super::{Host, Reply, params};
 use crate::AcpParams;
 use crate::errors::NOT_SERVED;
@@ -49,7 +49,7 @@ use crate::native::{
 };
 use crate::owner::NativeAttachment;
 use crate::policy::{ABOVE_CAP, ConnectionPolicy, PolicySource, RemotePolicy};
-use crate::server::{CONNECTION_BUDGET_BYTES, Open, TabParams};
+use crate::server::{CONNECTION_BUDGET_BYTES, ForkRunner, Open, TabParams};
 use crate::tabs::Publication;
 use crate::test_link::{MemoryLink, native_channels};
 use crate::test_support::{FRAME_TIMEOUT, OFFLINE_SPEC, SELECTED_SPEC};
@@ -1054,6 +1054,53 @@ fn a_remote_click_and_fork_reach_the_lua_of_the_tab_s_host() {
             matches!((&forked, adopted.as_slice()), (Ok(WireOutcome::Forked { session, .. }), [fork]) if session == fork),
             "{forked:?}"
         );
+    });
+}
+
+/// The Lua of a host with no front end, which runs each fork as a session of the host's own.
+struct RunsForks(ForkRunner);
+
+impl HostLua for RunsForks {
+    fn click(&self, _: u64, _: usize) -> Resolving<bool> {
+        Box::pin(future::ready(Ok(false)))
+    }
+
+    fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId> {
+        self.0.run(fork)
+    }
+}
+
+/// R-4FORKSERVE: a fork across a link of a session a host without a front end runs, as
+/// `caudra serve` runs one, runs on the host, so the controller that asked for it joins it.
+#[test]
+fn a_fork_across_a_link_runs_on_a_host_that_runs_its_forks() {
+    super::isolated(|| {
+        let host = host(Serving::Spawned, |_| {});
+        let client = host.connect();
+        let (cwd, script) = client.project(PROJECT);
+        let tab = TabParams {
+            host_lua: Some(Arc::new(RunsForks(host.host.fork_runner())) as Arc<dyn HostLua>),
+            ..TabParams::default()
+        };
+        let opener = open_tab(&host, Open::New { cwd }, tab);
+        let source = session_of(&opener);
+        queue(&opener, PROMPT, AgentMode::Build);
+        script.reply(Reply::Text(REPLY));
+        texts_until_reply(&opener.events, &mut opener.events.snapshot.sequence.clone());
+        let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, None);
+
+        let forked = ask(&mut hub, 1, WireOperation::Fork { item_id: None });
+        let fork = match &forked {
+            Ok(WireOutcome::Forked { session, .. }) => Some(*session),
+            _ => None,
+        };
+        let joined = fork.map(|fork| join(&host, fork).map(|fork| session_of(&fork)));
+        drop((hub, running));
+        shut(host, opener);
+
+        assert!(fork.is_some(), "{forked:?}");
+        assert_ne!(fork, Some(source), "{forked:?}");
+        assert_eq!(joined, fork.map(Ok));
     });
 }
 

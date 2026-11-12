@@ -88,7 +88,8 @@ pub use owner::{AttachedSession, NativeAttachment, NativeReads, SessionView, Sto
 pub use ownership::{NewSession, NewSessionError, OwnerModel};
 pub use policy::{ConnectionPolicy, PolicySource, RemotePolicy};
 pub use server::{
-    AcpHost, Open, SharedMcp, SharedMcpStart, TabAutomations, TabMcp, TabParams, TabWorkspace, host,
+    AcpHost, ForkRunner, Open, SharedMcp, SharedMcpStart, TabAutomations, TabMcp, TabParams,
+    TabWorkspace, host,
 };
 pub use tabs::{Publication, PublishError, Publisher, TabChannel, TabFuture, TabOpen};
 
