@@ -17,6 +17,7 @@ import { changedFiles, dirty, errorMessage, SHORT_HASH } from "./model"
 import { useOpenInTab } from "./open"
 import { commitDetail } from "./source-control/commit-detail"
 import { changePaths, changeTitle } from "./source-control/model"
+import type { DiffQuery } from "./schema"
 
 const CodeEditor = lazy(() => import("./code-editor"))
 type DiffTabProps = { id: TabId; tab: Extract<WorktreeTab, { kind: "diff" }> }
@@ -61,7 +62,8 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
   }, [client, history, range, base, revision])
   const [acted, setActed] = useState(0)
   const [dialog, setDialog] = useState<ActionDialog | null>(null)
-  const diff = useFileDiff(client, range ? { path, from, target: "range", base: base ?? "", revision: revision ?? "" } : history ? { path, from, target: "commit", revision: revision ?? "" } : { path, from, target }, `${moved}:${entry}:${acted}`)
+  const query: DiffQuery = range ? { path, from, target: "range", base: base ?? "", revision: revision ?? "" } : history ? { path, from, target: "commit", revision: revision ?? "" } : { path, from, target }
+  const diff = useFileDiff(client, query, `${moved}:${entry}:${acted}`)
   const document = target === "working" && Object.hasOwn(workbench.documents, path) ? workbench.documents[path] : null
   const draft = document?.snapshot?.kind === "text" && diff.kind === "ready" && !diff.value.binary ? document.draft : null
   const live = useLiveStructure(client, { path, from, target: "working" }, diff.kind === "ready" ? diff.value : null, draft)
@@ -104,7 +106,7 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
     {atRevision && diff.kind === "ready"
       ? diff.value.binary ? <p className="wb-empty">Binary file. A text view is not available.</p>
         : <Suspense fallback={<p className="wb-empty">Loading file…</p>}><CodeEditor path={path} value={diff.value.new} line={1} reveal={0} /></Suspense>
-      : <DiffBody path={path} diff={diff} split={!smallScreen && split && fits} edit={edit} actions={hunks} />}
+      : <DiffBody path={path} diff={diff} origin={{ client, query }} split={!smallScreen && split && fits} edit={edit} actions={hunks} />}
     {dialog && <WorkbenchDialog action={dialog} close={() => setDialog(null)} />}
   </>
 }

@@ -149,6 +149,9 @@ pub struct IndexedFile {
     pub kind: IndexKind,
 }
 
+/// A path's old and new bytes, `None` for a side without the file.
+pub type BlobSides = (Option<Vec<u8>>, Option<Vec<u8>>);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitPath {
     pub relative: String,
@@ -895,48 +898,51 @@ impl Repo {
                     _ => IndexKind::File,
                 };
                 Ok(IndexedFile {
-                    bytes: bounded_blob(&repo, Some(entry.id))?,
+                    bytes: bounded_blob(&repo, entry.id)?,
                     kind,
                 })
             })
             .transpose()
     }
 
-    pub fn head_bytes(&self, relative: &str) -> Result<Vec<u8>, ScmError> {
+    /// The path's bytes at `HEAD`, `None` when `HEAD` has no such file.
+    pub fn head_bytes(&self, relative: &str) -> Result<Option<Vec<u8>>, ScmError> {
         let repo = self.open()?;
-        bounded_blob(&repo, self.head_entry(&repo, relative)?.map(|(id, _)| id))
+        optional_blob(&repo, self.head_entry(&repo, relative)?.map(|(id, _)| id))
     }
 
+    /// One path's side before and after `commit`, `None` for a side
+    /// without the file.
     pub fn commit_bytes(
         &self,
         commit: &str,
         relative: &str,
         from: Option<&str>,
-    ) -> Result<(Vec<u8>, Vec<u8>), ScmError> {
+    ) -> Result<BlobSides, ScmError> {
         let repo = self.open()?;
         let (mut new, mut old) = self.sides_of(&repo, commit)?;
         let before = entry_id(&mut old, from.unwrap_or(relative))?;
         Ok((
-            bounded_blob(&repo, before)?,
-            bounded_blob(&repo, entry_id(&mut new, relative)?)?,
+            optional_blob(&repo, before)?,
+            optional_blob(&repo, entry_id(&mut new, relative)?)?,
         ))
     }
 
     /// One path's side at `base` and at `head`, its `base` side read at
-    /// `from` when it was renamed.
+    /// `from` when it was renamed, `None` for a side without the file.
     pub fn range_sides(
         &self,
         base: &str,
         head: &str,
         relative: &str,
         from: Option<&str>,
-    ) -> Result<(Vec<u8>, Vec<u8>), ScmError> {
+    ) -> Result<BlobSides, ScmError> {
         let repo = self.open()?;
         let (mut old, _) = self.sides_of(&repo, base)?;
         let (mut new, _) = self.sides_of(&repo, head)?;
         Ok((
-            bounded_blob(&repo, entry_id(&mut old, from.unwrap_or(relative))?)?,
-            bounded_blob(&repo, entry_id(&mut new, relative)?)?,
+            optional_blob(&repo, entry_id(&mut old, from.unwrap_or(relative))?)?,
+            optional_blob(&repo, entry_id(&mut new, relative)?)?,
         ))
     }
 
@@ -1475,10 +1481,11 @@ fn blob_text(repo: &Repository, id: Option<ObjectId>) -> Result<String, ScmError
     }
 }
 
-fn bounded_blob(repo: &Repository, id: Option<ObjectId>) -> Result<Vec<u8>, ScmError> {
-    let Some(id) = id else {
-        return Ok(Vec::new());
-    };
+fn optional_blob(repo: &Repository, id: Option<ObjectId>) -> Result<Option<Vec<u8>>, ScmError> {
+    id.map(|id| bounded_blob(repo, id)).transpose()
+}
+
+fn bounded_blob(repo: &Repository, id: ObjectId) -> Result<Vec<u8>, ScmError> {
     if repo
         .find_header(id)
         .map_err(|error| ScmError::Read(error.to_string()))?
@@ -2061,8 +2068,16 @@ mod tests {
         let (old, new) = repo
             .range_sides(&base, "HEAD", RENAME_TARGET, Some(RENAME_SOURCE))
             .unwrap();
-        assert_eq!(old, BEFORE_RENAME.as_bytes(), "{WRONG_SIDE}");
-        assert_eq!(new, AFTER_RENAME.as_bytes(), "{WRONG_SIDE}");
+        assert_eq!(
+            old.as_deref(),
+            Some(BEFORE_RENAME.as_bytes()),
+            "{WRONG_SIDE}"
+        );
+        assert_eq!(
+            new.as_deref(),
+            Some(AFTER_RENAME.as_bytes()),
+            "{WRONG_SIDE}"
+        );
     }
 
     #[test]

@@ -10,7 +10,7 @@ import {
   playTicketSchema,
   svgFrameTicketSchema
 } from "./schema"
-import { worktreeImageUrl, type ImageSource, type MediaSource } from "./model"
+import { revisionUrl, worktreeImageUrl, type ImageSource, type MediaSource } from "./model"
 
 export const UNAVAILABLE = "No longer available"
 const IMAGE_TYPES = new Set([
@@ -22,6 +22,7 @@ const IMAGE_TYPES = new Set([
   "image/bmp"
 ])
 const MAX_BASE64_CHARS = 32 * 1024 * 1024
+const NO_REVISION_TICKET = "A file from a revision opens from its bytes, not a ticket."
 
 export function mediaRequest(path: string, init?: RequestInit) {
   return signedIn(globalThis.fetch.bind(globalThis), localStorage)(path, init)
@@ -33,6 +34,7 @@ export function sourceUrl(
   node?: NodeId
 ): string {
   if (source.type === "media") return mediaUrl(source.sha256, node)
+  if (source.type === "revision") return revisionUrl(source)
   const url = worktreeImageUrl(
     source.path,
     source.worktreeId ? { id: source.worktreeId, root: "" } : tree,
@@ -76,6 +78,7 @@ async function sourceTicket<T extends { url: string }>(
   send: Send,
   node?: NodeId
 ): Promise<T> {
+  if (source.type === "revision") throw new Error(NO_REVISION_TICKET)
   const sourcePath = new URL(sourceUrl(source, tree, node), location.origin)
   const base =
     source.type === "media" ? sourcePath.pathname : sourcePath.pathname.replace(/\/read$/, "")
@@ -140,6 +143,23 @@ export async function imageBlob(
   if (!IMAGE_TYPES.has(blob.type.split(";")[0]))
     throw new Error("This image format cannot be previewed.")
   return blob
+}
+
+/** The bytes `source` names as an object URL, which the caller revokes. */
+export async function sourceObjectUrl(
+  source: MediaSource,
+  signal: AbortSignal,
+  tree: { id: string; root: string } | null = null,
+  node?: NodeId
+): Promise<string> {
+  const response = await mediaRequest(sourceUrl(source, tree, node), { signal })
+  return URL.createObjectURL(await response.blob())
+}
+
+/** An SVG as a data URL, for an `<img>`: there its scripts never run, and
+ * opened on its own it has no origin to reach this page's. */
+export async function svgDataUrl(blob: Blob): Promise<string> {
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(await blob.text())}`
 }
 
 export function downloadBlob(blob: Blob, name: string) {

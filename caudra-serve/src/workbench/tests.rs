@@ -24,10 +24,10 @@ use caudra_files::scm::repo::{
 };
 use futures_util::{SinkExt, StreamExt};
 use http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH, RANGE,
-    REFERRER_POLICY,
+    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
+    RANGE, REFERRER_POLICY,
 };
-use http::{HeaderValue, Method, Request, StatusCode};
+use http::{HeaderName, HeaderValue, Method, Request, StatusCode};
 use serde_json::value::to_raw_value;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -43,9 +43,9 @@ use super::ErrorReply;
 use super::caudra::{Kind, Mount, MountsReply};
 use super::files::{HashReply, TreeEntry, TreeReply, hash};
 use super::git::{
-    CommitDetail, CommitFile, DiffReply, GRAPH_RANGE, MAX_TEMPLATE_PATHS, NO_TEXT_DIFF,
-    PATHS_REQUIRED, REF_REQUIRED, RangeReply, RefsReply, RemoteRef, StashesReply, StatusEntry,
-    StatusReply, TEMPLATE_PATHS,
+    BinarySide, BinarySides, CommitDetail, CommitFile, DiffReply, GRAPH_RANGE, MAX_TEMPLATE_PATHS,
+    NO_SIDE, NO_TEXT_DIFF, PATHS_REQUIRED, REF_REQUIRED, RangeReply, RefsReply, RemoteRef,
+    StashesReply, StatusEntry, StatusReply, TEMPLATE_PATHS,
 };
 use super::replace::{MAX_PREVIEW_BYTES, MAX_PREVIEW_MATCHES};
 use super::streams::{Output, PROTOCOL};
@@ -77,6 +77,17 @@ const NESTED_FILE: &str = "new-directory/nested.txt";
 const SOURCE_DIR: &str = "web";
 const BUILT_DIR: &str = "dist";
 const BINARY: &[u8] = b"binary\0contents";
+const AFTER_NUL: &[u8] = b"binary\0contentz";
+const AFTER_NUL_DIFFERS_AT: u64 = 14;
+const IMAGE: &str = "image.png";
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+const OTHER_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDX";
+const GROWN_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0";
+const PNG_DIFFERS_AT: u64 = 15;
+const PNG_TYPE: &str = "image/png";
+const OCTET_STREAM: &str = "application/octet-stream";
+const SANDBOX: &str = "sandbox; default-src 'none'";
+const BYTE_RANGES: &str = "bytes";
 const REPLACE_FIXTURE: &str = "web/src/workbench/fixtures/replace.json";
 const REPLACE_TEXT: &str = "hello hello\r\nπ hello\n";
 const REPLACE_AFTER: &str = "edited edited\r\nπ edited\n";
@@ -299,6 +310,7 @@ fn git(root: &Path, args: &[&str]) -> String {
 #[test_case("git/status"; "status")]
 #[test_case("git/graph"; "graph")]
 #[test_case("git/diff?path=hello.txt"; "diff")]
+#[test_case("git/blob?path=hello.txt&side=old"; "blob")]
 #[test_case("git/refs"; "refs")]
 #[test_case("git/stashes"; "stashes")]
 #[test_case("git/commit?id=abcd"; "commit_detail")]
@@ -322,6 +334,22 @@ fn files_refuse_unconfined_paths(path: &str) {
         .finish();
     let reply = fixture.get(&format!("read?{query}"));
     assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
+    let from = form_urlencoded::Serializer::new(String::new())
+        .append_pair("path", FILE)
+        .append_pair("from", path)
+        .finish();
+    for blob in [
+        format!("git/blob?{query}&side=new"),
+        format!("git/blob?{from}&side=old"),
+    ] {
+        let reply = fixture.get(&blob);
+        assert_eq!(
+            reply.status,
+            StatusCode::FORBIDDEN,
+            "{blob}: {}",
+            reply.body
+        );
+    }
     assert_eq!(
         fixture.post("create", json!({"path": path})).status,
         StatusCode::FORBIDDEN
@@ -578,10 +606,9 @@ fn binary_ignore_and_size_limits(_: ()) {
     let file = fs::File::create(fixture.root.path().join("large")).unwrap();
     file.set_len(caudra_files::fs::confined::MAX_FILE_BYTES + 1)
         .unwrap();
-    assert_eq!(
-        fixture.get("read?path=large").status,
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
+    for read in ["read?path=large", "git/blob?path=large&side=new"] {
+        assert_eq!(fixture.get(read).status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
 }
 
 #[test_case((); "git_lifecycle")]
@@ -659,10 +686,158 @@ fn every_diff_target_carries_its_structure(target: &str, old: &str, new: &str) {
 #[test_case((); "binary")]
 fn a_binary_diff_has_no_structure(_: ()) {
     let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(FILE), CHANGED).unwrap();
+    assert!(
+        fixture
+            .json(&format!("git/diff?path={FILE}"))
+            .get("sides")
+            .is_none()
+    );
     fs::write(fixture.root.path().join(FILE), BINARY).unwrap();
     let diff = fixture.json(&format!("git/diff?path={FILE}"));
     assert_eq!(diff["binary"], true);
     assert_eq!(diff["structure"], Value::Null);
+    assert_eq!(diff["sides"]["new"]["kind"], OCTET_STREAM);
+}
+
+fn commit_image(fixture: &Fixture, bytes: &[u8], message: &str) {
+    fs::write(fixture.root.path().join(IMAGE), bytes).unwrap();
+    git(fixture.root.path(), &["add", IMAGE]);
+    git(fixture.root.path(), &["commit", "-qm", message]);
+}
+
+/// The index holds `committed` as the image, the working tree `working`.
+#[test_case(None, Some(PNG), PNG_TYPE, None; "added")]
+#[test_case(Some(PNG), None, PNG_TYPE, None; "deleted")]
+#[test_case(Some(PNG), Some(OTHER_PNG), PNG_TYPE, Some(PNG_DIFFERS_AT); "modified")]
+#[test_case(Some(PNG), Some(PNG), PNG_TYPE, None; "unchanged")]
+#[test_case(Some(PNG), Some(GROWN_PNG), PNG_TYPE, Some(PNG.len() as u64); "grown")]
+#[test_case(Some(BINARY), Some(AFTER_NUL), OCTET_STREAM, Some(AFTER_NUL_DIFFERS_AT); "differs_after_nul")]
+fn a_binary_diff_describes_both_sides(
+    committed: Option<&[u8]>,
+    working: Option<&[u8]>,
+    kind: &str,
+    first_difference: Option<u64>,
+) {
+    let fixture = Fixture::new();
+    let path = fixture.root.path().join(IMAGE);
+    if let Some(bytes) = committed {
+        commit_image(&fixture, bytes, SECOND);
+    }
+    match working {
+        Some(bytes) => fs::write(&path, bytes).unwrap(),
+        None => fs::remove_file(&path).unwrap(),
+    }
+    let side = |bytes: Option<&[u8]>| {
+        bytes.map_or(
+            Value::Null,
+            |bytes| json!({"size": bytes.len(), "kind": kind, "hash": hash(bytes)}),
+        )
+    };
+
+    let diff = fixture.json(&format!("git/diff?path={IMAGE}"));
+
+    assert_eq!(diff["binary"], true);
+    assert_eq!(
+        diff["sides"],
+        json!({"old": side(committed), "new": side(working), "first_difference": first_difference})
+    );
+}
+
+/// HEAD~1 holds PNG as the image, HEAD OTHER_PNG, the index GROWN_PNG, and
+/// the working tree BINARY, so every target and side reads different bytes.
+#[test_case("target=working&side=old", GROWN_PNG; "working_old")]
+#[test_case("target=working&side=new", BINARY; "working_new")]
+#[test_case("target=staged&side=old", OTHER_PNG; "staged_old")]
+#[test_case("target=staged&side=new", GROWN_PNG; "staged_new")]
+#[test_case("target=commit&revision=HEAD&side=old", PNG; "commit_old")]
+#[test_case("target=commit&revision=HEAD&side=new", OTHER_PNG; "commit_new")]
+#[test_case("target=range&base=HEAD~1&revision=HEAD&side=old", PNG; "range_old")]
+#[test_case("target=range&base=HEAD~1&side=new", OTHER_PNG; "range_new_at_head")]
+fn a_blob_is_one_side_of_each_diff_target(query: &str, expected: &[u8]) {
+    let fixture = Fixture::new();
+    commit_image(&fixture, PNG, INITIAL);
+    commit_image(&fixture, OTHER_PNG, SECOND);
+    let path = fixture.root.path().join(IMAGE);
+    fs::write(&path, GROWN_PNG).unwrap();
+    git(fixture.root.path(), &["add", IMAGE]);
+    fs::write(&path, BINARY).unwrap();
+
+    let reply = fixture.get(&format!("git/blob?path={IMAGE}&{query}"));
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body, String::from_utf8_lossy(expected));
+    assert_eq!(reply.headers[ETAG], format!("\"{}\"", hash(expected)));
+    assert_eq!(reply.headers[CONTENT_SECURITY_POLICY], SANDBOX);
+}
+
+#[test_case(PNG, PNG_TYPE; "png")]
+#[test_case(CLIP_BYTES, VIDEO_TYPE; "video")]
+#[test_case(BINARY, OCTET_STREAM; "unknown")]
+#[test_case(STYLED_SVG.as_bytes(), OCTET_STREAM; "svg")]
+fn a_blob_keeps_only_a_type_the_browser_previews(bytes: &[u8], content_type: &str) {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(IMAGE), bytes).unwrap();
+
+    let reply = fixture.get(&format!("git/blob?path={IMAGE}&side=new"));
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.headers[CONTENT_TYPE], content_type);
+}
+
+#[test_case((); "blob_caching")]
+fn a_blob_serves_ranges_and_conditional_requests(_: ()) {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(FILE), CHANGED).unwrap();
+    let url = fixture.url(&format!("git/blob?path={FILE}&side=old"));
+    let send = |header: HeaderName, value: &str| {
+        fixture.server.send(Method::GET, &url, |request| {
+            request.bearer_auth(&fixture.token).header(header, value)
+        })
+    };
+
+    let range = send(RANGE, "bytes=0-4");
+    assert_eq!(range.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(range.body, &ORIGINAL[..5]);
+    assert_eq!(range.headers[ACCEPT_RANGES], BYTE_RANGES);
+    let etag = range.headers[ETAG].to_str().unwrap().to_owned();
+    assert_eq!(etag, format!("\"{}\"", hash(ORIGINAL.as_bytes())));
+    let cached = send(IF_NONE_MATCH, &etag);
+    assert_eq!(cached.status, StatusCode::NOT_MODIFIED);
+    assert!(cached.body.is_empty(), "{}", cached.body);
+}
+
+#[test_case(UNTRACKED, "old"; "added")]
+#[test_case(FILE, "new"; "deleted")]
+fn a_blob_of_a_side_without_the_file_is_not_found(path: &str, side: &str) {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(UNTRACKED), ORIGINAL).unwrap();
+    fs::remove_file(fixture.root.path().join(FILE)).unwrap();
+
+    let reply = fixture.get(&format!("git/blob?path={path}&side={side}"));
+
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+    assert!(reply.body.contains(NO_SIDE), "{}", reply.body);
+}
+
+#[test_case(true, StatusCode::OK; "from_the_old_path")]
+#[test_case(false, StatusCode::NOT_FOUND; "at_the_new_path")]
+fn a_renamed_blob_reads_its_old_side_where_it_was(from: bool, status: StatusCode) {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    fs::rename(root.join(FILE), root.join(RENAMED)).unwrap();
+    let from = if from {
+        format!("&from={FILE}")
+    } else {
+        String::new()
+    };
+
+    let reply = fixture.get(&format!("git/blob?path={RENAMED}{from}&side=old"));
+
+    assert_eq!(reply.status, status, "{}", reply.body);
+    if status == StatusCode::OK {
+        assert_eq!(reply.body, ORIGINAL);
+    }
 }
 
 #[test_case((); "etag")]
@@ -2293,7 +2468,8 @@ fn write_and_check_web_contract_fixture(_: ()) {
         "commit": CommitDetail { commit: commit.clone(), refs: vec![Ref { kind: RefKind::Head, name: MAIN.to_owned() }], files: vec![CommitFile { path: FILE.to_owned(), from: None, status: "A".to_owned(), stats: Some(LineStats { additions: 1, deletions: 0 }) }, CommitFile { path: "image.png".to_owned(), from: None, status: "M".to_owned(), stats: None }, CommitFile { path: RENAMED.to_owned(), from: Some(UNTRACKED.to_owned()), status: "R".to_owned(), stats: Some(LineStats { additions: 0, deletions: 0 }) }], truncated: false, web_url: Some(format!("{HOSTED_COMMITS}{}", "a".repeat(40))), boundary: true },
         "range": RangeReply { files: vec![CommitFile { path: RENAMED.to_owned(), from: Some(FILE.to_owned()), status: "R".to_owned(), stats: Some(LineStats { additions: 1, deletions: 1 }) }], truncated: true },
         "stashes": StashesReply { stashes: vec![Stash { index: 0, id: "c".repeat(40), message: STASH_MESSAGE.to_owned(), branch: None, committed: 1 }] },
-        "diff": DiffReply { path: RENAMED.to_owned(), from: Some(FILE.to_owned()), old: ORIGINAL.to_owned(), new: CHANGED.to_owned(), binary: false, structure: Some(to_raw_value(&Structure::new(&diff_untimed(Some(Path::new(RENAMED)), ORIGINAL, CHANGED), ORIGINAL, CHANGED)).unwrap().into()) },
+        "diff": DiffReply { path: RENAMED.to_owned(), from: Some(FILE.to_owned()), old: ORIGINAL.to_owned(), new: CHANGED.to_owned(), binary: false, structure: Some(to_raw_value(&Structure::new(&diff_untimed(Some(Path::new(RENAMED)), ORIGINAL, CHANGED), ORIGINAL, CHANGED)).unwrap().into()), sides: None },
+        "binaryDiff": DiffReply { path: IMAGE.to_owned(), from: None, old: String::new(), new: String::new(), binary: true, structure: None, sides: Some(BinarySides { old: Some(BinarySide { size: PNG.len() as u64, kind: PNG_TYPE, hash: hash(PNG) }), new: None, first_difference: None }) },
         "command": GitOutput { stdout: "committed".to_owned(), stderr: String::new(), truncated: false },
         "undo": Undone { output: GitOutput { stdout: String::new(), stderr: String::new(), truncated: false }, commit, pushed: true },
         "error": ErrorReply { error: HOOK_MESSAGE.to_owned() },

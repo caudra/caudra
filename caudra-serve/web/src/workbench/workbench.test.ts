@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { z } from "zod"
+import { sourceUrl } from "@/media/client"
+import { workbenchBinarySource } from "./binary-source"
 import { workbenchClient, WorkbenchError } from "./client"
 import {
   caudraMountsSchema, commandSchema, commitDetailSchema, diffSchema, rangeSchema, errorSchema, eventSchema, graphSchema, hashSchema,
@@ -15,7 +17,7 @@ const REFUSAL = "The file changed since it was read; reload it before saving"
 const fixtureSchema = z.strictObject({
   tree: treeSchema, caudra: caudraMountsSchema, hash: hashSchema, quick: quickOpenSchema, status: statusSchema,
   graph: graphSchema, refs: refsSchema, commit: commitDetailSchema, range: rangeSchema, stashes: stashesSchema,
-  diff: diffSchema, command: commandSchema, undo: undoCommitSchema, error: errorSchema, events: z.array(eventSchema),
+  diff: diffSchema, binaryDiff: diffSchema, command: commandSchema, undo: undoCommitSchema, error: errorSchema, events: z.array(eventSchema),
 })
 
 describe("workbench wire contracts", () => {
@@ -114,6 +116,24 @@ describe("workbench client", () => {
     expect(diff.value.from).toBe(golden.diff.from)
     expect(await client.diff(query, diff)).toBe(diff)
     expect(sent).toEqual([null, ETAG])
+  })
+
+  test("reads a binary diff's sides from the blob route, a range of them by bytes", async () => {
+    const golden = await Bun.file(new URL("./fixtures/golden.json", import.meta.url)).json()
+    const requests: { path: string; range: string | null }[] = []
+    const client = workbenchClient("id", { token: () => TOKEN, fetch: async (path, init) => {
+      requests.push({ path, range: new Headers(init?.headers).get("Range") })
+      return new Response(new Uint8Array([1, 2]), { status: 206 })
+    } })
+    const query = { path: "b.png", from: "a.png", target: "commit", revision: "HEAD" } as const
+    const sides = diffSchema.parse(golden.binaryDiff).sides!
+    const source = workbenchBinarySource(client, query, sides)
+
+    expect(source.side("old")).toEqual(sides.old)
+    expect(source.side("new")).toBeNull()
+    expect(await source.read!("old", 4, 2, new AbortController().signal)).toEqual(new Uint8Array([1, 2]))
+    expect(requests).toEqual([{ path: "/api/n/self/worktrees/id/git/blob?path=b.png&from=a.png&target=commit&revision=HEAD&side=old", range: "bytes=4-5" }])
+    expect(sourceUrl(source.media!("old"))).toBe("/api/n/self/worktrees/id/git/blob?path=b.png&target=commit&side=old&from=a.png&revision=HEAD")
   })
 
   test("does not treat an HTTP refusal as a successful empty mutation", async () => {

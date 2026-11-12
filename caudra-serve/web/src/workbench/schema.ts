@@ -88,8 +88,12 @@ export const diffStructureSchema = z.strictObject({
     scope: z.string().optional(), folds: z.array(extent), rows: z.array(row),
   })),
 })
+const binarySide = z.strictObject({ size: natural, kind: z.string(), hash }).nullable()
+/** A binary file's sides, null where the target has no file. */
+export const binarySidesSchema = z.strictObject({ old: binarySide, new: binarySide, first_difference: natural.nullable() })
 export const diffSchema = z.strictObject({
   path: z.string(), from: z.string().optional(), old: z.string(), new: z.string(), binary: z.boolean(), structure: diffStructureSchema.nullable(),
+  sides: binarySidesSchema.optional(),
 })
 const commandFields = { stdout: z.string(), stderr: z.string(), truncated: z.boolean() }
 export const commandSchema = z.strictObject(commandFields)
@@ -140,6 +144,7 @@ export type CaudraMount = z.infer<typeof caudraMountsSchema>["mounts"][number]
 export type GitStatus = z.infer<typeof statusSchema>
 export type GitEntry = GitStatus["staged"][number]
 export type FileDiff = z.infer<typeof diffSchema>
+export type BinarySides = z.infer<typeof binarySidesSchema>
 export type GitGraph = z.infer<typeof graphSchema>
 export type GitRefs = z.infer<typeof refsSchema>
 export type CommitDetail = z.infer<typeof commitDetailSchema>
@@ -189,6 +194,7 @@ export type HunkRequest = {
   old_hash: string
   new_hash: string
 }
+export type DiffTarget = "working" | "staged" | "commit" | "range"
 export type DiffQuery = {
   path: string
   /** Where a rename moved the file from, which is where its old side is read. */

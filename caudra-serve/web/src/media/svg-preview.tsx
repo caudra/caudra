@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import { MinusIcon, PlusIcon, RotateCwIcon } from "lucide-react"
 
-import { mediaError, mediaRequest, svgFrameTicket } from "./client"
+import { mediaError, mediaRequest, sourceUrl, svgDataUrl, svgFrameTicket } from "./client"
 import { useMediaNode, useMediaWorktree } from "./context"
 import { Download } from "./download"
 import { mediaKey, type FileMedia } from "./model"
@@ -23,7 +23,14 @@ export default function SvgPreview({ item }: { item: FileMedia }) {
     const controller = new AbortController()
     setUrl("")
     setError("")
-    void svgFrameTicket(source.current, controller.signal, worktree(), mediaRequest, node).then(
+    const shown = source.current
+    const loaded =
+      shown.type === "revision"
+        ? mediaRequest(sourceUrl(shown, worktree(), node), { signal: controller.signal })
+            .then((response) => response.blob())
+            .then(svgDataUrl)
+        : svgFrameTicket(shown, controller.signal, worktree(), mediaRequest, node)
+    void loaded.then(
       (frameUrl) => {
         if (!controller.signal.aborted) setUrl(frameUrl)
       },
@@ -67,7 +74,14 @@ export default function SvgPreview({ item }: { item: FileMedia }) {
         <Download source={item.source} title={item.title} />
       </div>
       <div className="relative min-h-0 flex-1 overflow-auto bg-muted/30">
-        {url ? (
+        {url && item.source.type === "revision" ? (
+          <img
+            className="absolute inset-0 h-full w-full origin-top-left object-contain"
+            style={{ transform: `scale(${zoom})` }}
+            alt={item.title}
+            src={url}
+          />
+        ) : url ? (
           <iframe
             className="pointer-events-none absolute inset-0 h-full w-full origin-top-left border-0"
             style={{ transform: `scale(${zoom})` }}

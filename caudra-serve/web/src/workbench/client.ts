@@ -72,6 +72,8 @@ export function workbenchClient(id: string, options: Options) {
 
   return {
     worktreeId: id,
+    node: options.node,
+    instance: options.instance,
     templates: (base: string, locations: { files: string[]; directories: string[]; preferred: string | null }) => get(z.object({ items: z.array(z.object({ name: z.string(), path: z.string(), body: z.string() })) }), "change-request-templates", { base, files: JSON.stringify(locations.files), directories: JSON.stringify(locations.directories), preferred: locations.preferred ?? undefined }),
     async publish(body: { https_url: string; ssh_url: string | null; remote: string }) {
       return z.object({ remote: z.string(), pushed: z.boolean(), output: z.string() }).parse(await (await post("git/publish", body)).json())
@@ -94,6 +96,9 @@ export function workbenchClient(id: string, options: Options) {
     async previewDiff(query: DiffQuery & { text: string }) {
       return diffStructureSchema.parse(await (await post("git/diff/preview", query)).json())
     },
+    /** One side's bytes of the diff `query` names, or `range` of them. */
+    blob: (query: DiffQuery, side: "old" | "new", { range, signal }: { range?: string; signal?: AbortSignal } = {}) =>
+      request(path("git/blob", { ...query, side }), { headers: range ? { Range: range } : {}, signal }),
     conflict: (filePath: string) => get(conflictSchema, "git/conflict", { path: filePath }),
     async resolve(resolution: ResolveRequest) { await post("git/resolve", resolution) },
     async read(filePath: string, readOptions: ReadOptions = {}): Promise<FileRead> {

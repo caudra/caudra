@@ -1,18 +1,22 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react"
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
 
+import { BINARY_CHANGED } from "@/binary/summary"
 import { DiffPending } from "@/diff/pending"
 import type { DiffViewProps } from "@/diff/view"
+import { workbenchBinarySource } from "./binary-source"
 import type { CachedDiff, workbenchClient } from "./client"
 import { errorMessage } from "./model"
-import type { DiffQuery, FileDiff } from "./schema"
+import type { BinarySides, DiffQuery, FileDiff } from "./schema"
 
 const DiffView = lazy(() => import("./diff-view"))
+const BinaryDiff = lazy(async () => ({ default: (await import("@/binary/diff")).BinaryDiff }))
 
+type Client = ReturnType<typeof workbenchClient>
 export type DiffState = { kind: "loading" } | { kind: "error"; error: string } | { kind: "ready"; value: FileDiff }
 
 /** The diff `query` names, read again when `refresh` changes, which keeps showing the last
  * reply until the next and skips a reply the server says is unchanged; null reads nothing. */
-export function useFileDiff(client: ReturnType<typeof workbenchClient>, query: DiffQuery | null, refresh?: string): DiffState {
+export function useFileDiff(client: Client, query: DiffQuery | null, refresh?: string): DiffState {
   const [diff, setDiff] = useState<DiffState>({ kind: "loading" })
   const cached = useRef<{ key: string; diff: CachedDiff } | null>(null)
   const key = query && JSON.stringify(query)
@@ -34,14 +38,23 @@ export function useFileDiff(client: ReturnType<typeof workbenchClient>, query: D
 /** The new side as an editor holds it, which the view edits in place. */
 export type DiffEdit = Required<Pick<DiffViewProps, "next" | "structure" | "onChange" | "save" | "updating">>
 
-type DiffBodyProps = { path: string; diff: DiffState; split?: boolean; fit?: boolean; edit?: DiffEdit; actions?: Pick<DiffViewProps, "hunkActions" | "onHunkKey"> }
+/** Where a diff was read from, which a binary file's previews read its sides from too. */
+export type DiffOrigin = { client: Client; query: DiffQuery }
+
+type DiffBodyProps = { path: string; diff: DiffState; origin?: DiffOrigin; split?: boolean; fit?: boolean; edit?: DiffEdit; actions?: Pick<DiffViewProps, "hunkActions" | "onHunkKey"> }
 
 /** A file's change as its diff shows it. With `fit`, it is as tall as its
  * lines rather than scrolling on its own. With `edit`, its new side is a draft. */
-export function DiffBody({ path, diff, split = false, fit = false, edit, actions }: DiffBodyProps) {
+export function DiffBody({ path, diff, origin, split = false, fit = false, edit, actions }: DiffBodyProps) {
   return diff.kind === "loading" ? <DiffPending />
     : diff.kind === "error" ? <p role="alert" className="wb-error">{diff.error}</p>
-    : diff.value.binary ? <p className="wb-empty">Binary file changed. A text diff is not available.</p>
+    : diff.value.binary ? diff.value.sides && origin ? <WorkbenchBinaryDiff origin={origin} sides={diff.value.sides} /> : <p className="wb-empty">{BINARY_CHANGED}</p>
     : !edit && diff.value.old === diff.value.new ? <p className="wb-empty">No changes in this file.</p>
     : <Suspense fallback={<DiffPending />}><DiffView path={path} old={diff.value.old} next={diff.value.new} structure={diff.value.structure} split={split} fit={fit} {...edit} {...actions} /></Suspense>
+}
+
+function WorkbenchBinaryDiff({ origin: { client, query }, sides }: { origin: DiffOrigin; sides: BinarySides }) {
+  const key = JSON.stringify(query)
+  const source = useMemo(() => workbenchBinarySource(client, JSON.parse(key) as DiffQuery, sides), [client, key, sides])
+  return <Suspense fallback={<DiffPending />}><BinaryDiff source={source} /></Suspense>
 }
