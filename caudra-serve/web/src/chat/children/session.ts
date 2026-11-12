@@ -1,0 +1,284 @@
+import type { SubagentReport, SubagentState } from "@/acp/meta"
+import { defined } from "@/chat/draft"
+import type { ChatEvent, ChatSession, ChildTier, Subagent } from "@/chat/types"
+import type { Task, TranscriptPage } from "@/orchestration/model"
+
+import {
+  applyEarlier,
+  applyEnd,
+  applyLive,
+  applyPage,
+  applyReadFailed,
+  applySave,
+  compose,
+  newConversation,
+  nextRead,
+  startRead,
+  type ChildConversation,
+  type PageRead,
+} from "./reconcile"
+import { unlinked } from "./vendor/links"
+
+const AGENT_TASK = "agent"
+const BLOCKED_TASK = "blocked"
+const MS_PER_SECOND = 1000
+/** How an agent task names its end, as its child's state. */
+const TASK_ENDS: ReadonlyMap<string, SubagentState> = new Map([
+  ["succeeded", "completed"],
+  [BLOCKED_TASK, "completed"],
+  ["failed", "failed"],
+  ["interrupted", "failed"],
+  ["cancelled", "stopped"],
+])
+
+/** The session a child session id belongs to, and the child: `<parent>/<subagentId>`. */
+export function splitChildSession(sessionId: string): { parent: string; subagentId: string } | null {
+  const slash = sessionId.indexOf("/")
+  return slash <= 0 || slash === sessionId.length - 1 ? null : { parent: sessionId.slice(0, slash), subagentId: sessionId.slice(slash + 1) }
+}
+
+function childEvent(event: ChatEvent): boolean {
+  switch (event.type) {
+    case "reset":
+    case "ready":
+    case "subagent":
+    case "child":
+    case "child-page":
+    case "child-page-failed":
+    case "child-earlier":
+    case "child-opened":
+    case "child-stopping":
+    case "tasks":
+      return true
+    case "structured":
+      return "type" in event.notification.event && (event.notification.event.type === "task_transcript_saved" || event.notification.event.type === "task_guidance_queued")
+    default:
+      return false
+  }
+}
+
+/** A child the page holds no frames of, read from its saved pages alone. */
+function pagedConversation(session: ChatSession, subagentId: string): ChildConversation {
+  const childSessionId = session.subagents.find((row) => row.id === subagentId)?.childSessionId ?? null
+  return newConversation(subagentId, childSessionId, null, true)
+}
+
+/** What the child of an agent task stands at: working until the task names how it ended. */
+function taskState(task: Task): SubagentState {
+  return TASK_ENDS.get(task.state) ?? "working"
+}
+
+/** What the task list adds to the child's row: when it started by the
+ * server's clock, how it ended where its row has not heard, and what it
+ * reported. */
+function listed(row: Subagent, task: Task): Subagent {
+  const state = row.state === "working" ? taskState(task) : row.state
+  return {
+    ...row,
+    state,
+    startedAt: row.startedAt ?? task.created_at * MS_PER_SECOND,
+    ...defined({
+      durationMs: row.durationMs ?? task.duration_ms,
+      output: row.output ?? task.result_preview,
+      reports: task.reports?.length ? task.reports : undefined,
+      blocked: task.state === BLOCKED_TASK ? true : undefined,
+    }),
+  }
+}
+
+/** The tier a report tells: a `spawned`, the only report that names the
+ * child's label, names its session where children have sessions. */
+function spawnedTier(report: SubagentReport): ChildTier | null {
+  if (report.childSessionId !== undefined) return "sessions"
+  return report.label === undefined ? null : "vendor"
+}
+
+/** The tier a saved page tells: one for a child with a session of its own
+ * always says whether its transcript was dropped, and a Vendor page never does. */
+function pageTier(page: TranscriptPage): ChildTier {
+  return page.dropped === undefined ? "vendor" : "sessions"
+}
+
+/** The text of a user chunk the child's conversation shows. */
+function userText(event: ChatEvent): string | null {
+  if (event.type !== "update" || event.update.sessionUpdate !== "user_message_chunk") return null
+  return event.update.content.type === "text" ? event.update.content.text : null
+}
+
+/** The child, with the guidance `text` shows it taking no longer queued. */
+function tookGuidance(row: Subagent, text: string): Subagent {
+  const queued = row.queuedGuidance ?? []
+  const taken = queued.findIndex((guidance) => text.includes(guidance.text))
+  if (taken === -1) return row
+  const { queuedGuidance: _taken, ...rest } = row
+  const left = queued.filter((_, index) => index !== taken)
+  return left.length === 0 ? rest : { ...rest, queuedGuidance: left }
+}
+
+/** Applies what `events` say of the session's children, after the session
+ * itself took them: `wasReady` is whether it was ready before them, so a
+ * child first heard of during a load is drawn on its saved pages. */
+export function reduceChildren(session: ChatSession, events: readonly ChatEvent[], now: number | null, wasReady: boolean): ChatSession {
+  if (!events.some(childEvent)) return session
+  let conversations = session.childConversations
+  let delegations = session.delegations
+  let subagents = session.subagents
+  let tier = session.childTier
+  let learned = false
+  let ready = wasReady
+  /** Only a session of the child's own is certain: a `spawned` naming one,
+   * or a frame on it. Anything else tells a tier nothing else told. */
+  const learn = (told: ChildTier | null, certain: boolean) => {
+    if (told === null || told === tier || (tier !== null && !certain)) return
+    tier = told
+    learned = true
+  }
+  const change = (subagentId: string, apply: (conversation: ChildConversation) => ChildConversation, create?: () => ChildConversation) => {
+    const known = conversations[subagentId] ?? create?.()
+    if (known === undefined) return
+    const next = apply(known)
+    if (next !== conversations[subagentId]) conversations = { ...conversations, [subagentId]: next }
+  }
+  const patch = (subagentId: string, apply: (row: Subagent) => Subagent) => {
+    let changed = false
+    const next = subagents.map((row) => {
+      if (row.id !== subagentId) return row
+      const patched = apply(row)
+      changed ||= patched !== row
+      return patched
+    })
+    if (changed) subagents = next
+  }
+  const working = (apply: (row: Subagent) => Subagent) => (row: Subagent) => (row.state === "working" ? apply(row) : row)
+  const kept = (conversation: ChildConversation) => conversation
+  const forget = (subagentId: string) => {
+    if (!Object.hasOwn(conversations, subagentId)) return
+    const { [subagentId]: _forgotten, ...rest } = conversations
+    conversations = rest
+  }
+  /** Draws a child whose `spawned` this page never heard at the call that
+   * started it, as its session's tier draws it: one with a session of its
+   * own on its saved pages, a Vendor child as its timeline card. */
+  const place = (subagentId: string, callId: string, known: ChildTier) => {
+    if (delegations[callId] === undefined) delegations = { ...delegations, [callId]: subagentId }
+    if (known === "vendor") {
+      forget(subagentId)
+      return
+    }
+    const childSessionId = `${session.id}/${subagentId}`
+    patch(subagentId, (row) => (row.childSessionId === undefined ? { ...row, childSessionId } : row))
+    change(subagentId, kept, () => compose(newConversation(subagentId, childSessionId, callId, true)))
+  }
+  for (const event of events) {
+    switch (event.type) {
+      case "reset":
+        conversations = {}
+        delegations = {}
+        tier = null
+        ready = false
+        break
+      case "ready":
+        ready = true
+        break
+      case "subagent": {
+        const { subagentId, childSessionId, parentToolCallId, state } = event.report
+        const told = spawnedTier(event.report)
+        learn(told, told === "sessions")
+        if (told === "vendor" && tier === "vendor") forget(subagentId)
+        if (childSessionId !== undefined) {
+          const linked = (conversation: ChildConversation) =>
+            conversation.parentToolCallId !== null || parentToolCallId === undefined ? conversation : { ...conversation, parentToolCallId }
+          change(subagentId, linked, () => compose(newConversation(subagentId, childSessionId, parentToolCallId ?? null, !ready)))
+        }
+        if (parentToolCallId !== undefined && delegations[parentToolCallId] !== subagentId) delegations = { ...delegations, [parentToolCallId]: subagentId }
+        if (subagents.find((row) => row.id === subagentId)?.childSessionId === undefined) delegations = unlinked(delegations, subagentId)
+        if (state !== undefined && state !== "working") change(subagentId, applyEnd)
+        break
+      }
+      case "child": {
+        learn("sessions", true)
+        change(event.subagentId, (conversation) => applyLive(conversation, event.event, now), () => compose(newConversation(event.subagentId, `${session.id}/${event.subagentId}`, null, !ready)))
+        const text = userText(event.event)
+        if (text !== null) patch(event.subagentId, (row) => tookGuidance(row, text))
+        break
+      }
+      case "child-stopping":
+        patch(event.subagentId, working((row) => {
+          if (event.stopping) return row.stopping ? row : { ...row, stopping: true }
+          const { stopping: _refused, ...rest } = row
+          return rest
+        }))
+        break
+      case "child-page":
+        learn(pageTier(event.page), false)
+        change(event.subagentId, (conversation) => applyPage(conversation, event.read, event.page))
+        break
+      case "child-page-failed":
+        learn("vendor", false)
+        change(event.subagentId, applyReadFailed)
+        break
+      case "child-earlier":
+        change(event.subagentId, applyEarlier)
+        break
+      case "child-opened":
+        change(event.subagentId, kept, () => pagedConversation({ ...session, subagents }, event.subagentId))
+        break
+      case "tasks":
+        for (const task of event.tasks) {
+          if (task.kind !== AGENT_TASK || task.background) continue
+          const known = subagents.find((row) => row.id === task.task_id)
+          if (known === undefined) {
+            subagents = [...subagents, listed({ id: task.task_id, label: task.label, state: "working", tokens: null, activity: null, error: null }, task)]
+            if (tier === null) change(task.task_id, kept, () => compose(newConversation(task.task_id, null, task.call_id, true)))
+            else place(task.task_id, task.call_id, tier)
+            continue
+          }
+          const { childSessionId } = known
+          if (childSessionId !== undefined) {
+            if (delegations[task.call_id] === undefined) delegations = { ...delegations, [task.call_id]: task.task_id }
+            change(task.task_id, kept, () => compose(newConversation(task.task_id, childSessionId, task.call_id, true)))
+          }
+          patch(task.task_id, (row) => listed(row, task))
+        }
+        break
+      case "structured": {
+        const told = event.notification.event
+        if (!("type" in told)) break
+        if (told.type === "task_transcript_saved") change(told.taskId, (conversation) => applySave(conversation, told))
+        if (told.type === "task_guidance_queued") {
+          patch(told.task_id, working((row) => ({
+            ...row,
+            queuedGuidance: [...(row.queuedGuidance ?? []).filter((guidance) => guidance.id !== told.superseded), { id: told.id, text: told.text }],
+          })))
+        }
+        break
+      }
+    }
+  }
+  const settled = tier
+  if (learned && settled !== null) {
+    for (const [subagentId, conversation] of Object.entries(conversations)) {
+      const callId = conversation.parentToolCallId
+      if (callId === null || delegations[callId] !== undefined) continue
+      if (subagents.find((row) => row.id === subagentId)?.childSessionId === undefined) place(subagentId, callId, settled)
+    }
+  }
+  return conversations === session.childConversations && delegations === session.delegations && subagents === session.subagents && tier === session.childTier
+    ? session
+    : { ...session, childConversations: conversations, delegations, subagents, childTier: tier }
+}
+
+/** The reads each child of `session` needs now, marked as under way. A
+ * session still loading reads nothing: its replay may yet name what it holds. */
+export function childReads(session: ChatSession): { session: ChatSession; reads: { subagentId: string; read: PageRead }[] } {
+  const reads: { subagentId: string; read: PageRead }[] = []
+  if (session.readiness !== "ready") return { session, reads }
+  let conversations = session.childConversations
+  for (const [subagentId, conversation] of Object.entries(session.childConversations)) {
+    const read = nextRead(conversation)
+    if (read === null) continue
+    reads.push({ subagentId, read })
+    conversations = { ...conversations, [subagentId]: startRead(conversation, read) }
+  }
+  return { session: reads.length === 0 ? session : { ...session, childConversations: conversations }, reads }
+}

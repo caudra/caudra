@@ -12,6 +12,7 @@ import { initialView, type ChatConnection, type NodeChat } from "@/chat/machine/
 import type { OpenTarget } from "@/chat/machine/messages"
 import { NOT_CONNECTED } from "@/chat/machine/links"
 import { chatOpenFor, sessionFeatures } from "@/chat/machine/selectors"
+import { splitChildSession } from "@/chat/children/session"
 import { keyOf } from "@/chat/machine/ctx"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { selectTarget, sessionTarget } from "@/nodes/routing"
@@ -59,6 +60,8 @@ export interface ChatState {
   mcpRead: AcpChannel["mcpRead"]
   orchestrationRevision: Record<string, number>
   taskTranscriptSaves: Record<string, Record<string, TranscriptSaved>>
+  /** The child conversation each session shows beside or over its own, by session id. */
+  openChildren: Record<string, string>
   queuePrompt: (sessionId: string, content: ContentBlock[], delivery?: QueuedDelivery) => boolean
   refreshQueue: (sessionId: string) => Promise<void>
   favoriteModel: (modelId: string, favorite: boolean, node?: NodeId, instance?: string) => Promise<void>
@@ -72,6 +75,11 @@ export interface ChatState {
   canRenameSession: () => boolean
   outputPage: (sessionId: string, toolCallId: string, handle: string, offset: number) => Promise<OutputPage>
   stopChild: (sessionId: string, id: string, kind: "subagent" | "task") => Promise<void>
+  /** Shows the conversation of the child `subagentId` of `sessionId`, reading
+   * its saved pages where the page holds none of it; null shows the parent alone. */
+  openChild: (sessionId: string, subagentId: string | null) => void
+  /** Reads the page before the first one a child's conversation holds. */
+  readEarlier: (sessionId: string, subagentId: string) => void
   /** The channel to `sessionId` while it takes prompts, for a request about it. */
   readyChannel: (sessionId: string) => AcpChannel
   /** The chat socket to the server's own node. */
@@ -198,13 +206,22 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         })
       },
       outputPage: async (sessionId, toolCallId, handle, offset) => {
-        const through = runtime.channelFor(sessionId)
+        const through = runtime.channelFor(splitChildSession(sessionId)?.parent ?? sessionId)
         if (!through) throw new Error(NOT_CONNECTED)
         return through.outputPage(sessionId, toolCallId, handle, offset, STRUCTURED_OUTPUT_PAGE_BYTES)
       },
       stopChild: async (sessionId, id, kind) => {
-        await explained(connected(sessionId).stopChild(sessionId, id, kind))
+        const child = kind === "subagent"
+        if (child) dispatch({ type: "StoppingChild", sessionId, subagentId: id, stopping: true })
+        try {
+          await explained(connected(sessionId).stopChild(sessionId, id, kind))
+        } catch (error) {
+          if (child) dispatch({ type: "StoppingChild", sessionId, subagentId: id, stopping: false })
+          throw error
+        }
       },
+      openChild: (sessionId, subagentId) => dispatch({ type: "OpenedChild", sessionId, subagentId }),
+      readEarlier: (sessionId, subagentId) => dispatch({ type: "AskedEarlier", sessionId, subagentId }),
       listTasks: async (sessionId) => {
         const through = connected(sessionId)
         if (!supports(sessionId, LIST_FEATURE)) throw new Error(NEWER_SERVER)

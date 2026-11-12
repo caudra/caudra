@@ -138,7 +138,8 @@ export type AskAnswer = RequestPermissionResponse | CreateElicitationResponse | 
 export interface AcpChannel {
   listTasks: (sessionId: string) => Promise<TaskList>
   guideTask: (sessionId: string, taskId: string, message: string, interrupt: boolean) => Promise<Guidance>
-  taskTranscript: (sessionId: string, taskId: string, cursor: TranscriptPosition) => Promise<TranscriptPage>
+  /** A page of a task's saved transcript; a child session's read names the snapshot it holds and the live ids no page showed. */
+  taskTranscript: (sessionId: string, taskId: string, cursor: TranscriptPosition, held?: { snapshotId?: string; have?: readonly string[] }) => Promise<TranscriptPage>
   /** The session's queue. */
   ownerQueue: (sessionId: string) => Promise<OwnerQueue>
   /** Changes the owner's queue as listed at `revision`. */
@@ -354,8 +355,13 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       taskListResultSchema.parse(await agent.request("_caudra/task/list", { sessionId })),
     guideTask: async (sessionId, taskId, message, interrupt) =>
       taskGuideResultSchema.parse(await agent.request("_caudra/task/guide", { sessionId, taskId, message, interrupt })),
-    taskTranscript: async (sessionId, taskId, cursor) =>
-      taskTranscriptResultSchema.parse(await agent.request("_caudra/task/transcript", { sessionId, taskId, ...(cursor === "end" ? { from: "end" } : { cursor }) })),
+    taskTranscript: async (sessionId, taskId, cursor, held = {}) =>
+      taskTranscriptResultSchema.parse(
+        await agent.request("_caudra/task/transcript", {
+          sessionId, taskId, ...(cursor === "end" ? { from: "end" } : { cursor }),
+          ...(held.snapshotId === undefined ? {} : { snapshotId: held.snapshotId }), ...(held.have?.length ? { have: held.have } : {}),
+        })
+      ),
     ownerQueue: async (sessionId) => ownerQueueSchema.parse(await agent.request(QUEUE_LIST, { sessionId })),
     changeOwnerQueue: async (sessionId, expectedRevision, { kind, ...change }) =>
       queueMutationSchema.parse(await agent.request(`_caudra/queue/${kind}`, { sessionId, expectedRevision, ...change })),

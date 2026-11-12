@@ -16,8 +16,21 @@ import {
   ORCHESTRATION_FIRST,
   ORCHESTRATION_LATEST,
   ORCHESTRATION_PAGE_MESSAGES,
-  ORCHESTRATION_WAIT
+  ORCHESTRATION_WAIT,
+  CHILDREN_PROMPT,
+  CHILDREN_REPLY,
+  CHILD_A_LABEL,
+  CHILD_A_STARTED,
+  CHILD_A_WAIT,
+  CHILD_B_LABEL,
+  CHILD_B_STARTED,
+  CHILD_B_WAIT,
+  CHILD_GUIDE,
+  CHILD_GUIDED_REPLY
 } from "./model"
+import { closeConversation, delegationCard, openConversation, shoot } from "./timeline"
+import { BACK_TO_MAIN, CHILD_STATES, CLOSE_CONVERSATION, ENDINGS, GUIDANCE_QUEUED, OPEN_CONVERSATION, STOP_CHILD } from "../src/chat/children/words"
+import { GUIDANCE_SENT, GUIDE_FIELD, REPLACE, REPLACE_CURRENT } from "../src/orchestration/model"
 
 test("guide, replace and cancel a real subagent through the Tasks panel", async ({
   page,
@@ -117,7 +130,7 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
     await transcript.getByText(ORCHESTRATION_FIRST, { exact: true }).scrollIntoViewIfNeeded()
     await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-orchestration-earlier.png`), animations: "disabled" })
     await expect(transcript.getByRole("button", { name: /Fork|Retry|Edit prompt/ })).toHaveCount(0)
-    const input = panel.getByRole("textbox", { name: "Guide subagent", exact: true })
+    const input = panel.getByRole("textbox", { name: GUIDE_FIELD, exact: true })
     await input.fill(ORCHESTRATION_GUIDE)
     await input.scrollIntoViewIfNeeded()
     await page.screenshot({
@@ -125,7 +138,7 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
       animations: "disabled"
     })
     await input.press("Enter")
-    await expect(panel.getByRole("status")).toHaveText("Guidance queued for the next step.")
+    await expect(panel.getByRole("status")).toHaveText(GUIDANCE_SENT)
     expect(guidance).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -140,12 +153,12 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
     await transcript.getByText(ORCHESTRATION_GUIDED, { exact: true }).scrollIntoViewIfNeeded()
     await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-orchestration-live.png`), animations: "disabled" })
     await input.fill(ORCHESTRATION_REPLACE)
-    await panel.getByRole("button", { name: "Replace…", exact: true }).click()
+    await panel.getByRole("button", { name: REPLACE, exact: true }).click()
     await expect(panel.getByRole("group", { name: "Confirm replacement" })).toContainText(
       "cannot undo work already done"
     )
     expect(requests.filter((frame) => frame.method === "_caudra/task/guide")).toHaveLength(1)
-    await panel.getByRole("button", { name: "Replace current turn", exact: true }).click()
+    await panel.getByRole("button", { name: REPLACE_CURRENT, exact: true }).click()
     await expect(panel.getByRole("status")).toHaveText("Replacement accepted.")
     await modelReached(ORCHESTRATION_REPLACE_WAIT)
     await panel.getByRole("button", { name: "Cancel subagent", exact: true }).click()
@@ -183,4 +196,127 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
       JSON.stringify({ errors, external, guidance, saves, requests })
     )
   }
+})
+
+/** Where the child-session shots go, beside the run's other artifacts. */
+const CHILD_SHOTS = "p5-shots"
+/** Wide enough that a child's conversation shows beside its parent's, and narrow enough that it does not. */
+const SPLIT_VIEWPORT = { width: 2000, height: 1000 }
+const IN_PLACE_VIEWPORT = { width: 1100, height: 900 }
+/** Short enough that the parent's timeline scrolls, so returning to it can lose the reader's place. */
+const SHORT_IN_PLACE_VIEWPORT = { width: 1100, height: 560 }
+test("two children stream into their cards and conversations, take guidance and a stop, and survive a reload", async ({ page, request }, info) => {
+  test.setTimeout(240_000)
+  const phone = info.project.use.isMobile === true
+  const errors: string[] = []
+  const sent: { method: string; params: Record<string, unknown> }[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  page.on("websocket", (socket) => {
+    socket.on("framesent", ({ payload }) => {
+      const frame = JSON.parse(payload.toString())
+      if (frame.method?.startsWith("_caudra/task/") || frame.method === "_caudra/subagent/cancel") sent.push(frame)
+    })
+  })
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const modelLog = join(process.env.E2E_ARTIFACTS!, "model.jsonl")
+  const modelStart = (await readFile(modelLog, "utf8").catch(() => "")).length
+  const modelReached = (text: string) =>
+    expect.poll(async () => (await readFile(modelLog, "utf8").catch(() => "")).slice(modelStart).includes(JSON.stringify(text)), { timeout: 30_000 }).toBe(true)
+  const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
+  await page.getByTestId("cwd").fill(runtime.project)
+  await page.getByTestId("new-session").click()
+  await page.getByTestId("prompt").fill(CHILDREN_PROMPT)
+  await page.getByTestId("send").click()
+  const parentId = decodeURIComponent(new URL(page.url()).pathname.split("/").at(-1)!)
+  const first = delegationCard(page, { label: CHILD_A_LABEL })
+  const second = delegationCard(page, { label: CHILD_B_LABEL })
+  await modelReached(CHILD_A_WAIT)
+  await modelReached(CHILD_B_WAIT)
+  for (const card of [first, second]) {
+    await expect(card).toHaveAttribute("data-state", "working")
+    await expect(card.getByTestId("delegation-step")).toHaveCount(1)
+    await expect(card.getByTestId("clock")).toBeVisible()
+  }
+  await shoot(page, info, CHILD_SHOTS, "01-card-running", first)
+  await shoot(page, info, CHILD_SHOTS, "05-two-children")
+
+  if (!phone) await page.setViewportSize(SPLIT_VIEWPORT)
+  let view = await openConversation(first)
+  await expect(view).toHaveAttribute("data-mode", phone ? "sheet" : "split")
+  await expect(view).toContainText(CHILD_A_STARTED)
+  await expect(view).toContainText(CHILD_A_WAIT)
+  await expect(view).not.toContainText(CHILD_B_STARTED)
+  await shoot(page, info, CHILD_SHOTS, phone ? "08-phone-sheet" : "06-split")
+  if (!phone) {
+    await page.setViewportSize(IN_PLACE_VIEWPORT)
+    await expect(view).toHaveAttribute("data-mode", "inplace")
+    await expect(view.getByTestId("back-to-main")).toHaveText(BACK_TO_MAIN)
+    await shoot(page, info, CHILD_SHOTS, "07-in-place")
+  }
+  await expect(view.getByTestId("back-to-main").or(view.getByRole("button", { name: CLOSE_CONVERSATION, exact: true }))).toBeFocused()
+  await page.keyboard.press("Escape")
+  await expect(view).toHaveCount(0)
+  await expect(first.getByRole("button", { name: OPEN_CONVERSATION, exact: true })).toBeFocused()
+  if (!phone) {
+    await page.setViewportSize(SHORT_IN_PLACE_VIEWPORT)
+    const list = page.getByTestId("message-list")
+    await list.dispatchEvent("wheel", { deltaY: -1 })
+    await first.evaluate((element) => element.scrollIntoView({ block: "start" }))
+    const reading = await list.evaluate((element) => ({ top: element.scrollTop, belowEnd: element.scrollHeight - element.clientHeight - element.scrollTop }))
+    expect(reading.top).toBeGreaterThan(0)
+    expect(reading.belowEnd).toBeGreaterThan(0)
+    const covering = await openConversation(first)
+    await expect(covering).toHaveAttribute("data-mode", "inplace")
+    await closeConversation(covering)
+    expect(await list.evaluate((element) => element.scrollTop)).toBe(reading.top)
+    await page.setViewportSize(IN_PLACE_VIEWPORT)
+  }
+
+  await page.reload()
+  await expect(first).toHaveAttribute("data-state", "working")
+  await expect(second).toHaveAttribute("data-state", "working")
+  view = await openConversation(first)
+  await expect(view).toContainText(CHILD_A_STARTED)
+  expect(sent.some((frame) => frame.method === "_caudra/task/transcript" && frame.params.sessionId === parentId)).toBe(true)
+  await shoot(page, info, CHILD_SHOTS, "11-reloaded-mid-run")
+
+  await closeConversation(view)
+  view = await openConversation(second)
+  await view.getByRole("button", { name: STOP_CHILD, exact: true }).click()
+  await expect(view.getByTestId("child-state")).toHaveText(CHILD_STATES.stopped)
+  expect(sent.find((frame) => frame.method === "_caudra/subagent/cancel")?.params.sessionId).toBe(parentId)
+  await closeConversation(view)
+  await expect(second).toHaveAttribute("data-state", "stopped")
+  await shoot(page, info, CHILD_SHOTS, "04-stopped")
+  view = await openConversation(first)
+  const guide = view.getByRole("textbox", { name: GUIDE_FIELD, exact: true })
+  await guide.fill(CHILD_GUIDE)
+  await guide.press("Escape")
+  await expect(view).toBeVisible()
+  await expect(guide).toHaveValue(CHILD_GUIDE)
+  await shoot(page, info, CHILD_SHOTS, "09-child-composer")
+  await guide.press("Enter")
+  await expect(view.getByRole("status").filter({ hasText: GUIDANCE_SENT })).toBeVisible()
+  expect(sent.find((frame) => frame.method === "_caudra/task/guide")?.params.sessionId).toBe(parentId)
+  await closeConversation(view)
+  await expect(first).toHaveAttribute("data-standing", GUIDANCE_QUEUED)
+  await shoot(page, info, CHILD_SHOTS, "14-card-guidance-queued", first)
+  await request.post(`${runtime.modelOrigin}/release`)
+  await expect(first).toHaveAttribute("data-state", "completed")
+  view = await openConversation(first)
+  await expect(view).toContainText(CHILD_GUIDED_REPLY)
+  await expect(view.getByTestId("child-state")).toHaveText(CHILD_STATES.completed)
+  await closeConversation(view)
+  await expect(page.getByText(CHILDREN_REPLY, { exact: true })).toBeVisible()
+  await shoot(page, info, CHILD_SHOTS, "02-finished")
+  const ending = first.getByTestId("delegation-ending")
+  await ending.getByText(ENDINGS.result, { exact: true }).click()
+  await expect(ending).toContainText(CHILD_GUIDED_REPLY)
+  await shoot(page, info, CHILD_SHOTS, "16-card-result-open", first)
+  expect(await page.getByTestId("delegation-step").locator(".tool-target").allInnerTexts()).not.toContain("")
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+  expect(errors).toEqual([])
 })

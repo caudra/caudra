@@ -10,6 +10,8 @@ export interface CaudraMeta {
   promptId: string | null
   toolName: string | null
   subagentId: string | null
+  /** The assistant message a call's creation belongs to, where it says. */
+  messageId: string | null
 }
 
 function record(value: unknown): Json | null {
@@ -32,6 +34,7 @@ export function caudraMeta(meta: unknown): CaudraMeta {
     promptId: text(caudra?.promptId),
     toolName: text(caudra?.toolName),
     subagentId: text(caudra?.subagentId),
+    messageId: text(caudra?.messageId),
   }
 }
 
@@ -161,6 +164,13 @@ export interface SubagentReport {
   model?: string
   durationMs?: number
   toolCalls?: number
+  /** The session the child's conversation streams on, which a session whose
+   * children have sessions of their own names when the child starts. */
+  childSessionId?: string
+  /** The call that started the child: the parent's, or for a child of a child, its parent's. */
+  parentToolCallId?: string
+  prompt?: string
+  thinking?: string
 }
 
 export function subagentReport(params: unknown): SubagentReport | null {
@@ -182,8 +192,16 @@ export function subagentReport(params: unknown): SubagentReport | null {
   const model = text(report?.model)
   const durationMs = count(report?.durationMs)
   const toolCalls = count(report?.toolCalls ?? report?.toolCallCount)
+  const childSessionId = text(report?.childSessionId)
+  const parentToolCallId = text(report?.parentToolCallId)
+  const prompt = text(report?.prompt)
+  const thinking = text(report?.thinking)
   return {
     ...fields,
+    ...(childSessionId === null ? {} : { childSessionId }),
+    ...(parentToolCallId === null ? {} : { parentToolCallId }),
+    ...(prompt === null ? {} : { prompt }),
+    ...(thinking === null ? {} : { thinking }),
     ...(label === null ? {} : { label }),
     ...(promptId === null ? {} : { promptId }),
     ...(state === undefined ? {} : { state }),

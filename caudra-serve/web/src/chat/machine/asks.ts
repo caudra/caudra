@@ -5,6 +5,7 @@ import type { Ask, RequestId } from "@/chat/types"
 import { SELF_NODE } from "@/lib/node"
 import type { Msg } from "@/chat/machine/messages"
 import { deliverFrom, deliverSession, emit, live, without, type Ctx } from "@/chat/machine/ctx"
+import { childOf, deliverOwn } from "@/chat/machine/inbound"
 
 export function cancelAnswer(ask: Ask): AskAnswer {
   return ask.kind === "permission"
@@ -42,14 +43,16 @@ export function settle(ctx: Ctx, requestId: RequestId, answer: AskAnswer | null)
  * crossed the answer, is answered as cancelled unseen, which the agent drops
  * as late; so is one asked over a socket no longer open. */
 function askArrived(ctx: Ctx, msg: Extract<Msg, { type: "AskArrived" }>) {
-  const ask = { ...msg.ask, requestId: scopedRequestId(msg.key, msg.ask.requestId) }
+  const child = childOf(ctx, msg.sessionId)
+  const sessionId = child?.parent ?? msg.sessionId
+  const ask = { ...msg.ask, requestId: scopedRequestId(msg.key, msg.ask.requestId), ...(child === null ? {} : { childSessionId: msg.sessionId }) }
   const key = askKey(ask.requestId)
-  if (!live(ctx.m, msg.key, msg.channel) || ctx.m.settledAsks[msg.sessionId]?.[key]) {
+  if (!live(ctx.m, msg.key, msg.channel) || ctx.m.settledAsks[sessionId]?.[key]) {
     emit(ctx, { type: "AnswerAsk", requestId: ask.requestId, answer: cancelAnswer(ask) })
     return
   }
-  ctx.m.pendingAsks = { ...ctx.m.pendingAsks, [key]: { sessionId: msg.sessionId, ask } }
-  deliverFrom(ctx, msg.key, msg.sessionId, { type: "ask", ask })
+  ctx.m.pendingAsks = { ...ctx.m.pendingAsks, [key]: { sessionId, ask } }
+  deliverFrom(ctx, msg.key, sessionId, { type: "ask", ask })
 }
 
 export function handleAsk(ctx: Ctx, msg: Msg): boolean {
@@ -66,19 +69,20 @@ export function handleAsk(ctx: Ctx, msg: Msg): boolean {
       return true
     case "RequestRefused": {
       const requestId = scopedRequestId(msg.key, msg.requestId)
-      const settled = ctx.m.settledAsks[msg.sessionId]
-      if (settled?.[askKey(requestId)]) ctx.m.settledAsks = { ...ctx.m.settledAsks, [msg.sessionId]: without(settled, askKey(requestId)) }
-      deliverFrom(ctx, msg.key, msg.sessionId, { type: "ask-refused", requestId, message: msg.message })
+      const sessionId = childOf(ctx, msg.sessionId)?.parent ?? msg.sessionId
+      const settled = ctx.m.settledAsks[sessionId]
+      if (settled?.[askKey(requestId)]) ctx.m.settledAsks = { ...ctx.m.settledAsks, [sessionId]: without(settled, askKey(requestId)) }
+      deliverFrom(ctx, msg.key, sessionId, { type: "ask-refused", requestId, message: msg.message })
       return true
     }
     case "QuestionResolved": {
       const { sessionId, requestId, status, by } = msg.resolved
       if (ctx.m.answeredHere[requestId]) ctx.m.answeredHere = without(ctx.m.answeredHere, requestId)
-      else deliverFrom(ctx, msg.key, sessionId, { type: "notice", text: answeredText(status === "closed" ? null : by, "question") })
+      else deliverOwn(ctx, msg.key, sessionId, { type: "notice", text: answeredText(status === "closed" ? null : by, "question") })
       return true
     }
     case "PermissionResolved":
-      deliverFrom(ctx, msg.key, msg.resolved.sessionId, { type: "notice", text: answeredText(msg.resolved.by, "permission") })
+      deliverOwn(ctx, msg.key, msg.resolved.sessionId, { type: "notice", text: answeredText(msg.resolved.by, "permission") })
       return true
     default:
       return false

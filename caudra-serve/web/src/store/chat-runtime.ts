@@ -361,6 +361,27 @@ export function createChatRuntime(
       case "CancelTurn":
         void channels.get(effect.channel)?.cancel(effect.sessionId)
         return
+      case "ReadChildPage": {
+        const { key, channel, sessionId, subagentId, read } = effect
+        const held = { ...(read.snapshotId === undefined ? {} : { snapshotId: read.snapshotId }), have: read.have }
+        over(
+          channel,
+          (through) => through.taskTranscript(sessionId, subagentId, read.position, held),
+          (page) => ({ type: "ChildPageRead", key, channel, sessionId, subagentId, read, page }),
+          (error) => ({ type: "ChildPageFailed", key, channel, sessionId, subagentId, error })
+        )
+        return
+      }
+      case "ListTasks": {
+        const { key, channel, sessionId } = effect
+        over(
+          channel,
+          (through) => through.listTasks(sessionId),
+          (listed) => ({ type: "TasksListed", key, channel, sessionId, tasks: listed.tasks }),
+          () => ({ type: "TasksListed", key, channel, sessionId, tasks: [] })
+        )
+        return
+      }
       case "AnswerAsk": {
         const asked = resolvers.get(effect.requestId) ?? []
         resolvers.delete(effect.requestId)

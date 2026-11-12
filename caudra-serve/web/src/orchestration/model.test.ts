@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 
+import { pageTranscript } from "@/chat/children/reconcile"
+import { itemsOf } from "@/chat/reducer"
 import {
   taskGuideResultSchema,
   taskListResultSchema,
@@ -15,10 +17,8 @@ import {
   lineage,
   MAX_GUIDANCE_BYTES,
   taskAgent,
-  taskState,
-  transcriptSession
+  taskState
 } from "./model"
-import { itemsOf } from "@/chat/reducer"
 
 const fixture = (name: string) =>
   JSON.parse(
@@ -74,8 +74,8 @@ describe("orchestration projection of R9 fixtures", () => {
     ).toEqual({ limit, used, percent, remaining })
   })
   test("transcript refresh replaces generated IDs, not message text", () => {
-    const first = transcriptSession(page, 0)
-    const refreshed = transcriptSession(
+    const first = pageTranscript(page, 0)
+    const refreshed = pageTranscript(
       { ...page, updates: page.updates.map((update) => ({ ...update, messageId: "regenerated" })) },
       0
     )
@@ -84,12 +84,11 @@ describe("orchestration projection of R9 fixtures", () => {
       "Also cover the error path.",
       "Done."
     ])
-    expect(itemsOf(transcriptSession(page, 50))[0].key).not.toBe(itemsOf(first)[0].key)
-    expect(first.id).toBe(page.invocationId)
+    expect(itemsOf(pageTranscript(page, 50))[0].key).not.toBe(itemsOf(first)[0].key)
   })
   test("transcript preserves multiple chunks of one message and distinct messages", () => {
     const message = page.updates[1]
-    const result = transcriptSession(
+    const result = pageTranscript(
       { ...page, updates: [message, message, { ...message, messageId: "other" }] },
       0
     )

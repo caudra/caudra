@@ -2,6 +2,7 @@ import type { AvailableCommand, ContentBlock } from "@agentclientprotocol/sdk"
 
 import type { AskAnswer } from "@/acp/connection"
 import type { QueuedDelivery } from "@/acp/controls"
+import type { PageRead } from "@/chat/children/reconcile"
 import type { RequestId } from "@/chat/types"
 import type { ModelCatalog } from "@/composer/catalog"
 import type { NodeId } from "@/lib/node"
@@ -38,6 +39,8 @@ export type Effect =
   | (Over & { type: "CancelRun"; sessionId: string; runId: number | null })
   | (Over & { type: "CancelTurn"; sessionId: string })
   | { type: "AnswerAsk"; requestId: RequestId; answer: AskAnswer }
+  | (Over & { type: "ReadChildPage"; sessionId: string; subagentId: string; read: PageRead })
+  | (Over & { type: "ListTasks"; sessionId: string })
   | (Over & { type: "NewSession"; request: string; cwd: string; model?: string })
   | (Over & { type: "CloseSession"; request: string; sessionId: string })
   | (Over & { type: "SetOption"; request: string; sessionId: string; configId: string; value: string })

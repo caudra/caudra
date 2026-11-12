@@ -5,7 +5,9 @@ import { createRoot, type Root } from "react-dom/client"
 import type { AskAnswer } from "@/acp/connection"
 import { askAbout, attend } from "@/chat/attention"
 import { SHOWN_LINES } from "@/chat/budget"
-import { askedBy, askPosition, AttentionSeat, NEXT_ASK } from "@/chat/attention-seat"
+import { askedBy } from "@/chat/attention"
+import { askPosition, AttentionSeat, NEXT_ASK } from "@/chat/attention-seat"
+import { OPEN_CONVERSATION } from "@/chat/children/words"
 import type { Ask, RequestId, Subagent, ToolItem, Transcript } from "@/chat/types"
 import { runAt, sessionOf } from "@/test/transcript"
 
@@ -28,6 +30,14 @@ const edit: Ask = {
   options: [ALLOW, REJECT],
 }
 const question: Ask = { kind: "question", requestId: 3, nativeId: "q", message: "Which?", questions: [], source: null, subagentId: SUBAGENT.id }
+const CHILD_SESSION = `parent/${SUBAGENT.id}`
+const STREAMING_SUBAGENT = { ...SUBAGENT, childSessionId: CHILD_SESSION } as Subagent
+const NESTED_CHILD = "grandchild"
+
+/** A permission about a call the page never showed, which only its own copy of the call ties to the child `subagentId`. */
+function lateAsk(subagentId: string): Ask {
+  return { kind: "permission", requestId: 5, toolCall: { toolCallId: "elsewhere", title: "Run rm", _meta: { caudra: { subagentId } } }, options: [ALLOW, REJECT] }
+}
 
 const mounted: Root[] = []
 afterEach(() => {
@@ -36,18 +46,20 @@ afterEach(() => {
 })
 
 /** The seat over `asks` beside a composer holding a draft, and every answer it gave. */
-function seat(asks: Ask[], items: Transcript["entities"] = {}) {
+function seat(asks: Ask[], items: Transcript["entities"] = {}, subagents: Subagent[] = [SUBAGENT]) {
   const answers: [RequestId, AskAnswer][] = []
+  const opened: string[] = []
   const container = document.createElement("div")
   const composer = document.createElement("textarea")
   composer.value = COMPOSER_DRAFT
   document.body.append(composer, container)
   const root = createRoot(container)
   mounted.push(root)
-  act(() => root.render(<AttentionSeat asks={asks} subagents={[SUBAGENT]} items={items} answer={(id, answer) => void answers.push([id, answer])} />))
+  act(() => root.render(<AttentionSeat asks={asks} subagents={subagents} items={items} answer={(id, answer) => void answers.push([id, answer])} openChild={(id) => void opened.push(id)} />))
   const shown = () => container.querySelector<HTMLElement>("[data-shown=true]")!
   const press = (target: Element, key: string) => act(() => void target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true })))
-  return { container, composer, answers, shown, press }
+  const openLink = () => [...container.querySelectorAll<HTMLElement>("button")].find((button) => button.textContent === OPEN_CONVERSATION)
+  return { container, composer, answers, opened, shown, press, openLink }
 }
 
 describe("the attention seat", () => {
@@ -131,5 +143,36 @@ describe("the attention seat", () => {
 
     expect(seat([permission], { [call(SUBAGENT.id).key]: call(SUBAGENT.id) }).container.textContent).toContain(askedBy(SUBAGENT.label))
     expect(seat([permission], { [call(null).key]: call(null) }).container.textContent).not.toContain(askedBy(SUBAGENT.label))
+  })
+
+  test("names the child whose session an ask came on, and opens its conversation", () => {
+    const { container, opened, openLink } = seat([{ ...form, childSessionId: CHILD_SESSION }], {}, [STREAMING_SUBAGENT])
+
+    expect(container.textContent).toContain(askedBy(SUBAGENT.label))
+    act(() => openLink()!.click())
+
+    expect(opened).toEqual([SUBAGENT.id])
+  })
+
+  test("after a late attach, names the child from the ask's own copy of a call the page never showed", () => {
+    const { container, openLink } = seat([lateAsk(SUBAGENT.id)], {}, [STREAMING_SUBAGENT])
+
+    expect(container.textContent).toContain(askedBy(SUBAGENT.label))
+    expect(openLink()).toBeDefined()
+  })
+
+  test("a nested child's ask whose call names a child the page does not know still shows, with no one named and no link", () => {
+    const { container, shown, openLink } = seat([lateAsk(NESTED_CHILD)], {}, [STREAMING_SUBAGENT])
+
+    expect(shown().querySelector('[data-testid="permission-card"]')).not.toBeNull()
+    expect(container.querySelector(".attention-asker")).toBeNull()
+    expect(openLink()).toBeUndefined()
+  })
+
+  test("a child that streams no conversation of its own gets its name and no link", () => {
+    const { container, openLink } = seat([lateAsk(SUBAGENT.id)])
+
+    expect(container.textContent).toContain(askedBy(SUBAGENT.label))
+    expect(openLink()).toBeUndefined()
   })
 })

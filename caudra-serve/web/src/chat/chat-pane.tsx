@@ -8,6 +8,8 @@ import { TurnChanges, useTurnEndRefresh } from "@/changes/turn-changes"
 import { Composer } from "@/composer/composer"
 import { turnAnnouncement } from "@/chat/announce"
 import { AttentionSeat } from "@/chat/attention-seat"
+import { ChildView, useChildMode } from "@/chat/children/child-view"
+import { ParentContext, useParentSource } from "@/chat/children/source"
 import { CiteSelection } from "@/chat/cite"
 import { brief } from "@/chat/budget"
 import { InterruptedBanner } from "@/chat/interrupted-banner"
@@ -218,46 +220,71 @@ function Session({ session }: { session: ChatSession }) {
   )
   useTurnEndRefresh(session.id, lastPrompt(session.turns), running)
   const [controlsOpen, setControlsOpen] = useState(false)
+  const parent = useParentSource(session.id)
+  const openChild = useApp((state) => state.openChild)
+  const child = useApp((state) => state.openChildren[session.id] ?? null)
+  const [pane, setPane] = useState<HTMLDivElement | null>(null)
+  const mode = useChildMode(pane)
+  const seatInChild = child !== null && mode !== "split"
+  // A child shown over its parent keeps the parent mounted and inert beneath
+  // its opaque view, so the parent reads on from where it was once the child
+  // closes. Hiding the parent instead would leave its buttons unfocusable for
+  // a frame after, while their visibility transitions back.
+  const covered = child !== null && mode === "inplace"
+  const seat = (
+    <fieldset disabled={!writable} className="contents">
+      <AttentionSeat asks={session.asks} subagents={session.subagents} items={session.entities} answer={answer} openChild={(subagentId) => openChild(session.id, subagentId)} />
+    </fieldset>
+  )
+  const childView = child !== null && <ChildView key={child} sessionId={session.id} subagentId={child} mode={mode} ready={ready} seat={seatInChild ? seat : undefined} />
   return (
-    <div className="flex min-h-0 flex-1 flex-col" data-testid="chat" data-busy={running}>
-      <header className="chat-header border-b px-4 py-1">
-        <div className="@container flex flex-wrap items-center gap-x-3 gap-y-1">
-          <div className="flex min-w-0 flex-1 basis-40 items-center gap-2 @max-md:pointer-coarse:basis-full">
-            <SessionTitle id={session.id} title={session.title} cwd={session.cwd} />
-            <MachineChip node={session.node} sessionId={session.id} />
-            <p className="min-w-0 flex-1 basis-24 truncate font-mono text-xs text-muted-foreground" title={session.cwd ?? undefined} data-testid="session-cwd">
-              {session.cwd ?? (session.missing ? "Directory unknown" : "Looking up the session…")}
-            </p>
+    <ParentContext value={parent}>
+      <div ref={setPane} className="flex min-h-0 flex-1 flex-col" data-testid="chat" data-busy={running}>
+        <header className="chat-header border-b px-4 py-1">
+          <div className="@container flex flex-wrap items-center gap-x-3 gap-y-1">
+            <div className="flex min-w-0 flex-1 basis-40 items-center gap-2 @max-md:pointer-coarse:basis-full">
+              <SessionTitle id={session.id} title={session.title} cwd={session.cwd} />
+              <MachineChip node={session.node} sessionId={session.id} />
+              <p className="min-w-0 flex-1 basis-24 truncate font-mono text-xs text-muted-foreground" title={session.cwd ?? undefined} data-testid="session-cwd">
+                {session.cwd ?? (session.missing ? "Directory unknown" : "Looking up the session…")}
+              </p>
+            </div>
+            <SideQuestion sessionId={session.id} />
+            <SessionControls sessionId={session.id} open={() => setControlsOpen(true)} />
+            <OpenInTerminal session={session} />
           </div>
-          <SideQuestion sessionId={session.id} />
-          <SessionControls sessionId={session.id} open={() => setControlsOpen(true)} />
-          <OpenInTerminal session={session} />
+          <SideQuestionPanel sessionId={session.id} />
+          {controlsOpen && <SessionControlsPanel sessionId={session.id} close={() => setControlsOpen(false)} />}
+        </header>
+        <div className="relative flex min-h-0 flex-1">
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={covered} data-testid="parent-lane">
+            <ServicesContext value={services}>
+              <MessageList key={session.id} transcript={transcript} sessionId={session.id} running={running} turnFooter={turnFooter} />
+            </ServicesContext>
+            <div className="flex flex-col gap-2 px-4 empty:hidden">
+              {session.readiness === "held" && session.blockedBy !== null && (
+                <HeldBanner session={session} holder={session.blockedBy} />
+              )}
+              {session.readiness === "closed" && session.closedFor !== null && <ClosedBanner worktree={session.closedFor} />}
+              {session.interrupted !== null && <InterruptedBanner interrupted={session.interrupted} />}
+              {session.missing && <MissingSession />}
+              {session.catchingUp && (
+                <p className="text-xs text-muted-foreground" role="status" data-testid="catching-up">
+                  Catching up…
+                </p>
+              )}
+              {!seatInChild && seat}
+            </div>
+            <StatusStrip session={session} />
+            <Composer key={session.id} session={session} ready={ready} />
+          </div>
+          {mode !== "sheet" && childView}
         </div>
-        <SideQuestionPanel sessionId={session.id} />
-        {controlsOpen && <SessionControlsPanel sessionId={session.id} close={() => setControlsOpen(false)} />}
-      </header>
-      <ServicesContext value={services}><MessageList key={session.id} transcript={transcript} sessionId={session.id} running={running} turnFooter={turnFooter} /></ServicesContext>
-      <div className="flex flex-col gap-2 px-4 empty:hidden">
-        {session.readiness === "held" && session.blockedBy !== null && (
-          <HeldBanner session={session} holder={session.blockedBy} />
-        )}
-        {session.readiness === "closed" && session.closedFor !== null && <ClosedBanner worktree={session.closedFor} />}
-        {session.interrupted !== null && <InterruptedBanner interrupted={session.interrupted} />}
-        {session.missing && <MissingSession />}
-        {session.catchingUp && (
-          <p className="text-xs text-muted-foreground" role="status" data-testid="catching-up">
-            Catching up…
-          </p>
-        )}
-        <fieldset disabled={!writable} className="contents">
-          <AttentionSeat asks={session.asks} subagents={session.subagents} items={session.entities} answer={answer} />
-        </fieldset>
+        <TurnAnnouncer key={session.id} session={session} />
+        {mode === "sheet" && childView}
+        <CiteSelection sessionId={session.id} />
       </div>
-      <TurnAnnouncer key={session.id} session={session} />
-      <StatusStrip session={session} />
-      <Composer key={session.id} session={session} ready={ready} />
-      <CiteSelection sessionId={session.id} />
-    </div>
+    </ParentContext>
   )
 }
 

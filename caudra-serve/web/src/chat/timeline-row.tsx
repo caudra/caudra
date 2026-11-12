@@ -1,8 +1,10 @@
-import { CircleAlertIcon, HandIcon, InfoIcon, MessageCircleQuestionIcon, SquareIcon } from "lucide-react"
+import { CircleAlertIcon, EyeIcon, HandIcon, InfoIcon, MessageCircleQuestionIcon, SquareIcon } from "lucide-react"
 import { memo, useContext, useState } from "react"
 
 import { attend } from "@/chat/attention"
 import { brief } from "@/chat/budget"
+import { observationParts } from "@/chat/children/observation"
+import { VendorCard } from "@/chat/children/vendor/card"
 import { toolKey } from "@/chat/draft"
 import { CITE_PROMPT, CITE_REPLY } from "@/chat/cite-source"
 import type { TimelineRow } from "@/chat/timeline"
@@ -10,7 +12,7 @@ import { Markdown } from "@/chat/markdown"
 import { Thinking } from "@/chat/thinking"
 import { useStreaming } from "@/chat/streaming"
 import { BoundedText } from "@/chat/show-more"
-import { ChildControls, SubagentCard } from "@/chat/subagent-card"
+import { ChildControls } from "@/chat/subagent-card"
 import { OutputBody } from "@/chat/tools/bodies/output"
 import { WorkGroup } from "@/chat/tools/group"
 import { ToolRow } from "@/chat/tools/row"
@@ -86,12 +88,27 @@ const ThinkingRow = memo(function ThinkingRow({ id }: { id: string }) {
  * quietly. Never a live region: the turn announcer says a failure once, and
  * a row drawn again or replayed must not say it again. */
 export function NoticeRow({ item }: { item: NoticeItem }) {
+  if (item.observation) return <ObservationRow text={item.text} />
   const Icon = item.ended === "error" ? CircleAlertIcon : item.ended === "stopped" ? SquareIcon : InfoIcon
   return (
     <p className="chat-notice" data-testid="notice" data-ended={item.ended}>
       <Icon aria-hidden />
       <span className="min-w-0 flex-1 whitespace-pre-wrap">{item.text}</span>
     </p>
+  )
+}
+
+/** What a child's model was shown: a line that opens to the whole of it. */
+function ObservationRow({ text }: { text: string }) {
+  const { title, body } = observationParts(text)
+  return (
+    <details className="chat-notice chat-observation" data-testid="notice" data-observation>
+      <summary>
+        <EyeIcon aria-hidden />
+        <span className="min-w-0 flex-1 truncate">{title}</span>
+      </summary>
+      {body && <p className="whitespace-pre-wrap break-words">{body}</p>}
+    </details>
   )
 }
 
@@ -145,7 +162,7 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
         </div>
       )
     case "subagent":
-      return <SubagentCard subagent={item.subagent} />
+      return <VendorCard subagent={item.subagent} />
     case "task":
       return (
         <section

@@ -19,11 +19,13 @@ import {
   patchSession,
   relocated,
   sessionKey,
+  supports,
   without,
   type Ctx,
 } from "@/chat/machine/ctx"
 import { kick, NOT_CONNECTED, reconnectNode } from "@/chat/machine/links"
 import { routable } from "@/chat/machine/sockets"
+import { LIST_FEATURE } from "@/orchestration/model"
 
 /** How many pages of the server's session list a load looks through for
  * the session its address names. */
@@ -242,6 +244,7 @@ function loadAnswered(ctx: Ctx, restoration: Restoration, configOptions: Extract
   const working = workingDirectory(meta)
   if (working !== null) relocated(ctx, sessionId, working)
   emit(ctx, { type: "RefreshQueue", sessionId })
+  if (supports(ctx, sessionId, LIST_FEATURE)) emit(ctx, { type: "ListTasks", key: restoration.key, channel: restoration.channel, sessionId })
   const held = takeHeld(ctx, restoration)
   if (isCurrent(ctx, restoration)) {
     enqueue(ctx, sessionId, { type: "reset" })
@@ -417,6 +420,7 @@ function removeSession(ctx: Ctx, sessionId: string) {
   ctx.m.tooBig = without(ctx.m.tooBig, sessionId)
   ctx.m.settledAsks = without(ctx.m.settledAsks, sessionId)
   ctx.m.sessions = without(ctx.m.sessions, sessionId)
+  ctx.m.openChildren = without(ctx.m.openChildren, sessionId)
   if (ctx.m.activeSessionId === sessionId) ctx.m.activeSessionId = null
 }
 

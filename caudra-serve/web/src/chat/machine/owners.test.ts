@@ -1,8 +1,11 @@
+import type { SessionUpdate } from "@agentclientprotocol/sdk"
 import { expect, test } from "bun:test"
 
 import { emptySession } from "@/chat/reducer"
 import { SESSION_IN_USE } from "@/chat/machine/loads"
+import type { ChatModel } from "@/chat/machine/model"
 import {
+  ASKED,
   chatStory,
   DIR,
   effects,
@@ -19,10 +22,14 @@ import {
   message,
   model,
   opens,
+  permission,
   SECOND_INSTANCE,
+  SECOND_SESSION,
   SELF,
+  selfReady,
   SESSION,
   staysPut,
+  transcript,
   world,
   type ChatStep,
 } from "@/chat/machine/fixtures"
@@ -147,5 +154,83 @@ test("the first status snapshot routes a restored tab to its owner before nodes 
     model((current) => expect(Object.keys(current.links)).toEqual([LINKED_KEY])),
     ...linkedLoads(),
     onOwner
+  )
+})
+
+const CHILD = "find-the-callers"
+const CHILD_SESSION = `${SESSION}/${CHILD}`
+const FOUND = "Found one caller."
+
+/** What the instance at `key` says on `SESSION`'s child session, over its current socket. */
+function childSays(key: string, update: SessionUpdate = { sessionUpdate: "agent_message_chunk", content: { type: "text", text: FOUND }, messageId: "child-reply" }): ChatStep {
+  return (run) => message({ type: "ReceivedUpdate", key, channel: run.model.links[key]!.channel!, sessionId: CHILD_SESSION, update })(run)
+}
+
+function childAsks(key: string): ChatStep {
+  const ask = { ...permission(), toolCall: { toolCallId: "child-read", title: "Run native tool guarded_mock", _meta: { caudra: { subagentId: CHILD } } } }
+  return (run) => message({ type: "AskArrived", key, channel: run.model.links[key]!.channel!, sessionId: CHILD_SESSION, ask })(run)
+}
+
+const flushed: ChatStep[] = [effects.ignore("ScheduleFlush"), message({ type: "FlushDue" })]
+
+/** `SESSION` shown on the linked owner and `SECOND_SESSION` on the server's own node, both loaded. */
+function twoOwners(): ChatStep[] {
+  return [
+    ...selfReady(SECOND_SESSION),
+    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null, node: LINKED, instance: INSTANCE } }),
+    effects.expect("WriteRoute", { sessionId: SESSION }),
+    ...linkedLoads(),
+    onOwner,
+  ]
+}
+
+function childText(current: ChatModel): string | undefined {
+  const reply = current.sessions[SESSION]?.childConversations[CHILD]?.shown.entities["agent:child-reply"]
+  return reply?.type === "message" ? reply.text : undefined
+}
+
+test("a child session's frames reach its parent's conversation for that child, from the parent's owner alone", () => {
+  chatStory(
+    given({}, LINKED_LISTING),
+    ...twoOwners(),
+    childSays(SELF),
+    childSays(LINKED_KEY),
+    ...flushed,
+    effects.none(),
+    model((current) => {
+      expect(childText(current)).toBe(FOUND)
+      expect(current.sessions[CHILD_SESSION]).toBeUndefined()
+      expect(current.sessions[SECOND_SESSION]!.childConversations).toEqual({})
+    })
+  )
+})
+
+test("a child's ask waits in its parent's seat, named for the child, and not in the parent's timeline", () => {
+  chatStory(
+    given({}, LINKED_LISTING),
+    ...twoOwners(),
+    childAsks(LINKED_KEY),
+    effects.ignore("ScheduleFlush"),
+    model((current) => {
+      const parent = current.sessions[SESSION]!
+      expect(parent.asks).toEqual([expect.objectContaining({ requestId: `${LINKED_KEY}:${ASKED}`, childSessionId: CHILD_SESSION })])
+      expect(transcript(current)).toEqual([])
+      expect(current.pendingAsks[`${LINKED_KEY}:${ASKED}`]?.sessionId).toBe(SESSION)
+    })
+  )
+})
+
+test("a child first heard of while its parent loads is read from its saved pages once the load is in", () => {
+  chatStory(
+    given({}, LINKED_LISTING),
+    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null, node: LINKED, instance: INSTANCE } }),
+    effects.expect("WriteRoute", { sessionId: SESSION }),
+    ...linkedLoading(),
+    (run) => message({ type: "ReceivedSubagent", key: LINKED_KEY, channel: run.model.links[LINKED_KEY]!.channel!, report: { sessionId: SESSION, subagentId: CHILD, childSessionId: CHILD_SESSION, parentToolCallId: "first-child" } })(run),
+    effects.ignore("Held"),
+    loads(SESSION),
+    effects.ignore(...LOAD_SIDE_EFFECTS),
+    effects.expect("ReadChildPage", { key: LINKED_KEY, sessionId: SESSION, subagentId: CHILD, read: { position: "end", have: [] } }),
+    model((current) => expect(current.sessions[SESSION]!.delegations).toEqual({ "first-child": CHILD }))
   )
 })

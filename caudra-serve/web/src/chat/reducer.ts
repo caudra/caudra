@@ -7,7 +7,7 @@ import { applyTool, callFields, defined, draftOf, markOpen, mint, notice, put, s
 import { addUsage, lastKey, lastTurn, NO_TURNS, NO_USAGE, transcriptKeys, turnKeys, turnsBefore, turnUsage, type UsageTotals } from "@/chat/turns"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { mediaKey, promptMedia, type MediaItem } from "@/media/model"
-import type { ChatEvent, ChatItem, ChatSession, MessageItem, Role, Transcript } from "@/chat/types"
+import type { ChatEvent, ChatItem, ChatSession, MessageItem, Role, Subagent, Transcript } from "@/chat/types"
 
 export const STOPPED_TEXT = "Stopped."
 export const UNSHOWN_TEXT = "Part of this turn was too long to show in the browser."
@@ -21,6 +21,10 @@ const CHUNK_ROLES = {
 } as const satisfies Record<string, Role>
 
 export const EMPTY_TRANSCRIPT: Transcript = { entities: {}, turns: NO_TURNS, children: {}, openCalls: [], revision: 0 }
+
+export function guidanceQueuedText(label: string): string {
+  return `Guidance queued for ${label}.`
+}
 
 export function emptySession(id: string, cwd: string | null, node: NodeId = SELF_NODE): ChatSession {
   return {
@@ -45,6 +49,9 @@ export function emptySession(id: string, cwd: string | null, node: NodeId = SELF
     asks: [],
     subagents: [],
     usage: null,
+    childConversations: {},
+    delegations: {},
+    childTier: null,
   }
 }
 
@@ -250,10 +257,18 @@ function structured(draft: Draft, notification: StructuredNotification) {
       }
       return
     }
-    case "task_guidance_queued":
-      put(draft, { type: "notice", key: `guidance:${event.task_id}:${event.id}`, text: `Guidance queued for ${event.task_id}.` })
+    case "task_guidance_queued": {
+      const label = draft.session.subagents.find((row) => row.id === event.task_id)?.label || event.task_id
+      put(draft, { type: "notice", key: `guidance:${event.task_id}:${event.id}`, text: guidanceQueuedText(label) })
       return
+    }
   }
+}
+
+/** A child that ended, with nothing left that waits on it running. */
+function settledChild(row: Subagent): Subagent {
+  const { stopping: _stopping, queuedGuidance: _queued, ...settled } = row
+  return settled
 }
 
 /** The runs of thinking the stored message `messageId` holds, found in the latest turn that has any. */
@@ -375,7 +390,7 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
     }
     case "ask":
       session.asks = [...session.asks.filter((ask) => ask.requestId !== event.ask.requestId), event.ask]
-      put(draft, { type: "ask", key: `ask:${event.ask.requestId}`, ask: event.ask, settled: false })
+      if (event.ask.childSessionId === undefined) put(draft, { type: "ask", key: `ask:${event.ask.requestId}`, ask: event.ask, settled: false })
       return
     case "ask-settled": {
       session.asks = session.asks.filter((ask) => ask.requestId !== event.requestId)
@@ -394,20 +409,24 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
     case "subagent": {
       const { report } = event
       const known = session.subagents.find((row) => row.id === report.subagentId)
-      const row = {
-        ...known,
+      const row: Subagent = {
+        ...(report.state === undefined || report.state === "working" ? known : known && settledChild(known)),
         id: report.subagentId,
         label: report.label ?? known?.label ?? report.subagentId,
         state: report.state ?? known?.state ?? "working",
         tokens: report.tokens ?? known?.tokens ?? null,
         activity: report.activity ?? known?.activity ?? null,
         error: report.error ?? known?.error ?? null,
-        ...defined({ output: report.output, model: report.model, durationMs: report.durationMs, toolCalls: report.toolCalls, promptId: report.promptId }),
+        ...defined({
+          output: report.output, model: report.model, durationMs: report.durationMs, toolCalls: report.toolCalls, promptId: report.promptId,
+          childSessionId: report.childSessionId, parentToolCallId: report.parentToolCallId, prompt: report.prompt, thinking: report.thinking,
+          startedAt: known?.startedAt ?? (draft.now === null ? undefined : draft.now - (report.durationMs ?? 0)),
+        }),
       }
       session.subagents = known
         ? session.subagents.map((existing) => (existing === known ? row : existing))
         : [...session.subagents, row]
-      put(draft, { type: "subagent", key: `subagent:${row.id}`, subagent: row })
+      if (row.childSessionId === undefined) put(draft, { type: "subagent", key: `subagent:${row.id}`, subagent: row })
       if (row.state !== "working") {
         unsettle(draft, (subagentId) => subagentId === row.id)
       }

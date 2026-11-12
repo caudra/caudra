@@ -1,4 +1,29 @@
-import { expect, type Locator, type Page } from "@playwright/test"
+import { expect, type Locator, type Page, type TestInfo } from "@playwright/test"
+import { join } from "node:path"
+
+import { CLOSE_CONVERSATION, OPEN_CONVERSATION } from "../src/chat/children/words"
+
+/** The delegation card of a child, found by its id, or by its label where a spec cannot know the id. */
+export function delegationCard(page: Page, child: { id: string } | { label: string }): Locator {
+  const cards = page.getByTestId("delegation-card")
+  if ("id" in child) return cards.and(page.locator(`[data-child="${child.id}"]`))
+  return cards.filter({ has: page.locator(".delegation-label").getByText(child.label, { exact: true }) })
+}
+
+/** Opens the conversation of the child `card` stands for, wherever the page shows it. */
+export async function openConversation(card: Locator): Promise<Locator> {
+  const child = await card.getAttribute("data-child")
+  await card.getByRole("button", { name: OPEN_CONVERSATION, exact: true }).click()
+  const view = card.page().locator(`[data-testid="child-view"][data-child="${child}"]`)
+  await expect(view).toBeVisible()
+  return view
+}
+
+/** Back to the parent alone, from a conversation in any of its places. */
+export async function closeConversation(view: Locator) {
+  await view.getByTestId("back-to-main").or(view.getByRole("button", { name: CLOSE_CONVERSATION, exact: true })).click()
+  await expect(view).toHaveCount(0)
+}
 
 /** Scrolls the timeline toward its start until `row` is drawn: it draws only
  * the rows near its view. The wheel lets go of the end first, as a reader's would. */
@@ -42,4 +67,16 @@ export async function lastTurnMenu(page: Page): Promise<Locator> {
 export async function backToLatest(page: Page) {
   if ((await page.getByTestId("timeline").getAttribute("data-follow")) === "released")
     await page.getByRole("button", { name: /^Jump to latest/ }).click()
+}
+
+/** Saves the page, or only `part` of it, as it stands, light then dark, under `folder` of the run's
+ * artifacts, the pointer out of the way. */
+export async function shoot(page: Page, info: TestInfo, folder: string, name: string, part?: Locator) {
+  await page.mouse.move(0, 0)
+  for (const scheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme: scheme })
+    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+    await (part ?? page).screenshot({ path: join(process.env.E2E_ARTIFACTS!, folder, `${info.project.name}-${scheme}-${name}.png`), animations: "disabled" })
+  }
+  await page.emulateMedia({ colorScheme: "light" })
 }

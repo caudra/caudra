@@ -38,6 +38,8 @@ export interface ChatView {
   nodeChats: Record<string, NodeChat>
   orchestrationRevision: Record<string, number>
   taskTranscriptSaves: Record<string, Record<string, TranscriptSaved>>
+  /** The child conversation each session shows beside or over its own, by session id. */
+  openChildren: Record<string, string>
 }
 
 /** What the rest of the page holds that the chat reads but never changes. */
@@ -159,6 +161,7 @@ export function initialView(): ChatView {
     nodeChats: {},
     orchestrationRevision: {},
     taskTranscriptSaves: {},
+    openChildren: {},
   }
 }
 
@@ -195,6 +198,7 @@ export function viewOf(state: ChatView): ChatView {
     nodeChats: state.nodeChats,
     orchestrationRevision: state.orchestrationRevision,
     taskTranscriptSaves: state.taskTranscriptSaves,
+    openChildren: state.openChildren,
   }
 }
 
@@ -211,6 +215,7 @@ export function changedView(previous: ChatView, next: ChatView): Partial<ChatVie
   note("nodeChats")
   note("orchestrationRevision")
   note("taskTranscriptSaves")
+  note("openChildren")
   return changed
 }
 

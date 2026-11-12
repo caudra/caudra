@@ -3,6 +3,8 @@ export interface ScriptedTurn {
   text?: string
   thinking?: string
   tool?: { name: string; arguments: Record<string, unknown> }
+  /** Calls made together in one response, in place of `tool`. */
+  tools?: { name: string; arguments: Record<string, unknown> }[]
 }
 
 export interface Scenario {
@@ -43,6 +45,19 @@ export const ORCHESTRATION_LATEST = "The child saved its latest checkpoint."
 export const ORCHESTRATION_WAIT = "The child is waiting for browser guidance."
 export const ORCHESTRATION_PAGE_MESSAGES = 50
 const ORCHESTRATION_CHECKPOINTS = 28
+export const CHILDREN_PROMPT = "Start two children for the browser child-session check."
+export const CHILDREN_REPLY = "Both children reported back."
+export const CHILD_A_PROMPT = "Find the callers for the browser child-session check."
+export const CHILD_A_LABEL = "Find the callers"
+export const CHILD_A_STARTED = "The first child read the fixture."
+export const CHILD_A_WAIT = "The first child waits for guidance."
+export const CHILD_B_PROMPT = "Map the callees for the browser child-session check."
+export const CHILD_B_LABEL = "Map the callees"
+export const CHILD_B_STARTED = "The second child searched the fixture."
+export const CHILD_B_WAIT = "The second child waits to be stopped."
+export const CHILD_GUIDE = "Ask the reader which callers matter."
+export const CHILD_GUIDED_REPLY = "The first child kept the direct callers."
+const childTask = (description: string, prompt: string) => ({ name: "task", arguments: { description, prompt, background: false, model: "scripted/scripted" } })
 export const TIMELINE_REPLY = "The structured timeline check is complete.\n\n```typescript\nconst answer = 42\n```\n\nThe value is $6 \\times 7 = 42$, and \\(a^2+b^2=c^2\\).\n\n\\[\n\\sum_{k=1}^{n} k = \\frac{n(n+1)}{2}\n\\]\n\n```mermaid\nflowchart LR\n  Read --> Patch --> Verify\n  classDef done fill:#2e7d32\n  class Verify done\n```"
 export const MOBILE_PROMPT = "Exercise the phone layout fixtures."
 export const MOBILE_REPLY_START = "The phone layout fixtures are ready."
@@ -138,6 +153,24 @@ export const SCENARIOS: Scenario[] = [{
     { text: ORCHESTRATION_REPLACED, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
     { text: ORCHESTRATION_REPLACE_WAIT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
   ] },
+  { prompt: CHILDREN_PROMPT, turns: [
+    { text: "Starting both children.", tools: [childTask(CHILD_A_LABEL, CHILD_A_PROMPT), childTask(CHILD_B_LABEL, CHILD_B_PROMPT)] },
+    { text: CHILDREN_REPLY },
+  ] },
+  { prompt: CHILD_A_PROMPT, turns: [
+    { text: CHILD_A_STARTED, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+    { text: CHILD_A_WAIT, hold: true, tool: { name: "file_grep", arguments: { pattern: "Hello", include: "fixture.txt" } } },
+    { text: "The first child finished without guidance." },
+  ] },
+  { prompt: CHILD_B_PROMPT, turns: [
+    { text: CHILD_B_STARTED, tool: { name: "file_glob", arguments: { pattern: "*.txt" } } },
+    { text: CHILD_B_WAIT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+    { text: "The second child finished without a stop." },
+  ] },
+  { prompt: CHILD_GUIDE, turns: [
+    { tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+    { text: CHILD_GUIDED_REPLY },
+  ] },
   { prompt: IMAGE_PROMPT, turns: [{ text: IMAGE_REPLY }] },
   { prompt: PREVIEWS_PROMPT, turns: [
     ...Object.entries({ "preview.csv": PREVIEW_CSV, "preview.svg": PREVIEW_SVG, "preview.md": PREVIEW_MARKDOWN, "preview.wav": previewWav().toString("latin1") })
@@ -207,6 +240,7 @@ function text(message: Message) {
 export function scriptedModel(record: (entry: unknown) => void) {
   const held = new Set<() => void>()
   const retried = new Set<string>()
+  let requests = 0
   return Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -244,13 +278,15 @@ export function scriptedModel(record: (entry: unknown) => void) {
             held.add(release)
             request.signal.addEventListener("abort", release, { once: true })
           })
-          if (turn.tool) {
-            send({ tool_calls: [{ index: 0, id: `fixture-${promptIndex}-${completedTools}`, type: "function", function: { name: turn.tool.name, arguments: "" } }] })
-            const args = JSON.stringify(turn.tool.arguments)
+          const calls = turn.tools ?? (turn.tool ? [turn.tool] : [])
+          const order = ++requests
+          for (const [index, call] of calls.entries()) {
+            send({ tool_calls: [{ index, id: `fixture-${order}-${index}`, type: "function", function: { name: call.name, arguments: "" } }] })
+            const args = JSON.stringify(call.arguments)
             const middle = Math.floor(args.length / 2)
-            for (const part of [args.slice(0, middle), args.slice(middle)]) send({ tool_calls: [{ index: 0, function: { arguments: part } }] })
+            for (const part of [args.slice(0, middle), args.slice(middle)]) send({ tool_calls: [{ index, function: { arguments: part } }] })
           }
-          send({}, turn.tool ? "tool_calls" : "stop")
+          send({}, calls.length > 0 ? "tool_calls" : "stop")
           controller.enqueue(encoder.encode("data: [DONE]\n\n"))
           controller.close()
         },

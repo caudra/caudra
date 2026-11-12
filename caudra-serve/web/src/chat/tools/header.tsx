@@ -33,9 +33,10 @@ const STATE_ICONS: Partial<Record<Execution, LucideIcon>> = {
 
 /** A call's state in a slot that never changes width, named for screen
  * readers. A finished call that went wrong draws a warning, never a check,
- * and one the response left behind a dash, never a cross. */
-export function StateSlot({ execution, label, problem = false, abandoned = false }: { execution: Execution; label: string; problem?: boolean; abandoned?: boolean }) {
-  const Icon = abandoned ? MinusIcon : problem ? TriangleAlertIcon : STATE_ICONS[execution]
+ * and one the response left behind a dash, never a cross. `icon` draws in
+ * place of the state's own glyph. */
+export function StateSlot({ execution, label, problem = false, abandoned = false, icon }: { execution: Execution; label: string; problem?: boolean; abandoned?: boolean; icon?: LucideIcon }) {
+  const Icon = abandoned ? MinusIcon : problem ? TriangleAlertIcon : (icon ?? STATE_ICONS[execution])
   return (
     <span className="tool-state" role="img" aria-label={label} data-execution={execution} data-problem={problem || undefined} data-abandoned={abandoned || undefined}>
       {Icon ? <Icon aria-hidden /> : <span className="tool-spinner" aria-hidden />}
@@ -46,7 +47,7 @@ export function StateSlot({ execution, label, problem = false, abandoned = false
 /** Why a call stands where it does. Only what follows its first word
  * ellipsizes, so a line too short for all of it still says how the call went
  * ("Finished, th…"), with the whole text in `title`. */
-function Qualifier({ text, hidden }: { text: string; hidden: boolean }) {
+export function Qualifier({ text, hidden }: { text: string; hidden: boolean }) {
   const space = text.indexOf(" ")
   const lead = space < 0 ? text.length : space
   return (

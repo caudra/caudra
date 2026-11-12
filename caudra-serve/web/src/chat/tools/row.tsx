@@ -1,7 +1,10 @@
 import { memo, useContext, useMemo } from "react"
 
-import { askAbout, attend } from "@/chat/attention"
+import { askAbout, attend, attendCall } from "@/chat/attention"
 import { isOpen } from "@/chat/calls"
+import { DelegationCard } from "@/chat/children/delegation-card"
+import { useDelegated } from "@/chat/children/source"
+import { useVendorChild, VendorCard } from "@/chat/children/vendor/card"
 import { toolCiteLabel } from "@/chat/cite-source"
 import { OpenFull } from "@/chat/file-link"
 import { endsTimeline } from "@/chat/timeline"
@@ -58,7 +61,11 @@ export const ToolView = memo(function ToolView({ item }: { item: ToolItem }) {
         onToggle={() => setOpen(!open)}
         action={
           call.execution === "awaitingApproval" ? (
-            <Button type="button" size="xs" variant="outline" className="tool-action" onClick={() => attend(askAbout(transcript.get(), item.id))}>
+            <Button type="button" size="xs" variant="outline" className="tool-action" onClick={() => {
+                const requestId = askAbout(transcript.get(), item.id)
+                if (requestId === undefined) attendCall(item.id)
+                else attend(requestId)
+              }}>
               {REVIEW_APPROVAL}
             </Button>
           ) : (
@@ -76,13 +83,17 @@ export const ToolView = memo(function ToolView({ item }: { item: ToolItem }) {
   )
 })
 
-/** The call `id` names in the transcript around it, with the documents it made. */
+/** The call `id` names in the transcript around it, or the card of the child
+ * it started, with the documents it made. A Vendor child's card goes under the call. */
 export const ToolRow = memo(function ToolRow({ id }: { id: string }) {
   const item = useShownItem(id)
+  const delegated = useDelegated(item)
+  const vendorChild = useVendorChild(delegated)
   if (item?.type !== "tool") return null
   return (
     <>
-      <ToolView item={item} />
+      {delegated === undefined || vendorChild !== undefined ? <ToolView item={item} /> : <DelegationCard subagentId={delegated} />}
+      {vendorChild && <VendorCard subagent={vendorChild} />}
       {documentMedia(item.call.structured?.documents).map((document) => (
         <MediaRow key={mediaKey(document)} item={document} />
       ))}

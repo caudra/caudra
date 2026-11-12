@@ -6,6 +6,9 @@ import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import { sessionFeatures, useApp } from "@/store"
 
+/** The features each of which shows one of the task controls. */
+export const TASK_CONTROL_FEATURES: readonly string[] = [BTW_TASKS_FEATURE, LIVE_SWITCH_FEATURE, RETRY_NOW_FEATURE]
+
 /** The native controls that target one task: a side question about it, its
  * model and effort, and its retry wait, each where the session lists it. */
 export function TaskControls({ sessionId, taskId, ready }: { sessionId: string; taskId: string; ready: boolean }) {

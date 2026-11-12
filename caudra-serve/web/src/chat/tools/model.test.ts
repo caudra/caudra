@@ -123,6 +123,64 @@ describe("a call's header", () => {
     expect(headerOf(shell({ title: "", rawInput: undefined, execution: "running" }, { card: SHELL_CARD, preview })).target).toBe(COMMAND)
   })
 
+  test.each<[string, Record<string, unknown>, string]>([
+    ["file_read", { filePath: "fixture.txt" }, "fixture.txt"],
+    ["file_grep", { pattern: "useDelegated", path: "src" }, "useDelegated"],
+    ["file_glob", { pattern: "**/*.ts" }, "**/*.ts"],
+    ["file_index", { path: "src/chat" }, "src/chat"],
+    ["source_code_refs", { symbol: "useDelegated", path: "src" }, "useDelegated"],
+    ["source_code_context", { task: "where a child is linked", path: "src" }, "where a child is linked"],
+    ["websearch", { query: "ratatui", path: "ignored" }, "ratatui"],
+    ["webfetch", { url: "https://example.com", path: "ignored" }, "https://example.com"],
+  ])("a replayed %s call titled only by its tool names what its arguments name", (toolName, rawInput, target) => {
+    expect(headerOf(shell({ title: toolName, toolName, rawInput }, { card: READ_CARD })).target).toBe(target)
+  })
+
+  test("the server's preview names the target before the arguments do", () => {
+    const preview = { preview: "src/main.rs", size: null, body: null, roster: null, todos: null, patch: null, delegations: [], complete: true }
+
+    expect(headerOf(shell({ title: "", toolName: "file_read", rawInput: { filePath: "/abs/src/main.rs", command: COMMAND } }, { card: READ_CARD, preview })).target).toBe("src/main.rs")
+  })
+
+  test.each<[string, string]>([
+    ["the tool's whole name", "guarded_mock"],
+    ["a word of the tool's name", "mock"],
+  ])("a title that is %s is never the target", (_name, title) => {
+    const parts = headerOf(shell({ title, toolName: "guarded_mock", rawInput: {} }, { card: { ...READ_CARD, label: "guarded_mock", family: null, verbs: null } }))
+
+    expect(parts.target).toBe("")
+  })
+
+  test("a title that is a word of the tool's name gives way to what the arguments name", () => {
+    const card = { ...READ_CARD, label: "guarded_mock", family: null, verbs: null }
+
+    expect(headerOf(shell({ title: "mock", toolName: "guarded_mock", rawInput: { path: "src" } }, { card })).target).toBe("src")
+  })
+
+  test.each<[string, Record<string, unknown>, string]>([
+    ["file_grep", { pattern: "grep" }, "grep"],
+    ["file_grep", { pattern: "file" }, "file"],
+    ["source_code_refs", { symbol: "source" }, "source"],
+    ["source_code_refs", { symbol: "code" }, "code"],
+    ["source_code_refs", { symbol: "refs" }, "refs"],
+    ["file_read", { filePath: "read" }, "read"],
+    ["shell", { command: "shell" }, "shell"],
+  ])("a %s call whose argument reads like a word of the tool's name keeps it as its target", (toolName, rawInput, target) => {
+    expect(headerOf(shell({ title: toolName, toolName, rawInput }, { card: READ_CARD })).target).toBe(target)
+  })
+
+  test("a preview that reads like a word of the tool's name stays the target", () => {
+    const preview = { preview: "read", size: null, body: null, roster: null, todos: null, patch: null, delegations: [], complete: true }
+
+    expect(headerOf(shell({ title: "", toolName: "file_read", rawInput: {} }, { card: READ_CARD, preview })).target).toBe("read")
+  })
+
+  test("a target left after the verb that only names the tool is no target", () => {
+    const card = { ...READ_CARD, label: "Ran", family: null, verbs: null }
+
+    expect(headerOf(shell({ title: "Ran mock", toolName: "guarded_mock", rawInput: {} }, { card })).target).toBe("")
+  })
+
   test.each<[string, Execution, string]>([
     ["code", "succeeded", "Ran code"],
     ["code", "running", "Running code"],

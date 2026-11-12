@@ -1,7 +1,5 @@
-import type { SessionUpdate } from "@agentclientprotocol/sdk"
 import type { z } from "zod"
 
-import { emptySession, reduce } from "@/chat/reducer"
 import type { Subagent } from "@/chat/types"
 import type {
   taskGuideResultSchema,
@@ -23,6 +21,11 @@ export const TRANSCRIPT_FEATURE = "task/transcript"
 export const TRANSCRIPT_TAIL_FEATURE = "task/transcript/tail"
 export const TRANSCRIPT_PAGE_MESSAGES = 50
 export const MAX_GUIDANCE_BYTES = 128 * 1024
+export const GUIDE_FIELD = "Guide subagent"
+export const GUIDANCE_SENT = "Guidance queued for the next step."
+export const SEND_GUIDANCE = "Send guidance"
+export const REPLACE = "Replace…"
+export const REPLACE_CURRENT = "Replace current turn"
 export const ACTIVE_STATES = new Set(["queued", "running"])
 const SETTLED_STATES: Partial<Record<Subagent["state"], string>> = {
   completed: "completed",
@@ -77,7 +80,10 @@ export function taskAgent(task: Task, agents: readonly Subagent[]): Subagent | u
   return agents.find((agent) => agent.id === task.task_id || agent.id === task.invocation_id)
 }
 
-export function guidanceReason(task: Task): string | null {
+/** What guidance needs to know of the task it steers. */
+export type GuideTarget = Pick<Task, "task_id" | "kind" | "state">
+
+export function guidanceReason(task: GuideTarget): string | null {
   if (task.kind !== "agent") return "Only subagents accept guidance."
   if (task.state === "cancelling") return "This subagent is stopping."
   if (!ACTIVE_STATES.has(task.state)) return "This subagent has finished."
@@ -150,23 +156,6 @@ export function agentBudget(workflow: Workflow) {
     percent: limit > 0 ? Math.min(100, (used / limit) * 100) : 0,
     remaining: Math.max(0, limit - used)
   }
-}
-
-export function transcriptSession(page: TranscriptPage, cursor: number) {
-  const ids = new Map<string, string>()
-  const updates = page.updates.map((update) => {
-    if (typeof update.messageId !== "string") return update as SessionUpdate
-    let id = ids.get(update.messageId)
-    if (!id) {
-      id = `${cursor}:${ids.size}`
-      ids.set(update.messageId, id)
-    }
-    return { ...update, messageId: id } as SessionUpdate
-  })
-  return reduce(
-    emptySession(page.invocationId, null),
-    updates.map((update) => ({ type: "update", update }))
-  )
 }
 
 export function elapsed(task: Task, now = Date.now()): string {

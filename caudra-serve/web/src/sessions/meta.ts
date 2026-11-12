@@ -22,6 +22,8 @@ export const SESSION_FORK_BEFORE = "_caudra/session/fork"
 export const TASK_GUIDE = "_caudra/task/guide"
 export const TASK_LIST = "_caudra/task/list"
 export const TASK_TRANSCRIPT = "_caudra/task/transcript"
+export const MAX_HAVE_IDS = 256
+export const MAX_HAVE_ID_BYTES = 256
 
 /** The extensions `initialize` names to a client that negotiated
  * `caudra/structuredOutput`. A server that names none predates them all. */
@@ -119,7 +121,7 @@ export const sessionSearchSchema = z.strictObject({
 /** `agentCapabilities._meta.caudra` of the `initialize` answer. `features`
  * keeps names this build does not know, for a newer server. */
 export const agentExtensionsSchema = z.strictObject({
-  steering: z.boolean(), childWork: z.boolean(), features: z.array(z.string()).optional(),
+  steering: z.boolean(), childWork: z.boolean(), childSessions: z.boolean().optional(), features: z.array(z.string()).optional(),
 })
 
 /** `_caudra/models/list` and `_caudra/models/changed`, where a model the user
@@ -221,23 +223,35 @@ export const taskListResultSchema = z.strictObject({
 })
 /** `cursor` is the first message the page shows; the start when both it
  * and `from` are absent. `from: "end"` reads the page holding the newest
- * message instead, and never comes with a cursor. */
+ * message instead, and never comes with a cursor. A child session's request
+ * also names the snapshot its held pages belong to, and the ids it holds
+ * live and found on no page. */
 export const taskTranscriptSchema = z.strictObject({
   sessionId: z.string(), taskId: z.string(), cursor: count.optional(), from: z.literal("end").optional(),
+  snapshotId: z.string().optional(), have: z.array(z.string()).max(MAX_HAVE_IDS).optional(),
 }).refine((request) => request.cursor === undefined || request.from === undefined, "name a cursor or read from the end, not both")
 /** A page of a task's transcript as `session/update`s, as a load replays a
  * conversation, of the `total` messages saved. `nextCursor` is null on the
- * last page and `prevCursor` on the first. */
+ * last page and `prevCursor` on the first. A session whose children have
+ * sessions of their own also says which snapshot the page belongs to, the
+ * span of message indexes it covers, which of `have` the snapshot holds and
+ * which calls in it settled, and whether the task ended or its transcript
+ * was thrown away. */
 export const taskTranscriptResultSchema = z.strictObject({
   taskId: z.string(), invocationId: z.string(),
   updates: z.array(z.looseObject({ sessionUpdate: z.string() })), nextCursor: count.nullable(),
   prevCursor: count.nullable().optional(), total: count.optional(),
+  snapshotId: z.string().nullable().optional(), snapshotChanged: z.boolean().optional(), stableIds: z.boolean().optional(),
+  start: count.optional(), end: count.optional(), saved: z.array(z.string()).optional(), settled: z.array(z.string()).optional(),
+  finished: z.boolean().optional(), dropped: z.boolean().optional(),
 })
 /** The `_caudra/event` every structured connection hears when a running
- * task's transcript saved, at most once a second per invocation. */
+ * task's transcript saved, at most once a second per invocation. A child
+ * session's save names its snapshot, and whether the history was rewritten. */
 export const taskTranscriptSavedSchema = z.strictObject({
   sessionId: z.string(), runId: z.null(),
   event: z.strictObject({
     type: z.literal("task_transcript_saved"), taskId: z.string(), invocationId: z.string(), messages: count,
+    snapshotId: z.string().nullable().optional(), rewritten: z.boolean().optional(),
   }),
 })

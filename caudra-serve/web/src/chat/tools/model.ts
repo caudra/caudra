@@ -85,11 +85,24 @@ const CARD_OUTPUTS: ReadonlySet<string> = new Set(["Diff", "Patch", "WriteCode",
 const REPORT_FAMILY = "report_to_parent"
 /** What a search that found nothing answers with, as `caudra-agent` spells it. */
 const NO_FILES_FOUND = "No files found"
+/** The arguments that name what a call works on, which a replayed call, titled only by its tool, still carries. */
+const TARGET_ARGUMENTS = ["symbol", "task", "filePath", "pattern", "query", "url", "path"] as const
+const NAME_PARTS = /[_.\-\s]+/
+
+function inputOf(rawInput: unknown): Record<string, unknown> | null {
+  return typeof rawInput === "object" && rawInput !== null ? (rawInput as Record<string, unknown>) : null
+}
 
 /** The shell command a call runs, from its input. */
 export function commandOf(rawInput: unknown): string | null {
-  const input = typeof rawInput === "object" && rawInput !== null ? (rawInput as Record<string, unknown>) : null
+  const input = inputOf(rawInput)
   return typeof input?.command === "string" ? input.command : null
+}
+
+function argumentTarget(rawInput: unknown): string | null {
+  const input = inputOf(rawInput)
+  const named = TARGET_ARGUMENTS.map((key) => input?.[key]).find((value) => typeof value === "string" && value !== "")
+  return typeof named === "string" ? named : null
 }
 
 function settledOutput(call: ToolCallState): ToolOutput | null {
@@ -129,13 +142,23 @@ function previewTarget(call: ToolCallState): string | null {
   return preview && !("deferred" in preview) ? preview.preview : null
 }
 
-/** What the call works on: its title, or the command, else what its preview
- * named, when the title only names the tool or repeats the verb. */
+/** Whether `text` only names the tool, whole or by some of its words, as a
+ * replay titles `guarded_mock` "mock". */
+function namesTool(text: string, toolName: string | null): boolean {
+  if (toolName === null || text === "") return false
+  const toolWords = toolName.toLowerCase().split(NAME_PARTS)
+  return text.toLowerCase().split(NAME_PARTS).every((word) => toolWords.includes(word))
+}
+
+/** What the call works on: its title after the verb, else what the server's
+ * preview, the command, or its arguments named, when the title only names
+ * the tool or repeats the verb. Only the title is checked for naming the
+ * tool: an argument that reads like the tool's name is still its target. */
 function targetOf(call: ToolCallState, verb: string): string {
   const { title, toolName } = call
-  const named = title === "" || title === toolName || title === call.structured?.card?.label || title === verb
-  const text = named ? (commandOf(call.rawInput) ?? previewTarget(call) ?? "") : title.startsWith(`${verb} `) ? title.slice(verb.length + 1) : title
-  return brief(text.trim())
+  const titled = (title.startsWith(`${verb} `) ? title.slice(verb.length + 1) : title).trim()
+  const named = titled === "" || title === verb || title === call.structured?.card?.label || namesTool(titled, toolName)
+  return brief(named ? (previewTarget(call) ?? commandOf(call.rawInput) ?? argumentTarget(call.rawInput) ?? "").trim() : titled)
 }
 
 /** How a command that went wrong exited, as its header says it. */

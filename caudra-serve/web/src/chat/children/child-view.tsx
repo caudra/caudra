@@ -1,0 +1,248 @@
+import { ChevronLeftIcon, XIcon } from "lucide-react"
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ElementType, type ReactNode, type RefObject } from "react"
+
+import { MessageList } from "@/chat/message-list"
+import { Qualifier } from "@/chat/tools/header"
+import { ServicesContext, type ChatServices } from "@/chat/transcript"
+import type { Subagent } from "@/chat/types"
+import { Button } from "@/components/ui/button"
+import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
+import { TASK_CONTROL_FEATURES, TaskControls } from "@/controls/task-controls"
+import { useSmallScreen } from "@/hooks/use-mobile"
+import { Guide } from "@/orchestration/guide"
+import type { GuideTarget } from "@/orchestration/model"
+import { sessionFeatures, useApp } from "@/store"
+
+import { ChildFacts, ChildTime, ChildUsage, OPENS_CHILD, StandingIcons } from "./delegation-card"
+import { earlierThan } from "./reconcile"
+import { childTranscript, ParentContext, useParent, useStanding, useSubagent } from "./source"
+import { BACK_TO_MAIN, CLOSE_CONVERSATION, conversationLabel, LOAD_EARLIER, LOADING_EARLIER, STOP_CHILD, STOP_FAILED, STOPPING_CHILD, TASK_CONTROLS } from "./words"
+
+/** How wide the pane must be to show a child's conversation beside its parent's. */
+export const SPLIT_MIN_PX = 1100
+const ESCAPE = "Escape"
+/** What answers Escape itself, so it never also closes the child's conversation. */
+const OWNS_ESCAPE = '[role="menu"], [role="listbox"], [role="dialog"], [role="search"], [data-radix-popper-content-wrapper]'
+/** The pane the conversation shows in, whose Escape closes one shown over its parent. */
+const CHAT_PANE = '[data-testid="chat"]'
+const CLOSES_VIEW = "data-closes-child"
+const SHEET = '[data-mode="sheet"]'
+const CHILD_VIEW = '[data-testid="child-view"]'
+
+/** Beside the parent where the pane is wide, over it where it is not, and
+ * the whole screen on a phone. */
+export type ChildMode = "split" | "inplace" | "sheet"
+
+/** Where a child's conversation shows in the pane `pane`, as wide as it is now. */
+export function useChildMode(pane: HTMLElement | null): ChildMode {
+  const phone = useSmallScreen()
+  const [wide, setWide] = useState(false)
+  useLayoutEffect(() => {
+    if (pane === null) return
+    const observer = new ResizeObserver(([entry]) => setWide(entry.contentRect.width >= SPLIT_MIN_PX))
+    observer.observe(pane)
+    return () => observer.disconnect()
+  }, [pane])
+  return phone ? "sheet" : wide ? "split" : "inplace"
+}
+
+/** Guidance for a running child, the way to stop it, and the controls that
+ * target it where the session has any. A refused guide says so and keeps its
+ * text; nothing else is sent. The controls fold above the field, so the
+ * buttons end the composer level with the parent's. */
+export function ChildComposer({ sessionId, subagent, ready }: { sessionId: string; subagent: Subagent; ready: boolean }) {
+  const stopChild = useApp((state) => state.stopChild)
+  const controls = useApp((state) => sessionFeatures(state, sessionId).some((feature) => TASK_CONTROL_FEATURES.includes(feature)))
+  const [error, setError] = useState<string | null>(null)
+  const stopping = subagent.stopping === true
+  const target: GuideTarget = { task_id: subagent.id, kind: "agent", state: stopping ? "cancelling" : "running" }
+  const stop = () => {
+    setError(null)
+    stopChild(sessionId, subagent.id, "subagent").catch((failure: unknown) => setError(failure instanceof Error ? failure.message : STOP_FAILED))
+  }
+  return (
+    <div className="child-composer" data-testid="child-composer">
+      {controls && (
+        <details className="child-controls">
+          <summary>{TASK_CONTROLS}</summary>
+          <TaskControls sessionId={sessionId} taskId={subagent.id} ready={ready} />
+        </details>
+      )}
+      <Guide
+        compact
+        sessionId={sessionId}
+        task={target}
+        disabled={!ready}
+        actions={
+          <Button type="button" variant="outline" className="min-h-11" disabled={!ready || stopping} onClick={stop}>
+            {stopping ? STOPPING_CHILD : STOP_CHILD}
+          </Button>
+        }
+      />
+      {error && (
+        <p role="alert" className="text-sm text-destructive">
+          {error}
+        </p>
+      )}
+    </div>
+  )
+}
+
+function focusClose(view: HTMLElement | null) {
+  view?.querySelector<HTMLElement>(`[${CLOSES_VIEW}]`)?.focus()
+}
+
+/** Moves focus to the view's own close button as it opens, and back to what
+ * opened it as it closes, unless the reader moved focus elsewhere meanwhile
+ * or another conversation took it. The opener may have gone or been hidden
+ * by the list, so the card's own visible opener stands in for it. Focus goes
+ * back once the commit is done, when the parent lane is no longer inert. The
+ * sheet mounts its content later, so it focuses its close button itself. */
+function useFocusHandoff(view: RefObject<HTMLElement | null>, subagentId: string) {
+  useLayoutEffect(() => {
+    const active = document.activeElement
+    const opener = active instanceof HTMLElement && active !== document.body && active.closest(CHILD_VIEW) === null ? active : null
+    focusClose(view.current)
+    return () => {
+      const focused = document.activeElement
+      if (focused !== null && focused !== document.body && focused.closest(CHILD_VIEW) === null) return
+      queueMicrotask(() => {
+        if (document.activeElement?.closest(CHILD_VIEW)) return
+        const openers = document.querySelectorAll<HTMLElement>(`[${OPENS_CHILD}="${CSS.escape(subagentId)}"]`)
+        const target = [opener, ...openers].find((candidate) => candidate?.isConnected && candidate.checkVisibility({ visibilityProperty: true }))
+        target?.focus()
+      })
+    }
+  }, [view, subagentId])
+}
+
+/** A field holding a draft, which Escape leaves alone, as the main composer does. */
+function holdsDraft(target: Element | null): boolean {
+  return (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) && target.value !== ""
+}
+
+/** Whether Escape on `target` closes the view `view` shown as `mode`: from
+ * anywhere in its pane while it covers its parent, and only from inside it
+ * while it sits beside. Something that answers Escape itself, or a field
+ * holding a draft, keeps it. */
+export function escapeCloses(target: Element | null, view: HTMLElement | null, mode: Exclude<ChildMode, "sheet">): boolean {
+  if (target?.closest(OWNS_ESCAPE) || holdsDraft(target)) return false
+  if (mode === "split") return view?.contains(target) === true
+  return target === document.body || view?.closest(CHAT_PANE)?.contains(target) === true
+}
+
+/** Whether the sheet stays open on the Escape its dialog heard from `target`:
+ * something inside it answers Escape, or a field in it holds a draft. */
+export function sheetKeepsEscape(target: Element | null): boolean {
+  const owner = target?.closest(OWNS_ESCAPE) ?? null
+  return (owner !== null && !owner.matches(SHEET)) || holdsDraft(target)
+}
+
+/** Closes the view on an Escape that `escapeCloses` lets through. The sheet's dialog answers its own. */
+function useEscapeCloses(view: RefObject<HTMLElement | null>, mode: ChildMode, close: () => void) {
+  useEffect(() => {
+    if (mode === "sheet") return
+    const closes = (event: KeyboardEvent) => {
+      if (event.key !== ESCAPE || event.defaultPrevented || event.isComposing) return
+      if (escapeCloses(event.target instanceof Element ? event.target : null, view.current, mode)) close()
+    }
+    document.addEventListener("keydown", closes)
+    return () => document.removeEventListener("keydown", closes)
+  }, [view, mode, close])
+}
+
+/** The conversation of the child `subagentId` of `sessionId`, as its own
+ * list, with its composer, and `seat` where the parent's seat cannot show.
+ * On a phone it is a dialog over the page, which keeps focus inside it. */
+export function ChildView({ sessionId, subagentId, mode, ready, seat }: { sessionId: string; subagentId: string; mode: ChildMode; ready: boolean; seat?: ReactNode }) {
+  const parent = useContext(ParentContext)!
+  const subagent = useSubagent(subagentId)
+  const standing = useStanding(subagentId)
+  const earlier = useParent((session) => {
+    const conversation = session?.childConversations[subagentId]
+    return conversation === undefined ? null : earlierThan(conversation)
+  })
+  const loadingEarlier = useParent((session) => session?.childConversations[subagentId]?.history.reading?.earlier === true)
+  const openChild = useApp((state) => state.openChild)
+  const readEarlier = useApp((state) => state.readEarlier)
+  const outputPage = useApp((state) => state.outputPage)
+  const childSessionId = subagent?.childSessionId ?? `${sessionId}/${subagentId}`
+  const transcript = useMemo(() => childTranscript(parent, subagentId), [parent, subagentId])
+  const services = useMemo<ChatServices>(
+    () => ({ sessionId: childSessionId, outputPage: (id, handle, offset) => outputPage(childSessionId, id, handle, offset) }),
+    [childSessionId, outputPage]
+  )
+  const view = useRef<HTMLDivElement>(null)
+  const close = useCallback(() => openChild(sessionId, null), [openChild, sessionId])
+  const sheet = mode === "sheet"
+  useFocusHandoff(view, subagentId)
+  useEscapeCloses(view, mode, close)
+  const label = subagent?.label || subagentId
+  const Title: ElementType = sheet ? SheetTitle : "h2"
+  const body = (
+    <>
+      <header className="child-head">
+        {mode === "split" ? (
+          <Button type="button" variant="ghost" size="icon-sm" aria-label={CLOSE_CONVERSATION} title={CLOSE_CONVERSATION} onClick={close} {...{ [CLOSES_VIEW]: true }}>
+            <XIcon />
+          </Button>
+        ) : (
+          <Button type="button" variant="ghost" size="sm" className="min-h-11 md:min-h-8" onClick={close} data-testid="back-to-main" {...{ [CLOSES_VIEW]: true }}>
+            <ChevronLeftIcon />
+            {BACK_TO_MAIN}
+          </Button>
+        )}
+        <span className="child-name tool-header" data-tone={standing.tone ?? undefined}>
+          <StandingIcons standing={standing} />
+          <Title className="delegation-label" title={label}>{label}</Title>
+          <span data-testid="child-state" className="contents">
+            <Qualifier text={standing.word} hidden />
+          </span>
+          {subagent && <ChildTime subagent={subagent} />}
+        </span>
+        {subagent && <ChildFacts subagent={subagent} />}
+        {subagent && <ChildUsage subagent={subagent} />}
+      </header>
+      {earlier !== null && (
+        <div className="child-bar">
+          <Button type="button" variant="outline" size="sm" className="self-center" disabled={loadingEarlier} onClick={() => readEarlier(sessionId, subagentId)}>
+            {loadingEarlier ? LOADING_EARLIER : LOAD_EARLIER}
+          </Button>
+        </div>
+      )}
+      <ServicesContext value={services}>
+        <MessageList key={childSessionId} transcript={transcript} sessionId={childSessionId} running={subagent?.state === "working"} />
+      </ServicesContext>
+      {seat !== undefined && <div className="child-bar">{seat}</div>}
+      {subagent?.state === "working" && <ChildComposer sessionId={sessionId} subagent={subagent} ready={ready} />}
+    </>
+  )
+  const marks = { "data-mode": mode, "data-testid": "child-view", "data-child": subagentId }
+  if (sheet) {
+    return (
+      <Sheet open onOpenChange={(open) => open || close()}>
+        <SheetContent
+          ref={view}
+          side="bottom"
+          showCloseButton={false}
+          aria-describedby={undefined}
+          className="child-view"
+          onOpenAutoFocus={(event) => {
+            event.preventDefault()
+            focusClose(view.current)
+          }}
+          onCloseAutoFocus={(event) => event.preventDefault()}
+          onEscapeKeyDown={(event) => sheetKeepsEscape(event.target instanceof Element ? event.target : null) && event.preventDefault()}
+          {...marks}
+        >
+          {body}
+        </SheetContent>
+      </Sheet>
+    )
+  }
+  return (
+    <section ref={view} className="child-view" role="region" aria-label={conversationLabel(label)} {...marks}>
+      {body}
+    </section>
+  )
+}

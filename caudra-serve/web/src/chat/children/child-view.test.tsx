@@ -1,0 +1,192 @@
+import { afterEach, describe, expect, test } from "bun:test"
+import { act } from "react"
+import { createRoot, type Root } from "react-dom/client"
+
+import { BTW_TASKS_FEATURE } from "@/acp/controls"
+import type { Subagent } from "@/chat/types"
+import { REPLACE, REPLACE_CURRENT, SEND_GUIDANCE } from "@/orchestration/model"
+import { createAppStore, StoreContext, type AppStore } from "@/store"
+
+import { ChildComposer, escapeCloses, sheetKeepsEscape, type ChildMode } from "./child-view"
+import { STOP_CHILD, STOP_FAILED, TASK_CONTROLS } from "./words"
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+const PARENT = "parent"
+const GUIDANCE = "Look in src/chat first."
+const REFUSED = "The subagent already finished."
+const CHILD: Subagent = { id: "find-the-callers", label: "Find the callers", state: "working", tokens: null, activity: null, error: null, childSessionId: `${PARENT}/find-the-callers` }
+
+type Guided = [sessionId: string, taskId: string, text: string, interrupt: boolean]
+
+const mounted: Root[] = []
+afterEach(() => {
+  for (const root of mounted.splice(0)) act(() => root.unmount())
+  document.body.replaceChildren()
+})
+
+function storeWith(stopped: () => Promise<void>, guided: () => Promise<{ guidance: "queued" | "interrupted" }>, features: string[]) {
+  const store: AppStore = createAppStore({
+    fetch: () => new Promise(() => undefined),
+    storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: queueMicrotask,
+    newPromptId: () => "prompt",
+    setTimeout: () => () => undefined,
+  })
+  const stops: string[][] = []
+  const guides: Guided[] = []
+  store.setState({
+    sessionControls: { [PARENT]: { features } },
+    stopChild: (...args: string[]) => {
+      stops.push(args)
+      return stopped()
+    },
+    guideTask: (...args: Guided) => {
+      guides.push(args)
+      return guided()
+    },
+  } as never)
+  return { store, stops, guides }
+}
+
+function composer(stopped: () => Promise<void>, guided: () => Promise<{ guidance: "queued" | "interrupted" }> = () => Promise.reject(new Error(REFUSED)), features: string[] = []) {
+  const { store, stops, guides } = storeWith(stopped, guided, features)
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  mounted.push(root)
+  act(() =>
+    root.render(
+      <StoreContext value={store}>
+        <ChildComposer sessionId={PARENT} subagent={CHILD} ready />
+      </StoreContext>,
+    ),
+  )
+  const button = (name: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find((found) => found.textContent === name)!
+  const field = container.querySelector("textarea")!
+  const type = (text: string) =>
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, text)
+      field.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+  const alert = () => container.querySelector('[role="alert"]')?.textContent ?? null
+  const controls = () => container.querySelector("summary")?.textContent ?? null
+  return { button, field, type, alert, controls, stops, guides }
+}
+
+/** A chat pane with a parent lane and a child's conversation, each holding a button and a field. */
+function pane() {
+  const chat = document.createElement("div")
+  chat.dataset.testid = "chat"
+  chat.innerHTML = `<div data-lane><button></button><textarea></textarea></div><section><button></button><textarea></textarea><div role="menu"><button></button></div></section>`
+  document.body.append(chat)
+  const [lane, view] = [chat.querySelector<HTMLElement>("[data-lane]")!, chat.querySelector("section")!]
+  return { lane, view }
+}
+
+function drafted(field: HTMLTextAreaElement): HTMLTextAreaElement {
+  field.value = GUIDANCE
+  return field
+}
+
+type Place = "body" | "parent button" | "child button" | "child menu" | "empty child field" | "child draft" | "parent draft"
+
+function placeOf(place: Place, { lane, view }: ReturnType<typeof pane>): Element {
+  switch (place) {
+    case "body":
+      return document.body
+    case "parent button":
+      return lane.querySelector("button")!
+    case "child button":
+      return view.querySelector("button")!
+    case "child menu":
+      return view.querySelector('[role="menu"] button')!
+    case "empty child field":
+      return view.querySelector("textarea")!
+    case "child draft":
+      return drafted(view.querySelector("textarea")!)
+    case "parent draft":
+      return drafted(lane.querySelector("textarea")!)
+  }
+}
+
+describe("a child's composer", () => {
+  test("stops the child on its parent's session, and a refused stop says so and sends nothing else", async () => {
+    const { button, alert, stops, guides } = composer(() => Promise.reject(new Error(REFUSED)))
+
+    await act(async () => button(STOP_CHILD).click())
+
+    expect(stops).toEqual([[PARENT, CHILD.id, "subagent"]])
+    expect(alert()).toBe(REFUSED)
+    expect(guides).toEqual([])
+    expect(button(STOP_CHILD).disabled).toBe(false)
+  })
+
+  test("a stop refused without a reason still says it failed", async () => {
+    const { button, alert } = composer(() => Promise.reject("gone"))
+
+    await act(async () => button(STOP_CHILD).click())
+
+    expect(alert()).toBe(STOP_FAILED)
+  })
+
+  test("refused guidance keeps its text and is sent once, as asked", async () => {
+    const { button, field, type, alert, guides } = composer(() => Promise.resolve())
+    type(GUIDANCE)
+
+    await act(async () => button(SEND_GUIDANCE).click())
+
+    expect(guides).toEqual([[PARENT, CHILD.id, GUIDANCE, false]])
+    expect(alert()).toBe(REFUSED)
+    expect(field.value).toBe(GUIDANCE)
+  })
+
+  test("a refused replacement never falls back to queued guidance", async () => {
+    const { button, type, alert, guides } = composer(() => Promise.resolve())
+    type(GUIDANCE)
+
+    act(() => button(REPLACE).click())
+    await act(async () => button(REPLACE_CURRENT).click())
+
+    expect(guides).toEqual([[PARENT, CHILD.id, GUIDANCE, true]])
+    expect(alert()).toBe(REFUSED)
+  })
+
+  test.each<[string, string[], string | null]>([
+    ["none of their features", [], null],
+    ["one of their features", [BTW_TASKS_FEATURE], TASK_CONTROLS],
+  ])("a session with %s shows more controls only then", (_name, features, summary) => {
+    expect(composer(() => Promise.resolve(), undefined, features).controls()).toBe(summary)
+  })
+})
+
+describe("Escape in a child's conversation", () => {
+  test.each<[Exclude<ChildMode, "sheet">, Place, boolean]>([
+    ["split", "child button", true],
+    ["split", "empty child field", true],
+    ["split", "body", false],
+    ["split", "parent button", false],
+    ["split", "child menu", false],
+    ["split", "child draft", false],
+    ["inplace", "body", true],
+    ["inplace", "child button", true],
+    ["inplace", "child menu", false],
+    ["inplace", "child draft", false],
+    ["inplace", "parent draft", false],
+  ])("shown %s, from the %s, closes it: %p", (mode, place, closes) => {
+    const shown = pane()
+
+    expect(escapeCloses(placeOf(place, shown), shown.view, mode)).toBe(closes)
+  })
+
+  test.each<[Place, boolean]>([
+    ["child button", false],
+    ["empty child field", false],
+    ["child menu", true],
+    ["child draft", true],
+  ])("the sheet, from the %s, stays open: %p", (place, keeps) => {
+    expect(sheetKeepsEscape(placeOf(place, pane()))).toBe(keeps)
+  })
+})

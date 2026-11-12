@@ -1,3 +1,4 @@
+import { childReads, reduceChildren } from "@/chat/children/session"
 import { reduce } from "@/chat/reducer"
 import type { ChatEvent, ChatSession } from "@/chat/types"
 import type { Effect } from "@/chat/machine/effects"
@@ -6,7 +7,7 @@ import { NO_NODE_CHAT, type ChatConnection, type ChatModel, type EventList, type
 import { sessionFeatures } from "@/chat/machine/selectors"
 import { SELF_NODE } from "@/lib/node"
 import { instanceKey, sessionTarget, type InstanceTarget } from "@/nodes/routing"
-import type { TranscriptSaved } from "@/orchestration/model"
+import { LIST_FEATURE, type TranscriptSaved } from "@/orchestration/model"
 
 /** One update in progress: `m` is a fresh shallow copy of the model, whose
  * fields handlers replace, never change in place. */
@@ -153,6 +154,34 @@ function changesTasks(event: ChatEvent): boolean {
   }
 }
 
+/** Starts the page reads the session's children need, over the session's open socket. */
+function readChildren(ctx: Ctx, session: ChatSession): ChatSession {
+  const key = sessionKey(ctx.m, session.id)
+  const channel = openChannel(ctx.m, key)
+  if (channel === null) return session
+  const { session: reading, reads } = childReads(session)
+  for (const { subagentId, read } of reads) emit(ctx, { type: "ReadChildPage", key, channel, sessionId: session.id, subagentId, read })
+  return reading
+}
+
+function ended(session: ChatSession, subagentId: string): boolean {
+  return session.subagents.some((row) => row.id === subagentId && row.state !== "working")
+}
+
+/** Whether a report among `events` ended a child of the session. Only the
+ * task list says a child ended blocked or what it reported, and the server
+ * sends a child's end only once the list says how it ended. */
+function endsChild(before: ChatSession, after: ChatSession, events: readonly ChatEvent[]): boolean {
+  return events.some((event) => event.type === "subagent" && !ended(before, event.report.subagentId) && ended(after, event.report.subagentId))
+}
+
+/** Reads the session's task list over its open socket, where the server lists tasks. */
+function listTasks(ctx: Ctx, sessionId: string) {
+  const key = sessionKey(ctx.m, sessionId)
+  const channel = openChannel(ctx.m, key)
+  if (channel !== null && supports(ctx, sessionId, LIST_FEATURE)) emit(ctx, { type: "ListTasks", key, channel, sessionId })
+}
+
 /** Applies what was queued, each session's events in one pass. */
 export function flush(ctx: Ctx) {
   const queued = ctx.m.queued
@@ -171,7 +200,9 @@ export function flush(ctx: Ctx) {
     const session = sessions[sessionId]
     if (!session) continue
     const events = reversed.reverse()
-    sessions[sessionId] = reduce(session, events, ctx.now)
+    const next = readChildren(ctx, reduceChildren(reduce(session, events, ctx.now), events, ctx.now, session.readiness === "ready"))
+    sessions[sessionId] = next
+    if (session.readiness === "ready" && endsChild(session, next, events)) listTasks(ctx, sessionId)
     for (const event of events) {
       const saved = transcriptSave(event)
       if (!saved) continue

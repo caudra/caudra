@@ -197,7 +197,8 @@ export const outputPageSchema = z.strictObject({
 const tokenUsage = z.strictObject({ input_tokens: count, output_tokens: count, cache_creation_input_tokens: count, cache_read_input_tokens: count })
 const decisionAnchor = z.union([z.strictObject({ history: count }), z.strictObject({ tool: z.string() })])
 const pendingDecision = z.strictObject({ feature: z.string(), anchor: decisionAnchor, cause: z.string().optional(), details: strings.optional(), phase: z.enum(["queued", "retrying"]).optional() })
-const queueItem = z.strictObject({ id: count, text: z.string() })
+/** `message_id` names the user message a consumed item became, where it became one. */
+const queueItem = z.strictObject({ id: count, message_id: z.string().nullable().optional(), text: z.string() })
 export const structuredEventSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("shellOutput"), toolCallId: z.string(), tail: z.string(), bytes: count }),
   z.strictObject({ type: z.literal("turnUsage"), usage: tokenUsage, costUsd: z.number().nullable(), model: z.string(), provider: z.string() }),
@@ -210,7 +211,13 @@ export const structuredEventSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("compacting") }), z.strictObject({ type: z.literal("compaction_done") }), z.strictObject({ type: z.literal("queue_drained") }),
   queueItem.extend({ type: z.literal("queue_item_consumed") }), z.strictObject({ type: z.literal("queue_batch_consumed"), items: z.array(queueItem) }),
   z.strictObject({ type: z.literal("task_guidance_queued"), task_id: z.string(), id: count, text: z.string(), interrupt: z.boolean(), superseded: count.nullable() }),
-  z.strictObject({ type: z.literal("task_transcript_saved"), taskId: z.string(), invocationId: z.string(), messages: count }),
+  z.strictObject({ type: z.literal("task_transcript_saved"), taskId: z.string(), invocationId: z.string(), messages: count, snapshotId: z.string().nullable().optional(), rewritten: z.boolean().optional() }),
+  z.strictObject({ type: z.literal("stream_reset"), messageId: z.string() }),
+  z.strictObject({
+    type: z.literal("injected"), text: z.string(),
+    task_event: json.optional(), peer_event: json.optional(), automation_event: json.optional(), autopilot_event: json.optional(),
+  }),
+  z.strictObject({ type: z.literal("tool_pending"), id: z.string(), name: z.string() }),
   z.strictObject({ type: z.literal("batch_progress"), id: z.string(), index: count, entry: batchEntrySchema }),
   z.strictObject({ type: z.literal("code_progress"), id: z.string(), index: count, call: codeCallSchema }),
 ])

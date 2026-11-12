@@ -1,8 +1,24 @@
 import { controllerOf } from "@/acp/controls"
+import { splitChildSession } from "@/chat/children/session"
 import { UNSHOWN_TEXT } from "@/chat/reducer"
+import type { ChatEvent } from "@/chat/types"
 import { SELF_NODE } from "@/lib/node"
 import type { Msg } from "@/chat/machine/messages"
-import { changeNodeChat, deliverFrom, emit, type Ctx } from "@/chat/machine/ctx"
+import { changeNodeChat, deliverFrom, deliverSession, emit, type Ctx } from "@/chat/machine/ctx"
+
+/** The shown session a child session belongs to, and the child, or null for a session of its own. */
+export function childOf(ctx: Ctx, sessionId: string): { parent: string; subagentId: string } | null {
+  const split = splitChildSession(sessionId)
+  return split !== null && ctx.m.sessions[split.parent] !== undefined ? split : null
+}
+
+/** Delivers what a socket heard about a session; a child session's frames
+ * go to its parent, from the parent's owner alone. */
+export function deliverOwn(ctx: Ctx, key: string, sessionId: string, event: ChatEvent) {
+  const child = childOf(ctx, sessionId)
+  if (child === null) deliverFrom(ctx, key, sessionId, event)
+  else deliverFrom(ctx, key, child.parent, { type: "child", subagentId: child.subagentId, event })
+}
 
 export function handleInbound(ctx: Ctx, msg: Msg): boolean {
   switch (msg.type) {
@@ -15,11 +31,11 @@ export function handleInbound(ctx: Ctx, msg: Msg): boolean {
       if (update.sessionUpdate === "user_message_chunk" && update.messageId && controller && !ctx.m.sent[update.messageId]) {
         emit(ctx, { type: "Attribute", sessionId, messageId: update.messageId, label: controller.label })
       }
-      deliverFrom(ctx, msg.key, sessionId, { type: "update", update })
+      deliverOwn(ctx, msg.key, sessionId, { type: "update", update })
       return true
     }
     case "ReceivedStructured":
-      deliverFrom(ctx, msg.key, msg.notification.sessionId, { type: "structured", notification: msg.notification })
+      deliverOwn(ctx, msg.key, msg.notification.sessionId, { type: "structured", notification: msg.notification })
       return true
     case "ReceivedTask":
       deliverFrom(ctx, msg.key, msg.report.sessionId, { type: "background-task", report: msg.report })
@@ -41,7 +57,7 @@ export function handleInbound(ctx: Ctx, msg: Msg): boolean {
       deliverFrom(ctx, msg.key, msg.sessionId, { type: "closed", worktree: msg.worktree })
       return true
     case "Unshown":
-      deliverFrom(ctx, msg.key, msg.sessionId, { type: "notice", text: UNSHOWN_TEXT })
+      deliverOwn(ctx, msg.key, msg.sessionId, { type: "notice", text: UNSHOWN_TEXT })
       return true
     case "InterruptionEnded":
       deliverFrom(ctx, msg.key, msg.sessionId, { type: "interruption-ended" })
@@ -53,6 +69,27 @@ export function handleInbound(ctx: Ctx, msg: Msg): boolean {
       else changeNodeChat(ctx, target, { models: msg.models })
       return true
     }
+    case "ChildPageRead":
+      deliverFrom(ctx, msg.key, msg.sessionId, { type: "child-page", subagentId: msg.subagentId, read: msg.read, page: msg.page })
+      return true
+    case "ChildPageFailed":
+      deliverFrom(ctx, msg.key, msg.sessionId, { type: "child-page-failed", subagentId: msg.subagentId })
+      return true
+    case "OpenedChild": {
+      const { [msg.sessionId]: _shown, ...others } = ctx.m.openChildren
+      ctx.m.openChildren = msg.subagentId === null ? others : { ...others, [msg.sessionId]: msg.subagentId }
+      if (msg.subagentId !== null) deliverSession(ctx, msg.sessionId, { type: "child-opened", subagentId: msg.subagentId })
+      return true
+    }
+    case "AskedEarlier":
+      deliverSession(ctx, msg.sessionId, { type: "child-earlier", subagentId: msg.subagentId })
+      return true
+    case "StoppingChild":
+      deliverSession(ctx, msg.sessionId, { type: "child-stopping", subagentId: msg.subagentId, stopping: msg.stopping })
+      return true
+    case "TasksListed":
+      deliverFrom(ctx, msg.key, msg.sessionId, { type: "tasks", tasks: msg.tasks })
+      return true
     default:
       return false
   }

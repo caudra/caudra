@@ -1,5 +1,6 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react"
 
+import { pageTranscript } from "@/chat/children/reconcile"
 import { deriveRows } from "@/chat/timeline"
 import { TimelineItem } from "@/chat/timeline-row"
 import { fixedTranscript, ServicesContext, TranscriptContext, type ChatServices } from "@/chat/transcript"
@@ -8,7 +9,6 @@ import { sessionFeatures, useApp } from "@/store"
 import {
   TRANSCRIPT_PAGE_MESSAGES,
   TRANSCRIPT_TAIL_FEATURE,
-  transcriptSession,
   type TranscriptPage,
   type TranscriptPosition
 } from "./model"
@@ -22,8 +22,8 @@ const READ_ONLY: ChatServices = {}
 
 /** One saved page as the transcript its rows read, and those rows. */
 function pageRows(page: TranscriptPage, cursor: number) {
-  const session = transcriptSession(page, cursor)
-  return { cursor, source: fixedTranscript(session), rows: deriveRows(null, session).rows }
+  const transcript = pageTranscript(page, cursor)
+  return { cursor, source: fixedTranscript(transcript), rows: deriveRows(null, transcript).rows }
 }
 
 interface TranscriptProps {

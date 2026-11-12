@@ -1,6 +1,6 @@
 import type { RequestId, Transcript } from "@/chat/types"
 
-type Listener = (requestId?: RequestId) => void
+type Listener = (requestId?: RequestId, callId?: string) => void
 
 /** How many of an ask's choices a digit key picks, 1 to 9. */
 const CHOICE_KEYS = 9
@@ -9,9 +9,21 @@ const FOCUSABLE = "input, textarea, select, button, a[href], [tabindex]:not([tab
 
 const listeners = new Set<Listener>()
 
+/** What names the child an ask came from, before its name. */
+export const ASKED_BY = "Asked by"
+
+export function askedBy(name: string): string {
+  return `${ASKED_BY} ${name}`
+}
+
 /** Moves focus to the attention seat, at the ask `requestId` names, or the one it shows when none is named. */
 export function attend(requestId?: RequestId) {
   for (const listener of listeners) listener(requestId)
+}
+
+/** Moves focus to the attention seat, at the permission ask about the call `callId`, where one waits. */
+export function attendCall(callId: string) {
+  for (const listener of listeners) listener(undefined, callId)
 }
 
 /** The open permission ask about the call `callId`, read once when someone asks for it. */

@@ -16,9 +16,11 @@ import type { AskedQuestion, QuestionSource } from "@/acp/controls"
 import type { Interrupted, SubagentReport, SubagentState } from "@/acp/meta"
 import type { Abandonment, StructuredTool, StructuredEvent, StructuredNotification, ToolOutcome, ToolStage } from "@/acp/structured"
 import type { TaskReport } from "@/acp/tasks"
+import type { ChildConversation, PageRead } from "@/chat/children/reconcile"
 import type { Turns, UsageTotals } from "@/chat/turns"
 import type { NodeId } from "@/lib/node"
 import type { MediaItem } from "@/media/model"
+import type { Task, TranscriptPage } from "@/orchestration/model"
 import type { ProcessKind } from "@/events/stream"
 
 export type RequestId = string | number | null
@@ -110,6 +112,8 @@ export interface NoticeItem {
   text: string
   /** How the turn it closes ended, where it closes one: with an error, or stopped. */
   ended?: "error" | "stopped"
+  /** What the harness showed a child's model, which only its live stream tells. */
+  observation?: true
 }
 
 export type TimelineEventItem =
@@ -124,7 +128,10 @@ export type TimelineEventItem =
 
 export type ChatItem = MessageItem | ToolItem | NoticeItem | TimelineEventItem
 
-export type Ask =
+/** An ask, and the child session it was asked on, where a child asked it there. */
+export type Ask = AskBody & { childSessionId?: string }
+
+type AskBody =
   | {
       kind: "permission"
       requestId: RequestId
@@ -155,12 +162,34 @@ export type Ask =
       replaced?: boolean
     }
 
+export interface QueuedGuidance {
+  id: number
+  text: string
+}
+
 export interface Subagent {
   output?: string
   model?: string
   durationMs?: number
   toolCalls?: number
   promptId?: string
+  /** The child's own session, where it streams its conversation there. */
+  childSessionId?: string
+  /** The call that started it, on the parent or on the child that delegated it. */
+  parentToolCallId?: string
+  prompt?: string
+  thinking?: string
+  /** When it started, by the task list's server clock or else this page's,
+   * for a clock while it works; unknown after a reload until the list is read. */
+  startedAt?: number
+  /** Guidance queued for it that its conversation has not shown it taking. */
+  queuedGuidance?: readonly QueuedGuidance[]
+  /** This page asked it to stop, and it has not ended nor the stop been refused. */
+  stopping?: true
+  /** It ended on a blocker it reported, which the task list tells. */
+  blocked?: true
+  /** What it reported to its parent while it worked, oldest first, as the task list tells. */
+  reports?: readonly string[]
   id: string
   label: string
   state: SubagentState
@@ -242,7 +271,18 @@ export interface ChatSession extends Transcript {
   asks: Ask[]
   subagents: Subagent[]
   usage: { used: number; size: number } | null
+  /** Each child's conversation, by subagent id. */
+  childConversations: Readonly<Record<string, ChildConversation>>
+  /** The child each delegating call started, by call id. */
+  delegations: Readonly<Record<string, string>>
+  /** Whether the session's children have sessions of their own, which the
+   * connection that opened the session fixed for all of them: a `spawned`
+   * tells, or else the shape of a child's saved page. Null until one does. */
+  childTier: ChildTier | null
 }
+
+/** Children with sessions of their own, or Vendor children, whose card is a timeline row. */
+export type ChildTier = "sessions" | "vendor"
 
 export type ChatEvent =
   | { type: "reset" }
@@ -276,3 +316,15 @@ export type ChatEvent =
   | { type: "interruption-ended" }
   /** The server closed the session so `worktree` could be removed. */
   | { type: "closed"; worktree: string }
+  /** A frame of the child `subagentId`'s own session. */
+  | { type: "child"; subagentId: string; event: ChatEvent }
+  | { type: "child-page"; subagentId: string; read: PageRead; page: TranscriptPage }
+  | { type: "child-page-failed"; subagentId: string }
+  /** The reader asked for the child's messages before the ones held. */
+  | { type: "child-earlier"; subagentId: string }
+  /** The reader opened the child's conversation. */
+  | { type: "child-opened"; subagentId: string }
+  /** The reader asked the child to stop, or the server refused it. */
+  | { type: "child-stopping"; subagentId: string; stopping: boolean }
+  /** The session's tasks, which name the call that started each. */
+  | { type: "tasks"; tasks: readonly Task[] }

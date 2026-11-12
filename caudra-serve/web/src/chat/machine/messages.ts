@@ -5,10 +5,12 @@ import type { CancelOutcome, QueuedDelivery, QuestionResolved } from "@/acp/cont
 import type { SubagentReport } from "@/acp/meta"
 import type { StructuredNotification } from "@/acp/structured"
 import type { TaskReport } from "@/acp/tasks"
+import type { PageRead } from "@/chat/children/reconcile"
 import type { Ask, RequestId } from "@/chat/types"
 import type { ModelCatalog } from "@/composer/catalog"
 import type { NodeId } from "@/lib/node"
 import type { InstanceTarget } from "@/nodes/routing"
+import type { Task, TranscriptPage } from "@/orchestration/model"
 
 /** What went wrong, as plain data: the message names the server's reason,
  * and `code` is the JSON-RPC code when the server refused. */
@@ -47,6 +49,9 @@ export type Intent =
   | { type: "ClickedReconnectNode"; target: InstanceTarget }
   | { type: "ReleasedSession"; request: string; sessionId: string }
   | { type: "ChangedOption"; request: string; sessionId: string; configId: string; value: string }
+  | { type: "OpenedChild"; sessionId: string; subagentId: string | null }
+  | { type: "AskedEarlier"; sessionId: string; subagentId: string }
+  | { type: "StoppingChild"; sessionId: string; subagentId: string; stopping: boolean }
   | { type: "TookLease"; lease: string; target: InstanceTarget }
   | { type: "ReleasedLease"; lease: string }
   | { type: "WorldChanged" }
@@ -104,6 +109,9 @@ export type Result =
   | { type: "CloseFailed"; request: string; error: string }
   | { type: "OptionAnswered"; request: string; sessionId: string; configOptions: SessionConfigOption[]; meta: unknown }
   | { type: "OptionFailed"; request: string; error: Failure }
+  | (Over & { type: "ChildPageRead"; sessionId: string; subagentId: string; read: PageRead; page: TranscriptPage })
+  | (Over & { type: "ChildPageFailed"; sessionId: string; subagentId: string; error: Failure })
+  | (Over & { type: "TasksListed"; sessionId: string; tasks: readonly Task[] })
   | { type: "ReopenPlaced"; sessionId: string; cwd: string | null }
   | { type: "ReopenFailed"; sessionId: string; error: Failure }
 
