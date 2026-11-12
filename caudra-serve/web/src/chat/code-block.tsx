@@ -1,10 +1,27 @@
-import { memo, useEffect, useState, type CSSProperties } from "react"
+import { memo, useContext, useEffect, useLayoutEffect, useMemo, useState, type CSSProperties } from "react"
 import type { ThemedTokenWithVariants } from "shiki"
 
 import { clipText } from "@/chat/budget"
 import { More } from "@/chat/show-more"
 import { Button } from "@/components/ui/button"
 import { copyText } from "@/lib/clipboard"
+import { FollowOutput } from "@/chat/follow-output"
+import { useHighlightNear } from "@/chat/highlight-near"
+import { Streaming } from "@/chat/streaming"
+import type { incrementalHighlight } from "@/chat/highlight"
+
+const CodeLine = memo(function CodeLine({ line, number }: { line: ThemedTokenWithVariants[]; number?: number }) {
+  return (
+    <span className="block min-h-5">
+      {number !== undefined && <span className="mr-4 inline-block w-8 select-none text-right text-muted-foreground" aria-hidden>{number}</span>}
+      {line.map((token, part) => (
+        <span key={part} className="code-token" style={{ color: token.variants.light?.color, "--code-dark": token.variants.dark?.color } as CSSProperties}>
+          {token.content}
+        </span>
+      ))}
+    </span>
+  )
+})
 
 export const CodeBlock = memo(function CodeBlock({
   text,
@@ -18,16 +35,26 @@ export const CodeBlock = memo(function CodeBlock({
   const [pages, setPages] = useState(1)
   const [wrap, setWrap] = useState(false)
   const [copied, setCopied] = useState(false)
-  const [tokens, setTokens] = useState<{ text: string; lines: ThemedTokenWithVariants[][] } | null>(
+  const streaming = useContext(Streaming)
+  const follow = useContext(FollowOutput)
+  const { ref, near } = useHighlightNear()
+  const worker = useMemo<{ promise?: ReturnType<typeof incrementalHighlight> }>(() => ({}), [language])
+  const [tokens, setTokens] = useState<{ text: string; language: string; lines: ThemedTokenWithVariants[][] } | null>(
     null
   )
   const { shown, hidden, uncounted } = clipText(text, pages)
   useEffect(() => {
+    if (!near) return
     let current = true
     void import("@/chat/highlight")
-      .then((module) => module.highlight(shown, language))
+      .then(async (module) => {
+        if (!current) return null
+        if (!streaming) return module.highlight(shown, language)
+        worker.promise ??= module.incrementalHighlight(language)
+        return (await worker.promise).append(shown, () => current)
+      })
       .then((lines) => {
-        if (current) setTokens({ text: shown, lines })
+        if (current && lines) setTokens({ text: shown, language, lines })
       })
       .catch(() => {
         if (current) setTokens(null)
@@ -35,15 +62,15 @@ export const CodeBlock = memo(function CodeBlock({
     return () => {
       current = false
     }
-  }, [shown, language])
-  const lines =
-    tokens?.text === shown
-      ? tokens.lines
-      : shown
-          .split("\n")
-          .map((content) => [{ content, offset: 0, variants: {} } as ThemedTokenWithVariants])
+  }, [shown, language, near, streaming, worker])
+  useLayoutEffect(follow, [follow, tokens, wrap, pages])
+  const plain = useMemo(() => shown.split("\n").map((content) => [{ content, offset: 0, variants: {} } as ThemedTokenWithVariants]), [shown])
+  const previous = tokens?.language === language && shown.startsWith(tokens.text) ? tokens : null
+  const lines = previous?.text === shown
+    ? previous.lines
+    : plain.map((line, index) => previous && index < previous.lines.length - 1 ? previous.lines[index]! : line)
   return (
-    <div className="min-w-0 overflow-hidden rounded-md border bg-muted/30" data-testid="code-block">
+    <div ref={ref} className="min-w-0 overflow-hidden rounded-md border bg-muted/30" data-testid="code-block">
       <div className="flex items-center gap-2 border-b px-2 text-xs text-muted-foreground">
         <span className="mr-auto font-mono">
           {language}
@@ -70,30 +97,7 @@ export const CodeBlock = memo(function CodeBlock({
       >
         <code>
           {lines.map((line, index) => (
-            <span className="block min-h-5" key={index}>
-              {startLine !== undefined && (
-                <span
-                  className="mr-4 inline-block w-8 select-none text-right text-muted-foreground"
-                  aria-hidden
-                >
-                  {startLine + index}
-                </span>
-              )}
-              {line.map((token, part) => (
-                <span
-                  key={part}
-                  className="code-token"
-                  style={
-                    {
-                      color: token.variants.light?.color,
-                      "--code-dark": token.variants.dark?.color
-                    } as CSSProperties
-                  }
-                >
-                  {token.content}
-                </span>
-              ))}
-            </span>
+            <CodeLine key={index} line={line} number={startLine === undefined ? undefined : startLine + index} />
           ))}
         </code>
       </pre>

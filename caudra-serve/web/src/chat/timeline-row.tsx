@@ -4,6 +4,7 @@ import { CITE_PROMPT, CITE_REPLY } from "@/chat/cite-source"
 import { groupFacts, type GroupRow, type TimelineRow } from "@/chat/timeline"
 import { Markdown } from "@/chat/markdown"
 import { Thinking } from "@/chat/thinking"
+import { useStreaming } from "@/chat/streaming"
 import { BoundedText, ToolRow } from "@/chat/tool-card"
 import { ServicesContext, TranscriptContext, useItem, useMessageText, useTools, useTranscript } from "@/chat/transcript"
 import type { MessageItem, Transcript } from "@/chat/types"
@@ -57,7 +58,7 @@ function messageOf(transcript: Transcript, id: string): MessageItem | undefined 
 
 /** The one reader of a message's text, so a chunk of it redraws nothing else. */
 const MessageText = memo(function MessageText({ id }: { id: string }) {
-  return <Markdown text={useMessageText(id)} />
+  return <Markdown text={useMessageText(id)} streaming={useStreaming(id)} />
 })
 
 const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt: boolean }) {

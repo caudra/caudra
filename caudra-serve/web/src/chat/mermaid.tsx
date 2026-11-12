@@ -1,8 +1,9 @@
-import { useEffect, useId, useRef, useState } from "react"
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
 import DOMPurify from "dompurify"
 import { detectType, load, render, type RenderOptions } from "pele/lazy"
 
 import { CodeBlock } from "@/chat/code-block"
+import { FollowOutput } from "@/chat/follow-output"
 
 const MAX_DIAGRAM_CHARS = 16 * 1024
 const MAX_EDGES = 500
@@ -46,11 +47,13 @@ function draw(host: HTMLElement, text: string, options: RenderOptions): boolean 
 /** A Mermaid diagram drawn by Pele in the page, laid out for the width it
  * has, in the theme's colors. Source Pele cannot draw shows as code. */
 export default function Diagram({ text }: { text: string }) {
+  const follow = useContext(FollowOutput)
   const prefix = useId().replace(/[^a-zA-Z0-9]/g, "")
   const figure = useRef<HTMLElement>(null)
   const host = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState(0)
   const [drawn, setDrawn] = useState<boolean | null>(null)
+  useLayoutEffect(follow, [follow, drawn, width])
   useEffect(() => {
     const observer = new ResizeObserver(([entry]) => setWidth(Math.round(entry!.contentRect.width)))
     observer.observe(figure.current!)

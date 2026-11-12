@@ -1,0 +1,23 @@
+@keyframes stream-reveal {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.markdown[data-streaming] > * {
+  animation: stream-reveal 150ms ease-out;
+}
+
+@keyframes thought-activity {
+  50% { opacity: 0.35; }
+}
+
+[data-streaming] > .thought-activity {
+  animation: thought-activity 1.5s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .markdown[data-streaming] > *, [data-streaming] > .thought-activity { animation: none; }
+}
+
+[data-reduced-effects] .markdown[data-streaming] > *,
+[data-reduced-effects] [data-streaming] > .thought-activity { animation: none; }
