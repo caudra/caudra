@@ -4316,7 +4316,7 @@ pub fn render_tool_content(
             badge = diff_badge;
             capped(diff_lines, diff_rows_kept)
         }
-        Some(ToolOutput::Patch { files }) => capped(
+        Some(ToolOutput::Patch { files, .. }) => capped(
             render_patch(files, highlight, limits.width),
             limits.budget.max(DIFF_CARD_LINES),
         ),
@@ -5396,6 +5396,7 @@ mod tests {
     fn short_patch() -> ToolOutput {
         ToolOutput::Patch {
             files: two_files(PATCH),
+            applied: None,
         }
     }
 
@@ -5407,6 +5408,7 @@ mod tests {
         }
         ToolOutput::Patch {
             files: one_file(&patch),
+            applied: None,
         }
     }
 
@@ -5984,6 +5986,7 @@ mod tests {
         let output = if patch {
             ToolOutput::Patch {
                 files: vec![patched(RHAI_PATH, RHAI_PATCH)],
+                applied: None,
             }
         } else {
             ToolOutput::Diff {

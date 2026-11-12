@@ -2328,7 +2328,10 @@ impl MessagesPanel {
         if !msg.tool_preview_pending || !Self::is_running(msg) {
             return;
         }
-        msg.tool_output = Some(Arc::new(ToolOutput::Patch { files }));
+        msg.tool_output = Some(Arc::new(ToolOutput::Patch {
+            files,
+            applied: None,
+        }));
         self.mark_card_dirty(tool_id);
     }
 

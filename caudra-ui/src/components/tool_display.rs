@@ -1402,7 +1402,7 @@ fn same_syntax_output(left: &ToolOutput, right: &ToolOutput) -> bool {
                 ..
             },
         ) => (lp, lb, la) == (rp, rb, ra),
-        (ToolOutput::Patch { files: left }, ToolOutput::Patch { files: right }) => left
+        (ToolOutput::Patch { files: left, .. }, ToolOutput::Patch { files: right, .. }) => left
             .iter()
             .map(|f| (&f.path, &f.patch, f.additions, f.deletions, f.truncated))
             .eq(right
@@ -3902,6 +3902,7 @@ mod tests {
                     deletions: 1,
                     truncated: false,
                 }],
+                applied: None,
             };
             let mut msg = write_msg(SOURCE_PATH, None, Some(output));
             if let DisplayRole::Tool(role) = &mut msg.role {

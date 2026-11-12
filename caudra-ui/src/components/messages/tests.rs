@@ -3335,6 +3335,7 @@ fn a_streamed_patch_draws_its_finished_files_until_the_applied_diff_replaces_the
             files: vec![patched_file(&format!(
                 "@@ -1,1 +1,1 @@\n-old\n+{APPLIED_PATCH_LINE}\n"
             ))],
+            applied: None,
         },
         ..done(TOOL_ID)
     });
@@ -3396,6 +3397,7 @@ fn a_streaming_patch_is_drawn_whole_and_settles_to_its_budget() {
         tool: FILE_APPLY_PATCH_TOOL_NAME.into(),
         output: ToolOutput::Patch {
             files: vec![long_patch("@@ -0,0 +1,121 @@", NEWEST_PATCH_LINE)],
+            applied: None,
         },
         ..done(TOOL_ID)
     });

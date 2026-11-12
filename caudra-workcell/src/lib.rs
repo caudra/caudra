@@ -4212,6 +4212,7 @@ fn file_write_result(
         // land says so below.
         _ => ToolOutput::Patch {
             files: vec![patched_file(&diff)],
+            applied: Some(applied),
         },
     };
     let model_output = root.and_then(|root| result.rooted_text(root));
@@ -4228,6 +4229,7 @@ fn file_edit_result(output: FileEditOutput) -> ToolExecResult {
     let written = output.applied.then(|| output.path.clone());
     let result = ToolExecResult::from(Ok::<_, String>(ToolOutput::Patch {
         files: vec![patched_file(&output.diff)],
+        applied: Some(output.applied),
     }));
     let result = if output.applied {
         result
@@ -4276,7 +4278,10 @@ fn file_patch_result(output: FileApplyPatchOutput) -> ToolExecResult {
             truncated: file.truncated,
         })
         .collect();
-    let result = ToolExecResult::from(Ok::<_, String>(ToolOutput::Patch { files }));
+    let result = ToolExecResult::from(Ok::<_, String>(ToolOutput::Patch {
+        files,
+        applied: Some(output.applied),
+    }));
     let result = if output.applied {
         result
     } else {
@@ -9762,7 +9767,7 @@ mod tests {
         .expect("edit output");
         assert!(matches!(
             edit,
-            ToolOutput::Patch { files }
+            ToolOutput::Patch { files, applied: Some(true) }
                 if files.len() == 1 && files[0].path == "src/lib.rs" && files[0].patch == EDIT_PATCH
         ));
 
@@ -9786,7 +9791,8 @@ mod tests {
         .expect("patch output");
         assert!(matches!(
             patch,
-            ToolOutput::Patch { files } if files.len() == 1 && files[0].path == "src/lib.rs"
+            ToolOutput::Patch { files, applied: Some(false) }
+                if files.len() == 1 && files[0].path == "src/lib.rs"
         ));
     }
 
@@ -9799,6 +9805,107 @@ mod tests {
     const WRITE_CODE_CARD: &str = "write-code";
     const DIFF_CARD: &str = "diff";
     const PATCH_CARD: &str = "patch";
+    const EXPECT_APPLIED_FLAG: &str =
+        "a file tool's record says whether its change landed, as Workcell reported it";
+
+    /// What a client reads from a file tool's record: a `Patch` says whether
+    /// it landed, and a created or overwritten file always did.
+    fn landed(output: &ToolOutput) -> bool {
+        match output {
+            ToolOutput::Patch { applied, .. } => applied.expect(EXPECT_APPLIED_FLAG),
+            ToolOutput::WriteCode { .. } | ToolOutput::Diff { .. } => true,
+            other => panic!("{EXPECT_APPLIED_FLAG}: {other:?}"),
+        }
+    }
+
+    fn remote_change(kind: ToolKind, applied: bool) -> (Input, Value) {
+        let diff = FileDiff {
+            file: EDIT_PATH.into(),
+            relative_path: EDIT_RELATIVE_PATH.into(),
+            patch: EDIT_PATCH.into(),
+            additions: 1,
+            deletions: 1,
+            truncated: false,
+        };
+        let (input, output) = match kind {
+            ToolKind::FileWrite => (
+                json!({ "filePath": EDIT_PATH, "content": NEW_CONTENT }),
+                serde_json::to_value(FileWriteOutput {
+                    kind: workcell::files::FileWriteKind::Write,
+                    path: EDIT_PATH.into(),
+                    relative_path: EDIT_RELATIVE_PATH.into(),
+                    existed: false,
+                    applied,
+                    diff,
+                    previous: None,
+                }),
+            ),
+            ToolKind::FileEdit => (
+                json!({ "filePath": EDIT_PATH, "oldString": OLD_CONTENT, "newString": NEW_CONTENT }),
+                serde_json::to_value(FileEditOutput {
+                    kind: workcell::files::FileEditKind::Edit,
+                    path: EDIT_PATH.into(),
+                    relative_path: EDIT_RELATIVE_PATH.into(),
+                    applied,
+                    diff,
+                }),
+            ),
+            _ => (
+                json!({ "patchText": update_patch("beta") }),
+                serde_json::to_value(FileApplyPatchOutput {
+                    kind: workcell::files::FilePatchKind::Patch,
+                    applied,
+                    diff: diff.patch.clone(),
+                    files: vec![workcell::files::FileMutation {
+                        file_path: EDIT_PATH.into(),
+                        relative_path: EDIT_RELATIVE_PATH.into(),
+                        mutation_type: workcell::files::FileMutationType::Update,
+                        patch: diff.patch,
+                        additions: 1,
+                        deletions: 1,
+                        truncated: false,
+                        move_path: None,
+                    }],
+                    truncated: false,
+                }),
+            ),
+        };
+        (
+            Input::parse(kind, input).expect(EXPECT_APPLIED_FLAG),
+            output.expect(EXPECT_APPLIED_FLAG),
+        )
+    }
+
+    /// Workcell runs a local change before it reports one, so only a remote
+    /// host can answer with a change it did not write. The record says so
+    /// beside the suffix the model reads.
+    #[test_case(ToolKind::FileWrite, true ; "a_remote_write_that_landed")]
+    #[test_case(ToolKind::FileWrite, false ; "a_remote_write_that_did_not_land")]
+    #[test_case(ToolKind::FileEdit, true ; "a_remote_edit_that_landed")]
+    #[test_case(ToolKind::FileEdit, false ; "a_remote_edit_that_did_not_land")]
+    #[test_case(ToolKind::FileApplyPatch, true ; "a_remote_patch_that_landed")]
+    #[test_case(ToolKind::FileApplyPatch, false ; "a_remote_patch_that_did_not_land")]
+    fn a_remote_change_says_whether_it_landed(kind: ToolKind, applied: bool) {
+        let (input, structured_content) = remote_change(kind, applied);
+        let result = remote_result(
+            kind,
+            &input,
+            RemoteToolResultEnvelope {
+                model_output: EDIT_PATCH.into(),
+                structured_content,
+                is_error: false,
+            },
+            TokenScale::UNIT,
+        );
+
+        assert_eq!(
+            result.model_suffix.as_deref(),
+            (!applied).then_some(NOT_APPLIED),
+            "{EXPECT_APPLIED_FLAG}"
+        );
+        let output = result.output.expect(EXPECT_APPLIED_FLAG);
+        assert_eq!(landed(&output), applied, "{EXPECT_APPLIED_FLAG}");
+    }
 
     #[test_case(true, false, None ; "local_applied")]
     #[test_case(false, false, None ; "local_not_applied")]
@@ -9867,9 +9974,14 @@ mod tests {
             remote_replace_all.map(|_| model_output.as_str()),
             "{EDIT_PATCH_MSG}"
         );
-        let ToolOutput::Patch { files } = result.output.expect(EDIT_PATCH_MSG) else {
+        let ToolOutput::Patch {
+            files,
+            applied: landed,
+        } = result.output.expect(EDIT_PATCH_MSG)
+        else {
             panic!("{EDIT_PATCH_MSG}");
         };
+        assert_eq!(landed, Some(applied), "{EXPECT_APPLIED_FLAG}");
         assert_eq!(files.len(), 1, "{EDIT_PATCH_MSG}");
         let file = &files[0];
         assert_eq!(file.path, EDIT_RELATIVE_PATH, "{EDIT_PATCH_MSG}");
@@ -9914,7 +10026,9 @@ mod tests {
         existed: bool,
         previous: Option<&str>,
     ) -> &'static str {
-        match write_result(applied, existed, previous) {
+        let output = write_result(applied, existed, previous);
+        assert_eq!(landed(&output), applied, "{EXPECT_APPLIED_FLAG}");
+        match output {
             ToolOutput::WriteCode { .. } => WRITE_CODE_CARD,
             ToolOutput::Diff { before, after, .. } => {
                 assert_eq!(before, OLD_CONTENT);
@@ -10848,9 +10962,10 @@ mod tests {
         );
         assert!(result.model_suffix.is_none(), "{EXPECT_APPLIED_UNMARKED}");
 
-        let ToolOutput::Patch { files } = result.output.expect("patch output") else {
+        let ToolOutput::Patch { files, applied } = result.output.expect("patch output") else {
             panic!("{PATCH_STRUCTURED_MSG}");
         };
+        assert_eq!(applied, Some(true), "{EXPECT_APPLIED_FLAG}");
         assert_eq!(files.len(), 1, "{PATCH_STRUCTURED_MSG}");
         assert_eq!(files[0].path, "created.txt", "{PATCH_STRUCTURED_MSG}");
         assert_eq!((files[0].additions, files[0].deletions), (1, 0));
@@ -10942,6 +11057,24 @@ mod tests {
             serde_json::from_str::<Value>(&direct).is_err(),
             "{EXPECT_NO_JSON_FOR_THE_MODEL}: {direct}"
         );
+    }
+
+    #[test_case("file_write" ; "write")]
+    #[test_case("file_edit" ; "edit")]
+    #[test_case("file_apply_patch" ; "patch")]
+    fn a_local_change_records_that_it_landed(tool: &str) {
+        let root = TempDir::new().expect("tempdir");
+        let path = seeded(root.path());
+        let (_host, registry) = host_and_registry(root.path());
+        let ctx = context(root.path(), Arc::clone(&registry), CancelToken::none());
+        let invocation = rendering_invocation(&registry, tool, &path);
+
+        smol::block_on(invocation.preflight(&ctx)).expect("preflight");
+        let output = smol::block_on(invocation.execute(&ctx))
+            .output
+            .expect(EXPECT_APPLIED_FLAG);
+
+        assert!(landed(&output), "{EXPECT_APPLIED_FLAG}");
     }
 
     fn seeded(root: &Path) -> PathBuf {

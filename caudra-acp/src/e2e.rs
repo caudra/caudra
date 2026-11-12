@@ -23,9 +23,9 @@ use caudra_agent::tools::native::task::TaskTool;
 use caudra_agent::tools::native::view_image::ViewImage;
 use caudra_agent::tools::test_support::{GUARDED_TOOL_NAME, GuardedMock, NamedMock};
 use caudra_agent::tools::{
-    DescriptionContext, ExecFuture, FILE_WRITE_TOOL_NAME, HeaderFuture, HeaderResult, ParseError,
-    TASK_TOOL_NAME, TODOWRITE_TOOL_NAME, Tool, ToolContext, ToolEffect, ToolExecResult,
-    ToolInvocation, ToolRegistry, VIEW_IMAGE_TOOL_NAME,
+    DescriptionContext, ExecFuture, FILE_APPLY_PATCH_TOOL_NAME, FILE_WRITE_TOOL_NAME, HeaderFuture,
+    HeaderResult, ParseError, TASK_TOOL_NAME, TODOWRITE_TOOL_NAME, Tool, ToolContext, ToolEffect,
+    ToolExecResult, ToolInvocation, ToolRegistry, VIEW_IMAGE_TOOL_NAME,
 };
 use caudra_agent::{AgentConfig, ToolOutput};
 use caudra_config::{ModelPolicy, ResumeInterrupted};
@@ -216,6 +216,11 @@ enum Reply {
         path: &'static str,
         content: &'static str,
     },
+    /// Calls the `file_apply_patch` tool with `patch`.
+    FilePatch {
+        id: &'static str,
+        patch: &'static str,
+    },
 }
 
 /// Plays the replies a test queued, one per request, waiting for the next
@@ -299,6 +304,12 @@ impl Provider for ScriptedModel {
                     id,
                     FILE_WRITE_TOOL_NAME,
                     json!({ "filePath": path, "content": content }),
+                ),
+                Reply::FilePatch { id, patch } => call(
+                    event_tx,
+                    id,
+                    FILE_APPLY_PATCH_TOOL_NAME,
+                    json!({ "patchText": patch }),
                 ),
                 Reply::Task { id } => call(
                     event_tx,

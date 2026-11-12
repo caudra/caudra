@@ -385,8 +385,9 @@ mod tests {
     use std::fs::File;
     use std::thread;
 
-    use caudra_agent::ToolOutput;
     use caudra_agent::permissions::PermissionRequest;
+    use caudra_agent::tools::ToolEffect;
+    use caudra_agent::{BatchToolEntry, BatchToolStatus, PatchedFile, ToolAccounting, ToolOutput};
     use caudra_providers::{
         ContentBlock as MsgBlock, Message, ReasoningSource, ReasoningTransport, Role,
         expand_message,
@@ -418,6 +419,9 @@ mod tests {
     const RECORDED_TOOL: &str = "shell";
     const RECORDED_OUTPUT: &str = "ok";
     const RECORDED_MS: u64 = 42;
+    const PATCH_TOOL: &str = "file_edit";
+    const PATCHED_FILE: &str = "src/lib.rs";
+    const PATCHED_HUNK: &str = "@@ -1 +1 @@\n-old\n+new\n";
     /// What a replayed call says of how it went, none of which a call stored
     /// before its record was kept may state.
     const RECORD_FIELDS: [&str; 5] = [
@@ -495,6 +499,61 @@ mod tests {
             .filter_map(|field| Some(((*field).to_owned(), caudra.get(field)?.clone())))
             .collect();
         assert_eq!(Value::Object(stated), expected);
+    }
+
+    fn patched(applied: Option<bool>) -> ToolOutput {
+        ToolOutput::Patch {
+            files: vec![PatchedFile {
+                path: PATCHED_FILE.into(),
+                patch: PATCHED_HUNK.into(),
+                additions: 1,
+                deletions: 1,
+                truncated: false,
+            }],
+            applied,
+        }
+    }
+
+    fn batched(applied: Option<bool>) -> ToolOutput {
+        ToolOutput::Batch {
+            entries: vec![BatchToolEntry {
+                tool: PATCH_TOOL.into(),
+                effect: ToolEffect::default(),
+                summary: PATCHED_FILE.into(),
+                status: BatchToolStatus::Success,
+                input: None,
+                raw_input: None,
+                output: Some(patched(applied)),
+                annotation: None,
+                model_suffix: None,
+                refused: false,
+                accounting: ToolAccounting::default(),
+                provenance: None,
+                revised: false,
+            }],
+            text: PATCHED_HUNK.into(),
+        }
+    }
+
+    /// A stored change replays saying whether it landed, and one stored before
+    /// the flag existed says nothing, which a client reads as unknown.
+    #[test_case(patched(Some(true)), "/Patch/applied", Some(true) ; "a_change_that_landed")]
+    #[test_case(patched(Some(false)), "/Patch/applied", Some(false) ; "a_change_that_did_not_land")]
+    #[test_case(patched(None), "/Patch/applied", None ; "a_change_stored_before_the_flag")]
+    #[test_case(batched(Some(false)), "/Batch/entries/0/output/Patch/applied", Some(false) ; "a_batched_change_that_did_not_land")]
+    #[test_case(batched(None), "/Batch/entries/0/output/Patch/applied", None ; "a_batched_change_stored_before_the_flag")]
+    fn a_replayed_change_states_whether_it_landed(
+        output: ToolOutput,
+        pointer: &str,
+        expected: Option<bool>,
+    ) {
+        let ended = replayed_call(PATCH_TOOL, output, ended(ToolOutcome::Ok));
+        let output = &ended["_meta"][META_NAMESPACE]["output"];
+        assert_eq!(
+            output.pointer(pointer).map(|flag| flag.as_bool()),
+            expected.map(Some),
+            "{output}"
+        );
     }
 
     /// The last update a stored session replays for its one call to `tool`,

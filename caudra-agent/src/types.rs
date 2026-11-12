@@ -2182,6 +2182,12 @@ pub enum ToolOutput {
     /// sides of each hunk are all that is known about any of them.
     Patch {
         files: Vec<PatchedFile>,
+        /// Whether the change reached the files. A file tool always says;
+        /// `None` is a patch stored before the flag existed or one still being
+        /// drafted. `Diff` and `WriteCode` need no flag: a file tool reports a
+        /// change that did not land only as a `Patch`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        applied: Option<bool>,
     },
 
     GrepResult {
@@ -2414,7 +2420,7 @@ impl ToolOutput {
                 ..
             } => Some(generated.header()),
             Self::Diff { before, after, .. } => Some(crate::diff::stat(before, after)),
-            Self::Patch { files } => Some(crate::diff::format_stat(
+            Self::Patch { files, .. } => Some(crate::diff::format_stat(
                 files.iter().map(|f| f.additions).sum(),
                 files.iter().map(|f| f.deletions).sum(),
             )),
@@ -2790,7 +2796,7 @@ impl ToolOutput {
                 after,
                 summary,
             } => crate::diff::unified_text(before, after, summary, &named(path, root)),
-            Self::Patch { files } => files
+            Self::Patch { files, .. } => files
                 .iter()
                 .map(|f| f.patch.as_str())
                 .collect::<Vec<_>>()

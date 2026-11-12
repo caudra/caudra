@@ -248,7 +248,8 @@ impl<'a> Transcript<'a> {
     }
 
     /// Adds what `output` reports to `edits`; true when a call of `effect`
-    /// reported no edit it may have made. A batch answers for its children.
+    /// reported no edit it may have made. A batch answers for its children,
+    /// and a patch that says it did not land made none.
     fn scan(
         &self,
         effect: ToolEffect,
@@ -266,6 +267,13 @@ impl<'a> Transcript<'a> {
                 may_miss |= self.scan(entry.effect, entry.output.as_ref(), edits);
             }
             return may_miss;
+        }
+        if let Some(ToolOutput::Patch {
+            applied: Some(false),
+            ..
+        }) = output
+        {
+            return false;
         }
         let before = edits.len();
         if let Some(output) = output {
@@ -298,7 +306,7 @@ impl<'a> Transcript<'a> {
                 deletions: 0,
                 body: Body::Written(lines),
             }),
-            ToolOutput::Patch { files } => edits.extend(files.iter().map(|file| Edit {
+            ToolOutput::Patch { files, .. } => edits.extend(files.iter().map(|file| Edit {
                 path: self.shown(&file.path),
                 kind: patch_kind(&file.patch),
                 additions: file.additions,
@@ -739,6 +747,29 @@ mod tests {
         );
         assert!(page.turns[1].may_miss_edits, "the command may have written");
         assert_eq!(page.next_cursor, None);
+    }
+
+    /// A patch that says it did not land changed no file, and leaves its turn
+    /// off the page rather than listed as one that may have written.
+    #[test_case(Some(true), 1 ; "landed")]
+    #[test_case(None, 1 ; "stored_before_the_flag")]
+    #[test_case(Some(false), 0 ; "did_not_land")]
+    fn a_patch_lists_its_file_unless_it_did_not_land(applied: Option<bool>, listed: usize) {
+        let items = history_items(&[Message::user("remove it".into()), calls(&[("p1", EDIT)])]);
+        let patch = serde_json::from_value(json!({"Patch": {"applied": applied, "files": [
+            {"path": REMOVED, "patch": DELETION, "additions": 0, "deletions": 1}]}}))
+        .unwrap();
+        let outputs = HashMap::from([("p1".into(), Arc::new(patch))]);
+        let registry = registry();
+        let turns = turns(&items);
+
+        let page = transcript(&outputs, &registry).page(&turns, None).unwrap();
+
+        assert_eq!(page.turns.len(), listed);
+        for turn in &page.turns {
+            assert_eq!(turn.files, [change(REMOVED, Kind::Deleted, 0, 1)]);
+            assert!(!turn.may_miss_edits);
+        }
     }
 
     #[test]

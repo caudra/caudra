@@ -1157,6 +1157,7 @@ mod tests {
                     truncated: false,
                 })
                 .collect(),
+            applied: None,
         }
     }
 

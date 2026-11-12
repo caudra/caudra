@@ -2328,7 +2328,11 @@ pub(crate) fn error_type(outcome: LedgerOutcome) -> Option<&'static str> {
 fn edited_lines(output: &ToolOutput) -> Option<(u64, u64)> {
     match output {
         ToolOutput::Diff { before, after, .. } => Some(changed_lines(before, after)),
-        ToolOutput::Patch { files } => Some((
+        ToolOutput::Patch {
+            applied: Some(false),
+            ..
+        } => None,
+        ToolOutput::Patch { files, .. } => Some((
             files.iter().map(|file| file.additions as u64).sum(),
             files.iter().map(|file| file.deletions as u64).sum(),
         )),
@@ -6864,6 +6868,7 @@ mod telemetry_tests {
         assert_eq!(
             edited_lines(&ToolOutput::Patch {
                 files: vec![patched(3, 1), patched(4, 2)],
+                applied: None,
             }),
             Some((7, 3))
         );
@@ -6885,5 +6890,14 @@ mod telemetry_tests {
             None,
             "a created file replaced nothing, so it moved no lines"
         );
+    }
+
+    #[test_case(Some(true) => Some((7, 3)) ; "landed")]
+    #[test_case(Some(false) => None ; "did_not_land")]
+    fn a_patch_that_did_not_land_moved_no_lines(applied: Option<bool>) -> Option<(u64, u64)> {
+        edited_lines(&ToolOutput::Patch {
+            files: vec![patched(3, 1), patched(4, 2)],
+            applied,
+        })
     }
 }

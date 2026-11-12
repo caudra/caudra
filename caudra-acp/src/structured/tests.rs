@@ -207,7 +207,7 @@ fn structured_preview_contract(_: ()) {
                     outputs()
                         .into_iter()
                         .find_map(|output| match output {
-                            ToolOutput::Patch { files } => Some(files),
+                            ToolOutput::Patch { files, .. } => Some(files),
                             _ => None,
                         })
                         .unwrap()
