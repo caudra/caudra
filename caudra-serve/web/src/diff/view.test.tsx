@@ -2,7 +2,8 @@ import { afterEach, expect, jest, mock, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { act, useState, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
-import { EditorView } from "@codemirror/view"
+import { EditorView, runScopeHandlers } from "@codemirror/view"
+import { getIndentUnit, indentString } from "@codemirror/language"
 
 import { WorkbenchError, type workbenchClient } from "@/workbench/client"
 import { language } from "@/workbench/language"
@@ -160,6 +161,22 @@ test.each<[string, boolean]>([
   const marks = [...container.querySelectorAll(".dv-mark-changed")]
   expect(marks.map(mark => mark.textContent)).toEqual(['b", 2, false', 'a", 1, true'])
   for (const mark of marks) expect(mark.querySelectorAll("span").length).toBeGreaterThanOrEqual(3)
+})
+
+const MOD = /Mac/.test(navigator.platform) ? { metaKey: true } : { ctrlKey: true }
+const press = (editor: EditorView, key: string, modifiers: KeyboardEventInit = {}) =>
+  act(async () => { runScopeHandlers(editor, new KeyboardEvent("keydown", { key, ...modifiers }), "editor") })
+
+test("the editable side indents a new line and toggles line comments by key", async () => {
+  const { container } = await view(CALL, { onChange: () => undefined })
+  await act(async () => { await language(PATH) })
+  const editor = editorOf(container, `After ${PATH}`)!
+  await act(async () => { editor.dispatch({ selection: { anchor: editor.state.doc.line(1).to } }) })
+  await press(editor, "Enter")
+  expect(editor.state.doc.line(2).text).toBe(indentString(editor.state, getIndentUnit(editor.state)))
+  await act(async () => { editor.dispatch({ selection: { anchor: editor.state.doc.line(3).from } }) })
+  await press(editor, "/", MOD)
+  expect(editor.state.doc.line(3).text).toBe('    // let total = ("a", 1, true);')
 })
 
 type Client = ReturnType<typeof workbenchClient>

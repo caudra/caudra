@@ -1,18 +1,17 @@
 import { useEffect, useRef } from "react"
 import { Compartment, EditorState } from "@codemirror/state"
-import { EditorView, drawSelection, highlightActiveLine, keymap, lineNumbers } from "@codemirror/view"
-import { history, historyKeymap, indentWithTab } from "@codemirror/commands"
-import { bracketMatching, defaultHighlightStyle, indentOnInput, syntaxHighlighting } from "@codemirror/language"
+import { EditorView, drawSelection, highlightActiveLine, lineNumbers } from "@codemirror/view"
+import { defaultHighlightStyle, syntaxHighlighting } from "@codemirror/language"
 import { oneDarkHighlightStyle } from "@codemirror/theme-one-dark"
 import { getNonce } from "get-nonce"
 
 import { watchEditorSelection } from "@/chat/cite-source"
 import { compareConflict, conflictMarkers } from "./conflict-markers"
+import { editing } from "./editing"
 import { language } from "./language"
 import { minimap } from "./minimap"
 import { minimapHighlight } from "./minimap-frame"
 import { useMinimap } from "./minimap-setting"
-import { editorKeymap, multiCursor } from "./multi-cursor"
 import { occurrences } from "./occurrences"
 import { stickyScroll } from "./sticky-scroll"
 import { setWordWrap, wordWrap, wrapSlot } from "./word-wrap"
@@ -36,14 +35,6 @@ export const editorTheme = EditorView.theme({
   "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground": { backgroundColor: "color-mix(in srgb, var(--primary) 25%, transparent)" },
   "&.cm-focused": { outline: "none" },
 })
-
-export const typeOverSelection = EditorView.domEventHandlers({ beforeinput(event, view) {
-  if (view.state.readOnly || !event.cancelable || event.isComposing || view.composing || event.inputType !== "insertText" || event.data === null || view.state.selection.ranges.every(range => range.empty)) return false
-  // Native selection replacement copies syntax colors into inline styles blocked by CSP.
-  event.preventDefault()
-  view.dispatch(view.state.replaceSelection(event.data), { userEvent: "input.type", scrollIntoView: true })
-  return true
-} })
 
 export function highlighting() {
   const style = document.documentElement.classList.contains("dark") ? oneDarkHighlightStyle : defaultHighlightStyle
@@ -71,12 +62,11 @@ export default function CodeEditor(props: Props) {
     const editor = new EditorView({ parent: host.current, state: EditorState.create({
       doc: current.current.value,
       extensions: [
-        EditorView.cspNonce.of(getNonce() ?? ""), EditorState.readOnly.of(!current.current.onChange), lineNumbers(), history(), drawSelection(), highlightActiveLine(),
-        indentOnInput(), bracketMatching(), highlight.of(highlighting()), wrapSlot.of(wordWrap(wrap)), multiCursor, occurrences,
+        EditorView.cspNonce.of(getNonce() ?? ""), EditorState.readOnly.of(!current.current.onChange), lineNumbers(), drawSelection(), highlightActiveLine(),
+        highlight.of(highlighting()), wrapSlot.of(wordWrap(wrap)), occurrences,
         EditorState.lineSeparator.of(current.current.value.includes("\r\n") ? "\r\n" : "\n"),
-        keymap.of([{ key: "Mod-s", run: () => { current.current.save?.(); return true } }, ...editorKeymap, ...historyKeymap, indentWithTab]),
+        editing({ save: () => current.current.save?.() }),
         EditorView.contentAttributes.of({ "aria-label": `Editor for ${props.path}`, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
-        typeOverSelection,
         EditorView.updateListener.of(update => { if (update.docChanged) current.current.onChange?.(update.state.sliceDoc()) }),
         editorTheme, syntax.of([]), minimapSlot.of([]), compareSlot.of([]), stickyScroll, conflictMarkers,
       ],

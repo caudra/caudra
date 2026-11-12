@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { Annotation, Compartment, EditorState, Transaction, type Extension } from "@codemirror/state"
-import { EditorView, drawSelection, highlightActiveLine, keymap, lineNumbers } from "@codemirror/view"
-import { history, historyKeymap, indentWithTab } from "@codemirror/commands"
+import { EditorView, drawSelection, highlightActiveLine, lineNumbers } from "@codemirror/view"
 import { getNonce } from "get-nonce"
 import { ChevronDownIcon, ChevronUpIcon } from "lucide-react"
 import { useDefaultLayout } from "react-resizable-panels"
@@ -10,10 +9,10 @@ import { Button } from "@/components/ui/button"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
 import { dispatchKey, keyContext } from "@/lib/keybindings"
 import type { ConflictReveal } from "@/store/center"
-import { editorTheme, followTheme, highlighting, typeOverSelection } from "@/workbench/code-editor"
+import { editorTheme, followTheme, highlighting } from "@/workbench/code-editor"
 import { WorkbenchDialog, type ActionDialog } from "@/workbench/dialogs"
+import { editing, reading } from "@/workbench/editing"
 import { language } from "@/workbench/language"
-import { editorKeymap } from "@/workbench/multi-cursor"
 import { occurrences } from "@/workbench/occurrences"
 import type { FileConflict } from "@/workbench/schema"
 import { setWordWrap, wordWrap, wrapSlot } from "@/workbench/word-wrap"
@@ -69,7 +68,7 @@ function mount(parent: HTMLElement, path: string, text: string, label: string, e
       highlight.of(highlighting()), syntax.of([]), editorTheme, wrapSlot.of(wordWrap(wrap)), occurrences,
       EditorState.lineSeparator.of(text.includes("\r\n") ? "\r\n" : "\n"),
       EditorView.contentAttributes.of({ "aria-label": label, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
-      editable ? [history(), typeOverSelection, keymap.of([...editorKeymap, ...historyKeymap, indentWithTab])] : [],
+      editable ? editing() : reading(),
       extensions,
     ],
   }) })

@@ -3,14 +3,13 @@ import { createPortal } from "react-dom"
 import { ChevronDownIcon, ChevronUpIcon, InfoIcon, LoaderCircleIcon } from "lucide-react"
 import { Compartment, EditorState, Text } from "@codemirror/state"
 import { EditorView, drawSelection, keymap, lineNumbers } from "@codemirror/view"
-import { history, historyKeymap, indentWithTab } from "@codemirror/commands"
 import { syntaxHighlighting, type LanguageSupport } from "@codemirror/language"
 import { getNonce } from "get-nonce"
 
 import { Button } from "@/components/ui/button"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
 import { cn } from "@/lib/utils"
-import { deleteWordKeymap } from "@/workbench/delete-word"
+import { editing, reading } from "@/workbench/editing"
 import { language } from "@/workbench/language"
 import { MinimapButton } from "@/workbench/minimap-button"
 import { minimapHighlight } from "@/workbench/minimap-frame"
@@ -102,14 +101,6 @@ const theme = EditorView.theme({
   "&.cm-focused": { outline: "none" },
   [`& ::highlight(${DELETED_OCCURRENCE})`]: { backgroundColor: OCCURRENCE_BACKGROUND },
 })
-
-/** Native selection replacement copies syntax colors into inline styles the CSP blocks. */
-const typeOverSelection = EditorView.domEventHandlers({ beforeinput(event, view) {
-  if (view.state.readOnly || !event.cancelable || event.isComposing || view.composing || event.inputType !== "insertText" || event.data === null || view.state.selection.ranges.every(range => range.empty)) return false
-  event.preventDefault()
-  view.dispatch(view.state.replaceSelection(event.data), { userEvent: "input.type", scrollIntoView: true })
-  return true
-} })
 
 /** A file's diff in CodeMirror, from the structure the server sent: both sides next to each
  * other or the new text with old lines between, moved code linked to where it went, layout-only
@@ -259,7 +250,7 @@ export default function DiffView(props: DiffViewProps) {
     const created = {
       old: mode === "split" && oldHost.current ? new EditorView({ parent: oldHost.current, state: EditorState.create({
         doc: withoutFinalBreak(latest.current.old),
-        extensions: [base, numbered("old", () => latest.current.excerpt), EditorState.readOnly.of(true), mirrorOccurrences(() => views.current.new), EditorView.contentAttributes.of({ "aria-label": `Before ${path}` })],
+        extensions: [base, reading(), numbered("old", () => latest.current.excerpt), EditorState.readOnly.of(true), mirrorOccurrences(() => views.current.new), EditorView.contentAttributes.of({ "aria-label": `Before ${path}` })],
       }) }) : null,
       new: newHost.current ? new EditorView({ parent: newHost.current, state: EditorState.create({
         doc: shownText(latest.current.next, editable),
@@ -268,10 +259,9 @@ export default function DiffView(props: DiffViewProps) {
           EditorState.lineSeparator.of(latest.current.next.includes("\r\n") ? "\r\n" : "\n"),
           EditorView.contentAttributes.of({ "aria-label": `After ${path}`, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
           editable ? [
-            history(), typeOverSelection,
-            keymap.of([{ key: "Mod-s", run: () => { latest.current.save?.(); return true } }, ...historyKeymap, ...deleteWordKeymap, indentWithTab]),
+            editing({ save: () => latest.current.save?.() }),
             EditorView.updateListener.of(update => { if (update.docChanged) latest.current.onChange?.(update.state.sliceDoc()) }),
-          ] : [],
+          ] : reading(),
         ],
       }) }) : null,
     }
