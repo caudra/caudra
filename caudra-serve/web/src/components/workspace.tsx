@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useEffectEvent, useRef, useState } from "react"
+import { lazy, Suspense, useEffect, useEffectEvent, useRef, useState, type ComponentProps, type RefObject } from "react"
 import { BookOpenIcon, FileIcon, GitBranchIcon, ListTreeIcon, MessageSquareIcon, ViewIcon, XIcon } from "lucide-react"
 import { usePanelRef } from "react-resizable-panels"
 
@@ -38,26 +38,68 @@ const PHONE_PANELS: PanelSelection[] = ["chat", "files", "changes", "tasks"]
 const PANEL_BUTTON = "min-h-9 min-w-9 rounded-none pointer-coarse:min-h-11 pointer-coarse:min-w-11"
 const OPEN_DIALOG = '[role="dialog"], [role="alertdialog"]'
 
-function PanelNavigation({ phone = false }: { phone?: boolean }) {
+type TabFit = "full" | "labels" | "icons"
+
+function PhoneNavigation() {
   const { panel, setPanel } = usePanel()
-  const ids = phone ? PHONE_PANELS : PANEL_IDS
-  return <nav aria-label={phone ? "Workspace" : "Right panel"} className={phone ? "bottom-bar flex shrink-0 border-t bg-background" : "flex min-w-0 flex-1 overflow-x-auto"}>
-    {ids.map((id) => <PanelTab key={id} id={id} phone={phone} current={panel === id} select={() => setPanel(id)} />)}
+  return <nav aria-label="Workspace" className="bottom-bar flex shrink-0 border-t bg-background">
+    {PHONE_PANELS.map((id) => <PanelTab key={id} id={id} phone current={panel === id} select={() => setPanel(id)} />)}
   </nav>
 }
 
-/** A desktop tab drops its icon, then its label, as the panel narrows, and
- * names itself in a tooltip while its label is hidden. */
-function PanelTab({ id, phone, current, select }: { id: PanelSelection; phone: boolean; current: boolean; select: () => void }) {
+/** The desktop tabs drop their icons, then their labels, only when a hidden ruler of
+ * the same tabs shows the row would not fit beside the panel's buttons. */
+function PanelNavigation() {
+  const { panel, setPanel } = usePanel()
+  const nav = useRef<HTMLElement>(null)
+  const full = useRef<HTMLDivElement>(null)
+  const labels = useRef<HTMLDivElement>(null)
+  const fit = useTabFit(nav, full, labels)
+  const ruler = (rowFit: TabFit) => PANEL_IDS.map((id) => <TabButton key={id} id={id} fit={rowFit} current={panel === id} />)
+  return <nav ref={nav} aria-label="Right panel" className="flex min-w-0 flex-1 overflow-x-auto">
+    {PANEL_IDS.map((id) => <PanelTab key={id} id={id} fit={fit} current={panel === id} select={() => setPanel(id)} />)}
+    <div aria-hidden inert className="invisible absolute h-0 w-0 overflow-hidden">
+      <div ref={full} className="flex w-max">{ruler("full")}</div>
+      <div ref={labels} className="flex w-max">{ruler("labels")}</div>
+    </div>
+  </nav>
+}
+
+/** Which parts of the tabs fit in `nav`: icons and labels when the `full` ruler does, else
+ * labels when the `labels` ruler does, else icons. A collapsed panel keeps the last fit. */
+function useTabFit(nav: RefObject<HTMLElement | null>, full: RefObject<HTMLElement | null>, labels: RefObject<HTMLElement | null>) {
+  const [fit, setFit] = useState<TabFit>("full")
+  useEffect(() => {
+    const room = nav.current
+    const withIcons = full.current
+    const withoutIcons = labels.current
+    if (!room || !withIcons || !withoutIcons) return
+    const observer = new ResizeObserver(() => {
+      const width = room.getBoundingClientRect().width
+      if (width === 0) return
+      setFit(width >= withIcons.getBoundingClientRect().width ? "full" : width >= withoutIcons.getBoundingClientRect().width ? "labels" : "icons")
+    })
+    for (const element of [room, withIcons, withoutIcons]) observer.observe(element)
+    return () => observer.disconnect()
+  }, [nav, full, labels])
+  return fit
+}
+
+function TabButton({ id, phone = false, fit = "full", current, ...button }: ComponentProps<"button"> & { id: PanelSelection; phone?: boolean; fit?: TabFit; current: boolean }) {
   const { icon: Icon, label } = PANELS[id]
-  const text = useRef<HTMLSpanElement>(null)
-  const [tip, setTip] = useState(false)
-  const tab = <button aria-label={phone ? undefined : label} aria-current={current ? "page" : undefined} onClick={select}
+  return <button {...button} aria-current={current ? "page" : undefined}
     className={`flex min-w-11 items-center justify-center gap-1 px-2 text-xs hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring ${phone ? "min-h-11 flex-1 flex-col py-2" : "min-h-9 shrink-0 border-b-2 pointer-coarse:min-h-11"} ${current ? "border-primary bg-accent font-medium text-foreground" : "border-transparent text-muted-foreground"}`}>
-    <Icon className={phone ? "size-4" : "size-4 @min-[25rem]:@max-[33rem]:hidden"} /><span ref={text} className={phone ? undefined : "@max-[25rem]:hidden"}>{label}</span>
+    <Icon className={fit === "labels" ? "hidden" : "size-4"} /><span className={fit === "icons" ? "hidden" : undefined}>{label}</span>
   </button>
+}
+
+/** A desktop tab names itself in a tooltip while its label is hidden. */
+function PanelTab({ id, phone = false, fit, current, select }: { id: PanelSelection; phone?: boolean; fit?: TabFit; current: boolean; select: () => void }) {
+  const { label } = PANELS[id]
+  const [tip, setTip] = useState(false)
+  const tab = <TabButton id={id} phone={phone} fit={fit} current={current} aria-label={phone ? undefined : label} onClick={select} />
   if (phone) return tab
-  return <Tooltip open={tip} onOpenChange={(open) => setTip(open && text.current?.offsetParent === null)}>
+  return <Tooltip open={tip && fit === "icons"} onOpenChange={setTip}>
     <TooltipTrigger asChild>{tab}</TooltipTrigger>
     <TooltipContent>{label}</TooltipContent>
   </Tooltip>
@@ -70,7 +112,7 @@ function RightPanel({ phone = false, workbenchLoaded }: { phone?: boolean; workb
     undoToast("Panel closed", () => setPanel(panel))
   }
   return <section aria-label="Workspace panel" className="flex h-full min-h-0 min-w-0 flex-col">
-    <div className="@container flex shrink-0 border-b">
+    <div className="flex shrink-0 border-b">
       {phone ? <h2 className="flex min-w-0 flex-1 items-center px-3 text-sm font-medium">{PANELS[panel].label}</h2> : <PanelNavigation />}
       {isHelpTopic(panel) && <HelpButton topic={panel} label={PANELS[panel].label} className={PANEL_BUTTON} />}
       <Button className={PANEL_BUTTON} variant="ghost" size="icon-sm" aria-label="Close panel" onClick={close}><XIcon /></Button>
@@ -187,7 +229,7 @@ export function Workspace() {
       <AppSidebar />
       <main className={panel === "chat" ? "flex min-h-0 flex-1 flex-col" : "hidden"}><CenterArea flat /></main>
       <div className={panel !== "chat" ? "min-h-0 flex-1" : "hidden"}><RightPanel phone workbenchLoaded={workbenchVisited} /></div>
-      <PanelNavigation phone />
+      <PhoneNavigation />
     </> : <div className="min-h-0 flex-1"><DesktopWorkspace workbenchLoaded={workbenchVisited} /></div>}
     {(workbenchVisited || tabbed) && <Suspense fallback={null}>
       <WorkbenchHosts withCurrent={workbenchVisited} surfaces={{ panel: isWorkbenchPanel(panel), caudra: panel === "files" && caudraView, center: !isMobile || panel === "chat" }} />
