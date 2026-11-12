@@ -28,6 +28,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
   const reveal = useApp(state => state.reveal[id]) ?? NO_REVEAL
   const keep = useApp(state => state.keepCenterTab)
   const sourceOpen = useApp(state => state.sourceOpen[id] ?? false)
+  const find = useApp(state => state.find[id])
   const media = documentMedia(path, document, client.worktreeId, workbench.includeIgnored)
   const textPreview = hasTextPreview(media)
   const [comparison, setComparison] = useState<string | null>(null)
@@ -80,7 +81,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client } }: 
         <div className="flex shrink-0 items-center justify-between border-b px-3 text-xs"><span>Disk compared with your draft</span><button className="wb-action" onClick={() => setComparison(null)}>Back to editor</button></div>
         <DiffView path={path} old={comparison} next={document.draft} />
       </> : media && (!sourceOpen || !textPreview) ? shown && <Preview key={media.kind === "svg" ? `${path}:${document.snapshot.hash}` : path} item={media} contents={document.draft} />
-        : <CodeEditor path={path} line={reveal.line} column={reveal.column} reveal={reveal.nonce} value={document.draft} onChange={draft => workbench.update(path, current => ({ ...current, draft }))} save={() => { void save() }} compare={conflicted ? index => open.merge(tab, path, index) : undefined} />}
+        : <CodeEditor path={path} line={reveal.line} column={reveal.column} reveal={reveal.nonce} find={find} value={document.draft} onChange={draft => workbench.update(path, current => ({ ...current, draft }))} save={() => { void save() }} compare={conflicted ? index => open.merge(tab, path, index) : undefined} />}
     </Suspense>}
     {action && <WorkbenchDialog action={action} close={() => setAction(null)} />}
   </>

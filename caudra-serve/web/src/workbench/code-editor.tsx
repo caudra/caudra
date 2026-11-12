@@ -2,12 +2,14 @@ import { useEffect, useRef } from "react"
 import { Compartment, EditorState } from "@codemirror/state"
 import { EditorView, drawSelection, highlightActiveLine, lineNumbers } from "@codemirror/view"
 import { defaultHighlightStyle, syntaxHighlighting } from "@codemirror/language"
+import { openSearchPanel } from "@codemirror/search"
 import { oneDarkHighlightStyle } from "@codemirror/theme-one-dark"
 import { getNonce } from "get-nonce"
 
 import { watchEditorSelection } from "@/chat/cite-source"
 import { compareConflict, conflictMarkers } from "./conflict-markers"
-import { editing } from "./editing"
+import { editing, reading } from "./editing"
+import { find } from "./find"
 import { language } from "./language"
 import { minimap } from "./minimap"
 import { minimapHighlight } from "./minimap-frame"
@@ -20,9 +22,9 @@ import { useWordWrap } from "./word-wrap-setting"
 const minimapSlot = new Compartment()
 const compareSlot = new Compartment()
 
-/** `reveal` scrolls to `line` again whenever it changes. Without `onChange` the text is read-only.
- * With `compare`, each conflict block offers to open the merge editor at it. */
-type Props = { path: string; value: string; line: number; column?: number; reveal: number; onChange?: (value: string) => void; save?: () => void; compare?: (index: number) => void }
+/** `reveal` scrolls to `line` again whenever it changes, and `find` opens the find panel. Without
+ * `onChange` the text is read-only. With `compare`, each conflict block offers to open the merge editor at it. */
+type Props = { path: string; value: string; line: number; column?: number; reveal: number; find?: number; onChange?: (value: string) => void; save?: () => void; compare?: (index: number) => void }
 
 export const editorTheme = EditorView.theme({
   "&": { height: "100%", backgroundColor: "var(--background)", color: "var(--foreground)" },
@@ -65,7 +67,7 @@ export default function CodeEditor(props: Props) {
         EditorView.cspNonce.of(getNonce() ?? ""), EditorState.readOnly.of(!current.current.onChange), lineNumbers(), drawSelection(), highlightActiveLine(),
         highlight.of(highlighting()), wrapSlot.of(wordWrap(wrap)), occurrences,
         EditorState.lineSeparator.of(current.current.value.includes("\r\n") ? "\r\n" : "\n"),
-        editing({ path: props.path, save: () => current.current.save?.() }),
+        find, current.current.onChange ? editing({ path: props.path, save: () => current.current.save?.() }) : reading({ path: props.path }),
         EditorView.contentAttributes.of({ "aria-label": `Editor for ${props.path}`, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
         EditorView.updateListener.of(update => { if (update.docChanged) current.current.onChange?.(update.state.sliceDoc()) }),
         editorTheme, syntax.of([]), minimapSlot.of([]), compareSlot.of([]), stickyScroll, conflictMarkers,
@@ -103,5 +105,8 @@ export default function CodeEditor(props: Props) {
     const position = line.from + Math.min((props.column ?? 1) - 1, line.length)
     editor.dispatch({ selection: { anchor: position }, effects: EditorView.scrollIntoView(position, { y: "center" }) })
   }, [props.line, props.column, props.reveal, props.path])
+  useEffect(() => {
+    if (props.find && view.current) openSearchPanel(view.current)
+  }, [props.find])
   return <div className="wb-editor min-h-0 flex-1" ref={host} data-cite={props.path} />
 }

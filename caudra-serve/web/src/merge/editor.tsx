@@ -12,6 +12,7 @@ import type { ConflictReveal } from "@/store/center"
 import { editorTheme, followTheme, highlighting } from "@/workbench/code-editor"
 import { WorkbenchDialog, type ActionDialog } from "@/workbench/dialogs"
 import { editing, reading } from "@/workbench/editing"
+import { find } from "@/workbench/find"
 import { language } from "@/workbench/language"
 import { occurrences } from "@/workbench/occurrences"
 import type { FileConflict } from "@/workbench/schema"
@@ -68,7 +69,7 @@ function mount(parent: HTMLElement, path: string, text: string, label: string, e
       highlight.of(highlighting()), syntax.of([]), editorTheme, wrapSlot.of(wordWrap(wrap)), occurrences,
       EditorState.lineSeparator.of(text.includes("\r\n") ? "\r\n" : "\n"),
       EditorView.contentAttributes.of({ "aria-label": label, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
-      editable ? editing({ path }) : reading({ path }),
+      find, editable ? editing({ path }) : reading({ path }),
       extensions,
     ],
   }) })

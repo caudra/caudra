@@ -83,9 +83,9 @@ class Minimap implements PluginValue {
 
 const theme = EditorView.theme({
   "&": { containerType: "inline-size" },
-  ".cm-scroller": { marginRight: `${MINIMAP_WIDTH}px` },
+  ".cm-scroller, .cm-panels": { marginRight: `${MINIMAP_WIDTH}px` },
   ".cm-minimap": { position: "absolute", top: 0, right: 0, bottom: 0 },
-  [`@container (max-width: ${MIN_EDITOR_WIDTH - 1}px)`]: { ".cm-minimap": { display: "none" }, ".cm-scroller": { marginRight: 0 } },
+  [`@container (max-width: ${MIN_EDITOR_WIDTH - 1}px)`]: { ".cm-minimap": { display: "none" }, ".cm-scroller, .cm-panels": { marginRight: 0 } },
 })
 
 /** A scaled-down view of the file beside the editor: a click shows that line, and dragging

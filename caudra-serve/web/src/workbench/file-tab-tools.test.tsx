@@ -4,7 +4,7 @@ import { act } from "react"
 import { tabId, worktreeKey } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "./editors"
-import { FileTabTools, PREVIEW, SAVE, SOURCE } from "./file-tab-tools"
+import { FileTabTools, FIND, PREVIEW, SAVE, SOURCE } from "./file-tab-tools"
 import type { Document } from "./model"
 import { mountInApp, unmountAll } from "./source-control/testing"
 
@@ -32,10 +32,19 @@ async function mount(path: string, draft: string) {
 const buttons = () => [...globalThis.document.querySelectorAll("button")].map(button => button.textContent)
 const button = (label: string) => [...globalThis.document.querySelectorAll("button")].find(button => button.textContent === label)!
 
-test.each([[SAVED, []], ["edited", [SAVE]]])("a file with draft %p shows %p", async (draft, shown) => {
+test.each([[SAVED, [FIND]], ["edited", [FIND, SAVE]]])("a file with draft %p shows %p", async (draft, shown) => {
   await mount(CODE, draft)
 
   expect(buttons()).toEqual(shown)
+})
+
+test("Find asks the editor to open its find panel each time", async () => {
+  const { store, id } = await mount(CODE, SAVED)
+
+  await act(async () => button(FIND).click())
+  await act(async () => button(FIND).click())
+
+  expect(store.getState().find[id]).toBe(2)
 })
 
 test("Save saves the draft and keeps the preview tab open", async () => {
@@ -50,9 +59,11 @@ test("Save saves the draft and keeps the preview tab open", async () => {
 
 test("Source opens the editor over a preview, and Preview returns to it", async () => {
   const { store, id } = await mount(NOTES, SAVED)
+  expect(buttons()).toEqual([SOURCE])
 
   await act(async () => button(SOURCE).click())
   expect(store.getState().sourceOpen[id]).toBe(true)
+  expect(buttons()).toEqual([FIND, PREVIEW])
 
   await act(async () => button(PREVIEW).click())
   expect(store.getState().sourceOpen[id]).toBe(false)
