@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use caudra_config::config_file::{CONFIG_VERSION, project_init_lua_path};
 use caudra_config::providers::PROVIDERS_FORMAT;
 use caudra_lua::MANIFEST_FORMAT;
-use caudra_serve::{LinkStore, hub_status, pair_hub};
+use caudra_serve::{Claim, Instance, LinkStore, READY_LINE, hub_lines, hub_status, pair_hub};
 use caudra_storage::StateDir;
 use caudra_storage::sessions::SessionDatabase;
 use clap::Parser;
@@ -35,6 +35,7 @@ use tokio_tungstenite::client_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+use super::tui_stack::linked;
 use super::{Hub, Socket, private_dir};
 use crate::cli::Cli;
 use crate::cmd::worktree::MOVE_FAILED;
@@ -81,6 +82,22 @@ const SECOND_BRANCH: &str = "second";
 const NEW_WORKTREE: &str = "New worktree";
 const MOVED: &str = "This session moved into worktree";
 const WORKTREE_KEEPS_THE_TUI: &str = "a worktree change never ends the TUI";
+const TUI_ROLE: &str = "tui";
+const SERVE_ROLE: &str = "serve";
+const ATTACHER_ROLE: &str = "attacher";
+const EMBEDDED_ROLE: &str = "embedded";
+const REMOTE_ROLE: &str = "remote";
+const EMBEDDED_PROMPT: &str = "a-prompt-the-embedded-host-ran";
+const REMOTE_PROMPT: &str = "a-prompt-the-remote-host-ran";
+const SERVED_PROMPT: &str = "a-prompt-the-server-host-ran";
+const DETACHED: &str = "Detached";
+/// The node the server's own host is, in its API.
+const SELF_NODE: &str = "self";
+const NO_AUTO_LOCAL: &str = "auto_local = false";
+const AUTO_LOCAL: &str = "auto_local = true";
+const NOT_SERVING: &str = "the server never ran for the TUIs' state";
+/// The model the sessions the server's own host opens run on.
+const SERVER_MODEL: &str = "[provider]\ndefault_model = \"fixture/model\"\n";
 
 fn mkdir(path: &Path) {
     DirBuilder::new()
@@ -99,6 +116,18 @@ struct Tui {
 
 impl Tui {
     fn spawn(pair: PtyPair, root: &Path, config: &Path, cwd: &Path, wake: Sender<()>) -> Self {
+        Self::spawn_as(TUI_ROLE, pair, root, config, cwd, wake)
+    }
+
+    /// A copy of this test on `pair` that plays `role`.
+    fn spawn_as(
+        role: &str,
+        pair: PtyPair,
+        root: &Path,
+        config: &Path,
+        cwd: &Path,
+        wake: Sender<()>,
+    ) -> Self {
         let mut command = CommandBuilder::new(env::current_exe().unwrap());
         let name = thread::current().name().unwrap().to_owned();
         command.args(["--exact", &name, "--nocapture"]);
@@ -114,7 +143,7 @@ impl Tui {
         command.env("TERM", "xterm-256color");
         command.env("SHELL", "/bin/sh");
         command.env("LANG", "C.UTF-8");
-        command.env(ROLE, "tui");
+        command.env(ROLE, role);
         command.env(TEST_EXE, env::current_exe().unwrap());
         command.env(TEST_NAME, name);
         command.cwd(cwd);
@@ -1035,6 +1064,211 @@ fn a_fresh_tab_saves_and_moves_after_a_worktree_change() {
     });
 
     assert!(new_worktree(&mut tui, &check, SECOND_BRANCH, || Some(())));
+}
+
+/// Lets the TUIs `config` configures link to the server of their own state.
+fn link_locally(config: &Path) {
+    let file = config.join(NAMESPACE).join("caudra.toml");
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, text.replace(NO_AUTO_LOCAL, AUTO_LOCAL)).unwrap();
+}
+
+/// Whether the node of process `pid` is linked and showed the hub a session.
+fn announced(hub: &Hub, pid: u32) -> bool {
+    hub.json(Method::GET, super::NODES_PATH, None)
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|node| node["sessions"]["total"].as_u64() > Some(0))
+        .filter_map(|node| node["instances"].as_array())
+        .flatten()
+        .any(|instance| instance["pid"] == pid)
+}
+
+/// Attaches `tui` to `address`, detaches, and attaches and detaches again. The tab shows
+/// `prompt` and its reply each time it opens. The reply's words are matched one by one,
+/// since a redraw skips the cells between them that already held a blank.
+fn attached_twice(tui: &mut Tui, check: &Check, address: &str, prompt: &str) {
+    for _ in 0..2 {
+        tui.command(&format!("/attach {address}"));
+        check.wait("the attached session's transcript", || {
+            let screen = tui.output();
+            (screen.contains(prompt) && REPLY.split(' ').all(|word| screen.contains(word)))
+                .then_some(())
+        });
+        tui.command("/detach");
+        check.wait("the remote tab detached", || {
+            tui.output().contains(DETACHED).then_some(())
+        });
+    }
+}
+
+/// A TUI attaches a session on each kind of host, detaches, and attaches again to the same
+/// transcript. The server relays sessions that run on another TUI's embedded host on its own
+/// machine and on a paired node, and joins a session its own host opened for a page.
+#[test]
+fn a_tui_attaches_detaches_and_attaches_again_to_each_kind_of_host() {
+    if let Ok(role) = env::var(ROLE) {
+        let mut args = match role.as_str() {
+            SERVE_ROLE => vec!["caudra", "serve", "--port", "0"],
+            _ => vec!["caudra", "--model", MODEL, "--no-plugins", "--no-commands"],
+        };
+        match role.as_str() {
+            EMBEDDED_ROLE => args.extend(["--prompt", EMBEDDED_PROMPT]),
+            REMOTE_ROLE => args.extend(["--prompt", REMOTE_PROMPT]),
+            _ => {}
+        }
+        let cli = Cli::try_parse_from(args).unwrap();
+        cmd::dispatch(cli, Startup::load(), &mut HeldToExit::default()).unwrap();
+        return;
+    }
+    let pty = native_pty_system();
+    let size = PtySize {
+        rows: 40,
+        cols: 140,
+        pixel_width: 0,
+        pixel_height: 0,
+    };
+    let Ok(mut ptys) = (0..4)
+        .map(|_| pty.openpty(size))
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        eprintln!("{NO_PTY}");
+        return;
+    };
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = private_dir();
+    let remote = private_dir();
+    for root in [&local, &remote] {
+        for directory in ["home", "state", "data", "cache", "tmp"] {
+            mkdir(&root.path().join(directory));
+        }
+    }
+    let provider = fake_provider(&runtime);
+    let browser = local.path().join("browser");
+    let configured = |root: &Path, role| configure(root, role, &browser, &provider, false, None);
+    let (serve_config, serve_cwd) = configured(local.path(), SERVE_ROLE);
+    let (attacher_config, attacher_cwd) = configured(local.path(), ATTACHER_ROLE);
+    let (embedded_config, embedded_cwd) = configured(local.path(), EMBEDDED_ROLE);
+    let (remote_config, remote_cwd) = configured(remote.path(), REMOTE_ROLE);
+    link_locally(&attacher_config);
+    link_locally(&embedded_config);
+    let mut serving = OpenOptions::new()
+        .append(true)
+        .open(serve_config.join(NAMESPACE).join("caudra.toml"))
+        .unwrap();
+    write!(serving, "{SERVER_MODEL}").unwrap();
+    let (wake, changed) = flume::bounded(1);
+    let check = Check {
+        until: Instant::now() + TEST_BUDGET,
+        wake: changed,
+    };
+
+    let serve = Tui::spawn_as(
+        SERVE_ROLE,
+        ptys.pop().unwrap(),
+        local.path(),
+        &serve_config,
+        &serve_cwd,
+        wake.clone(),
+    );
+    check.wait("the server ready", || {
+        serve.output().contains(READY_LINE).then_some(())
+    });
+    let local_state = StateDir::from_path(local.path().join("state").join(NAMESPACE));
+    let Claim::Running(running) = Instance::claim(&local_state, super::CLAIM_BUDGET).unwrap()
+    else {
+        panic!("{NOT_SERVING}");
+    };
+    let mut hub = Hub::signed_in(&running.login_url, None);
+    hub.http = HttpClient::builder()
+        .proxy(None)
+        .timeout(IO_BUDGET)
+        .build()
+        .unwrap();
+    let remote_state = remote.path().join("state").join(NAMESPACE);
+    mkdir(&remote_state);
+    let remote_store = LinkStore::open(&remote_state).unwrap();
+    let invitation = hub.json(Method::POST, super::INVITATIONS_PATH, None);
+    pair_hub(
+        &remote_store,
+        invitation["urls"][0].as_str().unwrap(),
+        Some(super::HUB_LABEL),
+    )
+    .unwrap();
+    let pins = hub_lines(&remote_store).unwrap();
+    let hub_key = pins.split_whitespace().next().unwrap();
+
+    let embedded = Tui::spawn_as(
+        EMBEDDED_ROLE,
+        ptys.pop().unwrap(),
+        local.path(),
+        &embedded_config,
+        &embedded_cwd,
+        wake.clone(),
+    );
+    let paired = Tui::spawn_as(
+        REMOTE_ROLE,
+        ptys.pop().unwrap(),
+        remote.path(),
+        &remote_config,
+        &remote_cwd,
+        wake.clone(),
+    );
+    let remote_node = hub.until_linked();
+    for host in [&embedded, &paired] {
+        check.wait("the host's reply", || {
+            host.output().contains(REPLY).then_some(())
+        });
+        check.wait("the host's session shown to the hub", || {
+            announced(&hub, host.pid()).then_some(())
+        });
+    }
+    let embedded_session = check.wait("the embedded host's session stored", || {
+        session_ids(&local_state)?.into_iter().next()
+    });
+    let remote_state = StateDir::from_path(remote_state);
+    let remote_session = check.wait("the paired node's session stored", || {
+        session_ids(&remote_state)?.into_iter().next()
+    });
+    let mut served = hub.acp(&runtime, SELF_NODE);
+    let opened = served.call(
+        &runtime,
+        super::NEW_SESSION,
+        json!({ "cwd": serve_cwd, "mcpServers": [] }),
+    );
+    let served_session = super::answer(&opened)["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let prompt = json!({
+        "sessionId": served_session,
+        "prompt": [{ "type": "text", "text": SERVED_PROMPT }],
+    });
+    let said = served.call(&runtime, super::PROMPT, prompt);
+    assert!(super::answer(&said).is_object(), "{said:?}");
+    let mut attacher = Tui::spawn_as(
+        ATTACHER_ROLE,
+        ptys.pop().unwrap(),
+        local.path(),
+        &attacher_config,
+        &attacher_cwd,
+        wake,
+    );
+    check.wait("the attaching TUI linked", || {
+        linked(&hub, attacher.pid()).then_some(())
+    });
+
+    let on_embedded = format!("{hub_key}/{embedded_session}");
+    attached_twice(&mut attacher, &check, &on_embedded, EMBEDDED_PROMPT);
+    let on_paired = format!("{remote_node}/{remote_session}");
+    attached_twice(&mut attacher, &check, &on_paired, REMOTE_PROMPT);
+    let on_server = format!("{hub_key}/{served_session}");
+    attached_twice(&mut attacher, &check, &on_server, SERVED_PROMPT);
 }
 
 #[test_case(&[b"\x1b[c"], 1 ; "whole_request")]

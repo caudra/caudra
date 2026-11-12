@@ -442,9 +442,10 @@ fn terminals_directory(state: &StateDir) -> PathBuf {
     state.path().join(TERMINALS_DIRECTORY)
 }
 
-/// `caudra serve`'s server on `state`, with a browser signed in to it.
+/// `caudra serve`'s server on `state`, with a browser signed in to it. `server` is `None` for
+/// a server another process runs.
 struct Hub {
-    server: Server,
+    server: Option<Server>,
     address: SocketAddr,
     token: String,
     http: HttpClient,
@@ -472,6 +473,11 @@ impl Hub {
             )
             .unwrap();
         let login = server.login_url().unwrap();
+        Self::signed_in(&login, Some(server))
+    }
+
+    /// A browser signed in through the one-time `login` link of a running server.
+    fn signed_in(login: &str, server: Option<Server>) -> Self {
         let (origin, code) = login.split_once(LOGIN_FRAGMENT).unwrap();
         let address = origin.strip_prefix(HTTP_SCHEME).unwrap().parse().unwrap();
         let http = HttpClient::builder().proxy(None).build().unwrap();
@@ -841,7 +847,7 @@ fn a_hub_drives_a_real_host_on_its_node_and_a_dropped_link_replays_nothing() {
         );
         script.asked();
         let port = hub.address.port();
-        hub.server.stop().unwrap();
+        hub.server.take().unwrap().stop().unwrap();
         hub = Hub::start(&hub_state, port);
         assert_eq!(hub.until_linked(), id);
         script.reply(Reply::Text(ANSWERED_LATE));
