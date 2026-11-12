@@ -6,6 +6,8 @@ use std::collections::VecDeque;
 use std::net::Shutdown;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+#[cfg(unix)]
+use std::thread;
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
@@ -73,6 +75,119 @@ const UNNAMED_SESSION: &str = "the host opened a session it named nothing";
 const HOST_ENV: &str = "CAUDRA_UI_TEST_HOST";
 #[cfg(unix)]
 const NATIVE_HOST: &str = "native";
+/// Why a test keeps its tabs in place under [`NATIVE_HOST`], by the ruling that keeps it there.
+#[cfg(unix)]
+const RESTORE: &str = "R-6RESTORE: the wire refuses restoring a joined tab's session (respawn, \
+    rewind, revert, reset, a new session in the tab), which only a tab running it can restart";
+#[cfg(unix)]
+const SETTINGS: &str = "R-6RESTORE: the host builds a joined session's prompt from its own \
+    settings and profiles, which a tab's reload never reaches";
+#[cfg(unix)]
+const CONTROLLER: &str = "R-6RESTORE: other controllers reach a joined tab's session on the \
+    host, which labels each by its link, never through the tab's loop as these rows drive them";
+#[cfg(unix)]
+const TAKEOVER: &str = "R-6TAKEOVER: a joined tab's session already runs on the server, so it \
+    has nothing to move or release";
+#[cfg(unix)]
+const DRAFT: &str = "R-6SAVE: only the tab that opened the session saves its client state, so \
+    a joined tab's draft never lands in the saved record";
+#[cfg(unix)]
+const RESTORED: &[&str] = &[
+    "agent::tests::a_continue_resumes_the_cut_off_turn_in_its_route",
+    "agent::tests::a_live_respawn_keeps_each_held_prompt_once_under_its_id",
+    "agent::tests::a_plan_the_tab_handed_off_stays_out_of_its_next_run",
+    "agent::tests::a_respawned_loop_declares_the_tools_of_the_injected_registry",
+    "agent::tests::a_workflow_question_stays_answerable_after_the_main_loop_respawns",
+    "agent::tests::native_subscriber_survives_respawn_with_the_same_run_fence",
+    "agent::tests::respawn_readers_follow_a_recovered_background_runtime_and_keep_it_afterward",
+    "agent::tests::respawn_seeds_the_generation_from_the_history_it_restarts::test_case_1_unsaved_compaction",
+    "agent::tests::respawn_seeds_the_generation_from_the_history_it_restarts::test_case_2_storage_ahead",
+    "agent::tests::respawn_seeds_the_generation_from_the_history_it_restarts::test_case_4_reloaded_without_mirror",
+    "agent::tests::respawn_twice_keeps_channel_and_delivers_restored_queue",
+    "agent::tests::respawn_without_workflows_keeps_execution_mode_and_route",
+    "agent::tests::respawned_runtime_selects_route_at_admission",
+    "event_loop::control::reverts::a_queued_run_the_agent_starts_on_its_own_refuses_the_revert_previewed_before_it",
+    "event_loop::control::reverts::a_restore_releases_the_file_revert_previewed_before_it",
+    "event_loop::control::tests::a_cancel_naming_a_run_before_the_boundary_is_stale::test_case_1_same_session",
+    "event_loop::control::tests::a_controller_reaches_the_runtime_across_the_tabs_own_respawn",
+    "event_loop::control::tests::a_prompt_sent_during_a_restore_runs_after_it",
+    "event_loop::control::tests::a_tab_whose_runtime_writes_it_rewinds_and_unreverts_through_that_runtime",
+    "event_loop::control::tests::a_transition_keeps_prepared_extras_without_reintroducing_removed_rows",
+    "event_loop::control::tests::history_control_restores_and_unreverts_through_existing_respawn",
+    "event_loop::control::tests::published_tab::a_hub_aside_uses_the_replacement_apps_context",
+    "event_loop::control::tests::published_tab::a_hub_prompt_waiting_through_a_transition_runs_once_with_its_extras",
+    "event_loop::control::tests::published_tab::a_local_cd_restarts_workflows_where_the_session_now_is",
+    "event_loop::control::tests::published_tab::a_native_history_boundary_stops_live_delivery_until_load_resynchronizes",
+    "event_loop::control::tests::published_tab::a_publication_keeps_sending_across_a_transition::test_case_1_restore",
+    "event_loop::control::tests::published_tab::a_published_tab_lists_workflows_started_by_a_replacement_runtime",
+    "event_loop::control::tests::published_tab::a_side_question_spends_only_on_the_session_it_was_asked_in",
+    "event_loop::control::tests::published_tab::native_and_remote_prompts_run_once_in_owner_order_through_a_scripted_provider::test_case_2_replacement_incarnation",
+    "event_loop::control::tests::published_tab::native_and_remote_question_answers_close_both_cards_once::test_case_3_remote_wins_after_respawn",
+    "event_loop::control::tests::published_tab::native_and_remote_question_answers_close_both_cards_once::test_case_4_native_wins_after_respawn",
+    "event_loop::linked::tests::a_private_tab_stays_private_through_respawn_then_can_be_shared_again",
+    "event_loop::linked::tests::a_transition_retains_the_publication",
+    "event_loop::tests::a_failed_runtime_stop_reaches_the_tab",
+    "event_loop::tests::a_restore_lets_go_of_its_transitions_once_stored",
+    "event_loop::tests::a_rewind_another_controller_made_reloads_the_tab",
+    "event_loop::tests::a_test_tabs_runtime_asks_its_loop_as_a_running_tabs_does",
+];
+
+#[cfg(unix)]
+const RELOADED: &[&str] = &[
+    "agent::tests::a_bound_prompt_names_its_profile_until_a_rebuild",
+    "agent::tests::a_configuration_change_keeps_the_cached_prefix_until_a_rebuild",
+    "agent::tests::a_respawned_agent_builds_from_the_profile_as_last_reloaded",
+    "agent::tests::a_session_runs_on_the_profile_it_loaded_once_the_file_is_lost",
+    "agent::tests::the_shared_sidecars_publish_the_prefix_a_turn_sends",
+    "event_loop::config_reload::tests::a_tabs_settings_change_reaches_its_runtime_warmer::test_case_1_turned_on",
+    "event_loop::control::tests::published_tab::a_publication_keeps_sending_across_a_transition::test_case_2_profile",
+    "event_loop::control::tests::published_tab::native_and_remote_question_answers_close_both_cards_once::test_case_5_remote_wins_after_a_profile_switch",
+    "event_loop::control::tests::published_tab::native_and_remote_question_answers_close_both_cards_once::test_case_6_native_wins_after_a_profile_switch",
+];
+
+#[cfg(unix)]
+const CONTROLLED: &[&str] = &[
+    "event_loop::control::tests::a_tabs_esc_never_issues_its_next_run_to_other_controllers",
+    "event_loop::control::tests::controlled_compact_admission_preserves_owner_queue_identity",
+    "event_loop::control::tests::pending_external_prompt_is_admitted_before_native_submission",
+    "event_loop::control::tests::queue_controls_edit_move_hold_and_remove_with_attribution",
+    "event_loop::control::tests::withdrawal_uses_controller_identity_not_display_label",
+    "event_loop::tests::a_prompt_another_controller_queues_names_it_once::test_case_1_a_named_controller",
+];
+
+#[cfg(unix)]
+const TAKEN_OVER: &[&str] = &[
+    "event_loop::control::tests::a_tab_restoring_stays_until_its_restore_lands::test_case_1_take_over",
+    "event_loop::peers::tests::release::a_draft_typed_after_the_save_landed_is_saved_before_the_session_goes",
+    "event_loop::peers::tests::release::a_save_held_up_for_seconds_lets_go_within_the_deadline",
+    "event_loop::peers::tests::release::a_session_let_go_is_stored_with_its_last_change",
+    "event_loop::peers::tests::release::a_tab_moved_to_the_server_answers_once_its_runtime_let_go",
+    "event_loop::peers::tests::release::a_take_over_given_up_during_the_save_leaves_the_session_here",
+    "event_loop::peers::tests::release::a_taker_reading_at_the_reported_version_sees_the_last_save",
+    "event_loop::peers::tests::release::the_only_tab_moved_to_the_server_answers_once_its_lease_is_free",
+];
+
+#[cfg(unix)]
+const DRAFTED: &[&str] = &[
+    "event_loop::control::tests::a_relocation_saves_a_tab_through_the_runtime_writing_it",
+    "event_loop::control::tests::a_tab_emptied_just_before_exit_leaves_no_row",
+    "event_loop::control::tests::a_tab_holds_its_next_turn_while_a_workspace_change_waits_on_its_save",
+    "event_loop::control::tests::a_tab_whose_runtime_writes_its_session_has_no_way_to_write_it",
+    "event_loop::peers::tests::saved_by_the_writer::a_tab_saves_through_whoever_writes_its_session",
+    "event_loop::tests::a_published_tab_whose_draft_is_cleared_keeps_its_session",
+    "event_loop::tests::a_tab_whose_draft_is_cleared_leaves_no_session",
+];
+
+/// The tests whose tabs run their sessions in place whatever [`HOST_ENV`] says, by name as the
+/// harness names their threads (a test names every case of it), each list with why.
+#[cfg(unix)]
+const IN_PLACE_ONLY: &[(&[&str], &str)] = &[
+    (RESTORED, RESTORE),
+    (RELOADED, SETTINGS),
+    (CONTROLLED, CONTROLLER),
+    (TAKEN_OVER, TAKEOVER),
+    (DRAFTED, DRAFT),
+];
 
 /// Makes the guard each session a tab opens stops its runtime through.
 pub(crate) type StopGuards = Arc<dyn Fn() -> Box<dyn AcpRuntimeGuard> + Send + Sync>;
@@ -132,15 +247,31 @@ pub(crate) fn opener(storage: StateDir, model: Model) -> TabOpener {
 }
 
 /// Opens each tab's session in a slot of the host `host` names while it runs: in place, or
-/// owned by the host and joined across a native channel when [`HOST_ENV`] says [`NATIVE_HOST`].
+/// owned by the host and joined across a native channel when [`HOST_ENV`] says [`NATIVE_HOST`]
+/// and the test is not [`IN_PLACE_ONLY`].
 fn slots(
     host: impl Fn() -> Result<Arc<AcpHost>, &'static str> + Send + Sync + 'static,
 ) -> TabOpener {
     #[cfg(unix)]
-    if std::env::var(HOST_ENV).as_deref() == Ok(NATIVE_HOST) {
+    if std::env::var(HOST_ENV).as_deref() == Ok(NATIVE_HOST) && !listed_in_place() {
         return native_slots(host, None);
     }
     in_place_slots(host)
+}
+
+/// Whether the test running on this thread, which the harness names after it, is one of
+/// [`IN_PLACE_ONLY`] or a case of one.
+#[cfg(unix)]
+fn listed_in_place() -> bool {
+    thread::current().name().is_some_and(|test| {
+        IN_PLACE_ONLY
+            .iter()
+            .flat_map(|(listed, _)| listed.iter())
+            .any(|listed| {
+                test.strip_prefix(listed)
+                    .is_some_and(|case| case.is_empty() || case.starts_with("::"))
+            })
+    })
 }
 
 /// [`opener`], its tabs joining sessions the host owns across a native channel when `native`,
@@ -433,6 +564,13 @@ pub(crate) fn tab_host(storage: StateDir, model: Model, tabs: TabChannel) -> Arc
 pub(crate) fn opener_on(host: &Arc<AcpHost>) -> TabOpener {
     let host = Arc::downgrade(host);
     slots(move || host.upgrade().ok_or(HOST_STOPPED))
+}
+
+/// [`opener_on`], handing each tab its slot in place whatever [`HOST_ENV`] says, as the host's
+/// own tab runs the session the remote tabs a test joins to it compare with.
+pub(crate) fn host_tab_on(host: &Arc<AcpHost>) -> TabOpener {
+    let host = Arc::downgrade(host);
+    in_place_slots(move || host.upgrade().ok_or(HOST_STOPPED))
 }
 
 fn params(model: Model) -> AcpParams {

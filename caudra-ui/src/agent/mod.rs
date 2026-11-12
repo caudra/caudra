@@ -1403,7 +1403,7 @@ mod tests {
     use crate::components::Action;
     use crate::test_host::{Tab, app_session, attaching, lease, stop_barrier};
     #[cfg(unix)]
-    use crate::test_host::{opener_on, remote_opener, serving_host};
+    use crate::test_host::{host_tab_on, opener_on, remote_opener, serving_host};
     use crate::{AppSession, SessionTab, await_stops};
 
     use super::shared_queue::{QueueItem, QueuedMessage};
@@ -2357,7 +2357,7 @@ mod tests {
         let (requests, received) = flume::unbounded();
         let (mut app, mut tab) = tab_on(Arc::new(PrefixRecorder(requests)));
         let host = serving_host(app.storage.clone(), crate::components::test_model());
-        tab.opener = opener_on(&host);
+        tab.opener = host_tab_on(&host);
         let mut handles = open_elsewhere(&tab, &app, &[]);
         let loaded = reread_profiles(&dir, Some(LOADED_PROFILE));
         app.state.system_prompt_profile = loaded.get(PROFILE_NAME);
