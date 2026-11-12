@@ -24,6 +24,7 @@ use super::payload::WireController;
 use super::project::Project;
 use super::unproject::FromWire;
 use crate::headless::{Broadcast, InteractiveRun, RunStarts, TabRuntime};
+use crate::restart::{RestoredInterruption, ResumeOffer};
 use crate::session::changes::ReconcileReport;
 use crate::session::control::Controller;
 use crate::session::scheduler::{DeliveryReport, Recovered, ScheduledRetry, StopLatch};
@@ -142,6 +143,37 @@ impl Project for StopLatch {
     }
 }
 
+/// Where the resume a tab's `/continue` offers stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireResumeOffer {
+    Open,
+    Resumed,
+    Superseded,
+}
+
+impl Project for ResumeOffer {
+    type Wire = WireResumeOffer;
+
+    fn project(&self) -> WireResumeOffer {
+        match self {
+            Self::Open => WireResumeOffer::Open,
+            Self::Resumed => WireResumeOffer::Resumed,
+            Self::Superseded => WireResumeOffer::Superseded,
+        }
+    }
+}
+
+impl FromWire for ResumeOffer {
+    fn from_wire(wire: WireResumeOffer) -> Result<Self, NativeError> {
+        Ok(match wire {
+            WireResumeOffer::Open => Self::Open,
+            WireResumeOffer::Resumed => Self::Resumed,
+            WireResumeOffer::Superseded => Self::Superseded,
+        })
+    }
+}
+
 /// One report the runtime made to the tab that shows the session.
 #[derive(Debug, Clone, Serialize, Deserialize, VariantNames)]
 #[serde(tag = "report", content = "body", rename_all = "snake_case")]
@@ -155,6 +187,7 @@ pub enum WireTabReport {
     Reconcile(WireReconcileReport),
     StopLatch(WireStopLatch),
     RunStarted(WireRunStarted),
+    ResumeOffer(WireResumeOffer),
 }
 
 /// A [`WireTabReport`] numbered within its attachment, from 1.
@@ -171,6 +204,7 @@ pub struct WireTabSections {
     pub stop_latch: WireStopLatch,
     pub reconcile: Option<WireReconcileReport>,
     pub run_started: Option<WireRunStarted>,
+    pub resume_offer: WireResumeOffer,
 }
 
 impl WireTabSections {
@@ -184,6 +218,7 @@ impl WireTabSections {
             WireTabReport::StopLatch(latch) => self.stop_latch = *latch,
             WireTabReport::Reconcile(report) => self.reconcile = Some(report.clone()),
             WireTabReport::RunStarted(run) => self.run_started = Some(run.clone()),
+            WireTabReport::ResumeOffer(offer) => self.resume_offer = *offer,
             WireTabReport::Delivery(_) | WireTabReport::PersonPrompt { .. } => {}
         }
     }
@@ -199,17 +234,24 @@ pub struct TabReportChannels {
     pub person_prompts: Broadcast<Option<Controller>>,
     pub run_starts: RunStarts,
     pub stop_latch: Arc<StopLatch>,
+    /// What the session's reopening found cut off, whose resume offer the tab follows.
+    pub restored: RestoredInterruption,
 }
 
 impl TabReportChannels {
-    /// The channels `tab` reads, beside the session's `stop_latch`.
-    pub fn of(tab: &TabRuntime, stop_latch: Arc<StopLatch>) -> Self {
+    /// The channels `tab` reads, beside the session's `stop_latch` and `restored`.
+    pub fn of(
+        tab: &TabRuntime,
+        stop_latch: Arc<StopLatch>,
+        restored: RestoredInterruption,
+    ) -> Self {
         Self {
             reconcile: tab.reconcile_reports.clone(),
             delivery: tab.delivery_reports.clone(),
             person_prompts: tab.person_prompts.clone(),
             run_starts: tab.run_starts.clone(),
             stop_latch,
+            restored,
         }
     }
 
@@ -228,6 +270,7 @@ impl TabReportChannels {
             }
             WireTabReport::StopLatch(WireStopLatch { failed }) => self.stop_latch.latch(failed),
             WireTabReport::RunStarted(run) => self.run_starts.publish(&FromWire::from_wire(run)?),
+            WireTabReport::ResumeOffer(offer) => self.restored.hear(FromWire::from_wire(offer)?),
         }
         Ok(())
     }
@@ -280,7 +323,7 @@ enum Heard {
     RunStarted(InteractiveRun),
     Delivery(DeliveryReport),
     PersonPrompt(Option<Controller>),
-    LatchMoved,
+    Moved,
 }
 
 /// One attachment's tab reports: what the runtime reported since the attachment followed its
@@ -294,6 +337,8 @@ pub struct TabReports {
     run_starts: Receiver<InteractiveRun>,
     stop_latch: Arc<StopLatch>,
     latch_moves: Receiver<()>,
+    restored: RestoredInterruption,
+    offer_moves: Receiver<()>,
     attached: Option<CaudraId>,
     sections: TabSections,
 }
@@ -308,6 +353,7 @@ impl TabReports {
             stop_latch: stop_latch.project(),
             reconcile: reconciled.map(|report| report.project()),
             run_started: None,
+            resume_offer: channels.restored.resume_offer().project(),
         };
         Self {
             reconcile,
@@ -316,6 +362,8 @@ impl TabReports {
             run_starts: channels.run_starts.subscribe(),
             latch_moves: stop_latch.watch(),
             stop_latch,
+            offer_moves: channels.restored.watch(),
+            restored: channels.restored.clone(),
             attached,
             sections: TabSections(Arc::new(Mutex::new(sections))),
         }
@@ -354,7 +402,10 @@ impl TabReports {
                     heard(&self.delivery, Heard::Delivery),
                     heard(&self.person_prompts, Heard::PersonPrompt),
                 ),
-                heard(&self.latch_moves, |()| Heard::LatchMoved),
+                future::or(
+                    heard(&self.latch_moves, |()| Heard::Moved),
+                    heard(&self.offer_moves, |()| Heard::Moved),
+                ),
             ),
         )
         .await
@@ -367,7 +418,7 @@ impl TabReports {
             Some(Heard::RunStarted(run)) => started = Some(run),
             Some(Heard::Delivery(report)) => delivered = Some(report),
             Some(Heard::PersonPrompt(controller)) => prompted = Some(controller),
-            Some(Heard::LatchMoved) | None => {}
+            Some(Heard::Moved) | None => {}
         }
         let mut sections = self.sections.held();
         let mut reports = Vec::new();
@@ -402,6 +453,12 @@ impl TabReports {
         if latch != sections.stop_latch {
             sections.stop_latch = latch;
             reports.push(WireTabReport::StopLatch(latch));
+        }
+        self.offer_moves.drain();
+        let offer = self.restored.resume_offer().project();
+        if offer != sections.resume_offer {
+            sections.resume_offer = offer;
+            reports.push(WireTabReport::ResumeOffer(offer));
         }
         reports
             .into_iter()
@@ -505,6 +562,7 @@ mod tests {
             .publish(&DeliveryReport::StopFailed(ERROR.to_owned()));
         runtime.person_prompts.publish(&None);
         runtime.stop_latch.settle_for_test(true);
+        runtime.restored.hear(ResumeOffer::Resumed);
         frames.extend(reports.drain());
 
         let mut folded = at_snapshot.clone();
@@ -516,6 +574,7 @@ mod tests {
             stop_latch: runtime.stop_latch.project(),
             reconcile: Some(reconciled().project()),
             run_started: Some(run(LATER_RUN).project()),
+            resume_offer: runtime.restored.resume_offer().project(),
         });
         (json(&at_snapshot), json(&folded), held)
     }
@@ -524,6 +583,7 @@ mod tests {
     #[test_case("/stop_latch" ; "stop_latch")]
     #[test_case("/reconcile" ; "reconcile")]
     #[test_case("/run_started/run_id" ; "run_started")]
+    #[test_case("/resume_offer" ; "resume_offer")]
     fn sections_folded_with_the_reports_after_them_match_the_host(section: &str) {
         let (at_snapshot, folded, held) = folded_and_held();
         assert_ne!(
@@ -646,6 +706,7 @@ mod tests {
             .publish(&DeliveryReport::StopFailed(ERROR.to_owned()));
         host.person_prompts.publish(&Some(controller(ASKER)));
         host.stop_latch.settle_for_test(false);
+        host.restored.hear(ResumeOffer::Resumed);
 
         let sent = at_host.drain();
         for frame in &sent {
@@ -700,6 +761,7 @@ mod tests {
             WireTabReport::Reconcile(reconciled().project()),
             WireTabReport::StopLatch(WireStopLatch { failed: true }),
             WireTabReport::RunStarted(run(FIRST_RUN).project()),
+            WireTabReport::ResumeOffer(WireResumeOffer::Superseded),
         ]
     }
 

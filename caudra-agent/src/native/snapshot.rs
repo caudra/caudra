@@ -315,8 +315,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::agent::aside::{AsideChange, AsideEnd, AsideEvent};
     use crate::native::{
-        WireGoalState, WireModelRoute, WirePeer, WireRestored, WireSelectedMode, WireStopLatch,
-        WireTranscriptRef,
+        WireGoalState, WireModelRoute, WirePeer, WireRestored, WireResumeOffer, WireSelectedMode,
+        WireStopLatch, WireTranscriptRef,
     };
     use crate::session::control::Controller;
     use crate::session::{
@@ -614,6 +614,7 @@ pub(crate) mod tests {
             stop_latch: WireStopLatch { failed: false },
             reconcile: None,
             run_started: None,
+            resume_offer: WireResumeOffer::Open,
         }
     }
 

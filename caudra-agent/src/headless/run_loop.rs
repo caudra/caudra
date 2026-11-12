@@ -855,7 +855,11 @@ pub(super) async fn spawn_prepared_session(
         #[cfg(debug_assertions)]
         asides: Some(aside.clone()),
     };
-    let tab_reports = TabReportChannels::of(&params.tab, Arc::clone(&shares.stop_latch));
+    let tab_reports = TabReportChannels::of(
+        &params.tab,
+        Arc::clone(&shares.stop_latch),
+        restored_interruption.clone(),
+    );
     let owed = OwedRuntimes {
         background_enabled,
         state_dir: state_dir.clone(),

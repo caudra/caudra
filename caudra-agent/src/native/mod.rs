@@ -148,8 +148,8 @@ pub use query::{
 };
 pub use report::{
     TabReportChannels, TabReports, TabSections, WireDeliveryReport, WireReconcileReport,
-    WireRecovered, WireRunStarted, WireScheduledRetry, WireStopLatch, WireTabReport,
-    WireTabReportFrame, WireTabSections,
+    WireRecovered, WireResumeOffer, WireRunStarted, WireScheduledRetry, WireStopLatch,
+    WireTabReport, WireTabReportFrame, WireTabSections,
 };
 pub use snapshot::{
     WireBoundaryFrame, WireOpenAside, WirePendingAsk, WireQueueDelivery, WireQueueEntry,

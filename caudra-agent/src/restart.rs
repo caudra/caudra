@@ -13,6 +13,7 @@ use caudra_storage::background::{JobKind, JobOwner};
 use caudra_storage::sessions::StoredOpenRun;
 use caudra_storage::shell_history::ShellExecutionRecord;
 use event_listener::Event;
+use flume::{Receiver, Sender, TrySendError};
 use serde::Serialize;
 use serde_json::Value;
 use tracing::warn;
@@ -192,6 +193,17 @@ struct Restored {
     /// Whether the session starts the run that resumes what was cut off on its own.
     resumes: bool,
     reopened: Option<ReopenedWork>,
+    /// Where the host's resume stands, on a copy of a session another host runs.
+    heard: ResumeOffer,
+    /// Who hears the offer move.
+    watchers: Vec<Sender<()>>,
+}
+
+impl Restored {
+    fn offer_moved(&mut self) {
+        self.watchers
+            .retain(|watcher| !matches!(watcher.try_send(()), Err(TrySendError::Disconnected(()))));
+    }
 }
 
 /// What a session's reopening found cut off, and where its resume stands.
@@ -213,8 +225,9 @@ enum ResumeState {
 }
 
 /// Where the resume a tab offers stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ResumeOffer {
+    #[default]
     Open,
     /// Another tab resumed the work, or asked the session to.
     Resumed,
@@ -354,6 +367,7 @@ impl RestoredInterruption {
             ResumeState::Requested | ResumeState::Claimed | ResumeState::Superseded => false,
             ResumeState::Settled(_) | ResumeState::Awaiting => {
                 reopened.resume = ResumeState::Claimed;
+                restored.offer_moved();
                 true
             }
         }
@@ -361,27 +375,39 @@ impl RestoredInterruption {
 
     /// Where the resume a tab offers stands.
     pub fn resume_offer(&self) -> ResumeOffer {
-        match self
-            .restored()
-            .reopened
-            .as_ref()
-            .map(|reopened| &reopened.resume)
-        {
+        let restored = self.restored();
+        match restored.reopened.as_ref().map(|reopened| &reopened.resume) {
             Some(ResumeState::Requested | ResumeState::Claimed) => ResumeOffer::Resumed,
             Some(ResumeState::Superseded) => ResumeOffer::Superseded,
-            _ => ResumeOffer::Open,
+            Some(ResumeState::Settled(_) | ResumeState::Awaiting) => ResumeOffer::Open,
+            None => restored.heard,
         }
+    }
+
+    /// Wakes each time the offer moves, for a reader that cannot read it in place.
+    pub fn watch(&self) -> Receiver<()> {
+        let (moved, moves) = flume::bounded(1);
+        self.restored().watchers.push(moved);
+        moves
+    }
+
+    /// Takes where the host's resume stands, on a copy of a session another host runs.
+    pub(crate) fn hear(&self, offer: ResumeOffer) {
+        let mut restored = self.restored();
+        restored.heard = offer;
+        restored.offer_moved();
     }
 
     /// Ends the resume a tab's `/continue` offers as a run starts.
     pub fn supersede(&self) {
-        if let Some(reopened) = self
-            .restored()
+        let mut restored = self.restored();
+        if let Some(reopened) = restored
             .reopened
             .as_mut()
             .filter(|reopened| matches!(reopened.resume, ResumeState::Awaiting))
         {
             reopened.resume = ResumeState::Superseded;
+            restored.offer_moved();
         }
     }
 
@@ -395,7 +421,10 @@ impl RestoredInterruption {
                 return Err(NOTHING_AWAITS_RESUME.into());
             };
             match reopened.resume {
-                ResumeState::Awaiting => reopened.resume = ResumeState::Requested,
+                ResumeState::Awaiting => {
+                    reopened.resume = ResumeState::Requested;
+                    restored.offer_moved();
+                }
                 ResumeState::Requested | ResumeState::Claimed => return Ok(()),
                 ResumeState::Settled(_) | ResumeState::Superseded => {
                     return Err(NOTHING_AWAITS_RESUME.into());

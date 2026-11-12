@@ -12,6 +12,7 @@ use caudra_agent::native::{
     HeldReader, MirrorError, SessionCopy, StandIns, TabReportChannels, WireTabReport,
     WireTabReportFrame, WireTranscriptChunk, WireTranscriptRef, WireValueChunk, WireValueRef,
 };
+use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::control::ControlError;
 use flume::{Receiver, Sender};
 use smol::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -214,10 +215,16 @@ pub async fn attach(
     let mut copy = SessionCopy::open(&snapshot, &reader, model_slot, path_locks)
         .await
         .map_err(|error| error.to_string())?;
-    let tab_reports = TabReportChannels::of(&tab.runtime, Arc::clone(&copy.shares().stop_latch));
-    if let Some(reconcile) = copy.tab().reconcile.clone() {
+    let tab_reports = TabReportChannels::of(
+        &tab.runtime,
+        Arc::clone(&copy.shares().stop_latch),
+        RestoredInterruption::default(),
+    );
+    let reconciled = copy.tab().reconcile.clone().map(WireTabReport::Reconcile);
+    let offer = WireTabReport::ResumeOffer(copy.tab().resume_offer);
+    for report in reconciled.into_iter().chain([offer]) {
         tab_reports
-            .deliver(WireTabReport::Reconcile(reconcile))
+            .deliver(report)
             .map_err(|error| error.to_string())?;
     }
     let events = copy.events().subscribe_envelopes();
@@ -257,7 +264,7 @@ pub async fn attach(
         runtimes,
         automation_events: Default::default(),
         mcp: Default::default(),
-        restored: Default::default(),
+        restored: tab_reports.restored.clone(),
         resources,
         shares: copy.shares().clone(),
         intents: None,
