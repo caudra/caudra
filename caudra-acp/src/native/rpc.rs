@@ -65,6 +65,10 @@ pub struct WireReply {
 
 pub type WireResult = Result<WireOutcome, WireControlError>;
 
+fn is_false(flag: &bool) -> bool {
+    !flag
+}
+
 /// What a controller composed, which the host resolves against its own workspace.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WirePrompt {
@@ -316,6 +320,10 @@ pub enum WireOperation {
     },
     SetMode {
         mode: StoredMode,
+        /// Leaves the session on the model in force, as a tab moving the model itself does,
+        /// rather than the one the mode was last left on.
+        #[serde(default, skip_serializing_if = "is_false")]
+        kept: bool,
     },
     SetThinking {
         thinking: String,

@@ -12,7 +12,7 @@ use caudra_agent::session::control::{
     AgentCommand, AsidePrompt, AsideRequest, AutomationControl, AutomationFuture, AutopilotReceipt,
     AutopilotRequest, CancelTarget, ControlCapabilities, ControlError, ControlReply,
     ControllerHold, ForkDraft, GoalRequest, HoldChange, HostFork, HostForking, LiveCommand,
-    ModeSelected, QueueAdmission, QueueListing, QueueOutcome, QueuePrompt, QueueRequest,
+    ModeModel, ModeSelected, QueueAdmission, QueueListing, QueueOutcome, QueuePrompt, QueueRequest,
     QueueWithdrawal, QueuedMessage, Restored, RunControl, SessionCommand, SessionControl,
     SessionModel, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation,
     TaskTarget, Transition, TransitionReceipt, UnsupportedControl, VacateHook, VacateRequest,
@@ -96,9 +96,16 @@ impl RemoteControl {
                     outcome => unexpected(outcome),
                 })
             }
-            SessionCommand::SetMode { mode, reply, .. } => {
-                self.ask(Ok(Op::SetMode { mode }), reply, ModeSelected::try_from)
-            }
+            SessionCommand::SetMode {
+                mode, model, reply, ..
+            } => self.ask(
+                Ok(Op::SetMode {
+                    mode,
+                    kept: model == ModeModel::Kept,
+                }),
+                reply,
+                ModeSelected::try_from,
+            ),
             SessionCommand::SetThinking { thinking, reply } => self.ask(
                 Ok(Op::SetThinking { thinking }),
                 reply,

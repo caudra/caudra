@@ -873,8 +873,8 @@ pub enum SessionCommand {
         /// The plan a controller that keeps its plan names for the mode, planned in and bound
         /// in place of the one the session would pick.
         plan: Option<PlanTarget>,
-        /// The model a move to another mode leaves the session on. Never on the wire: a
-        /// remote controller's pick takes the remembered one.
+        /// The model a move to another mode leaves the session on. An ACP controller's pick
+        /// takes the remembered one; a native tab says whether it keeps the one in force.
         model: ModeModel,
         reply: ControlReply<ModeSelected>,
     },

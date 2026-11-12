@@ -424,11 +424,14 @@ impl HostRpc {
                     model: model.into(),
                 },
             ),
-            WireOperation::SetMode { mode } => self.ask(
+            WireOperation::SetMode { mode, kept } => self.ask(
                 |reply| SessionCommand::SetMode {
                     mode,
                     plan: None,
-                    model: ModeModel::Remembered,
+                    model: match kept {
+                        true => ModeModel::Kept,
+                        false => ModeModel::Remembered,
+                    },
                     reply,
                 },
                 WireOutcome::from,
@@ -1409,6 +1412,7 @@ mod tests {
             }),
             Kind::SetMode => Row::Remote(Op::SetMode {
                 mode: StoredMode::Build,
+                kept: false,
             }),
             Kind::SetThinking => Row::Remote(Op::SetThinking {
                 thinking: ThinkingConfig::Off.to_string(),
