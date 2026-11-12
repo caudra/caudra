@@ -1084,7 +1084,8 @@ pub enum ServeAction {
         #[arg(long, value_name = "NAME|IP")]
         interface: Option<String>,
     },
-    /// List or revoke the Caudra processes paired with the running server
+    /// List the Caudra processes paired with the running server, revoke one, or let its TUI
+    /// open sessions here
     Nodes {
         #[command(subcommand)]
         action: NodesAction,
@@ -1117,6 +1118,22 @@ pub enum NodesAction {
         /// The node's id, as caudra serve nodes list prints it
         id: String,
     },
+    /// Let a node's TUI open sessions through the running server, or stop it.
+    /// Pairing never allows it
+    Tui {
+        /// The node's id, as caudra serve nodes list prints it
+        id: String,
+        #[arg(value_enum)]
+        grant: TuiGrant,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum TuiGrant {
+    /// Allow it
+    On,
+    /// Take it away
+    Off,
 }
 
 #[derive(Subcommand)]
@@ -1918,6 +1935,16 @@ mod tests {
         &["caudra", "serve", "nodes", "revoke", NODE_ID],
         ServeAction::Nodes { action: NodesAction::Revoke { id: NODE_ID.to_owned() } } ;
         "revoke_node"
+    )]
+    #[test_case(
+        &["caudra", "serve", "nodes", "tui", NODE_ID, "on"],
+        ServeAction::Nodes { action: NodesAction::Tui { id: NODE_ID.to_owned(), grant: TuiGrant::On } } ;
+        "grant_a_nodes_tui"
+    )]
+    #[test_case(
+        &["caudra", "serve", "nodes", "tui", NODE_ID, "off"],
+        ServeAction::Nodes { action: NodesAction::Tui { id: NODE_ID.to_owned(), grant: TuiGrant::Off } } ;
+        "take_a_nodes_tui_grant_away"
     )]
     fn serve_actions_ask_the_running_server(args: &[&str], expected: ServeAction) {
         let cli = Cli::try_parse_from(args).unwrap();

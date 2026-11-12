@@ -25,7 +25,7 @@ import {
 } from "@/components/ui/sheet"
 import { HelpButton } from "@/docs/help-button"
 import { formatTime, type PanelSheet } from "@/devices/devices-panel"
-import type { LinkedNode, NodeInstance, NodePolicy } from "@/nodes/api"
+import { TUI_GRANT, type LinkedNode, type NodeInstance, type NodePolicy } from "@/nodes/api"
 import { PairDialog } from "@/nodes/pair-dialog"
 import type { ProcessKind } from "@/events/stream"
 import { OFFLINE, PAUSED, useApp } from "@/store"
@@ -39,6 +39,7 @@ export const ONLINE = "Online"
 export { OFFLINE, PAUSED }
 export const REVOKE_DETAIL =
   "Its links and sockets close, and it cannot link again, even with a new invitation. Its sessions keep running where it runs."
+export const TUI_ACCESS = "Its TUI can open sessions through this server"
 export const PROCESS_KINDS: Record<ProcessKind, string> = { tui: "Terminal UI", headless: "Headless", server: "Server" }
 
 /** How the instance's Caudra differs from the hub's, or null when it runs the same. */
@@ -131,6 +132,21 @@ function Revoke({ node }: { node: LinkedNode }) {
   )
 }
 
+function TuiAccess({ node }: { node: LinkedNode }) {
+  const grant = useApp((state) => state.grantNodeTui)
+  return (
+    <label className="flex min-h-11 items-center gap-2 text-xs">
+      <input
+        type="checkbox"
+        checked={node.scopes.includes(TUI_GRANT)}
+        onChange={(event) => void grant(node.id, event.target.checked)}
+        data-testid="node-tui-grant"
+      />
+      {TUI_ACCESS}
+    </label>
+  )
+}
+
 function Reach({ node }: { node: LinkedNode }) {
   if (node.revoked_at !== null) {
     return <Badge variant="destructive">Revoked {formatTime(node.revoked_at)}</Badge>
@@ -180,6 +196,7 @@ function NodeCard({ node }: { node: LinkedNode }) {
             <Revoke node={node} />
           </div>
         ))}
+      {paired && <TuiAccess node={node} />}
     </li>
   )
 }

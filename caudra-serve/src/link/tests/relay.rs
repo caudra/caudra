@@ -30,7 +30,7 @@ use url::Url;
 use super::native::{Echo, Shown};
 use super::{FIRST_EPOCH, POLL, WAIT, WEBSOCKET_SCHEME, link_hub};
 use crate::link::channels::open_native;
-use crate::link::registry::{TUI_GRANT, node_id};
+use crate::link::registry::node_id;
 use crate::link::{LINK_PATH, LinkHub, hello, now_ms};
 use crate::test_server::private_dir;
 
@@ -105,7 +105,7 @@ impl Process {
     /// Links a process of a node the hub granted `tui`.
     async fn granted(hub: &Arc<LinkHub>) -> Self {
         let process = Self::link(hub).await;
-        hub.pairing.registry.grant(&process.key, TUI_GRANT).unwrap();
+        hub.grant_tui(&process.key, true).await.unwrap().unwrap();
         process
     }
 
@@ -248,6 +248,24 @@ async fn a_link_without_the_tui_grant_is_refused_before_any_host_hears_of_it() {
     );
     assert!(host.joined().is_empty());
     assert!(holder.held_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_node_granted_tui_is_served_and_taking_the_grant_refuses_it_again() {
+    let shown = CaudraId::generate();
+    let (hub, _host, _state) = hub_hosting(shown);
+    let opener = Process::link(&hub).await;
+    let hub_key = node_id(hub.acceptor.identity());
+
+    let ungranted = opener.open(&hub_key, shown).await;
+    hub.grant_tui(&opener.key, true).await.unwrap().unwrap();
+    let granted = opener.open(&hub_key, shown).await;
+    hub.grant_tui(&opener.key, false).await.unwrap().unwrap();
+    let taken_away = opener.open(&hub_key, shown).await;
+
+    assert_eq!(refusal(ungranted), CloseCode::PolicyDenied);
+    assert!(granted.is_ok(), "{:?}", granted.err());
+    assert_eq!(refusal(taken_away), CloseCode::PolicyDenied);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -200,14 +200,22 @@ impl NodeRegistry {
             }))
     }
 
-    /// Gives node `id` `scope`.
-    #[cfg(test)]
-    pub(super) fn grant(&self, id: &str, scope: &str) -> Result<(), LinkError> {
+    /// Gives node `id` the [`TUI_GRANT`], or takes it away, and answers its record, or `None`
+    /// when no node has that id.
+    pub(crate) fn grant_tui(
+        &self,
+        id: &str,
+        granted: bool,
+    ) -> Result<Option<NodeRecord>, LinkError> {
         self.update(|nodes| {
-            for node in nodes.iter_mut().filter(|node| node.id == id) {
-                node.scopes.insert(scope.to_owned());
-            }
-            Ok(())
+            Ok(nodes.iter_mut().find(|node| node.id == id).map(|node| {
+                if granted {
+                    node.scopes.insert(TUI_GRANT.to_owned());
+                } else {
+                    node.scopes.remove(TUI_GRANT);
+                }
+                node.clone()
+            }))
         })
     }
 
