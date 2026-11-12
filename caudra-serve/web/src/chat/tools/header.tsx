@@ -5,6 +5,7 @@ import {
   CircleHelpIcon,
   CircleIcon,
   HandIcon,
+  MinusIcon,
   SquareIcon,
   TriangleAlertIcon,
   XIcon,
@@ -14,7 +15,7 @@ import type { ReactNode } from "react"
 
 import { formatElapsed } from "@/chat/clock"
 import { Clock } from "@/chat/clock-leaf"
-import { CHIP_LABELS, type HeaderClock, type HeaderParts } from "@/chat/tools/model"
+import { EARLY_NOTE, PROVENANCE_LABELS, type HeaderClock, type HeaderParts } from "@/chat/tools/model"
 import type { Execution } from "@/chat/types"
 import { cn } from "@/lib/utils"
 import "@/chat/tools/tools.css"
@@ -31,12 +32,27 @@ const STATE_ICONS: Partial<Record<Execution, LucideIcon>> = {
 }
 
 /** A call's state in a slot that never changes width, named for screen
- * readers. A finished call that went wrong draws a warning, never a check. */
-export function StateSlot({ execution, label, problem = false }: { execution: Execution; label: string; problem?: boolean }) {
-  const Icon = problem ? TriangleAlertIcon : STATE_ICONS[execution]
+ * readers. A finished call that went wrong draws a warning, never a check,
+ * and one the response left behind a dash, never a cross. */
+export function StateSlot({ execution, label, problem = false, abandoned = false }: { execution: Execution; label: string; problem?: boolean; abandoned?: boolean }) {
+  const Icon = abandoned ? MinusIcon : problem ? TriangleAlertIcon : STATE_ICONS[execution]
   return (
-    <span className="tool-state" role="img" aria-label={label} data-execution={execution} data-problem={problem || undefined}>
+    <span className="tool-state" role="img" aria-label={label} data-execution={execution} data-problem={problem || undefined} data-abandoned={abandoned || undefined}>
       {Icon ? <Icon aria-hidden /> : <span className="tool-spinner" aria-hidden />}
+    </span>
+  )
+}
+
+/** Why a call stands where it does. Only what follows its first word
+ * ellipsizes, so a line too short for all of it still says how the call went
+ * ("Finished, th…"), with the whole text in `title`. */
+function Qualifier({ text, hidden }: { text: string; hidden: boolean }) {
+  const space = text.indexOf(" ")
+  const lead = space < 0 ? text.length : space
+  return (
+    <span className="tool-qualifier" title={text} aria-hidden={hidden || undefined}>
+      <span>{text.slice(0, lead)}</span>
+      <span className="tool-qualifier-rest">{text.slice(lead)}</span>
     </span>
   )
 }
@@ -67,15 +83,17 @@ export function ToolHeader({
     <div className="tool-header" data-tone={parts.tone ?? undefined} data-has-action={action ? true : undefined}>
       <button type="button" className="tool-toggle" aria-expanded={open} onClick={onToggle}>
         <ChevronRightIcon className="tool-chevron" aria-hidden />
-        <StateSlot execution={parts.execution} label={parts.state} problem={parts.problem !== null} />
+        <StateSlot execution={parts.execution} label={parts.state} problem={parts.problem !== null} abandoned={parts.abandoned} />
         <Icon className="tool-icon" aria-hidden />
         <span className="tool-verb">{parts.verb}</span>
         <span className={cn("tool-target", parts.literal && "font-mono")}>{parts.target}</span>
-        {parts.qualifier && <span className="tool-qualifier">{parts.qualifier}</span>}
+        {parts.qualifier && (
+          <Qualifier text={parts.qualifier} hidden={parts.qualifier === parts.state} />
+        )}
         {parts.annotation && <span className="tool-annotation">{parts.annotation}</span>}
         {parts.chips.map((chip) => (
-          <span key={chip} className="tool-chip" data-chip={chip}>
-            {CHIP_LABELS[chip]}
+          <span key={chip} className="tool-chip" data-chip={chip} title={EARLY_NOTE}>
+            {PROVENANCE_LABELS[chip]}
           </span>
         ))}
       </button>

@@ -1,4 +1,4 @@
-import type { ToolOutput } from "@/acp/structured"
+import type { AbandonReason, ToolOutput } from "@/acp/structured"
 import { brief } from "@/chat/budget"
 import { isOpen } from "@/chat/calls"
 import { fallbackVerb, toolEntry, type Verbs } from "@/chat/tools/registry"
@@ -31,6 +31,8 @@ export interface HeaderParts {
   execution: Execution
   /** How a finished call still went wrong, which its state slot draws instead of a check. */
   problem: Problem | null
+  /** The response left the call behind, which its state slot draws as a dash and never as a failure. */
+  abandoned: boolean
   /** What the state slot says to someone who cannot see it. */
   state: string
   verb: string
@@ -39,7 +41,7 @@ export interface HeaderParts {
   /** Why it stands where it does: a stage, an outcome, an exit. */
   qualifier: string | null
   annotation: string | null
-  chips: readonly Exclude<Provenance, "ordinary">[]
+  chips: readonly "early"[]
   tone: Tone
   clock: HeaderClock
 }
@@ -56,7 +58,7 @@ export const STATE_LABELS: Record<Execution, string> = {
   unknown: "Status unavailable",
 }
 
-export const CHIP_LABELS: Record<Exclude<Provenance, "ordinary">, string> = {
+export const PROVENANCE_LABELS: Record<Exclude<Provenance, "ordinary">, string> = {
   early: "Early",
   adopted: "Adopted",
   abandoned: "Abandoned",
@@ -67,10 +69,15 @@ const OUTCOME_LABELS: Record<OutcomeDetail, string | null> = {
   timeout: "Timed out",
   invalidInput: "Invalid input",
   notFound: "Not found",
-  revised: "Revised arguments",
   empty: "Nothing found",
   other: null,
 }
+
+export const ABANDONED_FINISHED = "Finished, then abandoned"
+export const ARGUMENTS_CHANGED = "Arguments changed"
+export const EARLY_NOTE = "It started before the response finished."
+const EARLY: HeaderParts["chips"] = ["early"]
+const NO_CHIPS: HeaderParts["chips"] = []
 
 /** States worth a word beside the target; a running or settled call says it with its verb. */
 const STATE_QUALIFIED: ReadonlySet<Execution> = new Set(["drafting", "queued", "awaitingApproval", "cancelling", "cancelled", "unknown"])
@@ -116,12 +123,18 @@ function verbOf(call: ToolCallState): string {
   return verbFor(call.execution, call.toolName, card?.verbs ?? toolEntry(card?.family, call.toolName).verbs, card?.label)
 }
 
-/** What the call works on: its title, or the command when the title only
- * names the tool or repeats the verb. */
+/** What the server's preview of the call names, which outlives a start that clears the title. */
+function previewTarget(call: ToolCallState): string | null {
+  const preview = call.structured?.preview
+  return preview && !("deferred" in preview) ? preview.preview : null
+}
+
+/** What the call works on: its title, or the command, else what its preview
+ * named, when the title only names the tool or repeats the verb. */
 function targetOf(call: ToolCallState, verb: string): string {
   const { title, toolName } = call
   const named = title === "" || title === toolName || title === call.structured?.card?.label || title === verb
-  const text = named ? (commandOf(call.rawInput) ?? "") : title.startsWith(`${verb} `) ? title.slice(verb.length + 1) : title
+  const text = named ? (commandOf(call.rawInput) ?? previewTarget(call) ?? "") : title.startsWith(`${verb} `) ? title.slice(verb.length + 1) : title
   return brief(text.trim())
 }
 
@@ -138,6 +151,11 @@ function qualifierOf(call: ToolCallState, output: ToolOutput | null, problem: Pr
   if (call.execution === "failed") return (call.outcome && OUTCOME_LABELS[call.outcome]) ?? exitLabel(output) ?? STATE_LABELS.failed
   if (STATE_QUALIFIED.has(call.execution)) return STATE_LABELS[call.execution]
   return exitLabel(output) ?? (problem === null ? null : PROBLEM_LABELS[problem].state)
+}
+
+/** Whether the call failed, which a call the response left behind never counts as. */
+export function isFailure(call: Pick<ToolCallState, "execution"> & Partial<Pick<ToolCallState, "provenance">>): boolean {
+  return call.execution === "failed" && call.provenance !== "abandoned"
 }
 
 /** The problem a call the server counts as succeeded still had, from its output. */
@@ -168,34 +186,72 @@ function clockOf(call: ToolCallState): HeaderClock {
   return !isOpen(call.execution) && call.durationMs !== undefined ? { ms: call.durationMs } : null
 }
 
+/** Why a run was left behind, and whether it ran to its end, or null where that is not known. */
+export interface LeftBehind {
+  reason: AbandonReason
+  finished: boolean | null
+}
+
+/** How a call came to run, top-level or inside a batch. */
+export interface Marked {
+  execution: Execution
+  provenance?: Provenance
+  revised?: boolean
+  abandoned?: LeftBehind
+}
+
+/** How the call was left behind, as far as is true. A turn that ends, by
+ * stop or by error, leaves its early runs behind once they have a result,
+ * and a cancelled run has one, so the server says it finished and that the
+ * response started over. It did neither, and the reason is not known. */
+export function leftBehind({ execution, abandoned }: Pick<Marked, "execution" | "abandoned">): LeftBehind | undefined {
+  if (abandoned?.finished !== true || execution !== "cancelled") return abandoned
+  return { reason: abandoned.reason === "stream_reset" ? "other" : abandoned.reason, finished: false }
+}
+
+/** What how a call came to run adds to its header: an early call carries a
+ * quiet chip, an adopted one reads as any call, one the response left
+ * behind reads as abandoned, never as failed, and says whether it had
+ * finished, and one whose arguments the response changed says so. */
+export function provenanceParts(parts: HeaderParts, marked: Marked): HeaderParts {
+  const { provenance, revised } = marked
+  if (provenance === "abandoned") {
+    const said = leftBehind(marked)?.finished ? ABANDONED_FINISHED : PROVENANCE_LABELS.abandoned
+    return { ...parts, abandoned: true, problem: null, state: said, qualifier: said, tone: null, chips: NO_CHIPS }
+  }
+  return { ...parts, chips: provenance === "early" ? EARLY : NO_CHIPS, qualifier: revised ? ARGUMENTS_CHANGED : parts.qualifier }
+}
+
 export function headerOf(call: ToolCallState): HeaderParts {
   const output = settledOutput(call)
   const verb = verbOf(call)
   const problem = problemOf(call)
-  return {
+  const parts: HeaderParts = {
     execution: call.execution,
     problem,
+    abandoned: false,
     state: problem === null ? STATE_LABELS[call.execution] : PROBLEM_LABELS[problem].state,
     verb,
     target: targetOf(call, verb),
     literal: !!toolEntry(call.structured?.card?.family, call.toolName).literal,
     qualifier: qualifierOf(call, output, problem),
     annotation: call.structured?.annotation || null,
-    chips: call.provenance === "ordinary" ? [] : [call.provenance],
+    chips: NO_CHIPS,
     tone: toneOf(call, output, problem),
     clock: clockOf(call),
   }
+  return provenanceParts(parts, call)
 }
 
 /** The tier a call takes: a running call the server draws in a window
- * follows there; failures, writes, diffs, images and reports show their
- * body, unless the server keeps the call to a row; everything else is a
- * line that opens on request. The reader's own choice, held by the row,
- * outranks all of it. */
+ * follows there; failures, calls whose arguments changed after they
+ * started, writes, diffs, images and reports show their body, unless the
+ * server keeps the call to a row; everything else is a line that opens on
+ * request. The reader's own choice, held by the row, outranks all of it. */
 export function tierOf(call: ToolCallState): Tier {
   const card = call.structured?.card
   if (card?.window && isOpen(call.execution)) return "window"
-  if (call.execution === "failed") return "card"
+  if (isFailure(call) || call.revised) return "card"
   if (card?.collapsed) return "row"
   if (card?.write || card?.family === REPORT_FAMILY || call.structured?.documents?.length) return "card"
   const output = settledOutput(call)

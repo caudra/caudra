@@ -70,17 +70,27 @@
   font-size: 0.75rem;
   color: var(--muted-foreground);
 }
+/* Every fact carries its separator in front, and the facts start one separator
+ * early, clipped, so no line, the first or a wrapped one, opens with a dot.
+ * Nothing in the facts takes focus, so the clip cuts no focus ring. */
 .turn-facts {
+  --turn-fact-separator: 1rem;
   display: flex;
   min-width: 0;
   flex: 1 1 auto;
   flex-wrap: wrap;
-  column-gap: 0.5rem;
+  margin-inline-start: calc(-1 * var(--turn-fact-separator));
+  clip-path: inset(0 0 0 var(--turn-fact-separator));
   font-variant-numeric: tabular-nums;
 }
-.turn-facts > span + span::before {
+.turn-facts:dir(rtl) {
+  clip-path: inset(0 var(--turn-fact-separator) 0 0);
+}
+.turn-facts > span::before {
   content: "·";
-  margin-right: 0.5rem;
+  display: inline-block;
+  width: var(--turn-fact-separator);
+  text-align: center;
   opacity: 0.6;
 }
 

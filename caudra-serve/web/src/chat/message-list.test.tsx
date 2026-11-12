@@ -6,6 +6,8 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { ChatPane } from "@/chat/chat-pane"
 import { MessageList } from "@/chat/message-list"
+import { ARGUMENTS_CHANGED } from "@/chat/tools/model"
+import { ALL_ABANDONED } from "@/chat/tools/summary"
 import { emptySession, reduce } from "@/chat/reducer"
 import type { ChatEvent, ChatSession } from "@/chat/types"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
@@ -57,6 +59,17 @@ const shell = (id: string): ChatEvent =>
 const printed = (id: string, tail: string): ChatEvent => ({ type: "structured", notification: { sessionId: SESSION, runId: 1, event: { type: "shellOutput", toolCallId: id, tail, bytes: tail.length } } })
 const exited = (id: string): ChatEvent =>
   says({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed", _meta: { caudra: { output: { Shell: { ...SHELL_FIXTURE.output.Shell, exit_code: 1 } } } } })
+
+const abandoned = (id: string, status: "completed" | "failed", finished: boolean): ChatEvent =>
+  says({
+    sessionUpdate: "tool_call_update",
+    toolCallId: id,
+    status,
+    _meta: { caudra: { provenance: "abandoned", abandoned: { reason: finished ? "not_claimed" : "stream_reset", finished }, ...(finished ? {} : { outcome: "cancelled" }) } },
+  })
+
+const revised = (id: string): ChatEvent =>
+  says({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed", _meta: { caudra: { provenance: "adopted", revised: true } } })
 
 /** A turn with a reply, two calls still running, and a second reply. */
 function working(): ChatSession {
@@ -151,6 +164,53 @@ describe("what a change to the transcript draws again", () => {
 
     expect(group.querySelector("[aria-expanded]")?.getAttribute("aria-expanded")).toBe("false")
     expect([...group.querySelectorAll(TOOL_CARD)].map((card) => card.getAttribute("data-tool"))).toEqual(["shell"])
+  })
+
+  test("a folded run still shows a call left behind after it finished, and counts every call left behind without calling it failed", () => {
+    const events: ChatEvent[] = [
+      prompt("u1"),
+      { type: "turn-started", promptId: "p1" },
+      read("f1"),
+      done("f1"),
+      shell("x1"),
+      abandoned("x1", "completed", true),
+      shell("x2"),
+      abandoned("x2", "failed", false),
+      { type: "turn-ended", promptId: "p1", stopReason: "end_turn", error: null },
+    ]
+    const { container } = shown(reduce({ ...emptySession(SESSION, DIR), readiness: "ready" }, events))
+    const group = container.querySelector(WORK_GROUP)!
+
+    expect(group.querySelector("[aria-expanded]")?.getAttribute("aria-expanded")).toBe("false")
+    expect([...group.querySelectorAll(TOOL_CARD)].map((card) => card.getAttribute("data-provenance"))).toEqual(["abandoned"])
+    expect(group.querySelector(".tool-summary")?.textContent).toBe("Read 1 file and ran 2 commands · 2 abandoned")
+    expect(group.querySelector(".tool-header")?.hasAttribute("data-tone")).toBe(false)
+  })
+
+  test("a folded run still shows a call that ran with arguments the response then changed", () => {
+    const events: ChatEvent[] = [prompt("u1"), { type: "turn-started", promptId: "p1" }, read("f1"), done("f1"), shell("x1"), revised("x1"), read("f2"), done("f2"), { type: "turn-ended", promptId: "p1", stopReason: "end_turn", error: null }]
+    const { container } = shown(reduce({ ...emptySession(SESSION, DIR), readiness: "ready" }, events))
+    const group = container.querySelector(WORK_GROUP)!
+
+    expect(group.querySelector("[aria-expanded]")?.getAttribute("aria-expanded")).toBe("false")
+    expect([...group.querySelectorAll(TOOL_CARD)].map((card) => card.querySelector(".tool-qualifier")?.textContent)).toEqual([ARGUMENTS_CHANGED])
+  })
+
+  test("a folded run whose every call was left behind draws the dash, not a check", () => {
+    const events: ChatEvent[] = [
+      prompt("u1"),
+      { type: "turn-started", promptId: "p1" },
+      shell("x1"),
+      abandoned("x1", "completed", true),
+      shell("x2"),
+      abandoned("x2", "failed", false),
+      { type: "turn-ended", promptId: "p1", stopReason: "end_turn", error: null },
+    ]
+    const { container } = shown(reduce({ ...emptySession(SESSION, DIR), readiness: "ready" }, events))
+    const slot = container.querySelector(WORK_GROUP)!.querySelector(".tool-header .tool-state")
+
+    expect(slot?.getAttribute("aria-label")).toBe(ALL_ABANDONED)
+    expect(slot?.hasAttribute("data-abandoned")).toBe(true)
   })
 
   test("an error notice leaves its announcement to the turn announcer, so drawing it again says nothing", () => {

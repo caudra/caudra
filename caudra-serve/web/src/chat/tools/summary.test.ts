@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 
 import type { StructuredTool } from "@/acp/structured"
 import { STATE_LABELS } from "@/chat/tools/model"
-import { SOME_FAILED, SOME_WENT_WRONG, workSummary, type WorkSummary } from "@/chat/tools/summary"
+import { ALL_ABANDONED, SOME_FAILED, SOME_WENT_WRONG, workSummary, type WorkSummary } from "@/chat/tools/summary"
 import type { Execution, ToolCallState, ToolItem } from "@/chat/types"
 import { runAt } from "@/test/transcript"
 
@@ -22,6 +22,11 @@ function tool(toolName: string, execution: Execution = "succeeded", durationMs: 
     subagentId: null,
   }
   return { type: "tool", key: `tool:${toolName}`, id: toolName, early: null, call }
+}
+
+function abandoned(execution: Execution): ToolItem {
+  const item = tool("shell", execution)
+  return { ...item, call: { ...item.call, provenance: "abandoned" } }
 }
 
 function exited(): ToolItem {
@@ -44,12 +49,17 @@ test.each<[string, ToolItem[], string]>([
   ["a cancellation", [tool("shell", "cancelled")], "Ran 1 command · 6.0s · 1 cancelled"],
   ["calls still running, untimed", [tool("file_read"), tool("shell", "running", null)], "Read 1 file and ran 1 command · 6.0s · 1 running"],
   ["calls never timed", [tool("file_read", "succeeded", null)], "Read 1 file"],
+  ["calls left behind, however they ended", [tool("file_read"), abandoned("succeeded"), abandoned("failed"), abandoned("cancelled")], "Read 1 file and ran 3 commands · 24s · 3 abandoned"],
 ])("%s", (_name, tools, text) => {
   expect(workSummary(tools).text).toBe(text)
 })
 
 test("a run counts what still runs and what failed, for the group to keep showing", () => {
   expect(workSummary([tool("shell", "running"), tool("shell", "failed"), tool("shell", "awaitingApproval")])).toMatchObject({ open: 2, failed: 1 })
+})
+
+test("a call left behind after it failed is no failure of the run", () => {
+  expect(workSummary([tool("file_read"), abandoned("failed")])).toMatchObject({ failed: 0, state: { execution: "succeeded", label: STATE_LABELS.succeeded, problem: false } })
 })
 
 test.each<[string, ToolItem[], string]>([
@@ -62,7 +72,7 @@ test.each<[string, ToolItem[], string]>([
   expect(workSummary(tools).text).toBe(text)
 })
 
-test.each<[string, ToolItem[], WorkSummary["state"]]>([
+test.each<[string, ToolItem[], Partial<WorkSummary["state"]>]>([
   ["only waiting for approval", [tool("file_read"), tool("shell", "awaitingApproval", null)], { execution: "awaitingApproval", label: STATE_LABELS.awaitingApproval, problem: false }],
   ["only being written", [tool("shell", "drafting", null)], { execution: "drafting", label: STATE_LABELS.drafting, problem: false }],
   ["only queued", [tool("shell", "queued", null)], { execution: "queued", label: STATE_LABELS.queued, problem: false }],
@@ -70,6 +80,8 @@ test.each<[string, ToolItem[], WorkSummary["state"]]>([
   ["approval first of all", [tool("shell", "running", null), tool("shell", "awaitingApproval", null)], { execution: "awaitingApproval", label: STATE_LABELS.awaitingApproval, problem: false }],
   ["a finished run that went wrong", [tool("file_read"), exited()], { execution: "succeeded", label: SOME_WENT_WRONG, problem: true }],
   ["a finished run with a failure", [exited(), tool("shell", "failed")], { execution: "failed", label: SOME_FAILED, problem: false }],
+  ["whose every call was left behind", [abandoned("succeeded"), abandoned("cancelled")], { execution: "succeeded", label: ALL_ABANDONED, problem: false, abandoned: true }],
+  ["that succeeded beside a call left behind", [tool("file_read"), abandoned("succeeded")], { execution: "succeeded", label: STATE_LABELS.succeeded, problem: false, abandoned: false }],
 ])("a run %s draws that state", (_name, tools, state) => {
-  expect(workSummary(tools).state).toEqual(state)
+  expect(workSummary(tools).state).toMatchObject(state)
 })

@@ -294,7 +294,7 @@ function usage(input: number, output: number, costUsd: number | null): ChatEvent
   } as ChatEvent
 }
 
-test("a turn holds its prompt, its work in the order it arrived, how it ended, and what it used", () => {
+test("a turn holds its prompt, its work in the order it arrived, how it ended, and what all its model requests used", () => {
   const first = reduce(emptySession(SESSION, DIR), [
     { type: "prompt-sent", promptId: PROMPT, messageId: "u1", text: "hi" },
     chunk("m1", "Looking."),
@@ -309,10 +309,10 @@ test("a turn holds its prompt, its work in the order it arrived, how it ended, a
 
   expect(first.turns.order).toHaveLength(1)
   expect(one).toMatchObject({ prompt: "user:u1", items: ["agent:m1", `tool:${CALL}`, "agent:m2", `usage:${PROMPT}`], state: "finished", startedAt: STARTED_AT, endedAt: SETTLED_AT })
-  expect(one.usage).toMatchObject({ inputTokens: 30, outputTokens: 7, costUsd: 0.75, priced: 1, reports: 1 })
+  expect(one.usage).toMatchObject({ inputTokens: 40, outputTokens: 12, costUsd: 1.25, priced: 1, reports: 1 })
   expect(two).toMatchObject({ prompt: "user:u2", state: "cancelled" })
   expect(two.usage).toMatchObject({ inputTokens: 1, outputTokens: 1, priced: 0, reports: 1 })
-  expect(second.totals).toMatchObject({ inputTokens: 31, outputTokens: 8, costUsd: 0.75, priced: 1, reports: 2 })
+  expect(second.totals).toMatchObject({ inputTokens: 41, outputTokens: 13, costUsd: 1.25, priced: 1, reports: 2 })
   expect(second.turns.owner[`tool:${CALL}`]).toBe(one.id)
 })
 

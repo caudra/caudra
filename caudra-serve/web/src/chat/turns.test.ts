@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test"
 
-import { addUsage, editTurns, lastKey, lastPrompt, lastTurn, NO_TURNS, NO_USAGE, transcriptKeys, turnKeys, turnsBefore, type Turns, type TurnsEdit, type UsageTotals } from "@/chat/turns"
+import { addUsage, editTurns, lastKey, lastPrompt, lastTurn, NO_TURNS, NO_USAGE, transcriptKeys, turnKeys, turnsBefore, turnUsage, type Turns, type TurnsEdit, type UsageTotals } from "@/chat/turns"
 
 const STARTED = 100
 const ENDED = 900
 const USED: UsageTotals = { ...NO_USAGE, inputTokens: 10, outputTokens: 4, costUsd: 0.25, priced: 1, reports: 1 }
+const MODEL = "claude-test"
 
 function edited(turns: Turns, edit: (turns: TurnsEdit) => void): Turns {
   const draft = editTurns(turns)
@@ -83,18 +84,18 @@ test.each(["finished", "failed", "cancelled"] as const)("a running turn ends as 
   expect(endedAgain).toBe(ended)
 })
 
-test("usage adds up on the turn that holds the item, and a correction takes it back", () => {
+test("usage adds up on the turn that holds the item, and an item no turn holds changes nothing", () => {
+  const changes: UsageTotals[] = []
   const reported = edited(conversation(), (edit) => {
     edit.addUsage("agent:1", USED)
     edit.addUsage("tool:1", USED)
-    edit.addUsage("agent:2", USED)
-    edit.addUsage("agent:2", addUsage(NO_USAGE, USED, -1))
-    edit.addUsage("unknown", USED)
+    changes.push(edit.addUsage("unknown", USED))
   })
   const [first, second] = turnsOf(reported)
 
-  expect(first.usage).toEqual({ ...NO_USAGE, inputTokens: 20, outputTokens: 8, costUsd: 0.5, priced: 2, reports: 2 })
+  expect(first.usage).toEqual({ ...NO_USAGE, inputTokens: 20, outputTokens: 8, costUsd: 0.5, priced: 1, reports: 1 })
   expect(second.usage).toEqual(NO_USAGE)
+  expect(changes).toEqual([NO_USAGE])
 })
 
 test("a change to one turn leaves every other turn, and an untouched list, the very same", () => {
@@ -115,15 +116,34 @@ test("a change to one turn leaves every other turn, and an untouched list, the v
   expect(touched.revs[first]).toBe(before.revs[first])
 })
 
-test("an item that is removed leaves its turn, and a removed prompt leaves the turn its work", () => {
-  const removed = edited(conversation(), (edit) => {
-    edit.remove("agent:1")
-    edit.remove("user:2")
-    edit.remove("unknown")
+test("a turn counts once however many requests it made, priced only while each was", () => {
+  const unpriced = { ...USED, costUsd: 0, priced: 0 }
+  const changes: UsageTotals[] = []
+  const turns = edited(conversation(), (edit) => {
+    changes.push(edit.addUsage("agent:2", USED))
+    changes.push(edit.addUsage("agent:2", unpriced))
   })
 
-  expect(turnsOf(removed)).toMatchObject([{ prompt: "user:1", items: ["tool:1"] }, { prompt: null, items: ["agent:2"] }])
-  expect(removed.owner).toEqual({ "user:1": removed.order[0], "tool:1": removed.order[0], "agent:2": removed.order[1] })
+  expect(changes).toEqual([USED, { ...USED, costUsd: 0, priced: -1, reports: 0 }])
+  expect(turnUsage(turnsOf(turns)[1])).toEqual({ ...addUsage(USED, USED), costUsd: USED.costUsd, priced: 0, reports: 1 })
+})
+
+test("a load's totals join the turn their prompt started, and a later load replaces them rather than adding", () => {
+  const replayed = { usage: USED, durationMs: null, model: MODEL }
+  const changes: UsageTotals[] = []
+  const turns = edited(conversation(), (edit) => {
+    changes.push(edit.replay("user:2", replayed))
+    changes.push(edit.addUsage("agent:2", USED))
+    changes.push(edit.replay("user:2", { ...replayed, durationMs: ENDED }))
+    changes.push(edit.replay("agent:1", replayed))
+  })
+  const [first, second] = turnsOf(turns)
+  const joined = { ...addUsage(USED, USED), reports: 1, priced: 1 }
+
+  expect(changes).toEqual([USED, addUsage(joined, USED, -1), NO_USAGE, NO_USAGE])
+  expect(turnUsage(second)).toEqual(joined)
+  expect(second.replayed).toEqual({ ...replayed, durationMs: ENDED })
+  expect(turnUsage(first)).toEqual(NO_USAGE)
 })
 
 test("the transcript's last item and last prompt are found from its end", () => {

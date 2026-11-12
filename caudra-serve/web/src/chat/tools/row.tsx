@@ -11,6 +11,7 @@ import { ToolHeader } from "@/chat/tools/header"
 import { useHeldHeight } from "@/chat/tools/held-height"
 import { headerOf, tierOf } from "@/chat/tools/model"
 import { useEver, useOpen } from "@/chat/tools/pins"
+import { ProvenanceNote } from "@/chat/tools/provenance"
 import { toolEntry } from "@/chat/tools/registry"
 import { ServicesContext, TranscriptContext, useShownItem, useTranscript } from "@/chat/transcript"
 import type { ToolItem } from "@/chat/types"
@@ -35,7 +36,7 @@ export const ToolView = memo(function ToolView({ item }: { item: ToolItem }) {
   const tier = useEver(`${sessionId}:${item.key}:window`, live === "window") && live !== "window" ? "card" : live
   const [open, setOpen] = useOpen(`${sessionId}:${item.key}`, tier !== "row")
   const last = useTranscript((state) => endsTimeline(state, item.key))
-  const held = useHeldHeight(isOpen(call.execution) || last)
+  const held = useHeldHeight(isOpen(call.execution) || last, call.attempt)
   const entry = toolEntry(call.structured?.card?.family, call.toolName)
   const output = call.structured?.output
   const place = open && output && !("deferred" in output) ? placeOf(output) : null
@@ -48,6 +49,7 @@ export const ToolView = memo(function ToolView({ item }: { item: ToolItem }) {
       data-cite={toolCiteLabel(call.toolName)}
       data-tool={call.toolName ?? ""}
       data-status={call.execution}
+      data-provenance={call.provenance}
     >
       <ToolHeader
         parts={parts}
@@ -67,6 +69,7 @@ export const ToolView = memo(function ToolView({ item }: { item: ToolItem }) {
       {open && (
         <div ref={held} className="tool-body">
           <CallBody item={item} tier={tier} />
+          <ProvenanceNote call={call} />
         </div>
       )}
     </section>

@@ -13,6 +13,13 @@ export interface UsageTotals {
   reports: number
 }
 
+/** What a load said a turn used, how long it ran, and its latest model, which its usage includes. */
+export interface ReplayedTotals {
+  usage: UsageTotals
+  durationMs: number | null
+  model: string
+}
+
 export interface Turn {
   id: string
   /** The key of the prompt that started it; null for work no prompt in the transcript started. */
@@ -23,7 +30,10 @@ export interface Turn {
   /** When this page saw it start and end, where it did. */
   startedAt: number | null
   endedAt: number | null
+  /** What the model requests this page saw it make used. */
   usage: UsageTotals
+  /** What a load said it used before this page saw it, which `turnUsage` joins to `usage`. */
+  replayed?: ReplayedTotals
 }
 
 export interface Turns {
@@ -43,15 +53,17 @@ export interface TurnsEdit {
   begin(key: string, state: TurnState, at: number | null): void
   /** Adds an item to the last turn, which starts without a prompt when there is none. */
   append(key: string): void
-  remove(key: string): void
   /** Notes that the item changed. */
   touch(key: string): void
   /** A run started: the last turn runs if it has not worked yet, else a turn without a prompt starts. */
   run(at: number | null): void
   /** Ends the turn running last. */
   end(state: Exclude<TurnState, "running">, at: number | null): void
-  /** Adds `change` to the usage of the turn that holds the item. */
-  addUsage(key: string, change: UsageTotals): void
+  /** Joins one request's usage to the turn that holds the item, and returns the change to what the turn used. */
+  addUsage(key: string, change: UsageTotals): UsageTotals
+  /** Sets what a load said of the turn the prompt `key` started, in place of
+   * what an earlier load said, and returns the change to what the turn used. */
+  replay(key: string, totals: ReplayedTotals): UsageTotals
   done(): Turns
 }
 
@@ -79,6 +91,19 @@ export function addUsage(totals: UsageTotals, change: UsageTotals, sign: 1 | -1 
     priced: totals.priced + sign * change.priced,
     reports: totals.reports + sign * change.reports,
   }
+}
+
+/** Usage joined across the requests of one turn: tokens and cost add up, the
+ * turn counts once, and it is priced only while every request named a price. */
+function joinUsage(usage: UsageTotals, change: UsageTotals): UsageTotals {
+  if (change.reports === 0) return usage
+  if (usage.reports === 0) return change
+  return { ...addUsage(usage, change), reports: usage.reports, priced: Math.min(usage.priced, change.priced) }
+}
+
+/** What the turn used: what a load said of it, and what it used since. */
+export function turnUsage(turn: Turn): UsageTotals {
+  return turn.replayed === undefined ? turn.usage : joinUsage(turn.replayed.usage, turn.usage)
 }
 
 export function lastTurn(turns: Turns): Turn | null {
@@ -153,13 +178,12 @@ export function editTurns(turns: Turns): TurnsEdit {
     revs[id] = (revs[id] ?? 0) + 1
   }
 
-  function assign(key: string, id: string | null) {
+  function assign(key: string, id: string) {
     if (!own.owner) {
       owner = { ...owner }
       own.owner = true
     }
-    if (id === null) delete owner[key]
-    else owner[key] = id
+    owner[key] = id
   }
 
   function items(id: string): string[] {
@@ -168,6 +192,12 @@ export function editTurns(turns: Turns): TurnsEdit {
       ownItems.add(id)
     }
     return byId[id].items as string[]
+  }
+
+  function changeUsage(id: string, next: Pick<Turn, "usage"> | Pick<Turn, "replayed">): UsageTotals {
+    const before = turnUsage(byId[id])
+    change(id, next)
+    return addUsage(turnUsage(byId[id]), before, -1)
   }
 
   function last(): Turn | null {
@@ -212,16 +242,6 @@ export function editTurns(turns: Turns): TurnsEdit {
       assign(key, id)
       bump(id)
     },
-    remove(key) {
-      const id = owner[key]
-      if (id === undefined) return
-      const kept = items(id)
-      const at = kept.indexOf(key)
-      if (at >= 0) kept.splice(at, 1)
-      else if (byId[id].prompt === key) change(id, { prompt: null })
-      assign(key, null)
-      bump(id)
-    },
     touch(key) {
       const id = owner[key]
       if (id !== undefined) bump(id)
@@ -238,7 +258,11 @@ export function editTurns(turns: Turns): TurnsEdit {
     },
     addUsage(key, usage) {
       const id = owner[key]
-      if (id !== undefined) change(id, { usage: addUsage(byId[id].usage, usage) })
+      return id === undefined ? NO_USAGE : changeUsage(id, { usage: joinUsage(byId[id].usage, usage) })
+    },
+    replay(key, replayed) {
+      const id = owner[key]
+      return id === undefined || byId[id].prompt !== key ? NO_USAGE : changeUsage(id, { replayed })
     },
     done() {
       return own.order || own.byId || own.owner || own.revs ? { order, byId, owner, revs, minted } : turns

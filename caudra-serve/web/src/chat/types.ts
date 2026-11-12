@@ -14,7 +14,7 @@ import type {
 
 import type { AskedQuestion, QuestionSource } from "@/acp/controls"
 import type { Interrupted, SubagentReport, SubagentState } from "@/acp/meta"
-import type { StructuredTool, StructuredEvent, StructuredNotification, ToolOutcome, ToolStage } from "@/acp/structured"
+import type { Abandonment, StructuredTool, StructuredEvent, StructuredNotification, ToolOutcome, ToolStage } from "@/acp/structured"
 import type { TaskReport } from "@/acp/tasks"
 import type { Turns, UsageTotals } from "@/chat/turns"
 import type { NodeId } from "@/lib/node"
@@ -56,7 +56,7 @@ export type Execution =
 export type Provenance = "ordinary" | "early" | "adopted" | "abandoned"
 
 /** What more there is to say of how a call ended. */
-export type OutcomeDetail = "denied" | "timeout" | "invalidInput" | "notFound" | "revised" | "empty" | "other"
+export type OutcomeDetail = "denied" | "timeout" | "invalidInput" | "notFound" | "empty" | "other"
 
 /** What the server last said of a call, which its execution is read from. */
 export interface CallWire {
@@ -75,11 +75,17 @@ export interface ToolCallState {
   wire: CallWire
   execution: Execution
   provenance: Provenance
+  /** The model changed the call's arguments after it started; what it shows is the run of the first ones. */
+  revised?: true
+  /** Why the run was left behind, and whether it had finished, once it was. */
+  abandoned?: Abandonment
   outcome?: OutcomeDetail
   /** How long the call ran, as the server measured it. */
   durationMs?: number
   /** When this page saw the call start running, for a clock while it runs. */
   startedAt?: number
+  /** How many times a run started over under this id; the row holds nothing of an earlier one. */
+  attempt?: number
   content: ToolCallContent[]
   rawInput: unknown
   rawOutput: unknown
@@ -96,7 +102,7 @@ export interface ToolItem {
 }
 
 /** What a call shows apart from where it is in its run. */
-export type CallDetail = Omit<ToolCallState, "wire" | "execution" | "provenance" | "outcome" | "durationMs" | "startedAt">
+export type CallDetail = Omit<ToolCallState, "wire" | "execution" | "provenance" | "revised" | "abandoned" | "outcome" | "durationMs" | "startedAt" | "attempt">
 
 export interface NoticeItem {
   type: "notice"

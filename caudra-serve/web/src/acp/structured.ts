@@ -25,6 +25,7 @@ const toolInput = z.union([
   z.strictObject({ Code: z.strictObject({ language: z.string(), code: z.string() }) }),
   z.strictObject({ Script: z.strictObject({ language: z.string(), code: z.string() }) }),
 ])
+const provenanceSchema = z.enum(["early", "adopted", "abandoned"])
 const nestedOutput = json.superRefine((value, ctx) => {
   const result = toolOutputSchema.safeParse(value)
   if (!result.success) ctx.addIssue({ code: "custom", message: "Invalid nested ToolOutput" })
@@ -34,7 +35,7 @@ export const batchEntrySchema = z.strictObject({
   status: z.enum(["Drafting", "Pending", "AwaitingApproval", "Running", "Success", "Error"]),
   input: toolInput.optional(), raw_input: json.optional(), output: nestedOutput.optional(),
   annotation: z.string().optional(), model_suffix: z.string().optional(),
-  provenance: z.enum(["early", "adopted", "abandoned"]).optional().catch(undefined), revised: z.boolean().optional().catch(undefined),
+  provenance: provenanceSchema.optional().catch(undefined), revised: z.boolean().optional().catch(undefined),
 })
 const range = z.strictObject({ start_line: count, end_line: count })
 const indexCommon = {
@@ -170,6 +171,9 @@ export const cardHintsSchema = z.strictObject({
 })
 export const toolStageSchema = z.enum(["drafting", "awaitingApproval"])
 export const toolOutcomeSchema = z.enum(["cancelled", "timeout", "denied", "not_found", "invalid_input", "other"])
+/** Why a run was left behind. A reason this page does not know reads as `other`. */
+const abandonReasonSchema = z.enum(["stream_reset", "not_claimed", "other"])
+const abandonedSchema = z.object({ reason: abandonReasonSchema.catch("other"), finished: z.boolean() })
 export const toolPreviewSchema = z.strictObject({
   preview: z.string().nullable(), size: z.string().nullable(), body: z.string().nullable(),
   roster: z.array(batchEntrySchema).nullable(), todos: z.array(todoItemSchema).nullable(), patch: z.array(patchedFileSchema).nullable(),
@@ -181,8 +185,10 @@ export const structuredToolSchema = z.looseObject({
   output: z.union([toolOutputSchema, deferredOutputSchema]).optional(),
   preview: z.union([toolPreviewSchema, deferredOutputSchema]).optional(), card: cardHintsSchema.optional(),
   annotation: z.string().nullable().optional(), toolName: z.string().optional(), structuredOnly: z.boolean().optional(),
-  stage: toolStageSchema.nullable().optional().catch(undefined), outcome: toolOutcomeSchema.optional().catch("other"),
+  stage: toolStageSchema.nullable().optional().catch(undefined), outcome: toolOutcomeSchema.nullable().optional().catch("other"),
   durationMs: count.optional().catch(undefined),
+  provenance: provenanceSchema.nullable().optional().catch(undefined), revised: z.literal(true).optional().catch(undefined),
+  abandoned: abandonedSchema.nullable().optional().catch(undefined),
 })
 export const outputPageSchema = z.strictObject({
   handle: z.string(), bytes: count, offset: count, nextOffset: count.nullable(), text: z.string(),
@@ -195,6 +201,7 @@ const queueItem = z.strictObject({ id: count, text: z.string() })
 export const structuredEventSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("shellOutput"), toolCallId: z.string(), tail: z.string(), bytes: count }),
   z.strictObject({ type: z.literal("turnUsage"), usage: tokenUsage, costUsd: z.number().nullable(), model: z.string(), provider: z.string() }),
+  z.strictObject({ type: z.literal("turnTotals"), messageId: z.string(), usage: tokenUsage, costUsd: z.number().nullable(), model: z.string(), provider: z.string(), durationMs: count.nullable() }),
   z.strictObject({ type: z.literal("thinkingDuration"), messageId: z.string(), durationMs: count }),
   z.strictObject({ type: z.literal("tool_annotation"), id: z.string(), annotation: z.string() }),
   z.strictObject({ type: z.literal("decision"), feature: z.string(), mode: z.enum(["off", "shadow", "advise", "enforce"]), outcome: z.enum(["acted", "shadow", "fell_back"]), summary: z.string(), details: strings, anchor: decisionAnchor, screening: json.optional() }),
@@ -223,6 +230,8 @@ export type StructuredTool = z.infer<typeof structuredToolSchema>
 export type OutputPage = z.infer<typeof outputPageSchema>
 export type ToolStage = z.infer<typeof toolStageSchema>
 export type ToolOutcome = z.infer<typeof toolOutcomeSchema>
+export type AbandonReason = z.infer<typeof abandonReasonSchema>
+export type Abandonment = z.infer<typeof abandonedSchema>
 const structuredMetaSchema = z.object({ caudra: structuredToolSchema })
 const attributionSchema = z.object({
   caudra: z.object({ model: z.string().min(1).optional().catch(undefined), thinking: z.string().min(1).nullable().optional().catch(undefined) }),

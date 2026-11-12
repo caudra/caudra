@@ -197,12 +197,12 @@ describe("bodies", () => {
     expect(issues.querySelector('[data-card-kind="Mcp"]')?.textContent).toContain("2 open issues")
   })
 
-  test("a batch draws each entry as a row, opens the one that changed something, and leaves keys it does not know alone", () => {
+  test("a batch draws each entry as a row, opens the ones that changed something or whose arguments the response changed, and leaves keys it does not know alone", () => {
     const container = body("batch")
-    const rows = [...container.querySelectorAll<HTMLElement>(':scope [data-card-kind="Batch"] > .tool-nested > [data-testid="nested-call"]')]
+    const rows = [...container.querySelector('[data-card-kind="Batch"]')!.querySelectorAll<HTMLElement>(':scope > .tool-nested > [data-testid="nested-call"]')]
 
     expect(rows.map((row) => row.dataset.tool)).toEqual(["file_read", "shell", "batch"])
-    expect(rows.map((row) => row.querySelector(".tool-body") !== null)).toEqual([false, true, false])
+    expect(rows.map((row) => row.querySelector(".tool-body") !== null)).toEqual([false, true, true])
     expect(rows[1].querySelector("pre code")?.textContent).toContain("cargo fmt --check")
     expect(container.textContent).not.toContain("early")
   })

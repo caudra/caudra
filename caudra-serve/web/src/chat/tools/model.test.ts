@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 
 import type { CardHints, StructuredTool } from "@/acp/structured"
-import { headerOf, opensWide, PROBLEM_LABELS, problemOf, STATE_LABELS, tierOf, type HeaderParts, type Problem, type Tier } from "@/chat/tools/model"
+import { headerOf, isFailure, opensWide, PROBLEM_LABELS, problemOf, PROVENANCE_LABELS, ARGUMENTS_CHANGED, STATE_LABELS, tierOf, type HeaderParts, type Problem, type Tier } from "@/chat/tools/model"
 import type { Execution, OutcomeDetail, Provenance, ToolCallState } from "@/chat/types"
 import { runAt } from "@/test/transcript"
 
@@ -58,10 +58,21 @@ describe("a call's header", () => {
   test.each<[Provenance, HeaderParts["chips"]]>([
     ["ordinary", []],
     ["early", ["early"]],
-    ["adopted", ["adopted"]],
-    ["abandoned", ["abandoned"]],
+    ["adopted", []],
+    ["abandoned", []],
   ])("a %s call carries the chips %p", (provenance, chips) => {
     expect(header("succeeded", { provenance }).chips).toEqual(chips)
+  })
+
+  test.each<Execution>(["succeeded", "failed", "cancelled"])("a call left behind after it %s reads as abandoned, never as failed", (execution) => {
+    const parts = header(execution, { provenance: "abandoned" })
+
+    expect(parts).toMatchObject({ execution, abandoned: true, state: PROVENANCE_LABELS.abandoned, qualifier: PROVENANCE_LABELS.abandoned, tone: null, clock: { ms: TOOK_MS } })
+    expect(isFailure(shell({ execution, provenance: "abandoned" }))).toBe(false)
+  })
+
+  test("a call whose arguments changed after it ran says so beside a clean result", () => {
+    expect(header("succeeded", { provenance: "adopted", revised: true })).toMatchObject({ qualifier: ARGUMENTS_CHANGED, tone: null, chips: [] })
   })
 
   test.each<[OutcomeDetail, string]>([
@@ -106,6 +117,12 @@ describe("a call's header", () => {
     expect(headerOf(shell({ title: "Ran cargo check", execution: "succeeded" })).target).toBe("cargo check")
   })
 
+  test("a start that clears the title keeps the target its preview named", () => {
+    const preview = { preview: COMMAND, size: null, body: null, roster: null, todos: null, patch: null, delegations: [], complete: false }
+
+    expect(headerOf(shell({ title: "", rawInput: undefined, execution: "running" }, { card: SHELL_CARD, preview })).target).toBe(COMMAND)
+  })
+
   test.each<[string, Execution, string]>([
     ["code", "succeeded", "Ran code"],
     ["code", "running", "Running code"],
@@ -130,6 +147,8 @@ describe("a call's tier", () => {
     ["a running windowed call", shell({ execution: "running" }), "window"],
     ["a settled windowed call", shell({ execution: "succeeded" }), "row"],
     ["a failed read, whatever its hints", shell({ execution: "failed" }, { card: READ_CARD }), "card"],
+    ["a failed read the response left behind", shell({ execution: "failed", provenance: "abandoned" }, { card: READ_CARD }), "row"],
+    ["a read whose arguments changed after it ran", shell({ execution: "succeeded", provenance: "adopted", revised: true }, { card: READ_CARD }), "card"],
     ["a read", shell({ execution: "succeeded" }, { card: READ_CARD }), "row"],
     ["a write", shell({ execution: "succeeded" }, { card: WRITE_CARD }), "card"],
     ["a report", shell({ execution: "succeeded" }, { card: { ...READ_CARD, collapsed: false, family: "report_to_parent" } }), "card"],

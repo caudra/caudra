@@ -243,8 +243,7 @@ test("tool bodies draw their outputs", async ({ page }, info) => {
 
   await call(page, "chat-tools-batch", "completed", fixture("batch"))
   const batch = await opened("chat-tools-batch")
-  await expect(batch.getByTestId("nested-call")).toHaveCount(3)
-  await batch.getByTestId("nested-call").filter({ hasText: "2 reads" }).locator(".tool-toggle").click()
+  await expect(batch.getByTestId("nested-call").filter({ hasText: "2 reads" }).locator(".tool-toggle").first()).toHaveAttribute("aria-expanded", "true")
   await expect(batch.getByTestId("nested-call")).toHaveCount(5)
   await shoot("batch")
 

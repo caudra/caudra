@@ -6,7 +6,7 @@ import { toolOutputSchema, structuredEventNotificationSchema, type StructuredToo
 import { OutputBody } from "@/chat/tools/bodies/output"
 import { emptySession, itemsOf, reduce } from "@/chat/reducer"
 import { rowDeriver, type GroupRow } from "@/chat/timeline"
-import { STATE_LABELS, type Tier } from "@/chat/tools/model"
+import { PROVENANCE_LABELS, STATE_LABELS, type Tier } from "@/chat/tools/model"
 import { REVIEW_APPROVAL, ToolView } from "@/chat/tools/row"
 import { workSummary } from "@/chat/tools/summary"
 import type { ChatEvent, ChatSession, Execution, Provenance, ToolCallState, ToolItem } from "@/chat/types"
@@ -197,7 +197,7 @@ describe("structured cards", () => {
     expect(after).toBe(before)
     expect(workSummary(toolsOf(next, after[0] as GroupRow))).toMatchObject({ failed: 1, open: 1 })
   })
-  test("compaction finishes in place and usage is replaced, not counted twice", () => {
+  test("compaction finishes in place, and the usage of each request adds up once in the session", () => {
     const notification = (event: unknown) =>
       structuredEventNotificationSchema.parse({ sessionId: "s", runId: 42, event })
     const usage = {
@@ -224,6 +224,7 @@ describe("structured cards", () => {
     expect(itemsOf(session)).toHaveLength(2)
     expect(itemsOf(session)[0]).toMatchObject({ type: "compaction", complete: true })
     expect(itemsOf(session)[1]).toMatchObject({ type: "usage", event: usage })
+    expect(session.totals).toMatchObject({ inputTokens: 200, outputTokens: 40, costUsd: 0.02 })
   })
 })
 
@@ -254,8 +255,15 @@ describe("a call's header in each state, from the Rust card fixtures", () => {
     expect(markup).toContain(`aria-label="${STATE_LABELS[execution]}"`)
   })
 
-  test.each<Provenance>(["early", "adopted", "abandoned"])("a call that is %s carries its chip", (provenance) => {
-    expect(render("shell", "succeeded", provenance)).toContain(`data-chip="${provenance}"`)
+  test.each<[Provenance, string | null, string]>([
+    ["early", "early", STATE_LABELS.succeeded],
+    ["adopted", null, STATE_LABELS.succeeded],
+    ["abandoned", null, PROVENANCE_LABELS.abandoned],
+  ])("a call that is %s carries the chip %p and names its state %s", (provenance, chip, state) => {
+    const markup = render("shell", "succeeded", provenance)
+
+    expect(markup.match(/data-chip="(\w+)"/)?.[1] ?? null).toBe(chip)
+    expect(markup).toContain(`aria-label="${state}"`)
   })
 
   test("a call waiting for approval marks its header as holding Review, whose state still names the wait", () => {

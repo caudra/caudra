@@ -1,10 +1,10 @@
 import type { ToolCall, ToolCallUpdate } from "@agentclientprotocol/sdk"
 
 import { caudraMeta } from "@/acp/meta"
-import { structuredTool } from "@/acp/structured"
-import { advance, isOpen, runOf, UNANNOUNCED_RUN, type CallRun, type Said } from "@/chat/calls"
+import { structuredTool, type StructuredTool } from "@/acp/structured"
+import { advance, clears, isOpen, runOf, UNANNOUNCED_RUN, type CallRun, type Said } from "@/chat/calls"
 import { editTurns, type TurnsEdit } from "@/chat/turns"
-import type { CallDetail, ChatItem, ChatSession, NoticeItem, ToolItem } from "@/chat/types"
+import type { CallDetail, ChatItem, ChatSession, NoticeItem, ToolCallState, ToolItem } from "@/chat/types"
 
 const TOOL_PREFIX = "tool:"
 
@@ -57,14 +57,6 @@ export function put(draft: Draft, item: ChatItem) {
   else draft.turns.append(item.key)
 }
 
-export function remove(draft: Draft, key: string) {
-  if (!(key in draft.entities)) return
-  ownEntities(draft)
-  delete draft.entities[key]
-  draft.turns.remove(key)
-  draft.session.revision++
-}
-
 export function mint(draft: Draft, prefix: string): string {
   return `${prefix}:${draft.session.minted++}`
 }
@@ -81,7 +73,7 @@ export function defined<T extends object>(fields: T): Partial<T> {
 
 export function callFields(update: ToolCall | ToolCallUpdate, meta: unknown): { detail: Partial<CallDetail>; said: Said } {
   const caudra = caudraMeta(meta)
-  const { stage, outcome, durationMs, ...structured } = structuredTool(meta) ?? {}
+  const { stage, outcome, durationMs, provenance, revised, abandoned, ...structured } = structuredTool(meta) ?? {}
   return {
     detail: defined({
       structured: Object.keys(structured).length === 0 ? undefined : structured,
@@ -93,7 +85,13 @@ export function callFields(update: ToolCall | ToolCallUpdate, meta: unknown): { 
       toolName: caudra.toolName ?? update.name ?? undefined,
       subagentId: caudra.subagentId ?? undefined,
     }),
-    said: { ...(stage === undefined ? {} : { stage }), ...defined({ status: update.status ?? undefined, outcome, durationMs }) },
+    said: {
+      ...(stage === undefined ? {} : { stage }),
+      ...(outcome === null ? { outcome } : {}),
+      ...(provenance === null ? { provenance } : {}),
+      ...(abandoned === null ? { abandoned } : {}),
+      ...defined({ status: update.status ?? undefined, outcome, durationMs, provenance, revised, abandoned }),
+    },
   }
 }
 
@@ -105,6 +103,31 @@ const UNANNOUNCED: CallDetail = {
   rawInput: undefined,
   rawOutput: undefined,
   subagentId: null,
+}
+
+/** A card that names the call's run while the call is still being written
+ * keeps the label of the draft, so a call written again reads as one written
+ * the first time. */
+function draftLabelKept(structured: StructuredTool, previous: StructuredTool | undefined): StructuredTool {
+  const card = structured.card
+  const label = previous?.card?.label
+  if (!card?.verbs || label === undefined || (card.label !== card.verbs.present && card.label !== card.verbs.past)) return structured
+  return { ...structured, card: { ...card, label } }
+}
+
+/** A batch's output lists only the calls its final response made, so the
+ * children that response left out keep their rows, in place. Every such
+ * child is still early when the batch starts, and abandoned before it ends. */
+function leftOutKept(structured: StructuredTool, previous: StructuredTool | undefined): StructuredTool {
+  const { output } = structured
+  const before = previous?.output
+  if (output === undefined || before === undefined || !("Batch" in output) || !("Batch" in before) || output === before) return structured
+  const leftOut = before.Batch.entries.slice(output.Batch.entries.length).filter((entry) => entry?.provenance === "early" || entry?.provenance === "abandoned")
+  return leftOut.length === 0 ? structured : { ...structured, output: { Batch: { ...output.Batch, entries: [...output.Batch.entries, ...leftOut] } } }
+}
+
+function nextAttempt(call: ToolCallState): number {
+  return (call.attempt ?? 0) + 1
 }
 
 /** The transcript key of the call `id`. */
@@ -140,7 +163,9 @@ function putTool(draft: Draft, item: ToolItem, previous: ToolItem | undefined) {
  * unknown id gets a card from the update, and the call arriving later sits
  * under what the updates already set. A call cancelled while it was still
  * being written is announced again under the same id once the model writes
- * it anew: the card stays where it is and its run starts over.
+ * it anew: the card stays where it is and its run starts over. So does a
+ * call the model left behind whose id a retry writes again, which leaves
+ * nothing of what the old run printed or answered.
  */
 export function applyTool(draft: Draft, id: string, detail: Partial<CallDetail>, announces: boolean, said: Said = {}) {
   const key = toolKey(id)
@@ -149,13 +174,22 @@ export function applyTool(draft: Draft, id: string, detail: Partial<CallDetail>,
     putTool(draft, { type: "tool", key, id, early: announces ? null : detail, call: { ...UNANNOUNCED, ...detail, ...advance(UNANNOUNCED_RUN, said, draft.now) } }, undefined)
     return
   }
-  if (detail.structured) detail = { ...detail, structured: { ...item.call.structured, ...detail.structured } }
+  if (clears(said)) {
+    const { output: _output, annotation: _annotation, documents: _documents, ...kept } = item.call.structured ?? {}
+    const structured = { ...kept, ...detail.structured }
+    const { title, toolName, kind, subagentId } = item.call
+    const early = announces || item.early === null ? null : detail
+    putTool(draft, { ...item, early, call: { ...UNANNOUNCED, title, toolName, kind, subagentId, ...detail, structured, attempt: nextAttempt(item.call), ...advance(UNANNOUNCED_RUN, said, draft.now) } }, item)
+    return
+  }
+  if (detail.structured) detail = { ...detail, structured: leftOutKept({ ...item.call.structured, ...detail.structured }, item.call.structured) }
   if (announces && item.early === null && item.call.wire.outcome === "cancelled") {
-    const { wire: _wire, execution: _execution, provenance: _provenance, outcome: _outcome, durationMs: _durationMs, startedAt: _startedAt, ...shown } = item.call
-    putTool(draft, { ...item, call: { ...shown, ...detail, ...advance(UNANNOUNCED_RUN, said, draft.now) } }, item)
+    const { wire: _wire, execution: _execution, provenance: _provenance, revised: _revised, abandoned: _abandoned, outcome: _outcome, durationMs: _durationMs, startedAt: _startedAt, ...shown } = item.call
+    putTool(draft, { ...item, call: { ...shown, ...detail, attempt: nextAttempt(item.call), ...advance(UNANNOUNCED_RUN, said, draft.now) } }, item)
     return
   }
   const run = advance(runOf(item.call), said, draft.now)
+  if (run.execution === "drafting" && detail.structured) detail = { ...detail, structured: draftLabelKept(detail.structured, item.call.structured) }
   putTool(
     draft,
     announces && item.early !== null

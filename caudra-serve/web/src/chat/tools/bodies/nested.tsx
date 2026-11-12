@@ -6,11 +6,12 @@ import { CodeBlock } from "@/chat/code-block"
 import { Entries, Text } from "@/chat/tools/bodies/kit"
 import { FallbackBody, OutputBody } from "@/chat/tools/bodies/output"
 import { ToolHeader } from "@/chat/tools/header"
-import { exitLabel, foundNothing, outputProblem, PROBLEM_LABELS, STATE_LABELS, verbFor, type HeaderParts, type Tone } from "@/chat/tools/model"
+import { exitLabel, foundNothing, isFailure, outputProblem, PROBLEM_LABELS, provenanceParts, STATE_LABELS, verbFor, type HeaderParts, type LeftBehind, type Tone } from "@/chat/tools/model"
 import { useOpen } from "@/chat/tools/pins"
+import { ProvenanceNote } from "@/chat/tools/provenance"
 import { toolEntry } from "@/chat/tools/registry"
 import { ServicesContext } from "@/chat/transcript"
-import type { Execution } from "@/chat/types"
+import type { Execution, Provenance } from "@/chat/types"
 
 /** A call made inside another one, by a batch or a snippet, in the shape the row draws. */
 export interface NestedCall {
@@ -26,6 +27,9 @@ export interface NestedCall {
   error?: string
   /** Open until the reader closes it, as a call that changed something is. */
   opened: boolean
+  provenance?: Exclude<Provenance, "ordinary">
+  revised?: boolean
+  abandoned?: LeftBehind
 }
 
 function toneOf(execution: Execution, warned: boolean): Tone {
@@ -42,12 +46,13 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
     const parsed = call.output === undefined ? null : toolOutputSchema.safeParse(call.output)
     return parsed?.success ? parsed.data : null
   }, [call.output])
-  const [open, setOpen] = useOpen(`${sessionId}:${scope}`, call.opened || call.execution === "failed")
+  const [open, setOpen] = useOpen(`${sessionId}:${scope}`, call.opened || isFailure(call))
   const entry = toolEntry(null, call.tool)
   const problem = call.execution === "succeeded" ? outputProblem(output) : null
   const parts: HeaderParts = {
     execution: call.execution,
     problem,
+    abandoned: false,
     state: problem === null ? STATE_LABELS[call.execution] : PROBLEM_LABELS[problem].state,
     verb: verbFor(call.execution, call.tool, entry.verbs),
     target: brief(call.target),
@@ -58,14 +63,16 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
     tone: toneOf(call.execution, problem !== null || foundNothing(output)),
     clock: call.durationMs === undefined ? null : { ms: call.durationMs },
   }
+  const shown = provenanceParts(parts, call)
   return (
-    <section className="tool" data-testid="nested-call" data-nested data-status={call.execution} data-tool={call.tool}>
-      <ToolHeader parts={parts} icon={entry.icon} open={open} onToggle={() => setOpen(!open)} />
+    <section className="tool" data-testid="nested-call" data-nested data-status={call.execution} data-tool={call.tool} data-provenance={call.provenance}>
+      <ToolHeader parts={shown} icon={entry.icon} open={open} onToggle={() => setOpen(!open)} />
       {open && (
         <div className="tool-body">
           {call.source && <CodeBlock text={call.source.code} language={call.source.language} />}
           {output ? <OutputBody output={output} depth={depth + 1} scope={scope} input={call.input} /> : call.output !== undefined && <FallbackBody value={call.output} />}
           {call.error && <Text text={call.error} />}
+          <ProvenanceNote call={call} />
         </div>
       )}
     </section>

@@ -3,8 +3,8 @@ import type { ContentBlock } from "@agentclientprotocol/sdk"
 import { omittedCount } from "@/acp/meta"
 import { attribution, type Attribution, type StructuredEvent, type StructuredNotification } from "@/acp/structured"
 import { executionOf, isOpen } from "@/chat/calls"
-import { applyTool, callFields, defined, draftOf, markOpen, mint, notice, put, remove, settled, tool, type Draft } from "@/chat/draft"
-import { addUsage, lastKey, lastTurn, NO_TURNS, NO_USAGE, transcriptKeys, turnKeys, turnsBefore, type UsageTotals } from "@/chat/turns"
+import { applyTool, callFields, defined, draftOf, markOpen, mint, notice, put, settled, tool, type Draft } from "@/chat/draft"
+import { addUsage, lastKey, lastTurn, NO_TURNS, NO_USAGE, transcriptKeys, turnKeys, turnsBefore, turnUsage, type UsageTotals } from "@/chat/turns"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { mediaKey, promptMedia, type MediaItem } from "@/media/model"
 import type { ChatEvent, ChatItem, ChatSession, MessageItem, Role, Transcript } from "@/chat/types"
@@ -78,7 +78,7 @@ export function sessionBefore(session: ChatSession, key: string): ChatSession | 
   const openCalls: string[] = []
   let totals = NO_USAGE
   for (const id of turns.order) {
-    totals = addUsage(totals, turns.byId[id].usage)
+    totals = addUsage(totals, turnUsage(turns.byId[id]))
     for (const kept of turnKeys(turns.byId[id])) {
       const item = session.entities[kept]
       entities[kept] = item
@@ -168,7 +168,7 @@ function unsettle(draft: Draft, ended: (subagentId: string | null) => boolean) {
   markOpen(draft, (item) => ended(item.call.subagentId), (run) => ({ ...run, execution: "unknown" }))
 }
 
-function usageOf(event: Extract<StructuredEvent, { type: "turnUsage" }>): UsageTotals {
+function usageOf(event: Extract<StructuredEvent, { type: "turnUsage" | "turnTotals" }>): UsageTotals {
   return {
     inputTokens: event.usage.input_tokens,
     outputTokens: event.usage.output_tokens,
@@ -180,20 +180,11 @@ function usageOf(event: Extract<StructuredEvent, { type: "turnUsage" }>): UsageT
   }
 }
 
-/** A run reports its usage as it goes, each report replacing its last, so the
- * totals take the difference. */
+/** A run reports each model request it completes, which its turn and the
+ * session add up. The run's item keeps the latest, which names its model. */
 function reportUsage(draft: Draft, key: string, event: Extract<StructuredEvent, { type: "turnUsage" }>) {
-  const previous = draft.entities[key]
-  if (previous?.type === "usage") {
-    const reported = usageOf(previous.event)
-    draft.turns.addUsage(key, addUsage(NO_USAGE, reported, -1))
-    draft.session.totals = addUsage(draft.session.totals, reported, -1)
-    remove(draft, key)
-  }
   put(draft, { type: "usage", key, event })
-  const reported = usageOf(event)
-  draft.turns.addUsage(key, reported)
-  draft.session.totals = addUsage(draft.session.totals, reported)
+  draft.session.totals = addUsage(draft.session.totals, draft.turns.addUsage(key, usageOf(event)))
 }
 
 function structured(draft: Draft, notification: StructuredNotification) {
@@ -213,6 +204,11 @@ function structured(draft: Draft, notification: StructuredNotification) {
     case "turnUsage":
       reportUsage(draft, `usage:${turnKey}`, event)
       return
+    case "turnTotals": {
+      const delta = draft.turns.replay(`user:${event.messageId}`, { usage: usageOf(event), durationMs: event.durationMs, model: event.model })
+      draft.session.totals = addUsage(draft.session.totals, delta)
+      return
+    }
     case "thinkingDuration":
       for (const item of thoughtsOf(draft, event.messageId)) put(draft, { ...item, durationMs: event.durationMs })
       return

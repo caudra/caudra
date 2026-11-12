@@ -298,6 +298,22 @@ describe("a held height", () => {
       expect(card.querySelector(".tool-body")).toBe(body)
     })
 
+    test("lets go of the height of a run left behind once a new run starts under its id, and holds the new run's own", () => {
+      const early: ChatEvent = { type: "update", update: { sessionUpdate: "tool_call", toolCallId: ID, title: "make", status: "in_progress", _meta: { caudra: { toolName: "shell", card: SHELL_CARD, provenance: "early" } } } }
+      const left: ChatEvent = { type: "update", update: { sessionUpdate: "tool_call_update", toolCallId: ID, status: "failed", _meta: { caudra: { outcome: "cancelled", provenance: "abandoned", abandoned: { reason: "stream_reset", finished: false } } } } }
+      const writtenAgain: ChatEvent = { type: "update", update: { sessionUpdate: "tool_call", toolCallId: ID, title: "make", _meta: { caudra: { toolName: "shell", card: SHELL_CARD, provenance: null, abandoned: null, outcome: null, stage: "drafting" } } } }
+      const { body, publish } = shownRow([prompted, early, printed("line 1\n")])
+
+      publish(left)
+      expect(body.style.minHeight).toBe(`${TALL_PX}px`)
+
+      publish(writtenAgain)
+      expect(body.isConnected).toBe(true)
+      expect(body.style.minHeight).toBe("")
+      resized()
+      expect(body.style.minHeight).toBe(`${SHORT_PX}px`)
+    })
+
     test("holds nothing once a call under a later row is left without an end", () => {
       const { body, publish } = shownRow([prompted, windowed, replied])
 

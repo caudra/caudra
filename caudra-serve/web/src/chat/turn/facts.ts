@@ -1,5 +1,5 @@
 import { cut } from "@/chat/budget"
-import type { Turn } from "@/chat/turns"
+import { turnUsage, type Turn } from "@/chat/turns"
 import type { Transcript } from "@/chat/types"
 
 /** What a turn's footer says, each part absent where nothing reported it. */
@@ -41,6 +41,7 @@ function writerOf(turn: Turn, entities: Transcript["entities"]): Writer {
     }
     if (item?.type === "usage" && writer.model === undefined) writer = { model: item.event.model }
   }
+  if (writer.model === undefined && turn.replayed) writer = { model: turn.replayed.model }
   writers.set(turn, writer)
   return writer
 }
@@ -50,13 +51,15 @@ export function turnFacts(transcript: Pick<Transcript, "turns" | "entities">, pr
   const id = transcript.turns.owner[promptKey]
   const turn = id === undefined ? undefined : transcript.turns.byId[id]
   if (turn === undefined || turn.prompt !== promptKey) return null
-  const { usage, startedAt, endedAt } = turn
+  const { startedAt, endedAt, replayed } = turn
+  const usage = turnUsage(turn)
+  const durationMs = startedAt !== null && endedAt !== null ? endedAt - startedAt : (replayed?.durationMs ?? null)
   return {
     running: turn.state === "running",
     ...writerOf(turn, transcript.entities),
     ...(usage.reports > 0 ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens } : {}),
     ...(usage.priced > 0 ? { costUsd: usage.costUsd } : {}),
-    ...(startedAt !== null && endedAt !== null ? { durationMs: endedAt - startedAt } : {}),
+    ...(durationMs === null ? {} : { durationMs }),
     ...(startedAt !== null ? { sentAt: startedAt } : {}),
   }
 }

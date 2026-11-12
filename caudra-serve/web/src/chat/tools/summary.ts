@@ -12,7 +12,7 @@ export interface WorkSummary {
   failed: number
   /** Calls that finished but went wrong, which a folded run still shows. */
   problems: number
-  state: { execution: Execution; label: string; problem: boolean }
+  state: { execution: Execution; label: string; problem: boolean; abandoned: boolean }
 }
 
 /** The open states a run counts apart, most pressing first, and how its sentence says each. */
@@ -24,6 +24,7 @@ const OPEN_STATES: readonly [Execution, (count: number) => string][] = [
 ]
 export const SOME_FAILED = "Some failed"
 export const SOME_WENT_WRONG = "Some went wrong"
+export const ALL_ABANDONED = "All abandoned"
 
 const OTHER = "other"
 const ORDER: readonly (WorkKind | typeof OTHER)[] = ["read", "search", "fetch", "command", "lookup", OTHER]
@@ -54,34 +55,41 @@ function stateOf(execution: Execution): Execution {
   return execution === "cancelling" ? "running" : execution
 }
 
-/** The state a run's slot draws: the most pressing open state, else how the worst call ended. */
-function runState(states: ReadonlyMap<Execution, number>, failed: number, problems: number): WorkSummary["state"] {
+/** The state a run's slot draws: the most pressing open state, else how the
+ * worst call ended, else the dash of a run whose every call was left behind. */
+function runState(states: ReadonlyMap<Execution, number>, failed: number, problems: number, abandoned: number): WorkSummary["state"] {
   const pressing = OPEN_STATES.find(([execution]) => states.has(execution))?.[0]
-  if (pressing !== undefined) return { execution: pressing, label: STATE_LABELS[pressing], problem: false }
-  if (failed > 0) return { execution: "failed", label: SOME_FAILED, problem: false }
-  if (problems > 0) return { execution: "succeeded", label: SOME_WENT_WRONG, problem: true }
-  return { execution: "succeeded", label: STATE_LABELS.succeeded, problem: false }
+  if (pressing !== undefined) return { execution: pressing, label: STATE_LABELS[pressing], problem: false, abandoned: false }
+  if (failed > 0) return { execution: "failed", label: SOME_FAILED, problem: false, abandoned: false }
+  if (problems > 0) return { execution: "succeeded", label: SOME_WENT_WRONG, problem: true, abandoned: false }
+  if (states.size === 0 && abandoned > 0) return { execution: "succeeded", label: ALL_ABANDONED, problem: false, abandoned: true }
+  return { execution: "succeeded", label: STATE_LABELS.succeeded, problem: false, abandoned: false }
 }
 
 /** A sentence for a run of calls from what each kind of call did, how many
- * still wait, run or are written, how many failed or went wrong, and the
- * time the finished ones took, e.g. "Read 3 files and ran 2 commands · 18s ·
- * 1 failed · 1 exited non-zero". */
+ * still wait, run or are written, how many failed, went wrong or were left
+ * behind, and the time the finished ones took, e.g. "Read 3 files and ran 2
+ * commands · 18s · 1 failed · 1 exited non-zero · 1 abandoned". */
 export function workSummary(tools: readonly ToolItem[]): WorkSummary {
   const counts = new Map<WorkKind | typeof OTHER, number>()
   const states = new Map<Execution, number>()
   const problems = new Map<Problem, number>()
   let open = 0
+  let abandoned = 0
   let took: number | null = null
   for (const { call } of tools) {
     const kind = toolEntry(call.structured?.card?.family, call.toolName).work ?? OTHER
     counts.set(kind, (counts.get(kind) ?? 0) + 1)
+    if (isOpen(call.execution)) open++
+    else if (call.durationMs !== undefined) took = (took ?? 0) + call.durationMs
+    if (call.provenance === "abandoned") {
+      abandoned++
+      continue
+    }
     const state = stateOf(call.execution)
     states.set(state, (states.get(state) ?? 0) + 1)
     const problem = problemOf(call)
     if (problem !== null) problems.set(problem, (problems.get(problem) ?? 0) + 1)
-    if (isOpen(call.execution)) open++
-    else if (call.durationMs !== undefined) took = (took ?? 0) + call.durationMs
   }
   const said = listed(ORDER.flatMap((kind) => (counts.has(kind) ? [PHRASES[kind](counts.get(kind)!)] : [])))
   const failed = states.get("failed") ?? 0
@@ -94,12 +102,13 @@ export function workSummary(tools: readonly ToolItem[]): WorkSummary {
     failed > 0 ? `${failed} failed` : "",
     ...[...problems].map(([problem, count]) => `${count} ${PROBLEM_LABELS[problem].counted}`),
     cancelled > 0 ? `${cancelled} cancelled` : "",
+    abandoned > 0 ? `${abandoned} abandoned` : "",
   ]
   return {
     text: facts.filter((fact) => fact !== "").join(" · "),
     open,
     failed,
     problems: wentWrong,
-    state: runState(states, failed, wentWrong),
+    state: runState(states, failed, wentWrong, abandoned),
   }
 }

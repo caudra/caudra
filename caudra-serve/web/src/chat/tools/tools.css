@@ -26,6 +26,7 @@
   min-height: 1.75rem;
   align-items: center;
   gap: 0.5rem;
+  overflow: hidden;
   padding: 0 0.375rem;
   border-radius: var(--radius-md);
   text-align: left;
@@ -66,15 +67,42 @@
 .tool-summary {
   color: var(--foreground);
 }
+/* Where the line runs short, the target gives up its width first, down to a
+ * few characters, then the annotation, and only then the state word, past
+ * its first word only, with its whole text in its title. The target is sized
+ * from zero and only grows, so no other part shares a shortfall the target
+ * can still absorb. Narrower still, the toggle clips rather than spill into
+ * the clock. */
+.tool-target {
+  flex-basis: 0;
+}
+.tool-target:not(:empty) {
+  min-width: 3rem;
+}
 .tool-qualifier,
 .tool-annotation {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 14rem;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 0.75rem;
   color: var(--muted-foreground);
+}
+.tool-annotation {
+  flex-shrink: 1000;
+}
+/* Only what follows the first word ellipsizes, so a cut never splits the
+ * word that says how the call went. */
+.tool-qualifier {
+  display: grid;
+  grid-template-columns: auto minmax(0, max-content);
+}
+.tool-qualifier-rest {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
 }
 .tool-chip {
   flex: none;
@@ -119,6 +147,11 @@
   width: 0.625rem;
   height: 0.625rem;
   fill: currentColor;
+}
+.tool-state[data-abandoned] svg {
+  width: 0.875rem;
+  height: 0.875rem;
+  fill: none;
 }
 .tool-spinner {
   width: 0.75rem;
@@ -175,6 +208,21 @@
   line-height: 1.125rem;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.tool-provenance {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+  padding-left: 0.5rem;
+  border-left: 2px solid var(--border);
+  font-size: 0.75rem;
+  line-height: 1.125rem;
+  color: var(--muted-foreground);
+}
+.tool-provenance-mark {
+  font-weight: 500;
+  color: var(--foreground);
 }
 
 .tool-output {
@@ -282,6 +330,10 @@
 .tool[data-nested] > .tool-body {
   padding-left: 1.5rem;
 }
+/* A batch reports no time for its calls, so their rows need no clock column. */
+.tool-nested:not(:has(.tool-clock:not(:empty))) .tool-clock {
+  display: none;
+}
 
 .tool-window {
   display: flex;
@@ -370,10 +422,21 @@
   border-left: 0;
 }
 
+/* At 390px a row in a run has the room for "Finished, then abandoned" beside
+ * its icon only with the tighter spacing and the shorter target floor. */
 @container (max-width: 30rem) {
   .tool-annotation,
-  .tool-header[data-has-action] .tool-qualifier {
+  .tool-header[data-has-action]:has(.tool-state[data-execution="awaitingApproval"]) .tool-qualifier {
     display: none;
+  }
+  .tool-toggle {
+    gap: 0.3125rem;
+  }
+  .tool-target:not(:empty) {
+    min-width: 2rem;
+  }
+  .work-group-calls {
+    padding-left: 0.25rem;
   }
   .tool-body,
   .tool[data-nested] > .tool-body {

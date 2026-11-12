@@ -3,6 +3,7 @@ import { useMemo } from "react"
 import type { BatchEntry } from "@/acp/structured"
 import type { BodyProps, OutputOf } from "@/chat/tools/bodies/kit"
 import { NestedCalls, type NestedCall } from "@/chat/tools/bodies/nested"
+import type { LeftBehind } from "@/chat/tools/model"
 import type { Execution } from "@/chat/types"
 
 const EXECUTIONS: Record<BatchEntry["status"], Execution> = {
@@ -14,18 +15,37 @@ const EXECUTIONS: Record<BatchEntry["status"], Execution> = {
   Error: "failed",
 }
 
-/** A batch entry as a nested call. Its `provenance` and `revised` are not drawn yet. */
+/** A child left behind carries no abandonment of its own. It is reported
+ * only once it settled, and only a succeeded row says it ran to the end:
+ * an error row may also have been cut off. */
+const LEFT_BEHIND: Partial<Record<BatchEntry["status"], LeftBehind>> = {
+  Success: { reason: "other", finished: true },
+  Error: { reason: "other", finished: null },
+}
+
+/** The state a child's row draws. A child adopted with changed arguments
+ * reads `Error` only because its result carries the notice that the changed
+ * call did not run, so how its own run ended is not known. */
+function executionOf(entry: BatchEntry): Execution {
+  return entry.revised && entry.status === "Error" ? "unknown" : EXECUTIONS[entry.status]
+}
+
+/** A batch entry as a nested call. */
 function batchCall(entry: BatchEntry): NestedCall {
   const script = entry.input && ("Code" in entry.input ? entry.input.Code : entry.input.Script)
+  const left = entry.provenance === "abandoned" ? LEFT_BEHIND[entry.status] : undefined
   return {
     tool: entry.tool,
-    execution: EXECUTIONS[entry.status],
+    execution: executionOf(entry),
     target: entry.summary,
     annotation: entry.annotation,
     source: script,
     output: entry.output,
     input: entry.raw_input,
-    opened: entry.effect === "mutating",
+    opened: entry.effect === "mutating" || entry.revised === true,
+    ...(entry.provenance === undefined ? {} : { provenance: entry.provenance }),
+    ...(entry.revised ? { revised: true } : {}),
+    ...(left === undefined ? {} : { abandoned: left }),
   }
 }
 
