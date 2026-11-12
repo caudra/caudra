@@ -7082,6 +7082,10 @@ mod tests {
                         }
                         "session/retryNow" => ("_caudra/session/retryNow", json!({})),
                         "session/cancel" => ("_caudra/session/cancel", json!({})),
+                        "changeRequestCompose" => (
+                            "_caudra/changeRequest/compose",
+                            json!({"base": "..", "head": "..", "noun": FEATURE_TITLE}),
+                        ),
                         feature => panic!("advertised control has no test: {feature}"),
                     };
                     params["sessionId"] = json!(runtime.id());
