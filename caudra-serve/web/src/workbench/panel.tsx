@@ -60,7 +60,7 @@ function WorktreePanel({ hosted }: { hosted: HostedWorkbench }) {
     setPanel("files", CLEARED_SEARCH_LINK)
   }, [panel, search.search])
   return <>
-    <div className="flex min-h-11 shrink-0 items-center border-b px-2">
+    <div className="flex min-h-8 shrink-0 items-center border-b px-2">
       <span className="min-w-0 flex-1 truncate px-1 text-xs text-muted-foreground" title={worktree.root}>{worktree.root.split("/").at(-1)}</span>
       <MachineName node={nodeOf(worktree)} />
       <button className="wb-action" onClick={() => setPicker({ kind: "quick" })}>Quick open</button>
