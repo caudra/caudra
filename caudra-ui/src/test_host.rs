@@ -2,6 +2,8 @@
 //! host, and what a tab hands it.
 
 use std::collections::VecDeque;
+#[cfg(unix)]
+use std::net::Shutdown;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
@@ -130,15 +132,47 @@ pub(crate) fn remote_opener(host: &Arc<AcpHost>) -> TabOpener {
 /// [`remote_opener`], over links held to `policy`.
 #[cfg(unix)]
 pub(crate) fn remote_opener_under(host: &Arc<AcpHost>, policy: Option<PolicySource>) -> TabOpener {
+    remote_opener_over(host, policy, Arc::default())
+}
+
+/// The links a [`remote_opener_cut`] opened, which the test drops as a network would.
+#[cfg(unix)]
+#[derive(Default)]
+pub(crate) struct RemoteLinks(Mutex<Vec<UnixStream>>);
+
+#[cfg(unix)]
+impl RemoteLinks {
+    /// Drops every link open now. A link opened after stays up.
+    pub(crate) fn cut(&self) {
+        for link in locked(&self.0).drain(..) {
+            let _ = link.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// [`remote_opener`], with the links it opens, for the test to drop.
+#[cfg(unix)]
+pub(crate) fn remote_opener_cut(host: &Arc<AcpHost>) -> (TabOpener, Arc<RemoteLinks>) {
+    let links = Arc::new(RemoteLinks::default());
+    (remote_opener_over(host, None, Arc::clone(&links)), links)
+}
+
+#[cfg(unix)]
+fn remote_opener_over(
+    host: &Arc<AcpHost>,
+    policy: Option<PolicySource>,
+    links: Arc<RemoteLinks>,
+) -> TabOpener {
     let host = Arc::clone(host);
     let ids = Arc::new(OperationIds::default());
     Arc::new(move |open, tab| {
         let joining = host.open_native(open, TabParams::default());
-        let (ids, policy) = (Arc::clone(&ids), policy.clone());
+        let (ids, policy, links) = (Arc::clone(&ids), policy.clone(), Arc::clone(&links));
         Box::pin(async move {
             let joined = joining.await.map_err(|error| error.to_string())?;
             let link = NativeLink::admit(joined, policy)?;
             let (tab_end, host_end) = UnixStream::pair().map_err(|error| error.to_string())?;
+            locked(&links.0).push(tab_end.clone());
             smol::spawn(async move {
                 link.serve(
                     &LinkControllers::default(),

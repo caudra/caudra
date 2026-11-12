@@ -3,6 +3,7 @@
 //! in process does, and closing the tab lets go of the copy while the session runs on.
 
 use std::fmt;
+use std::mem;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -41,6 +42,11 @@ pub(super) const NO_MOVER: &str =
 const MOVING: &str = "Moving this session to the server";
 const MOVE_FAILED: &str = "The session stays here";
 const FORK_FAILED: &str = "The host did not fork this session";
+const REOPENED: &str =
+    "The connection to the session's host dropped. This tab opened the session again";
+const LINK_LOST: &str =
+    "The connection to the session's host dropped, and this tab could not open the session again";
+const RETRY_ATTACH: &str = "To try again, run /attach";
 /// Why a remote tab refuses what only the process that runs a session may do to it.
 pub(super) const RUNS_ELSEWHERE: &str = "Only the node that runs this tab's session can do that";
 
@@ -138,6 +144,8 @@ pub(super) struct Attached {
     permissions: Arc<PermissionManager>,
     opened: Result<NativeAttachment, String>,
     start: TabStart,
+    /// The lease of the tab a dropped link left, for an attachment that opens it again in place.
+    reopens: Option<Arc<SessionLease>>,
 }
 
 /// Whether `action` changes what only the process that runs a tab's session holds: its
@@ -242,7 +250,8 @@ impl SpawnCtx {
 
 impl EventLoop<'_> {
     /// Opens the session `address` names in a remote tab of its own, off the loop, or focuses
-    /// the tab that shows it already. `index` is the tab that asked, which hears a refusal.
+    /// the tab that shows it already, opening it again there when the tab's link dropped.
+    /// `index` is the tab that asked, which hears a refusal.
     pub(super) fn attach_session(&mut self, index: usize, address: SessionAddress) {
         self.open_remote(index, address, TabStart::default());
     }
@@ -251,8 +260,57 @@ impl EventLoop<'_> {
     fn open_remote(&mut self, index: usize, address: SessionAddress, start: TabStart) {
         if let Some(shown) = self.position(address.session) {
             self.focused = shown;
+            if self.sessions[shown].reattaching {
+                self.reopen(shown);
+            }
             return;
         }
+        self.spawn_attach(index, address, start, None);
+    }
+
+    /// Opens the session of each remote tab whose link dropped again, once the tab has read
+    /// every event the link brought. A tab asks once per drop, so a host that refuses it is not
+    /// asked again until the tab is told to attach.
+    pub(super) fn reattach_dropped(&mut self) {
+        let dropped: Vec<usize> = (0..self.sessions.len())
+            .filter(|&index| {
+                let runtime = &self.sessions[index];
+                runtime.remote.is_some()
+                    && !runtime.reattaching
+                    && runtime.handles.is_finished()
+                    && runtime.handles.agent_rx.is_empty()
+            })
+            .collect();
+        for index in dropped {
+            self.reopen(index);
+        }
+    }
+
+    /// Opens the session of the remote tab at `index` again, to take the tab's place.
+    fn reopen(&mut self, index: usize) {
+        let runtime = &mut self.sessions[index];
+        runtime.reattaching = true;
+        let Some(address) = runtime.remote.clone() else {
+            return;
+        };
+        let lease = Arc::clone(&runtime.lease);
+        info!(%address, "opening a remote tab's session again after its link dropped");
+        let start = TabStart {
+            notice: Some(REOPENED.to_owned()),
+            ..TabStart::default()
+        };
+        self.spawn_attach(index, address, start, Some(lease));
+    }
+
+    /// Asks the attacher for the session `address` names, off the loop. `index` is the tab
+    /// that asked, which hears a refusal.
+    fn spawn_attach(
+        &mut self,
+        index: usize,
+        address: SessionAddress,
+        start: TabStart,
+        reopens: Option<Arc<SessionLease>>,
+    ) {
         let Some(attacher) = self.ctx.attachments.attacher.clone() else {
             self.sessions[index].app.flash(NO_ATTACHER.into());
             return;
@@ -280,6 +338,7 @@ impl EventLoop<'_> {
                 permissions,
                 opened,
                 start,
+                reopens,
             });
         })
         .detach();
@@ -335,24 +394,59 @@ impl EventLoop<'_> {
     }
 
     /// Puts the remote tab an attachment opened beside the others and focuses it, or says why
-    /// it could not open.
+    /// it could not open. One that opens a dropped tab again takes the tab's place, or leaves
+    /// the tab saying why it could not.
     pub(super) fn land_attachment(&mut self, attached: Attached) {
         let address = attached.address.clone();
-        match self.remote_runtime(attached) {
-            Ok((runtime, actions, notice)) => {
-                let index = self.push_runtime(runtime);
-                self.focused = index;
+        let dropped = self
+            .position(address.session)
+            .filter(|&index| self.sessions[index].reattaching);
+        if attached.reopens.is_some() && dropped.is_none() {
+            info!(%address, "a remote tab closed or opened again before its reopening landed");
+            return;
+        }
+        match (self.remote_runtime(attached), dropped) {
+            (Ok((runtime, actions, notice)), dropped) => {
+                let index = match dropped {
+                    Some(index) => self.replace_dropped(index, runtime),
+                    None => {
+                        let index = self.push_runtime(runtime);
+                        self.focused = index;
+                        index
+                    }
+                };
                 if let Some(notice) = notice {
                     self.sessions[index].app.flash(notice);
                 }
                 self.dispatch(index, actions);
             }
-            Err(error) => {
+            (Err(error), Some(index)) => {
+                warn!(%address, %error, "a remote tab's session did not open again");
+                self.sessions[index]
+                    .app
+                    .flash(format!("{LINK_LOST}: {error}. {RETRY_ATTACH} {address}"));
+            }
+            (Err(error), None) => {
                 warn!(%address, %error, "a remote tab did not attach");
                 self.focused_app()
                     .flash(format!("{ATTACH_FAILED} {address}: {error}"));
             }
         }
+    }
+
+    /// Puts `runtime` in the place of the tab at `index`, whose link dropped, with what the
+    /// tab's composer held, and lets go of the tab's copy.
+    fn replace_dropped(&mut self, index: usize, mut runtime: SessionRuntime) -> usize {
+        runtime
+            .app
+            .input_box
+            .set_state(self.sessions[index].app.input_box.take_state());
+        let SessionRuntime { handles, .. } = mem::replace(&mut self.sessions[index], runtime);
+        smol::spawn(handles.detach()).detach();
+        self.sessions[index].install_peer();
+        self.sessions[index].sync_link(self.linked.as_ref());
+        self.refresh_link_status();
+        index
     }
 
     /// Hands the session of the tab at `index` to the server, off the loop. The server asks this
@@ -441,6 +535,7 @@ impl EventLoop<'_> {
             permissions,
             opened,
             start: TabStart { draft, notice },
+            reopens,
         }: Attached,
     ) -> Result<(SessionRuntime, Vec<Action>, Option<String>), String> {
         let handles: AgentHandles = attach.attached(opened?)?;
@@ -452,10 +547,13 @@ impl EventLoop<'_> {
             .unwrap_or_default();
         let mut session = AppSession::new(&model.load().model.spec(), &cwd);
         session.id = address.session;
-        let lease = self
-            .ctx
-            .attachments
-            .lease(&self.ctx.storage, address.session)?;
+        let lease = match reopens {
+            Some(lease) => lease,
+            None => self
+                .ctx
+                .attachments
+                .lease(&self.ctx.storage, address.session)?,
+        };
         let mut app = self.ctx.remote_app(session, &model, permissions)?;
         handles.attach_app(&mut app);
         let actions = app.reload_after_cut(&snapshot);
@@ -487,6 +585,8 @@ fn compose(app: &mut App, ForkDraft { text, images }: ForkDraft) {
 mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     use caudra_acp::native::{FORK_ADOPTION_INTENT, NO_HOST_LUA};
     use caudra_acp::{AcpHost, Open, Publication};
@@ -500,9 +600,11 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        ATTACH_USAGE, Attachments, DETACHED, FORK_FAILED, ForkedOnHost, MOVE_FAILED, NO_ATTACHER,
-        NO_MOVER, NOT_REMOTE, RUNS_ELSEWHERE, ServerMover, SessionAddress, TabAttacher,
+        ATTACH_USAGE, Attachments, DETACHED, FORK_FAILED, ForkedOnHost, LINK_LOST, MOVE_FAILED,
+        NO_ATTACHER, NO_MOVER, NOT_REMOTE, REOPENED, RUNS_ELSEWHERE, ServerMover, SessionAddress,
+        TabAttacher,
     };
+    use crate::TabOpener;
     use crate::agent::AgentHandles;
     use crate::app::App;
     use crate::app::tests::{PendingProvider, test_app};
@@ -512,7 +614,9 @@ mod tests {
         drive_while, idle_runtime_with_context, quiet_event_loop, undrawn_terminal,
     };
     use crate::event_loop::{EventLoop, SpawnCtx};
-    use crate::test_host::{Tab, opener_on, remote_opener, serving_host};
+    use crate::test_host::{
+        RemoteLinks, Tab, opener_on, remote_opener, remote_opener_cut, serving_host,
+    };
 
     const NODE: &str = "node-key";
     const HOSTED_PROMPT: &str = "what the host's session holds";
@@ -521,6 +625,9 @@ mod tests {
     const SERVER_REFUSAL: &str = "The terminal holding this session kept it";
     const FORK_DRAFT: &str = "the prompt the fork left out";
     const FORK_WARNING: &str = "The plan was not copied";
+    const COMPOSED: &str = "what the tab was writing when its link dropped";
+    const PASS_DEADLINE: Duration = Duration::from_secs(5);
+    const IDLE_PASSES: usize = 8;
 
     /// A session another process runs and shows its hubs, with what it holds so far.
     struct Hosted {
@@ -564,15 +671,19 @@ mod tests {
 
         /// Opens what the host runs as a process across a link does.
         fn attacher(&self) -> TabAttacher {
-            let opener = remote_opener(&self.host);
-            Arc::new(move |address: SessionAddress, tab| {
-                opener(
-                    Open::Running {
-                        session: address.session,
-                    },
-                    tab,
-                )
-            })
+            attacher_over(remote_opener(&self.host))
+        }
+
+        /// [`Self::attacher`], over links the test drops, counting each attach in `asked`.
+        fn cut_attacher(&self, asked: &Arc<AtomicUsize>) -> (TabAttacher, Arc<RemoteLinks>) {
+            let (opener, links) = remote_opener_cut(&self.host);
+            let attacher = attacher_over(opener);
+            let asked = Arc::clone(asked);
+            let counted: TabAttacher = Arc::new(move |address, tab| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                attacher(address, tab)
+            });
+            (counted, links)
         }
 
         fn transcript(app: &App) -> String {
@@ -587,6 +698,28 @@ mod tests {
         fn stop(mut self) {
             self.handles.close();
             drop(self.host);
+        }
+    }
+
+    fn attacher_over(opener: TabOpener) -> TabAttacher {
+        Arc::new(move |address: SessionAddress, tab| {
+            opener(
+                Open::Running {
+                    session: address.session,
+                },
+                tab,
+            )
+        })
+    }
+
+    /// Runs the loop's wakes and its per-pass work, which notices a dropped link, while `busy`.
+    fn drive_passes_while(event_loop: &mut EventLoop<'_>, busy: impl Fn(&EventLoop<'_>) -> bool) {
+        let deadline = Instant::now() + PASS_DEADLINE;
+        while busy(event_loop) && Instant::now() < deadline {
+            if let Some(wake) = event_loop.next_wake(PASS_DEADLINE) {
+                event_loop.handle_wake(wake).unwrap();
+            }
+            let _ = event_loop.drain_channels().unwrap();
         }
     }
 
@@ -859,6 +992,105 @@ mod tests {
 
             assert_eq!(flashed(event_loop, 1).as_deref(), Some(refused.as_str()));
             assert_eq!(event_loop.sessions.len(), 2);
+        });
+        hosted.stop();
+    }
+
+    /// A remote tab whose link dropped opens its session again in its own place: the tab shows
+    /// the transcript its host holds, keeps what its composer held and where focus was, and
+    /// says what happened.
+    #[test]
+    fn a_remote_tab_whose_link_dropped_opens_its_session_again_in_place() {
+        let hosted = Hosted::start();
+        let address = hosted.address();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (attacher, links) = hosted.cut_attacher(&asked);
+
+        with_loop(Some(attacher), None, |event_loop| {
+            attach(event_loop, &address);
+            event_loop.sessions[1]
+                .app
+                .input_box
+                .set_input(COMPOSED.into());
+            event_loop.focused = 0;
+
+            links.cut();
+            drive_passes_while(event_loop, |event_loop| {
+                flashed(event_loop, 1).as_deref() != Some(REOPENED)
+            });
+
+            assert_eq!(flashed(event_loop, 1).as_deref(), Some(REOPENED));
+            assert_eq!(asked.load(Ordering::SeqCst), 2);
+            assert_eq!((event_loop.sessions.len(), event_loop.focused), (2, 0));
+            let reopened = &event_loop.sessions[1];
+            assert_eq!(reopened.remote.as_ref(), Some(&address));
+            assert!(!reopened.reattaching && !reopened.handles.is_finished());
+            assert_eq!(reopened.app.input_box.expanded_text(), COMPOSED);
+            assert_eq!(
+                Hosted::transcript(&reopened.app),
+                Hosted::transcript(&hosted.app)
+            );
+        });
+        hosted.stop();
+    }
+
+    /// A dropped tab whose host no longer serves its session stays, saying why it could not
+    /// open the session again, and asks the host again only when told to attach.
+    #[test]
+    fn a_dropped_tab_the_host_refuses_says_why_and_asks_again_only_when_told() {
+        let mut hosted = Hosted::start();
+        let address = hosted.address();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (attacher, _links) = hosted.cut_attacher(&asked);
+
+        with_loop(Some(attacher), None, |event_loop| {
+            attach(event_loop, &address);
+
+            hosted.handles.close();
+            let lost = |event_loop: &EventLoop<'_>| {
+                flashed(event_loop, 1).is_some_and(|flash| flash.starts_with(LINK_LOST))
+            };
+            drive_passes_while(event_loop, |event_loop| !lost(event_loop));
+            for _ in 0..IDLE_PASSES {
+                let _ = event_loop.drain_channels().unwrap();
+            }
+            let asked_once = asked.load(Ordering::SeqCst);
+            event_loop.focused = 0;
+            event_loop.dispatch(0, vec![Action::Attach(address.clone())]);
+
+            assert!(lost(event_loop), "{:?}", flashed(event_loop, 1));
+            assert_eq!(asked_once, 2);
+            assert_eq!(asked.load(Ordering::SeqCst), 3);
+            assert_eq!((event_loop.sessions.len(), event_loop.focused), (2, 1));
+        });
+        hosted.stop();
+    }
+
+    /// A dropped tab detached while its session opens again stays closed when the opening lands.
+    #[test]
+    fn a_dropped_tab_detached_before_it_opens_again_stays_closed() {
+        let hosted = Hosted::start();
+        let address = hosted.address();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (attacher, links) = hosted.cut_attacher(&asked);
+
+        with_loop(Some(attacher), None, |event_loop| {
+            attach(event_loop, &address);
+            links.cut();
+            drive_passes_while(event_loop, |_| asked.load(Ordering::SeqCst) < 2);
+            event_loop.dispatch(1, vec![Action::Detach]);
+
+            let reopening = event_loop
+                .ctx
+                .attachments
+                .attached
+                .recv_timeout(PASS_DEADLINE)
+                .unwrap();
+            assert!(reopening.opened.is_ok(), "{NEVER_LANDED}");
+            event_loop.land_attachment(reopening);
+
+            assert_eq!(asked.load(Ordering::SeqCst), 2);
+            assert_eq!((event_loop.sessions.len(), event_loop.focused), (1, 0));
         });
         hosted.stop();
     }

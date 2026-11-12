@@ -758,6 +758,9 @@ struct SessionRuntime {
     /// Where the session runs, for a remote tab: another process runs it, and the tab holds a
     /// copy that closing lets go of.
     remote: Option<SessionAddress>,
+    /// A remote tab whose link dropped asked once to open its session again, and asks again
+    /// only when told to attach it.
+    reattaching: bool,
 }
 
 impl SessionRuntime {
@@ -2149,6 +2152,7 @@ impl SessionRuntime {
             moving_out: None,
             mcp,
             remote,
+            reattaching: false,
         }
     }
 }
@@ -4202,6 +4206,7 @@ impl<'t> EventLoop<'t> {
             runtime.request_settled_adoption();
         }
         dirty |= self.restore_interruptions();
+        self.reattach_dropped();
         self.sync_automations();
         self.sync_config_watches();
         self.emit_status_changes();
