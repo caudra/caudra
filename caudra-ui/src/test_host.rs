@@ -32,8 +32,9 @@ use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::session::PlanEntry;
 use caudra_agent::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, ControlCapabilities, ControlError,
-    RunControl, SessionCommand, SessionControl, SessionController, SessionRequest, TaskControl,
-    TaskFuture, TaskOperation, TaskTarget, UnsupportedControl, WorkflowControl, WorkflowFuture,
+    ControlReply, RunControl, SessionCommand, SessionControl, SessionController, SessionRequest,
+    TaskControl, TaskFuture, TaskOperation, TaskTarget, UnsupportedControl, WorkflowControl,
+    WorkflowFuture,
 };
 use caudra_agent::session::turn::ModelSlot;
 use caudra_agent::tools::{PathLocks, ToolRegistry};
@@ -135,7 +136,7 @@ fn slots(
 ) -> TabOpener {
     #[cfg(unix)]
     if std::env::var(HOST_ENV).as_deref() == Ok(NATIVE_HOST) {
-        return native_slots(host);
+        return native_slots(host, None);
     }
     in_place_slots(host)
 }
@@ -147,9 +148,17 @@ pub(crate) fn opener_hosted(storage: StateDir, model: Model, native: bool) -> Ta
     let host = serving_host(storage, model);
     let host = move || Ok(Arc::clone(&host));
     match native {
-        true => native_slots(host),
+        true => native_slots(host, None),
         false => in_place_slots(host),
     }
+}
+
+/// [`opener_on`], its tabs joining sessions `host` owns across native channels held to
+/// `policy`, whatever [`HOST_ENV`] says.
+#[cfg(unix)]
+pub(crate) fn joined_opener_on(host: &Arc<AcpHost>, policy: Option<PolicySource>) -> TabOpener {
+    let host = Arc::downgrade(host);
+    native_slots(move || host.upgrade().ok_or(HOST_STOPPED), policy)
 }
 
 /// Hands each tab the slot of the host `host` names its session runs in, in place.
@@ -170,18 +179,20 @@ fn in_place_slots(
 /// Runs each tab's session in a slot of the host `host` names, which the host owns as a server
 /// owns a session moved to it: no tab of the host's runs it, and the host serves it to its
 /// clients. The tab joins it over a native channel, as a tab of another process does, and
-/// keeps a copy built from what the channel carries. Releasing the tab closes the slot, as the
-/// test's host outlives none of its tabs.
+/// keeps a copy built from what the channel carries, held to `policy`. Releasing the tab closes
+/// the slot, as the test's host outlives none of its tabs.
 #[cfg(unix)]
 fn native_slots(
     host: impl Fn() -> Result<Arc<AcpHost>, &'static str> + Send + Sync + 'static,
+    policy: Option<PolicySource>,
 ) -> TabOpener {
     let ids = Arc::new(OperationIds::default());
     Arc::new(move |open, tab| {
         let mode = opening_mode(&open);
+        let private = matches!(&open, Open::Attach { lease, .. } if lease.is_private());
         let (hosted, tab) = hosted(tab);
         let host = host();
-        let ids = Arc::clone(&ids);
+        let (ids, policy) = (Arc::clone(&ids), policy.clone());
         Box::pin(async move {
             let host = host.map_err(str::to_owned)?;
             let mut slot = host
@@ -199,7 +210,7 @@ fn native_slots(
                 .open_native(Open::Running { session }, TabParams::default())
                 .await
                 .map_err(|error| error.to_string())?;
-            let link = NativeLink::admit(joined, None)?;
+            let link = NativeLink::admit(joined, policy)?;
             let (tab_end, host_end) = UnixStream::pair().map_err(|error| error.to_string())?;
             smol::spawn(async move {
                 link.serve(
@@ -213,6 +224,9 @@ fn native_slots(
             })
             .detach();
             let mut attachment = attach(tab_end.clone(), tab_end, &tab, ids).await?;
+            if private {
+                hide(attachment.control.as_ref()).await?;
+            }
             attachment.session = match (attachment.session.take(), owned) {
                 (Some(channel), Some(owned)) => Some(AttachedSession::across(channel, owned)),
                 (channel, owned) => channel.or(owned),
@@ -220,6 +234,27 @@ fn native_slots(
             Ok(attachment)
         })
     })
+}
+
+/// Has the host hide a session a private tab opened from its other clients, as the tab keeps
+/// a session it runs itself from its hubs.
+#[cfg(unix)]
+async fn hide(control: &dyn SessionControl) -> Result<(), String> {
+    let (reply, answer) = ControlReply::channel();
+    control
+        .request(
+            SessionCommand::SetPrivate {
+                private: true,
+                reply,
+            }
+            .into(),
+        )
+        .map_err(|error| error.to_string())?;
+    answer
+        .recv_async()
+        .await
+        .unwrap_or(Err(ControlError::Closed))
+        .map_err(|error| error.to_string())
 }
 
 /// The mode the session `open` names opens in, which the host runs its clients' prompts in
@@ -753,7 +788,7 @@ mod tests {
         let mut app = test_app();
         let host = serving_host(app.storage.clone(), test_model());
         let mut tab = Tab::new(&app.storage, &app, Arc::new(PendingProvider));
-        tab.opener = native_slots(move || Ok(Arc::clone(&host)));
+        tab.opener = native_slots(move || Ok(Arc::clone(&host)), None);
         let handles = tab.open_app(&app, AgentConfig::default());
         handles.attach_app(&mut app);
         let copied = !app.runtime_in_process;
@@ -772,7 +807,7 @@ mod tests {
         let host = serving_host(app.storage.clone(), test_model());
         let mut tab = Tab::new(&app.storage, &app, Arc::new(PendingProvider));
         let serving = Arc::clone(&host);
-        tab.opener = native_slots(move || Ok(Arc::clone(&serving)));
+        tab.opener = native_slots(move || Ok(Arc::clone(&serving)), None);
         let handles = tab.open_app(&app, AgentConfig::default());
         handles.attach_app(&mut app);
         let session = app.state.session.id;

@@ -224,6 +224,16 @@ impl AgentHandles {
         Arc::clone(&self.control)
     }
 
+    /// The control that hides the session from the clients of the host serving it, or shows
+    /// it again: only a tab joined to a session another host serves has it, as a tab running
+    /// its session publishes it itself.
+    pub(crate) fn host_privacy(&self) -> Option<Arc<dyn SessionControl>> {
+        self.control
+            .capabilities()
+            .supports(&UnsupportedControl::Privacy)
+            .then(|| Arc::clone(&self.control))
+    }
+
     /// The control of a session runtime that keeps the tab's client state in its record. The
     /// tab's own control refuses client state, so only the tab sets it.
     pub(crate) fn client_state_runtime(&self) -> Option<Arc<dyn SessionControl>> {
