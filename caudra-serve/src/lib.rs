@@ -25,6 +25,7 @@ mod placeholder;
 mod plain_text;
 mod projects;
 mod qr;
+mod remote_media;
 mod removals;
 mod roots;
 mod routes;

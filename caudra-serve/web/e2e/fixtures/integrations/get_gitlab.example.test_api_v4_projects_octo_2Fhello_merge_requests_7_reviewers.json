@@ -1,0 +1,15 @@
+{
+  "status": 200,
+  "body": [
+    {
+      "user": {
+        "id": 3,
+        "username": "linus",
+        "name": "Linus Torvalds",
+        "web_url": "https://gitlab.example.test/linus"
+      },
+      "state": "unreviewed",
+      "created_at": "2026-01-02T03:04:05Z"
+    }
+  ]
+}

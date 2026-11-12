@@ -1,0 +1,12 @@
+{
+  "status": 200,
+  "body": {
+    "name": "farewell",
+    "merged": true,
+    "protected": false,
+    "default": false,
+    "commit": {
+      "id": "fa2e110000000000000000000000000000000009"
+    }
+  }
+}

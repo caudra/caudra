@@ -1,0 +1,4 @@
+{
+  "status": 200,
+  "body": "mod greeting;\n\nfn main() {\n    println!(\"{}\", greeting::hello(\"world\"));\n}\n"
+}

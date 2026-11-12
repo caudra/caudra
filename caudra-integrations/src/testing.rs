@@ -18,6 +18,7 @@ pub(crate) const CONNECTION_ID: &str = "connection";
 const ETAG: &str = "etag";
 const OPERATION_FIELD: &str = "operationName";
 const OPERATION_MARK: char = '#';
+const METHOD_MARK: char = ' ';
 const OK: u16 = 200;
 const NOT_MODIFIED: u16 = 304;
 const NOT_FOUND: u16 = 404;
@@ -28,13 +29,17 @@ pub(crate) struct Sent {
     pub url: String,
     pub operation: Option<String>,
     pub authorization: Option<String>,
+    pub credential_header: &'static str,
     pub if_none_match: Option<String>,
     pub body: Option<Value>,
+    pub forwarded: Vec<(&'static str, String)>,
 }
 
 #[derive(Default)]
 pub(crate) struct Fake {
     replies: Mutex<Vec<(String, Response)>>,
+    /// Answers used once each, in order, before any lasting reply.
+    once: Mutex<Vec<(String, Response)>>,
     sent: Mutex<Vec<Sent>>,
 }
 
@@ -63,6 +68,30 @@ impl Fake {
         self.json(&format!("{url}{OPERATION_MARK}{operation}"), body);
     }
 
+    /// Answers only `method` requests to `url`, before any reply to `url`
+    /// alone.
+    pub(crate) fn method_reply(&self, method: Method, url: &str, status: u16, body: &Value) {
+        self.reply(
+            &format!("{}{METHOD_MARK}{url}", method.as_str()),
+            status,
+            &[],
+            body.to_string().into_bytes(),
+        );
+    }
+
+    /// Answers the next request to `url` with `body`, once, before any
+    /// lasting reply to it.
+    pub(crate) fn json_once(&self, url: &str, body: &Value) {
+        self.once.lock().unwrap().push((
+            url.to_owned(),
+            Response {
+                status: OK,
+                headers: Vec::new(),
+                body: body.to_string().into_bytes(),
+            },
+        ));
+    }
+
     pub(crate) fn sent(&self) -> Vec<Sent> {
         self.sent.lock().unwrap().clone()
     }
@@ -88,15 +117,27 @@ impl Transport for Fake {
                     .authorization
                     .as_ref()
                     .map(|secret| secret.expose().to_owned()),
+                credential_header: request.credential_header,
                 if_none_match: request.if_none_match.clone(),
                 body,
+                forwarded: request.forwarded.clone(),
             });
         let key = match &operation {
             Some(operation) => format!("{}{OPERATION_MARK}{operation}", request.url),
             None => request.url.to_string(),
         };
+        let method_key = format!("{}{METHOD_MARK}{key}", request.method.as_str());
+        let mut once = self.once.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(position) = once.iter().position(|(url, _)| *url == key) {
+            return Ok(once.remove(position).1);
+        }
+        drop(once);
         let replies = self.replies.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some((_, response)) = replies.iter().find(|(url, _)| *url == key) else {
+        let Some((_, response)) = replies
+            .iter()
+            .find(|(url, _)| *url == method_key)
+            .or_else(|| replies.iter().find(|(url, _)| *url == key))
+        else {
             return Ok(Response {
                 status: NOT_FOUND,
                 headers: Vec::new(),

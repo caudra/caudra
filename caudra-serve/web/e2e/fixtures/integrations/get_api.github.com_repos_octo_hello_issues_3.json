@@ -24,7 +24,7 @@
         "name": "good first issue"
       }
     ],
-    "body": "The greeting is always English.\n\n```rust\nprintln!(\"Hello, world!\");\n```\n\nIt should follow the user's locale.",
+    "body": "The greeting is always English.\n\n```rust\nprintln!(\"Hello, world!\");\n```\n\nIt should follow the user's locale.\n\nThe greeting on screen:\n\n![The greeting in English](https://github.com/user-attachments/assets/7a1c0de0-0000-4000-8000-000000000001)\n\nA recording of it:\n\nhttps://github.com/user-attachments/assets/7a1c0de0-0000-4000-8000-000000000002\n",
     "created_at": "2026-11-08T12:00:00Z",
     "updated_at": "2026-11-10T11:00:00Z"
   }

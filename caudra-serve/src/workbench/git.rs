@@ -15,14 +15,18 @@ use caudra_files::fs::confined::{self, MAX_FILE_BYTES, Root};
 use caudra_files::fs::tree::GitMark;
 use caudra_files::scm::ops::{
     self, BranchRequest, CommitRequest, DeleteBranchRequest, DeleteTagRequest, FetchRequest,
-    GitOutput, OpsError, PullRequest, PushRequest, Ran, RevisionRequest, Runner, StashAction,
-    StashEntryRequest, StashRequest, SwitchRequest, TagRequest, Undone,
+    GitOutput, OpsError, PublishRequest, Published, PullRequest, PushRequest, Ran, RevisionRequest,
+    Runner, StashAction, StashEntryRequest, StashRequest, SwitchRequest, TagRequest, Undone,
 };
+use caudra_files::scm::remote::WebRemote;
 use caudra_files::scm::repo::{
     Commit, CommitPath, GraphPage, HISTORY_WALK_LIMIT, HistorySource, HunkAction, HunkEdit,
-    HunkError, IndexKind, IndexedFile, LineStats, Ref, RefKind, Refs, Repo, Stash, Upstream,
+    HunkError, IndexKind, IndexedFile, LineStats, Ref, RefKind, Refs, Repo, Stash, Template,
+    TemplatePaths, Upstream,
 };
-use caudra_terminal_host::bounded_process::{ProcessGroups, run_apart};
+use caudra_terminal_host::bounded_process::{
+    Finished, ProcessError, ProcessGroups, run_apart, run_detached,
+};
 use http::header::ETAG;
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -50,6 +54,14 @@ const PREVIEW_LIMITED: &str = "Too many diff previews for this worktree. Try aga
 pub(super) const REF_REQUIRED: &str = "Name the branch, remote branch or tag whose history to show";
 pub(super) const HUNK_TARGET: &str =
     "Stage or revert a hunk of the working tree's changes, or unstage a hunk of the staged ones";
+pub(super) const TEMPLATE_PATHS: &str =
+    "List the template files and directories as JSON lists of at most 16 short paths";
+pub(super) const MAX_TEMPLATE_PATHS: usize = 16;
+const MAX_TEMPLATE_PATH: usize = 256;
+/// Publishing adds or moves the remote and pushes, once over SSH and once
+/// over HTTPS at most.
+const PUBLISH_COMMANDS: u32 = 4;
+const PUBLISH_LIFETIME: Duration = GIT_LIFETIME.saturating_mul(PUBLISH_COMMANDS);
 
 #[derive(Clone, Serialize, PartialEq, Eq)]
 pub(super) struct StatusEntry {
@@ -62,11 +74,20 @@ pub(super) struct StatusEntry {
 
 /// Where the repository lives on its code host, so the hub can find the
 /// change requests of its branches.
-#[derive(Clone, Serialize, PartialEq, Eq)]
-pub(super) struct RemoteRef {
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub(crate) struct RemoteRef {
     /// Lowercase.
     pub host: String,
     pub path: String,
+}
+
+impl From<WebRemote> for RemoteRef {
+    fn from(web: WebRemote) -> Self {
+        Self {
+            host: web.host().to_ascii_lowercase(),
+            path: web.path().to_owned(),
+        }
+    }
 }
 
 #[derive(Clone, Serialize, PartialEq, Eq)]
@@ -228,23 +249,57 @@ pub(super) struct PathsRequest {
     paths: Vec<String>,
 }
 
+/// `files` and `directories` are JSON lists of paths, as a code host's
+/// descriptor names them.
+#[derive(Deserialize)]
+pub(super) struct TemplatesQuery {
+    base: String,
+    files: Option<String>,
+    directories: Option<String>,
+    preferred: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(super) struct TemplatesReply {
+    pub items: Vec<Template>,
+}
+
 /// Runs git apart from this process, in a group of its own that the
 /// worktree's project tracks.
 struct Apart<'a>(&'a ProcessGroups);
 
 impl Runner for Apart<'_> {
     fn run(&self, command: Command, timeout: Duration) -> Result<Ran, String> {
-        let finished = run_apart(command, timeout, self.0).map_err(|error| error.to_string())?;
-        Ok(Ran {
-            status: finished.status,
-            stdout: finished.stdout,
-            stderr: finished.stderr,
-            stderr_tail: finished.stderr_tail,
-            truncated: finished.stdout_truncated
-                || finished.stderr_truncated
-                || finished.output_held_open,
-        })
+        ran(run_apart(command, timeout, self.0))
     }
+}
+
+/// Runs git as [`Apart`] does, but in a session of its own and with ssh
+/// that never asks anything: git that reaches a remote this repository
+/// may never have reached before, where nobody would see a prompt.
+struct Detached<'a> {
+    groups: &'a ProcessGroups,
+    repo: &'a Repo,
+}
+
+impl Runner for Detached<'_> {
+    fn run(&self, mut command: Command, timeout: Duration) -> Result<Ran, String> {
+        ops::batch_ssh(&mut command, Some(self.repo));
+        ran(run_detached(command, timeout, self.groups))
+    }
+}
+
+fn ran(finished: Result<Finished, ProcessError>) -> Result<Ran, String> {
+    let finished = finished.map_err(|error| error.to_string())?;
+    Ok(Ran {
+        status: finished.status,
+        stdout: finished.stdout,
+        stderr: finished.stderr,
+        stderr_tail: finished.stderr_tail,
+        truncated: finished.stdout_truncated
+            || finished.stderr_truncated
+            || finished.output_held_open,
+    })
 }
 
 pub(super) fn repository(root: &Root) -> Result<Repo, ApiError> {
@@ -268,10 +323,7 @@ pub(super) fn status_of(root: &Root) -> Result<StatusReply, ApiError> {
     let changes = repo.status()?;
     let mut reply = StatusReply {
         branch: repo.head_label(),
-        remote: repo.web_remote()?.map(|web| RemoteRef {
-            host: web.host().to_ascii_lowercase(),
-            path: web.path().to_owned(),
-        }),
+        remote: repo.web_remote()?.map(RemoteRef::from),
         conflicts: Vec::new(),
         staged: Vec::new(),
         unstaged: Vec::new(),
@@ -796,6 +848,63 @@ pub(super) async fn fetch(
         ops::fetch(repo, runner, request)
     })
     .await
+}
+
+/// Gives the repository the remote a code host just made, and pushes the
+/// checked-out branch there. SSH goes first when the node's projects use it.
+pub(super) async fn publish(
+    State(state): State<Arc<NodeState>>,
+    Extension(lifetime): Extension<Lifetime>,
+    Path(id): Path<String>,
+    Json(request): Json<PublishRequest>,
+) -> Result<Json<Published>, ApiError> {
+    let _hold = lifetime.hold(PUBLISH_LIFETIME);
+    run(state, id, Access::Write, move |root, projects| {
+        let repo = repository(root)?;
+        let prefer_ssh = projects.prefers_ssh();
+        let changing = projects.changing();
+        let runner = Detached {
+            groups: changing.processes(),
+            repo: &repo,
+        };
+        Ok(Json(ops::publish(&repo, &runner, request, prefer_ssh)?))
+    })
+    .await
+}
+
+/// The change request templates the branch `base` holds where the code
+/// host looks for them.
+pub(super) async fn templates(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Query(query): Query<TemplatesQuery>,
+) -> Result<Json<TemplatesReply>, ApiError> {
+    let files = template_paths(query.files.as_deref())?;
+    let directories = template_paths(query.directories.as_deref())?;
+    run(state, id, Access::Read, move |root, _| {
+        let paths = TemplatePaths {
+            files: &files,
+            directories: &directories,
+            preferred: query.preferred.as_deref(),
+        };
+        let items = repository(root)?.change_request_templates(&query.base, &paths)?;
+        Ok(Json(TemplatesReply { items }))
+    })
+    .await
+}
+
+/// A JSON list of at most [`MAX_TEMPLATE_PATHS`] paths, none of them long.
+fn template_paths(listed: Option<&str>) -> Result<Vec<String>, ApiError> {
+    let Some(listed) = listed else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_str::<Vec<String>>(listed)
+        .ok()
+        .filter(|paths| {
+            paths.len() <= MAX_TEMPLATE_PATHS
+                && paths.iter().all(|path| path.len() <= MAX_TEMPLATE_PATH)
+        })
+        .ok_or_else(|| ApiError::bad(TEMPLATE_PATHS))
 }
 
 pub(super) async fn push(

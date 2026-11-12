@@ -1,0 +1,9 @@
+{
+  "status": 200,
+  "body": {
+    "id": 1,
+    "username": "ada",
+    "name": "Ada Lovelace",
+    "web_url": "https://gitlab.example.test/ada"
+  }
+}

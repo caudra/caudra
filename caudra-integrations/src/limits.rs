@@ -20,8 +20,9 @@ const DEFAULT_PAUSE: SignedDuration = SignedDuration::from_secs(60);
 const TOO_MANY_REQUESTS: u16 = 429;
 const FORBIDDEN: u16 = 403;
 const RETRY_AFTER: &str = "retry-after";
-const RATE_LIMIT_REMAINING: &str = "x-ratelimit-remaining";
-const RATE_LIMIT_RESET: &str = "x-ratelimit-reset";
+/// Each budget header as one service spells it, then as another does.
+const RATE_LIMIT_REMAINING: [&str; 2] = ["x-ratelimit-remaining", "ratelimit-remaining"];
+const RATE_LIMIT_RESET: [&str; 2] = ["x-ratelimit-reset", "ratelimit-reset"];
 const NONE_REMAINING: &str = "0";
 const BUSY: &str = "Too many requests to this service are already running, so try again shortly";
 
@@ -105,14 +106,13 @@ impl Limits {
     /// answer that spent the last request pauses it until the reset.
     pub fn observe(&self, connection: &str, response: &Response) -> Result<(), IntegrationError> {
         let now = Timestamp::now();
-        let exhausted = response.header(RATE_LIMIT_REMAINING) == Some(NONE_REMAINING);
+        let exhausted = first_header(response, RATE_LIMIT_REMAINING) == Some(NONE_REMAINING);
         let retry_after = response
             .header(RETRY_AFTER)
             .and_then(|value| retry_after(value, now));
         let refused = response.status == TOO_MANY_REQUESTS
             || (response.status == FORBIDDEN && (exhausted || retry_after.is_some()));
-        let reset = response
-            .header(RATE_LIMIT_RESET)
+        let reset = first_header(response, RATE_LIMIT_RESET)
             .and_then(|value| value.parse::<i64>().ok())
             .and_then(|seconds| Timestamp::from_second(seconds).ok());
         let pause = match (refused, exhausted) {
@@ -147,6 +147,12 @@ fn refusal(refused: bool, retry_at: Timestamp) -> Result<(), IntegrationError> {
     }
 }
 
+fn first_header<'a>(response: &'a Response, spellings: [&str; 2]) -> Option<&'a str> {
+    spellings
+        .into_iter()
+        .find_map(|spelling| response.header(spelling))
+}
+
 /// Either a number of seconds or an HTTP date.
 fn retry_after(value: &str, now: Timestamp) -> Option<Timestamp> {
     match value.trim().parse::<i64>() {
@@ -168,6 +174,9 @@ mod tests {
     const RETRY_SECONDS: &str = "60";
     const PAST_DATE: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
     const FAR_RESET: &str = "4102444800";
+    const GITLAB_REMAINING: &str = "RateLimit-Remaining";
+    const GITLAB_RESET: &str = "RateLimit-Reset";
+    const SPARE: &str = "10";
     const OK: u16 = 200;
 
     fn response(status: u16, headers: &[(&str, &str)]) -> Response {
@@ -183,7 +192,8 @@ mod tests {
 
     #[test_case(TOO_MANY_REQUESTS, &[(RETRY_AFTER, RETRY_SECONDS)]; "too_many_with_retry_after")]
     #[test_case(TOO_MANY_REQUESTS, &[]; "too_many_without_a_time")]
-    #[test_case(FORBIDDEN, &[(RATE_LIMIT_REMAINING, NONE_REMAINING), (RATE_LIMIT_RESET, FAR_RESET)]; "forbidden_with_none_remaining")]
+    #[test_case(FORBIDDEN, &[(RATE_LIMIT_REMAINING[0], NONE_REMAINING), (RATE_LIMIT_RESET[0], FAR_RESET)]; "forbidden_with_none_remaining")]
+    #[test_case(TOO_MANY_REQUESTS, &[(GITLAB_REMAINING, NONE_REMAINING), (GITLAB_RESET, FAR_RESET)]; "too_many_with_a_gitlab_reset")]
     #[test_case(FORBIDDEN, &[(RETRY_AFTER, RETRY_SECONDS)]; "forbidden_with_retry_after")]
     fn a_refusal_pauses_the_connection(status: u16, headers: &[(&str, &str)]) {
         let limits = Limits::default();
@@ -199,6 +209,15 @@ mod tests {
             Some(IntegrationError::RateLimited { retry_at })
         );
         assert!(limits.admit(OTHER_CONNECTION).is_ok());
+    }
+
+    #[test]
+    fn a_budget_with_requests_left_does_not_pause() {
+        let limits = Limits::default();
+        let answer = response(OK, &[(GITLAB_REMAINING, SPARE), (GITLAB_RESET, FAR_RESET)]);
+
+        assert!(limits.observe(CONNECTION, &answer).is_ok());
+        assert!(limits.admit(CONNECTION).is_ok());
     }
 
     #[test]
@@ -226,16 +245,11 @@ mod tests {
         assert!(limits.admit(CONNECTION).is_ok());
     }
 
-    #[test]
-    fn spending_the_last_request_pauses_until_the_reset() {
+    #[test_case(RATE_LIMIT_REMAINING[0], RATE_LIMIT_RESET[0]; "x_prefixed")]
+    #[test_case(GITLAB_REMAINING, GITLAB_RESET; "unprefixed_in_any_case")]
+    fn spending_the_last_request_pauses_until_the_reset(remaining: &str, reset: &str) {
         let limits = Limits::default();
-        let spent = response(
-            OK,
-            &[
-                (RATE_LIMIT_REMAINING, NONE_REMAINING),
-                (RATE_LIMIT_RESET, FAR_RESET),
-            ],
-        );
+        let spent = response(OK, &[(remaining, NONE_REMAINING), (reset, FAR_RESET)]);
 
         assert!(limits.observe(CONNECTION, &spent).is_ok());
         assert!(matches!(

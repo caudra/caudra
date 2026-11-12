@@ -68,6 +68,7 @@ use crate::child_work::{
     watch_tasks,
 };
 use crate::commands::{CommandCatalog, Invocation};
+use crate::compose::Composing;
 use crate::dispatch::ext_response;
 use crate::errors::{
     AUTH_REQUIRED_DETAILS, agent_failure, auth_required, invalid_params, invalid_target,
@@ -177,6 +178,7 @@ pub(crate) struct SessionState {
     /// What the builtin skills this session loads tailor their text to.
     pub(crate) model_policy: Arc<ModelPolicy>,
     pub(crate) btw: Btw,
+    pub(crate) composing: Composing,
 }
 
 impl SessionState {

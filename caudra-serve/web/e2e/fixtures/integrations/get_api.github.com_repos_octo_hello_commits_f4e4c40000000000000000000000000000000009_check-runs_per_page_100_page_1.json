@@ -1,0 +1,21 @@
+{
+  "status": 200,
+  "body": {
+    "total_count": 1,
+    "check_runs": [
+      {
+        "name": "build",
+        "status": "completed",
+        "conclusion": "success",
+        "html_url": "https://github.com/octo/hello/runs/901",
+        "details_url": null,
+        "started_at": "2026-11-09T15:00:00Z",
+        "completed_at": "2026-11-09T15:00:00Z",
+        "output": {
+          "title": "Build passed",
+          "summary": null
+        }
+      }
+    ]
+  }
+}

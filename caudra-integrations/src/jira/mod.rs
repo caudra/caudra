@@ -46,6 +46,7 @@ static DESCRIPTOR: Descriptor = Descriptor {
         },
     ],
     token_url: Some("https://id.atlassian.com/manage-profile/security/api-tokens"),
+    cli_name: None,
     capabilities: Capabilities {
         change_requests: false,
         review: false,

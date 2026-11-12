@@ -5,12 +5,17 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::IntegrationError;
 use crate::model::{
-    ChangeRequest, ChangeRequestState, CheckConclusion, CheckStatus, ChecksSummary, Comment,
-    FileStatus, Mergeable, Person, Review, ReviewDecision, ReviewState, Side,
+    AutoMerge, ChangeRequest, ChangeRequestState, CheckConclusion, CheckStatus, ChecksSummary,
+    CloneUrls, Comment, FileStatus, Label, MergeMethod, Mergeable, Participant, Person, Reaction,
+    ReactionGroup, RepoRef, RepositorySummary, Review, ReviewDecision, ReviewState, SearchEntry,
+    Side, ViewedState,
 };
 
 const MESSAGE_FIELD: &str = "message";
+const GIT_SUFFIX: &str = ".git";
+pub(super) const ACTION_REQUIRED: &str = "action_required";
 
 #[derive(Deserialize)]
 pub(super) struct GraphQlReply<T> {
@@ -102,9 +107,9 @@ pub(super) struct PullRequests {
     pub pull_requests: Nodes<Summary>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-enum PullState {
+pub(super) enum PullState {
     Open,
     Closed,
     Merged,
@@ -133,7 +138,7 @@ enum RollupState {
 #[derive(Deserialize)]
 pub(super) struct Count {
     #[serde(rename = "totalCount")]
-    total_count: u64,
+    pub total_count: u64,
 }
 
 #[derive(Deserialize)]
@@ -173,6 +178,7 @@ pub(super) struct Summary {
     deletions: Option<u64>,
     changed_files: Option<u64>,
     commits: NodeList<CommitNode>,
+    labels: Option<NodeList<LabelNode>>,
 }
 
 impl From<Summary> for ChangeRequest {
@@ -215,7 +221,10 @@ impl From<Summary> for ChangeRequest {
             additions: summary.additions,
             deletions: summary.deletions,
             changed_files: summary.changed_files,
-            labels: Vec::new(),
+            labels: summary
+                .labels
+                .map(|labels| labels.nodes.into_iter().map(Label::from).collect())
+                .unwrap_or_default(),
         }
     }
 }
@@ -273,15 +282,324 @@ pub(super) struct Detail {
     pub locked: bool,
     pub merge_state_status: MergeState,
     pub viewer_can_update: bool,
+    pub viewer_can_update_branch: bool,
     pub viewer_did_author: bool,
+    pub head_repository: Option<HeadRepository>,
+    #[serde(default)]
+    pub is_cross_repository: bool,
+    #[serde(default)]
+    pub is_merge_queue_enabled: bool,
+    pub auto_merge_request: Option<AutoMergeRequest>,
+    pub base_ref: Option<BaseRef>,
+    pub reaction_groups: Option<Vec<ReactionGroupNode>>,
+    pub review_requests: Option<NodeList<ReviewRequest>>,
     pub conversation: Nodes<CommentNode>,
     pub reviews: Nodes<ReviewNode>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(super) struct HeadRepository {
+    pub viewer_permission: Option<Permission>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AutoMergeRequest {
+    pub merge_method: MergeMethodWire,
+    pub enabled_by: Option<Actor>,
+}
+
+impl From<AutoMergeRequest> for AutoMerge {
+    fn from(request: AutoMergeRequest) -> Self {
+        Self {
+            method: request.merge_method.into(),
+            enabled_by: request.enabled_by.map(Person::from),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum MergeMethodWire {
+    Merge,
+    Squash,
+    Rebase,
+}
+
+impl From<MergeMethodWire> for MergeMethod {
+    fn from(method: MergeMethodWire) -> Self {
+        match method {
+            MergeMethodWire::Merge => Self::Merge,
+            MergeMethodWire::Squash => Self::Squash,
+            MergeMethodWire::Rebase => Self::Rebase,
+        }
+    }
+}
+
+impl From<MergeMethod> for MergeMethodWire {
+    fn from(method: MergeMethod) -> Self {
+        match method {
+            MergeMethod::Merge => Self::Merge,
+            MergeMethod::Squash => Self::Squash,
+            MergeMethod::Rebase => Self::Rebase,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct BaseRef {
+    pub compare: Option<BehindBy>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct BehindBy {
+    pub behind_by: u64,
+}
+
+impl BaseRef {
+    pub fn behind_by(this: Option<Self>) -> Option<u64> {
+        Some(this?.compare?.behind_by)
+    }
+}
+
+/// The repository fields a detail reads beside its pull request. A server
+/// too old to name them leaves them out.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct MergeSettings {
+    pub auto_merge_allowed: Option<bool>,
+    merge_commit_allowed: Option<bool>,
+    squash_merge_allowed: Option<bool>,
+    rebase_merge_allowed: Option<bool>,
+}
+
+impl MergeSettings {
+    /// The methods the repository allows, or `None` when it names none.
+    pub fn methods(&self) -> Option<Vec<MergeMethod>> {
+        let allowed = [
+            (self.merge_commit_allowed, MergeMethod::Merge),
+            (self.squash_merge_allowed, MergeMethod::Squash),
+            (self.rebase_merge_allowed, MergeMethod::Rebase),
+        ];
+        allowed
+            .iter()
+            .any(|(allowed, _)| allowed.is_some())
+            .then(|| {
+                allowed
+                    .into_iter()
+                    .filter_map(|(allowed, method)| (allowed == Some(true)).then_some(method))
+                    .collect()
+            })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct BranchState {
+    pub id: String,
+    pub state: PullState,
+    pub head_ref_name: String,
+    pub head_ref_oid: String,
+    pub base_ref_name: String,
+    pub is_cross_repository: bool,
+    pub head_ref: Option<HeadRef>,
+    pub head_repository: Option<BranchRepository>,
+    pub base_ref: Option<BaseRef>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct HeadRef {
+    pub target: Option<Oid>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Oid {
+    pub oid: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct BranchRepository {
+    pub id: String,
+    pub default_branch_ref: Option<DefaultBranch>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct DefaultBranch {
+    pub name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Reverted {
+    pub revert_pull_request: RevertPayload,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RevertPayload {
+    pub revert_pull_request: Option<Summary>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct WorkflowRuns {
+    pub workflow_runs: Vec<WorkflowRun>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct WorkflowRun {
+    pub id: u64,
+    pub name: Option<String>,
+    pub head_branch: Option<String>,
+    pub head_sha: String,
+    pub status: Option<String>,
+    pub conclusion: Option<String>,
+    pub html_url: Option<String>,
+    pub created_at: Option<Timestamp>,
+}
+
+impl WorkflowRun {
+    /// Waiting for someone with write access to let it run.
+    pub fn awaits_approval(&self) -> bool {
+        [&self.status, &self.conclusion]
+            .into_iter()
+            .any(|value| value.as_deref() == Some(ACTION_REQUIRED))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ReviewRequest {
+    pub requested_reviewer: Option<RequestedReviewer>,
+}
+
+/// A user, or a team when `combined_slug` is set. Any other kind of reviewer
+/// answers neither.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RequestedReviewer {
+    login: Option<String>,
+    combined_slug: Option<String>,
+    name: Option<String>,
+}
+
+impl RequestedReviewer {
+    pub fn participant(self) -> Option<Participant> {
+        let name = self.name.filter(|name| !name.is_empty());
+        match (self.combined_slug, self.login) {
+            (Some(slug), _) => Some(Participant {
+                login: slug,
+                name,
+                team: true,
+            }),
+            (None, Some(login)) => Some(Participant {
+                login,
+                name,
+                team: false,
+            }),
+            (None, None) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum ReactionContent {
+    ThumbsUp,
+    ThumbsDown,
+    Laugh,
+    Hooray,
+    Confused,
+    Heart,
+    Rocket,
+    Eyes,
+    #[serde(other)]
+    Unknown,
+}
+
+impl From<Reaction> for ReactionContent {
+    fn from(reaction: Reaction) -> Self {
+        match reaction {
+            Reaction::ThumbsUp => Self::ThumbsUp,
+            Reaction::ThumbsDown => Self::ThumbsDown,
+            Reaction::Laugh => Self::Laugh,
+            Reaction::Hooray => Self::Hooray,
+            Reaction::Confused => Self::Confused,
+            Reaction::Heart => Self::Heart,
+            Reaction::Rocket => Self::Rocket,
+            Reaction::Eyes => Self::Eyes,
+        }
+    }
+}
+
+impl ReactionContent {
+    fn reaction(self) -> Option<Reaction> {
+        Some(match self {
+            Self::ThumbsUp => Reaction::ThumbsUp,
+            Self::ThumbsDown => Reaction::ThumbsDown,
+            Self::Laugh => Reaction::Laugh,
+            Self::Hooray => Reaction::Hooray,
+            Self::Confused => Reaction::Confused,
+            Self::Heart => Reaction::Heart,
+            Self::Rocket => Reaction::Rocket,
+            Self::Eyes => Reaction::Eyes,
+            Self::Unknown => return None,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct Reactor {
+    login: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Reactors {
+    total_count: u64,
+    nodes: Vec<Reactor>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ReactionGroupNode {
+    content: ReactionContent,
+    viewer_has_reacted: bool,
+    reactors: Reactors,
+}
+
+/// The reactions someone gave, leaving out those nobody did and those this
+/// code does not know.
+pub(super) fn reactions(groups: Option<Vec<ReactionGroupNode>>) -> Vec<ReactionGroup> {
+    groups
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|group| group.reactors.total_count > 0)
+        .filter_map(|group| {
+            Some(ReactionGroup {
+                reaction: group.content.reaction()?,
+                count: group.reactors.total_count,
+                viewer_reacted: group.viewer_has_reacted,
+                users: group
+                    .reactors
+                    .nodes
+                    .into_iter()
+                    .filter_map(|reactor| reactor.login)
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct DetailRepository {
     pub viewer_permission: Option<Permission>,
+    #[serde(flatten)]
+    pub merge: MergeSettings,
     pub pull_request: Option<Detail>,
 }
 
@@ -310,6 +628,10 @@ pub(super) struct CommentNode {
     created_at: Timestamp,
     updated_at: Timestamp,
     url: Option<String>,
+    viewer_did_author: bool,
+    viewer_can_update: bool,
+    viewer_can_delete: bool,
+    reaction_groups: Option<Vec<ReactionGroupNode>>,
 }
 
 impl From<CommentNode> for Comment {
@@ -321,8 +643,8 @@ impl From<CommentNode> for Comment {
             created_at: node.created_at,
             updated_at: node.updated_at,
             url: node.url,
-            can_edit: false,
-            reactions: Vec::new(),
+            can_edit: node.viewer_did_author && node.viewer_can_update && node.viewer_can_delete,
+            reactions: reactions(node.reaction_groups),
         }
     }
 }
@@ -345,6 +667,7 @@ pub(super) struct ReviewNode {
     state: ReviewStateWire,
     body: String,
     submitted_at: Option<Timestamp>,
+    reaction_groups: Option<Vec<ReactionGroupNode>>,
 }
 
 impl From<ReviewStateWire> for ReviewState {
@@ -367,7 +690,7 @@ impl From<ReviewNode> for Review {
             state: node.state.into(),
             body: node.body,
             submitted_at: node.submitted_at,
-            reactions: Vec::new(),
+            reactions: reactions(node.reaction_groups),
         }
     }
 }
@@ -481,8 +804,46 @@ pub(super) struct Sha {
 #[derive(Deserialize)]
 pub(super) struct Pull {
     pub node_id: String,
-    pub head: Sha,
-    pub base: Sha,
+    pub head: PullEnd,
+    pub base: PullEnd,
+}
+
+impl Pull {
+    /// Whether the head lives in another repository, such as a fork. A head
+    /// whose repository is gone, or that GitHub does not name, counts as not.
+    pub fn cross_repository(&self) -> bool {
+        match (&self.head.repo, &self.base.repo) {
+            (Some(head), Some(base)) => !head.full_name.eq_ignore_ascii_case(&base.full_name),
+            _ => false,
+        }
+    }
+
+    pub fn head_owner(&self) -> Option<&str> {
+        self.head
+            .repo
+            .as_ref()
+            .map(|repo| repo.owner.login.as_str())
+    }
+}
+
+/// The head or base of a pull request as REST answers it.
+#[derive(Deserialize)]
+pub(super) struct PullEnd {
+    pub sha: String,
+    #[serde(rename = "ref")]
+    pub branch: Option<String>,
+    pub repo: Option<PullRepository>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct PullRepository {
+    pub full_name: String,
+    pub owner: Owner,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Owner {
+    pub login: String,
 }
 
 #[derive(Deserialize)]
@@ -619,11 +980,28 @@ pub(super) struct PullFile {
     pub deletions: u64,
     pub changes: u64,
     pub patch: Option<String>,
+    /// The file's blob at the head.
+    pub sha: Option<String>,
 }
 
+/// A label as both REST and GraphQL answer it.
 #[derive(Deserialize)]
-pub(super) struct Label {
+pub(super) struct LabelNode {
     pub name: String,
+    color: Option<String>,
+    description: Option<String>,
+}
+
+impl From<LabelNode> for Label {
+    fn from(label: LabelNode) -> Self {
+        Self {
+            name: label.name,
+            color: label.color.filter(|color| !color.is_empty()),
+            description: label
+                .description
+                .filter(|description| !description.is_empty()),
+        }
+    }
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -644,7 +1022,7 @@ pub(super) struct RestIssue {
     pub user: Option<User>,
     pub assignee: Option<User>,
     #[serde(default)]
-    pub labels: Vec<Label>,
+    pub labels: Vec<LabelNode>,
     pub body: Option<String>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
@@ -666,6 +1044,8 @@ pub(super) struct RepositoryPermissions {
 #[derive(Deserialize)]
 pub(super) struct RestRepository {
     pub default_branch: String,
+    pub clone_url: Option<String>,
+    pub ssh_url: Option<String>,
     /// Absent when GitHub does not say what the credential may do.
     pub permissions: Option<RepositoryPermissions>,
 }
@@ -690,6 +1070,335 @@ impl ValidationFailure {
             error
                 .as_str()
                 .or_else(|| error.get(MESSAGE_FIELD)?.as_str())
+        })
+    }
+}
+
+/// The pull request a comment or review belongs to.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SubjectPull {
+    pub number: u64,
+    pub repository: SubjectRepository,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SubjectRepository {
+    pub name_with_owner: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CommentSubject {
+    pub viewer_did_author: bool,
+    pub viewer_can_update: bool,
+    pub viewer_can_delete: bool,
+    pub pull_request: Option<SubjectPull>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ReviewSubject {
+    pub pull_request: Option<SubjectPull>,
+}
+
+/// What a node id names, among the things a pull request holds.
+#[derive(Deserialize)]
+#[serde(tag = "__typename")]
+pub(super) enum Subject {
+    IssueComment(CommentSubject),
+    PullRequestReviewComment(CommentSubject),
+    PullRequestReview(ReviewSubject),
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+pub(super) struct SubjectData {
+    pub node: Option<Subject>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct EditedIssueComment {
+    pub update_issue_comment: EditedIssueCommentPayload,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct EditedIssueCommentPayload {
+    pub issue_comment: Option<CommentNode>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct EditedReviewComment {
+    pub update_pull_request_review_comment: EditedReviewCommentPayload,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct EditedReviewCommentPayload {
+    pub pull_request_review_comment: Option<CommentNode>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct AssignableUser {
+    pub login: String,
+    pub name: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Login {
+    pub login: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CandidatePull {
+    pub author: Option<Login>,
+    pub review_requests: Option<NodeList<ReviewRequest>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CandidateRepository {
+    pub assignable_users: NodeList<AssignableUser>,
+    pub pull_request: Option<CandidatePull>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RepositoryLabels {
+    pub labels: Option<Nodes<LabelNode>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum FileViewedState {
+    Viewed,
+    Dismissed,
+    #[serde(other)]
+    Unviewed,
+}
+
+impl From<FileViewedState> for ViewedState {
+    fn from(state: FileViewedState) -> Self {
+        match state {
+            FileViewedState::Viewed => Self::Viewed,
+            FileViewedState::Dismissed => Self::Dismissed,
+            FileViewedState::Unviewed => Self::Unviewed,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ViewedFileNode {
+    pub path: String,
+    pub viewer_viewed_state: FileViewedState,
+}
+
+#[derive(Deserialize)]
+pub(super) struct PullFiles {
+    pub files: Option<Nodes<ViewedFileNode>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum Mergeability {
+    Mergeable,
+    Conflicting,
+    #[serde(other)]
+    Unknown,
+}
+
+/// A pull request as a search across repositories lists it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SearchRow {
+    #[serde(flatten)]
+    summary: Summary,
+    repository: SubjectRepository,
+    mergeable: Option<Mergeability>,
+    merge_state_status: Option<MergeState>,
+    review_requests: Option<NodeList<ReviewRequest>>,
+}
+
+impl SearchRow {
+    /// `None` for a repository path GitHub names that is not one.
+    pub fn entry(self, viewer: &str) -> Option<SearchEntry> {
+        let review_requested = self
+            .review_requests
+            .map(|requests| requests.nodes)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|request| request.requested_reviewer?.participant())
+            .any(|participant| !participant.team && participant.login.eq_ignore_ascii_case(viewer));
+        let mergeable = match (self.mergeable, self.merge_state_status) {
+            (Some(Mergeability::Conflicting), _) => Some(Mergeable::Conflicted),
+            (Some(Mergeability::Mergeable), Some(state)) => Some(state.into()),
+            (Some(Mergeability::Mergeable), None) => Some(Mergeable::Clean),
+            (Some(Mergeability::Unknown), _) => Some(Mergeable::Unknown),
+            (None, _) => None,
+        };
+        Some(SearchEntry {
+            repo: RepoRef::parse(&self.repository.name_with_owner).ok()?,
+            change: self.summary.into(),
+            review_requested,
+            mergeable,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "__typename")]
+pub(super) enum SearchNode {
+    PullRequest(Box<SearchRow>),
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+pub(super) struct SearchData {
+    pub viewer: Login,
+    pub search: Nodes<SearchNode>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RepositoryPulls {
+    pub pull_requests: NodeList<SearchRow>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RepositoryPullsData {
+    pub viewer: Login,
+    pub repository: Option<RepositoryPulls>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct IssueCount {
+    pub issue_count: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CoveredRepository {
+    pub pull_requests: Count,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PullStats {
+    pub additions: Option<u64>,
+    pub deletions: Option<u64>,
+    pub changed_files: Option<u64>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct BranchName {
+    pub name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RepositoryNode {
+    name_with_owner: String,
+    description: Option<String>,
+    is_private: bool,
+    url: String,
+    ssh_url: Option<String>,
+    default_branch_ref: Option<BranchName>,
+    updated_at: Option<Timestamp>,
+}
+
+impl RepositoryNode {
+    pub fn summary(self) -> Option<RepositorySummary> {
+        Some(RepositorySummary {
+            path: RepoRef::parse(&self.name_with_owner).ok()?,
+            description: self
+                .description
+                .filter(|description| !description.is_empty()),
+            private: self.is_private,
+            clone_urls: CloneUrls {
+                https: format!("{}{GIT_SUFFIX}", self.url),
+                ssh: self.ssh_url,
+            },
+            url: self.url,
+            default_branch: self.default_branch_ref.map(|branch| branch.name),
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "__typename")]
+pub(super) enum RepositorySearchNode {
+    Repository(Box<RepositoryNode>),
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RepositorySearchData {
+    pub search: Nodes<RepositorySearchNode>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ViewerRepositories {
+    pub repositories: Nodes<RepositoryNode>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ViewerData<T> {
+    pub viewer: T,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Organization {
+    pub login: String,
+    pub name: Option<String>,
+    pub viewer_can_create_repositories: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct OwnersViewer {
+    pub login: String,
+    pub name: Option<String>,
+    pub organizations: NodeList<Organization>,
+}
+
+/// A repository as REST answers creating it.
+#[derive(Deserialize)]
+pub(super) struct CreatedRepository {
+    full_name: String,
+    description: Option<String>,
+    private: bool,
+    html_url: String,
+    clone_url: String,
+    ssh_url: Option<String>,
+    updated_at: Option<Timestamp>,
+}
+
+impl CreatedRepository {
+    /// Just created and empty, so without a default branch yet.
+    pub fn summary(self) -> Result<RepositorySummary, IntegrationError> {
+        Ok(RepositorySummary {
+            path: RepoRef::parse(&self.full_name)?,
+            description: self
+                .description
+                .filter(|description| !description.is_empty()),
+            private: self.private,
+            url: self.html_url,
+            clone_urls: CloneUrls {
+                https: self.clone_url,
+                ssh: self.ssh_url,
+            },
+            default_branch: None,
+            updated_at: self.updated_at,
         })
     }
 }

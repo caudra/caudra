@@ -1,0 +1,17 @@
+{
+  "status": 201,
+  "body": {
+    "id": 503,
+    "name": "rocket",
+    "user": {
+      "id": 1,
+      "username": "ada",
+      "name": "Ada Lovelace",
+      "web_url": "https://gitlab.example.test/ada"
+    },
+    "created_at": "2026-01-02T03:04:05Z",
+    "updated_at": "2026-01-02T03:04:05Z",
+    "awardable_id": 1007,
+    "awardable_type": "MergeRequest"
+  }
+}

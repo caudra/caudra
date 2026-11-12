@@ -9,6 +9,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use hmac::{Hmac, KeyInit, Mac};
 use http::header::{AUTHORIZATION, HOST, ORIGIN, UPGRADE, WWW_AUTHENTICATE};
 use http::{HeaderMap, Method, StatusCode};
 use jiff::Timestamp;
@@ -63,6 +64,9 @@ pub(crate) const CLI_ONLY_REFUSED: &str = "refused a browser a command-line rout
 /// How a node hears of the command line and of a device signed out since.
 const COMMAND_LINE: &str = "command line";
 const SIGNED_OUT_DEVICE: &str = "signed-out device";
+const ANY_KEY: &str = "HMAC takes a key of any length";
+/// Ends a seal's purpose, which never holds it, before what is sealed.
+const PURPOSE_END: u8 = 0;
 
 pub(crate) type Fingerprint = [u8; SHA256_BYTES];
 
@@ -503,6 +507,28 @@ impl Auth {
         bearer_tokens(headers).any(|token| self.secret.admits(token))
     }
 
+    /// What proves this server signed `message` for `purpose`, until every
+    /// device is next signed out.
+    pub(crate) fn seal(&self, purpose: &str, message: &[u8]) -> Vec<u8> {
+        self.mac(purpose, message).finalize().into_bytes().to_vec()
+    }
+
+    /// Whether `seal` is what [`Auth::seal`] makes of `message`, compared
+    /// in constant time.
+    pub(crate) fn opens(&self, purpose: &str, message: &[u8], seal: &[u8]) -> bool {
+        self.mac(purpose, message).verify_slice(seal).is_ok()
+    }
+
+    fn mac(&self, purpose: &str, message: &[u8]) -> Hmac<Sha256> {
+        let generation = self.sign_in().signed_out_all;
+        let mut mac = Hmac::<Sha256>::new_from_slice(self.secret.0.as_bytes()).expect(ANY_KEY);
+        mac.update(purpose.as_bytes());
+        mac.update(&[PURPOSE_END]);
+        mac.update(&generation.to_be_bytes());
+        mac.update(message);
+        mac
+    }
+
     fn sign_in(&self) -> MutexGuard<'_, SignIn> {
         self.sign_in.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -786,6 +812,7 @@ mod tests {
     };
     use crate::interfaces::pair_interfaces;
     use crate::projects::{self, PROJECT_WORKTREES_PATH, SESSION_PATH, WORKTREE_PATH};
+    use crate::remote_media::{MEDIA_PATH, TICKETS_PATH};
     use crate::routes::{INFO_PATH, LOGIN_CODE_FIELD, LOGIN_CODE_PATH, LOGIN_PATH, SHUTDOWN_PATH};
     use crate::sessions::{HELD_PATH, PROJECTS_PATH, SEARCH_PATH, search_path};
     use crate::take_over::TAKE_OVER_PATH;
@@ -793,6 +820,7 @@ mod tests {
         TERMINAL_CONNECT_PATH, TERMINAL_PATH, TERMINAL_TICKET_PATH, TERMINALS_PATH,
     };
     use crate::test_server::{PAGE_PATH, TestServer, own_acp_path, self_path};
+    use crate::workbench::{PUBLISH_PATH, TEMPLATES_PATH};
 
     const WRONG_TOKEN: &str = "not-a-credential";
     const SEARCHED_WORD: &str = "deploy";
@@ -822,7 +850,7 @@ mod tests {
     /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
     /// or these tests never check it.
     const DOCS_GUIDE_PAGE: &str = "/api/docs/pages/guide";
-    const HUB_ROUTES: [(Method, &str); 54] = [
+    const HUB_ROUTES: [(Method, &str); 55] = [
         (Method::GET, INFO_PATH),
         (Method::GET, DOCS_PATH),
         (Method::GET, DOCS_GUIDE_PAGE),
@@ -877,9 +905,10 @@ mod tests {
         (Method::GET, REPOSITORIES_PATH),
         (Method::POST, REPOSITORIES_PATH),
         (Method::GET, OWNERS_PATH),
+        (Method::POST, TICKETS_PATH),
     ];
     /// Every node route that a credential guards, relative to its node.
-    const NODE_ROUTES: [(Method, &str); 18] = [
+    const NODE_ROUTES: [(Method, &str); 22] = [
         (Method::GET, SEARCH_PATH),
         (Method::GET, HELD_PATH),
         (Method::GET, PROJECTS_PATH),
@@ -888,6 +917,10 @@ mod tests {
         (Method::GET, PROJECT_WORKTREES_PATH),
         (Method::POST, PROJECT_WORKTREES_PATH),
         (Method::DELETE, WORKTREE_PATH),
+        (Method::POST, projects::CLONE_PATH),
+        (Method::DELETE, projects::CLONE_RUN_PATH),
+        (Method::POST, PUBLISH_PATH),
+        (Method::GET, TEMPLATES_PATH),
         (Method::GET, PROJECT_SESSIONS_PATH),
         (Method::GET, WORKTREE_SESSIONS_PATH),
         (Method::GET, SESSION_PATH),
@@ -911,13 +944,17 @@ mod tests {
         [own_acp_path(), self_path(TERMINAL_CONNECT_PATH)]
     }
 
-    /// The routes outside `/api`'s credential: the page, the login, and the
-    /// sockets.
+    /// The routes outside `/api`'s credential: the page, the login, remote
+    /// media by ticket, and the sockets.
     fn open_routes() -> impl Iterator<Item = (Method, String)> {
-        [(Method::GET, PAGE_PATH), (Method::POST, LOGIN_PATH)]
-            .map(|(method, path)| (method, path.to_owned()))
-            .into_iter()
-            .chain(socket_paths().map(|path| (Method::GET, path)))
+        [
+            (Method::GET, PAGE_PATH),
+            (Method::POST, LOGIN_PATH),
+            (Method::GET, MEDIA_PATH),
+        ]
+        .map(|(method, path)| (method, path.to_owned()))
+        .into_iter()
+        .chain(socket_paths().map(|path| (Method::GET, path)))
     }
 
     enum Credential {

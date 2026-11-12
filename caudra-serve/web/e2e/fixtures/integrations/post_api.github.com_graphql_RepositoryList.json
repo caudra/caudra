@@ -1,0 +1,39 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "viewer": {
+        "repositories": {
+          "pageInfo": {
+            "hasNextPage": false,
+            "endCursor": null
+          },
+          "nodes": [
+            {
+              "nameWithOwner": "octo/hello",
+              "description": "Says hello",
+              "isPrivate": false,
+              "url": "https://github.com/octo/hello",
+              "sshUrl": "git@github.com:octo/hello.git",
+              "defaultBranchRef": {
+                "name": "main"
+              },
+              "updatedAt": "2026-11-10T12:00:00Z"
+            },
+            {
+              "nameWithOwner": "ada/notes",
+              "description": "Engine notes",
+              "isPrivate": true,
+              "url": "https://github.com/ada/notes",
+              "sshUrl": "git@github.com:ada/notes.git",
+              "defaultBranchRef": {
+                "name": "main"
+              },
+              "updatedAt": "2026-11-09T08:00:00Z"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

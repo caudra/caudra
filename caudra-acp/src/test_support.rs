@@ -45,6 +45,7 @@ use crate::btw::Btw;
 use crate::catalog::ModelSpecs;
 use crate::child_work::Children;
 use crate::claims::Claims;
+use crate::compose::Composing;
 use crate::elicitation::ReplyFormat;
 use crate::lifecycle::{Incarnation, STOP_WITHIN, StartStep};
 use crate::methods::MODE_BUILD;
@@ -807,6 +808,7 @@ impl TestServer {
             runtime: Default::default(),
             model_policy: Arc::new(ModelPolicy::default()),
             btw: Btw::default(),
+            composing: Composing::default(),
         };
         let sid = state.id();
         self.server

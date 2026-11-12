@@ -13,9 +13,10 @@ use caudra_files::fs::confined::{EntryKind, MAX_FILE_BYTES};
 use caudra_files::scm::graph::{GraphLayout, GraphRow, Lane, LaneColor, RowKind};
 use caudra_files::scm::ops::{
     BRANCH_EXISTS, CURRENT_BRANCH, DEEPEN_EXCLUSIVE, DETACHED, GitOutput, INVALID_BRANCH,
-    INVALID_ID, INVALID_TAG, MESSAGE_REQUIRED, NO_REMOTE, NO_SUCH_STASH, NO_SUCH_TAG, NOT_SHALLOW,
-    NOTHING_STAGED, NOTHING_TRACKED, ROOT_COMMIT, STASH_CHANGED, STASH_EXCLUSIVE, UNMERGED,
-    UNRESOLVED, Undone,
+    INVALID_ID, INVALID_REFSPEC, INVALID_REMOTE, INVALID_TAG, INVALID_URL, MESSAGE_REQUIRED,
+    NO_REMOTE, NO_SUCH_STASH, NO_SUCH_TAG, NOT_SHALLOW, NOTHING_STAGED, NOTHING_TRACKED,
+    REMOTE_TAKEN, ROOT_COMMIT, STASH_CHANGED, STASH_EXCLUSIVE, UNCOMMITTED_AFTER,
+    UNCOMMITTED_BEFORE, UNMERGED, UNRESOLVED, Undone,
 };
 use caudra_files::scm::repo::{
     Commit, GraphPage, HistoryCommit, HistoryPage, LineStats, Ref, RefKind, RefTarget, Refs, Stash,
@@ -42,8 +43,9 @@ use super::ErrorReply;
 use super::caudra::{Kind, Mount, MountsReply};
 use super::files::{HashReply, TreeEntry, TreeReply, hash};
 use super::git::{
-    CommitDetail, CommitFile, DiffReply, GRAPH_RANGE, NO_TEXT_DIFF, PATHS_REQUIRED, REF_REQUIRED,
-    RangeReply, RefsReply, RemoteRef, StashesReply, StatusEntry, StatusReply,
+    CommitDetail, CommitFile, DiffReply, GRAPH_RANGE, MAX_TEMPLATE_PATHS, NO_TEXT_DIFF,
+    PATHS_REQUIRED, REF_REQUIRED, RangeReply, RefsReply, RemoteRef, StashesReply, StatusEntry,
+    StatusReply, TEMPLATE_PATHS,
 };
 use super::replace::{MAX_PREVIEW_BYTES, MAX_PREVIEW_MATCHES};
 use super::streams::{Output, PROTOCOL};
@@ -118,6 +120,16 @@ const HOSTED_COMMITS: &str = "https://example.com/team/repo/commit/";
 const MERGE_DID_NOT_CONFLICT: &str = "the fixture merge was meant to stop on a conflict";
 const CACHE_STABLE: &str = "a repeated diff must send the same structure";
 const UNDO_NOT_WARNED: &str = "undoing a pushed commit must say it was pushed";
+const CHANGE_REQUEST: &str = "pull request #3";
+const CHANGE_REQUEST_HEAD: &str = "refs/pull/3/head";
+const CHANGE_REQUEST_BRANCH: &str = "pr/3-fix-retry";
+const TEMPLATE_FILE: &str = "PULL_REQUEST_TEMPLATE.md";
+const TEMPLATE_DIRECTORY: &str = ".github/PULL_REQUEST_TEMPLATE";
+const PREFERRED_TEMPLATE: &str = "feature.md";
+const OTHER_TEMPLATE: &str = "bug.md";
+/// Reached only through the `insteadOf` a test sets up.
+const PUBLISHED_URL: &str = "https://example.invalid/team/repo.git";
+const OTHER_PUBLISHED_URL: &str = "https://example.invalid/team/other.git";
 const STYLED_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>rect{fill:red}</style><rect style=\"stroke:blue\" width=\"4\" height=\"4\"/></svg>";
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -1392,9 +1404,134 @@ fn stash_pushes_lists_applies_pops_and_drops(_: ()) {
 #[test_case("git/checkout-detached", json!({"id": "abc"}), INVALID_ID; "short_id")]
 #[test_case("git/cherry-pick", json!({"id": "-n"}), INVALID_ID; "id_option")]
 #[test_case("git/stash", json!({"staged_only": true, "include_untracked": true}), STASH_EXCLUSIVE; "stash_exclusive")]
+#[test_case("git/fetch", json!({"refspec": "+refs/pull/1/head:refs/heads/main"}), INVALID_REFSPEC; "forced_refspec")]
+#[test_case("git/fetch", json!({"refspec": "refs/pull/1/head:refs/tags/v1"}), INVALID_REFSPEC; "refspec_into_a_tag")]
+#[test_case("git/fetch", json!({"refspec": "refs/heads/main:refs/heads/main"}), INVALID_REFSPEC; "branch_over_a_branch")]
+#[test_case("git/publish", json!({"https_url": PUBLISHED_URL, "remote": "-f"}), INVALID_REMOTE; "option_like_remote")]
+#[test_case("git/publish", json!({"https_url": "http://example.invalid/team/repo.git", "remote": ORIGIN}), INVALID_URL; "plain_http_address")]
+#[test_case("git/publish", json!({"https_url": PUBLISHED_URL, "ssh_url": "--upload-pack=touch", "remote": ORIGIN}), INVALID_URL; "option_like_ssh_address")]
 fn invalid_requests_are_refused_before_git_runs(suffix: &str, body: Value, message: &str) {
     let fixture = Fixture::new();
     fixture.refused(suffix, body, StatusCode::BAD_REQUEST, message);
+}
+
+#[test_case((); "change_request_checkout")]
+fn a_change_request_fetches_into_a_branch_and_switches_only_onto_a_clean_tree(_: ()) {
+    let fixture = Fixture::new();
+    let remote = fixture.with_origin();
+    git(fixture.root.path(), &["push", "-q", ORIGIN, MAIN]);
+    git(remote.path(), &["update-ref", CHANGE_REQUEST_HEAD, MAIN]);
+    let fetched = format!("{CHANGE_REQUEST_HEAD}:refs/heads/{CHANGE_REQUEST_BRANCH}");
+    fixture.ok("git/fetch", json!({"remote": ORIGIN, "refspec": fetched}));
+    let switch = json!({"branch": CHANGE_REQUEST_BRANCH, "refuse_dirty": CHANGE_REQUEST});
+
+    fs::write(fixture.root.path().join(FILE), CHANGED).unwrap();
+    fixture.refused(
+        "git/switch",
+        switch.clone(),
+        StatusCode::CONFLICT,
+        &format!("{UNCOMMITTED_BEFORE} {CHANGE_REQUEST} {UNCOMMITTED_AFTER}"),
+    );
+    assert_eq!(fixture.json("git/refs")["current"], MAIN);
+
+    git(fixture.root.path(), &["checkout", "-q", "--", FILE]);
+    fs::write(fixture.root.path().join(UNTRACKED), ORIGINAL).unwrap();
+    fixture.ok("git/switch", switch);
+    assert_eq!(fixture.json("git/refs")["current"], CHANGE_REQUEST_BRANCH);
+}
+
+fn templates_query(base: &str, files: &str, directories: &str) -> String {
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("base", base)
+        .append_pair("files", files)
+        .append_pair("directories", directories)
+        .append_pair("preferred", PREFERRED_TEMPLATE)
+        .finish();
+    format!("change-request-templates?{query}")
+}
+
+#[test_case((); "templates")]
+fn templates_come_from_the_base_branch_the_preferred_one_first(_: ()) {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    fs::create_dir_all(root.join(TEMPLATE_DIRECTORY)).unwrap();
+    for (path, body) in [
+        (TEMPLATE_FILE.to_owned(), SECOND),
+        (format!("{TEMPLATE_DIRECTORY}/{OTHER_TEMPLATE}"), THEIRS),
+        (
+            format!("{TEMPLATE_DIRECTORY}/{PREFERRED_TEMPLATE}"),
+            ORIGINAL,
+        ),
+    ] {
+        fs::write(root.join(&path), body).unwrap();
+    }
+    git(root, &["switch", "-qc", FEATURE]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", SECOND]);
+    git(root, &["switch", "-q", MAIN]);
+    let files = json!([TEMPLATE_FILE]).to_string();
+    let directories = json!([TEMPLATE_DIRECTORY]).to_string();
+
+    let found = fixture.json(&templates_query(FEATURE, &files, &directories));
+    let none = fixture.json(&templates_query(MAIN, &files, &directories));
+
+    assert_eq!(
+        found["items"],
+        json!([
+            {"name": TEMPLATE_FILE, "path": TEMPLATE_FILE, "body": SECOND},
+            {
+                "name": PREFERRED_TEMPLATE,
+                "path": format!("{TEMPLATE_DIRECTORY}/{PREFERRED_TEMPLATE}"),
+                "body": ORIGINAL,
+            },
+            {
+                "name": OTHER_TEMPLATE,
+                "path": format!("{TEMPLATE_DIRECTORY}/{OTHER_TEMPLATE}"),
+                "body": THEIRS,
+            },
+        ])
+    );
+    assert_eq!(none["items"], json!([]));
+    let too_many = json!(vec![TEMPLATE_FILE; MAX_TEMPLATE_PATHS + 1]).to_string();
+    for files in [String::from("not json"), too_many] {
+        fixture.refused_read(&templates_query(MAIN, &files, &directories), TEMPLATE_PATHS);
+    }
+}
+
+#[test_case((); "publish")]
+fn publishing_adds_the_remote_pushes_and_refuses_a_remote_taken(_: ()) {
+    let fixture = Fixture::new();
+    let remote = TempDir::new().unwrap();
+    git(remote.path(), &["init", "-q", "--bare", "-b", MAIN]);
+    git(
+        fixture.root.path(),
+        &[
+            "config",
+            &format!("url.file://{}.insteadOf", remote.path().display()),
+            PUBLISHED_URL,
+        ],
+    );
+    let request = |url: &str| json!({"https_url": url, "remote": ORIGIN});
+
+    let published = fixture.ok("git/publish", request(PUBLISHED_URL));
+
+    assert_eq!(published["remote"], ORIGIN);
+    assert_eq!(published["pushed"], true, "{published}");
+    assert_eq!(
+        git(remote.path(), &["rev-parse", MAIN]).trim(),
+        fixture.head()
+    );
+    assert_eq!(fixture.json("git/refs")["upstream"]["name"], ORIGIN_MAIN);
+    assert_eq!(
+        fixture.ok("git/publish", request(PUBLISHED_URL))["remote"],
+        ORIGIN
+    );
+    fixture.refused(
+        "git/publish",
+        request(OTHER_PUBLISHED_URL),
+        StatusCode::CONFLICT,
+        REMOTE_TAKEN,
+    );
 }
 
 #[test_case("tree"; "read")]

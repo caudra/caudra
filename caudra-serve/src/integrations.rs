@@ -1224,10 +1224,13 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        BACKWARD_RANGE, CHANGE_REQUEST_SEARCH_PATH, CHANGE_REQUESTS_PATH, COMMENT_BODY_LIMIT,
-        CONNECTIONS_PATH, EMPTY_COMMENT, EMPTY_REVIEW, INTEGRATIONS_PATH, ISSUES_PATH, NO_CHANGE,
-        NO_EDIT, NO_EXPECTED_HEAD, NO_HEAD, REPOSITORY_PATH, REVIEW_BODY_LIMIT,
+        BACKWARD_RANGE, CHANGE_REQUEST_SEARCH_PATH, CHANGE_REQUEST_STATS_PATH,
+        CHANGE_REQUESTS_PATH, COMMENT_BODY_LIMIT, CONNECTIONS_PATH, EMPTY_COMMENT, EMPTY_REVIEW,
+        INTEGRATIONS_PATH, ISSUES_PATH, LABELS_PATH, NO_CHANGE, NO_EDIT, NO_EXPECTED_HEAD, NO_HEAD,
+        OWNERS_PATH, REPOSITORIES_PATH, REPOSITORY_PATH, REVIEW_BODY_LIMIT,
     };
+    #[cfg(debug_assertions)]
+    use super::{MENTIONS_PATH, REFERENCES_PATH};
     use crate::test_server::{Reply, TestServer};
 
     const TOKEN: &str = "ghp_canary4711";
@@ -1267,6 +1270,8 @@ mod tests {
     #[cfg(debug_assertions)]
     const E2E_GITHUB_ISSUE_PATH: &str = "octo%2Fhello%233";
     #[cfg(debug_assertions)]
+    const E2E_ISSUE_NUMBER: u64 = 3;
+    #[cfg(debug_assertions)]
     const E2E_JIRA_ISSUE: &str = "ACME-1";
     #[cfg(debug_assertions)]
     const E2E_JIRA_OTHER_ISSUE: &str = "ACME-2";
@@ -1274,9 +1279,18 @@ mod tests {
     const E2E_JIRA_NAME: &str = "Ada Lovelace";
     #[cfg(debug_assertions)]
     const CODE_FENCE: &str = "```text";
+    #[cfg(debug_assertions)]
+    const GITLAB: &str = "gitlab";
+    #[cfg(debug_assertions)]
+    const GITLAB_HOST: &str = "gitlab.example.test";
+    #[cfg(debug_assertions)]
+    const E2E_GITLAB_LOGIN: &str = "ada";
+    #[cfg(debug_assertions)]
+    const E2E_GITLAB_THREAD: &str = "d1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0";
     const JIRA: &str = "jira";
     const JIRA_SITE: &str = "acme.atlassian.net";
     const JIRA_EMAIL: &str = "ada@acme.example";
+    const JIRA_MYSELF_URL: &str = "https://acme.atlassian.net/rest/api/3/myself";
     const ISSUE_KEY_PATH: &str = "%2312";
     const ISSUE_TWELVE_URL: &str = "https://api.github.com/repos/octo/hello/issues/12";
     const REPO_URL: &str = "https://api.github.com/repos/octo/hello";
@@ -1288,6 +1302,63 @@ mod tests {
     const ALREADY_EXISTS: &str = "A pull request already exists for octo:feature2.";
     #[cfg(debug_assertions)]
     const E2E_NEW_NUMBER: u64 = 8;
+    /// The signed-in account's own comments on #7, and another's.
+    const E2E_OWN_COMMENT: &str = "IC_kwDOhello0003";
+    const E2E_OWN_LINE_COMMENT: &str = "PRRC_kwDOhello0001";
+    const E2E_OTHERS_COMMENT: &str = "IC_kwDOhello0001";
+    const E2E_CANDIDATE: &str = "grace";
+    const E2E_TEAM: &str = "octo/core";
+    const E2E_LABEL: &str = "bug";
+    const E2E_MAIN: &str = "src/main.rs";
+    const E2E_GREETING: &str = "src/greeting.rs";
+    /// #8 is closed, #9 merged and reverted by #10, #11 waits on workflow
+    /// approval from a fork.
+    const E2E_CLOSED: u64 = 8;
+    const E2E_CLOSED_HEAD: &str = "fa2e110000000000000000000000000000000008";
+    const E2E_MERGED: u64 = 9;
+    const E2E_REVERTING: u64 = 10;
+    const E2E_FROM_FORK: u64 = 11;
+    const E2E_FORK_HEAD: &str = "f0f0f00000000000000000000000000000000011";
+    #[cfg(debug_assertions)]
+    const E2E_FORK_BRANCH: &str = "typo";
+    #[cfg(debug_assertions)]
+    const E2E_FORK_PULL_HEAD: &str = "refs/pull/11/head";
+    /// The one file #11 changes.
+    #[cfg(debug_assertions)]
+    const E2E_FORK_FILE: &str = "README.md";
+    #[cfg(debug_assertions)]
+    const E2E_PULL_HEAD: &str = "refs/pull/7/head";
+    #[cfg(debug_assertions)]
+    const E2E_VIEWER: &str = "ada";
+    /// The organization the viewer may create repositories in.
+    #[cfg(debug_assertions)]
+    const E2E_ORGANIZATION: &str = "octo";
+    #[cfg(debug_assertions)]
+    const E2E_NEW_REPOSITORY: &str = "new-project";
+    /// Ada's own note on !7.
+    #[cfg(debug_assertions)]
+    const E2E_GITLAB_OWN_NOTE: &str = "102";
+    /// !7's reviewer, and a project member who is not one yet.
+    #[cfg(debug_assertions)]
+    const E2E_GITLAB_REVIEWER: &str = "linus";
+    #[cfg(debug_assertions)]
+    const E2E_GITLAB_MEMBER: &str = "charles";
+    /// !9 is merged from a branch that may go.
+    #[cfg(debug_assertions)]
+    const E2E_GITLAB_MERGED: u64 = 9;
+    #[cfg(debug_assertions)]
+    const E2E_GITLAB_MERGED_HEAD: &str = "fa2e110000000000000000000000000000000009";
+    #[cfg(debug_assertions)]
+    const E2E_GITLAB_MERGE_HEAD: &str = "refs/merge-requests/7/head";
+    /// The second page of the search, and the draft a title search finds.
+    #[cfg(debug_assertions)]
+    const E2E_GITLAB_SEARCHED: u64 = 12;
+    #[cfg(debug_assertions)]
+    const E2E_GITLAB_DRAFT: u64 = 13;
+    #[cfg(debug_assertions)]
+    const E2E_GITLAB_ISSUE: u64 = 3;
+    #[cfg(debug_assertions)]
+    const E2E_GITLAB_SUBGROUP: &str = "octo/engines";
 
     #[derive(Default)]
     struct Recorder {
@@ -1438,7 +1509,7 @@ mod tests {
             "reviewDecision": null, "additions": 1, "deletions": 0, "changedFiles": 1,
             "commits": { "nodes": [] },
             "body": "", "locked": false, "mergeStateStatus": "CLEAN",
-            "viewerCanUpdate": true, "viewerDidAuthor": false,
+            "viewerCanUpdate": true, "viewerCanUpdateBranch": true, "viewerDidAuthor": false,
             "conversation": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] },
             "reviews": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] },
         } } } })
@@ -1785,13 +1856,20 @@ mod tests {
     #[test]
     fn a_capability_the_service_lacks_is_unsupported_and_unsent() {
         let (server, recorder, token) = start();
-        connect(&server, &token, TOKEN);
+        recorder.reply(
+            JIRA_MYSELF_URL,
+            OK,
+            &[],
+            &json!({ "accountId": "a1", "displayName": E2E_JIRA_NAME, "emailAddress": JIRA_EMAIL }),
+        );
+        assert_eq!(connect_jira(&server, &token).status, StatusCode::CREATED);
+        let connected = recorder.sent().len();
 
         let refused = send(
             &server,
             &token,
             Method::PUT,
-            &change_path("/viewed"),
+            &format!("{CHANGE_REQUESTS_PATH}/{NUMBER}/viewed?host={JIRA_SITE}&repo={REPO}"),
             Some(json!({ "paths": ["a.rs"], "viewed": true })),
         );
 
@@ -1803,9 +1881,9 @@ mod tests {
         );
         assert_eq!(
             body(&refused),
-            json!({ "error": format!("GitHub {NOT_OFFERED}"), "reason": "unsupported", "retry_at": null })
+            json!({ "error": format!("Jira {NOT_OFFERED}"), "reason": "unsupported", "retry_at": null })
         );
-        assert_eq!(sent_since_connect(&recorder), NOT_SENT);
+        assert_eq!(recorder.sent().len(), connected);
     }
 
     #[test_case(Method::PATCH, "", json!({ "title": null, "body": null }), NO_EDIT; "edit_with_nothing")]
@@ -1911,9 +1989,192 @@ mod tests {
             ),
         ];
 
-        for (method, path, sent, status) in calls {
+        let own_comment = format!("/comments/{E2E_OWN_COMMENT}");
+        let own_line_comment = format!("/comments/{E2E_OWN_LINE_COMMENT}");
+        let review_extras = [
+            (
+                Method::PATCH,
+                change_path(""),
+                Some(json!({ "title": TEXT, "body": null })),
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                Method::PATCH,
+                change_path(&own_comment),
+                Some(json!({ "body": TEXT })),
+                StatusCode::OK,
+            ),
+            (
+                Method::PATCH,
+                change_path(&own_line_comment),
+                Some(json!({ "body": TEXT })),
+                StatusCode::OK,
+            ),
+            (
+                Method::PATCH,
+                change_path(&format!("/comments/{E2E_OTHERS_COMMENT}")),
+                Some(json!({ "body": TEXT })),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Method::DELETE,
+                change_path(&own_comment),
+                None,
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                Method::DELETE,
+                change_path(&own_line_comment),
+                None,
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                Method::PUT,
+                change_path("/reactions"),
+                Some(json!({ "subject": null, "reaction": "rocket", "on": true })),
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                Method::PUT,
+                change_path("/reactions"),
+                Some(json!({ "subject": E2E_OTHERS_COMMENT, "reaction": "heart", "on": false })),
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                Method::POST,
+                change_path("/reviewers"),
+                Some(
+                    json!({ "add": [{ "login": E2E_CANDIDATE, "team": false }], "remove": [{ "login": E2E_TEAM, "team": true }] }),
+                ),
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                Method::POST,
+                change_path("/labels"),
+                Some(json!({ "add": [E2E_LABEL], "remove": [E2E_LABEL] })),
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                Method::PUT,
+                change_path("/viewed"),
+                Some(json!({ "paths": [E2E_GREETING], "viewed": true })),
+                StatusCode::NO_CONTENT,
+            ),
+        ];
+
+        for (method, path, sent, status) in calls.into_iter().chain(review_extras) {
             let reply = send(&server, &token, method, &path, sent);
             assert_eq!(reply.status, status, "{path}: {}", reply.body);
+        }
+        let read = |path: &str| {
+            let reply = send(&server, &token, Method::GET, path, None);
+            assert_eq!(reply.status, StatusCode::OK, "{path}: {}", reply.body);
+            body(&reply)
+        };
+        let detail = read(&change_path(""));
+        assert!(detail["viewer"]["can_merge"].as_bool().unwrap(), "{detail}");
+        assert_eq!(detail["reactions"][0]["reaction"], "thumbs_up");
+        assert_eq!(detail["reviewers"][0]["login"], E2E_TEAM);
+        assert!(detail["labels"][0]["color"].is_string(), "{detail}");
+        let candidates = read(&format!("{}&query=", change_path("/reviewer-candidates")));
+        assert!(
+            candidates["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["login"] == E2E_CANDIDATE),
+            "{candidates}"
+        );
+        let labels = read(&format!("{LABELS_PATH}?host={HOST}&repo={REPO}"));
+        assert_eq!(labels["items"][0]["name"], E2E_LABEL);
+        let viewed = read(&change_path("/viewed"));
+        assert_eq!(
+            viewed["items"],
+            json!([
+                { "path": E2E_MAIN, "state": "unviewed" },
+                { "path": E2E_GREETING, "state": "unviewed" },
+            ])
+        );
+        let numbered = |number: u64, suffix: &str| {
+            format!("{CHANGE_REQUESTS_PATH}/{number}{suffix}?host={HOST}&repo={REPO}")
+        };
+        let branch_actions = [
+            (
+                Method::POST,
+                change_path("/update-branch"),
+                Some(json!({ "method": "rebase", "expected_head_sha": E2E_HEAD })),
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                Method::PUT,
+                change_path("/auto-merge"),
+                Some(json!({ "method": "squash", "expected_head_sha": E2E_HEAD })),
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                Method::PUT,
+                change_path("/auto-merge"),
+                Some(json!({ "method": null, "expected_head_sha": E2E_HEAD })),
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                Method::DELETE,
+                format!(
+                    "{}&expected_head_sha={E2E_CLOSED_HEAD}",
+                    numbered(E2E_CLOSED, "/branch")
+                ),
+                None,
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                Method::POST,
+                numbered(E2E_FROM_FORK, "/approve-workflows"),
+                Some(json!({ "expected_head_sha": E2E_FORK_HEAD })),
+                StatusCode::NO_CONTENT,
+            ),
+        ];
+        for (method, path, sent, status) in branch_actions {
+            let reply = send(&server, &token, method, &path, sent);
+            assert_eq!(reply.status, status, "{path}: {}", reply.body);
+        }
+        let reverted = send(
+            &server,
+            &token,
+            Method::POST,
+            &numbered(E2E_MERGED, "/revert"),
+            None,
+        );
+        assert_eq!(reverted.status, StatusCode::CREATED, "{}", reverted.body);
+        assert_eq!(body(&reverted)["number"], E2E_REVERTING);
+        let open = read(&change_path(""));
+        assert!(open["behind_by"].as_u64().unwrap() > 0, "{open}");
+        assert!(open["auto_merge_allowed"].as_bool().unwrap(), "{open}");
+        assert!(
+            open["viewer"]["can_update_branch"].as_bool().unwrap(),
+            "{open}"
+        );
+        let closed = read(&numbered(E2E_CLOSED, ""));
+        assert_eq!(closed["state"], "closed");
+        assert!(
+            closed["viewer"]["can_delete_branch"].as_bool().unwrap(),
+            "{closed}"
+        );
+        let merged = read(&numbered(E2E_MERGED, ""));
+        assert_eq!(merged["state"], "merged");
+        assert!(merged["viewer"]["can_merge"].as_bool().unwrap(), "{merged}");
+        assert_eq!(read(&numbered(E2E_REVERTING, ""))["state"], "open");
+        let all = read(&format!("{}&state=all", list_path()));
+        let numbers: Vec<u64> = all["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["number"].as_u64().unwrap())
+            .collect();
+        assert_eq!(numbers, [NUMBER, E2E_CLOSED, E2E_MERGED]);
+        for number in [E2E_CLOSED, E2E_MERGED, E2E_REVERTING] {
+            for suffix in ["/checks", "/files", "/threads"] {
+                read(&numbered(number, suffix));
+            }
         }
         let created = create(&server, &token, Some(new_change(NEW_HEAD, NEW_TITLE)));
         assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
@@ -1944,15 +2205,507 @@ mod tests {
             added["old"].is_null() && added["new"].is_string(),
             "{added}"
         );
+        let same = read(&change_path("/checkout-source"));
+        assert_eq!(
+            (
+                &same["fetch_ref"],
+                &same["head_sha"],
+                &same["same_repository"]
+            ),
+            (&json!(E2E_PULL_HEAD), &json!(E2E_HEAD), &json!(true))
+        );
+        let fork = read(&numbered(E2E_FROM_FORK, "/checkout-source"));
+        assert_eq!(
+            fork,
+            json!({
+                "fetch_ref": E2E_FORK_PULL_HEAD, "head_ref": E2E_FORK_BRANCH,
+                "head_sha": E2E_FORK_HEAD, "same_repository": false,
+            })
+        );
+        let from_fork = read(&numbered(E2E_FROM_FORK, ""));
+        assert_eq!(
+            (
+                &from_fork["number"],
+                &from_fork["head_ref"],
+                &from_fork["head_sha"]
+            ),
+            (
+                &json!(E2E_FROM_FORK),
+                &json!(E2E_FORK_BRANCH),
+                &json!(E2E_FORK_HEAD)
+            )
+        );
+        assert!(
+            from_fork["viewer"]["can_approve_workflows"]
+                .as_bool()
+                .unwrap(),
+            "{from_fork}"
+        );
+        let fork_files = read(&numbered(E2E_FROM_FORK, "/files"));
+        assert_eq!(fork_files["items"][0]["path"], E2E_FORK_FILE);
+        let fork_checks = read(&numbered(E2E_FROM_FORK, "/checks"));
+        assert_eq!(fork_checks["items"][0]["conclusion"], "action_required");
+        let fork_threads = read(&numbered(E2E_FROM_FORK, "/threads"));
+        assert_eq!(fork_threads["items"], json!([]));
+        let fork_viewed = read(&numbered(E2E_FROM_FORK, "/viewed"));
+        assert_eq!(fork_viewed["items"][0]["path"], E2E_FORK_FILE);
+        let fork_file = read(&format!(
+            "{}&path={E2E_FORK_FILE}",
+            numbered(E2E_FROM_FORK, "/file")
+        ));
+        assert!(
+            fork_file["old"].is_string() && fork_file["new"].is_string(),
+            "{fork_file}"
+        );
+        let search_path = format!("{CHANGE_REQUEST_SEARCH_PATH}?host={HOST}");
+        let searched = |cursor: Option<&str>| {
+            let reply = send(
+                &server,
+                &token,
+                Method::POST,
+                &search_path,
+                Some(json!({ "repos": [REPO], "labels": [E2E_LABEL], "cursor": cursor })),
+            );
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+            body(&reply)
+        };
+        let first = searched(None);
+        let cursor = first["cursor"].as_str().unwrap().to_owned();
+        assert_eq!(first["entries"][0]["number"], E2E_REVERTING);
+        let second = searched(Some(&cursor));
+        assert_eq!(second["entries"][0]["number"], NUMBER);
+        assert_eq!(second["entries"][0]["repo"], REPO);
+        assert!(
+            second["entries"][0]["labels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|label| label["name"] == E2E_LABEL),
+            "{second}"
+        );
+        let stats = send(
+            &server,
+            &token,
+            Method::POST,
+            &format!("{CHANGE_REQUEST_STATS_PATH}?host={HOST}"),
+            Some(json!({ "items": [{ "repo": REPO, "number": NUMBER }] })),
+        );
+        assert_eq!(stats.status, StatusCode::OK, "{}", stats.body);
+        assert!(body(&stats)["items"][0]["additions"].as_u64().is_some());
         let github = body(&send(&server, &token, Method::GET, INTEGRATIONS_PATH, None))
             ["connections"][0]["id"]
             .as_str()
             .unwrap()
             .to_owned();
+        let listed = read(&format!("{REPOSITORIES_PATH}?connection={github}&query="));
+        assert_eq!(listed["items"][0]["path"], REPO);
+        let found = read(&format!(
+            "{REPOSITORIES_PATH}?connection={github}&query=hello"
+        ));
+        assert_eq!(
+            found["items"][0]["clone_urls"]["https"],
+            format!("https://{HOST}/{REPO}.git")
+        );
+        let owners = read(&format!("{OWNERS_PATH}?connection={github}"));
+        let logins: Vec<&str> = owners["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|owner| owner["login"].as_str().unwrap())
+            .collect();
+        assert_eq!(logins, [E2E_VIEWER, E2E_ORGANIZATION]);
+        for owner in &owners["items"].as_array().unwrap().clone() {
+            let made = send(
+                &server,
+                &token,
+                Method::POST,
+                &format!("{REPOSITORIES_PATH}?connection={github}"),
+                Some(json!({ "owner": owner["id"], "name": E2E_NEW_REPOSITORY, "private": true })),
+            );
+            assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+            assert_eq!(
+                body(&made)["path"],
+                format!("{}/{E2E_NEW_REPOSITORY}", owner["login"].as_str().unwrap())
+            );
+        }
         let assigned = issues(&server, &token, &format!("connection={github}&repo={REPO}"));
         assert_eq!(assigned["items"][0]["key"], E2E_GITHUB_ISSUE);
         let issue = issue(&server, &token, E2E_GITHUB_ISSUE_PATH, &github);
         assert_eq!(issue["comments_list"].as_array().unwrap().len(), 1);
+
+        let suggested = |query: &str| -> Vec<u64> {
+            read(&format!(
+                "{REFERENCES_PATH}?host={HOST}&repo={REPO}&sigil=%23&query={query}"
+            ))["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["number"].as_u64().unwrap())
+                .collect()
+        };
+        assert_eq!(
+            suggested(&NUMBER.to_string()),
+            [NUMBER, E2E_ISSUE_NUMBER, E2E_CLOSED, E2E_MERGED]
+        );
+        assert_eq!(
+            suggested("greet"),
+            [E2E_ISSUE_NUMBER, NUMBER, E2E_CLOSED, E2E_MERGED]
+        );
+        let mentions = read(&format!("{MENTIONS_PATH}?host={HOST}&repo={REPO}&query=gr"));
+        assert_eq!(mentions["items"][1]["login"], E2E_CANDIDATE);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_browser_fixtures_answer_the_gitlab_routes() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join(E2E_FIXTURES);
+        let server = TestServer::start_with_integrations(Arc::new(Fixtures::new(directory)));
+        let token = server.device_token();
+        let made = send(
+            &server,
+            &token,
+            Method::POST,
+            CONNECTIONS_PATH,
+            Some(json!({
+                "integration": GITLAB, "host": GITLAB_HOST, "source": "token",
+                "fields": { "token": TOKEN },
+            })),
+        );
+        assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+        let made = body(&made);
+        assert_eq!(made["account"]["login"], E2E_GITLAB_LOGIN);
+        let gitlab = made["id"].as_str().unwrap().to_owned();
+        let at =
+            |path: &str, suffix: &str| format!("{path}{suffix}?host={GITLAB_HOST}&repo={REPO}");
+        let change = |suffix: &str| at(&format!("{CHANGE_REQUESTS_PATH}/{NUMBER}"), suffix);
+        let thread = format!("/threads/{E2E_GITLAB_THREAD}");
+        let line_comment = json!({
+            "path": E2E_MAIN, "line": 4, "side": "new", "start_line": null, "body": TEXT,
+        });
+        let calls = [
+            (
+                Method::GET,
+                at(CHANGE_REQUESTS_PATH, ""),
+                None,
+                StatusCode::OK,
+            ),
+            (Method::GET, at(REPOSITORY_PATH, ""), None, StatusCode::OK),
+            (Method::GET, change(""), None, StatusCode::OK),
+            (Method::GET, change("/checks"), None, StatusCode::OK),
+            (Method::GET, change("/files"), None, StatusCode::OK),
+            (Method::GET, change("/threads"), None, StatusCode::OK),
+            (
+                Method::POST,
+                at(CHANGE_REQUESTS_PATH, ""),
+                Some(new_change(NEW_HEAD, NEW_TITLE)),
+                StatusCode::CREATED,
+            ),
+            (
+                Method::POST,
+                change("/comments"),
+                Some(json!({ "body": TEXT })),
+                StatusCode::CREATED,
+            ),
+            (
+                Method::POST,
+                change(&format!("{thread}/replies")),
+                Some(json!({ "body": TEXT })),
+                StatusCode::CREATED,
+            ),
+            (
+                Method::PUT,
+                change(&format!("{thread}/resolved")),
+                Some(json!({ "resolved": true })),
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                Method::POST,
+                change("/reviews"),
+                Some(json!({ "verdict": "approve", "body": TEXT, "comments": [line_comment] })),
+                StatusCode::CREATED,
+            ),
+            (
+                Method::POST,
+                change("/merge"),
+                Some(
+                    json!({ "method": "merge", "title": null, "message": null, "expected_head_sha": E2E_HEAD }),
+                ),
+                StatusCode::NO_CONTENT,
+            ),
+        ];
+
+        for (method, path, sent, status) in calls {
+            let reply = send(&server, &token, method, &path, sent);
+            assert_eq!(reply.status, status, "{path}: {}", reply.body);
+        }
+        let read = |path: &str| {
+            let reply = send(&server, &token, Method::GET, path, None);
+            assert_eq!(reply.status, StatusCode::OK, "{path}: {}", reply.body);
+            body(&reply)
+        };
+        let detail = read(&change(""));
+        assert!(detail["viewer"]["can_merge"].as_bool().unwrap(), "{detail}");
+        assert_eq!(detail["merge_methods"], json!(["merge", "squash"]));
+        assert_eq!(detail["comments_list"].as_array().unwrap().len(), 2);
+        assert_eq!(detail["reactions"][0]["reaction"], "thumbs_up");
+        let checks = read(&change("/checks"));
+        assert_eq!(checks["items"].as_array().unwrap().len(), 3, "{checks}");
+        let threads = read(&change("/threads"));
+        assert_eq!(threads["items"][0]["id"], E2E_GITLAB_THREAD);
+        let files = read(&change("/files"));
+        assert!(files["items"][0]["revision"].is_string(), "{files}");
+        let modified = read(&format!("{}&path={E2E_MAIN}", change("/file")));
+        let added = read(&format!("{}&path={E2E_GREETING}", change("/file")));
+        assert!(
+            modified["old"].is_string() && modified["new"].is_string(),
+            "{modified}"
+        );
+        assert!(
+            added["old"].is_null() && added["new"].is_string(),
+            "{added}"
+        );
+        let assigned = issues(&server, &token, &format!("connection={gitlab}&repo={REPO}"));
+        assert_eq!(assigned["items"][0]["key"], E2E_GITHUB_ISSUE);
+        let issue = issue(&server, &token, E2E_GITHUB_ISSUE_PATH, &gitlab);
+        assert_eq!(issue["comments_list"].as_array().unwrap().len(), 1);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_browser_fixtures_answer_the_newer_gitlab_routes() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join(E2E_FIXTURES);
+        let server = TestServer::start_with_integrations(Arc::new(Fixtures::new(directory)));
+        let token = server.device_token();
+        let made = send(
+            &server,
+            &token,
+            Method::POST,
+            CONNECTIONS_PATH,
+            Some(json!({
+                "integration": GITLAB, "host": GITLAB_HOST, "source": "token",
+                "fields": { "token": TOKEN },
+            })),
+        );
+        assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+        let gitlab = body(&made)["id"].as_str().unwrap().to_owned();
+        let at =
+            |path: &str, suffix: &str| format!("{path}{suffix}?host={GITLAB_HOST}&repo={REPO}");
+        let numbered =
+            |number: u64, suffix: &str| at(&format!("{CHANGE_REQUESTS_PATH}/{number}"), suffix);
+        let change = |suffix: &str| numbered(NUMBER, suffix);
+        let own_note = format!("/comments/{E2E_GITLAB_OWN_NOTE}");
+        let calls = [
+            (
+                Method::PATCH,
+                change(""),
+                Some(json!({ "title": TEXT, "body": TEXT })),
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                Method::PATCH,
+                change(&own_note),
+                Some(json!({ "body": TEXT })),
+                StatusCode::OK,
+            ),
+            (
+                Method::DELETE,
+                change(&own_note),
+                None,
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                Method::PUT,
+                change("/reactions"),
+                Some(json!({ "subject": null, "reaction": "rocket", "on": true })),
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                Method::PUT,
+                change("/reactions"),
+                Some(json!({ "subject": null, "reaction": "heart", "on": false })),
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                Method::POST,
+                change("/reviewers"),
+                Some(json!({
+                    "add": [{ "login": E2E_GITLAB_MEMBER, "team": false }],
+                    "remove": [{ "login": E2E_GITLAB_REVIEWER, "team": false }],
+                })),
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                Method::POST,
+                change("/labels"),
+                Some(json!({ "add": [E2E_LABEL], "remove": [] })),
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                Method::PUT,
+                change("/viewed"),
+                Some(json!({ "paths": [E2E_GREETING], "viewed": true })),
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                Method::POST,
+                change("/update-branch"),
+                Some(json!({ "method": "rebase", "expected_head_sha": E2E_HEAD })),
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                Method::DELETE,
+                format!(
+                    "{}&expected_head_sha={E2E_GITLAB_MERGED_HEAD}",
+                    numbered(E2E_GITLAB_MERGED, "/branch")
+                ),
+                None,
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                Method::PUT,
+                change("/auto-merge"),
+                Some(json!({ "method": "squash", "expected_head_sha": E2E_HEAD })),
+                StatusCode::NO_CONTENT,
+            ),
+            (
+                Method::PUT,
+                change("/auto-merge"),
+                Some(json!({ "method": null, "expected_head_sha": E2E_HEAD })),
+                StatusCode::NO_CONTENT,
+            ),
+        ];
+        for (method, path, sent, status) in calls {
+            let reply = send(&server, &token, method, &path, sent);
+            assert_eq!(reply.status, status, "{path}: {}", reply.body);
+        }
+        let read = |path: &str| {
+            let reply = send(&server, &token, Method::GET, path, None);
+            assert_eq!(reply.status, StatusCode::OK, "{path}: {}", reply.body);
+            body(&reply)
+        };
+        let post = |path: &str, sent: Value| {
+            let reply = send(&server, &token, Method::POST, path, Some(sent));
+            assert!(reply.status.is_success(), "{path}: {}", reply.body);
+            body(&reply)
+        };
+        let logins = |items: &Value| -> Vec<String> {
+            items
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["login"].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        let viewed = read(&change("/viewed"));
+        assert_eq!(
+            viewed["items"],
+            json!([
+                { "path": E2E_MAIN, "state": "unviewed" },
+                { "path": E2E_GREETING, "state": "viewed" },
+            ])
+        );
+        let candidates = read(&format!("{}&query=", change("/reviewer-candidates")));
+        assert_eq!(
+            logins(&candidates["items"]),
+            [E2E_GITLAB_REVIEWER, E2E_GITLAB_LOGIN, E2E_GITLAB_MEMBER]
+        );
+        let labels = read(&format!("{LABELS_PATH}?host={GITLAB_HOST}&repo={REPO}"));
+        assert_eq!(labels["items"][0]["name"], E2E_LABEL);
+        let source = read(&change("/checkout-source"));
+        assert_eq!(
+            (
+                &source["fetch_ref"],
+                &source["head_sha"],
+                &source["same_repository"]
+            ),
+            (
+                &json!(E2E_GITLAB_MERGE_HEAD),
+                &json!(E2E_HEAD),
+                &json!(true)
+            )
+        );
+
+        let search_path = format!("{CHANGE_REQUEST_SEARCH_PATH}?host={GITLAB_HOST}");
+        let search = |cursor: Option<&str>| {
+            post(
+                &search_path,
+                json!({ "repos": [REPO], "labels": [E2E_LABEL], "limit": 1, "cursor": cursor }),
+            )
+        };
+        let first = search(None);
+        assert_eq!(first["entries"][0]["number"], NUMBER, "{first}");
+        assert_eq!(first["entries"][0]["mergeable"], "clean");
+        let second = search(first["cursor"].as_str());
+        let entry = &second["entries"][0];
+        assert_eq!(entry["number"], E2E_GITLAB_SEARCHED, "{second}");
+        assert_eq!(
+            (&entry["review_requested"], &entry["mergeable"]),
+            (&json!(true), &json!("conflicted"))
+        );
+        let stats = post(
+            &format!("{CHANGE_REQUEST_STATS_PATH}?host={GITLAB_HOST}"),
+            json!({ "items": [{ "repo": REPO, "number": NUMBER }] }),
+        );
+        assert_eq!(
+            (
+                &stats["items"][0]["additions"],
+                &stats["items"][0]["deletions"],
+                &stats["items"][0]["changed_files"],
+            ),
+            (&json!(6), &json!(1), &json!(2))
+        );
+
+        let references = |sigil: &str, query: &str| {
+            read(&format!(
+                "{REFERENCES_PATH}?host={GITLAB_HOST}&repo={REPO}&sigil={}&query={query}",
+                sigil.replace('#', "%23")
+            ))
+        };
+        let issues = references("#", "");
+        assert_eq!(
+            (&issues["items"][0]["kind"], &issues["items"][0]["number"]),
+            (&json!("issue"), &json!(E2E_GITLAB_ISSUE))
+        );
+        let merge_requests = references("!", &NUMBER.to_string());
+        let numbers: Vec<(u64, bool)> = merge_requests["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                (
+                    item["number"].as_u64().unwrap(),
+                    item["draft"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(numbers, [(NUMBER, false), (E2E_GITLAB_DRAFT, true)]);
+        let mentions = read(&format!(
+            "{MENTIONS_PATH}?host={GITLAB_HOST}&repo={REPO}&query="
+        ));
+        assert!(
+            logins(&mentions["items"]).contains(&E2E_GITLAB_MEMBER.to_owned()),
+            "{mentions}"
+        );
+
+        let listed = read(&format!("{REPOSITORIES_PATH}?connection={gitlab}&query="));
+        assert_eq!(listed["items"][0]["path"], REPO);
+        let owners = read(&format!("{OWNERS_PATH}?connection={gitlab}"));
+        assert_eq!(
+            logins(&owners["items"]),
+            [E2E_GITLAB_LOGIN, E2E_ORGANIZATION, E2E_GITLAB_SUBGROUP]
+        );
+        let created = post(
+            &format!("{REPOSITORIES_PATH}?connection={gitlab}"),
+            json!({ "owner": owners["items"][0]["id"], "name": E2E_NEW_REPOSITORY, "private": true }),
+        );
+        assert_eq!(
+            (&created["path"], &created["default_branch"]),
+            (
+                &json!(format!("{E2E_GITLAB_LOGIN}/{E2E_NEW_REPOSITORY}")),
+                &Value::Null
+            )
+        );
     }
 
     #[cfg(debug_assertions)]

@@ -35,9 +35,12 @@ use crate::terminal::TERMINALS_OFF;
 pub(crate) use caudra::CONFIG_NEEDS_TERMINAL;
 pub(crate) use caudra::CaudraDirs;
 pub(crate) use diffs::Diffs;
+pub(crate) use git::RemoteRef;
 
 pub(crate) const PLAY_PATH: &str = "/worktrees/{id}/play";
 pub(crate) const SVG_FRAME_PATH: &str = "/worktrees/{id}/svg-frame";
+pub(crate) const PUBLISH_PATH: &str = "/worktrees/{id}/git/publish";
+pub(crate) const TEMPLATES_PATH: &str = "/worktrees/{id}/change-request-templates";
 const PLAY_TICKET_PATH: &str = "/worktrees/{id}/play-ticket";
 const SVG_FRAME_TICKET_PATH: &str = "/worktrees/{id}/svg-frame-ticket";
 const ID_SEGMENT: &str = "{id}";
@@ -243,6 +246,8 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/git/undo-commit", post(git::undo_commit))
         .route("/worktrees/{id}/git/fetch", post(git::fetch))
         .route("/worktrees/{id}/git/push", post(git::push))
+        .route(PUBLISH_PATH, post(git::publish))
+        .route(TEMPLATES_PATH, get(git::templates))
         .route("/worktrees/{id}/git/pull", post(git::pull))
         .route("/worktrees/{id}/git/switch", post(git::switch))
         .route("/worktrees/{id}/git/branch", post(git::branch))

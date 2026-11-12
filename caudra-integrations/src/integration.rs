@@ -136,6 +136,8 @@ pub struct Descriptor {
     pub fields: &'static [CredentialField],
     /// Where to create a token, for a help link.
     pub token_url: Option<&'static str>,
+    /// The command whose login [`CredentialSource::Cli`] reuses, such as `gh`.
+    pub cli_name: Option<&'static str>,
     pub capabilities: Capabilities,
 }
 

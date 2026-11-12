@@ -1,0 +1,9 @@
+{
+  "status": 200,
+  "body": {
+    "approved": false,
+    "approvals_required": 0,
+    "approvals_left": 0,
+    "approved_by": []
+  }
+}

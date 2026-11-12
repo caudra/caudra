@@ -24,6 +24,13 @@ pub struct WebRemote {
     path: String,
 }
 
+/// A remote with a code host page, and its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedWebRemote {
+    pub name: String,
+    pub web: WebRemote,
+}
+
 impl WebRemote {
     /// `None` for a remote that has no web page, such as a local path.
     pub fn from_url(url: &Url) -> Option<Self> {
@@ -63,14 +70,19 @@ impl WebRemote {
         &self.path
     }
 
-    pub fn commit_url(&self, id: &str) -> String {
-        let authority = match self.port {
+    /// The host name, with the port an HTTP(S) URL named.
+    pub fn authority(&self) -> String {
+        match self.port {
             Some(port) => format!("{}:{port}", self.host),
             None => self.host.clone(),
-        };
+        }
+    }
+
+    pub fn commit_url(&self, id: &str) -> String {
         format!(
-            "{}://{authority}/{}/{}/{id}",
+            "{}://{}/{}/{}/{id}",
             self.scheme,
+            self.authority(),
             self.path,
             self.commit_path()
         )

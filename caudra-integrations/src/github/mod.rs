@@ -5,12 +5,20 @@
 //! two offers the action.
 
 mod api;
+mod branches;
+mod editing;
 mod issues;
+mod media;
 mod pulls;
 mod queries;
+mod references;
+mod repositories;
 mod review;
+mod search;
 #[cfg(test)]
 mod tests;
+mod triage;
+mod viewed;
 mod wire;
 
 use std::io::ErrorKind;
@@ -20,14 +28,20 @@ use std::time::Duration;
 use caudra_terminal_host::bounded_process::{self, ProcessError};
 
 use crate::IntegrationError;
-use crate::change_requests::{ChangeRequestReview, ChangeRequests};
+use crate::change_requests::{
+    ChangeRequestBranches, ChangeRequestEditing, ChangeRequestReview, ChangeRequestTriage,
+    ChangeRequests, ViewedFiles,
+};
 use crate::connection::{Connection, Credential, CredentialSource, Host, Secret};
 use crate::integration::{
     Autolink, AutolinkForm, Capabilities, CredentialField, Descriptor, Integration, ReferenceSigil,
     TemplateLocations, ViewedFilesMode,
 };
 use crate::issues::IssueTracker;
+use crate::media::Media;
 use crate::model::{Account, MergeMethod, ReferenceKind, UpdateMethod};
+use crate::references::References;
+use crate::repositories::Repositories;
 use api::Api;
 use wire::User;
 
@@ -58,6 +72,7 @@ static DESCRIPTOR: Descriptor = Descriptor {
         placeholder: "ghp_...",
     }],
     token_url: Some("https://github.com/settings/tokens"),
+    cli_name: Some("gh"),
     capabilities: Capabilities {
         change_requests: true,
         review: true,
@@ -190,6 +205,34 @@ impl Integration for GitHub {
     }
 
     fn issues(&self) -> Option<&dyn IssueTracker> {
+        Some(self)
+    }
+
+    fn branches(&self) -> Option<&dyn ChangeRequestBranches> {
+        Some(self)
+    }
+
+    fn editing(&self) -> Option<&dyn ChangeRequestEditing> {
+        Some(self)
+    }
+
+    fn triage(&self) -> Option<&dyn ChangeRequestTriage> {
+        Some(self)
+    }
+
+    fn viewed_files(&self) -> Option<&dyn ViewedFiles> {
+        Some(self)
+    }
+
+    fn repositories(&self) -> Option<&dyn Repositories> {
+        Some(self)
+    }
+
+    fn references(&self) -> Option<&dyn References> {
+        Some(self)
+    }
+
+    fn media(&self) -> Option<&dyn Media> {
         Some(self)
     }
 }

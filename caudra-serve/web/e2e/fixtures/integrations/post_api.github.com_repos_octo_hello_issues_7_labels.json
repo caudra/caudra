@@ -1,0 +1,21 @@
+{
+  "status": 200,
+  "body": [
+    {
+      "id": 1,
+      "node_id": "LA_kwDOhello0001",
+      "name": "bug",
+      "color": "d73a4a",
+      "default": false,
+      "description": "Something is not working"
+    },
+    {
+      "id": 3,
+      "node_id": "LA_kwDOhello0003",
+      "name": "enhancement",
+      "color": "a2eeef",
+      "default": false,
+      "description": "New feature or request"
+    }
+  ]
+}

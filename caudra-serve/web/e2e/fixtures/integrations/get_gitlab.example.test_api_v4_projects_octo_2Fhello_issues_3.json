@@ -1,0 +1,38 @@
+{
+  "status": 200,
+  "body": {
+    "id": 3003,
+    "iid": 3,
+    "project_id": 42,
+    "title": "Greet people by name",
+    "description": "The greeting is too general.",
+    "state": "opened",
+    "web_url": "https://gitlab.example.test/octo/hello/-/issues/3",
+    "author": {
+      "id": 2,
+      "username": "grace",
+      "name": "Grace Hopper",
+      "web_url": "https://gitlab.example.test/grace"
+    },
+    "assignee": {
+      "id": 1,
+      "username": "ada",
+      "name": "Ada Lovelace",
+      "web_url": "https://gitlab.example.test/ada"
+    },
+    "assignees": [
+      {
+        "id": 1,
+        "username": "ada",
+        "name": "Ada Lovelace",
+        "web_url": "https://gitlab.example.test/ada"
+      }
+    ],
+    "labels": [
+      "enhancement"
+    ],
+    "issue_type": "issue",
+    "created_at": "2026-01-02T03:04:05Z",
+    "updated_at": "2026-01-03T10:00:00Z"
+  }
+}

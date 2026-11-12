@@ -2,12 +2,14 @@
 //! integration's own module that names a service.
 
 use crate::github::GitHub;
+use crate::gitlab::GitLab;
 use crate::integration::Integration;
 use crate::jira::Jira;
 
 static GITHUB: GitHub = GitHub;
+static GITLAB: GitLab = GitLab;
 static JIRA: Jira = Jira;
-static INTEGRATIONS: [&dyn Integration; 2] = [&GITHUB, &JIRA];
+static INTEGRATIONS: [&dyn Integration; 3] = [&GITHUB, &GITLAB, &JIRA];
 
 pub fn integrations() -> &'static [&'static dyn Integration] {
     &INTEGRATIONS
@@ -32,6 +34,7 @@ mod tests {
     const AUTOLINKS: &str = "autolinks";
 
     #[test_case("github", true; "github")]
+    #[test_case("gitlab", true; "gitlab")]
     #[test_case("jira", false; "jira")]
     fn the_descriptor_says_whether_change_requests_can_be_created(id: &str, creates: bool) {
         let descriptor = serde_json::to_value(integration(id).unwrap().descriptor()).unwrap();
@@ -40,6 +43,7 @@ mod tests {
     }
 
     #[test_case("github", "host"; "github")]
+    #[test_case("gitlab", "server"; "gitlab")]
     #[test_case("jira", "none"; "jira")]
     fn the_descriptor_says_where_viewed_marks_live(id: &str, mode: &str) {
         let descriptor = serde_json::to_value(integration(id).unwrap().descriptor()).unwrap();

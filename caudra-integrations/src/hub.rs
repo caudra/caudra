@@ -10,18 +10,21 @@ use caudra_storage::integrations::{
 };
 use caudra_storage::{StateDir, StorageError};
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::change_requests::{
     ChangeRequestBranches, ChangeRequestEditing, ChangeRequestReview, ChangeRequestTriage,
     ChangeRequests, ViewedFiles,
 };
 use crate::connection::{Connection, Credential, CredentialSource, Host, Http, Secret};
-use crate::integration::{Descriptor, Integration};
+use crate::integration::{Descriptor, Integration, ViewedFilesMode};
 use crate::issues::IssueTracker;
 use crate::media::Media;
-use crate::model::Account;
+use crate::model::{Account, RepoRef};
 use crate::references::References;
 use crate::repositories::Repositories;
+use crate::transport::StreamResponse;
+use crate::viewed_store::{KeptViewedFiles, ViewedStore};
 use crate::{IntegrationError, registry};
 
 const UNKNOWN_INTEGRATION: &str = "There is no integration";
@@ -108,6 +111,7 @@ pub struct Hub {
     saved: Mutex<Vec<Saved>>,
     /// Command-line logins read since the last probe, in memory only.
     cli_credentials: Mutex<HashMap<String, Credential>>,
+    viewed: ViewedStore,
 }
 
 impl Hub {
@@ -119,6 +123,7 @@ impl Hub {
             Vec::new()
         });
         Self {
+            viewed: ViewedStore::new(state_dir.clone()),
             state_dir,
             http,
             saved: Mutex::new(
@@ -245,6 +250,7 @@ impl Hub {
         saved.remove(position);
         self.persist(&saved)?;
         delete_credential(&self.state_dir, id).map_err(unsaved)?;
+        self.viewed.forget(id);
         self.cli_credentials().remove(id);
         self.http.forget(id);
         Ok(())
@@ -378,16 +384,16 @@ impl Hub {
         )
     }
 
+    /// Runs the read `call` against the service's own viewed marks, or the
+    /// ones this hub keeps for a service whose descriptor says `server`.
     pub fn with_viewed_files<T>(
         &self,
         host: &str,
         call: impl FnOnce(&dyn ViewedFiles, &Connection) -> Result<T, IntegrationError>,
     ) -> Result<T, IntegrationError> {
-        self.with_capability(
-            host,
-            |service| service.viewed_files(),
-            |able, connection| call(able, connection),
-        )
+        self.with_capability(host, viewed_source, |service, connection| {
+            self.on_viewed_files(service, connection, call)
+        })
     }
 
     /// Runs the write `call` that marks files, then drops the connection's
@@ -397,10 +403,37 @@ impl Hub {
         host: &str,
         call: impl FnOnce(&dyn ViewedFiles, &Connection) -> Result<T, IntegrationError>,
     ) -> Result<T, IntegrationError> {
-        self.with_capability(
-            host,
-            |service| service.viewed_files(),
-            |viewed, connection| forgetting(connection, call(viewed, connection)),
+        self.with_capability(host, viewed_source, |service, connection| {
+            forgetting(connection, self.on_viewed_files(service, connection, call))
+        })
+    }
+
+    fn on_viewed_files<T>(
+        &self,
+        service: &dyn Integration,
+        connection: &Connection,
+        call: impl FnOnce(&dyn ViewedFiles, &Connection) -> Result<T, IntegrationError>,
+    ) -> Result<T, IntegrationError> {
+        if let Some(viewed) = service.viewed_files() {
+            return call(viewed, connection);
+        }
+        let change_requests = service.change_requests().ok_or_else(|| {
+            IntegrationError::Unsupported(format!("{} {NOT_OFFERED}", service.descriptor().name))
+        })?;
+        let viewer = self
+            .saved()
+            .iter()
+            .find(|saved| saved.record.id == connection.id())
+            .and_then(|saved| saved.record.account.as_ref())
+            .map(|account| account.login.clone())
+            .unwrap_or_default();
+        call(
+            &KeptViewedFiles {
+                store: &self.viewed,
+                change_requests,
+                viewer: &viewer,
+            },
+            connection,
         )
     }
 
@@ -426,6 +459,41 @@ impl Hub {
             |service| service.media(),
             |able, connection| call(able, connection),
         )
+    }
+
+    /// Which of `urls`, found in markdown of `repo`, the service on `host`
+    /// hosts as media. Deciding sends nothing.
+    pub fn hosts_media(
+        &self,
+        host: &str,
+        repo: &RepoRef,
+        urls: &[Url],
+    ) -> Result<Vec<bool>, IntegrationError> {
+        self.with_media(host, |media, connection| {
+            urls.iter()
+                .map(|url| Ok(media.media_request(connection, repo, url)?.is_some()))
+                .collect()
+        })
+    }
+
+    /// Streams the media at `url`, found in markdown of `repo`, from the
+    /// service on `host` with `forwarded` range and revalidation headers.
+    /// `None` when the service does not host it.
+    pub fn media(
+        &self,
+        host: &str,
+        repo: &RepoRef,
+        url: &Url,
+        forwarded: &[(&'static str, String)],
+    ) -> Result<Option<StreamResponse>, IntegrationError> {
+        self.with_media(host, |media, connection| {
+            let Some(request) = media.media_request(connection, repo, url)? else {
+                return Ok(None);
+            };
+            media
+                .fetch_media(connection, repo, request, forwarded)
+                .map(Some)
+        })
     }
 
     /// Runs `call` against the connection for exactly `host` that offers
@@ -608,6 +676,14 @@ impl Hub {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// The service itself when it keeps viewed marks, or when the hub keeps
+/// them for it.
+fn viewed_source(service: &'static dyn Integration) -> Option<&'static dyn Integration> {
+    let kept = service.descriptor().capabilities.viewed_files == ViewedFilesMode::Server
+        && service.change_requests().is_some();
+    (service.viewed_files().is_some() || kept).then_some(service)
 }
 
 fn known(record: &ConnectionRecord) -> Result<&'static dyn Integration, IntegrationError> {

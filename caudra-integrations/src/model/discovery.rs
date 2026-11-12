@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use super::{ChangeRequest, ChangeRequestRef, RepoRef};
+use super::{ChangeRequest, ChangeRequestRef, Mergeable, RepoRef};
 use crate::{IntegrationError, Reason};
 
 /// The most repositories one search covers.
@@ -220,6 +220,9 @@ pub struct SearchEntry {
     pub repo: RepoRef,
     /// Whether the signed-in account is asked to review it.
     pub review_requested: bool,
+    /// `None` when the service does not say in a listing.
+    #[serde(default)]
+    pub mergeable: Option<Mergeable>,
 }
 
 /// Why one repository of a search gave no answer.

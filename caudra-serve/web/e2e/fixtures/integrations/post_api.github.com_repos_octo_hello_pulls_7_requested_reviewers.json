@@ -1,0 +1,17 @@
+{
+  "status": 201,
+  "body": {
+    "number": 7,
+    "node_id": "PR_kwDOhello0007",
+    "state": "open",
+    "title": "Move the greeting into its own module",
+    "head": {
+      "ref": "feature",
+      "sha": "c0ffee0000000000000000000000000000000007"
+    },
+    "base": {
+      "ref": "main",
+      "sha": "ba5e000000000000000000000000000000000002"
+    }
+  }
+}

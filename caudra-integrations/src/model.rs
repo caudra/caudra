@@ -530,7 +530,7 @@ mod tests {
 
     fn search_entry() -> Value {
         let mut entry = summary();
-        let extra = json!({ "repo": REPO, "review_requested": true });
+        let extra = json!({ "repo": REPO, "review_requested": true, "mergeable": "conflicted" });
         entry
             .as_object_mut()
             .unwrap()

@@ -15,6 +15,7 @@ use caudra_storage::sessions::PermissionMode;
 use serde_json::{Value, json};
 
 use crate::child_work::META_CHILD_WORK;
+use crate::compose::COMPOSE_FEATURE;
 use crate::session::SessionState;
 use crate::translate::META_NAMESPACE;
 use crate::turn::META_STEERING;
@@ -51,7 +52,7 @@ pub(crate) const PROMPT_PDF_FEATURE: &str = "prompt/pdf";
 const BTW_NEW_THREAD_FEATURE: &str = "btw/newThread";
 /// The `_caudra` extensions a structured client can build controls on; a
 /// server that sends no list predates every one of them.
-pub(crate) const FEATURES: [&str; 19] = [
+pub(crate) const FEATURES: [&str; 20] = [
     "queue",
     "queue/messageId",
     "session/fork",
@@ -71,6 +72,7 @@ pub(crate) const FEATURES: [&str; 19] = [
     "mcp/resources",
     "session/new/model",
     "diff",
+    COMPOSE_FEATURE,
 ];
 
 const SESSION_CONTROLS: [&str; 12] = [
@@ -130,6 +132,8 @@ fn session_features(state: &SessionState) -> Vec<&'static str> {
                 {
                     return false;
                 }
+                COMPOSE_FEATURE if state.remote => return false,
+                COMPOSE_FEATURE => &[UnsupportedControl::ClientSpend],
                 _ => &[],
             };
             requires
