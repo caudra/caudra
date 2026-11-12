@@ -233,6 +233,22 @@ for (const mode of ["raw", "sync"]) {
   })
 }
 
+for (const mode of ["raw", "sync"]) {
+  test(`a picture past the bottom row scrolls the screen and leaves the cursor on its last row in ${mode} mode`, async ({ page }, info) => {
+    test.skip(info.project.name !== "desktop", "one viewport covers images")
+    await openPage(page, "dom", mode)
+    const files = await pictureFiles()
+    const rows = page.locator(".xterm-rows > div")
+
+    await run(page, `clear; printf '\\033[%d;1H' $(( $(stty size | cut -d' ' -f1) - 1 )); cat ${files.iip}; echo after-$((6*7))`)
+
+    const count = await rows.count()
+    await expect.poll(async () => (await rows.allTextContents()).findIndex((row) => row.includes("after-42"))).toBe(count - 2)
+    await expect.poll(() => pixelsOf(page, RED)).toBeGreaterThan(IIP_MIN_PIXELS)
+    await closeTerminal(page)
+  })
+}
+
 test("pictures stay on screen after WebGL loses its context", async ({ page }, info) => {
   test.skip(info.project.name !== "desktop", "one viewport covers images")
   await openPage(page, "webgl", "raw")
