@@ -16,6 +16,7 @@ use caudra_config::{Feature, ModelPolicy, SnapshotsConfig};
 use caudra_providers::model::Model;
 use caudra_providers::provider::{self, Provider};
 use caudra_providers::{CacheKey, Message, RequestOptions, Timeouts, TokenUsage};
+use caudra_storage::StateDir;
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
@@ -186,6 +187,58 @@ async fn unprompted_plan(
         })
     } else {
         meta.plan_target.as_ref().map(PlanTarget::from)
+    }
+}
+
+/// The model work the session starts outside a turn runs on: the one `slot` names when a client
+/// that hands over its model slot routes it, else the session's live model.
+fn work_model(
+    live_model: &Arc<ArcSwap<LiveModel>>,
+    tab_routes: bool,
+    slot: &Arc<ArcSwap<ModelSlot>>,
+) -> ModelResolver {
+    if tab_routes {
+        return slot_resolver(slot);
+    }
+    let live_model = Arc::clone(live_model);
+    Arc::new(move || {
+        let live = live_model.load();
+        (Arc::clone(&live.0), Arc::clone(&live.1))
+    })
+}
+
+/// The host the session restarts cut-off work on when no tab built it one: its tools, MCP and
+/// instructions, in the mode a tab routes, else build mode.
+fn restart_host(
+    assembler: &TurnAssembler,
+    model: ModelResolver,
+    answers: &Arc<AnswerBroker>,
+    mode_route: &Arc<InteractiveModeRoute>,
+) -> WorkflowHostContext {
+    WorkflowHostContext::from_agent_params(
+        assembler.base(),
+        HostExtras {
+            mcp: assembler.mcp().cloned(),
+            loaded_instructions: assembler.loaded_instructions().clone(),
+            answers: Some(Arc::clone(answers)),
+        },
+        model,
+        routed_mode(mode_route, Arc::new(|| AgentMode::Build)),
+        Arc::clone(&assembler.base().subagent_cancels),
+    )
+}
+
+fn task_restarter(
+    background: &BackgroundTasks,
+    host: WorkflowHostContext,
+    agent_tx: &Sender<Envelope>,
+    state_dir: &StateDir,
+) -> TaskRestarter {
+    TaskRestarter {
+        background: background.clone(),
+        host,
+        events: EventSender::new(agent_tx.clone(), BACKGROUND_EVENT_RUN_ID),
+        state_dir: state_dir.clone(),
     }
 }
 
@@ -445,16 +498,7 @@ pub(super) async fn spawn_prepared_session(
     let tab_routes = params.tab.model.is_some();
     let live_resolver = {
         let live_model = Arc::clone(&live_model);
-        move |slot: &Arc<ArcSwap<ModelSlot>>| -> ModelResolver {
-            if tab_routes {
-                return slot_resolver(slot);
-            }
-            let live_model = Arc::clone(&live_model);
-            Arc::new(move || {
-                let live = live_model.load();
-                (Arc::clone(&live.0), Arc::clone(&live.1))
-            })
-        }
+        move |slot: &Arc<ArcSwap<ModelSlot>>| work_model(&live_model, tab_routes, slot)
     };
     let store_cwd = store.session.cwd.clone();
     let host_writer = Arc::downgrade(&store.writer);
@@ -734,36 +778,29 @@ pub(super) async fn spawn_prepared_session(
         ))
         .detach();
     }
-    let (held, interrupted, interrupted_resumer) = match interruption {
+    let (held, interrupted) = match interruption {
         Some(interruption) => {
-            let restarter = background.as_ref().map(|background| TaskRestarter {
-                background: background.clone(),
-                host: WorkflowHostContext::from_agent_params(
-                    assembler.base(),
-                    HostExtras {
-                        mcp: mcp.clone(),
-                        loaded_instructions: assembler.loaded_instructions().clone(),
-                        answers: Some(Arc::clone(&answer_rx)),
-                    },
+            let restarter = background.as_ref().map(|background| {
+                let host = restart_host(
+                    &assembler,
                     live_resolver(assembler.effective_model_slot()),
-                    routed_mode(&mode_route, Arc::new(|| AgentMode::Build)),
-                    Arc::clone(&assembler.base().subagent_cancels),
-                ),
-                events: EventSender::new(agent_tx.clone(), BACKGROUND_EVENT_RUN_ID),
-                state_dir: state_dir.clone(),
+                    &answer_rx,
+                    &mode_route,
+                );
+                task_restarter(background, host, &agent_tx, &state_dir)
             });
             let (held, notice) = start_interrupted(
                 &interruption,
                 &params.config,
-                restarter.clone(),
+                restarter,
                 held_wakes.suppressed(),
                 params.tab.handed_resume,
             );
             let choice = resume_choice(&interruption, &params.config, held_wakes.suppressed());
             restored_interruption.reopen(interruption.reopened(choice), interruption);
-            (held, HeldNotice::new(notice), restarter)
+            (held, HeldNotice::new(notice))
         }
-        None => (None, HeldNotice::default(), None),
+        None => (None, HeldNotice::default()),
     };
     restored_interruption.hold(held);
     let aside_source = AsideSource::new(
@@ -846,7 +883,7 @@ pub(super) async fn spawn_prepared_session(
         path_locks: Arc::clone(&assembler.base().path_locks),
         mailbox: assembler.base().mailbox.clone(),
         learner,
-        task_host,
+        task_host: task_host.clone(),
         swaps: SessionSwaps::new(transition_tx.clone(), live_mcp.clone()),
         peer: peer.clone(),
         settings,
@@ -1058,7 +1095,6 @@ pub(super) async fn spawn_prepared_session(
                 held_resume,
                 held_wakes,
                 history,
-                interrupted_resumer,
                 host_events,
                 #[cfg(test)]
                 idle_watch,
@@ -1111,6 +1147,7 @@ pub(super) async fn spawn_prepared_session(
                 store,
                 subagent_cancels,
                 swap_ledger,
+                task_host,
                 transition_rx,
                 wait_fallback,
                 work,
@@ -1321,8 +1358,6 @@ struct RunLoop<StartAt> {
     held_resume: RestoredInterruption,
     held_wakes: WakeSuppression,
     history: History,
-    /// What restarts the work a tab asks the session to resume.
-    interrupted_resumer: Option<TaskRestarter>,
     host_events: WeakSender<Envelope>,
     #[cfg(test)]
     idle_watch: Arc<IdleWatch>,
@@ -1356,6 +1391,8 @@ struct RunLoop<StartAt> {
     store: Arc<Mutex<Option<SessionStore>>>,
     subagent_cancels: Arc<CancelMap<String>>,
     swap_ledger: Arc<SwapLedger>,
+    /// What the tab's task continuations start on, which a tab's resume restarts work on too.
+    task_host: Option<Arc<WorkflowHostContext>>,
     transition_rx: Receiver<TransitionRequest>,
     wait_fallback: Option<(ModeResolver, bool)>,
     work: SessionRuntimes,
@@ -1649,6 +1686,9 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             queue_rx,
             goal_gate,
             client_automations,
+            answer_rx,
+            agent_tx,
+            assembler,
             automation_rewake,
             automation_wake_rx,
             automations,
@@ -1666,9 +1706,11 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             held_wakes,
             #[cfg(test)]
             idle_watch,
-            interrupted_resumer,
+            live_model,
             mailbox,
             mode_route,
+            owed,
+            params,
             peer,
             #[cfg(debug_assertions)]
             pick_hold,
@@ -1678,6 +1720,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             session_queue,
             store,
             subagent_cancels,
+            task_host,
             transition_rx,
             wait_fallback,
             work_stop,
@@ -1909,7 +1952,31 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             }
         };
         let resume = async {
-            held_resume.owed(interrupted_resumer.as_ref()).await;
+            // A tab's resume restarts the work as the host's tab does: on the session's
+            // background tasks and task host as they are now.
+            held_resume
+                .owed(|| {
+                    let host = match task_host {
+                        Some(host) => WorkflowHostContext::clone(host),
+                        None => restart_host(
+                            assembler,
+                            work_model(
+                                live_model,
+                                params.tab.model.is_some(),
+                                assembler.effective_model_slot(),
+                            ),
+                            answer_rx,
+                            mode_route,
+                        ),
+                    };
+                    Some(task_restarter(
+                        background.as_ref()?,
+                        host,
+                        agent_tx,
+                        &owed.state_dir,
+                    ))
+                })
+                .await;
             until_due(
                 resume_due,
                 goal_deferral,
@@ -3566,7 +3633,6 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         // Its warmer holds a sender for its last episode, which it emits
         // on drop.
         drop(self.sidecars);
-        drop(self.interrupted_resumer);
         drop(self.agent_tx);
         event_forwarder.await;
         if let Some(store) = &mut *self.store.lock().await {

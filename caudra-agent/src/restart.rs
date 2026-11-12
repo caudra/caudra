@@ -312,11 +312,11 @@ impl RestoredInterruption {
     }
 
     /// Resolves once the session owes a run of its own that resumes what was cut off. A resume a
-    /// tab asked for meanwhile restarts the work through `resumer` first.
-    pub(crate) async fn owed(&self, resumer: Option<&(impl Resumer + Clone)>) {
+    /// tab asked for meanwhile restarts the work through what `resumer` builds as it restarts.
+    pub(crate) async fn owed<R: Resumer>(&self, resumer: impl Fn() -> Option<R>) {
         loop {
             let changed = self.0.changed.listen();
-            self.resume_requested(resumer);
+            self.resume_requested(&resumer);
             if self.resume_owed() {
                 return;
             }
@@ -324,7 +324,7 @@ impl RestoredInterruption {
         }
     }
 
-    fn resume_requested(&self, resumer: Option<&(impl Resumer + Clone)>) {
+    fn resume_requested<R: Resumer>(&self, resumer: &impl Fn() -> Option<R>) {
         let interruption = {
             let mut restored = self.restored();
             let Some(reopened) = restored
@@ -337,8 +337,8 @@ impl RestoredInterruption {
             reopened.resume = ResumeState::Claimed;
             Arc::clone(&reopened.interruption)
         };
-        match resumer {
-            Some(resumer) => interruption.resume_work(&mut resumer.clone()),
+        match resumer() {
+            Some(mut resumer) => interruption.resume_work(&mut resumer),
             None => warn!("interrupted work not resumed: background tasks are unavailable"),
         }
         self.hold(interruption.main_resume());
@@ -1423,7 +1423,7 @@ mod tests {
         let restored = awaiting();
         let resumer = CountingResumer::default();
         let session_resumes = || {
-            smol::block_on(future::poll_once(restored.owed(Some(&resumer))));
+            smol::block_on(future::poll_once(restored.owed(|| Some(resumer.clone()))));
         };
         let mut restarted_by_tab = 0;
         if tab_first {
@@ -1469,7 +1469,7 @@ mod tests {
         let resumer = CountingResumer::default();
         let flag = Arc::new(WakeFlag::default());
         let waker = Waker::from(Arc::clone(&flag));
-        let mut owed = pin!(restored.owed(Some(&resumer)));
+        let mut owed = pin!(restored.owed(|| Some(resumer.clone())));
         let waiting = owed
             .as_mut()
             .poll(&mut Context::from_waker(&waker))
@@ -1501,7 +1501,7 @@ mod tests {
         (
             restored.resume_offer(),
             restored.resume().is_ok(),
-            smol::block_on(future::poll_once(restored.owed(Some(&resumer)))).is_some(),
+            smol::block_on(future::poll_once(restored.owed(|| Some(resumer.clone())))).is_some(),
         )
     }
 

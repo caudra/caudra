@@ -3,7 +3,8 @@
 
 use caudra_agent::AgentConfig;
 use caudra_agent::restart::{MainState, NOTHING_AWAITS_RESUME, ResumeOffer};
-use caudra_config::ResumeInterrupted;
+use caudra_agent::session::control::WorkspaceRebindTarget;
+use caudra_config::{PermissionsConfig, ResumeInterrupted};
 use caudra_storage::background::{StoredTranscript, TaskRecord, TranscriptWrite};
 use caudra_storage::now_epoch;
 use caudra_storage::sessions::{RuntimeRetry, SessionDatabase, StoredOpenRun};
@@ -23,6 +24,7 @@ const PENDING_AFTER_RESUME: &str = "a tab joining after the resume must see none
 const BACKGROUND_ONLY_KEPT: &str =
     "a resume of background tasks alone must end the other tab's offer as it ends the host tab's";
 const UNREFUSED: &str = "a resume nothing awaits must be refused as a task kill is";
+const MOVE_DIVERGED: &str = "a resume after a workspace move must restart the cut-off task on the session's background tasks, on either tab";
 
 fn config(configured: ResumeInterrupted) -> AgentConfig {
     AgentConfig {
@@ -284,4 +286,55 @@ fn a_background_only_resume_ends_a_remote_tabs_offer_as_it_ends_the_host_tabs() 
     assert!(!host_offers, "{BACKGROUND_ONLY_KEPT}");
     assert_eq!(on_remote, on_host, "{DIVERGED}");
     assert_eq!(on_host.len(), 2, "{DIVERGED}");
+}
+
+/// Moves the session to another directory while its cut-off work awaits a resume, then has the
+/// remote tab, else the host's tab, resume it in build mode. Whether the move kept the session's
+/// background tasks and the offer, and whether the cut-off task then restarted on them.
+fn continued_after_a_move(remote_resumes: bool) -> (bool, bool) {
+    let mut app = test_app();
+    let mut linked = reopened_cut_off(&mut app, ResumeInterrupted::Ask, false, true);
+    let runtime = linked.local.background().unwrap();
+    let moved_to = private_tempdir();
+    let receipt = linked
+        .local
+        .request_rebind(
+            WorkspaceRebindTarget::Local {
+                cwd: moved_to.path().to_path_buf(),
+                permissions: PermissionsConfig::default(),
+            },
+            &app,
+        )
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
+    linked.local.follow_boundary(&receipt, &mut app);
+    let kept = linked
+        .local
+        .background()
+        .is_some_and(|moved| moved.same_runtime(&runtime))
+        && linked.local.restored.resume_offer() == ResumeOffer::Open;
+    linked
+        .local
+        .execution_mode
+        .store(Arc::new(AgentMode::Build));
+    if remote_resumes {
+        let _ = linked.remote_app.continue_run();
+        land_answers(&mut linked.remote_app);
+    } else {
+        let _ = app.continue_run();
+    }
+    let restarted = within(|| runtime.active_count() > 0);
+    linked.close();
+    (kept, restarted)
+}
+
+#[test]
+fn continue_after_a_move_restarts_the_cut_off_task_as_the_hosts_tab_does() {
+    let on_host = continued_after_a_move(false);
+    let on_remote = continued_after_a_move(true);
+
+    assert_eq!(on_remote, on_host, "{MOVE_DIVERGED}");
+    assert_eq!(on_host, (true, true), "{MOVE_DIVERGED}");
 }
