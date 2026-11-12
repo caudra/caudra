@@ -43,9 +43,13 @@ use caudra_agent::session::control::{
     WorkflowFuture,
 };
 use caudra_agent::session::turn::ModelSlot;
-use caudra_agent::session::{PlanEntry, SessionResourceSlot};
+use caudra_agent::session::{PlanEntry, SessionResourceSlot, SessionRuntimes};
 use caudra_agent::tools::{PathLocks, ToolRegistry};
-use caudra_agent::{AgentConfig, AgentEvent, Envelope, McpConfigErrors, SubagentHistoryStore};
+use caudra_agent::workflow::WorkflowHandle;
+use caudra_agent::{
+    AgentConfig, AgentEvent, Envelope, GoalHandle, McpConfigErrors, SharedHistory,
+    SubagentHistoryStore,
+};
 use caudra_automation::request::{AutomationRequest, SessionSignal};
 use caudra_providers::provider::Provider;
 use caudra_providers::{CacheKey, Model, ThinkingConfig, Timeouts};
@@ -637,23 +641,55 @@ pub(crate) struct Tab {
 /// What a test reaches the runtime of a session the host owns for a tab through, as the host
 /// does: the tab joined to it reads only what the channel carries.
 #[derive(Clone, Default)]
-struct HostedRuntime(Arc<Mutex<Option<(SessionResourceSlot, SubagentHistoryStore)>>>);
+struct HostedRuntime(Arc<Mutex<Option<HostedReads>>>);
+
+struct HostedReads {
+    resources: SessionResourceSlot,
+    history: SubagentHistoryStore,
+    goal: GoalHandle,
+    autopilot: Option<AutopilotHandle>,
+    runtimes: SessionRuntimes,
+}
 
 impl HostedRuntime {
     #[cfg(unix)]
     fn hold(&self, reads: &NativeReads) {
-        *locked(&self.0) = Some((
-            reads.resources.clone(),
-            reads.shares.subagent_history.clone(),
-        ));
+        *locked(&self.0) = Some(HostedReads {
+            resources: reads.resources.clone(),
+            history: reads.shares.subagent_history.clone(),
+            goal: reads.goal.clone(),
+            autopilot: reads.autopilot.clone(),
+            runtimes: reads.runtimes.clone(),
+        });
+    }
+
+    fn workflow(&self) -> Option<WorkflowHandle> {
+        locked(&self.0).as_ref()?.runtimes.workflow()
     }
 
     fn background(&self) -> Option<BackgroundTasks> {
-        locked(&self.0).as_ref()?.0.load().background.clone()
+        locked(&self.0)
+            .as_ref()?
+            .resources
+            .load()
+            .background
+            .clone()
     }
 
     fn history(&self) -> Option<SubagentHistoryStore> {
-        Some(locked(&self.0).as_ref()?.1.clone())
+        Some(locked(&self.0).as_ref()?.history.clone())
+    }
+
+    fn session_history(&self) -> Option<SharedHistory> {
+        Some(locked(&self.0).as_ref()?.resources.load().history.clone())
+    }
+
+    fn goal(&self) -> Option<GoalHandle> {
+        Some(locked(&self.0).as_ref()?.goal.clone())
+    }
+
+    fn autopilot(&self) -> Option<AutopilotHandle> {
+        locked(&self.0).as_ref()?.autopilot.clone()
     }
 }
 
@@ -690,11 +726,37 @@ impl Tab {
         handles.background().or_else(|| self.hosted.background())
     }
 
+    /// The workflows whoever runs the session `handles` reach runs.
+    pub(crate) fn runtime_workflow(&self, handles: &AgentHandles) -> Option<WorkflowHandle> {
+        handles.workflow_handle().or_else(|| self.hosted.workflow())
+    }
+
     /// Where whoever runs the session `app` shows keeps its subagents' histories.
     pub(crate) fn runtime_history(&self, app: &App) -> Option<SubagentHistoryStore> {
         app.subagent_history
             .clone()
             .or_else(|| self.hosted.history())
+    }
+
+    /// The history of whoever runs the session `handles` reads, which a joined tab's copy
+    /// never holds.
+    pub(crate) fn runtime_session_history(&self, handles: &AgentHandles) -> SharedHistory {
+        self.hosted
+            .session_history()
+            .unwrap_or_else(|| handles.history.clone())
+    }
+
+    /// The goal whoever runs the session `app` shows pursues: the tab's own in place, or the
+    /// host's, which a joined tab's copy follows.
+    pub(crate) fn runtime_goal(&self, app: &App) -> GoalHandle {
+        self.hosted.goal().unwrap_or_else(|| app.state.goal.clone())
+    }
+
+    /// The engagement whoever runs the session `app` shows runs it under.
+    pub(crate) fn runtime_autopilot(&self, app: &App) -> AutopilotHandle {
+        self.hosted
+            .autopilot()
+            .unwrap_or_else(|| app.state.autopilot.clone())
     }
 
     pub(crate) fn params(

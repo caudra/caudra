@@ -104,6 +104,7 @@ const COMPACT_COMMAND: &str = "/compact";
 const REVIEW_WORKFLOW: &str = "review-changes";
 const WORKFLOW_BUDGET: u32 = 1;
 const TIMEOUT: Duration = Duration::from_secs(30);
+const COPIED_WITHIN: Duration = Duration::from_secs(5);
 const FIRST_RUN_UNFOLLOWED: &str = "a joined tab follows the first run it prompts to its end";
 const FAILED: &str = "failed";
 const RETRY_TASK: &str = "Retry the audit using its existing context.";
@@ -394,10 +395,12 @@ impl Fixture {
         assert_eq!(self.app.status, Status::Idle);
         let actions = self.app.execute_command(super::cmd(COMPACT_COMMAND), 0);
         assert!(matches!(actions.as_slice(), [Action::Compact]));
-        self.handles
+        let id = self
+            .handles
             .queue
             .sender()
             .push(QueueItem::compact(self.app.run_id));
+        self.app.queue.ask_host(QueueAsk::Compact(id));
         self.requests.recv_async().await.unwrap()
     }
 
@@ -524,6 +527,28 @@ async fn bounded(test: impl Future<Output = ()>) {
         panic!("background TUI test did not reach its event barrier");
     })
     .await;
+}
+
+/// Whether what the tab reads of its session's state comes to hold `reached`: at once when
+/// the tab runs the session (`in_process`), or once the copy of a joined tab took what its
+/// host published.
+async fn copy_holds(in_process: bool, reached: impl Fn() -> bool) -> bool {
+    if in_process {
+        return reached();
+    }
+    futures_lite::future::or(
+        async {
+            while !reached() {
+                futures_lite::future::yield_now().await;
+            }
+            true
+        },
+        async {
+            smol::Timer::after(COPIED_WITHIN).await;
+            false
+        },
+    )
+    .await
 }
 
 /// A tab joined to a session its host owns, with no tab of the host's running it, shows the
@@ -667,10 +692,10 @@ const SIDE_COUNTED_ONCE: &str = "a side question adds its spend to the goal and 
 /// app before its tab opens and `opened` once it did.
 async fn side_question_spent(
     prepare: impl FnOnce(&mut App),
-    opened: impl FnOnce(&mut App),
+    opened: impl FnOnce(&mut App, &Tab),
 ) -> (Box<App>, AgentHandles, Option<f64>) {
-    let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, prepare);
-    opened(&mut app);
+    let (mut app, handles, _history, requests, tab) = live_app_with(false, |_| {}, prepare);
+    opened(&mut app, &tab);
     let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
         text: PARENT.into(),
         images: Vec::new(),
@@ -720,7 +745,7 @@ async fn side_question_spent(
 #[test]
 fn a_tui_side_question_is_ledgered_once() {
     smol::block_on(bounded(async {
-        let (app, _handles, _cost) = side_question_spent(|_| {}, |_| {}).await;
+        let (app, _handles, _cost) = side_question_spent(|_| {}, |_, _| {}).await;
         app.storage_writer.settle(TIMEOUT).unwrap();
         SessionWriter::shared(&app.storage).settle(TIMEOUT).unwrap();
 
@@ -740,24 +765,32 @@ fn a_tui_side_question_adds_its_spend_to_the_goal_and_autopilot_once() {
     smol::block_on(bounded(async {
         let (app, _handles, cost) = side_question_spent(
             |app| app.restore_autopilot(AutopilotConfig::default()),
-            |app| {
-                app.state.goal.set(SPEND_GOAL).unwrap();
-                app.state.autopilot.engage(false, None);
+            |app, tab| {
+                tab.runtime_goal(app).set(SPEND_GOAL).unwrap();
+                tab.runtime_autopilot(app).engage(false, None);
             },
         )
         .await;
 
-        let goal = app.state.goal.snapshot().unwrap();
-        let autopilot = app.state.autopilot.stored().unwrap();
         assert!(
             cost.is_some_and(|cost| cost > 0.0),
             "{SIDE_COUNTED_ONCE}: {cost:?}"
         );
-        assert_eq!(
-            (goal.usage, goal.cost, Some(autopilot.cost_usd)),
-            (SIDE_USAGE, cost, cost),
-            "{SIDE_COUNTED_ONCE}"
-        );
+        let spent = || {
+            (
+                app.state
+                    .goal
+                    .snapshot()
+                    .map(|goal| (goal.usage, goal.cost)),
+                app.state
+                    .autopilot
+                    .stored()
+                    .map(|autopilot| autopilot.cost_usd),
+            )
+        };
+        let counted = (Some((SIDE_USAGE, cost)), cost);
+        copy_holds(app.runtime_in_process, || spent() == counted).await;
+        assert_eq!(spent(), counted, "{SIDE_COUNTED_ONCE}");
     }));
 }
 
@@ -934,7 +967,7 @@ mod ledgered_once {
 
     use super::{
         AgentHandles, App, Msg, PARENT, QueuedMessage, SessionWriter, SubmitOutcome, TIMEOUT, Tab,
-        bounded, enqueue, live_app_with, response,
+        bounded, copy_holds, enqueue, live_app_with, response,
     };
 
     const ANNOUNCE_TOOL: &str = "announce";
@@ -1005,9 +1038,13 @@ mod ledgered_once {
         events: Vec<AgentEvent>,
         before: impl FnOnce(&mut App) -> T,
     ) -> (Box<App>, AgentHandles, Tab, T) {
-        announced_until(events, before, |envelope| {
-            envelope.subagent.is_none() && matches!(envelope.event, AgentEvent::Done { .. })
-        })
+        announced_until(
+            events,
+            |app, _| before(app),
+            |envelope| {
+                envelope.subagent.is_none() && matches!(envelope.event, AgentEvent::Done { .. })
+            },
+        )
         .await
     }
 
@@ -1015,7 +1052,7 @@ mod ledgered_once {
     /// matches.
     async fn announced_until<T>(
         events: Vec<AgentEvent>,
-        before: impl FnOnce(&mut App) -> T,
+        before: impl FnOnce(&mut App, &Tab) -> T,
         until: impl Fn(&Envelope) -> bool,
     ) -> (Box<App>, AgentHandles, Tab, T) {
         let (mut app, handles, _history, requests, tab) = live_app_with(
@@ -1033,7 +1070,7 @@ mod ledgered_once {
             },
             |app| app.restore_autopilot(AutopilotConfig::default()),
         );
-        let made = before(&mut app);
+        let made = before(&mut app, &tab);
         let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
             text: PARENT.into(),
             images: Vec::new(),
@@ -1272,21 +1309,26 @@ mod ledgered_once {
             // Read up to the title alone: the goal's evaluation would hold the run's end.
             let (app, _handles, _tab, ()) = announced_until(
                 vec![titled],
-                |app| {
-                    app.state.goal.set(LEDGER_GOAL).unwrap();
-                    app.state.autopilot.engage(false, None);
+                |app, tab| {
+                    tab.runtime_goal(app).set(LEDGER_GOAL).unwrap();
+                    tab.runtime_autopilot(app).engage(false, None);
                 },
                 |envelope| matches!(envelope.event, AgentEvent::SessionTitle { .. }),
             )
             .await;
 
-            let goal = app.state.goal.snapshot().unwrap();
-            let autopilot = app.state.autopilot.stored().unwrap();
-            assert_eq!(
-                (goal.subscription_cost, autopilot.subscription_cost_usd),
-                (Some(LEDGER_COST), LEDGER_COST),
-                "{TITLE_COUNTED_ONCE}"
-            );
+            let spent = || {
+                (
+                    app.state.goal.snapshot().map(|goal| goal.subscription_cost),
+                    app.state
+                        .autopilot
+                        .stored()
+                        .map(|autopilot| autopilot.subscription_cost_usd),
+                )
+            };
+            let counted = (Some(Some(LEDGER_COST)), Some(LEDGER_COST));
+            copy_holds(app.runtime_in_process, || spent() == counted).await;
+            assert_eq!(spent(), counted, "{TITLE_COUNTED_ONCE}");
         }));
     }
 
@@ -1500,6 +1542,8 @@ const SHOWN_ONCE: &str = "the tab shows what its runtime announces once";
 const CHECKED_BY_THE_RUNTIME: &str =
     "the runtime checks an engagement it holds, so the tab owes it no check of its own";
 const SAVED_AT_ONCE: &str = "a limit the goal panel sets is saved as it is set";
+const AUTOPILOT_OWNS_ITS_GOAL: &str =
+    "autopilot engaged with a goal owns the goal the session pursues";
 const REFUSED_AS_THE_TAB_REFUSES: &str =
     "the runtime refuses a goal for as long as the tab refuses submissions";
 const QUEUED_BEHIND_THE_CHOICE: &str =
@@ -1634,6 +1678,27 @@ fn the_tab_engages_and_stops_autopilot_through_its_runtime(
     }));
 }
 
+/// `/autopilot <goal>` makes the goal the session's and autopilot's own, wherever the session
+/// runs: a joined tab asks its host for both at once.
+#[test]
+fn autopilot_engaged_with_a_goal_owns_the_goal_the_session_pursues() {
+    smol::block_on(bounded(async {
+        let (mut app, _handles, _tab) = autopilot_tab(false);
+
+        app.run_cmdline(&format!("/autopilot {RUNTIME_GOAL}"), 0)
+            .unwrap();
+
+        assert!(
+            copy_holds(app.runtime_in_process, || {
+                app.state.goal.active_condition().as_deref() == Some(RUNTIME_GOAL)
+                    && app.state.autopilot.owns_goal()
+            })
+            .await,
+            "{AUTOPILOT_OWNS_ITS_GOAL}"
+        );
+    }));
+}
+
 #[test]
 fn the_tab_shows_what_another_controller_does_to_autopilot() {
     smol::block_on(bounded(async {
@@ -1673,13 +1738,12 @@ fn a_resumed_engagement_is_checked_by_its_runtime_alone() {
 #[test]
 fn a_goal_the_tab_clears_is_announced_to_every_controller() {
     smol::block_on(bounded(async {
-        let (mut app, handles, _history, _requests, _tab) = live_app(true);
-        app.state.goal.set(RUNTIME_GOAL).unwrap();
+        let (mut app, handles, _history, _requests, tab) = live_app(true);
+        pursue(&app, &tab, RUNTIME_GOAL).await;
         let watcher = handles.events.subscribe_envelopes();
 
         app.run_cmdline("/goal clear", 0).unwrap();
 
-        assert!(app.state.goal.snapshot().is_none());
         host_announces(&watcher, |event| {
             matches!(
                 event,
@@ -1688,6 +1752,14 @@ fn a_goal_the_tab_clears_is_announced_to_every_controller() {
             )
         })
         .await;
+        assert!(
+            copy_holds(app.runtime_in_process, || app
+                .state
+                .goal
+                .snapshot()
+                .is_none())
+            .await
+        );
     }));
 }
 
@@ -1698,11 +1770,13 @@ const SHOWN_BEFORE_ANNOUNCED: &str =
 #[test_case(true; "busy")]
 fn a_goal_the_tab_sets_shows_once(busy: bool) {
     smol::block_on(bounded(async {
-        let (mut app, handles, _history, _requests, _tab) = live_app(true);
-        if busy {
-            app.status = Status::Streaming;
-            app.run_id = 1;
-        }
+        let (mut app, handles, _history, requests, _tab) = live_app(true);
+        let _running = if busy {
+            submit(&mut app, &handles, PARENT);
+            Some(requests.recv_async().await.unwrap())
+        } else {
+            None
+        };
 
         app.run_cmdline(&format!("/goal {RUNTIME_GOAL}"), 0)
             .unwrap();
@@ -1723,8 +1797,8 @@ fn a_goal_the_tab_sets_shows_once(busy: bool) {
 #[test]
 fn a_goal_the_tab_clears_shows_once_by_name() {
     smol::block_on(bounded(async {
-        let (mut app, handles, _history, _requests, _tab) = live_app(true);
-        app.state.goal.set(RUNTIME_GOAL).unwrap();
+        let (mut app, handles, _history, _requests, tab) = live_app(true);
+        pursue(&app, &tab, RUNTIME_GOAL).await;
         let cleared = format!("Goal cleared: {RUNTIME_GOAL}");
 
         app.run_cmdline("/goal clear", 0).unwrap();
@@ -1743,17 +1817,36 @@ fn a_goal_the_tab_clears_shows_once_by_name() {
 
 #[test]
 fn a_limit_the_goal_panel_sets_is_saved_at_once() {
-    let (mut app, _handles, _history, _requests, _tab) = live_app(true);
-    app.state.goal.set(RUNTIME_GOAL).unwrap();
+    let (mut app, _handles, _history, _requests, tab) = live_app(true);
+    smol::block_on(pursue(&app, &tab, RUNTIME_GOAL));
 
     app.on_goal_panel(PanelAction::Command(PanelCommand::Limit(GOAL_LIMIT)));
 
     app.save_answered().recv().unwrap().unwrap();
-    let stored = AppSession::load(app.state.session.id, &app.storage).unwrap();
-    assert_eq!(
-        stored.meta.goal_continuation_limit,
-        Some(GOAL_LIMIT),
+    let stored_limit = || {
+        AppSession::load(app.state.session.id, &app.storage)
+            .unwrap()
+            .meta
+            .goal_continuation_limit
+    };
+    assert!(
+        smol::block_on(copy_holds(app.runtime_in_process, || stored_limit()
+            == Some(GOAL_LIMIT))),
         "{SAVED_AT_ONCE}"
+    );
+}
+
+/// Has whoever runs the session `app` shows pursue `condition`, as the tab reads it.
+async fn pursue(app: &App, tab: &Tab, condition: &str) {
+    tab.runtime_goal(app).set(condition).unwrap();
+    assert!(
+        copy_holds(app.runtime_in_process, || app
+            .state
+            .goal
+            .active_condition()
+            .as_deref()
+            == Some(condition))
+        .await
     );
 }
 
@@ -1773,6 +1866,7 @@ fn the_runtime_refuses_a_goal_while_the_tab_waits_on_a_plan_choice() {
         });
         assert!(matches!(outcome, SubmitOutcome::NeedsModeDecision(_)));
         app.handle_submit_outcome(outcome);
+        handles.refuse_submissions(&app);
 
         assert_eq!(
             runtime_goal(&app).await,
@@ -2126,11 +2220,13 @@ async fn finish(app: &mut App, handles: &AgentHandles, run_id: u64) {
 
 /// Lets the session's next turn go once the queue let go of the run that ended, as the tab's
 /// loop says it again on `Wake::RunFinished`: the queue refuses it while that run still
-/// processes.
+/// processes. The loop held the turn while the run streamed, which a joined tab's host hears
+/// only as a change.
 async fn let_next_turn_go(handles: &AgentHandles) {
     if handles.queue.sender().is_processing() {
         let _ = handles.queue.sender().run_finished().recv_async().await;
     }
+    handles.allow_next_turn(false);
     handles.allow_next_turn(true);
 }
 
@@ -2158,10 +2254,8 @@ async fn read_until_drained(app: &mut App, handles: &AgentHandles, run_id: u64) 
 
 /// Starts the review workflow and fails its one agent, so the run settles owing the session
 /// its completion. Returns the workflow run's id.
-async fn settle_review(handles: &AgentHandles, requests: &flume::Receiver<Request>) -> String {
-    let WorkflowResponse::Started(run) = handles
-        .workflow_handle()
-        .unwrap()
+async fn settle_review(workflow: &WorkflowHandle, requests: &flume::Receiver<Request>) -> String {
+    let WorkflowResponse::Started(run) = workflow
         .request(WorkflowRequest::Start(LaunchRequest {
             name: REVIEW_WORKFLOW.into(),
             args: json!({"scope": PARENT}),
@@ -2616,7 +2710,10 @@ fn a_goal_set_while_busy_kicks_off_once_in_the_tabs_mode(planning: bool) {
         let request = requests.recv_async().await.unwrap();
         app.run_cmdline(&format!("/goal {GOAL_CONDITION}"), 0)
             .unwrap();
-        assert!(app.state.goal.kickoff_pending(), "{GOAL_NOT_QUEUED}");
+        assert!(
+            copy_holds(app.runtime_in_process, || app.state.goal.kickoff_pending()).await,
+            "{GOAL_NOT_QUEUED}"
+        );
         let prompted = answer(&mut app, &handles, request, FINAL).await;
         finish(&mut app, &handles, prompted).await;
 
@@ -2644,7 +2741,7 @@ fn a_goal_set_while_busy_kicks_off_once_in_the_tabs_mode(planning: bool) {
 fn a_deferred_goal_checks_in_once_the_tabs_work_settles() {
     smol::block_on(bounded(async {
         let (app, handles, history, requests, tab) = live_app(false);
-        app.state.goal.set(GOAL_CONDITION).unwrap();
+        pursue(&app, &tab, GOAL_CONDITION).await;
         let Fixture {
             mut app,
             handles,
@@ -3205,13 +3302,13 @@ fn a_prompted_run_begins_in_the_tab_once_whoever_prompts_it(by_controller: bool)
 #[test]
 fn a_completion_a_run_the_session_started_took_in_is_accepted_once_saved() {
     smol::block_on(bounded(async {
-        let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
+        let (mut app, handles, _history, requests, tab) = live_app_with(false, |_| {}, |_| {});
         submit(&mut app, &handles, PARENT);
         let request = requests.recv_async().await.unwrap();
         let prompted = answer(&mut app, &handles, request, FINAL).await;
         finish(&mut app, &handles, prompted).await;
-        let workflow = handles.workflow_handle().unwrap();
-        settle_review(&handles, &requests).await;
+        let workflow = tab.runtime_workflow(&handles).unwrap();
+        settle_review(&workflow, &requests).await;
 
         let request = requests.recv_async().await.unwrap();
         let woken = answer(&mut app, &handles, request, WOKEN).await;
@@ -3224,15 +3321,15 @@ fn a_completion_a_run_the_session_started_took_in_is_accepted_once_saved() {
 #[test]
 fn a_completion_that_settles_during_a_woken_run_wakes_the_session_once_it_took_in_the_first() {
     smol::block_on(bounded(async {
-        let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
+        let (mut app, handles, _history, requests, tab) = live_app_with(false, |_| {}, |_| {});
         submit(&mut app, &handles, PARENT);
         let request = requests.recv_async().await.unwrap();
         let prompted = answer(&mut app, &handles, request, FINAL).await;
         finish(&mut app, &handles, prompted).await;
-        let workflow = handles.workflow_handle().unwrap();
-        settle_review(&handles, &requests).await;
+        let workflow = tab.runtime_workflow(&handles).unwrap();
+        settle_review(&workflow, &requests).await;
         let first = requests.recv_async().await.unwrap();
-        let later = settle_review(&handles, &requests).await;
+        let later = settle_review(&workflow, &requests).await;
         read_until_owed(&mut app, &handles, &later).await;
 
         let woken = answer(&mut app, &handles, first, WOKEN).await;
@@ -3263,12 +3360,12 @@ fn owed_revision(workflow: &WorkflowHandle, run_id: &str) -> Option<u64> {
 #[test]
 fn a_save_of_an_older_revision_leaves_the_newer_one_for_the_next_run() {
     smol::block_on(bounded(async {
-        let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
+        let (mut app, handles, _history, requests, tab) = live_app_with(false, |_| {}, |_| {});
         submit(&mut app, &handles, PARENT);
         let request = requests.recv_async().await.unwrap();
         let prompted = answer(&mut app, &handles, request, FINAL).await;
         finish(&mut app, &handles, prompted).await;
-        let workflow = handles.workflow_handle().unwrap();
+        let workflow = tab.runtime_workflow(&handles).unwrap();
         let WorkflowResponse::Started(run) = workflow
             .request(WorkflowRequest::Start(LaunchRequest {
                 name: REVIEW_WORKFLOW.into(),
@@ -3337,7 +3434,7 @@ fn a_save_of_an_older_revision_leaves_the_newer_one_for_the_next_run() {
 #[test]
 fn a_prompt_waiting_for_the_tab_to_let_its_turn_go_lets_the_wake_that_settles_it_run_first() {
     smol::block_on(bounded(async {
-        let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
+        let (mut app, handles, _history, requests, tab) = live_app_with(false, |_| {}, |_| {});
         submit(&mut app, &handles, PARENT);
         let request = requests.recv_async().await.unwrap();
         submit(&mut app, &handles, QUEUED_BEHIND);
@@ -3345,7 +3442,8 @@ fn a_prompt_waiting_for_the_tab_to_let_its_turn_go_lets_the_wake_that_settles_it
         // The tab keeps the queued turn held while session work settles, as its loop does.
         read_until_ended(&mut app, &handles, prompted).await;
         handles.allow_automatic_runs(&app);
-        settle_review(&handles, &requests).await;
+        let workflow = tab.runtime_workflow(&handles).unwrap();
+        settle_review(&workflow, &requests).await;
 
         let request = requests.recv_async().await.unwrap();
         let woke_first = !mentions(&request, QUEUED_BEHIND);
@@ -3367,7 +3465,7 @@ fn a_prompt_waiting_for_the_tab_to_let_its_turn_go_lets_the_wake_that_settles_it
 #[test_case(true; "reopened_tab")]
 fn a_completion_that_settles_before_anyone_prompted_the_tab_wakes_its_session(reopened: bool) {
     smol::block_on(bounded(async {
-        let (mut app, handles, _history, requests, _tab) = live_app_with(
+        let (mut app, handles, _history, requests, tab) = live_app_with(
             false,
             |_| {},
             |app| {
@@ -3383,8 +3481,8 @@ fn a_completion_that_settles_before_anyone_prompted_the_tab_wakes_its_session(re
             },
         );
         handles.allow_automatic_runs(&app);
-        let workflow = handles.workflow_handle().unwrap();
-        settle_review(&handles, &requests).await;
+        let workflow = tab.runtime_workflow(&handles).unwrap();
+        settle_review(&workflow, &requests).await;
 
         let request = requests.recv_async().await.unwrap();
         let took_in = mentions(&request, REVIEW_COMPLETION);
@@ -3405,7 +3503,7 @@ fn a_completion_that_settles_before_anyone_prompted_the_tab_wakes_its_session(re
 #[test]
 fn a_completion_the_session_took_in_leaves_nothing_settling() {
     smol::block_on(bounded(async {
-        let (mut app, handles, _history, requests, _tab) = live_app(false);
+        let (mut app, handles, _history, requests, tab) = live_app(false);
         submit(&mut app, &handles, PARENT);
         // The tab holds the runs nobody prompted while its own runs.
         handles.allow_automatic_runs(&app);
@@ -3413,8 +3511,8 @@ fn a_completion_the_session_took_in_leaves_nothing_settling() {
         let prompted = answer(&mut app, &handles, request, FINAL).await;
         read_until_ended(&mut app, &handles, prompted).await;
         let_next_turn_go(&handles).await;
-        let workflow = handles.workflow_handle().unwrap();
-        let review = settle_review(&handles, &requests).await;
+        let workflow = tab.runtime_workflow(&handles).unwrap();
+        let review = settle_review(&workflow, &requests).await;
         read_until_owed(&mut app, &handles, &review).await;
         handles.allow_automatic_runs(&app);
 
@@ -3511,6 +3609,14 @@ fn a_run_the_session_starts_on_its_own_thinks_as_the_tab_last_selected() {
         finish(&mut app, &handles, prompted).await;
         let model = handles.model_slot.load().model.clone();
         handles.commit_selection(&model, &SELECTED_THINKING, false);
+        read_until(&mut app, &handles, |envelope| {
+            matches!(
+                &envelope.event,
+                AgentEvent::SessionState(change)
+                    if matches!(&**change, SessionStateChange::Selection(_))
+            )
+        })
+        .await;
 
         SessionMailbox::notify(app.state.session.id, MAIL.into(), true).unwrap();
         let request = requests.recv_async().await.unwrap();
@@ -4349,7 +4455,7 @@ fn idle_compact_samples_finished_background_work_before_done(
     smol::block_on(bounded(async {
         let mut fixture = Fixture::after_final_with_reminders(show_reminders).await;
         let background = fixture.runtime_tasks();
-        let workflow = fixture.handles.workflow_handle().unwrap();
+        let workflow = fixture.tab.runtime_workflow(&fixture.handles).unwrap();
         let workflow_child = if with_workflow {
             let WorkflowResponse::Started(run) = workflow
                 .request(WorkflowRequest::Start(LaunchRequest {
@@ -4367,7 +4473,8 @@ fn idle_compact_samples_finished_background_work_before_done(
             None
         };
         let request = fixture.compact().await;
-        let before = fixture.handles.history.load_full();
+        let history = fixture.tab.runtime_session_history(&fixture.handles);
+        let before = history.load_full();
         while let Ok(envelope) = fixture.handles.agent_rx.try_recv() {
             fixture.app.update(Msg::Agent(Box::new(envelope)));
         }
@@ -4399,9 +4506,13 @@ fn idle_compact_samples_finished_background_work_before_done(
         }
         assert_eq!(workflow.active_count(), 0);
         assert_eq!(background.active_count(), 0);
+        copy_holds(fixture.app.runtime_in_process, || {
+            fixture.app.task_activity() == TaskActivity::default()
+        })
+        .await;
         assert_eq!(fixture.app.task_activity(), TaskActivity::default());
         assert!(background.has_pending());
-        assert!(fixture.handles.history.load().messages == before.messages);
+        assert!(history.load().messages == before.messages);
         request
             .reply
             .send(response(
@@ -4446,7 +4557,7 @@ fn idle_compact_samples_finished_background_work_before_done(
                         assert!(!done);
                         assert!(reminder.is_none());
                         assert!(text.contains(EMPTY_BACKGROUND), "{text}");
-                        let snapshot = fixture.handles.history.load_full();
+                        let snapshot = history.load_full();
                         let messages = project_messages(&snapshot.messages).unwrap();
                         let last = messages.last().unwrap();
                         assert_eq!(last.first_text_content(), Some(text.as_str()));
@@ -4849,7 +4960,7 @@ fn workflow_runtime_is_bound_to_the_session_supervisor_before_tools() {
     smol::block_on(bounded(async {
         let fixture = Fixture::after_final().await;
         let background = fixture.runtime_tasks();
-        let workflow = fixture.handles.workflow_handle().unwrap();
+        let workflow = fixture.tab.runtime_workflow(&fixture.handles).unwrap();
         assert!(workflow.bind_background(background).await.is_err());
         fixture.close().await;
     }));
@@ -4941,6 +5052,10 @@ fn activity_counts_runtime_admission_and_settlement_without_stale_chats(child_vi
                 break;
             }
         }
+        copy_holds(fixture.app.runtime_in_process, || {
+            fixture.app.task_activity() == TaskActivity::default()
+        })
+        .await;
         assert_eq!(fixture.app.task_activity(), TaskActivity::default());
         assert_eq!(fixture.app.reconcile_tasks(), Dirty::YES, "{OWED}");
         assert!(!super::rendered(&mut fixture.app).contains("[tasks ·"));
@@ -4991,13 +5106,15 @@ fn activity_shell_click_opens_shell_modal_without_switching_chat(child: bool, st
             )
             .await
             .unwrap();
-        assert_eq!(
-            fixture.app.task_activity(),
-            TaskActivity {
-                agents: 1,
-                shells: 1
-            }
-        );
+        let admitted = TaskActivity {
+            agents: 1,
+            shells: 1,
+        };
+        copy_holds(fixture.app.runtime_in_process, || {
+            fixture.app.task_activity() == admitted
+        })
+        .await;
+        assert_eq!(fixture.app.task_activity(), admitted);
         let index = fixture.app.active_chat;
         let chats = fixture.app.chats.len();
         let hit = super::status_hit(&mut fixture.app, StatusBarHitTarget::Shells);
@@ -5009,6 +5126,10 @@ fn activity_shell_click_opens_shell_modal_without_switching_chat(child: bool, st
         assert_eq!(fixture.app.status_hover, Some(StatusBarHitTarget::Shells));
         if stale {
             runtime.stop().await.unwrap();
+            copy_holds(fixture.app.runtime_in_process, || {
+                fixture.app.task_activity() == TaskActivity::default()
+            })
+            .await;
             assert_eq!(fixture.app.task_activity(), TaskActivity::default());
         }
         for kind in [
@@ -5052,6 +5173,10 @@ fn activity_shell_click_opens_shell_modal_without_switching_chat(child: bool, st
             runtime.stop().await.unwrap();
         }
         fixture.app.shell_modal.close();
+        copy_holds(fixture.app.runtime_in_process, || {
+            fixture.app.task_activity() == TaskActivity::default()
+        })
+        .await;
         assert_eq!(fixture.app.task_activity(), TaskActivity::default());
         super::rendered(&mut fixture.app);
         assert!(fixture.app.status_hits.iter().all(|hit| {
@@ -5102,6 +5227,10 @@ fn shell_jobs_route_after_receipt_without_creating_chats(child: bool, batch: boo
             )
             .await
             .unwrap();
+        copy_holds(fixture.app.runtime_in_process, || {
+            fixture.app.task_activity().shells == 1
+        })
+        .await;
         let index = if child {
             fixture
                 .app
