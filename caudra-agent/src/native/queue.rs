@@ -382,6 +382,10 @@ mod tests {
     const UNREVERTED: &str = "a refused edit must show the host's queue again";
     const MOVED_TWICE: &str = "a move the listing already shows must not move again";
     const OVERLAID: &str = "a listing showing an own edit must end it, so a later host edit shows";
+    const EDIT_KEPT: &str =
+        "an edit must end with the listing that clears it unless the tab began it";
+    const EDIT_LOST: &str = "an edit the tab began must show over the host's listings";
+    const EDIT_REFUSED: &str = "the tab begins an edit of a prompt it shows";
 
     fn entry(id: QueueItemId, summary: &str) -> QueueEntrySnapshot {
         QueueEntrySnapshot {
@@ -526,5 +530,71 @@ mod tests {
         );
 
         assert_eq!(shown(&queue)[0].1, ELSEWHERE, "{OVERLAID}");
+    }
+
+    fn editing(queue: &CopiedQueue) -> Vec<bool> {
+        queue
+            .shown()
+            .entries()
+            .into_iter()
+            .map(|entry| entry.editing)
+            .collect()
+    }
+
+    fn in_lane(id: QueueItemId, lane: &QueueLane, edited: bool) -> QueueEntrySnapshot {
+        QueueEntrySnapshot {
+            lane: lane.clone(),
+            editing: edited,
+            ..entry(id, FIRST)
+        }
+    }
+
+    /// An edit another controller began shows while the host lists it, and ends with the
+    /// listing that no longer does: the copy never keeps it as its own.
+    #[test_case(QueueLane::Queue ; "waiting")]
+    #[test_case(QueueLane::Held ; "held")]
+    fn an_edit_begun_elsewhere_ends_with_the_listing_that_clears_it(lane: QueueLane) {
+        let id = QueueItemId::new();
+        let queue = CopiedQueue::default();
+        queue.install(
+            queue.read_listing(),
+            listing(1, vec![in_lane(id, &lane, true)]),
+        );
+        let flagged = editing(&queue);
+
+        queue.install(
+            queue.read_listing(),
+            listing(2, vec![in_lane(id, &lane, false)]),
+        );
+
+        assert_eq!(flagged, [true]);
+        assert_eq!(editing(&queue), [false], "{EDIT_KEPT}");
+    }
+
+    /// An edit the tab began shows over every listing until the tab ends it.
+    #[test_case(QueueLane::Queue ; "waiting")]
+    #[test_case(QueueLane::Held ; "held")]
+    fn an_edit_begun_here_shows_over_a_listing_that_does_not_flag_it(lane: QueueLane) {
+        let id = QueueItemId::new();
+        let queue = CopiedQueue::default();
+        queue.install(
+            queue.read_listing(),
+            listing(1, vec![in_lane(id, &lane, false)]),
+        );
+        queue.shown().begin_edit(id).expect(EDIT_REFUSED);
+
+        queue.install(
+            queue.read_listing(),
+            listing(2, vec![in_lane(id, &lane, false)]),
+        );
+        let begun = editing(&queue);
+        queue.shown().cancel_edit(id);
+        queue.install(
+            queue.read_listing(),
+            listing(3, vec![in_lane(id, &lane, false)]),
+        );
+
+        assert_eq!(begun, [true], "{EDIT_LOST}");
+        assert_eq!(editing(&queue), [false], "{EDIT_KEPT}");
     }
 }

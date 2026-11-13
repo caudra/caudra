@@ -1932,11 +1932,11 @@ mod tests {
         SessionRuntime, SessionTransition, SpawnCtx, WORKSPACE_UNSETTLED, Wake, canonical_cwd,
     };
     use crate::loading_screen::LoadProgress;
-    use crate::test_host::runtime_queue;
     #[cfg(unix)]
     use crate::test_host::{
         capped, joined_opener_on, opener_hosted, runtime_workflow, serving_host,
     };
+    use crate::test_host::{runtime_events, runtime_queue};
     use crate::{AppSession, SessionTab};
 
     const EARLIER_TITLE: &str = "earlier controller";
@@ -5862,7 +5862,9 @@ mod tests {
     fn queue_agrees(runtime: &SessionRuntime) {
         let held = runtime_queue(&runtime.handles);
         let deadline = Instant::now() + REPLY_DEADLINE;
-        while runtime.app.queue.snapshot_entries() != held.entries() {
+        while runtime.app.queue.snapshot_entries() != held.entries()
+            || runtime.app.queue.delivery() != held.sender().delivery()
+        {
             assert!(Instant::now() < deadline, "{QUEUE_DISAGREED}");
             thread::yield_now();
         }
@@ -8286,17 +8288,14 @@ mod tests {
         controller: Option<Controller>,
         lane: &QueueLane,
     ) -> QueueItemId {
+        let queue = runtime_queue(&runtime.handles);
         if *lane == QueueLane::Compact {
-            return runtime
-                .handles
-                .queue
-                .sender()
-                .push(QueueItem::compact(runtime.app.run_id));
+            return queue.sender().push(QueueItem::compact(runtime.app.run_id));
         }
         let input = runtime
             .app
             .build_agent_input(&queued_message(REMOTE_PROMPT));
-        let id = runtime.handles.queue.sender().push(QueueItem::Message {
+        let id = queue.sender().push(QueueItem::Message {
             input: Box::new(input),
             run_id: runtime.app.run_id,
             text: REMOTE_PROMPT.into(),
@@ -8312,6 +8311,7 @@ mod tests {
             controller,
         });
         if *lane == QueueLane::Held {
+            queue_agrees(runtime);
             assert!(runtime.app.queue.hold_item(id));
         }
         id
@@ -8342,10 +8342,7 @@ mod tests {
                 &ctx,
             )
             .unwrap();
-        assert_eq!(
-            listing.revision,
-            runtime.handles.queue.sender().revision().get()
-        );
+        assert_eq!(listing.revision, queue_revision(&runtime));
         assert_eq!(listing.entries.len(), lanes.len());
         for ((entry, lane), id) in listing.entries.iter().zip(lanes).zip(ids) {
             assert_eq!(entry.id, id);
@@ -8725,10 +8722,7 @@ mod tests {
     fn queue_edits_refuse_a_stale_revision_without_mutating_the_queue(claimed: bool) {
         let (mut runtime, ctx, script) = gated_runtime();
         runtime.handles.allow_next_turn(false);
-        runtime
-            .handles
-            .events
-            .track_queue(runtime.handles.queue.sender().revision());
+        let events = runtime_events(&runtime.handles);
         let QueueOutcome::Queued(item) = runtime
             .control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx)
             .unwrap()
@@ -8736,7 +8730,7 @@ mod tests {
         else {
             panic!("{EXPECTED_QUEUED}");
         };
-        let expected = runtime.handles.events.snapshot().queue_revision.unwrap();
+        let expected = events.snapshot().queue_revision.unwrap();
         if claimed {
             runtime.handles.allow_next_turn(true);
             script
@@ -8744,6 +8738,7 @@ mod tests {
                 .recv_timeout(REPLY_DEADLINE)
                 .expect(NO_RUN_STARTED);
         } else {
+            queue_agrees(&runtime);
             assert!(runtime.app.queue.begin_edit(item.id).is_some());
             assert!(
                 runtime
@@ -8751,8 +8746,9 @@ mod tests {
                     .queue
                     .finish_edit(item.id, queued_message(LOCAL_PROMPT))
             );
+            queue_agrees(&runtime);
         }
-        let actual = runtime.handles.events.snapshot().queue_revision.unwrap();
+        let actual = events.snapshot().queue_revision.unwrap();
         let result = runtime.control(
             |reply| {
                 SessionCommand::Queue(QueueRequest::FinishEdit {
@@ -8767,10 +8763,8 @@ mod tests {
         assert!(
             matches!(result, Err(ControlError::StaleQueue { expected: stale, actual: current }) if stale == expected && current == actual)
         );
-        assert_eq!(
-            runtime.handles.events.snapshot().queue_revision,
-            Some(actual)
-        );
+        assert_eq!(events.snapshot().queue_revision, Some(actual));
+        queue_agrees(&runtime);
         assert_eq!(
             runtime
                 .app
@@ -8798,8 +8792,10 @@ mod tests {
         else {
             panic!("{EXPECTED_QUEUED}");
         };
+        queue_agrees(&runtime);
         assert!(runtime.app.queue.begin_edit(item.id).is_some());
-        let expected = runtime.handles.queue.sender().revision().get();
+        queue_agrees(&runtime);
+        let expected = queue_revision(&runtime);
         let controller = runtime.handles.runtime_control();
         let (first, first_reply) = ControlReply::channel();
         let (second, second_reply) = ControlReply::channel();
@@ -8823,7 +8819,7 @@ mod tests {
             Err(ControlError::StaleQueue {
                 expected: stale,
                 actual
-            }) if stale == expected && actual == runtime.handles.queue.sender().revision().get()
+            }) if stale == expected && actual == queue_revision(&runtime)
         ));
         runtime.follow_until(|app| app.queue.pending_prompts()[0].text == LOCAL_PROMPT);
         runtime.handles.cancel();
@@ -9163,7 +9159,7 @@ mod tests {
 
         assert!(matches!(outcome, QueueOutcome::Queued(_)), "{outcome:?}");
         assert_eq!(runtime.app.status, Status::Idle);
-        assert_eq!(runtime.handles.queue.sender().len(), 1);
+        assert_eq!(runtime_queue(&runtime.handles).sender().len(), 1);
         pause_queue(&mut runtime, false, &ctx);
         script
             .requests
@@ -9587,7 +9583,7 @@ mod tests {
     #[test]
     fn queue_admission_and_batch_controls_keep_the_panel_and_dispatch_in_agreement() {
         let (mut runtime, ctx, script) = gated_runtime();
-        runtime.handles.allow_next_turn(false);
+        pause_queue(&mut runtime, true, &ctx);
         let QueueOutcome::Queued(first) = runtime
             .control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx)
             .unwrap()
@@ -9612,6 +9608,7 @@ mod tests {
                 )
                 .unwrap()
         );
+        queue_agrees(&runtime);
         assert_eq!(
             runtime.app.queue.panel_entries()[0].admission,
             Some(PromptAdmission::Steer)
@@ -9642,11 +9639,12 @@ mod tests {
             )
             .unwrap();
 
+        queue_agrees(&runtime);
         assert_eq!(
             runtime.app.queue.delivery(),
             QueueDelivery::TogetherNextTurn
         );
-        runtime.handles.allow_next_turn(true);
+        pause_queue(&mut runtime, false, &ctx);
         let request = script
             .requests
             .recv_timeout(REPLY_DEADLINE)
@@ -9656,6 +9654,7 @@ mod tests {
             [REMOTE_PROMPT, LOCAL_PROMPT].map(|prompt| sent.contains(prompt)),
             [true; 2]
         );
+        queue_agrees(&runtime);
         assert_eq!(runtime.app.queue.delivery(), QueueDelivery::Separate);
         runtime.handles.cancel();
     }

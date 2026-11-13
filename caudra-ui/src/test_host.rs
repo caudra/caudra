@@ -721,6 +721,13 @@ pub(crate) fn runtime_session_goal(handles: &AgentHandles) -> GoalHandle {
     HostedReads::of(handles.session_id()).map_or_else(|| handles.goal.clone(), |hosted| hosted.goal)
 }
 
+/// Where whoever runs the session `handles` reads publishes, which a joined tab's copy only
+/// follows.
+pub(crate) fn runtime_events(handles: &AgentHandles) -> SessionEvents {
+    HostedReads::of(handles.session_id())
+        .map_or_else(|| handles.events.clone(), |hosted| hosted.events)
+}
+
 /// The queue whoever runs the session `handles` reads claims its runs from, which a joined
 /// tab's copy only lists.
 pub(crate) fn runtime_queue(handles: &AgentHandles) -> SessionQueue {
@@ -773,11 +780,9 @@ impl Tab {
         runtime_tasks(handles)
     }
 
-    /// Where whoever runs the session `handles` reads publishes, which a joined tab's copy only
-    /// follows.
+    /// See [`runtime_events`].
     pub(crate) fn runtime_events(&self, handles: &AgentHandles) -> SessionEvents {
-        HostedReads::of(handles.session_id())
-            .map_or_else(|| handles.events.clone(), |hosted| hosted.events)
+        runtime_events(handles)
     }
 
     /// The session work of whoever runs the session `handles` reaches.
