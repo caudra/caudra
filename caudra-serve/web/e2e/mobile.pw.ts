@@ -146,13 +146,18 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   await shot("files")
   if (touch) {
     const holdRow = await finger(page)
-    const item = (await tree.getByRole("treeitem").first().boundingBox())!
+    const first = tree.getByRole("treeitem").first()
+    const expanded = await first.getAttribute("aria-expanded")
+    const item = (await first.boundingBox())!
     await holdRow.hold([item.x + item.width / 2, item.y + item.height / 2])
-    await expect(page.getByLabel("File actions")).toBeVisible()
+    await expect(page.getByRole("menu")).toBeVisible()
     await holdRow.lift()
     await holdRow.detach()
-    await expect(page.getByLabel("File actions")).toBeVisible()
-    await page.getByLabel("File actions").getByRole("button", { name: "Close", exact: true }).click()
+    await expect(page.getByRole("menu")).toBeVisible()
+    await page.keyboard.press("Escape")
+    await expect(page.getByRole("menu")).toHaveCount(0)
+    expect(await first.getAttribute("aria-expanded")).toBe(expanded)
+    await expect(page.getByRole("textbox", { name: /^Editor for / })).toHaveCount(0)
   }
   if (!touch) {
     await expect(tree.locator('[tabindex="0"]')).toHaveCount(1)
@@ -167,6 +172,11 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
     await expect(items.nth(1)).toBeFocused()
     await expect(tree.locator('[tabindex="0"]')).toHaveCount(1)
     await expect(tree.getByRole("button", { name: /^Actions for / }).first()).toHaveAttribute("tabindex", "-1")
+    await page.keyboard.press("Shift+F10")
+    await expect(page.getByRole("menu")).toHaveCount(1)
+    await expect(page.getByRole("menuitem", { name: "Copy path", exact: true })).toBeVisible()
+    await page.keyboard.press("Escape")
+    await expect(page.getByRole("menu")).toHaveCount(0)
   }
   if (phoneLayout) {
     const swipe = async () => {

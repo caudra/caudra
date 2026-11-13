@@ -1,13 +1,16 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { useEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react"
 import { useVirtualizer } from "@tanstack/react-virtual"
 import { cn } from "cn"
 import { MoreHorizontalIcon, PlusIcon, RefreshCwIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { worktreeKey } from "@/center/model"
-import { worktreeFileMention, type Attachment } from "@/composer/draft"
+import type { MenuKind } from "@/center/tab-menu"
+import { worktreeFileMention } from "@/composer/draft"
 import { FileTypeIcon } from "@/components/file-icon"
-import { HOLD_FOR_MENU, useLongPress } from "@/lib/long-press"
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { HOLD_FOR_MENU } from "@/lib/long-press"
 import { undoToast } from "@/lib/toast"
 import { usePanel } from "@/router"
 import { useApp } from "@/store"
@@ -18,6 +21,11 @@ import { useAddToChat, useOpenInTab } from "./open"
 import { Action, Chevron, ChevronSpace, Indent, ON_HOVER, ROW, Section, StatusLetter, TREE_START, treeMove, useRowHeight } from "./source-control/parts"
 import { keyOf, worktreeRefOf } from "./use-worktree"
 import { copy } from "@/lib/clipboard"
+
+const MENU_NOTE = "max-w-52 text-xs font-normal text-muted-foreground"
+
+/** Keeps a press in a row's dropdown from reaching the row, whose own menu opens on a right click or a held finger. */
+const stop = (event: SyntheticEvent) => event.stopPropagation()
 
 /** A file tree drawn as a collapsible part of a panel, its actions in its header. */
 export type TreeSection = { title: string; open: boolean; toggle: () => void }
@@ -34,11 +42,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   const rowHeight = useRowHeight()
   const { sessionId } = usePanel()
   const cwd = useApp(state => sessionId ? state.sessions[sessionId]?.cwd : undefined)
-  const addAttachment = useAddToChat()
-  const addToChat = (attachment: Attachment) => {
-    addAttachment(attachment)
-    setMenu(null)
-  }
+  const addToChat = useAddToChat()
   const open = (path: string, keep = false) => openInTab.file(worktreeRefOf(worktree), path, { keep })
   const closeTabs = (from: string) => {
     const key = keyOf(worktree)
@@ -47,12 +51,8 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   const rows = useMemo(() => projectTree(children, expanded, order), [children, expanded, order])
   const decoration = useMemo(() => statusDecorations(workbench.status), [workbench.status])
   const scroll = useRef<HTMLDivElement>(null)
-  const [menu, setMenu] = useState<TreeRow | "root" | null>(null)
+  const [menu, setMenu] = useState<string | null>(null)
   const [action, setAction] = useState<ActionDialog | null>(null)
-  const press = useLongPress(target => {
-    const row = rows[Number(target.closest<HTMLElement>("[data-row]")?.dataset.row)]
-    if (row) setMenu(row)
-  })
   const virtualizer = useVirtualizer({ count: rows.length, getScrollElement: () => scroll.current, estimateSize: () => rowHeight, overscan: 8, getItemKey: index => rows[index].path })
   useEffect(() => virtualizer.measure(), [rowHeight])
   const [active, setActive] = useState<string | null>(null)
@@ -94,31 +94,66 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     })
     if (!row.expanded) void loadChildren(row.path)
   }
-  const parent = menu === "root" || menu === null ? "" : menu.kind === "directory" ? `${menu.path}/` : menu.path.slice(0, menu.path.lastIndexOf("/") + 1)
-  const mention = sessionId && cwd && menu && menu !== "root" && menu.kind !== "directory" ? worktreeFileMention(cwd, worktree.root, menu.path) : undefined
   const hasDrafts = (path: string) => Object.values(workbench.documents).some(document => (document.path === path || document.path.startsWith(`${path}/`)) && (dirty(document) || document.saving))
-  const create = (directory: boolean) => {
-    setAction({ title: directory ? "New folder" : "New file", description: `Enter a path relative to this ${section ? "folder" : "worktree"}.`, initial: parent, action: "Create", run: async path => {
-      await client.create(path, directory)
-      await workbench.settle(new Set([path]))
-      if (!directory) open(path, true)
-    } })
-    setMenu(null)
+  const create = (parent: string, directory: boolean) => setAction({ title: directory ? "New folder" : "New file", description: `Enter a path relative to this ${section ? "folder" : "worktree"}.`, initial: parent, action: "Create", run: async path => {
+    await client.create(path, directory)
+    await workbench.settle(new Set([path]))
+    if (!directory) open(path, true)
+  } })
+  const rename = (from: string) => setAction({ title: "Rename", description: "Enter a new path. Existing files are never overwritten.", initial: from, action: "Rename", run: async to => {
+    await client.rename(from, to)
+    closeTabs(from)
+    const moved = new Set([from, to])
+    await workbench.settle(moved)
+    undoToast("Renamed", () => { void client.rename(to, from).then(() => workbench.settle(moved)).catch(error => toast.error(error.message)) })
+  } })
+  const remove = (path: string) => setAction({ title: "Delete from disk?", description: `${path} will be deleted permanently. Only files and empty folders can be deleted.`, action: "Delete", destructive: true, run: async () => {
+    await client.delete(path, includeIgnored)
+    closeTabs(path)
+    await workbench.settle(new Set([path]))
+  } })
+  /** The commands for `row`, or for the tree's root when null, as a right-click menu or as the dropdown of a button. */
+  const menuItems = (row: TreeRow | null, kind: MenuKind) => {
+    const context = kind === "context"
+    const Item = context ? ContextMenuItem : DropdownMenuItem
+    const Separator = context ? ContextMenuSeparator : DropdownMenuSeparator
+    const Note = context ? ContextMenuLabel : DropdownMenuLabel
+    const parent = row === null ? "" : row.kind === "directory" ? `${row.path}/` : row.path.slice(0, row.path.lastIndexOf("/") + 1)
+    const creates = <>
+      <Item onSelect={() => create(parent, false)}>New file…</Item>
+      <Item onSelect={() => create(parent, true)}>New folder…</Item>
+    </>
+    if (row === null) return creates
+    const mention = sessionId && cwd && row.kind !== "directory" ? worktreeFileMention(cwd, worktree.root, row.path) : undefined
+    const drafts = hasDrafts(row.path)
+    return <>
+      {creates}
+      <Separator />
+      {mention !== undefined && <Item disabled={!mention} onSelect={() => { if (mention) addToChat(mention) }}>Add to chat</Item>}
+      <Item onSelect={() => copy(row.path, "Path")}>Copy path</Item>
+      <Separator />
+      <Item disabled={drafts} onSelect={() => rename(row.path)}>Rename…</Item>
+      <Item variant="destructive" disabled={drafts} onSelect={() => remove(row.path)}>Delete…</Item>
+      {mention === null && <Note className={MENU_NOTE}>Add to chat works only for files in the session's directory.</Note>}
+      {drafts && <Note className={MENU_NOTE}>Save or close unsaved tabs before renaming or deleting.</Note>}
+    </>
   }
-  const newEntry = <Action label="New file or folder" onClick={() => setMenu("root")}><PlusIcon /></Action>
+  const newEntry = <DropdownMenu>
+    <DropdownMenuTrigger asChild><Action label="New file or folder"><PlusIcon /></Action></DropdownMenuTrigger>
+    <DropdownMenuContent align="end" className="w-52">{menuItems(null, "dropdown")}</DropdownMenuContent>
+  </DropdownMenu>
   const body = <>
     {section && workbench.error && <p role="alert" className="wb-error">{workbench.error}</p>}
     <div ref={scroll} className="min-h-0 flex-1 overflow-auto overscroll-contain" aria-label="File tree">
       {!children[""] && <p className="wb-empty">Loading files…</p>}
       {children[""] && rows.length === 0 && <p className="wb-empty">No files in this folder.</p>}
-      <div {...press} role="tree" aria-label={section ? `${section.title} files` : "Worktree files"} tabIndex={activeShown || rows.length === 0 ? undefined : 0} onFocus={event => { if (event.target === event.currentTarget) focusRow(activeIndex) }}
+      <div role="tree" aria-label={section ? `${section.title} files` : "Worktree files"} tabIndex={activeShown || rows.length === 0 ? undefined : 0} onFocus={event => { if (event.target === event.currentTarget) focusRow(activeIndex) }}
         className={HOLD_FOR_MENU} style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
         {virtualItems.map(item => {
           const row = rows[item.index]
           const status = decoration.get(row.path)
-          return <div key={row.path} role="none"
-            className={cn(ROW, "absolute left-0 w-full has-[[aria-current]]:bg-accent/50")} style={{ top: item.start, height: rowHeight }}
-            onContextMenu={event => { event.preventDefault(); setMenu(row) }}>
+          return <ContextMenu key={row.path}><ContextMenuTrigger asChild><div role="none"
+            className={cn(ROW, "absolute left-0 w-full has-[[aria-current]]:bg-accent/50")} style={{ top: item.start, height: rowHeight }}>
             <Indent depth={row.depth} start={TREE_START} />
             <button role="treeitem" aria-level={row.depth + 1} aria-expanded={row.kind === "directory" ? row.expanded : undefined}
               tabIndex={item.index === activeIndex ? 0 : -1} aria-current={row.path === current ? "true" : undefined}
@@ -130,47 +165,26 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
                 if (move !== null) { event.preventDefault(); focusRow(move) }
                 else if (event.key === "ArrowRight" && row.kind === "directory") { event.preventDefault(); if (row.expanded) focusRow(item.index + 1); else toggle(row) }
                 else if (event.key === "ArrowLeft" && row.expanded) { event.preventDefault(); toggle(row) }
-                else if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) { event.preventDefault(); setMenu(row) }
+                else if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) { event.preventDefault(); setMenu(row.path) }
               }} data-row={item.index}>
               {row.kind === "directory" ? <Chevron open={row.expanded} /> : <ChevronSpace />}
               <FileTypeIcon path={row.path} folder={row.kind === "directory"} open={row.expanded} />
               <span className="truncate">{row.label}{row.symlink && <span className="text-muted-foreground"> ↗</span>}</span>
               {status && <span className="ml-auto flex" aria-label={`Git status ${status}`}><StatusLetter status={status} /></span>}
             </button>
-            <span className={ON_HOVER}><Action label={`Actions for ${row.path}`} tabIndex={-1} onClick={() => setMenu(row)}><MoreHorizontalIcon /></Action></span>
-          </div>
+            <span className={cn(ON_HOVER, "has-data-[state=open]:opacity-100")}>
+              <DropdownMenu open={menu === row.path} onOpenChange={open => setMenu(open ? row.path : null)}>
+                <DropdownMenuTrigger asChild><Action label={`Actions for ${row.path}`} tabIndex={-1}><MoreHorizontalIcon /></Action></DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-52" onContextMenu={stop} onPointerDown={stop}>{menuItems(row, "dropdown")}</DropdownMenuContent>
+              </DropdownMenu>
+            </span>
+          </div></ContextMenuTrigger>
+            <ContextMenuContent className="w-52">{menuItems(row, "context")}</ContextMenuContent>
+          </ContextMenu>
         })}
       </div>
       {Object.values(children).some(tree => tree.truncated) && <p className="wb-empty">Some folders have more than 10,000 entries. Use quick open to find a file.</p>}
     </div>
-    {menu && <div className="shrink-0 border-t bg-muted p-2" aria-label="File actions">
-      <div className="flex items-center justify-between"><span className="truncate px-2 text-xs font-medium">{menu === "root" ? section?.title ?? "Worktree" : menu.path}</span><button className="wb-action" onClick={() => setMenu(null)}>Close</button></div>
-      <div className="flex flex-wrap">
-        <button className="wb-action" onClick={() => create(false)}>New file</button><button className="wb-action" onClick={() => create(true)}>New folder</button>
-        {menu !== "root" && <>
-          {mention !== undefined && <button className="wb-action" disabled={!mention} onClick={() => { if (mention) addToChat(mention) }}>Add to chat</button>}
-          <button className="wb-action" onClick={() => { copy(menu.path, "Path"); setMenu(null) }}>Copy path</button>
-          <button className="wb-action" disabled={hasDrafts(menu.path)} onClick={() => {
-            const from = menu.path
-            setAction({ title: "Rename", description: "Enter a new path. Existing files are never overwritten.", initial: from, action: "Rename", run: async to => {
-              await client.rename(from, to)
-              closeTabs(from)
-              const moved = new Set([from, to])
-              await workbench.settle(moved)
-              undoToast("Renamed", () => { void client.rename(to, from).then(() => workbench.settle(moved)).catch(error => toast.error(error.message)) })
-            } })
-            setMenu(null)
-          }}>Rename</button>
-          <button className="wb-action text-destructive" disabled={hasDrafts(menu.path)} onClick={() => {
-            const path = menu.path
-            setAction({ title: "Delete from disk?", description: `${path} will be deleted permanently. Only files and empty folders can be deleted.`, action: "Delete", destructive: true, run: async () => { await client.delete(path, includeIgnored); closeTabs(path); await workbench.settle(new Set([path])) } })
-            setMenu(null)
-          }}>Delete</button>
-          {mention === null && <p className="px-2 text-xs text-muted-foreground">Add to chat works only for files in the session's directory.</p>}
-          {hasDrafts(menu.path) && <p className="px-2 text-xs text-muted-foreground">Save or close unsaved tabs before renaming or deleting.</p>}
-        </>}
-      </div>
-    </div>}
     {action && <WorkbenchDialog action={action} close={() => setAction(null)} />}
   </>
   if (section) return <Section {...section} className="flex-1" actions={<>
