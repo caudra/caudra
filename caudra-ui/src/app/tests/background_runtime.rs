@@ -31,7 +31,8 @@ use caudra_agent::types::{AutopilotEvent, BACKGROUND_EVENT_RUN_ID, HOST_EVENT_RU
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
     AgentConfig, AgentEvent, AgentInput, DoneReason, Envelope, GoalHandle, PromptAdmission,
-    QueueItemId, SessionMailbox, SubagentHistoryStore, SubagentInfo, TaskCard, TaskProvenance,
+    QueueDelivery, QueueItemId, SessionMailbox, SubagentHistoryStore, SubagentInfo, TaskCard,
+    TaskProvenance,
 };
 use caudra_agent::{BatchToolStatus, SubagentActivity, ToolDoneEvent, ToolOutput};
 use caudra_automation::event::StartedBy;
@@ -2296,6 +2297,67 @@ fn a_fork_at_an_item_the_session_ran_carries_it() {
             forked.session.messages().last().map(|item| item.id),
             Some(reply)
         );
+    }));
+}
+
+const RUNNING: &str = "Write the migration first.";
+const WAITING: &str = "A prompt queued for the session's next turn.";
+const STARTED_PROMPT_BATCHED: &str =
+    "a prompt the tab started runs alone, ahead of the prompts waiting for the next turn";
+const BOTH_UNQUEUED: &str = "the session must hold both prompts before the running run ends";
+
+/// The texts of the prompts `request` carries.
+fn prompted(request: &Request) -> Vec<&str> {
+    request
+        .messages
+        .iter()
+        .filter_map(Message::first_text_content)
+        .filter(|text| [PARENT, WAITING].contains(text))
+        .collect()
+}
+
+#[test]
+fn a_prompt_the_tab_started_never_joins_the_prompts_waiting() {
+    smol::block_on(bounded(async {
+        let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, |_| {});
+        let SubmitOutcome::Started(actions) = app.submit_prompt(message(RUNNING)) else {
+            panic!("parent prompt was not admitted");
+        };
+        enqueue(&app, &handles, actions);
+        let running = requests.recv_async().await.unwrap();
+        app.queue.set_delivery(QueueDelivery::TogetherNextTurn);
+        assert!(app.queue_and_notify(message(WAITING)));
+        let started = Box::new(app.build_agent_input(&message(PARENT)));
+        enqueue(&app, &handles, vec![Action::SendMessage(started)]);
+        let held = runtime_queue(&handles);
+        assert!(
+            copy_holds(app.runtime_in_process, || {
+                held.sender().len() == 2
+                    && held.sender().delivery() == QueueDelivery::TogetherNextTurn
+            })
+            .await,
+            "{BOTH_UNQUEUED}"
+        );
+
+        running.reply.send(final_response()).unwrap();
+        let run_id = app.run_id;
+        finish(&mut app, &handles, run_id).await;
+        let started = requests.recv_async().await.unwrap();
+        assert_eq!(prompted(&started), [PARENT], "{STARTED_PROMPT_BATCHED}");
+        started.reply.send(final_response()).unwrap();
+        read_until(&mut app, &handles, |envelope| {
+            at_top_level(envelope) && matches!(envelope.event, AgentEvent::Done { .. })
+        })
+        .await;
+        let_next_turn_go(&handles).await;
+        let waiting = requests.recv_async().await.unwrap();
+        assert_eq!(
+            prompted(&waiting),
+            [PARENT, WAITING],
+            "{STARTED_PROMPT_BATCHED}"
+        );
+        waiting.reply.send(final_response()).unwrap();
+        drain_main(&mut app, &handles).await;
     }));
 }
 

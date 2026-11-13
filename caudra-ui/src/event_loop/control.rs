@@ -2070,6 +2070,7 @@ mod tests {
     const NO_REPLACEMENT: &str = "expected a replacement session";
     const VACATED_ROOT: &str = "/projects/removed";
     const NO_REASONING_SENT: &str = "the prompted run never reached the provider";
+    const PROMPT_SHOWN_ONCE: &str = "a prompt the tab sends shows once in its chat";
     const IDLE_SWITCH_REACHED_RUN: &str = "a main switch made while idle reached the next run";
     const NO_RUN_STARTED: &str = "the tab's runtime never started the run";
     const PLAN_FILE: &str = "plan.md";
@@ -2615,6 +2616,42 @@ mod tests {
         runtime
             .control(|reply| SessionCommand::SendInput { input, reply }, ctx)
             .unwrap();
+    }
+
+    #[test]
+    fn a_prompt_the_tab_sends_shows_once_in_its_chat() {
+        let (mut runtime, ctx, sent) = reasoning_runtime(false);
+        runtime.app.status = Status::Idle;
+        runtime.handle_native_input(Msg::Paste(LOCAL_PROMPT.into()));
+        let actions = runtime.handle_native_input(Msg::Key(key(KeyCode::Enter)));
+        let Some(Action::SendMessage(input)) = actions.into_iter().next() else {
+            panic!("{EXPECTED_MESSAGE}");
+        };
+        let (reply, answer) = ControlReply::channel();
+        runtime.apply_own_command(SessionCommand::SendInput { input, reply }, &ctx);
+        answer.recv_timeout(REPLY_DEADLINE).unwrap().unwrap();
+        sent.recv_timeout(REPLY_DEADLINE).expect(NO_REASONING_SENT);
+        loop {
+            let envelope = runtime
+                .handles
+                .agent_rx
+                .recv_timeout(REPLY_DEADLINE)
+                .unwrap();
+            let drained = envelope.run_id == runtime.app.run_id
+                && matches!(envelope.event, AgentEvent::QueueDrained);
+            runtime.handle_agent(Box::new(envelope));
+            if drained {
+                break;
+            }
+        }
+
+        let chat = &runtime.app.chats[0];
+        let shown = (0..chat.message_count())
+            .filter_map(|index| chat.message_at(index))
+            .filter(|message| message.text == LOCAL_PROMPT)
+            .count();
+        assert_eq!(shown, 1, "{PROMPT_SHOWN_ONCE}");
+        runtime.handles.cancel();
     }
 
     #[test]
