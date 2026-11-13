@@ -74,6 +74,7 @@ LANGUAGES = {
     "mm": "objc",
     "kts": "kotlin",
     "tla": "tlaplus",
+    "astro": "astro",
 }
 FILENAMES = {
     "BUILD": "bzl",

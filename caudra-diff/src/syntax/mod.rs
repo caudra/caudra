@@ -135,6 +135,9 @@ mod tests {
     #[test_case(Grammar::Tsx, "const a = <Box title=\"old\" />;\n", "const a = <Box title=\"new\" />;\n", &["old"], &["new"]; "tsx")]
     #[test_case(Grammar::Language(Language::JavaScript), "const a = <Box title=\"old\" />;\n", "const a = <Box title=\"new\" />;\n", &["old"], &["new"]; "jsx in javascript")]
     #[test_case(Grammar::Language(Language::Python), "\"\"\"A long documentation string with an old word.\"\"\"\n", "\"\"\"A long documentation string with an updated word.\"\"\"\n", &["old"], &["updated"]; "docstring word")]
+    #[test_case(Grammar::Astro, "<a href=\"/docs\" title=\"old\">Docs</a>\n", "<a href=\"/docs\" title=\"new\">Docs</a>\n", &["old"], &["new"]; "astro attribute")]
+    #[test_case(Grammar::Astro, "---\nconst title = \"old\";\n---\n<h1>{title}</h1>\n", "---\nconst title = \"new\";\n---\n<h1>{title}</h1>\n", &["old"], &["new"]; "astro frontmatter word")]
+    #[test_case(Grammar::Astro, "<h1>{format(title)}</h1>\n", "<h1>{shout(title)}</h1>\n", &["format"], &["shout"]; "astro expression word")]
     fn marks_only_edits(grammar: Grammar, before: &str, after: &str, old: &[&str], new: &[&str]) {
         let diff = syntax(grammar, before, after);
         assert_eq!(changed(&diff, false), old, "{CHANGED}: {diff:?}");

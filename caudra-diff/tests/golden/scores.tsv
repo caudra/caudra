@@ -1,4 +1,7 @@
 case	score
+astro/attribute.astro	0
+astro/expression.astro	12
+astro/frontmatter_word.astro	0
 bash/rename.sh	0
 bash/reorder_functions.sh	2
 c/argument.c	0
