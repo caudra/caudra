@@ -308,6 +308,8 @@ struct State {
     sequence: u64,
     jobs: BTreeMap<String, smol::Task<()>>,
     admitting: HashSet<String>,
+    /// Interrupted tasks a reopened session restarts that are not admitted yet.
+    restarting: usize,
     stop_jobs: HashMap<CaudraId, smol::Task<()>>,
     stop_running: HashSet<CaudraId>,
     cancels: BTreeMap<String, CancelTrigger>,
@@ -327,6 +329,8 @@ struct State {
     /// once the session reopens, rather than cancelled.
     interrupting: bool,
     failure: Option<String>,
+    /// How many failures were recorded, so a stop tells one it met from the one it found.
+    failures: u64,
     /// Settled tasks whose terminal save has yet to commit, by invocation.
     /// Their resident records stay active until it does.
     terminals: HashMap<String, Terminal>,
@@ -352,6 +356,14 @@ struct State {
     save_checked: Option<flume::Sender<()>>,
     #[cfg(test)]
     transcript_max_stored: Option<usize>,
+}
+
+impl State {
+    /// Stops the runtime for good with `error`.
+    fn fail(&mut self, error: String) {
+        self.failure = Some(error);
+        self.failures += 1;
+    }
 }
 
 struct HeldCheckpoint {
@@ -423,6 +435,17 @@ impl Drop for DriverGuard {
         state.guidance.remove(&self.invocation);
         drop(state);
         self.tasks.0.changed.notify(usize::MAX);
+    }
+}
+
+/// Counts a restart as the runtime's work from the moment it is asked for until it is admitted
+/// or refused, or a restarted `code` run reports.
+pub(crate) struct RestartHold(BackgroundTasks);
+
+impl Drop for RestartHold {
+    fn drop(&mut self) {
+        self.0.lock().restarting -= 1;
+        self.0.0.changed.notify(usize::MAX);
     }
 }
 
@@ -851,6 +874,7 @@ impl BackgroundTasks {
                 ),
                 jobs: BTreeMap::new(),
                 admitting: HashSet::new(),
+                restarting: 0,
                 stop_jobs: HashMap::new(),
                 stop_running: HashSet::new(),
                 cancels: BTreeMap::new(),
@@ -865,6 +889,7 @@ impl BackgroundTasks {
                 shutdown: false,
                 interrupting: false,
                 failure: None,
+                failures: 0,
                 terminals: HashMap::new(),
                 checkpoints: HashMap::new(),
                 transcript_saves: HashMap::new(),
@@ -1655,7 +1680,7 @@ impl BackgroundTasks {
     /// Stops this runtime for good with `error`, as a failed save does.
     #[cfg(debug_assertions)]
     pub fn fail_for_test(&self, error: &str) {
-        self.lock().failure = Some(error.into());
+        self.lock().fail(error.into());
     }
 
     /// Admits background task `id`, whose requests go to `provider`, and settles its launch as
@@ -1762,10 +1787,34 @@ impl BackgroundTasks {
         result
     }
 
+    /// Stops the tasks of a runtime that already failed, as [`Self::stop`] does. Only a failure
+    /// recorded while it stopped fails it: the one it found is no failed stop.
+    pub(crate) async fn stop_after_failure(&self) -> Result<(), String> {
+        let failures = self.lock().failures;
+        let stopped = self.stop().await;
+        if self.lock().failures == failures {
+            Ok(())
+        } else {
+            stopped
+        }
+    }
+
     /// Holds every stop until the guard is dropped.
     #[cfg(test)]
     pub(crate) async fn hold_stops(&self) -> AsyncMutexGuard<'_, ()> {
         self.0.drain_gate.lock().await
+    }
+
+    /// Holds every admission until the guard is dropped.
+    #[cfg(test)]
+    pub(crate) async fn hold_admissions(&self) -> MutexGuardArc<()> {
+        self.0.gate.lock_arc().await
+    }
+
+    /// Whether a stop began and has not settled.
+    #[cfg(test)]
+    pub(crate) fn stopping(&self) -> bool {
+        self.lock().pending_stops > 0
     }
 
     async fn stop_owned(&self) -> Result<(), String> {
@@ -1807,7 +1856,7 @@ impl BackgroundTasks {
                             "shutdown left a task's stop unsaved; the next start continues it"
                         );
                     }
-                    Err(error) => self.lock().failure = Some(error.into()),
+                    Err(error) => self.lock().fail(error.into()),
                 }
             }
         }
@@ -3012,6 +3061,12 @@ impl BackgroundTasks {
         .await
     }
 
+    /// Holds the runtime's work open for a restart that admits its task later.
+    pub(crate) fn hold_restart(&self) -> RestartHold {
+        self.lock().restarting += 1;
+        RestartHold(self.clone())
+    }
+
     /// Picks a task the previous process left interrupted back up in the
     /// background, from the transcript it saved, with `prompt` as its next
     /// turn. A foreground task resumes in the background too: whoever waited
@@ -3560,7 +3615,7 @@ impl BackgroundTasks {
                 };
                 if let Err(error) = result {
                     let mut state = tasks.lock();
-                    state.failure = Some(error.clone());
+                    state.fail(error.clone());
                     state.open = false;
                     if let Some(record) = state.records.get_mut(&driver_id) {
                         record.state = "interrupted".into();
@@ -5846,7 +5901,7 @@ mod tests {
                 fixture.tasks.reminder_snapshot().health,
                 RuntimeHealth::Stopping
             );
-            fixture.tasks.lock().failure = Some(HOST_STATE.into());
+            fixture.tasks.lock().fail(HOST_STATE.into());
             assert_eq!(
                 fixture.tasks.reminder_snapshot().health,
                 RuntimeHealth::Unavailable
@@ -9484,6 +9539,26 @@ mod tests {
             assert!(!fixture.ctx.subagent_history.is_active(&fixture.task_id()));
             drop(transition);
             fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    /// A restart counts as the runtime's work from the moment it is asked for, so a move into
+    /// plan cannot be adopted before the task it restarts is admitted, and its end is told.
+    #[test]
+    fn a_restart_holds_work_open_until_it_is_admitted() {
+        const RESTART_UNHELD: &str =
+            "a restart must count as work until it is admitted, and wake whoever waits on it";
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let hold = fixture.tasks.hold_restart();
+            let held = fixture.tasks.work().active;
+            let changed = fixture.tasks.listen();
+            drop(hold);
+            let told = poll_once(changed).await.is_some();
+            let after = fixture.tasks.work().active;
+            fixture.tasks.shutdown().await.unwrap();
+
+            assert_eq!((held, told, after), (true, true, false), "{RESTART_UNHELD}");
         });
     }
 

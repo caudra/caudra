@@ -5,7 +5,10 @@ use super::{BackgroundTasks, deliverable, eligible, wakes_held};
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SessionWork {
     pub running: bool,
-    pub settling: bool,
+    /// Admissions, drivers, stops and claims under way, and running shell commands.
+    pub active: bool,
+    /// Results that wait to be delivered.
+    pub undelivered: bool,
     pub unavailable: bool,
 }
 
@@ -27,13 +30,14 @@ impl SessionWork {
     pub fn with(self, other: Self) -> Self {
         Self {
             running: self.running || other.running,
-            settling: self.settling || other.settling,
+            active: self.active || other.active,
+            undelivered: self.undelivered || other.undelivered,
             unavailable: self.unavailable || other.unavailable,
         }
     }
 
     pub fn pending(&self) -> bool {
-        self.running || self.settling || self.unavailable
+        self.running || self.active || self.undelivered || self.unavailable
     }
 }
 
@@ -74,17 +78,18 @@ impl BackgroundTasks {
         let state = self.lock();
         SessionWork {
             running: state.records.values().any(|record| record.active()),
-            settling: !state.admitting.is_empty()
+            active: !state.admitting.is_empty()
+                || state.restarting > 0
                 || !state.drivers.is_empty()
                 || state.pending_stops > 0
                 || !state.claims.is_empty()
-                || self.0.shells.pending()
-                || (state.open
-                    && state.records.values().any(|record| {
-                        eligible(record, state.generation)
-                            && !wakes_held(&state, &record.owner)
-                            && record.events.iter().any(|event| deliverable(record, event))
-                    })),
+                || self.0.shells.pending(),
+            undelivered: state.open
+                && state.records.values().any(|record| {
+                    eligible(record, state.generation)
+                        && !wakes_held(&state, &record.owner)
+                        && record.events.iter().any(|event| deliverable(record, event))
+                }),
             unavailable: state.failure.is_some(),
         }
     }
@@ -95,20 +100,23 @@ mod tests {
     use super::SessionWork;
     use test_case::test_case;
 
-    #[test_case(false, false, false, false; "idle")]
-    #[test_case(true, false, false, true; "running")]
-    #[test_case(false, true, false, true; "delivery")]
-    #[test_case(false, false, true, true; "unavailable")]
+    #[test_case(false, false, false, false, false; "idle")]
+    #[test_case(true, false, false, false, true; "running")]
+    #[test_case(false, true, false, false, true; "active")]
+    #[test_case(false, false, true, false, true; "delivery")]
+    #[test_case(false, false, false, true, true; "unavailable")]
     fn readiness_requires_settled_work(
         running: bool,
-        settling: bool,
+        active: bool,
+        undelivered: bool,
         unavailable: bool,
         pending: bool,
     ) {
         assert_eq!(
             SessionWork {
                 running,
-                settling,
+                active,
+                undelivered,
                 unavailable
             }
             .pending(),

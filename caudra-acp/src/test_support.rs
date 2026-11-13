@@ -1049,6 +1049,7 @@ impl AgentQueue {
                     event: AgentEvent::QueueItemRemoved {
                         id: removal.id,
                         message_id: removal.message_id,
+                        failure: None,
                     },
                     run_id: HOST_EVENT_RUN_ID,
                     subagent: None,

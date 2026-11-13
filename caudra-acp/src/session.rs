@@ -1196,9 +1196,15 @@ impl EventPump {
                     }
                     continue;
                 }
-                AgentEvent::QueueItemRemoved { message_id, .. } => {
+                AgentEvent::QueueItemRemoved {
+                    message_id,
+                    failure,
+                    ..
+                } => {
                     if let Some(message_id) = message_id {
-                        locked(&pending).turns.withdrawn(message_id, &outbound);
+                        locked(&pending)
+                            .turns
+                            .withdrawn(message_id, failure.as_deref(), &outbound);
                     }
                     source.announce_queue(&outbound, &sid, QueueReach::Everyone);
                     continue;

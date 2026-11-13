@@ -563,7 +563,10 @@ mod tests {
     use crate::asks::CLIENT_PLAN_CHOICE;
     use crate::commands::COMPACT_COMMAND;
     use crate::dispatch::INITIALIZE;
-    use crate::errors::{DATA_KIND, PLAN_CHOICE_KIND, PLAN_CHOICE_NEEDED, SESSION_ENDED};
+    use crate::errors::{
+        DATA_DETAILS, DATA_KIND, PLAN_CHOICE_KIND, PLAN_CHOICE_NEEDED, SESSION_ENDED,
+        STOP_FAILED_KIND,
+    };
     use crate::outbound::ConnectionId;
     use crate::server::{Hosting, Incoming};
     use crate::test_support::{
@@ -965,6 +968,36 @@ mod tests {
         }
         let still_owed: &[i64] = if removed { &[PROMPT_ID] } else { &[] };
         assert_eq!(owed_prompts(&test), still_owed);
+    }
+
+    /// A Plan prompt the session took, whose start could not stop the work running outside
+    /// Plan, is answered with why as `stopFailed`.
+    #[test]
+    fn a_failed_plan_stop_answers_the_prompt_stop_failed() {
+        const STOP_FAILURE: &str = "the workflow runtime is unavailable";
+        let (mut test, inputs, events) = running();
+        let sid = test.sid.clone();
+        test.server
+            .handle_message(queued(SECOND_PROMPT_ID, &sid, FIRST, DELIVERY_QUEUE));
+        assert_eq!(test.awaited_message()["method"], QUEUE_CHANGED);
+        let taken = &inputs.queue.entries()[0];
+
+        events
+            .send(run_event(
+                HOST_EVENT_RUN_ID,
+                AgentEvent::QueueItemRemoved {
+                    id: taken.id,
+                    message_id: taken.message_id,
+                    failure: Some(STOP_FAILURE.into()),
+                },
+            ))
+            .unwrap();
+
+        let frames = until_answered(&test, &[SECOND_PROMPT_ID]);
+        let error = &answer(&frames, SECOND_PROMPT_ID)["error"];
+        assert_eq!(error["data"][DATA_KIND], STOP_FAILED_KIND, "{error}");
+        assert_eq!(error["data"][DATA_DETAILS], STOP_FAILURE, "{error}");
+        assert_eq!(owed_prompts(&test), [PROMPT_ID]);
     }
 
     /// An interrupt stops the running turn, which answers its prompt, and

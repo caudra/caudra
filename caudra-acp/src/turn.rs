@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 
 use crate::errors::{
     PROMPT_ACTIVE, control_error, invalid_request, invalid_target, plan_choice_needed,
-    session_ended,
+    session_ended, stop_failed,
 };
 use crate::outbound::{Caller, ConnectionId, Outbound};
 use crate::translate::{META_NAMESPACE, TurnSpend};
@@ -543,18 +543,22 @@ impl Turns {
         }
     }
 
-    /// Answers `cancelled` the prompt that left the queue untaken under
-    /// `message_id`, whatever took it out: a client, a cancel, or a
-    /// controller leaving.
-    pub(crate) fn withdrawn(&mut self, message_id: CaudraId, outbound: &Outbound) {
+    /// Answers the prompt that left the queue untaken under `message_id`: `cancelled`,
+    /// whatever took it out (a client, a cancel, or a controller leaving), or with why its
+    /// start ran nothing, as `failure` says.
+    pub(crate) fn withdrawn(
+        &mut self,
+        message_id: CaudraId,
+        failure: Option<&str>,
+        outbound: &Outbound,
+    ) {
         if let Some(index) = self
             .prompts
             .iter()
             .position(|prompt| prompt.run.is_none() && prompt.group == message_id)
         {
-            self.prompts
-                .remove(index)
-                .answer(outbound, &Ok(StopReason::Cancelled));
+            let end = failure.map_or(Ok(StopReason::Cancelled), |reason| Err(stop_failed(reason)));
+            self.prompts.remove(index).answer(outbound, &end);
         }
     }
 

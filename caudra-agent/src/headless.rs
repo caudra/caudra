@@ -77,7 +77,7 @@ use crate::automation::handle::AutomationHandle;
 use crate::automation::http::HttpClient;
 use crate::automation::manager::RuntimeDeps as AutomationDeps;
 use crate::autopilot::{AutopilotHandle, DecisionOutcome, EngagementSpend, autopilot_caveats};
-use crate::background::{BackgroundTasks, BackgroundTransition};
+use crate::background::{BackgroundTasks, BackgroundTransition, SessionWork};
 use crate::cancel::{CancelMap, CancelToken};
 use crate::code::CodeSession;
 use crate::code::resume::{self as interrupted_code, CodeResume};
@@ -2622,6 +2622,9 @@ struct InteractiveModeRoute {
     turn: Mutex<()>,
     /// A mode change a run is still finishing under, adopted once it ends.
     adoption: StdMutex<Option<ModeAdoption>>,
+    /// Notified by each selection and adoption, so a move into plan that waits on the
+    /// session's work is weighed again.
+    changed: Event,
 }
 
 struct ModeAdoption {
@@ -2631,14 +2634,39 @@ struct ModeAdoption {
 }
 
 impl InteractiveModeRoute {
+    /// The route of a session that opens with `selected` chosen while `in_force` runs, which
+    /// leaves a selection the session has yet to adopt pending.
+    fn new(policy: AdoptionPolicy, selected: Option<AgentMode>, in_force: &AgentMode) -> Self {
+        let adoption = selected
+            .as_ref()
+            .filter(|selected| *selected != in_force)
+            .map(|_| ModeAdoption {
+                permission_mode: None,
+                applied_planning: in_force.is_planning(),
+            });
+        Self {
+            policy,
+            mode: ArcSwapOption::from_pointee(selected),
+            adoption: StdMutex::new(adoption),
+            ..Self::default()
+        }
+    }
+
     fn adoption(&self) -> MutexGuard<'_, Option<ModeAdoption>> {
         self.adoption.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Selects `mode` for the next run and leaves its adoption pending. Changes
-    /// that pile up before one is adopted keep the mode the session last applied.
-    fn select(&self, mode: AgentMode, permission_mode: Option<PermissionMode>) {
-        let previous = self.mode.swap(Some(Arc::new(mode)));
+    /// that pile up before one is adopted keep the mode the session last applied: `in_force` in
+    /// a session that adopts at once. Says whether that session's selection changed, weighed
+    /// against the mode in force before anything was selected.
+    fn select(
+        &self,
+        mode: AgentMode,
+        permission_mode: Option<PermissionMode>,
+        in_force: &AgentMode,
+    ) -> bool {
+        let previous = self.mode.swap(Some(Arc::new(mode.clone())));
         let mut adoption = self.adoption();
         let (applied_planning, permission_mode) = match adoption.take() {
             Some(pending) => (
@@ -2646,7 +2674,12 @@ impl InteractiveModeRoute {
                 permission_mode.or(pending.permission_mode),
             ),
             None => (
-                previous.is_some_and(|mode| mode.is_planning()),
+                match self.policy {
+                    AdoptionPolicy::Immediate => in_force.is_planning(),
+                    AdoptionPolicy::Deferred => {
+                        previous.as_deref().is_some_and(AgentMode::is_planning)
+                    }
+                },
                 permission_mode,
             ),
         };
@@ -2654,34 +2687,59 @@ impl InteractiveModeRoute {
             permission_mode,
             applied_planning,
         });
+        drop(adoption);
+        self.changed.notify(usize::MAX);
+        self.policy == AdoptionPolicy::Immediate && previous.as_deref().unwrap_or(in_force) != &mode
     }
 
-    /// Adopts a pending mode change between runs, with both locks held, calling off the runs
-    /// owed since as [`Self::policy`] says. Only a move into plan calls off the work build mode
-    /// admitted, as `work` says; then the new permission mode takes over, and every controller
-    /// hears of it.
+    fn planning(&self) -> bool {
+        self.mode
+            .load()
+            .as_deref()
+            .is_some_and(AgentMode::is_planning)
+    }
+
+    /// Whether a move into plan waits to be adopted while the mode in force does not plan.
+    fn plan_pending(&self) -> bool {
+        self.policy == AdoptionPolicy::Immediate
+            && self.planning()
+            && self
+                .adoption()
+                .as_ref()
+                .is_some_and(|adoption| !adoption.applied_planning)
+    }
+
+    /// Adopts a pending mode change between runs, with both locks held. Only a move into plan
+    /// calls off the work build mode admitted, as `work` says; then the new mode is in force,
+    /// as [`Self::put_in_force`] puts it.
     async fn adopt(
         &self,
-        cancels: &RunCancels,
         permissions: &PermissionManager,
         work: &SessionRuntimes,
         events: &flume::WeakSender<Envelope>,
+        in_force: &ArcSwap<AgentMode>,
     ) -> Result<(), String> {
         let Some(adoption) = self.adoption().take() else {
             return Ok(());
         };
-        if self.policy == AdoptionPolicy::Immediate {
-            cancels.bump_epoch();
-        }
-        let planning = self
-            .mode
-            .load()
-            .as_deref()
-            .is_some_and(AgentMode::is_planning);
-        if planning && !adoption.applied_planning {
+        if self.planning() && !adoption.applied_planning {
             work.enter_plan().await?;
         }
-        if let Some(permission_mode) = adoption.permission_mode {
+        self.put_in_force(Some(adoption), permissions, events, in_force);
+        Ok(())
+    }
+
+    /// Puts the selection in force once whatever its adoption stops has stopped: its
+    /// permission mode takes over, every controller hears of it, and a session that adopts at
+    /// once publishes the mode it runs in now.
+    fn put_in_force(
+        &self,
+        adoption: Option<ModeAdoption>,
+        permissions: &PermissionManager,
+        events: &flume::WeakSender<Envelope>,
+        in_force: &ArcSwap<AgentMode>,
+    ) {
+        if let Some(permission_mode) = adoption.and_then(|adoption| adoption.permission_mode) {
             let before = permissions.mode();
             permissions.set_session_mode(Some(permission_mode));
             let mode = permissions.mode();
@@ -2689,7 +2747,12 @@ impl InteractiveModeRoute {
                 announce_host(events, SessionStateChange::PermissionMode { mode });
             }
         }
-        Ok(())
+        if self.policy == AdoptionPolicy::Immediate
+            && let Some(mode) = self.mode.load_full()
+        {
+            in_force.store(mode);
+        }
+        self.changed.notify(usize::MAX);
     }
 }
 
@@ -2700,32 +2763,145 @@ struct ModeSelector {
     cancels: Arc<RunCancels>,
     permissions: Arc<PermissionManager>,
     work: SessionRuntimes,
+    background: Option<BackgroundTasks>,
+    subagents: Arc<CancelMap<String>>,
+    queue: SessionQueue,
+    in_force: Arc<ArcSwap<AgentMode>>,
+    latch: Arc<StopLatch>,
+    store: Weak<Mutex<Option<SessionStore>>>,
 }
 
 impl ModeSelector {
+    /// A session that adopts at once calls off the runs owed since a selection that changed
+    /// its mode, adopts a move into plan only once the work outside plan finished, and saves
+    /// the modes it adopts when they changed, as the run loop does.
     async fn select(
         self,
         mode: AgentMode,
         permission_mode: Option<PermissionMode>,
     ) -> Result<(), String> {
         let route = &self.news.route;
-        let _admission = route.admission.lock().await;
+        let admission = route.admission.lock().await;
+        let kept = self.kept();
         let before = self.news.selection();
-        route.select(mode, permission_mode);
+        if route.select(mode, permission_mode, &self.in_force.load()) {
+            self.cancels.bump_epoch();
+        }
         self.news.announce_change(&before);
         if self.cancels.current().is_some() {
             return Ok(());
         }
-        let _turn = route.turn.lock().await;
-        route
+        let workflow = self.work.workflow();
+        // Whether results waiting on a wake are held is the loop's to know: counting them
+        // here only leaves the adoption to the loop, which weighs it at once.
+        let work = WorkTest {
+            background: self.background.as_ref(),
+            workflow: workflow.as_ref(),
+            subagents: &self.subagents,
+            wakes_deliver: true,
+        };
+        if route.plan_pending() && work.holds_adoption(&self.queue, &self.latch) {
+            return Ok(());
+        }
+        let turn = route.turn.lock().await;
+        let adopted = route
             .adopt(
-                &self.cancels,
                 &self.permissions,
                 &self.work,
                 &self.news.events,
+                &self.in_force,
             )
-            .await
+            .await;
+        drop((turn, admission));
+        if route.policy == AdoptionPolicy::Immediate
+            && self.kept() != kept
+            && let Some(store) = self.store.upgrade()
+        {
+            save_mode_in_force(&store, &self.news.events).await;
+        }
+        adopted
     }
+
+    /// What a save keeps of the session's modes: the selection, else the mode in force, the
+    /// mode in force, and the permission mode.
+    fn kept(&self) -> (Arc<AgentMode>, Arc<AgentMode>, Option<PermissionMode>) {
+        let in_force = self.in_force.load_full();
+        let selected = self
+            .news
+            .route
+            .mode
+            .load_full()
+            .unwrap_or_else(|| Arc::clone(&in_force));
+        (selected, in_force, self.permissions.persisted_mode())
+    }
+}
+
+/// Whether a prompt stamped `stamp` moves the session into plan from the mode `in_force`.
+fn starts_in_plan(stamp: &AgentMode, in_force: &AgentMode) -> bool {
+    stamp.is_planning() && !in_force.is_planning()
+}
+
+/// The session's work that can still finish, which a move into plan waits on. A runtime that
+/// failed or is unavailable can never finish its work, so none of it counts.
+struct WorkTest<'a> {
+    background: Option<&'a BackgroundTasks>,
+    workflow: Option<&'a WorkflowHandle>,
+    subagents: &'a CancelMap<String>,
+    /// Whether results waiting for delivery wake a run, as they do until a stop or a run that
+    /// ended badly holds wakes.
+    wakes_deliver: bool,
+}
+
+impl WorkTest<'_> {
+    fn finishing(&self) -> bool {
+        work_finishes(
+            self.subagents.active_count() > 0,
+            self.background
+                .map(BackgroundTasks::work)
+                .unwrap_or_default(),
+            self.workflow.map(WorkflowHandle::work).unwrap_or_default(),
+            self.wakes_deliver,
+        )
+    }
+
+    /// Whether a move into plan waits: on work that can still finish, on a prompt queued in
+    /// another mode, which runs in that mode first, or on a stop that failed, which only a plan
+    /// prompt's stop or an interrupt settles.
+    fn holds_adoption(&self, queue: &SessionQueue, latch: &StopLatch) -> bool {
+        self.finishing()
+            || queue.sender().has_stamped(|mode| !mode.is_planning())
+            || latch.refusal().is_some()
+    }
+
+    /// Whether a prompt sent now could start behind work outside plan: a run, a claim, or work
+    /// that can still finish.
+    fn outstanding(&self, cancels: &RunCancels, queue: &SessionQueue) -> bool {
+        cancels.current().is_some() || queue.sender().is_processing() || self.finishing()
+    }
+}
+
+/// Whether subagents, or what the background and workflow runtimes hold, can still finish, as
+/// [`WorkTest::finishing`] weighs them.
+fn work_finishes(
+    subagents: bool,
+    background: SessionWork,
+    workflow: SessionWork,
+    wakes_deliver: bool,
+) -> bool {
+    let live = |work: SessionWork| {
+        if work.unavailable {
+            SessionWork::default()
+        } else {
+            work
+        }
+    };
+    let (background, workflow) = (live(background), live(workflow));
+    subagents
+        || workflow.running
+        || workflow.undelivered
+        || background.running
+        || background.active
+        || (background.undelivered && wakes_deliver)
 }
 
 /// The mode a model pick is remembered against: the one selected for the next run, else the
@@ -3478,6 +3654,26 @@ fn stored_mode(mode: &AgentMode) -> Option<StoredMode> {
     }
 }
 
+/// Saves the record, so a reopened session restores the mode now in force, and tells every
+/// controller when it could not.
+async fn save_mode_in_force(
+    store: &Mutex<Option<SessionStore>>,
+    events: &flume::WeakSender<Envelope>,
+) {
+    let barrier = store.lock().await.as_mut().map(SessionStore::barrier);
+    if let Some(barrier) = barrier
+        && let Err(error) = barrier.acked().await
+    {
+        warn!(%error, "the mode in force was not saved");
+        announce_host(
+            events,
+            AgentEvent::Error {
+                message: format!("{PERSIST_FAILED}: {error}"),
+            },
+        );
+    }
+}
+
 /// The mode and plan the session was last saved in.
 async fn stored_selection(
     store: &Mutex<Option<SessionStore>>,
@@ -3485,16 +3681,31 @@ async fn stored_selection(
     let store = store.lock().await;
     let meta = store.as_ref().map(|store| &store.session.meta);
     let plan = meta.and_then(record_plan);
-    let mode = meta.and_then(|meta| match (&meta.mode, &plan) {
-        (Some(StoredMode::Plan), Some(PlanTarget::Local(path))) => {
-            Some(AgentMode::Plan(path.clone()))
-        }
-        (Some(StoredMode::Plan), Some(PlanTarget::Remote(reference))) => {
+    let mode = meta
+        .and_then(|meta| meta.mode)
+        .and_then(|mode| agent_mode(mode, plan.as_ref()));
+    (mode, plan)
+}
+
+/// The mode `mode` runs in, planning in `plan`; none for plan without one.
+fn agent_mode(mode: StoredMode, plan: Option<&PlanTarget>) -> Option<AgentMode> {
+    match (mode, plan) {
+        (StoredMode::Build, _) => Some(AgentMode::Build),
+        (StoredMode::Plan, Some(PlanTarget::Local(path))) => Some(AgentMode::Plan(path.clone())),
+        (StoredMode::Plan, Some(PlanTarget::Remote(reference))) => {
             Some(AgentMode::RemotePlan(reference.clone()))
         }
-        _ => None,
-    });
-    (mode, plan)
+        (StoredMode::Plan, None) => None,
+    }
+}
+
+/// The mode a reopened session ran in and the one it had selected, as its record keeps them.
+/// A record saved before the mode in force was kept restores neither.
+fn restored_modes(meta: &SessionMeta) -> Option<(AgentMode, Option<AgentMode>)> {
+    let plan = record_plan(meta);
+    let in_force = agent_mode(meta.execution_mode?, plan.as_ref())?;
+    let selected = meta.mode.and_then(|mode| agent_mode(mode, plan.as_ref()));
+    Some((in_force, selected))
 }
 
 /// What a run nobody typed starts under before a prompt set the session's
@@ -3655,7 +3866,9 @@ impl Resumer for TaskRestarter {
             self.selection.clone(),
             job.clone(),
         );
+        let held = background.hold_restart();
         smol::spawn(async move {
+            let _held = held;
             let call_id = CaudraId::generate().to_string();
             let resumed = async {
                 let mut ctx =
@@ -3681,7 +3894,7 @@ impl Resumer for TaskRestarter {
     }
 
     /// Picks a `code` run a crash cut off back up from its journal, its result mailed to the main
-    /// chat as a report.
+    /// chat as a report. The run counts as the session's work until it reports.
     fn resume_code(&mut self, code_resume: CodeResume) {
         let (host, events, state_dir, session, selection) = (
             self.host.clone(),
@@ -3690,7 +3903,9 @@ impl Resumer for TaskRestarter {
             self.background.session_id(),
             self.selection.clone(),
         );
+        let held = self.background.hold_restart();
         smol::spawn(async move {
+            let _held = held;
             match restart_context(&host, selection.as_ref(), events, &code_resume.call_id).await
             {
                 Ok(ctx) => interrupted_code::resume(&ctx, state_dir, session, code_resume).await,
@@ -5001,20 +5216,6 @@ async fn session_title(store: &Mutex<Option<SessionStore>>) -> String {
         .unwrap_or_default()
 }
 
-/// The loop's side of [`InteractiveModeRoute::adopt`]: nobody waits on the
-/// outcome, so a failure is logged.
-async fn adopt_mode(
-    route: &InteractiveModeRoute,
-    cancels: &RunCancels,
-    permissions: &PermissionManager,
-    work: &SessionRuntimes,
-    events: &flume::WeakSender<Envelope>,
-) {
-    if let Err(error) = route.adopt(cancels, permissions, work, events).await {
-        warn!(%error, "mode change could not be adopted");
-    }
-}
-
 /// Puts the session's stop signal on `run` until the returned task is
 /// cancelled. It names the run, so a stop meant for it never reaches a later one.
 fn cancel_on_stop(
@@ -5207,6 +5408,7 @@ pub(crate) async fn stop_session_work(
 /// Stops the session's work for its loop, latching its runs while a stop failed and rearming the
 /// background work its front end rearmed meanwhile once one went through, and tells the
 /// session's tab what its deliveries and stops came to.
+#[derive(Clone)]
 struct WorkStop {
     latch: Arc<StopLatch>,
     reports: Broadcast<DeliveryReport>,
@@ -5214,16 +5416,53 @@ struct WorkStop {
 
 impl WorkStop {
     async fn stop(&self, background: Option<&BackgroundTasks>, workflow: Option<&WorkflowHandle>) {
+        let _ = self
+            .settle(background, stop_session_work(background, workflow))
+            .await;
+    }
+
+    /// Stops what can still stop, as [`Self::stop`] does. A failed background still has its
+    /// tasks stopped, and fails the stop only with a failure it meets while stopping. An
+    /// unavailable workflow runtime is left out. Counting either runtime's standing failure
+    /// would hold the latch for good. Says why the work did not stop.
+    async fn stop_live(
+        &self,
+        background: Option<&BackgroundTasks>,
+        workflow: Option<&WorkflowHandle>,
+    ) -> Result<(), String> {
+        let failed = background.filter(|tasks| tasks.failure().is_some());
+        let live = background.filter(|_| failed.is_none());
+        let workflow = workflow.filter(|workflow| !workflow.work().unavailable);
+        let stopped = async {
+            if let Some(tasks) = failed
+                && let Err(error) = tasks.stop_after_failure().await
+            {
+                warn!(%error, "session work stop failed");
+                return Err(error);
+            }
+            stop_session_work(live, workflow).await
+        };
+        self.settle(live, stopped).await
+    }
+
+    /// Settles the latch on `stopped`, rearming `background` once a stop went through.
+    async fn settle(
+        &self,
+        background: Option<&BackgroundTasks>,
+        stopped: impl Future<Output = Result<(), String>>,
+    ) -> Result<(), String> {
         let covered = self.latch.begin();
-        let stopped = stop_session_work(background, workflow).await;
+        let stopped = stopped.await;
         if self.latch.settle(stopped.is_ok(), covered)
             && let Some(background) = background
         {
             background.rearm();
         }
-        if let Err(error) = stopped {
-            self.reports.publish(&DeliveryReport::StopFailed(error));
+        if let Err(error) = &stopped {
+            self.reports
+                .publish(&DeliveryReport::StopFailed(error.clone()));
         }
+        stopped
     }
 }
 
@@ -5454,10 +5693,10 @@ mod tests {
         OTHER_GOAL, PAUSING, PERMISSION_COMMAND, PERMISSION_REQUEST_ID, PERMISSION_TOOL,
         PLAN_ANNOUNCED, PLAN_FILE, PLAN_TEXT, PLAN_WRITE_CALL, PLANNING_PROMPT, PROMPT,
         REFUSAL_NOTICED, RETRY_UNREPORTED, STOP_FAILURE_UNREPORTED, STOP_LATCH_IGNORED, WATCHER,
-        WORKFLOW_NAME, WorkflowSession, answered, arm, barrier, child, displayed, ended, fired_on,
-        firing, load, message_body, notice, pending_permission, permission_manager, prompt,
-        run_turn, served, served_beside, session_id, shutdown_interactive, store_in, stored,
-        text_answer, unoffered_call, within, write_script,
+        WORKFLOW_NAME, WorkflowSession, answered, arm, background_child, barrier, child, displayed,
+        ended, fired_on, firing, load, message_body, notice, pending_permission,
+        permission_manager, prompt, run_turn, served, served_beside, session_id,
+        shutdown_interactive, store_in, stored, text_answer, unoffered_call, within, write_script,
     };
     use crate::permissions::{PermissionAnswer, PermissionLifetime, PermissionRequest};
     use crate::prompt::ResolvedSlots;
@@ -7948,6 +8187,137 @@ mod tests {
                     WorkflowError::Unavailable.to_string()
                 )],
                 "{STOP_FAILURE_UNREPORTED}"
+            );
+        });
+    }
+
+    const FINISHING_MISJUDGED: &str =
+        "a move into plan must wait on exactly the work that can still finish";
+    const IDLE_WORK: SessionWork = SessionWork {
+        running: false,
+        active: false,
+        undelivered: false,
+        unavailable: false,
+    };
+    const RUNNING: SessionWork = SessionWork {
+        running: true,
+        ..IDLE_WORK
+    };
+    const ACTIVE: SessionWork = SessionWork {
+        active: true,
+        ..IDLE_WORK
+    };
+    const UNDELIVERED: SessionWork = SessionWork {
+        undelivered: true,
+        ..IDLE_WORK
+    };
+    const FAILED_RUNNING: SessionWork = SessionWork {
+        running: true,
+        unavailable: true,
+        ..IDLE_WORK
+    };
+
+    #[test_case(false, IDLE_WORK, IDLE_WORK, true, false; "nothing")]
+    #[test_case(true, IDLE_WORK, IDLE_WORK, true, true; "a_subagent")]
+    #[test_case(false, RUNNING, IDLE_WORK, true, true; "a_running_task")]
+    #[test_case(false, ACTIVE, IDLE_WORK, false, true; "a_running_shell_with_suppressed_wakes")]
+    #[test_case(false, UNDELIVERED, IDLE_WORK, true, true; "a_report_wakes_deliver")]
+    #[test_case(false, UNDELIVERED, IDLE_WORK, false, false; "a_report_wakes_hold")]
+    #[test_case(false, FAILED_RUNNING, IDLE_WORK, true, false; "a_failed_background_still_reading_running")]
+    #[test_case(false, IDLE_WORK, RUNNING, true, true; "a_running_workflow")]
+    #[test_case(false, IDLE_WORK, UNDELIVERED, false, true; "a_workflow_outbox")]
+    #[test_case(false, IDLE_WORK, FAILED_RUNNING, true, false; "an_unavailable_workflow")]
+    fn work_that_can_still_finish_holds_a_move_into_plan(
+        subagents: bool,
+        background: SessionWork,
+        workflow: SessionWork,
+        wakes_deliver: bool,
+        finishing: bool,
+    ) {
+        assert_eq!(
+            work_finishes(subagents, background, workflow, wakes_deliver),
+            finishing,
+            "{FINISHING_MISJUDGED}"
+        );
+    }
+
+    const LIVE_STOP_MISJUDGED: &str = "a plan start's stop must stop a failed background's tasks \
+         and the workflows, and fail only on a stop that can still go through";
+
+    fn answering_workflow() -> WorkflowHandle {
+        WorkflowHandle::scripted(|_| Ok(WorkflowResponse::Runs(Vec::new())))
+    }
+
+    fn refusing_workflow() -> WorkflowHandle {
+        WorkflowHandle::scripted(|_| Err(WorkflowError::Unavailable))
+    }
+
+    const BACKGROUND_FAILED: &str = "the background runtime failed";
+
+    const STOP_NEVER_BEGAN: &str = "the background stop never began";
+
+    /// A failed background fails every stop with its failure, and a workflow runtime that died
+    /// unclosed fails every request, so counting either would latch the session for good. The
+    /// stop a plan start makes still stops the failed background's tasks, and fails only when a
+    /// live workflow runtime refuses it or the background fails again while it stops, even
+    /// with the same error.
+    #[test_case(answering_workflow, false, None; "the_workflows_stop")]
+    #[test_case(refusing_workflow, false, Some(WorkflowError::Unavailable.to_string()); "a_workflow_stop_fails")]
+    #[test_case(WorkflowHandle::disconnected, false, None; "an_unavailable_workflow")]
+    #[test_case(answering_workflow, true, Some(BACKGROUND_FAILED.to_owned()); "the_background_fails_again_alike")]
+    fn stop_live_stops_what_can_stop_and_fails_only_on_a_live_refusal(
+        workflow: fn() -> WorkflowHandle,
+        fails_again: bool,
+        stopped: Option<String>,
+    ) {
+        smol::block_on(async {
+            let temp = TempDir::new().unwrap();
+            store_in(&temp).save().unwrap();
+            let background = BackgroundTasks::spawn(
+                StateDir::from_path(temp.path().to_path_buf()),
+                session_id(),
+            )
+            .await
+            .unwrap();
+            let _child = background_child(&background, CHILD_TASK).await;
+            background.fail_for_test(BACKGROUND_FAILED);
+            let workflow = workflow();
+            let work_stop = WorkStop {
+                latch: Arc::default(),
+                reports: Broadcast::default(),
+            };
+            let held = if fails_again {
+                Some(background.hold_stops().await)
+            } else {
+                None
+            };
+
+            let (live, ()) = future::zip(
+                work_stop.stop_live(Some(&background), Some(&workflow)),
+                async {
+                    if let Some(held) = held {
+                        within(STOP_NEVER_BEGAN, async {
+                            while !background.stopping() {
+                                future::yield_now().await;
+                            }
+                        })
+                        .await;
+                        background.fail_for_test(BACKGROUND_FAILED);
+                        drop(held);
+                    }
+                },
+            )
+            .await;
+            let live = live.err();
+
+            assert_eq!(
+                (
+                    background.active_count(),
+                    work_stop.latch.refusal().is_some(),
+                    live
+                ),
+                (0, stopped.is_some(), stopped),
+                "{LIVE_STOP_MISJUDGED}"
             );
         });
     }
