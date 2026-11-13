@@ -30,7 +30,7 @@ import { selectedLabel } from "@/sessions/selection"
 import { OPEN_BESIDE, OPEN_IN_CHAT_TAB } from "@/sessions/session-actions"
 import { ARCHIVE, ARCHIVE_KEY, RENAME_KEY } from "@/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
-import { IN_TERMINAL, STOPPING, subagentsLabel } from "@/status/session-status"
+import { IN_TERMINAL, shellsLabel, STOPPING, subagentsLabel } from "@/status/session-status"
 import type { SessionStatus } from "@/events/stream"
 import { createAppStore, GROUP_KEY, SESSIONS_SETTLE_MS, StoreContext, type AppStore, type TokenStorage } from "@/store"
 import { hold, lift, tap, type At } from "@/test/touch"
@@ -233,12 +233,13 @@ test("sessions list newest first across projects and mark the held ones", async 
   expect(markup).not.toContain(SHOW_MORE)
 })
 
-const statusOf = (session: string, state: SessionStatus["state"], more = 0): SessionStatus => ({
+const statusOf = (session: string, state: SessionStatus["state"], more = 0, shells?: number): SessionStatus => ({
   session,
   state,
   holder: "server",
   subagents: [],
   more,
+  shells,
 })
 const sectionsOf = (container: HTMLElement) =>
   [...container.querySelectorAll("[data-section]")].map((section) => [
@@ -300,15 +301,22 @@ const PROJECTS: Project[] = [
   },
 ]
 const SUBAGENTS = 2
+const SHELLS = 3
+const SUBAGENT_COUNT = '[data-testid="subagent-count"]'
+const SHELL_COUNT = '[data-testid="shell-count"]'
+const SR_ONLY = ".sr-only"
 
-test("a row says where its session works, what it does in a word, and how many subagents it runs", async () => {
-  const { store } = sessionsStore(heldAnswer, async () => onePage([listedIn("busy", `${WORKTREE}/src`), listedIn("ending", APP)]))
+test("a row says where its session works, what it does in a word, and how many subagents and shells it runs", async () => {
+  const { store } = sessionsStore(heldAnswer, async () =>
+    onePage([listedIn("busy", `${WORKTREE}/src`), listedIn("ending", APP), listedIn("quiet", APP)])
+  )
   await store.getState().refreshSessions()
   store.setState({
     projectTree: PROJECTS,
     statuses: {
-      busy: statusOf("busy", "working", SUBAGENTS),
-      ending: { ...statusOf("ending", "working"), stopping: true },
+      busy: statusOf("busy", "working", SUBAGENTS, SHELLS),
+      ending: { ...statusOf("ending", "working", 0, 0), stopping: true },
+      quiet: statusOf("quiet", "idle"),
     },
   })
 
@@ -317,7 +325,13 @@ test("a row says where its session works, what it does in a word, and how many s
 
   expect(row("busy").querySelector('[data-testid="session-place"]')?.textContent).toBe(`App${PLACE_SEPARATOR}feature`)
   expect(row("busy").querySelector('[data-testid="attention-pill"]')?.textContent).toBe(ATTENTION_LABELS.working)
-  expect(row("busy").querySelector('[data-testid="subagent-count"]')?.textContent).toBe(subagentsLabel(SUBAGENTS))
+  expect(row("busy").querySelector(`${SUBAGENT_COUNT} ${SR_ONLY}`)?.textContent).toBe(subagentsLabel(SUBAGENTS))
+  expect(row("busy").querySelector(`${SHELL_COUNT} ${SR_ONLY}`)?.textContent).toBe(shellsLabel(SHELLS))
+  expect(row("busy").querySelector(SHELL_COUNT)?.getAttribute("title")).toBe(shellsLabel(SHELLS))
+  for (const id of ["ending", "quiet"]) {
+    expect(row(id).querySelector(SUBAGENT_COUNT)).toBeNull()
+    expect(row(id).querySelector(SHELL_COUNT)).toBeNull()
+  }
   expect(row("ending").querySelector('[data-testid="session-place"]')?.textContent).toBe("App")
   expect(row("ending").querySelector('[data-testid="attention-pill"]')?.textContent).toBe(STOPPING)
 
@@ -325,6 +339,17 @@ test("a row says where its session works, what it does in a word, and how many s
 
   expect(row("busy").querySelector('[data-testid="session-place"]')).toBeNull()
   expect(row("ending").querySelector('[data-testid="session-place"]')?.textContent).toBe("App")
+})
+
+test("the open row lists the shells its session runs in place of the counts", async () => {
+  const { store } = sessionsStore(heldAnswer, async () => onePage([listedIn("busy", APP)]))
+  await store.getState().refreshSessions()
+  store.setState({ statuses: { busy: statusOf("busy", "working", 0, SHELLS) }, activeSessionId: "busy" })
+
+  const container = mount(store, <SessionList />)
+
+  expect(container.querySelector('[data-testid="session-shells"]')?.textContent).toBe(shellsLabel(SHELLS))
+  expect(container.querySelector(SHELL_COUNT)).toBeNull()
 })
 
 test("a session whose id an object's prototype answers to is not held", async () => {

@@ -1,4 +1,4 @@
-import { CloudOffIcon, LoaderCircleIcon, MonitorIcon, TerminalIcon } from "lucide-react"
+import { CloudOffIcon, LoaderCircleIcon, MonitorIcon, SquareTerminalIcon, TerminalIcon } from "lucide-react"
 
 import { SidebarMenuSub, SidebarMenuSubItem } from "@/components/ui/sidebar"
 import { SELF_NODE, type NodeId } from "@/lib/node"
@@ -96,11 +96,12 @@ export function useShells(id: string): number | null {
   return useApp((state) => statusOf(state.statuses, id)?.shells ?? null)
 }
 
-/** The subagents the session still runs, oldest first, and how many more
- * it runs than it lists. */
+/** The subagents the session still runs, oldest first, how many more it
+ * runs than it lists, and how many shell commands it runs. */
 export function SessionSubagents({ id }: { id: string }) {
   const status = useApp((state) => statusOf(state.statuses, id))
-  if (status === undefined || (status.subagents.length === 0 && status.more === 0)) {
+  const shells = status?.shells ?? 0
+  if (status === undefined || (status.subagents.length === 0 && status.more === 0 && shells === 0)) {
     return null
   }
   return (
@@ -120,6 +121,15 @@ export function SessionSubagents({ id }: { id: string }) {
       {status.more > 0 && (
         <SidebarMenuSubItem className="px-2 py-0.5 text-xs text-muted-foreground" data-testid="more-subagents">
           {moreSubagents(status.more)}
+        </SidebarMenuSubItem>
+      )}
+      {shells > 0 && (
+        <SidebarMenuSubItem
+          className="flex items-center gap-1.5 px-2 py-0.5 text-xs text-muted-foreground"
+          data-testid="session-shells"
+        >
+          <SquareTerminalIcon aria-hidden className="size-3 shrink-0" />
+          {shellsLabel(shells)}
         </SidebarMenuSubItem>
       )}
     </SidebarMenuSub>
