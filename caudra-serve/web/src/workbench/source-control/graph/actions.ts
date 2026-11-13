@@ -3,7 +3,7 @@ import { copy } from "@/lib/clipboard"
 import { WorkbenchError } from "../../client"
 import type { ActionDialog } from "../../dialogs"
 import { SHORT_HASH } from "../../model"
-import type { useOpenInTab } from "../../open"
+import type { OpenIntent, useOpenInTab } from "../../open"
 import type { RangeFiles } from "../../schema"
 import { commitDetail, type Client } from "../commit-detail"
 import type { GitRunner } from "../use-git"
@@ -15,8 +15,8 @@ const CONFLICT = 409
 export type CommitActions = {
   /** Reads where the commit's page on the code host is. */
   client: Client
-  /** Opens the commit in a tab of its own. */
-  view: () => void
+  /** Opens the commit in a tab of its own, kept unless the intent says otherwise. */
+  view: (intent?: OpenIntent) => void
   copyId: () => void
   copyMessage: () => void
   checkout: () => void
@@ -63,8 +63,8 @@ export function changesetFiles(client: Client, { revision, base }: Changeset): P
  * when `present` there, or the file as `revision` left it. */
 export type FileCommands = {
   revision: string
-  openChanges: (file: { path: string; from?: string }, keep: boolean) => void
-  openFile: (path: string) => void
+  openChanges: (file: { path: string; from?: string }, intent: OpenIntent) => void
+  openFile: (path: string, intent?: OpenIntent) => void
   openAt: (path: string) => void
   present: (path: string) => boolean
 }
@@ -72,8 +72,8 @@ export type FileCommands = {
 export function fileCommands(openInTab: ReturnType<typeof useOpenInTab>, worktree: WorktreeRef, { revision, base }: Changeset, present: (path: string) => boolean): FileCommands {
   return {
     revision,
-    openChanges: ({ path, from }, keep) => openInTab.diff(worktree, path, base ? "range" : "commit", { keep, revision, base, from }),
-    openFile: path => openInTab.reveal(worktree, path),
+    openChanges: ({ path, from }, intent) => openInTab.diff(worktree, path, base ? "range" : "commit", { ...intent, revision, base, from }),
+    openFile: (path, intent) => openInTab.reveal(worktree, path, intent),
     openAt: path => openInTab.diff(worktree, path, "revision", { keep: true, revision }),
     present,
   }

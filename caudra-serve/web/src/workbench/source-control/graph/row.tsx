@@ -16,6 +16,7 @@ import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/h
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { copy } from "@/lib/clipboard"
 import { SHORT_HASH } from "../../model"
+import { onMiddleClick, openIntent, type OpenIntent } from "../../open"
 import type { RangeFiles } from "../../schema"
 import { OpenOnHostItem } from "../commit-detail"
 import { changeTitle, type ChangeRow, type Status } from "../model"
@@ -145,10 +146,10 @@ export function inHoverCard(target: EventTarget | null): boolean {
 export function CommitRow({ item: { row, commit }, graph, label, expanded, current, toggle, detail, loadDetail, actions, card, setCard }: CommitRowProps) {
   const color = paint(row.color)
   const summary = commit?.summary ?? label
-  const view = actions && (() => { setCard?.(false); actions.view() })
+  const view = actions && ((intent?: OpenIntent) => { setCard?.(false); actions.view(intent) })
   const line = <div role="treeitem" aria-level={1} aria-expanded={expanded} aria-current={current || undefined} aria-label={summary} tabIndex={toggle ? 0 : -1} data-commit={commit?.id}
     className={cn(TREE_ROW, current ? CURRENT_ROW : expanded && "bg-accent/60")}
-    onClick={toggle} onDoubleClick={view} onKeyDown={event => { if (toggle && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); toggle() } }}>
+    onClick={toggle} onDoubleClick={event => view?.(openIntent(event, true))} onAuxClick={view && onMiddleClick(view)} onKeyDown={event => { if (toggle && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); toggle() } }}>
     <Lanes {...graph} />
     {commit ? <span className="flex min-w-0 flex-1 items-center gap-1.5">
       <Summary refs={commit.refs}>{summary}</Summary>
@@ -166,9 +167,9 @@ export function CommitRow({ item: { row, commit }, graph, label, expanded, curre
         <p className="text-muted-foreground">{relativeTime(commit.committed)} ({new Date(commit.committed * 1000).toLocaleString()})</p>
         {commit.refs.length > 0 && <div className="flex flex-wrap gap-1">{commit.refs.map(ref => <Badge key={`${ref.kind}:${ref.name}`} reference={ref} color={color} />)}</div>}
         <p className="flex flex-wrap items-center gap-2">
-          <button className="rounded hover:underline" title={VIEW_COMMIT} onClick={view}><code>{commit.id.slice(0, SHORT_HASH)}</code></button>
+          <button className="rounded hover:underline" title={VIEW_COMMIT} onClick={() => view?.()}><code>{commit.id.slice(0, SHORT_HASH)}</code></button>
           <button className={CARD_ACTION} onClick={actions.copyId}><CopyIcon className="size-3" />Copy</button>
-          <button className={CARD_ACTION} onClick={view}><GitCommitHorizontalIcon className="size-3" />{VIEW_COMMIT}</button>
+          <button className={CARD_ACTION} onClick={() => view?.()}><GitCommitHorizontalIcon className="size-3" />{VIEW_COMMIT}</button>
           {detail && <span className="ml-auto text-muted-foreground">{detail.files.length} {detail.files.length === 1 ? "file" : "files"}, <span className="text-(--git-added)">+{sum(detail, "additions")}</span> <span className="text-destructive">−{sum(detail, "deletions")}</span></span>}
         </p>
       </HoverCardContent>
@@ -192,7 +193,7 @@ export function ShallowNotice({ actions, busy }: { actions: RemoteActions; busy:
 export function CommitMenuItems({ id, actions }: { id: string; actions: CommitActions }) {
   return <>
     <ContextMenuLabel className="font-mono text-xs text-muted-foreground">{id.slice(0, SHORT_HASH)}</ContextMenuLabel>
-    <ContextMenuItem onSelect={actions.view}>Open Changes</ContextMenuItem>
+    <ContextMenuItem onSelect={() => actions.view()}>Open Changes</ContextMenuItem>
     {actions.showInGraph && <ContextMenuItem onSelect={actions.showInGraph}>Show in Graph</ContextMenuItem>}
     <OpenOnHostItem client={actions.client} id={id} />
     <ContextMenuSeparator />
@@ -219,7 +220,7 @@ export function sum(detail: RangeFiles, key: "additions" | "deletions"): number 
 /** Opens a commit's file as it is now, shown on hover, unless the working tree lacks it. */
 export function OpenFileAction({ path, commands }: { path: string; commands: FileCommands }) {
   return <span className={ON_HOVER} onClick={event => event.stopPropagation()} onDoubleClick={event => event.stopPropagation()} onKeyDown={event => event.stopPropagation()}>
-    <Action label={`Open File ${path}`} reason={commands.present(path) ? null : NOT_IN_WORKTREE} onClick={() => commands.openFile(path)}><FileIcon /></Action>
+    <Action label={`Open File ${path}`} reason={commands.present(path) ? null : NOT_IN_WORKTREE} onClick={event => commands.openFile(path, openIntent(event, false))}><FileIcon /></Action>
   </span>
 }
 
@@ -228,7 +229,7 @@ export function CommitFileMenu({ file, commands, children }: { file: { path: str
   return <ContextMenu>
     <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
     <ContextMenuContent className="w-52">
-      <ContextMenuItem onSelect={() => commands.openChanges(file, true)}>Open Changes</ContextMenuItem>
+      <ContextMenuItem onSelect={() => commands.openChanges(file, { keep: true })}>Open Changes</ContextMenuItem>
       <ContextMenuItem disabled={!commands.present(file.path)} onSelect={() => commands.openFile(file.path)}>Open File</ContextMenuItem>
       <ContextMenuItem disabled={file.status === "D"} onSelect={() => commands.openAt(file.path)}>Open File at {commands.revision.slice(0, SHORT_HASH)}</ContextMenuItem>
       <ContextMenuSeparator />
@@ -239,10 +240,11 @@ export function CommitFileMenu({ file, commands, children }: { file: { path: str
 
 /** A file of an expanded commit, indented past the commit's lanes, which run beside it. */
 export function CommitFileRow({ row, lanes, tree, commands }: { row: Extract<ChangeRow, { kind: "file" }>; lanes: LaneLines; tree: boolean; commands: FileCommands }) {
-  const open = (keep: boolean) => commands.openChanges(row, keep)
+  const open = (intent: OpenIntent) => commands.openChanges(row, intent)
   return <CommitFileMenu file={row} commands={commands}>
     <div role="treeitem" aria-level={row.depth + 2} tabIndex={0} aria-label={`${row.path}, ${row.status}`} title={changeTitle(row)} className={cn(TREE_ROW, "group/row")}
-      onClick={() => open(false)} onDoubleClick={() => open(true)} onKeyDown={event => { if (event.key === "Enter") open(true) }}>
+      onClick={event => open(openIntent(event, false))} onDoubleClick={event => open(openIntent(event, true))} onAuxClick={onMiddleClick(open)}
+      onKeyDown={event => { if (event.key === "Enter") open(openIntent(event, true)) }}>
       <Lanes {...lanes} />
       <Indent depth={row.depth} start={FILE_INDENT} gap={GRAPH_ROW_GAP} />
       {tree && <ChevronSpace />}

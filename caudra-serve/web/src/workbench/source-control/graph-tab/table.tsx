@@ -5,6 +5,7 @@ import { GitGraphIcon } from "lucide-react"
 
 import { ContextMenu, ContextMenuCheckboxItem, ContextMenuContent, ContextMenuTrigger } from "@/components/ui/context-menu"
 import { SHORT_HASH } from "../../model"
+import { onMiddleClick, openIntent, type OpenIntent } from "../../open"
 import type { CommitActions } from "../graph/actions"
 import { relativeTime } from "../graph/format"
 import { paint, ROW_HEIGHT, type RowGraph } from "../graph/lanes"
@@ -29,7 +30,8 @@ type CommitTableProps = {
   setColumns: (columns: ColumnSettings) => void
   selected: number | null
   select: (index: number | null) => void
-  activate: (index: number) => void
+  /** Opens the row's commit, or the first file of the changes it stands for. */
+  activate: (index: number, intent: OpenIntent) => void
   search: Search
   matches: ReadonlySet<number>
   markerLabel: (item: GraphItem) => string
@@ -76,7 +78,7 @@ export function CommitTable(props: CommitTableProps) {
       const { copyId, copyMessage } = actions(commit)
       if (event.shiftKey) copyMessage(); else copyId()
     }
-    else if (event.key === "Enter" && selected !== null) { event.preventDefault(); activate(selected) }
+    else if (event.key === "Enter" && selected !== null) { event.preventDefault(); activate(selected, openIntent(event, true)) }
     else if (event.key === "Escape" && selected !== null) { event.preventDefault(); select(null) }
   }
   return <div ref={table} role="grid" aria-label={label} aria-rowcount={items.length + 1} tabIndex={0} aria-activedescendant={selected === null ? undefined : rowId(selected)}
@@ -151,7 +153,7 @@ function CommitTableRow({ index, item, graph, top, template, visible, focused, s
   const line = <div id={rowId(index)} role="row" aria-rowindex={index + 2} aria-selected={current} aria-label={commit?.summary ?? markerLabel(item)} data-commit={commit?.id}
     className={cn(ROW, current ? (focused ? cn(SELECTED, "outline-1 -outline-offset-1 outline-ring") : SELECTED_UNFOCUSED) : "hover:[--row-bg:var(--accent)] data-[state=open]:[--row-bg:var(--accent)]")}
     style={{ top, height: ROW_HEIGHT, gridTemplateColumns: template }}
-    onClick={() => select(index)} onDoubleClick={() => activate(index)}>
+    onClick={() => select(index)} onDoubleClick={event => activate(index, openIntent(event, false))} onAuxClick={onMiddleClick(intent => activate(index, intent))}>
     {visible.map(cell)}
   </div>
   if (!commit) return line

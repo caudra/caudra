@@ -8,7 +8,7 @@ import {
   closeTab,
   focusGroup,
   focusTab,
-  groupBeside,
+  groupOf,
   isWorktreeTab,
   moveTab,
   openTab,
@@ -18,6 +18,7 @@ import {
   parseLayouts,
   pinTab,
   placeChat,
+  placeTab,
   reconcileTabs,
   replaceTab,
   resize,
@@ -27,6 +28,7 @@ import {
   splitWith,
   storedLayouts,
   tabId,
+  targetGroup,
   targetTab,
   unpinTab,
   worktreeKey,
@@ -76,15 +78,21 @@ export interface Reveal {
   nonce: number
 }
 
-export interface OpenFileOptions {
-  line?: number
-  column?: number
+/** How a tab opens. One opened from tab `source` opens elsewhere when it can,
+ * so `source` stays in sight, and then takes the keyboard only when kept. */
+export interface Placing {
   /** Keeps the tab open rather than opening it as the preview. */
   keep?: boolean
-  group?: GroupId
+  source?: TabId
+  /** Opens it in the pane after `source`'s, or in a new one split off. */
+  side?: boolean
+  /** Leaves the keyboard where it is. */
+  background?: boolean
 }
 
-export type DiffOptions = Pick<OpenFileOptions, "keep"> & { revision?: string; base?: string; from?: string }
+export type OpenFileOptions = Placing & { line?: number; column?: number }
+
+export type DiffOptions = Placing & { revision?: string; base?: string; from?: string }
 
 /** The commit a graph tab selects and scrolls to: a new `nonce` does it again. */
 export interface CommitReveal {
@@ -140,7 +148,8 @@ export interface CenterState {
   openDiff: (worktree: WorktreeRef, path: string, target: DiffTarget, options?: DiffOptions) => void
   /** Opens the worktree's commit graph, or shows the one open, at `commit` when given. */
   openGraph: (worktree: WorktreeRef, commit?: string) => void
-  openCommit: (worktree: WorktreeRef, id: string) => void
+  /** Opens the commit's tab, kept unless `keep` is false. */
+  openCommit: (worktree: WorktreeRef, id: string, options?: Placing) => void
   /** Opens the conflicted file's merge editor, or shows the one open, at its `conflict`th conflict when given. */
   openMerge: (worktree: WorktreeRef, path: string, conflict?: number) => void
   /** Asks the worktree's Files tree to show `path`. */
@@ -258,6 +267,15 @@ export function createCenterSlice(
       keepLayouts(keepLayout(savedLayouts(), scope, next, now()))
     }
 
+    function openPlaced(tab: CenterTab, { keep, source, side, background }: Placing) {
+      update((layout) => {
+        const placement = targetGroup(layout, source, side ? "side" : "beside")
+        const origin = (source === undefined ? undefined : groupOf(layout, source)) ?? layout.activeGroup
+        const away = !("group" in placement) || placement.group !== origin
+        return placeTab(layout, tab, placement, { focus: !away || (!!keep && !background), show: true, preview: !keep }, newId)
+      })
+    }
+
     /** Every tab of the layout shown and of those put aside. */
     function everyTab(): CenterTab[] {
       return [...Object.values(get().center.tabs), ...savedTabs(savedLayouts())]
@@ -326,23 +344,23 @@ export function createCenterSlice(
         }
         get().openFile(ref, target.path, {
           keep: true,
-          group: groupBeside(get().center, terminal),
+          source: terminal,
           line: target.line ?? undefined,
           column: target.column ?? undefined,
         })
       },
       openCenterTab: (tab, options) => update((layout) => openTab(layout, tab, options)),
       placeChat: (tab, placement) => update((layout) => placeChat(layout, tab, placement, newId)),
-      openFile: (worktree, path, { line, column, keep, group } = {}) => {
+      openFile: (worktree, path, { line, column, ...placing } = {}) => {
         const tab: CenterTab = { kind: "file", ...worktreeRef(worktree), path }
-        update((layout) => openTab(layout, tab, { group, focus: true, preview: !keep }))
+        openPlaced(tab, placing)
         if (line === undefined) return
         const id = tabId(tab)
         const nonce = (get().reveal[id]?.nonce ?? 0) + 1
         set({ reveal: { ...get().reveal, [id]: { line, column, nonce } } })
       },
-      openDiff: (worktree, path, target, { keep, revision, base, from } = {}) =>
-        update((layout) => openTab(layout, { kind: "diff", ...worktreeRef(worktree), path, target, ...(revision ? { revision } : {}), ...(base ? { base } : {}), ...(from ? { from } : {}) }, { focus: true, preview: !keep })),
+      openDiff: (worktree, path, target, { revision, base, from, ...placing } = {}) =>
+        openPlaced({ kind: "diff", ...worktreeRef(worktree), path, target, ...(revision ? { revision } : {}), ...(base ? { base } : {}), ...(from ? { from } : {}) }, placing),
       openGraph: (worktree, commit) => {
         const tab: CenterTab = { kind: "graph", ...worktreeRef(worktree) }
         update((layout) => openTab(layout, tab, { focus: true }))
@@ -351,7 +369,7 @@ export function createCenterSlice(
         const nonce = (get().revealCommit[id]?.nonce ?? 0) + 1
         set({ revealCommit: { ...get().revealCommit, [id]: { commit, nonce } } })
       },
-      openCommit: (worktree, id) => update((layout) => openTab(layout, { kind: "commit", ...worktreeRef(worktree), id }, { focus: true })),
+      openCommit: (worktree, id, { keep = true, ...placing } = {}) => openPlaced({ kind: "commit", ...worktreeRef(worktree), id }, { keep, ...placing }),
       openMerge: (worktree, path, conflict) => {
         const tab: CenterTab = { kind: "merge", ...worktreeRef(worktree), path }
         update((layout) => openTab(layout, tab, { focus: true }))

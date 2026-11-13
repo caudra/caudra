@@ -16,7 +16,7 @@ import { useApp } from "@/store"
 import { WorkbenchDialog, type ActionDialog } from "../../dialogs"
 import type { HostedWorkbench } from "../../editors"
 import { HostedTab } from "../../hosted-tab"
-import { useOpenInTab } from "../../open"
+import { useOpenInTab, type OpenIntent } from "../../open"
 import type { GraphQuery } from "../../schema"
 import { worktreeRefOf } from "../../use-worktree"
 import { useCommitDetail } from "../commit-detail"
@@ -49,7 +49,7 @@ const itemKey = ({ commit, row }: GraphItem) => commit?.id ?? row.kind
 
 function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const { client, workbench, worktree } = hosted
-  const openInTab = useOpenInTab()
+  const openInTab = useOpenInTab(id)
   const worktreeRef = worktreeRefOf(worktree)
   const smallScreen = useSmallScreen()
   const git = useGitRunner(hosted)
@@ -116,13 +116,13 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
     if (target !== null) select(target, "center")
   }
   const toggleDetails = () => { if (details.current?.isCollapsed()) details.current.expand(); else details.current?.collapse() }
-  const view = (commit: string) => openInTab.commit(worktreeRef, commit)
-  const activate = (index: number) => {
+  const view = (commit: string, intent?: OpenIntent) => openInTab.commit(worktreeRef, commit, intent)
+  const activate = (index: number, intent: OpenIntent) => {
     select(index)
     const commit = graph.items[index]?.commit
-    if (commit) { view(commit.id); return }
+    if (commit) { view(commit.id, intent); return }
     const first = index === selected && detail?.kind === "ready" ? detail.detail.files[0] : undefined
-    if (commands && first) commands.openChanges(first, true)
+    if (commands && first) commands.openChanges(first, intent)
     else if (details.current?.isCollapsed()) details.current.expand()
   }
   const markerLabel = (marker: GraphItem) => marker.row.kind === "incoming" ? `Incoming Changes${graph.upstream ? ` (${graph.upstream.name})` : ""}` : "Outgoing Changes"
@@ -169,7 +169,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
       <ResizablePanel id="commits" minSize="160px" className="flex min-h-0 min-w-0 flex-col">
         <CommitTable label="Commits" items={graph.items} graphs={graphs} graphWidth={graphWidth} columns={columns} setColumns={setColumns}
           selected={selected} select={index => select(index)} activate={activate} search={search} matches={matchSet}
-          markerLabel={markerLabel} actions={commit => commitActions(commit, client, git, setDialog, { view: () => view(commit.id) })} scroll={scroll} virtualizer={virtualizer}
+          markerLabel={markerLabel} actions={commit => commitActions(commit, client, git, setDialog, { view: intent => view(commit.id, intent) })} scroll={scroll} virtualizer={virtualizer}
           rowId={index => `${rowPrefix}-${index}`} status={status}
           footer={graph.shallow && graph.next === null && <ShallowNotice actions={actions} busy={busy} />} />
       </ResizablePanel>

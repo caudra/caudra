@@ -103,9 +103,15 @@ export interface CenterLayout {
   groups: Record<GroupId, TabGroup>
   tabs: Record<TabId, CenterTab>
   activeGroup: GroupId
+  /** The panes by when they were last active, latest first, once the
+   * active pane has changed. */
+  recentGroups?: GroupId[]
   /** The chat tab focused last, whose session the address names. */
   chat: TabId | null
 }
+
+/** Where a tab opens: in a pane, or in a new pane split off `beside`. */
+export type TabPlacement = { group: GroupId } | { split: Edge; beside: GroupId }
 
 /** The new chat tab a layout with no other tab shows. */
 export const FIRST_CHAT: CenterTab = { kind: "chat-new", nonce: FIRST_CHAT_NONCE }
@@ -248,13 +254,34 @@ export function flatTabs(layout: CenterLayout): TabId[] {
   return groupOrder(layout.root).flatMap((group) => layout.groups[group]!.tabs)
 }
 
-/** Where a tab opened from tab `id` goes, so `id` stays in sight: the
- * active group unless `id` is in it, else the first other group, else its
- * own. */
-export function groupBeside(layout: CenterLayout, id: TabId): GroupId {
-  const own = groupOf(layout, id)
-  if (own !== layout.activeGroup) return layout.activeGroup
-  return groupOrder(layout.root).find((group) => group !== own) ?? own
+/** The panes, the active one first, then by when they were last active,
+ * then in the order the tree shows them. */
+function groupsByRecency(layout: CenterLayout): GroupId[] {
+  return [...new Set([layout.activeGroup, ...(layout.recentGroups ?? []), ...groupOrder(layout.root)])]
+}
+
+/** Where a tab opened from tab `source` goes, so `source` stays in sight:
+ * - `beside`: the pane active last other than `source`'s, else `source`'s
+ *   own, or the active pane when `source` is not open
+ * - `side`: the pane after `source`'s, or after the active one when `source`
+ *   is not open, else a new pane split off to its right, else that pane */
+export function targetGroup(layout: CenterLayout, source: TabId | undefined, place: "beside" | "side"): TabPlacement {
+  const own = source === undefined ? undefined : groupOf(layout, source)
+  if (place === "beside") return { group: own === undefined ? layout.activeGroup : (groupsByRecency(layout).find((group) => group !== own) ?? own) }
+  const origin = own ?? layout.activeGroup
+  const order = groupOrder(layout.root)
+  const next = order[order.indexOf(origin) + 1]
+  if (next !== undefined) return { group: next }
+  return order.length < MAX_GROUPS ? { split: "right", beside: origin } : { group: origin }
+}
+
+/** Opens `tab` as `placement` says, or where it is open already. A new
+ * pane takes it kept, and becomes the active one only when `focus`. */
+export function placeTab(layout: CenterLayout, tab: CenterTab, placement: TabPlacement, options: OpenOptions, newId: () => string): CenterLayout {
+  if ("group" in placement) return openTab(layout, tab, { ...options, group: placement.group })
+  if (layout.tabs[tabId(tab)] !== undefined) return openTab(layout, tab, options)
+  const split = splitWith(openTab(layout, tab, { group: placement.beside }), tabId(tab), placement.beside, placement.split, newId)
+  return options.focus ? split : focusGroup(split, layout.activeGroup)
 }
 
 export function activeTab(layout: CenterLayout): TabId {
@@ -286,44 +313,51 @@ function settleChat(layout: CenterLayout): CenterLayout {
   return chat === layout.chat ? layout : { ...layout, chat }
 }
 
+/** Makes `group` the active pane, remembering it as the pane active last. */
+function activate(layout: CenterLayout, group: GroupId): CenterLayout {
+  return { ...layout, activeGroup: group, recentGroups: [...new Set([group, layout.activeGroup, ...(layout.recentGroups ?? [])])] }
+}
+
 export function focusGroup(layout: CenterLayout, group: GroupId): CenterLayout {
-  return layout.groups[group] && layout.activeGroup !== group ? settleChat({ ...layout, activeGroup: group }) : layout
+  return layout.groups[group] && layout.activeGroup !== group ? settleChat(activate(layout, group)) : layout
+}
+
+/** Brings `id` to the front of its pane, leaving the active pane as it is. */
+function showTab(layout: CenterLayout, id: TabId): CenterLayout {
+  const group = groupOf(layout, id)
+  if (group === undefined || layout.groups[group]!.active === id) return layout
+  const current = layout.groups[group]!
+  return settleChat(withGroup(layout, group, { ...current, active: id, recent: remember(current.recent, id) }))
 }
 
 export function focusTab(layout: CenterLayout, id: TabId): CenterLayout {
   const group = groupOf(layout, id)
-  if (group === undefined) return layout
-  const current = layout.groups[group]!
-  if (current.active === id && layout.activeGroup === group) return layout
-  return settleChat({ ...withGroup(layout, group, { ...current, active: id, recent: remember(current.recent, id) }), activeGroup: group })
+  return group === undefined ? layout : focusGroup(showTab(layout, id), group)
 }
 
 export interface OpenOptions {
   group?: GroupId
   focus?: boolean
+  /** Brings it to the front of its pane without making that pane the active one. */
+  show?: boolean
   /** Opens it in the group's preview tab, which the next preview replaces.
    * Without it, a preview tab it is already in is kept. */
   preview?: boolean
 }
 
 /** Adds `tab` after the shown tab of the active group, or of `group`, unless
- * it is open already. Either way it comes to the front when `focus`. */
+ * it is open already. Either way it comes to the front when `focus` or `show`. */
 export function openTab(layout: CenterLayout, tab: CenterTab, options: OpenOptions = {}): CenterLayout {
   const id = tabId(tab)
-  if (layout.tabs[id] !== undefined) {
-    const kept = options.preview ? layout : keepTab(layout, id)
-    return options.focus ? focusTab(kept, id) : kept
-  }
+  const reveal = (opened: CenterLayout) => (options.focus ? focusTab(opened, id) : options.show ? showTab(opened, id) : opened)
+  if (layout.tabs[id] !== undefined) return reveal(options.preview ? layout : keepTab(layout, id))
   const group = options.group !== undefined && layout.groups[options.group] ? options.group : layout.activeGroup
   const current = layout.groups[group]!
-  if (options.preview && current.preview !== undefined) {
-    const replaced = renameTab(layout, current.preview, id, tab)
-    return options.focus ? focusTab(replaced, id) : replaced
-  }
+  if (options.preview && current.preview !== undefined) return reveal(renameTab(layout, current.preview, id, tab))
   const index = Math.max(current.tabs.indexOf(current.active) + 1, pinnedCount(current))
   const tabs = [...current.tabs.slice(0, index), id, ...current.tabs.slice(index)]
   const opened = withGroup({ ...layout, tabs: { ...layout.tabs, [id]: tab } }, group, options.preview ? { ...current, tabs, preview: id } : { ...current, tabs })
-  return options.focus ? focusTab(opened, id) : settleChat(opened)
+  return reveal(settleChat(opened))
 }
 
 /** Keeps `id` open when the next preview opens. */
@@ -446,8 +480,9 @@ function removeGroup(layout: CenterLayout, group: GroupId): CenterLayout {
   if (root === null) return layout
   const groups = { ...layout.groups }
   delete groups[group]
-  const activeGroup = layout.activeGroup === group ? groupOrder(root)[0]! : layout.activeGroup
-  return { ...layout, root, groups, activeGroup }
+  const recentGroups = layout.recentGroups?.filter((other) => other !== group)
+  const activeGroup = layout.activeGroup === group ? (recentGroups?.[0] ?? groupOrder(root)[0]!) : layout.activeGroup
+  return { ...layout, root, groups, activeGroup, ...(recentGroups && { recentGroups }) }
 }
 
 /** Moves `id` into `group` at `index`, or reorders it there, and keeps it.
@@ -491,7 +526,7 @@ export function splitWith(layout: CenterLayout, id: TabId, target: GroupId, edge
   const leaf: LayoutNode = { kind: "group", id: group }
   const root = insertBeside(detached.root, target, leaf, orientation, before, newId)
   const groups = { ...detached.groups, [group]: withPinned({ tabs: [id], active: id, recent: [id] }, Number(isPinned(layout, id))) }
-  return settleChat({ ...detached, root, groups, activeGroup: group })
+  return settleChat(activate({ ...detached, root, groups }, group))
 }
 
 /** Shows the chat `tab` as `placement` says. */
@@ -653,6 +688,7 @@ const layoutSchema = z.strictObject({
   ),
   tabs: z.record(z.string(), tabSchema),
   activeGroup: z.string(),
+  recentGroups: z.array(z.string()).optional(),
   chat: z.string().nullable().optional(),
 })
 
@@ -750,8 +786,9 @@ function repairLayout(stored: unknown): CenterLayout {
   }
   const root = prune(repairSizes(parsed.root), placeOnce)
   if (root === null || Object.keys(groups).length > MAX_GROUPS) return DEFAULT_LAYOUT
-  const activeGroup = groups[parsed.activeGroup] ? parsed.activeGroup : groupOrder(root)[0]!
-  return settleChat({ version: LAYOUT_VERSION, root, groups, tabs, activeGroup, chat: parsed.chat ?? null })
+  const recentGroups = parsed.recentGroups && [...new Set(parsed.recentGroups)].filter((group) => groups[group] !== undefined)
+  const activeGroup = groups[parsed.activeGroup] ? parsed.activeGroup : (recentGroups?.[0] ?? groupOrder(root)[0]!)
+  return settleChat({ version: LAYOUT_VERSION, root, groups, tabs, activeGroup, ...(recentGroups && { recentGroups }), chat: parsed.chat ?? null })
 }
 
 function repairSizes(node: LayoutNode): LayoutNode {

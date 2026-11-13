@@ -3,7 +3,7 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { tabId, worktreeKey, type WorktreeTab } from "@/center/model"
+import { groupOf, tabId, worktreeKey, type WorktreeTab } from "@/center/model"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { EVENTS_PATH } from "@/events/stream"
 import { SELF_NODE } from "@/lib/node"
@@ -241,6 +241,53 @@ test("Enter on a selected commit opens its tab", async () => {
   const commit = { kind: "commit" as const, ...WORKTREE, id: C3 }
   expect(store.getState().center.tabs[tabId(commit)]).toEqual(commit)
   expect(store.getState().center.groups.main!.active).toBe(tabId(commit))
+})
+
+const row = (summary: string) => grid().querySelector<HTMLElement>(`[aria-label="${summary}"]`)!
+const mouse = (type: "dblclick" | "auxclick", target: HTMLElement, init: MouseEventInit = {}) => act(async () => { target.dispatchEvent(new MouseEvent(type, { bubbles: true, ...init })) })
+const commitId = (id: string) => tabId({ kind: "commit", ...WORKTREE, id })
+
+/** The graph in a pane of its own, left of the one the chat shows in. */
+async function besideChat() {
+  const mounted = await mount()
+  act(() => mounted.store.getState().splitCenterTab(ID, "main", "left"))
+  return { ...mounted, graphGroup: groupOf(mounted.store.getState().center, ID)! }
+}
+
+test("a double-clicked commit opens as the preview in the pane beside the graph, which keeps the keyboard, and the next replaces it", async () => {
+  const { store, graphGroup } = await besideChat()
+  await mouse("dblclick", row("Add logout"))
+  expect(store.getState().center.groups.main).toMatchObject({ active: commitId(C2), preview: commitId(C2) })
+  expect(store.getState().center.activeGroup).toBe(graphGroup)
+
+  await mouse("dblclick", row("Fix typo"))
+  expect(store.getState().center.groups.main).toMatchObject({ active: commitId(C1), preview: commitId(C1) })
+  expect(store.getState().center.tabs[commitId(C2)]).toBeUndefined()
+})
+
+test.each<[string, (target: HTMLElement) => Promise<void>, boolean]>([
+  ["Enter keeps it and gives it the keyboard", async target => { await act(async () => target.click()); await press("Enter") }, true],
+  ["a middle click keeps it and leaves the keyboard", target => mouse("auxclick", target, { button: 1 }), false],
+])("beside the graph, %s", async (_, open, focused) => {
+  const { store, graphGroup } = await besideChat()
+  await open(row("Fix login"))
+  const center = store.getState().center
+  expect(center.groups.main).toMatchObject({ active: commitId(C3) })
+  expect(center.groups.main!.preview).toBeUndefined()
+  expect(center.activeGroup).toBe(focused ? "main" : graphGroup)
+})
+
+test("with the graph alone, a double-clicked commit opens in its pane, and with Ctrl in a new pane beside it", async () => {
+  const { store } = await mount()
+  await mouse("dblclick", row("Add logout"))
+  expect(store.getState().center.groups.main).toMatchObject({ active: commitId(C2), preview: commitId(C2) })
+
+  await mouse("dblclick", row("Fix typo"), { ctrlKey: true })
+  const center = store.getState().center
+  const side = groupOf(center, commitId(C1))!
+  expect(side).not.toBe("main")
+  expect(center.groups[side]).toEqual({ tabs: [commitId(C1)], active: commitId(C1), recent: [commitId(C1)] })
+  expect(center.activeGroup).toBe("main")
 })
 
 test("View Commit opens the commit's tab, and Open on the code host opens its page in a new window", async () => {

@@ -189,6 +189,6 @@ function FileRow({ file, open, toggle, commands }: { file: CommitFile; open: boo
     <FileStats stats={file.stats} />
     <StatusLetter status={file.status} />
     <Action label="Open File" reason={commands.present(file.path) ? null : NOT_IN_WORKTREE} onClick={() => commands.openFile(file.path)}><FileIcon /></Action>
-    <Action label="Open Changes" onClick={() => commands.openChanges(file, true)}><GitCompareIcon /></Action>
+    <Action label="Open Changes" onClick={() => commands.openChanges(file, { keep: true })}><GitCompareIcon /></Action>
   </div>
 }

@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button"
 import { copy } from "@/lib/clipboard"
 import type { workbenchClient } from "../../client"
 import { errorMessage, SHORT_HASH } from "../../model"
+import { onMiddleClick, openIntent } from "../../open"
 import type { RangeFiles } from "../../schema"
 import { OpenOnHostButton } from "../commit-detail"
 import { FileViewAction, GRAPH_VIEW, useFileView } from "../file-view"
@@ -157,8 +158,8 @@ function Files({ detail, commands, view }: { detail: RangeFiles; commands: FileC
     <div role="list" aria-label="Changed files" className="-mx-3 my-1">
       {changeRows(detail.files, tree, closed).map(row => row.kind === "file"
         ? <CommitFileMenu key={row.path} file={row} commands={commands}>
-          <div role="listitem" tabIndex={0} title={changeTitle(row)} aria-label={`${row.path}, ${row.status}`} onClick={() => commands.openChanges(row, false)} onDoubleClick={() => commands.openChanges(row, true)}
-            onKeyDown={event => { if (event.key === "Enter") commands.openChanges(row, true) }}
+          <div role="listitem" tabIndex={0} title={changeTitle(row)} aria-label={`${row.path}, ${row.status}`} onClick={event => commands.openChanges(row, openIntent(event, false))} onDoubleClick={event => commands.openChanges(row, openIntent(event, true))}
+            onAuxClick={onMiddleClick(intent => commands.openChanges(row, intent))} onKeyDown={event => { if (event.key === "Enter") commands.openChanges(row, openIntent(event, true)) }}
             className="group/row flex h-[22px] w-full min-w-0 cursor-default items-center gap-1 pr-3 text-left outline-none hover:bg-accent focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring">
             <Indent depth={row.depth} start={FILE_START} gap={FILE_GAP} />
             {tree && <ChevronSpace />}
@@ -179,6 +180,6 @@ function Files({ detail, commands, view }: { detail: RangeFiles; commands: FileC
     {count === 0 && <p className="text-xs text-muted-foreground">No files changed.</p>}
     {detail.truncated && <p className="text-xs text-muted-foreground">More files changed than shown.</p>}
     {view ? <Button variant="secondary" size="sm" className="mt-1 w-full rounded-sm" onClick={view}>View Commit</Button>
-      : first && <Button variant="secondary" size="sm" className="mt-1 w-full rounded-sm" onClick={() => commands.openChanges(first, true)}>Open All Changes</Button>}
+      : first && <Button variant="secondary" size="sm" className="mt-1 w-full rounded-sm" onClick={() => commands.openChanges(first, { keep: true })}>Open All Changes</Button>}
   </div>
 }

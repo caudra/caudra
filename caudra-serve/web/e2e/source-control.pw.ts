@@ -366,6 +366,35 @@ test("a commit opens in a tab of its own, with every file's diff, its parents an
   expect(errors).toEqual([])
 })
 
+test("beside another pane, the graph opens commits there as one preview and keeps the keyboard", async ({ page }, info) => {
+  test.skip(!!info.project.use.isMobile, "a phone shows one pane")
+  test.setTimeout(120_000)
+  const { runtime, root } = await fixture(`scm-panes-${info.project.name}`)
+  const errors: string[] = []
+  page.on("pageerror", error => errors.push(error.message))
+  const session = await signIn(page, runtime, root)
+
+  const commits = await openGraph(page, session)
+  await page.getByTestId("graph-tab").click({ button: "right" })
+  await page.getByRole("menuitem", { name: "Split right", exact: true }).click()
+  const panes = page.getByTestId("main-tabs")
+  await expect(panes).toHaveCount(2)
+  const graphPane = panes.filter({ has: page.getByTestId("graph-tab") })
+  const commitTab = (summary: string) => page.getByTestId("commit-tab").filter({ hasText: summary })
+
+  await commits.getByRole("row", { name: EDGE_COMMIT, exact: true }).dblclick()
+  await expect(commitTab(EDGE_COMMIT)).toHaveAttribute("aria-selected", "true")
+  await expect(graphPane.getByTestId("commit-tab")).toHaveCount(0)
+  await expect(page.getByTestId("graph-tab")).toHaveAttribute("aria-selected", "true")
+  await expect(commits).toBeFocused()
+
+  await commits.getByRole("row", { name: "Add a", exact: true }).dblclick()
+  await expect(commitTab("Add a")).toHaveAttribute("aria-selected", "true")
+  await expect(commitTab(EDGE_COMMIT)).toHaveCount(0)
+  await expect(commits).toBeFocused()
+  expect(errors).toEqual([])
+})
+
 test("a shallow clone notes where its history ends, its edge commit links no parent, and Fetch More brings the rest", async ({ page }, info) => {
   test.setTimeout(120_000)
   const { runtime, root } = await fixture(`scm-origin-${info.project.name}`)

@@ -1,16 +1,37 @@
 import { toast } from "sonner"
 
-import { chatTabId, type DiffTarget, type WorktreeRef } from "@/center/model"
+import { chatTabId, type DiffTarget, type TabId, type WorktreeRef } from "@/center/model"
 import type { Attachment } from "@/composer/draft"
 import { usePhoneLayout } from "@/hooks/use-mobile"
 import { usePanel } from "@/router"
 import { useApp } from "@/store"
-import type { DiffOptions, OpenFileOptions } from "@/store/center"
+import type { DiffOptions, OpenFileOptions, Placing } from "@/store/center"
 
 export const OPEN_IN_MERGE_EDITOR = "Open in Merge Editor"
+const MIDDLE_BUTTON = 1
 
-/** Opens files, diffs, merges, commits and the commit graph in tabs. A phone shows the tabs, which its panels cover. */
-export function useOpenInTab() {
+/** How a gesture opens a tab. */
+export type OpenIntent = Omit<Placing, "source">
+
+type Gesture = { ctrlKey: boolean; metaKey: boolean; altKey: boolean; button?: number }
+
+/** What a click or key asks for: Ctrl, Cmd or Alt opens to the side, and a
+ * middle click keeps the tab and leaves the keyboard where it is. */
+export function openIntent(gesture: Gesture, keep: boolean): OpenIntent {
+  const middle = gesture.button === MIDDLE_BUTTON
+  return { keep: keep || middle, side: gesture.ctrlKey || gesture.metaKey || gesture.altKey, background: middle }
+}
+
+/** An `onAuxClick` handler that opens on a middle click. */
+export function onMiddleClick(open: (intent: OpenIntent) => void): (event: Gesture) => void {
+  return event => { if (event.button === MIDDLE_BUTTON) open(openIntent(event, true)) }
+}
+
+/** Opens files, diffs, merges, commits and the commit graph in tabs. A phone
+ * shows the tabs, which its panels cover. Opened from tab `source`, they open
+ * where `source` stays in sight, except on a phone, which shows one tab and
+ * never splits. */
+export function useOpenInTab(source?: TabId) {
   const phone = usePhoneLayout()
   const { setPanel } = usePanel()
   const openFile = useApp(state => state.openFile)
@@ -19,14 +40,15 @@ export function useOpenInTab() {
   const openCommit = useApp(state => state.openCommit)
   const openMerge = useApp(state => state.openMerge)
   const revealInFiles = useApp(state => state.revealInFiles)
+  const where: Placing = phone ? { side: false } : source === undefined ? {} : { source }
   const show = () => { if (phone) setPanel("chat") }
   return {
-    file: (worktree: WorktreeRef, path: string, options?: OpenFileOptions) => { openFile(worktree, path, options); show() },
+    file: (worktree: WorktreeRef, path: string, options?: OpenFileOptions) => { openFile(worktree, path, { ...options, ...where }); show() },
     /** Opens the file and selects it in the Files tree, which a desktop shows at once. */
-    reveal: (worktree: WorktreeRef, path: string) => { openFile(worktree, path); revealInFiles(worktree, path); setPanel(phone ? "chat" : "files") },
-    diff: (worktree: WorktreeRef, path: string, target: DiffTarget, options?: DiffOptions) => { openDiff(worktree, path, target, options); show() },
+    reveal: (worktree: WorktreeRef, path: string, intent?: OpenIntent) => { openFile(worktree, path, { ...intent, ...where }); revealInFiles(worktree, path); setPanel(phone ? "chat" : "files") },
+    diff: (worktree: WorktreeRef, path: string, target: DiffTarget, options?: DiffOptions) => { openDiff(worktree, path, target, { ...options, ...where }); show() },
     graph: (worktree: WorktreeRef, commit?: string) => { openGraph(worktree, commit); show() },
-    commit: (worktree: WorktreeRef, id: string) => { openCommit(worktree, id); show() },
+    commit: (worktree: WorktreeRef, id: string, intent?: OpenIntent) => { openCommit(worktree, id, { ...intent, ...where }); show() },
     merge: (worktree: WorktreeRef, path: string, conflict?: number) => { openMerge(worktree, path, conflict); show() },
   }
 }

@@ -9,12 +9,13 @@ import {
   focusedSession,
   focusGroup,
   placeChat,
+  placeTab,
+  targetGroup,
   type ChatPlacement,
   closeTab,
   DEFAULT_LAYOUT,
   flatTabs,
   focusTab,
-  groupBeside,
   groupOf,
   groupOrder,
   ALL_SCOPE,
@@ -158,16 +159,79 @@ test("splitting stops at the most groups", () => {
 })
 
 test.each([
-  ["in the active group opens in the first other one", T1, T1, "main"],
-  ["in the first group, active, opens in the next one", T2, T2, "g1"],
+  ["in the active group opens in the pane active before", T1, T1, "main"],
+  ["in the first group, active, opens in the pane active before", T2, T2, "g1"],
   ["out of the active group opens in the active one", T2, T1, "main"],
-])("a tab opened from a terminal %s", (_, focused, terminal, group) => {
+])("a tab opened from a tab %s", (_, focused, source, group) => {
   const split = splitWith(withTerminals(1, 2), T1, "main", "right", ids())
-  expect(groupBeside(focusTab(split, focused), terminal)).toBe(group)
+  expect(targetGroup(focusTab(split, focused), source, "beside")).toEqual({ group })
 })
 
-test("a tab opened from a terminal alone in one group opens in its own", () => {
-  expect(groupBeside(withTerminals(1), T1)).toBe("main")
+/** Panes `main` (the new chat and T3), `g1` (T1) and `g2` (T2), left to right. */
+function threePanes(): CenterLayout {
+  return splitWith(splitWith(withTerminals(1, 2, 3), T1, "main", "right", ids()), T2, "g1", "right", () => "g2")
+}
+
+test("a tab opened beside a tab goes to the pane active last, not the first one the tree shows", () => {
+  const layout = [FIRST_CHAT_TAB, T2, T1].reduce(focusTab, threePanes())
+  expect(groupOrder(layout.root)).toEqual(["main", "g1", "g2"])
+  expect(targetGroup(layout, T1, "beside")).toEqual({ group: "g2" })
+})
+
+test.each<[string, TabId | undefined]>([
+  ["alone in its pane opens in its own", T1],
+  ["not open opens in the active pane", "terminal:gone"],
+  ["unnamed opens in the active pane", undefined],
+])("a tab opened from a tab %s", (_, source) => {
+  expect(targetGroup(withTerminals(1), source, "beside")).toEqual({ group: "main" })
+})
+
+test.each<[string, TabId | undefined, ReturnType<typeof targetGroup>]>([
+  ["the pane after its own", FIRST_CHAT_TAB, { group: "g1" }],
+  ["a new pane to the right of the last one", T2, { split: "right", beside: "g2" }],
+  ["the pane after the active one when it names no tab", undefined, { group: "g2" }],
+])("a tab opened to the side goes to %s", (_, source, placement) => {
+  expect(targetGroup(focusTab(threePanes(), T1), source, "side")).toEqual(placement)
+})
+
+test("a tab opened to the side of the last pane stays in it once there are the most panes", () => {
+  const newId = ids()
+  let layout = withTerminals(...Array.from({ length: MAX_GROUPS }, (_, index) => index + 1))
+  for (let id = 1; id < MAX_GROUPS; id++) layout = splitWith(layout, tabId(terminal(id)), "main", "right", newId)
+  const last = groupOrder(layout.root).at(-1)!
+  expect(targetGroup(layout, layout.groups[last]!.active, "side")).toEqual({ group: last })
+})
+
+test("a tab placed in a new pane opens kept there, and the active pane stays unless it takes the keyboard", () => {
+  const layout = withTerminals(1)
+  const quiet = placeTab(layout, file("a.ts"), { split: "right", beside: "main" }, { show: true, preview: true }, ids())
+  expect(quiet.groups.g1).toEqual({ tabs: [A], active: A, recent: [A] })
+  expect(quiet.activeGroup).toBe("main")
+  expect(quiet.recentGroups).toEqual(["main", "g1"])
+  expect(placeTab(layout, file("a.ts"), { split: "right", beside: "main" }, { focus: true }, ids()).activeGroup).toBe("g1")
+})
+
+test("a tab shown in another pane comes to its front and leaves the active pane", () => {
+  const split = focusTab(splitWith(withTerminals(1, 2), T1, "main", "right", ids()), T2)
+  const shown = openTab(split, file("a.ts"), { group: "g1", show: true, preview: true })
+  expect(shown.groups.g1).toMatchObject({ active: A, preview: A })
+  expect(shown.activeGroup).toBe("main")
+  expect(openTab(shown, terminal(1), { show: true }).groups.g1!.active).toBe(T1)
+  expect(openTab(shown, terminal(1), { show: true }).activeGroup).toBe("main")
+})
+
+test("closing the active pane's last tab activates the pane active before it", () => {
+  const layout = [FIRST_CHAT_TAB, T2, T1].reduce(focusTab, threePanes())
+  const closed = closeTab(layout, T1)
+  expect(closed.activeGroup).toBe("g2")
+  expect(closed.recentGroups).toEqual(["g2", "main"])
+})
+
+test("a stored pane history keeps only the panes the layout has, once each", () => {
+  const layout = threePanes()
+  const stored = parseLayout(JSON.stringify({ ...layout, recentGroups: ["gone", "g1", "g1", "main"] }))
+  expect(stored.recentGroups).toEqual(["g1", "main"])
+  expect(parseLayout(JSON.stringify({ ...layout, activeGroup: "gone", recentGroups: ["g2"] })).activeGroup).toBe("g2")
 })
 
 test("moving the last tab out of a group removes the group and its split", () => {
