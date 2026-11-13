@@ -3625,7 +3625,7 @@ mod tests {
         use crate::agent::ModelSlot;
         use crate::app::mode::Mode;
         use crate::app::tests::{btw_reply, gated_provider};
-        use crate::test_host::runtime_tasks;
+        use crate::test_host::{runtime_queue, runtime_tasks};
 
         const ROOT: &str = "/projects/removed";
         const WAIT: Duration = Duration::from_secs(5);
@@ -3802,7 +3802,7 @@ mod tests {
                 commits: Vec::new(),
                 paste_ranges: Vec::new(),
             });
-            let (queue, run_id) = (runtime.handles.queue.clone(), runtime.app.run_id);
+            let (queue, run_id) = (runtime_queue(&runtime.handles), runtime.app.run_id);
             queue
                 .push(QueueItem::prepared(
                     input,
@@ -3822,6 +3822,10 @@ mod tests {
                 leave,
                 reply,
             );
+            if runtime.vacating.is_some() {
+                vacate_landed(&mut runtime);
+                let _ = runtime.settled_vacate(false, Instant::now());
+            }
             let refused = answered.try_recv();
             let held = runtime.handles.vacating();
             script.responses.send(btw_reply(PICKED)).unwrap();
