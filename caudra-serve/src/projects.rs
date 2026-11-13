@@ -13,7 +13,7 @@ use std::fmt::{self, Display, Formatter};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 use std::{fs, io};
 
@@ -26,6 +26,7 @@ use caudra_agent::worktree::git::{GitError, QUERY_TIMEOUT, TREE_TIMEOUT};
 use caudra_agent::worktree::{
     self, Backend, Changes, NewWorktree, Removal, RemoveRequest, WorktreeError, counterpart, label,
 };
+use caudra_files::fs::watch::{DirWatch, Heard};
 use caudra_files::scm::ops;
 use caudra_files::scm::remote::NamedWebRemote;
 use caudra_files::scm::repo::Repo;
@@ -1031,6 +1032,10 @@ pub struct Projects {
     browsers: Arc<Browsers>,
     /// Told as the projects, the terminals or the browsers change.
     changes: NodeChanges,
+    /// Where git records the checkouts of the repositories listed, watched
+    /// from the first listing that has one, `None` once the watch could not
+    /// start.
+    checkouts: OnceLock<Option<Mutex<DirWatch>>>,
     /// What a hub across a link may reach, when a hub's are all it serves.
     roots: Option<Arc<Roots>>,
     caudra_dirs: CaudraDirs,
@@ -1132,6 +1137,7 @@ impl Projects {
             changing,
             terminals: Arc::new(Terminals::new(changes.clone())),
             changes,
+            checkouts: OnceLock::new(),
             roots: None,
             caudra_dirs: CaudraDirs::resolve(),
             #[cfg(test)]
@@ -1364,6 +1370,7 @@ impl Projects {
                 found.remove(&gone.root);
             }
         }
+        self.watch_checkouts(found.values().filter_map(|found| found.repository.as_ref()));
         let listed = found.into_iter().map(|(root, found)| project(root, found));
         Ok(match &self.roots {
             Some(roots) => listed
@@ -1371,6 +1378,48 @@ impl Projects {
                 .collect(),
             None => listed.collect(),
         })
+    }
+
+    /// Watches where git records the checkouts of `repositories`, and only
+    /// there, so a worktree added, removed or switched outside the server
+    /// tells the projects changed, as the server's own changes do. A watch
+    /// placed afresh missed what git wrote before it, so it tells them
+    /// changed too, and the next listing reads them again.
+    fn watch_checkouts<'a>(&self, repositories: impl Iterator<Item = &'a RepositoryKey>) {
+        let dirs: HashSet<PathBuf> = repositories.flat_map(checkout::record_dirs).collect();
+        if dirs.is_empty() && self.checkouts.get().is_none() {
+            return;
+        }
+        let Some(watch) = self.checkouts.get_or_init(|| self.watch()) else {
+            return;
+        };
+        if watch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .sync(&dirs)
+        {
+            self.changes.projects();
+        }
+    }
+
+    fn watch(&self) -> Option<Mutex<DirWatch>> {
+        let changes = self.changes.clone();
+        let watch = DirWatch::start(move |heard| {
+            let relist = match heard {
+                Heard::Changed(path) => checkout::records_change(path),
+                Heard::Lost => true,
+            };
+            if relist {
+                changes.projects();
+            }
+        });
+        if watch.is_none() {
+            tracing::warn!(
+                state_dir = %self.storage.path().display(),
+                "could not watch git's records of checkouts, so worktrees changed outside the server show late"
+            );
+        }
+        watch.map(Mutex::new)
     }
 
     /// Adds the project `path` is in, its main checkout when it is a
@@ -2572,6 +2621,8 @@ mod tests {
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::runtime::Builder;
+    use tokio::time;
     use url::form_urlencoded;
 
     use super::{
@@ -2641,6 +2692,10 @@ mod tests {
     #[cfg(unix)]
     const LEFT_RUNNING: &str = "left-running";
     const NO_WORKTREE_CHANGED: &str = "so no worktree was created or removed";
+    /// Bounds a failure: the watch tells a switch in milliseconds.
+    const SWITCH_TOLD_WITHIN: Duration = Duration::from_secs(10);
+    const SWITCH_NEVER_TOLD: &str =
+        "a branch switched outside the server never told the projects changed";
     const STATUS: &str = "status";
     const MAIN: &str = "main";
     const STATE: &str = "state";
@@ -4332,6 +4387,33 @@ mod tests {
         fixture.create(&main, None);
 
         assert!(changes.borrow().projects > added);
+    }
+
+    #[test]
+    fn a_branch_switched_outside_the_server_tells_the_projects_changed() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        fixture.projects.add(&main).unwrap();
+        let mut changes = fixture.projects.changes().subscribe();
+        changes.borrow_and_update();
+
+        git(&linked, &["switch", "--quiet", "--create", OTHER_BRANCH]);
+
+        let runtime = Builder::new_current_thread().enable_time().build().unwrap();
+        runtime
+            .block_on(async { time::timeout(SWITCH_TOLD_WITHIN, changes.changed()).await })
+            .expect(SWITCH_NEVER_TOLD)
+            .unwrap();
+        let branches: Vec<_> = fixture
+            .only_project()
+            .worktrees
+            .unwrap()
+            .into_iter()
+            .map(|worktree| worktree.branch)
+            .collect();
+        assert_eq!(branches, [Some(MAIN.into()), Some(OTHER_BRANCH.into())]);
     }
 
     #[test]
