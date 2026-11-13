@@ -27,7 +27,8 @@ use gix::index::entry::{Flags, Mode, Stage, Stat};
 use gix::lock::File as LockFile;
 use gix::lock::acquire::Fail;
 use gix::object::Kind;
-use gix::object::tree::diff::{Action, Change as TreeChange};
+use gix::object::tree::diff::{Action, Change as TreeChange, ChangeDetached};
+use gix::prelude::TreeDiffChangeExt;
 use gix::refs::{FullName, FullNameRef, TargetRef};
 use gix::remote::Direction;
 use gix::revision::walk::Sorting;
@@ -72,10 +73,10 @@ pub const HISTORY_WALK_LIMIT: usize = 10_000;
 pub const HISTORY_PAGE_LIMIT: usize = 500;
 /// What a detached `HEAD` is called among the refs of its commit.
 const DETACHED_HEAD: &str = "HEAD";
-/// How many paths of one commit are diffed. A merge or a formatting sweep can
-/// touch thousands, and a tab nobody can scroll to the end of is worse than one
-/// that says where it stopped.
-const COMMIT_DIFF_FILES: usize = 100;
+/// How many paths of one commit are listed and line-counted. A merge or a
+/// formatting sweep can touch tens of thousands, and counting their lines is
+/// the slow part of reading a commit.
+const COMMIT_DIFF_FILES: usize = 1_000;
 const MERGE_HEAD: &str = "MERGE_HEAD";
 /// The file every `git fetch` rewrites, in the fetching worktree's git dir.
 const FETCH_HEAD: &str = "FETCH_HEAD";
@@ -174,8 +175,10 @@ pub struct Commit {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct CommitFiles {
     pub files: Vec<CommitPath>,
-    /// Set when [`COMMIT_DIFF_FILES`] cut the walk short.
+    /// Set when `files` leaves paths out.
     pub truncated: bool,
+    /// How many paths changed, those left out included, where that is known.
+    pub total: usize,
 }
 
 pub enum IndexKind {
@@ -2058,29 +2061,61 @@ fn count_hiding(repo: &Repository, from: ObjectId, hidden: ObjectId) -> Result<u
         .map_err(read_error)
 }
 
-/// What changed from `old` to `new`, renames tracked, each path with its line
-/// counts, up to [`COMMIT_DIFF_FILES`] paths.
+/// What changed from `old` to `new`, renames tracked: the first
+/// [`COMMIT_DIFF_FILES`] paths in path order, each with its line counts.
+///
+/// Telling an edited move from an unrelated addition diffs every added file
+/// against every deleted one, which takes many seconds over 2,000 additions
+/// and 100 deletions. A change too big to list whole finds only unedited moves.
 fn tree_files(
     repo: &Repository,
     old: &gix::Tree<'_>,
     new: &gix::Tree<'_>,
 ) -> Result<CommitFiles, ScmError> {
+    let renames = if changed_blobs(old, new, None)?.len() > COMMIT_DIFF_FILES {
+        Rewrites {
+            percentage: None,
+            ..Rewrites::default()
+        }
+    } else {
+        Rewrites::default()
+    };
+    let mut changes = changed_blobs(old, new, Some(renames))?;
+    changes.sort_by(|(a, _), (b, _)| a.relative.cmp(&b.relative));
+    let total = changes.len();
+    changes.truncate(COMMIT_DIFF_FILES);
     let mut cache = repo
         .diff_resource_cache_for_tree_diff()
         .map_err(read_error)?;
-    let mut files = Vec::new();
-    let mut truncated = false;
-    let walked = old
-        .changes()
-        .map_err(|error| ScmError::Read(error.to_string()))?
+    let files = changes
+        .into_iter()
+        .map(|(path, change)| {
+            let stats = line_stats(&change.attach(repo, repo), &mut cache).map_err(read_error)?;
+            Ok(CommitPath { stats, ..path })
+        })
+        .collect::<Result<Vec<_>, ScmError>>()?;
+
+    Ok(CommitFiles {
+        truncated: total > files.len(),
+        files,
+        total,
+    })
+}
+
+/// Every file that differs from `old` to `new`, with `renames` tracked, and
+/// the change that reads its sides.
+fn changed_blobs(
+    old: &gix::Tree<'_>,
+    new: &gix::Tree<'_>,
+    renames: Option<Rewrites>,
+) -> Result<Vec<(CommitPath, ChangeDetached)>, ScmError> {
+    let mut changes = Vec::new();
+    old.changes()
+        .map_err(read_error)?
         .options(|options| {
-            options.track_rewrites(Some(Rewrites::default()));
+            options.track_rewrites(renames);
         })
         .for_each_to_obtain_tree(new, |change| {
-            if files.len() >= COMMIT_DIFF_FILES {
-                truncated = true;
-                return Ok(Action::Break(()));
-            }
             let relative = change.location().to_str_lossy().into_owned();
             let (mark, from) = match change {
                 TreeChange::Addition { entry_mode, .. } if entry_mode.is_blob() => {
@@ -2103,25 +2138,17 @@ fn tree_files(
                 ),
                 _ => return Ok(Action::Continue(())),
             };
-            let stats = line_stats(&change, &mut cache)?;
-            files.push(CommitPath {
+            let path = CommitPath {
                 relative,
                 from,
                 mark,
-                stats,
-            });
+                stats: None,
+            };
+            changes.push((path, change.detach()));
             Ok(Action::Continue(()))
-        });
-    // gix reports a delegate's `Break` as `Cancelled`.
-    if let Err(error) = walked
-        && !truncated
-    {
-        return Err(ScmError::Read(error.to_string()));
-    }
-    // Rename tracking holds additions back until every deletion is seen.
-    files.sort_by(|a, b| a.relative.cmp(&b.relative));
-
-    Ok(CommitFiles { files, truncated })
+        })
+        .map_err(read_error)?;
+    Ok(changes)
 }
 
 fn line_stats(
@@ -2292,6 +2319,9 @@ mod tests {
     use test_case::test_case;
 
     const NOT_LISTED: &str = "the change the test made is not in the status";
+    const ADDED_FILE: &str = "added.txt";
+    const MOVED_FROM: &str = "original.txt";
+    const MOVED_TO: &str = "a-moved.txt";
     const WRONG_SIDE: &str = "the change is filed under the wrong heading";
     const TEST_AUTHOR: &str = "Workbench Test";
     const TEST_EMAIL: &str = "test@example.invalid";
@@ -3872,23 +3902,45 @@ mod tests {
     }
 
     #[test]
-    fn commit_files_stop_at_the_cap_and_say_so() {
+    fn commit_files_keep_the_first_paths_at_the_cap_and_count_the_rest() {
         let tmp = TempDir::new().unwrap();
         let dir = git_repo(tmp.path(), MAIN);
+        let modified: Vec<String> = (0..=COMMIT_DIFF_FILES)
+            .map(|index| format!("modified-{index:04}.txt"))
+            .collect();
         let write_all = |content: &str| {
-            for index in 0..=COMMIT_DIFF_FILES {
-                fs::write(dir.join(format!("file-{index:03}.txt")), content).unwrap();
+            for path in &modified {
+                fs::write(dir.join(path), content).unwrap();
             }
             git(&dir, &["add", "-A"]);
         };
+        fs::write(dir.join(MOVED_FROM), "moved whole\n").unwrap();
         write_all("before\n");
         commit_at(&dir, "first", TEST_SECONDS);
+        fs::write(dir.join(ADDED_FILE), "new\n").unwrap();
+        git(&dir, &["mv", MOVED_FROM, MOVED_TO]);
         write_all("after\n");
         let id = commit_at(&dir, "second", TEST_SECONDS + 1);
 
         let listed = Repo::discover(&dir).unwrap().commit_files(&id).unwrap();
 
-        assert_eq!(listed.files.len(), COMMIT_DIFF_FILES, "{NOT_LISTED}");
+        let kept: Vec<&str> = listed
+            .files
+            .iter()
+            .map(|file| file.relative.as_str())
+            .collect();
+        let first: Vec<&str> = [MOVED_TO, ADDED_FILE]
+            .into_iter()
+            .chain(modified.iter().map(String::as_str))
+            .take(COMMIT_DIFF_FILES)
+            .collect();
+        assert_eq!(kept, first, "{NOT_LISTED}");
+        assert_eq!(
+            listed.files[0].from.as_deref(),
+            Some(MOVED_FROM),
+            "{NOT_LISTED}"
+        );
+        assert_eq!(listed.total, modified.len() + 2, "{NOT_LISTED}");
         assert!(listed.truncated, "{NOT_LISTED}");
     }
 

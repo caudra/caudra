@@ -3600,6 +3600,9 @@ pub enum AgentEvent {
     QueueItemRemoved {
         id: crate::QueueItemId,
         message_id: Option<CaudraId>,
+        /// Why the session took the prompt and ran nothing: the stop its start needed failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<String>,
     },
     /// A host changed the session's queue, which is at `revision` now, so every controller
     /// lists it again. A headless host sends it under [`HOST_EVENT_RUN_ID`], and the TUI under

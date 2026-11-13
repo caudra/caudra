@@ -2916,6 +2916,7 @@ mod tests {
                 })
                 .collect(),
             truncated: false,
+            total: paths.len(),
         }
     }
 
@@ -3152,6 +3153,7 @@ mod tests {
                         CommitFiles {
                             files: files.files.clone(),
                             truncated: files.truncated,
+                            total: files.total,
                         },
                     )
                 })

@@ -1,5 +1,6 @@
 import {
   ArchiveIcon,
+  BotIcon,
   CircleAlertIcon,
   CircleIcon,
   LoaderCircleIcon,
@@ -7,6 +8,8 @@ import {
   MoreHorizontalIcon,
   PinIcon,
   ShieldAlertIcon,
+  SquareTerminalIcon,
+  type LucideIcon,
 } from "lucide-react"
 import { cn } from "cn"
 import { lazy, Suspense, useContext, useEffect, useRef, useState, type ComponentProps, type MouseEvent } from "react"
@@ -23,7 +26,15 @@ import { placeLabel } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
 import { age, ATTENTION_LABELS, sessionAttention, type Attention } from "@/sessions/organization"
 import { SelectionContext } from "@/sessions/selection"
-import { SessionHolder, SessionSubagents, STOPPING, subagentsLabel, useSubagents } from "@/status/session-status"
+import {
+  SessionHolder,
+  SessionSubagents,
+  shellsLabel,
+  STOPPING,
+  subagentsLabel,
+  useShells,
+  useSubagents,
+} from "@/status/session-status"
 import { machineReachable, projectsOf, useApp } from "@/store"
 
 const SessionActions = lazy(() => import("@/sessions/session-actions"))
@@ -146,7 +157,30 @@ export function ArchiveButton({ session }: { session: ListedSession }) {
   )
 }
 
-/** The subagents of the open session; any other row only counts its own. */
+/** `count` as an icon and a number, in words for a tooltip and a screen
+ * reader, and nothing at 0. */
+function RowCount({
+  icon: Icon,
+  count,
+  words,
+  testId,
+}: {
+  icon: LucideIcon
+  count: number
+  words: (count: number) => string
+  testId: string
+}) {
+  if (count === 0) return null
+  return (
+    <span className="flex shrink-0 items-center gap-0.5 tabular-nums" title={words(count)} data-testid={testId}>
+      <Icon aria-hidden />
+      <span aria-hidden>{count}</span>
+      <span className="sr-only">{words(count)}</span>
+    </span>
+  )
+}
+
+/** The subagents and shells of the open session; any other row only counts its own. */
 export function OpenSubagents({ id }: { id: string }) {
   const active = useApp((state) => state.activeSessionId === id)
   return active ? <SessionSubagents id={id} /> : null
@@ -168,6 +202,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
       : null
   )
   const subagents = useSubagents(session.id)
+  const shells = useShells(session.id)
   const { isMobile, setOpenMobile } = useSidebar()
   const touch = useTouchTargets()
   const [activated, setActivated] = useState(false)
@@ -260,10 +295,11 @@ export function SessionRow({ session }: { session: ListedSession }) {
             </span>
           )}
           <SessionHolder id={session.id} node={nodeOf(session)} />
-          {subagents > 0 && !active && (
-            <span className="shrink-0" data-testid="subagent-count">
-              {subagentsLabel(subagents)}
-            </span>
+          {!active && (
+            <>
+              <RowCount icon={BotIcon} count={subagents} words={subagentsLabel} testId="subagent-count" />
+              <RowCount icon={SquareTerminalIcon} count={shells ?? 0} words={shellsLabel} testId="shell-count" />
+            </>
           )}
         </span>
       </span>

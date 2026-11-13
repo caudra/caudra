@@ -1,4 +1,4 @@
-import { CloudOffIcon, LoaderCircleIcon, MonitorIcon, TerminalIcon } from "lucide-react"
+import { CloudOffIcon, LoaderCircleIcon, MonitorIcon, SquareTerminalIcon, TerminalIcon } from "lucide-react"
 
 import { SidebarMenuSub, SidebarMenuSubItem } from "@/components/ui/sidebar"
 import { SELF_NODE, type NodeId } from "@/lib/node"
@@ -15,6 +15,10 @@ export function moreSubagents(count: number): string {
 
 export function subagentsLabel(count: number): string {
   return count === 1 ? "1 subagent" : `${count} subagents`
+}
+
+export function shellsLabel(count: number): string {
+  return count === 1 ? "1 shell running" : `${count} shells running`
 }
 
 function statusOf(statuses: Record<string, Status>, id: string): Status | undefined {
@@ -45,7 +49,7 @@ function Machine({ node }: { node: NodeId }) {
  * session whose holder went offline may still run there, so it says only
  * that. */
 export function SessionHolder({ id, node }: { id: string; node: NodeId }) {
-  const status = useApp((state) => statusOf(state.statuses, id))
+  const status = useSessionStatus(id)
   const held = useApp((state) => heldWhileNotLive(state, id))
   const machine = status?.held_by?.node ?? (node === SELF_NODE ? null : node)
   const terminal = status === undefined ? held : status.state === null || status.holder === "terminal"
@@ -78,6 +82,11 @@ export function SessionHolder({ id, node }: { id: string; node: NodeId }) {
   )
 }
 
+/** What the event stream last told of `id`. */
+export function useSessionStatus(id: string): Status | undefined {
+  return useApp((state) => statusOf(state.statuses, id))
+}
+
 /** How many subagents the session still runs. */
 export function useSubagents(id: string): number {
   return useApp((state) => {
@@ -86,11 +95,18 @@ export function useSubagents(id: string): number {
   })
 }
 
-/** The subagents the session still runs, oldest first, and how many more
- * it runs than it lists. */
+/** How many shell executions the session still runs, `null` where its
+ * holder does not say. */
+export function useShells(id: string): number | null {
+  return useApp((state) => statusOf(state.statuses, id)?.shells ?? null)
+}
+
+/** The subagents the session still runs, oldest first, how many more it
+ * runs than it lists, and how many shell commands it runs. */
 export function SessionSubagents({ id }: { id: string }) {
-  const status = useApp((state) => statusOf(state.statuses, id))
-  if (status === undefined || (status.subagents.length === 0 && status.more === 0)) {
+  const status = useSessionStatus(id)
+  const shells = status?.shells ?? 0
+  if (status === undefined || (status.subagents.length === 0 && status.more === 0 && shells === 0)) {
     return null
   }
   return (
@@ -110,6 +126,15 @@ export function SessionSubagents({ id }: { id: string }) {
       {status.more > 0 && (
         <SidebarMenuSubItem className="px-2 py-0.5 text-xs text-muted-foreground" data-testid="more-subagents">
           {moreSubagents(status.more)}
+        </SidebarMenuSubItem>
+      )}
+      {shells > 0 && (
+        <SidebarMenuSubItem
+          className="flex items-center gap-1.5 px-2 py-0.5 text-xs text-muted-foreground"
+          data-testid="session-shells"
+        >
+          <SquareTerminalIcon aria-hidden className="size-3 shrink-0" />
+          {shellsLabel(shells)}
         </SidebarMenuSubItem>
       )}
     </SidebarMenuSub>

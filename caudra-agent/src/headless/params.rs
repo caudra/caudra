@@ -155,6 +155,9 @@ pub struct TabRuntime {
     /// When a mode selection takes over: a tab leaves the runs nobody prompted in the mode in
     /// force and calls off none of them.
     pub mode_adoption: AdoptionPolicy,
+    /// The front end selects the mode itself as it starts, so a reopened session restores only
+    /// the mode in force from its record, not the selection.
+    pub selects_own_mode: bool,
     /// The front end that opens the session as its controller: its goal runs wait until it
     /// first says whether runs nobody prompted may go, as by then it bound the session and put
     /// its mode in force, and it decides what the session implements from the start.

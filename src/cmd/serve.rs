@@ -344,7 +344,8 @@ pub(super) fn listed_sessions(listing: Result<Vec<PeerInfo>, String>) -> Vec<Lis
             .map(|peer| ListedSession {
                 id: peer.session_id,
                 activity: peer.status.map(|status| {
-                    let mut activity = StatusActivity::new(status.state, status.subagents);
+                    let mut activity =
+                        StatusActivity::new(status.state, status.subagents, status.shells);
                     activity.more = activity.more.saturating_add(status.more);
                     activity
                 }),
@@ -377,14 +378,15 @@ pub(super) fn told_to(status: &StatusFeed) -> ActivitySink {
     Arc::new(move |change: ActivityChange| {
         let (session, doing) = match change {
             ActivityChange::Doing(activity) => {
-                (activity.session, Some((activity.state, activity.subagents)))
+                let doing = (activity.state, activity.subagents, activity.shells);
+                (activity.session, Some(doing))
             }
             ActivityChange::Ended { session } => (session, None),
         };
         match session.parse() {
             Ok(id) => match doing {
-                Some((state, subagents)) => {
-                    status.hosted(id, StatusActivity::new(state, subagents))
+                Some((state, subagents, shells)) => {
+                    status.hosted(id, StatusActivity::new(state, subagents, shells))
                 }
                 None => status.ended(id),
             },

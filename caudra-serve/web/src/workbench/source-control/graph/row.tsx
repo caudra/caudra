@@ -279,6 +279,28 @@ export function sum(detail: RangeFiles, key: "additions" | "deletions"): number 
   return detail.files.reduce((total, file) => total + (file.stats?.[key] ?? 0), 0)
 }
 
+/** What a capped list's line counts cover. */
+export const SHOWN_ONLY = "Lines changed in the files shown"
+
+export function filesChanged({ files, truncated, total }: RangeFiles): string {
+  if (truncated) return `${files.length.toLocaleString()} of ${total.toLocaleString()} files changed`
+  return files.length === 1 ? "1 file changed" : `${files.length.toLocaleString()} files changed`
+}
+
+export function shownNote({ files }: RangeFiles): string {
+  return `Showing the first ${files.length.toLocaleString()} files`
+}
+
+/** How many files `detail` changed and their added and removed lines. */
+export function ChangedCounts({ detail }: { detail: RangeFiles }) {
+  const title = detail.truncated ? SHOWN_ONLY : undefined
+  return <>
+    <span className="font-semibold">{filesChanged(detail)}</span>
+    <span className="text-(--git-added)" title={title}>+{sum(detail, "additions")}</span>
+    <span className="text-destructive" title={title}>−{sum(detail, "deletions")}</span>
+  </>
+}
+
 /** Opens a commit's file as it is now, shown on hover, unless the working tree lacks it. */
 export function OpenFileAction({ path, commands }: { path: string; commands: FileCommands }) {
   return <span className={ON_HOVER} onClick={event => event.stopPropagation()} onDoubleClick={event => event.stopPropagation()} onKeyDown={event => event.stopPropagation()}>

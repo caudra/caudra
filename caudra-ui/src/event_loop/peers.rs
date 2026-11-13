@@ -672,7 +672,15 @@ impl SessionRuntime {
         if self.presence.is_none() {
             return;
         }
-        let status = PeerStatus::new(self.pane_status().state, self.app.running_subagents());
+        let shells = self
+            .app
+            .session_tasks()
+            .map_or(0, |tasks| tasks.shells_snapshot().active_count());
+        let status = PeerStatus::new(
+            self.pane_status().state,
+            self.app.running_subagents(),
+            shells,
+        );
         if let Some(presence) = &mut self.presence {
             let session = &self.app.state.session;
             presence.report(&session.title, Path::new(&session.cwd), status);
@@ -2724,7 +2732,7 @@ mod tests {
             presence.report(
                 SAID,
                 directory.path(),
-                PeerStatus::new(PaneState::Idle, Vec::new()),
+                PeerStatus::new(PaneState::Idle, Vec::new(), 0),
             );
             let releases = host.take_releases();
             let asker = smol::spawn(release_session_in(

@@ -15,6 +15,8 @@ pub struct SessionActivity {
     pub state: PaneState,
     /// Oldest first.
     pub subagents: Vec<PaneSubagent>,
+    /// The shell executions still running, in a turn or in the background.
+    pub shells: usize,
 }
 
 /// What a sink hears of one session: what it does each time that changes,
@@ -37,7 +39,7 @@ pub(crate) struct Activity {
     session: SessionId,
     sink: ActivitySink,
     subagents: Vec<PaneSubagent>,
-    told: Option<PaneState>,
+    told: Option<(PaneState, usize)>,
     subagents_moved: bool,
 }
 
@@ -70,18 +72,19 @@ impl Activity {
         self.subagents_moved |= self.subagents.len() != before;
     }
 
-    /// Tells the sink `state`, unless it was told that already and no
-    /// subagent started or ended since.
-    pub(crate) fn tell(&mut self, state: PaneState) {
-        if self.told == Some(state) && !self.subagents_moved {
+    /// Tells the sink `state` and how many `shells` run, unless it was told
+    /// both already and no subagent started or ended since.
+    pub(crate) fn tell(&mut self, state: PaneState, shells: usize) {
+        if self.told == Some((state, shells)) && !self.subagents_moved {
             return;
         }
-        self.told = Some(state);
+        self.told = Some((state, shells));
         self.subagents_moved = false;
         (self.sink)(ActivityChange::Doing(SessionActivity {
             session: self.session.0.to_string(),
             state,
             subagents: self.subagents.clone(),
+            shells,
         }));
     }
 

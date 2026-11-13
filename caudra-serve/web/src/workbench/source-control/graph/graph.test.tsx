@@ -52,7 +52,7 @@ const GRAPH: GitGraph = {
   upstream: UPSTREAM,
 }
 const RENAME = { path: "src/c.ts", from: "old/c.ts", status: "R" as const, stats: { additions: 0, deletions: 0 } }
-const DETAIL: CommitDetail = { ...GRAPH.commits[0]!, origin: null, files: [{ path: "src/a.ts", status: "M", stats: { additions: 1, deletions: 0 } }, RENAME], truncated: false, web_url: null }
+const DETAIL: CommitDetail = { ...GRAPH.commits[0]!, origin: null, files: [{ path: "src/a.ts", status: "M", stats: { additions: 1, deletions: 0 } }, RENAME], truncated: false, total: 2, web_url: null }
 const entry = (path: string, kind: "file" | "directory") => ({ path, kind, symlink: false, bytes: 0 })
 const WORKTREE_FILES: Record<string, Tree> = { "": { entries: [entry("src", "directory")], truncated: false }, src: { entries: [entry("src/a.ts", "file")], truncated: false } }
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
@@ -81,7 +81,7 @@ async function mount(children = WORKTREE_FILES, graph: GitGraph | ((query: Graph
     graph: mock(async (query: GraphQuery) => typeof graph === "function" ? graph(query) : graph),
     fetchRemote: mock(async (_request?: FetchRequest) => COMMAND),
     commitDetail: mock(async (_id: string) => detail),
-    range: mock(async (_base: string, _head: string) => ({ files: DETAIL.files, truncated: false })),
+    range: mock(async (_base: string, _head: string) => ({ files: DETAIL.files, truncated: false, total: 2 })),
     deleteTag: mock(async (_name: string) => COMMAND),
     deleteRemoteBranch: mock(async (_name: string) => COMMAND),
     switchBranch: mock(async (_name: string) => COMMAND),

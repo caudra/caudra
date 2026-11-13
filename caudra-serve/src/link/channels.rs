@@ -13,7 +13,9 @@ use std::time::Duration;
 
 use axum::body::Body;
 use caudra_agent::native::{NATIVE_PROTOCOL_VERSION, check_version};
-use caudra_link::control::{Control, Counter, Holder, InventorySession, Message};
+use caudra_link::control::{
+    Control, Counter, Holder, InventorySession, Message, StatusActivity, StatusSubagent,
+};
 use caudra_link::identity::random_id;
 use caudra_link::{
     Channel, ChannelKind, CloseCode, Link, LinkError, OpenHeader, PIPE_CAPACITY, PublicIdentity,
@@ -44,7 +46,7 @@ use super::{
 use crate::SERVE_LIMITS;
 use crate::acp_socket::{AcpConnector, SOCKET_LIMITS};
 use crate::auth::Principal;
-use crate::events::{StatusFeed, saved_open};
+use crate::events::{Activity, StatusFeed, saved_open};
 use crate::lifetime::Lifetime;
 use crate::node::{AcpClient, Caller, Node, SessionsClock};
 use crate::projects::Projects;
@@ -66,7 +68,8 @@ pub(crate) struct NodeSession {
     pub id: CaudraId,
     pub title: String,
     pub project: String,
-    pub state: Option<PaneState>,
+    /// `None` where its holder does not say what it does.
+    pub activity: Option<Activity>,
 }
 
 /// Where a node learns which sessions it holds and what each does.
@@ -94,7 +97,7 @@ impl SessionSource for HostedSessions {
                     .cwd
                     .map(|cwd| cwd.display().to_string())
                     .unwrap_or_default(),
-                state: self.feed.activity(open.id).map(|activity| activity.state),
+                activity: self.feed.activity(open.id),
             })
             .collect()
     }
@@ -545,24 +548,16 @@ async fn announce(link: &Link, served: &Served) -> LinkError {
                 .try_for_each(|part| control.send(part));
         }
         for session in current.values() {
-            let Some(state) = session.state else {
+            let Some(activity) = &session.activity else {
                 continue;
             };
             if told_now.is_ok()
                 && told
                     .get(&session.id)
-                    .is_none_or(|told| told.state != session.state)
+                    .is_none_or(|told| told.activity != session.activity)
             {
                 revision += 1;
-                told_now = control.send(Message::Status {
-                    session: session.id.to_string(),
-                    revision: Counter(revision),
-                    run_id: Counter(0),
-                    epoch: Counter(0),
-                    state: state_name(state).to_owned(),
-                    needs_attention: matches!(state, PaneState::Blocked(_)),
-                    queue_revision: Counter(0),
-                });
+                told_now = control.send(status(session.id, Counter(revision), activity));
             }
         }
         for session in saved.difference(&told_saved) {
@@ -690,6 +685,32 @@ async fn hear(link: &Link) -> LinkError {
     }
 }
 
+/// The status message that tells what `session` does.
+fn status(session: CaudraId, revision: Counter, activity: &Activity) -> Message {
+    Message::Status {
+        session: session.to_string(),
+        revision,
+        run_id: Counter(0),
+        epoch: Counter(0),
+        state: state_name(activity.state).to_owned(),
+        needs_attention: matches!(activity.state, PaneState::Blocked(_)),
+        queue_revision: Counter(0),
+        activity: Some(StatusActivity {
+            subagents: activity
+                .subagents
+                .iter()
+                .map(|subagent| StatusSubagent {
+                    id: subagent.id.clone(),
+                    name: subagent.name.clone(),
+                    started_at_ms: Counter(subagent.started_at_ms),
+                })
+                .collect(),
+            more: activity.more,
+            shells: activity.shells,
+        }),
+    }
+}
+
 /// How a status message names `state`.
 pub(crate) fn state_name(state: PaneState) -> &'static str {
     match state {
@@ -756,7 +777,7 @@ mod tests {
                 id: self.shown,
                 title: String::new(),
                 project: self.root.path().display().to_string(),
-                state: None,
+                activity: None,
             }]
         }
 

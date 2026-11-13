@@ -235,6 +235,7 @@
       }
     ],
     "truncated": false,
+    "total": 3,
     "web_url": "https://example.com/team/repo/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "boundary": true,
     "origin": {
@@ -255,7 +256,8 @@
         }
       }
     ],
-    "truncated": true
+    "truncated": true,
+    "total": 2
   },
   "stashes": {
     "stashes": [

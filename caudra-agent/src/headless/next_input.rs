@@ -42,6 +42,8 @@ pub(super) enum NextInput {
     Automation,
     /// A settled session's selection, put in force without a turn.
     Adopt(Box<AgentInput>),
+    /// The work a move into plan waited on finished.
+    PlanSettled,
 }
 
 impl NextInput {
@@ -83,6 +85,7 @@ impl NextInput {
                 | Self::PauseLifted
                 | Self::GoalKickoff
                 | Self::Adopt(_)
+                | Self::PlanSettled
         )
     }
 
@@ -121,6 +124,7 @@ impl NextInput {
                     displayed,
                     ..
                 } => {
+                    prompts.taken.push((id, input.message_id));
                     prompts.queued_run = run_id;
                     prompts.interrupting |= admission == PromptAdmission::Interrupt;
                     if displayed && !alone {
@@ -147,12 +151,19 @@ impl NextInput {
 pub(super) struct QueuedPrompts {
     inputs: Vec<AgentInput>,
     consumed: Vec<QueueConsumedItem>,
+    /// Every item the queue handed over, those its clients already show included.
+    pub(super) taken: Vec<(QueueItemId, Option<CaudraId>)>,
     /// An interrupt took the place of the run before it.
     pub(super) interrupting: bool,
     queued_run: u64,
 }
 
 impl QueuedPrompts {
+    /// The mode the prompts were stamped with, one for all of them.
+    pub(super) fn mode(&self) -> Option<&AgentMode> {
+        self.inputs.first().map(|input| &input.mode)
+    }
+
     /// Whether every prompt carries the reminder of what a restart cut off, as a front end's
     /// resume does.
     fn resume_cut_off_work(&self) -> bool {

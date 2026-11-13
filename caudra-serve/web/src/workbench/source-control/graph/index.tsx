@@ -19,7 +19,7 @@ import { useInWorktree } from "../working-tree"
 import { changesetFiles, changesetOf, commitActions, fileCommands, type Changeset } from "./actions"
 import { refStates } from "./format"
 import { laneLines, LANE_WIDTH, ROW_HEIGHT, type RowGraph } from "./lanes"
-import { CommitFileRow, CommitFolderRow, CommitRow, FILE_INDENT, GRAPH_ROW, inHoverCard, Lanes, ShallowNotice, type LaneLines } from "./row"
+import { CommitFileRow, CommitFolderRow, CommitRow, FILE_INDENT, GRAPH_ROW, inHoverCard, Lanes, ShallowNotice, shownNote, type LaneLines } from "./row"
 import { useGraphSource } from "./graph-source"
 import { useGraphRequests } from "./requests"
 import { useBranchSessions } from "./session-marks"
@@ -104,7 +104,7 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
       else {
         for (const change of changeRows(detail.files, tree, closed[key] ?? new Set())) result.push({ kind: "change", key: `${key}:${change.kind}:${change.path}`, changeset, row: change, lanes })
         if (detail.files.length === 0) result.push({ kind: "note", key: `${key}:empty`, text: "No files changed", lanes })
-        if (detail.truncated) result.push({ kind: "note", key: `${key}:truncated`, text: "More files changed than shown", lanes })
+        if (detail.truncated) result.push({ kind: "note", key: `${key}:truncated`, text: shownNote(detail), lanes })
       }
     }
     if (graph.loading && graph.items.length > 0) result.push({ kind: "loading", key: "loading" })

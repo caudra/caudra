@@ -42,6 +42,9 @@ pub(crate) const DATA_KIND: &str = "kind";
 pub(crate) const RATE_LIMIT_KIND: &str = "rate_limit";
 pub(crate) const PLAN_CHOICE_NEEDED: &str = "the prompt would run in Plan behind work running outside Plan; send it again with _meta.caudra.planChoice \"queue\" to run it next or \"stop\" to stop that work";
 pub(crate) const PLAN_CHOICE_KIND: &str = "planChoice";
+pub(crate) const PLAN_STOP_FAILED: &str = "the work running outside Plan did not stop";
+pub(crate) const SEND_AGAIN_TO_RETRY: &str = "send the prompt again to retry";
+pub(crate) const STOP_FAILED_KIND: &str = "stopFailed";
 
 pub(crate) fn json_str(e: &(impl Display + ?Sized)) -> Value {
     Value::String(e.to_string())
@@ -125,6 +128,16 @@ pub(crate) fn plan_choice_needed() -> AcpError {
         ErrorCode::InvalidRequest,
         PLAN_CHOICE_NEEDED,
         json!({ DATA_DETAILS: PLAN_CHOICE_NEEDED, DATA_KIND: PLAN_CHOICE_KIND }),
+    )
+}
+
+/// A Plan prompt the session took and ran nothing for, since the work its start stops did not
+/// stop for `reason`.
+pub(crate) fn stop_failed(reason: &str) -> AcpError {
+    described(
+        ErrorCode::InternalError,
+        &format!("{PLAN_STOP_FAILED}: {reason}; {SEND_AGAIN_TO_RETRY}"),
+        json!({ DATA_DETAILS: reason, DATA_KIND: STOP_FAILED_KIND }),
     )
 }
 
