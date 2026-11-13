@@ -444,4 +444,42 @@ mod tests {
             "{IMPLEMENT_UNWOKEN}"
         );
     }
+
+    const STARTED_WHILE_STOPPING: &str =
+        "a session fenced for a stop must start nothing it holds and keep it queued";
+
+    /// A host stopping the session fences its queue before the cancel that ends the running
+    /// turn, so the claim after that turn finds the session closing with the prompt still
+    /// waiting, while every host still holds it open.
+    #[test]
+    fn a_queue_fenced_for_a_stop_is_closed_with_its_prompt_still_waiting() {
+        let (sender, receiver) = queue();
+        let session_queue = SessionQueue::new(sender, Arc::default(), Arc::new(|| None));
+        session_queue
+            .submit(prompt(PROMPT), PromptAdmission::Queue, None)
+            .unwrap();
+        session_queue.fence_for_stop();
+        let (_open, closed) = flume::bounded::<()>(1);
+
+        let next = block_on(next_claim(
+            &receiver,
+            &session_queue,
+            &closed,
+            || false,
+            || false,
+            || Some(FIRST_GENERATION),
+            || {},
+        ));
+
+        assert!(
+            matches!(next, NextInput::Closed),
+            "{STARTED_WHILE_STOPPING}"
+        );
+        let waiting: Vec<_> = session_queue
+            .entries()
+            .into_iter()
+            .map(|entry| entry.summary)
+            .collect();
+        assert_eq!(waiting, [PROMPT], "{STARTED_WHILE_STOPPING}");
+    }
 }

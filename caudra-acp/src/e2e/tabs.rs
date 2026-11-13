@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use caudra_agent::AgentMode;
 use caudra_agent::StoredSession;
+use caudra_agent::headless::TabRuntime;
 use caudra_agent::session::control::{ControlReply, ModeModel, SessionCommand};
 use caudra_providers::model::Model;
 use caudra_storage::StateDir;
@@ -58,6 +59,8 @@ const UNATTACHED: &str = "a client a refused load left unattached prompts as a s
 const PLAN_FILE: &str = "plan.md";
 const CLIENT_PROMPT: &str = "now rename bar to baz";
 const CLIENT_REPLY: &str = "Renamed again.";
+const STARTED_AS_IT_CLOSED: &str =
+    "a session closed mid-turn must start nothing new and keep its queue for its next open";
 const NATIVE_PROMPT_UNSHOWN: &str =
     "a session that is not a tab shows its clients no prompt its native client sends";
 /// How long a release must keep waiting while another process holds the lock every lease takes.
@@ -114,6 +117,16 @@ fn attach(
     lease: &Arc<SessionLease>,
     cwd: &Path,
 ) -> Result<NativeAttachment, agent_client_protocol_schema::v1::Error> {
+    attach_as(host, session, lease, cwd, TabParams::default())
+}
+
+fn attach_as(
+    host: &Host,
+    session: &StoredSession,
+    lease: &Arc<SessionLease>,
+    cwd: &Path,
+    tab: TabParams,
+) -> Result<NativeAttachment, agent_client_protocol_schema::v1::Error> {
     smol::block_on(host.host.open_native(
         Open::Attach {
             session: Box::new(session.clone()),
@@ -121,7 +134,7 @@ fn attach(
             cwd: cwd.to_path_buf(),
             plan: None,
         },
-        TabParams::default(),
+        tab,
     ))
 }
 
@@ -933,5 +946,65 @@ fn a_tab_load_replays_the_conversation_its_runtime_wrote() {
             [REPLY],
             "{loaded:#?}"
         );
+    });
+}
+
+/// A tab closing its session mid-turn, with a prompt waiting behind the turn, starts nothing
+/// new: the stop fences the queue before its cancel ends the turn, so the session claims
+/// nothing after it. The close ends within the host's stop budget, the host stops cleanly, and
+/// the prompt waits in the session's queue when the tab opens it again. The session runs
+/// without background tasks, as a TUI's does with them off, so nothing but the fence keeps the
+/// turn's end from claiming the prompt before it sees the session closed.
+#[test]
+fn a_tab_session_closed_mid_turn_keeps_the_prompt_behind_it_for_its_next_open() {
+    super::isolated(|| {
+        let without_background = || TabParams {
+            runtime: TabRuntime {
+                without_background: true,
+                ..TabRuntime::default()
+            },
+            ..TabParams::default()
+        };
+        let host = Host::for_tabs(None, None);
+        let client = host.connect();
+        let (cwd, script) = client.project(PROJECT);
+        let (session, lease) = held(&cwd);
+        let mut attachment =
+            attach_as(&host, &session, &lease, &cwd, without_background()).unwrap();
+        drop(lease);
+        queue(&attachment, PROMPT, AgentMode::Build);
+        script.requested();
+        queue(&attachment, CLIENT_PROMPT, AgentMode::Build);
+        let tab = attachment.session.take().unwrap();
+        drop(attachment);
+
+        let closed = smol::block_on(future::or(
+            async {
+                tab.release().await;
+                true
+            },
+            async {
+                Timer::after(STOP_WITHIN).await;
+                false
+            },
+        ));
+        let started = script.requests.try_recv().is_ok();
+        assert!(closed && !started, "{STARTED_AS_IT_CLOSED}");
+        let stored = StoredSession::load(session.id, &StateDir::resolve().unwrap()).unwrap();
+        let lease =
+            Arc::new(SessionLease::acquire(&StateDir::resolve().unwrap(), session.id).unwrap());
+        let reopened = attach_as(&host, &stored, &lease, &cwd, without_background()).unwrap();
+        let kept: Vec<String> = reopened
+            .reads
+            .queue
+            .entries()
+            .into_iter()
+            .map(|entry| entry.summary)
+            .collect();
+        smol::block_on(reopened.session.unwrap().close());
+        drop(lease);
+        host.shutdown();
+
+        assert_eq!(kept, [CLIENT_PROMPT], "{STARTED_AS_IT_CLOSED}");
     });
 }
