@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { promisify } from "node:util"
 import { hideSidebarSheet, openSettings } from "./settings"
+import { LIVE_SERVICE } from "./live"
 
 const exec = promisify(execFile)
 const HOST = "github.com"
@@ -14,7 +15,7 @@ const TOKEN = "fixture-token"
 const LAYOUTS_KEY = "caudra-center-layouts"
 type Runtime = { binary: string; env: Record<string, string>; project: string }
 
-test.skip(!!process.env.CAUDRA_E2E_GITHUB_LIVE_REPO, "Checkout tests require service fixtures and a local bare remote")
+test.skip(LIVE_SERVICE, "Checkout tests require service fixtures and a local bare remote")
 
 async function fixture(name: string, conflict: boolean) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8")) as Runtime

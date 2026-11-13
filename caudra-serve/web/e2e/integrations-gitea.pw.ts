@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import { hideSidebarSheet, openSettings } from "./settings"
+import { LIVE_SERVICE } from "./live"
 
 const exec = promisify(execFile)
 const FORGEJO_HOST = "forgejo.example.test"
@@ -26,7 +27,7 @@ const ISSUE_TITLE = "Greet people by name"
 const ATTACHMENT_ALT = "The greeting in English"
 type Runtime = { binary: string; env: Record<string, string>; project: string }
 
-test.skip(!!process.env.CAUDRA_E2E_GITHUB_LIVE_REPO, "This test needs fixture responses")
+test.skip(LIVE_SERVICE, "This test needs fixture responses")
 
 async function fixture(name: string, host: string) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8")) as Runtime

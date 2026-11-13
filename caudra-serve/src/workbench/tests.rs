@@ -129,6 +129,8 @@ const HOSTED_REMOTE: &str = "git@example.com:team/repo.git";
 const HOSTED_HOST: &str = "example.com";
 const HOSTED_PATH: &str = "team/repo";
 const HOSTED_COMMITS: &str = "https://example.com/team/repo/commit/";
+const HOSTED_PORT_REMOTE: &str = "https://example.com:3443/team/repo.git";
+const HOSTED_PORT_HOST: &str = "example.com:3443";
 const MERGE_DID_NOT_CONFLICT: &str = "the fixture merge was meant to stop on a conflict";
 const CACHE_STABLE: &str = "a repeated diff must send the same structure";
 const UNDO_NOT_WARNED: &str = "undoing a pushed commit must say it was pushed";
@@ -1177,6 +1179,18 @@ fn commit_detail_lists_files_refs_and_line_counts(_: ()) {
     assert_eq!(
         fixture.json("git/status")["remote"],
         json!({"host": HOSTED_HOST, "path": HOSTED_PATH})
+    );
+    git(
+        fixture.root.path(),
+        &["remote", "set-url", ORIGIN, HOSTED_PORT_REMOTE],
+    );
+    assert_eq!(
+        fixture.json("git/status")["remote"],
+        json!({"host": HOSTED_PORT_HOST, "path": HOSTED_PATH})
+    );
+    git(
+        fixture.root.path(),
+        &["remote", "set-url", ORIGIN, HOSTED_REMOTE],
     );
     fixture.refused_read("git/commit?id=zzzz", INVALID_ID);
     assert_eq!(

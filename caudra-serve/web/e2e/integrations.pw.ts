@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import { hideSidebarSheet, openSettings } from "./settings"
+import { LIVE_SERVICE } from "./live"
 import { CHANGE_REQUEST_COMPOSED } from "./model"
 
 const exec = promisify(execFile)
@@ -29,7 +30,7 @@ const EDITED_TITLE = "Move the greeting into a reusable module"
 const LABEL = "bug"
 const REVIEWER = "grace"
 
-test.skip(!!process.env.CAUDRA_E2E_GITHUB_LIVE_REPO, "The server answers from GitHub, not from fixtures, while CAUDRA_E2E_GITHUB_LIVE_REPO is set")
+test.skip(LIVE_SERVICE, "The server answers from a live service, not from fixtures, while a live spec runs")
 
 async function fixture(name: string) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
