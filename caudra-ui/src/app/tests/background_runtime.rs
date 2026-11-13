@@ -4625,12 +4625,35 @@ fn settling_background_task_preserves_submission_without_launching() {
                 .is_empty()
         );
         assert_eq!(fixture.app.subagent_input_box.draft().text, RETRY_TASK);
-        assert_eq!(
-            fixture.app.status_bar.flash_text(),
-            Some(crate::app::tasks::CONTINUATION_SETTLING)
-        );
-        assert!(fixture.app.task_continuation.is_none());
         assert!(fixture.requests.is_empty());
+        if fixture.app.runtime_in_process {
+            assert_eq!(
+                fixture.app.status_bar.flash_text(),
+                Some(crate::app::tasks::CONTINUATION_SETTLING)
+            );
+            assert!(fixture.app.task_continuation.is_none());
+        } else {
+            fixture.app.flush_task_continuation().await;
+            assert!(fixture.app.subagent_input_box.is_empty());
+            assert!(fixture.app.task_continuation.is_none());
+            assert!(fixture.requests.is_empty());
+            fixture
+                .child
+                .reply
+                .send(response(
+                    ContentBlock::ToolUse {
+                        id: STEERED_CALL.into(),
+                        name: MISSING_TOOL.into(),
+                        input: json!({}),
+                        thought_signature: None,
+                    },
+                    StopReason::ToolUse,
+                ))
+                .unwrap();
+            let guided = fixture.requests.recv_async().await.unwrap();
+            assert!(mentions(&guided, RETRY_TASK));
+            drop(guided);
+        }
         fixture.close().await;
     }));
 }
