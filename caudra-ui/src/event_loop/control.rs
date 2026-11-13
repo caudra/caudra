@@ -1930,6 +1930,7 @@ mod tests {
         SessionRuntime, SessionTransition, SpawnCtx, WORKSPACE_UNSETTLED, Wake, canonical_cwd,
     };
     use crate::loading_screen::LoadProgress;
+    use crate::test_host::runtime_queue;
     #[cfg(unix)]
     use crate::test_host::{
         capped, joined_opener_on, opener_hosted, runtime_workflow, serving_host,
@@ -1951,6 +1952,7 @@ mod tests {
     const REPLY_DEADLINE: Duration = Duration::from_secs(60);
     const REMOTE_TARGET: &str = "the rebind target is a remote one";
     const STEP_NEVER_LANDED: &str = "the tab's step never landed";
+    const QUEUE_DISAGREED: &str = "the tab never showed the queue its session's runtime holds";
     const RAN_DURING_RESTORE: &str =
         "a controller's prompt must queue and wait while the tab's own restore holds the turn";
     const NEVER_RAN_AFTER_RESTORE: &str = "a prompt queued during a restore never ran after it";
@@ -5710,7 +5712,7 @@ mod tests {
     /// a test queues stays where it put it.
     fn paused_runtime() -> (SessionRuntime, SpawnCtx) {
         let (runtime, ctx) = held_runtime();
-        runtime.handles.queue.sender().set_paused(true);
+        runtime_queue(&runtime.handles).sender().set_paused(true);
         (runtime, ctx)
     }
 
@@ -5744,14 +5746,29 @@ mod tests {
         (runtime, ctx, script)
     }
 
+    /// Waits until the tab shows the queue whoever runs its session holds: at once in place,
+    /// and once the host's listing reached a joined tab's copy.
+    fn queue_agrees(runtime: &SessionRuntime) {
+        let held = runtime_queue(&runtime.handles);
+        let deadline = Instant::now() + REPLY_DEADLINE;
+        while runtime.app.queue.snapshot_entries() != held.entries() {
+            assert!(Instant::now() < deadline, "{QUEUE_DISAGREED}");
+            thread::yield_now();
+        }
+    }
+
+    /// The revision of the queue whoever runs the tab's session holds, which its controllers
+    /// name.
+    fn queue_revision(runtime: &SessionRuntime) -> u64 {
+        runtime_queue(&runtime.handles).sender().revision().get()
+    }
+
     /// The messages waiting in the tab's session queue for its runtime, in order, with who
     /// queued each.
     fn queued_messages(
         runtime: &SessionRuntime,
     ) -> Vec<(QueueItemId, AgentInput, Option<Controller>)> {
-        runtime
-            .handles
-            .queue
+        runtime_queue(&runtime.handles)
             .sender()
             .entries(|id, item, _| match item {
                 QueueItem::Message {
@@ -8406,7 +8423,8 @@ mod tests {
         else {
             panic!("{EXPECTED_QUEUED}");
         };
-        let revision = runtime.handles.queue.sender().revision().get();
+        queue_agrees(&runtime);
+        let revision = queue_revision(&runtime);
         if stale {
             assert!(runtime.app.queue.begin_edit(item.id).is_some());
             assert!(
@@ -8415,8 +8433,9 @@ mod tests {
                     .queue
                     .finish_edit(item.id, queued_message(LOCAL_PROMPT))
             );
+            queue_agrees(&runtime);
         }
-        let before = runtime.handles.queue.sender().revision().get();
+        let before = queue_revision(&runtime);
         let mut replacement = identity.clone();
         replacement.message = EDITED_PROMPT.into();
         replacement.message_id = Some(CaudraId::generate());
@@ -8453,10 +8472,10 @@ mod tests {
             assert!(
                 matches!(result, Err(ControlError::StaleQueue { expected, actual }) if expected == revision && actual == before)
             );
-            assert_eq!(runtime.handles.queue.sender().revision().get(), before);
+            assert_eq!(queue_revision(&runtime), before);
         } else {
             assert!(matches!(result, Ok(true)));
-            assert!(runtime.handles.queue.sender().revision().get() > revision);
+            assert!(queue_revision(&runtime) > revision);
         }
         let queued = queued_messages(&runtime);
         let [(id, input, returned)] = queued.as_slice() else {
@@ -8509,13 +8528,16 @@ mod tests {
         else {
             panic!("{EXPECTED_QUEUED}");
         };
+        queue_agrees(&runtime);
         if held {
             assert!(runtime.app.queue.hold_item(item.id));
         }
-        let before_edit = runtime.handles.queue.sender().revision().get();
+        queue_agrees(&runtime);
+        let before_edit = queue_revision(&runtime);
         runtime.app.queue.select(item.id);
         runtime.handle_native_input(Msg::Key(key(KeyCode::Enter)));
-        let revision = runtime.handles.queue.sender().revision().get();
+        queue_agrees(&runtime);
+        let revision = queue_revision(&runtime);
         assert!(revision > before_edit);
         assert!(runtime.app.queue.snapshot_entries()[0].editing);
         let input = runtime
@@ -8562,7 +8584,7 @@ mod tests {
                 .map(|_| ()),
         };
         assert!(matches!(result, Err(ControlError::QueueEditing { id }) if id == item.id));
-        assert_eq!(runtime.handles.queue.sender().revision().get(), revision);
+        assert_eq!(queue_revision(&runtime), revision);
         assert_eq!(
             runtime
                 .app
@@ -8575,6 +8597,7 @@ mod tests {
         );
         runtime.app.input_box.set_input(LOCAL_PROMPT.into());
         runtime.handle_native_input(Msg::Key(key(KeyCode::Enter)));
+        queue_agrees(&runtime);
         let listing = runtime.app.queue.snapshot_entries();
         assert_eq!(listing.len(), 1);
         assert_eq!(listing[0].summary, LOCAL_PROMPT);
