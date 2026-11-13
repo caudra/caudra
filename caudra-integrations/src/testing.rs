@@ -7,9 +7,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::cache::{Cache, MAX_CACHE_BYTES};
-use crate::connection::{Connection, Credential, Host, Http, Secret};
-use crate::limits::Limits;
+use crate::connection::{Connection, Credential, Host, Http, RequestPolicy, Secret};
 use crate::transport::{Method, Request, Response, Transport, TransportError};
 
 pub(crate) const TOKEN: &str = "ghp_canary4711";
@@ -171,12 +169,16 @@ impl Transport for Fake {
     }
 }
 
-pub(crate) fn http(fake: &Arc<Fake>, ttl: Duration) -> Http {
-    Http::new(
-        Arc::clone(fake) as Arc<dyn Transport>,
-        Cache::new(ttl, MAX_CACHE_BYTES),
-        Limits::default(),
-    )
+pub(crate) fn http(fake: &Arc<Fake>) -> Http {
+    Http::standard(Arc::clone(fake) as Arc<dyn Transport>)
+}
+
+/// The default policy, with answers fresh for `fresh_for`.
+pub(crate) fn fresh_for(fresh_for: Duration) -> RequestPolicy {
+    RequestPolicy {
+        fresh_for,
+        ..RequestPolicy::DEFAULT
+    }
 }
 
 /// A connection to `host` holding [`TOKEN`], answered by `fake`, that
@@ -186,6 +188,7 @@ pub(crate) fn connection(fake: &Arc<Fake>, host: &str) -> Connection {
         CONNECTION_ID.to_owned(),
         Host::parse(host).unwrap(),
         Credential::new([(TOKEN_FIELD.to_owned(), Secret::new(TOKEN.to_owned()))].into()),
-        http(fake, Duration::ZERO),
+        http(fake),
+        fresh_for(Duration::ZERO),
     )
 }

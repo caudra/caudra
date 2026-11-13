@@ -78,7 +78,7 @@ pub(super) struct StatusEntry {
 /// change requests of its branches.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub(crate) struct RemoteRef {
-    /// Lowercase.
+    /// Lowercase, with the port an HTTP(S) URL named, as a connection's host has.
     pub host: String,
     pub path: String,
 }
@@ -86,7 +86,7 @@ pub(crate) struct RemoteRef {
 impl From<WebRemote> for RemoteRef {
     fn from(web: WebRemote) -> Self {
         Self {
-            host: web.host().to_ascii_lowercase(),
+            host: web.authority().to_ascii_lowercase(),
             path: web.path().to_owned(),
         }
     }

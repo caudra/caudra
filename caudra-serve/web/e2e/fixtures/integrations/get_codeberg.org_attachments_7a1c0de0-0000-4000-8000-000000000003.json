@@ -1,0 +1,7 @@
+{
+  "status": 200,
+  "headers": {
+    "content-type": "image/png"
+  },
+  "body_file": "octo-hello-greeting.png"
+}

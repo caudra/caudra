@@ -14,7 +14,7 @@ use super::{EMAIL_FIELD, Jira, TOKEN_FIELD};
 use crate::connection::{Connection, Credential, Host, Secret};
 use crate::integration::Integration;
 use crate::issues::IssueTracker;
-use crate::testing::{CONNECTION_ID, Fake, TOKEN, http};
+use crate::testing::{CONNECTION_ID, Fake, TOKEN, fresh_for, http};
 
 const SITE: &str = "acme.atlassian.net";
 const EMAIL: &str = "ada@example.com";
@@ -54,7 +54,8 @@ fn connection(fake: &Arc<Fake>) -> Connection {
             ]
             .into(),
         ),
-        http(fake, Duration::ZERO),
+        http(fake),
+        fresh_for(Duration::ZERO),
     )
 }
 

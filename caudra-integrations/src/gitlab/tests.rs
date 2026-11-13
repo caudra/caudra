@@ -31,7 +31,7 @@ use crate::model::{
 };
 use crate::references::References;
 use crate::repositories::Repositories;
-use crate::testing::{CONNECTION_ID, Fake, TOKEN, TOKEN_FIELD, connection, http};
+use crate::testing::{CONNECTION_ID, Fake, TOKEN, TOKEN_FIELD, connection, fresh_for, http};
 use crate::transport::Method;
 use crate::{IntegrationError, Reason};
 
@@ -189,7 +189,8 @@ fn an_oauth_token_goes_as_a_bearer_token() {
             ]
             .into(),
         ),
-        http(&fake, Duration::ZERO),
+        http(&fake),
+        fresh_for(Duration::ZERO),
     );
 
     GitLab.probe(&connection).unwrap();

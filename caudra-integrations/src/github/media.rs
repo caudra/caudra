@@ -335,7 +335,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::testing::{CONNECTION_ID, Fake, connection, http};
+    use crate::testing::{CONNECTION_ID, Fake, connection, fresh_for, http};
 
     const REPO: &str = "octo/hello";
     const ENTERPRISE: &str = "ghe.example.com";
@@ -387,7 +387,8 @@ mod tests {
             format!("{CONNECTION_ID}-{id}"),
             made.host().clone(),
             made.credential().clone(),
-            http(fake, Duration::ZERO),
+            http(fake),
+            fresh_for(Duration::ZERO),
         )
     }
 

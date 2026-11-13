@@ -28,7 +28,7 @@ export function CommentBox({ label, action, busy, submit }: { label: string; act
   </form>
 }
 
-export function DraftCommentForm({ tabId, path, side, line, start_line, busy, close }: { tabId: string; path: string; side: DraftComment["side"]; line: number; start_line: number | null; busy: boolean; close: () => void }) {
+export function DraftCommentForm({ tabId, path, side, line, start_line, commentRanges, busy, close }: { tabId: string; path: string; side: DraftComment["side"]; line: number; start_line: number | null; commentRanges: boolean; busy: boolean; close: () => void }) {
   const id = useId()
   const [body, setBody] = useState("")
   const draft = useApp(state => state.reviewDrafts[tabId]) ?? EMPTY_REVIEW
@@ -44,7 +44,7 @@ export function DraftCommentForm({ tabId, path, side, line, start_line, busy, cl
   return <form className="space-y-2 rounded border p-3" onSubmit={add}>
     <h4 className="font-medium">Draft a line comment</h4>
     <p className="font-mono text-xs">{path}:{start_line ? `${start_line}-` : ""}{line} ({side} side)</p>
-    <p className="text-xs text-muted-foreground">Shift-click another line on this side to select a range.</p>
+    {commentRanges && <p className="text-xs text-muted-foreground">Shift-click another line on this side to select a range.</p>}
     <label htmlFor={`${id}-body`}>Comment</label><MarkdownTextarea id={`${id}-body`} value={body} onValueChange={setBody} disabled={busy} required />
     <div className="flex gap-2"><Button type="submit" disabled={busy || !body.trim()}>Add draft comment</Button><Button type="button" variant="ghost" disabled={busy} onClick={close}>Cancel</Button></div>
   </form>

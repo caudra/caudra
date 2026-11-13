@@ -1,0 +1,10 @@
+{
+  "status": 429,
+  "headers": {
+    "content-type": "text/plain; charset=utf-8",
+    "retry-after": "600",
+    "ratelimit": "\"baseline\";r=0;t=600",
+    "ratelimit-policy": "\"baseline\";q=2000;w=600"
+  },
+  "body": "Too Many Requests\n"
+}
