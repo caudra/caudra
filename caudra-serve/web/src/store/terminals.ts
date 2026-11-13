@@ -7,7 +7,7 @@ import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { isRevoked, linkedMachines, machineReachable, remoteMachines, servesTerminals, type AppState } from "@/store"
 import { scopeHolds } from "@/store/projects"
 import type { Fetch, TokenStorage } from "@/store/shell"
-import { terminalsApi, type TerminalInfo } from "@/terminal/api"
+import { terminalsApi, type TerminalInfo, type TerminalSize } from "@/terminal/api"
 import type { FileRef } from "@/terminal/file-links"
 import { refusedText, type OpenNotice } from "@/terminal/open"
 import {
@@ -76,7 +76,7 @@ export interface TerminalsState {
   /** Streams `node`'s terminal `id` to `screen` until the link is disposed,
    * in the mode [`terminalMode`] starts it in. */
   linkTerminal: (id: number, screen: Screen, node?: NodeId) => TerminalLink
-  resizeTerminal: (id: number, cols: number, rows: number, node?: NodeId) => void
+  resizeTerminal: (id: number, size: TerminalSize, node?: NodeId) => void
   /** Opens `file`, which `node`'s terminal `id` printed, beside the
    * terminal, or answers why it does not open. */
   openClickedFile: (id: number, node: NodeId, file: FileRef) => Promise<string | null>
@@ -297,8 +297,8 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
           moded: (terminal, mode) => get().updateTerminalStatus(terminal, node, { sync: mode === SYNC_MODE }),
           metrics: measured(id, node),
         }, get().terminalMode),
-      resizeTerminal: (id, cols, rows, node = SELF_NODE) => {
-        api(node).resize(id, cols, rows).catch((error: unknown) => {
+      resizeTerminal: (id, size, node = SELF_NODE) => {
+        api(node).resize(id, size).catch((error: unknown) => {
           if (error instanceof TerminalGone) {
             ended(id, node)
           } else {

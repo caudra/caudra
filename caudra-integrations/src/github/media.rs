@@ -2,7 +2,9 @@
 //! connection's own host, which take its token, and repository files on
 //! GitHub's raw hosts, which take none. An organization that enforces SAML
 //! answers an attachment with its sign-in page instead, so the attachment is
-//! fetched again from the signed URL GitHub renders for it.
+//! fetched again from the signed URL GitHub renders for it. Either side of a
+//! file a pull request changes is read raw through the REST API, with the
+//! token.
 
 use std::num::NonZeroUsize;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
@@ -12,12 +14,13 @@ use lru::LruCache;
 use serde::Serialize;
 use url::Url;
 
-use super::api::Api;
+use super::api::{Api, api_roots};
+use super::pulls::{changed_file_at, contents_url, pull, revision};
 use super::{GitHub, TOKEN_FIELD};
 use crate::IntegrationError;
 use crate::connection::{Connection, Host, Secret};
 use crate::media::{Media, MediaCredential, MediaRequest, fetch, is_plain_segment};
-use crate::model::RepoRef;
+use crate::model::{ChangeRequestRef, RepoRef, Side};
 use crate::transport::{AUTHORIZATION_HEADER, Method, StreamResponse};
 
 const PUBLIC_HOST: &str = "github.com";
@@ -81,6 +84,30 @@ impl Media for GitHub {
         Ok(resolve(connection.host(), url))
     }
 
+    /// The file's contents at the commit through the REST API, with the
+    /// token, so a private repository's files show too.
+    fn revision_media(
+        &self,
+        connection: &Connection,
+        change: &ChangeRequestRef,
+        path: &str,
+        side: Side,
+    ) -> Result<Option<MediaRequest>, IntegrationError> {
+        let file = changed_file_at(connection, change, path)?;
+        let api = Api::new(connection)?;
+        let pull = pull(&api, change)?;
+        revision(&api, connection, change, &pull, &file, side)?
+            .map(|revision| {
+                Ok(MediaRequest {
+                    url: contents_url(&api, change, &revision)?,
+                    credentialed: true,
+                })
+            })
+            .transpose()
+    }
+
+    /// A file under the REST API is read raw from there. Anything else is
+    /// media that markdown links to.
     fn fetch_media(
         &self,
         connection: &Connection,
@@ -88,6 +115,10 @@ impl Media for GitHub {
         media: MediaRequest,
         forwarded: &[(&'static str, String)],
     ) -> Result<StreamResponse, IntegrationError> {
+        let (rest, _) = api_roots(connection.host())?;
+        if rest.admits(&media.url) {
+            return Api::new(connection)?.stream_raw(media.url, forwarded);
+        }
         let signable = media.credentialed && connection.host().as_str() == PUBLIC_HOST;
         if !signable {
             return fetch(connection, media, || credential(connection), forwarded);

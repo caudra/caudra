@@ -1,6 +1,7 @@
 import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
 import { TerminalGone } from "@/terminal/link"
 import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
+import { baseName } from "@/lib/paths"
 import type { FileRef } from "@/terminal/file-links"
 import { openNoticeSchema, type OpenNotice } from "@/terminal/open"
 
@@ -16,12 +17,28 @@ export interface TerminalInfo {
   node?: NodeId
 }
 
+/** What a terminal's tab is named: its command, else its directory's name. */
+export function terminalLabel({ cwd, command }: Pick<TerminalInfo, "cwd" | "command">): string {
+  return command ?? baseName(cwd)
+}
+
+/** A terminal's size in cells, and in CSS pixels as its renderer measured
+ * it, 0 before it did: the server sizes pictures with it as the page does. */
+export interface TerminalSize {
+  cols: number
+  rows: number
+  cellWidth: number
+  cellHeight: number
+  pixelWidth: number
+  pixelHeight: number
+}
+
 export interface TerminalsApi {
   list: () => Promise<TerminalInfo[]>
   /** Starts a login shell in `cwd`, or the server's Caudra on session
    * `resume`. */
   open: (cwd: string, resume?: string) => Promise<TerminalInfo>
-  resize: (id: number, cols: number, rows: number) => Promise<void>
+  resize: (id: number, size: TerminalSize) => Promise<void>
   close: (id: number) => Promise<void>
   /** Throws [`TerminalGone`] once the server no longer runs `id`. */
   ticket: (id: number) => Promise<string>
@@ -64,8 +81,8 @@ export function terminalsApi(fetch: Fetch, storage: TokenStorage, node: NodeId):
   return {
     list: async () => ((await (await call(terminals, "GET")).json()) as TerminalInfo[]).map(placed),
     open: async (cwd, resume) => placed((await (await call(terminals, "POST", { cwd, resume })).json()) as TerminalInfo),
-    resize: async (id, cols, rows) => {
-      await call(terminalPath(id, node), "PUT", { cols, rows })
+    resize: async (id, size) => {
+      await call(terminalPath(id, node), "PUT", size)
     },
     close: async (id) => {
       await call(terminalPath(id, node), "DELETE")

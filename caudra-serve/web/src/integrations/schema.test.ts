@@ -23,7 +23,10 @@ test("accepts nullable read results and rejects unknown check conclusions", () =
   const check = { name: "Build", status: "queued" as const, conclusion: null, url: null, started_at: null, completed_at: null, summary: null }
   expect(checkSchema.parse(check)).toEqual(check)
   expect(checkSchema.safeParse({ ...check, conclusion: "unknown" }).success).toBe(false)
-  expect(fileRevisionsSchema.parse({ path: "image.png", old: null, new: null, binary: true, too_large: false }).binary).toBe(true)
+  const revisions = { path: "image.png", old: null, new: null, binary: true, too_large: false }
+  expect(fileRevisionsSchema.parse(revisions)).toEqual({ ...revisions, old_size: null, new_size: null })
+  expect(fileRevisionsSchema.parse({ ...revisions, old_size: 0, new_size: 123 })).toMatchObject({ old_size: 0, new_size: 123 })
+  expect(fileRevisionsSchema.safeParse({ ...revisions, new_size: -1 }).success).toBe(false)
   expect(threadSchema.parse({ id: "thread", path: "a.ts", line: null, start_line: null, side: "new", resolved: false, outdated: true, can_resolve: false, can_reply: true, comments: [] }).outdated).toBe(true)
 })
 

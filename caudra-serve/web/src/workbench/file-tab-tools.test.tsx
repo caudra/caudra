@@ -4,7 +4,7 @@ import { act } from "react"
 import { tabId, worktreeKey } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "./editors"
-import { FileTabTools, FIND, PREVIEW, SAVE, SOURCE } from "./file-tab-tools"
+import { FileTabTools, FIND, HEX, PREVIEW, SAVE, SOURCE } from "./file-tab-tools"
 import type { Document } from "./model"
 import { mountInApp, unmountAll } from "./source-control/testing"
 
@@ -12,17 +12,20 @@ const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 const KEY = worktreeKey(WORKTREE)
 const CODE = "a.ts"
 const NOTES = "notes.md"
+const IMAGE = "picture.png"
+const BLOB = "data.bin"
 const SAVED = "saved"
 const document = (path: string, draft: string): Document => ({ path, snapshot: { kind: "text", contents: SAVED, hash: "h" }, draft, saving: false, issue: null, error: null })
+const binary = (path: string, contentType: string): Document => ({ path, snapshot: { kind: "binary", bytes: 4, contentType, hash: "h" }, draft: "", saving: false, issue: null, error: null })
 
 afterEach(() => {
   unmountAll()
   retractWorkbench(KEY)
 })
 
-async function mount(path: string, draft: string) {
+async function mount(path: string, draft: string, shown = document(path, draft)) {
   const save = mock(async (_path: string, _overwrite?: boolean) => undefined)
-  const workbench = { documents: { [path]: document(path, draft) }, includeIgnored: false, save }
+  const workbench = { documents: { [path]: shown }, includeIgnored: false, save }
   publishWorkbench(KEY, { worktree: { id: WORKTREE.worktree, root: "/repo", node: SELF_NODE }, client: { worktreeId: WORKTREE.worktree }, workbench } as unknown as HostedWorkbench)
   const id = tabId({ kind: "file", ...WORKTREE, path })
   const { store } = await mountInApp(<FileTabTools id={id} />, store => store.getState().openFile(WORKTREE, path))
@@ -67,4 +70,19 @@ test("Source opens the editor over a preview, and Preview returns to it", async 
 
   await act(async () => button(PREVIEW).click())
   expect(store.getState().sourceOpen[id]).toBe(false)
+})
+
+test("Hex shows a binary file's bytes over its preview, and Preview returns to it", async () => {
+  const { store, id } = await mount(IMAGE, "", binary(IMAGE, "image/png"))
+  expect(buttons()).toEqual([HEX])
+
+  await act(async () => button(HEX).click())
+  expect(store.getState().sourceOpen[id]).toBe(true)
+  expect(buttons()).toEqual([PREVIEW])
+})
+
+test("a binary file without a preview has no tools", async () => {
+  await mount(BLOB, "", binary(BLOB, "application/octet-stream"))
+
+  expect(buttons()).toEqual([])
 })

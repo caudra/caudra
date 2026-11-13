@@ -432,4 +432,51 @@ mod tests {
         proxy.set_nonblocking(true).unwrap();
         assert!(matches!(proxy.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
     }
+
+    #[cfg(target_os = "linux")]
+    mod descriptors {
+        use std::fs::File;
+        use std::os::fd::AsRawFd;
+
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+        use super::{get, listener, serve_once};
+        use crate::ProxyRoute;
+
+        /// `FD_SETSIZE`: the first descriptor `select()` cannot watch.
+        const SELECT_LIMIT: usize = 1024;
+        const OPEN_FILES_NEEDED: u64 = 2 * SELECT_LIMIT as u64;
+        const FILLER: &str = "/dev/null";
+        const RAISE_LIMIT: &str = "the hard open-file limit leaves room past select()'s";
+
+        /// A long-running `caudra serve` holds more than a thousand
+        /// descriptors, so the sockets its requests open are numbered past
+        /// what `select()` can watch. A libcurl built without `poll()`
+        /// refuses those connections.
+        #[test]
+        fn a_socket_numbered_past_select_limit_still_connects() {
+            let limit = getrlimit(Resource::Nofile);
+            if limit
+                .current
+                .is_some_and(|current| current < OPEN_FILES_NEEDED)
+            {
+                let raised = Rlimit {
+                    current: Some(OPEN_FILES_NEEDED),
+                    maximum: limit.maximum,
+                };
+                setrlimit(Resource::Nofile, raised).expect(RAISE_LIMIT);
+            }
+            let held: Vec<File> = (0..SELECT_LIMIT)
+                .map(|_| File::open(FILLER).unwrap())
+                .collect();
+            assert!(held.last().unwrap().as_raw_fd() >= SELECT_LIMIT as i32);
+            let (origin, address) = listener();
+            let server = serve_once(origin);
+            assert_eq!(
+                get(&ProxyRoute::direct(), &format!("http://{address}/")),
+                "ok"
+            );
+            server.join().unwrap();
+        }
+    }
 }

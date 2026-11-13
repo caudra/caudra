@@ -39,6 +39,7 @@ import {
   type Edge,
   type GroupId,
   type OpenOptions,
+  type SavedLayout,
   type SavedLayouts,
   type TabId,
   type WorktreeRef,
@@ -161,6 +162,10 @@ export interface CenterState {
   /** Closes the tabs `drop` names in every scope's layout, and opens those of
    * `add` that no layout holds in the one shown. */
   reconcileCenterTabs: (drop: (tab: CenterTab) => boolean, add: CenterTab[]) => void
+  /** Focuses `tab` where it is open: in the layout shown, else in the layout
+   * put aside that showed last, whose scope it picks. A tab no layout holds
+   * opens in the shown one, after picking a row that lists `cwd` when given. */
+  revealCenterTab: (tab: CenterTab & { node: NodeId }, cwd?: string) => void
   /** Puts the layout shown aside and shows the one of `scope`. */
   showScope: (scope: SessionGroup | null) => void
   /** Forgets the layouts of the scopes `gone` names, but never the one shown. */
@@ -374,6 +379,17 @@ export function createCenterSlice(
       splitCenterTab: (id, group, edge) => update((layout) => splitWith(layout, id, group, edge, newId)),
       resizeCenterSplit: (split, sizes) => update((layout) => resize(layout, split, sizes)),
       reconcileCenterTabs,
+      revealCenterTab: (tab, cwd) => {
+        const id = tabId(tab)
+        if (get().center.tabs[id] === undefined) {
+          const holding = Object.values(savedLayouts())
+            .filter((saved) => scopeKey(saved.scope) !== scopeKey(scope) && saved.layout.tabs[id] !== undefined)
+            .reduce<SavedLayout | null>((last, saved) => (last === null || saved.used > last.used ? saved : last), null)
+          if (holding !== null) get().pickProject(holding.scope)
+          else if (cwd !== undefined) get().pickScopeAt(tab.node, cwd, "instance" in tab ? tab.instance : undefined)
+        }
+        update((layout) => (layout.tabs[id] === undefined ? openTab(layout, tab, { focus: true }) : focusTab(layout, id)))
+      },
       showScope: (next) => {
         if (scopeKey(next) === scopeKey(scope)) return
         const layouts = keepLayout(savedLayouts(), scope, get().center, now())

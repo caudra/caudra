@@ -151,7 +151,7 @@ export default function ImageViewer({
             blob &&
             downloadBlob(
               blob,
-              item.source.type === "file"
+              item.source.type === "file" || item.source.type === "revision"
                 ? item.source.path.split("/").at(-1)!
                 : `image.${blob.type.split("/")[1]}`
             )

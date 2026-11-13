@@ -330,6 +330,9 @@ pub struct FileRevisions {
     pub new: Option<String>,
     pub binary: bool,
     pub too_large: bool,
+    /// The old side's size in bytes, `None` when it is absent or unknown.
+    pub old_size: Option<u64>,
+    pub new_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

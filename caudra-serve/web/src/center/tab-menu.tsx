@@ -415,8 +415,9 @@ function mayAskToNotify(): boolean {
 /** A terminal tab's own items: a new terminal where its shell is, the
  * one-time request to notify when a hidden terminal rings or notifies,
  * when every terminal shows typing before the shell echoes it, and when it
- * shows the latest screen rather than every byte. */
-function TerminalItems({ id, node, kind }: { id: number; node: NodeId; kind: MenuKind }) {
+ * shows the latest screen rather than every byte. The terminal's own
+ * right-click menu lists them too. */
+export function TerminalItems({ id, node, kind }: { id: number; node: NodeId; kind: MenuKind }) {
   const context = kind === "context"
   const Item = context ? ContextMenuItem : DropdownMenuItem
   const Sub = context ? ContextMenuSub : DropdownMenuSub

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 
-import { mediaError, mediaRequest, playTicket } from "./client"
+import { mediaError, mediaRequest, playTicket, sourceObjectUrl } from "./client"
 import { useMediaNode, useMediaWorktree } from "./context"
 import { Download } from "./download"
 import { mediaKey, type FileMedia } from "./model"
@@ -107,9 +107,30 @@ export default function PlaybackPreview({ item }: { item: FileMedia }) {
     player.current = node
   }
   useEffect(() => {
-    if (!player.current) return
+    const element = player.current
+    if (!element) return
+    if (source.current.type === "revision") {
+      session.current = null
+      const controller = new AbortController()
+      let url = ""
+      sourceObjectUrl(source.current, controller.signal, worktree(), node).then(
+        (made) => {
+          url = made
+          if (controller.signal.aborted) URL.revokeObjectURL(made)
+          else element.src = made
+        },
+        (failure) => {
+          if (!controller.signal.aborted) setError(mediaError(failure))
+        }
+      )
+      return () => {
+        controller.abort()
+        element.removeAttribute("src")
+        if (url) URL.revokeObjectURL(url)
+      }
+    }
     const playback = playbackSession(
-      player.current,
+      element,
       (signal) => playTicket(source.current, signal, worktree(), mediaRequest, node),
       setError
     )

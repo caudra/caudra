@@ -5,7 +5,7 @@ import { projectsApi, type Project, type Worktree } from "@/projects/api"
 import { workbenchClient } from "@/workbench/client"
 import { button, cleanup, click, CONNECTION, DESCRIPTOR, HOST, mount, REPO } from "../testing"
 import { orderedOwners, publishConnections, publishFailure, repositoryConnections } from "./model"
-import { CloningProjects, CloneFromService } from "./clone"
+import { BROWSE, CloneForm, CloningProjects, CloneFromService, PARENT_DIRECTORY } from "./clone"
 import { PublishRepository } from "./publish"
 
 const TREE: Worktree = { id: "tree", root: "/code/app", branch: "main", main: true, sessions: [], remote: null }
@@ -13,6 +13,7 @@ const PROJECT: Project = { id: "project", name: "app", root: TREE.root, sessions
 const DATA = { connections: [CONNECTION], integrations: [{ ...DESCRIPTOR, capabilities: { ...DESCRIPTOR.capabilities, repositories: true } }] }
 const REPOSITORY = { path: REPO, description: null, private: true, url: `https://${HOST}/${REPO}`, clone_urls: { https: `https://${HOST}/${REPO}.git`, ssh: null }, default_branch: "main", updated_at: null }
 const CLONE = { id: "clone-id", https_url: REPOSITORY.clone_urls.https, ssh_url: null, parent: "/code", name: "app" }
+const PICKED = "/code/clones"
 const FAILURE = "The remote refused the push"
 const CANCELLED = "Clone cancelled"
 const REFS = { branches: [], remotes: [], tags: [], current: "main", upstream: null, remote_names: [] }
@@ -31,7 +32,7 @@ test("repository capability gates clone and publish, and owners sort user first"
 })
 
 test("clone and publish buttons stay absent without the repository capability", async () => {
-  await mount(<><CloneFromService node={SELF_NODE} /><PublishRepository tree={TREE} /></>, async () => Response.json({ ...DATA, integrations: [DESCRIPTOR] }))
+  await mount(<><CloneFromService onClick={() => {}} /><PublishRepository tree={TREE} /></>, async () => Response.json({ ...DATA, integrations: [DESCRIPTOR] }))
   expect(button("Clone from a service")).toBeUndefined()
   expect(button("Publish to")).toBeUndefined()
 })
@@ -62,6 +63,26 @@ test.each([[], ["origin"]].map(remotes => ({ remotes })))("publish uses a privat
     expect(created).toBe(1)
     expect(requests[2]).toEqual({ path: `/api/n/self/worktrees/${TREE.id}/git/push`, body: { remote, set_upstream: true } })
     expect(document.querySelector('[role="dialog"]')).toBeNull()
+})
+
+test("browse fills the parent directory with the folder chosen, and only the picker closes", async () => {
+  const listed: (string | null)[] = []
+  await mount(<CloneForm node={SELF_NODE} parent="/code" close={() => {}} />, async (path) => {
+    const url = new URL(path, "http://localhost")
+    if (url.pathname === "/api/integrations") return Response.json(DATA)
+    if (url.pathname.endsWith("/folders")) {
+      listed.push(url.searchParams.get("path"))
+      return Response.json({ path: PICKED, parent: "/code", repository: false, folders: [], truncated: false, home: null, roots: null })
+    }
+    return Response.json({ items: [], next_cursor: null })
+  })
+  await click(button(BROWSE))
+  await click(document.querySelector<HTMLElement>('[data-testid="folder-pick"]')!)
+  expect(listed).toEqual(["/code"])
+  expect(document.querySelector('[data-testid="folder-picker"]')).toBeNull()
+  const label = [...document.querySelectorAll("label")].find(label => label.textContent === PARENT_DIRECTORY)!
+  expect((document.getElementById(label.htmlFor) as HTMLInputElement).value).toBe(PICKED)
+  expect(document.querySelector('[role="dialog"]')).not.toBeNull()
 })
 
 test("clone rows support cancellation and retry without losing the destination", async () => {

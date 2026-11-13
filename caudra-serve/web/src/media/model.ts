@@ -5,6 +5,8 @@ import { toolOutputSchema, type ToolOutput } from "@/acp/structured"
 import type { ChatItem } from "@/chat/types"
 import { documentSchema, mediaHashSchema, storedMediaSchema, type StoredMedia } from "./schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
+import { instancePath } from "@/nodes/routing"
+import type { DiffTarget } from "@/workbench/schema"
 
 export type StoredSource = StoredMedia & { type: "media" }
 export type FileSource = {
@@ -13,9 +15,25 @@ export type FileSource = {
   worktreeId?: string
   includeIgnored?: boolean
 }
-export type MediaSource = StoredSource | FileSource
+/** One side of a worktree diff, which the `git/blob` route serves. */
+export type RevisionSource = {
+  type: "revision"
+  worktreeId: string
+  path: string
+  from?: string
+  target: DiffTarget
+  revision?: string
+  base?: string
+  side: "old" | "new"
+  node?: NodeId
+  instance?: string
+}
+export type MediaSource = StoredSource | FileSource | RevisionSource
 export type ImageSource =
-  StoredSource | { type: "base64"; data: string; media_type: string } | FileSource
+  | StoredSource
+  | { type: "base64"; data: string; media_type: string }
+  | FileSource
+  | RevisionSource
 export type ImageMedia = { kind: "image"; title: string; source: ImageSource }
 export type PdfMedia = { kind: "pdf"; title: string; source: MediaSource | null; pages: number }
 export type HtmlMedia = { kind: "html"; title: string; source: StoredSource }
@@ -112,6 +130,8 @@ export function mediaKey(item: MediaItem): string {
       return source.sha256
     case "file":
       return `${source.worktreeId ?? ""}:${source.includeIgnored ?? false}:${source.path}`
+    case "revision":
+      return `revision:${source.node ?? ""}:${source.instance ?? ""}:${source.worktreeId}:${source.target}:${source.base ?? ""}:${source.revision ?? ""}:${source.from ?? ""}:${source.path}:${source.side}`
     case "base64":
       return source.data
   }
@@ -242,6 +262,26 @@ export function markdownImagePath(src: string, cwd: string | null): string | nul
     } else if (part && part !== ".") parts.push(part)
   }
   return parts.length > 0 ? `/${parts.join("/")}` : null
+}
+
+export function revisionUrl({
+  worktreeId,
+  path,
+  from,
+  target,
+  revision,
+  base,
+  side,
+  node,
+  instance
+}: RevisionSource): string {
+  const query = new URLSearchParams({ path, target, side })
+  for (const [name, value] of Object.entries({ from, revision, base }))
+    if (value !== undefined) query.set(name, value)
+  return instancePath(
+    `${nodePrefix(node)}/worktrees/${encodeURIComponent(worktreeId)}/git/blob?${query}`,
+    instance
+  )
 }
 
 export function worktreeImageUrl(

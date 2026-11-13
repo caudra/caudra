@@ -111,6 +111,7 @@ export function Attachments({
             variant="ghost"
             className="size-11 shrink-0"
             aria-label={`Remove ${attachment.name}`}
+            data-keeps-keyboard
             onClick={() => remove(attachment.id)}
           >
             <XIcon />

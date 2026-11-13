@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test"
 import { execFile } from "node:child_process"
-import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
@@ -8,8 +8,12 @@ import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
 
 const exec = promisify(execFile)
 const FILE = "notes.txt"
+const BRANCH = "draft"
+const CHANGED = "draft.txt"
+const PICKED = "picked"
+const HIDDEN = ".hidden"
 
-test("removing a project archives its session and closes its terminal and tabs", async ({ page }, info) => {
+test("a refusal and the removal dialog link what they name, and removing a project archives its session and closes its terminal and tabs", async ({ page }, info) => {
   test.skip(info.project.name !== "desktop", "the sidebar's rows and dialog are the same on a phone")
   test.setTimeout(120_000)
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -24,6 +28,9 @@ test("removing a project archives its session and closes its terminal and tabs",
   await git("config", "commit.gpgsign", "false")
   await git("add", ".")
   await git("commit", "-m", "test: project fixture")
+  const linked = `${root}.worktrees/${BRANCH}`
+  await git("worktree", "add", "-b", BRANCH, linked)
+  await writeFile(join(linked, CHANGED), "Keeps the worktree.\n")
   const errors: string[] = []
   page.on("pageerror", (error) => errors.push(error.message))
 
@@ -50,12 +57,31 @@ test("removing a project archives its session and closes its terminal and tabs",
 
   await page.getByTestId("scope").filter({ visible: true }).click()
   const row = page.getByTestId("project-item").filter({ has: page.getByTestId("project").filter({ hasText: name }) })
+  const worktree = row.getByTestId("worktree").filter({ hasText: BRANCH })
+  await expect(worktree).toBeVisible()
+  await worktree.hover()
+  await worktree.getByTestId("remove-worktree").click()
+  await row.getByTestId("confirm-remove").click()
+  await expect(row.getByTestId("refusal")).toContainText("uncommitted changes")
+  await row.getByTestId("refusal-blockers").getByRole("button", { name: CHANGED, exact: true }).click()
+  await expect(page.getByRole("tab", { name: new RegExp(CHANGED), selected: true })).toBeVisible()
+
+  await page.getByTestId("scope").filter({ visible: true }).click()
   await row.hover()
   await row.getByTestId("remove-project").click()
   const dialog = page.getByTestId("remove-project-dialog")
+  await expect(dialog).toContainText("Terminals (1)")
+  await dialog.getByRole("button", { name, exact: true }).click()
+  await expect(dialog).toHaveCount(0)
+  await expect(page.locator('[data-testid="terminal-tab"][aria-selected="true"]')).toBeVisible()
+
+  await page.getByTestId("scope").filter({ visible: true }).click()
+  await row.hover()
+  await row.getByTestId("remove-project").click()
   await expect(dialog).toContainText("Sessions to archive (1)")
   await expect(dialog).toContainText("Terminals (1)")
-  await expect(dialog).toContainText(`Tabs on this page (1)${FILE}`)
+  await expect(dialog).toContainText(`Tabs on this page (2)`)
+  await expect(dialog).toContainText(FILE)
   await dialog.getByTestId("confirm-remove-project").click()
 
   await expect(row).toHaveCount(0)
@@ -65,5 +91,37 @@ test("removing a project archives its session and closes its terminal and tabs",
   await page.keyboard.press("Escape")
   await page.getByText("Archived", { exact: true }).click()
   await expect(page.locator(`[data-testid="session-row"][data-session-id="${session.split("/").at(-1)}"]`)).toBeVisible()
+  expect(errors).toEqual([])
+})
+
+test("the folder browser adds the folder it shows as a project and picks it, and shows hidden folders on request", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "the folder browser is the same dialog on a phone")
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const parent = join(runtime.project, `folders-${info.project.name}`)
+  await mkdir(join(parent, PICKED), { recursive: true })
+  await mkdir(join(parent, HIDDEN))
+  const shown = await realpath(parent)
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await page.getByTestId("scope").filter({ visible: true }).click()
+  await page.getByTestId("add-project").first().click()
+  const picker = page.getByTestId("folder-picker")
+  const path = picker.getByTestId("folder-path")
+  await path.fill(parent)
+  await path.press("Enter")
+  await expect(picker.getByTestId("folder-row")).toHaveText([PICKED])
+  await picker.getByLabel("Show hidden", { exact: true }).check()
+  await expect(picker.getByTestId("folder-row")).toHaveText([HIDDEN, PICKED])
+  await picker.getByLabel("Show hidden", { exact: true }).uncheck()
+  await picker.getByTestId("folder-row").filter({ hasText: PICKED }).click()
+  await expect(path).toHaveValue(join(shown, PICKED))
+  await picker.getByTestId("folder-pick").click()
+
+  await expect(picker).toHaveCount(0)
+  await expect(page.getByTestId("project").filter({ hasText: PICKED })).toHaveAttribute("data-active", "true")
+  await expect(page.getByTestId("scope-label").filter({ visible: true })).toHaveText(PICKED)
   expect(errors).toEqual([])
 })

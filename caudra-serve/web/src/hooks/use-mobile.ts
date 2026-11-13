@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react"
 
 import { maxWidthQuery, PHONE_LAYOUT_PX, SMALL_SCREEN_PX } from "@/lib/breakpoints"
+import { COARSE_POINTER } from "@/lib/soft-keyboard"
 
 function mediaQueryHook(query: string) {
   const subscribe = (onChange: () => void) => {
@@ -17,7 +18,7 @@ export const usePhoneLayout = mediaQueryHook(maxWidthQuery(PHONE_LAYOUT_PX))
 export const useSmallScreen = mediaQueryHook(maxWidthQuery(SMALL_SCREEN_PX))
 
 /** Whether a finger points, where pressing and holding takes the place of a right click and a drag. */
-export const useCoarsePointer = mediaQueryHook("(pointer: coarse)")
+export const useCoarsePointer = mediaQueryHook(COARSE_POINTER)
 
 /** Whether buttons take at least 44px, as `index.css` makes them on phones and touch screens. */
 export const useTouchTargets = mediaQueryHook("(max-width: 767px), (pointer: coarse)")

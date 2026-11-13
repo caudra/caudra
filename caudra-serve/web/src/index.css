@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "./chat/markdown.css";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 @import "sonner/dist/styles.css";
@@ -196,6 +197,19 @@ button, [role="button"] { touch-action: manipulation; }
   [data-short-viewport] .app-shell:has(.composer textarea:focus) .chat-header { display: none; }
   [data-short-viewport] .app-shell:has(.workbench .cm-editor.cm-focused) :is(.app-header, .bottom-bar) { display: none; }
   [data-slot="sidebar"] { padding-bottom: env(safe-area-inset-bottom); }
+  :is([data-slot="dialog-content"], [data-slot="alert-dialog-content"]) {
+    top: calc(var(--viewport-top, 0px) + var(--viewport-height, 100dvh) / 2);
+    max-height: calc(var(--viewport-height, 100dvh) - 2rem);
+  }
+  [data-slot="sheet-content"]:is([data-side="left"], [data-side="right"]) {
+    top: var(--viewport-top, 0px);
+    height: var(--viewport-height, 100dvh);
+  }
+}
+[data-slot="sheet-content"][data-side="bottom"], .bottom-sheet { bottom: var(--keyboard-inset, 0px); }
+.bottom-sheet { max-height: calc(0.85 * var(--viewport-height, 100dvh)); }
+@media (max-width: 639px) {
+  .palette-dialog[data-slot="dialog-content"] { height: var(--viewport-height, 100dvh); max-height: none; }
 }
 
 @media (max-width: 767px), (pointer: coarse) {

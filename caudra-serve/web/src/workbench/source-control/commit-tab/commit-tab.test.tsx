@@ -3,6 +3,7 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { BINARY_CHANGED } from "@/binary/summary"
 import { parseLayout, tabId, worktreeKey } from "@/center/model"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { EVENTS_PATH } from "@/events/stream"
@@ -150,7 +151,7 @@ test("each file's diff is read once it nears the view, and a folded file shows n
   expect(section(RENAME_TITLE).textContent).toContain("No changes in this file.")
   expect(button(section("a.ts"), "a.ts").getAttribute("aria-expanded")).toBe("false")
   await act(async () => button(section("a.ts"), "a.ts").click())
-  expect(section("a.ts").textContent).toContain("Binary file changed.")
+  expect(section("a.ts").textContent).toContain(BINARY_CHANGED)
 })
 
 test("a parent opens in a commit tab of its own", async () => {

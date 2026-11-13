@@ -8,6 +8,7 @@ import { Workspace } from "@/components/workspace"
 import { SidebarProvider } from "@/components/ui/sidebar"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { Toaster } from "@/components/ui/sonner"
+import { useKeyboardDismissal } from "@/hooks/use-keyboard-dismissal"
 import { usePhoneLayout } from "@/hooks/use-mobile"
 import { useVisualViewport } from "@/hooks/use-visual-viewport"
 
@@ -15,6 +16,7 @@ const PHONE_TOAST_OFFSET = { bottom: "calc(4.5rem + env(safe-area-inset-bottom))
 
 export function App() {
   useVisualViewport()
+  useKeyboardDismissal()
   useAppliedTheme()
   useAppliedEffects()
   const phone = usePhoneLayout()

@@ -30,6 +30,12 @@ const WEB_MANIFEST: &str = "application/manifest+json";
 /// The page's own scripts, which may compile WebAssembly: xterm's image addon
 /// decodes pictures with it.
 const PAGE_SCRIPTS: &str = "script-src 'self' 'wasm-unsafe-eval'";
+/// Images and media the page made itself from bytes it fetched with its
+/// token: a binary diff draws each side from a `blob:` URL, an SVG side from a
+/// `data:` URL, and plays a revision's audio or video from a `blob:` URL. Only
+/// the page's own script mints these, and neither runs script in an `<img>`.
+const PAGE_IMAGES: &str = "img-src 'self' blob: data:";
+const PAGE_MEDIA: &str = "media-src 'self' blob:";
 const CONTENT_TYPES: [(&str, &str); 9] = [
     ("html", HTML),
     ("js", JAVASCRIPT),
@@ -124,8 +130,9 @@ fn index(headers: &HeaderMap) -> Response {
 /// covers that in current browsers, and the explicit sources cover older
 /// ones. The host passed the loopback check before this handler ran.
 fn page_policy(host: Option<&str>, nonce: &str) -> String {
-    let mut policy =
-        format!("{ONLY_OWN_RESOURCES}; {PAGE_SCRIPTS}; style-src 'self' 'nonce-{nonce}'");
+    let mut policy = format!(
+        "{ONLY_OWN_RESOURCES}; {PAGE_SCRIPTS}; {PAGE_IMAGES}; {PAGE_MEDIA}; style-src 'self' 'nonce-{nonce}'"
+    );
     if let Some(host) = host {
         policy.push_str(&format!("; connect-src 'self' ws://{host} wss://{host}"));
     }
@@ -148,6 +155,7 @@ mod tests {
     const MANIFEST_PATH: &str = "/manifest.webmanifest";
     const NONCE_ATTRIBUTE: &str = "nonce=\"";
     const NONCE_SOURCE: &str = "'nonce-";
+    const TEST_NONCE: &str = "test-nonce";
 
     fn nonce(page: &str) -> &str {
         let (_, rest) = page.split_once(NONCE_ATTRIBUTE).unwrap();
@@ -186,6 +194,22 @@ mod tests {
         assert_eq!(reply.status, StatusCode::OK);
         assert_eq!(reply.headers[CONTENT_TYPE], WEB_MANIFEST);
         assert_eq!(reply.headers[CACHE_CONTROL], REVALIDATE);
+    }
+
+    #[test_case(None, "" ; "no_host")]
+    #[test_case(Some(TEST_HOST), "; connect-src 'self' ws://127.0.0.1:22838 wss://127.0.0.1:22838" ; "host")]
+    fn the_page_policy_allows_only_its_own_resources_and_object_urls(
+        host: Option<&str>,
+        sockets: &str,
+    ) {
+        assert_eq!(
+            page_policy(host, TEST_NONCE),
+            format!(
+                "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; \
+                 script-src 'self' 'wasm-unsafe-eval'; img-src 'self' blob: data:; \
+                 media-src 'self' blob:; style-src 'self' 'nonce-{TEST_NONCE}'{sockets}"
+            )
+        );
     }
 
     #[test_case(PAGE_PATH ; "root")]

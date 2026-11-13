@@ -121,6 +121,11 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   await newTab.click()
   await page.getByTestId("new-terminal").click()
   const terminalInput = page.locator(".xterm-helper-textarea")
+  if (phone) {
+    await expect(page.getByTestId("terminal-screen")).toBeVisible()
+    await expect(terminalInput).not.toBeFocused()
+    await page.getByTestId("terminal-keyboard").tap()
+  }
   await expect(terminalInput).toBeFocused()
   await terminalInput.press("Control+b")
   await terminalInput.press("Control+n")

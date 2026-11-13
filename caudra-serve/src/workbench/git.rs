@@ -20,9 +20,9 @@ use caudra_files::scm::ops::{
 };
 use caudra_files::scm::remote::WebRemote;
 use caudra_files::scm::repo::{
-    Commit, CommitPath, GraphPage, HISTORY_WALK_LIMIT, HistorySource, HunkAction, HunkEdit,
-    HunkError, IndexKind, IndexedFile, LineStats, Ref, RefKind, Refs, Repo, Stash, Template,
-    TemplatePaths, Upstream,
+    BlobSides, Commit, CommitPath, GraphPage, HISTORY_WALK_LIMIT, HistorySource, HunkAction,
+    HunkEdit, HunkError, IndexKind, IndexedFile, LineStats, Ref, RefKind, Refs, Repo, Stash,
+    Template, TemplatePaths, Upstream,
 };
 use caudra_terminal_host::bounded_process::{
     Finished, ProcessError, ProcessGroups, run_apart, run_detached,
@@ -33,9 +33,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use super::diffs::StructureKey;
-use super::files::not_modified;
+use super::files::{bytes_response, not_modified, preview_type};
 use super::{Access, ApiError, run};
 use crate::lifetime::Lifetime;
+use crate::media;
 use crate::node::NodeState;
 
 const MAX_STATUS: usize = 10_000;
@@ -50,6 +51,7 @@ const NOT_ROOT: &str = "The repository must be rooted at this worktree";
 pub(super) const GRAPH_RANGE: &str =
     "Use a graph page size of 1 to 200 and an offset at most 10000";
 pub(super) const NO_TEXT_DIFF: &str = "A binary file has no text diff to preview";
+pub(super) const NO_SIDE: &str = "This side of the diff has no such file";
 const PREVIEW_LIMITED: &str = "Too many diff previews for this worktree. Try again shortly";
 pub(super) const REF_REQUIRED: &str = "Name the branch, remote branch or tag whose history to show";
 pub(super) const HUNK_TARGET: &str =
@@ -215,6 +217,67 @@ pub(super) struct DiffReply {
     /// The [`Structure`](caudra_diff::wire::Structure) of `old` to `new`,
     /// `None` for a binary file.
     pub structure: Option<Arc<RawValue>>,
+    /// What a binary file's sides hold, sent only for a binary file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sides: Option<BinarySides>,
+}
+
+/// Both sides of a binary diff, each `None` where the target has no file.
+#[derive(Serialize)]
+pub(super) struct BinarySides {
+    pub old: Option<BinarySide>,
+    pub new: Option<BinarySide>,
+    /// The first byte offset where the sides differ, `None` when either side
+    /// is absent or both are the same.
+    pub first_difference: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub(super) struct BinarySide {
+    pub size: u64,
+    /// The content type the bytes sniff as.
+    pub kind: &'static str,
+    pub hash: String,
+}
+
+impl BinarySides {
+    fn new(old: Option<&[u8]>, new: Option<&[u8]>, old_hash: &str, new_hash: &str) -> Self {
+        let side = |bytes: &[u8], hash: &str| BinarySide {
+            size: bytes.len() as u64,
+            kind: media::content_type(bytes).0,
+            hash: hash.to_owned(),
+        };
+        Self {
+            old: old.map(|bytes| side(bytes, old_hash)),
+            new: new.map(|bytes| side(bytes, new_hash)),
+            first_difference: old
+                .zip(new)
+                .and_then(|(old, new)| first_difference(old, new)),
+        }
+    }
+}
+
+fn first_difference(old: &[u8], new: &[u8]) -> Option<u64> {
+    old.iter()
+        .zip(new)
+        .position(|(old, new)| old != new)
+        .or_else(|| (old.len() != new.len()).then(|| old.len().min(new.len())))
+        .map(|offset| offset as u64)
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum Side {
+    Old,
+    New,
+}
+
+/// One side of the diff a [`DiffQuery`] names.
+#[derive(Deserialize)]
+pub(super) struct BlobQuery {
+    #[serde(flatten)]
+    query: DiffQuery,
+    side: Side,
 }
 
 /// A draft to diff against the old side of the target `query` names.
@@ -225,12 +288,13 @@ pub(super) struct PreviewRequest {
     text: String,
 }
 
-/// Both sides of a diff, read and hashed. A binary side leaves both texts
-/// empty.
+/// Both sides of a diff, read and hashed. A side without the file has an
+/// empty hash, so an ETag tells it from an empty file. A binary side leaves
+/// both texts empty and describes both in `binary`.
 struct Sides {
     old: String,
     new: String,
-    binary: bool,
+    binary: Option<BinarySides>,
     old_hash: String,
     new_hash: String,
 }
@@ -501,8 +565,8 @@ pub(super) async fn diff(
         return Ok((StatusCode::NOT_MODIFIED, [(ETAG, etag)]).into_response());
     }
     let (structure, old, new, lasting) = match sides.binary {
-        true => (None, sides.old, sides.new, true),
-        false => {
+        Some(_) => (None, sides.old, sides.new, true),
+        None => {
             let key = StructureKey {
                 old_hash: sides.old_hash,
                 new_hash: sides.new_hash,
@@ -523,8 +587,9 @@ pub(super) async fn diff(
         path: query.path,
         old,
         new,
-        binary: sides.binary,
+        binary: sides.binary.is_some(),
         structure,
+        sides: sides.binary,
     };
     Ok(match lasting {
         true => ([(ETAG, etag)], Json(reply)).into_response(),
@@ -579,7 +644,7 @@ pub(super) async fn preview(
         Ok((request, sides))
     })
     .await?;
-    if sides.binary {
+    if sides.binary.is_some() {
         return Err(ApiError::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             NO_TEXT_DIFF,
@@ -595,7 +660,75 @@ pub(super) async fn preview(
     Ok(Json(computed.structure))
 }
 
+/// The bytes of one side of a diff, for a preview of a binary file.
+pub(super) async fn blob(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Query(query): Query<BlobQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    run(state, id, Access::Read, move |root, _| {
+        let (old, new) = side_bytes(root, &query.query)?;
+        let bytes = match query.side {
+            Side::Old => old,
+            Side::New => new,
+        }
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NO_SIDE))?;
+        let etag = format!("\"{}\"", content_hash(&bytes));
+        let content_type = preview_type(&bytes);
+        bytes_response(bytes, &headers, content_type, &etag)
+    })
+    .await
+}
+
 fn read_sides(root: &Root, query: &DiffQuery) -> Result<Sides, ApiError> {
+    let (old, new) = side_bytes(root, query)?;
+    let hash = |side: &Option<Vec<u8>>| side.as_deref().map(content_hash).unwrap_or_default();
+    let (old_hash, new_hash) = (hash(&old), hash(&new));
+    let (old, new) = (text(old), text(new));
+    let marked_binary = old.is_ok() && new.is_ok() && repository(root)?.diff_unset(&query.path)?;
+    Ok(match (old, new) {
+        (Ok(old), Ok(new)) if !marked_binary => Sides {
+            old: old.unwrap_or_default(),
+            new: new.unwrap_or_default(),
+            binary: None,
+            old_hash,
+            new_hash,
+        },
+        (old, new) => {
+            let (old, new) = (bytes(old), bytes(new));
+            Sides {
+                binary: Some(BinarySides::new(
+                    old.as_deref(),
+                    new.as_deref(),
+                    &old_hash,
+                    &new_hash,
+                )),
+                old: String::new(),
+                new: String::new(),
+                old_hash,
+                new_hash,
+            }
+        }
+    })
+}
+
+/// A side as text, `None` without the file, or its bytes back when they are
+/// not text.
+fn text(side: Option<Vec<u8>>) -> Result<Option<String>, Vec<u8>> {
+    side.map(|bytes| match String::from_utf8(bytes) {
+        Ok(text) if !text.contains('\0') => Ok(text),
+        Ok(text) => Err(text.into_bytes()),
+        Err(error) => Err(error.into_bytes()),
+    })
+    .transpose()
+}
+
+fn bytes(side: Result<Option<String>, Vec<u8>>) -> Option<Vec<u8>> {
+    side.map_or_else(Some, |text| text.map(String::into_bytes))
+}
+
+fn side_bytes(root: &Root, query: &DiffQuery) -> Result<BlobSides, ApiError> {
     if query.path.is_empty() {
         return Err(ApiError::bad(PATHS_REQUIRED));
     }
@@ -607,21 +740,13 @@ fn read_sides(root: &Root, query: &DiffQuery) -> Result<Sides, ApiError> {
     let before = from.unwrap_or(&query.path);
     let repo = repository(root)?;
     let (old, new) = match query.target {
-        DiffTarget::Working => {
-            let old = repo
-                .indexed_file(before)?
-                .map(|file| file.bytes)
-                .unwrap_or_default();
-            let new = working_file(root, &query.path)?
-                .map(|file| file.bytes)
-                .unwrap_or_default();
-            (old, new)
-        }
+        DiffTarget::Working => (
+            repo.indexed_file(before)?.map(|file| file.bytes),
+            working_file(root, &query.path)?.map(|file| file.bytes),
+        ),
         DiffTarget::Staged => (
             repo.head_bytes(before)?,
-            repo.indexed_file(&query.path)?
-                .map(|file| file.bytes)
-                .unwrap_or_default(),
+            repo.indexed_file(&query.path)?.map(|file| file.bytes),
         ),
         DiffTarget::Commit => repo.commit_bytes(
             query
@@ -641,23 +766,14 @@ fn read_sides(root: &Root, query: &DiffQuery) -> Result<Sides, ApiError> {
             from,
         )?,
     };
-    if old.len() as u64 > MAX_FILE_BYTES || new.len() as u64 > MAX_FILE_BYTES {
+    if [&old, &new]
+        .into_iter()
+        .flatten()
+        .any(|bytes| bytes.len() as u64 > MAX_FILE_BYTES)
+    {
         return Err(confined::Error::TooLarge.into());
     }
-    let (old_hash, new_hash) = (content_hash(&old), content_hash(&new));
-    let texts = String::from_utf8(old)
-        .ok()
-        .zip(String::from_utf8(new).ok())
-        .filter(|(old, new)| !old.contains('\0') && !new.contains('\0'));
-    let binary = texts.is_none();
-    let (old, new) = texts.unwrap_or_default();
-    Ok(Sides {
-        old,
-        new,
-        binary,
-        old_hash,
-        new_hash,
-    })
+    Ok((old, new))
 }
 
 enum Mutation {

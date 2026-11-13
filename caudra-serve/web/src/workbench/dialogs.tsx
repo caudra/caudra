@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useState, type ReactNode } from "react"
 
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -7,7 +7,7 @@ import { errorMessage } from "./model"
 
 export type ActionDialog = {
   title: string
-  description: string
+  description: ReactNode
   action: string
   initial?: string
   /** The name of the field `initial` fills, a worktree path when unset. */

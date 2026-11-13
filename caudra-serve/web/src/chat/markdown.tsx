@@ -33,7 +33,6 @@ import { useMediaCwd } from "@/media/context"
 import { markdownImagePath } from "@/media/model"
 import { ImageThumbnail } from "@/media/row"
 import { MediaResolver, RemoteImage, RemoteVideo } from "@/media/remote"
-import "@/chat/markdown.css"
 import "@/chat/streaming.css"
 
 export { markdownBlocks } from "@/chat/markdown-blocks"

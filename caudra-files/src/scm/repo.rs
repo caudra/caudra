@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use gix::ObjectId;
 use gix::Repository;
+use gix::attrs::StateRef;
 use gix::bstr::{BStr, ByteSlice};
 use gix::config::File as ConfigFile;
 use gix::diff::Rewrites;
@@ -32,6 +33,7 @@ use gix::status::tree_index::TrackRenames;
 use gix::traverse::commit::ParentIds;
 use gix::traverse::commit::simple::CommitTimeOrder;
 use gix::url::Scheme;
+use gix::worktree::stack::state::attributes::Source as AttributeSource;
 use serde::Serialize;
 use tracing::{debug, warn};
 
@@ -80,6 +82,8 @@ const OPTION_PREFIX: char = '-';
 /// How long an index write waits, backing off, for another git process to
 /// release `index.lock`. `git status` takes it briefly to refresh stat data.
 const INDEX_LOCK_WAIT: Duration = Duration::from_secs(1);
+/// The attribute `binary` unsets, and `-diff` unsets on its own.
+const DIFF_ATTRIBUTE: &str = "diff";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScmError {
@@ -148,6 +152,9 @@ pub struct IndexedFile {
     pub bytes: Vec<u8>,
     pub kind: IndexKind,
 }
+
+/// A path's old and new bytes, `None` for a side without the file.
+pub type BlobSides = (Option<Vec<u8>>, Option<Vec<u8>>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitPath {
@@ -895,48 +902,70 @@ impl Repo {
                     _ => IndexKind::File,
                 };
                 Ok(IndexedFile {
-                    bytes: bounded_blob(&repo, Some(entry.id))?,
+                    bytes: bounded_blob(&repo, entry.id)?,
                     kind,
                 })
             })
             .transpose()
     }
 
-    pub fn head_bytes(&self, relative: &str) -> Result<Vec<u8>, ScmError> {
+    /// The path's bytes at `HEAD`, `None` when `HEAD` has no such file.
+    pub fn head_bytes(&self, relative: &str) -> Result<Option<Vec<u8>>, ScmError> {
         let repo = self.open()?;
-        bounded_blob(&repo, self.head_entry(&repo, relative)?.map(|(id, _)| id))
+        optional_blob(&repo, self.head_entry(&repo, relative)?.map(|(id, _)| id))
     }
 
+    /// Whether `.gitattributes` keep the path out of text diffs: `binary`,
+    /// or `diff` unset. A `diff=<driver>` names a textconv driver, which this
+    /// never runs, so the file still diffs as its bytes decode.
+    pub fn diff_unset(&self, relative: &str) -> Result<bool, ScmError> {
+        let repo = self.open()?;
+        let index = repo.index_or_empty().map_err(read_error)?;
+        let mut stack = repo
+            .attributes_only(&index, AttributeSource::WorktreeThenIdMapping)
+            .map_err(read_error)?;
+        let mut outcome = stack.selected_attribute_matches([DIFF_ATTRIBUTE]);
+        stack
+            .at_entry(relative, None)
+            .map_err(read_error)?
+            .matching_attributes(&mut outcome);
+        Ok(outcome
+            .iter_selected()
+            .any(|matched| matched.assignment.state == StateRef::Unset))
+    }
+
+    /// One path's side before and after `commit`, `None` for a side
+    /// without the file.
     pub fn commit_bytes(
         &self,
         commit: &str,
         relative: &str,
         from: Option<&str>,
-    ) -> Result<(Vec<u8>, Vec<u8>), ScmError> {
+    ) -> Result<BlobSides, ScmError> {
         let repo = self.open()?;
         let (mut new, mut old) = self.sides_of(&repo, commit)?;
         let before = entry_id(&mut old, from.unwrap_or(relative))?;
         Ok((
-            bounded_blob(&repo, before)?,
-            bounded_blob(&repo, entry_id(&mut new, relative)?)?,
+            optional_blob(&repo, before)?,
+            optional_blob(&repo, entry_id(&mut new, relative)?)?,
         ))
     }
 
     /// One path's side at `base` and at `head`, its `base` side read at
-    /// `from` when it was renamed.
+    /// `from` when it was renamed, `None` for a side without the file.
     pub fn range_sides(
         &self,
         base: &str,
         head: &str,
         relative: &str,
         from: Option<&str>,
-    ) -> Result<(Vec<u8>, Vec<u8>), ScmError> {
+    ) -> Result<BlobSides, ScmError> {
         let repo = self.open()?;
         let (mut old, _) = self.sides_of(&repo, base)?;
         let (mut new, _) = self.sides_of(&repo, head)?;
         Ok((
-            bounded_blob(&repo, entry_id(&mut old, from.unwrap_or(relative))?)?,
-            bounded_blob(&repo, entry_id(&mut new, relative)?)?,
+            optional_blob(&repo, entry_id(&mut old, from.unwrap_or(relative))?)?,
+            optional_blob(&repo, entry_id(&mut new, relative)?)?,
         ))
     }
 
@@ -1475,10 +1504,11 @@ fn blob_text(repo: &Repository, id: Option<ObjectId>) -> Result<String, ScmError
     }
 }
 
-fn bounded_blob(repo: &Repository, id: Option<ObjectId>) -> Result<Vec<u8>, ScmError> {
-    let Some(id) = id else {
-        return Ok(Vec::new());
-    };
+fn optional_blob(repo: &Repository, id: Option<ObjectId>) -> Result<Option<Vec<u8>>, ScmError> {
+    id.map(|id| bounded_blob(repo, id)).transpose()
+}
+
+fn bounded_blob(repo: &Repository, id: ObjectId) -> Result<Vec<u8>, ScmError> {
     if repo
         .find_header(id)
         .map_err(|error| ScmError::Read(error.to_string()))?
@@ -2061,8 +2091,16 @@ mod tests {
         let (old, new) = repo
             .range_sides(&base, "HEAD", RENAME_TARGET, Some(RENAME_SOURCE))
             .unwrap();
-        assert_eq!(old, BEFORE_RENAME.as_bytes(), "{WRONG_SIDE}");
-        assert_eq!(new, AFTER_RENAME.as_bytes(), "{WRONG_SIDE}");
+        assert_eq!(
+            old.as_deref(),
+            Some(BEFORE_RENAME.as_bytes()),
+            "{WRONG_SIDE}"
+        );
+        assert_eq!(
+            new.as_deref(),
+            Some(AFTER_RENAME.as_bytes()),
+            "{WRONG_SIDE}"
+        );
     }
 
     #[test]
@@ -2870,5 +2908,20 @@ mod tests {
             repo.workdir().canonicalize().unwrap(),
             Path::new(tmp.path()).canonicalize().unwrap()
         );
+    }
+
+    #[test_case("*.dat binary", "data/blob.dat", true; "binary_attribute")]
+    #[test_case("*.dat -diff", "blob.dat", true; "diff_unset")]
+    #[test_case("*.dat diff=hex", "blob.dat", false; "diff_driver")]
+    #[test_case("*.dat binary", "notes.txt", false; "other_path")]
+    #[test_case("", "blob.dat", false; "no_attributes")]
+    fn gitattributes_decide_whether_a_path_diffs_as_text(
+        attributes: &str,
+        path: &str,
+        unset: bool,
+    ) {
+        let (tmp, repo) = repository();
+        fs::write(tmp.path().join(".gitattributes"), attributes).unwrap();
+        assert_eq!(repo.diff_unset(path).unwrap(), unset);
     }
 }

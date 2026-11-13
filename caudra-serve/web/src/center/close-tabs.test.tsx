@@ -1,4 +1,5 @@
 import { afterEach, expect, mock, test } from "bun:test"
+import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
@@ -6,6 +7,7 @@ import { CLOSE_TABS_ACTION, CLOSE_WITHOUT_SAVING, CLOSE_WITHOUT_SAVING_ACTION, C
 import { FIRST_CHAT_TAB, tabId, worktreeKey, type CenterTab, type TabId } from "@/center/model"
 import { EVENTS_PATH } from "@/events/stream"
 import { SELF_NODE, type NodeId } from "@/lib/node"
+import { appRouter } from "@/router"
 import { createAppStore, StoreContext, terminalTab, type AppStore } from "@/store"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "@/workbench/editors"
 import type { Document } from "@/workbench/model"
@@ -19,6 +21,8 @@ const file = (path: string): CenterTab => ({ kind: "file", ...WORKTREE, path })
 const TERMINAL = terminalTab(1, SELF_NODE)
 const CLOSE = "close"
 const CANCEL = "Cancel"
+const HOME = "/"
+const COMMAND = "vim"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -48,7 +52,7 @@ function setup(): { store: AppStore; discard: ReturnType<typeof mock>; closeTerm
     setTimeout: () => () => undefined,
   })
   const closeTerminal = mock(async (_id: number, _node?: NodeId) => undefined)
-  store.setState({ connection: "online", closeTerminal })
+  store.setState({ connection: "online", closeTerminal, terminals: [{ id: 1, cwd: "/repo", command: COMMAND, exited: false }] })
   for (const tab of [TERMINAL, file(EDITED), file(SAVED), file(SAVING)]) store.getState().openCenterTab(tab)
   const discard = mock((_path: string) => undefined)
   const documents = { [EDITED]: draftOf(EDITED, "edited"), [SAVED]: draftOf(SAVED, "saved"), [SAVING]: draftOf(SAVING, "edited", true) }
@@ -73,9 +77,11 @@ async function close(store: AppStore, ...tabs: (CenterTab | TabId)[]) {
   mounted.push(root)
   await act(async () =>
     root.render(
-      <StoreContext.Provider value={store}>
-        <Harness ids={tabs.map((tab) => (typeof tab === "string" ? tab : tabId(tab)))} />
-      </StoreContext.Provider>
+      <RouterContextProvider router={appRouter(createMemoryHistory({ initialEntries: [HOME] }))}>
+        <StoreContext.Provider value={store}>
+          <Harness ids={tabs.map((tab) => (typeof tab === "string" ? tab : tabId(tab)))} />
+        </StoreContext.Provider>
+      </RouterContextProvider>
     )
   )
   await act(async () => container.querySelector("button")!.click())
@@ -114,12 +120,30 @@ test("closing a terminal among several tabs asks, and Cancel closes nothing", as
 
   expect(document.body.textContent).toContain("Close 3 tabs?")
   expect(document.body.textContent).toContain(`Unsaved edits to ${EDITED} will be lost.`)
-  expect(document.body.textContent).toContain("1 terminal and the programs in it will end.")
+  expect(document.body.textContent).toContain(`1 terminal (${COMMAND}) and the programs in it will end.`)
   await act(async () => button(CANCEL).click())
 
   expect(open(store)).toEqual(before)
   expect(closeTerminal).not.toHaveBeenCalled()
   expect(store.getState().closingTabs).toBeNull()
+})
+
+test.each([
+  ["an unsaved file", file(EDITED), EDITED],
+  ["a terminal", TERMINAL, COMMAND],
+])("clicking %s the dialog names closes it and focuses the tab", async (_, tab, name) => {
+  const { store, closeTerminal, discard } = setup()
+  store.getState().focusCenterTab(tabId(file(SAVED)))
+  await close(store, TERMINAL, file(EDITED))
+  const link = [...document.querySelectorAll('[data-testid="jump"]')].find((element) => element.textContent === name) as HTMLElement
+  await act(async () => link.click())
+
+  expect(store.getState().closingTabs).toBeNull()
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+  const { center } = store.getState()
+  expect(center.groups[center.activeGroup]!.active).toBe(tabId(tab))
+  expect(closeTerminal).not.toHaveBeenCalled()
+  expect(discard).not.toHaveBeenCalled()
 })
 
 test("confirming closes every tab the dialog named", async () => {

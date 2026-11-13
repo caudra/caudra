@@ -73,6 +73,7 @@ import {
 import McpPicker from "@/mcp/picker"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
+import { moveKeyboardTo } from "@/lib/soft-keyboard"
 import { controlsOf, projectsOf, recall, sessionFeatures, StoreContext, useApp } from "@/store"
 import type { ListedSession } from "@/sessions/api"
 
@@ -369,7 +370,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
 
   async function save() {
     try {
-      if (await saveQueueEdit(session.id)) input.current?.focus()
+      if (await saveQueueEdit(session.id)) moveKeyboardTo(input.current)
     } catch (error) {
       toast.error(error instanceof Error ? error.message : SAVE_FAILED)
     }
@@ -405,7 +406,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
       setDismissed(true)
       setHistoryIndex(-1)
       setCursor(0)
-      input.current?.focus()
+      moveKeyboardTo(input.current)
     } else if (hasPrompt(draft))
       toast.error(
         running && draft.text.trim().startsWith("/compact")
@@ -461,9 +462,9 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   }
 
   return (
-    <div ref={root} className="composer" data-testid="composer">
+    <div ref={root} className="composer" data-testid="composer" data-keyboard-surface>
       <ForkWarning sessionId={session.id} />
-      <QueueTray sessionId={session.id} ref={tray} returnFocus={() => input.current?.focus()} />
+      <QueueTray sessionId={session.id} ref={tray} returnFocus={() => moveKeyboardTo(input.current)} />
       {trigger && (
         <div className="composer-popup">
           <div className="flex items-center justify-between px-3 py-2 text-xs text-muted-foreground">
@@ -482,7 +483,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
                   role="option"
                   aria-selected={index === activeIndex}
                   className={`flex min-h-11 w-full flex-col px-3 py-2 text-left ${index === activeIndex ? "bg-accent text-accent-foreground" : "hover:bg-accent/50"}`}
-                  onPointerDown={(event) => event.preventDefault()}
+                  data-keeps-keyboard
                   onClick={() => choose(item)}
                 >
                   <span className="w-full truncate text-sm">{item.label}</span>
@@ -653,6 +654,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
               onClick={() => stop(session.id)}
               disabled={!ready}
               data-testid="stop"
+              data-keeps-keyboard
               aria-label="Stop"
             >
               <SquareIcon className="size-3 fill-current" />
@@ -660,7 +662,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
           )}
           {queueEdit ? (
             <>
-              <Button type="button" variant="ghost" className="h-11 shrink-0" onClick={() => cancelQueueEdit(session.id)}>
+              <Button type="button" variant="ghost" className="h-11 shrink-0" data-keeps-keyboard onClick={() => cancelQueueEdit(session.id)}>
                 {EDIT_CANCEL}
               </Button>
               <Button
@@ -668,6 +670,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
                 className="h-11 shrink-0"
                 disabled={!ready || !hasPrompt(draft) || reading > 0}
                 data-testid="queue-edit-save"
+                data-keeps-keyboard
               >
                 {editGone ? EDIT_SEND : EDIT_SAVE}
               </Button>

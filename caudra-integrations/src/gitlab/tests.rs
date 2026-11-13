@@ -10,7 +10,7 @@ use url::Url;
 use super::branches::{HEAD_MOVED, ONLY_REBASE, STILL_OPEN};
 use super::collaboration::{NO_TEAMS, NOT_OWN};
 use super::discovery::UNKNOWN_SIGIL;
-use super::merge_requests::{outdated, version_at_least};
+use super::merge_requests::{MAX_SIDE_BYTES, outdated, version_at_least};
 use super::review::{METHOD_REFUSED, NO_REQUEST_CHANGES};
 use super::wire::{DiffRefs, Position, drafted, reaction_name, reaction_of, undrafted};
 use super::{GitLab, OAUTH_FIELD, cli};
@@ -68,6 +68,28 @@ const DRAFT_TITLE: &str = "Draft: Fix the thing";
 const OAUTH_SET: &str = "true";
 const GLAB_TOKEN: &str = "glpat-fromglab";
 const STATUS_MARK: &str = "status-checked";
+const OK: u16 = 200;
+const OLD_LINE: &str = "fn old() {}\n";
+const NEW_LINE: &str = "fn new() {}\n";
+const PATH_SEGMENT: &str = "src%2Flib.rs";
+const RENAMED_FROM: &str = "src/old.rs";
+const RENAMED_SEGMENT: &str = "src%2Fold.rs";
+const NEW_FILE: &str = "new_file";
+const DELETED_FILE: &str = "deleted_file";
+const RENAMED_FILE: &str = "renamed_file";
+const SIZE_HEADER: &str = "x-gitlab-size";
+const OLD_SIZE: u64 = 2048;
+const NEW_SIZE: u64 = 4096;
+const RANGE: &str = "range";
+const FIRST_BYTES: &str = "bytes=0-99";
+
+fn raw(segment: &str, sha: &str) -> String {
+    format!("{PROJECT}/repository/files/{segment}/raw?ref={sha}")
+}
+
+fn metadata(segment: &str, sha: &str) -> String {
+    format!("{PROJECT}/repository/files/{segment}?ref={sha}")
+}
 
 fn change() -> ChangeRequestRef {
     ChangeRequestRef {
@@ -657,14 +679,160 @@ fn file_revisions_read_both_sides_at_the_diff_commits() {
     let (fake, connection) = setup();
     fake.json(MR, &merge_request("opened", TITLE));
     fake.json(DIFFS, &json!([diff_file()]));
-    let raw = |sha: &str| format!("{PROJECT}/repository/files/src%2Flib.rs/raw?ref={sha}");
-    fake.reply(&raw(BASE), 200, &[], b"fn old() {}\n".to_vec());
-    fake.reply(&raw(HEAD), 200, &[], b"fn new() {}\n".to_vec());
+    fake.reply(&raw(PATH_SEGMENT, BASE), OK, &[], OLD_LINE.into());
+    fake.reply(&raw(PATH_SEGMENT, HEAD), OK, &[], NEW_LINE.into());
 
     let revisions = GitLab.file_revisions(&connection, &change(), PATH).unwrap();
 
-    assert_eq!(revisions.old.as_deref(), Some("fn old() {}\n"));
-    assert_eq!(revisions.new.as_deref(), Some("fn new() {}\n"));
+    assert_eq!(revisions.old.as_deref(), Some(OLD_LINE));
+    assert_eq!(revisions.new.as_deref(), Some(NEW_LINE));
+    assert_eq!(
+        (revisions.old_size, revisions.new_size),
+        (Some(OLD_LINE.len() as u64), Some(NEW_LINE.len() as u64))
+    );
+    assert!(fake.sent().iter().all(|sent| sent.method != Method::Head));
+}
+
+fn changed(flag: Option<&str>, old_path: &str, diff: &str) -> Value {
+    let mut file = diff_file();
+    file["old_path"] = json!(old_path);
+    file["diff"] = json!(diff);
+    if let Some(flag) = flag {
+        file[flag] = json!(true);
+    }
+    file
+}
+
+#[test_case(None, Some(OLD_SIZE), Some(NEW_SIZE); "modified")]
+#[test_case(Some(NEW_FILE), None, Some(NEW_SIZE); "added")]
+#[test_case(Some(DELETED_FILE), Some(OLD_SIZE), None; "removed")]
+fn a_binary_file_is_sized_from_its_metadata_unread(
+    flag: Option<&str>,
+    old: Option<u64>,
+    new: Option<u64>,
+) {
+    let (fake, connection) = setup();
+    fake.json(MR, &merge_request("opened", TITLE));
+    fake.json(DIFFS, &json!([changed(flag, PATH, "")]));
+    for (sha, size) in [(BASE, OLD_SIZE), (HEAD, NEW_SIZE)] {
+        fake.method_headers(
+            Method::Head,
+            &metadata(PATH_SEGMENT, sha),
+            &[(SIZE_HEADER, &size.to_string())],
+        );
+    }
+
+    let revisions = GitLab.file_revisions(&connection, &change(), PATH).unwrap();
+
+    assert!(revisions.binary);
+    assert_eq!((revisions.old_size, revisions.new_size), (old, new));
+    let sent = fake.sent();
+    let raws = [raw(PATH_SEGMENT, BASE), raw(PATH_SEGMENT, HEAD)];
+    assert!(
+        sent.iter().all(|sent| !raws.contains(&sent.url)),
+        "{sent:?}"
+    );
+    let heads = sent
+        .iter()
+        .filter(|sent| sent.method == Method::Head)
+        .count();
+    assert_eq!(
+        heads,
+        usize::from(old.is_some()) + usize::from(new.is_some())
+    );
+}
+
+#[test]
+fn a_side_past_the_cap_is_sized_from_its_metadata() {
+    let (fake, connection) = setup();
+    fake.json(MR, &merge_request("opened", TITLE));
+    fake.json(DIFFS, &json!([diff_file()]));
+    fake.reply(&raw(PATH_SEGMENT, BASE), OK, &[], OLD_LINE.into());
+    fake.reply(
+        &raw(PATH_SEGMENT, HEAD),
+        OK,
+        &[],
+        vec![b'a'; MAX_SIDE_BYTES + 1],
+    );
+    fake.method_headers(
+        Method::Head,
+        &metadata(PATH_SEGMENT, HEAD),
+        &[(SIZE_HEADER, &NEW_SIZE.to_string())],
+    );
+
+    let revisions = GitLab.file_revisions(&connection, &change(), PATH).unwrap();
+
+    assert!(revisions.too_large);
+    assert_eq!(
+        (revisions.old_size, revisions.new_size),
+        (Some(OLD_LINE.len() as u64), Some(NEW_SIZE))
+    );
+}
+
+#[test_case(None, PATH, Side::Old, Some(raw(PATH_SEGMENT, BASE)); "old_at_the_diff_base")]
+#[test_case(None, PATH, Side::New, Some(raw(PATH_SEGMENT, HEAD)); "new_at_the_head")]
+#[test_case(Some(RENAMED_FILE), RENAMED_FROM, Side::Old, Some(raw(RENAMED_SEGMENT, BASE)); "old_under_its_earlier_path")]
+#[test_case(Some(RENAMED_FILE), RENAMED_FROM, Side::New, Some(raw(PATH_SEGMENT, HEAD)); "renamed_new_at_the_head")]
+#[test_case(Some(NEW_FILE), PATH, Side::Old, None; "added_has_no_old")]
+#[test_case(Some(DELETED_FILE), PATH, Side::New, None; "removed_has_no_new")]
+fn revision_media_reads_each_side_raw_through_the_api(
+    flag: Option<&str>,
+    old_path: &str,
+    side: Side,
+    url: Option<String>,
+) {
+    let (fake, connection) = setup();
+    fake.json(MR, &merge_request("opened", TITLE));
+    fake.json(DIFFS, &json!([changed(flag, old_path, DIFF)]));
+
+    let media = GitLab
+        .revision_media(&connection, &change(), PATH, side)
+        .unwrap();
+
+    assert_eq!(
+        media
+            .as_ref()
+            .map(|media| (media.url.to_string(), media.credentialed)),
+        url.map(|url| (url, true))
+    );
+}
+
+#[test_case("src/other.rs", Reason::NotFound; "not_changed")]
+#[test_case("src/../lib.rs", Reason::Invalid; "outside_the_repository")]
+fn revision_media_refuses_a_file_the_merge_request_does_not_change(path: &str, reason: Reason) {
+    let (fake, connection) = setup();
+    fake.json(MR, &merge_request("opened", TITLE));
+    fake.json(DIFFS, &json!([diff_file()]));
+
+    let refused = GitLab
+        .revision_media(&connection, &change(), path, Side::New)
+        .unwrap_err();
+
+    assert_eq!(refused.reason(), reason);
+}
+
+#[test]
+fn a_revision_streams_with_the_credential_and_the_range() {
+    let (fake, connection) = setup();
+    fake.json(MR, &merge_request("opened", TITLE));
+    fake.json(DIFFS, &json!([diff_file()]));
+    let url = raw(PATH_SEGMENT, HEAD);
+    fake.reply(&url, OK, &[], NEW_LINE.into());
+    let range = [(RANGE, FIRST_BYTES.to_owned())];
+    let media = GitLab
+        .revision_media(&connection, &change(), PATH, Side::New)
+        .unwrap()
+        .unwrap();
+
+    GitLab
+        .fetch_media(&connection, &repo(), media, &range)
+        .unwrap();
+
+    let sent = fake.sent();
+    let fetched = sent.last().unwrap();
+    assert_eq!(fetched.url, url);
+    assert_eq!(fetched.credential_header, PRIVATE_TOKEN);
+    assert_eq!(fetched.forwarded, range);
 }
 
 #[test]

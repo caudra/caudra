@@ -3,7 +3,22 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
+import { COPY, PASTE, SELECT_ALL, pasteKeys } from "../src/terminal/clipboard"
+
 const TITLE = "osc title"
+const KEY_PASTED = "pasted with keys"
+const MENU_PASTED = "pasted from the menu"
+const SELECTED = "select-me"
+const LOCAL_ECHO = "Local echo"
+const FIRST_CELL = { x: 4, y: 4 }
+const TRACKING = "tracking"
+const TRACKING_COMMAND = "track''ing"
+const MOUSE_READ = "mouse read"
+const MOUSE_COMMAND = "'mouse 'read"
+/** A press and a release, each `ESC [ M` and three bytes. */
+const MOUSE_REPORT_BYTES = 12
+/** The Paste item, named with the key beside it. */
+const PASTE_ITEM = `${PASTE} ${pasteKeys(false)}`
 const COPIED = "copied by a program"
 const COLOURED = "truecolour"
 const RED = [255, 0, 0]
@@ -24,6 +39,11 @@ async function openTerminal(page: Page) {
   await page.getByRole("button", { name: "New tab", exact: true }).click()
   await page.getByTestId("new-terminal").click()
   await expect(page.locator(".xterm-helper-textarea")).toBeFocused()
+}
+
+/** A shell command that names its terminal's tab `title`. */
+function titleCommand(title: string): string {
+  return `printf '\\033]2;%s\\007' '${title}'`
 }
 
 /** Runs `command` in the focused terminal. */
@@ -54,6 +74,57 @@ test("a program names its tab, reports progress, copies, and rings a hidden tab"
   await expect(page.getByTestId("terminal-attention")).toBeVisible()
   await tab.click()
   await expect(page.getByTestId("terminal-attention")).toHaveCount(0)
+  await page.getByTestId("close-terminal").click()
+  await expect(tab).toHaveCount(0)
+  expect(errors).toEqual([])
+})
+
+test("Ctrl+V pastes, a selection copies, and the right-click menu copies and pastes", async ({ page, context }, info) => {
+  test.skip(info.project.name !== "desktop", "one viewport covers the clipboard")
+  await context.grantPermissions(["clipboard-read", "clipboard-write"])
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  await signIn(page)
+  await openTerminal(page)
+  const tab = page.getByTestId("terminal-tab")
+  const clipboard = () => page.evaluate(() => navigator.clipboard.readText())
+  const setClipboard = (text: string) => page.evaluate((text) => navigator.clipboard.writeText(text), text)
+  const rows = page.locator(".xterm-rows > div")
+  const screen = (await page.getByTestId("terminal-screen").locator(".xterm-screen").boundingBox())!
+  const firstCell = { x: screen.x + FIRST_CELL.x, y: screen.y + FIRST_CELL.y }
+
+  await setClipboard(titleCommand(KEY_PASTED))
+  await page.keyboard.press("Control+V")
+  await page.keyboard.press("Enter")
+  await expect(tab).toContainText(KEY_PASTED)
+
+  await run(page, `clear; printf '${SELECTED}\\n'`)
+  await expect(rows.first()).toHaveText(SELECTED)
+  await page.mouse.dblclick(firstCell.x, firstCell.y)
+  await expect.poll(clipboard).toBe(SELECTED)
+
+  await setClipboard(titleCommand(MENU_PASTED))
+  await page.mouse.click(firstCell.x, firstCell.y, { button: "right" })
+  const menu = page.getByRole("menu")
+  for (const item of [COPY, PASTE_ITEM, SELECT_ALL, LOCAL_ECHO]) await expect(menu.getByRole("menuitem", { name: item, exact: true })).toBeVisible()
+  await menu.getByRole("menuitem", { name: PASTE_ITEM, exact: true }).click()
+  await expect(menu).toHaveCount(0)
+  await expect(page.locator(".xterm-helper-textarea")).toBeFocused()
+  await page.keyboard.press("Enter")
+  await expect(tab).toContainText(MENU_PASTED)
+
+  await run(page, `clear; printf '\\033[?1000h'; echo ${TRACKING_COMMAND}; read -rsn${MOUSE_REPORT_BYTES} m; printf '\\033[?1000l'; echo ${MOUSE_COMMAND}`)
+  await expect(rows.filter({ hasText: new RegExp(`^${TRACKING}$`) })).toHaveCount(1)
+  await page.keyboard.down("Shift")
+  await page.mouse.click(firstCell.x, firstCell.y, { button: "right" })
+  await page.keyboard.up("Shift")
+  await expect(menu).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(menu).toHaveCount(0)
+  await page.mouse.click(firstCell.x, firstCell.y, { button: "right" })
+  await expect(rows.filter({ hasText: new RegExp(`^${MOUSE_READ}$`) })).toHaveCount(1)
+  await expect(menu).toHaveCount(0)
+
   await page.getByTestId("close-terminal").click()
   await expect(tab).toHaveCount(0)
   expect(errors).toEqual([])

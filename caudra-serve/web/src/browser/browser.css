@@ -424,7 +424,7 @@
   min-height: 0;
 }
 .browser-console-sheet {
-  max-height: 80dvh;
+  max-height: calc(0.8 * var(--viewport-height, 100dvh));
   gap: 0.5rem;
   font-size: 0.8125rem;
 }

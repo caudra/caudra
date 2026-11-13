@@ -14,7 +14,7 @@ import { DiffBody, useFileDiff } from "../../diff-body"
 import type { HostedWorkbench } from "../../editors"
 import { HostedTab } from "../../hosted-tab"
 import { useOpenInTab } from "../../open"
-import type { CommitDetail } from "../../schema"
+import type { CommitDetail, DiffQuery } from "../../schema"
 import { worktreeRefOf } from "../../use-worktree"
 import { commitDetail, OpenOnHostButton, useCommitDetail, type Client } from "../commit-detail"
 import { changeTitle, STATUS_NAMES, toggled } from "../model"
@@ -168,11 +168,12 @@ function FileSection({ file, client, commands, open, toggle }: FileSectionProps)
   const [seen, setSeen] = useState(false)
   if (near && !seen) setSeen(true)
   const shown = seen && open
-  const diff = useFileDiff(client, shown ? { path: file.path, from: file.from, target: "commit", revision: commands.revision } : null)
+  const query: DiffQuery = { path: file.path, from: file.from, target: "commit", revision: commands.revision }
+  const diff = useFileDiff(client, shown ? query : null)
   return <section ref={ref} aria-label={changeTitle(file)} className="border-b">
     <FileRow file={file} open={open} toggle={toggle} commands={commands} />
     {open && <div className="flex flex-col" style={shown ? undefined : { minHeight: placeholderHeight(file) }}>
-      {shown && <DiffBody path={file.path} diff={diff} fit />}
+      {shown && <DiffBody path={file.path} diff={diff} origin={{ client, query }} fit />}
     </div>}
   </section>
 }

@@ -334,16 +334,8 @@
   }
 }
 
-@media (max-width: 1023px) {
-  .composer-dialog {
-    top: calc(var(--viewport-top, 0px) + var(--viewport-height, 100dvh) / 2);
-    max-height: calc(var(--viewport-height, 100dvh) - 2rem);
-    overflow-y: auto;
-  }
-  .composer-dialog input,
-  .composer-dialog select {
-    font-size: 16px;
-  }
+.composer-dialog {
+  overflow-y: auto;
 }
 .composer-editing {
   display: flex;

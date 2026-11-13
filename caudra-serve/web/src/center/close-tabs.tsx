@@ -1,8 +1,11 @@
-import { useContext } from "react"
+import { Fragment, useContext } from "react"
 
 import { closeBrowserPage } from "@/browser/discovery"
 import { closeTargets, worktreeKey, type CenterLayout, type CenterTab, type CloseScope, type TabId } from "@/center/model"
+import { nodeOf, type NodeId } from "@/lib/node"
+import { JumpLink } from "@/projects/jump"
 import { StoreContext, useApp } from "@/store"
+import { terminalLabel } from "@/terminal/api"
 import { WorkbenchDialog } from "@/workbench/dialogs"
 import { hostedWorkbench } from "@/workbench/editors"
 import { dirty, type Document } from "@/workbench/model"
@@ -10,6 +13,7 @@ import { dirty, type Document } from "@/workbench/model"
 export const CLOSE_WITHOUT_SAVING = "Close without saving?"
 export const CLOSE_WITHOUT_SAVING_ACTION = "Close without saving"
 export const CLOSE_TABS_ACTION = "Close tabs"
+const TERMINAL = "Terminal"
 
 function fileDocument(tab: CenterTab): Document | undefined {
   if (tab.kind !== "file" && tab.kind !== "merge") return undefined
@@ -79,22 +83,43 @@ export function useCloseTabs(): (ids: TabId[]) => void {
 export function CloseTabsDialog() {
   const ids = useApp((state) => state.closingTabs)
   const tabs = useApp((state) => state.center.tabs)
+  const listedTerminals = useApp((state) => state.terminals)
   const setClosingTabs = useApp((state) => state.setClosingTabs)
   const closeNow = useCloseNow()
   if (ids === null) return null
   const open = ids.flatMap((id) => (tabs[id] === undefined ? [] : [{ id, tab: tabs[id] }]))
-  const paths = open.flatMap(({ tab }) => ((tab.kind === "file" || tab.kind === "merge") && unsaved(tab) ? [tab.path] : []))
-  const terminals = open.filter(({ tab }) => tab.kind === "terminal").length
+  const files = open.flatMap(({ id, tab }) => ((tab.kind === "file" || tab.kind === "merge") && unsaved(tab) ? [{ id, tab, name: tab.path }] : []))
+  const terminals = open.flatMap(({ id, tab }) => {
+    if (tab.kind !== "terminal") return []
+    const listed = listedTerminals.find((terminal) => terminal.id === tab.id && nodeOf(terminal) === tab.node)
+    return [{ id, tab, name: listed === undefined ? TERMINAL : terminalLabel(listed) }]
+  })
   const one = open.length === 1
-  const description = [
-    paths.length > 0 && `Unsaved edits to ${paths.join(", ")} will be lost.`,
-    terminals > 0 && `${plural(terminals, "terminal")} and the programs in ${terminals === 1 ? "it" : "them"} will end.`,
-  ].filter((sentence) => sentence !== false)
+  const links = (named: { id: TabId; tab: CenterTab & { node: NodeId }; name: string }[]) =>
+    named.map(({ id, tab, name }, index) => (
+      <Fragment key={id}>
+        {index > 0 && ", "}
+        <JumpLink jump={{ kind: "tab", tab }} onJump={() => setClosingTabs(null)}>
+          {name}
+        </JumpLink>
+      </Fragment>
+    ))
+  const description = (
+    <>
+      {files.length > 0 && <>Unsaved edits to {links(files)} will be lost.</>}
+      {files.length > 0 && terminals.length > 0 && " "}
+      {terminals.length > 0 && (
+        <>
+          {plural(terminals.length, "terminal")} ({links(terminals)}) and the programs in {terminals.length === 1 ? "it" : "them"} will end.
+        </>
+      )}
+    </>
+  )
   return (
     <WorkbenchDialog
       action={{
         title: one ? CLOSE_WITHOUT_SAVING : `Close ${plural(open.length, "tab")}?`,
-        description: description.join(" "),
+        description,
         action: one ? CLOSE_WITHOUT_SAVING_ACTION : CLOSE_TABS_ACTION,
         destructive: true,
         run: async () => {

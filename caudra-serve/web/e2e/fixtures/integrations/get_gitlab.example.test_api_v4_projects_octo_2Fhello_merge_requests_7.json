@@ -56,7 +56,7 @@
     "merge_user": null,
     "squash": false,
     "discussion_locked": null,
-    "changes_count": "2",
+    "changes_count": "3",
     "diff_refs": {
       "base_sha": "ba5e000000000000000000000000000000000001",
       "start_sha": "ba5e000000000000000000000000000000000001",

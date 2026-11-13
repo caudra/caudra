@@ -17,6 +17,10 @@
               {
                 "path": "src/greeting.rs",
                 "viewerViewedState": "UNVIEWED"
+              },
+              {
+                "path": "assets/logo.png",
+                "viewerViewedState": "UNVIEWED"
               }
             ]
           }

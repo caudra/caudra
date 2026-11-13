@@ -1327,8 +1327,8 @@ impl Scm {
         Ok(Some((
             range,
             file.clone(),
-            String::from_utf8_lossy(&old).into_owned(),
-            String::from_utf8_lossy(&new).into_owned(),
+            String::from_utf8_lossy(&old.unwrap_or_default()).into_owned(),
+            String::from_utf8_lossy(&new.unwrap_or_default()).into_owned(),
         )))
     }
 

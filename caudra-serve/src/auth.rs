@@ -910,7 +910,7 @@ mod tests {
         (Method::POST, TICKETS_PATH),
     ];
     /// Every node route that a credential guards, relative to its node.
-    const NODE_ROUTES: [(Method, &str); 23] = [
+    const NODE_ROUTES: [(Method, &str); 24] = [
         (Method::GET, SEARCH_PATH),
         (Method::GET, HELD_PATH),
         (Method::GET, PROJECTS_PATH),
@@ -922,6 +922,7 @@ mod tests {
         (Method::DELETE, WORKTREE_PATH),
         (Method::POST, projects::CLONE_PATH),
         (Method::DELETE, projects::CLONE_RUN_PATH),
+        (Method::GET, projects::FOLDERS_PATH),
         (Method::POST, PUBLISH_PATH),
         (Method::GET, TEMPLATES_PATH),
         (Method::GET, PROJECT_SESSIONS_PATH),

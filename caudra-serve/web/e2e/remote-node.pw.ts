@@ -191,12 +191,15 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
 
       await showProjects()
       await projects.getByTestId("add-project").click()
-      await projects.getByRole("textbox", { name: "Add project", exact: true }).fill(machine.dir)
-      await projects.getByRole("button", { name: "Add project", exact: true }).click()
-      const refusal = projects.getByTestId("refusal")
-      await expect(refusal).toContainText(OUTSIDE_ROOTS)
-      await refusal.getByRole("button", { name: "Dismiss", exact: true }).click()
-      await projects.getByRole("button", { name: "Cancel", exact: true }).click()
+      const picker = page.getByTestId("folder-picker")
+      const path = picker.getByTestId("folder-path")
+      await expect(path).toHaveValue(machine.root)
+      await path.fill(machine.dir)
+      await path.press("Enter")
+      await expect(picker.getByRole("alert")).toContainText(OUTSIDE_ROOTS)
+      await expect(path).toHaveValue(machine.dir)
+      await picker.getByRole("button", { name: "Cancel", exact: true }).click()
+      await expect(picker).toHaveCount(0)
       await hideProjects()
 
       const addressed = await page.evaluate(async ({ id, path, tokenKey }) => {
@@ -220,6 +223,7 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
       await socket
       await expect(page.locator(`[data-testid="terminal-tab"][data-node="${id}"]`).filter({ visible: true })).toBeVisible()
       const input = page.locator(".xterm-helper-textarea").filter({ visible: true })
+      if (phone) await page.getByTestId("terminal-keyboard").filter({ visible: true }).click()
       await expect(input).toBeFocused()
       await page.keyboard.type(`pwd > ${join(machine.dir, PWD_FILE)}`)
       await page.keyboard.press("Enter")

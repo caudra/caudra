@@ -100,6 +100,9 @@ export interface SessionsState {
    * nor its tabs hold it: of those, the one whose tabs showed last, else the
    * innermost, else every project. */
   pickScopeOf: (id: string) => void
+  /** Picks a row that lists `cwd` on `node`, as {@link pickScopeOf} does,
+   * when the row picked does not. An absent `instance` matches any. */
+  pickScopeAt: (node: NodeId, cwd: string, instance?: string) => void
   /** Lists every project when the row picked on an earlier load is not
    * among those `node` now lists. */
   projectsListed: (node: NodeId) => void
@@ -485,15 +488,19 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
         }
       },
       pickScopeOf: (id) => {
-        const { group, known, sessions } = get()
+        const { known, sessions } = get()
         const session = Object.hasOwn(known, id) ? known[id] : sessions[id]
-        if (group === null || !session?.cwd || get().center.tabs[chatTabId(id)] !== undefined) return
-        const node = nodeOf(session)
-        const projects = projectsOf(get(), node)?.filter((project) => project.instance === session.instance)
+        if (!session?.cwd || get().center.tabs[chatTabId(id)] !== undefined) return
+        get().pickScopeAt(nodeOf(session), session.cwd, session.instance)
+      },
+      pickScopeAt: (node, cwd, instance) => {
+        const { group } = get()
+        if (group === null) return
+        const projects = projectsOf(get(), node)?.filter((project) => instance === undefined || project.instance === instance)
         if (projects === undefined || projectsOf(get(), nodeOf(group)) === null) return
-        if (nodeOf(group) === node && group.instance === session.instance && groupHolds(group, session.cwd, projects)) return
+        if (nodeOf(group) === node && (instance === undefined || group.instance === instance) && groupHolds(group, cwd, projects)) return
         const shownAt = (row: SessionGroup) => get().scopeShownAt(row) ?? -Infinity
-        const rows = groupsHolding(session.cwd, projects)
+        const rows = groupsHolding(cwd, projects)
         get().pickProject(rows.reduce<SessionGroup | null>((best, row) => (best === null || shownAt(row) > shownAt(best) ? row : best), null))
       },
       refreshSessions,

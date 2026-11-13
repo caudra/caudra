@@ -89,7 +89,7 @@ export const changedFileSchema = z.object({
   path: z.string(), previous_path: z.string().nullable(), status: z.enum(["added", "modified", "removed", "renamed", "copied"]),
   additions: natural, deletions: natural, binary: z.boolean(), revision: z.string().nullable().default(null),
 })
-export const fileRevisionsSchema = z.object({ path: z.string(), old: z.string().nullable(), new: z.string().nullable(), binary: z.boolean(), too_large: z.boolean() })
+export const fileRevisionsSchema = z.object({ path: z.string(), old: z.string().nullable(), new: z.string().nullable(), old_size: natural.nullable().default(null), new_size: natural.nullable().default(null), binary: z.boolean(), too_large: z.boolean() })
 export const threadSchema = z.object({
   id: z.string(), path: z.string(), line: natural.nullable(), start_line: natural.nullable(), side: z.enum(["old", "new"]),
   resolved: z.boolean(), outdated: z.boolean(), can_resolve: z.boolean(), can_reply: z.boolean(), comments: z.array(commentSchema),

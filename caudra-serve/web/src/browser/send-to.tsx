@@ -12,7 +12,7 @@ import {
   DropdownMenuSubContent,
   DropdownMenuSubTrigger
 } from "@/components/ui/dropdown-menu"
-import type { Project } from "@/projects/api"
+import { inProject, type Project } from "@/projects/api"
 import { usePanel } from "@/router"
 import { projectsOf, useApp } from "@/store"
 import { sessionBrowserProject } from "./discovery"
@@ -21,7 +21,7 @@ import { attachmentsWaiting, projectSessions, resolveTarget, UNTITLED, type Targ
 
 export const FOLLOW = "follow"
 export const NO_TARGET = "No session"
-const MAX_LISTED = 8
+export const MAX_LISTED = 8
 
 export interface SendTarget {
   project: Project | undefined
@@ -36,7 +36,9 @@ export function useSendTarget(tab: BrowserTab): SendTarget {
   const openTitle = useApp((state) => {
     if (sessionId === null) return null
     const at = sessionBrowserProject(state, sessionId)
-    return at.node === tab.node && at.project === tab.project ? state.sessions[sessionId]?.title || UNTITLED : null
+    // A repository nested in the tab's project gets a row of its own once the listing catches up with a session started there.
+    const works = at.project === tab.project || (at.cwd !== null && project !== undefined && inProject(project, at.cwd))
+    return at.node === tab.node && works ? state.sessions[sessionId]?.title || UNTITLED : null
   })
   const sessions = useMemo(
     () => projectSessions(project, sessionId !== null && openTitle !== null ? { id: sessionId, title: openTitle } : null),

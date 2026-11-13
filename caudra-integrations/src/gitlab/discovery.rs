@@ -1,5 +1,5 @@
-//! What a comment box suggests, the projects to clone or publish to, and
-//! the uploads GitLab markdown links to.
+//! What a comment box suggests, the projects to clone or publish to, the
+//! uploads GitLab markdown links to, and the files a merge request changes.
 
 use serde::Serialize;
 use url::Url;
@@ -9,7 +9,7 @@ use super::api::{Api, decode, refusal, refusal_message};
 use super::collaboration::project_users;
 use super::merge_requests::{
     DESCENDING, IIDS, IN, MERGE_REQUESTS, ORDER_BY, PAGE, PER_PAGE, PROJECTS, SEARCH, SORT, TITLE,
-    TRUE, UPDATED_AT, clone_urls, cursor_page, pages,
+    TRUE, UPDATED_AT, changed_file_at, clone_urls, cursor_page, pages, raw_url,
 };
 use super::wire::{
     DEVELOPER, Group, Issue, IssueState, MergeRequest, Namespace, Project, undrafted,
@@ -19,8 +19,8 @@ use crate::IntegrationError;
 use crate::connection::Connection;
 use crate::media::{Media, MediaRequest, fetch, is_plain_segment};
 use crate::model::{
-    NewRepository, Owner, OwnerKind, Page, Participant, Reference, ReferenceKind, ReferenceState,
-    RepoRef, RepositorySummary,
+    ChangeRequestRef, NewRepository, Owner, OwnerKind, Page, Participant, Reference, ReferenceKind,
+    ReferenceState, RepoRef, RepositorySummary, Side,
 };
 use crate::references::{MAX_SUGGESTIONS, References};
 use crate::repositories::Repositories;
@@ -268,6 +268,27 @@ impl Media for GitLab {
             .map_err(|error| IntegrationError::Invalid(error.to_string()))?;
         Ok(api.admits(&source).then_some(MediaRequest {
             url: source,
+            credentialed: true,
+        }))
+    }
+
+    /// The file's bytes at the commit through the API, with the credential,
+    /// so a private project's files show too.
+    fn revision_media(
+        &self,
+        connection: &Connection,
+        change: &ChangeRequestRef,
+        path: &str,
+        side: Side,
+    ) -> Result<Option<MediaRequest>, IntegrationError> {
+        let api = Api::new(connection)?;
+        let changed = changed_file_at(&api, change, path)?;
+        let revision = match side {
+            Side::Old => changed.old,
+            Side::New => changed.new,
+        };
+        Ok(revision.map(|revision| MediaRequest {
+            url: raw_url(&api, &change.repo, &revision),
             credentialed: true,
         }))
     }

@@ -1,4 +1,5 @@
 import { afterEach, expect, mock, test } from "bun:test"
+import { EditorView } from "@codemirror/view"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
@@ -13,6 +14,7 @@ import { createAppStore, StoreContext, type AppStore } from "@/store"
 import DiffTab from "./diff-tab"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "./editors"
 import FileTab from "./file-tab"
+import { BINARY_FILE, VIEW_AS_TEXT } from "./binary-file"
 import { ADD_AS_PROJECT, CONFIG_AS_TYPED, LOOSE_TEXT, LOOSE_UNSERVED } from "./hosted-tab"
 import type { Document } from "./model"
 import type { GitStatus } from "./schema"
@@ -29,6 +31,8 @@ const PREVIOUS = '[aria-label="Previous changed file"]'
 const NEXT = '[aria-label="Next changed file"]'
 const LOOSE_BANNER = '[data-testid="loose-banner"]'
 const CONFIG_BANNER = '[data-testid="config-banner"]'
+const OCTET_STREAM = "application/octet-stream"
+const PNG_TYPE = "image/png"
 const LOOSE: Worktree = { id: WORKTREE.worktree, root: "/elsewhere", branch: null, main: false, sessions: [], node: SELF_NODE }
 
 declare global {
@@ -198,4 +202,64 @@ test("the next changed file takes the diff's place and stays a preview", async (
   expect(main.tabs).toEqual([FIRST_CHAT_TAB, tabId(WORKING)])
   expect(main.active).toBe(tabId(WORKING))
   expect(main.preview).toBe(tabId(WORKING))
+})
+
+/** "café" in Windows-1252, which is not UTF-8. */
+const LATIN1 = new Uint8Array([0x63, 0x61, 0x66, 0xe9])
+const BINARY_PATH = "latin.bin"
+const IMAGE_PATH = "picture.png"
+const SETTLE_TIMEOUT_MS = 5000
+
+/** Lets reads answer and lazy modules load until `check` holds. */
+async function settled(check: () => unknown) {
+  const deadline = Date.now() + SETTLE_TIMEOUT_MS
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error("timed out")
+    await act(async () => { await Bun.sleep(1) })
+  }
+}
+
+/** Opens `path` as a binary file holding `bytes`, served in ranges and whole. */
+async function mountBinary(path: string, contentType: string, bytes: Uint8Array, sourceOpen = false) {
+  const store = onlineStore()
+  const tab: Extract<WorktreeTab, { kind: "file" }> = { kind: "file", ...WORKTREE, path }
+  store.getState().openFile(WORKTREE, path)
+  store.getState().setSourceOpen(tabId(tab), sourceOpen)
+  const file: Document = { path, snapshot: { kind: "binary", bytes: bytes.length, contentType, hash: "h1" }, draft: "", saving: false, issue: null, error: null }
+  const send = mock(async (_url: string, init?: RequestInit) => {
+    const [start, end] = new Headers(init?.headers).get("Range")!.slice("bytes=".length).split("-").map(Number)
+    return new Response(bytes.slice(start, end + 1), { status: 206 })
+  })
+  const read = mock(async () => ({ status: 200, hash: "h1", etag: "", binary: true, contentType, contentRange: null, bytes: bytes.slice().buffer }))
+  const client = { worktreeId: WORKTREE.worktree, readUrl: (filePath: string) => `/read?path=${filePath}`, send, read }
+  const workbench = { documents: { [path]: file }, status: STATUS, batch: { sequence: 0, paths: new Set(), git: false, all: false }, includeIgnored: false, update: () => undefined }
+  publishWorkbench(KEY, { worktree: {}, client, workbench } as unknown as HostedWorkbench)
+  await mount(store, <FileTab id={tabId(tab)} tab={tab} shown={false} focused={false} />)
+  return { send, read }
+}
+
+const grid = (path: string) => document.querySelector(`[role="grid"][aria-label="${path}"]`)
+const tabButton = (label: string) => [...document.querySelectorAll("button")].find(button => button.textContent === label)!
+
+test("a binary file shows its bytes in the hex viewer, and as text in the encoding they look like", async () => {
+  const { send, read } = await mountBinary(BINARY_PATH, OCTET_STREAM, LATIN1)
+  await settled(() => grid(BINARY_PATH) && send.mock.calls.length)
+  expect(document.body.textContent).toContain(BINARY_FILE)
+  expect(send.mock.calls[0]![0]).toBe(`/read?path=${BINARY_PATH}`)
+  expect(new Headers(send.mock.calls[0]![1]!.headers).get("Range")).toBe(`bytes=0-${LATIN1.length - 1}`)
+
+  await act(async () => tabButton(VIEW_AS_TEXT).click())
+  await settled(() => document.querySelector(".cm-content")?.textContent === "café")
+
+  expect(read).toHaveBeenCalledTimes(1)
+  expect(document.querySelector("select")!.value).toBe("windows-1252")
+  expect(grid(BINARY_PATH)).toBeNull()
+  expect(EditorView.findFromDOM(document.querySelector<HTMLElement>(".cm-editor")!)!.state.readOnly).toBe(true)
+})
+
+test.each([[false, false], [true, true]])("a binary file with a preview shows its bytes with source open %p: %p", async (sourceOpen, shown) => {
+  await mountBinary(IMAGE_PATH, PNG_TYPE, LATIN1, sourceOpen)
+  await settled(() => !sourceOpen || grid(IMAGE_PATH))
+
+  expect(grid(IMAGE_PATH) !== null).toBe(shown)
 })

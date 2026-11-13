@@ -225,7 +225,7 @@ export default function Palette({
           event.preventDefault()
           trigger.current.focus()
         }}
-        className="flex max-h-[85dvh] flex-col sm:max-w-2xl max-sm:inset-0 max-sm:h-dvh max-sm:max-h-dvh max-sm:max-w-none max-sm:translate-x-0 max-sm:translate-y-0 max-sm:rounded-none max-sm:pb-[max(1rem,env(safe-area-inset-bottom))]">
+        className="palette-dialog flex max-h-[85dvh] flex-col sm:max-w-2xl max-sm:max-w-none max-sm:rounded-none max-sm:pb-[max(1rem,env(safe-area-inset-bottom))]">
         <DialogHeader>
           <DialogTitle>Go to anything</DialogTitle>
           <DialogDescription>

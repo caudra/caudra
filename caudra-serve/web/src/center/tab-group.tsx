@@ -62,12 +62,13 @@ import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { baseName } from "@/lib/paths"
 import { randomId } from "@/lib/random-id"
 import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
+import { COARSE_POINTER } from "@/lib/soft-keyboard"
 import { usePanel } from "@/router"
 import { checkouts, NO_PROJECTS } from "@/projects/api"
 import { sessionTitle } from "@/chat/chat-pane"
 import { ATTENTION_LABELS, sessionAttention } from "@/sessions/organization"
 import { everyProject, NO_STATUS, newTerminalRefusal, nodeLabel, StoreContext, terminalKey, useApp } from "@/store"
-import type { TerminalInfo } from "@/terminal/api"
+import { terminalLabel } from "@/terminal/api"
 import type { Progress } from "@/terminal/osc"
 import { useHostedWorkbench } from "@/workbench/editors"
 import { FileTabTools } from "@/workbench/file-tab-tools"
@@ -92,7 +93,6 @@ const ZONE_CLASS: Record<DropZone, string> = {
   bottom: "inset-x-0 bottom-0 h-1/2",
   center: "inset-0",
 }
-const COARSE_POINTER = "(pointer: coarse)"
 const MIDDLE_BUTTON = 1
 const TAB_ACTION =
   "flex min-h-8.5 min-w-7 items-center justify-center pointer-coarse:min-h-11 pointer-coarse:min-w-11 hover:bg-accent focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [&_svg]:size-3.5"
@@ -101,10 +101,6 @@ const FOCUS_STEP: Record<string, (index: number, count: number) => number> = {
   ArrowRight: (index, count) => (index + 1) % count,
   Home: () => 0,
   End: (_, count) => count - 1,
-}
-
-export function terminalLabel({ cwd, command }: Pick<TerminalInfo, "cwd" | "command">): string {
-  return command ?? baseName(cwd)
 }
 
 /** A program's progress report, as its tab shows it. */

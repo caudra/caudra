@@ -6,9 +6,9 @@ import { undoHistory } from "@/lib/undo"
 import type { Capabilities, ChangedFile, ChangeRequestDetail, Check, Thread } from "../schema"
 import { button, cleanup, click, CONNECTION, DESCRIPTOR, DETAIL, HOST, LATER, mount, REPO, TIME } from "../testing"
 import { checkText, requestText, textAttachment, threadText } from "./add-to-chat"
-import { BINARY_DIFF, LARGE_DIFF } from "./files"
+import { LARGE_DIFF } from "./files"
 import { mergeWarning } from "./merge"
-import { DRAFT_DISCARDED } from "./review"
+import { DRAFT_DISCARDED, PendingComment, ReviewForm } from "./review"
 import ChangeRequestTab from "./tab"
 
 const TAB = { kind: "change-request" as const, host: HOST, repo: REPO, number: DETAIL.number }
@@ -16,6 +16,7 @@ const TAB_ID = tabId(TAB)
 const PATH = "src/new.ts"
 const OLD_PATH = "src/old.ts"
 const BODY = "Check the reconnect path."
+const MARKDOWN_BODY = "## Reconnect\n\nCheck **this path** and `resume()`.\n\n<details><summary>Details</summary>Keep the session.</details>\n\n- [ ] Add coverage"
 const SUMMARY = "Please address the reconnect case."
 const COMMIT_TITLE = "Fix reconnection"
 const COMMIT_MESSAGE = "Keep the session alive."
@@ -135,6 +136,25 @@ test("draft comments survive section changes, support undo, and submit as one re
   expect(store.getState().reviewDrafts[otherId]?.body).toBe(SUMMARY)
 })
 
+test("pending line comments and review drafts render document Markdown", async () => {
+  await import("@/chat/html-markdown")
+  const comment = { id: "draft", path: PATH, side: "new" as const, line: 2, start_line: null, body: MARKDOWN_BODY }
+  const { store } = await mount(<><PendingComment comment={comment} /><ReviewForm tabId={TAB_ID} request={TAB} write={{ busy: false, run: async () => true }} /></>, async () => Response.json({}))
+  await act(async () => { store.getState().setReviewDraft(TAB_ID, { verdict: "comment", body: "", comments: [comment] }) })
+  const pending = document.querySelector("[data-draft-id]")!
+  const review = button("Submit review").form!
+  for (const container of [pending, review]) {
+    const markdown = container.querySelector('[data-density="document"]')!
+    expect(markdown).not.toBeNull()
+    expect(markdown.querySelector("h2")?.textContent).toBe("Reconnect")
+    expect(markdown.querySelector("strong")?.textContent).toBe("this path")
+    expect(markdown.querySelector("code")?.textContent).toBe("resume()")
+    expect(markdown.querySelector("details summary")?.textContent).toBe("Details")
+    expect(markdown.querySelector<HTMLInputElement>('input[type="checkbox"]')?.disabled).toBe(true)
+  }
+  expect(store.getState().reviewDrafts[TAB_ID]?.comments[0]?.body).toBe(MARKDOWN_BODY)
+})
+
 test("a reversed range is normalized and switching sides starts a new range without losing text", async () => {
   const { store } = await setup()
   await showFile()
@@ -208,12 +228,13 @@ test("file revisions load on expansion and show renames with a real diff", async
   expect(document.querySelector(`[aria-label="Diff for ${PATH}"]`)).not.toBeNull()
 })
 
-test.each(["binary", "too_large"])("%s revisions show a sentence instead of a text diff", async kind => {
+test.each(["binary", "too_large"])("%s revisions do not show a text diff", async kind => {
   const { reads } = await setup({ files: [{ ...FILE, binary: kind === "binary" }], tooLarge: kind === "too_large" })
   await showFile()
-  expect(document.body.textContent).toContain(kind === "binary" ? BINARY_DIFF : LARGE_DIFF)
+  if (kind === "binary") await act(async () => { await import("@/binary/hex") })
+  expect(document.body.textContent).toContain(kind === "binary" ? "Before" : LARGE_DIFF)
   expect(document.querySelector(`[aria-label="Diff for ${PATH}"]`)).toBeNull()
-  if (kind === "binary") expect(reads.some(path => path.includes("/file?"))).toBe(false)
+  expect(reads.some(path => path.includes("/file?"))).toBe(true)
 })
 
 test("merge confirms the selected method and sends edited text with the loaded head SHA", async () => {
