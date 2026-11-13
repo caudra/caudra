@@ -1,9 +1,9 @@
 ---
 title: "Integrations"
-description: "Review GitHub pull requests and GitLab merge requests, and find GitHub, GitLab, and Jira issues in the Caudra web UI (experimental)."
+description: "Review pull requests on GitHub, GitLab, Gitea, Forgejo, and Codeberg, and find their issues and Jira issues in the Caudra web UI (experimental)."
 ---
 
-Integrations connect the [web UI](/docs/serve/#web-ui) to services outside Caudra. With GitHub and GitLab you review and merge pull requests and merge requests in a tab, check them out, and clone and publish repositories. With all three services you find issues and hand them to a session.
+Integrations connect the [web UI](/docs/serve/#web-ui) to services outside Caudra. With GitHub, GitLab, Gitea, Forgejo, and Codeberg you review and merge pull requests and merge requests in a tab, check them out, and clone and publish repositories. With every service you find issues and hand them to a session.
 
 Integrations are part of the [web server](/docs/serve/), which is experimental. The agent does not use them. It keeps using `gh`, `glab`, its shell, and your [MCP servers](/docs/mcp/).
 
@@ -11,6 +11,7 @@ Integrations are part of the [web server](/docs/serve/), which is experimental. 
 | --- | --- |
 | GitHub and GitHub Enterprise Server | Pull requests: create, read, review, comment, react, edit, merge, auto-merge, revert, close, reopen, mark ready or draft, check out. Issues: find and read. Repositories: clone and publish. |
 | GitLab.com and self-managed GitLab | Merge requests: the same as pull requests, except revert and workflow approval. Issues: find and read. Repositories: clone and publish. See [GitLab](#gitlab). |
+| Gitea, Forgejo, and Codeberg | Pull requests: the same as on GitHub, except revert. Issues: find and read. Repositories: clone and publish. See [Gitea, Forgejo, and Codeberg](#gitea-forgejo-and-codeberg). |
 | Jira Cloud | Issues: find and read. |
 
 This page says pull request throughout. On GitLab, the same controls name merge requests, and numbers start with `!`, such as `!7`.
@@ -25,13 +26,15 @@ Open **Settings** > **Integrations**, or run **Integrations** from the command p
 - **GitLab.** Enter the host, which is `gitlab.com` or your self-managed GitLab host. Then pick one way to sign in:
   - **Token.** Paste a personal access token with the `api` scope. A token with only `read_api` reads merge requests and issues but cannot change them. **Create a token** opens GitLab's token page with the name `Caudra` and the `api` scope filled in.
   - **Use this machine's glab login.** Caudra runs `glab config get token --host <host>` on the machine that runs the server each time it needs a token, and saves nothing. When glab signed in through OAuth, Caudra first runs `glab auth status`, which renews an expired token. Sign in with `glab auth login --hostname <host>` first.
+- **Gitea and Forgejo.** Enter the host of your server, such as `git.example.com`, and paste an access token. **Create a token** opens the server's token page. The token needs read and write access to repositories and issues, read access to your user, and read access to organizations.
+- **Codeberg.** Paste an access token made the same way. Codeberg always connects to `codeberg.org`, so the form asks for no host.
 - **Jira.** Enter your site, such as `your-team.atlassian.net`, the email of your Atlassian account, and an API token. **Create a token** opens Atlassian's API token page.
 
-Caudra checks the credentials before it saves the connection. A host has one connection per service, so connecting again replaces it. **Recheck** tests a saved connection, and **Disconnect** deletes it and its credentials.
+Caudra checks the credentials before it saves the connection. For Gitea and Forgejo it also checks which product the server runs, and refuses a Forgejo server connected as Gitea, or the reverse. A host has one connection, so connecting it again with the same service replaces it. To connect a host as another service, disconnect it first. **Recheck** tests a saved connection, and **Disconnect** deletes it and its credentials.
 
 ## Pull requests
 
-Pull requests appear in the **Changes** panel when the current worktree has a remote on a connected GitHub or GitLab host. Caudra reads the host and repository from the fetch URL of the branch's upstream remote, or from `origin`.
+Pull requests appear in the **Changes** panel when the current worktree has a remote on a connected host that has pull requests. Caudra reads the host and repository from the fetch URL of the branch's upstream remote, or from `origin`.
 
 - The current branch's pull request shows at the top with its state, checks, and review decision.
 - **Pull requests** lists the repository's pull requests, filtered by open, closed, or all. **All pull requests** opens the [search tab](#search-pull-requests).
@@ -65,7 +68,7 @@ The description, each comment, and each review show their reactions. Select a re
 
 Each file in **Files** has a **Viewed** checkbox, and the top of the list counts the files you viewed. Marking a file collapses it. Shift+select a checkbox to mark every file between it and the one you marked last. A file that changed after you marked it shows **Changed**.
 
-On GitHub, the marks are GitHub's own, so they match what GitHub shows. GitLab keeps no marks, so Caudra keeps them in its state directory for each connection. GitLab does not show them, and **Disconnect** deletes them.
+On GitHub, the marks are GitHub's own, so they match what GitHub shows. GitLab, Gitea, Forgejo, and Codeberg keep no marks that Caudra can reach, so Caudra keeps them in its state directory for each connection. The service does not show them, and **Disconnect** deletes them.
 
 ### Merge
 
@@ -157,7 +160,7 @@ The parent directory must exist, and the new folder must not exist or must be em
 
 ### Publish a project
 
-A project with no remote on a connected host shows **Publish to GitHub** or **Publish to GitLab** in the sidebar and the Changes panel. Pick the owner, which is your account or one of your organizations or groups, a name, an optional description, and whether it is private. **Publish** creates the repository, adds it as the remote `origin`, or as `github` or `gitlab` when `origin` exists, and pushes the current branch with its upstream set.
+A project with no remote on a connected host shows **Publish to** and the service name, such as **Publish to GitHub**, in the sidebar and the Changes panel. Pick the owner, which is your account or one of your organizations or groups, a name, an optional description, and whether it is private. **Publish** creates the repository, adds it as the remote `origin`, or as `github` or `gitlab` when `origin` exists, and pushes the current branch with its upstream set.
 
 If the repository was created but the push failed, the form says so and **Retry push** pushes again without creating another repository.
 
@@ -174,14 +177,28 @@ GitLab works as GitHub does, with these differences:
 - Caudra cannot delete the source branch of a merge request from a fork.
 - Issue searches need a project. A key is `12`, `#12`, or `group/name#12`.
 
+## Gitea, Forgejo, and Codeberg
+
+Gitea, Forgejo, and Codeberg work as GitHub does, with these differences:
+
+- A line comment covers one line on Gitea. On Forgejo 16 or later and on Codeberg it can cover a range of lines.
+- Replying to a review thread and resolving it need Gitea 1.27 or Forgejo 18. On older servers, and on Codeberg until it runs Forgejo 18, threads show without **Reply** and **Resolve**.
+- **Approve workflows to run** needs Gitea 28 or later. Forgejo and Codeberg do not offer it.
+- Caudra does not revert pull requests on these services.
+- A draft is a pull request whose title starts with `WIP:`. **Mark as draft** and **Ready for review** add and remove that prefix.
+- Caudra keeps viewed marks itself, as [Viewed files](#viewed-files) describes.
+- Reactions show on the description and on the 20 newest comments.
+- Codeberg limits how many requests each address sends. Caudra sends fewer requests to Codeberg at once and reuses answers for longer. When Codeberg refuses a request for its limit, Caudra pauses calls to it and shows the time to try again.
+- Images and video attached to issues and pull requests show in the page. On a server that needs a sign-in, Caudra fetches them with your token.
+
 ## Credentials and network
 
-The machine that runs `caudra serve` makes every call to GitHub, GitLab, and Jira. The browser talks only to Caudra, and the page cannot load images from other sites. People show as initials.
+The machine that runs `caudra serve` makes every call to the services. The browser talks only to Caudra, and the page cannot load images from other sites. People show as initials.
 
-Images and video that GitHub or GitLab hosts, in pull request and issue descriptions and comments, show in the page. The browser never fetches them from the service. It asks `caudra serve` for a ticket for each URL, and loads the file from the server under that ticket. A ticket opens one URL for one hour, holds no token, and stops working when the device that asked for it signs out. The server fetches the file with the connection's token, which stays on the server. An image larger than 25 MiB does not show. Video streams, so you can seek in it before it finishes loading. Images from any other site, and all media in Jira, show as links.
+Images and video that GitHub, GitLab, Gitea, Forgejo, or Codeberg hosts, in pull request and issue descriptions and comments, show in the page. The browser never fetches them from the service. It asks `caudra serve` for a ticket for each URL, and loads the file from the server under that ticket. A ticket opens one URL for one hour, holds no token, and stops working when the device that asked for it signs out. The server fetches the file with the connection's token, which stays on the server. An image larger than 25 MiB does not show. Video streams, so you can seek in it before it finishes loading. Images from any other site, and all media in Jira, show as links.
 
 Caudra keeps connections in its state directory. Tokens are in files that only your user can read, and no API reply contains them. Caudra sends a token only to the API of the host it was saved for. A repository remote cannot make Caudra send it anywhere else. A browser page that is not on HTTPS or `localhost` cannot send a token.
 
-When a session or project lives on a [linked node](/docs/serve/#linked-processes-experimental), the node reports the repository remote and the hub makes the calls. Connect services on the hub, and make sure the hub can reach your GitHub Enterprise Server, GitLab, or Jira site.
+When a session or project lives on a [linked node](/docs/serve/#linked-processes-experimental), the node reports the repository remote and the hub makes the calls. Connect services on the hub, and make sure the hub can reach your GitHub Enterprise Server, GitLab, Gitea, Forgejo, or Jira site.
 
 When a service limits requests, Caudra pauses calls to that connection and shows the time to try again. Calls go through the [network proxy](/docs/cli/#network-proxies) that the server's environment names.
