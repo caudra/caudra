@@ -241,6 +241,7 @@ impl Drop for QueuedRun<'_> {
 /// them, for a removal to begin or end its hold,
 /// or for every host to let go of the session while nothing it can claim waits. It claims
 /// nothing queued below `floor`, and calls `unclaimed` when a `floor` it got found nothing.
+/// Once the queue is fenced for a stop it claims nothing at all, so what waits stays queued.
 pub(super) async fn next_claim(
     queue: &QueueReceiver,
     session_queue: &SessionQueue,
@@ -255,6 +256,9 @@ pub(super) async fn next_claim(
     let vacate_steps = session_queue.vacate_steps();
     let implement_steps = session_queue.implement_steps();
     loop {
+        if session_queue.stopping() {
+            return NextInput::Closed;
+        }
         if let Some(input) = queue.claim_adoption() {
             return NextInput::Adopt(Box::new(input));
         }

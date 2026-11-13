@@ -426,11 +426,14 @@ impl Owner {
     }
 
     /// Stops the session, then ends every subscription to it, so a client still joined, whose
-    /// reads keep the session's publisher, hears it ended.
+    /// reads keep the session's publisher, hears it ended. The queue is fenced before the
+    /// cancel, so a prompt waiting behind the turn the cancel ends stays queued for the
+    /// session's next open rather than starting as it closes.
     pub(crate) async fn stop(self) -> (Arc<SessionLease>, Option<Box<dyn AcpRuntimeGuard>>) {
         let Self {
             handle, run, guard, ..
         } = self;
+        handle.queue.fence_for_stop();
         let _ = handle.cancel_tx.try_send(());
         let session_lease = Arc::clone(&handle.session_lease);
         let events = handle.events.clone();

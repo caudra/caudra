@@ -472,6 +472,12 @@ impl SessionQueue {
         self.stopping.store(true, Ordering::Release);
     }
 
+    /// Whether [`Self::fence_for_stop`] fenced the queue, after which the session starts
+    /// nothing it holds.
+    pub fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
     /// Refuses every prompt from now on with [`ControlError::BeingRemoved`].
     /// False when a removal already did.
     pub fn fence(&self) -> bool {
