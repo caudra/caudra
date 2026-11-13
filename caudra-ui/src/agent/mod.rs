@@ -647,7 +647,16 @@ impl AgentHandles {
 
     #[cfg(test)]
     pub(crate) fn automation_delivery_allowed(&self) -> bool {
-        self.client_automations.ready()
+        match self.copied {
+            Some(_) => {
+                self.host_holds
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .automation_delivery
+                    == Some(true)
+            }
+            None => self.client_automations.ready(),
+        }
     }
 
     /// Holds the runs the session starts on its own account while a removal decides whether
@@ -897,15 +906,19 @@ impl AgentHandles {
         app.context_store = in_process.then(|| self.context_store.clone());
         app.main_context_pending = self.context_store.latest(&ContextKey::Main).is_none();
         app.tools_preview_source = in_process.then(|| Arc::clone(&self.tools_preview_source));
-        if app
-            .execution_mode
-            .as_ref()
-            .is_none_or(|mode| !Arc::ptr_eq(mode, &self.execution_mode))
+        if in_process
+            && app
+                .execution_mode
+                .as_ref()
+                .is_none_or(|mode| !Arc::ptr_eq(mode, &self.execution_mode))
         {
             self.execution_mode
                 .store(Arc::new(app.execution_agent_mode()));
         }
         app.execution_mode = Some(Arc::clone(&self.execution_mode));
+        if !in_process {
+            app.follow_host_plan();
+        }
         self.queue
             .sender()
             .set_execution_mode(AgentMode::clone(&self.execution_mode.load()));

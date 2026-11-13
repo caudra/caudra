@@ -1208,7 +1208,7 @@ impl App {
             .ensure_open()
             .map_err(ControlError::as_queue_refusal)?;
         let input = shared.input(id).ok_or(QueueChangeRefusal::Gone)?;
-        if self.plan_mode_conflicts(input.mode.is_planning()) {
+        if self.plan_mode_conflicts(self.plans_in(&input.mode)) {
             return Err(QueueChangeRefusal::PlanChoice.into());
         }
         if self.cancelling_run.is_some() && self.replacement_item.is_none() {
@@ -1558,7 +1558,7 @@ impl App {
     }
 
     pub(super) fn plan_submission_conflicts(&self, input: &AgentInput) -> bool {
-        self.plan_mode_conflicts(input.mode.is_planning())
+        self.plan_mode_conflicts(self.plans_in(&input.mode))
     }
 
     fn plan_mode_conflicts(&self, planning: bool) -> bool {
@@ -1637,7 +1637,10 @@ impl App {
         if input.is_blank() && !input.resume {
             return Some(EMPTY_PROMPT_ERR);
         }
-        if input.mode.is_read_only() && self.state.mode == super::Mode::Plan {
+        if input.mode.is_read_only()
+            && self.state.mode == super::Mode::Plan
+            && self.runtime_in_process
+        {
             return Some(PLAN_TARGET_ERR);
         }
         if input.mode.is_planning() && input.mode != self.agent_mode_for(super::Mode::Plan) {
@@ -2521,7 +2524,12 @@ impl App {
         // talks costs nothing and the run starts without waiting on a walk.
         self.fire_session_autocmd("TurnStart", serde_json::json!({}));
         // Any other run's start leaves the plan autopilot chose to the user.
-        if let Some(snapshot) = self.implementing.take()
+        let host_implements = mem::take(&mut self.host_implements);
+        let implemented = self
+            .implementing
+            .take()
+            .or_else(|| host_implements.then(|| self.snapshot_plan().ok()).flatten());
+        if let Some(snapshot) = implemented
             && implements
         {
             self.leave_plan();

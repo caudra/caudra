@@ -825,6 +825,9 @@ pub struct App {
     pub(crate) implement_handoff: Option<ImplementHandoff>,
     /// The plan the session implements next, shown as its run starts.
     implementing: Option<PlanSnapshot>,
+    /// Whether the session's host may implement the plan autopilot chose, which the tab then
+    /// shows as it holds it once the host's run starts.
+    host_implements: bool,
     /// Decisions autopilot announced and has not made yet, by seq. A
     /// permission card carries its own state, so none is kept here.
     autopilot_deciding: Vec<(u32, DecisionKind)>,
@@ -1240,6 +1243,7 @@ impl App {
             autopilot_implement: None,
             implement_handoff: None,
             implementing: None,
+            host_implements: false,
             autopilot_deciding: Vec::new(),
             goal_verdict_seq: None,
             autopilot_plan_escalation: None,
@@ -4689,7 +4693,7 @@ impl App {
         let input = AgentInput {
             message: text.clone(),
             mode: AgentMode::Build,
-            plan: self.state.plan.target(),
+            plan: self.named_plan(),
             images,
             documents: Vec::new(),
             mentions,

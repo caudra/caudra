@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::agent::QueuedMessage;
+use crate::agent::shared_queue::QueueSender;
 use crate::chat::plan_source;
 use crate::components::Status;
 use crate::components::status_bar::ModeLabel;
@@ -206,6 +207,11 @@ impl App {
         {
             return Err(PLAN_NOT_ACTIVE.into());
         }
+        self.snapshot_plan()
+    }
+
+    /// The plan the tab holds, as its file or document reads now.
+    pub(super) fn snapshot_plan(&self) -> Result<PlanSnapshot, String> {
         let target = self
             .plan_location()
             .ok_or_else(|| PLAN_NOT_ACTIVE.to_owned())?;
@@ -374,19 +380,26 @@ impl App {
         }
     }
 
+    /// Plans in the tab's plan, allocating one first. A joined tab leaves that to the host,
+    /// which allocates the plan where the session reads it once the tab selects plan mode.
     fn try_enter_plan(&mut self) -> Result<(), String> {
-        if let (Some(store), Some(workspace)) = (&self.local_documents, &self.workspace_session) {
-            self.state.plan.allocate_remote(
-                store,
-                workspace,
-                &self.state.session.id.to_string(),
-            )?;
-        } else {
-            let cwd = PathBuf::from(&self.state.session.cwd);
-            self.state.plan.allocate_path(&self.storage, &cwd);
+        if self.runtime_in_process {
+            self.allocate_plan()?;
         }
         self.state.mode = Mode::Plan;
         Ok(())
+    }
+
+    fn allocate_plan(&mut self) -> Result<(), String> {
+        if let (Some(store), Some(workspace)) = (&self.local_documents, &self.workspace_session) {
+            self.state
+                .plan
+                .allocate_remote(store, workspace, &self.state.session.id.to_string())
+        } else {
+            let cwd = PathBuf::from(&self.state.session.cwd);
+            self.state.plan.allocate_path(&self.storage, &cwd);
+            Ok(())
+        }
     }
 
     pub(super) fn toggle_mode(&mut self) -> Vec<super::Action> {
@@ -418,7 +431,7 @@ impl App {
         let Some(mode) = self.mode_pick.take() else {
             return;
         };
-        let plan = self.state.plan.target();
+        let plan = self.named_plan();
         self.ask_runtime_then(
             |reply| SessionCommand::SetMode {
                 mode: mode.into(),
@@ -437,6 +450,69 @@ impl App {
                 }
             },
         );
+    }
+
+    /// Has the host of a joined tab put the mode the tab shows in force, as the session's loop
+    /// does for a tab running it in process once it settles. `queue` reads as unsettled until
+    /// the host reports what it put in force.
+    pub(crate) fn adopt_on_host(&mut self, queue: QueueSender) {
+        queue.await_host_adoption();
+        let (mode, plan) = (self.state.mode, self.named_plan());
+        self.ask_runtime_then(
+            |reply| SessionCommand::SetMode {
+                mode: mode.into(),
+                plan,
+                model: ModeModel::Kept,
+                reply,
+            },
+            move |app, selected| match selected {
+                Ok(selected) => app.adopt_mode_selected(&selected.mode),
+                Err(error) => {
+                    queue.host_adopted();
+                    app.flash(error.to_string());
+                }
+            },
+        );
+    }
+
+    /// The plan the tab names to the session's runtime. A joined tab names none but a plan
+    /// picked apart from the one its host's session plans in, which the host keeps.
+    pub(crate) fn named_plan(&self) -> Option<PlanTarget> {
+        let plan = self.state.plan.target();
+        if self.runtime_in_process {
+            return plan;
+        }
+        plan.filter(|plan| {
+            self.host_mode()
+                .and_then(|mode| mode.plan_target())
+                .as_ref()
+                != Some(plan)
+        })
+    }
+
+    /// The mode the host of a joined tab selected for its session, else the one in force.
+    fn host_mode(&self) -> Option<AgentMode> {
+        self.session_selection
+            .mode
+            .clone()
+            .map(AgentMode::from)
+            .or_else(|| {
+                self.execution_mode
+                    .as_ref()
+                    .map(|mode| AgentMode::clone(&mode.load()))
+            })
+    }
+
+    /// A joined tab plans in the plan its host's session plans in, and keeps no plan of its own
+    /// it drafted before it joined.
+    pub(crate) fn follow_host_plan(&mut self) {
+        let host = self.host_mode();
+        if host.as_ref().and_then(AgentMode::plan_target) != self.state.plan.target() {
+            self.state.plan = PlanState::None;
+            if let Some(host) = &host {
+                self.state.plan.follow(&SelectedMode::from(host));
+            }
+        }
     }
 
     /// Shows the mode the session's runtime selected for the tab and the plan it plans in, as
@@ -473,10 +549,19 @@ impl App {
             Mode::Plan => match (&self.state.plan.path(), self.state.plan.reference()) {
                 (Some(p), _) => AgentMode::Plan((*p).to_path_buf()),
                 (_, Some(reference)) => AgentMode::RemotePlan(reference.clone()),
-                (None, None) => AgentMode::ReadOnly,
+                (None, None) => self
+                    .host_mode()
+                    .filter(|host| !self.runtime_in_process && host.is_planning())
+                    .unwrap_or(AgentMode::ReadOnly),
             },
             Mode::Build => AgentMode::Build,
         }
+    }
+
+    /// Whether a run in `mode` plans. A joined tab plans in the plan its host picks, which it
+    /// reads as no plan until the host names one.
+    pub(super) fn plans_in(&self, mode: &AgentMode) -> bool {
+        mode.is_planning() || (!self.runtime_in_process && mode.is_read_only())
     }
 
     pub(crate) fn execution_agent_mode(&self) -> AgentMode {
@@ -532,7 +617,7 @@ impl App {
         AgentInput {
             message: msg.text.clone(),
             mode: self.agent_mode(),
-            plan: self.state.plan.target(),
+            plan: self.named_plan(),
             images: msg.images.clone(),
             documents: Vec::new(),
             mentions: msg.mentions.clone(),

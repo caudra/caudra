@@ -931,6 +931,15 @@ impl SessionRuntime {
         self.app.commit_mode_pick();
     }
 
+    /// The host of a joined tab puts a pick in force once its session settles, so it hears
+    /// first that the tab keeps the session from settling, as the tab's own loop would not
+    /// put the pick in force.
+    fn hold_unsettled_host(&self) {
+        if !self.app.runtime_in_process && !self.next_turn_ready() {
+            self.handles.allow_next_turn(false);
+        }
+    }
+
     /// Has the session's runtime select `mode`, planning in `plan` if the tab names one and
     /// leaving the session on the model `model` names, and shows what it selected.
     fn select_mode(
@@ -939,6 +948,7 @@ impl SessionRuntime {
         plan: Option<PlanTarget>,
         model: ModeModel,
     ) -> Result<ModeSelected, ControlError> {
+        self.hold_unsettled_host();
         let (forwarded, answer) = ControlReply::channel();
         self.handles.forward(SessionCommand::SetMode {
             mode,

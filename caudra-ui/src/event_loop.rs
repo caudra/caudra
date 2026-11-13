@@ -960,7 +960,12 @@ impl SessionRuntime {
             return;
         }
         self.requested_adoption = Some(key);
-        self.handles.queue.sender().request_adoption(input);
+        let queue = self.handles.queue.sender();
+        if self.app.runtime_in_process {
+            queue.request_adoption(input);
+        } else {
+            self.app.adopt_on_host(queue.clone());
+        }
     }
 
     /// The agent loop reports nothing when it adopts, so the applied state is
@@ -1785,6 +1790,7 @@ impl SpawnCtx {
     fn attach_open(&self, app: &App, lease: &Arc<SessionLease>) -> Open {
         let mut session = AppSession::clone(&app.state.session);
         session.meta.system_prompt_profile = Some(app.state.system_prompt_profile_name.clone());
+        session.meta.execution_mode = Some(app.state.applied_mode.into());
         let cwd = self
             .host_cwd
             .clone()

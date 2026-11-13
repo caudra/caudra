@@ -946,9 +946,10 @@ impl App {
     /// stop, input queued meanwhile, or a plan the user already took leaves the plan to the
     /// user, which the session hears too.
     /// A tab with no handoff leaves the plan to the session's host, whose own controllers
-    /// decide it.
+    /// decide it, and shows the plan once the host's implement run starts.
     pub(super) fn implement_for_autopilot(&mut self, chosen_by: u64, seq: u32) {
         let Some(handoff) = self.implement_handoff.clone() else {
+            self.host_implements = self.state.plan.is_ready();
             return;
         };
         let opening = self.autopilot_implement_opening(seq);
