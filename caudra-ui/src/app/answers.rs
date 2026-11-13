@@ -56,7 +56,7 @@ impl App {
     /// Answers the question `request_id` names with `payload`: in place when the tab shares the
     /// session's answers, else through its runtime. `answered` hears whether the question was
     /// still open.
-    pub(super) fn answer_question(
+    pub(crate) fn answer_question(
         &mut self,
         request_id: &str,
         payload: String,

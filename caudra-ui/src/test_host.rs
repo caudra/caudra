@@ -50,8 +50,8 @@ use caudra_agent::session::{
 use caudra_agent::tools::{PathLocks, ToolRegistry};
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
-    AgentConfig, AgentEvent, Envelope, GoalHandle, McpConfigErrors, SharedHistory,
-    SubagentHistoryStore,
+    AgentConfig, AgentEvent, AnswerBroker, CancelMap, Envelope, GoalHandle, McpConfigErrors,
+    SharedHistory, SubagentHistoryStore,
 };
 use caudra_automation::request::{AutomationRequest, SessionSignal};
 use caudra_providers::provider::Provider;
@@ -97,6 +97,8 @@ const SETTINGS: &str = "R-6RESTORE: the host builds a joined session's prompt fr
 #[cfg(unix)]
 const CONTROLLER: &str = "R-6RESTORE: other controllers reach a joined tab's session on the \
     host, which labels each by its link, never through the tab's loop as these rows drive them. \
+    The host labels a joined tab's own answers by its link too, where the native-wins rows \
+    expect the tab's user. \
     The prepared-prompt rows stay for that label and the mode, level and speed the host resolves \
     itself (S4): R-6PREAMBLE's native pins \
     a_joined_tabs_prepared_prompt_keeps_its_preamble_and_mcp_prompt and \
@@ -174,6 +176,12 @@ const CONTROLLED: &[&str] = &[
     "event_loop::control::tests::one_shot_prepared_queue_edit_preserves_admission_and_replaces_all_content",
     "event_loop::control::tests::pending_external_prompt_is_admitted_before_native_submission",
     "event_loop::control::tests::prepared_queue_submit_preserves_the_full_input",
+    "event_loop::control::tests::published_tab::a_question_pending_through_a_transition_is_answered_once::test_case_2_profile_native_wins",
+    "event_loop::control::tests::published_tab::a_question_pending_through_a_transition_is_answered_once::test_case_4_rebind_native_wins",
+    "event_loop::control::tests::published_tab::native_and_remote_permission_answers_close_both_cards_once::test_case_2_native_wins",
+    "event_loop::control::tests::published_tab::native_and_remote_prompts_run_once_in_owner_order_through_a_scripted_provider::test_case_1_initial_incarnation",
+    "event_loop::control::tests::published_tab::native_and_remote_question_answers_close_both_cards_once::test_case_2_native_wins",
+    "event_loop::control::tests::published_tab::native_and_remote_question_answers_close_both_cards_once::test_case_8_native_wins_after_a_rebind",
     "event_loop::control::tests::queue_controls_edit_move_hold_and_remove_with_attribution",
     "event_loop::control::tests::withdrawal_uses_controller_identity_not_display_label",
     "event_loop::tests::a_prompt_another_controller_queues_names_it_once::test_case_1_a_named_controller",
@@ -665,6 +673,9 @@ struct HostedReads {
     context: ContextStore,
     learner: Arc<ArcSwapOption<LearnerHandle>>,
     cancels: Arc<RunCancels>,
+    answers: Arc<AnswerBroker>,
+    permissions: Arc<PermissionManager>,
+    subagent_cancels: Arc<CancelMap<String>>,
 }
 
 impl HostedReads {
@@ -684,6 +695,9 @@ impl HostedReads {
                 context: reads.context.clone(),
                 learner: Arc::clone(&reads.shares.learner),
                 cancels: Arc::clone(&reads.cancels),
+                answers: Arc::clone(&reads.answers),
+                permissions: Arc::clone(&reads.permissions),
+                subagent_cancels: Arc::clone(&reads.subagent_cancels),
             },
         );
     }
@@ -775,6 +789,34 @@ pub(crate) fn runtime_history(app: &App) -> Option<SubagentHistoryStore> {
 pub(crate) fn runtime_cancels(handles: &AgentHandles) -> Arc<RunCancels> {
     HostedReads::of(handles.session_id())
         .map_or_else(|| Arc::clone(&handles.cancels), |hosted| hosted.cancels)
+}
+
+/// Where whoever runs the session `handles` reads asks its questions, which a joined tab's
+/// copy only shows.
+pub(crate) fn runtime_answers(handles: &AgentHandles) -> Arc<AnswerBroker> {
+    HostedReads::of(handles.session_id())
+        .map_or_else(|| Arc::clone(&handles.answers), |hosted| hosted.answers)
+}
+
+/// The permissions whoever runs the session `app` shows asks under, which a joined tab's own
+/// only show.
+pub(crate) fn runtime_permissions(app: &App) -> Arc<PermissionManager> {
+    HostedReads::of(app.state.session.id)
+        .map_or_else(|| Arc::clone(&app.permissions), |hosted| hosted.permissions)
+}
+
+/// The subagents whoever runs the session `handles` reads stops by task id, which a joined
+/// tab's copy never holds.
+pub(crate) fn runtime_subagent_cancels(handles: &AgentHandles) -> Option<Arc<CancelMap<String>>> {
+    HostedReads::of(handles.session_id()).map_or_else(
+        || {
+            handles
+                .task_host
+                .as_ref()
+                .map(|host| Arc::clone(&host.subagent_cancels))
+        },
+        |hosted| Some(hosted.subagent_cancels),
+    )
 }
 
 impl Tab {
