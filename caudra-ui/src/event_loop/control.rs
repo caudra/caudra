@@ -8226,13 +8226,15 @@ mod tests {
                 runtime
                     .own(|reply| queue_submit(LOCAL_PROMPT, reply), &ctx)
                     .unwrap();
+                queue_agrees(&runtime);
                 let id = runtime.app.queue.snapshot_entries()[0].id;
                 runtime.app.queue.select(id);
-                let before = runtime.app.queue.revision();
+                let before = Some(queue_revision(&runtime));
 
                 runtime.handle_native_input(Msg::Key(key(KeyCode::Char('g'))));
 
-                let revision = runtime.app.queue.revision();
+                queue_agrees(&runtime);
+                let revision = Some(queue_revision(&runtime));
                 assert_ne!(revision, before);
                 let announced = drive(&mut runtime, async {
                     loop {
@@ -8257,6 +8259,7 @@ mod tests {
                     "{PLAIN_TOLD}"
                 );
                 runtime.app.remove_main_queue_item(id);
+                queue_agrees(&runtime);
                 leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));

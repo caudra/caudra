@@ -1605,6 +1605,7 @@ pub(super) mod tests {
                 runtime.request_link_private(true, &served.linked).unwrap();
                 privacy_result(&mut runtime, &served.linked).await.unwrap();
                 runtime.app.start_btw(QUESTION.into());
+                runtime.app.land_answers().await;
                 assert!(runtime.app.btw.is_running());
                 runtime
                     .app
