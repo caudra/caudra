@@ -104,9 +104,9 @@ export function billedFacts(tokens: BilledTokens, costUsd: number | undefined): 
   ]
 }
 
-/** A token count at a glance: `820`, `12.4K`, `1.2M`. */
+/** A token count at a glance, with the TUI's unit letters: `820`, `12.4k`, `1.2m`. */
 export function formatTokens(count: number): string {
-  return COMPACT.format(count)
+  return COMPACT.format(count).toLowerCase()
 }
 
 /** A price at a glance, which never rounds a real charge down to nothing. */

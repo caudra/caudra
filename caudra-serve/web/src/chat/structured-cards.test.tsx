@@ -286,7 +286,7 @@ describe("a call's header in each state, from the Rust card fixtures", () => {
     const container = document.createElement("div")
     document.body.append(container)
     const root = createRoot(container)
-    act(() => root.render(<ToolView item={{ type: "tool", key: "tool:estimate", id: "estimate", early: null, call: { ...BASE, toolName: "file_read", structured: { ...hintsOf("file_read"), annotation: "209 lines · ~2.1k tokens" } } }} />))
+    act(() => root.render(<ToolView item={{ type: "tool", key: "tool:estimate", id: "estimate", early: null, call: { ...BASE, toolName: "file_read", structured: { ...hintsOf("file_read"), annotation: "209 lines · ~2.1k tokens", resultTokens: 2_134 } } }} />))
     const estimate = container.querySelector<HTMLElement>('[data-testid="result-tokens"]')!
 
     await act(async () => estimate.click())
@@ -306,7 +306,7 @@ describe("a call's header in each state, from the Rust card fixtures", () => {
       estimate: "~2.1k tokens",
       insideToggle: false,
       title: RESULT_TOKENS,
-      facts: [RESULT_TOKEN_LABELS.estimate, "~2.1k tokens", RESULT_TOKEN_LABELS.billed, RESULT_NOT_BILLED],
+      facts: [RESULT_TOKEN_LABELS.estimate, "~2,134 tokens", RESULT_TOKEN_LABELS.billed, RESULT_NOT_BILLED],
     })
   })
 })

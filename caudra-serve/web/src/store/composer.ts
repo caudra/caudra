@@ -222,12 +222,12 @@ export function createComposerSlice(
           const compact = draft.text.trim().split(/\s/)[0] === COMPACT_PROMPT
           const features = sessionFeatures(state, sessionId)
           if (compact && !(features.includes(COMPACT_FEATURE) && features.includes(QUEUE_LANES_FEATURE))) return false
-          if (!state.queuePrompt(sessionId, promptBlocks(draft), delivery)) return false
+          if (!state.queuePrompt(sessionId, promptBlocks(draft), delivery, draft)) return false
         } else {
           const sent =
             draft.attachments.length === 0
-              ? state.send(sessionId, draft.text)
-              : state.sendContent(sessionId, promptLabel(draft), promptBlocks(draft))
+              ? state.send(sessionId, draft.text, draft)
+              : state.sendContent(sessionId, promptLabel(draft), promptBlocks(draft), draft)
           if (!sent) return false
         }
         set({

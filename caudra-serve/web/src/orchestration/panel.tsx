@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useState } from "react"
 
+import { BackgroundChild } from "@/chat/children/background-child"
 import { BoundedText } from "@/chat/show-more"
 import type { Subagent } from "@/chat/types"
 import { Badge } from "@/components/ui/badge"
@@ -17,6 +18,7 @@ import { Guide } from "./guide"
 import {
   ACTIVE_STATES,
   GUIDE_FEATURE,
+  IN_BACKGROUND_FACT,
   LIST_FEATURE,
   TRANSCRIPT_FEATURE,
   TRANSCRIPT_TAIL_FEATURE,
@@ -105,6 +107,9 @@ function StopTask({
             ? "Stop task"
             : "Cancel subagent"}
       </Button>
+      {task.kind === "agent" && !task.background && !disabled && (
+        <BackgroundChild sessionId={sessionId} subagentId={task.task_id} className="min-h-11 self-start" say={setError} />
+      )}
       {error && (
         <p role="alert" className="text-sm text-destructive">
           {error}
@@ -325,6 +330,7 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
                   </p>
                   <p className="text-xs text-muted-foreground">
                     {selected.kind} · {elapsed(selected)}
+                    {selected.background && ` · ${IN_BACKGROUND_FACT}`}
                     {agent?.model && ` · ${agent.model}`}
                     {agent?.tokens != null && ` · ${agent.tokens.toLocaleString()} tokens`}
                   </p>
@@ -437,6 +443,7 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
                       </span>
                       <span className="text-xs text-muted-foreground">
                         {node.task.kind} · {elapsed(node.task)}
+                        {node.task.background && ` · ${IN_BACKGROUND_FACT}`}
                         {depth > 0 && " · child task"}
                         {node.missingParent && " · parent not listed"}
                       </span>

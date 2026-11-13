@@ -23,6 +23,7 @@ import { DeferredBody, LOAD_FULL, readablePreview } from "@/chat/deferred-output
 import { emptySession } from "@/chat/reducer"
 import { ServicesContext } from "@/chat/transcript"
 import type { ChatItem, ChatSession, Holder, Readiness } from "@/chat/types"
+import type { Draft } from "@/composer/draft"
 import { Refused } from "@/lib/api"
 import { nodeIdSchema } from "@/lib/node"
 import { COARSE_POINTER } from "@/lib/soft-keyboard"
@@ -304,7 +305,7 @@ describe("a transcript the reader follows", () => {
 
 describe("a session's composer", () => {
   /** A store showing session `SESSION` at `readiness`, whose sends `takes` decides. */
-  function sessionStore(readiness: Readiness, takes: (sessionId: string, text: string) => boolean): AppStore {
+  function sessionStore(readiness: Readiness, takes: (sessionId: string, text: string, draft?: Draft) => boolean): AppStore {
     const store = createAppStore({
       fetch: async () => Response.json({}),
       storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -342,7 +343,7 @@ describe("a session's composer", () => {
   const sendDisabled = (container: HTMLElement) => container.querySelector<HTMLButtonElement>(SEND)!.disabled
 
   test("sends nothing and keeps the draft while the session loads, then sends it once", () => {
-    const send = mock((_session: string, _text: string) => true)
+    const send = mock((_session: string, _text: string, _draft?: Draft) => true)
     const store = sessionStore("loading", send)
     const { container } = mount(
       <StoreContext.Provider value={store}>
@@ -359,7 +360,7 @@ describe("a session's composer", () => {
     expect(sendDisabled(container)).toBe(false)
     enter(container)
 
-    expect(send.mock.calls).toEqual([[SESSION, DRAFT]])
+    expect(send.mock.calls).toEqual([[SESSION, DRAFT, { text: DRAFT, attachments: [] }]])
     expect(prompt(container)).toBe("")
   })
 
@@ -403,7 +404,7 @@ describe("a session's composer", () => {
       last_seen: null,
       revoked_at: null,
     }
-    const send = mock((_session: string, _text: string) => true)
+    const send = mock((_session: string, _text: string, _draft?: Draft) => true)
     const store = sessionStore("ready", send)
     store.setState({
       sessions: { [SESSION]: { ...emptySession(SESSION, DIR, node), readiness: "ready" } },
@@ -425,11 +426,11 @@ describe("a session's composer", () => {
     enter(container)
 
     expect(container.querySelector('[data-testid="machine-notice"]')).toBeNull()
-    expect(send.mock.calls).toEqual([[SESSION, DRAFT]])
+    expect(send.mock.calls).toEqual([[SESSION, DRAFT, { text: DRAFT, attachments: [] }]])
   })
 
   test("keeps the draft when the store refuses the send", () => {
-    const send = mock((_session: string, _text: string) => false)
+    const send = mock((_session: string, _text: string, _draft?: Draft) => false)
     const { container } = mount(
       <StoreContext.Provider value={sessionStore("ready", send)}>
         <ChatPane sessionId={SESSION} />
@@ -439,12 +440,12 @@ describe("a session's composer", () => {
     type(container, DRAFT)
     enter(container)
 
-    expect(send.mock.calls).toEqual([[SESSION, DRAFT]])
+    expect(send.mock.calls).toEqual([[SESSION, DRAFT, { text: DRAFT, attachments: [] }]])
     expect(prompt(container)).toBe(DRAFT)
   })
 
   test("a chat beside the focused one sends to and stops its own session", () => {
-    const send = mock((_session: string, _text: string) => true)
+    const send = mock((_session: string, _text: string, _draft?: Draft) => true)
     const stop = mock((_session: string) => undefined)
     const store = sessionStore("ready", send)
     store.setState({ activeSessionId: FOCUSED_SESSION, stop })
@@ -459,7 +460,7 @@ describe("a session's composer", () => {
     act(() => store.setState({ sessions: { [SESSION]: { ...emptySession(SESSION, DIR), readiness: "ready", turn: { promptId: null } } } }))
     click(container.querySelector(STOP))
 
-    expect(send.mock.calls).toEqual([[SESSION, DRAFT]])
+    expect(send.mock.calls).toEqual([[SESSION, DRAFT, { text: DRAFT, attachments: [] }]])
     expect(stop.mock.calls).toEqual([[SESSION]])
   })
 })

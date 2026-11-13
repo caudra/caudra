@@ -44,9 +44,13 @@ const FILTERED_COMMAND = "cargo test --lib"
 const WORST_FILTERED = { Shell: { ...FILTERED.Shell, filter: { stages: ["cargo", "a-filter-name-with-no-room-to-break-anywhere-at-all", ...Array.from({ length: 8 }, (_, index) => `stage${index}`)], unfiltered_utf8_bytes: 98_765_432_109, filtered_utf8_bytes: 1 } } }
 const WORST_FILTERED_COMMAND = "cargo test --doc"
 const ESTIMATED_COMMAND = "cat CHANGELOG.md"
+const ESTIMATED_TOKENS = 2_134
 const ESTIMATE = "~2.1k tokens"
-const ESTIMATED_ANNOTATION = `209 lines · ${ESTIMATE}`
+const EXACT_ESTIMATE = "~2,134 tokens"
+const ESTIMATED_ANNOTATION = "209 lines · ~2.1k tokens"
+const ESTIMATED_HOLDS = "209 lines"
 const SHORT_ESTIMATED_COMMAND = "true"
+const SHORT_ESTIMATED_TOKENS = 9
 const SHORT_ESTIMATE = "~9 tokens"
 /** How far inside the toggle's edge a tap lands, beside the count next to it. */
 const BESIDE_PX = 2
@@ -467,16 +471,17 @@ test("early rows, for a person to look at", async ({ page }, info) => {
   await heard(page, [
     said(sized, null, { stage: "drafting" }, ESTIMATED_COMMAND),
     said(sized, "in_progress", { stage: null }),
-    said(sized, "completed", { durationMs: 900, annotation: ESTIMATED_ANNOTATION }),
+    said(sized, "completed", { durationMs: 900, annotation: ESTIMATED_ANNOTATION, resultTokens: ESTIMATED_TOKENS }),
   ])
   const sizedRow = callRow(page, ESTIMATED_COMMAND)
   const estimate = sizedRow.getByTestId("result-tokens")
   await expect(estimate).toHaveText(ESTIMATE)
+  await expect(sizedRow.locator(".tool-annotation")).toHaveText(ESTIMATED_HOLDS)
   if (info.project.use.hasTouch === true) expect(await touchReach(estimate)).toEqual({ width: true, height: true, pressable: true })
   await estimate.click()
   const estimateDetails = page.getByTestId("result-tokens-details")
   await expect(estimateDetails).toContainText(RESULT_TOKENS)
-  await expect(estimateDetails.locator("dd")).toHaveText([ESTIMATE, RESULT_NOT_BILLED])
+  await expect(estimateDetails.locator("dd")).toHaveText([EXACT_ESTIMATE, RESULT_NOT_BILLED])
   await shoot("16-result-estimate", sizedRow)
   await estimate.click()
   await expect(estimateDetails).toHaveCount(0)
@@ -485,7 +490,7 @@ test("early rows, for a person to look at", async ({ page }, info) => {
     await heard(page, [
       said(short, null, { stage: "drafting" }, SHORT_ESTIMATED_COMMAND),
       said(short, "in_progress", { stage: null }),
-      said(short, "completed", { durationMs: 300, annotation: SHORT_ESTIMATE }),
+      said(short, "completed", { durationMs: 300, annotation: SHORT_ESTIMATE, resultTokens: SHORT_ESTIMATED_TOKENS }),
     ])
     const shortRow = callRow(page, SHORT_ESTIMATED_COMMAND)
     const shortCount = shortRow.getByTestId("result-tokens")

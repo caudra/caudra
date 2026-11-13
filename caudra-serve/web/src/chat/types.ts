@@ -168,6 +168,9 @@ export interface QueuedGuidance {
   text: string
 }
 
+/** A move to the background: asked, confirmed, or answered without moving it. */
+export type ChildBackground = "asked" | "moved" | "kept"
+
 export interface Subagent {
   output?: string
   model?: string
@@ -178,15 +181,23 @@ export interface Subagent {
   childSessionId?: string
   /** The call that started it, on the parent or on the child that delegated it. */
   parentToolCallId?: string
+  /** The session that shows `parentToolCallId`, where the server names it: the
+   * delegating child's for a nested child. */
+  parentSessionId?: string
   prompt?: string
   thinking?: string
-  /** When it started, by the task list's server clock or else this page's,
-   * for a clock while it works; unknown after a reload until the list is read. */
+  /** When it started, by the server's clock where its `spawned` or the task
+   * list says, else this page's, for a clock while it works; unknown after a
+   * reload of an older server until the list is read. */
   startedAt?: number
   /** Guidance queued for it that its conversation has not shown it taking. */
   queuedGuidance?: readonly QueuedGuidance[]
   /** This page asked it to stop, and it has not ended nor the stop been refused. */
   stopping?: true
+  /** This page asked to move it to the background, and no answer came yet. */
+  backgrounding?: true
+  /** It runs in the background, out of the turn that started it. */
+  background?: true
   /** It ended on a blocker it reported, which the task list tells. */
   blocked?: true
   /** What it reported to its parent while it worked, oldest first, as the task list tells. */
@@ -333,5 +344,7 @@ export type ChatEvent =
   | { type: "child-opened"; subagentId: string }
   /** The reader asked the child to stop, or the server refused it. */
   | { type: "child-stopping"; subagentId: string; stopping: boolean }
+  /** The reader asked to move the child to the background, or the server answered. */
+  | { type: "child-background"; subagentId: string; standing: ChildBackground }
   /** The session's tasks, which name the call that started each. */
   | { type: "tasks"; tasks: readonly Task[] }

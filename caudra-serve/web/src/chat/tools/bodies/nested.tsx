@@ -62,6 +62,7 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
     literal: !!entry.literal,
     qualifier: call.qualifier ?? exitLabel(output) ?? (call.execution === "failed" ? STATE_LABELS.failed : problem && PROBLEM_LABELS[problem].state),
     annotation: call.annotation ?? null,
+    resultTokens: null,
     chips: [],
     tone: toneOf(call.execution, problem !== null || foundNothing(output)),
     clock: call.durationMs === undefined ? null : { ms: call.durationMs },

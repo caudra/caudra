@@ -9,7 +9,7 @@ import {
   queueGetSchema, queueListSchema, queueMoveSchema, queueMutationSchema, queuePlaceSchema, queueRemoveSchema,
   queueSendSchema, queuedPromptSchema, renameResultSchema, renameSchema, retrySchema, rewindResultSchema, rewindSchema,
   sessionChangeSchema, sessionListRequestSchema, sessionListSchema, sessionPageSchema, sessionSearchSchema,
-  sessionPlacementSchema, taskGuideResultSchema, taskGuideSchema, taskListResultSchema, taskListSchema,
+  sessionPlacementSchema, taskBackgroundResultSchema, taskBackgroundSchema, taskGuideResultSchema, taskGuideSchema, taskListResultSchema, taskListSchema,
   taskTranscriptResultSchema, taskTranscriptSavedSchema, taskTranscriptSchema,
 } from "./meta"
 
@@ -42,6 +42,10 @@ const SCHEMAS: Record<string, ZodType> = {
   "acp/session-rename-result.json": renameResultSchema,
   "acp/session-rename.json": renameSchema,
   "acp/session-retry.json": retrySchema,
+  "acp/task-background.json": taskBackgroundSchema,
+  "acp/task-background-cancelling.json": taskBackgroundResultSchema,
+  "acp/task-background-moved.json": taskBackgroundResultSchema,
+  "acp/task-background-result.json": taskBackgroundResultSchema,
   "acp/task-guide-result.json": taskGuideResultSchema,
   "acp/task-guide.json": taskGuideSchema,
   "acp/task-list-result.json": taskListResultSchema,
@@ -77,6 +81,8 @@ describe("Rust session payload contract", () => {
     expect(sessionChangeSchema.safeParse({ colour: "red" }).success).toBe(false)
     expect(sessionListRequestSchema.safeParse({ _meta: { caudra: { archived: "yes" } } }).success).toBe(false)
     expect(taskGuideResultSchema.safeParse({ taskId: "t", state: "running", guidance: "later" }).success).toBe(false)
+    expect(taskBackgroundResultSchema.safeParse({ outcome: "not_running" }).success).toBe(false)
+    expect(taskBackgroundResultSchema.safeParse({ outcome: "detached" }).success).toBe(false)
     expect(taskTranscriptSchema.safeParse({ sessionId: "s", taskId: "t", cursor: 0, from: "end" }).success).toBe(false)
     expect(taskTranscriptSchema.safeParse({ sessionId: "s", taskId: "t", from: "start" }).success).toBe(false)
   })

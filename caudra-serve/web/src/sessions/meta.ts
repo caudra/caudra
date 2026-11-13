@@ -225,6 +225,14 @@ export const taskGuideSchema = z.strictObject({
 export const taskGuideResultSchema = z.strictObject({
   taskId: z.string(), state: z.string(), guidance: z.enum(["queued", "replacing"]),
 })
+/** `_caudra/task/background`: moves a running agent task out of the turn
+ * waiting on it. Rely on the answer: the `task` call's update travels apart. */
+export const taskBackgroundSchema = z.strictObject({ sessionId: z.string(), taskId: z.string() })
+export const taskBackgroundResultSchema = z.discriminatedUnion("outcome", [
+  z.strictObject({ outcome: z.literal("backgrounded") }),
+  z.strictObject({ outcome: z.literal("cancelling") }),
+  z.strictObject({ outcome: z.literal("not_running"), status: z.string() }),
+])
 export const taskListSchema = z.strictObject({ sessionId: z.string() })
 /** A session's tasks, running and recently settled, and its workflow runs.
  * A task a subagent started names that subagent's invocation in `owner`. */

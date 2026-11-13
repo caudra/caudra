@@ -186,7 +186,7 @@ export const structuredToolSchema = z.looseObject({
   preview: z.union([toolPreviewSchema, deferredOutputSchema]).optional(), card: cardHintsSchema.optional(),
   annotation: z.string().nullable().optional(), toolName: z.string().optional(), structuredOnly: z.boolean().optional(),
   stage: toolStageSchema.nullable().optional().catch(undefined), outcome: toolOutcomeSchema.nullable().optional().catch("other"),
-  durationMs: count.optional().catch(undefined),
+  durationMs: count.optional().catch(undefined), resultTokens: count.optional().catch(undefined),
   provenance: provenanceSchema.nullable().optional().catch(undefined), revised: z.literal(true).optional().catch(undefined),
   abandoned: abandonedSchema.nullable().optional().catch(undefined),
 })

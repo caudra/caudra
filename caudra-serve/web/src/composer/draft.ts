@@ -12,6 +12,7 @@ export const MAX_ATTACHMENT_BYTES = MAX_IMAGE_BYTES
 export const MAX_ATTACHMENTS = 8
 export const MAX_TEXT_BYTES = 512 * 1024
 export const MAX_PROMPT_WIRE_BYTES = 7 * 1024 * 1024
+const DRAFT_JOINER = "\n"
 export const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"]
 export const UNSUPPORTED_IMAGE =
   "Use a PNG, JPEG, WebP or GIF image. HEIC and other file types are not supported."
@@ -63,6 +64,26 @@ export interface Draft {
 }
 export type Delivery = QueuedDelivery | "steer"
 export const EMPTY_DRAFT: Draft = { text: "", attachments: [] }
+
+/** `first`, then what `second` adds to it. */
+export function joinedDrafts(first: Draft, second: Draft): Draft {
+  return { text: [first.text, second.text].filter(Boolean).join(DRAFT_JOINER), attachments: [...first.attachments, ...second.attachments] }
+}
+
+/** `whole` without the `part` that `joinedDrafts` added to it: its last
+ * occurrence of `part`'s text with the line break that joined it, and
+ * `part`'s attachments. */
+export function withoutDraft(whole: Draft, part: Draft): Draft {
+  const ids = new Set(part.attachments.map((attachment) => attachment.id))
+  const attachments = whole.attachments.filter((attachment) => !ids.has(attachment.id))
+  const at = part.text ? whole.text.lastIndexOf(part.text) : -1
+  if (at < 0) return { text: whole.text, attachments }
+  const end = at + part.text.length
+  const [start, stop] = at >= DRAFT_JOINER.length && whole.text.startsWith(DRAFT_JOINER, at - DRAFT_JOINER.length)
+    ? [at - DRAFT_JOINER.length, end]
+    : [at, whole.text.startsWith(DRAFT_JOINER, end) ? end + DRAFT_JOINER.length : end]
+  return { text: whole.text.slice(0, start) + whole.text.slice(stop), attachments }
+}
 
 export function byteLength(text: string): number {
   return new TextEncoder().encode(text).length

@@ -165,7 +165,7 @@ export function applyTool(draft: Draft, id: string, detail: Partial<CallDetail>,
     return
   }
   if (clears(said)) {
-    const { output: _output, annotation: _annotation, documents: _documents, ...kept } = item.call.structured ?? {}
+    const { output: _output, annotation: _annotation, resultTokens: _resultTokens, documents: _documents, ...kept } = item.call.structured ?? {}
     const structured = { ...kept, ...detail.structured }
     const { title, toolName, kind, subagentId } = item.call
     const early = announces || item.early === null ? null : detail

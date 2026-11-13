@@ -5,6 +5,7 @@ import type { TranscriptSource } from "@/chat/transcript"
 import type { ChatItem, ChatSession, Subagent } from "@/chat/types"
 import { StoreContext } from "@/store"
 
+import { delegatedAt } from "./session"
 import { childAsking, childStanding, DELEGATING_TOOL, type Standing } from "./standing"
 
 /** The session whose children the rows around them belong to, read piece by piece. */
@@ -36,13 +37,13 @@ export function useParent<T>(pick: (session: ChatSession | undefined) => T, same
   return useSyncExternalStore(source?.subscribe ?? NEVER_CHANGES, read, read)
 }
 
-/** The child the call `item` started, where it is a delegating call that
- * started one. Call ids are unique only within a session, and `spawned` does
- * not say which session's call started a child, so only a delegating call is
- * looked up. */
-export function useDelegated(item: ChatItem | undefined): string | undefined {
+/** The child the call `item`, shown in the session `callSessionId`, started,
+ * where it is a delegating call that started one. Call ids are unique only
+ * within a session, and an older server's `spawned` does not say which
+ * session's call started a child, so only a delegating call is looked up. */
+export function useDelegated(item: ChatItem | undefined, callSessionId: string | undefined): string | undefined {
   const callId = item?.type === "tool" && item.call.toolName === DELEGATING_TOOL ? item.id : null
-  return useParent((session) => (callId === null ? undefined : session?.delegations[callId]))
+  return useParent((session) => (callId === null || session === undefined ? undefined : delegatedAt(session, callSessionId ?? session.id, callId)))
 }
 
 export function useSubagent(subagentId: string): Subagent | undefined {

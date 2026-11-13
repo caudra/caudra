@@ -96,7 +96,7 @@ export const ToolView = memo(function ToolView({ item }: { item: ToolItem }) {
  * it started, with the documents it made. A Vendor child's card goes under the call. */
 export const ToolRow = memo(function ToolRow({ id }: { id: string }) {
   const item = useShownItem(id)
-  const delegated = useDelegated(item)
+  const delegated = useDelegated(item, useContext(ServicesContext).sessionId)
   const vendorChild = useVendorChild(delegated)
   if (item?.type !== "tool") return null
   return (

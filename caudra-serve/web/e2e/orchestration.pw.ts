@@ -26,11 +26,26 @@ import {
   CHILD_B_STARTED,
   CHILD_B_WAIT,
   CHILD_GUIDE,
-  CHILD_GUIDED_REPLY
+  CHILD_GUIDED_REPLY,
+  BACKGROUND_CHILD_LABEL,
+  BACKGROUND_CHILD_WAIT,
+  BACKGROUND_PROMPT,
+  BACKGROUND_REPLY
 } from "./model"
 import { closeConversation, delegationCard, openConversation, shoot } from "./timeline"
-import { BACK_TO_MAIN, CHILD_STATES, CLOSE_CONVERSATION, ENDINGS, GUIDANCE_QUEUED, OPEN_CONVERSATION, STOP_CHILD } from "../src/chat/children/words"
-import { GUIDANCE_SENT, GUIDE_FIELD, REPLACE, REPLACE_CURRENT } from "../src/orchestration/model"
+import {
+  BACK_TO_MAIN,
+  BACKGROUND_CHILD,
+  CHILD_STATES,
+  CLOSE_CONVERSATION,
+  DELEGATED,
+  ENDINGS,
+  GUIDANCE_QUEUED,
+  IN_BACKGROUND,
+  OPEN_CONVERSATION,
+  STOP_CHILD,
+} from "../src/chat/children/words"
+import { BACKGROUND_FEATURE, GUIDANCE_SENT, GUIDE_FIELD, IN_BACKGROUND_FACT, REPLACE, REPLACE_CURRENT } from "../src/orchestration/model"
 
 test("guide, replace and cancel a real subagent through the Tasks panel", async ({
   page,
@@ -319,4 +334,85 @@ test("two children stream into their cards and conversations, take guidance and 
   expect(await page.getByTestId("delegation-step").locator(".tool-target").allInnerTexts()).not.toContain("")
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   expect(errors).toEqual([])
+})
+
+/** Where the background shots go, beside the run's other artifacts. */
+const BACKGROUND_SHOTS = "stage2-background"
+const TASK_BACKGROUND = "_caudra/task/background"
+test("a running child moves to the background from its card, and its card and the Tasks panel agree after a reload", async ({ page, request }, info) => {
+  test.setTimeout(120_000)
+  const phone = info.project.use.isMobile === true
+  const errors: string[] = []
+  const sent: { id: number; method: string; params: Record<string, unknown> }[] = []
+  const answers = new Map<number, unknown>()
+  let features: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  page.on("websocket", (socket) => {
+    socket.on("framesent", ({ payload }) => {
+      const frame = JSON.parse(payload.toString())
+      if (frame.method === TASK_BACKGROUND) sent.push(frame)
+    })
+    socket.on("framereceived", ({ payload }) => {
+      const frame = JSON.parse(payload.toString())
+      if (frame.result?._meta?.caudra?.features && frame.result.sessionId) features = frame.result._meta.caudra.features
+      if (frame.id !== undefined) answers.set(frame.id, frame.result ?? frame.error)
+    })
+  })
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const modelLog = join(process.env.E2E_ARTIFACTS!, "model.jsonl")
+  const modelStart = (await readFile(modelLog, "utf8").catch(() => "")).length
+  try {
+    const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+    await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+    await expect(page.getByTestId("new-session-flow")).toBeVisible()
+    if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
+    await page.getByTestId("cwd").fill(runtime.project)
+    await page.getByTestId("new-session").click()
+    await page.getByTestId("prompt").fill(BACKGROUND_PROMPT)
+    await page.getByTestId("send").click()
+    const parentId = decodeURIComponent(new URL(page.url()).pathname.split("/").at(-1)!)
+    const card = delegationCard(page, { label: BACKGROUND_CHILD_LABEL })
+    /** The card, its head, and the status strip say the same once the parent's turn went on without the child. */
+    const agreesInBackground = async () => {
+      await expect(card).toHaveAttribute("data-standing", IN_BACKGROUND)
+      await expect(card.locator(".delegation-head .tool-verb")).toHaveText(DELEGATED)
+      await expect(page.getByTestId("status-activity")).toHaveAttribute("data-activity", "ready")
+    }
+    await expect.poll(async () => (await readFile(modelLog, "utf8").catch(() => "")).slice(modelStart).includes(JSON.stringify(BACKGROUND_CHILD_WAIT)), { timeout: 30_000 }).toBe(true)
+    expect(features).toContain(BACKGROUND_FEATURE)
+    await expect(card).toHaveAttribute("data-state", "working")
+    const move = card.getByRole("button", { name: BACKGROUND_CHILD, exact: true })
+    await shoot(page, info, BACKGROUND_SHOTS, "01-card-offers-background", card)
+    await move.click()
+    await expect(card).toHaveAttribute("data-standing", IN_BACKGROUND)
+    await expect(move).toHaveCount(0)
+    await expect(page.getByText(BACKGROUND_REPLY, { exact: true })).toBeVisible()
+    expect(sent).toHaveLength(1)
+    expect(sent[0].params).toMatchObject({ sessionId: parentId, taskId: expect.any(String) })
+    expect(answers.get(sent[0].id)).toMatchObject({ outcome: "backgrounded" })
+    await agreesInBackground()
+    await shoot(page, info, BACKGROUND_SHOTS, "02-card-in-background", card)
+
+    await page.reload()
+    await agreesInBackground()
+    await expect(card.getByRole("button", { name: BACKGROUND_CHILD, exact: true })).toHaveCount(0)
+    if (!phone) await page.getByRole("button", { name: "Open right panel" }).click()
+    await page
+      .getByRole("navigation", { name: phone ? "Workspace" : "Right panel", exact: true })
+      .getByRole("button", { name: "Tasks", exact: true })
+      .click()
+    const task = page.getByTestId("orchestration-panel")
+      .getByRole("list", { name: "Task lineage" })
+      .getByRole("button", { name: new RegExp(BACKGROUND_CHILD_LABEL) })
+    await expect(task).toContainText(IN_BACKGROUND_FACT)
+    await shoot(page, info, BACKGROUND_SHOTS, "03-tasks-in-background")
+    if (phone) await page.getByRole("navigation", { name: "Workspace", exact: true }).getByRole("button", { name: "Chat", exact: true }).click()
+
+    await request.post(`${runtime.modelOrigin}/release`)
+    await expect(card).toHaveAttribute("data-state", "completed")
+    expect(sent).toHaveLength(1)
+    expect(errors).toEqual([])
+  } finally {
+    await request.post(`${runtime.modelOrigin}/release`)
+  }
 })

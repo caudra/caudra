@@ -29,7 +29,7 @@ export const CHILD_WORK_METHODS = [
  * child's conversation on a session of its own, and questions as forms. */
 export const CLIENT_CAPABILITIES = {
   elicitation: { form: {} },
-  _meta: { "caudra/childWork": true, "caudra/childSessions": true, "caudra/structuredOutput": 1 },
+  _meta: { "caudra/childWork": true, "caudra/childSessions": true, "caudra/structuredOutput": 1, "caudra/planChoice": true },
 }
 
 export const MODEL_OPTION = "model"

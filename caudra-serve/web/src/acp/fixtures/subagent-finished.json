@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"_caudra/subagent/finished","params":{"sessionId":"s1","subagentId":"task_a","status":"completed","error":null,"durationMs":4200,"toolCalls":5,"turns":3,"tokensUsed":1800,"output":"The plan is ready."}}

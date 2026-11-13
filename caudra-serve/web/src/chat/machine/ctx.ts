@@ -147,6 +147,8 @@ function changesTasks(event: ChatEvent): boolean {
       return true
     case "structured":
       return "type" in event.notification.event && event.notification.event.type === "task_guidance_queued"
+    case "child-background":
+      return event.standing === "moved"
     case "update":
       return event.update.sessionUpdate === "tool_call_update" && ["completed", "failed"].includes(event.update.status ?? "")
     default:
@@ -173,6 +175,17 @@ function ended(session: ChatSession, subagentId: string): boolean {
  * sends a child's end only once the list says how it ended. */
 function endsChild(before: ChatSession, after: ChatSession, events: readonly ChatEvent[]): boolean {
   return events.some((event) => event.type === "subagent" && !ended(before, event.report.subagentId) && ended(after, event.report.subagentId))
+}
+
+/** Whether a call among `events` that started a child finished while the
+ * child still works: the child moved to the background, which only the task
+ * list then tells, wherever the move was asked. */
+function releasesChild(after: ChatSession, events: readonly ChatEvent[]): boolean {
+  return events.some((event) => {
+    if (event.type !== "update" || event.update.sessionUpdate !== "tool_call_update" || event.update.status !== "completed") return false
+    const subagentId = after.delegations[event.update.toolCallId]
+    return subagentId !== undefined && after.subagents.some((row) => row.id === subagentId && row.state === "working" && !row.background)
+  })
 }
 
 /** Reads the session's task list over its open socket, where the server lists tasks. */
@@ -202,7 +215,7 @@ export function flush(ctx: Ctx) {
     const events = reversed.reverse()
     const next = readChildren(ctx, reduceChildren(reduce(session, events, ctx.now), events, ctx.now, session.readiness === "ready"))
     sessions[sessionId] = next
-    if (session.readiness === "ready" && endsChild(session, next, events)) listTasks(ctx, sessionId)
+    if (session.readiness === "ready" && (endsChild(session, next, events) || releasesChild(next, events))) listTasks(ctx, sessionId)
     for (const event of events) {
       const saved = transcriptSave(event)
       if (!saved) continue

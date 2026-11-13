@@ -1,3 +1,6 @@
+/** What starts the timeline key of a prompt the server echoed, before its message id. */
+export const PROMPT_KEY = "user:"
+
 /** How a turn stands: `finished` is also what a replayed turn reads as,
  * since a replay never says how it ended. */
 export type TurnState = "running" | "finished" | "failed" | "cancelled"

@@ -130,6 +130,16 @@ export const CANCEL_PROMPT = "Read the fixture, then wait for the fenced stop."
 export const CANCEL_STATUS = "The fenced turn is waiting for Stop."
 export const AFTER_COMPACT_PROMPT = "Answer once the context is compacted."
 export const AFTER_COMPACT_REPLY = "The compacted session still answers."
+export const PLAN_QUEUE_PROMPT = "Plan the next step once the Build turn ends."
+export const PLAN_QUEUE_REPLY = "The queued plan ran after the Build turn."
+export const PLAN_STOP_PROMPT = "Plan the next step in place of the Build turn."
+export const PLAN_STOP_REPLY = "The plan replaced the stopped Build turn."
+export const BACKGROUND_PROMPT = "Start a child the browser moves to the background."
+export const BACKGROUND_CHILD_PROMPT = "Keep reading until the browser lets this turn go."
+export const BACKGROUND_CHILD_LABEL = "Read in the background"
+export const BACKGROUND_CHILD_WAIT = "The child waits to leave its turn."
+export const BACKGROUND_CHILD_DONE = "The child finished in the background."
+export const BACKGROUND_REPLY = "The parent went on without the child."
 export const UNSCRIPTED_REPLY = "Web smoke session"
 export const SCENARIOS: Scenario[] = [{
   prompt: SMOKE_PROMPT,
@@ -223,6 +233,13 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: NODE_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: `printf '%s\\n' '${NODE_NOTE_TEXT.trim()}' > ${NODE_NOTE}` } } }, { text: NODE_REPLY }] },
   { prompt: CANCEL_PROMPT, turns: [{ tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: CANCEL_STATUS, hold: true }] },
   { prompt: AFTER_COMPACT_PROMPT, turns: [{ text: AFTER_COMPACT_REPLY }] },
+  { prompt: PLAN_QUEUE_PROMPT, turns: [{ text: PLAN_QUEUE_REPLY }] },
+  { prompt: PLAN_STOP_PROMPT, turns: [{ text: PLAN_STOP_REPLY }] },
+  { prompt: BACKGROUND_PROMPT, turns: [{ tool: childTask(BACKGROUND_CHILD_LABEL, BACKGROUND_CHILD_PROMPT) }, { text: BACKGROUND_REPLY }] },
+  { prompt: BACKGROUND_CHILD_PROMPT, turns: [
+    { text: BACKGROUND_CHILD_WAIT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+    { text: BACKGROUND_CHILD_DONE },
+  ] },
   { prompt: CHILD_PROMPT, turns: [{ text: "The timeline child result is verified." }] },
   { prompt: LONG_PROMPT, turns: [{ text: LONG_REPLY }] },
   { prompt: MOBILE_PROMPT, turns: [

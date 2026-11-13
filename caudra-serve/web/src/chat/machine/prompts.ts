@@ -1,8 +1,14 @@
-import { CANCEL_FEATURE, cancelText } from "@/acp/controls"
+import type { ContentBlock } from "@agentclientprotocol/sdk"
+
+import { CANCEL_FEATURE, cancelText, PLAN_CHOICE_CODE, PLAN_CHOICE_FEATURE, PLAN_CHOICE_KIND } from "@/acp/controls"
 import { omittedCount } from "@/acp/meta"
-import { emptySession } from "@/chat/reducer"
+import { defined } from "@/chat/draft"
+import { emptySession, sessionBefore } from "@/chat/reducer"
+import { PROMPT_KEY } from "@/chat/turns"
+import type { Draft } from "@/composer/draft"
 import { selectTarget } from "@/nodes/routing"
 import type { Msg } from "@/chat/machine/messages"
+import type { HeldPrompt, Outgoing } from "@/chat/machine/model"
 import {
   deliverSession,
   emit,
@@ -116,11 +122,63 @@ function sentPrompt(ctx: Ctx, msg: Extract<Msg, { type: "SentPrompt" }>) {
   if (session === undefined || over === null) return
   const steer = session.turn !== null
   ctx.m.sent = { ...ctx.m.sent, [msg.messageId]: true }
+  hold(ctx, msg.sessionId, msg.promptId, { messageId: msg.messageId, prompt: { content: msg.content, steer, draft: msg.draft ?? { text: msg.text, attachments: [] } } })
   if (!steer) {
     enqueue(ctx, msg.sessionId, { type: "prompt-sent", promptId: msg.promptId, messageId: msg.messageId, text: msg.text, content: msg.content })
     flush(ctx)
   }
   emit(ctx, { type: "Send", ...over, sessionId: msg.sessionId, promptId: msg.promptId, messageId: msg.messageId, content: msg.content, steer })
+}
+
+/** Keeps what `promptId` sent, where its session may refuse it for a Plan choice. */
+function hold(ctx: Ctx, sessionId: string, promptId: string, outgoing: Omit<Outgoing, "sessionId">) {
+  if (supports(ctx, sessionId, PLAN_CHOICE_FEATURE)) ctx.m.outgoing = { ...ctx.m.outgoing, [promptId]: { sessionId, ...outgoing } }
+}
+
+/** The draft of a prompt sent without one: its text alone. */
+function plainDraft(content: ContentBlock[]): Draft {
+  return { text: content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n"), attachments: [] }
+}
+
+/** The session's Plan choices once its oldest one is answered. */
+function answered(ctx: Ctx, sessionId: string): HeldPrompt | undefined {
+  const [oldest, ...rest] = ctx.m.planChoices[sessionId] ?? []
+  ctx.m.planChoices = rest.length > 0 ? { ...ctx.m.planChoices, [sessionId]: rest } : without(ctx.m.planChoices, sessionId)
+  return oldest
+}
+
+/** A prompt the server refused until the person says how it runs in Plan:
+ * nothing of it was queued, so the prompt this page showed for it goes, its
+ * draft goes back to the composer, and the session asks the person, after any
+ * choice it asks already. */
+function askPlanChoice(ctx: Ctx, msg: Extract<Msg, { type: "PromptFailed" }>, { messageId, prompt }: Outgoing) {
+  ctx.m.planChoices = { ...ctx.m.planChoices, [msg.sessionId]: [...(ctx.m.planChoices[msg.sessionId] ?? []), prompt] }
+  emit(ctx, { type: "ReturnDraft", sessionId: msg.sessionId, draft: prompt.draft })
+  const session = ctx.m.sessions[msg.sessionId]
+  if (msg.steer || msg.queued || session === undefined) return
+  const withdrawn = sessionBefore(session, `${PROMPT_KEY}${messageId}`)
+  if (withdrawn !== null) ctx.m.sessions = { ...ctx.m.sessions, [msg.sessionId]: { ...withdrawn, turn: null } }
+}
+
+/** Sends the oldest prompt the session holds for a Plan choice again, with the
+ * choice, under a new message id, takes its draft out of the composer, and
+ * lets the server's echo show it. */
+function chosePlan(ctx: Ctx, msg: Extract<Msg, { type: "ChosePlan" }>) {
+  const over = readyOver(ctx, msg.sessionId)
+  if (over === null) return
+  const held = answered(ctx, msg.sessionId)
+  if (held === undefined) return
+  ctx.m.sent = { ...ctx.m.sent, [msg.messageId]: true }
+  hold(ctx, msg.sessionId, msg.promptId, { messageId: msg.messageId, prompt: held, chosen: true })
+  emit(ctx, { type: "TakeDraft", sessionId: msg.sessionId, draft: held.draft })
+  const { content, steer, delivery } = held
+  emit(ctx, { type: "Send", ...over, sessionId: msg.sessionId, promptId: msg.promptId, messageId: msg.messageId, content, steer, ...defined({ delivery }), planChoice: msg.choice })
+}
+
+/** Lets go of a prompt held for a refusal once its echo shows the server took it. */
+export function promptEchoed(ctx: Ctx, sessionId: string, messageId: string) {
+  const promptId = Object.keys(ctx.m.outgoing).find((id) => ctx.m.outgoing[id]!.sessionId === sessionId && ctx.m.outgoing[id]!.messageId === messageId)
+  if (promptId !== undefined) ctx.m.outgoing = without(ctx.m.outgoing, promptId)
 }
 
 export function handlePrompt(ctx: Ctx, msg: Msg): boolean {
@@ -132,6 +190,10 @@ export function handlePrompt(ctx: Ctx, msg: Msg): boolean {
       const over = readyOver(ctx, msg.sessionId)
       if (over === null) return true
       ctx.m.sent = { ...ctx.m.sent, [msg.messageId]: true }
+      hold(ctx, msg.sessionId, msg.messageId, {
+        messageId: msg.messageId,
+        prompt: { content: msg.content, steer: false, delivery: msg.delivery, draft: msg.draft ?? plainDraft(msg.content) },
+      })
       emit(ctx, {
         type: "Send",
         ...over,
@@ -144,14 +206,30 @@ export function handlePrompt(ctx: Ctx, msg: Msg): boolean {
       })
       return true
     }
+    case "ChosePlan":
+      chosePlan(ctx, msg)
+      return true
+    case "KeptEditing":
+      answered(ctx, msg.sessionId)
+      return true
     case "PromptAnswered":
+      ctx.m.outgoing = without(ctx.m.outgoing, msg.promptId)
       if (!msg.steer && !msg.queued) enqueue(ctx, msg.sessionId, { type: "turn-ended", promptId: msg.promptId, stopReason: msg.stopReason, error: null })
       return true
-    case "PromptFailed":
+    case "PromptFailed": {
+      const held = ctx.m.outgoing[msg.promptId]
+      ctx.m.outgoing = without(ctx.m.outgoing, msg.promptId)
+      const planChoice = held !== undefined && msg.error.code === PLAN_CHOICE_CODE && msg.error.kind === PLAN_CHOICE_KIND
+      if (held?.chosen && !planChoice) emit(ctx, { type: "ReturnDraft", sessionId: msg.sessionId, draft: held.prompt.draft })
       if (!live(ctx.m, msg.key, msg.channel)) return true
+      if (planChoice) {
+        askPlanChoice(ctx, msg, held)
+        return true
+      }
       if (msg.queued) ctx.m.chatError = shown(ctx, msg.error)
       else enqueue(ctx, msg.sessionId, { type: "turn-ended", promptId: msg.promptId, stopReason: null, error: msg.error.message })
       return true
+    }
     case "ClickedStop": {
       const over = readyOver(ctx, msg.sessionId)
       if (over === null) return true

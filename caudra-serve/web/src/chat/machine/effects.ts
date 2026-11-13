@@ -1,11 +1,12 @@
 import type { AvailableCommand, ContentBlock } from "@agentclientprotocol/sdk"
 
 import type { AskAnswer } from "@/acp/connection"
-import type { QueuedDelivery } from "@/acp/controls"
+import type { PlanChoice, QueuedDelivery } from "@/acp/controls"
 import type { ChatPlacement } from "@/center/model"
 import type { PageRead } from "@/chat/children/reconcile"
 import type { RequestId } from "@/chat/types"
 import type { ModelCatalog } from "@/composer/catalog"
+import type { Draft } from "@/composer/draft"
 import type { NodeId } from "@/lib/node"
 import type { InstanceTarget } from "@/nodes/routing"
 import type { Failure, Msg } from "@/chat/machine/messages"
@@ -36,6 +37,7 @@ export type Effect =
       content: ContentBlock[]
       steer: boolean
       delivery?: QueuedDelivery
+      planChoice?: PlanChoice
     })
   | (Over & { type: "CancelRun"; sessionId: string; runId: number | null })
   | (Over & { type: "CancelTurn"; sessionId: string })
@@ -59,6 +61,11 @@ export type Effect =
   | { type: "ShowSession"; sessionId: string; placement: ChatPlacement }
   | { type: "CloseChat"; sessionId: string }
   | { type: "Attribute"; sessionId: string; messageId: string; label: string }
+  /** Puts the draft of a prompt the server did not take back in its session's
+   * composer, after what the composer holds now. */
+  | { type: "ReturnDraft"; sessionId: string; draft: Draft }
+  /** Takes a draft `ReturnDraft` put back out of the composer again, as its prompt goes out once more. */
+  | { type: "TakeDraft"; sessionId: string; draft: Draft }
   | { type: "SetCommands"; sessionId: string; commands: AvailableCommand[] }
   | { type: "SetServerFeatures"; features: string[] }
   | { type: "SetModels"; models: ModelCatalog }

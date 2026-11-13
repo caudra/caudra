@@ -81,7 +81,7 @@ test("a finished turn's tokens open the provider's exact billed counts, cache ap
   await act(async () => container.querySelector<HTMLElement>('[data-testid="turn-tokens"]')!.click())
   const details = document.querySelector('[data-testid="turn-tokens-details"]')
 
-  expect(container.querySelector('[data-testid="turn-tokens"]')?.textContent).toBe("12.4K in, 820 out")
+  expect(container.querySelector('[data-testid="turn-tokens"]')?.textContent).toBe("12.4k in, 820 out")
   expect(details?.querySelector("p")?.textContent).toBe(BILLED_TOKENS)
   expect([...details!.querySelectorAll("dt, dd")].map((cell) => cell.textContent)).toEqual([
     BILLED_LABELS.input, "12,400", BILLED_LABELS.cacheRead, "9,000", BILLED_LABELS.cacheWrite, "300", BILLED_LABELS.output, "820", BILLED_LABELS.cost, "$0.04",

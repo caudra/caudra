@@ -2,6 +2,7 @@ import type { z } from "zod"
 
 import type { Subagent } from "@/chat/types"
 import type {
+  taskBackgroundResultSchema,
   taskGuideResultSchema,
   taskListResultSchema,
   taskTranscriptResultSchema,
@@ -12,6 +13,7 @@ export type TaskList = z.infer<typeof taskListResultSchema>
 export type Task = TaskList["tasks"][number]
 export type Workflow = TaskList["workflows"][number]
 export type Guidance = z.infer<typeof taskGuideResultSchema>
+export type BackgroundAnswer = z.infer<typeof taskBackgroundResultSchema>
 export type TranscriptPage = z.infer<typeof taskTranscriptResultSchema>
 export type TranscriptSaved = z.infer<typeof taskTranscriptSavedSchema>["event"]
 export type TranscriptPosition = number | "end"
@@ -19,6 +21,8 @@ export const LIST_FEATURE = "task/list"
 export const GUIDE_FEATURE = "task/guide"
 export const TRANSCRIPT_FEATURE = "task/transcript"
 export const TRANSCRIPT_TAIL_FEATURE = "task/transcript/tail"
+export const BACKGROUND_FEATURE = "task/background"
+export const IN_BACKGROUND_FACT = "in background"
 export const TRANSCRIPT_PAGE_MESSAGES = 50
 export const MAX_GUIDANCE_BYTES = 128 * 1024
 export const GUIDE_FIELD = "Guide subagent"

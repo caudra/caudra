@@ -32,6 +32,10 @@ import {
   marksText,
   promptLabel,
   unquoted,
+  EMPTY_DRAFT,
+  joinedDrafts,
+  withoutDraft,
+  type Draft,
   type ImageAttachment
 } from "@/composer/draft"
 import { readCatalog, modelGroups } from "@/composer/catalog"
@@ -360,4 +364,22 @@ test.each([
   const draft = { text: "", attachments: [contextAttachment(QUOTED)] }
 
   expect(unquoted(draft, [context]).map((item) => item.text)).toEqual(added)
+})
+
+const REFUSED: Draft = { text: "Plan the migration.", attachments: [textAttachment("notes")] }
+const NEWER: Draft = { text: "And the rollback.", attachments: [textAttachment("rollback")] }
+
+test.each<[string, Draft, Draft]>([
+  ["an empty box", EMPTY_DRAFT, EMPTY_DRAFT],
+  ["newer text before it", NEWER, NEWER],
+  ["the same text before it", { text: REFUSED.text, attachments: [] }, { text: REFUSED.text, attachments: [] }],
+])("taking back a draft joined after %s leaves what was there", (_, before, left) => {
+  expect(withoutDraft(joinedDrafts(before, REFUSED), REFUSED)).toEqual(left)
+})
+
+test("taking back a draft whose text was edited away still takes its attachments", () => {
+  expect(withoutDraft({ text: "rewritten", attachments: [...NEWER.attachments, ...REFUSED.attachments] }, REFUSED)).toEqual({
+    text: "rewritten",
+    attachments: NEWER.attachments,
+  })
 })

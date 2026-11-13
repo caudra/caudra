@@ -6,6 +6,8 @@
 
 type Json = Record<string, unknown>
 
+const MS_PER_SECOND = 1000
+
 export const CHANGE_REQUEST_COMPOSE_FEATURE = "changeRequestCompose"
 export type ComposeRequest = { sessionId: string; base: string; head: string; template?: string; noun: string }
 
@@ -172,6 +174,11 @@ export interface SubagentReport {
   childSessionId?: string
   /** The call that started the child: the parent's, or for a child of a child, its parent's. */
   parentToolCallId?: string
+  /** The session that shows `parentToolCallId`: the root for a first-level
+   * child, the delegating child's session for a nested one. */
+  parentSessionId?: string
+  /** When it started, in milliseconds, by the server's clock. */
+  startedAt?: number
   prompt?: string
   thinking?: string
 }
@@ -197,12 +204,16 @@ export function subagentReport(params: unknown): SubagentReport | null {
   const toolCalls = count(report?.toolCalls ?? report?.toolCallCount)
   const childSessionId = text(report?.childSessionId)
   const parentToolCallId = text(report?.parentToolCallId)
+  const parentSessionId = text(report?.parentSessionId)
+  const startedSeconds = count(report?.startedAt)
   const prompt = text(report?.prompt)
   const thinking = text(report?.thinking)
   return {
     ...fields,
     ...(childSessionId === null ? {} : { childSessionId }),
     ...(parentToolCallId === null ? {} : { parentToolCallId }),
+    ...(parentSessionId === null ? {} : { parentSessionId }),
+    ...(startedSeconds === null ? {} : { startedAt: startedSeconds * MS_PER_SECOND }),
     ...(prompt === null ? {} : { prompt }),
     ...(thinking === null ? {} : { thinking }),
     ...(label === null ? {} : { label }),

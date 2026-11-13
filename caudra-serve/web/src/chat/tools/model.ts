@@ -3,6 +3,7 @@ import { brief } from "@/chat/budget"
 import { isOpen } from "@/chat/calls"
 import type { CountFact } from "@/chat/count-details"
 import { fallbackVerb, toolEntry, type Verbs } from "@/chat/tools/registry"
+import { formatTokens } from "@/chat/turn/facts"
 import type { Execution, OutcomeDetail, Provenance, ToolCallState } from "@/chat/types"
 
 /** How much of the timeline a call takes: one line, a header and its body,
@@ -43,7 +44,10 @@ export interface HeaderParts {
   literal: boolean
   /** Why it stands where it does: a stage, an outcome, an exit. */
   qualifier: string | null
+  /** What the result holds, as its annotation says. */
   annotation: string | null
+  /** About how many tokens the result adds to the context, where the server states it. */
+  resultTokens: number | null
   chips: readonly "early"[]
   tone: Tone
   clock: HeaderClock
@@ -85,26 +89,38 @@ export const RESULT_TOKENS = "Tokens this result adds to the context. Billed tok
 export const RESULT_TOKEN_LABELS = { estimate: "Estimate", billed: "Billed" }
 export const RESULT_NOT_BILLED = "No, it only sizes the result"
 
-/** What a result's token estimate is, and that it is not what the turn billed. */
-export function resultFacts(estimate: string): CountFact[] {
+function estimated(count: string, tokens: number): string {
+  return `~${count} ${tokens === 1 ? "token" : "tokens"}`
+}
+
+/** A result's token estimate at a glance: `~340 tokens`, `~2.1k tokens`. */
+export function estimateText(tokens: number): string {
+  return estimated(formatTokens(tokens), tokens)
+}
+
+/** What a result's token estimate is, to the token, and that it is not what the turn billed. */
+export function resultFacts(tokens: number): CountFact[] {
   return [
-    { label: RESULT_TOKEN_LABELS.estimate, value: estimate },
+    { label: RESULT_TOKEN_LABELS.estimate, value: estimated(tokens.toLocaleString("en"), tokens) },
     { label: RESULT_TOKEN_LABELS.billed, value: RESULT_NOT_BILLED },
   ]
 }
 
-/** How `caudra-agent` separates an annotation's parts. */
-export const ANNOTATION_SEPARATOR = " · "
-/** The estimate `caudra-agent` ends a result's annotation with, such as `~1.2k tokens`. */
-const TOKEN_ESTIMATE = /^~[\d.]+[kmb]? tokens?$/
+/** How `caudra-agent` joins what a result holds to the estimate it ends with. */
+const ANNOTATION_SEPARATOR = " · "
 
-/** An annotation split into what the result holds and the estimate of what it
- * costs the context, either absent where the annotation has none. */
-export function annotationParts(annotation: string): { holds: string | null; estimate: string | null } {
+/** An estimate as `caudra-agent` writes it: `~340 tokens`, `~2.1k tokens`, `~1 token`. */
+const ESTIMATE_PART = /^~[\d.,]+[kmb]? tokens?$/
+
+/** What a result holds, from an annotation that `caudra-agent` ends with the
+ * estimate whenever it states one: the annotation without a last part that
+ * is the estimate, or nothing where the estimate stands alone. */
+export function resultHolds(annotation: string | null, resultTokens: number | null): string | null {
+  if (annotation === null || resultTokens === null) return annotation
   const at = annotation.lastIndexOf(ANNOTATION_SEPARATOR)
   const last = at < 0 ? annotation : annotation.slice(at + ANNOTATION_SEPARATOR.length)
-  if (!TOKEN_ESTIMATE.test(last)) return { holds: annotation, estimate: null }
-  return { holds: at < 0 ? null : annotation.slice(0, at), estimate: last }
+  if (!ESTIMATE_PART.test(last)) return annotation
+  return at < 0 ? null : annotation.slice(0, at)
 }
 
 /** States worth a word beside the target; a running or settled call says it with its verb. */
@@ -279,6 +295,7 @@ export function headerOf(call: ToolCallState): HeaderParts {
   const output = settledOutput(call)
   const problem = problemOf(call)
   const verb = verbOf(call, problem)
+  const resultTokens = call.structured?.resultTokens ?? null
   const parts: HeaderParts = {
     execution: call.execution,
     problem,
@@ -288,7 +305,8 @@ export function headerOf(call: ToolCallState): HeaderParts {
     target: targetOf(call, verb),
     literal: !!toolEntry(call.structured?.card?.family, call.toolName).literal,
     qualifier: qualifierOf(call, output, problem),
-    annotation: call.structured?.annotation || null,
+    annotation: resultHolds(call.structured?.annotation || null, resultTokens),
+    resultTokens,
     chips: NO_CHIPS,
     tone: toneOf(call, output, problem),
     clock: clockOf(call),

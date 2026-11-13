@@ -16,7 +16,7 @@ import type { ReactNode } from "react"
 import { formatElapsed } from "@/chat/clock"
 import { Clock } from "@/chat/clock-leaf"
 import { CountDetails } from "@/chat/count-details"
-import { annotationParts, EARLY_NOTE, PROVENANCE_LABELS, RESULT_TOKENS, resultFacts, type HeaderClock, type HeaderParts } from "@/chat/tools/model"
+import { EARLY_NOTE, estimateText, PROVENANCE_LABELS, RESULT_TOKENS, resultFacts, type HeaderClock, type HeaderParts } from "@/chat/tools/model"
 import type { Execution } from "@/chat/types"
 import { cn } from "@/lib/utils"
 import "@/chat/tools/tools.css"
@@ -82,7 +82,6 @@ export function ToolHeader({
   /** A control beside the line, such as the way to an open approval. */
   action?: ReactNode
 }) {
-  const { holds, estimate } = annotationParts(parts.annotation ?? "")
   return (
     <div className="tool-header" data-tone={parts.tone ?? undefined} data-has-action={action ? true : undefined}>
       <button type="button" className="tool-toggle" aria-expanded={open} onClick={onToggle}>
@@ -94,16 +93,16 @@ export function ToolHeader({
         {parts.qualifier && (
           <Qualifier text={parts.qualifier} hidden={parts.qualifier === parts.state} />
         )}
-        {holds && <span className="tool-annotation">{holds}</span>}
+        {parts.annotation && <span className="tool-annotation">{parts.annotation}</span>}
         {parts.chips.map((chip) => (
           <span key={chip} className="tool-chip" data-chip={chip} title={EARLY_NOTE}>
             {PROVENANCE_LABELS[chip]}
           </span>
         ))}
       </button>
-      {estimate && (
-        <CountDetails title={RESULT_TOKENS} facts={resultFacts(estimate)} className="tool-estimate" testId="result-tokens">
-          {estimate}
+      {parts.resultTokens !== null && (
+        <CountDetails title={RESULT_TOKENS} facts={resultFacts(parts.resultTokens)} className="tool-estimate" testId="result-tokens">
+          {estimateText(parts.resultTokens)}
         </CountDetails>
       )}
       {action}
