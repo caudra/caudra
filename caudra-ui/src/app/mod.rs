@@ -5375,7 +5375,7 @@ impl App {
         self.subagent_replacements.clear();
         self.show_main_cancel();
         if !preserve_queue {
-            self.queue.clear();
+            self.queue.drop_waiting();
             self.state.goal.take_kickoff();
             self.replacement_item = None;
             if !await_terminal {

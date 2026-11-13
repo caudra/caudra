@@ -365,6 +365,19 @@ impl MessageQueue {
         self.viewport = 0;
     }
 
+    /// Drops every prompt waiting behind the run a cancel stops, from the host's queue too when
+    /// this one stands in for it: the host never hears the tab's own queue empty.
+    pub(crate) fn drop_waiting(&mut self) {
+        if self.remote.is_some()
+            && let Some(shared) = self.sender()
+        {
+            for id in shared.entries(|id, _, _| id) {
+                self.ask_host(QueueAsk::Remove(id));
+            }
+        }
+        self.clear();
+    }
+
     pub(crate) fn resume(&self) {
         if let Some(shared) = self.sender() {
             shared.resume();
