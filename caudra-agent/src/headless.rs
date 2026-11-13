@@ -2515,6 +2515,11 @@ impl<T: Clone> Broadcast<T> {
         (readers.latest.clone(), receiver)
     }
 
+    /// The latest value sent.
+    pub fn latest(&self) -> Option<T> {
+        self.readers().latest.clone()
+    }
+
     pub fn publish(&self, value: &T) {
         let mut readers = self.readers();
         readers

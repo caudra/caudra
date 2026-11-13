@@ -85,9 +85,11 @@ fn note<T: Clone + PartialEq>(said: &mut Option<T>, now: &T) -> bool {
 
 /// What a copy's tab last told its host it holds of the session, so it tells each change once.
 /// A tab in process holds the session in place instead.
+/// Its readiness for the next turn goes with the last run it heard start: each run the host
+/// claims holds the next turn again until every gating controller lets it go.
 #[derive(Default)]
 struct HostHolds {
-    next_turn: Option<bool>,
+    next_turn: Option<(bool, Option<u64>)>,
     automatic_runs: Option<(bool, Option<u64>)>,
     peer: Option<(bool, bool)>,
     submissions: Option<(Option<&'static str>, Option<&'static str>)>,
@@ -233,8 +235,8 @@ pub(crate) struct AgentHandles {
     pub(crate) cancels: Arc<RunCancels>,
     /// Every run the session starts from when the tab attached, whoever started it.
     run_starts: flume::Receiver<InteractiveRun>,
-    /// Reports a run start to the tab as the session's runtime does.
-    #[cfg(test)]
+    /// Where the session's runtime reports each run start, the latest of which a copy's
+    /// readiness goes with, and where a test reports one as the runtime does.
     pub(crate) run_publisher: RunStarts,
     pub(crate) execution_mode: SharedMode,
     pub(crate) mcp_handle: Option<McpHandle>,
@@ -388,7 +390,6 @@ struct Attaching {
     client_automations: Arc<ClientAutomations>,
     submission_refusal: Arc<Mutex<Option<SubmissionRefusal>>>,
     run_starts: flume::Receiver<InteractiveRun>,
-    #[cfg(test)]
     run_publisher: RunStarts,
     person_prompts: flume::Receiver<Option<Controller>>,
     reconcile_reports: flume::Receiver<ReconcileReport>,
@@ -409,7 +410,6 @@ impl Attaching {
         });
         tab.runtime.run_starts = RunStarts::default();
         let run_starts = tab.runtime.run_starts.subscribe();
-        #[cfg(test)]
         let run_publisher = tab.runtime.run_starts.clone();
         tab.runtime.person_prompts = Broadcast::default();
         let person_prompts = tab.runtime.person_prompts.subscribe();
@@ -424,7 +424,6 @@ impl Attaching {
             client_automations,
             submission_refusal,
             run_starts,
-            #[cfg(test)]
             run_publisher,
             person_prompts,
             reconcile_reports,
@@ -441,7 +440,6 @@ impl Attaching {
             client_automations,
             submission_refusal,
             run_starts,
-            #[cfg(test)]
             run_publisher,
             person_prompts,
             reconcile_reports,
@@ -499,7 +497,6 @@ impl Attaching {
             effective_model_slot: Arc::clone(&shares.effective_model_slot),
             cancels,
             run_starts,
-            #[cfg(test)]
             run_publisher,
             execution_mode: Arc::clone(&shares.execution_mode),
             mcp_handle,
@@ -659,8 +656,8 @@ impl AgentHandles {
         match self.copied {
             Some(_) => self.tell_host(
                 |holds| &mut holds.next_turn,
-                ready,
-                ControllerHold::NextTurn,
+                (ready, self.run_publisher.latest().map(|run| run.run_id)),
+                |(ready, _)| ControllerHold::NextTurn(ready),
             ),
             None => self.queue.allow_next_turn(self.turn_gate, ready),
         }
