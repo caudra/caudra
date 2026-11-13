@@ -599,6 +599,11 @@ async fn copy_holds(in_process: bool, reached: impl Fn() -> bool) -> bool {
     if in_process {
         return reached();
     }
+    comes_to_hold(reached).await
+}
+
+/// Whether `reached` holds within [`COPIED_WITHIN`].
+async fn comes_to_hold(reached: impl Fn() -> bool) -> bool {
     futures_lite::future::or(
         async {
             while !reached() {
@@ -989,6 +994,30 @@ fn a_runtime_record_keeps_the_modes_as_the_tab_does() {
             ),
             "{KEPT_AS_THE_TAB_KEEPS}"
         );
+    }));
+}
+
+const PICK_UNRECORDED: &str =
+    "the record of whoever runs a tab's session must keep the mode the tab picked";
+
+/// A mode the tab picks reaches the record of whoever runs its session with the run after
+/// it: the tab's own runtime in process, its host's for a joined tab, which saves nothing itself.
+#[test]
+fn a_picked_mode_reaches_the_record_its_session_runs_under() {
+    smol::block_on(bounded(async {
+        let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, plan_mode);
+        pick_mode(&mut app, super::Mode::Build).await;
+        submit(&mut app, &handles, PARENT);
+        let request = requests.recv_async().await.unwrap();
+        let ran = answer(&mut app, &handles, request, FINAL).await;
+        finish(&mut app, &handles, ran).await;
+
+        let (id, storage) = (app.state.session.id, app.storage.clone());
+        let recorded = || {
+            AppSession::load(id, &storage)
+                .is_ok_and(|session| session.meta.mode == Some(StoredMode::Build))
+        };
+        assert!(comes_to_hold(recorded).await, "{PICK_UNRECORDED}");
     }));
 }
 

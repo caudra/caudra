@@ -110,7 +110,8 @@ const TAKEOVER: &str = "R-6TAKEOVER: a joined tab's session already runs on the 
 #[cfg(unix)]
 const DRAFT: &str = "R-6SAVE: only the tab that opened the session saves its client state and \
     drops its record while empty, so a joined tab's draft never lands in the saved record, and \
-    its host keeps the record however empty";
+    its host keeps the record however empty. The host's record keeps the mode a joined tab picks \
+    (a_picked_mode_reaches_the_record_its_session_runs_under)";
 #[cfg(unix)]
 const RESTORED: &[&str] = &[
     "app::tests::background_runtime::a_background_completion_during_a_transition_is_delivered_once",
@@ -203,6 +204,7 @@ const TAKEN_OVER: &[&str] = &[
 
 #[cfg(unix)]
 const DRAFTED: &[&str] = &[
+    "app::tests::background_runtime::a_runtime_record_keeps_the_modes_as_the_tab_does",
     "event_loop::control::tests::a_relocation_saves_a_tab_through_the_runtime_writing_it",
     "event_loop::control::tests::a_tab_emptied_just_before_exit_leaves_no_row",
     "event_loop::control::tests::a_tab_holds_its_next_turn_while_a_workspace_change_waits_on_its_save",
