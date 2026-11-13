@@ -6,6 +6,7 @@ import { shownSessions } from "@/center/model"
 import { useChatActions, useTabBindings } from "@/center/tab-menu"
 import { cite } from "@/chat/cite"
 import { CITE_KEYS, selectedContext } from "@/chat/cite-source"
+import { useDocumentTitle } from "@/components/document-title"
 import { settingsActions } from "@/components/settings-menu"
 import { ShellContext, type Shell } from "@/components/shell"
 import {
@@ -39,7 +40,7 @@ import { undoFailed } from "@/lib/toast"
 import { recordVisit } from "@/palette/ranking"
 import { shownOrder, stepped } from "@/sessions/organization"
 import { ARCHIVE_KEY, RENAME_KEY } from "@/sessions/session-row"
-import { useOrganized, useTitleCount } from "@/sessions/use-organized"
+import { useOrganized } from "@/sessions/use-organized"
 import type { PickerKind } from "@/workbench/picker"
 import { useIntegrations } from "@/integrations/use-integrations"
 import { issueConnections } from "@/integrations/issues/model"
@@ -109,7 +110,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const tabBindings = useTabBindings()
   const chatActions = useChatActions(online)
   const [wordWrap, setWordWrap] = useWordWrap()
-  useTitleCount(organized.needs.length)
+  useDocumentTitle(organized.needs.length)
   useLeaveGuard()
   useEffect(() => {
     window.addEventListener("keydown", deleteWordOnCtrlW)

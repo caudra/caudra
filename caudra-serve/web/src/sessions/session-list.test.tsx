@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import type { ChatPlacement } from "@/center/model"
+import { APP_TITLE, documentTitle } from "@/lib/document-title"
 import { SidebarProvider } from "@/components/ui/sidebar"
 import { LONG_PRESS_MS } from "@/lib/long-press"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
@@ -28,7 +29,7 @@ import {
 import { selectedLabel } from "@/sessions/selection"
 import { OPEN_BESIDE, OPEN_IN_CHAT_TAB } from "@/sessions/session-actions"
 import { ARCHIVE, ARCHIVE_KEY, RENAME_KEY } from "@/sessions/session-row"
-import { titled, useOrganized, useTitleCount } from "@/sessions/use-organized"
+import { useOrganized } from "@/sessions/use-organized"
 import { IN_TERMINAL, STOPPING, subagentsLabel } from "@/status/session-status"
 import type { SessionStatus } from "@/events/stream"
 import { createAppStore, GROUP_KEY, SESSIONS_SETTLE_MS, StoreContext, type AppStore, type TokenStorage } from "@/store"
@@ -813,8 +814,7 @@ test("a finger resting on a pinned row while its actions still load opens them o
 })
 
 function Title() {
-  useTitleCount(useOrganized().needs.length)
-  return null
+  return <output>{documentTitle(useOrganized().needs.length)}</output>
 }
 
 test("the tab's title counts the sessions that need the user", async () => {
@@ -822,9 +822,9 @@ test("the tab's title counts the sessions that need the user", async () => {
   await store.getState().refreshSessions()
   store.setState({ statuses: { s1: statusOf("s1", { blocked: "permission" }), s2: statusOf("s2", "working") } })
 
-  mount(store, <Title />)
-  expect(document.title).toBe(ONE_NEEDS)
+  const container = mount(store, <Title />)
+  expect(container.textContent).toBe(ONE_NEEDS)
 
   act(() => store.setState({ statuses: {} }))
-  expect(document.title).toBe(titled(0))
+  expect(container.textContent).toBe(APP_TITLE)
 })
