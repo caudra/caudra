@@ -4542,6 +4542,7 @@ impl Workbench {
             paths.entry(line.path.to_string()).or_insert(mark);
         }
         let files = scm::repo::CommitFiles {
+            total: paths.len(),
             files: paths
                 .into_iter()
                 .map(|(relative, mark)| scm::repo::CommitPath {

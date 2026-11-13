@@ -12,6 +12,7 @@ import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "../../editors"
 import type { CommitDetail, GitGraph, GitStatus, GraphQuery } from "../../schema"
 import { GRAPH_SOURCE_KEY } from "../graph/graph-source"
+import { SHOWN_ONLY, shownNote } from "../graph/row"
 import { mountSourceControl, unmountAll } from "../testing"
 import { NOT_CLONED } from "./detail"
 import GraphTab, { GRAPH_SPLIT } from "."
@@ -45,6 +46,7 @@ const detailOf = (id: string): CommitDetail => ({
   ...GRAPH.commits.find(commit => commit.id === id)!,
   files: [{ path: "src/b.ts", status: "M", stats: { additions: 3, deletions: 1 } }, { path: "a.ts", status: "A", stats: { additions: 1, deletions: 0 } }],
   truncated: false,
+  total: 2,
   web_url: `${COMMITS_PAGE}${id}`,
 })
 const TIP = "e1e1e1e1"
@@ -100,7 +102,7 @@ async function mount(commit?: string, graph: GitGraph | ((query: GraphQuery) => 
     refs: async () => ({ branches: [], remotes: [], tags: [], current: "main", upstream: null, remote_names: [], branch_states: { default: null, branches: [] }, fetched_at: fetchedAt }),
     graph: mock(async (query: GraphQuery) => typeof graph === "function" ? graph(query) : graph),
     commitDetail: mock(async (id: string) => detailOf(id)),
-    range: mock(async (_base: string, _head: string) => ({ files: detailOf(C1).files, truncated: false })),
+    range: mock(async (_base: string, _head: string) => ({ files: detailOf(C1).files, truncated: false, total: 2 })),
   }
   const workbench = { status: null, children: { "": { entries: [{ path: "a.ts", kind: "file", symlink: false, bytes: 0 }], truncated: false } }, loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
   publishWorkbench(KEY, { worktree: { id: "w1", root: "/repo" }, client, workbench } as unknown as HostedWorkbench)
@@ -179,6 +181,18 @@ test("the details show the message, author, hash, parents and files, and a file 
   await act(async () => details()!.querySelector<HTMLElement>('[aria-label="src/b.ts, M"]')!.click())
   const diff = { kind: "diff" as const, ...WORKTREE, path: "src/b.ts", target: "commit" as const, revision: C1 }
   expect(store.getState().center.tabs[tabId(diff)]).toEqual(diff)
+})
+
+test("capped details give the total, say which files they show, and mark their line counts as covering those", async () => {
+  const { client } = await mount()
+  const capped = { ...detailOf(C2), truncated: true, total: 5 }
+  client.commitDetail.mockImplementation(async () => capped)
+  await act(async () => grid().querySelector<HTMLElement>('[aria-label="Add logout"]')!.click())
+
+  const pane = details()!
+  expect(pane.textContent).toContain("2 of 5 files changed")
+  expect(pane.querySelector('[role="note"]')!.textContent).toBe(shownNote(capped))
+  expect(pane.querySelector(`[title="${SHOWN_ONLY}"]`)!.textContent).toBe("+4")
 })
 
 test("a shallow history ends in a notice, and its edge commit's parent reads as not cloned", async () => {

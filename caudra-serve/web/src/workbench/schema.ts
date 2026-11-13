@@ -78,6 +78,7 @@ const changedFiles = {
     path: z.string(), from: z.string().optional(), status: statusLetter, stats: z.strictObject({ additions: natural, deletions: natural }).nullable(),
   })),
   truncated: z.boolean(),
+  total: natural,
 }
 export const commitDetailSchema = z.strictObject({ ...commitFields, refs: z.array(refSchema), ...changedFiles, web_url: z.string().nullable(), boundary: z.boolean() })
 export const rangeSchema = z.strictObject(changedFiles)

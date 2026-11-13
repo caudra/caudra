@@ -86,9 +86,10 @@ fn push_files(diff: &mut Diff, files: &CommitFiles) {
         diff.push(EMPTY_COMMIT.to_owned(), DiffKind::Header);
         return;
     }
-    let changed = match files.files.len() {
-        1 => ONE_FILE.to_owned(),
-        count => format!("{count} files changed"),
+    let changed = match (files.files.len(), files.total) {
+        (shown, total) if total > shown => format!("{shown} of {total} files changed"),
+        (1, _) => ONE_FILE.to_owned(),
+        (count, _) => format!("{count} files changed"),
     };
     diff.push(changed, DiffKind::Header);
     for file in &files.files {
@@ -153,7 +154,7 @@ mod tests {
         }
     }
 
-    fn files(count: usize, truncated: bool) -> CommitFiles {
+    fn files(count: usize, total: usize) -> CommitFiles {
         CommitFiles {
             files: (0..count)
                 .map(|index| CommitPath {
@@ -163,13 +164,14 @@ mod tests {
                     stats: None,
                 })
                 .collect(),
-            truncated,
+            truncated: total > count,
+            total,
         }
     }
 
     #[test]
     fn the_detail_names_the_commit_and_lays_its_message_out_whole() {
-        let rendered = detail(&commit(Some(BODY), &[PARENT]), &[], Some(&files(1, false)));
+        let rendered = detail(&commit(Some(BODY), &[PARENT]), &[], Some(&files(1, 1)));
         let lines = rendered.lines();
 
         assert!(lines.contains(&format!("{TITLE}{ID}")), "{MISSING_LINE}");
@@ -212,7 +214,7 @@ mod tests {
 
     #[test]
     fn a_subject_only_commit_renders_no_body() {
-        let rendered = detail(&commit(None, &[PARENT]), &[], Some(&files(1, false)));
+        let rendered = detail(&commit(None, &[PARENT]), &[], Some(&files(1, 1)));
 
         assert_eq!(
             rendered
@@ -247,11 +249,11 @@ mod tests {
 
     #[test]
     fn the_file_list_carries_its_marks_and_says_when_it_was_cut_short() {
-        let rendered = detail(&commit(None, &[PARENT]), &[], Some(&files(2, true)));
+        let rendered = detail(&commit(None, &[PARENT]), &[], Some(&files(2, 5)));
         let lines = rendered.lines();
 
         assert!(
-            lines.contains(&"2 files changed".to_owned()),
+            lines.contains(&"2 of 5 files changed".to_owned()),
             "{MISSING_LINE}"
         );
         assert!(
@@ -263,7 +265,7 @@ mod tests {
 
     #[test]
     fn a_commit_that_touched_one_path_counts_it_in_the_singular() {
-        let rendered = detail(&commit(None, &[PARENT]), &[], Some(&files(1, false)));
+        let rendered = detail(&commit(None, &[PARENT]), &[], Some(&files(1, 1)));
 
         assert!(
             rendered.lines().contains(&ONE_FILE.to_owned()),
@@ -273,7 +275,7 @@ mod tests {
 
     #[test]
     fn a_commit_that_touched_nothing_says_so_rather_than_listing_nothing() {
-        let rendered = detail(&commit(None, &[PARENT]), &[], Some(&files(0, false)));
+        let rendered = detail(&commit(None, &[PARENT]), &[], Some(&files(0, 0)));
 
         assert!(
             rendered.lines().contains(&EMPTY_COMMIT.to_owned()),
@@ -293,7 +295,7 @@ mod tests {
 
     #[test]
     fn the_header_block_is_marked_apart_from_the_message() {
-        let rendered = detail(&commit(Some(BODY), &[PARENT]), &[], Some(&files(1, false)));
+        let rendered = detail(&commit(Some(BODY), &[PARENT]), &[], Some(&files(1, 1)));
         let subject = rendered
             .rows
             .iter()

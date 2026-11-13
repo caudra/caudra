@@ -173,6 +173,8 @@ pub(super) struct CommitDetail {
     pub refs: Vec<Ref>,
     pub files: Vec<CommitFile>,
     pub truncated: bool,
+    /// How many paths changed, those left out of `files` included.
+    pub total: usize,
     /// The commit's page on the code host the upstream remote lives on.
     pub web_url: Option<String>,
     /// Whether the commit sits at a shallow clone's edge, its parents never
@@ -191,6 +193,8 @@ pub(super) struct RangeQuery {
 pub(super) struct RangeReply {
     pub files: Vec<CommitFile>,
     pub truncated: bool,
+    /// How many paths changed, those left out of `files` included.
+    pub total: usize,
 }
 
 #[derive(Serialize)]
@@ -501,6 +505,7 @@ pub(super) async fn commit_detail(
             refs: refs_at(repo.refs()?, &commit.id),
             files: commit_files(listed.files),
             truncated: listed.truncated,
+            total: listed.total,
             web_url: repo.web_remote()?.map(|web| web.commit_url(&commit.id)),
             boundary: repo.boundary(&commit.id)?,
             commit,
@@ -521,6 +526,7 @@ pub(super) async fn range(
         Ok(Json(RangeReply {
             files: commit_files(listed.files),
             truncated: listed.truncated,
+            total: listed.total,
         }))
     })
     .await
