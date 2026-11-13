@@ -51,7 +51,7 @@ use crate::node::NodeState;
 const MAX_STATUS: usize = 10_000;
 const MAX_PATHS: usize = 1000;
 const GRAPH_PAGE: usize = 100;
-const MAX_GRAPH_PAGE: usize = 200;
+pub(super) const MAX_GRAPH_PAGE: usize = 200;
 /// How long a git operation holds the connection open: past
 /// [`ops::GIT_TIMEOUT`], so the reply reports git's own deadline.
 const GIT_LIFETIME: Duration = Duration::from_secs(125);
@@ -59,6 +59,7 @@ pub(super) const PATHS_REQUIRED: &str = "Provide between 1 and 1000 file paths";
 const NOT_ROOT: &str = "The repository must be rooted at this worktree";
 pub(super) const GRAPH_RANGE: &str =
     "Use a graph page size of 1 to 200 and an offset at most 10000";
+pub(super) const ORIGINS_RANGE: &str = "List 1 to 200 commit IDs, separated by commas";
 pub(super) const NO_TEXT_DIFF: &str = "A binary file has no text diff to preview";
 pub(super) const NO_SIDE: &str = "This side of the diff has no such file";
 const PREVIEW_LIMITED: &str = "Too many diff previews for this worktree. Try again shortly";
@@ -153,6 +154,19 @@ pub(super) struct GraphReply {
     #[serde(flatten)]
     pub page: GraphPage,
     /// The session that made each commit of the page a session made.
+    pub origins: BTreeMap<String, CommitOriginReply>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct OriginsQuery {
+    /// The commit IDs to look up, separated by commas.
+    #[serde(default)]
+    commits: String,
+}
+
+#[derive(Serialize)]
+pub(super) struct OriginsReply {
+    /// The session that made each listed commit a session made.
     pub origins: BTreeMap<String, CommitOriginReply>,
 }
 
@@ -519,6 +533,33 @@ pub(super) async fn graph(
             .collect();
         let origins = origins_of(&node, &repo, &commits);
         Ok(Json(GraphReply { page, origins }))
+    })
+    .await
+}
+
+pub(super) async fn origins(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Query(query): Query<OriginsQuery>,
+) -> Result<Json<OriginsReply>, ApiError> {
+    let commits: Vec<String> = query
+        .commits
+        .split_terminator(',')
+        .map(str::to_owned)
+        .collect();
+    if commits.is_empty() || commits.len() > MAX_GRAPH_PAGE {
+        return Err(ApiError::bad(ORIGINS_RANGE));
+    }
+    for commit in &commits {
+        ops::checked_id(commit)?;
+    }
+    let node = Arc::clone(&state);
+    run(state, id, Access::Read, move |root, _| {
+        let repo = repository(root)?;
+        let commits: Vec<&str> = commits.iter().map(String::as_str).collect();
+        Ok(Json(OriginsReply {
+            origins: origins_of(&node, &repo, &commits),
+        }))
     })
     .await
 }

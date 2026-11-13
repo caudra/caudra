@@ -25,7 +25,7 @@ use caudra_files::scm::repo::{
 };
 use caudra_storage::commit_spool::{CommitSpool, SpoolEvent};
 use caudra_storage::id::CaudraId;
-use caudra_storage::sessions::{Session, SessionDatabase};
+use caudra_storage::sessions::{Session, SessionDatabase, SessionLease};
 use futures_util::{SinkExt, StreamExt};
 use http::header::{
     ACCEPT_RANGES, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
@@ -48,9 +48,9 @@ use super::caudra::{Kind, Mount, MountsReply};
 use super::files::{HashReply, TreeEntry, TreeReply, hash};
 use super::git::{
     BinarySide, BinarySides, CommitDetail, CommitFile, CommitOriginReply, DiffReply, GRAPH_RANGE,
-    GraphReply, HIDDEN_REMOTES, MAX_TEMPLATE_PATHS, NO_SIDE, NO_TEXT_DIFF, PATHS_REQUIRED,
-    REF_REQUIRED, RangeReply, RefsReply, RemoteRef, StashesReply, StatusEntry, StatusReply,
-    TEMPLATE_PATHS,
+    GraphReply, HIDDEN_REMOTES, MAX_GRAPH_PAGE, MAX_TEMPLATE_PATHS, NO_SIDE, NO_TEXT_DIFF,
+    ORIGINS_RANGE, OriginsReply, PATHS_REQUIRED, REF_REQUIRED, RangeReply, RefsReply, RemoteRef,
+    StashesReply, StatusEntry, StatusReply, TEMPLATE_PATHS,
 };
 use super::replace::{MAX_PREVIEW_BYTES, MAX_PREVIEW_MATCHES};
 use super::streams::{Output, PROTOCOL};
@@ -325,6 +325,7 @@ fn git(root: &Path, args: &[&str]) -> String {
 #[test_case("quick-open?q=hello"; "quick_open")]
 #[test_case("git/status"; "status")]
 #[test_case("git/graph"; "graph")]
+#[test_case("git/origins?commits=abcd"; "origins")]
 #[test_case("git/diff?path=hello.txt"; "diff")]
 #[test_case("git/blob?path=hello.txt&side=old"; "blob")]
 #[test_case("git/refs"; "refs")]
@@ -1196,12 +1197,8 @@ fn graph_follows_its_source_and_pages(_: ()) {
     fixture.refused_read("git/graph?limit=201", GRAPH_RANGE);
 }
 
-#[test_case((); "commit_origin")]
-fn graph_and_commit_detail_name_the_session_a_spooled_commit_came_from(_: ()) {
-    let fixture = Fixture::new();
-    let initial = fixture.head();
-    let made = fixture.commit_file(TWO_LINES, SECOND);
-    let session = Session::<TranscriptMessage, Value, Value>::new(MODEL, ORIGIN_CWD);
+fn spool_made(fixture: &Fixture, commit: &str) -> Session<TranscriptMessage, Value, Value> {
+    let session = Session::new(MODEL, ORIGIN_CWD);
     SessionDatabase::open_state(&fixture.server.state_dir)
         .unwrap()
         .save(&session, None)
@@ -1210,9 +1207,18 @@ fn graph_and_commit_detail_name_the_session_a_spooled_commit_came_from(_: ()) {
         .write(&[SpoolEvent::Made {
             session: session.id,
             repository: fixture.root.path().join(GIT_DIR),
-            commit: made.clone(),
+            commit: commit.to_owned(),
         }])
         .unwrap();
+    session
+}
+
+#[test_case((); "commit_origin")]
+fn graph_and_commit_detail_name_the_session_a_spooled_commit_came_from(_: ()) {
+    let fixture = Fixture::new();
+    let initial = fixture.head();
+    let made = fixture.commit_file(TWO_LINES, SECOND);
+    let session = spool_made(&fixture, &made);
     let expected = json!({"session": session.id, "title": session.title, "cwd": ORIGIN_CWD});
 
     assert_eq!(
@@ -1227,6 +1233,30 @@ fn graph_and_commit_detail_name_the_session_a_spooled_commit_came_from(_: ()) {
         fixture.json(&format!("git/commit?id={initial}"))["origin"],
         Value::Null
     );
+}
+
+#[test_case((); "commit_origins_route")]
+fn origins_name_the_sessions_shown_that_made_the_listed_commits(_: ()) {
+    let fixture = Fixture::new();
+    let initial = fixture.head();
+    let made = fixture.commit_file(TWO_LINES, SECOND);
+    let shown = spool_made(&fixture, &made);
+    let hidden_commit = fixture.commit_file(ORIGINAL, AMENDED);
+    let hidden = spool_made(&fixture, &hidden_commit);
+    let _private =
+        SessionLease::acquire_private(&fixture.server.state_dir, hidden.id, true).unwrap();
+
+    assert_eq!(
+        fixture.json(&format!(
+            "git/origins?commits={initial},{made},{hidden_commit}"
+        ))["origins"],
+        json!({ made.as_str(): {"session": shown.id, "title": shown.title, "cwd": ORIGIN_CWD} })
+    );
+    let past_a_page = vec![initial.as_str(); MAX_GRAPH_PAGE + 1].join(",");
+    for query in ["", "commits=", &format!("commits={past_a_page}")] {
+        fixture.refused_read(&format!("git/origins?{query}"), ORIGINS_RANGE);
+    }
+    fixture.refused_read(&format!("git/origins?commits={made},zzzz"), INVALID_ID);
 }
 
 #[test_case((); "commit_detail")]
@@ -2607,6 +2637,7 @@ fn write_and_check_web_contract_fixture(_: ()) {
             ], max_lanes: 1 },
             upstream: Some(upstream.clone()),
         }, origins: BTreeMap::from([(commit.id.clone(), origin())]) },
+        "origins": OriginsReply { origins: BTreeMap::from([(commit.id.clone(), origin())]) },
         "refs": RefsReply { refs: Refs { branches: vec![RefTarget { name: MAIN.to_owned(), target: commit.id.clone() }], remotes: vec![RefTarget { name: ORIGIN_MAIN.to_owned(), target: "b".repeat(40) }], tags: vec![], current: Some(MAIN.to_owned()) }, upstream: Some(upstream), remote_names: vec![ORIGIN.to_owned()], branch_states: BranchStates { default: Some(RefTarget { name: ORIGIN_MAIN.to_owned(), target: "b".repeat(40) }), branches: vec![
             BranchState { name: MAIN.to_owned(), kind: RefKind::Branch, upstream: Some(Divergence { name: ORIGIN_MAIN.to_owned(), ahead: 1, behind: 0 }), base: None },
             BranchState { name: FEATURE.to_owned(), kind: RefKind::Branch, upstream: None, base: Some(BaseState::Unmerged { ahead: 2 }) },
