@@ -12,15 +12,16 @@ export interface TargetSession {
 }
 
 /** The sessions working in `project`, its worktrees' included, most recent
- * first. The open session leads when it works there but the list has not
- * caught up with it yet. */
+ * first after the open session, which leads whether the list holds it yet
+ * or not, so a menu that shows only the first few always offers it. */
 export function projectSessions(project: Project | undefined, open: TargetSession | null): TargetSession[] {
   const listed = project
     ? [...project.sessions, ...(project.worktrees ?? []).flatMap((tree) => tree.sessions)]
         .sort((a, b) => b.updated_at - a.updated_at)
         .map(({ id, title }) => ({ id, title: title || UNTITLED }))
     : []
-  return open === null || listed.some((session) => session.id === open.id) ? listed : [open, ...listed]
+  const leading = listed.find((session) => session.id === open?.id) ?? open
+  return leading === null ? listed : [leading, ...listed.filter((session) => session !== leading)]
 }
 
 /** Where a browser tab adds what it grabs: the session chosen for it, else

@@ -6,13 +6,13 @@ import { createRoot, type Root } from "react-dom/client"
 import { tabId } from "@/center/model"
 import { contextAttachment } from "@/composer/draft"
 import { SELF_NODE, type NodeId } from "@/lib/node"
-import type { Project } from "@/projects/api"
+import type { Project, ProjectSession } from "@/projects/api"
 import { appRouter } from "@/router"
-import { createAppStore, StoreContext, useApp, type AppStore } from "@/store"
+import { createAppStore, StoreContext, useApp, type AppState, type AppStore } from "@/store"
 import type { BrowserTab } from "./page"
 import { BROWSER_MENU, BrowserMenu, type MenuAction } from "./menu"
 import type { ViewerKind } from "./schema"
-import { useSendTarget } from "./send-to"
+import { MAX_LISTED, useSendTarget } from "./send-to"
 import { attachmentsWaiting } from "./target"
 
 const ROOT = "/work/app"
@@ -23,6 +23,11 @@ const PROJECT: Project = { id: "app", root: ROOT, name: "app", worktrees: null, 
 const TAB: BrowserTab = { kind: "browser", node: SELF_NODE, project: PROJECT.id, page: "page-1" }
 const ID = tabId(TAB)
 const WAITING = 2
+const NESTED_ROOT = `${ROOT}/nested`
+const NESTED: ProjectSession = { id: "nested", title: "Started in a nested repository", cwd: NESTED_ROOT, updated_at: 0 }
+const NESTED_PROJECT: Project = { id: "nested", root: NESTED_ROOT, name: "nested", worktrees: null, sessions: [NESTED] }
+const CROWD: ProjectSession[] = Array.from({ length: MAX_LISTED + 1 }, (_, index) => ({ id: `earlier-${index}`, title: `Earlier work ${index}`, cwd: ROOT, updated_at: index }))
+const CROWDED: Project = { ...PROJECT, sessions: CROWD }
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -57,7 +62,7 @@ function Harness() {
   )
 }
 
-async function mount() {
+async function mount(open: ProjectSession = OPEN, projects: Project[] = [PROJECT]) {
   const store: AppStore = createAppStore({
     fetch: () => new Promise<Response>(() => undefined),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -68,9 +73,9 @@ async function mount() {
     setTimeout: () => () => undefined,
   })
   const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _instance?: string) => undefined)
-  store.setState({ projectTree: [PROJECT], newSession })
+  store.setState({ projectTree: projects, newSession, sessions: { [open.id]: { cwd: open.cwd, title: open.title } } } as unknown as Partial<AppState>)
   store.getState().openCenterTab(TAB)
-  const router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${OPEN.id}`] }))
+  const router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${open.id}`] }))
   await router.load()
   const container = document.createElement("div")
   document.body.append(container)
@@ -148,6 +153,18 @@ test("the menu lists the sessions the event stream told the project gained", asy
 
   await choose(LATER.title)
   expect(store.getState().center.tabs[ID]).toEqual({ ...TAB, target: LATER.id })
+})
+
+test.each<[string, ProjectSession, Project[] | null]>([
+  ["started in a repository nested in the tab's project, once that repository is listed apart", NESTED, [CROWDED, NESTED_PROJECT]],
+  ["older than every session the menu has room for", CROWD[0]!, null],
+])("the menu offers the open chat %s", async (_, open, heard) => {
+  const { store, target } = await mount(open, [CROWDED])
+  if (heard !== null) act(() => store.getState().hearProjects(SELF_NODE, heard))
+
+  expect(target()).toBe(open.id)
+  await choose(open.title)
+  expect(store.getState().center.tabs[ID]).toEqual({ ...TAB, target: open.id })
 })
 
 test("New session starts a chat in the project and follows it", async () => {

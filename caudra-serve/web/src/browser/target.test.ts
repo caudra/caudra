@@ -28,9 +28,11 @@ test("a project's sessions and its worktrees' come most recent first", () => {
   expect(projectSessions(undefined, null)).toEqual([])
 })
 
-test("the open session leads until the project lists it", () => {
-  expect(projectSessions(WITH_TREE, OPEN)[0]).toEqual(OPEN)
-  expect(projectSessions(WITH_TREE, { id: "old", title: "Renamed" })).toEqual(SESSIONS)
+test.each<[string, TargetSession, TargetSession[]]>([
+  ["before the project lists it", OPEN, [OPEN, ...SESSIONS]],
+  ["under its listed title once the project lists it", { id: "old", title: "Renamed" }, [{ id: "old", title: OLD.title }, { id: "new", title: UNTITLED }, { id: "tree", title: TREE.title }]],
+])("the open session leads %s", (_, open, expected) => {
+  expect(projectSessions(WITH_TREE, open)).toEqual(expected)
 })
 
 test.each([
