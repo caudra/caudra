@@ -45,6 +45,12 @@ const DEFINITIONS: ReadonlyMap<string, ReadonlyMap<string, Rule>> = new Map([
   ["python", new Map(rules(always, "FunctionDefinition", "ClassDefinition"))],
   ["css", new Map(rules(always, "RuleSet", "MediaStatement", "SupportsStatement", "KeyframesStatement"))],
   ["json", new Map(rules(always, "Property"))],
+  ["cpp", new Map(rules(always, "FunctionDefinition", "NamespaceDefinition", "ClassSpecifier", "StructSpecifier", "UnionSpecifier", "EnumSpecifier"))],
+  ["go", new Map(rules(always, "FunctionDecl", "MethodDecl", "TypeSpec"))],
+  ["java", new Map(rules(always, "ClassDeclaration", "InterfaceDeclaration", "EnumDeclaration", "RecordDeclaration", "AnnotationTypeDeclaration",
+    "MethodDeclaration", "ConstructorDeclaration", "CompactConstructorDeclaration"))],
+  ["php", new Map(rules(always, "ClassDeclaration", "InterfaceDeclaration", "TraitDeclaration", "EnumDeclaration", "NamespaceDefinition",
+    "FunctionDefinition", "MethodDeclaration"))],
 ])
 
 /** The scopes that overlap positions `from` to `to`, in document order. A scope must span more

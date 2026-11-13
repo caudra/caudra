@@ -8,6 +8,7 @@ import { python } from "@codemirror/lang-python"
 import { rust } from "@codemirror/lang-rust"
 import { EditorState, type Extension } from "@codemirror/state"
 
+import { language as languageFor } from "./language"
 import { foldedAway, maxStickyLines, scopes, stickyLayout, type Placement, type Scope } from "./sticky-scroll"
 
 const PARSE_TIMEOUT_MS = 5_000
@@ -19,6 +20,12 @@ function parsed(doc: string, language: Extension): EditorState {
   const state = EditorState.create({ doc, extensions: language })
   ensureSyntaxTree(state, state.doc.length, PARSE_TIMEOUT_MS)
   return state
+}
+
+async function loaded(path: string): Promise<Extension> {
+  const support = await languageFor(path)
+  if (!support) throw new Error(`no language for ${path}`)
+  return support
 }
 
 function lineRange(state: EditorState, first: number, last: number): [number, number] {
@@ -44,6 +51,22 @@ test.each<[string, string, Extension, Scope[]]>([
     [{ line: 1, end: 9, depth: 0 }, { line: 3, end: 6, depth: 1 }, { line: 5, end: 6, depth: 2 }, { line: 7, end: 9, depth: 1 }]],
   ["a definition on its parent's line, whose children move up", "mod a { impl B {\n    fn f() {\n        x();\n    }\n} }\n", rust(),
     [{ line: 1, end: 4, depth: 0 }, { line: 2, end: 3, depth: 1 }]],
+  ["a cuda namespace, templated class and kernel, leaving out a one-line struct",
+    "namespace ns {\ntemplate <typename T>\nclass Grid {\n  void fill(T v) {\n    run(v);\n  }\n};\nstruct Flat { int x; };\n__global__ void kernel(float* x,\n                       int n)\n{\n  x[0] = n;\n}\n}\n",
+    await loaded("kernel.cu"),
+    [{ line: 1, end: 13, depth: 0 }, { line: 3, end: 6, depth: 1 }, { line: 4, end: 5, depth: 2 }, { line: 9, end: 12, depth: 1 }]],
+  ["a go struct and a method, but not its function literal",
+    "package main\ntype Point struct {\n\tX int\n}\nfunc (p Point) Run() {\n\tgo func() {\n\t\twork()\n\t}()\n}\n",
+    await loaded("main.go"),
+    [{ line: 2, end: 3, depth: 0 }, { line: 5, end: 8, depth: 0 }]],
+  ["a java enum and method in a class, but not a lambda",
+    "class Shape {\n  enum Kind {\n    ROUND,\n  }\n  void draw() {\n    Runnable r = () -> {\n      paint();\n    };\n  }\n}\n",
+    await loaded("Shape.java"),
+    [{ line: 1, end: 9, depth: 0 }, { line: 2, end: 3, depth: 1 }, { line: 5, end: 8, depth: 1 }]],
+  ["a php class method and a function",
+    "<?php\nclass Shape {\n  function area() {\n    return 1;\n  }\n}\nfunction draw() {\n  return 2;\n}\n",
+    await loaded("index.php"),
+    [{ line: 2, end: 5, depth: 0 }, { line: 3, end: 4, depth: 1 }, { line: 7, end: 8, depth: 0 }]],
   ["plain text", "fn f() {\n    x();\n}\n", [], []],
 ])("scopes of %s", (_, doc, language, expected) => {
   const state = parsed(doc, language)
