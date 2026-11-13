@@ -1459,7 +1459,7 @@ mod tests {
     use caudra_agent::StoredSession;
     use caudra_agent::tools::ToolAudience;
     use caudra_agent::{
-        AgentConfig, AgentInput, PromptAdmission, QueueItemId, SubagentHistoryStore,
+        AgentConfig, AgentInput, McpPromptRef, PromptAdmission, QueueItemId, SubagentHistoryStore,
     };
     use caudra_providers::model::Model;
     use caudra_providers::provider::provider_for_slug;
@@ -1528,6 +1528,8 @@ mod tests {
     const HOSTED_PLAN: &str = "/projects/feature/plan.md";
     const UNRESOLVED_PLAN: &str = "/elsewhere/plan.md";
     const PLAN_REFERENCE: &str = "plan-test";
+    const MCP_PROMPT: &str = "github:review";
+    const MCP_ARGUMENT: &str = "focus";
 
     /// How a session command or queue request reaches a remote controller.
     enum Row {
@@ -1772,7 +1774,7 @@ mod tests {
             preamble: Vec::new(),
             thinking: ThinkingConfig::Off,
             fast: false,
-            prompt: None,
+            prompt: prompt.prompt.map(Box::new),
             resume: false,
         }
     }
@@ -3068,6 +3070,54 @@ mod tests {
                     message: format!("{UNRESOLVED_PLAN} {PLAN_NOT_ON_HOST}"),
                 })
             );
+        });
+    }
+
+    fn mcp_prompt() -> McpPromptRef {
+        McpPromptRef {
+            qualified_name: MCP_PROMPT.into(),
+            arguments: [(MCP_ARGUMENT.into(), PROMPT.into())].into(),
+        }
+    }
+
+    fn mcp_prompted() -> WireOperation {
+        WireOperation::QueueSubmit {
+            prompt: WirePrompt {
+                text: PROMPT.into(),
+                prompt: Some(mcp_prompt()),
+                ..WirePrompt::default()
+            },
+            admission: PromptAdmission::Queue,
+            plan_choice: None,
+        }
+    }
+
+    /// R-6PREAMBLE: the host's own MCP servers expand an MCP prompt a controller picks, so
+    /// only a link whose policy lets it run shell commands names one, and the session gets it.
+    #[test]
+    fn an_mcp_prompt_needs_a_link_that_may_run_shell_commands() {
+        smol::block_on(async {
+            let capped = refused(&Host::linked(true), mcp_prompted()).await;
+            let mut carried = None;
+            requested(&Host::new(), mcp_prompted(), |request| {
+                if let SessionRequest::Command(SessionCommand::Queue(QueueRequest::Submit {
+                    prompt: QueuePrompt::Prepared(input),
+                    ..
+                })) = request
+                {
+                    carried = input.prompt;
+                }
+            })
+            .await
+            .ok();
+
+            assert_eq!(
+                capped,
+                Err(WireControlError::Refused {
+                    message: format!("{RUN_MCP_PROMPT} {RUNS_CODE}"),
+                })
+            );
+            assert_eq!(carried.as_deref(), Some(&mcp_prompt()));
         });
     }
 

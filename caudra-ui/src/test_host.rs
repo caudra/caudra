@@ -95,7 +95,12 @@ const SETTINGS: &str = "R-6RESTORE: the host builds a joined session's prompt fr
     settings and profiles, which a tab's reload never reaches";
 #[cfg(unix)]
 const CONTROLLER: &str = "R-6RESTORE: other controllers reach a joined tab's session on the \
-    host, which labels each by its link, never through the tab's loop as these rows drive them";
+    host, which labels each by its link, never through the tab's loop as these rows drive them. \
+    The prepared-prompt rows stay for that label and the mode, level and speed the host resolves \
+    itself (S4): R-6PREAMBLE's native pins \
+    a_joined_tabs_prepared_prompt_keeps_its_preamble_and_mcp_prompt and \
+    a_capped_link_refuses_a_joined_tabs_mcp_prompt_but_not_its_preamble cover the preamble and \
+    the MCP prompt on the joined path";
 #[cfg(unix)]
 const TAKEOVER: &str = "R-6TAKEOVER: a joined tab's session already runs on the server, so it \
     has nothing to move or release";
@@ -164,7 +169,9 @@ const RELOADED: &[&str] = &[
 const CONTROLLED: &[&str] = &[
     "event_loop::control::tests::a_tabs_esc_never_issues_its_next_run_to_other_controllers",
     "event_loop::control::tests::controlled_compact_admission_preserves_owner_queue_identity",
+    "event_loop::control::tests::one_shot_prepared_queue_edit_preserves_admission_and_replaces_all_content",
     "event_loop::control::tests::pending_external_prompt_is_admitted_before_native_submission",
+    "event_loop::control::tests::prepared_queue_submit_preserves_the_full_input",
     "event_loop::control::tests::queue_controls_edit_move_hold_and_remove_with_attribution",
     "event_loop::control::tests::withdrawal_uses_controller_identity_not_display_label",
     "event_loop::tests::a_prompt_another_controller_queues_names_it_once::test_case_1_a_named_controller",

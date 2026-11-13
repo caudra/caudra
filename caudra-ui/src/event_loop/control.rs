@@ -1819,7 +1819,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[cfg(unix)]
-    use caudra_acp::native::{HOLD_TRANSITION, PLAN_NOT_ON_HOST, VACATE_WORKTREE};
+    use caudra_acp::AcpHost;
+    #[cfg(unix)]
+    use caudra_acp::native::{HOLD_TRANSITION, PLAN_NOT_ON_HOST, RUN_MCP_PROMPT, VACATE_WORKTREE};
     #[cfg(unix)]
     use caudra_agent::agent::aside::AsideChange;
     use caudra_agent::background::{BackgroundTasks, MAX_REQUEST_BYTES};
@@ -4826,6 +4828,115 @@ mod tests {
         assert_eq!(env::current_dir().unwrap(), process);
         assert_eq!(app.state.session.cwd, tab);
         event_loop.sessions.remove(0).handles.cancel();
+        drop(host);
+    }
+
+    /// A tab joined to a session its host owns, over a link that may run shell commands
+    /// unless `capped_link`, whose runtime takes up nothing queued.
+    #[cfg(unix)]
+    fn joined_paused_runtime(capped_link: bool) -> (SessionRuntime, SpawnCtx, Arc<AcpHost>) {
+        let mut host = None;
+        let (runtime, ctx) = idle_runtime_configured(|ctx| {
+            let serving = serving_host(ctx.storage.clone(), test_model());
+            let policy = capped_link.then(|| capped(PermissionMode::Ask));
+            ctx.opener = joined_opener_on(&serving, policy);
+            host = Some(serving);
+        });
+        runtime.handles.allow_next_turn(false);
+        runtime_queue(&runtime.handles).sender().set_paused(true);
+        (runtime, ctx, host.unwrap())
+    }
+
+    /// A prepared prompt for `runtime`, with what a `!` command put before it and, when
+    /// `with_mcp_prompt`, an MCP prompt the tab picked.
+    #[cfg(unix)]
+    fn prepared_with_preamble(runtime: &SessionRuntime, with_mcp_prompt: bool) -> AgentInput {
+        let mut input = runtime
+            .app
+            .build_agent_input(&queued_message(REMOTE_PROMPT));
+        input.preamble.push(Message::user(INPUT_PREAMBLE.into()));
+        input.prompt = with_mcp_prompt.then(|| {
+            Box::new(McpPromptRef {
+                qualified_name: MCP_PROMPT.into(),
+                arguments: [(INPUT_TEXT.into(), REMOTE_PROMPT.into())].into(),
+            })
+        });
+        input
+    }
+
+    #[cfg(unix)]
+    fn submit_prepared(
+        runtime: &mut SessionRuntime,
+        ctx: &SpawnCtx,
+        input: AgentInput,
+        admission: PromptAdmission,
+    ) -> Result<QueueAdmission, ControlError> {
+        runtime.control(
+            |reply| {
+                SessionCommand::Queue(QueueRequest::Submit {
+                    prompt: QueuePrompt::Prepared(Box::new(input)),
+                    admission,
+                    controller: None,
+                    plan_choice: None,
+                    reply,
+                })
+            },
+            ctx,
+        )
+    }
+
+    /// R-6PREAMBLE: a joined tab's prepared prompt reaches its host with what a `!` command
+    /// put before it and the MCP prompt it picked, whichever way it was admitted.
+    #[cfg(unix)]
+    #[test_case(PromptAdmission::Queue; "queued")]
+    #[test_case(PromptAdmission::Steer; "steered")]
+    #[test_case(PromptAdmission::Interrupt; "replacement")]
+    fn a_joined_tabs_prepared_prompt_keeps_its_preamble_and_mcp_prompt(admission: PromptAdmission) {
+        let (mut runtime, ctx, host) = joined_paused_runtime(false);
+        let input = prepared_with_preamble(&runtime, true);
+        let expected = input.clone();
+
+        submit_prepared(&mut runtime, &ctx, input, admission).unwrap();
+
+        let queued = queued_messages(&runtime);
+        let [(_, input, _)] = queued.as_slice() else {
+            panic!("{EXPECTED_MESSAGE}");
+        };
+        assert_eq!(
+            serde_json::to_value(&input.preamble).unwrap(),
+            serde_json::to_value(&expected.preamble).unwrap()
+        );
+        assert_eq!(input.prompt, expected.prompt);
+        runtime.handles.cancel();
+        drop(host);
+    }
+
+    /// R-6PREAMBLE: a link whose policy keeps it from running shell commands refuses a joined
+    /// tab's prompt that names an MCP prompt, which the host's servers would expand, and
+    /// queues one that carries only a preamble.
+    #[cfg(unix)]
+    #[test]
+    fn a_capped_link_refuses_a_joined_tabs_mcp_prompt_but_not_its_preamble() {
+        let (mut runtime, ctx, host) = joined_paused_runtime(true);
+        let picked = prepared_with_preamble(&runtime, true);
+        let preambled = prepared_with_preamble(&runtime, false);
+
+        let refused = submit_prepared(&mut runtime, &ctx, picked, PromptAdmission::Queue);
+        let refused_queue = queued_messages(&runtime).len();
+        submit_prepared(&mut runtime, &ctx, preambled, PromptAdmission::Queue).unwrap();
+
+        assert!(
+            matches!(&refused, Err(ControlError::Failed(reason)) if reason.starts_with(RUN_MCP_PROMPT)),
+            "{refused:?}"
+        );
+        assert_eq!(refused_queue, 0);
+        let queued = queued_messages(&runtime);
+        let [(_, input, _)] = queued.as_slice() else {
+            panic!("{EXPECTED_MESSAGE}");
+        };
+        assert_eq!(input.preamble.len(), 1);
+        assert!(input.prompt.is_none());
+        runtime.handles.cancel();
         drop(host);
     }
 
