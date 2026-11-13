@@ -265,10 +265,11 @@ mod tests {
     const STORED_KEY: &str = "stored-decision-key";
     const UNSET_VARIABLE: &str = "TEST_CAUDRA_DECISION_LIST_UNSET_KEY";
     const EXPECTED_LIST: &str = "\
-NAME      PROTOCOL  MODEL       HOST             KEY    ACTIVE
-openai    openai    gpt-6-luna  api.openai.com   none
-tunnel    openai    decision-1  100.64.0.2:8080  saved  active
-typesafe  typesafe  jev-latest  (invalid)        none
+NAME      PROTOCOL  MODEL              HOST                               KEY    ACTIVE
+google    google    gemini-decision-1  generativelanguage.googleapis.com  none
+openai    openai    gpt-6-luna         api.openai.com                     none
+tunnel    openai    decision-1         100.64.0.2:8080                    saved  active
+typesafe  typesafe  jev-latest         (invalid)                          none
 ";
 
     fn providers() -> ProvidersConfig {

@@ -294,6 +294,7 @@ pub(super) fn decisions(models: Vec<wire::DecisionModel>) -> &'static [DecisionM
                 let protocol = match value.protocol.as_str() {
                     "typesafe" => DecisionProtocol::TypeSafe,
                     "openai" => DecisionProtocol::OpenAI,
+                    "google" => DecisionProtocol::Google,
                     protocol => {
                         warn!(
                             protocol,

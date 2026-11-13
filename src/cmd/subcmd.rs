@@ -769,10 +769,12 @@ fn prompt_decision_key(
 }
 
 fn decision_protocol(input: &str) -> Option<DecisionProtocol> {
-    match input.trim() {
-        "1" => Some(DecisionProtocol::TypeSafe),
-        "2" => Some(DecisionProtocol::OpenAI),
-        input => DecisionProtocol::ALL
+    let input = input.trim();
+    match input.parse::<usize>() {
+        Ok(number) => number
+            .checked_sub(1)
+            .and_then(|index| DecisionProtocol::ALL.get(index).cloned()),
+        Err(_) => DecisionProtocol::ALL
             .into_iter()
             .find(|protocol| protocol.as_str() == input),
     }
@@ -800,7 +802,10 @@ fn prompt_custom_decision() -> Result<(String, DecisionEndpointDef)> {
         );
     }
     let protocol = loop {
-        match decision_protocol(&prompt_line("  Select [1-2]: ")?) {
+        match decision_protocol(&prompt_line(&format!(
+            "  Select [1-{}]: ",
+            DecisionProtocol::ALL.len()
+        ))?) {
             Some(protocol) => break protocol,
             None => println!("  invalid protocol selection"),
         }
@@ -2143,6 +2148,7 @@ mod auth_tests {
 
     const OPENAI: &str = "openai";
     const TYPESAFE: &str = "typesafe";
+    const GOOGLE: &str = "google";
     const TUNNEL: &str = "tunnel";
     const TUNNEL_BASE_URL: &str = "http://100.64.0.2:8080/v1";
     const TUNNEL_MODEL: &str = "decision-1";
@@ -2285,17 +2291,20 @@ mod auth_tests {
         let entries = decision_entries(&providers);
 
         let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
-        assert_eq!(names, [TYPESAFE, OPENAI, TUNNEL]);
+        assert_eq!(names, [TYPESAFE, OPENAI, GOOGLE, TUNNEL]);
         assert_eq!(entries[0].def, typesafe);
         assert_eq!(entries[0].label, DECISION_PRESETS[0].display_name);
         assert_eq!(entries[1].def, DECISION_PRESETS[1].def());
-        assert_eq!(entries[2].label, TUNNEL_LABEL);
+        assert_eq!(entries[3].label, TUNNEL_LABEL);
     }
 
     #[test_case("1", Some(DecisionProtocol::TypeSafe) ; "first")]
     #[test_case(" 2 ", Some(DecisionProtocol::OpenAI) ; "second")]
     #[test_case("openai", Some(DecisionProtocol::OpenAI) ; "by_name")]
-    #[test_case("3", None ; "out_of_range")]
+    #[test_case("3", Some(DecisionProtocol::Google) ; "third")]
+    #[test_case("google", Some(DecisionProtocol::Google) ; "google_by_name")]
+    #[test_case("4", None ; "out_of_range")]
+    #[test_case("0", None ; "zero")]
     fn decision_protocol_selection(input: &str, expected: Option<DecisionProtocol>) {
         assert_eq!(decision_protocol(input), expected);
     }
