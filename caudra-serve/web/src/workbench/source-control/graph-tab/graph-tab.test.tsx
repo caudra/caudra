@@ -10,7 +10,8 @@ import { SELF_NODE } from "@/lib/node"
 import { appRouter } from "@/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "../../editors"
-import type { CommitDetail, GitGraph, GitStatus } from "../../schema"
+import type { CommitDetail, GitGraph, GitStatus, GraphQuery } from "../../schema"
+import { GRAPH_SOURCE_KEY } from "../graph/graph-source"
 import { mountSourceControl, unmountAll } from "../testing"
 import { NOT_CLONED } from "./detail"
 import GraphTab, { GRAPH_SPLIT } from "."
@@ -91,13 +92,13 @@ function onlineStore(): AppStore {
 
 const FIVE_MINUTES = 5 * 60
 
-async function mount(commit?: string, graph = GRAPH, fetchedAt: number | null = null) {
+async function mount(commit?: string, graph: GitGraph | ((query: GraphQuery) => GitGraph) = GRAPH, fetchedAt: number | null = null) {
   const store = onlineStore()
   store.getState().openGraph(WORKTREE, commit)
   const client = {
     worktreeId: WORKTREE.worktree,
     refs: async () => ({ branches: [], remotes: [], tags: [], current: "main", upstream: null, remote_names: [], branch_states: { default: null, branches: [] }, fetched_at: fetchedAt }),
-    graph: mock(async () => graph),
+    graph: mock(async (query: GraphQuery) => typeof graph === "function" ? graph(query) : graph),
     commitDetail: mock(async (id: string) => detailOf(id)),
     range: mock(async (_base: string, _head: string) => ({ files: detailOf(C1).files, truncated: false })),
   }
@@ -380,4 +381,26 @@ test("a Git operation the tab starts holds the Source Control panel of the same 
   await act(async () => fetched.resolve(COMMAND_OUTPUT))
   expect(running()).toHaveLength(0)
   expect(stage().disabled).toBe(false)
+})
+
+const REMOTE_WORK = "a0a0a0a0"
+const EVERY_BRANCH: GitGraph = {
+  ...GRAPH,
+  commits: [{ ...COMMIT, id: REMOTE_WORK, summary: "Remote work", author: "Ada", parents: [C3], remote_only: true }, ...GRAPH.commits],
+  layout: { ...GRAPH.layout, rows: [{ id: REMOTE_WORK, kind: "node", column: 0, color: "remote", input: [], output: [{ id: C3, color: "remote" }] }, ...GRAPH.layout.rows] },
+}
+
+test.each<[string, GraphQuery]>([
+  ["local branches", { source: "local" }],
+  ["every branch but a hidden remote's", { source: "all", hide_remotes: ["origin"] }],
+])("a commit the %s leave out shows under every branch, and the chosen filter stays stored", async (_, chosen) => {
+  const stored = JSON.stringify([[KEY, chosen]])
+  localStorage.setItem(GRAPH_SOURCE_KEY, stored)
+  const { client } = await mount(REMOTE_WORK, query => query.source === "all" && !query.hide_remotes?.length ? EVERY_BRANCH : GRAPH)
+  await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)))
+
+  expect(client.graph.mock.calls[0]![0]).toMatchObject(chosen)
+  expect(client.graph.mock.calls.at(-1)![0]).toMatchObject({ source: "all" })
+  expect(selectedRow()).toBe("Remote work")
+  expect(localStorage.getItem(GRAPH_SOURCE_KEY)).toBe(stored)
 })

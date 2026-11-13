@@ -17,6 +17,7 @@ import { WorkbenchDialog, type ActionDialog } from "../../dialogs"
 import type { HostedWorkbench } from "../../editors"
 import { HostedTab } from "../../hosted-tab"
 import { useOpenInTab, type OpenIntent } from "../../open"
+import type { GraphSource } from "../../schema"
 import { worktreeRefOf } from "../../use-worktree"
 import { useCommitDetail } from "../commit-detail"
 import { syncState } from "../model"
@@ -58,7 +59,10 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const refs = useRefs(client, workbench.batch, git.generation)
   const requests = useGraphRequests(worktree, workbench.batch.moved)
   const states = useMemo(() => refStates(refs, requests), [refs, requests])
-  const [source, setSource] = useGraphSource(worktreeRef, refs)
+  const [chosen, choose] = useGraphSource(worktreeRef, refs)
+  const [seeking, setSeeking] = useState(false)
+  const source = seeking ? ALL_SOURCE : chosen
+  const setSource = (next: GraphSource) => { setSeeking(false); choose(next) }
   const graph = useGraph(client, source, `${workbench.batch.moved}:${git.generation}`)
   const graphs = useMemo(() => graph.items.map(itemGraph), [graph.items])
   const graphWidth = useMemo(() => graphs.reduce((widest, row) => Math.max(widest, row.width), 0), [graphs])
@@ -108,7 +112,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
     if (pending === null) return
     const index = keys.indexOf(pending)
     if (index >= 0) { select(index, "center"); setPending(null) }
-    else if (exhausted) { if (source.source === "all") setPending(null); else setSource(ALL_SOURCE) }
+    else if (exhausted) { if (source.source === "all" && !source.hide_remotes?.length) setPending(null); else setSeeking(true) }
   })
   useEffect(() => {
     if (!jump || matches.length === 0) return
