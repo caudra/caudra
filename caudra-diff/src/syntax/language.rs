@@ -317,6 +317,15 @@ impl Grammar {
         grammar.rules().is_some().then_some(grammar)
     }
 
+    /// The registry language whose tags query fits this grammar's trees.
+    pub(super) fn language(self) -> Option<Language> {
+        match self {
+            Self::Tsx => Some(Language::TypeScript),
+            Self::Astro => None,
+            Self::Language(language) => Some(language),
+        }
+    }
+
     pub(super) fn parser(self) -> ParserLanguage {
         match self {
             Self::Tsx | Self::Language(Language::JavaScript) => {

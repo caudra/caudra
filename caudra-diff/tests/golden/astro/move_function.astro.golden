@@ -1,0 +1,20 @@
+=== before
+---
+<~function title(page) {
+  return page.data.title.trim();
+}
+~>function slug(page) {
+  return page.id.split("/").pop();
+}
+---
+<a href={slug(page)}>{title(page)}</a>
+=== after
+---
+function slug(page) {
+  return page.id.split("/").pop();
+}
+<~function title(page) {
+  return page.data.title.trim();
+}
+~>---
+<a href={slug(page)}>{title(page)}</a>

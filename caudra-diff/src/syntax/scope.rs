@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -8,6 +8,7 @@ use tree_sitter::{
 };
 use workcell_source_languages::{CaptureRole, Language, SymbolKind};
 
+use super::inject::Side;
 use super::language::Grammar;
 use crate::{DiffHunk, DiffLine};
 
@@ -28,8 +29,8 @@ type QueryKey = (Grammar, Language);
 #[derive(Debug)]
 pub(crate) struct Parsed {
     pub grammar: Grammar,
-    pub before: ParsedTree,
-    pub after: ParsedTree,
+    pub before: Side,
+    pub after: Side,
 }
 
 /// Where a hunk's first change sits: its 0-indexed row, and the first row the
@@ -41,40 +42,73 @@ struct Anchor {
 }
 
 impl Parsed {
-    /// Names each hunk's enclosing definition, with one tags-query pass per
-    /// side over only the top-level items the hunks touch.
+    /// Names each hunk's enclosing definition in the file's own code or the
+    /// code embedded in it, with one tags-query pass per tree over only the
+    /// top-level items the hunks touch.
     pub(crate) fn annotate(&self, path: &Path, before: &str, after: &str, hunks: &mut [DiffHunk]) {
-        let Some(query) =
-            Language::from_path(path).and_then(|language| query(self.grammar, language))
-        else {
-            return;
-        };
+        let root_query =
+            Language::from_path(path).and_then(|language| query(self.grammar, language));
         let anchors: Vec<Option<Anchor>> = hunks.iter().map(anchor).collect();
-        for (is_after, tree, source) in [(false, &self.before, before), (true, &self.after, after)]
+        for (is_after, side, source) in [(false, &self.before, before), (true, &self.after, after)]
         {
-            let targets: Vec<(usize, Node<'_>, usize)> = anchors
-                .iter()
-                .enumerate()
-                .filter_map(|(index, anchor)| {
-                    let anchor = anchor.as_ref().filter(|anchor| anchor.after == is_after)?;
-                    let point = Point::new(anchor.row, 0);
-                    let node = tree.root_node().descendant_for_point_range(point, point)?;
-                    Some((index, node, anchor.first_shown))
-                })
-                .collect();
-            let Some(range) = targets
-                .iter()
-                .map(|&(_, node, _)| top_level(node))
-                .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
-            else {
-                continue;
-            };
-            let definitions = definitions(query, tree, source, range);
-            for (index, node, first_shown) in targets {
-                hunks[index].scope = enclosing(node, &definitions, first_shown)
-                    .map(|definition| header(source, definition));
+            let mut groups: BTreeMap<Option<usize>, Vec<(usize, &Anchor)>> = BTreeMap::new();
+            for (index, anchor) in anchors.iter().enumerate() {
+                if let Some(anchor) = anchor.as_ref().filter(|anchor| anchor.after == is_after) {
+                    groups
+                        .entry(side.owner(anchor.row))
+                        .or_default()
+                        .push((index, anchor));
+                }
+            }
+            for (owner, members) in groups {
+                let (tree, query, start) = match owner {
+                    None => (&side.root, root_query, Point::default()),
+                    Some(index) => {
+                        let injection = &side.injections[index];
+                        let query = injection
+                            .grammar
+                            .language()
+                            .and_then(|language| query(injection.grammar, language));
+                        (&injection.tree, query, injection.start)
+                    }
+                };
+                if let Some(query) = query {
+                    name_scopes(query, tree, source, start, &members, hunks);
+                }
             }
         }
+    }
+}
+
+/// Names the scope of each member hunk whose change sits in `tree`, which
+/// starts at `start`.
+fn name_scopes(
+    query: &Query,
+    tree: &ParsedTree,
+    source: &str,
+    start: Point,
+    members: &[(usize, &Anchor)],
+    hunks: &mut [DiffHunk],
+) {
+    let targets: Vec<(usize, Node<'_>, usize)> = members
+        .iter()
+        .filter_map(|&(index, anchor)| {
+            let point = Point::new(anchor.row, 0).max(start);
+            let node = tree.root_node().descendant_for_point_range(point, point)?;
+            Some((index, node, anchor.first_shown))
+        })
+        .collect();
+    let Some(range) = targets
+        .iter()
+        .map(|&(_, node, _)| top_level(node))
+        .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
+    else {
+        return;
+    };
+    let definitions = definitions(query, tree, source, range);
+    for (index, node, first_shown) in targets {
+        hunks[index].scope =
+            enclosing(node, &definitions, first_shown).map(|definition| header(source, definition));
     }
 }
 
@@ -230,6 +264,10 @@ mod tests {
     #[test_case("a.py", format!("class Shape:\n{}    def area(self):\n        return old()\n", filler("    ", "size = 1")), Some("class Shape:"); "visible method header yields its class")]
     #[test_case("a.rs", "fn visible() {\n    old();\n}\n".to_owned(), None; "header in context")]
     #[test_case("a.txt", format!("fn f() {{\n{}    old();\n}}\n", filler("    ", "keep();")), None; "path without a grammar")]
+    #[test_case("a.astro", format!("---\nfunction total(items) {{\n{}  return oldTotal();\n}}\n---\n<p>{{total(items)}}</p>\n", filler("  ", "keep();")), Some("function total(items) {"); "astro frontmatter function")]
+    #[test_case("a.astro", format!("<script>\nclass Menu {{\n  open() {{\n{}    oldMenu();\n  }}\n}}\n</script>\n", filler("    ", "keep();")), Some("open() {"); "astro script method")]
+    #[test_case("a.html", format!("<script>\nclass Menu {{\n  open() {{\n{}    oldMenu();\n  }}\n}}\n</script>\n", filler("    ", "keep();")), Some("open() {"); "html script method")]
+    #[test_case("a.astro", format!("---\nfunction total() {{}}\n---\n<main>\n{}  <p>old</p>\n</main>\n", filler("  ", "<p>keep</p>")), None; "astro template")]
     fn names_the_enclosing_definition(path: &str, before: String, expected: Option<&str>) {
         assert_eq!(
             scopes(path, &before),

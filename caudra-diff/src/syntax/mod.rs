@@ -16,6 +16,7 @@ use crate::{Diff, Engine, FallbackReason};
 mod align;
 mod budget;
 mod classify;
+mod inject;
 pub(crate) mod language;
 mod matching;
 mod moves;
@@ -103,6 +104,7 @@ mod tests {
     const MIXED_MOVE: &str = "an inline move must not turn the whole line into a move band";
     const REFINEMENT: &str = "unchanged lines inside an edited literal must stay unchanged";
     const ATOM_LINES: usize = 240;
+    const RUST: Grammar = Grammar::Language(Language::Rust);
     const RECOVERY: &str = "an inserted sibling must not steal an edited container's match";
 
     fn syntax(grammar: Grammar, before: &str, after: &str) -> Diff {
@@ -138,6 +140,11 @@ mod tests {
     #[test_case(Grammar::Astro, "<a href=\"/docs\" title=\"old\">Docs</a>\n", "<a href=\"/docs\" title=\"new\">Docs</a>\n", &["old"], &["new"]; "astro attribute")]
     #[test_case(Grammar::Astro, "---\nconst title = \"old\";\n---\n<h1>{title}</h1>\n", "---\nconst title = \"new\";\n---\n<h1>{title}</h1>\n", &["old"], &["new"]; "astro frontmatter word")]
     #[test_case(Grammar::Astro, "<h1>{format(title)}</h1>\n", "<h1>{shout(title)}</h1>\n", &["format"], &["shout"]; "astro expression word")]
+    #[test_case(Grammar::Astro, "---\nconst count = items.length;\n---\n", "---\nconst count = items.size;\n---\n", &["length"], &["size"]; "astro frontmatter member")]
+    #[test_case(Grammar::Astro, "<p>{items.length}</p>\n", "<p>{items.size}</p>\n", &["length"], &["size"]; "astro expression member")]
+    #[test_case(Grammar::Astro, "<a href={site.base}>Home</a>\n", "<a href={site.root}>Home</a>\n", &["base"], &["root"]; "astro attribute member")]
+    #[test_case(Grammar::Language(Language::Html), "<script>\nconst count = items.length;\n</script>\n", "<script>\nconst count = items.size;\n</script>\n", &["length"], &["size"]; "html script member")]
+    #[test_case(Grammar::Language(Language::Html), "<script type=\"text/x-template\">\n<p>{{ items.length }}</p>\n</script>\n", "<script type=\"text/x-template\">\n<p>{{ items.size }}</p>\n</script>\n", &["items.length"], &["items.size"]; "html template script stays words")]
     fn marks_only_edits(grammar: Grammar, before: &str, after: &str, old: &[&str], new: &[&str]) {
         let diff = syntax(grammar, before, after);
         assert_eq!(changed(&diff, false), old, "{CHANGED}: {diff:?}");
@@ -182,12 +189,18 @@ mod tests {
         assert!(changed(&diff, false).is_empty(), "{RECOVERY}");
     }
 
-    #[test_case("fn a() {\n    first();\n}\nfn b() {\n    second();\n}\n", "fn b() {\n    second();\n}\nfn a() {\n    first();\n}\n", &[(1..4, 4..7)]; "reorder")]
-    #[test_case("fn a() {\n    work();\n}\nfn b() {\n}\n", "fn a() {\n}\nfn b() {\n    work();\n}\n", &[(2..3, 4..5)]; "move into block")]
-    #[test_case("fn a() { work(); }\n", "fn a() { work(); }\nfn b() { work(); }\n", &[]; "copy")]
-    #[test_case("fn a() { work(); }\nfn b() { other(); }\n", "fn b() { other(); }\nfn a() { work(); }\nfn a() { work(); }\n", &[]; "ambiguous duplicate")]
-    fn move_links(before: &str, after: &str, expected: &[(Range<usize>, Range<usize>)]) {
-        let diff = syntax(Grammar::Language(Language::Rust), before, after);
+    #[test_case(RUST, "fn a() {\n    first();\n}\nfn b() {\n    second();\n}\n", "fn b() {\n    second();\n}\nfn a() {\n    first();\n}\n", &[(1..4, 4..7)]; "reorder")]
+    #[test_case(RUST, "fn a() {\n    work();\n}\nfn b() {\n}\n", "fn a() {\n}\nfn b() {\n    work();\n}\n", &[(2..3, 4..5)]; "move into block")]
+    #[test_case(RUST, "fn a() { work(); }\n", "fn a() { work(); }\nfn b() { work(); }\n", &[]; "copy")]
+    #[test_case(RUST, "fn a() { work(); }\nfn b() { other(); }\n", "fn b() { other(); }\nfn a() { work(); }\nfn a() { work(); }\n", &[]; "ambiguous duplicate")]
+    #[test_case(Grammar::Astro, "---\nfunction a() {\n  first();\n}\nfunction b() {\n  second();\n}\n---\n<p>{a()}</p>\n", "---\nfunction b() {\n  second();\n}\nfunction a() {\n  first();\n}\n---\n<p>{a()}</p>\n", &[(2..5, 5..8)]; "astro frontmatter reorder")]
+    fn move_links(
+        grammar: Grammar,
+        before: &str,
+        after: &str,
+        expected: &[(Range<usize>, Range<usize>)],
+    ) {
+        let diff = syntax(grammar, before, after);
         let actual: Vec<_> = diff
             .moves
             .iter()
