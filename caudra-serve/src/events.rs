@@ -103,15 +103,22 @@ pub struct Activity {
     pub shells: usize,
 }
 
+/// The first [`MAX_LISTED_SUBAGENTS`] of `subagents` under names cut to
+/// what a peer may list, and how many more run.
+fn listed(mut subagents: Vec<PaneSubagent>) -> (Vec<PaneSubagent>, usize) {
+    let more = subagents.len().saturating_sub(MAX_LISTED_SUBAGENTS);
+    subagents.truncate(MAX_LISTED_SUBAGENTS);
+    for subagent in &mut subagents {
+        bound_label(&mut subagent.name);
+    }
+    (subagents, more)
+}
+
 impl Activity {
     /// `state`, with the first [`MAX_LISTED_SUBAGENTS`] of `subagents`
     /// listed under names cut to what a peer may list, and the rest counted.
-    pub fn new(state: PaneState, mut subagents: Vec<PaneSubagent>, shells: usize) -> Self {
-        let more = subagents.len().saturating_sub(MAX_LISTED_SUBAGENTS);
-        subagents.truncate(MAX_LISTED_SUBAGENTS);
-        for subagent in &mut subagents {
-            bound_label(&mut subagent.name);
-        }
+    pub fn new(state: PaneState, subagents: Vec<PaneSubagent>, shells: usize) -> Self {
+        let (subagents, more) = listed(subagents);
         Self {
             state,
             subagents,
@@ -397,6 +404,18 @@ impl SessionStatus {
             held_by: Some(held_by),
             offline,
             saved: false,
+        }
+    }
+
+    /// What a linked node told its session runs: `subagents`, as many
+    /// `more` it does not list, and `shells`.
+    pub(crate) fn running(self, subagents: Vec<PaneSubagent>, more: usize, shells: usize) -> Self {
+        let (subagents, unlisted) = listed(subagents);
+        Self {
+            subagents,
+            more: more.saturating_add(unlisted),
+            shells: Some(shells),
+            ..self
         }
     }
 
