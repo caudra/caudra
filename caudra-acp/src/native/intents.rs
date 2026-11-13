@@ -8,7 +8,7 @@ use std::sync::Arc;
 use caudra_agent::headless::{Live, RemoteDirectories};
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::mentions::{Mention, MentionTarget};
-use caudra_agent::native::BUFFER_CLICK_ACTION;
+use caudra_agent::native::{BUFFER_CLICK_ACTION, FromWire};
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::session::choice::{ModelChoice, Reasoning};
 use caudra_agent::session::control::{
@@ -16,7 +16,7 @@ use caudra_agent::session::control::{
 };
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::{PlanTarget, local_plan_path};
-use caudra_agent::{AgentConfig, AgentInput, AgentMode, ImageSource, SettingsChange};
+use caudra_agent::{AgentConfig, AgentInput, AgentMode, ImageSource, Message, SettingsChange};
 use caudra_config::{fail_closed_permissions, try_load_permissions};
 use caudra_providers::{DocumentSource, ThinkingConfig};
 use caudra_storage::StateDir;
@@ -114,6 +114,8 @@ impl NodeSession {
             commits,
             paste_ranges: _,
             plan,
+            preamble,
+            prompt,
         } = prompt;
         let media = MediaStore::new(&self.storage);
         let images = images
@@ -128,6 +130,11 @@ impl NodeSession {
             .into_iter()
             .map(|mention| reached(mention, &self.cwd, self.remote))
             .collect::<Result<_, _>>()?;
+        let preamble = preamble
+            .into_iter()
+            .map(Message::from_wire)
+            .collect::<Result<_, _>>()
+            .map_err(|error| error.to_string())?;
         let mode = self.mode.get();
         Ok(AgentInput {
             message: text,
@@ -138,10 +145,10 @@ impl NodeSession {
             documents,
             mentions,
             commits,
-            preamble: Vec::new(),
+            preamble,
             thinking: ThinkingConfig::Off,
             fast: false,
-            prompt: None,
+            prompt: prompt.map(Box::new),
             resume: false,
         })
     }

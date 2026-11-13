@@ -32,7 +32,7 @@ use caudra_agent::session::query::{QueryAnswer, Revisioned};
 use caudra_agent::session::snapshot::SelectedMode;
 use caudra_agent::session_fork::BeforePrompt;
 use caudra_agent::tools::native::plan::PlanTarget;
-use caudra_agent::{CommitRef, Mention, PromptAdmission, QueueItemId, TaskCard};
+use caudra_agent::{CommitRef, McpPromptRef, Mention, PromptAdmission, QueueItemId, TaskCard};
 use caudra_automation::request::{AutomationError, AutomationRequest, AutomationResponse};
 use caudra_config::CacheWarmingMode;
 use caudra_providers::{Billing, DocumentSource, ImageSource, TokenUsage};
@@ -84,6 +84,13 @@ pub struct WirePrompt {
     /// the session's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<PlanTarget>,
+    /// What the controller ran before the prompt, such as a `!` command and its output, which
+    /// the host puts before it as the controller's own front end would.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preamble: Vec<WireMessage>,
+    /// The MCP prompt the controller picked, which the host's own servers expand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<McpPromptRef>,
 }
 
 /// A PDF a controller attached, with its bytes as base64, which the host keeps for the run

@@ -111,6 +111,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use caudra_storage::id::CaudraId;
+use serde::{Deserialize, Serialize};
 use tools::native::plan::PlanTarget;
 
 pub use caudra_providers::AgentError;
@@ -223,7 +224,7 @@ pub trait InterruptSource: Send + Sync {
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpPromptRef {
     pub qualified_name: String,
     pub arguments: HashMap<String, String>,

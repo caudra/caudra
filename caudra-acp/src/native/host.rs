@@ -81,6 +81,9 @@ pub const HOLD_TRANSITION: &str = "Holding the session's work for a workspace ch
 /// What a prompt or mode that names a plan file on the host does, held to the link's policy as
 /// what runs code is: the session reads that file, and writes it while it plans.
 pub const PLAN_IN_FILE: &str = "Planning in a file on the host";
+/// What a prompt that names an MCP prompt does, held to the link's policy as what runs code is:
+/// the host's own MCP servers expand it.
+pub const RUN_MCP_PROMPT: &str = "Running an MCP prompt on the host";
 
 /// What the host resolves a request's intent into, from its own config and workspace.
 pub type Resolving<T> = BoxFuture<'static, Result<T, String>>;
@@ -472,6 +475,9 @@ impl HostRpc {
 
     /// What `prompt` runs as on the host.
     async fn input(&self, mut prompt: WirePrompt) -> Result<AgentInput, WireControlError> {
+        if prompt.prompt.is_some() {
+            self.admit_code(Some(RUN_MCP_PROMPT.to_owned()))?;
+        }
         prompt.plan = self.planned(prompt.plan.take())?;
         resolved(self.intents.prompt(prompt)).await
     }

@@ -436,6 +436,8 @@ impl RemoteControl {
                     commits: question.commits,
                     paste_ranges: Vec::new(),
                     plan: None,
+                    preamble: Vec::new(),
+                    prompt: None,
                 };
                 self.ask(
                     Ok(Op::AsideStart {
@@ -1037,6 +1039,8 @@ fn input_prompt(input: &AgentInput) -> WirePrompt {
         commits: input.commits.clone(),
         paste_ranges: Vec::new(),
         plan: input.plan.clone(),
+        preamble: input.preamble.iter().map(Project::project).collect(),
+        prompt: input.prompt.as_deref().cloned(),
     }
 }
 
@@ -1057,6 +1061,8 @@ fn queued_prompt(message: QueuedMessage) -> WirePrompt {
         commits,
         paste_ranges,
         plan: None,
+        preamble: Vec::new(),
+        prompt: None,
     }
 }
 
@@ -1374,6 +1380,8 @@ mod tests {
             commits: Vec::new(),
             paste_ranges: Vec::new(),
             plan: None,
+            preamble: Vec::new(),
+            prompt: None,
         }
     }
 
