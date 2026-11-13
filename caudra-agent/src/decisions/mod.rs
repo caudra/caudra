@@ -473,6 +473,9 @@ impl Decisions {
                     DecisionProtocol::OpenAI => {
                         HttpDecisionClient::openai(url.as_str(), key, &proxy)
                     }
+                    DecisionProtocol::Google => {
+                        HttpDecisionClient::gemini(url.as_str(), key, &proxy)
+                    }
                 }?;
                 (
                     Some(Arc::new(CachedDecisionEngine::new(client, CACHE_ENTRIES))
@@ -1381,6 +1384,7 @@ mod tests {
 
     #[test_case(DecisionProtocol::TypeSafe)]
     #[test_case(DecisionProtocol::OpenAI)]
+    #[test_case(DecisionProtocol::Google)]
     fn endpoint_metadata_is_host_owned_redacted_and_bounded(protocol: DecisionProtocol) {
         let endpoint =
             DecisionEndpoint::new(ENDPOINT_NAME, protocol.clone(), BASE_URL.parse().unwrap());
@@ -2561,6 +2565,7 @@ mod tests {
 
     #[test_case(Some(DecisionProtocol::OpenAI), DecisionProtocol::OpenAI.as_str(); "openai")]
     #[test_case(Some(DecisionProtocol::TypeSafe), DecisionProtocol::TypeSafe.as_str(); "typesafe")]
+    #[test_case(Some(DecisionProtocol::Google), DecisionProtocol::Google.as_str(); "google")]
     #[test_case(Some(DecisionProtocol::OpenAI), ENDPOINT_NAME; "custom_openai_endpoint")]
     #[test_case(None, UNKNOWN_USAGE_PROVIDER; "unknown_endpoint")]
     fn billed_usage_keeps_the_endpoint_name(protocol: Option<DecisionProtocol>, provider: &str) {

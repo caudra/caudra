@@ -11,11 +11,13 @@ use crate::{ConfigField, ConfigValue};
 /// The `providers.toml` table holding named decision endpoints.
 pub const DECISIONS_TABLE: &str = "decisions";
 pub const SYSTEM_ONE_PATH: &str = "/v1/systemone";
-pub const OPENAI_DECISIONS_PATH: &str = "/decisions";
+pub const DECISIONS_PATH: &str = "/decisions";
 const DEFAULT_MODEL: &str = "jev-latest";
 const DEFAULT_API_KEY_ENV: &str = "TYPESAFE_API_KEY";
 const OPENAI_DEFAULT_MODEL: &str = "gpt-6-luna";
 const OPENAI_DEFAULT_API_KEY_ENV: &str = "OPENAI_API_KEY";
+const GOOGLE_DEFAULT_MODEL: &str = "gemini-decision-1";
+const GOOGLE_DEFAULT_API_KEY_ENV: &str = "GEMINI_API_KEY";
 const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_RERANK_TIMEOUT_MS: u64 = 3_000;
 const DEFAULT_LOG_RETENTION_DAYS: u32 = 90;
@@ -29,6 +31,7 @@ const INVALID_BASE_URL_MESSAGE: &str = "must be an absolute HTTP(S) URL without 
 const FULL_ENDPOINT_MESSAGE: &str =
     "Caudra appends /v1/systemone; set base_url to the part before it";
 const OPENAI_FULL_ENDPOINT_MESSAGE: &str = "Caudra appends /decisions; set base_url to the versioned API base, such as https://api.openai.com/v1";
+const GOOGLE_FULL_ENDPOINT_MESSAGE: &str = "Caudra appends /decisions; set base_url to the versioned API base, such as https://generativelanguage.googleapis.com/v1beta";
 const PLAIN_HTTP_MESSAGE: &str = "non-loopback HTTP endpoints send data and credentials without TLS; set allow_http = true on this endpoint to opt in";
 const INVALID_CREDENTIAL_MESSAGE: &str =
     "credential must be nonempty and contain no control characters";
@@ -48,7 +51,7 @@ pub struct DecisionPreset {
     pub key_url: &'static str,
 }
 
-pub static DECISION_PRESETS: [DecisionPreset; 2] = [
+pub static DECISION_PRESETS: [DecisionPreset; 3] = [
     DecisionPreset {
         name: "typesafe",
         display_name: "TypeSafe Jev",
@@ -66,6 +69,15 @@ pub static DECISION_PRESETS: [DecisionPreset; 2] = [
         model: OPENAI_DEFAULT_MODEL,
         api_key_env: OPENAI_DEFAULT_API_KEY_ENV,
         key_url: "https://platform.openai.com/api-keys",
+    },
+    DecisionPreset {
+        name: "google",
+        display_name: "Google Gemini Decision",
+        protocol: DecisionProtocol::Google,
+        base_url: "https://generativelanguage.googleapis.com/v1beta",
+        model: GOOGLE_DEFAULT_MODEL,
+        api_key_env: GOOGLE_DEFAULT_API_KEY_ENV,
+        key_url: "https://aistudio.google.com/apikey",
     },
 ];
 
@@ -91,15 +103,17 @@ pub enum DecisionProtocol {
     #[default]
     TypeSafe,
     OpenAI,
+    Google,
 }
 
 impl DecisionProtocol {
-    pub const ALL: [Self; 2] = [Self::TypeSafe, Self::OpenAI];
+    pub const ALL: [Self; 3] = [Self::TypeSafe, Self::OpenAI, Self::Google];
 
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::TypeSafe => "typesafe",
             Self::OpenAI => "openai",
+            Self::Google => "google",
         }
     }
 
@@ -108,6 +122,7 @@ impl DecisionProtocol {
         match self {
             Self::TypeSafe => &DECISION_PRESETS[0],
             Self::OpenAI => &DECISION_PRESETS[1],
+            Self::Google => &DECISION_PRESETS[2],
         }
     }
 
@@ -115,6 +130,7 @@ impl DecisionProtocol {
         match self {
             Self::TypeSafe => DEFAULT_MODEL,
             Self::OpenAI => OPENAI_DEFAULT_MODEL,
+            Self::Google => GOOGLE_DEFAULT_MODEL,
         }
     }
 
@@ -122,6 +138,7 @@ impl DecisionProtocol {
         match self {
             Self::TypeSafe => DEFAULT_API_KEY_ENV,
             Self::OpenAI => OPENAI_DEFAULT_API_KEY_ENV,
+            Self::Google => GOOGLE_DEFAULT_API_KEY_ENV,
         }
     }
 
@@ -129,7 +146,7 @@ impl DecisionProtocol {
     pub const fn endpoint_path(&self) -> &'static str {
         match self {
             Self::TypeSafe => SYSTEM_ONE_PATH,
-            Self::OpenAI => OPENAI_DECISIONS_PATH,
+            Self::OpenAI | Self::Google => DECISIONS_PATH,
         }
     }
 
@@ -137,6 +154,7 @@ impl DecisionProtocol {
         match self {
             Self::TypeSafe => FULL_ENDPOINT_MESSAGE,
             Self::OpenAI => OPENAI_FULL_ENDPOINT_MESSAGE,
+            Self::Google => GOOGLE_FULL_ENDPOINT_MESSAGE,
         }
     }
 }
@@ -886,7 +904,7 @@ impl DecisionEndpoint {
             max: None,
             env: None,
             choices: &[],
-            description: "Decision wire protocol: `typesafe` or `openai`. Never inferred from the URL or model.",
+            description: "Decision wire protocol: `typesafe`, `openai`, or `google`. Never inferred from the URL or model.",
         },
         ConfigField {
             name: "base_url",
@@ -896,12 +914,14 @@ impl DecisionEndpoint {
             max: None,
             env: None,
             choices: &[],
-            description: "Decision API base URL. TypeSafe takes a root such as `https://api.typesafe.ai` and appends `/v1/systemone`. OpenAI takes a versioned base such as `https://api.openai.com/v1` and appends `/decisions`. A path prefix stays, and a full endpoint is rejected. `{env:NAME}` reads the base from the environment. HTTPS is required, except for numeric loopback HTTP or with `allow_http`. No credentials, query, fragment, whitespace, or control characters.",
+            description: "Decision API base URL. TypeSafe takes a root such as `https://api.typesafe.ai` and appends `/v1/systemone`. OpenAI and Google take a versioned base, such as `https://api.openai.com/v1` or `https://generativelanguage.googleapis.com/v1beta`, and append `/decisions`. A path prefix stays, and a full endpoint is rejected. `{env:NAME}` reads the base from the environment. HTTPS is required, except for numeric loopback HTTP or with `allow_http`. No credentials, query, fragment, whitespace, or control characters.",
         },
         ConfigField {
             name: "model",
             ty: "string",
-            default: ConfigValue::Varies("`jev-latest` for typesafe, `gpt-6-luna` for openai"),
+            default: ConfigValue::Varies(
+                "`jev-latest` for typesafe, `gpt-6-luna` for openai, `gemini-decision-1` for google",
+            ),
             min: None,
             max: None,
             env: None,
@@ -916,7 +936,7 @@ impl DecisionEndpoint {
             max: None,
             env: None,
             choices: &[],
-            description: "Environment variable holding the credential when no key is saved for this endpoint, never the credential itself. Project environment values are excluded. The presets set `TYPESAFE_API_KEY` and `OPENAI_API_KEY`.",
+            description: "Environment variable holding the credential when no key is saved for this endpoint, never the credential itself. Project environment values are excluded. The presets set `TYPESAFE_API_KEY`, `OPENAI_API_KEY`, and `GEMINI_API_KEY`.",
         },
         ConfigField {
             name: "allow_http",
@@ -1059,8 +1079,8 @@ mod tests {
         DECISION_PRESETS, DEFAULT_RELEVANCE_FLOOR, DEFAULT_RERANK_TIMEOUT_MS, DecisionApiKey,
         DecisionEndpoint, DecisionEndpointDef, DecisionKeySource, DecisionPreset, DecisionProtocol,
         DecisionsConfig, DecisionsConfigError, FULL_ENDPOINT_MESSAGE, FeatureMode,
-        INVALID_BASE_URL_MESSAGE, INVALID_CREDENTIAL_MESSAGE, OPENAI_FULL_ENDPOINT_MESSAGE,
-        PLAIN_HTTP_MESSAGE, RawDecisionsConfig,
+        GOOGLE_FULL_ENDPOINT_MESSAGE, INVALID_BASE_URL_MESSAGE, INVALID_CREDENTIAL_MESSAGE,
+        OPENAI_FULL_ENDPOINT_MESSAGE, PLAIN_HTTP_MESSAGE, RawDecisionsConfig,
     };
     use crate::{ConfigError, RawConfig};
     use caudra_storage::auth::NameError;
@@ -1141,6 +1161,7 @@ mod tests {
 
     #[test_case(DecisionProtocol::TypeSafe, "jev-latest", "https://api.typesafe.ai/v1/systemone"; "typesafe")]
     #[test_case(DecisionProtocol::OpenAI, "gpt-6-luna", "https://api.typesafe.ai/decisions"; "openai")]
+    #[test_case(DecisionProtocol::Google, "gemini-decision-1", "https://api.typesafe.ai/decisions"; "google")]
     fn endpoint_def_resolves_with_protocol_defaults(
         protocol: DecisionProtocol,
         model: &str,
@@ -1160,6 +1181,7 @@ mod tests {
 
     #[test_case("typesafe", "https://api.typesafe.ai/v1/systemone", "TYPESAFE_API_KEY"; "typesafe")]
     #[test_case("openai", "https://api.openai.com/v1/decisions", "OPENAI_API_KEY"; "openai")]
+    #[test_case("google", "https://generativelanguage.googleapis.com/v1beta/decisions", "GEMINI_API_KEY"; "google")]
     fn presets_resolve_to_their_hosted_endpoints(name: &str, endpoint: &str, api_key_env: &str) {
         let preset = DecisionPreset::find(name).unwrap();
         assert_eq!(preset.protocol.preset(), preset);
@@ -1177,6 +1199,7 @@ mod tests {
 
     #[test_case("typesafe"; "typesafe")]
     #[test_case("openai"; "openai")]
+    #[test_case("google"; "google")]
     fn endpoint_def_preserves_explicit_model_and_credential_name(protocol: &str) {
         let parsed: DecisionEndpointDef = toml::from_str(&format!(
             "protocol = '{protocol}'\nbase_url = '{REMOTE_BASE_URL}'\nmodel = '{CUSTOM_MODEL}'\napi_key_env = '{CUSTOM_API_KEY_ENV}'"
@@ -1233,6 +1256,7 @@ mod tests {
     #[test_case(DecisionProtocol::TypeSafe, "http://127.0.0.1:8080/typesafe/v1/systemone/", FULL_ENDPOINT_MESSAGE; "trailing_slash")]
     #[test_case(DecisionProtocol::OpenAI, "https://api.openai.com/v1/decisions", OPENAI_FULL_ENDPOINT_MESSAGE; "openai")]
     #[test_case(DecisionProtocol::OpenAI, "http://127.0.0.1/proxy/v1/decisions/", OPENAI_FULL_ENDPOINT_MESSAGE; "openai_prefix_trailing_slash")]
+    #[test_case(DecisionProtocol::Google, "https://generativelanguage.googleapis.com/v1beta/decisions", GOOGLE_FULL_ENDPOINT_MESSAGE; "google")]
     fn base_url_is_not_the_full_endpoint(
         protocol: DecisionProtocol,
         base_url: &str,
@@ -1251,6 +1275,7 @@ mod tests {
     #[test_case(DecisionProtocol::OpenAI, "https://api.openai.com/v1", "https://api.openai.com/v1/decisions"; "openai")]
     #[test_case(DecisionProtocol::OpenAI, "http://127.0.0.1:8000/proxy/v1///", "http://127.0.0.1:8000/proxy/v1/decisions"; "openai_prefix")]
     #[test_case(DecisionProtocol::OpenAI, "http://[::1]:8000/v1/", "http://[::1]:8000/v1/decisions"; "openai_ipv6")]
+    #[test_case(DecisionProtocol::Google, "https://generativelanguage.googleapis.com/v1beta/", "https://generativelanguage.googleapis.com/v1beta/decisions"; "google")]
     #[test_case(DecisionProtocol::TypeSafe, "https://api.openai.com/v1", "https://api.openai.com/v1/v1/systemone"; "url_does_not_select_protocol")]
     fn endpoint_appends_the_protocol_path(
         protocol: DecisionProtocol,

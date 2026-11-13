@@ -792,7 +792,7 @@ These settings are global-only. Projects may set individual features to `"off"`,
 | `features` | table | `{}` | Per-feature modes below. |
 | `thresholds` | table | `{}` | Probability thresholds, all finite and from 0 to 1 inclusive. |
 
-Both protocols send text only. OpenAI maps native boolean questions to predicates, retaining the true and false criteria in the instruction text. Answers normalize to the same typed results, so workflows and MCP snippets read the same answers under either protocol. A refusal fails the whole evaluation without applying partial answers.
+Every protocol sends text only. OpenAI maps native boolean questions to predicates, retaining the true and false criteria in the instruction text. Google sorts choice options by name before it scores them, and its yes/no probabilities stay between 0.01 and 0.99, so a threshold above 0.99 never matches. Answers normalize to the same typed results, so workflows and MCP snippets read the same answers under every protocol. A refusal fails the whole evaluation without applying partial answers. Google refuses an input that its safety filters block.
 
 Caudra retries HTTP 408, 429, and 5xx responses at most twice. Each retry waits for the delay the server requests in `retry-after-ms` or `Retry-After`, or else for an exponential backoff that starts near half a second. No retry waits past the request deadline, so under the default 10000 ms `timeout_ms` most retries need a short server-requested delay. Connection failures, 401, 422, and other client errors fail at once.
 

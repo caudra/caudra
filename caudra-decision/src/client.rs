@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use caudra_proxy::{ProxyRoute, user_agent};
 use futures_lite::{future, io::AsyncReadExt};
 use isahc::config::{Configurable, RedirectPolicy};
-use isahc::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
-use isahc::{HttpClient, Request};
+use isahc::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
+use isahc::{AsyncBody, HttpClient, Request, Response};
 use jiff::fmt::rfc2822::DateTimeParser;
 use serde::Deserialize;
 use url::Url;
@@ -15,11 +15,11 @@ use url::Url;
 use crate::engine::{
     Billed, Deadlines, DecisionEngine, DecisionError, Meter, Unmetered, check_deadline,
 };
-use crate::openai;
 use crate::question_set::bounded_json;
 use crate::wire::{
     DecisionRequest, DecisionResponse, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, Usage,
 };
+use crate::{gemini, openai};
 
 const MAX_RETRIES: u32 = 2;
 const BACKOFF_INITIAL: Duration = Duration::from_millis(500);
@@ -29,17 +29,36 @@ const BACKOFF_JITTER: f64 = 0.25;
 const RETRY_AFTER_MS: &str = "retry-after-ms";
 const MILLIS_PER_SECOND: f64 = 1_000.0;
 static HTTP_DATE: DateTimeParser = DateTimeParser::new();
+const GOOGLE_API_KEY: HeaderName = HeaderName::from_static("x-goog-api-key");
 
 pub struct HttpDecisionClient {
     client: HttpClient,
     endpoint: Uri,
-    authorization: Option<HeaderValue>,
+    credential: Option<(HeaderName, HeaderValue)>,
     protocol: Protocol,
 }
 
 enum Protocol {
     TypeSafe,
     OpenAi,
+    Gemini,
+}
+
+impl Protocol {
+    /// Google takes its key in `x-goog-api-key`; the others take a bearer token.
+    fn credential(&self, key: &str) -> Result<(HeaderName, HeaderValue), DecisionError> {
+        if key.trim().is_empty() {
+            return Err(DecisionError::Rejected("credential must not be empty"));
+        }
+        let (name, value) = match self {
+            Self::TypeSafe | Self::OpenAi => (header::AUTHORIZATION, format!("Bearer {key}")),
+            Self::Gemini => (GOOGLE_API_KEY, key.to_owned()),
+        };
+        let mut value = HeaderValue::from_str(&value)
+            .map_err(|_| DecisionError::Rejected("credential is not a valid HTTP header"))?;
+        value.set_sensitive(true);
+        Ok((name, value))
+    }
 }
 
 impl HttpDecisionClient {
@@ -57,6 +76,14 @@ impl HttpDecisionClient {
         proxy: &ProxyRoute,
     ) -> Result<Self, DecisionError> {
         Self::with_protocol(endpoint, api_key, proxy, Protocol::OpenAi)
+    }
+
+    pub fn gemini(
+        endpoint: &str,
+        api_key: Option<&str>,
+        proxy: &ProxyRoute,
+    ) -> Result<Self, DecisionError> {
+        Self::with_protocol(endpoint, api_key, proxy, Protocol::Gemini)
     }
 
     fn with_protocol(
@@ -82,20 +109,7 @@ impl HttpDecisionClient {
             .as_str()
             .parse()
             .map_err(|_| DecisionError::Rejected("endpoint is not a valid HTTP URI"))?;
-        let authorization = api_key
-            .map(|key| {
-                if key.trim().is_empty() {
-                    return Err(DecisionError::Rejected(
-                        "bearer credential must not be empty",
-                    ));
-                }
-                let mut value = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| {
-                    DecisionError::Rejected("bearer credential is not a valid HTTP header")
-                })?;
-                value.set_sensitive(true);
-                Ok(value)
-            })
-            .transpose()?;
+        let credential = api_key.map(|key| protocol.credential(key)).transpose()?;
         let client = proxy
             .apply(HttpClient::builder())
             .redirect_policy(RedirectPolicy::None)
@@ -105,7 +119,7 @@ impl HttpDecisionClient {
         Ok(Self {
             client,
             endpoint,
-            authorization,
+            credential,
             protocol,
         })
     }
@@ -123,6 +137,7 @@ impl HttpDecisionClient {
         let body = match self.protocol {
             Protocol::TypeSafe => bounded_json(request, MAX_REQUEST_BYTES)?,
             Protocol::OpenAi => openai::encode(request)?,
+            Protocol::Gemini => gemini::encode(request)?,
         };
         let mut retries = 0;
         loop {
@@ -135,8 +150,8 @@ impl HttpDecisionClient {
                 .redirect_policy(RedirectPolicy::None)
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::ACCEPT, "application/json");
-            if let Some(authorization) = &self.authorization {
-                builder = builder.header(header::AUTHORIZATION, authorization);
+            if let Some((name, value)) = &self.credential {
+                builder = builder.header(name, value);
             }
             let http_request = builder
                 .body(body.clone())
@@ -157,6 +172,16 @@ impl HttpDecisionClient {
                 let failure = DecisionError::Http {
                     status: status.as_u16(),
                 };
+                if matches!(self.protocol, Protocol::Gemini) && status == StatusCode::BAD_REQUEST {
+                    let refused = read_body(response, deadline)
+                        .await
+                        .is_ok_and(|bytes| gemini::is_refusal(&bytes));
+                    return Err(if refused {
+                        DecisionError::Refused
+                    } else {
+                        failure
+                    });
+                }
                 if retries == MAX_RETRIES || !is_retryable(status) {
                     return Err(failure);
                 }
@@ -174,32 +199,8 @@ impl HttpDecisionClient {
                 retries += 1;
                 continue;
             }
-            if response
-                .headers()
-                .get(header::CONTENT_LENGTH)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<u64>().ok())
-                .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
-            {
-                return Err(DecisionError::Invalid("response exceeds the byte limit"));
-            }
-            let mut bytes = Vec::new();
-            response
-                .into_body()
-                .take(MAX_RESPONSE_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-                .await
-                .map_err(|error| {
-                    if error.kind() == ErrorKind::TimedOut || Instant::now() >= deadline {
-                        DecisionError::Timeout
-                    } else {
-                        DecisionError::Unreachable
-                    }
-                })?;
-            if bytes.len() > MAX_RESPONSE_BYTES {
-                return Err(DecisionError::Invalid("response exceeds the byte limit"));
-            }
-            if let Some(billed) = self.billed(&bytes) {
+            let bytes = read_body(response, deadline).await?;
+            if let Some(billed) = self.billed(&bytes, request) {
                 meter.billed(billed);
             }
             check_deadline(deadline)?;
@@ -208,6 +209,7 @@ impl HttpDecisionClient {
                     DecisionError::Invalid("response does not match the decision JSON schema")
                 })?,
                 Protocol::OpenAi => openai::decode(&bytes, request)?,
+                Protocol::Gemini => gemini::decode(&bytes, request)?,
             };
             response.validate_for(request)?;
             check_deadline(deadline)?;
@@ -216,7 +218,7 @@ impl HttpDecisionClient {
     }
 
     /// Only the model and usage of a reply, whatever its answers say.
-    fn billed(&self, bytes: &[u8]) -> Option<Billed> {
+    fn billed(&self, bytes: &[u8], request: &DecisionRequest) -> Option<Billed> {
         match self.protocol {
             Protocol::TypeSafe => serde_json::from_slice::<BilledReply>(bytes)
                 .ok()
@@ -225,8 +227,41 @@ impl HttpDecisionClient {
                     usage: reply.usage,
                 }),
             Protocol::OpenAi => openai::billed(bytes),
+            Protocol::Gemini => gemini::billed(bytes, &request.model),
         }
     }
+}
+
+async fn read_body(
+    response: Response<AsyncBody>,
+    deadline: Instant,
+) -> Result<Vec<u8>, DecisionError> {
+    if response
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+    {
+        return Err(DecisionError::Invalid("response exceeds the byte limit"));
+    }
+    let mut bytes = Vec::new();
+    response
+        .into_body()
+        .take(MAX_RESPONSE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|error| {
+            if error.kind() == ErrorKind::TimedOut || Instant::now() >= deadline {
+                DecisionError::Timeout
+            } else {
+                DecisionError::Unreachable
+            }
+        })?;
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        return Err(DecisionError::Invalid("response exceeds the byte limit"));
+    }
+    Ok(bytes)
 }
 
 #[derive(Deserialize)]
@@ -322,6 +357,7 @@ mod tests {
     use crate::engine::{
         Billed, CachedDecisionEngine, Deadlines, DecisionEngine, DecisionError, Meter,
     };
+    use crate::gemini::tests as gemini_fixture;
     use crate::openai::{INVALID_NAMES, tests as openai_fixture};
     use crate::wire::{
         DecisionRequest, DecisionResponse, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
@@ -342,6 +378,11 @@ mod tests {
     const DIRECT_REQUEST_TEST: &str = "client::tests::sends_full_endpoint_bearer_and_wire_body";
     const OPENAI_DIRECT_REQUEST_TEST: &str =
         "client::tests::sends_openai_full_endpoint_bearer_and_text_fixture";
+    const GEMINI_DIRECT_REQUEST_TEST: &str =
+        "client::tests::sends_gemini_key_header_and_positional_fixture";
+    const STATUS_BAD_REQUEST: u16 = 400;
+    const SAFETY_BLOCK: &str =
+        r#"{"error":{"code":"safety","message":"Request blocked due to safety violations."}}"#;
 
     struct Server {
         endpoint: String,
@@ -428,8 +469,26 @@ mod tests {
         }
     }
 
+    fn gemini_client(endpoint: &str) -> HttpDecisionClient {
+        HttpDecisionClient::gemini(endpoint, Some(TEST_TOKEN), &ProxyRoute::direct()).unwrap()
+    }
+
+    fn gemini_decide(
+        replies: Vec<String>,
+    ) -> (Result<DecisionResponse, DecisionError>, Vec<String>) {
+        let server = server(replies);
+        let result = future::block_on(
+            gemini_client(&server.endpoint)
+                .decide(&gemini_fixture::request(), Instant::now() + TEST_TIMEOUT),
+        );
+        server.task.join().unwrap();
+        let requests = server.requests.lock().unwrap().clone();
+        (result, requests)
+    }
+
     #[test_case(DIRECT_REQUEST_TEST; "typesafe")]
     #[test_case(OPENAI_DIRECT_REQUEST_TEST; "openai")]
+    #[test_case(GEMINI_DIRECT_REQUEST_TEST; "gemini")]
     fn ambient_proxies_cannot_redirect_decision_requests(test: &str) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let proxy = format!("http://{}", listener.local_addr().unwrap());
@@ -503,6 +562,60 @@ mod tests {
         );
         let body: Value = serde_json::from_str(sent.rsplit_once("\r\n").unwrap().1).unwrap();
         assert_eq!(body, openai_fixture::encoded());
+    }
+
+    #[test]
+    fn sends_gemini_key_header_and_positional_fixture() {
+        let (result, requests) = gemini_decide(vec![http_response(
+            STATUS_OK,
+            &gemini_fixture::response().to_string(),
+            "",
+        )]);
+        assert_eq!(result.unwrap(), gemini_fixture::normalized());
+        assert_eq!(requests.len(), 1);
+        let sent = requests[0].to_ascii_lowercase();
+        assert!(sent.contains(&format!("x-goog-api-key: {TEST_TOKEN}")));
+        assert!(!sent.contains("authorization:"));
+        let body: Value = serde_json::from_str(requests[0].rsplit_once("\r\n").unwrap().1).unwrap();
+        assert_eq!(body, gemini_fixture::encoded());
+    }
+
+    #[test_case(SAFETY_BLOCK, DecisionError::Refused; "safety_block")]
+    #[test_case(r#"{"error":{"code":400,"status":"INVALID_ARGUMENT"}}"#, DecisionError::Http { status: STATUS_BAD_REQUEST }; "invalid_argument")]
+    #[test_case("not json", DecisionError::Http { status: STATUS_BAD_REQUEST }; "unreadable")]
+    fn gemini_bad_request_is_a_refusal_only_when_blocked(body: &str, expected: DecisionError) {
+        let (result, requests) =
+            gemini_decide(vec![http_response(STATUS_BAD_REQUEST, body, RETRY_NOW)]);
+        assert_eq!(result, Err(expected));
+        assert_eq!(requests.len(), 1);
+    }
+
+    #[test]
+    fn a_safety_block_from_another_protocol_stays_an_http_failure() {
+        let server = server(vec![http_response(STATUS_BAD_REQUEST, SAFETY_BLOCK, "")]);
+        let result = future::block_on(
+            client_for(&server.endpoint, true)
+                .decide(&openai_fixture::request(), Instant::now() + TEST_TIMEOUT),
+        );
+        server.task.join().unwrap();
+        assert_eq!(
+            result,
+            Err(DecisionError::Http {
+                status: STATUS_BAD_REQUEST
+            })
+        );
+    }
+
+    #[test_case(429; "rate_limit")]
+    #[test_case(503; "unavailable")]
+    fn gemini_retries_with_the_same_encoded_request(status: u16) {
+        let (result, requests) = gemini_decide(vec![
+            http_response(status, "ignored", RETRY_NOW),
+            http_response(STATUS_OK, &gemini_fixture::response().to_string(), ""),
+        ]);
+        assert_eq!(result.unwrap(), gemini_fixture::normalized());
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], requests[1]);
     }
 
     #[test_case(408; "request_timeout")]
@@ -977,6 +1090,10 @@ mod tests {
         ));
         assert!(matches!(
             HttpDecisionClient::openai(endpoint, None, &ProxyRoute::direct()),
+            Err(DecisionError::Rejected(_))
+        ));
+        assert!(matches!(
+            HttpDecisionClient::gemini(endpoint, None, &ProxyRoute::direct()),
             Err(DecisionError::Rejected(_))
         ));
     }
