@@ -3941,7 +3941,7 @@ fn a_cancelled_run_drops_its_late_answer_and_the_prompts_behind_it() {
                 .unwrap();
         }
         finish(&mut app, &handles, cancelled).await;
-        let queue_left = !handles.queue.sender().is_empty();
+        let queue_left = !runtime_queue(&handles).sender().is_empty();
         submit(&mut app, &handles, AFTER_CANCEL);
         let next = requests.recv_async().await.unwrap();
         let (asked, kept) = (
