@@ -30,7 +30,7 @@ use caudra_agent::automation::catalog::Frontend;
 #[cfg(unix)]
 use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::BackgroundTasks;
-use caudra_agent::context::RequestPrefix;
+use caudra_agent::context::{ContextStore, RequestPrefix};
 use caudra_agent::headless::{AdoptionPolicy, PickHold, TabRuntime};
 use caudra_agent::memory::compactor::Ledger;
 use caudra_agent::permissions::PermissionManager;
@@ -41,8 +41,11 @@ use caudra_agent::session::control::{
     TaskControl, TaskFuture, TaskOperation, TaskTarget, UnsupportedControl, WorkflowControl,
     WorkflowFuture,
 };
+use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::turn::ModelSlot;
-use caudra_agent::session::{PlanEntry, SessionEvents, SessionResourceSlot, SessionRuntimes};
+use caudra_agent::session::{
+    PlanEntry, SessionAutomations, SessionEvents, SessionResourceSlot, SessionRuntimes,
+};
 use caudra_agent::tools::{PathLocks, ToolRegistry};
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
@@ -147,6 +150,8 @@ const RELOADED: &[&str] = &[
     "agent::tests::a_bound_prompt_names_its_profile_until_a_rebuild",
     "agent::tests::a_configuration_change_keeps_the_cached_prefix_until_a_rebuild",
     "agent::tests::a_respawned_agent_builds_from_the_profile_as_last_reloaded",
+    "agent::tests::manual_compaction_rebuilds_the_profile_for_the_effective_conversation_model",
+    "agent::tests::manual_compaction_refreshes_standing_context_without_an_extra_turn",
     "agent::tests::a_session_runs_on_the_profile_it_loaded_once_the_file_is_lost",
     "agent::tests::the_shared_sidecars_publish_the_prefix_a_turn_sends",
     "event_loop::config_reload::tests::a_tabs_settings_change_reaches_its_runtime_warmer::test_case_1_turned_on",
@@ -646,6 +651,9 @@ struct HostedReads {
     goal: GoalHandle,
     autopilot: Option<AutopilotHandle>,
     runtimes: SessionRuntimes,
+    model_route: Arc<ArcSwap<ModelSlot>>,
+    queue: SessionQueue,
+    context: ContextStore,
 }
 
 impl HostedReads {
@@ -660,6 +668,9 @@ impl HostedReads {
                 goal: reads.goal.clone(),
                 autopilot: reads.autopilot.clone(),
                 runtimes: reads.runtimes.clone(),
+                model_route: Arc::clone(&reads.shares.effective_model_slot),
+                queue: reads.queue.clone(),
+                context: reads.context.clone(),
             },
         );
     }
@@ -687,6 +698,42 @@ pub(crate) fn runtime_workflow(handles: &AgentHandles) -> Option<WorkflowHandle>
     handles
         .workflow_handle()
         .or_else(|| HostedReads::of(handles.session_id())?.runtimes.workflow())
+}
+
+/// The automations whoever runs the session `handles` reads runs.
+pub(crate) fn runtime_automations(handles: &AgentHandles) -> Option<Arc<SessionAutomations>> {
+    handles.automations().or_else(|| {
+        HostedReads::of(handles.session_id())?
+            .runtimes
+            .automations()
+    })
+}
+
+/// The goal whoever runs the session `handles` reads pursues.
+pub(crate) fn runtime_session_goal(handles: &AgentHandles) -> GoalHandle {
+    HostedReads::of(handles.session_id()).map_or_else(|| handles.goal.clone(), |hosted| hosted.goal)
+}
+
+/// The queue whoever runs the session `handles` reads claims its runs from, which a joined
+/// tab's copy only lists.
+pub(crate) fn runtime_queue(handles: &AgentHandles) -> SessionQueue {
+    HostedReads::of(handles.session_id())
+        .map_or_else(|| handles.queue.clone(), |hosted| hosted.queue)
+}
+
+/// Where whoever runs the session `handles` reads counts its context, which a joined tab
+/// asks its host for.
+pub(crate) fn runtime_context(handles: &AgentHandles) -> ContextStore {
+    HostedReads::of(handles.session_id())
+        .map_or_else(|| handles.context_store.clone(), |hosted| hosted.context)
+}
+
+/// The model route the turns of whoever runs the session `handles` reads take.
+pub(crate) fn runtime_model_route(handles: &AgentHandles) -> Arc<ArcSwap<ModelSlot>> {
+    HostedReads::of(handles.session_id()).map_or_else(
+        || Arc::clone(&handles.effective_model_slot),
+        |hosted| hosted.model_route,
+    )
 }
 
 impl Tab {

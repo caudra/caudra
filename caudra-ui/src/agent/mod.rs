@@ -1499,7 +1499,10 @@ mod tests {
     use crate::app::tests::{PendingProvider, test_app};
     use crate::app::{Mode, PlanState};
     use crate::components::Action;
-    use crate::test_host::{Tab, app_session, attaching, lease, stop_barrier};
+    use crate::test_host::{
+        Tab, app_session, attaching, lease, runtime_automations, runtime_context,
+        runtime_model_route, runtime_queue, runtime_session_goal, runtime_workflow, stop_barrier,
+    };
     #[cfg(unix)]
     use crate::test_host::{host_tab_on, opener_on, remote_opener, serving_host};
     use crate::{AppSession, SessionTab, await_stops};
@@ -1629,10 +1632,20 @@ mod tests {
     /// Opens a session other than `app`'s, holding `history`, so the next respawn switches
     /// the tab to `app`'s.
     fn open_elsewhere(tab: &Tab, app: &App, history: &[Message]) -> AgentHandles {
+        open_elsewhere_with(tab, app, history, opening_config(FeatureFlags::NONE))
+    }
+
+    /// [`open_elsewhere`], under `config` from the start.
+    fn open_elsewhere_with(
+        tab: &Tab,
+        app: &App,
+        history: &[Message],
+        config: AgentConfig,
+    ) -> AgentHandles {
         let mut session = AppSession::new(&app.state.session.model, &app.state.session.cwd);
         session.append_history(&HistorySnapshot::new(crate::history_items(history)), 0);
         let lease = Arc::new(SessionLease::acquire(&app.storage, session.id).unwrap());
-        tab.attach(session, lease, app, opening_config(FeatureFlags::NONE))
+        tab.attach(session, lease, app, config)
     }
 
     /// The settings a tab's first session opens with.
@@ -1810,11 +1823,9 @@ mod tests {
         let expected = smol::block_on(caudra_agent::mcp::prompt_preamble(None, &prompt, false))
             .unwrap_err()
             .user_message();
-        handles.queue.sender().set_paused(true);
-        handles
-            .queue
-            .sender()
-            .set_delivery(QueueDelivery::TogetherNextTurn);
+        let queue = runtime_queue(&handles);
+        queue.sender().set_paused(true);
+        queue.sender().set_delivery(QueueDelivery::TogetherNextTurn);
         for is_last in [false, true] {
             let message = QueuedMessage {
                 text: PROBE_TEXT.into(),
@@ -1826,7 +1837,7 @@ mod tests {
             let mut input = app.build_agent_input(&message);
             input.mode = AgentMode::Build;
             input.prompt = (is_last == last).then(|| Box::new(prompt.clone()));
-            handles.queue.sender().push(QueueItem::Message {
+            queue.sender().push(QueueItem::Message {
                 text: message.text,
                 input: Box::new(input),
                 image_count: 0,
@@ -1839,7 +1850,7 @@ mod tests {
             });
         }
         handles.allow_next_turn(true);
-        handles.queue.sender().set_paused(false);
+        queue.sender().set_paused(false);
         loop {
             match handles
                 .agent_rx
@@ -1915,18 +1926,14 @@ mod tests {
                 let (responses, replies) = flume::unbounded();
                 let (app, tab) =
                     tab_on(Arc::new(ControlledCompactionProvider { requests, replies }));
-                let mut handles = Box::new(open_elsewhere(
+                let handles = Box::new(open_elsewhere_with(
                     &tab,
                     &app,
                     &[Message::user(RESUMED_HISTORY_TEXT.into())],
+                    turns_only(),
                 ));
-                handles.publish_settings(Settings {
-                    config: turns_only(),
-                    prompt_profiles: Arc::default(),
-                    mcp: None,
-                });
                 let message_id = CaudraId::generate();
-                let id = handles.queue.sender().push(QueueItem::Compact {
+                let id = runtime_queue(&handles).sender().push(QueueItem::Compact {
                     run_id: FIRST_RUN,
                     message_id: Some(message_id),
                     controller: Some(Controller {
@@ -1954,9 +1961,7 @@ mod tests {
                             message: reason.clone(),
                         }))
                         .unwrap(),
-                    CompactOutcome::Cancelled => handles
-                        .run_command(AgentCommand::Cancel { run_id: FIRST_RUN })
-                        .unwrap(),
+                    CompactOutcome::Cancelled => {}
                 }
                 let mut started = false;
                 loop {
@@ -1969,6 +1974,13 @@ mod tests {
                             assert!(!started);
                             started = true;
                             assert_eq!((actual, actual_message), (id, message_id));
+                            if expected == CompactOutcome::Cancelled {
+                                handles
+                                    .run_command(AgentCommand::Cancel {
+                                        run_id: envelope.run_id,
+                                    })
+                                    .unwrap();
+                            }
                         }
                         AgentEvent::QueueCompactFinished {
                             id: actual,
@@ -3176,7 +3188,10 @@ mod tests {
             .with(Feature::Workflows);
         let handles = tab.open_app(app, opening_config(features));
         drop(refused);
-        assert!(handles.automations().is_some(), "{AUTOMATIONS_STARTED}");
+        assert!(
+            runtime_automations(&handles).is_some(),
+            "{AUTOMATIONS_STARTED}"
+        );
         handles
     }
 
@@ -3185,7 +3200,7 @@ mod tests {
         handles: &AgentHandles,
         ready: impl Fn(&AutomationState) -> bool,
     ) -> Arc<AutomationState> {
-        let automations = handles.automations().expect(AUTOMATIONS_STARTED);
+        let automations = runtime_automations(handles).expect(AUTOMATIONS_STARTED);
         let events = handles.automation_events().expect(AUTOMATIONS_STARTED);
         loop {
             let state = automations.handle().state();
@@ -3206,7 +3221,7 @@ mod tests {
                 .any(|firing| firing.automation == script && !firing.status.is_pending())
         });
         let fire_id = state.recent[0].fire_id.clone();
-        let automations = handles.automations().expect(AUTOMATIONS_STARTED);
+        let automations = runtime_automations(handles).expect(AUTOMATIONS_STARTED);
         let Ok(AutomationResponse::Firing(detail)) = smol::block_on(
             automations
                 .handle()
@@ -3228,8 +3243,7 @@ mod tests {
         assert_eq!(action.status, ActionStatus::Done, "{:?}", action.error);
         let run_id = action.target.expect(RUN_REACHED);
         assert!(
-            handles
-                .workflow_handle()
+            runtime_workflow(&handles)
                 .expect(RUN_REACHED)
                 .state()
                 .runs
@@ -3298,9 +3312,10 @@ mod tests {
         let _ = attached_tx.send(());
 
         assert!(watchdog.join().unwrap(), "{ATTACH_WAITED_ON_CONTEXT}");
+        let context = runtime_context(&handles);
         let landed = smol::block_on(future::or(
             async {
-                while handles.context_store.latest(&ContextKey::Main).is_none() {
+                while context.latest(&ContextKey::Main).is_none() {
                     future::yield_now().await;
                 }
                 true
@@ -3345,7 +3360,7 @@ mod tests {
         );
         let mut handles = start_automations_with(&mut app, &mut tab, &fixture, WATCHER, true);
         let (requests, received) = flume::unbounded();
-        handles.effective_model_slot.store(Arc::new(ModelSlot {
+        runtime_model_route(&handles).store(Arc::new(ModelSlot {
             model: crate::components::test_model(),
             provider: Arc::new(StubProvider(Some(requests))),
             home: None,
@@ -3355,7 +3370,7 @@ mod tests {
                 .find(WATCHER)
                 .is_some_and(|watcher| watcher.armed.is_some())
         });
-        let response = smol::block_on(handles.workflow_handle().unwrap().request(
+        let response = smol::block_on(runtime_workflow(&handles).unwrap().request(
             WorkflowRequest::Start(LaunchRequest {
                 name: REVIEW_WORKFLOW.into(),
                 args: serde_json::json!({"scope": PROBE_TEXT}),
@@ -3385,7 +3400,7 @@ mod tests {
             opening_config(FeatureFlags::NONE.with(Feature::Workflows)),
         );
         let (requests, received) = flume::unbounded();
-        handles.effective_model_slot.store(Arc::new(ModelSlot {
+        runtime_model_route(&handles).store(Arc::new(ModelSlot {
             model: crate::components::test_model(),
             provider: Arc::new(StubProvider(Some(requests))),
             home: None,
@@ -3473,7 +3488,8 @@ mod tests {
             &format!(r#"await set_goal("{GOAL}", {{ replace: false }});"#),
             Arc::new(StubProvider(None)),
         );
-        handles.goal.set(OTHER_GOAL).unwrap();
+        let goal = runtime_session_goal(&handles);
+        goal.set(OTHER_GOAL).unwrap();
 
         handles.allow_automation_delivery(true);
         let events = handles.automation_events().expect(AUTOMATIONS_STARTED);
@@ -3495,7 +3511,7 @@ mod tests {
             "{REFUSAL_REACHED_TAB}"
         );
         assert_eq!(
-            handles.goal.active_condition().as_deref(),
+            goal.active_condition().as_deref(),
             Some(OTHER_GOAL),
             "{REFUSAL_REACHED_TAB}"
         );
