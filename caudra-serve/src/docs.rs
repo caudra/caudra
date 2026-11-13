@@ -264,7 +264,10 @@ mod tests {
             .collect();
         assert_eq!(
             groups,
-            [("Overview", vec!["index"]), ("Start", vec![DOCS_GUIDE_SLUG])]
+            [
+                ("Overview", vec!["index"]),
+                ("Start", vec![DOCS_GUIDE_SLUG])
+            ]
         );
         assert_eq!(contents["version"], crate::VERSION);
     }

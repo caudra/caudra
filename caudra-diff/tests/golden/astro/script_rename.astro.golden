@@ -1,0 +1,16 @@
+=== before
+<button>Menu</button>
+<script>
+  const [-button-] = document.querySelector("button");
+  [-button-].addEventListener("click", () => {
+    document.body.classList.toggle("menu-open");
+  });
+</script>
+=== after
+<button>Menu</button>
+<script>
+  const {+trigger+} = document.querySelector("button");
+  {+trigger+}.addEventListener("click", () => {
+    document.body.classList.toggle("menu-open");
+  });
+</script>

@@ -73,7 +73,8 @@
             "name": "v1.0"
           }
         ],
-        "boundary": true
+        "boundary": true,
+        "remote_only": true
       }
     ],
     "next": 1,
@@ -110,7 +111,8 @@
               "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
               "color": {
                 "palette": 1
-              }
+              },
+              "remote_only": true
             }
           ]
         }
@@ -149,7 +151,43 @@
     },
     "remote_names": [
       "origin"
-    ]
+    ],
+    "branch_states": {
+      "default": {
+        "name": "origin/main",
+        "target": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "branches": [
+        {
+          "name": "main",
+          "kind": "branch",
+          "upstream": {
+            "name": "origin/main",
+            "ahead": 1,
+            "behind": 0
+          },
+          "base": null
+        },
+        {
+          "name": "feature",
+          "kind": "branch",
+          "upstream": null,
+          "base": {
+            "state": "unmerged",
+            "ahead": 2
+          }
+        },
+        {
+          "name": "origin/feature",
+          "kind": "remote",
+          "upstream": null,
+          "base": {
+            "state": "merged"
+          }
+        }
+      ]
+    },
+    "fetched_at": 1
   },
   "commit": {
     "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -190,6 +228,7 @@
       }
     ],
     "truncated": false,
+    "total": 3,
     "web_url": "https://example.com/team/repo/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "boundary": true
   },
@@ -205,7 +244,8 @@
         }
       }
     ],
-    "truncated": true
+    "truncated": true,
+    "total": 2
   },
   "stashes": {
     "stashes": [

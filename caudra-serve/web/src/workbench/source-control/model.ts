@@ -14,11 +14,13 @@ export const STATUS_NAMES: Record<Status, string> = { M: "Modified", A: "Added",
 
 export type ChangeRow =
   | { kind: "folder"; path: string; name: string; depth: number; paths: string[]; open: boolean }
-  | { kind: "file"; path: string; from?: string; name: string; directory: string; depth: number; status: Status }
+  | { kind: "file"; path: string; from?: string; name: string; directory: string; depth: number; status: Status; repository?: true }
 
 /** The paths a change touches: its own, and the one a rename moved it from,
- * which staging, unstaging and discarding move along with it. */
-export function changePaths(change: { path: string; from?: string }): string[] {
+ * which staging, unstaging and discarding move along with it. A nested
+ * repository touches none, as it can only be revealed. */
+export function changePaths(change: { path: string; from?: string; repository?: true }): string[] {
+  if (change.repository) return []
   return change.from ? [change.path, change.from] : [change.path]
 }
 
@@ -96,7 +98,7 @@ function lineDepth(line: ChangeLine): number {
 }
 
 function fileRow(entry: GitEntry, name: string, directory: string, depth: number): ChangeRow {
-  return { kind: "file", path: entry.path, from: entry.from, name, directory, depth, status: entry.status }
+  return { kind: "file", path: entry.path, from: entry.from, name, directory, depth, status: entry.status, repository: entry.repository }
 }
 
 function filesUnder(node: ChangeNode<GitEntry>): string[] {

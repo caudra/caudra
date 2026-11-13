@@ -4,13 +4,14 @@
 //! and would be a circular dependency, so it builds this struct instead and
 //! hands it over whenever the theme generation moves.
 
-use caudra_files::scm::graph::{LaneColor, PALETTE_SIZE};
+use caudra_files::scm::graph::LaneColor;
 use ratatui::style::{Color, Modifier, Style};
 
 use crate::editor::text_field::FieldStyles;
 
-/// One style per accent colour the graph layout hands out.
-pub const GRAPH_PALETTE: usize = PALETTE_SIZE as usize;
+/// The accent colours a terminal theme lends the graph. Fewer than the layout
+/// hands out, so two of its colours share each one.
+pub const GRAPH_PALETTE: usize = 5;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkbenchStyles {

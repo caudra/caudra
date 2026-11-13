@@ -1108,6 +1108,8 @@ pub(crate) async fn stream(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
     use std::process;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc as std_mpsc;
@@ -1182,6 +1184,22 @@ mod tests {
     const LINKED_PID: u32 = 42;
     const MODEL: &str = "test/model";
     const CWD: &str = "/work/project";
+    const REPOSITORY_DIR: &str = "repository";
+    const LINKED_DIR: &str = "linked";
+    const LINKED_BRANCH: &str = "feature/linked";
+    /// Keeps the user's own git config out of the repositories tests make,
+    /// and names who commits in them.
+    const GIT_ENV: [(&str, &str); 6] = [
+        (
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        ),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_AUTHOR_NAME", "Caudra"),
+        ("GIT_AUTHOR_EMAIL", "caudra@example.com"),
+        ("GIT_COMMITTER_NAME", "Caudra"),
+        ("GIT_COMMITTER_EMAIL", "caudra@example.com"),
+    ];
 
     #[test_case(false; "local_holder_arrives_first")]
     #[test_case(true; "linked_owner_arrives_first")]
@@ -2220,6 +2238,89 @@ mod tests {
         assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
         let told = events.next_named(&server, PROJECTS_EVENT);
         assert_eq!(told["tree"][0]["root"], json!(root));
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let output = process::Command::new("git")
+            .envs(GIT_ENV)
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// The roots of the worktrees the only project in a `projects` event
+    /// lists.
+    fn worktree_roots(told: &Value) -> Vec<PathBuf> {
+        told["tree"][0]["worktrees"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|worktree| worktree["root"].as_str().map(PathBuf::from))
+            .collect()
+    }
+
+    /// The next `projects` event whose worktrees `wanted` accepts.
+    fn projects_until(
+        events: &mut Events,
+        server: &TestServer,
+        wanted: impl Fn(&[PathBuf]) -> bool,
+    ) -> Value {
+        loop {
+            let told = events.next_named(server, PROJECTS_EVENT);
+            if wanted(&worktree_roots(&told)) {
+                return told;
+            }
+        }
+    }
+
+    /// Git writes a worktree's records itself, so a worktree added or
+    /// removed outside the server reaches the stream only through the watch
+    /// on them.
+    #[test]
+    fn a_worktree_git_adds_or_removes_outside_the_server_is_told_to_an_open_stream() {
+        let (server, _feed, _terminals) = serve(Vec::new(), SERVE_LIMITS);
+        let mut events = Events::open(&server);
+        events.next_named(&server, SESSIONS_EVENT);
+        let directory = TempDir::new().unwrap();
+        let base = directory.path().canonicalize().unwrap();
+        let root = base.join(REPOSITORY_DIR);
+        let linked = base.join(LINKED_DIR);
+        fs::create_dir(&root).unwrap();
+        git(&root, &["init", "--quiet", "--initial-branch=main"]);
+        git(
+            &root,
+            &["commit", "--allow-empty", "--quiet", "--message", "initial"],
+        );
+        let added = server.send(Method::POST, &self_path(PROJECTS_PATH), |request| {
+            request
+                .bearer_auth(server.server.secret().expose())
+                .json(&json!({"path": root}))
+        });
+        assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+        projects_until(&mut events, &server, |roots| roots == [root.clone()]);
+
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                LINKED_BRANCH,
+                &linked.to_string_lossy(),
+            ],
+        );
+        projects_until(&mut events, &server, |roots| roots.contains(&linked));
+
+        git(&root, &["worktree", "remove", &linked.to_string_lossy()]);
+        projects_until(&mut events, &server, |roots| roots == [root.clone()]);
     }
 
     /// A removed project leaves the tree, and the sessions it archived move

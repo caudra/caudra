@@ -32,6 +32,7 @@ pub const VERSION: u32 = 1;
 const SYNTAX: &str = "syntax";
 const LINE: &str = "line";
 const TSX: &str = "tsx";
+const ASTRO: &str = "astro";
 
 /// The structure of one file's diff.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +249,7 @@ fn spans(spans: &[DiffSpan]) -> Vec<Span> {
 fn engine_name(engine: Engine) -> String {
     match engine {
         Engine::Syntax(Grammar::Tsx) => format!("{SYNTAX}:{TSX}"),
+        Engine::Syntax(Grammar::Astro) => format!("{SYNTAX}:{ASTRO}"),
         Engine::Syntax(Grammar::Language(language)) => format!("{SYNTAX}:{}", language.name()),
         Engine::Line(reason) => format!("{LINE}:{}", fallback_name(reason)),
     }

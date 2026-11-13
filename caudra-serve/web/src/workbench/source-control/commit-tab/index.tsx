@@ -22,8 +22,9 @@ import { Action, Chevron, StatusLetter } from "../parts"
 import { NOT_IN_WORKTREE, useInWorktree } from "../working-tree"
 import { fileCommands, type FileCommands } from "../graph/actions"
 import { relativeTime } from "../graph/format"
+import { useGraphSource } from "../graph/graph-source"
 import { paint } from "../graph/lanes"
-import { Badge, sum } from "../graph/row"
+import { Badge, ChangedCounts, shownNote } from "../graph/row"
 import { FileStats, Linked, Parents } from "../graph-tab/detail"
 import { useCommitNeighbours } from "./history"
 
@@ -50,14 +51,15 @@ function CommitView({ id, tab, shown, focused, hosted }: CommitTabProps & { host
   const { client, workbench, worktree } = hosted
   const commit = tab.id
   const detail = useCommitDetail(client, commit)
-  const neighbours = useCommitNeighbours(client, commit, workbench.batch.moved, shown)
+  const worktreeRef = worktreeRefOf(worktree)
+  const [source] = useGraphSource(worktreeRef, null)
+  const neighbours = useCommitNeighbours(client, commit, workbench.batch.moved, source, shown)
   const replace = useApp(state => state.replaceCenterTab)
   const openInTab = useOpenInTab()
   const [scroller, setScroller] = useState<HTMLDivElement | null>(null)
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set())
   const files = detail?.kind === "ready" ? detail.value.files : []
   const present = useInWorktree(workbench, useMemo(() => files.map(file => file.path), [files]))
-  const worktreeRef = worktreeRefOf(worktree)
   const step = (target: string | null | undefined) => target ? () => replace(id, { ...tab, id: target }) : undefined
   const newer = step(neighbours?.newer)
   const older = step(neighbours?.older)
@@ -89,7 +91,7 @@ function CommitView({ id, tab, shown, focused, hosted }: CommitTabProps & { host
           {files.map(file => <FileSection key={file.path} file={file} client={client} commands={commands} open={!closed.has(file.path)} toggle={() => toggle(file.path)} />)}
         </NearRoot.Provider>
         {files.length === 0 && <p className="wb-empty">No files changed.</p>}
-        {detail.value.truncated && <p role="note" className="px-3 py-2 text-xs text-muted-foreground">This commit changed more files than are shown here.</p>}
+        {detail.value.truncated && <p role="note" className="px-3 py-2 text-xs text-muted-foreground">{shownNote(detail.value)}</p>}
       </div>
       {pager.peeking && neighbours?.newer && <CommitPeek client={client} id={neighbours.newer} className="right-full border-r" />}
       {pager.peeking && neighbours?.older && <CommitPeek client={client} id={neighbours.older} className="left-full border-l" />}
@@ -116,7 +118,6 @@ function CommitPeek({ client, id, className }: { client: Client; id: string; cla
 type CommitHeaderProps = { detail: CommitDetail; newer?: () => void; older?: () => void; openParent: (id: string) => void; showInGraph: () => void }
 
 function CommitHeader({ detail, newer, older, openParent, showInGraph }: CommitHeaderProps) {
-  const count = detail.files.length
   return <header aria-label="Commit" className="space-y-3 border-b p-4 text-[13px]">
     <div>
       <h2 className="text-base font-semibold break-words whitespace-pre-wrap"><Linked text={detail.summary} /></h2>
@@ -143,9 +144,7 @@ function CommitHeader({ detail, newer, older, openParent, showInGraph }: CommitH
         <Action label="Newer Commit (←)" disabled={!newer} onClick={newer}><ChevronLeftIcon /></Action>
         <Action label="Older Commit (→)" disabled={!older} onClick={older}><ChevronRightIcon /></Action>
       </span>
-      <span className="font-semibold">{count} {count === 1 ? "file" : "files"} changed</span>
-      <span className="text-(--git-added)">+{sum(detail, "additions")}</span>
-      <span className="text-destructive">−{sum(detail, "deletions")}</span>
+      <ChangedCounts detail={detail} />
       <span className="flex-1" />
       <Button variant="outline" size="xs" onClick={showInGraph}><GitGraphIcon />Show in Graph</Button>
       {detail.web_url && <OpenOnHostButton url={detail.web_url} />}

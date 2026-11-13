@@ -30,6 +30,24 @@ test("secret fields are passwords and insecure pages refuse to send them", async
   expect(help.rel).toBe("noreferrer")
 })
 
+test("an insecure page the server reached over Tailscale sends the token", async () => {
+  setSecure(false)
+  const requests: unknown[] = []
+  const { store } = await mount(<ConnectForm descriptor={DESCRIPTOR} />, async (_path, init) => {
+    if (!init?.body) return Response.json({ integrations: [DESCRIPTOR], connections: [CONNECTION], tailnet: true })
+    requests.push(JSON.parse(String(init.body)))
+    return Response.json(CONNECTION)
+  })
+  expect(document.body.textContent).toContain(SECURE_CONTEXT_REQUIRED)
+  await act(() => store.getState().refreshIntegrations())
+  expect(document.body.textContent).not.toContain(SECURE_CONTEXT_REQUIRED)
+  input("field:token").value = SECRET
+  input("field:login").value = "alex"
+  await submit()
+  expect(requests).toEqual([{ integration: DESCRIPTOR.id, host: HOST, source: "token", fields: { token: SECRET, login: "alex" } }])
+  expect(document.querySelector('[role="alert"]')).toBeNull()
+})
+
 test.each([true, false])("submitted tokens never enter the store and clear even on failure: %p", async success => {
   setSecure(true)
   const requests: unknown[] = []

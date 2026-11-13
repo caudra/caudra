@@ -13,7 +13,7 @@
 //! The layout is a pure function of the commits before the window, so a page
 //! laid out on its own matches the same rows of the whole history.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use serde::Serialize;
@@ -21,8 +21,11 @@ use serde::Serialize;
 use super::repo::Upstream;
 
 /// How many accent colours the lines that are not the checked-out branch, its
-/// upstream or their merge base take in turn.
-pub const PALETTE_SIZE: u8 = 5;
+/// upstream or their merge base pick from.
+pub const PALETTE_SIZE: u8 = 10;
+/// FNV-1a's 32-bit offset basis and prime.
+const FNV_OFFSET: u32 = 0x811c_9dc5;
+const FNV_PRIME: u32 = 0x0100_0193;
 
 /// The colour a lane is drawn in, which a frontend maps to its theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -38,11 +41,26 @@ pub enum LaneColor {
     Palette(u8),
 }
 
+impl LaneColor {
+    /// The accent colour a line named `name` always takes, whatever opened
+    /// before it or which history is shown.
+    pub fn named(name: &str) -> Self {
+        let hash = name.bytes().fold(FNV_OFFSET, |hash, byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(FNV_PRIME)
+        });
+        Self::Palette((hash % u32::from(PALETTE_SIZE)) as u8)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Lane {
     /// The commit this lane runs down to.
     pub id: String,
     pub color: LaneColor,
+    /// Whether only remote-tracking branches reach that commit. Left out when
+    /// false, as nearly every lane is, to keep a page small.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub remote_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -96,6 +114,11 @@ pub struct GraphContext<'a> {
     /// Adds the incoming and outgoing rows. Only a history of `HEAD` and its
     /// upstream holds both sides of the divergence they stand for.
     pub changes: bool,
+    /// The commits only remote-tracking branches reach, whose lanes say so.
+    pub remote_only: Option<&'a HashSet<String>>,
+    /// The branch each named commit gives the line it opens its colour by.
+    /// A line opening at any other commit takes its colour by the commit id.
+    pub lane_names: Option<&'a HashMap<String, String>>,
 }
 
 #[derive(Clone)]
@@ -120,27 +143,18 @@ impl<'a> Interner<'a> {
         })
     }
 
-    fn lanes(&self, slots: &[Slot]) -> Vec<Lane> {
+    fn lanes(&self, slots: &[Slot], remote_only: Option<&HashSet<String>>) -> Vec<Lane> {
         slots
             .iter()
-            .map(|slot| Lane {
-                id: self.names[slot.target].to_owned(),
-                color: slot.color,
+            .map(|slot| {
+                let id = self.names[slot.target];
+                Lane {
+                    id: id.to_owned(),
+                    color: slot.color,
+                    remote_only: remote_only.is_some_and(|remote_only| remote_only.contains(id)),
+                }
             })
             .collect()
-    }
-}
-
-#[derive(Default)]
-struct Palette {
-    next: u8,
-}
-
-impl Palette {
-    fn take(&mut self) -> LaneColor {
-        let color = LaneColor::Palette(self.next);
-        self.next = (self.next + 1) % PALETTE_SIZE;
-        color
     }
 }
 
@@ -193,10 +207,11 @@ pub fn layout(
 
 struct Builder<'a> {
     interner: Interner<'a>,
+    remote_only: Option<&'a HashSet<String>>,
+    lane_names: Option<&'a HashMap<String, String>>,
     anchors: Anchors,
     outgoing: Option<Marker>,
     incoming: Option<Marker>,
-    palette: Palette,
     lanes: Vec<Slot>,
     layout: GraphLayout,
 }
@@ -242,9 +257,10 @@ impl<'a> Builder<'a> {
                 base,
             },
             interner,
+            remote_only: context.remote_only,
+            lane_names: context.lane_names,
             outgoing,
             incoming,
-            palette: Palette::default(),
             lanes: Vec::new(),
             layout: GraphLayout::default(),
         }
@@ -267,7 +283,7 @@ impl<'a> Builder<'a> {
             .anchors
             .color(target)
             .or_else(|| column.map(|column| self.lanes[column].color))
-            .unwrap_or_else(|| self.palette.take());
+            .unwrap_or_else(|| self.named(commit.id));
         let mut output = Vec::with_capacity(self.lanes.len() + commit.parents.len());
         let mut parents = commit.parents.iter();
         for (index, lane) in self.lanes.iter().enumerate() {
@@ -295,7 +311,7 @@ impl<'a> Builder<'a> {
             let color = self
                 .anchors
                 .color(target)
-                .unwrap_or_else(|| self.palette.take());
+                .unwrap_or_else(|| self.named(parent));
             output.push(Slot { target, color });
         }
 
@@ -308,6 +324,12 @@ impl<'a> Builder<'a> {
         };
         let column = column.unwrap_or(self.lanes.len());
         self.step(Some(commit.id), kind, column, color, output, visible);
+    }
+
+    /// The colour of a line opening at `id`, by the branch there if any.
+    fn named(&self, id: &str) -> LaneColor {
+        let name = self.lane_names.and_then(|names| names.get(id));
+        LaneColor::named(name.map_or(id, String::as_str))
     }
 
     fn marker(&mut self, target: usize, kind: RowKind, color: LaneColor, visible: bool) {
@@ -347,8 +369,8 @@ impl<'a> Builder<'a> {
                 kind,
                 column,
                 color,
-                input: self.interner.lanes(&self.lanes),
-                output: self.interner.lanes(&output),
+                input: self.interner.lanes(&self.lanes, self.remote_only),
+                output: self.interner.lanes(&output, self.remote_only),
             });
         }
         self.lanes = output;
@@ -360,6 +382,7 @@ mod tests {
     use super::{
         GraphCommit, GraphContext, GraphLayout, GraphRow, LaneColor, RowKind, Upstream, layout,
     };
+    use std::collections::{HashMap, HashSet};
     use std::ops::Range;
     use test_case::test_case;
 
@@ -497,27 +520,42 @@ mod tests {
     }
 
     #[test]
-    fn a_merge_keeps_its_line_and_opens_the_next_colour() {
+    fn a_merge_keeps_its_line_and_colours_the_merged_one_by_its_commit() {
         let laid = lay_out(MERGE, &GraphContext::default(), EVERYTHING);
         let first = &laid.rows[0];
         assert_eq!(first.kind, RowKind::Merge, "{WRONG_LANES}");
+        let (merge, merged) = (LaneColor::named("m"), LaneColor::named("b"));
         assert_eq!(
             first
                 .output
                 .iter()
                 .map(|lane| lane.color)
                 .collect::<Vec<_>>(),
-            [LaneColor::Palette(0), LaneColor::Palette(1)],
+            [merge, merged],
             "{WRONG_COLORS}"
         );
         assert_eq!(
             colors(&laid),
-            [
-                LaneColor::Palette(0),
-                LaneColor::Palette(0),
-                LaneColor::Palette(1),
-                LaneColor::Palette(0),
-            ],
+            [merge, merge, merged, merge],
+            "{WRONG_COLORS}"
+        );
+    }
+
+    #[test_case(CONVERGING ; "alone")]
+    #[test_case(&[("t0", &["p"]), ("t1", &["p"]), ("t2", &["p"]), ("p", &[])] ; "below a new line")]
+    fn a_line_takes_its_colour_by_its_branch_whatever_opens_before_it(history: History) {
+        let names = HashMap::from([("t2".to_owned(), "feature".to_owned())]);
+        let context = GraphContext {
+            lane_names: Some(&names),
+            ..GraphContext::default()
+        };
+
+        let laid = lay_out(history, &context, EVERYTHING);
+
+        let row = laid.rows.iter().find(|row| row.id.as_deref() == Some("t2"));
+        assert_eq!(
+            row.map(|row| row.color),
+            Some(LaneColor::named("feature")),
             "{WRONG_COLORS}"
         );
     }
@@ -536,6 +574,7 @@ mod tests {
             head: Some("tip"),
             upstream: Some(&upstream),
             changes: true,
+            ..GraphContext::default()
         };
         let whole = lay_out(BRANCHY, &context, EVERYTHING);
 
@@ -562,6 +601,7 @@ mod tests {
             head: Some("mine2"),
             upstream: Some(&upstream),
             changes: true,
+            ..GraphContext::default()
         };
 
         let laid = lay_out(DIVERGED, &context, EVERYTHING);
@@ -614,6 +654,7 @@ mod tests {
             head: Some("mine2"),
             upstream: Some(&upstream),
             changes: true,
+            ..GraphContext::default()
         };
 
         let laid = lay_out(DIVERGED, &context, 1..3);
@@ -628,6 +669,7 @@ mod tests {
             head: Some("mine2"),
             upstream: Some(&upstream),
             changes: false,
+            ..GraphContext::default()
         };
 
         let laid = lay_out(DIVERGED, &context, EVERYTHING);
@@ -639,6 +681,24 @@ mod tests {
             "{WRONG_ROWS}"
         );
         assert_eq!(laid.rows[2].color, LaneColor::Remote, "{WRONG_COLORS}");
+    }
+
+    #[test]
+    fn a_lane_to_a_remote_only_commit_says_so_past_the_window_too() {
+        let remote_only = HashSet::from(["b".to_owned(), "o".to_owned()]);
+        let context = GraphContext {
+            remote_only: Some(&remote_only),
+            ..GraphContext::default()
+        };
+
+        let laid = lay_out(MERGE, &context, 0..1);
+
+        let lanes: Vec<(&str, bool)> = laid.rows[0]
+            .output
+            .iter()
+            .map(|lane| (lane.id.as_str(), lane.remote_only))
+            .collect();
+        assert_eq!(lanes, [("a", false), ("b", true)], "{WRONG_LANES}");
     }
 
     #[test]
@@ -658,7 +718,7 @@ mod tests {
         assert_eq!(
             colors(&laid),
             [
-                LaneColor::Palette(0),
+                LaneColor::named("c"),
                 LaneColor::Current,
                 LaneColor::Current
             ],

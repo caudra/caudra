@@ -30,6 +30,9 @@ const HUNKS_COMMIT = "Add hunks"
 const HUNK_LINES = Array.from({ length: 20 }, (_, index) => `export const line${index + 1} = ${index + 1}`)
 const HUNK_EDITS = new Set([1, 17])
 const EDIT_SUFFIX = " + 100"
+const MERGED_TIP = "Validate login input"
+const MERGED_INTO_MAIN = "Merged into origin/main"
+const UPSTREAM_WORK = "Upstream work"
 const exec = promisify(execFile)
 
 async function fixture(name: string) {
@@ -419,4 +422,43 @@ test("a shallow clone notes where its history ends, its edge commit links no par
   await notice.getByRole("button", { name: "Fetch More", exact: true }).click()
   await expect(notice).toHaveCount(0, { timeout: GIT_TIMEOUT })
   await expect(sidebarGraph.getByRole("treeitem", { name: "Initial commit", exact: true })).toBeAttached()
+})
+
+test("a merged branch and its upstream share one muted label, and Local + Upstreams adds what only upstreams reach", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const { runtime, root, git } = await fixture(`scm-remotes-${info.project.name}`)
+  const clone = `${root}-clone`
+  await exec("git", ["clone", "-q", `file://${root}`, clone], { env: runtime.env })
+  const cloned = async (...args: string[]) => (await exec("git", args, { cwd: clone, env: runtime.env })).stdout.trim()
+  await cloned("branch", "-q", "--track", "feature/login", "origin/feature/login")
+  await cloned("branch", "-q", "--track", "topic", "origin/topic")
+  await git("switch", "-q", "topic")
+  await writeFile(join(root, "upstream.ts"), "export const upstream = 1\n")
+  await git("add", ".")
+  await git("commit", "-q", "-m", UPSTREAM_WORK)
+  await git("switch", "-q", "main")
+  await cloned("fetch", "-q")
+  const errors: string[] = []
+  page.on("pageerror", error => errors.push(error.message))
+  const session = await signIn(page, runtime, clone)
+
+  const commits = await openGraph(page, session)
+  const row = (name: string) => commits.getByRole("row", { name, exact: true })
+  const merged = row(MERGED_TIP).locator(`[title$="${MERGED_INTO_MAIN}"]`)
+  await expect(merged).toContainText("feature/login")
+  await expect(merged.getByLabel("origin/feature/login", { exact: true })).toBeVisible()
+  await expect(merged.getByLabel("Merged", { exact: true })).toBeVisible()
+
+  const choose = async (from: string, to: string) => {
+    await page.getByRole("button", { name: `Graph source: ${from}`, exact: true }).click()
+    await page.getByRole("menuitemradio", { name: to, exact: true }).click()
+    await expect(page.getByRole("button", { name: `Graph source: ${to}`, exact: true })).toBeVisible()
+  }
+  await choose("Auto", "Local Branches")
+  await expect(row(PICKED)).toBeVisible()
+  await expect(row(UPSTREAM_WORK)).toHaveCount(0)
+  await choose("Local Branches", "Local + Upstreams")
+  await expect(row(UPSTREAM_WORK)).toBeVisible()
+  await expect(row(PICKED).getByText("↓1", { exact: true })).toBeVisible()
+  expect(errors).toEqual([])
 })

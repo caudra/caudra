@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/sidebar"
 import { ScopePicker } from "@/projects/scope-picker"
 import { SearchBox, SessionList } from "@/sessions/session-list"
+import { SessionRail } from "@/sessions/session-rail"
 import { useApp } from "@/store"
 
 /** Lists the nodes once the server is reachable, which the event stream
@@ -44,7 +45,8 @@ function useListedSessions() {
 }
 
 /** The sessions, under the page's own buttons on a wide screen, where a phone has its top bar.
- * Collapsed there, it is a rail of those buttons, which stay where they were. The list stays
+ * Collapsed there, it is a rail of those buttons, which stay where they were, and under them a
+ * mark for each session that needs the user, is pinned, works or finished unseen. The list stays
  * mounted behind the rail, so it comes back as it was. */
 export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
   const { open, isMobile } = useSidebar()
@@ -67,9 +69,12 @@ export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
           <ScopePicker />
         </div>
       </SidebarHeader>
-      <SidebarContent className={cn(railed && "invisible")}>
-        <SessionList />
-      </SidebarContent>
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <SidebarContent className={cn(railed && "invisible")}>
+          <SessionList />
+        </SidebarContent>
+        {railed && <SessionRail />}
+      </div>
       <SidebarFooter className={railed ? "items-center px-0 py-1" : "border-t p-0"}>
         <SettingsMenu iconOnly={railed} />
       </SidebarFooter>

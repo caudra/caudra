@@ -31,7 +31,7 @@ export const connectionSchema = z.object({
   id: z.string(), integration: z.string(), host: z.string(), source: sourceSchema, account: personSchema.nullable(),
   status: z.enum(["connected", "unauthorized", "unreachable", "unchecked"]), detail: z.string().nullable(),
 })
-export const integrationsSchema = z.object({ integrations: z.array(descriptorSchema), connections: z.array(connectionSchema) })
+export const integrationsSchema = z.object({ integrations: z.array(descriptorSchema), connections: z.array(connectionSchema), tailnet: z.boolean().optional() })
 export const connectSchema = z.object({ integration: z.string(), host: z.string(), source: sourceSchema, fields: z.record(z.string(), z.string()) })
 export const reasonSchema = z.enum(["not_connected", "unauthorized", "forbidden", "not_found", "rate_limited", "unreachable", "unsupported", "invalid", "conflict", "failed"])
 export const errorSchema = z.object({ error: z.string(), reason: reasonSchema, retry_at: time.nullable() })

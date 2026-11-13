@@ -2,20 +2,33 @@ import { afterAll, afterEach, beforeAll, expect, jest, mock, spyOn, test } from 
 import { act } from "react"
 
 import { tabId, worktreeKey } from "@/center/model"
+import type { Repo } from "@/integrations/schema"
+import { CONNECTION, DESCRIPTOR, HOST, REPO, REQUEST } from "@/integrations/testing"
 import { SELF_NODE } from "@/lib/node"
+import type { AppStore } from "@/store"
 import { WorkbenchError } from "../../client"
-import type { CommitDetail, FetchRequest, GitGraph, GitStatus, GraphQuery, Tree } from "../../schema"
+import type { CommitDetail, FetchRequest, GitGraph, GitRefs, GitStatus, GraphQuery, Tree } from "../../schema"
 import { GRAPH_VIEW } from "../file-view"
 import { mountSourceControl, unmountAll } from "../testing"
 import { FETCH_MORE_COMMITS } from "../use-git"
-import { AUTO_SOURCE } from "./source-menu"
+import { AUTO_SOURCE, GRAPH_SOURCE_KEY } from "./graph-source"
+import { BRANCH_FILTER, NO_BRANCH_MATCHES } from "./source-menu"
 import { MAX_SEEK_PAGES, PAGE } from "./use-graph"
 
 const STATUS: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [], untracked: [], truncated: false }
-const COMMIT = { body: null, author: "Ada", email: "ada@example.invalid", committed: 1_700_000_000, boundary: false }
+const COMMIT = { body: null, author: "Ada", email: "ada@example.invalid", committed: 1_700_000_000, boundary: false, remote_only: false }
 const UPSTREAM = { name: "origin/main", tip: "c3", ahead: 1, behind: 1, merge_base: "c1" }
 const MERGE = "merge feature"
 const FEATURE = "feature"
+const BRANCH_STATES = {
+  default: { name: UPSTREAM.name, target: UPSTREAM.tip },
+  branches: [
+    { name: "main", kind: "branch" as const, upstream: { name: UPSTREAM.name, ahead: UPSTREAM.ahead, behind: UPSTREAM.behind }, base: null },
+    { name: FEATURE, kind: "branch" as const, upstream: null, base: { state: "merged" as const } },
+  ],
+}
+const MAIN_LABEL = `[title="main\n1 ahead of, 1 behind ${UPSTREAM.name}"]`
+const FEATURE_LABEL = `[title="${FEATURE}\nMerged into ${UPSTREAM.name}"]`
 const COMMAND = { stdout: "", stderr: "", truncated: false }
 const CONFLICT = 409
 const GRAPH: GitGraph = {
@@ -38,7 +51,7 @@ const GRAPH: GitGraph = {
   upstream: UPSTREAM,
 }
 const RENAME = { path: "src/c.ts", from: "old/c.ts", status: "R" as const, stats: { additions: 0, deletions: 0 } }
-const DETAIL: CommitDetail = { ...GRAPH.commits[0]!, files: [{ path: "src/a.ts", status: "M", stats: { additions: 1, deletions: 0 } }, RENAME], truncated: false, web_url: null }
+const DETAIL: CommitDetail = { ...GRAPH.commits[0]!, files: [{ path: "src/a.ts", status: "M", stats: { additions: 1, deletions: 0 } }, RENAME], truncated: false, total: 2, web_url: null }
 const entry = (path: string, kind: "file" | "directory") => ({ path, kind, symlink: false, bytes: 0 })
 const WORKTREE_FILES: Record<string, Tree> = { "": { entries: [entry("src", "directory")], truncated: false }, src: { entries: [entry("src/a.ts", "file")], truncated: false } }
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
@@ -56,20 +69,28 @@ afterAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", cl
 const SHALLOW: GitGraph = { ...GRAPH, shallow: true, commits: [GRAPH.commits[0]!, { ...GRAPH.commits[1]!, boundary: true }] }
 const SHALLOW_NOTICE = "History is shallow: older commits were not cloned"
 
-async function mount(children = WORKTREE_FILES, graph: GitGraph | ((query: GraphQuery) => GitGraph) = GRAPH, detail: CommitDetail = DETAIL) {
+const REFS: GitRefs = {
+  branches: [{ name: "main", target: "c2" }, { name: FEATURE, target: "f1" }], remotes: [{ name: UPSTREAM.name, target: UPSTREAM.tip }], tags: [],
+  current: "main", upstream: UPSTREAM, remote_names: ["origin"], branch_states: BRANCH_STATES, fetched_at: null,
+}
+
+async function mount(children = WORKTREE_FILES, graph: GitGraph | ((query: GraphQuery) => GitGraph) = GRAPH, detail: CommitDetail = DETAIL, refs: Partial<GitRefs> = {}, worktree: object = {}, prepare?: (store: AppStore) => void) {
   const client = {
-    refs: async () => ({ branches: [], remotes: [], tags: [], current: "main", upstream: UPSTREAM, remote_names: ["origin"] }),
+    refs: async () => ({ ...REFS, ...refs }),
     graph: mock(async (query: GraphQuery) => typeof graph === "function" ? graph(query) : graph),
     fetchRemote: mock(async (_request?: FetchRequest) => COMMAND),
     commitDetail: mock(async (_id: string) => detail),
-    range: mock(async (_base: string, _head: string) => ({ files: DETAIL.files, truncated: false })),
+    range: mock(async (_base: string, _head: string) => ({ files: DETAIL.files, truncated: false, total: 2 })),
     deleteTag: mock(async (_name: string) => COMMAND),
+    deleteRemoteBranch: mock(async (_name: string) => COMMAND),
+    switchBranch: mock(async (_name: string) => COMMAND),
+    fastForwardSwitch: mock(async (_name: string) => COMMAND),
     deleteBranch: mock(async (_name: string, force?: boolean) => {
       if (!force) throw new WorkbenchError(CONFLICT, `${FEATURE} is not fully merged`)
       return COMMAND
     }),
   }
-  return { client, ...await mountSourceControl(client, STATUS, children) }
+  return { client, ...await mountSourceControl(client, STATUS, children, worktree, prepare) }
 }
 
 const rows = () => [...document.querySelectorAll<HTMLElement>('[role="tree"][aria-label="Commit graph"] [role="treeitem"]')]
@@ -81,12 +102,36 @@ test("rows show the outgoing and incoming changes, each commit's lanes, summary,
   expect(rows().map(element => element.getAttribute("aria-label"))).toEqual(["Outgoing Changes", MERGE, "Incoming Changes (origin/main)", "feature work"])
   const merge = row(MERGE)
   expect(merge.textContent).toContain("Ada")
-  expect(merge.querySelector('[title="main"]')).not.toBeNull()
+  expect(merge.querySelector(MAIN_LABEL)!.textContent).toBe("main↑1↓1")
   expect(merge.textContent).toContain("+2")
   expect(merge.querySelectorAll("svg path").length).toBeGreaterThan(0)
   expect(row("Outgoing Changes").getAttribute("aria-expanded")).toBe("false")
   expect(document.body.textContent).not.toContain(SHALLOW_NOTICE)
   expect(merge.querySelector("path[stroke-dasharray]")).toBeNull()
+})
+
+test("a branch the default branch has every commit of reads as merged into it", async () => {
+  await mount()
+
+  const label = row("feature work").querySelector(FEATURE_LABEL)!
+  expect(label.querySelector('[aria-label="Merged"]')).not.toBeNull()
+})
+
+test("an open change request shows after its head commit's labels and opens its tab, and a merged one at an unmerged branch reads as merged by it", async () => {
+  const merged = { ...REQUEST, number: 7, head_sha: "f1", state: "merged" as const }
+  const changeRequests = mock(async (_repo: Repo, query?: { state?: string }) => ({ items: query?.state === "open" ? [{ ...REQUEST, head_sha: "c2" }] : [merged], next_cursor: null }))
+  const unmerged = { branch_states: { ...BRANCH_STATES, branches: [{ ...BRANCH_STATES.branches[1]!, base: { state: "unmerged" as const, ahead: 1 } }] } }
+  const openCenterTab = mock((_tab: object, _options?: object) => {})
+  await mount(WORKTREE_FILES, GRAPH, DETAIL, unmerged, { remotes: [{ name: "origin", host: HOST, path: REPO }] }, store => {
+    store.setState({ integrations: { integrations: [DESCRIPTOR], connections: [CONNECTION] }, integrationsClient: { ...store.getState().integrationsClient, changeRequests }, refreshIntegrations: async () => {}, openCenterTab })
+  })
+  await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)))
+
+  expect(row(FEATURE_WORK).querySelector(`[title="${FEATURE}\nMerged by #${merged.number}"] [aria-label="Merged"]`)).not.toBeNull()
+  const pill = row(MERGE).querySelector<HTMLButtonElement>(`[aria-label="Open #${REQUEST.number}"]`)!
+  expect(pill.title).toBe(`${REQUEST.title}\n${HOST}/${REPO}`)
+  await act(async () => pill.click())
+  expect(openCenterTab.mock.calls).toEqual([[{ kind: "change-request", host: HOST, repo: REPO, number: REQUEST.number }, { focus: true }]])
 })
 
 test("a shallow history ends in a dashed lane and a notice that fetches more of it, or all of it", async () => {
@@ -204,7 +249,7 @@ test("the +N chip lists every ref on the commit, and a tag's Delete Tag deletes 
 
 test("the checked-out branch can be neither checked out nor deleted from its ref menu", async () => {
   await mount()
-  await act(async () => { row(MERGE).querySelector('[title="main"]')!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })) })
+  await act(async () => { row(MERGE).querySelector(MAIN_LABEL)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })) })
   await act(async () => menuItem("main").click())
 
   expect(menuItem("Checkout").hasAttribute("data-disabled")).toBe(true)
@@ -213,7 +258,7 @@ test("the checked-out branch can be neither checked out nor deleted from its ref
 
 test("deleting a branch with unmerged commits asks again before forcing it", async () => {
   const { client } = await mount()
-  await act(async () => { row("feature work").querySelector(`[title="${FEATURE}"]`)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })) })
+  await act(async () => { row("feature work").querySelector(FEATURE_LABEL)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })) })
   expect(document.querySelector('[role="menu"]')!.textContent).toContain(FEATURE)
 
   await act(async () => menuItem("Delete Branch…").click())
@@ -223,6 +268,57 @@ test("deleting a branch with unmerged commits asks again before forcing it", asy
 
   expect(client.deleteBranch.mock.calls).toEqual([[FEATURE, false], [FEATURE, true]])
   expect(document.querySelector('[role="dialog"]')).toBeNull()
+})
+
+const REMOTE_FEATURE = `origin/${FEATURE}`
+/** The graph with `feature`'s commit named only by its remote branch. */
+const REMOTE_GRAPH: GitGraph = { ...GRAPH, commits: [GRAPH.commits[0]!, { ...GRAPH.commits[1]!, refs: [{ kind: "remote", name: REMOTE_FEATURE }] }] }
+const remoteFeature = (upstream: { ahead: number; behind: number } | null) => ({
+  branch_states: { ...BRANCH_STATES, branches: [{ name: FEATURE, kind: "branch" as const, upstream: upstream && { name: REMOTE_FEATURE, ...upstream }, base: null }] },
+})
+const openRemoteMenu = () => act(async () => { row("feature work").querySelector(`[title="${REMOTE_FEATURE}"]`)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })) })
+
+test("a remote branch's menu fetches its remote, and deletes it on the remote once confirmed", async () => {
+  const { client } = await mount(WORKTREE_FILES, REMOTE_GRAPH)
+  await openRemoteMenu()
+  await act(async () => menuItem("Fetch origin").click())
+  expect(client.fetchRemote.mock.calls).toEqual([[{ remote: "origin" }]])
+
+  await openRemoteMenu()
+  await act(async () => menuItem("Delete Remote Branch…").click())
+  expect(document.querySelector('[role="dialog"]')!.textContent).toContain(`${FEATURE} is deleted on origin, for everyone who fetches from it`)
+  await act(async () => dialogButton("Delete Remote Branch").click())
+  expect(client.deleteRemoteBranch.mock.calls).toEqual([[REMOTE_FEATURE]])
+})
+
+test.each<[string, { ahead: number; behind: number } | null, string | null, string[]]>([
+  ["a local branch that tracks it and is behind fast-forwards", { ahead: 0, behind: 2 }, "Fast-forward and Switch", ["fastForwardSwitch"]],
+  ["a local branch that is behind can still switch as it is", { ahead: 0, behind: 2 }, "Switch Only", ["switchBranch"]],
+  ["a local branch that diverged only switches as it is", { ahead: 1, behind: 2 }, "Switch Only", ["switchBranch"]],
+  ["a local branch level with it switches at once", { ahead: 0, behind: 0 }, null, ["switchBranch"]],
+  ["no local branch switches at once", null, null, ["switchBranch"]],
+])("checking out a remote branch: %s", async (_, upstream, choice, called) => {
+  const { client } = await mount(WORKTREE_FILES, REMOTE_GRAPH, DETAIL, remoteFeature(upstream))
+  await openRemoteMenu()
+  await act(async () => menuItem("Checkout").click())
+  if (choice) {
+    const buttons = [...document.querySelectorAll('[role="dialog"] button')].map(button => button.textContent)
+    expect(buttons.includes("Fast-forward and Switch")).toBe(upstream!.ahead === 0)
+    await act(async () => dialogButton(choice).click())
+  }
+
+  const calls = { switchBranch: client.switchBranch.mock.calls, fastForwardSwitch: client.fastForwardSwitch.mock.calls }
+  expect(Object.entries(calls).filter(([, made]) => made.length > 0).map(([name, made]) => [name, made])).toEqual(called.map(name => [name, [[REMOTE_FEATURE]]]))
+})
+
+test("with more than one remote, Fetch offers every remote and each one", async () => {
+  const { client } = await mount(WORKTREE_FILES, GRAPH, DETAIL, { remote_names: ["origin", "upstream"] })
+  await act(async () => { document.querySelector('[aria-label="More Fetch Actions"]')!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" })) })
+  await act(async () => menuItem("Fetch All Remotes").click())
+  await act(async () => { document.querySelector('[aria-label="More Fetch Actions"]')!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" })) })
+  await act(async () => menuItem("Fetch upstream").click())
+
+  expect(client.fetchRemote.mock.calls).toEqual([[{ all: true }], [{ remote: "upstream" }]])
 })
 
 test("Copy Tag offers each of a commit's tags", async () => {
@@ -327,6 +423,70 @@ async function settle(client: { graph: { mock: { calls: unknown[] } } }) {
     await act(async () => { await Bun.sleep(0) })
   }
 }
+
+const openSourceMenu = () => act(async () => {
+  document.querySelector('[aria-label="Graph source"]')!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }))
+})
+const menuChoice = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"], [role="menuitemcheckbox"], [role="menuitem"]')].find(element => element.textContent === label)!
+const lastSource = (client: { graph: { mock: { calls: [GraphQuery][] } } }) => {
+  const { offset: _, limit: __, ...source } = client.graph.mock.calls.at(-1)![0]
+  return source
+}
+
+test("the source menu's choice holds for the worktree, and Remotes hides a remote's branches from All Branches", async () => {
+  const { client } = await mount()
+  await openSourceMenu()
+  await act(async () => menuChoice("Local + Upstreams").click())
+  expect(lastSource(client)).toEqual({ source: "tracked" })
+
+  await openSourceMenu()
+  expect(menuChoice("Remotes").hasAttribute("data-disabled")).toBe(true)
+  await act(async () => menuChoice("All Branches").click())
+  await openSourceMenu()
+  await act(async () => menuChoice("Remotes").click())
+  await act(async () => menuChoice("origin").click())
+  expect(lastSource(client)).toEqual({ source: "all", hide_remotes: ["origin"] })
+
+  unmountAll()
+  const { client: again } = await mount()
+  expect(lastSource(again)).toEqual({ source: "all", hide_remotes: ["origin"] })
+})
+
+test("the Branch menu groups the branches under Local and each remote", async () => {
+  await mount()
+  await openSourceMenu()
+  await act(async () => menuChoice("Branch").click())
+
+  const groups = [...document.querySelectorAll('[role="menu"] [role="group"][aria-label]')].map(group => [group.getAttribute("aria-label"), [...group.querySelectorAll('[role="menuitemradio"]')].map(item => item.textContent)])
+  expect(groups).toEqual([["Local", ["main", FEATURE]], ["origin", [UPSTREAM.name]]])
+})
+
+test("the Branch menu's filter has the focus, keeps the branches that match, and Enter shows the first", async () => {
+  const { client } = await mount()
+  await openSourceMenu()
+  await act(async () => menuChoice("Branch").click())
+  const filter = document.querySelector<HTMLInputElement>(`input[aria-label="${BRANCH_FILTER}"]`)!
+  const filterBy = (text: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(filter, text)
+    filter.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+  const shown = () => [...document.querySelectorAll('[role="menu"] [role="group"][aria-label] [role="menuitemradio"]')].map(item => item.textContent)
+  expect(document.activeElement).toBe(filter)
+
+  await filterBy("nothing like it")
+  expect(document.body.textContent).toContain(NO_BRANCH_MATCHES)
+  await filterBy(FEATURE.slice(0, 4).toUpperCase())
+  expect(shown()).toEqual([FEATURE])
+  await act(async () => { filter.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })) })
+
+  expect(lastSource(client)).toEqual({ source: "ref", ref: FEATURE })
+})
+
+test("a stored branch that is gone falls back to Auto", async () => {
+  localStorage.setItem(GRAPH_SOURCE_KEY, JSON.stringify([[worktreeKey(WORKTREE), { source: "ref", ref: "gone" }]]))
+  const { client } = await mount()
+  expect(lastSource(client)).toEqual(AUTO_SOURCE)
+})
 
 const sources = (client: { graph: { mock: { calls: [GraphQuery][] } } }) => new Set(client.graph.mock.calls.map(([query]) => query.source))
 

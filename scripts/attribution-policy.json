@@ -292,6 +292,21 @@
         "supplements/THIRD_PARTY_LICENSES/Rmcp.txt"
       ]
     },
+    "tree-sitter-astro-next@0.1.1": {
+      "expression": "Apache-2.0",
+      "reason": "Cargo.toml declares the lowercase operator in \"MIT or Apache-2.0\", which is not valid SPDX. The published crate ships only LICENSE, the Apache License 2.0, and its README licenses it under Apache-2.0, so select Apache-2.0. Its .cargo_vcs_info.json pins upstream revision 15a3b95bf444b68b698dfb2ae6921d33e464b9f8.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "794a4a59fc2d88e49b4bc41fef9522d77184a36f4e68bbaf545cd1eb2364c46e",
+        "declared_license": "MIT or Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "15a3b95bf444b68b698dfb2ae6921d33e464b9f8"
+          },
+          "path_in_vcs": ""
+        }
+      }
+    },
     "ring@0.17.14": {
       "reason": "Retain both license branches and native subcomponent notices; do not reduce AND to OR.",
       "required_files": [

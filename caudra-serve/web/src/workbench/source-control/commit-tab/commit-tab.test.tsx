@@ -15,6 +15,7 @@ import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { drag as dragFinger, hold as holdFinger, lift as liftFinger, settled as settledTransform, tap, type At, type Finger } from "@/test/touch"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "../../editors"
 import type { CommitDetail, DiffQuery } from "../../schema"
+import { SHOWN_ONLY, shownNote } from "../graph/row"
 import { NOT_CLONED } from "../graph-tab/detail"
 import CommitTab from "."
 
@@ -41,6 +42,7 @@ const DETAIL: CommitDetail = {
     { path: "src/new.ts", from: "src/old.ts", status: "R", stats: { additions: 0, deletions: 0 } },
   ],
   truncated: false,
+  total: 2,
   web_url: PAGE,
   boundary: false,
 }
@@ -197,9 +199,12 @@ test("a file opens as it is now, revealed in Files, or as its change in a diff t
   expect(store.getState().center.tabs[tabId(diff)]).toEqual(diff)
 })
 
-test("a commit with more files than listed says so", async () => {
-  await mount({ ...DETAIL, truncated: true })
-  expect(document.querySelector('[role="note"]')!.textContent).toContain("more files than are shown")
+test("a commit with more files than listed gives the total and says which files it shows", async () => {
+  const capped = { ...DETAIL, truncated: true, total: 5 }
+  await mount(capped)
+  expect(document.querySelector('header[aria-label="Commit"]')!.textContent).toContain("2 of 5 files changed")
+  expect(document.querySelector('[role="note"]')!.textContent).toBe(shownNote(capped))
+  expect(document.querySelector(`[title="${SHOWN_ONLY}"]`)!.textContent).toBe("+3")
 })
 
 test("a commit tab is kept with the layout and restored from it", async () => {

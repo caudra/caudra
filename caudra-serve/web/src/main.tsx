@@ -9,6 +9,7 @@ import { openAcpSocket, socketUrl } from "@/acp/socket"
 import { appRouter, routerSessionRoute, syncSessionRoute } from "@/router"
 import { frameScheduler } from "@/lib/frame"
 import { takeLoginCode } from "@/lib/login-link"
+import { treatPenHoverAsMouse } from "@/lib/pen-hover"
 import { randomId } from "@/lib/random-id"
 import { createAppStore, StoreContext } from "@/store"
 
@@ -22,6 +23,8 @@ const styleNonce = document.querySelector<HTMLMetaElement>(
 if (styleNonce) {
   setNonce(styleNonce)
 }
+
+treatPenHoverAsMouse(window)
 
 function later(run: () => void, ms: number): () => void {
   const timer = setTimeout(run, ms)

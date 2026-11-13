@@ -11,8 +11,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::mem;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -489,7 +489,8 @@ impl Watch {
     }
 }
 
-/// What became of a directory [`HostWatch::sync`] was asked to watch.
+/// What became of a directory [`HostWatch::sync`] or [`DirWatch::sync`] was
+/// asked to watch.
 enum Placement {
     Watched,
     /// Absent when last asked, so each sync spends one `stat` on whether it
@@ -498,6 +499,55 @@ enum Placement {
     /// Present but refused, for permissions or the watch limit, and not asked
     /// again while it stays listed.
     Refused,
+}
+
+/// Directories watched each on its own and never recursively, so every watch
+/// is a single `inotify_add_watch` and nothing is left for a registration
+/// thread to do.
+#[derive(Default)]
+struct Placements(HashMap<PathBuf, Placement>);
+
+impl Placements {
+    /// Watches exactly `dirs` from now on, answering whether any watch was
+    /// placed afresh. A directory already watched or already refused costs
+    /// nothing.
+    fn sync(&mut self, watcher: &mut RecommendedWatcher, dirs: &HashSet<PathBuf>) -> bool {
+        self.0.retain(|dir, placement| {
+            let listed = dirs.contains(dir);
+            if !listed && matches!(placement, Placement::Watched) {
+                let _ = watcher.unwatch(dir);
+            }
+            listed
+        });
+        let mut placed = false;
+        for dir in dirs {
+            let retry = match self.0.get(dir) {
+                None => true,
+                Some(Placement::Missing) => dir.is_dir(),
+                Some(Placement::Watched | Placement::Refused) => false,
+            };
+            if retry {
+                let placement = place(watcher, dir);
+                placed |= matches!(placement, Placement::Watched);
+                self.0.insert(dir.clone(), placement);
+            }
+        }
+        placed
+    }
+
+    /// Places `path` afresh when it is listed, answering whether it is
+    /// watched now. The kernel drops a watch along with its directory, and one
+    /// made again in its place is a new directory to watch.
+    fn replace(&mut self, watcher: &mut RecommendedWatcher, path: &Path) -> bool {
+        let Some(placement) = self.0.get_mut(path) else {
+            return false;
+        };
+        if matches!(placement, Placement::Watched) {
+            let _ = watcher.unwatch(path);
+        }
+        *placement = place(watcher, path);
+        matches!(placement, Placement::Watched)
+    }
 }
 
 /// A watch over directories outside the project: Caudra's own, the session's
@@ -519,7 +569,7 @@ pub struct HostWatch {
     settle: Settle,
     /// Held only to keep the watches alive; every event arrives on the channel.
     watcher: RecommendedWatcher,
-    placements: HashMap<PathBuf, Placement>,
+    placements: Placements,
 }
 
 impl HostWatch {
@@ -530,7 +580,7 @@ impl HostWatch {
             events,
             settle: Settle::default(),
             watcher,
-            placements: HashMap::new(),
+            placements: Placements::default(),
         })
     }
 
@@ -538,24 +588,7 @@ impl HostWatch {
     /// already refused costs nothing, so this can run whenever the listing
     /// might have changed.
     pub fn sync(&mut self, dirs: &HashSet<PathBuf>) {
-        self.placements.retain(|dir, placement| {
-            let listed = dirs.contains(dir);
-            if !listed && matches!(placement, Placement::Watched) {
-                let _ = self.watcher.unwatch(dir);
-            }
-            listed
-        });
-        for dir in dirs {
-            let retry = match self.placements.get(dir) {
-                None => true,
-                Some(Placement::Missing) => dir.is_dir(),
-                Some(Placement::Watched | Placement::Refused) => false,
-            };
-            if retry {
-                self.placements
-                    .insert(dir.clone(), place(&mut self.watcher, dir));
-            }
-        }
+        self.placements.sync(&mut self.watcher, dirs);
     }
 
     /// Empty until the directories have been quiet for [`SETTLE`], like
@@ -563,23 +596,82 @@ impl HostWatch {
     pub fn drain(&mut self) -> Changes {
         let now = Instant::now();
         let events: Vec<_> = self.events.try_iter().flatten().collect();
-        // The kernel drops a watch along with its directory, and one made again
-        // in its place is a new directory to watch, so a listed entry that
-        // appeared, vanished or moved is placed afresh.
         for event in events.iter().filter(|event| reshapes(&event.kind)) {
             for path in &event.paths {
-                let Some(placement) = self.placements.get_mut(path) else {
-                    continue;
-                };
-                if matches!(placement, Placement::Watched) {
-                    let _ = self.watcher.unwatch(path);
-                }
-                *placement = place(&mut self.watcher, path);
+                self.placements.replace(&mut self.watcher, path);
             }
         }
         self.settle
             .absorb(fold(events.into_iter(), None, None), now);
         self.settle.take(now)
+    }
+}
+
+/// What a [`DirWatch`] hears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Heard<'a> {
+    /// An entry of a watched directory appeared, vanished or changed.
+    Changed(&'a Path),
+    /// The kernel dropped events, so anything may have.
+    Lost,
+}
+
+/// A watch over directories, each on its own and never recursively, that
+/// tells its callback of every entry in them that appeared, vanished or
+/// changed as it happens, where [`HostWatch`] waits to be drained. Nothing is
+/// filtered, `.git` included, so it suits a caller that watches git's own
+/// records.
+///
+/// The callback runs on the watcher's own thread, which also places every
+/// watch, so it has to return promptly and never reach back into this watch.
+///
+/// Dropping this stops every watch.
+pub struct DirWatch {
+    watcher: RecommendedWatcher,
+    placements: Placements,
+    /// Entries the callback heard appear, vanish or move since the last sync,
+    /// which may be watched directories the kernel dropped.
+    reshaped: Arc<Mutex<HashSet<PathBuf>>>,
+}
+
+impl DirWatch {
+    pub fn start(on_change: impl Fn(Heard<'_>) + Send + 'static) -> Option<Self> {
+        let reshaped = Arc::<Mutex<HashSet<PathBuf>>>::default();
+        let heard = Arc::clone(&reshaped);
+        let watcher = watcher(move |event: Watched<Event>| match event {
+            Ok(event) if !event.need_rescan() => {
+                if reshapes(&event.kind) {
+                    heard
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .extend(event.paths.iter().cloned());
+                }
+                for path in &event.paths {
+                    on_change(Heard::Changed(path));
+                }
+            }
+            _ => on_change(Heard::Lost),
+        })
+        .ok()?;
+        Some(Self {
+            watcher,
+            placements: Placements::default(),
+            reshaped,
+        })
+    }
+
+    /// Watches exactly `dirs` from now on, placing afresh a listed directory
+    /// that vanished or was made again since, and answers whether any watch
+    /// was placed afresh. What changed in a directory before its watch was
+    /// placed was never heard, so a caller reads it again when this is true.
+    pub fn sync(&mut self, dirs: &HashSet<PathBuf>) -> bool {
+        let reshaped =
+            mem::take(&mut *self.reshaped.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut placed = false;
+        for path in &reshaped {
+            placed |= self.placements.replace(&mut self.watcher, path);
+        }
+        self.placements.sync(&mut self.watcher, dirs) || placed
     }
 }
 
@@ -599,7 +691,7 @@ fn place(watcher: &mut RecommendedWatcher, dir: &Path) -> Placement {
         Ok(()) => Placement::Watched,
         Err(error) if matches!(error.kind, ErrorKind::PathNotFound) => Placement::Missing,
         Err(error) => {
-            warn!(%error, "workbench host directory refused a watch");
+            warn!(%error, dir = %dir.display(), "a directory refused a watch");
             Placement::Refused
         }
     }
@@ -665,14 +757,15 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use flume::Receiver;
     use notify::event::{CreateKind, MetadataKind, ModifyKind, RemoveKind, RenameMode};
     use notify::{Event, EventKind, RecursiveMode, Result as Watched};
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{
-        Changes, GitMetadata, HostWatch, Layout, MAX_PENDING_EVENTS, SETTLE, Settle, Watch, fold,
-        survey,
+        Changes, DirWatch, GitMetadata, Heard, HostWatch, Layout, MAX_PENDING_EVENTS, SETTLE,
+        Settle, Watch, fold, survey,
     };
 
     /// Bounds a failure rather than pacing a success: a working watch answers in
@@ -720,6 +813,10 @@ mod tests {
     const READS_OVERFLOWED: &str = "reading files in the tree was reported as a change";
     const WEB: &str = "web";
     const DIST: &str = "dist";
+    const NOT_PLACED: &str = "a directory newly watched was not reported as placed";
+    const PLACED_AGAIN: &str = "a directory already watched was reported as placed again";
+    const PLACED_MISSING: &str = "a missing directory was reported as placed";
+    const EVENTS_LOST: &str = "the watch lost events";
 
     const CONTENT: EventKind = EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any));
     const CREATED: EventKind = EventKind::Create(CreateKind::File);
@@ -1431,5 +1528,105 @@ mod tests {
                 .all(|path| !path.starts_with(&metadata)),
             "{GIT_LEAKED}"
         );
+    }
+
+    /// A [`DirWatch`] and what its callback hears, `None` for lost events.
+    fn dir_watch(dirs: &[&Path]) -> (DirWatch, Receiver<Option<PathBuf>>) {
+        let (sender, heard) = flume::unbounded();
+        let mut watch = DirWatch::start(move |change| {
+            let _ = sender.send(match change {
+                Heard::Changed(path) => Some(path.to_path_buf()),
+                Heard::Lost => None,
+            });
+        })
+        .unwrap();
+        assert!(watch.sync(&listed(dirs)), "{NOT_PLACED}");
+        (watch, heard)
+    }
+
+    /// Everything heard until `path`, which a single inotify queue keeps in
+    /// order, as [`host_change`] does.
+    fn heard_until(heard: &Receiver<Option<PathBuf>>, path: &Path) -> Vec<PathBuf> {
+        let deadline = Instant::now() + DELIVERY_DEADLINE;
+        let mut seen = Vec::new();
+        loop {
+            let next = heard.recv_deadline(deadline).expect(NOT_DELIVERED);
+            let next = next.expect(EVENTS_LOST);
+            if next == path {
+                return seen;
+            }
+            seen.push(next);
+        }
+    }
+
+    #[test]
+    fn a_dir_watch_hears_changes_under_git_as_they_happen() {
+        let tmp = TempDir::new().unwrap();
+        let metadata = tmp.path().join(super::GIT_DIR);
+        fs::create_dir(&metadata).unwrap();
+        let (_watch, heard) = dir_watch(&[&metadata]);
+
+        let head = metadata.join(HEAD);
+        fs::write(&head, HEAD_CONTENT).unwrap();
+
+        heard_until(&heard, &head);
+    }
+
+    #[test]
+    fn a_dir_watch_is_not_recursive() {
+        let tmp = TempDir::new().unwrap();
+        let nested = tmp.path().join(NESTED);
+        fs::create_dir(&nested).unwrap();
+        let (_watch, heard) = dir_watch(&[tmp.path()]);
+
+        let deep = nested.join(SOURCE_FILE);
+        fs::write(&deep, SOURCE_CONTENT).unwrap();
+        let sentinel = tmp.path().join(SENTINEL_FILE);
+        fs::write(&sentinel, SOURCE_CONTENT).unwrap();
+
+        assert!(
+            !heard_until(&heard, &sentinel).contains(&deep),
+            "{TOO_DEEP}"
+        );
+    }
+
+    #[test]
+    fn a_dir_watch_places_only_what_it_has_not_placed() {
+        let tmp = TempDir::new().unwrap();
+        let later = tmp.path().join(LATER);
+        let (mut watch, heard) = dir_watch(&[tmp.path()]);
+        let both = listed(&[tmp.path(), &later]);
+
+        assert!(!watch.sync(&listed(&[tmp.path()])), "{PLACED_AGAIN}");
+        assert!(!watch.sync(&both), "{PLACED_MISSING}");
+        fs::create_dir(&later).unwrap();
+        heard_until(&heard, &later);
+        assert!(watch.sync(&both), "{NOT_PLACED}");
+        assert!(!watch.sync(&both), "{PLACED_AGAIN}");
+        let file = later.join(SOURCE_FILE);
+        fs::write(&file, SOURCE_CONTENT).unwrap();
+        heard_until(&heard, &file);
+    }
+
+    /// The kernel drops a watch along with its directory, so the next sync
+    /// places one made again in its place, and says so.
+    #[test]
+    fn a_recreated_directory_is_placed_again_at_the_next_sync() {
+        let tmp = TempDir::new().unwrap();
+        let nested = tmp.path().join(NESTED);
+        fs::create_dir(&nested).unwrap();
+        let dirs = listed(&[tmp.path(), &nested]);
+        let (mut watch, heard) = dir_watch(&[tmp.path(), &nested]);
+
+        fs::remove_dir(&nested).unwrap();
+        fs::create_dir(&nested).unwrap();
+        let sentinel = tmp.path().join(SENTINEL_FILE);
+        fs::write(&sentinel, SOURCE_CONTENT).unwrap();
+        heard_until(&heard, &sentinel);
+
+        assert!(watch.sync(&dirs), "{NOT_PLACED}");
+        let file = nested.join(SOURCE_FILE);
+        fs::write(&file, SOURCE_CONTENT).unwrap();
+        heard_until(&heard, &file);
     }
 }

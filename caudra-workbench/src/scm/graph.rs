@@ -7,9 +7,11 @@
 //! line can cross. A row cannot show a curve over its own height, so a lane that
 //! bends turns its corner on the row where it bends.
 
+use std::collections::HashMap;
+
 use caudra_files::scm::graph::{GraphCommit, GraphContext, GraphRow, LaneColor, RowKind, layout};
 
-use crate::scm::repo::{Commit, GraphPage, HistoryCommit, Ref, Upstream};
+use crate::scm::repo::{Commit, GraphPage, HistoryCommit, Ref, RefKind, Upstream, lane_name};
 
 /// The cells each lane takes: its line, and the gap to the next lane.
 pub const LANE_WIDTH: usize = 2;
@@ -95,10 +97,20 @@ impl History {
                 parents: &commit.parents,
             })
             .collect();
+        let remotes = remotes_named_by(refs.iter().flatten());
+        let lane_names: HashMap<String, String> = commits
+            .iter()
+            .zip(&refs)
+            .filter_map(|(commit, refs)| {
+                Some((commit.id.clone(), lane_name(refs, &remotes)?.to_owned()))
+            })
+            .collect();
         let context = GraphContext {
             head,
             upstream: upstream.as_ref(),
             changes: true,
+            lane_names: Some(&lane_names),
+            ..GraphContext::default()
         };
         let layout = layout(&graph, &context, 0..graph.len());
         let mut history = Self {
@@ -202,6 +214,20 @@ impl History {
     pub fn next(&self) -> Option<usize> {
         self.next
     }
+}
+
+/// The remotes `refs` name, read as what a remote-tracking branch has before
+/// its first `/`: a workspace log carries no list of remotes, and a remote
+/// name rarely holds a `/`.
+fn remotes_named_by<'a>(refs: impl IntoIterator<Item = &'a Ref>) -> Vec<String> {
+    let mut remotes: Vec<String> = refs
+        .into_iter()
+        .filter(|reference| reference.kind == RefKind::Remote)
+        .filter_map(|reference| Some(reference.name.split_once('/')?.0.to_owned()))
+        .collect();
+    remotes.sort_unstable();
+    remotes.dedup();
+    remotes
 }
 
 /// The part of `id` a row or a tab title shows. A workspace log keeps whole
@@ -311,9 +337,10 @@ mod tests {
     use test_case::test_case;
 
     use super::{History, Stroke, strokes};
-    use crate::scm::repo::{Commit, HistoryCommit};
+    use crate::scm::repo::{Commit, HistoryCommit, Ref, RefKind};
 
     const WRONG_NODES: &str = "a commit is not paired with the row the layout gave it";
+    const WRONG_COLOR: &str = "a remote branch's line is not coloured as its local twin's";
 
     fn commit(id: &str, parents: &[&str]) -> Commit {
         Commit {
@@ -332,6 +359,7 @@ mod tests {
             .map(|id| Lane {
                 id: (*id).to_owned(),
                 color: LaneColor::Palette(0),
+                remote_only: false,
             })
             .collect()
     }
@@ -383,6 +411,7 @@ mod tests {
                 commit,
                 refs: Vec::new(),
                 boundary: false,
+                remote_only: false,
             })
             .into(),
             Some("m"),
@@ -398,5 +427,28 @@ mod tests {
             "{WRONG_NODES}"
         );
         assert_eq!(history.max_lanes(), 2, "{WRONG_NODES}");
+    }
+
+    #[test]
+    fn a_remote_branchs_line_takes_the_colour_of_its_local_name() {
+        let history = History::laid_out(
+            vec![HistoryCommit {
+                commit: commit("o", &[]),
+                refs: vec![Ref {
+                    kind: RefKind::Remote,
+                    name: "origin/feature".to_owned(),
+                }],
+                boundary: false,
+                remote_only: false,
+            }],
+            None,
+            None,
+        );
+
+        assert_eq!(
+            history.node(0).map(|row| row.color),
+            Some(LaneColor::named("feature")),
+            "{WRONG_COLOR}"
+        );
     }
 }

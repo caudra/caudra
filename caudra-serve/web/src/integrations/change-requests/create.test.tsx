@@ -20,8 +20,8 @@ const PUSH_FAILED = "The remote refused the push."
 const CONFLICT = "A pull request already exists for this branch."
 const CREATED = { ...REQUEST, head_ref: BRANCH, title: TITLE, number: 8 }
 const INPUT = { head: BRANCH, base: BASE, title: TITLE, body: BODY, draft: false }
-const REFS: GitRefs = { branches: [{ name: BASE, target: "base" }], remotes: [], tags: [], current: BRANCH, upstream: { name: `origin/${BRANCH}`, tip: "head", ahead: 0, behind: 0, merge_base: "head" }, remote_names: ["origin"] }
-const COMMIT: GitGraph["commits"][number] = { id: "head", summary: TITLE, body: BODY, author: "Alex", email: "alex@example.test", committed: 1, parents: ["base"], refs: [], boundary: false }
+const REFS: GitRefs = { branches: [{ name: BASE, target: "base" }], remotes: [], tags: [], current: BRANCH, upstream: { name: `origin/${BRANCH}`, tip: "head", ahead: 0, behind: 0, merge_base: "head" }, remote_names: ["origin"], branch_states: { default: null, branches: [] }, fetched_at: null }
+const COMMIT: GitGraph["commits"][number] = { id: "head", summary: TITLE, body: BODY, author: "Alex", email: "alex@example.test", committed: 1, parents: ["base"], refs: [], boundary: false, remote_only: false }
 const BASE_COMMIT = { ...COMMIT, id: "base", summary: "Initial commit", body: null, parents: [] }
 const graph = (commits: GitGraph["commits"], next: number | null = null): GitGraph => ({ commits, next, head: "head", shallow: false, layout: { rows: [], max_lanes: 0 }, upstream: REFS.upstream })
 afterEach(cleanup)

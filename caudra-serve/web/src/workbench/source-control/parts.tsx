@@ -35,14 +35,16 @@ const STATUS_TONE: Record<Status, string> = {
 }
 
 /** An icon button named `label`, whose tooltip says why when `reason` disables it. */
-export function Action({ label, reason, children, className, disabled, ...props }: { label: string; reason?: string | null } & ComponentProps<"button">) {
+/** An icon button named `label`, its tooltip `reason` when that turns it off,
+ * else `label` over any `detail`. */
+export function Action({ label, reason, detail, children, className, disabled, ...props }: { label: string; reason?: string | null; detail?: string | null } & ComponentProps<"button">) {
   return <Tooltip>
     <TooltipTrigger asChild>
       <span className="inline-flex" tabIndex={reason ? 0 : undefined}>
         <Button variant="ghost" size="icon-xs" aria-label={label} disabled={disabled || !!reason} className={cn("rounded-sm", className)} {...props}>{children}</Button>
       </span>
     </TooltipTrigger>
-    <TooltipContent>{reason ?? label}</TooltipContent>
+    <TooltipContent>{reason ?? (detail ? <>{label}<br /><span className="opacity-70">{detail}</span></> : label)}</TooltipContent>
   </Tooltip>
 }
 

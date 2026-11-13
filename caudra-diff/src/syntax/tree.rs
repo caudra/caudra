@@ -10,15 +10,19 @@ use tree_sitter::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::budget::{Budget, PARSE_DEADLINE};
+use super::inject::{self, Side};
 use super::language::Grammar;
 use crate::FallbackReason;
 
 const ERROR_RATIO_DENOMINATOR: usize = 5;
+/// A node's kind is its grammar's kind id under its layer's bits, so kinds
+/// of the file's grammar and of code embedded in it never collide.
+const LAYER_SHIFT: u32 = 16;
 const CHAIN_FIELD: &str = "left";
 const OPERATOR_FIELD: &str = "operator";
 
 pub(super) struct Node {
-    pub kind: u16,
+    pub kind: u32,
     pub field: Option<NonZeroU16>,
     pub name: Option<Range<usize>>,
     pub bytes: Range<usize>,
@@ -54,17 +58,29 @@ pub(super) struct Tree<'a> {
     pub lines: Vec<Range<usize>>,
 }
 
+/// Parses `source` and the code embedded in it, all within one parse deadline.
 pub(super) fn parse(
     source: &str,
     grammar: Grammar,
     budget: &mut Budget,
-) -> Result<ParsedTree, FallbackReason> {
+) -> Result<Side, FallbackReason> {
     budget.gate(source)?;
     let mut parser = Parser::new();
     parser
         .set_language(&grammar.parser())
         .map_err(|_| FallbackReason::Parser)?;
     let started = budget.clock.map(|_| Instant::now());
+    let root = run_parser(&mut parser, source, started, budget)?;
+    let injections = inject::collect(source, grammar, &root, started, budget)?;
+    Ok(Side { root, injections })
+}
+
+pub(super) fn run_parser(
+    parser: &mut Parser,
+    source: &str,
+    started: Option<Instant>,
+    budget: &mut Budget,
+) -> Result<ParsedTree, FallbackReason> {
     let mut progress = |_: &ParseState| {
         if started.is_some_and(|start| start.elapsed() >= PARSE_DEADLINE)
             || budget.deadline().is_err()
@@ -100,26 +116,20 @@ impl<'a> Tree<'a> {
         grammar: Grammar,
         budget: &mut Budget,
     ) -> Result<Self, FallbackReason> {
-        let parsed = parse(source, grammar, budget)?;
-        Self::new(source, &parsed, grammar, budget)
+        let side = parse(source, grammar, budget)?;
+        Self::new(source, &side, grammar, budget)
     }
 
     pub fn new(
         source: &'a str,
-        parsed: &ParsedTree,
+        side: &Side,
         grammar: Grammar,
         budget: &mut Budget,
     ) -> Result<Self, FallbackReason> {
-        inspect(parsed, source.len(), budget)?;
-        Self::normalize(source, parsed, grammar, budget)
-    }
-
-    fn normalize(
-        source: &'a str,
-        parsed: &ParsedTree,
-        grammar: Grammar,
-        budget: &mut Budget,
-    ) -> Result<Self, FallbackReason> {
+        let mut counted = inspect(&side.root, source.len(), 0, budget)?;
+        for injection in &side.injections {
+            counted = inspect(&injection.tree, source.len(), counted, budget)?;
+        }
         let mut tree = Self {
             source,
             nodes: Vec::new(),
@@ -127,6 +137,24 @@ impl<'a> Tree<'a> {
             tokens: Vec::new(),
             lines: Vec::new(),
         };
+        tree.walk(&side.root, grammar, 0, None, Some(side), budget)?;
+        tree.finish(budget)?;
+        Ok(tree)
+    }
+
+    /// Adds `parsed`'s nodes under `root_parent`, grafting each injection of
+    /// `side` in place of its host's text.
+    fn walk(
+        &mut self,
+        parsed: &ParsedTree,
+        grammar: Grammar,
+        layer: u32,
+        root_parent: Option<usize>,
+        side: Option<&Side>,
+        budget: &mut Budget,
+    ) -> Result<(), FallbackReason> {
+        let source = self.source;
+        let tree = self;
         let mut cursor = parsed.walk();
         let mut parents: Vec<Frame<'_>> = Vec::new();
         loop {
@@ -147,14 +175,18 @@ impl<'a> Tree<'a> {
                 });
                 continue;
             }
-            let parent = parents.last().map(|frame| frame.id);
+            let parent = parents.last().map(|frame| frame.id).or(root_parent);
             let id = tree.nodes.len();
             if id >= budget.tree_nodes {
                 return Err(FallbackReason::TreeNodes);
             }
-            let atom = grammar.atom(node.kind());
+            let kind = layer << LAYER_SHIFT | u32::from(node.kind_id());
+            let injection = side
+                .filter(|_| !under_error)
+                .and_then(|side| side.grafted_at(node));
+            let atom = injection.is_none() && grammar.atom(node.kind());
             tree.nodes.push(Node {
-                kind: node.kind_id(),
+                kind,
                 field: cursor.field_id(),
                 name: node
                     .child_by_field_name("name")
@@ -173,7 +205,7 @@ impl<'a> Tree<'a> {
             if let Some(parent) = parent {
                 tree.nodes[parent].children.end += 1;
             }
-            if !atom && cursor.goto_first_child() {
+            if injection.is_none() && !atom && cursor.goto_first_child() {
                 parents.push(Frame {
                     id,
                     error: under_error,
@@ -181,7 +213,16 @@ impl<'a> Tree<'a> {
                 });
                 continue;
             }
-            if atom {
+            if let Some(injection) = injection {
+                tree.walk(
+                    &injection.tree,
+                    injection.grammar,
+                    injection.layer,
+                    Some(id),
+                    None,
+                    budget,
+                )?;
+            } else if atom {
                 for (offset, word) in source[node.byte_range()].split_word_bound_indices() {
                     budget.check()?;
                     let start = node.start_byte() + offset;
@@ -190,7 +231,7 @@ impl<'a> Tree<'a> {
                         return Err(FallbackReason::TreeNodes);
                     }
                     tree.nodes.push(Node {
-                        kind: node.kind_id(),
+                        kind,
                         field: None,
                         name: None,
                         bytes: start..start + word.len(),
@@ -218,8 +259,7 @@ impl<'a> Tree<'a> {
                     break;
                 }
                 if !cursor.goto_parent() {
-                    tree.finish(budget)?;
-                    return Ok(tree);
+                    return Ok(());
                 }
                 if let Some(Frame { id: parent, .. }) = parents.pop() {
                     tree.nodes[parent].end = tree.nodes.len();
@@ -344,9 +384,16 @@ fn continues_chain(source: &str, cursor: &TreeCursor<'_>, parent: ParsedNode<'_>
         && operator(node).is_some_and(|own| operator(parent) == Some(own))
 }
 
-fn inspect(tree: &ParsedTree, bytes: usize, budget: &mut Budget) -> Result<(), FallbackReason> {
+/// Counts `tree`'s nodes on top of `counted`, and refuses a tree too large or
+/// mostly errors.
+fn inspect(
+    tree: &ParsedTree,
+    bytes: usize,
+    counted: usize,
+    budget: &mut Budget,
+) -> Result<usize, FallbackReason> {
     let mut cursor = tree.walk();
-    let mut count = 0;
+    let mut count = counted;
     let mut error_end = 0;
     let mut error_bytes = 0;
     loop {
@@ -377,7 +424,7 @@ fn inspect(tree: &ParsedTree, bytes: usize, budget: &mut Budget) -> Result<(), F
                 return if error_bytes.saturating_mul(ERROR_RATIO_DENOMINATOR) > bytes {
                     Err(FallbackReason::ErrorRatio)
                 } else {
-                    Ok(())
+                    Ok(count)
                 };
             }
         }
@@ -389,7 +436,7 @@ mod tests {
     use test_case::test_case;
     use workcell_source_languages::Language;
 
-    use super::Tree;
+    use super::{LAYER_SHIFT, Tree};
     use crate::syntax::{budget::Budget, language::Grammar};
 
     const TREE: &str = "normalization preserves syntax and literal contents, but excludes trivia";
@@ -397,6 +444,8 @@ mod tests {
         "a same-operator chain is one wide node, while mixed operators keep nesting";
     const CHAIN_OPERANDS: usize = 40;
     const OPERANDS: &str = "{operands}";
+    const EMBEDDED: &str =
+        "code a browser runs is a TypeScript subtree, unless it fails to parse alone";
 
     fn height(grammar: Grammar, template: &str, operators: &[&str], operands: usize) -> usize {
         let mut expression = String::from("a0");
@@ -432,5 +481,23 @@ mod tests {
             expected,
             "{TREE}"
         );
+    }
+
+    #[test_case("---\nfunction greet(name: string) {\n  return name;\n}\n---\n<p>hi</p>\n", "function_declaration", &["function greet(name: string) {\n  return name;\n}"]; "frontmatter")]
+    #[test_case("<script>\nfunction greet() {}\n</script>\n<script type=\"module\">\nfunction start() {}\n</script>\n", "function_declaration", &["function greet() {}", "function start() {}"]; "scripts")]
+    #[test_case("<a href={link(page)}>Go</a>\n", "call_expression", &["link(page)"]; "attribute expression")]
+    #[test_case("<p>{format(title)}</p>\n", "call_expression", &["format(title)"]; "template expression")]
+    #[test_case("<script type=\"application/json\">\nfunction greet() {}\n</script>\n", "function_declaration", &[]; "json script")]
+    #[test_case("{show(items) && <p>hi</p>}\n", "call_expression", &[]; "expression wrapping an element")]
+    #[test_case("---\nfunction greet() {}\nconst = ;\n---\n", "function_declaration", &[]; "syntax error")]
+    fn embedded_code_parses_as_typescript(source: &str, kind: &str, expected: &[&str]) {
+        let typescript = Grammar::Language(Language::TypeScript).parser();
+        let kind = 1 << LAYER_SHIFT | u32::from(typescript.id_for_node_kind(kind, true));
+        let tree = Tree::parse(source, Grammar::Astro, &mut Budget::deterministic()).unwrap();
+        let found: Vec<&str> = (0..tree.nodes.len())
+            .filter(|&node| tree.nodes[node].kind == kind)
+            .map(|node| tree.text(node))
+            .collect();
+        assert_eq!(found, expected, "{EMBEDDED}");
     }
 }

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 
 import type { GitRefs, GitStatus } from "../schema"
 import { isTree } from "./file-view"
-import { changePaths, changeRows, changeTitle, commitBlocker, commitLabel, groupEntries, primaryCommit, syncState, type CommitMode, type Sync } from "./model"
+import { changeLines, changePaths, changeRows, changeTitle, commitBlocker, commitLabel, groupEntries, linePaths, primaryCommit, syncState, type CommitMode, type Sync } from "./model"
 
 const STATUS: GitStatus = {
   branch: "main",
@@ -13,8 +13,10 @@ const STATUS: GitStatus = {
   truncated: false,
 }
 const UPSTREAM = { name: "origin/main", tip: "b", ahead: 0, behind: 0, merge_base: "b" }
-const REFS: GitRefs = { branches: [], remotes: [], tags: [], current: "main", upstream: UPSTREAM, remote_names: ["origin"] }
+const REFS: GitRefs = { branches: [], remotes: [], tags: [], current: "main", upstream: UPSTREAM, remote_names: ["origin"], branch_states: { default: null, branches: [] }, fetched_at: null }
 const MESSAGE = "fix: things"
+const NESTED = { path: "vendor/kev", status: "U" as const, repository: true as const }
+const BESIDE = { path: "vendor/notes.txt", status: "U" as const }
 
 test("untracked files list among the changes", () => {
   expect(groupEntries(STATUS, "unstaged").map(entry => entry.path)).toEqual(["src/app/main.ts", "src/lib/util.ts", "notes.txt"])
@@ -27,6 +29,13 @@ test("a list shows each file by name beside its folder", () => {
     { kind: "file", path: "src/lib/util.ts", name: "util.ts", directory: "src/lib", depth: 0, status: "D" },
     { kind: "file", path: "notes.txt", name: "notes.txt", directory: "", depth: 0, status: "U" },
   ])
+})
+
+test("a nested repository is a row that stages and discards nothing, nor does its folder or group for it", () => {
+  const lines = changeLines({ ...STATUS, staged: [], unstaged: [], untracked: [NESTED, BESIDE] }, true, new Set(), {})
+  expect(lines.map(line => line.kind === "group" ? line.group : line.row.path)).toEqual(["unstaged", "vendor", NESTED.path, BESIDE.path])
+  expect(lines[2]).toMatchObject({ row: { kind: "file", repository: true } })
+  expect(lines.map(linePaths)).toEqual([[BESIDE.path], [BESIDE.path], [], [BESIDE.path]])
 })
 
 test.each<[string | null, boolean]>([[null, true], ["tree", true], ["list", false]])("a stored view of %p shows a tree: %p", (stored, tree) => {

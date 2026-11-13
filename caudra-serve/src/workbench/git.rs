@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::ErrorKind;
+use std::ops::Not;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
@@ -14,15 +15,16 @@ use caudra_diff::{ENGINE_REVISION, Effort};
 use caudra_files::fs::confined::{self, MAX_FILE_BYTES, Root};
 use caudra_files::fs::tree::GitMark;
 use caudra_files::scm::ops::{
-    self, BranchRequest, CommitRequest, DeleteBranchRequest, DeleteTagRequest, FetchRequest,
-    GitOutput, OpsError, PublishRequest, Published, PullRequest, PushRequest, Ran, RevisionRequest,
-    Runner, StashAction, StashEntryRequest, StashRequest, SwitchRequest, TagRequest, Undone,
+    self, BranchRequest, CommitRequest, DeleteBranchRequest, DeleteRemoteBranchRequest,
+    DeleteTagRequest, FetchRequest, GitOutput, OpsError, PublishRequest, Published, PullRequest,
+    PushRequest, Ran, RevisionRequest, Runner, StashAction, StashEntryRequest, StashRequest,
+    SwitchRequest, TagRequest, Undone,
 };
 use caudra_files::scm::remote::WebRemote;
 use caudra_files::scm::repo::{
-    BlobSides, Commit, CommitPath, GraphPage, HISTORY_WALK_LIMIT, HistorySource, HunkAction,
-    HunkEdit, HunkError, IndexKind, IndexedFile, LineStats, Ref, RefKind, Refs, Repo, Stash,
-    Template, TemplatePaths, Upstream,
+    BlobSides, BranchStates, Commit, CommitPath, GraphPage, HISTORY_WALK_LIMIT, HistorySource,
+    HunkAction, HunkEdit, HunkError, IndexKind, IndexedFile, LineStats, Ref, RefKind, Refs, Repo,
+    Stash, Template, TemplatePaths, Upstream,
 };
 use caudra_terminal_host::bounded_process::{
     Finished, ProcessError, ProcessGroups, run_apart, run_detached,
@@ -54,6 +56,7 @@ pub(super) const NO_TEXT_DIFF: &str = "A binary file has no text diff to preview
 pub(super) const NO_SIDE: &str = "This side of the diff has no such file";
 const PREVIEW_LIMITED: &str = "Too many diff previews for this worktree. Try again shortly";
 pub(super) const REF_REQUIRED: &str = "Name the branch, remote branch or tag whose history to show";
+pub(super) const HIDDEN_REMOTES: &str = "List the remotes to hide as a JSON list of remote names";
 pub(super) const HUNK_TARGET: &str =
     "Stage or revert a hunk of the working tree's changes, or unstage a hunk of the staged ones";
 pub(super) const TEMPLATE_PATHS: &str =
@@ -72,6 +75,9 @@ pub(super) struct StatusEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
     pub status: String,
+    /// Another repository inside this one, which the browser can only reveal.
+    #[serde(skip_serializing_if = "Not::not")]
+    pub repository: bool,
 }
 
 /// Where the repository lives on its code host, so the hub can find the
@@ -111,6 +117,8 @@ pub(super) struct StatusReply {
 enum GraphSource {
     #[default]
     Auto,
+    Local,
+    Tracked,
     All,
     Ref,
 }
@@ -121,6 +129,8 @@ pub(super) struct GraphQuery {
     source: GraphSource,
     #[serde(rename = "ref")]
     reference: Option<String>,
+    /// A JSON list of the remotes whose branches `all` leaves out.
+    hide_remotes: Option<String>,
     #[serde(default)]
     offset: usize,
     #[serde(default = "graph_page")]
@@ -137,6 +147,9 @@ pub(super) struct RefsReply {
     pub refs: Refs,
     pub upstream: Option<Upstream>,
     pub remote_names: Vec<String>,
+    pub branch_states: BranchStates,
+    /// When the repository last fetched, in Unix seconds.
+    pub fetched_at: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -160,6 +173,8 @@ pub(super) struct CommitDetail {
     pub refs: Vec<Ref>,
     pub files: Vec<CommitFile>,
     pub truncated: bool,
+    /// How many paths changed, those left out of `files` included.
+    pub total: usize,
     /// The commit's page on the code host the upstream remote lives on.
     pub web_url: Option<String>,
     /// Whether the commit sits at a shallow clone's edge, its parents never
@@ -178,6 +193,8 @@ pub(super) struct RangeQuery {
 pub(super) struct RangeReply {
     pub files: Vec<CommitFile>,
     pub truncated: bool,
+    /// How many paths changed, those left out of `files` included.
+    pub total: usize,
 }
 
 #[derive(Serialize)]
@@ -407,6 +424,7 @@ pub(super) fn status_of(root: &Root) -> Result<StatusReply, ApiError> {
             path: change.relative,
             from: change.from,
             status: change.mark.letter().to_owned(),
+            repository: change.repository,
         };
         match change.mark {
             GitMark::Conflicted => reply.conflicts.push(entry),
@@ -428,7 +446,17 @@ pub(super) async fn graph(
     }
     let source = match query.source {
         GraphSource::Auto => HistorySource::Auto,
-        GraphSource::All => HistorySource::All,
+        GraphSource::Local => HistorySource::Local,
+        GraphSource::Tracked => HistorySource::Tracked,
+        GraphSource::All => HistorySource::All {
+            hidden_remotes: query
+                .hide_remotes
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|_| ApiError::bad(HIDDEN_REMOTES))?
+                .unwrap_or_default(),
+        },
         GraphSource::Ref => HistorySource::Ref(
             query
                 .reference
@@ -456,6 +484,8 @@ pub(super) async fn refs(
             refs: repo.refs()?,
             upstream: repo.upstream()?,
             remote_names: repo.remote_names()?,
+            branch_states: repo.branch_states()?,
+            fetched_at: repo.fetched_at()?,
         }))
     })
     .await
@@ -475,6 +505,7 @@ pub(super) async fn commit_detail(
             refs: refs_at(repo.refs()?, &commit.id),
             files: commit_files(listed.files),
             truncated: listed.truncated,
+            total: listed.total,
             web_url: repo.web_remote()?.map(|web| web.commit_url(&commit.id)),
             boundary: repo.boundary(&commit.id)?,
             commit,
@@ -495,6 +526,7 @@ pub(super) async fn range(
         Ok(Json(RangeReply {
             files: commit_files(listed.files),
             truncated: listed.truncated,
+            total: listed.total,
         }))
     })
     .await
@@ -825,6 +857,9 @@ async fn mutate(
                 return Err(ApiError::bad(PATHS_REQUIRED));
             }
             root.entry_path(path, true)?;
+            if !matches!(mutation, Mutation::Unstage) {
+                repo.refuse_repository(path)?;
+            }
         }
         for path in request.paths {
             match mutation {
@@ -1079,6 +1114,18 @@ pub(super) async fn delete_branch(
 ) -> Result<Json<GitOutput>, ApiError> {
     git_command(state, lifetime, id, move |repo, runner| {
         ops::delete_branch(repo, runner, request)
+    })
+    .await
+}
+
+pub(super) async fn delete_remote_branch(
+    State(state): State<Arc<NodeState>>,
+    Extension(lifetime): Extension<Lifetime>,
+    Path(id): Path<String>,
+    Json(request): Json<DeleteRemoteBranchRequest>,
+) -> Result<Json<GitOutput>, ApiError> {
+    git_command(state, lifetime, id, move |repo, runner| {
+        ops::delete_remote_branch(repo, runner, request)
     })
     .await
 }
