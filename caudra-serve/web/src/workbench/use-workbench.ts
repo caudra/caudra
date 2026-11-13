@@ -7,7 +7,7 @@ import type { GitStatus, Tree, WorkbenchEvent } from "./schema"
 
 const RECONNECT_DELAY = 1500
 const MAX_RECONNECT_DELAY = 15_000
-const WATCH_COALESCE = 100
+export const WATCH_COALESCE = 100
 const MAX_COMPRESSED_DEPTH = 32
 const DRAFT_BACKUP_DELAY = 300
 /** The statuses of a worktree the server does not serve: unknown, or a
@@ -175,13 +175,13 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
       if (coalesce) return
       coalesce = setTimeout(() => {
         coalesce = undefined
-        const changed = new Set(paths)
-        if (all || changed.size > 0) void refresh(all ? undefined : changed)
-        for (const path of Object.keys(docs.current)) if (all || changed.has(path)) void read(path)
-        setBatch(previous => ({ sequence: previous.sequence + 1, moved: git || all ? previous.sequence + 1 : previous.moved, paths: changed, git, all }))
+        const told = { paths: new Set(paths), git, all }
         all = false
         git = false
         paths.clear()
+        if (told.all || told.paths.size > 0) void refresh(told.all ? undefined : told.paths)
+        for (const path of Object.keys(docs.current)) if (told.all || told.paths.has(path)) void read(path)
+        setBatch(previous => ({ ...told, sequence: previous.sequence + 1, moved: told.git || told.all ? previous.sequence + 1 : previous.moved }))
       }, WATCH_COALESCE)
     }
     const reconnect = () => {
