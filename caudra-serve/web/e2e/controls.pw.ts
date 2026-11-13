@@ -288,6 +288,7 @@ test("a prompt that would plan behind Build work asks how it goes in, and keeps 
     await page.reload()
     await expect(input).toHaveValue(PLAN_QUEUE_PROMPT)
     await expect(reloaded.dialog).toHaveCount(0)
+    await expect(page.getByTestId("send")).toBeEnabled()
 
     const queued = await refusedForChoice(page, answered, PLAN_QUEUE_PROMPT)
     await queued.dialog.getByRole("button", { name: PLAN_CHOICE_TEXTS.queue, exact: true }).click()

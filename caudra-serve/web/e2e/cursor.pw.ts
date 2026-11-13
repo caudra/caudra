@@ -16,7 +16,7 @@ const SET_POINTER = `printf '\\033]22;${POINTER}\\033\\\\'`
 const RESET_POINTER = "printf '\\033]22;\\033\\\\'"
 const exec = promisify(execFile)
 
-test("controls show a hand, menus and list rows an arrow, disabled actions refuse, and a program sets the terminal's pointer", async ({ page }, info) => {
+test("controls and menu items show a hand, list rows an arrow, disabled actions refuse, and a program sets the terminal's pointer", async ({ page }, info) => {
   test.skip(info.project.name !== "desktop", "a mouse pointer needs a desktop viewport")
   test.setTimeout(120_000)
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -58,14 +58,14 @@ test("controls show a hand, menus and list rows an arrow, disabled actions refus
   const row = page.locator(`[data-testid="session-row"][data-session-id="${id}"]`).filter({ visible: true })
   await expect(row).toHaveCSS("cursor", POINTER)
   await row.locator("..").getByRole("button", { name: /^Actions for / }).click()
-  await expect(page.getByRole("menuitem").filter({ visible: true }).first()).toHaveCSS("cursor", ARROW)
+  await expect(page.getByRole("menuitem").filter({ visible: true }).first()).toHaveCSS("cursor", POINTER)
   await page.keyboard.press("Escape")
 
   await page.goto(`${session}?panel=changes`)
   const commit = page.getByRole("tree", { name: "Commit graph" }).getByRole("treeitem", { name: COMMIT, exact: true })
   await expect(commit).toHaveCSS("cursor", ARROW)
   await page.getByRole("button", { name: "More commit actions", exact: true }).click()
-  await expect(page.getByRole("menuitem").filter({ visible: true }).first()).toHaveCSS("cursor", ARROW)
+  await expect(page.getByRole("menuitem", { disabled: false }).filter({ visible: true }).first()).toHaveCSS("cursor", POINTER)
   await page.keyboard.press("Escape")
 
   await page.goto(`${session}?panel=files`)
