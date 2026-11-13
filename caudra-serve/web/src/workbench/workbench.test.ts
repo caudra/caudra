@@ -1,11 +1,11 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import { z } from "zod"
 import { sourceUrl } from "@/media/client"
 import { workbenchBinarySource } from "./binary-source"
 import { workbenchClient, WorkbenchError } from "./client"
 import {
   caudraMountsSchema, commandSchema, commitDetailSchema, diffSchema, rangeSchema, errorSchema, eventSchema, graphSchema, hashSchema,
-  quickOpenSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, treeSchema,
+  originsSchema, quickOpenSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, treeSchema,
   undoCommitSchema, type GraphQuery,
 } from "./schema"
 
@@ -16,7 +16,7 @@ const REFUSAL = "The file changed since it was read; reload it before saving"
 
 const fixtureSchema = z.strictObject({
   tree: treeSchema, caudra: caudraMountsSchema, hash: hashSchema, quick: quickOpenSchema, status: statusSchema,
-  graph: graphSchema, refs: refsSchema, commit: commitDetailSchema, range: rangeSchema, stashes: stashesSchema,
+  graph: graphSchema, origins: originsSchema, refs: refsSchema, commit: commitDetailSchema, range: rangeSchema, stashes: stashesSchema,
   diff: diffSchema, binaryDiff: diffSchema, command: commandSchema, undo: undoCommitSchema, error: errorSchema, events: z.array(eventSchema),
 })
 
@@ -209,6 +209,54 @@ describe("workbench client", () => {
     const client = workbenchClient("id", { token: () => TOKEN, fetch: async path => { calls.push(path); return Response.json(golden.graph) } })
     await client.graph(query)
     expect(calls.map(path => path.split("/id/")[1])).toEqual([expected])
+  })
+
+  test("the hub names the sessions that made the commits a terminal of its machine leaves unnamed", async () => {
+    const golden = await Bun.file(new URL("./fixtures/golden.json", import.meta.url)).json()
+    const [named, unnamed] = [golden.graph.commits[0], { ...golden.graph.commits[0], id: "b".repeat(40) }]
+    const page = { ...golden.graph, commits: [named, unnamed], origins: { [named.id]: golden.origins.origins[named.id] } }
+    const fromHub = { ...golden.origins.origins[named.id], title: "Named by the hub" }
+    const asked: string[][] = []
+    const client = workbenchClient("id", { token: () => TOKEN, fetch: async () => Response.json(page), originsFrom: async commits => {
+      asked.push(commits)
+      return { [named.id]: fromHub, [unnamed.id]: fromHub }
+    } })
+
+    expect((await client.graph()).origins).toEqual({ ...page.origins, [unnamed.id]: fromHub })
+    expect(asked).toEqual([[unnamed.id]])
+  })
+
+  test("a page keeps the sessions its own node named when the hub cannot say", async () => {
+    const golden = await Bun.file(new URL("./fixtures/golden.json", import.meta.url)).json()
+    const page = { ...golden.graph, commits: [...golden.graph.commits, { ...golden.graph.commits[0], id: "b".repeat(40) }] }
+    const debug = spyOn(console, "debug").mockImplementation(() => {})
+    const client = workbenchClient("id", { token: () => TOKEN, fetch: async () => Response.json(page), originsFrom: async () => { throw new WorkbenchError(500, REFUSAL) } })
+
+    expect((await client.graph()).origins).toEqual(golden.graph.origins)
+    debug.mockRestore()
+  })
+
+  test.each([true, false])("a commit's session comes from the hub when its own node names none: %p", async fromHub => {
+    const golden = await Bun.file(new URL("./fixtures/golden.json", import.meta.url)).json()
+    const origin = golden.commit.origin
+    const paths: string[] = []
+    const client = workbenchClient("id", {
+      token: () => TOKEN,
+      fetch: async path => { paths.push(path); return Response.json({ ...golden.commit, origin: null }) },
+      ...fromHub ? { originsFrom: async (commits: string[]) => ({ [commits[0]!]: origin }) } : {},
+    })
+
+    expect((await client.commitDetail(golden.commit.id)).origin).toEqual(fromHub ? origin : null)
+    expect(paths).toHaveLength(1)
+  })
+
+  test("origins asks for the commits as one list", async () => {
+    const golden = await Bun.file(new URL("./fixtures/golden.json", import.meta.url)).json()
+    const paths: string[] = []
+    const client = workbenchClient("id", { token: () => TOKEN, fetch: async path => { paths.push(path); return Response.json(golden.origins) } })
+
+    expect(await client.origins(["a1", "b2"])).toEqual(golden.origins.origins)
+    expect(paths.map(path => path.split("/id/")[1])).toEqual(["git/origins?commits=a1%2Cb2"])
   })
 
   test("previews replacements and applies selected file hashes", async () => {

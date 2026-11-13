@@ -228,6 +228,7 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/replace/apply", post(replace::apply))
         .route("/worktrees/{id}/git/status", get(git::status))
         .route("/worktrees/{id}/git/graph", get(git::graph))
+        .route("/worktrees/{id}/git/origins", get(git::origins))
         .route("/worktrees/{id}/git/refs", get(git::refs))
         .route("/worktrees/{id}/git/stashes", get(git::stashes))
         .route("/worktrees/{id}/git/diff", get(git::diff))

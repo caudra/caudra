@@ -4,7 +4,7 @@ import { activeTab, isWorktreeTab, worktreeKey, worktreeRef, type WorktreeRef } 
 import { nodeOf, type NodeId } from "@/lib/node"
 import type { Worktree } from "@/projects/api"
 import { usePanel } from "@/router"
-import { projectsOf, sessionNode, useApp, type AppState } from "@/store"
+import { isLocalNode, projectsOf, sessionNode, useApp, type AppState } from "@/store"
 import type { CaudraWorktree } from "@/store/center"
 import { DEVICE_TOKEN } from "@/store/shell"
 import { workbenchClient } from "./client"
@@ -39,7 +39,12 @@ export function useNoWorktreeReason() {
 }
 
 export function useWorkbenchClient(id: string, node?: NodeId, instance?: string) {
-  return useMemo(() => workbenchClient(id, { node, instance, token: () => localStorage.getItem(DEVICE_TOKEN) }), [id, node, instance])
+  const local = useApp(state => node !== undefined && isLocalNode(state, node))
+  return useMemo(() => {
+    const token = () => localStorage.getItem(DEVICE_TOKEN)
+    const hub = local ? workbenchClient(id, { token }) : undefined
+    return workbenchClient(id, { node, instance, token, originsFrom: hub?.origins })
+  }, [id, node, instance, local])
 }
 
 export function worktreeRefOf(tree: Worktree): WorktreeRef {

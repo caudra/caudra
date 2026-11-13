@@ -40,6 +40,7 @@ const upstreamSchema = z.strictObject({
   name: z.string(), tip: z.string().nullable(), ahead: natural, behind: natural, merge_base: z.string().nullable(),
 })
 const originSchema = z.strictObject({ session: z.string(), title: z.string(), cwd: z.string() })
+export const originsSchema = z.strictObject({ origins: z.record(z.string(), originSchema) })
 export const graphSchema = z.strictObject({
   commits: z.array(z.strictObject({ ...commitFields, refs: z.array(refSchema), boundary: z.boolean(), remote_only: z.boolean().default(false) })),
   origins: z.record(z.string(), originSchema).default({}),
@@ -169,6 +170,8 @@ export type GitRefs = z.infer<typeof refsSchema>
 export type CommitDetail = z.infer<typeof commitDetailSchema>
 /** The session that made a commit, as Caudra recorded it. */
 export type CommitOrigin = z.infer<typeof originSchema>
+/** The session that made each commit a session made, by commit ID. */
+export type CommitOrigins = Record<string, CommitOrigin>
 export type RangeFiles = z.infer<typeof rangeSchema>
 export type Stash = z.infer<typeof stashesSchema>["stashes"][number]
 /** The tips a graph walks from, as the graph route takes them. */

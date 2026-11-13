@@ -1,9 +1,9 @@
 import { z } from "zod"
 import {
   caudraMountsSchema, commandSchema, commitDetailSchema, conflictSchema, diffSchema, diffStructureSchema, errorSchema, eventSchema, graphSchema, hashSchema,
-  quickOpenSchema, rangeSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, ticketSchema,
+  originsSchema, quickOpenSchema, rangeSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, ticketSchema,
   treeSchema, undoCommitSchema,
-  type CommitRequest, type DiffQuery, type FetchRequest, type GraphQuery, type PullRequest, type PushRequest, type ReplaceApplyRequest, type ReplaceRequest, type ResolveRequest,
+  type CommitOrigins, type CommitRequest, type DiffQuery, type FetchRequest, type GraphQuery, type PullRequest, type PushRequest, type ReplaceApplyRequest, type ReplaceRequest, type ResolveRequest,
   type FileDiff, type HunkRequest, type SearchInput, type StashEntry, type StashRequest, type TagRequest, type WorkbenchEvent,
 } from "./schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
@@ -34,6 +34,10 @@ type Options = {
   instance?: string
   fetch?: (path: string, init?: RequestInit) => Promise<Response>
   origin?: string
+  /** The sessions the hub's own node says made `commits`, for a worktree a
+   * terminal on the hub's machine serves: it names only the sessions it has
+   * open, and the hub reads the same store. */
+  originsFrom?: (commits: string[]) => Promise<CommitOrigins>
 }
 type ReadOptions = { include_ignored?: boolean; etag?: string; range?: string; signal?: AbortSignal }
 /** A diff with the ETag that names it, which a later read sends to skip an unchanged reply. */
@@ -69,11 +73,23 @@ export function workbenchClient(id: string, options: Options) {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   })
   const command = async (suffix: string, body?: unknown) => commandSchema.parse(await (await post(`git/${suffix}`, body)).json())
+  const originsFrom = options.originsFrom
+  const hubOrigins = async (commits: string[]): Promise<CommitOrigins> => {
+    if (!originsFrom || commits.length === 0) return {}
+    try {
+      return await originsFrom(commits)
+    } catch (error) {
+      console.debug("Caudra did not read which sessions made these commits", error)
+      return {}
+    }
+  }
 
   return {
     worktreeId: id,
     node: options.node,
     instance: options.instance,
+    /** Whether the hub's own node fills in the sessions that made commits. */
+    originsFromHub: originsFrom !== undefined,
     templates: (base: string, locations: { files: string[]; directories: string[]; preferred: string | null }) => get(z.object({ items: z.array(z.object({ name: z.string(), path: z.string(), body: z.string() })) }), "change-request-templates", { base, files: JSON.stringify(locations.files), directories: JSON.stringify(locations.directories), preferred: locations.preferred ?? undefined }),
     async publish(body: { https_url: string; ssh_url: string | null; remote: string }) {
       return z.object({ remote: z.string(), pushed: z.boolean(), output: z.string() }).parse(await (await post("git/publish", body)).json())
@@ -82,9 +98,17 @@ export function workbenchClient(id: string, options: Options) {
     caudraMounts: () => get(caudraMountsSchema, "caudra"),
     quickOpen: (q: string, include_ignored = false, limit = 50) => get(quickOpenSchema, "quick-open", { q, include_ignored, limit }),
     status: () => get(statusSchema, "git/status"),
-    graph: (query: GraphQuery = {}) => get(graphSchema, "git/graph", { ...query, hide_remotes: query.source === "all" && query.hide_remotes?.length ? JSON.stringify(query.hide_remotes) : undefined }),
+    async graph(query: GraphQuery = {}) {
+      const page = await get(graphSchema, "git/graph", { ...query, hide_remotes: query.source === "all" && query.hide_remotes?.length ? JSON.stringify(query.hide_remotes) : undefined })
+      const unnamed = page.commits.map(commit => commit.id).filter(id => !Object.hasOwn(page.origins, id))
+      return { ...page, origins: { ...await hubOrigins(unnamed), ...page.origins } }
+    },
+    origins: async (commits: string[]) => (await get(originsSchema, "git/origins", { commits: commits.join(",") })).origins,
     refs: () => get(refsSchema, "git/refs"),
-    commitDetail: (commitId: string) => get(commitDetailSchema, "git/commit", { id: commitId }),
+    async commitDetail(commitId: string) {
+      const detail = await get(commitDetailSchema, "git/commit", { id: commitId })
+      return detail.origin ? detail : { ...detail, origin: (await hubOrigins([detail.id]))[detail.id] ?? null }
+    },
     range: (base: string, head: string) => get(rangeSchema, "git/range", { base, head }),
     stashes: () => get(stashesSchema, "git/stashes"),
     async diff(query: DiffQuery, cached?: CachedDiff): Promise<CachedDiff> {
