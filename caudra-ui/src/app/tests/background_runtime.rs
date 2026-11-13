@@ -83,7 +83,9 @@ use crate::repaint::{
     Dirty,
     expect::{OWED, QUIET},
 };
-use crate::test_host::{Tab, app_session, attaching, lease, opener_hosted, runtime_queue};
+use crate::test_host::{
+    Tab, app_session, attaching, lease, opener_hosted, runtime_cancels, runtime_queue,
+};
 
 const NO_HISTORY_HERE: &str = "a test reaches the subagent history of whoever runs its session";
 const BACKGROUND_UNCLAIMED: &str = "the background tasks left the session no result to deliver";
@@ -2373,6 +2375,27 @@ async fn let_next_turn_go(handles: &AgentHandles) {
     handles.allow_next_turn(true);
 }
 
+/// Reads the session's events into `app` until `run_id` ends, and says how: `None` for an error.
+async fn read_until_stopped(
+    app: &mut App,
+    handles: &AgentHandles,
+    run_id: u64,
+) -> Option<DoneReason> {
+    loop {
+        let envelope = handles.agent_rx.recv_async().await.unwrap();
+        let stopped = match &envelope.event {
+            _ if !at_top_level(&envelope) || envelope.run_id != run_id => None,
+            AgentEvent::Done { reason, .. } => Some(Some(*reason)),
+            AgentEvent::Error { .. } => Some(None),
+            _ => None,
+        };
+        app.update(Msg::Agent(Box::new(envelope)));
+        if let Some(stopped) = stopped {
+            return stopped;
+        }
+    }
+}
+
 /// Reads the session's events into `app` until `run_id` ends.
 async fn read_until_ended(app: &mut App, handles: &AgentHandles, run_id: u64) {
     read_until(app, handles, |envelope| {
@@ -2653,8 +2676,16 @@ fn esc_stops_a_turn_the_session_resumed(reopened_in: ReopenedIn) {
                 .unwrap();
         }
 
-        assert!(handles.cancels.draining(), "{RESUMED_TURN_UNSTOPPED}");
-        read_until_ended(&mut app, &handles, resumed).await;
+        if app.runtime_in_process {
+            assert!(handles.cancels.draining(), "{RESUMED_TURN_UNSTOPPED}");
+        }
+        let stopped = read_until_stopped(&mut app, &handles, resumed).await;
+
+        assert_eq!(
+            stopped,
+            Some(DoneReason::Cancelled),
+            "{RESUMED_TURN_UNSTOPPED}"
+        );
     }));
 }
 
@@ -3828,7 +3859,7 @@ fn a_steer_reaches_the_run_it_steers() {
             ))
             .unwrap();
         let next = requests.recv_async().await.unwrap();
-        let running = handles.cancels.current();
+        let running = runtime_cancels(&handles).current();
         let steer_sent = mentions(&next, STEER);
         let answered = answer(&mut app, &handles, next, FINAL).await;
         finish(&mut app, &handles, answered).await;
