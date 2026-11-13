@@ -198,7 +198,7 @@ Precedence runs from most specific configuration to least. A `subagent_model` pi
 
 ### Typed decisions
 
-`decide()` calls the active [decision endpoint](/docs/providers/#decision-endpoints), which you add with `/login` or `caudra auth login --decision` and switch with `/decisions model` or `caudra decisions use`. The `typesafe` protocol calls System One. `openai` calls OpenAI Decisions or a compatible ninfer server. With an endpoint active, `decide()` is available even when passive decision features are configured off, and without one it rejects. A run reads the endpoint that is active when its session starts. YOLO bypasses permission-related decision checks, while explicit `decide()` calls and unrelated passive features still follow their configuration. Calls go directly to that endpoint without ambient proxies or HTTP redirects. Both protocols send text only.
+`decide()` calls the active [decision endpoint](/docs/providers/#decision-endpoints), which you add with `/login` or `caudra auth login --decision` and switch with `/decisions model` or `caudra decisions use`. The `typesafe` protocol calls System One. `openai` calls OpenAI Decisions or a compatible ninfer server, and `google` calls the Gemini Decisions API. With an endpoint active, `decide()` is available even when passive decision features are configured off, and without one it rejects. A run reads the endpoint that is active when its session starts. YOLO bypasses permission-related decision checks, while explicit `decide()` calls and unrelated passive features still follow their configuration. Calls go directly to that endpoint without ambient proxies or HTTP redirects. Every protocol sends text only.
 
 ```ts
 const objective = String(args?.objective ?? "Summarize the repository layout");
@@ -220,7 +220,7 @@ Questions follow the shape of OpenAI Decisions: an array of objects, each with a
 
 An option is a string, or an object with a `value` and a `description`. A level is a string, or an object with a `label` and a `description`. Calls allow at most 64 questions, and a misspelt field or type is refused before anything is sent.
 
-The result is `{ model, answers, by_name }`. `answers` lists one answer per question, in question order, and each answer repeats its question's `type` and `name`. `by_name` holds the same answers keyed by name. Both protocols return this shape, so switching protocols does not change the example above.
+The result is `{ model, answers, by_name }`. `answers` lists one answer per question, in question order, and each answer repeats its question's `type` and `name`. `by_name` holds the same answers keyed by name. Every protocol returns this shape, so switching protocols does not change the example above.
 
 The options object accepts `model` and `timeout_ms`. Without a timeout, a call of up to 16 questions uses `timeout_ms` from the [decisions configuration](/docs/configuration/#decisions). A positive timeout is capped at the larger of `timeout_ms` and `rerank_timeout_ms`, once for every 16 questions, and a call of more questions waits that whole cap by default. States are redacted and bounded to 1,500 serialized bytes, with depth and node limits. Oversized states are rejected rather than silently shortened. Dynamic question descriptions are also redacted. A question is rejected if redaction would change an option, a level, or a question name. Redaction is best effort, so keep credentials and sensitive material out of both states and questions.
 

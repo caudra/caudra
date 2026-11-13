@@ -137,6 +137,7 @@ Ollama reads `OLLAMA_HOST` and llama.cpp reads `LLAMA_CPP_HOST`. Neither reads `
 |  | claude-opus-4-8 | $5.00 / $25.00 | 372K ctx / 128K out |
 | Best | **claude-opus-5-5** (default) | $4.00 / $20.00 | 372K ctx / 128K out |
 |  | claude-opus-5 | $5.00 / $25.00 | 372K ctx / 128K out |
+|  | claude-fable-5-2 | $8.00 / $40.00 | 372K ctx / 128K out |
 |  | claude-fable-5-1 | $10.00 / $50.00 | 372K ctx / 128K out |
 |  | claude-fable-5 | $10.00 / $50.00 | 372K ctx / 128K out |
 
@@ -180,8 +181,8 @@ You can override the model with `ANTHROPIC_MODEL` and the endpoint with `ANTHROP
 |  | gpt-6-sol | $2.00 / $10.00 | 372K ctx / 128K out |
 |  | gpt-5.6-terra | $2.00 / $12.00 | 372K ctx / 128K out |
 | Best | **gpt-5.6-sol, gpt-5.6** (gpt-5.6 default) | $4.00 / $20.00 | 372K ctx / 128K out |
-|  | gpt-4.1-mini | $0.40 / $1.60 | 1047K ctx / 32K out |
-|  | gpt-4.1 | $2.00 / $8.00 | 1047K ctx / 32K out |
+|  | gpt-4.1-mini (retires 2027-01-14) | $0.40 / $1.60 | 1047K ctx / 32K out |
+|  | gpt-4.1 (retires 2027-01-14) | $2.00 / $8.00 | 1047K ctx / 32K out |
 |  | gpt-5.5-pro | $30.00 / $180.00 | 1050K ctx / 128K out |
 |  | gpt-5.5 | $5.00 / $30.00 | 1050K ctx / 128K out |
 |  | gpt-5.4-pro | $30.00 / $180.00 | 1050K ctx / 128K out |
@@ -245,9 +246,9 @@ A Google AI Pro or Ultra plan covers AI Studio in the browser. Google bills API 
 | Best | **claude-opus-5.5** (default) | $4.00 / $20.00 | 200K ctx / 128K out |
 |  | claude-opus-4.8 | $5.00 / $25.00 | 200K ctx / 64K out |
 |  | claude-opus-4.8-fast, claude-fable-5 | $10.00 / $50.00 | 200K ctx / 100K out |
+|  | claude-fable-5.2 | $8.00 / $40.00 | 200K ctx / 100K out |
 |  | claude-fable-5.1 | $10.00 / $50.00 | 200K ctx / 100K out |
 |  | gpt-6-astra | $10.00 / $50.00 | 200K ctx / 100K out |
-|  | grok-4.5 | $2.00 / $6.00 | 200K ctx / 100K out |
 |  | grok-4.6 | $2.00 / $6.00 | 200K ctx / 100K out |
 |  | grok-4.7 | $2.00 / $6.00 | 200K ctx / 100K out |
 
@@ -296,15 +297,16 @@ Connects to any OpenAI-compatible `/v1` endpoint. Set `LLAMA_CPP_HOST` to your s
 |---------|--------|-------------------------------|---------|
 | Small | zai-glm-5-3-flash | $0.15 / $0.50 | 1000K ctx |
 | Fast | **ministral-14b-latest, ministral-14b-2512** (default) | $0.20 / $0.20 | 262K ctx |
-| Best | **mistral-medium-latest, mistral-medium-3.5, mistral-medium-3-5, mistral-medium-2604, mistral-medium-3** (default) | $1.50 / $7.50 | 262K ctx |
-|  | mistral-large-4 | $0.68 / $2.09, then $1.36 / $4.18 from 2026-10-20 | 1000K ctx |
-|  | mistral-large-latest, mistral-large-2512 | $0.50 / $1.50 | 262K ctx |
+| Best | **mistral-medium-3.5, mistral-medium-3-5, mistral-medium-2604, mistral-medium-3** (default, retires 2027-04-30) | $1.50 / $7.50 | 262K ctx |
+| Best | **mistral-large-4** (default) | $0.70 / $2.10, then $1.36 / $4.18 from 2026-10-20 until 2026-11-05, then $0.70 / $2.10 | 1000K ctx |
+|  | mistral-medium-latest | $1.50 / $7.50 | 262K ctx |
+|  | mistral-large-2512 (retires 2027-04-30) | $0.50 / $1.50 | 262K ctx |
+|  | mistral-large-latest | $0.50 / $1.50 | 262K ctx |
 |  | glm-5-3, zai-glm-5-3, zai-glm-5, zai-glm-latest | $1.40 / $4.40 | 1000K ctx |
-|  | glm-5-2, zai-glm-5-2 (retires 2026-10-31) | $1.40 / $4.40 | 1000K ctx |
 |  | deepseek-v4-1-flash-1017 | $0.30 / $1.20 | 1000K ctx |
 |  | mistral-small-latest, mistral-small-2603 | $0.15 / $0.60 | 262K ctx |
 
-Routing defaults: ministral-14b-latest (Fast), mistral-medium-latest (Best)
+Routing defaults: ministral-14b-latest (Fast), mistral-medium-3.5 (Best) until 2027-04-30, then mistral-large-4 (Best)
 
 ### Z.AI
 
@@ -315,6 +317,7 @@ Routing defaults: ministral-14b-latest (Fast), mistral-medium-latest (Best)
 
 | Marker | Models | Pricing (in/out per 1M tokens) | Context |
 |---------|--------|-------------------------------|---------|
+| Small | glm-5.3-flashx-legal | $0.37 / $1.25 | 1000K ctx / 131K out |
 | Small | glm-5.3-flashx | $0.37 / $1.25 | 1000K ctx / 131K out |
 | Small | glm-5.3-flash | $0.15 / $0.50 | 1000K ctx / 131K out |
 | Small | glm-4.7-flashx | $0.07 / $0.40 | 200K ctx / 131K out |
@@ -672,7 +675,7 @@ See [Across providers](/docs/accounts/#across-providers) for which model the con
 
 The optional typed decision engine behind [Auto mode](/docs/permissions/#auto-mode), workflow [`decide()` calls](/docs/workflows/#typed-decisions), and the [`decide()` and `rerank()` helpers](/docs/code/#decisions-and-reranking) sends its requests to a decision endpoint. Each endpoint is a `[decisions.<name>]` table in this file. One endpoint is active at a time, and with none active the engine is off. The settings every endpoint shares, such as deadlines, features, and thresholds, stay in [`[decisions]`](/docs/configuration/#decisions) in `caudra.toml`.
 
-The quickest way to add one is `caudra auth login --decision`, or the **Decision models** section of `/login`. Both offer two presets, **TypeSafe Jev** (`typesafe`) and **OpenAI Luna** (`openai`), and a custom endpoint, which asks for a name, the protocol, the base URL, the model, and a key. Login writes the table, saves the key, and makes a new endpoint active. Logging in again to an existing endpoint replaces its key and keeps whichever endpoint is active. The presets write these tables:
+The quickest way to add one is `caudra auth login --decision`, or the **Decision models** section of `/login`. Both offer three presets, **TypeSafe Jev** (`typesafe`), **OpenAI Luna** (`openai`), and **Google Gemini Decision** (`google`), and a custom endpoint, which asks for a name, the protocol, the base URL, the model, and a key. Login writes the table, saves the key, and makes a new endpoint active. Logging in again to an existing endpoint replaces its key and keeps whichever endpoint is active. The presets write these tables:
 
 ```toml
 [decisions.typesafe]
@@ -686,17 +689,23 @@ protocol = "openai"
 base_url = "https://api.openai.com/v1"
 model = "gpt-6-luna"
 api_key_env = "OPENAI_API_KEY"
+
+[decisions.google]
+protocol = "google"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+model = "gemini-decision-1"
+api_key_env = "GEMINI_API_KEY"
 ```
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `protocol` | string | required | Decision wire protocol: `typesafe` or `openai`. Never inferred from the URL or model. |
-| `base_url` | string | required | Decision API base URL. TypeSafe takes a root such as `https://api.typesafe.ai` and appends `/v1/systemone`. OpenAI takes a versioned base such as `https://api.openai.com/v1` and appends `/decisions`. A path prefix stays, and a full endpoint is rejected. `{env:NAME}` reads the base from the environment. HTTPS is required, except for numeric loopback HTTP or with `allow_http`. No credentials, query, fragment, whitespace, or control characters. |
-| `model` | string | `jev-latest` for typesafe, `gpt-6-luna` for openai | Decision model identifier, nonblank and without control characters. |
-| `api_key_env` | string | unset | Environment variable holding the credential when no key is saved for this endpoint, never the credential itself. Project environment values are excluded. The presets set `TYPESAFE_API_KEY` and `OPENAI_API_KEY`. |
+| `protocol` | string | required | Decision wire protocol: `typesafe`, `openai`, or `google`. Never inferred from the URL or model. |
+| `base_url` | string | required | Decision API base URL. TypeSafe takes a root such as `https://api.typesafe.ai` and appends `/v1/systemone`. OpenAI and Google take a versioned base, such as `https://api.openai.com/v1` or `https://generativelanguage.googleapis.com/v1beta`, and append `/decisions`. A path prefix stays, and a full endpoint is rejected. `{env:NAME}` reads the base from the environment. HTTPS is required, except for numeric loopback HTTP or with `allow_http`. No credentials, query, fragment, whitespace, or control characters. |
+| `model` | string | `jev-latest` for typesafe, `gpt-6-luna` for openai, `gemini-decision-1` for google | Decision model identifier, nonblank and without control characters. |
+| `api_key_env` | string | unset | Environment variable holding the credential when no key is saved for this endpoint, never the credential itself. Project environment values are excluded. The presets set `TYPESAFE_API_KEY`, `OPENAI_API_KEY`, and `GEMINI_API_KEY`. |
 | `allow_http` | boolean | `false` | Opt-in for plain HTTP to a non-loopback host. Use only with transport protection you control, such as a trusted encrypted tunnel. |
 
-`protocol = "typesafe"` appends `/v1/systemone` to a root base URL. A path prefix stays in place, so a server mounted under `/typesafe` uses `base_url = "http://127.0.0.1:8080/typesafe"` and receives requests at `/typesafe/v1/systemone`. `protocol = "openai"` appends `/decisions` to a versioned base URL, such as `https://api.openai.com/v1` for the hosted OpenAI Decisions API. Leave the appended path out of `base_url`, because a full endpoint is rejected.
+`protocol = "typesafe"` appends `/v1/systemone` to a root base URL. A path prefix stays in place, so a server mounted under `/typesafe` uses `base_url = "http://127.0.0.1:8080/typesafe"` and receives requests at `/typesafe/v1/systemone`. `protocol = "openai"` appends `/decisions` to a versioned base URL, such as `https://api.openai.com/v1` for the hosted OpenAI Decisions API. `protocol = "google"` also appends `/decisions`, to a versioned base URL such as `https://generativelanguage.googleapis.com/v1beta` for the Gemini Decisions API, and sends the key in the `x-goog-api-key` header. Leave the appended path out of `base_url`, because a full endpoint is rejected.
 
 Configuring an endpoint is the consent to send decision context to it, so HTTPS needs no other opt-in. Plain HTTP to numeric loopback, such as `127.0.0.1` or `[::1]`, needs nothing either. Plain HTTP to any other host needs `allow_http = true`, which sends decision context and the key without TLS. Use it only with transport protection you control, such as a trusted encrypted tunnel. `localhost` is a DNS name for this rule, and private and CGNAT addresses get no exemption. For a local ninfer server, or one behind a tunnel, use the OpenAI protocol with the model name the server serves. `decision-1` is not a Luna alias:
 
@@ -725,6 +734,7 @@ Each decision call that reaches an endpoint counts toward [`/usage`](/docs/token
 
 | Protocol | Models | Input | Cache read | Cache write | Output | Prompts past a threshold |
 |----------|--------|-------|------------|-------------|--------|--------------------------|
+| `google` | `gemini-decision-1` | $0.10 | free | free | free | same rates |
 | `openai` | `gpt-6-luna` | $0.10 | $0.01 | $0.125 | free | past 272K tokens: $0.20 input, $0.02 cache read, $0.25 cache write |
 | `typesafe` | `jev-1.14`, `jev-1.13`, `jev-latest`, `jev-preview` | $0.042 | free | free | free | same rates |
 
