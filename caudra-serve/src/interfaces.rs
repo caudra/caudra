@@ -184,7 +184,7 @@ fn rank_of(name: &str, ip: IpAddr, route_sources: &[IpAddr]) -> Rank {
     }
 }
 
-fn is_tailscale(ip: IpAddr) -> bool {
+pub(crate) fn is_tailscale(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
             let [first, second, ..] = ip.octets();

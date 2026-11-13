@@ -1,0 +1,14 @@
+=== before
+---
+const items = ["a", "b"];
+---
+<ul>
+  <li>{items.[-length-]} items</li>
+</ul>
+=== after
+---
+const items = ["a", "b"];
+---
+<ul>
+  <li>{items.{+size+}} items</li>
+</ul>

@@ -114,7 +114,7 @@ pub(super) fn match_trees(
     Ok(map)
 }
 
-type Index = BTreeMap<(u16, u64), Vec<usize>>;
+type Index = BTreeMap<(u32, u64), Vec<usize>>;
 
 fn named_containers(
     before: &Tree<'_>,
@@ -447,7 +447,7 @@ fn unmapped(
     Ok(result)
 }
 
-type LeadingKey<'a> = (u16, Option<NonZeroU16>, u16, &'a str);
+type LeadingKey<'a> = (u32, Option<NonZeroU16>, u32, &'a str);
 
 /// Each sibling's first named child's text, bounded in length, mapped to the
 /// sibling's position when no other sibling shares it. Only siblings whose
@@ -560,7 +560,7 @@ fn similarity(
     dice(&tokens, &other, budget)
 }
 
-type TokenCounts<'a> = BTreeMap<(u16, &'a str), usize>;
+type TokenCounts<'a> = BTreeMap<(u32, &'a str), usize>;
 
 fn dice(
     tokens: &TokenCounts<'_>,
