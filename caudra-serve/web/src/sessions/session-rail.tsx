@@ -1,9 +1,12 @@
 import { cn } from "cn"
+import { useState } from "react"
 import { useShallow } from "zustand/react/shallow"
 
+import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card"
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from "@/components/ui/sidebar"
 import type { ListedSession } from "@/sessions/api"
 import { ATTENTION_LABELS, railRows, sessionAttention, shownOrder, type Attention } from "@/sessions/organization"
+import { RailCard } from "@/sessions/rail-card"
 import { Glyph, middleClickOpens } from "@/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
 import { shellsLabel, subagentsLabel, useShells, useSubagents } from "@/status/session-status"
@@ -14,6 +17,8 @@ const TIP_SEPARATOR = " · "
 const PART_SEPARATOR = ", "
 /** The most subagents a marker counts before it says only that there are more. */
 export const MAX_BADGE = 9
+/** How long a pointer rests on a marker before its card opens. */
+export const CARD_DELAY_MS = 300
 /** Rings a mark in the marker's own background, so it cuts out of the icon. */
 const CUTOUT = "ring-2 ring-sidebar group-hover/menu-button:ring-sidebar-accent group-data-active/menu-button:ring-sidebar-accent"
 
@@ -38,41 +43,51 @@ function Marker({ session, pill }: { session: ListedSession; pill: Attention | n
   const subagents = useSubagents(session.id)
   const shells = useShells(session.id)
   const label = markerLabel(session.title || session.name, pill, subagents, shells)
+  const [card, setCard] = useState(false)
   return (
     <SidebarMenuItem>
-      <SidebarMenuButton
-        isActive={active}
-        tooltip={label}
-        aria-label={label}
-        className="justify-center"
-        {...middleClickOpens(open, session)}
-        onClick={() => open(session)}
-        data-testid="rail-session"
-        data-session-id={session.id}
-        data-attention={pill ?? undefined}
-        data-subagents={subagents || undefined}
-        data-shells={shells || undefined}
-      >
-        <span className="relative flex overflow-visible!">
-          <Glyph pill={pill} pinned={session.pinned === true} />
-          {shells !== null && shells > 0 && (
-            <span
-              aria-hidden
-              className={cn("absolute -top-1 -right-1 size-1.5 rounded-full bg-muted-foreground", CUTOUT)}
-              data-testid="rail-shells"
-            />
-          )}
-          {subagents > 0 && (
-            <span
-              aria-hidden
-              className={cn("absolute -right-2 -bottom-1.5 flex h-3 min-w-3 items-center justify-center rounded-full bg-foreground px-0.5 text-[8px] leading-none font-semibold text-background tabular-nums", CUTOUT)}
-              data-testid="rail-subagents"
-            >
-              {badgeCount(subagents)}
+      <HoverCard open={card} onOpenChange={setCard} openDelay={CARD_DELAY_MS} closeDelay={0}>
+        <HoverCardTrigger asChild>
+          <SidebarMenuButton
+            isActive={active}
+            aria-label={label}
+            className="justify-center"
+            {...middleClickOpens(open, session)}
+            onClick={() => {
+              setCard(false)
+              open(session)
+            }}
+            data-testid="rail-session"
+            data-session-id={session.id}
+            data-attention={pill ?? undefined}
+            data-subagents={subagents || undefined}
+            data-shells={shells || undefined}
+          >
+            <span className="relative flex overflow-visible!">
+              <Glyph pill={pill} pinned={session.pinned === true} />
+              {shells !== null && shells > 0 && (
+                <span
+                  aria-hidden
+                  className={cn("absolute -top-1 -right-1 size-1.5 rounded-full bg-muted-foreground", CUTOUT)}
+                  data-testid="rail-shells"
+                />
+              )}
+              {subagents > 0 && (
+                <span
+                  aria-hidden
+                  className={cn("absolute -right-2 -bottom-1.5 flex h-3 min-w-3 items-center justify-center rounded-full bg-foreground px-0.5 text-[8px] leading-none font-semibold text-background tabular-nums", CUTOUT)}
+                  data-testid="rail-subagents"
+                >
+                  {badgeCount(subagents)}
+                </span>
+              )}
             </span>
-          )}
-        </span>
-      </SidebarMenuButton>
+          </SidebarMenuButton>
+        </HoverCardTrigger>
+        <HoverCardContent side="right" align="start" className="w-64 data-closed:animate-none">
+          <RailCard session={session} pill={pill} />
+        </HoverCardContent>
+      </HoverCard>
     </SidebarMenuItem>
   )
 }

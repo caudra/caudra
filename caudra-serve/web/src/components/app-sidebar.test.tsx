@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, test } from "bun:test"
+import { afterEach, expect, jest, mock, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
@@ -10,7 +10,7 @@ import { SidebarProvider } from "@/components/ui/sidebar"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { EVENTS_PATH, type SessionStatus } from "@/events/stream"
 import { type ListedSession, type SessionPage } from "@/sessions/api"
-import { badgeCount, MAX_BADGE, markerLabel } from "@/sessions/session-rail"
+import { badgeCount, CARD_DELAY_MS, MAX_BADGE, markerLabel } from "@/sessions/session-rail"
 import { ALL_PROJECTS } from "@/projects/project-tree"
 import { PLACE_SEPARATOR, projectGroup, type Project } from "@/projects/api"
 import { appRouter } from "@/router"
@@ -43,6 +43,7 @@ const SESSION_RAIL = '[data-testid="session-rail"]'
 const RAIL_SESSION = '[data-testid="rail-session"]'
 const RAIL_SUBAGENTS = '[data-testid="rail-subagents"]'
 const RAIL_SHELLS = '[data-testid="rail-shells"]'
+const RAIL_CARD = '[data-testid="rail-card"]'
 const LISTED_SUBAGENTS = 2
 const BUSY_SUBAGENTS = MAX_BADGE + 3
 const BUSY_SHELLS = 2
@@ -272,6 +273,31 @@ test("the rail marks what needs you, the pins, what finished unseen and what wor
 
   act(() => markers[2]!.click())
   expect(open).toHaveBeenCalledWith(done)
+})
+
+test("focusing a marker opens its card, and Escape closes it", async () => {
+  const asks = listedIn("asks", 0)
+  const store = onlineStore()
+  store.setState({ listSessions: paged([asks]), statuses: { [asks.id]: statusOf(asks.id, { blocked: "permission" }) } })
+  const container = mountSidebar(store, false)
+  await settle()
+  const marker = container.querySelector<HTMLElement>(`${SESSION_RAIL} ${RAIL_SESSION}`)!
+  jest.useFakeTimers()
+  try {
+    act(() => marker.focus())
+    act(() => jest.advanceTimersByTime(CARD_DELAY_MS))
+    const opened = document.querySelector(RAIL_CARD)?.textContent
+
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+    })
+
+    expect(opened).toContain(asks.name)
+    expect(document.querySelector(RAIL_CARD)).toBeNull()
+    expect(document.activeElement).toBe(marker)
+  } finally {
+    jest.useRealTimers()
+  }
 })
 
 test.each([

@@ -49,7 +49,7 @@ function Machine({ node }: { node: NodeId }) {
  * session whose holder went offline may still run there, so it says only
  * that. */
 export function SessionHolder({ id, node }: { id: string; node: NodeId }) {
-  const status = useApp((state) => statusOf(state.statuses, id))
+  const status = useSessionStatus(id)
   const held = useApp((state) => heldWhileNotLive(state, id))
   const machine = status?.held_by?.node ?? (node === SELF_NODE ? null : node)
   const terminal = status === undefined ? held : status.state === null || status.holder === "terminal"
@@ -82,6 +82,11 @@ export function SessionHolder({ id, node }: { id: string; node: NodeId }) {
   )
 }
 
+/** What the event stream last told of `id`. */
+export function useSessionStatus(id: string): Status | undefined {
+  return useApp((state) => statusOf(state.statuses, id))
+}
+
 /** How many subagents the session still runs. */
 export function useSubagents(id: string): number {
   return useApp((state) => {
@@ -99,7 +104,7 @@ export function useShells(id: string): number | null {
 /** The subagents the session still runs, oldest first, how many more it
  * runs than it lists, and how many shell commands it runs. */
 export function SessionSubagents({ id }: { id: string }) {
-  const status = useApp((state) => statusOf(state.statuses, id))
+  const status = useSessionStatus(id)
   const shells = status?.shells ?? 0
   if (status === undefined || (status.subagents.length === 0 && status.more === 0 && shells === 0)) {
     return null
