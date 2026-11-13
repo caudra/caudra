@@ -1784,6 +1784,9 @@ struct Paint {
 }
 
 type PaintGraph<'find, 'cache> = Graph<'find, 'cache, GraphNode<Paint>>;
+/// A commit's place in a comparison's queue, its generation then its time,
+/// the greatest taken first.
+type Order = (u32, i64);
 type Remembered = HashMap<(PathBuf, ObjectId, ObjectId), Option<Apart>>;
 
 /// Comparisons of earlier calls, by repository and the two commits; `None`
@@ -1831,8 +1834,11 @@ impl<'find, 'cache> Comparison<'find, 'cache> {
 
     /// Paints down from both commits, the newest first, until every commit
     /// still queued is reached from both, as `git rev-list --left-right
-    /// --count` does. A commit reached again after it was counted, which
-    /// clock skew can cause, is counted again for what reaches it now.
+    /// --count` does. A commit that a side reaches after it was counted,
+    /// which clock skew or equal commit times can cause, is counted again at
+    /// once, and so are the counted commits under it. Of commits equally
+    /// new, the first queued is taken first, which reads children before
+    /// their parents.
     fn walk(&mut self, left: ObjectId, right: ObjectId) -> Result<Option<Apart>, ScmError> {
         if left == right {
             return Ok(Some(Apart {
@@ -1848,47 +1854,67 @@ impl<'find, 'cache> Comparison<'find, 'cache> {
             shared: false,
         };
         let mut queue = BinaryHeap::new();
-        for (id, side) in [(left, LEFT), (right, RIGHT)] {
-            if let Some(order) = self.paint(id, side)? {
-                queue.push((order, id));
-            }
-        }
+        let mut queued = 0_usize;
+        let mut spread = vec![(left, LEFT), (right, RIGHT)];
         let mut read = 0;
-        while let Some((_, id)) = queue.pop() {
-            let Some(commit) = self.graph.get_mut(&id) else {
-                continue;
+        loop {
+            while let Some((id, sides)) = spread.pop() {
+                let Some((order, counted)) = self.paint(id, sides)? else {
+                    continue;
+                };
+                if counted == 0 {
+                    queued += 1;
+                    queue.push((order, Reverse(queued), id));
+                    continue;
+                }
+                read += 1;
+                if read > self.budget {
+                    return Ok(None);
+                }
+                spread.extend(self.count(id, &mut apart));
+            }
+            if !queue.is_empty() && queue.iter().all(|(_, _, id)| self.sides(id) == BOTH) {
+                apart.shared = true;
+                break;
+            }
+            let Some((_, _, id)) = queue.pop() else {
+                break;
             };
-            let Paint { sides, counted, .. } = commit.data;
-            if sides == counted {
+            if self.sides(&id) == self.graph.get(&id).map_or(0, |commit| commit.data.counted) {
                 continue;
             }
             read += 1;
             if read > self.budget {
                 return Ok(None);
             }
-            commit.data.counted = sides;
-            let parents = commit.parents.clone();
-            for (side, count) in [(LEFT, &mut apart.left), (RIGHT, &mut apart.right)] {
-                *count = *count + usize::from(sides == side) - usize::from(counted == side);
-            }
-            apart.shared |= sides == BOTH;
-            for parent in parents {
-                if let Some(order) = self.paint(parent, sides)? {
-                    queue.push((order, parent));
-                }
-            }
-            if !queue.is_empty() && queue.iter().all(|(_, id)| self.sides(id) == BOTH) {
-                apart.shared = true;
-                break;
-            }
+            spread.extend(self.count(id, &mut apart));
         }
         Ok(Some(apart))
     }
 
+    /// Counts `id` for the sides that reach it now instead of those it was
+    /// counted for, and gives its parents with those sides to paint.
+    fn count(&mut self, id: ObjectId, apart: &mut Apart) -> Vec<(ObjectId, u8)> {
+        let Some(commit) = self.graph.get_mut(&id) else {
+            return Vec::new();
+        };
+        let Paint { sides, counted, .. } = commit.data;
+        commit.data.counted = sides;
+        for (side, count) in [(LEFT, &mut apart.left), (RIGHT, &mut apart.right)] {
+            *count = *count + usize::from(sides == side) - usize::from(counted == side);
+        }
+        apart.shared |= sides == BOTH;
+        commit
+            .parents
+            .iter()
+            .map(|parent| (*parent, sides))
+            .collect()
+    }
+
     /// Marks `id` as reached from `sides`, and gives its place in the queue
-    /// when that adds a side. A commit missing past a shallow clone's edge
-    /// is skipped.
-    fn paint(&mut self, id: ObjectId, sides: u8) -> Result<Option<(u32, i64)>, ScmError> {
+    /// and what it was counted for when that adds a side. A commit missing
+    /// past a shallow clone's edge is skipped.
+    fn paint(&mut self, id: ObjectId, sides: u8) -> Result<Option<(Order, u8)>, ScmError> {
         let round = self.round;
         let mut added = false;
         let commit = self
@@ -1904,9 +1930,12 @@ impl<'find, 'cache> Comparison<'find, 'cache> {
                 paint.sides |= sides;
             })
             .map_err(read_error)?;
-        Ok(commit
-            .filter(|_| added)
-            .map(|commit| (commit.generation.unwrap_or(u32::MAX), commit.commit_time)))
+        Ok(commit.filter(|_| added).map(|commit| {
+            (
+                (commit.generation.unwrap_or(u32::MAX), commit.commit_time),
+                commit.data.counted,
+            )
+        }))
     }
 
     fn sides(&self, id: &ObjectId) -> u8 {
@@ -2276,6 +2305,7 @@ mod tests {
     const FRESH: &str = "fresh";
     const GONE: &str = "gone";
     const TRACKER: &str = "tracker";
+    const MERGED_VARIANTS: usize = 16;
     /// Read as an absent file, which keeps the developer's own git settings,
     /// such as commit signing, out of the fixtures.
     const NO_GLOBAL_CONFIG: &str = "no-global-gitconfig";
@@ -3685,6 +3715,35 @@ mod tests {
             "{WRONG_APART}"
         );
         assert_eq!(compare("short", 2), None, "{WRONG_APART}");
+    }
+
+    #[test]
+    fn branches_merged_among_commits_of_one_second_count_nothing_of_their_own() {
+        let tmp = TempDir::new().unwrap();
+        for variant in 0..MERGED_VARIANTS {
+            let workdir = git_repo(tmp.path(), &format!("{LOCAL}-{variant}"));
+            let write = |file: &str, message: &str| {
+                fs::write(workdir.join(file), format!("{variant} {message}")).unwrap();
+                git(&workdir, &["add", "."]);
+                git(&workdir, &["commit", "-q", "-m", message]);
+            };
+            write("a", "one");
+            write("b", "two");
+            git(&workdir, &["switch", "-q", "-c", SIDE]);
+            write("side", "side one");
+            write("side", "side two");
+            let tip = git(&workdir, &["rev-parse", "HEAD"]).parse().unwrap();
+            git(&workdir, &["switch", "-q", MAIN]);
+            write("c", "three");
+            git(&workdir, &["merge", "-q", "--no-ff", SIDE, "-m", "merge"]);
+            let merge = git(&workdir, &["rev-parse", "HEAD"]).parse().unwrap();
+            let open = gix::open(&workdir).unwrap();
+            let apart = Comparison::new(workdir.clone(), open.revision_graph(None), COMPARE_BUDGET)
+                .of(tip, merge)
+                .unwrap();
+
+            assert_eq!(apart.map(|apart| apart.left), Some(0), "{WRONG_APART}");
+        }
     }
 
     #[test]
