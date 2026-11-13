@@ -15,7 +15,7 @@ export const autolinkSchema = z.object({
 export const templateLocationsSchema = z.object({ files: z.array(z.string()), directories: z.array(z.string()), preferred: z.string().nullable() })
 export const capabilitiesSchema = z.object({
   change_requests: z.boolean(), create_change_requests: z.boolean(), review: z.boolean(), issues: z.boolean(), issues_need_repository: z.boolean(),
-  merge_methods: z.array(mergeMethodSchema), resolve_threads: z.boolean(), drafts: z.boolean(),
+  merge_methods: z.array(mergeMethodSchema), resolve_threads: z.boolean(), comment_ranges: z.boolean().default(true), drafts: z.boolean(),
   change_request_noun: z.string().nullable(), change_request_short_noun: z.string().nullable(), change_request_sigil: z.string().nullable(),
   reactions: z.boolean(), edit_comments: z.boolean(), delete_comments: z.boolean(), edit_change_requests: z.boolean(), reviewers: z.boolean(), labels: z.boolean(),
   viewed_files: z.enum(["none", "host", "server"]), update_methods: z.array(updateMethodSchema), auto_merge: z.boolean(), delete_branch: z.boolean(),
@@ -24,7 +24,7 @@ export const capabilitiesSchema = z.object({
 })
 export const credentialFieldSchema = z.object({ id: z.string(), label: z.string(), secret: z.boolean(), placeholder: z.string() })
 export const descriptorSchema = z.object({
-  id: z.string(), name: z.string(), default_host: z.string().nullable(), host_label: z.string(), host_placeholder: z.string(),
+  id: z.string(), name: z.string(), default_host: z.string().nullable(), fixed_host: z.string().nullable().default(null), host_label: z.string(), host_placeholder: z.string(),
   sources: z.array(sourceSchema), fields: z.array(credentialFieldSchema), token_url: z.string().nullable(), cli_name: z.string().nullable().default(null), capabilities: capabilitiesSchema,
 })
 export const connectionSchema = z.object({

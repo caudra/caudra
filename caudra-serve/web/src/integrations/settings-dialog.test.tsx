@@ -65,12 +65,36 @@ test("CLI selection sends no token fields even from an insecure page", async () 
   expect(requests).toEqual([{ integration: DESCRIPTOR.id, host: HOST, source: "cli", fields: {} }])
 })
 
-test("disconnect needs confirmation and recheck uses the saved connection", async () => {
+test.each([null, "other.example.test"])("a fixed host replaces the host field, help link and submitted host with default %p", async default_host => {
+  setSecure(true)
+  const descriptor = { ...DESCRIPTOR, default_host, fixed_host: HOST, sources: ["token" as const], token_url: "https://{host}/user/settings/applications" }
+  const requests: unknown[] = []
+  await mount(<ConnectForm descriptor={descriptor} />, async (_path, init) => {
+    if (!init?.body) return Response.json({ integrations: [descriptor], connections: [CONNECTION] })
+    requests.push(JSON.parse(String(init.body)))
+    return Response.json(CONNECTION)
+  })
+  expect(input("host") === null).toBe(true)
+  expect(document.body.textContent).toContain(`Connects to ${HOST}`)
+  expect(document.querySelector<HTMLAnchorElement>("a")!.href).toBe(`https://${HOST}/user/settings/applications`)
+  for (const _ of [0, 1]) {
+    input("field:token").value = SECRET
+    input("field:login").value = "alex"
+    await submit()
+    expect(input("host") === null).toBe(true)
+    expect(input("field:token").value).toBe("")
+    expect(document.querySelector<HTMLAnchorElement>("a")!.href).toBe(`https://${HOST}/user/settings/applications`)
+  }
+  expect(requests).toEqual(Array(2).fill({ integration: descriptor.id, host: HOST, source: "token", fields: { token: SECRET, login: "alex" } }))
+})
+
+test.each([null, HOST])("disconnect needs confirmation and recheck uses the saved connection with fixed host %p", async fixed_host => {
+  const descriptor = { ...DESCRIPTOR, fixed_host }
   const paths: string[] = []
   await mount(<IntegrationsDialog open onOpenChange={() => {}} onCloseAutoFocus={() => {}} />, async (path, init) => {
     paths.push(`${init?.method ?? "GET"} ${path}`)
     if (init?.method === "DELETE") return new Response(null, { status: 204 })
-    return Response.json(path.endsWith("/probe") ? CONNECTION : { integrations: [DESCRIPTOR], connections: [CONNECTION] })
+    return Response.json(path.endsWith("/probe") ? CONNECTION : { integrations: [descriptor], connections: [CONNECTION] })
   })
   await click(button("Recheck"))
   expect(paths).toContain(`POST /api/integrations/connections/${CONNECTION.id}/probe`)

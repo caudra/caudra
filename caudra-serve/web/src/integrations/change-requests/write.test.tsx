@@ -22,6 +22,7 @@ const COMMIT_TITLE = "Fix reconnection"
 const COMMIT_MESSAGE = "Keep the session alive."
 const CONFLICT = "The head changed. Reload before merging."
 const REFUSED = "The service refused this review."
+const RANGE_HINT = "Shift-click another line on this side to select a range."
 const SESSION = "review-session"
 const COMMENT = { id: "comment", author: CONNECTION.account, body: BODY, created_at: TIME, updated_at: TIME, url: null, can_edit: false, reactions: [] }
 const THREAD: Thread = { id: "thread/one", path: PATH, line: 2, start_line: null, side: "new", resolved: false, outdated: false, can_resolve: true, can_reply: true, comments: [COMMENT] }
@@ -168,6 +169,26 @@ test("a reversed range is normalized and switching sides starts a new range with
   expect(store.getState().reviewDrafts[TAB_ID]?.comments).toMatchObject([{ line: 2, start_line: null, side: "old", body: BODY }])
 })
 
+test.each([
+  [false, "old"], [false, "new"], [true, "old"], [true, "new"],
+] as const)("gutter shift-click follows comment_ranges=%p on the %s side", async (comment_ranges, side) => {
+  const { store, writes } = await setup({ capabilities: { comment_ranges } })
+  await showFile()
+  await selectLine(side, 3)
+  await change(field("Comment"), BODY)
+  await selectLine(side, 1, true)
+  const form = button("Add draft comment").form!
+  expect(form.textContent?.includes(RANGE_HINT)).toBe(comment_ranges)
+  expect(form.textContent).toContain(`${PATH}:${comment_ranges ? "1-3" : "1"} (${side} side)`)
+  expect(field("Comment").value).toBe(BODY)
+  await submit(button("Add draft comment"))
+  const comment = { path: PATH, side, line: comment_ranges ? 3 : 1, start_line: comment_ranges ? 1 : null, body: BODY }
+  expect(store.getState().reviewDrafts[TAB_ID]?.comments).toMatchObject([comment])
+  await click(button("Conversation"))
+  await submit(button("Submit review"))
+  expect(writes[0]?.body).toEqual({ verdict: "comment", body: "", comments: [comment] })
+})
+
 test("current threads sit at their line while outdated and missing lines stay below the diff", async () => {
   await setup({ threads: [THREAD, { ...THREAD, id: "outdated", outdated: true }, { ...THREAD, id: "missing", line: 99 }] })
   await showFile()
@@ -207,15 +228,17 @@ test("thread replies and resolve changes use encoded ids and refresh", async () 
   expect(reads.filter(path => path.includes("/threads?"))).toHaveLength(4)
 })
 
-test("per-thread permissions hide reply and resolve and outdated threads start collapsed", async () => {
-  await setup({ threads: [{ ...THREAD, outdated: true, can_reply: false, can_resolve: false }] })
+test.each([[false, false], [false, true], [true, false]])("per-thread reply=%p and resolve=%p leave no empty footer", async (can_reply, can_resolve) => {
+  await setup({ threads: [{ ...THREAD, outdated: true, can_reply, can_resolve }] })
   await showFile()
   const thread = document.querySelector("details")!
   expect(thread.open).toBe(false)
   expect(thread.querySelector("summary")?.textContent).toContain("Outdated")
   expect(thread.querySelector("summary")?.textContent).toContain(`${PATH}:2 (new side)`)
-  expect(button("Reply")).toBeUndefined()
-  expect(button("Resolve thread")).toBeUndefined()
+  expect(!!button("Reply")).toBe(can_reply)
+  expect(!!button("Resolve thread")).toBe(can_resolve)
+  const actions = [...thread.querySelectorAll("button")].find(button => button.textContent === "Add to chat")!.parentElement!
+  expect([...actions.children].map(child => child.textContent)).toEqual(can_resolve ? ["Add to chat", "Resolve thread"] : ["Add to chat"])
 })
 
 test("file revisions load on expansion and show renames with a real diff", async () => {

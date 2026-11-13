@@ -14,11 +14,11 @@ export const REPO = "team/project"
 export const TIME = "2026-11-10T12:00:00Z"
 export const LATER = "2026-11-11T12:00:00Z"
 export const DESCRIPTOR: Descriptor = {
-  id: "forge", name: "Forge", default_host: HOST, host_label: "Host", host_placeholder: HOST, sources: ["token", "cli"],
+  id: "forge", name: "Forge", default_host: HOST, fixed_host: null, host_label: "Host", host_placeholder: HOST, sources: ["token", "cli"],
   fields: [{ id: "token", label: "Access token", secret: true, placeholder: "Token" }, { id: "login", label: "Login", secret: false, placeholder: "Account" }],
   token_url: `https://${HOST}/tokens`, cli_name: null,
   capabilities: {
-    change_requests: true, create_change_requests: true, review: true, issues: false, issues_need_repository: true, merge_methods: ["merge", "squash"], resolve_threads: true, drafts: true,
+    change_requests: true, create_change_requests: true, review: true, issues: false, issues_need_repository: true, merge_methods: ["merge", "squash"], resolve_threads: true, comment_ranges: true, drafts: true,
     change_request_noun: "pull request", change_request_short_noun: "PR", change_request_sigil: "#",
     reactions: false, edit_comments: false, delete_comments: false, edit_change_requests: false, reviewers: false, labels: false, viewed_files: "none", update_methods: [],
     auto_merge: false, delete_branch: false, revert: false, approve_workflows: false, mentions: false, media: false, reference_sigils: [], autolinks: [], repositories: false,

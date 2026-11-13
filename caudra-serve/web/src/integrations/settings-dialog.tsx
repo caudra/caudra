@@ -31,8 +31,8 @@ export function ConnectForm({ descriptor }: { descriptor: Descriptor }) {
   const client = useApp(state => state.integrationsClient)
   const refresh = useApp(state => state.refreshIntegrations)
   const [source, setSource] = useState(descriptor.sources[0] ?? "token")
-  const [host, setHost] = useState(descriptor.default_host ?? "")
-  const tokenUrl = tokenHelpUrl(descriptor.token_url, host)
+  const [host, setHost] = useState(descriptor.fixed_host ?? descriptor.default_host ?? "")
+  const tokenUrl = tokenHelpUrl(descriptor.token_url, descriptor.fixed_host ?? host)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>(null)
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -45,22 +45,22 @@ export function ConnectForm({ descriptor }: { descriptor: Descriptor }) {
     }
     const data = new FormData(form)
     const fields = source === "token" ? Object.fromEntries(descriptor.fields.map(field => [field.id, String(data.get(`field:${field.id}`) ?? "")])) : {}
-    const host = String(data.get("host") ?? "").trim()
+    const host = descriptor.fixed_host ?? String(data.get("host") ?? "").trim()
     for (const input of form.querySelectorAll<HTMLInputElement>('input[type="password"]')) input.value = ""
     setBusy(true)
     try {
       await client.connect({ integration: descriptor.id, host, source, fields })
       form.reset()
-      setHost(descriptor.default_host ?? "")
+      setHost(descriptor.fixed_host ?? descriptor.default_host ?? "")
       await refresh()
     } catch (error) { setError(error) }
     finally { setBusy(false) }
   }
   return <form onSubmit={event => { void submit(event) }} className="space-y-3">
-    <div className="space-y-1">
+    {descriptor.fixed_host !== null ? <p className="text-sm text-muted-foreground">Connects to {descriptor.fixed_host}</p> : <div className="space-y-1">
       <label htmlFor={`${id}-host`} className="text-sm">{descriptor.host_label}</label>
       <Input id={`${id}-host`} name="host" defaultValue={descriptor.default_host ?? ""} onChange={event => setHost(event.target.value)} placeholder={descriptor.host_placeholder} required disabled={busy} className={CONTROL} autoCapitalize="none" spellCheck={false} />
-    </div>
+    </div>}
     {descriptor.sources.length > 1 && <fieldset disabled={busy} className="space-y-1">
       <legend className="text-sm">Connect with</legend>
       {descriptor.sources.map(value => <label key={value} className="flex min-h-8 items-center gap-2 text-sm pointer-coarse:min-h-11">

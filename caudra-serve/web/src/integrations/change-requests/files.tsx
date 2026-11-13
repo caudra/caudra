@@ -43,11 +43,11 @@ function FileContents({ file, ...props }: FilesProps & { file: ChangedFile }) {
   const widgets: LineWidget[] = inline.map(thread => ({ key: thread.id, side: thread.side, line: thread.line!, render: () => renderThread(thread) }))
   for (const comment of draft.comments) if (comment.path === file.path && present(comment.side, comment.line)) widgets.push({ key: `pending:${comment.id}`, side: comment.side, line: comment.line, render: () => <PendingComment comment={comment} /> })
   const canReview = capabilities?.review && detail.permissions.review && detail.state === "open"
-  if (selection && canReview && present(selection.side, selection.line)) widgets.push({ key: "draft-editor", side: selection.side, line: selection.line, render: () => <DraftCommentForm tabId={tabId} path={file.path} {...selection} busy={write.busy} close={() => setSelection(null)} /> })
+  if (selection && canReview && present(selection.side, selection.line)) widgets.push({ key: "draft-editor", side: selection.side, line: selection.line, render: () => <DraftCommentForm tabId={tabId} path={file.path} {...selection} commentRanges={capabilities?.comment_ranges ?? true} busy={write.busy} close={() => setSelection(null)} /> })
   const selectLine = (side: Side, line: number, extend: boolean) => {
     if (write.busy) return
     setSelection(previous => {
-      const anchor = extend && previous?.side === side ? previous.anchor : line
+      const anchor = capabilities?.comment_ranges !== false && extend && previous?.side === side ? previous.anchor : line
       return { side, anchor, line: Math.max(anchor, line), start_line: anchor === line ? null : Math.min(anchor, line) }
     })
   }

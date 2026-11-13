@@ -2,14 +2,14 @@ import { expect, test } from "bun:test"
 import { PlugIcon } from "lucide-react"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
-import { siGithub, siGitlab, siJira } from "simple-icons"
-import { integrationIcon } from "./registry"
+import { integrationIcon, integrationLogos } from "./registry"
 
 const LOGO_CLASS = "size-4"
 
-test.each([["github", siGithub.path], ["gitlab", siGitlab.path], ["jira", siJira.path]])("%s draws its logo in the text color", (id, path) => {
+test.each(Object.entries(integrationLogos))("%s draws its logo in the text color", (id, icon) => {
+  expect(icon.slug).toBe(id)
   const markup = renderToStaticMarkup(createElement(integrationIcon(id), { className: LOGO_CLASS }))
-  expect(markup).toContain(`d="${path}"`)
+  expect(markup).toContain(`d="${icon.path}"`)
   expect(markup).toContain('fill="currentColor"')
   expect(markup).toContain(`class="${LOGO_CLASS}"`)
 })
