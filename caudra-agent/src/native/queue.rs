@@ -367,13 +367,15 @@ impl CopiedQueue {
 
 #[cfg(test)]
 mod tests {
+    use caudra_storage::id::CaudraId;
     use test_case::test_case;
 
     use super::*;
-    use crate::session::control::{QueueAttachments, QueueControl};
+    use crate::session::control::{QueueAttachments, QueueControl, QueuedMode};
 
     const OP: u64 = 9;
     const FIRST: &str = "first";
+    const LISTING_LOST: &str = "a copy must show a host prompt as its host listed it";
     const SECOND: &str = "second";
     const EDITED: &str = "edited";
     const ELSEWHERE: &str = "edited on the host's tab";
@@ -446,6 +448,20 @@ mod tests {
                 paste_ranges: Vec::new(),
             },
         }
+    }
+
+    #[test_case(QueueLane::Queue; "waiting")]
+    #[test_case(QueueLane::Held; "held")]
+    fn a_copy_shows_a_host_prompt_as_its_host_listed_it(lane: QueueLane) {
+        let listed = QueueEntrySnapshot {
+            message_id: Some(CaudraId::generate()),
+            lane,
+            mode: Some(QueuedMode::Plan),
+            ..entry(QueueItemId::new(), FIRST)
+        };
+        let queue = CopiedQueue::default();
+        queue.install(queue.read_listing(), listing(1, vec![listed.clone()]));
+        assert_eq!(queue.shown().entries(), [listed], "{LISTING_LOST}");
     }
 
     #[test_case(false ; "a_listing_read_before_the_reply")]

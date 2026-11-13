@@ -77,6 +77,8 @@ struct HeldPrompt {
     editing: bool,
     /// Whether this queue began the edit, as opposed to a listing it mirrors saying so.
     edited_here: bool,
+    /// The message id its host listed of a copy's prompt, which holds no input.
+    listed_message_id: Option<CaudraId>,
 }
 
 type MirroredDetails = (Option<QueuedMode>, QueueAttachments);
@@ -1029,6 +1031,7 @@ impl SessionQueue {
             input,
             editing: false,
             edited_here: false,
+            listed_message_id: None,
         });
         self.sender.revision().advance();
         Ok(())
@@ -1109,7 +1112,10 @@ impl SessionQueue {
             };
             QueueEntrySnapshot {
                 id: held.id,
-                message_id: held.input.as_ref().and_then(|input| input.message_id),
+                message_id: held
+                    .input
+                    .as_ref()
+                    .map_or(held.listed_message_id, |input| input.message_id),
                 lane: QueueLane::Held,
                 controller: held.prompt.controller.clone(),
                 summary: held.prompt.text.clone(),
@@ -1229,6 +1235,7 @@ impl SessionQueue {
                     input: None,
                     editing: entry.editing || edited_here.contains(&entry.id),
                     edited_here: edited_here.contains(&entry.id),
+                    listed_message_id: entry.message_id,
                 })
                 .collect();
         }
@@ -1287,6 +1294,7 @@ impl SessionQueue {
                 input: None,
                 editing: false,
                 edited_here: false,
+                listed_message_id: None,
             });
         lock(&self.held).extend(held);
         self.sender.set_delivery(if meta.queued_messages_together {

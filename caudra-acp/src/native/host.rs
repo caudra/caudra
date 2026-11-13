@@ -37,6 +37,7 @@ use caudra_storage::usage_ledger::LedgerPurpose;
 use caudra_workflow::WorkflowRequest;
 use flume::{Receiver, Sender};
 use smol::future;
+use smol::lock::RwLock;
 
 use super::rpc::{
     OperationId, WireAgentCommand, WireAsideKind, WireAutomationSignal, WireAutopilotRequest,
@@ -276,6 +277,9 @@ pub struct HostRpc {
     /// What the attachment holds still for a workspace transition its tab runs, which it lets
     /// go of when the link drops.
     transition: Arc<Mutex<TransitionHolds>>,
+    /// Read by each pick the link asked until the session answered it, so a prompt the link
+    /// asks after a pick resolves in what it picked.
+    picks: Arc<RwLock<()>>,
 }
 
 /// What a link holds still of the session for a workspace transition its tab runs. A hold
@@ -304,6 +308,7 @@ impl HostRpc {
             chunks,
             holds_for_removal: AtomicBool::new(false),
             transition: Arc::default(),
+            picks: Arc::default(),
         }
     }
 
@@ -422,11 +427,12 @@ impl HostRpc {
 
     /// [`Self::ask`] for a pick, which the session then puts in force once nothing runs, as
     /// it would for a tab running it in process: the tab's copy cannot ask the session's loop.
-    fn pick<T: Send + 'static>(
+    async fn pick<T: Send + 'static>(
         &self,
         command: impl FnOnce(ControlReply<T>) -> SessionCommand,
         outcome: impl FnOnce(T) -> WireOutcome + Send + 'static,
     ) -> Pending {
+        let picking = self.picks.read_arc().await;
         let picked = self.request(command);
         let control = Arc::clone(&self.control);
         Box::pin(async move {
@@ -435,7 +441,9 @@ impl HostRpc {
             if let Err(error) = control.request(SessionCommand::AdoptSelection { reply }.into()) {
                 tracing::warn!(%error, "the session took no adoption of a link's pick");
             }
-            Ok(outcome(picked))
+            let outcome = outcome(picked);
+            drop(picking);
+            Ok(outcome)
         })
     }
 
@@ -473,8 +481,10 @@ impl HostRpc {
             .map_err(|message| WireControlError::Refused { message })
     }
 
-    /// What `prompt` runs as on the host.
+    /// What `prompt` runs as on the host, resolved once the session answered every pick the
+    /// link asked before it.
     async fn input(&self, mut prompt: WirePrompt) -> Result<AgentInput, WireControlError> {
+        drop(self.picks.write().await);
         if prompt.prompt.is_some() {
             self.admit_code(Some(RUN_MCP_PROMPT.to_owned()))?;
         }
@@ -493,12 +503,15 @@ impl HostRpc {
                     })
                 })
             }
-            WireOperation::SetModel { spec } => self.pick(
-                |reply| SessionCommand::SetModel { spec, reply },
-                |model| WireOutcome::Model {
-                    model: model.into(),
-                },
-            ),
+            WireOperation::SetModel { spec } => {
+                self.pick(
+                    |reply| SessionCommand::SetModel { spec, reply },
+                    |model| WireOutcome::Model {
+                        model: model.into(),
+                    },
+                )
+                .await
+            }
             WireOperation::SetMode { mode, kept, plan } => {
                 let plan = self.planned(plan)?;
                 let intents = Arc::clone(&self.intents);
@@ -517,6 +530,7 @@ impl HostRpc {
                         WireOutcome::from(selected)
                     },
                 )
+                .await
             }
             WireOperation::SetThinking { thinking } => self.ask(
                 |reply| SessionCommand::SetThinking { thinking, reply },
@@ -809,6 +823,7 @@ impl HostRpc {
                     },
                     done,
                 )
+                .await
             }
             WireOperation::Mcp { command } => self.ask(
                 |reply| SessionCommand::Mcp {
@@ -1471,6 +1486,7 @@ mod tests {
     use caudra_storage::background::TaskRecord;
     use caudra_storage::sessions::{RuntimeRetry, SessionDatabase, StoredMode};
     use serde_json::{Value, json};
+    use smol::LocalExecutor;
     use strum::IntoEnumIterator;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1756,9 +1772,11 @@ mod tests {
         }
     }
 
-    /// Resolves as the host would, refusing what runs code when the link is `capped`.
+    /// Resolves as the host would, refusing what runs code when the link is `capped`, in the
+    /// mode the session last picked.
     struct Intents {
         capped: bool,
+        mode: Mutex<AgentMode>,
     }
 
     fn input(prompt: WirePrompt) -> AgentInput {
@@ -1793,7 +1811,11 @@ mod tests {
 
     impl HostIntents for Intents {
         fn prompt(&self, prompt: WirePrompt) -> Resolving<AgentInput> {
-            ready(Ok(input(prompt)))
+            let mode = self.mode.lock().expect("the mode lock holds").clone();
+            ready(Ok(AgentInput {
+                mode,
+                ..input(prompt)
+            }))
         }
 
         fn selection(&self, _: String, _: String, _: bool) -> Resolving<SessionModel> {
@@ -1847,7 +1869,9 @@ mod tests {
             }
         }
 
-        fn follow_mode(&self, _: AgentMode) {}
+        fn follow_mode(&self, mode: AgentMode) {
+            *self.mode.lock().expect("the mode lock holds") = mode;
+        }
 
         fn adopt_fork(&self, _: ForkedSession) -> Resolving<CaudraId> {
             ready(Err(NO_FORK.into()))
@@ -1938,7 +1962,10 @@ mod tests {
                 Arc::new(control),
                 controller.clone(),
                 GENERATION,
-                Arc::new(Intents { capped }),
+                Arc::new(Intents {
+                    capped,
+                    mode: Mutex::new(AgentMode::Build),
+                }),
                 Arc::default(),
                 Arc::new(Held(tasks)),
             ));
@@ -3071,6 +3098,71 @@ mod tests {
                 })
             );
         });
+    }
+
+    /// The mode a queued prompt carries to the session.
+    fn queued_mode(request: SessionRequest) -> Option<AgentMode> {
+        match request {
+            SessionRequest::Command(SessionCommand::Queue(QueueRequest::Submit {
+                prompt: QueuePrompt::Prepared(input),
+                ..
+            })) => Some(input.mode),
+            _ => None,
+        }
+    }
+
+    /// A tab toggles its mode and queues a prompt at once: the host resolves the prompt only
+    /// once the session answered the pick, so it runs in the mode the tab picked.
+    #[test]
+    fn a_prompt_asked_after_a_pick_runs_in_the_picked_mode() {
+        let host = Host::new();
+        let picked = AgentMode::RemotePlan(PlanRef::new(PLAN_REFERENCE).unwrap());
+        let served = LocalExecutor::new();
+        let (requests, incoming) = flume::unbounded();
+        let (outgoing, _replies) = flume::unbounded();
+        let mut ledger = OperationLedger::default();
+        for operation in [
+            planning(plan_reference()),
+            WireOperation::QueueSubmit {
+                prompt: WirePrompt {
+                    text: PROMPT.into(),
+                    ..WirePrompt::default()
+                },
+                admission: PromptAdmission::Queue,
+                plan_choice: None,
+            },
+        ] {
+            requests
+                .send(ledger.begin(operation))
+                .expect("the host listens");
+        }
+        let rpc = Arc::clone(&host.rpc);
+        let _serving = served.spawn(async move { rpc.serve(incoming, outgoing).await });
+        while served.try_tick() {}
+
+        let Ok(SessionRequest::Command(SessionCommand::SetMode { reply, .. })) =
+            host.session.try_recv()
+        else {
+            panic!("{OTHER_REQUEST}");
+        };
+        reply.send(Ok(ModeSelected {
+            mode: picked.clone(),
+            model: session_model(),
+        }));
+        let mode = smol::block_on(served.run(async {
+            loop {
+                let request = host
+                    .session
+                    .recv_async()
+                    .await
+                    .expect("the host keeps its control");
+                if let Some(mode) = queued_mode(request) {
+                    break mode;
+                }
+            }
+        }));
+
+        assert_eq!(mode, picked);
     }
 
     fn mcp_prompt() -> McpPromptRef {
