@@ -1504,6 +1504,9 @@ mod tests {
     const SNAPSHOT_REACHED: &str = "a snapshot read reached the session as a request";
     const REUSED_REACHED: &str = "a reused operation id reached the session";
     const NO_FORK: &str = "this host adopts no fork";
+    const TRANSITION_UNHELD: &str = "a link's transition hold must hold the session's tasks";
+    const TRANSITION_HOLD_KEPT: &str =
+        "a link must let go of its transition hold once released, moved or dropped";
     const RESTORE_NOTICE: &str = "Reverted 2 files";
     const QUERY_REVISION: u64 = 7;
     const PROVIDER: &str = "openai";
@@ -3087,6 +3090,90 @@ mod tests {
                 ),
                 "{REMOVAL_HOLD_KEPT}"
             );
+        });
+    }
+
+    /// How a link lets go of the hold it took for its tab's workspace transition.
+    enum TransitionRelease {
+        Asked,
+        Moved,
+        Dropped,
+    }
+
+    fn holding_transition(hold: bool) -> WireOperation {
+        WireOperation::HoldTransition {
+            hold,
+            workflow: true,
+        }
+    }
+
+    /// A link holds the session's background tasks still for its tab's workspace transition
+    /// until it lets go, until the move it asks of the session takes over, or until it drops.
+    #[test_case(TransitionRelease::Asked ; "asked")]
+    #[test_case(TransitionRelease::Moved ; "moved")]
+    #[test_case(TransitionRelease::Dropped ; "dropped")]
+    fn a_transition_hold_holds_the_sessions_tasks_until_let_go(release: TransitionRelease) {
+        smol::block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let tasks = task_runtime(&temp).await;
+            let host = Host::serving(false, Some(tasks.clone()));
+            let link = host.link();
+            let mut ledger = OperationLedger::default();
+            link.requests
+                .send(ledger.begin(holding_transition(true)))
+                .expect("the host listens");
+            let held = link.replies.recv_async().await.expect("the host replies");
+            let refused_while_held = tasks.suspend().is_err();
+
+            match release {
+                TransitionRelease::Asked => {
+                    link.requests
+                        .send(ledger.begin(holding_transition(false)))
+                        .expect("the host listens");
+                    link.replies.recv_async().await.expect("the host replies");
+                }
+                TransitionRelease::Moved => {
+                    let moving = WireOperation::Transition {
+                        transition: WireTransition::Rebind {
+                            cwd: PathBuf::from(WORKTREE),
+                        },
+                    };
+                    let (kind, moved) = round_trip(&host, &link, &mut ledger, moving).await;
+                    assert_eq!(kind, SessionCommandKind::Transition);
+                    assert!(moved.is_ok(), "{moved:?}");
+                }
+                TransitionRelease::Dropped => {
+                    drop(link);
+                    host.answer_release().await;
+                }
+            }
+            let let_go = tasks.suspend().is_ok();
+
+            assert_eq!(held.result, Ok(WireOutcome::Done));
+            assert!(refused_while_held, "{TRANSITION_UNHELD}");
+            assert!(let_go, "{TRANSITION_HOLD_KEPT}");
+            tasks.shutdown().await.unwrap();
+        });
+    }
+
+    /// Holding the session's work for a workspace change moves where its code runs, so only a
+    /// link whose policy lets it run shell commands asks it, and the host holds it without the
+    /// session. Letting go needs no such link.
+    #[test]
+    fn a_transition_hold_needs_a_link_that_may_run_shell_commands() {
+        smol::block_on(async {
+            let capped = refused(&Host::linked(true), holding_transition(true)).await;
+            let released = refused(&Host::linked(true), holding_transition(false)).await;
+            let uncapped = refused(&Host::new(), holding_transition(true)).await;
+
+            assert_eq!(
+                capped,
+                Err(WireControlError::Refused {
+                    message: format!("{HOLD_TRANSITION} {RUNS_CODE}"),
+                })
+            );
+            assert_eq!(released, Ok(WireOutcome::Done));
+            assert_eq!(uncapped, Ok(WireOutcome::Done));
         });
     }
 

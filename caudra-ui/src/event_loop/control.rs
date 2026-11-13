@@ -1819,7 +1819,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[cfg(unix)]
-    use caudra_acp::native::{PLAN_NOT_ON_HOST, VACATE_WORKTREE};
+    use caudra_acp::native::{HOLD_TRANSITION, PLAN_NOT_ON_HOST, VACATE_WORKTREE};
     #[cfg(unix)]
     use caudra_agent::agent::aside::AsideChange;
     use caudra_agent::background::{BackgroundTasks, MAX_REQUEST_BYTES};
@@ -4786,6 +4786,43 @@ mod tests {
         assert!(tab.vacating.is_none());
         assert!(!tab.app.being_removed);
         assert_eq!(tab.app.check_run_admission(), Ok(()));
+        event_loop.sessions.remove(0).handles.cancel();
+        drop(host);
+    }
+
+    /// R-6HOLD: a link whose policy keeps it from running shell commands refuses the hold a
+    /// local `/cd` takes of a joined tab's session, naming why, and the process and the tab
+    /// stay where they were.
+    #[cfg(unix)]
+    #[test]
+    fn a_capped_link_refuses_a_local_cd_for_a_joined_tab() {
+        let mut host = None;
+        let (runtime, ctx) = idle_runtime_configured(|ctx| {
+            let serving = serving_host(ctx.storage.clone(), test_model());
+            ctx.opener = joined_opener_on(&serving, Some(capped(PermissionMode::Ask)));
+            host = Some(serving);
+        });
+        let process = env::current_dir().unwrap();
+        let tab = runtime.app.state.session.cwd.clone();
+        let destination = tempfile::tempdir().unwrap();
+        let reload = tab_roots_only(Path::new(&tab));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        let moved =
+            event_loop.change_working_directory_now(0, canonical_cwd(destination.path()).unwrap());
+
+        let app = &event_loop.sessions[0].app;
+        assert!(!moved);
+        assert!(
+            app.status_bar
+                .flash_text()
+                .is_some_and(|flash| flash.starts_with(HOLD_TRANSITION)),
+            "{:?}",
+            app.status_bar.flash_text()
+        );
+        assert_eq!(env::current_dir().unwrap(), process);
+        assert_eq!(app.state.session.cwd, tab);
         event_loop.sessions.remove(0).handles.cancel();
         drop(host);
     }

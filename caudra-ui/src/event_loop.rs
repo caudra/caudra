@@ -7849,6 +7849,82 @@ mod tests {
         event_loop.sessions.remove(0).handles.cancel();
     }
 
+    const TRANSITION_KEPT: &str = "a tab's transition must let its session's tasks go once dropped";
+    const RESERVATION_LANDED_EARLY: &str =
+        "a transition must wait out its session's busy workflow runtime";
+
+    /// Whether `background` can be held again before the deadline.
+    fn let_go_by_deadline(background: &BackgroundTasks) -> bool {
+        let deadline = Instant::now() + OPEN_DEADLINE;
+        loop {
+            match background.suspend() {
+                Ok(_) => break true,
+                Err(_) if Instant::now() < deadline => thread::yield_now(),
+                Err(_) => break false,
+            }
+        }
+    }
+
+    /// A tab's workspace transition holds its session's background tasks wherever the session
+    /// runs, through a second transition the tab is refused, until the tab drops it.
+    #[test]
+    fn a_tabs_transition_holds_its_sessions_tasks_until_dropped() {
+        let (runtime, _ctx) = idle_runtime_with_background();
+        let background = test_host::runtime_tasks(&runtime.handles).expect(NO_BACKGROUND);
+        let reserve = || {
+            smol::block_on(SessionTransition::reserve_held(
+                runtime.handles.transition_source(true),
+            ))
+        };
+
+        let reserved = reserve().unwrap();
+        let second = reserve();
+        let refused_while_held = background.suspend().is_err();
+        drop(reserved);
+        let let_go = let_go_by_deadline(&background);
+
+        assert!(second.is_err(), "{TRANSITION_NOT_HELD}");
+        assert!(refused_while_held, "{TRANSITION_NOT_HELD}");
+        assert!(let_go, "{TRANSITION_KEPT}");
+        runtime.handles.cancel();
+    }
+
+    /// A transition the tab gives up while its session's busy workflow runtime keeps it waiting
+    /// holds nothing once the runtime is done, wherever the session runs.
+    #[test]
+    fn a_transition_given_up_before_it_held_leaves_the_session_free() {
+        let (runtime, _ctx) = idle_runtime_configured(|ctx| {
+            ctx.background_enabled = true;
+            ctx.config.features = ctx.config.features.with(Feature::Workflows);
+        });
+        let background = test_host::runtime_tasks(&runtime.handles).expect(NO_BACKGROUND);
+        let workflow = test_host::runtime_workflow(&runtime.handles).expect(PARK_NEVER_ENTERED);
+        let (entered, parked) = flume::bounded(1);
+        let (lift, release) = flume::bounded(1);
+        smol::spawn(async move { workflow.park(entered, release).await }).detach();
+        let park_entered = parked.recv_timeout(OPEN_DEADLINE);
+        let mut reserving = Box::pin(SessionTransition::reserve_held(
+            runtime.handles.transition_source(true),
+        ));
+        let waiting = future::block_on(future::poll_once(&mut reserving)).is_none();
+
+        drop(reserving);
+        let (reply, answer) = ControlReply::channel();
+        runtime.handles.forward(SessionCommand::HoldTransition {
+            hold: false,
+            workflow: false,
+            reply,
+        });
+        let _ = answer.recv_timeout(OPEN_DEADLINE);
+        let _ = lift.send(());
+        let let_go = let_go_by_deadline(&background);
+
+        assert_eq!(park_entered, Ok(()), "{PARK_NEVER_ENTERED}");
+        assert!(waiting, "{RESERVATION_LANDED_EARLY}");
+        assert!(let_go, "{TRANSITION_KEPT}");
+        runtime.handles.cancel();
+    }
+
     const OBSERVATION: &str = "failed";
     const SHELL_RESULT: &str = "command finished";
     const HOST_BLOCKER: &str = "Permission requested";
