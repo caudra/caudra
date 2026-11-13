@@ -47,6 +47,7 @@ pub(super) const NO_REPLIES: &str =
     "Replying to a review thread needs Gitea 1.27 or Forgejo 18 or later";
 pub(super) const NO_RESOLVING: &str =
     "Resolving a review thread needs Gitea 1.26 or Forgejo 18 or later";
+pub(super) const UNKNOWN_THREAD: &str = "is not a review thread of this pull request";
 pub(super) const ONE_LINE_ONLY: &str = "Gitea comments on one line at a time";
 pub(super) const RANGES_NEED_FORGEJO_16: &str =
     "Comments on a range of lines need Forgejo 16 or later";
@@ -151,6 +152,7 @@ impl ChangeRequestReview for Forge {
         thread: &str,
         body: &str,
     ) -> Result<Comment, IntegrationError> {
+        thread_id(thread)?;
         let api = Api::new(connection)?;
         if !version::server(&api, self.flavor)?.replies() {
             return Err(IntegrationError::Unsupported(NO_REPLIES.to_owned()));
@@ -174,6 +176,7 @@ impl ChangeRequestReview for Forge {
         thread: &str,
         resolved: bool,
     ) -> Result<(), IntegrationError> {
+        thread_id(thread)?;
         let api = Api::new(connection)?;
         if !version::server(&api, self.flavor)?.resolves() {
             return Err(IntegrationError::Unsupported(NO_RESOLVING.to_owned()));
@@ -376,4 +379,12 @@ pub(super) fn merge_answer(api: &Api<'_>, response: &Response) -> Result<(), Int
         )),
         _ => Err(api.refusal(response)),
     }
+}
+
+/// A thread is named by its first comment's numeric id, so nothing else can
+/// reach the route it goes into.
+fn thread_id(thread: &str) -> Result<u64, IntegrationError> {
+    thread
+        .parse()
+        .map_err(|_| IntegrationError::NotFound(format!("{thread} {UNKNOWN_THREAD}")))
 }

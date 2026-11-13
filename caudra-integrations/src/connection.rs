@@ -15,6 +15,8 @@ use crate::limits::{Limits, MAX_IN_FLIGHT, Permit};
 use crate::transport::{ApiBase, Method, Request, Response, StreamResponse, Transport};
 
 const PORT_SEPARATOR: char = ':';
+/// Left out of a host, as a URL leaves it out, so one server has one name.
+const HTTPS_PORT: u16 = 443;
 const LABEL_SEPARATOR: char = '.';
 const LABEL_HYPHEN: char = '-';
 const MAX_HOST_BYTES: usize = 253;
@@ -98,10 +100,18 @@ impl Host {
             Some((name, port)) => (name, Some(port)),
             None => (host.as_str(), None),
         };
-        let port_valid = port.is_none_or(|port| {
-            port.bytes().all(|byte| byte.is_ascii_digit())
-                && port.parse::<u16>().is_ok_and(|port| port != 0)
-        });
+        let port = match port {
+            None => None,
+            Some(port) => match port
+                .bytes()
+                .all(|byte| byte.is_ascii_digit())
+                .then(|| port.parse::<u16>().ok())
+                .flatten()
+            {
+                Some(port) if port != 0 => (port != HTTPS_PORT).then_some(port),
+                _ => return Err(IntegrationError::Invalid(INVALID_HOST.to_owned())),
+            },
+        };
         let name_valid = !name.is_empty()
             && name.len() <= MAX_HOST_BYTES
             && name.split(LABEL_SEPARATOR).all(|label| {
@@ -113,8 +123,11 @@ impl Host {
                         .chars()
                         .all(|char| char.is_ascii_alphanumeric() || char == LABEL_HYPHEN)
             });
-        if port_valid && name_valid {
-            Ok(Self(host))
+        if name_valid {
+            Ok(Self(match port {
+                Some(port) => format!("{name}{PORT_SEPARATOR}{port}"),
+                None => name.to_owned(),
+            }))
         } else {
             Err(IntegrationError::Invalid(INVALID_HOST.to_owned()))
         }
@@ -429,6 +442,9 @@ mod tests {
     #[test_case("github.com", Some("github.com"); "plain")]
     #[test_case("GitHub.COM", Some("github.com"); "lowercased")]
     #[test_case("ghe.example.com:8443", Some("ghe.example.com:8443"); "with_port")]
+    #[test_case("codeberg.org:443", Some("codeberg.org"); "default_port_dropped")]
+    #[test_case("codeberg.org:0443", Some("codeberg.org"); "padded_default_port_dropped")]
+    #[test_case("ghe.example.com:08443", Some("ghe.example.com:8443"); "padded_port")]
     #[test_case("localhost", Some("localhost"); "single_label")]
     #[test_case("", None; "empty")]
     #[test_case("github.com/evil", None; "path")]

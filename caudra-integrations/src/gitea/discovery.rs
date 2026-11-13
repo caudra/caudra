@@ -28,6 +28,8 @@ use crate::references::{MAX_SUGGESTIONS, References};
 use crate::repositories::Repositories;
 use crate::transport::{Method, StreamResponse};
 
+const OWNER_SEPARATOR: char = '/';
+const UNKNOWN_OWNER: &str = "Choose your account or one of your organizations as the owner";
 const ASSIGNEES: &str = "assignees";
 const SEARCH: &str = "search";
 const USERS: &str = "users";
@@ -230,6 +232,11 @@ impl Repositories for Forge {
     ) -> Result<RepositorySummary, IntegrationError> {
         let api = Api::new(connection)?;
         let viewer = api.viewer()?;
+        if repository.owner.contains(OWNER_SEPARATOR) {
+            return Err(IntegrationError::Invalid(UNKNOWN_OWNER.to_owned()));
+        }
+        RepoRef::parse(&repository.owner)
+            .map_err(|_| IntegrationError::Invalid(UNKNOWN_OWNER.to_owned()))?;
         let segments = if repository.owner.eq_ignore_ascii_case(&viewer.login) {
             vec![USER, REPOS]
         } else {

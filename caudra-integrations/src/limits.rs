@@ -17,6 +17,8 @@ pub const SLOT_WAIT: Duration = Duration::from_secs(30);
 /// How long to pause when the service refuses for its rate limit without
 /// saying until when.
 const DEFAULT_PAUSE: SignedDuration = SignedDuration::from_secs(60);
+/// The longest a service can pause its connection for, whatever it says.
+const MAX_PAUSE: SignedDuration = SignedDuration::from_secs(60 * 60);
 const TOO_MANY_REQUESTS: u16 = 429;
 const FORBIDDEN: u16 = 403;
 const RETRY_AFTER: &str = "retry-after";
@@ -144,7 +146,10 @@ impl Limits {
             (false, true) => reset,
             (false, false) => None,
         };
-        let Some(until) = pause.filter(|until| *until > now) else {
+        let Some(until) = pause
+            .filter(|until| *until > now)
+            .map(|until| until.min(now + MAX_PAUSE))
+        else {
             return refusal(refused, now);
         };
         let mut gates = self.gates();
@@ -232,6 +237,8 @@ mod tests {
     const SPARE_BUDGET: &str = "\"baseline\";r=1950;t=600";
     const SPENT_BUDGET: &str = "\"baseline\";r=0;t=600";
     const SPENT_RESET_SECONDS: i64 = 600;
+    const FAR_RETRY_SECONDS: &str = "99999999";
+    const FAR_SPENT_BUDGET: &str = "\"baseline\";r=0;t=99999999";
     const ONE_SLOT: usize = 1;
     const OK: u16 = 200;
 
@@ -336,6 +343,20 @@ mod tests {
         };
         let reset = SignedDuration::from_secs(SPENT_RESET_SECONDS);
         assert!(retry_at >= before + reset && retry_at <= Timestamp::now() + reset);
+    }
+
+    #[test_case(&[(RETRY_AFTER, FAR_RETRY_SECONDS)]; "retry_after")]
+    #[test_case(&[(STRUCTURED, FAR_SPENT_BUDGET)]; "structured_reset")]
+    #[test_case(&[(GITLAB_REMAINING, NONE_REMAINING), (GITLAB_RESET, FAR_RESET)]; "reset_time")]
+    fn a_service_pauses_its_connection_for_an_hour_at_most(headers: &[(&str, &str)]) {
+        let limits = Limits::default();
+
+        let refused = limits.observe(CONNECTION, &response(TOO_MANY_REQUESTS, headers));
+
+        let Err(IntegrationError::RateLimited { retry_at }) = refused else {
+            panic!("{refused:?}");
+        };
+        assert!(retry_at <= Timestamp::now() + MAX_PAUSE);
     }
 
     #[test]

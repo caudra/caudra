@@ -250,8 +250,15 @@ impl Hub {
             detail: None,
         };
         let view = entry.view();
-        match saved.iter_mut().find(|saved| saved.record.id == id) {
-            Some(existing) => *existing = entry,
+        match saved.iter_mut().find(|saved| {
+            saved.record.integration == descriptor.id && saved.record.host == host.as_str()
+        }) {
+            Some(existing) => {
+                if existing.record.id != id {
+                    delete_credential(&self.state_dir, &existing.record.id).map_err(unsaved)?;
+                }
+                *existing = entry;
+            }
             None => saved.push(entry),
         }
         self.persist(&saved)?;
@@ -872,6 +879,7 @@ mod tests {
     const FIXED_ID: &str = "fixed";
     const FIXED_NAME: &str = "Fixed";
     const FIXED_HOST: &str = "fixed.example";
+    const FIXED_HOST_WITH_DEFAULT_PORT: &str = "fixed.example:443";
     const HOST: &str = "code.example";
     const LOGIN: &str = "ada";
     const JSON: &str = "application/json";
@@ -1039,11 +1047,12 @@ mod tests {
         assert!(fake.sent().is_empty());
     }
 
-    #[test]
-    fn another_services_fixed_host_is_refused() {
+    #[test_case(FIXED_HOST; "as_named")]
+    #[test_case(FIXED_HOST_WITH_DEFAULT_PORT; "with_the_default_port")]
+    fn another_services_fixed_host_is_refused(host: &str) {
         let (hub, fake, _temp) = hub();
 
-        let refused = hub.connect(without_token(SELF_HOSTED_ID, FIXED_HOST));
+        let refused = hub.connect(without_token(SELF_HOSTED_ID, host));
 
         assert_eq!(
             refused,
