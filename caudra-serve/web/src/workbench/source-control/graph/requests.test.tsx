@@ -1,8 +1,10 @@
-import { expect, test } from "bun:test"
+import { afterEach, expect, jest, test } from "bun:test"
+import { act, useState } from "react"
 
 import type { ChangeRequest, Integrations, Repo } from "@/integrations/schema"
 import { CONNECTION, DESCRIPTOR, HOST, REPO, REQUEST } from "@/integrations/testing"
-import { connectedRepos, MAX_REQUEST_PAGES, readGraphRequests, type RequestRepo } from "./requests"
+import { mountInApp, unmountAll } from "../testing"
+import { connectedRepos, MAX_REQUEST_PAGES, readGraphRequests, REQUESTS_INTERVAL_MS, useGraphRequests, type RequestRepo } from "./requests"
 
 const CATALOG: Integrations = { integrations: [DESCRIPTOR], connections: [CONNECTION] }
 const FORGE: RequestRepo = { host: HOST, repo: REPO, sigil: "#" }
@@ -55,4 +57,44 @@ test("a repository whose read fails leaves out only its requests", async () => {
   })
   const { open } = await readGraphRequests(fake, [FORGE, OTHER])
   expect(open.get("a")?.map(found => found.repo)).toEqual([FORGE])
+})
+
+type Shown = { remote: { host: string; path: string }; moved: number }
+const CONNECTED: Shown = { remote: { host: HOST, path: REPO }, moved: 0 }
+const HEAD = "a1a1a1a1"
+
+afterEach(() => {
+  unmountAll()
+  document.body.replaceChildren()
+  jest.useRealTimers()
+})
+
+function OpenHeads({ shown }: { shown: Shown }) {
+  const { open } = useGraphRequests({ remote: shown.remote }, shown.moved)
+  return <output>{[...open.keys()].join()}</output>
+}
+
+test("every graph of a worktree shares one read, and moves read again at most once an interval", async () => {
+  jest.useFakeTimers()
+  const fake = client((_, { state }) => ({ items: state === "open" ? [request(1, HEAD)] : [], next_cursor: null }))
+  let show: (shown: Shown) => void = () => {}
+  function Graphs() {
+    const [shown, setShown] = useState(CONNECTED)
+    show = setShown
+    return <><OpenHeads shown={shown} /><OpenHeads shown={shown} /></>
+  }
+  await mountInApp(<Graphs />, store => store.setState({ integrations: CATALOG, integrationsClient: { ...store.getState().integrationsClient, changeRequests: (repo: Repo, query?: object) => fake.changeRequests(repo, query as Query) }, refreshIntegrations: async () => {} }))
+  const heads = () => [...document.querySelectorAll("output")].map(output => output.textContent)
+  const reads = () => fake.calls.filter(call => call.includes("open")).length
+
+  expect(heads()).toEqual([HEAD, HEAD])
+  expect(reads()).toBe(1)
+  await act(async () => show({ ...CONNECTED, moved: 1 }))
+  await act(async () => show({ ...CONNECTED, moved: 2 }))
+  expect(reads()).toBe(1)
+  await act(async () => jest.advanceTimersByTime(REQUESTS_INTERVAL_MS))
+  expect(reads()).toBe(2)
+
+  await act(async () => show({ ...CONNECTED, remote: { host: "elsewhere.test", path: REPO } }))
+  expect(heads()).toEqual(["", ""])
 })

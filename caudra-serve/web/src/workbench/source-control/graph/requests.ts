@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useSyncExternalStore } from "react"
 
 import { requestNames } from "@/integrations/change-requests/naming"
 import { connectionForHost, descriptorForHost, normalizeHost } from "@/integrations/connection"
@@ -63,19 +63,52 @@ export async function readGraphRequests(client: RequestClient, repos: readonly R
   return { open, merged }
 }
 
-/** The change requests of the worktree's connected remotes, read again each time the repository moves. */
+/** How long after a read of a worktree's requests the next one waits, however often the repository moves. */
+export const REQUESTS_INTERVAL_MS = 30_000
+
+/** A read of some repositories' requests that every graph of them shares. Moves
+ * while it is `busy`, reading or waiting out the interval, read once after. */
+type Reading = { requests: GraphRequests; busy: boolean; again: boolean }
+
+const readings = new WeakMap<RequestClient, Map<string, Reading>>()
+const listeners = new Set<() => void>()
+
+function subscribe(listener: () => void) {
+  listeners.add(listener)
+  return () => { listeners.delete(listener) }
+}
+
+function readingsOf(client: RequestClient): Map<string, Reading> {
+  let found = readings.get(client)
+  if (!found) readings.set(client, found = new Map())
+  return found
+}
+
+function refresh(client: RequestClient, key: string) {
+  const all = readingsOf(client)
+  const reading = all.get(key) ?? { requests: NO_GRAPH_REQUESTS, busy: false, again: false }
+  all.set(key, reading)
+  if (reading.busy) { reading.again = true; return }
+  reading.busy = true
+  void readGraphRequests(client, JSON.parse(key) as RequestRepo[]).then(requests => {
+    reading.requests = requests
+    for (const listener of listeners) listener()
+    setTimeout(() => {
+      reading.busy = false
+      if (reading.again) { reading.again = false; refresh(client, key) }
+    }, REQUESTS_INTERVAL_MS)
+  })
+}
+
+/** The change requests of the worktree's connected remotes, read again when
+ * the repository moves, at most once every `REQUESTS_INTERVAL_MS`. */
 export function useGraphRequests(worktree: Pick<Worktree, "remote" | "remotes">, moved: number): GraphRequests {
   const client = useApp(state => state.integrationsClient)
   const { data: catalog } = useIntegrations()
   const remotes = worktree.remotes ?? (worktree.remote ? [worktree.remote] : [])
-  const key = JSON.stringify(connectedRepos(remotes, catalog))
-  const repos = useMemo(() => JSON.parse(key) as RequestRepo[], [key])
-  const [requests, setRequests] = useState(NO_GRAPH_REQUESTS)
-  useEffect(() => {
-    if (repos.length === 0) { setRequests(NO_GRAPH_REQUESTS); return }
-    let live = true
-    void readGraphRequests(client, repos).then(read => { if (live) setRequests(read) })
-    return () => { live = false }
-  }, [client, repos, moved])
+  const repos = connectedRepos(remotes, catalog)
+  const key = repos.length === 0 ? null : JSON.stringify(repos)
+  const requests = useSyncExternalStore(subscribe, () => key === null ? NO_GRAPH_REQUESTS : readingsOf(client).get(key)?.requests ?? NO_GRAPH_REQUESTS)
+  useEffect(() => { if (key !== null) refresh(client, key) }, [client, key, moved])
   return requests
 }
