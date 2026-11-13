@@ -17,6 +17,10 @@ export function subagentsLabel(count: number): string {
   return count === 1 ? "1 subagent" : `${count} subagents`
 }
 
+export function shellsLabel(count: number): string {
+  return count === 1 ? "1 shell running" : `${count} shells running`
+}
+
 function statusOf(statuses: Record<string, Status>, id: string): Status | undefined {
   return Object.hasOwn(statuses, id) ? statuses[id] : undefined
 }
@@ -84,6 +88,12 @@ export function useSubagents(id: string): number {
     const status = statusOf(state.statuses, id)
     return status === undefined ? 0 : status.subagents.length + status.more
   })
+}
+
+/** How many shell executions the session still runs, `null` where its
+ * holder does not say. */
+export function useShells(id: string): number | null {
+  return useApp((state) => statusOf(state.statuses, id)?.shells ?? null)
 }
 
 /** The subagents the session still runs, oldest first, and how many more

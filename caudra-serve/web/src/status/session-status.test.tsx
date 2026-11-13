@@ -9,6 +9,7 @@ import {
   moreSubagents,
   SessionHolder,
   SessionSubagents,
+  shellsLabel,
   subagentsLabel,
 } from "@/status/session-status"
 import type { PaneState, SessionStatus as Status } from "@/events/stream"
@@ -122,6 +123,13 @@ test.each([
   [NOT_LISTED, `${NOT_LISTED} subagents`],
 ])("%p running read as %p", (count, label) => {
   expect(subagentsLabel(count)).toBe(label)
+})
+
+test.each([
+  [1, "1 shell running"],
+  [NOT_LISTED, `${NOT_LISTED} shells running`],
+])("%p shells read as %p", (count, label) => {
+  expect(shellsLabel(count)).toBe(label)
 })
 
 test("subagents list by name as text, and the ones not listed are counted", () => {

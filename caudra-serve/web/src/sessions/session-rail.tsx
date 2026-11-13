@@ -1,3 +1,4 @@
+import { cn } from "cn"
 import { useShallow } from "zustand/react/shallow"
 
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from "@/components/ui/sidebar"
@@ -5,20 +6,38 @@ import type { ListedSession } from "@/sessions/api"
 import { ATTENTION_LABELS, railRows, sessionAttention, shownOrder, type Attention } from "@/sessions/organization"
 import { Glyph, middleClickOpens } from "@/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
+import { shellsLabel, subagentsLabel, useShells, useSubagents } from "@/status/session-status"
 import { useApp } from "@/store"
 
 const RAIL_LABEL = "Sessions"
 const TIP_SEPARATOR = " · "
+const PART_SEPARATOR = ", "
+/** The most subagents a marker counts before it says only that there are more. */
+export const MAX_BADGE = 9
+/** Rings a mark in the marker's own background, so it cuts out of the icon. */
+const CUTOUT = "ring-2 ring-sidebar group-hover/menu-button:ring-sidebar-accent group-data-active/menu-button:ring-sidebar-accent"
 
-/** What the marker of `title` says, its status after its title. */
-export function markerLabel(title: string, pill: Attention | null): string {
-  return pill ? `${title}${TIP_SEPARATOR}${ATTENTION_LABELS[pill]}` : title
+/** What the marker of `title` says: its status, then what it runs, after its title. */
+export function markerLabel(title: string, pill: Attention | null, subagents = 0, shells: number | null = null): string {
+  const parts = [
+    pill && ATTENTION_LABELS[pill],
+    subagents > 0 && subagentsLabel(subagents),
+    shells !== null && shells > 0 && shellsLabel(shells),
+  ].filter(Boolean)
+  return parts.length > 0 ? `${title}${TIP_SEPARATOR}${parts.join(PART_SEPARATOR)}` : title
+}
+
+/** How the badge counts `subagents`. */
+export function badgeCount(subagents: number): string {
+  return subagents > MAX_BADGE ? `${MAX_BADGE}+` : String(subagents)
 }
 
 function Marker({ session, pill }: { session: ListedSession; pill: Attention | null }) {
   const open = useApp((state) => state.open)
   const active = useApp((state) => state.activeSessionId === session.id)
-  const label = markerLabel(session.title || session.name, pill)
+  const subagents = useSubagents(session.id)
+  const shells = useShells(session.id)
+  const label = markerLabel(session.title || session.name, pill, subagents, shells)
   return (
     <SidebarMenuItem>
       <SidebarMenuButton
@@ -31,8 +50,28 @@ function Marker({ session, pill }: { session: ListedSession; pill: Attention | n
         data-testid="rail-session"
         data-session-id={session.id}
         data-attention={pill ?? undefined}
+        data-subagents={subagents || undefined}
+        data-shells={shells || undefined}
       >
-        <Glyph pill={pill} pinned={session.pinned === true} />
+        <span className="relative flex overflow-visible!">
+          <Glyph pill={pill} pinned={session.pinned === true} />
+          {shells !== null && shells > 0 && (
+            <span
+              aria-hidden
+              className={cn("absolute -top-1 -right-1 size-1.5 rounded-full bg-muted-foreground", CUTOUT)}
+              data-testid="rail-shells"
+            />
+          )}
+          {subagents > 0 && (
+            <span
+              aria-hidden
+              className={cn("absolute -right-2 -bottom-1.5 flex h-3 min-w-3 items-center justify-center rounded-full bg-foreground px-0.5 text-[8px] leading-none font-semibold text-background tabular-nums", CUTOUT)}
+              data-testid="rail-subagents"
+            >
+              {badgeCount(subagents)}
+            </span>
+          )}
+        </span>
       </SidebarMenuButton>
     </SidebarMenuItem>
   )
