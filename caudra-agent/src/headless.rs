@@ -41,6 +41,7 @@ use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::permission_state::mutation::{
     PermissionCommitReceipt, PermissionOwner, PermissionSnapshot, PreparedPermissionMutation,
 };
+use caudra_storage::plans::PlanFile;
 use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{
     MAX_TITLE_BYTES, PendingConversationRevert, PermissionMode, SessionDatabase, SessionError,
@@ -2449,6 +2450,29 @@ pub struct InteractiveRun {
     pub workflow_events: Vec<WorkflowEventOrigin>,
     /// The automation deliveries the run starts with.
     pub automation_events: Vec<AutomationEventOrigin>,
+    /// The mode the run executes in.
+    pub mode: AgentMode,
+}
+
+/// What a settled session put in force between runs, which a tab whose copy cannot read the
+/// session's loop shows as applied.
+#[derive(Clone)]
+pub struct Adoption {
+    pub mode: AgentMode,
+    /// The spec of the model the session runs on.
+    pub model: String,
+    /// The spec of the model the user chose while a spent subscription moved the session off it.
+    pub home: Option<String>,
+}
+
+impl Adoption {
+    pub fn new(mode: AgentMode, slot: &ModelSlot) -> Self {
+        Self {
+            mode,
+            model: slot.model.spec(),
+            home: slot.home.as_ref().map(|home| home.spec()),
+        }
+    }
 }
 
 /// What a session's runtime tells the tabs that show it, each value sent to every reader from
@@ -3275,6 +3299,24 @@ impl PlanHandoff {
 
     fn lock(&self) -> MutexGuard<'_, HandoffState> {
         self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+/// The plan `written` names as the session holds it now, so an edit saved to its file after the
+/// agent wrote it is what runs. A file that no longer reads keeps what the agent wrote.
+async fn held_plan(written: PlanWriteResult) -> PlanWriteResult {
+    let PlanTarget::Local(path) = written.target().clone() else {
+        return written;
+    };
+    match smol::unblock(move || PlanFile::new(path)?.read()).await {
+        Ok(content) if !content.trim().is_empty() => {
+            PlanWriteResult::new(written.target().clone(), content)
+        }
+        Ok(_) => written,
+        Err(error) => {
+            warn!(%error, "the plan to implement no longer reads, so it runs as the agent wrote it");
+            written
+        }
     }
 }
 

@@ -703,6 +703,7 @@ pub(crate) fn queued_run(run_id: u64) -> InteractiveRun {
         task_event_ids: Vec::new(),
         workflow_events: Vec::new(),
         automation_events: Vec::new(),
+        mode: AgentMode::Build,
     }
 }
 

@@ -23,9 +23,11 @@ use super::event::WireEvent;
 use super::frame::{NativeDecoder, NativeError};
 use super::goal::WireGoalSections;
 use super::host::{WireHostSections, WireModelRoute, WireTranscriptChunk, WireTranscriptRef};
-use super::payload::{WireLarge, WireValueChunk, WireValueRef};
+use super::payload::{WireLarge, WireSelectedMode, WireValueChunk, WireValueRef};
 use super::queue::CopiedQueue;
-use super::report::{WireTabReport, WireTabReportFrame, WireTabSections};
+use super::report::{
+    WireAdopted, WireRunStarted, WireTabReport, WireTabReportFrame, WireTabSections,
+};
 use super::snapshot::{WireBoundaryFrame, WireQueueListing, WireSnapshot};
 use super::stream::{FRAME_REF_KEY, MirrorError, StreamFrame, WireFrameRef};
 use super::tasks::{RemoteTaskHost, RemoteTasks, WireTaskSections};
@@ -223,6 +225,19 @@ impl SessionCopy {
             return None;
         }
         self.tab.apply(&frame);
+        match &frame.report {
+            WireTabReport::RunStarted(WireRunStarted {
+                mode: Some(mode), ..
+            }) => self.follow_mode(mode),
+            WireTabReport::Adopted(WireAdopted { mode, model }) => {
+                self.follow_mode(mode);
+                self.shares
+                    .effective_model_slot
+                    .store(Arc::new(self.route(model)));
+                self.copied.queue.shown().sender().host_adopted();
+            }
+            _ => {}
+        }
         Some(frame.report)
     }
 
@@ -380,6 +395,13 @@ impl SessionCopy {
                     Arc::new(state)
                 })
             });
+        }
+    }
+
+    /// Takes `mode` as the one the host's session executes in.
+    fn follow_mode(&self, mode: &WireSelectedMode) {
+        if let Ok(mode) = AgentMode::from_wire(mode.clone()) {
+            self.shares.execution_mode.store(Arc::new(mode));
         }
     }
 

@@ -858,6 +858,16 @@ impl QueueSender {
         adoption.applying || adoption.next.is_some()
     }
 
+    /// Reads as pending while a host the copy cannot see into puts the selection in force,
+    /// until [`Self::host_adopted`].
+    pub fn await_host_adoption(&self) {
+        lock(&self.adoption).applying = true;
+    }
+
+    pub fn host_adopted(&self) {
+        lock(&self.adoption).applying = false;
+    }
+
     pub fn set_dispatch_guard(&self, guard: Arc<dyn Fn() -> bool + Send + Sync>) {
         if let Ok(mut guards) = self.dispatch_guard.lock() {
             guards.local = Some(guard);
@@ -881,22 +891,6 @@ impl QueueSender {
     #[cfg(debug_assertions)]
     pub fn dispatch_guard_allows(&self) -> bool {
         guard_allows(&self.dispatch_guard)
-    }
-
-    pub fn input_mode(&self, id: QueueItemId) -> Option<AgentMode> {
-        self.queue
-            .entries(|candidate, item, _| {
-                if candidate != id {
-                    return None;
-                }
-                match item {
-                    QueueItem::Message { input, .. } => Some(input.mode.clone()),
-                    QueueItem::Compact { .. } => None,
-                }
-            })
-            .into_iter()
-            .flatten()
-            .next()
     }
 
     pub fn len(&self) -> usize {

@@ -13,10 +13,10 @@ use caudra_agent::native::{CopiedQueue, QueueAsk, QueueNotice};
 use caudra_agent::session::control::{
     BEING_REMOVED, ControlError, Controller, EMPTY_PROMPT_ERR, GoalAdmission, GoalRequest,
     PLAN_TARGET_ERR, PlanChoice, QueueControl, QueueEntrySnapshot, QueueLane, QueueReceipt,
-    QueueRefusal, QueueRemoval, SessionCommand, UnsupportedControl,
+    QueueRefusal, QueueRemoval, QueuedMode, SessionCommand, UnsupportedControl,
 };
 use caudra_agent::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
-use caudra_agent::{AgentEvent, AgentInput, AgentMode};
+use caudra_agent::{AgentEvent, AgentInput};
 use caudra_agent::{
     PromptAdmission, QueueChangeRefusal, QueueDelivery, QueueItemId, is_run_failure_marker,
 };
@@ -1128,12 +1128,12 @@ impl App {
         if !self.is_lane_changeable(id) {
             return Vec::new();
         }
-        if self
+        let planning = self
             .queue
-            .sender()
-            .and_then(|queue| queue.input_mode(id))
-            .is_some_and(|mode| self.plan_mode_conflicts(&mode))
-        {
+            .snapshot_entries()
+            .into_iter()
+            .any(|entry| entry.id == id && entry.mode == Some(QueuedMode::Plan));
+        if self.plan_mode_conflicts(planning) {
             self.hold_plan_submission(Some(PendingPlanSubmission {
                 submission: PlanSubmissionSource::Queued(id),
                 session: self.state.session.id,
@@ -1208,7 +1208,7 @@ impl App {
             .ensure_open()
             .map_err(ControlError::as_queue_refusal)?;
         let input = shared.input(id).ok_or(QueueChangeRefusal::Gone)?;
-        if self.plan_mode_conflicts(&input.mode) {
+        if self.plan_mode_conflicts(input.mode.is_planning()) {
             return Err(QueueChangeRefusal::PlanChoice.into());
         }
         if self.cancelling_run.is_some() && self.replacement_item.is_none() {
@@ -1558,11 +1558,11 @@ impl App {
     }
 
     pub(super) fn plan_submission_conflicts(&self, input: &AgentInput) -> bool {
-        self.plan_mode_conflicts(&input.mode)
+        self.plan_mode_conflicts(input.mode.is_planning())
     }
 
-    fn plan_mode_conflicts(&self, mode: &AgentMode) -> bool {
-        mode.is_planning()
+    fn plan_mode_conflicts(&self, planning: bool) -> bool {
+        planning
             && !self.execution_agent_mode().is_planning()
             && (self.status == Status::Streaming
                 || self.has_session_work()

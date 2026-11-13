@@ -983,6 +983,11 @@ pub enum SessionCommand {
         selection: Box<SessionModel>,
         reply: ControlReply<()>,
     },
+    /// Puts the session's own selection in force once nothing runs, for a controller whose
+    /// copy of the session cannot ask its loop to, as a tab running the session in process does.
+    AdoptSelection {
+        reply: ControlReply<()>,
+    },
     Mcp {
         command: McpCommand,
         reply: ControlReply<()>,
@@ -1241,7 +1246,8 @@ impl SessionCommand {
             | Self::SetMode { .. }
             | Self::SetThinking { .. }
             | Self::SetFast { .. }
-            | Self::CommitSelection { .. } => UnsupportedControl::SelectSettings,
+            | Self::CommitSelection { .. }
+            | Self::AdoptSelection { .. } => UnsupportedControl::SelectSettings,
             Self::Rewind { .. } => UnsupportedControl::Rewind,
             Self::Revert { .. } => UnsupportedControl::Revert,
             Self::Unrevert { .. } => UnsupportedControl::Unrevert,
@@ -1327,6 +1333,7 @@ impl SessionCommand {
             | Self::SetFast { reply, .. }
             | Self::ReloadSettings { reply, .. }
             | Self::CommitSelection { reply, .. }
+            | Self::AdoptSelection { reply }
             | Self::Mcp { reply, .. }
             | Self::AutomationSignal { reply, .. }
             | Self::Vacate { reply, .. }

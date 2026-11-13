@@ -29,24 +29,24 @@ use tracing::{error, info, warn};
 use super::handle::InteractiveHandle;
 use super::next_input::{NextInput, QueuedPrompts, QueuedRun, next_claim};
 use super::{
-    AdoptionPolicy, AutomationLaunch, AutopilotCheck, AutopilotParams, BackgroundDelivery,
-    CloseAnswers, FileScope, ForwarderFlush, GoalDeferral, InteractiveModeRoute,
-    InteractiveModelRoute, InteractiveRun, InteractiveStartError, LOCAL_CD_BUSY,
-    LOCAL_CD_REVERT_PENDING, Live, LiveMeta, LiveModel, McpStart, OwedRuntimes, PERSIST_FAILED,
-    PendingAutomations, PlanHandoff, PreparedInteractive, RECOVERED_WAKES, RESTORE_FAILED,
-    RemoteEnvironment, RemoteWorkspaceState, RestartSelection, RevertAction, RewindError,
-    RunEndHold, RunStarts, SESSION_DATABASE_UNAVAILABLE, SavedRun, Saving, SdkAutomations,
-    Selected, SelectionNews, SessionChoices, SessionShares, SessionStore, SessionSwaps, SwapLedger,
-    SwapsEnded, TaskConversations, TaskRestarter, TransitionRequest, WorkStop,
-    acknowledge_workflow_messages, adopt_mode, announce_goal, announce_host, automatic_input,
-    cancel_on_stop, cancel_session_run, completion_messages, count_autopilot_continuation,
-    goal_kickoff_input, implement_message, let_flushes_go, lock_selected, messaging_eligible,
-    owe_save, peer_name, prepare_background_transition, publish_stored_permissions,
-    record_aside_spend, record_keeper, record_plan, record_subagent_autopilot_spend,
-    record_subagent_goal_usage, resting_continuation, restored_cost, resume_choice, routed_mode,
-    serve_host_events, session_permissions, session_save, session_title, session_vars,
-    settle_saved_delivery, start_background, start_interrupted, store_run, stored_selection,
-    until_due,
+    Adoption, AdoptionPolicy, AutomationLaunch, AutopilotCheck, AutopilotParams,
+    BackgroundDelivery, Broadcast, CloseAnswers, FileScope, ForwarderFlush, GoalDeferral,
+    InteractiveModeRoute, InteractiveModelRoute, InteractiveRun, InteractiveStartError,
+    LOCAL_CD_BUSY, LOCAL_CD_REVERT_PENDING, Live, LiveMeta, LiveModel, McpStart, OwedRuntimes,
+    PERSIST_FAILED, PendingAutomations, PlanHandoff, PreparedInteractive, RECOVERED_WAKES,
+    RESTORE_FAILED, RemoteEnvironment, RemoteWorkspaceState, RestartSelection, RevertAction,
+    RewindError, RunEndHold, RunStarts, SESSION_DATABASE_UNAVAILABLE, SavedRun, Saving,
+    SdkAutomations, Selected, SelectionNews, SessionChoices, SessionShares, SessionStore,
+    SessionSwaps, SwapLedger, SwapsEnded, TaskConversations, TaskRestarter, TransitionRequest,
+    WorkStop, acknowledge_workflow_messages, adopt_mode, announce_goal, announce_host,
+    automatic_input, cancel_on_stop, cancel_session_run, completion_messages,
+    count_autopilot_continuation, goal_kickoff_input, held_plan, implement_message, let_flushes_go,
+    lock_selected, messaging_eligible, owe_save, peer_name, prepare_background_transition,
+    publish_stored_permissions, record_aside_spend, record_keeper, record_plan,
+    record_subagent_autopilot_spend, record_subagent_goal_usage, resting_continuation,
+    restored_cost, resume_choice, routed_mode, serve_host_events, session_permissions,
+    session_save, session_title, session_vars, settle_saved_delivery, start_background,
+    start_interrupted, store_run, stored_selection, until_due,
 };
 #[cfg(test)]
 use super::{ForwardHold, IdleWatch};
@@ -1164,6 +1164,7 @@ pub(super) async fn spawn_prepared_session(
                     thinking: params.thinking,
                     timeouts: params.timeouts,
                     tab: LoopTab {
+                        adoptions: params.tab.adoptions,
                         announce_drain: params.tab.announce_drain,
                         changes: params.tab.changes,
                         model: params.tab.model,
@@ -1333,6 +1334,7 @@ struct LoopParams {
 
 /// What the loop keeps of its tab's runtime.
 struct LoopTab {
+    adoptions: Broadcast<Adoption>,
     announce_drain: bool,
     changes: Option<RecorderSlot>,
     model: Option<Arc<ArcSwap<ModelSlot>>>,
@@ -1582,7 +1584,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             }
             NextInput::Peer => automatic_input(&self.continued().await, Vec::new()),
             NextInput::GoalCheckin => self.check_in(picked.autopilots_run)?,
-            NextInput::Implement => self.implement()?,
+            NextInput::Implement => self.implement().await?,
             NextInput::Automation => self.automation_input()?,
             NextInput::Transition(request) => {
                 return ControlFlow::Break(self.transition(request).await);
@@ -2338,6 +2340,10 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 "failed to adopt the settled selection"
             ),
         }
+        params.tab.adoptions.publish(&Adoption::new(
+            AgentMode::clone(&assembler.shared_mode().load()),
+            &assembler.model_slot().load(),
+        ));
         queue_rx.finish_adoption();
     }
 
@@ -2688,7 +2694,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
     }
 
     /// The input of the run that implements the plan the last run's review chose.
-    fn implement(&self) -> ControlFlow<Cut, AgentInput> {
+    async fn implement(&self) -> ControlFlow<Cut, AgentInput> {
         let Self {
             session_queue,
             mode_route,
@@ -2708,6 +2714,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             let (Some(continuation), Some((seq, plan))) = (&continuation, chosen) else {
                 return ControlFlow::Break(Cut::NextTurn);
             };
+            let plan = held_plan(plan).await;
             automatic_input(continuation, vec![implement_message(seq, &plan)])
         };
         let before = selection_news.selection();
@@ -3432,6 +3439,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 .iter()
                 .filter_map(|message| message.automation_event.clone())
                 .collect(),
+            mode: input.mode.clone(),
         };
         session_queue.hold_automatic_runs(*run_id);
         run_starts.publish(&started_run);
@@ -3870,6 +3878,8 @@ mod tests {
         ScriptRunner, install,
     };
     use crate::context::ContextReadiness;
+    #[cfg(debug_assertions)]
+    use crate::headless::Refuse;
     use crate::headless::params::TabRuntime;
     use crate::headless::test_support::{
         ANSWER, ARM_ALWAYS, ARMED_TRIGGER, ASIDE_QUESTION, AUTOMATION_MESSAGE, AutomatedSession,
@@ -3898,8 +3908,6 @@ mod tests {
         told, tool_done, transition, trust_and_start, turn_events, turn_run_id, unoffered_call,
         user_texts, vacate_async, wait_for_run, wait_for_turn, within,
     };
-    #[cfg(debug_assertions)]
-    use crate::headless::{Broadcast, Refuse};
     use crate::headless::{SessionStore, SubmissionRefusal, Submitting, stored_mode};
     use crate::mcp::start_with_config;
     use crate::peers::PeerHost;

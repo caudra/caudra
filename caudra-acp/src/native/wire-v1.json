@@ -26,6 +26,7 @@
     { "type": "set_model", "spec": "anthropic/claude" },
     { "type": "set_mode", "mode": "plan" },
     { "type": "set_mode", "mode": "build", "kept": true },
+    { "type": "set_mode", "mode": "plan", "plan": { "Local": "/projects/feature/plan.md" } },
     { "type": "set_thinking", "thinking": "high" },
     { "type": "set_fast", "fast": true },
     { "type": "rewind", "message": "CGw4ifARhGjBNex5waXix" },
@@ -89,7 +90,7 @@
       "type": "queue_edit",
       "id": 7,
       "expected_revision": 2,
-      "prompt": { "text": "edited", "message_id": null, "images": [], "documents": [], "mentions": [], "commits": [], "paste_ranges": [] }
+      "prompt": { "text": "edited", "message_id": null, "images": [], "documents": [], "mentions": [], "commits": [], "paste_ranges": [], "plan": { "Remote": "plan-test" } }
     },
     { "type": "queue_begin_edit", "id": 7, "expected_revision": null },
     {

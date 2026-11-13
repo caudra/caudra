@@ -101,6 +101,9 @@ pub struct SessionQueue {
     /// The controllers that gate each queued turn on facts only they hold, and whether each
     /// let the next one go.
     turn_gates: Arc<Mutex<HashMap<CaudraId, bool>>>,
+    /// The selection a pick asked the session to put in force, waiting for the gating
+    /// controllers to let the next turn go.
+    held_adoption: Arc<Mutex<Option<AgentInput>>>,
     /// The controllers that say apart from their turn gate whether a run nobody prompted may
     /// start. One that never says follows its turn gate.
     automatic_gates: Arc<Mutex<AutomaticGates>>,
@@ -218,6 +221,7 @@ impl SessionQueue {
             stopping: Arc::default(),
             vacates: Arc::default(),
             turn_gates: Arc::default(),
+            held_adoption: Arc::default(),
             automatic_gates: Arc::default(),
             controllers: Arc::default(),
             peer: PeerHold::default(),
@@ -737,6 +741,7 @@ impl SessionQueue {
                     .allow_next_turn_locked(gates.values().all(|ready| *ready));
             }
         }
+        self.adopt_once_released(&gates);
         drop(gates);
         lock(&self.automatic_gates).ready.remove(&controller);
         lock(&self.controllers.refusals).remove(&controller);
@@ -891,6 +896,24 @@ impl SessionQueue {
         let mut gates = lock(&self.turn_gates);
         gates.insert(controller, ready);
         allow(&self.sender, gates.values().all(|ready| *ready));
+        self.adopt_once_released(&gates);
+    }
+
+    /// Has the session put `input` in force once it settles, as a front end in its process asks
+    /// it once nothing it holds keeps the session from settling: at once, or once every gating
+    /// controller lets the next turn go.
+    pub fn adopt_once_settled(&self, input: AgentInput) {
+        let gates = lock(&self.turn_gates);
+        *lock(&self.held_adoption) = Some(input);
+        self.adopt_once_released(&gates);
+    }
+
+    fn adopt_once_released(&self, gates: &HashMap<CaudraId, bool>) {
+        if gates.values().all(|ready| *ready)
+            && let Some(input) = lock(&self.held_adoption).take()
+        {
+            self.sender.request_adoption(input);
+        }
     }
 
     /// Whether any controller gates the session's turns.

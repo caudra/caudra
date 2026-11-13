@@ -4210,6 +4210,7 @@ mod tests {
             task_event_ids: Vec::new(),
             workflow_events: Vec::new(),
             automation_events: Vec::new(),
+            mode: AgentMode::Build,
         });
         pump.result_text = REPAIR_PARENT.into();
         pump.synth.text_delta(&pump.model_id(), REPAIR_PARENT);
@@ -4401,6 +4402,7 @@ mod tests {
                 revision: RUN,
             }],
             automation_events: Vec::new(),
+            mode: AgentMode::Build,
         })
         .unwrap();
         pump.handle(Envelope {
@@ -6866,6 +6868,7 @@ mod tests {
                 task_event_ids: Vec::new(),
                 workflow_events: Vec::new(),
                 automation_events: vec![claim.clone()],
+                mode: AgentMode::Build,
             })
             .unwrap();
         let subagent = SubagentInfo {

@@ -473,6 +473,7 @@ fn hosted(tab: TabParams) -> (TabParams, TabParams) {
         run_starts: Default::default(),
         reconcile_reports: Default::default(),
         delivery_reports: Default::default(),
+        adoptions: Default::default(),
         person_prompts: Default::default(),
         client_automations: None,
         submission_refusal: None,

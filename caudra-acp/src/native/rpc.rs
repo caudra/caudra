@@ -31,6 +31,7 @@ use caudra_agent::session::control::{
 use caudra_agent::session::query::{QueryAnswer, Revisioned};
 use caudra_agent::session::snapshot::SelectedMode;
 use caudra_agent::session_fork::BeforePrompt;
+use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::{CommitRef, Mention, PromptAdmission, QueueItemId, TaskCard};
 use caudra_automation::request::{AutomationError, AutomationRequest, AutomationResponse};
 use caudra_config::CacheWarmingMode;
@@ -79,6 +80,10 @@ pub struct WirePrompt {
     pub mentions: Vec<Mention>,
     pub commits: Vec<CommitRef>,
     pub paste_ranges: Vec<Range<usize>>,
+    /// The plan the controller drafted the prompt in, which the host resolves as it resolves
+    /// the session's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanTarget>,
 }
 
 /// A PDF a controller attached, with its bytes as base64, which the host keeps for the run
@@ -324,6 +329,9 @@ pub enum WireOperation {
         /// rather than the one the mode was last left on.
         #[serde(default, skip_serializing_if = "is_false")]
         kept: bool,
+        /// The plan the controller plans in, which runs nobody prompted read too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<PlanTarget>,
     },
     SetThinking {
         thinking: String,

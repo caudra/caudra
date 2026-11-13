@@ -528,12 +528,17 @@ wire_struct!(WireLearnerActivity from LearnerActivity {
     step: WireLearnerStep,
 });
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WireSelectedMode {
+    #[default]
     Build,
     ReadOnly,
-    Plan { path: PathBuf },
-    RemotePlan { plan: PlanRef },
+    Plan {
+        path: PathBuf,
+    },
+    RemotePlan {
+        plan: PlanRef,
+    },
 }
 
 impl Project for SelectedMode {

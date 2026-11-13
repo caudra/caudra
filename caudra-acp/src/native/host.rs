@@ -16,12 +16,13 @@ use caudra_agent::permissions::PermissionAnswer;
 use caudra_agent::session::control::{
     AgentCommand, AsideAsk, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
     CancelTarget, ClientImplement, ClientSpend, ControlError, ControlReply, Controller,
-    ControllerHold, ForkedSession, GoalRequest, HoldChange, LiveCommand, ModeModel, QueueAdmission,
-    QueuePrompt, QueueRequest, QueuedMessage, Restored, SessionCommand, SessionControl,
-    SessionModel, SessionRequest, SessionSettings, TASK_UNAVAILABLE, TaskGuideReceipt,
-    TaskGuideState, Transition, TransitionReceipt, UnsupportedControl,
+    ControllerHold, ForkedSession, GoalRequest, HoldChange, LiveCommand, ModeModel, ModeSelected,
+    QueueAdmission, QueuePrompt, QueueRequest, QueuedMessage, Restored, SessionCommand,
+    SessionControl, SessionModel, SessionRequest, SessionSettings, TASK_UNAVAILABLE,
+    TaskGuideReceipt, TaskGuideState, Transition, TransitionReceipt, UnsupportedControl,
 };
 use caudra_agent::session::query::{SessionQuery, ToolsPreviewSelection};
+use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::types::Answerer;
 use caudra_agent::{AgentInput, AgentMode, McpCommand, QueueDelivery, SettingsChange};
 use caudra_automation::request::{AutomationRequest, SessionSignal};
@@ -72,6 +73,9 @@ pub const CHANGE_PRIVACY: &str = "Changing who sees the session";
 /// What a request that holds the session's own runs for a worktree removal does, held to the
 /// link's policy as what runs code is: the removal deletes the session's files on the host.
 pub const VACATE_WORKTREE: &str = "Removing the session's worktree";
+/// What a prompt or mode that names a plan file on the host does, held to the link's policy as
+/// what runs code is: the session reads that file, and writes it while it plans.
+pub const PLAN_IN_FILE: &str = "Planning in a file on the host";
 
 /// What the host resolves a request's intent into, from its own config and workspace.
 pub type Resolving<T> = BoxFuture<'static, Result<T, String>>;
@@ -91,6 +95,11 @@ pub trait HostIntents: Send + Sync {
     ) -> Resolving<SettingsChange>;
     /// Refuses `action`, which runs code on the host, unless the link may run shell commands.
     fn admit_code(&self, action: &str) -> Result<(), String>;
+    /// The plan `plan` names, as the host resolves the session's own.
+    fn plan(&self, plan: PlanTarget) -> Result<PlanTarget, String>;
+    /// Runs the next prompts the link's controllers send in `mode`, the one the session's
+    /// runtime selected for one of them.
+    fn follow_mode(&self, mode: AgentMode);
     /// Runs the fork on the host, answering the session it became.
     fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId>;
     /// Runs `action` of the live buffer `buffer_id` at `row`. False when the host knows no
@@ -388,6 +397,25 @@ impl HostRpc {
         Box::pin(async move { answer.await.map(outcome) })
     }
 
+    /// [`Self::ask`] for a pick, which the session then puts in force once nothing runs, as
+    /// it would for a tab running it in process: the tab's copy cannot ask the session's loop.
+    fn pick<T: Send + 'static>(
+        &self,
+        command: impl FnOnce(ControlReply<T>) -> SessionCommand,
+        outcome: impl FnOnce(T) -> WireOutcome + Send + 'static,
+    ) -> Pending {
+        let picked = self.request(command);
+        let control = Arc::clone(&self.control);
+        Box::pin(async move {
+            let picked = picked.await?;
+            let (reply, _) = ControlReply::channel();
+            if let Err(error) = control.request(SessionCommand::AdoptSelection { reply }.into()) {
+                tracing::warn!(%error, "the session took no adoption of a link's pick");
+            }
+            Ok(outcome(picked))
+        })
+    }
+
     fn queue<T: Send + 'static>(
         &self,
         request: impl FnOnce(ControlReply<T>) -> QueueRequest,
@@ -407,6 +435,27 @@ impl HostRpc {
             .map_err(|message| WireControlError::Refused { message })
     }
 
+    /// The plan a controller names, once the link may name a file on the host and the host
+    /// resolves it.
+    fn planned(&self, plan: Option<PlanTarget>) -> Result<Option<PlanTarget>, WireControlError> {
+        let Some(plan) = plan else {
+            return Ok(None);
+        };
+        if let PlanTarget::Local(_) = plan {
+            self.admit_code(Some(PLAN_IN_FILE.to_owned()))?;
+        }
+        self.intents
+            .plan(plan)
+            .map(Some)
+            .map_err(|message| WireControlError::Refused { message })
+    }
+
+    /// What `prompt` runs as on the host.
+    async fn input(&self, mut prompt: WirePrompt) -> Result<AgentInput, WireControlError> {
+        prompt.plan = self.planned(prompt.plan.take())?;
+        resolved(self.intents.prompt(prompt)).await
+    }
+
     /// Resolves `operation`'s intent and hands it to the session.
     async fn issue(&self, operation: WireOperation) -> Result<Pending, WireControlError> {
         Ok(match operation {
@@ -418,24 +467,31 @@ impl HostRpc {
                     })
                 })
             }
-            WireOperation::SetModel { spec } => self.ask(
+            WireOperation::SetModel { spec } => self.pick(
                 |reply| SessionCommand::SetModel { spec, reply },
                 |model| WireOutcome::Model {
                     model: model.into(),
                 },
             ),
-            WireOperation::SetMode { mode, kept } => self.ask(
-                |reply| SessionCommand::SetMode {
-                    mode,
-                    plan: None,
-                    model: match kept {
-                        true => ModeModel::Kept,
-                        false => ModeModel::Remembered,
+            WireOperation::SetMode { mode, kept, plan } => {
+                let plan = self.planned(plan)?;
+                let intents = Arc::clone(&self.intents);
+                self.pick(
+                    |reply| SessionCommand::SetMode {
+                        mode,
+                        plan,
+                        model: match kept {
+                            true => ModeModel::Kept,
+                            false => ModeModel::Remembered,
+                        },
+                        reply,
                     },
-                    reply,
-                },
-                WireOutcome::from,
-            ),
+                    move |selected: ModeSelected| {
+                        intents.follow_mode(selected.mode.clone());
+                        WireOutcome::from(selected)
+                    },
+                )
+            }
             WireOperation::SetThinking { thinking } => self.ask(
                 |reply| SessionCommand::SetThinking { thinking, reply },
                 |thinking| WireOutcome::Thinking {
@@ -496,7 +552,7 @@ impl HostRpc {
                 header,
                 prompt,
             } => {
-                let input = resolved(self.intents.prompt(prompt)).await?;
+                let input = self.input(prompt).await?;
                 let ask = AsideAsk {
                     header,
                     question: AsideQuestion {
@@ -714,7 +770,7 @@ impl HostRpc {
                 fast,
             } => {
                 let selection = resolved(self.intents.selection(spec, thinking, fast)).await?;
-                self.ask(
+                self.pick(
                     |reply| SessionCommand::CommitSelection {
                         selection: Box::new(selection),
                         reply,
@@ -760,7 +816,7 @@ impl HostRpc {
                 admission,
                 plan_choice,
             } => {
-                let input = resolved(self.intents.prompt(prompt)).await?;
+                let input = self.input(prompt).await?;
                 let controller = self.stamped();
                 self.queue(
                     |reply| QueueRequest::Submit {
@@ -789,7 +845,7 @@ impl HostRpc {
                 expected_revision,
                 prompt,
             } => {
-                let input = resolved(self.intents.prompt(prompt)).await?;
+                let input = self.input(prompt).await?;
                 self.queue(
                     |reply| QueueRequest::Edit {
                         id,
@@ -1103,7 +1159,7 @@ impl HostRpc {
     /// `prompt` as guidance or a queued draft, resolved as a prompt is.
     async fn queued(&self, prompt: WirePrompt) -> Result<QueuedMessage, WireControlError> {
         let paste_ranges = prompt.paste_ranges.clone();
-        let input = resolved(self.intents.prompt(prompt)).await?;
+        let input = self.input(prompt).await?;
         Ok(QueuedMessage {
             text: input.message,
             images: input.images,
@@ -1303,7 +1359,7 @@ impl From<WireAutomationSignal> for SessionSignal {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     use caudra_agent::TaskCard;
@@ -1350,6 +1406,7 @@ mod tests {
     use super::*;
     use caudra_storage::permission_state::PermissionLifetime;
 
+    use crate::native::intents::PLAN_NOT_ON_HOST;
     use crate::native::rpc::{
         WireComposedRow, WirePermissionAnswer, WireRestoreMode, WireRowGrant, WireTaskOperation,
         WireTaskTarget,
@@ -1358,8 +1415,11 @@ mod tests {
     use crate::policy::RUNS_CODE;
     use crate::test_support::OFFLINE_SPEC;
     use caudra_agent::native::{WireValueChunk, WireValueRef};
+    use caudra_workspace::PlanRef;
 
-    const SESSION_COMMANDS: usize = 35;
+    const SESSION_COMMANDS: usize = 36;
+    const PICK_UNADOPTED: &str =
+        "a link's pick must have the session put it in force once nothing runs";
     const QUEUE_REQUESTS: usize = 18;
     const GENERATION: u64 = 3;
     const CONTROLLER_LABEL: &str = "remote laptop";
@@ -1386,6 +1446,9 @@ mod tests {
     const OTHER_REQUEST: &str = "the operation reached the session as another request";
     const WORKTREE: &str = "/projects/feature";
     const REMOVAL_HOLD_KEPT: &str = "a dropped link must let go of the runs it held for a removal";
+    const HOSTED_PLAN: &str = "/projects/feature/plan.md";
+    const UNRESOLVED_PLAN: &str = "/elsewhere/plan.md";
+    const PLAN_REFERENCE: &str = "plan-test";
 
     /// How a session command or queue request reaches a remote controller.
     enum Row {
@@ -1424,6 +1487,7 @@ mod tests {
             Kind::SetMode => Row::Remote(Op::SetMode {
                 mode: StoredMode::Build,
                 kept: false,
+                plan: None,
             }),
             Kind::SetThinking => Row::Remote(Op::SetThinking {
                 thinking: ThinkingConfig::Off.to_string(),
@@ -1503,6 +1567,9 @@ mod tests {
                 thinking: ThinkingConfig::Off.to_string(),
                 fast: false,
             }),
+            Kind::AdoptSelection => Row::HostOnly(
+                "the host asks for it itself once a link's pick lands, as the link's copy cannot reach the session's loop",
+            ),
             Kind::Mcp => Row::Remote(Op::Mcp {
                 command: WireMcpCommand::Reconnect {
                     server: TASK.into(),
@@ -1614,7 +1681,7 @@ mod tests {
             message: prompt.text,
             message_id: prompt.message_id,
             mode: AgentMode::Build,
-            plan: None,
+            plan: prompt.plan,
             images: prompt.images,
             documents: Vec::new(),
             mentions: prompt.mentions,
@@ -1680,6 +1747,17 @@ mod tests {
                 false => Ok(()),
             }
         }
+
+        fn plan(&self, plan: PlanTarget) -> Result<PlanTarget, String> {
+            match plan {
+                PlanTarget::Local(path) if path == Path::new(UNRESOLVED_PLAN) => {
+                    Err(format!("{UNRESOLVED_PLAN} {PLAN_NOT_ON_HOST}"))
+                }
+                plan => Ok(plan),
+            }
+        }
+
+        fn follow_mode(&self, _: AgentMode) {}
 
         fn adopt_fork(&self, _: ForkedSession) -> Resolving<CaudraId> {
             ready(Err(NO_FORK.into()))
@@ -1860,6 +1938,7 @@ mod tests {
                 | SessionCommand::SetTitle { reply, .. }
                 | SessionCommand::ReloadSettings { reply, .. }
                 | SessionCommand::CommitSelection { reply, .. }
+                | SessionCommand::AdoptSelection { reply }
                 | SessionCommand::Mcp { reply, .. }
                 | SessionCommand::AutomationSignal { reply, .. } => reply.send(Ok(())),
                 SessionCommand::ClientSpend(spend) => {
@@ -1960,6 +2039,19 @@ mod tests {
         let kind = SessionCommandKind::from(&command);
         host.answer(command);
         let reply = link.replies.recv_async().await.expect("the host replies");
+        if matches!(
+            kind,
+            SessionCommandKind::SetModel
+                | SessionCommandKind::SetMode
+                | SessionCommandKind::CommitSelection
+        ) {
+            match host.session.try_recv() {
+                Ok(SessionRequest::Command(adopting @ SessionCommand::AdoptSelection { .. })) => {
+                    host.answer(adopting);
+                }
+                _ => panic!("{PICK_UNADOPTED}"),
+            }
+        }
         let read: WireReply =
             serde_json::from_slice(&serde_json::to_vec(&reply).expect("a reply serializes"))
                 .expect("a reply decodes");
@@ -2781,6 +2873,106 @@ mod tests {
                 capped,
                 Err(WireControlError::Refused {
                     message: format!("{VACATE_WORKTREE} {RUNS_CODE}"),
+                })
+            );
+        });
+    }
+
+    fn planning(plan: PlanTarget) -> WireOperation {
+        WireOperation::SetMode {
+            mode: StoredMode::Plan,
+            kept: false,
+            plan: Some(plan),
+        }
+    }
+
+    fn prompted(plan: PlanTarget) -> WireOperation {
+        WireOperation::QueueSubmit {
+            prompt: WirePrompt {
+                text: PROMPT.into(),
+                plan: Some(plan),
+                ..WirePrompt::default()
+            },
+            admission: PromptAdmission::Queue,
+            plan_choice: None,
+        }
+    }
+
+    fn hosted_plan() -> PlanTarget {
+        PlanTarget::Local(PathBuf::from(HOSTED_PLAN))
+    }
+
+    fn plan_reference() -> PlanTarget {
+        PlanTarget::Remote(PlanRef::new(PLAN_REFERENCE).unwrap())
+    }
+
+    /// The plan a request carries to the session.
+    fn carried_plan(request: SessionRequest) -> Option<PlanTarget> {
+        match request {
+            SessionRequest::Command(SessionCommand::SetMode { plan, .. }) => plan,
+            SessionRequest::Command(SessionCommand::Queue(QueueRequest::Submit {
+                prompt: QueuePrompt::Prepared(input),
+                ..
+            })) => input.plan,
+            _ => None,
+        }
+    }
+
+    /// What the session hears of `operation` on `host`.
+    async fn planned_on(host: &Host, operation: WireOperation) -> Option<PlanTarget> {
+        let mut carried = None;
+        requested(host, operation, |request| carried = carried_plan(request))
+            .await
+            .ok();
+        carried
+    }
+
+    /// The session reads and writes a plan file a controller names on the host, so only a
+    /// link whose policy lets it run shell commands names one, in a prompt or a mode.
+    #[test_case(planning ; "mode")]
+    #[test_case(prompted ; "prompt")]
+    fn a_plan_file_needs_a_link_that_may_run_shell_commands(
+        operation: fn(PlanTarget) -> WireOperation,
+    ) {
+        smol::block_on(async {
+            let capped = refused(&Host::linked(true), operation(hosted_plan())).await;
+            let uncapped = planned_on(&Host::new(), operation(hosted_plan())).await;
+
+            assert_eq!(
+                capped,
+                Err(WireControlError::Refused {
+                    message: format!("{PLAN_IN_FILE} {RUNS_CODE}"),
+                })
+            );
+            assert_eq!(uncapped, Some(hosted_plan()));
+        });
+    }
+
+    /// A plan the host keeps by reference reaches the session from any link.
+    #[test_case(planning ; "mode")]
+    #[test_case(prompted ; "prompt")]
+    fn a_plan_reference_needs_no_link_that_may_run_shell_commands(
+        operation: fn(PlanTarget) -> WireOperation,
+    ) {
+        smol::block_on(async {
+            let carried = planned_on(&Host::linked(true), operation(plan_reference())).await;
+
+            assert_eq!(carried, Some(plan_reference()));
+        });
+    }
+
+    /// A plan the host does not resolve as it resolves the session's own is refused before
+    /// the session hears of it.
+    #[test_case(planning(PlanTarget::Local(PathBuf::from(UNRESOLVED_PLAN))) ; "mode")]
+    #[test_case(prompted(PlanTarget::Local(PathBuf::from(UNRESOLVED_PLAN))) ; "prompt")]
+    fn a_plan_the_host_does_not_resolve_is_refused(operation: WireOperation) {
+        smol::block_on(async {
+            let answered = refused(&Host::new(), operation).await;
+
+            assert_eq!(
+                answered,
+                Err(WireControlError::Refused {
+                    message: format!("{UNRESOLVED_PLAN} {PLAN_NOT_ON_HOST}"),
                 })
             );
         });

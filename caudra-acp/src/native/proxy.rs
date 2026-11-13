@@ -97,11 +97,15 @@ impl RemoteControl {
                 })
             }
             SessionCommand::SetMode {
-                mode, model, reply, ..
+                mode,
+                plan,
+                model,
+                reply,
             } => self.ask(
                 Ok(Op::SetMode {
                     mode,
                     kept: model == ModeModel::Kept,
+                    plan,
                 }),
                 reply,
                 ModeSelected::try_from,
@@ -390,7 +394,9 @@ impl RemoteControl {
             SessionCommand::HoldForRemoval { worktree, reply } => {
                 self.ask(Ok(Op::Vacate { worktree }), reply, flag)
             }
-            command @ (SessionCommand::Fork { .. } | SessionCommand::SaveClientState { .. }) => {
+            command @ (SessionCommand::Fork { .. }
+            | SessionCommand::SaveClientState { .. }
+            | SessionCommand::AdoptSelection { .. }) => {
                 let capability = command.capability();
                 command.reject(ControlError::Unsupported(capability));
                 Ok(())
@@ -424,6 +430,7 @@ impl RemoteControl {
                     mentions: question.mentions,
                     commits: question.commits,
                     paste_ranges: Vec::new(),
+                    plan: None,
                 };
                 self.ask(
                     Ok(Op::AsideStart {
@@ -1024,6 +1031,7 @@ fn input_prompt(input: &AgentInput) -> WirePrompt {
         mentions: input.mentions.clone(),
         commits: input.commits.clone(),
         paste_ranges: Vec::new(),
+        plan: input.plan.clone(),
     }
 }
 
@@ -1043,6 +1051,7 @@ fn queued_prompt(message: QueuedMessage) -> WirePrompt {
         mentions,
         commits,
         paste_ranges,
+        plan: None,
     }
 }
 
@@ -1359,6 +1368,7 @@ mod tests {
             mentions: Vec::new(),
             commits: Vec::new(),
             paste_ranges: Vec::new(),
+            plan: None,
         }
     }
 

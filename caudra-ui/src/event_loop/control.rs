@@ -836,6 +836,7 @@ impl SessionRuntime {
             SessionCommand::CommitSelection { reply, .. } => reply.send(Err(
                 ControlError::Unsupported(UnsupportedControl::SelectSettings),
             )),
+            SessionCommand::AdoptSelection { reply } => reply.send(Ok(())),
         }
     }
 

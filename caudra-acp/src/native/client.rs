@@ -55,7 +55,7 @@ impl OperationIds {
 enum Downstream {
     Snapshot(Vec<u8>),
     Frame(Vec<u8>),
-    Report(WireTabReportFrame),
+    Report(Box<WireTabReportFrame>),
     Goal(Vec<u8>),
     Tasks(Vec<u8>),
     Automations(Vec<u8>),
@@ -328,7 +328,7 @@ async fn read_frames(
             Ok(Some(WireChannelFrame::Frame(frame))) => {
                 Downstream::Frame(frame.get().as_bytes().to_vec())
             }
-            Ok(Some(WireChannelFrame::Report(frame))) => Downstream::Report(frame),
+            Ok(Some(WireChannelFrame::Report(frame))) => Downstream::Report(Box::new(frame)),
             Ok(Some(WireChannelFrame::Goal(frame))) => {
                 Downstream::Goal(frame.get().as_bytes().to_vec())
             }
@@ -387,7 +387,7 @@ async fn follow(
             }
             Downstream::Frame(frame) => copy.take(&frame, &reader).await,
             Downstream::Report(frame) => copy
-                .report(frame)
+                .report(*frame)
                 .map_or(Ok(()), |report| tab_reports.deliver(report))
                 .map_err(Into::into),
             Downstream::Goal(frame) => copy.goals(&frame, &reader).await.map_err(Into::into),

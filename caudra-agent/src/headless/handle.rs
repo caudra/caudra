@@ -591,6 +591,10 @@ impl InteractiveHandle {
                     reply.send(Ok(()));
                 }
             }
+            SessionCommand::AdoptSelection { reply } => {
+                self.queue.adopt_once_settled(self.selected_input());
+                reply.send(Ok(()));
+            }
             SessionCommand::RunLearner { reply } => {
                 reply.send(Ok(self
                     .shares
@@ -1496,6 +1500,31 @@ impl InteractiveHandle {
             reasoning: Reasoning { thinking, fast },
         };
         news.announce_change(&before);
+    }
+
+    /// What the session selected, as an input with no message that puts it in force: the mode
+    /// a controller picked, else the one in force, in the plan it names.
+    fn selected_input(&self) -> AgentInput {
+        let mode = self.mode_route.mode.load_full().map_or_else(
+            || AgentMode::clone(&self.shares.execution_mode.load()),
+            |mode| AgentMode::clone(&mode),
+        );
+        let Reasoning { thinking, fast } = self.choices.selected().reasoning.clone();
+        AgentInput {
+            message: String::new(),
+            plan: mode.plan_target(),
+            mode,
+            images: Vec::new(),
+            documents: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            preamble: Vec::new(),
+            thinking,
+            fast,
+            prompt: None,
+            resume: false,
+            message_id: None,
+        }
     }
 
     /// Stores the pick in force as it is made. A session whose client commits its picks keeps

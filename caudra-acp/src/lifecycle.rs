@@ -1233,6 +1233,7 @@ impl Starter<'_> {
             runtime.config.resume_interrupted = ResumeInterrupted::Ask;
         }
         let mut tab_plan = None;
+        let attached = matches!(restoring, Restoring::Attach(_));
         let (replayed, start, response): (_, _, fn(&mut SessionState, &[String]) -> AgentResponse) =
             match restoring {
                 Restoring::Load(mut replayed) => {
@@ -1297,6 +1298,15 @@ impl Starter<'_> {
         state
             .current_mode
             .set(restored_mode(restored.mode, state.plan.as_ref()));
+        if attached {
+            let executed = restored.execution_mode.or(restored.mode);
+            state
+                .owner
+                .handle()
+                .shares()
+                .execution_mode
+                .store(Arc::new(restored_mode(executed, state.plan.as_ref())));
+        }
         Ok(Started {
             response: response(&mut state, &ctx.model_specs),
             initial_cost,
