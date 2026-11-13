@@ -54,7 +54,7 @@ impl<'a> SessionRecord<'a> {
             return Ok(Some(HistoryMerge::Append { known }));
         }
         let mut merged = self.session.messages().to_vec();
-        merge_history_items(&mut merged, &snapshot.messages)?;
+        merge_history_items(&mut merged, &snapshot.archived, &snapshot.messages)?;
         Ok((merged.as_slice() != self.session.messages()).then_some(HistoryMerge::Replace(merged)))
     }
 

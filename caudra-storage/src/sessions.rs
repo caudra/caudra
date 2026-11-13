@@ -766,7 +766,7 @@ pub struct HistorySnapshot<M> {
     /// The session's [`SessionMeta::rewrite_generation`] as of these messages.
     pub rewrite_generation: u64,
     /// What compactions replaced before `messages`, oldest first, for readers
-    /// of the whole transcript. Saving never reads it.
+    /// of the whole transcript. Saving adds the items of it the store lacks.
     pub archived: Arc<Vec<M>>,
 }
 

@@ -389,10 +389,12 @@ pub fn transcript_history_items(
 }
 
 /// Where the transcript resumes below a segment's root, and whether that answer
-/// was reconstructed rather than read. A recorded `supersedes` is authoritative.
-/// Sessions compacted before the field existed record nothing, so a root whose
-/// summary follows it resumes from the item stored just before it, which is the
-/// head compaction replaced. Guessing wrong only changes what is drawn above the
+/// was reconstructed rather than read. A recorded `supersedes` that was stored
+/// is authoritative. Sessions compacted before the field existed record
+/// nothing, and older saves dropped the items a compaction replaced before they
+/// were ever stored, so a root whose summary follows it resumes from the item
+/// stored just before it, which is the head compaction replaced or the last of
+/// it that was saved. Guessing wrong only changes what is drawn above the
 /// border, never what a request carries.
 fn superseded_by(
     items: &[HistoryItem],
@@ -401,8 +403,8 @@ fn superseded_by(
     visited: &HashSet<CaudraId>,
 ) -> Option<(CaudraId, bool)> {
     let root = segment.first().filter(|root| root.parent_id.is_none())?;
-    if let Some(id) = root.supersedes {
-        return index.contains_key(&id).then_some((id, false));
+    if let Some(id) = root.supersedes.filter(|id| index.contains_key(id)) {
+        return Some((id, false));
     }
     // Not the immediate child: a summarizer that thinks first puts its
     // reasoning between the anchor and the summary. What marks the root is that
@@ -452,14 +454,29 @@ fn is_compaction_summary(item: &HistoryItem) -> bool {
 
 /// Merges an active runtime path into the persisted all-node graph by item ID.
 /// Existing IDs adopt their latest representation and unseen IDs are appended;
-/// nodes absent from the active path are never removed.
+/// nodes absent from the active path are never removed. `archived` is what
+/// compactions replaced before `active`: a run can compact before it saved the
+/// items it opened with, so those join the graph ahead of the active path.
+/// Archived items already stored keep the representation they were saved in,
+/// and one whose parent the graph lacks stays out rather than fail the save.
 pub fn merge_history_items(
     stored: &mut Vec<HistoryItem>,
+    archived: &[HistoryItem],
     active: &[HistoryItem],
 ) -> Result<(), HistoryProjectionError> {
     validate_history_items(active)?;
     let mut merged = stored.clone();
     let mut index = validate_history_graph(&merged)?;
+    for item in archived {
+        if !index.contains_key(&item.id)
+            && item
+                .parent_id
+                .is_none_or(|parent| index.contains_key(&parent))
+        {
+            index.insert(item.id, merged.len());
+            merged.push(item.clone());
+        }
+    }
     for item in active {
         if let Some(&position) = index.get(&item.id) {
             merged[position] = item.clone();
@@ -1233,7 +1250,7 @@ mod tests {
             compacted.last_mut().unwrap().stands_for = Some(event_id);
         }
         let head = compacted.last().unwrap().id;
-        merge_history_items(&mut items, &compacted).unwrap();
+        merge_history_items(&mut items, &[], &compacted).unwrap();
         let restored: Vec<HistoryItem> =
             serde_json::from_value(serde_json::to_value(&items).unwrap()).unwrap();
         let active = active_history_items(&restored, Some(head)).unwrap();
@@ -1441,7 +1458,7 @@ mod tests {
         let mut compacted = expand_message(&summary(SUMMARY_TEXT), None);
         compacted[0].supersedes = items.last().map(|item| item.id);
         let head = compacted.last().unwrap().id;
-        merge_history_items(&mut items, &compacted).unwrap();
+        merge_history_items(&mut items, &[], &compacted).unwrap();
         let active = active_history_items(&items, Some(head)).unwrap();
         assert!(
             project_messages(&active)
@@ -1543,7 +1560,7 @@ mod tests {
             compacted[0].supersedes = Some(superseded);
         }
         let head = compacted.last().unwrap().id;
-        merge_history_items(&mut items, &compacted).unwrap();
+        merge_history_items(&mut items, &[], &compacted).unwrap();
         let encoded = serde_json::to_value(&items).unwrap();
         let restored: Vec<HistoryItem> = serde_json::from_value(encoded).unwrap();
         let active = active_history_items(&restored, Some(head)).unwrap();
@@ -2562,6 +2579,59 @@ mod tests {
         assert_eq!(user_texts(&transcript), [FIRST_TURN, ANCHOR_TEXT]);
     }
 
+    /// A run that compacted before it saved the items it opened with recorded a
+    /// seam to an item the store never got. Stopping there hid every turn above
+    /// it, so the walk resumes from the last item that was saved.
+    #[test]
+    fn a_seam_to_an_unsaved_item_resumes_from_the_last_saved_one() {
+        let replaced = [
+            Message::user(FIRST_TURN.into()),
+            Message::user(PRESERVED_TURN.into()),
+        ];
+        let (mut items, head) = compacted_store(&replaced, &[], true);
+        items.remove(1);
+
+        let transcript = transcript_history_items(&items, Some(head)).unwrap();
+
+        assert_eq!(user_texts(&transcript), [FIRST_TURN, ANCHOR_TEXT]);
+    }
+
+    #[test]
+    fn a_merge_saves_what_compaction_archived_before_the_active_path() {
+        let mut opened = Vec::new();
+        append_message(&mut opened, &Message::user(FIRST_TURN.into()));
+        append_message(&mut opened, &Message::user(PRESERVED_TURN.into()));
+        let mut stored = vec![opened[0].clone()];
+        stored[0].stands_for = Some(stored[0].id);
+        let mut fresh = Vec::new();
+        append_message(&mut fresh, &Message::synthetic(ANCHOR_TEXT.into()));
+        fresh[0].supersedes = Some(opened[1].id);
+        let head = fresh.last().unwrap().id;
+        let saved = stored[0].clone();
+
+        merge_history_items(&mut stored, &opened, &fresh).unwrap();
+
+        assert_eq!(stored[0], saved);
+        assert_eq!(
+            user_texts(&transcript_history_items(&stored, Some(head)).unwrap()),
+            [FIRST_TURN, PRESERVED_TURN, ANCHOR_TEXT]
+        );
+    }
+
+    #[test]
+    fn an_archived_item_without_its_parent_stays_out_of_the_merge() {
+        let mut opened = Vec::new();
+        append_message(&mut opened, &Message::user(FIRST_TURN.into()));
+        append_message(&mut opened, &Message::user(PRESERVED_TURN.into()));
+        let mut fresh = Vec::new();
+        append_message(&mut fresh, &Message::synthetic(ANCHOR_TEXT.into()));
+        let mut stored = Vec::new();
+
+        merge_history_items(&mut stored, &opened[1..], &fresh).unwrap();
+
+        assert_eq!(stored, fresh);
+    }
+
     fn user_texts(items: &[HistoryItem]) -> Vec<&str> {
         items
             .iter()
@@ -3037,7 +3107,7 @@ mod tests {
         let branch = item(user_kind("branch"), CaudraId::generate(), Some(root.id));
         let mut stored = vec![root.clone(), abandoned.clone()];
 
-        merge_history_items(&mut stored, &[root.clone(), branch.clone()]).unwrap();
+        merge_history_items(&mut stored, &[], &[root.clone(), branch.clone()]).unwrap();
 
         assert_eq!(stored, [root, abandoned, branch]);
     }

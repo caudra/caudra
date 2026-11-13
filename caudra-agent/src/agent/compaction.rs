@@ -1597,8 +1597,11 @@ mod tests {
     /// replaced rather than the head: the preserved tail is re-expanded below
     /// the summary, so naming the head would draw it on both sides of the
     /// border.
-    #[test]
-    fn compact_records_a_seam_the_transcript_crosses_and_the_request_does_not() {
+    /// A run can compact before it saved anything it opened with, and the
+    /// archive is all that holds those turns then.
+    #[test_case(true ; "saved_before_compacting")]
+    #[test_case(false ; "never_saved_before_compacting")]
+    fn compact_records_a_seam_the_transcript_crosses_and_the_request_does_not(saved: bool) {
         smol::block_on(async {
             const OLD: &str = "first";
             const RECENT: &str = "second";
@@ -1611,7 +1614,11 @@ mod tests {
                 Message::user(RECENT.into()),
                 assistant_text("reply two"),
             ]);
-            let mut stored = history.active_items().to_vec();
+            let mut stored = if saved {
+                history.active_items().to_vec()
+            } else {
+                Vec::new()
+            };
 
             compact(
                 &provider,
@@ -1624,7 +1631,13 @@ mod tests {
             .await
             .unwrap();
 
-            caudra_providers::merge_history_items(&mut stored, history.active_items()).unwrap();
+            let snapshot = history.snapshot();
+            caudra_providers::merge_history_items(
+                &mut stored,
+                &snapshot.archived,
+                &snapshot.messages,
+            )
+            .unwrap();
             let head = history.item_head();
 
             let transcript = caudra_providers::transcript_history_items(&stored, head).unwrap();

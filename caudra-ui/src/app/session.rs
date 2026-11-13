@@ -10,7 +10,7 @@ use crate::agent::shared_queue::PendingPrompt;
 use crate::app::tasks::TaskOutcome;
 use crate::chat::{
     CANCELLED_TEXT, Chat, DONE_TEXT, ERROR_TEXT, attach_card_decisions, decision_inserts,
-    history_to_display, interleaved_history_to_display,
+    history_to_display, interleaved_history_to_display, log_row_position,
 };
 use crate::components::rewind_picker::RewindEntry;
 use crate::components::session_picker::{OtherCheckout, SessionPickerAction, SessionRow};
@@ -1265,6 +1265,9 @@ impl App {
         let mut log_rows = self.autopilot_log_rows();
         log_rows.extend(self.goal_log_rows());
         log_rows.extend(self.account_switch_rows());
+        for ((history_len, at_ms), _) in &mut log_rows {
+            *history_len = log_row_position(active_history, *history_len, *at_ms);
+        }
         log_rows.sort_by_key(|(place, _)| *place);
         let mut inserts: Vec<_> = log_rows
             .into_iter()

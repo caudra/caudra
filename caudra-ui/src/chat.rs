@@ -70,6 +70,10 @@ const COMPACTION_BORDER_TEXT: &str =
 /// What a batch appends to its own id to run a child under, from
 /// `batch::child_tool_use_id`.
 const BATCH_CHILD_ID_SEPARATOR: char = ':';
+/// How much older than a log row the item its count points at may be before
+/// the count is distrusted. A row is counted a few items late at most, which
+/// is seconds; a count from a shortened transcript is off by days.
+const STALE_LOG_ANCHOR_MS: u64 = 60 * 60 * 1000;
 /// What parts an implement message's header from the plan it carries.
 const IMPLEMENT_HEADER_END: &str = "\n\n";
 
@@ -1394,6 +1398,25 @@ pub(crate) struct RestoredDecisions {
     pub(crate) cards: Vec<CardDecision>,
 }
 
+/// Where a row the session logged at `at_ms`, when it held `history_len`
+/// transcript items, goes among `items`. The count is kept unless the item it
+/// points at is more than [`STALE_LOG_ANCHOR_MS`] older than the row: older
+/// builds lost turns at a compaction, so a session reopened after one counted
+/// from a shortened transcript. Such a row goes after the last item made by
+/// its time instead, never before its count.
+pub(crate) fn log_row_position(items: &[HistoryItem], history_len: usize, at_ms: u64) -> usize {
+    let created = |item: &HistoryItem| item.id.created_ms().unwrap_or_default();
+    let stale = items
+        .get(history_len)
+        .is_some_and(|item| created(item).saturating_add(STALE_LOG_ANCHOR_MS) < at_ms);
+    if !stale {
+        return history_len;
+    }
+    items
+        .partition_point(|item| created(item) <= at_ms)
+        .max(history_len)
+}
+
 /// A turn's decision goes on the row drawn last before the item it was made
 /// at. A call's goes on the call's card. One whose feature this build does
 /// not know cannot say what its chip is, so it keeps a row, a turn's before
@@ -1428,12 +1451,16 @@ pub(crate) fn decision_inserts<'a>(
         };
         match (&row.anchor, feature) {
             (StoredDecisionAnchor::History(len), Some(feature)) => {
-                restored
-                    .turns
-                    .push((*len, settled(DecisionSubject::Turn, feature)));
+                restored.turns.push((
+                    log_row_position(items, *len, row.at_ms),
+                    settled(DecisionSubject::Turn, feature),
+                ));
             }
             (StoredDecisionAnchor::History(len), None) => {
-                restored.rows.push((*len, stored_decision_row(row)));
+                restored.rows.push((
+                    log_row_position(items, *len, row.at_ms),
+                    stored_decision_row(row),
+                ));
             }
             (StoredDecisionAnchor::Tool(id), Some(feature)) => {
                 if after_call(&after_calls, id).is_some() {
@@ -2197,6 +2224,17 @@ mod tests {
     const SUBAGENT_NAME: &str = "research";
     const TASK_ID: &str = "toolu_01";
     const USER_TEXT: &str = "one more thing";
+    const ID_TIMESTAMP_BYTES: usize = 6;
+    const MILLIS_BYTES: usize = size_of::<u64>();
+    const SECOND_MS: u64 = 1_000;
+    const DAY_MS: u64 = 24 * 60 * 60 * SECOND_MS;
+    const EPOCH_MS: u64 = 1_790_000_000_000;
+    const ITEM_AT_MS: [u64; 4] = [
+        EPOCH_MS,
+        EPOCH_MS + 10 * SECOND_MS,
+        EPOCH_MS + 20 * SECOND_MS,
+        EPOCH_MS + 3 * DAY_MS,
+    ];
     const REPLY_TEXT: &str = "on it";
     const INJECTED_TEXT: &str = "# Environment\n\ncwd: /tmp";
     const RESUMED_SUMMARY: &str = "main turn";
@@ -5320,6 +5358,34 @@ mod tests {
                 "groups={size} user_before={user_before:?} user_after={user_after:?} cards_before={cards_before:?} cards_after={cards_after:?}"
             );
         }
+    }
+
+    /// Items made at `ITEM_AT_MS`, the last days after the rest.
+    fn timed_items() -> Vec<HistoryItem> {
+        let msgs: Vec<Message> = ITEM_AT_MS
+            .iter()
+            .map(|_| Message::user(USER_TEXT.into()))
+            .collect();
+        let mut items = crate::history_items(&msgs);
+        for (item, at_ms) in items.iter_mut().zip(ITEM_AT_MS) {
+            let mut bytes = *CaudraId::generate().as_bytes();
+            bytes[..ID_TIMESTAMP_BYTES]
+                .copy_from_slice(&at_ms.to_be_bytes()[MILLIS_BYTES - ID_TIMESTAMP_BYTES..]);
+            item.id = CaudraId::from_bytes(bytes);
+        }
+        items
+    }
+
+    #[test_case(2, ITEM_AT_MS[1] + SECOND_MS => 2 ; "a_current_count_is_kept")]
+    #[test_case(2, ITEM_AT_MS[2] + 30 * SECOND_MS => 2 ; "a_count_a_few_items_late_is_kept")]
+    #[test_case(3, ITEM_AT_MS[2] + SECOND_MS => 3 ; "a_row_before_a_later_item_is_kept")]
+    #[test_case(1, ITEM_AT_MS[3] + SECOND_MS => 4 ; "a_count_from_a_shortened_transcript_is_placed_by_time")]
+    #[test_case(9, ITEM_AT_MS[3] + SECOND_MS => 9 ; "a_count_past_the_end_is_kept")]
+    fn log_rows_are_placed_by_count_unless_the_count_is_stale(
+        history_len: usize,
+        at_ms: u64,
+    ) -> usize {
+        log_row_position(&timed_items(), history_len, at_ms)
     }
 
     fn stored(feature: &str, summary: &str, anchor: StoredDecisionAnchor) -> StoredEngineDecision {
