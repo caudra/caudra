@@ -2,7 +2,10 @@ import { afterAll, afterEach, beforeAll, expect, jest, mock, spyOn, test } from 
 import { act } from "react"
 
 import { tabId, worktreeKey } from "@/center/model"
+import type { Repo } from "@/integrations/schema"
+import { CONNECTION, DESCRIPTOR, HOST, REPO, REQUEST } from "@/integrations/testing"
 import { SELF_NODE } from "@/lib/node"
+import type { AppStore } from "@/store"
 import { WorkbenchError } from "../../client"
 import type { CommitDetail, FetchRequest, GitGraph, GitRefs, GitStatus, GraphQuery, Tree } from "../../schema"
 import { GRAPH_VIEW } from "../file-view"
@@ -70,7 +73,7 @@ const REFS: GitRefs = {
   current: "main", upstream: UPSTREAM, remote_names: ["origin"], branch_states: BRANCH_STATES, fetched_at: null,
 }
 
-async function mount(children = WORKTREE_FILES, graph: GitGraph | ((query: GraphQuery) => GitGraph) = GRAPH, detail: CommitDetail = DETAIL, refs: Partial<GitRefs> = {}) {
+async function mount(children = WORKTREE_FILES, graph: GitGraph | ((query: GraphQuery) => GitGraph) = GRAPH, detail: CommitDetail = DETAIL, refs: Partial<GitRefs> = {}, worktree: object = {}, prepare?: (store: AppStore) => void) {
   const client = {
     refs: async () => ({ ...REFS, ...refs }),
     graph: mock(async (query: GraphQuery) => typeof graph === "function" ? graph(query) : graph),
@@ -86,7 +89,7 @@ async function mount(children = WORKTREE_FILES, graph: GitGraph | ((query: Graph
       return COMMAND
     }),
   }
-  return { client, ...await mountSourceControl(client, STATUS, children) }
+  return { client, ...await mountSourceControl(client, STATUS, children, worktree, prepare) }
 }
 
 const rows = () => [...document.querySelectorAll<HTMLElement>('[role="tree"][aria-label="Commit graph"] [role="treeitem"]')]
@@ -111,6 +114,23 @@ test("a branch the default branch has every commit of reads as merged into it", 
 
   const label = row("feature work").querySelector(FEATURE_LABEL)!
   expect(label.querySelector('[aria-label="Merged"]')).not.toBeNull()
+})
+
+test("an open change request shows after its head commit's labels and opens its tab, and a merged one at an unmerged branch reads as merged by it", async () => {
+  const merged = { ...REQUEST, number: 7, head_sha: "f1", state: "merged" as const }
+  const changeRequests = mock(async (_repo: Repo, query?: { state?: string }) => ({ items: query?.state === "open" ? [{ ...REQUEST, head_sha: "c2" }] : [merged], next_cursor: null }))
+  const unmerged = { branch_states: { ...BRANCH_STATES, branches: [{ ...BRANCH_STATES.branches[1]!, base: { state: "unmerged" as const, ahead: 1 } }] } }
+  const openCenterTab = mock((_tab: object, _options?: object) => {})
+  await mount(WORKTREE_FILES, GRAPH, DETAIL, unmerged, { remotes: [{ name: "origin", host: HOST, path: REPO }] }, store => {
+    store.setState({ integrations: { integrations: [DESCRIPTOR], connections: [CONNECTION] }, integrationsClient: { ...store.getState().integrationsClient, changeRequests }, refreshIntegrations: async () => {}, openCenterTab })
+  })
+  await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)))
+
+  expect(row(FEATURE_WORK).querySelector(`[title="${FEATURE}\nMerged by #${merged.number}"] [aria-label="Merged"]`)).not.toBeNull()
+  const pill = row(MERGE).querySelector<HTMLButtonElement>(`[aria-label="Open #${REQUEST.number}"]`)!
+  expect(pill.title).toBe(`${REQUEST.title}\n${HOST}/${REPO}`)
+  await act(async () => pill.click())
+  expect(openCenterTab.mock.calls).toEqual([[{ kind: "change-request", host: HOST, repo: REPO, number: REQUEST.number }, { focus: true }]])
 })
 
 test("a shallow history ends in a dashed lane and a notice that fetches more of it, or all of it", async () => {

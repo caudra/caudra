@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { useOpenChangeRequest } from "@/integrations/change-requests/open"
 import { copy } from "@/lib/clipboard"
 import { SHORT_HASH } from "../../model"
 import { onMiddleClick, openIntent, type OpenIntent } from "../../open"
@@ -24,14 +25,19 @@ import { Action, Chevron, ChevronSpace, FileName, Indent, ON_HOVER, StatusLetter
 import type { RemoteActions } from "../use-git"
 import { NOT_IN_WORKTREE } from "../working-tree"
 import { commitMessage, type CommitActions, type FileCommands, type RefActions } from "./actions"
-import { commitCount, labelTitle, refLabels, relativeTime, type Label, type Ref, type RefStates } from "./format"
+import { commitCount, isMerged, labelTitle, refLabels, relativeTime, requestName, requestTitle, type Label, type Ref, type RefStates } from "./format"
 import { paint, ROW_HEIGHT, type GraphPath, type RowGraph } from "./lanes"
+import type { GraphRequest } from "./requests"
 import type { GraphItem } from "./use-graph"
 
 const HOVER_DELAY = 500
 const VIEW_COMMIT = "View Commit"
 const CARD_ACTION = "inline-flex items-center gap-1 rounded px-1 hover:bg-accent"
 const DASH = "2 2"
+/** The room, in rem, a `Summary` leaves its row's badges: one label, a label and its count, and each change request. */
+const ONE_LABEL_ROOM = 2.75
+const LABELS_ROOM = 4.5
+const REQUEST_ROOM = 2.75
 export const GRAPH_ROW = "flex items-center gap-1.5 pr-2 text-[13px] [--graph-halo:var(--background)] hover:bg-accent hover:[--graph-halo:var(--accent)]"
 /** `GRAPH_ROW`'s `gap-1.5`, in pixels. */
 const GRAPH_ROW_GAP = 6
@@ -68,18 +74,33 @@ export function Badge({ reference, color, className, title = reference.name, mut
  * it stands against the default branch. */
 export function LabelBadge({ label, color, defaultBranch, className }: { label: Label; color: string; defaultBranch: string | null; className?: string }) {
   const { ref, twin, upstream, base } = label
-  return <Badge reference={ref} color={color} className={className} title={labelTitle(label, defaultBranch)} muted={base?.state === "merged"}>
+  const merged = isMerged(label)
+  return <Badge reference={ref} color={color} className={className} title={labelTitle(label, defaultBranch)} muted={merged}>
     {twin && <CloudIcon aria-label={twin.name} className="size-3 shrink-0" />}
     {!!upstream?.ahead && <span className="shrink-0 tabular-nums">↑{commitCount(upstream.ahead)}</span>}
     {!!upstream?.behind && <span className="shrink-0 tabular-nums">↓{commitCount(upstream.behind)}</span>}
-    {base?.state === "merged" && <CheckIcon aria-label="Merged" className="size-3 shrink-0" />}
+    {merged && <CheckIcon aria-label="Merged" className="size-3 shrink-0" />}
     {base?.state === "orphaned" && <UnlinkIcon aria-label="No common history" className="size-3 shrink-0" />}
   </Badge>
 }
 
-/** A commit's message, which leaves its ref badges only the room they need at their narrowest. */
-export function Summary({ labels, className, children }: { labels: readonly Label[]; className?: string; children: ReactNode }) {
-  return <span className={cn("min-w-0 shrink-0 truncate", labels.length === 0 ? "max-w-full" : labels.length > 1 ? "max-w-[calc(100%-4.5rem)]" : "max-w-[calc(100%-2.75rem)]", className)}>{children}</span>
+/** A commit's message, which leaves its ref badges and change requests only the room they need at their narrowest. */
+export function Summary({ labels, requests = 0, className, children }: { labels: readonly Label[]; requests?: number; className?: string; children: ReactNode }) {
+  const room = (labels.length === 0 ? 0 : labels.length > 1 ? LABELS_ROOM : ONE_LABEL_ROOM) + requests * REQUEST_ROOM
+  return <span className={cn("min-w-0 shrink-0 truncate", className)} style={{ maxWidth: `calc(100% - ${room}rem)` }}>{children}</span>
+}
+
+/** The open change requests whose head is a commit, each opening its tab. */
+export function RequestPills({ requests = [] }: { requests?: readonly GraphRequest[] }) {
+  const open = useOpenChangeRequest()
+  const stop = (event: SyntheticEvent) => event.stopPropagation()
+  return requests.map(found => {
+    const { repo, request } = found
+    const name = requestName(found)
+    return <button key={`${repo.host}/${repo.repo}${name}`} type="button" title={requestTitle(found)} aria-label={`Open ${name}`}
+      className="h-4 shrink-0 rounded-full border px-1.5 text-[11px] leading-[14px] tabular-nums hover:bg-accent" onDoubleClick={stop}
+      onClick={event => { stop(event); open({ host: repo.host, repo: repo.repo, number: request.number }) }}>{name}</button>
+  })
 }
 
 /** The first label and a count of the rest, which narrow before the `Summary`
@@ -174,7 +195,8 @@ export function inHoverCard(target: EventTarget | null): boolean {
  * a commit tab on a double-click. */
 export function CommitRow({ item: { row, commit }, graph, label, expanded, current, toggle, detail, loadDetail, actions, states, card, setCard }: CommitRowProps) {
   const color = paint(row.color)
-  const labels = commit ? refLabels(commit.refs, states) : []
+  const labels = commit ? refLabels(commit.refs, states, states.requests.merged.get(commit.id)) : []
+  const requests = commit ? states.requests.open.get(commit.id) : undefined
   const summary = commit?.summary ?? label
   const view = actions && ((intent?: OpenIntent) => { setCard?.(false); actions.view(intent) })
   const line = <div role="treeitem" aria-level={1} aria-expanded={expanded} aria-current={current || undefined} aria-label={summary} tabIndex={toggle ? 0 : -1} data-commit={commit?.id}
@@ -182,9 +204,10 @@ export function CommitRow({ item: { row, commit }, graph, label, expanded, curre
     onClick={toggle} onDoubleClick={event => view?.(openIntent(event, true))} onAuxClick={view && onMiddleClick(view)} onKeyDown={event => { if (toggle && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); toggle() } }}>
     <Lanes {...graph} />
     {commit ? <span className="flex min-w-0 flex-1 items-center gap-1.5">
-      <Summary labels={labels}>{summary}</Summary>
+      <Summary labels={labels} requests={requests?.length}>{summary}</Summary>
       <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{commit.author}</span>
       <RefBadges labels={labels} color={color} defaultBranch={states.defaultBranch} actions={actions} onMenu={() => setCard?.(false)} />
+      <RequestPills requests={requests} />
     </span> : <span className="min-w-0 flex-1 truncate text-muted-foreground italic">{summary}</span>}
   </div>
   if (!commit || !actions) return line

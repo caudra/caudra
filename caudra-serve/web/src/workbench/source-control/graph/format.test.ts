@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test"
 
+import { REQUEST } from "@/integrations/testing"
 import {
-  baseText, commitCount, fetchedText, labelTitle, MAX_DIVERGENCE, NO_REF_STATES, refLabels, refStates, relativeTime, splitRemoteBranch,
+  baseText, commitCount, fetchedText, isMerged, labelTitle, requestTitle, MAX_DIVERGENCE, NO_REF_STATES, refLabels, refStates, relativeTime, splitRemoteBranch,
   type BaseState, type BranchState, type Label, type Ref, type RefStates,
 } from "./format"
+import type { GraphRequest } from "./requests"
 
 const NOW_MS = 1_700_000_000_000
 const NOW = NOW_MS / 1000
@@ -60,7 +62,20 @@ test.each<[string, Ref[], RefStates, string[]]>([
 test("a label carries its branch's upstream and base", () => {
   const upstream = { name: "origin/topic", ahead: 2, behind: 1 }
   const [label] = refLabels([branch("topic")], states(null, [{ name: "topic", upstream, base: UNMERGED }]))
-  expect(label).toEqual({ ref: branch("topic"), twin: null, upstream, base: UNMERGED })
+  expect(label).toEqual({ ref: branch("topic"), twin: null, upstream, base: UNMERGED, mergedBy: null })
+})
+
+const SQUASHED: GraphRequest = {
+  repo: { host: "github.com", repo: "team/app", sigil: "#" },
+  request: { ...REQUEST, number: 123, state: "merged", draft: true },
+}
+
+test("a merged request at an unmerged branch's tip marks it merged by that request, and leaves a merged branch alone", () => {
+  const [unmerged, merged] = refLabels([branch("squashed"), branch("done")], states(null, [{ name: "squashed", base: UNMERGED }, { name: "done", base: MERGED }]), SQUASHED)
+  expect([unmerged!.mergedBy, merged!.mergedBy]).toEqual([SQUASHED, null])
+  expect([unmerged, merged].map(label => isMerged(label!))).toEqual([true, true])
+  expect(labelTitle(unmerged!, "main")).toBe("squashed\nMerged by #123")
+  expect(requestTitle(SQUASHED)).toBe(`${REQUEST.title}\nDraft\ngithub.com/team/app`)
 })
 
 test("a remote branch carries its base, and a tag none", () => {
@@ -85,7 +100,7 @@ test.each<[BaseState, string]>([
 })
 
 test("a label's title names its refs, then its divergence, then its base", () => {
-  const label: Label = { ref: branch("topic"), twin: remote("origin/topic"), upstream: { name: "origin/topic", ahead: 0, behind: 0 }, base: MERGED }
+  const label: Label = { ref: branch("topic"), twin: remote("origin/topic"), upstream: { name: "origin/topic", ahead: 0, behind: 0 }, base: MERGED, mergedBy: null }
   expect(labelTitle(label, "main")).toBe("topic and origin/topic\nMerged into main")
   expect(labelTitle({ ...label, twin: null, upstream: { name: "origin/topic", ahead: 2, behind: MAX_DIVERGENCE + 1 } }, null))
     .toBe(`topic\n2 ahead of, ${MAX_DIVERGENCE}+ behind origin/topic`)

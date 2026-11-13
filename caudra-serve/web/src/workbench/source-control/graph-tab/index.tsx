@@ -28,6 +28,7 @@ import { changesetOf, commitActions, fileCommands } from "../graph/actions"
 import { refStates } from "../graph/format"
 import { ROW_HEIGHT } from "../graph/lanes"
 import { ShallowNotice } from "../graph/row"
+import { useGraphRequests } from "../graph/requests"
 import { ALL_SOURCE, useGraphSource } from "../graph/graph-source"
 import { SourceMenu, sourceLabel } from "../graph/source-menu"
 import { itemGraph, OVERSCAN, useGraph, useSeek, type GraphItem } from "../graph/use-graph"
@@ -55,7 +56,8 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const smallScreen = useSmallScreen()
   const git = useGitRunner(hosted)
   const refs = useRefs(client, workbench.batch, git.generation)
-  const states = useMemo(() => refStates(refs), [refs])
+  const requests = useGraphRequests(worktree, workbench.batch.moved)
+  const states = useMemo(() => refStates(refs, requests), [refs, requests])
   const [source, setSource] = useGraphSource(worktreeRef, refs)
   const graph = useGraph(client, source, `${workbench.batch.moved}:${git.generation}`)
   const graphs = useMemo(() => graph.items.map(itemGraph), [graph.items])

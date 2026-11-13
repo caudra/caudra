@@ -1,4 +1,5 @@
 import type { GitGraph, GitRefs } from "../../schema"
+import { NO_GRAPH_REQUESTS, type GraphRequest, type GraphRequests } from "./requests"
 
 export type Ref = GitGraph["commits"][number]["refs"][number]
 
@@ -32,26 +33,29 @@ const DETACHED_HEAD = "HEAD"
 export type BranchState = GitRefs["branch_states"]["branches"][number]
 export type BaseState = NonNullable<BranchState["base"]>
 
-/** What the labels of a commit's refs read from the repository's refs. */
-export type RefStates = { current: string | null; defaultBranch: string | null; branches: ReadonlyMap<string, BranchState> }
+/** What the labels of a commit's refs read from the repository's refs, and
+ * the change requests of its remotes. */
+export type RefStates = { current: string | null; defaultBranch: string | null; branches: ReadonlyMap<string, BranchState>; requests: GraphRequests }
 
-export const NO_REF_STATES: RefStates = { current: null, defaultBranch: null, branches: new Map() }
+export const NO_REF_STATES: RefStates = { current: null, defaultBranch: null, branches: new Map(), requests: NO_GRAPH_REQUESTS }
 
-export function refStates(refs: Pick<GitRefs, "current" | "branch_states"> | null): RefStates {
-  if (!refs) return NO_REF_STATES
+export function refStates(refs: Pick<GitRefs, "current" | "branch_states"> | null, requests = NO_GRAPH_REQUESTS): RefStates {
+  if (!refs) return { ...NO_REF_STATES, requests }
   const { default: defaultBranch, branches } = refs.branch_states
-  return { current: refs.current, defaultBranch: defaultBranch?.name ?? null, branches: new Map(branches.map(state => [state.name, state])) }
+  return { current: refs.current, defaultBranch: defaultBranch?.name ?? null, branches: new Map(branches.map(state => [state.name, state])), requests }
 }
 
 /** One badge: a ref, the upstream on the same commit that it stands for
- * too, and how the branch stands against its upstream and the default branch. */
-export type Label = { ref: Ref; twin: Ref | null; upstream: BranchState["upstream"]; base: BaseState | null }
+ * too, how the branch stands against its upstream and the default branch,
+ * and the merged change request that took its commits in by squash or rebase. */
+export type Label = { ref: Ref; twin: Ref | null; upstream: BranchState["upstream"]; base: BaseState | null; mergedBy: GraphRequest | null }
 
 /** The badges of a commit's refs, the checked-out branch first, then the
  * branch it tracks, then branches, remote branches and tags. A branch and
  * its upstream on the same commit share one badge, and a detached `HEAD`
- * gets none of its own. */
-export function refLabels(refs: readonly Ref[], states: RefStates): Label[] {
+ * gets none of its own. A branch the default branch lacks commits of reads
+ * as merged all the same when `merged`, a merged request, had the same head. */
+export function refLabels(refs: readonly Ref[], states: RefStates, merged?: GraphRequest): Label[] {
   const named = refs.filter(ref => ref.kind !== "head" || ref.name !== DETACHED_HEAD)
   const remotes = new Map(named.filter(ref => ref.kind === "remote").map(ref => [ref.name, ref]))
   const twinOf = (ref: Ref) => {
@@ -65,7 +69,8 @@ export function refLabels(refs: readonly Ref[], states: RefStates): Label[] {
     .filter(ref => ref.kind !== "remote" || !twins.has(ref.name))
     .map(ref => {
       const state = ref.kind === "tag" ? undefined : states.branches.get(ref.name)
-      return { ref, twin: twinOf(ref), upstream: state?.upstream ?? null, base: state?.base ?? null }
+      const base = state?.base ?? null
+      return { ref, twin: twinOf(ref), upstream: state?.upstream ?? null, base, mergedBy: base?.state === "unmerged" ? merged ?? null : null }
     })
     .sort((a, b) => rank(a) - rank(b))
 }
@@ -94,10 +99,24 @@ export function baseText(base: BaseState, defaultBranch: string): string {
   }
 }
 
+/** A change request as its service writes it, such as "#123". */
+export function requestName({ repo, request }: GraphRequest): string {
+  return `${repo.sigil}${request.number}`
+}
+
+/** A change request's tooltip: its title, whether it is a draft, and its repository. */
+export function requestTitle({ repo, request }: GraphRequest): string {
+  return [request.title, ...request.draft ? ["Draft"] : [], `${repo.host}/${repo.repo}`].join("\n")
+}
+
+/** Whether a label's branch has every commit in the default branch, or a merged request took them in. */
+export const isMerged = ({ base, mergedBy }: Label) => base?.state === "merged" || mergedBy !== null
+
 /** A label's tooltip: its refs, then how it stands against its upstream and the default branch. */
-export function labelTitle({ ref, twin, upstream, base }: Label, defaultBranch: string | null): string {
+export function labelTitle({ ref, twin, upstream, base, mergedBy }: Label, defaultBranch: string | null): string {
   const lines = [twin ? `${ref.name} and ${twin.name}` : ref.name]
   if (upstream && (upstream.ahead || upstream.behind)) lines.push(`${commitCount(upstream.ahead)} ahead of, ${commitCount(upstream.behind)} behind ${upstream.name}`)
-  if (base && defaultBranch) lines.push(baseText(base, defaultBranch))
+  if (mergedBy) lines.push(`Merged by ${requestName(mergedBy)}`)
+  else if (base && defaultBranch) lines.push(baseText(base, defaultBranch))
   return lines.join("\n")
 }
