@@ -146,7 +146,7 @@ pub(crate) struct AgentHandles {
     shares: SessionShares,
     /// The controller the tab holds the session's next turn as, until the app is ready for it.
     turn_gate: CaudraId,
-    runtimes: SessionRuntimes,
+    pub(crate) runtimes: SessionRuntimes,
     pub(crate) agent_rx: NativeSubscription,
     /// Whether the session may cut the tab's events at their ceiling, for the tab to reload
     /// from the session. On for a remote tab, whose copy reloads from the host's snapshot.
@@ -2733,10 +2733,10 @@ mod tests {
     #[test_case(true; "plan_with_pending_build")]
     fn first_binding_seeds_execution_mode_and_rebinding_preserves_live_mode(planning: bool) {
         let (mut app, tab) = stub_tab();
-        let handles = open_elsewhere(&tab, &app, &[]);
         app.state.mode = if planning { Mode::Build } else { Mode::Plan };
         app.state.applied_mode = if planning { Mode::Plan } else { Mode::Build };
         app.state.plan = PlanState::Drafting(PLAN_PATH.into());
+        let handles = open_elsewhere(&tab, &app, &[]);
         let restored_mode = if planning {
             AgentMode::Plan(PLAN_PATH.into())
         } else {
@@ -3305,7 +3305,7 @@ mod tests {
             provider: Arc::new(StubProvider(Some(requests))),
             home: None,
         }));
-        let workflow = handles.workflow_handle().unwrap();
+        let workflow = tab.runtime_workflow(&handles).unwrap();
         let response = smol::block_on(workflow.request(WorkflowRequest::Start(LaunchRequest {
             name: REVIEW_WORKFLOW.into(),
             args: serde_json::json!({"scope": PROBE_TEXT}),
@@ -3318,7 +3318,7 @@ mod tests {
             .expect(ROUTE_REQUEST_MISSING);
 
         app.enter_plan();
-        let entered = smol::block_on(handles.runtimes.enter_plan());
+        let entered = smol::block_on(tab.session_runtimes(&handles).enter_plan());
 
         assert_eq!((entered, app.state.mode), (Ok(()), Mode::Plan));
         assert_eq!(workflow.active_count(), 1, "{PLAN_KEEPS_WORK}");

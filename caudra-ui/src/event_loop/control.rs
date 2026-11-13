@@ -1821,7 +1821,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[cfg(unix)]
-    use caudra_acp::native::VACATE_WORKTREE;
+    use caudra_acp::native::{PLAN_NOT_ON_HOST, VACATE_WORKTREE};
     #[cfg(unix)]
     use caudra_agent::agent::aside::AsideChange;
     use caudra_agent::background::{BackgroundTasks, MAX_REQUEST_BYTES};
@@ -4883,6 +4883,67 @@ mod tests {
         runtime.handles.cancel();
     }
 
+    /// R-6ADOPT: a mode the tab switches to while its session is settled is put in force
+    /// wherever the session runs, with no prompt, and the session reads settled again.
+    #[cfg(unix)]
+    #[test_case(false ; "in_place")]
+    #[test_case(true ; "joined")]
+    fn a_settled_switch_is_put_in_force_wherever_the_session_runs(joined: bool) {
+        const SWITCH_NOT_IN_FORCE: &str =
+            "a settled session must put the tab's switch in force and settle again";
+        const SWITCH_RAN: &str = "putting a switch in force must start no run";
+        let (mut runtime, ctx) = hosted_runtime(joined);
+        runtime.app.state.mode = Mode::Build;
+        runtime.app.state.applied_mode = Mode::Build;
+        runtime.app.state.plan = PlanState::None;
+        runtime.open_session(&ctx).unwrap();
+        let run = runtime.app.run_id;
+
+        runtime.app.select_mode(Mode::Plan);
+        runtime.commit_selection();
+        runtime.request_settled_adoption();
+
+        let deadline = Instant::now() + REPLY_DEADLINE;
+        while runtime.app.state.applied_mode != Mode::Plan || !runtime.quiescent() {
+            assert!(Instant::now() < deadline, "{SWITCH_NOT_IN_FORCE}");
+            smol::block_on(runtime.app.land_answers());
+            let _ = runtime.sync_adopted_selection();
+            runtime.request_settled_adoption();
+            thread::yield_now();
+        }
+        assert_eq!(runtime.app.run_id, run, "{SWITCH_RAN}");
+        runtime.handles.cancel();
+    }
+
+    /// R-6PLANHOST: a joined tab's session plans only in a plan file its host reads, so a pick
+    /// of a plan file elsewhere is refused with why, and the tab keeps the mode it had.
+    #[cfg(unix)]
+    #[test]
+    fn a_joined_tabs_pick_of_a_plan_off_its_host_is_refused() {
+        const OFF_HOST_PLAN: &str = "/elsewhere.md";
+        let (mut runtime, ctx) = hosted_runtime(true);
+        runtime.app.state.mode = Mode::Build;
+        runtime.app.state.applied_mode = Mode::Build;
+        runtime.open_session(&ctx).unwrap();
+        runtime.app.state.plan = PlanState::Ready(OFF_HOST_PLAN.into());
+
+        runtime.app.select_mode(Mode::Plan);
+        runtime.commit_selection();
+        smol::block_on(runtime.app.land_answers());
+
+        assert_eq!(runtime.app.state.mode, Mode::Build);
+        assert!(
+            runtime
+                .app
+                .status_bar
+                .flash_text()
+                .is_some_and(|flash| flash.ends_with(PLAN_NOT_ON_HOST)),
+            "{:?}",
+            runtime.app.status_bar.flash_text()
+        );
+        runtime.handles.cancel();
+    }
+
     /// R-6TAKEOVER: a take-over moves a session that runs here to the server that asked. A
     /// joined tab's session already runs on its host, so the take-over is refused with why, and
     /// the tab stays open.
@@ -6244,6 +6305,9 @@ mod tests {
             let mode = if planning { Mode::Plan } else { Mode::Build };
             runtime.app.select_mode(mode);
             runtime.commit_selection();
+            if !runtime.app.runtime_in_process {
+                smol::block_on(runtime.app.land_answers());
+            }
         }
 
         /// A hub's prompt to a tab runs in the mode the tab had selected when it published its
@@ -9021,6 +9085,8 @@ mod tests {
     /// queues one, where the composer's asks a person to choose.
     #[test]
     fn a_controller_plan_prompt_queues_without_a_choice() {
+        const CONTROLLER_PROMPT_UNLISTED: &str =
+            "a controller's queued prompt must reach the queue";
         let (mut runtime, ctx, _script) = running_runtime();
         runtime
             .control(
@@ -9041,6 +9107,11 @@ mod tests {
 
         assert!(matches!(outcome, QueueOutcome::Queued(_)), "{outcome:?}");
         assert!(!runtime.app.plan_choice_pending());
+        follow_until(
+            &mut runtime,
+            |runtime| !runtime.app.queue.pending_prompts().is_empty(),
+            CONTROLLER_PROMPT_UNLISTED,
+        );
         let prompts = runtime.app.queue.pending_prompts();
         assert_eq!(prompts.len(), 1);
         assert_eq!(prompts[0].admission, PromptAdmission::Queue);

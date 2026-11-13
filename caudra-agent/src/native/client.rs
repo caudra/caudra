@@ -518,6 +518,8 @@ async fn read_transcript(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use caudra_providers::{HistoryItem, Message, expand_message};
     use futures_lite::future;
     use test_case::test_case;
@@ -555,6 +557,9 @@ mod tests {
     const HELD_REPORTS: u64 = 2;
     const REPORT_REPEATED: &str = "a copy must hand the tab each report after its snapshot once";
     const LATCH_UNCOPIED: &str = "a copy must refuse runs as the host's stop latch does";
+    const RUN_MODE_UNCOPIED: &str = "a copy must execute in the mode its host's run started in";
+    const ADOPTION_UNCOPIED: &str =
+        "a copy must put in force what its host adopted, and read settled after";
 
     struct Host {
         history: SharedHistory,
@@ -768,6 +773,60 @@ mod tests {
 
         assert!(latched, "{LATCH_UNCOPIED}");
         assert_eq!(taken, [false, true, false], "{REPORT_REPEATED}");
+    }
+
+    #[test]
+    fn a_run_start_moves_the_copy_to_the_mode_the_run_executes_in() {
+        let session = Session::new(false);
+        let mut copy = session.open().unwrap();
+        copy.report(WireTabReportFrame {
+            sequence: HELD_REPORTS + 1,
+            report: WireTabReport::RunStarted(WireRunStarted {
+                run_id: RUN,
+                running_for: Duration::ZERO,
+                automatic: false,
+                started_by: None,
+                closes_interruption: false,
+                task_event_ids: Vec::new(),
+                workflow_events: Vec::new(),
+                automation_events: Vec::new(),
+                mode: Some(WireSelectedMode::Build),
+            }),
+        });
+        assert_eq!(
+            copy.shares().execution_mode.load().project(),
+            WireSelectedMode::Build,
+            "{RUN_MODE_UNCOPIED}"
+        );
+    }
+
+    #[test]
+    fn an_adoption_moves_the_copy_to_what_its_host_put_in_force_and_settles_it() {
+        let session = Session::new(false);
+        let mut copy = session.open().unwrap();
+        let queue = copy.copied.queue.shown().sender().clone();
+        queue.await_host_adoption();
+
+        copy.report(WireTabReportFrame {
+            sequence: HELD_REPORTS + 1,
+            report: WireTabReport::Adopted(WireAdopted {
+                mode: WireSelectedMode::Build,
+                model: WireModelRoute {
+                    model: SHOWN_MODEL.into(),
+                    home: None,
+                },
+            }),
+        });
+
+        assert_eq!(
+            (
+                copy.shares().execution_mode.load().project(),
+                copy.shares().effective_model_slot.load().model.spec(),
+                queue.adoption_pending(),
+            ),
+            (WireSelectedMode::Build, SHOWN_MODEL.to_owned(), false),
+            "{ADOPTION_UNCOPIED}"
+        );
     }
 
     #[test]

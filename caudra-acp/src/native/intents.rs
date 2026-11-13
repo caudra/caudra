@@ -355,18 +355,34 @@ impl HostIntents for NodeIntents {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
+    use std::fs::Permissions;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     use caudra_agent::mentions::{Mention, MentionTarget};
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{DOCUMENT_NOT_HELD, LOCAL_ON_REMOTE, NOT_ON_HOST, document, reached};
+    use caudra_agent::tools::native::plan::PlanTarget;
+    use caudra_storage::StateDir;
+    use caudra_storage::plans::new_plan_path;
+    use caudra_workspace::PlanRef;
+
+    use super::{
+        DOCUMENT_NOT_HELD, LOCAL_ON_REMOTE, NOT_ON_HOST, PLAN_NOT_ON_HOST, document, hosted_plan,
+        reached,
+    };
     use crate::native::rpc::WireDocument;
 
     const HELD: &str = "held.rs";
     const MISSING: &str = "missing.rs";
     const DOCUMENT_URL: &str = "media://brief.pdf";
     const DOCUMENT_BYTES: &str = "JVBERi0xLjQ=";
+    const PLAN_FILE: &str = "plan.md";
+    const ELSEWHERE: &str = "/elsewhere/plan.md";
+    const PLAN_REFERENCE: &str = "plan-test";
+    const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
 
     fn mention(path: &str) -> Mention {
         Mention {
@@ -414,5 +430,36 @@ mod tests {
         });
 
         assert_eq!(held.map(|held| held.data.unwrap().to_string()), expected);
+    }
+
+    /// A plan resolves on the host as the plan tool resolves the session's own: one of the
+    /// project's plans in the host's state, a file inside the session's working directory, or a
+    /// plan kept by reference. A file anywhere else is refused by its path.
+    #[cfg(unix)]
+    #[test]
+    fn a_plan_resolves_only_where_the_session_reads_plans() {
+        let (cwd, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        fs::set_permissions(state.path(), Permissions::from_mode(PRIVATE_DIRECTORY_MODE)).unwrap();
+        let state = StateDir::from_path(state.path().into());
+        let owned = new_plan_path(&state, cwd.path()).unwrap();
+        let inside = cwd.path().join(PLAN_FILE);
+        let reference = PlanTarget::Remote(PlanRef::new(PLAN_REFERENCE).unwrap());
+
+        let resolved = [
+            hosted_plan(PlanTarget::Local(owned.clone()), cwd.path(), &state),
+            hosted_plan(PlanTarget::Local(inside.clone()), cwd.path(), &state),
+            hosted_plan(PlanTarget::Local(ELSEWHERE.into()), cwd.path(), &state),
+            hosted_plan(reference.clone(), cwd.path(), &state),
+        ];
+
+        assert_eq!(
+            resolved,
+            [
+                Ok(PlanTarget::Local(owned)),
+                Ok(PlanTarget::Local(inside)),
+                Err(format!("{ELSEWHERE} {PLAN_NOT_ON_HOST}")),
+                Ok(reference),
+            ]
+        );
     }
 }

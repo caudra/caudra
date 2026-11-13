@@ -27,6 +27,7 @@ use super::{
     App, Msg, PendingInput, Status, cancel_app, chord, click_at, click_status, kb, open_question,
     press_chord, rendered, rendered_wide, screen_hit, test_app, type_and_submit,
 };
+use crate::AppSession;
 use crate::app::automation::{
     ARMED_PREFIX, ARMS_ONCE_SAVED, AutomationLink, DISARMED_PREFIX, FAILED_AT_LINE, INSPECTOR_HINT,
     InputWait,
@@ -82,9 +83,16 @@ pub(crate) struct LinkedAutomations {
 }
 
 impl LinkedAutomations {
-    /// The session's record goes first: arming waits on it.
+    /// The session's record goes first: arming waits on it. A joined tab keeps no record of its
+    /// host's session, so one its host has not stored yet is stored as the host's opener would.
     fn new(app: &mut App, fixture: AutomationFixture, launch: &[&str]) -> Self {
-        app.save_answered().recv().unwrap().unwrap();
+        if app.runtime_in_process {
+            app.save_answered().recv().unwrap().unwrap();
+        } else if AppSession::load(app.state.session.id, &app.storage).is_err() {
+            app.storage_writer
+                .save_sync(Arc::clone(&app.state.session))
+                .unwrap();
+        }
         Self::spawn(app, fixture, launch)
     }
 

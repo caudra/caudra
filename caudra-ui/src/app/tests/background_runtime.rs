@@ -11,6 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use caudra_agent::background::{BackgroundTasks, ShellJobMetadata};
+use caudra_agent::context::{ContextKey, ContextSnapshot};
 use caudra_agent::headless::PickHold;
 use caudra_agent::native::{QueueAsk, RemoteTasks, WireTaskSections};
 use caudra_agent::restart::NUDGE_OPEN;
@@ -21,6 +22,7 @@ use caudra_agent::session::control::{
     SessionCommand, SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt,
     TaskGuideState, TaskOperation, TaskTarget, WorkflowControl, WorkflowFuture,
 };
+use caudra_agent::session::query::SessionQuery;
 use caudra_agent::session::transition::Swap;
 use caudra_agent::session::{BacklogLimits, NativeSubscription, SessionEvent, SessionStateChange};
 use caudra_agent::tools::native::plan::PlanTarget;
@@ -28,8 +30,8 @@ use caudra_agent::tools::native::task::configure_background;
 use caudra_agent::types::{AutopilotEvent, BACKGROUND_EVENT_RUN_ID, HOST_EVENT_RUN_ID};
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
-    AgentConfig, AgentEvent, DoneReason, Envelope, GoalHandle, PromptAdmission, QueueItemId,
-    SessionMailbox, SubagentHistoryStore, SubagentInfo, TaskCard, TaskProvenance,
+    AgentConfig, AgentEvent, AgentInput, DoneReason, Envelope, GoalHandle, PromptAdmission,
+    QueueItemId, SessionMailbox, SubagentHistoryStore, SubagentInfo, TaskCard, TaskProvenance,
 };
 use caudra_agent::{BatchToolStatus, SubagentActivity, ToolDoneEvent, ToolOutput};
 use caudra_automation::event::StartedBy;
@@ -44,15 +46,16 @@ use caudra_providers::{
     ThinkingConfig, ThinkingSupport, TokenUsage, project_messages,
 };
 use caudra_storage::id::CaudraId;
-use caudra_storage::now_epoch;
 use caudra_storage::sessions::{
     PermissionMode, StoredActiveGoal, StoredGoalVerdict, StoredGoalWait, StoredMode, StoredOpenRun,
     StoredQueuedPrompt, StoredTokenUsage,
 };
 use caudra_storage::usage_ledger::LedgerPurpose;
+use caudra_storage::{StateDir, now_epoch};
 use caudra_workflow::{LaunchRequest, RunStatus, WorkflowEvent, WorkflowRequest, WorkflowResponse};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use test_case::test_case;
 
 use super::{
@@ -272,6 +275,7 @@ fn live_app_configured(
         EventHandle::disconnected_for_test(),
     );
     app.state.mode = super::Mode::Build;
+    app.state.applied_mode = super::Mode::Build;
     app.permissions.set_session_mode(Some(PermissionMode::Yolo));
     app.storage_writer
         .save_sync(Arc::clone(&app.state.session))
@@ -551,6 +555,15 @@ async fn bounded(test: impl Future<Output = ()>) {
         panic!("background TUI test did not reach its event barrier");
     })
     .await;
+}
+
+/// Whether the tab showing `app` executes in plan as `planning` says, once its copy heard the run
+/// its host started.
+async fn executes_in(app: &App, handles: &AgentHandles, planning: bool) -> bool {
+    copy_holds(app.runtime_in_process, || {
+        handles.execution_mode.load().is_planning() == planning
+    })
+    .await
 }
 
 /// Whether what the tab reads of its session's state comes to hold `reached`: at once when
@@ -1927,6 +1940,67 @@ fn the_runtime_queues_a_controller_prompt_while_the_tab_waits_on_a_plan_choice()
     }));
 }
 
+const PLAN_UNOPENED: &str = "a session left in plan must open executing in plan";
+const BUILD_UNFOLLOWED: &str = "the tab must execute in the mode the session's run started in";
+const PLAN_PROMPT_UNASKED: &str =
+    "a plan prompt while the session builds must ask how it runs, wherever the session runs";
+
+#[test]
+fn a_plan_prompt_asks_how_it_runs_once_the_session_left_plan_for_a_build_run() {
+    smol::block_on(bounded(async {
+        let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, plan_mode);
+        assert!(app.execution_agent_mode().is_planning(), "{PLAN_UNOPENED}");
+        pick_mode(&mut app, super::Mode::Build).await;
+        submit(&mut app, &handles, PARENT);
+        let _request = requests.recv_async().await.unwrap();
+        assert!(
+            copy_holds(app.runtime_in_process, || !app
+                .execution_agent_mode()
+                .is_planning())
+            .await,
+            "{BUILD_UNFOLLOWED}"
+        );
+
+        app.enter_plan();
+        let outcome = app.submit_prompt(message(CHILD));
+
+        assert!(
+            matches!(outcome, SubmitOutcome::NeedsModeDecision(_)),
+            "{PLAN_PROMPT_UNASKED}"
+        );
+    }));
+}
+
+const STATE_DIR_MODE: u32 = 0o700;
+const ENTERED_PLAN_UNRUN: &str =
+    "a tab entering Plan must prompt in no plan its session cannot read";
+
+/// R-6PLANHOST: a joined tab entering Plan allocates no plan of its own, which would sit on the
+/// tab's machine where its host cannot read it, so its next prompt runs rather than being
+/// refused. Its host plans where it reads plans.
+#[test]
+fn a_tab_entering_plan_prompts_in_no_plan_its_session_cannot_read() {
+    smol::block_on(bounded(async {
+        let (mut app, handles, _history, requests, _tab) = live_app(false);
+        let tab_machine = TempDir::new().unwrap();
+        if !app.runtime_in_process {
+            fs::set_permissions(tab_machine.path(), Permissions::from_mode(STATE_DIR_MODE))
+                .unwrap();
+            app.storage = StateDir::from_path(tab_machine.path().into());
+        }
+
+        app.enter_plan();
+        submit(&mut app, &handles, PARENT);
+
+        let ran = futures_lite::future::or(async { requests.recv_async().await.is_ok() }, async {
+            smol::Timer::after(COPIED_WITHIN).await;
+            false
+        })
+        .await;
+        assert!(ran, "{ENTERED_PLAN_UNRUN}");
+    }));
+}
+
 /// Submits `text` to the tab's runtime as another controller does.
 async fn controller_prompt(app: &App, text: &str) -> QueueOutcome {
     let (reply, answer) = ControlReply::channel();
@@ -1970,6 +2044,29 @@ async fn adopted(handles: &AgentHandles) {
     }
 }
 
+/// Has whoever runs the session adopt `selection` once it settled, as the tab's loop asks it.
+fn request_adoption(app: &mut App, handles: &AgentHandles, selection: AgentInput) {
+    let queue = handles.queue.sender();
+    if app.runtime_in_process {
+        queue.request_adoption(selection);
+    } else {
+        app.adopt_on_host(queue.clone());
+    }
+}
+
+/// The context of the session's main chat as the tab shows it, once the host's answer describes
+/// the mode and model in force.
+async fn shown_main_context(app: &mut App) -> Arc<ContextSnapshot> {
+    loop {
+        app.follow_session(SessionQuery::Context(ContextKey::Main));
+        app.land_answers().await;
+        if let Some(snapshot) = app.main_context_snapshot() {
+            return snapshot;
+        }
+        futures_lite::future::yield_now().await;
+    }
+}
+
 #[test]
 fn a_settled_toggle_is_adopted_without_a_request() {
     smol::block_on(bounded(async {
@@ -1978,8 +2075,9 @@ fn a_settled_toggle_is_adopted_without_a_request() {
         app.toggle_mode();
         let selection = app.unapplied_selection().expect("the toggle is pending");
 
-        handles.queue.sender().request_adoption(selection);
+        request_adoption(&mut app, &handles, selection);
         adopted(&handles).await;
+        app.land_answers().await;
         app.sync_execution_mode();
 
         assert!(handles.execution_mode.load().is_planning());
@@ -1988,11 +2086,14 @@ fn a_settled_toggle_is_adopted_without_a_request() {
             app.unapplied_selection().is_none(),
             "{ADOPTION_LEFT_PENDING}"
         );
-        let snapshot = app
-            .context_store
-            .as_ref()
-            .and_then(|store| store.latest(&caudra_agent::context::ContextKey::Main))
-            .expect("adoption publishes the prepared context");
+        let snapshot = if app.runtime_in_process {
+            app.context_store
+                .as_ref()
+                .and_then(|store| store.latest(&caudra_agent::context::ContextKey::Main))
+                .expect("adoption publishes the prepared context")
+        } else {
+            shown_main_context(&mut app).await
+        };
         assert!(snapshot.mode.is_planning());
         assert_eq!(
             snapshot.model.spec,
@@ -2709,8 +2810,10 @@ fn draft_plan(app: &mut App) {
     app.state.plan = PlanState::Drafting(path);
 }
 
+/// Drafts `app`'s plan in a session that records plan mode, as one the person left in plan.
 fn plan_mode(app: &mut App) {
     draft_plan(app);
+    app.state.session_mut().meta.mode = Some(StoredMode::Plan);
     app.state.mode = super::Mode::Plan;
     app.state.applied_mode = super::Mode::Plan;
 }
@@ -2742,7 +2845,7 @@ fn a_goal_set_while_busy_kicks_off_once_in_the_tabs_mode(planning: bool) {
         finish(&mut app, &handles, prompted).await;
 
         let kickoff = requests.recv_async().await.unwrap();
-        let drafted_planning = handles.execution_mode.load().is_planning();
+        let drafted_planning = executes_in(&app, &handles, planning).await;
         let preamble = caudra_agent::goal_kickoff_message(GOAL_CONDITION);
         let read = (
             mentions(&kickoff, GOAL_CONDITION),
@@ -2752,7 +2855,7 @@ fn a_goal_set_while_busy_kicks_off_once_in_the_tabs_mode(planning: bool) {
         let plan_read = mentions(&kickoff, PLAN_TEXT);
         answer(&mut app, &handles, kickoff, WOKEN).await;
 
-        assert_eq!(drafted_planning, planning, "{KICKOFF_MODE_LOST}");
+        assert!(drafted_planning, "{KICKOFF_MODE_LOST}");
         assert!(plan_read, "{KICKOFF_MODE_LOST}");
         assert_eq!(read, (true, true), "{GOAL_KICKS_OFF_ONCE}");
         assert!(!app.state.goal.kickoff_pending(), "{GOAL_KICKS_OFF_ONCE}");
@@ -2844,8 +2947,9 @@ const REMOTE_PICK_MOVED_PLAN: &str =
 const OPENED_PLAN_UNREAD: &str =
     "a run nobody prompted in a reopened tab reads the plan the tab opened on";
 
-/// Owes the session's goal a check-in: a goal whose wait is over, as a reopened tab finds it.
-fn owe_a_checkin(app: &App) {
+/// Owes the goal of the session `app` shows a check-in: a goal whose wait is over, as a
+/// reopened tab finds it, in whoever runs the session.
+fn owe_a_checkin(app: &App, tab: &Tab) {
     let mut meta = app.state.session.meta.clone();
     meta.active_goal = Some(Box::new(StoredActiveGoal {
         goal: 1,
@@ -2862,27 +2966,46 @@ fn owe_a_checkin(app: &App) {
         }),
         kickoff_pending: false,
     }));
-    app.state.goal.adopt(&GoalHandle::from_meta(&meta));
+    tab.runtime_goal(app).adopt(&GoalHandle::from_meta(&meta));
 }
 
-/// Hands the tab's plan to a session of its own, as a Clear-and-Implement does, and puts the
-/// pick that leaves the tab in force.
-async fn hand_off_plan(app: &mut App) {
-    app.consume_plan();
+/// Puts the mode pick the tab holds in force, as its loop commits it before what it sends next.
+async fn commit_mode_pick(app: &mut App) {
     app.commit_mode_pick();
     for landing in app.take_pending_answers() {
         landing.await(app);
     }
 }
 
+/// Hands the tab's plan to a session of its own, as a Clear-and-Implement does, and puts the
+/// pick that leaves the tab in force.
+async fn hand_off_plan(app: &mut App) {
+    app.consume_plan();
+    commit_mode_pick(app).await;
+}
+
+/// Picks `mode` as the person does, and puts the pick in force.
+async fn pick_mode(app: &mut App, mode: super::Mode) {
+    app.select_mode(mode);
+    commit_mode_pick(app).await;
+}
+
+/// Enters plan as the person does, in a plan the tab allocates, and puts the pick in force.
+async fn enter_picked_plan(app: &mut App) {
+    app.select_mode(super::Mode::Plan);
+    app.enter_plan();
+    commit_mode_pick(app).await;
+}
+
 /// Runs a prompt that names the tab's drafted plan to its end, without letting a run nobody
-/// prompted go.
+/// prompted go: the tab holds those while the prompt runs, as its loop tells the session.
 async fn prompt_in_the_plan(
     app: &mut App,
     handles: &AgentHandles,
     requests: &flume::Receiver<Request>,
 ) {
     submit(app, handles, PARENT);
+    handles.allow_automatic_runs(app);
     let request = requests.recv_async().await.unwrap();
     let prompted = answer(app, handles, request, FINAL).await;
     read_until_ended(app, handles, prompted).await;
@@ -2892,10 +3015,10 @@ async fn prompt_in_the_plan(
 #[test]
 fn a_goal_checkin_after_a_plan_handoff_plans_in_no_plan() {
     smol::block_on(bounded(async {
-        let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, draft_plan);
+        let (mut app, handles, _history, requests, tab) = live_app_with(false, |_| {}, draft_plan);
         prompt_in_the_plan(&mut app, &handles, &requests).await;
         hand_off_plan(&mut app).await;
-        owe_a_checkin(&app);
+        owe_a_checkin(&app, &tab);
 
         handles.allow_automatic_runs(&app);
         let request = requests.recv_async().await.unwrap();
@@ -2912,13 +3035,12 @@ fn a_goal_checkin_after_a_plan_handoff_plans_in_no_plan() {
 #[test]
 fn guidance_after_a_plan_handoff_names_the_last_prompted_plan() {
     smol::block_on(bounded(async {
-        let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, draft_plan);
+        let (mut app, handles, _history, requests, tab) = live_app_with(false, |_| {}, draft_plan);
         let drafted = app.state.plan.target();
         prompt_in_the_plan(&mut app, &handles, &requests).await;
         hand_off_plan(&mut app).await;
         let (steer, _steered) = caudra_agent::steering_queue();
-        handles
-            .events
+        tab.runtime_events(&handles)
             .publish(Envelope {
                 event: AgentEvent::TextDelta { text: CHILD.into() },
                 subagent: Some(SubagentInfo {
@@ -2997,12 +3119,12 @@ fn a_task_continued_after_a_plan_handoff_reads_the_last_prompted_plan() {
 #[test]
 fn a_goal_checkin_after_the_tab_prompts_in_a_plan_again_plans_in_it() {
     smol::block_on(bounded(async {
-        let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, draft_plan);
+        let (mut app, handles, _history, requests, tab) = live_app_with(false, |_| {}, draft_plan);
         prompt_in_the_plan(&mut app, &handles, &requests).await;
         hand_off_plan(&mut app).await;
         draft_plan(&mut app);
         prompt_in_the_plan(&mut app, &handles, &requests).await;
-        owe_a_checkin(&app);
+        owe_a_checkin(&app, &tab);
 
         handles.allow_automatic_runs(&app);
         let request = requests.recv_async().await.unwrap();
@@ -3039,7 +3161,7 @@ async fn select_mode_in(
 #[test]
 fn a_controllers_set_mode_on_a_published_tab_keeps_the_plan_unprompted_runs_plan_in() {
     smol::block_on(bounded(async {
-        let (mut app, handles, _history, requests, _tab) = live_app_with(false, |_| {}, draft_plan);
+        let (mut app, handles, _history, requests, tab) = live_app_with(false, |_| {}, draft_plan);
         prompt_in_the_plan(&mut app, &handles, &requests).await;
         select_mode_in(
             &mut app,
@@ -3049,7 +3171,7 @@ fn a_controllers_set_mode_on_a_published_tab_keeps_the_plan_unprompted_runs_plan
             ModeModel::Remembered,
         )
         .await;
-        owe_a_checkin(&app);
+        owe_a_checkin(&app, &tab);
 
         handles.allow_automatic_runs(&app);
         let request = requests.recv_async().await.unwrap();
@@ -3196,7 +3318,7 @@ fn autopilot_implements_the_plan_as_the_tab_holds_it() {
         finish(&mut app, &handles, planned).await;
 
         let implement = requests.recv_async().await.unwrap();
-        let planning = handles.execution_mode.load().is_planning();
+        let built = executes_in(&app, &handles, false).await;
         let openings: Vec<_> = implement
             .messages
             .iter()
@@ -3213,16 +3335,16 @@ fn autopilot_implements_the_plan_as_the_tab_holds_it() {
         finish(&mut app, &handles, implemented).await;
         let implemented_mode = app.state.mode;
         let plan_row = shows_plan(&mut app, REVISED_PLAN_TEXT);
-        app.state.mode = super::Mode::Plan;
+        pick_mode(&mut app, super::Mode::Plan).await;
         submit(&mut app, &handles, REPLAN);
         requests.recv_async().await.unwrap();
-        let replanning = handles.execution_mode.load().is_planning();
+        let replanning = executes_in(&app, &handles, true).await;
 
         let [opening] = &openings[..] else {
             panic!("{IMPLEMENTED_AS_HELD}: {openings:?}");
         };
         assert!(opening.contains(REVISED_PLAN_TEXT), "{IMPLEMENTED_AS_HELD}");
-        assert!(!planning, "{IMPLEMENTED_AS_HELD}");
+        assert!(built, "{IMPLEMENTED_AS_HELD}");
         assert_eq!(
             implemented_mode,
             super::Mode::Build,
@@ -4862,14 +4984,14 @@ fn parked_parent_keeps_next_until_background_result_is_processed(guide: bool, pl
             paste_ranges: Vec::new(),
         };
         if plan {
-            fixture.app.enter_plan();
+            enter_picked_plan(&mut fixture.app).await;
             let outcome = fixture.app.submit_prompt(prompt(NEXT));
             assert!(matches!(outcome, SubmitOutcome::NeedsModeDecision(_)));
             fixture.app.handle_submit_outcome(outcome);
             fixture
                 .app
                 .handle_mode_submission(ModeSubmissionAction::Select(ModeSubmissionChoice::Queue));
-            fixture.app.toggle_mode();
+            pick_mode(&mut fixture.app, super::Mode::Build).await;
         } else {
             assert!(matches!(
                 fixture.app.submit_prompt(prompt(NEXT)),
@@ -4905,7 +5027,7 @@ fn parked_parent_keeps_next_until_background_result_is_processed(guide: bool, pl
             .start_mailbox_run(messages, StartedBy::Background);
         enqueue(&fixture.app, &fixture.handles, actions);
         let request = fixture.requests.recv_async().await.unwrap();
-        assert!(!fixture.handles.execution_mode.load().is_planning());
+        assert!(executes_in(&fixture.app, &fixture.handles, false).await);
         assert!(
             request
                 .messages
@@ -4924,7 +5046,7 @@ fn parked_parent_keeps_next_until_background_result_is_processed(guide: bool, pl
         assert!(!fixture.app.has_session_work());
         fixture.handles.allow_next_turn(true);
         let request = fixture.requests.recv_async().await.unwrap();
-        assert_eq!(fixture.handles.execution_mode.load().is_planning(), plan);
+        assert!(executes_in(&fixture.app, &fixture.handles, plan).await);
         assert!(request.messages.iter().any(|message| {
             message
                 .first_text_content()

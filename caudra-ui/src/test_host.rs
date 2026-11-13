@@ -23,7 +23,6 @@ use caudra_acp::{
 };
 #[cfg(unix)]
 use caudra_acp::{ConnectionPolicy, PolicySource, RemotePolicy};
-#[cfg(unix)]
 use caudra_agent::AgentMode;
 use caudra_agent::agent::aside::{AsideThread, SessionAsides};
 use caudra_agent::agent::task_runner::WorkflowHostContext;
@@ -43,7 +42,7 @@ use caudra_agent::session::control::{
     WorkflowFuture,
 };
 use caudra_agent::session::turn::ModelSlot;
-use caudra_agent::session::{PlanEntry, SessionResourceSlot, SessionRuntimes};
+use caudra_agent::session::{PlanEntry, SessionEvents, SessionResourceSlot, SessionRuntimes};
 use caudra_agent::tools::{PathLocks, ToolRegistry};
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
@@ -115,6 +114,7 @@ const RESTORED: &[&str] = &[
     "agent::tests::respawn_twice_keeps_channel_and_delivers_restored_queue",
     "agent::tests::respawn_without_workflows_keeps_execution_mode_and_route",
     "agent::tests::respawned_runtime_selects_route_at_admission",
+    "agent::tests::task_host_without_workflows_tracks_live_session_and_respawn",
     "event_loop::control::reverts::a_queued_run_the_agent_starts_on_its_own_refuses_the_revert_previewed_before_it",
     "event_loop::control::reverts::a_restore_releases_the_file_revert_previewed_before_it",
     "event_loop::control::tests::a_cancel_naming_a_run_before_the_boundary_is_stale::test_case_1_same_session",
@@ -645,6 +645,7 @@ pub(crate) struct Tab {
 struct HostedRuntime(Arc<Mutex<Option<HostedReads>>>);
 
 struct HostedReads {
+    events: SessionEvents,
     resources: SessionResourceSlot,
     history: SubagentHistoryStore,
     goal: GoalHandle,
@@ -656,6 +657,7 @@ impl HostedRuntime {
     #[cfg(unix)]
     fn hold(&self, reads: &NativeReads) {
         *locked(&self.0) = Some(HostedReads {
+            events: reads.events.clone(),
             resources: reads.resources.clone(),
             history: reads.shares.subagent_history.clone(),
             goal: reads.goal.clone(),
@@ -664,8 +666,16 @@ impl HostedRuntime {
         });
     }
 
+    fn runtimes(&self) -> Option<SessionRuntimes> {
+        Some(locked(&self.0).as_ref()?.runtimes.clone())
+    }
+
     fn workflow(&self) -> Option<WorkflowHandle> {
-        locked(&self.0).as_ref()?.runtimes.workflow()
+        self.runtimes()?.workflow()
+    }
+
+    fn events(&self) -> Option<SessionEvents> {
+        Some(locked(&self.0).as_ref()?.events.clone())
     }
 
     fn background(&self) -> Option<BackgroundTasks> {
@@ -725,6 +735,21 @@ impl Tab {
     /// place, or the one the host runs it with for the tab.
     pub(crate) fn runtime_tasks(&self, handles: &AgentHandles) -> Option<BackgroundTasks> {
         handles.background().or_else(|| self.hosted.background())
+    }
+
+    /// Where whoever runs the session `handles` reads publishes, which a joined tab's copy only
+    /// follows.
+    pub(crate) fn runtime_events(&self, handles: &AgentHandles) -> SessionEvents {
+        self.hosted
+            .events()
+            .unwrap_or_else(|| handles.events.clone())
+    }
+
+    /// The session work of whoever runs the session `handles` reaches.
+    pub(crate) fn session_runtimes(&self, handles: &AgentHandles) -> SessionRuntimes {
+        self.hosted
+            .runtimes()
+            .unwrap_or_else(|| handles.runtimes.clone())
     }
 
     /// The workflows whoever runs the session `handles` reach runs.
@@ -1033,8 +1058,10 @@ fn no_servers() -> SharedMcp {
     }
 }
 
-/// Attaches `session` under `lease` in the tab showing `app`.
-pub(crate) fn attaching(session: AppSession, lease: Arc<SessionLease>, app: &App) -> Open {
+/// Attaches `session` under `lease` in the tab showing `app`, executing in the mode the tab
+/// holds in force.
+pub(crate) fn attaching(mut session: AppSession, lease: Arc<SessionLease>, app: &App) -> Open {
+    session.meta.execution_mode = Some(app.state.applied_mode.into());
     let cwd = PathBuf::from(&session.cwd);
     Open::Attach {
         session: Box::new(session),
