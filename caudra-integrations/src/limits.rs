@@ -24,7 +24,21 @@ const RETRY_AFTER: &str = "retry-after";
 const RATE_LIMIT_REMAINING: [&str; 2] = ["x-ratelimit-remaining", "ratelimit-remaining"];
 const RATE_LIMIT_RESET: [&str; 2] = ["x-ratelimit-reset", "ratelimit-reset"];
 const NONE_REMAINING: &str = "0";
+/// The structured budget header, `"<policy>";r=<remaining>;t=<seconds>`.
+const RATE_LIMIT: &str = "ratelimit";
+const POLICY_SEPARATOR: char = ',';
+const PARAMETER_SEPARATOR: char = ';';
+const KEY_SEPARATOR: char = '=';
+const REMAINING_KEY: &str = "r";
+const RESET_KEY: &str = "t";
 const BUSY: &str = "Too many requests to this service are already running, so try again shortly";
+
+/// One policy of a structured budget header: requests left, and seconds
+/// until they reset.
+struct Budget {
+    remaining: u64,
+    reset_after: Option<i64>,
+}
 
 #[derive(Default)]
 struct Gate {
@@ -33,7 +47,6 @@ struct Gate {
 }
 
 pub struct Limits {
-    max_in_flight: usize,
     slot_wait: Duration,
     gates: Mutex<HashMap<String, Gate>>,
     freed: Condvar,
@@ -41,7 +54,7 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self::new(MAX_IN_FLIGHT, SLOT_WAIT)
+        Self::new(SLOT_WAIT)
     }
 }
 
@@ -61,17 +74,20 @@ impl Drop for Permit<'_> {
 }
 
 impl Limits {
-    pub fn new(max_in_flight: usize, slot_wait: Duration) -> Self {
+    pub fn new(slot_wait: Duration) -> Self {
         Self {
-            max_in_flight,
             slot_wait,
             gates: Mutex::default(),
             freed: Condvar::new(),
         }
     }
 
-    /// Waits up to the slot wait for a free slot.
-    pub fn admit(&self, connection: &str) -> Result<Permit<'_>, IntegrationError> {
+    /// Waits up to the slot wait for one of `max_in_flight` slots.
+    pub fn admit(
+        &self,
+        connection: &str,
+        max_in_flight: usize,
+    ) -> Result<Permit<'_>, IntegrationError> {
         let deadline = Instant::now() + self.slot_wait;
         let mut gates = self.gates();
         loop {
@@ -82,7 +98,7 @@ impl Limits {
                 }
                 gate.paused_until = None;
             }
-            if gate.in_flight < self.max_in_flight {
+            if gate.in_flight < max_in_flight {
                 gate.in_flight += 1;
                 return Ok(Permit {
                     limits: self,
@@ -106,7 +122,11 @@ impl Limits {
     /// answer that spent the last request pauses it until the reset.
     pub fn observe(&self, connection: &str, response: &Response) -> Result<(), IntegrationError> {
         let now = Timestamp::now();
-        let exhausted = first_header(response, RATE_LIMIT_REMAINING) == Some(NONE_REMAINING);
+        let structured = response.header(RATE_LIMIT).and_then(tightest_budget);
+        let exhausted = first_header(response, RATE_LIMIT_REMAINING) == Some(NONE_REMAINING)
+            || structured
+                .as_ref()
+                .is_some_and(|budget| budget.remaining == 0);
         let retry_after = response
             .header(RETRY_AFTER)
             .and_then(|value| retry_after(value, now));
@@ -114,7 +134,11 @@ impl Limits {
             || (response.status == FORBIDDEN && (exhausted || retry_after.is_some()));
         let reset = first_header(response, RATE_LIMIT_RESET)
             .and_then(|value| value.parse::<i64>().ok())
-            .and_then(|seconds| Timestamp::from_second(seconds).ok());
+            .and_then(|seconds| Timestamp::from_second(seconds).ok())
+            .or_else(|| {
+                let seconds = structured?.reset_after?;
+                now.checked_add(SignedDuration::from_secs(seconds)).ok()
+            });
         let pause = match (refused, exhausted) {
             (true, _) => Some(retry_after.or(reset).unwrap_or(now + DEFAULT_PAUSE)),
             (false, true) => reset,
@@ -153,6 +177,33 @@ fn first_header<'a>(response: &'a Response, spellings: [&str; 2]) -> Option<&'a 
         .find_map(|spelling| response.header(spelling))
 }
 
+/// The policy with the fewest requests left in a structured header such as
+/// `"baseline";r=1950;t=600`.
+fn tightest_budget(value: &str) -> Option<Budget> {
+    value
+        .split(POLICY_SEPARATOR)
+        .filter_map(|policy| {
+            let mut remaining = None;
+            let mut reset_after = None;
+            for parameter in policy.split(PARAMETER_SEPARATOR).skip(1) {
+                match parameter.split_once(KEY_SEPARATOR) {
+                    Some((key, value)) if key.trim() == REMAINING_KEY => {
+                        remaining = value.trim().parse().ok();
+                    }
+                    Some((key, value)) if key.trim() == RESET_KEY => {
+                        reset_after = value.trim().parse().ok();
+                    }
+                    _ => {}
+                }
+            }
+            Some(Budget {
+                remaining: remaining?,
+                reset_after,
+            })
+        })
+        .min_by_key(|budget| budget.remaining)
+}
+
 /// Either a number of seconds or an HTTP date.
 fn retry_after(value: &str, now: Timestamp) -> Option<Timestamp> {
     match value.trim().parse::<i64>() {
@@ -177,6 +228,11 @@ mod tests {
     const GITLAB_REMAINING: &str = "RateLimit-Remaining";
     const GITLAB_RESET: &str = "RateLimit-Reset";
     const SPARE: &str = "10";
+    const STRUCTURED: &str = "RateLimit";
+    const SPARE_BUDGET: &str = "\"baseline\";r=1950;t=600";
+    const SPENT_BUDGET: &str = "\"baseline\";r=0;t=600";
+    const SPENT_RESET_SECONDS: i64 = 600;
+    const ONE_SLOT: usize = 1;
     const OK: u16 = 200;
 
     fn response(status: u16, headers: &[(&str, &str)]) -> Response {
@@ -195,6 +251,8 @@ mod tests {
     #[test_case(FORBIDDEN, &[(RATE_LIMIT_REMAINING[0], NONE_REMAINING), (RATE_LIMIT_RESET[0], FAR_RESET)]; "forbidden_with_none_remaining")]
     #[test_case(TOO_MANY_REQUESTS, &[(GITLAB_REMAINING, NONE_REMAINING), (GITLAB_RESET, FAR_RESET)]; "too_many_with_a_gitlab_reset")]
     #[test_case(FORBIDDEN, &[(RETRY_AFTER, RETRY_SECONDS)]; "forbidden_with_retry_after")]
+    #[test_case(TOO_MANY_REQUESTS, &[(STRUCTURED, SPARE_BUDGET)]; "too_many_with_only_a_structured_budget")]
+    #[test_case(FORBIDDEN, &[(STRUCTURED, SPENT_BUDGET)]; "forbidden_with_a_spent_structured_budget")]
     fn a_refusal_pauses_the_connection(status: u16, headers: &[(&str, &str)]) {
         let limits = Limits::default();
 
@@ -205,19 +263,21 @@ mod tests {
         };
         assert!(retry_at > Timestamp::now());
         assert_eq!(
-            limits.admit(CONNECTION).err(),
+            limits.admit(CONNECTION, MAX_IN_FLIGHT).err(),
             Some(IntegrationError::RateLimited { retry_at })
         );
-        assert!(limits.admit(OTHER_CONNECTION).is_ok());
+        assert!(limits.admit(OTHER_CONNECTION, MAX_IN_FLIGHT).is_ok());
     }
 
-    #[test]
-    fn a_budget_with_requests_left_does_not_pause() {
+    #[test_case(&[(GITLAB_REMAINING, SPARE), (GITLAB_RESET, FAR_RESET)]; "remaining_header")]
+    #[test_case(&[(STRUCTURED, SPARE_BUDGET)]; "structured_header")]
+    #[test_case(&[(STRUCTURED, SPARE_BUDGET), (GITLAB_REMAINING, SPARE)]; "both_headers")]
+    fn a_budget_with_requests_left_does_not_pause(headers: &[(&str, &str)]) {
         let limits = Limits::default();
-        let answer = response(OK, &[(GITLAB_REMAINING, SPARE), (GITLAB_RESET, FAR_RESET)]);
+        let answer = response(OK, headers);
 
         assert!(limits.observe(CONNECTION, &answer).is_ok());
-        assert!(limits.admit(CONNECTION).is_ok());
+        assert!(limits.admit(CONNECTION, MAX_IN_FLIGHT).is_ok());
     }
 
     #[test]
@@ -229,7 +289,7 @@ mod tests {
                 .observe(CONNECTION, &response(FORBIDDEN, &[]))
                 .is_ok()
         );
-        assert!(limits.admit(CONNECTION).is_ok());
+        assert!(limits.admit(CONNECTION, MAX_IN_FLIGHT).is_ok());
     }
 
     #[test]
@@ -242,7 +302,7 @@ mod tests {
         );
 
         assert!(matches!(refused, Err(IntegrationError::RateLimited { .. })));
-        assert!(limits.admit(CONNECTION).is_ok());
+        assert!(limits.admit(CONNECTION, MAX_IN_FLIGHT).is_ok());
     }
 
     #[test_case(RATE_LIMIT_REMAINING[0], RATE_LIMIT_RESET[0]; "x_prefixed")]
@@ -253,21 +313,41 @@ mod tests {
 
         assert!(limits.observe(CONNECTION, &spent).is_ok());
         assert!(matches!(
-            limits.admit(CONNECTION),
+            limits.admit(CONNECTION, MAX_IN_FLIGHT),
             Err(IntegrationError::RateLimited { .. })
         ));
     }
 
     #[test]
+    fn spending_the_last_structured_request_pauses_for_its_reset_seconds() {
+        let limits = Limits::default();
+        let before = Timestamp::now();
+
+        assert!(
+            limits
+                .observe(CONNECTION, &response(OK, &[(STRUCTURED, SPENT_BUDGET)]))
+                .is_ok()
+        );
+
+        let Err(IntegrationError::RateLimited { retry_at }) =
+            limits.admit(CONNECTION, MAX_IN_FLIGHT)
+        else {
+            panic!("not paused");
+        };
+        let reset = SignedDuration::from_secs(SPENT_RESET_SECONDS);
+        assert!(retry_at >= before + reset && retry_at <= Timestamp::now() + reset);
+    }
+
+    #[test]
     fn requests_past_the_cap_are_refused_once_the_wait_is_over() {
-        let limits = Limits::new(1, Duration::ZERO);
-        let held = limits.admit(CONNECTION).unwrap();
+        let limits = Limits::new(Duration::ZERO);
+        let held = limits.admit(CONNECTION, ONE_SLOT).unwrap();
 
         assert!(matches!(
-            limits.admit(CONNECTION),
+            limits.admit(CONNECTION, ONE_SLOT),
             Err(IntegrationError::Unreachable(_))
         ));
         drop(held);
-        assert!(limits.admit(CONNECTION).is_ok());
+        assert!(limits.admit(CONNECTION, ONE_SLOT).is_ok());
     }
 }

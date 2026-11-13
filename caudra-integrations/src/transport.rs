@@ -3,19 +3,27 @@
 //! one: proxied as Caudra's own traffic is, bounded in time and size, and
 //! never following a redirect itself.
 
+#[cfg(debug_assertions)]
+use std::env;
 use std::fmt;
 use std::io::{Cursor, Read};
 use std::ops::Range;
+#[cfg(debug_assertions)]
+use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use caudra_config::proxy_route;
 use caudra_proxy::{ProxyRoute, user_agent};
+#[cfg(debug_assertions)]
+use isahc::HttpClientBuilder;
 use isahc::config::{Configurable, RedirectPolicy};
 use isahc::http::header::{
     ACCEPT, ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, IF_NONE_MATCH, USER_AGENT,
 };
 use isahc::http::{HeaderValue, Method as HttpMethod, Response as HttpResponse};
+#[cfg(debug_assertions)]
+use isahc::tls::{TlsConfig, TrustStore};
 use isahc::{Body, HttpClient};
 use serde::Serialize;
 use thiserror::Error;
@@ -41,6 +49,10 @@ const STATUS_NOT_MODIFIED: u16 = 304;
 const SUCCESS: Range<u16> = 200..300;
 const BASE_SEPARATOR: char = '/';
 pub const AUTHORIZATION_HEADER: &str = "authorization";
+/// A PEM file of the one certificate authority a debug build trusts in
+/// place of the system's.
+#[cfg(debug_assertions)]
+pub const CA_FILE_VAR: &str = "CAUDRA_INTEGRATIONS_CA_FILE";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Method {
@@ -293,11 +305,14 @@ impl HttpTransport {
         if let Some((_, client)) = clients.iter().find(|(known, _)| *known == route) {
             return Ok(client.clone());
         }
-        let client = route
+        let builder = route
             .apply(HttpClient::builder())
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
-            .redirect_policy(RedirectPolicy::None)
+            .redirect_policy(RedirectPolicy::None);
+        #[cfg(debug_assertions)]
+        let builder = trusting_test_ca(builder);
+        let client = builder
             .build()
             .map_err(|error| TransportError::Unreachable(error.to_string()))?;
         clients.push((route, client.clone()));
@@ -397,6 +412,21 @@ impl Transport for HttpTransport {
             body: Box::new(response.into_body()),
         })
     }
+}
+
+/// Trusts only the certificate authority [`CA_FILE_VAR`] names, so a debug
+/// build can reach a test server with a certificate of its own.
+#[cfg(debug_assertions)]
+fn trusting_test_ca(builder: HttpClientBuilder) -> HttpClientBuilder {
+    let Some(file) = env::var_os(CA_FILE_VAR).filter(|file| !file.is_empty()) else {
+        return builder;
+    };
+    tracing::warn!(file = %Path::new(&file).display(), "integrations trust a test certificate authority");
+    builder.tls_config(
+        TlsConfig::builder()
+            .trust_store(TrustStore::from_file(file))
+            .build(),
+    )
 }
 
 fn header_pairs(response: &HttpResponse<Body>) -> Vec<(String, String)> {

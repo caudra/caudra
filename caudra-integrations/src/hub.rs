@@ -38,6 +38,9 @@ const MISSING_FIELD: &str = "is required";
 const MISSING_SECRET: &str = "The saved credential is missing, so connect again";
 const UNSAVED: &str = "The connection could not be saved";
 const UNREADABLE: &str = "The saved connection could not be read";
+const CONNECTS_ONLY_TO: &str = "connects only to";
+const ALREADY_CONNECTED_AS: &str = "is already connected as";
+const DISCONNECT_THERE_FIRST: &str = "Disconnect it there first";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -108,6 +111,7 @@ impl Saved {
 pub struct Hub {
     state_dir: StateDir,
     http: Http,
+    integrations: &'static [&'static dyn Integration],
     saved: Mutex<Vec<Saved>>,
     /// Command-line logins read since the last probe, in memory only.
     cli_credentials: Mutex<HashMap<String, Credential>>,
@@ -118,6 +122,14 @@ impl Hub {
     /// Starts with no connection when the saved list cannot be read, and says
     /// why in the log.
     pub fn open(state_dir: StateDir, http: Http) -> Self {
+        Self::serving(state_dir, http, registry::integrations())
+    }
+
+    fn serving(
+        state_dir: StateDir,
+        http: Http,
+        integrations: &'static [&'static dyn Integration],
+    ) -> Self {
         let records = load_connections(&state_dir).unwrap_or_else(|error| {
             tracing::warn!(%error, "the saved integrations could not be read");
             Vec::new()
@@ -126,6 +138,7 @@ impl Hub {
             viewed: ViewedStore::new(state_dir.clone()),
             state_dir,
             http,
+            integrations,
             saved: Mutex::new(
                 records
                     .into_iter()
@@ -142,7 +155,8 @@ impl Hub {
 
     pub fn overview(&self) -> Overview {
         Overview {
-            integrations: registry::integrations()
+            integrations: self
+                .integrations
                 .iter()
                 .map(|integration| integration.descriptor())
                 .collect(),
@@ -153,11 +167,12 @@ impl Hub {
     /// Probes the credential and saves the connection only if it works. A
     /// connection to the same service and host takes the old one's place.
     pub fn connect(&self, new: NewConnection) -> Result<ConnectionView, IntegrationError> {
-        let integration = registry::integration(&new.integration).ok_or_else(|| {
+        let integration = self.integration(&new.integration).ok_or_else(|| {
             IntegrationError::Invalid(format!("{UNKNOWN_INTEGRATION} {}", new.integration))
         })?;
         let descriptor = integration.descriptor();
         let host = Host::parse(&new.host)?;
+        self.admit_host(descriptor, &host, &self.saved())?;
         if !descriptor.sources.contains(&new.source) {
             return Err(IntegrationError::Unsupported(format!(
                 "{} cannot connect with {:?}",
@@ -176,7 +191,13 @@ impl Hub {
             })
             .map_or_else(new_connection_id, |saved| saved.record.id.clone());
         self.http.forget(&id);
-        let connection = Connection::new(id.clone(), host.clone(), credential, self.http.clone());
+        let connection = Connection::new(
+            id.clone(),
+            host.clone(),
+            credential,
+            self.http.clone(),
+            integration.request_policy(),
+        );
         let account = integration.probe(&connection)?;
         let plain = |field: &str| {
             descriptor
@@ -205,6 +226,7 @@ impl Hub {
                 .collect(),
         };
         let mut saved = self.saved();
+        self.admit_host(descriptor, &host, &saved)?;
         match new.source {
             CredentialSource::Token => save_credential(
                 &self.state_dir,
@@ -265,7 +287,7 @@ impl Hub {
             .find(|saved| saved.record.id == id)
             .map(|saved| saved.record.clone())
             .ok_or_else(|| unknown_connection(id))?;
-        let integration = known(&record)?;
+        let integration = self.known(&record)?;
         self.cli_credentials().remove(id);
         self.http.forget(id);
         let probed = self
@@ -533,7 +555,7 @@ impl Hub {
             .filter(|saved| saved.record.host == host.as_str())
             .filter_map(|saved| {
                 Some((
-                    registry::integration(&saved.record.integration)?,
+                    self.integration(&saved.record.integration)?,
                     saved.record.clone(),
                 ))
             })
@@ -607,7 +629,7 @@ impl Hub {
             .find(|saved| saved.record.id == id)
             .map(|saved| saved.record.clone())
             .ok_or_else(|| unknown_connection(id))?;
-        let service = known(&record)?;
+        let service = self.known(&record)?;
         let able = capability(service).ok_or_else(|| {
             IntegrationError::Unsupported(format!("{} {missing}", service.descriptor().name))
         })?;
@@ -679,7 +701,67 @@ impl Hub {
             host,
             credential,
             self.http.clone(),
+            integration.request_policy(),
         ))
+    }
+
+    fn integration(&self, id: &str) -> Option<&'static dyn Integration> {
+        self.integrations
+            .iter()
+            .copied()
+            .find(|integration| integration.descriptor().id == id)
+    }
+
+    fn known(
+        &self,
+        record: &ConnectionRecord,
+    ) -> Result<&'static dyn Integration, IntegrationError> {
+        self.integration(&record.integration).ok_or_else(|| {
+            IntegrationError::Unsupported(format!("{UNKNOWN_INTEGRATION} {}", record.integration))
+        })
+    }
+
+    /// Refuses `host` for the service `descriptor` describes when the service
+    /// connects only elsewhere, when another service connects only to it, or
+    /// when another service's connection in `saved` already holds it.
+    fn admit_host(
+        &self,
+        descriptor: &Descriptor,
+        host: &Host,
+        saved: &[Saved],
+    ) -> Result<(), IntegrationError> {
+        if let Some(fixed) = descriptor.fixed_host
+            && fixed != host.as_str()
+        {
+            return Err(IntegrationError::Invalid(format!(
+                "{} {CONNECTS_ONLY_TO} {fixed}",
+                descriptor.name
+            )));
+        }
+        if let Some(owner) = self
+            .integrations
+            .iter()
+            .map(|integration| integration.descriptor())
+            .find(|other| other.id != descriptor.id && other.fixed_host == Some(host.as_str()))
+        {
+            return Err(IntegrationError::Invalid(format!(
+                "Connect {host} as {}",
+                owner.name
+            )));
+        }
+        if let Some(holder) = saved
+            .iter()
+            .filter(|saved| {
+                saved.record.host == host.as_str() && saved.record.integration != descriptor.id
+            })
+            .find_map(|saved| self.integration(&saved.record.integration))
+        {
+            return Err(IntegrationError::Conflict(format!(
+                "{host} {ALREADY_CONNECTED_AS} {}. {DISCONNECT_THERE_FIRST}",
+                holder.descriptor().name
+            )));
+        }
+        Ok(())
     }
 
     fn persist(&self, saved: &[Saved]) -> Result<(), IntegrationError> {
@@ -705,12 +787,6 @@ fn viewed_source(service: &'static dyn Integration) -> Option<&'static dyn Integ
     let kept = service.descriptor().capabilities.viewed_files == ViewedFilesMode::Server
         && service.change_requests().is_some();
     (service.viewed_files().is_some() || kept).then_some(service)
-}
-
-fn known(record: &ConnectionRecord) -> Result<&'static dyn Integration, IntegrationError> {
-    registry::integration(&record.integration).ok_or_else(|| {
-        IntegrationError::Unsupported(format!("{UNKNOWN_INTEGRATION} {}", record.integration))
-    })
 }
 
 /// Every field the descriptor asks for, and no other.
@@ -772,4 +848,249 @@ fn unknown_connection(id: &str) -> IntegrationError {
 fn unsaved(error: StorageError) -> IntegrationError {
     tracing::warn!(%error, "{UNSAVED}");
     IntegrationError::Failed(UNSAVED.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use serde_json::json;
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::connection::RequestPolicy;
+    use crate::integration::{Capabilities, CredentialField, TemplateLocations};
+    use crate::testing::{Fake, TOKEN, TOKEN_FIELD, http};
+    use crate::transport::Request;
+
+    const SELF_HOSTED_ID: &str = "self_hosted";
+    const SELF_HOSTED_NAME: &str = "Self Hosted";
+    const NEIGHBOUR_ID: &str = "neighbour";
+    const NEIGHBOUR_NAME: &str = "Neighbour";
+    const FIXED_ID: &str = "fixed";
+    const FIXED_NAME: &str = "Fixed";
+    const FIXED_HOST: &str = "fixed.example";
+    const HOST: &str = "code.example";
+    const LOGIN: &str = "ada";
+    const JSON: &str = "application/json";
+    const USER_PATH: &str = "user";
+    const PROBE_READS: usize = 2;
+    const REVALIDATING: RequestPolicy = RequestPolicy {
+        fresh_for: Duration::ZERO,
+        ..RequestPolicy::DEFAULT
+    };
+
+    /// A service whose probe reads the same answer twice through the
+    /// connection the hub built.
+    struct Service {
+        descriptor: &'static Descriptor,
+        policy: RequestPolicy,
+    }
+
+    impl Integration for Service {
+        fn descriptor(&self) -> &'static Descriptor {
+            self.descriptor
+        }
+
+        fn request_policy(&self) -> RequestPolicy {
+            self.policy.clone()
+        }
+
+        fn probe(&self, connection: &Connection) -> Result<Account, IntegrationError> {
+            for _ in 0..PROBE_READS {
+                connection.send(Request::get(user_url(connection.host().as_str()), JSON))?;
+            }
+            Ok(Account {
+                login: LOGIN.to_owned(),
+                name: None,
+                url: None,
+            })
+        }
+    }
+
+    const fn descriptor(
+        id: &'static str,
+        name: &'static str,
+        fixed_host: Option<&'static str>,
+    ) -> Descriptor {
+        Descriptor {
+            id,
+            name,
+            default_host: fixed_host,
+            fixed_host,
+            host_label: "",
+            host_placeholder: "",
+            sources: &[CredentialSource::Token],
+            fields: &[CredentialField {
+                id: TOKEN_FIELD,
+                label: "",
+                secret: true,
+                placeholder: "",
+            }],
+            token_url: None,
+            cli_name: None,
+            capabilities: Capabilities {
+                change_requests: false,
+                review: false,
+                issues: false,
+                issues_need_repository: false,
+                merge_methods: &[],
+                resolve_threads: false,
+                comment_ranges: false,
+                drafts: false,
+                create_change_requests: false,
+                change_request_noun: None,
+                change_request_short_noun: None,
+                change_request_sigil: None,
+                reactions: false,
+                edit_comments: false,
+                delete_comments: false,
+                edit_change_requests: false,
+                reviewers: false,
+                labels: false,
+                viewed_files: ViewedFilesMode::None,
+                update_methods: &[],
+                auto_merge: false,
+                delete_branch: false,
+                revert: false,
+                approve_workflows: false,
+                mentions: false,
+                media: false,
+                reference_sigils: &[],
+                autolinks: &[],
+                repositories: false,
+                change_request_templates: TemplateLocations {
+                    files: &[],
+                    directories: &[],
+                    preferred: None,
+                },
+            },
+        }
+    }
+
+    static SELF_HOSTED: Descriptor = descriptor(SELF_HOSTED_ID, SELF_HOSTED_NAME, None);
+    static NEIGHBOUR: Descriptor = descriptor(NEIGHBOUR_ID, NEIGHBOUR_NAME, None);
+    static FIXED: Descriptor = descriptor(FIXED_ID, FIXED_NAME, Some(FIXED_HOST));
+    static SERVICES: [&dyn Integration; 3] = [
+        &Service {
+            descriptor: &SELF_HOSTED,
+            policy: RequestPolicy::DEFAULT,
+        },
+        &Service {
+            descriptor: &NEIGHBOUR,
+            policy: REVALIDATING,
+        },
+        &Service {
+            descriptor: &FIXED,
+            policy: RequestPolicy::DEFAULT,
+        },
+    ];
+
+    fn user_url(host: &str) -> Url {
+        Url::parse(&format!("https://{host}/{USER_PATH}")).unwrap()
+    }
+
+    fn hub() -> (Hub, Arc<Fake>, TempDir) {
+        let temp = TempDir::new().unwrap();
+        let fake = Arc::new(Fake::default());
+        for host in [HOST, FIXED_HOST] {
+            fake.json(user_url(host).as_str(), &json!({}));
+        }
+        let hub = Hub::serving(
+            StateDir::from_path(temp.path().to_path_buf()),
+            http(&fake),
+            &SERVICES,
+        );
+        (hub, fake, temp)
+    }
+
+    fn with_token(integration: &str, host: &str) -> NewConnection {
+        NewConnection {
+            fields: [(TOKEN_FIELD.to_owned(), Secret::new(TOKEN.to_owned()))].into(),
+            ..without_token(integration, host)
+        }
+    }
+
+    /// A connection whose refusal must come before its credential is read,
+    /// which would refuse the missing token.
+    fn without_token(integration: &str, host: &str) -> NewConnection {
+        NewConnection {
+            integration: integration.to_owned(),
+            host: host.to_owned(),
+            source: CredentialSource::Token,
+            fields: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_service_with_a_fixed_host_connects_only_there() {
+        let (hub, fake, _temp) = hub();
+
+        let refused = hub.connect(without_token(FIXED_ID, HOST));
+
+        assert_eq!(
+            refused,
+            Err(IntegrationError::Invalid(format!(
+                "{FIXED_NAME} {CONNECTS_ONLY_TO} {FIXED_HOST}"
+            )))
+        );
+        assert!(fake.sent().is_empty());
+    }
+
+    #[test]
+    fn another_services_fixed_host_is_refused() {
+        let (hub, fake, _temp) = hub();
+
+        let refused = hub.connect(without_token(SELF_HOSTED_ID, FIXED_HOST));
+
+        assert_eq!(
+            refused,
+            Err(IntegrationError::Invalid(format!(
+                "Connect {FIXED_HOST} as {FIXED_NAME}"
+            )))
+        );
+        assert!(fake.sent().is_empty());
+    }
+
+    #[test]
+    fn a_host_connected_as_another_service_is_a_conflict() {
+        let (hub, fake, _temp) = hub();
+        hub.connect(with_token(SELF_HOSTED_ID, HOST)).unwrap();
+        let sent = fake.sent().len();
+
+        let refused = hub.connect(without_token(NEIGHBOUR_ID, HOST));
+
+        assert_eq!(
+            refused,
+            Err(IntegrationError::Conflict(format!(
+                "{HOST} {ALREADY_CONNECTED_AS} {SELF_HOSTED_NAME}. {DISCONNECT_THERE_FIRST}"
+            )))
+        );
+        assert_eq!(fake.sent().len(), sent);
+        assert_eq!(hub.overview().connections.len(), 1);
+    }
+
+    #[test_case(SELF_HOSTED_ID, HOST; "self_hosted")]
+    #[test_case(FIXED_ID, FIXED_HOST; "fixed_host")]
+    fn the_same_service_on_the_same_host_replaces_in_place(integration: &str, host: &str) {
+        let (hub, _fake, _temp) = hub();
+        let first = hub.connect(with_token(integration, host)).unwrap();
+
+        let second = hub.connect(with_token(integration, host)).unwrap();
+
+        assert_eq!(first.id, second.id);
+        assert_eq!(hub.overview().connections, vec![second]);
+    }
+
+    #[test_case(SELF_HOSTED_ID, 1; "fresh_answers_are_reused")]
+    #[test_case(NEIGHBOUR_ID, PROBE_READS; "every_read_revalidates")]
+    fn a_connection_follows_its_services_request_policy(integration: &str, sent: usize) {
+        let (hub, fake, _temp) = hub();
+
+        hub.connect(with_token(integration, HOST)).unwrap();
+
+        assert_eq!(fake.sent().len(), sent);
+    }
 }

@@ -4,13 +4,14 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::IntegrationError;
 use crate::cache::{Cache, CacheKey};
-use crate::limits::Limits;
+use crate::limits::{Limits, MAX_IN_FLIGHT, Permit};
 use crate::transport::{ApiBase, Method, Request, Response, StreamResponse, Transport};
 
 const PORT_SEPARATOR: char = ':';
@@ -30,6 +31,7 @@ const TOO_MANY_REDIRECTS: &str = "The service redirected too many times";
 const HTTPS: &str = "https";
 const INSECURE: &str = "Media must come over HTTPS from a URL without a user name";
 const CREDENTIAL_ELSEWHERE: &str = "A credential goes only to the connection's own host";
+const FRESH_FOR: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -159,20 +161,44 @@ impl Http {
     }
 }
 
+/// How a service asks its connections to send: how many requests each may
+/// have in flight at once, and how long a kept answer is used without asking
+/// again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestPolicy {
+    pub max_in_flight: usize,
+    pub fresh_for: Duration,
+}
+
+impl RequestPolicy {
+    pub const DEFAULT: Self = Self {
+        max_in_flight: MAX_IN_FLIGHT,
+        fresh_for: FRESH_FOR,
+    };
+}
+
 pub struct Connection {
     id: String,
     host: Host,
     credential: Credential,
     http: Http,
+    policy: RequestPolicy,
 }
 
 impl Connection {
-    pub fn new(id: String, host: Host, credential: Credential, http: Http) -> Self {
+    pub fn new(
+        id: String,
+        host: Host,
+        credential: Credential,
+        http: Http,
+        policy: RequestPolicy,
+    ) -> Self {
         Self {
             id,
             host,
             credential,
             http,
+            policy,
         }
     }
 
@@ -241,7 +267,7 @@ impl Connection {
                 return Err(IntegrationError::Invalid(INSECURE.to_owned()));
             }
             let response = {
-                let _permit = self.http.limits.admit(&self.id)?;
+                let _permit = self.admit()?;
                 self.http.transport.stream(&request)?
             };
             if !REDIRECTS.contains(&response.status) {
@@ -254,6 +280,10 @@ impl Connection {
             request.authorization = None;
         }
         Err(IntegrationError::Failed(TOO_MANY_REDIRECTS.to_owned()))
+    }
+
+    fn admit(&self) -> Result<Permit<'_>, IntegrationError> {
+        self.http.limits.admit(&self.id, self.policy.max_in_flight)
     }
 
     /// Whether `url` names this connection's host and port.
@@ -270,7 +300,9 @@ impl Connection {
 
     fn exchange(&self, request: &mut Request) -> Result<Response, IntegrationError> {
         let key = request.cacheable.then(|| CacheKey::new(&self.id, request));
-        let kept = key.as_ref().and_then(|key| self.http.cache.get(key));
+        let kept = key
+            .as_ref()
+            .and_then(|key| self.http.cache.get(key, self.policy.fresh_for));
         if let Some(kept) = &kept
             && kept.fresh
         {
@@ -278,7 +310,7 @@ impl Connection {
         }
         request.if_none_match = kept.as_ref().and_then(|kept| kept.etag.clone());
         let response = {
-            let _permit = self.http.limits.admit(&self.id)?;
+            let _permit = self.admit()?;
             self.http.transport.send(request)?
         };
         self.http.limits.observe(&self.id, &response)?;
@@ -312,12 +344,87 @@ fn redirect(request: &Request, response: &Response) -> Result<Option<Url>, Integ
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::thread;
+
     use test_case::test_case;
 
     use super::*;
+    use crate::transport::TransportError;
 
     const TOKEN: &str = "ghp_canary4711";
     const TOKEN_FIELD: &str = "token";
+    const CONNECTION_ID: &str = "connection";
+    const HOST: &str = "code.example";
+    const USER_URL: &str = "https://code.example/user";
+    const JSON: &str = "application/json";
+
+    /// Holds every request until the test releases it, saying when one
+    /// arrived.
+    struct Held {
+        entered: Sender<()>,
+        release: Mutex<Receiver<()>>,
+    }
+
+    impl Transport for Held {
+        fn send(&self, _request: &Request) -> Result<Response, TransportError> {
+            self.entered.send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+            Ok(Response::ok(Vec::new(), Vec::new()))
+        }
+    }
+
+    fn user() -> Request {
+        Request::get(Url::parse(USER_URL).unwrap(), JSON)
+    }
+
+    #[test_case(1; "one")]
+    #[test_case(2; "two")]
+    fn a_connection_has_only_its_policys_cap_in_flight(max_in_flight: usize) {
+        let (entered, arrivals) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let held = Held {
+            entered,
+            release: Mutex::new(released),
+        };
+        let connection = Connection::new(
+            CONNECTION_ID.to_owned(),
+            Host::parse(HOST).unwrap(),
+            Credential::default(),
+            Http::new(
+                Arc::new(held),
+                Cache::default(),
+                Limits::new(Duration::ZERO),
+            ),
+            RequestPolicy {
+                max_in_flight,
+                ..RequestPolicy::DEFAULT
+            },
+        );
+
+        let past_the_cap = thread::scope(|scope| {
+            let running: Vec<_> = (0..max_in_flight)
+                .map(|_| scope.spawn(|| connection.send(user())))
+                .collect();
+            for _ in 0..max_in_flight {
+                arrivals.recv().unwrap();
+            }
+            let past_the_cap = connection.send(user());
+            for _ in 0..max_in_flight {
+                release.send(()).unwrap();
+            }
+            for request in running {
+                assert!(request.join().unwrap().is_ok());
+            }
+            past_the_cap
+        });
+
+        assert!(matches!(
+            past_the_cap,
+            Err(IntegrationError::Unreachable(_))
+        ));
+    }
 
     #[test_case("github.com", Some("github.com"); "plain")]
     #[test_case("GitHub.COM", Some("github.com"); "lowercased")]
