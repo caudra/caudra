@@ -28,7 +28,8 @@ import { commitMessage, type CommitActions, type FileCommands, type RefActions }
 import { commitCount, isMerged, labelTitle, refLabels, relativeTime, requestName, requestTitle, type Label, type Ref, type RefStates } from "./format"
 import { paint, ROW_HEIGHT, type GraphPath, type RowGraph } from "./lanes"
 import type { GraphRequest } from "./requests"
-import { MAX_MARKS, SessionLines, SessionMarks } from "./session-marks"
+import { OriginChip } from "./origin"
+import { markCount, SessionLines, SessionMarks } from "./session-marks"
 import { commitSessions } from "./sessions"
 import type { GraphItem } from "./use-graph"
 
@@ -40,7 +41,7 @@ const DASH = "2 2"
 const ONE_LABEL_ROOM = 2.75
 const LABELS_ROOM = 4.5
 const REQUEST_ROOM = 2.75
-const SESSION_ROOM = 1.25
+const MARK_ROOM = 1.25
 export const GRAPH_ROW = "flex items-center gap-1.5 pr-2 text-[13px] [--graph-halo:var(--background)] hover:bg-accent hover:[--graph-halo:var(--accent)]"
 /** `GRAPH_ROW`'s `gap-1.5`, in pixels. */
 const GRAPH_ROW_GAP = 6
@@ -88,8 +89,8 @@ export function LabelBadge({ label, color, defaultBranch, className }: { label: 
 }
 
 /** A commit's message, which leaves its ref badges, change requests and session marks only the room they need at their narrowest. */
-export function Summary({ labels, requests = 0, sessions = 0, className, children }: { labels: readonly Label[]; requests?: number; sessions?: number; className?: string; children: ReactNode }) {
-  const room = (labels.length === 0 ? 0 : labels.length > 1 ? LABELS_ROOM : ONE_LABEL_ROOM) + requests * REQUEST_ROOM + Math.min(sessions, MAX_MARKS + 1) * SESSION_ROOM
+export function Summary({ labels, requests = 0, marks = 0, className, children }: { labels: readonly Label[]; requests?: number; marks?: number; className?: string; children: ReactNode }) {
+  const room = (labels.length === 0 ? 0 : labels.length > 1 ? LABELS_ROOM : ONE_LABEL_ROOM) + requests * REQUEST_ROOM + marks * MARK_ROOM
   return <span className={cn("min-w-0 shrink-0 truncate", className)} style={{ maxWidth: `calc(100% - ${room}rem)` }}>{children}</span>
 }
 
@@ -196,7 +197,7 @@ export function inHoverCard(target: EventTarget | null): boolean {
 /** A commit, or the incoming or outgoing changes, on the graph. A commit
  * shows its details on hover and its commands on right-click, and opens in
  * a commit tab on a double-click. */
-export function CommitRow({ item: { row, commit }, graph, label, expanded, current, toggle, detail, loadDetail, actions, states, card, setCard }: CommitRowProps) {
+export function CommitRow({ item: { row, commit, origin }, graph, label, expanded, current, toggle, detail, loadDetail, actions, states, card, setCard }: CommitRowProps) {
   const color = paint(row.color)
   const labels = commit ? refLabels(commit.refs, states, states.requests.merged.get(commit.id)) : []
   const requests = commit ? states.requests.open.get(commit.id) : undefined
@@ -208,10 +209,11 @@ export function CommitRow({ item: { row, commit }, graph, label, expanded, curre
     onClick={toggle} onDoubleClick={event => view?.(openIntent(event, true))} onAuxClick={view && onMiddleClick(view)} onKeyDown={event => { if (toggle && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); toggle() } }}>
     <Lanes {...graph} />
     {commit ? <span className="flex min-w-0 flex-1 items-center gap-1.5">
-      <Summary labels={labels} requests={requests?.length} sessions={working.length}>{summary}</Summary>
+      <Summary labels={labels} requests={requests?.length} marks={markCount(working, !!origin)}>{summary}</Summary>
       <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{commit.author}</span>
       <RefBadges labels={labels} color={color} defaultBranch={states.defaultBranch} actions={actions} onMenu={() => setCard?.(false)} />
       <RequestPills requests={requests} />
+      <OriginChip origin={origin} />
       <SessionMarks sessions={working} />
     </span> : <span className="min-w-0 flex-1 truncate text-muted-foreground italic">{summary}</span>}
   </div>
@@ -222,6 +224,7 @@ export function CommitRow({ item: { row, commit }, graph, label, expanded, curre
       <HoverCardContent side="right" align="start" className="w-80 space-y-2 text-xs data-closed:animate-none">
         <p className="font-medium break-words whitespace-pre-wrap">{commitMessage(commit)}</p>
         <p className="text-muted-foreground"><span className="text-foreground">{commit.author}</span> &lt;{commit.email}&gt;</p>
+        {origin && <p className="flex items-center gap-1 text-muted-foreground">Made in <OriginChip origin={origin} labelled /></p>}
         <p className="text-muted-foreground">{relativeTime(commit.committed)} ({new Date(commit.committed * 1000).toLocaleString()})</p>
         {labels.length > 0 && <div className="flex flex-wrap gap-1">{labels.map(label => <LabelBadge key={refKey(label.ref)} label={label} color={color} defaultBranch={states.defaultBranch} />)}</div>}
         <SessionLines sessions={working} />

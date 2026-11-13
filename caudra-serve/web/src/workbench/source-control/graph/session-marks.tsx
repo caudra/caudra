@@ -22,6 +22,9 @@ export function useBranchSessions(worktree: Worktree): BranchSessions {
   return useMemo(() => branchSessions(projects ?? [], worktree, known, pills), [projects, worktree, known, pills])
 }
 
+/** How many icon-sized marks a commit shows: its sessions at work, counted past `MAX_MARKS`, and the session that made it. */
+export const markCount = (sessions: readonly BranchSession[], origin: boolean) => Math.min(sessions.length, MAX_MARKS + 1) + (origin ? 1 : 0)
+
 const sessionTitle = ({ session }: BranchSession) => session.title || session.name
 const stop = (event: SyntheticEvent) => event.stopPropagation()
 

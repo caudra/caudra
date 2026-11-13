@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::ops::Not;
@@ -24,8 +25,12 @@ use caudra_files::scm::remote::WebRemote;
 use caudra_files::scm::repo::{
     BlobSides, BranchStates, Commit, CommitPath, GraphPage, HISTORY_WALK_LIMIT, HistorySource,
     HunkAction, HunkEdit, HunkError, IndexKind, IndexedFile, LineStats, Ref, RefKind, Refs, Repo,
-    Stash, Template, TemplatePaths, Upstream,
+    ScmError, Stash, Template, TemplatePaths, Upstream,
 };
+use caudra_storage::commit_origins::CommitOrigin;
+use caudra_storage::commit_spool::CommitSpool;
+use caudra_storage::id::CaudraId;
+use caudra_storage::sessions::{SessionDatabase, SessionError};
 use caudra_terminal_host::bounded_process::{
     Finished, ProcessError, ProcessGroups, run_apart, run_detached,
 };
@@ -33,6 +38,8 @@ use http::header::ETAG;
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use thiserror::Error;
+use tracing::warn;
 
 use super::diffs::StructureKey;
 use super::files::{bytes_response, not_modified, preview_type};
@@ -142,6 +149,40 @@ fn graph_page() -> usize {
 }
 
 #[derive(Serialize)]
+pub(super) struct GraphReply {
+    #[serde(flatten)]
+    pub page: GraphPage,
+    /// The session that made each commit of the page a session made.
+    pub origins: BTreeMap<String, CommitOriginReply>,
+}
+
+#[derive(Serialize)]
+pub(super) struct CommitOriginReply {
+    pub session: CaudraId,
+    pub title: String,
+    pub cwd: String,
+}
+
+impl From<CommitOrigin> for CommitOriginReply {
+    fn from(origin: CommitOrigin) -> Self {
+        Self {
+            session: origin.session,
+            title: origin.title,
+            cwd: origin.cwd,
+        }
+    }
+}
+
+/// Why the sessions that made some commits could not be read.
+#[derive(Debug, Error)]
+enum OriginsError {
+    #[error(transparent)]
+    Repository(#[from] ScmError),
+    #[error(transparent)]
+    Store(#[from] SessionError),
+}
+
+#[derive(Serialize)]
 pub(super) struct RefsReply {
     #[serde(flatten)]
     pub refs: Refs,
@@ -178,6 +219,8 @@ pub(super) struct CommitDetail {
     /// Whether the commit sits at a shallow clone's edge, its parents never
     /// fetched.
     pub boundary: bool,
+    /// The session that made the commit, when a session did.
+    pub origin: Option<CommitOriginReply>,
 }
 
 #[derive(Deserialize)]
@@ -436,7 +479,7 @@ pub(super) async fn graph(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Query(query): Query<GraphQuery>,
-) -> Result<Json<GraphPage>, ApiError> {
+) -> Result<Json<GraphReply>, ApiError> {
     if query.limit == 0 || query.limit > MAX_GRAPH_PAGE || query.offset > HISTORY_WALK_LIMIT {
         return Err(ApiError::bad(GRAPH_RANGE));
     }
@@ -460,14 +503,59 @@ pub(super) async fn graph(
                 .ok_or_else(|| ApiError::bad(REF_REQUIRED))?,
         ),
     };
+    let node = Arc::clone(&state);
     run(state, id, Access::Read, move |root, _| {
-        Ok(Json(repository(root)?.graph(
-            &source,
-            query.offset,
-            query.limit,
-        )?))
+        let repo = repository(root)?;
+        let page = repo.graph(&source, query.offset, query.limit)?;
+        let commits: Vec<&str> = page
+            .history
+            .commits
+            .iter()
+            .map(|listed| listed.commit.id.as_str())
+            .collect();
+        let origins = origins_of(&node, &repo, &commits);
+        Ok(Json(GraphReply { page, origins }))
     })
     .await
+}
+
+/// The sessions this node shows that made any of `commits`. They only
+/// annotate the history, so a store that cannot say leaves them out.
+fn origins_of(
+    node: &NodeState,
+    repo: &Repo,
+    commits: &[&str],
+) -> BTreeMap<String, CommitOriginReply> {
+    read_origins(node, repo, commits).unwrap_or_else(|error| {
+        warn!(
+            %error,
+            workdir = %repo.workdir().display(),
+            commits = commits.len(),
+            "could not read which sessions made these commits"
+        );
+        BTreeMap::new()
+    })
+}
+
+fn read_origins(
+    node: &NodeState,
+    repo: &Repo,
+    commits: &[&str],
+) -> Result<BTreeMap<String, CommitOriginReply>, OriginsError> {
+    if commits.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let database = SessionDatabase::open_state(&node.state_dir)?;
+    if let Err(error) = database.ingest_commit_spool(&CommitSpool::new(&node.state_dir)) {
+        warn!(%error, "could not store the commits waiting in the commit spool");
+    }
+    let visible = node.host.session_visibility().snapshot(&node.state_dir)?;
+    Ok(database
+        .commit_origins(&repo.common_dir()?, commits)?
+        .into_iter()
+        .filter(|(_, origin)| visible.contains(origin.session))
+        .map(|(commit, origin)| (commit, origin.into()))
+        .collect())
 }
 
 pub(super) async fn refs(
@@ -493,6 +581,7 @@ pub(super) async fn commit_detail(
     Query(query): Query<CommitQuery>,
 ) -> Result<Json<CommitDetail>, ApiError> {
     ops::checked_id(&query.id)?;
+    let node = Arc::clone(&state);
     run(state, id, Access::Read, move |root, _| {
         let repo = repository(root)?;
         let commit = repo.commit(&query.id)?;
@@ -503,6 +592,7 @@ pub(super) async fn commit_detail(
             truncated: listed.truncated,
             web_url: repo.web_remote()?.map(|web| web.commit_url(&commit.id)),
             boundary: repo.boundary(&commit.id)?,
+            origin: origins_of(&node, &repo, &[commit.id.as_str()]).remove(&commit.id),
             commit,
         }))
     })

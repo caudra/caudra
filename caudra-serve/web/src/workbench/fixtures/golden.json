@@ -125,6 +125,13 @@
       "ahead": 1,
       "behind": 0,
       "merge_base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "origins": {
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+        "session": "8C2kCzsB2fJy9MiZos1mS",
+        "title": "Fix the retry loop",
+        "cwd": "/work/repo"
+      }
     }
   },
   "refs": {
@@ -229,7 +236,12 @@
     ],
     "truncated": false,
     "web_url": "https://example.com/team/repo/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "boundary": true
+    "boundary": true,
+    "origin": {
+      "session": "8C2kCzsB2fJy9MiZos1mS",
+      "title": "Fix the retry loop",
+      "cwd": "/work/repo"
+    }
   },
   "range": {
     "files": [

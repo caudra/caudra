@@ -27,6 +27,7 @@ const C1 = "c1c1c1c1"
 const COMMITS_PAGE = "https://example.com/team/repo/commit/"
 const BODY = "Explains the change.\nSee https://example.invalid/issue/1"
 const GRAPH: GitGraph = {
+  origins: {},
   commits: [
     { ...COMMIT, id: C3, summary: "Fix login", author: "Ada", parents: [C2], refs: [{ kind: "head", name: "main" }] },
     { ...COMMIT, id: C2, summary: "Add logout", body: BODY, author: "Grace", parents: [C1] },
@@ -43,6 +44,7 @@ const GRAPH: GitGraph = {
 }
 const detailOf = (id: string): CommitDetail => ({
   ...GRAPH.commits.find(commit => commit.id === id)!,
+  origin: null,
   files: [{ path: "src/b.ts", status: "M", stats: { additions: 3, deletions: 1 } }, { path: "a.ts", status: "A", stats: { additions: 1, deletions: 0 } }],
   truncated: false,
   web_url: `${COMMITS_PAGE}${id}`,

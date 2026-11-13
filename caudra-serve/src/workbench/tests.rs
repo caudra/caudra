@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -22,6 +23,9 @@ use caudra_files::scm::repo::{
     BaseState, BranchState, BranchStates, Commit, Divergence, GraphPage, HistoryCommit,
     HistoryPage, LineStats, Ref, RefKind, RefTarget, Refs, SEPARATE_REPOSITORY, Stash, Upstream,
 };
+use caudra_storage::commit_spool::{CommitSpool, SpoolEvent};
+use caudra_storage::id::CaudraId;
+use caudra_storage::sessions::{Session, SessionDatabase};
 use futures_util::{SinkExt, StreamExt};
 use http::header::{
     ACCEPT_RANGES, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
@@ -43,9 +47,10 @@ use super::ErrorReply;
 use super::caudra::{Kind, Mount, MountsReply};
 use super::files::{HashReply, TreeEntry, TreeReply, hash};
 use super::git::{
-    BinarySide, BinarySides, CommitDetail, CommitFile, DiffReply, GRAPH_RANGE, HIDDEN_REMOTES,
-    MAX_TEMPLATE_PATHS, NO_SIDE, NO_TEXT_DIFF, PATHS_REQUIRED, REF_REQUIRED, RangeReply, RefsReply,
-    RemoteRef, StashesReply, StatusEntry, StatusReply, TEMPLATE_PATHS,
+    BinarySide, BinarySides, CommitDetail, CommitFile, CommitOriginReply, DiffReply, GRAPH_RANGE,
+    GraphReply, HIDDEN_REMOTES, MAX_TEMPLATE_PATHS, NO_SIDE, NO_TEXT_DIFF, PATHS_REQUIRED,
+    REF_REQUIRED, RangeReply, RefsReply, RemoteRef, StashesReply, StatusEntry, StatusReply,
+    TEMPLATE_PATHS,
 };
 use super::replace::{MAX_PREVIEW_BYTES, MAX_PREVIEW_MATCHES};
 use super::streams::{Output, PROTOCOL};
@@ -55,6 +60,7 @@ use crate::node::SELF_PREFIX;
 use crate::projects::PROJECTS_PATH;
 use crate::removals::{Access, Removals};
 use crate::routes::NO_REFERRER;
+use crate::sessions::tests::Message as TranscriptMessage;
 use crate::test_server::{Reply, TestServer, projects_of, self_path};
 
 mod caudra;
@@ -146,6 +152,11 @@ const OTHER_TEMPLATE: &str = "bug.md";
 /// Reached only through the `insteadOf` a test sets up.
 const PUBLISHED_URL: &str = "https://example.invalid/team/repo.git";
 const OTHER_PUBLISHED_URL: &str = "https://example.invalid/team/other.git";
+const ORIGIN_SESSION: [u8; 16] = [1; 16];
+const ORIGIN_TITLE: &str = "Fix the retry loop";
+const ORIGIN_CWD: &str = "/work/repo";
+const MODEL: &str = "test/model";
+const GIT_DIR: &str = ".git";
 const STYLED_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>rect{fill:red}</style><rect style=\"stroke:blue\" width=\"4\" height=\"4\"/></svg>";
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -1183,6 +1194,39 @@ fn graph_follows_its_source_and_pages(_: ()) {
     fixture.refused_read("git/graph?source=all&hide_remotes=origin", HIDDEN_REMOTES);
     fixture.refused_read("git/graph?limit=0", GRAPH_RANGE);
     fixture.refused_read("git/graph?limit=201", GRAPH_RANGE);
+}
+
+#[test_case((); "commit_origin")]
+fn graph_and_commit_detail_name_the_session_a_spooled_commit_came_from(_: ()) {
+    let fixture = Fixture::new();
+    let initial = fixture.head();
+    let made = fixture.commit_file(TWO_LINES, SECOND);
+    let session = Session::<TranscriptMessage, Value, Value>::new(MODEL, ORIGIN_CWD);
+    SessionDatabase::open_state(&fixture.server.state_dir)
+        .unwrap()
+        .save(&session, None)
+        .unwrap();
+    CommitSpool::new(&fixture.server.state_dir)
+        .write(&[SpoolEvent::Made {
+            session: session.id,
+            repository: fixture.root.path().join(GIT_DIR),
+            commit: made.clone(),
+        }])
+        .unwrap();
+    let expected = json!({"session": session.id, "title": session.title, "cwd": ORIGIN_CWD});
+
+    assert_eq!(
+        fixture.json("git/graph")["origins"],
+        json!({ made.as_str(): expected })
+    );
+    assert_eq!(
+        fixture.json(&format!("git/commit?id={made}"))["origin"],
+        expected
+    );
+    assert_eq!(
+        fixture.json(&format!("git/commit?id={initial}"))["origin"],
+        Value::Null
+    );
 }
 
 #[test_case((); "commit_detail")]
@@ -2523,6 +2567,14 @@ fn file_svg_frame_opens_once_with_its_styles(_: ()) {
     );
 }
 
+fn origin() -> CommitOriginReply {
+    CommitOriginReply {
+        session: CaudraId::from_bytes(ORIGIN_SESSION),
+        title: ORIGIN_TITLE.to_owned(),
+        cwd: ORIGIN_CWD.to_owned(),
+    }
+}
+
 #[test_case((); "golden_contract")]
 fn write_and_check_web_contract_fixture(_: ()) {
     let commit = Commit {
@@ -2547,20 +2599,20 @@ fn write_and_check_web_contract_fixture(_: ()) {
         "hash": HashReply { hash: hash(ORIGINAL.as_bytes()) },
         "quick": vec![FILE.to_owned()],
         "status": StatusReply { branch: Some(MAIN.to_owned()), remote: Some(RemoteRef { host: HOSTED_HOST.to_owned(), path: HOSTED_PATH.to_owned() }), conflicts: vec![StatusEntry { path: NESTED_FILE.to_owned(), from: None, status: "!".to_owned(), repository: false }], staged: vec![StatusEntry { path: FILE.to_owned(), from: None, status: "M".to_owned(), repository: false }, StatusEntry { path: RENAMED.to_owned(), from: Some(UNTRACKED.to_owned()), status: "R".to_owned(), repository: false }], unstaged: vec![], untracked: vec![], truncated: false },
-        "graph": GraphPage {
+        "graph": GraphReply { page: GraphPage {
             history: HistoryPage { commits: vec![HistoryCommit { commit: commit.clone(), refs: vec![Ref { kind: RefKind::Head, name: MAIN.to_owned() }, Ref { kind: RefKind::Tag, name: TAG.to_owned() }], boundary: true, remote_only: true }], next: Some(1), head: Some(commit.id.clone()), shallow: true },
             layout: GraphLayout { rows: vec![
                 GraphRow { id: None, kind: RowKind::Outgoing, column: 0, color: LaneColor::Current, input: vec![], output: vec![Lane { id: commit.id.clone(), color: LaneColor::Current, remote_only: false }] },
                 GraphRow { id: Some(commit.id.clone()), kind: RowKind::Head, column: 0, color: LaneColor::Current, input: vec![Lane { id: commit.id.clone(), color: LaneColor::Current, remote_only: false }], output: vec![Lane { id: "b".repeat(40), color: LaneColor::Palette(1), remote_only: true }] },
             ], max_lanes: 1 },
             upstream: Some(upstream.clone()),
-        },
+        }, origins: BTreeMap::from([(commit.id.clone(), origin())]) },
         "refs": RefsReply { refs: Refs { branches: vec![RefTarget { name: MAIN.to_owned(), target: commit.id.clone() }], remotes: vec![RefTarget { name: ORIGIN_MAIN.to_owned(), target: "b".repeat(40) }], tags: vec![], current: Some(MAIN.to_owned()) }, upstream: Some(upstream), remote_names: vec![ORIGIN.to_owned()], branch_states: BranchStates { default: Some(RefTarget { name: ORIGIN_MAIN.to_owned(), target: "b".repeat(40) }), branches: vec![
             BranchState { name: MAIN.to_owned(), kind: RefKind::Branch, upstream: Some(Divergence { name: ORIGIN_MAIN.to_owned(), ahead: 1, behind: 0 }), base: None },
             BranchState { name: FEATURE.to_owned(), kind: RefKind::Branch, upstream: None, base: Some(BaseState::Unmerged { ahead: 2 }) },
             BranchState { name: format!("{ORIGIN}/{FEATURE}"), kind: RefKind::Remote, upstream: None, base: Some(BaseState::Merged) },
         ] }, fetched_at: Some(1) },
-        "commit": CommitDetail { commit: commit.clone(), refs: vec![Ref { kind: RefKind::Head, name: MAIN.to_owned() }], files: vec![CommitFile { path: FILE.to_owned(), from: None, status: "A".to_owned(), stats: Some(LineStats { additions: 1, deletions: 0 }) }, CommitFile { path: "image.png".to_owned(), from: None, status: "M".to_owned(), stats: None }, CommitFile { path: RENAMED.to_owned(), from: Some(UNTRACKED.to_owned()), status: "R".to_owned(), stats: Some(LineStats { additions: 0, deletions: 0 }) }], truncated: false, web_url: Some(format!("{HOSTED_COMMITS}{}", "a".repeat(40))), boundary: true },
+        "commit": CommitDetail { commit: commit.clone(), refs: vec![Ref { kind: RefKind::Head, name: MAIN.to_owned() }], files: vec![CommitFile { path: FILE.to_owned(), from: None, status: "A".to_owned(), stats: Some(LineStats { additions: 1, deletions: 0 }) }, CommitFile { path: "image.png".to_owned(), from: None, status: "M".to_owned(), stats: None }, CommitFile { path: RENAMED.to_owned(), from: Some(UNTRACKED.to_owned()), status: "R".to_owned(), stats: Some(LineStats { additions: 0, deletions: 0 }) }], truncated: false, web_url: Some(format!("{HOSTED_COMMITS}{}", "a".repeat(40))), boundary: true, origin: Some(origin()) },
         "range": RangeReply { files: vec![CommitFile { path: RENAMED.to_owned(), from: Some(FILE.to_owned()), status: "R".to_owned(), stats: Some(LineStats { additions: 1, deletions: 1 }) }], truncated: true },
         "stashes": StashesReply { stashes: vec![Stash { index: 0, id: "c".repeat(40), message: STASH_MESSAGE.to_owned(), branch: None, committed: 1 }] },
         "diff": DiffReply { path: RENAMED.to_owned(), from: Some(FILE.to_owned()), old: ORIGINAL.to_owned(), new: CHANGED.to_owned(), binary: false, structure: Some(to_raw_value(&Structure::new(&diff_untimed(Some(Path::new(RENAMED)), ORIGINAL, CHANGED), ORIGINAL, CHANGED)).unwrap().into()), sides: None },

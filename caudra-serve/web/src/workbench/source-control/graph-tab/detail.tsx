@@ -15,6 +15,7 @@ import { Action, Chevron, ChevronSpace, FileName, Indent, StatusLetter } from ".
 import { changesetFiles, type Changeset, type FileCommands } from "../graph/actions"
 import { relativeTime } from "../graph/format"
 import { paint } from "../graph/lanes"
+import { OriginChip, type OriginTarget } from "../graph/origin"
 import { Badge, CommitFileMenu, OpenFileAction, sum } from "../graph/row"
 import type { GraphItem } from "../graph/use-graph"
 
@@ -116,12 +117,21 @@ export function DetailPane({ item, detail, upstream, close, select, commands, vi
           <dt className="text-muted-foreground">{commit.parents.length === 1 ? "Parent" : "Parents"}</dt>
           <dd className="flex flex-wrap items-center gap-1"><Parents parents={commit.parents} boundary={commit.boundary} verb="Select" go={select} /></dd>
         </>}
+        <OriginRow origin={item.origin} />
       </dl>
       {commit.refs.length > 0 && <div className="flex flex-wrap gap-1">{commit.refs.map(ref => <Badge key={`${ref.kind}:${ref.name}`} reference={ref} color={color} />)}</div>}
       {webUrl && <OpenOnHostButton url={webUrl} />}
       {files}
     </div>
   </section>
+}
+
+/** The session that made a commit, as a row of its details. */
+export function OriginRow({ origin }: { origin?: OriginTarget }) {
+  return origin && <>
+    <dt className="text-muted-foreground">Session</dt>
+    <dd className="flex min-w-0"><OriginChip origin={origin} labelled /></dd>
+  </>
 }
 
 type ParentsProps = { parents: string[]; boundary: boolean; verb: string; go: (id: string) => void }

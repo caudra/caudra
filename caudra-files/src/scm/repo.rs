@@ -428,6 +428,12 @@ impl Repo {
         &self.workdir
     }
 
+    /// The canonical git directory every worktree of the repository shares,
+    /// which names the repository whichever worktree it is opened from.
+    pub fn common_dir(&self) -> Result<PathBuf, ScmError> {
+        self.open()?.common_dir().canonicalize().map_err(read_error)
+    }
+
     /// Whether the repository is a shallow clone, missing the history past
     /// its edge.
     pub fn shallow(&self) -> Result<bool, ScmError> {

@@ -10,7 +10,8 @@ import type { CommitActions } from "../graph/actions"
 import { refLabels, relativeTime, type RefStates } from "../graph/format"
 import { paint, ROW_HEIGHT, type RowGraph } from "../graph/lanes"
 import { CommitMenuItems, Lanes, RefBadges, RequestPills, SELECTED, Summary } from "../graph/row"
-import { SessionMarks } from "../graph/session-marks"
+import { OriginChip } from "../graph/origin"
+import { markCount, SessionMarks } from "../graph/session-marks"
 import { commitSessions } from "../graph/sessions"
 import type { GraphCommit, GraphItem } from "../graph/use-graph"
 import { COLUMN_IDS, COLUMN_LABELS, fittedColumns, gridTemplate, handleSide, resizeColumn, toggleColumn, visibleColumns, type ColumnId, type ColumnSettings } from "./columns"
@@ -148,7 +149,7 @@ function CommitTableRow({ index, item, graph, top, template, visible, focused, s
     switch (id) {
       case "graph": return <div key={id} role="gridcell" className="h-full min-w-0 overflow-hidden"><Lanes {...graph} /></div>
       case "message": return <div key={id} role="gridcell" className="flex min-w-0 items-center gap-1.5 px-2">
-        {commit ? <><RefBadges labels={labels} color={paint(row.color)} defaultBranch={states.defaultBranch} actions={actions(commit)} /><RequestPills requests={requests} /><SessionMarks sessions={working} /><Summary labels={labels} requests={requests?.length} sessions={working.length}>{text(commit.summary)}</Summary></>
+        {commit ? <><RefBadges labels={labels} color={paint(row.color)} defaultBranch={states.defaultBranch} actions={actions(commit)} /><RequestPills requests={requests} /><OriginChip origin={item.origin} /><SessionMarks sessions={working} /><Summary labels={labels} requests={requests?.length} marks={markCount(working, !!item.origin)}>{text(commit.summary)}</Summary></>
           : <span className="truncate text-muted-foreground italic">{markerLabel(item)}</span>}
       </div>
       case "author": return <div key={id} role="gridcell" className={cn(CELL, !current && "text-muted-foreground")}>{commit && text(commit.author)}</div>

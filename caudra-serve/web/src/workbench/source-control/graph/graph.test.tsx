@@ -32,6 +32,7 @@ const FEATURE_LABEL = `[title="${FEATURE}\nMerged into ${UPSTREAM.name}"]`
 const COMMAND = { stdout: "", stderr: "", truncated: false }
 const CONFLICT = 409
 const GRAPH: GitGraph = {
+  origins: {},
   commits: [
     { ...COMMIT, id: "c2", summary: MERGE, parents: ["c1", "f1"], refs: [{ kind: "head", name: "main" }, { kind: "tag", name: "v2" }, { kind: "tag", name: "v2.1" }] },
     { ...COMMIT, id: "f1", summary: "feature work", parents: ["c1"], refs: [{ kind: "branch", name: FEATURE }] },
@@ -51,7 +52,7 @@ const GRAPH: GitGraph = {
   upstream: UPSTREAM,
 }
 const RENAME = { path: "src/c.ts", from: "old/c.ts", status: "R" as const, stats: { additions: 0, deletions: 0 } }
-const DETAIL: CommitDetail = { ...GRAPH.commits[0]!, files: [{ path: "src/a.ts", status: "M", stats: { additions: 1, deletions: 0 } }, RENAME], truncated: false, web_url: null }
+const DETAIL: CommitDetail = { ...GRAPH.commits[0]!, origin: null, files: [{ path: "src/a.ts", status: "M", stats: { additions: 1, deletions: 0 } }, RENAME], truncated: false, web_url: null }
 const entry = (path: string, kind: "file" | "directory") => ({ path, kind, symlink: false, bytes: 0 })
 const WORKTREE_FILES: Record<string, Tree> = { "": { entries: [entry("src", "directory")], truncated: false }, src: { entries: [entry("src/a.ts", "file")], truncated: false } }
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
@@ -138,12 +139,12 @@ test("the sessions at work in a branch's checkout mark its commit in their sideb
   const tree = (id: string, root: string, branch: string) => ({ id, root, branch, main: id === "w1", sessions: [] })
   const session = (id: string, cwd: string) => ({ id, cwd, title: `Session ${id}`, name: id })
   const known = { working: session("working", "/repo/src"), done: session("done", "/wt/feature"), idle: session("idle", "/repo") }
-  const open = mock((_session: object, _placement?: string) => {})
+  const open = mock((_session: object, _placement?: unknown) => {})
   await mount(WORKTREE_FILES, GRAPH, DETAIL, {}, {}, store => {
     store.setState({
       projectTree: [{ id: "p", root: "/repo", name: "repo", worktrees: [tree("w1", "/repo", "main"), tree("w2", "/wt/feature", FEATURE)], sessions: [] }],
       known,
-      statuses: Object.fromEntries(["working", "idle"].map(id => [id, { session: id, state: id, holder: "server", subagents: [], more: 0 }])),
+      statuses: Object.fromEntries((["working", "idle"] as const).map(id => [id, { session: id, state: id, holder: "server" as const, subagents: [], more: 0 }])),
       unseenSessions: { done: true },
       open,
     })
@@ -154,6 +155,18 @@ test("the sessions at work in a branch's checkout mark its commit in their sideb
   expect(marks(FEATURE_WORK).map(mark => mark.title)).toEqual(["Session done\nDone"])
   await act(async () => marks(MERGE)[0]!.click())
   expect(open.mock.calls).toEqual([[known.working, "tab"]])
+})
+
+test("a commit a session made shows a chip that opens the session in a tab of its own, beside its author in the hover card", async () => {
+  const origin = { session: "s1", title: "Fix the login flow", cwd: "/repo" }
+  const open = mock((_session: object, _placement?: unknown) => {})
+  await mount(WORKTREE_FILES, { ...GRAPH, origins: { c2: origin } }, DETAIL, {}, {}, store => store.setState({ open }))
+
+  const chip = (name: string) => row(name).querySelector<HTMLButtonElement>('[data-testid="commit-origin"]')
+  expect(chip("feature work")).toBeNull()
+  expect(chip(MERGE)!.title).toBe(`Made in ${origin.title}`)
+  await act(async () => chip(MERGE)!.click())
+  expect(open.mock.calls).toEqual([[{ id: origin.session, title: origin.title, cwd: origin.cwd }, "tab"]])
 })
 
 test("a shallow history ends in a dashed lane and a notice that fetches more of it, or all of it", async () => {

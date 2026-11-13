@@ -29,6 +29,7 @@ const SUBJECT = "Fix login"
 const BODY = "The session expired a minute early."
 const DETAIL: CommitDetail = {
   id: ID,
+  origin: null,
   summary: SUBJECT,
   body: BODY,
   author: "Ada",
@@ -176,6 +177,17 @@ test("Open on the code host opens the commit's page in a new window", async () =
     await act(async () => button(header(), "Open on example.com").click())
     expect(opened).toHaveBeenCalledWith(PAGE, "_blank", "noopener")
   } finally { opened.mockRestore() }
+})
+
+test("the session that made the commit shows in the header and opens in a tab of its own", async () => {
+  const origin = { session: "s1", title: "Fix the login flow", cwd: "/repo" }
+  const { store } = await mount({ ...DETAIL, origin })
+  const open = mock((_session: object, _placement?: unknown) => {})
+  await act(async () => store.setState({ open }))
+
+  expect(header().textContent).toContain(`Session${origin.title}`)
+  await act(async () => button(header(), `Open session ${origin.title}`).click())
+  expect(open.mock.calls).toEqual([[{ id: origin.session, title: origin.title, cwd: origin.cwd }, "tab"]])
 })
 
 test("a commit without a hosted remote has no Open on button", async () => {

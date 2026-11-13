@@ -39,8 +39,10 @@ const lane = z.strictObject({ id: z.string(), color: laneColor, remote_only: z.b
 const upstreamSchema = z.strictObject({
   name: z.string(), tip: z.string().nullable(), ahead: natural, behind: natural, merge_base: z.string().nullable(),
 })
+const originSchema = z.strictObject({ session: z.string(), title: z.string(), cwd: z.string() })
 export const graphSchema = z.strictObject({
   commits: z.array(z.strictObject({ ...commitFields, refs: z.array(refSchema), boundary: z.boolean(), remote_only: z.boolean().default(false) })),
+  origins: z.record(z.string(), originSchema).default({}),
   next: natural.nullable(),
   head: z.string().nullable(),
   shallow: z.boolean(),
@@ -79,7 +81,7 @@ const changedFiles = {
   })),
   truncated: z.boolean(),
 }
-export const commitDetailSchema = z.strictObject({ ...commitFields, refs: z.array(refSchema), ...changedFiles, web_url: z.string().nullable(), boundary: z.boolean() })
+export const commitDetailSchema = z.strictObject({ ...commitFields, refs: z.array(refSchema), ...changedFiles, web_url: z.string().nullable(), boundary: z.boolean(), origin: originSchema.nullable().default(null) })
 export const rangeSchema = z.strictObject(changedFiles)
 export const stashesSchema = z.strictObject({
   stashes: z.array(z.strictObject({
@@ -164,6 +166,8 @@ export type BinarySides = z.infer<typeof binarySidesSchema>
 export type GitGraph = z.infer<typeof graphSchema>
 export type GitRefs = z.infer<typeof refsSchema>
 export type CommitDetail = z.infer<typeof commitDetailSchema>
+/** The session that made a commit, as Caudra recorded it. */
+export type CommitOrigin = z.infer<typeof originSchema>
 export type RangeFiles = z.infer<typeof rangeSchema>
 export type Stash = z.infer<typeof stashesSchema>["stashes"][number]
 /** The tips a graph walks from, as the graph route takes them. */
