@@ -13,6 +13,8 @@ test.each([
   ["kernels/add.cu", "cpp"],
   ["include/add.cuh", "cpp"],
   ["KERNEL.CU", "cpp"],
+  ["src/pages/index.astro", "astro"],
+  ["A.ASTRO", "astro"],
   ["file.unknownextension", null],
 ])("%p loads the %p syntax", async (path, name) => {
   expect((await language(path))?.language.name ?? null).toBe(name)

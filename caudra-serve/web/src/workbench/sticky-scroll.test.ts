@@ -67,6 +67,18 @@ test.each<[string, string, Extension, Scope[]]>([
     "<?php\nclass Shape {\n  function area() {\n    return 1;\n  }\n}\nfunction draw() {\n  return 2;\n}\n",
     await loaded("index.php"),
     [{ line: 2, end: 5, depth: 0 }, { line: 3, end: 4, depth: 1 }, { line: 7, end: 8, depth: 0 }]],
+  ["an astro frontmatter function and a style rule",
+    "---\nfunction greet(name: string) {\n  return name\n}\n---\n<style>\n  .a {\n    color: red;\n  }\n</style>\n",
+    await loaded("src/pages/index.astro"),
+    [{ line: 2, end: 3, depth: 0 }, { line: 7, end: 8, depth: 0 }]],
+  ["an html script function and a style rule",
+    "<script>\nfunction run() {\n  work()\n}\n</script>\n<style>\n.a {\n  color: red;\n}\n</style>\n",
+    await loaded("index.html"),
+    [{ line: 2, end: 3, depth: 0 }, { line: 7, end: 8, depth: 0 }]],
+  ["a vue typescript setup function",
+    "<script setup lang=\"ts\">\nfunction run(): void {\n  work()\n}\n</script>\n",
+    await loaded("App.vue"),
+    [{ line: 2, end: 3, depth: 0 }]],
   ["plain text", "fn f() {\n    x();\n}\n", [], []],
 ])("scopes of %s", (_, doc, language, expected) => {
   const state = parsed(doc, language)

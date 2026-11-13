@@ -37,13 +37,19 @@ const SCRIPT = new Map([
   ...rules(always, "FunctionDeclaration", "ClassDeclaration", "MethodDeclaration", "InterfaceDeclaration", "EnumDeclaration", "NamespaceDeclaration", "TypeAliasDeclaration"),
   ...rules(holdsFunction, "VariableDeclaration", "PropertyDeclaration", "Property"),
 ])
+const STYLE = new Map(rules(always, "RuleSet", "MediaStatement", "SupportsStatement", "KeyframesStatement"))
+/** Markup pins the definitions in its scripts and the rules in its styles. */
+const MARKUP = new Map([...SCRIPT, ...STYLE])
 /** The syntax nodes that pin their first line, by the name of the editor's language. */
 const DEFINITIONS: ReadonlyMap<string, ReadonlyMap<string, Rule>> = new Map([
   ["javascript", SCRIPT],
   ["typescript", SCRIPT],
   ["rust", new Map(rules(always, "FunctionItem", "ImplItem", "TraitItem", "StructItem", "EnumItem", "UnionItem", "ModItem"))],
   ["python", new Map(rules(always, "FunctionDefinition", "ClassDefinition"))],
-  ["css", new Map(rules(always, "RuleSet", "MediaStatement", "SupportsStatement", "KeyframesStatement"))],
+  ["css", STYLE],
+  ["html", MARKUP],
+  ["vue", MARKUP],
+  ["astro", MARKUP],
   ["json", new Map(rules(always, "Property"))],
   ["cpp", new Map(rules(always, "FunctionDefinition", "NamespaceDefinition", "ClassSpecifier", "StructSpecifier", "UnionSpecifier", "EnumSpecifier"))],
   ["go", new Map(rules(always, "FunctionDecl", "MethodDecl", "TypeSpec"))],
