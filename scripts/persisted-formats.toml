@@ -405,3 +405,8 @@ reason = "CLI report printed to stdout, never read back"
 path = "workcell/crates/workspace-scm/src/lib.rs"
 const = "MAX_GIT_VERSION_BYTES"
 reason = "Output size limit"
+
+[[exempt]]
+path = "caudra-serve/src/terminal/screen/picture.rs"
+const = "GIF_VERSION_END"
+reason = "Last byte of a GIF file's signature, set by the GIF format"
