@@ -113,6 +113,20 @@ const DRAFT: &str = "R-6SAVE: only the tab that opened the session saves its cli
     its host keeps the record however empty. The host's record keeps the mode a joined tab picks \
     (a_picked_mode_reaches_the_record_its_session_runs_under)";
 #[cfg(unix)]
+const QUEUED_PROMPTS: &str = "R-6QUEUEDCTL: a joined tab's copy refuses a controller placing, \
+    reading, sending on or taking over its queued prompts, and a plan choice, as lane B's remote \
+    tab does (a_remote_tab_offers_its_queue_but_not_its_queued_prompts, \
+    a_remote_tab_refuses_a_controller_the_queued_prompts_it_cannot_ask_its_host_for). Nothing is \
+    lost: since R-6PRIVACY a joined tab publishes nothing, so a hub's controllers reach the host's \
+    session, where these work, and never a joined tab's copy. The tab's own user replaces, sends \
+    on and makes the plan choice through the queue asks its copy forwards";
+#[cfg(unix)]
+const PUBLICATION: &str = "R-6EXC2: a joined tab holds no publication of its own; the host \
+    publishes its session. A joined tab losing its hub is pinned by \
+    a_remote_tab_whose_link_dropped_opens_its_session_again_in_place, \
+    a_dropped_tab_the_host_refuses_says_why_and_asks_again_only_when_told and \
+    a_dropped_tab_detached_before_it_opens_again_stays_closed";
+#[cfg(unix)]
 const RESTORED: &[&str] = &[
     "app::tests::background_runtime::a_background_completion_during_a_transition_is_delivered_once",
     "agent::tests::a_continue_resumes_the_cut_off_turn_in_its_route",
@@ -212,7 +226,26 @@ const DRAFTED: &[&str] = &[
     "event_loop::peers::tests::saved_by_the_writer::a_tab_saves_through_whoever_writes_its_session",
     "event_loop::tests::a_published_tab_whose_draft_is_cleared_keeps_its_session",
     "event_loop::tests::a_tab_whose_draft_is_cleared_leaves_no_session",
+    "event_loop::peers::tests::vacate::a_save_held_up_for_seconds_agrees_within_the_deadline",
+    "event_loop::peers::tests::vacate::a_save_outlasting_the_deadline_refuses_the_removal",
     "event_loop::tests::an_untouched_tab_leaves_no_session",
+];
+
+#[cfg(unix)]
+const QUEUED_PROMPTS_CONTROLLED: &[&str] = &[
+    "event_loop::control::tests::a_controller_places_reads_and_sends_waiting_prompts",
+    "event_loop::control::tests::a_controller_plan_prompt_takes_its_plan_choice",
+    "event_loop::control::tests::a_controller_replaces_the_running_turn_with_a_waiting_prompt",
+    "event_loop::control::tests::a_refused_send_leaves_the_prompt_held",
+    "event_loop::control::tests::a_refused_takeover_leaves_the_prompt_waiting_and_the_run_going",
+    "event_loop::control::tests::a_takeover_refused_after_the_take_puts_the_prompt_back",
+    "event_loop::control::tests::a_takeover_with_no_run_going_keeps_one_copy_ahead_of_the_queue",
+];
+
+#[cfg(unix)]
+const PUBLISHED: &[&str] = &[
+    "event_loop::linked::tests::a_publication_answered_before_settling_is_held_without_a_flash",
+    "event_loop::linked::tests::withdrawing_a_tab_leaves_its_native_lease_and_runtime_owned::test_case_1_close_exposure",
 ];
 
 /// The tests whose tabs run their sessions in place whatever [`HOST_ENV`] says, by name as the
@@ -224,6 +257,8 @@ const IN_PLACE_ONLY: &[(&[&str], &str)] = &[
     (CONTROLLED, CONTROLLER),
     (TAKEN_OVER, TAKEOVER),
     (DRAFTED, DRAFT),
+    (QUEUED_PROMPTS_CONTROLLED, QUEUED_PROMPTS),
+    (PUBLISHED, PUBLICATION),
 ];
 
 /// Makes the guard each session a tab opens stops its runtime through.
@@ -680,6 +715,7 @@ struct HostedReads {
     answers: Arc<AnswerBroker>,
     permissions: Arc<PermissionManager>,
     subagent_cancels: Arc<CancelMap<String>>,
+    stored_history: SharedHistory,
 }
 
 impl HostedReads {
@@ -703,6 +739,7 @@ impl HostedReads {
                 answers: Arc::clone(&reads.answers),
                 permissions: Arc::clone(&reads.permissions),
                 subagent_cancels: Arc::clone(&reads.subagent_cancels),
+                stored_history: Arc::clone(&reads.shares.history),
             },
         );
     }
@@ -751,6 +788,15 @@ pub(crate) fn runtime_session_goal(handles: &AgentHandles) -> GoalHandle {
 pub(crate) fn runtime_events(handles: &AgentHandles) -> SessionEvents {
     HostedReads::of(handles.session_id())
         .map_or_else(|| handles.events.clone(), |hosted| hosted.events)
+}
+
+/// The history whoever runs the session `handles` reads holds, which a joined tab's copy only
+/// follows.
+pub(crate) fn runtime_stored_history(handles: &AgentHandles) -> SharedHistory {
+    HostedReads::of(handles.session_id()).map_or_else(
+        || Arc::clone(&handles.history),
+        |hosted| hosted.stored_history,
+    )
 }
 
 /// The queue whoever runs the session `handles` reads claims its runs from, which a joined

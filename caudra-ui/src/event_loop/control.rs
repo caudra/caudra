@@ -1944,6 +1944,7 @@ mod tests {
     };
     use crate::test_host::{
         runtime_cancels, runtime_events, runtime_history, runtime_learner, runtime_queue,
+        runtime_stored_history,
     };
     use crate::{AppSession, SessionTab};
 
@@ -5960,6 +5961,7 @@ mod tests {
     #[test_case(false, false ; "a_prompt_naming_a_waiting_message")]
     #[test_case(false, true ; "a_compaction_naming_a_waiting_message")]
     fn a_controller_submission_naming_a_known_message_is_refused(stored: bool, compaction: bool) {
+        const COMPACTION_UNLISTED: &str = "the tab must list the compaction its runtime queued";
         let (runtime, ctx) = paused_runtime();
         let mut runtime = Box::new(runtime);
         let items = History::new(vec![Message::user(REMOTE_PROMPT.into())]).into_items();
@@ -5969,16 +5971,16 @@ mod tests {
             label: EARLIER_TITLE.into(),
         };
         if stored {
-            runtime
-                .handles
-                .history
-                .store(Arc::new(HistorySnapshot::new(items)));
+            runtime_stored_history(&runtime.handles).store(Arc::new(HistorySnapshot::new(items)));
         } else {
-            runtime
-                .handles
-                .queue
+            runtime_queue(&runtime.handles)
                 .compact(Some(message), Some(controller.clone()))
                 .unwrap();
+            follow_until(
+                &mut runtime,
+                |runtime| !runtime.app.queue.snapshot_entries().is_empty(),
+                COMPACTION_UNLISTED,
+            );
         }
         let waiting = runtime.app.queue.snapshot_entries();
         let mut input = runtime
