@@ -862,12 +862,17 @@ impl HostRpc {
                 prompt,
                 admission,
                 plan_choice,
+                displayed,
             } => {
-                let input = self.input(prompt).await?;
+                let input = Box::new(self.input(prompt).await?);
                 let controller = self.stamped();
                 self.queue(
                     |reply| QueueRequest::Submit {
-                        prompt: QueuePrompt::Prepared(Box::new(input)),
+                        prompt: if displayed {
+                            QueuePrompt::Shown(input)
+                        } else {
+                            QueuePrompt::Prepared(input)
+                        },
                         admission,
                         controller,
                         plan_choice,
@@ -1639,6 +1644,7 @@ mod tests {
                     prompt: prompt(),
                     admission: PromptAdmission::Queue,
                     plan_choice: None,
+                    displayed: false,
                 },
                 "a remote prompt is a queue submit the host resolves (C5), never a client-built input",
             ),
@@ -1718,6 +1724,7 @@ mod tests {
                 prompt: prompt(),
                 admission: PromptAdmission::Steer,
                 plan_choice: None,
+                displayed: false,
             }),
             Kind::Compact => Row::Remote(Op::QueueCompact {
                 message_id: CaudraId::generate(),
@@ -3017,6 +3024,7 @@ mod tests {
             },
             admission: PromptAdmission::Queue,
             plan_choice: None,
+            displayed: false,
         }
     }
 
@@ -3130,6 +3138,7 @@ mod tests {
                 },
                 admission: PromptAdmission::Queue,
                 plan_choice: None,
+                displayed: false,
             },
         ] {
             requests
@@ -3181,6 +3190,7 @@ mod tests {
             },
             admission: PromptAdmission::Queue,
             plan_choice: None,
+            displayed: false,
         }
     }
 

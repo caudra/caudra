@@ -1685,6 +1685,9 @@ pub struct QueueAdmission {
 pub enum QueuePrompt {
     Draft(QueuedMessage),
     Prepared(Box<AgentInput>),
+    /// A prompt its client shows already, which runs alone and unannounced, as a tab's own
+    /// prompt does.
+    Shown(Box<AgentInput>),
 }
 
 #[cfg_attr(

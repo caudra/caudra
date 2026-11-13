@@ -33,6 +33,8 @@ pub enum QueueAsk {
         id: QueueItemId,
         input: Box<AgentInput>,
         admission: PromptAdmission,
+        /// Whether the tab shows the prompt already, as one it started.
+        displayed: bool,
     },
     /// A compaction the tab queued as `id` in what it shows.
     Compact(QueueItemId),

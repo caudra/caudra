@@ -893,6 +893,7 @@ impl SessionRuntime {
                 id,
                 input,
                 admission: PromptAdmission::Queue,
+                displayed: true,
             });
         }
         Ok(id)
@@ -1083,10 +1084,9 @@ impl SessionRuntime {
                         controller,
                         plan_choice,
                     ),
-                    QueuePrompt::Prepared(input) => {
-                        self.app
-                            .submit_prepared_prompt(input, admission, controller, plan_choice)
-                    }
+                    QueuePrompt::Prepared(input) | QueuePrompt::Shown(input) => self
+                        .app
+                        .submit_prepared_prompt(input, admission, controller, plan_choice),
                 };
                 let result = match outcome {
                     SubmitOutcome::Started(effects) => {

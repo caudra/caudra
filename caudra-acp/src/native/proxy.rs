@@ -245,6 +245,7 @@ impl RemoteControl {
                     prompt: input_prompt(&input),
                     admission: PromptAdmission::Queue,
                     plan_choice: None,
+                    displayed: false,
                 }),
                 reply,
                 |outcome| match QueueAdmission::try_from(outcome)?.outcome {
@@ -516,6 +517,7 @@ impl RemoteControl {
                 ..
             } => self.ask(
                 Ok(Op::QueueSubmit {
+                    displayed: matches!(prompt, QueuePrompt::Shown(_)),
                     prompt: queue_prompt(prompt),
                     admission,
                     plan_choice,
@@ -1019,11 +1021,15 @@ pub(super) fn queue_operation(ask: QueueAsk) -> WireOperation {
             expected_revision: None,
         },
         QueueAsk::Submit {
-            input, admission, ..
+            input,
+            admission,
+            displayed,
+            ..
         } => Op::QueueSubmit {
             prompt: input_prompt(&input),
             admission,
             plan_choice: None,
+            displayed,
         },
         QueueAsk::Compact(_) => Op::Compact,
     }
@@ -1069,7 +1075,7 @@ fn queued_prompt(message: QueuedMessage) -> WirePrompt {
 fn queue_prompt(prompt: QueuePrompt) -> WirePrompt {
     match prompt {
         QueuePrompt::Draft(message) => queued_prompt(message),
-        QueuePrompt::Prepared(input) => input_prompt(&input),
+        QueuePrompt::Prepared(input) | QueuePrompt::Shown(input) => input_prompt(&input),
     }
 }
 
@@ -1419,6 +1425,7 @@ mod tests {
             }]),
             admission: PromptAdmission::Queue,
             plan_choice: None,
+            displayed: false,
         } ;
         "documents"
     )]

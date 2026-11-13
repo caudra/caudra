@@ -325,6 +325,20 @@ impl SessionQueue {
         ))
     }
 
+    /// Queues `input`, which its client shows already, to run alone and unannounced once its
+    /// turn comes.
+    pub fn submit_shown(
+        &self,
+        input: AgentInput,
+        controller: Option<Controller>,
+    ) -> Result<QueueItemId, ControlError> {
+        self.push(QueueItem::shown(
+            self.routed(input),
+            self.generations.current(),
+            controller,
+        ))
+    }
+
     /// Queues an item its host built in full, in the mode the host gave it,
     /// under the generation new items wait under.
     pub fn push(&self, mut item: QueueItem) -> Result<QueueItemId, ControlError> {

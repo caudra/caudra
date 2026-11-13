@@ -86,6 +86,12 @@
       "prompt": { "text": "next", "message_id": null, "images": [], "documents": [{ "url": "media://brief.pdf", "filename": "brief.pdf", "page_count": 2, "data": "JVBERi0xLjQ=" }], "mentions": [], "commits": [], "paste_ranges": [], "preamble": [{ "role": "user", "content": [{ "Text": { "text": "$ git status\nclean" } }], "display_text": null, "kind": "turn", "steering": null, "task_event": null, "workflow_event": null, "automation_event": null, "autopilot_event": null, "peer_event": null, "standing_reminder": null, "reasoning_source": null, "tool_result_image_owners": [], "refused_tool_calls": {}, "tool_result_documents": {}, "documents": [], "retained_output_refs": [], "retained_subagent_ids": [], "is_compaction_summary": false, "padding": false }], "prompt": { "qualified_name": "github:review", "arguments": { "focus": "next" } } },
       "admission": "steer"
     },
+    {
+      "type": "queue_submit",
+      "prompt": { "text": "started", "message_id": null, "images": [], "documents": [], "mentions": [], "commits": [], "paste_ranges": [] },
+      "admission": "queue",
+      "displayed": true
+    },
     { "type": "queue_compact", "message_id": "CGw4ifARhGjBNex5waXix" },
     {
       "type": "queue_edit",

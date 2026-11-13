@@ -548,6 +548,7 @@ fn enqueue<T: Into<Action>>(app: &App, handles: &AgentHandles, actions: Vec<T>) 
                 id,
                 input,
                 admission: PromptAdmission::Queue,
+                displayed: true,
             });
         }
     }

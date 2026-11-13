@@ -2049,6 +2049,7 @@ impl App {
                 id,
                 input,
                 admission,
+                displayed: false,
             });
         }
         let position = shared
@@ -2072,6 +2073,7 @@ impl App {
                     id,
                     input,
                     admission: PromptAdmission::Interrupt,
+                    displayed: false,
                 });
             }
         };

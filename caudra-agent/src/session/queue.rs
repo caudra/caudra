@@ -63,6 +63,21 @@ impl QueueItem {
         admission: PromptAdmission,
         controller: Option<Controller>,
     ) -> Self {
+        Self::built(input, run_id, admission, controller, false)
+    }
+
+    /// A prompt the caller built in full and shows already, waiting under `run_id`.
+    pub fn shown(input: AgentInput, run_id: u64, controller: Option<Controller>) -> Self {
+        Self::built(input, run_id, PromptAdmission::Queue, controller, true)
+    }
+
+    fn built(
+        input: AgentInput,
+        run_id: u64,
+        admission: PromptAdmission,
+        controller: Option<Controller>,
+        displayed: bool,
+    ) -> Self {
         Self::Message {
             text: input.message.clone(),
             image_count: input.images.len(),
@@ -70,7 +85,7 @@ impl QueueItem {
             input: Box::new(input),
             run_id,
             admission,
-            displayed: false,
+            displayed,
             prepared: true,
             controller,
         }

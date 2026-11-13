@@ -992,9 +992,10 @@ impl InteractiveHandle {
                 plan_choice,
                 reply,
             } => {
-                let input = match prompt {
-                    QueuePrompt::Draft(message) => drafted_input(message),
-                    QueuePrompt::Prepared(input) => *input,
+                let (input, shown) = match prompt {
+                    QueuePrompt::Draft(message) => (drafted_input(message), false),
+                    QueuePrompt::Prepared(input) => (*input, false),
+                    QueuePrompt::Shown(input) => (*input, true),
                 };
                 let prompter = controller.clone();
                 let admitted = if input.is_blank() && !input.resume {
@@ -1022,6 +1023,9 @@ impl InteractiveHandle {
                             .current()
                             .map_or_else(|| self.cancels.min_run_id(), |run_id| run_id + 1);
                         Ok(match admission {
+                            PromptAdmission::Queue if shown => queue
+                                .submit_shown(input, controller)
+                                .map(|id| QueueOutcome::Queued(self.receipt(id))),
                             PromptAdmission::Queue => queue
                                 .submit(input, admission, controller)
                                 .map(|id| QueueOutcome::Queued(self.receipt(id))),

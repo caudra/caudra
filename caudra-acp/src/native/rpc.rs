@@ -449,6 +449,9 @@ pub enum WireOperation {
         admission: PromptAdmission,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plan_choice: Option<PlanChoice>,
+        /// The client shows the prompt already, so it runs alone and unannounced.
+        #[serde(default, skip_serializing_if = "is_false")]
+        displayed: bool,
     },
     QueueCompact {
         message_id: CaudraId,
