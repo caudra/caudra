@@ -106,6 +106,8 @@ export function remoteActions(client: Client, run: GitRunner["run"], sync: Sync)
     fetch: () => run("Fetch", () => client.fetchRemote()),
     fetchMore: () => run("Fetch More", () => client.fetchRemote({ deepen: FETCH_MORE_COMMITS })),
     fetchAll: () => run("Fetch All", () => client.fetchRemote({ unshallow: true })),
+    fetchRemotes: () => run("Fetch All Remotes", () => client.fetchRemote({ all: true })),
+    fetchRemote: (remote: string) => run(`Fetch ${remote}`, () => client.fetchRemote({ remote })),
     pull: (rebase = false) => run(rebase ? "Pull (Rebase)" : "Pull", () => client.pull({ rebase })),
     push: (force = false) => sync.kind === "publish" ? publish() : run(force ? "Force Push" : "Push", () => client.push({ force })),
     sync: () => sync.kind === "publish" ? publish()

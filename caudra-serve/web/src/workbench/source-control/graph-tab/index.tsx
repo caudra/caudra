@@ -3,7 +3,7 @@ import { useVirtualizer } from "@tanstack/react-virtual"
 import { useDefaultLayout, usePanelRef } from "react-resizable-panels"
 import { cn } from "cn"
 import {
-  ArrowDownIcon, ArrowUpIcon, CaseSensitiveIcon, ChevronDownIcon, ChevronUpIcon, CloudDownloadIcon, ListFilterIcon, LoaderCircleIcon,
+  ArrowDownIcon, ArrowUpIcon, CaseSensitiveIcon, ChevronDownIcon, ChevronUpIcon, ListFilterIcon, LoaderCircleIcon,
   LocateFixedIcon, PanelRightIcon, RefreshCwIcon,
 } from "lucide-react"
 
@@ -21,6 +21,7 @@ import { worktreeRefOf } from "../../use-worktree"
 import { useCommitDetail } from "../commit-detail"
 import { syncState } from "../model"
 import { Action, GitOutputPanel } from "../parts"
+import { FetchButton } from "../toolbar"
 import { remoteActions, useGitRunner, useRefs } from "../use-git"
 import { useInWorktree } from "../working-tree"
 import { changesetOf, commitActions, fileCommands } from "../graph/actions"
@@ -159,7 +160,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
       <span className="flex-1" />
       {git.running && <span role="status" className="truncate text-xs text-muted-foreground">{git.running}…</span>}
       <Action label="Go to Current History Item" disabled={!graph.head} onClick={() => { if (graph.head) setPending(graph.head) }}><LocateFixedIcon /></Action>
-      <Action label="Fetch" disabled={busy} onClick={() => { void actions.fetch() }}><CloudDownloadIcon /></Action>
+      <FetchButton actions={actions} remotes={refs?.remote_names ?? []} busy={busy} />
       <Action label="Pull" disabled={busy} onClick={() => { void actions.pull() }}><ArrowDownIcon /></Action>
       <Action label="Push" disabled={busy} onClick={() => { void actions.push() }}><ArrowUpIcon /></Action>
       <Action label="Refresh" disabled={busy} onClick={() => { void git.run("Refresh", async () => undefined) }}><RefreshCwIcon className={cn(graph.loading && "animate-spin motion-reduce:animate-none")} /></Action>
@@ -170,7 +171,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
       <ResizablePanel id="commits" minSize="160px" className="flex min-h-0 min-w-0 flex-col">
         <CommitTable label="Commits" items={graph.items} graphs={graphs} graphWidth={graphWidth} columns={columns} setColumns={setColumns}
           selected={selected} select={index => select(index)} activate={activate} search={search} matches={matchSet}
-          markerLabel={markerLabel} actions={commit => commitActions(commit, client, git, setDialog, { view: intent => view(commit.id, intent) })} states={states} scroll={scroll} virtualizer={virtualizer}
+          markerLabel={markerLabel} actions={commit => commitActions(commit, client, git, setDialog, { view: intent => view(commit.id, intent) }, { remotes: refs?.remote_names ?? [], states })} states={states} scroll={scroll} virtualizer={virtualizer}
           rowId={index => `${rowPrefix}-${index}`} status={status}
           footer={graph.shallow && graph.next === null && <ShallowNotice actions={actions} busy={busy} />} />
       </ResizablePanel>

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { useVirtualizer } from "@tanstack/react-virtual"
-import { ArrowDownIcon, ArrowUpIcon, CloudDownloadIcon, GitGraphIcon, ListFilterIcon, LocateFixedIcon, RefreshCwIcon } from "lucide-react"
+import { ArrowDownIcon, ArrowUpIcon, GitGraphIcon, ListFilterIcon, LocateFixedIcon, RefreshCwIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu"
@@ -13,6 +13,7 @@ import { useShownCommit, worktreeRefOf } from "../../use-worktree"
 import { FileViewAction, GRAPH_VIEW, useFileView, viewLabel } from "../file-view"
 import { changeRows, syncState, toggled, type ChangeRow } from "../model"
 import { Action, Section } from "../parts"
+import { FetchButton } from "../toolbar"
 import { remoteActions, type GitRunner } from "../use-git"
 import { useInWorktree } from "../working-tree"
 import { changesetFiles, changesetOf, commitActions, fileCommands, type Changeset } from "./actions"
@@ -148,14 +149,14 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
   const lineActions = (commit: GraphCommit) => commitActions(commit, client, git, setDialog, {
     view: () => openInTab.commit(worktreeRefOf(worktree), commit.id),
     showInGraph: () => openInTab.graph(worktreeRefOf(worktree), commit.id),
-  })
+  }, { remotes: refs?.remote_names ?? [], states })
   const markerLabel = (item: GraphItem) => item.row.kind === "incoming" ? `Incoming Changes${graph.upstream ? ` (${graph.upstream.name})` : ""}` : "Outgoing Changes"
 
   return <Section title="Graph" open={open} toggle={toggle} className={className} actions={<>
     <Action label="Open Graph" onClick={() => openInTab.graph(worktreeRefOf(worktree))}><GitGraphIcon /></Action>
     <SourceMenu source={source} setSource={setSource} refs={refs} extra={<DropdownMenuItem onSelect={() => setTree(!tree)}>{viewLabel(tree)}</DropdownMenuItem>}><Button variant="ghost" size="icon-xs" className="rounded-sm" aria-label="Graph source"><ListFilterIcon /></Button></SourceMenu>
     <Action label="Go to Current History Item" disabled={!graph.head} onClick={goToCurrent}><LocateFixedIcon /></Action>
-    <Action label="Fetch" disabled={busy} onClick={() => { void actions.fetch() }}><CloudDownloadIcon /></Action>
+    <FetchButton actions={actions} remotes={refs?.remote_names ?? []} busy={busy} />
     <Action label="Pull" disabled={busy} onClick={() => { void actions.pull() }}><ArrowDownIcon /></Action>
     <Action label="Push" disabled={busy} onClick={() => { void actions.push() }}><ArrowUpIcon /></Action>
     <Action label="Refresh" disabled={busy} onClick={() => { void git.run("Refresh", async () => undefined) }}><RefreshCwIcon /></Action>

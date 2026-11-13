@@ -4,7 +4,7 @@ import { act } from "react"
 import { tabId, worktreeKey } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
 import { WorkbenchError } from "../../client"
-import type { CommitDetail, FetchRequest, GitGraph, GitStatus, GraphQuery, Tree } from "../../schema"
+import type { CommitDetail, FetchRequest, GitGraph, GitRefs, GitStatus, GraphQuery, Tree } from "../../schema"
 import { GRAPH_VIEW } from "../file-view"
 import { mountSourceControl, unmountAll } from "../testing"
 import { FETCH_MORE_COMMITS } from "../use-git"
@@ -65,14 +65,22 @@ afterAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", cl
 const SHALLOW: GitGraph = { ...GRAPH, shallow: true, commits: [GRAPH.commits[0]!, { ...GRAPH.commits[1]!, boundary: true }] }
 const SHALLOW_NOTICE = "History is shallow: older commits were not cloned"
 
-async function mount(children = WORKTREE_FILES, graph: GitGraph | ((query: GraphQuery) => GitGraph) = GRAPH, detail: CommitDetail = DETAIL) {
+const REFS: GitRefs = {
+  branches: [{ name: "main", target: "c2" }, { name: FEATURE, target: "f1" }], remotes: [{ name: UPSTREAM.name, target: UPSTREAM.tip }], tags: [],
+  current: "main", upstream: UPSTREAM, remote_names: ["origin"], branch_states: BRANCH_STATES,
+}
+
+async function mount(children = WORKTREE_FILES, graph: GitGraph | ((query: GraphQuery) => GitGraph) = GRAPH, detail: CommitDetail = DETAIL, refs: Partial<GitRefs> = {}) {
   const client = {
-    refs: async () => ({ branches: [{ name: "main", target: "c2" }, { name: FEATURE, target: "f1" }], remotes: [{ name: UPSTREAM.name, target: UPSTREAM.tip }], tags: [], current: "main", upstream: UPSTREAM, remote_names: ["origin"], branch_states: BRANCH_STATES }),
+    refs: async () => ({ ...REFS, ...refs }),
     graph: mock(async (query: GraphQuery) => typeof graph === "function" ? graph(query) : graph),
     fetchRemote: mock(async (_request?: FetchRequest) => COMMAND),
     commitDetail: mock(async (_id: string) => detail),
     range: mock(async (_base: string, _head: string) => ({ files: DETAIL.files, truncated: false })),
     deleteTag: mock(async (_name: string) => COMMAND),
+    deleteRemoteBranch: mock(async (_name: string) => COMMAND),
+    switchBranch: mock(async (_name: string) => COMMAND),
+    fastForwardSwitch: mock(async (_name: string) => COMMAND),
     deleteBranch: mock(async (_name: string, force?: boolean) => {
       if (!force) throw new WorkbenchError(CONFLICT, `${FEATURE} is not fully merged`)
       return COMMAND
@@ -239,6 +247,57 @@ test("deleting a branch with unmerged commits asks again before forcing it", asy
 
   expect(client.deleteBranch.mock.calls).toEqual([[FEATURE, false], [FEATURE, true]])
   expect(document.querySelector('[role="dialog"]')).toBeNull()
+})
+
+const REMOTE_FEATURE = `origin/${FEATURE}`
+/** The graph with `feature`'s commit named only by its remote branch. */
+const REMOTE_GRAPH: GitGraph = { ...GRAPH, commits: [GRAPH.commits[0]!, { ...GRAPH.commits[1]!, refs: [{ kind: "remote", name: REMOTE_FEATURE }] }] }
+const remoteFeature = (upstream: { ahead: number; behind: number } | null) => ({
+  branch_states: { ...BRANCH_STATES, branches: [{ name: FEATURE, kind: "branch" as const, upstream: upstream && { name: REMOTE_FEATURE, ...upstream }, base: null }] },
+})
+const openRemoteMenu = () => act(async () => { row("feature work").querySelector(`[title="${REMOTE_FEATURE}"]`)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })) })
+
+test("a remote branch's menu fetches its remote, and deletes it on the remote once confirmed", async () => {
+  const { client } = await mount(WORKTREE_FILES, REMOTE_GRAPH)
+  await openRemoteMenu()
+  await act(async () => menuItem("Fetch origin").click())
+  expect(client.fetchRemote.mock.calls).toEqual([[{ remote: "origin" }]])
+
+  await openRemoteMenu()
+  await act(async () => menuItem("Delete Remote Branch…").click())
+  expect(document.querySelector('[role="dialog"]')!.textContent).toContain(`${FEATURE} is deleted on origin, for everyone who fetches from it`)
+  await act(async () => dialogButton("Delete Remote Branch").click())
+  expect(client.deleteRemoteBranch.mock.calls).toEqual([[REMOTE_FEATURE]])
+})
+
+test.each<[string, { ahead: number; behind: number } | null, string | null, string[]]>([
+  ["a local branch that tracks it and is behind fast-forwards", { ahead: 0, behind: 2 }, "Fast-forward and Switch", ["fastForwardSwitch"]],
+  ["a local branch that is behind can still switch as it is", { ahead: 0, behind: 2 }, "Switch Only", ["switchBranch"]],
+  ["a local branch that diverged only switches as it is", { ahead: 1, behind: 2 }, "Switch Only", ["switchBranch"]],
+  ["a local branch level with it switches at once", { ahead: 0, behind: 0 }, null, ["switchBranch"]],
+  ["no local branch switches at once", null, null, ["switchBranch"]],
+])("checking out a remote branch: %s", async (_, upstream, choice, called) => {
+  const { client } = await mount(WORKTREE_FILES, REMOTE_GRAPH, DETAIL, remoteFeature(upstream))
+  await openRemoteMenu()
+  await act(async () => menuItem("Checkout").click())
+  if (choice) {
+    const buttons = [...document.querySelectorAll('[role="dialog"] button')].map(button => button.textContent)
+    expect(buttons.includes("Fast-forward and Switch")).toBe(upstream!.ahead === 0)
+    await act(async () => dialogButton(choice).click())
+  }
+
+  const calls = { switchBranch: client.switchBranch.mock.calls, fastForwardSwitch: client.fastForwardSwitch.mock.calls }
+  expect(Object.entries(calls).filter(([, made]) => made.length > 0).map(([name, made]) => [name, made])).toEqual(called.map(name => [name, [[REMOTE_FEATURE]]]))
+})
+
+test("with more than one remote, Fetch offers every remote and each one", async () => {
+  const { client } = await mount(WORKTREE_FILES, GRAPH, DETAIL, { remote_names: ["origin", "upstream"] })
+  await act(async () => { document.querySelector('[aria-label="More Fetch Actions"]')!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" })) })
+  await act(async () => menuItem("Fetch All Remotes").click())
+  await act(async () => { document.querySelector('[aria-label="More Fetch Actions"]')!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" })) })
+  await act(async () => menuItem("Fetch upstream").click())
+
+  expect(client.fetchRemote.mock.calls).toEqual([[{ all: true }], [{ remote: "upstream" }]])
 })
 
 test("Copy Tag offers each of a commit's tags", async () => {

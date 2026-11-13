@@ -137,9 +137,12 @@ export function workbenchClient(id: string, options: Options) {
     push: (request: PushRequest = {}) => command("push", request),
     pull: (request: PullRequest = {}) => command("pull", request),
     switchBranch: (branch: string, refuse_dirty?: string) => command("switch", { branch, ...(refuse_dirty ? { refuse_dirty } : {}) }),
+    /** Switches to a remote branch's local branch, moved up to it first. */
+    fastForwardSwitch: (branch: string) => command("switch", { branch, fast_forward: true }),
     createBranch: (name: string, from?: string) => command("branch", { name, from }),
     deleteBranch: (name: string, force = false) => command("branch/delete", { name, force }),
     deleteTag: (name: string) => command("tag/delete", { name }),
+    deleteRemoteBranch: (name: string) => command("remote-branch/delete", { name }),
     checkoutDetached: (commitId: string) => command("checkout-detached", { id: commitId }),
     tag: (request: TagRequest) => command("tag", request),
     cherryPick: (commitId: string) => command("cherry-pick", { id: commitId }),

@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { cn } from "cn"
-import { ArrowDownIcon, ArrowUpIcon, ChevronDownIcon, CloudUploadIcon, MoreHorizontalIcon, RefreshCwIcon } from "lucide-react"
+import { ArrowDownIcon, ArrowUpIcon, ChevronDownIcon, CloudDownloadIcon, CloudUploadIcon, MoreHorizontalIcon, RefreshCwIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import {
@@ -13,12 +13,36 @@ import type { ActionDialog } from "../dialogs"
 import type { Stash, StashRequest } from "../schema"
 import { viewLabel } from "./file-view"
 import { SYNC_BLOCKED, syncLabel, type Sync } from "./model"
+import { Action } from "./parts"
 import { useStashes, type GitRunner, type RemoteActions } from "./use-git"
 
-type RemoteProps = { git: GitRunner; sync: Sync; actions: RemoteActions; confirm: (dialog: ActionDialog) => void }
+type RemoteProps = { git: GitRunner; sync: Sync; actions: RemoteActions; remotes: readonly string[]; confirm: (dialog: ActionDialog) => void }
 
-/** Pull, push, force push and fetch, each off when the branch's state rules it out. */
-function RemoteItems({ git, sync, actions, confirm }: RemoteProps) {
+/** Fetch All Remotes, then a fetch of each remote. */
+export function FetchItems({ remotes, actions, disabled }: { remotes: readonly string[]; actions: RemoteActions; disabled: boolean }) {
+  return <>
+    <DropdownMenuItem disabled={disabled} onSelect={() => { void actions.fetchRemotes() }}>Fetch All Remotes</DropdownMenuItem>
+    {remotes.map(remote => <DropdownMenuItem key={remote} disabled={disabled} onSelect={() => { void actions.fetchRemote(remote) }}><span className="truncate">Fetch {remote}</span></DropdownMenuItem>)}
+  </>
+}
+
+/** Fetch, beside a menu that fetches every remote or one, where there is more than one. */
+export function FetchButton({ actions, remotes, busy }: { actions: RemoteActions; remotes: readonly string[]; busy: boolean }) {
+  const several = remotes.length > 1
+  const fetch = <Action label="Fetch" disabled={busy} className={cn(several && "rounded-r-none")} onClick={() => { void actions.fetch() }}><CloudDownloadIcon /></Action>
+  if (!several) return fetch
+  return <span className="inline-flex">
+    {fetch}
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild><Button variant="ghost" size="icon-xs" className="w-4 rounded-sm rounded-l-none" aria-label="More Fetch Actions"><ChevronDownIcon /></Button></DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-48"><FetchItems remotes={remotes} actions={actions} disabled={busy} /></DropdownMenuContent>
+    </DropdownMenu>
+  </span>
+}
+
+/** Pull, push, force push and fetch, each off when the branch's state rules
+ * it out, and with more than one remote, a fetch of each or all. */
+function RemoteItems({ git, sync, actions, remotes, confirm }: RemoteProps) {
   const remote = sync.kind === "sync" || sync.kind === "fetch"
   const idle = !git.running
   return <>
@@ -30,6 +54,7 @@ function RemoteItems({ git, sync, actions, confirm }: RemoteProps) {
       run: async () => { await actions.push(true) },
     })}>Force Push…</DropdownMenuItem>
     <DropdownMenuItem disabled={!idle || sync.kind === "no-remote" || sync.kind === "loading"} onSelect={() => { void actions.fetch() }}>Fetch</DropdownMenuItem>
+    {remotes.length > 1 && <FetchItems remotes={remotes} actions={actions} disabled={!idle} />}
   </>
 }
 
@@ -63,6 +88,7 @@ type MoreMenuProps = {
   git: GitRunner
   sync: Sync
   actions: RemoteActions
+  remotes: readonly string[]
   tree: boolean
   setTree: (tree: boolean) => void
   confirm: (dialog: ActionDialog) => void
@@ -70,7 +96,7 @@ type MoreMenuProps = {
 }
 
 /** Pull, push, fetch and stash commands, the graph tab, and how the changes show. */
-export function MoreMenu({ client, git, sync, actions, tree, setTree, confirm, openGraph }: MoreMenuProps) {
+export function MoreMenu({ client, git, sync, actions, remotes, tree, setTree, confirm, openGraph }: MoreMenuProps) {
   const [open, setOpen] = useState(false)
   const stashes = useStashes(client, open, git.generation)
   const idle = !git.running
@@ -95,7 +121,7 @@ export function MoreMenu({ client, git, sync, actions, tree, setTree, confirm, o
   return <DropdownMenu open={open} onOpenChange={setOpen}>
     <DropdownMenuTrigger asChild><Button variant="ghost" size="icon-xs" className="rounded-sm" aria-label="More Actions…"><MoreHorizontalIcon /></Button></DropdownMenuTrigger>
     <DropdownMenuContent align="end" className="w-56">
-      <RemoteItems git={git} sync={sync} actions={actions} confirm={confirm} />
+      <RemoteItems git={git} sync={sync} actions={actions} remotes={remotes} confirm={confirm} />
       <DropdownMenuSeparator />
       <DropdownMenuSub>
         <DropdownMenuSubTrigger disabled={!idle}>Stash</DropdownMenuSubTrigger>

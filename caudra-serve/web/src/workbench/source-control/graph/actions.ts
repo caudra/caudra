@@ -7,7 +7,7 @@ import type { OpenIntent, useOpenInTab } from "../../open"
 import type { RangeFiles } from "../../schema"
 import { commitDetail, type Client } from "../commit-detail"
 import type { GitRunner } from "../use-git"
-import type { Ref } from "./format"
+import { commitCount, splitRemoteBranch, type Ref, type RefStates } from "./format"
 import type { GraphCommit, GraphItem, GraphState } from "./use-graph"
 
 const CONFLICT = 409
@@ -32,14 +32,21 @@ export type CommitActions = {
 }
 
 /** What the ref menu offers for one ref. Checkout and delete are null where
- * they cannot apply, as on the checked-out branch, and delete is absent for a
- * remote branch. */
+ * they cannot apply, as on the checked-out branch. A remote branch is
+ * deleted on its remote, and fetches from it. */
 export type RefActions = {
   copyName: () => void
   checkout: (() => void) | null
   branchFrom: () => void
-  remove?: (() => void) | null
+  remove: (() => void) | null
+  /** The remote a remote branch fetches from, and the fetch. */
+  fetch?: { remote: string; run: () => void }
 }
+
+/** What the ref menu reads of the repository: its remotes, and how each branch stands. */
+export type RefContext = { remotes: readonly string[]; states: RefStates }
+
+const commits = (count: number) => `${commitCount(count)} ${count === 1 ? "commit" : "commits"}`
 
 /** What an expanded graph row lists: one commit's files, or, with a `base`,
  * every file that changed from `base` to `revision`. `key` names it. */
@@ -84,7 +91,7 @@ export function commitMessage(commit: Pick<GraphCommit, "summary" | "body">): st
 }
 
 /** What the commit menu does to `commit`, asking through `confirm` first where it changes the repository. */
-export function commitActions(commit: GraphCommit, client: Client, git: GitRunner, confirm: (dialog: ActionDialog) => void, open: Pick<CommitActions, "view" | "showInGraph">): CommitActions {
+export function commitActions(commit: GraphCommit, client: Client, git: GitRunner, confirm: (dialog: ActionDialog) => void, open: Pick<CommitActions, "view" | "showInGraph">, context: RefContext): CommitActions {
   const short = commit.id.slice(0, SHORT_HASH)
   const checkout = () => confirm({
     title: `Check out ${short}?`, description: "HEAD moves to this commit, detached from any branch. Commits made there belong to no branch until you create one.", action: "Checkout",
@@ -102,12 +109,23 @@ export function commitActions(commit: GraphCommit, client: Client, git: GitRunne
     checkout,
     branch: () => branchFrom(commit.id, short),
     tags: commit.refs.filter(ref => ref.kind === "tag").map(ref => ref.name),
-    ref: ref => ({
-      copyName: () => copy(ref.name, "Name"),
-      checkout: ref.kind === "head" ? null : ref.kind === "tag" ? checkout : () => { void git.run(`Switch to ${ref.name}`, () => client.switchBranch(ref.name)) },
-      branchFrom: () => branchFrom(ref.name),
-      ...ref.kind === "remote" ? {} : { remove: ref.kind === "head" ? null : ref.kind === "tag" ? () => deleteTag(ref.name, client, git, confirm) : () => deleteBranch(ref.name, false, client, git, confirm) },
-    }),
+    ref: ref => {
+      const common = { copyName: () => copy(ref.name, "Name"), branchFrom: () => branchFrom(ref.name) }
+      switch (ref.kind) {
+        case "head": return { ...common, checkout: null, remove: null }
+        case "tag": return { ...common, checkout, remove: () => deleteTag(ref.name, client, git, confirm) }
+        case "branch": return { ...common, checkout: () => switchTo(ref.name, client, git), remove: () => deleteBranch(ref.name, false, client, git, confirm) }
+        case "remote": {
+          const split = splitRemoteBranch(ref.name, context.remotes)
+          return {
+            ...common,
+            checkout: () => checkoutRemote(ref.name, split?.[1] ?? null, context.states, client, git, confirm),
+            remove: split && (() => deleteRemoteBranch(ref.name, split, client, git, confirm)),
+            ...split && { fetch: { remote: split[0], run: () => { void git.run(`Fetch ${split[0]}`, () => client.fetchRemote({ remote: split[0] })) } } },
+          }
+        }
+      }
+    },
     tag: () => confirm({
       title: "Create tag", description: `The tag names ${short}. With a message, it is an annotated tag.`, action: "Create Tag", initial: "", label: "Tag name", note: "Tag message (optional)",
       run: async (name, message) => { await git.run(`Create tag ${name}`, () => client.tag({ name, id: commit.id, ...message.trim() ? { message: message.trim() } : {} })) },
@@ -134,6 +152,39 @@ function deleteBranch(name: string, force: boolean, client: Client, git: GitRunn
       }))
       if (unmerged) deleteBranch(name, true, client, git, confirm)
     },
+  })
+}
+
+function switchTo(name: string, client: Client, git: GitRunner) {
+  void git.run(`Switch to ${name}`, () => client.switchBranch(name))
+}
+
+/** Switches to the remote branch `name`. When its local branch `local`
+ * tracks it and is behind, asks first whether to fast-forward that branch,
+ * which a branch with commits of its own cannot. */
+function checkoutRemote(name: string, local: string | null, states: RefStates, client: Client, git: GitRunner, confirm: (dialog: ActionDialog) => void) {
+  const upstream = local === null ? undefined : states.branches.get(local)?.upstream
+  if (!upstream || upstream.name !== name || upstream.behind === 0) { switchTo(name, client, git); return }
+  const switchOnly = { action: "Switch Only", run: async () => { await git.run(`Switch to ${local}`, () => client.switchBranch(name)) } }
+  if (upstream.ahead > 0) {
+    confirm({
+      title: `${local} has diverged from ${name}`, ...switchOnly,
+      description: `${local} has ${commits(upstream.ahead)} that ${name} lacks and is ${commits(upstream.behind)} behind it, so it cannot fast-forward. Switch Only checks out ${local} as it is.`,
+    })
+    return
+  }
+  confirm({
+    title: `Fast-forward ${local}?`, action: "Fast-forward and Switch", secondary: switchOnly,
+    description: `${local} is ${commits(upstream.behind)} behind ${name}. Fast-forward moves it up to ${name} before switching to it. Switch Only checks out ${local} as it is.`,
+    run: async () => { await git.run(`Fast-forward ${local}`, () => client.fastForwardSwitch(name)) },
+  })
+}
+
+function deleteRemoteBranch(name: string, [remote, branch]: [string, string], client: Client, git: GitRunner, confirm: (dialog: ActionDialog) => void) {
+  confirm({
+    title: `Delete remote branch ${name}?`, action: "Delete Remote Branch", destructive: true,
+    description: `${branch} is deleted on ${remote}, for everyone who fetches from it. Its commits stay where other branches and tags reach them.`,
+    run: async () => { await git.run(`Delete remote branch ${name}`, () => client.deleteRemoteBranch(name)) },
   })
 }
 

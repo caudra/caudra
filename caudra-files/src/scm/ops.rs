@@ -16,7 +16,8 @@ use tracing::debug;
 
 use crate::fs::tree::GitMark;
 use crate::scm::repo::{
-    Commit, RefTarget, Refs, Repo, ScmError, configured_globally, valid_branch_name, valid_tag_name,
+    Commit, RefTarget, Refs, Repo, ScmError, configured_globally, split_remote_branch,
+    valid_branch_name, valid_tag_name,
 };
 
 /// How long one git command may run.
@@ -80,6 +81,8 @@ pub const STASH_CHANGED: &str = "The stash changed since it was listed; reload i
 pub const STASH_EXCLUSIVE: &str =
     "Stash either the staged changes or everything including untracked files, not both";
 pub const DEEPEN_EXCLUSIVE: &str = "Fetch either some more history or all of it, not both";
+pub const FETCH_ALL_EXCLUSIVE: &str =
+    "Fetch either every remote or one remote or refspec, not both";
 pub const NOT_SHALLOW: &str = "The history is complete; there is no older history to fetch";
 pub const INVALID_REFSPEC: &str = "That refspec cannot be fetched";
 pub const UNCOMMITTED_BEFORE: &str = "Commit or stash your changes before you check out";
@@ -107,6 +110,8 @@ pub enum OpsError {
     StashExclusive,
     #[error("{DEEPEN_EXCLUSIVE}")]
     DeepenExclusive,
+    #[error("{FETCH_ALL_EXCLUSIVE}")]
+    FetchAllExclusive,
     #[error("{NOT_SHALLOW}")]
     NotShallow,
     #[error("{NO_SUCH_REMOTE} {0}")]
@@ -197,6 +202,7 @@ impl OpsError {
             | Self::InvalidTag
             | Self::StashExclusive
             | Self::DeepenExclusive
+            | Self::FetchAllExclusive
             | Self::InvalidRefspec
             | Self::InvalidRemote
             | Self::InvalidUrl => Refusal::Invalid,
@@ -287,6 +293,9 @@ pub struct FetchRequest {
     /// or remote-tracking branch, never forced.
     #[serde(default)]
     pub refspec: Option<String>,
+    /// Fetches every remote, which no `remote` or `refspec` can narrow.
+    #[serde(default)]
+    pub all: bool,
 }
 
 #[derive(Deserialize)]
@@ -333,6 +342,10 @@ pub struct SwitchRequest {
     /// refuse while tracked files have uncommitted changes.
     #[serde(default)]
     pub refuse_dirty: Option<String>,
+    /// For a remote branch whose local branch exists, first moves that local
+    /// branch up to it, which git refuses unless it only moves forward.
+    #[serde(default)]
+    pub fast_forward: bool,
 }
 
 #[derive(Deserialize)]
@@ -352,6 +365,12 @@ pub struct DeleteBranchRequest {
 
 #[derive(Deserialize)]
 pub struct DeleteTagRequest {
+    pub name: String,
+}
+
+#[derive(Deserialize)]
+pub struct DeleteRemoteBranchRequest {
+    /// The remote branch by short name, such as `origin/topic`.
     pub name: String,
 }
 
@@ -570,6 +589,9 @@ pub fn fetch(
     runner: &dyn Runner,
     request: FetchRequest,
 ) -> Result<GitOutput, OpsError> {
+    if request.all && (request.remote.is_some() || request.refspec.is_some()) {
+        return Err(OpsError::FetchAllExclusive);
+    }
     let fetched = match &request.refspec {
         Some(refspec) => {
             let remote = remote_for(repo, request.remote.as_deref());
@@ -583,6 +605,9 @@ pub fn fetch(
     let mut command = args(&["fetch"]);
     if fetched.is_none() {
         command.push("--prune".to_owned());
+    }
+    if request.all {
+        command.push("--all".to_owned());
     }
     match (request.deepen, request.unshallow) {
         (Some(_), true) => return Err(OpsError::DeepenExclusive),
@@ -776,7 +801,8 @@ pub fn pull(repo: &Repo, runner: &dyn Runner, request: PullRequest) -> Result<Gi
 }
 
 /// Switches to a branch. A remote branch switches to the local branch of its
-/// name, or to a new one tracking it.
+/// name, moved up to it first when the request asks, or to a new one
+/// tracking it.
 pub fn switch(
     repo: &Repo,
     runner: &dyn Runner,
@@ -798,28 +824,45 @@ pub fn switch(
     }
     let refs = repo.refs()?;
     let named = |targets: &[RefTarget]| targets.iter().any(|target| target.name == request.branch);
-    let command = if named(&refs.branches) {
-        args(&["switch", &request.branch])
-    } else if named(&refs.remotes) {
-        match local_branch_of(repo, &refs, &request.branch)? {
-            Some(local) => args(&["switch", &local]),
-            None => args(&["switch", "--track", &request.branch]),
-        }
-    } else {
+    if named(&refs.branches) {
+        return git(repo, runner, &args(&["switch", &request.branch]));
+    }
+    if !named(&refs.remotes) {
         return Err(OpsError::NoSuchBranch(request.branch));
+    }
+    let Some(local) = local_branch_of(repo, &refs, &request.branch)? else {
+        return git(repo, runner, &args(&["switch", "--track", &request.branch]));
     };
-    git(repo, runner, &command)
+    if !request.fast_forward {
+        return git(repo, runner, &args(&["switch", &local]));
+    }
+    let remote_ref = format!("{REMOTE_REFS}{}", request.branch);
+    if refs.current.as_deref() == Some(&local) {
+        return git(repo, runner, &args(&["merge", "--ff-only", &remote_ref]));
+    }
+    let moved = git(
+        repo,
+        runner,
+        &args(&["fetch", ".", &format!("{remote_ref}:{BRANCH_REFS}{local}")]),
+    )?;
+    let switched = git(repo, runner, &args(&["switch", &local]))?;
+    Ok(GitOutput {
+        stdout: moved.stdout + &switched.stdout,
+        stderr: moved.stderr + &switched.stderr,
+        truncated: moved.truncated || switched.truncated,
+    })
 }
 
 /// The local branch that `git switch --track` would create for the remote
 /// branch `remote`, when one of that name already exists.
 fn local_branch_of(repo: &Repo, refs: &Refs, remote: &str) -> Result<Option<String>, OpsError> {
-    Ok(repo
-        .remote_names()?
-        .iter()
-        .find_map(|name| remote.strip_prefix(name.as_str())?.strip_prefix('/'))
-        .filter(|local| refs.branches.iter().any(|branch| branch.name == *local))
-        .map(str::to_owned))
+    let remotes = repo.remote_names()?;
+    Ok(
+        split_remote_branch(remote, remotes.iter().map(String::as_str))
+            .map(|(_, branch)| branch)
+            .filter(|local| refs.branches.iter().any(|branch| branch.name == *local))
+            .map(str::to_owned),
+    )
 }
 
 /// Creates a branch at `from`, or at `HEAD`, and switches to it. It starts at
@@ -889,6 +932,41 @@ pub fn delete_branch(
     }
     let flag = if request.force { "-D" } else { "-d" };
     git(repo, runner, &args(&["branch", flag, &request.name]))
+}
+
+/// Deletes a branch on its remote, and with it the remote-tracking branch.
+pub fn delete_remote_branch(
+    repo: &Repo,
+    runner: &dyn Runner,
+    request: DeleteRemoteBranchRequest,
+) -> Result<GitOutput, OpsError> {
+    if !repo
+        .refs()?
+        .remotes
+        .iter()
+        .any(|remote| remote.name == request.name)
+    {
+        return Err(OpsError::NoSuchBranch(request.name));
+    }
+    let remotes = repo.remote_names()?;
+    let Some((remote, branch)) =
+        split_remote_branch(&request.name, remotes.iter().map(String::as_str))
+    else {
+        return Err(OpsError::NoSuchRemote(request.name));
+    };
+    if !valid_branch_name(branch) {
+        return Err(OpsError::InvalidBranch);
+    }
+    git(
+        repo,
+        runner,
+        &args(&[
+            "push",
+            "--delete",
+            remote,
+            &format!("{BRANCH_REFS}{branch}"),
+        ]),
+    )
 }
 
 pub fn delete_tag(
@@ -1158,7 +1236,9 @@ mod tests {
     #[test_case(|repo, git| delete_tag(repo, git, DeleteTagRequest { name: TAG.to_owned() }), Refusal::Missing ; "delete_unknown_tag")]
     #[test_case(|repo, git| tag(repo, git, TagRequest { name: "v1".to_owned(), id: "HEAD".to_owned(), message: None }), Refusal::Invalid ; "tag_symbolic_id")]
     #[test_case(|repo, git| cherry_pick(repo, git, RevisionRequest { id: "-n".to_owned() }), Refusal::Invalid ; "id_option")]
-    #[test_case(|repo, git| switch(repo, git, SwitchRequest { branch: "gone".to_owned(), refuse_dirty: None }), Refusal::Missing ; "unknown_branch")]
+    #[test_case(|repo, git| switch(repo, git, SwitchRequest { branch: "gone".to_owned(), refuse_dirty: None, fast_forward: false }), Refusal::Missing ; "unknown_branch")]
+    #[test_case(|repo, git| delete_remote_branch(repo, git, DeleteRemoteBranchRequest { name: REMOTE_BRANCH.to_owned() }), Refusal::Missing ; "delete_unknown_remote_branch")]
+    #[test_case(|repo, git| fetch(repo, git, FetchRequest { all: true, remote: Some(ORIGIN.to_owned()), ..FetchRequest::default() }), Refusal::Invalid ; "fetch_all_and_one")]
     #[test_case(|repo, git| stash(repo, git, StashRequest { message: None, staged_only: true, include_untracked: true }), Refusal::Invalid ; "stash_exclusive")]
     #[test_case(|repo, git| stash_entry(repo, git, StashEntryRequest { index: 0, id: None }, StashAction::Pop), Refusal::Missing ; "no_stash")]
     #[test_case(|repo, git| undo_commit(repo, git).map(|undone| undone.output), Refusal::Conflict ; "root_commit")]
@@ -1260,11 +1340,146 @@ mod tests {
         let request = SwitchRequest {
             branch: ORIGIN_MAIN.to_owned(),
             refuse_dirty: None,
+            fast_forward: false,
         };
         switch(&repo, &runner, request).unwrap();
 
         assert_eq!(runner.ran.borrow()[0].args, expected);
         assert_eq!(repo.current_branch().unwrap().as_deref(), Some(MAIN));
+    }
+
+    /// A clone of a repository whose `main` gained a commit after the clone
+    /// took it, so the clone's `main` is one behind `origin/main`, and whose
+    /// `topic` the clone has only as `origin/topic`.
+    fn behind_origin() -> (TempDir, TempDir, Repo) {
+        let (origin, _) = repository();
+        run_git(origin.path(), &["branch", BRANCH]);
+        let tmp = TempDir::new().unwrap();
+        let url = format!("file://{}", origin.path().display());
+        run_git(tmp.path(), &["clone", "-q", &url, ORIGIN]);
+        let clone = tmp.path().join(ORIGIN);
+        for (key, value) in [("user.name", "Ada"), ("user.email", "ada@example.invalid")] {
+            run_git(&clone, &["config", key, value]);
+        }
+        fs::write(origin.path().join(FILE), SECOND).unwrap();
+        run_git(origin.path(), &["commit", "-qam", SECOND]);
+        run_git(&clone, &["fetch", "-q"]);
+        run_git(&clone, &["switch", "-qc", MERGED]);
+        let repo = Repo::discover(&clone).unwrap();
+        (origin, tmp, repo)
+    }
+
+    fn fast_forward_to(branch: &str) -> SwitchRequest {
+        SwitchRequest {
+            branch: branch.to_owned(),
+            refuse_dirty: None,
+            fast_forward: true,
+        }
+    }
+
+    #[test]
+    fn a_fast_forward_switch_moves_the_local_branch_up_to_the_remote_one() {
+        let (_origin, _tmp, repo) = behind_origin();
+        let runner = Recording::default();
+
+        switch(&repo, &runner, fast_forward_to(ORIGIN_MAIN)).unwrap();
+
+        let ran: Vec<_> = runner
+            .ran
+            .borrow()
+            .iter()
+            .map(|asked| asked.args.clone())
+            .collect();
+        assert_eq!(
+            ran,
+            [
+                vec!["fetch", ".", "refs/remotes/origin/main:refs/heads/main"],
+                vec!["switch", MAIN]
+            ]
+        );
+        assert_eq!(repo.current_branch().unwrap().as_deref(), Some(MAIN));
+        assert_eq!(
+            run_git(repo.workdir(), &["log", "-1", "--format=%s"]),
+            SECOND
+        );
+    }
+
+    #[test]
+    fn a_fast_forward_switch_to_the_checked_out_branchs_upstream_merges_it() {
+        let (_origin, _tmp, repo) = behind_origin();
+        run_git(repo.workdir(), &["switch", "-q", MAIN]);
+        let runner = Recording::default();
+
+        switch(&repo, &runner, fast_forward_to(ORIGIN_MAIN)).unwrap();
+
+        assert_eq!(
+            runner.ran.borrow()[0].args,
+            ["merge", "--ff-only", "refs/remotes/origin/main"]
+        );
+        assert_eq!(
+            run_git(repo.workdir(), &["log", "-1", "--format=%s"]),
+            SECOND
+        );
+    }
+
+    #[test]
+    fn a_fast_forward_switch_refuses_a_local_branch_that_diverged() {
+        let (_origin, _tmp, repo) = behind_origin();
+        run_git(repo.workdir(), &["switch", "-q", MAIN]);
+        fs::write(repo.workdir().join(FILE), TAG).unwrap();
+        run_git(repo.workdir(), &["commit", "-qam", TAG]);
+        run_git(repo.workdir(), &["switch", "-q", MERGED]);
+
+        let error = switch(&repo, &Recording::default(), fast_forward_to(ORIGIN_MAIN)).unwrap_err();
+
+        assert_eq!(error.refusal(), Refusal::Failed, "{error}");
+        assert_eq!(repo.current_branch().unwrap().as_deref(), Some(MERGED));
+        assert_eq!(
+            run_git(repo.workdir(), &["log", "-1", "--format=%s", MAIN]),
+            TAG
+        );
+    }
+
+    #[test]
+    fn deleting_a_remote_branch_deletes_it_on_the_remote_and_here() {
+        let (origin, _tmp, repo) = behind_origin();
+        let runner = Recording::default();
+
+        let request = DeleteRemoteBranchRequest {
+            name: REMOTE_BRANCH.to_owned(),
+        };
+        delete_remote_branch(&repo, &runner, request).unwrap();
+
+        assert_eq!(
+            runner.ran.borrow()[0].args,
+            ["push", "--delete", ORIGIN, "refs/heads/topic"]
+        );
+        assert_eq!(
+            run_git(origin.path(), &["branch", "--format=%(refname:short)"]),
+            MAIN
+        );
+        assert!(
+            !repo
+                .refs()
+                .unwrap()
+                .remotes
+                .iter()
+                .any(|remote| remote.name == REMOTE_BRANCH)
+        );
+    }
+
+    #[test]
+    fn fetching_every_remote_prunes_them_all() {
+        let (_origin, _tmp, repo) = behind_origin();
+        let runner = Recording::default();
+
+        let request = FetchRequest {
+            all: true,
+            ..FetchRequest::default()
+        };
+        fetch(&repo, &runner, request).unwrap();
+
+        assert_eq!(runner.ran.borrow()[0].args, ["fetch", "--prune", "--all"]);
     }
 
     #[test]
@@ -1628,6 +1843,7 @@ mod tests {
         let request = SwitchRequest {
             branch: BRANCH.to_owned(),
             refuse_dirty: Some(SUBJECT.to_owned()),
+            fast_forward: false,
         };
 
         let switched = switch(&repo, &runner, request);

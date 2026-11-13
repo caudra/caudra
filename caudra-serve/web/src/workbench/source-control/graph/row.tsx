@@ -133,16 +133,17 @@ function LabelItems({ label: { ref, twin }, actions, heading }: { label: Label; 
   </>
 }
 
+const DELETE_LABEL = { head: "Delete Branch…", branch: "Delete Branch…", remote: "Delete Remote Branch…", tag: "Delete Tag…" }
+
 function RefItems({ reference, actions }: { reference: Ref; actions: RefActions }) {
-  const { checkout, remove } = actions
+  const { checkout, remove, fetch } = actions
   return <>
     <DropdownMenuItem onSelect={actions.copyName}>Copy Name</DropdownMenuItem>
     <DropdownMenuItem disabled={!checkout} onSelect={() => checkout?.()}>{reference.kind === "tag" ? "Checkout (Detached)…" : "Checkout"}</DropdownMenuItem>
     <DropdownMenuItem onSelect={actions.branchFrom}>Create Branch From…</DropdownMenuItem>
-    {remove !== undefined && <>
-      <DropdownMenuSeparator />
-      <DropdownMenuItem variant="destructive" disabled={!remove} onSelect={() => remove?.()}>{reference.kind === "tag" ? "Delete Tag…" : "Delete Branch…"}</DropdownMenuItem>
-    </>}
+    {fetch && <DropdownMenuItem onSelect={fetch.run}>Fetch {fetch.remote}</DropdownMenuItem>}
+    <DropdownMenuSeparator />
+    <DropdownMenuItem variant="destructive" disabled={!remove} onSelect={() => remove?.()}>{DELETE_LABEL[reference.kind]}</DropdownMenuItem>
   </>
 }
 

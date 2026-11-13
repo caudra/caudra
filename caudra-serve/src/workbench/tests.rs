@@ -12,10 +12,10 @@ use caudra_diff::wire::Structure;
 use caudra_files::fs::confined::{EntryKind, MAX_FILE_BYTES};
 use caudra_files::scm::graph::{GraphLayout, GraphRow, Lane, LaneColor, RowKind};
 use caudra_files::scm::ops::{
-    BRANCH_EXISTS, CURRENT_BRANCH, DEEPEN_EXCLUSIVE, DETACHED, GitOutput, INVALID_BRANCH,
-    INVALID_ID, INVALID_REFSPEC, INVALID_REMOTE, INVALID_TAG, INVALID_URL, MESSAGE_REQUIRED,
-    NO_REMOTE, NO_SUCH_STASH, NO_SUCH_TAG, NOT_SHALLOW, NOTHING_STAGED, NOTHING_TRACKED,
-    REMOTE_TAKEN, ROOT_COMMIT, STASH_CHANGED, STASH_EXCLUSIVE, UNCOMMITTED_AFTER,
+    BRANCH_EXISTS, CURRENT_BRANCH, DEEPEN_EXCLUSIVE, DETACHED, FETCH_ALL_EXCLUSIVE, GitOutput,
+    INVALID_BRANCH, INVALID_ID, INVALID_REFSPEC, INVALID_REMOTE, INVALID_TAG, INVALID_URL,
+    MESSAGE_REQUIRED, NO_REMOTE, NO_SUCH_STASH, NO_SUCH_TAG, NOT_SHALLOW, NOTHING_STAGED,
+    NOTHING_TRACKED, REMOTE_TAKEN, ROOT_COMMIT, STASH_CHANGED, STASH_EXCLUSIVE, UNCOMMITTED_AFTER,
     UNCOMMITTED_BEFORE, UNMERGED, UNRESOLVED, Undone,
 };
 use caudra_files::scm::repo::{
@@ -1397,6 +1397,29 @@ fn refs_tell_the_upstream_and_sync_moves_it(_: ()) {
 
     fixture.ok("git/switch", json!({"branch": "origin/remote-only"}));
     assert_eq!(fixture.json("git/refs")["current"], "remote-only");
+    fixture.ok(
+        "git/switch",
+        json!({"branch": ORIGIN_MAIN, "fast_forward": true}),
+    );
+    assert_eq!(fixture.json("git/refs")["current"], MAIN);
+    fixture.ok("git/fetch", json!({"all": true}));
+    fixture.refused(
+        "git/fetch",
+        json!({"all": true, "remote": ORIGIN}),
+        StatusCode::BAD_REQUEST,
+        FETCH_ALL_EXCLUSIVE,
+    );
+    fixture.ok(
+        "git/remote-branch/delete",
+        json!({"name": "origin/remote-only"}),
+    );
+    assert!(
+        !fixture.json("git/refs")["remotes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|remote| remote["name"] == "origin/remote-only")
+    );
     assert_eq!(
         fixture
             .post("git/fetch", json!({"remote": "nowhere"}))

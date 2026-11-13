@@ -76,7 +76,7 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
   return <Section title="Changes" open={open} toggle={toggle} className={className} actions={<>
     <Action label={commitLabel(primary)} reason={blocker(primary)} onClick={() => { void commit(primary) }}><CheckIcon /></Action>
     <Action label="Refresh" disabled={!!git.running} onClick={() => { void git.run("Refresh", async () => { await workbench.refresh() }) }}><RefreshCwIcon /></Action>
-    <MoreMenu client={client} git={git} sync={sync} actions={actions} tree={tree} setTree={setTree} confirm={setDialog} openGraph={() => openInTab.graph(worktreeRefOf(worktree))} />
+    <MoreMenu client={client} git={git} sync={sync} actions={actions} remotes={refs?.remote_names ?? []} tree={tree} setTree={setTree} confirm={setDialog} openGraph={() => openInTab.graph(worktreeRefOf(worktree))} />
   </>}>
     <ChangeList status={status} tree={tree} busy={!!git.running} worktree={worktreeRefOf(worktree)} discard={discard}
       stage={(group, paths) => { void mutate(group === "staged" ? "Unstage" : "Stage", group === "staged" ? "unstage" : "stage", paths) }} head={<>
@@ -86,7 +86,7 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
           </Button>
           <span className="flex-1" />
           {git.running && <span role="status" className="truncate text-xs text-muted-foreground">{git.running}…</span>}
-          <SyncButton sync={sync} git={git} actions={actions} confirm={setDialog} />
+          <SyncButton sync={sync} git={git} actions={actions} remotes={refs?.remote_names ?? []} confirm={setDialog} />
         </div>
         <CommitBox message={message} setMessage={setMessage} branch={branch} primary={primary} blocker={blocker} commit={mode => { void commit(mode) }}
           undoBlocked={git.running ? `Wait for ${git.running} to finish` : null} undo={undo} />
