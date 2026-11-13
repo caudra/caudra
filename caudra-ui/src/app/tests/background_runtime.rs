@@ -1438,8 +1438,9 @@ mod ledgered_once {
             }
         }
 
-        fn act(self, app: &mut App) {
-            let autopilot = &app.state.autopilot;
+        /// Makes the change as the tab does, under limits the config of whoever runs the
+        /// session sets.
+        fn act(self, app: &mut App, tab: &Tab) {
             match self {
                 Self::Decided | Self::ContinuationBudgetSpent => {}
                 Self::EngagedWithAGoal => {
@@ -1451,7 +1452,7 @@ mod ledgered_once {
                     app.user_stopped(AutopilotStopper::Interrupt);
                 }
                 Self::CostBudgetSpent => {
-                    autopilot.set_limits(AutopilotConfig {
+                    tab.runtime_autopilot(app).set_limits(AutopilotConfig {
                         max_cost: Some(LEDGER_COST),
                         ..AutopilotConfig::default()
                     });
@@ -1556,12 +1557,12 @@ mod ledgered_once {
     #[test_case(Change::PlanAnswered; "plan_answered")]
     fn a_runtime_tab_logs_each_autopilot_change_once(change: Change) {
         smol::block_on(bounded(async {
-            let (mut app, handles, _tab, _held) = announced_run(change.announced(), |app| {
+            let (mut app, handles, tab, _held) = announced_run(change.announced(), |app| {
                 change.prepare(app);
                 app.storage_writer.pause()
             })
             .await;
-            change.act(&mut app);
+            change.act(&mut app, &tab);
             // The runtime records what it announces before the tab hears it.
             while change.requested() {
                 let envelope = handles.agent_rx.recv_async().await.unwrap();
