@@ -43,7 +43,7 @@ export const TONES: Record<Attention, string> = {
   approval: "text-amber-600 dark:text-amber-400",
   input: "text-sky-600 dark:text-sky-400",
   failed: "text-destructive",
-  working: "text-muted-foreground",
+  working: "text-violet-600 dark:text-violet-400",
   unseen: "text-emerald-700 dark:text-emerald-400",
 }
 /** Leaves room for the row's buttons, and hides the word they cover once a
