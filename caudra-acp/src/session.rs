@@ -77,7 +77,9 @@ use crate::errors::{
     session_ended,
 };
 use crate::methods::SessionSettings;
-use crate::outbound::{Caller, ConnectionId, INTERRUPTION_ENDED_METHOD, Outbound, PendingState};
+use crate::outbound::{
+    Caller, ConnectionId, INTERRUPTION_ENDED_METHOD, Outbound, PendingState, QueueReach,
+};
 use crate::owner::{Owner, SessionView};
 use crate::plan_drafts::PlanDrafts;
 use crate::prompt_queue::{announce_queue, queue_listing};
@@ -773,9 +775,9 @@ impl PumpSource {
         self.runs.try_iter().collect()
     }
 
-    /// Tells every connection attached to session `sid` what its queue holds now.
-    fn announce_queue(&self, outbound: &Outbound, sid: &SessionId) {
-        announce_queue(outbound, sid, &queue_listing(self.queue.listing()));
+    /// Tells the connections `reach` names attached to session `sid` what its queue holds now.
+    fn announce_queue(&self, outbound: &Outbound, sid: &SessionId, reach: QueueReach) {
+        announce_queue(outbound, sid, &queue_listing(self.queue.listing()), reach);
     }
 
     fn cancel(&self, run_id: u64) {
@@ -1177,7 +1179,11 @@ impl EventPump {
                     if let Some(message_id) = message_id {
                         locked(&pending).turns.withdrawn(message_id, &outbound);
                     }
-                    source.announce_queue(&outbound, &sid);
+                    source.announce_queue(&outbound, &sid, QueueReach::Everyone);
+                    continue;
+                }
+                AgentEvent::QueueChanged { .. } => {
+                    source.announce_queue(&outbound, &sid, QueueReach::Structured);
                     continue;
                 }
                 AgentEvent::QueueCompactStarted { message_id, .. } => {
@@ -1742,7 +1748,8 @@ impl TurnOutput<'_> {
     fn consumed(&self, message_id: Option<CaudraId>, taken: Option<Taken<'_>>, run: u64) {
         let waited = message_id.and_then(|message_id| self.admit(message_id, run, taken));
         if waited != Some(false) {
-            self.source.announce_queue(self.outbound, self.sid);
+            self.source
+                .announce_queue(self.outbound, self.sid, QueueReach::Everyone);
         }
     }
 

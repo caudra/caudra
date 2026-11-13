@@ -321,6 +321,10 @@ impl Queue {
         self.load.structured.store(enabled, Ordering::Relaxed);
     }
 
+    pub(super) fn is_structured(&self) -> bool {
+        self.load.structured.load(Ordering::Relaxed)
+    }
+
     pub(super) fn renders_html(&self) -> bool {
         self.load.structured.load(Ordering::Relaxed) && !self.cut_off()
     }

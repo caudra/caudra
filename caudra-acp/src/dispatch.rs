@@ -52,8 +52,8 @@ use crate::outbound::{
 use crate::ownership::SessionOwnership;
 use crate::policy::ConnectionPolicy;
 use crate::prompt_queue::{
-    META_QUEUE, QUEUE_ADMISSION, QUEUE_DELIVERY, QUEUE_EDIT, QUEUE_LIST, QUEUE_MOVE, QUEUE_REMOVE,
-    queue_listing,
+    META_QUEUE, QUEUE_ADMISSION, QUEUE_DELIVERY, QUEUE_EDIT, QUEUE_GET, QUEUE_LIST, QUEUE_MOVE,
+    QUEUE_PLACE, QUEUE_REMOVE, QUEUE_SEND, queue_listing,
 };
 use crate::restore::replay_stored;
 use crate::server::{Incoming, Queued, Server, SessionSlot};
@@ -283,6 +283,7 @@ impl Server {
             | structured::OUTPUT_METHOD
             | MODELS_LIST
             | QUEUE_LIST
+            | QUEUE_GET
             | tasks::TASK_LIST
             | tasks::TASK_TRANSCRIPT
             | changes::SESSION_CHANGES
@@ -388,8 +389,10 @@ impl Server {
             AUTHENTICATE => self.authenticate(caller, &raw),
             MODELS_LIST => self.list_models(caller),
             MODELS_FAVORITE => self.mark_favorite(caller, &raw),
-            QUEUE_LIST | QUEUE_EDIT | QUEUE_REMOVE | QUEUE_MOVE | QUEUE_ADMISSION
-            | QUEUE_DELIVERY => self.queue_request(method, caller, &raw),
+            QUEUE_LIST | QUEUE_GET | QUEUE_EDIT | QUEUE_REMOVE | QUEUE_MOVE | QUEUE_PLACE
+            | QUEUE_SEND | QUEUE_ADMISSION | QUEUE_DELIVERY => {
+                self.queue_request(method, caller, &raw)
+            }
             _ => self.respond(caller, Err(AcpError::method_not_found())),
         }
     }
@@ -1648,6 +1651,8 @@ mod tests {
     #[test_case(QUEUE_EDIT; "queue_edit")]
     #[test_case(QUEUE_REMOVE; "queue_remove")]
     #[test_case(QUEUE_MOVE; "queue_move")]
+    #[test_case(QUEUE_PLACE; "queue_place")]
+    #[test_case(QUEUE_SEND; "queue_send")]
     #[test_case(QUEUE_ADMISSION; "queue_admission")]
     #[test_case(QUEUE_DELIVERY; "queue_delivery")]
     #[test_case(controls::WORKFLOW_CONTROL; "workflow")]

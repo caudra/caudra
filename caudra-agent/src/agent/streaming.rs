@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::mem;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -311,6 +312,16 @@ pub(crate) struct ForwardedReasoning {
     pub(crate) duration: Duration,
 }
 
+/// Tells whoever draws the prefill bar that the request it measured stopped prefilling: its
+/// answer started, or it ended, failed, was cancelled, or reset.
+fn prefill_ended() -> AgentEvent {
+    AgentEvent::PromptProgress {
+        processed: 0,
+        total: 0,
+        cache: 0,
+    }
+}
+
 /// Only Anthropic's SSE parser exposes reasoning block boundaries, so the
 /// durations are timed here instead, where every provider looks the same: a
 /// run starts on the first thinking delta and ends when anything else
@@ -326,6 +337,8 @@ async fn forward_provider_events(
     let mut streamed = String::new();
     let mut reasoning = Vec::new();
     let mut forwarded = false;
+    let mut prefilling = false;
+    let mut prefill_over = false;
     let mut reasoning_text = String::new();
     let mut run_started: Option<Instant> = None;
     let mut pending_inputs: HashMap<String, PendingInput> = HashMap::new();
@@ -350,6 +363,24 @@ async fn forward_provider_events(
             }
             continue;
         }
+        let prefill = match &pe {
+            ProviderEvent::PromptProgress {
+                processed, total, ..
+            } => Some(processed < total),
+            _ => None,
+        };
+        // A ping after the prefill ended would draw a bar no second end clears.
+        if prefill.is_some() && prefill_over {
+            continue;
+        }
+        if prefill.is_none() && mem::take(&mut prefilling) {
+            prefill_over = true;
+            if let Some(tx) = event_tx
+                && tx.send(prefill_ended()).is_err()
+            {
+                break;
+            }
+        }
         if let ProviderEvent::ThinkingDelta { text } = &pe {
             run_started.get_or_insert_with(Instant::now);
             reasoning_text.push_str(text);
@@ -360,7 +391,7 @@ async fn forward_provider_events(
             // be recorded as the millisecond before the first ping.
         } else if let Some(started) = run_started.take() {
             reasoning.push(ForwardedReasoning {
-                text: std::mem::take(&mut reasoning_text),
+                text: mem::take(&mut reasoning_text),
                 duration: started.elapsed(),
             });
         }
@@ -507,6 +538,7 @@ async fn forward_provider_events(
                 break;
             }
             forwarded = true;
+            prefilling = prefill.unwrap_or(prefilling);
         }
         // After the send, never before it: the row a child reports on is
         // published by this fragment's own event, and the queue is ordered, so
@@ -521,6 +553,9 @@ async fn forward_provider_events(
                 runs.ready(&id, &name, input);
             }
         }
+    }
+    if prefilling && let Some(tx) = event_tx {
+        let _ = tx.send(prefill_ended());
     }
     if let Some(started) = run_started {
         reasoning.push(ForwardedReasoning {
@@ -1156,6 +1191,10 @@ mod tests {
     const WEEKLY_RESET: Duration = Duration::from_secs(7 * 24 * 3_600);
     const RETRY_STATUS: u16 = 500;
     const RETRY_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
+    const PREFILLED: u32 = 100;
+    const PROMPT: u32 = 1_000;
+    const ANSWER: &str = "answer";
+    const PREFILL_RUN: u64 = 1;
 
     struct RetryProvider {
         calls: AtomicUsize,
@@ -2131,12 +2170,81 @@ mod tests {
         assert!(forwarded.forwarded);
         assert!(matches!(
             events.as_slice(),
-            [AgentEvent::PromptProgress {
-                processed: 100,
-                total: 1_000,
-                cache: 50,
-            }]
+            [
+                AgentEvent::PromptProgress {
+                    processed: 100,
+                    total: 1_000,
+                    cache: 50,
+                },
+                AgentEvent::PromptProgress {
+                    processed: 0,
+                    total: 0,
+                    cache: 0,
+                },
+            ]
         ));
+    }
+
+    fn prefill(processed: u32) -> ProviderEvent {
+        ProviderEvent::PromptProgress {
+            processed,
+            total: PROMPT,
+            cache: 0,
+        }
+    }
+
+    /// What reaches the client of each event, as `P<processed>` for progress and `T` for text.
+    fn forwarded_kinds(provider: Vec<ProviderEvent>) -> Vec<String> {
+        let (ptx, prx) = flume::unbounded();
+        for event in provider {
+            ptx.send(event).unwrap();
+        }
+        drop(ptx);
+        let (etx, erx) = flume::unbounded();
+        let sender = EventSender::new(etx, PREFILL_RUN);
+        smol::block_on(forward_provider_events(
+            prx,
+            Some(&sender),
+            false,
+            None,
+            CallIds::default(),
+            None,
+        ));
+        drop(sender);
+        erx.drain()
+            .map(|envelope| match envelope.event {
+                AgentEvent::PromptProgress {
+                    processed, total, ..
+                } => format!("P{processed}/{total}"),
+                AgentEvent::TextDelta { .. } => "T".to_owned(),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test_case(vec![prefill(PREFILLED)], &["P100/1000", "P0/0"]; "ends_without_an_answer")]
+    #[test_case(
+        vec![prefill(PREFILLED), ProviderEvent::TextDelta { text: ANSWER.into() }],
+        &["P100/1000", "P0/0", "T"];
+        "ends_when_the_answer_starts"
+    )]
+    #[test_case(vec![prefill(PROMPT)], &["P1000/1000"]; "already_done")]
+    #[test_case(vec![ProviderEvent::TextDelta { text: ANSWER.into() }], &["T"]; "never_prefilled")]
+    #[test_case(
+        vec![prefill(PREFILLED), ProviderEvent::TextDelta { text: ANSWER.into() }, ProviderEvent::TextDelta { text: ANSWER.into() }],
+        &["P100/1000", "P0/0", "T", "T"];
+        "ends_once"
+    )]
+    #[test_case(
+        vec![prefill(PREFILLED), ProviderEvent::TextDelta { text: ANSWER.into() }, prefill(PREFILLED), ProviderEvent::TextDelta { text: ANSWER.into() }],
+        &["P100/1000", "P0/0", "T", "T"];
+        "a_late_ping_neither_reopens_nor_ends_it_again"
+    )]
+    fn a_request_that_prefilled_says_when_prefill_ends(
+        provider: Vec<ProviderEvent>,
+        expected: &[&str],
+    ) {
+        assert_eq!(forwarded_kinds(provider), expected);
     }
 
     /// Every preview published, in order. `None` fragments are dropped, so the

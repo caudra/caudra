@@ -3547,6 +3547,7 @@ impl EventPump {
             | AgentEvent::QueueCompactFinished { .. }
             | AgentEvent::TaskGuidanceQueued { .. }
             | AgentEvent::QueueDrained
+            | AgentEvent::QueueChanged { .. }
             | AgentEvent::Compacting
             | AgentEvent::CompactionDone { .. }
             | AgentEvent::MemoryChanged

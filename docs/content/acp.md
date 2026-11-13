@@ -357,24 +357,52 @@ A prompt sent with `_meta.caudra.delivery: "queue"` while a turn runs waits in t
 - `/compact` sent while a turn runs waits in the `compact` lane. Its prompt is answered when the compaction ends, as [Slash commands](#slash-commands) describes. A compaction that fails answers it with an error.
 - A prompt whose `_meta.caudra.messageId` a pending prompt already has is refused with `invalid_params`.
 
-`_caudra/queue/list` takes `sessionId` and answers `{revision, delivery, items}`, the entries in the order they run. Each item has `{id, messageId, lane, controller, summary, editing}`:
+`_caudra/queue/list` takes `sessionId` and answers `{revision, delivery, items}`. The items come in the queue's own order, with the lanes mixed, so a client groups them by lane itself. Within a lane, the order is the order in which turns take the entries. Each item has `{id, messageId, lane, controller, summary, editing, mode, attachments}`:
 
 - `messageId` is the id the prompt's message is saved under when it runs: the one its client named in `_meta.caudra.messageId`, or one Caudra picked. It can be `null`.
-- `lane` is `submitted`, `queue`, `steer`, `interrupt`, `held`, or `compact`. A `held` entry is a prompt the session saved in its queue when it closed. It runs only once it is sent again.
+- `lane` is `submitted`, `queue`, `steer`, `interrupt`, `held`, or `compact`. A `held` entry is a prompt the session saved in its queue when it closed, or one a person held in the TUI. It runs only once it is sent again.
 - `controller` is `{id, label}` for the client that queued the entry, or `null` for the owner itself.
 - `summary` is the prompt's text, and `editing` is `true` while the entry is open in the TUI's editor.
+- `mode` is `build` or `plan`, the mode the prompt runs in. It is `null` for a `/compact` entry and for a held prompt saved without a mode.
+- `attachments` is `{images, documents, commits, mentions}`, how many of each the prompt carries. A held prompt the session saved when it closed counts only its images.
 
 `delivery` is `separate` or `batch`. The methods below change an entry by its `id`. Each takes `sessionId` and the `expectedRevision` from the last listing.
 
 | Method | Other params | What changes |
 | --- | --- | --- |
-| `_caudra/queue/edit` | `id`, `prompt` | Replaces the prompt's content blocks. It keeps its place, prepared attachments, command context, message id, and controller |
+| `_caudra/queue/edit` | `id`, `prompt`, optional `replaceAttachments` | Replaces the prompt's text and keeps its place, lane, mode, message id, and controller. The new text is read as `session/prompt` reads it, so the entry loses any command context it had unless the new text runs a command again. Without `replaceAttachments: true`, the images and documents in `prompt` replace the entry's, and a `prompt` with neither keeps the entry's. With it, the entry has exactly the images and documents in `prompt`. Either way, the entry keeps each commit and mention whose text is still in the new text. In a session another Caudra process hosts, the edit replaces the whole content, as with `replaceAttachments: true`, and keeps no commits |
 | `_caudra/queue/remove` | `id` | Removes one entry and answers its `session/prompt` `cancelled` |
 | `_caudra/queue/move` | `id`, `up` | Moves one entry up or down |
-| `_caudra/queue/admission` | `id`, `admission: "queue" \| "steer" \| "interrupt"` | Changes how the entry is admitted |
+| `_caudra/queue/place` | `id`, `before` | Puts the entry right before the entry `before` names. With `before: null`, it goes to the end of its lane, ahead of the next waiting `/compact` |
+| `_caudra/queue/admission` | `id`, `admission: "queue" \| "steer" \| "interrupt"` | Changes how the entry is admitted. `interrupt` stops the running turn and runs the entry next, as Replace does in the TUI |
+| `_caudra/queue/send` | `id` | Sends a held entry on, as Send now does in the TUI. It waits in the `queue` lane, or starts a turn when the session is idle |
 | `_caudra/queue/delivery` | `delivery: "separate" \| "batch"` | Chooses separate turns or a batch for the next turn |
 
-A change answers `{outcome, queue}` with the current listing. `outcome.status` is `applied`, `notApplied`, or `stale`. A stale answer includes `expectedRevision` and `actualRevision` and changes nothing. An entry open in the TUI's editor answers `notApplied` with `reason: "beingEdited"` and its `id`. Reload the listing instead of retrying an old revision. A session this connection does not have open fails with `-32002`. After every change to the queue, including a turn taking an entry and a cancel dropping one, every connection attached to the session gets `_caudra/queue/changed` with `sessionId` and the listing's fields.
+`_caudra/queue/place` moves an entry only within its own lane. `before` must name an entry of the same lane, and the move may not pass a waiting `/compact`. Only `queue` and `steer` entries have an order a client changes, so placing a `held`, `interrupt`, or `compact` entry, or placing an entry before a held one, is refused with `otherLane`. Placing an entry where it already is answers `notApplied` without a `reason` and leaves the revision as it was.
+
+`_caudra/queue/admission` with `interrupt` takes the entry out of the queue and puts it in the running turn's place, with a new `id`. The session checks first whether it can, so a refusal such as `closed`, `planChoice`, or `busy` leaves the entry where it waits and the running turn going. If the session refuses only after it took the entry, the entry goes back under its `id`, and the answer says why. It returns to the place it left, behind the entries that waited ahead of it and still wait, so it stays ahead of every `/compact` that waited behind it. When the session has stopped taking prompts, it goes into the `held` lane instead.
+
+`_caudra/queue/get` takes `sessionId` and `id` and answers `{prompt}`, the entry's whole content as the content blocks `session/prompt` takes, images and documents included. Use it to fill an editor before an edit. `prompt` is `null` once the entry no longer waits. It changes nothing and takes no `expectedRevision`.
+
+A change answers `{outcome, queue}` with the listing as it stands after the change. `outcome.status` is `applied`, `notApplied`, or `stale`:
+
+- `stale` means `expectedRevision` is not the queue's revision. The answer includes `expectedRevision` and `actualRevision` and changes nothing. Reload the listing instead of retrying an old revision.
+- `notApplied` means the session refused the change, and `reason` says why. Without `reason`, the change found nothing to do.
+
+| `reason` | Meaning |
+| --- | --- |
+| `beingEdited` | The entry is open in the TUI's editor. The answer also has its `id` |
+| `otherLane` | The entry, or the entry `before` names, waits in another lane, or the entry cannot change lanes this way |
+| `crossesCompact` | The move would pass a waiting `/compact` |
+| `gone` | The entry no longer waits in the queue |
+| `planChoice` | The prompt's mode needs a choice between Plan and Build that only a person can make in the TUI |
+| `notHeld` | `_caudra/queue/send` named an entry that is not held |
+| `closed` | The session takes no more prompts |
+| `busy` | The session is already stopping a run |
+
+A session this connection does not have open fails with `-32002`. After every change to the queue's revision, every connection attached to the session with [structured output](#structured-output-experimental) gets `_caudra/queue/changed` with `sessionId` and the listing's fields, once per revision, and never one at a revision older than one it already got. That includes a turn taking an entry, a cancel dropping one, and every change a person makes in the TUI. A connection without structured output gets it only when a connection changes the queue, or a turn takes or drops a prompt that waited.
+
+A session whose owner cannot place, send on, or read the whole of a queued prompt, such as one another Caudra process hosts, leaves `queue/place`, `queue/send`, `queue/content`, and `queue/replace` out of its features. There, `_caudra/queue/place`, `_caudra/queue/send`, and `_caudra/queue/get` fail with an unsupported-control error, and an `interrupt` admission can fail too.
 
 ## Turn updates
 
@@ -433,6 +461,11 @@ The `initialize` answer to an opted-in client also carries `agentCapabilities._m
 | `session/compact` | `/compact` through the session's supported compaction path |
 | `session/cancel` | Run-fenced cancellation through `_caudra/session/cancel` |
 | `queue/lanes` | The revisioned [queue listing](#prompt-queue-experimental), with lanes, admission, and batch delivery |
+| `queue/details` | `mode` and `attachments` on each listed queue entry, and `replaceAttachments` on `_caudra/queue/edit` |
+| `queue/place` | `_caudra/queue/place` |
+| `queue/send` | `_caudra/queue/send` |
+| `queue/replace` | `_caudra/queue/admission` with `interrupt` takes the entry over the running turn |
+| `queue/content` | `_caudra/queue/get` |
 | `btw/tasks` | Native side questions targeted at a task |
 | `btw/newThread` | `newThread: true` on `_caudra/btw/ask`. Only sessions started by ACP list it |
 
@@ -482,7 +515,7 @@ Handles identify one snapshot. Live snapshots share a bounded cache of 64 entrie
 | Automatic input | `{type: "injected", text, task_event?, peer_event?, automation_event?, autopilot_event?}`. |
 | Missing change record | `{type: "unrecorded", gap, notice}`. File revert cannot undo the call named by `gap`. |
 | Learning and memory | `{type: "learned", ...notice}`, `{type: "learner_activity", ...activity}`, or `{type: "memory_changed"}`. |
-| Prompt progress | `{type: "prompt_progress", processed, total, cache}`. |
+| Prompt progress | `{type: "prompt_progress", processed, total, cache}`. When a request whose last progress was below `total` stops prefilling, whether its answer starts, it restarts, fails, or is cancelled, one event with all three at `0` follows, and the request's later progress is dropped. A request whose last progress reached `total` sends none, because that event already shows the prefill finished. A subagent's progress arrives only on its child session. |
 | Credentials restored | `{type: "auth_restored"}`. |
 
 An event above 256 KiB uses the same deferred shape. Its `eventId` is the `toolCallId` for paging. Subagent status and background task notifications keep the existing [child-work capability](#subagents-and-background-tasks).

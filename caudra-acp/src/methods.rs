@@ -7,7 +7,7 @@ use agent_client_protocol_schema::v1::{
     SessionForkCapabilities, SessionListCapabilities, SessionMode, SessionModeId, SessionModeState,
     SessionResumeCapabilities,
 };
-use caudra_agent::session::control::UnsupportedControl;
+use caudra_agent::session::control::{ControlCapabilities, UnsupportedControl};
 use caudra_providers::ThinkingConfig;
 use caudra_providers::manifest::ManifestRegistry;
 use caudra_providers::model::Model;
@@ -52,9 +52,14 @@ pub(crate) const PROMPT_PDF_FEATURE: &str = "prompt/pdf";
 const BTW_NEW_THREAD_FEATURE: &str = "btw/newThread";
 /// The `_caudra` extensions a structured client can build controls on; a
 /// server that sends no list predates every one of them.
-pub(crate) const FEATURES: [&str; 20] = [
+pub(crate) const FEATURES: [&str; 25] = [
     "queue",
     "queue/messageId",
+    "queue/place",
+    "queue/send",
+    "queue/replace",
+    "queue/details",
+    "queue/content",
     "session/fork",
     "session/rewind",
     "session/retry",
@@ -93,19 +98,27 @@ const SESSION_CONTROLS: [&str; 12] = [
 pub(crate) fn session_meta(state: &SessionState, meta: Option<Meta>) -> Meta {
     let mut meta = meta.unwrap_or_default();
     meta.entry(META_NAMESPACE.to_owned())
-        .or_insert_with(|| json!({}))[META_FEATURES] = json!(session_features(state));
+        .or_insert_with(|| json!({}))[META_FEATURES] = json!(session_features(
+        state,
+        &state.owner.control().capabilities()
+    ));
     meta
 }
 
-fn session_features(state: &SessionState) -> Vec<&'static str> {
-    let capabilities = state.owner.control().capabilities();
+/// The features of session `state` whose control offers `capabilities`.
+fn session_features(state: &SessionState, capabilities: &ControlCapabilities) -> Vec<&'static str> {
     FEATURES
         .into_iter()
         .chain(SESSION_CONTROLS)
         .chain([BTW_NEW_THREAD_FEATURE])
         .filter(|feature| {
             let requires: &[UnsupportedControl] = match *feature {
-                "queue" | "queue/messageId" | "queue/lanes" => &[UnsupportedControl::Queue],
+                "queue" | "queue/messageId" | "queue/lanes" | "queue/details" => {
+                    &[UnsupportedControl::Queue]
+                }
+                "queue/place" | "queue/send" | "queue/replace" | "queue/content" => {
+                    &[UnsupportedControl::Queue, UnsupportedControl::QueuedPrompts]
+                }
                 "session/fork" => &[UnsupportedControl::Fork],
                 "session/rewind" => &[UnsupportedControl::Rewind],
                 "session/retry" => &[UnsupportedControl::Rewind, UnsupportedControl::Queue],
@@ -390,11 +403,41 @@ mod tests {
 
     const OFF: &str = "off";
     const UNLISTED: &str = "openai/unlisted-model";
+    const QUEUED_PROMPT_FEATURES: [&str; 4] = [
+        "queue/place",
+        "queue/send",
+        "queue/replace",
+        "queue/content",
+    ];
+
+    #[test_case(false, true => true ; "a_session_on_this_machine")]
+    #[test_case(true, true => true ; "a_session_in_a_remote_workspace")]
+    #[test_case(false, false => false ; "a_tab_linked_to_another_host")]
+    fn the_queued_prompt_features_follow_the_control(
+        remote_workspace: bool,
+        reads_queued_prompts: bool,
+    ) -> bool {
+        let mut test = TestServer::with_session();
+        test.session_mut().remote = remote_workspace;
+        let capabilities = ControlCapabilities::matching(|capability| {
+            reads_queued_prompts || *capability != UnsupportedControl::QueuedPrompts
+        });
+
+        let features = session_features(test.session(), &capabilities);
+
+        let offered = QUEUED_PROMPT_FEATURES.map(|feature| features.contains(&feature));
+        assert!(features.contains(&"queue"));
+        assert!(offered.iter().all(|&shown| shown == offered[0]));
+        offered[0]
+    }
 
     #[test]
     fn headless_session_features_exclude_controls_its_gate_refuses() {
         let test = TestServer::with_session();
-        let features = session_features(test.session());
+        let features = session_features(
+            test.session(),
+            &test.session().owner.control().capabilities(),
+        );
         assert!(features.contains(&"session/rename"));
         assert!(features.contains(&"session/rewind"));
         assert!(features.contains(&"session/compact"));

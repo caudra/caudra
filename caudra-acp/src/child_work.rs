@@ -1284,6 +1284,9 @@ mod tests {
     const UNSENT_ASK: i64 = 1;
     const NEXT_CALL: &str = "next-child-call";
     const INJECTED: &str = "injected";
+    const PROMPT_PROGRESS: &str = "prompt_progress";
+    const PREFILL_DONE: u32 = 1_024;
+    const PREFILL_TOTAL: u32 = 4_096;
     const QUESTION_TITLE: &str = "Which implementation should run?";
     const QUESTION_UNICODE: &str = "é";
     const VENDOR_FAILURE_BEFORE_SESSIONS: &str = r#"[{"jsonrpc":"2.0","method":"_caudra/subagent/spawned","params":{"sessionId":"parent-session","subagentId":"explore-1","description":"Find the bug","model":"openai/gpt-5"}},{"jsonrpc":"2.0","method":"_caudra/subagent/finished","params":{"sessionId":"parent-session","subagentId":"explore-1","status":"failed","error":"provider refused","durationMs":0,"toolCalls":0,"turns":0,"tokensUsed":0}}]"#;
@@ -1422,6 +1425,36 @@ mod tests {
             conversation[2]["params"]["update"]["messageId"],
             new.to_string()
         );
+    }
+
+    #[test_case(ChildTier::Sessions => 2 ; "sessions_show_it_on_the_child_session")]
+    #[test_case(ChildTier::Standard => 0 ; "standard")]
+    #[test_case(ChildTier::Vendor => 0 ; "vendor")]
+    #[test_case(ChildTier::Projected => 0 ; "projected")]
+    fn a_childs_prefill_progress_never_reaches_the_parent_session(tier: ChildTier) -> usize {
+        let mut h = Harness::new(tier);
+        h.outbound.structured(true);
+        for (processed, total) in [(PREFILL_DONE, PREFILL_TOTAL), (0, 0)] {
+            h.feed(
+                AgentEvent::PromptProgress {
+                    processed,
+                    total,
+                    cache: 0,
+                },
+                Duration::ZERO,
+            );
+        }
+        let progress: Vec<_> = h
+            .sent()
+            .into_iter()
+            .filter(|frame| frame["params"]["event"]["type"] == PROMPT_PROGRESS)
+            .collect();
+        assert!(
+            progress
+                .iter()
+                .all(|frame| frame["params"]["sessionId"] == child_sid())
+        );
+        progress.len()
     }
 
     #[test_case(false; "child_card_stays_on_child_after_call_disappears")]

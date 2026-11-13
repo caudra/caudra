@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::{ContentBlock, Error as AcpError, SessionId};
 use caudra_agent::session::control::{
-    ControlError, QueueAdmission, QueueLane, QueueListing, QueuePrompt, QueueRequest,
-    SessionCommand,
+    ControlError, QueueAdmission, QueueAttachments, QueueLane, QueueListing, QueuePrompt,
+    QueueRequest, QueuedMode, SessionCommand,
 };
 use caudra_agent::{AgentInput, PromptAdmission, QueueDelivery, QueueItemId};
 use caudra_storage::id::CaudraId;
+use caudra_storage::media::MediaStore;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::warn;
@@ -16,10 +17,12 @@ use tracing::warn;
 use crate::dispatch::ext_response;
 use crate::errors::{STEER_COMPACT, control_error, invalid_request, parse_params, session_ended};
 use crate::locked;
-use crate::outbound::{Caller, Outbound};
-use crate::owner::Owner;
+use crate::methods::{MODE_BUILD, MODE_PLAN};
+use crate::outbound::{Caller, Outbound, QueueReach};
+use crate::owner::{Owner, tell};
 use crate::server::Server;
 use crate::session::{SessionState, Submission};
+use crate::translate::prompt_blocks;
 use crate::turn::{Delivery, Prompt, PromptDirective, fresh_message};
 
 pub(crate) const QUEUE_LIST: &str = "_caudra/queue/list";
@@ -30,9 +33,19 @@ pub(crate) const QUEUE_REMOVE: &str = "_caudra/queue/remove";
 pub(crate) const QUEUE_MOVE: &str = "_caudra/queue/move";
 pub(crate) const QUEUE_ADMISSION: &str = "_caudra/queue/admission";
 pub(crate) const QUEUE_DELIVERY: &str = "_caudra/queue/delivery";
+/// Puts a waiting prompt before another of its lane, or at the lane's end.
+pub(crate) const QUEUE_PLACE: &str = "_caudra/queue/place";
+/// Sends a held prompt on, as the TUI's Send now does.
+pub(crate) const QUEUE_SEND: &str = "_caudra/queue/send";
+/// Reads the whole content of a waiting or held prompt.
+pub(crate) const QUEUE_GET: &str = "_caudra/queue/get";
 /// Tells every connection attached to a session what its queue holds now.
 pub(crate) const QUEUE_CHANGED: &str = "_caudra/queue/changed";
 const EDIT_INTO_COMPACT: &str = "a queued prompt cannot be edited into /compact";
+const STATUS_APPLIED: &str = "applied";
+const STATUS_NOT_APPLIED: &str = "notApplied";
+const STATUS_STALE: &str = "stale";
+const REASON_BEING_EDITED: &str = "beingEdited";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,10 +61,26 @@ struct OwnerTarget {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct OwnerEdit {
     #[serde(flatten)]
     target: OwnerTarget,
     prompt: Vec<ContentBlock>,
+    /// The prompt is the entry's whole content, so attachments it leaves out are dropped.
+    #[serde(default)]
+    replace_attachments: bool,
+}
+
+#[derive(Deserialize)]
+struct OwnerPlace {
+    #[serde(flatten)]
+    target: OwnerTarget,
+    before: Option<QueueItemId>,
+}
+
+#[derive(Deserialize)]
+struct EntryTarget {
+    id: QueueItemId,
 }
 
 #[derive(Deserialize)]
@@ -83,8 +112,13 @@ enum DeliveryMode {
 }
 
 enum Mutation {
-    Edit(Box<AgentInput>),
+    Edit {
+        input: Box<AgentInput>,
+        replace_attachments: bool,
+    },
     Move(bool),
+    Place(Option<QueueItemId>),
+    Send,
     Remove,
     Admission(PromptAdmission),
 }
@@ -98,16 +132,53 @@ impl Mutation {
         let id = target.id;
         let expected_revision = Some(target.expected_revision);
         match self {
-            Self::Edit(input) => {
+            Self::Edit {
+                mut input,
+                replace_attachments,
+            } => {
+                let control = owner.detached_control();
+                let earlier = owner
+                    .command(move |reply| SessionCommand::Queue(QueueRequest::Get { id, reply }));
+                Box::pin(async move {
+                    match earlier.await {
+                        Ok(Some(earlier)) if replace_attachments => {
+                            input.keep_references_of(earlier.commits, earlier.mentions);
+                        }
+                        Ok(Some(earlier)) => input.keep_attachments_of(*earlier),
+                        Ok(None) | Err(ControlError::Unsupported(_)) => {}
+                        Err(error) => return Err(error),
+                    }
+                    tell(control.as_ref(), move |reply| {
+                        SessionCommand::Queue(QueueRequest::Edit {
+                            id,
+                            expected_revision,
+                            input,
+                            reply,
+                        })
+                    })
+                    .await
+                })
+            }
+            Self::Place(before) => {
                 let changed = owner.command(move |reply| {
-                    SessionCommand::Queue(QueueRequest::Edit {
+                    SessionCommand::Queue(QueueRequest::Place {
                         id,
                         expected_revision,
-                        input,
+                        before,
                         reply,
                     })
                 });
                 Box::pin(changed)
+            }
+            Self::Send => {
+                let changed = owner.command(move |reply| {
+                    SessionCommand::Queue(QueueRequest::Release {
+                        id,
+                        expected_revision,
+                        reply,
+                    })
+                });
+                Box::pin(async move { changed.await.map(|()| true) })
             }
             Self::Move(up) => {
                 let changed = owner.command(move |reply| {
@@ -163,6 +234,16 @@ pub(crate) fn queue_listing(listing: QueueListing) -> Value {
             let controller = entry
                 .controller
                 .map(|controller| json!({"id": controller.id, "label": controller.label}));
+            let mode = entry.mode.map(|mode| match mode {
+                QueuedMode::Build => MODE_BUILD,
+                QueuedMode::Plan => MODE_PLAN,
+            });
+            let QueueAttachments {
+                images,
+                documents,
+                commits,
+                mentions,
+            } = entry.attachments;
             json!({
                 "id": entry.id,
                 "messageId": entry.message_id,
@@ -170,6 +251,8 @@ pub(crate) fn queue_listing(listing: QueueListing) -> Value {
                 "controller": controller,
                 "summary": entry.summary,
                 "editing": entry.editing,
+                "mode": mode,
+                "attachments": {"images": images, "documents": documents, "commits": commits, "mentions": mentions},
             })
         })
         .collect();
@@ -180,10 +263,17 @@ pub(crate) fn queue_listing(listing: QueueListing) -> Value {
     json!({"revision": listing.revision, "delivery": delivery, "items": items})
 }
 
-/// Tells every connection attached to session `sid` what its queue holds,
-/// as [`queue_listing`] shows it.
-pub(crate) fn announce_queue(outbound: &Outbound, sid: &SessionId, queue: &Value) {
-    outbound.notify_ext(
+/// Tells the connections `reach` names attached to session `sid` what its queue holds,
+/// as [`queue_listing`] shows it, unless they were told it at its revision.
+pub(crate) fn announce_queue(
+    outbound: &Outbound,
+    sid: &SessionId,
+    queue: &Value,
+    reach: QueueReach,
+) {
+    outbound.notify_queue(
+        queue["revision"].as_u64().unwrap_or_default(),
+        reach,
         QUEUE_CHANGED,
         json!({"sessionId": sid, "revision": queue["revision"], "delivery": queue["delivery"], "items": queue["items"]}),
     );
@@ -202,6 +292,9 @@ impl SessionState {
                 outbound.reply(caller, result);
             });
             return;
+        }
+        if method == QUEUE_GET {
+            return self.queue_entry(caller, raw);
         }
         let changed: MutationFuture = if method == QUEUE_DELIVERY {
             let target = match parse_params::<OwnerDelivery>(raw) {
@@ -225,10 +318,19 @@ impl SessionState {
                     let Submission::Turn(input) = self.submission(&edit.prompt, None)? else {
                         return Err(invalid_request(EDIT_INTO_COMPACT));
                     };
-                    Ok((edit.target, Mutation::Edit(input)))
+                    let mutation = Mutation::Edit {
+                        input,
+                        replace_attachments: edit.replace_attachments,
+                    };
+                    Ok((edit.target, mutation))
                 }),
                 QUEUE_MOVE => parse_params::<OwnerMove>(raw)
                     .map(|moved| (moved.target, Mutation::Move(moved.up))),
+                QUEUE_PLACE => parse_params::<OwnerPlace>(raw)
+                    .map(|place| (place.target, Mutation::Place(place.before))),
+                QUEUE_SEND => {
+                    parse_params::<OwnerTarget>(raw).map(|target| (target, Mutation::Send))
+                }
                 QUEUE_REMOVE => {
                     parse_params::<OwnerTarget>(raw).map(|target| (target, Mutation::Remove))
                 }
@@ -242,30 +344,74 @@ impl SessionState {
             };
             mutation.apply(&self.owner, target)
         };
-        let listing = self.listing();
+        let control = self.owner.detached_control();
         let sid = self.id();
         self.owner.dispatch(async move {
             let result = async {
                 let changed = changed.await;
+                let listing = tell(control.as_ref(), |reply| {
+                    SessionCommand::Queue(QueueRequest::List { reply })
+                });
                 let applied = matches!(changed, Ok(true));
                 let outcome = match changed {
                     Ok(applied) => {
-                        json!({"status": if applied { "applied" } else { "notApplied" }})
+                        json!({"status": if applied { STATUS_APPLIED } else { STATUS_NOT_APPLIED }})
                     }
                     Err(ControlError::StaleQueue { expected, actual }) => {
-                        json!({"status": "stale", "expectedRevision": expected, "actualRevision": actual})
+                        json!({"status": STATUS_STALE, "expectedRevision": expected, "actualRevision": actual})
                     }
                     Err(ControlError::QueueEditing { id }) => {
-                        json!({"status": "notApplied", "reason": "beingEdited", "id": id})
+                        json!({"status": STATUS_NOT_APPLIED, "reason": REASON_BEING_EDITED, "id": id})
+                    }
+                    Err(ControlError::QueueRefused(reason)) => {
+                        json!({"status": STATUS_NOT_APPLIED, "reason": reason})
                     }
                     Err(error) => return Err(control_error(error)),
                 };
                 let queue = queue_listing(listing.await.map_err(control_error)?);
                 if applied {
-                    announce_queue(&outbound, &sid, &queue);
+                    announce_queue(&outbound, &sid, &queue, QueueReach::Everyone);
                 }
                 ext_response(&json!({"outcome": outcome, "queue": queue}))
             }.await;
+            outbound.reply(caller, result);
+        });
+    }
+
+    /// Answers the whole content of the prompt `raw` names as the blocks a client edits it
+    /// in, as a rewind hands a prompt back, or `null` once it no longer waits.
+    fn queue_entry(&self, caller: Caller, raw: &Value) {
+        let target = match parse_params::<EntryTarget>(raw) {
+            Ok(target) => target,
+            Err(error) => return self.outbound.reply(caller, Err(error)),
+        };
+        let id = target.id;
+        let entry = self
+            .owner
+            .command(move |reply| SessionCommand::Queue(QueueRequest::Get { id, reply }));
+        let outbound = self.outbound.clone();
+        let media = MediaStore::new(self.owner.storage());
+        let root = (!self.remote).then(|| self.cwd.clone());
+        self.owner.dispatch(async move {
+            let result = match entry.await {
+                Ok(input) => {
+                    let prompt = smol::unblock(move || {
+                        input.map(|input| {
+                            let root = root.and_then(|root| root.canonicalize().ok());
+                            prompt_blocks(
+                                &input.message,
+                                &input.images,
+                                &input.documents,
+                                &media,
+                                root.as_deref(),
+                            )
+                        })
+                    })
+                    .await;
+                    ext_response(&json!({ "prompt": prompt }))
+                }
+                Err(error) => Err(control_error(error)),
+            };
             outbound.reply(caller, result);
         });
     }
@@ -345,7 +491,12 @@ impl SessionState {
             let outcome = admitting.await.map_err(control_error);
             let taken = locked(&pending).turns.receipt(group, outcome, &outbound);
             if taken && let Some(listing) = listing {
-                announce_queue(&outbound, &sid, &queue_listing(listing));
+                announce_queue(
+                    &outbound,
+                    &sid,
+                    &queue_listing(listing),
+                    QueueReach::Everyone,
+                );
             }
         });
         Ok(())
@@ -388,28 +539,37 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::ops::RangeInclusive;
+    use std::sync::Arc;
 
     use agent_client_protocol_schema::v1::{ErrorCode, RequestId};
-    use caudra_agent::session::EnvelopeSender;
     use caudra_agent::session::control::{
         Controller, QueueControl, QueueEntrySnapshot, QueueItem, QueuedMessage,
     };
+    use caudra_agent::session::{EnvelopeSender, SessionEvents};
     use caudra_agent::types::{AgentEvent, CompactOutcome};
-    use caudra_agent::{DoneReason, Envelope};
+    use caudra_agent::{
+        AgentMode, CommitRef, DoneReason, Envelope, ImageMediaType, ImageSource, Mention,
+        QueueChangeRefusal,
+    };
+    use caudra_providers::{DocumentSource, PDF_MEDIA_TYPE, ThinkingConfig};
 
     use test_case::test_case;
 
     use super::*;
     use crate::commands::COMPACT_COMMAND;
+    use crate::errors::SESSION_ENDED;
     use crate::outbound::ConnectionId;
     use crate::server::{Hosting, Incoming};
     use crate::test_support::{
-        AgentQueue, CANCELLED, FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, FRAME_TIMEOUT, PROMPT_ID,
-        SECOND_PROMPT_ID, TestServer, assert_turn_of, web_fixture,
+        AgentQueue, CANCELLED, FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, FRAME_TIMEOUT, PDF_DATA,
+        PDF_QUESTION, PDF_URI, PROMPT_ID, SECOND_PROMPT_ID, TestServer, assert_turn_of, blob_block,
+        web_fixture,
     };
     use crate::translate::META_NAMESPACE;
     use crate::turn::{
-        DELIVERY_INTERRUPT, DELIVERY_QUEUE, META_DELIVERY, META_MESSAGE_ID, META_PROMPT_ID,
+        DELIVERY_INTERRUPT, DELIVERY_QUEUE, DELIVERY_STEER, META_DELIVERY, META_MESSAGE_ID,
+        META_PROMPT_ID,
     };
 
     const SESSION_PROMPT: &str = "session/prompt";
@@ -418,6 +578,8 @@ mod tests {
     const SECOND: &str = "then run the tests";
     const EDITED: &str = "then rename qux";
     const THIRD_PROMPT_ID: i64 = 9;
+    const FOURTH_PROMPT_ID: i64 = 10;
+    const STEERED: &str = "and keep the old name as an alias";
     const QUEUE_REQUEST_ID: i64 = 20;
     const TURN_RUN: u64 = 1;
     const NEXT_RUN: u64 = 2;
@@ -428,6 +590,11 @@ mod tests {
     const FIXTURE_ITEM_ID: u64 = 3;
     const FIXTURE_CONTROLLER_ID: &str = "7YzQx1rB4mLkPq2sVt9wHn";
     const FIXTURE_CONTROLLER: &str = "Browser on this computer";
+    const COMMIT_ID: &str = "a1b2c3d";
+    const COMMIT_PROMPT: &str = "explain #a1b2c3d";
+    const IMAGE_DATA: &str = "aGVsbG8=";
+    const MENTIONED_FILE: &str = "src/main.rs";
+    const MENTIONED_LINES: RangeInclusive<usize> = 1..=2;
 
     fn queued(id: i64, sid: &SessionId, text: &str, delivery: &str) -> Value {
         request(
@@ -444,9 +611,15 @@ mod tests {
     /// A session whose turn, started by [`PROMPT_ID`], runs as [`TURN_RUN`],
     /// with an agent that announces what leaves its queue untaken.
     fn running() -> (TestServer, AgentQueue, EnvelopeSender) {
+        let (test, inputs, events, _hub) = running_on_hub();
+        (test, inputs, events)
+    }
+
+    /// [`running`], with the hub its events come from, which ends the session once closed.
+    fn running_on_hub() -> (TestServer, AgentQueue, EnvelopeSender, SessionEvents) {
         let mut test = TestServer::with_session();
         let inputs = AgentQueue::attach(test.session_mut().headless_mut());
-        let events = test.pumped();
+        let (events, hub) = test.pumped_hub();
         inputs.announce_removals(events.clone());
         let sid = test.sid.clone();
         test.server.handle_message(request(
@@ -455,7 +628,7 @@ mod tests {
             json!({"sessionId": sid, "prompt": [{"type": "text", "text": RUNNING}]}),
         ));
         inputs.started_turn(&test, &events, TURN_RUN);
-        (test, inputs, events)
+        (test, inputs, events, hub)
     }
 
     fn run_event(run_id: u64, event: AgentEvent) -> Envelope {
@@ -650,6 +823,48 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// A prompt a takeover refused after the take put in the held lane still has its
+    /// `session/prompt` waiting, answered `cancelled` once a controller removes it, or with the
+    /// session's end once the session closes.
+    #[test_case(true ; "removed")]
+    #[test_case(false ; "closed")]
+    fn a_prompt_held_after_a_refused_takeover_answers_its_prompt(removed: bool) {
+        let (mut test, inputs, _events, hub) = running_on_hub();
+        let sid = test.sid.clone();
+        test.server
+            .handle_message(queued(SECOND_PROMPT_ID, &sid, FIRST, DELIVERY_QUEUE));
+        assert_eq!(test.awaited_message()["method"], QUEUE_CHANGED);
+        let queue = &inputs.queue;
+        let taken = queue.entries()[0].id;
+        let ahead = queue.sender().ahead_of(taken);
+        let item = queue.sender().remove_id(taken).unwrap();
+        assert!(queue.fence());
+        queue.restore_taken(taken, item, &ahead);
+        queue.lift_fence();
+        assert_eq!(queue.entries()[0].lane, QueueLane::Held);
+
+        let frames = if removed {
+            test.server.handle_message(request(
+                QUEUE_REQUEST_ID,
+                QUEUE_REMOVE,
+                json!({"sessionId": sid, "id": taken, "expectedRevision": queue.listing().revision}),
+            ));
+            until_answered(&test, &[QUEUE_REQUEST_ID, SECOND_PROMPT_ID])
+        } else {
+            hub.close();
+            until_answered(&test, &[PROMPT_ID, SECOND_PROMPT_ID])
+        };
+
+        let answered = answer(&frames, SECOND_PROMPT_ID);
+        if removed {
+            assert_eq!(answered["result"]["stopReason"], CANCELLED, "{answered}");
+        } else {
+            assert_eq!(answered["error"]["message"], SESSION_ENDED, "{answered}");
+        }
+        let still_owed: &[i64] = if removed { &[PROMPT_ID] } else { &[] };
+        assert_eq!(owed_prompts(&test), still_owed);
     }
 
     /// An interrupt stops the running turn, which answers its prompt, and
@@ -962,6 +1177,8 @@ mod tests {
                 }),
                 summary: FIRST.into(),
                 editing: true,
+                mode: None,
+                attachments: QueueAttachments::default(),
             })
             .collect(),
         }
@@ -1018,6 +1235,8 @@ mod tests {
 
     #[test_case(QUEUE_EDIT; "edit")]
     #[test_case(QUEUE_MOVE; "move")]
+    #[test_case(QUEUE_PLACE; "place")]
+    #[test_case(QUEUE_SEND; "send")]
     #[test_case(QUEUE_REMOVE; "remove")]
     #[test_case(QUEUE_ADMISSION; "admission")]
     fn a_stale_queue_change_is_refused_with_the_current_view(method: &str) {
@@ -1084,6 +1303,8 @@ mod tests {
 
     #[test_case(QUEUE_EDIT; "edit")]
     #[test_case(QUEUE_MOVE; "move")]
+    #[test_case(QUEUE_PLACE; "place")]
+    #[test_case(QUEUE_SEND; "send")]
     #[test_case(QUEUE_REMOVE; "remove")]
     #[test_case(QUEUE_ADMISSION; "admission")]
     fn queue_mutations_require_a_revision(method: &str) {
@@ -1099,5 +1320,299 @@ mod tests {
 
     fn request(id: i64, method: &str, params: Value) -> Value {
         json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+    }
+
+    fn summaries(listing: &Value) -> Vec<&str> {
+        listing["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["summary"].as_str().unwrap())
+            .collect()
+    }
+
+    /// Sends `method` with `params` to the session's queue and hands back its answer's result.
+    fn change(test: &mut TestServer, method: &str, params: Value) -> Value {
+        test.server
+            .handle_message(request(QUEUE_REQUEST_ID, method, params));
+        let frames = until_answered(test, &[QUEUE_REQUEST_ID]);
+        answer(&frames, QUEUE_REQUEST_ID)["result"].clone()
+    }
+
+    /// A refusal and the queue it leaves, as the web client's fixture `name` holds them.
+    fn refusal_fixture(name: &str, result: &Value) {
+        web_fixture(
+            name,
+            &json!({"outcome": result["outcome"], "queue": fixed_listing(&result["queue"])}),
+        );
+    }
+
+    /// What the web client sends and parses to place, read, send on and replace a waiting
+    /// prompt, and what each refusal answers.
+    #[test]
+    fn the_queue_tray_controls_speak_what_the_web_client_reads() {
+        let (mut test, _inputs, _events) = running();
+        let armed = test.session().headless().cancels.arm(TURN_RUN);
+        let sid = test.sid.clone();
+        for (id, text, delivery) in [
+            (SECOND_PROMPT_ID, FIRST, DELIVERY_QUEUE),
+            (THIRD_PROMPT_ID, SECOND, DELIVERY_QUEUE),
+            (FOURTH_PROMPT_ID, STEERED, DELIVERY_STEER),
+        ] {
+            test.server.handle_message(queued(id, &sid, text, delivery));
+            assert_eq!(test.awaited_message()["method"], QUEUE_CHANGED);
+        }
+        test.server.handle_message(request(
+            QUEUE_REQUEST_ID,
+            QUEUE_LIST,
+            json!({"sessionId": sid}),
+        ));
+        let listing = test.awaited_message()["result"].clone();
+        assert_eq!(summaries(&listing), [FIRST, SECOND, STEERED]);
+        let [first, second, steered] = [0, 1, 2].map(|index| listing["items"][index]["id"].clone());
+
+        let mut params = as_mutation_fixture(
+            "queue-place",
+            json!({"id": 0, "before": FIXTURE_ITEM_ID}),
+            &sid,
+            &second,
+            &listing["revision"],
+        );
+        params["before"] = first.clone();
+        let placed = change(&mut test, QUEUE_PLACE, params);
+        assert_eq!(placed["outcome"], json!({"status": STATUS_APPLIED}));
+        assert_eq!(summaries(&placed["queue"]), [SECOND, FIRST, STEERED]);
+        let revision = placed["queue"]["revision"].clone();
+
+        let crossed = change(
+            &mut test,
+            QUEUE_PLACE,
+            json!({"sessionId": sid, "expectedRevision": revision, "id": first, "before": steered}),
+        );
+        assert_eq!(
+            crossed["outcome"],
+            json!({"status": STATUS_NOT_APPLIED, "reason": QueueChangeRefusal::OtherLane})
+        );
+        assert_eq!(crossed["queue"], placed["queue"]);
+        refusal_fixture("queue-place-refused", &crossed);
+
+        let mut get = json!({"sessionId": FIXTURE_SESSION_ID, "id": FIXTURE_ITEM_ID});
+        web_fixture("queue-get", &get);
+        get["sessionId"] = json!(sid);
+        get["id"] = first.clone();
+        let read = change(&mut test, QUEUE_GET, get);
+        assert_eq!(read, json!({"prompt": [{"type": "text", "text": FIRST}]}));
+        web_fixture("queue-get-result", &read);
+        let gone = change(
+            &mut test,
+            QUEUE_GET,
+            json!({"sessionId": sid, "id": QueueItemId::new()}),
+        );
+        assert_eq!(gone, json!({"prompt": null}));
+
+        let waiting = change(
+            &mut test,
+            QUEUE_SEND,
+            json!({"sessionId": sid, "expectedRevision": revision, "id": first}),
+        );
+        assert_eq!(
+            waiting["outcome"],
+            json!({"status": STATUS_NOT_APPLIED, "reason": QueueChangeRefusal::NotHeld})
+        );
+        refusal_fixture("queue-send-refused", &waiting);
+        let id: QueueItemId = serde_json::from_value(first.clone()).unwrap();
+        assert!(test.session().headless().queue.hold(id));
+        let held = test.session().headless().queue.listing();
+        assert_eq!(
+            held.entries.last().map(|entry| entry.lane.clone()),
+            Some(QueueLane::Held)
+        );
+        let params = as_mutation_fixture(
+            "queue-send",
+            json!({"id": 0}),
+            &sid,
+            &first,
+            &json!(held.revision),
+        );
+        let sent = change(&mut test, QUEUE_SEND, params);
+        assert_eq!(sent["outcome"], json!({"status": STATUS_APPLIED}));
+        assert_eq!(
+            lanes(&sent["queue"]),
+            [DELIVERY_QUEUE, DELIVERY_STEER, DELIVERY_QUEUE]
+        );
+
+        let replaced = change(
+            &mut test,
+            QUEUE_ADMISSION,
+            json!({"sessionId": sid, "expectedRevision": sent["queue"]["revision"], "id": second, "admission": DELIVERY_INTERRUPT}),
+        );
+        assert_eq!(replaced["outcome"], json!({"status": STATUS_APPLIED}));
+        assert!(armed.token().is_cancelled(), "the running turn is stopped");
+        let items = replaced["queue"]["items"].as_array().unwrap();
+        assert!(items.iter().all(|item| item["id"] != second));
+        let taken = items.iter().find(|item| item["summary"] == SECOND);
+        assert_eq!(
+            taken.map(|item| &item["lane"]),
+            Some(&json!(DELIVERY_INTERRUPT))
+        );
+    }
+
+    enum Placed {
+        Held,
+        Interrupting,
+        InPlace,
+    }
+
+    /// A place that moves nothing answers `notApplied`, with the reason when the entry waits
+    /// in no order a controller changes, and leaves the queue's revision alone.
+    #[test_case(Placed::Held, Some(QueueChangeRefusal::OtherLane); "a_held_entry")]
+    #[test_case(Placed::Interrupting, Some(QueueChangeRefusal::OtherLane); "an_interrupt_entry")]
+    #[test_case(Placed::InPlace, None; "an_entry_already_in_place")]
+    fn a_place_that_moves_nothing_is_not_applied(
+        placed: Placed,
+        reason: Option<QueueChangeRefusal>,
+    ) {
+        let (mut test, _inputs, _events) = running();
+        let _armed = test.session().headless().cancels.arm(TURN_RUN);
+        let sid = test.sid.clone();
+        test.server
+            .handle_message(queued(SECOND_PROMPT_ID, &sid, FIRST, DELIVERY_QUEUE));
+        assert_eq!(test.awaited_message()["method"], QUEUE_CHANGED);
+        let listing = change(&mut test, QUEUE_LIST, json!({"sessionId": sid}));
+        let id = listing["items"][0]["id"].clone();
+        match placed {
+            Placed::Held => {
+                let id = serde_json::from_value(id.clone()).unwrap();
+                assert!(test.session().headless().queue.hold(id));
+            }
+            Placed::Interrupting => {
+                let admitted = change(
+                    &mut test,
+                    QUEUE_ADMISSION,
+                    json!({"sessionId": sid, "expectedRevision": listing["revision"], "id": id, "admission": DELIVERY_INTERRUPT}),
+                );
+                assert_eq!(admitted["outcome"], json!({"status": STATUS_APPLIED}));
+            }
+            Placed::InPlace => {}
+        }
+        let before = change(&mut test, QUEUE_LIST, json!({"sessionId": sid}));
+        let id = before["items"][0]["id"].clone();
+
+        let answer = change(
+            &mut test,
+            QUEUE_PLACE,
+            json!({"sessionId": sid, "expectedRevision": before["revision"], "id": id, "before": null}),
+        );
+
+        let mut outcome = json!({"status": STATUS_NOT_APPLIED});
+        if let Some(reason) = reason {
+            outcome["reason"] = json!(reason);
+        }
+        assert_eq!(answer["outcome"], outcome);
+        assert_eq!(answer["queue"], before);
+    }
+
+    /// A text-only edit keeps the images and documents a prompt waits with, unless it says the
+    /// prompt it sends is the whole content.
+    #[test_case(false, 1; "keeps_them")]
+    #[test_case(true, 0; "replaces_them")]
+    fn a_text_edit_keeps_the_attachments_it_does_not_name(replace: bool, documents: usize) {
+        let (mut test, _inputs, _events) = running();
+        let sid = test.sid.clone();
+        test.server.handle_message(request(
+            SECOND_PROMPT_ID,
+            SESSION_PROMPT,
+            json!({
+                "sessionId": sid,
+                "prompt": [{"type": "text", "text": PDF_QUESTION}, blob_block(PDF_DATA, Some(PDF_MEDIA_TYPE))],
+                "_meta": {META_NAMESPACE: {META_DELIVERY: DELIVERY_QUEUE}},
+            }),
+        ));
+        let listing = test.awaited_message()["params"].clone();
+        let item = &listing["items"][0];
+        assert_eq!(
+            item["attachments"],
+            json!({"images": 0, "documents": 1, "commits": 0, "mentions": 0})
+        );
+        assert_eq!(item["mode"], MODE_BUILD);
+
+        let edited = change(
+            &mut test,
+            QUEUE_EDIT,
+            json!({
+                "sessionId": sid, "expectedRevision": listing["revision"], "id": item["id"],
+                "prompt": [{"type": "text", "text": EDITED}], "replaceAttachments": replace,
+            }),
+        );
+
+        assert_eq!(edited["outcome"], json!({"status": STATUS_APPLIED}));
+        let entry = &edited["queue"]["items"][0];
+        assert_eq!(entry["summary"], EDITED);
+        assert_eq!(entry["attachments"]["documents"], documents);
+        let read = change(
+            &mut test,
+            QUEUE_GET,
+            json!({"sessionId": sid, "id": item["id"]}),
+        );
+        assert_eq!(read["prompt"].as_array().unwrap().len(), 1 + documents);
+        assert_eq!(read["prompt"][0], json!({"type": "text", "text": EDITED}));
+    }
+
+    /// A client that reads a prompt whole and sends it back as the whole content keeps its
+    /// image, document, commit and mention, though `queue/get` has no block for the last two;
+    /// one that drops their text drops them.
+    #[test_case(true, 1; "keeps_the_references_its_text_names")]
+    #[test_case(false, 0; "drops_the_references_its_text_left")]
+    fn a_whole_content_edit_keeps_what_its_prompt_still_holds(kept: bool, references: usize) {
+        let (mut test, _inputs, _events) = running();
+        let sid = test.sid.clone();
+        let mention = Mention::new(MENTIONED_FILE, Some(MENTIONED_LINES));
+        let message = format!("{COMMIT_PROMPT} in {}", mention.raw);
+        let text = if kept { message.as_str() } else { EDITED };
+        let input = AgentInput {
+            message: message.clone(),
+            message_id: None,
+            mode: AgentMode::Build,
+            plan: None,
+            images: vec![ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA))],
+            documents: vec![DocumentSource::attached(PDF_URI, PDF_DATA).unwrap()],
+            mentions: vec![mention],
+            commits: vec![CommitRef::new(COMMIT_ID)],
+            preamble: Vec::new(),
+            thinking: ThinkingConfig::Off,
+            fast: false,
+            prompt: None,
+            resume: false,
+        };
+        let id = test
+            .session()
+            .headless()
+            .queue
+            .submit(input, PromptAdmission::Queue, None)
+            .unwrap();
+        let listing = change(&mut test, QUEUE_LIST, json!({"sessionId": sid}));
+        assert_eq!(
+            listing["items"][0]["attachments"],
+            json!({"images": 1, "documents": 1, "commits": 1, "mentions": 1})
+        );
+        let read = change(&mut test, QUEUE_GET, json!({"sessionId": sid, "id": id}));
+        let mut prompt = read["prompt"].clone();
+        assert_eq!(prompt[0], json!({"type": "text", "text": message}));
+        prompt[0] = json!({"type": "text", "text": text});
+
+        let edited = change(
+            &mut test,
+            QUEUE_EDIT,
+            json!({
+                "sessionId": sid, "expectedRevision": listing["revision"], "id": id,
+                "prompt": prompt, "replaceAttachments": true,
+            }),
+        );
+
+        assert_eq!(edited["outcome"], json!({"status": STATUS_APPLIED}));
+        assert_eq!(
+            edited["queue"]["items"][0]["attachments"],
+            json!({"images": 1, "documents": 1, "commits": references, "mentions": references})
+        );
     }
 }

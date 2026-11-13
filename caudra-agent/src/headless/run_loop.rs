@@ -3944,8 +3944,9 @@ mod tests {
     use crate::workflow::store::WorkflowStore;
     use crate::{
         AgentConfig, AgentInput, ConversationControl, ImageSource, McpCommand, McpHandle,
-        McpServerStatus, PermissionsConfig, PromptAdmission, QueueDelivery, SettingsChange,
-        StoredSession, SubagentHistoryStore, TaskCard, ToolOutput, ToolOutputLines, steering_queue,
+        McpServerStatus, PermissionsConfig, PromptAdmission, QueueChangeRefusal, QueueDelivery,
+        QueueItemId, SettingsChange, StoredSession, SubagentHistoryStore, TaskCard, ToolOutput,
+        ToolOutputLines, steering_queue,
     };
 
     const BLANK_PROMPT: &str = "   ";
@@ -6708,6 +6709,126 @@ mod tests {
                 session.provider.user_prompts(),
                 [PROMPT, RETRIED_PROMPT, SECOND_PROMPT]
             );
+        });
+    }
+
+    /// A controller's takeover of the waiting prompt `id`.
+    fn take_over_with(handle: &InteractiveHandle, id: QueueItemId) -> Result<bool, ControlError> {
+        queue_request(handle, |reply| QueueRequest::SetAdmission {
+            id,
+            expected_revision: None,
+            admission: PromptAdmission::Interrupt,
+            reply,
+        })
+    }
+
+    fn set_paused(handle: &InteractiveHandle, paused: bool) {
+        queue_request(handle, |reply| QueueRequest::Pause { paused, reply }).unwrap();
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum TakeoverRefusal {
+        Stopping,
+        BeingRemoved,
+        PlanChoice,
+    }
+
+    #[test_case(TakeoverRefusal::Stopping, QueueChangeRefusal::Closed ; "a_stopping_session")]
+    #[test_case(TakeoverRefusal::BeingRemoved, QueueChangeRefusal::Closed ; "a_session_being_removed")]
+    #[test_case(TakeoverRefusal::PlanChoice, QueueChangeRefusal::PlanChoice ; "a_plan_choice")]
+    fn a_refused_takeover_leaves_the_prompt_waiting_and_the_run_going(
+        refusal: TakeoverRefusal,
+        expected: QueueChangeRefusal,
+    ) {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let _responses = hold_requests(&session);
+            let handle = session.spawn(false).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            session.started.recv_async().await.unwrap();
+            let route = |mode: AgentMode| handle.mode_route.mode.store(Some(Arc::new(mode)));
+            if matches!(refusal, TakeoverRefusal::PlanChoice) {
+                route(AgentMode::Plan(PLAN_FILE_NAME.into()));
+            }
+            let id = handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            match refusal {
+                TakeoverRefusal::Stopping => handle.queue.fence_for_stop(),
+                TakeoverRefusal::BeingRemoved => assert!(handle.queue.fence()),
+                TakeoverRefusal::PlanChoice => route(AgentMode::Build),
+            }
+
+            let refused = take_over_with(&handle, id);
+
+            let waiting: Vec<_> = handle
+                .queue
+                .listing()
+                .entries
+                .into_iter()
+                .map(|entry| (entry.id, entry.lane))
+                .collect();
+            assert!(
+                matches!(refused, Err(ControlError::QueueRefused(reason)) if reason == expected)
+            );
+            assert_eq!(waiting, [(id, QueueLane::Queue)]);
+            assert!(!handle.cancels.draining());
+            handle.queue.lift_fence();
+            within(TURN_NEVER_ENDED, handle.interrupt()).await.unwrap();
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Run {
+        Idle,
+        Ended,
+        Going,
+    }
+
+    #[test_case(Run::Idle, &[SECOND_PROMPT] ; "with_no_run_going")]
+    #[test_case(Run::Ended, &[PROMPT, SECOND_PROMPT] ; "after_the_run_ended_first")]
+    #[test_case(Run::Going, &[PROMPT, SECOND_PROMPT] ; "of_the_running_run")]
+    fn a_taken_over_prompt_runs_exactly_once(taken_over: Run, expected: &[&str]) {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn(false).await;
+            if !matches!(taken_over, Run::Idle) {
+                handle.queue.prompt(prompt(PROMPT)).unwrap();
+                session.started.recv_async().await.unwrap();
+            }
+            let paused = !matches!(taken_over, Run::Going);
+            if paused {
+                set_paused(&handle, true);
+            }
+            let id = handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            if matches!(taken_over, Run::Ended) {
+                responses.send(text_answer()).unwrap();
+                wait_for_turn(&handle.event_rx).await;
+            }
+
+            assert!(take_over_with(&handle, id).unwrap());
+            let lanes: Vec<_> = handle
+                .queue
+                .listing()
+                .entries
+                .into_iter()
+                .map(|entry| entry.lane)
+                .collect();
+            if paused {
+                set_paused(&handle, false);
+            }
+            if matches!(taken_over, Run::Going) {
+                within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            }
+            responses.send(text_answer()).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            let left = handle.queue.listing().entries.len();
+            shutdown_interactive(handle).await;
+
+            assert!(lanes.iter().all(|lane| *lane == QueueLane::Interrupt));
+            assert_eq!(left, 0);
+            assert_eq!(session.provider.user_prompts(), expected);
         });
     }
 

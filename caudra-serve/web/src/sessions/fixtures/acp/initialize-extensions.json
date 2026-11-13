@@ -4,6 +4,11 @@
   "features": [
     "queue",
     "queue/messageId",
+    "queue/place",
+    "queue/send",
+    "queue/replace",
+    "queue/details",
+    "queue/content",
     "session/fork",
     "session/rewind",
     "session/retry",

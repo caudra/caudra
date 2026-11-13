@@ -254,6 +254,7 @@ pub async fn attach(
     let control = RemoteControl::new(
         asking,
         copy.events().clone(),
+        listings.clone(),
         Arc::clone(&copy.shares().model_slot),
     );
     let reads = NativeReads {

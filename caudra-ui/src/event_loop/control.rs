@@ -425,7 +425,9 @@ pub(super) fn prepare_workspace_rebind(
 impl SessionRuntime {
     /// Takes what the person typed, and puts what it selected in force.
     pub(super) fn handle_native_input(&mut self, msg: Msg) -> Vec<Action> {
+        let queued = self.app.queue.revision();
         let actions = self.app.update(msg);
+        self.app.announce_queue_change(queued);
         self.commit_selection();
         actions
     }
@@ -854,6 +856,7 @@ impl SessionRuntime {
         self.reset_run_notifications();
         prepend_preamble(&mut input.preamble, self.app.shell.drain_results());
         let asked = self.app.queue.remote.as_ref().map(|_| input.clone());
+        let _changing = self.app.queue.changing();
         let id = self.handles.queue.push(QueueItem::Message {
             text: input.message.clone(),
             image_count: input.images.len(),
@@ -946,9 +949,16 @@ impl SessionRuntime {
         }
     }
 
+    /// Serves a controller's queue request, and tells every controller of the change it made.
     fn apply_queue_request(&mut self, request: QueueRequest) {
+        let queued = self.app.queue.revision();
+        self.serve_queue_request(request);
+        self.app.announce_queue_change(queued);
+    }
+
+    fn serve_queue_request(&mut self, request: QueueRequest) {
         let queue = self.handles.queue.sender().clone();
-        let _dispatch = (request.expected_revision().is_some()
+        let dispatch = (request.expected_revision().is_some()
             || matches!(
                 &request,
                 QueueRequest::List { .. } | QueueRequest::WithdrawController { .. }
@@ -960,15 +970,7 @@ impl SessionRuntime {
                 request.reject(ControlError::StaleQueue { expected, actual });
                 return;
             }
-            let id = match &request {
-                QueueRequest::Edit { id, .. }
-                | QueueRequest::Move { id, .. }
-                | QueueRequest::Remove { id, .. }
-                | QueueRequest::SetAdmission { id, .. }
-                | QueueRequest::Hold { id, .. } => Some(*id),
-                _ => None,
-            };
-            if let Some(id) = id
+            if let Some(id) = request.edited_entry()
                 && self
                     .app
                     .queue
@@ -1128,8 +1130,31 @@ impl SessionRuntime {
             QueueRequest::Move { id, up, reply, .. } => {
                 reply.send(Ok(self.app.queue.move_item(id, up)))
             }
+            QueueRequest::Place {
+                id, before, reply, ..
+            } => reply.send(self.app.queue.place_item(id, before)),
+            QueueRequest::Release { id, reply, .. } => {
+                reply.send(self.app.send_held_for_controller(id))
+            }
+            QueueRequest::Get { id, reply } => reply.send(self.app.queue.input(id)),
             QueueRequest::Remove { id, reply, .. } => {
                 reply.send(Ok(self.app.remove_main_queue_item(id)))
+            }
+            QueueRequest::SetAdmission {
+                id,
+                admission: PromptAdmission::Interrupt,
+                reply,
+                ..
+            } => {
+                let taken = self.app.take_for_controller_takeover(id);
+                drop(dispatch);
+                match taken.and_then(|taken| self.app.take_over_for_controller(id, taken)) {
+                    Ok(effects) => {
+                        self.apply_submission_effects(effects);
+                        reply.send(Ok(true));
+                    }
+                    Err(error) => reply.send(Err(error)),
+                }
             }
             QueueRequest::SetAdmission {
                 id,
@@ -1768,7 +1793,8 @@ mod tests {
     use caudra_agent::{
         AgentEvent, AgentInput, AgentMode, CancelToken, ConversationControl, Envelope, History,
         HistorySnapshot, McpCommand, McpConfigErrors, McpPromptRef, McpServerStatus,
-        PromptAdmission, QueueDelivery, QueueItemId, SettingsChange, SubagentInfo, steering_queue,
+        PromptAdmission, QueueChangeRefusal, QueueDelivery, QueueItemId, SettingsChange,
+        SubagentInfo, steering_queue,
     };
     use caudra_automation::request::{AutomationRequest, SessionSignal};
     use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
@@ -1946,6 +1972,7 @@ mod tests {
     const NO_REASONING_SENT: &str = "the prompted run never reached the provider";
     const IDLE_SWITCH_REACHED_RUN: &str = "a main switch made while idle reached the next run";
     const NO_RUN_STARTED: &str = "the tab's runtime never started the run";
+    const PLAN_FILE: &str = "plan.md";
     const NEXT_RUN_ISSUED: &str =
         "a tab's Esc issued the run after the one it stopped to other controllers";
     const NO_SELECTION_ANNOUNCED: &str = "the session's runtime never announced the selection";
@@ -5543,6 +5570,10 @@ mod tests {
         const REPLACEMENT_UNBILLED: &str =
             "the session that takes its place is billed nothing of the side question";
         const TAB_MODE: &str = "a hub's prompt to a tab runs in the tab's mode";
+        const QUEUE_CHANGED: &str = "_caudra/queue/changed";
+        const QUEUE_LIST: &str = "_caudra/queue/list";
+        const PLAIN_TOLD: &str = "a plain client must hear of no queue change the tab made";
+        const GUIDE_LANE: &str = "steer";
 
         enum Ending {
             Remove,
@@ -7099,7 +7130,20 @@ mod tests {
                     let (method, mut params) = match feature.as_str().unwrap() {
                         "queue/messageId" | "prompt/pdf" | "session/new/model"
                         | "session/compact" | "btw/shared" | "session/fork" => continue,
-                        "queue" => ("_caudra/queue/list", json!({})),
+                        "queue" | "queue/details" => ("_caudra/queue/list", json!({})),
+                        "queue/place" => (
+                            "_caudra/queue/place",
+                            json!({"expectedRevision": runtime.handles.queue.sender().revision().get(), "id": 0, "before": null}),
+                        ),
+                        "queue/send" => (
+                            "_caudra/queue/send",
+                            json!({"expectedRevision": runtime.handles.queue.sender().revision().get(), "id": 0}),
+                        ),
+                        "queue/replace" => (
+                            "_caudra/queue/admission",
+                            json!({"expectedRevision": runtime.handles.queue.sender().revision().get(), "id": 0, "admission": "interrupt"}),
+                        ),
+                        "queue/content" => ("_caudra/queue/get", json!({"id": 0})),
                         "queue/lanes" => (
                             "_caudra/queue/delivery",
                             json!({"expectedRevision": runtime.handles.queue.sender().revision().get(), "delivery": "batch"}),
@@ -7453,6 +7497,69 @@ mod tests {
                     runtime.app.state.token_usage.input, 0,
                     "{REPLACEMENT_UNBILLED}"
                 );
+                runtime.handles.cancel();
+            }));
+        }
+
+        /// A change a person makes to the queue in the tab reaches the structured clients
+        /// attached to its session, as a change a client makes does, and no plain one, which
+        /// took no part in it. Each `drive` gives up at its deadline.
+        #[test]
+        fn a_queue_change_made_in_the_tab_reaches_attached_clients() {
+            smol::block_on(Box::pin(async {
+                let (mut runtime, mut ctx, script) = scripted_runtime();
+                let served = host_for(&mut runtime, &mut ctx);
+                runtime.sync_link(Some(&served.linked));
+                published(&mut runtime).await;
+                let (mut client, _) = join_with(
+                    &mut runtime,
+                    &ctx,
+                    &served.host,
+                    json!({"_meta": {STRUCTURED_OUTPUT: 1}}),
+                )
+                .await;
+                let (mut plain, _) = join_with(&mut runtime, &ctx, &served.host, json!({})).await;
+                runtime
+                    .own(|reply| queue_submit(LOCAL_PROMPT, reply), &ctx)
+                    .unwrap();
+                drive(&mut runtime, script.requests.recv_async())
+                    .await
+                    .unwrap();
+                runtime
+                    .own(|reply| queue_submit(LOCAL_PROMPT, reply), &ctx)
+                    .unwrap();
+                let id = runtime.app.queue.snapshot_entries()[0].id;
+                runtime.app.queue.select(id);
+                let before = runtime.app.queue.revision();
+
+                runtime.handle_native_input(Msg::Key(key(KeyCode::Char('g'))));
+
+                let revision = runtime.app.queue.revision();
+                assert_ne!(revision, before);
+                let announced = drive(&mut runtime, async {
+                    loop {
+                        let frame = client.next().await;
+                        if frame["method"] == QUEUE_CHANGED
+                            && frame["params"]["revision"] == json!(revision)
+                        {
+                            return frame;
+                        }
+                    }
+                })
+                .await;
+                plain.send(json!({"id": LIST, "method": QUEUE_LIST, "params": {"sessionId": runtime.id()}})).await;
+                let listed = drive(&mut runtime, plain.response(LIST)).await;
+                assert_eq!(announced["params"]["items"][0]["lane"], GUIDE_LANE);
+                assert!(listed["result"]["revision"].as_u64() >= revision);
+                assert!(
+                    plain
+                        .frames
+                        .iter()
+                        .all(|frame| frame["params"]["revision"] != json!(revision)),
+                    "{PLAIN_TOLD}"
+                );
+                runtime.app.remove_main_queue_item(id);
+                leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));
         }
@@ -8838,19 +8945,6 @@ mod tests {
             Some(PromptAdmission::Steer)
         );
         assert!(
-            !runtime
-                .control(
-                    |reply| SessionCommand::Queue(QueueRequest::SetAdmission {
-                        id: first.id,
-                        expected_revision: None,
-                        admission: PromptAdmission::Interrupt,
-                        reply
-                    }),
-                    &ctx
-                )
-                .unwrap()
-        );
-        assert!(
             runtime
                 .control(
                     |reply| SessionCommand::Queue(QueueRequest::SetAdmission {
@@ -8891,6 +8985,334 @@ mod tests {
             [true; 2]
         );
         assert_eq!(runtime.app.queue.delivery(), QueueDelivery::Separate);
+        runtime.handles.cancel();
+    }
+
+    fn queued_id(runtime: &mut SessionRuntime, ctx: &SpawnCtx, text: &str) -> QueueItemId {
+        let QueueOutcome::Queued(receipt) = runtime
+            .control(|reply| queue_submit(text, reply), ctx)
+            .unwrap()
+            .outcome
+        else {
+            panic!("{EXPECTED_QUEUED}");
+        };
+        receipt.id
+    }
+
+    /// A controller places, reads and sends on waiting prompts as the tab's own keys do.
+    #[test]
+    fn a_controller_places_reads_and_sends_waiting_prompts() {
+        let (mut runtime, ctx, _script) = gated_runtime();
+        runtime.handles.allow_next_turn(false);
+        let first = queued_id(&mut runtime, &ctx, REMOTE_PROMPT);
+        let second = queued_id(&mut runtime, &ctx, LOCAL_PROMPT);
+
+        let expected_revision = Some(runtime.handles.queue.sender().revision().get());
+        runtime
+            .control(
+                |reply| {
+                    SessionCommand::Queue(QueueRequest::Place {
+                        id: second,
+                        expected_revision,
+                        before: Some(first),
+                        reply,
+                    })
+                },
+                &ctx,
+            )
+            .unwrap();
+        let order: Vec<_> = runtime
+            .app
+            .queue
+            .panel_entries()
+            .iter()
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(order, [second, first]);
+        let read = runtime
+            .control(
+                |reply| SessionCommand::Queue(QueueRequest::Get { id: first, reply }),
+                &ctx,
+            )
+            .unwrap()
+            .expect(EXPECTED_QUEUED);
+        assert_eq!(read.message, REMOTE_PROMPT);
+
+        assert!(runtime.app.queue.hold_item(first));
+        let send = |runtime: &mut SessionRuntime| {
+            let expected_revision = Some(runtime.handles.queue.sender().revision().get());
+            runtime.control(
+                |reply| {
+                    SessionCommand::Queue(QueueRequest::Release {
+                        id: first,
+                        expected_revision,
+                        reply,
+                    })
+                },
+                &ctx,
+            )
+        };
+        send(&mut runtime).unwrap();
+        let entries = runtime.app.queue.snapshot_entries();
+        assert!(entries.iter().all(|entry| entry.lane != QueueLane::Held));
+        assert!(entries.iter().any(|entry| entry.summary == REMOTE_PROMPT));
+        assert!(matches!(
+            send(&mut runtime),
+            Err(ControlError::QueueRefused(QueueChangeRefusal::NotHeld))
+        ));
+        runtime.handles.cancel();
+    }
+
+    /// A controller's interrupt takes a waiting prompt over the running turn, and one it cannot
+    /// take over is refused with why.
+    #[test]
+    fn a_controller_replaces_the_running_turn_with_a_waiting_prompt() {
+        let (mut runtime, ctx, script) = gated_runtime();
+        runtime
+            .control(|reply| queue_submit(LOCAL_PROMPT, reply), &ctx)
+            .unwrap();
+        script
+            .requests
+            .recv_timeout(REPLY_DEADLINE)
+            .expect(NO_RUN_STARTED);
+        let waiting = queued_id(&mut runtime, &ctx, REMOTE_PROMPT);
+        let replace = |runtime: &mut SessionRuntime, id| {
+            let expected_revision = Some(runtime.handles.queue.sender().revision().get());
+            runtime.control(
+                |reply| {
+                    SessionCommand::Queue(QueueRequest::SetAdmission {
+                        id,
+                        expected_revision,
+                        admission: PromptAdmission::Interrupt,
+                        reply,
+                    })
+                },
+                &ctx,
+            )
+        };
+
+        assert!(replace(&mut runtime, waiting).unwrap());
+
+        let entries = runtime.app.queue.snapshot_entries();
+        assert!(entries.iter().all(|entry| entry.id != waiting));
+        assert!(matches!(
+            replace(&mut runtime, waiting),
+            Err(ControlError::QueueRefused(QueueChangeRefusal::Gone))
+        ));
+        runtime.handles.cancel();
+    }
+
+    /// A takeover of the waiting prompt `id` the tab serves for a controller attached to it.
+    fn take_over(
+        runtime: &mut SessionRuntime,
+        ctx: &SpawnCtx,
+        id: QueueItemId,
+    ) -> Result<bool, ControlError> {
+        runtime.own(
+            |reply| {
+                SessionCommand::Queue(QueueRequest::SetAdmission {
+                    id,
+                    expected_revision: None,
+                    admission: PromptAdmission::Interrupt,
+                    reply,
+                })
+            },
+            ctx,
+        )
+    }
+
+    /// Queues `text` as a prompt planning while the tab builds, which only a person's Plan
+    /// choice can run.
+    fn queued_planning(runtime: &mut SessionRuntime, ctx: &SpawnCtx, text: &str) -> QueueItemId {
+        let built = queued_id(runtime, ctx, text);
+        let (_, input, _) = queued_messages(runtime)
+            .into_iter()
+            .find(|(id, ..)| *id == built)
+            .expect(EXPECTED_QUEUED);
+        runtime.handles.queue.sender().remove_id(built);
+        let planning = AgentInput {
+            mode: AgentMode::Plan(PLAN_FILE.into()),
+            ..input
+        };
+        runtime
+            .handles
+            .queue
+            .push(QueueItem::prepared(
+                planning,
+                generation(runtime),
+                PromptAdmission::Queue,
+                None,
+            ))
+            .unwrap()
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Refusal {
+        Stopping,
+        BeingRemoved,
+        PlanChoice,
+        Cancelling,
+    }
+
+    /// Queues [`REMOTE_PROMPT`] as the prompt `refusal` refuses: one planning while the tab
+    /// builds for [`Refusal::PlanChoice`].
+    fn queued_for(runtime: &mut SessionRuntime, ctx: &SpawnCtx, refusal: Refusal) -> QueueItemId {
+        match refusal {
+            Refusal::PlanChoice => queued_planning(runtime, ctx, REMOTE_PROMPT),
+            Refusal::Stopping | Refusal::BeingRemoved | Refusal::Cancelling => {
+                queued_id(runtime, ctx, REMOTE_PROMPT)
+            }
+        }
+    }
+
+    /// Puts the tab in the state that makes it refuse with `refusal`.
+    fn refuse(runtime: &mut SessionRuntime, refusal: Refusal) {
+        match refusal {
+            Refusal::Stopping => runtime.handles.queue.fence_for_stop(),
+            Refusal::BeingRemoved => assert!(runtime.handles.queue.fence()),
+            Refusal::Cancelling => runtime.app.cancelling_run = Some(generation(runtime)),
+            Refusal::PlanChoice => {}
+        }
+    }
+
+    #[test_case(Refusal::Stopping, QueueChangeRefusal::Closed ; "a_stopping_session")]
+    #[test_case(Refusal::BeingRemoved, QueueChangeRefusal::Closed ; "a_session_being_removed")]
+    #[test_case(Refusal::PlanChoice, QueueChangeRefusal::PlanChoice ; "a_plan_choice")]
+    #[test_case(Refusal::Cancelling, QueueChangeRefusal::Busy ; "a_stop_under_way")]
+    fn a_refused_takeover_leaves_the_prompt_waiting_and_the_run_going(
+        refusal: Refusal,
+        expected: QueueChangeRefusal,
+    ) {
+        let (mut runtime, ctx, script) = running_runtime();
+        runtime.app.status = Status::Streaming;
+        let waiting = queued_for(&mut runtime, &ctx, refusal);
+        refuse(&mut runtime, refusal);
+        let cancelling = runtime.app.cancelling_run;
+
+        let refused = take_over(&mut runtime, &ctx, waiting);
+
+        let listed: Vec<_> = runtime
+            .app
+            .queue
+            .snapshot_entries()
+            .into_iter()
+            .map(|entry| (entry.id, entry.lane))
+            .collect();
+        assert!(matches!(refused, Err(ControlError::QueueRefused(reason)) if reason == expected));
+        assert_eq!(listed, [(waiting, QueueLane::Queue)]);
+        assert_eq!(runtime.app.cancelling_run, cancelling);
+        assert!(script.requests.try_recv().is_err());
+        runtime.handles.queue.lift_fence();
+        runtime.handles.cancel();
+    }
+
+    #[test_case(Refusal::Stopping, QueueChangeRefusal::Closed ; "a_stopping_session")]
+    #[test_case(Refusal::BeingRemoved, QueueChangeRefusal::Closed ; "a_session_being_removed")]
+    #[test_case(Refusal::PlanChoice, QueueChangeRefusal::PlanChoice ; "a_plan_choice")]
+    fn a_refused_send_leaves_the_prompt_held(refusal: Refusal, expected: QueueChangeRefusal) {
+        let (mut runtime, ctx, script) = running_runtime();
+        runtime.app.status = Status::Streaming;
+        let held = queued_for(&mut runtime, &ctx, refusal);
+        assert!(runtime.app.queue.hold_item(held));
+        refuse(&mut runtime, refusal);
+
+        let refused = runtime.own(
+            |reply| {
+                SessionCommand::Queue(QueueRequest::Release {
+                    id: held,
+                    expected_revision: None,
+                    reply,
+                })
+            },
+            &ctx,
+        );
+
+        let listed: Vec<_> = runtime
+            .app
+            .queue
+            .snapshot_entries()
+            .into_iter()
+            .map(|entry| (entry.id, entry.lane))
+            .collect();
+        assert!(matches!(refused, Err(ControlError::QueueRefused(reason)) if reason == expected));
+        assert_eq!(listed, [(held, QueueLane::Held)]);
+        assert!(script.requests.try_recv().is_err());
+        runtime.handles.queue.lift_fence();
+        runtime.handles.cancel();
+    }
+
+    /// A takeover with no run going keeps one copy of the prompt it took, waiting ahead of the
+    /// queue for the tab to start it.
+    #[test]
+    fn a_takeover_with_no_run_going_keeps_one_copy_ahead_of_the_queue() {
+        let (mut runtime, ctx, script) = gated_runtime();
+        runtime.handles.allow_next_turn(false);
+        let first = queued_id(&mut runtime, &ctx, LOCAL_PROMPT);
+        let taken = queued_id(&mut runtime, &ctx, REMOTE_PROMPT);
+
+        assert!(take_over(&mut runtime, &ctx, taken).unwrap());
+
+        let listed: Vec<_> = runtime
+            .app
+            .queue
+            .snapshot_entries()
+            .into_iter()
+            .map(|entry| (entry.id == first, entry.summary, entry.lane))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (true, LOCAL_PROMPT.to_owned(), QueueLane::Queue),
+                (false, REMOTE_PROMPT.to_owned(), QueueLane::Interrupt),
+            ]
+        );
+        assert!(script.requests.try_recv().is_err());
+        runtime.handles.cancel();
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum AfterTheTake {
+        Stopping,
+        Cancelling,
+    }
+
+    /// A takeover the tab refuses only after it took the prompt puts it back under its id: held
+    /// once the session takes no prompts, else where it waited, ahead of the `/compact` behind
+    /// it.
+    #[test_case(AfterTheTake::Stopping, QueueChangeRefusal::Closed, &[QueueLane::Queue, QueueLane::Queue, QueueLane::Compact, QueueLane::Held], 3 ; "held_once_the_session_stops")]
+    #[test_case(AfterTheTake::Cancelling, QueueChangeRefusal::Busy, &[QueueLane::Queue, QueueLane::Queue, QueueLane::Queue, QueueLane::Compact], 1 ; "in_place_while_a_stop_is_under_way")]
+    fn a_takeover_refused_after_the_take_puts_the_prompt_back(
+        after: AfterTheTake,
+        expected: QueueChangeRefusal,
+        lanes: &[QueueLane],
+        at: usize,
+    ) {
+        let (mut runtime, ctx, script) = running_runtime();
+        runtime.app.status = Status::Streaming;
+        queued_id(&mut runtime, &ctx, LOCAL_PROMPT);
+        let waiting = queued_id(&mut runtime, &ctx, REMOTE_PROMPT);
+        queued_id(&mut runtime, &ctx, EDITED_PROMPT);
+        runtime.handles.queue.compact(None, None).unwrap();
+        let taken = runtime.app.take_for_controller_takeover(waiting).unwrap();
+        match after {
+            AfterTheTake::Stopping => runtime.handles.queue.fence_for_stop(),
+            AfterTheTake::Cancelling => runtime.app.cancelling_run = Some(generation(&runtime)),
+        }
+
+        let refused = runtime.app.take_over_for_controller(waiting, taken);
+
+        let (ids, listed): (Vec<_>, Vec<_>) = runtime
+            .app
+            .queue
+            .snapshot_entries()
+            .into_iter()
+            .map(|entry| (entry.id, entry.lane))
+            .unzip();
+        assert!(matches!(refused, Err(ControlError::QueueRefused(reason)) if reason == expected));
+        assert_eq!(listed, lanes);
+        assert_eq!(ids.iter().position(|id| *id == waiting), Some(at));
+        assert!(script.requests.try_recv().is_err());
+        runtime.handles.queue.lift_fence();
         runtime.handles.cancel();
     }
 

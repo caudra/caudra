@@ -32,9 +32,9 @@ use super::judging::{
 };
 use super::run::estimate_message_tokens;
 use super::streaming::stream_silent_with_retry;
+use crate::EventSender;
 use crate::automation::clock::{Clock, SystemClock};
 use crate::cancel::CancelToken;
-use crate::{AgentEvent, EventSender};
 
 pub const MAX_GOAL_CHARS: usize = 4_000;
 pub const DEFAULT_GOAL_CONTINUATION_LIMIT: u32 = 16;
@@ -1110,7 +1110,7 @@ pub(crate) async fn evaluator_request(
     cancel: &CancelToken,
 ) -> Result<caudra_providers::StreamResponse, AgentError> {
     let tools = json!([]);
-    let request = stream_silent_with_retry(
+    stream_silent_with_retry(
         provider,
         model,
         messages,
@@ -1120,14 +1120,9 @@ pub(crate) async fn evaluator_request(
         cancel,
         RequestOptions::default(),
         None,
-    );
-    let result = request.await.map_err(Into::into);
-    event_tx.send(AgentEvent::PromptProgress {
-        processed: 0,
-        total: 0,
-        cache: 0,
-    })?;
-    result
+    )
+    .await
+    .map_err(Into::into)
 }
 
 /// Re-containers tool traffic as plain text. Tool output is the evidence the
@@ -1329,6 +1324,7 @@ pub(crate) fn is_unrecoverable(error: &AgentError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AgentEvent;
     use crate::agent::goal_progress::Judgement;
     use crate::agent::judging::{TOOL_ERROR_LINE, TOOL_RESULT_LINE, UNNAMED_TOOL};
     use crate::automation::clock::FakeClock;

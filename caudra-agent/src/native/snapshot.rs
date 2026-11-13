@@ -25,7 +25,9 @@ use super::report::WireTabSections;
 use super::unproject::FromWire;
 use crate::QueueDelivery;
 use crate::editable_queue::QueueItemId;
-use crate::session::control::{QueueEntrySnapshot, QueueLane, QueueListing};
+use crate::session::control::{
+    QueueAttachments, QueueEntrySnapshot, QueueLane, QueueListing, QueuedMode,
+};
 use crate::session::{OpenAside, PendingAsk, RunBoundary, SessionSnapshot, SessionState};
 use crate::tools::native::plan::PlanWriteResult;
 use crate::types::{Envelope, LEARNING_EVENT_RUN_ID};
@@ -87,6 +89,24 @@ wire_unit_enum!(WireQueueDelivery from QueueDelivery {
     TogetherNextTurn,
 });
 
+wire_unit_enum!(WireQueuedMode from QueuedMode { Build, Plan });
+
+wire_struct!(
+    #[derive(Default, PartialEq, Eq)]
+    WireQueueAttachments from QueueAttachments {
+        images: usize,
+        documents: usize,
+        commits: usize,
+        mentions: usize,
+    }
+);
+
+impl WireQueueAttachments {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 wire_struct!(WireQueueEntry from QueueEntrySnapshot {
     id: QueueItemId,
     message_id: Option<CaudraId>,
@@ -94,6 +114,10 @@ wire_struct!(WireQueueEntry from QueueEntrySnapshot {
     controller: Option<WireController>,
     summary: String,
     editing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<WireQueuedMode>,
+    #[serde(default, skip_serializing_if = "WireQueueAttachments::is_empty")]
+    attachments: WireQueueAttachments,
 });
 
 wire_struct!(

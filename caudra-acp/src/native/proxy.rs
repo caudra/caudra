@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use caudra_agent::context::ContextKey;
-use caudra_agent::native::{Project, QueueAsk};
+use caudra_agent::native::{CopiedQueue, Project, QueueAsk};
 use caudra_agent::session::control::{
     AgentCommand, AsidePrompt, AsideRequest, AutomationControl, AutomationFuture, AutopilotReceipt,
     AutopilotRequest, CancelTarget, ControlCapabilities, ControlError, ControlReply,
@@ -37,11 +37,12 @@ use super::rpc::{
 pub const FORKED_ON_HOST: &str = "The host forked the session into";
 
 /// What a remote tab asks of the session its host runs, across the channel `requests` writes
-/// to. Its queue reads come from the session's copy, `events`, and the prefixes it reads show
-/// on `shown`, the tab's own model.
+/// to. Its queue reads come from the host's last listing in `queue`, or before the first from
+/// the session's copy, `events`, and the prefixes it reads show on `shown`, the tab's own model.
 pub struct RemoteControl {
     requests: Arc<Requests>,
     events: SessionEvents,
+    queue: CopiedQueue,
     shown: Arc<ArcSwap<ModelSlot>>,
 }
 
@@ -49,11 +50,13 @@ impl RemoteControl {
     pub(super) fn new(
         requests: Arc<Requests>,
         events: SessionEvents,
+        queue: CopiedQueue,
         shown: Arc<ArcSwap<ModelSlot>>,
     ) -> Self {
         Self {
             requests,
             events,
+            queue,
             shown,
         }
     }
@@ -444,7 +447,7 @@ impl RemoteControl {
         use WireOperation as Op;
         match request {
             QueueRequest::List { reply } => {
-                reply.send(Ok(listing(&self.events)));
+                reply.send(Ok(listing(&self.queue, &self.events)));
                 Ok(())
             }
             QueueRequest::WithdrawController { reply, .. } => {
@@ -613,6 +616,12 @@ impl RemoteControl {
                 request.reject(ControlError::Unsupported(UnsupportedControl::Queue));
                 Ok(())
             }
+            request @ (QueueRequest::Place { .. }
+            | QueueRequest::Release { .. }
+            | QueueRequest::Get { .. }) => {
+                request.reject(ControlError::Unsupported(UnsupportedControl::QueuedPrompts));
+                Ok(())
+            }
         }
     }
 }
@@ -634,6 +643,7 @@ fn remote_capabilities() -> ControlCapabilities {
             UnsupportedControl::Vacate
                 | UnsupportedControl::ClientState
                 | UnsupportedControl::ResetHistory
+                | UnsupportedControl::QueuedPrompts
         )
     })
 }
@@ -975,17 +985,23 @@ fn queue_prompt(prompt: QueuePrompt) -> WirePrompt {
     }
 }
 
-/// The session's queue as its copy holds it.
-fn listing(events: &SessionEvents) -> QueueListing {
+/// The newer of the session's queue as the host listed it last and as the snapshot the copy
+/// installed last holds it. Both carry the host's revisions, and a resync installs a snapshot
+/// with no listing after it.
+fn listing(queue: &CopiedQueue, events: &SessionEvents) -> QueueListing {
     let snapshot = events.snapshot();
-    snapshot.queue.map_or_else(
+    let installed = snapshot.queue.map_or_else(
         || QueueListing {
             revision: snapshot.queue_revision.unwrap_or_default(),
             delivery: QueueDelivery::default(),
             entries: Vec::new(),
         },
         |listing| *listing,
-    )
+    );
+    queue
+        .host_listing()
+        .filter(|listed| listed.revision >= installed.revision)
+        .unwrap_or(installed)
 }
 
 #[cfg(test)]
@@ -993,10 +1009,13 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Instant;
 
-    use caudra_agent::AgentMode;
-    use caudra_agent::session::control::Leave;
+    use caudra_agent::native::{FromWire, WireQueueListing};
+    use caudra_agent::session::control::{Leave, QueuedMode};
+    use caudra_agent::session::queue::queue;
+    use caudra_agent::session::session_queue::SessionQueue;
     use caudra_agent::session::snapshot::SessionSnapshot;
-    use caudra_providers::{DocumentSource, ThinkingConfig};
+    use caudra_agent::{AgentMode, QueueItemId};
+    use caudra_providers::{DocumentSource, ImageMediaType, ImageSource, ThinkingConfig};
     use caudra_storage::id::CaudraId;
     use flume::Receiver;
     use test_case::test_case;
@@ -1006,6 +1025,10 @@ mod tests {
     use crate::native::rpc::{WireRequest, WireTaskOperation};
 
     const QUEUE_REVISION: u64 = 4;
+    const PLAN_FILE: &str = "plan.md";
+    const IMAGE_DATA: &str = "aW1hZ2U=";
+    const STALE_LISTING: &str =
+        "a remote tab must list the host's newest queue, each prompt's mode and attachments too";
     const SENT: &str = "what a remote tab answers itself must never reach the host";
     const NOT_AT_ONCE: &str = "a remote tab answers this itself, at once";
     const SAID: &str = "said on the remote tab";
@@ -1016,11 +1039,28 @@ mod tests {
     const TASK: &str = "task-1";
 
     fn remote(snapshot: SessionSnapshot) -> (RemoteControl, Receiver<WireRequest>) {
+        remote_listing(snapshot, CopiedQueue::default())
+    }
+
+    fn remote_listing(
+        snapshot: SessionSnapshot,
+        queue: CopiedQueue,
+    ) -> (RemoteControl, Receiver<WireRequest>) {
         let (requests, sent) = Requests::unserved();
         (
-            RemoteControl::new(requests, SessionEvents::new(snapshot), shown()),
+            RemoteControl::new(requests, SessionEvents::new(snapshot), queue, shown()),
             sent,
         )
+    }
+
+    fn listed(control: &RemoteControl) -> QueueListing {
+        let (reply, replied) = ControlReply::channel();
+        control
+            .request(SessionRequest::Command(SessionCommand::Queue(
+                QueueRequest::List { reply },
+            )))
+            .unwrap();
+        replied.try_recv().expect(NOT_AT_ONCE).unwrap()
     }
 
     /// What a remote tab answered `command` with, and whether it sent the host nothing.
@@ -1090,6 +1130,30 @@ mod tests {
         "hold_release"
     )]
     #[test_case(
+        || refusal(|reply| SessionCommand::Queue(QueueRequest::Place {
+            id: QueueItemId::new(),
+            expected_revision: None,
+            before: None,
+            reply,
+        })),
+        UnsupportedControl::QueuedPrompts ;
+        "place"
+    )]
+    #[test_case(
+        || refusal(|reply| SessionCommand::Queue(QueueRequest::Release {
+            id: QueueItemId::new(),
+            expected_revision: None,
+            reply,
+        })),
+        UnsupportedControl::QueuedPrompts ;
+        "send_held"
+    )]
+    #[test_case(
+        || refusal(|reply| SessionCommand::Queue(QueueRequest::Get { id: QueueItemId::new(), reply })),
+        UnsupportedControl::QueuedPrompts ;
+        "get"
+    )]
+    #[test_case(
         || refusal(|reply| SessionCommand::Mcp {
             command: McpCommand::Shutdown { ack: flume::unbounded().0 },
             reply,
@@ -1113,6 +1177,16 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_tab_offers_its_queue_but_not_its_queued_prompts() {
+        let (control, _sent) = remote(SessionSnapshot::default());
+
+        let capabilities = control.capabilities();
+
+        assert!(capabilities.supports(&UnsupportedControl::Queue));
+        assert!(!capabilities.supports(&UnsupportedControl::QueuedPrompts));
+    }
+
+    #[test]
     fn a_remote_tab_lists_the_queue_its_copy_holds() {
         let listing = QueueListing {
             revision: QUEUE_REVISION,
@@ -1124,15 +1198,51 @@ mod tests {
             queue: Some(Box::new(listing.clone())),
             ..SessionSnapshot::default()
         });
-        let (reply, replied) = ControlReply::channel();
 
-        control
-            .request(SessionRequest::Command(SessionCommand::Queue(
-                QueueRequest::List { reply },
-            )))
+        assert_eq!(listed(&control), listing);
+        assert!(sent.is_empty(), "{SENT}");
+    }
+
+    /// A controller lists a linked session's queue from the host's newest listing or, once a
+    /// resync installed a newer snapshot with no listing after it, from that snapshot, and
+    /// trusts each entry's attachments to tell whether a text edit loses one.
+    #[test_case(false ; "listed_by_the_host")]
+    #[test_case(true ; "resynced_since")]
+    fn a_remote_tab_lists_the_host_s_newest_queue_with_each_prompt_s_mode_and_attachments(
+        resynced: bool,
+    ) {
+        let (sender, _receiver) = queue();
+        let host = SessionQueue::new(sender, Arc::default(), Arc::new(|| None));
+        let snapshot = |host: &SessionQueue| SessionSnapshot {
+            queue: Some(Box::new(host.listing())),
+            ..SessionSnapshot::default()
+        };
+        let (control, sent) = remote_listing(snapshot(&host), CopiedQueue::default());
+        let plan_with_image = || AgentInput {
+            mode: AgentMode::Plan(PathBuf::from(PLAN_FILE)),
+            images: vec![ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA))],
+            ..with_document()
+        };
+        host.submit(plan_with_image(), PromptAdmission::Queue, None)
             .unwrap();
+        let sent_listing = serde_json::to_value(host.listing().project()).unwrap();
+        let read: WireQueueListing = serde_json::from_value(sent_listing).unwrap();
+        control
+            .queue
+            .install(1, QueueListing::from_wire(read).unwrap());
+        if resynced {
+            host.submit(plan_with_image(), PromptAdmission::Queue, None)
+                .unwrap();
+            control.events.install(snapshot(&host), 0);
+        }
 
-        assert_eq!(replied.try_recv().expect(NOT_AT_ONCE).unwrap(), listing);
+        let listing = listed(&control);
+
+        assert_eq!(listing, host.listing(), "{STALE_LISTING}");
+        for entry in &listing.entries {
+            assert_eq!(entry.mode, Some(QueuedMode::Plan), "{STALE_LISTING}");
+            assert_eq!(entry.attachments.images, 1, "{STALE_LISTING}");
+        }
         assert!(sent.is_empty(), "{SENT}");
     }
 

@@ -3549,6 +3549,12 @@ pub enum AgentEvent {
         id: crate::QueueItemId,
         message_id: Option<CaudraId>,
     },
+    /// A host changed the session's queue, which is at `revision` now, so every controller
+    /// lists it again. A headless host sends it under [`HOST_EVENT_RUN_ID`], and the TUI under
+    /// its restore run id, the run id of the tab's own session events.
+    QueueChanged {
+        revision: u64,
+    },
     QueueCompactStarted {
         id: crate::QueueItemId,
         message_id: CaudraId,

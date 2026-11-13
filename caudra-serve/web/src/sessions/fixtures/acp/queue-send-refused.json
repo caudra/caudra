@@ -1,0 +1,66 @@
+{
+  "outcome": {
+    "status": "notApplied",
+    "reason": "notHeld"
+  },
+  "queue": {
+    "revision": 17,
+    "delivery": "separate",
+    "items": [
+      {
+        "id": 3,
+        "messageId": "CUhBfhm2csHNXtpwnyEjF",
+        "lane": "queue",
+        "controller": {
+          "id": "7YzQx1rB4mLkPq2sVt9wHn",
+          "label": "Browser on this computer"
+        },
+        "summary": "then run the tests",
+        "editing": false,
+        "mode": "build",
+        "attachments": {
+          "images": 0,
+          "documents": 0,
+          "commits": 0,
+          "mentions": 0
+        }
+      },
+      {
+        "id": 4,
+        "messageId": "CUhBfhm2csHNXtpwnyEjF",
+        "lane": "queue",
+        "controller": {
+          "id": "7YzQx1rB4mLkPq2sVt9wHn",
+          "label": "Browser on this computer"
+        },
+        "summary": "then rename baz",
+        "editing": false,
+        "mode": "build",
+        "attachments": {
+          "images": 0,
+          "documents": 0,
+          "commits": 0,
+          "mentions": 0
+        }
+      },
+      {
+        "id": 5,
+        "messageId": "CUhBfhm2csHNXtpwnyEjF",
+        "lane": "steer",
+        "controller": {
+          "id": "7YzQx1rB4mLkPq2sVt9wHn",
+          "label": "Browser on this computer"
+        },
+        "summary": "and keep the old name as an alias",
+        "editing": false,
+        "mode": "build",
+        "attachments": {
+          "images": 0,
+          "documents": 0,
+          "commits": 0,
+          "mentions": 0
+        }
+      }
+    ]
+  }
+}

@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use async_lock::{Mutex as AsyncMutex, MutexGuardArc};
 use flume::{Receiver, Sender};
 
 use crate::session::control::{QueueEntrySnapshot, QueueLane, QueueListing, QueuedMessage};
@@ -162,6 +163,7 @@ pub struct CopiedQueue {
     mirror: Arc<Mutex<Mirror>>,
     asks: (Sender<Asked>, Receiver<Asked>),
     notices: (Sender<QueueNotice>, Receiver<QueueNotice>),
+    changing: Arc<AsyncMutex<()>>,
 }
 
 #[derive(Default)]
@@ -190,6 +192,7 @@ impl Default for CopiedQueue {
             mirror: Arc::default(),
             asks: flume::unbounded(),
             notices: flume::unbounded(),
+            changing: Arc::default(),
         }
     }
 }
@@ -207,6 +210,12 @@ impl CopiedQueue {
     /// What the tab asked, numbered, for the channel to ask of the host in the order asked.
     pub fn asks(&self) -> &Receiver<Asked> {
         &self.asks.1
+    }
+
+    /// Holds the host's listings off while the tab changes what it shows and hands the change
+    /// to [`Self::ask_host`], so no listing lands between and shows the queue without it.
+    pub fn changing(&self) -> MutexGuardArc<()> {
+        self.changing.lock_arc_blocking()
     }
 
     /// Hands `ask`, which the tab already applied to what it shows, to the channel, and keeps
@@ -295,6 +304,7 @@ impl CopiedQueue {
     /// Shows the listing the channel read as `number`. An edit stops being laid over the
     /// host's listings once one shows it, or one read after the host's reply to it arrived.
     pub fn install(&self, number: u64, listing: QueueListing) {
+        let _changing = self.changing.lock_blocking();
         let mut mirror = self.lock();
         mirror.own.retain(|own| {
             !own.edit.reflected(&listing) && own.replied_after.is_none_or(|after| after >= number)
@@ -304,11 +314,17 @@ impl CopiedQueue {
         let _ = self.notices.0.send(QueueNotice::Changed);
     }
 
+    /// The listing the host sent last, without the tab's own edits, `None` before the first.
+    pub fn host_listing(&self) -> Option<QueueListing> {
+        self.lock().listing.clone()
+    }
+
     /// The host answered what `token` names, which it refused unless `applied`.
     pub fn answered(&self, token: u64, applied: bool) {
         if applied {
             return;
         }
+        let _changing = self.changing.lock_blocking();
         let mut mirror = self.lock();
         mirror.own.retain(|own| own.token != token);
         self.show(&mirror);
@@ -337,7 +353,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::session::control::QueueControl;
+    use crate::session::control::{QueueAttachments, QueueControl};
 
     const OP: u64 = 9;
     const FIRST: &str = "first";
@@ -358,6 +374,8 @@ mod tests {
             controller: None,
             summary: summary.to_owned(),
             editing: false,
+            mode: None,
+            attachments: QueueAttachments::default(),
         }
     }
 

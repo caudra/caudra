@@ -239,6 +239,8 @@ struct Member {
     /// The session's event sequence when this connection's last stored replay began. A
     /// boundary at or before it is one that replay already shows.
     replayed_at: Option<u64>,
+    /// The newest queue revision an announcement showed this connection.
+    queue_revision: Option<u64>,
 }
 
 struct ReplayLine {
@@ -284,6 +286,7 @@ impl Member {
             during_replay: None,
             boundary: false,
             replayed_at: None,
+            queue_revision: None,
         }
     }
 
@@ -396,6 +399,14 @@ struct Audience {
     /// How often the session was released, each release ending the audience
     /// the replay reads begun before it were admitted to.
     releases: u64,
+}
+
+/// Which connections a queue announcement is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueueReach {
+    Everyone,
+    /// Structured connections only, so a plain client hears of no change it took no part in.
+    Structured,
 }
 
 impl Rendering {
@@ -1457,6 +1468,38 @@ impl Outbound {
         locked(&self.0).deliver(&line, false, |_, _| true);
     }
 
+    /// Sends what [`Self::notify_ext`] does to the connections `reach` names, except those an
+    /// announcement already showed `revision` or a newer one, so each change reaches a client
+    /// once however many paths announce it, and a late one never shows an older queue. Every
+    /// queue in a process draws its revisions from one counter, so a queue that replaced
+    /// another, after a runtime swap or a reload, still announces above it.
+    pub(crate) fn notify_queue(
+        &self,
+        revision: u64,
+        reach: QueueReach,
+        method: &str,
+        params: Value,
+    ) {
+        let Some(line) = frame(Notification {
+            method: Arc::from(method),
+            params: Some(params),
+        }) else {
+            return;
+        };
+        let mut audience = locked(&self.0);
+        let mut told = BTreeSet::new();
+        for (&id, member) in &mut audience.members {
+            let meant = reach == QueueReach::Everyone || member.queue.is_structured();
+            if meant && member.queue_revision.is_none_or(|shown| shown < revision) {
+                member.queue_revision = Some(revision);
+                told.insert(id);
+            }
+        }
+        if !told.is_empty() {
+            audience.deliver(&line, false, |id, _| told.contains(&id));
+        }
+    }
+
     /// Sends `update`, the `frame` of `subagent`, as
     /// [`Self::show_child`] does.
     pub(crate) fn child_update(
@@ -2150,6 +2193,8 @@ mod tests {
     const REPLAY_NEVER_CUTS: &str = "a replay alone does not cut a connection off";
     /// Chunks of a run that together just outgrow the run buffer.
     const OVERFLOWING_CHUNKS: usize = 2;
+    const QUEUE_NOTICE: &str = "_caudra/queue/changed";
+    const QUEUE_REVISION: &str = "revision";
     /// Too short for a long call id, long enough for its stand-in.
     const BROWSER_LINE: usize = 1024;
     const BIG_BROWSER_LINE: usize = 64 * 1024;
@@ -2166,6 +2211,48 @@ mod tests {
         url: false,
         questions_as_permission: false,
     };
+
+    /// A queue change meant for structured clients reaches no plain one, each revision
+    /// reaches a connection once, whichever path announces it first, and a late
+    /// announcement of an older one reaches none.
+    #[test]
+    fn a_queue_revision_reaches_each_connection_once_and_plain_ones_only_when_meant_for_all() {
+        let (plain, plain_frames) = Outbound::channel();
+        let (structured, structured_frames) =
+            Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+        structured.structured(true);
+        let audience = plain.session();
+        audience.join(&structured);
+        for (revision, reach) in [
+            (1, QueueReach::Structured),
+            (1, QueueReach::Everyone),
+            (2, QueueReach::Everyone),
+            (2, QueueReach::Structured),
+            (1, QueueReach::Everyone),
+            (3, QueueReach::Structured),
+        ] {
+            audience.notify_queue(
+                revision,
+                reach,
+                QUEUE_NOTICE,
+                json!({ QUEUE_REVISION: revision }),
+            );
+        }
+        let revisions = |frames: Vec<Frame>| -> Vec<Value> {
+            frames
+                .into_iter()
+                .map(|frame| frame.message()["params"][QUEUE_REVISION].clone())
+                .collect()
+        };
+        assert_eq!(
+            revisions(plain_frames.drain().collect()),
+            [json!(1), json!(2)]
+        );
+        assert_eq!(
+            revisions(structured_frames.queue.drain().collect()),
+            [json!(1), json!(2), json!(3)]
+        );
+    }
 
     #[test_case(false; "event_stream_ended")]
     #[test_case(true; "session_closed")]

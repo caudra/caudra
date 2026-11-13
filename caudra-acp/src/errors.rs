@@ -204,6 +204,7 @@ pub(crate) fn control_error(error: ControlError) -> AcpError {
         | ControlError::BeingRemoved
         | ControlError::StaleTask
         | ControlError::QueueEditing { .. }
+        | ControlError::QueueRefused(_)
         | ControlError::StaleQueue { .. } => invalid_request(&error.to_string()),
         ControlError::OutcomeUnknown { .. }
         | ControlError::Failed(_)

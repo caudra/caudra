@@ -535,6 +535,7 @@ pub(crate) fn event(event: &AgentEvent) -> Option<Value> {
         | AgentEvent::QueueCompactStarted { .. }
         | AgentEvent::QueueCompactFinished { .. }
         | AgentEvent::QueueDrained
+        | AgentEvent::QueueChanged { .. }
         | AgentEvent::TaskGuidanceQueued { .. }
         | AgentEvent::BatchProgress(_)
         | AgentEvent::CodeProgress(_)

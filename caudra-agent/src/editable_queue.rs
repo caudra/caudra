@@ -100,6 +100,28 @@ pub enum QueueDelivery {
     TogetherNextTurn,
 }
 
+/// Why a change to one waiting entry was refused, as a controller is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, thiserror::Error)]
+#[serde(rename_all = "camelCase")]
+pub enum QueueChangeRefusal {
+    #[error("the entry waits in another lane")]
+    OtherLane,
+    #[error("the move would cross a waiting /compact")]
+    CrossesCompact,
+    #[error("the entry is being edited")]
+    BeingEdited,
+    #[error("the entry no longer waits in the queue")]
+    Gone,
+    #[error("the prompt needs a choice between Plan and Build")]
+    PlanChoice,
+    #[error("the entry is not held")]
+    NotHeld,
+    #[error("the session takes no more prompts")]
+    Closed,
+    #[error("the session is already stopping a run")]
+    Busy,
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptAdmission {
@@ -194,6 +216,28 @@ impl<T> EditableQueue<T> {
         drop(state);
         self.notify();
         id
+    }
+
+    /// Puts `value` back under `id`, the id it waited under, right after the last item of
+    /// `ahead` that still waits, or first when none does.
+    pub fn reinsert(&self, id: QueueItemId, value: T, ahead: &[QueueItemId]) {
+        let mut state = lock(&self.state);
+        let at = state
+            .items
+            .iter()
+            .rposition(|item| ahead.contains(&item.id))
+            .map_or(0, |last| last + 1);
+        state.items.insert(
+            at,
+            Item {
+                id,
+                value,
+                editing: false,
+            },
+        );
+        state.revision.advance();
+        drop(state);
+        self.notify();
     }
 
     pub fn len(&self) -> usize {
@@ -359,6 +403,62 @@ impl<T> EditableQueue<T> {
 
     pub fn move_down_by<K: Eq>(&self, id: QueueItemId, lane: impl Fn(&T) -> Option<K>) -> bool {
         self.move_by(id, false, lane)
+    }
+
+    /// Puts `id` right before `before`, an item of its own lane, or with `None` after the last
+    /// item of its lane. An item `lane` gives none is a barrier no move crosses. Says whether
+    /// it moved, which it does only past an item of its own lane.
+    pub fn place_by<K: Eq>(
+        &self,
+        id: QueueItemId,
+        before: Option<QueueItemId>,
+        lane: impl Fn(&T) -> Option<K>,
+    ) -> Result<bool, QueueChangeRefusal> {
+        let mut state = lock(&self.state);
+        let items = &state.items;
+        let position = |id: QueueItemId| items.iter().position(|item| item.id == id);
+        let from = position(id).ok_or(QueueChangeRefusal::Gone)?;
+        if items[from].editing {
+            return Err(QueueChangeRefusal::BeingEdited);
+        }
+        let own = lane(&items[from].value).ok_or(QueueChangeRefusal::OtherLane)?;
+        let to = match before {
+            Some(anchor) => {
+                let at = position(anchor).ok_or(QueueChangeRefusal::Gone)?;
+                if lane(&items[at].value).as_ref() != Some(&own) {
+                    return Err(QueueChangeRefusal::OtherLane);
+                }
+                at
+            }
+            None => {
+                let last = (from + 1..items.len())
+                    .map_while(|index| lane(&items[index].value).map(|lane| (index, lane)))
+                    .filter(|(_, lane)| *lane == own)
+                    .last();
+                match last {
+                    Some((last, _)) => last + 1,
+                    None => return Ok(false),
+                }
+            }
+        };
+        let mut passes_its_lane = false;
+        for index in if to < from { to..from } else { from + 1..to } {
+            let crossed = lane(&items[index].value).ok_or(QueueChangeRefusal::CrossesCompact)?;
+            passes_its_lane |= crossed == own;
+        }
+        if !passes_its_lane {
+            return Ok(false);
+        }
+        let Some(item) = state.items.remove(from) else {
+            return Err(QueueChangeRefusal::Gone);
+        };
+        state
+            .items
+            .insert(if to > from { to - 1 } else { to }, item);
+        state.revision.advance();
+        drop(state);
+        self.notify();
+        Ok(true)
     }
 
     pub fn entries<R>(&self, mut map: impl FnMut(QueueItemId, &T, bool) -> R) -> Vec<R> {
@@ -887,6 +987,28 @@ mod tests {
     use super::*;
     use test_case::test_case;
 
+    const QUEUED: char = 'q';
+    const STEER: char = 's';
+    const COMPACT: char = 'x';
+    const PLACE_ORDER: [(char, &str); 5] = [
+        (QUEUED, "a"),
+        (STEER, "b"),
+        (QUEUED, "c"),
+        (COMPACT, "compact"),
+        (QUEUED, "d"),
+    ];
+    const UNMOVED: [&str; 5] = ["a", "b", "c", "compact", "d"];
+
+    /// A queue that replaces another, as a runtime swap's does, never starts at or below a
+    /// revision the one before it reached, so a client that saw that revision sees the next.
+    #[test]
+    fn a_new_queue_starts_above_every_revision_before_it() {
+        let earlier = QueueRevision::default();
+        earlier.advance();
+
+        assert!(QueueRevision::default().get() > earlier.get());
+    }
+
     #[test_case(false; "editing_later_partition")]
     #[test_case(true; "editing_current_partition")]
     fn compatible_claim_keeps_partitions_and_edit_barriers(edit_current: bool) {
@@ -954,6 +1076,66 @@ mod tests {
         assert!(queue.move_to(third, index));
 
         assert_eq!(queue.entries(|_, text, _| *text), order);
+    }
+
+    #[test_case("c", Some("a"), Ok(&["c", "a", "b", "compact", "d"]); "before_an_earlier_item")]
+    #[test_case("a", Some("c"), Ok(&UNMOVED); "before_the_next_item_of_its_lane")]
+    #[test_case("a", None, Ok(&["b", "c", "a", "compact", "d"]); "to_the_end_of_its_run")]
+    #[test_case("c", None, Ok(&UNMOVED); "already_last_of_its_run")]
+    #[test_case("a", Some("a"), Ok(&UNMOVED); "before_itself")]
+    #[test_case("b", Some("a"), Err(QueueChangeRefusal::OtherLane); "into_another_lane")]
+    #[test_case("a", Some("d"), Err(QueueChangeRefusal::CrossesCompact); "down_past_a_compact")]
+    #[test_case("d", Some("a"), Err(QueueChangeRefusal::CrossesCompact); "up_past_a_compact")]
+    #[test_case("compact", None, Err(QueueChangeRefusal::OtherLane); "a_compact")]
+    #[test_case("a", Some("gone"), Err(QueueChangeRefusal::Gone); "before_a_gone_item")]
+    fn place_keeps_an_item_in_its_lane_and_compact_run(
+        name: &str,
+        before: Option<&str>,
+        expected: Result<&[&str], QueueChangeRefusal>,
+    ) {
+        let (queue, _receiver) = editable_queue();
+        let ids: Vec<_> = PLACE_ORDER
+            .into_iter()
+            .map(|item| (item.1, queue.push(item)))
+            .collect();
+        let id_of = |name: &str| {
+            ids.iter()
+                .find(|(named, _)| *named == name)
+                .map_or_else(QueueItemId::new, |(_, id)| *id)
+        };
+        let revision = queue.revision().get();
+
+        let placed = queue.place_by(id_of(name), before.map(id_of), |&(lane, _)| {
+            (lane != COMPACT).then_some(lane)
+        });
+
+        let order = queue.entries(|_, (_, name), _| *name);
+        match expected {
+            Ok(expected) => {
+                assert!(placed.is_ok());
+                assert_eq!(order, expected);
+                assert_eq!(placed == Ok(true), expected != UNMOVED);
+                assert_eq!(queue.revision().get() != revision, expected != UNMOVED);
+            }
+            Err(refusal) => {
+                assert_eq!(placed, Err(refusal));
+                assert_eq!(order, UNMOVED);
+                assert_eq!(queue.revision().get(), revision);
+            }
+        }
+    }
+
+    #[test]
+    fn an_item_being_edited_is_not_placed() {
+        let (queue, _receiver) = editable_queue();
+        let first = queue.push("first");
+        let second = queue.push("second");
+        queue.begin_edit(second, |_| Some(()));
+
+        assert_eq!(
+            queue.place_by(second, Some(first), |_| Some(())),
+            Err(QueueChangeRefusal::BeingEdited)
+        );
     }
 
     #[test]

@@ -119,9 +119,9 @@ pub use caudra_providers::{
 };
 pub use caudra_providers::{EMPTY_RESPONSE_MARKER, ImageMediaType, ImageSource, ThinkingConfig};
 pub use editable_queue::{
-    EditableQueue, EditableQueueReceiver, PromptAdmission, QueueDelivery, QueueItemId,
-    QueueRevision, Replacement, SteeringQueue, SteeringQueueEntry, SteeringQueueReceiver,
-    editable_queue, steering_queue,
+    EditableQueue, EditableQueueReceiver, PromptAdmission, QueueChangeRefusal, QueueDelivery,
+    QueueItemId, QueueRevision, Replacement, SteeringQueue, SteeringQueueEntry,
+    SteeringQueueReceiver, editable_queue, steering_queue,
 };
 pub use types::{
     ActivityChild, AgentEvent, BatchProgressEvent, BatchToolEntry, BatchToolStatus, BufferSnapshot,
@@ -270,6 +270,31 @@ impl AgentInput {
         self.commits = input.commits;
         self.preamble = input.preamble;
         self.prompt = input.prompt;
+    }
+
+    /// Takes over what an edit of `earlier` left out: its images and documents when the edit
+    /// attaches none, and each commit and mention whose spelling the edited text still holds.
+    pub fn keep_attachments_of(&mut self, earlier: Self) {
+        if self.images.is_empty() && self.documents.is_empty() {
+            self.images = earlier.images;
+            self.documents = earlier.documents;
+        }
+        self.keep_references_of(earlier.commits, earlier.mentions);
+    }
+
+    /// Takes over each of `earlier`'s commits and mentions whose spelling the text still holds,
+    /// which a prompt handed back as content blocks has no block for.
+    pub fn keep_references_of(&mut self, commits: Vec<CommitRef>, mentions: Vec<Mention>) {
+        for commit in commits {
+            if self.message.contains(&commit.raw) && !self.commits.contains(&commit) {
+                self.commits.push(commit);
+            }
+        }
+        for mention in mentions {
+            if self.message.contains(&mention.raw) && !self.mentions.contains(&mention) {
+                self.mentions.push(mention);
+            }
+        }
     }
 
     /// Whether the caller gave nothing to send: no text, image, document,

@@ -44,8 +44,8 @@ use crate::types::Answerer;
 use crate::workflow::WorkflowHandle;
 use crate::{
     AgentConfig, AgentEvent, AgentInput, AgentMode, CommitRef, ConversationControl, ImageSource,
-    McpCommand, McpHandle, Mention, PromptAdmission, QueueDelivery, QueueItemId, SettingsChange,
-    StoredSession, TaskCard,
+    McpCommand, McpHandle, Mention, PromptAdmission, QueueChangeRefusal, QueueDelivery,
+    QueueItemId, SettingsChange, StoredSession, TaskCard,
 };
 
 /// Why a session whose worktree a removal holds takes no new prompt.
@@ -148,6 +148,8 @@ pub enum UnsupportedControl {
     Learner,
     #[error("control the prompt queue")]
     Queue,
+    #[error("place, send on, or read the whole of a queued prompt")]
+    QueuedPrompts,
     #[error("control background tasks")]
     Tasks,
     #[error("attach images or references to task guidance")]
@@ -227,6 +229,8 @@ pub enum ControlError {
     StaleQueue { expected: u64, actual: u64 },
     #[error("Queued prompt {id} is being edited")]
     QueueEditing { id: QueueItemId },
+    #[error(transparent)]
+    QueueRefused(#[from] QueueChangeRefusal),
     /// The host never answered operation `op` before its link dropped, so the request may have
     /// run there or not. Nothing sends it again.
     #[error("{OUTCOME_UNKNOWN} (operation {op})")]
@@ -243,6 +247,17 @@ pub enum ControlError {
     Workflow(#[from] WorkflowError),
     #[error(transparent)]
     Automation(#[from] AutomationError),
+}
+
+impl ControlError {
+    /// This error as a controller's queue change reads it: a session that takes no prompts,
+    /// whether it stops or a removal holds it, refuses with [`QueueChangeRefusal::Closed`].
+    pub fn as_queue_refusal(self) -> Self {
+        match self {
+            Self::Closed | Self::BeingRemoved => QueueChangeRefusal::Closed.into(),
+            error => error,
+        }
+    }
 }
 
 impl From<ControlError> for WorkflowError {
@@ -1209,6 +1224,11 @@ impl SessionCommand {
             } => UnsupportedControl::GoalAdmission,
             Self::Goal(_) => UnsupportedControl::GoalState,
             Self::Autopilot { .. } => UnsupportedControl::Autopilot,
+            Self::Queue(
+                QueueRequest::Place { .. }
+                | QueueRequest::Release { .. }
+                | QueueRequest::Get { .. },
+            ) => UnsupportedControl::QueuedPrompts,
             Self::Queue(_) => UnsupportedControl::Queue,
             Self::GuideTask { message, .. }
                 if !message.images.is_empty()
@@ -1478,6 +1498,43 @@ pub enum QueueLane {
     Compact,
 }
 
+/// The mode a waiting prompt runs in, as it was captured when it was queued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueuedMode {
+    Build,
+    Plan,
+}
+
+impl From<&AgentMode> for QueuedMode {
+    fn from(mode: &AgentMode) -> Self {
+        if mode.is_planning() {
+            Self::Plan
+        } else {
+            Self::Build
+        }
+    }
+}
+
+/// How many of each attachment a waiting prompt carries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueueAttachments {
+    pub images: usize,
+    pub documents: usize,
+    pub commits: usize,
+    pub mentions: usize,
+}
+
+impl From<&AgentInput> for QueueAttachments {
+    fn from(input: &AgentInput) -> Self {
+        Self {
+            images: input.images.len(),
+            documents: input.documents.len(),
+            commits: input.commits.len(),
+            mentions: input.mentions.len(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueEntrySnapshot {
     pub id: QueueItemId,
@@ -1486,6 +1543,9 @@ pub struct QueueEntrySnapshot {
     pub controller: Option<Controller>,
     pub summary: String,
     pub editing: bool,
+    /// `None` for a compaction, and for a held prompt saved without one.
+    pub mode: Option<QueuedMode>,
+    pub attachments: QueueAttachments,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1594,11 +1654,34 @@ pub enum QueueRequest {
         up: bool,
         reply: ControlReply<bool>,
     },
+    /// Puts `id` right before `before` in its own lane, or at the end of its lane with `None`,
+    /// never past a waiting compaction. The reply says whether it moved. A refusal is a
+    /// [`ControlError::QueueRefused`].
+    Place {
+        id: QueueItemId,
+        expected_revision: Option<u64>,
+        before: Option<QueueItemId>,
+        reply: ControlReply<bool>,
+    },
+    /// Sends the held prompt `id` on as one queued now, as the TUI's Send now does.
+    Release {
+        id: QueueItemId,
+        expected_revision: Option<u64>,
+        reply: ControlReply<()>,
+    },
+    /// The whole input of the waiting prompt `id`, `None` once it no longer waits.
+    Get {
+        id: QueueItemId,
+        reply: ControlReply<Option<Box<AgentInput>>>,
+    },
     Remove {
         id: QueueItemId,
         expected_revision: Option<u64>,
         reply: ControlReply<Option<QueueRemoval>>,
     },
+    /// Moves a waiting prompt between the next and guide lanes. An interrupt takes it out of
+    /// the queue to replace the running turn, and a refusal leaves it where it waited, as a
+    /// [`ControlError::QueueRefused`].
     SetAdmission {
         id: QueueItemId,
         expected_revision: Option<u64>,
@@ -1688,6 +1771,12 @@ impl QueueRequest {
             | Self::Move {
                 expected_revision, ..
             }
+            | Self::Place {
+                expected_revision, ..
+            }
+            | Self::Release {
+                expected_revision, ..
+            }
             | Self::Remove {
                 expected_revision, ..
             }
@@ -1704,7 +1793,33 @@ impl QueueRequest {
             | Self::WithdrawController { .. }
             | Self::Submit { .. }
             | Self::Compact { .. }
+            | Self::Get { .. }
             | Self::Pause { .. }
+            | Self::ControllerHold { .. } => None,
+        }
+    }
+
+    /// The waiting entry a request with an expected revision changes, which a host refuses
+    /// while someone edits it.
+    pub fn edited_entry(&self) -> Option<QueueItemId> {
+        match self {
+            Self::Edit { id, .. }
+            | Self::Move { id, .. }
+            | Self::Place { id, .. }
+            | Self::Release { id, .. }
+            | Self::Remove { id, .. }
+            | Self::SetAdmission { id, .. }
+            | Self::Hold { id, .. } => Some(*id),
+            Self::List { .. }
+            | Self::WithdrawController { .. }
+            | Self::Submit { .. }
+            | Self::Compact { .. }
+            | Self::BeginEdit { .. }
+            | Self::FinishEdit { .. }
+            | Self::CancelEdit { .. }
+            | Self::Get { .. }
+            | Self::Pause { .. }
+            | Self::SetDelivery { .. }
             | Self::ControllerHold { .. } => None,
         }
     }
@@ -1717,14 +1832,18 @@ impl QueueRequest {
             Self::Compact { reply, .. } => reply.send(Err(error)),
             Self::BeginEdit { reply, .. } => reply.send(Err(error)),
             Self::Remove { reply, .. } => reply.send(Err(error)),
+            Self::Get { reply, .. } => reply.send(Err(error)),
             Self::Edit { reply, .. }
+            | Self::Place { reply, .. }
             | Self::FinishEdit { reply, .. }
             | Self::CancelEdit { reply, .. }
             | Self::Move { reply, .. }
             | Self::SetAdmission { reply, .. }
             | Self::Hold { reply, .. }
             | Self::ControllerHold { reply, .. } => reply.send(Err(error)),
-            Self::Pause { reply, .. } | Self::SetDelivery { reply, .. } => reply.send(Err(error)),
+            Self::Pause { reply, .. }
+            | Self::SetDelivery { reply, .. }
+            | Self::Release { reply, .. } => reply.send(Err(error)),
         }
     }
 }

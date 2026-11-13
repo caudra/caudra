@@ -414,6 +414,7 @@ impl Chat {
                 return ChatEventResult::QueueBatchConsumed { items };
             }
             AgentEvent::QueueDrained
+            | AgentEvent::QueueChanged { .. }
             | AgentEvent::QueueItemRemoved { .. }
             | AgentEvent::QueueCompactStarted { .. }
             | AgentEvent::QueueCompactFinished { .. }
@@ -986,6 +987,7 @@ impl Chat {
         self.retry = None;
         self.live_todos = None;
         self.messages_panel.stream_reset();
+        self.messages_panel.clear_prompt_progress();
     }
 
     pub fn flush(&mut self) {
@@ -2238,6 +2240,8 @@ mod tests {
     const NESTED_CALL_CHILD: &str = "t2:0:1";
     const INVALID_CALL_CHILD: &str = "t2:not-an-index";
     const LOAD_SCALING_BASE: usize = 1_000;
+    const PREFILL_PROCESSED: u32 = 1;
+    const PREFILL_TOTAL: u32 = 2;
 
     fn chat() -> Chat {
         Chat::new(
@@ -2269,6 +2273,24 @@ mod tests {
 
     fn text_delta(chat: &mut Chat, text: &str) {
         chat.handle_event(AgentEvent::TextDelta { text: text.into() }, None);
+    }
+
+    #[test]
+    fn a_stream_reset_drops_the_prefill_bar() {
+        let mut chat = chat();
+        chat.handle_event(
+            AgentEvent::PromptProgress {
+                processed: PREFILL_PROCESSED,
+                total: PREFILL_TOTAL,
+                cache: 0,
+            },
+            None,
+        );
+        assert!(chat.messages_panel.shows_prompt_progress());
+
+        chat.stream_reset();
+
+        assert!(!chat.messages_panel.shows_prompt_progress());
     }
 
     #[test_case(false; "main")]

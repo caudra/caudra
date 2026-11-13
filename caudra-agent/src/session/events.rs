@@ -308,7 +308,7 @@ impl Subscriber {
 
 enum TrackedQueue {
     Revision(QueueRevision),
-    Listed(SessionQueue),
+    Listed(Box<SessionQueue>),
 }
 
 struct State {
@@ -532,7 +532,7 @@ impl SessionEvents {
     /// Lists `queue` in every snapshot, read under the publication lock so no event an attach
     /// misses changed it. The queue must never publish to this hub while it holds its own lock.
     pub fn list_queue(&self, queue: SessionQueue) {
-        lock(&self.0).queue = Some(TrackedQueue::Listed(queue));
+        lock(&self.0).queue = Some(TrackedQueue::Listed(Box::new(queue)));
     }
 
     pub fn reset(&self, session_id: Option<CaudraId>, first_run_id: u64, history_revision: u64) {

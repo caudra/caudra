@@ -103,8 +103,8 @@ use crate::workflow::WorkflowHandle;
 use crate::{AgentConfig, SharedHistory, SubagentHistoryStore};
 use crate::{
     AgentError, AgentEvent, AgentInput, AgentMode, AnswerBroker, ConversationControl, Envelope,
-    EventSender, GoalHandle, GuidanceOrigin, McpHandle, PromptAdmission, QueueItemId, Replacement,
-    SettingsChange, TaskCard, ThinkingConfig,
+    EventSender, GoalHandle, GuidanceOrigin, McpHandle, PromptAdmission, QueueChangeRefusal,
+    QueueItemId, Replacement, SettingsChange, TaskCard, ThinkingConfig,
 };
 
 /// A controller's answer to the permission request `request_id`: true once answered, false when
@@ -859,6 +859,7 @@ impl InteractiveHandle {
             UnsupportedControl::Workflow => self.workflow().is_some(),
             UnsupportedControl::Automation => self.automations.current().is_some(),
             UnsupportedControl::Queue
+            | UnsupportedControl::QueuedPrompts
             | UnsupportedControl::ReloadSettings
             | UnsupportedControl::Input
             | UnsupportedControl::Compact
@@ -899,9 +900,22 @@ impl InteractiveHandle {
     /// Serves a host's queue request as the TUI does: an edit naming a stale
     /// revision, or an item a host is still editing, is refused.
     fn apply_queue_request(&self, request: QueueRequest) {
+        let revision = self.queue.sender().revision();
+        let before = revision.get();
+        self.serve_queue_request(request);
+        let after = revision.get();
+        if after != before {
+            announce_host(
+                &self.host_events,
+                AgentEvent::QueueChanged { revision: after },
+            );
+        }
+    }
+
+    fn serve_queue_request(&self, request: QueueRequest) {
         let queue = &self.queue;
         let sender = queue.sender();
-        let _dispatch = (request.expected_revision().is_some()
+        let dispatch = (request.expected_revision().is_some()
             || matches!(
                 &request,
                 QueueRequest::List { .. } | QueueRequest::WithdrawController { .. }
@@ -913,17 +927,12 @@ impl InteractiveHandle {
                 request.reject(ControlError::StaleQueue { expected, actual });
                 return;
             }
-            if let QueueRequest::Edit { id, .. }
-            | QueueRequest::Move { id, .. }
-            | QueueRequest::Remove { id, .. }
-            | QueueRequest::SetAdmission { id, .. }
-            | QueueRequest::Hold { id, .. } = &request
+            if let Some(id) = request.edited_entry()
                 && queue
                     .entries()
                     .iter()
-                    .any(|entry| entry.id == *id && entry.editing)
+                    .any(|entry| entry.id == id && entry.editing)
             {
-                let id = *id;
                 request.reject(ControlError::QueueEditing { id });
                 return;
             }
@@ -1030,7 +1039,26 @@ impl InteractiveHandle {
             } else {
                 sender.move_down(id)
             })),
+            QueueRequest::Place {
+                id, before, reply, ..
+            } => reply.send(queue.place(id, before).map_err(Into::into)),
+            QueueRequest::Release { id, reply, .. } => reply.send(queue.send_held(id)),
+            QueueRequest::Get { id, reply } => reply.send(Ok(queue.input(id).map(Box::new))),
             QueueRequest::Remove { id, reply, .. } => reply.send(Ok(queue.remove(id))),
+            QueueRequest::SetAdmission {
+                id,
+                admission: PromptAdmission::Interrupt,
+                reply,
+                ..
+            } => {
+                let taken = self.take_for_takeover(id);
+                drop(dispatch);
+                reply.send(
+                    taken
+                        .and_then(|taken| self.take_over(id, taken))
+                        .map(|()| true),
+                );
+            }
             QueueRequest::SetAdmission {
                 id,
                 admission,
@@ -1603,6 +1631,60 @@ impl InteractiveHandle {
             let _ = self.stop_work();
         }
         outcome
+    }
+
+    /// Takes the waiting prompt `id` out of the queue for a takeover, once nothing that would
+    /// refuse the takeover does, so a refusal leaves it where it waits, with the ids of the
+    /// entries that waited ahead of it. Runs under the dispatch lock, so no claim takes it
+    /// between the checks and the take.
+    fn take_for_takeover(
+        &self,
+        id: QueueItemId,
+    ) -> Result<(QueueItem, Vec<QueueItemId>), ControlError> {
+        let queue = &self.queue;
+        queue.movable(id)?;
+        queue
+            .ensure_open()
+            .map_err(ControlError::as_queue_refusal)?;
+        let input = queue.input(id).ok_or(QueueChangeRefusal::Gone)?;
+        if queue.misses_plan_target(&input) {
+            return Err(QueueChangeRefusal::PlanChoice.into());
+        }
+        let ahead = queue.sender().ahead_of(id);
+        queue
+            .sender()
+            .remove_id(id)
+            .map(|item| (item, ahead))
+            .ok_or_else(|| QueueChangeRefusal::Gone.into())
+    }
+
+    /// Replaces the running turn with `item`, which [`Self::take_for_takeover`] took out of
+    /// the queue as `id` behind `ahead`, as a prompt sent to replace it does. The session can
+    /// only stop taking prompts after the take, and then `item` goes back, as
+    /// [`SessionQueue::restore_taken`] keeps it.
+    fn take_over(
+        &self,
+        id: QueueItemId,
+        (item, ahead): (QueueItem, Vec<QueueItemId>),
+    ) -> Result<(), ControlError> {
+        let queue = &self.queue;
+        let QueueItem::Message {
+            input, controller, ..
+        } = &item
+        else {
+            queue.restore_taken(id, item, &ahead);
+            return Err(QueueChangeRefusal::OtherLane.into());
+        };
+        let replaced = queue
+            .interrupt_item((**input).clone(), controller.clone())
+            .and_then(|replacement| match queue.update_interrupt(replacement) {
+                Ok(_) => Ok(()),
+                Err(replacement) => self.interrupt_running(*replacement).map(drop),
+            });
+        if replaced.is_err() {
+            queue.restore_taken(id, item, &ahead);
+        }
+        replaced.map_err(ControlError::as_queue_refusal)
     }
 
     /// Puts `item` in the running run's place and stops what the TUI stops when a person

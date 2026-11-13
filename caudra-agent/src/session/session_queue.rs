@@ -13,7 +13,7 @@ use std::thread;
 
 use caudra_providers::Message;
 use caudra_storage::id::CaudraId;
-use caudra_storage::sessions::{SessionMeta, StoredPromptAdmission};
+use caudra_storage::sessions::{SessionMeta, StoredMode, StoredPromptAdmission};
 use flume::Receiver;
 use tracing::warn;
 
@@ -22,12 +22,16 @@ use crate::headless::Submitting;
 use crate::session::ClientAutomations;
 use crate::session::control::{
     ClientImplement, ControlError, Controller, ControllerHold, HoldChange, PENDING_MESSAGE_ERR,
-    PendingPrompt, QueueControl, QueueDraft, QueueEntrySnapshot, QueueItem, QueueLane,
-    QueueListing, QueueRemoval, QueueWithdrawal, QueuedMessage, STORED_MESSAGE_ERR,
+    PendingPrompt, QueueAttachments, QueueControl, QueueDraft, QueueEntrySnapshot, QueueItem,
+    QueueLane, QueueListing, QueueRemoval, QueueWithdrawal, QueuedMessage, QueuedMode,
+    STORED_MESSAGE_ERR,
 };
 use crate::session::peer_steward::PeerHold;
 use crate::session::queue::{QueueReceiver, QueueSender};
-use crate::{AgentInput, AgentMode, PromptAdmission, QueueDelivery, QueueItemId, ThinkingConfig};
+use crate::{
+    AgentInput, AgentMode, PromptAdmission, QueueChangeRefusal, QueueDelivery, QueueItemId,
+    ThinkingConfig,
+};
 
 const VACATE_CHECK_THREAD: &str = "vacate-check";
 
@@ -74,6 +78,8 @@ struct HeldPrompt {
     editing: bool,
 }
 
+type MirroredDetails = (Option<QueuedMode>, QueueAttachments);
+
 /// The mode the session runs its next prompt in, when one was selected.
 pub type ModeRoute = Arc<dyn Fn() -> Option<AgentMode> + Send + Sync>;
 
@@ -83,6 +89,9 @@ pub struct SessionQueue {
     generations: Arc<QueueGenerations>,
     route: ModeRoute,
     held: Arc<Mutex<Vec<HeldPrompt>>>,
+    /// The mode and attachments a copy's host listed for each entry, which the text-only
+    /// items a copy mirrors cannot carry.
+    mirrored: Arc<Mutex<HashMap<QueueItemId, MirroredDetails>>>,
     /// Set while a removal holds the session's worktree.
     removing: Arc<AtomicBool>,
     /// Set once its host began stopping the session.
@@ -205,6 +214,7 @@ impl SessionQueue {
             generations,
             route,
             held: Arc::default(),
+            mirrored: Arc::default(),
             removing: Arc::default(),
             stopping: Arc::default(),
             vacates: Arc::default(),
@@ -308,7 +318,7 @@ impl SessionQueue {
     pub fn push(&self, mut item: QueueItem) -> Result<QueueItemId, ControlError> {
         self.ensure_open()?;
         item.set_run_id(self.generations.current());
-        Ok(self.sender.push(item))
+        Ok(self.pushed_here(self.sender.push(item)))
     }
 
     /// Queues `input` to replace the running run: it takes the place of any
@@ -329,9 +339,9 @@ impl SessionQueue {
     pub fn replace_running(&self, item: QueueItem) -> Result<(QueueItemId, bool), ControlError> {
         self.ensure_open()?;
         let generation = self.generations.current();
-        let replaced = self.sender.replace(generation, generation + 1, item);
+        let (id, active) = self.sender.replace(generation, generation + 1, item);
         self.generations.advance_to(generation + 1);
-        Ok(replaced)
+        Ok((self.pushed_here(id), active))
     }
 
     /// The item [`Self::interrupt`] queues for `input`, for a host that puts it
@@ -355,7 +365,9 @@ impl SessionQueue {
     pub fn update_interrupt(&self, mut item: QueueItem) -> Result<QueueItemId, Box<QueueItem>> {
         let generation = self.generations.current();
         item.set_run_id(generation);
-        self.sender.update_pending_replacement(generation, item)
+        self.sender
+            .update_pending_replacement(generation, item)
+            .map(|id| self.pushed_here(id))
     }
 
     /// Moves past the running run's generation and carries what waits over,
@@ -399,14 +411,15 @@ impl SessionQueue {
         controller: Option<Controller>,
     ) -> Result<QueueItemId, ControlError> {
         self.ensure_open()?;
-        Ok(self.sender.push(QueueItem::Compact {
+        Ok(self.pushed_here(self.sender.push(QueueItem::Compact {
             run_id: self.generations.current(),
             message_id,
             controller,
-        }))
+        })))
     }
 
-    fn ensure_open(&self) -> Result<(), ControlError> {
+    /// Refuses as [`Self::push`] does while the session takes no prompts.
+    pub fn ensure_open(&self) -> Result<(), ControlError> {
         if self.sender.is_closed() || self.stopping.load(Ordering::Acquire) {
             return Err(ControlError::Closed);
         }
@@ -948,11 +961,16 @@ impl SessionQueue {
         if !holdable.into_iter().any(|holdable| holdable) {
             return false;
         }
-        let Some(item) = self.sender.remove_id(id) else {
-            return false;
-        };
+        self.sender
+            .remove_id(id)
+            .is_some_and(|item| self.hold_item(id, item).is_ok())
+    }
+
+    /// Holds `item`, which waits under `id` no longer, or hands it back when it is no prompt
+    /// waiting for its turn.
+    fn hold_item(&self, id: QueueItemId, item: QueueItem) -> Result<(), QueueItem> {
         let Some(prompt) = item.pending_prompt() else {
-            return false;
+            return Err(item);
         };
         let input = match item {
             QueueItem::Message {
@@ -969,7 +987,23 @@ impl SessionQueue {
             editing: false,
         });
         self.sender.revision().advance();
-        true
+        Ok(())
+    }
+
+    /// Puts `item`, taken out of the queue as `id` for a takeover that was refused, back under
+    /// `id` where it waited: right behind the last entry of `ahead`, the entries
+    /// [`QueueSender::ahead_of`] named at the take, that still waits, so a `/compact` that
+    /// waited behind it stays behind it. While the session takes no prompts it is held
+    /// instead, so the prompt is never lost.
+    pub fn restore_taken(&self, id: QueueItemId, mut item: QueueItem, ahead: &[QueueItemId]) {
+        if self.ensure_open().is_err() {
+            match self.hold_item(id, item) {
+                Ok(()) => return,
+                Err(unheld) => item = unheld,
+            }
+        }
+        item.set_run_id(self.generations.current());
+        self.sender.reinsert(id, item, ahead);
     }
 
     /// Sends the held prompt `id` on as a prompt queued now, in the mode the session routes
@@ -992,26 +1026,139 @@ impl SessionQueue {
                 paste_ranges: prompt.paste_ranges,
             })
         });
-        self.submit(input, PromptAdmission::Queue, prompt.controller)
-            .map(Some)
+        Ok(Some(self.pushed_here(self.sender.push(
+            QueueItem::prepared(
+                self.routed(input),
+                self.generations.current(),
+                PromptAdmission::Queue,
+                prompt.controller,
+            ),
+        ))))
+    }
+
+    /// Answers `id`, which this queue drew for an entry it queued itself, once no mode and
+    /// attachments a host listed under the same id are shown for that entry: a copy draws ids
+    /// from its own process, so they can repeat its host's.
+    fn pushed_here(&self, id: QueueItemId) -> QueueItemId {
+        lock(&self.mirrored).remove(&id);
+        id
     }
 
     pub fn entries(&self) -> Vec<QueueEntrySnapshot> {
         let mut entries = self.sender.snapshot_entries();
-        entries.extend(lock(&self.held).iter().map(|held| QueueEntrySnapshot {
-            id: held.id,
-            message_id: held.input.as_ref().and_then(|input| input.message_id),
-            lane: QueueLane::Held,
-            controller: held.prompt.controller.clone(),
-            summary: held.prompt.text.clone(),
-            editing: held.editing,
+        entries.extend(lock(&self.held).iter().map(|held| {
+            let (mode, attachments) = match &held.input {
+                Some(input) => (
+                    Some(QueuedMode::from(&input.mode)),
+                    QueueAttachments::from(input),
+                ),
+                None => (
+                    held.prompt.mode.map(|mode| match mode {
+                        StoredMode::Plan => QueuedMode::Plan,
+                        StoredMode::Build => QueuedMode::Build,
+                    }),
+                    QueueAttachments {
+                        images: held.prompt.images.len(),
+                        ..QueueAttachments::default()
+                    },
+                ),
+            };
+            QueueEntrySnapshot {
+                id: held.id,
+                message_id: held.input.as_ref().and_then(|input| input.message_id),
+                lane: QueueLane::Held,
+                controller: held.prompt.controller.clone(),
+                summary: held.prompt.text.clone(),
+                editing: held.editing,
+                mode,
+                attachments,
+            }
         }));
+        let mirrored = lock(&self.mirrored);
+        for entry in &mut entries {
+            if let Some((mode, attachments)) = mirrored.get(&entry.id) {
+                entry.mode = *mode;
+                entry.attachments.clone_from(attachments);
+            }
+        }
         entries
+    }
+
+    /// The entry `id`, refused unless it waits in the next or guide lane, the lanes a
+    /// controller orders and takes over from.
+    pub fn movable(&self, id: QueueItemId) -> Result<QueueEntrySnapshot, QueueChangeRefusal> {
+        let entry = self
+            .entries()
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .ok_or(QueueChangeRefusal::Gone)?;
+        if matches!(entry.lane, QueueLane::Queue | QueueLane::Steer) {
+            Ok(entry)
+        } else {
+            Err(QueueChangeRefusal::OtherLane)
+        }
+    }
+
+    /// Puts the waiting prompt `id` right before `before` in its lane, or at the end of its
+    /// lane, and says whether it moved. A held prompt waits in no order, and an interrupt or a
+    /// compaction in none a controller changes.
+    pub fn place(
+        &self,
+        id: QueueItemId,
+        before: Option<QueueItemId>,
+    ) -> Result<bool, QueueChangeRefusal> {
+        self.movable(id)?;
+        if before.is_some_and(|before| self.holds(before)) {
+            return Err(QueueChangeRefusal::OtherLane);
+        }
+        self.sender.place(id, before)
+    }
+
+    /// The whole input of the prompt `id`, waiting or held. A held prompt saved without one
+    /// is drafted from what it saved.
+    pub fn input(&self, id: QueueItemId) -> Option<AgentInput> {
+        if let Some(input) = self.sender.input(id) {
+            return Some(input);
+        }
+        lock(&self.held)
+            .iter()
+            .find(|held| held.id == id)
+            .map(|held| {
+                held.input.clone().unwrap_or_else(|| {
+                    drafted_input(QueuedMessage {
+                        text: held.prompt.text.clone(),
+                        images: held.prompt.images.clone(),
+                        mentions: Vec::new(),
+                        commits: Vec::new(),
+                        paste_ranges: held.prompt.paste_ranges.clone(),
+                    })
+                })
+            })
+    }
+
+    /// Sends the held prompt `id` on as [`Self::release`] does, saying why when it cannot.
+    pub fn send_held(&self, id: QueueItemId) -> Result<(), ControlError> {
+        if let Some((_, Some(input))) = self.held(id)
+            && self.misses_plan_target(&input)
+        {
+            return Err(QueueChangeRefusal::PlanChoice.into());
+        }
+        match self.release(id) {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(QueueChangeRefusal::NotHeld.into()),
+            Err(error) => Err(error.as_queue_refusal()),
+        }
     }
 
     /// Shows `listing` in place of what it held, as a copy's stand-in for its host's queue,
     /// marking each entry edited on the host or by an edit begun here on an id it still holds.
+    /// Each entry lists the mode and attachments the host listed for it.
     pub fn mirror(&self, listing: &QueueListing) {
+        *lock(&self.mirrored) = listing
+            .entries
+            .iter()
+            .map(|entry| (entry.id, (entry.mode, entry.attachments.clone())))
+            .collect();
         let (held, waiting): (Vec<_>, Vec<_>) = listing
             .entries
             .iter()
@@ -1107,8 +1254,8 @@ impl SessionQueue {
 #[cfg(test)]
 mod tests {
     use std::sync::Barrier;
-    use std::thread;
     use std::time::Duration;
+    use std::{convert, iter, thread};
 
     use test_case::test_case;
 
@@ -1127,9 +1274,16 @@ mod tests {
     const EDITED: &str = "edited prompt";
     const BLANK: &str = "   ";
     const IMAGE_DATA: &str = "aGVsbG8=";
+    const AHEAD: &str = "queued ahead";
+    const TAKEN: &str = "taken over";
+    const BEHIND: &str = "queued behind";
+    const COMPACTION: &str = "/compact";
+    const PUT_BACK: &str = "a refused takeover must put the prompt back under its id where it waited, never behind a /compact";
     const ROUTED_PLAN: &str = "routed-plan.md";
     const DRAFTED: &str = "a held prompt being edited must hand out its draft";
     const RELEASED: &str = "a released held prompt must wait in the queue as one queued now";
+    const OWN_DETAILS: &str =
+        "a prompt queued on a copy must list its own mode and attachments, not a host entry's";
     const UNTOUCHED: &str = "a refused edit must leave the prompt and the revision as they were";
     const MISJUDGED_BY_THE_LOCK: &str = "a removal holding the runs while the runtime holds the dispatch lock must hear whether it picked a run there, and only that";
     const ANSWER_WAIT: Duration = Duration::from_secs(5);
@@ -1572,6 +1726,186 @@ mod tests {
             (QueueLane::Queue, PROMPT)
         );
         assert_eq!(claimed_ids(&receiver), [released], "{RELEASED}");
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum SendRefusal {
+        PlanChoice,
+        Stopping,
+        BeingRemoved,
+    }
+
+    #[test_case(SendRefusal::PlanChoice, QueueChangeRefusal::PlanChoice ; "a_plan_choice")]
+    #[test_case(SendRefusal::Stopping, QueueChangeRefusal::Closed ; "a_stopping_session")]
+    #[test_case(SendRefusal::BeingRemoved, QueueChangeRefusal::Closed ; "a_session_being_removed")]
+    fn a_refused_send_leaves_the_prompt_held(refusal: SendRefusal, expected: QueueChangeRefusal) {
+        let (sender, receiver) = queue();
+        let planning = Arc::new(AtomicBool::new(true));
+        let queue = SessionQueue::new(sender, Arc::default(), {
+            let planning = Arc::clone(&planning);
+            Arc::new(move || {
+                Some(if planning.load(Ordering::Acquire) {
+                    AgentMode::Plan(ROUTED_PLAN.into())
+                } else {
+                    AgentMode::Build
+                })
+            })
+        });
+        let id = held(&queue, prompt(PROMPT));
+        match refusal {
+            SendRefusal::PlanChoice => planning.store(false, Ordering::Release),
+            SendRefusal::Stopping => queue.fence_for_stop(),
+            SendRefusal::BeingRemoved => assert!(queue.fence()),
+        }
+
+        let refused = queue.send_held(id);
+
+        assert!(
+            matches!(refused, Err(ControlError::QueueRefused(reason)) if reason == expected),
+            "{refused:?}"
+        );
+        assert_eq!(entry(&queue, id).lane, QueueLane::Held);
+        assert!(claimed_ids(&receiver).is_empty());
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum SinceTheTake {
+        Nothing,
+        AheadRan,
+        BehindRemoved,
+        CompactRequeued,
+        Stopping,
+    }
+
+    /// A takeover refused after the take puts the prompt back under its id where it waited:
+    /// behind what still waits ahead of it, and ahead of every `/compact`, one queued since
+    /// included. A session that takes no prompts holds it.
+    #[test_case(SinceTheTake::Nothing, &[AHEAD, TAKEN, BEHIND, COMPACTION], &[] ; "in_place")]
+    #[test_case(SinceTheTake::AheadRan, &[TAKEN, BEHIND, COMPACTION], &[] ; "first_once_what_was_ahead_ran")]
+    #[test_case(SinceTheTake::BehindRemoved, &[AHEAD, TAKEN, COMPACTION], &[] ; "before_the_compact_its_neighbour_left_for")]
+    #[test_case(SinceTheTake::CompactRequeued, &[AHEAD, TAKEN, COMPACTION], &[] ; "before_a_compact_queued_since")]
+    #[test_case(SinceTheTake::Stopping, &[AHEAD, BEHIND, COMPACTION], &[TAKEN] ; "held_once_the_session_stops")]
+    fn a_refused_takeover_puts_the_prompt_back_where_it_waited(
+        since: SinceTheTake,
+        waiting: &[&str],
+        holding: &[&str],
+    ) {
+        let (queue, _receiver, _) = announcing();
+        let ahead_id = queue.prompt(prompt(AHEAD)).unwrap();
+        let taken = queue.prompt(prompt(TAKEN)).unwrap();
+        let behind = queue.prompt(prompt(BEHIND)).unwrap();
+        let compact = queue.compact(None, None).unwrap();
+        let ahead = queue.sender().ahead_of(taken);
+        let item = queue.sender().remove_id(taken).unwrap();
+        match since {
+            SinceTheTake::Nothing => {}
+            SinceTheTake::AheadRan => assert!(queue.remove(ahead_id).is_some()),
+            SinceTheTake::BehindRemoved => assert!(queue.remove(behind).is_some()),
+            SinceTheTake::CompactRequeued => {
+                assert!(queue.remove(behind).is_some() && queue.remove(compact).is_some());
+                queue.compact(None, None).unwrap();
+            }
+            SinceTheTake::Stopping => queue.fence_for_stop(),
+        }
+
+        queue.restore_taken(taken, item, &ahead);
+
+        let listed = |lanes: fn(&QueueLane) -> bool| -> Vec<String> {
+            queue
+                .entries()
+                .into_iter()
+                .filter(|entry| lanes(&entry.lane))
+                .map(|entry| match entry.lane {
+                    QueueLane::Compact => COMPACTION.to_owned(),
+                    _ => entry.summary,
+                })
+                .collect()
+        };
+        assert_eq!(
+            listed(|lane| *lane != QueueLane::Held),
+            waiting,
+            "{PUT_BACK}"
+        );
+        assert_eq!(
+            listed(|lane| *lane == QueueLane::Held),
+            holding,
+            "{PUT_BACK}"
+        );
+        assert!(
+            queue.entries().iter().any(|entry| entry.id == taken),
+            "{PUT_BACK}"
+        );
+    }
+
+    /// A prompt a refused takeover held keeps its message id, which the `session/prompt`
+    /// waiting on it is answered by once it is removed, or once it runs after it is sent on.
+    #[test_case(true ; "removed")]
+    #[test_case(false ; "sent_on")]
+    fn a_prompt_held_after_a_refused_takeover_keeps_its_message_id(removed: bool) {
+        let (queue, _receiver, announced) = announcing();
+        let input = prompt(TAKEN);
+        let message_id = input.message_id;
+        let taken = queue.prompt(input).unwrap();
+        let ahead = queue.sender().ahead_of(taken);
+        let item = queue.sender().remove_id(taken).unwrap();
+        assert!(queue.fence());
+        queue.restore_taken(taken, item, &ahead);
+        assert_eq!(entry(&queue, taken).lane, QueueLane::Held);
+        queue.lift_fence();
+
+        let kept = if removed {
+            let removal = queue.remove(taken).expect(PUT_BACK);
+            assert_eq!(lock(&announced).as_slice(), [taken]);
+            removal.message_id
+        } else {
+            let sent = queue.release(taken).unwrap().expect(RELEASED);
+            entry(&queue, sent).message_id
+        };
+
+        assert_eq!(kept, message_id);
+    }
+
+    /// The id after `id`, the next one this process draws when nothing draws between.
+    fn following(id: QueueItemId) -> QueueItemId {
+        let raw = serde_json::to_value(id).unwrap().as_u64().unwrap();
+        serde_json::from_value(serde_json::Value::from(raw + 1)).unwrap()
+    }
+
+    /// A copy draws the ids of the prompts queued on it from its own process, so one can repeat
+    /// an id its host listed. That prompt lists what it carries, not what the host listed.
+    #[test]
+    fn a_prompt_queued_on_a_copy_lists_its_own_mode_and_attachments() {
+        let (host, _host_receiver, _) = announcing();
+        host.prompt(AgentInput {
+            mode: AgentMode::Plan(ROUTED_PLAN.into()),
+            images: vec![ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA))],
+            ..prompt(PROMPT)
+        })
+        .unwrap();
+        let mut listing = host.listing();
+        let (copy, _receiver, _) = announcing();
+
+        let queued_here = iter::repeat_with(|| {
+            let listed = following(QueueItemId::new());
+            listing.entries[0].id = listed;
+            copy.mirror(&listing);
+            let queued = copy.prompt(prompt(EDITED)).unwrap();
+            (queued == listed).then_some(queued)
+        })
+        .find_map(convert::identity)
+        .unwrap();
+
+        let shown = copy
+            .entries()
+            .into_iter()
+            .find(|entry| entry.id == queued_here && entry.summary == EDITED)
+            .expect(LISTED);
+        assert_eq!(shown.mode, Some(QueuedMode::Build), "{OWN_DETAILS}");
+        assert_eq!(
+            shown.attachments,
+            QueueAttachments::default(),
+            "{OWN_DETAILS}"
+        );
     }
 
     #[test]

@@ -6,16 +6,20 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use async_lock::MutexGuardArc;
 use caudra_agent::autopilot::ActionName;
 use caudra_agent::headless::{SubmissionRefusal, Submitting};
 use caudra_agent::native::{CopiedQueue, QueueAsk, QueueNotice};
 use caudra_agent::session::control::{
     BEING_REMOVED, ControlError, Controller, EMPTY_PROMPT_ERR, GoalRequest, PLAN_TARGET_ERR,
     QueueControl, QueueEntrySnapshot, QueueLane, QueueReceipt, QueueRemoval, SessionCommand,
+    UnsupportedControl,
 };
 use caudra_agent::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use caudra_agent::{AgentEvent, AgentInput, AgentMode};
-use caudra_agent::{PromptAdmission, QueueDelivery, QueueItemId, is_run_failure_marker};
+use caudra_agent::{
+    PromptAdmission, QueueChangeRefusal, QueueDelivery, QueueItemId, is_run_failure_marker,
+};
 use caudra_automation::event::StartedBy;
 use caudra_providers::{HistoryItemKind, ImageSource};
 use caudra_storage::id::CaudraId;
@@ -58,6 +62,14 @@ pub(crate) const REMOTE_PROMPT: &str = "Prompt received";
 /// The run an item names before the session queue tags it with the generation it waits under.
 pub(crate) const UNTAGGED_RUN: u64 = 0;
 
+/// A waiting prompt taken out of the queue for a controller's takeover.
+pub(crate) struct TakenPrompt {
+    submission: PromptSubmission,
+    admission: PromptAdmission,
+    /// The entries that waited ahead of it, which a refused takeover puts it back behind.
+    ahead: Vec<QueueItemId>,
+}
+
 pub(crate) enum SubmitOutcome {
     Started(Vec<SubmissionEffect>),
     Queued(Option<QueueReceipt>),
@@ -89,6 +101,7 @@ impl From<SubmissionEffect> for Action {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct PromptSubmission {
     input: Box<AgentInput>,
     prepared: bool,
@@ -107,6 +120,12 @@ pub(super) struct PendingPlanSubmission {
 enum PlanSubmissionSource {
     Draft(Box<PromptSubmission>),
     Queued(QueueItemId),
+}
+
+/// A held prompt about to be sent on, and whether its input was drafted now.
+struct HeldSubmission {
+    submission: PromptSubmission,
+    drafted: bool,
 }
 
 impl PromptSubmission {
@@ -130,6 +149,16 @@ fn queue_refusal(error: ControlError) -> &'static str {
     match error {
         ControlError::BeingRemoved => BEING_REMOVED,
         _ => NO_QUEUE_ERR,
+    }
+}
+
+/// Why a controller's change to a waiting prompt was refused, from what the app tells a person.
+fn controller_refusal(error: &str) -> ControlError {
+    match error {
+        PLAN_TARGET_ERR | MODE_DECISION_PENDING => QueueChangeRefusal::PlanChoice.into(),
+        REPLACE_BUSY_ERR => QueueChangeRefusal::Busy.into(),
+        NO_QUEUE_ERR | BEING_REMOVED => QueueChangeRefusal::Closed.into(),
+        error => ControlError::Failed(error.into()),
     }
 }
 
@@ -260,7 +289,14 @@ impl MessageQueue {
         }
     }
 
+    /// Holds the host's listings off while the tab changes a queue another host runs and asks
+    /// the host for the change, so none lands between and undoes it on screen.
+    pub(crate) fn changing(&self) -> Option<MutexGuardArc<()>> {
+        self.remote.as_ref().map(CopiedQueue::changing)
+    }
+
     pub(crate) fn remove_id(&mut self, id: QueueItemId) -> Option<QueueRemoval> {
+        let _changing = self.changing();
         let message_id = if let Some(item) = self.take_id(id) {
             item.message_id()
         } else {
@@ -273,6 +309,7 @@ impl MessageQueue {
     }
 
     pub(crate) fn hold_item(&mut self, id: QueueItemId) -> bool {
+        let _changing = self.changing();
         let held = self.shared.as_ref().is_some_and(|shared| shared.hold(id));
         if held {
             self.select(id);
@@ -353,6 +390,7 @@ impl MessageQueue {
     }
 
     pub(crate) fn finish_edit(&mut self, id: QueueItemId, message: QueuedMessage) -> bool {
+        let _changing = self.changing();
         let asked = self.remote.as_ref().map(|_| QueueAsk::FinishEdit {
             id,
             message: message.clone(),
@@ -380,6 +418,7 @@ impl MessageQueue {
     }
 
     pub(crate) fn set_admission(&self, id: QueueItemId, admission: PromptAdmission) -> bool {
+        let _changing = self.changing();
         let set = self
             .sender()
             .is_some_and(|shared| shared.set_admission(id, admission));
@@ -390,6 +429,7 @@ impl MessageQueue {
     }
 
     pub(crate) fn move_item(&mut self, id: QueueItemId, up: bool) -> bool {
+        let _changing = self.changing();
         let moved = self.sender().is_some_and(|shared| {
             if up {
                 shared.move_up(id)
@@ -404,12 +444,48 @@ impl MessageQueue {
         moved
     }
 
+    /// Puts `id` right before `before` in its own lane, or at the end of it, and says whether it
+    /// moved. A copy of a queue another host runs has no way to ask its host for it, so it
+    /// refuses.
+    pub(crate) fn place_item(
+        &mut self,
+        id: QueueItemId,
+        before: Option<QueueItemId>,
+    ) -> Result<bool, ControlError> {
+        if self.remote.is_some() {
+            return Err(ControlError::Unsupported(UnsupportedControl::QueuedPrompts));
+        }
+        let shared = self.shared.as_ref().ok_or(QueueChangeRefusal::Closed)?;
+        let moved = shared.place(id, before)?;
+        self.select(id);
+        Ok(moved)
+    }
+
+    /// The whole input of the prompt `id` that waits or is held. A copy of a queue another host
+    /// runs holds only the text of each prompt, so it refuses.
+    pub(crate) fn input(&self, id: QueueItemId) -> Result<Option<Box<AgentInput>>, ControlError> {
+        if self.remote.is_some() {
+            return Err(ControlError::Unsupported(UnsupportedControl::QueuedPrompts));
+        }
+        Ok(self
+            .shared
+            .as_ref()
+            .and_then(|shared| shared.input(id))
+            .map(Box::new))
+    }
+
+    /// The revision the session's queue is at, which moves with every change to it.
+    pub(crate) fn revision(&self) -> Option<u64> {
+        self.sender().map(|shared| shared.revision().get())
+    }
+
     pub(crate) fn delivery(&self) -> QueueDelivery {
         self.sender()
             .map_or(QueueDelivery::Separate, QueueSender::delivery)
     }
 
     pub(crate) fn set_delivery(&self, delivery: QueueDelivery) {
+        let _changing = self.changing();
         if let Some(shared) = self.sender() {
             shared.set_delivery(delivery);
             self.ask_host(QueueAsk::Delivery(delivery));
@@ -417,6 +493,7 @@ impl MessageQueue {
     }
 
     pub(crate) fn toggle_delivery(&self) -> QueueDelivery {
+        let _changing = self.changing();
         let Some(shared) = self.sender() else {
             return QueueDelivery::Separate;
         };
@@ -485,6 +562,16 @@ impl MessageQueue {
 }
 
 impl App {
+    /// Tells the session's controllers what its queue holds when it moved past `before`, the
+    /// revision it was at before what the tab just did.
+    pub(crate) fn announce_queue_change(&self, before: Option<u64>) {
+        if let Some(revision) = self.queue.revision().filter(|after| Some(*after) != before)
+            && let Some(events) = &self.session_event_tx
+        {
+            events.try_send(AgentEvent::QueueChanged { revision });
+        }
+    }
+
     pub(crate) fn edit_main_queue_item(
         &mut self,
         id: QueueItemId,
@@ -1067,6 +1154,93 @@ impl App {
         self.handle_submit_outcome(outcome)
     }
 
+    /// Takes the waiting prompt `id` out of the queue for a controller's takeover of the
+    /// running turn, as Replace does for a person, once nothing that would refuse the takeover
+    /// does, so a refusal leaves the prompt where it waits. A controller cannot make the Plan
+    /// choice Replace asks a person for, so a mode conflict refuses it. Runs under the dispatch
+    /// lock, so no claim takes the prompt between the checks and the take. A tab showing
+    /// another host's queue refuses it: that host takes no takeover from a copy.
+    pub(crate) fn take_for_controller_takeover(
+        &mut self,
+        id: QueueItemId,
+    ) -> Result<TakenPrompt, ControlError> {
+        if self.queue.remote.is_some() {
+            return Err(ControlError::Unsupported(UnsupportedControl::QueuedPrompts));
+        }
+        let shared = self
+            .queue
+            .shared
+            .clone()
+            .ok_or(QueueChangeRefusal::Closed)?;
+        let entry = shared.movable(id)?;
+        shared
+            .ensure_open()
+            .map_err(ControlError::as_queue_refusal)?;
+        let input = shared.input(id).ok_or(QueueChangeRefusal::Gone)?;
+        if self.plan_mode_conflicts(&input.mode) {
+            return Err(QueueChangeRefusal::PlanChoice.into());
+        }
+        if self.cancelling_run.is_some() && self.replacement_item.is_none() {
+            return Err(QueueChangeRefusal::Busy.into());
+        }
+        if let Some(error) = self.input_error(&input, entry.controller.is_none()) {
+            return Err(controller_refusal(error));
+        }
+        let ahead = shared.sender().ahead_of(id);
+        let Some(QueueItem::Message {
+            text,
+            paste_ranges,
+            input,
+            admission,
+            prepared,
+            controller,
+            ..
+        }) = self.queue.take_id(id)
+        else {
+            return Err(QueueChangeRefusal::Gone.into());
+        };
+        let submission = PromptSubmission {
+            text,
+            paste_ranges,
+            input,
+            prepared,
+            goal: None,
+            controller,
+        };
+        Ok(TakenPrompt {
+            submission,
+            admission,
+            ahead,
+        })
+    }
+
+    /// Replaces the running turn with the prompt [`Self::take_for_controller_takeover`] took
+    /// out of the queue as `id`. Only what changed since the take can refuse it, and then it
+    /// goes back as [`SessionQueue::restore_taken`] keeps it.
+    pub(crate) fn take_over_for_controller(
+        &mut self,
+        id: QueueItemId,
+        TakenPrompt {
+            submission,
+            admission,
+            ahead,
+        }: TakenPrompt,
+    ) -> Result<Vec<SubmissionEffect>, ControlError> {
+        let refusal = match self.submit_prepared(submission.clone(), PromptAdmission::Interrupt) {
+            SubmitOutcome::Started(effects) | SubmitOutcome::Replacing { effects, .. } => {
+                return Ok(effects);
+            }
+            SubmitOutcome::Queued(_) => return Ok(Vec::new()),
+            SubmitOutcome::NeedsModeDecision(_) => QueueChangeRefusal::PlanChoice.into(),
+            SubmitOutcome::Rejected(error) => controller_refusal(error),
+            SubmitOutcome::RunRefused(error) => ControlError::Failed(error),
+        };
+        if let Some(shared) = &self.queue.shared {
+            shared.restore_taken(id, submission.into_queue_item(admission), &ahead);
+        }
+        Err(refusal)
+    }
+
     /// Turns a running task's waiting guidance into its replacement, which
     /// stops the turn it is in and runs next.
     fn replace_task_turn_with(&mut self, id: QueueItemId) {
@@ -1408,7 +1582,12 @@ impl App {
     }
 
     fn submission_error(&self, submission: &PromptSubmission) -> Option<&'static str> {
-        if submission.controller.is_none() {
+        self.input_error(&submission.input, submission.controller.is_none())
+    }
+
+    /// Why the app refuses `input` now, which a person sent when `by_person`.
+    fn input_error(&self, input: &AgentInput, by_person: bool) -> Option<&'static str> {
+        if by_person {
             if self.queue.controller_paused() {
                 return Some(HELD_QUEUE_ERR);
             }
@@ -1422,15 +1601,13 @@ impl App {
         if let Some(reason) = self.sandbox_network_dispatch_blocker() {
             return Some(reason);
         }
-        if submission.input.is_blank() && !submission.input.resume {
+        if input.is_blank() && !input.resume {
             return Some(EMPTY_PROMPT_ERR);
         }
-        if submission.input.mode.is_read_only() && self.state.mode == super::Mode::Plan {
+        if input.mode.is_read_only() && self.state.mode == super::Mode::Plan {
             return Some(PLAN_TARGET_ERR);
         }
-        if submission.input.mode.is_planning()
-            && submission.input.mode != self.agent_mode_for(super::Mode::Plan)
-        {
+        if input.mode.is_planning() && input.mode != self.agent_mode_for(super::Mode::Plan) {
             return Some(PLAN_TARGET_ERR);
         }
         None
@@ -1469,12 +1646,14 @@ impl App {
     }
 
     /// Takes what the copy of a session another host runs said of the host's queue: a refused
-    /// edit flashes as the tab's own refusal does.
+    /// edit flashes as the tab's own refusal does. Either moved the queue the tab shows, so the
+    /// session's controllers hear of it as of a change made on the tab.
     pub(crate) fn hear_queue_notice(&mut self, notice: QueueNotice) {
         self.queue.clamp_focus();
         if notice == QueueNotice::Refused {
             self.flash(ALREADY_SENT_ERR.into());
         }
+        self.announce_queue_change(None);
     }
 
     /// Hears that the session's runtime took a person's prompt from another controller,
@@ -1784,6 +1963,7 @@ impl App {
             self.rearm_background();
         }
         self.human_input();
+        let _changing = self.queue.changing();
         let _dispatch = shared.sender().lock_dispatch();
         let input = self.queue.remote.as_ref().map(|_| submission.input.clone());
         let id = shared
@@ -1955,15 +2135,55 @@ impl App {
     /// Sends a held prompt on as one queued now, which the session starts at once when it is
     /// idle. A prompt restored without its input is drafted against the session as it is now.
     pub(super) fn send_held_queue_item(&mut self, id: QueueItemId) -> Vec<Action> {
-        let Some((shared, (prompt, input))) = self
-            .queue
-            .shared
-            .clone()
-            .and_then(|shared| shared.held(id).map(|held| (shared, held)))
-        else {
+        let Some(held) = self.held_submission(id) else {
             self.flash(ALREADY_SENT_ERR.into());
             return Vec::new();
         };
+        if let Some(error) = self.submission_error(&held.submission) {
+            self.flash(error.into());
+            return Vec::new();
+        }
+        if held.submission.controller.is_none()
+            && self.plan_submission_conflicts(&held.submission.input)
+        {
+            self.queue.remove_id(id);
+            return self.handle_submit_outcome(SubmitOutcome::NeedsModeDecision(Box::new(
+                held.submission,
+            )));
+        }
+        match self.release_held(id, held) {
+            Ok(()) => {}
+            Err(ControlError::QueueRefused(QueueChangeRefusal::NotHeld)) => {
+                self.flash(ALREADY_SENT_ERR.into());
+            }
+            Err(error) => self.flash(queue_refusal(error).into()),
+        }
+        Vec::new()
+    }
+
+    /// Sends the held prompt `id` on as Send now does, for a controller, which cannot make the
+    /// Plan choice Send now asks a person for, so a mode conflict refuses it.
+    pub(crate) fn send_held_for_controller(&mut self, id: QueueItemId) -> Result<(), ControlError> {
+        if self.queue.remote.is_some() {
+            return Err(ControlError::Unsupported(UnsupportedControl::QueuedPrompts));
+        }
+        let held = self
+            .held_submission(id)
+            .ok_or(QueueChangeRefusal::NotHeld)?;
+        if self.plan_submission_conflicts(&held.submission.input) {
+            return Err(QueueChangeRefusal::PlanChoice.into());
+        }
+        if let Some(error) = self.submission_error(&held.submission) {
+            return Err(controller_refusal(error));
+        }
+        self.release_held(id, held)
+            .map_err(ControlError::as_queue_refusal)
+    }
+
+    /// What sending the held prompt `id` on submits. A prompt restored without its input is
+    /// drafted against the session as it is now.
+    fn held_submission(&mut self, id: QueueItemId) -> Option<HeldSubmission> {
+        let (prompt, input) = self.queue.shared.as_ref()?.held(id)?;
         let drafted = input.is_none();
         let submission = match input {
             Some(input) => PromptSubmission {
@@ -1976,25 +2196,28 @@ impl App {
             },
             None => self.restored_submission(prompt),
         };
-        if let Some(error) = self.submission_error(&submission) {
-            self.flash(error.into());
-            return Vec::new();
-        }
-        if submission.controller.is_none() && self.plan_submission_conflicts(&submission.input) {
-            self.queue.remove_id(id);
-            return self
-                .handle_submit_outcome(SubmitOutcome::NeedsModeDecision(Box::new(submission)));
-        }
+        Some(HeldSubmission {
+            submission,
+            drafted,
+        })
+    }
+
+    fn release_held(&mut self, id: QueueItemId, held: HeldSubmission) -> Result<(), ControlError> {
+        let HeldSubmission {
+            submission,
+            drafted,
+        } = held;
+        let shared = self
+            .queue
+            .shared
+            .clone()
+            .ok_or(QueueChangeRefusal::Closed)?;
         if drafted && !shared.edit_prepared(id, *submission.input) {
-            self.flash(ALREADY_SENT_ERR.into());
-            return Vec::new();
+            return Err(QueueChangeRefusal::NotHeld.into());
         }
-        match shared.release(id) {
-            Ok(Some(_)) => self.queue.clamp_focus(),
-            Ok(None) => self.flash(ALREADY_SENT_ERR.into()),
-            Err(error) => self.flash(queue_refusal(error).into()),
-        }
-        Vec::new()
+        shared.release(id)?.ok_or(QueueChangeRefusal::NotHeld)?;
+        self.queue.clamp_focus();
+        Ok(())
     }
 
     pub(super) fn queue_compact(&mut self) {

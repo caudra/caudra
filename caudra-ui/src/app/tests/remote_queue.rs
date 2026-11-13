@@ -1,8 +1,12 @@
 //! A remote tab's queue: what it shows and what its edits do, as against the host's tab.
 
+use std::iter;
+
 use caudra_agent::AgentConfig;
 use caudra_agent::native::QueueNotice;
-use caudra_agent::session::control::{QueueControl, QueueLane};
+use caudra_agent::session::control::{
+    ControlError, QueueControl, QueueLane, QueuedMode, UnsupportedControl,
+};
 use test_case::test_case;
 
 use super::remote_tab::{Linked, within};
@@ -20,6 +24,12 @@ const NOT_AT_ONCE: &str = "a remote tab must show its own edit at once";
 const UNREFUSED: &str = "a refused edit must revert and flash as the host's tab's does";
 const HOST_EDIT_UNSEEN: &str = "an edit on the host's tab must reach the remote tab's panel";
 const MID_EDIT: &str = "a tab joining mid-edit must show the queue, then the edit once finished";
+const LISTED_APART: &str =
+    "a remote tab must list each prompt's mode and attachments as the host's tab does";
+const UNANNOUNCED: &str =
+    "a remote tab must announce each revision a host's listing moves its queue to";
+const PLAN_FILE: &str = "plan.md";
+const IMAGE_DATA: &str = "aW1hZ2U=";
 
 #[derive(Clone, Copy, Debug)]
 enum Edit {
@@ -50,10 +60,14 @@ fn message(text: &str) -> QueuedMessage {
 
 /// Queues `text` on `app`'s queue alone, where a host's tab never hears of it.
 fn stale(app: &App, text: &str) -> QueueItemId {
-    let input = app.build_agent_input(&message(text));
+    pushed(app, app.build_agent_input(&message(text)))
+}
+
+/// Queues `input` on `app`'s queue alone, as [`stale`] does.
+fn pushed(app: &App, input: AgentInput) -> QueueItemId {
     app.queue.sender().unwrap().push(QueueItem::Message {
-        text: text.to_owned(),
-        image_count: 0,
+        text: input.message.clone(),
+        image_count: input.images.len(),
         paste_ranges: Vec::new(),
         input: Box::new(input),
         run_id: 0,
@@ -188,6 +202,106 @@ fn a_refused_remote_edit_reverts_and_flashes() {
     assert!(reverted, "{UNREFUSED}");
     assert_eq!(after, host, "{UNREFUSED}");
     assert_eq!(flashed.as_deref(), Some(ALREADY_SENT_ERR), "{UNREFUSED}");
+}
+
+/// A host's listing moves the revision a remote tab lists its queue at, so its controllers hear
+/// of the listing as of a change made on the tab.
+#[test]
+fn a_host_listing_announces_the_remote_tab_s_new_revision() {
+    let mut app = test_app();
+    let mut linked = Linked::open_with(&mut app, &config(), |_| {}, occupy);
+    let heard = linked.remote.events.subscribe_envelopes();
+    let remote = linked.remote_app.queue.remote.clone().unwrap();
+    assert!(app.queue_with_admission(message(FIRST), PromptAdmission::Queue));
+    let mut announced = Vec::new();
+
+    let current_announced = within(|| {
+        for notice in remote.notices().try_iter() {
+            linked.remote_app.hear_queue_notice(notice);
+        }
+        announced.extend(
+            iter::from_fn(|| heard.try_recv().ok()).filter_map(|envelope| match envelope.event {
+                AgentEvent::QueueChanged { revision } => Some(revision),
+                _ => None,
+            }),
+        );
+        shown(&linked.remote_app) == shown(&app)
+            && linked
+                .remote_app
+                .queue
+                .revision()
+                .is_some_and(|revision| announced.contains(&revision))
+    });
+    linked.close();
+
+    assert!(current_announced, "{UNANNOUNCED}");
+}
+
+/// A copy of another host's queue holds only each prompt's text, and that host takes no
+/// order, read, send or takeover from a copy, so the remote tab refuses them for a controller.
+#[test]
+fn a_remote_tab_refuses_a_controller_the_queued_prompts_it_cannot_ask_its_host_for() {
+    let mut app = test_app();
+    let mut linked = Linked::open_with(&mut app, &config(), |_| {}, occupy);
+    assert!(app.queue_with_admission(message(FIRST), PromptAdmission::Queue));
+    let listed = within(|| shown(&linked.remote_app) == shown(&app));
+    let first = linked.remote_app.queue.snapshot_entries()[0].id;
+    let unsupported = |refused: Result<(), ControlError>| {
+        matches!(
+            refused,
+            Err(ControlError::Unsupported(UnsupportedControl::QueuedPrompts))
+        )
+    };
+
+    let placed = unsupported(linked.remote_app.queue.place_item(first, None).map(drop));
+    let read = unsupported(linked.remote_app.queue.input(first).map(drop));
+    let sent = unsupported(linked.remote_app.send_held_for_controller(first));
+    let taken = unsupported(
+        linked
+            .remote_app
+            .take_for_controller_takeover(first)
+            .map(drop),
+    );
+    let host = shown(&app);
+    let remote = shown(&linked.remote_app);
+    linked.close();
+
+    assert!(listed, "{DIVERGED}");
+    assert!(placed && read && sent && taken);
+    assert_eq!(remote, host, "{DIVERGED}");
+}
+
+/// A controller lists a linked session's queue from the remote tab's copy, and trusts each
+/// entry's attachments to tell whether a text edit loses one.
+#[test]
+fn a_remote_tab_lists_each_prompt_s_mode_and_attachments_as_its_host_does() {
+    let mut app = test_app();
+    let linked = Linked::open_with(&mut app, &config(), |_| {}, occupy);
+    for text in [FIRST, SECOND] {
+        let mut input = app.build_agent_input(&message(text));
+        input.mode = AgentMode::Plan(PathBuf::from(PLAN_FILE));
+        input.images = vec![ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA))];
+        pushed(&app, input);
+    }
+    let second = app.queue.snapshot_entries()[1].id;
+    assert!(app.queue.hold_item(second));
+    let host = app.queue.snapshot_entries();
+    let listed = within(|| linked.remote_app.queue.snapshot_entries() == host);
+    let remote = linked.remote_app.queue.snapshot_entries();
+    linked.close();
+
+    assert!(listed, "{LISTED_APART}");
+    assert_eq!(
+        remote
+            .into_iter()
+            .map(|entry| (entry.lane, entry.mode, entry.attachments.images))
+            .collect::<Vec<_>>(),
+        vec![
+            (QueueLane::Queue, Some(QueuedMode::Plan), 1),
+            (QueueLane::Held, Some(QueuedMode::Plan), 1),
+        ],
+        "{LISTED_APART}"
+    );
 }
 
 #[test]

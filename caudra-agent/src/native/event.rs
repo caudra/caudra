@@ -216,6 +216,9 @@ pub enum WireEvent {
         id: QueueItemId,
         message_id: Option<CaudraId>,
     },
+    QueueChanged {
+        revision: u64,
+    },
     QueueCompactStarted {
         id: QueueItemId,
         message_id: CaudraId,
@@ -350,7 +353,8 @@ impl WireEvent {
     /// events that feed counters and never change what a front end draws or
     /// decides are optional, and the two that say where an early call ended
     /// up: a reader without them draws the call as it did before they existed.
-    /// Older frontends also omit the child-session user-message stream.
+    /// Older frontends also omit the child-session user-message stream, and the news that a
+    /// host changed the queue, which its next listing shows anyway.
     pub fn is_optional(&self) -> bool {
         matches!(
             self,
@@ -361,6 +365,7 @@ impl WireEvent {
                 | Self::ToolAdopted { .. }
                 | Self::ToolAbandoned { .. }
                 | Self::ChildUserMessage { .. }
+                | Self::QueueChanged { .. }
         )
     }
 }
@@ -817,6 +822,9 @@ impl Project for AgentEvent {
                 id: *id,
                 message_id: *message_id,
             },
+            Self::QueueChanged { revision } => WireEvent::QueueChanged {
+                revision: *revision,
+            },
             Self::QueueCompactStarted { id, message_id } => WireEvent::QueueCompactStarted {
                 id: *id,
                 message_id: *message_id,
@@ -1257,6 +1265,7 @@ impl FromWire for AgentEvent {
             WireEvent::QueueItemRemoved { id, message_id } => {
                 Self::QueueItemRemoved { id, message_id }
             }
+            WireEvent::QueueChanged { revision } => Self::QueueChanged { revision },
             WireEvent::QueueCompactStarted { id, message_id } => {
                 Self::QueueCompactStarted { id, message_id }
             }
@@ -1988,6 +1997,7 @@ pub(crate) mod tests {
                 id: QueueItemId::new(),
                 message_id: None,
             },
+            AgentEvent::QueueChanged { revision: 2 },
             AgentEvent::QueueCompactStarted {
                 id: QueueItemId::new(),
                 message_id: CaudraId::generate(),
@@ -2414,6 +2424,7 @@ pub(crate) mod tests {
                 "cache_warm_episode",
                 "child_user_message",
                 "prompt_progress",
+                "queue_changed",
                 "token_calibration",
                 "tool_abandoned",
                 "tool_adopted",

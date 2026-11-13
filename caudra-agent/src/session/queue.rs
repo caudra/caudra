@@ -19,13 +19,13 @@ use flume::{Receiver, Sender};
 use tracing::warn;
 
 use crate::session::control::{
-    Controller, PendingPrompt, QueueControl, QueueDraft, QueueEntrySnapshot, QueueItem, QueueLane,
-    QueueRemoval, QueuedMessage,
+    Controller, PendingPrompt, QueueAttachments, QueueControl, QueueDraft, QueueEntrySnapshot,
+    QueueItem, QueueLane, QueueRemoval, QueuedMessage, QueuedMode,
 };
 use crate::{
     AgentInput, AgentMode, EditableQueue, EditableQueueReceiver, ExtractedCommand, ImageSource,
-    InterruptSource, PromptAdmission, QueueDelivery, QueueItemId, QueueRevision, QueuedInterrupt,
-    editable_queue,
+    InterruptSource, PromptAdmission, QueueChangeRefusal, QueueDelivery, QueueItemId,
+    QueueRevision, QueuedInterrupt, editable_queue,
 };
 
 pub const COMPACT_LABEL: &str = "/compact";
@@ -616,6 +616,21 @@ impl QueueSender {
         self.queue.mirror(items, delivery);
     }
 
+    /// Puts `item` back under `id` right behind the entries of `ahead` still waiting, as
+    /// [`EditableQueue::reinsert`] does.
+    pub(crate) fn reinsert(&self, id: QueueItemId, item: QueueItem, ahead: &[QueueItemId]) {
+        self.queue.reinsert(id, item, ahead);
+    }
+
+    /// The ids of the entries waiting ahead of `id`.
+    pub fn ahead_of(&self, id: QueueItemId) -> Vec<QueueItemId> {
+        self.queue
+            .entries(|candidate, _, _| candidate)
+            .into_iter()
+            .take_while(|candidate| *candidate != id)
+            .collect()
+    }
+
     pub fn edit_prepared(&self, id: QueueItemId, replacement: AgentInput) -> bool {
         if replacement.is_blank()
             || self
@@ -683,6 +698,13 @@ impl QueueSender {
                     (QueueLane::Compact, controller.clone(), COMPACT_LABEL.into())
                 }
             };
+            let (mode, attachments) = match item {
+                QueueItem::Message { input, .. } => (
+                    Some(QueuedMode::from(&input.mode)),
+                    QueueAttachments::from(&**input),
+                ),
+                QueueItem::Compact { .. } => (None, QueueAttachments::default()),
+            };
             QueueEntrySnapshot {
                 id,
                 message_id: item.message_id(),
@@ -690,8 +712,31 @@ impl QueueSender {
                 controller,
                 summary,
                 editing,
+                mode,
+                attachments,
             }
         })
+    }
+
+    /// Puts `id` before `before` in its own lane, as [`EditableQueue::place_by`] does.
+    pub fn place(
+        &self,
+        id: QueueItemId,
+        before: Option<QueueItemId>,
+    ) -> Result<bool, QueueChangeRefusal> {
+        self.queue.place_by(id, before, QueueItem::movement_lane)
+    }
+
+    /// The whole input of the prompt `id` waiting here.
+    pub fn input(&self, id: QueueItemId) -> Option<AgentInput> {
+        self.queue
+            .entries(|candidate, item, _| match item {
+                QueueItem::Message { input, .. } if candidate == id => Some((**input).clone()),
+                QueueItem::Message { .. } | QueueItem::Compact { .. } => None,
+            })
+            .into_iter()
+            .flatten()
+            .next()
     }
 
     pub fn revision(&self) -> QueueRevision {

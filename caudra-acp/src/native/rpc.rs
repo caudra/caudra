@@ -1336,6 +1336,7 @@ impl From<ControlError> for WireControlError {
             | ControlError::Title(_)
             | ControlError::Guide(_)
             | ControlError::Rewind(_)
+            | ControlError::QueueRefused(_)
             | ControlError::Workflow(_)
             | ControlError::Automation(_)) => Self::Failed {
                 message: error.to_string(),

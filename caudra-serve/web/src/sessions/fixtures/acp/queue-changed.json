@@ -12,7 +12,14 @@
         "label": "Browser on this computer"
       },
       "summary": "then rename baz",
-      "editing": false
+      "editing": false,
+      "mode": "build",
+      "attachments": {
+        "images": 0,
+        "documents": 0,
+        "commits": 0,
+        "mentions": 0
+      }
     }
   ]
 }

@@ -1295,7 +1295,7 @@ mod tests {
     use caudra_agent::native::{WireValueChunk, WireValueRef};
 
     const SESSION_COMMANDS: usize = 33;
-    const QUEUE_REQUESTS: usize = 15;
+    const QUEUE_REQUESTS: usize = 18;
     const GENERATION: u64 = 3;
     const CONTROLLER_LABEL: &str = "remote laptop";
     const PROMPT: &str = "rename foo to bar";
@@ -1519,6 +1519,9 @@ mod tests {
             Kind::ControllerHold => Row::Remote(Op::ControllerHold {
                 hold: WireHold::NextTurn { ready: true },
             }),
+            Kind::Place | Kind::Release | Kind::Get => {
+                Row::HostOnly("native v1 has no operation for it, so a remote tab refuses it")
+            }
         }
     }
 
@@ -1833,10 +1836,14 @@ mod tests {
                 | QueueRequest::CancelEdit { reply, .. }
                 | QueueRequest::Move { reply, .. }
                 | QueueRequest::SetAdmission { reply, .. }
+                | QueueRequest::Place { reply, .. }
                 | QueueRequest::Hold { reply, .. } => reply.send(Ok(true)),
-                QueueRequest::Pause { reply, .. } | QueueRequest::SetDelivery { reply, .. } => {
+                QueueRequest::Pause { reply, .. }
+                | QueueRequest::SetDelivery { reply, .. }
+                | QueueRequest::Release { reply, .. } => {
                     reply.send(Ok(()));
                 }
+                QueueRequest::Get { reply, .. } => reply.send(Ok(None)),
                 QueueRequest::ControllerHold {
                     controller,
                     generation,
