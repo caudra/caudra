@@ -97,8 +97,9 @@ const CONTROLLER: &str = "R-6RESTORE: other controllers reach a joined tab's ses
 const TAKEOVER: &str = "R-6TAKEOVER: a joined tab's session already runs on the server, so it \
     has nothing to move or release";
 #[cfg(unix)]
-const DRAFT: &str = "R-6SAVE: only the tab that opened the session saves its client state, so \
-    a joined tab's draft never lands in the saved record";
+const DRAFT: &str = "R-6SAVE: only the tab that opened the session saves its client state and \
+    drops its record while empty, so a joined tab's draft never lands in the saved record, and \
+    its host keeps the record however empty";
 #[cfg(unix)]
 const RESTORED: &[&str] = &[
     "agent::tests::a_continue_resumes_the_cut_off_turn_in_its_route",
@@ -166,6 +167,7 @@ const CONTROLLED: &[&str] = &[
 
 #[cfg(unix)]
 const TAKEN_OVER: &[&str] = &[
+    "event_loop::control::tests::a_tab_moving_to_a_remote_directory_is_taken_over_once_it_moved",
     "event_loop::control::tests::a_tab_restoring_stays_until_its_restore_lands::test_case_1_take_over",
     "event_loop::peers::tests::release::a_draft_typed_after_the_save_landed_is_saved_before_the_session_goes",
     "event_loop::peers::tests::release::a_save_held_up_for_seconds_lets_go_within_the_deadline",
@@ -185,6 +187,7 @@ const DRAFTED: &[&str] = &[
     "event_loop::peers::tests::saved_by_the_writer::a_tab_saves_through_whoever_writes_its_session",
     "event_loop::tests::a_published_tab_whose_draft_is_cleared_keeps_its_session",
     "event_loop::tests::a_tab_whose_draft_is_cleared_leaves_no_session",
+    "event_loop::tests::an_untouched_tab_leaves_no_session",
 ];
 
 /// The tests whose tabs run their sessions in place whatever [`HOST_ENV`] says, by name as the
@@ -442,7 +445,8 @@ fn opening_mode(open: &Open) -> AgentMode {
 /// tab keeps to read the session's copy through. The host gets its own permissions, autopilot,
 /// model slot and file locks, and hears nothing the tab hears but across the channel: its
 /// reports, holds and refusals reach the session as the channel carries them. No loop of the
-/// host's runs the session, so the host asks none for restore holds or removals.
+/// host's runs the session, so the host asks none for restore holds or removals, and the host
+/// keeps the session's record however empty, as a server keeps those of the sessions it owns.
 #[cfg(unix)]
 fn hosted(tab: TabParams) -> (TabParams, TabParams) {
     let TabParams {
@@ -481,6 +485,7 @@ fn hosted(tab: TabParams) -> (TabParams, TabParams) {
         peer_hold: None,
         restore_guard: None,
         vacate_hook: None,
+        drops_empty: None,
         ..runtime.clone()
     };
     (

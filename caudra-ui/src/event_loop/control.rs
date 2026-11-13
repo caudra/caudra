@@ -3336,9 +3336,10 @@ mod tests {
             assert_eq!(runtime.app.state.session.cwd, ".");
             assert_eq!(runtime.app.run_id, before);
         } else {
-            result.unwrap();
+            let receipt = result.unwrap();
             assert_eq!(runtime.app.state.session.cwd, NEXT_DIRECTORY);
-            assert_eq!(runtime.app.run_id, before + 1);
+            assert!(receipt.boundary_run_id >= before);
+            assert_eq!(runtime.app.run_id, receipt.boundary_run_id);
             let persisted =
                 crate::load_app_session(runtime.app.state.session.id, &runtime.app.storage)
                     .unwrap();
