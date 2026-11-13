@@ -10,7 +10,7 @@ use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use caudra_integrations::change_requests::{ChangeRequestReview, ChangeRequests};
 use caudra_integrations::connection::Connection;
 use caudra_integrations::hub::{ConnectionView, NewConnection, Overview};
@@ -29,6 +29,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinError;
 
+use crate::Tailnet;
 use crate::link::spawn_blocking;
 use crate::routes::AppState;
 
@@ -368,9 +369,24 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(OWNERS_PATH, get(owners))
 }
 
-/// `GET /api/integrations`: what can be connected, and what is.
-async fn overview(State(state): State<Arc<AppState>>) -> Json<Overview> {
-    Json(state.integrations.overview())
+/// What can be connected, what is, and whether the request came over
+/// Tailscale, where a page on plain HTTP may still send a token.
+#[derive(Serialize)]
+struct OverviewAnswer {
+    #[serde(flatten)]
+    overview: Overview,
+    tailnet: bool,
+}
+
+/// `GET /api/integrations`: the [`OverviewAnswer`].
+async fn overview(
+    State(state): State<Arc<AppState>>,
+    Extension(Tailnet(tailnet)): Extension<Tailnet>,
+) -> Json<OverviewAnswer> {
+    Json(OverviewAnswer {
+        overview: state.integrations.overview(),
+        tailnet,
+    })
 }
 
 /// `POST /api/integrations/connections`: probes the credential, then saves
@@ -1589,6 +1605,7 @@ mod tests {
         assert_eq!(body(&made)["account"]["login"], LOGIN);
         assert_eq!(listed["connections"][0]["status"], "connected");
         assert_eq!(listed["integrations"][0]["id"], INTEGRATION);
+        assert_eq!(listed["tailnet"], false);
         let restarted = server.restart();
         let token = restarted.device_token();
         assert_eq!(
