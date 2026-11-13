@@ -61,6 +61,7 @@ enum Downstream {
     Automations(Vec<u8>),
     /// A queue listing, numbered as the channel read it among the others.
     Queue(u64, Vec<u8>),
+    Transcript(WireTranscriptRef),
 }
 
 /// The client's end of the channel while it is open, `None` once it ended.
@@ -213,7 +214,8 @@ pub async fn attach(
             | Downstream::Goal(_)
             | Downstream::Tasks(_)
             | Downstream::Automations(_)
-            | Downstream::Queue(..),
+            | Downstream::Queue(..)
+            | Downstream::Transcript(_),
         ) => {
             return Err(NOT_A_SNAPSHOT.into());
         }
@@ -338,6 +340,7 @@ async fn read_frames(
             Ok(Some(WireChannelFrame::Automations(frame))) => {
                 Downstream::Automations(frame.get().as_bytes().to_vec())
             }
+            Ok(Some(WireChannelFrame::Transcript(reference))) => Downstream::Transcript(reference),
             Ok(None) => break,
             Err(error) => {
                 tracing::debug!(%error, "a native host sent a frame the client cannot read");
@@ -397,6 +400,10 @@ async fn follow(
             }
             Downstream::Queue(number, frame) => copy
                 .queue(number, &frame, &reader)
+                .await
+                .map_err(Into::into),
+            Downstream::Transcript(reference) => copy
+                .transcript(reference, &reader)
                 .await
                 .map_err(Into::into),
         };

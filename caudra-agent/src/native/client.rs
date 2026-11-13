@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_config::ProfileToolPolicy;
 use caudra_providers::model::Model;
-use caudra_providers::{Message, RequestOptions};
+use caudra_providers::{HistoryItem, Message, RequestOptions};
 use caudra_storage::id::CaudraId;
 use caudra_workflow::WorkflowState;
 use futures_lite::future::Boxed;
@@ -341,6 +341,34 @@ impl SessionCopy {
         sections.mirror(&self.copied.goal, &self.copied.autopilot)
     }
 
+    /// Takes the transcript the host announced once it changed: the items the host appended
+    /// since the copy's, or the whole transcript once the host rewrote it. A transcript the host
+    /// rewrote again while the copy read it leaves the copy's for the announcement that follows.
+    pub async fn transcript(
+        &mut self,
+        reference: WireTranscriptRef,
+        reader: &dyn HeldReader,
+    ) -> Result<(), NativeError> {
+        let held = self.shares.history.load_full();
+        if WireTranscriptRef::of(&held) == reference {
+            return Ok(());
+        }
+        let appended = held.epoch == reference.epoch
+            && held.rewrite_generation == reference.rewrite_generation
+            && held.messages.len() <= reference.length;
+        let read = if appended {
+            read_transcript_after(reference, held.messages.to_vec(), reader).await
+        } else {
+            read_transcript(reference, reader).await
+        };
+        match read {
+            Ok(history) => self.shares.history.store(Arc::new(history)),
+            Err(NativeError::Rewritten { .. }) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
     /// Installs the snapshot frame a channel resubscribed at once the host cut it, in place of
     /// whatever the copy took: nothing the host published before it arrives again.
     pub async fn resync(
@@ -497,7 +525,15 @@ async fn read_transcript(
     reference: WireTranscriptRef,
     reader: &dyn HeldReader,
 ) -> Result<HistorySnapshot, NativeError> {
-    let mut messages = Vec::with_capacity(reference.length);
+    read_transcript_after(reference, Vec::with_capacity(reference.length), reader).await
+}
+
+/// The transcript `reference` names, read on from the items `messages` holds of it already.
+async fn read_transcript_after(
+    reference: WireTranscriptRef,
+    mut messages: Vec<HistoryItem>,
+    reader: &dyn HeldReader,
+) -> Result<HistorySnapshot, NativeError> {
     while messages.len() < reference.length {
         let chunk = reader
             .transcript(reference, messages.len())

@@ -16,7 +16,7 @@ use caudra_agent::headless::SessionShares;
 use caudra_agent::native::{
     AutomationFeed, BoundarySections, GoalReads, GoalWatch, HostReads, NativeEncoder, Project,
     TabReports, TabSections, TaskWatch, WireHostSections, WireTabReportFrame, WireTabSections,
-    WireValueRef, task_change,
+    WireTranscriptRef, WireValueRef, task_change,
 };
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::restart::RestoredInterruption;
@@ -82,6 +82,9 @@ pub enum WireChannelFrame {
     /// revision moved since the link last sent it, and again after each queue operation's
     /// reply, as a [`WireQueueListing`](caudra_agent::native::WireQueueListing) frame.
     Queue(Box<RawValue>),
+    /// The session's main transcript each time it changed since the link last named it, ahead
+    /// of the event it changed with, which the client reads through [`WireRead::Transcript`].
+    Transcript(WireTranscriptRef),
 }
 
 /// Writes `frame` as its JSON's length, then its JSON.
@@ -237,6 +240,10 @@ impl NativeLink {
             resources: resources.clone(),
             watch: TaskWatch::default(),
         };
+        let mut transcripts = Transcripts {
+            resources: resources.clone(),
+            sent: None,
+        };
         let rpc = HostRpc::new(
             control,
             controller,
@@ -286,6 +293,7 @@ impl NativeLink {
                     tasks.watch.forget();
                     automations.snapshot_taken();
                     listings.sent = None;
+                    transcripts.snapshot_taken();
                     encoder
                         .snapshot_frame(&snapshot)
                         .and_then(raw)
@@ -324,7 +332,11 @@ impl NativeLink {
                         Downstream::Event(Ok(RemoteEvent::Envelope(envelope))) => {
                             goals.frame(&mut watch, &encoder).and_then(|goal| {
                                 let event = WireChannelFrame::Frame(raw(envelope.bytes.to_vec())?);
-                                Ok(goal.into_iter().chain([event]).collect())
+                                Ok(goal
+                                    .into_iter()
+                                    .chain(transcripts.frame())
+                                    .chain([event])
+                                    .collect())
                             })
                         }
                         Downstream::Event(Ok(RemoteEvent::Resync { .. })) => {
@@ -357,6 +369,7 @@ impl NativeLink {
                     frames.extend(tasks.frame(&encoder)?);
                     frames.extend(automation_frame(&mut automations, &encoder)?);
                     frames.extend(listings.frame(&encoder)?);
+                    frames.extend(transcripts.frame());
                     Ok(frames)
                 }) {
                     Ok(frames) => write_frames(&mut output, &frames).await,
@@ -562,6 +575,35 @@ impl Tasks {
                 raw(encoder.fit(json)?).map(WireChannelFrame::Tasks)
             })
             .transpose()
+    }
+}
+
+/// The session's main transcript, which a link names again each time it changed.
+struct Transcripts {
+    resources: SessionResourceSlot,
+    /// The transcript the link named last, `None` before the first snapshot.
+    sent: Option<WireTranscriptRef>,
+}
+
+impl Transcripts {
+    /// Takes the transcript a snapshot about to be read names as sent: one changed in between
+    /// still goes out after it.
+    fn snapshot_taken(&mut self) {
+        self.sent = Some(self.current());
+    }
+
+    fn current(&self) -> WireTranscriptRef {
+        WireTranscriptRef::of(&self.resources.load().history.load())
+    }
+
+    /// The transcript frame, when the transcript changed since the link last named it.
+    fn frame(&mut self) -> Option<WireChannelFrame> {
+        let current = self.current();
+        if self.sent == Some(current) {
+            return None;
+        }
+        self.sent = Some(current);
+        Some(WireChannelFrame::Transcript(current))
     }
 }
 
