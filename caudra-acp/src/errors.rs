@@ -40,6 +40,8 @@ pub(crate) const AUTH_REQUIRED_DETAILS: &str =
 pub(crate) const DATA_DETAILS: &str = "details";
 pub(crate) const DATA_KIND: &str = "kind";
 pub(crate) const RATE_LIMIT_KIND: &str = "rate_limit";
+pub(crate) const PLAN_CHOICE_NEEDED: &str = "the prompt would run in Plan behind work running outside Plan; send it again with _meta.caudra.planChoice \"queue\" to run it next or \"stop\" to stop that work";
+pub(crate) const PLAN_CHOICE_KIND: &str = "planChoice";
 
 pub(crate) fn json_str(e: &(impl Display + ?Sized)) -> Value {
     Value::String(e.to_string())
@@ -113,6 +115,16 @@ pub(crate) fn policy_denied(message: &str) -> AcpError {
         ErrorCode::InvalidRequest,
         message,
         json!({ DATA_DETAILS: message, DATA_KIND: POLICY_DENIED_KIND }),
+    )
+}
+
+/// A prompt refused until its sender says, as the TUI's dialog asks a person, whether it waits
+/// for the work in hand or stops it.
+pub(crate) fn plan_choice_needed() -> AcpError {
+    described(
+        ErrorCode::InvalidRequest,
+        PLAN_CHOICE_NEEDED,
+        json!({ DATA_DETAILS: PLAN_CHOICE_NEEDED, DATA_KIND: PLAN_CHOICE_KIND }),
     )
 }
 

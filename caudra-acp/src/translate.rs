@@ -30,7 +30,8 @@ use tracing::warn;
 use url::Url;
 
 use crate::structured::{
-    self, ABANDONED, MODEL, OUTCOME, PROVENANCE, REVISED, STRUCTURED_ONLY, THINKING,
+    self, ABANDONED, ANNOTATION, MODEL, OUTCOME, PROVENANCE, RESULT_TOKENS, REVISED,
+    STRUCTURED_ONLY, THINKING,
 };
 use crate::turn::{META_DURATION_MS, META_USAGE, PromptIdentity};
 
@@ -539,18 +540,27 @@ pub fn tool_done(event: &ToolDoneEvent, cwd: &Path, home: Option<&Path>) -> Sess
     update
 }
 
-/// How a finished call ended and how long it ran, as a structured client
-/// reads them. A call that ended well states no outcome, and one its
-/// dispatch never timed, such as a refused repeat, states no duration.
+/// How a finished call ended, how long it ran, and the token estimate its
+/// card quotes, as a structured client reads them. A call that ended well
+/// states no outcome, and one its dispatch never timed, such as a refused
+/// repeat, states no duration.
 fn settlement(event: &ToolDoneEvent) -> Value {
-    ended(Some(event.outcome()), event.timed_ms()).into()
+    ended(
+        Some(event.outcome()),
+        event.timed_ms(),
+        event.accounting.result_tokens,
+    )
+    .into()
 }
 
 /// What `record` kept of a stored call, as the call's live updates said it.
 /// Only an adoption or an abandonment is replayed: `early` describes a
 /// start, and a replayed call has ended.
 pub(crate) fn recorded(record: &ToolCallRecord) -> Map<String, Value> {
-    let mut fields = ended(record.outcome, record.duration_ms);
+    let mut fields = ended(record.outcome, record.duration_ms, record.result_tokens);
+    if let Some(annotation) = &record.annotation {
+        fields.insert(ANNOTATION.to_owned(), annotation.as_str().into());
+    }
     if let Some(provenance) = record
         .provenance
         .filter(|provenance| *provenance != Provenance::Early)
@@ -567,14 +577,22 @@ pub(crate) fn recorded(record: &ToolCallRecord) -> Map<String, Value> {
 }
 
 /// [`settlement`] from what was kept of a call: its outcome when it did not
-/// end well, and how long it ran when that was timed.
-fn ended(outcome: Option<ToolOutcome>, duration_ms: Option<u64>) -> Map<String, Value> {
+/// end well, how long it ran when that was timed, and the estimate its card
+/// quotes when it quotes one.
+fn ended(
+    outcome: Option<ToolOutcome>,
+    duration_ms: Option<u64>,
+    result_tokens: Option<u32>,
+) -> Map<String, Value> {
     let mut fields = Map::new();
     if let Some(outcome) = outcome.filter(|outcome| outcome.is_error()) {
         fields.insert(OUTCOME.to_owned(), outcome.storage_name().into());
     }
     if let Some(duration_ms) = duration_ms {
         fields.insert(META_DURATION_MS.to_owned(), duration_ms.into());
+    }
+    if let Some(result_tokens) = result_tokens {
+        fields.insert(RESULT_TOKENS.to_owned(), result_tokens.into());
     }
     fields
 }
@@ -1062,6 +1080,7 @@ mod tests {
     const SHELL_MODEL_TEXT: &str = "compiled\n[shell status: exit code 101]";
     const TOOL_SOURCE: &str = "native";
     const RAN_MS: u64 = 42;
+    const ESTIMATED_TOKENS: u32 = 37;
     const REPLY_PROVIDER: &str = "anthropic";
     const REPLY_MODEL: &str = "claude-test";
     const REPLY_SPEC: &str = "anthropic/claude-test";
@@ -1821,7 +1840,7 @@ mod tests {
             duration_ms: ran_ms.unwrap_or_default(),
             source: ran_ms.map(|_| Arc::from(TOOL_SOURCE)),
             outcome: stated,
-            model_tokens: 0,
+            ..ToolAccounting::default()
         };
 
         let caudra = caudra_of(tool_done(&event, Path::new(CWD), None));
@@ -1831,6 +1850,20 @@ mod tests {
             outcome.map(ToolOutcome::storage_name)
         );
         assert_eq!(caudra.get(META_DURATION_MS).and_then(Value::as_u64), ran_ms);
+    }
+
+    #[test_case(Some(ESTIMATED_TOKENS) ; "a_call_whose_card_quotes_an_estimate")]
+    #[test_case(None ; "a_call_whose_card_quotes_none")]
+    fn a_finished_call_states_the_estimate_its_card_quotes(result_tokens: Option<u32>) {
+        let mut event = done_event(SHELL_TOOL, ToolOutput::Plain("".into()), false, None);
+        event.accounting.result_tokens = result_tokens;
+
+        let caudra = caudra_of(tool_done(&event, Path::new(CWD), None));
+
+        assert_eq!(
+            caudra.get(RESULT_TOKENS).and_then(Value::as_u64),
+            result_tokens.map(u64::from)
+        );
     }
 
     #[test_case(REPLY_SPEC, Some(REPLY_THINKING), json!({ MODEL: REPLY_SPEC, THINKING: REPLY_THINKING }) ; "its_model_and_level")]

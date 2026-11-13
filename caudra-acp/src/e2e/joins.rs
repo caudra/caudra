@@ -870,6 +870,7 @@ fn a_remote_prompt_runs_the_turn_a_tab_prompt_runs() {
                     ..WirePrompt::default()
                 },
                 admission: PromptAdmission::Queue,
+                plan_choice: None,
             },
         );
         let turns = prompted.is_ok().then(|| {

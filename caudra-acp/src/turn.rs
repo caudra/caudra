@@ -8,14 +8,17 @@ use agent_client_protocol_schema::v1::{
 use caudra_agent::QueueItemId;
 use caudra_agent::headless::InteractiveHandle;
 use caudra_agent::session::control::{
-    ControlError, Controller, QueueAdmission, QueueOutcome, QueueRefusal,
+    ControlError, Controller, PlanChoice, QueueAdmission, QueueOutcome, QueueRefusal,
 };
 use caudra_agent::types::CompactOutcome;
 use caudra_storage::id::CaudraId;
 use flume::{Receiver, Sender};
 use serde_json::{Map, Value, json};
 
-use crate::errors::{PROMPT_ACTIVE, control_error, invalid_request, invalid_target, session_ended};
+use crate::errors::{
+    PROMPT_ACTIVE, control_error, invalid_request, invalid_target, plan_choice_needed,
+    session_ended,
+};
 use crate::outbound::{Caller, ConnectionId, Outbound};
 use crate::translate::{META_NAMESPACE, TurnSpend};
 
@@ -32,6 +35,10 @@ pub(crate) const DELIVERY_STEER: &str = "steer";
 pub(crate) const DELIVERY_QUEUE: &str = "queue";
 pub(crate) const DELIVERY_INTERRUPT: &str = "interrupt";
 pub(crate) const META_MESSAGE_ID: &str = "messageId";
+pub(crate) const META_PLAN_CHOICE: &str = "planChoice";
+pub(crate) const PLAN_CHOICE_QUEUE: &str = "queue";
+pub(crate) const PLAN_CHOICE_STOP: &str = "stop";
+const PLAN_CHOICE_INVALID: &str = "_meta.caudra.planChoice takes \"queue\" or \"stop\"";
 const META_CONTROLLER: &str = "controller";
 const META_RUN_ID: &str = "runId";
 const MESSAGE_ID_INVALID: &str = "_meta.caudra.messageId takes 16 bytes in base58";
@@ -94,6 +101,8 @@ pub(crate) struct PromptDirective {
     pub(crate) delivery: Delivery,
     /// `None` leaves the session to pick one.
     pub(crate) message: Option<CaudraId>,
+    /// How the prompt goes in when it would run in Plan behind work running outside Plan.
+    pub(crate) plan_choice: Option<PlanChoice>,
 }
 
 impl PromptDirective {
@@ -129,10 +138,19 @@ impl PromptDirective {
                     .ok_or_else(|| invalid_target(&format!("{MESSAGE_ID_INVALID}: {id}")))
             })
             .transpose()?;
+        let plan_choice = caudra
+            .and_then(|caudra| caudra.get(META_PLAN_CHOICE))
+            .map(|choice| match choice.as_str() {
+                Some(PLAN_CHOICE_QUEUE) => Ok(PlanChoice::Queue),
+                Some(PLAN_CHOICE_STOP) => Ok(PlanChoice::Stop),
+                _ => Err(invalid_target(PLAN_CHOICE_INVALID)),
+            })
+            .transpose()?;
         Ok(Self {
             identity: PromptIdentity::new(id),
             delivery,
             message,
+            plan_choice,
         })
     }
 }
@@ -540,23 +558,33 @@ impl Turns {
         }
     }
 
-    /// Records where the queue took the prompt stored under `group`, or
-    /// answers it with why the queue refused it. Whether the queue took it.
+    /// Records where the queue took the prompt stored under `group`, and the lane it went in by
+    /// when the host chose another than the one sent, as a Plan choice does; or answers it with
+    /// why the queue refused it. Whether the queue took it. A prompt sent to start a turn keeps
+    /// its lane, since the queue also takes it in as queued when no turn runs.
     pub(crate) fn receipt(
         &mut self,
         group: CaudraId,
         outcome: Result<QueueAdmission, AcpError>,
         outbound: &Outbound,
     ) -> bool {
-        let item = match outcome {
+        let (item, took) = match outcome {
             Ok(QueueAdmission {
-                outcome: QueueOutcome::Queued(receipt) | QueueOutcome::Steered(receipt),
+                outcome: QueueOutcome::Queued(receipt),
                 ..
-            }) => receipt.id,
+            }) => (receipt.id, Some(Delivery::Queue)),
             Ok(QueueAdmission {
-                outcome: QueueOutcome::Started { id, .. } | QueueOutcome::Replaced { id, .. },
+                outcome: QueueOutcome::Steered(receipt),
                 ..
-            }) => id,
+            }) => (receipt.id, None),
+            Ok(QueueAdmission {
+                outcome: QueueOutcome::Replaced { id, .. },
+                ..
+            }) => (id, Some(Delivery::Interrupt)),
+            Ok(QueueAdmission {
+                outcome: QueueOutcome::Started { id, .. },
+                ..
+            }) => (id, None),
             Ok(QueueAdmission {
                 outcome: QueueOutcome::Refused(reason),
                 ..
@@ -569,7 +597,14 @@ impl Turns {
                 return false;
             }
         };
-        self.queued(group, item);
+        if let Some(prompt) = self.prompts.iter_mut().find(|prompt| prompt.group == group) {
+            prompt.item = Some(item);
+            if let Some(took) = took
+                && prompt.delivery != Delivery::Start
+            {
+                prompt.delivery = took;
+            }
+        }
         true
     }
 
@@ -600,7 +635,7 @@ fn steered(stop: StopReason, identity: &PromptIdentity, turn: &str) -> PromptRes
 
 fn refused(reason: QueueRefusal) -> AcpError {
     let detail = match reason {
-        QueueRefusal::PlanChoice => "a plan choice is pending",
+        QueueRefusal::PlanChoice => return plan_choice_needed(),
         QueueRefusal::Closed => return session_ended(),
         QueueRefusal::Held => "the prompt is held",
         QueueRefusal::Busy => return invalid_request(PROMPT_ACTIVE),
@@ -636,7 +671,10 @@ impl CancelSignal {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+
     use agent_client_protocol_schema::v1::{ErrorCode, RequestId};
+    use caudra_agent::session::control::QueueReceipt;
     use test_case::test_case;
 
     use super::*;
@@ -646,7 +684,9 @@ mod tests {
     const LEADING_PROMPT_ID: &str = "client-prompt-2";
     const MESSAGE_ID: &str = "CUhBfhm2csHNXtpwnyEjF";
     const CONTROLLER_LABEL: &str = "ACP 1";
+    const UNKNOWN_PLAN_CHOICE: &str = "ask";
     const RUN: u64 = 4;
+    const STEER_REQUEST: i64 = 2;
 
     fn prompt(id: &str, delivery: Delivery) -> Prompt {
         Prompt::new(
@@ -659,6 +699,7 @@ mod tests {
                 identity: PromptIdentity::new(id.into()),
                 delivery,
                 message: None,
+                plan_choice: None,
             },
             Controller {
                 id: CaudraId::generate(),
@@ -683,6 +724,50 @@ mod tests {
         let refused = turns.admits(Delivery::Steer).unwrap_err();
         assert_eq!(refused.message, PROMPT_ACTIVE);
         assert!(turns.admits(Delivery::Queue).is_ok());
+    }
+
+    /// A steer the host took another way, as a Plan choice sends it, answers as that way's
+    /// prompt does: never as having joined the turn it was sent to.
+    #[test_case(QueueOutcome::Steered(QueueReceipt { id: QueueItemId::new(), position: 0 }) => Some(CLIENT_PROMPT_ID.to_owned()) ; "steered")]
+    #[test_case(QueueOutcome::Queued(QueueReceipt { id: QueueItemId::new(), position: 0 }) => None ; "queued")]
+    #[test_case(QueueOutcome::Replaced { id: QueueItemId::new(), run_id: RUN } => None ; "replaced")]
+    fn a_steer_answers_by_the_lane_the_host_took_it_in(outcome: QueueOutcome) -> Option<String> {
+        let test = TestServer::with_session();
+        let outbound = &test.session().outbound;
+        let mut turns = Turns::default();
+        let running = prompt(CLIENT_PROMPT_ID, Delivery::Start);
+        let running_group = running.group;
+        turns.push(running).unwrap();
+        turns.admitted(running_group, RUN);
+        let mut steer = prompt(LEADING_PROMPT_ID, Delivery::Steer);
+        steer.caller.request = RequestId::Number(STEER_REQUEST);
+        let steer_group = steer.group;
+        turns.push(steer).unwrap();
+
+        assert!(turns.receipt(
+            steer_group,
+            Ok(QueueAdmission {
+                outcome,
+                sequence: 0
+            }),
+            outbound,
+        ));
+        turns.admitted(steer_group, RUN);
+        turns.finish(
+            outbound,
+            TurnEnd::Stopped {
+                stop: StopReason::EndTurn,
+                spend: TurnSpend::default(),
+            },
+        );
+
+        let answer = iter::from_fn(|| test.frames.try_recv().ok())
+            .map(|frame| frame.message())
+            .find(|message| message["id"] == STEER_REQUEST)
+            .expect("the steer's answer");
+        answer["result"]["_meta"][META_NAMESPACE][META_STEERED_INTO]
+            .as_str()
+            .map(str::to_owned)
     }
 
     #[test_case(false; "waiting_prompt")]
@@ -741,6 +826,27 @@ mod tests {
                 assert!(error.message.contains(MESSAGE_ID_INVALID));
             }
             (message, expected) => panic!("read {message:?}, expected {expected:?}"),
+        }
+    }
+
+    #[test_case(json!({}), Ok(None) ; "none_given")]
+    #[test_case(json!({META_NAMESPACE: {META_PLAN_CHOICE: PLAN_CHOICE_QUEUE}}), Ok(Some(PlanChoice::Queue)) ; "queue")]
+    #[test_case(json!({META_NAMESPACE: {META_PLAN_CHOICE: PLAN_CHOICE_STOP}}), Ok(Some(PlanChoice::Stop)) ; "stop")]
+    #[test_case(json!({META_NAMESPACE: {META_PLAN_CHOICE: UNKNOWN_PLAN_CHOICE}}), Err(()) ; "another_word")]
+    fn a_prompt_reads_its_plan_choice(meta: Value, expected: Result<Option<PlanChoice>, ()>) {
+        let Value::Object(meta) = meta else {
+            panic!("meta is an object");
+        };
+
+        let choice = PromptDirective::of(Some(&meta)).map(|directive| directive.plan_choice);
+
+        match (choice, expected) {
+            (Ok(choice), Ok(expected)) => assert_eq!(choice, expected),
+            (Err(error), Err(())) => {
+                assert_eq!(error.code, ErrorCode::InvalidParams);
+                assert_eq!(error.message, PLAN_CHOICE_INVALID);
+            }
+            (choice, expected) => panic!("read {choice:?}, expected {expected:?}"),
         }
     }
 

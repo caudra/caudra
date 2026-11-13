@@ -443,6 +443,7 @@ impl SessionState {
         let group = directive.message.unwrap_or_else(CaudraId::generate);
         let submission = self.submission(blocks, Some(group))?;
         let delivery = directive.delivery;
+        let plan_choice = directive.plan_choice;
         let compact = matches!(submission, Submission::Compact);
         if compact && delivery == Delivery::Steer {
             return Err(invalid_request(STEER_COMPACT));
@@ -478,6 +479,7 @@ impl SessionState {
                         prompt: QueuePrompt::Prepared(input),
                         admission,
                         controller: Some(controller),
+                        plan_choice,
                         reply,
                     })
                 }))
@@ -539,6 +541,7 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::iter;
     use std::ops::RangeInclusive;
     use std::sync::Arc;
 
@@ -547,7 +550,7 @@ mod tests {
         Controller, QueueControl, QueueEntrySnapshot, QueueItem, QueuedMessage,
     };
     use caudra_agent::session::{EnvelopeSender, SessionEvents};
-    use caudra_agent::types::{AgentEvent, CompactOutcome};
+    use caudra_agent::types::{AgentEvent, CompactOutcome, HOST_EVENT_RUN_ID};
     use caudra_agent::{
         AgentMode, CommitRef, DoneReason, Envelope, ImageMediaType, ImageSource, Mention,
         QueueChangeRefusal,
@@ -557,8 +560,10 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::asks::CLIENT_PLAN_CHOICE;
     use crate::commands::COMPACT_COMMAND;
-    use crate::errors::SESSION_ENDED;
+    use crate::dispatch::INITIALIZE;
+    use crate::errors::{DATA_KIND, PLAN_CHOICE_KIND, PLAN_CHOICE_NEEDED, SESSION_ENDED};
     use crate::outbound::ConnectionId;
     use crate::server::{Hosting, Incoming};
     use crate::test_support::{
@@ -569,7 +574,7 @@ mod tests {
     use crate::translate::META_NAMESPACE;
     use crate::turn::{
         DELIVERY_INTERRUPT, DELIVERY_QUEUE, DELIVERY_STEER, META_DELIVERY, META_MESSAGE_ID,
-        META_PROMPT_ID,
+        META_PLAN_CHOICE, META_PROMPT_ID, PLAN_CHOICE_QUEUE,
     };
 
     const SESSION_PROMPT: &str = "session/prompt";
@@ -595,6 +600,7 @@ mod tests {
     const IMAGE_DATA: &str = "aGVsbG8=";
     const MENTIONED_FILE: &str = "src/main.rs";
     const MENTIONED_LINES: RangeInclusive<usize> = 1..=2;
+    const PLAN_FILE: &str = "plan.md";
 
     fn queued(id: i64, sid: &SessionId, text: &str, delivery: &str) -> Value {
         request(
@@ -811,6 +817,100 @@ mod tests {
             listing = mutation["queue"].clone();
         }
         assert_eq!(owed_prompts(&test), [PROMPT_ID, SECOND_PROMPT_ID]);
+    }
+
+    /// A prompt sent to start a turn, which the queue's own change notice showed a structured
+    /// client waiting, is shown leaving once the run takes it, so the tray never keeps listing a
+    /// prompt that already runs. A plain client hears of neither.
+    #[test_case(true ; "structured")]
+    #[test_case(false ; "plain")]
+    fn a_start_prompt_shown_waiting_is_shown_taken(structured: bool) {
+        let mut test = TestServer::with_session();
+        let inputs = AgentQueue::attach(test.session_mut().headless_mut());
+        let (events, _hub) = test.pumped_hub();
+        test.session().outbound.structured(structured);
+        let sid = test.sid.clone();
+        test.server.handle_message(request(
+            PROMPT_ID,
+            SESSION_PROMPT,
+            json!({"sessionId": sid, "prompt": [{"type": "text", "text": RUNNING}]}),
+        ));
+        let revision = inputs.queue.listing().revision;
+        events
+            .send(run_event(
+                HOST_EVENT_RUN_ID,
+                AgentEvent::QueueChanged { revision },
+            ))
+            .unwrap();
+        if structured {
+            let waiting = iter::repeat_with(|| test.awaited_message())
+                .find(|frame| frame["method"] == QUEUE_CHANGED)
+                .unwrap();
+            assert_eq!(lanes(&waiting["params"]), [DELIVERY_QUEUE]);
+        }
+
+        let frames = inputs.started_turn(&test, &events, TURN_RUN);
+
+        let listed: Vec<usize> = changed(&frames)
+            .iter()
+            .map(|listing| listing["items"].as_array().unwrap().len())
+            .collect();
+        let expected: &[usize] = if structured { &[0] } else { &[] };
+        assert_eq!(listed, expected);
+    }
+
+    /// A client that announced `caudra/planChoice` has a steer that would plan behind Build
+    /// work refused until it says how it goes in, as the TUI asks a person; the choice it sends
+    /// then decides. A client that never announced it keeps its prompt as sent.
+    #[test_case(true, None, None ; "an_announcing_client_is_asked")]
+    #[test_case(true, Some(PLAN_CHOICE_QUEUE), Some(DELIVERY_QUEUE) ; "queue_waits_next")]
+    #[test_case(false, None, Some(DELIVERY_STEER) ; "a_client_that_never_announced_steers")]
+    fn a_plan_steer_over_build_work_takes_its_plan_choice(
+        announced: bool,
+        choice: Option<&str>,
+        lane: Option<&str>,
+    ) {
+        let mut test = TestServer::with_session();
+        test.server.handle_message(request(
+            QUEUE_REQUEST_ID,
+            INITIALIZE,
+            json!({"protocolVersion": 1, "clientCapabilities": {"_meta": {CLIENT_PLAN_CHOICE: announced}}}),
+        ));
+        assert!(test.next_message()["error"].is_null());
+        let inputs = AgentQueue::attach(test.session_mut().headless_mut());
+        let (events, _hub) = test.pumped_hub();
+        inputs.announce_removals(events.clone());
+        let sid = test.sid.clone();
+        test.server.handle_message(request(
+            PROMPT_ID,
+            SESSION_PROMPT,
+            json!({"sessionId": sid, "prompt": [{"type": "text", "text": RUNNING}]}),
+        ));
+        inputs.started_turn(&test, &events, TURN_RUN);
+        let _running = test.session().headless().cancels.arm(TURN_RUN);
+        test.session()
+            .current_mode
+            .set(AgentMode::Plan(PLAN_FILE.into()));
+        let mut sent = queued(SECOND_PROMPT_ID, &sid, FIRST, DELIVERY_STEER);
+        if let Some(choice) = choice {
+            sent["params"]["_meta"][META_NAMESPACE][META_PLAN_CHOICE] = json!(choice);
+        }
+
+        test.server.handle_message(sent);
+
+        let answered = test.awaited_message();
+        match lane {
+            Some(lane) => {
+                assert_eq!(answered["method"], QUEUE_CHANGED, "{answered}");
+                assert_eq!(lanes(&answered["params"]), [lane]);
+            }
+            None => {
+                assert_eq!(answered["id"], SECOND_PROMPT_ID, "{answered}");
+                assert_eq!(answered["error"]["message"], PLAN_CHOICE_NEEDED);
+                assert_eq!(answered["error"]["data"][DATA_KIND], PLAN_CHOICE_KIND);
+                assert!(inputs.queue.entries().is_empty());
+            }
+        }
     }
 
     fn owed_prompts(test: &TestServer) -> Vec<i64> {

@@ -26,6 +26,8 @@
     "mcp/resources",
     "session/new/model",
     "diff",
-    "changeRequestCompose"
+    "changeRequestCompose",
+    "prompt/planChoice",
+    "task/background"
   ]
 }

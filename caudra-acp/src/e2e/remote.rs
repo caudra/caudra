@@ -465,6 +465,7 @@ fn submit(control: &dyn SessionControl) {
                 prompt: QueuePrompt::Prepared(Box::new(input)),
                 admission: PromptAdmission::Queue,
                 controller: None,
+                plan_choice: None,
                 reply,
             },
         )))

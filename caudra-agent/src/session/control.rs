@@ -23,7 +23,7 @@ use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowResponse};
 use caudra_workspace::{WorkspaceCursor, WorkspaceSession};
 use flume::TryRecvError;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 #[cfg(debug_assertions)]
 use strum::EnumDiscriminants;
 use strum::{EnumIter, IntoEnumIterator};
@@ -150,6 +150,8 @@ pub enum UnsupportedControl {
     Queue,
     #[error("place, send on, or read the whole of a queued prompt")]
     QueuedPrompts,
+    #[error("hold a prompt for the client's Plan choice")]
+    PlanChoice,
     #[error("control background tasks")]
     Tasks,
     #[error("attach images or references to task guidance")]
@@ -1229,6 +1231,10 @@ impl SessionCommand {
                 | QueueRequest::Release { .. }
                 | QueueRequest::Get { .. },
             ) => UnsupportedControl::QueuedPrompts,
+            Self::Queue(QueueRequest::Submit {
+                plan_choice: Some(_),
+                ..
+            }) => UnsupportedControl::PlanChoice,
             Self::Queue(_) => UnsupportedControl::Queue,
             Self::GuideTask { message, .. }
                 if !message.images.is_empty()
@@ -1573,6 +1579,30 @@ pub struct QueueReceipt {
     pub position: usize,
 }
 
+/// How a controller's prompt that would run in Plan behind work running outside Plan goes in,
+/// as the TUI's choice dialog asks a person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanChoice {
+    /// Refused with [`QueueRefusal::PlanChoice`], so the sender can ask its user.
+    Ask,
+    /// Waits as the next prompt.
+    Queue,
+    /// Replaces the running work.
+    Stop,
+}
+
+impl PlanChoice {
+    /// The admission a conflicting prompt takes, or `None` when it is refused for the choice.
+    pub fn admission(self) -> Option<PromptAdmission> {
+        match self {
+            Self::Ask => None,
+            Self::Queue => Some(PromptAdmission::Queue),
+            Self::Stop => Some(PromptAdmission::Interrupt),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum QueueRefusal {
     PlanChoice,
@@ -1619,6 +1649,8 @@ pub enum QueueRequest {
         prompt: QueuePrompt,
         admission: PromptAdmission,
         controller: Option<Controller>,
+        /// `None` leaves a conflicting prompt to the host's own rule.
+        plan_choice: Option<PlanChoice>,
         reply: ControlReply<QueueAdmission>,
     },
     Compact {

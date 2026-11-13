@@ -386,6 +386,7 @@ fn a_batch_counts_each_child_it_ran(
                     source: Some(BATCH_SOURCE.into()),
                     outcome: Some(outcome),
                     model_tokens,
+                    ..ToolAccounting::default()
                 },
                 provenance: None,
                 revised: false,
@@ -404,6 +405,7 @@ fn a_batch_counts_each_child_it_ran(
             source: Some(BATCH_SOURCE.into()),
             outcome: Some(ToolOutcome::Ok),
             model_tokens: BATCH_TOKENS,
+            ..ToolAccounting::default()
         },
         is_error: false,
         ..ToolDoneEvent::error("t1".into(), String::new())

@@ -723,7 +723,11 @@ impl HostRpc {
                     WireOutcome::from,
                 )
             }
-            WireOperation::QueueSubmit { prompt, admission } => {
+            WireOperation::QueueSubmit {
+                prompt,
+                admission,
+                plan_choice,
+            } => {
                 let input = resolved(self.intents.prompt(prompt)).await?;
                 let controller = self.stamped();
                 self.queue(
@@ -731,6 +735,7 @@ impl HostRpc {
                         prompt: QueuePrompt::Prepared(Box::new(input)),
                         admission,
                         controller,
+                        plan_choice,
                         reply,
                     },
                     queue_admission,
@@ -1406,6 +1411,7 @@ mod tests {
                 Op::QueueSubmit {
                     prompt: prompt(),
                     admission: PromptAdmission::Queue,
+                    plan_choice: None,
                 },
                 "a remote prompt is a queue submit the host resolves (C5), never a client-built input",
             ),
@@ -1471,6 +1477,7 @@ mod tests {
             Kind::Submit => Row::Remote(Op::QueueSubmit {
                 prompt: prompt(),
                 admission: PromptAdmission::Steer,
+                plan_choice: None,
             }),
             Kind::Compact => Row::Remote(Op::QueueCompact {
                 message_id: CaudraId::generate(),

@@ -37,7 +37,8 @@ use flume::{Receiver, Selector, Sender};
 
 use crate::agent::{AgentHandles, ModelSlot, REOPEN_ABANDONED, ReopenAttach, Reopening};
 use crate::app::queue::{
-    HELD_QUEUE_ERR, NO_QUEUE_ERR, REPLACE_BUSY_ERR, SubmissionEffect, SubmitOutcome, UNTAGGED_RUN,
+    HELD_QUEUE_ERR, NO_QUEUE_ERR, QueuedSubmission, REPLACE_BUSY_ERR, SubmissionEffect,
+    SubmitOutcome, UNTAGGED_RUN,
 };
 use crate::app::step::{Finish, Landed, Restore, Restoring, Step};
 use crate::app::{App, Msg};
@@ -1039,6 +1040,7 @@ impl SessionRuntime {
                 prompt,
                 admission,
                 controller,
+                plan_choice,
                 reply,
             } => {
                 if !self.app.queue.is_connected() {
@@ -1046,12 +1048,16 @@ impl SessionRuntime {
                     return;
                 }
                 let outcome = match prompt {
-                    QueuePrompt::Draft(message) => self
-                        .app
-                        .submit_controller_prompt(message, admission, controller),
-                    QueuePrompt::Prepared(input) => self
-                        .app
-                        .submit_prepared_prompt(input, admission, controller),
+                    QueuePrompt::Draft(message) => self.app.submit_controller_prompt(
+                        message,
+                        admission,
+                        controller,
+                        plan_choice,
+                    ),
+                    QueuePrompt::Prepared(input) => {
+                        self.app
+                            .submit_prepared_prompt(input, admission, controller, plan_choice)
+                    }
                 };
                 let result = match outcome {
                     SubmitOutcome::Started(effects) => {
@@ -1071,12 +1077,14 @@ impl SessionRuntime {
                             run_id: self.app.run_id,
                         }
                     }
-                    SubmitOutcome::Queued(Some(receipt)) => match admission {
-                        PromptAdmission::Steer => QueueOutcome::Steered(receipt),
-                        PromptAdmission::Queue | PromptAdmission::Interrupt => {
-                            QueueOutcome::Queued(receipt)
+                    SubmitOutcome::Queued(Some(QueuedSubmission { receipt, admission })) => {
+                        match admission {
+                            PromptAdmission::Steer => QueueOutcome::Steered(receipt),
+                            PromptAdmission::Queue | PromptAdmission::Interrupt => {
+                                QueueOutcome::Queued(receipt)
+                            }
                         }
-                    },
+                    }
                     SubmitOutcome::Replacing {
                         effects,
                         id: Some(id),
@@ -1776,12 +1784,12 @@ mod tests {
         AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
         BEING_REMOVED, CancelOutcome, CancelTarget, ControlCapabilities, ControlError,
         ControlReply, Controller, ForkInto, ForkPlace, GoalAdmission, GoalRequest, Leave,
-        LiveCommand, ModeModel, ModeSelected, PENDING_MESSAGE_ERR, QueueAdmission, QueueControl,
-        QueueItem, QueueLane, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest,
-        QueuedMessage, RemoteDirectoryChange, RestoreMode, RestoreOutcome, Restored, RunControl,
-        STORED_MESSAGE_ERR, SessionCommand, SessionControl, SessionRequest, TaskControl,
-        TaskFuture, TaskGuideReceipt, TaskGuideState, TaskOperation, TaskTarget, Transition,
-        WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
+        LiveCommand, ModeModel, ModeSelected, PENDING_MESSAGE_ERR, PlanChoice, QueueAdmission,
+        QueueControl, QueueItem, QueueLane, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal,
+        QueueRequest, QueuedMessage, RemoteDirectoryChange, RestoreMode, RestoreOutcome, Restored,
+        RunControl, STORED_MESSAGE_ERR, SessionCommand, SessionControl, SessionRequest,
+        TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState, TaskOperation, TaskTarget,
+        Transition, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
     };
     #[cfg(unix)]
     use caudra_agent::session::control::{Departed, LeaveOrder};
@@ -5358,6 +5366,7 @@ mod tests {
                             prompt: QueuePrompt::Prepared(Box::new(input)),
                             admission: PromptAdmission::Queue,
                             controller: Some(controller),
+                            plan_choice: None,
                             reply,
                         }
                     })
@@ -7128,8 +7137,9 @@ mod tests {
                     .collect();
                 for feature in features {
                     let (method, mut params) = match feature.as_str().unwrap() {
-                        "queue/messageId" | "prompt/pdf" | "session/new/model"
-                        | "session/compact" | "btw/shared" | "session/fork" => continue,
+                        "queue/messageId" | "prompt/pdf" | "prompt/planChoice"
+                        | "session/new/model" | "session/compact" | "btw/shared"
+                        | "session/fork" => continue,
                         "queue" | "queue/details" => ("_caudra/queue/list", json!({})),
                         "queue/place" => (
                             "_caudra/queue/place",
@@ -7166,6 +7176,7 @@ mod tests {
                             json!({"taskId": MARKER, "message": REMOTE_PROMPT}),
                         ),
                         "task/list" => ("_caudra/task/list", json!({})),
+                        "task/background" => ("_caudra/task/background", json!({"taskId": MARKER})),
                         "btw" => ("_caudra/btw/ask", json!({"question": REMOTE_PROMPT})),
                         "btw/newThread" => (
                             "_caudra/btw/ask",
@@ -7664,13 +7675,23 @@ mod tests {
     }
 
     fn queue_submit(text: &str, reply: ControlReply<QueueAdmission>) -> SessionCommand {
+        chosen_submit(text, PromptAdmission::Queue, None, reply)
+    }
+
+    fn chosen_submit(
+        text: &str,
+        admission: PromptAdmission,
+        plan_choice: Option<PlanChoice>,
+        reply: ControlReply<QueueAdmission>,
+    ) -> SessionCommand {
         SessionCommand::Queue(QueueRequest::Submit {
             prompt: QueuePrompt::Draft(queued_message(text)),
-            admission: PromptAdmission::Queue,
+            admission,
             controller: (text == REMOTE_PROMPT).then(|| Controller {
                 id: CaudraId::generate(),
                 label: EARLIER_TITLE.into(),
             }),
+            plan_choice,
             reply,
         })
     }
@@ -7862,6 +7883,7 @@ mod tests {
                             id: CaudraId::generate(),
                             label: EARLIER_TITLE.into(),
                         }),
+                        plan_choice: None,
                         reply,
                     })
                 },
@@ -7916,6 +7938,7 @@ mod tests {
                         prompt: QueuePrompt::Prepared(Box::new(original)),
                         admission: PromptAdmission::Queue,
                         controller: Some(controller.clone()),
+                        plan_choice: None,
                         reply,
                     })
                 },
@@ -8239,6 +8262,7 @@ mod tests {
                             id: CaudraId::generate(),
                             label: EARLIER_TITLE.into(),
                         }),
+                        plan_choice: None,
                         reply,
                     })
                 },
@@ -8588,6 +8612,55 @@ mod tests {
         runtime.handles.cancel();
     }
 
+    /// A controller's prompt that plans while the session builds takes the plan choice it sent,
+    /// as a person picks one in the dialog: queued next, replacing the run, or refused so the
+    /// controller asks its own user. A steer the choice queued answers as queued.
+    #[test_case(PromptAdmission::Queue, Some(PlanChoice::Queue), |outcome| matches!(outcome, QueueOutcome::Queued(_)) ; "queue")]
+    #[test_case(PromptAdmission::Steer, Some(PlanChoice::Queue), |outcome| matches!(outcome, QueueOutcome::Queued(_)) ; "steer_answers_the_queue_lane_it_took")]
+    #[test_case(PromptAdmission::Queue, Some(PlanChoice::Stop), |outcome| matches!(outcome, QueueOutcome::Replaced { .. }) ; "stop")]
+    #[test_case(PromptAdmission::Queue, Some(PlanChoice::Ask), |outcome| matches!(outcome, QueueOutcome::Refused(QueueRefusal::PlanChoice)) ; "ask")]
+    fn a_controller_plan_prompt_takes_its_plan_choice(
+        admission: PromptAdmission,
+        choice: Option<PlanChoice>,
+        expected: fn(&QueueOutcome) -> bool,
+    ) {
+        let (mut runtime, ctx, _script) = running_runtime();
+        runtime
+            .control(
+                |reply| SessionCommand::SetMode {
+                    mode: StoredMode::Plan,
+                    plan: None,
+                    model: ModeModel::Remembered,
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+        runtime
+            .app
+            .execution_mode
+            .as_ref()
+            .unwrap()
+            .store(Arc::new(AgentMode::Build));
+
+        let outcome = runtime
+            .control(
+                |reply| chosen_submit(REMOTE_PROMPT, admission, choice, reply),
+                &ctx,
+            )
+            .unwrap()
+            .outcome;
+
+        assert!(expected(&outcome), "{outcome:?}");
+        assert!(!runtime.app.plan_choice_pending());
+        let admitted = !matches!(outcome, QueueOutcome::Refused(_));
+        assert_eq!(
+            runtime.app.queue.pending_prompts().len(),
+            usize::from(admitted)
+        );
+        runtime.handles.cancel();
+    }
+
     /// A controller's prompt that plans while the session builds queues, as the Queue choice
     /// queues one, where the composer's asks a person to choose.
     #[test]
@@ -8863,6 +8936,7 @@ mod tests {
                             id: CaudraId::generate(),
                             label: EARLIER_TITLE.into(),
                         }),
+                        plan_choice: None,
                         reply,
                     })
                 },

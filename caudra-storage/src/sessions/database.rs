@@ -16362,7 +16362,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                 outcome: Some(ToolOutcome::Ok),
                 provenance: Some(Provenance::Adopted),
                 revised: true,
-                abandoned: None,
+                ..ToolCallRecord::default()
             }),
             "{RECORD_KEPT}"
         );

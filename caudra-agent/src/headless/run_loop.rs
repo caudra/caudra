@@ -3917,8 +3917,8 @@ mod tests {
         AgentCommand, AsideAdmission, AsideAsk, AsidePrompt, AsideRefusal, AsideRequest,
         AutopilotRequest, CancelOutcome, CancelTarget, ClientState, ControlReply, Controller,
         EMPTY_PROMPT_ERR, FORK_WHILE_CANCELLING, GoalAdmission, GoalRequest, LeaveOrder,
-        LiveCommand, ModeModel, ModeSelected, PLAN_TARGET_ERR, QUESTION_WAITING, QueueItem,
-        QueueLane, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, QueuedMessage,
+        LiveCommand, ModeModel, ModeSelected, PLAN_TARGET_ERR, PlanChoice, QUESTION_WAITING,
+        QueueItem, QueueLane, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, QueuedMessage,
         RecoveredQueue, RestoreMode, RestoreOutcome, RestoreRefusal, SessionCommand,
         SessionControl, SessionSettings, TaskGuideReceipt, TaskGuideState, TaskSwitched,
     };
@@ -4058,6 +4058,67 @@ mod tests {
         assert!(
             handle.queue.sender().text_messages().is_empty(),
             "{REFUSED_AS_THE_TUI_DOES}"
+        );
+    }
+
+    enum PlanOutcome {
+        Refused,
+        Queued,
+        Steered,
+        Replaced,
+    }
+
+    /// A controller's prompt that the session routes to Plan over Build work goes in as its plan
+    /// choice says, as the TUI's dialog lets a person choose: refused to ask, queued next, or
+    /// replacing the work. Without a choice, or with no work in hand, it goes in as sent.
+    #[test_case(Some(PlanChoice::Ask), true, PlanOutcome::Refused ; "ask_is_refused")]
+    #[test_case(Some(PlanChoice::Queue), true, PlanOutcome::Queued ; "queue_waits_next")]
+    #[test_case(Some(PlanChoice::Stop), true, PlanOutcome::Replaced ; "stop_replaces_the_work")]
+    #[test_case(None, true, PlanOutcome::Steered ; "no_choice_goes_in_as_sent")]
+    #[test_case(Some(PlanChoice::Ask), false, PlanOutcome::Steered ; "no_work_needs_no_choice")]
+    fn a_plan_prompt_over_build_work_takes_its_plan_choice(
+        choice: Option<PlanChoice>,
+        busy: bool,
+        expected: PlanOutcome,
+    ) {
+        let (_temp, mut handle, _cancel) = control_handle();
+        let claims = handle.take_queue();
+        let route = Arc::clone(&handle.mode_route);
+        handle.queue = SessionQueue::new(
+            handle.queue.sender().clone(),
+            Arc::default(),
+            Arc::new(move || route.mode.load_full().map(|mode| (*mode).clone())),
+        );
+        let planning = AgentMode::Plan(PLAN_FILE_NAME.into());
+        handle.mode_route.mode.store(Some(Arc::new(planning)));
+        if busy {
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            assert!(!claims.claim_idle(FIRST_RUN).is_empty());
+        }
+
+        let outcome = queue_request(&handle, |reply| QueueRequest::Submit {
+            prompt: QueuePrompt::Prepared(Box::new(prompt(PLANNING_PROMPT))),
+            admission: PromptAdmission::Steer,
+            controller: Some(controller()),
+            plan_choice: choice,
+            reply,
+        })
+        .unwrap()
+        .outcome;
+
+        let matched = match expected {
+            PlanOutcome::Refused => {
+                matches!(outcome, QueueOutcome::Refused(QueueRefusal::PlanChoice))
+            }
+            PlanOutcome::Queued => matches!(outcome, QueueOutcome::Queued(_)),
+            PlanOutcome::Steered => matches!(outcome, QueueOutcome::Steered(_)),
+            PlanOutcome::Replaced => matches!(outcome, QueueOutcome::Replaced { .. }),
+        };
+        assert!(matched, "{outcome:?}");
+        let waiting = handle.queue.sender().text_messages();
+        assert_eq!(
+            waiting.contains(&PLANNING_PROMPT.to_owned()),
+            !matches!(expected, PlanOutcome::Refused)
         );
     }
 
@@ -4266,7 +4327,7 @@ mod tests {
     #[test_case(|handle| answered_now(handle, |reply| SessionCommand::Run { command: AgentCommand::RetryNow, reply }); "run")]
     #[test_case(|handle| answered_now(handle, |reply| SessionCommand::Goal(GoalRequest::Set { condition: GOAL.into(), reply })); "goal")]
     #[test_case(|handle| answered_now(handle, |reply| SessionCommand::Autopilot { request: AutopilotRequest::Engage { goal: Some(GOAL.into()) }, reply }); "autopilot")]
-    #[test_case(|handle| answered_now(handle, |reply| SessionCommand::Queue(QueueRequest::Submit { prompt: QueuePrompt::Prepared(Box::new(prompt(CHANGE_PROMPT))), admission: PromptAdmission::Queue, controller: None, reply })); "submit")]
+    #[test_case(|handle| answered_now(handle, |reply| SessionCommand::Queue(QueueRequest::Submit { prompt: QueuePrompt::Prepared(Box::new(prompt(CHANGE_PROMPT))), admission: PromptAdmission::Queue, controller: None, plan_choice: None, reply })); "submit")]
     #[test_case(|handle| answered_now(handle, |reply| SessionCommand::Queue(QueueRequest::Compact { message_id: CaudraId::generate(), controller: controller(), reply })); "queue_compact")]
     fn a_session_leaving_for_a_removal_refuses_work_of_every_kind(
         ask: fn(&InteractiveHandle) -> Result<(), ControlError>,
@@ -4356,6 +4417,7 @@ mod tests {
             prompt: QueuePrompt::Prepared(Box::new(input)),
             admission: PromptAdmission::Queue,
             controller: None,
+            plan_choice: None,
             reply,
         })
         .unwrap();
@@ -4388,6 +4450,7 @@ mod tests {
             prompt: QueuePrompt::Prepared(Box::new(input)),
             admission: PromptAdmission::Queue,
             controller: None,
+            plan_choice: None,
             reply,
         })
         .unwrap();
@@ -4444,6 +4507,7 @@ mod tests {
                 })),
                 admission: PromptAdmission::Queue,
                 controller: None,
+                plan_choice: None,
                 reply,
             })
         }
@@ -4482,6 +4546,7 @@ mod tests {
                     })),
                     admission: PromptAdmission::Queue,
                     controller: None,
+                    plan_choice: None,
                     reply,
                 })
             }
@@ -6612,6 +6677,7 @@ mod tests {
                 prompt: QueuePrompt::Prepared(Box::new(prompt(RETRIED_PROMPT))),
                 admission: PromptAdmission::Interrupt,
                 controller: None,
+                plan_choice: None,
                 reply,
             })
             .unwrap();
@@ -6984,6 +7050,7 @@ mod tests {
             prompt: QueuePrompt::Prepared(Box::new(prompt(text))),
             admission: PromptAdmission::Queue,
             controller: None,
+            plan_choice: None,
             reply,
         })
         .unwrap();
@@ -10849,6 +10916,7 @@ mod tests {
                 prompt: QueuePrompt::Prepared(Box::new(prompt(PROMPT))),
                 admission: PromptAdmission::Queue,
                 controller: None,
+                plan_choice: None,
                 reply,
             })
             .unwrap()

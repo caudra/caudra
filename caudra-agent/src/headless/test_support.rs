@@ -1062,6 +1062,7 @@ pub(super) fn submit_interrupt(handle: &InteractiveHandle, text: &str) -> QueueO
         prompt: QueuePrompt::Prepared(Box::new(prompt(text))),
         admission: PromptAdmission::Interrupt,
         controller: None,
+        plan_choice: None,
         reply,
     })
     .unwrap()

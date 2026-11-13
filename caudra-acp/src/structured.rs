@@ -42,11 +42,12 @@ pub(crate) const INLINE_BYTES: usize = 256 * 1024;
 pub(crate) const PAGE_BYTES: usize = 64 * 1024;
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 64;
-const STRUCTURED_FIELDS: [&str; 11] = [
+const STRUCTURED_FIELDS: [&str; 12] = [
     "output",
     CARD,
     "preview",
-    "annotation",
+    ANNOTATION,
+    RESULT_TOKENS,
     "documents",
     STAGE,
     OUTCOME,
@@ -62,6 +63,10 @@ const MESSAGE_FIELDS: [&str; 2] = [MODEL, THINKING];
 pub(crate) const CARD: &str = "card";
 /// What a call that has not started waits on, `null` once it waits no more.
 pub(crate) const STAGE: &str = "stage";
+/// The text a call's card shows beside its header.
+pub(crate) const ANNOTATION: &str = "annotation";
+/// The token estimate a finished call's annotation quotes.
+pub(crate) const RESULT_TOKENS: &str = "resultTokens";
 /// How a call that did not end well ended.
 pub(crate) const OUTCOME: &str = "outcome";
 /// Where a call that started before its response was whole ended up. A call
@@ -385,7 +390,7 @@ pub(crate) fn replay(
                 } else {
                     Tense::Past
                 };
-                let mut fields = json!({ "output": output, CARD: policy.hints(name, *effect, title, tense, false) });
+                let mut fields = json!({ "output": output, ANNOTATION: Value::Null, CARD: policy.hints(name, *effect, title, tense, false) });
                 if let Some(documents) = documents.get(&id) {
                     fields["documents"] = json!(documents);
                 }
@@ -746,7 +751,7 @@ impl Stream {
                 if let Some(output) = &start.output {
                     fields.insert("output".into(), self.payload(&start.id, output, outbound));
                 }
-                fields.insert("annotation".into(), json!(start.annotation));
+                fields.insert(ANNOTATION.into(), json!(start.annotation));
                 fields.insert(
                     CARD.into(),
                     json!(self.policy.hints(
@@ -770,7 +775,7 @@ impl Stream {
                     "output".into(),
                     self.payload(&done.id, &done.output, outbound),
                 );
-                fields.insert("annotation".into(), json!(done.annotation));
+                fields.insert(ANNOTATION.into(), json!(done.annotation));
                 fields.insert(STAGE.into(), Value::Null);
                 fields.insert(
                     CARD.into(),

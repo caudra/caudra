@@ -83,12 +83,11 @@ const MAX_RESULT_BYTES: usize = 32 * 1024;
 const MAX_SHELL_COMMAND_BYTES: usize = 8 * 1024;
 const MIN_SHELL_COMMAND_FENCE_LENGTH: usize = 3;
 const TASK_OUTPUT_LABEL: &str = "output-task";
-const STALE_INVOCATION: &str =
+pub const STALE_INVOCATION: &str =
     "task invocation or session generation changed; refresh before controlling it";
-pub(crate) const CLOSED: &str =
-    "background task admission is closed; an explicit user turn must rearm it";
+pub const CLOSED: &str = "background task admission is closed; an explicit user turn must rearm it";
 const ADMISSION_CANCELLED: &str = "background task admission cancelled";
-const TRANSITION: &str = "background task admission is reserved for a workspace transition";
+pub const TRANSITION: &str = "background task admission is reserved for a workspace transition";
 const FOREIGN_SESSION: &str = "task context belongs to a different session";
 const SELECTED_HISTORY_MISSING: &str = "selected task history version is unavailable";
 const FAILED_TASK_REQUIRED: &str =
@@ -6787,6 +6786,30 @@ mod tests {
             fixture.settled().await;
             fixture.open_receipt().await;
             assert!(fixture.tasks.has_pending());
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    /// A task started in the background has no waiting call to release: promoting it answers
+    /// it as it runs, as moved already.
+    #[test]
+    fn promoting_a_task_started_in_the_background_answers_it_running() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let TaskDelivery::Background(receipt) = fixture
+                .tasks
+                .execute(&fixture.ctx, request(TASK), true)
+                .await
+                .unwrap()
+            else {
+                panic!("a background start must return its receipt")
+            };
+            fixture.started.recv_async().await.unwrap();
+            let status = fixture.tasks.promote(&fixture.task_id()).await.unwrap();
+            assert!(status.background && status.active());
+            assert_eq!(status.invocation_id, receipt.invocation_id);
+            fixture.responses.send(final_response()).unwrap();
+            fixture.settled().await;
             fixture.tasks.shutdown().await.unwrap();
         });
     }

@@ -23,7 +23,7 @@ use caudra_agent::permissions::{
 use caudra_agent::session::changes::{ConversationMove, RestoreReport};
 use caudra_agent::session::control::{
     AsideAdmission, AsideRefusal, CancelOutcome, ControlError, ForkDraft, GoalAdmission,
-    ModeSelected, QueueDraft, QueueOutcome, QueueReceipt, QueueRefusal, QueueRemoval,
+    ModeSelected, PlanChoice, QueueDraft, QueueOutcome, QueueReceipt, QueueRefusal, QueueRemoval,
     QueueWithdrawal, RestoreMode, RestoreOutcome, RestoreRefusal, SessionModel, TaskOperation,
     TaskSwitched, TaskTarget,
 };
@@ -423,6 +423,8 @@ pub enum WireOperation {
     QueueSubmit {
         prompt: WirePrompt,
         admission: PromptAdmission,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_choice: Option<PlanChoice>,
     },
     QueueCompact {
         message_id: CaudraId,

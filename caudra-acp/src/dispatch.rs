@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -13,6 +14,7 @@ use agent_client_protocol_schema::v1::{
     SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
     SetSessionModeResponse,
 };
+use caudra_agent::background::BackgroundTasks;
 use caudra_agent::session::control::{
     ModeModel, ModeSelected, QueueRequest, SessionCommand, SessionModel,
 };
@@ -30,8 +32,8 @@ use crate::asks::{ClientProfile, cancel_unsent, settle};
 use crate::auth::{AUTHENTICATE, auth_method};
 use crate::catalog::{MODELS_FAVORITE, MODELS_LIST};
 use crate::child_work::{
-    ChildTier, SUBAGENT_CANCEL, StopOutcome, TASK_KILL, shell_stop, split_child_session,
-    unknown_task,
+    BackgroundOutcome, ChildTier, SUBAGENT_CANCEL, StopOutcome, TASK_BACKGROUND, TASK_KILL,
+    agent_background, promotion_refused, shell_stop, split_child_session, unknown_task,
 };
 use crate::errors::{
     INITIALIZE_FIRST, SHUTTING_DOWN, being_removed, busy_starting, control_error, control_paused,
@@ -71,7 +73,7 @@ const SESSION_LIST: &str = "session/list";
 const SESSION_CLOSE: &str = "session/close";
 const SESSION_DELETE: &str = "session/delete";
 const SESSION_PROMPT: &str = "session/prompt";
-const SESSION_SET_MODE: &str = "session/set_mode";
+pub(crate) const SESSION_SET_MODE: &str = "session/set_mode";
 const SESSION_SET_CONFIG_OPTION: &str = "session/set_config_option";
 pub(crate) const SESSION_CANCEL: &str = "session/cancel";
 pub(crate) const SESSION_CANCEL_FENCED: &str = "_caudra/session/cancel";
@@ -367,6 +369,7 @@ impl Server {
                 self.respond(caller, result);
             }
             TASK_KILL => self.kill_task(caller, &raw),
+            TASK_BACKGROUND => self.background_task(caller, &raw),
             controls::WORKFLOW_CONTROL
             | controls::AUTOMATION_CONTROL
             | controls::GOAL_CONTROL
@@ -1033,8 +1036,13 @@ impl Server {
             });
             return;
         }
+        let asks_plan_choice = self
+            .connections
+            .get(&caller.connection)
+            .and_then(|connection| connection.client.as_ref())
+            .is_some_and(|client| client.plan_choice);
         let prompted = parse_params::<PromptRequest>(&raw)
-            .and_then(|request| state.prompt(caller.clone(), &request));
+            .and_then(|request| state.prompt(caller.clone(), &request, asks_plan_choice));
         if let Err(error) = prompted {
             self.respond(caller, Err(error));
         }
@@ -1109,6 +1117,46 @@ impl Server {
     /// runtime recorded the stop. One that already ended is answered with
     /// the state it ended in.
     fn kill_task(&self, caller: Caller, raw: &Value) {
+        self.task_operation(caller, raw, |background, task_id| async move {
+            let card = background.status_async(&task_id).await.ok();
+            match shell_stop(card, &task_id)? {
+                Some(ended) => Ok(ended),
+                None => background
+                    .cancel(&task_id)
+                    .await
+                    .map(|_| StopOutcome::Stopped)
+                    .map_err(|error| internal(&error)),
+            }
+        });
+    }
+
+    /// Moves a running agent task out of the turn that waits on it, as the TUI's task panel
+    /// does.
+    fn background_task(&self, caller: Caller, raw: &Value) {
+        self.task_operation(caller, raw, |background, task_id| async move {
+            let card = background.status_async(&task_id).await.ok();
+            match agent_background(card, &task_id)? {
+                Some(ended) => Ok(ended),
+                None => background
+                    .promote(&task_id)
+                    .await
+                    .map(BackgroundOutcome::of)
+                    .map_err(|error| promotion_refused(&error)),
+            }
+        });
+    }
+
+    /// Answers the request for the task `raw` names with what `operation` makes of it on the
+    /// background runtime of a session the caller is attached to.
+    fn task_operation<T, F>(
+        &self,
+        caller: Caller,
+        raw: &Value,
+        operation: impl FnOnce(BackgroundTasks, String) -> F,
+    ) where
+        T: Serialize,
+        F: Future<Output = Result<T, AcpError>> + Send + 'static,
+    {
         let target = match parse_params::<TaskTarget>(raw) {
             Ok(target) => target,
             Err(error) => return self.respond(caller, Err(error)),
@@ -1123,17 +1171,9 @@ impl Server {
         let Some(outbound) = self.reach(caller.connection).cloned() else {
             return;
         };
+        let operating = operation(background, target.task_id);
         smol::spawn(async move {
-            let card = background.status_async(&target.task_id).await.ok();
-            let outcome = match shell_stop(card, &target.task_id) {
-                Ok(Some(ended)) => Ok(ended),
-                Ok(None) => background
-                    .cancel(&target.task_id)
-                    .await
-                    .map(|_| StopOutcome::Stopped)
-                    .map_err(|error| internal(&error)),
-                Err(error) => Err(error),
-            };
+            let outcome = operating.await;
             outbound.respond(
                 caller.request,
                 outcome.and_then(|outcome| ext_response(&outcome)),
