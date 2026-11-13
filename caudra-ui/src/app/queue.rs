@@ -475,6 +475,21 @@ impl MessageQueue {
         set
     }
 
+    /// Asks the host whose queue this copies to replace its running turn with the waiting
+    /// prompt `id`, which it takes out of its queue in the same step, so the prompt never runs
+    /// twice nor is lost when the host already started it. Says whether the copy showed it.
+    pub(crate) fn take_over_on_host(&mut self, id: QueueItemId) -> bool {
+        let _changing = self.changing();
+        let taken = self.take_id(id).is_some();
+        if taken {
+            self.ask_host(QueueAsk::Admission {
+                id,
+                admission: PromptAdmission::Interrupt,
+            });
+        }
+        taken
+    }
+
     pub(crate) fn move_item(&mut self, id: QueueItemId, up: bool) -> bool {
         let _changing = self.changing();
         let moved = self.sender().is_some_and(|shared| {
@@ -1164,6 +1179,12 @@ impl App {
     fn replace_queued_submission(&mut self, id: QueueItemId) -> Vec<Action> {
         if self.cancelling_run.is_some() && self.replacement_item.is_none() {
             self.flash(REPLACE_BUSY_ERR.into());
+            return Vec::new();
+        }
+        if self.queue.remote.is_some() {
+            if !self.queue.take_over_on_host(id) {
+                self.flash(ALREADY_SENT_ERR.into());
+            }
             return Vec::new();
         }
         let Some(QueueItem::Message {

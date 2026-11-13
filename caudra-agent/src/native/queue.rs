@@ -21,6 +21,8 @@ pub enum QueueAsk {
         id: QueueItemId,
         message: QueuedMessage,
     },
+    /// Moves `id` to `admission`'s lane. [`PromptAdmission::Interrupt`] takes it out of the
+    /// queue to replace the running turn, which the host does in one step.
     Admission {
         id: QueueItemId,
         admission: PromptAdmission,
@@ -353,6 +355,10 @@ impl CopiedQueue {
                 id: *id,
                 text: message.text.clone(),
             },
+            QueueAsk::Admission {
+                id,
+                admission: PromptAdmission::Interrupt,
+            } => QueueEdit::Remove(*id),
             QueueAsk::Admission { id, admission } => QueueEdit::Lane {
                 id: *id,
                 lane: match admission {
@@ -635,6 +641,29 @@ mod tests {
             Some(QueueNotice::Refused),
             "{UNREVERTED}"
         );
+    }
+
+    /// A takeover takes the prompt out of the host's queue, so the copy keeps it out over the
+    /// listings read before the host's reply, as it does a removal.
+    #[test]
+    fn a_takeover_keeps_the_prompt_out_of_the_listings_before_its_reply() {
+        let ids = [QueueItemId::new(), QueueItemId::new()];
+        let queue = hosting(ids);
+        queue.shown().sender().remove_id(ids[0]);
+        asked(
+            &queue,
+            QueueAsk::Admission {
+                id: ids[0],
+                admission: PromptAdmission::Interrupt,
+            },
+        );
+
+        queue.install(
+            queue.read_listing(),
+            listing(2, vec![entry(ids[0], FIRST), entry(ids[1], SECOND)]),
+        );
+
+        assert_eq!(shown(&queue), [(ids[1], SECOND.to_owned())], "{FLICKERED}");
     }
 
     #[test]

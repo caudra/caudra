@@ -28,6 +28,8 @@ const LISTED_APART: &str =
     "a remote tab must list each prompt's mode and attachments as the host's tab does";
 const UNANNOUNCED: &str =
     "a remote tab must announce each revision a host's listing moves its queue to";
+const REPLACED_ONCE: &str =
+    "a replace on a remote tab must run the prompt in place of the host's turn, and only then";
 const PLAN_FILE: &str = "plan.md";
 const IMAGE_DATA: &str = "aW1hZ2U=";
 
@@ -302,6 +304,37 @@ fn a_remote_tab_lists_each_prompt_s_mode_and_attachments_as_its_host_does() {
         ],
         "{LISTED_APART}"
     );
+}
+
+/// Replace on a remote tab asks the host to take the prompt over, which takes it out of its
+/// queue as it replaces the turn, so the prompt runs once, in place of that turn.
+#[test]
+fn a_replace_on_a_remote_tab_runs_the_prompt_once_in_place_of_the_host_s_turn() {
+    let mut app = test_app();
+    let mut linked = Linked::open_with(&mut app, &config(), |_| {}, occupy);
+    assert!(app.queue_with_admission(message(FIRST), PromptAdmission::Queue));
+    let listed = within(|| shown(&linked.remote_app) == shown(&app));
+    let heard = linked.local.events.subscribe_envelopes();
+    let first = linked.remote_app.queue.snapshot_entries()[0].id;
+    let mut ran = Vec::new();
+
+    linked.remote_app.replace_with_queued_item(first);
+    let taken_at_once = shown(&linked.remote_app).is_empty();
+    let replaced = within(|| {
+        ran.extend(
+            iter::from_fn(|| heard.try_recv().ok()).filter_map(|envelope| match envelope.event {
+                AgentEvent::QueueItemConsumed { text, .. } => Some(text),
+                _ => None,
+            }),
+        );
+        !ran.is_empty() && shown(&app).is_empty() && shown(&linked.remote_app).is_empty()
+    });
+    linked.close();
+
+    assert!(listed, "{DIVERGED}");
+    assert!(taken_at_once, "{NOT_AT_ONCE}");
+    assert!(replaced, "{REPLACED_ONCE}");
+    assert_eq!(ran, [FIRST], "{REPLACED_ONCE}");
 }
 
 #[test]
