@@ -2,13 +2,14 @@ import type { ContentBlock, SessionConfigOption, SessionUpdate } from "@agentcli
 
 import type { AskAnswer } from "@/acp/connection"
 import type { ChatPlacement } from "@/center/model"
-import type { CancelOutcome, QueuedDelivery, QuestionResolved } from "@/acp/controls"
+import type { CancelOutcome, PlanChoice, QueuedDelivery, QuestionResolved } from "@/acp/controls"
 import type { SubagentReport } from "@/acp/meta"
 import type { StructuredNotification } from "@/acp/structured"
 import type { TaskReport } from "@/acp/tasks"
 import type { PageRead } from "@/chat/children/reconcile"
-import type { Ask, RequestId } from "@/chat/types"
+import type { Ask, ChildBackground, RequestId } from "@/chat/types"
 import type { ModelCatalog } from "@/composer/catalog"
+import type { Draft } from "@/composer/draft"
 import type { NodeId } from "@/lib/node"
 import type { InstanceTarget } from "@/nodes/routing"
 import type { Task, TranscriptPage } from "@/orchestration/model"
@@ -18,6 +19,8 @@ import type { Task, TranscriptPage } from "@/orchestration/model"
 export interface Failure {
   message: string
   code?: number
+  /** What kind of refusal it is, where the server says, as `planChoice`. */
+  kind?: string
   signedOut?: boolean
 }
 
@@ -42,8 +45,10 @@ export type Intent =
   | { type: "OpenedInBackground"; listed: OpenTarget }
   | { type: "Resumed"; sessionId: string | null }
   | { type: "StartedNewSession"; request: string; cwd: string; model?: string; node: NodeId; instance?: string; placement: ChatPlacement }
-  | { type: "SentPrompt"; sessionId: string; promptId: string; messageId: string; text: string; content: ContentBlock[] }
-  | { type: "QueuedPrompt"; sessionId: string; messageId: string; content: ContentBlock[]; delivery: QueuedDelivery }
+  | { type: "SentPrompt"; sessionId: string; promptId: string; messageId: string; text: string; content: ContentBlock[]; draft?: Draft }
+  | { type: "QueuedPrompt"; sessionId: string; messageId: string; content: ContentBlock[]; delivery: QueuedDelivery; draft?: Draft }
+  | { type: "ChosePlan"; sessionId: string; choice: PlanChoice; promptId: string; messageId: string }
+  | { type: "KeptEditing"; sessionId: string }
   | { type: "ClickedStop"; sessionId: string }
   | { type: "AnsweredAsk"; requestId: RequestId; answer: AskAnswer }
   | { type: "ClickedReopen"; sessionId: string }
@@ -54,6 +59,7 @@ export type Intent =
   | { type: "OpenedChild"; sessionId: string; subagentId: string | null }
   | { type: "AskedEarlier"; sessionId: string; subagentId: string }
   | { type: "StoppingChild"; sessionId: string; subagentId: string; stopping: boolean }
+  | { type: "BackgroundingChild"; sessionId: string; subagentId: string; standing: ChildBackground }
   | { type: "TookLease"; lease: string; target: InstanceTarget }
   | { type: "ReleasedLease"; lease: string }
   | { type: "WorldChanged" }

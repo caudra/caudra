@@ -5,12 +5,12 @@ import { DIFF_FEATURE, type ChangeView, type EditRequest } from "@/acp/changes"
 import type { AcpChannel, AskAnswer } from "@/acp/connection"
 import { CHANGE_REQUEST_COMPOSE_FEATURE, type ComposeRequest } from "@/acp/meta"
 import { messageId, RETRY_FEATURE, NEWER_SERVER } from "@/acp/composer"
-import { QUEUE_LANES_FEATURE, type QueuedDelivery } from "@/acp/controls"
+import { QUEUE_LANES_FEATURE, type PlanChoice, type QueuedDelivery } from "@/acp/controls"
 import { STRUCTURED_OUTPUT_PAGE_BYTES, type OutputPage } from "@/acp/structured"
 import { chatTabId, groupOf, type ChatPlacement } from "@/center/model"
-import { draftFromBlocks } from "@/composer/draft"
+import { draftFromBlocks, type Draft } from "@/composer/draft"
 import type { ChatSession, RequestId, TakeOverWhen } from "@/chat/types"
-import { initialView, type ChatConnection, type NodeChat } from "@/chat/machine/model"
+import { initialView, type ChatConnection, type HeldPrompt, type NodeChat } from "@/chat/machine/model"
 import type { OpenTarget } from "@/chat/machine/messages"
 import { NOT_CONNECTED } from "@/chat/machine/links"
 import { chatOpenFor, sessionFeatures } from "@/chat/machine/selectors"
@@ -18,7 +18,7 @@ import { splitChildSession } from "@/chat/children/session"
 import { keyOf } from "@/chat/machine/ctx"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { selectTarget, sessionTarget } from "@/nodes/routing"
-import { GUIDE_FEATURE, LIST_FEATURE, TRANSCRIPT_FEATURE, type TranscriptSaved } from "@/orchestration/model"
+import { BACKGROUND_FEATURE, GUIDE_FEATURE, LIST_FEATURE, TRANSCRIPT_FEATURE, type BackgroundAnswer, type TranscriptSaved } from "@/orchestration/model"
 import { listedSession, type ListedSession, type SessionPage } from "@/sessions/api"
 import { sessionFeatures as loadedFeatures, type RenameParams } from "@/sessions/rename"
 import type { AppState } from "@/store"
@@ -65,7 +65,13 @@ export interface ChatState {
   taskTranscriptSaves: Record<string, Record<string, TranscriptSaved>>
   /** The child conversation each session shows beside or over its own, by session id. */
   openChildren: Record<string, string>
-  queuePrompt: (sessionId: string, content: ContentBlock[], delivery?: QueuedDelivery) => boolean
+  queuePrompt: (sessionId: string, content: ContentBlock[], delivery?: QueuedDelivery, draft?: Draft) => boolean
+  /** The prompts each session's server refused until the person says how they run in Plan, oldest first. */
+  planChoices: Record<string, HeldPrompt[]>
+  /** Sends the oldest prompt `sessionId` holds for a Plan choice again, with `choice`. */
+  choosePlan: (sessionId: string, choice: PlanChoice) => void
+  /** Leaves the oldest prompt `sessionId` holds for a Plan choice in its composer, and sends nothing. */
+  keepEditing: (sessionId: string) => void
   refreshQueue: (sessionId: string) => Promise<void>
   favoriteModel: (modelId: string, favorite: boolean, node?: NodeId, instance?: string) => Promise<void>
   rewindPrompt: (sessionId: string, messageId: string) => Promise<void>
@@ -79,6 +85,9 @@ export interface ChatState {
   canRenameSession: (sessionId: string) => boolean
   outputPage: (sessionId: string, toolCallId: string, handle: string, offset: number) => Promise<OutputPage>
   stopChild: (sessionId: string, id: string, kind: "subagent" | "task") => Promise<void>
+  /** Moves the running child `subagentId` out of the turn waiting on it, as
+   * the server answers; null while an earlier ask is still out. */
+  backgroundChild: (sessionId: string, subagentId: string) => Promise<BackgroundAnswer | null>
   /** Shows the conversation of the child `subagentId` of `sessionId`, reading
    * its saved pages where the page holds none of it; null shows the parent alone. */
   openChild: (sessionId: string, subagentId: string | null) => void
@@ -99,8 +108,8 @@ export interface ChatState {
   newSession: (cwd: string, model?: string, node?: NodeId, instance?: string, placement?: ChatPlacement) => Promise<void>
   /** Prompts the session, or steers its running turn. False when the
    * session takes no prompt yet, so the text is not sent. */
-  send: (sessionId: string, text: string) => boolean
-  sendContent: (sessionId: string, text: string, content: ContentBlock[]) => boolean
+  send: (sessionId: string, text: string, draft?: Draft) => boolean
+  sendContent: (sessionId: string, text: string, content: ContentBlock[], draft?: Draft) => boolean
   /** Lists the models of `node`, the server's own unless given, which a
    * linked node's channel opens to list. */
   refreshModels: (node?: NodeId, instance?: string) => Promise<void>
@@ -167,11 +176,13 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
 
     return {
       ...initialView(),
-      queuePrompt: (sessionId, content, delivery = "queue") => {
+      queuePrompt: (sessionId, content, delivery = "queue", draft) => {
         if (ready(sessionId) === null) return false
-        dispatch({ type: "QueuedPrompt", sessionId, messageId: messageId(), content, delivery })
+        dispatch({ type: "QueuedPrompt", sessionId, messageId: messageId(), content, delivery, ...(draft === undefined ? {} : { draft }) })
         return true
       },
+      choosePlan: (sessionId, choice) => dispatch({ type: "ChosePlan", sessionId, choice, promptId: deps.newPromptId(), messageId: messageId() }),
+      keepEditing: (sessionId) => dispatch({ type: "KeptEditing", sessionId }),
       refreshQueue: async (sessionId) => {
         const through = runtime.channelFor(sessionId)
         if (!through || !supports(sessionId, QUEUE_LANES_FEATURE)) return
@@ -225,6 +236,20 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
           throw error
         }
       },
+      backgroundChild: async (sessionId, subagentId) => {
+        if (get().sessions[sessionId]?.subagents.find((row) => row.id === subagentId)?.backgrounding) return null
+        const through = connected(sessionId)
+        if (!supports(sessionId, BACKGROUND_FEATURE)) throw new Error(NEWER_SERVER)
+        dispatch({ type: "BackgroundingChild", sessionId, subagentId, standing: "asked" })
+        try {
+          const answer = await explained(through.backgroundTask(sessionId, subagentId))
+          dispatch({ type: "BackgroundingChild", sessionId, subagentId, standing: answer.outcome === "backgrounded" ? "moved" : "kept" })
+          return answer
+        } catch (error) {
+          dispatch({ type: "BackgroundingChild", sessionId, subagentId, standing: "kept" })
+          throw error
+        }
+      },
       openChild: (sessionId, subagentId) => dispatch({ type: "OpenedChild", sessionId, subagentId }),
       readEarlier: (sessionId, subagentId) => dispatch({ type: "AskedEarlier", sessionId, subagentId }),
       listTasks: async (sessionId) => {
@@ -262,14 +287,14 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       mcpRead: async (sessionId, server, uri) => explained(opened(sessionId).mcpRead(sessionId, server, uri)),
       newSession: (cwd, model, node = SELF_NODE, instance, placement = "tab") =>
         runtime.request((request) => ({ type: "StartedNewSession", request, cwd, node, placement, ...(model === undefined ? {} : { model }), ...(instance === undefined ? {} : { instance }) })),
-      send: (sessionId, text) => {
+      send: (sessionId, text, draft) => {
         if (ready(sessionId) === null) return false
-        dispatch({ type: "SentPrompt", sessionId, promptId: deps.newPromptId(), messageId: messageId(), text, content: [{ type: "text", text }] })
+        dispatch({ type: "SentPrompt", sessionId, promptId: deps.newPromptId(), messageId: messageId(), text, content: [{ type: "text", text }], ...(draft === undefined ? {} : { draft }) })
         return true
       },
-      sendContent: (sessionId, text, content) => {
+      sendContent: (sessionId, text, content, draft) => {
         if (ready(sessionId) === null || !chatOpenFor(get(), sessionId)) return false
-        dispatch({ type: "SentPrompt", sessionId, promptId: deps.newPromptId(), messageId: messageId(), text, content })
+        dispatch({ type: "SentPrompt", sessionId, promptId: deps.newPromptId(), messageId: messageId(), text, content, draft: draft ?? draftFromBlocks(content) })
         return true
       },
       refreshModels: async (node = SELF_NODE, instance) => {

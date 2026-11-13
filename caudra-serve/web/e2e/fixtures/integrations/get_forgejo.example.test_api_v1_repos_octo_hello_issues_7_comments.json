@@ -1,0 +1,42 @@
+{
+  "status": 200,
+  "body": [
+    {
+      "id": 2001,
+      "html_url": "https://forgejo.example.test/octo/hello/pulls/7#issuecomment-2001",
+      "pull_request_url": "https://forgejo.example.test/octo/hello/pulls/7",
+      "issue_url": "",
+      "user": {
+        "id": 3,
+        "login": "grace",
+        "login_name": "",
+        "source_id": 0,
+        "full_name": "Grace Hopper",
+        "email": "grace@noreply.forgejo.example.test",
+        "avatar_url": "https://forgejo.example.test/avatars/15e5c87b18c1289d45bb4a72961b58e8",
+        "html_url": "https://forgejo.example.test/grace",
+        "language": "en-US",
+        "is_admin": false,
+        "last_login": "0001-01-01T00:00:00Z",
+        "created": "2025-06-01T08:00:00Z",
+        "restricted": false,
+        "active": true,
+        "prohibit_login": false,
+        "location": "",
+        "website": "",
+        "description": "",
+        "visibility": "public",
+        "followers_count": 0,
+        "following_count": 0,
+        "starred_repos_count": 0,
+        "username": "grace"
+      },
+      "original_author": "",
+      "original_author_id": 0,
+      "body": "Nice, a module of its own.",
+      "assets": [],
+      "created_at": "2026-01-02T03:04:05Z",
+      "updated_at": "2026-01-02T03:04:05Z"
+    }
+  ]
+}

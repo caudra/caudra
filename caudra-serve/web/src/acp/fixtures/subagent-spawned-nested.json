@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"_caudra/subagent/spawned","params":{"sessionId":"s1","subagentId":"task_b","parentPromptId":"p1","description":"review","model":"anthropic/claude-sonnet-4-5","childSessionId":"s1/task_b","parentToolCallId":"call_9","parentSessionId":"s1/task_a","startedAt":1763020800,"prompt":"Review the diff","thinking":"high"}}

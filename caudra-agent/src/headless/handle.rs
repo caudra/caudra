@@ -66,12 +66,13 @@ use crate::session::control::{
     CancelOutcome, CancelTarget, ClientState, ContinuationOutcome, ControlCapabilities,
     ControlError, ControlReply, Departed, EMPTY_PROMPT_ERR, FORK_WHILE_CANCELLING, ForkInto,
     ForkedSession, GoalAdmission, GoalRequest, LearnerControl, Leave, LiveCommand, LiveControl,
-    ModeModel, ModeSelected, PLAN_TARGET_ERR, QUESTION_WAITING, QueueAdmission, QueueControl,
-    QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueuedMessage,
-    RemoteDirectoryChange, RestoreOutcome, RunControl, SessionCommand, SessionControl,
-    SessionModel, SessionRequest, TASK_UNAVAILABLE, TaskControl, TaskFuture, TaskGuideReceipt,
-    TaskGuideState, TaskOperation, TaskSwitched, TaskTarget, Transition, UnsupportedControl,
-    VacateHook, VacateRequest, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
+    ModeModel, ModeSelected, PLAN_TARGET_ERR, PlanChoice, QUESTION_WAITING, QueueAdmission,
+    QueueControl, QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest,
+    QueuedMessage, RemoteDirectoryChange, RestoreOutcome, RunControl, SessionCommand,
+    SessionControl, SessionModel, SessionRequest, TASK_UNAVAILABLE, TaskControl, TaskFuture,
+    TaskGuideReceipt, TaskGuideState, TaskOperation, TaskSwitched, TaskTarget, Transition,
+    UnsupportedControl, VacateHook, VacateRequest, WorkflowControl, WorkflowFuture,
+    WorkspaceRebindTarget,
 };
 use crate::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use crate::session::peer_steward::PeerSlot;
@@ -860,6 +861,7 @@ impl InteractiveHandle {
             UnsupportedControl::Automation => self.automations.current().is_some(),
             UnsupportedControl::Queue
             | UnsupportedControl::QueuedPrompts
+            | UnsupportedControl::PlanChoice
             | UnsupportedControl::ReloadSettings
             | UnsupportedControl::Input
             | UnsupportedControl::Compact
@@ -967,6 +969,7 @@ impl InteractiveHandle {
                 prompt,
                 admission,
                 controller,
+                plan_choice,
                 reply,
             } => {
                 let input = match prompt {
@@ -985,6 +988,15 @@ impl InteractiveHandle {
                         {
                             return Err(refusal);
                         }
+                        // The loop claims under the dispatch lock, so held from the Plan check
+                        // through the push no run starts in between. An interrupt lets go first:
+                        // replacing the run takes the lock again, and it stops whatever runs by
+                        // then, so the check cannot go stale for it.
+                        let dispatch = queue.sender().lock_dispatch();
+                        let Some(admission) = self.plan_admission(&input, admission, plan_choice)
+                        else {
+                            return Ok(Ok(QueueOutcome::Refused(QueueRefusal::PlanChoice)));
+                        };
                         let next_run = self
                             .cancels
                             .current()
@@ -996,16 +1008,19 @@ impl InteractiveHandle {
                             PromptAdmission::Steer => queue
                                 .submit(input, admission, controller)
                                 .map(|id| QueueOutcome::Steered(self.receipt(id))),
-                            PromptAdmission::Interrupt => queue
-                                .interrupt_item(input, controller)
-                                .and_then(|item| match queue.update_interrupt(item) {
-                                    Ok(id) => Ok(id),
-                                    Err(item) => self.interrupt_running(*item),
-                                })
-                                .map(|id| QueueOutcome::Replaced {
-                                    id,
-                                    run_id: next_run,
-                                }),
+                            PromptAdmission::Interrupt => {
+                                drop(dispatch);
+                                queue
+                                    .interrupt_item(input, controller)
+                                    .and_then(|item| match queue.update_interrupt(item) {
+                                        Ok(id) => Ok(id),
+                                        Err(item) => self.interrupt_running(*item),
+                                    })
+                                    .map(|id| QueueOutcome::Replaced {
+                                        id,
+                                        run_id: next_run,
+                                    })
+                            }
                         })
                     })
                 };
@@ -1017,7 +1032,10 @@ impl InteractiveHandle {
                         return;
                     }
                 };
-                if outcome.is_ok() {
+                if outcome
+                    .as_ref()
+                    .is_ok_and(|outcome| !matches!(outcome, QueueOutcome::Refused(_)))
+                {
                     self.tab_reports.person_prompts.publish(&prompter);
                 }
                 let outcome = match outcome {
@@ -1784,15 +1802,7 @@ impl InteractiveHandle {
         if let Some(refusal) = self.front_end_refusal(Submitting::Goal) {
             return GoalAdmission::Refused(QueueRefusal::AdmissionBlocked(refusal));
         }
-        let workflow = self.workflow();
-        let busy = self.cancels.current().is_some()
-            || sender.is_processing()
-            || SessionWork::capture(
-                self.background.as_ref(),
-                workflow.as_ref(),
-                self.subagent_cancels.active_count(),
-            )
-            .pending();
+        let busy = self.busy();
         if busy && self.plans_after_other_work() {
             return GoalAdmission::Refused(QueueRefusal::PlanChoice);
         }
@@ -1834,6 +1844,40 @@ impl InteractiveHandle {
             .as_deref()
             .is_some_and(AgentMode::is_planning)
             && !self.shares.execution_mode.load().is_planning()
+    }
+
+    /// Whether work is in hand: a run, a claim, or background work.
+    fn busy(&self) -> bool {
+        let workflow = self.workflow();
+        self.cancels.current().is_some()
+            || self.queue.sender().is_processing()
+            || SessionWork::capture(
+                self.background.as_ref(),
+                workflow.as_ref(),
+                self.subagent_cancels.active_count(),
+            )
+            .pending()
+    }
+
+    /// The admission `input` takes under `choice` when it would run in Plan behind work running
+    /// outside Plan, as the TUI's choice dialog decides it; `None` when the sender asked to be
+    /// told. Without a choice, or without the conflict, it goes in as sent.
+    fn plan_admission(
+        &self,
+        input: &AgentInput,
+        admission: PromptAdmission,
+        choice: Option<PlanChoice>,
+    ) -> Option<PromptAdmission> {
+        match choice {
+            Some(choice)
+                if self.queue.plans(input)
+                    && !self.shares.execution_mode.load().is_planning()
+                    && self.busy() =>
+            {
+                choice.admission()
+            }
+            _ => Some(admission),
+        }
     }
 
     /// Engages the session's autopilot, owning the active goal when the caller set it.
@@ -3848,6 +3892,7 @@ mod tests {
                     prompt: QueuePrompt::Prepared(Box::new(prompt(text))),
                     admission: PromptAdmission::Queue,
                     controller: Some(controller),
+                    plan_choice: None,
                     reply,
                 })
                 .unwrap()

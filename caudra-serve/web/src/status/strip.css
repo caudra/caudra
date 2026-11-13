@@ -116,7 +116,27 @@
   color: var(--muted-foreground);
 }
 .status-details > dd {
+  min-width: 0;
+  overflow-wrap: anywhere;
   text-align: right;
+}
+/* A count sits in a line of text, so on a touch screen its target reaches
+ * above and below it, through `::after`, to a full touch target, rather than
+ * making the line taller. A short count takes a touch target's width in the
+ * line itself, so its reach never covers the controls beside it. */
+.count-details {
+  min-height: 0;
+  min-width: 0;
+  font: inherit;
+  color: inherit;
+  text-decoration: underline dotted;
+  text-underline-offset: 0.2em;
+  cursor: help;
+}
+.count-details:focus-visible {
+  border-radius: var(--radius-sm);
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
 }
 
 @media (max-width: 639px) {
@@ -125,6 +145,20 @@
   }
 }
 @media (pointer: coarse) {
+  .count-details {
+    --touch-target: 2.75rem;
+    position: relative;
+    min-width: var(--touch-target);
+  }
+  .count-details::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 0;
+    width: 100%;
+    height: max(100%, var(--touch-target));
+    translate: 0 -50%;
+  }
   .status-strip {
     height: 2.25rem;
   }

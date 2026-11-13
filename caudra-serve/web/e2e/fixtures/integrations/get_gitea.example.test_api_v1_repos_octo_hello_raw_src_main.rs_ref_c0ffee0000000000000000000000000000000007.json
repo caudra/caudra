@@ -1,0 +1,7 @@
+{
+  "status": 200,
+  "headers": {
+    "content-type": "text/plain; charset=utf-8"
+  },
+  "body": "mod greeting;\n\nfn main() {\n    println!(\"{}\", greeting::hello(\"world\"));\n}\n"
+}

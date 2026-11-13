@@ -1,0 +1,70 @@
+import { Fragment, useId, useRef, useState, type ReactNode } from "react"
+
+import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover"
+import { cn } from "@/lib/utils"
+import "@/status/strip.css"
+
+const MOUSE = "mouse"
+/** Keeps the details clear of the screen's edges on a phone. */
+const EDGE_PX = 8
+
+/** A count as one exact figure under its name. */
+export interface CountFact {
+  label: string
+  value: string
+}
+
+/** A short count whose exact figures show above it while a mouse rests on it,
+ * and stay after a click or tap. A second click or tap, Escape, or a press
+ * elsewhere takes them back. `title` says what the figures count. */
+export function CountDetails({ title, facts, className, testId, children }: { title: string; facts: readonly CountFact[]; className?: string; testId?: string; children: ReactNode }) {
+  const [hovered, setHovered] = useState(false)
+  const [pressed, setPressed] = useState(false)
+  const anchor = useRef<HTMLButtonElement>(null)
+  const details = useId()
+  const open = hovered || pressed
+  const close = () => {
+    setHovered(false)
+    setPressed(false)
+  }
+  return (
+    <Popover open={open} onOpenChange={(next) => !next && close()}>
+      <PopoverAnchor asChild>
+        <button
+          ref={anchor}
+          type="button"
+          className={cn("count-details", className)}
+          data-testid={testId}
+          aria-expanded={open}
+          aria-controls={open ? details : undefined}
+          onPointerEnter={(event) => event.pointerType === MOUSE && setHovered(true)}
+          onPointerLeave={(event) => event.pointerType === MOUSE && setHovered(false)}
+          onClick={() => (pressed ? close() : setPressed(true))}
+        >
+          {children}
+        </button>
+      </PopoverAnchor>
+      <PopoverContent
+        id={details}
+        side="top"
+        align="start"
+        collisionPadding={EDGE_PX}
+        className="w-60 p-3 text-xs"
+        data-testid={testId && `${testId}-details`}
+        onOpenAutoFocus={(event) => event.preventDefault()}
+        onCloseAutoFocus={(event) => event.preventDefault()}
+        onInteractOutside={(event) => anchor.current?.contains(event.target as Node) && event.preventDefault()}
+      >
+        <p className="mb-2 font-medium">{title}</p>
+        <dl className="status-details">
+          {facts.map(({ label, value }) => (
+            <Fragment key={label}>
+              <dt>{label}</dt>
+              <dd>{value}</dd>
+            </Fragment>
+          ))}
+        </dl>
+      </PopoverContent>
+    </Popover>
+  )
+}

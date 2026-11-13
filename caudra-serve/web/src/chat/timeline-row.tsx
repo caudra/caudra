@@ -64,7 +64,7 @@ const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt
         <Button
           size="xs"
           variant="ghost"
-          className="text-muted-foreground"
+          className="text-muted-foreground pointer-coarse:min-h-11"
           title={copied.said ?? undefined}
           aria-label={copied.said ?? `Copy ${what.toLowerCase()}`}
           onClick={() => void copied.copy(messageOf(transcript.get(), id)?.text ?? "", what, true)}
@@ -130,7 +130,7 @@ function AskRow({ ask, settled, answer }: { ask: Ask; settled: boolean; answer?:
       {settled ? (
         <span className="chat-ask-answer">{answer ?? ASK_CLOSED}</span>
       ) : (
-        <Button type="button" size="xs" variant="outline" onClick={() => attend(ask.requestId)}>
+        <Button type="button" size="xs" variant="outline" className="pointer-coarse:min-h-11" onClick={() => attend(ask.requestId)}>
           {ANSWER_ASK}
         </Button>
       )}

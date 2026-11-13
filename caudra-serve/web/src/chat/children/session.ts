@@ -1,7 +1,7 @@
 import type { SubagentReport, SubagentState } from "@/acp/meta"
 import { defined } from "@/chat/draft"
 import { NO_PREFILL, prefillAfter, stopped, type Prefill } from "@/chat/prefill"
-import type { ChatEvent, ChatSession, ChildTier, Subagent } from "@/chat/types"
+import type { ChatEvent, ChatSession, ChildBackground, ChildTier, Subagent } from "@/chat/types"
 import type { Task, TranscriptPage } from "@/orchestration/model"
 
 import {
@@ -18,6 +18,7 @@ import {
   type ChildConversation,
   type PageRead,
 } from "./reconcile"
+import { CHILD_STATES, ENDINGS } from "./words"
 import { unlinked } from "./vendor/links"
 
 const AGENT_TASK = "agent"
@@ -32,10 +33,37 @@ const TASK_ENDS: ReadonlyMap<string, SubagentState> = new Map([
   ["cancelled", "stopped"],
 ])
 
+/** What a card's head says of a child whose task ended as `status`, or null
+ * for a status that is no end. */
+export function taskEndWord(status: string): string | null {
+  if (status === BLOCKED_TASK) return ENDINGS.blocked
+  const state = TASK_ENDS.get(status)
+  return state === undefined ? null : CHILD_STATES[state]
+}
+
 /** The session a child session id belongs to, and the child: `<parent>/<subagentId>`. */
 export function splitChildSession(sessionId: string): { parent: string; subagentId: string } | null {
   const slash = sessionId.indexOf("/")
   return slash <= 0 || slash === sessionId.length - 1 ? null : { parent: sessionId.slice(0, slash), subagentId: sessionId.slice(slash + 1) }
+}
+
+/** The session of the child `subagentId` of `session`: the one its row names, else `<parent>/<subagentId>`. */
+export function childSessionOf(session: ChatSession, subagentId: string): string {
+  return session.subagents.find((row) => row.id === subagentId)?.childSessionId ?? `${session.id}/${subagentId}`
+}
+
+/** The key the root `rootId` holds the child that the call `callId` of the
+ * session `callSessionId` started under: the call id alone for the root's own
+ * calls, or one a server that names no session gave, else scoped by its session,
+ * as call ids are unique only within a session. */
+export function delegationKey(rootId: string, callSessionId: string | undefined, callId: string): string {
+  return callSessionId === undefined || callSessionId === rootId ? callId : `${callSessionId}\n${callId}`
+}
+
+/** The child the call `callId` shown in the session `callSessionId` started, by
+ * the root `session`'s map: where a server named the session, else by the call alone. */
+export function delegatedAt(session: ChatSession, callSessionId: string, callId: string): string | undefined {
+  return session.delegations[delegationKey(session.id, callSessionId, callId)] ?? session.delegations[callId]
 }
 
 function childEvent(event: ChatEvent): boolean {
@@ -49,6 +77,7 @@ function childEvent(event: ChatEvent): boolean {
     case "child-earlier":
     case "child-opened":
     case "child-stopping":
+    case "child-background":
     case "tasks":
       return true
     case "structured":
@@ -83,7 +112,22 @@ function listed(row: Subagent, task: Task): Subagent {
       output: row.output ?? task.result_preview,
       reports: task.reports?.length ? task.reports : undefined,
       blocked: task.state === BLOCKED_TASK ? true : undefined,
+      background: task.background ? true : undefined,
     }),
+  }
+}
+
+/** The child after a move to the background was asked, confirmed, or answered without one.
+ * Only a working child is asked to move. */
+function backgrounded(row: Subagent, standing: ChildBackground): Subagent {
+  const { backgrounding: _asked, ...rest } = row
+  switch (standing) {
+    case "asked":
+      return row.backgrounding || row.state !== "working" ? row : { ...row, backgrounding: true }
+    case "moved":
+      return { ...rest, background: true }
+    case "kept":
+      return row.backgrounding ? rest : row
   }
 }
 
@@ -203,7 +247,7 @@ export function reduceChildren(session: ChatSession, events: readonly ChatEvent[
         ready = true
         break
       case "subagent": {
-        const { subagentId, childSessionId, parentToolCallId, state } = event.report
+        const { subagentId, childSessionId, parentToolCallId, parentSessionId, state } = event.report
         const told = spawnedTier(event.report)
         learn(told, told === "sessions")
         if (told === "vendor" && tier === "vendor") forget(subagentId)
@@ -212,7 +256,10 @@ export function reduceChildren(session: ChatSession, events: readonly ChatEvent[
             conversation.parentToolCallId !== null || parentToolCallId === undefined ? conversation : { ...conversation, parentToolCallId }
           change(subagentId, linked, () => compose(newConversation(subagentId, childSessionId, parentToolCallId ?? null, !ready)))
         }
-        if (parentToolCallId !== undefined && delegations[parentToolCallId] !== subagentId) delegations = { ...delegations, [parentToolCallId]: subagentId }
+        if (parentToolCallId !== undefined) {
+          const key = delegationKey(session.id, parentSessionId, parentToolCallId)
+          if (delegations[key] !== subagentId) delegations = { ...delegations, [key]: subagentId }
+        }
         if (subagents.find((row) => row.id === subagentId)?.childSessionId === undefined) delegations = unlinked(delegations, subagentId)
         if (state !== undefined && state !== "working") {
           change(subagentId, applyEnd)
@@ -236,6 +283,9 @@ export function reduceChildren(session: ChatSession, events: readonly ChatEvent[
           return rest
         }))
         break
+      case "child-background":
+        patch(event.subagentId, (row) => backgrounded(row, event.standing))
+        break
       case "child-page":
         learn(pageTier(event.page), false)
         change(event.subagentId, (conversation) => applyPage(conversation, event.read, event.page))
@@ -252,8 +302,12 @@ export function reduceChildren(session: ChatSession, events: readonly ChatEvent[
         break
       case "tasks":
         for (const task of event.tasks) {
-          if (task.kind !== AGENT_TASK || task.background) continue
+          if (task.kind !== AGENT_TASK) continue
           const known = subagents.find((row) => row.id === task.task_id)
+          if (task.background) {
+            if (known !== undefined) patch(task.task_id, (row) => listed(row, task))
+            continue
+          }
           if (known === undefined) {
             subagents = [...subagents, listed({ id: task.task_id, label: task.label, state: "working", tokens: null, activity: null, error: null }, task)]
             if (tier === null) change(task.task_id, kept, () => compose(newConversation(task.task_id, null, task.call_id, true)))

@@ -6,6 +6,7 @@ import type { OpenSocket } from "@/acp/socket"
 import { TICKET_PATH } from "@/acp/wire"
 import { chatTab } from "@/center/model"
 import type { ModelCatalog } from "@/composer/catalog"
+import { EMPTY_DRAFT, joinedDrafts, withoutDraft } from "@/composer/draft"
 import { Refused } from "@/lib/api"
 import { nodeOf } from "@/lib/node"
 import { ActionLog, actionLogEnabled, exposeActionLog } from "@/lib/action-log"
@@ -68,9 +69,17 @@ export async function explained<T>(request: Promise<T>): Promise<T> {
   }
 }
 
+/** What kind of refusal a server error names in `data.kind`, where it names one. */
+function kindOf(data: unknown): string | null {
+  const kind = typeof data === "object" && data !== null ? (data as { kind?: unknown }).kind : undefined
+  return typeof kind === "string" ? kind : null
+}
+
 export function failure(error: unknown): Failure {
   if (error instanceof SignedOut) return { message: error.message, signedOut: true }
-  return error instanceof RequestError ? { message: message(error), code: error.code } : { message: message(error) }
+  if (!(error instanceof RequestError)) return { message: message(error) }
+  const kind = kindOf(error.data)
+  return { message: message(error), code: error.code, ...(kind === null ? {} : { kind }) }
 }
 
 function thrown(error: Failure): Error {
@@ -341,10 +350,10 @@ export function createChatRuntime(
           )
         return
       case "Send": {
-        const tag = { key: effect.key, channel: effect.channel, sessionId: effect.sessionId, promptId: effect.promptId, steer: effect.steer, queued: effect.delivery !== undefined }
+        const tag = { key: effect.key, channel: effect.channel, sessionId: effect.sessionId, promptId: effect.promptId, steer: effect.steer, queued: effect.delivery !== undefined || effect.planChoice !== undefined }
         over(
           effect.channel,
-          (through) => through.prompt(effect.sessionId, effect.promptId, effect.content, effect.steer, effect.messageId, effect.delivery),
+          (through) => through.prompt(effect.sessionId, effect.promptId, effect.content, effect.steer, effect.messageId, effect.delivery, effect.planChoice),
           (answered) => ({ type: "PromptAnswered", ...tag, stopReason: answered.stopReason }),
           (error) => ({ type: "PromptFailed", ...tag, error })
         )
@@ -464,6 +473,12 @@ export function createChatRuntime(
       }
       case "Attribute":
         get().attribute(effect.sessionId, effect.messageId, effect.label)
+        return
+      case "ReturnDraft":
+        get().setDraft(effect.sessionId, joinedDrafts(get().drafts[effect.sessionId] ?? EMPTY_DRAFT, effect.draft))
+        return
+      case "TakeDraft":
+        get().setDraft(effect.sessionId, withoutDraft(get().drafts[effect.sessionId] ?? EMPTY_DRAFT, effect.draft))
         return
       case "SetCommands":
         set({ commands: { ...get().commands, [effect.sessionId]: effect.commands } })

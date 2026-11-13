@@ -54,6 +54,8 @@ const CALL_UPDATE: &str = "tool_call_update";
 const MESSAGE_CHUNK: &str = "agent_message_chunk";
 const THINKING_LEVEL: &str = "high";
 const FOREIGN_META: &str = "editor";
+const SETTLED_MS: u64 = 12;
+const SETTLED_TOKENS: u32 = 340;
 
 pub(crate) fn outputs() -> Vec<ToolOutput> {
     let samples = vec![
@@ -439,6 +441,23 @@ fn structured_card_contract(tool: &str, effect: ToolEffect, drafting: bool) {
             &format!("card-{tool}"),
             json!({"card": policy.hints(tool, effect, "README.md", Tense::Present, drafting)}),
         );
+    });
+}
+
+/// What a structured client reads of a finished call: how long it ran and
+/// the token estimate its card quotes, beside the name every client reads.
+#[test]
+fn structured_settlement_contract() {
+    transports(|wire| {
+        let mut done = ToolDoneEvent::error(CALL.into(), String::new());
+        done.is_error = false;
+        done.tool = Arc::from(SHELL);
+        done.accounting.source = Some(Arc::from(SHELL));
+        done.accounting.duration_ms = SETTLED_MS;
+        done.accounting.result_tokens = Some(SETTLED_TOKENS);
+        let update =
+            serde_json::to_value(translate::tool_done(&done, Path::new(CWD), None)).unwrap();
+        golden(wire, "settled", json!({"_meta": update["_meta"]}));
     });
 }
 
@@ -884,6 +903,12 @@ fn update_line(kind: &str, meta: Option<Value>) -> String {
     json!({"caudra": {"toolName": SHELL, "stage": null, "outcome": "cancelled", "durationMs": 4, "card": {}}}),
     Some(json!({"caudra": {"toolName": SHELL}}));
     "a_call_keeps_its_name"
+)]
+#[test_case(
+    CALL_UPDATE,
+    json!({"caudra": {"toolName": SHELL, "annotation": "2 files · ~340 tokens", "resultTokens": SETTLED_TOKENS}}),
+    Some(json!({"caudra": {"toolName": SHELL}}));
+    "a_finished_call_keeps_its_estimate_from_a_plain_client"
 )]
 #[test_case(
     CALL_UPDATE,

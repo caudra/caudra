@@ -270,7 +270,7 @@ function structured(draft: Draft, notification: StructuredNotification) {
 
 /** A child that ended, with nothing left that waits on it running. */
 function settledChild(row: Subagent): Subagent {
-  const { stopping: _stopping, queuedGuidance: _queued, ...settled } = row
+  const { stopping: _stopping, queuedGuidance: _queued, backgrounding: _backgrounding, ...settled } = row
   return settled
 }
 
@@ -426,8 +426,8 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
         error: report.error ?? known?.error ?? null,
         ...defined({
           output: report.output, model: report.model, durationMs: report.durationMs, toolCalls: report.toolCalls, promptId: report.promptId,
-          childSessionId: report.childSessionId, parentToolCallId: report.parentToolCallId, prompt: report.prompt, thinking: report.thinking,
-          startedAt: known?.startedAt ?? (draft.now === null ? undefined : draft.now - (report.durationMs ?? 0)),
+          childSessionId: report.childSessionId, parentToolCallId: report.parentToolCallId, parentSessionId: report.parentSessionId, prompt: report.prompt, thinking: report.thinking,
+          startedAt: report.startedAt ?? known?.startedAt ?? (draft.now === null ? undefined : draft.now - (report.durationMs ?? 0)),
         }),
       }
       session.subagents = known

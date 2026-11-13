@@ -55,7 +55,7 @@ export const QUEUE_REFUSAL_TEXTS: Record<QueueRefusal, string> = {
   otherLane: "That prompt cannot move there.",
   crossesCompact: "A prompt cannot move past a waiting /compact.",
   gone: "That prompt already started or was deleted.",
-  planChoice: "That prompt needs a choice between Plan and Build, which only the TUI can make.",
+  planChoice: "That prompt needs a choice between Plan and Build, so it stays in the queue. To choose, delete it and send it again from the message box.",
   notHeld: "That prompt is no longer held.",
   closed: "This session takes no more prompts.",
   busy: "Another prompt is already replacing the current run.",
@@ -109,6 +109,26 @@ export type Admission = (typeof ADMISSIONS)[number]
 export type QueueDelivery = (typeof DELIVERIES)[number]
 /** How a prompt sent while a turn runs waits in the owner's queue. */
 export type QueuedDelivery = Exclude<Admission, "steer">
+
+export const PLAN_CHOICE_FEATURE = "prompt/planChoice"
+/** The `error.data.kind` of a prompt refused until it says how it runs in Plan behind Build work. */
+export const PLAN_CHOICE_KIND = "planChoice"
+/** The JSON-RPC code (Invalid Request) a refusal for a Plan choice comes with. */
+export const PLAN_CHOICE_CODE = -32600
+/** How a prompt that would plan behind Build work goes in: next in the queue, or in place of that work. */
+export type PlanChoice = "queue" | "stop"
+/** The words of the TUI's own Plan choice, so both ask the same question. */
+export const PLAN_CHOICE_TEXTS = {
+  title: "Submit in Plan",
+  body: [
+    "Current Build work continues until you choose.",
+    "Queue waits for work and result processing.",
+    "Stop cancels session tasks, shells, and workflows and suppresses late automatic results. It does not undo edits.",
+  ],
+  keepEditing: "Keep editing",
+  queue: "Queue in Plan",
+  stop: "Stop work and submit in Plan",
+} as const
 
 export const queueAttachmentsSchema = z.object({ images: count, documents: count, commits: count, mentions: count })
 export type QueueAttachments = z.infer<typeof queueAttachmentsSchema>

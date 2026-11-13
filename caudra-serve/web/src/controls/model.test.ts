@@ -2,25 +2,13 @@ import type { SessionConfigOption } from "@agentclientprotocol/sdk"
 import { expect, test } from "bun:test"
 
 import type { WorkflowRun } from "@/acp/controls"
-import { mergedRuns, offersControls, optionChoices, runActions } from "@/controls/model"
-import {
-  ADOPTION_DOES_NOT_ADVERTISE_A_FORK_WITHOUT_OWNER_HANDOFF,
-  HEADLESS_SESSION_FEATURES_EXCLUDE_CONTROLS_ITS_GATE_REFUSES,
-} from "@/test/owner-agent"
+import { mergedRuns, optionChoices, runActions } from "@/controls/model"
 
 const RUN_ID = "run-1"
 
 function run(status: string, revision = 1, outbox_pending = false): WorkflowRun {
   return { run_id: RUN_ID, display_name: "Release", status, revision, outbox_pending }
 }
-
-test.each([
-  [HEADLESS_SESSION_FEATURES_EXCLUDE_CONTROLS_ITS_GATE_REFUSES, false],
-  [ADOPTION_DOES_NOT_ADVERTISE_A_FORK_WITHOUT_OWNER_HANDOFF, true],
-  [["workflow"], true],
-])("controls %p open the panel: %p", (features, offered) => {
-  expect(offersControls(features)).toBe(offered)
-})
 
 test.each([
   ["active", { cancel: true, resume: false, ack: false }],

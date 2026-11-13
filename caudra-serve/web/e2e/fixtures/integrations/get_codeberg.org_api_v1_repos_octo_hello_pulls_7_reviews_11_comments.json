@@ -1,0 +1,47 @@
+{
+  "status": 200,
+  "body": [
+    {
+      "id": 3001,
+      "body": "Should this name be configurable?",
+      "user": {
+        "id": 3,
+        "login": "grace",
+        "login_name": "",
+        "source_id": 0,
+        "full_name": "Grace Hopper",
+        "email": "grace@noreply.codeberg.org",
+        "avatar_url": "https://codeberg.org/avatars/15e5c87b18c1289d45bb4a72961b58e8",
+        "html_url": "https://codeberg.org/grace",
+        "language": "en-US",
+        "is_admin": false,
+        "last_login": "0001-01-01T00:00:00Z",
+        "created": "2025-06-01T08:00:00Z",
+        "restricted": false,
+        "active": true,
+        "prohibit_login": false,
+        "location": "",
+        "website": "",
+        "description": "",
+        "visibility": "public",
+        "followers_count": 0,
+        "following_count": 0,
+        "starred_repos_count": 0,
+        "username": "grace"
+      },
+      "resolver": null,
+      "pull_request_review_id": 11,
+      "created_at": "2026-01-02T09:30:00Z",
+      "updated_at": "2026-01-02T09:30:00Z",
+      "path": "src/main.rs",
+      "commit_id": "c0ffee0000000000000000000000000000000007",
+      "original_commit_id": "c0ffee0000000000000000000000000000000007",
+      "diff_hunk": "@@ -1,3 +1,5 @@\n+mod greeting;\n+\n fn main() {\n-    println!(\"Hello, world!\");\n+    println!(\"{}\", greeting::hello(\"world\"));",
+      "position": 3,
+      "original_position": 0,
+      "html_url": "https://codeberg.org/octo/hello/pulls/7/files#issuecomment-3001",
+      "pull_request_url": "https://codeberg.org/octo/hello/pulls/7",
+      "extra_lines_count": 1
+    }
+  ]
+}

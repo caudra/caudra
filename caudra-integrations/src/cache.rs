@@ -10,7 +10,6 @@ use lru::LruCache;
 use crate::transport::{Request, Response};
 
 const ETAG: &str = "etag";
-pub const CACHE_TTL: Duration = Duration::from_secs(15);
 pub const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
 /// An answer larger than this is never kept, so one cannot evict the rest.
 const MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
@@ -76,21 +75,19 @@ struct Entries {
 }
 
 pub struct Cache {
-    ttl: Duration,
     max_bytes: usize,
     entries: Mutex<Entries>,
 }
 
 impl Default for Cache {
     fn default() -> Self {
-        Self::new(CACHE_TTL, MAX_CACHE_BYTES)
+        Self::new(MAX_CACHE_BYTES)
     }
 }
 
 impl Cache {
-    pub fn new(ttl: Duration, max_bytes: usize) -> Self {
+    pub fn new(max_bytes: usize) -> Self {
         Self {
-            ttl,
             max_bytes,
             entries: Mutex::new(Entries {
                 lru: LruCache::unbounded(),
@@ -99,13 +96,14 @@ impl Cache {
         }
     }
 
-    pub fn get(&self, key: &CacheKey) -> Option<Kept> {
+    /// What was kept for `key`, fresh while younger than `fresh_for`.
+    pub fn get(&self, key: &CacheKey, fresh_for: Duration) -> Option<Kept> {
         let mut entries = self.entries();
         let entry = entries.lru.get(key)?;
         Some(Kept {
             response: entry.response.clone(),
             etag: entry.etag.clone(),
-            fresh: entry.stored.elapsed() < self.ttl,
+            fresh: entry.stored.elapsed() < fresh_for,
         })
     }
 
@@ -162,6 +160,7 @@ impl Cache {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
     use url::Url;
 
     use super::*;
@@ -184,13 +183,13 @@ mod tests {
 
     #[test]
     fn the_least_recently_used_answer_leaves_first_when_full() {
-        let cache = Cache::new(CACHE_TTL, ROOM_FOR_ONE);
+        let cache = Cache::new(ROOM_FOR_ONE);
         cache.put(key(CONNECTION, FIRST), &response());
 
         cache.put(key(CONNECTION, SECOND), &response());
 
-        assert!(cache.get(&key(CONNECTION, FIRST)).is_none());
-        assert!(cache.get(&key(CONNECTION, SECOND)).is_some());
+        assert!(cache.get(&key(CONNECTION, FIRST), Duration::MAX).is_none());
+        assert!(cache.get(&key(CONNECTION, SECOND), Duration::MAX).is_some());
     }
 
     #[test]
@@ -201,15 +200,23 @@ mod tests {
 
         cache.forget(CONNECTION);
 
-        assert!(cache.get(&key(CONNECTION, FIRST)).is_none());
-        assert!(cache.get(&key(OTHER_CONNECTION, FIRST)).is_some());
+        assert!(cache.get(&key(CONNECTION, FIRST), Duration::MAX).is_none());
+        assert!(
+            cache
+                .get(&key(OTHER_CONNECTION, FIRST), Duration::MAX)
+                .is_some()
+        );
     }
 
-    #[test]
-    fn an_answer_past_its_ttl_is_stale() {
-        let cache = Cache::new(Duration::ZERO, MAX_CACHE_BYTES);
+    #[test_case(Duration::ZERO, false; "stale_at_once")]
+    #[test_case(Duration::MAX, true; "fresh_for_ever")]
+    fn the_reader_decides_how_long_an_answer_stays_fresh(fresh_for: Duration, fresh: bool) {
+        let cache = Cache::default();
         cache.put(key(CONNECTION, FIRST), &response());
 
-        assert!(!cache.get(&key(CONNECTION, FIRST)).unwrap().fresh);
+        assert_eq!(
+            cache.get(&key(CONNECTION, FIRST), fresh_for).unwrap().fresh,
+            fresh
+        );
     }
 }

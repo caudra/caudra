@@ -14,6 +14,7 @@ import type { GuideTarget } from "@/orchestration/model"
 import { PrefillMeter } from "@/status/prefill"
 import { sessionFeatures, useApp } from "@/store"
 
+import { BackgroundChild } from "./background-child"
 import { ChildFacts, ChildTime, ChildUsage, OPENS_CHILD, StandingIcons } from "./delegation-card"
 import { earlierThan } from "./reconcile"
 import { childTranscript, ParentContext, useParent, useStanding, useSubagent } from "./source"
@@ -47,7 +48,7 @@ export function useChildMode(pane: HTMLElement | null): ChildMode {
   return phone ? "sheet" : wide ? "split" : "inplace"
 }
 
-/** Guidance for a running child, the way to stop it, and the controls that
+/** Guidance for a running child, the ways to stop it or move it to the background, and the controls that
  * target it where the session has any. A refused guide says so and keeps its
  * text; nothing else is sent. The controls fold above the field, so the
  * buttons end the composer level with the parent's. */
@@ -75,9 +76,12 @@ export function ChildComposer({ sessionId, subagent, ready }: { sessionId: strin
         task={target}
         disabled={!ready}
         actions={
-          <Button type="button" variant="outline" className="min-h-11" disabled={!ready || stopping} onClick={stop}>
-            {stopping ? STOPPING_CHILD : STOP_CHILD}
-          </Button>
+          <>
+            <BackgroundChild sessionId={sessionId} subagentId={subagent.id} className="min-h-11" say={setError} />
+            <Button type="button" variant="outline" className="min-h-11" disabled={!ready || stopping} onClick={stop}>
+              {stopping ? STOPPING_CHILD : STOP_CHILD}
+            </Button>
+          </>
         }
       />
       {error && (

@@ -1,0 +1,135 @@
+{
+  "status": 200,
+  "headers": {
+    "x-total-count": "1"
+  },
+  "body": [
+    {
+      "id": 3003,
+      "url": "https://forgejo.example.test/api/v1/repos/octo/hello/issues/3",
+      "html_url": "https://forgejo.example.test/octo/hello/issues/3",
+      "number": 3,
+      "user": {
+        "id": 3,
+        "login": "grace",
+        "login_name": "",
+        "source_id": 0,
+        "full_name": "Grace Hopper",
+        "email": "grace@noreply.forgejo.example.test",
+        "avatar_url": "https://forgejo.example.test/avatars/15e5c87b18c1289d45bb4a72961b58e8",
+        "html_url": "https://forgejo.example.test/grace",
+        "language": "en-US",
+        "is_admin": false,
+        "last_login": "0001-01-01T00:00:00Z",
+        "created": "2025-06-01T08:00:00Z",
+        "restricted": false,
+        "active": true,
+        "prohibit_login": false,
+        "location": "",
+        "website": "",
+        "description": "",
+        "visibility": "public",
+        "followers_count": 0,
+        "following_count": 0,
+        "starred_repos_count": 0,
+        "username": "grace"
+      },
+      "original_author": "",
+      "original_author_id": 0,
+      "title": "Greet people by name",
+      "body": "The greeting is too general.\n\nThe greeting on screen:\n\n![The greeting in English](https://forgejo.example.test/attachments/7a1c0de0-0000-4000-8000-000000000003)\n",
+      "ref": "",
+      "assets": [
+        {
+          "id": 5,
+          "name": "greeting.png",
+          "size": 522,
+          "download_count": 1,
+          "created_at": "2026-01-02T03:04:05Z",
+          "uuid": "7a1c0de0-0000-4000-8000-000000000003",
+          "browser_download_url": "https://forgejo.example.test/attachments/7a1c0de0-0000-4000-8000-000000000003",
+          "type": "attachment"
+        }
+      ],
+      "labels": [
+        {
+          "id": 1,
+          "name": "enhancement",
+          "exclusive": false,
+          "is_archived": false,
+          "color": "84b6eb",
+          "description": "New feature or request",
+          "url": "https://forgejo.example.test/api/v1/repos/octo/hello/labels/1"
+        }
+      ],
+      "milestone": null,
+      "assignee": {
+        "id": 1,
+        "login": "ada",
+        "login_name": "",
+        "source_id": 0,
+        "full_name": "Ada Lovelace",
+        "email": "ada@noreply.forgejo.example.test",
+        "avatar_url": "https://forgejo.example.test/avatars/8c8d357b5e872bbacd45197626bd5759",
+        "html_url": "https://forgejo.example.test/ada",
+        "language": "en-US",
+        "is_admin": false,
+        "last_login": "0001-01-01T00:00:00Z",
+        "created": "2025-06-01T08:00:00Z",
+        "restricted": false,
+        "active": true,
+        "prohibit_login": false,
+        "location": "",
+        "website": "",
+        "description": "",
+        "visibility": "public",
+        "followers_count": 0,
+        "following_count": 0,
+        "starred_repos_count": 0,
+        "username": "ada"
+      },
+      "assignees": [
+        {
+          "id": 1,
+          "login": "ada",
+          "login_name": "",
+          "source_id": 0,
+          "full_name": "Ada Lovelace",
+          "email": "ada@noreply.forgejo.example.test",
+          "avatar_url": "https://forgejo.example.test/avatars/8c8d357b5e872bbacd45197626bd5759",
+          "html_url": "https://forgejo.example.test/ada",
+          "language": "en-US",
+          "is_admin": false,
+          "last_login": "0001-01-01T00:00:00Z",
+          "created": "2025-06-01T08:00:00Z",
+          "restricted": false,
+          "active": true,
+          "prohibit_login": false,
+          "location": "",
+          "website": "",
+          "description": "",
+          "visibility": "public",
+          "followers_count": 0,
+          "following_count": 0,
+          "starred_repos_count": 0,
+          "username": "ada"
+        }
+      ],
+      "state": "open",
+      "is_locked": false,
+      "comments": 1,
+      "created_at": "2026-01-02T03:04:05Z",
+      "updated_at": "2026-01-03T10:00:00Z",
+      "closed_at": null,
+      "due_date": null,
+      "pull_request": null,
+      "repository": {
+        "id": 42,
+        "name": "hello",
+        "owner": "octo",
+        "full_name": "octo/hello"
+      },
+      "pin_order": 0
+    }
+  ]
+}

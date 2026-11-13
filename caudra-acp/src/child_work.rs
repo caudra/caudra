@@ -14,7 +14,7 @@ use agent_client_protocol_schema::v1::{
     StateUpdate, SubagentSessionCapabilities, SubagentUpdate, ToolCallId, ToolCallUpdate,
     ToolCallUpdateFields,
 };
-use caudra_agent::background::{BackgroundTasks, TaskSnapshot};
+use caudra_agent::background::{self, BackgroundTasks, TaskSnapshot};
 use caudra_agent::card::Tense;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::tools::{QUESTION_TOOL_NAME, ToolRegistry};
@@ -22,6 +22,7 @@ use caudra_agent::types::{Abandonment, AgentEvent};
 use caudra_agent::{SubagentActivity, SubagentEnd, SubagentInfo, TaskCard, ToolOutput};
 use caudra_storage::background::JobKind;
 use caudra_storage::id::CaudraId;
+use caudra_storage::now_epoch;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use smol::{Timer, future};
@@ -32,7 +33,7 @@ use crate::asks::{
     present_permission_update_with_card, resolve_presented_permission, resolve_presented_question,
     shown_call,
 };
-use crate::errors::invalid_target;
+use crate::errors::{internal, invalid_request, invalid_target};
 use crate::locked;
 use crate::outbound::{ChildFrame, Outbound, PendingState};
 use crate::session::{Calls, unstaged};
@@ -54,6 +55,8 @@ pub(crate) const TASK_BACKGROUNDED: &str = "_caudra/task/backgrounded";
 pub(crate) const TASK_COMPLETED: &str = "_caudra/task/completed";
 pub(crate) const SUBAGENT_CANCEL: &str = "_caudra/subagent/cancel";
 pub(crate) const TASK_KILL: &str = "_caudra/task/kill";
+pub(crate) const TASK_BACKGROUND: &str = "_caudra/task/background";
+pub(crate) const NOT_AN_AGENT: &str = "only an agent task moves to the background";
 pub(crate) const UNKNOWN_SUBAGENT: &str = "the session ran no such subagent";
 pub(crate) const UNKNOWN_TASK: &str = "the session ran no such background task";
 /// How many ended subagents a session remembers, so a late cancel for one
@@ -72,7 +75,8 @@ const CHILD_SESSION_SEPARATOR: char = '/';
 const TITLE_SEPARATOR: &str = ": ";
 const JSONRPC_VERSION: &str = "2.0";
 const OUTPUT_FIELD: &str = "output";
-const TASK_RUNNING_STATES: [&str; 3] = ["queued", "running", "cancelling"];
+const CANCELLING_STATE: &str = "cancelling";
+const TASK_RUNNING_STATES: [&str; 3] = ["queued", "running", CANCELLING_STATE];
 const RESULT_OUTPUT: &str = "output";
 const RESULT_SHELL: &str = "shell";
 const STATUS_COMPLETED: &str = "completed";
@@ -237,6 +241,14 @@ impl TaskEnds {
         }
     }
 
+    /// When `task_id` started, as its card records it.
+    fn started_at(&self, task_id: &str) -> Option<u64> {
+        self.tasks
+            .snapshot()
+            .card(task_id)
+            .map(|card| card.created_at)
+    }
+
     /// Sends the held end of `subagent` at once, before anything newer of it.
     fn release_now(&self, outbound: &Outbound, subagent: &str) {
         if let Some(params) = locked(&self.held).remove(subagent) {
@@ -293,6 +305,59 @@ pub(crate) fn shell_stop(
             Ok(Some(StopOutcome::NotRunning { status: card.state }))
         }
         _ => Err(unknown_task(task_id)),
+    }
+}
+
+/// What `_caudra/task/background` answers for a task the session knows.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub(crate) enum BackgroundOutcome {
+    Backgrounded,
+    /// The task is stopping, and stays with the turn until it has.
+    Cancelling,
+    NotRunning {
+        status: String,
+    },
+}
+
+impl BackgroundOutcome {
+    /// The answer once the task is as `card` shows it.
+    pub(crate) fn of(card: TaskCard) -> Self {
+        if card.state == CANCELLING_STATE {
+            Self::Cancelling
+        } else if card.background && card.active() {
+            Self::Backgrounded
+        } else {
+            Self::NotRunning { status: card.state }
+        }
+    }
+}
+
+/// What moving task `task_id`, as `card` shows it, to the background answers before anything is
+/// asked of it: `None` for a running agent task, which goes ahead.
+pub(crate) fn agent_background(
+    card: Option<TaskCard>,
+    task_id: &str,
+) -> Result<Option<BackgroundOutcome>, AcpError> {
+    match card {
+        Some(card) if card.kind != JobKind::Agent => Err(invalid_request(NOT_AN_AGENT)),
+        Some(card) if card.state == CANCELLING_STATE => Ok(Some(BackgroundOutcome::Cancelling)),
+        Some(card) if card.active() => Ok(None),
+        Some(card) => Ok(Some(BackgroundOutcome::NotRunning { status: card.state })),
+        None => Err(unknown_task(task_id)),
+    }
+}
+
+/// What a refused move to the background answers: the runtime's reason as an
+/// invalid request when the session's background work is closed, moving to
+/// another workspace, or on a newer run of the task, and an internal error
+/// otherwise.
+pub(crate) fn promotion_refused(error: &str) -> AcpError {
+    match error {
+        background::CLOSED | background::TRANSITION | background::STALE_INVOCATION => {
+            invalid_request(error)
+        }
+        _ => internal(error),
     }
 }
 
@@ -454,10 +519,20 @@ struct Tracked {
     open: OpenCalls,
     reply: Option<MessageCursor>,
     last_progress: Option<(Instant, Value)>,
+    /// The tracked child whose call delegated this one, for a nested child, until that child ends.
+    delegator: Option<String>,
+    /// The parent session's call this child descends from: the one that delegated it, or a
+    /// nested child's delegator's.
+    root_call: String,
 }
 
 impl Tracked {
-    fn new(info: &SubagentInfo, now: Instant) -> Self {
+    fn new(
+        info: &SubagentInfo,
+        now: Instant,
+        delegator: Option<String>,
+        root_call: String,
+    ) -> Self {
         Self {
             session: None,
             label: capped(&info.name),
@@ -470,6 +545,8 @@ impl Tracked {
             open: OpenCalls::new(),
             reply: None,
             last_progress: None,
+            delegator,
+            root_call,
         }
     }
 
@@ -551,8 +628,28 @@ impl ChildWork {
                 ctx.outbound.sessions_child_started(&info.task_id);
             }
             ctx.outbound.subagent_started(&info.task_id, &info.name);
-            route.announce(ctx, info);
-            let mut child = Tracked::new(info, now);
+            let delegator = (!ctx.announced.contains_key(&info.parent_tool_use_id))
+                .then(|| {
+                    tracked
+                        .iter()
+                        .find(|(_, child)| child.open.contains_key(&info.parent_tool_use_id))
+                        .map(|(task_id, _)| task_id.clone())
+                })
+                .flatten();
+            let started_at = (route.tier == ChildTier::Sessions).then(|| {
+                ends.as_ref()
+                    .and_then(|ends| ends.started_at(&info.task_id))
+                    .unwrap_or_else(now_epoch)
+            });
+            route.announce(ctx, info, delegator.as_deref(), started_at);
+            let root_call = delegator
+                .as_ref()
+                .and_then(|delegator| tracked.get(delegator))
+                .map_or_else(
+                    || info.parent_tool_use_id.clone(),
+                    |delegator| delegator.root_call.clone(),
+                );
+            let mut child = Tracked::new(info, now, delegator, root_call);
             if route.tier == ChildTier::Sessions {
                 child.session = Some(SessionCalls {
                     calls: Calls::default(),
@@ -568,6 +665,12 @@ impl ChildWork {
             ctx.outbound.subagent_ended(&info.task_id);
             if let Some(child) = tracked.remove(&info.task_id) {
                 route.finish(ctx, info, child, end, now, ends.as_ref());
+            }
+            for orphan in tracked
+                .values_mut()
+                .filter(|child| child.delegator.as_deref() == Some(info.task_id.as_str()))
+            {
+                orphan.delegator = None;
             }
             if route.tier == ChildTier::Sessions {
                 ctx.outbound.sessions_child_ended(&info.task_id);
@@ -690,7 +793,7 @@ impl ChildWork {
                 }
             }
             AgentEvent::PermissionRequest(request) => {
-                let (sid, call) = route.ask_target(ctx, info, &child.open, &request.id);
+                let (sid, call) = route.ask_target(ctx, info, child, &request.id);
                 let card = child.session.as_mut().map(|session| {
                     let card = SessionCalls::ask_card(
                         ctx,
@@ -719,7 +822,7 @@ impl ChildWork {
                     .and_then(|session| session.permissions.get(&request.id));
                 let sid = remembered
                     .map(|(sid, _)| sid.clone())
-                    .unwrap_or_else(|| route.ask_target(ctx, info, &child.open, &request.id).0);
+                    .unwrap_or_else(|| route.ask_target(ctx, info, child, &request.id).0);
                 let asker = Some(info.task_id.as_str());
                 present_permission_update_with_card(
                     ctx.outbound,
@@ -749,7 +852,7 @@ impl ChildWork {
                 let (sid, call) = route.ask_target(
                     ctx,
                     info,
-                    &child.open,
+                    child,
                     question.call_id.as_deref().unwrap_or(&question.request_id),
                 );
                 if let Some(session) = &mut child.session {
@@ -819,7 +922,23 @@ impl Route {
         child_session_id(&self.parent, &info.task_id)
     }
 
-    fn announce(&self, ctx: &ChildContext, info: &SubagentInfo) {
+    /// The session the call that delegated `info` lives on: that of `delegator`, the child
+    /// that made it, or the parent's.
+    fn delegated_on(&self, delegator: Option<&str>) -> SessionId {
+        delegator.map_or_else(
+            || self.parent.clone(),
+            |delegator| child_session_id(&self.parent, delegator),
+        )
+    }
+
+    /// `started_at` is when a Sessions-tier child started, which no other tier states.
+    fn announce(
+        &self,
+        ctx: &ChildContext,
+        info: &SubagentInfo,
+        delegator: Option<&str>,
+        started_at: Option<u64>,
+    ) {
         match self.tier {
             ChildTier::Standard => {
                 let mut update = SubagentUpdate::new(self.child(info))
@@ -845,6 +964,8 @@ impl Route {
                 if self.tier == ChildTier::Sessions {
                     params["childSessionId"] = json!(self.child(info));
                     params["parentToolCallId"] = json!(info.parent_tool_use_id);
+                    params["parentSessionId"] = json!(self.delegated_on(delegator));
+                    params["startedAt"] = json!(started_at);
                     params["prompt"] = json!(info.prompt.as_deref().map(capped));
                     params["thinking"] = json!(info.thinking.as_deref().map(capped));
                 }
@@ -980,22 +1101,33 @@ impl Route {
     }
 
     /// The session and card a child's question is asked on: its own call
-    /// when the client saw it, else the parent's call that delegated it.
+    /// when the client saw it, else the call that delegated it, on the session that shows that
+    /// call. A nested child whose delegator ended asks on the parent session, at the call it
+    /// descends from.
     fn ask_target(
         &self,
         ctx: &ChildContext,
         info: &SubagentInfo,
-        open: &OpenCalls,
+        child: &Tracked,
         request_id: &str,
     ) -> (SessionId, String) {
+        let open = &child.open;
         let call = shown_call(open, request_id);
         match self.tier {
             ChildTier::Standard => (self.child(info), call.to_owned()),
             ChildTier::Sessions if open.contains_key(call) => (self.child(info), call.to_owned()),
+            ChildTier::Sessions if child.delegator.is_some() => (
+                self.delegated_on(child.delegator.as_deref()),
+                info.parent_tool_use_id.clone(),
+            ),
             ChildTier::Vendor | ChildTier::Projected if open.contains_key(call) => {
                 (self.parent.clone(), projected_id(&info.task_id, call))
             }
-            ChildTier::Vendor | ChildTier::Projected | ChildTier::Sessions => (
+            ChildTier::Sessions => (
+                self.parent.clone(),
+                shown_call(ctx.announced, &child.root_call).to_owned(),
+            ),
+            ChildTier::Vendor | ChildTier::Projected => (
                 self.parent.clone(),
                 shown_call(ctx.announced, &info.parent_tool_use_id).to_owned(),
             ),
@@ -1232,15 +1364,18 @@ pub(crate) async fn watch_tasks(
 #[cfg(test)]
 mod tests {
     use caudra_agent::CancelToken;
+    use caudra_agent::StoredSession;
     use caudra_agent::headless::SavedRun;
     use caudra_agent::tools::ToolEffect;
     use caudra_agent::types::{
         AskedQuestion, QuestionEvent, ShellOutput, ToolStartEvent, TurnCompleteEvent,
     };
     use caudra_providers::{Billing, Message, TokenUsage};
-    use caudra_storage::background::{JobOwner, ShellJobMetadata};
+    use caudra_storage::StateDir;
+    use caudra_storage::background::{JobOwner, JobPayload, ShellJobMetadata, TaskRecord};
     use caudra_storage::usage_ledger::LedgerPurpose;
     use flume::Receiver;
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
@@ -1283,6 +1418,7 @@ mod tests {
     const FILLER: &str = "filler-";
     const UNSENT_ASK: i64 = 1;
     const NEXT_CALL: &str = "next-child-call";
+    const NESTED: &str = "explore-2";
     const INJECTED: &str = "injected";
     const PROMPT_PROGRESS: &str = "prompt_progress";
     const PREFILL_DONE: u32 = 1_024;
@@ -1534,6 +1670,115 @@ mod tests {
         assert_eq!(spawned["params"]["parentToolCallId"], parent_call);
         assert!(spawned["params"]["prompt"].as_str().unwrap().len() <= MAX_TEXT_FIELD_BYTES);
         assert!(serde_json::to_vec(spawned).unwrap().len() <= MAX_FRAME_BYTES);
+    }
+
+    /// A nested child is announced on the session that shows the call delegating it, and an ask
+    /// with no call of its own shown lands there, at that call, which a client can find. A
+    /// first-level child's stays on the parent session, as does that of a nested child that
+    /// outlived its delegator, at the parent's call it descends from.
+    #[test_case(true, false => (child_sid(), CALL.to_owned()) ; "nested")]
+    #[test_case(false, false => (PARENT.to_owned(), DELEGATING_CALL.to_owned()) ; "first_level")]
+    #[test_case(true, true => (PARENT.to_owned(), DELEGATING_CALL.to_owned()) ; "nested_after_its_delegator_ended")]
+    fn sessions_ask_a_child_where_its_delegating_call_is_shown(
+        nested: bool,
+        delegator_ended: bool,
+    ) -> (String, String) {
+        let mut h = Harness::new(ChildTier::Sessions);
+        h.outbound.structured(true);
+        h.feed(read_start(), Duration::ZERO);
+        let mut child = info();
+        child.task_id = NESTED.into();
+        if nested {
+            child.parent_tool_use_id = CALL.into();
+        }
+        let before = now_epoch();
+        h.feed_as(&child, progress(0), Duration::ZERO);
+        let spawned = h
+            .sent()
+            .into_iter()
+            .find(|frame| {
+                frame["method"] == SUBAGENT_SPAWNED && frame["params"]["subagentId"] == NESTED
+            })
+            .unwrap();
+        assert!(spawned["params"]["startedAt"].as_u64().unwrap() >= before);
+        if delegator_ended {
+            h.feed(finished(completed()), Duration::ZERO);
+        }
+        let mut request = permission_request();
+        request.id = NEXT_CALL.into();
+        h.feed_as(
+            &child,
+            AgentEvent::PermissionRequest(Box::new(request)),
+            Duration::ZERO,
+        );
+
+        let asked = h
+            .sent()
+            .into_iter()
+            .find(|frame| frame["method"] == REQUEST_PERMISSION_METHOD)
+            .unwrap();
+        if !delegator_ended {
+            assert_eq!(
+                spawned["params"]["parentSessionId"],
+                asked["params"]["sessionId"]
+            );
+            assert_eq!(
+                spawned["params"]["parentToolCallId"],
+                asked["params"]["toolCall"]["toolCallId"]
+            );
+        }
+        (
+            asked["params"]["sessionId"].as_str().unwrap().to_owned(),
+            asked["params"]["toolCall"]["toolCallId"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        )
+    }
+
+    const STARTED_AT: u64 = 1_700_000_000;
+
+    /// A child announced after it started, as to a connection that opened its session later or
+    /// after a restart, says when it started rather than when it was announced.
+    #[test]
+    fn sessions_announce_when_the_task_started() {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().into());
+        let mut stored = StoredSession::new(MODEL, WORKDIR);
+        stored.save(&storage).unwrap();
+        let background = smol::block_on(BackgroundTasks::spawn(storage, stored.id)).unwrap();
+        background.insert_record_for_test(TaskRecord {
+            payload: JobPayload::Agent,
+            owner: JobOwner::Main,
+            created_at: STARTED_AT,
+            updated_at: STARTED_AT,
+            sequence: 0,
+            task_id: SUBAGENT.into(),
+            invocation_id: INVOCATION.into(),
+            root_call_id: DELEGATING_CALL.into(),
+            generation: background.generation(),
+            state: RUNNING.into(),
+            background: true,
+            receipt_accepted: true,
+            mode: SHELL_MODE.into(),
+            request: json!({ "call_id": DELEGATING_CALL }),
+            outcome: None,
+            output_ref: None,
+            spec: Value::Null,
+            events: Vec::new(),
+        });
+        let mut h = Harness::new(ChildTier::Sessions);
+        h.work.replace_background(Some(background.clone()));
+
+        h.feed(progress(0), Duration::ZERO);
+
+        let frames = h.sent();
+        let spawned = frames
+            .iter()
+            .find(|frame| frame["method"] == SUBAGENT_SPAWNED)
+            .unwrap();
+        assert_eq!(spawned["params"]["startedAt"], STARTED_AT);
+        smol::block_on(background.shutdown()).unwrap();
     }
 
     #[test_case(false; "late_attach")]
@@ -2398,6 +2643,7 @@ mod tests {
 
     #[test_case(SUBAGENT_CANCEL, json!({"subagentId": SUBAGENT}), UNKNOWN_SUBAGENT ; "unknown_subagent")]
     #[test_case(TASK_KILL, json!({"taskId": TASK}), UNKNOWN_TASK ; "unknown_task")]
+    #[test_case(TASK_BACKGROUND, json!({"taskId": TASK}), UNKNOWN_TASK ; "unknown_task_to_background")]
     fn an_unknown_target_is_invalid_params(method: &str, mut params: Value, expected: &str) {
         let mut test = TestServer::with_session();
         params["sessionId"] = json!(test.sid);
@@ -2449,6 +2695,7 @@ mod tests {
     /// tasks; to any other the session is as unknown as one nobody runs.
     #[test_case(|sid| request(SUBAGENT_CANCEL, json!({"sessionId": sid, "subagentId": SUBAGENT})), 1 ; "subagent_cancel")]
     #[test_case(|sid| request(TASK_KILL, json!({"sessionId": sid, "taskId": TASK})), 1 ; "task_kill")]
+    #[test_case(|sid| request(TASK_BACKGROUND, json!({"sessionId": sid, "taskId": TASK})), 1 ; "task_background")]
     #[test_case(|sid| json!({"jsonrpc": JSONRPC_VERSION, "method": SESSION_CANCEL, "params": {"sessionId": child_session_id(sid, SUBAGENT)}}), 0 ; "child_session_cancel")]
     fn a_connection_not_attached_stops_no_child_work(
         stop: fn(&SessionId) -> Value,
@@ -2477,6 +2724,7 @@ mod tests {
 
     #[test_case(SUBAGENT_CANCEL ; "subagent_cancel")]
     #[test_case(TASK_KILL ; "task_kill")]
+    #[test_case(TASK_BACKGROUND ; "task_background")]
     fn a_missing_target_is_invalid_params(method: &str) {
         let mut test = TestServer::with_session();
         let params = json!({"sessionId": test.sid});
@@ -2520,6 +2768,55 @@ mod tests {
             }
             (stop, expected) => panic!("{stop:?} is not {expected:?}"),
         }
+    }
+
+    fn agent_card(state: &str, background: bool) -> TaskCard {
+        TaskCard {
+            kind: JobKind::Agent,
+            background,
+            ..shell_card(state, None)
+        }
+    }
+
+    /// A running agent task goes ahead and answers as the runtime then shows it; an ended one
+    /// answers how it ended; a shell is refused, and a task the session never ran is unknown.
+    #[test_case(Some(agent_card(RUNNING, false)), Ok(None) ; "running_agent_goes_ahead")]
+    #[test_case(Some(agent_card(RUNNING, true)), Ok(None) ; "agent_started_in_the_background_goes_ahead")]
+    #[test_case(Some(agent_card(SUCCEEDED, false)), Ok(Some(BackgroundOutcome::NotRunning { status: SUCCEEDED.into() })) ; "ended_agent_is_not_running")]
+    #[test_case(Some(shell_card(RUNNING, None)), Err(NOT_AN_AGENT) ; "shell_is_refused")]
+    #[test_case(None, Err(UNKNOWN_TASK) ; "unseen_task_is_unknown")]
+    #[test_case(Some(agent_card(CANCELLING_STATE, false)), Ok(Some(BackgroundOutcome::Cancelling)) ; "cancelling_agent_says_so")]
+    fn a_background_follows_the_agent_card(
+        card: Option<TaskCard>,
+        expected: Result<Option<BackgroundOutcome>, &str>,
+    ) {
+        match (agent_background(card, TASK), expected) {
+            (Ok(outcome), Ok(expected)) => assert_eq!(outcome, expected),
+            (Err(error), Err(expected)) => assert!(error.message.starts_with(expected)),
+            (outcome, expected) => panic!("{outcome:?} is not {expected:?}"),
+        }
+    }
+
+    #[test_case(agent_card(RUNNING, true), BackgroundOutcome::Backgrounded ; "moved")]
+    #[test_case(agent_card(RUNNING, false), BackgroundOutcome::NotRunning { status: RUNNING.into() } ; "left_in_its_turn")]
+    #[test_case(agent_card(FAILED_STATE, true), BackgroundOutcome::NotRunning { status: FAILED_STATE.into() } ; "ended_meanwhile")]
+    #[test_case(agent_card(CANCELLING_STATE, false), BackgroundOutcome::Cancelling ; "cancelled_meanwhile")]
+    fn a_background_answers_as_the_runtime_shows_the_task(
+        card: TaskCard,
+        expected: BackgroundOutcome,
+    ) {
+        assert_eq!(BackgroundOutcome::of(card), expected);
+    }
+
+    #[test_case(background::CLOSED, ErrorCode::InvalidRequest ; "closed_admission")]
+    #[test_case(background::TRANSITION, ErrorCode::InvalidRequest ; "workspace_transition")]
+    #[test_case(background::STALE_INVOCATION, ErrorCode::InvalidRequest ; "newer_run")]
+    #[test_case("disk full", ErrorCode::InternalError ; "anything_else")]
+    fn a_refused_promotion_answers_its_reason(error: &str, code: ErrorCode) {
+        let answer = promotion_refused(error);
+
+        assert_eq!(answer.code, code);
+        assert_eq!(answer.message, error);
     }
 
     #[test]

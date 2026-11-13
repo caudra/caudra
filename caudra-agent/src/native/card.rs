@@ -140,6 +140,8 @@ wire_struct!(WireToolAccounting from ToolAccounting {
     source: Option<String>,
     outcome: Option<ToolOutcome>,
     model_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    result_tokens: Option<u32>,
 });
 
 wire_struct!(WireToolOutputLimits from ToolOutputLimits {

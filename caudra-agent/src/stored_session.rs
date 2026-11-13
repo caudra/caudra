@@ -33,6 +33,8 @@ pub fn record_tool_call<'a>(event: &AgentEvent, session: impl FnOnce() -> &'a mu
         AgentEvent::ToolDone(done) => session().amend_tool_record(&done.id, |record| {
             record.duration_ms = done.timed_ms();
             record.outcome = Some(done.outcome());
+            record.annotation.clone_from(&done.annotation);
+            record.result_tokens = done.accounting.result_tokens;
         }),
         AgentEvent::ToolAdopted { id, revised } => {
             session().amend_tool_record(id, |record| record.adopt(*revised));
@@ -412,6 +414,8 @@ pub(crate) mod tests {
     const RECORDED_CALL: &str = "recorded-call";
     const RECORDED_TOOL: &str = "shell";
     const RECORDED_DURATION_MS: u64 = 42;
+    const RECORDED_ANNOTATION: &str = "2 files · ~9 tokens";
+    const RECORDED_TOKENS: u32 = 9;
     const STORED_CALL: &str = "stored-call";
     const REQUEST_TOKENS: u64 = 10;
     const REQUEST_COST: f64 = 0.5;
@@ -442,6 +446,15 @@ pub(crate) mod tests {
             done = done.with_failure(failure);
         }
         AgentEvent::ToolDone(Box::new(done))
+    }
+
+    fn call_annotated() -> AgentEvent {
+        let AgentEvent::ToolDone(mut done) = call_done(None) else {
+            unreachable!("call_done is a ToolDone");
+        };
+        done.annotation = Some(RECORDED_ANNOTATION.into());
+        done.accounting.result_tokens = Some(RECORDED_TOKENS);
+        AgentEvent::ToolDone(done)
     }
 
     fn call_abandoned(finished: bool) -> AgentEvent {
@@ -475,6 +488,15 @@ pub(crate) mod tests {
     }
 
     #[test_case(vec![call_started(false), call_done(None)], finished(ToolOutcome::Ok) ; "an_ordinary_call")]
+    #[test_case(
+        vec![call_started(false), call_annotated()],
+        ToolCallRecord {
+            annotation: Some(RECORDED_ANNOTATION.into()),
+            result_tokens: Some(RECORDED_TOKENS),
+            ..finished(ToolOutcome::Ok)
+        }
+        ; "a_call_whose_card_quoted_an_estimate"
+    )]
     #[test_case(
         vec![call_started(false), call_done(Some(ToolFailure::Cancelled))],
         finished(ToolOutcome::Cancelled)

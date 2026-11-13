@@ -1,5 +1,6 @@
 import { cut } from "@/chat/budget"
-import { turnUsage, type Turn } from "@/chat/turns"
+import type { CountFact } from "@/chat/count-details"
+import { turnUsage, type Turn, type UsageTotals } from "@/chat/turns"
 import type { Transcript } from "@/chat/types"
 
 /** What a turn's footer says, each part absent where nothing reported it. */
@@ -7,13 +8,15 @@ export interface TurnFacts {
   running: boolean
   model?: string
   thinking?: string
-  inputTokens?: number
-  outputTokens?: number
+  /** What the provider billed for the turn's requests. */
+  tokens?: BilledTokens
   costUsd?: number
   durationMs?: number
   /** When this page saw the turn start. */
   sentAt?: number
 }
+
+export type BilledTokens = Pick<UsageTotals, "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens">
 
 interface Writer {
   model?: string
@@ -57,7 +60,9 @@ export function turnFacts(transcript: Pick<Transcript, "turns" | "entities">, pr
   return {
     running: turn.state === "running",
     ...writerOf(turn, transcript.entities),
-    ...(usage.reports > 0 ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens } : {}),
+    ...(usage.reports > 0
+      ? { tokens: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cacheReadTokens: usage.cacheReadTokens, cacheWriteTokens: usage.cacheWriteTokens } }
+      : {}),
     ...(usage.priced > 0 ? { costUsd: usage.costUsd } : {}),
     ...(durationMs === null ? {} : { durationMs }),
     ...(startedAt !== null ? { sentAt: startedAt } : {}),
@@ -69,15 +74,39 @@ export function turnActionsLabel(prompt: string): string {
   return `${TURN_ACTIONS} · ${cut(prompt.replace(/\s+/g, " ").trim(), MENU_PROMPT_CHARS)}`
 }
 
+function sameTokens(one: BilledTokens | undefined, other: BilledTokens | undefined): boolean {
+  if (one === undefined || other === undefined) return one === other
+  return (
+    one.inputTokens === other.inputTokens &&
+    one.outputTokens === other.outputTokens &&
+    one.cacheReadTokens === other.cacheReadTokens &&
+    one.cacheWriteTokens === other.cacheWriteTokens
+  )
+}
+
 export function sameFacts(one: TurnFacts | null, other: TurnFacts | null): boolean {
   if (one === null || other === null) return one === other
   const keys = Object.keys(one) as (keyof TurnFacts)[]
-  return keys.length === Object.keys(other).length && keys.every((key) => one[key] === other[key])
+  return keys.length === Object.keys(other).length && keys.every((key) => (key === "tokens" ? sameTokens(one.tokens, other.tokens) : one[key] === other[key]))
 }
 
-/** A token count at a glance: `820`, `12.4K`, `1.2M`. */
+export const BILLED_TOKENS = "Billed tokens for this turn"
+export const BILLED_LABELS = { input: "Input", cacheRead: "Cache read", cacheWrite: "Cache write", output: "Output", cost: "Cost" }
+
+/** The exact counts behind a turn's tokens, as the provider reported them. */
+export function billedFacts(tokens: BilledTokens, costUsd: number | undefined): CountFact[] {
+  return [
+    { label: BILLED_LABELS.input, value: tokens.inputTokens.toLocaleString() },
+    { label: BILLED_LABELS.cacheRead, value: tokens.cacheReadTokens.toLocaleString() },
+    { label: BILLED_LABELS.cacheWrite, value: tokens.cacheWriteTokens.toLocaleString() },
+    { label: BILLED_LABELS.output, value: tokens.outputTokens.toLocaleString() },
+    ...(costUsd === undefined ? [] : [{ label: BILLED_LABELS.cost, value: formatCost(costUsd) }]),
+  ]
+}
+
+/** A token count at a glance, with the TUI's unit letters: `820`, `12.4k`, `1.2m`. */
 export function formatTokens(count: number): string {
-  return COMPACT.format(count)
+  return COMPACT.format(count).toLowerCase()
 }
 
 /** A price at a glance, which never rounds a real charge down to nothing. */

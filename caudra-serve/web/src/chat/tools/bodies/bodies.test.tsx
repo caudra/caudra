@@ -16,7 +16,7 @@ import { ExitInHeader, LiveOutput, MAX_NESTING, PAGE_ENTRIES } from "@/chat/tool
 import { FallbackBody, OutputBody, TOO_DEEP } from "@/chat/tools/bodies/output"
 import { bodyOf } from "@/chat/tools/bodies/registry"
 import { MAX_MARKED_LINE, MAX_MARKED_LINES, MAX_MARKS_PER_LINE } from "@/chat/tools/bodies/search"
-import { cutLine, OUTPUT_LIMIT, SHOW_FILTERED, SHOW_RAW, STDERR } from "@/chat/tools/bodies/shell"
+import { cutLine, filteredLine, OUTPUT_LIMIT, OUTPUT_REDUCTION, REDUCTION_LABELS, SHOW_FILTERED, SHOW_RAW, STDERR } from "@/chat/tools/bodies/shell"
 import { toolEntry } from "@/chat/tools/registry"
 import { ToolRow } from "@/chat/tools/row"
 import { ServicesContext, TranscriptContext } from "@/chat/transcript"
@@ -134,6 +134,26 @@ describe("bodies", () => {
     expect(lines.length).toBeGreaterThan(MAX_MARKED_LINES)
     expect(lines[0].querySelectorAll("mark")).toHaveLength(MAX_MARKS_PER_LINE)
     expect(lines.filter((element) => element.querySelector("mark"))).toHaveLength(MAX_MARKED_LINES)
+  })
+
+  test("a filtered shell's saving names its exact sizes and filters on request, apart from billed tokens", async () => {
+    const container = body("shell")
+
+    await act(async () => container.querySelector<HTMLElement>('[data-testid="shell-reduction"]')!.click())
+    const details = document.querySelector('[data-testid="shell-reduction-details"]')
+
+    expect(details?.querySelector("p")?.textContent).toBe(OUTPUT_REDUCTION)
+    expect([...details!.querySelectorAll("dt, dd")].map((cell) => cell.textContent)).toEqual([REDUCTION_LABELS.printed, "2,144", REDUCTION_LABELS.read, "536", REDUCTION_LABELS.filters, "cargo"])
+  })
+
+  test.each([
+    [2144, 536, "75%"],
+    [3, 2, "33%"],
+    [98_765_432_109, 1, "99%"],
+    [100, 0, "100%"],
+    [0, 0, "0%"],
+  ])("a shell filtered from %d bytes to %d reads %s smaller", (unfiltered, filtered, saved) => {
+    expect(filteredLine({ stages: [], unfiltered_utf8_bytes: unfiltered, filtered_utf8_bytes: filtered })).toBe(`Filtered · ${saved} smaller`)
   })
 
   test("a filtered shell shows what the model read, the saving, and the raw stdout and stderr apart on request", () => {
@@ -261,6 +281,19 @@ describe("bodies", () => {
 
     expect(container.querySelector(".tool-change")?.getAttribute("data-state")).toBe("proposed")
     expect(container.querySelector('[data-kind="added"]')?.textContent).toBe("+export const answer = 42")
+  })
+
+  test.each<[string, string, string]>([
+    ["whose summary is a patch counts the lines it adds and removes", "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-old\n+new", "src/main.rs+1−1"],
+    ["whose summary has no hunk shows no counts rather than nothing changed", "1 replacement", "src/main.rs"],
+  ])("a written diff %s", (_name, summary, roster) => {
+    const container = mount(
+      <ServicesContext value={{ editDiff: async () => null }}>
+        <OutputBody output={{ Diff: { path: "src/main.rs", before: "old\n", after: "new\n", summary } }} scope={`counts-${roster}`} />
+      </ServicesContext>
+    )
+
+    expect(container.querySelector(".tool-change-roster")?.textContent).toBe(roster)
   })
 
   test("an MCP result reads its text as markdown, links its resources and shows structured content as a tree", () => {

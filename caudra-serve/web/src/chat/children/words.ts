@@ -6,6 +6,7 @@ export const CHILD_STATES: Record<SubagentState, string> = { working: "Running",
 export const NEEDS_ANSWER = "Needs your answer"
 export const STOPPING = "Stopping"
 export const GUIDANCE_QUEUED = "Guidance queued"
+export const IN_BACKGROUND = "In background"
 export const BLOCKED = "Blocked"
 export const DELEGATING = "Delegating"
 export const DELEGATED = "Delegated"
@@ -21,7 +22,26 @@ export const STOP_CHILD = "Stop subagent"
 export const STOPPING_CHILD = "Stopping…"
 export const TASK_CONTROLS = "More controls"
 export const STOP_FAILED = "Could not stop this subagent."
+export const BACKGROUND_CHILD = "Move to background"
+export const BACKGROUNDING_CHILD = "Moving…"
+export const BACKGROUND_FAILED = "Could not move this subagent to the background."
+export const BACKGROUND_WHILE_STOPPING = "This subagent is stopping, so it stays with its turn."
 export const NOT_SAVED_TEXT = "Caudra did not save this conversation."
+
+/** What a move to the background that found the child ended says, with the word its card's head ends on. */
+export function notRunningText(ended: string): string {
+  return `This subagent has already ended: ${ended}.`
+}
+
+/** Who asked, where one of several children `label` started may have. */
+export function subagentOf(label: string): string {
+  return `a subagent of ${label}`
+}
+
+/** Who asked, where `label` or one of several children it started may have. */
+export function itOrSubagentOf(label: string): string {
+  return `${label} or a subagent of it`
+}
 
 export function earlierSteps(count: number): string {
   return count === 1 ? "1 earlier step" : `${count} earlier steps`

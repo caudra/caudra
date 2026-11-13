@@ -6,9 +6,10 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { HOLD_PROMPT, HOLD_STATUS } from "./model"
-import { ABANDONED_FINISHED, ARGUMENTS_CHANGED, EARLY_NOTE, PROVENANCE_LABELS, STATE_LABELS } from "../src/chat/tools/model"
+import { ABANDONED_FINISHED, ARGUMENTS_CHANGED, EARLY_NOTE, PROVENANCE_LABELS, RESULT_NOT_BILLED, RESULT_TOKENS, STATE_LABELS } from "../src/chat/tools/model"
 import { ABANDON_REASONS, ABANDONED_EFFECTS, ADOPTED_NOTE, REVISED_NOTE } from "../src/chat/tools/provenance"
 import { ALL_ABANDONED } from "../src/chat/tools/summary"
+import { BILLED_LABELS, BILLED_TOKENS } from "../src/chat/turn/facts"
 
 /** The recorded wire of one early turn, as `caudra-acp` sent it to a structured client: live, then on reload. */
 const RECORDED = new URL("./fixtures/early/", import.meta.url)
@@ -37,8 +38,27 @@ const SHOTS = "early"
 const LONG_COMMAND = `cargo nextest run --workspace --all-features --no-fail-fast -E 'test(/early_execution/) | test(/reload_parity/)' ${"--retries 0 ".repeat(6)}`.trim()
 const SHELL_OUTPUT = JSON.parse(readFileSync(new URL("../src/chat/fixtures/structured/Shell.json", import.meta.url), "utf8")).output.Shell
 const EXITED = { Shell: { ...SHELL_OUTPUT, exit_code: 1, stdout: "", stderr: "error: 1 test failed\n" } }
+const FILTERED = JSON.parse(readFileSync(new URL("../src/chat/fixtures/structured/body-shell.json", import.meta.url), "utf8")).output
+const FILTERED_COMMAND = "cargo test --lib"
+/** A reduction at the edges: sizes past a gigabyte, and filter names too long for the details' width. */
+const WORST_FILTERED = { Shell: { ...FILTERED.Shell, filter: { stages: ["cargo", "a-filter-name-with-no-room-to-break-anywhere-at-all", ...Array.from({ length: 8 }, (_, index) => `stage${index}`)], unfiltered_utf8_bytes: 98_765_432_109, filtered_utf8_bytes: 1 } } }
+const WORST_FILTERED_COMMAND = "cargo test --doc"
+const ESTIMATED_COMMAND = "cat CHANGELOG.md"
+const ESTIMATED_TOKENS = 2_134
+const ESTIMATE = "~2.1k tokens"
+const EXACT_ESTIMATE = "~2,134 tokens"
+const ESTIMATED_ANNOTATION = "209 lines · ~2.1k tokens"
+const ESTIMATED_HOLDS = "209 lines"
+const SHORT_ESTIMATED_COMMAND = "true"
+const SHORT_ESTIMATED_TOKENS = 9
+const SHORT_ESTIMATE = "~9 tokens"
+/** How far inside the toggle's edge a tap lands, beside the count next to it. */
+const BESIDE_PX = 2
 /** How much narrower than its own text a state word may measure and still show all of it. */
 const SUBPIXEL = 0.5
+/** How far apart the middles of two facts on one footer line may sit, for subpixel rounding. */
+const LINE_SLACK_PX = 1
+const MIN_TOUCH_TARGET = 44
 const EXITED_WORD = "Exit 1"
 /** State words a phone line always shows whole. */
 const SHORT_STATE_WORDS: ReadonlySet<string> = new Set([PROVENANCE_LABELS.abandoned, EXITED_WORD])
@@ -131,7 +151,7 @@ async function stop(page: Page) {
   await page.getByTestId("stop").click()
 }
 
-test("an early call shows its chip, then reads as adopted, revised or abandoned, and a reload shows the same rows with the turn's cost", async ({ page }) => {
+test("an early call shows its chip, then reads as adopted, revised or abandoned, and a reload shows the same rows with the turn's cost", async ({ page }, info) => {
   await start(page)
 
   await heard(page, lines(1, FIRST_EARLY_START))
@@ -171,6 +191,20 @@ test("an early call shows its chip, then reads as adopted, revised or abandoned,
   await page.reload()
   const footer = page.getByTestId("turn-usage").filter({ hasText: REPLAYED_COST })
   await expect(footer).toContainText(REPLAYED_TOKENS)
+  const [tokens, cost] = await Promise.all([footer.getByTestId("turn-tokens"), footer.getByText(REPLAYED_COST, { exact: true })].map(textMiddle))
+  expect(Math.abs(tokens - cost)).toBeLessThanOrEqual(LINE_SLACK_PX)
+  if (info.project.use.hasTouch === true) expect(await touchReach(footer.getByTestId("turn-tokens"))).toEqual({ width: true, height: true, pressable: true })
+  const count = footer.getByTestId("turn-tokens")
+  const billed = page.getByTestId("turn-tokens-details")
+  await count.click()
+  await expect(billed).toContainText(BILLED_TOKENS)
+  await expect(billed.locator("dt")).toHaveText([BILLED_LABELS.input, BILLED_LABELS.cacheRead, BILLED_LABELS.cacheWrite, BILLED_LABELS.output, BILLED_LABELS.cost])
+  await count.click()
+  await expect(billed).toHaveCount(0)
+  await count.click()
+  await expect(billed).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(billed).toHaveCount(0)
   const revisedInFold = callRow(page, "cargo test")
   await expect(revisedInFold.locator(".tool-qualifier")).toHaveText(ARGUMENTS_CHANGED)
   await opened(page.getByTestId("work-group").filter({ has: revisedInFold }))
@@ -182,6 +216,32 @@ test("an early call shows its chip, then reads as adopted, revised or abandoned,
   await expect(page.getByText(REPLAYED_PROMPT, { exact: true })).toBeVisible()
   await stop(page)
 })
+
+/** Whether a count's touch target, drawn by its `::after`, reaches a full
+ * touch target each way, and a press that far from its middle lands on it. */
+function touchReach(count: Locator): Promise<{ width: boolean; height: boolean; pressable: boolean }> {
+  return count.evaluate((node, target) => {
+    const reach = getComputedStyle(node, "::after")
+    const box = node.getBoundingClientRect()
+    const [x, y, half] = [box.left + box.width / 2, box.top + box.height / 2, target / 2 - 1]
+    const presses = [[x, y - half], [x, y + half], [x - half, y], [x + half, y]]
+    return {
+      width: parseFloat(reach.width) >= target,
+      height: parseFloat(reach.height) >= target,
+      pressable: presses.every(([pressX, pressY]) => node.contains(document.elementFromPoint(pressX, pressY))),
+    }
+  }, MIN_TOUCH_TARGET)
+}
+
+/** Where the middle of `element`'s text sits down the page, whatever box holds it. */
+function textMiddle(element: Locator): Promise<number> {
+  return element.evaluate((node) => {
+    const range = document.createRange()
+    range.selectNodeContents(node)
+    const box = range.getBoundingClientRect()
+    return box.y + box.height / 2
+  })
+}
 
 /** Closes a row or a work group, so a shot shows it as it rests. */
 async function closed(row: Locator) {
@@ -318,7 +378,8 @@ test("early rows, for a person to look at", async ({ page }, info) => {
   await closed(kept)
   const mixed = page.getByTestId("work-group").filter({ has: kept })
   await closed(mixed)
-  await expect(mixed.getByTestId("tool-card")).toHaveCount(1)
+  await expect(mixed.getByTestId("tool-card")).toHaveCount(2)
+  await expect(mixed.locator(".tool-target", { hasText: "cargo build" })).toHaveCount(0)
   await expect(mixed.locator(".tool-header").first().locator(".tool-state")).toHaveAttribute("aria-label", STATE_LABELS.succeeded)
   await shoot("08-folded-group", mixed)
 
@@ -375,6 +436,79 @@ test("early rows, for a person to look at", async ({ page }, info) => {
   await expect(stoppedRow.getByTestId("tool-provenance")).not.toContainText(ABANDON_REASONS.stream_reset)
   await shoot("11-stopped-then-abandoned-open", stoppedRow)
 
+  const filtered = "shots-filtered"
+  await heard(page, [
+    reply("shots-filtered", "A run the server filtered for the model."),
+    said(filtered, null, { stage: "drafting" }, FILTERED_COMMAND),
+    said(filtered, "in_progress", { stage: null }),
+    said(filtered, "completed", { durationMs: 8100, output: FILTERED }),
+  ])
+  const filteredRow = await opened(callRow(page, FILTERED_COMMAND))
+  if (info.project.use.hasTouch === true) expect(await touchReach(filteredRow.getByTestId("shell-reduction"))).toEqual({ width: true, height: true, pressable: true })
+  await filteredRow.getByTestId("shell-reduction").click()
+  await expect(page.getByTestId("shell-reduction-details")).toBeVisible()
+  await shoot("11b-filtered-shell", filteredRow)
+  await page.keyboard.press("Escape")
+
+  const worst = "shots-filtered-worst"
+  await heard(page, [
+    said(worst, null, { stage: "drafting" }, WORST_FILTERED_COMMAND),
+    said(worst, "in_progress", { stage: null }),
+    said(worst, "completed", { durationMs: 8100, output: WORST_FILTERED }),
+  ])
+  const worstRow = await opened(callRow(page, WORST_FILTERED_COMMAND))
+  await worstRow.getByTestId("shell-reduction").click()
+  const worstDetails = page.getByTestId("shell-reduction-details")
+  await expect(worstDetails).toBeVisible()
+  const [details, screen] = [(await worstDetails.boundingBox())!, page.viewportSize()!]
+  expect(details.x).toBeGreaterThanOrEqual(0)
+  expect(details.x + details.width).toBeLessThanOrEqual(screen.width)
+  expect(await worstDetails.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
+  await shoot("11c-filtered-shell-worst", worstRow)
+  await page.keyboard.press("Escape")
+
+  const sized = "shots-estimate"
+  await heard(page, [
+    said(sized, null, { stage: "drafting" }, ESTIMATED_COMMAND),
+    said(sized, "in_progress", { stage: null }),
+    said(sized, "completed", { durationMs: 900, annotation: ESTIMATED_ANNOTATION, resultTokens: ESTIMATED_TOKENS }),
+  ])
+  const sizedRow = callRow(page, ESTIMATED_COMMAND)
+  const estimate = sizedRow.getByTestId("result-tokens")
+  await expect(estimate).toHaveText(ESTIMATE)
+  await expect(sizedRow.locator(".tool-annotation")).toHaveText(ESTIMATED_HOLDS)
+  if (info.project.use.hasTouch === true) expect(await touchReach(estimate)).toEqual({ width: true, height: true, pressable: true })
+  await estimate.click()
+  const estimateDetails = page.getByTestId("result-tokens-details")
+  await expect(estimateDetails).toContainText(RESULT_TOKENS)
+  await expect(estimateDetails.locator("dd")).toHaveText([EXACT_ESTIMATE, RESULT_NOT_BILLED])
+  await shoot("16-result-estimate", sizedRow)
+  await estimate.click()
+  await expect(estimateDetails).toHaveCount(0)
+  if (info.project.use.hasTouch === true) {
+    const short = "shots-short-estimate"
+    await heard(page, [
+      said(short, null, { stage: "drafting" }, SHORT_ESTIMATED_COMMAND),
+      said(short, "in_progress", { stage: null }),
+      said(short, "completed", { durationMs: 300, annotation: SHORT_ESTIMATE, resultTokens: SHORT_ESTIMATED_TOKENS }),
+    ])
+    const shortRow = callRow(page, SHORT_ESTIMATED_COMMAND)
+    const shortCount = shortRow.getByTestId("result-tokens")
+    const toggle = shortRow.locator(".tool-header > .tool-toggle")
+    await expect(shortCount).toHaveText(SHORT_ESTIMATE)
+    const expanded = (await toggle.getAttribute("aria-expanded"))!
+    const [toggleBox, countBox] = [(await toggle.boundingBox())!, (await shortCount.boundingBox())!]
+    expect(toggleBox.x + toggleBox.width).toBeLessThanOrEqual(countBox.x + LINE_SLACK_PX)
+    await page.touchscreen.tap(toggleBox.x + toggleBox.width - BESIDE_PX, countBox.y + countBox.height / 2)
+    await expect(toggle).not.toHaveAttribute("aria-expanded", expanded)
+    await expect(estimateDetails).toHaveCount(0)
+    await shortCount.tap()
+    await expect(estimateDetails).toBeVisible()
+    await shoot("17-short-estimate", shortRow)
+    await shortCount.tap()
+    await expect(estimateDetails).toHaveCount(0)
+  }
+
   const batch = page.locator('[data-testid="tool-card"][data-tool="batch"]')
   await heard(page, [reply("shots-batch", "Now a batch."), ...BATCH.slice(0, BATCH_STARTED)])
   await opened(batch)
@@ -395,7 +529,21 @@ test("early rows, for a person to look at", async ({ page }, info) => {
   await page.reload()
   const footer = page.getByTestId("turn-usage").filter({ hasText: REPLAYED_COST })
   await expect(footer).toBeVisible()
+  const wraps = await footer.locator(".turn-facts").evaluate((facts) => {
+    const left = facts.getBoundingClientRect().left
+    const spans = [...facts.children].map((span) => span.getBoundingClientRect())
+    return {
+      clipped: getComputedStyle(facts).clipPath !== "none",
+      starts: spans.filter((span, index) => index > 0 && span.top > spans[index - 1].top).map((span) => span.left - left),
+    }
+  })
+  expect(wraps.clipped).toBe(true)
+  if (!wide) expect(wraps.starts.length).toBeGreaterThan(0)
+  for (const start of wraps.starts) expect(Math.abs(start)).toBeLessThanOrEqual(LINE_SLACK_PX)
   await shoot("14-reloaded-footer", footer)
+  await footer.getByTestId("turn-tokens").click()
+  await expect(page.getByTestId("turn-tokens-details")).toBeVisible()
+  await shoot("15-billed-tokens", footer)
   await stop(page)
 })
 

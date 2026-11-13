@@ -4,11 +4,12 @@
 .timeline-row {
   overflow-anchor: none;
 }
-.timeline-row button {
+/* A count in a line of text keeps the line's height. */
+.timeline-row button:not(.count-details) {
   min-height: 32px;
 }
 @media (pointer: coarse) {
-  .timeline-row button,
+  .timeline-row button:not(.count-details),
   .timeline-row summary,
   .timeline-find button {
     min-height: 44px;

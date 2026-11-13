@@ -4,7 +4,7 @@ import { DEVICE_TOKEN } from "@/store/shell"
 import type { ChangedFile } from "../schema"
 import { integrationBinarySource } from "./binary-source"
 
-const REQUEST = { host: "github.com", repo: "octo/hello", number: 7 }
+const REQUEST = { host: "forge.example.test", repo: "team/project", number: 7 }
 const FILE: ChangedFile = { path: "assets/logo.png", previous_path: null, status: "modified", additions: 0, deletions: 0, binary: true, revision: "head" }
 const REVISIONS = { path: FILE.path, old: null, new: null, old_size: 4, new_size: 8, binary: true, too_large: false }
 const TICKET = "/remote-media/revision.seal"

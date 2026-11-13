@@ -5,6 +5,7 @@ import { caudraMeta } from "@/acp/meta"
 import { AskCard, type Answer } from "@/chat/ask-card"
 import { ASKED_BY, askedBy, chosen, firstControl, onAttend } from "@/chat/attention"
 import { splitChildSession } from "@/chat/children/session"
+import { askerName } from "@/chat/children/standing"
 import { OPEN_CONVERSATION } from "@/chat/children/words"
 import { toolKey } from "@/chat/draft"
 import type { Ask, RequestId, Subagent, Transcript } from "@/chat/types"
@@ -21,9 +22,10 @@ export function askPosition(index: number, total: number): string {
   return `${index + 1} of ${total}`
 }
 
-/** The subagent behind an ask: the child whose session asked it, the one a
- * question names, or the one the call a permission is about names, on the
- * page or in the ask's own copy of the call. */
+/** The subagent whose conversation shows an ask: the child whose session
+ * asked it, the one a question names, or the one the call a permission is
+ * about names, on the page or in the ask's own copy of the call. A nested
+ * child's ask at the call that started it shows in its delegator's. */
 function askingChild(ask: Ask, items: Transcript["entities"]): string | null {
   if (ask.childSessionId !== undefined) return splitChildSession(ask.childSessionId)?.subagentId ?? null
   if (ask.kind === "question") return ask.subagentId
@@ -78,7 +80,7 @@ export function AttentionSeat({
   if (asks.length === 0) return null
   const ask = asks[index]
   const child = askingChild(ask, items)
-  const asker = child === null ? null : (subagents.find((subagent) => subagent.id === child)?.label ?? null)
+  const asker = askerName(subagents, ask) ?? (child === null ? null : (subagents.find((subagent) => subagent.id === child)?.label ?? null))
   const conversation = child !== null && child !== shownChild && subagents.some((subagent) => subagent.id === child && subagent.childSessionId !== undefined)
   const Icon = ask.kind === "permission" ? HandIcon : MessageCircleQuestionIcon
   const step = (by: number) => setPicked(asks[(index + by + asks.length) % asks.length].requestId)
@@ -106,17 +108,17 @@ export function AttentionSeat({
           </span>
         )}
         {conversation && openChild && (
-          <Button type="button" variant="link" size="xs" className="attention-open" onClick={() => openChild(child!)}>
+          <Button type="button" variant="link" size="xs" className="attention-open pointer-coarse:min-h-11" onClick={() => openChild(child!)}>
             {OPEN_CONVERSATION}
           </Button>
         )}
         {asks.length > 1 && (
           <span className="attention-steps">
-            <Button type="button" variant="ghost" size="icon-xs" aria-label={PREVIOUS_ASK} onClick={() => step(-1)}>
+            <Button type="button" variant="ghost" size="icon-xs" className="pointer-coarse:size-11" aria-label={PREVIOUS_ASK} onClick={() => step(-1)}>
               <ChevronLeftIcon />
             </Button>
             <span data-testid="ask-position">{askPosition(index, asks.length)}</span>
-            <Button type="button" variant="ghost" size="icon-xs" aria-label={NEXT_ASK} onClick={() => step(1)}>
+            <Button type="button" variant="ghost" size="icon-xs" className="pointer-coarse:size-11" aria-label={NEXT_ASK} onClick={() => step(1)}>
               <ChevronRightIcon />
             </Button>
           </span>

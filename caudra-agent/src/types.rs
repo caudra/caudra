@@ -761,9 +761,9 @@ impl TextOutput {
 
     /// Keyed on the stored state rather than the tool name, so a reopened
     /// session sizes the card the same way the live run did.
-    fn size_label(&self, scale: TokenScale) -> String {
+    fn size_label(&self, scale: TokenScale) -> Annotation {
         if let Some(summary) = self.summary() {
-            return summary.to_owned();
+            return summary.to_owned().into();
         }
         let kind = self
             .state
@@ -771,12 +771,20 @@ impl TextOutput {
             .and_then(|state| state.get(STATE_KIND_FIELD))
             .and_then(serde_json::Value::as_str);
         match kind {
-            Some(TOOL_OUTPUT_TOOL_NAME) => format!(
-                "{}{CARD_ANNOTATION_SEPARATOR}{} {TOOL_OUTPUT_LOADED}",
-                counted(self.text.lines().count(), LINE_NOUN),
-                scale.label(&self.text)
-            ),
-            Some(kind) if TOKEN_SIZED_KINDS.contains(&kind) => scale.label(&self.text),
+            Some(TOOL_OUTPUT_TOOL_NAME) => {
+                let tokens = scale.count(&self.text);
+                Annotation {
+                    text: format!(
+                        "{}{CARD_ANNOTATION_SEPARATOR}{} {TOOL_OUTPUT_LOADED}",
+                        counted(self.text.lines().count(), LINE_NOUN),
+                        token_label(tokens)
+                    ),
+                    tokens: Some(tokens),
+                }
+            }
+            Some(kind) if TOKEN_SIZED_KINDS.contains(&kind) => {
+                Annotation::estimate(scale.count(&self.text))
+            }
             _ => with_context_tokens(
                 counted(self.text.lines().count(), LINE_NOUN),
                 &self.text,
@@ -786,19 +794,51 @@ impl TextOutput {
     }
 }
 
+/// A card's annotation and the token estimate its text quotes, made together
+/// so a client reading the number reads the one the text shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Annotation {
+    pub text: String,
+    pub tokens: Option<u32>,
+}
+
+impl Annotation {
+    /// `~N tokens` alone.
+    fn estimate(tokens: u32) -> Self {
+        Self {
+            text: token_label(tokens),
+            tokens: Some(tokens),
+        }
+    }
+
+    /// `label · ~N tokens`, or the label alone when there is no estimate.
+    fn joined(label: String, tokens: Option<u32>) -> Self {
+        match tokens {
+            Some(tokens) => Self {
+                text: format!("{label}{CARD_ANNOTATION_SEPARATOR}{}", token_label(tokens)),
+                tokens: Some(tokens),
+            },
+            None => label.into(),
+        }
+    }
+}
+
+impl From<String> for Annotation {
+    fn from(text: String) -> Self {
+        Self { text, tokens: None }
+    }
+}
+
 /// About how many tokens the model reads in `model_text`, or `None` when it
 /// reads nothing there.
-fn context_tokens(model_text: &str, scale: TokenScale) -> Option<String> {
-    (!model_text.trim().is_empty()).then(|| scale.label(model_text))
+fn context_tokens(model_text: &str, scale: TokenScale) -> Option<u32> {
+    (!model_text.trim().is_empty()).then(|| scale.count(model_text))
 }
 
 /// `label · ~N tokens`: what a result holds, then about what it costs the
 /// context. A label for text the model reads nothing of stands alone.
-pub fn with_context_tokens(label: String, model_text: &str, scale: TokenScale) -> String {
-    match context_tokens(model_text, scale) {
-        Some(tokens) => format!("{label}{CARD_ANNOTATION_SEPARATOR}{tokens}"),
-        None => label,
-    }
+pub fn with_context_tokens(label: String, model_text: &str, scale: TokenScale) -> Annotation {
+    Annotation::joined(label, context_tokens(model_text, scale))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1756,7 +1796,7 @@ impl SkillOutput {
     /// Lines are counted over the instructions alone: the location says where
     /// they came from and is not a line of them. Tokens are counted over what
     /// the model reads, since that is what the skill costs the context.
-    fn annotation(&self, scale: TokenScale) -> String {
+    fn annotation(&self, scale: TokenScale) -> Annotation {
         with_context_tokens(
             counted(self.body.lines().count(), LINE_NOUN),
             &self.model_text(),
@@ -2386,6 +2426,11 @@ impl ToolOutput {
     /// The UI uses it on tool completion, and `caudra.agent.call_tool` falls
     /// back to it when the tool's reply has no annotation of its own.
     pub fn annotation(&self, scale: TokenScale) -> Option<String> {
+        self.annotated(scale).map(|annotation| annotation.text)
+    }
+
+    /// [`Self::annotation`] with the token estimate its text quotes.
+    pub fn annotated(&self, scale: TokenScale) -> Option<Annotation> {
         match self {
             Self::ReadCode {
                 start_line,
@@ -2408,22 +2453,25 @@ impl ToolOutput {
                     format!("lines {start_line}–{end} of {total_lines}")
                 };
                 Some(match shown {
-                    0 => label,
+                    0 => label.into(),
                     _ => with_context_tokens(label, &self.as_display_text(), scale),
                 })
             }
             Self::WriteCode {
                 byte_count, lines, ..
-            } => Some(written_size(*byte_count, lines)),
+            } => Some(written_size(*byte_count, lines).into()),
             Self::SavedImage {
                 generated: Some(generated),
                 ..
-            } => Some(generated.header()),
-            Self::Diff { before, after, .. } => Some(crate::diff::stat(before, after)),
-            Self::Patch { files, .. } => Some(crate::diff::format_stat(
-                files.iter().map(|f| f.additions).sum(),
-                files.iter().map(|f| f.deletions).sum(),
-            )),
+            } => Some(generated.header().into()),
+            Self::Diff { before, after, .. } => Some(crate::diff::stat(before, after).into()),
+            Self::Patch { files, .. } => Some(
+                crate::diff::format_stat(
+                    files.iter().map(|f| f.additions).sum(),
+                    files.iter().map(|f| f.deletions).sum(),
+                )
+                .into(),
+            ),
             Self::GrepResult { entries, capped } => {
                 let matches: usize = entries.iter().map(|e| e.match_count()).sum();
                 let mut found = tally(matches, MATCH_NOUN, MATCHES_NOUN);
@@ -2461,8 +2509,8 @@ impl ToolOutput {
                 };
                 Some(with_context_tokens(label, &self.as_display_text(), scale))
             }
-            Self::Memory(output) => Some(output.annotation()),
-            Self::Peers(output) => Some(output.annotation()),
+            Self::Memory(output) => Some(output.annotation().into()),
+            Self::Peers(output) => Some(output.annotation().into()),
             Self::Skill(skill) => Some(skill.annotation(scale)),
             Self::Shell(output) => {
                 let label = if output.timed_out {
@@ -2487,9 +2535,10 @@ impl ToolOutput {
                 text.strip_prefix("[image: ")
                     .and_then(|t| t.strip_suffix(']'))
                     .unwrap_or(text)
-                    .to_string(),
+                    .to_string()
+                    .into(),
             ),
-            Self::WorkflowRun(card) => Some(card.headline()),
+            Self::WorkflowRun(card) => Some(card.headline().into()),
             Self::Tasks(cards) => {
                 let label = match cards.as_slice() {
                     [card] => card.state.clone(),
@@ -2497,21 +2546,21 @@ impl ToolOutput {
                 };
                 Some(match cards.iter().any(|card| card.result.is_some()) {
                     true => with_context_tokens(label, &self.as_text(), scale),
-                    false => label,
+                    false => label.into(),
                 })
             }
-            Self::Environment { headline, .. } => Some(headline.clone()),
+            Self::Environment { headline, .. } => Some(headline.clone().into()),
             Self::Mcp(output) => output.annotation(scale),
             Self::Code(output) => match (
                 output.annotation(),
                 context_tokens(&output.model_text(), scale),
             ) {
-                (Some(calls), Some(tokens)) => {
-                    Some(format!("{calls}{CARD_ANNOTATION_SEPARATOR}{tokens}"))
-                }
-                (calls, tokens) => calls.or(tokens),
+                (Some(calls), tokens) => Some(Annotation::joined(calls, tokens)),
+                (None, tokens) => tokens.map(Annotation::estimate),
             },
-            Self::SourceCodeGraph { .. } => context_tokens(&self.as_display_text(), scale),
+            Self::SourceCodeGraph { .. } => {
+                context_tokens(&self.as_display_text(), scale).map(Annotation::estimate)
+            }
             _ => None,
         }
     }
@@ -2940,6 +2989,9 @@ pub struct ToolAccounting {
     pub source: Option<Arc<str>>,
     pub outcome: Option<ToolOutcome>,
     pub model_tokens: u32,
+    /// The token estimate the call's annotation quotes: the one it was done
+    /// with, or the one its output's own annotation gives when it had none.
+    pub result_tokens: Option<u32>,
 }
 
 const UNKNOWN_TOOL: &str = "unknown";
@@ -5820,12 +5872,59 @@ mod tests {
         let output = ToolOutput::Tasks(vec![card]);
         assert_eq!(
             output.annotation(TokenScale::UNIT),
-            Some(with_context_tokens(
-                DONE_STATE.to_owned(),
-                &output.as_text(),
-                TokenScale::UNIT
-            )),
+            Some(
+                with_context_tokens(DONE_STATE.to_owned(), &output.as_text(), TokenScale::UNIT)
+                    .text
+            ),
             "{CONTEXT_TOKENS_MSG}"
+        );
+    }
+
+    const QUOTED_TOKENS_MSG: &str = "the estimate a card reports is the one its annotation shows";
+
+    fn finished_tasks() -> ToolOutput {
+        let mut card = task(DONE_STATE);
+        card.result = Some(json!({ "output": WEB_RESULT }));
+        ToolOutput::Tasks(vec![card])
+    }
+
+    #[test_case(ToolOutput::ReadCode { path: "a.rs".into(), start_line: 1, lines: vec!["x".into(); 5], total_lines: 100, instructions: None } ; "read")]
+    #[test_case(ToolOutput::GrepResult { entries: vec![GrepFileEntry { path: "a.rs".into(), groups: vec![GrepMatchGroup::single(1, "hit")] }], capped: None } ; "grep")]
+    #[test_case(ToolOutput::ReadDir("a.rs\nb.rs".into()) ; "listing")]
+    #[test_case(ToolOutput::Plain(WEB_RESULT.into()) ; "plain")]
+    #[test_case(ToolOutput::Plain(TextOutput::of_kind(WEB_RESULT, TOOL_OUTPUT_TOOL_NAME)) ; "stored_output_page")]
+    #[test_case(ToolOutput::Plain(TextOutput::of_kind(WEB_RESULT, TASK_TOOL_NAME)) ; "token_sized")]
+    #[test_case(skill() ; "skill")]
+    #[test_case(ToolOutput::Shell(shell_output()) ; "shell")]
+    #[test_case(finished_tasks() ; "finished_task")]
+    #[test_case(ToolOutput::SourceCodeGraph { headline: WEB_RESULT.into(), rows: Vec::new(), source: None, footer: String::new(), state: None } ; "source_code_graph")]
+    fn an_annotation_reports_the_tokens_it_quotes(output: ToolOutput) {
+        let annotation = output.annotated(TokenScale::UNIT).expect("annotation");
+        let tokens = annotation.tokens.expect("an estimate");
+
+        assert!(
+            annotation.text.ends_with(&token_label(tokens))
+                || annotation
+                    .text
+                    .contains(&format!("{} ", token_label(tokens))),
+            "{QUOTED_TOKENS_MSG}: {annotation:?}"
+        );
+        assert_eq!(
+            output.annotation(TokenScale::UNIT),
+            Some(annotation.text),
+            "{QUOTED_TOKENS_MSG}"
+        );
+    }
+
+    #[test_case(ToolOutput::Diff { path: "a.rs".into(), before: "a\n".into(), after: "b\n".into(), summary: "ok".into() } ; "diff")]
+    #[test_case(ToolOutput::Plain(TextOutput::summarized(WEB_RESULT, SUMMARY.to_owned())) ; "summary")]
+    #[test_case(ToolOutput::ReadCode { path: "a.rs".into(), start_line: 1, lines: vec![], total_lines: 0, instructions: None } ; "empty_read")]
+    fn an_annotation_without_an_estimate_reports_none(output: ToolOutput) {
+        let annotation = output.annotated(TokenScale::UNIT).expect("annotation");
+
+        assert_eq!(
+            annotation.tokens, None,
+            "{QUOTED_TOKENS_MSG}: {annotation:?}"
         );
     }
 

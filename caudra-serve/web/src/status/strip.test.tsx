@@ -56,6 +56,6 @@ test("a session that reported usage shows its context and its spend", () => {
   const markup = stripOf(session)
 
   expect(markup).toContain("25%")
-  expect(markup).toContain("50K / 200K")
+  expect(markup).toContain("50k / 200k")
   expect(markup).toContain("$0.42")
 })

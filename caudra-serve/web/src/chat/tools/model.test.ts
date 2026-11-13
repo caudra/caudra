@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 
 import type { CardHints, StructuredTool } from "@/acp/structured"
-import { headerOf, isFailure, opensWide, PROBLEM_LABELS, problemOf, PROVENANCE_LABELS, ARGUMENTS_CHANGED, STATE_LABELS, tierOf, type HeaderParts, type Problem, type Tier } from "@/chat/tools/model"
+import { estimateText, headerOf, resultFacts, isFailure, opensWide, PROBLEM_LABELS, problemOf, PROVENANCE_LABELS, ARGUMENTS_CHANGED, STATE_LABELS, tierOf, type HeaderParts, type Problem, type Tier } from "@/chat/tools/model"
 import type { Execution, OutcomeDetail, Provenance, ToolCallState } from "@/chat/types"
 import { runAt } from "@/test/transcript"
 
@@ -219,5 +219,29 @@ describe("a call's tier", () => {
     expect(opensWide(shell())).toBe(true)
     expect(opensWide(shell({}, { card: WRITE_CARD }))).toBe(true)
     expect(opensWide(shell({}, { card: READ_CARD }))).toBe(false)
+  })
+})
+
+describe("a result's annotation and estimate", () => {
+  test.each<[string, Pick<StructuredTool, "annotation" | "resultTokens">, string | null, number | null]>([
+    ["what it holds, then the estimate", { annotation: "209 lines · ~2.1k tokens", resultTokens: 2_134 }, "209 lines", 2_134],
+    ["parts before the estimate kept whole", { annotation: "1 message · 3 withheld · ~40 tokens", resultTokens: 40 }, "1 message · 3 withheld", 40],
+    ["only the estimate", { annotation: "~584k tokens", resultTokens: 584_000 }, null, 584_000],
+    ["an estimate of one token", { annotation: "1 line · ~1 token", resultTokens: 1 }, "1 line", 1],
+    ["a last part that is no estimate kept", { annotation: "12 files · 3 skipped", resultTokens: 340 }, "12 files · 3 skipped", 340],
+    ["a text with no separator and no estimate kept", { annotation: "12 files", resultTokens: 340 }, "12 files", 340],
+    ["an estimate the card drew from its output", { annotation: null, resultTokens: 340 }, null, 340],
+    ["no estimate, whatever the text says", { annotation: "20 lines · ~3 tokens" }, "20 lines · ~3 tokens", null],
+    ["a call saved by an older build", { annotation: null }, null, null],
+  ])("%s", (_, said, annotation, resultTokens) => {
+    expect(headerOf(shell({}, { card: READ_CARD, ...said }))).toMatchObject({ annotation, resultTokens })
+  })
+
+  test.each<[number, string, string]>([
+    [1, "~1 token", "~1 token"],
+    [340, "~340 tokens", "~340 tokens"],
+    [2_134, "~2.1k tokens", "~2,134 tokens"],
+  ])("%d tokens read as %s, exactly %s", (tokens, glance, exact) => {
+    expect([estimateText(tokens), resultFacts(tokens)[0].value]).toEqual([glance, exact])
   })
 })

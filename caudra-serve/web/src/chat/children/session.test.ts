@@ -7,11 +7,12 @@ import type { ChatEvent, ChatSession } from "@/chat/types"
 import type { TranscriptPage } from "@/orchestration/model"
 import { taskListResultSchema } from "@/sessions/meta"
 
-import { childReads, reduceChildren } from "./session"
+import { childReads, delegatedAt, reduceChildren } from "./session"
 import { cardKind } from "./vendor/links"
 
 const PARENT = "parent"
 const CHILD = "find-the-callers"
+const OTHER = "map-the-callees"
 const DELEGATING_CALL = "delegate"
 const SNAPSHOT = "snapshot-1"
 const LABEL = "Find the callers"
@@ -155,6 +156,31 @@ describe("a parent's children", () => {
     expect(failed.delegations).toEqual({ [DELEGATING_CALL]: CHILD })
     expect(cardKind(failed.subagents[0])).toBe("vendor")
     expect(failed.childConversations).toEqual({})
+  })
+})
+
+describe("a spawned that names the start and the delegating session", () => {
+  const SERVER_START = 400
+
+  test.each<[string, Partial<SubagentReport>, number | null, number | undefined]>([
+    ["live, the server's start wins over this page's clock", { startedAt: SERVER_START }, NOW, SERVER_START],
+    ["on a replay, the server's start is known at once", { startedAt: SERVER_START }, null, SERVER_START],
+    ["live, an older server's child starts by this page's clock", {}, NOW, NOW],
+    ["on a replay, an older server's start waits for the task list", {}, null, undefined],
+  ])("%s", (_name, more, now, started) => {
+    const events = [spawned(more)]
+    expect(reduceChildren(reduce(emptySession(PARENT, null), events, now), events, now, false).subagents[0].startedAt).toBe(started)
+  })
+
+  test.each<[string, string | undefined, string, string | undefined]>([
+    ["a nested child is found at its call in the delegating child's session", `${PARENT}/${OTHER}`, `${PARENT}/${OTHER}`, CHILD],
+    ["a nested child is not found at a root call of the same id", `${PARENT}/${OTHER}`, PARENT, undefined],
+    ["a first-level child is found at the root's call", PARENT, PARENT, CHILD],
+    ["an older server's child is found at its call in any session", undefined, `${PARENT}/${OTHER}`, CHILD],
+  ])("%s", (_name, parentSessionId, shownIn, found) => {
+    const session = after([spawned({ childSessionId: `${PARENT}/${CHILD}`, parentToolCallId: DELEGATING_CALL, parentSessionId })])
+
+    expect(delegatedAt(session, shownIn, DELEGATING_CALL)).toBe(found)
   })
 })
 

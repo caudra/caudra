@@ -422,15 +422,20 @@ mod tests {
     const PATCH_TOOL: &str = "file_edit";
     const PATCHED_FILE: &str = "src/lib.rs";
     const PATCHED_HUNK: &str = "@@ -1 +1 @@\n-old\n+new\n";
-    /// What a replayed call says of how it went, none of which a call stored
-    /// before its record was kept may state.
-    const RECORD_FIELDS: [&str; 5] = [
+    /// What a replayed call says of how it went. A call stored before its
+    /// record was kept states only that it has no annotation, as a live call
+    /// that settled without one does.
+    const RECORD_FIELDS: [&str; 7] = [
         structured::OUTCOME,
         META_DURATION_MS,
         structured::PROVENANCE,
         structured::REVISED,
         structured::ABANDONED,
+        structured::ANNOTATION,
+        structured::RESULT_TOKENS,
     ];
+    const RECORDED_ANNOTATION: &str = "2 files · ~9 tokens";
+    const RECORDED_TOKENS: u32 = 9;
     const TURN_PROVIDER: &str = "anthropic";
     const TURN_MODEL: &str = "test-model";
     const FOLLOW_UP: &str = "and baz to qux";
@@ -463,6 +468,14 @@ mod tests {
         record
     }
 
+    fn annotated() -> ToolCallRecord {
+        ToolCallRecord {
+            annotation: Some(RECORDED_ANNOTATION.to_owned()),
+            result_tokens: Some(RECORDED_TOKENS),
+            ..ended(ToolOutcome::Ok)
+        }
+    }
+
     fn started_early() -> ToolCallRecord {
         ToolCallRecord {
             provenance: Some(Provenance::Early),
@@ -470,20 +483,21 @@ mod tests {
         }
     }
 
-    #[test_case(ToolCallRecord::default(), json!({}) ; "a_call_stored_before_its_record_was_kept")]
-    #[test_case(ended(ToolOutcome::Ok), json!({META_DURATION_MS: RECORDED_MS}) ; "a_call_that_ran")]
-    #[test_case(ended(ToolOutcome::Timeout), json!({"outcome": "timeout", META_DURATION_MS: RECORDED_MS}) ; "a_call_that_timed_out")]
-    #[test_case(started_early(), json!({META_DURATION_MS: RECORDED_MS}) ; "an_early_call_no_dispatch_settled")]
-    #[test_case(adopted(false), json!({META_DURATION_MS: RECORDED_MS, "provenance": "adopted"}) ; "an_early_call_its_dispatch_adopted")]
-    #[test_case(adopted(true), json!({META_DURATION_MS: RECORDED_MS, "provenance": "adopted", "revised": true}) ; "an_adopted_call_with_revised_arguments")]
+    #[test_case(ToolCallRecord::default(), json!({"annotation": null}) ; "a_call_stored_before_its_record_was_kept")]
+    #[test_case(ended(ToolOutcome::Ok), json!({"annotation": null, META_DURATION_MS: RECORDED_MS}) ; "a_call_that_ran")]
+    #[test_case(ended(ToolOutcome::Timeout), json!({"annotation": null, "outcome": "timeout", META_DURATION_MS: RECORDED_MS}) ; "a_call_that_timed_out")]
+    #[test_case(started_early(), json!({"annotation": null, META_DURATION_MS: RECORDED_MS}) ; "an_early_call_no_dispatch_settled")]
+    #[test_case(annotated(), json!({META_DURATION_MS: RECORDED_MS, "annotation": RECORDED_ANNOTATION, "resultTokens": RECORDED_TOKENS}) ; "a_call_whose_card_quoted_an_estimate")]
+    #[test_case(adopted(false), json!({"annotation": null, META_DURATION_MS: RECORDED_MS, "provenance": "adopted"}) ; "an_early_call_its_dispatch_adopted")]
+    #[test_case(adopted(true), json!({"annotation": null, META_DURATION_MS: RECORDED_MS, "provenance": "adopted", "revised": true}) ; "an_adopted_call_with_revised_arguments")]
     #[test_case(
         left_behind(AbandonReason::NotClaimed),
-        json!({META_DURATION_MS: RECORDED_MS, "provenance": "abandoned", "abandoned": {"reason": "not_claimed", "finished": true}})
+        json!({"annotation": null, META_DURATION_MS: RECORDED_MS, "provenance": "abandoned", "abandoned": {"reason": "not_claimed", "finished": true}})
         ; "a_call_nothing_claimed"
     )]
     #[test_case(
         left_behind(AbandonReason::Other),
-        json!({META_DURATION_MS: RECORDED_MS, "provenance": "abandoned", "abandoned": {"reason": "other", "finished": true}})
+        json!({"annotation": null, META_DURATION_MS: RECORDED_MS, "provenance": "abandoned", "abandoned": {"reason": "other", "finished": true}})
         ; "a_call_left_behind_for_a_reason_from_a_newer_build"
     )]
     fn a_replayed_call_states_what_was_recorded_of_it(record: ToolCallRecord, expected: Value) {

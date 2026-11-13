@@ -5,11 +5,11 @@ import type { SessionUpdate } from "@agentclientprotocol/sdk"
 import type { SubagentReport } from "@/acp/meta"
 import { childEnding, childStanding, type Ending } from "@/chat/children/standing"
 import { cardKind } from "@/chat/children/vendor/links"
-import { CHILD_STATES, ENDINGS } from "@/chat/children/words"
+import { CHILD_STATES, ENDINGS, IN_BACKGROUND } from "@/chat/children/words"
 import { chatStory, effects, given, LOAD_SIDE_EFFECTS, message, model, opens, says, SELF, selfReady, SESSION, staysPut, type ChatStep } from "@/chat/machine/fixtures"
 import type { ChatModel } from "@/chat/machine/model"
 import { itemsOf } from "@/chat/reducer"
-import type { ChildTier } from "@/chat/types"
+import type { ChildBackground, ChildTier, Subagent } from "@/chat/types"
 import { LIST_FEATURE, type Task, type TranscriptPage } from "@/orchestration/model"
 import { taskListResultSchema } from "@/sessions/meta"
 import { NO_CONTROLS } from "@/store/controls"
@@ -198,6 +198,71 @@ describe("a child that ends live", () => {
         expect(childStanding(row, false).word).toBe(taskState === "blocked" ? ENDINGS.blocked : CHILD_STATES.stopped)
         expect(childEnding(row)?.title).toBe(title)
       })
+    )
+  })
+})
+
+describe("a child moved to the background", () => {
+  const moves = (standing: ChildBackground): ChatStep[] => [message({ type: "BackgroundingChild", sessionId: SESSION, subagentId: CHILD, standing }), ...flushed]
+  const row = (current: ChatModel) => current.sessions[SESSION]!.subagents.find((candidate) => candidate.id === CHILD)!
+  const backgroundTask: Task = { ...task("running"), background: true }
+
+  test.each<[string, ChildBackground[], Pick<Subagent, "backgrounding" | "background">, string]>([
+    ["waits for the answer", ["asked"], { backgrounding: true }, CHILD_STATES.working],
+    ["moves once the server says so", ["asked", "moved"], { background: true }, IN_BACKGROUND],
+    ["stays in its turn on any other answer", ["asked", "kept"], {}, CHILD_STATES.working],
+  ])("%s", (_name, standings, fields, word) => {
+    chatStory(
+      given(),
+      ...selfReady(),
+      delegates("in_progress"),
+      reports("sessions", "working"),
+      ...flushed,
+      ...standings.flatMap(moves),
+      model((current) => {
+        const { backgrounding, background } = row(current)
+        expect({ ...(backgrounding && { backgrounding }), ...(background && { background }) }).toEqual(fields)
+        expect(childStanding(row(current), false).word).toBe(word)
+      })
+    )
+  })
+
+  test("a confirmed move reads the task surface again", () => {
+    chatStory(
+      given(),
+      ...selfReady(),
+      reports("sessions", "working"),
+      ...flushed,
+      model((current) => expect(current.orchestrationRevision[SESSION]).toBe(1)),
+      ...moves("moved"),
+      model((current) => expect(current.orchestrationRevision[SESSION]).toBe(2))
+    )
+  })
+
+  test("a move another page asked shows once the call that waited on it finishes and the task list says so", () => {
+    chatStory(
+      given({}, LISTING),
+      ...selfReady(),
+      listsTasks([]),
+      delegates("in_progress"),
+      reports("sessions", "working"),
+      ...flushed,
+      says(SESSION, { sessionUpdate: "tool_call_update", toolCallId: DELEGATING_CALL, status: "completed" }),
+      message({ type: "FlushDue" }),
+      effects.ignore("ScheduleFlush", "ReadChildPage"),
+      listsTasks([backgroundTask]),
+      ...flushed,
+      model((current) => expect(childStanding(row(current), false).word).toBe(IN_BACKGROUND))
+    )
+  })
+
+  test("after a reload, the task list tells it", () => {
+    chatStory(
+      given({}, LISTING),
+      ...reloads(delegates("completed"), reports("sessions", "working")),
+      listsTasks([backgroundTask]),
+      ...flushed,
+      model((current) => expect(row(current).background).toBe(true))
     )
   })
 })

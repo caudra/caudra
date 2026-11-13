@@ -4,6 +4,10 @@ import * as React from "react"
 import { cn } from "cn"
 import { Tooltip as TooltipPrimitive } from "radix-ui"
 
+import { passOnEscape } from "@/components/ui/escape"
+
+const CLOSED = "closed"
+
 function TooltipProvider({
   delayDuration = 0,
   ...props
@@ -35,9 +39,12 @@ function TooltipContent({
   children,
   ...props
 }: React.ComponentProps<typeof TooltipPrimitive.Content>) {
+  const content = React.useRef<HTMLDivElement>(null)
   return (
     <TooltipPrimitive.Portal>
       <TooltipPrimitive.Content
+        ref={content}
+        onEscapeKeyDown={(event) => (!content.current || content.current.dataset.state === CLOSED) && passOnEscape(event)}
         data-slot="tooltip-content"
         sideOffset={sideOffset}
         className={cn(

@@ -5,6 +5,7 @@ import type { ChatEvent } from "@/chat/types"
 import { SELF_NODE } from "@/lib/node"
 import type { Msg } from "@/chat/machine/messages"
 import { changeNodeChat, deliverFrom, deliverSession, emit, type Ctx } from "@/chat/machine/ctx"
+import { promptEchoed } from "@/chat/machine/prompts"
 
 /** The shown session a child session belongs to, and the child, or null for a session of its own. */
 export function childOf(ctx: Ctx, sessionId: string): { parent: string; subagentId: string } | null {
@@ -27,6 +28,7 @@ export function handleInbound(ctx: Ctx, msg: Msg): boolean {
       if (update.sessionUpdate === "available_commands_update") {
         emit(ctx, { type: "SetCommands", sessionId, commands: update.availableCommands })
       }
+      if (update.sessionUpdate === "user_message_chunk" && update.messageId) promptEchoed(ctx, sessionId, update.messageId)
       const controller = controllerOf(msg.meta)
       if (update.sessionUpdate === "user_message_chunk" && update.messageId && controller && !ctx.m.sent[update.messageId]) {
         emit(ctx, { type: "Attribute", sessionId, messageId: update.messageId, label: controller.label })
@@ -93,6 +95,9 @@ export function handleInbound(ctx: Ctx, msg: Msg): boolean {
       return true
     case "StoppingChild":
       deliverSession(ctx, msg.sessionId, { type: "child-stopping", subagentId: msg.subagentId, stopping: msg.stopping })
+      return true
+    case "BackgroundingChild":
+      deliverSession(ctx, msg.sessionId, { type: "child-background", subagentId: msg.subagentId, standing: msg.standing })
       return true
     case "TasksListed":
       deliverFrom(ctx, msg.key, msg.sessionId, { type: "tasks", tasks: msg.tasks })

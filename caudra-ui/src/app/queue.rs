@@ -12,8 +12,8 @@ use caudra_agent::headless::{SubmissionRefusal, Submitting};
 use caudra_agent::native::{CopiedQueue, QueueAsk, QueueNotice};
 use caudra_agent::session::control::{
     BEING_REMOVED, ControlError, Controller, EMPTY_PROMPT_ERR, GoalRequest, PLAN_TARGET_ERR,
-    QueueControl, QueueEntrySnapshot, QueueLane, QueueReceipt, QueueRemoval, SessionCommand,
-    UnsupportedControl,
+    PlanChoice, QueueControl, QueueEntrySnapshot, QueueLane, QueueReceipt, QueueRemoval,
+    SessionCommand, UnsupportedControl,
 };
 use caudra_agent::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use caudra_agent::{AgentEvent, AgentInput, AgentMode};
@@ -70,9 +70,16 @@ pub(crate) struct TakenPrompt {
     ahead: Vec<QueueItemId>,
 }
 
+/// Where the queue took a prompt, and the lane it went in by, which a Plan choice may have
+/// changed from the one asked for.
+pub(crate) struct QueuedSubmission {
+    pub(crate) receipt: QueueReceipt,
+    pub(crate) admission: PromptAdmission,
+}
+
 pub(crate) enum SubmitOutcome {
     Started(Vec<SubmissionEffect>),
-    Queued(Option<QueueReceipt>),
+    Queued(Option<QueuedSubmission>),
     Replacing {
         effects: Vec<SubmissionEffect>,
         id: Option<QueueItemId>,
@@ -1482,7 +1489,7 @@ impl App {
         msg: QueuedMessage,
         admission: PromptAdmission,
     ) -> SubmitOutcome {
-        self.submit_controller_prompt(msg, admission, None)
+        self.submit_controller_prompt(msg, admission, None, None)
     }
 
     pub(crate) fn submit_controller_prompt(
@@ -1490,10 +1497,11 @@ impl App {
         msg: QueuedMessage,
         admission: PromptAdmission,
         controller: Option<Controller>,
+        plan_choice: Option<PlanChoice>,
     ) -> SubmitOutcome {
         let mut submission = self.prepare_submission(msg);
         submission.controller = controller;
-        self.admit_submission(submission, admission)
+        self.admit_submission(submission, admission, plan_choice)
     }
 
     pub(crate) fn submit_prepared_prompt(
@@ -1501,6 +1509,7 @@ impl App {
         input: Box<AgentInput>,
         admission: PromptAdmission,
         controller: Option<Controller>,
+        plan_choice: Option<PlanChoice>,
     ) -> SubmitOutcome {
         let submission = PromptSubmission {
             text: input.message.clone(),
@@ -1510,7 +1519,7 @@ impl App {
             goal: None,
             controller,
         };
-        self.admit_submission(submission, admission)
+        self.admit_submission(submission, admission, plan_choice)
     }
 
     fn prepare_submission(&self, msg: QueuedMessage) -> PromptSubmission {
@@ -1613,19 +1622,27 @@ impl App {
         None
     }
 
+    /// Admits `submission`. One that would run in Plan behind work running outside Plan waits on
+    /// a person's choice, unless a controller sent it, whose `plan_choice` decides it in place
+    /// of the dialog. A controller that sent none has it queued next.
     fn admit_submission(
         &mut self,
         submission: PromptSubmission,
         mut admission: PromptAdmission,
+        plan_choice: Option<PlanChoice>,
     ) -> SubmitOutcome {
         if let Some(error) = self.submission_error(&submission) {
             return SubmitOutcome::Rejected(error);
         }
         if self.plan_submission_conflicts(&submission.input) {
-            if submission.controller.is_none() {
+            let chosen = submission
+                .controller
+                .as_ref()
+                .and_then(|_| plan_choice.unwrap_or(PlanChoice::Queue).admission());
+            let Some(chosen) = chosen else {
                 return SubmitOutcome::NeedsModeDecision(Box::new(submission));
-            }
-            admission = PromptAdmission::Queue;
+            };
+            admission = chosen;
         }
         let controller = submission
             .controller
@@ -1731,7 +1748,7 @@ impl App {
                 return self.replace_submission(submission);
             }
             match self.queue_submission(submission, admission) {
-                Ok(receipt) => SubmitOutcome::Queued(Some(receipt)),
+                Ok(receipt) => SubmitOutcome::Queued(Some(QueuedSubmission { receipt, admission })),
                 Err(error) => SubmitOutcome::Rejected(error),
             }
         } else {
@@ -1821,6 +1838,7 @@ impl App {
                 controller: None,
             },
             PromptAdmission::Queue,
+            None,
         );
         self.handle_submit_outcome(outcome)
     }
@@ -1889,7 +1907,7 @@ impl App {
             .input
             .preamble
             .push(goal_admission::kickoff_preamble(condition));
-        self.admit_submission(submission, PromptAdmission::Queue)
+        self.admit_submission(submission, PromptAdmission::Queue, None)
     }
 
     /// Tells the session's controllers, the tab among them, the goal the tab admitted itself.
@@ -2529,7 +2547,10 @@ mod tests {
     use caudra_storage::sessions::{SessionMeta, StoredMode, StoredQueuedPrompt};
     use test_case::test_case;
 
-    use super::{QueueItem, QueueItemId, QueueLane, QueuedMessage, SubmitOutcome, Submitting};
+    use super::{
+        QueueItem, QueueItemId, QueueLane, QueuedMessage, QueuedSubmission, SubmitOutcome,
+        Submitting,
+    };
     use crate::agent::shared_queue;
     use crate::app::App;
     use crate::app::session::ClientStateSink;
@@ -2641,7 +2662,7 @@ mod tests {
             label: CONTROLLER.into(),
         };
         let outcome =
-            app.submit_controller_prompt(message, PromptAdmission::Queue, Some(controller));
+            app.submit_controller_prompt(message, PromptAdmission::Queue, Some(controller), None);
         assert_eq!(matches!(outcome, SubmitOutcome::Rejected(_)), rejected);
         let expected = format!("{} in ADE · {CONTROLLER}", super::REMOTE_PROMPT);
         let chat = app.main_chat();
@@ -2737,11 +2758,14 @@ mod tests {
             id: CaudraId::generate(),
             label: CONTROLLER.into(),
         };
-        let SubmitOutcome::Queued(Some(receipt)) = app.submit_prepared_prompt(
-            Box::new(input),
-            PromptAdmission::Queue,
-            Some(controller.clone()),
-        ) else {
+        let SubmitOutcome::Queued(Some(QueuedSubmission { receipt, .. })) = app
+            .submit_prepared_prompt(
+                Box::new(input),
+                PromptAdmission::Queue,
+                Some(controller.clone()),
+                None,
+            )
+        else {
             panic!("{EXPECTED_QUEUED}");
         };
         assert!(app.queue.hold_item(receipt.id));
@@ -2803,14 +2827,17 @@ mod tests {
             arguments: Default::default(),
         }));
         let expected = input.clone();
-        let SubmitOutcome::Queued(Some(receipt)) = app.submit_prepared_prompt(
-            Box::new(input),
-            PromptAdmission::Queue,
-            Some(Controller {
-                id: CaudraId::generate(),
-                label: CONTROLLER.into(),
-            }),
-        ) else {
+        let SubmitOutcome::Queued(Some(QueuedSubmission { receipt, .. })) = app
+            .submit_prepared_prompt(
+                Box::new(input),
+                PromptAdmission::Queue,
+                Some(Controller {
+                    id: CaudraId::generate(),
+                    label: CONTROLLER.into(),
+                }),
+                None,
+            )
+        else {
             panic!("{EXPECTED_QUEUED}");
         };
         assert!(app.queue.hold_item(receipt.id));

@@ -59,6 +59,11 @@
     padding-block: 14px;
   }
 }
+.delegation-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+}
 .delegation-error {
   font-size: 0.8125rem;
   color: var(--destructive);

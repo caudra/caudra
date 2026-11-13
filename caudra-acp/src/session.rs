@@ -20,7 +20,7 @@ use caudra_agent::mentions::{self, Mention};
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::session::choice::Reasoning;
 use caudra_agent::session::control::{
-    AutomationControl, CancelOutcome, CancelTarget, SessionModel,
+    AutomationControl, CancelOutcome, CancelTarget, PlanChoice, SessionModel, UnsupportedControl,
 };
 use caudra_agent::session::restore_guard::TurnHold;
 use caudra_agent::session::session_queue::SessionQueue;
@@ -309,8 +309,26 @@ impl SessionState {
     /// queue waits for a turn of its own, an interrupt replaces it, and in a
     /// session Caudra runs itself any other is refused, as
     /// [`crate::turn::Turns::admits`] says.
-    pub(crate) fn prompt(&self, caller: Caller, request: &PromptRequest) -> Result<(), AcpError> {
-        let directive = PromptDirective::of(request.meta.as_ref())?;
+    ///
+    /// A client that `asks_plan_choice` has a prompt that would run in Plan behind work running
+    /// outside Plan refused, unless the prompt carries its choice, where the session's control
+    /// holds a prompt for one.
+    pub(crate) fn prompt(
+        &self,
+        caller: Caller,
+        request: &PromptRequest,
+        asks_plan_choice: bool,
+    ) -> Result<(), AcpError> {
+        let mut directive = PromptDirective::of(request.meta.as_ref())?;
+        if asks_plan_choice
+            && self
+                .owner
+                .control()
+                .capabilities()
+                .supports(&UnsupportedControl::PlanChoice)
+        {
+            directive.plan_choice.get_or_insert(PlanChoice::Ask);
+        }
         self.queue_prompt(caller, directive, &request.prompt)
     }
 
@@ -1743,14 +1761,17 @@ impl TurnOutput<'_> {
     }
 
     /// Marks the prompt stored under `message_id` taken out of the queue by
-    /// `run`, which took `taken` of it, and announces the queue, unless the
-    /// prompt was sent to start a turn and never waited there.
+    /// `run`, which took `taken` of it, and announces the queue. A prompt sent to start a turn
+    /// is announced only to structured connections, which the queue's own change notice showed
+    /// it waiting before the run claimed it.
     fn consumed(&self, message_id: Option<CaudraId>, taken: Option<Taken<'_>>, run: u64) {
         let waited = message_id.and_then(|message_id| self.admit(message_id, run, taken));
-        if waited != Some(false) {
-            self.source
-                .announce_queue(self.outbound, self.sid, QueueReach::Everyone);
-        }
+        let reach = if waited == Some(false) {
+            QueueReach::Structured
+        } else {
+            QueueReach::Everyone
+        };
+        self.source.announce_queue(self.outbound, self.sid, reach);
     }
 
     /// Marks the prompt stored under `group` taken in by `run`. In a session
@@ -3146,7 +3167,7 @@ mod tests {
             duration_ms,
             source: Some(Arc::from(TOOL_SOURCE)),
             outcome: Some(outcome),
-            model_tokens: 0,
+            ..ToolAccounting::default()
         };
         AgentEvent::ToolDone(Box::new(done))
     }
@@ -4068,7 +4089,7 @@ mod tests {
             vec![ContentBlock::Text(TextContent::new(text))],
         );
 
-        session.prompt(caller(1), &request).unwrap();
+        session.prompt(caller(1), &request, false).unwrap();
 
         assert_eq!(inputs.compactions(), usize::from(compacts));
         let turn = inputs.next_prompt().map(|input| input.message);

@@ -2881,11 +2881,11 @@ fn remote_source_code_graph_result(
             footer,
             state: Some(value),
         }))
-        .with_annotation(Some(caudra_agent::with_context_tokens(
+        .with_annotated(caudra_agent::with_context_tokens(
             annotation,
             &model_output,
             scale,
-        )))
+        ))
         .with_model_output(Some(model_output)),
     )
 }
@@ -4008,7 +4008,7 @@ fn file_glob_result(output: FileGlobOutput, scale: TokenScale) -> ToolExecResult
         text.clone()
     };
     let annotation = caudra_agent::with_context_tokens(glob_annotation(&output), &text, scale);
-    text_result(&output, display, false, text).with_annotation(Some(annotation))
+    text_result(&output, display, false, text).with_annotated(annotation)
 }
 
 /// `count` is the window, `total` what matched. A scan that stopped early knows
@@ -4462,9 +4462,7 @@ fn source_code_graph_result(
         footer,
         state: Some(state),
     }))
-    .with_annotation(Some(caudra_agent::with_context_tokens(
-        annotation, &exact, scale,
-    )))
+    .with_annotated(caudra_agent::with_context_tokens(annotation, &exact, scale))
     .with_model_output(Some(exact))
 }
 
@@ -5029,7 +5027,8 @@ mod tests {
     use caudra_agent::tools::OUTPUT_SO_FAR_HEADING;
     use caudra_agent::tools::execution::configure_declared;
     use caudra_agent::tools::{
-        Deadline, FileReadTracker, PLAN_WRITE_RESTRICTED, READ_ONLY_TOOL_RESTRICTED,
+        Deadline, FILE_GLOB_TOOL_NAME, FileReadTracker, PLAN_WRITE_RESTRICTED,
+        READ_ONLY_TOOL_RESTRICTED, SOURCE_CODE_CONTEXT_TOOL_NAME, SOURCE_CODE_REFS_TOOL_NAME,
         STALE_READ_MSG, standalone_tool_ctx,
     };
     use caudra_agent::{
@@ -9612,11 +9611,27 @@ mod tests {
         let model = result.model_output.as_deref().unwrap_or_default();
         assert_eq!(
             result.annotation,
-            Some(caudra_agent::with_context_tokens(
-                expected.to_owned(),
-                model,
-                TokenScale::UNIT
-            ))
+            Some(
+                caudra_agent::with_context_tokens(expected.to_owned(), model, TokenScale::UNIT)
+                    .text
+            )
+        );
+    }
+
+    #[test_case(SOURCE_CODE_CONTEXT_TOOL_NAME, json!({ "task": SOURCE_CODE_CONTEXT_TASK }) ; "context")]
+    #[test_case(SOURCE_CODE_REFS_TOOL_NAME, json!({ "symbol": "normalize_sku" }) ; "refs")]
+    #[test_case(FILE_GLOB_TOOL_NAME, json!({ "pattern": "**/*.rs" }) ; "glob")]
+    fn a_result_quotes_the_tokens_it_reports(tool: &str, input: Value) {
+        let root = TempDir::new().expect("tempdir");
+        source_code_graph_tree(root.path());
+        let result = run_source_code_graph(root.path(), tool, input);
+        let model = result.model_output.as_deref().expect("model output");
+        let annotation = result.annotation.as_deref().expect("annotation");
+
+        assert_eq!(result.result_tokens, Some(TokenScale::UNIT.count(model)));
+        assert!(
+            annotation.ends_with(&TokenScale::UNIT.label(model)),
+            "{annotation}"
         );
     }
 

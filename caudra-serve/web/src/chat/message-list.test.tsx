@@ -5,13 +5,16 @@ import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { ChatPane } from "@/chat/chat-pane"
+import { setDensity, type Density } from "@/chat/density"
 import { JUMP_TO_LATEST as JUMP } from "@/chat/follow"
 import { MessageList } from "@/chat/message-list"
 import { ARGUMENTS_CHANGED } from "@/chat/tools/model"
 import { ALL_ABANDONED } from "@/chat/tools/summary"
 import { emptySession, reduce } from "@/chat/reducer"
+import { ServicesContext, type TranscriptSource } from "@/chat/transcript"
 import type { ChatEvent, ChatSession } from "@/chat/types"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
+import { fakeIntersections, FakeObserver, restoreIntersections } from "@/test/intersection"
 import { shownList } from "@/test/plain-list"
 import { liveTranscript } from "@/test/transcript"
 
@@ -68,6 +71,8 @@ const abandoned = (id: string, status: "completed" | "failed", finished: boolean
     _meta: { caudra: { provenance: "abandoned", abandoned: { reason: finished ? "not_claimed" : "stream_reset", finished }, ...(finished ? {} : { outcome: "cancelled" }) } },
   })
 
+const cancelled = (id: string): ChatEvent => says({ sessionUpdate: "tool_call_update", toolCallId: id, status: "failed", _meta: { caudra: { outcome: "cancelled" } } })
+
 const revised = (id: string): ChatEvent =>
   says({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed", _meta: { caudra: { provenance: "adopted", revised: true } } })
 
@@ -84,6 +89,19 @@ function committed(): { list: number; rows: Record<string, number> } {
   return seen
 }
 
+/** A store that never hears from a server. */
+function quietStore(): AppStore {
+  return createAppStore({
+    fetch: () => new Promise(() => undefined),
+    storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => undefined,
+  })
+}
+
 beforeEach(() => {
   shownList.scrolls.length = 0
 })
@@ -95,15 +113,7 @@ afterEach(() => {
 
 describe("what a change to the transcript draws again", () => {
   function shown(session: ChatSession): { store: AppStore; container: HTMLElement } {
-    const store = createAppStore({
-      fetch: () => new Promise(() => undefined),
-      storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
-      openSocket: () => new Promise(() => undefined),
-      route: { read: () => null, write: () => undefined },
-      schedule: (flush) => queueMicrotask(flush),
-      newPromptId: () => crypto.randomUUID(),
-      setTimeout: () => () => undefined,
-    })
+    const store = quietStore()
     store.setState({ chatConnection: "open", sessions: { [SESSION]: session }, activeSessionId: SESSION })
     const container = mount(
       <StoreContext value={store}>
@@ -166,7 +176,7 @@ describe("what a change to the transcript draws again", () => {
     expect([...group.querySelectorAll(TOOL_CARD)].map((card) => card.getAttribute("data-tool"))).toEqual(["shell"])
   })
 
-  test("a folded run still shows a call left behind after it finished, and counts every call left behind without calling it failed", () => {
+  test("a folded run still shows every call left behind, finished or not, and counts them without calling them failed", () => {
     const events: ChatEvent[] = [
       prompt("u1"),
       { type: "turn-started", promptId: "p1" },
@@ -182,8 +192,18 @@ describe("what a change to the transcript draws again", () => {
     const group = container.querySelector(WORK_GROUP)!
 
     expect(group.querySelector("[aria-expanded]")?.getAttribute("aria-expanded")).toBe("false")
-    expect([...group.querySelectorAll(TOOL_CARD)].map((card) => card.getAttribute("data-provenance"))).toEqual(["abandoned"])
+    expect([...group.querySelectorAll(TOOL_CARD)].map((card) => card.getAttribute("data-provenance"))).toEqual(["abandoned", "abandoned"])
     expect(group.querySelector(".tool-summary")?.textContent).toBe("Read 1 file and ran 2 commands · 2 abandoned")
+    expect(group.querySelector(".tool-header")?.hasAttribute("data-tone")).toBe(false)
+  })
+
+  test("a folded run still shows a cancelled call, and does not call it failed", () => {
+    const events: ChatEvent[] = [prompt("u1"), { type: "turn-started", promptId: "p1" }, read("f1"), done("f1"), read("f2"), cancelled("f2"), read("f3"), done("f3"), { type: "turn-ended", promptId: "p1", stopReason: "cancelled", error: null }]
+    const { container } = shown(reduce({ ...emptySession(SESSION, DIR), readiness: "ready" }, events))
+    const group = container.querySelector(WORK_GROUP)!
+
+    expect(group.querySelector("[aria-expanded]")?.getAttribute("aria-expanded")).toBe("false")
+    expect([...group.querySelectorAll(TOOL_CARD)].map((card) => card.getAttribute("data-status"))).toEqual(["cancelled"])
     expect(group.querySelector(".tool-header")?.hasAttribute("data-tone")).toBe(false)
   })
 
@@ -230,6 +250,134 @@ describe("what a change to the transcript draws again", () => {
     const { list, rows } = committed()
     expect(list).toBe(1)
     expect(Object.keys(rows).sort()).toEqual(["agent:a2", "tool:c3"])
+  })
+})
+
+describe("folding finished work", () => {
+  const WRITE_CARD = { collapsed: false, compact: false, write: true, row: false, live: null, label: "Write", family: "file_write" }
+  const write = (id: string): ChatEvent =>
+    says({ sessionUpdate: "tool_call", toolCallId: id, title: id, status: "in_progress", _meta: { caudra: { toolName: "file_write", card: WRITE_CARD } } })
+  const failed = (id: string): ChatEvent => says({ sessionUpdate: "tool_call_update", toolCallId: id, status: "failed" })
+  const turnEnded: ChatEvent = { type: "turn-ended", promptId: "p1", stopReason: "end_turn", error: null }
+  const nextPrompt: ChatEvent = { type: "prompt-sent", promptId: "p2", messageId: "u2", text: "Next." }
+  /** Each row's `data-open`: two runs of reads, a command that ran in a window, one that exited non-zero, one cancelled, one left behind, a write, and a failed read. */
+  const ROWS = {
+    firstRun: '[data-row-key="work:tool:r1"] [data-testid="work-group"]',
+    openedByHand: '[data-row-key="work:tool:r3"] [data-testid="work-group"]',
+    ranInWindow: `[data-row-key="work:tool:x1"] ${TOOL_CARD}`,
+    exitedNonZero: `[data-row-key="work:tool:x2"] ${TOOL_CARD}`,
+    cancelledInWindow: `[data-row-key="work:tool:x3"] ${TOOL_CARD}`,
+    leftBehindInWindow: `[data-row-key="work:tool:x4"] ${TOOL_CARD}`,
+    wrote: `[data-row-key="tool:w1"] ${TOOL_CARD}`,
+    failedRead: `[data-row-key="work:tool:f1"] ${TOOL_CARD}`,
+  }
+  const OPEN = { firstRun: "true", openedByHand: "true", ranInWindow: "true", exitedNonZero: "true", cancelledInWindow: "true", leftBehindInWindow: "true", wrote: "true", failedRead: "true" }
+  const FOLDED = { ...OPEN, firstRun: "false", ranInWindow: "false" }
+  let session = 0
+
+  const running = (): ChatSession =>
+    reduce({ ...emptySession(SESSION, DIR), readiness: "ready" }, [
+      prompt("u1"),
+      { type: "turn-started", promptId: "p1" },
+      read("r1"), read("r2"), reply("a1", "Read two."),
+      read("r3"), read("r4"), reply("a2", "Read two more."),
+      shell("x1"), reply("a3", "Ran one."),
+      shell("x2"), reply("a4", "Ran another."),
+      shell("x3"), reply("a6", "Stopped one."),
+      shell("x4"), reply("a7", "Left one."),
+      write("w1"), reply("a5", "Wrote one."),
+      read("f1"),
+    ])
+  const settled: ChatEvent[] = [...["r1", "r2", "r3", "r4", "x1", "w1"].map(done), exited("x2"), cancelled("x3"), abandoned("x4", "failed", false), failed("f1"), turnEnded]
+
+  function shown(source: TranscriptSource, density: Density): HTMLElement {
+    const id = `folded-${++session}`
+    setDensity(id, density)
+    return mount(
+      <StoreContext value={quietStore()}>
+        <ServicesContext value={{ sessionId: id }}>
+          <MessageList transcript={source} sessionId={id} />
+        </ServicesContext>
+      </StoreContext>
+    )
+  }
+
+  const opened = (container: HTMLElement) => Object.fromEntries(Object.entries(ROWS).map(([name, row]) => [name, container.querySelector(row)?.getAttribute("data-open")]))
+
+  function openByHand(container: HTMLElement) {
+    const toggle = container.querySelector<HTMLElement>(`${ROWS.openedByHand} .tool-toggle`)!
+    act(() => toggle.click())
+    act(() => toggle.click())
+  }
+
+  beforeEach(fakeIntersections)
+  afterEach(() => {
+    restoreIntersections()
+    act(() => setDensity(`folded-${session}`, "auto"))
+  })
+
+  test.each<[Density, Record<string, string>, Record<string, string>]>([
+    ["auto", OPEN, FOLDED],
+    ["compact", FOLDED, FOLDED],
+    ["expanded", OPEN, OPEN],
+  ])("under %s, work open only because it ran folds, while a run opened by hand, a non-zero exit, a cancelled call, one left behind, a write and a failure stay open", (density, atTurnEnd, atNextPrompt) => {
+    const live = liveTranscript(running())
+    const container = shown(live.source, density)
+    openByHand(container)
+    FakeObserver.reportWithin(container, false)
+
+    act(() => live.set(reduce(live.source.get() as ChatSession, settled)))
+    const ended = opened(container)
+    act(() => live.set(reduce(live.source.get() as ChatSession, [nextPrompt])))
+
+    expect(ended).toEqual(atTurnEnd)
+    expect(opened(container)).toEqual(atNextPrompt)
+  })
+
+  describe("while the reader looks at the work", () => {
+    /** A turn that ran under Auto and ended, its rows in view or not as `inView` says, or not yet measured for null, then the next prompt. */
+    function promptedWith(inView: boolean | null): HTMLElement {
+      const live = liveTranscript(running())
+      const container = shown(live.source, "auto")
+      act(() => live.set(reduce(live.source.get() as ChatSession, settled)))
+      if (inView !== null) FakeObserver.reportWithin(container, inView)
+      act(() => live.set(reduce(live.source.get() as ChatSession, [nextPrompt])))
+      return container
+    }
+
+    const FOLDABLE = { firstRun: ROWS.firstRun, ranInWindow: ROWS.ranInWindow }
+    const foldable = (container: HTMLElement) => Object.fromEntries(Object.entries(FOLDABLE).map(([name, row]) => [name, container.querySelector(row)?.getAttribute("data-open")]))
+
+    test.each<[string, boolean | null, string]>([
+      ["in view stays open", true, "true"],
+      ["before it was measured stays open", null, "true"],
+      ["out of view folds", false, "false"],
+    ])("work the next prompt finds %s", (_, inView, open) => {
+      expect(foldable(promptedWith(inView))).toEqual({ firstRun: open, ranInWindow: open })
+    })
+
+    test.each<[string, boolean | null]>([
+      ["in view", true],
+      ["before it was measured", null],
+    ])("work held open %s folds once it leaves the view, and the list keeps the rows in view where they are", (_, inView) => {
+      const container = promptedWith(inView)
+      const held = foldable(container)
+
+      FakeObserver.reportWithin(container, false)
+
+      expect(held).toEqual({ firstRun: "true", ranInWindow: "true" })
+      expect(foldable(container)).toEqual({ firstRun: "false", ranInWindow: "false" })
+      expect(shownList.props.maintainVisibleContentPosition).toBe(true)
+    })
+  })
+
+  test.each<[Density, string, string]>([
+    ["auto", "folded", "false"],
+    ["expanded", "open", "true"],
+  ])("under %s, a run read back from history comes back %s", (density, _, open) => {
+    const container = shown(liveTranscript(reduce(running(), settled)).source, density)
+
+    expect(container.querySelector(ROWS.firstRun)?.getAttribute("data-open")).toBe(open)
   })
 })
 

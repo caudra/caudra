@@ -384,7 +384,7 @@ describe("a reloaded turn's totals", () => {
     const reloaded = chatStory(given(), ...reloads(framesOf("replay.jsonl")))
     const session = reloaded.sessions[SESSION]!
 
-    expect(turnFacts(session, PROMPT_KEY)).toEqual({ running: false, model: "anthropic/claude-test", inputTokens: 140, outputTokens: 142, costUsd: 0.75, durationMs: 1250 })
+    expect(turnFacts(session, PROMPT_KEY)).toEqual({ running: false, model: "anthropic/claude-test", tokens: { inputTokens: 140, outputTokens: 142, cacheWriteTokens: 144, cacheReadTokens: 146 }, costUsd: 0.75, durationMs: 1250 })
     expect(session.totals).toEqual(REPLAYED_USAGE)
   })
 

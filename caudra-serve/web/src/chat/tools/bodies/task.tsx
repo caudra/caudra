@@ -52,7 +52,7 @@ export function TasksBody({ value }: BodyProps<OutputOf<"Tasks">>) {
               Output · {task.output_ref.line_count} lines · {task.output_ref.id}
             </p>
           )}
-          <ChildControls id={task.task_id} kind={task.kind === "shell" ? "task" : "subagent"} active={ACTIVE_TASKS.has(task.state)} />
+          <ChildControls id={task.task_id} kind={task.kind === "shell" ? "task" : "subagent"} active={ACTIVE_TASKS.has(task.state)} background={task.background} />
         </section>
       )}
     </Entries>

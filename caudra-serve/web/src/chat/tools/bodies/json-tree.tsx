@@ -35,7 +35,7 @@ function Leaf({ value }: { value: unknown }) {
       <span className="json-leaf" data-type={type}>
         {brief(text)}
       </span>{" "}
-      <Button type="button" variant="link" size="xs" className="px-0" onClick={() => setWhole(true)}>
+      <Button type="button" variant="link" size="xs" className="px-0 pointer-coarse:min-h-11" onClick={() => setWhole(true)}>
         {showWhole(text.length)}
       </Button>
     </>

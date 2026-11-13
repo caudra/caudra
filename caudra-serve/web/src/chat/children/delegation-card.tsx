@@ -1,5 +1,5 @@
 import { BotIcon, SquareIcon } from "lucide-react"
-import { memo, useContext, useMemo } from "react"
+import { memo, useContext, useMemo, useState } from "react"
 
 import { formatElapsed } from "@/chat/clock"
 import { Clock } from "@/chat/clock-leaf"
@@ -16,6 +16,8 @@ import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 import { useApp } from "@/store"
 
+import { BackgroundChild } from "./background-child"
+import { childSessionOf } from "./session"
 import { ParentContext, useDelegated, useParent, useStanding, useSubagent } from "./source"
 import { childEnding, type Standing } from "./standing"
 import { BRIEF, DELEGATED, DELEGATING, earlierSteps, ENDINGS, OPEN_CONVERSATION, thinkingText, tokensText, toolCountText } from "./words"
@@ -110,7 +112,7 @@ export function StandingIcons({ standing }: { standing: Standing }) {
 const Step = memo(function Step({ subagentId, id, depth }: { subagentId: string; id: string; depth: number }) {
   const item = useParent((session) => session?.childConversations[subagentId]?.shown.entities[id])
   const call = item?.type === "tool" ? item.call : null
-  const nested = useDelegated(item)
+  const nested = useDelegated(item, useParent((session) => (session === undefined ? undefined : childSessionOf(session, subagentId))))
   const parts = useMemo(() => (call === null ? null : headerOf(call)), [call])
   if (call === null || parts === null) return null
   const Icon = toolEntry(call.structured?.card?.family, call.toolName).icon
@@ -178,11 +180,12 @@ export const DelegationCard = memo(function DelegationCard({ subagentId }: { sub
   const working = subagent === undefined || subagent.state === "working"
   const held = useHeldHeight(working)
   const label = subagent?.label || subagentId
+  const [said, setSaid] = useState<string | null>(null)
   return (
     <section ref={held} className="delegation" data-testid="delegation-card" data-state={subagent?.state ?? "working"} data-standing={standing.word} data-child={subagentId} aria-current={shown || undefined}>
       <div className="tool-header delegation-head" data-tone={standing.tone ?? undefined}>
         <StandingIcons standing={standing} />
-        <span className="tool-verb">{working ? DELEGATING : DELEGATED}</span>
+        <span className="tool-verb">{working && !subagent?.background ? DELEGATING : DELEGATED}</span>
         <span className="tool-target delegation-label" title={label}>{label}</span>
         <Qualifier text={standing.word} hidden />
         {subagent && <ChildTime subagent={subagent} />}
@@ -199,9 +202,17 @@ export const DelegationCard = memo(function DelegationCard({ subagentId }: { sub
       {subagent && <Ending subagent={subagent} />}
       {subagent && <ChildUsage subagent={subagent} />}
       {parent && (
-        <Button type="button" size="xs" variant="outline" className="self-start" {...{ [OPENS_CHILD]: subagentId }} onClick={() => openChild(parent.sessionId, subagentId)}>
-          {OPEN_CONVERSATION}
-        </Button>
+        <div className="delegation-actions">
+          <Button type="button" size="xs" variant="outline" className="pointer-coarse:min-h-11" {...{ [OPENS_CHILD]: subagentId }} onClick={() => openChild(parent.sessionId, subagentId)}>
+            {OPEN_CONVERSATION}
+          </Button>
+          <BackgroundChild sessionId={parent.sessionId} subagentId={subagentId} size="xs" className="pointer-coarse:min-h-11" say={setSaid} />
+        </div>
+      )}
+      {said && (
+        <p role="alert" className="delegation-error">
+          {said}
+        </p>
       )}
     </section>
   )

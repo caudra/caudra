@@ -4909,6 +4909,7 @@ impl<'t> EventLoop<'t> {
                     prompt: QueuePrompt::Draft(msg),
                     admission,
                     controller: None,
+                    plan_choice: None,
                     reply,
                 })
             })
@@ -9609,6 +9610,7 @@ mod tests {
                 }),
                 admission: PromptAdmission::Queue,
                 controller: None,
+                plan_choice: None,
                 reply,
             })
         });
@@ -9648,6 +9650,7 @@ mod tests {
                     id: CaudraId::generate(),
                     label: label.into(),
                 }),
+                plan_choice: None,
                 reply,
             })
         });

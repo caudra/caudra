@@ -1498,6 +1498,7 @@ pub(crate) mod tests {
     const REWRITE_GENERATION: u64 = 4;
     const DURATION_MS: u64 = 1_500;
     const MODEL_TOKENS: u32 = 321;
+    const RESULT_TOKENS: u32 = 123;
     const MAX_LINES: usize = 40;
     const MAX_BYTES: usize = 4_096;
     const COST: f64 = 0.25;
@@ -1560,6 +1561,7 @@ pub(crate) mod tests {
             source: Some(Arc::from(TOOL_NAME)),
             outcome: Some(ToolOutcome::Denied),
             model_tokens: MODEL_TOKENS,
+            result_tokens: Some(RESULT_TOKENS),
         }
     }
 
@@ -2311,6 +2313,7 @@ pub(crate) mod tests {
     #[test_case(AgentEvent::ToolDone(Box::new(tool_done(answers()))), "/model_output_from_ref", json!(true) ; "tool_done_model_output_from_ref")]
     #[test_case(AgentEvent::ToolDone(Box::new(tool_done(answers()))), "/documents/0/url", json!(DOCUMENT_URL) ; "tool_done_documents")]
     #[test_case(AgentEvent::ToolDone(Box::new(tool_done(answers()))), "/accounting/model_tokens", json!(MODEL_TOKENS) ; "tool_done_accounting")]
+    #[test_case(AgentEvent::ToolDone(Box::new(tool_done(answers()))), "/accounting/result_tokens", json!(RESULT_TOKENS) ; "tool_done_result_tokens")]
     #[test_case(AgentEvent::BatchProgress(Box::new(BatchProgressEvent { id: TOOL_ID.to_owned(), index: 0, entry: batch_entry() })), "/entry/refused", json!(true) ; "batch_entry_refused")]
     #[test_case(AgentEvent::BatchProgress(Box::new(BatchProgressEvent { id: TOOL_ID.to_owned(), index: 0, entry: batch_entry() })), "/entry/accounting/outcome", json!("denied") ; "batch_entry_accounting")]
     #[test_case(AgentEvent::ToolDone(Box::new(tool_done(ToolOutput::Batch { entries: vec![batch_entry()], text: TEXT.to_owned() }))), "/output/Batch/entries/0/refused", json!(true) ; "nested_batch_entry_refused")]

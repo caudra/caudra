@@ -34,7 +34,7 @@ use crate::model::{
     ReviewerTarget, SearchQuery, Side, StateFilter, TargetState, UpdateMethod, ViewedState,
 };
 use crate::repositories::Repositories;
-use crate::testing::{CONNECTION_ID, Fake, TOKEN, TOKEN_FIELD, connection, http};
+use crate::testing::{CONNECTION_ID, Fake, TOKEN, TOKEN_FIELD, connection, fresh_for, http};
 use crate::transport::Method;
 use crate::{IntegrationError, Reason};
 
@@ -305,7 +305,8 @@ fn a_connection_without_a_token_sends_nothing() {
         CONNECTION_ID.to_owned(),
         Host::parse(PUBLIC).unwrap(),
         Credential::default(),
-        http(&fake, Duration::ZERO),
+        http(&fake),
+        fresh_for(Duration::ZERO),
     );
 
     assert!(matches!(
@@ -369,7 +370,8 @@ fn a_fresh_read_is_not_sent_again() {
         CONNECTION_ID.to_owned(),
         Host::parse(PUBLIC).unwrap(),
         Credential::new([(TOKEN_FIELD.to_owned(), Secret::new(TOKEN.to_owned()))].into()),
-        http(&fake, Duration::MAX),
+        http(&fake),
+        fresh_for(Duration::MAX),
     );
 
     GitHub.probe(&connection).unwrap();
@@ -813,7 +815,8 @@ fn a_reply_is_a_mutation_that_is_never_kept() {
         CONNECTION_ID.to_owned(),
         Host::parse(PUBLIC).unwrap(),
         Credential::new([(TOKEN_FIELD.to_owned(), Secret::new(TOKEN.to_owned()))].into()),
-        http(&fake, Duration::MAX),
+        http(&fake),
+        fresh_for(Duration::MAX),
     );
 
     let first = GitHub.reply(&connection, &change(), THREAD, TEXT).unwrap();

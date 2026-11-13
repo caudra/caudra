@@ -1,5 +1,6 @@
 import { useContext, useState } from "react"
 
+import { CountDetails, type CountFact } from "@/chat/count-details"
 import { byteSize, Caption, ExitInHeader, Text, type BodyProps, type OutputOf } from "@/chat/tools/bodies/kit"
 import { exitLabel } from "@/chat/tools/model"
 import { Button } from "@/components/ui/button"
@@ -21,10 +22,23 @@ export function cutLine(stream: string, text: string, printed: number, cut: bool
   return cut ? `${stream} cut · showing the last ${byteSize(UTF8.encode(text).length)} of ${byteSize(printed)}` : null
 }
 
-/** What the token economy says of a reduced output: that it was filtered, and how much smaller it got. */
-function filteredLine(filter: NonNullable<Shell["filter"]>): string {
-  const saved = filter.unfiltered_utf8_bytes === 0 ? 0 : Math.round(PERCENT * (1 - filter.filtered_utf8_bytes / filter.unfiltered_utf8_bytes))
+export const OUTPUT_REDUCTION = "Command output, in bytes. Billed tokens are under the turn."
+export const REDUCTION_LABELS = { printed: "Printed", read: "Model read", filters: "Filters" }
+
+/** What the token economy says of a reduced output: that it was filtered, and
+ * how much smaller it got, rounded down so only an emptied output reads 100%. */
+export function filteredLine(filter: NonNullable<Shell["filter"]>): string {
+  const saved = filter.unfiltered_utf8_bytes === 0 ? 0 : Math.floor(PERCENT * (1 - filter.filtered_utf8_bytes / filter.unfiltered_utf8_bytes))
   return `Filtered · ${saved}% smaller`
+}
+
+/** The exact sizes behind a reduced output, and the filters that reduced it. */
+export function reductionFacts(filter: NonNullable<Shell["filter"]>): CountFact[] {
+  return [
+    { label: REDUCTION_LABELS.printed, value: filter.unfiltered_utf8_bytes.toLocaleString() },
+    { label: REDUCTION_LABELS.read, value: filter.filtered_utf8_bytes.toLocaleString() },
+    ...(filter.stages.length > 0 ? [{ label: REDUCTION_LABELS.filters, value: filter.stages.join(", ") }] : []),
+  ]
 }
 
 /** A command's result: where it ran when that is not the session's directory,
@@ -50,8 +64,11 @@ export function ShellBody({ value }: BodyProps<Shell>) {
       )}
       {value.filter && (
         <p className="tool-economy" data-testid="shell-filtered">
-          {filteredLine(value.filter)} ·{" "}
-          <Button type="button" variant="link" size="xs" className="h-auto px-0" onClick={() => setRaw(!raw)}>
+          <CountDetails title={OUTPUT_REDUCTION} facts={reductionFacts(value.filter)} testId="shell-reduction">
+            {filteredLine(value.filter)}
+          </CountDetails>
+          ·
+          <Button type="button" variant="link" size="xs" className="h-auto px-0 pointer-coarse:min-h-11" onClick={() => setRaw(!raw)}>
             {raw ? SHOW_FILTERED : SHOW_RAW}
           </Button>
         </p>

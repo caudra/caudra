@@ -1854,6 +1854,7 @@ fn finish_invocation(
                 documents: result.documents,
                 accounting: ToolAccounting {
                     outcome: result.failure.map(LedgerOutcome::from),
+                    result_tokens: result.result_tokens,
                     ..ToolAccounting::default()
                 },
             }
@@ -1876,6 +1877,7 @@ fn finish_invocation(
             done.model_output = result.model_output;
             done.model_output_from_ref = result.model_output_from_ref;
             done.accounting.outcome = result.failure.map(LedgerOutcome::from);
+            done.accounting.result_tokens = result.result_tokens;
             done
         }
     }
@@ -2382,6 +2384,9 @@ fn git_activity(name: &str, input: &Value) {
 ///
 /// The outcome is whatever the failure's producer stated, never a reading of
 /// the text: a command that printed "timeout" and exited 1 failed on its own.
+///
+/// The result's estimate is the one its card quotes: the producer's
+/// annotation when it wrote one, else the output's own, as a card draws it.
 fn account(done: &mut ToolDoneEvent, source: &str, took: Duration, scale: TokenScale) {
     let outcome = match done.is_error {
         true => done.accounting.outcome.unwrap_or(LedgerOutcome::Other),
@@ -2392,6 +2397,13 @@ fn account(done: &mut ToolDoneEvent, source: &str, took: Duration, scale: TokenS
         source: Some(Arc::from(source)),
         outcome: Some(outcome),
         model_tokens: scale.count(&done.composed_model_output()),
+        result_tokens: match done.annotation {
+            Some(_) => done.accounting.result_tokens,
+            None => done
+                .output
+                .annotated(scale)
+                .and_then(|annotation| annotation.tokens),
+        },
     };
 }
 
@@ -6775,6 +6787,8 @@ mod tests {
 mod telemetry_tests {
     use test_case::test_case;
 
+    use caudra_providers::token_label;
+
     use super::*;
 
     const BEFORE: &str = "a\nb\nc\n";
@@ -6842,6 +6856,32 @@ mod telemetry_tests {
 
         assert_eq!(done.accounting.outcome, Some(LedgerOutcome::Ok));
         assert_eq!(done.accounting.model_tokens, 0);
+    }
+
+    const PRODUCER_ANNOTATION: &str = "3 files · ~7 tokens";
+    const PRODUCER_TOKENS: u32 = 7;
+
+    /// A card with no annotation of its own draws its output's, so the call
+    /// reports that one's estimate; a producer's annotation keeps its own.
+    #[test_case(None, None ; "the_outputs_own_annotation")]
+    #[test_case(Some(PRODUCER_ANNOTATION), Some(PRODUCER_TOKENS) ; "the_producers_annotation")]
+    fn accounting_reports_the_estimate_the_card_quotes(
+        annotation: Option<&str>,
+        stated: Option<u32>,
+    ) {
+        let mut done = ToolDoneEvent::error(CALL_ID.into(), FAILURE_TEXT);
+        done.annotation = annotation.map(str::to_owned);
+        done.accounting.result_tokens = stated;
+        let quoted = done
+            .annotation
+            .clone()
+            .or_else(|| done.output.annotation(TokenScale::UNIT))
+            .expect("a card annotation");
+
+        account(&mut done, SOURCE_NATIVE, Duration::ZERO, TokenScale::UNIT);
+
+        let tokens = done.accounting.result_tokens.expect("an estimate");
+        assert!(quoted.ends_with(&token_label(tokens)), "{quoted}");
     }
 
     #[test]

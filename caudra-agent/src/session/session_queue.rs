@@ -247,6 +247,11 @@ impl SessionQueue {
         input
     }
 
+    /// Whether `input` runs in Plan once the session routes it to its mode.
+    pub fn plans(&self, input: &AgentInput) -> bool {
+        (self.route)().map_or_else(|| input.mode.is_planning(), |mode| mode.is_planning())
+    }
+
     /// Whether `input` plans for another target than the mode the session
     /// routes its prompts to, or is read-only while that mode plans.
     pub fn misses_plan_target(&self, input: &AgentInput) -> bool {

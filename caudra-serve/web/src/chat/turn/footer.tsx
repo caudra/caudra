@@ -4,7 +4,8 @@ import { memo, useState } from "react"
 import { NEWER_SERVER } from "@/acp/composer"
 import { formatElapsed } from "@/chat/clock"
 import { useTranscript } from "@/chat/transcript"
-import { formatCost, formatTokens, MENU_PROMPT_CHARS, sameFacts, turnActionsLabel, turnFacts, type TurnFacts } from "@/chat/turn/facts"
+import { CountDetails } from "@/chat/count-details"
+import { BILLED_TOKENS, billedFacts, formatCost, formatTokens, MENU_PROMPT_CHARS, sameFacts, turnActionsLabel, turnFacts, type TurnFacts } from "@/chat/turn/facts"
 import { Button } from "@/components/ui/button"
 import {
   DropdownMenu,
@@ -32,9 +33,11 @@ function Facts({ facts }: { facts: TurnFacts }) {
   const parts = [
     facts.model && <span key="model">{facts.model}</span>,
     facts.thinking && <span key="thinking">thinking {facts.thinking}</span>,
-    facts.inputTokens !== undefined && facts.outputTokens !== undefined && (
-      <span key="tokens" title={`${facts.inputTokens.toLocaleString()} tokens in, ${facts.outputTokens.toLocaleString()} out`}>
-        {formatTokens(facts.inputTokens)} in, {formatTokens(facts.outputTokens)} out
+    facts.tokens && (
+      <span key="tokens">
+        <CountDetails title={BILLED_TOKENS} facts={billedFacts(facts.tokens, facts.costUsd)} testId="turn-tokens">
+          {formatTokens(facts.tokens.inputTokens)} in, {formatTokens(facts.tokens.outputTokens)} out
+        </CountDetails>
       </span>
     ),
     facts.costUsd !== undefined && <span key="cost">{formatCost(facts.costUsd)}</span>,
@@ -60,7 +63,7 @@ function TurnMenu({ sessionId, promptKey, sentAt }: { sessionId: string; promptK
     <>
       <DropdownMenu modal={false}>
         <DropdownMenuTrigger asChild>
-          <Button type="button" variant="ghost" size="icon-xs" className="turn-menu" aria-label={turnActionsLabel(prompt)}>
+          <Button type="button" variant="ghost" size="icon-xs" className="turn-menu pointer-coarse:size-11" aria-label={turnActionsLabel(prompt)}>
             <EllipsisIcon />
           </Button>
         </DropdownMenuTrigger>

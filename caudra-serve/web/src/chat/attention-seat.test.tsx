@@ -180,6 +180,16 @@ describe("the attention seat", () => {
     expect(openLink() !== undefined).toBe(offered)
   })
 
+  test("a nested child's ask at the call that started it names that child and opens its delegator's conversation, where the call shows", () => {
+    const nested = { id: NESTED_CHILD, label: "Test runner", childSessionId: `parent/${NESTED_CHILD}`, parentSessionId: CHILD_SESSION, parentToolCallId: CALL_ID } as Subagent
+    const { container, opened, openLink } = seat([{ ...permission, childSessionId: CHILD_SESSION }], {}, [STREAMING_SUBAGENT, nested])
+
+    expect(container.textContent).toContain(askedBy(nested.label))
+    act(() => openLink()!.click())
+
+    expect(opened).toEqual([SUBAGENT.id])
+  })
+
   test("a child that streams no conversation of its own gets its name and no link", () => {
     const { container, openLink } = seat([lateAsk(SUBAGENT.id)])
 

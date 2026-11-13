@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
 
 import { emptySession, itemsOf, reduce } from "@/chat/reducer"
@@ -261,6 +262,21 @@ test("a call keeps when this page saw it start and how long the server says it t
   expect(callOf(settled)).toMatchObject({ execution: "succeeded", startedAt: STARTED_AT, durationMs: 2_500 })
   expect(callOf(replayed).startedAt).toBeUndefined()
   expect(callOf(replayed).durationMs).toBe(2_500)
+})
+
+const SETTLED_META = JSON.parse(readFileSync(new URL("./fixtures/structured/settled.json", import.meta.url), "utf8"))._meta.caudra
+const STREAMED_ANNOTATION = "3 of 9 files"
+const streamed: ChatEvent = { type: "structured", notification: { sessionId: SESSION, runId: null, event: { type: "tool_annotation", id: CALL, annotation: STREAMED_ANNOTATION } } }
+
+test.each<[string, ChatEvent[], { annotation: string | null | undefined; resultTokens: number | undefined }]>([
+  ["a finished call keeps the estimate it states", [said("in_progress", {}, true), said("completed", SETTLED_META)], { annotation: undefined, resultTokens: SETTLED_META.resultTokens }],
+  ["a null annotation clears what the call streamed", [said("in_progress", {}, true), streamed, said("completed", { ...SETTLED_META, annotation: null })], { annotation: null, resultTokens: SETTLED_META.resultTokens }],
+  ["an update without the key keeps what the call streamed", [said("in_progress", {}, true), streamed, said("completed")], { annotation: STREAMED_ANNOTATION, resultTokens: undefined }],
+  ["a call saved by an older build states no estimate", [said("pending", {}, true), said("completed", { annotation: null })], { annotation: null, resultTokens: undefined }],
+  ["a run started over drops the last run's estimate", [said("in_progress", {}, true), said("completed", SETTLED_META), said("pending", { stage: "drafting", outcome: null })], { annotation: undefined, resultTokens: undefined }],
+])("%s", (_, events, expected) => {
+  const { annotation, resultTokens } = callOf(reduce(emptySession(SESSION, DIR), events, STARTED_AT)).structured ?? {}
+  expect({ annotation, resultTokens }).toEqual(expected)
 })
 
 test("a stop marks the open calls as cancelling until the server says how each ended, and a refused stop takes the mark back", () => {

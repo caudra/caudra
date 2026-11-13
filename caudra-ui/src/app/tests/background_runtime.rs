@@ -1771,6 +1771,7 @@ async fn controller_prompt(app: &App, text: &str) -> QueueOutcome {
                 }),
                 admission: PromptAdmission::Queue,
                 controller: None,
+                plan_choice: None,
                 reply,
             })
             .into(),

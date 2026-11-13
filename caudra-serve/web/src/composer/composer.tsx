@@ -47,6 +47,7 @@ import {
   editedEntry,
   promptDefers
 } from "@/composer/lanes"
+import { PlanChoiceDialog } from "@/composer/plan-choice"
 import { QueueTray, type TrayHandle } from "@/composer/queue-tray"
 import { SendButton, SendHints } from "@/composer/send-button"
 import { SEND_DELIVERY, sendActionOf, type SendAction } from "@/composer/send-keys"
@@ -465,6 +466,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
     <div ref={root} className="composer" data-testid="composer" data-keyboard-surface>
       <ForkWarning sessionId={session.id} />
       <QueueTray sessionId={session.id} ref={tray} returnFocus={() => moveKeyboardTo(input.current)} />
+      <PlanChoiceDialog sessionId={session.id} input={input} />
       {trigger && (
         <div className="composer-popup">
           <div className="flex items-center justify-between px-3 py-2 text-xs text-muted-foreground">

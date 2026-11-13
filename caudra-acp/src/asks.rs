@@ -43,6 +43,8 @@ use crate::{elicitation, locked, permissions};
 /// The client `_meta` flag that asks for questions through
 /// `session/request_permission` instead of form elicitation.
 pub(crate) const CLIENT_QUESTIONS_VIA_PERMISSION: &str = "caudra/questionsViaPermission";
+/// The client `_meta` flag that has a prompt needing a Plan choice refused until it carries one.
+pub(crate) const CLIENT_PLAN_CHOICE: &str = "caudra/planChoice";
 /// A client that relied on that convention before the flag existed, so it is
 /// still matched by name.
 pub(crate) const PERMISSION_QUESTION_CLIENT: &str = "openmausbot";
@@ -76,6 +78,9 @@ pub(crate) struct ClientProfile {
     pub(crate) child_tier: ChildTier,
     /// Whether the client runs `type: "terminal"` auth methods.
     pub(crate) terminal_auth: bool,
+    /// Whether the client makes the Plan choice the TUI asks a person, so a prompt that needs
+    /// one is refused until it carries it.
+    pub(crate) plan_choice: bool,
 }
 
 /// The session updates ACP lets an agent send only to a client that said it
@@ -98,12 +103,15 @@ impl ClientProfile {
     pub(crate) fn from_initialize(request: &InitializeRequest) -> Self {
         let capabilities = &request.client_capabilities;
         let session = capabilities.session.as_ref();
-        let flagged = capabilities
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.get(CLIENT_QUESTIONS_VIA_PERMISSION))
-            .and_then(Value::as_bool)
-            == Some(true);
+        let flag = |name: &str| {
+            capabilities
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get(name))
+                .and_then(Value::as_bool)
+                == Some(true)
+        };
+        let flagged = flag(CLIENT_QUESTIONS_VIA_PERMISSION);
         let legacy = request
             .client_info
             .as_ref()
@@ -127,6 +135,7 @@ impl ClientProfile {
                 .is_some_and(|options| options.boolean.is_some()),
             child_tier: ChildTier::of(capabilities),
             terminal_auth: capabilities.auth.terminal,
+            plan_choice: flag(CLIENT_PLAN_CHOICE),
         }
     }
 

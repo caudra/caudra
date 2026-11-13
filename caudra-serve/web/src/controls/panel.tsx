@@ -17,11 +17,13 @@ import {
   type WorkflowEntry,
   type WorkflowRun,
 } from "@/acp/controls"
+import { DENSITIES, DENSITY_GROUP, DENSITY_LABELS, DENSITY_NOTES, setDensity, useDensity } from "@/chat/density"
 import { mergedRuns, runActions } from "@/controls/model"
 import { ControlSection, LiveSwitch, RetryNow, SaidLine, SELECT_STYLE, useControl } from "@/controls/parts"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { useClickOutside } from "@/hooks/use-click-outside"
 import { usePhoneLayout } from "@/hooks/use-mobile"
 import { hideKeyboard } from "@/lib/soft-keyboard"
@@ -266,6 +268,33 @@ function AutomationControls({ sessionId, ready }: { sessionId: string; ready: bo
   )
 }
 
+function DensityControl({ sessionId }: { sessionId: string }) {
+  const density = useDensity(sessionId)
+  return (
+    <ControlSection title={DENSITY_GROUP}>
+      <ToggleGroup
+        type="single"
+        role="radiogroup"
+        aria-label={DENSITY_GROUP}
+        variant="outline"
+        spacing={0}
+        value={density}
+        onValueChange={(value) => {
+          const chosen = DENSITIES.find((choice) => choice === value)
+          if (chosen) setDensity(sessionId, chosen)
+        }}
+      >
+        {DENSITIES.map((choice) => (
+          <ToggleGroupItem key={choice} value={choice} className="min-h-11 px-4 text-muted-foreground md:min-h-9 data-[state=on]:bg-foreground/15 data-[state=on]:text-foreground">
+            {DENSITY_LABELS[choice]}
+          </ToggleGroupItem>
+        ))}
+      </ToggleGroup>
+      <p className="text-xs text-muted-foreground">{DENSITY_NOTES[density]}</p>
+    </ControlSection>
+  )
+}
+
 function Unrevert({ sessionId, ready }: { sessionId: string; ready: boolean }) {
   const unrevert = useApp((state) => state.unrevert)
   const { said, pending, run } = useControl()
@@ -315,13 +344,14 @@ export default function ControlsPanel({ sessionId, close }: { sessionId: string;
           <h2 id={titleId} className="font-medium">
             Session controls
           </h2>
-          <p className="text-xs text-muted-foreground">Shows only the controls this session supports.</p>
+          <p className="text-xs text-muted-foreground">Shows how this browser draws the session, and the controls the session supports.</p>
         </div>
         <Button variant="ghost" size="icon" className="size-11 shrink-0" aria-label="Close session controls" onClick={close}>
           <XIcon />
         </Button>
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto" data-testid="controls-body">
+        <DensityControl sessionId={sessionId} />
         {(has(GOAL_FEATURE) || has(AUTOPILOT_FEATURE)) && (
           <GoalControls sessionId={sessionId} ready={ready} goal={has(GOAL_FEATURE)} autopilot={has(AUTOPILOT_FEATURE)} />
         )}

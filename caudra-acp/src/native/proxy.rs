@@ -228,6 +228,7 @@ impl RemoteControl {
                 Ok(Op::QueueSubmit {
                     prompt: input_prompt(&input),
                     admission: PromptAdmission::Queue,
+                    plan_choice: None,
                 }),
                 reply,
                 |outcome| match QueueAdmission::try_from(outcome)?.outcome {
@@ -458,12 +459,14 @@ impl RemoteControl {
             QueueRequest::Submit {
                 prompt,
                 admission,
+                plan_choice,
                 reply,
                 ..
             } => self.ask(
                 Ok(Op::QueueSubmit {
                     prompt: queue_prompt(prompt),
                     admission,
+                    plan_choice,
                 }),
                 reply,
                 QueueAdmission::try_from,
@@ -637,7 +640,8 @@ async fn answered<T>(
     reply.send(asking.outcome().await.and_then(answer));
 }
 
-/// Every control a remote tab asks of its host but what only the host's own front end does.
+/// Every control a remote tab asks of its host but what only the host's own front end does, and
+/// a Plan choice, which a host from before it drops without a word.
 fn remote_capabilities() -> ControlCapabilities {
     ControlCapabilities::matching(|capability| {
         !matches!(
@@ -646,6 +650,7 @@ fn remote_capabilities() -> ControlCapabilities {
                 | UnsupportedControl::ClientState
                 | UnsupportedControl::ResetHistory
                 | UnsupportedControl::QueuedPrompts
+                | UnsupportedControl::PlanChoice
         )
     })
 }
@@ -963,6 +968,7 @@ pub(super) fn queue_operation(ask: QueueAsk) -> WireOperation {
         } => Op::QueueSubmit {
             prompt: input_prompt(&input),
             admission,
+            plan_choice: None,
         },
     }
 }
@@ -1030,7 +1036,7 @@ mod tests {
     use std::time::Instant;
 
     use caudra_agent::native::{FromWire, WireQueueListing};
-    use caudra_agent::session::control::{Leave, QueuedMode};
+    use caudra_agent::session::control::{Leave, PlanChoice, QueuedMode};
     use caudra_agent::session::queue::queue;
     use caudra_agent::session::session_queue::SessionQueue;
     use caudra_agent::session::snapshot::SessionSnapshot;
@@ -1172,6 +1178,17 @@ mod tests {
         || refusal(|reply| SessionCommand::Queue(QueueRequest::Get { id: QueueItemId::new(), reply })),
         UnsupportedControl::QueuedPrompts ;
         "get"
+    )]
+    #[test_case(
+        || refusal(|reply| SessionCommand::Queue(QueueRequest::Submit {
+            prompt: QueuePrompt::Prepared(Box::new(with_document())),
+            admission: PromptAdmission::Steer,
+            controller: None,
+            plan_choice: Some(PlanChoice::Stop),
+            reply,
+        })),
+        UnsupportedControl::PlanChoice ;
+        "plan_choice"
     )]
     #[test_case(
         || refusal(|reply| SessionCommand::Mcp {
@@ -1336,6 +1353,7 @@ mod tests {
                 data: Some(DOCUMENT_BYTES.into()),
             }]),
             admission: PromptAdmission::Queue,
+            plan_choice: None,
         } ;
         "documents"
     )]

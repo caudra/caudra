@@ -1340,6 +1340,7 @@ mod tests {
         orca_initialize, params, parse, prompt_params, reading_files, resuming_interrupted,
         script_for, stopping_slowly, titling, update_kind, updates, viewing_images, writing_files,
     };
+    use crate::asks::CLIENT_PLAN_CHOICE;
     use crate::btw::{BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_STARTED, BTW_UPDATE, STILL_ANSWERING};
     use crate::changes::{
         DIFF, MAX_DIFF_BYTES, SESSION_CHANGES, SESSION_CHANGES_DIFF, TOO_LARGE, UNKNOWN_TURN,
@@ -1348,6 +1349,7 @@ mod tests {
         CLIENT_CHILD_WORK, SUBAGENT_CANCEL, SUBAGENT_FINISHED, SUBAGENT_SPAWNED,
     };
     use crate::claims::{IdleClose, SESSION_CLOSED_METHOD};
+    use crate::dispatch::SESSION_SET_MODE;
     use crate::errors::{
         BEING_REMOVED, DATA_DETAILS, PROMPT_ACTIVE, SHUTTING_DOWN, START_FAILED, STILL_STOPPING,
         TRY_AGAIN_ERROR_CODE,
@@ -1355,6 +1357,7 @@ mod tests {
     use crate::lifecycle::{
         META_INTERRUPTED, META_INTERRUPTION_OPEN, META_LEAVE_INTERRUPTED, META_MODEL, StartStep,
     };
+    use crate::methods::MODE_PLAN;
     use crate::outbound::shape::NOT_SHOWN_IN_THE_BROWSER;
     use crate::outbound::{
         CANCEL_REQUEST_METHOD, INTERRUPTION_ENDED_METHOD, REQUEST_RESOLVED_METHOD,
@@ -1371,7 +1374,7 @@ mod tests {
     };
     use crate::translate::{META_DOCUMENTS, META_NAMESPACE};
     use crate::transport::MAX_LINE_BYTES;
-    use crate::turn::DELIVERY_QUEUE;
+    use crate::turn::{DELIVERY_QUEUE, META_DELIVERY, META_PLAN_CHOICE, PLAN_CHOICE_STOP};
     use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard};
 
     const PROJECT: &str = "project";
@@ -1480,6 +1483,8 @@ mod tests {
     /// The continued subagent's turn, and the turn its parent may be woken
     /// to for each of the subagent's two ends.
     const CONTINUATION_REPLIES: usize = 3;
+    /// The turn's call delegating to a background subagent, the turn going on, and the subagent.
+    const BUILD_WORK_REQUESTS: usize = 3;
     const ALLOW_ONCE: &str = "allow_once";
     const REJECT_ONCE: &str = "reject_once";
     const RESOURCE_NOT_FOUND: i64 = -32002;
@@ -3345,6 +3350,66 @@ mod tests {
             );
             assert_eq!(&ended["subagentId"], task_id, "{ended}");
             assert_eq!(ended["status"], COMPLETED, "{ended}");
+        });
+    }
+
+    /// A Plan prompt whose choice is to stop the Build work in hand stops the running turn and
+    /// the session's background work with it, as the TUI's Stop does, and then runs.
+    #[test]
+    fn a_plan_choice_to_stop_ends_the_turn_and_its_background_work() {
+        isolated(|| {
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                delegating(params(SELECTED_SPEC, models))
+            });
+            let mut prompter = host.connect_as(&json!({"_meta": {
+                STRUCTURED_OUTPUT: 1,
+                CLIENT_CHILD_WORK: true,
+                CLIENT_PLAN_CHOICE: true,
+            }}));
+            let (cwd, script) = prompter.project(PROJECT);
+            let (sid, _) = prompter.open(&cwd);
+            script.reply(Reply::BackgroundTask { id: TASK_CALL_ID });
+            script.reply(Reply::Hang);
+            script.reply(Reply::Hang);
+            let running = prompter.prompt(&sid, PROMPT);
+            loop {
+                let frame = prompter.next();
+                if frame["method"] == REQUEST_PERMISSION {
+                    prompter.answer(&frame, ALLOW_ONCE);
+                }
+                if frame["method"] == SUBAGENT_SPAWNED {
+                    break;
+                }
+            }
+            for _ in 0..BUILD_WORK_REQUESTS {
+                script.requested();
+            }
+            let planning = prompter.request(
+                SESSION_SET_MODE,
+                json!({"sessionId": sid, "modeId": MODE_PLAN}),
+            );
+            prompter.response(planning);
+
+            let mut params = prompt_params(&sid, QUEUED);
+            params["_meta"] = json!({META_NAMESPACE: {
+                META_DELIVERY: DELIVERY_QUEUE,
+                META_PLAN_CHOICE: PLAN_CHOICE_STOP,
+            }});
+            let stopping = prompter.request(methods::SESSION_PROMPT, params);
+            let mut seen = prompter.until_response(running);
+            script.reply(Reply::Text(REPLY));
+            seen.extend(prompter.until_response(stopping));
+            if !seen.iter().any(subagent_finished) {
+                seen.extend(prompter.until(subagent_finished));
+            }
+            host.shutdown();
+
+            let answered =
+                |id| &seen.iter().find(|frame| is_response(frame, id)).unwrap()["result"];
+            assert_eq!(answered(running)["stopReason"], CANCELLED);
+            assert_eq!(answered(stopping)["stopReason"], END_TURN);
+            let ended = &seen.iter().find(|frame| subagent_finished(frame)).unwrap()["params"];
+            assert_eq!(ended["status"], CANCELLED, "{ended}");
         });
     }
 

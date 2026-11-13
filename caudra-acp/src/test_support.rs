@@ -367,6 +367,7 @@ pub(crate) fn owe_named(pending: &PendingState, id: i64, prompt_id: &str) {
             identity: PromptIdentity::new(prompt_id.to_owned()),
             delivery: Delivery::Start,
             message: None,
+            plan_choice: None,
         },
         Controller {
             id: CaudraId::generate(),

@@ -1,7 +1,7 @@
 import { opensWide } from "@/chat/tools/model"
 import { toolEntry } from "@/chat/tools/registry"
 import { workSummary } from "@/chat/tools/summary"
-import { lastTurn, turnKeys, type Turn } from "@/chat/turns"
+import { lastTurn, PROMPT_KEY, turnKeys, type Turn } from "@/chat/turns"
 import type { ChatItem, Transcript } from "@/chat/types"
 
 export type SingleKind =
@@ -48,7 +48,6 @@ export interface DerivedRows {
 }
 
 const GROUP_LIMIT = 50
-const PROMPT_KEY = "user:"
 /** Text lengths that part one size class from the next, so the list averages
  * the height of a long message apart from a short one's. */
 const TEXT_BUCKETS = [512, 2048, 8192, 32768]

@@ -8,7 +8,7 @@ use crate::change_requests::{
     ChangeRequestBranches, ChangeRequestEditing, ChangeRequestReview, ChangeRequestTriage,
     ChangeRequests, ViewedFiles,
 };
-use crate::connection::{Connection, Credential, CredentialSource, Host};
+use crate::connection::{Connection, Credential, CredentialSource, Host, RequestPolicy};
 use crate::issues::IssueTracker;
 use crate::media::Media;
 use crate::model::{Account, MergeMethod, ReferenceKind, UpdateMethod};
@@ -93,6 +93,8 @@ pub struct Capabilities {
     pub issues_need_repository: bool,
     pub merge_methods: &'static [MergeMethod],
     pub resolve_threads: bool,
+    /// Whether a line comment may span several lines.
+    pub comment_ranges: bool,
     pub drafts: bool,
     /// Whether a change request can be opened from the web UI.
     pub create_change_requests: bool,
@@ -130,6 +132,8 @@ pub struct Descriptor {
     pub name: &'static str,
     /// `None` when the user must name the host, as for a self-hosted service.
     pub default_host: Option<&'static str>,
+    /// When set, the only host this service connects to.
+    pub fixed_host: Option<&'static str>,
     pub host_label: &'static str,
     pub host_placeholder: &'static str,
     pub sources: &'static [CredentialSource],
@@ -145,6 +149,12 @@ pub struct Descriptor {
 /// runtime's threads.
 pub trait Integration: Send + Sync {
     fn descriptor(&self) -> &'static Descriptor;
+
+    /// How many requests each connection may have in flight, and how long
+    /// an answer stays fresh.
+    fn request_policy(&self) -> RequestPolicy {
+        RequestPolicy::DEFAULT
+    }
 
     /// Who `connection`'s credential signs in as, which also proves it works.
     fn probe(&self, connection: &Connection) -> Result<Account, IntegrationError>;

@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"r4","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"call_1"},"options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"}]}}

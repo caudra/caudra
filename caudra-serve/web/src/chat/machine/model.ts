@@ -1,6 +1,10 @@
+import type { ContentBlock } from "@agentclientprotocol/sdk"
+
+import type { QueuedDelivery } from "@/acp/controls"
 import type { ChatPlacement } from "@/center/model"
 import type { Failure } from "@/chat/machine/messages"
 import type { Ask, ChatEvent, ChatSession } from "@/chat/types"
+import type { Draft } from "@/composer/draft"
 import type { ModelCatalog } from "@/composer/catalog"
 import type { LinkEnd } from "@/lib/link-end"
 import type { NodeId } from "@/lib/node"
@@ -41,6 +45,27 @@ export interface ChatView {
   taskTranscriptSaves: Record<string, Record<string, TranscriptSaved>>
   /** The child conversation each session shows beside or over its own, by session id. */
   openChildren: Record<string, string>
+  /** The prompts each session's server refused until the person says how they run in Plan, oldest first. */
+  planChoices: Record<string, HeldPrompt[]>
+}
+
+/** A prompt as this page sent it, which a Plan choice sends again. */
+export interface HeldPrompt {
+  content: ContentBlock[]
+  steer: boolean
+  delivery?: QueuedDelivery
+  /** The composer's draft it came from, which a refusal puts back. */
+  draft: Draft
+}
+
+/** A prompt sent to a session that may refuse it for a Plan choice, until it
+ * is answered or its echo shows the server took it. */
+export interface Outgoing {
+  sessionId: string
+  messageId: string
+  prompt: HeldPrompt
+  /** It went out again with a Plan choice, after its draft left the composer. */
+  chosen?: true
 }
 
 /** What the rest of the page holds that the chat reads but never changes. */
@@ -148,6 +173,8 @@ export interface ChatModel extends ChatView {
   reopening: Record<string, true>
   /** The message ids of prompts this page sent. */
   sent: Record<string, true>
+  /** Prompts sent to sessions that may refuse them for a Plan choice, by prompt id. */
+  outgoing: Record<string, Outgoing>
   /** The owner's ids of the native questions this page answered. */
   answeredHere: Record<string, true>
   directoryAsks: { running: number; waiting: number[] }
@@ -165,6 +192,7 @@ export function initialView(): ChatView {
     orchestrationRevision: {},
     taskTranscriptSaves: {},
     openChildren: {},
+    planChoices: {},
   }
 }
 
@@ -184,6 +212,7 @@ export function initialModel(view: ChatView = initialView()): ChatModel {
     tooBig: {},
     reopening: {},
     sent: {},
+    outgoing: {},
     answeredHere: {},
     directoryAsks: { running: 0, waiting: [] },
     nextChannel: 0,
@@ -202,6 +231,7 @@ export function viewOf(state: ChatView): ChatView {
     orchestrationRevision: state.orchestrationRevision,
     taskTranscriptSaves: state.taskTranscriptSaves,
     openChildren: state.openChildren,
+    planChoices: state.planChoices,
   }
 }
 
@@ -219,6 +249,7 @@ export function changedView(previous: ChatView, next: ChatView): Partial<ChatVie
   note("orchestrationRevision")
   note("taskTranscriptSaves")
   note("openChildren")
+  note("planChoices")
   return changed
 }
 

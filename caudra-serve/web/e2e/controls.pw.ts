@@ -1,13 +1,24 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Page, type TestInfo } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { loggedEffects } from "./actions"
-import { AFTER_COMPACT_PROMPT, AFTER_COMPACT_REPLY, CANCEL_PROMPT, CANCEL_STATUS, UNSCRIPTED_REPLY } from "./model"
+import {
+  AFTER_COMPACT_PROMPT,
+  AFTER_COMPACT_REPLY,
+  CANCEL_PROMPT,
+  CANCEL_STATUS,
+  PLAN_QUEUE_PROMPT,
+  PLAN_QUEUE_REPLY,
+  PLAN_STOP_PROMPT,
+  PLAN_STOP_REPLY,
+  UNSCRIPTED_REPLY,
+} from "./model"
 import { dragRow, shownOnTop, trayRows } from "./queue"
-import { lastTurnMenu, textsInOrder } from "./timeline"
+import { PLAN_MODE, switchMode } from "./settings"
+import { lastTurnMenu, shoot, textsInOrder } from "./timeline"
 import {
   AUTOMATION_FEATURE,
   AUTOPILOT_FEATURE,
@@ -18,6 +29,10 @@ import {
   COMPACT_PROMPT,
   GOAL_FEATURE,
   LIVE_SWITCH_FEATURE,
+  PLAN_CHOICE_CODE,
+  PLAN_CHOICE_FEATURE,
+  PLAN_CHOICE_KIND,
+  PLAN_CHOICE_TEXTS,
   QUEUE_LANES_FEATURE,
   QUEUE_REFUSAL_TEXTS,
   RETRY_NOW_FEATURE,
@@ -27,6 +42,7 @@ import {
   WORKFLOW_FEATURE,
 } from "../src/acp/controls"
 import { MENU_LABELS, NEXT_LABEL } from "../src/composer/send-keys"
+import { DENSITY_GROUP, DENSITY_LABELS, DENSITY_NOTES } from "../src/chat/density"
 
 const NOT_OFFERED = [
   WORKFLOW_FEATURE,
@@ -35,13 +51,25 @@ const NOT_OFFERED = [
 const COMPACTED = "Context compacted"
 const STOPPED = "Stopped."
 const BEHIND_COMPACT = "Wait behind the compact."
+const SHOTS = "p7-density"
 const QUEUE_ORDER = ["_caudra/queue/place", "_caudra/queue/move"]
+const SESSION_PROMPT = "session/prompt"
+const PLAN_SHOTS = "stage2-plan-choice"
+const BUILD_MODE = "Build"
 const exec = promisify(execFile)
+
+interface Runtime {
+  binary: string
+  project: string
+  env: Record<string, string>
+  modelOrigin: string
+}
 
 interface Answered {
   method: string
-  params: { _meta?: { caudra?: { runId?: number } } }
+  params: { _meta?: { caudra?: { runId?: number; messageId?: string; planChoice?: string } } }
   result?: { _meta?: { caudra?: { features?: string[]; cancel?: { status: string; runId?: number } } } }
+  error?: { code: number; data?: { kind?: string } }
 }
 
 /** Every request the page sent that the server answered, with its answer. */
@@ -56,7 +84,7 @@ function recordAnswers(page: Page): Answered[] {
     socket.on("framereceived", ({ payload }) => {
       const frame = JSON.parse(payload.toString())
       const request = frame.method === undefined ? sent.get(frame.id) : undefined
-      if (request) answered.push({ method: request.method, params: request.params, result: frame.result })
+      if (request) answered.push({ method: request.method, params: request.params, result: frame.result, error: frame.error })
     })
   })
   return answered
@@ -65,6 +93,7 @@ function recordAnswers(page: Page): Answered[] {
 async function holdRun(page: Page, prompt: string, runs: number) {
   const input = page.getByTestId("prompt")
   await input.fill(prompt)
+  await expect(page.getByTestId("send")).toBeEnabled()
   await input.press("Enter")
   await expect(page.getByText(CANCEL_STATUS, { exact: true })).toHaveCount(runs)
   await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "true")
@@ -85,25 +114,30 @@ async function stopRun(page: Page, answered: Answered[]): Promise<number> {
   return runId!
 }
 
-test("a server session offers only its own controls, fences Stop to the seen run and compacts", async ({ page }, info) => {
-  test.setTimeout(120_000)
-  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
-  const project = join(runtime.project, `controls-${info.project.name}`)
+/** Logs in and opens a new session on a git project of its own named `name`. */
+async function openSession(page: Page, info: TestInfo, runtime: Runtime, name: string) {
+  const project = join(runtime.project, `${name}-${info.project.name}`)
   await mkdir(project, { recursive: true })
   await writeFile(join(project, "fixture.txt"), "Fenced stop fixture.\n")
-  await exec("git", ["init", "-b", "controls-test"], { cwd: project, env: runtime.env })
+  await exec("git", ["init", "-b", `${name}-test`], { cwd: project, env: runtime.env })
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
+  await page.getByTestId("cwd").fill(project)
+  await page.getByTestId("new-session").click()
+  await expect(page.getByTestId("prompt")).toBeVisible()
+}
+
+test("a server session offers only its own controls, fences Stop to the seen run and compacts", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const answered = recordAnswers(page)
   const errors: string[] = []
   page.on("pageerror", (error) => errors.push(error.message))
   try {
-    const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
-    await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-    await expect(page.getByTestId("new-session-flow")).toBeVisible()
-    if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-    await page.getByTestId("cwd").fill(project)
-    await page.getByTestId("new-session").click()
+    await openSession(page, info, runtime, "controls")
     const input = page.getByTestId("prompt")
-    await expect(input).toBeVisible()
     const phone = info.project.name === "phone"
 
     const features = answered.find((entry) => entry.method === "session/new")?.result?._meta?.caudra?.features ?? []
@@ -114,6 +148,18 @@ test("a server session offers only its own controls, fences Stop to the seen run
     await page.getByTestId("open-controls").click()
     await expect(page.getByRole("button", { name: "Engage autopilot", exact: true })).toBeVisible()
     await expect(page.getByLabel("Goal condition")).toBeVisible()
+    const density = page.getByRole("radiogroup", { name: DENSITY_GROUP })
+    const timeline = page.getByTestId("timeline")
+    await expect(density.getByRole("radio", { name: DENSITY_LABELS.auto })).toBeChecked()
+    await density.getByRole("radio", { name: DENSITY_LABELS.compact }).click()
+    await expect(timeline).toHaveAttribute("data-density", "compact")
+    await expect(page.getByText(DENSITY_NOTES.compact, { exact: true })).toBeVisible()
+    await shoot(page, info, SHOTS, "02-density", page.getByTestId("controls-panel"))
+    await page.reload()
+    await expect(timeline).toHaveAttribute("data-density", "compact")
+    await page.getByTestId("open-controls").click()
+    await density.getByRole("radio", { name: DENSITY_LABELS.auto }).click()
+    await expect(timeline).toHaveAttribute("data-density", "auto")
     const closeControls = page.getByRole("button", { name: "Close session controls", exact: true })
     await closeControls.click()
     const controls = page.getByTestId("controls-panel")
@@ -185,6 +231,90 @@ test("a server session offers only its own controls, fences Stop to the seen run
     await expect(page.getByText(AFTER_COMPACT_REPLY, { exact: true })).toBeVisible()
     await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
     await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-controls-compacted.png`), animations: "disabled" })
+    expect(errors).toEqual([])
+  } finally {
+    await page.request.post(`${runtime.modelOrigin}/release`)
+  }
+})
+
+/** Sends `text` from the message box while the session plans behind Build
+ * work, once the server refused it for a choice and the page asks for one. */
+async function refusedForChoice(page: Page, answered: Answered[], text: string) {
+  const prompts = () => answered.filter((entry) => entry.method === SESSION_PROMPT)
+  const before = prompts().length
+  const input = page.getByTestId("prompt")
+  await input.fill(text)
+  await input.press("Enter")
+  const dialog = page.getByRole("dialog", { name: PLAN_CHOICE_TEXTS.title, exact: true })
+  await expect(dialog).toBeVisible()
+  await expect.poll(() => prompts().length).toBe(before + 1)
+  const refused = prompts()[before]
+  expect(refused.error).toMatchObject({ code: PLAN_CHOICE_CODE, data: { kind: PLAN_CHOICE_KIND } })
+  expect(refused.params._meta?.caudra?.planChoice).toBeUndefined()
+  return { dialog, messageId: refused.params._meta?.caudra?.messageId }
+}
+
+/** The prompt the page sent again with `choice`, once the server answered it. */
+async function resent(answered: Answered[], choice: string) {
+  await expect.poll(() => answered.some((entry) => entry.params._meta?.caudra?.planChoice === choice)).toBe(true)
+  return answered.find((entry) => entry.params._meta?.caudra?.planChoice === choice)!
+}
+
+test("a prompt that would plan behind Build work asks how it goes in, and keeps the draft until it is chosen", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const answered = recordAnswers(page)
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  const phone = info.project.name === "phone"
+  const chat = page.getByTestId("chat")
+  try {
+    await openSession(page, info, runtime, "plan-choice")
+    const input = page.getByTestId("prompt")
+    expect(answered.find((entry) => entry.method === "session/new")?.result?._meta?.caudra?.features).toContain(PLAN_CHOICE_FEATURE)
+
+    await holdRun(page, CANCEL_PROMPT, 1)
+    await switchMode(page, PLAN_MODE)
+    const kept = await refusedForChoice(page, answered, PLAN_QUEUE_PROMPT)
+    await expect(kept.dialog.getByRole("button")).toHaveText([PLAN_CHOICE_TEXTS.keepEditing, PLAN_CHOICE_TEXTS.queue, PLAN_CHOICE_TEXTS.stop])
+    await expect(input).toHaveValue(PLAN_QUEUE_PROMPT)
+    await shoot(page, info, PLAN_SHOTS, "01-plan-choice")
+    await page.keyboard.press("Escape")
+    await expect(kept.dialog).toHaveCount(0)
+    await expect(input).toHaveValue(PLAN_QUEUE_PROMPT)
+    await expect(input).toBeFocused()
+
+    const reloaded = await refusedForChoice(page, answered, PLAN_QUEUE_PROMPT)
+    await page.reload()
+    await expect(input).toHaveValue(PLAN_QUEUE_PROMPT)
+    await expect(reloaded.dialog).toHaveCount(0)
+    await expect(page.getByTestId("send")).toBeEnabled()
+
+    const queued = await refusedForChoice(page, answered, PLAN_QUEUE_PROMPT)
+    await queued.dialog.getByRole("button", { name: PLAN_CHOICE_TEXTS.queue, exact: true }).click()
+    await expect(queued.dialog).toHaveCount(0)
+    await expect(input).toHaveValue("")
+    const rows = await trayRows(page, phone)
+    await expect(rows.filter({ has: page.getByTestId("queue-row-text").getByText(PLAN_QUEUE_PROMPT, { exact: true }) })).toHaveCount(1)
+    await shoot(page, info, PLAN_SHOTS, "02-queued-in-plan")
+    if (phone) await page.keyboard.press("Escape")
+    await page.request.post(`${runtime.modelOrigin}/release`)
+    await expect(page.getByText(PLAN_QUEUE_REPLY, { exact: true })).toBeVisible()
+    await expect(chat).toHaveAttribute("data-busy", "false")
+    const queuedPrompt = await resent(answered, "queue")
+    expect(queuedPrompt.error).toBeUndefined()
+    expect(queuedPrompt.params._meta?.caudra?.messageId).not.toBe(queued.messageId)
+
+    await switchMode(page, BUILD_MODE)
+    await holdRun(page, `${CANCEL_PROMPT} Once more.`, 2)
+    await switchMode(page, PLAN_MODE)
+    const stopped = await refusedForChoice(page, answered, PLAN_STOP_PROMPT)
+    await stopped.dialog.getByRole("button", { name: PLAN_CHOICE_TEXTS.stop, exact: true }).click()
+    await expect(page.getByText(PLAN_STOP_REPLY, { exact: true })).toBeVisible()
+    await expect(chat).toHaveAttribute("data-busy", "false")
+    const stopPrompt = await resent(answered, "stop")
+    expect(stopPrompt.error).toBeUndefined()
+    expect(stopPrompt.params._meta?.caudra?.messageId).not.toBe(stopped.messageId)
     expect(errors).toEqual([])
   } finally {
     await page.request.post(`${runtime.modelOrigin}/release`)

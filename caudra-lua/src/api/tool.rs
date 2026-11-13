@@ -556,6 +556,7 @@ impl ToolInvocation for LuaToolInvocation {
                         is_error,
                         failure: is_error.then_some(reply.failure),
                         annotation: reply.annotation,
+                        result_tokens: None,
                         written_path: reply.written_path,
                         written_paths: Vec::new(),
                         remote_written_paths: false,

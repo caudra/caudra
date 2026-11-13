@@ -7,6 +7,12 @@
 .timeline-row {
   padding: 0.25rem 1rem 0;
 }
+/* The turn gutter's buttons take a finger's width here, so rows keep clear of them. */
+@media (pointer: coarse) and (min-width: 64rem) {
+  .timeline-row {
+    padding-right: 2.75rem;
+  }
+}
 .timeline-row:empty {
   padding: 0;
 }
@@ -20,6 +26,12 @@
   padding-top: 0.875rem;
 }
 .timeline-row:is([data-kind="notice"], [data-kind="ask"], [data-kind="compaction"], [data-kind="plan"], [data-kind="task"], [data-kind="subagent"]) {
+  padding-top: 0.5rem;
+}
+[data-density="compact"] .timeline-row[data-kind="prompt"]:not([data-row-index="0"]) {
+  padding-top: 1.25rem;
+}
+[data-density="compact"] .timeline-row[data-kind="reply"] {
   padding-top: 0.5rem;
 }
 
@@ -70,26 +82,31 @@
   font-size: 0.75rem;
   color: var(--muted-foreground);
 }
-/* Every fact carries its separator in front, and the facts start one separator
- * early, clipped, so no line, the first or a wrapped one, opens with a dot.
- * Nothing in the facts takes focus, so the clip cuts no focus ring. */
+/* Each fact's separator sits in the margin of the fact before it. A fact that
+ * starts a line puts its separator left of the box, where the clip hides it,
+ * so no line starts or ends with one. The clip leaves room for focus rings. */
 .turn-facts {
-  --turn-fact-separator: 1rem;
+  --turn-fact-gap: 1rem;
   display: flex;
   min-width: 0;
   flex: 1 1 auto;
   flex-wrap: wrap;
-  margin-inline-start: calc(-1 * var(--turn-fact-separator));
-  clip-path: inset(0 0 0 var(--turn-fact-separator));
+  margin-right: calc(-1 * var(--turn-fact-gap));
+  clip-path: inset(-100vmax -100vmax -100vmax -0.25rem);
   font-variant-numeric: tabular-nums;
 }
-.turn-facts:dir(rtl) {
-  clip-path: inset(0 var(--turn-fact-separator) 0 0);
+.turn-facts > span {
+  position: relative;
+  min-width: 0;
+  margin-right: var(--turn-fact-gap);
+  overflow-wrap: anywhere;
 }
-.turn-facts > span::before {
+.turn-facts > span + span::before {
   content: "·";
-  display: inline-block;
-  width: var(--turn-fact-separator);
+  position: absolute;
+  top: 0;
+  right: 100%;
+  width: var(--turn-fact-gap);
   text-align: center;
   opacity: 0.6;
 }

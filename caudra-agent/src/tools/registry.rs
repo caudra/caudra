@@ -29,6 +29,7 @@ use crate::permissions::{
     PermissionSubject, RemotePermissionIdentity,
 };
 use crate::template::Vars;
+use crate::types::Annotation;
 use crate::{AgentMode, BufferSnapshot, ToolInput, ToolOutput, ToolOutputLimits};
 
 use super::native::plan::PlanAccess;
@@ -348,6 +349,9 @@ pub struct ToolExecResult {
     /// is an error, and an unstated failure counts as [`ToolFailure::Other`].
     pub failure: Option<ToolFailure>,
     pub annotation: Option<String>,
+    /// The token estimate `annotation` quotes. Set only with it, through
+    /// [`Self::with_annotated`].
+    pub result_tokens: Option<u32>,
     pub written_path: Option<String>,
     pub written_paths: Vec<String>,
     pub remote_written_paths: bool,
@@ -367,6 +371,7 @@ impl From<Result<ToolOutput, String>> for ToolExecResult {
             is_error,
             failure: None,
             annotation: None,
+            result_tokens: None,
             written_path: None,
             written_paths: Vec::new(),
             remote_written_paths: false,
@@ -421,6 +426,13 @@ impl ToolExecResult {
 
     pub fn with_annotation(mut self, annotation: Option<String>) -> Self {
         self.annotation = annotation;
+        self.result_tokens = None;
+        self
+    }
+
+    pub fn with_annotated(mut self, annotation: Annotation) -> Self {
+        self.annotation = Some(annotation.text);
+        self.result_tokens = annotation.tokens;
         self
     }
 

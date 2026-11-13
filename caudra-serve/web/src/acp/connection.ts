@@ -51,11 +51,11 @@ import { readCatalog, type ModelCatalog } from "@/composer/catalog"
 import { outputPageSchema, RUNTIME_SHARED, structuredEventNotificationSchema, type OutputPage, type StructuredNotification } from "@/acp/structured"
 import { TASK_METHODS, taskReportSchema, type TaskReport } from "@/acp/tasks"
 import { FORK_METHOD, RENAME_METHOD, RENAME_FEATURE, ARRANGEMENT_FEATURE, RENAMED_NOTIFICATION, sessionFeatures, type ForkParams, type RenameParams } from "@/sessions/rename"
-import { taskGuideResultSchema, taskListResultSchema, taskTranscriptResultSchema } from "@/sessions/meta"
+import { taskBackgroundResultSchema, taskGuideResultSchema, taskListResultSchema, taskTranscriptResultSchema } from "@/sessions/meta"
 import { BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_STARTED, BTW_UPDATE, btwAskedSchema, btwCancelledSchema, btwEndedSchema, btwStartedSchema, btwUpdateSchema, type BtwAsked, type BtwEnded, type BtwStarted, type BtwUpdate } from "@/acp/btw"
 import { DIFF, SESSION_CHANGES, SESSION_CHANGES_DIFF, changeDiffSchema, changeViewSchema, changesPageSchema, type ChangeDiff, type ChangeView, type ChangesPage, type ChangesRequest, type EditRequest } from "@/acp/changes"
 import { MCP_RESOURCES, MCP_RESOURCE_READ, mcpReadSchema, mcpResourcesSchema, type McpRead, type McpResources } from "@/acp/mcp"
-import type { Guidance, TaskList, TranscriptPage, TranscriptPosition } from "@/orchestration/model"
+import type { BackgroundAnswer, Guidance, TaskList, TranscriptPage, TranscriptPosition } from "@/orchestration/model"
 import {
   NATIVE_QUESTION,
   PERMISSION_RESOLVED,
@@ -82,6 +82,7 @@ import {
   type OwnerQueue,
   type OwnerQueueChange,
   type QueueMutation,
+  type PlanChoice,
   type QueuedDelivery,
   type QuestionResolved,
 } from "@/acp/controls"
@@ -141,6 +142,7 @@ export type AskAnswer = RequestPermissionResponse | CreateElicitationResponse | 
 export interface AcpChannel {
   listTasks: (sessionId: string) => Promise<TaskList>
   guideTask: (sessionId: string, taskId: string, message: string, interrupt: boolean) => Promise<Guidance>
+  backgroundTask: (sessionId: string, taskId: string) => Promise<BackgroundAnswer>
   /** A page of a task's saved transcript; a child session's read names the snapshot it holds and the live ids no page showed. */
   taskTranscript: (sessionId: string, taskId: string, cursor: TranscriptPosition, held?: { snapshotId?: string; have?: readonly string[] }) => Promise<TranscriptPage>
   /** The session's queue. */
@@ -186,7 +188,8 @@ export interface AcpChannel {
     content: ContentBlock[],
     steer: boolean,
     messageId?: string,
-    queued?: QueuedDelivery
+    queued?: QueuedDelivery,
+    planChoice?: PlanChoice
   ) => Promise<PromptResponse>
   cancel: (sessionId: string) => Promise<void>
   /** Closes a session for every client, which lets go of its lease. */
@@ -361,6 +364,8 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       taskListResultSchema.parse(await agent.request("_caudra/task/list", { sessionId })),
     guideTask: async (sessionId, taskId, message, interrupt) =>
       taskGuideResultSchema.parse(await agent.request("_caudra/task/guide", { sessionId, taskId, message, interrupt })),
+    backgroundTask: async (sessionId, taskId) =>
+      taskBackgroundResultSchema.parse(await agent.request("_caudra/task/background", { sessionId, taskId })),
     taskTranscript: async (sessionId, taskId, cursor, held = {}) =>
       taskTranscriptResultSchema.parse(
         await agent.request("_caudra/task/transcript", {
@@ -420,7 +425,7 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     loadSession: (sessionId, cwd) =>
       agent.request("session/load", { sessionId, cwd, mcpServers: [] }),
     listSessions: (cursor, cwd, archived) => agent.request("session/list", { ...(cursor === undefined ? {} : { cursor }), ...(cwd === undefined ? {} : { cwd }), ...(archived ? { _meta: { caudra: { archived: true } } } : {}) }),
-    prompt: (sessionId, promptId, content, steer, messageId, queued) =>
+    prompt: (sessionId, promptId, content, steer, messageId, queued, planChoice) =>
       agent.request("session/prompt", {
         sessionId,
         prompt: content,
@@ -428,7 +433,8 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
           promptId,
           caudra: {
             ...(messageId ? { messageId } : {}),
-            ...(queued ? { delivery: queued } : steer ? { delivery: STEER_DELIVERY } : {})
+            ...(queued ? { delivery: queued } : steer ? { delivery: STEER_DELIVERY } : {}),
+            ...(planChoice ? { planChoice } : {})
           }
         }
       }),

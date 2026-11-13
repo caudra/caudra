@@ -9,7 +9,8 @@ import { createAppStore, StoreContext } from "@/store"
 import { DelegationCard, SHOWN_STEPS } from "./delegation-card"
 import { applyLive, newConversation, type ChildConversation } from "./reconcile"
 import { ParentContext } from "./source"
-import { BRIEF, CHILD_STATES, DELEGATING, earlierSteps, ENDINGS, GUIDANCE_QUEUED, NEEDS_ANSWER, STOPPING, thinkingText, tokensText, toolCountText } from "./words"
+import { delegationKey } from "./session"
+import { BRIEF, CHILD_STATES, DELEGATED, DELEGATING, earlierSteps, ENDINGS, GUIDANCE_QUEUED, IN_BACKGROUND, NEEDS_ANSWER, STOPPING, thinkingText, tokensText, toolCountText } from "./words"
 
 const PARENT = "parent"
 const CHILD = "find-the-callers"
@@ -19,6 +20,7 @@ const NESTED_CALL = "delegate-deeper"
 const MODEL = "scripted/scripted"
 const THINKING = "high"
 const TOKENS = 1_200
+const LONG_CHILD_STEPS = 200
 const ERROR = "The model refused the request."
 const RESULT = "Three callers, all in `src/chat`."
 const REPORT = "Halfway through the callers."
@@ -102,6 +104,14 @@ describe("a delegation card", () => {
     expect(steps(shown).map((step) => step.querySelector(".tool-target")!.textContent)).toEqual(["file-1.ts", "file-2.ts"])
   })
 
+  test.each<[string, Partial<Subagent>, string]>([
+    ["a child its call waits on is still being delegated", {}, DELEGATING],
+    ["a child moved to the background was delegated, as its call settled", { background: true }, DELEGATED],
+    ["a child that ended was delegated", { state: "completed" }, DELEGATED],
+  ])("%s", (_, overrides, verb) => {
+    expect(card(subagent(overrides), {}).querySelector(".delegation-head .tool-verb")!.textContent).toBe(verb)
+  })
+
   test.each(["off", "none"])("a child whose thinking is %s leaves thinking unsaid", (thinking) => {
     expect(facts(card(subagent({ thinking }), {}))[0]).toEqual([MODEL])
   })
@@ -125,21 +135,35 @@ describe("a delegation card", () => {
     ["an ask at the call that started it", [permission()], { parentToolCallId: ASKED_CALL }, NEEDS_ANSWER],
     ["a stop it has not answered", [], {}, STOPPING],
     ["guidance it has not taken", [], { stopping: undefined }, GUIDANCE_QUEUED],
+    ["a move to the background", [], { stopping: undefined, queuedGuidance: undefined, background: true }, IN_BACKGROUND],
   ] as const)("a working child with %s says so before anything below it", (_, asks, overrides, word) => {
     const shown = card(subagent({ stopping: true, queuedGuidance: [{ id: 1, text: GUIDANCE }], ...overrides }), {}, [], {}, [...asks])
 
     expect(standing(shown)).toBe(word)
   })
 
-  test("an ask of a child its child started is an ask the card waits on", () => {
+  test.each<[string, string | undefined]>([
+    ["names no session", undefined],
+    ["names the delegating child's session", `${PARENT}/${CHILD}`],
+  ])("an ask of a child its child started is an ask the card waits on, where the server %s", (_name, parentSessionId) => {
     const nested = call(NESTED_CALL, "task", { description: "Read the tests" })
     const conversations = { [CHILD]: conversation(CHILD, [nested]), [GRANDCHILD]: conversation(GRANDCHILD, []) }
-    const grandchild = subagent({ id: GRANDCHILD, label: "Read the tests", childSessionId: `${PARENT}/${GRANDCHILD}` })
+    const grandchild = subagent({ id: GRANDCHILD, label: "Read the tests", childSessionId: `${PARENT}/${GRANDCHILD}`, parentToolCallId: NESTED_CALL, parentSessionId })
 
-    const shown = card(subagent(), conversations, [grandchild], { [NESTED_CALL]: GRANDCHILD }, [permission(`${PARENT}/${GRANDCHILD}`)])
+    const shown = card(subagent(), conversations, [grandchild], { [delegationKey(PARENT, parentSessionId, NESTED_CALL)]: GRANDCHILD }, [permission(`${PARENT}/${GRANDCHILD}`)])
 
     expect(standing(shown)).toBe(NEEDS_ANSWER)
     expect(shown.querySelector(".delegation-head")!.getAttribute("data-tone")).toBe("attention")
+  })
+
+  test.each<[string, string | undefined, string | undefined, string]>([
+    ["at its call in the delegating child's session", `${PARENT}/${CHILD}`, `${PARENT}/${CHILD}`, NEEDS_ANSWER],
+    ["at a call of the same id on the root", `${PARENT}/${CHILD}`, undefined, CHILD_STATES.working],
+    ["on the root, from a server that names no session", undefined, undefined, NEEDS_ANSWER],
+  ])("a nested child waits on a fallback ask %s as its server places it", (_name, parentSessionId, askedIn, word) => {
+    const grandchild = subagent({ id: GRANDCHILD, childSessionId: `${PARENT}/${GRANDCHILD}`, parentToolCallId: ASKED_CALL, parentSessionId })
+
+    expect(standing(card(grandchild, {}, [subagent()], {}, [permission(askedIn)]))).toBe(word)
   })
 
   test("a finished child folds its result under the name of its ending, with what it used", () => {
@@ -183,13 +207,13 @@ describe("a delegation card", () => {
     expect(shown.querySelector('[data-testid="clock"]')).toBeNull()
   })
 
-  test("lists only the latest steps and counts the earlier ones", () => {
-    const calls = Array.from({ length: SHOWN_STEPS + 2 }, (_, index) => readFile(index))
+  test.each([SHOWN_STEPS + 2, LONG_CHILD_STEPS])("of %d steps, lists only the latest and counts the earlier ones", (count) => {
+    const calls = Array.from({ length: count }, (_, index) => readFile(index))
     const shown = card(subagent(), { [CHILD]: conversation(CHILD, calls) })
 
     expect(steps(shown)).toHaveLength(SHOWN_STEPS)
-    expect(shown.querySelector(".delegation-earlier")!.textContent).toBe(earlierSteps(2))
-    expect(steps(shown)[0].querySelector(".tool-target")!.textContent).toBe("file-2.ts")
+    expect(shown.querySelector(".delegation-earlier")!.textContent).toBe(earlierSteps(count - SHOWN_STEPS))
+    expect(steps(shown)[0].querySelector(".tool-target")!.textContent).toBe(`file-${count - SHOWN_STEPS}.ts`)
   })
 
   test("lists the steps of a child its child started under the call that started it", () => {

@@ -7,8 +7,11 @@ import { HOST, REPO, TIME, CONNECTION, DESCRIPTOR, DETAIL, REQUEST } from "./tes
 test("parses descriptors, connections and details without losing fields", () => {
   const catalog = { integrations: [DESCRIPTOR], connections: [CONNECTION] }
   expect(integrationsSchema.parse(catalog)).toEqual(catalog)
-  const { cli_name: _cli, ...older } = DESCRIPTOR
-  expect(integrationsSchema.parse({ ...catalog, integrations: [older] }).integrations[0]?.cli_name).toBeNull()
+  const { cli_name: _cli, fixed_host: _host, capabilities, ...older } = DESCRIPTOR
+  const { comment_ranges: _ranges, ...olderCapabilities } = capabilities
+  expect(integrationsSchema.parse({ ...catalog, integrations: [{ ...older, capabilities: olderCapabilities }] }).integrations[0]).toEqual(DESCRIPTOR)
+  const fixed = { ...DESCRIPTOR, fixed_host: HOST, capabilities: { ...capabilities, comment_ranges: false } }
+  expect(integrationsSchema.parse({ ...catalog, integrations: [fixed] }).integrations[0]).toEqual(fixed)
   expect(detailSchema.parse(DETAIL)).toEqual(DETAIL)
   expect(detailSchema.safeParse({ ...DETAIL, created_at: "yesterday" }).success).toBe(false)
   expect(detailSchema.safeParse({ ...DETAIL, permissions: { comment: true } }).success).toBe(false)
@@ -81,7 +84,7 @@ test("parses the capabilities a code host describes as data", () => {
     ...DESCRIPTOR.capabilities, reactions: true, viewed_files: "host" as const, update_methods: ["merge" as const, "rebase" as const],
     reference_sigils: [{ sigil: "#", kinds: ["issue" as const, "change_request" as const] }],
     autolinks: [{ form: "number" as const, sigil: "#", kinds: ["issue" as const, "change_request" as const], url: "https://{host}/{repo}/issues/{number}" }],
-    change_request_templates: { files: [".github/pull_request_template.md"], directories: [".github/PULL_REQUEST_TEMPLATE"], preferred: null },
+    change_request_templates: { files: [".forge/request_template.md"], directories: [".forge/REQUEST_TEMPLATE"], preferred: null },
   }
   expect(capabilitiesSchema.parse(capabilities)).toEqual(capabilities)
   expect(capabilitiesSchema.safeParse({ ...capabilities, viewed_files: "browser" }).success).toBe(false)

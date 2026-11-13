@@ -37,7 +37,7 @@ export function WindowControl({ paused, resume }: { paused: boolean; resume: () 
       {paused ? (
         <>
           {PAUSED} ·{" "}
-          <Button type="button" variant="link" size="xs" className="h-auto px-0" onClick={resume}>
+          <Button type="button" variant="link" size="xs" className="h-auto px-0 pointer-coarse:min-h-11" onClick={resume}>
             {RESUME}
           </Button>
         </>

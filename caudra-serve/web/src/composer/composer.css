@@ -114,8 +114,17 @@
   gap: 0.5rem;
   padding: 1rem 0.75rem calc(0.75rem + env(safe-area-inset-bottom));
 }
+/* The sheet stops at its own height, and the list scrolls within it. */
+.queue-sheet .queue-tray {
+  display: flex;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+}
 .queue-sheet .queue-list {
+  min-height: 0;
   max-height: none;
+  flex: 1 1 auto;
 }
 .queue-sheet .queue-header {
   padding-inline-end: 3rem;

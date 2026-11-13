@@ -5,13 +5,13 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use caudra_providers::TokenScale;
+use caudra_providers::{TokenScale, token_label};
 
 use super::elicitation::ElicitAction;
 use super::kind::McpServerKind;
 use super::protocol::{CallToolContent, CallToolResult};
 use super::{SEPARATOR, WIRE_SEPARATOR};
-use crate::types::{Answerer, CARD_ANNOTATION_SEPARATOR, LINE_NOUN, counted};
+use crate::types::{Annotation, Answerer, CARD_ANNOTATION_SEPARATOR, LINE_NOUN, counted};
 
 /// How an MCP call's start summary opens, ahead of its qualified name.
 pub const MCP_SUMMARY_PREFIX: &str = "mcp: ";
@@ -197,7 +197,7 @@ impl McpOutput {
 
     /// `JSON · 12 lines · 1 image`: what kind of text came back, how much of
     /// it, and what else came with it.
-    pub fn annotation(&self, scale: TokenScale) -> Option<String> {
+    pub fn annotation(&self, scale: TokenScale) -> Option<Annotation> {
         let bodies: Vec<(String, bool)> = self.blocks.iter().filter_map(McpBlock::body).collect();
         let lines: usize = bodies.iter().map(|(body, _)| body.lines().count()).sum();
         let mut parts = Vec::new();
@@ -208,8 +208,9 @@ impl McpOutput {
             parts.push(counted(lines, LINE_NOUN));
         }
         let model_text = self.model_text();
-        if !model_text.is_empty() {
-            parts.push(scale.label(&model_text));
+        let tokens = (!model_text.is_empty()).then(|| scale.count(&model_text));
+        if let Some(tokens) = tokens {
+            parts.push(token_label(tokens));
         }
         for (noun, count) in [
             (
@@ -233,7 +234,10 @@ impl McpOutput {
                 parts.push(counted(count, noun));
             }
         }
-        (!parts.is_empty()).then(|| parts.join(CARD_ANNOTATION_SEPARATOR))
+        (!parts.is_empty()).then(|| Annotation {
+            text: parts.join(CARD_ANNOTATION_SEPARATOR),
+            tokens,
+        })
     }
 
     fn count(&self, kind: impl Fn(&McpBlock) -> bool) -> usize {
@@ -447,9 +451,20 @@ mod tests {
     fn annotation_names_the_kind_size_and_tokens(raw: Value, expected: Option<&str>) {
         let output = McpOutput::from_result(result(raw));
         let tokens = token_label(estimate_tokens_cached(&output.model_text()));
+        let annotation = output.annotation(TokenScale::UNIT);
         assert_eq!(
-            output.annotation(TokenScale::UNIT),
+            annotation
+                .as_ref()
+                .map(|annotation| annotation.text.clone()),
             expected.map(|expected| expected.replace("{tokens}", &tokens))
+        );
+        assert_eq!(
+            annotation
+                .and_then(|annotation| annotation.tokens)
+                .map(token_label),
+            expected
+                .filter(|expected| expected.contains("{tokens}"))
+                .map(|_| tokens)
         );
     }
 

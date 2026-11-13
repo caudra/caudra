@@ -1,0 +1,28 @@
+{
+  "status": 200,
+  "headers": {
+    "x-total-count": "2"
+  },
+  "body": [
+    {
+      "filename": "src/greeting.rs",
+      "status": "added",
+      "additions": 3,
+      "deletions": 0,
+      "changes": 3,
+      "html_url": "https://gitea.example.test/octo/hello/src/commit/c0ffee0000000000000000000000000000000007/src/greeting.rs",
+      "contents_url": "https://gitea.example.test/api/v1/repos/octo/hello/contents/src/greeting.rs?ref=c0ffee0000000000000000000000000000000007",
+      "raw_url": "https://gitea.example.test/octo/hello/raw/commit/c0ffee0000000000000000000000000000000007/src/greeting.rs"
+    },
+    {
+      "filename": "src/main.rs",
+      "status": "changed",
+      "additions": 3,
+      "deletions": 1,
+      "changes": 4,
+      "html_url": "https://gitea.example.test/octo/hello/src/commit/c0ffee0000000000000000000000000000000007/src/main.rs",
+      "contents_url": "https://gitea.example.test/api/v1/repos/octo/hello/contents/src/main.rs?ref=c0ffee0000000000000000000000000000000007",
+      "raw_url": "https://gitea.example.test/octo/hello/raw/commit/c0ffee0000000000000000000000000000000007/src/main.rs"
+    }
+  ]
+}

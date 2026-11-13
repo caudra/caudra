@@ -50,9 +50,13 @@ pub(crate) const PROMPT_PDF_FEATURE: &str = "prompt/pdf";
 /// A side question may start a new thread. A session's owner that keeps its
 /// own threads never offers it.
 const BTW_NEW_THREAD_FEATURE: &str = "btw/newThread";
+/// A client that announced `caudra/planChoice` has a prompt needing a Plan choice refused until
+/// it carries `_meta.caudra.planChoice`.
+pub(crate) const PLAN_CHOICE_FEATURE: &str = "prompt/planChoice";
+const TASK_BACKGROUND_FEATURE: &str = "task/background";
 /// The `_caudra` extensions a structured client can build controls on; a
 /// server that sends no list predates every one of them.
-pub(crate) const FEATURES: [&str; 25] = [
+pub(crate) const FEATURES: [&str; 27] = [
     "queue",
     "queue/messageId",
     "queue/place",
@@ -78,6 +82,8 @@ pub(crate) const FEATURES: [&str; 25] = [
     "session/new/model",
     "diff",
     COMPOSE_FEATURE,
+    PLAN_CHOICE_FEATURE,
+    TASK_BACKGROUND_FEATURE,
 ];
 
 const SESSION_CONTROLS: [&str; 12] = [
@@ -140,7 +146,8 @@ fn session_features(state: &SessionState, capabilities: &ControlCapabilities) ->
                 "btw" | "btw/shared" | "btw/tasks" | BTW_NEW_THREAD_FEATURE => {
                     &[UnsupportedControl::AsideThreads]
                 }
-                "task/transcript" | "task/transcript/tail"
+                PLAN_CHOICE_FEATURE => &[UnsupportedControl::PlanChoice],
+                "task/transcript" | "task/transcript/tail" | TASK_BACKGROUND_FEATURE
                     if state.owner.background().is_none() =>
                 {
                     return false;
@@ -429,6 +436,17 @@ mod tests {
         assert!(features.contains(&"queue"));
         assert!(offered.iter().all(|&shown| shown == offered[0]));
         offered[0]
+    }
+
+    #[test_case(true => true ; "a_host_that_holds_a_prompt_for_it")]
+    #[test_case(false => false ; "a_tab_linked_to_another_host")]
+    fn the_plan_choice_feature_follows_the_control(holds_plan_choice: bool) -> bool {
+        let test = TestServer::with_session();
+        let capabilities = ControlCapabilities::matching(|capability| {
+            holds_plan_choice || *capability != UnsupportedControl::PlanChoice
+        });
+
+        session_features(test.session(), &capabilities).contains(&PLAN_CHOICE_FEATURE)
     }
 
     #[test]

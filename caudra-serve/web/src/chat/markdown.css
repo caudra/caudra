@@ -35,6 +35,12 @@
   .markdown blockquote > :last-child {
     margin-bottom: 0;
   }
+  /* Each paragraph takes its direction from its own first letter, so Arabic
+   * or Hebrew starts at the right in an English reply, and English at the
+   * left in a right-to-left one. */
+  .markdown :is(p, li, h1, h2, h3, h4, h5, h6, td, th) {
+    unicode-bidi: plaintext;
+  }
 
   .markdown :is(h1, h2, h3, h4, h5, h6) {
     margin-block: calc(var(--md-gap) * 1.5) var(--md-gap);

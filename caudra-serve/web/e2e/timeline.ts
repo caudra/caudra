@@ -67,7 +67,7 @@ export async function lastTurnMenu(page: Page): Promise<Locator> {
   const index = await footers.evaluateAll((elements) =>
     Math.max(...elements.map((element) => Number(element.closest<HTMLElement>("[data-row-index]")?.dataset.rowIndex)))
   )
-  return page.locator(`[data-row-index="${index}"]`).getByTestId("turn-usage").getByRole("button")
+  return page.locator(`[data-row-index="${index}"]`).getByTestId("turn-usage").locator(".turn-menu")
 }
 
 /** Opens the latest call that is still closed, scrolling up to it from the end, and returns its card. */

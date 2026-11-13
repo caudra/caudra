@@ -19,6 +19,7 @@ import { QueueTray, type TrayHandle } from "@/composer/queue-tray"
 import { AREA_ATTRIBUTE } from "@/composer/sortable"
 import { SendButton, SendHints } from "@/composer/send-button"
 import { hintText, NEXT_LABEL, SEND_LABEL } from "@/composer/send-keys"
+import { KEEPS_KEYBOARD } from "@/lib/soft-keyboard"
 import { controlsOf, noticeOf, StoreContext, type AppStore } from "@/store"
 import { FEATURES, listing, opened, placing, REVISION, SESSION, until, type OwnerAgent } from "@/test/owner-agent"
 import { tap, touch } from "@/test/touch"
@@ -37,6 +38,7 @@ const QUEUE_REMOVE = "_caudra/queue/remove"
 const QUEUE_DELIVERY = "_caudra/queue/delivery"
 const QUEUE_ADMISSION = "_caudra/queue/admission"
 const TAKEN_OVER_ID = 9
+const MANY_QUEUED = 40
 const ALL_FEATURES = [...FEATURES, QUEUE_PLACE_FEATURE, QUEUE_SEND_FEATURE, QUEUE_CONTENT_FEATURE, QUEUE_REPLACE_FEATURE]
 const REMOTE_FEATURES = [QUEUE_LANES_FEATURE]
 const roots: Root[] = []
@@ -103,6 +105,16 @@ test("the tray shows each section with its own count, and one row takes Tab", as
 
   expect([...container.querySelectorAll("h3")].map((heading) => heading.textContent)).toEqual([sectionHeading("next", 2), sectionHeading("held", 1)])
   expect(rows(container).map((row) => row.tabIndex)).toEqual([0, -1, -1])
+})
+
+test("forty waiting prompts are listed in one section, and the keyboard reaches the last of them", async () => {
+  const { container, handle } = await tray(ALL_FEATURES, undefined, listingOf(REVISION, Array.from({ length: MANY_QUEUED }, (_, index) => entry(index + 1))))
+
+  expect([...container.querySelectorAll("h3")].map((heading) => heading.textContent)).toEqual([sectionHeading("next", MANY_QUEUED)])
+  expect(rows(container)).toHaveLength(MANY_QUEUED)
+  act(() => void handle.current!.focus())
+  for (const row of rows(container).slice(0, -1)) press(row, "ArrowDown")
+  expect(document.activeElement).toBe(rows(container).at(-1)!)
 })
 
 test("the focus handle moves into the tray, and Up and Down move between rows", async () => {
@@ -291,6 +303,46 @@ test("on a phone the one live region moves into the open sheet, which hides the 
     expect([closed, regions()]).toEqual([[false], [true]])
   } finally {
     media.mockRestore()
+  }
+})
+
+test("on a phone the sheet takes focus from the message box, and closing it gives focus to the summary, never back to the box", async () => {
+  const media = spyOn(window, "matchMedia").mockImplementation((query) => ({ matches: true, media: query, addEventListener: () => {}, removeEventListener: () => {} }) as unknown as MediaQueryList)
+  const field = document.createElement("textarea")
+  document.body.append(field)
+  try {
+    field.focus()
+    const { container, handle } = await tray(ALL_FEATURES)
+    act(() => void handle.current!.focus())
+    await nextFrame()
+    const taken = document.activeElement?.hasAttribute("data-queue-row")
+    press(document.activeElement as HTMLElement, "Escape")
+    const summary = container.querySelector('[data-testid="queue-summary"]')
+    await until(() => document.querySelector('[role="dialog"]') === null && document.activeElement !== document.body)
+
+    expect([taken, document.activeElement]).toEqual([true, summary])
+  } finally {
+    field.remove()
+    media.mockRestore()
+  }
+})
+
+test("while the message box has focus, the tray's own controls leave it the keyboard, and collapsing keeps focus in the box", async () => {
+  const field = document.createElement("textarea")
+  document.body.append(field)
+  try {
+    field.focus()
+    const { container } = await tray(ALL_FEATURES)
+    const collapse = container.querySelector<HTMLElement>(`[aria-label="${COLLAPSE_LABEL}"]`)!
+    const kept = [collapse, container.querySelector(".queue-row-body")!].map((control) => control.hasAttribute(KEEPS_KEYBOARD))
+    act(() => collapse.click())
+    await nextFrame()
+
+    expect(kept).toEqual([true, true])
+    expect(container.querySelector('[data-testid="queue-summary"]')?.hasAttribute(KEEPS_KEYBOARD)).toBe(true)
+    expect(document.activeElement).toBe(field)
+  } finally {
+    field.remove()
   }
 })
 

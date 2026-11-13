@@ -61,6 +61,13 @@ pub struct ToolCallRecord {
     pub revised: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abandoned: Option<Abandonment>,
+    /// The text the call was done with beside its card's header, when it
+    /// wrote one rather than leaving the card to describe its output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotation: Option<String>,
+    /// The token estimate the card's annotation quotes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_tokens: Option<u32>,
 }
 
 impl ToolCallRecord {
@@ -92,6 +99,9 @@ mod tests {
         r#"{"provenance":"abandoned","abandoned":{"reason":"stream_reset","finished":false}}"#;
     const ENDED_WITH_ITS_TURN: &str =
         r#"{"provenance":"abandoned","abandoned":{"reason":"turn_ended","finished":true}}"#;
+    const ANNOTATED: &str = r#"{"duration_ms":2,"outcome":"ok","annotation":"3 files · ~12 tokens","result_tokens":12}"#;
+    const ANNOTATION: &str = "3 files · ~12 tokens";
+    const RESULT_TOKENS: u32 = 12;
     const FROM_A_NEWER_BUILD: &str =
         r#"{"provenance":"abandoned","abandoned":{"reason":"superseded","finished":true}}"#;
     const STORED_BACK_AS_OTHER: &str =
@@ -114,6 +124,16 @@ mod tests {
         record
     }
 
+    fn annotated() -> ToolCallRecord {
+        ToolCallRecord {
+            duration_ms: Some(2),
+            outcome: Some(ToolOutcome::Ok),
+            annotation: Some(ANNOTATION.to_owned()),
+            result_tokens: Some(RESULT_TOKENS),
+            ..ToolCallRecord::default()
+        }
+    }
+
     fn abandoned(reason: AbandonReason, finished: bool) -> ToolCallRecord {
         let mut record = started();
         record.abandon(Abandonment { reason, finished });
@@ -124,6 +144,7 @@ mod tests {
     #[test_case(adopted(), ADOPTED ; "an_adopted_call_with_revised_arguments")]
     #[test_case(abandoned(AbandonReason::StreamReset, false), ABANDONED ; "a_call_abandoned_mid_flight")]
     #[test_case(abandoned(AbandonReason::TurnEnded, true), ENDED_WITH_ITS_TURN ; "a_finished_call_its_turn_ended_under")]
+    #[test_case(annotated(), ANNOTATED ; "a_call_with_its_annotation_and_estimate")]
     fn a_record_is_stored_as_the_json_it_reads_back(record: ToolCallRecord, stored: &str) {
         assert_eq!(serde_json::to_string(&record).unwrap(), stored);
         assert_eq!(
@@ -131,6 +152,13 @@ mod tests {
             record
         );
         assert_eq!(record.is_empty(), stored == NOTHING_RECORDED);
+    }
+
+    #[test]
+    fn a_record_written_before_the_estimate_reads_without_it() {
+        let read = serde_json::from_str::<ToolCallRecord>(ADOPTED).unwrap();
+
+        assert_eq!((read.annotation, read.result_tokens), (None, None));
     }
 
     #[test]
