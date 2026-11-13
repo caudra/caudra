@@ -54,6 +54,7 @@ pub(super) const NO_TEXT_DIFF: &str = "A binary file has no text diff to preview
 pub(super) const NO_SIDE: &str = "This side of the diff has no such file";
 const PREVIEW_LIMITED: &str = "Too many diff previews for this worktree. Try again shortly";
 pub(super) const REF_REQUIRED: &str = "Name the branch, remote branch or tag whose history to show";
+pub(super) const HIDDEN_REMOTES: &str = "List the remotes to hide as a JSON list of remote names";
 pub(super) const HUNK_TARGET: &str =
     "Stage or revert a hunk of the working tree's changes, or unstage a hunk of the staged ones";
 pub(super) const TEMPLATE_PATHS: &str =
@@ -111,6 +112,8 @@ pub(super) struct StatusReply {
 enum GraphSource {
     #[default]
     Auto,
+    Local,
+    Tracked,
     All,
     Ref,
 }
@@ -121,6 +124,8 @@ pub(super) struct GraphQuery {
     source: GraphSource,
     #[serde(rename = "ref")]
     reference: Option<String>,
+    /// A JSON list of the remotes whose branches `all` leaves out.
+    hide_remotes: Option<String>,
     #[serde(default)]
     offset: usize,
     #[serde(default = "graph_page")]
@@ -429,7 +434,17 @@ pub(super) async fn graph(
     }
     let source = match query.source {
         GraphSource::Auto => HistorySource::Auto,
-        GraphSource::All => HistorySource::All,
+        GraphSource::Local => HistorySource::Local,
+        GraphSource::Tracked => HistorySource::Tracked,
+        GraphSource::All => HistorySource::All {
+            hidden_remotes: query
+                .hide_remotes
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|_| ApiError::bad(HIDDEN_REMOTES))?
+                .unwrap_or_default(),
+        },
         GraphSource::Ref => HistorySource::Ref(
             query
                 .reference

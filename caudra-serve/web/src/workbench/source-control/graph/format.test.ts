@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import {
-  baseText, commitCount, labelTitle, MAX_DIVERGENCE, NO_REF_STATES, refLabels, refStates, relativeTime,
+  baseText, commitCount, labelTitle, MAX_DIVERGENCE, NO_REF_STATES, refLabels, refStates, relativeTime, splitRemoteBranch,
   type BaseState, type BranchState, type Label, type Ref, type RefStates,
 } from "./format"
 
@@ -81,4 +81,14 @@ test("a label's title names its refs, then its divergence, then its base", () =>
   expect(labelTitle(label, "main")).toBe("topic and origin/topic\nMerged into main")
   expect(labelTitle({ ...label, twin: null, upstream: { name: "origin/topic", ahead: 2, behind: MAX_DIVERGENCE + 1 } }, null))
     .toBe(`topic\n2 ahead of, ${MAX_DIVERGENCE}+ behind origin/topic`)
+})
+
+test.each<[string, string[], [string, string] | null]>([
+  ["origin/topic", ["origin"], ["origin", "topic"]],
+  ["origin/fork/topic", ["origin", "origin/fork"], ["origin/fork", "topic"]],
+  ["origin/topic", ["origin", "origin/fork"], ["origin", "topic"]],
+  ["origin/", ["origin"], null],
+  ["upstream/topic", ["origin"], null],
+])("%p among %p splits as %p", (name, remotes, expected) => {
+  expect(splitRemoteBranch(name, remotes)).toEqual(expected)
 })

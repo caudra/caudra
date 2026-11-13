@@ -8,7 +8,7 @@ import type { CommitDetail, FetchRequest, GitGraph, GitStatus, GraphQuery, Tree 
 import { GRAPH_VIEW } from "../file-view"
 import { mountSourceControl, unmountAll } from "../testing"
 import { FETCH_MORE_COMMITS } from "../use-git"
-import { AUTO_SOURCE } from "./source-menu"
+import { AUTO_SOURCE, GRAPH_SOURCE_KEY } from "./graph-source"
 import { MAX_SEEK_PAGES, PAGE } from "./use-graph"
 
 const STATUS: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [], untracked: [], truncated: false }
@@ -67,7 +67,7 @@ const SHALLOW_NOTICE = "History is shallow: older commits were not cloned"
 
 async function mount(children = WORKTREE_FILES, graph: GitGraph | ((query: GraphQuery) => GitGraph) = GRAPH, detail: CommitDetail = DETAIL) {
   const client = {
-    refs: async () => ({ branches: [], remotes: [], tags: [], current: "main", upstream: UPSTREAM, remote_names: ["origin"], branch_states: BRANCH_STATES }),
+    refs: async () => ({ branches: [{ name: "main", target: "c2" }, { name: FEATURE, target: "f1" }], remotes: [{ name: UPSTREAM.name, target: UPSTREAM.tip }], tags: [], current: "main", upstream: UPSTREAM, remote_names: ["origin"], branch_states: BRANCH_STATES }),
     graph: mock(async (query: GraphQuery) => typeof graph === "function" ? graph(query) : graph),
     fetchRemote: mock(async (_request?: FetchRequest) => COMMAND),
     commitDetail: mock(async (_id: string) => detail),
@@ -343,6 +343,49 @@ async function settle(client: { graph: { mock: { calls: unknown[] } } }) {
     await act(async () => { await Bun.sleep(0) })
   }
 }
+
+const openSourceMenu = () => act(async () => {
+  document.querySelector('[aria-label="Graph source"]')!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }))
+})
+const menuChoice = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"], [role="menuitemcheckbox"], [role="menuitem"]')].find(element => element.textContent === label)!
+const lastSource = (client: { graph: { mock: { calls: [GraphQuery][] } } }) => {
+  const { offset: _, limit: __, ...source } = client.graph.mock.calls.at(-1)![0]
+  return source
+}
+
+test("the source menu's choice holds for the worktree, and Remotes hides a remote's branches from All Branches", async () => {
+  const { client } = await mount()
+  await openSourceMenu()
+  await act(async () => menuChoice("Local + Upstreams").click())
+  expect(lastSource(client)).toEqual({ source: "tracked" })
+
+  await openSourceMenu()
+  expect(menuChoice("Remotes").hasAttribute("data-disabled")).toBe(true)
+  await act(async () => menuChoice("All Branches").click())
+  await openSourceMenu()
+  await act(async () => menuChoice("Remotes").click())
+  await act(async () => menuChoice("origin").click())
+  expect(lastSource(client)).toEqual({ source: "all", hide_remotes: ["origin"] })
+
+  unmountAll()
+  const { client: again } = await mount()
+  expect(lastSource(again)).toEqual({ source: "all", hide_remotes: ["origin"] })
+})
+
+test("the Branch menu groups the branches under Local and each remote", async () => {
+  await mount()
+  await openSourceMenu()
+  await act(async () => menuChoice("Branch").click())
+
+  const groups = [...document.querySelectorAll('[role="menu"] [role="group"][aria-label]')].map(group => [group.getAttribute("aria-label"), [...group.querySelectorAll('[role="menuitemradio"]')].map(item => item.textContent)])
+  expect(groups).toEqual([["Local", ["main", FEATURE]], ["origin", [UPSTREAM.name]]])
+})
+
+test("a stored branch that is gone falls back to Auto", async () => {
+  localStorage.setItem(GRAPH_SOURCE_KEY, JSON.stringify([[worktreeKey(WORKTREE), { source: "ref", ref: "gone" }]]))
+  const { client } = await mount()
+  expect(lastSource(client)).toEqual(AUTO_SOURCE)
+})
 
 const sources = (client: { graph: { mock: { calls: [GraphQuery][] } } }) => new Set(client.graph.mock.calls.map(([query]) => query.source))
 

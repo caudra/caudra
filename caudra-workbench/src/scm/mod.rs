@@ -79,6 +79,8 @@ const NO_MATCH: &str = "no match";
 const OFF_MATCH: &str = "?";
 pub const AUTO_SOURCE: &str = "Auto";
 pub const ALL_SOURCE: &str = "All";
+pub const LOCAL_SOURCE: &str = "Local";
+pub const TRACKED_SOURCE: &str = "Local + Upstreams";
 
 /// One band of the pane. The declaration order is the order they are stacked,
 /// which is the order [`Section::ALL`] and every layout pass walk them in.
@@ -1823,7 +1825,9 @@ fn answers(commit: &Commit, needle: &str, by_id: bool) -> bool {
 pub fn source_label(source: &HistorySource) -> &str {
     match source {
         HistorySource::Auto => AUTO_SOURCE,
-        HistorySource::All => ALL_SOURCE,
+        HistorySource::Local => LOCAL_SOURCE,
+        HistorySource::Tracked => TRACKED_SOURCE,
+        HistorySource::All { .. } => ALL_SOURCE,
         HistorySource::Ref(name) => name,
     }
 }
@@ -3075,7 +3079,7 @@ mod tests {
     }
 
     #[test_case(HistorySource::Auto => false ; "its own history leaves the branch out")]
-    #[test_case(HistorySource::All => true ; "every branch takes it in")]
+    #[test_case(HistorySource::all() => true ; "every branch takes it in")]
     #[test_case(HistorySource::Ref(TOPIC.to_owned()) => true ; "the branch on its own")]
     fn the_source_decides_whose_commits_the_graph_lists(source: HistorySource) -> bool {
         let (dir, ids) = committed([BASE.to_owned()]);

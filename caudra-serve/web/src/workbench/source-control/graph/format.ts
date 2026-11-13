@@ -64,6 +64,16 @@ export function refLabels(refs: readonly Ref[], states: RefStates): Label[] {
     .sort((a, b) => rank(a) - rank(b))
 }
 
+/** Mirrors `split_remote_branch` in `caudra-files/src/scm/repo.rs`: a
+ * remote branch's name, such as `origin/topic`, split into the longest of
+ * `remotes` it starts with and the branch on that remote. */
+export function splitRemoteBranch(name: string, remotes: readonly string[]): [string, string] | null {
+  const remote = remotes
+    .filter(remote => name.length > remote.length + 1 && name.startsWith(`${remote}/`))
+    .reduce<string | null>((longest, remote) => longest && longest.length >= remote.length ? longest : remote, null)
+  return remote === null ? null : [remote, name.slice(remote.length + 1)]
+}
+
 /** A count of commits, which says where it stopped. */
 export function commitCount(count: number): string {
   return count > MAX_DIVERGENCE ? `${MAX_DIVERGENCE}+` : String(count)

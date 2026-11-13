@@ -7805,7 +7805,7 @@ mod tests {
 
         assert_eq!(
             workbench.scm.source(),
-            &scm::repo::HistorySource::All,
+            &scm::repo::HistorySource::all(),
             "{NOT_SWITCHED}"
         );
         assert!(

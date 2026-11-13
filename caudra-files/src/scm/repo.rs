@@ -197,10 +197,24 @@ pub struct LineStats {
 pub enum HistorySource {
     /// `HEAD` and the branch the checked-out branch tracks, if any.
     Auto,
-    /// Every local branch, remote-tracking branch and tag, and `HEAD`.
-    All,
+    /// Every local branch, and `HEAD`.
+    Local,
+    /// Every local branch and the branch each tracks, and `HEAD`.
+    Tracked,
+    /// Every local branch, remote-tracking branch and tag, and `HEAD`, but
+    /// for the remote-tracking branches of `hidden_remotes`.
+    All { hidden_remotes: Vec<String> },
     /// One branch, remote-tracking branch or tag, by short or full name.
     Ref(String),
+}
+
+impl HistorySource {
+    /// [`HistorySource::All`] with every remote shown.
+    pub fn all() -> Self {
+        Self::All {
+            hidden_remotes: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -1367,10 +1381,38 @@ fn topology(repo: &Repository, source: &HistorySource) -> Result<Topology, ScmEr
                     .and_then(|branch| tracking(repo, branch.as_ref())?.1),
             )
             .collect(),
-        HistorySource::All => head
+        HistorySource::Local => head.into_iter().chain(local_tips(&named)).collect(),
+        HistorySource::Tracked => head
             .into_iter()
-            .chain(named.iter().map(|(_, id)| *id))
+            .chain(local_tips(&named))
+            .chain(named.iter().filter_map(|(reference, _)| {
+                let branch =
+                    (reference.kind == RefKind::Branch).then(|| local_name(&reference.name))??;
+                tracking(repo, branch.as_ref())?.1
+            }))
             .collect(),
+        HistorySource::All { hidden_remotes } => {
+            let remotes: Vec<String> = repo
+                .remote_names()
+                .iter()
+                .map(|name| name.to_string())
+                .collect();
+            let hidden = |reference: &Ref| {
+                reference.kind == RefKind::Remote
+                    && split_remote_branch(&reference.name, remotes.iter().map(String::as_str))
+                        .is_some_and(|(remote, _)| {
+                            hidden_remotes.iter().any(|hidden| hidden == remote)
+                        })
+            };
+            head.into_iter()
+                .chain(
+                    named
+                        .iter()
+                        .filter(|(reference, _)| !hidden(reference))
+                        .map(|(_, id)| *id),
+                )
+                .collect()
+        }
         HistorySource::Ref(name) => vec![resolve(repo, name)?],
     };
     let nodes = topological(walk(repo, tips)?);
@@ -1427,6 +1469,30 @@ fn named_refs(repo: &Repository) -> Result<Vec<(Ref, ObjectId)>, ScmError> {
         }
     }
     Ok(named)
+}
+
+fn local_tips(named: &[(Ref, ObjectId)]) -> impl Iterator<Item = ObjectId> {
+    named
+        .iter()
+        .filter(|(reference, _)| reference.kind == RefKind::Branch)
+        .map(|(_, id)| *id)
+}
+
+/// A remote-tracking branch's short name, such as `origin/topic`, split into
+/// the longest of `remotes` it starts with and the branch on that remote.
+pub fn split_remote_branch<'name, 'remote>(
+    name: &'name str,
+    remotes: impl IntoIterator<Item = &'remote str>,
+) -> Option<(&'name str, &'name str)> {
+    let length = remotes
+        .into_iter()
+        .filter(|remote| {
+            name.strip_prefix(remote)
+                .is_some_and(|branch| branch.len() > 1 && branch.starts_with('/'))
+        })
+        .map(str::len)
+        .max()?;
+    Some((&name[..length], &name[length + 1..]))
 }
 
 fn is_commit(repo: &Repository, id: ObjectId) -> bool {
@@ -1822,6 +1888,7 @@ mod tests {
     use super::{
         BaseState, BranchState, COMMIT_DIFF_FILES, ConflictKind, GitMark, HistorySource, ID_LENGTH,
         LineStats, Ref, RefKind, RefTarget, Repo, ScmError, Upstream, count_hiding,
+        split_remote_branch,
     };
     use crate::scm::graph::RowKind;
     use gix::bstr::BString;
@@ -1868,6 +1935,8 @@ mod tests {
     const ORIGIN_MAIN: &str = "origin/main";
     const MIRROR: &str = "mirror";
     const FORK: &str = "fork";
+    /// A remote whose name starts with another's.
+    const NESTED_REMOTE: &str = "origin/fork";
     const LOCAL: &str = "local";
     const ORIGIN_PAGE: &str = "https://origin.example.com/team/repo/commit/";
     const MIRROR_PAGE: &str = "https://mirror.example.com/team/repo/commit/";
@@ -2652,7 +2721,7 @@ mod tests {
     }
 
     #[test_case(HistorySource::Auto, &["main1", "base"] ; "auto follows head")]
-    #[test_case(HistorySource::All, &["side1", "main1", "base"] ; "all follows every branch")]
+    #[test_case(HistorySource::all(), &["side1", "main1", "base"] ; "all follows every branch")]
     #[test_case(HistorySource::Ref(SIDE.to_owned()), &["side1", "base"] ; "a branch by short name")]
     #[test_case(HistorySource::Ref("refs/heads/side".to_owned()), &["side1", "base"] ; "a branch by full name")]
     fn history_walks_from_the_source_tips(source: HistorySource, expected: &[&str]) {
@@ -2669,6 +2738,62 @@ mod tests {
             expected,
             "{OUT_OF_ORDER}"
         );
+    }
+
+    /// A clone of `origin` on `main` at `base`, with a local `topic` left at
+    /// `base` behind its upstream at `topic1`, `origin/far` at `far1`, a tag
+    /// at `tagged` that no branch reaches, and the remote `origin/fork`, whose
+    /// `extra` holds `fork1`.
+    #[test_case(HistorySource::Local, &["base"] ; "local leaves out the upstreams")]
+    #[test_case(HistorySource::Tracked, &["topic1", "base"] ; "tracked takes in each upstream")]
+    #[test_case(HistorySource::all(), &["fork1", "tagged", "topic1", "far1", "base"] ; "all takes in every remote and tag")]
+    #[test_case(HistorySource::All { hidden_remotes: vec![NESTED_REMOTE.to_owned()] }, &["tagged", "topic1", "far1", "base"] ; "a hidden remote is left out")]
+    #[test_case(HistorySource::All { hidden_remotes: vec![ORIGIN.to_owned()] }, &["fork1", "tagged", "base"] ; "hiding a remote leaves the longer one it prefixes")]
+    fn each_source_walks_its_own_tips(source: HistorySource, expected: &[&str]) {
+        let tmp = TempDir::new().unwrap();
+        let origin = git_repo(tmp.path(), ORIGIN);
+        commit_at(&origin, "base", TEST_SECONDS);
+        git(&origin, &["checkout", "-q", "-b", "far"]);
+        commit_at(&origin, "far1", TEST_SECONDS + 1);
+        git(&origin, &["checkout", "-q", "-b", "topic", MAIN]);
+        commit_at(&origin, "topic1", TEST_SECONDS + 2);
+        git(&origin, &["checkout", "-q", MAIN]);
+        git(tmp.path(), &["clone", "-q", ORIGIN, FORK]);
+        let fork = tmp.path().join(FORK);
+        git(&fork, &["checkout", "-q", "-b", "extra"]);
+        commit_at(&fork, "fork1", TEST_SECONDS + 4);
+        git(tmp.path(), &["clone", "-q", ORIGIN, CLONE]);
+        let clone = tmp.path().join(CLONE);
+        git(&clone, &["branch", "-q", "topic", "origin/topic"]);
+        git(&clone, &["update-ref", "refs/heads/topic", MAIN]);
+        git(&clone, &["checkout", "-q", "--detach"]);
+        commit_at(&clone, "tagged", TEST_SECONDS + 3);
+        git(&clone, &["tag", "v0"]);
+        git(&clone, &["checkout", "-q", MAIN]);
+        git(
+            &clone,
+            &["remote", "add", NESTED_REMOTE, fork.to_str().unwrap()],
+        );
+        git(&clone, &["fetch", "-q", NESTED_REMOTE]);
+
+        assert_eq!(
+            summaries(&Repo::discover(&clone).unwrap(), &source),
+            expected,
+            "{OUT_OF_ORDER}"
+        );
+    }
+
+    #[test_case("origin/topic", &["origin"], Some(("origin", "topic")) ; "one remote")]
+    #[test_case("origin/fork/topic", &["origin", "origin/fork"], Some(("origin/fork", "topic")) ; "the longest remote wins")]
+    #[test_case("origin/topic", &["origin", "origin/fork"], Some(("origin", "topic")) ; "a longer remote must match whole")]
+    #[test_case("origin/", &["origin"], None ; "no branch")]
+    #[test_case("upstream/topic", &["origin"], None ; "no such remote")]
+    fn a_remote_branch_splits_at_its_remote(
+        name: &str,
+        remotes: &[&str],
+        expected: Option<(&str, &str)>,
+    ) {
+        assert_eq!(split_remote_branch(name, remotes.iter().copied()), expected);
     }
 
     #[test]
@@ -2711,7 +2836,7 @@ mod tests {
 
         let page = Repo::discover(&clone)
             .unwrap()
-            .history(&HistorySource::All, 0, PAGE)
+            .history(&HistorySource::all(), 0, PAGE)
             .unwrap();
 
         let refs: Vec<Vec<Ref>> = page.commits.into_iter().map(|c| c.refs).collect();
@@ -2812,7 +2937,7 @@ mod tests {
         RowKind::Node,
         RowKind::Node,
     ] ; "auto shows the divergence")]
-    #[test_case(HistorySource::All, &[
+    #[test_case(HistorySource::all(), &[
         RowKind::Head,
         RowKind::Node,
         RowKind::Node,
@@ -2844,7 +2969,7 @@ mod tests {
 
         let page = Repo::discover(&tmp.path().join(CLONE))
             .unwrap()
-            .graph(&HistorySource::All, 0, PAGE)
+            .graph(&HistorySource::all(), 0, PAGE)
             .unwrap();
 
         assert_eq!(page.history.commits.len(), 1, "{OUT_OF_ORDER}");
@@ -2896,7 +3021,7 @@ mod tests {
         let repo = Repo::discover(&tmp.path().join(CLONE)).unwrap();
 
         assert_eq!(
-            summaries(&repo, &HistorySource::All),
+            summaries(&repo, &HistorySource::all()),
             ["four", "three"],
             "{OUT_OF_ORDER}"
         );
@@ -2953,7 +3078,7 @@ mod tests {
         git(tmp.path(), &clone);
         let repo = Repo::discover(&tmp.path().join(CLONE)).unwrap();
 
-        let page = repo.graph(&HistorySource::All, 0, PAGE).unwrap().history;
+        let page = repo.graph(&HistorySource::all(), 0, PAGE).unwrap().history;
 
         assert_eq!(page.shallow, shallow, "{WRONG_EDGE}");
         assert_eq!(repo.shallow().unwrap(), shallow, "{WRONG_EDGE}");

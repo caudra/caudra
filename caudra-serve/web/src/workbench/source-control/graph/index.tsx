@@ -8,7 +8,7 @@ import { WorkbenchDialog, type ActionDialog } from "../../dialogs"
 import type { HostedWorkbench } from "../../editors"
 import { errorMessage } from "../../model"
 import { useOpenInTab } from "../../open"
-import type { GitRefs, GraphQuery, RangeFiles } from "../../schema"
+import type { GitRefs, RangeFiles } from "../../schema"
 import { useShownCommit, worktreeRefOf } from "../../use-worktree"
 import { FileViewAction, GRAPH_VIEW, useFileView, viewLabel } from "../file-view"
 import { changeRows, syncState, toggled, type ChangeRow } from "../model"
@@ -19,7 +19,8 @@ import { changesetFiles, changesetOf, commitActions, fileCommands, type Changese
 import { refStates } from "./format"
 import { laneLines, LANE_WIDTH, ROW_HEIGHT, type RowGraph } from "./lanes"
 import { CommitFileRow, CommitFolderRow, CommitRow, FILE_INDENT, GRAPH_ROW, inHoverCard, Lanes, ShallowNotice, type LaneLines } from "./row"
-import { AUTO_SOURCE, SourceMenu } from "./source-menu"
+import { useGraphSource } from "./graph-source"
+import { SourceMenu } from "./source-menu"
 import { itemGraph, OVERSCAN, useGraph, useSeek, type GraphCommit, type GraphItem } from "./use-graph"
 
 type Detail = RangeFiles | { error: string }
@@ -40,8 +41,8 @@ type GraphSectionProps = { hosted: HostedWorkbench; git: GitRunner; refs: GitRef
 export function GraphSection({ hosted, git, refs, shown, open, toggle, className }: GraphSectionProps) {
   const { client, workbench, worktree } = hosted
   const openInTab = useOpenInTab()
-  const [query, setQuery] = useState<GraphQuery>(AUTO_SOURCE)
-  const graph = useGraph(client, query, `${workbench.batch.moved}:${git.generation}`)
+  const [source, setSource] = useGraphSource(worktreeRefOf(worktree), refs)
+  const graph = useGraph(client, source, `${workbench.batch.moved}:${git.generation}`)
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set())
   const current = useShownCommit(worktree)
   const [seen, setSeen] = useState<string | null>(null)
@@ -152,7 +153,7 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
 
   return <Section title="Graph" open={open} toggle={toggle} className={className} actions={<>
     <Action label="Open Graph" onClick={() => openInTab.graph(worktreeRefOf(worktree))}><GitGraphIcon /></Action>
-    <SourceMenu query={query} setQuery={setQuery} refs={refs} extra={<DropdownMenuItem onSelect={() => setTree(!tree)}>{viewLabel(tree)}</DropdownMenuItem>}><Button variant="ghost" size="icon-xs" className="rounded-sm" aria-label="Graph source"><ListFilterIcon /></Button></SourceMenu>
+    <SourceMenu source={source} setSource={setSource} refs={refs} extra={<DropdownMenuItem onSelect={() => setTree(!tree)}>{viewLabel(tree)}</DropdownMenuItem>}><Button variant="ghost" size="icon-xs" className="rounded-sm" aria-label="Graph source"><ListFilterIcon /></Button></SourceMenu>
     <Action label="Go to Current History Item" disabled={!graph.head} onClick={goToCurrent}><LocateFixedIcon /></Action>
     <Action label="Fetch" disabled={busy} onClick={() => { void actions.fetch() }}><CloudDownloadIcon /></Action>
     <Action label="Pull" disabled={busy} onClick={() => { void actions.pull() }}><ArrowDownIcon /></Action>

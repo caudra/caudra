@@ -43,9 +43,9 @@ use super::ErrorReply;
 use super::caudra::{Kind, Mount, MountsReply};
 use super::files::{HashReply, TreeEntry, TreeReply, hash};
 use super::git::{
-    BinarySide, BinarySides, CommitDetail, CommitFile, DiffReply, GRAPH_RANGE, MAX_TEMPLATE_PATHS,
-    NO_SIDE, NO_TEXT_DIFF, PATHS_REQUIRED, REF_REQUIRED, RangeReply, RefsReply, RemoteRef,
-    StashesReply, StatusEntry, StatusReply, TEMPLATE_PATHS,
+    BinarySide, BinarySides, CommitDetail, CommitFile, DiffReply, GRAPH_RANGE, HIDDEN_REMOTES,
+    MAX_TEMPLATE_PATHS, NO_SIDE, NO_TEXT_DIFF, PATHS_REQUIRED, REF_REQUIRED, RangeReply, RefsReply,
+    RemoteRef, StashesReply, StatusEntry, StatusReply, TEMPLATE_PATHS,
 };
 use super::replace::{MAX_PREVIEW_BYTES, MAX_PREVIEW_MATCHES};
 use super::streams::{Output, PROTOCOL};
@@ -1125,6 +1125,18 @@ fn graph_follows_its_source_and_pages(_: ()) {
 
     assert_eq!(summaries(&fixture.json("git/graph?source=auto")), [INITIAL]);
     assert_eq!(
+        summaries(&fixture.json("git/graph?source=local")),
+        [SECOND, INITIAL]
+    );
+    assert_eq!(
+        summaries(&fixture.json("git/graph?source=tracked")),
+        [SECOND, INITIAL]
+    );
+    assert_eq!(
+        summaries(&fixture.json("git/graph?source=all&hide_remotes=%5B%22origin%22%5D")),
+        [SECOND, INITIAL]
+    );
+    assert_eq!(
         summaries(&fixture.json("git/graph?source=all")),
         [SECOND, INITIAL]
     );
@@ -1145,6 +1157,7 @@ fn graph_follows_its_source_and_pages(_: ()) {
         StatusCode::NOT_FOUND
     );
     fixture.refused_read("git/graph?source=ref", REF_REQUIRED);
+    fixture.refused_read("git/graph?source=all&hide_remotes=origin", HIDDEN_REMOTES);
     fixture.refused_read("git/graph?limit=0", GRAPH_RANGE);
     fixture.refused_read("git/graph?limit=201", GRAPH_RANGE);
 }

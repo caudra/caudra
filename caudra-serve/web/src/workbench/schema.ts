@@ -164,7 +164,14 @@ export type GitRefs = z.infer<typeof refsSchema>
 export type CommitDetail = z.infer<typeof commitDetailSchema>
 export type RangeFiles = z.infer<typeof rangeSchema>
 export type Stash = z.infer<typeof stashesSchema>["stashes"][number]
-export type GraphQuery = { offset?: number; limit?: number } & ({ source?: "auto" | "all" } | { source: "ref"; ref: string })
+/** The tips a graph walks from, as the graph route takes them. */
+export const graphSourceSchema = z.discriminatedUnion("source", [
+  z.strictObject({ source: z.enum(["auto", "local", "tracked"]) }),
+  z.strictObject({ source: z.literal("all"), hide_remotes: z.array(z.string()).optional() }),
+  z.strictObject({ source: z.literal("ref"), ref: z.string().min(1) }),
+])
+export type GraphSource = z.infer<typeof graphSourceSchema>
+export type GraphQuery = { offset?: number; limit?: number } & (GraphSource | { source?: undefined })
 export type CommitRequest = { message: string; amend?: boolean; all?: boolean }
 export type PushRequest = { remote?: string; set_upstream?: boolean; force?: boolean }
 export type PullRequest = { remote?: string; rebase?: boolean }

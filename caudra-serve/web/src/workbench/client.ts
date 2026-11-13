@@ -82,7 +82,7 @@ export function workbenchClient(id: string, options: Options) {
     caudraMounts: () => get(caudraMountsSchema, "caudra"),
     quickOpen: (q: string, include_ignored = false, limit = 50) => get(quickOpenSchema, "quick-open", { q, include_ignored, limit }),
     status: () => get(statusSchema, "git/status"),
-    graph: (query: GraphQuery = {}) => get(graphSchema, "git/graph", { ...query }),
+    graph: (query: GraphQuery = {}) => get(graphSchema, "git/graph", { ...query, hide_remotes: query.source === "all" && query.hide_remotes?.length ? JSON.stringify(query.hide_remotes) : undefined }),
     refs: () => get(refsSchema, "git/refs"),
     commitDetail: (commitId: string) => get(commitDetailSchema, "git/commit", { id: commitId }),
     range: (base: string, head: string) => get(rangeSchema, "git/range", { base, head }),

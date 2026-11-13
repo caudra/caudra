@@ -22,6 +22,7 @@ import { Action, Chevron, StatusLetter } from "../parts"
 import { NOT_IN_WORKTREE, useInWorktree } from "../working-tree"
 import { fileCommands, type FileCommands } from "../graph/actions"
 import { relativeTime } from "../graph/format"
+import { useGraphSource } from "../graph/graph-source"
 import { paint } from "../graph/lanes"
 import { Badge, sum } from "../graph/row"
 import { FileStats, Linked, Parents } from "../graph-tab/detail"
@@ -50,14 +51,15 @@ function CommitView({ id, tab, shown, focused, hosted }: CommitTabProps & { host
   const { client, workbench, worktree } = hosted
   const commit = tab.id
   const detail = useCommitDetail(client, commit)
-  const neighbours = useCommitNeighbours(client, commit, workbench.batch.moved, shown)
+  const worktreeRef = worktreeRefOf(worktree)
+  const [source] = useGraphSource(worktreeRef, null)
+  const neighbours = useCommitNeighbours(client, commit, workbench.batch.moved, source, shown)
   const replace = useApp(state => state.replaceCenterTab)
   const openInTab = useOpenInTab()
   const [scroller, setScroller] = useState<HTMLDivElement | null>(null)
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set())
   const files = detail?.kind === "ready" ? detail.value.files : []
   const present = useInWorktree(workbench, useMemo(() => files.map(file => file.path), [files]))
-  const worktreeRef = worktreeRefOf(worktree)
   const step = (target: string | null | undefined) => target ? () => replace(id, { ...tab, id: target }) : undefined
   const newer = step(neighbours?.newer)
   const older = step(neighbours?.older)

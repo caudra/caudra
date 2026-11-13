@@ -6,7 +6,7 @@ import { workbenchClient, WorkbenchError } from "./client"
 import {
   caudraMountsSchema, commandSchema, commitDetailSchema, diffSchema, rangeSchema, errorSchema, eventSchema, graphSchema, hashSchema,
   quickOpenSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, treeSchema,
-  undoCommitSchema,
+  undoCommitSchema, type GraphQuery,
 } from "./schema"
 
 const HASH = "d".repeat(64)
@@ -197,6 +197,18 @@ describe("workbench client", () => {
     writing.resolve(new Response(null, { status: 204 }))
     await Promise.all([stage, lastRead])
     expect(calls.map(path => path.split("/id/")[1])).toEqual(["tree?path=&include_ignored=false", "git/stage", "tree?path=src&include_ignored=false"])
+  })
+
+  test.each<[GraphQuery, string]>([
+    [{ source: "all", hide_remotes: ["fork", "up stream"] }, "git/graph?source=all&hide_remotes=%5B%22fork%22%2C%22up+stream%22%5D"],
+    [{ source: "all", hide_remotes: [] }, "git/graph?source=all"],
+    [{ source: "tracked" }, "git/graph?source=tracked"],
+  ])("the graph asks for %p as %p", async (query, expected) => {
+    const golden = await Bun.file(new URL("./fixtures/golden.json", import.meta.url)).json()
+    const calls: string[] = []
+    const client = workbenchClient("id", { token: () => TOKEN, fetch: async path => { calls.push(path); return Response.json(golden.graph) } })
+    await client.graph(query)
+    expect(calls.map(path => path.split("/id/")[1])).toEqual([expected])
   })
 
   test("previews replacements and applies selected file hashes", async () => {
