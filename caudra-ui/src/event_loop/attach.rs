@@ -615,7 +615,7 @@ mod tests {
     };
     use crate::event_loop::{EventLoop, SpawnCtx};
     use crate::test_host::{
-        RemoteLinks, Tab, opener_on, remote_opener, remote_opener_cut, serving_host,
+        RemoteLinks, Tab, host_tab_on, remote_opener, remote_opener_cut, serving_host,
     };
 
     const NODE: &str = "node-key";
@@ -646,7 +646,7 @@ mod tests {
             );
             let mut tab = Tab::new(&app.storage, &app, Arc::new(PendingProvider));
             let host = serving_host(app.storage.clone(), test_model());
-            tab.opener = opener_on(&host);
+            tab.opener = host_tab_on(&host);
             let handles = tab.open_app(&app, AgentConfig::default());
             handles.attach_app(&mut app);
             let _publication = smol::block_on(
