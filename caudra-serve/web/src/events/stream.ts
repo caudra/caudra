@@ -63,6 +63,8 @@ export interface SessionStatus {
   subagents: Subagent[]
   /** The subagents still running that are not listed. */
   more: number
+  /** The shell commands still running, absent where the holder does not say. */
+  shells?: number
   holder: Holder | null
   /** The server closed the session, which has not stopped yet. */
   stopping?: boolean

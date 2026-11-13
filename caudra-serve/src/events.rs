@@ -99,12 +99,14 @@ pub struct Activity {
     pub subagents: Vec<PaneSubagent>,
     /// The subagents still running that are not listed.
     pub more: usize,
+    /// The shell executions still running, in a turn or in the background.
+    pub shells: usize,
 }
 
 impl Activity {
     /// `state`, with the first [`MAX_LISTED_SUBAGENTS`] of `subagents`
     /// listed under names cut to what a peer may list, and the rest counted.
-    pub fn new(state: PaneState, mut subagents: Vec<PaneSubagent>) -> Self {
+    pub fn new(state: PaneState, mut subagents: Vec<PaneSubagent>, shells: usize) -> Self {
         let more = subagents.len().saturating_sub(MAX_LISTED_SUBAGENTS);
         subagents.truncate(MAX_LISTED_SUBAGENTS);
         for subagent in &mut subagents {
@@ -114,6 +116,7 @@ impl Activity {
             state,
             subagents,
             more,
+            shells,
         }
     }
 }
@@ -241,6 +244,10 @@ pub(crate) struct SessionStatus {
     pub state: Option<PaneState>,
     pub subagents: Vec<PaneSubagent>,
     pub more: usize,
+    /// The shell executions still running. `None` where the holder does not
+    /// say, as a node too old to tell them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shells: Option<usize>,
     /// `None` once the session is open nowhere.
     pub holder: Option<Holder>,
     /// The server closed the session, which has not stopped yet.
@@ -342,15 +349,22 @@ struct Listed {
 
 impl SessionStatus {
     fn new(session: CaudraId, holder: Holder, activity: Option<Activity>) -> Self {
-        let (state, subagents, more) = activity.map_or((None, Vec::new(), 0), |activity| {
-            (Some(activity.state), activity.subagents, activity.more)
-        });
+        let (state, subagents, more, shells) =
+            activity.map_or((None, Vec::new(), 0, None), |activity| {
+                (
+                    Some(activity.state),
+                    activity.subagents,
+                    activity.more,
+                    Some(activity.shells),
+                )
+            });
         Self {
             session,
             node: SELF_NODE.to_owned(),
             state,
             subagents,
             more,
+            shells,
             holder: Some(holder),
             stopping: false,
             held_by: None,
@@ -377,6 +391,7 @@ impl SessionStatus {
             state,
             subagents: Vec::new(),
             more: 0,
+            shells: None,
             holder: Some(holder),
             stopping: false,
             held_by: Some(held_by),
@@ -393,6 +408,7 @@ impl SessionStatus {
             state: None,
             subagents: Vec::new(),
             more: 0,
+            shells: None,
             holder: None,
             stopping: false,
             held_by: None,
@@ -889,7 +905,7 @@ impl Seen {
             .iter()
             .map(|&session| {
                 let activity = hosted.get(&session).map_or_else(
-                    || Activity::new(PaneState::Idle, Vec::new()),
+                    || Activity::new(PaneState::Idle, Vec::new(), 0),
                     |hosted| hosted.activity.clone(),
                 );
                 let status = SessionStatus {
@@ -1258,11 +1274,15 @@ mod tests {
     }
 
     fn working() -> Activity {
-        Activity::new(PaneState::Working, Vec::new())
+        Activity::new(PaneState::Working, Vec::new(), 0)
     }
 
     fn blocked() -> Activity {
-        Activity::new(PaneState::Blocked(Some(BlockKind::Permission)), Vec::new())
+        Activity::new(
+            PaneState::Blocked(Some(BlockKind::Permission)),
+            Vec::new(),
+            0,
+        )
     }
 
     /// A stream already snapshotted, holding a slot and a connection of its
@@ -1600,7 +1620,7 @@ mod tests {
                 started_at_ms: 0,
             })
             .collect();
-        feed.hosted(own, Activity::new(PaneState::Working, running));
+        feed.hosted(own, Activity::new(PaneState::Working, running, 0));
 
         let [status] = Events::open(&server).snapshot(&server).try_into().unwrap();
 
@@ -1670,9 +1690,27 @@ mod tests {
             started_at_ms: 0,
         };
 
-        let activity = Activity::new(PaneState::Working, vec![long]);
+        let activity = Activity::new(PaneState::Working, vec![long], 0);
 
         assert_eq!(activity.subagents[0].name.len(), MAX_LABEL_BYTES);
+    }
+
+    #[test]
+    fn a_session_tells_its_running_shells_only_where_its_holder_says() {
+        let session = CaudraId::generate();
+        let held_by = HeldBy {
+            node: SELF_NODE.to_owned(),
+            instance: String::new(),
+            kind: ProcessKind::Server,
+            pid: 0,
+        };
+        let running = Activity::new(PaneState::Working, Vec::new(), 2);
+
+        let hosted = SessionStatus::new(session, Holder::Server, Some(running));
+        let held = SessionStatus::held(session, held_by, Some(PaneState::Working), false);
+
+        assert_eq!(serde_json::to_value(&hosted).unwrap()["shells"], 2);
+        assert!(serde_json::to_value(&held).unwrap().get("shells").is_none());
     }
 
     #[test]
@@ -1897,7 +1935,10 @@ mod tests {
         };
         let running: Vec<PaneSubagent> = (0..MAX_LISTED_SUBAGENTS).map(named).collect();
         for &session in &own {
-            feed.hosted(session, Activity::new(PaneState::Working, running.clone()));
+            feed.hosted(
+                session,
+                Activity::new(PaneState::Working, running.clone(), 0),
+            );
         }
         (server, feed, own)
     }

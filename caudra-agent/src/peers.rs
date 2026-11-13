@@ -239,10 +239,13 @@ pub struct PeerStatus {
     /// The subagents still running that are not listed.
     #[serde(default, skip_serializing_if = "crate::types::is_zero")]
     pub more: usize,
+    /// The shell executions still running, in a turn or in the background.
+    #[serde(default, skip_serializing_if = "crate::types::is_zero")]
+    pub shells: usize,
 }
 
 impl PeerStatus {
-    pub fn new(state: PaneState, mut subagents: Vec<PaneSubagent>) -> Self {
+    pub fn new(state: PaneState, mut subagents: Vec<PaneSubagent>, shells: usize) -> Self {
         let more = subagents.len().saturating_sub(MAX_LISTED_SUBAGENTS);
         subagents.truncate(MAX_LISTED_SUBAGENTS);
         for subagent in &mut subagents {
@@ -252,6 +255,7 @@ impl PeerStatus {
             state,
             subagents,
             more,
+            shells,
         }
     }
 
@@ -5638,6 +5642,7 @@ mod tests {
                 name: SUBAGENT_NAME.into(),
                 started_at_ms: 0,
             }],
+            0,
         )
     }
 
@@ -5807,7 +5812,7 @@ mod tests {
                     presence.report(
                         SHOWN_TITLE,
                         directory.path(),
-                        PeerStatus::new(PaneState::Working, subagents.clone()),
+                        PeerStatus::new(PaneState::Working, subagents.clone(), 0),
                     );
                     presence
                 })
@@ -5888,6 +5893,16 @@ mod tests {
     }
 
     #[test]
+    fn a_status_without_running_shells_reads_as_one_from_an_older_terminal() {
+        let idle = PeerStatus::new(PaneState::Idle, Vec::new(), 0);
+
+        let written = serde_json::to_value(&idle).unwrap();
+
+        assert!(written.get("shells").is_none());
+        assert_eq!(serde_json::from_value::<PeerStatus>(written).unwrap(), idle);
+    }
+
+    #[test]
     fn a_status_counts_the_subagents_it_does_not_list() {
         let running = super::MAX_LISTED_SUBAGENTS + SUBAGENTS_NOT_LISTED;
         let subagents = (0..running)
@@ -5898,7 +5913,7 @@ mod tests {
             })
             .collect();
 
-        let status = PeerStatus::new(PaneState::Working, subagents);
+        let status = PeerStatus::new(PaneState::Working, subagents, 0);
 
         assert_eq!(status.subagents.len(), super::MAX_LISTED_SUBAGENTS);
         assert_eq!(status.more, SUBAGENTS_NOT_LISTED);
@@ -5906,7 +5921,8 @@ mod tests {
 
     #[test_case(RENAMED_TITLE, None, working(); "a_rename")]
     #[test_case(SHOWN_TITLE, Some(MOVED_DIRECTORY), working(); "a_move")]
-    #[test_case(SHOWN_TITLE, None, PeerStatus::new(PaneState::Idle, Vec::new()); "a_new_state")]
+    #[test_case(SHOWN_TITLE, None, PeerStatus::new(PaneState::Idle, Vec::new(), 0); "a_new_state")]
+    #[test_case(SHOWN_TITLE, None, PeerStatus::new(PaneState::Working, Vec::new(), 2); "running_shells")]
     fn a_presence_lists_each_change(name: &str, moved_to: Option<&str>, status: PeerStatus) {
         smol::block_on(async {
             let directory = directory();

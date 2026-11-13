@@ -67,7 +67,7 @@ use crate::asks::{
 use crate::btw::{self, Btw};
 use crate::child_work::{
     ChildContext, ChildTier, ChildWork, Children, StopOutcome, TaskEnds, UNKNOWN_SUBAGENT,
-    watch_tasks,
+    watch_shells, watch_tasks,
 };
 use crate::commands::{CommandCatalog, Invocation};
 use crate::compose::Composing;
@@ -848,12 +848,15 @@ impl EventPump {
         let mut ends = child.task_ends();
         let watch = |background: &Option<BackgroundTasks>, ends: &Option<TaskEnds>| {
             background.as_ref().map(|background| {
-                smol::spawn(watch_tasks(
-                    background.clone(),
-                    outbound.clone(),
-                    sid.clone(),
-                    ends.clone(),
-                ))
+                (
+                    smol::spawn(watch_tasks(
+                        background.clone(),
+                        outbound.clone(),
+                        sid.clone(),
+                        ends.clone(),
+                    )),
+                    smol::spawn(watch_shells(background.shells().clone(), outbound.clone())),
+                )
             })
         };
         let mut task_watch = watch(&background, &ends);
@@ -4446,6 +4449,7 @@ mod tests {
                 session: sid.0.to_string(),
                 state: PaneState::Idle,
                 subagents: Vec::new(),
+                shells: 0,
             })
             .into_iter()
             .map(|activity| (activity.session.clone(), activity))
