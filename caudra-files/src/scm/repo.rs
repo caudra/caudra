@@ -18,6 +18,7 @@ use gix::Repository;
 use gix::attrs::StateRef;
 use gix::bstr::{BStr, ByteSlice};
 use gix::config::File as ConfigFile;
+use gix::config::tree::Status;
 use gix::diff::Rewrites;
 use gix::diff::blob::Platform as DiffCache;
 use gix::index::entry::{Flags, Mode, Stage, Stat};
@@ -28,6 +29,7 @@ use gix::object::tree::diff::{Action, Change as TreeChange};
 use gix::refs::{FullNameRef, TargetRef};
 use gix::remote::Direction;
 use gix::revision::walk::Sorting;
+use gix::status::UntrackedFiles;
 use gix::status::index_worktree::Item as WorktreeItem;
 use gix::status::tree_index::TrackRenames;
 use gix::traverse::commit::ParentIds;
@@ -353,6 +355,7 @@ impl Repo {
         let platform = repo
             .status(gix::progress::Discard)
             .map_err(|error| ScmError::Read(error.to_string()))?
+            .untracked_files(untracked_files(&repo))
             .index_worktree_rewrites(Rewrites::default())
             .tree_index_track_renames(TrackRenames::Given(Rewrites::default()));
 
@@ -1570,6 +1573,20 @@ fn staged_mark(change: &gix::diff::index::Change) -> (GitMark, Option<&BStr>) {
     }
 }
 
+/// Each untracked file on its own, as `git status -uall` lists them: a folder
+/// collapsed into one entry is a path no file read accepts.
+/// `status.showUntrackedFiles=no` still hides them.
+fn untracked_files(repo: &Repository) -> UntrackedFiles {
+    match repo
+        .config_snapshot()
+        .string(Status::SHOW_UNTRACKED_FILES)
+        .map(|value| Status::SHOW_UNTRACKED_FILES.try_into_show_untracked_files(value))
+    {
+        Some(Ok(UntrackedFiles::None)) => UntrackedFiles::None,
+        _ => UntrackedFiles::Files,
+    }
+}
+
 /// How the worktree differs from the index at one path, and where a rename
 /// moved it from. A file moved on disk is a rename from the index entry it
 /// left behind to the untracked file it became.
@@ -1670,6 +1687,9 @@ mod tests {
     const LOCK_HELD_FOR: Duration = Duration::from_millis(100);
     const LOCK_NOT_AWAITED: &str = "staging must wait for a lock another process releases";
     const LOCK_STOLEN: &str = "a lock held past the wait must fail the write and stay in place";
+    const UNTRACKED_FILE: &str = "newdir/a.txt";
+    const UNTRACKED_NESTED: &str = "newdir/sub/b.txt";
+    const NOT_EACH_FILE: &str = "an untracked folder must list each file in it, not the folder";
 
     /// A repository with one committed file, so both `HEAD` and the index have
     /// something to say.
@@ -1835,6 +1855,26 @@ mod tests {
             vec![("new.txt".to_owned(), true, GitMark::Added)],
             "{WRONG_SIDE}"
         );
+    }
+
+    #[test_case(None, &[UNTRACKED_FILE, UNTRACKED_NESTED] ; "by_default")]
+    #[test_case(Some("normal"), &[UNTRACKED_FILE, UNTRACKED_NESTED] ; "when_git_would_collapse_the_folder")]
+    #[test_case(Some("all"), &[UNTRACKED_FILE, UNTRACKED_NESTED] ; "when_git_lists_every_file")]
+    #[test_case(Some("no"), &[] ; "unless_untracked_files_are_hidden")]
+    fn an_untracked_folder_lists_each_file(show: Option<&str>, listed: &[&str]) {
+        let (tmp, repo) = repository();
+        if let Some(show) = show {
+            git(tmp.path(), &["config", "status.showUntrackedFiles", show]);
+        }
+        fs::create_dir_all(tmp.path().join(UNTRACKED_NESTED).parent().unwrap()).unwrap();
+        fs::write(tmp.path().join(UNTRACKED_FILE), BASE_TEXT).unwrap();
+        fs::write(tmp.path().join(UNTRACKED_NESTED), BASE_TEXT).unwrap();
+
+        let expected: Vec<_> = listed
+            .iter()
+            .map(|path| ((*path).to_owned(), false, GitMark::Untracked))
+            .collect();
+        assert_eq!(marks(&repo), expected, "{NOT_EACH_FILE}");
     }
 
     #[test_case(true ; "a lock released while the write waits")]
