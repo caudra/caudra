@@ -1,7 +1,7 @@
 import { test, expect, type Page } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 import { promisify } from "node:util"
 
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
@@ -181,8 +181,12 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
     const sidebar = page.getByRole("dialog", { name: "Sidebar" })
     await expect(sidebar).toBeVisible()
     const touchRow = await finger(page)
-    const row = (await sidebar.getByTestId("session-row").first().boundingBox())!
-    await touchRow.hold([row.x + row.width / 2, row.y + row.height / 2])
+    const firstRow = sidebar.getByTestId("session-row").first()
+    // A pinned row's stand-in gives way to the real row once its actions load, so it can vanish between locate and measure.
+    let row = await firstRow.boundingBox()
+    await expect.poll(async () => (row ??= await firstRow.boundingBox())).not.toBeNull()
+    const { x, y, width, height } = row!
+    await touchRow.hold([x + width / 2, y + height / 2])
     await expect(page.getByRole("menuitem", { name: ARCHIVE })).toBeVisible()
     await touchRow.lift()
     await expect(page.getByRole("menuitem", { name: ARCHIVE })).toBeVisible()
@@ -248,7 +252,7 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
     if (size) expect.soft(Math.min(size.width, size.height), await target.evaluate((element) => element.outerHTML.slice(0, 160))).toBeGreaterThanOrEqual(MIN_TOUCH_TARGET)
   }
   expect.soft(await noPageScroll(page)).toBe(true)
-  await page.getByTestId("close-terminal").filter({ visible: true }).click()
+  await page.getByTestId("close-terminal").and(page.getByLabel(`Close ${basename(root)}`, { exact: true })).filter({ visible: true }).click()
   expect(await page.evaluate(() => (window as unknown as CspWindow).violations)).toEqual([])
   expect(errors).toEqual([])
 })

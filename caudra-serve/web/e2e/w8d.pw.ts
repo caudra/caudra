@@ -60,9 +60,17 @@ test("side questions answer beside the conversation in every tab and never join 
   const panel = page.getByTestId("btw-panel")
   const side = panel.getByTestId("btw-input")
   const exchanges = panel.getByTestId("btw-exchange")
+  const openSide = async () => {
+    await page.getByTestId("open-btw").click()
+    if (phone) {
+      await expect(side).toBeVisible()
+      await expect(side).not.toBeFocused()
+      await side.tap()
+    }
+    await expect(side).toBeFocused()
+  }
 
-  await page.getByTestId("open-btw").click()
-  await expect(side).toBeFocused()
+  await openSide()
   await side.fill(BTW_QUESTION)
   await side.press("Enter")
   await expect(exchanges.last()).toHaveAttribute("data-outcome", "answered")
@@ -70,8 +78,7 @@ test("side questions answer beside the conversation in every tab and never join 
   await expect(exchanges).toHaveCount(0)
   await side.press("Escape")
   await expect(panel).toHaveCount(0)
-  await page.getByTestId("open-btw").click()
-  await expect(side).toBeFocused()
+  await openSide()
   await page.getByTestId("session-cwd").click()
   await expect(panel).toHaveCount(0)
 
