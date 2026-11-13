@@ -4719,6 +4719,17 @@ fn a_finished_task_settles_a_call_whose_end_never_arrived(cancelled: bool) {
             }
             changed.await;
         }
+        while let Ok(envelope) = fixture.handles.agent_rx.try_recv() {
+            fixture.app.update(Msg::Agent(Box::new(envelope)));
+        }
+        copy_holds(fixture.app.runtime_in_process, || {
+            fixture
+                .app
+                .session_tasks()
+                .and_then(|tasks| tasks.resident_status(&task.task_id))
+                .is_some_and(|shown| !shown.active())
+        })
+        .await;
         let _ = fixture.app.reconcile_tasks();
         assert_eq!(
             fixture.app.chats[task_chat(&fixture.app)].in_progress_count(),
