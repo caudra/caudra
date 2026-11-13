@@ -58,6 +58,7 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
+import type { TitlePart } from "@/lib/document-title"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { baseName } from "@/lib/paths"
 import { randomId } from "@/lib/random-id"
@@ -67,7 +68,7 @@ import { usePanel } from "@/router"
 import { checkouts, NO_PROJECTS } from "@/projects/api"
 import { sessionTitle } from "@/chat/chat-pane"
 import { ATTENTION_LABELS, sessionAttention } from "@/sessions/organization"
-import { everyProject, NO_STATUS, newTerminalRefusal, nodeLabel, StoreContext, terminalKey, useApp } from "@/store"
+import { everyProject, NO_STATUS, newTerminalRefusal, nodeLabel, projectsOf, StoreContext, terminalKey, useApp } from "@/store"
 import { terminalLabel } from "@/terminal/api"
 import type { Progress } from "@/terminal/osc"
 import { useHostedWorkbench } from "@/workbench/editors"
@@ -86,6 +87,9 @@ export const NEW_TERMINAL_IN = "New terminal in…"
 export const NEW_BROWSER_TAB_IN = "New browser tab in…"
 export const ADDS_PROJECT = "Adds this directory as a project first."
 export const UNSAVED = "Unsaved changes"
+const ALL_PROJECTS = "All projects"
+const NEW_BROWSER_TAB = "New tab"
+const GRAPH = "Graph"
 const ZONE_CLASS: Record<DropZone, string> = {
   left: "inset-y-0 left-0 w-1/2",
   right: "inset-y-0 right-0 w-1/2",
@@ -137,6 +141,11 @@ interface TabFace {
   data?: Record<string, string | boolean | undefined>
   /** Whether closing waits, as a file does while it saves. */
   busy?: boolean
+  /** What the page's title names the tab by, when not its label. */
+  heading?: string
+  /** Where the tab's content lives, narrowest first, as the page's title names it. */
+  place?: TitlePart[]
+  unsaved?: boolean
 }
 
 /** What a diff tab compares: the index, the working tree, a commit, or a range of commits. */
@@ -166,6 +175,12 @@ export function useTabFace(tab: CenterTab): TabFace {
   const chatTitle = useApp((state) =>
     tab.kind === "chat" ? (state.sessions[tab.session]?.title ?? state.listed?.find((row) => row.id === tab.session)?.title ?? null) : null
   )
+  const chatCwd = useApp((state) =>
+    tab.kind === "chat" ? (state.sessions[tab.session]?.cwd ?? state.listed?.find((row) => row.id === tab.session)?.cwd ?? null) : null
+  )
+  const projectRoot = useApp((state) =>
+    tab.kind === "browser" || tab.kind === "browser-new" ? (projectsOf(state, tab.node)?.find((project) => project.id === tab.project)?.root ?? null) : null
+  )
   const pill = useApp((state) => (tab.kind === "chat" ? sessionAttention(state, tab.session) : null))
   const status = useApp((state) => (tab.kind === "terminal" ? state.terminalStatus[terminalKey(tab.id, tab.node)] : undefined)) ?? NO_STATUS
   const page = useApp((state) =>
@@ -174,6 +189,7 @@ export function useTabFace(tab: CenterTab): TabFace {
   const hosted = useHostedWorkbench(isWorktreeTab(tab) ? worktreeKey(tab) : null)
   const current = useWorktree()
   const commit = useCommitDetail(tab.kind === "commit" ? (hosted?.client ?? null) : null, tab.kind === "commit" ? tab.id : null)
+  const worktreeName = hosted ? baseName(hosted.worktree.root) : null
   switch (tab.kind) {
     case "chat":
       return {
@@ -189,17 +205,19 @@ export function useTabFace(tab: CenterTab): TabFace {
           </>
         ),
         data: { "data-testid": "chat-tab", "data-session-id": tab.session, "data-attention": pill ?? undefined },
+        place: [chatCwd && baseName(chatCwd), machine],
       }
     case "chat-new":
-      return { icon: <MessageSquarePlusIcon aria-hidden />, label: NEW_CHAT, data: { "data-testid": "chat-tab" } }
+      return { icon: <MessageSquarePlusIcon aria-hidden />, label: NEW_CHAT, data: { "data-testid": "chat-tab" }, place: [tab.cwd && baseName(tab.cwd)] }
     case "change-request":
-      return { icon: <GitPullRequestIcon aria-hidden />, label: `${requestSigil}${tab.number}${requestTitle ? ` ${requestTitle}` : ""}`, title: `${tab.host}/${tab.repo}` }
+      return { icon: <GitPullRequestIcon aria-hidden />, label: `${requestSigil}${tab.number}${requestTitle ? ` ${requestTitle}` : ""}`, title: `${tab.host}/${tab.repo}`, place: [tab.repo] }
     case "pull-requests":
-      return { icon: <GitPullRequestIcon aria-hidden />, label: requestNoun, title: tab.repo ? `${tab.host}/${tab.repo}` : tab.host ?? "All projects" }
+      return { icon: <GitPullRequestIcon aria-hidden />, label: requestNoun, title: tab.repo ? `${tab.host}/${tab.repo}` : tab.host ?? ALL_PROJECTS, place: [tab.repo ?? tab.host ?? ALL_PROJECTS] }
     case "terminal":
       return {
         icon: <SquareTerminalIcon aria-hidden />,
         label: status.title || (terminal ? terminalLabel(terminal) : "Terminal"),
+        place: [terminal && baseName(terminal.cwd), machine],
         extra: (
           <>
             {machine !== null && <span className="max-w-24 truncate text-xs text-muted-foreground">{machine}</span>}
@@ -226,12 +244,13 @@ export function useTabFace(tab: CenterTab): TabFace {
         ) : (
           <GlobeIcon aria-hidden />
         ),
-        label: page?.title || "New tab",
+        label: page?.title || NEW_BROWSER_TAB,
         extra: page?.owner === "agent" && <span className="rounded border px-1 text-[0.65rem] text-muted-foreground">Agent</span>,
         data: { "data-testid": "browser-tab", "data-owner": page?.owner },
+        place: [projectRoot && baseName(projectRoot)],
       }
     case "browser-new":
-      return { icon: <GlobeIcon aria-hidden />, label: "New tab", data: { "data-testid": "browser-tab" } }
+      return { icon: <GlobeIcon aria-hidden />, label: NEW_BROWSER_TAB, data: { "data-testid": "browser-tab" }, place: [projectRoot && baseName(projectRoot)] }
     case "file":
     case "diff":
     case "merge": {
@@ -252,11 +271,13 @@ export function useTabFace(tab: CenterTab): TabFace {
         ),
         data: { "data-testid": `${tab.kind}-tab`, "data-path": tab.path },
         busy: document?.saving,
+        place: [worktreeName],
+        unsaved: edited,
       }
     }
     case "graph": {
-      const name = hosted ? baseName(hosted.worktree.root) : "Graph"
-      return { icon: <GitGraphIcon aria-hidden />, label: name, title: `Graph of ${name}`, data: { "data-testid": "graph-tab" } }
+      const name = worktreeName ?? GRAPH
+      return { icon: <GitGraphIcon aria-hidden />, label: name, title: `Graph of ${name}`, data: { "data-testid": "graph-tab" }, heading: GRAPH, place: [worktreeName] }
     }
     case "commit": {
       const short = tab.id.slice(0, SHORT_HASH)
@@ -266,6 +287,7 @@ export function useTabFace(tab: CenterTab): TabFace {
         label: summary === null ? short : `${short} ${summary}`,
         title: summary === null ? `Commit ${tab.id}` : `${summary}\n${tab.id}`,
         data: { "data-testid": "commit-tab" },
+        place: [worktreeName],
       }
     }
   }

@@ -18,7 +18,9 @@ use caudra_agent::peers::PeerHost;
 use caudra_agent::remote_project_context::RemoteProjectContext;
 use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::choice::ModelChoice;
-use caudra_agent::session::control::{ControlError, Departed, Leave, SessionCommand};
+use caudra_agent::session::control::{
+    ControlError, Departed, ForkedSession, Leave, SessionCommand,
+};
 use caudra_agent::session::persist::SessionWriter;
 use caudra_agent::session::restore_guard::SiblingHold;
 use caudra_agent::session::turn::PromptSlotSource;
@@ -60,7 +62,7 @@ use crate::lifecycle::{
     StartContext, StartOutcome, StartRequest, Started, close_session, close_unrun,
     spawn_quiet_close, spawn_start, spawn_tab_close, stop_on,
 };
-use crate::native::{HostLua, NodeIntents, NodeSession};
+use crate::native::{HostLua, NodeIntents, NodeSession, Resolving};
 use crate::outbound::{Caller, ConnectionId, Frames, Outbound};
 use crate::owner::{AttachedSession, NativeAttachment};
 use crate::ownership::SessionOwnership;
@@ -600,6 +602,58 @@ pub struct AcpHost {
     pub(crate) resolving: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+/// Runs the forks a host's sessions adopt as sessions of the host's own, while the host runs.
+#[derive(Clone)]
+pub struct ForkRunner(WeakSender<Incoming>);
+
+impl ForkRunner {
+    /// Runs `fork` as a client's load of it would, once it lets go of the fork's lease, and
+    /// answers the session it became.
+    pub fn run(&self, fork: ForkedSession) -> Resolving<CaudraId> {
+        let ForkedSession { session, lease, .. } = fork;
+        drop(lease);
+        let open = Open::Load {
+            session: session.id,
+            cwd: PathBuf::from(&session.cwd),
+        };
+        let opening = open_native_on(self.0.upgrade().as_ref(), open, TabParams::default());
+        Box::pin(async move {
+            opening
+                .await
+                .map(|_| session.id)
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
+/// Asks the host `events` reaches to open `open` for a native client, answering once it
+/// settles. No host, or one that stopped, refuses it as shutting down.
+fn open_native_on(
+    events: Option<&Sender<Incoming>>,
+    open: Open,
+    tab: TabParams,
+) -> impl Future<Output = Result<NativeAttachment, AcpError>> + Send + use<> {
+    let (reply, answer) = flume::bounded(1);
+    let sent = events.is_some_and(|events| {
+        events
+            .send(Incoming::OpenNative(Box::new(NativeOpen {
+                open,
+                tab,
+                reply,
+            })))
+            .is_ok()
+    });
+    async move {
+        if !sent {
+            return Err(internal(SHUTTING_DOWN));
+        }
+        answer
+            .recv_async()
+            .await
+            .unwrap_or_else(|_| Err(internal(SHUTTING_DOWN)))
+    }
+}
+
 /// A host that discovers models in the background and serves connections
 /// until [`AcpHost::shutdown`], telling `activity` what each of its sessions
 /// does as that changes.
@@ -775,24 +829,13 @@ impl AcpHost {
         open: Open,
         tab: TabParams,
     ) -> impl Future<Output = Result<NativeAttachment, AcpError>> + Send + use<> {
-        let (reply, answer) = flume::bounded(1);
-        let sent = self
-            .events
-            .send(Incoming::OpenNative(Box::new(NativeOpen {
-                open,
-                tab,
-                reply,
-            })))
-            .is_ok();
-        async move {
-            if !sent {
-                return Err(internal(SHUTTING_DOWN));
-            }
-            answer
-                .recv_async()
-                .await
-                .unwrap_or_else(|_| Err(internal(SHUTTING_DOWN)))
-        }
+        open_native_on(Some(&self.events), open, tab)
+    }
+
+    /// What runs the forks this host's sessions adopt, for a host with no front end to open
+    /// them in.
+    pub fn fork_runner(&self) -> ForkRunner {
+        ForkRunner(self.events.downgrade())
     }
 
     /// Where a process that discovers models itself tells the host what each

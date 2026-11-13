@@ -856,11 +856,13 @@ fn write_decisions_section(out: &mut String) {
     write_table(out, DecisionsConfig::FIELDS);
     write!(
         out,
-        "\nBoth protocols send text only. OpenAI maps native boolean questions to predicates, \
-         retaining the true and false criteria in the instruction text. Answers normalize to the \
-         same typed results, so workflows and MCP snippets read the same answers under either \
-         protocol. A refusal fails the whole \
-         evaluation without applying partial answers.\n\n\
+        "\nEvery protocol sends text only. OpenAI maps native boolean questions to predicates, \
+         retaining the true and false criteria in the instruction text. Google sorts choice \
+         options by name before it scores them, and its yes/no probabilities stay between 0.01 \
+         and 0.99, so a threshold above 0.99 never matches. Answers normalize to the same typed \
+         results, so workflows and MCP snippets read the same answers under every protocol. A \
+         refusal fails the whole evaluation without applying partial answers. Google refuses an \
+         input that its safety filters block.\n\n\
          Caudra retries HTTP 408, 429, and 5xx responses at most twice. Each retry waits for the \
          delay the server requests in `retry-after-ms` or `Retry-After`, or else for an exponential \
          backoff that starts near half a second. No retry waits past the request deadline, so under \

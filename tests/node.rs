@@ -145,7 +145,13 @@ fn node_with_no_hub_to_link_to_says_how_to_pair_and_fails() {
 
     let output = home.run(PRIVATE_UMASK, &["node"]);
 
-    assert_eq!(output.status.code(), Some(FAILED));
+    assert_eq!(
+        output.status.code(),
+        Some(FAILED),
+        "{}\n{}",
+        output.status,
+        text(&output.stderr)
+    );
     assert!(
         text(&output.stderr).contains(NO_PAIRED_HUB_LINE),
         "{}",

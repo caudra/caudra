@@ -236,12 +236,17 @@ impl StateDir {
     /// this process return the split. Fails when ephemeral mode was already
     /// activated.
     pub fn activate_ephemeral(persistent: Self) -> Result<(Self, EphemeralRoot), StorageError> {
-        let (dir, root) = Self::ephemeral_in(&persistent, &ephemeral_parent())?;
+        let (dir, root) = Self::ephemeral_beside(&persistent)?;
         if PROCESS_OVERRIDE.set(dir.clone()).is_err() {
             drop(root);
             return Err(StorageError::EphemeralAlreadyActive);
         }
         Ok((dir, root))
+    }
+
+    /// [`Self::ephemeral_in`] where an ephemeral run keeps its volatile root.
+    pub fn ephemeral_beside(persistent: &Self) -> Result<(Self, EphemeralRoot), StorageError> {
+        Self::ephemeral_in(persistent, &ephemeral_parent())
     }
 
     /// A volatile root in `parent` beside `persistent`, after removing the

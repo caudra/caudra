@@ -21,6 +21,7 @@ use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod attach;
 pub(crate) mod config_reload;
 mod control;
 mod fork_tab;
@@ -34,10 +35,12 @@ mod tab_saves;
 mod vacate_hook;
 mod worktree_removal;
 
+use attach::{Attached, Attachments, ForkedOnHost, Moved, RUNS_ELSEWHERE, runs_in_process};
+pub use attach::{ServerMover, SessionAddress, TabAttacher};
 pub use config_reload::SettingsReloader;
 use config_reload::{ConfigChange, ConfigReload, PERMISSIONS_FAILED_CLOSED, PERMISSIONS_FILE};
 use fork_tab::ForkLaunch;
-use host_lua::{ForkAdoption, ForkAdoptions, TAB_CLOSED, TabLua};
+use host_lua::{AdoptedFork, ForkAdoption, ForkAdoptions, TAB_CLOSED, TabLua};
 pub use linked::{LinkCommand, LinkControl, LinkedTabs, TabHandoff};
 use linked::{LinkedFork, TabLink, TabRequest};
 use replies::{PendingReplies, TabReply, flash_refusal};
@@ -368,6 +371,8 @@ pub(crate) struct ShutdownReport {
     pub exit: ExitRequest,
     pub tabs: Vec<SessionTab>,
     pub focused: usize,
+    /// Where the remote tabs' sessions run, which they let go of at shutdown.
+    pub attached: Vec<SessionAddress>,
     /// This generation only: `/reload` builds a new loop, so a reloaded run
     /// reports the time since the reload rather than since launch.
     pub run_time: Duration,
@@ -386,6 +391,13 @@ pub type TabOpener =
 pub struct EventLoopParams {
     pub linked: Option<LinkedTabs>,
     pub opener: TabOpener,
+    /// Opens remote tabs, `None` while this process links to no hub.
+    pub attacher: Option<TabAttacher>,
+    /// Hands tabs' sessions to the server of this state directory, `None` while this process
+    /// links to no hub.
+    pub mover: Option<ServerMover>,
+    /// The sessions to attach remote tabs to once the loop starts.
+    pub attach: Vec<SessionAddress>,
     /// The process's embedded host, which lists what this loop's discovery
     /// finds rather than running its own.
     pub models_listed: ModelsListed,
@@ -743,6 +755,12 @@ struct SessionRuntime {
     moving_out: Option<MovingOut>,
     /// The MCP servers of the directory the tab works in.
     mcp: Arc<RootMcp>,
+    /// Where the session runs, for a remote tab: another process runs it, and the tab holds a
+    /// copy that closing lets go of.
+    remote: Option<SessionAddress>,
+    /// A remote tab whose link dropped asked once to open its session again, and asks again
+    /// only when told to attach it.
+    reattaching: bool,
 }
 
 impl SessionRuntime {
@@ -1500,6 +1518,7 @@ fn prepare_session_for_runtime(
 /// Everything needed to bring up a new session runtime after startup.
 struct SpawnCtx {
     opener: TabOpener,
+    attachments: Attachments,
     peer_host: Option<Arc<PeerHost>>,
     /// Lists every session with what it does, messaging or not.
     status_host: Option<Arc<PeerHost>>,
@@ -2100,8 +2119,20 @@ impl SpawnCtx {
             total_ms = started.elapsed().as_millis() as u64,
             "session runtime spawned"
         );
+        Ok(SessionRuntime::new(app, lease, handles, mcp, None))
+    }
+}
+
+impl SessionRuntime {
+    fn new(
+        app: Box<App>,
+        lease: Arc<SessionLease>,
+        handles: AgentHandles,
+        mcp: Arc<RootMcp>,
+        remote: Option<SessionAddress>,
+    ) -> Self {
         let (shell_tx, shell_rx) = flume::unbounded::<ShellEvent>();
-        Ok(SessionRuntime {
+        Self {
             link: TabLink::default(),
             peer: None,
             presence: None,
@@ -2120,7 +2151,9 @@ impl SpawnCtx {
             vacating: None,
             moving_out: None,
             mcp,
-        })
+            remote,
+            reattaching: false,
+        }
     }
 }
 
@@ -2173,10 +2206,12 @@ struct PendingOpen {
 enum OpenThen {
     /// A stored session brought up for focus.
     Focus(OpenTiming),
-    /// A fork from tab `source`, with what it tells the new tab.
+    /// A fork from tab `source`, with what it tells the new tab and, for a controller across
+    /// a link, who hears once it can reach it.
     Fork {
         source: CaudraId,
         notice: Option<String>,
+        adopted: Option<AdoptedFork>,
     },
     /// A busy tab's `/new`, then the actions that followed it.
     Fresh { source: CaudraId, rest: Vec<Action> },
@@ -2559,6 +2594,9 @@ enum Wake {
     Title(GeneratedTitle),
     OpeningPrompt(OpeningPrompt),
     Resumed(Box<Resumed>),
+    Attached(Box<Attached>),
+    Moved(Moved),
+    ForkedOnHost(Box<ForkedOnHost>),
     Stepped(usize, Box<Landed>),
     Retitled(Retitled),
     Caveats(AutopilotCaveats),
@@ -2749,6 +2787,9 @@ impl<'t> EventLoop<'t> {
         let EventLoopParams {
             linked,
             opener,
+            attacher,
+            mover,
+            attach,
             models_listed,
             peer_host,
             mut model,
@@ -2870,6 +2911,7 @@ impl<'t> EventLoop<'t> {
         let pane_signals = PaneSignals::new(ui_config.notifications, host_reporter);
         let mut ctx = SpawnCtx {
             opener,
+            attachments: Attachments::new(attacher, mover),
             status_host: peer_host.clone(),
             peer_host: peer_host.filter(|host| {
                 host.messaging()
@@ -3059,6 +3101,9 @@ impl<'t> EventLoop<'t> {
         event_loop.check_config_files(&cwd);
         event_loop.sync_linked_tabs();
         event_loop.refresh_link_status();
+        for address in attach {
+            event_loop.attach_session(focused, address);
+        }
         Ok(event_loop)
     }
 
@@ -3362,6 +3407,13 @@ impl<'t> EventLoop<'t> {
             sel = sel.recv(self.config_reload.changes(), |res| {
                 res.ok().map(Wake::Config)
             });
+            sel = sel.recv(&self.ctx.attachments.attached, |res| {
+                res.ok().map(|attached| Wake::Attached(Box::new(attached)))
+            });
+            sel = sel.recv(&self.ctx.attachments.moved, |res| res.ok().map(Wake::Moved));
+            sel = sel.recv(&self.ctx.attachments.forked, |res| {
+                res.ok().map(|forked| Wake::ForkedOnHost(Box::new(forked)))
+            });
             sel = sel.recv(&self.ctx.vacates.received, |res| res.ok().map(Wake::Vacate));
             sel = sel.recv(&self.ctx.fork_adoptions.received, |res| {
                 res.ok()
@@ -3457,6 +3509,9 @@ impl<'t> EventLoop<'t> {
             Wake::Title(GeneratedTitle { id, result }) => self.apply_generated_title(id, result),
             Wake::OpeningPrompt(opening) => self.name_session(opening),
             Wake::Resumed(resumed) => self.finish_open(*resumed),
+            Wake::Attached(attached) => self.land_attachment(*attached),
+            Wake::Moved(moved) => self.land_move(moved),
+            Wake::ForkedOnHost(forked) => self.land_host_fork(*forked),
             Wake::Stepped(index, landed) => self.land_step(index, *landed),
             Wake::Retitled(Retitled { asker, outcome }) => self.answer(asker, outcome),
             Wake::Caveats(AutopilotCaveats { id, events }) => {
@@ -3575,17 +3630,26 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    fn workspace_tabs_snapshot(&self) -> WorkspaceTabsSnapshot {
-        let focused = self.sessions[self.focused].id();
-        WorkspaceTabsSnapshot {
-            cwd: PathBuf::from(&self.sessions[self.focused].app.state.session.cwd),
-            tabs: WorkspaceTabs {
-                open: self.sessions.iter().map(SessionRuntime::id).collect(),
-                focused: Some(focused),
-            },
-            storage_states: self
-                .sessions
+    /// The tabs of sessions this process runs, which a later start in the workspace reopens.
+    /// `None` while every tab is remote: a remote tab's directory names one on its host.
+    fn workspace_tabs_snapshot(&self) -> Option<WorkspaceTabsSnapshot> {
+        let local = || {
+            self.sessions
                 .iter()
+                .filter(|runtime| runtime.remote.is_none())
+        };
+        let focused = self
+            .sessions
+            .get(self.focused)
+            .filter(|runtime| runtime.remote.is_none())
+            .or_else(|| local().next())?;
+        Some(WorkspaceTabsSnapshot {
+            cwd: PathBuf::from(&focused.app.state.session.cwd),
+            tabs: WorkspaceTabs {
+                open: local().map(SessionRuntime::id).collect(),
+                focused: Some(focused.id()),
+            },
+            storage_states: local()
                 .map(|runtime| {
                     if runtime.app.has_content() {
                         TabStorageState::Content
@@ -3596,11 +3660,13 @@ impl<'t> EventLoop<'t> {
                     }
                 })
                 .collect(),
-        }
+        })
     }
 
     fn persist_workspace_tabs_if_changed(&mut self) {
-        let snapshot = self.workspace_tabs_snapshot();
+        let Some(snapshot) = self.workspace_tabs_snapshot() else {
+            return;
+        };
         if self.last_workspace_tabs.as_ref() == Some(&snapshot) {
             return;
         }
@@ -4140,6 +4206,7 @@ impl<'t> EventLoop<'t> {
             runtime.request_settled_adoption();
         }
         dirty |= self.restore_interruptions();
+        self.reattach_dropped();
         self.sync_automations();
         self.sync_config_watches();
         self.emit_status_changes();
@@ -4867,7 +4934,8 @@ impl<'t> EventLoop<'t> {
         self.sessions.iter().position(|rt| rt.id() == id)
     }
 
-    /// Opens a fork a controller across a link asked of a tab, as the tab opens its own.
+    /// Opens a fork a controller across a link asked of a tab, as the tab opens its own. While
+    /// the TUI is linked, the controller hears once the hubs serve the fork, so it can open it.
     fn adopt_fork(
         &mut self,
         ForkAdoption {
@@ -4880,9 +4948,69 @@ impl<'t> EventLoop<'t> {
             let _ = reply.send(Err(TAB_CLOSED.to_owned()));
             return;
         };
+        if self.linked.is_some() {
+            return self.open_fork(index, fork, Some(reply));
+        }
         let fork_id = fork.session.id;
-        self.handle_action(index, Action::ForkSession(Box::new(fork)));
+        self.open_fork(index, fork, None);
         let _ = reply.send(Ok(fork_id));
+    }
+
+    /// Opens the fork of the session at `idx` in a tab, or in the terminal host's when it has
+    /// one. A fork a controller across a link asked for tells `adopted` its session once the
+    /// controller can reach it.
+    fn open_fork(&mut self, idx: usize, forked: ForkedSession, adopted: Option<AdoptedFork>) {
+        let ForkedSession {
+            mut session,
+            lease,
+            draft,
+            warning,
+        } = forked;
+        if let Some(draft) = draft {
+            install_fork_draft(&mut session, draft);
+        }
+        let id = session.id;
+        let (tab, host_warning) = match self.fork_host(idx, &session) {
+            Some(host) => match fork_tab::open_in_host_tab(
+                host,
+                &self.ctx.storage_writer,
+                &self.ctx.storage,
+                session,
+                lease,
+            ) {
+                ForkLaunch::Elsewhere(notice) => {
+                    if let Some(message) = fork_tab::joined([Some(notice), warning]) {
+                        self.sessions[idx].app.flash(message);
+                    }
+                    caudra_otel::emit::session_started(
+                        caudra_otel::emit::START_FORK,
+                        Some(&id.to_string()),
+                    );
+                    if let Some(adopted) = adopted {
+                        let _ = adopted.send(Ok(id));
+                    }
+                    return;
+                }
+                ForkLaunch::Here(tab, host_warning) => (*tab, Some(host_warning)),
+            },
+            None => (
+                SessionTab {
+                    session,
+                    lease,
+                    link_private: false,
+                    cursor: None,
+                    stopping: None,
+                },
+                None,
+            ),
+        };
+        let loading = self.show_loading(&tab.session.title);
+        let then = OpenThen::Fork {
+            source: self.sessions[idx].id(),
+            notice: fork_tab::joined([host_warning, warning]),
+            adopted,
+        };
+        self.open_tab(tab, then, Vec::new(), loading);
     }
 
     fn remove_runtime(&mut self, idx: usize) -> SessionRuntime {
@@ -5141,6 +5269,14 @@ impl<'t> EventLoop<'t> {
     fn refuse_open(&mut self, then: OpenThen, error: String) {
         match then {
             OpenThen::Focus(_) => {}
+            OpenThen::Fork {
+                source,
+                adopted: Some(adopted),
+                ..
+            } => {
+                let _ = adopted.send(Err(error.clone()));
+                self.flash_tab(Some(source), error);
+            }
             OpenThen::Fork { source, .. }
             | OpenThen::Fresh { source, .. }
             | OpenThen::Plan { source, .. } => self.flash_tab(Some(source), error),
@@ -5171,9 +5307,14 @@ impl<'t> EventLoop<'t> {
                 );
                 self.focused = self.push_runtime(runtime);
             }
-            OpenThen::Fork { notice, .. } => {
+            OpenThen::Fork {
+                notice, adopted, ..
+            } => {
                 self.loading = loading;
-                let child = self.push_runtime(runtime);
+                let child = match adopted {
+                    Some(adopted) => self.place_adopted_fork(runtime, adopted),
+                    None => self.push_runtime(runtime),
+                };
                 if let Some(message) = notice {
                     self.sessions[child].app.flash(message);
                 }
@@ -6070,6 +6211,9 @@ impl<'t> EventLoop<'t> {
     }
 
     fn handle_action(&mut self, idx: usize, action: Action) {
+        if self.sessions[idx].remote.is_some() && runs_in_process(&action) {
+            return self.sessions[idx].app.flash(RUNS_ELSEWHERE.into());
+        }
         match action {
             Action::ListPeers => self.list_peers(idx),
             Action::PeerMessages(args) => self.peer_messages(idx, &args),
@@ -6132,6 +6276,9 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Action::RequestFork(item_id) => {
+                if let Some(source) = self.sessions[idx].remote.clone() {
+                    return self.fork_on_host(idx, source, item_id);
+                }
                 match self.apply_own(idx, |reply| ControlRequest::Fork {
                     item_id,
                     into: None,
@@ -6141,55 +6288,7 @@ impl<'t> EventLoop<'t> {
                     Err(error) => self.sessions[idx].app.flash(error.to_string()),
                 }
             }
-            Action::ForkSession(forked) => {
-                let ForkedSession {
-                    mut session,
-                    lease,
-                    draft,
-                    warning,
-                } = *forked;
-                if let Some(draft) = draft {
-                    install_fork_draft(&mut session, draft);
-                }
-                let id = session.id;
-                let (tab, host_warning) = match self.fork_host(idx, &session) {
-                    Some(host) => match fork_tab::open_in_host_tab(
-                        host,
-                        &self.ctx.storage_writer,
-                        &self.ctx.storage,
-                        session,
-                        lease,
-                    ) {
-                        ForkLaunch::Elsewhere(notice) => {
-                            if let Some(message) = fork_tab::joined([Some(notice), warning]) {
-                                self.sessions[idx].app.flash(message);
-                            }
-                            caudra_otel::emit::session_started(
-                                caudra_otel::emit::START_FORK,
-                                Some(&id.to_string()),
-                            );
-                            return;
-                        }
-                        ForkLaunch::Here(tab, host_warning) => (*tab, Some(host_warning)),
-                    },
-                    None => (
-                        SessionTab {
-                            session,
-                            lease,
-                            link_private: false,
-                            cursor: None,
-                            stopping: None,
-                        },
-                        None,
-                    ),
-                };
-                let loading = self.show_loading(&tab.session.title);
-                let then = OpenThen::Fork {
-                    source: self.sessions[idx].id(),
-                    notice: fork_tab::joined([host_warning, warning]),
-                };
-                self.open_tab(tab, then, Vec::new(), loading);
-            }
+            Action::ForkSession(forked) => self.open_fork(idx, *forked, None),
             Action::RevertSession { source, mode } => {
                 let item_id = crate::app::source_target_id(source);
                 self.start_restore(idx, Restore::Revert { item_id, mode });
@@ -6222,6 +6321,9 @@ impl<'t> EventLoop<'t> {
             Action::InspectWorktreeRemoval(root) => self.inspect_worktree_removal(idx, root),
             Action::RunWorktree(request) => self.run_worktree(idx, request),
             Action::Link(command) => self.link_command(idx, command),
+            Action::Attach(address) => self.attach_session(idx, address),
+            Action::Detach => self.detach_tab(idx),
+            Action::MoveToServer(when) => self.move_to_server(idx, when),
             Action::RemoteControl(args) => {
                 if matches!(
                     WorkspaceControlCommand::parse(&args),
@@ -6833,6 +6935,7 @@ impl<'t> EventLoop<'t> {
             elapsed
         };
         let exit = self.sessions[self.focused].app.exit_request;
+        let attached = self.detach_remote_tabs();
         let root_mcps = self.root_mcps();
         for root in &root_mcps {
             root.kill_process_groups();
@@ -6951,7 +7054,9 @@ impl<'t> EventLoop<'t> {
             });
             session_clone_ms += step_ms();
         }
-        if !self.ctx.storage.is_ephemeral() {
+        if !self.ctx.storage.is_ephemeral()
+            && let Some(final_workspace_tabs) = final_workspace_tabs
+        {
             self.ctx
                 .storage_writer
                 .persist_workspace_tabs(final_workspace_tabs.cwd, final_workspace_tabs.tabs);
@@ -7003,6 +7108,7 @@ impl<'t> EventLoop<'t> {
             exit,
             tabs,
             focused: self.focused,
+            attached,
             run_time: self.started.elapsed(),
             relocation: self.relocation.map(|pending| pending.handoff),
             sandbox: self.sandbox,
@@ -7349,6 +7455,7 @@ mod tests {
         source.state.session_mut().cwd = source.permissions.project_cwd().to_string_lossy().into();
         SpawnCtx {
             opener: test_host::opener(source.storage.clone(), test_model()),
+            attachments: Attachments::new(None, None),
             peer_host: None,
             status_host: None,
             storage: source.storage.clone(),

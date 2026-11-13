@@ -1,12 +1,12 @@
 use std::env;
 use std::future::ready;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use caudra_acp::native::{FORK_ADOPTION_INTENT, Resolving};
 use caudra_acp::{
-    AcpAccounts, AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, HostLua,
+    AcpAccounts, AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, ForkRunner, HostLua,
 };
 use color_eyre::Result;
 use color_eyre::eyre::Context;
@@ -37,8 +37,18 @@ use crate::setup::{self, LoggingGuard};
 use crate::startup::Startup;
 
 /// Why a host with no front end refuses a fork a controller across a link asked for, after
-/// the intent's name.
-const NO_FORK_FRONT_END: &str = "needs a front end on the host to open the fork in";
+/// the intent's name, unless it runs the fork itself.
+pub(super) const NO_FORK_FRONT_END: &str = "needs a front end on the host to open the fork in";
+
+/// What runs the forks a host's sessions adopt, once a host that runs them itself says so:
+/// `caudra serve`, whose clients open the fork it runs. `caudra acp` leaves it empty.
+pub(super) type HostForks = Arc<OnceLock<ForkRunner>>;
+
+/// What a session reaches of the host that runs it, beyond its own runtime.
+struct HostReach {
+    peer_host: Option<Arc<PeerHost>>,
+    forks: HostForks,
+}
 
 struct SessionResources {
     plugin_host: Option<PluginHost>,
@@ -63,19 +73,26 @@ impl Drop for SessionResources {
 }
 
 /// The Lua of one session `caudra acp` or `caudra serve` runs, which clicks the buffers its
-/// tools show. Such a host has no front end to open a fork in.
-struct SessionLua(EventHandle);
+/// tools show. Such a host has no front end to open a fork in, so it runs a fork itself when
+/// its `forks` can, and refuses it otherwise.
+pub(super) struct SessionLua {
+    pub(super) lua: EventHandle,
+    pub(super) forks: HostForks,
+}
 
 impl HostLua for SessionLua {
     fn click(&self, buffer_id: u64, row: usize) -> Resolving<bool> {
-        let lua = self.0.clone();
+        let lua = self.lua.clone();
         Box::pin(async move { Ok(lua.click_buffer(buffer_id, row).await) })
     }
 
-    fn adopt_fork(&self, _: ForkedSession) -> Resolving<CaudraId> {
-        Box::pin(ready(Err(format!(
-            "{FORK_ADOPTION_INTENT} {NO_FORK_FRONT_END}"
-        ))))
+    fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId> {
+        match self.forks.get() {
+            Some(forks) => forks.run(fork),
+            None => Box::pin(ready(Err(format!(
+                "{FORK_ADOPTION_INTENT} {NO_FORK_FRONT_END}"
+            )))),
+        }
     }
 }
 
@@ -150,7 +167,7 @@ fn runtime_resolver(
     runs_lua: bool,
     no_jit: bool,
     no_snapshots: bool,
-    peer_host: Option<Arc<PeerHost>>,
+    HostReach { peer_host, forks }: HostReach,
 ) -> AcpRuntimeResolver {
     let change_stores = ChangeStores::default();
     Arc::new(
@@ -207,7 +224,10 @@ fn runtime_resolver(
                             .collect_prompt_slots(&config.agent),
                     ),
                     host_lua: runs_lua.then(|| {
-                        Arc::new(SessionLua(plugin_host.event_handle())) as Arc<dyn HostLua>
+                        Arc::new(SessionLua {
+                            lua: plugin_host.event_handle(),
+                            forks: Arc::clone(&forks),
+                        }) as Arc<dyn HostLua>
                     }),
                     prompt_profiles: Arc::new(PromptProfileCatalog::discover_user(
                         config.agent.builtin_skills.pstack,
@@ -268,6 +288,7 @@ pub(super) struct Served {
     pub browser: BrowserConfig,
     /// What a hub may do here, for `caudra node`.
     pub link: LinkConfig,
+    pub forks: HostForks,
 }
 
 /// The ephemeral state root and the log sink, held for their `Drop`.
@@ -358,6 +379,7 @@ pub(super) fn prepare(
     plugin_host.shutdown_checked()?;
     let stored_tools = stored_tools(cli.startup.features)?;
     let accounts = accounts(model_arg, &config.provider, &storage);
+    let forks = HostForks::default();
     Ok(Served {
         params: AcpParams {
             model,
@@ -375,7 +397,13 @@ pub(super) fn prepare(
                 cli.runs_lua(),
                 cli.no_jit,
                 cli.no_snapshots,
-                headless::messaging_host(config.agent.features, &config.agent.messaging),
+                HostReach {
+                    peer_host: headless::messaging_host(
+                        config.agent.features,
+                        &config.agent.messaging,
+                    ),
+                    forks: Arc::clone(&forks),
+                },
             ),
         },
         storage,
@@ -387,6 +415,7 @@ pub(super) fn prepare(
         serve: config.serve,
         browser: config.agent.browser.clone(),
         link: config.link,
+        forks,
     })
 }
 

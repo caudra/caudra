@@ -334,14 +334,15 @@ version = 1
 # to send decision context to it, and `/decisions model` or
 # `caudra decisions use` makes it the active one.
 
-# Decision wire protocol: `typesafe` or `openai`. Never inferred from the URL
-# or model.
+# Decision wire protocol: `typesafe`, `openai`, or `google`. Never inferred
+# from the URL or model.
 # Type: string. Required.
 # protocol = "typesafe"
 
 # Decision API base URL. TypeSafe takes a root such as
-# `https://api.typesafe.ai` and appends `/v1/systemone`. OpenAI takes a
-# versioned base such as `https://api.openai.com/v1` and appends `/decisions`.
+# `https://api.typesafe.ai` and appends `/v1/systemone`. OpenAI and Google take
+# a versioned base, such as `https://api.openai.com/v1` or
+# `https://generativelanguage.googleapis.com/v1beta`, and append `/decisions`.
 # A path prefix stays, and a full endpoint is rejected. `{env:NAME}` reads the
 # base from the environment. HTTPS is required, except for numeric loopback
 # HTTP or with `allow_http`. No credentials, query, fragment, whitespace, or
@@ -350,12 +351,14 @@ version = 1
 # base_url = "https://api.typesafe.ai"
 
 # Decision model identifier, nonblank and without control characters.
-# Type: string. Default: `jev-latest` for typesafe, `gpt-6-luna` for openai.
+# Type: string. Default: `jev-latest` for typesafe, `gpt-6-luna` for openai,
+# `gemini-decision-1` for google.
 # model = <string>
 
 # Environment variable holding the credential when no key is saved for this
 # endpoint, never the credential itself. Project environment values are
-# excluded. The presets set `TYPESAFE_API_KEY` and `OPENAI_API_KEY`.
+# excluded. The presets set `TYPESAFE_API_KEY`, `OPENAI_API_KEY`, and
+# `GEMINI_API_KEY`.
 # Type: string. Default: unset.
 # api_key_env = <string>
 

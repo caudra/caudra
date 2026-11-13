@@ -17,6 +17,7 @@ pub(crate) const DISMISS_ARG: &str = "dismiss";
 pub(crate) const NEXT_ARG: &str = "next";
 pub(crate) const REFRESH_ARG: &str = "refresh";
 pub(crate) const MOVE_ARG: &str = "move";
+pub(crate) const NOW_ARG: &str = "now";
 pub(crate) const MIGRATE_ARG: &str = "migrate";
 pub(crate) const CHAT_ARG: &str = "chat";
 pub(crate) const PROJECT_ARG: &str = "project";

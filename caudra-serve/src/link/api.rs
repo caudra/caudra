@@ -1,6 +1,7 @@
 //! The hub's routes for linked nodes: `GET /api/link`, where a node dials
 //! in, and `/api/nodes`, where the command line and any signed-in device list
-//! the paired nodes, invite one more, rename one, and revoke one.
+//! the paired nodes, invite one more, rename one, let its TUI open sessions
+//! here or stop it, and revoke one.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -46,6 +47,7 @@ const NOT_SAVED: &str =
     "The node is denied until the server can save its revocation; see the server's log\n";
 const NO_INVITATION: &str = "The server could not mint an invitation; see the server's log\n";
 const NO_REGISTRY: &str = "The server could not read its paired nodes; see the server's log\n";
+pub(crate) const ONE_CHANGE: &str = "Send exactly one of label and tui\n";
 
 /// An invitation that pairs one node within five minutes: one URL for each
 /// address the node may dial, all for the same single use.
@@ -128,16 +130,21 @@ impl From<Policy> for PolicyView {
     }
 }
 
-#[derive(Deserialize)]
-struct Relabel {
-    label: String,
+/// What `PATCH /api/nodes/{id}` changes of a paired node: its name, or whether its processes
+/// may open sessions through this hub.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct NodeChange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tui: Option<bool>,
 }
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route(NODES_PATH, get(list))
         .route(INVITATIONS_PATH, post(invite))
-        .route(NODE_PATH, patch(relabel).delete(revoke))
+        .route(NODE_PATH, patch(change).delete(revoke))
 }
 
 fn links(state: &AppState) -> Result<&Arc<LinkHub>, Box<Response>> {
@@ -214,21 +221,32 @@ fn dial_url(address: SocketAddr) -> Option<Url> {
     Url::parse(&format!("{HTTP_SCHEME}{address}")).ok()
 }
 
-/// `PATCH /api/nodes/{id}` with `{"label": …}`.
-async fn relabel(
+/// `PATCH /api/nodes/{id}` with `{"label": …}` or `{"tui": true|false}`.
+async fn change(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Json(relabel): Json<Relabel>,
+    Json(change): Json<NodeChange>,
 ) -> Response {
     let links = match links(&state) {
         Ok(links) => links,
         Err(refusal) => return *refusal,
     };
-    match links.relabel(&id, &relabel.label).await {
+    let changed = match change {
+        NodeChange {
+            label: Some(label),
+            tui: None,
+        } => links.relabel(&id, &label).await,
+        NodeChange {
+            label: None,
+            tui: Some(granted),
+        } => links.grant_tui(&id, granted).await,
+        _ => return (StatusCode::UNPROCESSABLE_ENTITY, ONE_CHANGE).into_response(),
+    };
+    match changed {
         Ok(Some(view)) => Json(view).into_response(),
         Ok(None) => (StatusCode::NOT_FOUND, NO_NODE).into_response(),
         Err(error) => {
-            tracing::error!(node = %id, %error, "could not rename a node");
+            tracing::error!(node = %id, %error, "could not change a node");
             (StatusCode::INTERNAL_SERVER_ERROR, NO_REGISTRY).into_response()
         }
     }

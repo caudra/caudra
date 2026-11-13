@@ -26,7 +26,7 @@ export const OPEN_IN_CHAT_TAB = "Open in new chat tab"
 export const OPEN_BESIDE = "Open to the side"
 const OPEN_IN_BROWSER_TAB = "Open in new browser tab"
 const MENU_ITEM =
-  "flex min-h-11 cursor-default items-center rounded-sm px-3 text-sm outline-none focus:bg-accent data-disabled:opacity-40"
+  "flex min-h-11 items-center rounded-sm px-3 text-sm outline-none focus:bg-accent data-disabled:opacity-40"
 
 export default function SessionActions({
   session,

@@ -2,6 +2,7 @@ pub(crate) mod shared_queue;
 #[cfg(test)]
 mod turn_tests;
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -21,9 +22,9 @@ use caudra_agent::session::changes::ReconcileReport;
 pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
     AutomationControl, AutomationFuture, ControlError, ControlReply, Controller, ControllerHold,
-    HoldChange, QueueControl, QueueRequest, RunControl, SessionCommand, SessionControl,
-    SessionModel, Transition, TransitionReceipt, UnsupportedControl, WorkflowControl,
-    WorkflowFuture, WorkspaceRebindTarget,
+    HoldChange, HostForking, QueueControl, QueueRequest, RunControl, SessionCommand,
+    SessionControl, SessionModel, Transition, TransitionReceipt, UnsupportedControl,
+    WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
 use caudra_agent::session::peer_steward::{PeerHold, PeerSlot};
 use caudra_agent::session::scheduler::DeliveryReport;
@@ -148,8 +149,8 @@ pub(crate) struct AgentHandles {
     runtimes: SessionRuntimes,
     pub(crate) agent_rx: NativeSubscription,
     /// Whether the session may cut the tab's events at their ceiling, for the tab to reload
-    /// from the session. Off for every tab until a tab replays more than one run from its
-    /// session.
+    /// from the session. On for a remote tab, whose copy reloads from the host's snapshot.
+    /// Off for a tab in process until it replays more than one run from its session.
     cut_at_ceiling: bool,
     pub(crate) agent_tx: EnvelopeSender,
     /// The tab's own lane for what its chats render off the loop, which never reaches the
@@ -231,6 +232,11 @@ impl AgentHandles {
             .supports(&UnsupportedControl::ClientState)
             .then(|| Arc::clone(&self.control))
     }
+
+    /// Forks the session on the host that runs it, when that is another process.
+    pub(crate) fn fork_on_host(&self, item_id: Option<CaudraId>) -> Option<HostForking> {
+        self.control.fork_on_host(item_id)
+    }
 }
 
 impl WorkflowControl for AgentHandles {
@@ -269,6 +275,21 @@ impl AgentHandles {
     ) -> Result<Self, String> {
         let attaching = Attaching::new(&mut tab, mcp_config_errors);
         attaching.attached(smol::block_on(opener(open, tab))?)
+    }
+}
+
+/// A remote tab's session while another process opens it for the tab: what the tab takes the
+/// attachment up with once it lands. The tab runs no MCP servers of its own for it.
+pub(crate) struct RemoteAttach(Attaching);
+
+impl RemoteAttach {
+    /// Readies `tab` for the attachment, which [`Self::attached`] takes up.
+    pub(crate) fn new(tab: &mut TabParams) -> Self {
+        Self(Attaching::new(tab, McpConfigErrors::new(PathBuf::new())))
+    }
+
+    pub(crate) fn attached(self, attachment: NativeAttachment) -> Result<AgentHandles, String> {
+        self.0.attached(attachment)
     }
 }
 
@@ -390,7 +411,7 @@ impl Attaching {
             runtimes,
             agent_tx: events.sender(0).raw_tx().clone(),
             agent_rx,
-            cut_at_ceiling: false,
+            cut_at_ceiling: copied.is_some(),
             restore_lane: flume::unbounded(),
             events,
             answers,
@@ -926,6 +947,17 @@ impl AgentHandles {
         let _ = self.run_command(AgentCommand::CancelAll);
     }
 
+    /// Lets go of a remote tab's copy. The session and its runs go on where the host runs them.
+    /// What comes back ends once the channel to the host has ended.
+    pub(crate) fn detach(mut self) -> impl Future<Output = ()> + Send + 'static {
+        let session = self.take_session();
+        async move {
+            if let Some(session) = session {
+                session.close().await;
+            }
+        }
+    }
+
     /// Cancels every run and stops the session for another process to open, letting go of
     /// everything else the tab reads it through now. What comes back ends once the session has
     /// stopped and let go of its share of the lease.
@@ -1313,7 +1345,7 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use crate::app::tests::test_app;
+    use crate::app::tests::{PendingProvider, test_app};
     use crate::app::{Mode, PlanState};
     use crate::components::Action;
     use crate::test_host::{Tab, app_session, attaching, lease, stop_barrier};
@@ -2307,6 +2339,33 @@ mod tests {
 
         assert_eq!(noted_remotely, noted_locally, "{EDIT_DIVERGED}");
         noted_locally
+    }
+
+    /// A remote tab's copy reloads from its host's snapshot when its events pass their ceiling,
+    /// and a tab in process keeps every event until it replays more than one run.
+    #[test]
+    fn only_a_remote_tab_cuts_its_events_at_their_ceiling() {
+        let (app, mut tab) = tab_on(Arc::new(PendingProvider));
+        let host = serving_host(app.storage.clone(), crate::components::test_model());
+        tab.opener = opener_on(&host);
+        let mut local = tab.open_app(&app, turns_only());
+        let session = app.state.session.id;
+        let publication =
+            smol::block_on(host.publisher().publish(session, AgentMode::Build)).unwrap();
+        let mut remote = AgentHandles::attach(
+            &remote_opener(&host),
+            Open::Running { session },
+            tab.params(&test_app(), turns_only(), Arc::default()),
+            McpConfigErrors::new(PathBuf::new()),
+        )
+        .unwrap();
+
+        let cuts = (local.cut_at_ceiling, remote.cut_at_ceiling);
+        remote.close();
+        drop(publication);
+        local.close();
+
+        assert_eq!(cuts, (false, true));
     }
 
     fn respawn(handles: &mut AgentHandles, tab: &Tab, app: &mut App) {

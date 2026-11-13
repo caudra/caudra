@@ -11,29 +11,31 @@ use caudra_agent::native::{CopiedQueue, Project, QueueAsk};
 use caudra_agent::session::control::{
     AgentCommand, AsidePrompt, AsideRequest, AutomationControl, AutomationFuture, AutopilotReceipt,
     AutopilotRequest, CancelTarget, ControlCapabilities, ControlError, ControlReply,
-    ControllerHold, GoalRequest, HoldChange, LiveCommand, ModeSelected, QueueAdmission,
-    QueueListing, QueueOutcome, QueuePrompt, QueueRequest, QueueWithdrawal, QueuedMessage,
-    Restored, RunControl, SessionCommand, SessionControl, SessionModel, SessionRequest,
-    TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget, Transition,
-    TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
+    ControllerHold, ForkDraft, GoalRequest, HoldChange, HostFork, HostForking, LiveCommand,
+    ModeSelected, QueueAdmission, QueueListing, QueueOutcome, QueuePrompt, QueueRequest,
+    QueueWithdrawal, QueuedMessage, Restored, RunControl, SessionCommand, SessionControl,
+    SessionModel, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation,
+    TaskTarget, Transition, TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture,
+    WorkspaceRebindTarget,
 };
 use caudra_agent::session::query::SessionQuery;
 use caudra_agent::session::{ModelSlot, SessionEvents};
 use caudra_agent::{AgentInput, McpCommand, PromptAdmission, QueueDelivery, TaskCard};
 use caudra_automation::request::{AutomationRequest, SessionSignal};
 use caudra_automation::snapshot::PauseSource;
+use caudra_storage::id::CaudraId;
 use caudra_workflow::WorkflowRequest;
 
 use super::answers::{query_answer, thinking_config, unexpected};
 use super::client::{Asking, Requests};
 use super::rpc::{
     WireAgentCommand, WireAsideKind, WireAutomationSignal, WireAutopilotRequest, WireClientSpend,
-    WireDocument, WireHold, WireImplementOpening, WireMcpCommand, WireOperation, WireOutcome,
-    WirePrompt, WireQuery, WireTransition,
+    WireDocument, WireDraft, WireHold, WireImplementOpening, WireMcpCommand, WireOperation,
+    WireOutcome, WirePrompt, WireQuery, WireTransition,
 };
 
-/// Why a fork is refused, before the session it became: the host forked it and adopted the
-/// fork, and a remote tab does not open it yet.
+/// Why a fork asked for as one this process runs is refused, before the session it became:
+/// the host forked it and runs the fork, which only [`SessionControl::fork_on_host`] opens.
 pub const FORKED_ON_HOST: &str = "The host forked the session into";
 
 /// What a remote tab asks of the session its host runs, across the channel `requests` writes
@@ -656,6 +658,24 @@ fn remote_capabilities() -> ControlCapabilities {
 impl SessionControl for RemoteControl {
     fn capabilities(&self) -> ControlCapabilities {
         remote_capabilities()
+    }
+
+    fn fork_on_host(&self, item_id: Option<CaudraId>) -> Option<HostForking> {
+        let asking = self.requests.submit(WireOperation::Fork { item_id });
+        Some(Box::pin(async move {
+            match asking?.outcome().await? {
+                WireOutcome::Forked {
+                    session,
+                    draft,
+                    warning,
+                } => Ok(HostFork {
+                    session,
+                    draft: draft.map(|WireDraft { text, images, .. }| ForkDraft { text, images }),
+                    warning,
+                }),
+                outcome => unexpected(outcome),
+            }
+        }))
     }
 
     fn request(&self, request: SessionRequest) -> Result<(), ControlError> {

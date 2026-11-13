@@ -89,7 +89,7 @@ max_output_tokens = 1024
     .unwrap();
 }
 
-fn linked(hub: &Hub, pid: u32) -> bool {
+pub(super) fn linked(hub: &Hub, pid: u32) -> bool {
     hub.json(Method::GET, super::NODES_PATH, None)
         .as_array()
         .unwrap()

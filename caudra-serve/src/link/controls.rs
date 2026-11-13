@@ -12,6 +12,7 @@ use super::channels::open_native;
 use super::dial::{Dialer, Hub, HubEnd};
 use super::headless::{NodeError, chosen, hub_lines, pair_pin};
 use super::policy::PolicySnapshot;
+use super::registry::node_id;
 
 #[cfg(unix)]
 const LOCAL_ID: &str = "local";
@@ -233,6 +234,41 @@ impl LinkedControl {
         open_native(&link, node_key, session, controller).await
     }
 
+    /// [`Self::open_native`] through the first hub that opens it: the hub
+    /// that is node `node_key`, then every other link open now, oldest
+    /// first. Runs on the links' runtime, so any executor may await it.
+    /// Fails with the last hub's refusal, or [`CloseCode::LinkLost`] while
+    /// no link is open.
+    pub fn open_native_through_any(
+        &self,
+        node_key: String,
+        session: CaudraId,
+        controller: String,
+    ) -> impl Future<Output = Result<Channel, LinkError>> + Send + 'static {
+        let links = nearest_first(self.dialer.activity.links().clone(), &node_key);
+        let opening = self.runtime.spawn(async move {
+            let mut refused = LinkError::Closed(CloseCode::LinkLost);
+            for (_, link) in links {
+                match open_native(&link, &node_key, session, &controller).await {
+                    Ok(channel) => return Ok(channel),
+                    Err(error) => refused = error,
+                }
+            }
+            Err(refused)
+        });
+        async move {
+            opening
+                .await
+                .unwrap_or(Err(LinkError::Closed(CloseCode::LinkLost)))
+        }
+    }
+
+    /// The key this process's sessions are addressed under, which the server of this machine
+    /// shares.
+    pub fn node_key(&self) -> String {
+        node_id(self.dialer.store.identity().public())
+    }
+
     pub fn list(&self) -> Result<String, NodeError> {
         hub_lines(&self.dialer.store)
     }
@@ -295,6 +331,12 @@ impl LinkedControl {
     }
 }
 
+/// `hubs` with the hub whose id is `node_key` first, the rest in order.
+fn nearest_first<T>(mut hubs: Vec<(String, T)>, node_key: &str) -> Vec<(String, T)> {
+    hubs.sort_by_key(|(hub, _)| hub != node_key);
+    hubs
+}
+
 pub struct LinkWatch {
     activity: watch::Receiver<Vec<LinkedHubStatus>>,
     policy: watch::Receiver<Arc<PolicySnapshot>>,
@@ -311,11 +353,27 @@ impl LinkWatch {
 
 #[cfg(test)]
 mod tests {
-    use super::{LinkActivity, LinkPhase};
+    use super::{LinkActivity, LinkPhase, nearest_first};
     use crate::link::dial::Hub;
     use test_case::test_case;
 
     const HUB: &str = "hub";
+    const NODE: &str = "node";
+    const OTHER: &str = "other";
+    const LOCAL: &str = "local";
+
+    #[test_case(&[OTHER, NODE, LOCAL], &[NODE, OTHER, LOCAL] ; "the_node_first")]
+    #[test_case(&[OTHER, LOCAL], &[OTHER, LOCAL] ; "in_order_without_it")]
+    fn a_channel_tries_the_hub_that_holds_the_session_first(open: &[&str], tried: &[&str]) {
+        let hubs = open.iter().map(|hub| (hub.to_string(), ())).collect();
+
+        let order: Vec<_> = nearest_first(hubs, NODE)
+            .into_iter()
+            .map(|(hub, ())| hub)
+            .collect();
+
+        assert_eq!(order, tried);
+    }
 
     #[test_case(LinkPhase::Connecting; "reconnecting")]
     #[test_case(LinkPhase::Revoked; "revoked")]

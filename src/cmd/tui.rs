@@ -1827,6 +1827,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
     let mut launch_automations = std::mem::take(&mut cli.automations);
     let mut launch_autopilot = std::mem::take(&mut cli.autopilot);
     let mut link_state = linked::LinkState::default();
+    let mut attach = std::mem::take(&mut cli.attach);
 
     loop {
         if let Some(host) = workcell_runtime.local_host() {
@@ -1939,6 +1940,8 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             models_listed,
             process: linked_process,
             tabs: linked_tabs,
+            attacher,
+            mover,
         } = linked::start(
             &stack.config,
             &model,
@@ -1955,6 +1958,9 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             caudra_ui::EventLoopParams {
                 linked: linked_tabs,
                 opener,
+                attacher,
+                mover,
+                attach: std::mem::take(&mut attach),
                 models_listed,
                 model,
                 needs_login: stack.needs_login,
@@ -2187,7 +2193,11 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             RunOutcome::Reload {
                 tabs: reloaded,
                 focused: f,
-            } => (reloaded, f, None, None),
+                attached,
+            } => {
+                attach = attached;
+                (reloaded, f, None, None)
+            }
             RunOutcome::Update {
                 tabs: stopped,
                 focused: stopped_focus,

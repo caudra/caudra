@@ -5,7 +5,7 @@ import { activeTab, worktreeKey } from "@/center/model"
 import { LONG_PRESS_MS } from "@/lib/long-press"
 import { SELF_NODE } from "@/lib/node"
 import { useApp } from "@/store"
-import { hold, lift, tap, type At } from "@/test/touch"
+import { hold, lift, type At } from "@/test/touch"
 import type { HostedWorkbench } from "./editors"
 import type { Tree } from "./schema"
 import { mountInApp, unmountAll } from "./source-control/testing"
@@ -63,20 +63,39 @@ test("a reveal opens the folders above the file, reading them, and selects the f
   expect(main.tabIndex).toBe(0)
 })
 
-const fileActions = () => document.querySelector('[aria-label="File actions"]')
+const menu = () => document.querySelector<HTMLElement>('[role="menu"]')
+const menuItem = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(element => element.textContent === label)
+const ROW_ITEMS = ["New file…", "New folder…", "Copy path", "Rename…", "Delete…"]
 
 test.each<[string, At[], boolean]>([
-  ["a finger resting on a row opens its actions, and the tap it lifts with opens no file", [AT], true],
-  ["a finger that scrolls opens no actions", [AT, [AT[0], AT[1] + 20]], false],
+  ["a finger resting on a row opens its menu", [AT], true],
+  ["a finger that scrolls opens no menu", [AT, [AT[0], AT[1] + 20]], false],
 ])("%s", async (_, points, opens) => {
   jest.useFakeTimers()
-  const { store } = await mountInApp(<Files />)
+  await mountInApp(<Files />)
   const finger = { target: item("README.md")! }
   await hold(points, finger)
   await act(async () => jest.advanceTimersByTime(LONG_PRESS_MS))
   await lift(points.at(-1)!, finger)
-  await tap(item("README.md")!)
 
-  expect(fileActions()?.textContent?.includes("README.md") ?? false).toBe(opens)
-  expect(Object.values(store.getState().center.tabs).some(tab => tab.kind === "file")).toBe(!opens)
+  expect(menu() !== null).toBe(opens)
+})
+
+test.each<[string, (row: HTMLElement) => Promise<void>]>([
+  ["a right click", row => act(async () => { row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 1, clientY: 1 })) })],
+  ["the row's actions button", row => act(async () => {
+    const button = row.parentElement!.querySelector<HTMLElement>('[aria-label="Actions for README.md"]')!
+    button.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }))
+  })],
+  ["Shift+F10 on the focused row", row => act(async () => { row.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "F10", shiftKey: true })) })],
+])("%s opens the row's menu, whose Rename asks for the new path", async (_, opening) => {
+  await mountInApp(<Files />)
+  await opening(item("README.md")!)
+
+  expect(document.querySelectorAll('[role="menu"]')).toHaveLength(1)
+  expect(ROW_ITEMS.every(label => menuItem(label))).toBe(true)
+  await act(async () => menuItem("Rename…")!.click())
+  expect(menu()).toBeNull()
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Rename")
+  expect(document.querySelector<HTMLInputElement>('[role="dialog"] input')!.value).toBe("README.md")
 })

@@ -30,6 +30,7 @@ use caudra_storage::messages::{MAX_ATTEMPTS, MAX_BACKLOG, MAX_CONCURRENCY, WorkS
 use caudra_storage::retention::{Duration as RetentionDuration, GroupBy, KeepPolicy};
 use caudra_storage::sessions::PermissionMode;
 use caudra_storage::version::UpdateChannel;
+use caudra_ui::SessionAddress;
 
 use crate::print::OutputFormat;
 use crate::startup::Startup;
@@ -198,6 +199,10 @@ pub struct Cli {
     /// Link this TUI only to the named paired hub; repeat for more hubs. Keeps the local auto-link setting
     #[arg(long, value_name = "HUB", conflicts_with = "print")]
     pub link: Vec<String>,
+
+    /// Open the session another node runs, addressed as <node>/<session>, in a tab of its own; repeat for more. Needs [experimental] serve and a link to a hub that reaches the node
+    #[arg(long, value_name = "NODE/SESSION", conflicts_with = "print")]
+    pub attach: Vec<SessionAddress>,
 
     /// Give the initial session this cross-session messaging name instead of a generated one; a new session also takes it as its title
     #[arg(long, value_name = "NAME", value_parser = parse_handle, conflicts_with = "print")]
@@ -1079,7 +1084,8 @@ pub enum ServeAction {
         #[arg(long, value_name = "NAME|IP")]
         interface: Option<String>,
     },
-    /// List or revoke the Caudra processes paired with the running server
+    /// List the Caudra processes paired with the running server, revoke one, or let its TUI
+    /// open sessions here
     Nodes {
         #[command(subcommand)]
         action: NodesAction,
@@ -1112,6 +1118,22 @@ pub enum NodesAction {
         /// The node's id, as caudra serve nodes list prints it
         id: String,
     },
+    /// Let a node's TUI open sessions through the running server, or stop it.
+    /// Pairing never allows it
+    Tui {
+        /// The node's id, as caudra serve nodes list prints it
+        id: String,
+        #[arg(value_enum)]
+        grant: TuiGrant,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum TuiGrant {
+    /// Allow it
+    On,
+    /// Take it away
+    Off,
 }
 
 #[derive(Subcommand)]
@@ -1529,7 +1551,7 @@ pub enum AuthAction {
     /// Authenticate with a provider (interactive if no provider specified)
     Login {
         /// Provider slug (e.g. zai, openai, xai). Omit for interactive selection. With
-        /// --decision: a preset (typesafe, openai), custom, or a configured endpoint name.
+        /// --decision: a preset (typesafe, openai, google), custom, or a configured endpoint name.
         /// With --image: an image backend (e.g. bfl, fal, openai) or an [images.<name>] endpoint.
         provider: Option<String>,
         /// Authentication method: oauth or api-key for Anthropic, OpenAI, and xAI, oauth or import
@@ -1913,6 +1935,16 @@ mod tests {
         &["caudra", "serve", "nodes", "revoke", NODE_ID],
         ServeAction::Nodes { action: NodesAction::Revoke { id: NODE_ID.to_owned() } } ;
         "revoke_node"
+    )]
+    #[test_case(
+        &["caudra", "serve", "nodes", "tui", NODE_ID, "on"],
+        ServeAction::Nodes { action: NodesAction::Tui { id: NODE_ID.to_owned(), grant: TuiGrant::On } } ;
+        "grant_a_nodes_tui"
+    )]
+    #[test_case(
+        &["caudra", "serve", "nodes", "tui", NODE_ID, "off"],
+        ServeAction::Nodes { action: NodesAction::Tui { id: NODE_ID.to_owned(), grant: TuiGrant::Off } } ;
+        "take_a_nodes_tui_grant_away"
     )]
     fn serve_actions_ask_the_running_server(args: &[&str], expected: ServeAction) {
         let cli = Cli::try_parse_from(args).unwrap();

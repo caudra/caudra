@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use caudra_acp::native::{LinkControllers, NativeLink};
 use caudra_acp::{
-    AcpHost, Activity, ActivityChange, ActivitySink, ConnectionPolicy, IdleClose as HostClose,
-    NativeAttachment, Open, PolicySource, RemotePolicy, TabParams,
+    AcpHost, AcpParams, Activity, ActivityChange, ActivitySink, ConnectionPolicy,
+    IdleClose as HostClose, NativeAttachment, Open, PolicySource, RemotePolicy, TabParams,
 };
 use caudra_agent::peers::{self, PeerInfo, ReleaseFailure, ReleaseWhen};
 use caudra_agent::worktree::{Backend, CLOSING_WITHIN};
@@ -19,8 +19,9 @@ use caudra_serve::{
     Holders, HostClaim, HostSessions, IdleClose, Instance, LOGIN_CODE_LIFETIME, ListedSession,
     LiveNodePolicy, NO_HUB_LINE, NO_SERVER_LINE, NativeJoin, NativeServing, PairChoice, Projects,
     RUNNING_LINE, Running, STOPPED_LINE, ServeError, Server, SessionVisibility, StatusFeed,
-    TerminalSessions, VERSION, find_interface, invite_node, no_interface_line, no_pair_line,
-    node_lines, pair_lines, pair_screen, pid_line, print_line, revoke_node, sessions_may_run,
+    TerminalSessions, VERSION, find_interface, grant_tui, invite_node, no_interface_line,
+    no_pair_line, node_lines, pair_lines, pair_screen, pid_line, print_line, revoke_node,
+    sessions_may_run,
 };
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::OpenSession;
@@ -34,8 +35,8 @@ use futures_lite::future::Boxed;
 use smol::{Timer, future};
 
 use super::HeldToExit;
-use super::acp::{self, Served, ServedGuards};
-use crate::cli::{Cli, NodesAction};
+use super::acp::{self, HostForks, Served, ServedGuards};
+use crate::cli::{Cli, NodesAction, TuiGrant};
 use crate::docs;
 use crate::setup;
 
@@ -356,6 +357,19 @@ pub(super) fn listed_sessions(listing: Result<Vec<PeerInfo>, String>) -> Vec<Lis
     }
 }
 
+/// The host `caudra serve` runs, which runs each fork its sessions adopt as a session of its own,
+/// so the client that asked for the fork opens it there.
+fn host_running_forks(
+    params: AcpParams,
+    storage: StateDir,
+    activity: Option<ActivitySink>,
+    forks: &HostForks,
+) -> AcpHost {
+    let host = caudra_acp::host(params, storage, activity);
+    let _ = forks.set(host.fork_runner());
+    host
+}
+
 /// Hands what each hosted session does, and that it ended, to the status
 /// stream.
 pub(super) fn told_to(status: &StatusFeed) -> ActivitySink {
@@ -409,9 +423,10 @@ pub fn run(
         serve,
         browser,
         link: _,
+        forks,
     } = acp::prepare(None, cli, storage, setup::MODE_SERVE, started)?;
     let status = StatusFeed::new(Arc::new(PeerTerminals));
-    let host = caudra_acp::host(params, storage.clone(), Some(told_to(&status)));
+    let host = host_running_forks(params, storage.clone(), Some(told_to(&status)), &forks);
     let host = Arc::new(SharedHost::new(host));
     let projects = Projects::new(
         storage,
@@ -635,6 +650,7 @@ pub fn nodes(action: NodesAction) -> Result<ExitCode> {
     let printed = match action {
         NodesAction::List => node_lines(&running)?,
         NodesAction::Revoke { id } => revoke_node(&running, &id)?,
+        NodesAction::Tui { id, grant } => grant_tui(&running, &id, grant == TuiGrant::On)?,
     };
     println!("{printed}");
     Ok(ExitCode::SUCCESS)
@@ -681,7 +697,7 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
-    use caudra_acp::{AcpAccounts, AcpParams, AcpRuntime, AcpRuntimeResolver};
+    use caudra_acp::{AcpAccounts, AcpRuntime, AcpRuntimeResolver};
     use caudra_providers::Timeouts;
     use caudra_providers::model::Model;
     use caudra_storage::try_instance_lock;
@@ -745,8 +761,12 @@ mod tests {
     /// The host `caudra serve` shares, with no session open, keeping its
     /// state in `storage`.
     fn idle_host(storage: StateDir) -> SharedHost {
+        SharedHost::new(caudra_acp::host(idle_params(), storage, None))
+    }
+
+    fn idle_params() -> AcpParams {
         let runtime_resolver: AcpRuntimeResolver = Arc::new(|_, _| Ok(AcpRuntime::default()));
-        let params = AcpParams {
+        AcpParams {
             model: Model::from_spec(MODEL_SPEC).unwrap(),
             timeouts: Timeouts::default(),
             thinking: Some(Default::default()),
@@ -756,8 +776,76 @@ mod tests {
             runtime_resolver,
             accounts: Arc::new(SignedIn),
             stored_tools: Arc::default(),
-        };
-        SharedHost::new(caudra_acp::host(params, storage, None))
+        }
+    }
+
+    #[cfg(unix)]
+    mod forks {
+        use caudra_acp::HostLua;
+        use caudra_acp::native::FORK_ADOPTION_INTENT;
+        use caudra_agent::StoredSession;
+        use caudra_agent::session::control::ForkedSession;
+        use caudra_lua::EventHandle;
+        use caudra_storage::sessions::SessionLease;
+        use test_case::test_case;
+
+        use super::*;
+        use crate::cmd::node::e2e::isolated;
+
+        /// A session stored in `storage` working in `cwd`, as a fork of a session hands it
+        /// over, under its lease.
+        fn stored_fork(storage: &StateDir, cwd: &Path) -> ForkedSession {
+            let mut session = StoredSession::new(MODEL_SPEC, &cwd.to_string_lossy());
+            session.save(storage).unwrap();
+            ForkedSession {
+                lease: Arc::new(SessionLease::acquire(storage, session.id).unwrap()),
+                session,
+                draft: None,
+                warning: None,
+            }
+        }
+
+        /// R-4FORKSERVE: a fork a session of `caudra serve` adopts runs on its host, which
+        /// answers the session the fork became, so the client that asked for it opens it there.
+        /// A session of `caudra acp`, whose host runs no forks, refuses it saying it needs a
+        /// front end (R-4RLUA).
+        #[test_case(true ; "serve")]
+        #[test_case(false ; "acp")]
+        fn only_serve_runs_the_forks_its_sessions_adopt(serves: bool) {
+            isolated(|| {
+                let storage = StateDir::resolve().unwrap();
+                let project = TempDir::new().unwrap();
+                let forks = HostForks::default();
+                let host = SharedHost::new(match serves {
+                    true => host_running_forks(idle_params(), storage.clone(), None, &forks),
+                    false => caudra_acp::host(idle_params(), storage.clone(), None),
+                });
+                let fork = stored_fork(&storage, project.path());
+                let id = fork.session.id;
+                let lua = acp::SessionLua {
+                    lua: EventHandle::inert(),
+                    forks,
+                };
+
+                let adopted = smol::block_on(lua.adopt_fork(fork));
+                let open: Vec<CaudraId> = host
+                    .open_sessions()
+                    .unwrap()
+                    .iter()
+                    .map(|open| open.id)
+                    .collect();
+                host.shutdown().unwrap();
+
+                let expected = match serves {
+                    true => (Ok(id), vec![id]),
+                    false => (
+                        Err(format!("{FORK_ADOPTION_INTENT} {}", acp::NO_FORK_FRONT_END)),
+                        Vec::new(),
+                    ),
+                };
+                assert_eq!((adopted, open), expected);
+            });
+        }
     }
 
     /// From the moment the stop begins, before it takes the host, and after,

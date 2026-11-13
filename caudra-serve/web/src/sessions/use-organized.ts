@@ -5,7 +5,6 @@ import type { ListedSession } from "@/sessions/api"
 import { needsUser, organize, sessionAttention, type Organized } from "@/sessions/organization"
 import { useApp } from "@/store"
 
-const APP_TITLE = "Caudra"
 const NOT_LISTED: ListedSession[] = []
 
 /** The sessions that wait on the user and that `listed` leaves out, as
@@ -40,15 +39,4 @@ export function useOrganized(): Organized {
   const organized = organize(listed, (id) => pills[id] ?? null)
   organized.needs.push(...outside)
   return organized
-}
-
-export function titled(needing: number): string {
-  return needing > 0 ? `(${needing}) ${APP_TITLE}` : APP_TITLE
-}
-
-/** Counts the sessions that need the user in the browser tab's title. */
-export function useTitleCount(needing: number) {
-  useEffect(() => {
-    document.title = titled(needing)
-  }, [needing])
 }

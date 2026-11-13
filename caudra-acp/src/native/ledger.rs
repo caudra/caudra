@@ -2,9 +2,13 @@
 //! to yet.
 //!
 //! A dropped link answers nothing it carried, so every operation still waiting becomes one
-//! whose outcome is unknown. Once the client reconnects it asks the host how each ended, by
-//! its id. It never sends one again: a prompt, a steer or shell input sent twice would run
-//! twice.
+//! whose outcome is unknown. A client that still waits on such an operation once it
+//! reconnects asks the host how it ended, by its id. It never sends one again: a prompt, a
+//! steer or shell input sent twice would run twice.
+//!
+//! The TUI's remote tabs ask nothing: each waiter hears the unknown outcome as the link drops,
+//! and the tab that opens the session again reads what every operation did from the host's
+//! snapshot.
 
 use std::collections::{BTreeMap, BTreeSet};
 

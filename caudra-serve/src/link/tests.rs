@@ -1721,15 +1721,20 @@ mod over_the_socket {
         NODES_PREFIX, PROJECTS_PATH, Rig, SELF_NODE, SWITCHED, TestNode, UNPAIRED_NODE, WAIT,
         now_ms,
     };
-    use crate::link::api::LINK_PROTOCOL;
+    use crate::link::api::{LINK_PROTOCOL, ONE_CHANGE};
+    use crate::link::command::{TUI_ALLOWED, TUI_GRANTED, TUI_UNGRANTED};
+    use crate::link::registry::TUI_GRANT;
     use crate::link::{
         LINKING_OFF, NO_NODES_LINE, NODE_PAIR_LINE, RESTART_TO_LINK, SHELL_HISTORY_LINE, node_path,
     };
     use crate::test_server::TestServer;
     use crate::{
-        Claim, Instance, Running, ServeError, ServeRecord, invite_node, node_lines, revoke_node,
+        Claim, Instance, Running, ServeError, ServeRecord, grant_tui, invite_node, node_lines,
+        revoke_node,
     };
 
+    const SCOPES_FIELD: &str = "scopes";
+    const TUI_FIELD: &str = "tui";
     const LINK_COMMAND_PREFIX: &str = "caudra link '";
     const NEW_LABEL: &str = "laptop";
     const QUOTE: char = '\'';
@@ -1870,6 +1875,65 @@ mod over_the_socket {
             matches!(unknown, Err(ServeError::NoSuchNode { ref id }) if id == UNPAIRED_NODE),
             "{unknown:?}"
         );
+    }
+
+    #[test]
+    fn command_line_grants_a_nodes_tui_and_takes_it_away() {
+        let rig = Rig::around(TestServer::start_claimed());
+        let running = running(&rig.hub);
+        let node = TestNode::local(Arc::default());
+        let printed = invite_node(&running).unwrap();
+        let url = printed.lines().collect::<Vec<_>>()[1]
+            .strip_prefix(LINK_COMMAND_PREFIX)
+            .and_then(|quoted| quoted.strip_suffix(QUOTE))
+            .unwrap();
+        let _open = node.pair(url).unwrap();
+        rig.until_online(&node.id(), true);
+        let id = node.id();
+        let scoped = |rig: &Rig| rig.node(&id).unwrap()[SCOPES_FIELD].clone();
+
+        let granted = grant_tui(&running, &id, true).unwrap();
+        let granted_scopes = scoped(&rig);
+        let listed_granted = node_lines(&running).unwrap();
+        let ungranted = grant_tui(&running, &id, false).unwrap();
+        let ungranted_scopes = scoped(&rig);
+        let listed_ungranted = node_lines(&running).unwrap();
+        let unknown = grant_tui(&running, UNPAIRED_NODE, true);
+        let ambiguous = [
+            json!({}),
+            json!({ LABEL_FIELD: NEW_LABEL, TUI_FIELD: true }),
+        ]
+        .map(|change| rig.send(Method::PATCH, &node_path(&id), Some(change)));
+
+        assert_eq!(granted, format!("Node {id} {TUI_GRANTED}."));
+        assert!(
+            granted_scopes
+                .as_array()
+                .unwrap()
+                .contains(&Value::from(TUI_GRANT))
+        );
+        assert!(listed_granted.ends_with(TUI_ALLOWED), "{listed_granted}");
+        assert_eq!(ungranted, format!("Node {id} {TUI_UNGRANTED}."));
+        assert!(
+            !ungranted_scopes
+                .as_array()
+                .unwrap()
+                .contains(&Value::from(TUI_GRANT))
+        );
+        assert!(
+            !listed_ungranted.contains(TUI_ALLOWED),
+            "{listed_ungranted}"
+        );
+        assert!(
+            matches!(unknown, Err(ServeError::NoSuchNode { ref id }) if id == UNPAIRED_NODE),
+            "{unknown:?}"
+        );
+        for reply in ambiguous {
+            assert_eq!(
+                (reply.status, reply.body.as_str()),
+                (StatusCode::UNPROCESSABLE_ENTITY, ONE_CHANGE)
+            );
+        }
     }
 
     #[test]

@@ -113,7 +113,7 @@ use std::time::{Duration, Instant};
 
 use caudra_agent::AgentInput;
 use caudra_agent::decisions::{DecisionFeature, NoteOutcome};
-use caudra_agent::peers::{PeerDecision, PeerReviewToken};
+use caudra_agent::peers::{PeerDecision, PeerReviewToken, ReleaseWhen};
 use caudra_agent::tools::ToolEffect;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::worktree::Request as WorktreeRequest;
@@ -144,10 +144,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::LinkCommand;
 use crate::animation::live_elapsed;
 use crate::pointer;
 use crate::selection::wrap_breaks;
+use crate::{LinkCommand, SessionAddress};
 use card_decisions::CardDecision;
 use keybindings::{Bind, key};
 use modal::FooterHits;
@@ -1147,6 +1147,13 @@ pub struct PlanHandoff {
 
 pub enum Action {
     Link(LinkCommand),
+    /// Opens the session another process runs at the address in a remote tab.
+    Attach(SessionAddress),
+    /// Closes the tab when it is remote, its session running on.
+    Detach,
+    /// Hands the tab's session to the server of this state directory, then shows it again in a
+    /// remote tab.
+    MoveToServer(ReleaseWhen),
     SendMessage(Box<AgentInput>),
     ClearAndImplement(Box<PlanHandoff>),
     ManualExit,

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use axum::body::{self, Body, Bytes};
 use caudra_browser::agent::{AGENT_PATH, AgentCall, AgentReply};
+use caudra_storage::id::{CaudraId, SessionRef};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
 use http::{Method, Request};
 use hyper::client::conn::http1;
@@ -25,9 +26,10 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::time;
 
 use crate::auth::LOCALHOST;
-use crate::link::{INVITATIONS_PATH, NODES_PATH, NodeInvitation, NodeView, node_path};
+use crate::link::{INVITATIONS_PATH, NODES_PATH, NodeChange, NodeInvitation, NodeView, node_path};
 use crate::node::SELF_PREFIX;
 use crate::routes::{LOGIN_CODE_PATH, LoginCodeReply, SHUTDOWN_PATH};
+use crate::take_over::{TAKE_OVER_PATH, TakeOverRequest};
 use crate::{ServeError, ServeRecord};
 
 const MAX_REPLY_BYTES: usize = 4096;
@@ -113,6 +115,30 @@ impl Client {
         .map(drop)
     }
 
+    /// Lets the processes of node `id` open sessions through the server, or stops them.
+    pub(crate) fn grant_tui(
+        &self,
+        record: &ServeRecord,
+        id: &str,
+        granted: bool,
+        timeout: Duration,
+    ) -> Result<(), ServeError> {
+        let change = NodeChange {
+            label: None,
+            tui: Some(granted),
+        };
+        let body = serde_json::to_vec(&change).map_err(failed(record))?;
+        self.send(
+            record,
+            Method::PATCH,
+            &node_path(id),
+            Body::from(body),
+            MAX_NODES_REPLY_BYTES,
+            timeout,
+        )
+        .map(drop)
+    }
+
     /// Asks the server to stop. It answers before it winds down, so wait for
     /// the serve lock to learn when it is gone.
     pub(crate) fn shutdown(
@@ -146,6 +172,26 @@ impl Client {
             timeout,
         )?;
         parse(record, &reply)
+    }
+
+    /// Asks the server to take over `session` from the terminal holding it, as `request` says.
+    pub(crate) fn take_over(
+        &self,
+        record: &ServeRecord,
+        session: CaudraId,
+        request: &TakeOverRequest,
+        timeout: Duration,
+    ) -> Result<(), ServeError> {
+        let body = serde_json::to_vec(request).map_err(failed(record))?;
+        let path = TAKE_OVER_PATH.replace("{id}", &SessionRef::from(session).to_string());
+        self.post(
+            record,
+            &format!("{SELF_PREFIX}{path}"),
+            Body::from(body),
+            MAX_REPLY_BYTES,
+            timeout,
+        )
+        .map(drop)
     }
 
     fn post(

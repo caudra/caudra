@@ -148,7 +148,7 @@
   html {
     @apply font-sans;
     }
-  :where(button:not(:disabled), [role="button"], summary, select:not(:disabled),
+  :where(button:not(:disabled), [role="button"], [role^="menuitem"], summary, select:not(:disabled),
     input:is([type="checkbox"], [type="radio"], [type="file"]):not(:disabled),
     label:has(> input:is([type="checkbox"], [type="radio"]):not(:disabled))) {
     cursor: pointer;

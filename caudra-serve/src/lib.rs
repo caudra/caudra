@@ -115,14 +115,15 @@ pub use link::{
     HeadlessNode, LinkPhase, LinkStore, LinkWatch, LinkedControl, LinkedHubStatus, LinkedProcess,
     LiveNodePolicy, NO_HUB_LINE, NO_NODES_LINE, NO_PAIRED_HUB_LINE, NODE_PAIR_LINE,
     NODE_READY_LINE, NodeError, NodeLabel, NodeParts, NodePolicy, PolicySnapshot,
-    ProcessLinkStatus, SHELL_HISTORY_LINE, hub_lines, hub_status, invite_node, node_lines,
-    pair_hub, remove_hub, revoke_node,
+    ProcessLinkStatus, SHELL_HISTORY_LINE, grant_tui, hub_lines, hub_status, invite_node,
+    node_lines, pair_hub, remove_hub, revoke_node,
 };
 pub use projects::Projects;
 pub use removals::{Holders, HostClaim, IdleClose};
 pub use roots::Roots;
 pub use routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
 pub use sessions::{HostSessions, SessionVisibility};
+pub use take_over::move_to_server;
 
 /// "CAUDR" on a phone keypad. Unassigned at IANA and below the ephemeral
 /// ranges of Linux (32768 and up), macOS and Windows (49152 and up), so an
