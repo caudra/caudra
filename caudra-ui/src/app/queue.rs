@@ -418,7 +418,9 @@ impl MessageQueue {
     }
 
     pub(crate) fn pending_prompts(&self) -> Vec<crate::agent::shared_queue::PendingPrompt> {
-        self.sender().map_or(vec![], QueueSender::pending_prompts)
+        self.shared
+            .as_ref()
+            .map_or(vec![], SessionQueue::pending_prompts)
     }
 
     pub(crate) fn begin_edit(&mut self, id: QueueItemId) -> Option<InputState> {

@@ -1105,6 +1105,28 @@ impl SessionQueue {
         id
     }
 
+    /// The prompts waiting in the queue, a copy's each in the mode its host listed for it,
+    /// which the text-only item it mirrors cannot carry.
+    pub fn pending_prompts(&self) -> Vec<PendingPrompt> {
+        let prompts = self
+            .sender
+            .entries(|id, item, _| item.pending_prompt().map(|prompt| (id, prompt)));
+        let mirrored = lock(&self.mirrored);
+        prompts
+            .into_iter()
+            .flatten()
+            .map(|(id, mut prompt)| {
+                if let Some((Some(mode), _)) = mirrored.get(&id) {
+                    prompt.mode = Some(match mode {
+                        QueuedMode::Plan => StoredMode::Plan,
+                        QueuedMode::Build => StoredMode::Build,
+                    });
+                }
+                prompt
+            })
+            .collect()
+    }
+
     pub fn entries(&self) -> Vec<QueueEntrySnapshot> {
         let mut entries = self.sender.snapshot_entries();
         entries.extend(lock(&self.held).iter().map(|held| {
