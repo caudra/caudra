@@ -88,6 +88,7 @@ pub const INVALID_REFSPEC: &str = "That refspec cannot be fetched";
 pub const UNCOMMITTED_BEFORE: &str = "Commit or stash your changes before you check out";
 pub const UNCOMMITTED_AFTER: &str = "here";
 pub const INVALID_REMOTE: &str = "That is not a valid remote name";
+pub const UNMIRRORED: &str = "mirrors no branch of its remote, so it cannot be deleted there";
 pub const INVALID_URL: &str = "That repository address cannot be used";
 pub const REMOTE_TAKEN: &str = "points to another repository already";
 pub const NOTHING_TO_PUSH: &str = "The repository has no commit yet, so nothing was pushed";
@@ -158,6 +159,8 @@ pub enum OpsError {
     Uncommitted(String),
     #[error("{INVALID_REMOTE}")]
     InvalidRemote,
+    #[error("{0} {UNMIRRORED}")]
+    Unmirrored(String),
     #[error("{INVALID_URL}")]
     InvalidUrl,
     #[error("The remote \"{0}\" {REMOTE_TAKEN}")]
@@ -205,6 +208,7 @@ impl OpsError {
             | Self::FetchAllExclusive
             | Self::InvalidRefspec
             | Self::InvalidRemote
+            | Self::Unmirrored(_)
             | Self::InvalidUrl => Refusal::Invalid,
             Self::NoSuchRemote(_)
             | Self::NoSuchBranch(_)
@@ -843,7 +847,12 @@ pub fn switch(
     let moved = git(
         repo,
         runner,
-        &args(&["fetch", ".", &format!("{remote_ref}:{BRANCH_REFS}{local}")]),
+        &args(&[
+            "fetch",
+            "--no-write-fetch-head",
+            ".",
+            &format!("{remote_ref}:{BRANCH_REFS}{local}"),
+        ]),
     )?;
     let switched = git(repo, runner, &args(&["switch", &local]))?;
     Ok(GitOutput {
@@ -949,12 +958,17 @@ pub fn delete_remote_branch(
         return Err(OpsError::NoSuchBranch(request.name));
     }
     let remotes = repo.remote_names()?;
-    let Some((remote, branch)) =
-        split_remote_branch(&request.name, remotes.iter().map(String::as_str))
+    let Some((remote, _)) = split_remote_branch(&request.name, remotes.iter().map(String::as_str))
     else {
         return Err(OpsError::NoSuchRemote(request.name));
     };
-    if !valid_branch_name(branch) {
+    if !valid_remote_name(remote) {
+        return Err(OpsError::InvalidRemote);
+    }
+    let Some(branch) = repo.mirrored_branch(remote, &request.name)? else {
+        return Err(OpsError::Unmirrored(request.name));
+    };
+    if !valid_branch_name(&branch) {
         return Err(OpsError::InvalidBranch);
     }
     git(
@@ -963,6 +977,7 @@ pub fn delete_remote_branch(
         &args(&[
             "push",
             "--delete",
+            "--",
             remote,
             &format!("{BRANCH_REFS}{branch}"),
         ]),
@@ -1381,6 +1396,8 @@ mod tests {
     fn a_fast_forward_switch_moves_the_local_branch_up_to_the_remote_one() {
         let (_origin, _tmp, repo) = behind_origin();
         let runner = Recording::default();
+        let fetch_head = repo.workdir().join(".git").join("FETCH_HEAD");
+        let fetched = fs::read(&fetch_head).ok();
 
         switch(&repo, &runner, fast_forward_to(ORIGIN_MAIN)).unwrap();
 
@@ -1393,7 +1410,12 @@ mod tests {
         assert_eq!(
             ran,
             [
-                vec!["fetch", ".", "refs/remotes/origin/main:refs/heads/main"],
+                vec![
+                    "fetch",
+                    "--no-write-fetch-head",
+                    ".",
+                    "refs/remotes/origin/main:refs/heads/main"
+                ],
                 vec!["switch", MAIN]
             ]
         );
@@ -1402,6 +1424,7 @@ mod tests {
             run_git(repo.workdir(), &["log", "-1", "--format=%s"]),
             SECOND
         );
+        assert_eq!(fs::read(&fetch_head).ok(), fetched);
     }
 
     #[test]
@@ -1452,7 +1475,7 @@ mod tests {
 
         assert_eq!(
             runner.ran.borrow()[0].args,
-            ["push", "--delete", ORIGIN, "refs/heads/topic"]
+            ["push", "--delete", "--", ORIGIN, "refs/heads/topic"]
         );
         assert_eq!(
             run_git(origin.path(), &["branch", "--format=%(refname:short)"]),
@@ -1466,6 +1489,59 @@ mod tests {
                 .iter()
                 .any(|remote| remote.name == REMOTE_BRANCH)
         );
+    }
+
+    #[test]
+    fn deleting_a_remote_branch_deletes_the_branch_its_fetch_refspec_mirrors() {
+        let (origin, _tmp, repo) = behind_origin();
+        let fetch = "remote.origin.fetch";
+        run_git(
+            repo.workdir(),
+            &["config", fetch, "+refs/heads/*:refs/remotes/origin/team/*"],
+        );
+        run_git(repo.workdir(), &["fetch", "-q", ORIGIN]);
+        let runner = Recording::default();
+
+        let request = DeleteRemoteBranchRequest {
+            name: "origin/team/topic".to_owned(),
+        };
+        delete_remote_branch(&repo, &runner, request).unwrap();
+
+        assert_eq!(
+            runner.ran.borrow()[0].args,
+            ["push", "--delete", "--", ORIGIN, "refs/heads/topic"]
+        );
+        assert_eq!(
+            run_git(origin.path(), &["branch", "--format=%(refname:short)"]),
+            MAIN
+        );
+    }
+
+    #[test]
+    fn a_remote_branch_that_mirrors_no_branch_is_not_deleted() {
+        let (_origin, _tmp, repo) = behind_origin();
+        let mirror = "origin/pr/1";
+        run_git(
+            repo.workdir(),
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/pull/*/head:refs/remotes/origin/pr/*",
+            ],
+        );
+        run_git(
+            repo.workdir(),
+            &["update-ref", &format!("refs/remotes/{mirror}"), "HEAD"],
+        );
+        let runner = Recording::default();
+
+        let request = DeleteRemoteBranchRequest {
+            name: mirror.to_owned(),
+        };
+        let error = delete_remote_branch(&repo, &runner, request).unwrap_err();
+
+        assert_eq!(error.to_string(), format!("{mirror} {UNMIRRORED}"));
+        assert!(runner.ran.borrow().is_empty());
     }
 
     #[test]
