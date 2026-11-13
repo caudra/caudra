@@ -2,3 +2,13 @@
 # which rustc's `-nodefaultlibs` musl link would otherwise drop.
 [target.aarch64-unknown-linux-musl]
 rustflags = ["-C", "link-arg=-lgcc"]
+
+# curl-sys 0.4.91 still defines HAVE_POLL_FINE, which curl 8.11 renamed to
+# HAVE_POLL, so its static libcurl waits with select() and refuses every
+# socket numbered 1024 or above. Delete these once curl-sys defines HAVE_POLL.
+# macOS keeps select(), as curl-sys intends. cc adds these to any CFLAGS.
+[env]
+CFLAGS_x86_64-unknown-linux-gnu = "-DHAVE_POLL"
+CFLAGS_aarch64-unknown-linux-gnu = "-DHAVE_POLL"
+CFLAGS_x86_64-unknown-linux-musl = "-DHAVE_POLL"
+CFLAGS_aarch64-unknown-linux-musl = "-DHAVE_POLL"

@@ -1473,6 +1473,7 @@ name = "caudra-proxy"
 version = "0.2.0-preview.17"
 dependencies = [
  "isahc",
+ "rustix",
  "test-case",
  "tracing",
  "url",
