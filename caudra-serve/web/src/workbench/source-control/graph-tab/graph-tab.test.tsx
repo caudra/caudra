@@ -94,7 +94,7 @@ async function mount(commit?: string, graph = GRAPH) {
   store.getState().openGraph(WORKTREE, commit)
   const client = {
     worktreeId: WORKTREE.worktree,
-    refs: async () => ({ branches: [], remotes: [], tags: [], current: "main", upstream: null, remote_names: [] }),
+    refs: async () => ({ branches: [], remotes: [], tags: [], current: "main", upstream: null, remote_names: [], branch_states: { default: null, branches: [] } }),
     graph: mock(async () => graph),
     commitDetail: mock(async (id: string) => detailOf(id)),
     range: mock(async (_base: string, _head: string) => ({ files: detailOf(C1).files, truncated: false })),

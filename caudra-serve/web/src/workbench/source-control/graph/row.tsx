@@ -1,6 +1,6 @@
 import { useState, type MouseEvent, type ReactNode, type SyntheticEvent } from "react"
 import { cn } from "cn"
-import { CloudIcon, CopyIcon, FileIcon, GitBranchIcon, GitCommitHorizontalIcon, TagIcon } from "lucide-react"
+import { CheckIcon, CloudIcon, CopyIcon, FileIcon, GitBranchIcon, GitCommitHorizontalIcon, TagIcon, UnlinkIcon } from "lucide-react"
 
 import { FileTypeIcon } from "@/components/file-icon"
 import { Button } from "@/components/ui/button"
@@ -24,7 +24,7 @@ import { Action, Chevron, ChevronSpace, FileName, Indent, ON_HOVER, StatusLetter
 import type { RemoteActions } from "../use-git"
 import { NOT_IN_WORKTREE } from "../working-tree"
 import { commitMessage, type CommitActions, type FileCommands, type RefActions } from "./actions"
-import { badgeRefs, relativeTime, type Ref } from "./format"
+import { commitCount, labelTitle, refLabels, relativeTime, type Label, type Ref, type RefStates } from "./format"
 import { paint, ROW_HEIGHT, type GraphPath, type RowGraph } from "./lanes"
 import type { GraphItem } from "./use-graph"
 
@@ -54,36 +54,49 @@ export function Lanes({ width, paths, cx, circles }: { width: number; paths: Gra
 
 const REF_ICON = { head: GitBranchIcon, branch: GitBranchIcon, remote: CloudIcon, tag: TagIcon }
 
-export function Badge({ reference, color, className }: { reference: Ref; color: string; className?: string }) {
+export function Badge({ reference, color, className, title = reference.name, muted, children }: { reference: Ref; color: string; className?: string; title?: string; muted?: boolean; children?: ReactNode }) {
   const Icon = REF_ICON[reference.kind]
   const head = reference.kind === "head"
-  return <span className={cn("flex h-4 min-w-0 shrink items-center gap-0.5 rounded-full border px-1.5 text-[11px] leading-none", head && "font-semibold", className)}
-    style={head ? { backgroundColor: color, borderColor: color, color: "var(--background)" } : { borderColor: color }} title={reference.name}>
-    <Icon className="size-3 shrink-0" style={head ? undefined : { color }} /><span className="truncate">{reference.name}</span>
+  return <span className={cn("flex h-4 min-w-0 shrink items-center gap-0.5 rounded-full border px-1.5 text-[11px] leading-none", head && "font-semibold", muted && "opacity-60", className)}
+    style={head ? { backgroundColor: color, borderColor: color, color: "var(--background)" } : { borderColor: color }} title={title}>
+    <Icon className="size-3 shrink-0" style={head ? undefined : { color }} /><span className="truncate">{reference.name}</span>{children}
   </span>
 }
 
-/** A commit's message, which leaves its ref badges only the room they need at their narrowest. */
-export function Summary({ refs, className, children }: { refs: readonly Ref[]; className?: string; children: ReactNode }) {
-  const { shown, hidden } = badgeRefs(refs)
-  return <span className={cn("min-w-0 shrink-0 truncate", !shown ? "max-w-full" : hidden.length > 0 ? "max-w-[calc(100%-4.5rem)]" : "max-w-[calc(100%-2.75rem)]", className)}>{children}</span>
+/** A label's badge, marked with a cloud when its upstream shares its commit,
+ * with its commits ahead of and behind its upstream otherwise, and with how
+ * it stands against the default branch. */
+export function LabelBadge({ label, color, defaultBranch, className }: { label: Label; color: string; defaultBranch: string | null; className?: string }) {
+  const { ref, twin, upstream, base } = label
+  return <Badge reference={ref} color={color} className={className} title={labelTitle(label, defaultBranch)} muted={base?.state === "merged"}>
+    {twin && <CloudIcon aria-label={twin.name} className="size-3 shrink-0" />}
+    {!!upstream?.ahead && <span className="shrink-0 tabular-nums">↑{commitCount(upstream.ahead)}</span>}
+    {!!upstream?.behind && <span className="shrink-0 tabular-nums">↓{commitCount(upstream.behind)}</span>}
+    {base?.state === "merged" && <CheckIcon aria-label="Merged" className="size-3 shrink-0" />}
+    {base?.state === "orphaned" && <UnlinkIcon aria-label="No common history" className="size-3 shrink-0" />}
+  </Badge>
 }
 
-/** The first ref and a count of the rest, which narrow before the `Summary`
+/** A commit's message, which leaves its ref badges only the room they need at their narrowest. */
+export function Summary({ labels, className, children }: { labels: readonly Label[]; className?: string; children: ReactNode }) {
+  return <span className={cn("min-w-0 shrink-0 truncate", labels.length === 0 ? "max-w-full" : labels.length > 1 ? "max-w-[calc(100%-4.5rem)]" : "max-w-[calc(100%-2.75rem)]", className)}>{children}</span>
+}
+
+/** The first label and a count of the rest, which narrow before the `Summary`
  * beside them does. With `actions`, a click on the count or a right-click on
- * either opens the menu of every ref. */
-export function RefBadges({ refs, color, actions, onMenu }: { refs: readonly Ref[]; color: string; actions?: CommitActions; onMenu?: () => void }) {
+ * either opens the menu of every label. */
+export function RefBadges({ labels, color, defaultBranch, actions, onMenu }: { labels: readonly Label[]; color: string; defaultBranch: string | null; actions?: CommitActions; onMenu?: () => void }) {
   const [menu, setMenu] = useState(false)
-  const { shown, hidden } = badgeRefs(refs)
+  const [shown, ...hidden] = labels
   if (!shown) return null
   const open = actions && ((event: MouseEvent) => { event.preventDefault(); event.stopPropagation(); onMenu?.(); setMenu(true) })
   const badges = <span className={cn("flex shrink items-center gap-1", hidden.length > 0 ? "min-w-16" : "min-w-9")} onContextMenu={open}>
-    <Badge reference={shown} color={color} className="max-w-40" />
+    <LabelBadge label={shown} color={color} defaultBranch={defaultBranch} className="max-w-40" />
     {hidden.length > 0 && <Tooltip>
       <TooltipTrigger asChild>
         <span role={open && "button"} aria-label={`${hidden.length} more refs`} className="h-4 shrink-0 rounded-full border px-1.5 text-[11px] leading-[14px]" style={{ borderColor: color }} onClick={open}>+{hidden.length}</span>
       </TooltipTrigger>
-      <TooltipContent className="flex-col items-start">{hidden.map(ref => <span key={refKey(ref)}>{ref.name}</span>)}</TooltipContent>
+      <TooltipContent className="flex-col items-start">{hidden.map(label => <span key={refKey(label.ref)}>{label.ref.name}</span>)}</TooltipContent>
     </Tooltip>}
   </span>
   if (!actions) return badges
@@ -92,12 +105,12 @@ export function RefBadges({ refs, color, actions, onMenu }: { refs: readonly Ref
     <DropdownMenuTrigger asChild onPointerDown={event => event.preventDefault()}>{badges}</DropdownMenuTrigger>
     <DropdownMenuContent align="start" className="w-56" onClick={stop} onKeyDown={stop} onContextMenu={stop}>
       {hidden.length === 0
-        ? <><DropdownMenuLabel className="truncate">{shown.name}</DropdownMenuLabel><RefItems reference={shown} actions={actions.ref(shown)} /></>
-        : [shown, ...hidden].map(ref => {
-          const Icon = REF_ICON[ref.kind]
-          return <DropdownMenuSub key={refKey(ref)}>
-            <DropdownMenuSubTrigger><Icon /><span className="truncate">{ref.name}</span></DropdownMenuSubTrigger>
-            <DropdownMenuSubContent className="w-52"><RefItems reference={ref} actions={actions.ref(ref)} /></DropdownMenuSubContent>
+        ? <LabelItems label={shown} actions={actions} heading />
+        : labels.map(label => {
+          const Icon = REF_ICON[label.ref.kind]
+          return <DropdownMenuSub key={refKey(label.ref)}>
+            <DropdownMenuSubTrigger><Icon /><span className="truncate">{label.ref.name}</span></DropdownMenuSubTrigger>
+            <DropdownMenuSubContent className="w-52"><LabelItems label={label} actions={actions} /></DropdownMenuSubContent>
           </DropdownMenuSub>
         })}
     </DropdownMenuContent>
@@ -105,6 +118,20 @@ export function RefBadges({ refs, color, actions, onMenu }: { refs: readonly Ref
 }
 
 const refKey = (ref: Ref) => `${ref.kind}:${ref.name}`
+
+/** A label's ref and its commands, then its upstream twin's, each headed
+ * with its name where the menu does not already name it. */
+function LabelItems({ label: { ref, twin }, actions, heading }: { label: Label; actions: CommitActions; heading?: boolean }) {
+  return <>
+    {(heading || twin) && <DropdownMenuLabel className="truncate">{ref.name}</DropdownMenuLabel>}
+    <RefItems reference={ref} actions={actions.ref(ref)} />
+    {twin && <>
+      <DropdownMenuSeparator />
+      <DropdownMenuLabel className="truncate">{twin.name}</DropdownMenuLabel>
+      <RefItems reference={twin} actions={actions.ref(twin)} />
+    </>}
+  </>
+}
 
 function RefItems({ reference, actions }: { reference: Ref; actions: RefActions }) {
   const { checkout, remove } = actions
@@ -130,6 +157,7 @@ type CommitRowProps = {
   detail?: RangeFiles
   loadDetail: () => void
   actions?: CommitActions
+  states: RefStates
   /** Whether this row's hover card is the graph's one open card. */
   card?: boolean
   setCard?: (open: boolean) => void
@@ -143,8 +171,9 @@ export function inHoverCard(target: EventTarget | null): boolean {
 /** A commit, or the incoming or outgoing changes, on the graph. A commit
  * shows its details on hover and its commands on right-click, and opens in
  * a commit tab on a double-click. */
-export function CommitRow({ item: { row, commit }, graph, label, expanded, current, toggle, detail, loadDetail, actions, card, setCard }: CommitRowProps) {
+export function CommitRow({ item: { row, commit }, graph, label, expanded, current, toggle, detail, loadDetail, actions, states, card, setCard }: CommitRowProps) {
   const color = paint(row.color)
+  const labels = commit ? refLabels(commit.refs, states) : []
   const summary = commit?.summary ?? label
   const view = actions && ((intent?: OpenIntent) => { setCard?.(false); actions.view(intent) })
   const line = <div role="treeitem" aria-level={1} aria-expanded={expanded} aria-current={current || undefined} aria-label={summary} tabIndex={toggle ? 0 : -1} data-commit={commit?.id}
@@ -152,9 +181,9 @@ export function CommitRow({ item: { row, commit }, graph, label, expanded, curre
     onClick={toggle} onDoubleClick={event => view?.(openIntent(event, true))} onAuxClick={view && onMiddleClick(view)} onKeyDown={event => { if (toggle && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); toggle() } }}>
     <Lanes {...graph} />
     {commit ? <span className="flex min-w-0 flex-1 items-center gap-1.5">
-      <Summary refs={commit.refs}>{summary}</Summary>
+      <Summary labels={labels}>{summary}</Summary>
       <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{commit.author}</span>
-      <RefBadges refs={commit.refs} color={color} actions={actions} onMenu={() => setCard?.(false)} />
+      <RefBadges labels={labels} color={color} defaultBranch={states.defaultBranch} actions={actions} onMenu={() => setCard?.(false)} />
     </span> : <span className="min-w-0 flex-1 truncate text-muted-foreground italic">{summary}</span>}
   </div>
   if (!commit || !actions) return line
@@ -165,7 +194,7 @@ export function CommitRow({ item: { row, commit }, graph, label, expanded, curre
         <p className="font-medium break-words whitespace-pre-wrap">{commitMessage(commit)}</p>
         <p className="text-muted-foreground"><span className="text-foreground">{commit.author}</span> &lt;{commit.email}&gt;</p>
         <p className="text-muted-foreground">{relativeTime(commit.committed)} ({new Date(commit.committed * 1000).toLocaleString()})</p>
-        {commit.refs.length > 0 && <div className="flex flex-wrap gap-1">{commit.refs.map(ref => <Badge key={`${ref.kind}:${ref.name}`} reference={ref} color={color} />)}</div>}
+        {labels.length > 0 && <div className="flex flex-wrap gap-1">{labels.map(label => <LabelBadge key={refKey(label.ref)} label={label} color={color} defaultBranch={states.defaultBranch} />)}</div>}
         <p className="flex flex-wrap items-center gap-2">
           <button className="rounded hover:underline" title={VIEW_COMMIT} onClick={() => view?.()}><code>{commit.id.slice(0, SHORT_HASH)}</code></button>
           <button className={CARD_ACTION} onClick={actions.copyId}><CopyIcon className="size-3" />Copy</button>

@@ -53,9 +53,23 @@ export const graphSchema = z.strictObject({
   upstream: upstreamSchema.nullable(),
 })
 const refTarget = z.strictObject({ name: z.string(), target: z.string() })
+const baseStateSchema = z.discriminatedUnion("state", [
+  z.strictObject({ state: z.literal("merged") }),
+  z.strictObject({ state: z.literal("unmerged"), ahead: natural }),
+  z.strictObject({ state: z.literal("orphaned") }),
+])
+const branchStatesSchema = z.strictObject({
+  default: refTarget.nullable(),
+  branches: z.array(z.strictObject({
+    name: z.string(), kind: z.enum(["branch", "remote"]),
+    upstream: z.strictObject({ name: z.string(), ahead: natural, behind: natural }).nullable(),
+    base: baseStateSchema.nullable(),
+  })),
+})
 export const refsSchema = z.strictObject({
   branches: z.array(refTarget), remotes: z.array(refTarget), tags: z.array(refTarget),
   current: z.string().nullable(), upstream: upstreamSchema.nullable(), remote_names: z.array(z.string()),
+  branch_states: branchStatesSchema.default({ default: null, branches: [] }),
 })
 const changedFiles = {
   files: z.array(z.strictObject({

@@ -16,6 +16,7 @@ import { Action, Section } from "../parts"
 import { remoteActions, type GitRunner } from "../use-git"
 import { useInWorktree } from "../working-tree"
 import { changesetFiles, changesetOf, commitActions, fileCommands, type Changeset } from "./actions"
+import { refStates } from "./format"
 import { laneLines, LANE_WIDTH, ROW_HEIGHT, type RowGraph } from "./lanes"
 import { CommitFileRow, CommitFolderRow, CommitRow, FILE_INDENT, GRAPH_ROW, inHoverCard, Lanes, ShallowNotice, type LaneLines } from "./row"
 import { AUTO_SOURCE, SourceMenu } from "./source-menu"
@@ -64,6 +65,7 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
   const requested = useRef(new Set<string>())
   const scroll = useRef<HTMLDivElement>(null)
   const actions = remoteActions(client, git.run, syncState(refs))
+  const states = useMemo(() => refStates(refs), [refs])
   const busy = !!git.running
 
   const loadDetail = (changeset: Changeset) => {
@@ -172,7 +174,7 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
               expanded={line.changeset ? expanded.has(line.changeset.key) : undefined} current={line.item.commit?.id === current} toggle={line.changeset ? () => toggleChangeset(line.changeset!) : undefined}
               card={!!line.item.commit && card === line.item.commit.id} setCard={line.item.commit ? cardFor(line.item.commit.id) : undefined}
               detail={line.changeset ? detailOf(details[line.changeset.key]) : undefined} loadDetail={() => { if (line.changeset) loadDetail(line.changeset) }}
-              actions={line.item.commit ? lineActions(line.item.commit) : undefined} />
+              actions={line.item.commit ? lineActions(line.item.commit) : undefined} states={states} />
               : line.kind === "change" ? line.row.kind === "file"
                 ? <CommitFileRow row={line.row} lanes={line.lanes} tree={tree} commands={fileCommands(openInTab, worktreeRefOf(worktree), line.changeset, present)} />
                 : <CommitFolderRow row={line.row} lanes={line.lanes} toggle={() => toggleFolder(line.changeset.key, line.row.path)} />

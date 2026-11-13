@@ -20,9 +20,9 @@ use caudra_files::scm::ops::{
 };
 use caudra_files::scm::remote::WebRemote;
 use caudra_files::scm::repo::{
-    BlobSides, Commit, CommitPath, GraphPage, HISTORY_WALK_LIMIT, HistorySource, HunkAction,
-    HunkEdit, HunkError, IndexKind, IndexedFile, LineStats, Ref, RefKind, Refs, Repo, Stash,
-    Template, TemplatePaths, Upstream,
+    BlobSides, BranchStates, Commit, CommitPath, GraphPage, HISTORY_WALK_LIMIT, HistorySource,
+    HunkAction, HunkEdit, HunkError, IndexKind, IndexedFile, LineStats, Ref, RefKind, Refs, Repo,
+    Stash, Template, TemplatePaths, Upstream,
 };
 use caudra_terminal_host::bounded_process::{
     Finished, ProcessError, ProcessGroups, run_apart, run_detached,
@@ -137,6 +137,7 @@ pub(super) struct RefsReply {
     pub refs: Refs,
     pub upstream: Option<Upstream>,
     pub remote_names: Vec<String>,
+    pub branch_states: BranchStates,
 }
 
 #[derive(Deserialize)]
@@ -456,6 +457,7 @@ pub(super) async fn refs(
             refs: repo.refs()?,
             upstream: repo.upstream()?,
             remote_names: repo.remote_names()?,
+            branch_states: repo.branch_states()?,
         }))
     })
     .await

@@ -149,7 +149,42 @@
     },
     "remote_names": [
       "origin"
-    ]
+    ],
+    "branch_states": {
+      "default": {
+        "name": "origin/main",
+        "target": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "branches": [
+        {
+          "name": "main",
+          "kind": "branch",
+          "upstream": {
+            "name": "origin/main",
+            "ahead": 1,
+            "behind": 0
+          },
+          "base": null
+        },
+        {
+          "name": "feature",
+          "kind": "branch",
+          "upstream": null,
+          "base": {
+            "state": "unmerged",
+            "ahead": 2
+          }
+        },
+        {
+          "name": "origin/feature",
+          "kind": "remote",
+          "upstream": null,
+          "base": {
+            "state": "merged"
+          }
+        }
+      ]
+    }
   },
   "commit": {
     "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

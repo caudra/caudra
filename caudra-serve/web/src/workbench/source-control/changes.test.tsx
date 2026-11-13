@@ -18,7 +18,7 @@ const STATUS: GitStatus = {
 }
 const TAG = "v1.0"
 const BRANCH = "hotfix"
-const REFS: GitRefs = { branches: [{ name: "main", target: "c1" }], remotes: [], tags: [{ name: TAG, target: "c0" }], current: "main", upstream: null, remote_names: ["origin"] }
+const REFS: GitRefs = { branches: [{ name: "main", target: "c1" }], remotes: [], tags: [{ name: TAG, target: "c0" }], current: "main", upstream: null, remote_names: ["origin"], branch_states: { default: null, branches: [] } }
 const COMMAND = { stdout: "", stderr: "", truncated: false }
 const MESSAGE = "fix: the thing"
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }

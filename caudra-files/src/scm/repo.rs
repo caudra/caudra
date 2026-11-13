@@ -26,9 +26,12 @@ use gix::lock::File as LockFile;
 use gix::lock::acquire::Fail;
 use gix::object::Kind;
 use gix::object::tree::diff::{Action, Change as TreeChange};
-use gix::refs::{FullNameRef, TargetRef};
+use gix::refs::{FullName, FullNameRef, TargetRef};
 use gix::remote::Direction;
+use gix::revision::plumbing::merge_base::Flags as MergeFlags;
 use gix::revision::walk::Sorting;
+use gix::revwalk::Graph;
+use gix::revwalk::graph::Commit as GraphNode;
 use gix::status::UntrackedFiles;
 use gix::status::index_worktree::Item as WorktreeItem;
 use gix::status::tree_index::TrackRenames;
@@ -79,7 +82,21 @@ const STASH_BRANCH_END: &str = ": ";
 /// What a stash made on a detached `HEAD` names as its branch.
 const STASH_NO_BRANCH: &str = "(no branch)";
 const BRANCH_PREFIX: &str = "refs/heads/";
+const REMOTE_PREFIX: &str = "refs/remotes/";
 const TAG_PREFIX: &str = "refs/tags/";
+/// The symbolic ref naming a remote's default branch, under the remote.
+const REMOTE_HEAD: &str = "HEAD";
+const DEFAULT_BRANCH_KEY: &str = "init.defaultBranch";
+/// The default branch, in turn, when neither the remote nor the config names one.
+const DEFAULT_BRANCH_NAMES: [&str; 2] = ["main", "master"];
+/// Where a count of commits one branch has and another lacks stops, so a
+/// long-forgotten branch never walks the whole history.
+pub const MAX_DIVERGENCE: usize = 1_000;
+/// What a run of merge-base searches shares.
+type MergeGraph<'find, 'cache> = Graph<'find, 'cache, GraphNode<MergeFlags>>;
+/// The commits [`Repo::branch_states`] keeps decoded while it walks from one
+/// branch to the next, which mostly share history.
+const STATES_OBJECT_CACHE: usize = 16 * 1024 * 1024;
 const OPTION_PREFIX: char = '-';
 /// How long an index write waits, backing off, for another git process to
 /// release `index.lock`. `git status` takes it briefly to refresh stat data.
@@ -270,6 +287,49 @@ pub struct Refs {
     /// The checked-out branch, also before its first commit; `None` when
     /// `HEAD` is detached.
     pub current: Option<String>,
+}
+
+/// Every branch and remote branch beside the branch it tracks and beside the
+/// repository's default branch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct BranchStates {
+    /// The branch the others merge into, such as `origin/main`; `None` when
+    /// nothing names one and neither `main` nor `master` exists.
+    pub default: Option<RefTarget>,
+    pub branches: Vec<BranchState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BranchState {
+    pub name: String,
+    /// [`RefKind::Branch`] or [`RefKind::Remote`].
+    pub kind: RefKind,
+    /// How a local branch and the branch it tracks moved apart; `None` when it
+    /// tracks nothing that exists.
+    pub upstream: Option<Divergence>,
+    /// Where the branch stands against the default branch; `None` for the
+    /// default branch, its copies, and a branch at its tip.
+    pub base: Option<BaseState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Divergence {
+    pub name: String,
+    /// Each count stops past [`MAX_DIVERGENCE`].
+    pub ahead: usize,
+    pub behind: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub enum BaseState {
+    /// The default branch has every commit of the branch.
+    Merged,
+    /// The branch has `ahead` commits the default branch lacks, counting no
+    /// further than past [`MAX_DIVERGENCE`].
+    Unmerged { ahead: usize },
+    /// The branch shares no history with the default branch.
+    Orphaned,
 }
 
 /// One entry of the stash.
@@ -483,8 +543,8 @@ impl Repo {
         Ok(Some(Upstream {
             name,
             tip: Some(tip.to_string()),
-            ahead: count_hiding(&repo, head, tip)?,
-            behind: count_hiding(&repo, tip, head)?,
+            ahead: count_hiding(&repo, head, tip, usize::MAX)?,
+            behind: count_hiding(&repo, tip, head, usize::MAX)?,
             merge_base: repo
                 .merge_base(head, tip)
                 .map_err(read_error)?
@@ -511,6 +571,77 @@ impl Repo {
             }
         }
         Ok(refs)
+    }
+
+    /// Each branch and remote branch against its upstream and against the
+    /// default branch. Every count stops past [`MAX_DIVERGENCE`], so this
+    /// costs a bounded walk per branch; [`Repo::refs`] stays cheap for the
+    /// operations that only need names.
+    pub fn branch_states(&self) -> Result<BranchStates, ScmError> {
+        let mut repo = self.open()?;
+        repo.object_cache_size_if_unset(STATES_OBJECT_CACHE);
+        let default = default_branch(&repo);
+        let named: Vec<_> = named_refs(&repo)?
+            .into_iter()
+            .filter(|(reference, _)| matches!(reference.kind, RefKind::Branch | RefKind::Remote))
+            .map(|(reference, tip)| {
+                let tracked = (reference.kind == RefKind::Branch)
+                    .then(|| local_name(&reference.name))
+                    .flatten()
+                    .and_then(|full| tracking(&repo, full.as_ref()));
+                (reference, tip, tracked)
+            })
+            .collect();
+        // The default branch, the local branches that track it, and the
+        // branch it tracks itself all stand for the same line.
+        let copies: HashSet<&str> = default
+            .iter()
+            .flat_map(|(default, _)| {
+                named
+                    .iter()
+                    .flat_map(move |(reference, _, tracked)| {
+                        let upstream = tracked.as_ref().map(|(name, _)| name.as_str());
+                        [
+                            (upstream == Some(default.as_str())).then_some(reference.name.as_str()),
+                            upstream.filter(|_| reference.name == *default),
+                        ]
+                    })
+                    .flatten()
+                    .chain([default.as_str()])
+            })
+            .collect();
+        let commit_graph = repo.commit_graph_if_enabled().map_err(read_error)?;
+        let mut graph = repo.revision_graph(commit_graph.as_ref());
+        let mut branches = Vec::with_capacity(named.len());
+        for (reference, tip, tracked) in &named {
+            let upstream = match tracked {
+                Some((name, Some(upstream))) => Some(Divergence {
+                    name: name.clone(),
+                    ahead: count_hiding(&repo, *tip, *upstream, MAX_DIVERGENCE + 1)?,
+                    behind: count_hiding(&repo, *upstream, *tip, MAX_DIVERGENCE + 1)?,
+                }),
+                _ => None,
+            };
+            let base = match &default {
+                Some((_, into)) if tip != into && !copies.contains(reference.name.as_str()) => {
+                    Some(base_state(&repo, &mut graph, *tip, *into)?)
+                }
+                _ => None,
+            };
+            branches.push(BranchState {
+                name: reference.name.clone(),
+                kind: reference.kind,
+                upstream,
+                base,
+            });
+        }
+        Ok(BranchStates {
+            default: default.map(|(name, id)| RefTarget {
+                name,
+                target: id.to_string(),
+            }),
+            branches,
+        })
     }
 
     /// The checked-out branch, also before its first commit; `None` when
@@ -672,7 +803,7 @@ impl Repo {
         else {
             return Ok(false);
         };
-        Ok(count_hiding(&repo, tip, into)? == 0)
+        Ok(count_hiding(&repo, tip, into, usize::MAX)? == 0)
     }
 
     /// The stash, newest first, as `stash@{index}` numbers it.
@@ -1324,6 +1455,74 @@ fn tracking(repo: &Repository, branch: &FullNameRef) -> Option<(String, Option<O
     Some((tracking.shorten().to_string(), tip))
 }
 
+fn local_name(branch: &str) -> Option<FullName> {
+    FullName::try_from(format!("{BRANCH_PREFIX}{branch}")).ok()
+}
+
+/// The branch others merge into, by short name, and its commit: what the
+/// tracked remote's `HEAD` names, else `init.defaultBranch`, else `main` or
+/// `master`, each only when that branch exists.
+fn default_branch(repo: &Repository) -> Option<(String, ObjectId)> {
+    let remote = repo
+        .head_name()
+        .ok()
+        .flatten()
+        .and_then(|branch| repo.branch_remote_name(branch.shorten(), Direction::Fetch))
+        .and_then(|name| name.as_symbol().map(str::to_owned))
+        .or_else(|| {
+            repo.remote_default_name(Direction::Fetch)
+                .map(|name| name.to_string())
+        });
+    let remote_head = remote.and_then(|remote| {
+        let head = format!("{REMOTE_PREFIX}{remote}/{REMOTE_HEAD}");
+        match repo.try_find_reference(head.as_str()).ok()??.target() {
+            TargetRef::Symbolic(target) => Some(target.to_owned()),
+            TargetRef::Object(_) => None,
+        }
+    });
+    let configured = repo
+        .config_snapshot()
+        .string(DEFAULT_BRANCH_KEY)
+        .and_then(|name| local_name(&name.to_string()));
+    remote_head
+        .into_iter()
+        .chain(configured)
+        .chain(DEFAULT_BRANCH_NAMES.into_iter().filter_map(local_name))
+        .find_map(|full| {
+            let id = repo
+                .try_find_reference(full.as_ref())
+                .ok()??
+                .peel_to_id()
+                .ok()?
+                .detach();
+            is_commit(repo, id).then(|| (full.shorten().to_string(), id))
+        })
+}
+
+/// Where `tip` stands against the default branch at `into`.
+/// `graph` is kept from one branch to the next, which spares each merge base
+/// the commits an earlier one already read.
+fn base_state(
+    repo: &Repository,
+    graph: &mut MergeGraph<'_, '_>,
+    tip: ObjectId,
+    into: ObjectId,
+) -> Result<BaseState, ScmError> {
+    let ahead = count_hiding(repo, tip, into, MAX_DIVERGENCE + 1)?;
+    if ahead == 0 {
+        return Ok(BaseState::Merged);
+    }
+    Ok(
+        match repo
+            .merge_base_with_graph(tip, into, graph)
+            .map_err(read_error)?
+        {
+            Some(_) => BaseState::Unmerged { ahead },
+            None => BaseState::Orphaned,
+        },
+    )
+}
+
 fn resolve(repo: &Repository, name: &str) -> Result<ObjectId, ScmError> {
     let mut reference = repo
         .try_find_reference(name)
@@ -1396,12 +1595,19 @@ fn topological(nodes: Vec<Node>) -> Vec<Node> {
         .collect()
 }
 
-/// How many commits `from` reaches that `hidden` does not.
-fn count_hiding(repo: &Repository, from: ObjectId, hidden: ObjectId) -> Result<usize, ScmError> {
+/// How many commits `from` reaches that `hidden` does not, counting no
+/// further than `limit`.
+fn count_hiding(
+    repo: &Repository,
+    from: ObjectId,
+    hidden: ObjectId,
+    limit: usize,
+) -> Result<usize, ScmError> {
     repo.rev_walk([from])
         .with_hidden([hidden])
         .all()
         .map_err(read_error)?
+        .take(limit)
         .try_fold(0, |count, info| info.map(|_| count + 1))
         .map_err(read_error)
 }
@@ -1614,11 +1820,12 @@ fn worktree_mark(item: &WorktreeItem) -> Option<(GitMark, Option<&BStr>)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        COMMIT_DIFF_FILES, ConflictKind, GitMark, HistorySource, ID_LENGTH, LineStats, Ref,
-        RefKind, RefTarget, Repo, ScmError, Upstream,
+        BaseState, BranchState, COMMIT_DIFF_FILES, ConflictKind, GitMark, HistorySource, ID_LENGTH,
+        LineStats, Ref, RefKind, RefTarget, Repo, ScmError, Upstream, count_hiding,
     };
     use crate::scm::graph::RowKind;
     use gix::bstr::BString;
+    use std::collections::HashMap;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -1666,6 +1873,17 @@ mod tests {
     const MIRROR_PAGE: &str = "https://mirror.example.com/team/repo/commit/";
     const FORK_PAGE: &str = "https://fork.example.com/team/repo/commit/";
     const WRONG_REMOTE: &str = "the commit links to the wrong remote's code host";
+    const WRONG_DEFAULT: &str = "the default branch is not the one git would merge into";
+    const WRONG_BASE: &str = "the branch's standing against the default branch is wrong";
+    const UNCAPPED: &str = "a count must stop at its limit and not before";
+    const TRUNK: &str = "trunk";
+    const MASTER: &str = "master";
+    const SCRATCH: &str = "scratch";
+    const TOPIC: &str = "topic";
+    const MERGED: &str = "merged";
+    const ORPHAN: &str = "orphan";
+    const FRESH: &str = "fresh";
+    const GONE: &str = "gone";
     /// Read as an absent file, which keeps the developer's own git settings,
     /// such as commit signing, out of the fixtures.
     const NO_GLOBAL_CONFIG: &str = "no-global-gitconfig";
@@ -2764,6 +2982,120 @@ mod tests {
         assert_eq!(refs.remotes, [at_head(ORIGIN_MAIN)], "{WRONG_REFS}");
         assert_eq!(refs.tags, [at_head("v1")], "{WRONG_REFS}");
         assert_eq!(refs.current.as_deref(), Some(MAIN), "{WRONG_REFS}");
+    }
+
+    #[test]
+    fn the_default_branch_is_what_the_remote_head_names() {
+        let (_tmp, _origin, clone) = cloned(&["first"]);
+        git(&clone, &["config", "init.defaultBranch", SIDE]);
+        git(&clone, &["branch", SIDE]);
+        let states = Repo::discover(&clone).unwrap().branch_states().unwrap();
+        assert_eq!(
+            states.default.map(|default| default.name).as_deref(),
+            Some(ORIGIN_MAIN),
+            "{WRONG_DEFAULT}"
+        );
+    }
+
+    #[test_case(TRUNK, Some(TRUNK), Some(TRUNK) ; "the configured default branch")]
+    #[test_case(MASTER, None, Some(MASTER) ; "master when nothing names one")]
+    #[test_case(SCRATCH, Some(TRUNK), None ; "none when the configured branch is missing")]
+    fn the_default_branch_falls_back_to_the_config_then_main_or_master(
+        branch: &str,
+        configured: Option<&str>,
+        expected: Option<&str>,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        git(tmp.path(), &["init", "-q", "-b", branch]);
+        if let Some(name) = configured {
+            git(tmp.path(), &["config", "init.defaultBranch", name]);
+        }
+        commit_at(tmp.path(), "first", TEST_SECONDS);
+        let states = Repo::discover(tmp.path()).unwrap().branch_states().unwrap();
+        assert_eq!(
+            states.default.map(|default| default.name).as_deref(),
+            expected,
+            "{WRONG_DEFAULT}"
+        );
+    }
+
+    /// A clone whose `origin/main` moved past where the clone branched off,
+    /// with branches in every state against it.
+    fn branch_states() -> HashMap<String, BranchState> {
+        let (_tmp, origin, clone) = cloned(&["first"]);
+        git(&origin, &["switch", "-q", "-c", TOPIC]);
+        commit_at(&origin, "topic work", TEST_SECONDS + 1);
+        git(&origin, &["switch", "-q", MAIN]);
+        commit_at(&origin, "second", TEST_SECONDS + 2);
+        git(&clone, &["branch", MERGED]);
+        git(&clone, &["switch", "-q", "-c", FEATURE]);
+        commit_all(&clone, &["feature one", "feature two"]);
+        git(&clone, &["switch", "-q", "--orphan", ORPHAN]);
+        commit_at(&clone, "lone root", TEST_SECONDS);
+        git(&clone, &["switch", "-q", MAIN]);
+        git(&clone, &["fetch", "-q"]);
+        git(&clone, &["branch", FRESH, ORIGIN_MAIN]);
+        git(&clone, &["branch", GONE]);
+        git(&clone, &["config", "branch.gone.remote", ORIGIN]);
+        git(&clone, &["config", "branch.gone.merge", "refs/heads/gone"]);
+        let states = Repo::discover(&clone).unwrap().branch_states().unwrap();
+        assert_eq!(states.default.unwrap().name, ORIGIN_MAIN, "{WRONG_DEFAULT}");
+        states
+            .branches
+            .into_iter()
+            .map(|state| (state.name.clone(), state))
+            .collect()
+    }
+
+    #[test_case(MAIN, RefKind::Branch, None ; "the default branch's local copy")]
+    #[test_case(ORIGIN_MAIN, RefKind::Remote, None ; "the default branch")]
+    #[test_case(FRESH, RefKind::Branch, None ; "a branch at the default branch's tip")]
+    #[test_case(MERGED, RefKind::Branch, Some(BaseState::Merged) ; "a branch the default branch took in")]
+    #[test_case(FEATURE, RefKind::Branch, Some(BaseState::Unmerged { ahead: 2 }) ; "a branch with commits of its own")]
+    #[test_case(ORPHAN, RefKind::Branch, Some(BaseState::Orphaned) ; "a branch with no common history")]
+    #[test_case("origin/topic", RefKind::Remote, Some(BaseState::Unmerged { ahead: 1 }) ; "a remote branch")]
+    fn each_branch_stands_against_the_default_branch(
+        name: &str,
+        kind: RefKind,
+        base: Option<BaseState>,
+    ) {
+        let state = &branch_states()[name];
+        assert_eq!((state.kind, state.base), (kind, base), "{WRONG_BASE}");
+    }
+
+    #[test_case(MAIN, Some((ORIGIN_MAIN, 0, 1)) ; "a branch behind its upstream")]
+    #[test_case(GONE, None ; "a branch whose upstream is gone")]
+    #[test_case(FEATURE, None ; "a branch that tracks nothing")]
+    #[test_case(ORIGIN_MAIN, None ; "a remote branch")]
+    fn local_branches_count_against_their_upstream(
+        name: &str,
+        expected: Option<(&str, usize, usize)>,
+    ) {
+        let state = &branch_states()[name];
+        let upstream = state
+            .upstream
+            .as_ref()
+            .map(|upstream| (upstream.name.as_str(), upstream.ahead, upstream.behind));
+        assert_eq!(upstream, expected, "{WRONG_UPSTREAM}");
+    }
+
+    #[test]
+    fn a_count_stops_at_its_limit() {
+        let tmp = TempDir::new().unwrap();
+        let workdir = git_repo(tmp.path(), LOCAL);
+        let ids = commit_all(&workdir, &["one", "two", "three", "four"]);
+        let open = gix::open(workdir).unwrap();
+        let id = |index: usize| ids[index].parse().unwrap();
+        assert_eq!(
+            count_hiding(&open, id(3), id(0), 2).unwrap(),
+            2,
+            "{UNCAPPED}"
+        );
+        assert_eq!(
+            count_hiding(&open, id(3), id(0), usize::MAX).unwrap(),
+            3,
+            "{UNCAPPED}"
+        );
     }
 
     #[test]

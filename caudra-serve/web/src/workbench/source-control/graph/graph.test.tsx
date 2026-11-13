@@ -16,6 +16,15 @@ const COMMIT = { body: null, author: "Ada", email: "ada@example.invalid", commit
 const UPSTREAM = { name: "origin/main", tip: "c3", ahead: 1, behind: 1, merge_base: "c1" }
 const MERGE = "merge feature"
 const FEATURE = "feature"
+const BRANCH_STATES = {
+  default: { name: UPSTREAM.name, target: UPSTREAM.tip },
+  branches: [
+    { name: "main", kind: "branch" as const, upstream: { name: UPSTREAM.name, ahead: UPSTREAM.ahead, behind: UPSTREAM.behind }, base: null },
+    { name: FEATURE, kind: "branch" as const, upstream: null, base: { state: "merged" as const } },
+  ],
+}
+const MAIN_LABEL = `[title="main\n1 ahead of, 1 behind ${UPSTREAM.name}"]`
+const FEATURE_LABEL = `[title="${FEATURE}\nMerged into ${UPSTREAM.name}"]`
 const COMMAND = { stdout: "", stderr: "", truncated: false }
 const CONFLICT = 409
 const GRAPH: GitGraph = {
@@ -58,7 +67,7 @@ const SHALLOW_NOTICE = "History is shallow: older commits were not cloned"
 
 async function mount(children = WORKTREE_FILES, graph: GitGraph | ((query: GraphQuery) => GitGraph) = GRAPH, detail: CommitDetail = DETAIL) {
   const client = {
-    refs: async () => ({ branches: [], remotes: [], tags: [], current: "main", upstream: UPSTREAM, remote_names: ["origin"] }),
+    refs: async () => ({ branches: [], remotes: [], tags: [], current: "main", upstream: UPSTREAM, remote_names: ["origin"], branch_states: BRANCH_STATES }),
     graph: mock(async (query: GraphQuery) => typeof graph === "function" ? graph(query) : graph),
     fetchRemote: mock(async (_request?: FetchRequest) => COMMAND),
     commitDetail: mock(async (_id: string) => detail),
@@ -81,12 +90,19 @@ test("rows show the outgoing and incoming changes, each commit's lanes, summary,
   expect(rows().map(element => element.getAttribute("aria-label"))).toEqual(["Outgoing Changes", MERGE, "Incoming Changes (origin/main)", "feature work"])
   const merge = row(MERGE)
   expect(merge.textContent).toContain("Ada")
-  expect(merge.querySelector('[title="main"]')).not.toBeNull()
+  expect(merge.querySelector(MAIN_LABEL)!.textContent).toBe("main↑1↓1")
   expect(merge.textContent).toContain("+2")
   expect(merge.querySelectorAll("svg path").length).toBeGreaterThan(0)
   expect(row("Outgoing Changes").getAttribute("aria-expanded")).toBe("false")
   expect(document.body.textContent).not.toContain(SHALLOW_NOTICE)
   expect(merge.querySelector("path[stroke-dasharray]")).toBeNull()
+})
+
+test("a branch the default branch has every commit of reads as merged into it", async () => {
+  await mount()
+
+  const label = row("feature work").querySelector(FEATURE_LABEL)!
+  expect(label.querySelector('[aria-label="Merged"]')).not.toBeNull()
 })
 
 test("a shallow history ends in a dashed lane and a notice that fetches more of it, or all of it", async () => {
@@ -204,7 +220,7 @@ test("the +N chip lists every ref on the commit, and a tag's Delete Tag deletes 
 
 test("the checked-out branch can be neither checked out nor deleted from its ref menu", async () => {
   await mount()
-  await act(async () => { row(MERGE).querySelector('[title="main"]')!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })) })
+  await act(async () => { row(MERGE).querySelector(MAIN_LABEL)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })) })
   await act(async () => menuItem("main").click())
 
   expect(menuItem("Checkout").hasAttribute("data-disabled")).toBe(true)
@@ -213,7 +229,7 @@ test("the checked-out branch can be neither checked out nor deleted from its ref
 
 test("deleting a branch with unmerged commits asks again before forcing it", async () => {
   const { client } = await mount()
-  await act(async () => { row("feature work").querySelector(`[title="${FEATURE}"]`)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })) })
+  await act(async () => { row("feature work").querySelector(FEATURE_LABEL)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })) })
   expect(document.querySelector('[role="menu"]')!.textContent).toContain(FEATURE)
 
   await act(async () => menuItem("Delete Branch…").click())

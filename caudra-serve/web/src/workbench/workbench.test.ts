@@ -29,6 +29,11 @@ describe("workbench wire contracts", () => {
     expect(statusSchema.parse({ ...status, remote }).remote).toEqual(remote)
     expect(statusSchema.safeParse({ ...status, remote: { host: "forge.example.test" } }).success).toBe(false)
   })
+  test("branch states are absent on older nodes", async () => {
+    const golden = await Bun.file(new URL("./fixtures/golden.json", import.meta.url)).json()
+    const { branch_states: _, ...older } = golden.refs
+    expect(refsSchema.parse(older).branch_states).toEqual({ default: null, branches: [] })
+  })
   test("accepts the Rust golden fixture without dropping fields", async () => {
     const golden: unknown = await Bun.file(new URL("./fixtures/golden.json", import.meta.url)).json()
     expect(golden).toEqual(fixtureSchema.parse(golden))

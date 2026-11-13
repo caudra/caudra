@@ -1,4 +1,4 @@
-import type { GitGraph } from "../../schema"
+import type { GitGraph, GitRefs } from "../../schema"
 
 export type Ref = GitGraph["commits"][number]["refs"][number]
 
@@ -19,9 +19,69 @@ export function relativeTime(seconds: number, now = Date.now()): string {
   return relative.format(-Math.trunc(elapsed / size), unit)
 }
 
-/** The ref a row's badge names, and the rest, which a "+N" badge counts. A
- * detached `HEAD` gets no badge of its own. */
-export function badgeRefs(refs: readonly Ref[]): { shown: Ref | null; hidden: Ref[] } {
-  const named = refs.filter(ref => ref.kind !== "head" || ref.name !== "HEAD")
-  return { shown: named[0] ?? null, hidden: named.slice(1) }
+/** Mirrors `MAX_DIVERGENCE` in `caudra-files/src/scm/repo.rs`: a count past it stopped there. */
+export const MAX_DIVERGENCE = 1000
+const DETACHED_HEAD = "HEAD"
+
+export type BranchState = GitRefs["branch_states"]["branches"][number]
+export type BaseState = NonNullable<BranchState["base"]>
+
+/** What the labels of a commit's refs read from the repository's refs. */
+export type RefStates = { current: string | null; defaultBranch: string | null; branches: ReadonlyMap<string, BranchState> }
+
+export const NO_REF_STATES: RefStates = { current: null, defaultBranch: null, branches: new Map() }
+
+export function refStates(refs: Pick<GitRefs, "current" | "branch_states"> | null): RefStates {
+  if (!refs) return NO_REF_STATES
+  const { default: defaultBranch, branches } = refs.branch_states
+  return { current: refs.current, defaultBranch: defaultBranch?.name ?? null, branches: new Map(branches.map(state => [state.name, state])) }
+}
+
+/** One badge: a ref, the upstream on the same commit that it stands for
+ * too, and how the branch stands against its upstream and the default branch. */
+export type Label = { ref: Ref; twin: Ref | null; upstream: BranchState["upstream"]; base: BaseState | null }
+
+/** The badges of a commit's refs, the checked-out branch first, then the
+ * branch it tracks, then branches, remote branches and tags. A branch and
+ * its upstream on the same commit share one badge, and a detached `HEAD`
+ * gets none of its own. */
+export function refLabels(refs: readonly Ref[], states: RefStates): Label[] {
+  const named = refs.filter(ref => ref.kind !== "head" || ref.name !== DETACHED_HEAD)
+  const remotes = new Map(named.filter(ref => ref.kind === "remote").map(ref => [ref.name, ref]))
+  const twinOf = (ref: Ref) => {
+    const upstream = ref.kind === "remote" || ref.kind === "tag" ? undefined : states.branches.get(ref.name)?.upstream?.name
+    return upstream === undefined ? null : remotes.get(upstream) ?? null
+  }
+  const twins = new Set(named.flatMap(ref => twinOf(ref)?.name ?? []))
+  const tracked = states.current === null ? undefined : states.branches.get(states.current)?.upstream?.name
+  const rank = ({ ref }: Label) => ref.kind === "head" ? 0 : ref.name === tracked ? 1 : ref.kind === "branch" ? 2 : ref.kind === "remote" ? 3 : 4
+  return named
+    .filter(ref => ref.kind !== "remote" || !twins.has(ref.name))
+    .map(ref => {
+      const state = ref.kind === "tag" ? undefined : states.branches.get(ref.name)
+      return { ref, twin: twinOf(ref), upstream: state?.upstream ?? null, base: state?.base ?? null }
+    })
+    .sort((a, b) => rank(a) - rank(b))
+}
+
+/** A count of commits, which says where it stopped. */
+export function commitCount(count: number): string {
+  return count > MAX_DIVERGENCE ? `${MAX_DIVERGENCE}+` : String(count)
+}
+
+/** How a branch stands against the default branch, in words. */
+export function baseText(base: BaseState, defaultBranch: string): string {
+  switch (base.state) {
+    case "merged": return `Merged into ${defaultBranch}`
+    case "unmerged": return `${commitCount(base.ahead)} ahead of ${defaultBranch}`
+    case "orphaned": return `No common history with ${defaultBranch}`
+  }
+}
+
+/** A label's tooltip: its refs, then how it stands against its upstream and the default branch. */
+export function labelTitle({ ref, twin, upstream, base }: Label, defaultBranch: string | null): string {
+  const lines = [twin ? `${ref.name} and ${twin.name}` : ref.name]
+  if (upstream && (upstream.ahead || upstream.behind)) lines.push(`${commitCount(upstream.ahead)} ahead of, ${commitCount(upstream.behind)} behind ${upstream.name}`)
+  if (base && defaultBranch) lines.push(baseText(base, defaultBranch))
+  return lines.join("\n")
 }

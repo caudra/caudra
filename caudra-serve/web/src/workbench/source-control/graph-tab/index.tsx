@@ -25,6 +25,7 @@ import { Action, GitOutputPanel } from "../parts"
 import { remoteActions, useGitRunner, useRefs } from "../use-git"
 import { useInWorktree } from "../working-tree"
 import { changesetOf, commitActions, fileCommands } from "../graph/actions"
+import { refStates } from "../graph/format"
 import { ROW_HEIGHT } from "../graph/lanes"
 import { ShallowNotice } from "../graph/row"
 import { AUTO_SOURCE, SourceMenu, sourceLabel } from "../graph/source-menu"
@@ -54,6 +55,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const smallScreen = useSmallScreen()
   const git = useGitRunner(hosted)
   const refs = useRefs(client, workbench.batch, git.generation)
+  const states = useMemo(() => refStates(refs), [refs])
   const [query, setQuery] = useState<GraphQuery>(AUTO_SOURCE)
   const graph = useGraph(client, query, `${workbench.batch.moved}:${git.generation}`)
   const graphs = useMemo(() => graph.items.map(itemGraph), [graph.items])
@@ -169,7 +171,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
       <ResizablePanel id="commits" minSize="160px" className="flex min-h-0 min-w-0 flex-col">
         <CommitTable label="Commits" items={graph.items} graphs={graphs} graphWidth={graphWidth} columns={columns} setColumns={setColumns}
           selected={selected} select={index => select(index)} activate={activate} search={search} matches={matchSet}
-          markerLabel={markerLabel} actions={commit => commitActions(commit, client, git, setDialog, { view: intent => view(commit.id, intent) })} scroll={scroll} virtualizer={virtualizer}
+          markerLabel={markerLabel} actions={commit => commitActions(commit, client, git, setDialog, { view: intent => view(commit.id, intent) })} states={states} scroll={scroll} virtualizer={virtualizer}
           rowId={index => `${rowPrefix}-${index}`} status={status}
           footer={graph.shallow && graph.next === null && <ShallowNotice actions={actions} busy={busy} />} />
       </ResizablePanel>

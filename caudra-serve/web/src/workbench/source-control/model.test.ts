@@ -13,7 +13,7 @@ const STATUS: GitStatus = {
   truncated: false,
 }
 const UPSTREAM = { name: "origin/main", tip: "b", ahead: 0, behind: 0, merge_base: "b" }
-const REFS: GitRefs = { branches: [], remotes: [], tags: [], current: "main", upstream: UPSTREAM, remote_names: ["origin"] }
+const REFS: GitRefs = { branches: [], remotes: [], tags: [], current: "main", upstream: UPSTREAM, remote_names: ["origin"], branch_states: { default: null, branches: [] } }
 const MESSAGE = "fix: things"
 
 test("untracked files list among the changes", () => {

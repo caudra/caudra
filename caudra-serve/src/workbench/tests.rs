@@ -19,8 +19,8 @@ use caudra_files::scm::ops::{
     UNCOMMITTED_BEFORE, UNMERGED, UNRESOLVED, Undone,
 };
 use caudra_files::scm::repo::{
-    Commit, GraphPage, HistoryCommit, HistoryPage, LineStats, Ref, RefKind, RefTarget, Refs, Stash,
-    Upstream,
+    BaseState, BranchState, BranchStates, Commit, Divergence, GraphPage, HistoryCommit,
+    HistoryPage, LineStats, Ref, RefKind, RefTarget, Refs, Stash, Upstream,
 };
 use futures_util::{SinkExt, StreamExt};
 use http::header::{
@@ -2496,7 +2496,11 @@ fn write_and_check_web_contract_fixture(_: ()) {
             ], max_lanes: 1 },
             upstream: Some(upstream.clone()),
         },
-        "refs": RefsReply { refs: Refs { branches: vec![RefTarget { name: MAIN.to_owned(), target: commit.id.clone() }], remotes: vec![RefTarget { name: ORIGIN_MAIN.to_owned(), target: "b".repeat(40) }], tags: vec![], current: Some(MAIN.to_owned()) }, upstream: Some(upstream), remote_names: vec![ORIGIN.to_owned()] },
+        "refs": RefsReply { refs: Refs { branches: vec![RefTarget { name: MAIN.to_owned(), target: commit.id.clone() }], remotes: vec![RefTarget { name: ORIGIN_MAIN.to_owned(), target: "b".repeat(40) }], tags: vec![], current: Some(MAIN.to_owned()) }, upstream: Some(upstream), remote_names: vec![ORIGIN.to_owned()], branch_states: BranchStates { default: Some(RefTarget { name: ORIGIN_MAIN.to_owned(), target: "b".repeat(40) }), branches: vec![
+            BranchState { name: MAIN.to_owned(), kind: RefKind::Branch, upstream: Some(Divergence { name: ORIGIN_MAIN.to_owned(), ahead: 1, behind: 0 }), base: None },
+            BranchState { name: FEATURE.to_owned(), kind: RefKind::Branch, upstream: None, base: Some(BaseState::Unmerged { ahead: 2 }) },
+            BranchState { name: format!("{ORIGIN}/{FEATURE}"), kind: RefKind::Remote, upstream: None, base: Some(BaseState::Merged) },
+        ] } },
         "commit": CommitDetail { commit: commit.clone(), refs: vec![Ref { kind: RefKind::Head, name: MAIN.to_owned() }], files: vec![CommitFile { path: FILE.to_owned(), from: None, status: "A".to_owned(), stats: Some(LineStats { additions: 1, deletions: 0 }) }, CommitFile { path: "image.png".to_owned(), from: None, status: "M".to_owned(), stats: None }, CommitFile { path: RENAMED.to_owned(), from: Some(UNTRACKED.to_owned()), status: "R".to_owned(), stats: Some(LineStats { additions: 0, deletions: 0 }) }], truncated: false, web_url: Some(format!("{HOSTED_COMMITS}{}", "a".repeat(40))), boundary: true },
         "range": RangeReply { files: vec![CommitFile { path: RENAMED.to_owned(), from: Some(FILE.to_owned()), status: "R".to_owned(), stats: Some(LineStats { additions: 1, deletions: 1 }) }], truncated: true },
         "stashes": StashesReply { stashes: vec![Stash { index: 0, id: "c".repeat(40), message: STASH_MESSAGE.to_owned(), branch: None, committed: 1 }] },
