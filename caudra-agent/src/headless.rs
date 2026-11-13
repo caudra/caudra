@@ -2834,6 +2834,24 @@ impl PickHold {
     }
 }
 
+/// Spawns `future` on an executor of its own, whose thread runs nothing else until the future
+/// ends or its task is dropped. A [`PickHold`] blocks the thread polling the loop it holds, so
+/// a loop a test may hold runs there, never stalling the global executor its session's other
+/// tasks and links run on.
+#[cfg(debug_assertions)]
+fn spawn_apart<T: Send + 'static>(
+    future: Pin<Box<dyn Future<Output = T> + Send + 'static>>,
+) -> smol::Task<T> {
+    let executor = smol::Executor::new();
+    let (running, ended) = flume::bounded::<()>(1);
+    let task = executor.spawn(async move {
+        let _running = running;
+        future.await
+    });
+    std::thread::spawn(move || smol::block_on(executor.run(ended.recv_async())));
+    task
+}
+
 /// Tells a test when the loop next finds nothing to take up and waits for its next input, so the
 /// test reads what the loop settled before that wait.
 #[cfg(test)]
@@ -4280,6 +4298,14 @@ enum TransitionRequest {
     Apply {
         transition: Transition,
         reply: ControlReply<TransitionReceipt>,
+    },
+    /// A profile switch whose boundary the asker opened and was answered already, as a client
+    /// that runs the session's transitions itself opens it, so the switch never waits for the
+    /// run the boundary ends.
+    Profile {
+        boundary: u64,
+        name: String,
+        profile: Option<Arc<SystemPromptProfile>>,
     },
     /// What a client that runs the session's transitions itself hands over, as
     /// [`SessionSwaps::send`] maps it.

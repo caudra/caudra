@@ -51,7 +51,7 @@ use super::{
 #[cfg(test)]
 use super::{ForwardHold, IdleWatch};
 #[cfg(debug_assertions)]
-use super::{PickHold, Refusable, refused};
+use super::{PickHold, Refusable, refused, spawn_apart};
 use crate::agent::aside::{AsideSource, SessionAsides};
 use crate::agent::change_recording::RecorderSlot;
 use crate::agent::task_runner::{
@@ -71,12 +71,12 @@ use crate::memory::compactor::Ledger;
 use crate::native::TabReportChannels;
 use crate::peers::{PeerDescriptor, PeerSession, WORK_POLL};
 use crate::permissions::PermissionManager;
-use crate::prompt::profile::BUILTIN_PROFILE_NAME;
+use crate::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
 use crate::restart::{self, HeldNotice, Interruption, RestoredInterruption, RestoredWork};
 use crate::secrets::SecretVaults;
 use crate::session::changes::{ChangeStores, SessionChanges};
 use crate::session::control::{
-    CancelTarget, ControlError, QueueRemoval, RemoteDirectoryChange, Transition,
+    CancelTarget, ControlError, QueueRemoval, RemoteDirectoryChange, Transition, TransitionReceipt,
     UnsupportedControl, WorkspaceRebindTarget,
 };
 use crate::session::peer_steward::{PeerRegistrar, PeerSlot};
@@ -235,6 +235,29 @@ fn restart_host(
     )
 }
 
+/// Saves `name` as the session's profile and takes `profile` up at `boundary`. The boundary
+/// is open already and its asker follows it, so a record that kept the old profile is reported
+/// under the boundary rather than refusing the switch.
+async fn switch_profile(
+    live: &mut LiveSession<'_>,
+    store: &Mutex<Option<SessionStore>>,
+    boundary: u64,
+    name: &str,
+    profile: Option<Arc<SystemPromptProfile>>,
+) -> TransitionReceipt {
+    let saved = match &mut *store.lock().await {
+        Some(store) => store
+            .save_profile(name)
+            .await
+            .map_err(|error| format!("{PERSIST_FAILED}: {error}")),
+        None => Err(SESSION_DATABASE_UNAVAILABLE.to_owned()),
+    };
+    if let Err(message) = saved {
+        let _ = EventSender::new(live.errors.clone(), boundary).send(AgentEvent::Error { message });
+    }
+    live.apply(boundary, Swap::Profile(profile)).await
+}
+
 fn task_restarter(
     background: &BackgroundTasks,
     host: WorkflowHostContext,
@@ -335,6 +358,8 @@ pub(super) async fn spawn_prepared_session(
     let goal = store.goal.clone();
     let goal_deferral = Arc::new(GoalDeferral::default());
     let host_goal_deferral = Arc::clone(&goal_deferral);
+    #[cfg(debug_assertions)]
+    let picks_held = params.tab.pick_hold.is_some();
     #[cfg(debug_assertions)]
     let pick_hold = params.tab.pick_hold.clone().unwrap_or_default();
     #[cfg(test)]
@@ -941,7 +966,7 @@ pub(super) async fn spawn_prepared_session(
     {
         check.spawn();
     }
-    let task = smol::spawn({
+    let looping = {
         let mode_route = Arc::clone(&mode_route);
         let queue_tx = session_queue.sender().clone();
         let session_queue = session_queue.clone();
@@ -1215,7 +1240,15 @@ pub(super) async fn spawn_prepared_session(
             .run(event_forwarder, host_relay)
             .await;
         }
-    });
+    };
+    #[cfg(debug_assertions)]
+    let task = if picks_held {
+        spawn_apart(Box::pin(looping))
+    } else {
+        smol::spawn(looping)
+    };
+    #[cfg(not(debug_assertions))]
+    let task = smol::spawn(looping);
 
     Ok(InteractiveHandle {
         event_rx,
@@ -2928,6 +2961,14 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 return Cut::NextTurn;
             }
             TransitionRequest::Apply { transition, reply } => (transition, reply),
+            TransitionRequest::Profile {
+                boundary,
+                name,
+                profile,
+            } => {
+                switch_profile(&mut live, store, boundary, &name, profile).await;
+                return Cut::NextTurn;
+            }
             TransitionRequest::Swap(swap) => {
                 Box::pin(live.take_up(*swap)).await;
                 swap_ledger.took_up();
@@ -2982,19 +3023,11 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 reply.send(receipt);
             }
             Transition::Profile { name, profile } => {
-                let saved = match &mut *store.lock().await {
-                    Some(store) => store.save_profile(&name).await.map_err(|error| {
-                        ControlError::Failed(format!("{PERSIST_FAILED}: {error}"))
-                    }),
-                    None => Err(ControlError::Failed(
-                        SESSION_DATABASE_UNAVAILABLE.to_owned(),
-                    )),
-                };
-                let receipt = match saved {
-                    Ok(()) => Ok(live.transition(Swap::Profile(profile)).await),
-                    Err(error) => Err(error),
-                };
-                reply.send(receipt);
+                let boundary = live.cancels.open_boundary();
+                reply.send(Ok(switch_profile(
+                    &mut live, store, boundary, &name, profile,
+                )
+                .await));
             }
             Transition::Rebind(target) => {
                 let (previous, change) = match *target {
@@ -3901,12 +3934,13 @@ mod tests {
         enable, ended_events, enforce_test_permission, eof, finished, fired_on, firing, fork_now,
         goal_met, group_member, hand_over, hand_settings, hold_requests, kicks_off,
         last_request_texts, logged_goals, mentions, message_body, next_selection, notice,
-        pending_permission, permission_manager, picked, picked_selection, plan_ready, prompt,
-        queue_request, run_ended, run_turn, select_plan, sender, server_config, server_name,
-        session_id, set_goal, shutdown_interactive, state_changes, status_after_shutdown, store_in,
-        stored_as, stored_reopening, stored_selection, submit_interrupt, tab_session, text_answer,
-        told, tool_done, transition, trust_and_start, turn_events, turn_run_id, unoffered_call,
-        user_texts, vacate_async, wait_for_run, wait_for_turn, within,
+        pending_permission, permission_manager, picked, picked_selection, plan_ready,
+        profile_taken_up, prompt, queue_request, run_ended, run_turn, select_plan, sender,
+        server_config, server_name, session_id, set_goal, shutdown_interactive, state_changes,
+        status_after_shutdown, store_in, stored_as, stored_reopening, stored_selection,
+        submit_interrupt, tab_session, text_answer, told, tool_done, transition, trust_and_start,
+        turn_events, turn_run_id, unoffered_call, user_texts, vacate_async, wait_for_run,
+        wait_for_turn, within,
     };
     use crate::headless::{SessionStore, SubmissionRefusal, Submitting, stored_mode};
     use crate::mcp::start_with_config;
@@ -12315,15 +12349,7 @@ mod tests {
                 mcp: None,
             });
 
-            transition(
-                &handle,
-                Transition::Profile {
-                    name: BUILTIN_PROFILE_NAME.into(),
-                    profile: None,
-                },
-            )
-            .await
-            .unwrap();
+            profile_taken_up(&handle, BUILTIN_PROFILE_NAME).await;
             let started = handle.workflow();
             let read = handle.resources.load().workflow.clone();
             shutdown_interactive(handle).await;

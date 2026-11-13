@@ -54,6 +54,7 @@ use crate::context::ContextStore;
 use crate::learning::LearnerHandle;
 use crate::native::TabReportChannels;
 use crate::permissions::{PERMISSION_NOT_SAVED, PermissionAnswer, PermissionManager};
+use crate::prompt::profile::SystemPromptProfile;
 use crate::restart::{HeldNotice, RestoredInterruption};
 #[cfg(debug_assertions)]
 use crate::session::BtwPrompt;
@@ -71,8 +72,8 @@ use crate::session::control::{
     QueuedMessage, RemoteDirectoryChange, RestoreOutcome, RunControl, SessionCommand,
     SessionControl, SessionModel, SessionRequest, TASK_UNAVAILABLE, TaskControl, TaskFuture,
     TaskGuideReceipt, TaskGuideState, TaskOperation, TaskSwitched, TaskTarget, Transition,
-    UnsupportedControl, VacateHook, VacateRequest, WorkflowControl, WorkflowFuture,
-    WorkspaceRebindTarget,
+    TransitionReceipt, UnsupportedControl, VacateHook, VacateRequest, WorkflowControl,
+    WorkflowFuture, WorkspaceRebindTarget,
 };
 use crate::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use crate::session::peer_steward::PeerSlot;
@@ -330,6 +331,28 @@ impl TaskControl for InteractiveHandle {
 }
 
 impl InteractiveHandle {
+    /// Opens the switch's boundary at once, as a tab running the session in process does, and
+    /// leaves the loop to take `profile` up before its next run. Asking the loop instead would
+    /// keep the asker waiting for the run the boundary ends, and for a pick it holds.
+    fn switch_profile(
+        &self,
+        name: String,
+        profile: Option<Arc<SystemPromptProfile>>,
+    ) -> Result<TransitionReceipt, ControlError> {
+        let boundary = self.cancels.open_boundary();
+        self.transition_tx
+            .send(TransitionRequest::Profile {
+                boundary,
+                name,
+                profile,
+            })
+            .map_err(|_| ControlError::Closed)?;
+        Ok(TransitionReceipt {
+            boundary_run_id: boundary,
+            rewrite_generation: self.events.snapshot().history_revision,
+        })
+    }
+
     /// Stops the command behind the gate [`TaskControl::task_control`] puts a kill behind.
     fn shell_stop(&self, execution_id: String) -> Boxed<Result<(), ControlError>> {
         let Some(tasks) = self.background.clone() else {
@@ -482,6 +505,8 @@ impl InteractiveHandle {
                     && self.answers.has_pending()
                 {
                     reply.send(Err(ControlError::Failed(QUESTION_WAITING.into())));
+                } else if let Transition::Profile { name, profile } = transition {
+                    reply.send(self.switch_profile(name, profile));
                 } else if let Err(SendError(request)) = self
                     .transition_tx
                     .send(TransitionRequest::Apply { transition, reply })
@@ -2521,8 +2546,8 @@ mod tests {
         defer_goal_check_past_an_empty_pick, enable, ended_events, eof, fired_on, firing, fork_now,
         goal_met, group_member, hand_over, hand_settings, hold_requests, kicks_off,
         last_request_texts, logged_goals, mentions, message_body, next_selection,
-        permission_manager, picked_selection, plan_ready, prompt, queue_request, run_ended,
-        run_turn, select_plan, server_config, server_name, session_id, set_goal,
+        permission_manager, picked_selection, plan_ready, profile_taken_up, prompt, queue_request,
+        run_ended, run_turn, select_plan, server_config, server_name, session_id, set_goal,
         shutdown_interactive, state_changes, status_after_shutdown, stored_as, stored_selection,
         submit_interrupt, tab_session, text_answer, told, tool_done, transition, trust_and_start,
         turn_events, turn_run_id, unoffered_call, vacate_async, wait_for_run, wait_for_turn,
@@ -7129,15 +7154,7 @@ mod tests {
                         prompt_profiles: Arc::new(PromptProfileCatalog::default()),
                         mcp: None,
                     });
-                    transition(
-                        &handle,
-                        Transition::Profile {
-                            name: BUILTIN_PROFILE_NAME.into(),
-                            profile: None,
-                        },
-                    )
-                    .await
-                    .unwrap();
+                    profile_taken_up(&handle, BUILTIN_PROFILE_NAME).await;
                 }
                 WorkflowStartAt::HandedLocalSwap => {
                     hand_over(

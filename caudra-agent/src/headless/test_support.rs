@@ -1927,6 +1927,31 @@ pub(super) async fn hand_over(handle: &InteractiveHandle, swap: Swap) {
     .await;
 }
 
+pub(super) const PROFILE_TAKEN: &str =
+    "a profile switch answers once its boundary is open, and the loop takes it up next";
+
+/// Switches the session's profile as a client asks it, and waits for the loop to take up the
+/// boundary the switch opened.
+pub(super) async fn profile_taken_up(handle: &InteractiveHandle, name: &str) {
+    let watcher = handle.events.subscribe();
+    transition(
+        handle,
+        Transition::Profile {
+            name: name.into(),
+            profile: None,
+        },
+    )
+    .await
+    .unwrap();
+    within(PROFILE_TAKEN, async {
+        while !matches!(
+            watcher.recv_event_async().await.unwrap(),
+            SessionEvent::Boundary(_)
+        ) {}
+    })
+    .await;
+}
+
 pub(super) const GROUP_WORK_TAKEN: &str = "a session in a consumer group must take its work";
 
 pub(super) const CANCEL_PAUSES: &str =
