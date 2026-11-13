@@ -1,4 +1,4 @@
-import { CircleAlertIcon, EyeIcon, HandIcon, InfoIcon, MessageCircleQuestionIcon, SquareIcon } from "lucide-react"
+import { CheckIcon, CircleAlertIcon, EyeIcon, HandIcon, InfoIcon, MessageCircleQuestionIcon, SquareIcon } from "lucide-react"
 import { memo, useContext, useState } from "react"
 
 import { attend } from "@/chat/attention"
@@ -26,7 +26,7 @@ import { MediaRow } from "@/media/row"
 import { mediaKey } from "@/media/model"
 import { PromptAttribution } from "@/composer/prompt-actions"
 import { TaskLink } from "@/orchestration/task-link"
-import { copyText } from "@/lib/clipboard"
+import { useCopied } from "@/hooks/use-copied"
 import "@/chat/turn/turn.css"
 
 export const ANSWER_ASK = "Answer"
@@ -49,7 +49,8 @@ const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt
   const { sessionId } = useContext(ServicesContext)
   const transcript = useContext(TranscriptContext)
   const media = useTranscript((shown) => messageOf(shown, id)?.media)
-  const [copied, setCopied] = useState(false)
+  const copied = useCopied()
+  const what = prompt ? "Prompt" : "Response"
   return (
     <article
       className={prompt ? "chat-prompt" : "chat-reply"}
@@ -64,15 +65,11 @@ const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt
           size="xs"
           variant="ghost"
           className="text-muted-foreground pointer-coarse:min-h-11"
-          aria-label={`Copy ${prompt ? "prompt" : "response"}`}
-          onClick={() => {
-            void copyText(messageOf(transcript.get(), id)?.text ?? "").then(
-              () => setCopied(true),
-              () => setCopied(false)
-            )
-          }}
+          title={copied.said ?? undefined}
+          aria-label={copied.said ?? `Copy ${what.toLowerCase()}`}
+          onClick={() => void copied.copy(messageOf(transcript.get(), id)?.text ?? "", what, true)}
         >
-          {copied ? "Copied" : "Copy"}
+          {copied.said ? <><CheckIcon />Copied</> : "Copy"}
         </Button>
       </div>
     </article>

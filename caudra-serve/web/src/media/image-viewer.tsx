@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { CopyIcon, DownloadIcon, MinusIcon, PlusIcon, ScanIcon } from "lucide-react"
 
 import { useCoarsePointer } from "@/hooks/use-mobile"
+import { copiedImage } from "@/lib/clipboard"
 import { useSwipePager } from "@/lib/swipe-pager"
 import { downloadBlob, imageBlob, mediaError } from "./client"
 import { useMediaNode, useMediaWorktree } from "./context"
@@ -130,8 +131,9 @@ export default function ImageViewer({
                   "image/png"
                 )
               )
+              const { width, height } = canvas.current ?? { width: 0, height: 0 }
               void navigator.clipboard?.write([new ClipboardItem({ "image/png": png })]).then(
-                () => setCopyStatus("Copied"),
+                () => setCopyStatus(copiedImage(width, height)),
                 () => setCopyStatus("Copy unavailable. Use Download.")
               )
             }}

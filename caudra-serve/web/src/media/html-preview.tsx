@@ -1,5 +1,6 @@
 import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react"
 import {
+  CheckIcon,
   CodeIcon,
   ExternalLinkIcon,
   LinkIcon,
@@ -16,7 +17,7 @@ import { frameTicket, mediaError, mediaRequest } from "./client"
 import { previewLink, type HtmlMedia } from "./model"
 import { mediaUrl } from "./schema"
 import { frameHeight, frameTheme, FRAME_DEFAULT_HEIGHT } from "./frame-messages"
-import { copyText } from "@/lib/clipboard"
+import { useCopied } from "@/hooks/use-copied"
 
 const RESIZE_CORNER = 24
 
@@ -37,7 +38,7 @@ export default function HtmlPreview({ item, panel = false }: { item: HtmlMedia; 
   const [source, setSource] = useState<string | null>(null)
   const [sourceOpen, setSourceOpen] = useState(false)
   const [interacting, setInteracting] = useState(false)
-  const [copied, setCopied] = useState(false)
+  const copied = useCopied()
   const [fullscreen, setFullscreen] = useState(false)
   const hash = item.source.sha256
   const theme = () => frame.current?.contentWindow?.postMessage(frameTheme(), "*")
@@ -134,16 +135,11 @@ export default function HtmlPreview({ item, panel = false }: { item: HtmlMedia; 
         </button>
         <button
           className="media-action"
-          aria-label={copied ? "Preview link copied" : "Copy preview link"}
-          onClick={() => {
-            void copyText(new URL(previewLink(location.pathname, hash), location.origin).href)
-              .then(
-                () => setCopied(true),
-                () => setCopied(false)
-              )
-          }}
+          aria-label={copied.said ?? "Copy preview link"}
+          title={copied.said ?? undefined}
+          onClick={() => void copied.copy(new URL(previewLink(location.pathname, hash), location.origin).href, "Preview link")}
         >
-          <LinkIcon className="size-4" />
+          {copied.said ? <CheckIcon className="size-4" /> : <LinkIcon className="size-4" />}
         </button>
         <a
           className="media-action"

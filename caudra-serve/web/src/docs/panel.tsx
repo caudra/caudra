@@ -1,6 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { ArrowLeftIcon, ArrowRightIcon, LinkIcon, TableOfContentsIcon } from "lucide-react"
-import { toast } from "sonner"
 
 import { LocalImages, MarkdownDocument } from "@/chat/markdown"
 import { Button } from "@/components/ui/button"
@@ -9,7 +8,7 @@ import { DOCS_HOME, placeSearch, samePlace, sectionHeading, siteAddress, type Do
 import { docsApi, hitPlace, hitTitle, type DocsFound, type DocsHeading, type DocsPage } from "@/docs/api"
 import { DocsLinks, SEARCH_REQUESTED, takeSearchRequest } from "@/docs/links"
 import { useDocsNavigation } from "@/docs/navigation"
-import { copyText } from "@/lib/clipboard"
+import { copy } from "@/lib/clipboard"
 import { cn } from "@/lib/utils"
 import { usePanel } from "@/router"
 import { Snippet } from "@/sessions/session-list"
@@ -24,8 +23,7 @@ const IN_VIEW_OFFSET_PX = 24
 /** How long scrolling rests before the link names the section it reached,
  * since rewriting the link re-renders the whole workspace. */
 const LINK_AFTER_SCROLL_MS = 200
-const LINK_COPIED = "Docs link copied"
-const COPY_FAILED = "Could not copy the link"
+const DOCS_LINK = "Docs link"
 export const SIGN_IN = "Sign in to read the docs."
 export const NO_SECTIONS = "No section holds every word. Try fewer words."
 const LOADING = "Loading the docs…"
@@ -331,10 +329,7 @@ const DocsSection = memo(function DocsSection({ slug, heading, text }: { slug: s
 })
 
 function copyLink(place: DocsPlace) {
-  copyText(siteAddress(place)).then(
-    () => toast(LINK_COPIED),
-    (error: unknown) => toast.error(error instanceof Error ? error.message : COPY_FAILED)
-  )
+  copy(siteAddress(place), DOCS_LINK)
 }
 
 /** The page cut at each heading, so the reader can scroll to one. */

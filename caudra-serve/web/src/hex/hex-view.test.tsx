@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, expect, mock, spyOn, test } from "bun:test"
 import { act, StrictMode } from "react"
 import { createRoot, type Root } from "react-dom/client"
-import { COPIED, COPY_BASE64, COPY_HEX, COPY_TEXT, EMPTY_FILE, GO_TO_OFFSET, HEX_LABEL, HexView, type HexViewProps } from "./hex-view"
+import { copiedBytes, COPY_BASE64, COPY_HEX, COPY_TEXT, EMPTY_FILE, GO_TO_OFFSET, HEX_LABEL, HexView, type HexViewProps } from "./hex-view"
 import { CHUNK_SIZE, COPY_LIMIT, COPY_TOO_LARGE, INVALID_OFFSET, MISSING_VALUE } from "./model"
 import { BYTE_ORDER, INSPECTOR_LABEL } from "./inspector"
 import { bytesSource, type HexSource } from "./source"
@@ -154,7 +154,7 @@ test("copy buttons and Mod+C write the selected bytes", async () => {
     await view.click(view.cell(2), true)
     await view.click(view.button(COPY_HEX))
     expect(clipboard).toHaveBeenLastCalledWith("00 41 FF")
-    expect(view.container.textContent).toContain(COPIED)
+    expect(view.container.textContent).toContain(copiedBytes(3))
     await view.click(view.button(COPY_TEXT))
     expect(clipboard).toHaveBeenLastCalledWith(".A.")
     await view.click(view.button(COPY_BASE64))

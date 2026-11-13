@@ -10,7 +10,7 @@ import { CITE_FOLLOWUP, CITE_FOLLOWUP_REPLY, CITE_PROMPT, CITE_REPLY } from "./m
 const exec = promisify(execFile)
 const SAVE_MARGIN = { x: 135, y: 28 }
 const SELECTED = "Text selected in the built-in browser"
-const COPIED_TEXT = "Copied the text"
+const COPIED_TEXT = "Copied 12 characters"
 const WAITING = /, 2 attachments waiting$/
 
 const sessionOf = (url: string) => decodeURIComponent(new URL(url).pathname.split("/")[2] ?? "")

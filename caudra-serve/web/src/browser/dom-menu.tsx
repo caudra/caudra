@@ -1,21 +1,10 @@
 import { DropdownMenu } from "radix-ui"
-import { toast } from "sonner"
-import { copyText } from "@/lib/clipboard"
+import { copy } from "@/lib/clipboard"
 import type { FrameMenu } from "./dom-messages"
 import type { DomTarget } from "./schema"
 
 export const MENU_ITEM =
   "flex min-h-11 items-center rounded-sm px-3 text-sm outline-none focus:bg-accent data-disabled:opacity-40 sm:min-h-8"
-export const COPIED_LINK = "Copied the link"
-export const COPIED_TEXT = "Copied the text"
-export const COPY_FAILED = "Could not copy. The browser did not allow access to the clipboard."
-
-function copy(text: string, done: string) {
-  copyText(text).then(
-    () => toast.success(done),
-    () => toast.error(COPY_FAILED)
-  )
-}
 
 /** The DOM view's context menu, opened where the user right-clicked in the frame. */
 export function DomMenu({
@@ -33,8 +22,8 @@ export function DomMenu({
   const items = [
     quote && target && { label: "Add element to chat", run: () => grab(target) },
     quote && selection && { label: "Add selection to chat", run: () => quote(selection) },
-    link && { label: "Copy link address", run: () => copy(link, COPIED_LINK) },
-    text && { label: "Copy text", run: () => copy(text, COPIED_TEXT) }
+    link && { label: "Copy link address", run: () => copy(link, "Link") },
+    text && { label: "Copy text", run: () => copy(text, "Text", true) }
   ].filter((item) => !!item)
   if (!items.length) return null
   return (

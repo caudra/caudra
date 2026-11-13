@@ -1,10 +1,11 @@
+import { CheckIcon } from "lucide-react"
 import { memo, useContext, useEffect, useLayoutEffect, useMemo, useState, type CSSProperties } from "react"
 import type { ThemedTokenWithVariants } from "shiki"
 
 import { clipText } from "@/chat/budget"
 import { More } from "@/chat/show-more"
 import { Button } from "@/components/ui/button"
-import { copyText } from "@/lib/clipboard"
+import { useCopied } from "@/hooks/use-copied"
 import { FollowOutput } from "@/chat/follow-output"
 import { useHighlightNear } from "@/chat/highlight-near"
 import { Streaming } from "@/chat/streaming"
@@ -34,7 +35,7 @@ export const CodeBlock = memo(function CodeBlock({
 }) {
   const [pages, setPages] = useState(1)
   const [wrap, setWrap] = useState(false)
-  const [copied, setCopied] = useState(false)
+  const copied = useCopied()
   const streaming = useContext(Streaming)
   const follow = useContext(FollowOutput)
   const { ref, near } = useHighlightNear()
@@ -82,14 +83,11 @@ export const CodeBlock = memo(function CodeBlock({
         <Button
           variant="ghost"
           size="sm"
-          onClick={() => {
-            void copyText(text).then(
-              () => setCopied(true),
-              () => setCopied(false)
-            )
-          }}
+          title={copied.said ?? undefined}
+          aria-label={copied.said ?? undefined}
+          onClick={() => void copied.copy(text, "Code", true)}
         >
-          {copied ? "Copied" : "Copy"}
+          {copied.said ? <><CheckIcon />Copied</> : "Copy"}
         </Button>
       </div>
       <pre

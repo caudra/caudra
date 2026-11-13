@@ -67,6 +67,8 @@ test("a program names its tab, reports progress, copies, and rings a hidden tab"
 
   await run(page, `printf '\\033]52;c;%s\\007' "$(printf '${COPIED}' | base64)"`)
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(COPIED)
+  await expect(page.locator("[data-sonner-toast]").filter({ hasText: `The terminal copied ${COPIED.length} characters` })).toBeVisible()
+  await expect(page.locator("[data-sonner-toast]").filter({ hasText: COPIED })).toHaveCount(0)
 
   await run(page, "printf '\\033]9;4;0\\007'; sleep 2; printf '\\007'")
   await expect(page.getByTestId("terminal-progress")).toHaveCount(0)
