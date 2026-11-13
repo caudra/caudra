@@ -40,6 +40,8 @@ const ONE_IMAGE = attachmentText({ images: 1, documents: 0, commits: 0, mentions
 const EDGE_SLACK_PX = 1
 /** How far the lifted row's shadow reaches below it, which the tray keeps in view too. */
 const SHADOW_PX = 4
+/** A height near the top of a phone, above the queue sheet, where a tap lands on its overlay. */
+const OUTSIDE_SHEET_Y = 80
 
 /** Pastes the PNG `png` (base64) into `input` as a file named `name`. */
 async function paste(input: Locator, png: string, name: string) {
@@ -312,6 +314,27 @@ test("composer shares its server queue, favourites, file context and rewind acro
   await expect(secondRows).toHaveCount(3)
   await page.reload()
   await expect(page.getByTestId("send")).toHaveText(NEXT_LABEL)
+  if (phone) {
+    const sheet = page.getByRole("dialog", { name: /^Queue/ })
+    const openers = [
+      () => page.getByTestId("queue-summary").tap(),
+      async () => {
+        await input.fill("/queue")
+        await input.press("Escape")
+        await input.press("Enter")
+      },
+    ]
+    for (const open of openers) {
+      await input.focus()
+      await open()
+      await expect(sheet).toHaveAttribute("data-state", "open")
+      await expect(input).not.toBeFocused()
+      await page.touchscreen.tap(page.viewportSize()!.width / 2, OUTSIDE_SHEET_Y)
+      await expect(sheet).toHaveCount(0)
+      await expect(input).not.toBeFocused()
+      await expect(page.getByTestId("queue-summary")).toBeFocused()
+    }
+  }
   const rows = await trayRows(page, phone)
   await expect(rows).toHaveCount(3)
   await rows.first().getByRole("button", { name: ROW_MENU_LABEL, exact: true }).click()

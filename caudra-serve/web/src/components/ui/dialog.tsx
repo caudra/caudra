@@ -3,6 +3,7 @@ import { cn } from "cn"
 import { Dialog as DialogPrimitive } from "radix-ui"
 
 import { Button } from "@/components/ui/button"
+import { useEscapeFallback } from "@/components/ui/escape"
 import { XIcon } from "lucide-react"
 
 function Dialog({
@@ -49,10 +50,13 @@ function DialogContent({
   className,
   children,
   showCloseButton = true,
+  onEscapeKeyDown,
+  onKeyDown,
   ...props
 }: ComponentProps<typeof DialogPrimitive.Content> & {
   showCloseButton?: boolean
 }) {
+  const escape = useEscapeFallback(onEscapeKeyDown)
   return (
     <DialogPortal>
       <DialogOverlay />
@@ -63,8 +67,14 @@ function DialogContent({
           className
         )}
         {...props}
+        onEscapeKeyDown={escape.onEscapeKeyDown}
+        onKeyDown={(event) => {
+          onKeyDown?.(event)
+          escape.onKeyDown(event)
+        }}
       >
         {children}
+        <DialogPrimitive.Close ref={escape.close} hidden tabIndex={-1} />
         {showCloseButton && (
           <DialogPrimitive.Close data-slot="dialog-close" asChild>
             <Button

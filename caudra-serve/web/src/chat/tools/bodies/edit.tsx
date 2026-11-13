@@ -15,6 +15,7 @@ import { MediaRow } from "@/media/row"
 const MAX_DIFF_CHARS = 256 * 1024
 const LINE_KINDS: Record<string, string> = { "+": "added", "-": "removed", "@": "hunk" }
 const FILE_HEADERS = ["+++", "---"]
+const HUNK = "@@"
 export const PROPOSED = "Proposed"
 export const NOT_APPLIED = PROBLEM_LABELS.notApplied.state
 export const NOTHING_WRITTEN = "Nothing was written."
@@ -25,16 +26,19 @@ interface FileEdit {
   before?: string
   after?: string
   patch?: string
-  additions: number
-  deletions: number
+  /** Unknown for a diff whose summary is not a patch. */
+  additions?: number
+  deletions?: number
   truncated?: boolean
 }
 
-/** How many lines a unified patch adds and removes. */
+/** How many lines a unified patch adds and removes, and nothing for a summary with no hunk to count. */
 function counted(patch: string): Pick<FileEdit, "additions" | "deletions"> {
+  const lines = patch.split("\n")
+  if (!lines.some((line) => line.startsWith(HUNK))) return {}
   let additions = 0
   let deletions = 0
-  for (const line of patch.split("\n")) {
+  for (const line of lines) {
     if (FILE_HEADERS.some((header) => line.startsWith(header))) continue
     if (line[0] === "+") additions++
     else if (line[0] === "-") deletions++
@@ -93,8 +97,8 @@ function FileChange({ edit }: { edit: FileEdit }) {
     <section className="tool-change" data-state={landed ? "applied" : "proposed"}>
       <p className="tool-change-roster">
         <FileLink path={named.current} />
-        <span className="text-emerald-700 dark:text-emerald-300">+{edit.additions}</span>
-        <span className="text-red-700 dark:text-red-300">−{edit.deletions}</span>
+        {edit.additions !== undefined && <span className="text-emerald-700 dark:text-emerald-300">+{edit.additions}</span>}
+        {edit.deletions !== undefined && <span className="text-red-700 dark:text-red-300">−{edit.deletions}</span>}
         {edit.truncated && <span>Partial patch</span>}
         {!landed && <span className="tool-change-state">{notApplied ? NOT_APPLIED : PROPOSED}</span>}
       </p>

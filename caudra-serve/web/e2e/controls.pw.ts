@@ -7,7 +7,7 @@ import { promisify } from "node:util"
 import { loggedEffects } from "./actions"
 import { AFTER_COMPACT_PROMPT, AFTER_COMPACT_REPLY, CANCEL_PROMPT, CANCEL_STATUS, UNSCRIPTED_REPLY } from "./model"
 import { dragRow, shownOnTop, trayRows } from "./queue"
-import { lastTurnMenu, textsInOrder } from "./timeline"
+import { lastTurnMenu, shoot, textsInOrder } from "./timeline"
 import {
   AUTOMATION_FEATURE,
   AUTOPILOT_FEATURE,
@@ -27,6 +27,7 @@ import {
   WORKFLOW_FEATURE,
 } from "../src/acp/controls"
 import { MENU_LABELS, NEXT_LABEL } from "../src/composer/send-keys"
+import { DENSITY_GROUP, DENSITY_LABELS, DENSITY_NOTES } from "../src/chat/density"
 
 const NOT_OFFERED = [
   WORKFLOW_FEATURE,
@@ -35,6 +36,7 @@ const NOT_OFFERED = [
 const COMPACTED = "Context compacted"
 const STOPPED = "Stopped."
 const BEHIND_COMPACT = "Wait behind the compact."
+const SHOTS = "p7-density"
 const QUEUE_ORDER = ["_caudra/queue/place", "_caudra/queue/move"]
 const exec = promisify(execFile)
 
@@ -65,6 +67,7 @@ function recordAnswers(page: Page): Answered[] {
 async function holdRun(page: Page, prompt: string, runs: number) {
   const input = page.getByTestId("prompt")
   await input.fill(prompt)
+  await expect(page.getByTestId("send")).toBeEnabled()
   await input.press("Enter")
   await expect(page.getByText(CANCEL_STATUS, { exact: true })).toHaveCount(runs)
   await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "true")
@@ -114,6 +117,18 @@ test("a server session offers only its own controls, fences Stop to the seen run
     await page.getByTestId("open-controls").click()
     await expect(page.getByRole("button", { name: "Engage autopilot", exact: true })).toBeVisible()
     await expect(page.getByLabel("Goal condition")).toBeVisible()
+    const density = page.getByRole("radiogroup", { name: DENSITY_GROUP })
+    const timeline = page.getByTestId("timeline")
+    await expect(density.getByRole("radio", { name: DENSITY_LABELS.auto })).toBeChecked()
+    await density.getByRole("radio", { name: DENSITY_LABELS.compact }).click()
+    await expect(timeline).toHaveAttribute("data-density", "compact")
+    await expect(page.getByText(DENSITY_NOTES.compact, { exact: true })).toBeVisible()
+    await shoot(page, info, SHOTS, "02-density", page.getByTestId("controls-panel"))
+    await page.reload()
+    await expect(timeline).toHaveAttribute("data-density", "compact")
+    await page.getByTestId("open-controls").click()
+    await density.getByRole("radio", { name: DENSITY_LABELS.auto }).click()
+    await expect(timeline).toHaveAttribute("data-density", "auto")
     const closeControls = page.getByRole("button", { name: "Close session controls", exact: true })
     await closeControls.click()
     const controls = page.getByTestId("controls-panel")

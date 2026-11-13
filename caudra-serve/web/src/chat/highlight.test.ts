@@ -1,4 +1,4 @@
-import { describe, expect, spyOn, test } from "bun:test"
+import { beforeAll, describe, expect, spyOn, test } from "bun:test"
 import { createHighlighterCore } from "shiki/core"
 import { createJavaScriptRegexEngine } from "shiki/engine/javascript"
 import { bundledLanguages, type BundledLanguage } from "shiki/langs"
@@ -13,13 +13,32 @@ const SOURCES: [BundledLanguage, string][] = [
   ["shellscript", "cat <<EOF\nhello\nEOF\necho done\n"],
   ["json", '{\n  "ok": true,\n  "number": 42\n}'],
 ]
+const CUDA_SOURCE = "__global__ void k() {}"
+/** Compiling took about 1 s unloaded and up to 11 s under three busy loops per core: three times that. */
+const GRAMMAR_COMPILE_TIMEOUT_MS = 30_000
+const PREFIX_LINES = 1000
+/** Whole-block highlighting tokenizes every line once per theme. */
+const THEME_COUNT = 2
 const reference = createHighlighterCore({
   engine: createJavaScriptRegexEngine(),
   langs: SOURCES.map(([lang]) => bundledLanguages[lang]()),
   themes: [import("shiki/themes/github-light.mjs"), import("shiki/themes/github-dark.mjs")]
 })
 
+/** Compiles `lang`'s grammar ahead of the tests, so they time tokenizing alone. */
+async function compile(lang: string, text: string) {
+  await (await incrementalHighlight(lang)).append(text)
+}
+
 describe("incremental highlighting", () => {
+  beforeAll(async () => {
+    const whole = await reference
+    for (const [lang, text] of SOURCES) {
+      whole.codeToTokensWithThemes(text, { lang, themes: { light: "github-light", dark: "github-dark" } })
+      await compile(lang, text)
+    }
+  }, GRAMMAR_COMPILE_TIMEOUT_MS)
+
   test.each(SOURCES)("%s equals whole-block highlighting for every two-chunk split", async (lang, text) => {
     const expected = (await reference).codeToTokensWithThemes(text, { lang, themes: { light: "github-light", dark: "github-dark" }, tokenizeMaxLineLength: 2000 })
     for (let split = 0; split <= text.length; split++) {
@@ -34,7 +53,7 @@ describe("incremental highlighting", () => {
 
   test("finished lines retain identity and a thousand-line prefix costs only one tail tokenization", async () => {
     const stream = await incrementalHighlight("typescript")
-    const prefix = "const answer = 42\n".repeat(2000)
+    const prefix = "const answer = 42\n".repeat(PREFIX_LINES)
     const before = (await stream.append(prefix))!
     const count = stream.tokenizations
     const after = (await stream.append(`${prefix}const next =`))!
@@ -44,7 +63,7 @@ describe("incremental highlighting", () => {
     const calls = spyOn(whole.getLanguage("typescript"), "tokenizeLine2")
     try {
       whole.codeToTokensWithThemes(`${prefix}const next =`, { lang: "typescript", themes: { light: "github-light", dark: "github-dark" } })
-      expect(calls).toHaveBeenCalledTimes(4002)
+      expect(calls).toHaveBeenCalledTimes(THEME_COUNT * (PREFIX_LINES + 1))
     } finally {
       calls.mockRestore()
     }
@@ -84,7 +103,11 @@ describe("settled highlight cache", () => {
   })
 })
 
-test.each(["cuda", "cu", "cuh"])("%p code blocks get C++ colors", async (language) => {
-  const [line] = await highlight("__global__ void k() {}", language)
-  expect(line.length).toBeGreaterThan(1)
+describe("CUDA", () => {
+  beforeAll(() => compile("cpp", CUDA_SOURCE), GRAMMAR_COMPILE_TIMEOUT_MS)
+
+  test.each(["cuda", "cu", "cuh"])("%p code blocks get C++ colors", async (language) => {
+    const [line] = await highlight(CUDA_SOURCE, language)
+    expect(line.length).toBeGreaterThan(1)
+  })
 })

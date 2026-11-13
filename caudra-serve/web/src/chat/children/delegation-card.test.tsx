@@ -19,6 +19,7 @@ const NESTED_CALL = "delegate-deeper"
 const MODEL = "scripted/scripted"
 const THINKING = "high"
 const TOKENS = 1_200
+const LONG_CHILD_STEPS = 200
 const ERROR = "The model refused the request."
 const RESULT = "Three callers, all in `src/chat`."
 const REPORT = "Halfway through the callers."
@@ -183,13 +184,13 @@ describe("a delegation card", () => {
     expect(shown.querySelector('[data-testid="clock"]')).toBeNull()
   })
 
-  test("lists only the latest steps and counts the earlier ones", () => {
-    const calls = Array.from({ length: SHOWN_STEPS + 2 }, (_, index) => readFile(index))
+  test.each([SHOWN_STEPS + 2, LONG_CHILD_STEPS])("of %d steps, lists only the latest and counts the earlier ones", (count) => {
+    const calls = Array.from({ length: count }, (_, index) => readFile(index))
     const shown = card(subagent(), { [CHILD]: conversation(CHILD, calls) })
 
     expect(steps(shown)).toHaveLength(SHOWN_STEPS)
-    expect(shown.querySelector(".delegation-earlier")!.textContent).toBe(earlierSteps(2))
-    expect(steps(shown)[0].querySelector(".tool-target")!.textContent).toBe("file-2.ts")
+    expect(shown.querySelector(".delegation-earlier")!.textContent).toBe(earlierSteps(count - SHOWN_STEPS))
+    expect(steps(shown)[0].querySelector(".tool-target")!.textContent).toBe(`file-${count - SHOWN_STEPS}.ts`)
   })
 
   test("lists the steps of a child its child started under the call that started it", () => {

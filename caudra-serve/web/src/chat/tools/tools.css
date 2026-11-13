@@ -48,8 +48,14 @@
 .tool-toggle[aria-expanded="true"] .tool-chevron {
   transform: rotate(90deg);
 }
+/* A verb never shrinks, and one made from a long tool name stops at a share
+ * of the line, so the target keeps room. */
 .tool-verb {
   flex: none;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-weight: 500;
 }
 .tool-target,
@@ -75,6 +81,7 @@
  * the clock. */
 .tool-target {
   flex-basis: 0;
+  unicode-bidi: isolate;
 }
 .tool-target:not(:empty) {
   min-width: 3rem;
@@ -92,6 +99,13 @@
 }
 .tool-annotation {
   flex-shrink: 1000;
+}
+.tool-header > .tool-estimate {
+  flex: none;
+  margin-inline-start: 0.25rem;
+  white-space: nowrap;
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
 }
 /* Only what follows the first word ellipsizes, so a cut never splits the
  * word that says how the call went. */

@@ -253,7 +253,7 @@ function Session({ session }: { session: ChatSession }) {
               </p>
             </div>
             <SideQuestion sessionId={session.id} />
-            <SessionControls sessionId={session.id} open={() => setControlsOpen(true)} />
+            <SessionControls open={() => setControlsOpen(true)} />
             <OpenInTerminal session={session} />
           </div>
           <SideQuestionPanel sessionId={session.id} />

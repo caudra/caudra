@@ -70,6 +70,7 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
 import { useSmallScreen } from "@/hooks/use-mobile"
+import { isTextField } from "@/lib/soft-keyboard"
 import { chatOpenFor, controlsOf, movesFull, noticeOf, sessionFeatures, shownQueue, StoreContext, useApp } from "@/store"
 
 const CHANGE_FAILED = "Could not update the queue."
@@ -134,7 +135,7 @@ function Notice({ text, dismiss }: { text: string; dismiss: () => void }) {
   return (
     <div className="flex items-center gap-1 px-1 text-xs text-muted-foreground" data-testid="queue-notice">
       <p className="min-w-0 flex-1">{text}</p>
-      <Button type="button" variant="ghost" size="icon-sm" className="shrink-0 pointer-coarse:size-11" aria-label={DISMISS_LABEL} onClick={dismiss}>
+      <Button type="button" variant="ghost" size="icon-sm" className="shrink-0 pointer-coarse:size-11" aria-label={DISMISS_LABEL} data-keeps-keyboard onClick={dismiss}>
         <XIcon />
       </Button>
     </div>
@@ -216,6 +217,7 @@ export function QueueTray({
       type="button"
       className="queue-summary"
       aria-expanded={phone ? open : false}
+      data-keeps-keyboard
       onClick={() => (phone ? setOpen(true) : setCollapsed(false))}
       data-testid="queue-summary"
     >
@@ -243,6 +245,11 @@ export function QueueTray({
               event.preventDefault()
               ;(event.currentTarget as HTMLElement).querySelector<HTMLElement>(ROW_FOCUS)?.focus()
             }}
+            onCloseAutoFocus={(event) => {
+              // Focus going back to the message box would raise the keyboard the sheet put away.
+              event.preventDefault()
+              if (focusDropped()) summaryButton.current?.focus()
+            }}
           >
             {sheetOpen && live}
             {body(queue, SheetTitle, () => {
@@ -257,7 +264,7 @@ export function QueueTray({
         {collapsed
           ? summary
           : body(queue, "h2", returnFocus, () => {
-              summaryWanted.current = true
+              summaryWanted.current = !isTextField(document.activeElement)
               setCollapsed(true)
             })}
       </section>
@@ -452,6 +459,7 @@ function TrayBody({
             disabled={!ready}
             aria-pressed={queue.delivery === "batch"}
             title={DELIVERY_TIPS[queue.delivery]}
+            data-keeps-keyboard
             onClick={() => void change({ kind: "delivery", delivery: otherDelivery(queue.delivery) })}
           >
             {TOGETHER_LABEL}
@@ -465,6 +473,7 @@ function TrayBody({
             className={`pointer-coarse:size-11 ${offersTogether(queue.items) ? "" : "ml-auto"}`}
             aria-label={COLLAPSE_LABEL}
             aria-expanded
+            data-keeps-keyboard
             onClick={collapse}
           >
             <ChevronDownIcon />
@@ -533,6 +542,7 @@ function TrayBody({
                       </span>
                       <div
                         className="queue-row-body"
+                        data-keeps-keyboard
                         onClick={() =>
                           setExpanded((shown) => {
                             const next = new Set(shown)

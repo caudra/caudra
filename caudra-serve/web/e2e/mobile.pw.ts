@@ -7,7 +7,7 @@ import { promisify } from "node:util"
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 import { HIDE_KEYBOARD, SHOW_KEYBOARD } from "../src/terminal/extra-keys"
 import { finger } from "./finger"
-import { MOBILE_PROMPT, MOBILE_REPLY_START, MOBILE_WIDE_LINE } from "./model"
+import { MOBILE_PROMPT, MOBILE_REPLY_START, MOBILE_WIDE_LINE, UNSCRIPTED_REPLY } from "./model"
 
 const exec = promisify(execFile)
 const PHONES = ["phone", "phone-small"]
@@ -17,6 +17,12 @@ const DISMISS_DRAG_PX = 40
 const MIN_TOUCH_TARGET = 44
 const LANDSCAPE_TABLET_HEIGHT = 768
 const ARCHIVE = /^Archive/
+/** Two turns, the fewest that draw the turn gutter. */
+const GUTTER_PROMPTS = ["First turn for the gutter.", "Second turn for the gutter."]
+/** The gutter's width under a fine pointer, whose middle the numbers keep under a finger. */
+const FINE_GUTTER_PX = 24
+/** Glyphs land on fractional pixels. */
+const DIGIT_SLACK_PX = 1
 
 type CspWindow = Window & { violations: string[] }
 
@@ -284,4 +290,30 @@ test("the phone layout ends at 1024 px", async ({ page }, info) => {
   await expect(page.getByTestId("chat-panel")).toBeVisible()
   expect.soft(await noPageScroll(page)).toBe(true)
   await shot(`${PHONE_LAYOUT_PX}-files`)
+
+  for (const [index, text] of GUTTER_PROMPTS.entries()) {
+    await page.getByTestId("prompt").fill(text)
+    await expect(page.getByTestId("send")).toBeEnabled()
+    await page.getByTestId("prompt").press("Enter")
+    await expect(page.getByTestId("agent-message").filter({ hasText: UNSCRIPTED_REPLY })).toHaveCount(index + 1)
+  }
+  const gutter = page.getByRole("navigation", { name: "Conversation turns", exact: true })
+  const jumps = gutter.getByRole("button", { name: /^Go to turn / })
+  await expect(jumps).toHaveCount(GUTTER_PROMPTS.length)
+  const gutterRight = await gutter.evaluate((nav) => nav.getBoundingClientRect().right)
+  const prompts = await Promise.all((await page.getByTestId("user-message").all()).map(async (prompt) => (await prompt.boundingBox())!))
+  for (const jump of await jumps.all()) {
+    const box = (await jump.boundingBox())!
+    for (const prompt of prompts) expect(box.x >= prompt.x + prompt.width || box.y >= prompt.y + prompt.height || box.y + box.height <= prompt.y).toBe(true)
+    expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(MIN_TOUCH_TARGET)
+    const digitCenter = await jump.evaluate((button) => {
+      const range = document.createRange()
+      range.selectNodeContents(button)
+      const digits = range.getBoundingClientRect()
+      return digits.x + digits.width / 2
+    })
+    expect(Math.abs(gutterRight - FINE_GUTTER_PX / 2 - digitCenter)).toBeLessThanOrEqual(DIGIT_SLACK_PX)
+  }
+  expect(await gutter.evaluate((nav) => nav.scrollWidth <= nav.clientWidth)).toBe(true)
+  await shot(`${PHONE_LAYOUT_PX}-turn-gutter`)
 })

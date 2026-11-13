@@ -3,6 +3,7 @@ import { cn } from "cn"
 import { Dialog as SheetPrimitive } from "radix-ui"
 
 import { Button } from "@/components/ui/button"
+import { useEscapeFallback } from "@/components/ui/escape"
 import { XIcon } from "lucide-react"
 
 function Sheet({ ...props }: React.ComponentProps<typeof SheetPrimitive.Root>) {
@@ -48,11 +49,14 @@ function SheetContent({
   children,
   side = "right",
   showCloseButton = true,
+  onEscapeKeyDown,
+  onKeyDown,
   ...props
 }: React.ComponentProps<typeof SheetPrimitive.Content> & {
   side?: "top" | "right" | "bottom" | "left"
   showCloseButton?: boolean
 }) {
+  const escape = useEscapeFallback(onEscapeKeyDown)
   return (
     <SheetPortal>
       <SheetOverlay />
@@ -64,8 +68,14 @@ function SheetContent({
           className
         )}
         {...props}
+        onEscapeKeyDown={escape.onEscapeKeyDown}
+        onKeyDown={(event) => {
+          onKeyDown?.(event)
+          escape.onKeyDown(event)
+        }}
       >
         {children}
+        <SheetPrimitive.Close ref={escape.close} hidden tabIndex={-1} />
         {showCloseButton && (
           <SheetPrimitive.Close data-slot="sheet-close" asChild>
             <Button

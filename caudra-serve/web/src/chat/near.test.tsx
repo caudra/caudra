@@ -9,6 +9,7 @@ import { sourceOf } from "@/test/transcript"
 import { NEAR_MARGIN, useNear } from "@/chat/near"
 import type { ChatItem } from "@/chat/types"
 import { createAppStore, StoreContext } from "@/store"
+import { fakeIntersections, FakeObserver, restoreIntersections } from "@/test/intersection"
 
 const SESSION = "s1"
 const MESSAGE = "m0"
@@ -18,29 +19,6 @@ const DIALOG_HEIGHT = 760
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
-class FakeObserver {
-  static live = new Set<FakeObserver>()
-  targets: Element[] = []
-  callback: IntersectionObserverCallback
-  options: IntersectionObserverInit
-  constructor(callback: IntersectionObserverCallback, options: IntersectionObserverInit = {}) {
-    this.callback = callback
-    this.options = options
-    FakeObserver.live.add(this)
-  }
-  observe(target: Element) {
-    this.targets.push(target)
-  }
-  disconnect() {
-    FakeObserver.live.delete(this)
-  }
-  report(isIntersecting: boolean) {
-    const entries = this.targets.map((target) => ({ target, isIntersecting }) as IntersectionObserverEntry)
-    act(() => this.callback(entries, this as unknown as IntersectionObserver))
-  }
-}
-
-const native = globalThis.IntersectionObserver
 const mounted: Root[] = []
 
 function mount(node: ReactNode): HTMLElement {
@@ -65,15 +43,12 @@ const prompts = (count: number): ChatItem[] =>
     text: `Prompt ${index}`
   }))
 
-beforeEach(() => {
-  FakeObserver.live.clear()
-  globalThis.IntersectionObserver = FakeObserver as unknown as typeof IntersectionObserver
-})
+beforeEach(fakeIntersections)
 
 afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
   document.body.replaceChildren()
-  globalThis.IntersectionObserver = native
+  restoreIntersections()
 })
 
 describe("near the visible timeline", () => {

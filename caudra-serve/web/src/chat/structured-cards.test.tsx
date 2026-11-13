@@ -1,12 +1,14 @@
 import { describe, expect, test } from "bun:test"
 import { readdirSync, readFileSync } from "node:fs"
+import { act } from "react"
+import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import { toolOutputSchema, structuredEventNotificationSchema, type StructuredTool } from "@/acp/structured"
 import { OutputBody } from "@/chat/tools/bodies/output"
 import { emptySession, itemsOf, reduce } from "@/chat/reducer"
 import { rowDeriver, type GroupRow } from "@/chat/timeline"
-import { PROVENANCE_LABELS, STATE_LABELS, type Tier } from "@/chat/tools/model"
+import { PROVENANCE_LABELS, RESULT_NOT_BILLED, RESULT_TOKEN_LABELS, RESULT_TOKENS, STATE_LABELS, type Tier } from "@/chat/tools/model"
 import { REVIEW_APPROVAL, ToolView } from "@/chat/tools/row"
 import { workSummary } from "@/chat/tools/summary"
 import type { ChatEvent, ChatSession, Execution, Provenance, ToolCallState, ToolItem } from "@/chat/types"
@@ -278,5 +280,33 @@ describe("a call's header in each state, from the Rust card fixtures", () => {
   test("a running call draws a spinner and a settled one its glyph, in the same slot", () => {
     expect(render("shell", "running")).toContain('class="tool-spinner"')
     expect(render("shell", "succeeded")).not.toContain('class="tool-spinner"')
+  })
+
+  test("a result's token estimate stands outside the line's toggle, and its details say it only sizes the result", async () => {
+    const container = document.createElement("div")
+    document.body.append(container)
+    const root = createRoot(container)
+    act(() => root.render(<ToolView item={{ type: "tool", key: "tool:estimate", id: "estimate", early: null, call: { ...BASE, toolName: "file_read", structured: { ...hintsOf("file_read"), annotation: "209 lines · ~2.1k tokens" } } }} />))
+    const estimate = container.querySelector<HTMLElement>('[data-testid="result-tokens"]')!
+
+    await act(async () => estimate.click())
+    const details = document.querySelector('[data-testid="result-tokens-details"]')
+    const shown = {
+      holds: container.querySelector(".tool-toggle .tool-annotation")?.textContent,
+      estimate: estimate.textContent,
+      insideToggle: estimate.closest(".tool-toggle") !== null,
+      title: details?.querySelector("p")?.textContent,
+      facts: [...(details?.querySelectorAll("dt, dd") ?? [])].map((cell) => cell.textContent),
+    }
+    act(() => root.unmount())
+    container.remove()
+
+    expect(shown).toEqual({
+      holds: "209 lines",
+      estimate: "~2.1k tokens",
+      insideToggle: false,
+      title: RESULT_TOKENS,
+      facts: [RESULT_TOKEN_LABELS.estimate, "~2.1k tokens", RESULT_TOKEN_LABELS.billed, RESULT_NOT_BILLED],
+    })
   })
 })

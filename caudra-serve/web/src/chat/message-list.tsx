@@ -2,6 +2,7 @@ import { LegendList, type LegendListRef } from "@legendapp/list/react"
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 
 import { CITE_CONVERSATION } from "@/chat/cite-source"
+import { useDensity } from "@/chat/density"
 import { follow, FOLLOWING, JUMP_TO_LATEST, LIST_TOP_PX, unseenLabel, type FollowEvent, type FollowState, type ReadingPosition } from "@/chat/follow"
 import { FollowOutput } from "@/chat/follow-output"
 import { inCapturedWindow } from "@/chat/following-window"
@@ -74,7 +75,7 @@ function TurnJump({ id, index, go }: { id: string; index: number; go: () => void
     <button
       title={title}
       aria-label={`Go to turn ${index + 1}`}
-      className="min-h-6 text-[10px] text-muted-foreground hover:bg-accent"
+      className="min-h-6 text-[10px] text-muted-foreground hover:bg-accent pointer-coarse:min-h-11 pointer-coarse:bg-background/80 pointer-coarse:bg-clip-content pointer-coarse:pl-5"
       onClick={go}
     >
       {index + 1}
@@ -98,6 +99,7 @@ export const MessageList = memo(function MessageList({
   turnFooter?: (messageId: string) => ReactNode
 }) {
   const rows = useRows(transcript)
+  const density = useDensity(sessionId)
   const prompt = usePicked(transcript, (shown) => lastPrompt(shown.turns))
   const list = useRef<LegendListRef>(null)
   const root = useRef<HTMLDivElement>(null)
@@ -234,6 +236,7 @@ export const MessageList = memo(function MessageList({
         data-testid="timeline"
         data-cite={CITE_CONVERSATION}
         data-follow={state.mode}
+        data-density={density}
         onKeyDownCapture={(event) => {
           if (keyContext(event.target, true).typing || inCapturedWindow(event.target)) return
           if (EARLIER_KEYS.includes(event.key)) dispatch({ type: "released" })
@@ -336,7 +339,7 @@ export const MessageList = memo(function MessageList({
         {turns.length > 1 && (
           <nav
             aria-label="Conversation turns"
-            className="absolute top-3 right-0 hidden max-h-48 w-6 flex-col gap-1 overflow-y-auto bg-background/80 lg:flex"
+            className="absolute top-3 right-0 hidden max-h-48 w-6 flex-col gap-1 overflow-y-auto bg-background/80 lg:flex pointer-coarse:max-h-80 pointer-coarse:w-11 pointer-coarse:gap-0 pointer-coarse:bg-transparent"
           >
             {turns.map((turn, index) => (
               <TurnJump key={turn.id} id={turn.id} index={index} go={() => goTo(turn.index)} />

@@ -199,7 +199,7 @@ export const DelegationCard = memo(function DelegationCard({ subagentId }: { sub
       {subagent && <Ending subagent={subagent} />}
       {subagent && <ChildUsage subagent={subagent} />}
       {parent && (
-        <Button type="button" size="xs" variant="outline" className="self-start" {...{ [OPENS_CHILD]: subagentId }} onClick={() => openChild(parent.sessionId, subagentId)}>
+        <Button type="button" size="xs" variant="outline" className="self-start pointer-coarse:min-h-11" {...{ [OPENS_CHILD]: subagentId }} onClick={() => openChild(parent.sessionId, subagentId)}>
           {OPEN_CONVERSATION}
         </Button>
       )}

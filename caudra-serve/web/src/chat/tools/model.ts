@@ -1,6 +1,7 @@
 import type { AbandonReason, ToolOutput } from "@/acp/structured"
 import { brief } from "@/chat/budget"
 import { isOpen } from "@/chat/calls"
+import type { CountFact } from "@/chat/count-details"
 import { fallbackVerb, toolEntry, type Verbs } from "@/chat/tools/registry"
 import type { Execution, OutcomeDetail, Provenance, ToolCallState } from "@/chat/types"
 
@@ -80,6 +81,31 @@ export const ARGUMENTS_CHANGED = "Arguments changed"
 export const EARLY_NOTE = "It started before the response finished."
 const EARLY: HeaderParts["chips"] = ["early"]
 const NO_CHIPS: HeaderParts["chips"] = []
+export const RESULT_TOKENS = "Tokens this result adds to the context. Billed tokens are under the turn."
+export const RESULT_TOKEN_LABELS = { estimate: "Estimate", billed: "Billed" }
+export const RESULT_NOT_BILLED = "No, it only sizes the result"
+
+/** What a result's token estimate is, and that it is not what the turn billed. */
+export function resultFacts(estimate: string): CountFact[] {
+  return [
+    { label: RESULT_TOKEN_LABELS.estimate, value: estimate },
+    { label: RESULT_TOKEN_LABELS.billed, value: RESULT_NOT_BILLED },
+  ]
+}
+
+/** How `caudra-agent` separates an annotation's parts. */
+export const ANNOTATION_SEPARATOR = " · "
+/** The estimate `caudra-agent` ends a result's annotation with, such as `~1.2k tokens`. */
+const TOKEN_ESTIMATE = /^~[\d.]+[kmb]? tokens?$/
+
+/** An annotation split into what the result holds and the estimate of what it
+ * costs the context, either absent where the annotation has none. */
+export function annotationParts(annotation: string): { holds: string | null; estimate: string | null } {
+  const at = annotation.lastIndexOf(ANNOTATION_SEPARATOR)
+  const last = at < 0 ? annotation : annotation.slice(at + ANNOTATION_SEPARATOR.length)
+  if (!TOKEN_ESTIMATE.test(last)) return { holds: annotation, estimate: null }
+  return { holds: at < 0 ? null : annotation.slice(0, at), estimate: last }
+}
 
 /** States worth a word beside the target; a running or settled call says it with its verb. */
 const STATE_QUALIFIED: ReadonlySet<Execution> = new Set(["drafting", "queued", "awaitingApproval", "cancelling", "cancelled", "unknown"])

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 
 import type { CardHints, StructuredTool } from "@/acp/structured"
-import { headerOf, isFailure, opensWide, PROBLEM_LABELS, problemOf, PROVENANCE_LABELS, ARGUMENTS_CHANGED, STATE_LABELS, tierOf, type HeaderParts, type Problem, type Tier } from "@/chat/tools/model"
+import { annotationParts, headerOf, isFailure, opensWide, PROBLEM_LABELS, problemOf, PROVENANCE_LABELS, ARGUMENTS_CHANGED, STATE_LABELS, tierOf, type HeaderParts, type Problem, type Tier } from "@/chat/tools/model"
 import type { Execution, OutcomeDetail, Provenance, ToolCallState } from "@/chat/types"
 import { runAt } from "@/test/transcript"
 
@@ -219,5 +219,18 @@ describe("a call's tier", () => {
     expect(opensWide(shell())).toBe(true)
     expect(opensWide(shell({}, { card: WRITE_CARD }))).toBe(true)
     expect(opensWide(shell({}, { card: READ_CARD }))).toBe(false)
+  })
+})
+
+describe("a result's annotation", () => {
+  test.each<[string, string, string | null, string | null]>([
+    ["what it holds, then the estimate", "209 lines · ~2.1k tokens", "209 lines", "~2.1k tokens"],
+    ["one token", "1 line · ~1 token", "1 line", "~1 token"],
+    ["only the estimate", "~584k tokens", null, "~584k tokens"],
+    ["parts before the estimate kept whole", "1 message · 3 withheld · ~40 tokens", "1 message · 3 withheld", "~40 tokens"],
+    ["no estimate", "openai/gpt-image-2.5-flare · $0.04", "openai/gpt-image-2.5-flare · $0.04", null],
+    ["a part that only mentions tokens", "20 lines · 3 tokens left", "20 lines · 3 tokens left", null],
+  ])("splits %s", (_, annotation, holds, estimate) => {
+    expect(annotationParts(annotation)).toEqual({ holds, estimate })
   })
 })

@@ -106,17 +106,17 @@ export function AttentionSeat({
           </span>
         )}
         {conversation && openChild && (
-          <Button type="button" variant="link" size="xs" className="attention-open" onClick={() => openChild(child!)}>
+          <Button type="button" variant="link" size="xs" className="attention-open pointer-coarse:min-h-11" onClick={() => openChild(child!)}>
             {OPEN_CONVERSATION}
           </Button>
         )}
         {asks.length > 1 && (
           <span className="attention-steps">
-            <Button type="button" variant="ghost" size="icon-xs" aria-label={PREVIOUS_ASK} onClick={() => step(-1)}>
+            <Button type="button" variant="ghost" size="icon-xs" className="pointer-coarse:size-11" aria-label={PREVIOUS_ASK} onClick={() => step(-1)}>
               <ChevronLeftIcon />
             </Button>
             <span data-testid="ask-position">{askPosition(index, asks.length)}</span>
-            <Button type="button" variant="ghost" size="icon-xs" aria-label={NEXT_ASK} onClick={() => step(1)}>
+            <Button type="button" variant="ghost" size="icon-xs" className="pointer-coarse:size-11" aria-label={NEXT_ASK} onClick={() => step(1)}>
               <ChevronRightIcon />
             </Button>
           </span>

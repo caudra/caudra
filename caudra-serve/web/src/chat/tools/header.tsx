@@ -15,7 +15,8 @@ import type { ReactNode } from "react"
 
 import { formatElapsed } from "@/chat/clock"
 import { Clock } from "@/chat/clock-leaf"
-import { EARLY_NOTE, PROVENANCE_LABELS, type HeaderClock, type HeaderParts } from "@/chat/tools/model"
+import { CountDetails } from "@/chat/count-details"
+import { annotationParts, EARLY_NOTE, PROVENANCE_LABELS, RESULT_TOKENS, resultFacts, type HeaderClock, type HeaderParts } from "@/chat/tools/model"
 import type { Execution } from "@/chat/types"
 import { cn } from "@/lib/utils"
 import "@/chat/tools/tools.css"
@@ -64,8 +65,9 @@ function ClockColumn({ clock }: { clock: HeaderClock }) {
 }
 
 /** One line naming a call, the same wherever a call is named: chevron,
- * state, icon, verb, target, why it stands there, chips, and its time. Every
- * slot keeps its width as the state changes, so nothing moves sideways. */
+ * state, icon, verb, target, why it stands there, what it holds, chips, then
+ * outside the toggle the result's token estimate, and its time. Every slot
+ * keeps its width as the state changes, so nothing moves sideways. */
 export function ToolHeader({
   parts,
   icon: Icon,
@@ -80,6 +82,7 @@ export function ToolHeader({
   /** A control beside the line, such as the way to an open approval. */
   action?: ReactNode
 }) {
+  const { holds, estimate } = annotationParts(parts.annotation ?? "")
   return (
     <div className="tool-header" data-tone={parts.tone ?? undefined} data-has-action={action ? true : undefined}>
       <button type="button" className="tool-toggle" aria-expanded={open} onClick={onToggle}>
@@ -91,13 +94,18 @@ export function ToolHeader({
         {parts.qualifier && (
           <Qualifier text={parts.qualifier} hidden={parts.qualifier === parts.state} />
         )}
-        {parts.annotation && <span className="tool-annotation">{parts.annotation}</span>}
+        {holds && <span className="tool-annotation">{holds}</span>}
         {parts.chips.map((chip) => (
           <span key={chip} className="tool-chip" data-chip={chip} title={EARLY_NOTE}>
             {PROVENANCE_LABELS[chip]}
           </span>
         ))}
       </button>
+      {estimate && (
+        <CountDetails title={RESULT_TOKENS} facts={resultFacts(estimate)} className="tool-estimate" testId="result-tokens">
+          {estimate}
+        </CountDetails>
+      )}
       {action}
       <ClockColumn clock={parts.clock} />
     </div>
