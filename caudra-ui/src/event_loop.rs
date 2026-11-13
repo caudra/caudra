@@ -7852,7 +7852,7 @@ mod tests {
     #[test]
     fn a_local_cd_refuses_while_a_workspace_transition_holds_the_tab() {
         let (runtime, ctx) = idle_runtime_with_background();
-        let background = runtime.handles.background().expect(NO_BACKGROUND);
+        let background = test_host::runtime_tasks(&runtime.handles).expect(NO_BACKGROUND);
         let held = background.suspend().unwrap();
         let refusal = background.suspend().err().expect(TRANSITION_NOT_HELD);
         let process = env::current_dir().unwrap();
@@ -8938,7 +8938,10 @@ mod tests {
     /// TUI does.
     pub(super) fn idle_runtime_with_background() -> (SessionRuntime, SpawnCtx) {
         let (runtime, ctx) = idle_runtime_configured(|ctx| ctx.background_enabled = true);
-        assert!(runtime.handles.background().is_some(), "{NO_BACKGROUND}");
+        assert!(
+            test_host::runtime_tasks(&runtime.handles).is_some(),
+            "{NO_BACKGROUND}"
+        );
         (runtime, ctx)
     }
 
@@ -10515,7 +10518,7 @@ mod tests {
         let (runtime, ctx) = idle_runtime_configured(|ctx| {
             ctx.config.features = ctx.config.features.with(Feature::Workflows);
         });
-        let workflow = runtime.handles.workflow_handle().expect(PARK_NEVER_ENTERED);
+        let workflow = test_host::runtime_workflow(&runtime.handles).expect(PARK_NEVER_ENTERED);
         let (entered, parked) = flume::bounded(1);
         let (lift, release) = flume::bounded(1);
         smol::spawn(async move { workflow.park(entered, release).await }).detach();
@@ -10573,7 +10576,7 @@ mod tests {
         let (runtime, ctx) = idle_runtime_configured(|ctx| {
             ctx.config.features = ctx.config.features.with(Feature::Workflows);
         });
-        let workflow = runtime.handles.workflow_handle().expect(PARK_NEVER_ENTERED);
+        let workflow = test_host::runtime_workflow(&runtime.handles).expect(PARK_NEVER_ENTERED);
         let (entered, parked) = flume::bounded(1);
         let (lift, release) = flume::bounded(1);
         smol::spawn(async move { workflow.park(entered, release).await }).detach();
@@ -10669,7 +10672,7 @@ mod tests {
         let (runtime, ctx) = idle_runtime_configured(|ctx| {
             ctx.config.features = ctx.config.features.with(Feature::Workflows);
         });
-        let workflow = runtime.handles.workflow_handle().expect(PARK_NEVER_ENTERED);
+        let workflow = test_host::runtime_workflow(&runtime.handles).expect(PARK_NEVER_ENTERED);
         let (entered, parked) = flume::bounded(1);
         let (lift, release) = flume::bounded(1);
         smol::spawn(async move { workflow.park(entered, release).await }).detach();
@@ -10730,7 +10733,7 @@ mod tests {
         let (runtime, ctx) = idle_runtime_configured(|ctx| {
             ctx.config.features = ctx.config.features.with(Feature::Workflows);
         });
-        let workflow = runtime.handles.workflow_handle().expect(PARK_NEVER_ENTERED);
+        let workflow = test_host::runtime_workflow(&runtime.handles).expect(PARK_NEVER_ENTERED);
         let (entered, parked) = flume::bounded(1);
         let (lift, release) = flume::bounded(1);
         smol::spawn(async move { workflow.park(entered, release).await }).detach();

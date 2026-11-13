@@ -1,11 +1,11 @@
 //! The host a test's tabs open their sessions on, as a running TUI opens them on its embedded
 //! host, and what a tab hands it.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 #[cfg(unix)]
 use std::net::Shutdown;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 #[cfg(unix)]
 use std::thread;
 use std::time::Instant;
@@ -53,7 +53,7 @@ use caudra_automation::request::{AutomationRequest, SessionSignal};
 use caudra_providers::provider::Provider;
 use caudra_providers::{CacheKey, Model, ThinkingConfig, Timeouts};
 use caudra_storage::StateDir;
-use caudra_storage::id::SessionRef;
+use caudra_storage::id::{CaudraId, SessionRef};
 #[cfg(unix)]
 use caudra_storage::sessions::PermissionMode;
 use caudra_storage::sessions::SessionLease;
@@ -254,25 +254,19 @@ impl AcpAccounts for ModelAccounts {
 /// whoever holds the opener holds it until the tabs it opened are gone, as the TUI's host
 /// outlives its tabs.
 pub(crate) fn opener(storage: StateDir, model: Model) -> TabOpener {
-    hosting_opener(storage, model, None)
-}
-
-/// [`opener`], telling `hosted` of each session the host owns for its tabs.
-fn hosting_opener(storage: StateDir, model: Model, hosted: Option<HostedRuntime>) -> TabOpener {
     let host = serving_host(storage, model);
-    slots(move || Ok(Arc::clone(&host)), hosted)
+    slots(move || Ok(Arc::clone(&host)))
 }
 
 /// Opens each tab's session in a slot of the host `host` names while it runs: in place, or
 /// owned by the host and joined across a native channel when [`HOST_ENV`] says [`NATIVE_HOST`]
-/// and the test is not [`IN_PLACE_ONLY`], telling `hosted` of each session the host owns.
+/// and the test is not [`IN_PLACE_ONLY`].
 fn slots(
     host: impl Fn() -> Result<Arc<AcpHost>, &'static str> + Send + Sync + 'static,
-    #[cfg_attr(not(unix), expect(unused_variables))] hosted: Option<HostedRuntime>,
 ) -> TabOpener {
     #[cfg(unix)]
     if std::env::var(HOST_ENV).as_deref() == Ok(NATIVE_HOST) && !listed_in_place() {
-        return native_slots(host, None, hosted);
+        return native_slots(host, None);
     }
     in_place_slots(host)
 }
@@ -299,7 +293,7 @@ pub(crate) fn opener_hosted(storage: StateDir, model: Model, native: bool) -> Ta
     let host = serving_host(storage, model);
     let host = move || Ok(Arc::clone(&host));
     match native {
-        true => native_slots(host, None, None),
+        true => native_slots(host, None),
         false => in_place_slots(host),
     }
 }
@@ -309,7 +303,7 @@ pub(crate) fn opener_hosted(storage: StateDir, model: Model, native: bool) -> Ta
 #[cfg(unix)]
 pub(crate) fn joined_opener_on(host: &Arc<AcpHost>, policy: Option<PolicySource>) -> TabOpener {
     let host = Arc::downgrade(host);
-    native_slots(move || host.upgrade().ok_or(HOST_STOPPED), policy, None)
+    native_slots(move || host.upgrade().ok_or(HOST_STOPPED), policy)
 }
 
 /// A link's policy whose sessions run at most in `cap`.
@@ -345,13 +339,12 @@ fn in_place_slots(
 /// owns a session moved to it: no tab of the host's runs it, and the host serves it to its
 /// clients. The tab joins it over a native channel, as a tab of another process does, and
 /// keeps a copy built from what the channel carries, held to `policy`. Releasing the tab closes
-/// the slot, as the test's host outlives none of its tabs. `owned` hears of each slot's
-/// session.
+/// the slot, as the test's host outlives none of its tabs. [`HOSTED`] holds each slot's
+/// runtime.
 #[cfg(unix)]
 fn native_slots(
     host: impl Fn() -> Result<Arc<AcpHost>, &'static str> + Send + Sync + 'static,
     policy: Option<PolicySource>,
-    owned: Option<HostedRuntime>,
 ) -> TabOpener {
     let ids = Arc::new(OperationIds::default());
     Arc::new(move |open, tab| {
@@ -359,18 +352,16 @@ fn native_slots(
         let private = matches!(&open, Open::Attach { lease, .. } if lease.is_private());
         let (hosted, tab) = hosted(tab);
         let host = host();
-        let (ids, policy, told) = (Arc::clone(&ids), policy.clone(), owned.clone());
+        let (ids, policy) = (Arc::clone(&ids), policy.clone());
         Box::pin(async move {
             let host = host.map_err(str::to_owned)?;
             let mut slot = host
                 .open_native(open, hosted)
                 .await
                 .map_err(|error| error.to_string())?;
-            if let Some(told) = told {
-                told.hold(&slot.reads);
-            }
             let owned = slot.session.take();
             let session = slot.events.snapshot.session_id.ok_or(UNNAMED_SESSION)?;
+            HostedReads::hold(session, &slot.reads);
             let served = host
                 .publisher()
                 .publish(session, mode)
@@ -599,7 +590,7 @@ pub(crate) fn tab_host(storage: StateDir, model: Model, tabs: TabChannel) -> Arc
 /// Opens tabs' sessions on `host` while it runs, leaving the test to shut it down.
 pub(crate) fn opener_on(host: &Arc<AcpHost>) -> TabOpener {
     let host = Arc::downgrade(host);
-    slots(move || host.upgrade().ok_or(HOST_STOPPED), None)
+    slots(move || host.upgrade().ok_or(HOST_STOPPED))
 }
 
 /// [`opener_on`], handing each tab its slot in place whatever [`HOST_ENV`] says, as the host's
@@ -640,15 +631,14 @@ pub(crate) struct Tab {
     /// The loop the tab's runtimes ask for restore holds and hand removals back to, as the
     /// event loop's tabs ask theirs: one gone unless a test runs the tab in a loop.
     pub(crate) loop_asks: LoopAsks,
-    /// The session the host last owned for the tab, `None` while the tab runs its own.
-    hosted: HostedRuntime,
 }
 
-/// What a test reaches the runtime of a session the host owns for a tab through, as the host
-/// does: the tab joined to it reads only what the channel carries.
-#[derive(Clone, Default)]
-struct HostedRuntime(Arc<Mutex<Option<HostedReads>>>);
+/// The runtime of each session a host owns for a tab in this process, by the session's id,
+/// which a test reaches as the host does: the tab joined to it reads only what the channel
+/// carries. The last runtime to open a session holds its entry.
+static HOSTED: LazyLock<Mutex<HashMap<CaudraId, HostedReads>>> = LazyLock::new(Mutex::default);
 
+#[derive(Clone)]
 struct HostedReads {
     events: SessionEvents,
     resources: SessionResourceSlot,
@@ -658,63 +648,52 @@ struct HostedReads {
     runtimes: SessionRuntimes,
 }
 
-impl HostedRuntime {
+impl HostedReads {
     #[cfg(unix)]
-    fn hold(&self, reads: &NativeReads) {
-        *locked(&self.0) = Some(HostedReads {
-            events: reads.events.clone(),
-            resources: reads.resources.clone(),
-            history: reads.shares.subagent_history.clone(),
-            goal: reads.goal.clone(),
-            autopilot: reads.autopilot.clone(),
-            runtimes: reads.runtimes.clone(),
-        });
+    fn hold(session: CaudraId, reads: &NativeReads) {
+        locked(&HOSTED).insert(
+            session,
+            Self {
+                events: reads.events.clone(),
+                resources: reads.resources.clone(),
+                history: reads.shares.subagent_history.clone(),
+                goal: reads.goal.clone(),
+                autopilot: reads.autopilot.clone(),
+                runtimes: reads.runtimes.clone(),
+            },
+        );
     }
 
-    fn runtimes(&self) -> Option<SessionRuntimes> {
-        Some(locked(&self.0).as_ref()?.runtimes.clone())
+    /// What the host owning `session` for a tab runs it with, `None` while a tab runs it.
+    fn of(session: CaudraId) -> Option<Self> {
+        locked(&HOSTED).get(&session).cloned()
     }
+}
 
-    fn workflow(&self) -> Option<WorkflowHandle> {
-        self.runtimes()?.workflow()
-    }
-
-    fn events(&self) -> Option<SessionEvents> {
-        Some(locked(&self.0).as_ref()?.events.clone())
-    }
-
-    fn background(&self) -> Option<BackgroundTasks> {
-        locked(&self.0)
-            .as_ref()?
+/// The background tasks of whoever runs the session `handles` reads: its own runtime in
+/// place, or the one the host runs it with for the tab.
+pub(crate) fn runtime_tasks(handles: &AgentHandles) -> Option<BackgroundTasks> {
+    handles.background().or_else(|| {
+        HostedReads::of(handles.session_id())?
             .resources
             .load()
             .background
             .clone()
-    }
+    })
+}
 
-    fn history(&self) -> Option<SubagentHistoryStore> {
-        Some(locked(&self.0).as_ref()?.history.clone())
-    }
-
-    fn session_history(&self) -> Option<SharedHistory> {
-        Some(locked(&self.0).as_ref()?.resources.load().history.clone())
-    }
-
-    fn goal(&self) -> Option<GoalHandle> {
-        Some(locked(&self.0).as_ref()?.goal.clone())
-    }
-
-    fn autopilot(&self) -> Option<AutopilotHandle> {
-        locked(&self.0).as_ref()?.autopilot.clone()
-    }
+/// The workflows whoever runs the session `handles` reads runs.
+pub(crate) fn runtime_workflow(handles: &AgentHandles) -> Option<WorkflowHandle> {
+    handles
+        .workflow_handle()
+        .or_else(|| HostedReads::of(handles.session_id())?.runtimes.workflow())
 }
 
 impl Tab {
     /// A tab over `storage` whose sessions run on `provider` under `app`'s permissions.
     pub(crate) fn new(storage: &StateDir, app: &App, provider: Arc<dyn Provider>) -> Self {
-        let hosted = HostedRuntime::default();
         Self {
-            opener: hosting_opener(storage.clone(), test_model(), Some(hosted.clone())),
+            opener: opener(storage.clone(), test_model()),
             model_slot: Arc::new(ArcSwap::from_pointee(ModelSlot {
                 model: test_model(),
                 provider,
@@ -732,61 +711,59 @@ impl Tab {
             pick_hold: None,
             stop_guards: None,
             loop_asks: LoopAsks::unheard(),
-            hosted,
         }
     }
 
-    /// The background tasks of whoever runs the session `handles` reads: its own runtime in
-    /// place, or the one the host runs it with for the tab.
+    /// See [`runtime_tasks`].
     pub(crate) fn runtime_tasks(&self, handles: &AgentHandles) -> Option<BackgroundTasks> {
-        handles.background().or_else(|| self.hosted.background())
+        runtime_tasks(handles)
     }
 
     /// Where whoever runs the session `handles` reads publishes, which a joined tab's copy only
     /// follows.
     pub(crate) fn runtime_events(&self, handles: &AgentHandles) -> SessionEvents {
-        self.hosted
-            .events()
-            .unwrap_or_else(|| handles.events.clone())
+        HostedReads::of(handles.session_id())
+            .map_or_else(|| handles.events.clone(), |hosted| hosted.events)
     }
 
     /// The session work of whoever runs the session `handles` reaches.
     pub(crate) fn session_runtimes(&self, handles: &AgentHandles) -> SessionRuntimes {
-        self.hosted
-            .runtimes()
-            .unwrap_or_else(|| handles.runtimes.clone())
+        HostedReads::of(handles.session_id())
+            .map_or_else(|| handles.runtimes.clone(), |hosted| hosted.runtimes)
     }
 
-    /// The workflows whoever runs the session `handles` reach runs.
+    /// See [`runtime_workflow`].
     pub(crate) fn runtime_workflow(&self, handles: &AgentHandles) -> Option<WorkflowHandle> {
-        handles.workflow_handle().or_else(|| self.hosted.workflow())
+        runtime_workflow(handles)
     }
 
     /// Where whoever runs the session `app` shows keeps its subagents' histories.
     pub(crate) fn runtime_history(&self, app: &App) -> Option<SubagentHistoryStore> {
         app.subagent_history
             .clone()
-            .or_else(|| self.hosted.history())
+            .or_else(|| Some(HostedReads::of(app.state.session.id)?.history))
     }
 
     /// The history of whoever runs the session `handles` reads, which a joined tab's copy
     /// never holds.
     pub(crate) fn runtime_session_history(&self, handles: &AgentHandles) -> SharedHistory {
-        self.hosted
-            .session_history()
-            .unwrap_or_else(|| handles.history.clone())
+        HostedReads::of(handles.session_id()).map_or_else(
+            || handles.history.clone(),
+            |hosted| hosted.resources.load().history.clone(),
+        )
     }
 
     /// The goal whoever runs the session `app` shows pursues: the tab's own in place, or the
     /// host's, which a joined tab's copy follows.
     pub(crate) fn runtime_goal(&self, app: &App) -> GoalHandle {
-        self.hosted.goal().unwrap_or_else(|| app.state.goal.clone())
+        HostedReads::of(app.state.session.id)
+            .map_or_else(|| app.state.goal.clone(), |hosted| hosted.goal)
     }
 
     /// The engagement whoever runs the session `app` shows runs it under.
     pub(crate) fn runtime_autopilot(&self, app: &App) -> AutopilotHandle {
-        self.hosted
-            .autopilot()
+        HostedReads::of(app.state.session.id)
+            .and_then(|hosted| hosted.autopilot)
             .unwrap_or_else(|| app.state.autopilot.clone())
     }
 
@@ -1103,7 +1080,7 @@ mod tests {
         let mut app = test_app();
         let host = serving_host(app.storage.clone(), test_model());
         let mut tab = Tab::new(&app.storage, &app, Arc::new(PendingProvider));
-        tab.opener = native_slots(move || Ok(Arc::clone(&host)), None, None);
+        tab.opener = native_slots(move || Ok(Arc::clone(&host)), None);
         let handles = tab.open_app(&app, AgentConfig::default());
         handles.attach_app(&mut app);
         let copied = !app.runtime_in_process;
@@ -1122,7 +1099,7 @@ mod tests {
         let host = serving_host(app.storage.clone(), test_model());
         let mut tab = Tab::new(&app.storage, &app, Arc::new(PendingProvider));
         let serving = Arc::clone(&host);
-        tab.opener = native_slots(move || Ok(Arc::clone(&serving)), None, None);
+        tab.opener = native_slots(move || Ok(Arc::clone(&serving)), None);
         let handles = tab.open_app(&app, AgentConfig::default());
         handles.attach_app(&mut app);
         let session = app.state.session.id;

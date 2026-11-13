@@ -3625,6 +3625,7 @@ mod tests {
         use crate::agent::ModelSlot;
         use crate::app::mode::Mode;
         use crate::app::tests::{btw_reply, gated_provider};
+        use crate::test_host::runtime_tasks;
 
         const ROOT: &str = "/projects/removed";
         const WAIT: Duration = Duration::from_secs(5);
@@ -4042,7 +4043,7 @@ mod tests {
                 "{NOT_STORED}"
             );
             assert_eq!(runtime.app.state.session.cwd, cwd.to_string_lossy());
-            let background = runtime.handles.background().expect(NO_BACKGROUND);
+            let background = runtime_tasks(&runtime.handles).expect(NO_BACKGROUND);
             assert!(background.suspend().is_ok(), "{RESERVATION_KEPT}");
             runtime.handles.cancel();
         }
@@ -4052,7 +4053,7 @@ mod tests {
         #[test]
         fn a_tab_moving_out_refuses_while_a_workspace_transition_holds_it() {
             let (mut runtime, ctx) = idle_runtime_with_background();
-            let background = runtime.handles.background().expect(NO_BACKGROUND);
+            let background = runtime_tasks(&runtime.handles).expect(NO_BACKGROUND);
             let held = background.suspend().unwrap();
             let refusal = background.suspend().err().expect(TRANSITION_NOT_HELD);
             let tab = runtime.app.state.session.cwd.clone();
@@ -4122,7 +4123,7 @@ mod tests {
         #[test]
         fn a_tab_moving_out_never_waits_on_the_loop_for_its_background_tasks() {
             let (runtime, ctx) = idle_runtime_with_background();
-            let background = runtime.handles.background().expect(NO_BACKGROUND);
+            let background = runtime_tasks(&runtime.handles).expect(NO_BACKGROUND);
             let main = tempfile::tempdir().unwrap();
             let destination = main.path().to_path_buf();
             let tab = PathBuf::from(&runtime.app.state.session.cwd);

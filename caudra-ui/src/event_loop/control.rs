@@ -1933,7 +1933,9 @@ mod tests {
     };
     use crate::loading_screen::LoadProgress;
     #[cfg(unix)]
-    use crate::test_host::{capped, joined_opener_on, opener_hosted, serving_host};
+    use crate::test_host::{
+        capped, joined_opener_on, opener_hosted, runtime_workflow, serving_host,
+    };
     use crate::{AppSession, SessionTab};
 
     const EARLIER_TITLE: &str = "earlier controller";
@@ -3589,7 +3591,7 @@ mod tests {
             ctx.config.features = ctx.config.features.with(Feature::Workflows);
         });
         let id = runtime.id();
-        let workflow = runtime.handles.workflow_handle().expect(PARK_NEVER_ENTERED);
+        let workflow = runtime_workflow(&runtime.handles).expect(PARK_NEVER_ENTERED);
         let (entered, parked) = flume::bounded(1);
         let (lift, release) = flume::bounded::<()>(1);
         smol::spawn(async move { workflow.park(entered, release).await }).detach();

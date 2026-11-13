@@ -1053,6 +1053,11 @@ impl AgentHandles {
         self.session_id == id
     }
 
+    #[cfg(test)]
+    pub(crate) fn session_id(&self) -> CaudraId {
+        self.session_id
+    }
+
     /// Takes up `history` in place, as the session saved it.
     pub(crate) fn restore(
         &mut self,
