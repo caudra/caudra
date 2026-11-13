@@ -1,0 +1,43 @@
+{
+  "status": 200,
+  "body": {
+    "id": 13,
+    "user": {
+      "id": 1,
+      "login": "ada",
+      "login_name": "",
+      "source_id": 0,
+      "full_name": "Ada Lovelace",
+      "email": "ada@noreply.forgejo.example.test",
+      "avatar_url": "https://forgejo.example.test/avatars/8c8d357b5e872bbacd45197626bd5759",
+      "html_url": "https://forgejo.example.test/ada",
+      "language": "en-US",
+      "is_admin": false,
+      "last_login": "0001-01-01T00:00:00Z",
+      "created": "2025-06-01T08:00:00Z",
+      "restricted": false,
+      "active": true,
+      "prohibit_login": false,
+      "location": "",
+      "website": "",
+      "description": "",
+      "visibility": "public",
+      "followers_count": 0,
+      "following_count": 0,
+      "starred_repos_count": 0,
+      "username": "ada"
+    },
+    "team": null,
+    "state": "APPROVED",
+    "body": "Approved after reviewing the diff and checks.",
+    "commit_id": "c0ffee0000000000000000000000000000000007",
+    "stale": false,
+    "official": true,
+    "dismissed": false,
+    "comments_count": 1,
+    "submitted_at": "2026-01-03T10:00:00Z",
+    "updated_at": "2026-01-03T10:00:00Z",
+    "html_url": "https://forgejo.example.test/octo/hello/pulls/7#issuecomment-13",
+    "pull_request_url": "https://forgejo.example.test/octo/hello/pulls/7"
+  }
+}

@@ -1219,6 +1219,8 @@ mod tests {
     use caudra_integrations::hub::{NOT_CONNECTED, NOT_OFFERED};
     use caudra_integrations::transport::{Request, Response, Transport, TransportError};
     use caudra_storage::integrations::{connections_path, credential_path};
+    #[cfg(debug_assertions)]
+    use http::header::CONTENT_TYPE;
     use http::{Method, StatusCode};
     use serde_json::{Value, json};
     use test_case::test_case;
@@ -1231,6 +1233,8 @@ mod tests {
     };
     #[cfg(debug_assertions)]
     use super::{MENTIONS_PATH, REFERENCES_PATH};
+    #[cfg(debug_assertions)]
+    use crate::remote_media::TICKETS_PATH;
     use crate::test_server::{Reply, TestServer};
 
     const TOKEN: &str = "ghp_canary4711";
@@ -1360,6 +1364,44 @@ mod tests {
     const E2E_GITLAB_ISSUE: u64 = 3;
     #[cfg(debug_assertions)]
     const E2E_GITLAB_SUBGROUP: &str = "octo/engines";
+    #[cfg(debug_assertions)]
+    const GITEA: &str = "gitea";
+    #[cfg(debug_assertions)]
+    const FORGEJO: &str = "forgejo";
+    #[cfg(debug_assertions)]
+    const CODEBERG: &str = "codeberg";
+    #[cfg(debug_assertions)]
+    const GITEA_HOST: &str = "gitea.example.test";
+    #[cfg(debug_assertions)]
+    const FORGEJO_HOST: &str = "forgejo.example.test";
+    #[cfg(debug_assertions)]
+    const CODEBERG_HOST: &str = "codeberg.org";
+    #[cfg(debug_assertions)]
+    const CODEBERG_ONLY: &str = "Codeberg connects only to codeberg.org";
+    #[cfg(debug_assertions)]
+    const CONNECT_AS_CODEBERG: &str = "Connect codeberg.org as Codeberg";
+    #[cfg(debug_assertions)]
+    const RUNS_FORGEJO: &str = "This server runs Forgejo. Connect it as Forgejo";
+    #[cfg(debug_assertions)]
+    const FORGEJO_HOST_TAKEN: &str =
+        "forgejo.example.test is already connected as Forgejo. Disconnect it there first";
+    /// The Gitea-family #7's review thread, a reviewer's line comment.
+    #[cfg(debug_assertions)]
+    const E2E_GITEA_THREAD: &str = "3001";
+    #[cfg(debug_assertions)]
+    const E2E_GITEA_RANGE_START: u64 = 3;
+    #[cfg(debug_assertions)]
+    const E2E_GITEA_LINE: u64 = 4;
+    /// The status contexts on #7's head, and Gitea's run that waits for
+    /// approval beside them.
+    #[cfg(debug_assertions)]
+    const E2E_GITEA_STATUSES: usize = 2;
+    #[cfg(debug_assertions)]
+    const E2E_GITEA_WAITING_RUN: &str = "Add a greeting";
+    #[cfg(debug_assertions)]
+    const E2E_GITEA_ATTACHMENT: &str = "7a1c0de0-0000-4000-8000-000000000003";
+    #[cfg(debug_assertions)]
+    const PNG_TYPE: &str = "image/png";
 
     #[derive(Default)]
     struct Recorder {
@@ -2749,6 +2791,271 @@ mod tests {
             saved.contains(JIRA_EMAIL) && !saved.contains(TOKEN),
             "{saved}"
         );
+    }
+
+    #[cfg(debug_assertions)]
+    fn fixture_server() -> (TestServer, String) {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join(E2E_FIXTURES);
+        let server = TestServer::start_with_integrations(Arc::new(Fixtures::new(directory)));
+        let token = server.device_token();
+        (server, token)
+    }
+
+    #[cfg(debug_assertions)]
+    fn connect_service(server: &TestServer, token: &str, integration: &str, host: &str) -> Reply {
+        send(
+            server,
+            token,
+            Method::POST,
+            CONNECTIONS_PATH,
+            Some(json!({
+                "integration": integration, "host": host, "source": "token",
+                "fields": { "token": TOKEN },
+            })),
+        )
+    }
+
+    /// The id of the connection made to `host` as `integration`.
+    #[cfg(debug_assertions)]
+    fn connected(server: &TestServer, token: &str, integration: &str, host: &str) -> String {
+        let made = connect_service(server, token, integration, host);
+        assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+        let made = body(&made);
+        assert_eq!(made["account"]["login"], E2E_VIEWER);
+        made["id"].as_str().unwrap().to_owned()
+    }
+
+    #[cfg(debug_assertions)]
+    fn read(server: &TestServer, token: &str, path: &str) -> Value {
+        let reply = send(server, token, Method::GET, path, None);
+        assert_eq!(reply.status, StatusCode::OK, "{path}: {}", reply.body);
+        body(&reply)
+    }
+
+    #[cfg(debug_assertions)]
+    fn change_at(host: &str, suffix: &str) -> String {
+        format!("{CHANGE_REQUESTS_PATH}/{NUMBER}{suffix}?host={host}&repo={REPO}")
+    }
+
+    #[cfg(debug_assertions)]
+    #[test_case(FORGEJO, FORGEJO_HOST, Some(E2E_GITEA_RANGE_START), false, Some(E2E_GITHUB_ISSUE_PATH); "forgejo")]
+    #[test_case(GITEA, GITEA_HOST, None, true, None; "gitea")]
+    #[test_case(CODEBERG, CODEBERG_HOST, Some(E2E_GITEA_RANGE_START), false, None; "codeberg")]
+    fn the_browser_fixtures_answer_the_gitea_routes(
+        integration: &str,
+        host: &str,
+        range_start: Option<u64>,
+        threads_answer: bool,
+        issue_path: Option<&str>,
+    ) {
+        let (server, token) = fixture_server();
+        let connection = connected(&server, &token, integration, host);
+        let read = |path: &str| read(&server, &token, path);
+
+        let repository = read(&format!("{REPOSITORY_PATH}?host={host}&repo={REPO}"));
+        let listed = read(&format!("{CHANGE_REQUESTS_PATH}?host={host}&repo={REPO}"));
+        let detail = read(&change_at(host, ""));
+        let files = read(&change_at(host, "/files"));
+        let main = read(&format!("{}&path={E2E_MAIN}", change_at(host, "/file")));
+        let added = read(&format!("{}&path={E2E_GREETING}", change_at(host, "/file")));
+        let threads = read(&change_at(host, "/threads"));
+
+        assert_eq!(repository["default_branch"], DEFAULT_BRANCH, "{repository}");
+        assert_eq!(listed["items"][0]["number"], NUMBER, "{listed}");
+        assert!(detail["viewer"]["can_merge"].as_bool().unwrap(), "{detail}");
+        assert_eq!(
+            detail["merge_methods"],
+            json!(["merge", "rebase", "squash"])
+        );
+        assert_eq!(detail["comments_list"].as_array().unwrap().len(), 1);
+        assert_eq!(detail["reactions"][0]["reaction"], "thumbs_up");
+        let paths: Vec<&str> = files["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, [E2E_GREETING, E2E_MAIN]);
+        assert!(main["old"].is_string() && main["new"].is_string(), "{main}");
+        assert!(
+            added["old"].is_null() && added["new"].is_string(),
+            "{added}"
+        );
+        let thread = &threads["items"][0];
+        assert_eq!(
+            (
+                &thread["id"],
+                &thread["line"],
+                &thread["start_line"],
+                &thread["can_reply"]
+            ),
+            (
+                &json!(E2E_GITEA_THREAD),
+                &json!(E2E_GITEA_LINE),
+                &json!(range_start),
+                &json!(threads_answer)
+            ),
+            "{threads}"
+        );
+        if let Some(issue_path) = issue_path {
+            let assigned = issues(
+                &server,
+                &token,
+                &format!("connection={connection}&repo={REPO}&query="),
+            );
+            let found = issue(&server, &token, issue_path, &connection);
+            assert_eq!(assigned["items"][0]["key"], E2E_GITHUB_ISSUE, "{assigned}");
+            assert_eq!(found["comments_list"].as_array().unwrap().len(), 1);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_browser_fixtures_review_a_range_and_merge_on_forgejo() {
+        let (server, token) = fixture_server();
+        connected(&server, &token, FORGEJO, FORGEJO_HOST);
+        let range_comment = json!({
+            "path": E2E_MAIN, "line": E2E_GITEA_LINE, "side": "new",
+            "start_line": E2E_GITEA_RANGE_START, "body": TEXT,
+        });
+        let calls = [
+            (
+                change_at(FORGEJO_HOST, "/reviews"),
+                json!({ "verdict": "approve", "body": TEXT, "comments": [range_comment] }),
+                StatusCode::CREATED,
+            ),
+            (
+                change_at(FORGEJO_HOST, "/merge"),
+                json!({ "method": "merge", "title": null, "message": null, "expected_head_sha": E2E_HEAD }),
+                StatusCode::NO_CONTENT,
+            ),
+        ];
+
+        for (path, sent, status) in calls {
+            let reply = send(&server, &token, Method::POST, &path, Some(sent));
+            assert_eq!(reply.status, status, "{path}: {}", reply.body);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_browser_fixtures_approve_a_waiting_gitea_run() {
+        let (server, token) = fixture_server();
+        connected(&server, &token, GITEA, GITEA_HOST);
+
+        let detail = read(&server, &token, &change_at(GITEA_HOST, ""));
+        let checks = read(&server, &token, &change_at(GITEA_HOST, "/checks"));
+        let approved = send(
+            &server,
+            &token,
+            Method::POST,
+            &change_at(GITEA_HOST, "/approve-workflows"),
+            Some(json!({ "expected_head_sha": E2E_HEAD })),
+        );
+
+        assert!(
+            detail["viewer"]["can_approve_workflows"].as_bool().unwrap(),
+            "{detail}"
+        );
+        let waiting = &checks["items"][E2E_GITEA_STATUSES];
+        assert_eq!(
+            (&waiting["name"], &waiting["conclusion"]),
+            (&json!(E2E_GITEA_WAITING_RUN), &json!("action_required")),
+            "{checks}"
+        );
+        assert_eq!(approved.status, StatusCode::NO_CONTENT, "{}", approved.body);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test_case(FORGEJO, FORGEJO_HOST; "forgejo")]
+    #[test_case(CODEBERG, CODEBERG_HOST; "codeberg")]
+    fn the_browser_fixtures_serve_a_gitea_family_attachment(integration: &str, host: &str) {
+        let (server, token) = fixture_server();
+        connected(&server, &token, integration, host);
+        let url = format!("https://{host}/attachments/{E2E_GITEA_ATTACHMENT}");
+        let minted = send(
+            &server,
+            &token,
+            Method::POST,
+            TICKETS_PATH,
+            Some(json!({
+                "source": { "kind": "integration", "host": host, "repo": REPO },
+                "urls": [url],
+            })),
+        );
+        assert_eq!(minted.status, StatusCode::OK, "{}", minted.body);
+        let ticket = body(&minted)["tickets"][&url].as_str().unwrap().to_owned();
+
+        let fetched = server.send(Method::GET, &ticket, |request| request);
+
+        assert_eq!(fetched.status, StatusCode::OK);
+        assert_eq!(
+            fetched
+                .headers
+                .get(CONTENT_TYPE)
+                .and_then(|kind| kind.to_str().ok()),
+            Some(PNG_TYPE)
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test_case(CODEBERG, FORGEJO_HOST, CODEBERG_ONLY; "codeberg_elsewhere")]
+    #[test_case(FORGEJO, CODEBERG_HOST, CONNECT_AS_CODEBERG; "codeberg_as_forgejo")]
+    #[test_case(GITEA, FORGEJO_HOST, RUNS_FORGEJO; "forgejo_as_gitea")]
+    fn a_gitea_family_host_of_another_service_is_invalid(
+        integration: &str,
+        host: &str,
+        error: &str,
+    ) {
+        let (server, token) = fixture_server();
+
+        let refused = connect_service(&server, &token, integration, host);
+
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+        assert_eq!(
+            body(&refused),
+            json!({ "error": error, "reason": "invalid", "retry_at": null })
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_host_connected_as_forgejo_conflicts_as_gitea() {
+        let (server, token) = fixture_server();
+        connected(&server, &token, FORGEJO, FORGEJO_HOST);
+
+        let refused = connect_service(&server, &token, GITEA, FORGEJO_HOST);
+
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+        assert_eq!(
+            body(&refused),
+            json!({ "error": FORGEJO_HOST_TAKEN, "reason": "conflict", "retry_at": null })
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_codeberg_rate_limit_answers_when_to_retry() {
+        let (server, token) = fixture_server();
+        let connection = connected(&server, &token, CODEBERG, CODEBERG_HOST);
+
+        let refused = send(
+            &server,
+            &token,
+            Method::GET,
+            &format!("{ISSUES_PATH}?connection={connection}&repo={REPO}&query="),
+            None,
+        );
+
+        assert_eq!(
+            refused.status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "{}",
+            refused.body
+        );
+        let refused = body(&refused);
+        assert_eq!(refused["reason"], "rate_limited");
+        assert!(refused["retry_at"].is_string(), "{refused}");
     }
 
     #[test]

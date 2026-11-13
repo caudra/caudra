@@ -1,0 +1,28 @@
+{
+  "status": 200,
+  "body": {
+    "id": 1,
+    "login": "ada",
+    "login_name": "",
+    "source_id": 0,
+    "full_name": "Ada Lovelace",
+    "email": "ada@noreply.codeberg.org",
+    "avatar_url": "https://codeberg.org/avatars/8c8d357b5e872bbacd45197626bd5759",
+    "html_url": "https://codeberg.org/ada",
+    "language": "en-US",
+    "is_admin": false,
+    "last_login": "0001-01-01T00:00:00Z",
+    "created": "2025-06-01T08:00:00Z",
+    "restricted": false,
+    "active": true,
+    "prohibit_login": false,
+    "location": "",
+    "website": "",
+    "description": "",
+    "visibility": "public",
+    "followers_count": 0,
+    "following_count": 0,
+    "starred_repos_count": 0,
+    "username": "ada"
+  }
+}
