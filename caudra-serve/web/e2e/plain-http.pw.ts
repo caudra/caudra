@@ -75,7 +75,7 @@ test("cite, grab and screenshot add to the composer on a page served over plain 
     await expect(page.locator(".xterm-helper-textarea")).toBeFocused()
     await page.keyboard.type(`printf '\\e[?1004h\\e]52;c;%s\\a' "$(printf hi | base64)"; stty -icanon -echo min 0 time 20; cat -v > ${FOCUS_LOG}; stty sane; printf '\\e[?1004l'; touch ${FOCUS_DONE}`)
     await page.keyboard.press("Enter")
-    await expect(page.locator("[data-sonner-toast]").filter({ hasText: "Copied to the clipboard" })).toBeVisible()
+    await expect(page.locator("[data-sonner-toast]").filter({ hasText: "The terminal copied 2 characters" })).toBeVisible()
     await expect.poll(() => access(join(project, FOCUS_DONE)).then(() => true, () => false), { timeout: 10_000 }).toBe(true)
     expect(await readFile(join(project, FOCUS_LOG), "utf8")).not.toContain(FOCUS_OUT)
     await page.getByTestId("close-terminal").click()

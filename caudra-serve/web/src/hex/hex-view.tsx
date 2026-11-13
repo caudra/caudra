@@ -1,6 +1,6 @@
 import { useEffect, useEffectEvent, useId, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import { useVirtualizer } from "@tanstack/react-virtual"
-import { copyText } from "@/lib/clipboard"
+import { copyText, counted } from "@/lib/clipboard"
 import { Inspector } from "./inspector"
 import { CHUNK_SIZE, COPY_LIMIT, COPY_TOO_LARGE, INVALID_OFFSET, chunksFor, clampOffset, encodeSelection, formatByte, formatOffset, parseOffset, printable, type CopyFormat } from "./model"
 import { ChunkCache, readSelection, type HexSource } from "./source"
@@ -12,7 +12,8 @@ export const GO = "Go"
 export const COPY_HEX = "Copy hex"
 export const COPY_TEXT = "Copy text"
 export const COPY_BASE64 = "Copy base64"
-export const COPIED = "Selection copied."
+/** What the status says after copying `length` bytes, never the bytes themselves. */
+export const copiedBytes = (length: number) => `Copied ${counted(length, "byte", "bytes")}.`
 export const COPY_FAILED = "Could not copy the selection."
 export const LOAD_FAILED = "Could not load file bytes."
 const ROW_HEIGHT = 28
@@ -123,7 +124,7 @@ export function HexView({ source, jumpTo, label = HEX_LABEL, className = "" }: H
       const bytes = await readSelection(source, start, length, controller.signal)
       controller.signal.throwIfAborted()
       await copyText(encodeSelection(bytes, format))
-      if (!controller.signal.aborted) setMessage(COPIED)
+      if (!controller.signal.aborted) setMessage(copiedBytes(length))
     } catch {
       if (!controller.signal.aborted) setMessage(COPY_FAILED)
     } finally {

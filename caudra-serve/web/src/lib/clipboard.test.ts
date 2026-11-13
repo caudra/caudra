@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test"
 
-import { copyText } from "@/lib/clipboard"
+import { copiedImage, copiedLabel, copyText, couldNotCopy, sizeOf } from "@/lib/clipboard"
 
 const TEXT = "copied text"
 const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard")
@@ -125,4 +125,25 @@ test("the clipboard API is used where the page has it", async () => {
   Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true })
   await copyText(TEXT)
   expect(writeText).toHaveBeenCalledWith(TEXT)
+})
+
+test.each([
+  ["", "0 characters"],
+  ["a", "1 character"],
+  ["sk-secret-token", "15 characters"],
+  ["héllo 👋", "7 characters"],
+  ["one line\n", "9 characters"],
+  ["one\ntwo", "2 lines"],
+  ["one\ntwo\nthree\n", "3 lines"],
+  ["x".repeat(1234), "1,234 characters"]
+])("sizeOf(%j) is %s", (text, size) => {
+  expect(sizeOf(text)).toBe(size)
+})
+
+test("a copy names an identifier, sizes other text, and never shows the text", () => {
+  expect(copiedLabel("/home/me/project", "Path", false)).toBe("Path copied")
+  expect(copiedLabel("hunter2\nhunter3", "Text", true)).toBe("Copied 2 lines")
+  expect(copiedLabel("hunter2", "Text", true)).not.toContain("hunter2")
+  expect(couldNotCopy("Commit ID")).toBe("Could not copy the commit ID")
+  expect(copiedImage(1200, 800)).toBe("Copied a 1,200 × 800 image")
 })

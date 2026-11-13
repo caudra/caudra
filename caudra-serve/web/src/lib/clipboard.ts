@@ -3,6 +3,11 @@ import { toast } from "sonner"
 const COPY_REFUSED = "The browser refused to copy."
 /** Open menus and dialogs, which take focus back from any element outside them. */
 const FOCUS_TRAP = '[role="menu"], [role="dialog"], [role="alertdialog"]'
+const COPIED_TOAST = "copied"
+const COPIED_TOAST_MS = 2000
+const COUNT = new Intl.NumberFormat()
+const NEWLINE = "\n"
+const SURROGATE_PAIR = /[\uD800-\uDBFF][\uDC00-\uDFFF]/g
 
 /** Copies `text` by filling the copy event the copy command sends, which
  * leaves the focus where it is, so a terminal that reports focus to its
@@ -56,7 +61,46 @@ export async function copyText(text: string): Promise<void> {
   }
 }
 
-/** Copies `text`, and says whether `what` was copied. */
-export function copy(text: string, what: string) {
-  void copyText(text).then(() => toast(`${what} copied`)).catch(() => toast.error(`Could not copy the ${what.toLowerCase()}`))
+/** `count` of a unit, as in "1 line" or "1,204 characters". */
+export function counted(count: number, one: string, many: string): string {
+  return `${COUNT.format(count)} ${count === 1 ? one : many}`
+}
+
+/** How big `text` is: its lines when it has more than one, else its characters. */
+export function sizeOf(text: string): string {
+  const lines = text.split(NEWLINE).length - (text.endsWith(NEWLINE) ? 1 : 0)
+  if (lines > 1) return counted(lines, "line", "lines")
+  return counted(text.length - (text.match(SURROGATE_PAIR)?.length ?? 0), "character", "characters")
+}
+
+/** What a copy says it copied: a name such as a path by its kind, as in
+ * "Path copied", and other text by its size, as in "Copied 3 lines". Never
+ * the text itself, which can be a token or a password, and a toast is read
+ * aloud. */
+export function copiedLabel(text: string, what: string, sized: boolean): string {
+  return sized ? `Copied ${sizeOf(text)}` : `${what} copied`
+}
+
+/** What copying an image of `width` by `height` pixels says. */
+export function copiedImage(width: number, height: number): string {
+  return `Copied a ${COUNT.format(width)} × ${COUNT.format(height)} image`
+}
+
+/** Says `label` in a toast that a later copy from the same `source` replaces. */
+export function sayCopied(label: string, source: string) {
+  toast(label, { id: `${COPIED_TOAST}-${source}`, duration: COPIED_TOAST_MS })
+}
+
+/** Copies `text`, and says what was copied: `what` names it, or its size
+ * when `sized`. Copies from one `source` share a toast. */
+export function copy(text: string, what: string, sized = false, source = what) {
+  copyText(text).then(
+    () => sayCopied(copiedLabel(text, what, sized), source),
+    () => toast.error(couldNotCopy(what))
+  )
+}
+
+/** What a failed copy of `what` says. */
+export function couldNotCopy(what: string): string {
+  return `Could not copy the ${what.charAt(0).toLowerCase()}${what.slice(1)}`
 }

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react"
 import { flushSync } from "react-dom"
 import { KeyboardIcon } from "lucide-react"
 import { useTouchTargets } from "@/hooks/use-mobile"
+import { copiedLabel, sayCopied } from "@/lib/clipboard"
 import { AreaSelect, type AreaControl } from "./area-select"
 import type { Frame } from "./client"
 import {
@@ -17,6 +18,7 @@ import {
 import type { ClientMessage, ServerMessage } from "./schema"
 
 const ESCAPE_WINDOW_MS = 600
+const SELECTION = "Selection"
 const TEXT_ANCHOR = "\u200b"
 const TOUCH_EVENTS = {
   touchstart: "touchStart",
@@ -279,6 +281,7 @@ export default function Screencast({
         event.preventDefault()
         event.stopPropagation()
         event.clipboardData.setData("text/plain", selectionRef.current)
+        if (selectionRef.current) sayCopied(copiedLabel(selectionRef.current, SELECTION, true), SELECTION)
       }}
     >
       <div ref={stage} className="browser-stage" data-keyboard-surface>
