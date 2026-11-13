@@ -168,6 +168,40 @@ impl LiveSession<'_> {
     }
 }
 
+/// The session's background tasks and workflow runtime held still for a workspace
+/// transition its front end runs, until dropped.
+pub struct TransitionHold {
+    _background: Option<BackgroundTransition>,
+    _workflow: Option<WorkflowTransition>,
+}
+
+impl TransitionHold {
+    /// Holds `background` still once its running tasks drained, then `workflow`, which answers
+    /// once the request it runs is done.
+    pub async fn hold(
+        background: Option<&BackgroundTasks>,
+        workflow: Option<&WorkflowHandle>,
+    ) -> Result<Self, String> {
+        let background = match background {
+            Some(tasks) => Some(tasks.suspend_settled().await?),
+            None => None,
+        };
+        let workflow = match workflow {
+            Some(workflow) => Some(
+                workflow
+                    .suspend()
+                    .await
+                    .map_err(|error| error.to_string())?,
+            ),
+            None => None,
+        };
+        Ok(Self {
+            _background: background,
+            _workflow: workflow,
+        })
+    }
+}
+
 /// The session's background tasks and workflow runs held still while its
 /// workspace moves, the workflow runtime already bound to the new one.
 pub struct WorkspaceReservation {

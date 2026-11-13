@@ -93,6 +93,8 @@ pub const STALE_INVOCATION: &str =
 pub const CLOSED: &str = "background task admission is closed; an explicit user turn must rearm it";
 const ADMISSION_CANCELLED: &str = "background task admission cancelled";
 pub const TRANSITION: &str = "background task admission is reserved for a workspace transition";
+const TRANSITION_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+const TRANSITION_BUSY: &str = "Wait for background tasks to settle before changing the workspace";
 const FOREIGN_SESSION: &str = "task context belongs to a different session";
 const SELECTED_HISTORY_MISSING: &str = "selected task history version is unavailable";
 const FAILED_TASK_REQUIRED: &str =
@@ -2228,6 +2230,22 @@ impl BackgroundTasks {
             tasks: self.clone(),
             token,
         })
+    }
+
+    /// [`Self::suspend`] once the tasks running drained, refusing while any is active.
+    pub async fn suspend_settled(&self) -> Result<BackgroundTransition, String> {
+        let transition = self.suspend()?;
+        if self.active_count() != 0 {
+            return Err(TRANSITION_BUSY.into());
+        }
+        transition
+            .drain()
+            .or(async {
+                Timer::after(TRANSITION_DRAIN_TIMEOUT).await;
+                Err(TRANSITION_BUSY.into())
+            })
+            .await?;
+        Ok(transition)
     }
 
     pub fn owns_event(&self, envelope: &Envelope) -> bool {

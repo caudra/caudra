@@ -22,8 +22,10 @@ use caudra_agent::session::control::{
     TaskGuideReceipt, TaskGuideState, Transition, TransitionReceipt, UnsupportedControl,
 };
 use caudra_agent::session::query::{SessionQuery, ToolsPreviewSelection};
+use caudra_agent::session::transition::TransitionHold;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::types::Answerer;
+use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{AgentInput, AgentMode, McpCommand, QueueDelivery, SettingsChange};
 use caudra_automation::request::{AutomationRequest, SessionSignal};
 use caudra_automation::snapshot::PauseSource;
@@ -73,6 +75,9 @@ pub const CHANGE_PRIVACY: &str = "Changing who sees the session";
 /// What a request that holds the session's own runs for a worktree removal does, held to the
 /// link's policy as what runs code is: the removal deletes the session's files on the host.
 pub const VACATE_WORKTREE: &str = "Removing the session's worktree";
+/// What a request that holds the session's work still for a workspace change does, held to the
+/// link's policy as what runs code is: the change moves where the session's code runs.
+pub const HOLD_TRANSITION: &str = "Holding the session's work for a workspace change";
 /// What a prompt or mode that names a plan file on the host does, held to the link's policy as
 /// what runs code is: the session reads that file, and writes it while it plans.
 pub const PLAN_IN_FILE: &str = "Planning in a file on the host";
@@ -117,6 +122,8 @@ pub trait ChunkSource: Send + Sync {
     fn read(&self, read: &WireRead) -> Option<WireChunk>;
     /// The session's task runtime as it stands.
     fn tasks(&self) -> Option<BackgroundTasks>;
+    /// The session's workflow runtime as it stands.
+    fn workflow(&self) -> Option<WorkflowHandle>;
     /// Holds `json` for the link to read a chunk at a time.
     fn hold(&self, json: String) -> WireValueRef;
     /// The transcript an interrupted task saved before the session's reopening.
@@ -263,6 +270,17 @@ pub struct HostRpc {
     /// Whether the attachment holds the session's own runs for a removal, which it lets go
     /// of when the link drops.
     holds_for_removal: AtomicBool,
+    /// What the attachment holds still for a workspace transition its tab runs, which it lets
+    /// go of when the link drops.
+    transition: Arc<Mutex<TransitionHolds>>,
+}
+
+/// What a link holds still of the session for a workspace transition its tab runs. A hold
+/// landing after a release asked since it was asked lets go at once.
+#[derive(Default)]
+struct TransitionHolds {
+    releases: u64,
+    held: Option<TransitionHold>,
 }
 
 impl HostRpc {
@@ -282,6 +300,7 @@ impl HostRpc {
             operations,
             chunks,
             holds_for_removal: AtomicBool::new(false),
+            transition: Arc::default(),
         }
     }
 
@@ -290,6 +309,7 @@ impl HostRpc {
     /// An operation it already began runs on, and its outcome stays for a status check.
     pub async fn serve(&self, requests: Receiver<WireRequest>, replies: Sender<WireReply>) {
         self.serve_requests(requests, replies).await;
+        self.release_transition();
         let released =
             self.request(|reply| SessionCommand::Queue(self.hold(HoldChange::Release, reply)));
         if let Err(error) = released.await {
@@ -534,7 +554,13 @@ impl HostRpc {
                 })
             }
             WireOperation::Transition { transition } => {
+                let moves = matches!(transition, WireTransition::Rebind { .. });
                 let transition = resolved(self.intents.transition(transition)).await?;
+                if moves {
+                    // The session's own move holds its work from here on, which the link's
+                    // hold would refuse.
+                    self.release_transition();
+                }
                 self.ask(
                     |reply| SessionCommand::Transition { transition, reply },
                     |TransitionReceipt {
@@ -1047,6 +1073,20 @@ impl HostRpc {
                     flag,
                 )
             }
+            WireOperation::HoldTransition {
+                hold: false,
+                workflow: _,
+            } => {
+                self.release_transition();
+                Box::pin(future::ready(Ok(WireOutcome::Done)))
+            }
+            WireOperation::HoldTransition {
+                hold: true,
+                workflow,
+            } => {
+                self.admit_code(Some(HOLD_TRANSITION.to_owned()))?;
+                self.hold_transition(workflow)
+            }
             WireOperation::Automation { request } => {
                 self.admit_code(automation_code(&request))?;
                 let controlling =
@@ -1060,6 +1100,35 @@ impl HostRpc {
                 })
             }
         })
+    }
+
+    /// Holds the session's background tasks still, and its workflow runtime with `workflow`,
+    /// answered once they are. A release asked meanwhile lets the hold go as it lands.
+    fn hold_transition(&self, workflow: bool) -> Pending {
+        let releases = locked(&self.transition).releases;
+        let background = self.chunks.tasks();
+        let workflow = workflow.then(|| self.chunks.workflow()).flatten();
+        let holds = Arc::clone(&self.transition);
+        Box::pin(async move {
+            let hold = TransitionHold::hold(background.as_ref(), workflow.as_ref())
+                .await
+                .map_err(|message| WireControlError::Failed { message })?;
+            let mut holds = locked(&holds);
+            if holds.releases == releases {
+                holds.held = Some(hold);
+            }
+            Ok(WireOutcome::Done)
+        })
+    }
+
+    /// Lets go of what the link holds for a workspace transition, and of a hold still landing.
+    fn release_transition(&self) {
+        let released = {
+            let mut holds = locked(&self.transition);
+            holds.releases += 1;
+            holds.held.take()
+        };
+        drop(released);
     }
 
     /// The interrupted task's transcript, read from what the session's reopening found.
@@ -1415,9 +1484,11 @@ mod tests {
     use crate::policy::RUNS_CODE;
     use crate::test_support::OFFLINE_SPEC;
     use caudra_agent::native::{WireValueChunk, WireValueRef};
+    use caudra_agent::session::control::WorkspaceRebindTarget;
+    use caudra_config::PermissionsConfig;
     use caudra_workspace::PlanRef;
 
-    const SESSION_COMMANDS: usize = 36;
+    const SESSION_COMMANDS: usize = 37;
     const PICK_UNADOPTED: &str =
         "a link's pick must have the session put it in force once nothing runs";
     const QUEUE_REQUESTS: usize = 18;
@@ -1433,7 +1504,6 @@ mod tests {
     const SNAPSHOT_REACHED: &str = "a snapshot read reached the session as a request";
     const REUSED_REACHED: &str = "a reused operation id reached the session";
     const NO_FORK: &str = "this host adopts no fork";
-    const NO_REBIND: &str = "this host rebinds nowhere";
     const RESTORE_NOTICE: &str = "Reverted 2 files";
     const QUERY_REVISION: u64 = 7;
     const PROVIDER: &str = "openai";
@@ -1588,6 +1658,10 @@ mod tests {
                 worktree: Some(PathBuf::from(WORKTREE)),
             }),
             Kind::SetPrivate => Row::Served(Op::SetPrivate { private: true }),
+            Kind::HoldTransition => Row::Served(Op::HoldTransition {
+                hold: true,
+                workflow: true,
+            }),
             Kind::SaveClientState => {
                 Row::HostOnly("only the controller that opened the slot saves its state (N4)")
             }
@@ -1729,7 +1803,12 @@ mod tests {
                     name,
                     profile: None,
                 }),
-                WireTransition::Rebind { .. } => Err(NO_REBIND.into()),
+                WireTransition::Rebind { cwd } => {
+                    Ok(Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
+                        cwd,
+                        permissions: PermissionsConfig::default(),
+                    })))
+                }
             })
         }
 
@@ -1789,6 +1868,10 @@ mod tests {
 
         fn tasks(&self) -> Option<BackgroundTasks> {
             self.0.clone()
+        }
+
+        fn workflow(&self) -> Option<WorkflowHandle> {
+            None
         }
 
         fn hold(&self, json: String) -> WireValueRef {
@@ -1947,6 +2030,7 @@ mod tests {
                 SessionCommand::SendInput { .. }
                 | SessionCommand::Vacate { .. }
                 | SessionCommand::SetPrivate { .. }
+                | SessionCommand::HoldTransition { .. }
                 | SessionCommand::SaveClientState { .. } => panic!("{HOST_ONLY_REACHED}"),
                 SessionCommand::Query { query, reply } => reply.send(Ok(Revisioned {
                     revision: QUERY_REVISION,

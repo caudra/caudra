@@ -539,6 +539,13 @@ pub enum WireOperation {
     Vacate {
         worktree: Option<PathBuf>,
     },
+    /// Holds the session's background tasks still, and its workflow runtime with `workflow`,
+    /// for a workspace transition the tab runs, answered once they are. Without `hold` it lets
+    /// them go, as the link ending does and as a move the link asks of the session does.
+    HoldTransition {
+        hold: bool,
+        workflow: bool,
+    },
 }
 
 /// A chunk of a reference this link was sent, from `start`.

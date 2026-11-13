@@ -11,7 +11,7 @@ use arc_swap::ArcSwap;
 use caudra_acp::{AttachedSession, NativeAttachment, NativeReads, Open, StopFence, TabParams};
 use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::autopilot::AutopilotHandle;
-use caudra_agent::background::{BackgroundTasks, BackgroundTransition};
+use caudra_agent::background::BackgroundTasks;
 use caudra_agent::context::{ContextKey, ContextStore};
 use caudra_agent::headless::{
     Broadcast, InteractiveRun, RunStarts, SessionShares, SubmissionRefusal, Submitting,
@@ -30,7 +30,7 @@ use caudra_agent::session::peer_steward::{PeerHold, PeerSlot};
 use caudra_agent::session::scheduler::DeliveryReport;
 use caudra_agent::session::session_queue::SessionQueue;
 pub(crate) use caudra_agent::session::sidecars::task_context;
-use caudra_agent::session::transition::{BoundarySwap, Swap};
+use caudra_agent::session::transition::{BoundarySwap, Swap, TransitionHold};
 use caudra_agent::session::{
     BacklogLimits, ClientAutomations, EnvelopeSender, NativeSubscription, RunCancels,
     SessionAutomations, SessionEvents, SessionResourceSlot, SessionRuntimes, SessionSelection,
@@ -67,10 +67,7 @@ pub(crate) use caudra_agent::session::{BtwPrompt, SharedBtwPrompt, ToolsPreviewS
 
 pub(crate) type SharedMode = Arc<ArcSwap<AgentMode>>;
 
-const TRANSITION_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 const HISTORY_RESTORE_FAILED: &str = "Failed to restore history";
-const BACKGROUND_TRANSITION_BUSY: &str =
-    "Wait for background tasks to settle before changing the workspace";
 pub(crate) const REOPEN_ABANDONED: &str = "the session stopped opening before it was attached";
 
 /// Numbers every attachment a tab takes up, so a reply that comes after its tab attached anew
@@ -117,24 +114,92 @@ fn announces(selection: &SessionSelection, pick: &SessionModel) -> bool {
 #[cfg(test)]
 pub(crate) fn reserve_background_transition(
     tasks: &BackgroundTasks,
-) -> Result<BackgroundTransition, String> {
-    smol::block_on(suspend_background(tasks))
+) -> Result<TransitionHold, String> {
+    smol::block_on(TransitionHold::hold(Some(tasks), None))
 }
 
-/// Holds `tasks` still once the ones running drained, refusing while any is active.
-pub(crate) async fn suspend_background(
-    tasks: &BackgroundTasks,
-) -> Result<BackgroundTransition, String> {
-    let transition = tasks.suspend()?;
-    if tasks.active_count() != 0 {
-        return Err(BACKGROUND_TRANSITION_BUSY.into());
+/// What a workspace transition holds still of a tab's session: its runtimes in process, or the
+/// session on the host that runs it.
+pub(crate) enum TransitionSource {
+    Local {
+        background: Option<BackgroundTasks>,
+        workflow: Option<WorkflowHandle>,
+    },
+    Hosted {
+        control: Arc<dyn SessionControl>,
+        workflow: bool,
+    },
+}
+
+impl TransitionSource {
+    /// Holds the session's background tasks still, and with `workflow` its workflow runtime,
+    /// answered once they are.
+    pub(crate) async fn hold(self) -> Result<SessionTransition, String> {
+        match self {
+            Self::Local {
+                background,
+                workflow,
+            } => Ok(SessionTransition {
+                _local: Some(TransitionHold::hold(background.as_ref(), workflow.as_ref()).await?),
+                _hosted: None,
+            }),
+            Self::Hosted { control, workflow } => {
+                let (reply, answer) = ControlReply::channel();
+                control
+                    .request(
+                        SessionCommand::HoldTransition {
+                            hold: true,
+                            workflow,
+                            reply,
+                        }
+                        .into(),
+                    )
+                    .map_err(|error| error.to_string())?;
+                let mut hosted = HostedTransition(Some(control));
+                match answer
+                    .recv_async()
+                    .await
+                    .unwrap_or(Err(ControlError::Closed))
+                {
+                    Ok(()) => Ok(SessionTransition {
+                        _local: None,
+                        _hosted: Some(hosted),
+                    }),
+                    Err(error) => {
+                        hosted.0 = None;
+                        Err(error.to_string())
+                    }
+                }
+            }
+        }
     }
-    future::or(transition.drain(), async {
-        smol::Timer::after(TRANSITION_DRAIN_TIMEOUT).await;
-        Err(BACKGROUND_TRANSITION_BUSY.into())
-    })
-    .await?;
-    Ok(transition)
+}
+
+/// What a tab holds still of its session for a workspace transition, until dropped.
+pub(crate) struct SessionTransition {
+    _local: Option<TransitionHold>,
+    _hosted: Option<HostedTransition>,
+}
+
+/// The hold the host keeps on a session a tab joined, let go once dropped. A hold the host
+/// takes after this was dropped mid-ask is let go too, as the release reaches it after. A hold
+/// the host refused leaves nothing to let go.
+struct HostedTransition(Option<Arc<dyn SessionControl>>);
+
+impl Drop for HostedTransition {
+    fn drop(&mut self) {
+        let Some(control) = self.0.take() else {
+            return;
+        };
+        let release = SessionCommand::HoldTransition {
+            hold: false,
+            workflow: false,
+            reply: ControlReply::ignored(),
+        };
+        if let Err(error) = control.request(release.into()) {
+            warn!(%error, "the host kept a joined tab's transition hold until its link drops");
+        }
+    }
 }
 
 /// A tab's view of the session runtime it attached: the runtime runs the session, and the tab
@@ -498,6 +563,21 @@ impl AgentHandles {
     /// The session's background tasks, as the runtime last started them.
     pub(crate) fn background(&self) -> Option<BackgroundTasks> {
         self.read_resources.load().background.clone()
+    }
+
+    /// What a workspace transition holds still of the session, its workflow runtime only with
+    /// `workflow`: a joined tab's host holds it for the tab.
+    pub(crate) fn transition_source(&self, workflow: bool) -> TransitionSource {
+        match self.copied {
+            Some(_) => TransitionSource::Hosted {
+                control: Arc::clone(&self.control),
+                workflow,
+            },
+            None => TransitionSource::Local {
+                background: self.background(),
+                workflow: workflow.then(|| self.workflow_handle()).flatten(),
+            },
+        }
     }
 
     fn task_runtime(&self) -> Option<TaskRuntime> {

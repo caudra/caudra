@@ -24,6 +24,7 @@ use caudra_agent::session::control::{Controller, SessionControl};
 use caudra_agent::session::events::RemoteEvent;
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::{RunCancels, SessionResourceSlot, SharedBtwPrompt, WeakRuntimes};
+use caudra_agent::workflow::WorkflowHandle;
 use caudra_providers::Message;
 use caudra_storage::id::CaudraId;
 use flume::Receiver;
@@ -509,6 +510,10 @@ impl ChunkSource for LinkChunks {
 
     fn tasks(&self) -> Option<BackgroundTasks> {
         self.resources.load().background.clone()
+    }
+
+    fn workflow(&self) -> Option<WorkflowHandle> {
+        self.resources.load().workflow.clone()
     }
 
     fn hold(&self, json: String) -> WireValueRef {

@@ -77,7 +77,8 @@ use crate::sandbox::{
     SandboxControl, SandboxReadiness,
 };
 use caudra_agent::autopilot::autopilot_caveats;
-use caudra_agent::background::{BackgroundTasks, BackgroundTransition};
+#[cfg(test)]
+use caudra_agent::background::BackgroundTasks;
 use caudra_agent::code::runner as code_runner;
 use caudra_agent::command::CustomCommand;
 use caudra_agent::config_watch::ConfigSource;
@@ -97,7 +98,6 @@ use caudra_agent::session::restore_guard::RestoreGuard;
 use caudra_agent::session::scheduler::{AutomaticInput, DeliveryReport, SessionFacts, Verdict};
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::AutopilotEvent;
-use caudra_agent::workflow::{WorkflowHandle, WorkflowTransition};
 use caudra_agent::worktree::git::Git;
 use caudra_agent::worktree::{
     Backend, CloseRequest, RemoveRequest, Request as WorktreeRequest, counterpart, label,
@@ -157,7 +157,8 @@ use ratatui::CompletedFrame;
 use serde_json::json;
 use tracing::{info, warn};
 
-use crate::agent::{AgentCommand, AgentHandles, ModelSlot};
+pub(crate) use crate::agent::SessionTransition;
+use crate::agent::{AgentCommand, AgentHandles, ModelSlot, TransitionSource};
 use crate::app::decisions::feature_saved;
 use crate::app::permission_editor::{
     ConversationPermissions, GrantRow, attach_session_permissions,
@@ -2461,11 +2462,6 @@ pub(crate) struct EventLoop<'t> {
     pointer: PointerOutput,
 }
 
-pub(crate) struct SessionTransition {
-    _background: Option<BackgroundTransition>,
-    _workflow: Option<WorkflowTransition>,
-}
-
 impl SessionTransition {
     fn release_settled<'a>(
         reservations: &mut Vec<Self>,
@@ -2484,29 +2480,10 @@ impl SessionTransition {
         true
     }
 
-    /// Holds a session's background tasks still, then its workflow runtime, which answers
-    /// once the request it runs is done.
-    async fn reserve_held(
-        background: Option<BackgroundTasks>,
-        workflow: Option<WorkflowHandle>,
-    ) -> Result<Self, String> {
-        let background = match background {
-            Some(tasks) => Some(crate::agent::suspend_background(&tasks).await?),
-            None => None,
-        };
-        let workflow = match workflow {
-            Some(workflow) => Some(
-                workflow
-                    .suspend()
-                    .await
-                    .map_err(|error| error.to_string())?,
-            ),
-            None => None,
-        };
-        Ok(Self {
-            _background: background,
-            _workflow: workflow,
-        })
+    /// Holds what `source` names of a session still: its background tasks, then its workflow
+    /// runtime, which answers once the request it runs is done.
+    async fn reserve_held(source: TransitionSource) -> Result<Self, String> {
+        source.hold().await
     }
 
     /// [`Self::reserve_held`] for every tab in order, as a future that waits on no tab's loop.
@@ -2515,17 +2492,12 @@ impl SessionTransition {
     ) -> impl Future<Output = Result<Vec<Self>, String>> + Send + 'static {
         let held: Vec<_> = sessions
             .into_iter()
-            .map(|runtime| {
-                (
-                    runtime.handles.background(),
-                    runtime.handles.workflow_handle(),
-                )
-            })
+            .map(|runtime| runtime.handles.transition_source(true))
             .collect();
         async move {
             let mut reserved = Vec::with_capacity(held.len());
-            for (background, workflow) in held {
-                reserved.push(Self::reserve_held(background, workflow).await?);
+            for source in held {
+                reserved.push(Self::reserve_held(source).await?);
             }
             Ok(reserved)
         }
@@ -2543,7 +2515,7 @@ impl SessionTransition {
     fn reserve_background_off_loop(
         handles: &AgentHandles,
     ) -> flume::Receiver<Result<Self, String>> {
-        answer_off_loop(Self::reserve_held(handles.background(), None))
+        answer_off_loop(Self::reserve_held(handles.transition_source(false)))
     }
 }
 
@@ -7692,10 +7664,13 @@ mod tests {
             app.state.session.id,
         ))
         .unwrap();
-        let mut reservations = vec![SessionTransition {
-            _background: Some(tasks.suspend().unwrap()),
-            _workflow: None,
-        }];
+        let mut reservations = vec![
+            smol::block_on(SessionTransition::reserve_held(TransitionSource::Local {
+                background: Some(tasks.clone()),
+                workflow: None,
+            }))
+            .unwrap(),
+        ];
         let scope = TransferScope {
             conversation: app.state.session.id,
             binding: StoredWorkspaceBinding::local_from_cwd("/tmp"),
@@ -9516,8 +9491,7 @@ mod tests {
         let (mut runtime, ctx) = idle_runtime_with_context();
         runtime.app.input_box.set_input(RESTORED_DRAFT.into());
         let reserved = smol::block_on(SessionTransition::reserve_held(
-            runtime.handles.background(),
-            runtime.handles.workflow_handle(),
+            runtime.handles.transition_source(true),
         ))
         .unwrap();
         runtime.restore_transitions.push(reserved);

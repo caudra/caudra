@@ -1020,6 +1020,15 @@ pub enum SessionCommand {
         worktree: Option<PathBuf>,
         reply: ControlReply<bool>,
     },
+    /// Holds the session's background tasks still, and its workflow runtime with `workflow`,
+    /// for a workspace transition the tab runs, answering once they are held. Without `hold` it
+    /// lets them go. Only a host serving the session across a link takes it: a tab running the
+    /// session in process holds its runtimes itself.
+    HoldTransition {
+        hold: bool,
+        workflow: bool,
+        reply: ControlReply<()>,
+    },
     /// Keeps `state` in the session's record from now on, and answers once it is stored.
     SaveClientState {
         state: Box<ClientState>,
@@ -1300,6 +1309,7 @@ impl SessionCommand {
             Self::Mcp { .. } => UnsupportedControl::Mcp,
             Self::AutomationSignal { .. } => UnsupportedControl::Automation,
             Self::Vacate { .. } | Self::HoldForRemoval { .. } => UnsupportedControl::Vacate,
+            Self::HoldTransition { .. } => UnsupportedControl::Tasks,
             Self::SaveClientState { .. } => UnsupportedControl::ClientState,
             Self::ClientSpend(_) => UnsupportedControl::ClientSpend,
             Self::Query { .. } => UnsupportedControl::Query,
@@ -1337,6 +1347,7 @@ impl SessionCommand {
             | Self::Mcp { reply, .. }
             | Self::AutomationSignal { reply, .. }
             | Self::Vacate { reply, .. }
+            | Self::HoldTransition { reply, .. }
             | Self::SetPrivate { reply, .. }
             | Self::SaveClientState { reply, .. } => reply.send(Err(error)),
             Self::Answer { reply, .. }

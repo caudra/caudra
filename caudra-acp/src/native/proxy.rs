@@ -394,6 +394,11 @@ impl RemoteControl {
             SessionCommand::HoldForRemoval { worktree, reply } => {
                 self.ask(Ok(Op::Vacate { worktree }), reply, flag)
             }
+            SessionCommand::HoldTransition {
+                hold,
+                workflow,
+                reply,
+            } => self.ask(Ok(Op::HoldTransition { hold, workflow }), reply, done),
             command @ (SessionCommand::Fork { .. }
             | SessionCommand::SaveClientState { .. }
             | SessionCommand::AdoptSelection { .. }) => {

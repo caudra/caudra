@@ -277,18 +277,14 @@ impl SessionControls<'_> {
                 }
             };
             if same_workspace {
-                held.push((
-                    runtime.id(),
-                    runtime.handles.background(),
-                    runtime.handles.workflow_handle(),
-                ));
+                held.push((runtime.id(), runtime.handles.transition_source(true)));
             }
         }
         Ok(async move {
             let mut transitions = Vec::with_capacity(held.len());
-            for (session_id, background, workflow) in held {
+            for (session_id, source) in held {
                 transitions.push(
-                    SessionTransition::reserve_held(background, workflow)
+                    SessionTransition::reserve_held(source)
                         .await
                         .map_err(|_| ControlError::Busy { session_id })?,
                 );
@@ -415,8 +411,7 @@ pub(super) fn prepare_workspace_rebind(
         .map(|&index| {
             let handles = &sessions[index].handles;
             smol::block_on(SessionTransition::reserve_held(
-                handles.background(),
-                handles.workflow_handle(),
+                handles.transition_source(true),
             ))
             .map_err(ControlError::Failed)
         })
@@ -832,6 +827,9 @@ impl SessionRuntime {
             }
             SessionCommand::HoldForRemoval { reply, .. } => {
                 reply.send(Err(ControlError::Unsupported(UnsupportedControl::Vacate)))
+            }
+            SessionCommand::HoldTransition { reply, .. } => {
+                reply.send(Err(ControlError::Unsupported(UnsupportedControl::Tasks)))
             }
             SessionCommand::CommitSelection { reply, .. } => reply.send(Err(
                 ControlError::Unsupported(UnsupportedControl::SelectSettings),
@@ -4451,8 +4449,7 @@ mod tests {
             .set_input(GUARDED_DRAFT.into());
         let handles = &event_loop.sessions[0].handles;
         let reserved = smol::block_on(SessionTransition::reserve_held(
-            handles.background(),
-            handles.workflow_handle(),
+            handles.transition_source(true),
         ))
         .unwrap();
         event_loop.sessions[0].restore_transitions.push(reserved);

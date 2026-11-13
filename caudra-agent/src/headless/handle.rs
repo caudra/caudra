@@ -804,7 +804,8 @@ impl InteractiveHandle {
             SessionCommand::ClientSpend(spend) => {
                 announce_host(&self.host_events, AgentEvent::from(*spend));
             }
-            SessionCommand::SetPrivate { reply, .. } => {
+            SessionCommand::SetPrivate { reply, .. }
+            | SessionCommand::HoldTransition { reply, .. } => {
                 reply.send(Err(ControlError::Unsupported(capability)));
             }
         }
