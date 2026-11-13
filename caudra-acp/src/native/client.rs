@@ -5,16 +5,16 @@
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
-use caudra_agent::CancelMap;
 use caudra_agent::native::{
-    CopiedQueue, HeldReader, MirrorError, QueueAsk, SessionCopy, StandIns, TabReportChannels,
+    Asked, CopiedQueue, HeldReader, HostId, MirrorError, SessionCopy, StandIns, TabReportChannels,
     WireTabReport, WireTabReportFrame, WireTranscriptChunk, WireTranscriptRef, WireValueChunk,
     WireValueRef,
 };
 use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::control::ControlError;
+use caudra_agent::{CancelMap, QueueItemId};
 use flume::{Receiver, Sender};
 use smol::future;
 use smol::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -22,8 +22,8 @@ use smol::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use super::channel::{WireChannelFrame, read_frame, write_frame};
 use super::proxy::{RemoteControl, queue_operation};
 use super::rpc::{
-    OperationId, WireChunk, WireOperation, WireOutcome, WireQueueOutcome, WireRead, WireRequest,
-    WireResult,
+    OperationId, WireChunk, WireControlError, WireOperation, WireOutcome, WireQueueOutcome,
+    WireRead, WireRequest, WireResult,
 };
 use super::tasks::HostTasks;
 use crate::locked;
@@ -36,6 +36,7 @@ const NO_SESSION: &str = "the host's snapshot named no session";
 const NO_MODEL: &str = "a remote tab shows its own model, and this tab named none";
 const NO_PERMISSIONS: &str =
     "a remote tab asks through its own permissions, and this tab named none";
+const NEVER_QUEUED: &str = "the host never queued the prompt this names";
 
 /// A chunk of what the host held, once read.
 type Held<T> = Pin<Box<dyn Future<Output = Option<T>> + Send>>;
@@ -74,6 +75,9 @@ pub(super) struct Requests {
 struct OpenRequests {
     outgoing: Sender<WireRequest>,
     waiting: HashMap<OperationId, Sender<WireResult>>,
+    /// The requests that name a prompt the tab queued, which go out under the id the host
+    /// gives it.
+    naming: HashMap<OperationId, HostId>,
 }
 
 /// Ends the channel's requests once whatever reads its replies stops, however it stops.
@@ -97,6 +101,7 @@ impl Requests {
             open: Mutex::new(Some(OpenRequests {
                 outgoing,
                 waiting: HashMap::new(),
+                naming: HashMap::new(),
             })),
             ids,
         }
@@ -105,15 +110,35 @@ impl Requests {
     /// Hands `operation` to the channel in the order asked. Refused as closed once the channel
     /// ended, as it was never sent.
     pub(super) fn submit(&self, operation: WireOperation) -> Result<Asking, ControlError> {
+        self.submit_naming(operation, None)
+    }
+
+    /// Hands `operation` to the channel as [`Self::submit`] does, the prompt it names going out
+    /// under the id `naming` settles on.
+    fn submit_naming(
+        &self,
+        operation: WireOperation,
+        naming: Option<HostId>,
+    ) -> Result<Asking, ControlError> {
         let op = self.ids.next();
         let (reply, replied) = flume::bounded(1);
         let mut open = locked(&self.open);
         let open = open.as_mut().ok_or(ControlError::Closed)?;
+        if let Some(naming) = naming {
+            open.naming.insert(op, naming);
+        }
         if open.outgoing.send(WireRequest { op, operation }).is_err() {
+            open.naming.remove(&op);
             return Err(ControlError::Closed);
         }
         open.waiting.insert(op, reply);
         Ok(Asking { op, replied })
+    }
+
+    fn naming(&self, op: OperationId) -> Option<HostId> {
+        locked(&self.open)
+            .as_mut()
+            .and_then(|open| open.naming.remove(&op))
     }
 
     async fn read(&self, read: WireRead) -> Option<WireChunk> {
@@ -196,7 +221,11 @@ pub async fn attach(
     let (outgoing, requests) = flume::unbounded();
     let (frames, downstream) = flume::unbounded();
     let requests_out = Arc::new(Requests::open(outgoing, ids));
-    let writing = smol::spawn(write_requests(output, requests));
+    let writing = smol::spawn(write_requests(
+        output,
+        requests,
+        Arc::downgrade(&requests_out),
+    ));
     let listings = CopiedQueue::default();
     let reading = smol::spawn(read_frames(
         input,
@@ -294,15 +323,45 @@ pub async fn attach(
 }
 
 /// Writes each request until nobody can ask any more, then ends the channel, which the host
-/// hears as the client letting go.
-async fn write_requests(mut output: impl AsyncWrite + Unpin, requests: Receiver<WireRequest>) {
-    while let Ok(request) = requests.recv_async().await {
+/// hears as the client letting go. A request naming a prompt the tab queued waits for the
+/// host's id for it, and every request behind it waits too, so the host takes each up in the
+/// order asked.
+async fn write_requests(
+    mut output: impl AsyncWrite + Unpin,
+    requests: Receiver<WireRequest>,
+    asking: Weak<Requests>,
+) {
+    while let Ok(mut request) = requests.recv_async().await {
+        if !name_host_prompt(&asking, &mut request).await {
+            continue;
+        }
         if let Err(error) = write_frame(&mut output, &request).await {
             tracing::debug!(%error, "a native channel stopped taking requests");
             return;
         }
     }
     let _ = output.close().await;
+}
+
+/// Puts the host's id for the prompt the tab queued that `request` names in place of the tab's
+/// own, once the host gave it one, and answers whether to send it. A request naming a prompt
+/// the host never queued is refused here and never sent.
+async fn name_host_prompt(asking: &Weak<Requests>, request: &mut WireRequest) -> bool {
+    let Some(naming) = asking
+        .upgrade()
+        .and_then(|asking| asking.naming(request.op))
+    else {
+        return true;
+    };
+    if let (Some(host_id), Some(named)) = (naming.get().await, named_item(&mut request.operation)) {
+        *named = host_id;
+        return true;
+    }
+    if let Some(asking) = asking.upgrade() {
+        let message = NEVER_QUEUED.to_owned();
+        asking.replied(request.op, Err(WireControlError::Refused { message }));
+    }
+    false
 }
 
 /// Hands each reply to whoever waits on it and every other frame to `frames`, until the host
@@ -317,7 +376,7 @@ async fn read_frames(
     loop {
         let downstream = match read_frame::<WireChannelFrame>(&mut input).await {
             Ok(Some(WireChannelFrame::Reply(reply))) => {
-                queue.replied(reply.op.0);
+                queue.replied(reply.op.0, admitted(&reply.result));
                 requests.0.replied(reply.op, reply.result);
                 continue;
             }
@@ -351,6 +410,7 @@ async fn read_frames(
             break;
         }
     }
+    queue.ended();
 }
 
 /// Keeps `copy` current from every frame after its snapshot, and hands the tab each report the
@@ -365,21 +425,26 @@ async fn follow(
 ) {
     enum Next {
         Frame(Downstream),
-        Ask(u64, QueueAsk),
+        Asked,
     }
     loop {
         let next = future::or(
             async { frames.recv_async().await.ok().map(Next::Frame) },
             async {
-                let (token, ask) = queue.asks().recv_async().await.ok()?;
-                Some(Next::Ask(token, ask))
+                loop {
+                    let asked = queue.listen_asks();
+                    if !queue.asks().is_empty() {
+                        return Some(Next::Asked);
+                    }
+                    asked.await;
+                }
             },
         )
         .await;
         let frame = match next {
             Some(Next::Frame(frame)) => frame,
-            Some(Next::Ask(token, ask)) => {
-                ask_host(&queue, &reader.0, token, ask);
+            Some(Next::Asked) => {
+                flush_asks(&queue, &reader.0);
                 continue;
             }
             None => break,
@@ -416,10 +481,16 @@ async fn follow(
 }
 
 /// Asks the host what the tab asked of the queue it shows, and tells `queue` what it answered.
-fn ask_host(queue: &CopiedQueue, requests: &Requests, token: u64, ask: QueueAsk) {
+/// Asks the host everything `queue`'s tab asked and the channel has yet to, in the order asked.
+pub(super) fn flush_asks(queue: &CopiedQueue, requests: &Requests) {
+    queue.flush_asks(|asked| ask_host(queue, requests, asked));
+}
+
+fn ask_host(queue: &CopiedQueue, requests: &Requests, asked: Asked) {
+    let Asked { token, ask, naming } = asked;
     let mut asking = None;
     let asked = queue.ask(token, || {
-        let submitted = requests.submit(queue_operation(ask))?;
+        let submitted = requests.submit_naming(queue_operation(ask), naming)?;
         let op = submitted.op.0;
         asking = Some(submitted);
         Ok::<_, ControlError>(op)
@@ -430,6 +501,36 @@ fn ask_host(queue: &CopiedQueue, requests: &Requests, token: u64, ask: QueueAsk)
     };
     let queue = queue.clone();
     smol::spawn(async move { queue.answered(token, applied(asking.outcome().await)) }).detach();
+}
+
+/// The id the host gave the prompt it answered for with `result`, if it queued one.
+fn admitted(result: &WireResult) -> Option<QueueItemId> {
+    match result {
+        Ok(WireOutcome::QueueAdmission { outcome, .. }) => match outcome {
+            WireQueueOutcome::Started { id, .. }
+            | WireQueueOutcome::Queued { id, .. }
+            | WireQueueOutcome::Steered { id, .. }
+            | WireQueueOutcome::Replaced { id, .. } => Some(*id),
+            WireQueueOutcome::Refused { .. } => None,
+        },
+        _ => None,
+    }
+}
+
+/// The prompt a queue operation names.
+fn named_item(operation: &mut WireOperation) -> Option<&mut QueueItemId> {
+    match operation {
+        WireOperation::QueueEdit { id, .. }
+        | WireOperation::QueueBeginEdit { id, .. }
+        | WireOperation::QueueFinishEdit { id, .. }
+        | WireOperation::QueueCancelEdit { id, .. }
+        | WireOperation::QueueMove { id, .. }
+        | WireOperation::QueueRemove { id, .. }
+        | WireOperation::QueueSetAdmission { id, .. }
+        | WireOperation::QueueHold { id, .. }
+        | WireOperation::QueueRelease { id, .. } => Some(id),
+        _ => None,
+    }
 }
 
 /// Whether the host did what a queue operation it answered with `outcome` asked.
@@ -457,6 +558,11 @@ impl Requests {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
+
+    use caudra_agent::native::QueueAsk;
+    use caudra_agent::{AgentInput, AgentMode, PromptAdmission};
+    use caudra_providers::ThinkingConfig;
     use test_case::test_case;
 
     use super::*;
@@ -464,6 +570,11 @@ mod tests {
 
     const RESENT: &str = "a request whose channel ended must never be sent again";
     const REQUEST_ID: &str = "request-1";
+    const QUEUED: &str = "a prompt queued behind the run";
+    const SENT_UNNAMED: &str =
+        "a request naming a prompt the tab queued must go out under the host's id for it";
+    const SENT_UNQUEUED: &str =
+        "a request naming a prompt the host never queued must be answered and never go out";
 
     fn permission_answer() -> WireOperation {
         WireOperation::PermissionAnswer {
@@ -494,6 +605,82 @@ mod tests {
         );
         assert!(matches!(after, Some(ControlError::Closed)), "{after:?}");
         assert!(sent.try_recv().is_err(), "{RESENT}");
+    }
+
+    /// The tab queues a prompt it shows as `shown` and asks the host to remove it before the
+    /// host answers, as Esc right after queueing does: the prompt's operation and the removal.
+    fn removing_unanswered(
+        requests: &Requests,
+        sent: &Receiver<WireRequest>,
+        queue: &CopiedQueue,
+        shown: QueueItemId,
+    ) -> (OperationId, WireRequest) {
+        let input = AgentInput {
+            message: QUEUED.into(),
+            message_id: None,
+            mode: AgentMode::Build,
+            plan: None,
+            images: Vec::new(),
+            documents: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            preamble: Vec::new(),
+            thinking: ThinkingConfig::Off,
+            fast: false,
+            prompt: None,
+            resume: false,
+        };
+        queue.ask_host(QueueAsk::Submit {
+            id: shown,
+            input: Box::new(input),
+            admission: PromptAdmission::Queue,
+            displayed: false,
+        });
+        queue.ask_host(QueueAsk::Remove(shown));
+        flush_asks(queue, requests);
+        let submitted = sent.try_recv().unwrap().op;
+        (submitted, sent.try_recv().unwrap())
+    }
+
+    /// Esc right after queueing removes a prompt the tab shows under its own id: the removal
+    /// waits for the host's id and goes out under it, never under the tab's.
+    #[test]
+    fn a_removal_of_a_prompt_the_host_has_yet_to_queue_goes_out_under_the_hosts_id() {
+        let (requests, sent) = Requests::unserved();
+        let queue = CopiedQueue::default();
+        let [shown, host] = [QueueItemId::new(), QueueItemId::new()];
+        let (submitted, mut removal) = removing_unanswered(&requests, &sent, &queue, shown);
+        let asking = Arc::downgrade(&requests);
+
+        let (early, sends) = smol::block_on(async {
+            let mut naming = pin!(name_host_prompt(&asking, &mut removal));
+            let early = future::poll_once(&mut naming).await;
+            queue.replied(submitted.0, Some(host));
+            (early, naming.await)
+        });
+
+        assert_eq!(early, None, "{SENT_UNNAMED}");
+        assert!(sends, "{SENT_UNNAMED}");
+        assert!(
+            matches!(removal.operation, WireOperation::QueueRemove { id, .. } if id == host),
+            "{SENT_UNNAMED}"
+        );
+    }
+
+    #[test]
+    fn a_removal_of_a_prompt_the_host_refused_is_answered_and_never_sent() {
+        let (requests, sent) = Requests::unserved();
+        let queue = CopiedQueue::default();
+        let (submitted, mut removal) =
+            removing_unanswered(&requests, &sent, &queue, QueueItemId::new());
+        queue.replied(submitted.0, None);
+
+        let sends = smol::block_on(name_host_prompt(&Arc::downgrade(&requests), &mut removal));
+
+        let waiting = locked(&requests.open)
+            .as_ref()
+            .is_some_and(|open| open.waiting.contains_key(&removal.op));
+        assert!(!sends && !waiting, "{SENT_UNQUEUED}");
     }
 
     #[test]

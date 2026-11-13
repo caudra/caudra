@@ -27,7 +27,7 @@ use caudra_storage::id::CaudraId;
 use caudra_workflow::WorkflowRequest;
 
 use super::answers::{query_answer, thinking_config, unexpected};
-use super::client::{Asking, Requests};
+use super::client::{Asking, Requests, flush_asks};
 use super::rpc::{
     WireAgentCommand, WireAsideKind, WireAutomationSignal, WireAutopilotRequest, WireClientSpend,
     WireDocument, WireDraft, WireHold, WireImplementOpening, WireMcpCommand, WireOperation,
@@ -68,6 +68,13 @@ impl RemoteControl {
         }
     }
 
+    /// Sends `operation` behind every queue edit the tab made before, so the host never takes
+    /// it up first: a cancel never lets a prompt start that the tab dropped before it.
+    fn submit(&self, operation: WireOperation) -> Result<Asking, ControlError> {
+        flush_asks(&self.queue, &self.requests);
+        self.requests.submit(operation)
+    }
+
     /// Sends `operation` now, then answers `reply` with what `answer` makes of the host's
     /// outcome once it comes.
     fn ask<T: Send + 'static>(
@@ -77,7 +84,7 @@ impl RemoteControl {
         answer: impl FnOnce(WireOutcome) -> Result<T, ControlError> + Send + 'static,
     ) -> Result<(), ControlError> {
         let asking = match operation {
-            Ok(operation) => self.requests.submit(operation)?,
+            Ok(operation) => self.submit(operation)?,
             Err(refused) => {
                 reply.send(Err(refused));
                 return Ok(());
@@ -714,7 +721,7 @@ impl SessionControl for RemoteControl {
     }
 
     fn fork_on_host(&self, item_id: Option<CaudraId>) -> Option<HostForking> {
-        let asking = self.requests.submit(WireOperation::Fork { item_id });
+        let asking = self.submit(WireOperation::Fork { item_id });
         Some(Box::pin(async move {
             match asking?.outcome().await? {
                 WireOutcome::Forked {
@@ -780,17 +787,16 @@ impl SessionControl for RemoteControl {
 
 impl RunControl for RemoteControl {
     fn run_command(&self, command: AgentCommand) -> Result<(), ControlError> {
-        self.requests
-            .submit(WireOperation::Run {
-                command: wire_command(command),
-            })
-            .map(drop)
+        self.submit(WireOperation::Run {
+            command: wire_command(command),
+        })
+        .map(drop)
     }
 }
 
 impl TaskControl for RemoteControl {
     fn task_control(&self, target: TaskTarget, operation: TaskOperation) -> TaskFuture {
-        let asking = self.requests.submit(WireOperation::Task {
+        let asking = self.submit(WireOperation::Task {
             target: target.into(),
             operation: operation.into(),
         });
@@ -800,7 +806,7 @@ impl TaskControl for RemoteControl {
 
 impl WorkflowControl for RemoteControl {
     fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
-        let asking = self.requests.submit(WireOperation::Workflow { request });
+        let asking = self.submit(WireOperation::Workflow { request });
         Box::pin(async move {
             match asking?.outcome().await? {
                 WireOutcome::Workflow { result } => result,
@@ -812,7 +818,7 @@ impl WorkflowControl for RemoteControl {
 
 impl AutomationControl for RemoteControl {
     fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
-        let asking = self.requests.submit(WireOperation::Automation { request });
+        let asking = self.submit(WireOperation::Automation { request });
         Box::pin(async move {
             match asking?.outcome().await? {
                 WireOutcome::Automation { result } => result,
@@ -823,9 +829,7 @@ impl AutomationControl for RemoteControl {
 
     fn automation_signal(&self, signal: SessionSignal) {
         if let Ok(signal) = wire_signal(signal) {
-            let _ = self
-                .requests
-                .submit(WireOperation::AutomationSignal { signal });
+            let _ = self.submit(WireOperation::AutomationSignal { signal });
         }
     }
 }
@@ -1131,6 +1135,9 @@ mod tests {
     const DOCUMENT_NAME: &str = "brief.pdf";
     const DOCUMENT_BYTES: &str = "JVBERi0xLjQ=";
     const TASK: &str = "task-1";
+    const RUN_ID: u64 = 1;
+    const CANCEL_FIRST: &str =
+        "a cancel must reach the host behind every queue edit the tab asked before it";
 
     fn remote(snapshot: SessionSnapshot) -> (RemoteControl, Receiver<WireRequest>) {
         remote_listing(snapshot, CopiedQueue::default())
@@ -1479,5 +1486,28 @@ mod tests {
 
         let operations: Vec<_> = sent.try_iter().map(|request| request.operation).collect();
         assert_eq!(operations, [operation]);
+    }
+
+    /// Esc asks the host to remove what waits, then cancels the run: the host takes the
+    /// removal up first, or it starts the prompt the tab dropped once the cancel lands.
+    #[test]
+    fn a_cancel_goes_out_behind_the_queue_edits_the_tab_asked_before_it() {
+        let queue = CopiedQueue::default();
+        let (control, sent) = remote_listing(SessionSnapshot::default(), queue.clone());
+        let waiting = QueueItemId::new();
+        queue.ask_host(QueueAsk::Remove(waiting));
+
+        control
+            .run_command(AgentCommand::Cancel { run_id: RUN_ID })
+            .unwrap();
+
+        let operations: Vec<_> = sent.try_iter().map(|request| request.operation).collect();
+        assert!(
+            matches!(
+                operations.as_slice(),
+                [WireOperation::QueueRemove { id, .. }, WireOperation::Run { .. }] if *id == waiting
+            ),
+            "{CANCEL_FIRST}: {operations:?}"
+        );
     }
 }

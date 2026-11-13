@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use async_lock::{Mutex as AsyncMutex, MutexGuardArc};
+use async_lock::{Mutex as AsyncMutex, MutexGuardArc, OnceCell};
+use event_listener::{Event, EventListener};
 use flume::{Receiver, Sender};
 
 use crate::session::control::{QueueEntrySnapshot, QueueLane, QueueListing, QueuedMessage};
@@ -38,6 +40,44 @@ pub enum QueueAsk {
     },
     /// A compaction the tab queued as `id` in what it shows.
     Compact(QueueItemId),
+}
+
+impl QueueAsk {
+    /// The prompt the ask names, as the tab shows it.
+    fn named(&self) -> Option<QueueItemId> {
+        match self {
+            Self::Remove(id)
+            | Self::Hold(id)
+            | Self::Release(id)
+            | Self::BeginEdit(id)
+            | Self::CancelEdit(id)
+            | Self::FinishEdit { id, .. }
+            | Self::Admission { id, .. }
+            | Self::Move { id, .. } => Some(*id),
+            Self::Delivery(_) | Self::Submit { .. } | Self::Compact(_) => None,
+        }
+    }
+}
+
+/// The id the host gives a prompt the tab queued, which the tab shows under an id of its own
+/// until a listing shows the host's.
+#[derive(Clone, Default)]
+pub struct HostId(Arc<OnceCell<Option<QueueItemId>>>);
+
+impl HostId {
+    /// The host's id for the prompt, `None` once the host refused it or the channel ended
+    /// before it answered.
+    pub async fn get(&self) -> Option<QueueItemId> {
+        *self.0.wait().await
+    }
+
+    fn settle(&self, id: Option<QueueItemId>) {
+        let _ = self.0.set_blocking(id);
+    }
+
+    fn settled(&self) -> bool {
+        self.0.is_initialized()
+    }
 }
 
 /// An edit a copy's tab made to its host's queue, which the copy shows until the host's
@@ -160,7 +200,13 @@ impl QueueEdit {
 }
 
 /// What the tab asked, under the token the copy keeps it by.
-pub type Asked = (u64, QueueAsk);
+pub struct Asked {
+    pub token: u64,
+    pub ask: QueueAsk,
+    /// The host's id for the prompt the tab queued that `ask` names, which the channel asks
+    /// by in place of the tab's own.
+    pub naming: Option<HostId>,
+}
 
 /// What a copy tells its tab of the host's queue as the tab shows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +226,10 @@ pub struct CopiedQueue {
     _taken: Arc<QueueReceiver>,
     mirror: Arc<Mutex<Mirror>>,
     asks: (Sender<Asked>, Receiver<Asked>),
+    /// Tells the channel the tab asked something.
+    asked: Arc<Event>,
+    /// Held while the asks waiting go out, so whoever sends after them sends behind them.
+    flushing: Arc<Mutex<()>>,
     notices: (Sender<QueueNotice>, Receiver<QueueNotice>),
     changing: Arc<AsyncMutex<()>>,
 }
@@ -191,6 +241,15 @@ struct Mirror {
     read: u64,
     own: Vec<OwnEdit>,
     asked: u64,
+    /// The prompts the tab queued, under the ids it shows them by.
+    queued: HashMap<QueueItemId, Queued>,
+}
+
+/// A prompt the tab queued, asked under `token` as operation `op`.
+struct Queued {
+    token: u64,
+    op: Option<u64>,
+    host_id: HostId,
 }
 
 struct OwnEdit {
@@ -209,6 +268,8 @@ impl Default for CopiedQueue {
             _taken: Arc::new(receiver),
             mirror: Arc::default(),
             asks: flume::unbounded(),
+            asked: Arc::default(),
+            flushing: Arc::default(),
             notices: flume::unbounded(),
             changing: Arc::default(),
         }
@@ -228,6 +289,20 @@ impl CopiedQueue {
     /// What the tab asked, numbered, for the channel to ask of the host in the order asked.
     pub fn asks(&self) -> &Receiver<Asked> {
         &self.asks.1
+    }
+
+    /// Wakes once the tab asks something after it was made.
+    pub fn listen_asks(&self) -> EventListener {
+        self.asked.listen()
+    }
+
+    /// Hands `submit` every ask waiting, in the order asked. A caller that sends its own
+    /// operation after this returns sends it behind every ask the tab made before.
+    pub fn flush_asks(&self, mut submit: impl FnMut(Asked)) {
+        let _flushing = self.flushing.lock().unwrap_or_else(PoisonError::into_inner);
+        while let Ok(asked) = self.asks.1.try_recv() {
+            submit(asked);
+        }
     }
 
     /// Holds the host's listings off while the tab changes what it shows and hands the change
@@ -251,7 +326,22 @@ impl CopiedQueue {
                 replied_after: None,
             });
         }
-        let _ = self.asks.0.send((token, ask));
+        if let QueueAsk::Submit { id, .. } = &ask {
+            mirror.queued.insert(
+                *id,
+                Queued {
+                    token,
+                    op: None,
+                    host_id: HostId::default(),
+                },
+            );
+        }
+        let naming = ask
+            .named()
+            .and_then(|id| mirror.queued.get(&id))
+            .map(|queued| queued.host_id.clone());
+        let _ = self.asks.0.send(Asked { token, ask, naming });
+        self.asked.notify(usize::MAX);
     }
 
     fn shown_edit(&self, ask: &QueueAsk) -> Option<QueueEdit> {
@@ -297,19 +387,44 @@ impl CopiedQueue {
     /// operation id. Its reply cannot be heard before the id is kept.
     pub fn ask<E>(&self, token: u64, submit: impl FnOnce() -> Result<u64, E>) -> Result<(), E> {
         let mut mirror = self.lock();
-        let op = submit()?;
+        let queued = mirror
+            .queued
+            .values_mut()
+            .find(|queued| queued.token == token);
+        let op = match submit() {
+            Ok(op) => op,
+            Err(error) => {
+                if let Some(queued) = queued {
+                    queued.host_id.settle(None);
+                }
+                return Err(error);
+            }
+        };
+        if let Some(queued) = queued {
+            queued.op = Some(op);
+        }
         if let Some(own) = mirror.own.iter_mut().find(|own| own.token == token) {
             own.op = Some(op);
         }
         Ok(())
     }
 
-    /// The channel read the host's reply to `op`.
-    pub fn replied(&self, op: u64) {
+    /// The channel read the host's reply to `op`, which gave the prompt it queued `admitted`.
+    pub fn replied(&self, op: u64, admitted: Option<QueueItemId>) {
         let mut mirror = self.lock();
         let read = mirror.read;
         if let Some(own) = mirror.own.iter_mut().find(|own| own.op == Some(op)) {
             own.replied_after = Some(read);
+        }
+        if let Some(queued) = mirror.queued.values().find(|queued| queued.op == Some(op)) {
+            queued.host_id.settle(admitted);
+        }
+    }
+
+    /// The channel ended: no prompt the host has yet to answer for gets an id.
+    pub fn ended(&self) {
+        for queued in self.lock().queued.values() {
+            queued.host_id.settle(None);
         }
     }
 
@@ -327,6 +442,10 @@ impl CopiedQueue {
         let mut mirror = self.lock();
         mirror.own.retain(|own| {
             !own.edit.reflected(&listing) && own.replied_after.is_none_or(|after| after >= number)
+        });
+        let Mirror { own, queued, .. } = &mut *mirror;
+        queued.retain(|_, queued| {
+            !queued.host_id.settled() || own.iter().any(|own| own.token == queued.token)
         });
         mirror.listing = Some(listing);
         self.show(&mirror);
@@ -372,8 +491,11 @@ mod tests {
     use caudra_storage::id::CaudraId;
     use test_case::test_case;
 
+    use smol::future;
+
     use super::*;
     use crate::session::control::{QueueAttachments, QueueControl, QueuedMode};
+    use crate::session::session_queue::drafted_input;
 
     const OP: u64 = 9;
     const FIRST: &str = "first";
@@ -390,6 +512,11 @@ mod tests {
         "an edit must end with the listing that clears it unless the tab began it";
     const EDIT_LOST: &str = "an edit the tab began must show over the host's listings";
     const EDIT_REFUSED: &str = "the tab begins an edit of a prompt it shows";
+    const UNNAMED: &str =
+        "an ask naming a prompt the tab queued must go out under the id the host gave it";
+    const NEVER_QUEUED: &str = "an ask naming a prompt the host never queued must name none";
+    const ALIAS_KEPT: &str =
+        "once a listing shows the host's id, the tab's own must name nothing of the host's";
 
     fn entry(id: QueueItemId, summary: &str) -> QueueEntrySnapshot {
         QueueEntrySnapshot {
@@ -425,7 +552,7 @@ mod tests {
     /// Asks the host `ask` as operation [`OP`], answering the token it went under.
     fn asked(queue: &CopiedQueue, ask: QueueAsk) -> u64 {
         queue.ask_host(ask);
-        let (token, _) = queue.asks().try_recv().unwrap();
+        let Asked { token, .. } = queue.asks().try_recv().unwrap();
         queue.ask(token, || Ok::<_, ()>(OP)).unwrap();
         token
     }
@@ -473,7 +600,7 @@ mod tests {
         let queue = hosting(ids);
         asked(&queue, edit(ids[0]));
         let before_reply = queue.read_listing();
-        queue.replied(OP);
+        queue.replied(OP, None);
         let number = if after_reply {
             queue.read_listing()
         } else {
@@ -548,6 +675,70 @@ mod tests {
         );
 
         assert_eq!(shown(&queue)[0].1, ELSEWHERE, "{OVERLAID}");
+    }
+
+    /// The tab queues a prompt it shows as `shown`, which goes out as operation [`OP`], then
+    /// asks the host to remove it: what the removal goes out naming.
+    fn removing_unanswered(queue: &CopiedQueue, shown: QueueItemId) -> Option<HostId> {
+        let submit = QueueAsk::Submit {
+            id: shown,
+            input: Box::new(drafted_input(QueuedMessage {
+                text: FIRST.to_owned(),
+                images: Vec::new(),
+                mentions: Vec::new(),
+                commits: Vec::new(),
+                paste_ranges: Vec::new(),
+            })),
+            admission: PromptAdmission::Queue,
+            displayed: false,
+        };
+        asked(queue, submit);
+        queue.ask_host(QueueAsk::Remove(shown));
+        queue.asks().try_recv().unwrap().naming
+    }
+
+    #[test]
+    fn an_ask_naming_a_prompt_the_host_has_yet_to_queue_goes_out_under_the_hosts_id() {
+        let [shown, host] = [QueueItemId::new(), QueueItemId::new()];
+        let queue = CopiedQueue::default();
+        let naming = removing_unanswered(&queue, shown).expect(UNNAMED);
+        let early = smol::block_on(future::poll_once(naming.get()));
+
+        queue.replied(OP, Some(host));
+
+        assert_eq!(early, None, "{UNNAMED}");
+        assert_eq!(smol::block_on(naming.get()), Some(host), "{UNNAMED}");
+    }
+
+    #[test_case(false ; "refused")]
+    #[test_case(true ; "channel_ended")]
+    fn an_ask_naming_a_prompt_the_host_never_queued_names_none(ended: bool) {
+        let queue = CopiedQueue::default();
+        let naming = removing_unanswered(&queue, QueueItemId::new()).expect(UNNAMED);
+
+        if ended {
+            queue.ended();
+        } else {
+            queue.replied(OP, None);
+        }
+
+        assert_eq!(smol::block_on(naming.get()), None, "{NEVER_QUEUED}");
+    }
+
+    #[test]
+    fn a_listing_showing_the_hosts_id_ends_the_tabs_own() {
+        let [shown, host] = [QueueItemId::new(), QueueItemId::new()];
+        let queue = CopiedQueue::default();
+        removing_unanswered(&queue, shown);
+        queue.replied(OP, Some(host));
+        queue.install(queue.read_listing(), listing(1, vec![entry(host, FIRST)]));
+
+        queue.ask_host(QueueAsk::Remove(shown));
+
+        assert!(
+            queue.asks().try_recv().unwrap().naming.is_none(),
+            "{ALIAS_KEPT}"
+        );
     }
 
     fn editing(queue: &CopiedQueue) -> Vec<bool> {
