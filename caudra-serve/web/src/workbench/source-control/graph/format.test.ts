@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import {
-  baseText, commitCount, labelTitle, MAX_DIVERGENCE, NO_REF_STATES, refLabels, refStates, relativeTime, splitRemoteBranch,
+  baseText, commitCount, fetchedText, labelTitle, MAX_DIVERGENCE, NO_REF_STATES, refLabels, refStates, relativeTime, splitRemoteBranch,
   type BaseState, type BranchState, type Label, type Ref, type RefStates,
 } from "./format"
 
@@ -16,6 +16,14 @@ test.each<[number, string]>([
   [400 * 24 * 3600, "last year"],
 ])("%p seconds ago reads %p", (elapsed, expected) => {
   expect(relativeTime(NOW - elapsed, NOW_MS)).toBe(expected)
+})
+
+test.each<[number, string]>([
+  [0, "Fetched just now"],
+  [-30, "Fetched just now"],
+  [5 * 60, "Fetched 5 minutes ago"],
+])("a fetch %p seconds ago reads %p", (elapsed, expected) => {
+  expect(fetchedText(NOW - elapsed, NOW_MS)).toBe(expected)
 })
 
 const head = (name: string): Ref => ({ kind: "head", name })

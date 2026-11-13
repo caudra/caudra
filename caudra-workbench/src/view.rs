@@ -3407,6 +3407,7 @@ mod tests {
             head: head.as_deref(),
             upstream: upstream.as_ref(),
             changes: true,
+            ..GraphContext::default()
         };
         let layout = layout(&graph, &context, 0..graph.len());
         let mut refs = refs.into_iter();
@@ -3416,6 +3417,7 @@ mod tests {
                 commit,
                 refs: refs.next().unwrap_or_default(),
                 boundary: false,
+                remote_only: false,
             })
             .collect();
         let mut history = History::default();
@@ -3728,6 +3730,7 @@ mod tests {
             commit: a_commit(FULL_ID, &[]),
             refs: Vec::new(),
             boundary: false,
+            remote_only: false,
         };
 
         let history = History::laid_out(vec![entry], Some(FULL_ID), None);

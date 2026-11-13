@@ -317,6 +317,7 @@ impl Scm {
             .map(|commit| HistoryCommit {
                 refs: refs.remove(&commit.id).unwrap_or_default(),
                 boundary: false,
+                remote_only: false,
                 commit: Commit {
                     id: commit.id.as_str().to_owned(),
                     summary: commit.summary,
@@ -2007,6 +2008,7 @@ mod tests {
                 commit,
                 refs: Vec::new(),
                 boundary: false,
+                remote_only: false,
             })
             .collect();
         History::laid_out(entries, head.as_deref(), None)
@@ -3311,6 +3313,7 @@ mod tests {
                 commit,
                 refs: Vec::new(),
                 boundary: false,
+                remote_only: false,
             })
             .collect();
         let upstream = Upstream {

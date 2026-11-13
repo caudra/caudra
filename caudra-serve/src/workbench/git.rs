@@ -144,6 +144,8 @@ pub(super) struct RefsReply {
     pub upstream: Option<Upstream>,
     pub remote_names: Vec<String>,
     pub branch_states: BranchStates,
+    /// When the repository last fetched, in Unix seconds.
+    pub fetched_at: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -474,6 +476,7 @@ pub(super) async fn refs(
             upstream: repo.upstream()?,
             remote_names: repo.remote_names()?,
             branch_states: repo.branch_states()?,
+            fetched_at: repo.fetched_at()?,
         }))
     })
     .await

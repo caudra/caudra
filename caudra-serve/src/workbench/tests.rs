@@ -2525,10 +2525,10 @@ fn write_and_check_web_contract_fixture(_: ()) {
         "quick": vec![FILE.to_owned()],
         "status": StatusReply { branch: Some(MAIN.to_owned()), remote: Some(RemoteRef { host: HOSTED_HOST.to_owned(), path: HOSTED_PATH.to_owned() }), conflicts: vec![StatusEntry { path: NESTED_FILE.to_owned(), from: None, status: "!".to_owned() }], staged: vec![StatusEntry { path: FILE.to_owned(), from: None, status: "M".to_owned() }, StatusEntry { path: RENAMED.to_owned(), from: Some(UNTRACKED.to_owned()), status: "R".to_owned() }], unstaged: vec![], untracked: vec![], truncated: false },
         "graph": GraphPage {
-            history: HistoryPage { commits: vec![HistoryCommit { commit: commit.clone(), refs: vec![Ref { kind: RefKind::Head, name: MAIN.to_owned() }, Ref { kind: RefKind::Tag, name: TAG.to_owned() }], boundary: true }], next: Some(1), head: Some(commit.id.clone()), shallow: true },
+            history: HistoryPage { commits: vec![HistoryCommit { commit: commit.clone(), refs: vec![Ref { kind: RefKind::Head, name: MAIN.to_owned() }, Ref { kind: RefKind::Tag, name: TAG.to_owned() }], boundary: true, remote_only: true }], next: Some(1), head: Some(commit.id.clone()), shallow: true },
             layout: GraphLayout { rows: vec![
-                GraphRow { id: None, kind: RowKind::Outgoing, column: 0, color: LaneColor::Current, input: vec![], output: vec![Lane { id: commit.id.clone(), color: LaneColor::Current }] },
-                GraphRow { id: Some(commit.id.clone()), kind: RowKind::Head, column: 0, color: LaneColor::Current, input: vec![Lane { id: commit.id.clone(), color: LaneColor::Current }], output: vec![Lane { id: "b".repeat(40), color: LaneColor::Palette(1) }] },
+                GraphRow { id: None, kind: RowKind::Outgoing, column: 0, color: LaneColor::Current, input: vec![], output: vec![Lane { id: commit.id.clone(), color: LaneColor::Current, remote_only: false }] },
+                GraphRow { id: Some(commit.id.clone()), kind: RowKind::Head, column: 0, color: LaneColor::Current, input: vec![Lane { id: commit.id.clone(), color: LaneColor::Current, remote_only: false }], output: vec![Lane { id: "b".repeat(40), color: LaneColor::Palette(1), remote_only: true }] },
             ], max_lanes: 1 },
             upstream: Some(upstream.clone()),
         },
@@ -2536,7 +2536,7 @@ fn write_and_check_web_contract_fixture(_: ()) {
             BranchState { name: MAIN.to_owned(), kind: RefKind::Branch, upstream: Some(Divergence { name: ORIGIN_MAIN.to_owned(), ahead: 1, behind: 0 }), base: None },
             BranchState { name: FEATURE.to_owned(), kind: RefKind::Branch, upstream: None, base: Some(BaseState::Unmerged { ahead: 2 }) },
             BranchState { name: format!("{ORIGIN}/{FEATURE}"), kind: RefKind::Remote, upstream: None, base: Some(BaseState::Merged) },
-        ] } },
+        ] }, fetched_at: Some(1) },
         "commit": CommitDetail { commit: commit.clone(), refs: vec![Ref { kind: RefKind::Head, name: MAIN.to_owned() }], files: vec![CommitFile { path: FILE.to_owned(), from: None, status: "A".to_owned(), stats: Some(LineStats { additions: 1, deletions: 0 }) }, CommitFile { path: "image.png".to_owned(), from: None, status: "M".to_owned(), stats: None }, CommitFile { path: RENAMED.to_owned(), from: Some(UNTRACKED.to_owned()), status: "R".to_owned(), stats: Some(LineStats { additions: 0, deletions: 0 }) }], truncated: false, web_url: Some(format!("{HOSTED_COMMITS}{}", "a".repeat(40))), boundary: true },
         "range": RangeReply { files: vec![CommitFile { path: RENAMED.to_owned(), from: Some(FILE.to_owned()), status: "R".to_owned(), stats: Some(LineStats { additions: 1, deletions: 1 }) }], truncated: true },
         "stashes": StashesReply { stashes: vec![Stash { index: 0, id: "c".repeat(40), message: STASH_MESSAGE.to_owned(), branch: None, committed: 1 }] },

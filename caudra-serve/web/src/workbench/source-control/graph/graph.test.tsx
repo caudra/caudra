@@ -12,7 +12,7 @@ import { AUTO_SOURCE, GRAPH_SOURCE_KEY } from "./graph-source"
 import { MAX_SEEK_PAGES, PAGE } from "./use-graph"
 
 const STATUS: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [], untracked: [], truncated: false }
-const COMMIT = { body: null, author: "Ada", email: "ada@example.invalid", committed: 1_700_000_000, boundary: false }
+const COMMIT = { body: null, author: "Ada", email: "ada@example.invalid", committed: 1_700_000_000, boundary: false, remote_only: false }
 const UPSTREAM = { name: "origin/main", tip: "c3", ahead: 1, behind: 1, merge_base: "c1" }
 const MERGE = "merge feature"
 const FEATURE = "feature"
@@ -67,7 +67,7 @@ const SHALLOW_NOTICE = "History is shallow: older commits were not cloned"
 
 const REFS: GitRefs = {
   branches: [{ name: "main", target: "c2" }, { name: FEATURE, target: "f1" }], remotes: [{ name: UPSTREAM.name, target: UPSTREAM.tip }], tags: [],
-  current: "main", upstream: UPSTREAM, remote_names: ["origin"], branch_states: BRANCH_STATES,
+  current: "main", upstream: UPSTREAM, remote_names: ["origin"], branch_states: BRANCH_STATES, fetched_at: null,
 }
 
 async function mount(children = WORKTREE_FILES, graph: GitGraph | ((query: GraphQuery) => GitGraph) = GRAPH, detail: CommitDetail = DETAIL, refs: Partial<GitRefs> = {}) {

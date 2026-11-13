@@ -19,7 +19,7 @@ const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 const KEY = worktreeKey(WORKTREE)
 const TAB: WorktreeTab = { kind: "graph", ...WORKTREE }
 const ID = tabId(TAB)
-const COMMIT = { body: null, email: "ada@example.invalid", committed: 1_700_000_000, refs: [], boundary: false }
+const COMMIT = { body: null, email: "ada@example.invalid", committed: 1_700_000_000, refs: [], boundary: false, remote_only: false }
 const C3 = "c3c3c3c3"
 const C2 = "c2c2c2c2"
 const C1 = "c1c1c1c1"
@@ -89,12 +89,14 @@ function onlineStore(): AppStore {
   return store
 }
 
-async function mount(commit?: string, graph = GRAPH) {
+const FIVE_MINUTES = 5 * 60
+
+async function mount(commit?: string, graph = GRAPH, fetchedAt: number | null = null) {
   const store = onlineStore()
   store.getState().openGraph(WORKTREE, commit)
   const client = {
     worktreeId: WORKTREE.worktree,
-    refs: async () => ({ branches: [], remotes: [], tags: [], current: "main", upstream: null, remote_names: [], branch_states: { default: null, branches: [] } }),
+    refs: async () => ({ branches: [], remotes: [], tags: [], current: "main", upstream: null, remote_names: [], branch_states: { default: null, branches: [] }, fetched_at: fetchedAt }),
     graph: mock(async () => graph),
     commitDetail: mock(async (id: string) => detailOf(id)),
     range: mock(async (_base: string, _head: string) => ({ files: detailOf(C1).files, truncated: false })),
@@ -130,6 +132,14 @@ test("opening the graph again shows the tab already open", () => {
   expect(Object.keys(store.getState().center.tabs)).toHaveLength(opened)
   expect(store.getState().center.groups.main!.active).toBe(ID)
   expect(store.getState().revealCommit[ID]?.commit).toBe(C2)
+})
+
+test("the toolbar tells how long ago the repository last fetched, with the time itself on hover", async () => {
+  const fetchedAt = Math.round(Date.now() / 1000) - FIVE_MINUTES
+  await mount(undefined, GRAPH, fetchedAt)
+
+  const fetched = [...document.querySelectorAll("span")].find(span => span.textContent === "Fetched 5 minutes ago")
+  expect(fetched?.title).toBe(new Date(fetchedAt * 1000).toLocaleString())
 })
 
 test("the keyboard moves the selection, and Escape clears it", async () => {

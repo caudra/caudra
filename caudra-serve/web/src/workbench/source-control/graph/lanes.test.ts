@@ -70,8 +70,22 @@ test("an outgoing row on a new lane draws its line only below the ring", () => {
   expect(graph.paths).toEqual([{ d: "M 11 0 V 22", color: FIRST }, { d: "M 22 11 V 22", color: CURRENT }])
 })
 
+test("a commit only remote branches reach has a hollow node, and the lanes to such commits are dashed", () => {
+  const remoteOnly = { ...lane("p", FIRST), remote_only: true }
+  const graph = rowGraph(row({ color: FIRST, input: [{ ...lane("c", FIRST), remote_only: true }, lane("x")], output: [remoteOnly, lane("x")] }), 1, false, true)
+
+  expect(graph.paths).toEqual([
+    { d: "M 22 0 V 22", color: CURRENT },
+    { d: "M 11 0 V 11", color: FIRST, dashed: true },
+    { d: "M 11 11 V 22", color: FIRST, dashed: true },
+  ])
+  expect(graph.circles).toEqual([{ r: 4, fill: "background", stroke: FIRST, strokeWidth: 1 }])
+  expect(laneLines([remoteOnly])).toEqual([{ d: "M 11 0 V 22", color: FIRST, dashed: true }])
+})
+
 test("lane lines and paints", () => {
   expect(laneLines([lane("a"), lane("b", SECOND)])).toEqual([{ d: "M 11 0 V 22", color: CURRENT }, { d: "M 22 0 V 22", color: SECOND }])
   expect(paint("base")).toBe("var(--graph-base)")
-  expect(paint({ palette: 6 })).toBe("var(--graph-2)")
+  expect(paint({ palette: 6 })).toBe("var(--graph-7)")
+  expect(paint({ palette: 12 })).toBe("var(--graph-3)")
 })

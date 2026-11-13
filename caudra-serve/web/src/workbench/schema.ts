@@ -34,12 +34,12 @@ const commitFields = {
 const commitSchema = z.strictObject(commitFields)
 const refSchema = z.strictObject({ kind: z.enum(["head", "branch", "remote", "tag"]), name: z.string() })
 const laneColor = z.union([z.enum(["current", "remote", "base"]), z.strictObject({ palette: natural })])
-const lane = z.strictObject({ id: z.string(), color: laneColor })
+const lane = z.strictObject({ id: z.string(), color: laneColor, remote_only: z.boolean().optional() })
 const upstreamSchema = z.strictObject({
   name: z.string(), tip: z.string().nullable(), ahead: natural, behind: natural, merge_base: z.string().nullable(),
 })
 export const graphSchema = z.strictObject({
-  commits: z.array(z.strictObject({ ...commitFields, refs: z.array(refSchema), boundary: z.boolean() })),
+  commits: z.array(z.strictObject({ ...commitFields, refs: z.array(refSchema), boundary: z.boolean(), remote_only: z.boolean().default(false) })),
   next: natural.nullable(),
   head: z.string().nullable(),
   shallow: z.boolean(),
@@ -70,6 +70,7 @@ export const refsSchema = z.strictObject({
   branches: z.array(refTarget), remotes: z.array(refTarget), tags: z.array(refTarget),
   current: z.string().nullable(), upstream: upstreamSchema.nullable(), remote_names: z.array(z.string()),
   branch_states: branchStatesSchema.default({ default: null, branches: [] }),
+  fetched_at: natural.nullable().default(null),
 })
 const changedFiles = {
   files: z.array(z.strictObject({

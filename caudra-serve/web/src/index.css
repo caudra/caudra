@@ -92,6 +92,11 @@
     --graph-3: oklch(0.5 0.1 60);
     --graph-4: oklch(0.64 0.11 185);
     --graph-5: oklch(0.64 0.2 300);
+    --graph-6: oklch(0.6 0.16 145);
+    --graph-7: oklch(0.6 0.12 220);
+    --graph-8: oklch(0.62 0.13 115);
+    --graph-9: oklch(0.6 0.21 340);
+    --graph-10: oklch(0.7 0.13 25);
 }
 
 .dark {
@@ -136,6 +141,11 @@
     --graph-3: oklch(0.62 0.1 60);
     --graph-4: oklch(0.74 0.11 185);
     --graph-5: oklch(0.72 0.17 300);
+    --graph-6: oklch(0.72 0.15 145);
+    --graph-7: oklch(0.72 0.11 220);
+    --graph-8: oklch(0.76 0.13 115);
+    --graph-9: oklch(0.7 0.19 340);
+    --graph-10: oklch(0.8 0.11 25);
 }
 
 @layer base {

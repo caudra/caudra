@@ -11,7 +11,7 @@ use std::fmt::Display;
 use std::fs;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use gix::ObjectId;
 use gix::Repository;
@@ -74,6 +74,8 @@ const DETACHED_HEAD: &str = "HEAD";
 /// that says where it stopped.
 const COMMIT_DIFF_FILES: usize = 100;
 const MERGE_HEAD: &str = "MERGE_HEAD";
+/// The file every `git fetch` rewrites, in the fetching worktree's git dir.
+const FETCH_HEAD: &str = "FETCH_HEAD";
 const STASH_REF: &str = "refs/stash";
 /// How `git stash` opens the reflog message of a stash it named itself, and of
 /// one given a message.
@@ -244,6 +246,9 @@ pub struct HistoryCommit {
     /// Whether the commit sits at a shallow clone's edge, its parents never
     /// fetched.
     pub boundary: bool,
+    /// Whether only remote-tracking branches reach the commit: no local
+    /// branch, tag, `HEAD` or the branch the checked-out one tracks.
+    pub remote_only: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -372,6 +377,8 @@ struct Topology {
     nodes: Vec<Node>,
     refs: HashMap<ObjectId, Vec<Ref>>,
     head: Option<ObjectId>,
+    /// The walked commits only remote-tracking branches reach.
+    remote_only: HashSet<ObjectId>,
 }
 
 pub struct Repo {
@@ -513,6 +520,16 @@ impl Repo {
     ) -> Result<GraphPage, ScmError> {
         let repo = self.open()?;
         let mut topology = topology(&repo, source)?;
+        let remotes: Vec<String> = repo
+            .remote_names()
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        let lane_names: HashMap<String, String> = topology
+            .refs
+            .iter()
+            .filter_map(|(id, refs)| Some((id.to_string(), lane_name(refs, &remotes)?.to_owned())))
+            .collect();
         let history = page_of(&repo, &mut topology, offset, limit)?;
         let upstream = self.upstream()?;
         let window = offset..offset + history.commits.len();
@@ -521,10 +538,17 @@ impl Repo {
             .iter()
             .map(|(id, parents)| GraphCommit { id, parents })
             .collect();
+        let remote_only: HashSet<String> = topology
+            .remote_only
+            .iter()
+            .map(ObjectId::to_string)
+            .collect();
         let context = GraphContext {
             head: history.head.as_deref(),
             upstream: upstream.as_ref(),
             changes: *source == HistorySource::Auto,
+            remote_only: Some(&remote_only),
+            lane_names: Some(&lane_names),
         };
         let layout = graph::layout(&commits, &context, window);
         Ok(GraphPage {
@@ -664,6 +688,18 @@ impl Repo {
         let repo = self.open()?;
         let current = repo.head_name().map_err(read_error)?;
         Ok(current.map(|name| name.shorten().to_string()))
+    }
+
+    /// When this worktree or any other last fetched, in Unix seconds. `None`
+    /// before the first fetch.
+    pub fn fetched_at(&self) -> Result<Option<u64>, ScmError> {
+        let repo = self.open()?;
+        Ok([repo.git_dir(), repo.common_dir()]
+            .into_iter()
+            .filter_map(|dir| fs::metadata(dir.join(FETCH_HEAD)).ok()?.modified().ok())
+            .filter_map(|modified| modified.duration_since(UNIX_EPOCH).ok())
+            .map(|since| since.as_secs())
+            .max())
     }
 
     /// Every configured remote by name, in name order.
@@ -1335,6 +1371,7 @@ fn page_of(
                 commit: commit_of(repo, node.id)?,
                 refs: topology.refs.remove(&node.id).unwrap_or_default(),
                 boundary: edge.as_ref().is_some_and(|edge| edge.contains(&node.id)),
+                remote_only: topology.remote_only.contains(&node.id),
             })
         })
         .collect::<Result<_, ScmError>>()?;
@@ -1372,15 +1409,11 @@ fn topology(repo: &Repository, source: &HistorySource) -> Result<Topology, ScmEr
     let head = repo.head_id().ok().map(|id| id.detach());
     let current = repo.head_name().map_err(read_error)?;
     let named = named_refs(repo)?;
+    let upstream = current
+        .as_ref()
+        .and_then(|branch| tracking(repo, branch.as_ref())?.1);
     let tips = match source {
-        HistorySource::Auto => head
-            .into_iter()
-            .chain(
-                current
-                    .as_ref()
-                    .and_then(|branch| tracking(repo, branch.as_ref())?.1),
-            )
-            .collect(),
+        HistorySource::Auto => head.into_iter().chain(upstream).collect(),
         HistorySource::Local => head.into_iter().chain(local_tips(&named)).collect(),
         HistorySource::Tracked => head
             .into_iter()
@@ -1416,6 +1449,7 @@ fn topology(repo: &Repository, source: &HistorySource) -> Result<Topology, ScmEr
         HistorySource::Ref(name) => vec![resolve(repo, name)?],
     };
     let nodes = topological(walk(repo, tips)?);
+    let remote_only = remote_only(&nodes, &named, head.into_iter().chain(upstream));
 
     let current = current.map(|name| name.shorten().to_string());
     let mut refs: HashMap<ObjectId, Vec<Ref>> = HashMap::new();
@@ -1434,7 +1468,36 @@ fn topology(repo: &Repository, source: &HistorySource) -> Result<Topology, ScmEr
     for named in refs.values_mut() {
         named.sort();
     }
-    Ok(Topology { nodes, refs, head })
+    Ok(Topology {
+        nodes,
+        refs,
+        head,
+        remote_only,
+    })
+}
+
+/// The commits of `nodes`, children first, that no local branch or tag
+/// reaches, nor any of `local`.
+fn remote_only(
+    nodes: &[Node],
+    named: &[(Ref, ObjectId)],
+    local: impl IntoIterator<Item = ObjectId>,
+) -> HashSet<ObjectId> {
+    let mut reached: HashSet<ObjectId> = named
+        .iter()
+        .filter(|(reference, _)| reference.kind != RefKind::Remote)
+        .map(|(_, id)| *id)
+        .chain(local)
+        .collect();
+    let mut remote_only = HashSet::new();
+    for node in nodes {
+        if reached.contains(&node.id) {
+            reached.extend(node.parents.iter().copied());
+        } else {
+            remote_only.insert(node.id);
+        }
+    }
+    remote_only
 }
 
 /// Every local branch, remote-tracking branch and tag with the commit it
@@ -1493,6 +1556,21 @@ pub fn split_remote_branch<'name, 'remote>(
         .map(str::len)
         .max()?;
     Some((&name[..length], &name[length + 1..]))
+}
+
+/// The branch the line opening at a commit with `refs` takes its colour by:
+/// a local branch before a remote-tracking one, which leaves out its remote so
+/// `origin/feature` matches `feature`.
+pub fn lane_name<'a>(refs: &'a [Ref], remotes: &[String]) -> Option<&'a str> {
+    let reference = refs
+        .iter()
+        .filter(|reference| reference.kind != RefKind::Tag && reference.name != DETACHED_HEAD)
+        .min()?;
+    Some(match reference.kind {
+        RefKind::Remote => split_remote_branch(&reference.name, remotes.iter().map(String::as_str))
+            .map_or(reference.name.as_str(), |(_, branch)| branch),
+        _ => &reference.name,
+    })
 }
 
 fn is_commit(repo: &Repository, id: ObjectId) -> bool {
@@ -1886,9 +1964,9 @@ fn worktree_mark(item: &WorktreeItem) -> Option<(GitMark, Option<&BStr>)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BaseState, BranchState, COMMIT_DIFF_FILES, ConflictKind, GitMark, HistorySource, ID_LENGTH,
-        LineStats, Ref, RefKind, RefTarget, Repo, ScmError, Upstream, count_hiding,
-        split_remote_branch,
+        BaseState, BranchState, COMMIT_DIFF_FILES, ConflictKind, DETACHED_HEAD, GitMark,
+        HistorySource, ID_LENGTH, LineStats, Ref, RefKind, RefTarget, Repo, ScmError, Upstream,
+        count_hiding, lane_name, split_remote_branch,
     };
     use crate::scm::graph::RowKind;
     use gix::bstr::BString;
@@ -1926,6 +2004,7 @@ mod tests {
     const OUT_OF_ORDER: &str = "the history is not in the order expected";
     const WRONG_EDGE: &str = "the history does not mark the shallow clone's edge";
     const WRONG_REFS: &str = "the commit does not carry the refs that point at it";
+    const NOT_FETCHED: &str = "the last fetch is not the one recorded";
     const WRONG_UPSTREAM: &str = "the upstream does not describe how the branches diverged";
     const WRONG_STATS: &str = "the line counts do not match what the commit changed";
     const MAIN: &str = "main";
@@ -2750,6 +2829,33 @@ mod tests {
     #[test_case(HistorySource::All { hidden_remotes: vec![NESTED_REMOTE.to_owned()] }, &["tagged", "topic1", "far1", "base"] ; "a hidden remote is left out")]
     #[test_case(HistorySource::All { hidden_remotes: vec![ORIGIN.to_owned()] }, &["fork1", "tagged", "base"] ; "hiding a remote leaves the longer one it prefixes")]
     fn each_source_walks_its_own_tips(source: HistorySource, expected: &[&str]) {
+        let (_tmp, repo) = remotes_and_tags();
+
+        assert_eq!(summaries(&repo, &source), expected, "{OUT_OF_ORDER}");
+    }
+
+    #[test_case(HistorySource::all(), &["fork1", "topic1", "far1"] ; "all")]
+    #[test_case(HistorySource::Auto, &[] ; "auto")]
+    fn only_commits_no_local_branch_tag_or_upstream_reaches_are_remote_only(
+        source: HistorySource,
+        expected: &[&str],
+    ) {
+        let (_tmp, repo) = remotes_and_tags();
+
+        let page = repo.graph(&source, 0, PAGE).unwrap();
+
+        let remote_only: Vec<&str> = page
+            .history
+            .commits
+            .iter()
+            .filter(|commit| commit.remote_only)
+            .map(|commit| commit.commit.summary.as_str())
+            .collect();
+        assert_eq!(remote_only, expected, "{WRONG_REFS}");
+    }
+
+    /// The history [`each_source_walks_its_own_tips`] describes.
+    fn remotes_and_tags() -> (TempDir, Repo) {
         let tmp = TempDir::new().unwrap();
         let origin = git_repo(tmp.path(), ORIGIN);
         commit_at(&origin, "base", TEST_SECONDS);
@@ -2775,12 +2881,8 @@ mod tests {
             &["remote", "add", NESTED_REMOTE, fork.to_str().unwrap()],
         );
         git(&clone, &["fetch", "-q", NESTED_REMOTE]);
-
-        assert_eq!(
-            summaries(&Repo::discover(&clone).unwrap(), &source),
-            expected,
-            "{OUT_OF_ORDER}"
-        );
+        let repo = Repo::discover(&clone).unwrap();
+        (tmp, repo)
     }
 
     #[test_case("origin/topic", &["origin"], Some(("origin", "topic")) ; "one remote")]
@@ -2794,6 +2896,33 @@ mod tests {
         expected: Option<(&str, &str)>,
     ) {
         assert_eq!(split_remote_branch(name, remotes.iter().copied()), expected);
+    }
+
+    #[test_case(&[(RefKind::Remote, "origin/fork/topic")], Some("topic") ; "a remote branch leaves out its remote")]
+    #[test_case(&[(RefKind::Remote, "origin/topic"), (RefKind::Branch, "mine")], Some("mine") ; "a local branch comes first")]
+    #[test_case(&[(RefKind::Tag, "v1"), (RefKind::Head, DETACHED_HEAD)], None ; "a tag or a detached head names nothing")]
+    fn a_line_is_named_by_the_branch_it_opens_at(refs: &[(RefKind, &str)], expected: Option<&str>) {
+        let refs: Vec<Ref> = refs
+            .iter()
+            .map(|(kind, name)| Ref {
+                kind: *kind,
+                name: (*name).to_owned(),
+            })
+            .collect();
+        let remotes = [ORIGIN.to_owned(), NESTED_REMOTE.to_owned()];
+
+        assert_eq!(lane_name(&refs, &remotes), expected, "{WRONG_REFS}");
+    }
+
+    #[test]
+    fn a_fetch_records_when_it_ran_and_a_clone_does_not() {
+        let (_tmp, _origin, clone) = cloned(&["one"]);
+        let repo = Repo::discover(&clone).unwrap();
+        assert_eq!(repo.fetched_at().unwrap(), None, "{NOT_FETCHED}");
+
+        git(&clone, &["fetch", "-q", ORIGIN]);
+
+        assert!(repo.fetched_at().unwrap().is_some(), "{NOT_FETCHED}");
     }
 
     #[test]

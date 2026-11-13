@@ -73,7 +73,8 @@
             "name": "v1.0"
           }
         ],
-        "boundary": true
+        "boundary": true,
+        "remote_only": true
       }
     ],
     "next": 1,
@@ -110,7 +111,8 @@
               "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
               "color": {
                 "palette": 1
-              }
+              },
+              "remote_only": true
             }
           ]
         }
@@ -184,7 +186,8 @@
           }
         }
       ]
-    }
+    },
+    "fetched_at": 1
   },
   "commit": {
     "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

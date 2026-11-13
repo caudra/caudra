@@ -2,13 +2,14 @@ import type { GitGraph, GitRefs } from "../../schema"
 
 export type Ref = GitGraph["commits"][number]["refs"][number]
 
+const MINUTE = 60
 const UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
   ["year", 365 * 24 * 3600],
   ["month", 30 * 24 * 3600],
   ["week", 7 * 24 * 3600],
   ["day", 24 * 3600],
   ["hour", 3600],
-  ["minute", 60],
+  ["minute", MINUTE],
 ]
 const relative = new Intl.RelativeTimeFormat("en", { numeric: "auto" })
 
@@ -17,6 +18,11 @@ export function relativeTime(seconds: number, now = Date.now()): string {
   const elapsed = Math.round(now / 1000) - seconds
   const [unit, size] = UNITS.find(([, size]) => Math.abs(elapsed) >= size) ?? ["second", 1]
   return relative.format(-Math.trunc(elapsed / size), unit)
+}
+
+/** When the repository last fetched, such as "Fetched 5 minutes ago". */
+export function fetchedText(seconds: number, now = Date.now()): string {
+  return `Fetched ${Math.round(now / 1000) - seconds < MINUTE ? "just now" : relativeTime(seconds, now)}`
 }
 
 /** Mirrors `MAX_DIVERGENCE` in `caudra-files/src/scm/repo.rs`: a count past it stopped there. */

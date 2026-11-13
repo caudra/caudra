@@ -27,7 +27,7 @@ export type GraphState = {
 
 const EMPTY: GraphState = { items: [], next: null, head: null, upstream: null, shallow: false, loading: true, error: null }
 
-export const itemGraph = ({ row, commit }: GraphItem): RowGraph => rowGraph(row, commit?.parents.length ?? 0, commit?.boundary)
+export const itemGraph = ({ row, commit }: GraphItem): RowGraph => rowGraph(row, commit?.parents.length ?? 0, commit?.boundary, commit?.remote_only)
 
 function items(page: GitGraph): GraphItem[] {
   const commits = new Map(page.commits.map(commit => [commit.id, commit]))

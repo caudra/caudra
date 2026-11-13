@@ -7,9 +7,11 @@
 //! line can cross. A row cannot show a curve over its own height, so a lane that
 //! bends turns its corner on the row where it bends.
 
+use std::collections::HashMap;
+
 use caudra_files::scm::graph::{GraphCommit, GraphContext, GraphRow, LaneColor, RowKind, layout};
 
-use crate::scm::repo::{Commit, GraphPage, HistoryCommit, Ref, Upstream};
+use crate::scm::repo::{Commit, GraphPage, HistoryCommit, Ref, Upstream, lane_name};
 
 /// The cells each lane takes: its line, and the gap to the next lane.
 pub const LANE_WIDTH: usize = 2;
@@ -95,10 +97,19 @@ impl History {
                 parents: &commit.parents,
             })
             .collect();
+        let lane_names: HashMap<String, String> = commits
+            .iter()
+            .zip(&refs)
+            .filter_map(|(commit, refs)| {
+                Some((commit.id.clone(), lane_name(refs, &[])?.to_owned()))
+            })
+            .collect();
         let context = GraphContext {
             head,
             upstream: upstream.as_ref(),
             changes: true,
+            lane_names: Some(&lane_names),
+            ..GraphContext::default()
         };
         let layout = layout(&graph, &context, 0..graph.len());
         let mut history = Self {
@@ -332,6 +343,7 @@ mod tests {
             .map(|id| Lane {
                 id: (*id).to_owned(),
                 color: LaneColor::Palette(0),
+                remote_only: false,
             })
             .collect()
     }
@@ -383,6 +395,7 @@ mod tests {
                 commit,
                 refs: Vec::new(),
                 boundary: false,
+                remote_only: false,
             })
             .into(),
             Some("m"),

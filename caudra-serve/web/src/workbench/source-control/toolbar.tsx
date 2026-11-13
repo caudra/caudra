@@ -8,10 +8,12 @@ import {
   DropdownMenuSubTrigger, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { useNow } from "@/hooks/use-now"
 import type { workbenchClient } from "../client"
 import type { ActionDialog } from "../dialogs"
 import type { Stash, StashRequest } from "../schema"
 import { viewLabel } from "./file-view"
+import { fetchedText } from "./graph/format"
 import { SYNC_BLOCKED, syncLabel, type Sync } from "./model"
 import { Action } from "./parts"
 import { useStashes, type GitRunner, type RemoteActions } from "./use-git"
@@ -26,10 +28,18 @@ export function FetchItems({ remotes, actions, disabled }: { remotes: readonly s
   </>
 }
 
+/** When the repository last fetched, as text and the absolute time, kept
+ * current by the minute. `null` before the first fetch. */
+export function useFetched(fetchedAt: number | null): { text: string; time: string } | null {
+  const now = useNow()
+  return fetchedAt === null ? null : { text: fetchedText(fetchedAt, now), time: new Date(fetchedAt * 1000).toLocaleString() }
+}
+
 /** Fetch, beside a menu that fetches every remote or one, where there is more than one. */
-export function FetchButton({ actions, remotes, busy }: { actions: RemoteActions; remotes: readonly string[]; busy: boolean }) {
+export function FetchButton({ actions, remotes, busy, fetchedAt }: { actions: RemoteActions; remotes: readonly string[]; busy: boolean; fetchedAt: number | null }) {
   const several = remotes.length > 1
-  const fetch = <Action label="Fetch" disabled={busy} className={cn(several && "rounded-r-none")} onClick={() => { void actions.fetch() }}><CloudDownloadIcon /></Action>
+  const fetched = useFetched(fetchedAt)
+  const fetch = <Action label="Fetch" detail={fetched?.text} disabled={busy} className={cn(several && "rounded-r-none")} onClick={() => { void actions.fetch() }}><CloudDownloadIcon /></Action>
   if (!several) return fetch
   return <span className="inline-flex">
     {fetch}
