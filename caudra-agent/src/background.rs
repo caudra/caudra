@@ -308,6 +308,8 @@ struct State {
     sequence: u64,
     jobs: BTreeMap<String, smol::Task<()>>,
     admitting: HashSet<String>,
+    /// Interrupted tasks a reopened session restarts that are not admitted yet.
+    restarting: usize,
     stop_jobs: HashMap<CaudraId, smol::Task<()>>,
     stop_running: HashSet<CaudraId>,
     cancels: BTreeMap<String, CancelTrigger>,
@@ -433,6 +435,17 @@ impl Drop for DriverGuard {
         state.guidance.remove(&self.invocation);
         drop(state);
         self.tasks.0.changed.notify(usize::MAX);
+    }
+}
+
+/// Counts a restart as the runtime's work from the moment it is asked for until it is admitted
+/// or refused, or a restarted `code` run reports.
+pub(crate) struct RestartHold(BackgroundTasks);
+
+impl Drop for RestartHold {
+    fn drop(&mut self) {
+        self.0.lock().restarting -= 1;
+        self.0.0.changed.notify(usize::MAX);
     }
 }
 
@@ -861,6 +874,7 @@ impl BackgroundTasks {
                 ),
                 jobs: BTreeMap::new(),
                 admitting: HashSet::new(),
+                restarting: 0,
                 stop_jobs: HashMap::new(),
                 stop_running: HashSet::new(),
                 cancels: BTreeMap::new(),
@@ -1789,6 +1803,12 @@ impl BackgroundTasks {
     #[cfg(test)]
     pub(crate) async fn hold_stops(&self) -> AsyncMutexGuard<'_, ()> {
         self.0.drain_gate.lock().await
+    }
+
+    /// Holds every admission until the guard is dropped.
+    #[cfg(test)]
+    pub(crate) async fn hold_admissions(&self) -> MutexGuardArc<()> {
+        self.0.gate.lock_arc().await
     }
 
     /// Whether a stop began and has not settled.
@@ -3039,6 +3059,12 @@ impl BackgroundTasks {
             prompt,
         )
         .await
+    }
+
+    /// Holds the runtime's work open for a restart that admits its task later.
+    pub(crate) fn hold_restart(&self) -> RestartHold {
+        self.lock().restarting += 1;
+        RestartHold(self.clone())
     }
 
     /// Picks a task the previous process left interrupted back up in the
@@ -9513,6 +9539,26 @@ mod tests {
             assert!(!fixture.ctx.subagent_history.is_active(&fixture.task_id()));
             drop(transition);
             fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    /// A restart counts as the runtime's work from the moment it is asked for, so a move into
+    /// plan cannot be adopted before the task it restarts is admitted, and its end is told.
+    #[test]
+    fn a_restart_holds_work_open_until_it_is_admitted() {
+        const RESTART_UNHELD: &str =
+            "a restart must count as work until it is admitted, and wake whoever waits on it";
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let hold = fixture.tasks.hold_restart();
+            let held = fixture.tasks.work().active;
+            let changed = fixture.tasks.listen();
+            drop(hold);
+            let told = poll_once(changed).await.is_some();
+            let after = fixture.tasks.work().active;
+            fixture.tasks.shutdown().await.unwrap();
+
+            assert_eq!((held, told, after), (true, true, false), "{RESTART_UNHELD}");
         });
     }
 

@@ -2634,14 +2634,38 @@ struct ModeAdoption {
 }
 
 impl InteractiveModeRoute {
+    /// The route of a session that opens with `selected` chosen while `in_force` runs, which
+    /// leaves a selection the session has yet to adopt pending.
+    fn new(policy: AdoptionPolicy, selected: Option<AgentMode>, in_force: &AgentMode) -> Self {
+        let adoption = selected
+            .as_ref()
+            .filter(|selected| *selected != in_force)
+            .map(|_| ModeAdoption {
+                permission_mode: None,
+                applied_planning: in_force.is_planning(),
+            });
+        Self {
+            policy,
+            mode: ArcSwapOption::from_pointee(selected),
+            adoption: StdMutex::new(adoption),
+            ..Self::default()
+        }
+    }
+
     fn adoption(&self) -> MutexGuard<'_, Option<ModeAdoption>> {
         self.adoption.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Selects `mode` for the next run and leaves its adoption pending. Changes
-    /// that pile up before one is adopted keep the mode the session last applied. Says whether
-    /// the selection changed.
-    fn select(&self, mode: AgentMode, permission_mode: Option<PermissionMode>) -> bool {
+    /// that pile up before one is adopted keep the mode the session last applied: `in_force` in
+    /// a session that adopts at once. Says whether that session's selection changed, weighed
+    /// against the mode in force before anything was selected.
+    fn select(
+        &self,
+        mode: AgentMode,
+        permission_mode: Option<PermissionMode>,
+        in_force: &AgentMode,
+    ) -> bool {
         let previous = self.mode.swap(Some(Arc::new(mode.clone())));
         let mut adoption = self.adoption();
         let (applied_planning, permission_mode) = match adoption.take() {
@@ -2650,7 +2674,12 @@ impl InteractiveModeRoute {
                 permission_mode.or(pending.permission_mode),
             ),
             None => (
-                previous.as_deref().is_some_and(AgentMode::is_planning),
+                match self.policy {
+                    AdoptionPolicy::Immediate => in_force.is_planning(),
+                    AdoptionPolicy::Deferred => {
+                        previous.as_deref().is_some_and(AgentMode::is_planning)
+                    }
+                },
                 permission_mode,
             ),
         };
@@ -2660,7 +2689,7 @@ impl InteractiveModeRoute {
         });
         drop(adoption);
         self.changed.notify(usize::MAX);
-        previous.as_deref() != Some(&mode)
+        self.policy == AdoptionPolicy::Immediate && previous.as_deref().unwrap_or(in_force) != &mode
     }
 
     fn planning(&self) -> bool {
@@ -2745,7 +2774,7 @@ struct ModeSelector {
 impl ModeSelector {
     /// A session that adopts at once calls off the runs owed since a selection that changed
     /// its mode, adopts a move into plan only once the work outside plan finished, and saves
-    /// the mode it adopts, as the run loop does.
+    /// the modes it adopts when they changed, as the run loop does.
     async fn select(
         self,
         mode: AgentMode,
@@ -2753,8 +2782,9 @@ impl ModeSelector {
     ) -> Result<(), String> {
         let route = &self.news.route;
         let admission = route.admission.lock().await;
+        let kept = self.kept();
         let before = self.news.selection();
-        if route.select(mode, permission_mode) && route.policy == AdoptionPolicy::Immediate {
+        if route.select(mode, permission_mode, &self.in_force.load()) {
             self.cancels.bump_epoch();
         }
         self.news.announce_change(&before);
@@ -2784,11 +2814,25 @@ impl ModeSelector {
             .await;
         drop((turn, admission));
         if route.policy == AdoptionPolicy::Immediate
+            && self.kept() != kept
             && let Some(store) = self.store.upgrade()
         {
             save_mode_in_force(&store, &self.news.events).await;
         }
         adopted
+    }
+
+    /// What a save keeps of the session's modes: the selection, else the mode in force, the
+    /// mode in force, and the permission mode.
+    fn kept(&self) -> (Arc<AgentMode>, Arc<AgentMode>, Option<PermissionMode>) {
+        let in_force = self.in_force.load_full();
+        let selected = self
+            .news
+            .route
+            .mode
+            .load_full()
+            .unwrap_or_else(|| Arc::clone(&in_force));
+        (selected, in_force, self.permissions.persisted_mode())
     }
 }
 
@@ -3637,16 +3681,31 @@ async fn stored_selection(
     let store = store.lock().await;
     let meta = store.as_ref().map(|store| &store.session.meta);
     let plan = meta.and_then(record_plan);
-    let mode = meta.and_then(|meta| match (&meta.mode, &plan) {
-        (Some(StoredMode::Plan), Some(PlanTarget::Local(path))) => {
-            Some(AgentMode::Plan(path.clone()))
-        }
-        (Some(StoredMode::Plan), Some(PlanTarget::Remote(reference))) => {
+    let mode = meta
+        .and_then(|meta| meta.mode)
+        .and_then(|mode| agent_mode(mode, plan.as_ref()));
+    (mode, plan)
+}
+
+/// The mode `mode` runs in, planning in `plan`; none for plan without one.
+fn agent_mode(mode: StoredMode, plan: Option<&PlanTarget>) -> Option<AgentMode> {
+    match (mode, plan) {
+        (StoredMode::Build, _) => Some(AgentMode::Build),
+        (StoredMode::Plan, Some(PlanTarget::Local(path))) => Some(AgentMode::Plan(path.clone())),
+        (StoredMode::Plan, Some(PlanTarget::Remote(reference))) => {
             Some(AgentMode::RemotePlan(reference.clone()))
         }
-        _ => None,
-    });
-    (mode, plan)
+        (StoredMode::Plan, None) => None,
+    }
+}
+
+/// The mode a reopened session ran in and the one it had selected, as its record keeps them.
+/// A record saved before the mode in force was kept restores neither.
+fn restored_modes(meta: &SessionMeta) -> Option<(AgentMode, Option<AgentMode>)> {
+    let plan = record_plan(meta);
+    let in_force = agent_mode(meta.execution_mode?, plan.as_ref())?;
+    let selected = meta.mode.and_then(|mode| agent_mode(mode, plan.as_ref()));
+    Some((in_force, selected))
 }
 
 /// What a run nobody typed starts under before a prompt set the session's
@@ -3807,7 +3866,9 @@ impl Resumer for TaskRestarter {
             self.selection.clone(),
             job.clone(),
         );
+        let held = background.hold_restart();
         smol::spawn(async move {
+            let _held = held;
             let call_id = CaudraId::generate().to_string();
             let resumed = async {
                 let mut ctx =
@@ -3833,7 +3894,7 @@ impl Resumer for TaskRestarter {
     }
 
     /// Picks a `code` run a crash cut off back up from its journal, its result mailed to the main
-    /// chat as a report.
+    /// chat as a report. The run counts as the session's work until it reports.
     fn resume_code(&mut self, code_resume: CodeResume) {
         let (host, events, state_dir, session, selection) = (
             self.host.clone(),
@@ -3842,7 +3903,9 @@ impl Resumer for TaskRestarter {
             self.background.session_id(),
             self.selection.clone(),
         );
+        let held = self.background.hold_restart();
         smol::spawn(async move {
+            let _held = held;
             match restart_context(&host, selection.as_ref(), events, &code_resume.call_id).await
             {
                 Ok(ctx) => interrupted_code::resume(&ctx, state_dir, session, code_resume).await,

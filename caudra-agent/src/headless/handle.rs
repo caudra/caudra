@@ -2526,7 +2526,7 @@ mod tests {
         barrier, child, claimed_texts, command, commit_pick, control_handle, controller_pick,
         defer_goal_check_past_an_empty_pick, enable, ended_events, eof, fired_on, firing, fork_now,
         goal_met, group_member, hand_over, hand_settings, hold_requests, kicks_off,
-        last_request_texts, logged_goals, mentions, message_body, next_selection,
+        last_request_texts, logged_goals, loop_rested, mentions, message_body, next_selection,
         permission_manager, picked_selection, plan_ready, prompt, queue_request, run_ended,
         run_turn, select_plan, server_config, server_name, session_id, set_goal,
         shutdown_interactive, state_changes, status_after_shutdown, stored_as, stored_selection,
@@ -4358,13 +4358,6 @@ mod tests {
                 return mode;
             }
         }
-    }
-
-    /// Waits until the loop rests after what it took up, nudging it to look again.
-    async fn loop_rested(handle: &InteractiveHandle) {
-        let idle = handle.idle_watch.arm();
-        handle.mode_route.changed.notify(usize::MAX);
-        idle.recv_async().await.unwrap();
     }
 
     /// Whether the last request the provider got was told it plans: its latest mode marker is

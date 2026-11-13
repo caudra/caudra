@@ -79,6 +79,7 @@ impl BackgroundTasks {
         SessionWork {
             running: state.records.values().any(|record| record.active()),
             active: !state.admitting.is_empty()
+                || state.restarting > 0
                 || !state.drivers.is_empty()
                 || state.pending_stops > 0
                 || !state.claims.is_empty()

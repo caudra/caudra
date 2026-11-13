@@ -43,9 +43,10 @@ use super::{
     implement_message, let_flushes_go, lock_selected, messaging_eligible, owe_save, peer_name,
     prepare_background_transition, publish_stored_permissions, record_aside_spend, record_keeper,
     record_plan, record_subagent_autopilot_spend, record_subagent_goal_usage, resting_continuation,
-    restored_cost, resume_choice, routed_mode, save_mode_in_force, serve_host_events,
-    session_permissions, session_save, session_title, session_vars, settle_saved_delivery,
-    start_background, start_interrupted, starts_in_plan, store_run, stored_selection, until_due,
+    restored_cost, restored_modes, resume_choice, routed_mode, save_mode_in_force,
+    serve_host_events, session_permissions, session_save, session_title, session_vars,
+    settle_saved_delivery, start_background, start_interrupted, starts_in_plan, store_run,
+    stored_selection, until_due,
 };
 #[cfg(test)]
 use super::{ForwardHold, IdleWatch};
@@ -217,13 +218,14 @@ fn work_model(
 }
 
 /// The host the session restarts cut-off work on when no tab built it one: its tools, MCP and
-/// instructions, in `mode`.
+/// instructions, in the mode in force as each task starts. A selection waiting to be adopted
+/// has yet to apply to work that started before it.
 fn restart_host(
     assembler: &TurnAssembler,
     model: ModelResolver,
     answers: &Arc<AnswerBroker>,
-    mode: ModeResolver,
 ) -> WorkflowHostContext {
+    let in_force = assembler.shared_mode();
     WorkflowHostContext::from_agent_params(
         assembler.base(),
         HostExtras {
@@ -232,7 +234,7 @@ fn restart_host(
             answers: Some(Arc::clone(answers)),
         },
         model,
-        mode,
+        Arc::new(move || AgentMode::clone(&in_force.load())),
         Arc::clone(&assembler.base().subagent_cancels),
     )
 }
@@ -371,11 +373,18 @@ pub(super) async fn spawn_prepared_session(
     let (model_tx, model_rx) = flume::unbounded::<Model>();
     let (transition_tx, transition_rx) = flume::unbounded::<TransitionRequest>();
     let (workflow_wake_tx, workflow_wake_rx) = flume::bounded::<()>(1);
-    let mode_route = Arc::new(InteractiveModeRoute {
-        policy: params.tab.mode_adoption,
-        ..InteractiveModeRoute::default()
-    });
+    let (in_force, selected) = restored_modes(&store.session.meta)
+        .filter(|_| params.tab.mode_adoption == AdoptionPolicy::Immediate)
+        .map_or((AgentMode::Build, None), |(in_force, selected)| {
+            (in_force, selected.filter(|_| !params.tab.selects_own_mode))
+        });
+    let mode_route = Arc::new(InteractiveModeRoute::new(
+        params.tab.mode_adoption,
+        selected,
+        &in_force,
+    ));
     let (queue_tx, queue_rx) = queue();
+    queue_rx.set_execution_mode(in_force.clone());
     let generations = Arc::new(QueueGenerations::default());
     let session_queue = SessionQueue::new(queue_tx, Arc::clone(&generations), {
         let route = Arc::clone(&mode_route);
@@ -604,7 +613,7 @@ pub(super) async fn spawn_prepared_session(
         settings: settings.clone(),
         effective_model_slot: Arc::new(ArcSwap::new(model_slot.load_full())),
         model_slot,
-        mode: Arc::new(ArcSwap::from_pointee(AgentMode::Build)),
+        mode: Arc::new(ArcSwap::from_pointee(in_force)),
         excluded_tools: std::mem::take(&mut params.excluded_tools),
         system_override: params.system_prompt_override.take(),
         append_system: params.append_system_prompt.take(),
@@ -799,7 +808,6 @@ pub(super) async fn spawn_prepared_session(
                     &assembler,
                     live_resolver(assembler.effective_model_slot()),
                     &answer_rx,
-                    routed_mode(&mode_route, Arc::new(|| AgentMode::Build)),
                 );
                 task_restarter(background, host, &agent_tx, &state_dir, None)
             });
@@ -2142,10 +2150,6 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                                 assembler.effective_model_slot(),
                             ),
                             answer_rx,
-                            Arc::new({
-                                let mode = assembler.shared_mode();
-                                move || AgentMode::clone(&mode.load())
-                            }),
                         ),
                     };
                     let opts = {
@@ -3954,6 +3958,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
 mod tests {
     use super::*;
     use crate::agent::subagent::BUILD_FROM_READ_ONLY;
+    use crate::background::RestartSeen;
     use crate::restart::{NOTHING_AWAITS_RESUME, ResumeOffer};
     use crate::session::control::{PENDING_MESSAGE_ERR, QueueControl, STORED_MESSAGE_ERR};
 
@@ -3973,6 +3978,7 @@ mod tests {
     use std::time::Duration;
     use std::{fs, io, mem, thread};
 
+    use async_lock::MutexGuardArc;
     use caudra_automation::event::EventDetail;
     use caudra_automation::limits::ROLLING_WINDOW_MS;
     use caudra_automation::snapshot::{FiringStatus, WaitReason};
@@ -4009,7 +4015,7 @@ mod tests {
     use caudra_storage::thinking::StoredThinking;
     use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
     use caudra_storage::workflow::WorkflowRunStatus;
-    use caudra_storage::{StateDir, StorageError};
+    use caudra_storage::{StateDir, StorageError, now_epoch};
     use caudra_workflow::RunStatus;
     use caudra_workspace::{DirectoryNavigation, WorkspaceSession};
 
@@ -4067,13 +4073,14 @@ mod tests {
         defer_goal_check_past_an_empty_pick, defer_goal_check_past_an_empty_pick_after, displayed,
         enable, ended_events, enforce_test_permission, eof, finished, fired_on, firing, fork_now,
         goal_met, group_member, hand_over, hand_settings, hold_requests, kicks_off,
-        last_request_texts, logged_goals, mentions, message_body, next_selection, notice,
-        pending_permission, permission_manager, picked, picked_selection, plan_ready, prompt,
-        queue_request, run_ended, run_turn, select_plan, sender, server_config, server_name,
-        session_id, set_goal, shutdown_interactive, state_changes, status_after_shutdown, store_in,
-        stored_as, stored_reopening, stored_selection, submit_interrupt, tab_session, text_answer,
-        told, tool_done, transition, trust_and_start, turn_events, turn_run_id, unoffered_call,
-        user_texts, vacate_async, wait_for_run, wait_for_turn, within,
+        last_request_texts, logged_goals, loop_rested, mentions, message_body, next_selection,
+        notice, pending_permission, permission_manager, picked, picked_selection, plan_ready,
+        prompt, queue_request, run_ended, run_turn, select_plan, sender, server_config,
+        server_name, session_id, set_goal, shutdown_interactive, state_changes,
+        status_after_shutdown, store_in, stored_as, stored_reopening, stored_selection,
+        submit_interrupt, tab_session, text_answer, told, tool_done, transition, trust_and_start,
+        turn_events, turn_run_id, unoffered_call, user_texts, vacate_async, wait_for_run,
+        wait_for_turn, within,
     };
     #[cfg(debug_assertions)]
     use crate::headless::{Broadcast, Refuse};
@@ -6082,7 +6089,7 @@ mod tests {
 
     const FALLBACK_REFUSED: &str = "a session no tab built a task host for must restart a resumed task in its own mode and plan, refused in plan mode as a tab's task host refuses it";
 
-    /// A build task of the main chat a shutdown cut off while it ran.
+    /// A build task of the main chat a shutdown cut off while it ran, just now.
     fn cut_off_task(store: &mut SessionStore) {
         store.save().unwrap();
         let transcript = serde_json::json!([Message::user(PROMPT.into())]).to_string();
@@ -6094,7 +6101,7 @@ mod tests {
                     payload: Default::default(),
                     owner: Default::default(),
                     created_at: 1,
-                    updated_at: 1,
+                    updated_at: now_epoch(),
                     sequence: 1,
                     task_id: CUT_OFF_TASK.into(),
                     invocation_id: CUT_OFF_TASK.into(),
@@ -6163,6 +6170,467 @@ mod tests {
                     &Some(BUILD_FROM_READ_ONLY.to_owned()),
                 ),
                 "{FALLBACK_REFUSED}"
+            );
+        });
+    }
+
+    const PENDING_PLAN_LOST: &str = "a session reopened before its move into plan took effect must keep it pending, restart its recovered tasks in build, and adopt plan once they finish";
+
+    const NOTHING_TO_RESTORE: &str = "a reopen must restore the modes its record keeps with nothing left to adopt, and select nothing for a front end that selects its own mode";
+
+    const CHECKIN_CALLED_OFF: &str = "a front end selecting the mode in force as it starts must not call off the check-in a resumed engagement owes";
+
+    const SELECTION_SAVED: &str = "selecting the mode in force changes nothing a save keeps, so it must neither save nor call off runs";
+
+    const RESTART_UNHELD: &str = "a move into plan must wait for a restart that waits for its admission, and be adopted once the restarted task finishes";
+
+    const SEED_NOT_OVERRIDDEN: &str = "a front end selecting build as it starts must leave build in force over a pending plan, calling off and stopping nothing";
+
+    const MOVE_OUT_OF_PLAN: &str = "a session reopened while a move out of plan waited must restart its tasks in plan, the mode in force";
+
+    const STOP_UNDRAINED: &str = "a stop while a restart waits for its admission must refuse the restart and stop counting it as work";
+
+    /// A record saved while a move into plan waited: plan selected, build in force.
+    fn plan_pending(store: &mut SessionStore) {
+        let plan = Path::new(&store.session.cwd).join(PLAN_FILE);
+        let meta = &mut store.session.meta;
+        meta.mode = Some(StoredMode::Plan);
+        meta.execution_mode = Some(StoredMode::Build);
+        meta.plan_path = Some(plan.to_string_lossy().into_owned());
+    }
+
+    fn errors(handle: &InteractiveHandle) -> Vec<String> {
+        iter::from_fn(|| handle.event_rx.try_recv().ok())
+            .filter_map(|envelope| match envelope.event {
+                AgentEvent::Error { message } => Some(message),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn plan_pending_with_a_cut_off_task(store: &mut SessionStore) {
+        plan_pending(store);
+        cut_off_task(store);
+    }
+
+    fn legacy_plan(store: &mut SessionStore) {
+        plan_pending(store);
+        store.session.meta.execution_mode = None;
+    }
+
+    fn plan_in_force(store: &mut SessionStore) {
+        plan_pending(store);
+        store.session.meta.execution_mode = Some(StoredMode::Plan);
+    }
+
+    /// A record saved while a move out of plan waited, with a task a shutdown cut off.
+    fn build_pending_with_a_cut_off_task(store: &mut SessionStore) {
+        plan_in_force(store);
+        store.session.meta.mode = Some(StoredMode::Build);
+        cut_off_task(store);
+    }
+
+    /// A record left in build with autopilot engaged on an active goal.
+    fn engaged(store: &mut SessionStore) {
+        store.goal.set(GOAL).unwrap();
+        let meta = &mut store.session.meta;
+        meta.execution_mode = Some(StoredMode::Build);
+        meta.autopilot = Some(Box::new(StoredAutopilot {
+            engaged: true,
+            engagement: 1,
+            owns_goal: true,
+            engaged_at_ms: None,
+            continuations: RESUMED_CONTINUATIONS,
+            cost_usd: 0.0,
+            subscription_cost_usd: 0.0,
+            elapsed_ms: 0,
+            retries: 0,
+            last_end: None,
+        }));
+        store.save().unwrap();
+    }
+
+    /// The restarts `background` ran, once it ran one.
+    async fn restarted(background: &BackgroundTasks) -> Vec<RestartSeen> {
+        loop {
+            let restarts = background.restarts_seen();
+            if !restarts.is_empty() {
+                return restarts;
+            }
+            smol::future::yield_now().await;
+        }
+    }
+
+    async fn until_planning(handle: &InteractiveHandle) {
+        while !handle.shares().execution_mode.load().is_planning() {
+            smol::future::yield_now().await;
+        }
+    }
+
+    /// A session reopened on a cut-off task and resumed while every admission is held, so its
+    /// restart waits for its admission until the guard drops.
+    async fn resumed_with_admissions_held(
+        session: &WorkflowSession,
+    ) -> (InteractiveHandle, BackgroundTasks, MutexGuardArc<()>) {
+        let handle = session.spawn_session(false, None, true).await;
+        let background = handle.background.clone().expect(RESTART_UNHELD);
+        within(RESTART_UNHELD, loop_rested(&handle)).await;
+        let admissions = background.hold_admissions().await;
+        handle.restored.resume().unwrap();
+        within(RESTART_UNHELD, loop_rested(&handle)).await;
+        (handle, background, admissions)
+    }
+
+    fn resumable_cut_off_task() -> WorkflowSession {
+        WorkflowSession {
+            resume_interrupted: ResumeInterrupted::Ask,
+            seed_store: Some(cut_off_task),
+            ..WorkflowSession::new(false)
+        }
+    }
+
+    /// The provider answers nothing until the recovered task was seen waiting, so it is still
+    /// running then; with nothing recovered, plan is adopted before any answer. A front end
+    /// that selects its own mode, as the SDK does, selects plan as it starts.
+    #[test_case(true, false; "once_its_recovered_tasks_finish")]
+    #[test_case(false, false; "at_once_with_nothing_recovered")]
+    #[test_case(true, true; "as_a_front_end_selecting_it_at_its_start")]
+    fn a_reopened_pending_plan_is_adopted(recovered: bool, selects_own_mode: bool) {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                seed_store: Some(match recovered {
+                    true => plan_pending_with_a_cut_off_task,
+                    false => plan_pending,
+                }),
+                tab: TabRuntime {
+                    selects_own_mode,
+                    ..TabRuntime::default()
+                },
+                ..WorkflowSession::new(false)
+            };
+            let (answers, responses) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(responses);
+            let handle = session.spawn_session(false, None, true).await;
+            let plan = AgentMode::Plan(session.project.join(PLAN_FILE));
+            if selects_own_mode {
+                handle
+                    .select_mode(StoredMode::Plan, plan.plan_target(), ModeModel::Kept, None)
+                    .await
+                    .unwrap();
+            }
+            let background = handle.background.clone().expect(PENDING_PLAN_LOST);
+            let recovering = match recovered {
+                true => {
+                    let restarts = within(PENDING_PLAN_LOST, restarted(&background)).await;
+                    within(PENDING_PLAN_LOST, session.started.recv_async())
+                        .await
+                        .unwrap();
+                    let held = !handle.shares().execution_mode.load().is_planning();
+                    *session.provider.responses.lock().unwrap() = None;
+                    answers.send(text_answer()).unwrap();
+                    let modes: Vec<_> = restarts.into_iter().map(|restart| restart.mode).collect();
+                    Some((held, modes))
+                }
+                false => None,
+            };
+            within(PENDING_PLAN_LOST, until_planning(&handle)).await;
+            within(PENDING_PLAN_LOST, loop_rested(&handle)).await;
+            let in_force = handle.shares().execution_mode.load_full();
+            let errors = errors(&handle);
+            let meta = StoredSession::load(session_id(), &session.state_dir)
+                .unwrap()
+                .meta;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                recovering,
+                recovered.then(|| (true, vec![AgentMode::Build])),
+                "{PENDING_PLAN_LOST}"
+            );
+            assert_eq!(
+                (&*in_force, meta.execution_mode, errors),
+                (&plan, Some(StoredMode::Plan), Vec::new()),
+                "{PENDING_PLAN_LOST}"
+            );
+        });
+    }
+
+    /// A record from before the mode in force was kept restores nothing, a front end that
+    /// selects its own mode gets only the mode in force, and a session reopened in plan has plan
+    /// both selected and in force: in each, nothing waits to be adopted.
+    #[test_case(legacy_plan, false, false, false; "a_legacy_record")]
+    #[test_case(plan_pending, true, false, false; "a_front_end_selecting_in_build")]
+    #[test_case(plan_in_force, true, false, true; "a_front_end_selecting_in_plan")]
+    #[test_case(plan_in_force, false, true, true; "a_session_reopened_in_plan")]
+    fn a_reopen_leaves_nothing_to_adopt_for(
+        seed: fn(&mut SessionStore),
+        selects_own_mode: bool,
+        selected: bool,
+        planning: bool,
+    ) {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                seed_store: Some(seed),
+                tab: TabRuntime {
+                    selects_own_mode,
+                    ..TabRuntime::default()
+                },
+                ..WorkflowSession::new(false)
+            };
+            let handle = session.spawn_session(false, None, true).await;
+            within(NOTHING_TO_RESTORE, loop_rested(&handle)).await;
+            let seeded = (
+                handle.mode_route.mode.load_full(),
+                handle.mode_route.adoption().is_some(),
+                handle.shares().execution_mode.load().is_planning(),
+                errors(&handle),
+            );
+            shutdown_interactive(handle).await;
+
+            let plan = Arc::new(AgentMode::Plan(session.project.join(PLAN_FILE)));
+            assert_eq!(
+                seeded,
+                (selected.then_some(plan), false, planning, Vec::new()),
+                "{NOTHING_TO_RESTORE}"
+            );
+        });
+    }
+
+    /// A front end that opens as the session's controller holds the goal's runs until it
+    /// speaks, so its selection comes before the check-in a resumed engagement owes.
+    #[test]
+    fn a_resumed_engagement_checks_in_after_its_front_end_selects_the_mode_in_force() {
+        smol::block_on(async {
+            let controller = CaudraId::generate();
+            let session = WorkflowSession {
+                seed_store: Some(engaged),
+                tab: TabRuntime {
+                    controller: Some(controller),
+                    selects_own_mode: true,
+                    ..TabRuntime::default()
+                },
+                ..WorkflowSession::new(false)
+            };
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session
+                .spawn_with(false, None, false, None, Some(autopilot_params()))
+                .await;
+            handle
+                .select_mode(StoredMode::Build, None, ModeModel::Kept, None)
+                .await
+                .unwrap();
+            let epoch = handle.cancels.epoch();
+            handle.queue.allow_automatic_runs(controller, true, None);
+            handle.goal_deferral.wake();
+            within(CHECKIN_CALLED_OFF, session.started.recv_async())
+                .await
+                .unwrap();
+            let checkin = agent::goal_checkin_message(GOAL);
+            let checked_in = session
+                .provider
+                .requests
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|request| {
+                    request
+                        .iter()
+                        .any(|message| message.first_text_content() == Some(checkin.as_str()))
+                });
+            responses.send(text_answer()).unwrap();
+            responses.send(goal_met()).unwrap();
+            within(CHECKIN_CALLED_OFF, turn_events(&handle.event_rx)).await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!((epoch, checked_in), (0, true), "{CHECKIN_CALLED_OFF}");
+        });
+    }
+
+    /// A fresh session's front end selecting build as it starts, as the SDK does, asks the
+    /// writer for nothing and calls off nothing.
+    #[test]
+    fn a_fresh_start_selecting_the_mode_in_force_saves_nothing() {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                tab: TabRuntime {
+                    selects_own_mode: true,
+                    ..TabRuntime::default()
+                },
+                ..WorkflowSession::new(false)
+            };
+            let handle = session.spawn_session(false, None, true).await;
+            within(SELECTION_SAVED, loop_rested(&handle)).await;
+            let paused = handle.writer.upgrade().unwrap().pause();
+            within(
+                SELECTION_SAVED,
+                handle.select_mode(StoredMode::Build, None, ModeModel::Kept, None),
+            )
+            .await
+            .unwrap();
+            let passes = paused.passes().try_iter().count();
+            drop(paused);
+            let epoch = handle.cancels.epoch();
+            shutdown_interactive(handle).await;
+
+            assert_eq!((passes, epoch), (0, 0), "{SELECTION_SAVED}");
+        });
+    }
+
+    /// The restart cannot be admitted while admissions are held, so only its hold counts it as
+    /// work that a move into plan waits for.
+    #[test]
+    fn a_restart_waiting_for_its_admission_holds_a_move_into_plan() {
+        smol::block_on(async {
+            let session = resumable_cut_off_task();
+            let (answers, responses) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(responses);
+            let (handle, background, admissions) = resumed_with_admissions_held(&session).await;
+            let plan = AgentMode::Plan(session.project.join(PLAN_FILE));
+            within(
+                RESTART_UNHELD,
+                handle.select_mode(StoredMode::Plan, plan.plan_target(), ModeModel::Kept, None),
+            )
+            .await
+            .unwrap();
+            within(RESTART_UNHELD, loop_rested(&handle)).await;
+            let held = (
+                handle.shares().execution_mode.load().is_planning(),
+                handle.mode_route.plan_pending(),
+            );
+            drop(admissions);
+            within(RESTART_UNHELD, session.started.recv_async())
+                .await
+                .unwrap();
+            *session.provider.responses.lock().unwrap() = None;
+            answers.send(text_answer()).unwrap();
+            within(RESTART_UNHELD, until_planning(&handle)).await;
+            let modes: Vec<_> = background
+                .restarts_seen()
+                .into_iter()
+                .map(|restart| restart.mode)
+                .collect();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                (held, modes),
+                ((false, true), vec![AgentMode::Build]),
+                "{RESTART_UNHELD}"
+            );
+        });
+    }
+
+    #[test]
+    fn stop_on_a_reopened_session_drains_recovered_tasks() {
+        smol::block_on(async {
+            let session = resumable_cut_off_task();
+            let (handle, background, admissions) = resumed_with_admissions_held(&session).await;
+            let held = background.work().active;
+            let stopping = smol::spawn({
+                let background = background.clone();
+                async move { background.stop().await }
+            });
+            within(STOP_UNDRAINED, async {
+                while !background.stopping() {
+                    smol::future::yield_now().await;
+                }
+            })
+            .await;
+            drop(admissions);
+            let stopped = within(STOP_UNDRAINED, stopping).await;
+            let [restart] = within(STOP_UNDRAINED, restarted(&background))
+                .await
+                .try_into()
+                .expect(STOP_UNDRAINED);
+            within(STOP_UNDRAINED, async {
+                while background.work().active {
+                    smol::future::yield_now().await;
+                }
+            })
+            .await;
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                (held, stopped, restart.refusal.is_some()),
+                (true, Ok(()), true),
+                "{STOP_UNDRAINED}"
+            );
+        });
+    }
+
+    /// The restarted task waits on the provider, so it still runs as the selection lands.
+    #[test]
+    fn a_startup_selection_overrides_the_seed() {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                seed_store: Some(plan_pending_with_a_cut_off_task),
+                tab: TabRuntime {
+                    selects_own_mode: true,
+                    ..TabRuntime::default()
+                },
+                ..WorkflowSession::new(false)
+            };
+            let (answers, responses) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(responses);
+            let handle = session.spawn_session(false, None, true).await;
+            let background = handle.background.clone().expect(SEED_NOT_OVERRIDDEN);
+            let restarts = within(SEED_NOT_OVERRIDDEN, restarted(&background)).await;
+            within(SEED_NOT_OVERRIDDEN, session.started.recv_async())
+                .await
+                .unwrap();
+            handle
+                .select_mode(StoredMode::Build, None, ModeModel::Kept, None)
+                .await
+                .unwrap();
+            within(SEED_NOT_OVERRIDDEN, loop_rested(&handle)).await;
+            let selected = (
+                handle.shares().execution_mode.load_full(),
+                handle.mode_route.mode.load_full(),
+                handle.cancels.epoch(),
+                background.active_count(),
+                errors(&handle),
+            );
+            *session.provider.responses.lock().unwrap() = None;
+            answers.send(text_answer()).unwrap();
+            shutdown_interactive(handle).await;
+
+            let build = Arc::new(AgentMode::Build);
+            assert_eq!(
+                selected,
+                (Arc::clone(&build), Some(build), 0, 1, Vec::new()),
+                "{SEED_NOT_OVERRIDDEN}"
+            );
+            assert_eq!(
+                restarts
+                    .into_iter()
+                    .map(|restart| restart.mode)
+                    .collect::<Vec<_>>(),
+                [AgentMode::Build],
+                "{SEED_NOT_OVERRIDDEN}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_reopened_move_out_of_plan_restarts_its_tasks_in_plan() {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                seed_store: Some(build_pending_with_a_cut_off_task),
+                ..WorkflowSession::new(false)
+            };
+            let handle = session.spawn_session(false, None, true).await;
+            let background = handle.background.clone().expect(MOVE_OUT_OF_PLAN);
+            let restarts = within(MOVE_OUT_OF_PLAN, restarted(&background)).await;
+            shutdown_interactive(handle).await;
+
+            let plan = AgentMode::Plan(session.project.join(PLAN_FILE));
+            let [restart] = restarts.as_slice() else {
+                panic!("{MOVE_OUT_OF_PLAN}: {restarts:?}");
+            };
+            assert_eq!(
+                (&restart.mode, &restart.refusal),
+                (&plan, &Some(BUILD_FROM_READ_ONLY.to_owned())),
+                "{MOVE_OUT_OF_PLAN}"
             );
         });
     }
@@ -9185,7 +9653,8 @@ mod tests {
 
     /// A mode selection calls off the runs owed since, a goal's check-in or wait and a plan's
     /// implement run, which each hold only while the epoch they were owed under stands, unless
-    /// the session defers selections as a tab does.
+    /// the session defers selections as a tab does. The selection leaves the plan in force, so
+    /// it changes the mode either way.
     #[test_case(AdoptionPolicy::Immediate, true; "immediate_calls_them_off")]
     #[test_case(AdoptionPolicy::Deferred, false; "deferred_keeps_them")]
     fn a_mode_selection_calls_off_owed_runs_as_the_session_adopts(
@@ -9199,6 +9668,12 @@ mod tests {
                 ..TabRuntime::default()
             });
             let handle = session.spawn(false).await;
+            handle
+                .shares()
+                .execution_mode
+                .store(Arc::new(AgentMode::Plan(
+                    Path::new(PLAN_FILE).to_path_buf(),
+                )));
             let owed_under = handle.cancels.epoch();
 
             command(&handle, |reply| SessionCommand::SetMode {

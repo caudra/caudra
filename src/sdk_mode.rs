@@ -1634,7 +1634,7 @@ pub fn run(params: SdkParams) -> Result<()> {
     }
     let max_output_lines = config.max_output_lines;
     let max_output_bytes = config.max_output_bytes;
-    let mut requested_permission_mode =
+    let requested_permission_mode =
         PermissionMode::resolve(cli.permission_mode.as_deref(), cli.yolo, cli.auto);
     let system_prompt_override = cli.system_prompt.clone().filter(|s| !s.is_empty());
 
@@ -1680,12 +1680,8 @@ pub fn run(params: SdkParams) -> Result<()> {
                 })
         })
     });
-    if restored_plan_mode
-        && ((cli.permission_mode.is_none() && !cli.yolo)
-            || requested_permission_mode == PermissionMode::Auto)
-    {
-        requested_permission_mode = PermissionMode::Plan;
-    }
+    let requested_permission_mode =
+        resumed_permission_mode(&cli, requested_permission_mode, restored_plan_mode);
     crate::setup::report_session_start(
         if initial_history.is_empty() {
             caudra_otel::emit::START_FRESH
@@ -1838,6 +1834,7 @@ pub fn run(params: SdkParams) -> Result<()> {
             .flatten(),
         tab: TabRuntime {
             task_host: true,
+            selects_own_mode: true,
             ..TabRuntime::default()
         },
     }))
@@ -1862,6 +1859,7 @@ pub fn run(params: SdkParams) -> Result<()> {
     } else {
         AgentMode::Build
     };
+    let mode = select_startup_mode(&handle, permission_mode, mode);
     {
         let mut shared = shared.lock().unwrap();
         shared.permission_mode = permission_mode;
@@ -2318,6 +2316,41 @@ fn resolve_prompt_profile(
         Some(requested_name.unwrap_or(BUILTIN_PROFILE_NAME).to_owned()),
         profile,
     ))
+}
+
+/// The permission mode a session starts in: plan when it was resumed in plan, unless a flag
+/// names another mode than `auto`.
+fn resumed_permission_mode(
+    cli: &Cli,
+    requested: PermissionMode,
+    restored_plan_mode: bool,
+) -> PermissionMode {
+    if restored_plan_mode
+        && ((cli.permission_mode.is_none() && !cli.yolo) || requested == PermissionMode::Auto)
+    {
+        PermissionMode::Plan
+    } else {
+        requested
+    }
+}
+
+/// Selects `mode` once before the first prompt, so a session resumed while a move into plan
+/// waited keeps it waiting. The session keeps its model, and the permission level its start set.
+fn select_startup_mode(
+    handle: &InteractiveHandle,
+    permission_mode: PermissionMode,
+    mode: AgentMode,
+) -> AgentMode {
+    let selecting = handle.select_mode(
+        permission_mode.stored_mode(),
+        mode.plan_target(),
+        ModeModel::Kept,
+        None,
+    );
+    smol::block_on(selecting).unwrap_or_else(|error| {
+        warn!(%error, "the session starts in its mode without selecting it");
+        mode
+    })
 }
 
 fn startup_permission_mode(
@@ -5145,6 +5178,55 @@ mod tests {
         let cli = Cli::try_parse_from(args).unwrap();
         let requested = PermissionMode::resolve(cli.permission_mode.as_deref(), cli.yolo, cli.auto);
         assert_eq!(startup_permission_mode(&cli, requested, restored), expected);
+    }
+
+    #[test_case(&["caudra"], true => PermissionMode::Plan; "no_flag_keeps_plan")]
+    #[test_case(&["caudra", "--permission-mode", "auto"], true => PermissionMode::Plan; "auto_keeps_plan")]
+    #[test_case(&["caudra", "--auto"], true => PermissionMode::Plan; "the_auto_flag_keeps_plan")]
+    #[test_case(&["caudra", "--permission-mode", "default"], true => PermissionMode::Default; "default_wins")]
+    #[test_case(&["caudra", "--yolo"], true => PermissionMode::BypassPermissions; "yolo_wins")]
+    #[test_case(&["caudra"], false => PermissionMode::Default; "a_session_left_in_build")]
+    fn an_sdk_resumed_with_a_permission_mode_flag_resolves_that_permission_mode(
+        args: &[&str],
+        restored_plan_mode: bool,
+    ) -> PermissionMode {
+        let cli = Cli::try_parse_from(args).unwrap();
+        let requested = PermissionMode::resolve(cli.permission_mode.as_deref(), cli.yolo, cli.auto);
+        resumed_permission_mode(&cli, requested, restored_plan_mode)
+    }
+
+    /// The SDK selects the mode it resumed in as an idle client's switch does, on the permission
+    /// level the session already has. Plan is in force already, as a reopen restores it, so the
+    /// selection calls off none of the runs the session owes.
+    #[test]
+    fn an_sdk_resumed_in_plan_selects_plan_at_its_start() {
+        const STARTUP_SELECTION_LOST: &str = "an SDK session resumed in plan must select plan at its start, keep its permission level, and call off nothing";
+        const PLAN_FILE: &str = "plan.md";
+        let state = TempDir::new().unwrap();
+        let session = control_session(
+            &StateDir::from_path(state.path().to_path_buf()),
+            SessionRef::generate().id(),
+            None,
+        );
+        let permission = session.permissions.mode();
+        let plan = AgentMode::Plan(state.path().join(PLAN_FILE));
+        session
+            .shares()
+            .execution_mode
+            .store(Arc::new(plan.clone()));
+
+        let selected = select_startup_mode(&session, PermissionMode::Plan, plan.clone());
+
+        assert_eq!(
+            (
+                selected,
+                AgentMode::clone(&session.shares().execution_mode.load()),
+                session.permissions.mode(),
+                session.cancels.epoch(),
+            ),
+            (plan.clone(), plan, permission, 0),
+            "{STARTUP_SELECTION_LOST}"
+        );
     }
 
     #[test_case(PermissionMode::Plan, PermissionMode::Plan; "plan_is_preserved")]
