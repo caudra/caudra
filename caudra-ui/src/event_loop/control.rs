@@ -6145,7 +6145,7 @@ mod tests {
         use crate::components::{Action, Overlay};
         use crate::event_loop::CWD_BUSY_ERR;
         use crate::event_loop::control::PROFILE_BUSY;
-        use crate::event_loop::linked::tests::{Served, hub_tab_opened, published};
+        use crate::event_loop::linked::tests::{Served, hub_tab_opened, published, served_ids};
         use crate::inline_image::tests::png_source;
         use crate::test_host::{
             runtime_answers, runtime_cancels, runtime_events, runtime_history, runtime_permissions,
@@ -8005,8 +8005,15 @@ mod tests {
                     true
                 );
                 assert_eq!(served.host.sessions().await.len(), 2);
+                // A joined tab holds no publication of its own, so its host keeps serving the
+                // session the tab withdraws (R-6EXC2).
+                let joined = |tab: &SessionRuntime| tab.handles.host_privacy().is_some();
+                let (parent_joined, child_joined) = (joined(&runtime), joined(&child));
                 runtime.withdraw_link();
-                assert_eq!(served.host.sessions().await.len(), 1);
+                let hosted = served_ids(&served.host).await;
+                assert!(hosted.contains(&child.id()));
+                assert_eq!(hosted.contains(&parent), parent_joined);
+                assert_eq!(hosted.len(), 1 + usize::from(parent_joined));
                 client.send(json!({"id": LOAD, "method": "session/load", "params": {"sessionId": child.id(), "cwd": child.app.state.session.cwd, "mcpServers": []}})).await;
                 assert!(
                     service(&mut child, &ctx, client.response(LOAD))
@@ -8015,7 +8022,13 @@ mod tests {
                         .is_none()
                 );
                 child.withdraw_link();
-                assert!(served.host.sessions().await.is_empty());
+                let hosted = served_ids(&served.host).await;
+                assert_eq!(hosted.contains(&parent), parent_joined);
+                assert_eq!(hosted.contains(&child.id()), child_joined);
+                assert_eq!(
+                    hosted.len(),
+                    usize::from(parent_joined) + usize::from(child_joined)
+                );
                 leave(&mut runtime, &ctx, served).await;
                 child.handles.cancel();
                 runtime.handles.cancel();

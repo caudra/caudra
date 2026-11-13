@@ -103,7 +103,12 @@ const CONTROLLER: &str = "R-6RESTORE: other controllers reach a joined tab's ses
     itself (S4): R-6PREAMBLE's native pins \
     a_joined_tabs_prepared_prompt_keeps_its_preamble_and_mcp_prompt and \
     a_capped_link_refuses_a_joined_tabs_mcp_prompt_but_not_its_preamble cover the preamble and \
-    the MCP prompt on the joined path";
+    the MCP prompt on the joined path. \
+    R-6FORKROWS: since R-6PRIVACY a joined tab publishes nothing, so no hub controller sends a \
+    fork through a joined tab's copy. The tab's own user forks a joined tab on its host, pinned by \
+    a_fork_the_host_made_opens_in_a_remote_tab_with_its_draft_and_warning, \
+    a_remote_tab_forks_on_its_host_and_says_why_the_host_refused and \
+    a_fork_across_a_link_runs_on_a_host_that_runs_its_forks";
 #[cfg(unix)]
 const TAKEOVER: &str = "R-6TAKEOVER: a joined tab's session already runs on the server, so it \
     has nothing to move or release";
@@ -125,7 +130,10 @@ const PUBLICATION: &str = "R-6EXC2: a joined tab holds no publication of its own
     publishes its session. A joined tab losing its hub is pinned by \
     a_remote_tab_whose_link_dropped_opens_its_session_again_in_place, \
     a_dropped_tab_the_host_refuses_says_why_and_asks_again_only_when_told and \
-    a_dropped_tab_detached_before_it_opens_again_stays_closed";
+    a_dropped_tab_detached_before_it_opens_again_stays_closed. \
+    R-6FORKROWS: a fork a controller across a link asks of a tab reaches only an in-place tab, \
+    since a remote tab forks through its host (fork_on_host) and serve adopts its own forks, so \
+    when the hubs serve such a fork is an in-place tab's publication";
 #[cfg(unix)]
 const RESTORED: &[&str] = &[
     "app::tests::background_runtime::a_background_completion_during_a_transition_is_delivered_once",
@@ -200,6 +208,7 @@ const CONTROLLED: &[&str] = &[
     "event_loop::control::tests::published_tab::native_and_remote_question_answers_close_both_cards_once::test_case_8_native_wins_after_a_rebind",
     "event_loop::control::tests::queue_controls_edit_move_hold_and_remove_with_attribution",
     "event_loop::control::tests::withdrawal_uses_controller_identity_not_display_label",
+    "event_loop::linked::tests::native_fork_handoff_retains_both_tabs_and_the_childs_publication",
     "event_loop::tests::a_prompt_another_controller_queues_names_it_once::test_case_1_a_named_controller",
 ];
 
@@ -244,6 +253,8 @@ const QUEUED_PROMPTS_CONTROLLED: &[&str] = &[
 
 #[cfg(unix)]
 const PUBLISHED: &[&str] = &[
+    "event_loop::linked::tests::a_fork_asked_across_a_link_answers_once_the_hubs_serve_it::test_case_1_served",
+    "event_loop::linked::tests::a_fork_asked_across_a_link_answers_once_the_hubs_serve_it::test_case_2_never_served",
     "event_loop::linked::tests::a_publication_answered_before_settling_is_held_without_a_flash",
     "event_loop::linked::tests::withdrawing_a_tab_leaves_its_native_lease_and_runtime_owned::test_case_1_close_exposure",
 ];

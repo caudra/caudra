@@ -717,7 +717,7 @@ pub(super) mod tests {
     }
 
     /// The sessions `host` shows its clients, in a fixed order.
-    async fn served_ids(host: &AcpHost) -> Vec<CaudraId> {
+    pub(in crate::event_loop) async fn served_ids(host: &AcpHost) -> Vec<CaudraId> {
         let mut ids: Vec<_> = host
             .sessions()
             .await
