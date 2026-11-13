@@ -75,6 +75,8 @@ struct HeldPrompt {
     /// The prompt as its sender prepared it. A restored one has none.
     input: Option<AgentInput>,
     editing: bool,
+    /// Whether this queue began the edit, as opposed to a listing it mirrors saying so.
+    edited_here: bool,
 }
 
 type MirroredDetails = (Option<QueuedMode>, QueueAttachments);
@@ -627,6 +629,7 @@ impl SessionQueue {
         self.edit_held(id, |held| {
             (!held.editing).then(|| {
                 held.editing = true;
+                held.edited_here = true;
                 QueueDraft {
                     text: held.prompt.text.clone(),
                     images: held.prompt.images.clone(),
@@ -654,6 +657,7 @@ impl SessionQueue {
             held.prompt.images = message.images;
             held.prompt.paste_ranges = message.paste_ranges;
             held.editing = false;
+            held.edited_here = false;
             Some(())
         })
         .is_some()
@@ -663,7 +667,12 @@ impl SessionQueue {
         if !self.holds(id) {
             return self.sender.cancel_edit(id);
         }
-        self.edit_held(id, |held| held.editing.then(|| held.editing = false));
+        self.edit_held(id, |held| {
+            held.editing.then(|| {
+                held.editing = false;
+                held.edited_here = false;
+            })
+        });
         true
     }
 
@@ -1019,6 +1028,7 @@ impl SessionQueue {
             prompt,
             input,
             editing: false,
+            edited_here: false,
         });
         self.sender.revision().advance();
         Ok(())
@@ -1199,9 +1209,9 @@ impl SessionQueue {
             .partition(|entry| entry.lane == QueueLane::Held);
         {
             let mut shown = lock(&self.held);
-            let editing: Vec<QueueItemId> = shown
+            let edited_here: Vec<QueueItemId> = shown
                 .iter()
-                .filter(|held| held.editing)
+                .filter(|held| held.edited_here)
                 .map(|held| held.id)
                 .collect();
             *shown = held
@@ -1217,7 +1227,8 @@ impl SessionQueue {
                         controller: entry.controller.clone(),
                     },
                     input: None,
-                    editing: entry.editing || editing.contains(&entry.id),
+                    editing: entry.editing || edited_here.contains(&entry.id),
+                    edited_here: edited_here.contains(&entry.id),
                 })
                 .collect();
         }
@@ -1275,6 +1286,7 @@ impl SessionQueue {
                 prompt,
                 input: None,
                 editing: false,
+                edited_here: false,
             });
         lock(&self.held).extend(held);
         self.sender.set_delivery(if meta.queued_messages_together {
