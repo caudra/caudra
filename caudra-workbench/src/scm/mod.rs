@@ -1852,6 +1852,7 @@ fn workspace_changes(entries: &[ScmStatusEntry]) -> Vec<Change> {
                 path: entry.path.as_str().into(),
                 staged: true,
                 mark: change_mark(kind, entry.conflicted, false),
+                repository: false,
             });
         }
         if let Some(kind) = entry
@@ -1864,6 +1865,7 @@ fn workspace_changes(entries: &[ScmStatusEntry]) -> Vec<Change> {
                 path: entry.path.as_str().into(),
                 staged: false,
                 mark: change_mark(kind, entry.conflicted, entry.untracked),
+                repository: false,
             });
         } else if entry.conflicted {
             changes.push(Change {
@@ -1872,6 +1874,7 @@ fn workspace_changes(entries: &[ScmStatusEntry]) -> Vec<Change> {
                 path: entry.path.as_str().into(),
                 staged: false,
                 mark: GitMark::Conflicted,
+                repository: false,
             });
         }
     }
@@ -2148,6 +2151,7 @@ mod tests {
             from: None,
             staged,
             mark,
+            repository: false,
         }
     }
 

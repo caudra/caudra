@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react"
 import { useVirtualizer, type VirtualItem } from "@tanstack/react-virtual"
 import { cn } from "cn"
-import { FileIcon, MinusIcon, PlusIcon, Undo2Icon } from "lucide-react"
+import { FileIcon, FolderGit2Icon, MinusIcon, PlusIcon, Undo2Icon } from "lucide-react"
 
 import type { WorktreeRef } from "@/center/model"
 import { FileTypeIcon } from "@/components/file-icon"
@@ -16,6 +16,7 @@ import { Action, Chevron, ChevronSpace, FileName, Indent, ON_HOVER, ROW, StatusL
 const OVERSCAN = 8
 const LINE = "absolute left-0 w-full"
 const DISCARD_KEYS = new Set(["Delete", "Backspace"])
+export const NESTED_REPOSITORY = "Nested repository"
 
 type GroupLine = Extract<ChangeLine, { kind: "group" }>
 type ChangeItemLine = Extract<ChangeLine, { kind: "change" }>
@@ -83,8 +84,13 @@ export function ChangeList({ status, tree, busy, worktree, stage, discard, head 
   }
   const openMerge = (line: ChangeItemLine) => openInTab.merge(worktree, line.row.path)
   /** A Merge Changes row opens in the merge editor, any other in its diff. */
-  const openRow = (line: ChangeItemLine, keep = false) => { if (line.group === "conflicts" && line.row.kind === "file") openMerge(line); else openDiff(line, keep) }
-  const reveal = (line: ChangeItemLine) => openInTab.reveal(worktree, line.row.path)
+  const openRow = (line: ChangeItemLine, keep = false) => {
+    if (repository(line)) reveal(line)
+    else if (line.group === "conflicts" && line.row.kind === "file") openMerge(line)
+    else openDiff(line, keep)
+  }
+  /** A nested repository has no file to open, so only its folder is selected. */
+  const reveal = (line: ChangeItemLine) => repository(line) ? openInTab.revealFolder(worktree, line.row.path) : openInTab.reveal(worktree, line.row.path)
   const stageLine = (line: ChangeLine) => stage(line.group, linePaths(line))
   const discardLine = (line: ChangeLine) => discard(linePaths(line), line.kind === "change" ? line.row.path : line.entries.length === 1 ? line.entries[0]!.path : `${line.entries.length} files`)
   const keepFocus = (index: number) => { refocus.current = [lines[index]!.key, lines[index + 1]?.key, lines[index - 1]?.key].filter(key => key !== undefined) }
@@ -160,10 +166,10 @@ function GroupHeader({ line, index, style, tabbable, busy, onKeyDown, onFocus, t
       <Chevron open={open} /><span className="truncate">{label}</span>
     </button>
     <span className={ON_HOVER}>
-      {group === "unstaged" && <Action label="Discard All Changes" tabIndex={-1} disabled={busy || entries.length === 0} onClick={discard}><Undo2Icon /></Action>}
+      {group === "unstaged" && <Action label="Discard All Changes" tabIndex={-1} disabled={busy || line.paths.length === 0} onClick={discard}><Undo2Icon /></Action>}
       {group === "staged"
         ? <Action label="Unstage All Changes" tabIndex={-1} disabled={busy} onClick={stage}><MinusIcon /></Action>
-        : <Action label={`Stage All ${label}`} tabIndex={-1} disabled={busy || entries.length === 0} onClick={stage}><PlusIcon /></Action>}
+        : <Action label={`Stage All ${label}`} tabIndex={-1} disabled={busy || line.paths.length === 0} onClick={stage}><PlusIcon /></Action>}
     </span>
     <Badge variant="secondary" className="ml-1 h-4 min-w-4 rounded-full px-1 text-[10px] tabular-nums">{entries.length}</Badge>
   </div>
@@ -176,39 +182,52 @@ function ChangeItem({ line, tree, index, style, tabbable, busy, onKeyDown, onFoc
   const staged = group === "staged"
   const conflicted = group === "conflicts"
   const discardable = group === "unstaged"
-  const file = row.kind === "file"
+  const nested = repository(line)
+  const file = row.kind === "file" && !nested
   const missing = file && row.status === "D"
+  const changeable = linePaths(line).length > 0
   const focus = { "data-row": index, tabIndex: tabbable ? 0 : -1, onKeyDown, onFocus }
   return <ContextMenu>
     <ContextMenuTrigger asChild>
       <div className={cn(ROW, LINE)} style={style}>
         <Indent depth={row.depth} start={TREE_START} />
-        {file
-          ? <button {...focus} className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1 text-left text-[13px]" aria-label={`Git status ${row.status} ${row.path}`} title={`${changeTitle(row)} • ${STATUS_NAMES[row.status]}`} onClick={() => open()} onDoubleClick={() => open(true)}>
+        {row.kind === "folder"
+          ? <button {...focus} aria-expanded={row.open} className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1 text-left text-[13px]" title={row.path} onClick={toggle}>
+            <Chevron open={row.open} /><FileTypeIcon path={row.path} folder open={row.open} /><span className="truncate">{row.name}</span>
+          </button>
+          : nested
+          ? <button {...focus} className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1 text-left text-[13px]" aria-label={`${NESTED_REPOSITORY} ${row.path}`} title={`${row.path} • ${NESTED_REPOSITORY}`} onClick={() => open()} onDoubleClick={() => open(true)}>
+            {tree && <ChevronSpace />}
+            <FolderGit2Icon className="size-4 shrink-0 text-muted-foreground" />
+            <span className="truncate">{row.name}</span>
+          </button>
+          : <button {...focus} className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1 text-left text-[13px]" aria-label={`Git status ${row.status} ${row.path}`} title={`${changeTitle(row)} • ${STATUS_NAMES[row.status]}`} onClick={() => open()} onDoubleClick={() => open(true)}>
             {tree && <ChevronSpace />}
             <FileTypeIcon path={row.path} />
             <FileName row={row} />
-          </button>
-          : <button {...focus} aria-expanded={row.open} className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1 text-left text-[13px]" title={row.path} onClick={toggle}>
-            <Chevron open={row.open} /><FileTypeIcon path={row.path} folder open={row.open} /><span className="truncate">{row.name}</span>
           </button>}
         <span className={ON_HOVER}>
           {file && <Action label={`Open File ${row.path}`} tabIndex={-1} disabled={missing} onClick={openFile}><FileIcon /></Action>}
-          {discardable && <Action label={`Discard ${row.path}`} tabIndex={-1} disabled={busy} onClick={discard}><Undo2Icon /></Action>}
-          <Action label={`${staged ? "Unstage" : "Stage"} ${row.path}`} tabIndex={-1} disabled={busy} onClick={stage}>{staged ? <MinusIcon /> : <PlusIcon />}</Action>
+          {discardable && changeable && <Action label={`Discard ${row.path}`} tabIndex={-1} disabled={busy} onClick={discard}><Undo2Icon /></Action>}
+          {changeable && <Action label={`${staged ? "Unstage" : "Stage"} ${row.path}`} tabIndex={-1} disabled={busy} onClick={stage}>{staged ? <MinusIcon /> : <PlusIcon />}</Action>}
         </span>
-        {file && <StatusLetter status={row.status} />}
+        {row.kind === "file" && <StatusLetter status={row.status} />}
       </div>
     </ContextMenuTrigger>
     <ContextMenuContent className="w-48">
       {file && conflicted && <ContextMenuItem onSelect={openMerge}>{OPEN_IN_MERGE_EDITOR}</ContextMenuItem>}
       {file && <ContextMenuItem onSelect={openChanges}>Open Changes</ContextMenuItem>}
       {file && <ContextMenuItem disabled={missing} onSelect={openFile}>Open File</ContextMenuItem>}
+      {nested && <ContextMenuItem onSelect={openFile}>Reveal in Files</ContextMenuItem>}
       {file && <ContextMenuSeparator />}
-      <ContextMenuItem disabled={busy} onSelect={stage}>{staged ? "Unstage" : conflicted ? "Stage (Mark Resolved)" : "Stage"}</ContextMenuItem>
-      {discardable && <ContextMenuItem disabled={busy} variant="destructive" onSelect={discard}>Discard Changes…</ContextMenuItem>}
-      <ContextMenuSeparator />
+      {changeable && <ContextMenuItem disabled={busy} onSelect={stage}>{staged ? "Unstage" : conflicted ? "Stage (Mark Resolved)" : "Stage"}</ContextMenuItem>}
+      {changeable && discardable && <ContextMenuItem disabled={busy} variant="destructive" onSelect={discard}>Discard Changes…</ContextMenuItem>}
+      {(changeable || nested) && <ContextMenuSeparator />}
       <ContextMenuItem onSelect={() => copy(row.path, "Path")}>Copy Path</ContextMenuItem>
     </ContextMenuContent>
   </ContextMenu>
+}
+
+function repository(line: ChangeItemLine): boolean {
+  return line.row.kind === "file" && !!line.row.repository
 }

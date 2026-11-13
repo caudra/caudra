@@ -17,7 +17,8 @@ export const caudraMountsSchema = z.strictObject({
 export const hashSchema = z.strictObject({ hash })
 export const quickOpenSchema = z.array(z.string())
 const statusLetter = z.enum(["M", "A", "D", "R", "U", "!"])
-const statusEntry = z.strictObject({ path: z.string(), from: z.string().optional(), status: statusLetter })
+/** `repository` marks another repository inside this one, which git lists as one entry. */
+const statusEntry = z.strictObject({ path: z.string(), from: z.string().optional(), status: statusLetter, repository: z.literal(true).optional() })
 export const statusSchema = z.strictObject({
   branch: z.string().nullable(),
   remote: z.object({ host: z.string(), path: z.string() }).nullable().optional(),

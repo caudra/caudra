@@ -20,7 +20,7 @@ use caudra_files::scm::ops::{
 };
 use caudra_files::scm::repo::{
     BaseState, BranchState, BranchStates, Commit, Divergence, GraphPage, HistoryCommit,
-    HistoryPage, LineStats, Ref, RefKind, RefTarget, Refs, Stash, Upstream,
+    HistoryPage, LineStats, Ref, RefKind, RefTarget, Refs, SEPARATE_REPOSITORY, Stash, Upstream,
 };
 use futures_util::{SinkExt, StreamExt};
 use http::header::{
@@ -62,6 +62,8 @@ mod conflict;
 mod hunk;
 
 const FILE: &str = "hello.txt";
+const CLONE: &str = "clone";
+const CLONE_FILE: &str = "clone/inside.txt";
 const ORIGINAL: &str = "hello workbench\n";
 const CHANGED: &str = "edited workbench\n";
 const HOOK_MESSAGE: &str = "hook rejected this commit";
@@ -612,6 +614,27 @@ fn binary_ignore_and_size_limits(_: ()) {
     for read in ["read?path=large", "git/blob?path=large&side=new"] {
         assert_eq!(fixture.get(read).status, StatusCode::PAYLOAD_TOO_LARGE);
     }
+}
+
+#[test_case("git/stage" ; "staged")]
+#[test_case("git/discard" ; "discarded")]
+fn a_nested_repository_is_listed_once_and_refused_when(mutation: &str) {
+    let fixture = Fixture::new();
+    git(fixture.root.path(), &["init", "-q", CLONE]);
+    fs::write(fixture.root.path().join(CLONE_FILE), ORIGINAL).unwrap();
+
+    assert_eq!(
+        fixture.json("git/status")["untracked"],
+        json!([{"path": CLONE, "status": "U", "repository": true}])
+    );
+    fixture.refused(
+        mutation,
+        json!({"paths": [CLONE]}),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        SEPARATE_REPOSITORY,
+    );
+    assert!(fixture.root.path().join(CLONE_FILE).exists());
+    assert_eq!(fixture.json("git/status")["staged"], json!([]));
 }
 
 #[test_case((); "git_lifecycle")]
@@ -2523,7 +2546,7 @@ fn write_and_check_web_contract_fixture(_: ()) {
         "caudra": MountsReply { mounts: vec![Mount { kind: Kind::Plans, id: format!("caudra.plans.{UNKNOWN_ID}"), root: "/state/projects/repo/plans".to_owned() }] },
         "hash": HashReply { hash: hash(ORIGINAL.as_bytes()) },
         "quick": vec![FILE.to_owned()],
-        "status": StatusReply { branch: Some(MAIN.to_owned()), remote: Some(RemoteRef { host: HOSTED_HOST.to_owned(), path: HOSTED_PATH.to_owned() }), conflicts: vec![StatusEntry { path: NESTED_FILE.to_owned(), from: None, status: "!".to_owned() }], staged: vec![StatusEntry { path: FILE.to_owned(), from: None, status: "M".to_owned() }, StatusEntry { path: RENAMED.to_owned(), from: Some(UNTRACKED.to_owned()), status: "R".to_owned() }], unstaged: vec![], untracked: vec![], truncated: false },
+        "status": StatusReply { branch: Some(MAIN.to_owned()), remote: Some(RemoteRef { host: HOSTED_HOST.to_owned(), path: HOSTED_PATH.to_owned() }), conflicts: vec![StatusEntry { path: NESTED_FILE.to_owned(), from: None, status: "!".to_owned(), repository: false }], staged: vec![StatusEntry { path: FILE.to_owned(), from: None, status: "M".to_owned(), repository: false }, StatusEntry { path: RENAMED.to_owned(), from: Some(UNTRACKED.to_owned()), status: "R".to_owned(), repository: false }], unstaged: vec![], untracked: vec![], truncated: false },
         "graph": GraphPage {
             history: HistoryPage { commits: vec![HistoryCommit { commit: commit.clone(), refs: vec![Ref { kind: RefKind::Head, name: MAIN.to_owned() }, Ref { kind: RefKind::Tag, name: TAG.to_owned() }], boundary: true, remote_only: true }], next: Some(1), head: Some(commit.id.clone()), shallow: true },
             layout: GraphLayout { rows: vec![
@@ -2550,7 +2573,7 @@ fn write_and_check_web_contract_fixture(_: ()) {
             Output::Hit { id: 1, path: FILE.to_owned(), line: 1, text: ORIGINAL.to_owned(), start: 6, end: 15 },
             Output::Done { id: 1, truncated: false, cancelled: false },
             Output::Changes { sequence: 1, paths: vec![FILE.to_owned()], structural: false, git: true, resync: false },
-            Output::Git { status: StatusReply { branch: Some(MAIN.to_owned()), remote: None, conflicts: vec![], staged: vec![], unstaged: vec![StatusEntry { path: FILE.to_owned(), from: None, status: "M".to_owned() }], untracked: vec![], truncated: false } },
+            Output::Git { status: StatusReply { branch: Some(MAIN.to_owned()), remote: None, conflicts: vec![], staged: vec![], unstaged: vec![StatusEntry { path: FILE.to_owned(), from: None, status: "M".to_owned(), repository: false }], untracked: vec![], truncated: false } },
             Output::Error { error: HOOK_MESSAGE.to_owned() },
         ]
     });

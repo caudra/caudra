@@ -6,6 +6,7 @@ import { SELF_NODE } from "@/lib/node"
 import type { CommitRequest, GitRefs, GitStatus } from "../schema"
 import { CHANGES_VIEW } from "./file-view"
 import { SPLIT_LAYOUT } from "."
+import { NESTED_REPOSITORY } from "./change-list"
 import { mountSourceControl, unmountAll } from "./testing"
 
 const STATUS: GitStatus = {
@@ -24,6 +25,7 @@ const MESSAGE = "fix: the thing"
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 const RENAME = { path: "src/b.ts", from: "src/a.ts", status: "R" as const }
 const DISCARD_TITLE = "Discard changes from disk?"
+const NESTED = "vendor/kev"
 const STORED_SPLIT = `react-resizable-panels:${SPLIT_LAYOUT}`
 const SAVED_CHANGES_SIZE = 30
 const VIEWPORT_PX = 600
@@ -119,6 +121,24 @@ test.each([["Staged Changes", "a.ts"], ["Changes", "src/app/main.ts"]])("Open Fi
   expect(store.getState().center.tabs[tabId(tab)]).toEqual(tab)
   expect(store.getState().revealPath[worktreeKey(WORKTREE)]?.path).toBe(path)
   expect(router.state.location.search).toMatchObject({ panel: "files" })
+})
+
+test("a nested repository's row selects its folder in Files, opens no tab, and stages or discards nothing", async () => {
+  const { client, store, router } = await mount({ ...STATUS, untracked: [{ path: NESTED, status: "U", repository: true }] })
+  const tabs = store.getState().center.tabs
+  const row = button(`${NESTED_REPOSITORY} ${NESTED}`)!
+
+  expect(button(`Stage ${NESTED}`)).toBeNull()
+  expect(button(`Discard ${NESTED}`)).toBeNull()
+  expect(button(`Open File ${NESTED}`)).toBeNull()
+  await act(async () => row.click())
+  await act(async () => row.focus())
+  await press(" ")
+
+  expect(store.getState().center.tabs).toEqual(tabs)
+  expect(store.getState().revealPath[worktreeKey(WORKTREE)]?.path).toBe(NESTED)
+  expect(router.state.location.search).toMatchObject({ panel: "files" })
+  expect(client.stage).not.toHaveBeenCalled()
 })
 
 test("Open File is off for a deleted file", async () => {

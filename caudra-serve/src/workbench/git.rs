@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::ErrorKind;
+use std::ops::Not;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
@@ -74,6 +75,9 @@ pub(super) struct StatusEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
     pub status: String,
+    /// Another repository inside this one, which the browser can only reveal.
+    #[serde(skip_serializing_if = "Not::not")]
+    pub repository: bool,
 }
 
 /// Where the repository lives on its code host, so the hub can find the
@@ -416,6 +420,7 @@ pub(super) fn status_of(root: &Root) -> Result<StatusReply, ApiError> {
             path: change.relative,
             from: change.from,
             status: change.mark.letter().to_owned(),
+            repository: change.repository,
         };
         match change.mark {
             GitMark::Conflicted => reply.conflicts.push(entry),
@@ -846,6 +851,9 @@ async fn mutate(
                 return Err(ApiError::bad(PATHS_REQUIRED));
             }
             root.entry_path(path, true)?;
+            if !matches!(mutation, Mutation::Unstage) {
+                repo.refuse_repository(path)?;
+            }
         }
         for path in request.paths {
             match mutation {

@@ -22,6 +22,7 @@ use gix::config::File as ConfigFile;
 use gix::config::tree::Status;
 use gix::diff::Rewrites;
 use gix::diff::blob::Platform as DiffCache;
+use gix::dir::entry::Kind as DiskKind;
 use gix::index::entry::{Flags, Mode, Stage, Stat};
 use gix::lock::File as LockFile;
 use gix::lock::acquire::Fail;
@@ -60,6 +61,8 @@ pub use hunk::{
 };
 pub use templates::{MAX_TEMPLATE_BYTES, Template, TemplatePaths};
 
+pub const SEPARATE_REPOSITORY: &str =
+    "is a separate git repository. Open it on its own to see or commit its changes";
 const LOG_LIMIT: usize = 200;
 const ID_LENGTH: usize = 7;
 /// How many commits one history walk reads before it stops. The view pages
@@ -127,6 +130,8 @@ pub enum ScmError {
     UnknownRef(String),
     #[error("no commit is named {0}")]
     UnknownCommit(String),
+    #[error("{0} {SEPARATE_REPOSITORY}")]
+    NestedRepository(String),
 }
 
 /// One path the repository has something to say about. A path modified both in
@@ -141,6 +146,9 @@ pub struct Change {
     pub path: PathBuf,
     pub staged: bool,
     pub mark: GitMark,
+    /// Another repository inside this one, a nested clone or a submodule. Git
+    /// lists it as one entry and never what is inside it.
+    pub repository: bool,
 }
 
 /// The message is kept whole. A workspace session only ever learns a body from
@@ -454,10 +462,10 @@ impl Repo {
         {
             let item = item.map_err(|error| ScmError::Read(error.to_string()))?;
             let relative = item.location().to_str_lossy().into_owned();
-            let (staged, (mark, from)) = match &item {
-                gix::status::Item::TreeIndex(change) => (true, staged_mark(change)),
+            let (staged, (mark, from), repository) = match &item {
+                gix::status::Item::TreeIndex(change) => (true, staged_mark(change), false),
                 gix::status::Item::IndexWorktree(change) => match worktree_mark(change) {
-                    Some(marked) => (false, marked),
+                    Some(marked) => (false, marked, is_repository(change)),
                     None => continue,
                 },
             };
@@ -467,6 +475,7 @@ impl Repo {
                 from: from.map(|from| from.to_str_lossy().into_owned()),
                 staged,
                 mark,
+                repository,
             });
         }
         changes.sort_by(|a, b| {
@@ -1008,6 +1017,7 @@ impl Repo {
         from: Option<&str>,
         staged: bool,
     ) -> Result<(String, String), ScmError> {
+        self.refuse_repository(relative)?;
         let repo = self.open()?;
         let path: &BStr = relative.into();
         let before = from.unwrap_or(relative);
@@ -1028,6 +1038,7 @@ impl Repo {
     }
 
     pub fn stage(&self, relative: &str) -> Result<(), ScmError> {
+        self.refuse_repository(relative)?;
         let repo = self.open()?;
         let path = self.workdir.join(relative);
         let file = match fs::symlink_metadata(&path) {
@@ -1225,7 +1236,20 @@ impl Repo {
     /// Puts the indexed content back on disk, which is what makes a discarded
     /// change disappear from both listings at once. An untracked file has
     /// nothing to restore and is removed instead.
+    /// Refuses a path that is another repository: reading, staging or
+    /// discarding it as a file would fail, or delete a whole clone.
+    pub fn refuse_repository(&self, relative: &str) -> Result<(), ScmError> {
+        let path = self.workdir.join(relative);
+        let repository = fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir())
+            && fs::symlink_metadata(path.join(".git")).is_ok();
+        match repository {
+            true => Err(ScmError::NestedRepository(relative.to_owned())),
+            false => Ok(()),
+        }
+    }
+
     pub fn discard(&self, relative: &str) -> Result<(), ScmError> {
+        self.refuse_repository(relative)?;
         let repo = self.open()?;
         let path = self.workdir.join(relative);
         match self.index_blob_bytes(&repo, relative.into())? {
@@ -2209,6 +2233,16 @@ fn untracked_files(repo: &Repository) -> UntrackedFiles {
     }
 }
 
+fn is_repository(item: &WorktreeItem) -> bool {
+    match item {
+        WorktreeItem::DirectoryContents { entry, .. } => {
+            entry.disk_kind == Some(DiskKind::Repository)
+        }
+        WorktreeItem::Modification { entry, .. } => entry.mode.is_submodule(),
+        WorktreeItem::Rewrite { .. } => false,
+    }
+}
+
 /// How the worktree differs from the index at one path, and where a rename
 /// moved it from. A file moved on disk is a rename from the index entry it
 /// left behind to the untracked file it became.
@@ -2330,6 +2364,10 @@ mod tests {
     const UNTRACKED_FILE: &str = "newdir/a.txt";
     const UNTRACKED_NESTED: &str = "newdir/sub/b.txt";
     const NOT_EACH_FILE: &str = "an untracked folder must list each file in it, not the folder";
+    const NESTED_REPOSITORY: &str = "nested";
+    const NESTED_INSIDE: &str = "nested/inside.txt";
+    const NOT_ONE_ENTRY: &str = "a nested repository must be one entry marked as a repository";
+    const NOT_REFUSED: &str = "a nested repository must be refused, not read, staged or deleted";
 
     /// A repository with one committed file, so both `HEAD` and the index have
     /// something to say.
@@ -2495,6 +2533,52 @@ mod tests {
             vec![("new.txt".to_owned(), true, GitMark::Added)],
             "{WRONG_SIDE}"
         );
+    }
+
+    #[test]
+    fn a_nested_repository_is_one_entry() {
+        let (tmp, repo) = nested_repository();
+
+        let listed: Vec<_> = repo
+            .status()
+            .unwrap()
+            .into_iter()
+            .map(|change| (change.relative, change.mark, change.repository))
+            .collect();
+        assert_eq!(
+            listed,
+            [(NESTED_REPOSITORY.to_owned(), GitMark::Untracked, true)],
+            "{NOT_ONE_ENTRY}"
+        );
+        assert!(tmp.path().join(NESTED_INSIDE).exists());
+    }
+
+    #[test_case(|repo| repo.sides(NESTED_REPOSITORY, None, false).map(drop) ; "read")]
+    #[test_case(|repo| repo.stage(NESTED_REPOSITORY) ; "staged")]
+    #[test_case(|repo| repo.discard(NESTED_REPOSITORY) ; "discarded")]
+    fn a_nested_repository_is_refused_when(action: fn(&Repo) -> Result<(), ScmError>) {
+        let (tmp, repo) = nested_repository();
+
+        assert!(
+            matches!(action(&repo), Err(ScmError::NestedRepository(path)) if path == NESTED_REPOSITORY),
+            "{NOT_REFUSED}"
+        );
+        assert!(tmp.path().join(NESTED_INSIDE).exists(), "{NOT_REFUSED}");
+        assert!(
+            tmp.path().join(NESTED_REPOSITORY).join(".git").exists(),
+            "{NOT_REFUSED}"
+        );
+        assert!(
+            marks(&repo).iter().all(|(_, staged, _)| !staged),
+            "{NOT_REFUSED}"
+        );
+    }
+
+    fn nested_repository() -> (TempDir, Repo) {
+        let (tmp, repo) = repository();
+        gix::init(tmp.path().join(NESTED_REPOSITORY)).unwrap();
+        fs::write(tmp.path().join(NESTED_INSIDE), BASE_TEXT).unwrap();
+        (tmp, repo)
     }
 
     #[test_case(None, &[UNTRACKED_FILE, UNTRACKED_NESTED] ; "by_default")]
