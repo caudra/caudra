@@ -6,6 +6,8 @@ import { promisify } from "node:util"
 
 import { QUEUE_MESSAGE_IDS_FEATURE, RETRY_FEATURE } from "../src/acp/composer"
 import { RENAME_FEATURE, RENAME_METHOD } from "../src/sessions/rename"
+import { NEXT_LABEL } from "../src/composer/send-keys"
+import { trayRows } from "./queue"
 import { lastTurnMenu } from "./timeline"
 import {
   HOLD_PROMPT,
@@ -134,13 +136,14 @@ test("sender echoes deduplicate normal and queued prompts across tabs", async ({
 
   await send(page, HOLD_PROMPT)
   await expect(page.getByText(HOLD_STATUS, { exact: true })).toBeVisible()
-  await expect(page.getByTestId("send")).toHaveText("Queue")
+  await expect(page.getByTestId("send")).toHaveText(NEXT_LABEL)
   const queued = `${QUEUE_PROMPT} ${info.project.name}`
   try {
     await send(page, queued)
     for (const tab of [page, second]) {
-      await expect(tab.getByTestId("owner-queued-prompt")).toHaveCount(1)
-      await expect(tab.getByTestId("owner-queued-prompt")).toContainText(queued)
+      const rows = await trayRows(tab, info.project.name === "phone")
+      await expect(rows).toHaveCount(1)
+      await expect(rows).toContainText(queued)
     }
     expect(
       requests.filter((frame) => frame.method === "session/prompt").at(-1)?.params

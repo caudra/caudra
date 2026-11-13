@@ -1,5 +1,6 @@
 import { useReducer, useRef, useState, type ReactNode } from "react"
 
+import { SEND_KEYS, SEND_SHORTCUTS, sendActionOf } from "@/composer/send-keys"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import { useApp } from "@/store"
@@ -67,10 +68,10 @@ export function Guide({
           dispatch({ type: "edit" })
         }}
         onKeyDown={(event) => {
-          if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-            event.preventDefault()
-            submit(false)
-          }
+          const action = event.nativeEvent.isComposing ? null : sendActionOf(event)
+          if (action === null) return
+          event.preventDefault()
+          submit(action === "replace")
         }}
       />
       {(reason || !compact) && (
@@ -123,6 +124,8 @@ export function Guide({
             className="min-h-11"
             variant="outline"
             disabled={unavailable || busy || !text.trim()}
+            title={SEND_KEYS.replace}
+            aria-keyshortcuts={SEND_SHORTCUTS.replace}
             onClick={() => submit(true)}
           >
             {REPLACE}

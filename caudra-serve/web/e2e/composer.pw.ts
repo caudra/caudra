@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test"
+import { test, expect, type Locator } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -15,18 +15,44 @@ import {
   QUEUE_SECOND_REPLY,
   MENTION_PROMPT,
   MENTION_REPLY,
+  REPLACE_PROMPT,
+  REPLACE_REPLY,
   STEER_PROMPT,
   STEER_REPLY
 } from "./model"
+import { dragRow, insideBox, overlapDown, rowNeighbours, shownOnTop, slotNeighbours, trayRows, type Neighbours } from "./queue"
 import { lastTurnMenu, revealEarlier } from "./timeline"
 import { turnActionsLabel } from "../src/chat/turn/facts"
 import { UNSUPPORTED_IMAGE } from "../src/composer/draft"
+import { ACTION_LABELS, ROW_MENU_LABEL, SECTION_NAMES, attachmentText, positionLabel, sectionHeading, type QueueAction, type Section } from "../src/composer/lanes"
+import { MENU_LABELS, NEXT_LABEL, hintText } from "../src/composer/send-keys"
 import { NEWER_SERVER, PDF_FEATURE, QUEUE_MESSAGE_IDS_FEATURE, RETRY_FEATURE } from "../src/acp/composer"
+import { QUEUE_CHANGED, QUEUE_REFUSAL_TEXTS } from "../src/acp/controls"
 
 const UNSENT = "Keep this per-session draft."
 const LARGE_TEXT = "Large pasted context.\n".repeat(1800)
 const REMOVED_PROMPT = "Remove this queued prompt."
 const FILE_CONTEXT = "composer-mention-context-624718"
+const QUEUED_EDIT = "Edit this queued prompt."
+const ACP_SOCKET = /\/api\/acp\?/
+const ONE_IMAGE = attachmentText({ images: 1, documents: 0, commits: 0, mentions: 0 })!
+/** How far the tray's edges may sit from the message box's, for subpixel rounding. */
+const EDGE_SLACK_PX = 1
+/** How far the lifted row's shadow reaches below it, which the tray keeps in view too. */
+const SHADOW_PX = 4
+
+/** Pastes the PNG `png` (base64) into `input` as a file named `name`. */
+async function paste(input: Locator, png: string, name: string) {
+  await input.evaluate(
+    (element, [png, name]) => {
+      const bytes = Uint8Array.from(atob(png), (char) => char.charCodeAt(0))
+      const data = new DataTransfer()
+      data.items.add(new File([bytes], name, { type: "image/png" }))
+      element.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }))
+    },
+    [png, name] as const
+  )
+}
 
 test("composer shares its server queue, favourites, file context and rewind across tabs", async ({
   page,
@@ -232,38 +258,147 @@ test("composer shares its server queue, favourites, file context and rewind acro
     .toBe(true)
   await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
 
+  const shot = async (name: string) => {
+    for (const scheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme: scheme })
+      await expect
+        .poll(() => page.evaluate(() => document.documentElement.classList.contains("dark")))
+        .toBe(scheme === "dark")
+      await page.screenshot({
+        path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-queue-${name}-${scheme}.png`),
+        animations: "disabled"
+      })
+    }
+    await page.emulateMedia({ colorScheme: "light" })
+  }
   await input.fill(HOLD_PROMPT)
   await input.press("Enter")
   await expect(page.getByText(HOLD_STATUS, { exact: true })).toBeVisible()
-  await expect(page.getByTestId("send")).toHaveText("Queue")
-  await input.fill("Edit this queued prompt.")
+  await expect(page.getByTestId("send")).toHaveText(NEXT_LABEL)
+  if (!phone) await expect(page.getByTestId("send-hints")).toContainText(hintText("guide"))
+  await input.fill(QUEUED_EDIT)
+  await page.getByTestId("send-menu").click()
+  await expect(page.getByRole("menuitem")).toHaveText([new RegExp(`^${MENU_LABELS.guide}`), new RegExp(`^${MENU_LABELS.replace}`)])
+  await shot("send-menu")
+  await page.keyboard.press("Escape")
+  await expect(page.getByTestId("send-menu")).toBeFocused()
+  await paste(input, png, "queued.png")
+  await expect(page.getByTestId("attachment-chip")).toContainText("queued.png")
   await input.press("Enter")
   await input.fill(QUEUE_SECOND_PROMPT)
   await input.press("Enter")
   await input.fill(REMOVED_PROMPT)
   await input.press("Enter")
-  await expect(page.getByTestId("owner-queued-prompt")).toHaveCount(3)
+  await expect(await trayRows(page, phone)).toHaveCount(3)
+  await expect((await trayRows(page, phone)).first()).toContainText(ONE_IMAGE)
+  if (!phone) {
+    const [tray, box] = [(await page.locator(".queue-tray").boundingBox())!, (await input.boundingBox())!]
+    expect(Math.abs(tray.x - box.x)).toBeLessThanOrEqual(EDGE_SLACK_PX)
+    expect(Math.abs(tray.x + tray.width - (box.x + box.width))).toBeLessThanOrEqual(EDGE_SLACK_PX)
+  }
+  await shot("tray")
   const second = await context.newPage()
+  let holdingQueueChanges = false
+  const heldQueueChanges: (() => void)[] = []
+  await second.routeWebSocket(ACP_SOCKET, (socket) => {
+    const server = socket.connectToServer()
+    server.onMessage((message) => {
+      if (holdingQueueChanges && String(message).includes(QUEUE_CHANGED)) heldQueueChanges.push(() => socket.send(message))
+      else socket.send(message)
+    })
+  })
   await second.goto(page.url())
-  await expect(second.getByTestId("owner-queued-prompt")).toHaveCount(3)
+  const secondRows = await trayRows(second, phone)
+  await expect(secondRows).toHaveCount(3)
   await page.reload()
-  await expect(page.getByTestId("owner-queued-prompt")).toHaveCount(3)
-  await expect(page.getByTestId("send")).toHaveText("Queue")
-  await page.getByRole("button", { name: "Edit queued prompt", exact: true }).first().click()
-  await page.getByRole("textbox", { name: "Queued prompt", exact: true }).fill(QUEUE_PROMPT)
-  await page.getByRole("button", { name: "Save queued prompt", exact: true }).click()
-  await expect(second.getByTestId("owner-queued-prompt").first()).toContainText(QUEUE_PROMPT)
-  await page.getByRole("button", { name: "Move queued prompt 1 down", exact: true }).click()
-  await expect(second.getByTestId("owner-queued-prompt").first()).toContainText(QUEUE_SECOND_PROMPT)
-  await page.getByRole("button", { name: "Move queued prompt 2 up", exact: true }).click()
-  await expect(second.getByTestId("owner-queued-prompt").first()).toContainText(QUEUE_PROMPT)
-  await second
-    .getByTestId("owner-queued-prompt")
+  await expect(page.getByTestId("send")).toHaveText(NEXT_LABEL)
+  const rows = await trayRows(page, phone)
+  await expect(rows).toHaveCount(3)
+  await rows.first().getByRole("button", { name: ROW_MENU_LABEL, exact: true }).click()
+  await page.getByRole("menuitem", { name: ACTION_LABELS.edit, exact: true }).click()
+  await expect(page.getByTestId("queue-editing")).toBeVisible()
+  await expect(input).toHaveValue(QUEUED_EDIT)
+  await expect(page.getByTestId("attachment-chip")).toHaveCount(1)
+  await input.fill(QUEUE_PROMPT)
+  await page.getByTestId("queue-edit-save").click()
+  await expect(page.getByTestId("queue-editing")).toHaveCount(0)
+  await expect(secondRows.first()).toContainText(QUEUE_PROMPT)
+  await expect(secondRows.first()).toContainText(ONE_IMAGE)
+
+  await input.fill("/queue")
+  await input.press("Escape")
+  await input.press("Enter")
+  await expect(rows.first()).toBeFocused()
+  await page.keyboard.press("Alt+ArrowDown")
+  await expect(secondRows.first()).toContainText(QUEUE_SECOND_PROMPT)
+  await expect(page.getByTestId("queue-announcement")).toHaveText(positionLabel(2, 3, "next"))
+  await expect(rows.nth(1)).toBeFocused()
+
+  const queuedRow = (text: string) => rows.filter({ has: page.getByTestId("queue-row-text").getByText(text, { exact: true }) })
+  const drags: [string, string, string, "before" | "after", Neighbours][] = [
+    ["first-slot", QUEUE_PROMPT, QUEUE_SECOND_PROMPT, "before", { above: SECTION_NAMES.next, below: QUEUE_SECOND_PROMPT }],
+    ["last-slot", QUEUE_SECOND_PROMPT, REMOVED_PROMPT, "after", { above: REMOVED_PROMPT, below: null }],
+    ["dragging", QUEUE_SECOND_PROMPT, REMOVED_PROMPT, "before", { above: QUEUE_PROMPT, below: REMOVED_PROMPT }],
+  ]
+  for (const [name, moved, onto, side, landing] of drags) {
+    const dragged = queuedRow(moved)
+    await dragRow(page, phone, dragged, queuedRow(onto), async () => {
+      await expect.poll(() => slotNeighbours(page)).toEqual(landing)
+      await expect.poll(() => overlapDown(dragged, page.getByTestId("queue-drop-slot"))).toBe(true)
+      await expect.poll(() => shownOnTop(dragged.getByTestId("queue-row-text"))).toBe(true)
+      await expect.poll(() => insideBox(dragged, page.locator(".queue-list"), SHADOW_PX)).toBe(true)
+      await expect(page.locator("[data-queue-drop-area]")).toHaveCSS("border-top-style", "dashed")
+      await shot(name)
+    }, side)
+    await expect.poll(() => rowNeighbours(queuedRow(moved))).toEqual(landing)
+  }
+  await expect(page.getByTestId("queue-row-text")).toHaveText([QUEUE_PROMPT, QUEUE_SECOND_PROMPT, REMOVED_PROMPT])
+  await expect(secondRows.first()).toContainText(QUEUE_PROMPT)
+  holdingQueueChanges = true
+  await rows
     .filter({ hasText: REMOVED_PROMPT })
-    .getByRole("button", { name: "Delete queued prompt" })
+    .getByRole("button", { name: ROW_MENU_LABEL, exact: true })
     .click()
-  await expect(page.getByTestId("owner-queued-prompt")).toHaveCount(2)
+  await page.getByRole("menuitem", { name: ACTION_LABELS.delete, exact: true }).click()
+  await expect(rows).toHaveCount(2)
+  const stale = secondRows.filter({ hasText: REMOVED_PROMPT })
+  await expect(stale).toHaveCount(1)
+  await stale.focus()
+  await second.keyboard.press("Alt+ArrowUp")
+  await expect(second.getByTestId("queue-notice")).toContainText(QUEUE_REFUSAL_TEXTS.gone)
+  await expect(secondRows).toHaveCount(2)
+  holdingQueueChanges = false
+  for (const deliver of heldQueueChanges.splice(0)) deliver()
   expect(prompts.filter((entry) => entry._meta?.caudra?.delivery === "queue")).toHaveLength(3)
+
+  const emptyLane = (name: string) => page.locator(`[data-queue-section][aria-label="${name}"] [data-queue-drop-area]`)
+  const laneDrags: [string | null, string, Section, QueueAction][] = [
+    ["empty-lane-target", QUEUE_SECOND_PROMPT, "guide", "guide"],
+    [null, QUEUE_PROMPT, "next", "next"],
+  ]
+  for (const [name, text, section, action] of laneDrags) {
+    const row = queuedRow(text)
+    await dragRow(page, phone, row, emptyLane(SECTION_NAMES[section]), async () => {
+      const target = page.locator("[data-queue-section][data-drop-target]")
+      await expect(target).toHaveAttribute("aria-label", SECTION_NAMES[section])
+      await expect(target.locator("h3")).toHaveText(sectionHeading(section, 0))
+      await expect(row.getByTestId("queue-drag-badge")).toHaveText(ACTION_LABELS[action])
+      await expect.poll(() => overlapDown(row, emptyLane(SECTION_NAMES[section]))).toBe(true)
+      if (name) await shot(name)
+    })
+    await expect(row).toHaveAttribute("data-lane", section === "guide" ? "steer" : "queue")
+    await expect(page.locator("[data-queue-drop-area]")).toHaveCount(0)
+    if (section === "guide") {
+      await queuedRow(QUEUE_PROMPT).focus()
+      await page.keyboard.press("g")
+      await expect(queuedRow(QUEUE_PROMPT)).toHaveAttribute("data-lane", "steer")
+    }
+  }
+  await queuedRow(QUEUE_SECOND_PROMPT).focus()
+  await page.keyboard.press("n")
+  await expect(page.getByTestId("queue-row-text")).toHaveText([QUEUE_PROMPT, QUEUE_SECOND_PROMPT])
+  await expect(page.locator('[data-testid="owner-queued-prompt"][data-lane="queue"]')).toHaveCount(2)
+  if (phone) await page.keyboard.press("Escape")
   await input.fill(STEER_PROMPT)
   await input.press("Control+Enter")
   await expect
@@ -275,19 +410,48 @@ test("composer shares its server queue, favourites, file context and rewind acro
       )
     )
     .toBe(true)
-  await expect(page.getByTestId("owner-queued-prompt")).toHaveCount(3)
-  await expect(page.locator('[data-testid="owner-queued-prompt"][data-lane="steer"]')).toContainText(STEER_PROMPT)
+  await expect(await trayRows(page, phone)).toHaveCount(3)
+  const guided = page.locator('[data-testid="owner-queued-prompt"][data-lane="steer"]')
+  await expect(guided).toContainText(STEER_PROMPT)
   await expect(page.getByTestId("user-message").filter({ hasText: STEER_PROMPT })).toHaveCount(0)
-  await page.screenshot({
-    path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-composer-queue.png`),
-    animations: "disabled"
+
+  const moving = queuedRow(QUEUE_SECOND_PROMPT)
+  const guidedFirst = { above: SECTION_NAMES.guide, below: STEER_PROMPT }
+  await dragRow(page, phone, moving, guided, async () => {
+    await expect(page.locator("[data-queue-section][data-drop-target]")).toHaveAttribute("aria-label", SECTION_NAMES.guide)
+    const [badge, text] = [moving.getByTestId("queue-drag-badge"), moving.getByTestId("queue-row-text")]
+    await expect(badge).toHaveText(ACTION_LABELS.guide)
+    await expect(moving.getByRole("button", { name: ROW_MENU_LABEL, exact: true })).toBeHidden()
+    await expect.poll(() => slotNeighbours(page)).toEqual(guidedFirst)
+    await expect.poll(() => overlapDown(moving, page.getByTestId("queue-drop-slot"))).toBe(true)
+    await expect.poll(() => shownOnTop(text)).toBe(true)
+    const [badgeBox, textBox] = [(await badge.boundingBox())!, (await text.boundingBox())!]
+    expect(badgeBox.x).toBeGreaterThanOrEqual(textBox.x + textBox.width)
+    await shot("lane-target")
   })
+  await expect(secondRows.filter({ hasText: QUEUE_SECOND_PROMPT })).toHaveAttribute("data-lane", "steer")
+  await expect.poll(() => rowNeighbours(moving)).toEqual(guidedFirst)
+  await moving.focus()
+  await page.keyboard.press("n")
+  await expect(secondRows.filter({ hasText: QUEUE_SECOND_PROMPT })).toHaveAttribute("data-lane", "queue")
+  await shot("tray-lanes")
+  if (phone) await page.keyboard.press("Escape")
   await fetch(`${runtime.modelOrigin}/release`, { method: "POST" })
   await expect(page.getByText(STEER_REPLY, { exact: true })).toBeVisible()
   await expect(page.getByTestId("user-message").filter({ hasText: STEER_PROMPT })).toBeVisible()
   await expect(page.getByText(QUEUE_REPLY, { exact: true })).toBeVisible()
   await expect(page.getByText(QUEUE_SECOND_REPLY, { exact: true })).toBeVisible()
   await expect(page.getByTestId("owner-queued-prompt")).toHaveCount(0)
+  await expect
+    .poll(async () =>
+      (await readFile(join(process.env.E2E_ARTIFACTS!, "model.jsonl"), "utf8"))
+        .split("\n")
+        .filter(Boolean)
+        .flatMap((line) => JSON.parse(line).userMessages as { content: unknown }[])
+        .map((message) => JSON.stringify(message.content))
+        .some((content) => content.includes(QUEUE_PROMPT) && content.includes('"image_url"'))
+    )
+    .toBe(true)
   if (features.includes(QUEUE_MESSAGE_IDS_FEATURE))
     await expect(page.getByTestId("user-message").filter({ hasText: QUEUE_PROMPT })).toBeVisible()
   else
@@ -295,6 +459,18 @@ test("composer shares its server queue, favourites, file context and rewind acro
       type: "server-gap",
       description: "Queue sender echo requires queue/messageId; today's server shows it after reload."
     })
+  await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+
+  await input.fill(HOLD_PROMPT)
+  await input.press("Enter")
+  await expect(page.getByTestId("send")).toHaveText(NEXT_LABEL)
+  await input.fill(REPLACE_PROMPT)
+  await input.press("Enter")
+  const replacing = (await trayRows(page, phone)).filter({ hasText: REPLACE_PROMPT })
+  await replacing.getByRole("button", { name: ROW_MENU_LABEL, exact: true }).click()
+  await page.getByRole("menuitem", { name: ACTION_LABELS.replace, exact: true }).click()
+  await expect(page.getByText(REPLACE_REPLY, { exact: true })).toBeVisible()
+  await expect(page.getByTestId("owner-queued-prompt")).toHaveCount(0)
   await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
   await (await lastTurnMenu(page)).click()
   if (features.includes(RETRY_FEATURE))

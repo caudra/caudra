@@ -72,10 +72,225 @@
   touch-action: manipulation;
 }
 
-@container (min-width: 720px) {
-  .queue-row-main {
-    display: flex;
-    align-items: center;
+.queue-dock {
+  padding: 0.5rem 0.75rem 0.25rem;
+}
+.queue-summary {
+  display: flex;
+  width: 100%;
+  min-height: 2.25rem;
+  align-items: center;
+  gap: 0.5rem;
+  border-radius: 0.5rem;
+  padding-inline: 0.5rem;
+  font-size: 0.875rem;
+  color: var(--muted-foreground);
+  background: color-mix(in oklab, var(--muted) 50%, transparent);
+}
+.queue-summary:hover {
+  color: var(--foreground);
+}
+@media (pointer: coarse) {
+  .queue-summary {
+    min-height: 44px;
+  }
+}
+.queue-header {
+  display: flex;
+  min-height: 2rem;
+  align-items: center;
+  gap: 0.25rem;
+  padding-inline: 0.25rem;
+}
+.queue-list {
+  position: relative;
+  margin-inline: -0.25rem;
+  max-height: min(18rem, 35dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.queue-sheet {
+  max-height: 80dvh;
+  gap: 0.5rem;
+  padding: 1rem 0.75rem calc(0.75rem + env(safe-area-inset-bottom));
+}
+.queue-sheet .queue-list {
+  max-height: none;
+}
+.queue-sheet .queue-header {
+  padding-inline-end: 3rem;
+}
+.queue-list[data-sorting] {
+  user-select: none;
+}
+.queue-section {
+  position: relative;
+  isolation: isolate;
+  border-radius: 0.5rem;
+  padding: 0.125rem 0.25rem 0.25rem;
+  transition: transform 120ms ease;
+}
+.queue-section:has(.queue-row[data-dragging]) {
+  z-index: 1;
+}
+.queue-section[data-drop-target]::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0 0 calc(-1 * var(--queue-drop-grow, 0px));
+  border-radius: inherit;
+  background: color-mix(in oklab, var(--primary) 8%, transparent);
+  outline: 2px dashed color-mix(in oklab, var(--primary) 45%, transparent);
+  outline-offset: -2px;
+  transition: bottom 120ms ease;
+}
+.queue-section-name {
+  display: flex;
+  gap: 0.5rem;
+  padding: 0.25rem 0.25rem 0.125rem;
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+}
+.queue-row {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.25rem;
+  border-radius: 0.375rem;
+  padding: 0.25rem;
+  background: color-mix(in oklab, var(--muted) 60%, transparent);
+  font-size: 0.875rem;
+  outline: none;
+  transition: transform 120ms ease;
+}
+.queue-list[data-dropped] :is(.queue-section, .queue-row),
+.queue-list[data-dropped] .queue-section::before {
+  transition: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .queue-section,
+  .queue-section::before,
+  .queue-row {
+    transition: none;
+  }
+}
+[data-reduced-effects] :is(.queue-section, .queue-row),
+[data-reduced-effects] .queue-section::before {
+  transition: none;
+}
+.queue-row:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--ring);
+}
+.queue-row[aria-current] {
+  box-shadow: inset 3px 0 0 var(--primary);
+}
+.queue-row[data-lane="compact"] {
+  background: transparent;
+  border: 1px dashed var(--border);
+}
+/* The badge must not make the row taller: that moves the tray under the
+   pointer, which can take the badge away again, and so on every frame. */
+.queue-row[data-dragging] {
+  z-index: 1;
+  height: var(--queue-drag-height);
+  overflow: hidden;
+  transition: none;
+  background: var(--popover);
+  color: var(--popover-foreground);
+  box-shadow:
+    0 0 0 1px color-mix(in oklab, var(--ring) 60%, transparent),
+    0 1px 3px color-mix(in oklab, black 30%, transparent);
+}
+.queue-row[data-dragging] .queue-grip[data-draggable] {
+  cursor: grabbing;
+}
+.queue-list[data-refused] .queue-row[data-dragging] .queue-grip[data-draggable] {
+  cursor: no-drop;
+}
+.queue-grip {
+  display: flex;
+  width: 1.5rem;
+  min-height: 1.75rem;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted-foreground);
+}
+.queue-grip[data-draggable] {
+  cursor: grab;
+  touch-action: pan-y;
+  -webkit-touch-callout: none;
+  user-select: none;
+}
+@media (pointer: coarse) {
+  .queue-grip {
+    width: 44px;
+    min-height: 44px;
+  }
+}
+.queue-row-body {
+  min-width: 0;
+  flex: 1;
+  padding-block: 0.125rem;
+  overflow-wrap: anywhere;
+}
+.queue-row-meta {
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+}
+.queue-drop-slot {
+  position: absolute;
+  inset-inline: 0.25rem;
+  border: 1px dashed color-mix(in oklab, var(--primary) 45%, transparent);
+  border-radius: 0.375rem;
+  background: color-mix(in oklab, var(--primary) 6%, transparent);
+  pointer-events: none;
+}
+.queue-drag-badge {
+  max-width: 8rem;
+  flex-shrink: 0;
+  align-self: center;
+  border-radius: 0.25rem;
+  padding: 0.125rem 0.375rem;
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--foreground);
+  background: color-mix(in oklab, var(--primary) 12%, var(--background));
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--primary) 45%, transparent);
+}
+.queue-row:has(.queue-drag-badge) .queue-row-meta {
+  display: none;
+}
+.queue-drag-badge[data-refused] {
+  max-width: 12rem;
+  background: color-mix(in oklab, var(--destructive) 12%, var(--background));
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--destructive) 45%, transparent);
+}
+.queue-drop-area {
+  height: var(--queue-drag-height);
+  margin-top: 0.25rem;
+  border: 1px dashed var(--border);
+  border-radius: 0.375rem;
+}
+.queue-section[data-drop-target] .queue-drop-area {
+  border-color: transparent;
+}
+.composer-hints {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1rem;
+  padding: 0.25rem 0.25rem 0;
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+}
+.composer-hints kbd {
+  font-family: inherit;
+  color: var(--foreground);
+}
+@media (pointer: coarse) {
+  .composer-hints {
+    display: none;
   }
 }
 
@@ -129,4 +344,14 @@
   .composer-dialog select {
     font-size: 16px;
   }
+}
+.composer-editing {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  margin: 0.5rem 0.75rem 0;
+  border-radius: 0.375rem;
+  padding: 0.375rem 0.5rem;
+  font-size: 0.8125rem;
+  background: color-mix(in oklab, var(--primary) 8%, transparent);
 }

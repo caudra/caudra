@@ -25,6 +25,8 @@ export const QUEUE_PROMPT = "Run the edited composer follow-up."
 export const QUEUE_REPLY = "The edited queue item ran in its own turn."
 export const QUEUE_SECOND_PROMPT = "Run the second server-queued prompt."
 export const QUEUE_SECOND_REPLY = "The second server-queued prompt reached the model."
+export const REPLACE_PROMPT = "Replace the held turn with this queued prompt."
+export const REPLACE_REPLY = "The queued prompt replaced the held turn."
 export const MENTION_PROMPT = "Read the selected composer file context."
 export const MENTION_REPLY = "The selected file context reached the model."
 export const RETRY_PROMPT = "Replace this reply when the turn is retried."
@@ -195,6 +197,7 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: STEER_PROMPT, turns: [{ text: STEER_REPLY }] },
   { prompt: QUEUE_PROMPT, turns: [{ text: QUEUE_REPLY }] },
   { prompt: QUEUE_SECOND_PROMPT, turns: [{ text: QUEUE_SECOND_REPLY }] },
+  { prompt: REPLACE_PROMPT, turns: [{ text: REPLACE_REPLY }] },
   { prompt: MENTION_PROMPT, turns: [{ text: MENTION_REPLY }] },
   { prompt: RETRY_PROMPT, turns: [{ text: RETRY_FIRST_REPLY }] },
   { prompt: CITE_PROMPT, turns: [{ text: CITE_REPLY }] },

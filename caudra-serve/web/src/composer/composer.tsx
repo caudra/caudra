@@ -1,5 +1,5 @@
 import type { AvailableCommand } from "@agentclientprotocol/sdk"
-import { ArrowUpIcon, PlusIcon, FileTextIcon, PaperclipIcon, SquareIcon } from "lucide-react"
+import { PlusIcon, FileTextIcon, PaperclipIcon, PencilIcon, SquareIcon } from "lucide-react"
 import {
   useContext,
   useEffect,
@@ -33,11 +33,23 @@ import {
   readAttachment,
   largePaste,
   textAttachment,
+  unquoted,
   type Attachment,
-  type Delivery,
   type ImageAttachment
 } from "@/composer/draft"
-import { OwnerQueue } from "@/composer/owner-queue"
+import {
+  EDIT_CANCEL,
+  EDIT_GONE,
+  EDIT_SAVE,
+  EDIT_SEND,
+  EDITING_QUEUED,
+  NOTHING_QUEUED,
+  editedEntry,
+  promptDefers
+} from "@/composer/lanes"
+import { QueueTray, type TrayHandle } from "@/composer/queue-tray"
+import { SendButton, SendHints } from "@/composer/send-button"
+import { SEND_DELIVERY, sendActionOf, type SendAction } from "@/composer/send-keys"
 import { Pickers } from "@/composer/pickers"
 import { ForkWarning } from "@/sessions/fork-button"
 import {
@@ -61,7 +73,7 @@ import {
 import McpPicker from "@/mcp/picker"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
-import { projectsOf, recall, sessionFeatures, StoreContext, useApp } from "@/store"
+import { controlsOf, projectsOf, recall, sessionFeatures, StoreContext, useApp } from "@/store"
 import type { ListedSession } from "@/sessions/api"
 
 import "@/composer/composer.css"
@@ -69,16 +81,15 @@ import "@/composer/composer.css"
 export const HELD_PLACEHOLDER = "Open in another process. Take it over or close it there to continue."
 export const CLOSED_PLACEHOLDER = "Closed. Reopen it to go on."
 const PROMPT_PLACEHOLDER = "Ask Caudra. Enter sends, Shift+Enter adds a line."
+const DEFER_PLACEHOLDER = "Add a follow-up. Enter sends it next, after this run."
+const EDIT_PLACEHOLDER = "Edit the queued prompt."
+const SAVE_FAILED = "Could not save the queued prompt."
+const QUEUE_COMMAND = "/queue"
 const NO_COMMANDS: AvailableCommand[] = []
 const NO_SESSIONS: ListedSession[] = []
 const NO_HISTORY: string[] = []
 const SEARCH_DELAY_MS = 120
 const BTW_PROMPT = /^\/btw(?:\s+([\s\S]*))?$/
-const DELIVERY_LABELS: Record<Delivery, string> = { queue: "Queue", steer: "Steer", interrupt: "Interrupt" }
-
-function deliveryOf(value: string): Delivery {
-  return value === "steer" || value === "interrupt" ? value : "queue"
-}
 const BTW_COMMAND: AvailableCommand = {
   name: "btw",
   description: "Ask a side question that never enters the conversation",
@@ -120,15 +131,19 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const findFiles = useApp((state) => state.findFiles)
   const history = useApp((state) => state.promptHistory[session.id] ?? NO_HISTORY)
   const storageError = useApp((state) => state.draftStorageError)
-  const delivery = useApp((state) => state.delivery)
-  const setDelivery = useApp((state) => state.setDelivery)
   const pdf = useApp((state) => sessionFeatures(state, session.id).includes(PDF_FEATURE))
   const lanes = useApp((state) => sessionFeatures(state, session.id).includes(QUEUE_LANES_FEATURE))
-  const chosen = lanes || delivery !== "interrupt" ? delivery : "queue"
+  const defers = useApp((state) => promptDefers(session.turn !== null, controlsOf(state, session.id).queue))
+  const queueEdit = useApp((state) => controlsOf(state, session.id).queueEdit !== null)
+  const editGone = useApp((state) => {
+    const { queue, queueEdit } = controlsOf(state, session.id)
+    return queueEdit !== null && !(queue && editedEntry(queue.items, queueEdit))
+  })
+  const saveQueueEdit = useApp((state) => state.saveQueueEdit)
+  const cancelQueueEdit = useApp((state) => state.cancelQueueEdit)
   const stop = useApp((state) => state.stop)
   const mcp = useApp((state) => sessionFeatures(state, session.id).includes(MCP_RESOURCES_FEATURE))
   const mcpRead = useApp((state) => state.mcpRead)
-  const addContext = useApp((state) => state.addContext)
   const updateAttachment = useApp((state) => state.updateAttachment)
   const [annotating, setAnnotating] = useState<ImageAttachment | null>(null)
   const [mcpOpen, setMcpOpen] = useState(false)
@@ -136,6 +151,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const input = useRef<HTMLTextAreaElement>(null)
   const backdrop = useRef<HTMLDivElement>(null)
   const upload = useRef<HTMLInputElement>(null)
+  const tray = useRef<TrayHandle>(null)
   const uploadPdf = useRef<HTMLInputElement>(null)
   const listId = useId()
   const [cursor, setCursor] = useState(draft.text.length)
@@ -277,8 +293,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
         read
       )
       if (!contexts.length && !images.length) toast.error("The resource is empty.")
-      for (const context of contexts) addContext(session.id, context)
-      if (images.length) attach(images)
+      else attach([...unquoted(store.getState().drafts[session.id] ?? EMPTY_DRAFT, contexts), ...images])
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Could not read the resource.")
     }
@@ -352,8 +367,26 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
     })
   }
 
-  function submit(opposite = false) {
+  async function save() {
+    try {
+      if (await saveQueueEdit(session.id)) input.current?.focus()
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : SAVE_FAILED)
+    }
+  }
+
+  function submit(action: SendAction = "next") {
     if (!ready || reading > 0) return
+    if (queueEdit && !editGone) {
+      void save()
+      return
+    }
+    if (draft.text.trim() === QUEUE_COMMAND) {
+      if (tray.current?.focus()) setDraft(session.id, { ...draft, text: "" })
+      else toast(NOTHING_QUEUED)
+      return
+    }
+    if (action === "replace" && !lanes && defers) return
     const aside = btw ? BTW_PROMPT.exec(draft.text.trim()) : null
     if (aside) {
       setDraft(session.id, { ...draft, text: "" })
@@ -367,8 +400,8 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
       toast.error(refusal)
       return
     }
-    const action = opposite ? (chosen === "queue" ? "steer" : "queue") : chosen
-    if (submitDraft(session.id, draft, action)) {
+    if (submitDraft(session.id, draft, SEND_DELIVERY[action])) {
+      if (queueEdit) cancelQueueEdit(session.id)
       setDismissed(true)
       setHistoryIndex(-1)
       setCursor(0)
@@ -376,7 +409,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
     } else if (hasPrompt(draft))
       toast.error(
         running && draft.text.trim().startsWith("/compact")
-          ? "/compact cannot be queued. Choose Steer or wait for the turn to finish."
+          ? "/compact cannot wait in this session's queue. Send it once the run ends."
           : "The message could not be sent. Check the connection and try again."
       )
   }
@@ -403,9 +436,15 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
         return
       }
     }
-    if (event.key === "Enter" && !event.shiftKey) {
+    const action = sendActionOf(event)
+    if (action) {
       event.preventDefault()
-      submit(event.metaKey || event.ctrlKey)
+      submit(action)
+      return
+    }
+    if (event.key === "Escape" && queueEdit) {
+      event.preventDefault()
+      cancelQueueEdit(session.id)
       return
     }
     if (
@@ -424,7 +463,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   return (
     <div ref={root} className="composer" data-testid="composer">
       <ForkWarning sessionId={session.id} />
-      <OwnerQueue sessionId={session.id} />
+      <QueueTray sessionId={session.id} ref={tray} returnFocus={() => input.current?.focus()} />
       {trigger && (
         <div className="composer-popup">
           <div className="flex items-center justify-between px-3 py-2 text-xs text-muted-foreground">
@@ -466,6 +505,12 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
             </p>
           )}
         </div>
+      )}
+      {queueEdit && (
+        <p className="composer-editing" role="status" data-testid="queue-editing">
+          <PencilIcon className="size-4 shrink-0" aria-hidden />
+          {editGone ? EDIT_GONE : EDITING_QUEUED}
+        </p>
       )}
       <Attachments
         attachments={draft.attachments}
@@ -526,7 +571,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
               }
             }}
             placeholder={
-              locked ?? (running ? "Add a follow-up. Queue for later or steer this turn." : PROMPT_PLACEHOLDER)
+              locked ?? (queueEdit ? EDIT_PLACEHOLDER : defers ? DEFER_PLACEHOLDER : PROMPT_PLACEHOLDER)
             }
             className="composer-input border-0 bg-transparent p-1 shadow-none focus-visible:ring-2"
             data-testid="prompt"
@@ -601,41 +646,42 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
           <McpPicker open={mcpOpen} onOpenChange={setMcpOpen} listing={resources} pick={(target) => void attachResource(target)} />
           <Pickers sessionId={session.id} options={session.configOptions} omitted={session.configOmitted} ready={ready} />
           {running && locked === null && (
+            <Button
+              type="button"
+              variant="outline"
+              className="size-11 shrink-0"
+              onClick={() => stop(session.id)}
+              disabled={!ready}
+              data-testid="stop"
+              aria-label="Stop"
+            >
+              <SquareIcon className="size-3 fill-current" />
+            </Button>
+          )}
+          {queueEdit ? (
             <>
-              <select
-                className="h-11 max-w-24 rounded-lg border bg-background px-2 text-base"
-                aria-label="Follow-up action"
-                value={chosen}
-                onChange={(event) => setDelivery(deliveryOf(event.target.value))}
-              >
-                <option value="queue">{DELIVERY_LABELS.queue}</option>
-                <option value="steer">{DELIVERY_LABELS.steer}</option>
-                {lanes && <option value="interrupt">{DELIVERY_LABELS.interrupt}</option>}
-              </select>
+              <Button type="button" variant="ghost" className="h-11 shrink-0" onClick={() => cancelQueueEdit(session.id)}>
+                {EDIT_CANCEL}
+              </Button>
               <Button
-                type="button"
-                variant="outline"
-                className="size-11 shrink-0"
-                onClick={() => stop(session.id)}
-                disabled={!ready}
-                data-testid="stop"
-                aria-label="Stop"
+                type="submit"
+                className="h-11 shrink-0"
+                disabled={!ready || !hasPrompt(draft) || reading > 0}
+                data-testid="queue-edit-save"
               >
-                <SquareIcon className="size-3 fill-current" />
+                {editGone ? EDIT_SEND : EDIT_SAVE}
               </Button>
             </>
+          ) : (
+            <SendButton
+              defers={defers && locked === null}
+              replace={lanes}
+              disabled={!ready || !hasPrompt(draft) || reading > 0}
+              send={submit}
+            />
           )}
-          <Button
-            type="submit"
-            className="h-11 shrink-0"
-            disabled={!ready || !hasPrompt(draft) || reading > 0}
-            data-testid="send"
-            title={running ? "Ctrl+Enter or Cmd+Enter uses the other action" : "Enter sends"}
-          >
-            <ArrowUpIcon />
-            <span>{running ? DELIVERY_LABELS[chosen] : "Send"}</span>
-          </Button>
         </div>
+        {defers && locked === null && !queueEdit && <SendHints replace={lanes} />}
         {reading > 0 && (
           <p className="pt-1 text-xs text-muted-foreground" role="status">
             Reading files…

@@ -6,6 +6,7 @@ import { promisify } from "node:util"
 
 import { loggedEffects } from "./actions"
 import { AFTER_COMPACT_PROMPT, AFTER_COMPACT_REPLY, CANCEL_PROMPT, CANCEL_STATUS, UNSCRIPTED_REPLY } from "./model"
+import { dragRow, shownOnTop, trayRows } from "./queue"
 import { lastTurnMenu, textsInOrder } from "./timeline"
 import {
   AUTOMATION_FEATURE,
@@ -18,12 +19,14 @@ import {
   GOAL_FEATURE,
   LIVE_SWITCH_FEATURE,
   QUEUE_LANES_FEATURE,
+  QUEUE_REFUSAL_TEXTS,
   RETRY_NOW_FEATURE,
   REVERT_FEATURE,
   SESSION_CANCEL,
   UNREVERT_FEATURE,
   WORKFLOW_FEATURE,
 } from "../src/acp/controls"
+import { MENU_LABELS, NEXT_LABEL } from "../src/composer/send-keys"
 
 const NOT_OFFERED = [
   WORKFLOW_FEATURE,
@@ -31,6 +34,8 @@ const NOT_OFFERED = [
 ]
 const COMPACTED = "Context compacted"
 const STOPPED = "Stopped."
+const BEHIND_COMPACT = "Wait behind the compact."
+const QUEUE_ORDER = ["_caudra/queue/place", "_caudra/queue/move"]
 const exec = promisify(execFile)
 
 interface Answered {
@@ -99,6 +104,7 @@ test("a server session offers only its own controls, fences Stop to the seen run
     await page.getByTestId("new-session").click()
     const input = page.getByTestId("prompt")
     await expect(input).toBeVisible()
+    const phone = info.project.name === "phone"
 
     const features = answered.find((entry) => entry.method === "session/new")?.result?._meta?.caudra?.features ?? []
     expect(features).toEqual(
@@ -125,12 +131,43 @@ test("a server session offers only its own controls, fences Stop to the seen run
     await page.keyboard.press("Escape")
 
     await holdRun(page, `${CANCEL_PROMPT} Once more.`, 2)
-    await expect(page.getByRole("combobox", { name: "Follow-up action" }).locator("option")).toHaveText(["Queue", "Steer", "Interrupt"])
+    await expect(page.getByTestId("send")).toHaveText(NEXT_LABEL)
+    await input.fill(BEHIND_COMPACT)
+    await page.getByTestId("send-menu").click()
+    await expect(page.getByRole("menuitem")).toHaveText([new RegExp(`^${MENU_LABELS.guide}`), new RegExp(`^${MENU_LABELS.replace}`)])
+    await page.keyboard.press("Escape")
+    await expect(page.getByTestId("send-menu")).toBeFocused()
     await input.fill(COMPACT_PROMPT)
     await input.press("Escape")
     await input.press("Enter")
     await expect(input).toHaveValue("")
-    await expect(page.getByTestId("owner-queued-prompt")).toHaveAttribute("data-lane", "compact")
+    await input.fill(BEHIND_COMPACT)
+    await input.press("Enter")
+    const queued = await trayRows(page, phone)
+    await expect(queued).toHaveCount(2)
+    const [compact, behind] = [COMPACT_PROMPT, BEHIND_COMPACT].map((text) =>
+      queued.filter({ has: page.getByTestId("queue-row-text").getByText(text, { exact: true }) })
+    )
+    await expect(compact).toHaveAttribute("data-lane", "compact")
+    await expect(compact.locator(".queue-grip[data-draggable]")).toHaveCount(0)
+    await behind.focus()
+    await page.keyboard.press("Alt+ArrowUp")
+    await dragRow(page, phone, behind, compact, async () => {
+      await expect(page.locator(".queue-list[data-sorting]")).toHaveCount(1)
+      await expect(page.locator("[data-queue-section][data-drop-target]")).toHaveCount(0)
+      await expect(page.getByTestId("queue-drop-slot")).toHaveCount(0)
+      await expect(compact).toHaveCSS("transform", "none")
+      await expect.poll(() => shownOnTop(behind.getByTestId("queue-row-text"))).toBe(true)
+      await expect(behind.getByTestId("queue-drag-badge")).toHaveText(QUEUE_REFUSAL_TEXTS.crossesCompact)
+      await expect(behind.locator(".queue-grip")).toHaveCSS("cursor", "no-drop")
+      await expect.poll(() => shownOnTop(compact.getByTestId("queue-row-text"))).toBe(true)
+      await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-queue-compact-barrier.png`), animations: "disabled" })
+    })
+    await behind.focus()
+    await page.keyboard.press("d")
+    await expect(queued).toHaveCount(1)
+    expect(answered.filter((entry) => QUEUE_ORDER.includes(entry.method))).toEqual([])
+    if (phone) await page.keyboard.press("Escape")
     expect(await stopRun(page, answered)).toBeGreaterThan(first)
     await expect(page.getByTestId("owner-queued-prompt")).toHaveCount(0)
 

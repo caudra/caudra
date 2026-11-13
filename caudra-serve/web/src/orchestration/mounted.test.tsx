@@ -347,3 +347,28 @@ test("Enter guides once and a server refusal keeps the draft for correction", as
   expect(input.value).toBe("Check the error path")
   expect(input.disabled).toBe(false)
 })
+
+test.each<[string, KeyboardEventInit, boolean, number]>([
+  ["Ctrl+Shift+Enter", { ctrlKey: true, shiftKey: true }, true, 0],
+  ["Cmd+Shift+Enter", { metaKey: true, shiftKey: true }, true, 0],
+  ["Ctrl+Enter", { ctrlKey: true }, false, 1],
+  ["Shift+Enter", { shiftKey: true }, false, 0],
+])("%s in a subagent's composer asks to replace its turn: %p", (_, modifiers, replaces, guides) => {
+  const app = store()
+  const guide = mock<AppState["guideTask"]>(() => new Promise(() => undefined))
+  app.setState({ guideTask: guide })
+  const { container } = mount(
+    <StoreContext.Provider value={app}>
+      <Guide sessionId={SESSION} task={task} disabled={false} refresh={() => undefined} />
+    </StoreContext.Provider>
+  )
+  const input = container.querySelector("textarea")!
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "Start over")
+    input.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+  act(() => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, ...modifiers })))
+
+  expect(container.querySelector('[aria-label="Confirm replacement"]') !== null).toBe(replaces)
+  expect(guide.mock.calls.length).toBe(guides)
+})

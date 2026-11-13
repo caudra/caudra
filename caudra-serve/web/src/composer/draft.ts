@@ -158,6 +158,13 @@ export function contextAttachment({ label, text, source }: Context): ContextAtta
   return { id: randomId(), kind: "context", name: label, size: byteLength(text), text, source }
 }
 
+/** Attachments for those of `contexts` that `draft` does not already quote, by name and text. */
+export function unquoted(draft: Draft, contexts: readonly Context[]): ContextAttachment[] {
+  return contexts
+    .filter(({ label, text }) => !draft.attachments.some((item) => item.kind === "context" && item.name === label && item.text === text))
+    .map(contextAttachment)
+}
+
 export function promptLabel(draft: Draft): string {
   return [
     draft.text,

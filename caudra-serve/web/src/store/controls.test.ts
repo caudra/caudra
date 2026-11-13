@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 import { createElement } from "react"
+import { toast } from "sonner"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import {
@@ -11,25 +12,44 @@ import {
   NATIVE_QUESTION,
   QUESTION_RESOLVED,
   QUEUE_CHANGED,
+  QUEUE_CONTENT_FEATURE,
   QUEUE_EDITING_TEXT,
+  QUEUE_GET,
   QUEUE_LANES_FEATURE,
+  QUEUE_LIST,
+  QUEUE_PLACE_FEATURE,
+  QUEUE_REFUSAL_TEXTS,
   QUEUE_STALE_TEXT,
   SESSION_BOUNDARY,
   SESSION_CANCEL,
   questionReply,
+  type OwnerQueue,
+  type OwnerQueueItem,
 } from "@/acp/controls"
-import { EDITING_TEXT } from "@/composer/lanes"
-import { OwnerQueue } from "@/composer/owner-queue"
-import { controlsOf, sessionFeatures, StoreContext } from "@/store"
-import { adoptedListing, FEATURES, notices, opened, OwnerAgent, PHONE, REVISION, SESSION, until } from "@/test/owner-agent"
+import { EDITING_TEXT, MOVE_CHAIN_LIMIT, SECTION_NAMES, TOGETHER_LABEL, type QueueMove } from "@/composer/lanes"
+import { QueueTray } from "@/composer/queue-tray"
+import { controlsOf, NO_CONTROLS, noticeOf, sessionFeatures, shownQueue, StoreContext, type QueueNotice } from "@/store"
+import { ADDED_TO_STASH } from "@/store/composer"
+import { adoptedListing, FEATURES, listing, notices, opened, OwnerAgent, PHONE, REVISION, SESSION, placing, until } from "@/test/owner-agent"
 
 const RUN = 7
 const NEXT_RUN = 8
 const QUEUE_MOVE = "_caudra/queue/move"
+const QUEUE_PLACE = "_caudra/queue/place"
+const QUEUE_EDIT = "_caudra/queue/edit"
+const QUEUE_REMOVE = "_caudra/queue/remove"
+const CONNECTION_LOST = -32000
+const CONNECTION_LOST_TEXT = "The connection to the owner closed."
+const QUEUED_TEXT = "then rename baz"
+const EDITED_TEXT = "then rename qux"
+const TAKEN_OVER_ID = 9
+const EDITING_FEATURES = [...FEATURES, QUEUE_PLACE_FEATURE, QUEUE_CONTENT_FEATURE]
+const PLACE_FIRST: QueueMove = { kind: "place", id: 2, before: 1 }
 const QUESTION_ID = "q-1"
 const ASKED = 41
 const PLAIN_CANCEL = "session/cancel"
 const HALF_WRITTEN = "half written"
+const CITED = "cited.ts"
 const MOVED_TO = "/projects/main"
 const CANCEL_REQUEST = "$/cancel_request"
 const ANSWERED_IN_TUI = "Question answered in the TUI."
@@ -58,9 +78,9 @@ test("an owner's queue changes only forward", async () => {
 })
 
 test.each([
-  ["stale", { status: "stale", expectedRevision: REVISION, actualRevision: REVISION + 1 }, QUEUE_STALE_TEXT],
-  ["beingEdited", { status: "notApplied", reason: "beingEdited", id: 1 }, QUEUE_EDITING_TEXT],
-])("a queue change the owner answers %s shows the latest and says why", async (_, outcome, text) => {
+  ["stale twice", { status: "stale", expectedRevision: REVISION, actualRevision: REVISION + 1 }, QUEUE_STALE_TEXT, [REVISION, REVISION + 1]],
+  ["beingEdited", { status: "notApplied", reason: "beingEdited", id: 1 }, QUEUE_EDITING_TEXT, [REVISION]],
+])("a queue change the owner answers %s shows the latest and says why", async (_, outcome, text, sent) => {
   const [store, agent] = await opened()
   await store.getState().refreshQueue(SESSION)
   agent.answers[QUEUE_MOVE] = { outcome, queue: adoptedListing(REVISION + 1) }
@@ -68,8 +88,270 @@ test.each([
   const applied = await store.getState().changeOwnerQueue(SESSION, { kind: "move", id: 1, up: true })
 
   expect(applied).toBe(false)
-  expect(agent.requests(QUEUE_MOVE)).toEqual([{ sessionId: SESSION, expectedRevision: REVISION, id: 1, up: true }])
-  expect(controlsOf(store.getState(), SESSION)).toMatchObject({ queue: { revision: REVISION + 1 }, queueNotice: text })
+  expect(agent.requests(QUEUE_MOVE).map((params) => params.expectedRevision)).toEqual(sent)
+  expect(controlsOf(store.getState(), SESSION)).toMatchObject({ queue: { revision: REVISION + 1 }, queueNotice: noticeOf(text) })
+})
+
+test.each([
+  ["still waits is sent again and applies", adoptedListing(REVISION + 1), [REVISION, REVISION + 1], null],
+  ["has gone is not sent again", { ...adoptedListing(REVISION + 1), items: [] }, [REVISION], QUEUE_STALE_TEXT],
+])("a delete answered stale while the entry %s", async (_, latest, sent, notice) => {
+  const [store, agent] = await opened()
+  await store.getState().refreshQueue(SESSION)
+  agent.answers[QUEUE_REMOVE] = (params: { expectedRevision: number }) =>
+    params.expectedRevision === REVISION
+      ? { outcome: { status: "stale", expectedRevision: REVISION, actualRevision: REVISION + 1 }, queue: latest }
+      : { outcome: { status: "applied" }, queue: { ...latest, revision: REVISION + 2, items: [] } }
+
+  await store.getState().changeOwnerQueue(SESSION, { kind: "remove", id: 1 })
+
+  expect(agent.requests(QUEUE_REMOVE).map((params) => params.expectedRevision)).toEqual(sent)
+  expect(controlsOf(store.getState(), SESSION).queueNotice).toEqual(noticeOf(notice))
+})
+
+function entry(id: number, summary: string, lane: OwnerQueueItem["lane"] = "queue"): OwnerQueueItem {
+  return { id, messageId: `m${id}`, lane, controller: null, summary, editing: false }
+}
+
+function twoWaiting(revision: number, items = [entry(1, "first"), entry(2, "second")]): OwnerQueue {
+  return { revision, delivery: "separate", items }
+}
+
+async function queued(features = EDITING_FEATURES, listed = twoWaiting(REVISION)) {
+  const agent = listing(features)
+  agent.answers[QUEUE_LIST] = listed
+  const [store] = await opened(agent)
+  await store.getState().refreshQueue(SESSION)
+  return [store, agent] as const
+}
+
+const ids = (queue: OwnerQueue | null) => queue?.items.map((item) => item.id)
+
+const PLACE_LAST: QueueMove = { kind: "place", id: 1, before: null }
+
+const THREE_WAITING = twoWaiting(REVISION, [entry(1, "first"), entry(2, "second"), entry(3, "third")])
+
+test("a drag made while another waits for its answer lands after it", async () => {
+  const [store, agent] = await queued(EDITING_FEATURES, THREE_WAITING)
+  placing(agent, THREE_WAITING)
+
+  const answered = await Promise.all([
+    store.getState().moveQueued(SESSION, { kind: "place", id: 3, before: 1 }),
+    store.getState().moveQueued(SESSION, PLACE_LAST),
+  ])
+
+  expect(answered).toEqual([true, true])
+  expect(agent.requests(QUEUE_PLACE)).toEqual([
+    { sessionId: SESSION, expectedRevision: REVISION, id: 3, before: 1 },
+    { sessionId: SESSION, expectedRevision: REVISION + 1, id: 1, before: null },
+  ])
+  expect(ids(controlsOf(store.getState(), SESSION).queue)).toEqual([3, 2, 1])
+})
+
+test("a move the owner refuses between two others says why, and the one after it still applies", async () => {
+  const [store, agent] = await queued(EDITING_FEATURES, THREE_WAITING)
+  placing(agent, THREE_WAITING, (params) => params.id === 2)
+
+  const answered = await Promise.all([
+    store.getState().moveQueued(SESSION, { kind: "place", id: 3, before: 1 }),
+    store.getState().moveQueued(SESSION, { kind: "place", id: 2, before: 3 }),
+    store.getState().moveQueued(SESSION, PLACE_LAST),
+  ])
+
+  expect(answered).toEqual([true, false, true])
+  expect(controlsOf(store.getState(), SESSION)).toMatchObject({ queueMoves: [], queueNotice: noticeOf(QUEUE_REFUSAL_TEXTS.crossesCompact) })
+  expect(ids(controlsOf(store.getState(), SESSION).queue)).toEqual([3, 2, 1])
+})
+
+test("the shown order never falls back to the listing between answers", async () => {
+  const [store, agent] = await queued(EDITING_FEATURES, THREE_WAITING)
+  placing(agent, THREE_WAITING)
+  const shown: (number[] | undefined)[] = []
+  const unsubscribe = store.subscribe((state) => void shown.push(ids(shownQueue(controlsOf(state, SESSION)))))
+
+  await Promise.all([
+    store.getState().moveQueued(SESSION, { kind: "place", id: 3, before: 1 }),
+    store.getState().moveQueued(SESSION, PLACE_LAST),
+  ])
+  unsubscribe()
+
+  const changes = shown.filter((order, at) => at === 0 || JSON.stringify(order) !== JSON.stringify(shown[at - 1]))
+  expect(changes).toEqual([[3, 1, 2], [3, 2, 1]])
+})
+
+test("moves past the chain's limit are not taken", async () => {
+  const [store] = await queued()
+
+  const moves = Array.from({ length: MOVE_CHAIN_LIMIT + 1 }, () => store.getState().moveQueued(SESSION, PLACE_FIRST))
+  const taken = controlsOf(store.getState(), SESSION).queueMoves.length
+
+  expect([taken, await moves.at(-1)]).toEqual([MOVE_CHAIN_LIMIT, false])
+})
+
+test("a move shows at once over the listing it was made against", async () => {
+  const [store] = await queued()
+
+  void store.getState().moveQueued(SESSION, PLACE_FIRST)
+
+  expect(ids(shownQueue(controlsOf(store.getState(), SESSION)))).toEqual([2, 1])
+  expect(ids(controlsOf(store.getState(), SESSION).queue)).toEqual([1, 2])
+})
+
+test.each([
+  ["still waits", 2, twoWaiting(REVISION + 1), QUEUE_STALE_TEXT],
+  ["is gone", 1, twoWaiting(REVISION + 1, [entry(1, "first")]), QUEUE_REFUSAL_TEXTS.gone],
+] as const)("a stale move whose entry %s is sent %d times, then snaps back and says why", async (_, sent, latest, notice) => {
+  const [store, agent] = await queued()
+  agent.answers[QUEUE_PLACE] = { outcome: { status: "stale", expectedRevision: REVISION, actualRevision: REVISION + 1 }, queue: latest }
+
+  expect(await store.getState().moveQueued(SESSION, PLACE_FIRST)).toBe(false)
+
+  expect(agent.requests(QUEUE_PLACE).map((params) => params.expectedRevision)).toEqual([REVISION, REVISION + 1].slice(0, sent))
+  expect(controlsOf(store.getState(), SESSION)).toMatchObject({ queueMoves: [], queueNotice: noticeOf(notice) })
+  expect(ids(shownQueue(controlsOf(store.getState(), SESSION)))).toEqual(ids(latest))
+})
+
+test.each([
+  ["refuses snaps back with that reason's text", "crossesCompact", QUEUE_REFUSAL_TEXTS.crossesCompact],
+  ["had nothing to change for keeps the order and says nothing", undefined, null],
+])("a move the owner %s", async (_, reason, notice) => {
+  const [store, agent] = await queued()
+  agent.answers[QUEUE_PLACE] = { outcome: { status: "notApplied", reason }, queue: twoWaiting(REVISION) }
+
+  expect(await store.getState().moveQueued(SESSION, PLACE_FIRST)).toBe(false)
+
+  expect(agent.requests(QUEUE_PLACE)).toEqual([{ sessionId: SESSION, expectedRevision: REVISION, id: 2, before: 1 }])
+  expect(controlsOf(store.getState(), SESSION)).toMatchObject({ queueMoves: [], queueNotice: noticeOf(notice) })
+  expect(ids(shownQueue(controlsOf(store.getState(), SESSION)))).toEqual([1, 2])
+})
+
+const STEP_FIRST_DOWN: QueueMove = { kind: "step", id: 1, up: false }
+
+test.each([
+  ["a listing another controller changed shows it moved", [entry(1, "first"), entry(2, "second"), entry(3, "third"), entry(4, "fourth")], [2, 1, 3, 4]],
+  ["a listing that already took it shows it once", [entry(2, "second"), entry(1, "first"), entry(3, "third")], [2, 1, 3]],
+])("a step in flight over %s", (_, items, order) => {
+  const controls = { ...NO_CONTROLS, queue: twoWaiting(REVISION + 1, items), queueMoves: [{ move: STEP_FIRST_DOWN, sent: { kind: "place", id: 1, before: 3 } as const }] }
+
+  expect(ids(shownQueue(controls))).toEqual(order)
+})
+
+test("moves the owner refuses one after another each give their own notice", async () => {
+  const [store, agent] = await queued(EDITING_FEATURES, THREE_WAITING)
+  placing(agent, THREE_WAITING, () => true)
+  const notices = new Set<QueueNotice | null>()
+  const unsubscribe = store.subscribe((state) => void notices.add(controlsOf(state, SESSION).queueNotice))
+
+  await Promise.all([store.getState().moveQueued(SESSION, PLACE_FIRST), store.getState().moveQueued(SESSION, PLACE_LAST)])
+  unsubscribe()
+
+  expect([...notices].filter((notice) => notice !== null)).toEqual([{ text: QUEUE_REFUSAL_TEXTS.crossesCompact }, { text: QUEUE_REFUSAL_TEXTS.crossesCompact }])
+})
+
+test("a move that fails takes the moves behind it along, so only it reports the failure", async () => {
+  const [store, agent] = await queued()
+  agent.refusals[QUEUE_PLACE] = { code: CONNECTION_LOST, message: CONNECTION_LOST_TEXT }
+
+  const results = await Promise.allSettled([store.getState().moveQueued(SESSION, PLACE_FIRST), store.getState().moveQueued(SESSION, PLACE_LAST)])
+
+  expect(results.map((result) => result.status)).toEqual(["rejected", "fulfilled"])
+  expect([agent.requests(QUEUE_PLACE).length, controlsOf(store.getState(), SESSION).queueMoves]).toEqual([1, []])
+})
+
+test.each([
+  ["reads the whole prompt and replaces its attachments", EDITING_FEATURES, [{ type: "text", text: QUEUED_TEXT }], true],
+  ["takes its summary and keeps its attachments", FEATURES, [], false],
+])("editing a queued prompt %s, and saving it brings the draft back", async (_, features, fetched, replaces) => {
+  const [store, agent] = await queued(features, twoWaiting(REVISION, [entry(1, QUEUED_TEXT)]))
+  agent.answers[QUEUE_GET] = { prompt: fetched }
+  store.getState().setDraft(SESSION, draft(HALF_WRITTEN))
+
+  await store.getState().editQueued(SESSION, 1)
+  expect(store.getState().drafts[SESSION]?.text).toBe(QUEUED_TEXT)
+  store.getState().setDraft(SESSION, draft(EDITED_TEXT))
+  agent.answers[QUEUE_EDIT] = { outcome: { status: "applied" }, queue: twoWaiting(REVISION + 1, [entry(1, EDITED_TEXT)]) }
+
+  expect(await store.getState().saveQueueEdit(SESSION)).toBe(true)
+
+  expect(agent.requests(QUEUE_GET)).toEqual(replaces ? [{ sessionId: SESSION, id: 1 }] : [])
+  expect(agent.requests(QUEUE_EDIT)).toEqual([
+    { sessionId: SESSION, expectedRevision: REVISION, id: 1, prompt: [{ type: "text", text: EDITED_TEXT }], ...(replaces && { replaceAttachments: true }) },
+  ])
+  expect(controlsOf(store.getState(), SESSION).queueEdit).toBeNull()
+  expect(store.getState().drafts[SESSION]).toEqual(draft(HALF_WRITTEN))
+})
+
+test("context added from outside while a queued prompt is open goes to the draft its edit set aside, and says so", async () => {
+  const [store, agent] = await queued(FEATURES, twoWaiting(REVISION, [entry(1, QUEUED_TEXT)]))
+  store.getState().setDraft(SESSION, draft(HALF_WRITTEN))
+  await store.getState().editQueued(SESSION, 1)
+
+  expect(store.getState().addContext(SESSION, { label: CITED, text: CITED })).toBe(true)
+  agent.answers[QUEUE_EDIT] = { outcome: { status: "applied" }, queue: twoWaiting(REVISION + 1) }
+  const edited = store.getState().drafts[SESSION]?.attachments
+  await store.getState().saveQueueEdit(SESSION)
+
+  expect(edited).toEqual([])
+  expect(store.getState().drafts[SESSION]?.attachments.map((item) => item.name)).toEqual([CITED])
+  expect(toast.getHistory().some((shown) => "title" in shown && shown.title === ADDED_TO_STASH)).toBe(true)
+})
+
+test("saving an edit follows the prompt by its message id when it waits under a new id", async () => {
+  const [store, agent] = await queued(FEATURES, twoWaiting(REVISION, [entry(1, QUEUED_TEXT)]))
+  await store.getState().editQueued(SESSION, 1)
+  store.getState().receiveOwnerQueue(SESSION, twoWaiting(REVISION + 1, [{ ...entry(1, QUEUED_TEXT), id: TAKEN_OVER_ID }]))
+  agent.answers[QUEUE_EDIT] = { outcome: { status: "applied" }, queue: twoWaiting(REVISION + 2) }
+
+  await store.getState().saveQueueEdit(SESSION)
+
+  expect(agent.requests(QUEUE_EDIT)).toMatchObject([{ expectedRevision: REVISION + 1, id: TAKEN_OVER_ID }])
+})
+
+test("an edited prompt that moved on to replace the run counts as gone, so saving sends no edit", async () => {
+  const [store, agent] = await queued(FEATURES, twoWaiting(REVISION, [entry(1, QUEUED_TEXT)]))
+  await store.getState().editQueued(SESSION, 1)
+  store.getState().receiveOwnerQueue(SESSION, twoWaiting(REVISION + 1, [{ ...entry(1, QUEUED_TEXT, "interrupt"), id: TAKEN_OVER_ID }]))
+
+  expect(await store.getState().saveQueueEdit(SESSION)).toBe(false)
+
+  expect(agent.requests(QUEUE_EDIT)).toEqual([])
+})
+
+test("a reload while a queued prompt is open in the composer brings back the user's own draft", async () => {
+  const saved = new Map<string, string>()
+  const storage = { getItem: (key: string) => saved.get(key) ?? null, setItem: (key: string, value: string) => void saved.set(key, value), removeItem: (key: string) => void saved.delete(key) }
+  const agent = listing(EDITING_FEATURES)
+  agent.answers[QUEUE_LIST] = twoWaiting(REVISION, [entry(1, QUEUED_TEXT)])
+  agent.answers[QUEUE_GET] = { prompt: [{ type: "text", text: QUEUED_TEXT }] }
+  const [store] = await opened(agent, storage)
+  await store.getState().refreshQueue(SESSION)
+  store.getState().setDraft(SESSION, draft(HALF_WRITTEN))
+
+  await store.getState().editQueued(SESSION, 1)
+  store.getState().setDraft(SESSION, draft(EDITED_TEXT))
+  const [reloaded] = await opened(new OwnerAgent(), storage)
+
+  expect(reloaded.getState().drafts[SESSION]?.text).toBe(HALF_WRITTEN)
+})
+
+test("a prompt sent clears the queue's last notice", async () => {
+  const [store] = await opened()
+  store.getState().patchControls(SESSION, { queueNotice: noticeOf(QUEUE_STALE_TEXT) })
+
+  expect(store.getState().submitDraft(SESSION, draft("next"), "queue")).toBe(true)
+
+  expect(controlsOf(store.getState(), SESSION).queueNotice).toBeNull()
+})
+
+test("editing a prompt that already left the queue says so and keeps the draft", async () => {
+  const [store, agent] = await queued()
+  agent.answers[QUEUE_GET] = { prompt: null }
+  store.getState().setDraft(SESSION, draft(HALF_WRITTEN))
+
+  await store.getState().editQueued(SESSION, 1)
+
+  expect(controlsOf(store.getState(), SESSION)).toMatchObject({ queueEdit: null, queueNotice: noticeOf(QUEUE_REFUSAL_TEXTS.gone) })
+  expect(store.getState().drafts[SESSION]).toEqual(draft(HALF_WRITTEN))
 })
 
 function runUpdate(runId: number) {
@@ -249,14 +531,17 @@ test("the owner's queue shows each lane, who queued each prompt, and an entry op
     delivery: "batch",
     items: [
       { id: 1, messageId: "m1", lane: "steer", controller: { id: "c1", label: PHONE }, summary: "use the cache", editing: false },
-      { id: 2, messageId: null, lane: "held", controller: null, summary: "later", editing: true },
+      { id: 2, messageId: "m2", lane: "queue", controller: null, summary: "then the docs", editing: false },
+      { id: 3, messageId: null, lane: "held", controller: null, summary: "later", editing: true },
     ],
   })
 
   store.getInitialState = store.getState
-  const html = renderToStaticMarkup(createElement(StoreContext.Provider, { value: store }, createElement(OwnerQueue, { sessionId: SESSION })))
+  const html = renderToStaticMarkup(
+    createElement(StoreContext.Provider, { value: store }, createElement(QueueTray, { sessionId: SESSION, returnFocus: () => undefined }))
+  )
 
-  for (const shown of ["Guide", "Held until sent", PHONE, EDITING_TEXT, "Mode: Together", "Replace current run"]) {
+  for (const shown of [SECTION_NAMES.guide, SECTION_NAMES.next, SECTION_NAMES.held, PHONE, EDITING_TEXT, TOGETHER_LABEL, 'aria-pressed="true"']) {
     expect(html).toContain(shown)
   }
 })

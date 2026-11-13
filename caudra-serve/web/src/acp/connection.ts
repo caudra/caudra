@@ -60,6 +60,7 @@ import {
   NATIVE_QUESTION,
   PERMISSION_RESOLVED,
   QUEUE_CHANGED,
+  QUEUE_GET,
   QUEUE_LIST,
   QUESTION_RESOLVED,
   SESSION_BOUNDARY,
@@ -70,6 +71,7 @@ import {
   ownerQueueChangedSchema,
   ownerQueueSchema,
   permissionResolvedSchema,
+  queueEntrySchema,
   queueMutationSchema,
   questionReply,
   questionResolvedSchema,
@@ -145,6 +147,8 @@ export interface AcpChannel {
   ownerQueue: (sessionId: string) => Promise<OwnerQueue>
   /** Changes the owner's queue as listed at `revision`. */
   changeOwnerQueue: (sessionId: string, revision: number, change: OwnerQueueChange) => Promise<QueueMutation>
+  /** The whole content of queue entry `id`, or null once it no longer waits. */
+  queueEntry: (sessionId: string, id: number) => Promise<ContentBlock[] | null>
   /** Sends a native control request about `sessionId`. */
   control: (sessionId: string, method: string, params: Record<string, unknown>) => Promise<unknown>
   /** Cancels run `runId`, or the current run without one. */
@@ -367,6 +371,7 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     ownerQueue: async (sessionId) => ownerQueueSchema.parse(await agent.request(QUEUE_LIST, { sessionId })),
     changeOwnerQueue: async (sessionId, expectedRevision, { kind, ...change }) =>
       queueMutationSchema.parse(await agent.request(`_caudra/queue/${kind}`, { sessionId, expectedRevision, ...change })),
+    queueEntry: async (sessionId, id) => queueEntrySchema.parse(await agent.request(QUEUE_GET, { sessionId, id })).prompt,
     control: (sessionId, method, params) => agent.request(method, { sessionId, ...params }),
     cancelRun: async (sessionId, runId) =>
       cancelOutcome(await agent.request(SESSION_CANCEL, { sessionId, ...(runId === null ? {} : { _meta: { caudra: { runId } } }) })),

@@ -8,6 +8,7 @@ import {
   QUESTION_DECLINED_REPLY,
   QUESTION_DISMISSED_REPLY,
   QUEUE_EDITING_TEXT,
+  QUEUE_REFUSAL_TEXTS,
   QUEUE_UNCHANGED_TEXT,
   QUEUE_STALE_TEXT,
   answeredText,
@@ -114,7 +115,10 @@ test.each<[QueueOutcome, string | null]>([
   [{ status: "applied" }, null],
   [{ status: "stale", expectedRevision: REVISION, actualRevision: REVISION + 1 }, QUEUE_STALE_TEXT],
   [{ status: "notApplied", reason: "beingEdited", id: 2 }, QUEUE_EDITING_TEXT],
-  [{ status: "notApplied" }, QUEUE_UNCHANGED_TEXT],
+  [{ status: "notApplied", reason: "crossesCompact" }, QUEUE_REFUSAL_TEXTS.crossesCompact],
+  [{ status: "notApplied", reason: "worktreeRemoved" }, QUEUE_UNCHANGED_TEXT],
+  [{ status: "notApplied" }, null],
+  [{ status: "notApplied", reason: null }, null],
 ])("a queue mutation answered %p shows %p", (outcome, text) => {
   const parsed = queueMutationSchema.parse({ outcome, queue: { revision: REVISION, delivery: "separate", items: [] } })
 

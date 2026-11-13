@@ -14,15 +14,18 @@ import {
   hasPrompt,
   promptBlocks,
   promptLabel,
+  unquoted,
   type Attachment,
   type Context,
   type Draft,
   type Delivery
 } from "@/composer/draft"
+import { promptDefers } from "@/composer/lanes"
 import { fileProvider, type FileProvider } from "@/composer/suggestions"
 import { signedIn } from "@/lib/api"
 import type { AppState } from "@/store"
 import { sessionFeatures } from "@/store/chat"
+import { controlsOf } from "@/store/controls"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
 export const COMPOSER_STORAGE = "caudra-composer-drafts-v1"
@@ -31,6 +34,7 @@ export const DRAFT_SESSION_LIMIT = 30
 const PERSISTED_TEXT_LIMIT = 32 * 1024
 const STORAGE_LIMIT = 2 * 1024 * 1024
 const EMPTY_CONTEXT = "There is no text to quote."
+export const ADDED_TO_STASH = "Added to your draft. It comes back when you finish editing the queued prompt."
 const contextSchema = z.object({
   label: z.string(),
   text: z.string(),
@@ -60,17 +64,20 @@ export interface ComposerState {
   serverFeatures: string[]
   commands: Record<string, AvailableCommand[]>
   modelCatalog: ModelCatalog | null
-  delivery: Delivery
   draftStorageError: string | null
   findFiles: FileProvider
   setDraft: (sessionId: string, draft: Draft) => void
+  /** Adds `context` from outside the composer, as `addAttachments` does. */
   addContext: (sessionId: string, context: Context) => boolean
-  /** Adds every one of `attachments` to the draft, or none when the draft would be refused. */
+  /** Adds every one of `attachments` from outside the composer, or none when
+   * the draft would be refused. While a queued prompt is open in the composer
+   * they go to the draft its edit set aside, not into the queued prompt. */
   addAttachments: (sessionId: string, attachments: Attachment[]) => boolean
   /** Replaces the attachment with `attachment`'s id, unless the draft would be refused or no longer has it. */
   updateAttachment: (sessionId: string, attachment: Attachment) => boolean
+  /** Sends `draft`, or while a prompt sent now waits, queues it next, guides
+   * the run with it, or replaces the run with it, as `delivery` says. */
   submitDraft: (sessionId: string, draft: Draft, delivery: Delivery) => boolean
-  setDelivery: (delivery: Delivery) => void
 }
 
 export function remember(history: string[], text: string): string[] {
@@ -94,6 +101,7 @@ export function createComposerSlice(
     /* A malformed draft must not prevent sign-in. */
   }
   return (set, get) => {
+    /** Saves each session's draft, or the one an open queue edit set aside, so a reload never keeps the edit. */
     function persist(sessionId: string) {
       const { drafts, promptHistory } = get()
       const ids = [sessionId, ...Object.keys(drafts).filter((id) => id !== sessionId)].slice(
@@ -103,11 +111,12 @@ export function createComposerSlice(
       const entries: SavedDrafts = {}
       let size = 2
       for (const id of ids) {
-        const contexts = (drafts[id]?.attachments ?? []).flatMap((item) =>
+        const draft = controlsOf(get(), id).queueEdit?.stash ?? drafts[id]
+        const contexts = (draft?.attachments ?? []).flatMap((item) =>
           item.kind === "context" ? [{ label: item.name, text: item.text, source: item.source }] : []
         )
         const entry: SavedDrafts[string] = {
-          text: drafts[id]?.text ?? "",
+          text: draft?.text ?? "",
           ...(contexts.length && { contexts }),
           history: []
         }
@@ -146,6 +155,9 @@ export function createComposerSlice(
       return true
     }
 
+    /** The draft that takes what comes from outside the composer. */
+    const outsideDraft = (sessionId: string) => controlsOf(get(), sessionId).queueEdit?.stash ?? get().drafts[sessionId] ?? EMPTY_DRAFT
+
     return {
       drafts: Object.fromEntries(
         Object.entries(saved).map(([id, entry]) => [
@@ -157,7 +169,6 @@ export function createComposerSlice(
       serverFeatures: [],
       commands: {},
       modelCatalog: null,
-      delivery: "queue",
       draftStorageError: null,
       findFiles: fileProvider(signedIn(fetch, storage)),
       setDraft: (sessionId, draft) => {
@@ -165,22 +176,28 @@ export function createComposerSlice(
         persist(sessionId)
       },
       addContext: (sessionId, context) => {
-        const draft = get().drafts[sessionId] ?? EMPTY_DRAFT
-        if (
-          draft.attachments.some(
-            (item) => item.kind === "context" && item.name === context.label && item.text === context.text
-          )
-        )
-          return true
+        const quoting = unquoted(outsideDraft(sessionId), [context])
+        if (quoting.length === 0) return true
         if (!context.text.trim()) {
           toast.error(EMPTY_CONTEXT)
           return false
         }
-        return get().addAttachments(sessionId, [contextAttachment(context)])
+        return get().addAttachments(sessionId, quoting)
       },
       addAttachments: (sessionId, attachments) => {
-        const draft = get().drafts[sessionId] ?? EMPTY_DRAFT
-        return accept(sessionId, { ...draft, attachments: [...draft.attachments, ...attachments] })
+        const edit = controlsOf(get(), sessionId).queueEdit
+        const draft = outsideDraft(sessionId)
+        const next = { ...draft, attachments: [...draft.attachments, ...attachments] }
+        if (edit === null) return accept(sessionId, next)
+        const refusal = draftRefusal(next)
+        if (refusal) {
+          toast.error(refusal)
+          return false
+        }
+        get().patchControls(sessionId, { queueEdit: { ...edit, stash: next } })
+        persist(sessionId)
+        toast(ADDED_TO_STASH)
+        return true
       },
       updateAttachment: (sessionId, attachment) => {
         const draft = get().drafts[sessionId] ?? EMPTY_DRAFT
@@ -201,7 +218,7 @@ export function createComposerSlice(
           draftRefusal(draft)
         )
           return false
-        if (session.turn !== null && delivery !== "steer") {
+        if (promptDefers(session.turn !== null, controlsOf(state, sessionId).queue) && delivery !== "steer") {
           const compact = draft.text.trim().split(/\s/)[0] === COMPACT_PROMPT
           const features = sessionFeatures(state, sessionId)
           if (compact && !(features.includes(COMPACT_FEATURE) && features.includes(QUEUE_LANES_FEATURE))) return false
@@ -219,10 +236,10 @@ export function createComposerSlice(
             [sessionId]: remember(get().promptHistory[sessionId] ?? [], draft.text)
           }
         })
+        if (controlsOf(get(), sessionId).queueNotice !== null) get().patchControls(sessionId, { queueNotice: null })
         get().setDraft(sessionId, EMPTY_DRAFT)
         return true
-      },
-      setDelivery: (delivery) => set({ delivery })
+      }
     }
   }
 }

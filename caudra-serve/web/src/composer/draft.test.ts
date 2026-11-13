@@ -31,6 +31,7 @@ import {
   textAttachment,
   marksText,
   promptLabel,
+  unquoted,
   type ImageAttachment
 } from "@/composer/draft"
 import { readCatalog, modelGroups } from "@/composer/catalog"
@@ -347,4 +348,16 @@ test("the text about marks counts toward the message's text limit", () => {
   expect(draftRefusal({ text: filler, attachments: [IMAGE] })).toBeNull()
   expect(draftRefusal({ text: filler, attachments: [MARKED] })).toBeNull()
   expect(draftRefusal({ text: `${filler}x`, attachments: [MARKED] })).toBe(TEXT_TOO_LARGE)
+})
+
+const QUOTED = { label: "resource.md", text: "quoted text" }
+
+test.each([
+  ["the same name and text", QUOTED, []],
+  ["the same name with other text", { ...QUOTED, text: "other text" }, ["other text"]],
+  ["another name with the same text", { ...QUOTED, label: "other.md" }, [QUOTED.text]],
+])("a context with %s as one the draft quotes adds %p", (_, context, added) => {
+  const draft = { text: "", attachments: [contextAttachment(QUOTED)] }
+
+  expect(unquoted(draft, [context]).map((item) => item.text)).toEqual(added)
 })

@@ -1,8 +1,9 @@
 import { PROTOCOL_VERSION, type AnyMessage } from "@agentclientprotocol/sdk"
 
-import { CANCEL_FEATURE, COMPACT_FEATURE, QUEUE_LANES_FEATURE, QUEUE_LIST } from "@/acp/controls"
+import { CANCEL_FEATURE, COMPACT_FEATURE, QUEUE_LANES_FEATURE, QUEUE_LIST, type OwnerQueue } from "@/acp/controls"
 import type { AcpSocket } from "@/acp/socket"
 import { createAppStore, type AppStore } from "@/store"
+import type { TokenStorage } from "@/store/shell"
 import { itemsOf } from "@/chat/reducer"
 
 export const SESSION = "s1"
@@ -34,7 +35,9 @@ export const ADOPTION_DOES_NOT_ADVERTISE_A_FORK_WITHOUT_OWNER_HANDOFF = [
   "btw/tasks",
 ]
 const DIR = "/proj"
+const QUEUE_PLACE = "_caudra/queue/place"
 const SETTLE_TIMEOUT_MS = 2000
+const NO_STORAGE: TokenStorage = { getItem: () => null, setItem: () => undefined, removeItem: () => undefined }
 
 type Request = { id?: number | string; method: string; params: Record<string, unknown> }
 
@@ -46,7 +49,8 @@ export function adoptedListing(revision: number) {
   }
 }
 
-/** An adopted owner's server, which answers each control as `answers` says. */
+/** An adopted owner's server, which answers each control as `answers` says:
+ * a value, or a function of the request's params for an answer that changes. */
 export class OwnerAgent {
   received: Request[] = []
   replies: AnyMessage[] = []
@@ -73,7 +77,9 @@ export class OwnerAgent {
         if ("id" in message && request.method in this.refusals) {
           this.controller.enqueue({ jsonrpc: "2.0", id: message.id, error: this.refusals[request.method] } as AnyMessage)
         } else if ("id" in message && request.method in this.answers) {
-          this.controller.enqueue({ jsonrpc: "2.0", id: message.id, result: this.answers[request.method] } as AnyMessage)
+          const answer = this.answers[request.method]
+          const result = typeof answer === "function" ? answer(request.params) : answer
+          this.controller.enqueue({ jsonrpc: "2.0", id: message.id, result } as AnyMessage)
         }
       },
     })
@@ -97,6 +103,24 @@ export function listing(features: string[]): OwnerAgent {
   return agent
 }
 
+type PlaceParams = { expectedRevision: number; id: number; before: number | null }
+
+/** Makes `agent` an owner that holds `start` and places entries as asked,
+ * answering stale to a revision it moved past and refusing the places `refuses` picks. */
+export function placing(agent: OwnerAgent, start: OwnerQueue, refuses = (_: PlaceParams) => false) {
+  let held = start
+  agent.answers[QUEUE_PLACE] = (params: PlaceParams) => {
+    if (params.expectedRevision !== held.revision)
+      return { outcome: { status: "stale", expectedRevision: params.expectedRevision, actualRevision: held.revision }, queue: held }
+    if (refuses(params)) return { outcome: { status: "notApplied", reason: "crossesCompact" }, queue: held }
+    const entry = held.items.find((item) => item.id === params.id)!
+    const items = held.items.filter((item) => item !== entry)
+    items.splice(params.before === null ? items.length : items.findIndex((item) => item.id === params.before), 0, entry)
+    held = { ...held, revision: held.revision + 1, items }
+    return { outcome: { status: "applied" }, queue: held }
+  }
+}
+
 export async function until(check: () => boolean) {
   const deadline = Date.now() + SETTLE_TIMEOUT_MS
   while (!check()) {
@@ -105,10 +129,10 @@ export async function until(check: () => boolean) {
   }
 }
 
-export async function opened(agent = new OwnerAgent()): Promise<[AppStore, OwnerAgent]> {
+export async function opened(agent = new OwnerAgent(), storage: TokenStorage = NO_STORAGE): Promise<[AppStore, OwnerAgent]> {
   const store = createAppStore({
     fetch: async () => Response.json({ ticket: "ticket" }),
-    storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    storage,
     openSocket: async () => agent.socket(),
     route: { read: () => null, write: () => undefined },
     schedule: (flush) => queueMicrotask(flush),

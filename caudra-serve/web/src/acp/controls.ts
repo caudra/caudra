@@ -19,6 +19,10 @@ export const RETRY_NOW_FEATURE = "session/retryNow"
 export const COMPACT_FEATURE = "session/compact"
 export const CANCEL_FEATURE = "session/cancel"
 export const QUEUE_LANES_FEATURE = "queue/lanes"
+export const QUEUE_PLACE_FEATURE = "queue/place"
+export const QUEUE_SEND_FEATURE = "queue/send"
+export const QUEUE_REPLACE_FEATURE = "queue/replace"
+export const QUEUE_CONTENT_FEATURE = "queue/content"
 export const BTW_TASKS_FEATURE = "btw/tasks"
 export const BTW_NEW_THREAD_FEATURE = "btw/newThread"
 
@@ -35,14 +39,27 @@ export const SESSION_BOUNDARY = "_caudra/session/boundary"
 export const SESSION_FORKED = "_caudra/session/forked"
 export const QUEUE_LIST = "_caudra/queue/list"
 export const QUEUE_CHANGED = "_caudra/queue/changed"
+export const QUEUE_GET = "_caudra/queue/get"
 export const NATIVE_QUESTION = "_caudra/question"
 export const QUESTION_RESOLVED = "_caudra/question/resolved"
 export const PERMISSION_RESOLVED = "_caudra/permission/resolved"
 export const COMPACT_PROMPT = "/compact"
 
-export const QUEUE_STALE_TEXT = "The queue changed before your edit arrived. It now shows the latest, so try again."
+export const QUEUE_STALE_TEXT = "The queue changed first. It now shows the latest, so try again."
 export const QUEUE_EDITING_TEXT = "That prompt is open in the TUI editor, so it was left as it was."
 export const QUEUE_UNCHANGED_TEXT = "That change did not apply. The queue shows its current state."
+export const QUEUE_REFUSALS = ["beingEdited", "otherLane", "crossesCompact", "gone", "planChoice", "notHeld", "closed", "busy"] as const
+export type QueueRefusal = (typeof QUEUE_REFUSALS)[number]
+export const QUEUE_REFUSAL_TEXTS: Record<QueueRefusal, string> = {
+  beingEdited: QUEUE_EDITING_TEXT,
+  otherLane: "That prompt cannot move there.",
+  crossesCompact: "A prompt cannot move past a waiting /compact.",
+  gone: "That prompt already started or was deleted.",
+  planChoice: "That prompt needs a choice between Plan and Build, which only the TUI can make.",
+  notHeld: "That prompt is no longer held.",
+  closed: "This session takes no more prompts.",
+  busy: "Another prompt is already replacing the current run.",
+}
 export const CANCEL_STALE_TEXT = "That run had already ended, so nothing was stopped."
 export const CANCEL_IDLE_TEXT = "Nothing was running, so nothing was stopped."
 export const CANCEL_NOT_ISSUED_TEXT = "No run has that id yet, so nothing was stopped."
@@ -86,12 +103,17 @@ export function controllerOf(meta: unknown): Controller | null {
 export const QUEUE_LANES = ["submitted", "queue", "steer", "interrupt", "held", "compact"] as const
 export const ADMISSIONS = ["queue", "steer", "interrupt"] as const
 export const DELIVERIES = ["separate", "batch"] as const
+export const QUEUED_MODES = ["build", "plan"] as const
 export type QueueLane = (typeof QUEUE_LANES)[number]
 export type Admission = (typeof ADMISSIONS)[number]
 export type QueueDelivery = (typeof DELIVERIES)[number]
 /** How a prompt sent while a turn runs waits in the owner's queue. */
 export type QueuedDelivery = Exclude<Admission, "steer">
 
+export const queueAttachmentsSchema = z.object({ images: count, documents: count, commits: count, mentions: count })
+export type QueueAttachments = z.infer<typeof queueAttachmentsSchema>
+
+/** `mode` and `attachments` come with `queue/details`; a `/compact` entry has no mode. */
 const ownerQueueItemSchema = z.object({
   id: count,
   messageId: z.string().nullable(),
@@ -99,6 +121,8 @@ const ownerQueueItemSchema = z.object({
   controller: controllerSchema.nullable(),
   summary: z.string(),
   editing: z.boolean(),
+  mode: z.enum(QUEUED_MODES).nullable().optional(),
+  attachments: queueAttachmentsSchema.optional(),
 })
 export const ownerQueueSchema = z.object({
   revision: count,
@@ -111,21 +135,34 @@ export type OwnerQueueItem = z.infer<typeof ownerQueueItemSchema>
 
 const queueOutcomeSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("applied") }),
-  z.object({ status: z.literal("notApplied"), reason: z.literal("beingEdited").optional(), id: count.optional() }),
+  z.object({ status: z.literal("notApplied"), reason: z.string().nullish(), id: count.optional() }),
   z.object({ status: z.literal("stale"), expectedRevision: count, actualRevision: count }),
 ])
 export const queueMutationSchema = z.object({ outcome: queueOutcomeSchema, queue: ownerQueueSchema })
 export type QueueOutcome = z.infer<typeof queueOutcomeSchema>
 export type QueueMutation = z.infer<typeof queueMutationSchema>
 
+/** `_caudra/queue/get`: the entry's whole content, or null once it no longer waits. */
+export const queueEntrySchema = z.object({ prompt: promptSchema.nullable() })
+
+/** `edit` with `replaceAttachments` sends the entry's whole content; without
+ * it, a text-only prompt keeps the entry's attachments. `place` puts an entry
+ * before another of its lane, or with `null` at the end of its lane. */
 export type OwnerQueueChange =
-  | { kind: "edit"; id: number; prompt: ContentBlock[] }
+  | { kind: "edit"; id: number; prompt: ContentBlock[]; replaceAttachments?: boolean }
   | { kind: "remove"; id: number }
   | { kind: "move"; id: number; up: boolean }
+  | { kind: "place"; id: number; before: number | null }
+  | { kind: "send"; id: number }
   | { kind: "admission"; id: number; admission: Admission }
   | { kind: "delivery"; delivery: QueueDelivery }
 
-/** The one line a mutation the owner did not apply shows, or null once it applied. */
+function isRefusal(reason: string): reason is QueueRefusal {
+  return (QUEUE_REFUSALS as readonly string[]).includes(reason)
+}
+
+/** The one line a mutation the owner did not apply shows, or null once it
+ * applied or had nothing to change: `notApplied` without a reason. */
 export function queueOutcomeText(outcome: QueueOutcome): string | null {
   switch (outcome.status) {
     case "applied":
@@ -133,7 +170,8 @@ export function queueOutcomeText(outcome: QueueOutcome): string | null {
     case "stale":
       return QUEUE_STALE_TEXT
     case "notApplied":
-      return outcome.reason === "beingEdited" ? QUEUE_EDITING_TEXT : QUEUE_UNCHANGED_TEXT
+      if (outcome.reason == null) return null
+      return isRefusal(outcome.reason) ? QUEUE_REFUSAL_TEXTS[outcome.reason] : QUEUE_UNCHANGED_TEXT
   }
 }
 

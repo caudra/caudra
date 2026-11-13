@@ -5,9 +5,10 @@ import { promisify } from "node:util"
 import { expect, test, type Page } from "@playwright/test"
 
 import { lastLogged, loggedSince } from "./actions"
+import { trayRows } from "./queue"
 import { heldBy, startTui, watchLinkStatuses } from "./tui"
 import { instanceKey } from "../src/nodes/routing"
-import { IMAGE_PROMPT, IMAGE_REPLY, NODE_NOTE, NODE_NOTE_TEXT, NODE_PROMPT, NODE_REPLY } from "./model"
+import { HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, NODE_NOTE, NODE_NOTE_TEXT, NODE_PROMPT, NODE_REPLY } from "./model"
 
 const exec = promisify(execFile)
 const DEVICE_TOKEN = "caudra-device-token"
@@ -17,6 +18,7 @@ const PRIVATE_CHIP = "ADE · private"
 const MIN_TOUCH_TARGET = 44
 const REVIEW_APPROVAL = "Review"
 const TURN_ACTIONS = /^Turn actions/
+const QUEUED_IN_TUI = "Queued in the TUI while a run goes."
 
 interface Instance { instance: string; pid: number }
 
@@ -183,5 +185,36 @@ test("a same-state TUI accepts linked control, hides private tabs, and offers Mo
   } finally {
     await tui.stop()
     await info.attach("native-tui", { body: tui.screen() + "\n" + tui.stderr(), contentType: "text/plain" })
+  }
+})
+
+test("a prompt queued in a linked TUI shows in the browser's queue tray", async ({ page }, info) => {
+  test.skip(process.platform !== "linux", "The native PTY fixture requires Linux")
+  test.setTimeout(90_000)
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  await watchLinkStatuses(page)
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  const tui = await startTui(
+    runtime,
+    join(runtime.project, `queued-tui-${info.project.name}`),
+    join(process.env.E2E_ARTIFACTS!, `queued-tui-config-${info.project.name}`),
+    ["--prompt", HOLD_PROMPT],
+  )
+  try {
+    await expect.poll(tui.stderr, { timeout: TUI_TIMEOUT }).toMatch(/PTY_PID=\d+/)
+    const pid = Number(tui.stderr().match(/PTY_PID=(\d+)/)![1])
+    await expect.poll(() => heldBy(page, pid), { timeout: TUI_TIMEOUT }).toMatchObject({ holder: "terminal", held_by: { pid, kind: "tui" } })
+    await page.goto(`/sessions/${(await heldBy(page, pid))!.session}`)
+    await expect(page.getByText(HOLD_STATUS, { exact: true })).toBeVisible()
+
+    tui.command(QUEUED_IN_TUI)
+    const queued = (await trayRows(page, info.project.name === "phone")).filter({ hasText: QUEUED_IN_TUI })
+    await expect(queued).toHaveAttribute("data-lane", "queue")
+  } finally {
+    await fetch(`${runtime.modelOrigin}/release`, { method: "POST" })
+    await tui.stop()
+    await info.attach("queued-tui", { body: tui.screen() + "\n" + tui.stderr(), contentType: "text/plain" })
   }
 })
