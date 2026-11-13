@@ -1239,8 +1239,8 @@ fn a_tui_attaches_detaches_and_attaches_again_to_each_kind_of_host() {
         &attacher_cwd,
         wake,
     );
-    check.wait("the attaching TUI linked", || {
-        linked(&hub, attacher.pid()).then_some(())
+    check.wait("the attaching TUI linked and drawn", || {
+        (attacher.output().contains(MODEL) && linked(&hub, attacher.pid())).then_some(())
     });
 
     let on_embedded = format!("{hub_key}/{embedded_session}");
