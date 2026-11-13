@@ -28,6 +28,8 @@ import { commitMessage, type CommitActions, type FileCommands, type RefActions }
 import { commitCount, isMerged, labelTitle, refLabels, relativeTime, requestName, requestTitle, type Label, type Ref, type RefStates } from "./format"
 import { paint, ROW_HEIGHT, type GraphPath, type RowGraph } from "./lanes"
 import type { GraphRequest } from "./requests"
+import { MAX_MARKS, SessionLines, SessionMarks } from "./session-marks"
+import { commitSessions } from "./sessions"
 import type { GraphItem } from "./use-graph"
 
 const HOVER_DELAY = 500
@@ -38,6 +40,7 @@ const DASH = "2 2"
 const ONE_LABEL_ROOM = 2.75
 const LABELS_ROOM = 4.5
 const REQUEST_ROOM = 2.75
+const SESSION_ROOM = 1.25
 export const GRAPH_ROW = "flex items-center gap-1.5 pr-2 text-[13px] [--graph-halo:var(--background)] hover:bg-accent hover:[--graph-halo:var(--accent)]"
 /** `GRAPH_ROW`'s `gap-1.5`, in pixels. */
 const GRAPH_ROW_GAP = 6
@@ -84,9 +87,9 @@ export function LabelBadge({ label, color, defaultBranch, className }: { label: 
   </Badge>
 }
 
-/** A commit's message, which leaves its ref badges and change requests only the room they need at their narrowest. */
-export function Summary({ labels, requests = 0, className, children }: { labels: readonly Label[]; requests?: number; className?: string; children: ReactNode }) {
-  const room = (labels.length === 0 ? 0 : labels.length > 1 ? LABELS_ROOM : ONE_LABEL_ROOM) + requests * REQUEST_ROOM
+/** A commit's message, which leaves its ref badges, change requests and session marks only the room they need at their narrowest. */
+export function Summary({ labels, requests = 0, sessions = 0, className, children }: { labels: readonly Label[]; requests?: number; sessions?: number; className?: string; children: ReactNode }) {
+  const room = (labels.length === 0 ? 0 : labels.length > 1 ? LABELS_ROOM : ONE_LABEL_ROOM) + requests * REQUEST_ROOM + Math.min(sessions, MAX_MARKS + 1) * SESSION_ROOM
   return <span className={cn("min-w-0 shrink-0 truncate", className)} style={{ maxWidth: `calc(100% - ${room}rem)` }}>{children}</span>
 }
 
@@ -197,6 +200,7 @@ export function CommitRow({ item: { row, commit }, graph, label, expanded, curre
   const color = paint(row.color)
   const labels = commit ? refLabels(commit.refs, states, states.requests.merged.get(commit.id)) : []
   const requests = commit ? states.requests.open.get(commit.id) : undefined
+  const working = commit ? commitSessions(commit.refs, states.sessions) : []
   const summary = commit?.summary ?? label
   const view = actions && ((intent?: OpenIntent) => { setCard?.(false); actions.view(intent) })
   const line = <div role="treeitem" aria-level={1} aria-expanded={expanded} aria-current={current || undefined} aria-label={summary} tabIndex={toggle ? 0 : -1} data-commit={commit?.id}
@@ -204,10 +208,11 @@ export function CommitRow({ item: { row, commit }, graph, label, expanded, curre
     onClick={toggle} onDoubleClick={event => view?.(openIntent(event, true))} onAuxClick={view && onMiddleClick(view)} onKeyDown={event => { if (toggle && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); toggle() } }}>
     <Lanes {...graph} />
     {commit ? <span className="flex min-w-0 flex-1 items-center gap-1.5">
-      <Summary labels={labels} requests={requests?.length}>{summary}</Summary>
+      <Summary labels={labels} requests={requests?.length} sessions={working.length}>{summary}</Summary>
       <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{commit.author}</span>
       <RefBadges labels={labels} color={color} defaultBranch={states.defaultBranch} actions={actions} onMenu={() => setCard?.(false)} />
       <RequestPills requests={requests} />
+      <SessionMarks sessions={working} />
     </span> : <span className="min-w-0 flex-1 truncate text-muted-foreground italic">{summary}</span>}
   </div>
   if (!commit || !actions) return line
@@ -219,6 +224,7 @@ export function CommitRow({ item: { row, commit }, graph, label, expanded, curre
         <p className="text-muted-foreground"><span className="text-foreground">{commit.author}</span> &lt;{commit.email}&gt;</p>
         <p className="text-muted-foreground">{relativeTime(commit.committed)} ({new Date(commit.committed * 1000).toLocaleString()})</p>
         {labels.length > 0 && <div className="flex flex-wrap gap-1">{labels.map(label => <LabelBadge key={refKey(label.ref)} label={label} color={color} defaultBranch={states.defaultBranch} />)}</div>}
+        <SessionLines sessions={working} />
         <p className="flex flex-wrap items-center gap-2">
           <button className="rounded hover:underline" title={VIEW_COMMIT} onClick={() => view?.()}><code>{commit.id.slice(0, SHORT_HASH)}</code></button>
           <button className={CARD_ACTION} onClick={actions.copyId}><CopyIcon className="size-3" />Copy</button>

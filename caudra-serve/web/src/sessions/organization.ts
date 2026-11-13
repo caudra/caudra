@@ -48,7 +48,8 @@ export function needsUser(pill: Attention | null): boolean {
   return pill === "approval" || pill === "input" || pill === "failed"
 }
 
-const ROLL_UP: Attention[] = ["approval", "input", "failed", "unseen", "working"]
+/** Every attention, what waits on the user before what only informs. */
+export const ROLL_UP: Attention[] = ["approval", "input", "failed", "unseen", "working"]
 
 /** The one mark for many sessions: what waits on the user before what
  * only informs. */

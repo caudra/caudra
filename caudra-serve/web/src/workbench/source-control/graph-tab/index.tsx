@@ -30,6 +30,7 @@ import { refStates } from "../graph/format"
 import { ROW_HEIGHT } from "../graph/lanes"
 import { ShallowNotice } from "../graph/row"
 import { useGraphRequests } from "../graph/requests"
+import { useBranchSessions } from "../graph/session-marks"
 import { ALL_SOURCE, useGraphSource } from "../graph/graph-source"
 import { SourceMenu, sourceLabel } from "../graph/source-menu"
 import { itemGraph, OVERSCAN, useGraph, useSeek, type GraphItem } from "../graph/use-graph"
@@ -58,7 +59,8 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const git = useGitRunner(hosted)
   const refs = useRefs(client, workbench.batch, git.generation)
   const requests = useGraphRequests(worktree, workbench.batch.moved)
-  const states = useMemo(() => refStates(refs, requests), [refs, requests])
+  const sessions = useBranchSessions(worktree)
+  const states = useMemo(() => refStates(refs, requests, sessions), [refs, requests, sessions])
   const [chosen, choose] = useGraphSource(worktreeRef, refs)
   const [seeking, setSeeking] = useState(false)
   const source = seeking ? ALL_SOURCE : chosen

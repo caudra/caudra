@@ -134,6 +134,28 @@ test("an open change request shows after its head commit's labels and opens its 
   expect(openCenterTab.mock.calls).toEqual([[{ kind: "change-request", host: HOST, repo: REPO, number: REQUEST.number }, { focus: true }]])
 })
 
+test("the sessions at work in a branch's checkout mark its commit in their sidebar state, and a click opens one in a tab of its own", async () => {
+  const tree = (id: string, root: string, branch: string) => ({ id, root, branch, main: id === "w1", sessions: [] })
+  const session = (id: string, cwd: string) => ({ id, cwd, title: `Session ${id}`, name: id })
+  const known = { working: session("working", "/repo/src"), done: session("done", "/wt/feature"), idle: session("idle", "/repo") }
+  const open = mock((_session: object, _placement?: string) => {})
+  await mount(WORKTREE_FILES, GRAPH, DETAIL, {}, {}, store => {
+    store.setState({
+      projectTree: [{ id: "p", root: "/repo", name: "repo", worktrees: [tree("w1", "/repo", "main"), tree("w2", "/wt/feature", FEATURE)], sessions: [] }],
+      known,
+      statuses: Object.fromEntries(["working", "idle"].map(id => [id, { session: id, state: id, holder: "server", subagents: [], more: 0 }])),
+      unseenSessions: { done: true },
+      open,
+    })
+  })
+
+  const marks = (name: string) => [...row(name).querySelectorAll<HTMLButtonElement>('[data-testid="graph-session"]')]
+  expect(marks(MERGE).map(mark => mark.dataset.attention)).toEqual(["working"])
+  expect(marks(FEATURE_WORK).map(mark => mark.title)).toEqual(["Session done\nDone"])
+  await act(async () => marks(MERGE)[0]!.click())
+  expect(open.mock.calls).toEqual([[known.working, "tab"]])
+})
+
 test("a shallow history ends in a dashed lane and a notice that fetches more of it, or all of it", async () => {
   const { client } = await mount(WORKTREE_FILES, SHALLOW)
   const button = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="note"] button')].find(element => element.textContent === label)!

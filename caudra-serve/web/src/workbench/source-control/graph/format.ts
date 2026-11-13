@@ -1,5 +1,6 @@
 import type { GitGraph, GitRefs } from "../../schema"
 import { NO_GRAPH_REQUESTS, type GraphRequest, type GraphRequests } from "./requests"
+import { NO_BRANCH_SESSIONS, type BranchSessions } from "./sessions"
 
 export type Ref = GitGraph["commits"][number]["refs"][number]
 
@@ -33,16 +34,16 @@ const DETACHED_HEAD = "HEAD"
 export type BranchState = GitRefs["branch_states"]["branches"][number]
 export type BaseState = NonNullable<BranchState["base"]>
 
-/** What the labels of a commit's refs read from the repository's refs, and
- * the change requests of its remotes. */
-export type RefStates = { current: string | null; defaultBranch: string | null; branches: ReadonlyMap<string, BranchState>; requests: GraphRequests }
+/** What the labels of a commit's refs read from the repository's refs, the
+ * change requests of its remotes, and the sessions at work in its checkouts. */
+export type RefStates = { current: string | null; defaultBranch: string | null; branches: ReadonlyMap<string, BranchState>; requests: GraphRequests; sessions: BranchSessions }
 
-export const NO_REF_STATES: RefStates = { current: null, defaultBranch: null, branches: new Map(), requests: NO_GRAPH_REQUESTS }
+export const NO_REF_STATES: RefStates = { current: null, defaultBranch: null, branches: new Map(), requests: NO_GRAPH_REQUESTS, sessions: NO_BRANCH_SESSIONS }
 
-export function refStates(refs: Pick<GitRefs, "current" | "branch_states"> | null, requests = NO_GRAPH_REQUESTS): RefStates {
-  if (!refs) return { ...NO_REF_STATES, requests }
+export function refStates(refs: Pick<GitRefs, "current" | "branch_states"> | null, requests = NO_GRAPH_REQUESTS, sessions = NO_BRANCH_SESSIONS): RefStates {
+  if (!refs) return { ...NO_REF_STATES, requests, sessions }
   const { default: defaultBranch, branches } = refs.branch_states
-  return { current: refs.current, defaultBranch: defaultBranch?.name ?? null, branches: new Map(branches.map(state => [state.name, state])), requests }
+  return { current: refs.current, defaultBranch: defaultBranch?.name ?? null, branches: new Map(branches.map(state => [state.name, state])), requests, sessions }
 }
 
 /** One badge: a ref, the upstream on the same commit that it stands for

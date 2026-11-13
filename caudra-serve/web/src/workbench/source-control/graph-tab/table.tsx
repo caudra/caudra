@@ -10,6 +10,8 @@ import type { CommitActions } from "../graph/actions"
 import { refLabels, relativeTime, type RefStates } from "../graph/format"
 import { paint, ROW_HEIGHT, type RowGraph } from "../graph/lanes"
 import { CommitMenuItems, Lanes, RefBadges, RequestPills, SELECTED, Summary } from "../graph/row"
+import { SessionMarks } from "../graph/session-marks"
+import { commitSessions } from "../graph/sessions"
 import type { GraphCommit, GraphItem } from "../graph/use-graph"
 import { COLUMN_IDS, COLUMN_LABELS, fittedColumns, gridTemplate, handleSide, resizeColumn, toggleColumn, visibleColumns, type ColumnId, type ColumnSettings } from "./columns"
 import { highlight, type Search } from "./search"
@@ -140,12 +142,13 @@ function CommitTableRow({ index, item, graph, top, template, visible, focused, s
   const matched = matches.has(index)
   const labels = commit ? refLabels(commit.refs, states, states.requests.merged.get(commit.id)) : []
   const requests = commit ? states.requests.open.get(commit.id) : undefined
+  const working = commit ? commitSessions(commit.refs, states.sessions) : []
   const text = (value: string) => matched ? highlight(value, search).map((segment, at) => segment.match ? <mark key={at} className="rounded-xs bg-amber-300/60 text-inherit dark:bg-amber-400/40">{segment.text}</mark> : segment.text) : value
   const cell = (id: ColumnId) => {
     switch (id) {
       case "graph": return <div key={id} role="gridcell" className="h-full min-w-0 overflow-hidden"><Lanes {...graph} /></div>
       case "message": return <div key={id} role="gridcell" className="flex min-w-0 items-center gap-1.5 px-2">
-        {commit ? <><RefBadges labels={labels} color={paint(row.color)} defaultBranch={states.defaultBranch} actions={actions(commit)} /><RequestPills requests={requests} /><Summary labels={labels} requests={requests?.length}>{text(commit.summary)}</Summary></>
+        {commit ? <><RefBadges labels={labels} color={paint(row.color)} defaultBranch={states.defaultBranch} actions={actions(commit)} /><RequestPills requests={requests} /><SessionMarks sessions={working} /><Summary labels={labels} requests={requests?.length} sessions={working.length}>{text(commit.summary)}</Summary></>
           : <span className="truncate text-muted-foreground italic">{markerLabel(item)}</span>}
       </div>
       case "author": return <div key={id} role="gridcell" className={cn(CELL, !current && "text-muted-foreground")}>{commit && text(commit.author)}</div>

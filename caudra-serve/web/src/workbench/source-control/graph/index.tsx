@@ -22,6 +22,7 @@ import { laneLines, LANE_WIDTH, ROW_HEIGHT, type RowGraph } from "./lanes"
 import { CommitFileRow, CommitFolderRow, CommitRow, FILE_INDENT, GRAPH_ROW, inHoverCard, Lanes, ShallowNotice, type LaneLines } from "./row"
 import { useGraphSource } from "./graph-source"
 import { useGraphRequests } from "./requests"
+import { useBranchSessions } from "./session-marks"
 import { SourceMenu } from "./source-menu"
 import { itemGraph, OVERSCAN, useGraph, useSeek, type GraphCommit, type GraphItem } from "./use-graph"
 
@@ -69,7 +70,8 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
   const scroll = useRef<HTMLDivElement>(null)
   const actions = remoteActions(client, git.run, syncState(refs))
   const requests = useGraphRequests(worktree, workbench.batch.moved)
-  const states = useMemo(() => refStates(refs, requests), [refs, requests])
+  const sessions = useBranchSessions(worktree)
+  const states = useMemo(() => refStates(refs, requests, sessions), [refs, requests, sessions])
   const busy = !!git.running
 
   const loadDetail = (changeset: Changeset) => {
