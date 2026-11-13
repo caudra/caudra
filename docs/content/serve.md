@@ -418,6 +418,8 @@ On Linux and macOS, the notice for an unshared public session held by a TUI offe
 
 The TUI also keeps the session while its workbench has unsaved edits, and while it transfers files to or from a sandbox or changes its workspace, including when one of these starts while it saves the session. **Move to server** waits for these to end, and **Move to server now** is refused with the reason. The TUI has 10 seconds to let go. When it does not, for example because its turn runs longer or the process is stopped, the banner says that the TUI kept the session, and the session stays open in the TUI. A program other than the TUI, such as `caudra acp` or a headless run, cannot be asked, and the banner says to quit it there. On other platforms, such as Windows, the banner offers no move to the server, so quit the session in the TUI and press **Open here**. When two browsers move the same session at once, one opens it and the other says that another take-over is under way.
 
+In a linked TUI, `/move-to-server` moves the current tab's session as **Move to server** does, and `/move-to-server now` as **Move to server now** does, without asking first. Once the server holds the session, the TUI opens it again in a [remote tab](#attach-a-tui-to-a-session). When the move fails, the tab stays and flashes `The session stays here` with the reason. The command needs this TUI linked to the server of its state directory, and a remote tab refuses it.
+
 ## Projects and worktrees
 
 The server lists a project for every directory a saved session works in, every directory a session open in the server works in, and every directory you add. Starting or opening a session in a directory no listed project holds loads the list again, so a new session's files are available before its first prompt. A git repository is one project, named after its main checkout, wherever in it a session works. Its linked worktrees are listed under it, the main checkout first, each with its branch and the sessions that work in it. A bare repository is a project named after its own directory, with linked worktrees only. A submodule is the main checkout of a repository of its own, so its linked worktrees are listed under it. A directory outside git is a project of its own with no worktrees. Added projects stay listed after the server restarts, until you remove them. A worktree created or removed elsewhere, by `/worktree` or by git, shows up the next time the list loads.
@@ -708,7 +710,7 @@ caudra serve pair --node
 
 It asks the running server for an invitation and prints a `caudra link` command for each interface that `caudra serve pair` lists, in the same order, with loopback last for a process on the server's machine. It prints no QR code and asks nothing. Run one of the commands where the other process runs. The invitation pairs one node, once, within 5 minutes. Its secret is the part of the URL after `#`, which the node does not send to the server. Your shell's history may keep the command, as the line under the commands warns. Run `caudra serve pair --node` again for the next node. When no server runs, it says so and exits with code 1.
 
-**Nodes** in the **Settings** menu of the web UI's sidebar lists every paired node. Each machine has one card with its label and link state. Each linked instance shows its process kind, PID, Caudra version, session count, and its own policy: roots, paused control, new-session permission, permission cap, and services. A version that differs from the server's is marked. The card also counts the machine's sessions and offline sessions. **Rename** changes the label, and **Revoke** revokes the node after you confirm. A node on this machine, or one already revoked, has neither. When the server links nothing, the sheet shows why, with the same reason the API gives.
+**Nodes** in the **Settings** menu of the web UI's sidebar lists every paired node. Each machine has one card with its label and link state. Each linked instance shows its process kind, PID, Caudra version, session count, and its own policy: roots, paused control, new-session permission, permission cap, and services. A version that differs from the server's is marked. The card also counts the machine's sessions and offline sessions. **Rename** changes the label, and **Revoke** revokes the node after you confirm. **Its TUI can open sessions through this server** gives the node's TUI the grant to [attach to sessions](#attach-a-tui-to-a-session), or takes it away. A node on this machine, or one already revoked, has none of these. When the server links nothing, the sheet shows why, with the same reason the API gives.
 
 **Pair a node** at the bottom of the sheet opens a dialog that mints a new invitation each time. It lists the interfaces as **Pair a device** does, and remembers the same choice. For the chosen interface, it shows the `caudra link` command with a **Copy** button and a QR code of the invitation's URL. A countdown shows how long the invitation has left. Once it expires, the commands go away and **New invitation** mints another.
 
@@ -720,7 +722,7 @@ If the server cannot open its key or its list of paired nodes as it starts, it s
 
 The server sends a request for a node over its link. It first drops the browser's `Authorization`, `Cookie`, and `Proxy-Authorization` headers and every header whose name starts with `caudra-`. It then tells the node who sent the request: the label of the signed-in browser, or `command line` for the secret. The node checks its own tickets, so a chat or terminal ticket must come from the node that serves the socket.
 
-`caudra serve nodes list` prints each node's id, its label, whether it is linked, and how many sessions it has. `caudra serve nodes revoke <id>` revokes one. The server saves the revocation before it answers, closes every link and socket of that node, and refuses its key from then on, a new invitation included. When it cannot save the revocation, it refuses the node until a save succeeds. Any signed-in browser can mint invitations and revoke nodes through the API, as the secret can.
+`caudra serve nodes list` prints each node's id, its label, whether it is linked, and how many sessions it has, and adds `TUI allowed` for a node with the TUI grant. `caudra serve nodes tui <id> on` gives a node's TUI the grant to [attach to sessions](#attach-a-tui-to-a-session) through the server, and `off` takes it away. `caudra serve nodes revoke <id>` revokes one. The server saves the revocation before it answers, closes every link and socket of that node, and refuses its key from then on, a new invitation included. When it cannot save the revocation, it refuses the node until a save succeeds. Any signed-in browser can mint invitations and revoke nodes through the API, as the secret can.
 
 When a node's link ends, its sessions stay in the sidebar as offline, since they may still run there, and its chat sockets close with code `4001`. Revoking a node closes them with `4003`, and a link protocol version that does not match closes them with `4006`. The server's own sessions keep running.
 
@@ -774,6 +776,35 @@ Off, pause, and tab privacy survive `/reload` in memory, but are not saved acros
 A private tab is absent from session lists, search, status, and **Move to server**, including on a server that shares its state directory. Requests for it answer as if it did not exist. `/link public` restores access. Privacy lasts only while the TUI holds the tab open. After the tab closes or the TUI exits, it is a normal saved session again. If Caudra cannot publish the privacy change to its state directory, it refuses the command.
 
 A different state directory, including another `XDG_STATE_HOME`, user, or Caudra namespace, has its own node identity and paired hubs. It does not link to this directory's local server automatically. Each TUI dials its hubs directly and opens no inbound port for linking.
+
+### Attach a TUI to a session
+
+A linked TUI can open, in a remote tab, a session that another process runs. The session keeps running where it is, in `caudra serve` or in a TUI on this machine or on a paired node, and that process saves it. The remote tab reads and steers the session as the host's own tab does. Its queue panel shows the host's queue and edits it as the host's tab does. An edit shows at once. If the host refuses it, for example because the prompt was already sent, the panel shows the host's queue again and flashes the same message the host's tab shows.
+
+```bash
+caudra --attach <node>/<session>
+```
+
+| Command | Effect |
+|---|---|
+| `/attach <node>/<session>` | Open the session in a remote tab and focus it. When a tab shows it already, focus that tab |
+| `/detach` | Close this remote tab. The session keeps running on its host |
+| `/move-to-server` | Move this tab's session to the server once its turn ends, then open it again in a remote tab. See [Move a session to the server](#take-over-a-session) |
+| `/move-to-server now` | The same, but stop the turn at once |
+
+`<node>` is the id of the node that runs the session, as `caudra serve nodes list` prints it. For the server's own sessions, and for a TUI that shares the server's state directory, it is the server's id, the first field that `caudra link list` prints. `<session>` is the session's id. `caudra --attach` opens a remote tab for each address and can be repeated. Attaching needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features) and a link to a hub that reaches the session. A private tab cannot be attached.
+
+A TUI that shares the server's state directory can attach at once. A TUI on a paired node needs the node's TUI grant, and pairing never gives it. Run `caudra serve nodes tui <id> on` on the server, or check **Its TUI can open sessions through this server** on the node's card in **Nodes**. `caudra serve nodes tui <id> off`, or clearing the box, takes the grant away. The server then refuses the node's next remote tab, and tabs already open stay open. [Revoke](#linked-processes-experimental) the node to close them.
+
+A remote tab refuses what only the session's host can do, such as `/new`, `/cd`, and `/move-to-server`, and flashes `Only the node that runs this tab's session can do that`. `/detach` in a local tab, or in the only tab, is refused too. Closing the tab, or exiting the TUI, leaves the session running on its host. `/reload` opens the remote tabs again. Any other restart, such as an update, reopens your local tabs only, so attach remote sessions again with `/attach`.
+
+If the connection to a session's host drops, its remote tab opens the session again in the same place and keeps what you were typing. If the host refuses, the tab says why. Run `/attach` with the same address to try again.
+
+A fork in a remote tab asks the host to fork the session. A TUI host opens the fork in a new tab beside its own, and `caudra serve` runs the fork itself. The fork then opens in a new remote tab here, with the draft the fork hands back in the composer and any warning flashed. `caudra acp` and `caudra node` refuse, because they have no front end to open the fork in, and the tab says why.
+
+A remote session runs only its host's Lua, never yours. Its tools are the ones the host's plugins register, and a click in a plugin's live buffer runs the host's handler. A host that runs no Lua refuses the click.
+
+When a TUI or `caudra node` runs the session, its `[link] max_permission_mode`, `auto` by default, caps a remote tab. While the session runs above the cap, as in a TUI started with `--yolo`, the host refuses the tab and each request it sends. The attaching TUI's `--yolo` never raises the cap. With the cap at `ask`, the host also refuses what would run code there: an answer that saves a permission rule for the project or for every project, starting, resuming, or trusting a workflow, arming or trusting an automation, and engaging autopilot. Answers for once or for the session still work.
 
 ### Nodes in the web UI
 
