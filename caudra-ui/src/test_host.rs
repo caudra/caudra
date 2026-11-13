@@ -113,6 +113,7 @@ const DRAFT: &str = "R-6SAVE: only the tab that opened the session saves its cli
     its host keeps the record however empty";
 #[cfg(unix)]
 const RESTORED: &[&str] = &[
+    "app::tests::background_runtime::a_background_completion_during_a_transition_is_delivered_once",
     "agent::tests::a_continue_resumes_the_cut_off_turn_in_its_route",
     "agent::tests::a_live_respawn_keeps_each_held_prompt_once_under_its_id",
     "agent::tests::a_plan_the_tab_handed_off_stays_out_of_its_next_run",

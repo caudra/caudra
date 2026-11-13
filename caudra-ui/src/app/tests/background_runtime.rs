@@ -83,9 +83,10 @@ use crate::repaint::{
     Dirty,
     expect::{OWED, QUIET},
 };
-use crate::test_host::{Tab, app_session, attaching, lease, opener_hosted};
+use crate::test_host::{Tab, app_session, attaching, lease, opener_hosted, runtime_queue};
 
 const NO_HISTORY_HERE: &str = "a test reaches the subagent history of whoever runs its session";
+const BACKGROUND_UNCLAIMED: &str = "the background tasks left the session no result to deliver";
 const PARENT: &str = "Implement the change and launch the independent audit.";
 const CHILD: &str = "Audit the implementation independently.";
 const TASK: &str = "background-audit";
@@ -472,7 +473,7 @@ impl Fixture {
     /// Ends the run `request` belongs to with a final answer, and reads its events until the
     /// session let the run go, which it does once it settled what the run delivered.
     async fn respond(&mut self, request: Request) {
-        let finished = self.handles.queue.sender().run_finished().clone();
+        let finished = runtime_queue(&self.handles).sender().run_finished().clone();
         // Every run before this one has finished, so a finish waiting now is never this one's.
         let _ = finished.try_recv();
         request.reply.send(final_response()).unwrap();
@@ -547,6 +548,23 @@ fn enqueue<T: Into<Action>>(app: &App, handles: &AgentHandles, actions: Vec<T>) 
             });
         }
     }
+}
+
+/// Runs what the session's background tasks left for it in a run of its own. A tab in process
+/// claims it and starts the run by hand, as these rows drive its delivery; a joined tab's host
+/// delivers it itself once the tab lets runs nobody prompted go, as the tab's loop does.
+fn deliver_background(app: &mut App, handles: &AgentHandles, background: &BackgroundTasks) {
+    if !app.runtime_in_process {
+        handles.allow_automatic_runs(app);
+        return;
+    }
+    let messages = background.claim_messages().unwrap();
+    assert!(
+        messages.iter().any(|message| message.task_event.is_some()),
+        "{BACKGROUND_UNCLAIMED}"
+    );
+    let actions = app.start_mailbox_run(messages, StartedBy::Background);
+    enqueue(app, handles, actions);
 }
 
 async fn bounded(test: impl Future<Output = ()>) {
@@ -4112,9 +4130,7 @@ fn a_deferred_question_docks_and_its_answer_wakes_the_idle_agent() {
 
         assert!(!app.question_form.is_open());
         background.notified().await;
-        let messages = background.claim_messages().unwrap();
-        let actions = app.start_mailbox_run(messages, StartedBy::Background);
-        enqueue(&app, &handles, actions);
+        deliver_background(&mut app, &handles, &background);
         let request = requests.recv_async().await.unwrap();
         assert!(
             request.messages.iter().any(|message| {
@@ -4986,6 +5002,8 @@ fn parked_parent_keeps_next_until_background_result_is_processed(guide: bool, pl
         let mut fixture = Fixture::after_final().await;
         let background = fixture.runtime_tasks();
         assert!(fixture.app.waiting_for_background());
+        // The tab's loop holds its queued turns while the session's work settles.
+        fixture.handles.allow_next_turn(false);
         let prompt = |text: &str| QueuedMessage {
             text: text.into(),
             images: Vec::new(),
@@ -5030,12 +5048,7 @@ fn parked_parent_keeps_next_until_background_result_is_processed(guide: bool, pl
         }
         fixture.child.reply.send(final_response()).unwrap();
         background.notified().await;
-        let messages = background.claim_messages().unwrap();
-        assert!(!messages.is_empty());
-        let actions = fixture
-            .app
-            .start_mailbox_run(messages, StartedBy::Background);
-        enqueue(&fixture.app, &fixture.handles, actions);
+        deliver_background(&mut fixture.app, &fixture.handles, &background);
         let request = fixture.requests.recv_async().await.unwrap();
         assert!(executes_in(&fixture.app, &fixture.handles, false).await);
         assert!(
@@ -5145,12 +5158,7 @@ fn real_report_after_final_resumes_only_an_armed_parent(stopped: bool) {
             assert!(background.claim_messages().unwrap().is_empty());
             assert!(!background.has_pending());
         } else {
-            let messages = background.claim_messages().unwrap();
-            assert!(messages.iter().any(|message| message.task_event.is_some()));
-            let actions = fixture
-                .app
-                .start_mailbox_run(messages, StartedBy::Background);
-            enqueue(&fixture.app, &fixture.handles, actions);
+            deliver_background(&mut fixture.app, &fixture.handles, &background);
             let request = fixture.requests.recv_async().await.unwrap();
             assert!(
                 request
@@ -5654,12 +5662,7 @@ fn mode_selection_preserves_owned_children_and_result_delivery() {
         assert!(reserve_background_transition(&background).is_err());
         fixture.child.reply.send(final_response()).unwrap();
         background.notified().await;
-        let messages = background.claim_messages().unwrap();
-        assert!(!messages.is_empty());
-        let actions = fixture
-            .app
-            .start_mailbox_run(messages, StartedBy::Background);
-        enqueue(&fixture.app, &fixture.handles, actions);
+        deliver_background(&mut fixture.app, &fixture.handles, &background);
         let request = fixture.requests.recv_async().await.unwrap();
         assert!(!fixture.handles.execution_mode.load().is_planning());
         request.reply.send(final_response()).unwrap();
