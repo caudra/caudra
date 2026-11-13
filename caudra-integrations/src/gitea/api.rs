@@ -11,6 +11,7 @@ use super::TOKEN_FIELD;
 use super::wire::{User, VersionReply};
 use crate::IntegrationError;
 use crate::connection::{Connection, Secret};
+use crate::media::MediaCredential;
 use crate::model::RepoRef;
 use crate::transport::{AUTHORIZATION_HEADER, ApiBase, Method, Request, Response};
 
@@ -20,7 +21,7 @@ const JSON_ACCEPT: &str = "application/json";
 const RAW_ACCEPT: &str = "*/*";
 const TOKEN_SCHEME: &str = "token";
 pub(super) const REPOS: &str = "repos";
-const USER: &str = "user";
+pub(super) const USER: &str = "user";
 const VERSION: &str = "version";
 const MESSAGE_FIELD: &str = "message";
 const TOTAL_COUNT_HEADER: &str = "x-total-count";
@@ -47,6 +48,10 @@ const OUTSIDE: &str = "The request leaves the connection's API";
 const NOT_OWNER_AND_NAME: &str = "Repo must be an owner and a name such as owner/name";
 const INVALID_PATH: &str = "Path must name a file inside the repository";
 const INVALID_CURSOR: &str = "The cursor is not one this list gave";
+
+/// A write that carries nothing.
+#[derive(Serialize)]
+pub(super) struct Empty {}
 
 /// What a raw file read answered.
 pub(super) enum Raw {
@@ -154,6 +159,14 @@ impl<'a> Api<'a> {
         decode(&self.send(request)?.body)
     }
 
+    /// A read that skips kept answers and answers whatever status came
+    /// back, for a read that tells some answers apart itself.
+    pub(super) fn get_answer(&self, segments: &[&str]) -> Result<Response, IntegrationError> {
+        let mut request = Request::get(self.url(segments, &[]), JSON_ACCEPT);
+        request.cacheable = false;
+        self.exchange(request)
+    }
+
     /// Page `page` of a list, `size` items long at most.
     pub(super) fn page<T: DeserializeOwned>(
         &self,
@@ -233,8 +246,42 @@ impl<'a> Api<'a> {
         segments: &[&str],
         body: &impl Serialize,
     ) -> Result<Response, IntegrationError> {
-        let request = Request::json(method, self.url(segments, &[]), JSON_ACCEPT, body)?;
+        self.write_with(method, segments, &[], body)
+    }
+
+    /// [`Api::write`] to a path with a query.
+    pub(super) fn write_with(
+        &self,
+        method: Method,
+        segments: &[&str],
+        query: &[(&str, &str)],
+        body: &impl Serialize,
+    ) -> Result<Response, IntegrationError> {
+        let request = Request::json(method, self.url(segments, query), JSON_ACCEPT, body)?;
         self.exchange(request)
+    }
+
+    /// A write whose answer only has to be a success.
+    pub(super) fn send_ok(
+        &self,
+        method: Method,
+        segments: &[&str],
+        body: &impl Serialize,
+    ) -> Result<(), IntegrationError> {
+        let response = self.write(method, segments, body)?;
+        if response.is_success() {
+            Ok(())
+        } else {
+            Err(self.refusal(&response))
+        }
+    }
+
+    /// The token as a media request on the connection's host carries it.
+    pub(super) fn media_credential(&self) -> MediaCredential {
+        MediaCredential {
+            header: AUTHORIZATION_HEADER,
+            value: self.credential.clone(),
+        }
     }
 
     /// A write to a route only some versions have: a 404 or 405 says this
@@ -277,7 +324,7 @@ impl<'a> Api<'a> {
         }
     }
 
-    fn url(&self, segments: &[&str], query: &[(&str, &str)]) -> Url {
+    pub(super) fn url(&self, segments: &[&str], query: &[(&str, &str)]) -> Url {
         self.rest.url(segments.iter().copied(), query)
     }
 

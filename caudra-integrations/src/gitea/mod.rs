@@ -3,6 +3,9 @@
 //! differences apart, and the server's version decides which routes exist.
 
 mod api;
+mod branches;
+mod collaboration;
+mod discovery;
 mod issues;
 mod pulls;
 mod review;
@@ -13,14 +16,20 @@ mod version;
 mod wire;
 
 use crate::IntegrationError;
-use crate::change_requests::{ChangeRequestReview, ChangeRequests};
+use crate::change_requests::{
+    ChangeRequestBranches, ChangeRequestEditing, ChangeRequestReview, ChangeRequestTriage,
+    ChangeRequests,
+};
 use crate::connection::{Connection, CredentialSource, RequestPolicy};
 use crate::integration::{
     Autolink, AutolinkForm, Capabilities, CredentialField, Descriptor, Integration, ReferenceSigil,
     TemplateLocations, ViewedFilesMode,
 };
 use crate::issues::IssueTracker;
+use crate::media::Media;
 use crate::model::{Account, MergeMethod, ReferenceKind, UpdateMethod};
+use crate::references::References;
+use crate::repositories::Repositories;
 use api::Api;
 
 const TOKEN_FIELD: &str = "token";
@@ -223,6 +232,30 @@ impl Integration for Forge {
     }
 
     fn issues(&self) -> Option<&dyn IssueTracker> {
+        Some(self)
+    }
+
+    fn editing(&self) -> Option<&dyn ChangeRequestEditing> {
+        Some(self)
+    }
+
+    fn triage(&self) -> Option<&dyn ChangeRequestTriage> {
+        Some(self)
+    }
+
+    fn branches(&self) -> Option<&dyn ChangeRequestBranches> {
+        Some(self)
+    }
+
+    fn references(&self) -> Option<&dyn References> {
+        Some(self)
+    }
+
+    fn repositories(&self) -> Option<&dyn Repositories> {
+        Some(self)
+    }
+
+    fn media(&self) -> Option<&dyn Media> {
         Some(self)
     }
 }

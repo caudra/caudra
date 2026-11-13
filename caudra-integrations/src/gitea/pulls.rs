@@ -5,21 +5,22 @@ use std::collections::HashMap;
 use sha2::{Digest, Sha256};
 
 use super::api::{Api, MAX_PAGES, PAGE_SIZE, Raw, cursor_page, path_segments, repo_path};
+use super::collaboration::{REACTIONS, owner, reactions_at, with_reactions};
 use super::wire::{
     APPROVED, COMMENT, ChangedFileReply, CombinedStatus, CommitStatus, Compare, IssueComment,
-    PullRequest, PullReview, REQUEST_CHANGES, REQUEST_REVIEW, RepoReply, ReviewComment, User,
-    WorkflowRuns, checks_summary,
+    PullRequest, PullReview, REQUEST_CHANGES, REQUEST_REVIEW, RepoReply, ReviewComment,
+    TimelineEvent, User, WorkflowRun, WorkflowRuns, checks_summary, team_participant,
 };
 use super::{Flavor, Forge, search, version};
 use crate::IntegrationError;
 use crate::change_requests::ChangeRequests;
 use crate::connection::Connection;
 use crate::model::{
-    ChangeRequest, ChangeRequestDetail, ChangeRequestRef, ChangeStats, ChangedFile, ChangedFiles,
-    Check, CheckConclusion, CheckStatus, CheckoutSource, CloneUrls, FileRevisions, FileStatus,
-    ListQuery, MergeMethod, Mergeable, Page, Participant, Permissions, RepoRef, Repository, Review,
-    ReviewDecision, ReviewVerdict, Reviewer, ReviewerOutcome, SearchQuery, SearchResult, Side,
-    StateFilter, Thread, Viewer,
+    AutoMerge, ChangeRequest, ChangeRequestDetail, ChangeRequestRef, ChangeStats, ChangedFile,
+    ChangedFiles, Check, CheckConclusion, CheckStatus, CheckoutSource, Comment, FileRevisions,
+    FileStatus, ListQuery, MergeMethod, Mergeable, Page, Permissions, Person, RepoRef, Repository,
+    Review, ReviewDecision, ReviewVerdict, Reviewer, ReviewerOutcome, SearchQuery, SearchResult,
+    Side, StateFilter, Thread, Viewer,
 };
 
 pub(super) const PULLS: &str = "pulls";
@@ -39,8 +40,8 @@ const COMPARE: &str = "compare";
 const COMPARE_SEPARATOR: &str = "...";
 const RAW: &str = "raw";
 const REF: &str = "ref";
-const ACTIONS: &str = "actions";
-const RUNS: &str = "runs";
+pub(super) const ACTIONS: &str = "actions";
+pub(super) const RUNS: &str = "runs";
 const HEAD_SHA: &str = "head_sha";
 const EXCLUDE_PULL_REQUESTS: &str = "exclude_pull_requests";
 const TRUE: &str = "true";
@@ -48,8 +49,10 @@ const HEAD_FILTER: &str = "head";
 const DIFF_SUFFIX: &str = ".diff";
 const PULL_REF: &str = "refs/pull";
 const HEAD_REF: &str = "head";
-const TEAM_SEPARATOR: char = '/';
 const RUN_WAITING: &str = "waiting";
+const TIMELINE: &str = "timeline";
+const SCHEDULED_MERGE: &str = "pull_scheduled_merge";
+const CANCELLED_MERGE: &str = "pull_cancel_scheduled_merge";
 const STATUS_PENDING: &str = "pending";
 const STATUS_SUCCESS: &str = "success";
 const STATUS_FAILURE: &str = "failure";
@@ -97,7 +100,7 @@ impl ChangeRequests for Forge {
                 .permissions
                 .as_ref()
                 .is_none_or(|permissions| permissions.writes()),
-            clone_urls: Some(clone_urls(&found)),
+            clone_urls: Some(found.clone_urls()),
             default_branch: found.default_branch,
         })
     }
@@ -156,17 +159,29 @@ impl ChangeRequests for Forge {
         let server = version::server(&api, self.flavor)?;
         let repo = base_repository(&api, &change.repo, &pull)?;
         let number = change.number.to_string();
-        let comments_list = api
+        let mut comments_list: Vec<Comment> = api
             .get::<Vec<IssueComment>>(&repo_path(&change.repo, &[ISSUES, &number, COMMENTS])?, &[])?
             .into_iter()
             .map(|comment| comment.into_comment(Some(&viewer)))
             .collect();
+        with_reactions(
+            &api,
+            &change.repo,
+            comments_list.iter_mut().collect(),
+            &viewer,
+            self.policy.max_in_flight,
+        );
+        let reactions = reactions_at(
+            &api,
+            &repo_path(&change.repo, &[ISSUES, &number, REACTIONS])?,
+            &viewer,
+        );
         let (reviews, _) = api.pages::<PullReview>(
             &repo_path(&change.repo, &[PULLS, &number, REVIEWS])?,
             &[],
             MAX_PAGES,
         )?;
-        let (reviewers, review_decision) = reviewers(&pull, &reviews);
+        let (reviewers, review_decision) = reviewers(&pull, &reviews, owner(&change.repo));
         let checks = combined_status(&api, &change.repo, &pull.head.sha)
             .ok()
             .and_then(|status| checks_summary(&status.state));
@@ -179,6 +194,11 @@ impl ChangeRequests for Forge {
         let is_author = is(pull.user.as_ref(), &viewer);
         let comment = !pull.is_locked || writes;
         let can_update = writes || is_author;
+        let auto_merge = if open {
+            scheduled_merge(&api, change, &repo)
+        } else {
+            None
+        };
         let mut summary = pull.summary();
         summary.checks = checks;
         summary.review_decision = review_decision;
@@ -199,13 +219,16 @@ impl ChangeRequests for Forge {
                 can_triage: writes,
                 can_update_branch: writes && open,
                 can_delete_branch: writes && !open && pull.same_repository(),
-                can_approve_workflows: false,
+                can_approve_workflows: server.approves_runs()
+                    && writes
+                    && open
+                    && !pull.same_repository(),
                 is_author,
             },
-            reactions: Vec::new(),
+            reactions,
             reviewers,
-            auto_merge: None,
-            auto_merge_allowed: false,
+            auto_merge,
+            auto_merge_allowed: writes && open,
             merge_queue: false,
             behind_by,
             merge_methods: Some(merge_methods(&repo)),
@@ -233,7 +256,7 @@ impl ChangeRequests for Forge {
             .map(status_check)
             .collect();
         if version::server(&api, self.flavor)?.approves_runs() {
-            checks.extend(waiting_runs(&api, &change.repo, &pull.head.sha)?);
+            checks.extend(waiting_checks(&api, &change.repo, &pull.head.sha)?);
         }
         Ok(checks)
     }
@@ -262,25 +285,15 @@ impl ChangeRequests for Forge {
         change: &ChangeRequestRef,
         path: &str,
     ) -> Result<FileRevisions, IntegrationError> {
-        path_segments(path)?;
         let api = Api::new(connection)?;
-        let pull = pull(&api, change)?;
-        let (files, _) = changed_files(&api, change)?;
-        let file = files
-            .iter()
-            .find(|file| file.filename == path)
-            .map(|file| changed_file(file, &HashMap::new(), &pull.head.sha))
-            .ok_or_else(|| IntegrationError::NotFound(format!("{path} {NOT_CHANGED}")))?;
-        let base = pull.merge_base.as_deref().unwrap_or(&pull.base.sha);
-        let old_path = file.previous_path.as_deref().unwrap_or(&file.path);
-        let old_side = match file.status {
-            FileStatus::Added => Fetched::Absent,
-            _ => read(&api, &change.repo, old_path, base)?,
+        let file = changed_file_at(&api, change, path)?;
+        let read_side = |side: Side| match file.side(side) {
+            Some((path, commit)) => read(&api, &change.repo, path, commit),
+            None => Ok(Fetched::Absent),
         };
-        let new_side = match file.status {
-            FileStatus::Removed => Fetched::Absent,
-            _ => read(&api, &change.repo, &file.path, &pull.head.sha)?,
-        };
+        let old_side = read_side(Side::Old)?;
+        let new_side = read_side(Side::New)?;
+        let file = file.file;
         let binary = file.binary
             || matches!(old_side, Fetched::Binary(_))
             || matches!(new_side, Fetched::Binary(_));
@@ -368,7 +381,18 @@ impl ChangeRequests for Forge {
             };
             threads.push((key, thread));
         }
-        Ok(threads.into_iter().map(|(_, thread)| thread).collect())
+        let mut threads: Vec<Thread> = threads.into_iter().map(|(_, thread)| thread).collect();
+        with_reactions(
+            &api,
+            &change.repo,
+            threads
+                .iter_mut()
+                .flat_map(|thread| thread.comments.iter_mut())
+                .collect(),
+            &viewer,
+            self.policy.max_in_flight,
+        );
+        Ok(threads)
     }
 
     fn checkout_source(
@@ -400,6 +424,53 @@ impl ChangeRequests for Forge {
     ) -> Result<Vec<ChangeStats>, IntegrationError> {
         search::stats(&Api::new(connection)?, changes, self.policy.max_in_flight)
     }
+}
+
+/// A file a pull request changes, and the commits its sides are read at.
+pub(super) struct ChangedAt {
+    pub file: ChangedFile,
+    base: String,
+    head: String,
+}
+
+impl ChangedAt {
+    /// The path and commit `side` is read at, `None` when the file is
+    /// absent there: the old at the base of the diff under its earlier
+    /// path, the new at the head.
+    pub fn side(&self, side: Side) -> Option<(&str, &str)> {
+        match (side, self.file.status) {
+            (Side::Old, FileStatus::Added) | (Side::New, FileStatus::Removed) => None,
+            (Side::Old, _) => Some((
+                self.file
+                    .previous_path
+                    .as_deref()
+                    .unwrap_or(&self.file.path),
+                &self.base,
+            )),
+            (Side::New, _) => Some((&self.file.path, &self.head)),
+        }
+    }
+}
+
+/// The file at `path` as `change` changes it, refused unless it does.
+pub(super) fn changed_file_at(
+    api: &Api<'_>,
+    change: &ChangeRequestRef,
+    path: &str,
+) -> Result<ChangedAt, IntegrationError> {
+    path_segments(path)?;
+    let pull = pull(api, change)?;
+    let (files, _) = changed_files(api, change)?;
+    let file = files
+        .iter()
+        .find(|file| file.filename == path)
+        .map(|file| changed_file(file, &HashMap::new(), &pull.head.sha))
+        .ok_or_else(|| IntegrationError::NotFound(format!("{path} {NOT_CHANGED}")))?;
+    Ok(ChangedAt {
+        file,
+        base: pull.merge_base.unwrap_or(pull.base.sha),
+        head: pull.head.sha,
+    })
 }
 
 /// One side of a changed file.
@@ -460,13 +531,6 @@ pub(super) fn base_repository(
 
 pub(super) fn is(user: Option<&User>, viewer: &User) -> bool {
     user.is_some_and(|user| user.id == viewer.id)
-}
-
-pub(super) fn clone_urls(repo: &RepoReply) -> CloneUrls {
-    CloneUrls {
-        https: repo.clone_url.clone(),
-        ssh: Some(repo.ssh_url.clone()).filter(|url| !url.is_empty()),
-    }
 }
 
 /// A listing does not say whether checks block a merge, so only a draft and
@@ -546,6 +610,7 @@ pub(super) fn review_of(review: &PullReview) -> Review {
 fn reviewers(
     pull: &PullRequest,
     reviews: &[PullReview],
+    owner: &str,
 ) -> (Vec<Reviewer>, Option<ReviewDecision>) {
     let author = pull.user.as_ref().map(|user| user.id);
     let mut reviewers: Vec<Reviewer> = Vec::new();
@@ -596,16 +661,7 @@ fn reviewers(
             .iter()
             .flatten()
             .map(|team| Reviewer {
-                participant: Participant {
-                    login: match &team.organization {
-                        Some(organization) => {
-                            format!("{}{TEAM_SEPARATOR}{}", organization.name, team.name)
-                        }
-                        None => team.name.clone(),
-                    },
-                    name: None,
-                    team: true,
-                },
+                participant: team_participant(team, owner),
                 outcome: ReviewerOutcome::Requested,
             }),
     );
@@ -667,15 +723,15 @@ fn status_check(status: CommitStatus) -> Check {
     }
 }
 
-/// The head's workflow runs that wait for someone to approve them. Where
-/// the server cannot list runs, there are none.
-fn waiting_runs(api: &Api<'_>, repo: &RepoRef, sha: &str) -> Result<Vec<Check>, IntegrationError> {
-    let found = api.get::<WorkflowRuns>(
-        &repo_path(repo, &[ACTIONS, RUNS])?,
-        &[(HEAD_SHA, sha), (EXCLUDE_PULL_REQUESTS, TRUE)],
-    );
-    let runs = match found {
-        Ok(runs) => runs.workflow_runs,
+/// The head's workflow runs that wait for someone to approve them as
+/// checks. Where the server cannot list runs, there are none.
+fn waiting_checks(
+    api: &Api<'_>,
+    repo: &RepoRef,
+    sha: &str,
+) -> Result<Vec<Check>, IntegrationError> {
+    let runs = match waiting_runs(api, repo, sha) {
+        Ok(runs) => runs,
         Err(error @ (IntegrationError::Unauthorized(_) | IntegrationError::RateLimited { .. })) => {
             return Err(error);
         }
@@ -686,7 +742,6 @@ fn waiting_runs(api: &Api<'_>, repo: &RepoRef, sha: &str) -> Result<Vec<Check>, 
     };
     Ok(runs
         .into_iter()
-        .filter(|run| run.status == RUN_WAITING)
         .map(|run| Check {
             name: if run.display_title.is_empty() {
                 run.path
@@ -701,6 +756,54 @@ fn waiting_runs(api: &Api<'_>, repo: &RepoRef, sha: &str) -> Result<Vec<Check>, 
             summary: None,
         })
         .collect())
+}
+
+/// The workflow runs of commit `sha` that wait for someone to approve them.
+pub(super) fn waiting_runs(
+    api: &Api<'_>,
+    repo: &RepoRef,
+    sha: &str,
+) -> Result<Vec<WorkflowRun>, IntegrationError> {
+    let found = api.get_fresh::<WorkflowRuns>(
+        &repo_path(repo, &[ACTIONS, RUNS])?,
+        &[(HEAD_SHA, sha), (EXCLUDE_PULL_REQUESTS, TRUE)],
+    )?;
+    Ok(found
+        .workflow_runs
+        .into_iter()
+        .filter(|run| run.status == RUN_WAITING && (run.head_sha.is_empty() || run.head_sha == sha))
+        .collect())
+}
+
+/// Whether a merge waits for the head's checks, as the last time someone
+/// scheduled or cancelled one says. The timeline does not say which method
+/// it merges with, so it is the repository's first. Where the timeline
+/// cannot be read, none waits.
+fn scheduled_merge(
+    api: &Api<'_>,
+    change: &ChangeRequestRef,
+    repo: &RepoReply,
+) -> Option<AutoMerge> {
+    let number = change.number.to_string();
+    let events = repo_path(&change.repo, &[ISSUES, &number, TIMELINE])
+        .and_then(|segments| api.pages::<TimelineEvent>(&segments, &[], MAX_PAGES));
+    let (events, _) = match events {
+        Ok(found) => found,
+        Err(error) => {
+            tracing::debug!(%error, "scheduled merge unknown");
+            return None;
+        }
+    };
+    let last = events
+        .into_iter()
+        .rfind(|event| [SCHEDULED_MERGE, CANCELLED_MERGE].contains(&event.kind.as_str()))?;
+    (last.kind == SCHEDULED_MERGE).then(|| AutoMerge {
+        method: merge_methods(repo)
+            .first()
+            .copied()
+            .unwrap_or(MergeMethod::Merge),
+        enabled_by: last.user.map(Person::from),
+    })
 }
 
 fn changed_files(

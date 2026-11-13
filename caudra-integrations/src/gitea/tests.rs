@@ -2,25 +2,40 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use test_case::test_case;
+use url::Url;
 
+use super::branches::{
+    HEAD_MOVED as BRANCH_HEAD_MOVED, NO_RUN_APPROVALS, OTHER_REPOSITORY, PROTECTED_BRANCH,
+    STILL_OPEN,
+};
+use super::collaboration::{NOT_A_LABEL, NOT_ON_PULL_REQUEST, NOT_OWN, REACTION_NOT_ALLOWED};
+use super::discovery::{NOT_MEDIA, resolve};
 use super::issues::INVALID_KEY;
 use super::review::{
     CANNOT_MERGE, METHOD_REFUSED, NO_REPLIES, NO_RESOLVING, ONE_LINE_ONLY, RANGES_NEED_FORGEJO_16,
 };
 use super::version::{NOT_A_FORGE, Server, Version};
 use super::{CODEBERG, FORGEJO, Flavor, Forge, GITEA};
-use crate::change_requests::{ChangeRequestReview, ChangeRequests};
+use crate::change_requests::{
+    ChangeRequestBranches, ChangeRequestEditing, ChangeRequestReview, ChangeRequestTriage,
+    ChangeRequests,
+};
 use crate::connection::{Connection, RequestPolicy};
 use crate::integration::{Descriptor, Integration};
 use crate::issues::IssueTracker;
+use crate::media::Media;
 use crate::model::{
-    ChangeRequestRef, ChangeRequestState, CheckConclusion, CheckStatus, ChecksSummary,
-    DraftComment, FileStatus, Involvement, ListQuery, MergeMethod, MergeSubmission, Mergeable,
-    NewChangeRequest, RepoRef, ReviewDecision, ReviewState, ReviewSubmission, ReviewVerdict,
-    ReviewerOutcome, SearchQuery, SearchState, Side, StateFilter, TargetState,
+    AutoMergeChange, BranchUpdate, ChangeRequestEdit, ChangeRequestRef, ChangeRequestState,
+    CheckConclusion, CheckStatus, ChecksSummary, DraftComment, FileStatus, Involvement,
+    LabelChange, ListQuery, MergeMethod, MergeSubmission, Mergeable, NewChangeRequest,
+    NewRepository, OwnerKind, Reaction, ReactionChange, ReferenceKind, ReferenceState, RepoRef,
+    ReviewDecision, ReviewState, ReviewSubmission, ReviewVerdict, ReviewerChange, ReviewerOutcome,
+    ReviewerTarget, SearchQuery, SearchState, Side, StateFilter, TargetState, UpdateMethod,
 };
+use crate::references::References;
+use crate::repositories::Repositories;
 use crate::testing::{Fake, TOKEN, connection};
-use crate::transport::Method;
+use crate::transport::{Method, StreamResponse};
 use crate::{IntegrationError, Reason};
 
 const HOST: &str = "forge.example.test";
@@ -53,6 +68,8 @@ const CONFLICT: u16 = 409;
 const HEAD_OUT_OF_DATE: &str = "head out of date";
 const LINK: &str = "link";
 const TOTAL_COUNT: &str = "x-total-count";
+const CONTENT_TYPE: &str = "content-type";
+const PNG: &[u8] = b"\x89PNG bytes";
 
 fn api(host: &str) -> String {
     format!("https://{host}/api/v1")
@@ -1339,4 +1356,1062 @@ fn stats_come_from_each_pull_request() {
         ),
         (Some(3), Some(1), Some(2))
     );
+}
+
+fn pull_comment(id: u64, author: Value, number: u64) -> Value {
+    json!({
+        "id": id, "user": author, "body": "Hi", "created_at": WHEN, "updated_at": WHEN,
+        "html_url": format!("https://{HOST}/{REPO}/pulls/{number}#issuecomment-{id}"),
+        "issue_url": "", "pull_request_url": format!("https://{HOST}/{REPO}/pulls/{number}"),
+    })
+}
+
+/// A server at `host` whose viewer is `VIEWER` and whose comment 30 is on
+/// pull request `on`, written by `author`.
+fn comment_fixture(host: &str, author: Value, on: u64) -> (Arc<Fake>, Connection) {
+    let (fake, connection) = setup(host);
+    fake.json(&format!("{}/user", api(host)), &user(VIEWER_ID, VIEWER));
+    fake.json(
+        &format!("{}/issues/comments/30", repo_api(host)),
+        &pull_comment(30, author, on),
+    );
+    fake.json(
+        &format!("{}/settings/ui", api(host)),
+        &json!({ "allowed_reactions": ["+1", "-1", "heart"] }),
+    );
+    (fake, connection)
+}
+
+#[test_case(Flavor::Gitea, TITLE, json!({ "title": "New title", "body": BODY }); "gitea")]
+#[test_case(Flavor::Forgejo, DRAFT_TITLE, json!({ "title": "WIP: New title", "body": BODY }); "forgejo_keeps_the_draft_prefix")]
+fn an_edit_patches_the_pull_request(flavor: Flavor, title: &str, body: Value) {
+    let (fake, connection) = setup(HOST);
+    fake.json(
+        &pull_api(HOST),
+        &pull_request(title, user(VIEWER_ID, VIEWER)),
+    );
+
+    forge(flavor)
+        .edit(
+            &connection,
+            &change(),
+            &ChangeRequestEdit {
+                title: Some("New title".to_owned()),
+                body: Some(BODY.to_owned()),
+            },
+        )
+        .unwrap();
+
+    assert_eq!(sent_to(&fake, Method::Patch, &pull_api(HOST)), [body]);
+}
+
+#[test_case(Flavor::Gitea; "gitea")]
+#[test_case(Flavor::Forgejo; "forgejo")]
+fn an_own_comment_is_edited_and_deleted_through_the_comment_routes(flavor: Flavor) {
+    let (fake, connection) = comment_fixture(HOST, user(VIEWER_ID, VIEWER), NUMBER);
+    let url = format!("{}/issues/comments/30", repo_api(HOST));
+    let mut edited = pull_comment(30, user(VIEWER_ID, VIEWER), NUMBER);
+    edited["body"] = json!(BODY);
+    fake.method_reply(Method::Patch, &url, OK, &edited);
+    fake.method_reply(Method::Delete, &url, 204, &Value::Null);
+    let integration = forge(flavor);
+
+    let comment = integration
+        .edit_comment(&connection, &change(), "30", BODY)
+        .unwrap();
+    integration
+        .delete_comment(&connection, &change(), "30")
+        .unwrap();
+
+    assert_eq!((comment.body.as_str(), comment.can_edit), (BODY, true));
+    assert_eq!(
+        writes(&fake),
+        [(Method::Patch, url.clone()), (Method::Delete, url.clone())]
+    );
+    assert_eq!(
+        sent_to(&fake, Method::Patch, &url),
+        [json!({ "body": BODY })]
+    );
+}
+
+#[test_case(user(OTHER_ID, OTHER), NUMBER, IntegrationError::Forbidden(NOT_OWN.to_owned()); "another_authors")]
+#[test_case(user(VIEWER_ID, VIEWER), 8, IntegrationError::NotFound(format!("30 {NOT_ON_PULL_REQUEST}")); "on_another_pull_request")]
+fn a_comment_that_may_not_be_changed_sends_nothing(
+    author: Value,
+    on: u64,
+    refusal: IntegrationError,
+) {
+    let (fake, connection) = comment_fixture(HOST, author, on);
+    let integration = forge(Flavor::Forgejo);
+
+    let edited = integration.edit_comment(&connection, &change(), "30", BODY);
+    let deleted = integration.delete_comment(&connection, &change(), "30");
+
+    assert_eq!(edited.unwrap_err(), refusal);
+    assert_eq!(deleted.unwrap_err(), refusal);
+    assert!(writes(&fake).is_empty());
+}
+
+#[test_case("react-description.example.test", None, Reaction::ThumbsUp, true, Method::Post, "issues/7/reactions", "+1"; "description")]
+#[test_case("react-comment.example.test", Some("30"), Reaction::Heart, false, Method::Delete, "issues/comments/30/reactions", "heart"; "comment")]
+fn a_reaction_names_the_servers_content(
+    host: &str,
+    subject: Option<&str>,
+    reaction: Reaction,
+    on: bool,
+    method: Method,
+    path: &str,
+    content: &str,
+) {
+    let (fake, connection) = comment_fixture(host, user(OTHER_ID, OTHER), NUMBER);
+    let url = format!("{}/{path}", repo_api(host));
+    fake.method_reply(method, &url, OK, &Value::Null);
+
+    forge(Flavor::Gitea)
+        .react(
+            &connection,
+            &change(),
+            &ReactionChange {
+                subject: subject.map(str::to_owned),
+                reaction,
+                on,
+            },
+        )
+        .unwrap();
+
+    assert_eq!(
+        sent_to(&fake, method, &url),
+        [json!({ "content": content })]
+    );
+}
+
+#[test]
+fn a_reaction_the_server_does_not_allow_sends_nothing() {
+    let host = "react-refused.example.test";
+    let (fake, connection) = comment_fixture(host, user(OTHER_ID, OTHER), NUMBER);
+
+    let refused = forge(Flavor::Forgejo).react(
+        &connection,
+        &change(),
+        &ReactionChange {
+            subject: None,
+            reaction: Reaction::Rocket,
+            on: true,
+        },
+    );
+
+    assert_eq!(
+        refused,
+        Err(IntegrationError::Unsupported(
+            REACTION_NOT_ALLOWED.to_owned()
+        ))
+    );
+    assert!(writes(&fake).is_empty());
+}
+
+#[test]
+fn the_detail_reads_reactions_and_a_scheduled_merge() {
+    let host = "detail-reactions.example.test";
+    let (fake, connection) = serving(host, NEWEST_GITEA);
+    let mut pull = pull_request(TITLE, user(AUTHOR_ID, AUTHOR));
+    pull["head"]["repo"]["full_name"] = json!("mona/hello");
+    fake.json(&pull_api(host), &pull);
+    fake.json(&format!("{}/user", api(host)), &user(VIEWER_ID, VIEWER));
+    fake.json(
+        &format!("{}/issues/{NUMBER}/comments", repo_api(host)),
+        &json!([pull_comment(30, user(OTHER_ID, OTHER), NUMBER)]),
+    );
+    fake.json(
+        &format!("{}/reviews?limit=50&page=1", pull_api(host)),
+        &json!([]),
+    );
+    fake.json(
+        &format!("{}/issues/{NUMBER}/reactions?limit=50", repo_api(host)),
+        &json!([
+            { "user": user(VIEWER_ID, VIEWER), "content": "+1" },
+            { "user": user(OTHER_ID, OTHER), "content": "+1" },
+            { "user": user(OTHER_ID, OTHER), "content": "unicorn" },
+        ]),
+    );
+    fake.reply(
+        &format!("{}/issues/comments/30/reactions?limit=50", repo_api(host)),
+        OK,
+        &[],
+        b"null".to_vec(),
+    );
+    fake.json(
+        &format!(
+            "{}/issues/{NUMBER}/timeline?limit=50&page=1",
+            repo_api(host)
+        ),
+        &json!([
+            { "type": "pull_scheduled_merge", "user": user(OTHER_ID, OTHER) },
+            { "type": "pull_cancel_scheduled_merge", "user": user(OTHER_ID, OTHER) },
+            { "type": "comment", "user": user(OTHER_ID, OTHER) },
+            { "type": "pull_scheduled_merge", "user": user(VIEWER_ID, VIEWER) },
+        ]),
+    );
+
+    let detail = forge(Flavor::Gitea).get(&connection, &change()).unwrap();
+
+    let reactions: Vec<_> = detail
+        .reactions
+        .iter()
+        .map(|group| (group.reaction, group.count, group.viewer_reacted))
+        .collect();
+    assert_eq!(reactions, [(Reaction::ThumbsUp, 2, true)]);
+    assert!(detail.comments_list[0].reactions.is_empty());
+    let auto_merge = detail.auto_merge.unwrap();
+    assert_eq!(auto_merge.method, MergeMethod::Squash);
+    assert_eq!(auto_merge.enabled_by.unwrap().login, VIEWER);
+    assert!(detail.auto_merge_allowed && detail.viewer.can_approve_workflows);
+}
+
+#[test]
+fn a_cancelled_scheduled_merge_is_not_armed() {
+    let host = "detail-cancelled.example.test";
+    let (fake, connection) = serving(host, FORGEJO_ANSWER);
+    fake.json(
+        &pull_api(host),
+        &pull_request(TITLE, user(AUTHOR_ID, AUTHOR)),
+    );
+    fake.json(&format!("{}/user", api(host)), &user(VIEWER_ID, VIEWER));
+    fake.json(
+        &format!("{}/issues/{NUMBER}/comments", repo_api(host)),
+        &json!([]),
+    );
+    fake.json(
+        &format!("{}/reviews?limit=50&page=1", pull_api(host)),
+        &json!([]),
+    );
+    fake.json(
+        &format!(
+            "{}/issues/{NUMBER}/timeline?limit=50&page=1",
+            repo_api(host)
+        ),
+        &json!([
+            { "type": "pull_scheduled_merge", "user": user(VIEWER_ID, VIEWER) },
+            { "type": "pull_cancel_scheduled_merge", "user": user(VIEWER_ID, VIEWER) },
+        ]),
+    );
+
+    let detail = forge(Flavor::Forgejo).get(&connection, &change()).unwrap();
+
+    assert_eq!(detail.auto_merge, None);
+    assert!(!detail.viewer.can_approve_workflows);
+}
+
+#[test]
+fn reviewer_candidates_put_those_asked_first_and_name_teams_by_organization() {
+    let (fake, connection) = setup(HOST);
+    let mut pull = pull_request(TITLE, user(AUTHOR_ID, AUTHOR));
+    pull["requested_reviewers_teams"] =
+        json!([{ "name": "core", "organization": { "name": "octo" } }]);
+    fake.json(&pull_api(HOST), &pull);
+    fake.json(
+        &format!("{}/reviewers", repo_api(HOST)),
+        &json!([
+            user(AUTHOR_ID, AUTHOR),
+            user(OTHER_ID, OTHER),
+            user(3, "hubot")
+        ]),
+    );
+    fake.json(
+        &format!("{}/orgs/octo/teams?limit=50", api(HOST)),
+        &json!([{ "name": "core", "organization": null }, { "name": "docs", "organization": null }]),
+    );
+
+    let candidates = forge(Flavor::Forgejo)
+        .reviewer_candidates(&connection, &change(), "")
+        .unwrap();
+    let mona = forge(Flavor::Forgejo)
+        .reviewer_candidates(&connection, &change(), "MON")
+        .unwrap();
+
+    let logins: Vec<(&str, bool)> = candidates
+        .items
+        .iter()
+        .map(|participant| (participant.login.as_str(), participant.team))
+        .collect();
+    assert_eq!(
+        logins,
+        [
+            ("hubot", false),
+            (OTHER, false),
+            ("octo/core", true),
+            ("octo/docs", true)
+        ]
+    );
+    assert_eq!(mona.items.len(), 1);
+}
+
+#[test]
+fn a_person_owned_repository_offers_no_teams() {
+    let (fake, connection) = setup(HOST);
+    fake.json(
+        &pull_api(HOST),
+        &pull_request(TITLE, user(AUTHOR_ID, AUTHOR)),
+    );
+    fake.json(&format!("{}/reviewers", repo_api(HOST)), &json!([]));
+
+    let candidates = forge(Flavor::Gitea)
+        .reviewer_candidates(&connection, &change(), "")
+        .unwrap();
+
+    let logins: Vec<&str> = candidates
+        .items
+        .iter()
+        .map(|participant| participant.login.as_str())
+        .collect();
+    assert_eq!(logins, ["hubot"]);
+}
+
+#[test]
+fn reviewers_are_asked_and_dropped_by_login_and_team_name() {
+    let (fake, connection) = setup(HOST);
+    let url = format!("{}/requested_reviewers", pull_api(HOST));
+    fake.method_reply(Method::Post, &url, 201, &json!([]));
+    fake.method_reply(Method::Delete, &url, 204, &Value::Null);
+    let target = |login: &str, team: bool| ReviewerTarget {
+        login: login.to_owned(),
+        team,
+    };
+
+    forge(Flavor::Gitea)
+        .set_reviewers(
+            &connection,
+            &change(),
+            &ReviewerChange {
+                add: vec![target(OTHER, false), target("octo/core", true)],
+                remove: vec![target("hubot", false)],
+            },
+        )
+        .unwrap();
+
+    assert_eq!(
+        sent_to(&fake, Method::Post, &url),
+        [json!({ "reviewers": [OTHER], "team_reviewers": ["core"] })]
+    );
+    assert_eq!(
+        sent_to(&fake, Method::Delete, &url),
+        [json!({ "reviewers": ["hubot"], "team_reviewers": [] })]
+    );
+}
+
+fn labels_fixture(fake: &Fake) {
+    fake.json(
+        &format!("{}/labels?limit=50&page=1", repo_api(HOST)),
+        &json!([{ "id": 11, "name": "bug", "color": "ee0701", "description": "" }]),
+    );
+    fake.json(
+        &format!("{}/orgs/octo/labels?limit=50&page=1", api(HOST)),
+        &json!([{ "id": 21, "name": "Triage", "color": "#00ff00", "description": "Look" }]),
+    );
+}
+
+#[test]
+fn labels_come_from_the_repository_and_its_organization() {
+    let (fake, connection) = setup(HOST);
+    labels_fixture(&fake);
+
+    let labels = forge(Flavor::Forgejo)
+        .label_candidates(&connection, &RepoRef::parse(REPO).unwrap())
+        .unwrap();
+
+    let names: Vec<(&str, Option<&str>)> = labels
+        .items
+        .iter()
+        .map(|label| (label.name.as_str(), label.color.as_deref()))
+        .collect();
+    assert_eq!(names, [("bug", Some("ee0701")), ("Triage", Some("00ff00"))]);
+    assert!(!labels.truncated);
+}
+
+#[test]
+fn labels_are_set_by_id() {
+    let (fake, connection) = setup(HOST);
+    labels_fixture(&fake);
+    let url = format!("{}/issues/{NUMBER}/labels", repo_api(HOST));
+    fake.method_reply(Method::Post, &url, OK, &json!([]));
+    fake.method_reply(Method::Delete, &format!("{url}/11"), 204, &Value::Null);
+
+    forge(Flavor::Gitea)
+        .set_labels(
+            &connection,
+            &change(),
+            &LabelChange {
+                add: vec!["triage".to_owned()],
+                remove: vec!["bug".to_owned()],
+            },
+        )
+        .unwrap();
+
+    assert_eq!(
+        writes(&fake),
+        [
+            (Method::Post, url.clone()),
+            (Method::Delete, format!("{url}/11"))
+        ]
+    );
+    assert_eq!(
+        sent_to(&fake, Method::Post, &url),
+        [json!({ "labels": [21] })]
+    );
+}
+
+#[test]
+fn an_unknown_label_sends_nothing() {
+    let (fake, connection) = setup(HOST);
+    labels_fixture(&fake);
+
+    let refused = forge(Flavor::Gitea).set_labels(
+        &connection,
+        &change(),
+        &LabelChange {
+            add: vec!["bug".to_owned(), "nope".to_owned()],
+            remove: Vec::new(),
+        },
+    );
+
+    assert_eq!(
+        refused,
+        Err(IntegrationError::NotFound(format!("nope {NOT_A_LABEL}")))
+    );
+    assert!(writes(&fake).is_empty());
+}
+
+#[test_case(UpdateMethod::Merge, "merge"; "merge")]
+#[test_case(UpdateMethod::Rebase, "rebase"; "rebase")]
+fn updating_the_branch_names_its_style(method: UpdateMethod, style: &str) {
+    let (fake, connection) = setup(HOST);
+    fake.json(&pull_api(HOST), &pull_request(TITLE, user(OTHER_ID, OTHER)));
+    let url = format!("{}/update?style={style}", pull_api(HOST));
+    fake.method_reply(Method::Post, &url, OK, &Value::Null);
+
+    forge(Flavor::Forgejo)
+        .update_branch(
+            &connection,
+            &change(),
+            &BranchUpdate {
+                method,
+                expected_head_sha: HEAD.to_owned(),
+            },
+        )
+        .unwrap();
+
+    assert_eq!(writes(&fake), [(Method::Post, url)]);
+}
+
+#[test]
+fn a_branch_whose_head_moved_is_not_updated() {
+    let (fake, connection) = setup(HOST);
+    fake.json(&pull_api(HOST), &pull_request(TITLE, user(OTHER_ID, OTHER)));
+
+    let refused = forge(Flavor::Gitea).update_branch(
+        &connection,
+        &change(),
+        &BranchUpdate {
+            method: UpdateMethod::Merge,
+            expected_head_sha: OLD_HEAD.to_owned(),
+        },
+    );
+
+    assert_eq!(
+        refused,
+        Err(IntegrationError::Conflict(BRANCH_HEAD_MOVED.to_owned()))
+    );
+    assert!(writes(&fake).is_empty());
+}
+
+fn closed_pull(head_ref: &str, head_repo: &str) -> Value {
+    let mut pull = pull_request(TITLE, user(OTHER_ID, OTHER));
+    pull["state"] = json!("closed");
+    pull["merged"] = json!(true);
+    pull["head"]["ref"] = json!(head_ref);
+    pull["head"]["repo"]["full_name"] = json!(head_repo);
+    pull
+}
+
+#[test_case(pull_request(TITLE, user(OTHER_ID, OTHER)), STILL_OPEN; "still_open")]
+#[test_case(closed_pull("feature", "mona/hello"), OTHER_REPOSITORY; "from_a_fork")]
+#[test_case(closed_pull("main", REPO), PROTECTED_BRANCH; "the_base")]
+#[test_case(closed_pull("feature", REPO), BRANCH_HEAD_MOVED; "head_moved")]
+fn a_branch_that_must_stay_is_not_deleted(pull: Value, refusal: &str) {
+    let (fake, connection) = setup(HOST);
+    fake.json(&pull_api(HOST), &pull);
+    fake.json(
+        &format!("{}/branches/feature", repo_api(HOST)),
+        &json!({ "commit": { "id": "movedsha" } }),
+    );
+
+    let refused = forge(Flavor::Forgejo).delete_branch(&connection, &change(), HEAD);
+
+    assert_eq!(refused, Err(IntegrationError::Conflict(refusal.to_owned())));
+    assert!(writes(&fake).is_empty());
+}
+
+#[test]
+fn a_default_branch_is_not_deleted() {
+    let (fake, connection) = setup(HOST);
+    let mut pull = closed_pull("trunk", REPO);
+    pull["base"]["repo"]["default_branch"] = json!("trunk");
+    pull["base"]["ref"] = json!("release");
+    fake.json(&pull_api(HOST), &pull);
+
+    let refused = forge(Flavor::Gitea).delete_branch(&connection, &change(), HEAD);
+
+    assert_eq!(
+        refused,
+        Err(IntegrationError::Conflict(PROTECTED_BRANCH.to_owned()))
+    );
+    assert!(writes(&fake).is_empty());
+}
+
+#[test]
+fn a_branch_at_the_expected_head_is_deleted() {
+    let (fake, connection) = setup(HOST);
+    fake.json(&pull_api(HOST), &closed_pull("fix/thing", REPO));
+    let url = format!("{}/branches/fix/thing", repo_api(HOST));
+    fake.method_reply(Method::Get, &url, OK, &json!({ "commit": { "id": HEAD } }));
+    fake.method_reply(Method::Delete, &url, 204, &Value::Null);
+
+    forge(Flavor::Gitea)
+        .delete_branch(&connection, &change(), HEAD)
+        .unwrap();
+
+    assert_eq!(writes(&fake), [(Method::Delete, url)]);
+}
+
+#[test]
+fn a_branch_already_gone_counts_as_deleted() {
+    let (fake, connection) = setup(HOST);
+    fake.json(&pull_api(HOST), &closed_pull("feature", REPO));
+
+    forge(Flavor::Forgejo)
+        .delete_branch(&connection, &change(), HEAD)
+        .unwrap();
+
+    assert!(writes(&fake).is_empty());
+}
+
+#[test_case(Flavor::Forgejo, "auto-forgejo.example.test", FORGEJO_ANSWER, json!({
+    "Do": "squash", "head_commit_id": HEAD, "delete_branch_after_merge": false, "merge_when_checks_succeed": true,
+}); "forgejo")]
+#[test_case(Flavor::Gitea, "auto-gitea28.example.test", NEWEST_GITEA, json!({
+    "do": "squash", "head_commit_id": HEAD, "delete_branch_after_merge": false, "merge_when_checks_succeed": true,
+}); "newer_gitea")]
+fn auto_merge_waits_for_the_checks(flavor: Flavor, host: &str, version: &str, body: Value) {
+    let (fake, connection) = serving(host, version);
+    fake.json(&pull_api(host), &pull_request(TITLE, user(OTHER_ID, OTHER)));
+    let merge = format!("{}/merge", pull_api(host));
+    fake.method_reply(Method::Post, &merge, 201, &Value::Null);
+
+    forge(flavor)
+        .set_auto_merge(
+            &connection,
+            &change(),
+            &AutoMergeChange {
+                method: Some(MergeMethod::Squash),
+                expected_head_sha: HEAD.to_owned(),
+            },
+        )
+        .unwrap();
+
+    assert_eq!(sent_to(&fake, Method::Post, &merge), [body]);
+}
+
+#[test_case(204; "cancelled")]
+#[test_case(404; "nothing_scheduled")]
+fn disarming_cancels_the_scheduled_merge(status: u16) {
+    let (fake, connection) = setup(HOST);
+    fake.json(&pull_api(HOST), &pull_request(TITLE, user(OTHER_ID, OTHER)));
+    let merge = format!("{}/merge", pull_api(HOST));
+    fake.method_reply(Method::Delete, &merge, status, &Value::Null);
+
+    forge(Flavor::Forgejo)
+        .set_auto_merge(
+            &connection,
+            &change(),
+            &AutoMergeChange {
+                method: None,
+                expected_head_sha: HEAD.to_owned(),
+            },
+        )
+        .unwrap();
+
+    assert_eq!(writes(&fake), [(Method::Delete, merge)]);
+}
+
+#[test]
+fn neither_product_reverts() {
+    let (fake, connection) = setup(HOST);
+
+    let refused = forge(Flavor::Forgejo).revert(&connection, &change());
+
+    assert_eq!(refused.unwrap_err().reason(), Reason::Unsupported);
+    assert!(fake.sent().is_empty());
+}
+
+#[test]
+fn forgejo_approves_no_workflow_runs() {
+    let (fake, connection) = setup(HOST);
+
+    let refused = forge(Flavor::Forgejo).approve_workflows(&connection, &change(), HEAD);
+
+    assert_eq!(refused.unwrap_err().reason(), Reason::Unsupported);
+    assert!(fake.sent().is_empty());
+}
+
+#[test]
+fn an_older_gitea_approves_no_workflow_runs() {
+    let (fake, connection) = serving("approve-gitea127.example.test", "1.27.0");
+
+    let refused = forge(Flavor::Gitea).approve_workflows(&connection, &change(), HEAD);
+
+    assert_eq!(
+        refused,
+        Err(IntegrationError::Unsupported(NO_RUN_APPROVALS.to_owned()))
+    );
+    assert!(writes(&fake).is_empty());
+}
+
+#[test]
+fn gitea_approves_each_waiting_run_of_the_head() {
+    let host = "approve-gitea28.example.test";
+    let (fake, connection) = serving(host, NEWEST_GITEA);
+    fake.json(&pull_api(host), &pull_request(TITLE, user(OTHER_ID, OTHER)));
+    fake.json(
+        &format!(
+            "{}/actions/runs?head_sha={HEAD}&exclude_pull_requests=true",
+            repo_api(host)
+        ),
+        &json!({ "workflow_runs": [
+            { "id": 41, "head_sha": HEAD, "status": "waiting" },
+            { "id": 42, "head_sha": HEAD, "status": "completed" },
+            { "id": 43, "head_sha": OLD_HEAD, "status": "waiting" },
+        ] }),
+    );
+    let approve = format!("{}/actions/runs/41/approve", repo_api(host));
+    fake.method_reply(Method::Post, &approve, OK, &json!({}));
+
+    forge(Flavor::Gitea)
+        .approve_workflows(&connection, &change(), HEAD)
+        .unwrap();
+
+    assert_eq!(writes(&fake), [(Method::Post, approve)]);
+}
+
+#[test]
+fn a_moved_head_approves_no_workflow_runs() {
+    let host = "approve-moved.example.test";
+    let (fake, connection) = serving(host, NEWEST_GITEA);
+    fake.json(&pull_api(host), &pull_request(TITLE, user(OTHER_ID, OTHER)));
+
+    let refused = forge(Flavor::Gitea).approve_workflows(&connection, &change(), OLD_HEAD);
+
+    assert_eq!(
+        refused,
+        Err(IntegrationError::Conflict(BRANCH_HEAD_MOVED.to_owned()))
+    );
+    assert!(writes(&fake).is_empty());
+}
+
+#[test_case(Flavor::Forgejo, "issues?state=all&q=7&sort=recentupdate&limit=8&page=1"; "forgejo")]
+#[test_case(Flavor::Gitea, "issues?state=all&q=7&limit=8&page=1"; "gitea")]
+fn references_put_the_exact_number_first(flavor: Flavor, listing: &str) {
+    let (fake, connection) = setup(HOST);
+    let mut exact = issue(NUMBER, DRAFT_TITLE);
+    exact["pull_request"] = json!({ "merged": false, "draft": false });
+    fake.json(&format!("{}/issues/{NUMBER}", repo_api(HOST)), &exact);
+    let mut merged = issue(17, "Bump 7");
+    merged["pull_request"] = json!({ "merged": true });
+    merged["state"] = json!("closed");
+    fake.json(
+        &format!("{}/{listing}", repo_api(HOST)),
+        &json!([issue(27, "Seven"), merged, exact]),
+    );
+
+    let found = References::references(
+        &forge(flavor),
+        &connection,
+        &RepoRef::parse(REPO).unwrap(),
+        "#",
+        "7",
+    )
+    .unwrap();
+
+    let shapes: Vec<_> = found
+        .iter()
+        .map(|reference| {
+            (
+                reference.number,
+                reference.kind,
+                reference.state,
+                reference.draft,
+                reference.title.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shapes,
+        [
+            (
+                NUMBER,
+                ReferenceKind::ChangeRequest,
+                ReferenceState::Open,
+                true,
+                TITLE
+            ),
+            (
+                27,
+                ReferenceKind::Issue,
+                ReferenceState::Open,
+                false,
+                "Seven"
+            ),
+            (
+                17,
+                ReferenceKind::ChangeRequest,
+                ReferenceState::Merged,
+                false,
+                "Bump 7"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn an_unknown_sigil_is_refused() {
+    let (fake, connection) = setup(HOST);
+
+    let refused = References::references(
+        &forge(Flavor::Gitea),
+        &connection,
+        &RepoRef::parse(REPO).unwrap(),
+        "!",
+        "",
+    );
+
+    assert_eq!(refused.unwrap_err().reason(), Reason::Invalid);
+    assert!(fake.sent().is_empty());
+}
+
+#[test]
+fn mentions_come_from_the_assignees() {
+    let (fake, connection) = setup(HOST);
+    fake.json(
+        &format!("{}/assignees", repo_api(HOST)),
+        &json!([user(VIEWER_ID, VIEWER), user(OTHER_ID, OTHER)]),
+    );
+
+    let found = forge(Flavor::Forgejo)
+        .mentions(&connection, &RepoRef::parse(REPO).unwrap(), "mo")
+        .unwrap();
+
+    let logins: Vec<&str> = found.iter().map(|person| person.login.as_str()).collect();
+    assert_eq!(logins, [OTHER]);
+}
+
+fn repo_reply(full_name: &str, empty: bool) -> Value {
+    json!({
+        "full_name": full_name, "default_branch": "main", "empty": empty, "private": true,
+        "description": "", "html_url": format!("https://{HOST}/{full_name}"),
+        "clone_url": format!("https://{HOST}/{full_name}.git"), "ssh_url": "",
+        "updated_at": WHEN,
+    })
+}
+
+#[test_case("", "sort=updated&order=desc&limit=30&page=1&uid=1"; "own")]
+#[test_case(" hello ", "sort=updated&order=desc&limit=30&page=1&q=hello"; "matching")]
+fn repositories_are_searched(query: &str, params: &str) {
+    let (fake, connection) = setup(HOST);
+    fake.json(&format!("{}/user", api(HOST)), &user(VIEWER_ID, VIEWER));
+    fake.json(
+        &format!("{}/repos/search?{params}", api(HOST)),
+        &json!({ "ok": true, "data": [repo_reply(REPO, false), repo_reply("octo/new", true)] }),
+    );
+
+    let found = forge(Flavor::Gitea)
+        .search_repositories(&connection, query, None)
+        .unwrap();
+
+    let shapes: Vec<_> = found
+        .items
+        .iter()
+        .map(|repository| {
+            (
+                repository.path.as_str(),
+                repository.default_branch.as_deref(),
+                repository.clone_urls.ssh.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shapes,
+        [(REPO, Some("main"), None), ("octo/new", None, None)]
+    );
+    assert_eq!(found.next_cursor, None);
+}
+
+#[test]
+fn owners_are_the_account_and_organizations_it_may_create_in() {
+    let (fake, connection) = setup(HOST);
+    fake.json(&format!("{}/user", api(HOST)), &user(VIEWER_ID, VIEWER));
+    fake.json(
+        &format!("{}/user/orgs?limit=50&page=1", api(HOST)),
+        &json!([
+            { "name": "builders", "full_name": "Builders" },
+            { "name": "readers", "full_name": "" },
+            { "name": "unknown", "full_name": "" },
+        ]),
+    );
+    fake.json(
+        &format!("{}/users/{VIEWER}/orgs/builders/permissions", api(HOST)),
+        &json!({ "can_create_repository": true }),
+    );
+    fake.json(
+        &format!("{}/users/{VIEWER}/orgs/readers/permissions", api(HOST)),
+        &json!({ "can_create_repository": false }),
+    );
+
+    let owners = forge(Flavor::Forgejo).owners(&connection).unwrap();
+
+    let shapes: Vec<_> = owners
+        .iter()
+        .map(|owner| (owner.id.as_str(), owner.name.as_deref(), owner.kind))
+        .collect();
+    assert_eq!(
+        shapes,
+        [
+            (VIEWER, Some("OCTO"), OwnerKind::User),
+            ("builders", Some("Builders"), OwnerKind::Group),
+            ("unknown", None, OwnerKind::Group),
+        ]
+    );
+}
+
+#[test_case(VIEWER, "user/repos"; "own")]
+#[test_case("builders", "orgs/builders/repos"; "organization")]
+fn a_repository_is_created_under_its_owner(owner: &str, path: &str) {
+    let (fake, connection) = setup(HOST);
+    fake.json(&format!("{}/user", api(HOST)), &user(VIEWER_ID, VIEWER));
+    let url = format!("{}/{path}", api(HOST));
+    fake.method_reply(
+        Method::Post,
+        &url,
+        201,
+        &repo_reply(&format!("{owner}/hello"), true),
+    );
+
+    let created = forge(Flavor::Gitea)
+        .create_repository(
+            &connection,
+            &NewRepository {
+                owner: owner.to_owned(),
+                name: "hello".to_owned(),
+                private: true,
+                description: None,
+            },
+        )
+        .unwrap();
+
+    assert_eq!(created.path.as_str(), format!("{owner}/hello"));
+    assert_eq!(
+        sent_to(&fake, Method::Post, &url),
+        [json!({ "name": "hello", "private": true })]
+    );
+}
+
+#[test]
+fn a_taken_repository_name_is_a_conflict() {
+    let (fake, connection) = setup(HOST);
+    fake.json(&format!("{}/user", api(HOST)), &user(VIEWER_ID, VIEWER));
+    fake.method_reply(
+        Method::Post,
+        &format!("{}/user/repos", api(HOST)),
+        CONFLICT,
+        &json!({ "message": "The repository with the same name already exists." }),
+    );
+
+    let refused = forge(Flavor::Forgejo).create_repository(
+        &connection,
+        &NewRepository {
+            owner: VIEWER.to_owned(),
+            name: "hello".to_owned(),
+            private: true,
+            description: None,
+        },
+    );
+
+    assert_eq!(refused.unwrap_err().reason(), Reason::Conflict);
+}
+
+const UUID: &str = "0b5c1e3a-7d2f-4c8e-9a61-3f0d2b7e5c11";
+
+#[test_case("https://forge.example.test/attachments/0b5c1e3a-7d2f-4c8e-9a61-3f0d2b7e5c11", Some("https://forge.example.test/attachments/0b5c1e3a-7d2f-4c8e-9a61-3f0d2b7e5c11"); "attachment")]
+#[test_case("https://forge.example.test/attachments/0B5C1E3A-7D2F-4C8E-9A61-3F0D2B7E5C11?x=1#y", Some("https://forge.example.test/attachments/0B5C1E3A-7D2F-4C8E-9A61-3F0D2B7E5C11"); "attachment_without_query")]
+#[test_case("https://forge.example.test/octo/hello/attachments/0b5c1e3a-7d2f-4c8e-9a61-3f0d2b7e5c11", Some("https://forge.example.test/octo/hello/attachments/0b5c1e3a-7d2f-4c8e-9a61-3f0d2b7e5c11"); "repository_attachment")]
+#[test_case("https://forge.example.test/octo/hello/releases/attachments/0b5c1e3a-7d2f-4c8e-9a61-3f0d2b7e5c11", Some("https://forge.example.test/octo/hello/releases/attachments/0b5c1e3a-7d2f-4c8e-9a61-3f0d2b7e5c11"); "release_attachment")]
+#[test_case("https://forge.example.test/octo/hello/raw/branch/main/docs/shot.png", Some("https://forge.example.test/octo/hello/raw/branch/main/docs/shot.png"); "raw")]
+#[test_case("https://forge.example.test/octo/hello/media/commit/abc123/clip.mp4", Some("https://forge.example.test/octo/hello/media/commit/abc123/clip.mp4"); "media")]
+#[test_case("https://forge.example.test:8443/attachments/0b5c1e3a-7d2f-4c8e-9a61-3f0d2b7e5c11", None; "another_port")]
+#[test_case("https://evil.example/attachments/0b5c1e3a-7d2f-4c8e-9a61-3f0d2b7e5c11", None; "foreign_host")]
+#[test_case("https://forge.example.test.evil.example/attachments/0b5c1e3a-7d2f-4c8e-9a61-3f0d2b7e5c11", None; "host_as_prefix")]
+#[test_case("http://forge.example.test/attachments/0b5c1e3a-7d2f-4c8e-9a61-3f0d2b7e5c11", None; "plain_http")]
+#[test_case("https://me:pw@forge.example.test/attachments/0b5c1e3a-7d2f-4c8e-9a61-3f0d2b7e5c11", None; "userinfo")]
+#[test_case("https://forge.example.test/attachments/0b5c1e3a", None; "short_uuid")]
+#[test_case("https://forge.example.test/attachments/0b5c1e3a-7d2f-4c8e-9a61-3f0d2b7e5c1g", None; "uuid_with_a_letter_past_f")]
+#[test_case("https://forge.example.test/attachments/0b5c1e3a7d2f-4c8e-9a61-3f0d2b7e5c11-", None; "uuid_with_misplaced_hyphens")]
+#[test_case("https://forge.example.test/octo/hello/raw/branch/main/x/%2E%2E%2f%2e%2e%2Fapi/v1/user", None; "encoded_dots")]
+#[test_case("https://forge.example.test/octo/hello/raw/branch/main/a%2Fb.png", None; "encoded_slash")]
+#[test_case("https://forge.example.test/octo/hello/raw/branch/main/a%5cb.png", None; "encoded_backslash")]
+#[test_case("https://forge.example.test/octo/hello/raw/../../api/v1/user", None; "dots_resolved_away")]
+#[test_case("https://forge.example.test/api/v1/raw/branch/main/x.png", None; "api_as_owner")]
+#[test_case("https://forge.example.test/octo/hello/raw/main", None; "raw_without_a_file")]
+#[test_case("https://forge.example.test/octo/hello/issues/3", None; "a_page")]
+#[test_case("https://forge.example.test/octo/hello/src/branch/main/shot.png", None; "a_source_page")]
+fn only_media_on_the_connections_host_resolves(url: &str, resolved: Option<&str>) {
+    let found = resolve(HOST, &Url::parse(url).unwrap());
+
+    assert_eq!(found.as_ref().map(|media| media.url.as_str()), resolved);
+    assert!(found.is_none_or(|media| media.credentialed));
+}
+
+fn fetched_media(
+    fake: &Arc<Fake>,
+    connection: &Connection,
+    url: &str,
+) -> Result<StreamResponse, IntegrationError> {
+    let integration = forge(Flavor::Forgejo);
+    let repo = RepoRef::parse(REPO).unwrap();
+    let media = integration
+        .media_request(connection, &repo, &Url::parse(url).unwrap())
+        .unwrap()
+        .unwrap();
+    let response = integration.fetch_media(connection, &repo, media, &[]);
+    assert!(!fake.sent().is_empty());
+    response
+}
+
+#[test]
+fn an_attachment_is_fetched_with_the_token() {
+    let (fake, connection) = setup(HOST);
+    let attachment = format!("https://{HOST}/attachments/{UUID}");
+    fake.reply(
+        &attachment,
+        OK,
+        &[(CONTENT_TYPE, "image/png")],
+        PNG.to_vec(),
+    );
+
+    let response = fetched_media(&fake, &connection, &attachment).unwrap();
+
+    assert_eq!(response.status, OK);
+    let sent = fake.sent();
+    assert_eq!(sent[0].authorization, Some(format!("token {TOKEN}")));
+    assert_eq!(sent[0].credential_header, AUTHORIZATION);
+}
+
+#[test]
+fn a_sign_in_page_is_never_media_and_never_gets_the_token() {
+    let (fake, connection) = setup(HOST);
+    let attachment = format!("https://{HOST}/attachments/{UUID}");
+    let login = format!("https://{HOST}/user/login");
+    fake.reply(&attachment, 303, &[("location", "/user/login")], Vec::new());
+    fake.reply(
+        &login,
+        OK,
+        &[(CONTENT_TYPE, "text/html; charset=utf-8")],
+        b"<html>".to_vec(),
+    );
+
+    let refused = fetched_media(&fake, &connection, &attachment);
+
+    assert_eq!(
+        refused.err(),
+        Some(IntegrationError::NotFound(NOT_MEDIA.to_owned()))
+    );
+    let hops: Vec<(String, Option<String>)> = fake
+        .sent()
+        .into_iter()
+        .map(|sent| (sent.url, sent.authorization))
+        .collect();
+    assert_eq!(
+        hops,
+        [(attachment, Some(format!("token {TOKEN}"))), (login, None)]
+    );
+}
+
+#[test_case(Side::Old, Some("README.md?ref=mergebasesha"); "old_at_the_merge_base")]
+#[test_case(Side::New, Some("README.md?ref=headsha"); "new_at_the_head")]
+fn a_revision_is_read_through_the_media_route(side: Side, expected: Option<&str>) {
+    let (fake, connection) = setup(HOST);
+    fake.json(&pull_api(HOST), &pull_request(TITLE, user(OTHER_ID, OTHER)));
+    fake.json(
+        &format!("{}/files?limit=50&page=1", pull_api(HOST)),
+        &json!([{ "filename": README, "status": "changed", "additions": 1, "deletions": 1 }]),
+    );
+
+    let media = forge(Flavor::Gitea)
+        .revision_media(&connection, &change(), README, side)
+        .unwrap();
+
+    assert_eq!(
+        media.map(|media| (media.url.to_string(), media.credentialed)),
+        expected.map(|rest| (format!("{}/media/{rest}", repo_api(HOST)), true))
+    );
+}
+
+#[test]
+fn an_added_file_has_no_old_revision() {
+    let (fake, connection) = setup(HOST);
+    fake.json(&pull_api(HOST), &pull_request(TITLE, user(OTHER_ID, OTHER)));
+    fake.json(
+        &format!("{}/files?limit=50&page=1", pull_api(HOST)),
+        &json!([{ "filename": "logo.png", "status": "added", "additions": 0, "deletions": 0 }]),
+    );
+
+    let media = forge(Flavor::Forgejo)
+        .revision_media(&connection, &change(), "logo.png", Side::Old)
+        .unwrap();
+
+    assert_eq!(media, None);
+}
+
+#[test_case(VIEWER_ID, None; "own")]
+#[test_case(OTHER_ID, Some(IntegrationError::Forbidden(NOT_OWN.to_owned())); "another_authors")]
+fn a_review_comment_is_found_among_the_reviews(author: i64, refusal: Option<IntegrationError>) {
+    let (fake, connection) = setup(HOST);
+    fake.json(&format!("{}/user", api(HOST)), &user(VIEWER_ID, VIEWER));
+    let url = format!("{}/issues/comments/12", repo_api(HOST));
+    fake.reply(&url, 204, &[], Vec::new());
+    fake.json(
+        &format!("{}/reviews?limit=50&page=1", pull_api(HOST)),
+        &json!([review(5, "COMMENT", HEAD, 0), review(6, "COMMENT", HEAD, 2)]),
+    );
+    let mut comment = review_comment(12, 3, 0, 0);
+    comment["user"] = user(author, VIEWER);
+    fake.json(
+        &format!("{}/reviews/6/comments", pull_api(HOST)),
+        &json!([review_comment(11, 2, 0, 0), comment]),
+    );
+    fake.method_reply(
+        Method::Patch,
+        &url,
+        OK,
+        &pull_comment(12, user(author, VIEWER), NUMBER),
+    );
+
+    let edited = forge(Flavor::Gitea).edit_comment(&connection, &change(), "12", BODY);
+
+    match refusal {
+        None => {
+            assert_eq!(edited.unwrap().id, "12");
+            assert_eq!(writes(&fake), [(Method::Patch, url)]);
+        }
+        Some(refusal) => {
+            assert_eq!(edited.unwrap_err(), refusal);
+            assert!(writes(&fake).is_empty());
+        }
+    }
 }

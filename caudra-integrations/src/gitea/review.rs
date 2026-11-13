@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde::de::IgnoredAny;
 use serde_json::{Map, Value};
 
-use super::api::{Api, decode, message, repo_path};
+use super::api::{Api, Empty, decode, message, repo_path};
 use super::pulls::{
     CLOSED, COMMENTS, ISSUES, OPEN, PULLS, REVIEWS, base_repository, fresh_pull, merge_methods,
     merge_style, review_of,
@@ -24,7 +24,7 @@ use crate::model::{
 };
 use crate::transport::{Method, Response};
 
-const MERGE: &str = "merge";
+pub(super) const MERGE: &str = "merge";
 const REPLIES: &str = "replies";
 const RESOLVE: &str = "resolve";
 const UNRESOLVE: &str = "unresolve";
@@ -73,9 +73,6 @@ struct StateBody {
 struct TitleBody<'a> {
     title: &'a str,
 }
-
-#[derive(Serialize)]
-struct Empty {}
 
 #[derive(Serialize)]
 struct LineComment<'a> {
@@ -263,6 +260,7 @@ impl ChangeRequestReview for Forge {
                 merge_style(&repo, merge.method),
                 merge,
                 server.snake_merge_fields(),
+                false,
             ),
         )?;
         merge_answer(&api, &response)
@@ -306,7 +304,7 @@ impl ChangeRequestReview for Forge {
     }
 }
 
-fn own(comment: Comment) -> Comment {
+pub(super) fn own(comment: Comment) -> Comment {
     Comment {
         can_edit: true,
         ..comment
@@ -332,8 +330,14 @@ fn line_comment(comment: &DraftComment) -> LineComment<'_> {
 }
 
 /// The merge form, its field names as `snake` servers spell them. It never
-/// deletes the branch or waits for checks, so both stay explicit choices.
-pub(super) fn merge_body(style: &str, merge: &MergeSubmission, snake: bool) -> Value {
+/// deletes the branch, and waits for checks only `when_checks_succeed`, so
+/// both stay explicit choices.
+pub(super) fn merge_body(
+    style: &str,
+    merge: &MergeSubmission,
+    snake: bool,
+    when_checks_succeed: bool,
+) -> Value {
     let (style_field, title_field, message_field) = if snake {
         (
             SNAKE_MERGE_STYLE_FIELD,
@@ -350,7 +354,10 @@ pub(super) fn merge_body(style: &str, merge: &MergeSubmission, snake: bool) -> V
         Value::from(merge.expected_head_sha.as_str()),
     );
     body.insert(DELETE_BRANCH_FIELD.to_owned(), Value::Bool(false));
-    body.insert(WHEN_CHECKS_SUCCEED_FIELD.to_owned(), Value::Bool(false));
+    body.insert(
+        WHEN_CHECKS_SUCCEED_FIELD.to_owned(),
+        Value::Bool(when_checks_succeed),
+    );
     for (field, text) in [(title_field, &merge.title), (message_field, &merge.message)] {
         if let Some(text) = text {
             body.insert(field.to_owned(), Value::from(text.as_str()));
@@ -361,7 +368,7 @@ pub(super) fn merge_body(style: &str, merge: &MergeSubmission, snake: bool) -> V
 
 /// A merge the server refused because the head moved or the pull request
 /// cannot merge as it stands is a conflict.
-fn merge_answer(api: &Api<'_>, response: &Response) -> Result<(), IntegrationError> {
+pub(super) fn merge_answer(api: &Api<'_>, response: &Response) -> Result<(), IntegrationError> {
     match response.status {
         _ if response.is_success() => Ok(()),
         NOT_MERGEABLE | HEAD_MOVED | UNPROCESSABLE => Err(IntegrationError::Conflict(

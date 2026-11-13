@@ -3,11 +3,10 @@
 
 use jiff::Timestamp;
 use serde::Deserialize;
-use serde::de::IgnoredAny;
 
 use crate::model::{
-    ChangeRequest, ChangeRequestState, ChecksSummary, Comment, Label, Participant, Person,
-    ReviewState,
+    ChangeRequest, ChangeRequestState, ChecksSummary, CloneUrls, Comment, Label, Participant,
+    Person, Reaction, ReactionGroup, RepoRef, RepositorySummary, ReviewState,
 };
 
 /// The title prefixes both products read as a work-in-progress pull request,
@@ -15,6 +14,7 @@ use crate::model::{
 const DRAFT_MARKERS: [&str; 2] = ["wip:", "[wip]"];
 pub(super) const DRAFT_PREFIX: &str = "WIP: ";
 const COLOR_MARK: char = '#';
+const TEAM_SEPARATOR: char = '/';
 const COLOR_DIGITS: usize = 6;
 const CLOSED: &str = "closed";
 pub(super) const APPROVED: &str = "APPROVED";
@@ -27,6 +27,19 @@ const PENDING_STATUS: &str = "pending";
 const FAILURE: &str = "failure";
 const ERROR: &str = "error";
 const WARNING: &str = "warning";
+/// The users a reaction group names, for a tooltip.
+const USERS_SHOWN: usize = 3;
+/// The reactions in the order the picker offers them.
+const REACTIONS: [Reaction; 8] = [
+    Reaction::ThumbsUp,
+    Reaction::ThumbsDown,
+    Reaction::Laugh,
+    Reaction::Hooray,
+    Reaction::Confused,
+    Reaction::Heart,
+    Reaction::Rocket,
+    Reaction::Eyes,
+];
 
 #[derive(Deserialize)]
 pub(super) struct VersionReply {
@@ -97,6 +110,45 @@ pub(super) struct RepoReply {
     #[serde(default)]
     pub allow_squash_merge: bool,
     pub default_merge_style: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub private: bool,
+    #[serde(default)]
+    pub html_url: String,
+    #[serde(default)]
+    pub empty: bool,
+    pub updated_at: Option<Timestamp>,
+}
+
+impl RepoReply {
+    pub fn clone_urls(&self) -> CloneUrls {
+        CloneUrls {
+            https: self.clone_url.clone(),
+            ssh: Some(self.ssh_url.clone()).filter(|url| !url.is_empty()),
+        }
+    }
+
+    /// `None` when the server names it by a path that is no repository.
+    pub fn summary(self) -> Option<RepositorySummary> {
+        Some(RepositorySummary {
+            path: RepoRef::parse(&self.full_name).ok()?,
+            clone_urls: self.clone_urls(),
+            description: Some(self.description).filter(|text| !text.is_empty()),
+            private: self.private,
+            url: self.html_url,
+            default_branch: Some(self.default_branch)
+                .filter(|branch| !self.empty && !branch.is_empty()),
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+/// What `/repos/search` answers.
+#[derive(Debug, Deserialize)]
+pub(super) struct RepoSearch {
+    #[serde(default)]
+    pub data: Vec<RepoReply>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -109,6 +161,8 @@ pub(super) struct Branch {
 
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct LabelReply {
+    #[serde(default)]
+    pub id: u64,
     pub name: String,
     #[serde(default)]
     pub color: String,
@@ -132,12 +186,34 @@ impl From<LabelReply> for Label {
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct Organization {
     pub name: String,
+    #[serde(default)]
+    pub full_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct OrganizationPermissions {
+    #[serde(default)]
+    pub can_create_repository: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct Team {
     pub name: String,
     pub organization: Option<Organization>,
+}
+
+/// A team as `org/team`, of `owner` where the server leaves its
+/// organization out, as an organization's own team list does.
+pub(super) fn team_participant(team: &Team, owner: &str) -> Participant {
+    let organization = team
+        .organization
+        .as_ref()
+        .map_or(owner, |organization| organization.name.as_str());
+    Participant {
+        login: format!("{organization}{TEAM_SEPARATOR}{}", team.name),
+        name: None,
+        team: true,
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -255,6 +331,12 @@ pub(super) struct IssueComment {
     pub updated_at: Timestamp,
     #[serde(default)]
     pub html_url: String,
+    /// The web page of the issue it is on, empty on a pull request.
+    #[serde(default)]
+    pub issue_url: String,
+    /// The web page of the pull request it is on, empty on an issue.
+    #[serde(default)]
+    pub pull_request_url: String,
 }
 
 impl IssueComment {
@@ -407,6 +489,10 @@ pub(super) struct WorkflowRuns {
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct WorkflowRun {
     #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub head_sha: String,
+    #[serde(default)]
     pub display_title: String,
     #[serde(default)]
     pub path: String,
@@ -456,11 +542,89 @@ pub(super) struct Issue {
     pub updated_at: Timestamp,
     pub repository: Option<RepositoryName>,
     /// Set on a pull request, which the issues routes list too.
-    pub pull_request: Option<IgnoredAny>,
+    pub pull_request: Option<PullMarker>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct PullMarker {
+    #[serde(default)]
+    pub merged: bool,
+    #[serde(default)]
+    pub draft: bool,
 }
 
 impl Issue {
     pub fn done(&self) -> bool {
         self.state == CLOSED
     }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ReactionReply {
+    pub user: Option<User>,
+    pub content: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct UiSettings {
+    #[serde(default)]
+    pub allowed_reactions: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct BranchReply {
+    pub commit: BranchCommit,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct BranchCommit {
+    pub id: String,
+}
+
+/// One event of an issue's timeline, of which only a few kinds matter here.
+#[derive(Debug, Deserialize)]
+pub(super) struct TimelineEvent {
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    pub user: Option<User>,
+}
+
+/// A reaction as both products name it.
+pub(super) fn reaction_name(reaction: Reaction) -> &'static str {
+    match reaction {
+        Reaction::ThumbsUp => "+1",
+        Reaction::ThumbsDown => "-1",
+        Reaction::Laugh => "laugh",
+        Reaction::Hooray => "hooray",
+        Reaction::Confused => "confused",
+        Reaction::Heart => "heart",
+        Reaction::Rocket => "rocket",
+        Reaction::Eyes => "eyes",
+    }
+}
+
+/// Reactions grouped in the order the picker offers them. One the picker
+/// has no button for is left out.
+pub(super) fn reaction_groups(reactions: &[ReactionReply], viewer: &User) -> Vec<ReactionGroup> {
+    REACTIONS
+        .into_iter()
+        .filter_map(|reaction| {
+            let name = reaction_name(reaction);
+            let users: Vec<&User> = reactions
+                .iter()
+                .filter(|given| given.content == name)
+                .filter_map(|given| given.user.as_ref())
+                .collect();
+            (!users.is_empty()).then(|| ReactionGroup {
+                reaction,
+                count: users.len() as u64,
+                viewer_reacted: users.iter().any(|user| user.id == viewer.id),
+                users: users
+                    .iter()
+                    .take(USERS_SHOWN)
+                    .map(|user| user.login.clone())
+                    .collect(),
+            })
+        })
+        .collect()
 }

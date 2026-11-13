@@ -152,6 +152,7 @@ pub(super) fn remember(connection: &Connection, server: Server) {
         .insert(key(connection), server);
 }
 
-fn key(connection: &Connection) -> String {
+/// What a connection's kept answers about its server are found by.
+pub(super) fn key(connection: &Connection) -> String {
     format!("{}{KEY_SEPARATOR}{}", connection.id(), connection.host())
 }

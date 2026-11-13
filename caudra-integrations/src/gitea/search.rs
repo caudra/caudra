@@ -174,7 +174,7 @@ fn reviewing(api: &Api<'_>) -> Result<HashSet<(String, u64)>, IntegrationError> 
 
 /// `call` on every item, no more at once than `max_in_flight`, in the
 /// items' order.
-fn in_batches<I: Sync, T: Send>(
+pub(super) fn in_batches<I: Sync, T: Send>(
     items: &[I],
     max_in_flight: usize,
     call: impl Fn(&I) -> Result<T, IntegrationError> + Sync,
