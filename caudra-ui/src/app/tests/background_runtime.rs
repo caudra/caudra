@@ -84,7 +84,8 @@ use crate::repaint::{
     expect::{OWED, QUIET},
 };
 use crate::test_host::{
-    Tab, app_session, attaching, lease, opener_hosted, runtime_cancels, runtime_queue,
+    Tab, app_session, attaching, lease, opener_hosted, runtime_btw_prompt, runtime_cancels,
+    runtime_queue,
 };
 
 const NO_HISTORY_HERE: &str = "a test reaches the subagent history of whoever runs its session";
@@ -5011,7 +5012,7 @@ fn prepared_task_tools_match_session_capability(supported: bool) {
             fixture.tab.runtime_tasks(&fixture.handles).is_some(),
             supported
         );
-        let prepared = fixture.handles.btw_prompt.load();
+        let prepared = runtime_btw_prompt(&fixture.handles).load_full();
         let mut configured = prepared.tools.clone();
         configure_background(&mut configured, supported);
         assert_eq!(prepared.tools, configured);

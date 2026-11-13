@@ -68,7 +68,7 @@ use flume::{Receiver, RecvTimeoutError, Sender};
 #[cfg(unix)]
 use smol::net::unix::UnixStream;
 
-use crate::agent::AgentHandles;
+use crate::agent::{AgentHandles, SharedBtwPrompt};
 use crate::app::App;
 use crate::components::test_model;
 use crate::event_loop::LoopAsks;
@@ -672,6 +672,7 @@ struct HostedReads {
     model_route: Arc<ArcSwap<ModelSlot>>,
     queue: SessionQueue,
     context: ContextStore,
+    btw_prompt: SharedBtwPrompt,
     learner: Arc<ArcSwapOption<LearnerHandle>>,
     cancels: Arc<RunCancels>,
     answers: Arc<AnswerBroker>,
@@ -694,6 +695,7 @@ impl HostedReads {
                 model_route: Arc::clone(&reads.shares.effective_model_slot),
                 queue: reads.queue.clone(),
                 context: reads.context.clone(),
+                btw_prompt: Arc::clone(&reads.btw_prompt),
                 learner: Arc::clone(&reads.shares.learner),
                 cancels: Arc::clone(&reads.cancels),
                 answers: Arc::clone(&reads.answers),
@@ -761,6 +763,15 @@ pub(crate) fn runtime_queue(handles: &AgentHandles) -> SessionQueue {
 pub(crate) fn runtime_context(handles: &AgentHandles) -> ContextStore {
     HostedReads::of(handles.session_id())
         .map_or_else(|| handles.context_store.clone(), |hosted| hosted.context)
+}
+
+/// The prompt whoever runs the session `handles` reads prepares its side questions with, which
+/// a joined tab's copy never fills.
+pub(crate) fn runtime_btw_prompt(handles: &AgentHandles) -> SharedBtwPrompt {
+    HostedReads::of(handles.session_id()).map_or_else(
+        || Arc::clone(&handles.btw_prompt),
+        |hosted| hosted.btw_prompt,
+    )
 }
 
 /// The model route the turns of whoever runs the session `handles` reads take.
