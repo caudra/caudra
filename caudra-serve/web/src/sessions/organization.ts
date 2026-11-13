@@ -80,6 +80,23 @@ export function shownOrder(organized: Organized): ListedSession[] {
   return [...organized.needs, ...organized.pinned, ...organized.recent, ...organized.working]
 }
 
+export interface RailGroup {
+  section: Section
+  rows: ListedSession[]
+}
+
+/** What a collapsed sidebar marks, section by section: every listed row
+ * but those that rest unpinned and seen. */
+export function railRows(organized: Organized, pill: (id: string) => Attention | null): RailGroup[] {
+  const groups: RailGroup[] = [
+    { section: "needs", rows: organized.needs },
+    { section: "pinned", rows: organized.pinned },
+    { section: "recent", rows: organized.recent.filter((row) => pill(row.id) === "unseen") },
+    { section: "working", rows: organized.working },
+  ]
+  return groups.filter((group) => group.rows.length > 0)
+}
+
 /** The row `direction` rows from the session `from` and around the ends,
  * or the nearest end when `rows` does not hold it. */
 export function stepped(rows: ListedSession[], from: string | null, direction: -1 | 1): ListedSession | null {

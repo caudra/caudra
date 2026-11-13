@@ -9,6 +9,7 @@ import {
   JUST_NOW,
   organize,
   pinOrder,
+  railRows,
   rollUp,
   section,
   shownOrder,
@@ -163,6 +164,36 @@ test("rows show from what needs the user down to what works, pins in their order
   const shown = shownOrder(organize(rows, (id) => pills[id] ?? null))
 
   expect(shown.map((shownRow) => shownRow.id)).toEqual(["asks", "early-pin", "late-pin", "idle", "busy"])
+})
+
+test.each<[string, Record<string, Attention>, [Section, string[]][]]>([
+  [
+    "marks what needs the user, the pins in their order, what finished unseen and what works",
+    { asks: "input", done: "unseen", busy: "working", gone: "unseen" },
+    [
+      ["needs", ["asks"]],
+      ["pinned", ["early-pin", "late-pin"]],
+      ["recent", ["done"]],
+      ["working", ["busy"]],
+    ],
+  ],
+  ["marks only the pins while every session rests", {}, [["pinned", ["early-pin", "late-pin"]]]],
+])("a collapsed sidebar %s", (_, pills, expected) => {
+  const row = (id: string, fields: Partial<ListedSession> = {}): ListedSession => ({ ...ROW, id, ...fields })
+  const rows = [
+    row("idle"),
+    row("done"),
+    row("busy"),
+    row("late-pin", { pinned: true, pinOrder: 2 }),
+    row("asks"),
+    row("gone", { archivedAt: 1 }),
+    row("early-pin", { pinned: true, pinOrder: 1 }),
+  ]
+  const pill = (id: string) => pills[id] ?? null
+
+  const groups = railRows(organize(rows, pill), pill)
+
+  expect(groups.map((group) => [group.section, group.rows.map((marked) => marked.id)])).toEqual(expected)
 })
 
 test.each<[string | null, -1 | 1, string]>([

@@ -9,7 +9,7 @@ import {
   ShieldAlertIcon,
 } from "lucide-react"
 import { cn } from "cn"
-import { lazy, Suspense, useContext, useEffect, useRef, useState, type ComponentProps } from "react"
+import { lazy, Suspense, useContext, useEffect, useRef, useState, type ComponentProps, type MouseEvent } from "react"
 import { toast } from "sonner"
 
 import { endDrag, startSessionDrag } from "@/center/dnd"
@@ -53,7 +53,21 @@ const UNDER_ACTIONS =
 const OVER_ROW =
   "absolute top-1/2 size-7 -translate-y-1/2 opacity-0 group-hover/menu-item:opacity-100 group-has-[:focus-visible]/menu-item:opacity-100"
 
-function Glyph({ pill, pinned }: { pill: Attention | null; pinned: boolean }) {
+/** Opens `session` in a tab of its own on a middle click, where a click opens it in the focused one. */
+export function middleClickOpens(open: (session: ListedSession, where: "tab") => void, session: ListedSession) {
+  return {
+    onMouseDown: (event: MouseEvent) => {
+      if (event.button === MIDDLE_BUTTON) event.preventDefault()
+    },
+    onAuxClick: (event: MouseEvent) => {
+      if (event.button !== MIDDLE_BUTTON) return
+      event.preventDefault()
+      open(session, "tab")
+    },
+  }
+}
+
+export function Glyph({ pill, pinned }: { pill: Attention | null; pinned: boolean }) {
   const tone = pill ? TONES[pill] : undefined
   switch (pill) {
     case "approval":
@@ -186,14 +200,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
       draggable={!touch && !renaming}
       onDragStart={(event) => startSessionDrag(event.dataTransfer, session)}
       onDragEnd={endDrag}
-      onMouseDown={(event) => {
-        if (event.button === MIDDLE_BUTTON) event.preventDefault()
-      }}
-      onAuxClick={(event) => {
-        if (event.button !== MIDDLE_BUTTON) return
-        event.preventDefault()
-        open(session, "tab")
-      }}
+      {...middleClickOpens(open, session)}
       onClick={(event) => {
         if (selection !== null && (event.shiftKey || event.metaKey || event.ctrlKey)) {
           selection.pick(session.id, event.shiftKey)

@@ -8,8 +8,9 @@ import { AppSidebar } from "@/components/app-sidebar"
 import { ShellContext, type Shell } from "@/components/shell"
 import { SidebarProvider } from "@/components/ui/sidebar"
 import { TooltipProvider } from "@/components/ui/tooltip"
-import { EVENTS_PATH } from "@/events/stream"
+import { EVENTS_PATH, type SessionStatus } from "@/events/stream"
 import { type ListedSession, type SessionPage } from "@/sessions/api"
+import { markerLabel } from "@/sessions/session-rail"
 import { ALL_PROJECTS } from "@/projects/project-tree"
 import { PLACE_SEPARATOR, projectGroup, type Project } from "@/projects/api"
 import { appRouter } from "@/router"
@@ -38,6 +39,8 @@ const SESSION_ROW = '[data-testid="session-row"]'
 const SIDEBAR_BUTTONS = '[data-testid="sidebar-buttons"]'
 const SETTINGS_BUTTON = '[data-testid="settings"]'
 const SESSION_SEARCH = '[data-testid="session-search"]'
+const SESSION_RAIL = '[data-testid="session-rail"]'
+const RAIL_SESSION = '[data-testid="rail-session"]'
 /** A session the list has not held. */
 const NEW_SESSION = "fresh"
 const SHELL: Shell = {
@@ -209,9 +212,48 @@ test.each([
   expect(container.querySelector(SETTINGS_BUTTON)!.textContent === "").toBe(railed)
   expect(container.querySelector(SESSION_SEARCH)!.closest(".hidden") !== null).toBe(railed)
   expect(container.querySelector(SESSION_ROW)!.closest(".invisible") !== null).toBe(railed)
+  expect(container.querySelector(SESSION_RAIL) !== null).toBe(railed)
 
   click(container, `${SIDEBAR_BUTTONS} [aria-label="New session"]`)
   expect(SHELL.newSession).toHaveBeenCalledTimes(1)
+})
+
+const statusOf = (session: string, state: SessionStatus["state"]): SessionStatus => ({
+  session,
+  state,
+  holder: "server",
+  subagents: [],
+  more: 0,
+})
+
+test("the rail marks what needs you, the pins, what finished unseen and what works, and opens a session", async () => {
+  const pinned = { ...listedIn("pinned", 0), pinned: true, pinOrder: 1 }
+  const asks = listedIn("asks", 0)
+  const done = listedIn("done", 0)
+  const busy = listedIn("busy", 0)
+  const store = onlineStore()
+  const open = mock()
+  store.setState({
+    listSessions: paged([busy, listedIn("idle", 0), done, pinned, asks]),
+    statuses: { [asks.id]: statusOf(asks.id, { blocked: "permission" }), [busy.id]: statusOf(busy.id, "working") },
+    unseenSessions: { [done.id]: true },
+    activeSessionId: pinned.id,
+    open,
+  })
+  const container = mountSidebar(store, false)
+  await settle()
+
+  const markers = [...container.querySelectorAll<HTMLElement>(`${SESSION_RAIL} ${RAIL_SESSION}`)]
+  expect(markers.map((marker) => [marker.dataset.sessionId, marker.dataset.attention, marker.dataset.active])).toEqual([
+    [asks.id, "approval", "false"],
+    [pinned.id, undefined, "true"],
+    [done.id, "unseen", "false"],
+    [busy.id, "working", "false"],
+  ])
+  expect(markers[0]!.getAttribute("aria-label")).toBe(markerLabel(asks.name, "approval"))
+
+  act(() => markers[2]!.click())
+  expect(open).toHaveBeenCalledWith(done)
 })
 
 test("the scope names whose sessions list, shows the projects only when opened, and closes on a pick", async () => {
