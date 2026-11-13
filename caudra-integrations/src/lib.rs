@@ -9,6 +9,7 @@ pub mod connection;
 mod error;
 #[cfg(debug_assertions)]
 pub mod fixture;
+mod gitea;
 mod github;
 mod gitlab;
 pub mod hub;
