@@ -33,6 +33,7 @@ pub use mcp::protocol::PromptRole;
 pub use mcp::{
     McpCommand, McpHandle, McpPromptArg, McpPromptInfo, McpSession, McpSnapshot, McpSnapshotReader,
 };
+pub mod commit_capture;
 pub mod commits;
 pub use commits::CommitRef;
 pub mod mentions;

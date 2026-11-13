@@ -56,6 +56,14 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use tracing::{field, warn};
 
+/// Undoes schema 54.
+#[cfg(test)]
+macro_rules! commit_origins_downgrade {
+    () => {
+        "DROP TABLE commit_origins;"
+    };
+}
+
 /// Undoes schema 53.
 #[cfg(test)]
 macro_rules! tool_call_record_downgrade {
@@ -64,12 +72,13 @@ macro_rules! tool_call_record_downgrade {
     };
 }
 
-/// Undoes schemas 53 and 52, for the tests here and in the modules below that
-/// start from an older schema.
+/// Undoes schemas 54, 53 and 52, for the tests here and in the modules below
+/// that start from an older schema.
 #[cfg(test)]
 macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
+            commit_origins_downgrade!(),
             tool_call_record_downgrade!(),
             "ALTER TABLE sessions DROP COLUMN archived_at; ALTER TABLE sessions DROP COLUMN pin_order;"
         )
@@ -129,7 +138,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 53;
+const SCHEMA_VERSION: i64 = 54;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1082,6 +1091,11 @@ const MIGRATIONS: &[Migration] = &[
         to: 53,
         sql: CALL_AND_TURN_RECORDS,
     },
+    Migration {
+        from: 53,
+        to: 54,
+        sql: crate::commit_origins::TABLE,
+    },
 ];
 
 /// How a call went, as [`ToolCallRecord`] JSON beside the output it produced,
@@ -1383,7 +1397,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1410,7 +1424,8 @@ fn full_schema() -> String {
         crate::memory_nudges::TABLES,
         crate::script_runs::TABLES,
         crate::script_runs::STORE_COLUMNS,
-        crate::script_runs::REPORTS_TABLE
+        crate::script_runs::REPORTS_TABLE,
+        crate::commit_origins::TABLE
     )
 }
 
@@ -8479,7 +8494,10 @@ mod tests {
     const OTHER_CHILD_INVOCATION: &str = "other-child-invocation";
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
-    const TOOL_CALL_RECORD_DOWNGRADE: &str = tool_call_record_downgrade!();
+    const COMMIT_ORIGINS_DOWNGRADE: &str = commit_origins_downgrade!();
+    const COMMIT_ORIGINS_PREVIOUS_SCHEMA: i64 = 53;
+    const TOOL_CALL_RECORD_DOWNGRADE: &str =
+        concat!(commit_origins_downgrade!(), tool_call_record_downgrade!());
     const TOOL_CALL_RECORD_PREVIOUS_SCHEMA: i64 = 52;
     const RECORDED_CALL: &str = "recorded-call";
     const TURN_MODEL: &str = "turn-model";
@@ -16255,6 +16273,40 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         );
     }
 
+    #[test]
+    fn commit_origins_migration_adds_the_table_and_backs_up_the_old_schema() {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        database
+            .connection
+            .execute_batch(COMMIT_ORIGINS_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", COMMIT_ORIGINS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let backup = Connection::open(state.path().join(BACKUPS_DIR).join(format!(
+            "{SESSIONS_DB_FILE}.v{COMMIT_ORIGINS_PREVIOUS_SCHEMA}.bak"
+        )))
+        .unwrap();
+        assert!(
+            backup.prepare("SELECT 1 FROM commit_origins").is_err(),
+            "{BACKUP_KEEPS_ORIGIN}"
+        );
+    }
+
     fn turn_request(cost_usd: Option<f64>) -> TurnTotals {
         TurnTotals {
             input_tokens: 10,
@@ -17266,6 +17318,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::commit_origins::TABLE, "")
                     .replace(CALL_AND_TURN_RECORDS, "")
                     .replace(SESSION_ARRANGEMENT_COLUMNS, "")
                     .replace(USAGE_NO_COST_ESTIMATE_COLUMNS, "")
@@ -17389,6 +17442,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::commit_origins::TABLE, "")
                     .replace(CALL_AND_TURN_RECORDS, "")
                     .replace(SESSION_ARRANGEMENT_COLUMNS, "")
                     .replace(USAGE_NO_COST_ESTIMATE_COLUMNS, "")

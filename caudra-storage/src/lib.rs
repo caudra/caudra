@@ -16,6 +16,8 @@ pub mod backups;
 pub mod cache_warming;
 pub mod changelog;
 pub mod checkout;
+pub mod commit_origins;
+pub mod commit_spool;
 pub mod decision_log;
 pub mod decisions;
 pub mod deferred;
