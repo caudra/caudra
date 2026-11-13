@@ -5,7 +5,7 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::Poll;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_lock::Mutex;
@@ -37,16 +37,15 @@ use super::{
     RemoteEnvironment, RemoteWorkspaceState, RestartSelection, RevertAction, RewindError,
     RunEndHold, RunStarts, SESSION_DATABASE_UNAVAILABLE, SavedRun, Saving, SdkAutomations,
     Selected, SelectionNews, SessionChoices, SessionShares, SessionStore, SessionSwaps, SwapLedger,
-    SwapsEnded, TaskConversations, TaskRestarter, TransitionRequest, WorkStop,
-    acknowledge_workflow_messages, adopt_mode, announce_goal, announce_host, automatic_input,
-    cancel_on_stop, cancel_session_run, completion_messages, count_autopilot_continuation,
-    goal_kickoff_input, implement_message, let_flushes_go, lock_selected, messaging_eligible,
-    owe_save, peer_name, prepare_background_transition, publish_stored_permissions,
-    record_aside_spend, record_keeper, record_plan, record_subagent_autopilot_spend,
-    record_subagent_goal_usage, resting_continuation, restored_cost, resume_choice, routed_mode,
-    serve_host_events, session_permissions, session_save, session_title, session_vars,
-    settle_saved_delivery, start_background, start_interrupted, store_run, stored_selection,
-    until_due,
+    SwapsEnded, TaskConversations, TaskRestarter, TransitionRequest, WorkStop, WorkTest,
+    acknowledge_workflow_messages, announce_goal, announce_host, automatic_input, cancel_on_stop,
+    cancel_session_run, completion_messages, count_autopilot_continuation, goal_kickoff_input,
+    implement_message, let_flushes_go, lock_selected, messaging_eligible, owe_save, peer_name,
+    prepare_background_transition, publish_stored_permissions, record_aside_spend, record_keeper,
+    record_plan, record_subagent_autopilot_spend, record_subagent_goal_usage, resting_continuation,
+    restored_cost, resume_choice, routed_mode, save_mode_in_force, serve_host_events,
+    session_permissions, session_save, session_title, session_vars, settle_saved_delivery,
+    start_background, start_interrupted, starts_in_plan, store_run, stored_selection, until_due,
 };
 #[cfg(test)]
 use super::{ForwardHold, IdleWatch};
@@ -76,7 +75,7 @@ use crate::restart::{self, HeldNotice, Interruption, RestoredInterruption, Resto
 use crate::secrets::SecretVaults;
 use crate::session::changes::{ChangeStores, SessionChanges};
 use crate::session::control::{
-    CancelTarget, ControlError, QueueRemoval, RemoteDirectoryChange, Transition,
+    CancelTarget, ControlError, QueueItem, QueueRemoval, RemoteDirectoryChange, Transition,
     UnsupportedControl, WorkspaceRebindTarget,
 };
 use crate::session::peer_steward::{PeerRegistrar, PeerSlot};
@@ -92,7 +91,7 @@ use crate::session::turn::{
     ModelSlot, RunKind, SessionCwd, TurnAssembler, TurnSession, TurnWiring, is_automatic_input,
     run_inputs, spawn_mcp_oauth,
 };
-use crate::session::{ArmedRun, ClientAutomations, EnvelopeSender, PreparedTurn};
+use crate::session::{ArmedRun, ClientAutomations, EnvelopeSender, PlanEntry, PreparedTurn};
 use crate::session::{
     Compaction, HeldAutomationEvents, LiveSettings, PrefixPublisher, RunCancels, SaveResponder,
     Selection, SessionAutomations, SessionEvents, SessionGoal, SessionReadResources,
@@ -106,9 +105,12 @@ use crate::workflow::{RuntimeDeps, WorkflowHandle, WorkspaceRebind};
 use crate::{
     AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AnswerBroker, CancelToken,
     DoneReason, Envelope, EventSender, GoalHandle, HistorySnapshot, InterruptSource, McpHandle,
-    McpSession, QueueItemId, SessionMailbox, SharedHistory, ThinkingConfig,
+    McpSession, PromptAdmission, QueueItemId, SessionMailbox, SharedHistory, ThinkingConfig,
 };
 
+/// How often a move into plan looks again at a workflow's results waiting for delivery, which
+/// nothing announces leaving outside a run.
+const PLAN_SETTLE_POLL: Duration = Duration::from_secs(1);
 /// Logged as an event fails to record, before the background is stopped for it.
 const RECORD_FAILED: &str = "an event failed to record";
 /// Logged once that stop returned, with the flushes it let go meanwhile.
@@ -394,6 +396,7 @@ pub(super) async fn spawn_prepared_session(
                 AgentEvent::QueueItemRemoved {
                     id: removal.id,
                     message_id: removal.message_id,
+                    failure: None,
                 },
             );
         })
@@ -941,8 +944,13 @@ pub(super) async fn spawn_prepared_session(
     {
         check.spawn();
     }
+    let work_stop = WorkStop {
+        latch: Arc::clone(&shares.stop_latch),
+        reports: params.tab.delivery_reports.clone(),
+    };
     let task = smol::spawn({
         let mode_route = Arc::clone(&mode_route);
+        let work_stop = work_stop.clone();
         let queue_tx = session_queue.sender().clone();
         let session_queue = session_queue.clone();
         let mailbox = assembler.base().mailbox.clone();
@@ -971,10 +979,6 @@ pub(super) async fn spawn_prepared_session(
         let run_notice = interrupted.clone();
         let held_resume = restored_interruption.clone();
         let swap_ledger = Arc::clone(&shares.swaps.ledger);
-        let work_stop = WorkStop {
-            latch: Arc::clone(&shares.stop_latch),
-            reports: params.tab.delivery_reports.clone(),
-        };
         async move {
             let _answers = CloseAnswers(Arc::clone(&answer_rx));
             let _swaps_ended = SwapsEnded(Arc::clone(&swap_ledger));
@@ -1266,6 +1270,7 @@ pub(super) async fn spawn_prepared_session(
         tab_reports,
         tab_driven: tab_routes,
         mode_route,
+        work_stop,
         transition_tx,
         remote_workspace,
         goal_deferral: host_goal_deferral,
@@ -1521,18 +1526,38 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         let mode_route = Arc::clone(&self.mode_route);
         let admission = mode_route.admission.lock().await;
         let _turn = mode_route.turn.lock().await;
-        adopt_mode(
-            &mode_route,
-            &self.cancels,
-            &self.permissions,
-            &self.work,
-            &self.host_events,
-        )
-        .await;
+        // While a move into plan waits, a plan prompt adopts it in `plan_start` once the work
+        // stops, and a prompt stamped otherwise leaves it waiting.
+        if !(mode_route.plan_pending() && matches!(next, NextInput::Prompt(_))) {
+            self.adopt_mode().await;
+        }
         let picked = Picked::new(&next, self.resumed_checkin);
         let mut batched = Vec::new();
+        let mut keeps_stamp = false;
         let mut input = match next {
-            NextInput::Prompt(prompts) => self.prompted(prompts, &mut batched)?,
+            NextInput::Prompt(prompts) => {
+                let stamp = prompts.mode().cloned();
+                let planning = stamp.as_ref().filter(|stamp| self.starts_in_plan(stamp));
+                if let Some(stamp) = planning
+                    && let Err(failure) = self.plan_start(stamp).await
+                {
+                    for (id, message_id) in prompts.taken {
+                        announce_host(
+                            &self.host_events,
+                            AgentEvent::QueueItemRemoved {
+                                id,
+                                message_id,
+                                failure: Some(failure.clone()),
+                            },
+                        );
+                    }
+                    return ControlFlow::Break(Cut::NextTurn);
+                }
+                keeps_stamp = planning.is_some()
+                    || (mode_route.plan_pending()
+                        && stamp.is_some_and(|stamp| !stamp.is_planning()));
+                self.prompted(prompts, &mut batched)?
+            }
             NextInput::Adopt(_) if self.work_stop.latch.refusal().is_some() => {
                 self.queue_rx.finish_adoption();
                 return ControlFlow::Break(Cut::NextTurn);
@@ -1542,7 +1567,9 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 return ControlFlow::Break(Cut::NextTurn);
             }
             NextInput::Closed => return ControlFlow::Break(Cut::Close),
-            NextInput::PauseLifted => return ControlFlow::Break(Cut::NextTurn),
+            NextInput::PauseLifted | NextInput::PlanSettled => {
+                return ControlFlow::Break(Cut::NextTurn);
+            }
             NextInput::GoalKickoff => {
                 self.kick_off_goal().await;
                 return ControlFlow::Break(Cut::NextTurn);
@@ -1588,7 +1615,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 return ControlFlow::Break(self.transition(request).await);
             }
         };
-        self.settle_input(&mut input, &mut batched, picked.automatic)
+        self.settle_input(&mut input, &mut batched, picked.automatic, keeps_stamp)
             .await;
         if let Some(queued_run) = &queued_run {
             queued_run.steer_in(input.mode.clone());
@@ -1711,19 +1738,84 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         if self.mode_route.adoption().is_some() {
             let _admission = self.mode_route.admission.lock().await;
             let _turn = self.mode_route.turn.lock().await;
-            adopt_mode(
-                &self.mode_route,
-                &self.cancels,
-                &self.permissions,
-                &self.work,
-                &self.host_events,
-            )
-            .await;
+            self.adopt_mode().await;
         }
         if self.background_enabled && self.closed.is_disconnected() {
             return ControlFlow::Break(Cut::Close);
         }
         ControlFlow::Continue(())
+    }
+
+    /// The session's work that can still finish, as a move into plan weighs it.
+    fn work_test(&self) -> WorkTest<'_> {
+        WorkTest {
+            background: self.background.as_ref(),
+            workflow: self.workflow.as_ref(),
+            subagents: &self.subagent_cancels,
+            wakes_deliver: self.background_enabled && !self.held_wakes.suppressed(),
+        }
+    }
+
+    /// Adopts the mode change pending, with both route locks held, and in a session that adopts
+    /// at once saves the mode now in force. A move into plan waits while the work outside plan
+    /// can still finish, a prompt queued in another mode waits to run in it, or a stop failed.
+    async fn adopt_mode(&self) {
+        let route = &self.mode_route;
+        if route.adoption().is_none()
+            || (route.plan_pending()
+                && self
+                    .work_test()
+                    .holds_adoption(&self.session_queue, &self.work_stop.latch))
+        {
+            return;
+        }
+        if let Err(error) = route
+            .adopt(
+                &self.permissions,
+                &self.work,
+                &self.host_events,
+                &self.assembler.shared_mode(),
+            )
+            .await
+        {
+            warn!(%error, "mode change could not be adopted");
+        }
+        if route.policy == AdoptionPolicy::Immediate {
+            save_mode_in_force(&self.store, &self.host_events).await;
+        }
+    }
+
+    /// Whether prompts stamped `stamp` start in plan while the mode in force does not plan,
+    /// in a session that adopts selections at once.
+    fn starts_in_plan(&self, stamp: &AgentMode) -> bool {
+        self.mode_route.policy == AdoptionPolicy::Immediate
+            && self.mode_route.mode.load().is_some()
+            && starts_in_plan(stamp, &self.assembler.shared_mode().load())
+    }
+
+    /// Puts plan in force as prompts stamped `stamp` start in it. It first stops the work
+    /// outside plan that can still finish, and settles a stop that failed before, else moves
+    /// into plan as an idle selection does. Says why the work did not stop.
+    async fn plan_start(&self, stamp: &AgentMode) -> Result<(), String> {
+        if self.work.plan_entry() == PlanEntry::Drain
+            && (self.work_stop.latch.refusal().is_some() || self.work_test().finishing())
+        {
+            self.work_stop
+                .stop_live(self.background.as_ref(), self.workflow.as_ref())
+                .await?;
+        } else if let Err(error) = self.work.enter_plan().await {
+            warn!(%error, "the move into plan did not stop the session's work");
+        }
+        let in_force = self.assembler.shared_mode();
+        self.mode_route.put_in_force(
+            self.mode_route.adoption().take(),
+            &self.permissions,
+            &self.host_events,
+            &in_force,
+        );
+        in_force.store(Arc::new(stamp.clone()));
+        save_mode_in_force(&self.store, &self.host_events).await;
+        Ok(())
     }
 
     /// Picks what the session takes up next, and arms the run it starts before anything
@@ -1878,6 +1970,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 && last_run.is_some_and(|last| plan_handoff.chosen_by(last))
                 && session_queue.implement_decided(*last_run)
                 && cancels.epoch() == *run_epoch
+                && !mode_route.plan_pending()
                 && continuation.is_some()
                 && admitted(AutomaticInput::Implement)
         };
@@ -1912,7 +2005,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             automations.blockers(
                 work.running
                     || work.unavailable
-                    || (work.settling && (wakes_deliver || !completions)),
+                    || ((work.active || work.undelivered) && (wakes_deliver || !completions)),
                 [
                     (!queue_rx.is_empty()).then_some(SettleBlocker::PromptQueued),
                     peer_pending().then_some(SettleBlocker::PeerMessages),
@@ -2219,6 +2312,64 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             })
             .await
         };
+        // A move into plan that waited on the work outside plan, once that work finished and
+        // no prompt queued in another mode waits.
+        let work = WorkTest {
+            background: background.as_ref(),
+            workflow: workflow.as_ref(),
+            subagents: subagent_cancels,
+            wakes_deliver: *background_enabled && !held_wakes.suppressed(),
+        };
+        let plan_settles =
+            || mode_route.plan_pending() && !work.holds_adoption(session_queue, &work_stop.latch);
+        let plan_settled = async {
+            loop {
+                let routed = mode_route.changed.listen();
+                let shells = background.as_ref().map(|tasks| tasks.shells().listen());
+                let mut settled = workflow.as_ref().map(WorkflowHandle::observe_settled);
+                if plan_settles() {
+                    return NextInput::PlanSettled;
+                }
+                // Nothing tells of a workflow's outbox emptying outside a run.
+                let undelivered = mode_route.plan_pending()
+                    && workflow
+                        .as_ref()
+                        .is_some_and(|workflow| workflow.pending_completions() > 0);
+                futures_lite::future::or(
+                    futures_lite::future::or(
+                        until_due(
+                            plan_settles,
+                            goal_deferral,
+                            goal,
+                            background.as_ref(),
+                            subagent_cancels,
+                        ),
+                        routed,
+                    ),
+                    futures_lite::future::or(
+                        async {
+                            match shells {
+                                Some(shells) => shells.await,
+                                None => futures_lite::future::pending().await,
+                            }
+                        },
+                        async {
+                            if let Some(settled) = &mut settled
+                                && settled.next().await.is_some()
+                            {
+                                return;
+                            }
+                            if undelivered {
+                                Timer::after(PLAN_SETTLE_POLL).await;
+                            } else {
+                                futures_lite::future::pending::<()>().await;
+                            }
+                        },
+                    ),
+                )
+                .await;
+            }
+        };
         let (next, armed) = futures_lite::future::or(
             async {
                 if cancel_rx.recv_async().await.is_err() {
@@ -2226,7 +2377,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 }
                 (NextInput::Stop, None)
             },
-            async {
+            futures_lite::future::or(async { (plan_settled.await, None) }, async {
                 // What follows a run reaches the runtime after the run's end does.
                 if let Some(automations) = &automations {
                     until_due(
@@ -2267,7 +2418,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                     ),
                 )
                 .await
-            },
+            }),
         )
         .await;
         (next, armed, reserved.into_inner())
@@ -2341,7 +2492,9 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         queue_rx.finish_adoption();
     }
 
-    /// Queues the first run a goal set while the session was busy owes.
+    /// Queues the first run a goal set while the session was busy owes. While a move into plan
+    /// waits, it runs in the mode in force, as the run it would have been had the goal waited
+    /// for nothing.
     async fn kick_off_goal(&self) {
         let deferred = self.mode_route.policy == AdoptionPolicy::Deferred;
         let plan = if deferred {
@@ -2349,6 +2502,10 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         } else {
             None
         };
+        let in_force = self
+            .mode_route
+            .plan_pending()
+            .then(|| AgentMode::clone(&self.assembler.shared_mode().load()));
         let _dispatch = self.queue_tx.lock_dispatch();
         if let Some(active) = self.goal.snapshot().filter(|active| active.kickoff_pending) {
             let mut kickoff = goal_kickoff_input(&active.condition);
@@ -2359,12 +2516,21 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 kickoff.mode = AgentMode::clone(&self.assembler.shared_mode().load());
                 kickoff.plan = plan;
             }
+            let queued = match in_force {
+                Some(mode) => {
+                    kickoff.mode = mode;
+                    self.session_queue.push(QueueItem::prepared(
+                        kickoff,
+                        self.session_queue.generations().current(),
+                        PromptAdmission::Queue,
+                        None,
+                    ))
+                }
+                None => self.session_queue.prompt(kickoff),
+            };
             // A removal that fenced the queue since leaves the kickoff owed for
             // when the session stays.
-            if !matches!(
-                self.session_queue.prompt(kickoff),
-                Err(ControlError::BeingRemoved)
-            ) {
+            if !matches!(queued, Err(ControlError::BeingRemoved)) {
                 self.goal.take_kickoff();
             }
         }
@@ -3168,14 +3334,17 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         Cut::NextTurn
     }
 
-    /// Puts the session's mode, reasoning and plan on the run's input.
+    /// Puts the session's mode, reasoning and plan on the run's input, which keeps the mode it
+    /// was stamped with when `keeps_stamp` says so.
     async fn settle_input(
         &mut self,
         input: &mut AgentInput,
         batched: &mut [AgentInput],
         automatic: bool,
+        keeps_stamp: bool,
     ) {
         let Self {
+            assembler,
             mode_route,
             prompted_plan,
             selected,
@@ -3185,10 +3354,18 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         } = self;
         // A session that defers selections runs each input in the mode it names: a prompt was
         // drafted in the mode then selected, and a run nobody prompted keeps the one in force.
+        // One that adopts them at once runs each in the mode selected, but while a move into
+        // plan waits, a run nobody prompted keeps the mode in force, and so does a prompt
+        // queued in it.
         if let Some(mode) = mode_route.mode.load_full()
             && mode_route.policy == AdoptionPolicy::Immediate
+            && !keeps_stamp
         {
-            input.mode = (*mode).clone();
+            input.mode = if automatic && mode_route.plan_pending() {
+                AgentMode::clone(&assembler.shared_mode().load())
+            } else {
+                (*mode).clone()
+            };
         }
         {
             let selected = lock_selected(selected);

@@ -154,7 +154,7 @@ The `interrupt` control stops the parent and all session tasks, shell jobs, and 
 
 A session reopened with `--resume <ID>` on a turn that a Caudra stop cut off follows `[agent] resume_interrupted`, as the TUI does. Under `auto`, Caudra starts one automatic run that resumes the turn as soon as the session is idle. A prompt that is already waiting runs first and resumes the turn in its own run. A headless session has no one to ask, so `ask` works like `off`, and the next prompt starts a run that is told what was cut off. See [Resuming after a restart](/docs/sessions/#resuming-after-a-restart).
 
-A `set_permission_mode` request does not cancel the running turn. The turn finishes in the mode it started in, and the next run starts in the new mode. On an idle session the switch happens before the response. As in the TUI, a switch into plan mode stops the session's tasks and workflows, and a switch out of it leaves them running.
+A `set_permission_mode` request does not cancel the running turn. The turn finishes in the mode it started in, and the next run starts in the new mode. On an idle session with no tasks or workflows running, the switch happens before the response. A switch into plan mode stops nothing at once. Until the session's tasks, shell jobs, workflows, and their reports finish, automatic runs stay in the earlier mode. The response can come before the new permission mode applies. A plan-mode prompt that starts before then stops that work first. If the work does not stop, each prompt that would have started ends with its own error `result`, even when several would have run as one turn. The switch keeps waiting. Send a prompt again or send an `interrupt` to retry the stop. A switch out of plan mode leaves work running.
 
 ### Goals
 

@@ -356,6 +356,10 @@ impl SessionRuntimes {
         self.owned().automations.clone()
     }
 
+    pub fn plan_entry(&self) -> PlanEntry {
+        self.0.plan_entry
+    }
+
     /// A move into plan mode: as [`PlanEntry`] says, it suspends and stops the background
     /// tasks, and stops every live workflow run.
     pub async fn enter_plan(&self) -> Result<(), String> {

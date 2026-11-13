@@ -746,7 +746,7 @@ impl JobScope {
                     let error = match execute_job(execute, cancel, provenance).await {
                         Ok(_) => error.into(),
                         Err(cleanup) => {
-                            scope.tasks.lock().failure = Some(cleanup.clone());
+                            scope.tasks.lock().fail(cleanup.clone());
                             format!("{error}; {cleanup}")
                         }
                     };
@@ -769,7 +769,7 @@ impl JobScope {
                     .await;
                 if let Err(error) = result {
                     let mut state = scope.tasks.lock();
-                    state.failure = Some(error.clone());
+                    state.fail(error.clone());
                     state.open = false;
                     if let Some(record) = state.records.get_mut(&driver_id) {
                         record.state = "interrupted".into();

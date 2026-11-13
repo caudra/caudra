@@ -347,6 +347,7 @@ fn a_replacement_another_controller_withdraws_settles_the_tab() {
         AgentEvent::QueueItemRemoved {
             id,
             message_id: None,
+            failure: None,
         },
         HOST_EVENT_RUN_ID,
     ));

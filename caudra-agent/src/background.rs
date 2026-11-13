@@ -327,6 +327,8 @@ struct State {
     /// once the session reopens, rather than cancelled.
     interrupting: bool,
     failure: Option<String>,
+    /// How many failures were recorded, so a stop tells one it met from the one it found.
+    failures: u64,
     /// Settled tasks whose terminal save has yet to commit, by invocation.
     /// Their resident records stay active until it does.
     terminals: HashMap<String, Terminal>,
@@ -352,6 +354,14 @@ struct State {
     save_checked: Option<flume::Sender<()>>,
     #[cfg(test)]
     transcript_max_stored: Option<usize>,
+}
+
+impl State {
+    /// Stops the runtime for good with `error`.
+    fn fail(&mut self, error: String) {
+        self.failure = Some(error);
+        self.failures += 1;
+    }
 }
 
 struct HeldCheckpoint {
@@ -865,6 +875,7 @@ impl BackgroundTasks {
                 shutdown: false,
                 interrupting: false,
                 failure: None,
+                failures: 0,
                 terminals: HashMap::new(),
                 checkpoints: HashMap::new(),
                 transcript_saves: HashMap::new(),
@@ -1655,7 +1666,7 @@ impl BackgroundTasks {
     /// Stops this runtime for good with `error`, as a failed save does.
     #[cfg(debug_assertions)]
     pub fn fail_for_test(&self, error: &str) {
-        self.lock().failure = Some(error.into());
+        self.lock().fail(error.into());
     }
 
     /// Admits background task `id`, whose requests go to `provider`, and settles its launch as
@@ -1762,10 +1773,28 @@ impl BackgroundTasks {
         result
     }
 
+    /// Stops the tasks of a runtime that already failed, as [`Self::stop`] does. Only a failure
+    /// recorded while it stopped fails it: the one it found is no failed stop.
+    pub(crate) async fn stop_after_failure(&self) -> Result<(), String> {
+        let failures = self.lock().failures;
+        let stopped = self.stop().await;
+        if self.lock().failures == failures {
+            Ok(())
+        } else {
+            stopped
+        }
+    }
+
     /// Holds every stop until the guard is dropped.
     #[cfg(test)]
     pub(crate) async fn hold_stops(&self) -> AsyncMutexGuard<'_, ()> {
         self.0.drain_gate.lock().await
+    }
+
+    /// Whether a stop began and has not settled.
+    #[cfg(test)]
+    pub(crate) fn stopping(&self) -> bool {
+        self.lock().pending_stops > 0
     }
 
     async fn stop_owned(&self) -> Result<(), String> {
@@ -1807,7 +1836,7 @@ impl BackgroundTasks {
                             "shutdown left a task's stop unsaved; the next start continues it"
                         );
                     }
-                    Err(error) => self.lock().failure = Some(error.into()),
+                    Err(error) => self.lock().fail(error.into()),
                 }
             }
         }
@@ -3560,7 +3589,7 @@ impl BackgroundTasks {
                 };
                 if let Err(error) = result {
                     let mut state = tasks.lock();
-                    state.failure = Some(error.clone());
+                    state.fail(error.clone());
                     state.open = false;
                     if let Some(record) = state.records.get_mut(&driver_id) {
                         record.state = "interrupted".into();
@@ -5846,7 +5875,7 @@ mod tests {
                 fixture.tasks.reminder_snapshot().health,
                 RuntimeHealth::Stopping
             );
-            fixture.tasks.lock().failure = Some(HOST_STATE.into());
+            fixture.tasks.lock().fail(HOST_STATE.into());
             assert_eq!(
                 fixture.tasks.reminder_snapshot().health,
                 RuntimeHealth::Unavailable
