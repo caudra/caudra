@@ -1,4 +1,6 @@
 use std::convert::identity;
+#[cfg(test)]
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::slice;
 use std::sync::Arc;
@@ -31,8 +33,6 @@ use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{SessionLease, StoredMode, normalize_title};
 use caudra_storage::thinking::StoredThinking;
 use caudra_workspace::WorkspaceCursor;
-#[cfg(test)]
-use flume::TryRecvError;
 use flume::{Receiver, Selector, Sender};
 
 use crate::agent::{AgentHandles, ModelSlot, REOPEN_ABANDONED, ReopenAttach, Reopening};
@@ -453,13 +453,19 @@ impl SessionRuntime {
         }
         .apply(0, request(reply));
         loop {
-            match answer.try_recv() {
-                Ok(answered) => return answered,
-                Err(TryRecvError::Disconnected) => return Err(ControlError::Closed),
-                Err(TryRecvError::Empty) => ctx
-                    .replies
-                    .received
-                    .recv_timeout(CONTROL_DEADLINE)
+            if let Ok(answered) = answer.try_recv() {
+                return answered;
+            }
+            let next = Selector::new()
+                .recv(&answer, |answered| {
+                    ControlFlow::Break(answered.unwrap_or(Err(ControlError::Closed)))
+                })
+                .recv(&ctx.replies.received, ControlFlow::Continue)
+                .wait_timeout(CONTROL_DEADLINE)
+                .expect(CONTROL_UNANSWERED);
+            match next {
+                ControlFlow::Break(answered) => return answered,
+                ControlFlow::Continue(landing) => landing
                     .expect(CONTROL_UNANSWERED)
                     .land(slice::from_mut(self)),
             }
@@ -1936,7 +1942,9 @@ mod tests {
     use crate::test_host::{
         capped, joined_opener_on, opener_hosted, runtime_workflow, serving_host,
     };
-    use crate::test_host::{runtime_events, runtime_queue};
+    use crate::test_host::{
+        runtime_cancels, runtime_events, runtime_history, runtime_learner, runtime_queue,
+    };
     use crate::{AppSession, SessionTab};
 
     const EARLIER_TITLE: &str = "earlier controller";
@@ -2239,7 +2247,8 @@ mod tests {
         next_cancelled: bool,
     ) {
         let (mut runtime, ctx) = idle_runtime_with_context();
-        let draining = runtime.handles.cancels.arm(PREVIOUS_RUN);
+        let cancels = runtime_cancels(&runtime.handles);
+        let draining = cancels.arm(PREVIOUS_RUN);
         runtime.app.run_id = CURRENT_RUN;
         runtime.app.status = Status::Streaming;
         runtime.app.cancelling_run = Some(PREVIOUS_RUN);
@@ -2251,7 +2260,7 @@ mod tests {
         );
         assert_eq!(draining.token().is_cancelled(), draining_cancelled);
         drop(draining);
-        let next = runtime.handles.cancels.arm(CURRENT_RUN);
+        let next = cancels.arm(CURRENT_RUN);
         assert_eq!(next.token().is_cancelled(), next_cancelled);
         runtime.handles.cancel();
     }
@@ -5609,7 +5618,7 @@ mod tests {
         let (queue, receiver) = steering_queue();
         let (trigger, turn) = CancelToken::new();
         receiver.arm(trigger);
-        let published = runtime.handles.events.publish(Envelope {
+        let published = runtime_events(&runtime.handles).publish(Envelope {
             event: AgentEvent::TextDelta {
                 text: INPUT_TEXT.into(),
             },
@@ -5864,6 +5873,10 @@ mod tests {
         let deadline = Instant::now() + REPLY_DEADLINE;
         while runtime.app.queue.snapshot_entries() != held.entries()
             || runtime.app.queue.delivery() != held.sender().delivery()
+            || runtime.app.queue.remote.as_ref().is_some_and(|copy| {
+                copy.host_listing().map_or(0, |listing| listing.revision)
+                    != held.sender().revision().get()
+            })
         {
             assert!(Instant::now() < deadline, "{QUEUE_DISAGREED}");
             thread::yield_now();
@@ -8336,6 +8349,7 @@ mod tests {
             .iter()
             .map(|lane| controller_entry(&mut runtime, Some(controller.clone()), lane))
             .collect();
+        queue_agrees(&runtime);
         let listing = runtime
             .control(
                 |reply| SessionCommand::Queue(QueueRequest::List { reply }),
@@ -9992,10 +10006,7 @@ mod tests {
     fn learner_command_reports_whether_the_runtime_took_the_request(running: bool) {
         let (mut runtime, ctx) = idle_runtime_with_context();
         let (handle, probe) = LearnerHandle::detached(LEARNER_PROJECT);
-        runtime
-            .app
-            .learner
-            .as_ref()
+        runtime_learner(&runtime.app)
             .expect(NO_LEARNER_SLOT)
             .store(running.then(|| Arc::new(handle)));
 
@@ -10016,9 +10027,7 @@ mod tests {
         switch_main_thinking_off(&mut runtime, &ctx);
 
         assert_eq!(
-            runtime
-                .handles
-                .cancels
+            runtime_cancels(&runtime.handles)
                 .control()
                 .live
                 .take_pending()
@@ -10105,7 +10114,7 @@ mod tests {
         const KEPT_FOR_CONTINUATION: &str =
             "a stopped task's switch must reach the store its next continuation reads";
         let (mut runtime, ctx) = idle_runtime_with_context();
-        let history = runtime.app.subagent_history.clone().unwrap();
+        let history = runtime_history(&runtime.app).unwrap();
         history.reserve(OTHER_TASK).unwrap().complete(Vec::new());
 
         runtime

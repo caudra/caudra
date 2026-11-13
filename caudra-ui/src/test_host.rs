@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Instant;
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 #[cfg(unix)]
 use caudra_acp::AttachedSession;
 #[cfg(unix)]
@@ -32,6 +32,7 @@ use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::context::{ContextStore, RequestPrefix};
 use caudra_agent::headless::{AdoptionPolicy, PickHold, TabRuntime};
+use caudra_agent::learning::LearnerHandle;
 use caudra_agent::memory::compactor::Ledger;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
@@ -44,7 +45,7 @@ use caudra_agent::session::control::{
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::turn::ModelSlot;
 use caudra_agent::session::{
-    PlanEntry, SessionAutomations, SessionEvents, SessionResourceSlot, SessionRuntimes,
+    PlanEntry, RunCancels, SessionAutomations, SessionEvents, SessionResourceSlot, SessionRuntimes,
 };
 use caudra_agent::tools::{PathLocks, ToolRegistry};
 use caudra_agent::workflow::WorkflowHandle;
@@ -131,6 +132,7 @@ const RESTORED: &[&str] = &[
     "event_loop::control::tests::a_prompt_sent_during_a_restore_runs_after_it",
     "event_loop::control::tests::a_tab_whose_runtime_writes_it_rewinds_and_unreverts_through_that_runtime",
     "event_loop::control::tests::a_transition_keeps_prepared_extras_without_reintroducing_removed_rows",
+    "event_loop::control::tests::history_control_refuses_busy_workspace_sibling_without_partial_restore",
     "event_loop::control::tests::history_control_restores_and_unreverts_through_existing_respawn",
     "event_loop::control::tests::published_tab::a_hub_aside_uses_the_replacement_apps_context",
     "event_loop::control::tests::published_tab::a_hub_prompt_waiting_through_a_transition_runs_once_with_its_extras",
@@ -661,6 +663,8 @@ struct HostedReads {
     model_route: Arc<ArcSwap<ModelSlot>>,
     queue: SessionQueue,
     context: ContextStore,
+    learner: Arc<ArcSwapOption<LearnerHandle>>,
+    cancels: Arc<RunCancels>,
 }
 
 impl HostedReads {
@@ -678,6 +682,8 @@ impl HostedReads {
                 model_route: Arc::clone(&reads.shares.effective_model_slot),
                 queue: reads.queue.clone(),
                 context: reads.context.clone(),
+                learner: Arc::clone(&reads.shares.learner),
+                cancels: Arc::clone(&reads.cancels),
             },
         );
     }
@@ -750,6 +756,27 @@ pub(crate) fn runtime_model_route(handles: &AgentHandles) -> Arc<ArcSwap<ModelSl
     )
 }
 
+/// The learner slot whoever runs the session `app` shows asks to run a pass, which a joined
+/// tab's own slot never reaches.
+pub(crate) fn runtime_learner(app: &App) -> Option<Arc<ArcSwapOption<LearnerHandle>>> {
+    HostedReads::of(app.state.session.id)
+        .map_or_else(|| app.learner.clone(), |hosted| Some(hosted.learner))
+}
+
+/// Where whoever runs the session `app` shows keeps its subagents' histories.
+pub(crate) fn runtime_history(app: &App) -> Option<SubagentHistoryStore> {
+    app.subagent_history
+        .clone()
+        .or_else(|| Some(HostedReads::of(app.state.session.id)?.history))
+}
+
+/// The runs whoever runs the session `handles` reads cancels, which a joined tab's copy
+/// only follows.
+pub(crate) fn runtime_cancels(handles: &AgentHandles) -> Arc<RunCancels> {
+    HostedReads::of(handles.session_id())
+        .map_or_else(|| Arc::clone(&handles.cancels), |hosted| hosted.cancels)
+}
+
 impl Tab {
     /// A tab over `storage` whose sessions run on `provider` under `app`'s permissions.
     pub(crate) fn new(storage: &StateDir, app: &App, provider: Arc<dyn Provider>) -> Self {
@@ -796,11 +823,9 @@ impl Tab {
         runtime_workflow(handles)
     }
 
-    /// Where whoever runs the session `app` shows keeps its subagents' histories.
+    /// See [`runtime_history`].
     pub(crate) fn runtime_history(&self, app: &App) -> Option<SubagentHistoryStore> {
-        app.subagent_history
-            .clone()
-            .or_else(|| Some(HostedReads::of(app.state.session.id)?.history))
+        runtime_history(app)
     }
 
     /// The history of whoever runs the session `handles` reads, which a joined tab's copy
