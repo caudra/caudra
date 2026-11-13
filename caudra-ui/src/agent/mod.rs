@@ -1501,7 +1501,7 @@ mod tests {
         runtime_model_route, runtime_queue, runtime_session_goal, runtime_workflow, stop_barrier,
     };
     #[cfg(unix)]
-    use crate::test_host::{host_tab_on, opener_on, remote_opener, serving_host};
+    use crate::test_host::{host_tab_on, remote_opener, serving_host};
     use crate::{AppSession, SessionTab, await_stops};
 
     use super::shared_queue::{QueueItem, QueuedMessage};
@@ -2507,7 +2507,7 @@ mod tests {
     fn only_a_remote_tab_cuts_its_events_at_their_ceiling() {
         let (app, mut tab) = tab_on(Arc::new(PendingProvider));
         let host = serving_host(app.storage.clone(), crate::components::test_model());
-        tab.opener = opener_on(&host);
+        tab.opener = host_tab_on(&host);
         let mut local = tab.open_app(&app, turns_only());
         let session = app.state.session.id;
         let publication =
