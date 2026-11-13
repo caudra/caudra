@@ -2810,6 +2810,22 @@ fn draft_plan(app: &mut App) {
     app.state.plan = PlanState::Drafting(path);
 }
 
+/// [`live_app_with`] on a tab that drafted its plan once it showed the session: a joined tab
+/// keeps no plan it drafted before it joined, and plans in its host's.
+fn live_app_drafting(
+    show_reminders: bool,
+) -> (
+    Box<App>,
+    AgentHandles,
+    Option<SubagentHistoryStore>,
+    flume::Receiver<Request>,
+    Tab,
+) {
+    let mut opened = live_app_with(show_reminders, |_| {}, |_| {});
+    draft_plan(&mut opened.0);
+    opened
+}
+
 /// Drafts `app`'s plan in a session that records plan mode, as one the person left in plan.
 fn plan_mode(app: &mut App) {
     draft_plan(app);
@@ -2831,8 +2847,11 @@ fn user_rows(app: &mut App, text: &str) -> usize {
 #[test_case(true; "plan")]
 fn a_goal_set_while_busy_kicks_off_once_in_the_tabs_mode(planning: bool) {
     smol::block_on(bounded(async {
-        let (mut app, handles, _history, requests, _tab) =
-            live_app_with(false, |_| {}, if planning { plan_mode } else { draft_plan });
+        let (mut app, handles, _history, requests, _tab) = if planning {
+            live_app_with(false, |_| {}, plan_mode)
+        } else {
+            live_app_drafting(false)
+        };
         submit(&mut app, &handles, PARENT);
         let request = requests.recv_async().await.unwrap();
         app.run_cmdline(&format!("/goal {GOAL_CONDITION}"), 0)
@@ -3015,7 +3034,7 @@ async fn prompt_in_the_plan(
 #[test]
 fn a_goal_checkin_after_a_plan_handoff_plans_in_no_plan() {
     smol::block_on(bounded(async {
-        let (mut app, handles, _history, requests, tab) = live_app_with(false, |_| {}, draft_plan);
+        let (mut app, handles, _history, requests, tab) = live_app_drafting(false);
         prompt_in_the_plan(&mut app, &handles, &requests).await;
         hand_off_plan(&mut app).await;
         owe_a_checkin(&app, &tab);
@@ -3035,7 +3054,7 @@ fn a_goal_checkin_after_a_plan_handoff_plans_in_no_plan() {
 #[test]
 fn guidance_after_a_plan_handoff_names_the_last_prompted_plan() {
     smol::block_on(bounded(async {
-        let (mut app, handles, _history, requests, tab) = live_app_with(false, |_| {}, draft_plan);
+        let (mut app, handles, _history, requests, tab) = live_app_drafting(false);
         let drafted = app.state.plan.target();
         prompt_in_the_plan(&mut app, &handles, &requests).await;
         hand_off_plan(&mut app).await;
@@ -3083,7 +3102,7 @@ fn guidance_after_a_plan_handoff_names_the_last_prompted_plan() {
 #[test]
 fn a_task_continued_after_a_plan_handoff_reads_the_last_prompted_plan() {
     smol::block_on(bounded(async {
-        let (app, handles, history, requests, tab) = live_app_with(true, |_| {}, draft_plan);
+        let (app, handles, history, requests, tab) = live_app_drafting(true);
         let mut fixture = Fixture::launched(app, handles, history, requests, tab).await;
         let task = fixture.fail_child().await;
         hand_off_plan(&mut fixture.app).await;
@@ -3119,7 +3138,7 @@ fn a_task_continued_after_a_plan_handoff_reads_the_last_prompted_plan() {
 #[test]
 fn a_goal_checkin_after_the_tab_prompts_in_a_plan_again_plans_in_it() {
     smol::block_on(bounded(async {
-        let (mut app, handles, _history, requests, tab) = live_app_with(false, |_| {}, draft_plan);
+        let (mut app, handles, _history, requests, tab) = live_app_drafting(false);
         prompt_in_the_plan(&mut app, &handles, &requests).await;
         hand_off_plan(&mut app).await;
         draft_plan(&mut app);
@@ -3161,7 +3180,7 @@ async fn select_mode_in(
 #[test]
 fn a_controllers_set_mode_on_a_published_tab_keeps_the_plan_unprompted_runs_plan_in() {
     smol::block_on(bounded(async {
-        let (mut app, handles, _history, requests, tab) = live_app_with(false, |_| {}, draft_plan);
+        let (mut app, handles, _history, requests, tab) = live_app_drafting(false);
         prompt_in_the_plan(&mut app, &handles, &requests).await;
         select_mode_in(
             &mut app,
@@ -3699,16 +3718,7 @@ async fn read_plan(request: Request, requests: &flume::Receiver<Request>) -> Req
 #[test]
 fn prompted_and_automatic_runs_alike_read_the_plan_the_tab_plans_in() {
     smol::block_on(bounded(async {
-        let (mut app, handles, _history, requests, _tab) = live_app_with(
-            false,
-            |_| {},
-            |app| {
-                let path = Path::new(&app.state.session.cwd).join(PLAN_FILE);
-                fs::write(&path, PLAN_TEXT).unwrap();
-                fs::set_permissions(&path, Permissions::from_mode(PLAN_FILE_MODE)).unwrap();
-                app.state.plan = PlanState::Drafting(path);
-            },
-        );
+        let (mut app, handles, _history, requests, _tab) = live_app_drafting(false);
         submit(&mut app, &handles, PARENT);
         let request = requests.recv_async().await.unwrap();
         let request = read_plan(request, &requests).await;
