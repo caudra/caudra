@@ -1551,7 +1551,7 @@ pub enum AuthAction {
     /// Authenticate with a provider (interactive if no provider specified)
     Login {
         /// Provider slug (e.g. zai, openai, xai). Omit for interactive selection. With
-        /// --decision: a preset (typesafe, openai), custom, or a configured endpoint name.
+        /// --decision: a preset (typesafe, openai, google), custom, or a configured endpoint name.
         /// With --image: an image backend (e.g. bfl, fal, openai) or an [images.<name>] endpoint.
         provider: Option<String>,
         /// Authentication method: oauth or api-key for Anthropic, OpenAI, and xAI, oauth or import

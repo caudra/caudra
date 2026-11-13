@@ -98,7 +98,7 @@ export function commitActions(commit: GraphCommit, client: Client, git: GitRunne
     ...open,
     client,
     copyId: () => copy(commit.id, "Commit ID"),
-    copyMessage: () => copy(commitMessage(commit), "Message"),
+    copyMessage: () => copy(commitMessage(commit), "Message", true),
     checkout,
     branch: () => branchFrom(commit.id, short),
     tags: commit.refs.filter(ref => ref.kind === "tag").map(ref => ref.name),

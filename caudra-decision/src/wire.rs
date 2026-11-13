@@ -357,7 +357,7 @@ impl DecisionResponse {
     }
 }
 
-fn unique_map<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+pub(crate) fn unique_map<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
     deserializer: D,
 ) -> Result<BTreeMap<String, V>, D::Error> {
     struct UniqueMap<V>(PhantomData<V>);

@@ -1,10 +1,11 @@
-import { QrCodeIcon } from "lucide-react"
+import { CheckIcon, QrCodeIcon } from "lucide-react"
 import { useRef, useState } from "react"
 
 import { InterfacePicker, useChosenInterface } from "@/components/interface-picker"
 import { QrCode } from "@/components/qr-code"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
+import { useCopied } from "@/hooks/use-copied"
 import {
   Dialog,
   DialogContent,
@@ -15,7 +16,6 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog"
 import type { DevicePairing } from "@/devices/api"
-import { copyText } from "@/lib/clipboard"
 import { countdown, useNow } from "@/lib/countdown"
 import { useApp } from "@/store"
 
@@ -29,7 +29,7 @@ type Pairing = { kind: "minting" } | { kind: "minted"; invitation: DevicePairing
 type PairLink = DevicePairing["links"][number]
 
 function LinkCode({ link }: { link: PairLink }) {
-  const [copied, setCopied] = useState(false)
+  const copied = useCopied()
   const host = new URL(link.url).host
   return (
     <figure className="flex flex-col items-center gap-2" data-testid="pair-link">
@@ -38,15 +38,12 @@ function LinkCode({ link }: { link: PairLink }) {
       <Button
         size="sm"
         variant="outline"
-        onClick={() =>
-          void copyText(link.url).then(
-            () => setCopied(true),
-            () => setCopied(false)
-          )
-        }
+        title={copied.said ?? undefined}
+        aria-label={copied.said ?? undefined}
+        onClick={() => void copied.copy(link.url, "Link")}
         data-testid="copy-pair-link"
       >
-        {copied ? "Copied" : "Copy link"}
+        {copied.said ? <><CheckIcon />Copied</> : "Copy link"}
       </Button>
     </figure>
   )

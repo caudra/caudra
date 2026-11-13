@@ -21,7 +21,7 @@ import {
   ContextMenuShortcut,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu"
-import { copy, copyText } from "@/lib/clipboard"
+import { copiedLabel, copy, copyText, sayCopied, sizeOf } from "@/lib/clipboard"
 import type { NodeId } from "@/lib/node"
 import { pressedWithoutPointer } from "@/lib/drag"
 import { COARSE_POINTER, moveKeyboardTo } from "@/lib/soft-keyboard"
@@ -65,6 +65,17 @@ const SCROLL_KEPT = { preventScroll: true }
 const NO_MOUSE_TRACKING = "none"
 const MOUSE = "mouse"
 const SELECTION = "Selection"
+/** One toast for every terminal copy, so a drag that copies its selection as it grows shows one. */
+const COPIED_SOURCE = "terminal"
+
+/** Copies what a terminal's program or its selection gave, says how much
+ * with `said`, and logs `failure` when the browser refuses. */
+function copyFromTerminal(text: string, said: string, failure: string) {
+  copyText(text).then(
+    () => sayCopied(said, COPIED_SOURCE),
+    (error: unknown) => console.debug(failure, error)
+  )
+}
 
 /** Whether the page coming back may hand the keyboard to the terminal on
  * `screen`: not while a dialog is open, nor away from a field the reader was
@@ -284,7 +295,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
         progress: (progress) => updateStatus(id, node, { progress }),
         clipboard: (text) => {
           if (document.hasFocus()) {
-            navigator.clipboard?.writeText(text).catch((error: unknown) => console.debug("Caudra did not copy for the terminal", error))
+            copyFromTerminal(text, `The terminal copied ${sizeOf(text)}`, "Caudra did not copy for the terminal")
           }
         },
         cwd: (cwd) => updateStatus(id, node, { cwd }),
@@ -323,7 +334,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
     })
     const copied = xterm.onSelectionChange(() => {
       const selection = xterm.getSelection()
-      if (selection !== "") copyText(selection).catch((error: unknown) => console.debug("Caudra did not copy the terminal's selection", error))
+      if (selection !== "") copyFromTerminal(selection, copiedLabel(selection, SELECTION, true), "Caudra did not copy the terminal's selection")
     })
     const binary = xterm.onBinary((data) => typedIn(data, link.input(Uint8Array.from(data, (char) => char.charCodeAt(0)))))
     const switched = xterm.buffer.onBufferChange((buffer) => predict.current({ kind: "screen", alternate: buffer.type === ALTERNATE_BUFFER }))
@@ -461,7 +472,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
             moveKeyboardTo(field.current, SCROLL_KEPT)
           }}
         >
-          <ContextMenuItem disabled={!selected} onSelect={() => copy(terminal.current?.getSelection() ?? "", SELECTION)}>
+          <ContextMenuItem disabled={!selected} onSelect={() => copy(terminal.current?.getSelection() ?? "", SELECTION, true, COPIED_SOURCE)}>
             {COPY}
           </ContextMenuItem>
           <ContextMenuItem disabled={!readsClipboard} onSelect={paste}>

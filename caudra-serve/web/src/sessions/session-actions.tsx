@@ -1,6 +1,5 @@
 import { DropdownMenu } from "radix-ui"
 import type { ReactNode } from "react"
-import { toast } from "sonner"
 
 import { SidebarMenuItem, useSidebar } from "@/components/ui/sidebar"
 import { useCoarsePointer } from "@/hooks/use-mobile"
@@ -20,13 +19,13 @@ import {
 import { nodeOf } from "@/lib/node"
 import { FORK_FEATURE } from "@/acp/composer"
 import { machineReachable, useApp, withheld } from "@/store"
-import { copyText } from "@/lib/clipboard"
+import { copy } from "@/lib/clipboard"
 
 export const OPEN_IN_CHAT_TAB = "Open in new chat tab"
 export const OPEN_BESIDE = "Open to the side"
 const OPEN_IN_BROWSER_TAB = "Open in new browser tab"
 const MENU_ITEM =
-  "flex min-h-11 cursor-default items-center rounded-sm px-3 text-sm outline-none focus:bg-accent data-disabled:opacity-40"
+  "flex min-h-11 items-center rounded-sm px-3 text-sm outline-none focus:bg-accent data-disabled:opacity-40"
 
 export default function SessionActions({
   session,
@@ -212,9 +211,7 @@ export default function SessionActions({
             <DropdownMenu.Item
               className={MENU_ITEM}
               onSelect={() =>
-                void copyText(new URL(href, location.origin).href)
-                  .then(() => toast("Session link copied"))
-                  .catch(actionFailed)
+                copy(new URL(href, location.origin).href, "Session link")
               }
             >
               Copy link

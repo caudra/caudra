@@ -1,9 +1,10 @@
-import { LinkIcon } from "lucide-react"
+import { CheckIcon, LinkIcon } from "lucide-react"
 import { useRef, useState } from "react"
 
 import { InterfacePicker, useChosenInterface } from "@/components/interface-picker"
 import { QrCode } from "@/components/qr-code"
 import { Button } from "@/components/ui/button"
+import { useCopied } from "@/hooks/use-copied"
 import {
   Dialog,
   DialogContent,
@@ -15,7 +16,6 @@ import {
 } from "@/components/ui/dialog"
 import { linkCommand, type Invitation } from "@/nodes/api"
 import { useApp } from "@/store"
-import { copyText } from "@/lib/clipboard"
 import { countdown, useNow } from "@/lib/countdown"
 import type { Qr } from "@/lib/qr"
 
@@ -29,7 +29,7 @@ export const MINTING = "Minting an invitation…"
 type Pairing = { kind: "minting" } | { kind: "minted"; invitation: Invitation } | { kind: "refused"; reason: string }
 
 function CopyCommand({ url, qr }: { url: string; qr: Qr | undefined }) {
-  const [copied, setCopied] = useState(false)
+  const copied = useCopied()
   const command = linkCommand(url)
   return (
     <li className="flex flex-col items-center gap-2 rounded-md border bg-muted/30 p-2" data-testid="link-command">
@@ -39,15 +39,12 @@ function CopyCommand({ url, qr }: { url: string; qr: Qr | undefined }) {
         <Button
           size="sm"
           variant="outline"
-          onClick={() =>
-            void copyText(command).then(
-              () => setCopied(true),
-              () => setCopied(false)
-            )
-          }
+          title={copied.said ?? undefined}
+          aria-label={copied.said ?? undefined}
+          onClick={() => void copied.copy(command, "Command")}
           data-testid="copy-link-command"
         >
-          {copied ? "Copied" : "Copy"}
+          {copied.said ? <><CheckIcon />Copied</> : "Copy"}
         </Button>
       </div>
     </li>

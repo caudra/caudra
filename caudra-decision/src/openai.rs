@@ -51,15 +51,15 @@ struct Choice<'a> {
 }
 
 #[derive(Serialize)]
-struct Level {
-    label: String,
+pub(crate) struct Level {
+    pub(crate) label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<String>,
+    pub(crate) description: Option<String>,
 }
 
 impl Level {
     /// A `{label, description}` map keeps its two parts; any other level is its rendered text.
-    fn from_content(level: &Value) -> Result<Self, DecisionError> {
+    pub(crate) fn from_content(level: &Value) -> Result<Self, DecisionError> {
         if let Some(fields) = level.as_object()
             && let Some(Value::String(label)) = fields.get(LEVEL_LABEL)
             && fields
