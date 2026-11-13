@@ -1415,7 +1415,8 @@ fn tree_files(
         .map_err(read_error)?;
     let mut files = Vec::new();
     let mut truncated = false;
-    old.changes()
+    let walked = old
+        .changes()
         .map_err(|error| ScmError::Read(error.to_string()))?
         .options(|options| {
             options.track_rewrites(Some(Rewrites::default()));
@@ -1455,8 +1456,13 @@ fn tree_files(
                 stats,
             });
             Ok(Action::Continue(()))
-        })
-        .map_err(|error| ScmError::Read(error.to_string()))?;
+        });
+    // gix reports a delegate's `Break` as `Cancelled`.
+    if let Err(error) = walked
+        && !truncated
+    {
+        return Err(ScmError::Read(error.to_string()));
+    }
     // Rename tracking holds additions back until every deletion is seen.
     files.sort_by(|a, b| a.relative.cmp(&b.relative));
 
@@ -1591,8 +1597,8 @@ fn worktree_mark(item: &WorktreeItem) -> Option<(GitMark, Option<&BStr>)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConflictKind, GitMark, HistorySource, ID_LENGTH, LineStats, Ref, RefKind, RefTarget, Repo,
-        ScmError, Upstream,
+        COMMIT_DIFF_FILES, ConflictKind, GitMark, HistorySource, ID_LENGTH, LineStats, Ref,
+        RefKind, RefTarget, Repo, ScmError, Upstream,
     };
     use crate::scm::graph::RowKind;
     use gix::bstr::BString;
@@ -2753,6 +2759,27 @@ mod tests {
             ],
             "{WRONG_STATS}"
         );
+    }
+
+    #[test]
+    fn commit_files_stop_at_the_cap_and_say_so() {
+        let tmp = TempDir::new().unwrap();
+        let dir = git_repo(tmp.path(), MAIN);
+        let write_all = |content: &str| {
+            for index in 0..=COMMIT_DIFF_FILES {
+                fs::write(dir.join(format!("file-{index:03}.txt")), content).unwrap();
+            }
+            git(&dir, &["add", "-A"]);
+        };
+        write_all("before\n");
+        commit_at(&dir, "first", TEST_SECONDS);
+        write_all("after\n");
+        let id = commit_at(&dir, "second", TEST_SECONDS + 1);
+
+        let listed = Repo::discover(&dir).unwrap().commit_files(&id).unwrap();
+
+        assert_eq!(listed.files.len(), COMMIT_DIFF_FILES, "{NOT_LISTED}");
+        assert!(listed.truncated, "{NOT_LISTED}");
     }
 
     #[test]
