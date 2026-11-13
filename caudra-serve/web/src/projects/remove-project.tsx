@@ -15,7 +15,7 @@ import { browserProjectKey, isWorktreeTab, type CenterTab } from "@/center/model
 import { terminalLabel } from "@/terminal/api"
 import { nodeOf } from "@/lib/node"
 import { baseName } from "@/lib/paths"
-import { goneTabs, inProject, type Project } from "@/projects/api"
+import { goneTabs, inProject, worktreeName, type Project, type Worktree } from "@/projects/api"
 import { JumpLink, type Jump } from "@/projects/jump"
 import { usePanel, useLeaveSession } from "@/router"
 import { sessionAttention } from "@/sessions/organization"
@@ -24,6 +24,7 @@ import { SHORT_HASH } from "@/workbench/model"
 
 export const REMOVE_PROJECT = "Remove"
 export const REMOVAL_EFFECT = "Its sessions are archived, and its terminals and browser close. Its files stay on disk. It comes back when you work in it again or add it."
+export const WORKTREE_REMOVAL_EFFECT = "Its branch stays, and its sessions move to the main checkout."
 export const WORKING_REFUSES = "A working session refuses the removal until it finishes."
 export const SESSIONS_TO_ARCHIVE = "Sessions to archive"
 export const TERMINALS_TO_CLOSE = "Terminals"
@@ -167,6 +168,27 @@ export function RemoveProjectDialog({ project, close }: { project: Project; clos
         <AlertDialogFooter>
           <AlertDialogCancel>{CANCEL}</AlertDialogCancel>
           <AlertDialogAction variant="destructive" onClick={() => void remove()} data-testid="confirm-remove-project">
+            {REMOVE_PROJECT}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  )
+}
+
+/** Asks before removing a linked `worktree`. */
+export function RemoveWorktreeDialog({ worktree, close }: { worktree: Worktree; close: () => void }) {
+  const removeWorktree = useApp((state) => state.removeWorktree)
+  return (
+    <AlertDialog open onOpenChange={(open) => !open && close()}>
+      <AlertDialogContent data-testid="remove-worktree-dialog">
+        <AlertDialogHeader>
+          <AlertDialogTitle>Remove {worktreeName(worktree)}?</AlertDialogTitle>
+          <AlertDialogDescription>{WORKTREE_REMOVAL_EFFECT}</AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>{CANCEL}</AlertDialogCancel>
+          <AlertDialogAction variant="destructive" onClick={() => void removeWorktree(worktree)} data-testid="confirm-remove">
             {REMOVE_PROJECT}
           </AlertDialogAction>
         </AlertDialogFooter>

@@ -1,6 +1,6 @@
 import { FolderIcon, GitBranchIcon, GitBranchPlusIcon, MessageSquarePlusIcon, PlusIcon, Trash2Icon, XIcon } from "lucide-react"
 import { cn } from "cn"
-import { Fragment, useContext, useState, type ComponentProps, type FormEvent } from "react"
+import { Fragment, useContext, useState, type ComponentProps, type FormEvent, type ReactNode } from "react"
 import { useShallow } from "zustand/react/shallow"
 
 import { UNTITLED } from "@/browser/target"
@@ -8,6 +8,7 @@ import { scopeKey, type WorktreeRef } from "@/center/model"
 import { terminalLabel } from "@/terminal/api"
 import { ServerText } from "@/components/server-text"
 import { Button } from "@/components/ui/button"
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu"
 import { Input } from "@/components/ui/input"
 import { CloneForm, CloneFromService, CloningProjects } from "@/integrations/repositories/clone"
 import { PublishRepository } from "@/integrations/repositories/publish"
@@ -23,6 +24,8 @@ import {
   SidebarMenuSubButton,
   SidebarMenuSubItem,
 } from "@/components/ui/sidebar"
+import { copy } from "@/lib/clipboard"
+import { HOLD_FOR_MENU } from "@/lib/long-press"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { REACH_TEXT } from "@/nodes/machine"
 import { THIS_MACHINE } from "@/nodes/nodes-panel"
@@ -30,7 +33,7 @@ import { baseName } from "@/lib/paths"
 import { NO_PROJECTS, PLACE_SEPARATOR, placeOf, projectGroup, worktreeGroup, worktreeName, type Blocker, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import { JumpLink, PickedContext, useFollowLayout, type Jump } from "@/projects/jump"
 import { FolderPicker } from "@/projects/folder-picker"
-import { RemoveProjectDialog } from "@/projects/remove-project"
+import { RemoveProjectDialog, RemoveWorktreeDialog } from "@/projects/remove-project"
 import { useLeaveSession } from "@/router"
 import { ATTENTION_LABELS, rollUp, sessionAttention } from "@/sessions/organization"
 import { Note } from "@/sessions/session-list"
@@ -60,13 +63,11 @@ const ADD = "Add"
 const BRANCH_NAME = "Branch, or empty for a new name"
 const CANCEL = "Cancel"
 const DISMISS = "Dismiss"
+const COPY_PATH = "Copy path"
+const PATH = "Path"
 
 /** Shows a row's actions once a pointer or the keyboard reaches the row; a small screen always shows them. */
 const ON_ROW = "md:opacity-0 group-hover/row:opacity-100 group-focus-within/row:opacity-100"
-
-export function removalQuestion(worktree: Worktree): string {
-  return `Remove ${worktreeName(worktree)}? Its branch stays, and its sessions move to the main checkout.`
-}
 
 /** Whether `row` is the project or worktree row picked now. */
 function usePicked(row: SessionGroup): boolean {
@@ -133,6 +134,18 @@ function RowAction({
       data-testid={testId}
       {...props}
     />
+  )
+}
+
+/** A row and its action buttons, whose commands `items` also open on a right click or a held finger. */
+function RowMenu({ items, children }: { items: ReactNode; children: ReactNode }) {
+  return (
+    <ContextMenu>
+      <ContextMenuTrigger asChild>
+        <div className={cn("group/row flex items-center", HOLD_FOR_MENU)}>{children}</div>
+      </ContextMenuTrigger>
+      <ContextMenuContent className="w-52">{items}</ContextMenuContent>
+    </ContextMenu>
   )
 }
 
@@ -257,15 +270,20 @@ function WorktreeRow({ worktree, reachable }: { worktree: Worktree; reachable: b
   const picked = usePicked(worktreeGroup(worktree))
   const pick = usePick()
   const chatIn = useApp((state) => state.chatIn)
-  const removeWorktree = useApp((state) => state.removeWorktree)
-  const [confirming, setConfirming] = useState(false)
-  const remove = async () => {
-    setConfirming(false)
-    await removeWorktree(worktree)
-  }
+  const [removing, setRemoving] = useState(false)
+  const newChat = () => void chatIn(worktreeGroup(worktree))
   return (
     <SidebarMenuSubItem data-testid="worktree" data-worktree-id={worktree.id}>
-      <div className="group/row flex items-center">
+      <RowMenu
+        items={
+          <>
+            <ContextMenuItem disabled={!reachable} onSelect={newChat}>{NEW_CHAT}</ContextMenuItem>
+            <ContextMenuItem onSelect={() => copy(worktree.root, PATH)}>{COPY_PATH}</ContextMenuItem>
+            <ContextMenuSeparator />
+            <ContextMenuItem variant="destructive" disabled={!reachable} onSelect={() => setRemoving(true)}>{REMOVE}…</ContextMenuItem>
+          </>
+        }
+      >
         <SidebarMenuSubButton asChild isActive={picked} className="min-w-0 flex-1">
           <button type="button" onClick={() => pick(worktreeGroup(worktree))} title={worktree.root}>
             <GitBranchIcon />
@@ -277,32 +295,15 @@ function WorktreeRow({ worktree, reachable }: { worktree: Worktree; reachable: b
           label={`${REMOVE} ${worktreeName(worktree)}`}
           testId="remove-worktree"
           disabled={!reachable}
-          onClick={() => setConfirming(true)}
+          onClick={() => setRemoving(true)}
         >
           <Trash2Icon />
         </RowAction>
-        <RowAction
-          label={`${NEW_CHAT} in ${worktreeName(worktree)}`}
-          testId="worktree-new-chat"
-          disabled={!reachable}
-          onClick={() => void chatIn(worktreeGroup(worktree))}
-        >
+        <RowAction label={`${NEW_CHAT} in ${worktreeName(worktree)}`} testId="worktree-new-chat" disabled={!reachable} onClick={newChat}>
           <MessageSquarePlusIcon />
         </RowAction>
-      </div>
-      {confirming && reachable && (
-        <div className="flex flex-col gap-1 px-2 py-1 text-xs" data-testid="confirm-removal">
-          <span>{removalQuestion(worktree)}</span>
-          <div className="flex gap-1">
-            <Button size="sm" variant="destructive" className="h-6 text-xs" onClick={() => void remove()} data-testid="confirm-remove">
-              {REMOVE}
-            </Button>
-            <Button size="sm" variant="ghost" className="h-6 text-xs" onClick={() => setConfirming(false)}>
-              {CANCEL}
-            </Button>
-          </div>
-        </div>
-      )}
+      </RowMenu>
+      {removing && reachable && <RemoveWorktreeDialog worktree={worktree} close={() => setRemoving(false)} />}
       <Refusal row={refusalRow(worktree.id, nodeOf(worktree), worktree.instance)} at={{ node: nodeOf(worktree), root: worktree.root, worktree: worktreeRefOf(worktree) }} />
     </SidebarMenuSubItem>
   )
@@ -320,9 +321,20 @@ function ProjectRow({ project, reachable }: { project: Project; reachable: boole
   const linked = project.worktrees?.filter((worktree) => !worktree.main) ?? []
   const main = project.worktrees?.find(worktree => worktree.main)
   const forming = creating && reachable
+  const newChat = () => void chatIn(projectGroup(project))
   return (
     <SidebarMenuItem data-testid="project-item">
-      <div className="group/row flex items-center">
+      <RowMenu
+        items={
+          <>
+            <ContextMenuItem disabled={!reachable} onSelect={newChat}>{NEW_CHAT}</ContextMenuItem>
+            {project.worktrees !== null && <ContextMenuItem disabled={!reachable} onSelect={() => setCreating(true)}>{NEW_WORKTREE}…</ContextMenuItem>}
+            <ContextMenuItem onSelect={() => copy(project.root, PATH)}>{COPY_PATH}</ContextMenuItem>
+            <ContextMenuSeparator />
+            <ContextMenuItem variant="destructive" disabled={!reachable} onSelect={() => setRemoving(true)}>{REMOVE}…</ContextMenuItem>
+          </>
+        }
+      >
         <SidebarMenuButton
           size="sm"
           isActive={picked}
@@ -349,15 +361,10 @@ function ProjectRow({ project, reachable }: { project: Project; reachable: boole
         <RowAction label={`${REMOVE} ${project.name}`} testId="remove-project" disabled={!reachable} onClick={() => setRemoving(true)}>
           <Trash2Icon />
         </RowAction>
-        <RowAction
-          label={`${NEW_CHAT} in ${project.name}`}
-          testId="project-new-chat"
-          disabled={!reachable}
-          onClick={() => void chatIn(projectGroup(project))}
-        >
+        <RowAction label={`${NEW_CHAT} in ${project.name}`} testId="project-new-chat" disabled={!reachable} onClick={newChat}>
           <MessageSquarePlusIcon />
         </RowAction>
-      </div>
+      </RowMenu>
       {removing && reachable && <RemoveProjectDialog project={project} close={() => setRemoving(false)} />}
       {(linked.length > 0 || forming) && (
         <SidebarMenuSub data-testid="worktrees">

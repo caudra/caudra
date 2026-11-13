@@ -22,8 +22,8 @@ import {
   type Project,
   type Worktree,
 } from "@/projects/api"
-import { ProjectTree, removalQuestion } from "@/projects/project-tree"
-import { removalPreview, REMOVAL_EFFECT, SESSIONS_TO_ARCHIVE, TABS_TO_CLOSE, TERMINALS_TO_CLOSE, WORKING, WORKING_REFUSES, type RemovalState } from "@/projects/remove-project"
+import { ProjectTree } from "@/projects/project-tree"
+import { removalPreview, REMOVAL_EFFECT, SESSIONS_TO_ARCHIVE, TABS_TO_CLOSE, TERMINALS_TO_CLOSE, WORKING, WORKING_REFUSES, WORKTREE_REMOVAL_EFFECT, type RemovalState } from "@/projects/remove-project"
 import { appRouter, type AppRouter } from "@/router"
 import type { ListedSession } from "@/sessions/api"
 import { createAppStore, OFFLINE, StoreContext, terminalTab, type AppStore } from "@/store"
@@ -358,15 +358,58 @@ test("a new worktree is created on its branch, picked, and opens a chat there", 
   expect(newSession.mock.calls).toEqual([[CREATED, undefined, SELF_NODE]])
 })
 
-test("removing a worktree asks first, and Cancel removes nothing", async () => {
+const WORKTREE_DIALOG = '[data-testid="remove-worktree-dialog"]'
+const CONFIRM_REMOVE = '[data-testid="confirm-remove"]'
+const menuItem = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((item) => item.textContent === label)
+
+function rightClick(element: Element) {
+  act(() => {
+    element.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 1, clientY: 1 }))
+  })
+}
+
+test("removing a worktree asks in a dialog first, and Cancel removes nothing", async () => {
   const { container, changes } = await shown([APP])
 
   click(container, '[data-testid="remove-worktree"]')
-  expect(container.querySelector('[data-testid="confirm-removal"]')?.textContent).toContain(removalQuestion(APP.worktrees![1]!))
-  click(container, '[data-testid="confirm-removal"] button:last-child')
+  const asked = document.body.querySelector(WORKTREE_DIALOG)!
+  expect(asked.textContent).toContain(`Remove ${BRANCH}?`)
+  expect(asked.textContent).toContain(WORKTREE_REMOVAL_EFFECT)
+  act(() => [...asked.querySelectorAll<HTMLElement>("button")].find((button) => button.textContent === "Cancel")!.click())
 
-  expect(container.querySelector('[data-testid="confirm-removal"]')).toBeNull()
+  expect(document.body.querySelector(WORKTREE_DIALOG)).toBeNull()
   expect(changes()).toEqual([])
+})
+
+test.each([
+  ["a project", PROJECT_ROW, ["New chat", "New worktree…", "Copy path", "Remove…"]],
+  ["a worktree", `${WORKTREE_ROW} button`, ["New chat", "Copy path", "Remove…"]],
+])("a right click on %s row lists its commands", async (_, row, labels) => {
+  const { container } = await shown([APP])
+
+  rightClick(container.querySelector(row)!)
+
+  expect([...document.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent)).toEqual(labels)
+})
+
+test("a worktree row's menu asks before removing it, as its button does", async () => {
+  const { container, changes } = await shown([APP])
+
+  rightClick(container.querySelector(`${WORKTREE_ROW} button`)!)
+  act(() => menuItem("Remove…")!.click())
+  act(() => document.body.querySelector<HTMLElement>(CONFIRM_REMOVE)!.click())
+  await settle()
+
+  expect(changes()).toEqual([{ path: worktreePath("login"), method: "DELETE", body: null }])
+})
+
+test("a project row's menu opens the new worktree form", async () => {
+  const { container } = await shown([APP])
+
+  rightClick(container.querySelector(PROJECT_ROW)!)
+  act(() => menuItem("New worktree…")!.click())
+
+  expect(container.querySelector('[data-testid="new-worktree-form"]')).not.toBeNull()
 })
 
 test("removing the picked worktree picks every project again", async () => {
@@ -374,7 +417,7 @@ test("removing the picked worktree picks every project again", async () => {
   act(() => store.getState().pickProject(LINKED_GROUP))
 
   click(container, '[data-testid="remove-worktree"]')
-  click(container, '[data-testid="confirm-remove"]')
+  click(document.body, CONFIRM_REMOVE)
   await settle()
 
   expect(changes()).toEqual([{ path: worktreePath("login"), method: "DELETE", body: null }])
@@ -391,7 +434,7 @@ test.each([
   act(() => store.getState().pickProject(LINKED_GROUP))
 
   click(container, '[data-testid="remove-worktree"]')
-  click(container, '[data-testid="confirm-remove"]')
+  click(document.body, CONFIRM_REMOVE)
   await settle()
 
   expect(container.querySelector(`${WORKTREE_ROW} ${REFUSAL}`)?.textContent).toBe(refusal)
@@ -548,7 +591,7 @@ test("a refusal links the sessions, changed files and listed terminals it names"
   })
 
   click(container, '[data-testid="remove-worktree"]')
-  click(container, '[data-testid="confirm-remove"]')
+  click(document.body, CONFIRM_REMOVE)
   await settle()
   const blockers = container.querySelector(`${WORKTREE_ROW} [data-testid="refusal-blockers"]`)!
 
