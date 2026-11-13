@@ -11,23 +11,30 @@ import { workbenchClient } from "./client"
 import { noWorktreeReason, selectedWorktree } from "./model"
 import type { CaudraKind } from "./schema"
 
-/** The open session, else the picked row: its directory, and the projects of its process. */
-function useWorkingPlace() {
-  const { sessionId } = usePanel()
+/** The session's directory, else the picked row's while `sessionId` is null,
+ * and the projects of its process. */
+function usePlace(sessionId: string | null) {
   const node = useApp(state => sessionId ? sessionNode(state, sessionId) : nodeOf(state.group))
   const projects = useApp(state => projectsOf(state, node))
   const instance = useApp(state => sessionId ? state.sessions[sessionId]?.instance : state.group?.instance)
   const cwd = useApp(state => sessionId ? state.sessions[sessionId]?.cwd ?? null : state.group?.root ?? null)
-  return { projects: projects?.filter(project => project.instance === instance) ?? null, sessionId, cwd }
+  return { projects: projects?.filter(project => project.instance === instance) ?? null, cwd }
 }
 
+/** The open session's worktree. Once the session is placed outside every
+ * worktree, the picked row's. */
 export function useWorktree() {
-  const { projects, sessionId, cwd } = useWorkingPlace()
-  return selectedWorktree(projects, sessionId, cwd)
+  const { sessionId } = usePanel()
+  const session = usePlace(sessionId)
+  const row = usePlace(null)
+  const failed = useApp(state => sessionId !== null && state.sessions[sessionId]?.readiness === "failed")
+  const placed = failed || (session.cwd !== null && session.projects !== null)
+  return selectedWorktree(session.projects, sessionId, session.cwd) ?? (placed ? selectedWorktree(row.projects, null, row.cwd) : null)
 }
 
 export function useNoWorktreeReason() {
-  const { projects, sessionId, cwd } = useWorkingPlace()
+  const { sessionId } = usePanel()
+  const { projects, cwd } = usePlace(sessionId)
   return noWorktreeReason(projects, sessionId, cwd)
 }
 

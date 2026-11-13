@@ -3,11 +3,12 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { emptySession } from "@/chat/reducer"
 import { SidebarProvider } from "@/components/ui/sidebar"
-import { projectGroup, projectsPath, worktreeGroup, type Project, type Worktree } from "@/projects/api"
+import { projectGroup, projectsPath, worktreeGroup, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import { appRouter, type AppRouter } from "@/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
-import { notInGit, PICK_WORKTREE } from "./model"
+import { notInGit, OUTSIDE_GIT, PICK_WORKTREE } from "./model"
 import WorkbenchPanel from "./panel"
 import WorkbenchPicker from "./picker"
 
@@ -16,6 +17,7 @@ const LINKED = "/work/app.worktrees/login"
 const NOTES = "/work/notes"
 const HOME = "/"
 const PANEL = "changes"
+const SESSION = "s1"
 const UNAVAILABLE = '[data-testid="workbench-unavailable"]'
 const CHOICE = '[data-testid="worktree-choice"]'
 const WORKTREE_ROW = '[data-testid="worktree"]'
@@ -101,7 +103,7 @@ test.each([
 
 test("picking a worktree in the panel leaves the open session for that worktree", async () => {
   const store = await listed()
-  const router = routerAt(`/sessions/s1?panel=${PANEL}`)
+  const router = routerAt(`/sessions/${SESSION}?panel=${PANEL}`)
   await mount(store, router, <WorkbenchPanel />)
 
   clickRow(`${UNAVAILABLE} ${WORKTREE_ROW} button[title="${LINKED}"]`)
@@ -111,6 +113,35 @@ test("picking a worktree in the panel leaves the open session for that worktree"
   expect(router.state.location.pathname).toBe(HOME)
   expect(router.state.location.search).toEqual({ panel: PANEL })
   expect(document.querySelector(UNAVAILABLE)).toBeNull()
+})
+
+async function sessionOutsideGit(group: SessionGroup | null): Promise<AppStore> {
+  const store = await listed()
+  act(() => {
+    store.getState().pickProject(group)
+    store.setState({ sessions: { [SESSION]: emptySession(SESSION, NOTES) } })
+  })
+  return store
+}
+
+test("with a session outside git, the panel and Quick open show the picked worktree", async () => {
+  const store = await sessionOutsideGit(worktreeGroup(LOGIN))
+  await mount(store, routerAt(`/sessions/${SESSION}?panel=${PANEL}`), <>
+    <WorkbenchPanel />
+    <WorkbenchPicker kind="quick" close={() => undefined} />
+  </>)
+
+  expect(document.querySelector(UNAVAILABLE)).toBeNull()
+  expect(document.querySelector(CHOICE)).toBeNull()
+  expect(document.querySelector(QUICK_OPEN_INPUT)).not.toBeNull()
+  expect(document.body.textContent).toContain(LINKED)
+})
+
+test("with a session outside git and every project listed, the panel says why", async () => {
+  const store = await sessionOutsideGit(null)
+  await mount(store, routerAt(`/sessions/${SESSION}?panel=${PANEL}`), <WorkbenchPanel />)
+
+  expect(document.querySelector(UNAVAILABLE)?.textContent).toContain(OUTSIDE_GIT)
 })
 
 test("Quick open with no worktree lists the worktrees, and a pick turns it into Quick open there", async () => {
