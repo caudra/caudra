@@ -12,7 +12,7 @@ import { useIntegrations } from "./use-integrations"
 import { normalizeHost } from "./connection"
 
 export const DISCONNECT_WARNING = "Caudra deletes the saved connection and its credentials. To use this service again, connect again."
-export const SECURE_CONTEXT_REQUIRED = "Use HTTPS or localhost to send a token. This page is not a secure context, so Caudra will not send your credentials."
+export const SECURE_CONTEXT_REQUIRED = "Use HTTPS, localhost, or a Tailscale address to send a token. This page is not a secure context, so Caudra will not send your credentials."
 const CONTROL = "pointer-coarse:min-h-11"
 
 export function tokenHelpUrl(template: string | null, host: string): string | null {
@@ -30,6 +30,8 @@ export function ConnectForm({ descriptor }: { descriptor: Descriptor }) {
   const id = useId()
   const client = useApp(state => state.integrationsClient)
   const refresh = useApp(state => state.refreshIntegrations)
+  const tailnet = useApp(state => state.integrations?.tailnet ?? false)
+  const refused = !window.isSecureContext && !tailnet && descriptor.fields.some(field => field.secret)
   const [source, setSource] = useState(descriptor.sources[0] ?? "token")
   const [host, setHost] = useState(descriptor.fixed_host ?? descriptor.default_host ?? "")
   const tokenUrl = tokenHelpUrl(descriptor.token_url, descriptor.fixed_host ?? host)
@@ -39,7 +41,7 @@ export function ConnectForm({ descriptor }: { descriptor: Descriptor }) {
     event.preventDefault()
     const form = event.currentTarget
     setError(null)
-    if (source === "token" && descriptor.fields.some(field => field.secret) && !window.isSecureContext) {
+    if (source === "token" && refused) {
       setError(new Error(SECURE_CONTEXT_REQUIRED))
       return
     }
@@ -74,7 +76,7 @@ export function ConnectForm({ descriptor }: { descriptor: Descriptor }) {
         <Input id={`${id}-${field.id}`} name={`field:${field.id}`} type={field.secret ? "password" : "text"} placeholder={field.placeholder} required disabled={busy} autoComplete="off" className={CONTROL} />
       </div>)}
       {tokenUrl && <ExternalLink url={tokenUrl}>Create a token</ExternalLink>}
-      {!window.isSecureContext && descriptor.fields.some(field => field.secret) && <p className="text-sm text-muted-foreground">{SECURE_CONTEXT_REQUIRED}</p>}
+      {refused && <p className="text-sm text-muted-foreground">{SECURE_CONTEXT_REQUIRED}</p>}
     </>}
     {error !== null && <IntegrationFailure error={error} />}
     <Button type="submit" disabled={busy || descriptor.sources.length === 0} className={CONTROL}>{busy ? "Connecting…" : "Connect"}</Button>

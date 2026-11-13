@@ -45,7 +45,7 @@ use std::future;
 use std::io::{self, Write};
 #[cfg(unix)]
 use std::mem::MaybeUninit;
-use std::net::{self, SocketAddr};
+use std::net::{self, IpAddr, SocketAddr};
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
 use std::panic;
@@ -74,9 +74,9 @@ use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use jiff::Timestamp;
 use socket2::{Domain, Protocol, Socket, Type};
-#[cfg(unix)]
-use tokio::net::UnixListener;
 use tokio::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 use tokio::runtime::{Builder, Runtime};
 #[cfg(unix)]
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -95,7 +95,7 @@ use devices::Devices;
 use events::EventHub;
 use holder::{PortHolder, by_holder, port_holder};
 use instance::{SERVE_DIRECTORY, ServerUrl};
-use interfaces::{PairInterface, pair_interfaces};
+use interfaces::{PairInterface, is_tailscale, pair_interfaces};
 use lifetime::Lifetime;
 use link::{HostedSessions, LinkHub};
 use node::{LocalNode, Node, NodeState, Nodes, SELF_PREFIX};
@@ -930,10 +930,46 @@ impl Display for Peer {
     }
 }
 
-/// Hands each request on a connection the [`Peer`] at its other end.
+/// Whether a connection runs over Tailscale, which encrypts it end to end:
+/// both of its addresses are tailnet addresses.
+#[derive(Clone, Copy)]
+pub(crate) struct Tailnet(pub bool);
+
+impl Tailnet {
+    fn between(peer: &Peer, local: Option<IpAddr>) -> Self {
+        Self(match (peer, local) {
+            (Peer::Network(remote), Some(local)) => {
+                is_tailscale(remote.ip()) && is_tailscale(local.to_canonical())
+            }
+            _ => false,
+        })
+    }
+}
+
+/// The address a connection reached the server at, if it has one.
+trait LocalIp {
+    fn local_ip(&self) -> Option<IpAddr>;
+}
+
+impl LocalIp for TcpStream {
+    fn local_ip(&self) -> Option<IpAddr> {
+        self.local_addr().ok().map(|addr| addr.ip())
+    }
+}
+
+#[cfg(unix)]
+impl LocalIp for UnixStream {
+    fn local_ip(&self) -> Option<IpAddr> {
+        None
+    }
+}
+
+/// Hands each request on a connection the [`Peer`] at its other end, and
+/// whether the connection runs over [`Tailnet`].
 struct WithPeer<S> {
     service: S,
     peer: Peer,
+    tailnet: Tailnet,
 }
 
 impl<S: Service<http::Request<B>>, B> Service<http::Request<B>> for WithPeer<S> {
@@ -942,7 +978,9 @@ impl<S: Service<http::Request<B>>, B> Service<http::Request<B>> for WithPeer<S> 
     type Future = S::Future;
 
     fn call(&self, mut request: http::Request<B>) -> Self::Future {
-        request.extensions_mut().insert(self.peer.clone());
+        let extensions = request.extensions_mut();
+        extensions.insert(self.peer.clone());
+        extensions.insert(self.tailnet);
         self.service.call(request)
     }
 }
@@ -1014,7 +1052,7 @@ struct Pool<L> {
     limits: Limits,
 }
 
-impl<L: Listener<Addr: Into<Peer>>> Pool<L> {
+impl<L: Listener<Addr: Into<Peer>, Io: LocalIp>> Pool<L> {
     fn new(listener: L, limits: Limits) -> Self {
         Self {
             listener,
@@ -1031,9 +1069,11 @@ impl<L: Listener<Addr: Into<Peer>>> Pool<L> {
             let accepted = async {
                 let slot = Arc::clone(&self.slots).acquire_owned().await.ok()?;
                 let (stream, peer) = self.listener.accept().await;
-                Some((stream, peer.into(), slot))
+                let peer = peer.into();
+                let tailnet = Tailnet::between(&peer, stream.local_ip());
+                Some((stream, peer, tailnet, slot))
             };
-            let (stream, peer, slot) = tokio::select! {
+            let (stream, peer, tailnet, slot) = tokio::select! {
                 () = stop.cancelled() => break,
                 accepted = accepted => match accepted {
                     Some(accepted) => accepted,
@@ -1049,6 +1089,7 @@ impl<L: Listener<Addr: Into<Peer>>> Pool<L> {
                             router.clone().layer(Extension(lifetime.clone())),
                         ),
                         peer,
+                        tailnet,
                     },
                 )
                 .with_upgrades();
@@ -1266,6 +1307,14 @@ mod tests {
     const MAPPED_PEER: &str = "[::ffff:192.0.2.7]:5000";
     const IPV4_PEER: &str = "192.0.2.7:5000";
     const IPV6_PEER: &str = "[2001:db8::7]:5000";
+    const TAILNET_PEER: &str = "100.101.102.103:5000";
+    const TAILNET_LOCAL: &str = "100.64.0.2";
+    const TAILNET_MAPPED_LOCAL: &str = "::ffff:100.64.0.2";
+    const TAILNET_V6_PEER: &str = "[fd7a:115c:a1e0::7]:5000";
+    const TAILNET_V6_LOCAL: &str = "fd7a:115c:a1e0::2";
+    const LAN_LOCAL: &str = "192.0.2.1";
+    const LOOPBACK_PEER: &str = "127.0.0.1:5000";
+    const LOOPBACK_LOCAL: &str = "127.0.0.1";
     const NO_OWN_LINK: &str = "no link for this machine after the ready line";
     const NO_PAIR_LINK: &str = "no pair link for an address another device reaches";
     const SHARED_CODE: &str = "the pair links share the code of this machine's link";
@@ -1335,6 +1384,24 @@ mod tests {
         let peer = Peer::from(addr.parse::<SocketAddr>().unwrap());
 
         assert_eq!(peer.to_string(), shown);
+    }
+
+    #[test_case(TAILNET_PEER, Some(TAILNET_LOCAL), true ; "both_on_the_tailnet")]
+    #[test_case(TAILNET_V6_PEER, Some(TAILNET_V6_LOCAL), true ; "both_on_the_ipv6_tailnet")]
+    #[test_case(TAILNET_PEER, Some(TAILNET_MAPPED_LOCAL), true ; "mapped_local_on_the_tailnet")]
+    #[test_case(IPV4_PEER, Some(TAILNET_LOCAL), false ; "peer_off_the_tailnet")]
+    #[test_case(TAILNET_PEER, Some(LAN_LOCAL), false ; "local_off_the_tailnet")]
+    #[test_case(TAILNET_PEER, None, false ; "no_local_address")]
+    #[test_case(LOOPBACK_PEER, Some(LOOPBACK_LOCAL), false ; "loopback")]
+    fn only_a_connection_between_tailnet_addresses_is_on_the_tailnet(
+        peer: &str,
+        local: Option<&str>,
+        tailnet: bool,
+    ) {
+        let peer = Peer::from(peer.parse::<SocketAddr>().unwrap());
+        let local = local.map(|local| local.parse::<IpAddr>().unwrap());
+
+        assert_eq!(Tailnet::between(&peer, local).0, tailnet);
     }
 
     #[test]
