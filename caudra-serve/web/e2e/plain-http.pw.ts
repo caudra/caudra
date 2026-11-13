@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test"
 import { execFile } from "node:child_process"
-import { mkdir, readFile } from "node:fs/promises"
+import { access, mkdir, readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
@@ -9,6 +9,11 @@ import { CITE_PROMPT, CITE_QUOTE, CITE_REPLY } from "./model"
 import { CITE_LABEL, CITE_REPLY as CITE_REPLY_LABEL } from "../src/chat/cite-source"
 
 const exec = promisify(execFile)
+/** What the terminal's program reads after its copy, with focus reporting on. */
+const FOCUS_LOG = "focus-reports.log"
+const FOCUS_DONE = "focus-reports.done"
+/** The report of the terminal losing focus, as `cat -v` shows it. */
+const FOCUS_OUT = "^[[O"
 
 test("cite, grab and screenshot add to the composer on a page served over plain HTTP", async ({ page }, info) => {
   test.setTimeout(120_000)
@@ -64,6 +69,20 @@ test("cite, grab and screenshot add to the composer on a page served over plain 
     await input.focus()
     await page.keyboard.press("ControlOrMeta+V")
     await expect(input).toHaveValue(project)
+
+    await page.getByRole("button", { name: "New tab", exact: true }).click()
+    await page.getByTestId("new-terminal").click()
+    await expect(page.locator(".xterm-helper-textarea")).toBeFocused()
+    await page.keyboard.type(`printf '\\e[?1004h\\e]52;c;%s\\a' "$(printf hi | base64)"; stty -icanon -echo min 0 time 20; cat -v > ${FOCUS_LOG}; stty sane; printf '\\e[?1004l'; touch ${FOCUS_DONE}`)
+    await page.keyboard.press("Enter")
+    await expect(page.locator("[data-sonner-toast]").filter({ hasText: "Copied to the clipboard" })).toBeVisible()
+    await expect.poll(() => access(join(project, FOCUS_DONE)).then(() => true, () => false), { timeout: 10_000 }).toBe(true)
+    expect(await readFile(join(project, FOCUS_LOG), "utf8")).not.toContain(FOCUS_OUT)
+    await page.getByTestId("close-terminal").click()
+    await input.fill("")
+    await input.focus()
+    await page.keyboard.press("ControlOrMeta+V")
+    await expect(input).toHaveValue("hi")
     expect(errors).toEqual([])
   } finally {
     await app.close()
