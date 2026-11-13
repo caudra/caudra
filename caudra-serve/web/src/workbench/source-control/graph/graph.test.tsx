@@ -12,6 +12,7 @@ import { GRAPH_VIEW } from "../file-view"
 import { mountSourceControl, unmountAll } from "../testing"
 import { FETCH_MORE_COMMITS } from "../use-git"
 import { AUTO_SOURCE, GRAPH_SOURCE_KEY } from "./graph-source"
+import { BRANCH_FILTER, NO_BRANCH_MATCHES } from "./source-menu"
 import { MAX_SEEK_PAGES, PAGE } from "./use-graph"
 
 const STATUS: GitStatus = { branch: "main", conflicts: [], staged: [], unstaged: [], untracked: [], truncated: false }
@@ -458,6 +459,27 @@ test("the Branch menu groups the branches under Local and each remote", async ()
 
   const groups = [...document.querySelectorAll('[role="menu"] [role="group"][aria-label]')].map(group => [group.getAttribute("aria-label"), [...group.querySelectorAll('[role="menuitemradio"]')].map(item => item.textContent)])
   expect(groups).toEqual([["Local", ["main", FEATURE]], ["origin", [UPSTREAM.name]]])
+})
+
+test("the Branch menu's filter has the focus, keeps the branches that match, and Enter shows the first", async () => {
+  const { client } = await mount()
+  await openSourceMenu()
+  await act(async () => menuChoice("Branch").click())
+  const filter = document.querySelector<HTMLInputElement>(`input[aria-label="${BRANCH_FILTER}"]`)!
+  const filterBy = (text: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(filter, text)
+    filter.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+  const shown = () => [...document.querySelectorAll('[role="menu"] [role="group"][aria-label] [role="menuitemradio"]')].map(item => item.textContent)
+  expect(document.activeElement).toBe(filter)
+
+  await filterBy("nothing like it")
+  expect(document.body.textContent).toContain(NO_BRANCH_MATCHES)
+  await filterBy(FEATURE.slice(0, 4).toUpperCase())
+  expect(shown()).toEqual([FEATURE])
+  await act(async () => { filter.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })) })
+
+  expect(lastSource(client)).toEqual({ source: "ref", ref: FEATURE })
 })
 
 test("a stored branch that is gone falls back to Auto", async () => {
