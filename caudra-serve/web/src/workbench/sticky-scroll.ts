@@ -7,8 +7,8 @@ import { highlightTree } from "@lezer/highlight"
 const MAX_STICKY_LINES = 5
 /** The band never covers more than this share of the editor's height. */
 const MAX_BAND_SHARE = 1 / 3
-/** A last line holding only closing brackets ends the scope on the line before it, as in VS Code. */
-const CLOSING_LINE = /^[\s)\]}>;,]*$/
+/** A last line holding only closing brackets or closing tags ends the scope on the line before it, as in VS Code. */
+const CLOSING_LINE = /^(?:\s|[)\]}>;,]|<\/[^\s>]*>)*$/
 const HEADING = /^(?:ATX|Setext)Heading(\d)$/
 const INDENT = /^\s*/
 /** A header must scroll this far above its slot to pin, so a line placed exactly at its slot
@@ -31,19 +31,27 @@ const holdsFunction: Rule = node => {
   for (let child = node.firstChild; child; child = child.nextSibling) if (FUNCTION_VALUES.has(child.name)) return true
   return false
 }
+/** An element with an open tag, unlike a self-closing tag that only spans lines of attributes. */
+const holdsContent: Rule = node => node.firstChild?.name === "OpenTag"
 const rules = (rule: Rule, ...names: string[]) => names.map(name => [name, rule] as const)
 
 const SCRIPT = new Map([
   ...rules(always, "FunctionDeclaration", "ClassDeclaration", "MethodDeclaration", "InterfaceDeclaration", "EnumDeclaration", "NamespaceDeclaration", "TypeAliasDeclaration"),
   ...rules(holdsFunction, "VariableDeclaration", "PropertyDeclaration", "Property"),
 ])
+const STYLE = new Map(rules(always, "RuleSet", "MediaStatement", "SupportsStatement", "KeyframesStatement"))
+/** Markup pins its elements, the definitions in its scripts, and the rules in its styles. */
+const MARKUP = new Map([...SCRIPT, ...STYLE, ...rules(holdsContent, "Element")])
 /** The syntax nodes that pin their first line, by the name of the editor's language. */
 const DEFINITIONS: ReadonlyMap<string, ReadonlyMap<string, Rule>> = new Map([
   ["javascript", SCRIPT],
   ["typescript", SCRIPT],
   ["rust", new Map(rules(always, "FunctionItem", "ImplItem", "TraitItem", "StructItem", "EnumItem", "UnionItem", "ModItem"))],
   ["python", new Map(rules(always, "FunctionDefinition", "ClassDefinition"))],
-  ["css", new Map(rules(always, "RuleSet", "MediaStatement", "SupportsStatement", "KeyframesStatement"))],
+  ["css", STYLE],
+  ["html", MARKUP],
+  ["vue", MARKUP],
+  ["astro", MARKUP],
   ["json", new Map(rules(always, "Property"))],
   ["cpp", new Map(rules(always, "FunctionDefinition", "NamespaceDefinition", "ClassSpecifier", "StructSpecifier", "UnionSpecifier", "EnumSpecifier"))],
   ["go", new Map(rules(always, "FunctionDecl", "MethodDecl", "TypeSpec"))],

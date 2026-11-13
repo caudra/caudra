@@ -367,7 +367,7 @@ mod owned_jobs_tests {
             );
             assert!(reminded(&requests[2]));
             assert_eq!(todo_reminders(&history), 1);
-            assert!(fixture.tasks.work().settling, "{SETTLING_DOES_NOT_HOLD}");
+            assert!(fixture.tasks.work().active, "{SETTLING_DOES_NOT_HOLD}");
             fixture.tasks.shutdown().await.unwrap();
         }));
     }

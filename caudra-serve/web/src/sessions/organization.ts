@@ -48,7 +48,8 @@ export function needsUser(pill: Attention | null): boolean {
   return pill === "approval" || pill === "input" || pill === "failed"
 }
 
-const ROLL_UP: Attention[] = ["approval", "input", "failed", "unseen", "working"]
+/** Every attention, what waits on the user before what only informs. */
+export const ROLL_UP: Attention[] = ["approval", "input", "failed", "unseen", "working"]
 
 /** The one mark for many sessions: what waits on the user before what
  * only informs. */
@@ -78,6 +79,23 @@ export function organize(rows: ListedSession[], pill: (id: string) => Attention 
 /** The listed rows from the top of the sidebar down. */
 export function shownOrder(organized: Organized): ListedSession[] {
   return [...organized.needs, ...organized.pinned, ...organized.recent, ...organized.working]
+}
+
+export interface RailGroup {
+  section: Section
+  rows: ListedSession[]
+}
+
+/** What a collapsed sidebar marks, section by section: every listed row
+ * but those that rest unpinned and seen. */
+export function railRows(organized: Organized, pill: (id: string) => Attention | null): RailGroup[] {
+  const groups: RailGroup[] = [
+    { section: "needs", rows: organized.needs },
+    { section: "pinned", rows: organized.pinned },
+    { section: "recent", rows: organized.recent.filter((row) => pill(row.id) === "unseen") },
+    { section: "working", rows: organized.working },
+  ]
+  return groups.filter((group) => group.rows.length > 0)
 }
 
 /** The row `direction` rows from the session `from` and around the ends,

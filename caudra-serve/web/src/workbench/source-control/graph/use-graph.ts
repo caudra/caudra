@@ -4,6 +4,7 @@ import type { workbenchClient } from "../../client"
 import { errorMessage } from "../../model"
 import type { GitGraph, GraphQuery } from "../../schema"
 import { rowGraph, type GraphRow, type RowGraph } from "./lanes"
+import { originTarget, type OriginTarget } from "./origin"
 
 export const PAGE = 100
 /** Rows a virtualized graph renders past each edge of its viewport. */
@@ -13,8 +14,9 @@ export const MAX_SEEK_PAGES = 20
 const MAX_PAGE = 200
 
 export type GraphCommit = GitGraph["commits"][number]
-/** A row of the graph and its commit, which an incoming or outgoing row lacks. */
-export type GraphItem = { row: GraphRow; commit: GraphCommit | null }
+/** A row of the graph and its commit, which an incoming or outgoing row lacks,
+ * and the session that made the commit, where Caudra recorded one. */
+export type GraphItem = { row: GraphRow; commit: GraphCommit | null; origin?: OriginTarget }
 export type GraphState = {
   items: GraphItem[]
   next: number | null
@@ -23,19 +25,25 @@ export type GraphState = {
   shallow: boolean
   loading: boolean
   error: string | null
+  /** The query, as JSON, that the rows answer. */
+  query: string
 }
 
-const EMPTY: GraphState = { items: [], next: null, head: null, upstream: null, shallow: false, loading: true, error: null }
+const EMPTY: GraphState = { items: [], next: null, head: null, upstream: null, shallow: false, loading: true, error: null, query: "" }
 
-export const itemGraph = ({ row, commit }: GraphItem): RowGraph => rowGraph(row, commit?.parents.length ?? 0, commit?.boundary)
+export const itemGraph = ({ row, commit }: GraphItem): RowGraph => rowGraph(row, commit?.parents.length ?? 0, commit?.boundary, commit?.remote_only)
 
-function items(page: GitGraph): GraphItem[] {
+function items(page: GitGraph, client: ReturnType<typeof workbenchClient>): GraphItem[] {
   const commits = new Map(page.commits.map(commit => [commit.id, commit]))
-  return page.layout.rows.map(row => ({ row, commit: row.id === null ? null : commits.get(row.id) ?? null }))
+  return page.layout.rows.map(row => {
+    const origin = row.id === null ? undefined : page.origins[row.id]
+    return { row, commit: row.id === null ? null : commits.get(row.id) ?? null, ...origin ? { origin: originTarget(origin, client) } : {} }
+  })
 }
 
 /** The graph of `query`, a page at a time. A change of `reload` reads it
- * again from the top, as many commits as were shown, so the scroll stays. */
+ * again from the top, as many commits as were shown, so the scroll stays.
+ * It reads as loading until the rows answer the latest query. */
 export function useGraph(client: ReturnType<typeof workbenchClient>, query: GraphQuery, reload: string) {
   const [state, setState] = useState(EMPTY)
   const request = useRef(0)
@@ -45,13 +53,13 @@ export function useGraph(client: ReturnType<typeof workbenchClient>, query: Grap
   useEffect(() => {
     const id = ++request.current
     if (shownKey.current === key) setState(previous => ({ ...previous, loading: true, error: null }))
-    else { shownKey.current = key; shown.current = 0; setState(EMPTY) }
+    else { shownKey.current = key; shown.current = 0; setState({ ...EMPTY, query: key }) }
     const limit = Math.min(MAX_PAGE, Math.max(PAGE, shown.current))
     client.graph({ ...query, offset: 0, limit }).then(page => {
       if (id !== request.current) return
-      const next = items(page)
+      const next = items(page, client)
       shown.current = page.commits.length
-      setState({ items: next, next: page.next, head: page.head, upstream: page.upstream, shallow: page.shallow, loading: false, error: null })
+      setState({ items: next, next: page.next, head: page.head, upstream: page.upstream, shallow: page.shallow, loading: false, error: null, query: key })
     }, error => { if (id === request.current) setState(previous => ({ ...previous, loading: false, error: errorMessage(error) })) })
   }, [client, key, reload])
   const more = useCallback(() => {
@@ -61,10 +69,10 @@ export function useGraph(client: ReturnType<typeof workbenchClient>, query: Grap
     client.graph({ ...query, offset: state.next, limit: PAGE }).then(page => {
       if (id !== request.current) return
       shown.current += page.commits.length
-      setState(previous => ({ ...previous, items: [...previous.items, ...items(page)], next: page.next, loading: false }))
+      setState(previous => ({ ...previous, items: [...previous.items, ...items(page, client)], next: page.next, loading: false }))
     }, error => { if (id === request.current) setState(previous => ({ ...previous, loading: false, error: errorMessage(error) })) })
   }, [client, key, state.loading, state.next])
-  return { ...state, more }
+  return { ...state, loading: state.loading || state.query !== key, more }
 }
 
 /** Reads further pages while `seeking` names something the loaded rows lack,

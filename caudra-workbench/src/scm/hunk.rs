@@ -110,6 +110,7 @@ mod tests {
             path: PathBuf::from(PATH),
             staged,
             mark: GitMark::Modified,
+            repository: false,
         }
     }
 

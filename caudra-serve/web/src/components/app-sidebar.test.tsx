@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, test } from "bun:test"
+import { afterEach, expect, jest, mock, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
@@ -8,8 +8,9 @@ import { AppSidebar } from "@/components/app-sidebar"
 import { ShellContext, type Shell } from "@/components/shell"
 import { SidebarProvider } from "@/components/ui/sidebar"
 import { TooltipProvider } from "@/components/ui/tooltip"
-import { EVENTS_PATH } from "@/events/stream"
+import { EVENTS_PATH, type SessionStatus } from "@/events/stream"
 import { type ListedSession, type SessionPage } from "@/sessions/api"
+import { badgeCount, CARD_DELAY_MS, MAX_BADGE, markerLabel } from "@/sessions/session-rail"
 import { ALL_PROJECTS } from "@/projects/project-tree"
 import { PLACE_SEPARATOR, projectGroup, type Project } from "@/projects/api"
 import { appRouter } from "@/router"
@@ -38,6 +39,14 @@ const SESSION_ROW = '[data-testid="session-row"]'
 const SIDEBAR_BUTTONS = '[data-testid="sidebar-buttons"]'
 const SETTINGS_BUTTON = '[data-testid="settings"]'
 const SESSION_SEARCH = '[data-testid="session-search"]'
+const SESSION_RAIL = '[data-testid="session-rail"]'
+const RAIL_SESSION = '[data-testid="rail-session"]'
+const RAIL_SUBAGENTS = '[data-testid="rail-subagents"]'
+const RAIL_SHELLS = '[data-testid="rail-shells"]'
+const RAIL_CARD = '[data-testid="rail-card"]'
+const LISTED_SUBAGENTS = 2
+const BUSY_SUBAGENTS = MAX_BADGE + 3
+const BUSY_SHELLS = 2
 /** A session the list has not held. */
 const NEW_SESSION = "fresh"
 const SHELL: Shell = {
@@ -209,9 +218,103 @@ test.each([
   expect(container.querySelector(SETTINGS_BUTTON)!.textContent === "").toBe(railed)
   expect(container.querySelector(SESSION_SEARCH)!.closest(".hidden") !== null).toBe(railed)
   expect(container.querySelector(SESSION_ROW)!.closest(".invisible") !== null).toBe(railed)
+  expect(container.querySelector(SESSION_RAIL) !== null).toBe(railed)
 
   click(container, `${SIDEBAR_BUTTONS} [aria-label="New session"]`)
   expect(SHELL.newSession).toHaveBeenCalledTimes(1)
+})
+
+const statusOf = (session: string, state: SessionStatus["state"]): SessionStatus => ({
+  session,
+  state,
+  holder: "server",
+  subagents: [],
+  more: 0,
+})
+
+const subagent = (index: number) => ({ id: `task-${index}`, name: `subagent ${index}`, started_at_ms: 0 })
+
+test("the rail marks what needs you, the pins, what finished unseen and what works, and opens a session", async () => {
+  const pinned = { ...listedIn("pinned", 0), pinned: true, pinOrder: 1 }
+  const asks = listedIn("asks", 0)
+  const done = listedIn("done", 0)
+  const busy = listedIn("busy", 0)
+  const store = onlineStore()
+  const open = mock()
+  store.setState({
+    listSessions: paged([busy, listedIn("idle", 0), done, pinned, asks]),
+    statuses: {
+      [asks.id]: statusOf(asks.id, { blocked: "permission" }),
+      [busy.id]: {
+        ...statusOf(busy.id, "working"),
+        subagents: Array.from({ length: LISTED_SUBAGENTS }, (_, index) => subagent(index)),
+        more: BUSY_SUBAGENTS - LISTED_SUBAGENTS,
+        shells: BUSY_SHELLS,
+      },
+    },
+    unseenSessions: { [done.id]: true },
+    activeSessionId: pinned.id,
+    open,
+  })
+  const container = mountSidebar(store, false)
+  await settle()
+
+  const markers = [...container.querySelectorAll<HTMLElement>(`${SESSION_RAIL} ${RAIL_SESSION}`)]
+  expect(markers.map((marker) => [marker.dataset.sessionId, marker.dataset.attention, marker.dataset.active])).toEqual([
+    [asks.id, "approval", "false"],
+    [pinned.id, undefined, "true"],
+    [done.id, "unseen", "false"],
+    [busy.id, "working", "false"],
+  ])
+  expect(markers[0]!.getAttribute("aria-label")).toBe(markerLabel(asks.name, "approval"))
+  expect(markers[3]!.getAttribute("aria-label")).toBe(markerLabel(busy.name, "working", BUSY_SUBAGENTS, BUSY_SHELLS))
+  expect(markers.map((marker) => marker.querySelector(RAIL_SUBAGENTS)?.textContent)).toEqual([undefined, undefined, undefined, `${MAX_BADGE}+`])
+  expect(markers.map((marker) => marker.querySelector(RAIL_SHELLS) !== null)).toEqual([false, false, false, true])
+
+  act(() => markers[2]!.click())
+  expect(open).toHaveBeenCalledWith(done)
+})
+
+test("focusing a marker opens its card, and Escape closes it", async () => {
+  const asks = listedIn("asks", 0)
+  const store = onlineStore()
+  store.setState({ listSessions: paged([asks]), statuses: { [asks.id]: statusOf(asks.id, { blocked: "permission" }) } })
+  const container = mountSidebar(store, false)
+  await settle()
+  const marker = container.querySelector<HTMLElement>(`${SESSION_RAIL} ${RAIL_SESSION}`)!
+  jest.useFakeTimers()
+  try {
+    act(() => marker.focus())
+    act(() => jest.advanceTimersByTime(CARD_DELAY_MS))
+    const opened = document.querySelector(RAIL_CARD)?.textContent
+
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+    })
+
+    expect(opened).toContain(asks.name)
+    expect(document.querySelector(RAIL_CARD)).toBeNull()
+    expect(document.activeElement).toBe(marker)
+  } finally {
+    jest.useRealTimers()
+  }
+})
+
+test.each([
+  [1, "1"],
+  [MAX_BADGE, String(MAX_BADGE)],
+  [MAX_BADGE + 1, `${MAX_BADGE}+`],
+])("the badge counts %d subagents as %s", (subagents, shown) => {
+  expect(badgeCount(subagents)).toBe(shown)
+})
+
+test.each([
+  ["nothing", null, 0, null, "fix"],
+  ["a status", "working", 0, null, "fix · Working"],
+  ["what it runs", "working", 1, 1, "fix · Working, 1 subagent, 1 shell running"],
+  ["no shells", null, 3, 0, "fix · 3 subagents"],
+] as const)("a marker's label tells %s", (_, pill, subagents, shells, label) => {
+  expect(markerLabel("fix", pill, subagents, shells)).toBe(label)
 })
 
 test("the scope names whose sessions list, shows the projects only when opened, and closes on a pick", async () => {

@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{
     Counter, Hello, Holder, Inventory, InventorySession, Message, Policy, ProcessKind,
+    StatusActivity, StatusSubagent,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::{INVITATION_TTL, Invitations};
@@ -42,7 +43,7 @@ use caudra_link::{
     LinkOptions, NodeIdentity, PublicIdentity, Session, WIRE_VERSION,
 };
 use caudra_storage::id::CaudraId;
-use caudra_terminal_host::status::{BlockKind, PaneState};
+use caudra_terminal_host::status::{BlockKind, PaneState, PaneSubagent};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
@@ -215,6 +216,8 @@ struct Announced {
     holder: Holder,
     pid: u32,
     state: Option<PaneState>,
+    /// What the session runs, `None` from a node too old to tell it.
+    activity: Option<StatusActivity>,
     offline: bool,
     /// The node's own store saved it, as the node told.
     saved: bool,
@@ -559,9 +562,8 @@ impl LinkHub {
         self.linked()
             .iter()
             .flat_map(|(id, node)| {
-                node.sessions
-                    .iter()
-                    .map(|(&session, announced)| SessionStatus {
+                node.sessions.iter().map(|(&session, announced)| {
+                    let status = SessionStatus {
                         saved: announced.saved,
                         ..SessionStatus::held(
                             session,
@@ -574,7 +576,16 @@ impl LinkHub {
                             announced.state,
                             announced.offline,
                         )
-                    })
+                    };
+                    match announced.activity.as_ref().filter(|_| !announced.offline) {
+                        Some(activity) => status.running(
+                            activity.subagents.iter().map(pane_subagent).collect(),
+                            activity.more,
+                            activity.shells,
+                        ),
+                        None => status,
+                    }
+                })
             })
             .collect()
     }
@@ -713,9 +724,15 @@ impl LinkHub {
                         }
                     })
                 }
-                Ok(Message::Status { session, state, .. }) => {
+                Ok(Message::Status {
+                    session,
+                    state,
+                    activity,
+                    ..
+                }) => {
                     self.tell(id, instance, &session, |announced| {
                         announced.state = parse_state(&state);
+                        announced.activity = activity;
                     });
                     Ok(())
                 }
@@ -785,12 +802,16 @@ impl LinkHub {
         };
         let pid = attached.pid;
         let listed_before = listed(&node.sessions);
-        let mut kept: BTreeMap<CaudraId, (Option<PaneState>, bool)> = BTreeMap::new();
+        let mut kept: BTreeMap<CaudraId, (Option<PaneState>, Option<StatusActivity>, bool)> =
+            BTreeMap::new();
         let instances = &node.instances;
         node.sessions.retain(|session, announced| {
             let theirs = announced.holder.instance == *instance;
             if theirs {
-                kept.insert(*session, (announced.state, announced.saved));
+                kept.insert(
+                    *session,
+                    (announced.state, announced.activity.take(), announced.saved),
+                );
             }
             let gone = !instances
                 .iter()
@@ -804,13 +825,14 @@ impl LinkHub {
             let Ok(session) = announced.session.parse::<CaudraId>() else {
                 continue;
             };
-            let (state, saved) = kept.get(&session).copied().unwrap_or_default();
+            let (state, activity, saved) = kept.remove(&session).unwrap_or_default();
             node.sessions.insert(
                 session,
                 Announced {
                     holder: announced.holder,
                     pid,
                     state,
+                    activity,
                     offline: false,
                     saved,
                 },
@@ -971,6 +993,14 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
         required_features: BTreeSet::new(),
         policy: Policy::default(),
         label: None,
+    }
+}
+
+fn pane_subagent(subagent: &StatusSubagent) -> PaneSubagent {
+    PaneSubagent {
+        id: subagent.id.clone(),
+        name: subagent.name.clone(),
+        started_at_ms: subagent.started_at_ms.0,
     }
 }
 

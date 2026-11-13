@@ -26,7 +26,20 @@ const HEAD_FILE: &str = "HEAD";
 const COMMONDIR_FILE: &str = "commondir";
 const GITDIR_FILE: &str = "gitdir";
 const WORKTREES_DIR: &str = "worktrees";
+const LOCKED_FILE: &str = "locked";
 const CONFIG_FILE: &str = "config";
+/// The entries of [`record_dirs`] whose change can change a listing of the
+/// checkouts: the `worktrees` directory, the branch a checkout has, where a
+/// linked worktree lives and whose it is, the lock `git worktree add` drops
+/// once it is done, and the remotes.
+const RECORD_FILES: [&str; 6] = [
+    WORKTREES_DIR,
+    HEAD_FILE,
+    GITDIR_FILE,
+    COMMONDIR_FILE,
+    LOCKED_FILE,
+    CONFIG_FILE,
+];
 const CORE_SECTION: &str = "core";
 const WORKTREE_KEY: &str = "worktree";
 const BARE_KEY: &str = "bare";
@@ -166,6 +179,37 @@ pub fn members(repository: &RepositoryKey) -> Vec<CheckoutMember> {
         .collect();
     linked.sort_by(|left, right| left.root.cmp(&right.root));
     main.into_iter().chain(linked).collect()
+}
+
+/// The directories holding what [`members`] reads: the common directory,
+/// its `worktrees` directory, and each linked worktree's admin directory.
+/// A watch has to cover each on its own, since git writes what changes a
+/// listing directly in them.
+pub fn record_dirs(repository: &RepositoryKey) -> Vec<PathBuf> {
+    let common = repository.as_path();
+    let worktrees = common.join(WORKTREES_DIR);
+    let admins: Vec<PathBuf> = fs::read_dir(&worktrees)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    [common.to_path_buf(), worktrees]
+        .into_iter()
+        .chain(admins)
+        .collect()
+}
+
+/// Whether a change to `path`, an entry of one of the [`record_dirs`], can
+/// change what [`members`] reads. Everything else there, the index a
+/// `git status` rewrites first among them, cannot.
+pub fn records_change(path: &Path) -> bool {
+    path.parent().and_then(Path::file_name) == Some(OsStr::new(WORKTREES_DIR))
+        || path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| RECORD_FILES.contains(&name))
 }
 
 /// Roots of the other verified checkouts of the repository `project` is in.
@@ -810,5 +854,40 @@ mod tests {
             vec![worktree.join(NESTED), main.join(NESTED)]
         );
         assert_eq!(with_siblings(&only_here), vec![only_here]);
+    }
+
+    #[test]
+    fn record_dirs_name_the_common_directory_and_every_admin_directory() {
+        let (_temp, base) = canonical_tempdir();
+        let (main, _) = linked_pair(&base);
+        let common = main.join(GIT_MARKER);
+
+        assert_eq!(
+            record_dirs(&RepositoryKey(common.clone())),
+            vec![
+                common.clone(),
+                common.join(WORKTREES_DIR),
+                common.join(WORKTREES_DIR).join(ADMIN),
+            ]
+        );
+    }
+
+    #[test_case("worktrees", true ; "worktrees_directory")]
+    #[test_case("worktrees/login", true ; "admin_directory")]
+    #[test_case("HEAD", true ; "head_renamed_from_its_lock")]
+    #[test_case("worktrees/login/HEAD", true ; "linked_head")]
+    #[test_case("worktrees/login/gitdir", true ; "linked_gitdir")]
+    #[test_case("worktrees/login/commondir", true ; "linked_commondir")]
+    #[test_case("worktrees/login/locked", true ; "add_finished")]
+    #[test_case("config", true ; "remotes")]
+    #[test_case("HEAD.lock", false ; "head_lock")]
+    #[test_case("ORIG_HEAD", false ; "orig_head")]
+    #[test_case("index", false ; "index")]
+    #[test_case("index.lock", false ; "index_lock")]
+    #[test_case("worktrees/login/index", false ; "linked_index")]
+    fn records_change_only_for_what_a_listing_reads(relative: &str, changes: bool) {
+        let common = Path::new("/repo").join(GIT_MARKER);
+
+        assert_eq!(records_change(&common.join(relative)), changes);
     }
 }

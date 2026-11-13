@@ -10,7 +10,9 @@ import { SELF_NODE } from "@/lib/node"
 import { appRouter } from "@/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "../../editors"
-import type { CommitDetail, GitGraph, GitStatus } from "../../schema"
+import type { CommitDetail, GitGraph, GitStatus, GraphQuery } from "../../schema"
+import { GRAPH_SOURCE_KEY } from "../graph/graph-source"
+import { SHOWN_ONLY, shownNote } from "../graph/row"
 import { mountSourceControl, unmountAll } from "../testing"
 import { NOT_CLONED } from "./detail"
 import GraphTab, { GRAPH_SPLIT } from "."
@@ -19,13 +21,14 @@ const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 const KEY = worktreeKey(WORKTREE)
 const TAB: WorktreeTab = { kind: "graph", ...WORKTREE }
 const ID = tabId(TAB)
-const COMMIT = { body: null, email: "ada@example.invalid", committed: 1_700_000_000, refs: [], boundary: false }
+const COMMIT = { body: null, email: "ada@example.invalid", committed: 1_700_000_000, refs: [], boundary: false, remote_only: false }
 const C3 = "c3c3c3c3"
 const C2 = "c2c2c2c2"
 const C1 = "c1c1c1c1"
 const COMMITS_PAGE = "https://example.com/team/repo/commit/"
 const BODY = "Explains the change.\nSee https://example.invalid/issue/1"
 const GRAPH: GitGraph = {
+  origins: {},
   commits: [
     { ...COMMIT, id: C3, summary: "Fix login", author: "Ada", parents: [C2], refs: [{ kind: "head", name: "main" }] },
     { ...COMMIT, id: C2, summary: "Add logout", body: BODY, author: "Grace", parents: [C1] },
@@ -42,8 +45,10 @@ const GRAPH: GitGraph = {
 }
 const detailOf = (id: string): CommitDetail => ({
   ...GRAPH.commits.find(commit => commit.id === id)!,
+  origin: null,
   files: [{ path: "src/b.ts", status: "M", stats: { additions: 3, deletions: 1 } }, { path: "a.ts", status: "A", stats: { additions: 1, deletions: 0 } }],
   truncated: false,
+  total: 2,
   web_url: `${COMMITS_PAGE}${id}`,
 })
 const TIP = "e1e1e1e1"
@@ -89,15 +94,17 @@ function onlineStore(): AppStore {
   return store
 }
 
-async function mount(commit?: string, graph = GRAPH) {
+const FIVE_MINUTES = 5 * 60
+
+async function mount(commit?: string, graph: GitGraph | ((query: GraphQuery) => GitGraph) = GRAPH, fetchedAt: number | null = null) {
   const store = onlineStore()
   store.getState().openGraph(WORKTREE, commit)
   const client = {
     worktreeId: WORKTREE.worktree,
-    refs: async () => ({ branches: [], remotes: [], tags: [], current: "main", upstream: null, remote_names: [] }),
-    graph: mock(async () => graph),
+    refs: async () => ({ branches: [], remotes: [], tags: [], current: "main", upstream: null, remote_names: [], branch_states: { default: null, branches: [] }, fetched_at: fetchedAt }),
+    graph: mock(async (query: GraphQuery) => typeof graph === "function" ? graph(query) : graph),
     commitDetail: mock(async (id: string) => detailOf(id)),
-    range: mock(async (_base: string, _head: string) => ({ files: detailOf(C1).files, truncated: false })),
+    range: mock(async (_base: string, _head: string) => ({ files: detailOf(C1).files, truncated: false, total: 2 })),
   }
   const workbench = { status: null, children: { "": { entries: [{ path: "a.ts", kind: "file", symlink: false, bytes: 0 }], truncated: false } }, loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
   publishWorkbench(KEY, { worktree: { id: "w1", root: "/repo" }, client, workbench } as unknown as HostedWorkbench)
@@ -130,6 +137,14 @@ test("opening the graph again shows the tab already open", () => {
   expect(Object.keys(store.getState().center.tabs)).toHaveLength(opened)
   expect(store.getState().center.groups.main!.active).toBe(ID)
   expect(store.getState().revealCommit[ID]?.commit).toBe(C2)
+})
+
+test("the toolbar tells how long ago the repository last fetched, with the time itself on hover", async () => {
+  const fetchedAt = Math.round(Date.now() / 1000) - FIVE_MINUTES
+  await mount(undefined, GRAPH, fetchedAt)
+
+  const fetched = [...document.querySelectorAll("span")].find(span => span.textContent === "Fetched 5 minutes ago")
+  expect(fetched?.title).toBe(new Date(fetchedAt * 1000).toLocaleString())
 })
 
 test("the keyboard moves the selection, and Escape clears it", async () => {
@@ -168,6 +183,18 @@ test("the details show the message, author, hash, parents and files, and a file 
   await act(async () => details()!.querySelector<HTMLElement>('[aria-label="src/b.ts, M"]')!.click())
   const diff = { kind: "diff" as const, ...WORKTREE, path: "src/b.ts", target: "commit" as const, revision: C1 }
   expect(store.getState().center.tabs[tabId(diff)]).toEqual(diff)
+})
+
+test("capped details give the total, say which files they show, and mark their line counts as covering those", async () => {
+  const { client } = await mount()
+  const capped = { ...detailOf(C2), truncated: true, total: 5 }
+  client.commitDetail.mockImplementation(async () => capped)
+  await act(async () => grid().querySelector<HTMLElement>('[aria-label="Add logout"]')!.click())
+
+  const pane = details()!
+  expect(pane.textContent).toContain("2 of 5 files changed")
+  expect(pane.querySelector('[role="note"]')!.textContent).toBe(shownNote(capped))
+  expect(pane.querySelector(`[title="${SHOWN_ONLY}"]`)!.textContent).toBe("+4")
 })
 
 test("a shallow history ends in a notice, and its edge commit's parent reads as not cloned", async () => {
@@ -370,4 +397,26 @@ test("a Git operation the tab starts holds the Source Control panel of the same 
   await act(async () => fetched.resolve(COMMAND_OUTPUT))
   expect(running()).toHaveLength(0)
   expect(stage().disabled).toBe(false)
+})
+
+const REMOTE_WORK = "a0a0a0a0"
+const EVERY_BRANCH: GitGraph = {
+  ...GRAPH,
+  commits: [{ ...COMMIT, id: REMOTE_WORK, summary: "Remote work", author: "Ada", parents: [C3], remote_only: true }, ...GRAPH.commits],
+  layout: { ...GRAPH.layout, rows: [{ id: REMOTE_WORK, kind: "node", column: 0, color: "remote", input: [], output: [{ id: C3, color: "remote" }] }, ...GRAPH.layout.rows] },
+}
+
+test.each<[string, GraphQuery]>([
+  ["local branches", { source: "local" }],
+  ["every branch but a hidden remote's", { source: "all", hide_remotes: ["origin"] }],
+])("a commit the %s leave out shows under every branch, and the chosen filter stays stored", async (_, chosen) => {
+  const stored = JSON.stringify([[KEY, chosen]])
+  localStorage.setItem(GRAPH_SOURCE_KEY, stored)
+  const { client } = await mount(REMOTE_WORK, query => query.source === "all" && !query.hide_remotes?.length ? EVERY_BRANCH : GRAPH)
+  await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)))
+
+  expect(client.graph.mock.calls[0]![0]).toMatchObject(chosen)
+  expect(client.graph.mock.calls.at(-1)![0]).toMatchObject({ source: "all" })
+  expect(selectedRow()).toBe("Remote work")
+  expect(localStorage.getItem(GRAPH_SOURCE_KEY)).toBe(stored)
 })

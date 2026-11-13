@@ -46,6 +46,8 @@ export function useOpenInTab(source?: TabId) {
     file: (worktree: WorktreeRef, path: string, options?: OpenFileOptions) => { openFile(worktree, path, { ...options, ...where }); show() },
     /** Opens the file and selects it in the Files tree, which a desktop shows at once. */
     reveal: (worktree: WorktreeRef, path: string, intent?: OpenIntent) => { openFile(worktree, path, { ...intent, ...where }); revealInFiles(worktree, path); setPanel(phone ? "chat" : "files") },
+    /** Selects a folder in the Files tree without opening anything. */
+    revealFolder: (worktree: WorktreeRef, path: string) => { revealInFiles(worktree, path); setPanel("files") },
     diff: (worktree: WorktreeRef, path: string, target: DiffTarget, options?: DiffOptions) => { openDiff(worktree, path, target, { ...options, ...where }); show() },
     graph: (worktree: WorktreeRef, commit?: string) => { openGraph(worktree, commit); show() },
     commit: (worktree: WorktreeRef, id: string, intent?: OpenIntent) => { openCommit(worktree, id, { ...intent, ...where }); show() },

@@ -3,7 +3,7 @@ import { useVirtualizer } from "@tanstack/react-virtual"
 import { useDefaultLayout, usePanelRef } from "react-resizable-panels"
 import { cn } from "cn"
 import {
-  ArrowDownIcon, ArrowUpIcon, CaseSensitiveIcon, ChevronDownIcon, ChevronUpIcon, CloudDownloadIcon, ListFilterIcon, LoaderCircleIcon,
+  ArrowDownIcon, ArrowUpIcon, CaseSensitiveIcon, ChevronDownIcon, ChevronUpIcon, ListFilterIcon, LoaderCircleIcon,
   LocateFixedIcon, PanelRightIcon, RefreshCwIcon,
 } from "lucide-react"
 
@@ -17,24 +17,28 @@ import { WorkbenchDialog, type ActionDialog } from "../../dialogs"
 import type { HostedWorkbench } from "../../editors"
 import { HostedTab } from "../../hosted-tab"
 import { useOpenInTab, type OpenIntent } from "../../open"
-import type { GraphQuery } from "../../schema"
+import type { GraphSource } from "../../schema"
 import { worktreeRefOf } from "../../use-worktree"
 import { useCommitDetail } from "../commit-detail"
 import { syncState } from "../model"
 import { Action, GitOutputPanel } from "../parts"
+import { FetchButton, useFetched } from "../toolbar"
 import { remoteActions, useGitRunner, useRefs } from "../use-git"
 import { useInWorktree } from "../working-tree"
 import { changesetOf, commitActions, fileCommands } from "../graph/actions"
+import { refStates } from "../graph/format"
 import { ROW_HEIGHT } from "../graph/lanes"
 import { ShallowNotice } from "../graph/row"
-import { AUTO_SOURCE, SourceMenu, sourceLabel } from "../graph/source-menu"
+import { useGraphRequests } from "../graph/requests"
+import { useBranchSessions } from "../graph/session-marks"
+import { ALL_SOURCE, useGraphSource } from "../graph/graph-source"
+import { SourceMenu, sourceLabel } from "../graph/source-menu"
 import { itemGraph, OVERSCAN, useGraph, useSeek, type GraphItem } from "../graph/use-graph"
 import { readColumns, writeColumns, type ColumnSettings } from "./columns"
 import { DetailPane, useChangesetFiles } from "./detail"
 import { matchPosition, searchMatches, stepMatch, type Search } from "./search"
 import { CommitTable } from "./table"
 
-const ALL_SOURCE: GraphQuery = { source: "all" }
 /** The storage id of the split between the commits and the details, which every graph tab shares. */
 export const GRAPH_SPLIT = "caudra-graph-tab-split"
 
@@ -54,8 +58,14 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const smallScreen = useSmallScreen()
   const git = useGitRunner(hosted)
   const refs = useRefs(client, workbench.batch, git.generation)
-  const [query, setQuery] = useState<GraphQuery>(AUTO_SOURCE)
-  const graph = useGraph(client, query, `${workbench.batch.moved}:${git.generation}`)
+  const requests = useGraphRequests(worktree, workbench.batch.moved)
+  const sessions = useBranchSessions(worktree)
+  const states = useMemo(() => refStates(refs, requests, sessions), [refs, requests, sessions])
+  const [chosen, choose] = useGraphSource(worktreeRef, refs)
+  const [seeking, setSeeking] = useState(false)
+  const source = seeking ? ALL_SOURCE : chosen
+  const setSource = (next: GraphSource) => { setSeeking(false); choose(next) }
+  const graph = useGraph(client, source, `${workbench.batch.moved}:${git.generation}`)
   const graphs = useMemo(() => graph.items.map(itemGraph), [graph.items])
   const graphWidth = useMemo(() => graphs.reduce((widest, row) => Math.max(widest, row.width), 0), [graphs])
   const keys = useMemo(() => graph.items.map(itemKey), [graph.items])
@@ -87,6 +97,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const rowPrefix = useId()
   const actions = remoteActions(client, git.run, syncState(refs))
   const busy = !!git.running
+  const fetched = useFetched(refs?.fetched_at ?? null)
 
   const virtualizer = useVirtualizer({ count: graph.items.length, getScrollElement: () => scroll.current, estimateSize: () => ROW_HEIGHT, overscan: OVERSCAN, getItemKey: index => keys[index]! })
   const shown = virtualizer.getVirtualItems()
@@ -103,7 +114,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
     if (pending === null) return
     const index = keys.indexOf(pending)
     if (index >= 0) { select(index, "center"); setPending(null) }
-    else if (exhausted) { if (query.source === "all") setPending(null); else setQuery(ALL_SOURCE) }
+    else if (exhausted) { if (source.source === "all" && !source.hide_remotes?.length) setPending(null); else setSeeking(true) }
   })
   useEffect(() => {
     if (!jump || matches.length === 0) return
@@ -134,8 +145,8 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
     if ((event.metaKey || event.ctrlKey) && event.key === "f") { event.preventDefault(); searchBox.current?.select() }
   }}>
     <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-1 border-b px-2 py-1">
-      <SourceMenu query={query} setQuery={setQuery} refs={refs}>
-        <Button variant="ghost" size="xs" className="max-w-48 rounded-sm" aria-label={`Graph source: ${sourceLabel(query)}`}><ListFilterIcon /><span className="truncate">{sourceLabel(query)}</span></Button>
+      <SourceMenu source={source} setSource={setSource} refs={refs}>
+        <Button variant="ghost" size="xs" className="max-w-48 rounded-sm" aria-label={`Graph source: ${sourceLabel(source)}`}><ListFilterIcon /><span className="truncate">{sourceLabel(source)}</span></Button>
       </SourceMenu>
       <div className="relative flex min-w-40 flex-1 items-center sm:max-w-96">
         <Input ref={searchBox} aria-label="Search commits" placeholder="Search message, author or hash" value={search.query} aria-invalid={noMatch || undefined}
@@ -156,9 +167,10 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
         <Action label="Next Match (Enter)" disabled={matches.length === 0} onClick={() => step(1)}><ChevronDownIcon /></Action>
       </>}
       <span className="flex-1" />
-      {git.running && <span role="status" className="truncate text-xs text-muted-foreground">{git.running}…</span>}
+      {git.running ? <span role="status" className="truncate text-xs text-muted-foreground">{git.running}…</span>
+        : fetched && <span className="truncate text-xs text-muted-foreground" title={fetched.time}>{fetched.text}</span>}
       <Action label="Go to Current History Item" disabled={!graph.head} onClick={() => { if (graph.head) setPending(graph.head) }}><LocateFixedIcon /></Action>
-      <Action label="Fetch" disabled={busy} onClick={() => { void actions.fetch() }}><CloudDownloadIcon /></Action>
+      <FetchButton actions={actions} remotes={refs?.remote_names ?? []} busy={busy} fetchedAt={refs?.fetched_at ?? null} />
       <Action label="Pull" disabled={busy} onClick={() => { void actions.pull() }}><ArrowDownIcon /></Action>
       <Action label="Push" disabled={busy} onClick={() => { void actions.push() }}><ArrowUpIcon /></Action>
       <Action label="Refresh" disabled={busy} onClick={() => { void git.run("Refresh", async () => undefined) }}><RefreshCwIcon className={cn(graph.loading && "animate-spin motion-reduce:animate-none")} /></Action>
@@ -169,7 +181,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
       <ResizablePanel id="commits" minSize="160px" className="flex min-h-0 min-w-0 flex-col">
         <CommitTable label="Commits" items={graph.items} graphs={graphs} graphWidth={graphWidth} columns={columns} setColumns={setColumns}
           selected={selected} select={index => select(index)} activate={activate} search={search} matches={matchSet}
-          markerLabel={markerLabel} actions={commit => commitActions(commit, client, git, setDialog, { view: intent => view(commit.id, intent) })} scroll={scroll} virtualizer={virtualizer}
+          markerLabel={markerLabel} actions={commit => commitActions(commit, client, git, setDialog, { view: intent => view(commit.id, intent) }, { remotes: refs?.remote_names ?? [], states })} states={states} scroll={scroll} virtualizer={virtualizer}
           rowId={index => `${rowPrefix}-${index}`} status={status}
           footer={graph.shallow && graph.next === null && <ShallowNotice actions={actions} busy={busy} />} />
       </ResizablePanel>

@@ -663,6 +663,7 @@ impl App {
                 events.try_send(AgentEvent::QueueItemRemoved {
                     id,
                     message_id: removed.message_id,
+                    failure: None,
                 });
             }
         }

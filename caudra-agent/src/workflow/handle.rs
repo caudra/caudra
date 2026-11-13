@@ -115,6 +115,14 @@ impl WorkflowHandle {
         Self::new(requests, Published::new(WorkflowState::default()))
     }
 
+    /// A handle whose runtime died without closing, so it answers every request
+    /// `Unavailable`.
+    #[cfg(test)]
+    pub(crate) fn disconnected() -> Self {
+        let (requests, _) = flume::unbounded::<(RuntimeRequest, Reply)>();
+        Self::new(requests, Published::new(WorkflowState::default()))
+    }
+
     /// `Unavailable` once the runtime has shut down or died.
     pub async fn request(
         &self,
@@ -248,7 +256,8 @@ impl WorkflowHandle {
         let health = self.health.load();
         SessionWork {
             running: state.runs.iter().any(|run| run.status == RunStatus::Active),
-            settling: state.runs.iter().any(|run| run.outbox_pending),
+            active: false,
+            undelivered: state.runs.iter().any(|run| run.outbox_pending),
             unavailable: **health == RuntimeHealth::Unavailable
                 || (self.requests.is_disconnected() && **health != RuntimeHealth::Closed),
         }

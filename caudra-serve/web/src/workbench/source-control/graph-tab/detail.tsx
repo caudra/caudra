@@ -15,7 +15,8 @@ import { Action, Chevron, ChevronSpace, FileName, Indent, StatusLetter } from ".
 import { changesetFiles, type Changeset, type FileCommands } from "../graph/actions"
 import { relativeTime } from "../graph/format"
 import { paint } from "../graph/lanes"
-import { Badge, CommitFileMenu, OpenFileAction, sum } from "../graph/row"
+import { OriginChip, type OriginTarget } from "../graph/origin"
+import { Badge, ChangedCounts, CommitFileMenu, OpenFileAction, shownNote } from "../graph/row"
 import type { GraphItem } from "../graph/use-graph"
 
 const URL_PATTERN = /(https?:\/\/[^\s<>()]+)/
@@ -116,12 +117,21 @@ export function DetailPane({ item, detail, upstream, close, select, commands, vi
           <dt className="text-muted-foreground">{commit.parents.length === 1 ? "Parent" : "Parents"}</dt>
           <dd className="flex flex-wrap items-center gap-1"><Parents parents={commit.parents} boundary={commit.boundary} verb="Select" go={select} /></dd>
         </>}
+        <OriginRow origin={item.origin} />
       </dl>
       {commit.refs.length > 0 && <div className="flex flex-wrap gap-1">{commit.refs.map(ref => <Badge key={`${ref.kind}:${ref.name}`} reference={ref} color={color} />)}</div>}
       {webUrl && <OpenOnHostButton url={webUrl} />}
       {files}
     </div>
   </section>
+}
+
+/** The session that made a commit, as a row of its details. */
+export function OriginRow({ origin }: { origin?: OriginTarget }) {
+  return origin && <>
+    <dt className="text-muted-foreground">Session</dt>
+    <dd className="flex min-w-0"><OriginChip origin={origin} labelled /></dd>
+  </>
 }
 
 type ParentsProps = { parents: string[]; boundary: boolean; verb: string; go: (id: string) => void }
@@ -145,13 +155,10 @@ function Files({ detail, commands, view }: { detail: RangeFiles; commands: FileC
   const [tree, setTree] = useFileView(GRAPH_VIEW)
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set())
   const stats = new Map(detail.files.map(file => [file.path, file.stats]))
-  const count = detail.files.length
   const first = detail.files[0]
   return <div>
     <div className="flex items-center gap-1 text-xs">
-      <span className="font-semibold">{count} {count === 1 ? "file" : "files"} changed</span>
-      <span className="text-(--git-added)">+{sum(detail, "additions")}</span>
-      <span className="text-destructive">−{sum(detail, "deletions")}</span>
+      <ChangedCounts detail={detail} />
       <span className="flex-1" />
       <FileViewAction tree={tree} setTree={setTree} />
     </div>
@@ -177,8 +184,8 @@ function Files({ detail, commands, view }: { detail: RangeFiles; commands: FileC
           <Chevron open={row.open} /><FileTypeIcon path={row.path} folder open={row.open} /><span className="truncate">{row.name}</span>
         </button>)}
     </div>
-    {count === 0 && <p className="text-xs text-muted-foreground">No files changed.</p>}
-    {detail.truncated && <p className="text-xs text-muted-foreground">More files changed than shown.</p>}
+    {detail.files.length === 0 && <p className="text-xs text-muted-foreground">No files changed.</p>}
+    {detail.truncated && <p role="note" className="text-xs text-muted-foreground">{shownNote(detail)}</p>}
     {view ? <Button variant="secondary" size="sm" className="mt-1 w-full rounded-sm" onClick={view}>View Commit</Button>
       : first && <Button variant="secondary" size="sm" className="mt-1 w-full rounded-sm" onClick={() => commands.openChanges(first, { keep: true })}>Open All Changes</Button>}
   </div>

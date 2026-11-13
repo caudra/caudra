@@ -253,7 +253,7 @@ fn in_place(
 fn frequencies(
     tree: &Tree<'_>,
     budget: &mut Budget,
-) -> Result<BTreeMap<(u16, u64), usize>, FallbackReason> {
+) -> Result<BTreeMap<(u32, u64), usize>, FallbackReason> {
     let mut counts = BTreeMap::new();
     for node in &tree.nodes {
         budget.check()?;

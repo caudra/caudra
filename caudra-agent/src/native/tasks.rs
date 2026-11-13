@@ -50,12 +50,13 @@ impl Project for SessionWork {
     fn project(&self) -> WireSessionWork {
         let Self {
             running,
-            settling,
+            active,
+            undelivered,
             unavailable,
         } = *self;
         WireSessionWork {
             running,
-            settling,
+            settling: active || undelivered,
             unavailable,
         }
     }
@@ -532,7 +533,8 @@ impl RemoteTasks {
         } = self.0.sections.load().sections.work;
         SessionWork {
             running,
-            settling,
+            active: settling,
+            undelivered: false,
             unavailable,
         }
     }

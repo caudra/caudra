@@ -37,7 +37,7 @@ use crate::{
     control::{
         Counter, Heartbeat, Hello, Holder, Inventory, InventorySession, LIVENESS_TIMEOUT,
         MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS, Message, MessageQueue, NodeLabel, PING_INTERVAL,
-        Policy, ProcessKind, read_json, write_json,
+        Policy, ProcessKind, StatusActivity, StatusSubagent, read_json, write_json,
     },
     handshake::HANDSHAKE_DEADLINE,
     identity::{Encoded, Locator, random_id},
@@ -814,6 +814,7 @@ async fn urgent_lane_bypasses_bulk_and_status_coalesces() {
         state: "idle".into(),
         needs_attention: false,
         queue_revision: Counter(0),
+        activity: None,
     };
     queue.push(status(2)).unwrap();
     queue.push(status(1)).unwrap();
@@ -860,6 +861,51 @@ fn changed_reads_back_as_it_was_sent() {
         })
     );
     assert_eq!(Message::decode(&encoded).unwrap(), message);
+}
+
+fn status(activity: Option<StatusActivity>) -> Message {
+    Message::Status {
+        session: SAVED_SESSION.into(),
+        revision: Counter(1),
+        run_id: Counter(0),
+        epoch: Counter(0),
+        state: "working".into(),
+        needs_attention: false,
+        queue_revision: Counter(0),
+        activity,
+    }
+}
+
+#[test]
+fn a_status_reads_back_with_what_its_session_runs() {
+    let message = status(Some(StatusActivity {
+        subagents: vec![StatusSubagent {
+            id: "task".into(),
+            name: "Review".into(),
+            started_at_ms: Counter(7),
+        }],
+        more: 1,
+        shells: 2,
+    }));
+
+    let encoded = message.encode().unwrap();
+
+    assert_eq!(Message::decode(&encoded).unwrap(), message);
+}
+
+#[test_case(None ; "from_an_older_node")]
+#[test_case(Some("later") ; "with_a_field_this_build_does_not_know")]
+fn a_status_reads_without_what_its_session_runs(unknown: Option<&str>) {
+    let mut wire = serde_json::to_value(status(None)).unwrap();
+    wire["v"] = WIRE_VERSION.into();
+    assert!(wire.get("activity").is_none());
+    if let Some(field) = unknown {
+        wire[field] = true.into();
+    }
+
+    let decoded = Message::decode(&serde_json::to_vec(&wire).unwrap()).unwrap();
+
+    assert_eq!(decoded, status(None));
 }
 
 #[test]

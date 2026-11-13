@@ -384,6 +384,8 @@ struct Audience {
     info: Option<(SessionId, SessionInfoUpdate)>,
     /// `None` where nobody is told what the session does.
     activity: Option<Activity>,
+    /// The shell executions the session runs, in a turn or in the background.
+    shells: usize,
     /// The connections told, since the latest turn started or ended, that
     /// they were sent nothing of an update.
     told_unshown: BTreeSet<ConnectionId>,
@@ -472,7 +474,7 @@ impl Audience {
             Ask::Open { rendering, .. } => Some(rendering.block()),
             Ask::Answered => None,
         });
-        activity.tell(session_state(waiting, self.turn.is_some()));
+        activity.tell(session_state(waiting, self.turn.is_some()), self.shells);
     }
 
     fn show_turn(&self, id: ConnectionId, queue: &Queue) {
@@ -968,6 +970,12 @@ impl Outbound {
             activity.subagent_ended(subagent);
             audience.tell_activity();
         }
+    }
+
+    pub(crate) fn shells_running(&self, shells: usize) {
+        let mut audience = locked(&self.0);
+        audience.shells = shells;
+        audience.tell_activity();
     }
 
     pub(crate) fn attached(&self, connection: ConnectionId) -> bool {
@@ -3357,6 +3365,36 @@ mod tests {
                 Vec::new()
             ]
         );
+    }
+
+    #[test]
+    fn running_shells_are_told_as_their_count_changes() {
+        let (_, session, _frames) = opened();
+        let told = watched(&session);
+
+        session.shells_running(2);
+        session.shells_running(2);
+        session.shells_running(0);
+
+        let shells: Vec<usize> = locked(&told)
+            .iter()
+            .map(|activity| activity.shells)
+            .collect();
+        assert_eq!(shells, [0, 2, 0]);
+    }
+
+    #[test]
+    fn a_sink_reported_to_later_hears_the_shells_already_running() {
+        let (_, session, _frames) = opened();
+        session.shells_running(1);
+
+        let told = watched(&session);
+
+        let shells: Vec<usize> = locked(&told)
+            .iter()
+            .map(|activity| activity.shells)
+            .collect();
+        assert_eq!(shells, [1]);
     }
 
     /// A connection cut off at its budget is asked nothing more: a request

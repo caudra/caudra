@@ -215,6 +215,8 @@ pub enum WireEvent {
     QueueItemRemoved {
         id: QueueItemId,
         message_id: Option<CaudraId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<String>,
     },
     QueueChanged {
         revision: u64,
@@ -818,9 +820,14 @@ impl Project for AgentEvent {
             Self::QueueBatchConsumed { items } => WireEvent::QueueBatchConsumed {
                 items: items.project(),
             },
-            Self::QueueItemRemoved { id, message_id } => WireEvent::QueueItemRemoved {
+            Self::QueueItemRemoved {
+                id,
+                message_id,
+                failure,
+            } => WireEvent::QueueItemRemoved {
                 id: *id,
                 message_id: *message_id,
+                failure: failure.clone(),
             },
             Self::QueueChanged { revision } => WireEvent::QueueChanged {
                 revision: *revision,
@@ -1262,9 +1269,15 @@ impl FromWire for AgentEvent {
             WireEvent::QueueBatchConsumed { items } => Self::QueueBatchConsumed {
                 items: FromWire::from_wire(items)?,
             },
-            WireEvent::QueueItemRemoved { id, message_id } => {
-                Self::QueueItemRemoved { id, message_id }
-            }
+            WireEvent::QueueItemRemoved {
+                id,
+                message_id,
+                failure,
+            } => Self::QueueItemRemoved {
+                id,
+                message_id,
+                failure,
+            },
             WireEvent::QueueChanged { revision } => Self::QueueChanged { revision },
             WireEvent::QueueCompactStarted { id, message_id } => {
                 Self::QueueCompactStarted { id, message_id }
@@ -1495,6 +1508,7 @@ pub(crate) mod tests {
     const MODEL_SUFFIX: &str = "(suffix)";
     const DOCUMENT_URL: &str = "https://example.com/a.pdf";
     const DECISION_CAUSE: &str = "slow engine";
+    const STOP_FAILURE: &str = "the workflow runtime is unavailable";
     const REWRITE_GENERATION: u64 = 4;
     const DURATION_MS: u64 = 1_500;
     const MODEL_TOKENS: u32 = 321;
@@ -1998,6 +2012,7 @@ pub(crate) mod tests {
             AgentEvent::QueueItemRemoved {
                 id: QueueItemId::new(),
                 message_id: None,
+                failure: None,
             },
             AgentEvent::QueueChanged { revision: 2 },
             AgentEvent::QueueCompactStarted {
@@ -2333,6 +2348,21 @@ pub(crate) mod tests {
         let sent = wire_json(&envelope(event));
         let body = &sent["envelope"]["event"]["body"];
         assert_eq!(body.pointer(pointer), Some(&expected), "{body}");
+    }
+
+    #[test_case(None, None ; "a_withdrawal_leaves_it_out")]
+    #[test_case(Some(STOP_FAILURE), Some(json!(STOP_FAILURE)) ; "a_failed_start_names_why")]
+    fn a_removal_carries_its_failure_only_when_it_has_one(
+        failure: Option<&str>,
+        sent_as: Option<Value>,
+    ) {
+        let sent = wire_json(&envelope(AgentEvent::QueueItemRemoved {
+            id: QueueItemId::new(),
+            message_id: None,
+            failure: failure.map(str::to_owned),
+        }));
+        let body = &sent["envelope"]["event"]["body"];
+        assert_eq!(body.get("failure"), sent_as.as_ref(), "{body}");
     }
 
     #[test_case(AbandonReason::StreamReset, "stream_reset" ; "a_reset_response")]

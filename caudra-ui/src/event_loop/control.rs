@@ -8354,6 +8354,7 @@ mod tests {
                     AgentEvent::QueueItemRemoved {
                         id: resent_id,
                         message_id: Some(message_id),
+                        failure: None,
                     },
                 );
                 emit(

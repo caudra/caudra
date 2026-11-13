@@ -99,7 +99,7 @@ impl SessionSource for Shown {
             id: self.0,
             title: String::new(),
             project: String::new(),
-            state: None,
+            activity: None,
         }]
     }
 }
@@ -117,7 +117,7 @@ impl SessionSource for Retitled {
             id: self.id,
             title: self.asked.fetch_add(1, Ordering::Relaxed).to_string(),
             project: String::new(),
-            state: None,
+            activity: None,
         }]
     }
 }

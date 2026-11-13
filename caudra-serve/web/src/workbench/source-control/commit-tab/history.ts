@@ -1,16 +1,14 @@
 import { useEffect, useState } from "react"
 
+import type { GraphSource } from "../../schema"
 import type { Client } from "../commit-detail"
+import { ALL_SOURCE } from "../graph/graph-source"
 import { MAX_SEEK_PAGES, PAGE } from "../graph/use-graph"
 
-/** The sources a commit is looked for in, in turn: the graph tab's own first, then every branch. */
-const SOURCES = ["auto", "all"] as const
-
-type Source = (typeof SOURCES)[number]
 /** The commits beside one in the graph's order, newest first. */
 export type Neighbours = { newer: string | null; older: string | null }
 type Walk = { ids: string[]; next: number | null; pages: number; reading: Promise<void> | null }
-type History = { moved: number; walks: Record<Source, Walk> }
+type History = { moved: number; walks: Map<string, Walk> }
 
 const NONE: Neighbours = { newer: null, older: null }
 const MISSING = "missing"
@@ -21,14 +19,26 @@ const walk = (): Walk => ({ ids: [], next: 0, pages: 0, reading: null })
 function historyOf(client: Client, moved: number): History {
   const known = histories.get(client)
   if (known?.moved === moved) return known
-  const fresh = { moved, walks: { auto: walk(), all: walk() } }
+  const fresh = { moved, walks: new Map<string, Walk>() }
   histories.set(client, fresh)
   return fresh
 }
 
+/** The walks a commit is looked for in, in turn: the graph's own source first, then every branch. */
+function walksOf(history: History, source: GraphSource): [GraphSource, Walk][] {
+  return [source, ALL_SOURCE].map(source => {
+    const key = JSON.stringify(source)
+    const known = history.walks.get(key)
+    if (known) return [source, known]
+    const fresh = walk()
+    history.walks.set(key, fresh)
+    return [source, fresh]
+  })
+}
+
 /** Reads the walk's next page, or waits for the read already under way. */
-function readPage(client: Client, source: Source, walk: Walk): Promise<void> {
-  walk.reading ??= client.graph({ source, offset: walk.next!, limit: PAGE }).then(page => {
+function readPage(client: Client, source: GraphSource, walk: Walk): Promise<void> {
+  walk.reading ??= client.graph({ ...source, offset: walk.next!, limit: PAGE }).then(page => {
     walk.ids.push(...page.layout.rows.flatMap(row => (row.id === null ? [] : [row.id])))
     walk.next = page.next
     walk.pages += 1
@@ -36,17 +46,22 @@ function readPage(client: Client, source: Source, walk: Walk): Promise<void> {
   return walk.reading
 }
 
-/** The commits beside `id` in the graph tab's order, read a page at a time
- * and shared by every commit tab of the worktree until git moves. A commit
- * off the graph's own history is looked for among every branch, and one
- * found nowhere has no neighbours. */
-export async function commitNeighbours(client: Client, id: string, moved: number): Promise<Neighbours> {
-  const history = historyOf(client, moved)
-  for (const source of SOURCES) {
-    const walk = history.walks[source]
+/** The commits beside `id` in the order of the graph's `source`, read a
+ * page at a time and shared by every commit tab of the worktree until git
+ * moves. A commit off that history, or one whose history cannot be read, as
+ * of a branch since deleted, is looked for among every branch, and one found
+ * nowhere has no neighbours. */
+export async function commitNeighbours(client: Client, id: string, moved: number, source: GraphSource): Promise<Neighbours> {
+  const walks = walksOf(historyOf(client, moved), source)
+  for (const [index, [source, walk]] of walks.entries()) {
     for (let found = find(walk, id); found !== MISSING; found = find(walk, id)) {
       if (found) return found
-      await readPage(client, source, walk)
+      try {
+        await readPage(client, source, walk)
+      } catch (error) {
+        if (index === walks.length - 1) throw error
+        walk.next = null
+      }
     }
   }
   return NONE
@@ -62,11 +77,11 @@ function find(walk: Walk, id: string): Neighbours | typeof MISSING | null {
 }
 
 /** The neighbours of `id` if the pages read since git last moved already tell them. */
-export function knownNeighbours(client: Client, id: string, moved: number): Neighbours | null {
+export function knownNeighbours(client: Client, id: string, moved: number, source: GraphSource): Neighbours | null {
   const history = histories.get(client)
   if (history?.moved !== moved) return null
-  for (const source of SOURCES) {
-    const found = find(history.walks[source], id)
+  for (const [, walk] of walksOf(history, source)) {
+    const found = find(walk, id)
     if (found !== MISSING) return found
   }
   return NONE
@@ -74,14 +89,14 @@ export function knownNeighbours(client: Client, id: string, moved: number): Neig
 
 /** The neighbours of commit `id`, read while `enabled`. Null while they
  * load or when they could not be read, unless pages read before tell them. */
-export function useCommitNeighbours(client: Client, id: string, moved: number, enabled: boolean): Neighbours | null {
-  const key = `${moved}:${id}`
+export function useCommitNeighbours(client: Client, id: string, moved: number, source: GraphSource, enabled: boolean): Neighbours | null {
+  const key = `${moved}:${JSON.stringify(source)}:${id}`
   const [state, setState] = useState<{ key: string; neighbours: Neighbours } | null>(null)
   useEffect(() => {
     if (!enabled) return
     let live = true
-    commitNeighbours(client, id, moved).then(neighbours => { if (live) setState({ key, neighbours }) }, () => undefined)
+    commitNeighbours(client, id, moved, source).then(neighbours => { if (live) setState({ key, neighbours }) }, () => undefined)
     return () => { live = false }
-  }, [client, id, moved, enabled, key])
-  return state?.key === key ? state.neighbours : knownNeighbours(client, id, moved)
+  }, [client, id, moved, source, enabled, key])
+  return state?.key === key ? state.neighbours : knownNeighbours(client, id, moved, source)
 }

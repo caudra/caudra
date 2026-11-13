@@ -5,8 +5,10 @@ use tree_sitter::Language as ParserLanguage;
 use workcell_source_languages::Language;
 
 const TSX_EXTENSION: &str = "tsx";
+const ASTRO_EXTENSION: &str = "astro";
 const DELIMITERS: &[&str] = &["(", ")", "[", "]", "{", "}", ",", ";", ":", "."];
 const MARKUP_DELIMITERS: &[&str] = &["<", ">", "</", "/>", "=", ",", ";", ":"];
+const ASTRO_DELIMITERS: &[&str] = &["<", ">", "</", "/>", "=", ",", ";", ":", "{", "}", "---"];
 
 const RUST: Support = syntax(
     &[
@@ -215,6 +217,21 @@ const XML: Support = syntax(
 );
 /// 200 corpus pairs: 10183 -> 10134 non-moved changed lines, but 3.5% of pairs worse than the line engine.
 const TLAPLUS: Support = Support::LineOnly;
+/// 200 corpus pairs: 2032 -> 1935 non-moved changed lines, 0% of pairs worse than the line engine.
+const ASTRO: Support = syntax(
+    &[
+        "text",
+        "raw_text",
+        "frontmatter_js_block",
+        "permissible_text",
+        "attribute_js_expr",
+        "attribute_value",
+        "quoted_attribute_value",
+        "attribute_backtick_string",
+        "comment",
+    ],
+    ASTRO_DELIMITERS,
+);
 
 const RULES: &[(Language, Support)] = &[
     (Language::Rust, RUST),
@@ -277,21 +294,36 @@ const fn syntax(atoms: &'static [&'static str], punctuation: &'static [&'static 
 }
 
 /// The grammar a file is diffed with. TSX is its own grammar because the
-/// shared language registry parses `.tsx` with plain TypeScript.
+/// shared language registry parses `.tsx` with plain TypeScript, and Astro
+/// because the registry, which also feeds the source-code tools, has none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Grammar {
     Tsx,
+    Astro,
     Language(Language),
 }
 
 impl Grammar {
     pub(super) fn from_path(path: &Path) -> Option<Self> {
+        let extension = path.extension().and_then(OsStr::to_str);
+        if extension == Some(ASTRO_EXTENSION) {
+            return Some(Self::Astro);
+        }
         let language = Language::from_path(path)?;
-        let grammar = match path.extension().and_then(OsStr::to_str) {
+        let grammar = match extension {
             Some(TSX_EXTENSION) if language == Language::TypeScript => Self::Tsx,
             _ => Self::Language(language),
         };
         grammar.rules().is_some().then_some(grammar)
+    }
+
+    /// The registry language whose tags query fits this grammar's trees.
+    pub(super) fn language(self) -> Option<Language> {
+        match self {
+            Self::Tsx => Some(Language::TypeScript),
+            Self::Astro => None,
+            Self::Language(language) => Some(language),
+        }
     }
 
     pub(super) fn parser(self) -> ParserLanguage {
@@ -299,6 +331,7 @@ impl Grammar {
             Self::Tsx | Self::Language(Language::JavaScript) => {
                 tree_sitter_typescript::LANGUAGE_TSX.into()
             }
+            Self::Astro => tree_sitter_astro_next::LANGUAGE.into(),
             Self::Language(language) => language.grammar(),
         }
     }
@@ -371,12 +404,20 @@ impl Grammar {
     fn rules(self) -> Option<&'static Rules> {
         let language = match self {
             Self::Tsx => Language::TypeScript,
+            Self::Astro => return rules(&ASTRO),
             Self::Language(language) => language,
         };
-        RULES.iter().find_map(|(row, support)| match support {
-            Support::Syntax(rules) if *row == language => Some(rules),
-            _ => None,
-        })
+        RULES
+            .iter()
+            .find(|(row, _)| *row == language)
+            .and_then(|(_, support)| rules(support))
+    }
+}
+
+fn rules(support: &'static Support) -> Option<&'static Rules> {
+    match support {
+        Support::Syntax(rules) => Some(rules),
+        Support::LineOnly => None,
     }
 }
 
@@ -387,7 +428,7 @@ mod tests {
     use test_case::test_case;
     use workcell_source_languages::{ALL, Language};
 
-    use super::{Grammar, RULES, Support};
+    use super::{ASTRO, Grammar, RULES, Support};
 
     const LANGUAGE: &str = "only supported grammars enter the syntax engine";
     const ROW: &str = "every language has exactly one row";
@@ -402,6 +443,8 @@ mod tests {
     #[test_case("a.py", Some(Grammar::Language(Language::Python)); "python")]
     #[test_case("a.go", Some(Grammar::Language(Language::Go)); "go")]
     #[test_case("Makefile", Some(Grammar::Language(Language::Make)); "exact filename")]
+    #[test_case("src/pages/index.astro", Some(Grammar::Astro); "astro")]
+    #[test_case("a.ASTRO", None; "astro is case sensitive")]
     #[test_case("a.json", None; "line only")]
     #[test_case("a.txt", None; "unknown extension")]
     fn path_selects_grammar(path: &str, expected: Option<Grammar>) {
@@ -419,16 +462,20 @@ mod tests {
     #[test]
     fn atom_kinds_exist() {
         let mut missing = Vec::new();
-        for (language, support) in RULES {
+        let grammars = RULES
+            .iter()
+            .map(|(language, support)| (Grammar::Language(*language), support))
+            .chain([(Grammar::Astro, &ASTRO)]);
+        for (grammar, support) in grammars {
             let Support::Syntax(rules) = support else {
                 continue;
             };
-            let parser = Grammar::Language(*language).parser();
+            let parser = grammar.parser();
             for kind in rules.atoms {
                 let named = parser.id_for_node_kind(kind, true);
                 let anonymous = parser.id_for_node_kind(kind, false);
                 if named == 0 && anonymous == 0 {
-                    missing.push(format!("{language:?} {kind}"));
+                    missing.push(format!("{grammar:?} {kind}"));
                 }
             }
         }

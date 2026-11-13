@@ -1,0 +1,112 @@
+import { expect, test } from "bun:test"
+import { renderToStaticMarkup } from "react-dom/server"
+
+import { emptySession } from "@/chat/reducer"
+import type { ChatSession } from "@/chat/types"
+import type { SessionStatus } from "@/events/stream"
+import { nodeIdSchema } from "@/lib/node"
+import type { ListedSession } from "@/sessions/api"
+import { ATTENTION_LABELS } from "@/sessions/organization"
+import { CARD_SUBAGENTS, planProgress, RailCard } from "@/sessions/rail-card"
+import { moreSubagents, shellsLabel, STOPPING } from "@/status/session-status"
+import { createAppStore, OFFLINE, StoreContext, type AppStore } from "@/store"
+
+const APP = "/work/app"
+const SESSION: ListedSession = { id: "s1", cwd: APP, title: null, name: "fix the build" }
+const LISTED = CARD_SUBAGENTS + 1
+const UNLISTED = 2
+const SHELLS = 2
+const NODE = nodeIdSchema.parse("r".repeat(43))
+const SUBAGENTS = '[data-testid="card-subagents"]'
+const SHELL_LINE = 'data-testid="card-shells"'
+const PLAN_LINE = 'data-testid="card-plan"'
+const CONTEXT_LINE = 'data-testid="card-context"'
+
+function store(status: SessionStatus, loaded: boolean): AppStore {
+  const app = createAppStore({
+    fetch: () => new Promise(() => undefined),
+    storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => undefined,
+  })
+  const chat: ChatSession = {
+    ...emptySession(SESSION.id, APP),
+    plan: [
+      { content: "read", priority: "medium", status: "completed" },
+      { content: "edit", priority: "medium", status: "in_progress" },
+      { content: "test", priority: "medium", status: "pending" },
+    ],
+    usage: { used: 50_000, size: 200_000 },
+  }
+  app.setState({ statuses: { [SESSION.id]: status }, sessions: loaded ? { [SESSION.id]: chat } : {} })
+  app.getInitialState = app.getState
+  return app
+}
+
+function card(app: AppStore): HTMLElement {
+  const container = document.createElement("div")
+  container.innerHTML = renderToStaticMarkup(
+    <StoreContext.Provider value={app}>
+      <RailCard session={SESSION} pill="working" />
+    </StoreContext.Provider>
+  )
+  return container
+}
+
+test("a loaded session's card names its first subagents, counts the rest and its shells, and tells its plan and context", () => {
+  const status: SessionStatus = {
+    session: SESSION.id,
+    state: "working",
+    holder: "server",
+    subagents: Array.from({ length: LISTED }, (_, index) => ({ id: `t${index}`, name: `subagent ${index}`, started_at_ms: 0 })),
+    more: UNLISTED,
+    shells: SHELLS,
+    stopping: true,
+  }
+
+  const shown = card(store(status, true))
+  const subagents = shown.querySelector(SUBAGENTS)!
+
+  expect(shown.textContent).toContain(ATTENTION_LABELS.working)
+  expect(shown.textContent).toContain(STOPPING)
+  expect([...subagents.querySelectorAll("a")].map((link) => link.textContent)).toEqual(
+    Array.from({ length: CARD_SUBAGENTS }, (_, index) => `subagent ${index}`)
+  )
+  expect(subagents.textContent).toContain(moreSubagents(LISTED - CARD_SUBAGENTS + UNLISTED))
+  expect(shown.innerHTML).toContain(SHELL_LINE)
+  expect(shown.textContent).toContain(shellsLabel(SHELLS))
+  expect(shown.textContent).toContain(planProgress(1, 3))
+  expect(shown.innerHTML).toContain(CONTEXT_LINE)
+})
+
+test("a session the page has not loaded, whose node went offline, says so and leaves out what it does not know", () => {
+  const status: SessionStatus = {
+    session: SESSION.id,
+    node: NODE,
+    state: "working",
+    holder: "server",
+    subagents: [],
+    more: 0,
+    held_by: { node: NODE, instance: "i1", kind: "headless", pid: 1 },
+    offline: true,
+  }
+
+  const shown = card(store(status, false))
+
+  expect(shown.textContent).toContain(OFFLINE)
+  expect(shown.querySelector(SUBAGENTS)).toBeNull()
+  for (const line of [SHELL_LINE, PLAN_LINE, CONTEXT_LINE]) {
+    expect(shown.innerHTML).not.toContain(line)
+  }
+  expect(shown.textContent).not.toContain(STOPPING)
+})
+
+test.each([
+  [1, 1, "1 of 1 step"],
+  [2, 7, "2 of 7 steps"],
+])("%d done of %d reads as %p", (done, total, label) => {
+  expect(planProgress(done, total)).toBe(label)
+})

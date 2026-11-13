@@ -22,9 +22,11 @@ import { Action, Chevron, StatusLetter } from "../parts"
 import { NOT_IN_WORKTREE, useInWorktree } from "../working-tree"
 import { fileCommands, type FileCommands } from "../graph/actions"
 import { relativeTime } from "../graph/format"
+import { useGraphSource } from "../graph/graph-source"
 import { paint } from "../graph/lanes"
-import { Badge, sum } from "../graph/row"
-import { FileStats, Linked, Parents } from "../graph-tab/detail"
+import { Badge, ChangedCounts, shownNote } from "../graph/row"
+import { originTarget } from "../graph/origin"
+import { FileStats, Linked, OriginRow, Parents } from "../graph-tab/detail"
 import { useCommitNeighbours } from "./history"
 
 const LINE_PX = 20
@@ -50,14 +52,15 @@ function CommitView({ id, tab, shown, focused, hosted }: CommitTabProps & { host
   const { client, workbench, worktree } = hosted
   const commit = tab.id
   const detail = useCommitDetail(client, commit)
-  const neighbours = useCommitNeighbours(client, commit, workbench.batch.moved, shown)
+  const worktreeRef = worktreeRefOf(worktree)
+  const [source] = useGraphSource(worktreeRef, null)
+  const neighbours = useCommitNeighbours(client, commit, workbench.batch.moved, source, shown)
   const replace = useApp(state => state.replaceCenterTab)
   const openInTab = useOpenInTab()
   const [scroller, setScroller] = useState<HTMLDivElement | null>(null)
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set())
   const files = detail?.kind === "ready" ? detail.value.files : []
   const present = useInWorktree(workbench, useMemo(() => files.map(file => file.path), [files]))
-  const worktreeRef = worktreeRefOf(worktree)
   const step = (target: string | null | undefined) => target ? () => replace(id, { ...tab, id: target }) : undefined
   const newer = step(neighbours?.newer)
   const older = step(neighbours?.older)
@@ -84,12 +87,12 @@ function CommitView({ id, tab, shown, focused, hosted }: CommitTabProps & { host
   return <div {...pager.surface} data-testid="commit-pager" className="relative flex min-h-0 min-w-0 flex-1 touch-pan-y touch-pinch-zoom overflow-hidden">
     <div ref={pager.track} className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       <div ref={setScroller} className="min-h-0 flex-1 touch-pan-y touch-pinch-zoom overflow-auto overscroll-contain">
-        <CommitHeader detail={detail.value} newer={newer} older={older} openParent={parent => openInTab.commit(worktreeRef, parent)} showInGraph={() => openInTab.graph(worktreeRef, detail.value.id)} />
+        <CommitHeader detail={detail.value} client={client} newer={newer} older={older} openParent={parent => openInTab.commit(worktreeRef, parent)} showInGraph={() => openInTab.graph(worktreeRef, detail.value.id)} />
         <NearRoot.Provider value={scroller}>
           {files.map(file => <FileSection key={file.path} file={file} client={client} commands={commands} open={!closed.has(file.path)} toggle={() => toggle(file.path)} />)}
         </NearRoot.Provider>
         {files.length === 0 && <p className="wb-empty">No files changed.</p>}
-        {detail.value.truncated && <p role="note" className="px-3 py-2 text-xs text-muted-foreground">This commit changed more files than are shown here.</p>}
+        {detail.value.truncated && <p role="note" className="px-3 py-2 text-xs text-muted-foreground">{shownNote(detail.value)}</p>}
       </div>
       {pager.peeking && neighbours?.newer && <CommitPeek client={client} id={neighbours.newer} className="right-full border-r" />}
       {pager.peeking && neighbours?.older && <CommitPeek client={client} id={neighbours.older} className="left-full border-l" />}
@@ -103,7 +106,7 @@ function CommitPeek({ client, id, className }: { client: Client; id: string; cla
   const detail = useCommitDetail(client, id)
   return <div inert aria-hidden data-testid="commit-peek" className={cn("absolute inset-y-0 w-full overflow-hidden bg-background", className)}>
     {detail?.kind !== "ready" ? <p className="wb-empty">Loading commit…</p> : <>
-      <CommitHeader detail={detail.value} newer={NOOP} older={NOOP} openParent={NOOP} showInGraph={NOOP} />
+      <CommitHeader detail={detail.value} client={client} newer={NOOP} older={NOOP} openParent={NOOP} showInGraph={NOOP} />
       {detail.value.files.map(file => <section key={file.path} className="border-b">
         <FileRow file={file} open toggle={NOOP} commands={PEEK_COMMANDS} />
         <div style={{ minHeight: placeholderHeight(file) }} />
@@ -113,10 +116,9 @@ function CommitPeek({ client, id, className }: { client: Client; id: string; cla
   </div>
 }
 
-type CommitHeaderProps = { detail: CommitDetail; newer?: () => void; older?: () => void; openParent: (id: string) => void; showInGraph: () => void }
+type CommitHeaderProps = { detail: CommitDetail; client: Client; newer?: () => void; older?: () => void; openParent: (id: string) => void; showInGraph: () => void }
 
-function CommitHeader({ detail, newer, older, openParent, showInGraph }: CommitHeaderProps) {
-  const count = detail.files.length
+function CommitHeader({ detail, client, newer, older, openParent, showInGraph }: CommitHeaderProps) {
   return <header aria-label="Commit" className="space-y-3 border-b p-4 text-[13px]">
     <div>
       <h2 className="text-base font-semibold break-words whitespace-pre-wrap"><Linked text={detail.summary} /></h2>
@@ -136,6 +138,7 @@ function CommitHeader({ detail, newer, older, openParent, showInGraph }: CommitH
         <dt className="text-muted-foreground">{detail.parents.length === 1 ? "Parent" : "Parents"}</dt>
         <dd className="flex flex-wrap items-center gap-2"><Parents parents={detail.parents} boundary={detail.boundary} verb="Open" go={openParent} /></dd>
       </>}
+      <OriginRow origin={detail.origin ? originTarget(detail.origin, client) : undefined} />
     </dl>
     {detail.refs.length > 0 && <div className="flex flex-wrap gap-1">{detail.refs.map(ref => <Badge key={`${ref.kind}:${ref.name}`} reference={ref} color={paint("current")} />)}</div>}
     <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -143,9 +146,7 @@ function CommitHeader({ detail, newer, older, openParent, showInGraph }: CommitH
         <Action label="Newer Commit (←)" disabled={!newer} onClick={newer}><ChevronLeftIcon /></Action>
         <Action label="Older Commit (→)" disabled={!older} onClick={older}><ChevronRightIcon /></Action>
       </span>
-      <span className="font-semibold">{count} {count === 1 ? "file" : "files"} changed</span>
-      <span className="text-(--git-added)">+{sum(detail, "additions")}</span>
-      <span className="text-destructive">−{sum(detail, "deletions")}</span>
+      <ChangedCounts detail={detail} />
       <span className="flex-1" />
       <Button variant="outline" size="xs" onClick={showInGraph}><GitGraphIcon />Show in Graph</Button>
       {detail.web_url && <OpenOnHostButton url={detail.web_url} />}

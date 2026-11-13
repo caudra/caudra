@@ -1,0 +1,16 @@
+=== before
+---
+import Layout from "../layouts/Layout.astro";
+const title = "Getting [-started-]";
+---
+<Layout title={title}>
+  <h1>{title}</h1>
+</Layout>
+=== after
+---
+import Layout from "../layouts/Layout.astro";
+const title = "Getting {+going+}";
+---
+<Layout title={title}>
+  <h1>{title}</h1>
+</Layout>

@@ -256,6 +256,10 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
             "/worktrees/{id}/git/branch/delete",
             post(git::delete_branch),
         )
+        .route(
+            "/worktrees/{id}/git/remote-branch/delete",
+            post(git::delete_remote_branch),
+        )
         .route("/worktrees/{id}/git/tag/delete", post(git::delete_tag))
         .route(
             "/worktrees/{id}/git/checkout-detached",

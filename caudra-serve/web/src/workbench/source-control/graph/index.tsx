@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { useVirtualizer } from "@tanstack/react-virtual"
-import { ArrowDownIcon, ArrowUpIcon, CloudDownloadIcon, GitGraphIcon, ListFilterIcon, LocateFixedIcon, RefreshCwIcon } from "lucide-react"
+import { ArrowDownIcon, ArrowUpIcon, GitGraphIcon, ListFilterIcon, LocateFixedIcon, RefreshCwIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu"
@@ -8,17 +8,22 @@ import { WorkbenchDialog, type ActionDialog } from "../../dialogs"
 import type { HostedWorkbench } from "../../editors"
 import { errorMessage } from "../../model"
 import { useOpenInTab } from "../../open"
-import type { GitRefs, GraphQuery, RangeFiles } from "../../schema"
+import type { GitRefs, RangeFiles } from "../../schema"
 import { useShownCommit, worktreeRefOf } from "../../use-worktree"
 import { FileViewAction, GRAPH_VIEW, useFileView, viewLabel } from "../file-view"
 import { changeRows, syncState, toggled, type ChangeRow } from "../model"
 import { Action, Section } from "../parts"
+import { FetchButton } from "../toolbar"
 import { remoteActions, type GitRunner } from "../use-git"
 import { useInWorktree } from "../working-tree"
 import { changesetFiles, changesetOf, commitActions, fileCommands, type Changeset } from "./actions"
+import { refStates } from "./format"
 import { laneLines, LANE_WIDTH, ROW_HEIGHT, type RowGraph } from "./lanes"
-import { CommitFileRow, CommitFolderRow, CommitRow, FILE_INDENT, GRAPH_ROW, inHoverCard, Lanes, ShallowNotice, type LaneLines } from "./row"
-import { AUTO_SOURCE, SourceMenu } from "./source-menu"
+import { CommitFileRow, CommitFolderRow, CommitRow, FILE_INDENT, GRAPH_ROW, inHoverCard, Lanes, ShallowNotice, shownNote, type LaneLines } from "./row"
+import { useGraphSource } from "./graph-source"
+import { useGraphRequests } from "./requests"
+import { useBranchSessions } from "./session-marks"
+import { SourceMenu } from "./source-menu"
 import { itemGraph, OVERSCAN, useGraph, useSeek, type GraphCommit, type GraphItem } from "./use-graph"
 
 type Detail = RangeFiles | { error: string }
@@ -39,8 +44,8 @@ type GraphSectionProps = { hosted: HostedWorkbench; git: GitRunner; refs: GitRef
 export function GraphSection({ hosted, git, refs, shown, open, toggle, className }: GraphSectionProps) {
   const { client, workbench, worktree } = hosted
   const openInTab = useOpenInTab()
-  const [query, setQuery] = useState<GraphQuery>(AUTO_SOURCE)
-  const graph = useGraph(client, query, `${workbench.batch.moved}:${git.generation}`)
+  const [source, setSource] = useGraphSource(worktreeRefOf(worktree), refs)
+  const graph = useGraph(client, source, `${workbench.batch.moved}:${git.generation}`)
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set())
   const current = useShownCommit(worktree)
   const [seen, setSeen] = useState<string | null>(null)
@@ -64,6 +69,9 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
   const requested = useRef(new Set<string>())
   const scroll = useRef<HTMLDivElement>(null)
   const actions = remoteActions(client, git.run, syncState(refs))
+  const requests = useGraphRequests(worktree, workbench.batch.moved)
+  const sessions = useBranchSessions(worktree)
+  const states = useMemo(() => refStates(refs, requests, sessions), [refs, requests, sessions])
   const busy = !!git.running
 
   const loadDetail = (changeset: Changeset) => {
@@ -96,7 +104,7 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
       else {
         for (const change of changeRows(detail.files, tree, closed[key] ?? new Set())) result.push({ kind: "change", key: `${key}:${change.kind}:${change.path}`, changeset, row: change, lanes })
         if (detail.files.length === 0) result.push({ kind: "note", key: `${key}:empty`, text: "No files changed", lanes })
-        if (detail.truncated) result.push({ kind: "note", key: `${key}:truncated`, text: "More files changed than shown", lanes })
+        if (detail.truncated) result.push({ kind: "note", key: `${key}:truncated`, text: shownNote(detail), lanes })
       }
     }
     if (graph.loading && graph.items.length > 0) result.push({ kind: "loading", key: "loading" })
@@ -145,14 +153,14 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
   const lineActions = (commit: GraphCommit) => commitActions(commit, client, git, setDialog, {
     view: () => openInTab.commit(worktreeRefOf(worktree), commit.id),
     showInGraph: () => openInTab.graph(worktreeRefOf(worktree), commit.id),
-  })
+  }, { remotes: refs?.remote_names ?? [], states })
   const markerLabel = (item: GraphItem) => item.row.kind === "incoming" ? `Incoming Changes${graph.upstream ? ` (${graph.upstream.name})` : ""}` : "Outgoing Changes"
 
   return <Section title="Graph" open={open} toggle={toggle} className={className} actions={<>
     <Action label="Open Graph" onClick={() => openInTab.graph(worktreeRefOf(worktree))}><GitGraphIcon /></Action>
-    <SourceMenu query={query} setQuery={setQuery} refs={refs} extra={<DropdownMenuItem onSelect={() => setTree(!tree)}>{viewLabel(tree)}</DropdownMenuItem>}><Button variant="ghost" size="icon-xs" className="rounded-sm" aria-label="Graph source"><ListFilterIcon /></Button></SourceMenu>
+    <SourceMenu source={source} setSource={setSource} refs={refs} extra={<DropdownMenuItem onSelect={() => setTree(!tree)}>{viewLabel(tree)}</DropdownMenuItem>}><Button variant="ghost" size="icon-xs" className="rounded-sm" aria-label="Graph source"><ListFilterIcon /></Button></SourceMenu>
     <Action label="Go to Current History Item" disabled={!graph.head} onClick={goToCurrent}><LocateFixedIcon /></Action>
-    <Action label="Fetch" disabled={busy} onClick={() => { void actions.fetch() }}><CloudDownloadIcon /></Action>
+    <FetchButton actions={actions} remotes={refs?.remote_names ?? []} busy={busy} fetchedAt={refs?.fetched_at ?? null} />
     <Action label="Pull" disabled={busy} onClick={() => { void actions.pull() }}><ArrowDownIcon /></Action>
     <Action label="Push" disabled={busy} onClick={() => { void actions.push() }}><ArrowUpIcon /></Action>
     <Action label="Refresh" disabled={busy} onClick={() => { void git.run("Refresh", async () => undefined) }}><RefreshCwIcon /></Action>
@@ -172,7 +180,7 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
               expanded={line.changeset ? expanded.has(line.changeset.key) : undefined} current={line.item.commit?.id === current} toggle={line.changeset ? () => toggleChangeset(line.changeset!) : undefined}
               card={!!line.item.commit && card === line.item.commit.id} setCard={line.item.commit ? cardFor(line.item.commit.id) : undefined}
               detail={line.changeset ? detailOf(details[line.changeset.key]) : undefined} loadDetail={() => { if (line.changeset) loadDetail(line.changeset) }}
-              actions={line.item.commit ? lineActions(line.item.commit) : undefined} />
+              actions={line.item.commit ? lineActions(line.item.commit) : undefined} states={states} />
               : line.kind === "change" ? line.row.kind === "file"
                 ? <CommitFileRow row={line.row} lanes={line.lanes} tree={tree} commands={fileCommands(openInTab, worktreeRefOf(worktree), line.changeset, present)} />
                 : <CommitFolderRow row={line.row} lanes={line.lanes} toggle={() => toggleFolder(line.changeset.key, line.row.path)} />

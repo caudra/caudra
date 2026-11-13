@@ -25,7 +25,7 @@ export function contextPercent(usage: NonNullable<Usage>): number {
 }
 
 /** How full the context window is, as a bar and a share. */
-function Gauge({ usage }: { usage: NonNullable<Usage> }) {
+export function Gauge({ usage }: { usage: NonNullable<Usage> }) {
   const fill = useRef<HTMLSpanElement>(null)
   const percent = contextPercent(usage)
   useLayoutEffect(() => {

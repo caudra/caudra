@@ -221,6 +221,23 @@ pub struct InventorySession {
     pub private: bool,
 }
 
+/// A subagent a session runs, as a status tells it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusSubagent {
+    pub id: String,
+    pub name: String,
+    pub started_at_ms: Counter,
+}
+
+/// What a session runs beside its state: the subagents it lists, oldest
+/// first, how many more it runs, and its shell commands still running.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusActivity {
+    pub subagents: Vec<StatusSubagent>,
+    pub more: usize,
+    pub shells: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UrgentAction {
@@ -248,6 +265,9 @@ pub enum Message {
         state: String,
         needs_attention: bool,
         queue_revision: Counter,
+        /// Absent from a node too old to tell it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        activity: Option<StatusActivity>,
     },
     Ping {
         nonce: String,

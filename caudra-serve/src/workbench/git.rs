@@ -1,5 +1,7 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
+use std::ops::Not;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
@@ -14,16 +16,21 @@ use caudra_diff::{ENGINE_REVISION, Effort};
 use caudra_files::fs::confined::{self, MAX_FILE_BYTES, Root};
 use caudra_files::fs::tree::GitMark;
 use caudra_files::scm::ops::{
-    self, BranchRequest, CommitRequest, DeleteBranchRequest, DeleteTagRequest, FetchRequest,
-    GitOutput, OpsError, PublishRequest, Published, PullRequest, PushRequest, Ran, RevisionRequest,
-    Runner, StashAction, StashEntryRequest, StashRequest, SwitchRequest, TagRequest, Undone,
+    self, BranchRequest, CommitRequest, DeleteBranchRequest, DeleteRemoteBranchRequest,
+    DeleteTagRequest, FetchRequest, GitOutput, OpsError, PublishRequest, Published, PullRequest,
+    PushRequest, Ran, RevisionRequest, Runner, StashAction, StashEntryRequest, StashRequest,
+    SwitchRequest, TagRequest, Undone,
 };
 use caudra_files::scm::remote::WebRemote;
 use caudra_files::scm::repo::{
-    BlobSides, Commit, CommitPath, GraphPage, HISTORY_WALK_LIMIT, HistorySource, HunkAction,
-    HunkEdit, HunkError, IndexKind, IndexedFile, LineStats, Ref, RefKind, Refs, Repo, Stash,
-    Template, TemplatePaths, Upstream,
+    BlobSides, BranchStates, Commit, CommitPath, GraphPage, HISTORY_WALK_LIMIT, HistorySource,
+    HunkAction, HunkEdit, HunkError, IndexKind, IndexedFile, LineStats, Ref, RefKind, Refs, Repo,
+    ScmError, Stash, Template, TemplatePaths, Upstream,
 };
+use caudra_storage::commit_origins::CommitOrigin;
+use caudra_storage::commit_spool::CommitSpool;
+use caudra_storage::id::CaudraId;
+use caudra_storage::sessions::{SessionDatabase, SessionError};
 use caudra_terminal_host::bounded_process::{
     Finished, ProcessError, ProcessGroups, run_apart, run_detached,
 };
@@ -31,6 +38,8 @@ use http::header::ETAG;
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use thiserror::Error;
+use tracing::warn;
 
 use super::diffs::StructureKey;
 use super::files::{bytes_response, not_modified, preview_type};
@@ -54,6 +63,7 @@ pub(super) const NO_TEXT_DIFF: &str = "A binary file has no text diff to preview
 pub(super) const NO_SIDE: &str = "This side of the diff has no such file";
 const PREVIEW_LIMITED: &str = "Too many diff previews for this worktree. Try again shortly";
 pub(super) const REF_REQUIRED: &str = "Name the branch, remote branch or tag whose history to show";
+pub(super) const HIDDEN_REMOTES: &str = "List the remotes to hide as a JSON list of remote names";
 pub(super) const HUNK_TARGET: &str =
     "Stage or revert a hunk of the working tree's changes, or unstage a hunk of the staged ones";
 pub(super) const TEMPLATE_PATHS: &str =
@@ -72,6 +82,9 @@ pub(super) struct StatusEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
     pub status: String,
+    /// Another repository inside this one, which the browser can only reveal.
+    #[serde(skip_serializing_if = "Not::not")]
+    pub repository: bool,
 }
 
 /// Where the repository lives on its code host, so the hub can find the
@@ -111,6 +124,8 @@ pub(super) struct StatusReply {
 enum GraphSource {
     #[default]
     Auto,
+    Local,
+    Tracked,
     All,
     Ref,
 }
@@ -121,6 +136,8 @@ pub(super) struct GraphQuery {
     source: GraphSource,
     #[serde(rename = "ref")]
     reference: Option<String>,
+    /// A JSON list of the remotes whose branches `all` leaves out.
+    hide_remotes: Option<String>,
     #[serde(default)]
     offset: usize,
     #[serde(default = "graph_page")]
@@ -132,11 +149,48 @@ fn graph_page() -> usize {
 }
 
 #[derive(Serialize)]
+pub(super) struct GraphReply {
+    #[serde(flatten)]
+    pub page: GraphPage,
+    /// The session that made each commit of the page a session made.
+    pub origins: BTreeMap<String, CommitOriginReply>,
+}
+
+#[derive(Serialize)]
+pub(super) struct CommitOriginReply {
+    pub session: CaudraId,
+    pub title: String,
+    pub cwd: String,
+}
+
+impl From<CommitOrigin> for CommitOriginReply {
+    fn from(origin: CommitOrigin) -> Self {
+        Self {
+            session: origin.session,
+            title: origin.title,
+            cwd: origin.cwd,
+        }
+    }
+}
+
+/// Why the sessions that made some commits could not be read.
+#[derive(Debug, Error)]
+enum OriginsError {
+    #[error(transparent)]
+    Repository(#[from] ScmError),
+    #[error(transparent)]
+    Store(#[from] SessionError),
+}
+
+#[derive(Serialize)]
 pub(super) struct RefsReply {
     #[serde(flatten)]
     pub refs: Refs,
     pub upstream: Option<Upstream>,
     pub remote_names: Vec<String>,
+    pub branch_states: BranchStates,
+    /// When the repository last fetched, in Unix seconds.
+    pub fetched_at: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -160,11 +214,15 @@ pub(super) struct CommitDetail {
     pub refs: Vec<Ref>,
     pub files: Vec<CommitFile>,
     pub truncated: bool,
+    /// How many paths changed, those left out of `files` included.
+    pub total: usize,
     /// The commit's page on the code host the upstream remote lives on.
     pub web_url: Option<String>,
     /// Whether the commit sits at a shallow clone's edge, its parents never
     /// fetched.
     pub boundary: bool,
+    /// The session that made the commit, when a session did.
+    pub origin: Option<CommitOriginReply>,
 }
 
 #[derive(Deserialize)]
@@ -178,6 +236,8 @@ pub(super) struct RangeQuery {
 pub(super) struct RangeReply {
     pub files: Vec<CommitFile>,
     pub truncated: bool,
+    /// How many paths changed, those left out of `files` included.
+    pub total: usize,
 }
 
 #[derive(Serialize)]
@@ -407,6 +467,7 @@ pub(super) fn status_of(root: &Root) -> Result<StatusReply, ApiError> {
             path: change.relative,
             from: change.from,
             status: change.mark.letter().to_owned(),
+            repository: change.repository,
         };
         match change.mark {
             GitMark::Conflicted => reply.conflicts.push(entry),
@@ -422,13 +483,23 @@ pub(super) async fn graph(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Query(query): Query<GraphQuery>,
-) -> Result<Json<GraphPage>, ApiError> {
+) -> Result<Json<GraphReply>, ApiError> {
     if query.limit == 0 || query.limit > MAX_GRAPH_PAGE || query.offset > HISTORY_WALK_LIMIT {
         return Err(ApiError::bad(GRAPH_RANGE));
     }
     let source = match query.source {
         GraphSource::Auto => HistorySource::Auto,
-        GraphSource::All => HistorySource::All,
+        GraphSource::Local => HistorySource::Local,
+        GraphSource::Tracked => HistorySource::Tracked,
+        GraphSource::All => HistorySource::All {
+            hidden_remotes: query
+                .hide_remotes
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|_| ApiError::bad(HIDDEN_REMOTES))?
+                .unwrap_or_default(),
+        },
         GraphSource::Ref => HistorySource::Ref(
             query
                 .reference
@@ -436,14 +507,59 @@ pub(super) async fn graph(
                 .ok_or_else(|| ApiError::bad(REF_REQUIRED))?,
         ),
     };
+    let node = Arc::clone(&state);
     run(state, id, Access::Read, move |root, _| {
-        Ok(Json(repository(root)?.graph(
-            &source,
-            query.offset,
-            query.limit,
-        )?))
+        let repo = repository(root)?;
+        let page = repo.graph(&source, query.offset, query.limit)?;
+        let commits: Vec<&str> = page
+            .history
+            .commits
+            .iter()
+            .map(|listed| listed.commit.id.as_str())
+            .collect();
+        let origins = origins_of(&node, &repo, &commits);
+        Ok(Json(GraphReply { page, origins }))
     })
     .await
+}
+
+/// The sessions this node shows that made any of `commits`. They only
+/// annotate the history, so a store that cannot say leaves them out.
+fn origins_of(
+    node: &NodeState,
+    repo: &Repo,
+    commits: &[&str],
+) -> BTreeMap<String, CommitOriginReply> {
+    read_origins(node, repo, commits).unwrap_or_else(|error| {
+        warn!(
+            %error,
+            workdir = %repo.workdir().display(),
+            commits = commits.len(),
+            "could not read which sessions made these commits"
+        );
+        BTreeMap::new()
+    })
+}
+
+fn read_origins(
+    node: &NodeState,
+    repo: &Repo,
+    commits: &[&str],
+) -> Result<BTreeMap<String, CommitOriginReply>, OriginsError> {
+    if commits.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let database = SessionDatabase::open_state(&node.state_dir)?;
+    if let Err(error) = database.ingest_commit_spool(&CommitSpool::new(&node.state_dir)) {
+        warn!(%error, "could not store the commits waiting in the commit spool");
+    }
+    let visible = node.host.session_visibility().snapshot(&node.state_dir)?;
+    Ok(database
+        .commit_origins(&repo.common_dir()?, commits)?
+        .into_iter()
+        .filter(|(_, origin)| visible.contains(origin.session))
+        .map(|(commit, origin)| (commit, origin.into()))
+        .collect())
 }
 
 pub(super) async fn refs(
@@ -456,6 +572,8 @@ pub(super) async fn refs(
             refs: repo.refs()?,
             upstream: repo.upstream()?,
             remote_names: repo.remote_names()?,
+            branch_states: repo.branch_states()?,
+            fetched_at: repo.fetched_at()?,
         }))
     })
     .await
@@ -467,6 +585,7 @@ pub(super) async fn commit_detail(
     Query(query): Query<CommitQuery>,
 ) -> Result<Json<CommitDetail>, ApiError> {
     ops::checked_id(&query.id)?;
+    let node = Arc::clone(&state);
     run(state, id, Access::Read, move |root, _| {
         let repo = repository(root)?;
         let commit = repo.commit(&query.id)?;
@@ -475,8 +594,10 @@ pub(super) async fn commit_detail(
             refs: refs_at(repo.refs()?, &commit.id),
             files: commit_files(listed.files),
             truncated: listed.truncated,
+            total: listed.total,
             web_url: repo.web_remote()?.map(|web| web.commit_url(&commit.id)),
             boundary: repo.boundary(&commit.id)?,
+            origin: origins_of(&node, &repo, &[commit.id.as_str()]).remove(&commit.id),
             commit,
         }))
     })
@@ -495,6 +616,7 @@ pub(super) async fn range(
         Ok(Json(RangeReply {
             files: commit_files(listed.files),
             truncated: listed.truncated,
+            total: listed.total,
         }))
     })
     .await
@@ -825,6 +947,9 @@ async fn mutate(
                 return Err(ApiError::bad(PATHS_REQUIRED));
             }
             root.entry_path(path, true)?;
+            if !matches!(mutation, Mutation::Unstage) {
+                repo.refuse_repository(path)?;
+            }
         }
         for path in request.paths {
             match mutation {
@@ -1079,6 +1204,18 @@ pub(super) async fn delete_branch(
 ) -> Result<Json<GitOutput>, ApiError> {
     git_command(state, lifetime, id, move |repo, runner| {
         ops::delete_branch(repo, runner, request)
+    })
+    .await
+}
+
+pub(super) async fn delete_remote_branch(
+    State(state): State<Arc<NodeState>>,
+    Extension(lifetime): Extension<Lifetime>,
+    Path(id): Path<String>,
+    Json(request): Json<DeleteRemoteBranchRequest>,
+) -> Result<Json<GitOutput>, ApiError> {
+    git_command(state, lifetime, id, move |repo, runner| {
+        ops::delete_remote_branch(repo, runner, request)
     })
     .await
 }

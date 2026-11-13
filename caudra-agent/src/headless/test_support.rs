@@ -1263,6 +1263,13 @@ pub(super) async fn wait_for_turn(events: &NativeSubscription) {
     }
 }
 
+/// Waits until the loop rests after what it took up, nudging it to look again.
+pub(super) async fn loop_rested(handle: &InteractiveHandle) {
+    let idle = handle.idle_watch.arm();
+    handle.mode_route.changed.notify(usize::MAX);
+    idle.recv_async().await.unwrap();
+}
+
 pub(super) fn prompt(message: &str) -> AgentInput {
     AgentInput {
         message: message.into(),

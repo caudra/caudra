@@ -9,6 +9,7 @@ import {
   moreSubagents,
   SessionHolder,
   SessionSubagents,
+  shellsLabel,
   subagentsLabel,
 } from "@/status/session-status"
 import type { PaneState, SessionStatus as Status } from "@/events/stream"
@@ -18,6 +19,7 @@ const ID = "s1"
 const MARKUP_NAME = "<b>explore</b>"
 const STATUS_LINE = 'data-testid="session-status"'
 const SUBAGENTS = 'data-testid="subagents"'
+const SESSION_SHELLS = 'data-testid="session-shells"'
 const NOT_LISTED = 3
 const NODE = nodeIdSchema.parse("r".repeat(43))
 const NODE_SHORT = "rrrrrrrr…"
@@ -124,6 +126,13 @@ test.each([
   expect(subagentsLabel(count)).toBe(label)
 })
 
+test.each([
+  [1, "1 shell running"],
+  [NOT_LISTED, `${NOT_LISTED} shells running`],
+])("%p shells read as %p", (count, label) => {
+  expect(shellsLabel(count)).toBe(label)
+})
+
 test("subagents list by name as text, and the ones not listed are counted", () => {
   const subagents = [{ id: "t1", name: MARKUP_NAME, started_at_ms: 0 }]
 
@@ -135,6 +144,23 @@ test("subagents list by name as text, and the ones not listed are counted", () =
   expect(markup).toContain('href="/sessions/s1?panel=tasks&amp;task=t1"')
 })
 
-test("a session without subagents lists none", () => {
-  expect(render(store(status("working", "server")), <SessionSubagents id={ID} />)).not.toContain(SUBAGENTS)
+test("a session that runs shells but no subagents lists the shells", () => {
+  const statuses = { [ID]: { ...status("working", "server")[ID]!, shells: NOT_LISTED } }
+
+  const markup = render(store(statuses), <SessionSubagents id={ID} />)
+
+  expect(markup).toContain(SESSION_SHELLS)
+  expect(markup).toContain(shellsLabel(NOT_LISTED))
+})
+
+test.each([
+  ["says nothing of its shells", undefined],
+  ["runs no shells", 0],
+])("a session without subagents that %s lists none", (_, shells) => {
+  const statuses = { [ID]: { ...status("working", "server")[ID]!, shells } }
+
+  const markup = render(store(statuses), <SessionSubagents id={ID} />)
+
+  expect(markup).not.toContain(SUBAGENTS)
+  expect(markup).not.toContain(SESSION_SHELLS)
 })

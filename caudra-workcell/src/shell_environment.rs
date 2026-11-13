@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 
+use caudra_agent::commit_capture::CommitCapture;
 use caudra_agent::secrets::SessionSecrets;
 use caudra_agent::shell_environment::local_shell_overlay;
 use caudra_config::sandbox::SandboxName;
@@ -27,8 +28,13 @@ pub(crate) const BUILT_IN_ONLY: &str =
 pub(crate) fn local_shell_environment(
     config: &ShellEnvConfig,
     secrets: Option<&SessionSecrets>,
+    capture: Option<&CommitCapture>,
 ) -> ShellEnvironment {
-    local_shell_overlay(config, secrets).into()
+    let mut overlay = local_shell_overlay(config, secrets);
+    if let Some(capture) = capture {
+        capture.extend_overlay(&mut overlay);
+    }
+    overlay.into()
 }
 
 /// Names and counts, never values: `DOCKER_HOST, AWS_* (3 names), SSH_AUTH_SOCK (unset),

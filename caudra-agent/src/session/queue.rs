@@ -689,6 +689,13 @@ impl QueueSender {
             .has_matching(|item| item.message_id() == Some(message))
     }
 
+    /// Whether a prompt waits here stamped with a mode `stamped` accepts.
+    pub fn has_stamped(&self, stamped: impl Fn(&AgentMode) -> bool) -> bool {
+        self.queue.has_matching(
+            |item| matches!(item, QueueItem::Message { input, .. } if stamped(&input.mode)),
+        )
+    }
+
     /// Maps every item in queue order, with whether it is being edited.
     pub fn entries<R>(&self, map: impl FnMut(QueueItemId, &QueueItem, bool) -> R) -> Vec<R> {
         self.queue.entries(map)

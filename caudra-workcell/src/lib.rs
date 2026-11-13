@@ -52,6 +52,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use caudra_agent::commit_capture::CommitCapture;
 use caudra_agent::decisions::{
     CodeSymbol, DecisionFeature, rerank_source_code_context, source_code_context_out_of_deadline,
 };
@@ -1374,8 +1375,11 @@ impl WorkcellInvocation {
                 let cwd = project.clone();
                 let input = input.clone();
                 let output_filter = ctx.config.shell_output_filter;
-                let environment =
-                    local_shell_environment(&ctx.config.shell_env, ctx.secrets.as_ref());
+                let environment = local_shell_environment(
+                    &ctx.config.shell_env,
+                    ctx.secrets.as_ref(),
+                    commit_capture(ctx).as_ref(),
+                );
                 let (group, shell) = self
                     .host
                     .run(ctx, move |_| async move {
@@ -3243,12 +3247,27 @@ impl WorkcellInvocation {
                 progress.publish_live_buf(ctx);
                 let printed = Arc::clone(&progress.body);
                 let reduce = prepared.partial_output_filter();
+                let capture = commit_capture(ctx);
                 match self
                     .host
                     .run(ctx, move |token| async move {
-                        group
+                        let watch = match capture {
+                            Some(capture) => {
+                                let workdir = prepared.workdir().to_owned();
+                                tokio::task::spawn_blocking(move || capture.watch(&workdir))
+                                    .await
+                                    .ok()
+                                    .flatten()
+                            }
+                            None => None,
+                        };
+                        let execution = group
                             .execute_prepared(*prepared, token, Some(progress))
-                            .await
+                            .await;
+                        if let Some(watch) = watch {
+                            tokio::task::spawn_blocking(move || watch.finish());
+                        }
+                        execution
                     })
                     .await
                 {
@@ -3749,6 +3768,14 @@ fn file_permissions(resources: &[FileResource], project: &Path) -> FilePermissio
         mutation_targets,
         read_targets,
     }
+}
+
+/// Credits commits a session's local shell commands make to that session.
+fn commit_capture(ctx: &ToolContext) -> Option<CommitCapture> {
+    CommitCapture::new(
+        ctx.secrets.as_ref()?.state_dir(),
+        ctx.session_id.as_ref()?.id(),
+    )
 }
 
 fn shell_prepared(

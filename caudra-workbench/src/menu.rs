@@ -261,7 +261,7 @@ impl Menu {
         branches: Vec<String>,
         current: &HistorySource,
     ) -> Self {
-        let mut sources = vec![HistorySource::Auto, HistorySource::All];
+        let mut sources = vec![HistorySource::Auto, HistorySource::all()];
         sources.extend(
             branches
                 .into_iter()
@@ -616,7 +616,7 @@ mod tests {
     }
 
     #[test_case(HistorySource::Auto, AUTO_SOURCE ; "its own history")]
-    #[test_case(HistorySource::All, ALL_SOURCE ; "every branch")]
+    #[test_case(HistorySource::all(), ALL_SOURCE ; "every branch")]
     #[test_case(HistorySource::Ref(BRANCH.to_owned()), BRANCH ; "one branch")]
     fn a_source_menu_starts_on_the_history_the_graph_walks(current: HistorySource, expected: &str) {
         let menu = Menu::for_source(ANYWHERE, vec![BRANCH.to_owned()], &current);

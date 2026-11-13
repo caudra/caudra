@@ -25,7 +25,7 @@ use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{
     OpenSession, PermissionMode, Session as StoredSession, SessionDatabase,
 };
-use caudra_terminal_host::status::{BlockKind, PaneState};
+use caudra_terminal_host::status::{BlockKind, PaneState, PaneSubagent};
 use futures_lite::future;
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
 use futures_util::future::BoxFuture;
@@ -66,8 +66,8 @@ use crate::auth::{Auth, Secret};
 use crate::browser::status_path;
 use crate::devices::{DEVICES_PATH, Devices};
 use crate::events::{
-    BROWSER_EVENT, EVENTS_PATH, NODE_EVENT, NODES_EVENT, PROJECTS_EVENT, SESSIONS_EVENT,
-    TERMINALS_EVENT,
+    Activity, BROWSER_EVENT, EVENTS_PATH, NODE_EVENT, NODES_EVENT, PROJECTS_EVENT, SESSIONS_EVENT,
+    SessionStatus, TERMINALS_EVENT,
 };
 use crate::instance::{HTTP_SCHEME, SERVE_DIRECTORY};
 use crate::interfaces::pair_interfaces;
@@ -128,6 +128,7 @@ const INSTANCE_FIELD: &str = "instance";
 const REVISION_FIELD: &str = "revision";
 const PAUSED_FIELD: &str = "paused";
 const SAVED_FIELD: &str = "saved";
+const SUBAGENTS_FIELD: &str = "subagents";
 const MODEL: &str = "test/model";
 const CWD: &str = "/work/project";
 const INITIAL_REVISION: u64 = 0;
@@ -812,14 +813,21 @@ impl SessionSource for NoSessions {
 
 /// The sessions a node shows its hub, as the test adds them.
 #[derive(Default)]
-struct Showing(Mutex<Vec<CaudraId>>);
+struct Showing(Mutex<Vec<(CaudraId, Option<Activity>)>>);
 
 impl Showing {
     fn add(&self, session: CaudraId) {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(session);
+            .push((session, None));
+    }
+
+    /// Shows `session` doing `activity` from now on.
+    fn tell(&self, session: CaudraId, activity: Activity) {
+        let mut shown = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        shown.retain(|(id, _)| *id != session);
+        shown.push((session, Some(activity)));
     }
 }
 
@@ -829,11 +837,11 @@ impl SessionSource for Showing {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .map(|&id| NodeSession {
-                id,
+            .map(|(id, activity)| NodeSession {
+                id: *id,
                 title: String::new(),
                 project: String::new(),
-                state: None,
+                activity: activity.clone(),
             })
             .collect()
     }
@@ -1314,6 +1322,40 @@ fn a_remote_nodes_session_is_told_saved_once_its_own_store_saves_it() {
 }
 
 #[test]
+fn a_remote_nodes_session_is_told_with_what_it_runs_as_that_changes() {
+    let session = CaudraId::generate();
+    let subagents: Vec<PaneSubagent> = ["explore", "review"]
+        .into_iter()
+        .map(|name| PaneSubagent {
+            id: format!("task-{name}"),
+            name: name.to_owned(),
+            started_at_ms: now_ms(),
+        })
+        .collect();
+    let showing = Arc::new(Showing::default());
+    showing.tell(
+        session,
+        Activity::new(PaneState::Working, subagents.clone(), 1),
+    );
+    let linked = Linked::start_with(TestNode::showing(Arc::clone(&showing) as _));
+    let of = |status: &Value| status["session"] == session.to_string();
+    let running = told_status(&linked.rig, of);
+
+    showing.tell(session, Activity::new(PaneState::Working, Vec::new(), 0));
+    let settled = told_status(&linked.rig, |status| {
+        of(status) && status[SUBAGENTS_FIELD] == json!([])
+    });
+
+    let running: SessionStatus = serde_json::from_value(running).unwrap();
+    let settled: SessionStatus = serde_json::from_value(settled).unwrap();
+    assert_eq!(
+        (running.subagents, running.more, running.shells),
+        (subagents, 0, Some(1))
+    );
+    assert_eq!(settled.shells, Some(0));
+}
+
+#[test]
 fn the_status_stream_tells_as_a_node_links_unlinks_and_is_revoked() {
     let rig = Rig::start();
     let node = TestNode::local(Arc::default());
@@ -1585,6 +1627,7 @@ async fn only_sessions_of_processes_sharing_the_state_are_read_from_its_store() 
             },
             pid: HOLDER_PID,
             state: None,
+            activity: None,
             offline: false,
             saved: false,
         };

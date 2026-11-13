@@ -1,5 +1,6 @@
 import {
   ArchiveIcon,
+  BotIcon,
   CircleAlertIcon,
   CircleIcon,
   LoaderCircleIcon,
@@ -7,9 +8,11 @@ import {
   MoreHorizontalIcon,
   PinIcon,
   ShieldAlertIcon,
+  SquareTerminalIcon,
+  type LucideIcon,
 } from "lucide-react"
 import { cn } from "cn"
-import { lazy, Suspense, useContext, useEffect, useRef, useState, type ComponentProps } from "react"
+import { lazy, Suspense, useContext, useEffect, useRef, useState, type ComponentProps, type MouseEvent } from "react"
 import { toast } from "sonner"
 
 import { endDrag, startSessionDrag } from "@/center/dnd"
@@ -23,7 +26,15 @@ import { placeLabel } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
 import { age, ATTENTION_LABELS, sessionAttention, type Attention } from "@/sessions/organization"
 import { SelectionContext } from "@/sessions/selection"
-import { SessionHolder, SessionSubagents, STOPPING, subagentsLabel, useSubagents } from "@/status/session-status"
+import {
+  SessionHolder,
+  SessionSubagents,
+  shellsLabel,
+  STOPPING,
+  subagentsLabel,
+  useShells,
+  useSubagents,
+} from "@/status/session-status"
 import { machineReachable, projectsOf, useApp } from "@/store"
 
 const SessionActions = lazy(() => import("@/sessions/session-actions"))
@@ -43,7 +54,7 @@ export const TONES: Record<Attention, string> = {
   approval: "text-amber-600 dark:text-amber-400",
   input: "text-sky-600 dark:text-sky-400",
   failed: "text-destructive",
-  working: "text-muted-foreground",
+  working: "text-violet-600 dark:text-violet-400",
   unseen: "text-emerald-700 dark:text-emerald-400",
 }
 /** Leaves room for the row's buttons, and hides the word they cover once a
@@ -53,7 +64,21 @@ const UNDER_ACTIONS =
 const OVER_ROW =
   "absolute top-1/2 size-7 -translate-y-1/2 opacity-0 group-hover/menu-item:opacity-100 group-has-[:focus-visible]/menu-item:opacity-100"
 
-function Glyph({ pill, pinned }: { pill: Attention | null; pinned: boolean }) {
+/** Opens `session` in a tab of its own on a middle click, where a click opens it in the focused one. */
+export function middleClickOpens(open: (session: ListedSession, where: "tab") => void, session: ListedSession) {
+  return {
+    onMouseDown: (event: MouseEvent) => {
+      if (event.button === MIDDLE_BUTTON) event.preventDefault()
+    },
+    onAuxClick: (event: MouseEvent) => {
+      if (event.button !== MIDDLE_BUTTON) return
+      event.preventDefault()
+      open(session, "tab")
+    },
+  }
+}
+
+export function Glyph({ pill, pinned }: { pill: Attention | null; pinned: boolean }) {
   const tone = pill ? TONES[pill] : undefined
   switch (pill) {
     case "approval":
@@ -132,7 +157,30 @@ export function ArchiveButton({ session }: { session: ListedSession }) {
   )
 }
 
-/** The subagents of the open session; any other row only counts its own. */
+/** `count` as an icon and a number, in words for a tooltip and a screen
+ * reader, and nothing at 0. */
+function RowCount({
+  icon: Icon,
+  count,
+  words,
+  testId,
+}: {
+  icon: LucideIcon
+  count: number
+  words: (count: number) => string
+  testId: string
+}) {
+  if (count === 0) return null
+  return (
+    <span className="flex shrink-0 items-center gap-0.5 tabular-nums" title={words(count)} data-testid={testId}>
+      <Icon aria-hidden />
+      <span aria-hidden>{count}</span>
+      <span className="sr-only">{words(count)}</span>
+    </span>
+  )
+}
+
+/** The subagents and shells of the open session; any other row only counts its own. */
 export function OpenSubagents({ id }: { id: string }) {
   const active = useApp((state) => state.activeSessionId === id)
   return active ? <SessionSubagents id={id} /> : null
@@ -154,6 +202,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
       : null
   )
   const subagents = useSubagents(session.id)
+  const shells = useShells(session.id)
   const { isMobile, setOpenMobile } = useSidebar()
   const touch = useTouchTargets()
   const [activated, setActivated] = useState(false)
@@ -186,14 +235,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
       draggable={!touch && !renaming}
       onDragStart={(event) => startSessionDrag(event.dataTransfer, session)}
       onDragEnd={endDrag}
-      onMouseDown={(event) => {
-        if (event.button === MIDDLE_BUTTON) event.preventDefault()
-      }}
-      onAuxClick={(event) => {
-        if (event.button !== MIDDLE_BUTTON) return
-        event.preventDefault()
-        open(session, "tab")
-      }}
+      {...middleClickOpens(open, session)}
       onClick={(event) => {
         if (selection !== null && (event.shiftKey || event.metaKey || event.ctrlKey)) {
           selection.pick(session.id, event.shiftKey)
@@ -253,10 +295,11 @@ export function SessionRow({ session }: { session: ListedSession }) {
             </span>
           )}
           <SessionHolder id={session.id} node={nodeOf(session)} />
-          {subagents > 0 && !active && (
-            <span className="shrink-0" data-testid="subagent-count">
-              {subagentsLabel(subagents)}
-            </span>
+          {!active && (
+            <>
+              <RowCount icon={BotIcon} count={subagents} words={subagentsLabel} testId="subagent-count" />
+              <RowCount icon={SquareTerminalIcon} count={shells ?? 0} words={shellsLabel} testId="shell-count" />
+            </>
           )}
         </span>
       </span>

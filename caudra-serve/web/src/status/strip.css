@@ -1,5 +1,8 @@
-.status-strip {
+.status-strip,
+.status-gauge {
   --status-track: color-mix(in oklab, var(--foreground) 20%, transparent);
+}
+.status-strip {
   display: flex;
   height: 1.75rem;
   flex: none;
