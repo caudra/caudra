@@ -3688,7 +3688,7 @@ fn an_appended_history_stores_what_the_full_merge_would() {
     app.checkpoint();
 
     let mut expected = before;
-    merge_history_items(&mut expected, &snapshot.messages).unwrap();
+    merge_history_items(&mut expected, &snapshot.archived, &snapshot.messages).unwrap();
     assert_eq!(
         app.state.session.messages(),
         expected.as_slice(),
