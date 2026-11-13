@@ -929,6 +929,38 @@ mod tests {
         );
     }
 
+    /// The transcript the host announces once a run appended to it, or once it rewrote it
+    /// whole, is the one the copy holds after.
+    #[test_case(false; "appended")]
+    #[test_case(true; "rewritten")]
+    fn an_announced_transcript_reaches_the_copy(rewritten: bool) {
+        let session = Session::new(false);
+        let mut copy = session.open().unwrap();
+        let held = session.link.history.load_full();
+        let messages = if rewritten {
+            (0..=TRANSCRIPT_ITEMS).map(|_| item(SAID)).collect()
+        } else {
+            let mut messages = held.messages.to_vec();
+            messages.push(item(SAID));
+            messages
+        };
+        session.link.history.store(Arc::new(HistorySnapshot {
+            epoch: held.epoch,
+            messages: Arc::new(messages),
+            rewrite_generation: held.rewrite_generation + u64::from(rewritten),
+            archived: Arc::clone(&held.archived),
+        }));
+
+        let announced = WireTranscriptRef::of(&session.link.history.load());
+        future::block_on(copy.transcript(announced, &session.link)).unwrap();
+
+        assert_eq!(
+            history_json(&copy.shares().history.load()),
+            history_json(&session.link.history.load()),
+            "{TRANSCRIPT_DIVERGED}"
+        );
+    }
+
     #[test]
     fn a_gap_is_refused_never_guessed_past() {
         let session = Session::new(false);

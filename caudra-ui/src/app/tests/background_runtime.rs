@@ -41,9 +41,9 @@ use caudra_config::{AutopilotConfig, Feature, FeatureFlags, ResumeInterrupted};
 use caudra_lua::EventHandle;
 use caudra_providers::provider::{BoxFuture, Provider};
 use caudra_providers::{
-    AgentError, AutopilotMessageKind, CacheKey, ContentBlock, Message, Model, ModelInfo,
-    ProviderEvent, RequestOptions, Role, StandingReminderKind, StopReason, StreamResponse,
-    ThinkingConfig, ThinkingSupport, TokenUsage, project_messages,
+    AgentError, AutopilotMessageKind, CacheKey, ContentBlock, HistoryItem, Message, Model,
+    ModelInfo, ProviderEvent, RequestOptions, Role, StandingReminderKind, StopReason,
+    StreamResponse, ThinkingConfig, ThinkingSupport, TokenUsage, project_messages,
 };
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{
@@ -60,7 +60,8 @@ use test_case::test_case;
 
 use super::{
     App, GOAL_CONDITION, GOAL_KICKS_OFF_ONCE, GOAL_NOT_QUEUED, ImageMediaType, ImageSource, Msg,
-    SHELL_TOOL_NAME, SessionWriter, Status, kickoff_notices, subagent_info, test_app, tool_start,
+    PendingProvider, SHELL_TOOL_NAME, SessionWriter, Status, kickoff_notices, subagent_info,
+    test_app, tool_start,
 };
 use crate::AppSession;
 use crate::agent::ModelSlot;
@@ -2238,6 +2239,63 @@ fn a_tab_cut_past_its_ceiling_reloads_the_transcript_it_would_have_read() {
         let read = one_exchange(false).await;
         assert!(read.iter().any(|text| text == FINAL));
         assert_eq!(one_exchange(true).await, read);
+    }));
+}
+
+const HOST_TURN_UNREAD: &str = "a tab reads the turn its session ran from what the session holds";
+
+/// A tab whose session ran one turn, with the session's transcript after it.
+async fn after_one_turn() -> (Box<App>, AgentHandles, Tab, Vec<HistoryItem>) {
+    let (mut app, handles, _history, requests, tab) = live_app_with(false, |_| {}, |_| {});
+    let SubmitOutcome::Started(actions) = app.submit_prompt(message(PARENT)) else {
+        panic!("parent prompt was not admitted");
+    };
+    enqueue(&app, &handles, actions);
+    let request = requests.recv_async().await.unwrap();
+    request.reply.send(final_response()).unwrap();
+    drain_main(&mut app, &handles).await;
+    app.checkpoint();
+    let held = tab
+        .runtime_session_history(&handles)
+        .load()
+        .messages
+        .to_vec();
+    (app, handles, tab, held)
+}
+
+#[test]
+fn the_rewind_picker_lists_the_turn_the_session_ran() {
+    smol::block_on(bounded(async {
+        let (mut app, _handles, _tab, _held) = after_one_turn().await;
+        app.open_rewind_picker();
+        assert!(app.rewind_picker.is_open(), "{HOST_TURN_UNREAD}");
+    }));
+}
+
+#[test]
+fn extract_reads_the_turn_the_session_ran() {
+    smol::block_on(bounded(async {
+        let (mut app, _handles, _tab, _held) = after_one_turn().await;
+        let chat = ModelSlot {
+            model: test_model(),
+            provider: Arc::new(PendingProvider),
+            home: None,
+        };
+        app.start_extract(caudra_providers::Timeouts::default(), &chat);
+        assert!(app.extract.window().is_some(), "{HOST_TURN_UNREAD}");
+    }));
+}
+
+#[test]
+fn a_fork_at_an_item_the_session_ran_carries_it() {
+    smol::block_on(bounded(async {
+        let (mut app, _handles, _tab, held) = after_one_turn().await;
+        let reply = held.last().expect(HOST_TURN_UNREAD).id;
+        let forked = app.control_fork(Some(reply), None).expect(HOST_TURN_UNREAD);
+        assert_eq!(
+            forked.session.messages().last().map(|item| item.id),
+            Some(reply)
+        );
     }));
 }
 
