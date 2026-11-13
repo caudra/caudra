@@ -14,13 +14,15 @@ use caudra_agent::background::{BackgroundTasks, ShellJobMetadata};
 use caudra_agent::context::{ContextKey, ContextSnapshot};
 use caudra_agent::headless::PickHold;
 use caudra_agent::native::{QueueAsk, RemoteTasks, WireTaskSections};
+use caudra_agent::prompt::profile::BUILTIN_PROFILE_NAME;
 use caudra_agent::restart::NUDGE_OPEN;
 use caudra_agent::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotRequest, ContinuationOutcome,
     ControlCapabilities, ControlError, ControlReply, GoalAdmission, GoalRequest, ModeModel,
     QueueControl, QueueLane, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, RunControl,
     SessionCommand, SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt,
-    TaskGuideState, TaskOperation, TaskTarget, WorkflowControl, WorkflowFuture,
+    TaskGuideState, TaskOperation, TaskTarget, Transition, TransitionReceipt, WorkflowControl,
+    WorkflowFuture,
 };
 use caudra_agent::session::query::SessionQuery;
 use caudra_agent::session::transition::Swap;
@@ -2411,6 +2413,7 @@ const QUEUE_KEPT: &str = "cancelling a prompted run drops what is queued behind 
 const RACED_SHOWN: &str =
     "a run picked as a boundary opens keeps an id below it, and the tab drops what it says";
 const AFTER_BOUNDARY_HIDDEN: &str = "the run after a boundary shows";
+const TURN_GATE_UNHEARD: &str = "the session hears the tab's word on its next turn";
 
 fn message(text: &str) -> QueuedMessage {
     QueuedMessage {
@@ -4143,6 +4146,21 @@ fn an_esc_for_a_run_the_session_ended_leaves_its_next_run_going() {
     }));
 }
 
+/// Opens a boundary in the tab's session as a profile switch does: in process at once, on a
+/// joined tab's host as it answers.
+fn switch_profile(app: &mut App, handles: &mut AgentHandles) -> TransitionReceipt {
+    handles
+        .transition_or_ask_host(
+            Swap::Profile(None),
+            Transition::Profile {
+                name: BUILTIN_PROFILE_NAME.into(),
+                profile: None,
+            },
+            app,
+        )
+        .unwrap()
+}
+
 /// The tab opens a boundary while its session holds a run it picked, `automatic` a mailbox
 /// wake or else a prompt queued behind a run, between picking and arming it.
 #[test_case(false; "claimed_prompt")]
@@ -4153,6 +4171,14 @@ fn a_boundary_opened_as_a_run_is_picked_comes_after_it(automatic: bool) {
         let (mut app, mut handles, _history, requests, _tab) =
             live_app_with(false, |tab| tab.pick_hold = Some(Arc::clone(&hold)), |_| {});
         let (picked, release) = if automatic {
+            // A joined tab's word reaches its host after the wake could be picked, and would
+            // then wait for the dispatch lock the held pick keeps, ahead of the boundary.
+            assert!(
+                copy_holds(app.runtime_in_process, || runtime_queue(&handles)
+                    .turn_gated())
+                .await,
+                "{TURN_GATE_UNHEARD}"
+            );
             let armed = hold.arm();
             SessionMailbox::notify(app.state.session.id, MAIL.into(), true).unwrap();
             armed
@@ -4168,7 +4194,7 @@ fn a_boundary_opened_as_a_run_is_picked_comes_after_it(automatic: bool) {
         picked.recv_async().await.unwrap();
         // The tab opens the boundary first, then waits for the dispatch lock an automatic
         // pick holds, so the pick goes on once the boundary is open.
-        let cancels = Arc::clone(&handles.cancels);
+        let cancels = runtime_cancels(&handles);
         let before = cancels.boundary();
         let releasing = thread::spawn(move || {
             while cancels.boundary() == before {
@@ -4176,7 +4202,7 @@ fn a_boundary_opened_as_a_run_is_picked_comes_after_it(automatic: bool) {
             }
             release.send(()).unwrap();
         });
-        let receipt = handles.transition(Swap::Profile(None), &mut app).unwrap();
+        let receipt = switch_profile(&mut app, &mut handles);
         releasing.join().unwrap();
         let request = requests.recv_async().await.unwrap();
         let raced = answer(&mut app, &handles, request, RACED).await;
@@ -4205,7 +4231,7 @@ fn a_steer_typed_after_a_boundary_waits_for_the_next_run() {
         let running = handles.queue.generations().current();
         handles.allow_next_turn(false);
 
-        handles.transition(Swap::Profile(None), &mut app).unwrap();
+        switch_profile(&mut app, &mut handles);
         let outcome = app.submit_prompt_with_admission(message(CHILD), PromptAdmission::Steer);
 
         assert!(matches!(outcome, SubmitOutcome::Queued(Some(_))));
