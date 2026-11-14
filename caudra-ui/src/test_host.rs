@@ -135,6 +135,10 @@ const PUBLICATION: &str = "R-6EXC2: a joined tab holds no publication of its own
     since a remote tab forks through its host (fork_on_host) and serve adopts its own forks, so \
     when the hubs serve such a fork is an in-place tab's publication";
 #[cfg(unix)]
+const CEILING: &str = "T18: a joined tab is a remote tab, which its session cuts at the \
+    ceiling, where a tab running its session in process is flagged and never cut. \
+    only_a_remote_tab_cuts_its_events_at_their_ceiling pins both tabs in either mode";
+#[cfg(unix)]
 const RESTORED: &[&str] = &[
     "app::tests::background_runtime::a_background_completion_during_a_transition_is_delivered_once",
     "agent::tests::a_continue_resumes_the_cut_off_turn_in_its_route",
@@ -220,6 +224,7 @@ const TAKEN_OVER: &[&str] = &[
     "event_loop::peers::tests::release::a_save_held_up_for_seconds_lets_go_within_the_deadline",
     "event_loop::peers::tests::release::a_session_let_go_is_stored_with_its_last_change",
     "event_loop::peers::tests::release::a_tab_moved_to_the_server_answers_once_its_runtime_let_go",
+    "event_loop::peers::tests::release::a_tab_moved_to_the_server_now_cancels_its_background_tasks",
     "event_loop::peers::tests::release::a_take_over_given_up_during_the_save_leaves_the_session_here",
     "event_loop::peers::tests::release::a_taker_reading_at_the_reported_version_sees_the_last_save",
     "event_loop::peers::tests::release::the_only_tab_moved_to_the_server_answers_once_its_lease_is_free",
@@ -252,6 +257,9 @@ const QUEUED_PROMPTS_CONTROLLED: &[&str] = &[
 ];
 
 #[cfg(unix)]
+const UNCUT: &[&str] = &["event_loop::tests::a_tab_is_flagged_but_never_cut_past_its_ceiling"];
+
+#[cfg(unix)]
 const PUBLISHED: &[&str] = &[
     "event_loop::linked::tests::a_fork_asked_across_a_link_answers_once_the_hubs_serve_it::test_case_1_served",
     "event_loop::linked::tests::a_fork_asked_across_a_link_answers_once_the_hubs_serve_it::test_case_2_never_served",
@@ -270,6 +278,7 @@ const IN_PLACE_ONLY: &[(&[&str], &str)] = &[
     (DRAFTED, DRAFT),
     (QUEUED_PROMPTS_CONTROLLED, QUEUED_PROMPTS),
     (PUBLISHED, PUBLICATION),
+    (UNCUT, CEILING),
 ];
 
 /// Makes the guard each session a tab opens stops its runtime through.
