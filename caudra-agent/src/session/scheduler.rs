@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use caudra_storage::sessions::SessionMeta;
 use flume::{Receiver, Sender, TrySendError};
+use serde::Serialize;
 
-use crate::{AgentEvent, DoneReason, GoalHandle};
+use crate::{DoneReason, GoalHandle};
 
 const DELIVERY_RETRY_INITIAL: Duration = Duration::from_secs(1);
 pub const DELIVERY_RETRY_MAX: Duration = Duration::from_secs(30);
@@ -227,16 +228,7 @@ pub fn checkin_owed(goal: &GoalHandle, deferred: bool, resumed: bool) -> bool {
     (deferred || resumed || goal.wait_over() || goal.kickoff_pending()) && goal.snapshot().is_some()
 }
 
-/// Why a main run's ending holds automatic wakes, `None` when it ended cleanly.
-pub fn suppression_after(event: &AgentEvent) -> Option<&'static str> {
-    match event {
-        AgentEvent::Done { reason, .. } => suppression_after_done(*reason),
-        AgentEvent::Error { .. } => Some(WAKES_SUPPRESSED_RUN_ERROR),
-        _ => None,
-    }
-}
-
-/// Why a main run that ended for `reason` holds automatic wakes.
+/// Why a main run that ended for `reason` holds automatic wakes, `None` when it ended cleanly.
 pub fn suppression_after_done(reason: DoneReason) -> Option<&'static str> {
     match reason {
         DoneReason::MaxTurns => Some(WAKES_SUPPRESSED_RUN_MAX_TURNS),
@@ -259,11 +251,12 @@ pub fn restored_wake_suppression(meta: &SessionMeta) -> (bool, Option<String>) {
 }
 
 /// Automatic wakes a stop or a run that ended badly holds until a person sends a prompt,
-/// saved with the session.
-#[derive(Debug, Default, PartialEq, Eq)]
+/// saved with the session. The session's runtime alone decides it, and its controllers mirror
+/// what it publishes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct WakeSuppression {
-    suppressed: bool,
-    reason: Option<String>,
+    pub(crate) suppressed: bool,
+    pub(crate) reason: Option<String>,
 }
 
 impl WakeSuppression {
@@ -274,6 +267,11 @@ impl WakeSuppression {
 
     pub fn suppressed(&self) -> bool {
         self.suppressed
+    }
+
+    /// Why wakes are held, `None` while they are not or a build that held them never said.
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_deref().filter(|_| self.suppressed)
     }
 
     /// Holds wakes for `reason`. The first reason stays, unless it was a runtime failure,
@@ -402,25 +400,14 @@ impl DeliveryRetry {
 
 #[cfg(test)]
 mod tests {
-    use caudra_providers::TokenUsage;
     use test_case::test_case;
 
     use super::*;
-
-    const ERROR_TEXT: &str = "boom";
 
     fn quiet() -> SessionFacts {
         SessionFacts {
             quiescent: true,
             ..SessionFacts::default()
-        }
-    }
-
-    fn done(reason: DoneReason) -> AgentEvent {
-        AgentEvent::Done {
-            usage: TokenUsage::default(),
-            num_turns: 1,
-            reason,
         }
     }
 
@@ -523,13 +510,12 @@ mod tests {
         assert!(checkin_owed(&goal, false, false));
     }
 
-    #[test_case(done(DoneReason::EndTurn), None ; "end_turn")]
-    #[test_case(done(DoneReason::MaxTurns), Some(WAKES_SUPPRESSED_RUN_MAX_TURNS) ; "max_turns")]
-    #[test_case(done(DoneReason::MaxTokens), Some(WAKES_SUPPRESSED_RUN_MAX_TOKENS) ; "max_tokens")]
-    #[test_case(done(DoneReason::Cancelled), Some(WAKES_SUPPRESSED_RUN_CANCELLED) ; "cancelled")]
-    #[test_case(AgentEvent::Error { message: ERROR_TEXT.into() }, Some(WAKES_SUPPRESSED_RUN_ERROR) ; "error")]
-    fn a_run_that_ends_badly_suppresses_wakes(event: AgentEvent, reason: Option<&str>) {
-        assert_eq!(suppression_after(&event), reason);
+    #[test_case(DoneReason::EndTurn, None ; "end_turn")]
+    #[test_case(DoneReason::MaxTurns, Some(WAKES_SUPPRESSED_RUN_MAX_TURNS) ; "max_turns")]
+    #[test_case(DoneReason::MaxTokens, Some(WAKES_SUPPRESSED_RUN_MAX_TOKENS) ; "max_tokens")]
+    #[test_case(DoneReason::Cancelled, Some(WAKES_SUPPRESSED_RUN_CANCELLED) ; "cancelled")]
+    fn a_run_that_ends_badly_suppresses_wakes(done: DoneReason, reason: Option<&str>) {
+        assert_eq!(suppression_after_done(done), reason);
     }
 
     #[test_case(false, None, false ; "not_suppressed")]

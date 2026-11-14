@@ -1,4 +1,7 @@
 use super::*;
+use caudra_agent::session::scheduler::{
+    WAKES_SUPPRESSED_RUN_CANCELLED, WAKES_SUPPRESSED_RUN_MAX_TURNS,
+};
 use caudra_storage::turn_totals::TurnTotals;
 use test_case::test_case;
 
@@ -1177,28 +1180,20 @@ fn peer_controls_survive_conversation_rewind() {
     assert!(app.state.session.meta.automatic_wakes_suppressed);
 }
 
-#[test_case(DoneReason::Cancelled, true, true; "cancelled_process_resume")]
-#[test_case(DoneReason::MaxTurns, true, true; "exhausted_process_resume")]
-#[test_case(DoneReason::Cancelled, false, true; "cancelled_loaded_session")]
-#[test_case(DoneReason::MaxTurns, false, true; "exhausted_loaded_session")]
-#[test_case(DoneReason::Cancelled, true, false; "disabled_process_resume")]
-#[test_case(DoneReason::MaxTurns, false, false; "disabled_loaded_session")]
-fn automatic_wake_suppression_survives_reload(reason: DoneReason, startup: bool, messaging: bool) {
+#[test_case(WAKES_SUPPRESSED_RUN_CANCELLED, true, true; "cancelled_process_resume")]
+#[test_case(WAKES_SUPPRESSED_RUN_MAX_TURNS, true, true; "exhausted_process_resume")]
+#[test_case(WAKES_SUPPRESSED_RUN_CANCELLED, false, true; "cancelled_loaded_session")]
+#[test_case(WAKES_SUPPRESSED_RUN_MAX_TURNS, false, true; "exhausted_loaded_session")]
+#[test_case(WAKES_SUPPRESSED_RUN_CANCELLED, true, false; "disabled_process_resume")]
+#[test_case(WAKES_SUPPRESSED_RUN_MAX_TURNS, false, false; "disabled_loaded_session")]
+fn automatic_wake_suppression_survives_reload(reason: &str, startup: bool, messaging: bool) {
     let (_tmp, dir, writer, mut app) = tempdir_app();
     crate::push_history_message(
         app.state.session_mut(),
         Message::user(PEER_CONTROL_PROMPT.into()),
     );
-    app.status = Status::Streaming;
-    app.update(agent_msg_with_run_id(
-        AgentEvent::Done {
-            usage: TokenUsage::default(),
-            num_turns: 1,
-            reason,
-        },
-        app.run_id,
-    ));
-    assert!(app.automatic_wakes_suppressed);
+    app.update(wakes_published(Some(reason)));
+    assert!(app.wakes_held());
     app.checkpoint_now();
     let id = app.state.session.id;
     drain_writer(app, writer);
@@ -1225,7 +1220,8 @@ fn automatic_wake_suppression_survives_reload(reason: DoneReason, startup: bool,
             .apply_loaded_session(loaded, &test_model())
             .unwrap();
     }
-    assert!(restored.automatic_wakes_suppressed);
+    assert!(restored.wakes_held());
+    assert!(!restored.automatic_wakes_suppressed);
     assert!(
         restored
             .start_mailbox_run(Vec::new(), StartedBy::Mailbox)
@@ -1239,7 +1235,8 @@ fn automatic_wake_suppression_survives_reload(reason: DoneReason, startup: bool,
     ))));
     let actions = restored.execute_command(cmd("/continue"), 0);
     assert!(matches!(actions.as_slice(), [Action::SendMessage(input)] if input.resume));
-    assert!(!restored.automatic_wakes_suppressed);
+    restored.update(wakes_published(None));
+    assert!(!restored.wakes_held());
     restored.checkpoint_now();
     assert!(!restored.state.session.meta.automatic_wakes_suppressed);
 }

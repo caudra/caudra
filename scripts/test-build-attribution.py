@@ -26,20 +26,27 @@ THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND.
 """
 MPL = "Mozilla Public License Version 2.0\n3.1. Distribution of Source Form\n10. Versions of the License\n"
 RUNTIME_REPORT = b'<html><title>Copyright notices for The Rust Standard Library</title><a href="licenses/MIT.txt">MIT</a></html>\n'
-RUNTIME_VERSION = "1.99.1"
-RUNTIME_COMMIT = "58cf8f9c35b355199727627d07ae34a4e2846d67"
+RUNTIME_VERSION = "1.100.0"
+RUNTIME_COMMIT = "0ef1bc386059596dada8fb65b50425aab2ea637a"
 RUNTIME_REQUIRED_LICENSES = (
     "licenses/Apache-2.0.txt",
     "licenses/BSD-2-Clause.txt",
+    "licenses/LLVM-exception.txt",
     "licenses/MIT.txt",
     "licenses/Unicode-3.0.txt",
 )
-# In-tree exception entries from Rust 1.99.0 COPYRIGHT-library.html, lines 66-73/158-165.
+# In-tree exception entries from Rust 1.100.0 COPYRIGHT-library.html, lines 66-73/108-118/179-186.
 RUNTIME_UNLINKED_EXCEPTIONS = b"""<p>
 <b>File/Directory:</b> <code>library/core/src/unicode</code>
 </p>
 <p><b>License:</b> Unicode-3.0</p>
 <p><b>Copyright:</b> 1991-2024 Unicode, Inc</p>
+<p>
+<b>File/Directory:</b>
+</p>
+<p><b>License:</b> Apache-2.0 WITH LLVM-exception AND (Apache-2.0 OR MIT)</p>
+<p><b>Copyright:</b> 2003-2019 University of Illinois at Urbana-Champaign</p>
+<p><b>Copyright:</b> The Rust Project Developers (see https://thanks.rust-lang.org)</p>
 <p>
 <b>File/Directory:</b> <code>library/std/src/sys/sync/mutex/fuchsia.rs</code>
 </p>
@@ -2013,6 +2020,7 @@ class RustRuntimeTests(unittest.TestCase):
         (self.docs / "licenses/MIT.txt").write_text(MIT)
         (self.docs / "licenses/Apache-2.0.txt").write_text("Apache license fixture")
         (self.docs / "licenses/BSD-2-Clause.txt").write_text("BSD license fixture")
+        (self.docs / "licenses/LLVM-exception.txt").write_text("LLVM exception fixture")
         (self.docs / "licenses/Unicode-3.0.txt").write_text("Unicode license fixture")
         self.policy = {
             "rust_runtime": json.loads(attribution.POLICY.read_bytes())["rust_runtime"]

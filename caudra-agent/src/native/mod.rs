@@ -137,6 +137,7 @@ pub use payload::{
     WirePendingPhase, WireScreeningVerdict, WireSelectedMode, WireSessionGoal,
     WireSessionSelection, WireSessionStateChange, WireSnapshotLine, WireStoodDown,
     WireSubagentActivity, WireSubagentEnd, WireSubagentProgress, WireValueChunk, WireValueRef,
+    WireWakeSuppression,
 };
 pub use project::Project;
 pub use query::{

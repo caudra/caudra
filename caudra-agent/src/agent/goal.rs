@@ -1392,11 +1392,11 @@ mod tests {
             _: RequestOptions,
             _: Option<&'a CacheKey>,
         ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
-            Box::pin(async { unimplemented!() })
+            Box::pin(async { unreachable!() })
         }
 
         fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
-            Box::pin(async { unimplemented!() })
+            Box::pin(async { unreachable!() })
         }
     }
 
@@ -1422,7 +1422,7 @@ mod tests {
         }
 
         fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
-            Box::pin(async { unimplemented!() })
+            Box::pin(async { unreachable!() })
         }
     }
 

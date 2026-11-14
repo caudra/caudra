@@ -8,6 +8,7 @@ use serde::Serialize;
 
 use crate::agent::aside::{AsideChange, AsideEvent};
 use crate::session::control::{Controller, QueueListing};
+use crate::session::scheduler::WakeSuppression;
 use crate::tools::native::plan::PlanWriteResult;
 use crate::types::{AgentEvent, AutopilotEvent, Envelope};
 use crate::{AgentMode, GoalSnapshot};
@@ -79,6 +80,8 @@ pub struct SessionState {
     pub pending_asks: Vec<PendingAsk>,
     /// Side questions still being answered, oldest first.
     pub asides: Vec<OpenAside>,
+    /// The automatic wakes the runtime holds, and why.
+    pub wakes: WakeSuppression,
 }
 
 /// A side question whose run has not ended, as its `Started` event told it.
@@ -102,6 +105,7 @@ pub enum SessionStateChange {
     Goal { goal: Option<SessionGoal> },
     Title { title: String },
     Plan { plan: PlanWriteResult },
+    Wakes(WakeSuppression),
 }
 
 /// What the session's next prompted run starts with.
@@ -250,6 +254,7 @@ impl SessionState {
             SessionStateChange::Goal { goal } => self.goal.clone_from(goal),
             SessionStateChange::Title { title } => self.title = Some(title.clone()),
             SessionStateChange::Plan { plan } => self.plan = Some(plan.clone()),
+            SessionStateChange::Wakes(wakes) => self.wakes.clone_from(wakes),
         }
     }
 
@@ -278,6 +283,7 @@ mod tests {
 
     use super::{SessionGoal, SessionState, SessionStateChange};
     use crate::agent::aside::{AsideChange, AsideEnd, AsideEvent};
+    use crate::session::scheduler::{WAKES_SUPPRESSED_RUN_ERROR, WakeSuppression};
     use crate::types::{
         AgentEvent, Answerer, AutopilotEvent, Envelope, HOST_EVENT_RUN_ID, QuestionEvent,
     };
@@ -396,5 +402,21 @@ mod tests {
 
         assert_eq!(state.goal, None);
         assert_eq!(state.autopilot, None);
+    }
+
+    #[test]
+    fn the_mirror_holds_the_wakes_the_runtime_published_last() {
+        let mut state = SessionState::default();
+        let mut held = WakeSuppression::default();
+        held.suppress(WAKES_SUPPRESSED_RUN_ERROR);
+
+        state.observe(&published(SessionStateChange::Wakes(held.clone()).into()));
+        let while_held = state.wakes.clone();
+        state.observe(&published(
+            SessionStateChange::Wakes(WakeSuppression::default()).into(),
+        ));
+
+        assert_eq!(while_held, held);
+        assert!(!state.wakes.suppressed());
     }
 }

@@ -5,7 +5,7 @@
 # captured and replayed through the server. It is a development harness: it is
 # never published and is not part of the runtime image.
 #
-FROM rust:1.99.1-slim-bookworm AS rust
+FROM rust:1.100.0-slim-bookworm AS rust
 
 RUN apt-get update \
     && apt-get upgrade --yes --no-install-recommends \

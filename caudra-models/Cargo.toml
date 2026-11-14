@@ -37,3 +37,6 @@ workspace-hack.workspace = true
 [dev-dependencies]
 tempfile = { workspace = true }
 test-case = { workspace = true }
+
+[lints]
+workspace = true

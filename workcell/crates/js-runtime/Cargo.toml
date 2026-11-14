@@ -43,3 +43,6 @@ undocumented_unsafe_blocks = "deny"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
+
+[lints.cargo]
+unused_dependencies = "allow"
