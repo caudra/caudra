@@ -438,6 +438,18 @@
           "sha256": "cb992262f361a5359e6771c28740d33c7041e15332ae8537fae40538992591a9"
         }
       ]
+    },
+    "betlang@0.1.1": {
+      "reason": "The crate is MIT, and its embedded model (assets/magika/source-student-q4.bin) was trained from outputs of Google's Magika teacher model, which Google publishes under Apache-2.0. The crate's README and MODEL_CARD.md ask that this attribution travel with the redistributed model. Magika.txt is byte-identical to the root LICENSE of github.com/google/magika at 0778889bde331e29fe71ca9e3abd6f92d5d21ab8 (git blob 7a4a3ea2424c09fbe48d455aed1eaa94d9124835).",
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/Magika.txt",
+          "sha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/Magika.txt"
+      ]
     }
   },
   "native_license_reviews": {
