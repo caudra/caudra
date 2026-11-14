@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use caudra_agent::context::ContextKey;
-use caudra_agent::native::{CopiedQueue, Project, QueueAsk};
+use caudra_agent::native::{CopiedQueue, Project, QueueAsk, WirePeerCommand};
 use caudra_agent::session::control::{
     AgentCommand, AsidePrompt, AsideRequest, AutomationControl, AutomationFuture, AutopilotReceipt,
     AutopilotRequest, CancelTarget, ControlCapabilities, ControlError, ControlReply,
@@ -336,6 +336,18 @@ impl RemoteControl {
                 reply,
                 done,
             ),
+            SessionCommand::Peer { command, reply } => match WirePeerCommand::of(command) {
+                Ok(command) => self.ask(Ok(Op::Peer { command }), reply, |outcome| match outcome {
+                    WireOutcome::Peer { result } => {
+                        Ok(result.and_then(|answer| answer.command_answer()))
+                    }
+                    outcome => unexpected(outcome),
+                }),
+                Err(stale) => {
+                    reply.send(Ok(Err(stale)));
+                    Ok(())
+                }
+            },
             SessionCommand::AutomationSignal { signal, reply } => self.ask(
                 wire_signal(signal).map(|signal| Op::AutomationSignal { signal }),
                 reply,

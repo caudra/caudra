@@ -61,6 +61,9 @@ pub use work::{
 };
 use work::{Assignments, check_memberships};
 
+pub use command::{PeerAnswer, PeerCommand};
+
+mod command;
 // Nothing opens a history where peer messaging is unavailable.
 #[cfg_attr(not(unix), allow(dead_code))]
 mod history;
@@ -151,7 +154,8 @@ const UNNAMED: &str = "this session has no messaging name";
 const UNKNOWN_HANDLE: &str = "No live session has this messaging name";
 const AMBIGUOUS_HANDLE: &str =
     "Several live sessions advertise this messaging name; use an exact target from list_sessions";
-const STALE_REVIEW: &str = "Held message review is stale; inspect the current held messages again";
+pub const STALE_REVIEW: &str =
+    "Held message review is stale; inspect the current held messages again";
 const NOT_HELD: &str = "Held message no longer exists";
 const REJECTED: &str = "Rejected by the local receiver";
 const HISTORY_HELD: &str =
@@ -161,6 +165,8 @@ pub const MESSAGING_OFF: &str =
     "Cross-session messaging is off in that Caudra, which only lists what its sessions do";
 #[cfg(unix)]
 const OLDER_RECIPIENT: &str = "The recipient hung up without answering, as an older Caudra refuses a message from an automation";
+/// Why a controller's request of a session's peer finds nothing to act on.
+pub const NO_PEER: &str = "The session has no peer registration";
 pub const STATUS_QUEUED: &str = "queued";
 pub const STATUS_HELD: &str = "held";
 pub const STATUS_REFUSED: &str = "refused";
@@ -502,10 +508,18 @@ enum Minted {
 
 impl PeerReviewToken {
     /// The token a session copy's host minted under `id` for its review of `message_id`.
-    pub(crate) fn hosted(message_id: String, id: u64) -> Self {
+    pub fn hosted(message_id: String, id: u64) -> Self {
         Self {
             message_id,
             minted: Minted::Host(id),
+        }
+    }
+
+    /// The id the host of a session copy keeps this token under, if it minted it.
+    pub fn host_id(&self) -> Option<u64> {
+        match self.minted {
+            Minted::Host(id) => Some(id),
+            Minted::Here { .. } => None,
         }
     }
 }
@@ -4027,6 +4041,8 @@ mod tests {
     use tempfile::{Builder, TempDir, tempfile};
     use test_case::test_case;
 
+    use crate::native::WirePeerCommand;
+
     use super::history::MessageHistory;
     use super::script::tests::script;
     use super::unix::MAX_SHOWN_PEERS;
@@ -4039,14 +4055,14 @@ mod tests {
         MAX_SESSION_BYTES, MESSAGE_WORDS, MESSAGING_OFF, MessageChannel, MessageIdentity,
         MessageKey, MessageObserver, NAME_COLLISION, NOT_HELD, NOT_RECORDED, NOT_SUBSCRIBED,
         NameTable, ObservedMessage, ObservedSender, Outgoing, PEER_WORDS, POLICY_FLOOR,
-        PUBLISH_RATE_EXCEEDED, PeerDecision, PeerDecisionResult, PeerDescriptor, PeerHost,
-        PeerInfo, PeerSession, PeerStatus, PeerSummary, RATE_EXCEEDED, RATE_WINDOW, REFUSED_POLICY,
-        REJECTED, RETRY_FULL, RETRY_WINDOW, REUSED_REQUEST, RecipientStatus, Route, SEND_BLOCKED,
-        STALE_REVIEW, STALE_TARGET, STATUS_CONSUMED, STATUS_DELIVERED, STATUS_DROPPED, STATUS_HELD,
-        STATUS_QUEUED, SendFailure, SendFailureKind, SendOrigin, SendReceipt, Sender,
-        StoredDelivery, TEST_HISTORY_DIRECTORY, UNKNOWN_HANDLE, UNKNOWN_REPLY, UNKNOWN_TARGET,
-        UNTIL_RESUMED, WireMode, generated_handles, handle_address, handle_in_use, literal, lock,
-        message_name, token,
+        PUBLISH_RATE_EXCEEDED, PeerCommand, PeerDecision, PeerDecisionResult, PeerDescriptor,
+        PeerHost, PeerInfo, PeerSession, PeerStatus, PeerSummary, RATE_EXCEEDED, RATE_WINDOW,
+        REFUSED_POLICY, REJECTED, RETRY_FULL, RETRY_WINDOW, REUSED_REQUEST, RecipientStatus, Route,
+        SEND_BLOCKED, STALE_REVIEW, STALE_TARGET, STATUS_CONSUMED, STATUS_DELIVERED,
+        STATUS_DROPPED, STATUS_HELD, STATUS_QUEUED, SendFailure, SendFailureKind, SendOrigin,
+        SendReceipt, Sender, StoredDelivery, TEST_HISTORY_DIRECTORY, UNKNOWN_HANDLE, UNKNOWN_REPLY,
+        UNKNOWN_TARGET, UNTIL_RESUMED, WireMode, generated_handles, handle_address, handle_in_use,
+        literal, lock, message_name, token,
         topics::{INVALID_PATTERN, INVALID_TOPIC},
         valid_handle, valid_name, wall_ms,
     };
@@ -4186,6 +4202,28 @@ mod tests {
                 automation: None,
             },
         }
+    }
+
+    /// A review the session minted itself never leaves it: a remote tab's copy only decides
+    /// on one its host kept.
+    #[test]
+    fn a_review_this_session_minted_is_stale_across_a_link() {
+        let (_directory, _host, session) = fixture(InboundPolicy::Hold);
+        session
+            .0
+            .receive(delivery(&session), Instant::now(), wall_ms())
+            .unwrap();
+        let message_id = session.inbox_snapshot().unwrap().messages[0]
+            .message_id
+            .clone();
+        let review = session.review_held(&message_id).unwrap();
+
+        let sent = WirePeerCommand::of(PeerCommand::Decide {
+            token: review.token,
+            decision: PeerDecision::Approve,
+        });
+
+        assert_eq!(sent, Err(STALE_REVIEW.to_owned()));
     }
 
     fn record_outgoing(session: &PeerSession, target: &str, message_id: &str) -> Delivery {

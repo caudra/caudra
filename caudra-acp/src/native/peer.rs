@@ -38,6 +38,11 @@ impl PeerReviews {
         reviews.tokens.insert(id, token);
         id
     }
+
+    /// The token kept under `id`, until it gives way to newer ones.
+    pub(super) fn kept(&self, id: u64) -> Option<PeerReviewToken> {
+        locked(&self.0).tokens.get(&id).cloned()
+    }
 }
 
 /// The host's registration as a remote tab reads it.

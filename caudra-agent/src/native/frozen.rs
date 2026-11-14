@@ -67,7 +67,8 @@ mod tests {
     use super::super::goal::WireGoalSections;
     use super::super::mcp::{WireMcp, WireMcpStatus};
     use super::super::peer::{
-        WireMessageChannel, WirePeerAnswer, WirePeerFrame, WirePeerRead, WirePolicyHold,
+        WireMessageChannel, WirePeerAnswer, WirePeerCommand, WirePeerDecision,
+        WirePeerDecisionResult, WirePeerFrame, WirePeerRead, WirePolicyHold, WireWorkAction,
         WireWorkPause,
     };
     use super::super::report::{WireTabReport, WireTabReportFrame};
@@ -207,6 +208,29 @@ mod tests {
                 .collect()
         });
         assert_every_variant("WirePolicyHold", holds, WirePolicyHold::VARIANTS);
+        let results = sampled_values(&frozen, "WirePeerAnswer", |answer| vec![&answer["result"]]);
+        assert_every_variant(
+            "WirePeerDecisionResult",
+            results,
+            WirePeerDecisionResult::VARIANTS,
+        );
+    }
+
+    #[test]
+    fn every_peer_command_reads_back_as_frozen() {
+        let frozen: Value = serde_json::from_str(FROZEN).unwrap();
+        let sampled = read_back::<WirePeerCommand>(FROZEN, "WirePeerCommand", |command| {
+            command["type"].as_str()
+        });
+        assert_every_variant("WirePeerCommand", sampled, WirePeerCommand::VARIANTS);
+        let decisions = sampled_values(&frozen, "WirePeerCommand", |command| {
+            vec![&command["decision"]]
+        });
+        assert_every_variant("WirePeerDecision", decisions, WirePeerDecision::VARIANTS);
+        let actions = sampled_values(&frozen, "WirePeerCommand", |command| {
+            vec![&command["action"]]
+        });
+        assert_every_variant("WireWorkAction", actions, WireWorkAction::VARIANTS);
     }
 
     #[test]

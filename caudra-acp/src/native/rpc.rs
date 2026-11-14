@@ -15,8 +15,8 @@ use std::path::PathBuf;
 use caudra_agent::headless::{GuideError, RewindError, TitleError};
 use caudra_agent::native::{
     Project, WireBoundPrefix, WireContextSnapshot, WireLarge, WireMessage, WirePeerAnswer,
-    WirePeerRead, WireSelectedMode, WireShellOutput, WireSubagentHistory, WireTaskPage,
-    WireTranscriptChunk, WireTranscriptRef, WireValueChunk, WireValueRef,
+    WirePeerCommand, WirePeerRead, WireSelectedMode, WireShellOutput, WireSubagentHistory,
+    WireTaskPage, WireTranscriptChunk, WireTranscriptRef, WireValueChunk, WireValueRef,
 };
 use caudra_agent::permissions::{
     ComposedRow, PermissionAnswer, PermissionRequest, PermissionRowGrant,
@@ -521,6 +521,11 @@ pub enum WireOperation {
     /// Reads the session's peer registration as the host's own tab reads it.
     PeerRead {
         read: WirePeerRead,
+    },
+    /// Acts on the session's peer registration as the host's own tab does, answered with what
+    /// the registration made of it or why it refused.
+    Peer {
+        command: WirePeerCommand,
     },
     /// Kills or promotes a run of one of the session's background tasks.
     Task {

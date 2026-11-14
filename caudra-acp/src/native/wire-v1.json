@@ -121,6 +121,7 @@
     { "type": "query", "query": { "type": "subagent_history" } },
     { "type": "read", "read": { "type": "value", "reference": { "id": 1, "length": 10 }, "start": 0 } },
     { "type": "peer_read", "read": { "type": "review", "message_id": "msg-1" } },
+    { "type": "peer", "command": { "type": "decide", "token": 7, "decision": "approve" } },
     { "type": "task", "target": { "task_id": "task-1", "invocation_id": "i", "generation": 2 }, "operation": "kill" },
     { "type": "shell_stop", "execution_id": "exec-1" },
     { "type": "resume_interrupted" },
@@ -208,6 +209,7 @@
     { "type": "workflow", "result": { "Ok": { "kind": "trusted", "detail": { "name": "review" } } } },
     { "type": "automation", "result": { "Err": { "kind": "unknown_automation", "detail": { "name": "watch" } } } },
     { "type": "peer", "result": { "Ok": {"type": "history_version", "version": 12} } },
+    { "type": "peer", "result": { "Ok": {"type": "decided", "result": "queued"} } },
     { "type": "peer", "result": { "Err": "The session has no peer registration" } }
   ],
   "WireQuery": [

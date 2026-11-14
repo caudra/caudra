@@ -24,14 +24,13 @@ use super::project::Project;
 use super::unproject::FromWire;
 use crate::peers::{
     AssignedWork, ChannelMessage, ChannelPage, ChannelSummary, HeldMessageSummary, HeldReview,
-    HistoryVersion, ManagedWork, MessageChannel, PeerDescriptor, PeerInboxSnapshot, PeerInfo,
-    PeerReviewToken, PeerSession, PeerSummary, PolicyHold, RecipientStatus, SkippedWork, WorkGroup,
+    HistoryVersion, ManagedWork, MessageChannel, NO_PEER, PeerAnswer, PeerCommand, PeerDecision,
+    PeerDecisionResult, PeerDescriptor, PeerInboxSnapshot, PeerInfo, PeerReviewToken, PeerSession,
+    PeerSummary, PolicyHold, RecipientStatus, STALE_REVIEW, SkippedWork, WorkAction, WorkGroup,
     WorkNotice, WorkPause, WorkReported, WorkTap,
 };
 use crate::session::peer_steward::PeerSlot;
 
-/// Why a link answers a read of the session's peer with nothing.
-pub const NO_PEER: &str = "The session has no peer registration";
 const UNEXPECTED_ANSWER: &str = "The host answered a peer read with another read's answer";
 
 wire_struct!(
@@ -289,6 +288,133 @@ pub enum WirePeerAnswer {
     OwnedWork { work: Vec<AssignedWork> },
     SkippedWork { skipped: Vec<WireSkippedWork> },
     ConsumerGroups { groups: Vec<WireWorkGroup> },
+    Done,
+    Decided { result: WirePeerDecisionResult },
+    Managed { managed: WireManagedWork },
+}
+
+wire_unit_enum!(
+    #[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
+    WirePeerDecision from PeerDecision { Approve, Reject }
+);
+
+wire_unit_enum!(
+    #[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
+    WirePeerDecisionResult from PeerDecisionResult { Queued, Rejected }
+);
+
+wire_unit_enum!(
+    #[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
+    WireWorkAction from WorkAction { Retry, Pause, Cancel }
+);
+
+/// What a remote tab asks of the host session's registration, as the session's own tab does.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
+pub enum WirePeerCommand {
+    /// Decides the held message of the review the host keeps under `token`.
+    Decide {
+        token: u64,
+        decision: WirePeerDecision,
+    },
+    SetInbound {
+        policy: InboundPolicy,
+    },
+    SetSubscriptions {
+        topics: Vec<String>,
+        broadcasts: bool,
+    },
+    CatchUp,
+    JoinGroup {
+        group: String,
+    },
+    LeaveGroup {
+        group: String,
+    },
+    ManageWork {
+        work: String,
+        action: WireWorkAction,
+    },
+}
+
+impl WirePeerCommand {
+    /// `command` as a remote tab sends it. A review its host never kept is stale there.
+    pub fn of(command: PeerCommand) -> Result<Self, String> {
+        Ok(match command {
+            PeerCommand::Decide { token, decision } => Self::Decide {
+                token: token.host_id().ok_or(STALE_REVIEW)?,
+                decision: decision.project(),
+            },
+            PeerCommand::SetInbound(policy) => Self::SetInbound { policy },
+            PeerCommand::SetSubscriptions { topics, broadcasts } => {
+                Self::SetSubscriptions { topics, broadcasts }
+            }
+            PeerCommand::CatchUp => Self::CatchUp,
+            PeerCommand::JoinGroup(group) => Self::JoinGroup { group },
+            PeerCommand::LeaveGroup(group) => Self::LeaveGroup { group },
+            PeerCommand::ManageWork { work, action } => Self::ManageWork {
+                work,
+                action: action.project(),
+            },
+        })
+    }
+
+    /// The command the host runs, a review's token found by `kept` under its id.
+    pub fn command(
+        self,
+        kept: impl FnOnce(u64) -> Option<PeerReviewToken>,
+    ) -> Result<PeerCommand, String> {
+        let unread = |error: NativeError| error.to_string();
+        Ok(match self {
+            Self::Decide { token, decision } => PeerCommand::Decide {
+                token: kept(token).ok_or(STALE_REVIEW)?,
+                decision: PeerDecision::from_wire(decision).map_err(unread)?,
+            },
+            Self::SetInbound { policy } => PeerCommand::SetInbound(policy),
+            Self::SetSubscriptions { topics, broadcasts } => {
+                PeerCommand::SetSubscriptions { topics, broadcasts }
+            }
+            Self::CatchUp => PeerCommand::CatchUp,
+            Self::JoinGroup { group } => PeerCommand::JoinGroup(group),
+            Self::LeaveGroup { group } => PeerCommand::LeaveGroup(group),
+            Self::ManageWork { work, action } => PeerCommand::ManageWork {
+                work,
+                action: WorkAction::from_wire(action).map_err(unread)?,
+            },
+        })
+    }
+}
+
+impl From<PeerAnswer> for WirePeerAnswer {
+    fn from(answer: PeerAnswer) -> Self {
+        match answer {
+            PeerAnswer::Done => Self::Done,
+            PeerAnswer::Decided(result) => Self::Decided {
+                result: result.project(),
+            },
+            PeerAnswer::Managed(managed) => Self::Managed {
+                managed: managed.project(),
+            },
+        }
+    }
+}
+
+impl WirePeerAnswer {
+    /// What the host's registration made of a command, as the session's own tab reads it.
+    pub fn command_answer(self) -> Result<PeerAnswer, String> {
+        let unread = |error: NativeError| error.to_string();
+        match self {
+            Self::Done => Ok(PeerAnswer::Done),
+            Self::Decided { result } => PeerDecisionResult::from_wire(result)
+                .map(PeerAnswer::Decided)
+                .map_err(unread),
+            Self::Managed { managed } => ManagedWork::from_wire(managed)
+                .map(PeerAnswer::Managed)
+                .map_err(unread),
+            _ => Err(UNEXPECTED_ANSWER.to_owned()),
+        }
+    }
 }
 
 impl WirePeerRead {
@@ -686,6 +812,8 @@ impl CopiedPeer {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
     use crate::DoneReason;
     use crate::peers::held_work;
@@ -695,6 +823,81 @@ mod tests {
     const SEEN_ONCE: &str =
         "each link must send each work outcome once, and the session's own tab still take it";
     const CLOSED_UNSEEN: &str = "a link must tell its client the session closed its registration";
+
+    const MESSAGE: &str = "msg-1";
+    const KEPT: u64 = 7;
+    const DECIDED_ELSEWHERE: &str =
+        "a remote tab's decision must name the review its host kept, and the host decide on it";
+
+    #[test]
+    fn a_decision_names_the_review_its_host_kept() {
+        let token = PeerReviewToken::hosted(MESSAGE.into(), KEPT);
+        let decide = |token| PeerCommand::Decide {
+            token,
+            decision: PeerDecision::Reject,
+        };
+        let mut named = None;
+
+        let sent = WirePeerCommand::of(decide(token.clone())).unwrap();
+        let run = sent.clone().command(|id| {
+            named = Some(id);
+            Some(token.clone())
+        });
+
+        assert_eq!(
+            sent,
+            WirePeerCommand::Decide {
+                token: KEPT,
+                decision: WirePeerDecision::Reject,
+            },
+            "{DECIDED_ELSEWHERE}"
+        );
+        assert_eq!(named, Some(KEPT), "{DECIDED_ELSEWHERE}");
+        assert_eq!(run, Ok(decide(token)), "{DECIDED_ELSEWHERE}");
+    }
+
+    #[test]
+    fn a_review_its_host_no_longer_keeps_is_stale() {
+        let sent = WirePeerCommand::Decide {
+            token: KEPT,
+            decision: WirePeerDecision::Approve,
+        };
+
+        assert_eq!(sent.command(|_| None), Err(STALE_REVIEW.to_owned()));
+    }
+
+    #[test_case(PeerAnswer::Done ; "done")]
+    #[test_case(PeerAnswer::Decided(PeerDecisionResult::Queued) ; "decided")]
+    #[test_case(PeerAnswer::Managed(ManagedWork { item: owned(), repeats_claims: true }) ; "managed")]
+    fn a_remote_tab_reads_what_its_hosts_registration_answered(answer: PeerAnswer) {
+        assert_eq!(
+            WirePeerAnswer::from(answer.clone()).command_answer(),
+            Ok(answer)
+        );
+    }
+
+    #[test]
+    fn a_reads_answer_is_no_commands_answer() {
+        let answer = WirePeerAnswer::OwnedWork {
+            work: vec![owned()],
+        };
+
+        assert_eq!(answer.command_answer(), Err(UNEXPECTED_ANSWER.to_owned()));
+    }
+
+    fn owned() -> AssignedWork {
+        AssignedWork {
+            work: MESSAGE.into(),
+            group: MESSAGE.into(),
+            state: MESSAGE.into(),
+            attempt: 1,
+            max_attempts: 2,
+            topic: None,
+            publisher: MESSAGE.into(),
+            reason: None,
+            result: None,
+        }
+    }
 
     #[test]
     fn a_link_owes_a_session_that_never_registered_nothing() {

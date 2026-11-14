@@ -154,11 +154,12 @@ pub use payload::{
     WireWakeSuppression,
 };
 pub use peer::{
-    CopiedPeer, NO_PEER, PeerCopy, PeerFeed, RemotePeerHost, WireChannelMessage, WireChannelPage,
+    CopiedPeer, PeerCopy, PeerFeed, RemotePeerHost, WireChannelMessage, WireChannelPage,
     WireChannelSummary, WireGroupPolicy, WireHeldMessage, WireHeldReview, WireManagedWork,
-    WireMessageChannel, WirePeerAnswer, WirePeerFrame, WirePeerInbox, WirePeerRead, WirePeerState,
-    WirePolicyHold, WireRecipientStatus, WireSkippedWork, WireWorkCounts, WireWorkGroup,
-    WireWorkNotice, WireWorkPause, WireWorkReported,
+    WireMessageChannel, WirePeerAnswer, WirePeerCommand, WirePeerDecision, WirePeerDecisionResult,
+    WirePeerFrame, WirePeerInbox, WirePeerRead, WirePeerState, WirePolicyHold, WireRecipientStatus,
+    WireSkippedWork, WireWorkAction, WireWorkCounts, WireWorkGroup, WireWorkNotice, WireWorkPause,
+    WireWorkReported,
 };
 pub use project::Project;
 pub use query::{

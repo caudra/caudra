@@ -10,10 +10,10 @@ use caudra_agent::agent::aside::AsideQuestion;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::context::ContextKey;
 use caudra_agent::native::{
-    NO_PEER, TaskArchive, WirePeerRead, WireSelectedMode, WireShellOutput, WireTaskPage,
-    WireValueRef, wire_transcript,
+    TaskArchive, WirePeerAnswer, WirePeerCommand, WirePeerRead, WireSelectedMode, WireShellOutput,
+    WireTaskPage, WireValueRef, wire_transcript,
 };
-use caudra_agent::peers::PeerSession;
+use caudra_agent::peers::{NO_PEER, PeerAnswer, PeerSession};
 use caudra_agent::permissions::PermissionAnswer;
 use caudra_agent::session::control::{
     AgentCommand, AsideAsk, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
@@ -91,6 +91,9 @@ pub const RUN_MCP_PROMPT: &str = "Running an MCP prompt on the host";
 /// What starts an MCP server's process on the host: turning it on, or connecting it again.
 pub const START_MCP_SERVER: &str = "Starting MCP server";
 pub const TRUST_MCP_SERVER: &str = "Trusting MCP server";
+/// What lets peers start the session's turns with no person reviewing their messages, held to
+/// the link's policy as a saved permission rule is: their messages run as prompts unasked.
+pub const ADMIT_PEERS_UNREVIEWED: &str = "Letting peers prompt the session unreviewed";
 
 /// What the host resolves a request's intent into, from its own config and workspace.
 pub type Resolving<T> = BoxFuture<'static, Result<T, String>>;
@@ -1054,6 +1057,7 @@ impl HostRpc {
                 chunk: self.chunks.read(&read),
             }))),
             WireOperation::PeerRead { read } => self.read_peer(read),
+            WireOperation::Peer { command } => self.peer(command)?,
             WireOperation::Task { target, operation } => {
                 let controlling = self.answer(|reply| SessionRequest::Task {
                     target: target.into(),
@@ -1191,6 +1195,20 @@ impl HostRpc {
             };
             Ok(WireOutcome::Peer { result })
         })
+    }
+
+    /// Runs `command` on the session's peer registration, a review's token the one the link
+    /// keeps under the id it names. Letting peers prompt the session unreviewed is held to the
+    /// link's policy.
+    fn peer(&self, command: WirePeerCommand) -> Result<Pending, WireControlError> {
+        let command = match command.command(|id| self.reviews.kept(id)) {
+            Ok(command) => command,
+            Err(stale) => return Ok(Box::pin(future::ready(Ok(peer_answer(Err(stale)))))),
+        };
+        if command.admits_unreviewed() {
+            self.admit_code(Some(ADMIT_PEERS_UNREVIEWED.to_owned()))?;
+        }
+        Ok(self.ask(|reply| SessionCommand::Peer { command, reply }, peer_answer))
     }
 
     /// The interrupted task's transcript, read from what the session's reopening found.
@@ -1413,6 +1431,12 @@ fn flag(value: bool) -> WireOutcome {
     WireOutcome::Flag { value }
 }
 
+fn peer_answer(answer: Result<PeerAnswer, String>) -> WireOutcome {
+    WireOutcome::Peer {
+        result: answer.map(|answer| Box::new(WirePeerAnswer::from(answer))),
+    }
+}
+
 fn restored(Restored { outcome, report }: Restored) -> WireOutcome {
     WireOutcome::Restored(Box::new(WireRestored {
         outcome: outcome.into(),
@@ -1562,12 +1586,13 @@ mod tests {
     use crate::native::{OperationLedger, Settled};
     use crate::policy::RUNS_CODE;
     use crate::test_support::OFFLINE_SPEC;
-    use caudra_agent::native::{WireValueChunk, WireValueRef};
+    use caudra_agent::native::{WirePeerDecision, WireValueChunk, WireValueRef, WireWorkAction};
+    use caudra_agent::peers::{PeerCommand, PeerDecision, PeerReviewToken, STALE_REVIEW};
     use caudra_agent::session::control::WorkspaceRebindTarget;
-    use caudra_config::PermissionsConfig;
+    use caudra_config::{InboundPolicy, PermissionsConfig};
     use caudra_workspace::PlanRef;
 
-    const SESSION_COMMANDS: usize = 37;
+    const SESSION_COMMANDS: usize = 38;
     const PICK_UNADOPTED: &str =
         "a link's pick must have the session put it in force once nothing runs";
     const QUEUE_REQUESTS: usize = 18;
@@ -1734,6 +1759,9 @@ mod tests {
             }),
             Kind::AutomationSignal => Row::Remote(Op::AutomationSignal {
                 signal: WireAutomationSignal::Pause,
+            }),
+            Kind::Peer => Row::Remote(Op::Peer {
+                command: WirePeerCommand::LeaveGroup { group: TASK.into() },
             }),
             Kind::Query => Row::Remote(Op::Query {
                 query: WireQuery::SubagentHistory,
@@ -2140,6 +2168,7 @@ mod tests {
                     value: query_answer(&query),
                 })),
                 SessionCommand::HoldForRemoval { reply, .. } => reply.send(Ok(false)),
+                SessionCommand::Peer { reply, .. } => reply.send(Ok(Ok(PeerAnswer::Done))),
             }
         }
 
@@ -3485,6 +3514,112 @@ mod tests {
                 }))
             );
             assert!(uncapped, "{OTHER_REQUEST}");
+        });
+    }
+
+    fn peer(command: WirePeerCommand) -> WireOperation {
+        WireOperation::Peer { command }
+    }
+
+    fn reaches_peer(request: SessionRequest) -> Option<PeerCommand> {
+        match request {
+            SessionRequest::Command(SessionCommand::Peer { command, reply }) => {
+                reply.send(Ok(Ok(PeerAnswer::Done)));
+                Some(command)
+            }
+            _ => None,
+        }
+    }
+
+    /// Letting peers prompt the session unreviewed needs a link whose policy lets it run shell
+    /// commands. Holding or refusing their messages, leaving a group, and stopping work need
+    /// nothing more.
+    #[test_case(peer(WirePeerCommand::SetInbound { policy: InboundPolicy::Auto }), true ; "auto_inbound")]
+    #[test_case(peer(WirePeerCommand::SetInbound { policy: InboundPolicy::Accept }), true ; "accept_inbound")]
+    #[test_case(peer(WirePeerCommand::SetInbound { policy: InboundPolicy::Hold }), false ; "hold_inbound")]
+    #[test_case(peer(WirePeerCommand::SetInbound { policy: InboundPolicy::Refuse }), false ; "refuse_inbound")]
+    #[test_case(peer(WirePeerCommand::LeaveGroup { group: NAME.into() }), false ; "leave_group")]
+    #[test_case(peer(WirePeerCommand::JoinGroup { group: NAME.into() }), false ; "join_group")]
+    #[test_case(peer(WirePeerCommand::CatchUp), false ; "catch_up")]
+    #[test_case(peer(WirePeerCommand::ManageWork { work: NAME.into(), action: WireWorkAction::Cancel }), false ; "cancel_work")]
+    fn letting_peers_prompt_unreviewed_needs_a_link_that_may_run_shell_commands(
+        operation: WireOperation,
+        gated: bool,
+    ) {
+        smol::block_on(async {
+            let reaches = |host: Host, operation: WireOperation| async move {
+                let mut reached = None;
+                requested(&host, operation, |request| reached = reaches_peer(request))
+                    .await
+                    .ok();
+                reached.is_some()
+            };
+            let capped = match gated {
+                true => Some(refused(&Host::linked(true), operation.clone()).await),
+                false => {
+                    assert!(
+                        reaches(Host::linked(true), operation.clone()).await,
+                        "{OTHER_REQUEST}"
+                    );
+                    None
+                }
+            };
+            let uncapped = reaches(Host::new(), operation).await;
+
+            assert_eq!(
+                capped,
+                gated.then(|| Err(WireControlError::Refused {
+                    message: format!("{ADMIT_PEERS_UNREVIEWED} {RUNS_CODE}"),
+                }))
+            );
+            assert!(uncapped, "{OTHER_REQUEST}");
+        });
+    }
+
+    /// A decision names a review by the id the link kept its token under, and the session
+    /// decides on that token. On a link that never kept it the id is stale, and reaches nothing.
+    #[test]
+    fn a_decision_reaches_the_session_with_the_review_token_the_link_kept() {
+        const KEPT_TOKEN: &str = "a decision must carry the token the link kept for its review";
+        smol::block_on(async {
+            let host = Host::new();
+            let token = PeerReviewToken::hosted(NAME.into(), GENERATION);
+            let id = host.rpc.reviews.keep(token.clone());
+            let other = Host::new();
+            let decide = |token| {
+                peer(WirePeerCommand::Decide {
+                    token,
+                    decision: WirePeerDecision::Approve,
+                })
+            };
+
+            let stale = refused(&other, decide(id)).await;
+            let mut reached = None;
+            let decided = requested(&host, decide(id), |request| {
+                reached = reaches_peer(request);
+            })
+            .await;
+
+            assert_eq!(
+                stale,
+                Ok(WireOutcome::Peer {
+                    result: Err(STALE_REVIEW.to_owned()),
+                })
+            );
+            assert_eq!(
+                decided,
+                Ok(WireOutcome::Peer {
+                    result: Ok(Box::new(WirePeerAnswer::Done)),
+                })
+            );
+            assert!(
+                matches!(
+                    reached,
+                    Some(PeerCommand::Decide { token: ref decided, decision: PeerDecision::Approve })
+                        if *decided == token
+                ),
+                "{KEPT_TOKEN}: {reached:?}"
+            );
         });
     }
 

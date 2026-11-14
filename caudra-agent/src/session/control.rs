@@ -32,6 +32,7 @@ use crate::agent::aside::{AsideQuestion, AsideReply, catch_up_question};
 use crate::automation::handle::AutomationHandle;
 use crate::background::{BackgroundTasks, MAX_REQUEST_BYTES};
 use crate::headless::{GuideError, RewindError, TitleError};
+use crate::peers::{PeerAnswer, PeerCommand};
 use crate::permissions::PermissionAnswer;
 use crate::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
 use crate::remote_project_context::RemoteProjectContext;
@@ -193,6 +194,8 @@ pub enum UnsupportedControl {
     Query,
     #[error("change who sees the session")]
     Privacy,
+    #[error("act on the session's peer registration")]
+    Peer,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1007,6 +1010,12 @@ pub enum SessionCommand {
         command: McpCommand,
         reply: ControlReply<()>,
     },
+    /// Acts on the session's peer registration as its own tab does, answered with what the
+    /// registration made of it or why it refused.
+    Peer {
+        command: PeerCommand,
+        reply: ControlReply<Result<PeerAnswer, String>>,
+    },
     AutomationSignal {
         signal: SessionSignal,
         reply: ControlReply<()>,
@@ -1322,6 +1331,7 @@ impl SessionCommand {
             Self::Answer { .. } | Self::PermissionAnswer { .. } => UnsupportedControl::Answer,
             Self::ReloadSettings { .. } => UnsupportedControl::ReloadSettings,
             Self::Mcp { .. } => UnsupportedControl::Mcp,
+            Self::Peer { .. } => UnsupportedControl::Peer,
             Self::AutomationSignal { .. } => UnsupportedControl::Automation,
             Self::Vacate { .. } | Self::HoldForRemoval { .. } => UnsupportedControl::Vacate,
             Self::HoldTransition { .. } => UnsupportedControl::Tasks,
@@ -1370,6 +1380,7 @@ impl SessionCommand {
             | Self::RunLearner { reply } => reply.send(Err(error)),
             Self::Query { reply, .. } => reply.send(Err(error)),
             Self::HoldForRemoval { reply, .. } => reply.send(Err(error)),
+            Self::Peer { reply, .. } => reply.send(Err(error)),
             Self::ClientSpend(_) => {}
         }
     }
