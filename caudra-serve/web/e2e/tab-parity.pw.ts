@@ -4,7 +4,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 import { expect, test } from "@playwright/test"
 
-import { AFTER_COMPACT_PROMPT, AFTER_COMPACT_REPLY, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, QUEUE_PROMPT, QUEUE_REPLY, STEER_PROMPT, STEER_REPLY } from "./model"
+import { AFTER_COMPACT_PROMPT, AFTER_COMPACT_REPLY, HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, QUEUE_PROMPT, QUEUE_REPLY, STEER_PROMPT, STEER_REPLY } from "./model"
 import { trayRows } from "./queue"
 import { heldBy, startTui, watchLinkStatuses } from "./tui"
 import { ACTION_LABELS, ROW_MENU_LABEL } from "../src/composer/lanes"
@@ -105,5 +105,62 @@ test("a TUI tab and the browser agree on a steer, a queue edit and a compaction"
     await fetch(`${runtime.modelOrigin}/release`, { method: "POST" })
     await tui.stop()
     await info.attach("parity-tui", { body: tui.screen() + "\n" + tui.stderr(), contentType: "text/plain" })
+  }
+})
+
+test("a browser guide joins the turn a TUI tab leads", async ({ page }, info) => {
+  test.skip(process.platform !== "linux", "The native PTY fixture requires Linux")
+  test.setTimeout(120_000)
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  await watchLinkStatuses(page)
+  const deliveries: { text: string; delivery?: string }[] = []
+  page.on("websocket", (socket) => socket.on("framesent", ({ payload }) => {
+    const frame = JSON.parse(payload.toString())
+    if (frame.method !== SESSION_PROMPT) return
+    const text = frame.params.prompt.map((block: { text?: string }) => block.text ?? "").join("")
+    deliveries.push({ text, delivery: frame.params._meta?.caudra?.delivery })
+  }))
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  const tui = await startTui(
+    runtime,
+    join(runtime.project, `turn-tui-${info.project.name}`),
+    join(process.env.E2E_ARTIFACTS!, `turn-tui-config-${info.project.name}`),
+    ["--prompt", HOLD_PROMPT],
+  )
+  const screen = () => {
+    tui.redraw()
+    return drawn(tui.screen())
+  }
+  try {
+    await expect.poll(tui.stderr, { timeout: TUI_TIMEOUT }).toMatch(/PTY_PID=\d+/)
+    const pid = Number(tui.stderr().match(/PTY_PID=(\d+)/)![1])
+    await expect.poll(() => heldBy(page, pid), { timeout: TUI_TIMEOUT }).toMatchObject({ holder: "terminal", held_by: { pid, kind: "tui" } })
+    await expect.poll(screen, { timeout: TUI_TIMEOUT }).toContain(drawn(HOLD_STATUS))
+    await page.goto(`/sessions/${(await heldBy(page, pid))!.session}`)
+    await expect(page.getByText(HOLD_STATUS, { exact: true })).toBeVisible()
+    await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "true")
+    await expect(page.getByTestId("stop")).toBeVisible()
+
+    const phone = info.project.name === "phone"
+    const input = page.getByTestId("prompt")
+    await input.fill(STEER_PROMPT)
+    await input.press("Control+Enter")
+    await expect((await trayRows(page, phone)).filter({ hasText: STEER_PROMPT })).toHaveAttribute("data-lane", "steer")
+    expect(deliveries).toEqual([{ text: STEER_PROMPT, delivery: "steer" }])
+    if (phone) await page.keyboard.press("Escape")
+    await expect.poll(screen).toContain(drawn(STEER_PROMPT))
+
+    await fetch(`${runtime.modelOrigin}/release`, { method: "POST" })
+    await expect(page.getByText(STEER_REPLY, { exact: true })).toBeVisible()
+    await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+    await expect.poll(screen).toContain(drawn(STEER_REPLY))
+    await expect(page.getByText(HOLD_DONE, { exact: true })).toHaveCount(0)
+    expect(screen()).not.toContain(drawn(HOLD_DONE))
+  } finally {
+    await fetch(`${runtime.modelOrigin}/release`, { method: "POST" })
+    await tui.stop()
+    await info.attach("turn-tui", { body: tui.screen() + "\n" + tui.stderr(), contentType: "text/plain" })
   }
 })

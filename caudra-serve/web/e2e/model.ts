@@ -19,6 +19,7 @@ export const IMAGE_PROMPT = "Inspect the pasted composer image."
 export const IMAGE_REPLY = "The pasted image reached the scripted model."
 export const HOLD_PROMPT = "Hold this composer turn until released."
 export const HOLD_STATUS = "The composer test turn is waiting for release."
+export const HOLD_DONE = "The held turn has finished."
 export const STEER_PROMPT = "Use this steering instruction in the active turn."
 export const STEER_REPLY = "The steering instruction reached the active turn."
 export const QUEUE_PROMPT = "Run the edited composer follow-up."
@@ -203,7 +204,7 @@ export const SCENARIOS: Scenario[] = [{
     { tool: { name: "code", arguments: { code: `return await render.html(${JSON.stringify(W8B_HTML)}, { title: "Fullscreen report" })` } } },
     { text: W8B_MARKDOWN },
   ] },
-  { prompt: HOLD_PROMPT, turns: [{ text: HOLD_STATUS, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: "The held turn has finished." }] },
+  { prompt: HOLD_PROMPT, turns: [{ text: HOLD_STATUS, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: HOLD_DONE }] },
   { prompt: STEER_PROMPT, turns: [{ text: STEER_REPLY }] },
   { prompt: QUEUE_PROMPT, turns: [{ text: QUEUE_REPLY }] },
   { prompt: QUEUE_SECOND_PROMPT, turns: [{ text: QUEUE_SECOND_REPLY }] },
