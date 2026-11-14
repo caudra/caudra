@@ -100,6 +100,7 @@ use crate::session::{
     SessionResourceSlot, SessionRuntimes, SessionSelection, SessionSidecars, SessionSnapshot,
     SessionState, SessionStateChange, SidecarDeps, WorkStart, WorkflowStart, compact_between_runs,
 };
+use crate::task_guidance::TaskGuidance;
 use crate::tools::native::plan::PlanTarget;
 use crate::tools::{FileReadTracker, PathLocks, ToolAudience, ToolFilter};
 use crate::types::{BACKGROUND_EVENT_RUN_ID, CompactOutcome};
@@ -295,8 +296,9 @@ pub(super) async fn spawn_prepared_session(
     let session_ref = params.session_id.clone();
     let session_id = session_ref.id();
     let state_dir = store.dir.clone();
+    let task_guidance = TaskGuidance::default();
     let background = if background_enabled {
-        start_background(state_dir.clone(), session_id).await
+        start_background(state_dir.clone(), session_id, &task_guidance).await
     } else {
         None
     };
@@ -533,7 +535,11 @@ pub(super) async fn spawn_prepared_session(
     events.list_queue(session_queue.clone());
     events.observe_with({
         let task_conversations = Arc::clone(&task_conversations);
-        Arc::new(move |envelope| task_conversations.observe(envelope))
+        let task_guidance = task_guidance.clone();
+        Arc::new(move |envelope| {
+            task_conversations.observe(envelope);
+            task_guidance.observe(envelope);
+        })
     });
     #[cfg(test)]
     let automation_events = events.subscribe_envelopes();
@@ -959,6 +965,7 @@ pub(super) async fn spawn_prepared_session(
         mode_route: Arc::clone(&mode_route),
         autopilot: autopilot.clone(),
         live_automations: live_automations.clone(),
+        task_guidance: task_guidance.clone(),
     };
     let render_host = params
         .tab
@@ -1284,6 +1291,7 @@ pub(super) async fn spawn_prepared_session(
         answers,
         cancels,
         task_conversations,
+        task_guidance,
         prompted_plan,
         choices,
         cancel_tx,
@@ -4161,7 +4169,7 @@ mod tests {
         turn_events, turn_run_id, unoffered_call, user_texts, vacate_async, wait_for_run,
         wait_for_turn, within,
     };
-    use crate::headless::{SessionStore, SubmissionRefusal, Submitting, stored_mode};
+    use crate::headless::{GuideError, SessionStore, SubmissionRefusal, Submitting, stored_mode};
     use crate::mcp::start_with_config;
     use crate::peers::PeerHost;
     #[cfg(unix)]
@@ -4209,8 +4217,8 @@ mod tests {
     use crate::{
         AgentConfig, AgentInput, ConversationControl, ImageSource, McpCommand, McpHandle,
         McpServerStatus, PermissionsConfig, PromptAdmission, QueueChangeRefusal, QueueDelivery,
-        QueueItemId, SettingsChange, StoredSession, SubagentHistoryStore, TaskCard, ToolOutput,
-        ToolOutputLines, steering_queue,
+        QueueItemId, SettingsChange, SteeringQueue, StoredSession, SubagentHistoryStore, TaskCard,
+        ToolOutput, ToolOutputLines, steering_queue,
     };
 
     const BLANK_PROMPT: &str = "   ";
@@ -5377,21 +5385,7 @@ mod tests {
             let session = WorkflowSession::new(false);
             let handle = session.spawn(false).await;
             let (queue, _receiver) = steering_queue();
-            handle
-                .events
-                .publish(Envelope {
-                    event: AgentEvent::TextDelta {
-                        text: ANSWER.into(),
-                    },
-                    subagent: Some(SubagentInfo {
-                        steer_tx: Some(queue.clone()),
-                        ..child()
-                    }),
-                    run_id: 0,
-                    task: None,
-                    workflow: None,
-                })
-                .unwrap();
+            announce_live_subagent(&handle, &queue);
             let receipt = request_guide(&handle, CHILD_TASK, interrupt)
                 .try_recv()
                 .expect(GUIDE_NOT_ANSWERED_AT_ONCE)
@@ -5401,6 +5395,122 @@ mod tests {
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0].text, CHANGE_PROMPT);
             assert_eq!(entries[0].admission, admission);
+            assert_eq!(
+                handle
+                    .task_guidance
+                    .listing(CHILD_TASK)
+                    .map(|listing| listing.items),
+                Some(entries)
+            );
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    /// Tells the session's observers a live subagent of [`CHILD_TASK`] reads `queue`.
+    fn announce_live_subagent(handle: &InteractiveHandle, queue: &SteeringQueue) {
+        handle
+            .events
+            .publish(Envelope {
+                event: AgentEvent::TextDelta {
+                    text: ANSWER.into(),
+                },
+                subagent: Some(SubagentInfo {
+                    steer_tx: Some(queue.clone()),
+                    ..child()
+                }),
+                run_id: 0,
+                task: None,
+                workflow: None,
+            })
+            .unwrap();
+    }
+
+    /// Tells the session's observers the live subagent of [`CHILD_TASK`] closed.
+    fn close_live_subagent(handle: &InteractiveHandle) {
+        let child = child();
+        handle
+            .events
+            .publish(Envelope {
+                event: AgentEvent::SubagentHistory {
+                    task_id: child.task_id,
+                    root_tool_use_id: child.parent_tool_use_id.clone(),
+                    parent_tool_use_id: child.parent_tool_use_id,
+                    name: child.name,
+                    model: String::new(),
+                    messages: Vec::new(),
+                    spec: None,
+                },
+                subagent: None,
+                run_id: 0,
+                task: None,
+                workflow: None,
+            })
+            .unwrap();
+    }
+
+    const GUIDED_A_CLOSED_SUBAGENT: &str =
+        "a guide to a live subagent that closed must take the stored path";
+
+    #[test_case(true; "closed_by_its_history")]
+    #[test_case(false; "its_queue_is_no_longer_read")]
+    fn a_guide_after_a_live_subagent_closes_takes_the_stored_path(history: bool) {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            let (queue, receiver) = steering_queue();
+            announce_live_subagent(&handle, &queue);
+            if history {
+                close_live_subagent(&handle);
+            } else {
+                drop(receiver);
+            }
+
+            let answer = within(
+                NO_CONTROL_REPLY,
+                request_guide(&handle, CHILD_TASK, false).recv_async(),
+            )
+            .await
+            .unwrap();
+
+            assert!(
+                matches!(
+                    &answer,
+                    Err(ControlError::Guide(GuideError::UnknownTask(task_id))) if task_id == CHILD_TASK
+                ),
+                "{GUIDED_A_CLOSED_SUBAGENT}: {answer:?}"
+            );
+            assert!(queue.entries().is_empty());
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    /// A continued live subagent reads a queue of its own, so guidance reaches that one rather
+    /// than the queue its ended invocation left behind.
+    #[test]
+    fn a_live_subagent_is_reached_through_the_registry_after_a_continuation() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            let (ended, ended_receiver) = steering_queue();
+            announce_live_subagent(&handle, &ended);
+            drop(ended_receiver);
+            let (continued, _continued_receiver) = steering_queue();
+            announce_live_subagent(&handle, &continued);
+
+            request_guide(&handle, CHILD_TASK, false)
+                .try_recv()
+                .expect(GUIDE_NOT_ANSWERED_AT_ONCE)
+                .unwrap();
+
+            assert!(ended.entries().is_empty());
+            assert_eq!(
+                continued
+                    .entries()
+                    .into_iter()
+                    .map(|entry| entry.text)
+                    .collect::<Vec<_>>(),
+                [CHANGE_PROMPT]
+            );
             shutdown_interactive(handle).await;
         });
     }

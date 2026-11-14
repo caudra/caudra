@@ -10,7 +10,7 @@ use std::fmt;
 use std::future::Future;
 use std::iter::once;
 use std::sync::{
-    Arc, Mutex, MutexGuard,
+    Arc, Mutex, MutexGuard, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -63,6 +63,7 @@ use crate::{
     background_reminder::{RuntimeHealth, RuntimeSnapshot},
     code,
     restart::{self, DanglingCall, InterruptedJob, RestoredWork, StopCause},
+    task_guidance::{GuidanceEnd, TaskGuidance},
     tools::{
         Deadline, ToolContext,
         native::{question, report_to_parent::GUIDANCE_PREFIX},
@@ -284,6 +285,7 @@ struct Inner {
     /// What the previous process left unfinished, until a frontend takes it.
     restored: Mutex<RestoredWork>,
     transcript_cache: Mutex<HashMap<String, Option<TranscriptSnapshot>>>,
+    task_guidance: OnceLock<TaskGuidance>,
     #[cfg(debug_assertions)]
     restarts: Mutex<Vec<RestartSeen>>,
 }
@@ -438,8 +440,11 @@ impl Drop for DriverGuard {
     fn drop(&mut self) {
         let mut state = self.tasks.lock();
         state.drivers.remove(&self.invocation);
-        state.guidance.remove(&self.invocation);
+        let guidance = state.guidance.remove(&self.invocation);
         drop(state);
+        if let Some(guidance) = &guidance {
+            self.tasks.end_guidance(guidance);
+        }
         self.tasks.0.changed.notify(usize::MAX);
     }
 }
@@ -545,20 +550,28 @@ impl GuidanceOrigin {
     }
 }
 
-/// A running agent task's steering queue, and what this session's agent put
-/// on it, so guidance the task never read comes back with its result.
+/// A running agent task's steering queue, and the guidance on it that comes
+/// back with its result when the task never read it.
 struct Guidance {
+    task_id: String,
     queue: SteeringQueue,
     settings: TurnSettings,
     sent: Vec<QueueItemId>,
 }
 
 impl Guidance {
-    /// Withdraws what the task never claimed, without the prefix it was sent with.
-    fn unread(self) -> Vec<String> {
+    /// Takes what the task never claimed and goes back with its result, a user's too when
+    /// `users` says so, without the prefix it was sent with.
+    fn unread(&self, users: bool) -> Vec<String> {
+        let users = if users {
+            self.queue.withdraw(GuidanceOrigin::User)
+        } else {
+            Vec::new()
+        };
         self.sent
-            .into_iter()
-            .filter_map(|id| self.queue.remove(id))
+            .iter()
+            .filter_map(|id| self.queue.remove(*id))
+            .chain(users.into_iter().map(|(_, input)| input))
             .map(|input| match input.message.strip_prefix(GUIDANCE_PREFIX) {
                 Some(message) => message.trim_start().to_owned(),
                 None => input.message,
@@ -875,6 +888,7 @@ impl BackgroundTasks {
             drain_gate: AsyncMutex::new(()),
             changed: Event::new(),
             transcript_cache: Mutex::new(HashMap::new()),
+            task_guidance: OnceLock::new(),
             state: Mutex::new(State {
                 closed_owners: HashSet::new(),
                 revisions: HashMap::new(),
@@ -937,6 +951,25 @@ impl BackgroundTasks {
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Routes the guidance of every agent task admitted from now on through `guidance`, which
+    /// also decides what becomes of guidance a task never read.
+    pub(crate) fn attach_guidance(&self, guidance: TaskGuidance) {
+        let _ = self.0.task_guidance.set(guidance);
+    }
+
+    fn guidance_end(&self) -> GuidanceEnd {
+        self.0
+            .task_guidance
+            .get()
+            .map_or_else(GuidanceEnd::default, TaskGuidance::end_rule)
+    }
+
+    fn end_guidance(&self, guidance: &Guidance) {
+        if let Some(registry) = self.0.task_guidance.get() {
+            registry.end(&guidance.task_id, &guidance.queue);
+        }
     }
 
     #[cfg(test)]
@@ -2676,22 +2709,25 @@ impl BackgroundTasks {
         if !record.active() {
             return Err(GUIDANCE_SETTLED.into());
         }
-        let queued =
-            self.queue_guidance(&record, origin.text(message), attachments, interrupt, true)?;
+        let queued = self.queue_guidance(
+            &record,
+            origin.text(message),
+            attachments,
+            interrupt,
+            origin,
+        )?;
         Ok((TaskStatus::from(&record), queued))
     }
 
     /// Queues a user's `message` for the running agent task `task_id` as the
     /// session holds it in memory, never reading storage: `None` when no such
-    /// task runs here. With `hand_back`, guidance it never reads goes back to
-    /// the agent with its outcome; otherwise whoever sent it keeps it.
+    /// task runs here.
     pub(crate) fn steer(
         &self,
         task_id: &str,
         message: &str,
         attachments: GuidanceAttachments,
         interrupt: bool,
-        hand_back: bool,
     ) -> Option<Result<(TaskStatus, Replacement), String>> {
         let record = {
             let state = self.lock();
@@ -2712,19 +2748,21 @@ impl BackgroundTasks {
                 message.to_owned(),
                 attachments,
                 interrupt,
-                hand_back,
+                GuidanceOrigin::User,
             )
             .map(|queued| (TaskStatus::from(&record), queued)),
         )
     }
 
+    /// Queues `message` from `origin`, to come back with the task's result unread as the
+    /// guidance end rule says.
     fn queue_guidance(
         &self,
         record: &TaskRecord,
         message: String,
         attachments: GuidanceAttachments,
         interrupt: bool,
-        hand_back: bool,
+        origin: GuidanceOrigin,
     ) -> Result<Replacement, String> {
         let mut state = self.lock();
         if state.transition.is_some() {
@@ -2743,15 +2781,14 @@ impl BackgroundTasks {
             commits: attachments.commits,
             ..guidance.settings.input(message)
         };
-        let queued = match interrupt {
-            true => guidance.queue.replace(input),
-            false => Replacement {
-                id: guidance.queue.push(input),
-                superseded: None,
-            },
+        let queued = match self.0.task_guidance.get() {
+            Some(registry) => {
+                registry.send(&guidance.task_id, &guidance.queue, origin, input, interrupt)
+            }
+            None => guidance.queue.send(origin, input, interrupt),
         };
         guidance.sent.retain(|id| Some(*id) != queued.superseded);
-        if hand_back {
+        if self.guidance_end().hands_back(origin) {
             guidance.sent.push(queued.id);
         }
         Ok(queued)
@@ -3601,9 +3638,13 @@ impl BackgroundTasks {
                 .insert(invocation.clone(), (JobOwner::Main, generation));
             state.cancels.insert(invocation.clone(), trigger);
             if let Some((queue, settings)) = steering {
+                if let Some(registry) = self.0.task_guidance.get() {
+                    registry.open(&task_id, &queue);
+                }
                 state.guidance.insert(
                     invocation.clone(),
                     Guidance {
+                        task_id: task_id.clone(),
                         queue,
                         settings,
                         sent: Vec::new(),
@@ -3748,8 +3789,15 @@ impl BackgroundTasks {
         cancelled: bool,
         mirror: Option<&SharedHistory>,
     ) -> Result<(), String> {
-        let guidance = self.lock().guidance.remove(invocation);
-        outcome.undelivered_guidance = guidance.map(Guidance::unread).unwrap_or_default();
+        let (guidance, shutting_down) = {
+            let mut state = self.lock();
+            (state.guidance.remove(invocation), state.interrupting)
+        };
+        if let Some(guidance) = guidance {
+            outcome.undelivered_guidance =
+                guidance.unread(shutting_down && self.guidance_end() == GuidanceEnd::Withdraw);
+            self.end_guidance(&guidance);
+        }
         let mut record = self.record(invocation)?;
         record.state = if cancelled || outcome.cancelled {
             "cancelled"
@@ -4579,7 +4627,7 @@ mod tests {
     };
     use crate::{
         AgentEvent, AgentMode, BackgroundReminderContext, CancelToken, CommitRef, Envelope,
-        EventSender, GuidanceOrigin, History, StoredSession, SubagentHistoryError,
+        EventSender, GuidanceOrigin, History, QueueItemId, StoredSession, SubagentHistoryError,
         SubagentHistoryStore, SubagentTaskMode, SubagentTaskSpec, TaskProvenance, ToolOutput,
         agent::{
             compact_with_session,
@@ -4588,6 +4636,7 @@ mod tests {
         },
         background_reminder::RuntimeHealth,
         restart::RestoredWork,
+        task_guidance::{GuidanceEnd, TaskGuidance, TaskGuidanceChange},
         tools::{
             DEADLINE_EXCEEDED, Deadline, ToolContext,
             native::{self, task_control::TaskControl},
@@ -9201,6 +9250,123 @@ mod tests {
                     .unwrap_err(),
                 expected
             );
+        });
+    }
+
+    enum Ending {
+        Complete,
+        Fail,
+        Cancel,
+        Stop,
+    }
+
+    const HANDED_BACK: &str = "a user's unread guidance must not come back with the result";
+    const USER_GUIDANCE: &str = "user guidance";
+
+    fn withdrawn_ids(changes: &flume::Receiver<TaskGuidanceChange>) -> Vec<QueueItemId> {
+        changes
+            .try_iter()
+            .flat_map(|change| change.withdrawn)
+            .map(|guidance| guidance.id)
+            .collect()
+    }
+
+    fn withdrawing(fixture: &Fixture) -> flume::Receiver<TaskGuidanceChange> {
+        let registry = TaskGuidance::new(GuidanceEnd::Withdraw);
+        fixture.tasks.attach_guidance(registry.clone());
+        registry.changes()
+    }
+
+    async fn user_guidance(fixture: &Fixture, task_id: &str) -> QueueItemId {
+        fixture
+            .tasks
+            .guide(
+                task_id,
+                USER_GUIDANCE,
+                GuidanceAttachments::default(),
+                false,
+                GuidanceOrigin::User,
+            )
+            .await
+            .unwrap()
+            .1
+            .id
+    }
+
+    #[test_case(Ending::Complete; "complete")]
+    #[test_case(Ending::Fail; "fail")]
+    #[test_case(Ending::Cancel; "cancel")]
+    #[test_case(Ending::Stop; "stop")]
+    fn a_users_unread_guidance_is_withdrawn_not_handed_back(ending: Ending) {
+        smol::block_on(async {
+            let mut fixture = Fixture::new().await;
+            let changes = withdrawing(&fixture);
+            fixture.launch().await;
+            let task_id = fixture.task_id();
+            let queued = user_guidance(&fixture, &task_id).await;
+            for guidance in fixture.tasks.lock().guidance.values() {
+                guidance.queue.begin_edit(queued);
+            }
+
+            match ending {
+                Ending::Complete => fixture.responses.send(final_response()).unwrap(),
+                Ending::Fail => fixture.fail_and_reset_provider().await,
+                Ending::Cancel => {
+                    fixture.tasks.cancel(&task_id).await.unwrap();
+                }
+                Ending::Stop => fixture.tasks.stop().await.unwrap(),
+            }
+            fixture.settled().await;
+            fixture.tasks.shutdown().await.unwrap();
+
+            let outcome = stored_records(&fixture)[0].outcome.clone().unwrap();
+            assert!(
+                outcome.get(UNDELIVERED_GUIDANCE_FIELD).is_none(),
+                "{HANDED_BACK}"
+            );
+            assert_eq!(withdrawn_ids(&changes), [queued]);
+        });
+    }
+
+    #[test_case(false; "cancel")]
+    #[test_case(true; "shutdown")]
+    fn agent_and_user_guidance_settle_apart(shutdown: bool) {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let changes = withdrawing(&fixture);
+            fixture.tasks.lock().permits = Some(Arc::new(Semaphore::new(0)));
+            fixture
+                .tasks
+                .execute(&fixture.ctx, request(TASK), true)
+                .await
+                .unwrap();
+            let task_id = fixture.task_id();
+            fixture
+                .tasks
+                .guide(
+                    &task_id,
+                    GUIDANCE,
+                    GuidanceAttachments::default(),
+                    false,
+                    GuidanceOrigin::Agent,
+                )
+                .await
+                .unwrap();
+            let queued = user_guidance(&fixture, &task_id).await;
+
+            if !shutdown {
+                fixture.tasks.cancel(&task_id).await.unwrap();
+                fixture.settled().await;
+            }
+            fixture.tasks.shutdown().await.unwrap();
+
+            let outcome = stored_records(&fixture)[0].outcome.clone().unwrap();
+            let (handed_back, withdrawn) = match shutdown {
+                true => (json!([GUIDANCE, USER_GUIDANCE]), Vec::new()),
+                false => (json!([GUIDANCE]), vec![queued]),
+            };
+            assert_eq!(outcome[UNDELIVERED_GUIDANCE_FIELD], handed_back);
+            assert_eq!(withdrawn_ids(&changes), withdrawn);
         });
     }
 

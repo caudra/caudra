@@ -98,6 +98,7 @@ use crate::session::{
     LiveSettings, PlanEntry, SaveResponder, SessionReadResources, SessionSnapshot,
 };
 use crate::session_fork::{BeforePrompt, last_prompt};
+use crate::task_guidance::TaskGuidance;
 #[cfg(debug_assertions)]
 use crate::tools::PathLocks;
 use crate::tools::native::plan::PlanTarget;
@@ -217,6 +218,8 @@ pub struct InteractiveHandle {
     /// The session's runs, each armed under its id before it is announced.
     pub cancels: Arc<RunCancels>,
     pub(super) task_conversations: Arc<TaskConversations>,
+    /// The steering queue each running task's guidance reaches.
+    pub(crate) task_guidance: TaskGuidance,
     /// The plan the last run a user prompted carried, which a task it
     /// continues outside a turn reads.
     pub(super) prompted_plan: Arc<ArcSwapOption<PlanTarget>>,
@@ -1259,6 +1262,7 @@ impl InteractiveHandle {
             answers,
             cancels: Arc::default(),
             task_conversations: Arc::default(),
+            task_guidance: TaskGuidance::default(),
             prompted_plan: Arc::default(),
             choices: SessionChoices {
                 models: ModelChoice::default(),
@@ -2252,8 +2256,7 @@ impl InteractiveHandle {
             commits,
         };
         if let Some(tasks) = &self.background
-            && let Some(steered) =
-                tasks.steer(&task_id, &text, attachments.clone(), interrupt, true)
+            && let Some(steered) = tasks.steer(&task_id, &text, attachments.clone(), interrupt)
         {
             return Guided::Answered(
                 steered
@@ -2278,15 +2281,11 @@ impl InteractiveHandle {
             {
                 return Guided::Answered(Ok(self.continue_task(tasks, host, card.clone(), text)));
             }
-        } else if let Some(steer) = self.task_conversations.steer(&task_id) {
-            let input = self.live_guidance(text.clone(), attachments);
-            let queued = match interrupt {
-                true => steer.replace(input),
-                false => Replacement {
-                    id: steer.push(input),
-                    superseded: None,
-                },
-            };
+        } else if let Some(queued) = self.task_guidance.guide(
+            &task_id,
+            self.live_guidance(text.clone(), attachments.clone()),
+            interrupt,
+        ) {
             self.announce_guidance(&task_id, queued, &text, interrupt);
             return Guided::Answered(Ok(TaskGuideReceipt {
                 task_id,

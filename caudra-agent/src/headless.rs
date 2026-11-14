@@ -129,6 +129,7 @@ use crate::session_fork::{
     SessionForkError, before_prompt, bind_plan, copy_plan, fork_stored_session,
     fork_stored_session_before, last_prompt, stored_prompt,
 };
+use crate::task_guidance::TaskGuidance;
 use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use crate::tools::{
     FileReadTracker, LocalTools, PathLocks, ToolAudience, ToolContext, ToolFilter, ToolRegistry,
@@ -139,9 +140,9 @@ use crate::{
     AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AnswerBroker,
     ConversationControl, DoneReason, Envelope, EventSender, GoalHandle, GoalSnapshot, McpHandle,
     McpSession, OpenTurn, PermissionsConfig, SessionMailbox, SettingsChange, SharedHistory,
-    SteeringQueue, StoredSession, SubagentHistorySnapshot, SubagentHistoryStore, SubagentTaskSpec,
-    ThinkingConfig, ToolDoneEvent, ToolOutput, ToolOutputLines, commits, mentions,
-    open_stored_session_with_cursor, record_tool_call, template,
+    StoredSession, SubagentHistorySnapshot, SubagentHistoryStore, SubagentTaskSpec, ThinkingConfig,
+    ToolDoneEvent, ToolOutput, ToolOutputLines, commits, mentions, open_stored_session_with_cursor,
+    record_tool_call, template,
 };
 
 mod handle;
@@ -3446,17 +3447,10 @@ enum Guided {
     Stored(Pin<Box<dyn Future<Output = Result<TaskGuideReceipt, GuideError>> + Send>>),
 }
 
-/// The controls and steering queues of the task conversations running now,
-/// as their events announce them, so a retry-now, a live switch or a user's
-/// guidance can reach one.
+/// The controls of the task conversations running now, as their events announce them, so a
+/// retry-now or a live switch can reach one.
 #[derive(Default)]
-struct TaskConversations(StdMutex<HashMap<String, LiveTask>>);
-
-#[derive(Default)]
-struct LiveTask {
-    control: Option<ConversationControl>,
-    steer: Option<SteeringQueue>,
-}
+struct TaskConversations(StdMutex<HashMap<String, ConversationControl>>);
 
 impl TaskConversations {
     fn observe(&self, envelope: &Envelope) {
@@ -3468,27 +3462,18 @@ impl TaskConversations {
             tasks.remove(&task.task_id);
             return;
         }
-        if task.control.is_none() && task.steer_tx.is_none() {
-            return;
-        }
-        let live = tasks.entry(task.task_id.clone()).or_default();
-        if live.control.is_none() {
-            live.control.clone_from(&task.control);
-        }
-        if live.steer.is_none() {
-            live.steer.clone_from(&task.steer_tx);
+        if let Some(control) = &task.control {
+            tasks
+                .entry(task.task_id.clone())
+                .or_insert_with(|| control.clone());
         }
     }
 
     fn get(&self, task_id: &str) -> Option<ConversationControl> {
-        self.lock().get(task_id)?.control.clone()
+        self.lock().get(task_id).cloned()
     }
 
-    fn steer(&self, task_id: &str) -> Option<SteeringQueue> {
-        self.lock().get(task_id)?.steer.clone()
-    }
-
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, LiveTask>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, ConversationControl>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -5464,17 +5449,23 @@ fn refused(runtime: Refusable) -> bool {
     REFUSED[runtime as usize].swap(false, Ordering::SeqCst)
 }
 
-/// The session's background tasks, or none when they cannot start: the session then runs
-/// without them until a boundary starts them.
-async fn start_background(state_dir: StateDir, session_id: CaudraId) -> Option<BackgroundTasks> {
+/// The session's background tasks, their guidance routed through `guidance`, or none when they
+/// cannot start: the session then runs without them until a boundary starts them.
+async fn start_background(
+    state_dir: StateDir,
+    session_id: CaudraId,
+    guidance: &TaskGuidance,
+) -> Option<BackgroundTasks> {
     #[cfg(debug_assertions)]
     if refused(Refusable::Background) {
         return None;
     }
-    BackgroundTasks::spawn(state_dir, session_id)
+    let tasks = BackgroundTasks::spawn(state_dir, session_id)
         .await
         .map_err(|error| warn!(%error, %session_id, "{BACKGROUND_UNAVAILABLE}"))
-        .ok()
+        .ok()?;
+    tasks.attach_guidance(guidance.clone());
+    Some(tasks)
 }
 
 /// Starts what a boundary owes the session when no owner handed it runtimes: the background
@@ -5492,6 +5483,7 @@ struct OwedRuntimes<StartAt> {
     mode_route: Arc<InteractiveModeRoute>,
     autopilot: Option<AutopilotHandle>,
     live_automations: Live<AutomationHandle>,
+    task_guidance: TaskGuidance,
 }
 
 impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> OwedRuntimes<StartAt> {
@@ -5508,7 +5500,9 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> OwedRuntimes
         assembler.adopt_settings();
         let recovered = self.background_enabled && background.is_none();
         if recovered {
-            *background = start_background(self.state_dir.clone(), self.session_id).await;
+            *background =
+                start_background(self.state_dir.clone(), self.session_id, &self.task_guidance)
+                    .await;
         }
         let retired = relocated && self.work.workflow().is_some();
         if retired {
