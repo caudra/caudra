@@ -243,7 +243,7 @@ nix flake check   # includes the Git dependency hash check
 
 ## Releases
 
-The first public release is `0.2.0-preview.1`, tagged `v0.2.0-preview.1`. Each preview gets a new numeric suffix. Release candidates may use `-rc.1` before the final `0.2.0`. Published tags and binaries are never replaced. Versions follow the rules in [Versions and persisted formats](#versions-and-persisted-formats).
+The first public release is `0.2.0-preview.1`, tagged `v0.2.0-preview.1`. Each preview gets a new numeric suffix. The 0.2 previews ended with `0.2.0-preview.17`, and no stable `0.2.0` shipped. `main` now works toward `0.3.0`, starting with `0.3.0-preview.1`. Release candidates may use `-rc.1` before a stable release. Published tags and binaries are never replaced. Versions follow the rules in [Versions and persisted formats](#versions-and-persisted-formats).
 
 A release tag must match the workspace version exactly. Pushing it to the canonical repository authorizes CI to verify the exact commit, build all supported targets, stage a draft with installers and checksums, and publish automatically after every required check passes. Prereleases carry GitHub's pre-release flag and cannot become Latest. A failed job leaves publication incomplete rather than exposing a partial release. Ordinary pushes to `main` do not publish binaries.
 
