@@ -333,7 +333,7 @@ impl RemoteRefresh<'_> {
             self.replace_permissions(&context)?;
             return Ok((context, cwd));
         }
-        let _background = prepare_background_transition(self.background)
+        let _background = prepare_background_transition(self.background, None)
             .await
             .map_err(config_error)?;
         let transition = prepare_workspace_transition(
@@ -344,6 +344,7 @@ impl RemoteRefresh<'_> {
                 context: Arc::clone(&context),
                 cwd: cwd.clone(),
             },
+            None,
         )
         .await
         .map_err(config_error)?;

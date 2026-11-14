@@ -88,7 +88,7 @@ use crate::session::scheduler::{
 };
 use crate::session::session_queue::{QueueGenerations, SessionQueue};
 use crate::session::sidecars::{slot_resolver, task_host};
-use crate::session::transition::{LiveSession, Swap, WorkspaceReservation};
+use crate::session::transition::{LiveSession, Swap, TransitionHold, WorkspaceReservation};
 use crate::session::turn::{
     ModelSlot, RunKind, SessionCwd, TurnAssembler, TurnSession, TurnWiring, is_automatic_input,
     run_inputs, spawn_mcp_oauth,
@@ -3146,6 +3146,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 return Cut::NextTurn;
             }
         };
+        let (transition, held) = transition.into_held();
         match transition {
             Transition::Restore {
                 history: items,
@@ -3200,7 +3201,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 )
                 .await));
             }
-            Transition::Rebind(target) => {
+            Transition::Rebind(target) | Transition::HeldRebind { target, .. } => {
                 let (previous, change) = match *target {
                     WorkspaceRebindTarget::Remote { previous, change } => (previous, change),
                     WorkspaceRebindTarget::Local {
@@ -3226,10 +3227,14 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                         }
                         // Boxed: inline, these futures grow the session loop's future
                         // past an ACP session thread's stack.
+                        let (held_background, held_workflow) =
+                            held.map_or((None, None), TransitionHold::into_parts);
                         let moved = Box::pin(async {
-                            let _background = prepare_background_transition(background.as_ref())
-                                .await
-                                .map_err(ControlError::Failed)?;
+                            let _workflow = held_workflow;
+                            let _background =
+                                prepare_background_transition(background.as_ref(), held_background)
+                                    .await
+                                    .map_err(ControlError::Failed)?;
                             let moved = match &mut *store.lock().await {
                                 Some(store) if store.session.meta.pending_revert.is_some() => {
                                     Err(LOCAL_CD_REVERT_PENDING.to_owned())
@@ -3309,6 +3314,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                     workflow.as_ref(),
                     subagent_cancels.active_count(),
                     rebind(),
+                    held,
                 )
                 .await
                 {

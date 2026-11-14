@@ -15,10 +15,13 @@ pub use manager::{RuntimeDeps, WorkflowRuntime};
 pub use settled::SettledRuns;
 pub use skill::workflow_dev_skill;
 
+/// Holds `workflow` still, through `held` when that already holds it, and binds it to
+/// `workspace` for the move to commit.
 pub async fn prepare_workspace_transition(
     workflow: Option<&WorkflowHandle>,
     active_agents: usize,
     workspace: WorkspaceRebind,
+    held: Option<WorkflowTransition>,
 ) -> Result<Option<WorkflowTransition>, String> {
     if active_agents != 0 {
         return Err("background agents must be quiescent before changing workspace context".into());
@@ -27,10 +30,13 @@ pub async fn prepare_workspace_transition(
     let Some(workflow) = workflow else {
         return Ok(None);
     };
-    let transition = workflow
-        .suspend()
-        .await
-        .map_err(|error| error.to_string())?;
+    let transition = match held.filter(|held| held.holds(workflow)) {
+        Some(held) => held,
+        None => workflow
+            .suspend()
+            .await
+            .map_err(|error| error.to_string())?,
+    };
     transition
         .rebind(workspace)
         .await

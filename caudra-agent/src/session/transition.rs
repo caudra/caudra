@@ -171,8 +171,8 @@ impl LiveSession<'_> {
 /// The session's background tasks and workflow runtime held still for a workspace
 /// transition its front end runs, until dropped.
 pub struct TransitionHold {
-    _background: Option<BackgroundTransition>,
-    _workflow: Option<WorkflowTransition>,
+    background: Option<BackgroundTransition>,
+    workflow: Option<WorkflowTransition>,
 }
 
 impl TransitionHold {
@@ -196,9 +196,14 @@ impl TransitionHold {
             None => None,
         };
         Ok(Self {
-            _background: background,
-            _workflow: workflow,
+            background,
+            workflow,
         })
+    }
+
+    /// What it holds still of the background tasks and of the workflow runtime.
+    pub(crate) fn into_parts(self) -> (Option<BackgroundTransition>, Option<WorkflowTransition>) {
+        (self.background, self.workflow)
     }
 }
 
@@ -210,15 +215,20 @@ pub struct WorkspaceReservation {
 }
 
 impl WorkspaceReservation {
-    /// Refused while background tasks or subagents are still working.
+    /// Refused while background tasks or subagents are still working. What `held` holds
+    /// still already stays held through the move.
     pub async fn hold(
         background: Option<&BackgroundTasks>,
         workflow: Option<&WorkflowHandle>,
         active_agents: usize,
         rebind: WorkspaceRebind,
+        held: Option<TransitionHold>,
     ) -> Result<Self, String> {
-        let background = prepare_background_transition(background).await?;
-        let workflow = prepare_workspace_transition(workflow, active_agents, rebind).await?;
+        let (held_background, held_workflow) =
+            held.map_or((None, None), TransitionHold::into_parts);
+        let background = prepare_background_transition(background, held_background).await?;
+        let workflow =
+            prepare_workspace_transition(workflow, active_agents, rebind, held_workflow).await?;
         Ok(Self {
             _background: background,
             workflow,

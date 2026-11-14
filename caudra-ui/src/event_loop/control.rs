@@ -1514,7 +1514,9 @@ impl SessionRuntime {
                 rewrite_generation,
                 model,
             } => self.restore(history, rewrite_generation, model, ctx),
-            Transition::Rebind(target) => self.rebind(*target, ctx),
+            Transition::Rebind(target) | Transition::HeldRebind { target, .. } => {
+                self.rebind(*target, ctx)
+            }
             Transition::Profile { name, profile } => {
                 if !self.profile_switch_needed(&name, ctx)? {
                     return Ok(self.unchanged());

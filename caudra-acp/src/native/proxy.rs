@@ -867,12 +867,14 @@ fn restored(outcome: WireOutcome) -> Result<Restored, ControlError> {
 fn wire_transition(transition: Transition) -> Result<WireTransition, ControlError> {
     match transition {
         Transition::Profile { name, .. } => Ok(WireTransition::Profile { name }),
-        Transition::Rebind(target) => Ok(WireTransition::Rebind {
-            cwd: match *target {
-                WorkspaceRebindTarget::Local { cwd, .. } => cwd,
-                WorkspaceRebindTarget::Remote { change, .. } => change.display_path.into(),
-            },
-        }),
+        Transition::Rebind(target) | Transition::HeldRebind { target, .. } => {
+            Ok(WireTransition::Rebind {
+                cwd: match *target {
+                    WorkspaceRebindTarget::Local { cwd, .. } => cwd,
+                    WorkspaceRebindTarget::Remote { change, .. } => change.display_path.into(),
+                },
+            })
+        }
         transition @ Transition::Restore { .. } => {
             Err(ControlError::Unsupported(transition.capability()))
         }

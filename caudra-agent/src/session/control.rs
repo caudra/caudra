@@ -37,6 +37,7 @@ use crate::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
 use crate::remote_project_context::RemoteProjectContext;
 use crate::session::changes::RestoreReport;
 use crate::session::query::{QueryAnswer, Revisioned, SessionQuery};
+use crate::session::transition::TransitionHold;
 use crate::session::turn::ModelSlot;
 use crate::session_fork::BeforePrompt;
 use crate::tools::native::plan::PlanTarget;
@@ -713,6 +714,12 @@ pub enum Transition {
         model: Option<Arc<ModelSlot>>,
     },
     Rebind(Box<WorkspaceRebindTarget>),
+    /// [`Self::Rebind`] the session takes up with what a link already holds still of it, so
+    /// nothing runs between the link letting go and the move holding its work.
+    HeldRebind {
+        target: Box<WorkspaceRebindTarget>,
+        held: TransitionHold,
+    },
     Profile {
         name: String,
         profile: Option<Arc<SystemPromptProfile>>,
@@ -720,10 +727,18 @@ pub enum Transition {
 }
 
 impl Transition {
+    /// The transition as one without a hold, and the hold it was handed.
+    pub fn into_held(self) -> (Self, Option<TransitionHold>) {
+        match self {
+            Self::HeldRebind { target, held } => (Self::Rebind(target), Some(held)),
+            transition => (transition, None),
+        }
+    }
+
     pub fn capability(&self) -> UnsupportedControl {
         match self {
             Self::Restore { .. } => UnsupportedControl::ResetHistory,
-            Self::Rebind(target) => match target.as_ref() {
+            Self::Rebind(target) | Self::HeldRebind { target, .. } => match target.as_ref() {
                 WorkspaceRebindTarget::Local { .. } => UnsupportedControl::LocalWorkspace,
                 WorkspaceRebindTarget::Remote { .. } => UnsupportedControl::RemoteWorkspace,
             },

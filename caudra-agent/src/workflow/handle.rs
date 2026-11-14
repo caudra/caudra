@@ -52,6 +52,11 @@ pub struct WorkflowTransition {
 }
 
 impl WorkflowTransition {
+    /// Whether this holds `handle`'s runtime still.
+    pub(crate) fn holds(&self, handle: &WorkflowHandle) -> bool {
+        self.handle.requests.same_channel(&handle.requests)
+    }
+
     pub async fn commit(self) -> Result<(), WorkflowError> {
         self.handle
             .send(RuntimeRequest::Commit(Arc::clone(&self.token)))

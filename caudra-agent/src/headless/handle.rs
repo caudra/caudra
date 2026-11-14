@@ -502,7 +502,9 @@ impl InteractiveHandle {
                 if self.tab_driven
                     && matches!(
                         transition,
-                        Transition::Profile { .. } | Transition::Rebind(_)
+                        Transition::Profile { .. }
+                            | Transition::Rebind(_)
+                            | Transition::HeldRebind { .. }
                     )
                     && self.answers.has_pending()
                 {

@@ -5539,8 +5539,10 @@ impl WorkStop {
     }
 }
 
+/// Holds `background` still for a workspace change, through `held` when that already holds it.
 pub(crate) async fn prepare_background_transition(
     background: Option<&BackgroundTasks>,
+    held: Option<BackgroundTransition>,
 ) -> Result<Option<BackgroundTransition>, String> {
     let Some(background) = background else {
         return Ok(None);
@@ -5548,7 +5550,10 @@ pub(crate) async fn prepare_background_transition(
     if background.active_count() > 0 || background.has_pending() {
         return Err("Workspace changes require quiescent background tasks".into());
     }
-    let transition = background.suspend()?;
+    let transition = match held.filter(|held| held.holds(background)) {
+        Some(held) => held,
+        None => background.suspend()?,
+    };
     transition.drain().await?;
     Ok(Some(transition))
 }

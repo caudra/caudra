@@ -571,6 +571,11 @@ pub struct BackgroundTransition {
 }
 
 impl BackgroundTransition {
+    /// Whether this holds `tasks` still.
+    pub(crate) fn holds(&self, tasks: &BackgroundTasks) -> bool {
+        Arc::ptr_eq(&self.tasks.0, &tasks.0)
+    }
+
     pub async fn drain(&self) -> Result<(), String> {
         {
             let _gate = self.tasks.0.gate.lock().await;

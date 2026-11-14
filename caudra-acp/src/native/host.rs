@@ -576,11 +576,12 @@ impl HostRpc {
             WireOperation::Transition { transition } => {
                 let moves = matches!(transition, WireTransition::Rebind { .. });
                 let transition = resolved(self.intents.transition(transition)).await?;
-                if moves {
-                    // The session's own move holds its work from here on, which the link's
-                    // hold would refuse.
-                    self.release_transition();
-                }
+                let transition = match (transition, moves.then(|| self.take_transition())) {
+                    (Transition::Rebind(target), Some(Some(held))) => {
+                        Transition::HeldRebind { target, held }
+                    }
+                    (transition, _) => transition,
+                };
                 self.ask(
                     |reply| SessionCommand::Transition { transition, reply },
                     |TransitionReceipt {
@@ -1149,12 +1150,15 @@ impl HostRpc {
 
     /// Lets go of what the link holds for a workspace transition, and of a hold still landing.
     fn release_transition(&self) {
-        let released = {
-            let mut holds = locked(&self.transition);
-            holds.releases += 1;
-            holds.held.take()
-        };
-        drop(released);
+        drop(self.take_transition());
+    }
+
+    /// Takes what the link holds for a workspace transition, letting go of a hold still
+    /// landing.
+    fn take_transition(&self) -> Option<TransitionHold> {
+        let mut holds = locked(&self.transition);
+        holds.releases += 1;
+        holds.held.take()
     }
 
     /// The interrupted task's transcript, read from what the session's reopening found.
