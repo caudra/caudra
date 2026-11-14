@@ -864,10 +864,11 @@ mod tests {
 
     /// A client that announced `caudra/planChoice` has a steer that would plan behind Build
     /// work refused until it says how it goes in, as the TUI asks a person; the choice it sends
-    /// then decides. A client that never announced it keeps its prompt as sent.
+    /// then decides. A client that never announced it has its prompt queued to wait for the
+    /// work, as **Queue in Plan** does.
     #[test_case(true, None, None ; "an_announcing_client_is_asked")]
     #[test_case(true, Some(PLAN_CHOICE_QUEUE), Some(DELIVERY_QUEUE) ; "queue_waits_next")]
-    #[test_case(false, None, Some(DELIVERY_STEER) ; "a_client_that_never_announced_steers")]
+    #[test_case(false, None, Some(DELIVERY_QUEUE) ; "a_client_that_never_announced_queues")]
     fn a_plan_steer_over_build_work_takes_its_plan_choice(
         announced: bool,
         choice: Option<&str>,

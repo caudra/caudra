@@ -73,8 +73,8 @@ use crate::prompt::profile::{PROFILE_DIR, PromptProfileCatalog, SystemPromptProf
 use crate::session::changes::{ChangeStores, SessionChanges};
 use crate::session::control::{
     ControlError, ControlReply, Controller, ForkedSession, GoalAdmission, GoalRequest, Leave,
-    LeaveOrder, ModeModel, QueueItem, QueueOutcome, QueuePrompt, QueueRequest, SessionCommand,
-    SessionControl, SessionModel, SessionSettings, Transition, TransitionReceipt,
+    LeaveOrder, ModeModel, PlanChoice, QueueItem, QueueOutcome, QueuePrompt, QueueRequest,
+    SessionCommand, SessionControl, SessionModel, SessionSettings, Transition, TransitionReceipt,
 };
 use crate::session::queue::QueueReceiver;
 use crate::session::transition::{BoundarySwap, Swap};
@@ -94,7 +94,7 @@ use crate::worktree::CLOSING_WITHIN;
 use crate::{
     AgentConfig, AgentEvent, AgentInput, AgentMode, AnswerBroker, DoneReason, Envelope,
     EventSender, McpCommand, McpHandle, McpServerStatus, PermissionsConfig, PromptAdmission,
-    StoredSession, ThinkingConfig, TurnCompleteEvent,
+    QueueItemId, StoredSession, ThinkingConfig, TurnCompleteEvent,
 };
 
 const SESSION_ID: &str = "CNK1hV6GWoysH3KQMm5wu";
@@ -1067,6 +1067,37 @@ pub(super) fn submit_interrupt(handle: &InteractiveHandle, text: &str) -> QueueO
     })
     .unwrap()
     .outcome
+}
+
+const PLAN_CHOICE_REFUSED: &str = "a plan choice was refused";
+
+/// Sends `text` as a controller that chose to stop the work a prompt in plan would wait for,
+/// and answers the prompt's queue id.
+pub(super) fn submit_plan_stop(handle: &InteractiveHandle, text: &str) -> QueueItemId {
+    submit_plan_choice(handle, text, PlanChoice::Stop)
+}
+
+/// Sends `text` as a controller that made `choice` for the work a prompt in plan would wait
+/// for, and answers the prompt's queue id.
+pub(super) fn submit_plan_choice(
+    handle: &InteractiveHandle,
+    text: &str,
+    choice: PlanChoice,
+) -> QueueItemId {
+    let outcome = queue_request(handle, |reply| QueueRequest::Submit {
+        prompt: QueuePrompt::Prepared(Box::new(prompt(text))),
+        admission: PromptAdmission::Queue,
+        controller: None,
+        plan_choice: Some(choice),
+        reply,
+    })
+    .unwrap()
+    .outcome;
+    match outcome {
+        QueueOutcome::Started { id, .. } | QueueOutcome::Replaced { id, .. } => id,
+        QueueOutcome::Queued(receipt) | QueueOutcome::Steered(receipt) => receipt.id,
+        QueueOutcome::Refused(refusal) => panic!("{PLAN_CHOICE_REFUSED}: {refusal:?}"),
+    }
 }
 
 pub(super) const ASIDE_QUESTION: &str = "which file holds the parser?";

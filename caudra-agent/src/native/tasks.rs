@@ -1097,4 +1097,29 @@ mod tests {
             "{UNREAD}"
         );
     }
+
+    const SETTLING_LOST: &str = "a copy must count the work its host still settles as active, \
+        so a prompt in plan waits for it there too";
+
+    /// The wire carries `active` and `undelivered` as one `settling`, which a copy reads back as
+    /// `active`: it delivers nothing itself, so both are work it waits for.
+    #[test_case(SessionWork { active: true, ..SessionWork::default() } ; "active_work")]
+    #[test_case(SessionWork { undelivered: true, ..SessionWork::default() } ; "undelivered_results")]
+    fn remote_settling_maps_to_active(held: SessionWork) {
+        let Copy { tasks, .. } = copy(Vec::new());
+
+        tasks.mirror(WireTaskSections {
+            work: held.project(),
+            ..sections(Vec::new())
+        });
+
+        assert_eq!(
+            tasks.work(),
+            SessionWork {
+                active: true,
+                ..SessionWork::default()
+            },
+            "{SETTLING_LOST}"
+        );
+    }
 }

@@ -137,6 +137,19 @@ impl QueueItem {
             && (next_ready || self.mode() == Some(execution_mode))
     }
 
+    /// Whether a closed gate holds it: a prompt in plan that neither shows already nor takes
+    /// over, which waits while the work outside plan can still finish.
+    fn gated(&self) -> bool {
+        matches!(
+            self,
+            Self::Message {
+                displayed: false,
+                ..
+            }
+        ) && self.admission() != PromptAdmission::Interrupt
+            && self.mode().is_some_and(AgentMode::is_planning)
+    }
+
     fn is_priority(&self, next_ready: bool, execution_mode: &AgentMode) -> bool {
         matches!(
             self,
@@ -981,6 +994,18 @@ impl QueueReceiver {
     }
 
     pub fn claim_idle(&self, min_run_id: u64) -> Vec<(QueueItemId, QueueItem)> {
+        self.claim_idle_gated(min_run_id, false)
+    }
+
+    /// [`Self::claim_idle`], where a `gate_closed` holds every gated prompt and, while one is at
+    /// the front, the queued prompts and compactions behind it. Steers it does not gate,
+    /// interrupts, and shown prompts are still claimed.
+    pub fn claim_idle_gated(
+        &self,
+        min_run_id: u64,
+        gate_closed: bool,
+    ) -> Vec<(QueueItemId, QueueItem)> {
+        let held = |item: &QueueItem| gate_closed && item.gated();
         let _claim = lock(&self.claim_gate);
         if self.paused.load(Ordering::Acquire) != 0 || !self.dispatch_allowed() {
             return Vec::new();
@@ -1024,17 +1049,16 @@ impl QueueReceiver {
                 });
                 replacement
             } else {
-                let steered = self
-                    .queue
-                    .claim_one_matching(|item| item.guide_ready(next_ready, &execution_mode));
+                let guide =
+                    |item: &QueueItem| item.guide_ready(next_ready, &execution_mode) && !held(item);
+                let steered = self.queue.claim_one_matching(guide);
                 if !steered.is_empty() {
                     steered
-                } else if self
-                    .queue
-                    .has_matching(|item| item.guide_ready(next_ready, &execution_mode))
-                {
+                } else if self.queue.has_matching(guide) {
                     self.processing.store(false, Ordering::Release);
                     return Vec::new();
+                } else if self.queue.front_matches(held) {
+                    Vec::new()
                 } else if next_ready {
                     self.queue.claim_compatible(
                         |item| {
@@ -1140,11 +1164,15 @@ impl QueueReceiver {
         !self.queue.has_matching(|_| true)
     }
 
-    pub fn has_priority_input(&self) -> bool {
+    /// Whether a claim under `gate_closed` would take something now: a priority prompt the gate
+    /// does not hold, or, unless its controller holds the turn, the front.
+    pub fn has_claimable(&self, gate_closed: bool, turn_held: bool) -> bool {
+        let held = |item: &QueueItem| gate_closed && item.gated();
         let execution_mode = lock(&self.execution_mode);
         let next_ready = self.next_ready.load(Ordering::Acquire);
         self.queue
-            .has_matching(|item| item.is_priority(next_ready, &execution_mode))
+            .has_matching(|item| item.is_priority(next_ready, &execution_mode) && !held(item))
+            || (!turn_held && self.queue.front_matches(|item| !held(item)))
     }
 
     pub fn finish_run(&self, run_id: u64, failed: bool) -> bool {
@@ -1988,5 +2016,166 @@ mod tests {
         assert!(rx.claim_idle(0).is_empty());
         tx.resume();
         assert_eq!(rx.claim_idle(0).len(), 1);
+    }
+
+    const GATE_LET_THROUGH: &str =
+        "a closed gate must hold a prompt in plan, and what waits behind it, until it opens";
+    const GATE_HELD_TOO_MUCH: &str =
+        "a closed gate must hold only prompts in plan that neither show already nor take over";
+    const CLAIMABLE_DISAGREES: &str =
+        "has_claimable must say whether a claim under the same gate would take something";
+
+    #[derive(Debug, PartialEq)]
+    enum Claimed {
+        Compact,
+        Build,
+        Plan,
+    }
+
+    fn claimed_kind(item: &QueueItem) -> Claimed {
+        match item.mode() {
+            None => Claimed::Compact,
+            Some(mode) if mode.is_planning() => Claimed::Plan,
+            Some(_) => Claimed::Build,
+        }
+    }
+
+    fn planning() -> AgentMode {
+        AgentMode::Plan(PLAN_PATH.into())
+    }
+
+    fn plan_msg() -> QueueItem {
+        msg_with_mode(false, planning())
+    }
+
+    fn with_admission(mut item: QueueItem, admission: PromptAdmission) -> QueueItem {
+        if let QueueItem::Message { admission: set, .. } = &mut item {
+            *set = admission;
+        }
+        item
+    }
+
+    /// Claims under `gate_closed` until a claim takes nothing.
+    fn claim_all(receiver: &QueueReceiver, gate_closed: bool) -> Vec<Vec<Claimed>> {
+        let mut claims = Vec::new();
+        loop {
+            let claimed = receiver.claim_idle_gated(0, gate_closed);
+            if claimed.is_empty() {
+                return claims;
+            }
+            receiver.clear_active_run();
+            claims.push(claimed.iter().map(|(_, item)| claimed_kind(item)).collect());
+        }
+    }
+
+    #[test_case(vec![plan_msg(), msg(false)], &[] ; "a_build_prompt_behind_waits")]
+    #[test_case(vec![plan_msg(), QueueItem::compact(0)], &[] ; "a_compaction_behind_waits")]
+    #[test_case(vec![QueueItem::compact(0), plan_msg()], &[Claimed::Compact] ; "a_compaction_ahead_is_claimed")]
+    #[test_case(vec![msg(false), plan_msg()], &[Claimed::Build] ; "a_build_prompt_ahead_is_claimed")]
+    fn a_closed_gate_holds_a_plan_front_and_what_follows(
+        items: Vec<QueueItem>,
+        through: &[Claimed],
+    ) {
+        let (sender, receiver) = queue();
+        let waiting = items.len() - through.len();
+        for item in items {
+            sender.push(item);
+        }
+
+        let closed: Vec<_> = claim_all(&receiver, true).into_iter().flatten().collect();
+
+        assert_eq!(closed, through, "{GATE_LET_THROUGH}");
+        assert!(!sender.is_processing(), "{GATE_LET_THROUGH}");
+        let opened = claim_all(&receiver, false);
+        assert_eq!(
+            (opened.first().and_then(|claim| claim.first()), opened.len()),
+            (Some(&Claimed::Plan), waiting),
+            "{GATE_LET_THROUGH}"
+        );
+    }
+
+    #[test_case(vec![plan_msg()], true, false => false ; "a_plan_front_under_a_closed_gate")]
+    #[test_case(vec![plan_msg()], false, false => true ; "a_plan_front_under_an_open_gate")]
+    #[test_case(vec![msg(false)], true, false => true ; "a_build_front_under_a_closed_gate")]
+    #[test_case(vec![msg(false)], false, true => false ; "a_front_whose_turn_is_held")]
+    #[test_case(vec![steer(planning())], true, false => false ; "a_plan_steer_under_a_closed_gate")]
+    #[test_case(vec![steer(planning())], false, true => true ; "a_plan_steer_under_an_open_gate")]
+    #[test_case(vec![plan_msg(), steer(AgentMode::Build)], true, true => true ; "a_build_steer_behind_a_plan_front")]
+    #[test_case(vec![plan_msg(), with_admission(plan_msg(), PromptAdmission::Interrupt)], true, false => true ; "an_interrupt_behind_a_plan_front")]
+    #[test_case(vec![msg_with_mode(true, planning())], true, false => true ; "a_shown_plan_prompt")]
+    #[test_case(vec![], false, false => false ; "an_empty_queue")]
+    fn has_claimable_answers_what_a_claim_would_take(
+        items: Vec<QueueItem>,
+        gate_closed: bool,
+        turn_held: bool,
+    ) -> bool {
+        let (sender, receiver) = queue();
+        for item in items {
+            sender.push(item);
+        }
+
+        let claimable = receiver.has_claimable(gate_closed, turn_held);
+
+        if !turn_held {
+            assert_eq!(
+                claimable,
+                !receiver.claim_idle_gated(0, gate_closed).is_empty(),
+                "{CLAIMABLE_DISAGREES}"
+            );
+        }
+        claimable
+    }
+
+    #[test_case(msg_with_mode(true, planning()) ; "a_shown_plan_prompt")]
+    #[test_case(with_admission(plan_msg(), PromptAdmission::Interrupt) ; "a_plan_takeover")]
+    fn a_closed_gate_leaves_interrupts_and_displayed_items_alone(item: QueueItem) {
+        let (sender, receiver) = queue();
+        sender.push(item);
+
+        let claimed = receiver.claim_idle_gated(0, true);
+
+        assert_eq!(claimed.len(), 1, "{GATE_HELD_TOO_MUCH}");
+    }
+
+    #[test]
+    fn a_build_batch_stops_at_a_gated_plan_prompt() {
+        let (sender, receiver) = queue();
+        sender.push(msg(false));
+        sender.push(msg(false));
+        sender.push(plan_msg());
+        sender.set_delivery(QueueDelivery::TogetherNextTurn);
+
+        let closed = claim_all(&receiver, true);
+
+        assert_eq!(
+            closed,
+            [vec![Claimed::Build, Claimed::Build]],
+            "{GATE_LET_THROUGH}"
+        );
+        assert_eq!(sender.len(), 1, "{GATE_LET_THROUGH}");
+    }
+
+    #[test_case(vec![steer(planning())] ; "alone")]
+    #[test_case(vec![steer(planning()), msg(false)] ; "ahead_of_a_build_prompt")]
+    fn a_gated_steer_waits_as_a_queued_prompt_does(items: Vec<QueueItem>) {
+        let (sender, receiver) = queue();
+        let waiting = items.len();
+        for item in items {
+            sender.push(item);
+        }
+
+        let closed = claim_all(&receiver, true);
+
+        assert!(closed.is_empty(), "{GATE_LET_THROUGH}");
+        assert!(!sender.is_processing(), "{GATE_LET_THROUGH}");
+        let opened = claim_all(&receiver, false);
+        assert_eq!(
+            (
+                opened.first().and_then(|claim| claim.first()),
+                opened.iter().map(Vec::len).sum::<usize>()
+            ),
+            (Some(&Claimed::Plan), waiting),
+            "{GATE_LET_THROUGH}"
+        );
     }
 }

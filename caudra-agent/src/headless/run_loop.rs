@@ -41,13 +41,13 @@ use super::{
     WorkStop, WorkTest, acknowledge_workflow_messages, announce_goal, announce_host,
     automatic_input, cancel_on_stop, cancel_session_run, completion_messages,
     count_autopilot_continuation, goal_kickoff_input, held_plan, implement_message, let_flushes_go,
-    lock_selected, messaging_eligible, owe_save, peer_name, prepare_background_transition,
-    publish_stored_permissions, record_aside_spend, record_keeper, record_plan,
-    record_subagent_autopilot_spend, record_subagent_goal_usage, resting_continuation,
+    lock_selected, mail_unsettles, messaging_eligible, owe_save, peer_name,
+    prepare_background_transition, publish_stored_permissions, record_aside_spend, record_keeper,
+    record_plan, record_subagent_autopilot_spend, record_subagent_goal_usage, resting_continuation,
     restored_cost, restored_modes, resume_choice, routed_mode, save_mode_in_force,
     serve_host_events, session_permissions, session_save, session_title, session_vars,
     settle_saved_delivery, start_background, start_interrupted, starts_in_plan, store_run,
-    stored_selection, until_due,
+    stored_selection, until_due, work_unsettles,
 };
 #[cfg(test)]
 use super::{ForwardHold, IdleWatch};
@@ -1958,20 +1958,37 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         } = self;
         // A tab holds its goal's runs until it put its mode in force.
         let goal_mode_ready = || goal_gate.is_none_or(|gate| session_queue.heard_from(gate));
+        let work = WorkTest {
+            background: background.as_ref(),
+            workflow: workflow.as_ref(),
+            subagents: subagent_cancels,
+            mailbox: mailbox.as_ref(),
+            wakes_deliver: *background_enabled && !held_wakes.suppressed(),
+        };
+        // A prompt in plan would start in plan while the work outside plan can still finish,
+        // which it waits for, as the TUI's Queue in Plan does.
+        let gate_closed = || {
+            mode_route.policy == AdoptionPolicy::Immediate
+                && mode_route.mode.load().is_some()
+                && !assembler.shared_mode().load().is_planning()
+                && work_stop.latch.refusal().is_none()
+                && work.finishing()
+        };
         // What the scheduler weighs between runs: none is running, and
         // none waits on a person.
         let admitted = |input: AutomaticInput| {
-            let work = SessionWork::capture(
+            let captured = SessionWork::capture(
                 background.as_ref(),
                 workflow.as_ref(),
                 subagent_cancels.active_count(),
             );
             let facts = SessionFacts {
-                // A prompt that waits for its controller to let the turn go starts after
-                // the wakes that settle what holds it.
-                prompt_waiting: queue_rx.has_priority_input()
-                    || (!queue_rx.is_empty() && !session_queue.turn_held()),
-                quiescent: !work.pending(),
+                // A prompt that waits for its controller to let the turn go, or for the work
+                // outside plan, starts after the wakes that settle what holds it.
+                prompt_waiting: queue_rx.has_claimable(gate_closed(), session_queue.turn_held()),
+                // Mail a wake will deliver settles first, so a resumed turn never starts ahead
+                // of a prompt the gate holds for it.
+                quiescent: !captured.pending() && !work.mail_waits(),
                 admission_blocked: session_queue.automatic_held()
                     || work_stop.latch.refusal().is_some(),
                 paused: queue_tx.controller_paused(),
@@ -2033,9 +2050,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 .is_some_and(|steward| steward.peer().has_pending() && steward.takes_turns())
                 && admitted(AutomaticInput::Peer)
         };
-        // What keeps the session from settling, as its automations see it. Completions
-        // keep the session busy and wait ahead of them while a wake may deliver them, and
-        // while wakes are suppressed the next run carries them, whoever starts it.
+        // What keeps the session from settling, as its automations see it.
         let settle_blockers = |automations: &SessionAutomations| {
             let work = SessionWork::capture(
                 background.as_ref(),
@@ -2050,14 +2065,15 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                     .is_some_and(|workflow| workflow.pending_completions() > 0);
             let wakes_deliver = *background_enabled && !held_wakes.suppressed();
             automations.blockers(
-                work.running
-                    || work.unavailable
-                    || ((work.active || work.undelivered) && (wakes_deliver || !completions)),
+                work_unsettles(&work, completions, wakes_deliver),
                 [
                     (!queue_rx.is_empty()).then_some(SettleBlocker::PromptQueued),
                     peer_pending().then_some(SettleBlocker::PeerMessages),
-                    ((wakes_deliver && completions)
-                        || mailbox.as_ref().is_some_and(SessionMailbox::wake_pending))
+                    mail_unsettles(
+                        completions,
+                        wakes_deliver,
+                        mailbox.as_ref().is_some_and(SessionMailbox::wake_pending),
+                    )
                     .then_some(SettleBlocker::MailboxWake),
                     (kickoff_due() || ((*background_enabled || *resumed_checkin) && checkin_due()))
                         .then_some(SettleBlocker::GoalCheckin),
@@ -2362,16 +2378,13 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             .await
         };
         // A move into plan that waited on the work outside plan, once that work finished and
-        // no prompt queued in another mode waits.
-        let work = WorkTest {
-            background: background.as_ref(),
-            workflow: workflow.as_ref(),
-            subagents: subagent_cancels,
-            mailbox: mailbox.as_ref(),
-            wakes_deliver: *background_enabled && !held_wakes.suppressed(),
+        // no prompt queued in another mode waits, or a gate that held a prompt in plan, once it
+        // opens.
+        let gate_was_closed = gate_closed();
+        let plan_settles = || {
+            (mode_route.plan_pending() && !work.holds_adoption(session_queue, &work_stop.latch))
+                || (gate_was_closed && !gate_closed())
         };
-        let plan_settles =
-            || mode_route.plan_pending() && !work.holds_adoption(session_queue, &work_stop.latch);
         let plan_settled = async {
             loop {
                 let routed = mode_route.changed.listen();
@@ -2381,7 +2394,8 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                     return NextInput::PlanSettled;
                 }
                 // Nothing tells of a workflow's outbox emptying outside a run.
-                let undelivered = mode_route.plan_pending()
+                let undelivered = (mode_route.plan_pending() || gate_was_closed)
+                    && work.wakes_deliver
                     && workflow
                         .as_ref()
                         .is_some_and(|workflow| workflow.pending_completions() > 0);
@@ -2448,6 +2462,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                             || queue_tx.controller_paused(),
                             // A goal's run also waits for the tab to put its mode in force.
                             || session_queue.automatic_held() || !goal_mode_ready(),
+                            gate_closed,
                             // Until the swap behind the boundary the client opened last
                             // is taken up, no run starts, and a boundary opened before
                             // the claimed run is armed comes after it.
@@ -4307,17 +4322,26 @@ mod tests {
         Replaced,
     }
 
+    enum Busy {
+        Idle,
+        Run,
+        Background,
+    }
+
     /// A controller's prompt that the session routes to Plan over Build work goes in as its plan
     /// choice says, as the TUI's dialog lets a person choose: refused to ask, queued next, or
-    /// replacing the work. Without a choice, or with no work in hand, it goes in as sent.
-    #[test_case(Some(PlanChoice::Ask), true, PlanOutcome::Refused ; "ask_is_refused")]
-    #[test_case(Some(PlanChoice::Queue), true, PlanOutcome::Queued ; "queue_waits_next")]
-    #[test_case(Some(PlanChoice::Stop), true, PlanOutcome::Replaced ; "stop_replaces_the_work")]
-    #[test_case(None, true, PlanOutcome::Steered ; "no_choice_goes_in_as_sent")]
-    #[test_case(Some(PlanChoice::Ask), false, PlanOutcome::Steered ; "no_work_needs_no_choice")]
+    /// replacing the work. Without a choice it queues and waits for the work. With no work in
+    /// hand it goes in as sent.
+    #[test_case(Some(PlanChoice::Ask), Busy::Run, PlanOutcome::Refused ; "ask_is_refused")]
+    #[test_case(Some(PlanChoice::Queue), Busy::Run, PlanOutcome::Queued ; "queue_waits_next")]
+    #[test_case(Some(PlanChoice::Stop), Busy::Run, PlanOutcome::Replaced ; "stop_replaces_the_work")]
+    #[test_case(None, Busy::Idle, PlanOutcome::Steered ; "no_choice_and_no_work_goes_in_as_sent")]
+    #[test_case(None, Busy::Run, PlanOutcome::Queued ; "no_choice_over_a_run_queues_and_waits")]
+    #[test_case(None, Busy::Background, PlanOutcome::Queued ; "no_choice_over_background_work_queues_and_waits")]
+    #[test_case(Some(PlanChoice::Ask), Busy::Idle, PlanOutcome::Steered ; "no_work_needs_no_choice")]
     fn a_plan_prompt_over_build_work_takes_its_plan_choice(
         choice: Option<PlanChoice>,
-        busy: bool,
+        busy: Busy,
         expected: PlanOutcome,
     ) {
         let (_temp, mut handle, _cancel) = control_handle();
@@ -4330,9 +4354,18 @@ mod tests {
         );
         let planning = AgentMode::Plan(PLAN_FILE_NAME.into());
         handle.mode_route.mode.store(Some(Arc::new(planning)));
-        if busy {
-            handle.queue.prompt(prompt(PROMPT)).unwrap();
-            assert!(!claims.claim_idle(FIRST_RUN).is_empty());
+        let (trigger, _subagent) = CancelToken::new();
+        match busy {
+            Busy::Idle => {}
+            Busy::Run => {
+                handle.queue.prompt(prompt(PROMPT)).unwrap();
+                assert!(!claims.claim_idle(FIRST_RUN).is_empty());
+            }
+            Busy::Background => {
+                handle
+                    .subagent_cancels
+                    .insert(CHILD_TASK.to_owned(), trigger);
+            }
         }
 
         let outcome = queue_request(&handle, |reply| QueueRequest::Submit {
@@ -7000,6 +7033,533 @@ mod tests {
                 (held, stopped, restart.refusal.is_some()),
                 (true, Ok(()), true),
                 "{STOP_UNDRAINED}"
+            );
+        });
+    }
+
+    const PLAN_PROMPT_UNHELD: &str =
+        "a prompt in plan must wait while work outside plan can still finish, then run in plan";
+
+    /// Whether `request` runs in plan, by the last mode it was told it runs in.
+    fn runs_in_plan(request: &[Message]) -> bool {
+        request
+            .iter()
+            .rev()
+            .filter_map(Message::first_text_content)
+            .find(|text| {
+                text.contains(crate::prompt::PLAN_MODE_MARKER)
+                    || text.contains(crate::prompt::BUILD_MODE_MARKER)
+            })
+            .is_some_and(|text| text.contains(crate::prompt::PLAN_MODE_MARKER))
+    }
+
+    /// Each main request: whether it ran in plan, and which of `texts` it carried.
+    fn requests_carrying(session: &WorkflowSession, texts: &[&str]) -> Vec<(bool, Vec<bool>)> {
+        session
+            .provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| {
+                (
+                    runs_in_plan(request),
+                    texts
+                        .iter()
+                        .map(|text| mentions(request, text) > 0)
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    async fn until_requested(session: &WorkflowSession, text: &str) {
+        while !session
+            .provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| mentions(request, text) > 0)
+        {
+            smol::future::yield_now().await;
+        }
+    }
+
+    /// A session with a background task running and a move into plan pending on it.
+    async fn plan_pending_on_a_task(
+        session: &WorkflowSession,
+    ) -> (InteractiveHandle, flume::Sender<StreamResponse>) {
+        let handle = session.spawn_session(false, None, true).await;
+        let tasks = handle.background.clone().expect(PLAN_PROMPT_UNHELD);
+        let (child, _, _) = background_child(&tasks, CHILD_TASK).await;
+        let plan = AgentMode::Plan(session.project.join(PLAN_FILE));
+        handle.set_mode(plan, PermissionMode::Ask).await.unwrap();
+        (handle, child)
+    }
+
+    /// The task's report runs in build while the prompt in plan waits, and the prompt runs in
+    /// plan once the report ran.
+    #[test]
+    fn a_waiting_plan_prompt_lets_reports_run_first() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (handle, child) = plan_pending_on_a_task(&session).await;
+            handle.queue.prompt(prompt(PLANNING_PROMPT)).unwrap();
+            within(PLAN_PROMPT_UNHELD, loop_rested(&handle)).await;
+            let waiting = (
+                requests_carrying(&session, &[]),
+                handle.queue.sender().len(),
+            );
+
+            child.send(text_answer()).unwrap();
+            within(
+                PLAN_PROMPT_UNHELD,
+                until_requested(&session, PLANNING_PROMPT),
+            )
+            .await;
+            within(PLAN_PROMPT_UNHELD, loop_rested(&handle)).await;
+            let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
+            let requests = requests_carrying(&session, &[PLANNING_PROMPT]);
+            shutdown_interactive(handle).await;
+
+            assert_eq!(waiting, (Vec::new(), 1), "{PLAN_PROMPT_UNHELD}");
+            assert_eq!(
+                (runs, requests),
+                (
+                    vec![true, false],
+                    vec![(false, vec![false]), (true, vec![true])]
+                ),
+                "{PLAN_PROMPT_UNHELD}"
+            );
+        });
+    }
+
+    /// A Build prompt queued behind the waiting prompt in plan keeps its place, and the task's
+    /// report still runs first.
+    #[test]
+    fn a_build_prompt_behind_a_waiting_plan_prompt_neither_starts_nor_blocks_reports() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (handle, child) = plan_pending_on_a_task(&session).await;
+            handle.queue.prompt(prompt(PLANNING_PROMPT)).unwrap();
+            handle
+                .queue
+                .push(QueueItem::prepared(
+                    prompt(SECOND_PROMPT),
+                    handle.queue.generations().current(),
+                    PromptAdmission::Queue,
+                    None,
+                ))
+                .unwrap();
+            within(PLAN_PROMPT_UNHELD, loop_rested(&handle)).await;
+            let waiting = (
+                requests_carrying(&session, &[]),
+                handle.queue.sender().len(),
+            );
+
+            child.send(text_answer()).unwrap();
+            within(PLAN_PROMPT_UNHELD, until_requested(&session, SECOND_PROMPT)).await;
+            within(PLAN_PROMPT_UNHELD, loop_rested(&handle)).await;
+            let requests = requests_carrying(&session, &[PLANNING_PROMPT, SECOND_PROMPT]);
+            shutdown_interactive(handle).await;
+
+            assert_eq!(waiting, (Vec::new(), 2), "{PLAN_PROMPT_UNHELD}");
+            assert_eq!(
+                requests
+                    .iter()
+                    .map(|(_, carried)| carried.as_slice())
+                    .collect::<Vec<_>>(),
+                [[false, false], [true, false], [true, true]],
+                "{PLAN_PROMPT_UNHELD}"
+            );
+            assert_eq!(
+                requests
+                    .iter()
+                    .take(2)
+                    .map(|(plans, _)| *plans)
+                    .collect::<Vec<_>>(),
+                [false, true],
+                "{PLAN_PROMPT_UNHELD}"
+            );
+        });
+    }
+
+    /// The SDK selects its mode as it starts and sends its prompts through the queue.
+    #[test]
+    fn an_sdk_plan_prompt_waits_for_background_work() {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                tab: TabRuntime {
+                    selects_own_mode: true,
+                    ..TabRuntime::default()
+                },
+                ..WorkflowSession::new(false)
+            };
+            let handle = session.spawn_session(false, None, true).await;
+            let tasks = handle.background.clone().expect(PLAN_PROMPT_UNHELD);
+            let (child, _, _) = background_child(&tasks, CHILD_TASK).await;
+            let plan = AgentMode::Plan(session.project.join(PLAN_FILE));
+            handle
+                .select_mode(StoredMode::Plan, plan.plan_target(), ModeModel::Kept, None)
+                .await
+                .unwrap();
+            handle.queue.prompt(prompt(PLANNING_PROMPT)).unwrap();
+            within(PLAN_PROMPT_UNHELD, loop_rested(&handle)).await;
+            let waiting = (requests_carrying(&session, &[]), tasks.active_count());
+
+            child.send(text_answer()).unwrap();
+            within(
+                PLAN_PROMPT_UNHELD,
+                until_requested(&session, PLANNING_PROMPT),
+            )
+            .await;
+            within(PLAN_PROMPT_UNHELD, loop_rested(&handle)).await;
+            let requests = requests_carrying(&session, &[PLANNING_PROMPT]);
+            shutdown_interactive(handle).await;
+
+            assert_eq!(waiting, (Vec::new(), 1), "{PLAN_PROMPT_UNHELD}");
+            assert_eq!(
+                requests,
+                [(false, vec![false]), (true, vec![true])],
+                "{PLAN_PROMPT_UNHELD}"
+            );
+        });
+    }
+
+    #[test]
+    fn two_waiting_plan_prompts_batch_once_open() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (handle, child) = plan_pending_on_a_task(&session).await;
+            handle
+                .queue
+                .sender()
+                .set_delivery(QueueDelivery::TogetherNextTurn);
+            handle.queue.prompt(prompt(PLANNING_PROMPT)).unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            within(PLAN_PROMPT_UNHELD, loop_rested(&handle)).await;
+            let waiting = (
+                requests_carrying(&session, &[]),
+                handle.queue.sender().len(),
+            );
+
+            child.send(text_answer()).unwrap();
+            within(
+                PLAN_PROMPT_UNHELD,
+                until_requested(&session, PLANNING_PROMPT),
+            )
+            .await;
+            within(PLAN_PROMPT_UNHELD, loop_rested(&handle)).await;
+            let requests = requests_carrying(&session, &[PLANNING_PROMPT, SECOND_PROMPT]);
+            shutdown_interactive(handle).await;
+
+            assert_eq!(waiting, (Vec::new(), 2), "{PLAN_PROMPT_UNHELD}");
+            assert_eq!(
+                requests,
+                [(false, vec![false, false]), (true, vec![true, true])],
+                "{PLAN_PROMPT_UNHELD}"
+            );
+        });
+    }
+
+    const KEPT_PLAN_PROMPT: &str = "a prompt in plan kept across a switch back to build must \
+        refuse a takeover, wait for the work, and then run in plan, edited or not";
+
+    /// Row 16a: the switch back adopts build at once and the prompt keeps its plan stamp, which
+    /// an edit keeps too.
+    #[test_case(false; "as_sent")]
+    #[test_case(true; "edited")]
+    fn a_kept_plan_prompt_after_a_switch_back_refuses_takeover_and_waits_for_the_work(
+        edited: bool,
+    ) {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (handle, child) = plan_pending_on_a_task(&session).await;
+            let kept = handle.queue.prompt(prompt(PLANNING_PROMPT)).unwrap();
+            handle
+                .set_mode(AgentMode::Build, PermissionMode::Ask)
+                .await
+                .unwrap();
+
+            let takeover = take_over_with(&handle, kept);
+            let text = if edited {
+                let edit = queue_request(&handle, |reply| QueueRequest::Edit {
+                    id: kept,
+                    expected_revision: None,
+                    input: Box::new(prompt(SECOND_PROMPT)),
+                    reply,
+                });
+                assert!(matches!(edit, Ok(true)), "{KEPT_PLAN_PROMPT}: {edit:?}");
+                SECOND_PROMPT
+            } else {
+                PLANNING_PROMPT
+            };
+            within(KEPT_PLAN_PROMPT, loop_rested(&handle)).await;
+            let waiting = (
+                requests_carrying(&session, &[]),
+                handle.queue.sender().len(),
+            );
+            child.send(text_answer()).unwrap();
+            within(KEPT_PLAN_PROMPT, until_requested(&session, text)).await;
+            within(KEPT_PLAN_PROMPT, loop_rested(&handle)).await;
+            let requests = requests_carrying(&session, &[text]);
+            shutdown_interactive(handle).await;
+
+            assert!(
+                matches!(
+                    takeover,
+                    Err(ControlError::QueueRefused(QueueChangeRefusal::PlanChoice))
+                ),
+                "{KEPT_PLAN_PROMPT}: {takeover:?}"
+            );
+            assert_eq!(waiting, (Vec::new(), 1), "{KEPT_PLAN_PROMPT}");
+            assert_eq!(
+                requests,
+                [(false, vec![false]), (true, vec![true])],
+                "{KEPT_PLAN_PROMPT}"
+            );
+        });
+    }
+
+    const HELD_PLAN_PROMPT_SENT: &str = "a held prompt in plan must not be sent on while the \
+        session routes prompts to build, and must stay held";
+
+    #[test]
+    fn a_held_plan_prompt_is_not_sent_on_after_a_switch_back() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (handle, child) = plan_pending_on_a_task(&session).await;
+            let kept = handle.queue.prompt(prompt(PLANNING_PROMPT)).unwrap();
+            handle
+                .set_mode(AgentMode::Build, PermissionMode::Ask)
+                .await
+                .unwrap();
+
+            let held = queue_request(&handle, |reply| QueueRequest::Hold {
+                id: kept,
+                expected_revision: None,
+                reply,
+            });
+            let sent = queue_request(&handle, |reply| QueueRequest::Release {
+                id: kept,
+                expected_revision: None,
+                reply,
+            });
+            within(HELD_PLAN_PROMPT_SENT, loop_rested(&handle)).await;
+            let held_lanes: Vec<_> = handle
+                .queue
+                .listing()
+                .entries
+                .iter()
+                .map(|entry| matches!(entry.lane, QueueLane::Held))
+                .collect();
+            let requests = requests_carrying(&session, &[]);
+            child.send(text_answer()).unwrap();
+            shutdown_interactive(handle).await;
+
+            assert!(
+                matches!(
+                    (held, sent),
+                    (
+                        Ok(true),
+                        Err(ControlError::QueueRefused(QueueChangeRefusal::PlanChoice))
+                    )
+                ),
+                "{HELD_PLAN_PROMPT_SENT}"
+            );
+            assert_eq!(
+                (held_lanes, requests),
+                (vec![true], Vec::new()),
+                "{HELD_PLAN_PROMPT_SENT}"
+            );
+        });
+    }
+
+    const HELD_WORKFLOW_REPORT_GATED: &str = "with wakes held, a finished workflow's report \
+        must not hold a prompt in plan, which runs in plan and carries the report";
+
+    /// No wake delivers the report while wakes are held, so the prompt in plan takes it.
+    #[test]
+    fn a_plan_prompt_carries_a_workflow_report_held_wakes_never_deliver() {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                seed_store: Some(wakes_suppressed),
+                ..WorkflowSession::new(false)
+            };
+            let handle = session.spawn_session(true, None, true).await;
+            let workflow = handle.workflow().expect(NO_RUNTIME);
+            let run = trust_and_start(&workflow).await;
+            wait_for_run(&handle.event_rx, &run.run_id, RunStatus::Completed).await;
+            let undelivered = workflow.pending_completions();
+            let plan = AgentMode::Plan(session.project.join(PLAN_FILE));
+            handle.set_mode(plan, PermissionMode::Ask).await.unwrap();
+            handle.queue.prompt(prompt(PLANNING_PROMPT)).unwrap();
+
+            within(
+                HELD_WORKFLOW_REPORT_GATED,
+                until_requested(&session, PLANNING_PROMPT),
+            )
+            .await;
+            within(HELD_WORKFLOW_REPORT_GATED, loop_rested(&handle)).await;
+            let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
+            let prompted: Vec<_> = session
+                .provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| mentions(request, PLANNING_PROMPT) > 0)
+                .map(|request| {
+                    (
+                        runs_in_plan(request),
+                        request.iter().any(|message| {
+                            message
+                                .workflow_event
+                                .as_ref()
+                                .is_some_and(|origin| origin.run_id == run.run_id)
+                        }),
+                    )
+                })
+                .collect();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                (undelivered, runs, prompted),
+                (1, vec![false], vec![(true, true)]),
+                "{HELD_WORKFLOW_REPORT_GATED}"
+            );
+        });
+    }
+
+    /// A record saved while a move into plan waited on a task a shutdown cut off, with a
+    /// prompt in plan that was still queued.
+    fn plan_pending_with_a_cut_off_task_and_a_plan_prompt(store: &mut SessionStore) {
+        store.session.meta.queued_messages = vec![StoredQueuedPrompt {
+            text: PLANNING_PROMPT.into(),
+            mode: Some(StoredMode::Plan),
+            images: Vec::new(),
+            paste_ranges: Vec::new(),
+        }];
+        plan_pending_with_a_cut_off_task(store);
+    }
+
+    /// The restored prompt comes back held, and once released it waits while the recovered
+    /// task's request is out, then runs in plan. The provider answers nothing until then.
+    #[test]
+    fn a_restored_plan_prompt_waits_for_recovered_tasks() {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                seed_store: Some(plan_pending_with_a_cut_off_task_and_a_plan_prompt),
+                ..WorkflowSession::new(false)
+            };
+            let (answers, responses) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(responses);
+            let handle = session.spawn_session(false, None, true).await;
+            let background = handle.background.clone().expect(PLAN_PROMPT_UNHELD);
+            within(PLAN_PROMPT_UNHELD, restarted(&background)).await;
+            within(PLAN_PROMPT_UNHELD, session.started.recv_async())
+                .await
+                .unwrap();
+            let restored = handle
+                .queue
+                .listing()
+                .entries
+                .iter()
+                .find(|entry| matches!(entry.lane, QueueLane::Held))
+                .map(|entry| entry.id)
+                .expect(PLAN_PROMPT_UNHELD);
+            queue_request(&handle, |reply| QueueRequest::Release {
+                id: restored,
+                expected_revision: None,
+                reply,
+            })
+            .unwrap();
+            within(PLAN_PROMPT_UNHELD, loop_rested(&handle)).await;
+            let waiting = (
+                requests_carrying(&session, &[PLANNING_PROMPT]),
+                handle.queue.sender().len(),
+            );
+
+            *session.provider.responses.lock().unwrap() = None;
+            answers.send(text_answer()).unwrap();
+            within(
+                PLAN_PROMPT_UNHELD,
+                until_requested(&session, PLANNING_PROMPT),
+            )
+            .await;
+            within(PLAN_PROMPT_UNHELD, loop_rested(&handle)).await;
+            let requests = requests_carrying(&session, &[PLANNING_PROMPT]);
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                waiting,
+                (vec![(false, vec![false])], 1),
+                "{PLAN_PROMPT_UNHELD}"
+            );
+            assert_eq!(
+                requests.last(),
+                Some(&(true, vec![true])),
+                "{PLAN_PROMPT_UNHELD}"
+            );
+        });
+    }
+
+    /// The runner parks the resumed run until a cancel reaches it, so only the interrupt ends
+    /// it, and the prompt that waited for it runs in plan.
+    #[test]
+    fn a_gated_prompt_waits_for_a_restarted_code_run_until_an_interrupt() {
+        smol::block_on(async {
+            let (parks, parked) = flume::unbounded();
+            install(Arc::new(ParkedRunner(parks)));
+            let session = WorkflowSession {
+                history: vec![
+                    Message::user(PROMPT.into()),
+                    Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::tool_use(
+                            CODE_CALL,
+                            CODE_TOOL_NAME,
+                            serde_json::json!({ CODE_FIELD: CODE_SNIPPET }),
+                        )],
+                        ..Default::default()
+                    },
+                ],
+                seed_store: Some(plan_pending_with_a_code_run),
+                ..WorkflowSession::new(false)
+            };
+            let handle = session.spawn_session(false, None, true).await;
+            within(PLAN_PROMPT_UNHELD, parked.recv_async())
+                .await
+                .unwrap();
+            within(PLAN_PROMPT_UNHELD, loop_rested(&handle)).await;
+            handle.queue.prompt(prompt(PLANNING_PROMPT)).unwrap();
+            within(PLAN_PROMPT_UNHELD, loop_rested(&handle)).await;
+            let waiting = (
+                requests_carrying(&session, &[PLANNING_PROMPT]),
+                handle.queue.sender().len(),
+            );
+
+            within(PLAN_PROMPT_UNHELD, handle.interrupt())
+                .await
+                .unwrap();
+            within(
+                PLAN_PROMPT_UNHELD,
+                until_requested(&session, PLANNING_PROMPT),
+            )
+            .await;
+            within(PLAN_PROMPT_UNHELD, loop_rested(&handle)).await;
+            let requests = requests_carrying(&session, &[PLANNING_PROMPT]);
+            shutdown_interactive(handle).await;
+
+            assert!(
+                waiting.0.iter().all(|(_, carried)| carried == &[false]) && waiting.1 == 1,
+                "{PLAN_PROMPT_UNHELD}: {waiting:?}"
+            );
+            assert_eq!(
+                requests.last(),
+                Some(&(true, vec![true])),
+                "{PLAN_PROMPT_UNHELD}"
             );
         });
     }

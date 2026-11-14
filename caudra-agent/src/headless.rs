@@ -2948,7 +2948,13 @@ impl WorkTest<'_> {
                 .unwrap_or_default(),
             self.workflow.map(WorkflowHandle::work).unwrap_or_default(),
             self.wakes_deliver,
-        ) || (self.wakes_deliver && self.mailbox.is_some_and(SessionMailbox::wake_pending))
+            self.mailbox.is_some_and(SessionMailbox::wake_pending),
+        )
+    }
+
+    /// Whether mail waits for a wake that will deliver it.
+    fn mail_waits(&self) -> bool {
+        self.wakes_deliver && self.mailbox.is_some_and(SessionMailbox::wake_pending)
     }
 
     /// Whether a move into plan waits: on work that can still finish, on a prompt queued in
@@ -2967,13 +2973,15 @@ impl WorkTest<'_> {
     }
 }
 
-/// Whether subagents, or what the background and workflow runtimes hold, can still finish, as
-/// [`WorkTest::finishing`] weighs them.
+/// Whether subagents or the background and workflow runtimes can still finish, or, while wakes
+/// deliver, an undelivered report or waiting mail will start a run, as [`WorkTest::finishing`]
+/// weighs them. With wakes held, the next run carries the reports, whoever starts it.
 fn work_finishes(
     subagents: bool,
     background: SessionWork,
     workflow: SessionWork,
     wakes_deliver: bool,
+    mail_waits: bool,
 ) -> bool {
     let live = |work: SessionWork| {
         if work.unavailable {
@@ -2985,10 +2993,24 @@ fn work_finishes(
     let (background, workflow) = (live(background), live(workflow));
     subagents
         || workflow.running
-        || workflow.undelivered
         || background.running
         || background.active
-        || (background.undelivered && wakes_deliver)
+        || (wakes_deliver && (background.undelivered || workflow.undelivered || mail_waits))
+}
+
+/// Whether `work`, as [`SessionWork::capture`] reads it, keeps the session from settling as
+/// its automations see it. Completions keep it busy while a wake may deliver them, and while
+/// wakes are suppressed the next run carries them, whoever starts it.
+fn work_unsettles(work: &SessionWork, completions: bool, wakes_deliver: bool) -> bool {
+    work.running
+        || work.unavailable
+        || ((work.active || work.undelivered) && (wakes_deliver || !completions))
+}
+
+/// Whether mail keeps the session from settling: completions a wake delivers, or a mailbox
+/// that waits for a wake.
+fn mail_unsettles(completions: bool, wakes_deliver: bool, mail_waits: bool) -> bool {
+    (wakes_deliver && completions) || mail_waits
 }
 
 /// The mode a model pick is remembered against: the one selected for the next run, else the
@@ -8364,7 +8386,8 @@ mod tests {
     #[test_case(false, UNDELIVERED, IDLE_WORK, false, false; "a_report_wakes_hold")]
     #[test_case(false, FAILED_RUNNING, IDLE_WORK, true, false; "a_failed_background_still_reading_running")]
     #[test_case(false, IDLE_WORK, RUNNING, true, true; "a_running_workflow")]
-    #[test_case(false, IDLE_WORK, UNDELIVERED, false, true; "a_workflow_outbox")]
+    #[test_case(false, IDLE_WORK, UNDELIVERED, true, true; "a_workflow_report_wakes_deliver")]
+    #[test_case(false, IDLE_WORK, UNDELIVERED, false, false; "a_workflow_report_wakes_hold")]
     #[test_case(false, IDLE_WORK, FAILED_RUNNING, true, false; "an_unavailable_workflow")]
     fn work_that_can_still_finish_holds_a_move_into_plan(
         subagents: bool,
@@ -8374,7 +8397,7 @@ mod tests {
         finishing: bool,
     ) {
         assert_eq!(
-            work_finishes(subagents, background, workflow, wakes_deliver),
+            work_finishes(subagents, background, workflow, wakes_deliver, false),
             finishing,
             "{FINISHING_MISJUDGED}"
         );
@@ -8498,5 +8521,72 @@ mod tests {
 
             assert!(waited, "{FRONT_END_UNAWAITED}");
         });
+    }
+
+    /// `(finishing, unsettled)`: whether the work holds a plan prompt, and whether it keeps the
+    /// automations' session from settling. A plan prompt never waits for a runtime that can
+    /// never finish or for mail a stop held. A shell still running beside held reports holds a
+    /// plan prompt, while the automations may start the run that carries the reports.
+    #[test_case(false, IDLE_WORK, true, false, false => (false, false) ; "nothing")]
+    #[test_case(true, IDLE_WORK, true, false, false => (true, true) ; "a_subagent")]
+    #[test_case(false, RUNNING, true, false, false => (true, true) ; "a_running_task")]
+    #[test_case(false, ACTIVE, true, false, false => (true, true) ; "a_running_shell")]
+    #[test_case(false, ACTIVE, false, false, false => (true, true) ; "a_running_shell_with_wakes_held")]
+    #[test_case(false, ACTIVE, false, true, false => (true, false) ; "a_running_shell_beside_held_reports")]
+    #[test_case(false, UNDELIVERED, true, true, false => (true, true) ; "a_report_a_wake_delivers")]
+    #[test_case(false, UNDELIVERED, false, true, false => (false, false) ; "a_report_the_next_run_carries")]
+    #[test_case(false, IDLE_WORK, true, false, true => (true, true) ; "mail_a_wake_delivers")]
+    #[test_case(false, IDLE_WORK, false, false, true => (false, true) ; "mail_a_stop_held")]
+    #[test_case(false, FAILED_RUNNING, true, false, false => (false, true) ; "a_failed_runtime")]
+    fn work_test_matches_settle_blockers(
+        subagents: bool,
+        background: SessionWork,
+        wakes_deliver: bool,
+        completions: bool,
+        mail_waits: bool,
+    ) -> (bool, bool) {
+        let captured = SessionWork {
+            running: background.running || subagents,
+            ..background
+        };
+        let unsettled = work_unsettles(&captured, completions, wakes_deliver)
+            || mail_unsettles(completions, wakes_deliver, mail_waits);
+        let finishing = work_finishes(
+            subagents,
+            background,
+            SessionWork::default(),
+            wakes_deliver,
+            mail_waits,
+        );
+        (finishing, unsettled)
+    }
+
+    /// With no work in hand, whether a move into plan waits, given the stamps of the prompts
+    /// queued in order (`true` plans) and whether the last stop failed.
+    #[test_case(&[], false => false ; "an_empty_queue")]
+    #[test_case(&[false], false => true ; "a_build_prompt")]
+    #[test_case(&[true], false => false ; "a_plan_prompt_alone")]
+    #[test_case(&[true, false], false => true ; "a_build_prompt_behind_a_plan_prompt")]
+    #[test_case(&[], true => true ; "a_failed_stop")]
+    fn holds_adoption_weighs_queued_stamps(stamps: &[bool], stop_failed: bool) -> bool {
+        let (queue, _receiver) = detached_queue();
+        for &plans in stamps {
+            let mut input = prompt(PROMPT);
+            if plans {
+                input.mode = AgentMode::Plan(PLAN_FILE.into());
+            }
+            queue.prompt(input).unwrap();
+        }
+        let latch = StopLatch::default();
+        latch.latch(stop_failed);
+        let subagents = CancelMap::new();
+        WorkTest {
+            background: None,
+            workflow: None,
+            subagents: &subagents,
+            mailbox: None,
+            wakes_deliver: true,
+        }
+        .holds_adoption(&queue, &latch)
     }
 }

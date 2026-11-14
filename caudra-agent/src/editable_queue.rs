@@ -739,6 +739,13 @@ impl<T> EditableQueueReceiver<T> {
             .any(|item| matches(&item.value))
     }
 
+    pub fn front_matches(&self, matches: impl Fn(&T) -> bool) -> bool {
+        lock(&self.state)
+            .items
+            .front()
+            .is_some_and(|item| matches(&item.value))
+    }
+
     pub async fn recv_notify(&self) -> Result<(), flume::RecvError> {
         self.notify_rx.recv_async().await
     }

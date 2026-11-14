@@ -252,13 +252,17 @@ impl Drop for QueuedRun<'_> {
 /// them, for a removal to begin or end its hold,
 /// or for every host to let go of the session while nothing it can claim waits. It claims
 /// nothing queued below `floor`, and calls `unclaimed` when a `floor` it got found nothing.
+/// While `gate_closed`, it claims no gated prompt in plan and no queued prompt behind one at the
+/// front.
 /// Once the queue is fenced for a stop it claims nothing at all, so what waits stays queued.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn next_claim(
     queue: &QueueReceiver,
     session_queue: &SessionQueue,
     closed: &flume::Receiver<()>,
     paused: impl Fn() -> bool,
     automatic_held: impl Fn() -> bool,
+    gate_closed: impl Fn() -> bool,
     floor: impl Fn() -> Option<u64>,
     unclaimed: impl Fn(),
 ) -> NextInput {
@@ -274,7 +278,7 @@ pub(super) async fn next_claim(
             return NextInput::Adopt(Box::new(input));
         }
         if let Some(floor) = floor() {
-            let claimed = queue.claim_idle(floor);
+            let claimed = queue.claim_idle_gated(floor, gate_closed());
             if !claimed.is_empty() {
                 session_queue.hold_gated_turn(queue);
                 return NextInput::claimed(claimed);
@@ -430,6 +434,7 @@ mod tests {
             &closed,
             || false,
             || false,
+            || false,
             || None,
             || {},
         ));
@@ -476,6 +481,7 @@ mod tests {
             &receiver,
             &session_queue,
             &closed,
+            || false,
             || false,
             || false,
             || Some(FIRST_GENERATION),
