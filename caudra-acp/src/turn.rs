@@ -284,6 +284,9 @@ pub(crate) struct Turns {
     pub(crate) prompts: Vec<Prompt>,
     /// A retry waiting on its rewind, before its prompt reaches the queue.
     retry: Option<Prompt>,
+    /// The run a slot's tab leads with a prompt of its own, whose turn its clients were told
+    /// of, so no prompt it takes in starts another.
+    tab_run: Option<u64>,
     /// The client cancelled the running turn, so it ends `cancelled` however
     /// it stops.
     cancelled: bool,
@@ -430,12 +433,13 @@ impl Turns {
 
     /// Marks the prompt stored under `group` taken in by `run`, and hands
     /// back what shows it. Its turn starts once, unless a prompt `run` took
-    /// in earlier leads that turn.
+    /// in earlier, or the slot's tab's own, leads that turn.
     pub(crate) fn admitted(&mut self, group: CaudraId, run: u64) -> Option<Admission> {
-        let leads = !self
-            .prompts
-            .iter()
-            .any(|prompt| prompt.run == Some(run) && prompt.group != group);
+        let leads = self.tab_run != Some(run)
+            && !self
+                .prompts
+                .iter()
+                .any(|prompt| prompt.run == Some(run) && prompt.group != group);
         let prompt = self
             .prompts
             .iter_mut()
@@ -450,6 +454,17 @@ impl Turns {
             echo_skips: prompt.echo_skips,
             meta: prompt.meta(),
         })
+    }
+
+    /// Marks `run` led by a prompt a slot's tab sent itself, unless a prompt `run` took in
+    /// earlier leads it. Whether its turn starts now.
+    pub(crate) fn tab_led(&mut self, run: u64) -> bool {
+        let starts =
+            self.tab_run != Some(run) && !self.prompts.iter().any(|prompt| prompt.run == Some(run));
+        if starts {
+            self.tab_run = Some(run);
+        }
+        starts
     }
 
     /// Answers every prompt the ended turn took in, the first with what the
@@ -772,6 +787,25 @@ mod tests {
         answer["result"]["_meta"][META_NAMESPACE][META_STEERED_INTO]
             .as_str()
             .map(str::to_owned)
+    }
+
+    /// A prompt a slot's tab sent itself leads its run's turn only when no prompt the run took
+    /// in earlier leads it, and once it does, no prompt the run takes in after starts another.
+    #[test]
+    fn a_tab_prompt_leads_only_a_run_no_client_prompt_leads() {
+        let mut turns = Turns::default();
+        let running = prompt(CLIENT_PROMPT_ID, Delivery::Start);
+        let running_group = running.group;
+        turns.push(running).unwrap();
+        turns.admitted(running_group, RUN);
+        let steer = prompt(LEADING_PROMPT_ID, Delivery::Steer);
+        let steer_group = steer.group;
+        turns.push(steer).unwrap();
+
+        assert!(!turns.tab_led(RUN));
+        assert!(turns.tab_led(RUN + 1));
+        assert!(!turns.tab_led(RUN + 1));
+        assert!(!turns.admitted(steer_group, RUN + 1).unwrap().starts);
     }
 
     #[test_case(false; "waiting_prompt")]

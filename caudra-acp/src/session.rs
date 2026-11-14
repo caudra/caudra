@@ -1168,7 +1168,7 @@ impl EventPump {
             }
             let mut update = match event {
                 AgentEvent::UserExchangeAdmitted { group_id } => {
-                    turn.admitted(group_id, run_id, &registry, &cwd, home.as_deref());
+                    turn.admitted(group_id, run_id, answers, &registry, &cwd, home.as_deref());
                     continue;
                 }
                 AgentEvent::MessageStarted {
@@ -1816,17 +1816,22 @@ impl TurnOutput<'_> {
 
     /// Marks the prompt stored under `group` taken in by `run`. A prompt a slot's tab sent
     /// itself, which no client's echo shows, is shown to the session's clients as storage
-    /// replays it.
+    /// replays it, after the start of the turn it leads when `run` `answers`.
     fn admitted(
         &self,
         group: CaudraId,
         run: u64,
+        answers: bool,
         registry: &ToolRegistry,
         cwd: &Path,
         home: Option<&Path>,
     ) {
         if self.admit(group, run, None).is_some() || !self.source.slot {
             return;
+        }
+        if answers && locked(self.pending).turns.tab_led(run) {
+            self.outbound
+                .turn_started(self.sid, None, &group.to_string());
         }
         let snapshot = self.source.resources.load().history.load_full();
         let items = snapshot
@@ -2065,7 +2070,7 @@ mod tests {
     use crate::lifecycle::{STOP_WITHIN, close_session};
     use crate::outbound::{
         AskCaps, AskKind, BOUNDARY_METHOD, CANCEL_REQUEST_METHOD, ConnectionId, Frame,
-        REQUEST_RESOLVED_METHOD,
+        REQUEST_RESOLVED_METHOD, TURN_ENDED_METHOD, TURN_STARTED_METHOD,
     };
     use crate::restore::{replay_stored, restored_mode, restored_plan};
     use crate::server::SessionSlot;
@@ -4580,6 +4585,58 @@ mod tests {
             let answered = out_rx.recv_async().await.unwrap().message();
             assert_eq!(answered["id"], PROMPT_ID);
             assert_eq!(answered["result"]["stopReason"], END_TURN);
+        });
+    }
+
+    /// R-CTURN: a prompt a slot's tab sent itself opens a turn only in a run whose end answers,
+    /// so a run the agent started on its own leaves no turn open that nothing would close.
+    #[test]
+    fn a_tab_prompt_opens_a_turn_only_in_a_run_whose_end_answers() {
+        smol::block_on(async {
+            let (event_tx, _, events) = SessionEvents::channel(Default::default());
+            let (run_tx, runs) = flume::unbounded();
+            let (outbound, out_rx) = Outbound::channel();
+            let mut pump = test_pump(events, outbound);
+            pump.source.tab = true;
+            pump.source.slot = true;
+            pump.with_runs(runs).spawn();
+            let led = CaudraId::generate();
+
+            for (run, group, automatic) in [
+                (AUTOMATIC_RUN, CaudraId::generate(), true),
+                (PROMPTED_RUN, led, false),
+            ] {
+                run_tx.send(started_run(run, automatic)).unwrap();
+                for event in [
+                    AgentEvent::UserExchangeAdmitted { group_id: group },
+                    done(DoneReason::EndTurn),
+                ] {
+                    event_tx.send(run_envelope(event, run)).unwrap();
+                }
+            }
+            let end = AgentEvent::TextDelta {
+                text: END_MARKER.into(),
+            };
+            event_tx.send(run_envelope(end, PROMPTED_RUN + 1)).unwrap();
+            let mut told = Vec::new();
+            loop {
+                let frame = out_rx.recv_async().await.unwrap().message();
+                if frame["params"]["update"]["content"]["text"] == END_MARKER {
+                    break;
+                }
+                if frame["method"] == TURN_STARTED_METHOD || frame["method"] == TURN_ENDED_METHOD {
+                    told.push((frame["method"].clone(), frame["params"]["promptId"].clone()));
+                }
+            }
+
+            let led = json!(led.to_string());
+            assert_eq!(
+                told,
+                [
+                    (json!(TURN_STARTED_METHOD), led.clone()),
+                    (json!(TURN_ENDED_METHOD), led)
+                ]
+            );
         });
     }
 

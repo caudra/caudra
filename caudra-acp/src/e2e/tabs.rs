@@ -30,13 +30,16 @@ use crate::errors::{NOT_SERVED, NOT_SERVED_KIND};
 use crate::fork::NO_HANDOFF;
 use crate::lifecycle::{STOP_WITHIN, StartStep};
 use crate::methods::{MODE_BUILD, MODE_PLAN};
+use crate::outbound::{TURN_ENDED_METHOD, TURN_STARTED_METHOD};
 use crate::owner::NativeAttachment;
 use crate::ownership::NewSessionError;
 use crate::policy::{ConnectionPolicy, NEW_SESSIONS_OFF, OUTSIDE_ROOTS};
+use crate::prompt_queue::QUEUE_CHANGED;
 use crate::server::{ALREADY_OPEN, Open, TabParams};
 use crate::tabs::{Publication, TAB_SESSION, TabChannel, TabOpen};
 use crate::test_support::{FRAME_TIMEOUT, HeldStarts, OFFLINE_SPEC, SELECTED_SPEC};
 use crate::translate::META_NAMESPACE;
+use crate::turn::{DELIVERY_STEER, META_DELIVERY};
 
 const FORKED: &str = "_caudra/session/forked";
 const WITHDRAWN: &str = "withdrawn";
@@ -63,6 +66,12 @@ const STARTED_AS_IT_CLOSED: &str =
     "a session closed mid-turn must start nothing new and keep its queue for its next open";
 const NATIVE_PROMPT_UNSHOWN: &str =
     "a session that is not a tab shows its clients no prompt its native client sends";
+const HELD_REPLY: &str = "Renaming";
+const TAB_TURN_TOLD: &str =
+    "a tab's clients are told once that a turn the tab leads started and ended";
+const TAB_TURN_REPLAYED: &str =
+    "a client loading mid-turn is told of the turn the tab leads as one attached all along is";
+const STEER_JOINED: &str = "a client's steer joins the turn the tab leads";
 /// How long a release must keep waiting while another process holds the lock every lease takes.
 const LOCK_HELD_FOR: Duration = Duration::from_secs(1);
 
@@ -1007,4 +1016,86 @@ fn a_tab_session_closed_mid_turn_keeps_the_prompt_behind_it_for_its_next_open() 
 
         assert_eq!(kept, [CLIENT_PROMPT], "{STARTED_AS_IT_CLOSED}");
     });
+}
+
+/// R-CTURN: a turn a tab leads with its own prompt is told to the tab's clients, to one that
+/// loads mid-turn too, and a client's steer joins that turn rather than starting one of its own.
+#[test]
+fn a_turn_a_tab_leads_is_told_to_its_clients_and_a_steer_joins_it() {
+    super::isolated(|| {
+        let host = Host::for_tabs(None, None);
+        let mut watcher = host.connect();
+        let (cwd, script) = watcher.project(PROJECT);
+        let (session, lease) = held(&cwd);
+        let sid = json!(session.id.to_string());
+        let attachment = attach(&host, &session, &lease, &cwd).unwrap();
+        let _publication = publish(&host, session.id);
+        watcher.load(&sid, &cwd);
+        let (release, released) = flume::bounded(1);
+        script.reply(Reply::HeldText {
+            prefix: HELD_REPLY,
+            suffix: REPLY,
+            release: released,
+        });
+        script.reply(Reply::Text(CLIENT_REPLY));
+
+        queue(&attachment, PROMPT, AgentMode::Build);
+        let mut watched = watcher.until(|frame| said(frame, HELD_REPLY));
+        let turn = watched
+            .iter()
+            .find(|frame| frame["method"] == TURN_STARTED_METHOD)
+            .map(|frame| frame["params"]["promptId"].clone())
+            .unwrap_or_else(|| panic!("{TAB_TURN_TOLD}: {watched:#?}"));
+        let mut late = host.connect();
+        let loaded = late.load(&sid, &cwd);
+        let mut params = super::prompt_params(&sid, CLIENT_PROMPT);
+        params["_meta"] = json!({META_NAMESPACE: {META_DELIVERY: DELIVERY_STEER}});
+        let steer = late.request(methods::SESSION_PROMPT, params);
+        let mut seen = late.until(|frame| {
+            frame["method"] == QUEUE_CHANGED && frame.to_string().contains(CLIENT_PROMPT)
+        });
+        release.send(()).unwrap();
+        seen.extend(late.until_response(steer));
+        seen.extend(late.until(|frame| frame["method"] == TURN_ENDED_METHOD));
+        watched.extend(watcher.until(|frame| frame["method"] == TURN_ENDED_METHOD));
+        smol::block_on(attachment.session.unwrap().close());
+        host.shutdown();
+
+        let started = (json!(TURN_STARTED_METHOD), turn.clone());
+        let ended = (json!(TURN_ENDED_METHOD), turn);
+        assert_eq!(
+            turn_notices(&watched),
+            [started.clone(), ended.clone()],
+            "{TAB_TURN_TOLD}: {watched:#?}"
+        );
+        assert_eq!(
+            turn_notices(&loaded),
+            [started],
+            "{TAB_TURN_REPLAYED}: {loaded:#?}"
+        );
+        assert_eq!(turn_notices(&seen), [ended], "{STEER_JOINED}: {seen:#?}");
+        assert!(
+            said_before_end(&watched, CLIENT_REPLY),
+            "{STEER_JOINED}: {watched:#?}"
+        );
+    });
+}
+
+/// The method and prompt id of each turn notice among `frames`.
+fn turn_notices(frames: &[Value]) -> Vec<(Value, Value)> {
+    frames
+        .iter()
+        .filter(|frame| {
+            frame["method"] == TURN_STARTED_METHOD || frame["method"] == TURN_ENDED_METHOD
+        })
+        .map(|frame| (frame["method"].clone(), frame["params"]["promptId"].clone()))
+        .collect()
+}
+
+/// Whether the agent said `text` before the turn among `frames` ended.
+fn said_before_end(frames: &[Value], text: &str) -> bool {
+    frames
+        .iter()
+        .take_while(|frame| frame["method"] != TURN_ENDED_METHOD)
+        .any(|frame| said(frame, text))
 }
