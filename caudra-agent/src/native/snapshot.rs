@@ -18,7 +18,7 @@ use super::frame::NativeError;
 use super::host::WireHostSections;
 use super::payload::{
     WireAsideChange, WireAsideEvent, WireAutopilotEvent, WireController, WireSessionGoal,
-    WireSessionSelection, WireSessionStateChange,
+    WireSessionSelection, WireSessionStateChange, WireWakeSuppression,
 };
 use super::project::Project;
 use super::report::WireTabSections;
@@ -147,6 +147,8 @@ wire_struct!(WireSessionState from SessionState {
     plan: Option<PlanWriteResult>,
     pending_asks: Vec<WirePendingAsk>,
     asides: Vec<WireOpenAside>,
+    #[serde(default, skip_serializing_if = "WireWakeSuppression::is_free")]
+    wakes: WireWakeSuppression,
 });
 
 wire_struct!(
@@ -282,6 +284,7 @@ impl WireSessionState {
             WireSessionStateChange::Goal { goal } => self.goal.clone_from(goal),
             WireSessionStateChange::Title { title } => self.title = Some(title.clone()),
             WireSessionStateChange::Plan { plan } => self.plan = Some(plan.clone()),
+            WireSessionStateChange::Wakes(wakes) => self.wakes.clone_from(wakes),
         }
     }
 
@@ -343,6 +346,7 @@ pub(crate) mod tests {
         WireStopLatch, WireTranscriptRef,
     };
     use crate::session::control::Controller;
+    use crate::session::scheduler::{WAKES_SUPPRESSED_RUN_ERROR, WakeSuppression};
     use crate::session::{
         SessionEvent, SessionEvents, SessionGoal, SessionSelection, SessionStateChange,
     };
@@ -506,6 +510,14 @@ pub(crate) mod tests {
             ),
             published(
                 NEXT_RUN,
+                SessionStateChange::Wakes(WakeSuppression {
+                    suppressed: true,
+                    reason: Some(WAKES_SUPPRESSED_RUN_ERROR.to_owned()),
+                })
+                .into(),
+            ),
+            published(
+                NEXT_RUN,
                 AgentEvent::QuestionResolved {
                     request_id: FIRST_ASK.to_owned(),
                     by: Default::default(),
@@ -581,6 +593,7 @@ pub(crate) mod tests {
     #[test_case("/state/plan" ; "plan")]
     #[test_case("/state/pending_asks" ; "pending_asks")]
     #[test_case("/state/asides" ; "asides")]
+    #[test_case("/state/wakes" ; "wakes")]
     fn a_snapshot_folded_with_the_events_after_it_matches_the_later_snapshot(section: &str) {
         let (at_attach, folded, taken) = folded_and_taken();
         assert_ne!(

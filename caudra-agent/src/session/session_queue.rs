@@ -126,6 +126,9 @@ struct Controllers {
     implements: Mutex<HashMap<CaudraId, Option<ClientImplement>>>,
     /// How many times a controller replied on an implement or stopped deciding them.
     implement_steps: AtomicU64,
+    /// How many times a controller let a turn or a run nobody prompted go, or let go of the
+    /// session, so a pick that began while it held them looks again.
+    gate_releases: AtomicU64,
 }
 
 #[derive(Default)]
@@ -782,7 +785,18 @@ impl SessionQueue {
         }
         self.sender.hold_dispatch(controller, false);
         self.decides_implement(controller, false);
+        self.gate_released();
+    }
+
+    fn gate_released(&self) {
+        self.controllers
+            .gate_releases
+            .fetch_add(1, Ordering::AcqRel);
         self.sender.wake_dispatch();
+    }
+
+    pub(crate) fn gate_releases(&self) -> u64 {
+        self.controllers.gate_releases.load(Ordering::Acquire)
     }
 
     /// Holds the run that implements a plan for `controller`'s reply while it `decides`.
@@ -925,9 +939,13 @@ impl SessionQueue {
     fn gate_next_turn(&self, controller: CaudraId, ready: bool, allow: fn(&QueueSender, bool)) {
         let _dispatch = self.sender.lock_dispatch();
         let mut gates = lock(&self.turn_gates);
-        gates.insert(controller, ready);
+        let previous = gates.insert(controller, ready);
         allow(&self.sender, gates.values().all(|ready| *ready));
         self.adopt_once_released(&gates);
+        drop(gates);
+        if ready && previous != Some(true) {
+            self.gate_released();
+        }
     }
 
     /// Has the session put `input` in force once it settles, as a front end in its process asks
@@ -969,7 +987,7 @@ impl SessionQueue {
         let previous = gates.ready.insert(controller, ready);
         drop(gates);
         if ready && previous != Some(true) {
-            self.sender.wake_dispatch();
+            self.gate_released();
         }
     }
 

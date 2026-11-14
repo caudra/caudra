@@ -3472,7 +3472,7 @@ impl<'t> EventLoop<'t> {
                     res.ok().map(|notice| Wake::QueueNotice(i, notice))
                 });
             }
-            if !rt.handles.agent_rx.is_disconnected() {
+            if !rt.handles.agent_rx.is_disconnected() || !rt.handles.agent_rx.is_empty() {
                 sel = rt.handles.agent_rx.select(sel, move |res| {
                     res.ok().map(|event| match event {
                         SessionEvent::Envelope(envelope) => {

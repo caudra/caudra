@@ -2389,7 +2389,7 @@ impl App {
         preamble: Vec<caudra_providers::Message>,
         started_by: StartedBy,
     ) -> Vec<Action> {
-        if self.automatic_wakes_suppressed || self.status != Status::Idle {
+        if self.wakes_held() || self.status != Status::Idle {
             return Vec::new();
         }
         let mut input = self.continuation_input();

@@ -275,6 +275,22 @@ test("the rail marks what needs you, the pins, what finished unseen and what wor
   expect(open).toHaveBeenCalledWith(done)
 })
 
+test("the rail marks a session that works outside the listed rows, and not one that rests there", async () => {
+  const busy = listedIn("busy", 0)
+  const resting = listedIn("resting", 0)
+  const store = onlineStore()
+  store.setState({
+    listSessions: paged([LISTED]),
+    known: { [busy.id]: busy, [resting.id]: resting },
+    statuses: { [busy.id]: statusOf(busy.id, "working"), [resting.id]: statusOf(resting.id, "idle") },
+  })
+  const container = mountSidebar(store, false)
+  await settle()
+
+  const markers = [...container.querySelectorAll<HTMLElement>(`${SESSION_RAIL} ${RAIL_SESSION}`)]
+  expect(markers.map((marker) => [marker.dataset.sessionId, marker.dataset.attention])).toEqual([[busy.id, "working"]])
+})
+
 test("focusing a marker opens its card, and Escape closes it", async () => {
   const asks = listedIn("asks", 0)
   const store = onlineStore()

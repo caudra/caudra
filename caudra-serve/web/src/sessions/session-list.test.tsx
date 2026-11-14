@@ -33,6 +33,7 @@ import { useOrganized } from "@/sessions/use-organized"
 import { IN_TERMINAL, shellsLabel, STOPPING, subagentsLabel } from "@/status/session-status"
 import type { SessionStatus } from "@/events/stream"
 import { createAppStore, GROUP_KEY, SESSIONS_SETTLE_MS, StoreContext, type AppStore, type TokenStorage } from "@/store"
+import type { InstanceTarget } from "@/nodes/routing"
 import { hold, lift, tap, type At } from "@/test/touch"
 
 const HELD_PATH = heldPath()
@@ -62,6 +63,7 @@ const LOAD_TURNS = 50
 const MATCH_ROW = '[data-testid="match"]'
 const GROUP_LABEL = '[data-sidebar="group-label"]'
 const OTHER_NODE = nodeIdSchema.parse("o".repeat(43))
+const OTHER_INSTANCE = "tui-1"
 const MIDDLE = 1
 const MAIN_GROUP = "main"
 const MENU_ITEM = '[role="menuitem"]'
@@ -613,7 +615,7 @@ test("a page that holds none of the project's sessions still offers the next one
   expect(markup).not.toContain(NO_SESSIONS)
 })
 
-test("a session that waits on the user lists under any picked row, and one no list showed is asked for once", async () => {
+test("a session that waits on the user or works lists under any picked row, and one no list showed is asked for once", async () => {
   const { answer } = groupedUnderApp(1)
   let everywhere = NEWEST_FIRST
   const listSessions = mock(async (_cursor?: string) => onePage(everywhere))
@@ -622,7 +624,11 @@ test("a session that waits on the user lists under any picked row, and one no li
   store.getState().pickProject(APP_GROUP)
   await landed()
   store.setState({
-    statuses: { s3: statusOf("s3", { blocked: "permission" }), s1: statusOf("s1", "working") },
+    statuses: {
+      s3: statusOf("s3", { blocked: "permission" }),
+      s1: statusOf("s1", "working"),
+      s2: statusOf("s2", "idle"),
+    },
   })
 
   const container = mount(store, <SessionList />)
@@ -630,6 +636,7 @@ test("a session that waits on the user lists under any picked row, and one no li
   expect(sectionsOf(container)).toEqual([
     ["needs", ["s3"]],
     ["recent", ["g0"]],
+    ["working", ["s1"]],
   ])
   expect(listSessions).toHaveBeenCalledTimes(1)
 
@@ -641,6 +648,55 @@ test("a session that waits on the user lists under any picked row, and one no li
 
   expect(sectionsOf(container)[0]).toEqual(["needs", ["s3", "fresh"]])
   expect(listSessions).toHaveBeenCalledTimes(2)
+})
+
+test("a working session no list held yet is asked for again once the list changes", async () => {
+  const { answer } = groupedUnderApp(1)
+  let everywhere = NEWEST_FIRST
+  const listSessions = mock(async (_cursor?: string) => onePage(everywhere))
+  const { store } = sessionsStore(answer, listSessions)
+  store.getState().pickProject(APP_GROUP)
+  await landed()
+  store.setState({ statuses: { fresh: statusOf("fresh", "working") } })
+  const container = mount(store, <SessionList />)
+  await landed()
+
+  expect(sectionsOf(container)).toEqual([["recent", ["g0"]]])
+
+  everywhere = [listedIn("fresh", DOCS), ...NEWEST_FIRST]
+  await act(() => store.getState().refreshSessions())
+  await landed()
+
+  expect(sectionsOf(container)).toEqual([
+    ["recent", ["g0"]],
+    ["working", ["fresh"]],
+  ])
+  expect(listSessions).toHaveBeenCalledTimes(2)
+})
+
+test("a session a linked process holds is asked for from that process", async () => {
+  const listSessions = mock(async (_cursor?: string, _archived?: boolean, _target?: InstanceTarget) =>
+    onePage([])
+  )
+  const { store } = sessionsStore(heldAnswer, listSessions)
+  store.setState({
+    statuses: {
+      remote: { ...statusOf("remote", "working"), node: OTHER_NODE },
+      held: {
+        ...statusOf("held", "working"),
+        held_by: { node: OTHER_NODE, instance: OTHER_INSTANCE, kind: "tui", pid: HOLDER_PID },
+      },
+      local: statusOf("local", "working"),
+    },
+  })
+
+  await store.getState().learnSessions(["remote", "held", "local"])
+
+  expect(listSessions.mock.calls.map((call) => call[2])).toEqual([
+    { node: OTHER_NODE },
+    { node: OTHER_NODE, instance: OTHER_INSTANCE },
+    undefined,
+  ])
 })
 
 /** Answers every change to a session with where it lists now, and keeps
