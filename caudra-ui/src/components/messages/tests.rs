@@ -22,6 +22,7 @@ use caudra_agent::agent::subagent::STRUCTURED_OUTPUT_TOOL;
 use caudra_agent::code::CODE_LANGUAGE;
 use caudra_agent::code::output::{CodeCallStatus, CodeOutput};
 use caudra_agent::commits::repo::CommitSummary;
+use caudra_agent::native::{BUFFER_CLICK_ACTION, BufferHost, FromWire, WireBuffer};
 use caudra_agent::tools::native::plan;
 use caudra_agent::tools::{
     BATCH_TOOL_NAME, CODE_TOOL_NAME, FILE_APPLY_PATCH_TOOL_NAME, FILE_EDIT_TOOL_NAME,
@@ -51,6 +52,7 @@ use std::collections::HashSet;
 use std::iter;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 use test_case::test_case;
@@ -5610,6 +5612,54 @@ fn handle_click_on_running_tool_forwards_live_without_recording() {
     let area = Rect::new(0, 0, 80, 24);
     assert!(panel.handle_click(area.y, area));
     assert!(panel.lua_clicks.is_empty());
+}
+
+const HOST_BUFFER: u64 = 7;
+const PLUGIN_TOOL: &str = "plugin_tool";
+const CLICKED_LOCALLY: &str =
+    "a click on a buffer a remote tab copied must run in its host's Lua, never in the tab's";
+
+#[derive(Default)]
+struct HostClicks(Mutex<Vec<(u64, String)>>);
+
+impl BufferHost for HostClicks {
+    fn act(&self, buffer_id: u64, action: &str, _row: usize) {
+        self.0.lock().unwrap().push((buffer_id, action.to_owned()));
+    }
+}
+
+/// R-CSMALL (1), S3: a remote tab's click on its host plugin's live buffer asks the host.
+#[test]
+fn a_click_on_a_copied_live_buffer_runs_on_its_host() {
+    let (eh, probe) = caudra_lua::test_support::probed_event_handle();
+    let mut panel = MessagesPanel::new(UiConfig::default(), eh);
+    let copy = Arc::new(
+        SharedBuf::from_wire(WireBuffer {
+            buffer_id: HOST_BUFFER,
+            revision: 1,
+            lines: Vec::new(),
+            actions: vec![BUFFER_CLICK_ACTION.to_owned()],
+        })
+        .unwrap(),
+    );
+    let host = Arc::new(HostClicks::default());
+    copy.click()
+        .and_then(|click| click.downcast::<RemoteClick>().ok())
+        .unwrap()
+        .serve(Arc::clone(&host) as Arc<dyn BufferHost>);
+    panel.tool_start(start("t1", PLUGIN_TOOL));
+    panel.tool_snapshot("t1", rendered_snapshot(), None);
+    panel.register_live_buf("t1".into(), copy);
+    render(&mut panel, 80, 24);
+    let area = Rect::new(0, 0, 80, 24);
+
+    assert!(panel.handle_click(area.y, area), "{CLICKED_LOCALLY}");
+    assert_eq!(
+        *host.0.lock().unwrap(),
+        [(HOST_BUFFER, BUFFER_CLICK_ACTION.to_owned())],
+        "{CLICKED_LOCALLY}"
+    );
+    assert_eq!(probe.try_recv(), None, "{CLICKED_LOCALLY}");
 }
 
 /// A transcript restored without Lua keeps its rendered snapshot but no

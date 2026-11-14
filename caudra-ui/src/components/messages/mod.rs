@@ -77,6 +77,7 @@ use caudra_agent::code::output::{CodeCall, CodeOutput};
 use caudra_agent::commits::{self, CommitRef};
 use caudra_agent::decisions::{DecisionFeature, NoteOutcome};
 use caudra_agent::mentions::{self, Mention};
+use caudra_agent::native::RemoteClick;
 use caudra_agent::tools::{BATCH_TOOL_NAME, SHELL_TOOL_NAME, ToolEffect};
 use caudra_agent::{
     BatchToolEntry, BatchToolStatus, BufferSnapshot, CallStage, EventSender, InstructionBlock,
@@ -4478,6 +4479,16 @@ impl MessagesPanel {
             let tool_id = tool_id.to_owned();
             self.open_card(&tool_id);
             return true;
+        }
+
+        // A buffer copied from the host that runs the session clicks there, in the host's Lua.
+        if let Some(remote) = self
+            .live_bufs
+            .get(tool_id)
+            .and_then(|buf| buf.click())
+            .and_then(|click| click.downcast::<RemoteClick>().ok())
+        {
+            return remote.click(seg.source_line_at(rel, width).map_or(0, |l| seg.buf_row(l)));
         }
 
         if self.has_snapshot(tool_id) {
