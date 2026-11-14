@@ -12,13 +12,13 @@ use url::Url;
 
 use super::css;
 use super::recorder::CALL_FUNCTION_ON;
+use crate::fetch::FetchError;
 use crate::tabs::Browser;
 
 /// The largest response the proxy hands the copy.
 pub const MAX_RESOURCE_BYTES: usize = 32 * 1024 * 1024;
 /// URLs one capability numbers before it refuses more, so a page cannot grow its table forever.
 const MAX_RESOURCES: usize = 50_000;
-const READ_CHUNK: usize = 1 << 20;
 const BLOB_SCHEME: &str = "blob:";
 const OCTET_STREAM: &str = "application/octet-stream";
 const CSS_TYPE: &str = "text/css";
@@ -76,6 +76,15 @@ pub enum ResourceError {
     TooLarge,
     #[error("could not load the resource: {0}")]
     Failed(String),
+}
+
+impl From<FetchError> for ResourceError {
+    fn from(error: FetchError) -> Self {
+        match error {
+            FetchError::TooLarge => Self::TooLarge,
+            FetchError::Failed(why) => Self::Failed(why),
+        }
+    }
 }
 
 pub struct Resource {
@@ -212,10 +221,11 @@ impl Capability {
         let url = self.table.url(id).ok_or(ResourceError::Unknown)?;
         let (body, declared) = match url.starts_with(BLOB_SCHEME) {
             true => self.read_blob(&url).await?,
-            false => match self.cached(&url).await {
-                Some(found) => found,
-                None => self.load(&url).await?,
-            },
+            false => {
+                self.browser
+                    .fetch_as_tab(&self.tab, &url, MAX_RESOURCE_BYTES)
+                    .await?
+            }
         };
         if body.len() > MAX_RESOURCE_BYTES {
             return Err(ResourceError::TooLarge);
@@ -235,12 +245,6 @@ impl Capability {
         })
     }
 
-    fn tab_session(&self) -> Result<String, ResourceError> {
-        self.browser
-            .session_of(&self.tab)
-            .map_err(|error| ResourceError::Failed(error.to_string()))
-    }
-
     async fn call(
         &self,
         method: &str,
@@ -252,96 +256,6 @@ impl Capability {
             .call(method, params, Some(session))
             .await
             .map_err(|error| ResourceError::Failed(error.to_string()))
-    }
-
-    /// A response the tab already has, which keeps its cookies, `localhost` and auth for free.
-    async fn cached(&self, url: &str) -> Option<(Vec<u8>, Option<String>)> {
-        let loaded = self.browser.loaded(&self.tab, url)?;
-        let session = self.tab_session().ok()?;
-        let reply = self
-            .call(
-                "Network.getResponseBody",
-                json!({ "requestId": loaded.request }),
-                &session,
-            )
-            .await
-            .ok()?;
-        let body = reply["body"].as_str().unwrap_or_default();
-        let bytes = match reply["base64Encoded"].as_bool().unwrap_or(false) {
-            true => STANDARD.decode(body).ok()?,
-            false => body.as_bytes().to_vec(),
-        };
-        (!bytes.is_empty()).then_some((bytes, loaded.mime))
-    }
-
-    async fn load(&self, url: &str) -> Result<(Vec<u8>, Option<String>), ResourceError> {
-        let session = self.tab_session()?;
-        let reply = self
-            .call(
-                "Network.loadNetworkResource",
-                json!({ "frameId": self.tab, "url": url, "options": { "disableCache": false, "includeCredentials": true } }),
-                &session,
-            )
-            .await?;
-        let resource = &reply["resource"];
-        let status = resource["httpStatusCode"].as_u64();
-        if !resource["success"].as_bool().unwrap_or(false)
-            || status.is_some_and(|status| !(200..300).contains(&status))
-        {
-            let why = resource["netErrorName"]
-                .as_str()
-                .map(str::to_owned)
-                .or(status.map(|status| status.to_string()))
-                .unwrap_or_default();
-            return Err(ResourceError::Failed(why));
-        }
-        let declared = resource["headers"].as_object().and_then(|headers| {
-            headers
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-                .and_then(|(_, value)| value.as_str())
-                .map(str::to_owned)
-        });
-        let body = match resource["stream"].as_str() {
-            Some(stream) => self.read(stream, &session).await?,
-            None => Vec::new(),
-        };
-        Ok((body, declared))
-    }
-
-    async fn read(&self, stream: &str, session: &str) -> Result<Vec<u8>, ResourceError> {
-        let mut body = Vec::new();
-        let read = async {
-            loop {
-                let chunk = self
-                    .call(
-                        "IO.read",
-                        json!({ "handle": stream, "size": READ_CHUNK }),
-                        session,
-                    )
-                    .await?;
-                let data = chunk["data"].as_str().unwrap_or_default();
-                match chunk["base64Encoded"].as_bool().unwrap_or(false) {
-                    true => body.extend(
-                        STANDARD
-                            .decode(data)
-                            .map_err(|error| ResourceError::Failed(error.to_string()))?,
-                    ),
-                    false => body.extend_from_slice(data.as_bytes()),
-                }
-                if body.len() > MAX_RESOURCE_BYTES {
-                    return Err(ResourceError::TooLarge);
-                }
-                if chunk["eof"].as_bool().unwrap_or(true) {
-                    return Ok(());
-                }
-            }
-        }
-        .await;
-        self.browser
-            .cdp
-            .notify("IO.close", json!({ "handle": stream }), Some(session));
-        read.map(|()| body)
     }
 
     async fn read_blob(&self, url: &str) -> Result<(Vec<u8>, Option<String>), ResourceError> {

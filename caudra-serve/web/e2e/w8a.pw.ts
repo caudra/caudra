@@ -1,10 +1,10 @@
 import { test, expect } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 import { promisify } from "node:util"
 
-import { ERROR, INFO, LOG_BUTTON, SAVE_BUTTON, WARNING, addScreenshot, canvasClick, dragArea, grabFixture, openBrowserMenu, openBrowserTab, shot, showScreencast } from "./grab-page"
+import { ERROR, INFO, LOG_BUTTON, MAPPED_CREATED_LINE, MAPPED_LISTENER_LINE, MAPPED_SOURCE, SAVE_BUTTON, WARNING, addScreenshot, canvasClick, dragArea, grabFixture, openBrowserMenu, openBrowserTab, shot, showScreencast } from "./grab-page"
 import { CITE_FOLLOWUP, CITE_FOLLOWUP_REPLY, CITE_PROMPT, CITE_REPLY } from "./model"
 
 const exec = promisify(execFile)
@@ -68,7 +68,8 @@ test("browser grabs an element into the composer and shows the page console", as
       await expect(page.getByTestId("browser-dom-highlight")).toContainText("button#save.save")
       await shot(page, `${info.project.name}-w8a-dom-grabbing`)
       await copy.locator("#log").click({ modifiers: ["Shift"] })
-      await expect.poll(() => grabbed).toEqual(["#log"])
+      await copy.locator("#mapped").click({ modifiers: ["Shift"] })
+      await expect.poll(() => grabbed).toEqual(["#log", "#mapped"])
       await expect(grab).toHaveAttribute("aria-pressed", "true")
     }
     if (phone) await copy.locator("#save").tap()
@@ -172,6 +173,7 @@ test("browser grabs an element into the composer and shows the page console", as
     await expect(chips.filter({ hasText: "Selection:" })).toHaveCount(phone ? 0 : 1)
     await expect(chips.filter({ hasText: /#log/ }).first()).toHaveCount(phone ? 0 : 1)
     await expect(chips.filter({ hasText: /save/ }).first()).toContainText(app.url)
+    await expect(chips.filter({ hasText: `${basename(MAPPED_SOURCE)}:${MAPPED_CREATED_LINE} #mapped` })).toHaveCount(phone ? 0 : 1)
     await shot(page, `${info.project.name}-w8a-chips`)
     await input.fill(CITE_FOLLOWUP)
     await input.press("Enter")
@@ -181,6 +183,13 @@ test("browser grabs an element into the composer and shows the page console", as
     expect(elements.map((element) => element.uri)).toEqual(elements.map(() => app.url))
     const selector = elements.map((element) => element.text!.match(/^Selector: (.+)$/m)![1]).find((picked) => picked.includes("save"))!
     expect(resources.some((resource) => resource.text?.startsWith(SELECTED))).toBe(!phone)
+    const mapped = elements.find((element) => element.text!.includes("Selector: #mapped"))
+    if (phone) expect(mapped).toBeUndefined()
+    else {
+      expect(mapped!.text).toContain(`Created at: ${MAPPED_SOURCE}:${MAPPED_CREATED_LINE}`)
+      expect(mapped!.text).toContain(`click → ${MAPPED_SOURCE}:${MAPPED_LISTENER_LINE}`)
+      expect(mapped!.text).toContain(`Source lines ${MAPPED_SOURCE}:`)
+    }
     const sentSelector = JSON.stringify(selector).slice(1, -1)
     await expect
       .poll(async () =>

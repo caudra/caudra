@@ -20,6 +20,7 @@ use crate::BrowserError;
 use crate::cdp::{BROWSER_SESSION, Cdp, CdpError, Event};
 use crate::discover::Flavor;
 use crate::launch::Launched;
+use crate::origin::sources::{RECORD_STACKS, Sources};
 use crate::snapshot::Refs;
 use crate::wire::{
     ConsoleEntry, Dialog, Download, DownloadState, FileChooser, NetworkEntry, Owner, Picker,
@@ -95,6 +96,7 @@ pub(crate) struct Tab {
     /// Held by the capture under way: a clipped capture moves the tab's visual viewport for a
     /// moment, so two in flight spoil each other.
     captures: Arc<AsyncMutex<()>>,
+    pub sources: Sources,
 }
 
 pub(crate) struct Request {
@@ -523,6 +525,7 @@ impl Browser {
                 can_forward: false,
                 navigations: 0,
                 captures: Arc::default(),
+                sources: Sources::default(),
             });
             registry.active.get_or_insert_with(|| id.clone());
         }
@@ -562,6 +565,13 @@ impl Browser {
         ] {
             self.cdp.call(method, params, session).await?;
         }
+        let url = info["url"].as_str().unwrap_or_default();
+        if let Some(on) = self
+            .with_tab(&id, |tab| tab.sources.stacks_at(url))
+            .flatten()
+        {
+            self.record_stacks(&id, on).await;
+        }
         let _ = self
             .cdp
             .call("Runtime.runIfWaitingForDebugger", json!({}), session)
@@ -578,11 +588,13 @@ impl Browser {
         let mut tabs_changed = false;
         let mut fetch_favicon = None;
         let mut message = None;
+        let mut stacks = None;
         {
             let mut registry = locked(&self.registry);
             let Some(tab) = registry.tab_mut(id) else {
                 return;
             };
+            tab.sources.on_event(method, params);
             match method {
                 "Page.frameStartedLoading" | "Page.frameStoppedLoading"
                     if params["frameId"].as_str() == Some(id) =>
@@ -640,6 +652,10 @@ impl Browser {
                     ));
                 }
                 "Network.requestWillBeSent" => {
+                    stacks = tab
+                        .sources
+                        .stacks_for(params, id)
+                        .map(|on| (tab.session.clone(), on));
                     if tab.network.len() == RING {
                         tab.network.pop_front();
                     }
@@ -738,6 +754,20 @@ impl Browser {
             let id = id.to_owned();
             tokio::spawn(async move { browser.fetch_favicon(&id, navigation).await });
         }
+        // Sent at once rather than awaited, so it reaches the page before its scripts run.
+        if let Some((session, on)) = stacks {
+            self.cdp
+                .notify(RECORD_STACKS, json!({ "enable": on }), Some(&session));
+            if on {
+                let browser = Arc::clone(self);
+                let id = id.to_owned();
+                tokio::spawn(async move {
+                    if let Err(error) = browser.capture_sources(&id).await {
+                        tracing::debug!(%error, tab = id, "could not track the tab's sources");
+                    }
+                });
+            }
+        }
     }
 
     async fn refresh_history(&self, id: &str) {
@@ -835,13 +865,16 @@ impl Browser {
 
     pub async fn navigate(&self, id: &str, url: &str) -> Result<(), BrowserError> {
         let session = self.session_of(id)?;
+        let url = normalize_url(url);
+        if let Some(on) = self
+            .with_tab(id, |tab| tab.sources.stacks_at(&url))
+            .flatten()
+        {
+            self.record_stacks(id, on).await;
+        }
         let reply = self
             .cdp
-            .call(
-                "Page.navigate",
-                json!({ "url": normalize_url(url) }),
-                Some(&session),
-            )
+            .call("Page.navigate", json!({ "url": url }), Some(&session))
             .await?;
         match reply["errorText"].as_str() {
             Some(error) if !error.is_empty() => Err(BrowserError::Refused(format!(
