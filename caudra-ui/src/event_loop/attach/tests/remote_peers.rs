@@ -27,6 +27,7 @@ use smol::future;
 use tempfile::TempDir;
 
 use super::{Hosted, attach, with_loop};
+use crate::agent::FollowedPeer;
 use crate::app::mode::{Mode, PlanState};
 use crate::app::tests::rendered;
 use crate::app::{App, Msg};
@@ -53,6 +54,8 @@ const GROUP_PATTERN: &str = "ci.*";
 const WORK_TOPIC: &str = "ci.failures";
 const WORK_TEXT: &str = "the nightly build failed";
 const WORK_REQUEST: &str = "nightly-failure";
+/// Work published while the host's session holds what peers send, which it passes over.
+const SKIPPED_REQUEST: &str = "weekly-failure";
 /// How long a test waits for what the host and its link settle before it fails.
 const SETTLE_WITHIN: Duration = Duration::from_secs(30);
 const REMOTE: usize = 1;
@@ -65,6 +68,13 @@ const APPROVAL_UNRUN: &str = "a remote tab must approve a held message, which it
 const INBOUND_UNCHANGED: &str = "a remote tab must change its host's inbound policy";
 const SUBSCRIPTIONS_UNCHANGED: &str = "a remote tab must change its host's subscriptions";
 const GROUPS_UNCHANGED: &str = "a remote tab must join and leave a group on its host";
+const READS_DIVERGED: &str =
+    "a remote tab must read its host's registration as the host's tab does";
+/// How a read that answered something starts, and how one that answered an empty list ends.
+const READ_SOME: &str = "Ok(";
+const READ_NONE: &str = "[])";
+/// The most messages a test pages through at once.
+const PAGE: usize = 10;
 const NOTICE_NOT_ONCE: &str =
     "each remote tab must show each work notice once, and the host's own tab still take it";
 
@@ -208,12 +218,12 @@ impl Messaging {
             .unwrap();
     }
 
-    /// Publishes [`WORK_TEXT`] for [`GROUP`].
-    fn publish(&self) {
+    /// Publishes [`WORK_TEXT`] for [`GROUP`] as `request`.
+    fn publish(&self, request: &str) {
         let topic = PeerAudience::Topic {
             topic: WORK_TOPIC.into(),
         };
-        smol::block_on(self.sender.publish(topic, WORK_TEXT, WORK_REQUEST)).expect(UNPUBLISHED);
+        smol::block_on(self.sender.publish(topic, WORK_TEXT, request)).expect(UNPUBLISHED);
     }
 
     /// Whether the host's session asked its model about `text` since the last call.
@@ -446,7 +456,7 @@ fn taken_once(notices: &[String], taken: &[String]) -> usize {
 fn work_noticed(messaging: &Messaging) -> Vec<String> {
     let registration = messaging.registration();
     smol::block_on(registration.join_group(GROUP)).unwrap();
-    messaging.publish();
+    messaging.publish(WORK_REQUEST);
     let deadline = Instant::now() + SETTLE_WITHIN;
     let taken = loop {
         let changed = registration.notified();
@@ -523,6 +533,82 @@ fn two_remote_tabs_each_show_a_work_notice_once_beside_the_hosts_tab() {
             ];
             assert_eq!(shown, [taken.len(), taken.len()], "{NOTICE_NOT_ONCE}");
         });
+    });
+    messaging.stop();
+}
+
+/// What `peer` answers each read of its group work and of the live directory, as text.
+fn work_read(peer: &FollowedPeer) -> [String; 5] {
+    smol::block_on(async {
+        [
+            format!("{:?}", peer.consumer_groups().await),
+            format!("{:?}", peer.owned_work().await),
+            format!("{:?}", peer.skipped_work().await),
+            format!("{:?}", peer.list_named().await),
+            format!("{:?}", peer.list().await),
+        ]
+    })
+}
+
+/// What `peer` answers each read of its message history, as text, with whether it holds a
+/// channel to page through.
+fn history_read(peer: &FollowedPeer) -> ([String; 3], bool) {
+    smol::block_on(async {
+        let channels = peer.message_channels().await;
+        let first = channels
+            .as_ref()
+            .ok()
+            .and_then(|channels| channels.first())
+            .map(|summary| summary.channel.clone());
+        let page = match first.clone() {
+            Some(channel) => format!("{:?}", peer.channel_messages(channel, None, PAGE).await),
+            None => String::new(),
+        };
+        (
+            [
+                format!("{:?}", peer.history_version().await),
+                format!("{channels:?}"),
+                page,
+            ],
+            first.is_some(),
+        )
+    })
+}
+
+/// A remote tab reads its host's group work, live directory, and message history as the host's
+/// own tab reads them.
+#[test]
+fn a_remote_tab_reads_its_hosts_registration_as_the_hosts_tab_does() {
+    let messaging = Messaging::start(InboundPolicy::Accept);
+    messaging.create_group();
+
+    with_loop(Some(messaging.hosted.attacher()), None, |event_loop| {
+        attached(event_loop, &messaging);
+        let taken = work_noticed(&messaging);
+        messaging.publish(SKIPPED_REQUEST);
+        let live = FollowedPeer::Live(messaging.registration());
+        let mut copied = None;
+        let work_alike = drive_until(event_loop, |event_loop| {
+            copied = event_loop.sessions[REMOTE].handles.followed_peer();
+            copied
+                .as_ref()
+                .is_some_and(|copied| work_read(copied) == work_read(&live))
+        });
+        let work = work_read(&live);
+        let history_alike = drive_until(event_loop, |_| {
+            copied.as_ref().is_some_and(|copied| {
+                let read = history_read(copied);
+                read.1 && read == history_read(&live)
+            })
+        });
+
+        assert!(!taken.is_empty() && work_alike, "{READS_DIVERGED}");
+        assert!(history_alike, "{READS_DIVERGED}");
+        assert!(
+            work.iter()
+                .all(|read| read.starts_with(READ_SOME) && !read.ends_with(READ_NONE)),
+            "{READS_DIVERGED}: {work:?}"
+        );
     });
     messaging.stop();
 }
