@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+use super::buffer::BufferTap;
 use super::event::{WireEnvelope, WireEvent};
 use super::frame::{DecodedFrame, NativeDecoder, NativeError, WireFrame};
 use super::host::WireHostSections;
@@ -123,6 +124,7 @@ pub struct WireFrameRef {
 pub struct NativeEncoder {
     sections: Arc<dyn BoundarySections>,
     held: Mutex<HeldValues>,
+    buffers: Option<BufferTap>,
 }
 
 impl NativeEncoder {
@@ -130,6 +132,15 @@ impl NativeEncoder {
         Self {
             sections,
             held: Mutex::default(),
+            buffers: None,
+        }
+    }
+
+    /// This encoder, telling `buffers` of each live buffer it sends and each call that settles.
+    pub fn following(self, buffers: BufferTap) -> Self {
+        Self {
+            buffers: Some(buffers),
+            ..self
         }
     }
 
@@ -148,6 +159,9 @@ impl NativeEncoder {
     /// take the frame over the cap.
     fn event_frame(&self, event: &SequencedEnvelope) -> serde_json::Result<Vec<u8>> {
         let mut frame = WireFrame::from(event);
+        if let Some(buffers) = &self.buffers {
+            buffers.tell(event, &frame);
+        }
         let inline = serde_json::to_vec(&frame)?;
         if inline.len() <= NATIVE_FRAME_BYTES {
             return Ok(inline);

@@ -3943,6 +3943,16 @@ impl SharedBuf {
         self.notify_change();
     }
 
+    /// Appends `lines` as one change.
+    pub fn extend(&self, lines: impl IntoIterator<Item = SnapshotLine>) {
+        let mut guard = self.committed.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::make_mut(&mut guard.lines).extend(lines);
+        guard.revision += 1;
+        drop(guard);
+        self.dirty.store(true, Ordering::Release);
+        self.notify_change();
+    }
+
     pub fn set_lines(&self, lines: Vec<SnapshotLine>) {
         let mut guard = self.committed.lock().unwrap_or_else(|e| e.into_inner());
         guard.lines = Arc::new(lines);

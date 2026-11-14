@@ -105,7 +105,10 @@ mod tasks;
 mod unproject;
 
 pub use automations::{AutomationFeed, CopiedAutomations, WireAutomations, automation_section};
-pub use buffer::{BUFFER_CLICK_ACTION, BufferFeed, WireBuffer, WireBufferChange, WireBufferUpdate};
+pub use buffer::{
+    BUFFER_CLICK_ACTION, BufferFeed, BufferHost, BufferTap, LinkBuffers, RemoteClick, WireBuffer,
+    WireBufferChange, WireBufferUpdate,
+};
 pub use card::{
     WireAnswer, WireAnswerSheet, WireBatchProgress, WireBatchToolEntry, WireCodeCall,
     WireCodeOutput, WireCodeProgress, WireHostedResult, WireMcpOutput, WireToolAccounting,

@@ -62,6 +62,7 @@ mod tests {
     use strum::VariantNames;
 
     use super::super::automations::WireAutomations;
+    use super::super::buffer::{WireBufferChange, WireBufferUpdate};
     use super::super::directory::WireDirectory;
     use super::super::goal::WireGoalSections;
     use super::super::report::{WireTabReport, WireTabReportFrame};
@@ -112,6 +113,18 @@ mod tests {
     #[test]
     fn the_automations_read_back_as_frozen() {
         read_back::<WireAutomations>(FROZEN, "WireAutomations", |_| None);
+    }
+
+    #[test]
+    fn every_buffer_change_reads_back_as_frozen() {
+        let sampled = read_back::<WireBufferUpdate>(FROZEN, "WireBufferUpdate", |update| {
+            update["change"]
+                .as_object()?
+                .keys()
+                .next()
+                .map(String::as_str)
+        });
+        assert_every_variant("WireBufferChange", sampled, WireBufferChange::VARIANTS);
     }
 
     #[test]

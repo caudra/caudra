@@ -19,6 +19,7 @@ use serde_json::Value;
 use tracing::warn;
 
 use super::automations::CopiedAutomations;
+use super::buffer::{BufferHost, CopiedBuffers};
 use super::event::WireEvent;
 use super::frame::{NativeDecoder, NativeError};
 use super::goal::WireGoalSections;
@@ -115,6 +116,7 @@ pub struct SessionCopy {
     /// The host's sequence of the last frame taken, which the next one must follow.
     held: u64,
     decoder: NativeDecoder,
+    buffers: CopiedBuffers,
 }
 
 impl SessionCopy {
@@ -135,6 +137,7 @@ impl SessionCopy {
             tab: snapshot.tab.clone(),
             held: 0,
             decoder: NativeDecoder::default(),
+            buffers: CopiedBuffers::default(),
         };
         copy.install(snapshot, reader).await?;
         Ok(copy)
@@ -210,6 +213,7 @@ impl SessionCopy {
                     read_values(&mut envelope.event, reader).await?;
                     let envelope = Envelope::from_wire(envelope)?;
                     self.follow_runtimes(&envelope.event);
+                    self.buffers.follow(&envelope.event);
                     let _ = self.events.publish(envelope);
                 }
                 self.held = sequence;
@@ -286,6 +290,18 @@ impl SessionCopy {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(TakenReopened { view, transcripts });
         Ok(())
+    }
+
+    /// Sends the actions of the live buffers the copy takes from now on to `host`.
+    pub fn serve_buffers(&mut self, host: Arc<dyn BufferHost>) {
+        self.buffers.serve(host);
+    }
+
+    /// Takes a change the host's link sent of a live buffer the copy took, reading a frame sent
+    /// by reference first.
+    pub async fn buffer(&self, frame: &[u8], reader: &dyn HeldReader) -> Result<(), NativeError> {
+        self.buffers
+            .apply(serde_json::from_value(resolve(frame, reader).await?)?)
     }
 
     /// Takes the host's tasks and shell commands as its link sent them since they last changed,
