@@ -50,12 +50,13 @@ export function WithOpenEditors({ children }: { children: ReactNode }) {
 /** Every file, diff and merge tab, by pane in tab order, VS Code style. */
 function OpenEditors({ open, toggle }: { open: boolean; toggle: () => void }) {
   const center = useApp(state => state.center)
+  const untitled = useApp(state => state.untitled)
   const shown = activeTab(center)
   const close = useCloseTabs()
   const listings = useMemo<Listing[]>(() => groupOrder(center.root).map(group => ({ group, ids: center.groups[group]?.tabs.filter(id => isEditor(center.tabs[id])) ?? [] })), [center])
   const ids = listings.flatMap(listing => listing.ids)
   const editors = ids.map(id => center.tabs[id]).filter(isEditor)
-  const edited = useHosted(() => editors.filter(unsaved).length)
+  const edited = useHosted(() => editors.filter(tab => unsaved(tab, untitled)).length)
   const toSave = useHosted(() => new Set(editors.map(savable).filter(key => key !== null)).size)
   const list = useRef<HTMLDivElement>(null)
   const [active, setActive] = useState<TabId | null>(null)
@@ -69,7 +70,7 @@ function OpenEditors({ open, toggle }: { open: boolean; toggle: () => void }) {
       void hostedWorkbench(worktreeKey(tab))!.workbench.save(tab.path)
     }
   }
-  const closeSaved = () => close(ids.filter(id => !isPinned(center, id) && !unsaved(center.tabs[id]!) && !closeWaits(center.tabs[id]!)))
+  const closeSaved = () => close(ids.filter(id => !isPinned(center, id) && !unsaved(center.tabs[id]!, untitled) && !closeWaits(center.tabs[id]!)))
   const focusRow = (index: number) => {
     const target = ids[Math.max(0, Math.min(ids.length - 1, index))]
     if (target === undefined) return

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { dispatchKey, EDITOR_KEYS, editorContext, keyContext, matchesKey, shellContext, type KeyContext } from "@/lib/keybindings"
+import { altNewContext, dispatchKey, EDITOR_KEYS, editorContext, keyContext, matchesKey, shellContext, type KeyContext } from "@/lib/keybindings"
 
 const SHELL: KeyContext = { typing: false, editor: false, terminal: false, dialog: false, online: true }
 
@@ -68,4 +68,15 @@ test("a matching enabled action prevents the browser default, a reservation does
   dispatchKey(handled, [{ ...binding, run: () => { calls++ } }], SHELL, false)
   dispatchKey(reserved, [binding], SHELL, false)
   expect([calls, handled.defaultPrevented, reserved.defaultPrevented]).toEqual([1, true, false])
+})
+
+test.each([
+  ["page", {}, false, true],
+  ["text field", { typing: true }, false, true],
+  ["text field on a mac", { typing: true }, true, false],
+  ["page on a mac", {}, true, true],
+  ["terminal", { terminal: true }, false, false],
+  ["dialog", { dialog: true }, false, false],
+] as const)("whether Alt+N opens the New picker in a %s", (_, context, mac, opens) => {
+  expect(altNewContext({ ...SHELL, ...context }, mac)).toBe(opens)
 })

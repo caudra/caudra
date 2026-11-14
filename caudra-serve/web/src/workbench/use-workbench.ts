@@ -79,9 +79,10 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
     setDocuments(next)
   }
 
-  const save = useCallback(async (path: string, overwrite = false) => {
+  /** Writes the draft of `path`, and answers whether it did. */
+  const save = useCallback(async (path: string, overwrite = false): Promise<boolean> => {
     const document = docs.current[path]
-    if (!document || document.saving || document.snapshot?.kind !== "text") return
+    if (!document || document.saving || document.snapshot?.kind !== "text") return false
     const contents = document.draft
     update(path, current => ({ ...current, saving: true, error: null }))
     try {
@@ -94,8 +95,10 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
       const result = await client.write(path, contents, hash, includeIgnored)
       update(path, current => savedDocument(current, contents, result.hash))
       void read(path)
+      return true
     } catch (error) {
       update(path, current => saveFailure(current, error))
+      return false
     }
   }, [client, includeIgnored, read, update])
 

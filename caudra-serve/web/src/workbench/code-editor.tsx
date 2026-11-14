@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react"
+import { useEffect, useRef, useState } from "react"
 import { Compartment, EditorState } from "@codemirror/state"
 import { EditorView, drawSelection, highlightActiveLine, lineNumbers } from "@codemirror/view"
 import { defaultHighlightStyle, syntaxHighlighting } from "@codemirror/language"
@@ -12,7 +12,8 @@ import { compareConflict, conflictMarkers } from "./conflict-markers"
 import { editing, reading } from "./editing"
 import { find } from "./find"
 import { folding } from "./fold"
-import { language } from "./language"
+import { editorLanguage } from "./language"
+import { PLAIN_TEXT } from "./language-names"
 import { minimap } from "./minimap"
 import { minimapHighlight } from "./minimap-frame"
 import { useMinimap } from "./minimap-setting"
@@ -25,8 +26,10 @@ const minimapSlot = new Compartment()
 const compareSlot = new Compartment()
 
 /** `reveal` scrolls to `line` again whenever it changes, and `find` opens the find panel. Without
- * `onChange` the text is read-only. With `compare`, each conflict block offers to open the merge editor at it. */
-type Props = { path: string; value: string; line: number; column?: number; reveal: number; find?: number; onChange?: (value: string) => void; save?: () => void; compare?: (index: number) => void; changes?: FileChanges }
+ * `onChange` the text is read-only. With `compare`, each conflict block offers to open the merge editor at it.
+ * `language` names the syntax to show over the one `path` suggests, and `onLanguage` hears the name of the one shown.
+ * `autoFocus` takes the keyboard on mount. */
+type Props = { path: string; language?: string; onLanguage?: (name: string) => void; autoFocus?: boolean; value: string; line: number; column?: number; reveal: number; find?: number; onChange?: (value: string) => void; save?: () => void; compare?: (index: number) => void; changes?: FileChanges }
 
 export const editorTheme = EditorView.theme({
   "&": { height: "100%", backgroundColor: "var(--background)", color: "var(--foreground)" },
@@ -55,13 +58,13 @@ export function followTheme(view: EditorView, slot: Compartment): () => void {
 export default function CodeEditor(props: Props) {
   const host = useRef<HTMLDivElement>(null)
   const view = useRef<EditorView | null>(null)
+  const [syntax] = useState(() => new Compartment())
   const current = useRef(props)
   current.current = props
   const [showMinimap] = useMinimap()
   const [wrap] = useWordWrap()
   useEffect(() => {
     if (!host.current) return
-    const syntax = new Compartment()
     const highlight = new Compartment()
     const editor = new EditorView({ parent: host.current, state: EditorState.create({
       doc: current.current.value,
@@ -76,16 +79,26 @@ export default function CodeEditor(props: Props) {
       ],
     }) })
     view.current = editor
+    if (current.current.autoFocus) editor.focus()
     const unwatch = watchEditorSelection(host.current, () => {
       const { from, to, empty } = editor.state.selection.main
       const { doc } = editor.state
       return empty ? null : { text: editor.state.sliceDoc(from, to), from: doc.lineAt(from).number, to: doc.lineAt(Math.max(from, to - 1)).number }
     })
     const unfollow = followTheme(editor, highlight)
-    let disposed = false
-    void language(props.path).then(extension => { if (!disposed) editor.dispatch({ effects: syntax.reconfigure(extension ?? []) }) })
-    return () => { disposed = true; unwatch(); unfollow(); view.current = null; editor.destroy() }
+    return () => { unwatch(); unfollow(); view.current = null; editor.destroy() }
   }, [props.path])
+  useEffect(() => {
+    const editor = view.current
+    let disposed = false
+    void editorLanguage(props.language, props.path).then(async description => {
+      const extension = description && await description.load()
+      if (disposed) return
+      editor?.dispatch({ effects: syntax.reconfigure(extension ?? []) })
+      current.current.onLanguage?.(description?.name ?? PLAIN_TEXT)
+    })
+    return () => { disposed = true }
+  }, [props.language, props.path])
   useEffect(() => {
     view.current?.dispatch({ effects: minimapSlot.reconfigure(showMinimap ? minimap : []) })
   }, [showMinimap, props.path])

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { language } from "@/workbench/language"
+import { detect, extensionFor, language, named } from "@/workbench/language"
 
 test.each([
   ["Cargo.toml", "toml"],
@@ -18,4 +18,46 @@ test.each([
   ["file.unknownextension", null],
 ])("%p loads the %p syntax", async (path, name) => {
   expect((await language(path))?.language.name ?? null).toBe(name)
+})
+
+test.each([
+  ["#!/bin/bash\necho hi", "Shell"],
+  ["#!/usr/bin/env python3\nprint(1)", "Python"],
+  ["#!/usr/bin/env -S deno run\nconsole.log(1)", "TypeScript"],
+  ["#!/usr/bin/env unknown-tool\nrun", null],
+  ["// -*- mode: rust -*-\nfn main() {}", "rust"],
+  ["x = 1\n# vim: set ft=python:", "python"],
+  ["<?php echo 1;", "PHP"],
+  ['<?xml version="1.0"?>\n<a/>', "XML"],
+  ["<!-- page -->\n<!DOCTYPE html>\n<p>", "HTML"],
+  ["<html lang=en>", "HTML"],
+  ["---\ntitle: Notes\n---\n# Notes", "Markdown"],
+  ["---\nname: build\non: push\n", "YAML"],
+  ["# Notes\n\nSome text", "Markdown"],
+  ['{"a": [1, 2]}', "JSON"],
+  ['{"a": ', null],
+  ["#include <stdio.h>", null],
+  ["just some words", null],
+  ["", null],
+])("%p reads as %p", (content, name) => {
+  expect(detect(content)).toBe(name)
+})
+
+test("every name detection gives away is a language the editor knows", async () => {
+  for (const name of ["Shell", "Python", "TypeScript", "JavaScript", "Ruby", "Perl", "PHP", "Lua", "XML", "HTML", "YAML", "Markdown", "JSON", "rust"]) {
+    expect(await named(name)).not.toBeNull()
+  }
+})
+
+test.each([
+  ["Python", "py"],
+  ["LaTeX", "tex"],
+  ["Rust", "rs"],
+  ["Markdown", "md"],
+  ["R", "r"],
+  ["Plain text", "txt"],
+  ["Dockerfile", "txt"],
+  [undefined, "txt"],
+])("a new %p file takes .%s", async (name, extension) => {
+  expect(await extensionFor(name)).toBe(extension)
 })
