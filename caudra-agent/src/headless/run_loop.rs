@@ -5770,6 +5770,7 @@ mod tests {
             assert_eq!(tasks.active_count(), 0);
             assert!(!tasks.has_pending());
             handle.cancel_tx.send(()).unwrap();
+            loop_rested(&handle).await;
             handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             assert_eq!(session.provider.user_prompts(), vec![PROMPT, SECOND_PROMPT]);
