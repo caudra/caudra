@@ -459,6 +459,7 @@ impl SessionStore {
         created: bool,
         lease: Arc<SessionLease>,
     ) -> Self {
+        let started = Instant::now();
         session.meta.activity = Some(crate::recover_session_activity(&session));
         let database = SessionDatabase::open(&dir)
             .map_err(|error| warn!(%error, "session database unavailable"))
@@ -473,8 +474,11 @@ impl SessionStore {
                 warn!(%error, "failed to resolve active history for subagent restoration");
                 Vec::new()
             });
+        let reachability_started = Instant::now();
         let tasks = ReachableTasks::of(&active_history, &session);
-        let subagent_messages = tasks
+        let reachability_ms = reachability_started.elapsed().as_millis() as u64;
+        let restore_started = Instant::now();
+        let subagent_messages: HashMap<_, _> = tasks
             .histories(&session)
             .filter_map(
                 |(task_id, items)| match History::restored(items.as_ref().clone()) {
@@ -486,6 +490,15 @@ impl SessionStore {
                 },
             )
             .collect();
+        info!(
+            session_id = %session.id,
+            reachable_ids = tasks.ids.len(),
+            subagent_streams = subagent_messages.len(),
+            reachability_ms,
+            subagent_restore_ms = restore_started.elapsed().as_millis() as u64,
+            total_ms = started.elapsed().as_millis() as u64,
+            "session store restored"
+        );
         let specs = session
             .subagent_task_specs()
             .iter()
