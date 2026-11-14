@@ -1859,6 +1859,8 @@ mod tests {
     use caudra_agent::session::{
         SessionEvent, SessionReadResources, SessionSnapshot, SessionStateChange,
     };
+    #[cfg(unix)]
+    use caudra_agent::tools::native::plan::PlanTarget;
     use caudra_agent::worktree::{
         CLOSING_WITHIN, Changes, RemoveRequest, Request as WorktreeRequest,
     };
@@ -5141,6 +5143,37 @@ mod tests {
             runtime.app.status_bar.flash_text()
         );
         runtime.handles.cancel();
+    }
+
+    /// R-6PLANHOST: a joined tab plans in the plan file its host's session plans in without
+    /// naming it, so a link whose policy keeps it from running shell commands, and so from
+    /// naming a plan file, still queues the tab's prompts in plan mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_capped_link_queues_a_joined_tabs_prompt_in_its_hosts_plan() {
+        const NOT_IN_HOST_PLAN: &str = "the joined tab must plan in its host's plan file";
+        let (mut runtime, ctx, host) = joined_paused_runtime(true);
+        runtime.app.state.mode = Mode::Build;
+        runtime.app.state.applied_mode = Mode::Build;
+        runtime.app.state.plan = PlanState::None;
+
+        runtime.app.select_mode(Mode::Plan);
+        runtime.commit_selection();
+        let deadline = Instant::now() + REPLY_DEADLINE;
+        while !matches!(runtime.app.state.plan.target(), Some(PlanTarget::Local(_))) {
+            assert!(Instant::now() < deadline, "{NOT_IN_HOST_PLAN}");
+            smol::block_on(runtime.app.land_answers());
+            thread::yield_now();
+        }
+        let input = runtime
+            .app
+            .build_agent_input(&queued_message(REMOTE_PROMPT));
+        let queued = submit_prepared(&mut runtime, &ctx, input, PromptAdmission::Queue);
+
+        assert!(queued.is_ok(), "{queued:?}");
+        assert_eq!(queued_messages(&runtime).len(), 1);
+        runtime.handles.cancel();
+        drop(host);
     }
 
     /// R-6TAKEOVER: a take-over moves a session that runs here to the server that asked. A
