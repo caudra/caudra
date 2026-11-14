@@ -21,7 +21,7 @@ pub(crate) const DEFAULT_SCOPES: [&str; 4] = ["sessions", "workbench", "terminal
 /// The scope that lets a node's TUI open sessions through the hub. Pairing
 /// never grants it.
 pub(crate) const TUI_GRANT: &str = "tui";
-const DEFAULT_LABEL: &str = "Linked node";
+pub(super) const DEFAULT_LABEL: &str = "Linked node";
 
 /// One paired node. Its credential is the digest of the keys it proves at
 /// every handshake, never a bearer token.

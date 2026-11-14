@@ -16,7 +16,7 @@ use caudra_agent::headless::SessionShares;
 use caudra_agent::native::{
     AutomationFeed, BoundarySections, GoalReads, GoalWatch, HostReads, NativeEncoder, Project,
     TabReports, TabSections, TaskWatch, WireHostSections, WireTabReportFrame, WireTabSections,
-    WireTranscriptRef, WireValueRef, task_change,
+    WireTranscriptRef, WireValueRef, read_frame, task_change, write_frame,
 };
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::restart::RestoredInterruption;
@@ -28,11 +28,10 @@ use caudra_agent::workflow::WorkflowHandle;
 use caudra_providers::Message;
 use caudra_storage::id::CaudraId;
 use flume::Receiver;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use smol::future;
-use smol::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use smol::io::{AsyncRead, AsyncWrite};
 #[cfg(test)]
 use strum::VariantNames;
 
@@ -46,9 +45,6 @@ use crate::policy::PolicySource;
 /// How many encoded bytes of a session's events a link may hold unwritten before the session
 /// cuts it, and the link resubscribes from a fresh snapshot.
 const LINK_EVENT_BUDGET: usize = 4 * 1024 * 1024;
-/// The largest frame either end of a native channel takes.
-pub const NATIVE_CHANNEL_FRAME_BYTES: usize = 32 * 1024 * 1024;
-const FRAME_TOO_LARGE: &str = "a native channel frame is over its size limit";
 pub(crate) const COPY_NOT_SERVED: &str =
     "a copy of a session another host runs is served by that host";
 /// The first run a tab numbers: one that takes a session up starts counting past its current
@@ -85,40 +81,6 @@ pub enum WireChannelFrame {
     /// The session's main transcript each time it changed since the link last named it, ahead
     /// of the event it changed with, which the client reads through [`WireRead::Transcript`].
     Transcript(WireTranscriptRef),
-}
-
-/// Writes `frame` as its JSON's length, then its JSON.
-pub async fn write_frame(
-    output: &mut (impl AsyncWrite + Unpin),
-    frame: &impl Serialize,
-) -> io::Result<()> {
-    let json = serde_json::to_vec(frame)?;
-    let length = u32::try_from(json.len())
-        .ok()
-        .filter(|_| json.len() <= NATIVE_CHANNEL_FRAME_BYTES)
-        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, FRAME_TOO_LARGE))?;
-    output.write_all(&length.to_be_bytes()).await?;
-    output.write_all(&json).await?;
-    output.flush().await
-}
-
-/// Reads one frame [`write_frame`] wrote: `None` once the channel ended between frames, and
-/// an error for a frame over the limit or one that is not a `T`, as an unknown variant is.
-pub async fn read_frame<T: DeserializeOwned>(
-    input: &mut (impl AsyncRead + Unpin),
-) -> io::Result<Option<T>> {
-    let mut length = [0; size_of::<u32>()];
-    match input.read_exact(&mut length).await {
-        Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(None),
-        read => read?,
-    }
-    let length = usize::try_from(u32::from_be_bytes(length))
-        .ok()
-        .filter(|length| *length <= NATIVE_CHANNEL_FRAME_BYTES)
-        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, FRAME_TOO_LARGE))?;
-    let mut json = vec![0; length];
-    input.read_exact(&mut json).await?;
-    Ok(Some(serde_json::from_slice(&json)?))
 }
 
 /// The controllers a host's hubs name, each with one id and one record of its operations
@@ -664,7 +626,9 @@ mod tests {
     use serde_json::json;
     use test_case::test_case;
 
-    use super::{NATIVE_CHANNEL_FRAME_BYTES, WireChannelFrame, read_frame, write_frame};
+    use caudra_agent::native::NATIVE_CHANNEL_FRAME_BYTES;
+
+    use super::{WireChannelFrame, read_frame, write_frame};
     use crate::native::WireRequest;
 
     const UNKNOWN: &str = "teleport";

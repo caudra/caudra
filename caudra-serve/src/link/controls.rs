@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use caudra_agent::native::WireDirectory;
 use caudra_link::{Channel, CloseCode, Link, LinkError};
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
@@ -10,6 +12,7 @@ use tokio::task::JoinHandle;
 
 use super::channels::open_native;
 use super::dial::{Dialer, Hub, HubEnd};
+use super::directory::{merge, read_directory};
 use super::headless::{NodeError, chosen, hub_lines, pair_pin};
 use super::policy::PolicySnapshot;
 use super::registry::node_id;
@@ -258,6 +261,48 @@ impl LinkedControl {
         });
         async move {
             opening
+                .await
+                .unwrap_or(Err(LinkError::Closed(CloseCode::LinkLost)))
+        }
+    }
+
+    /// Every session this process may attach to through the hubs it has a link open to now,
+    /// by node, each hub asked once as controller `controller`. A node more than one hub lists
+    /// is listed once, as the first named it, and a hub that names no node itself is named as
+    /// this process paired with it. Runs on the links' runtime, so any executor may await it.
+    /// Fails with the last hub's refusal when none answered, or [`CloseCode::LinkLost`] while
+    /// no link is open.
+    pub fn attachable(
+        &self,
+        controller: String,
+    ) -> impl Future<Output = Result<WireDirectory, LinkError>> + Send + 'static {
+        let links = self.dialer.activity.links().clone();
+        let labels: HashMap<String, String> = self
+            .dialer
+            .activity
+            .statuses
+            .borrow()
+            .iter()
+            .map(|hub| (hub.id.clone(), hub.label.clone()))
+            .collect();
+        let asking = self.runtime.spawn(async move {
+            let (mut listed, mut refusal) = (None, LinkError::Closed(CloseCode::LinkLost));
+            for (hub, link) in links {
+                match read_directory(&link, &controller).await {
+                    Ok(answer) => {
+                        let label = labels.get(&hub).map(String::as_str);
+                        merge(listed.get_or_insert_default(), answer, label);
+                    }
+                    Err(error) => {
+                        tracing::debug!(%hub, %error, "a hub did not list its attachable sessions");
+                        refusal = error;
+                    }
+                }
+            }
+            listed.ok_or(refusal)
+        });
+        async move {
+            asking
                 .await
                 .unwrap_or(Err(LinkError::Closed(CloseCode::LinkLost)))
         }

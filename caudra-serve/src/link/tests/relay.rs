@@ -63,10 +63,10 @@ type Held = (OpenHeader, Channel);
 /// A process linked to the hub over memory, which accepts every channel the
 /// hub opens to it, as a node that checks nothing would, and hands it to
 /// the test.
-struct Process {
-    link: Link,
-    key: String,
-    instance: Locator,
+pub(super) struct Process {
+    pub(super) link: Link,
+    pub(super) key: String,
+    pub(super) instance: Locator,
     held: UnboundedReceiver<Held>,
     driven: JoinHandle<caudra_link::Result<()>>,
     _state: Option<TempDir>,
@@ -74,7 +74,7 @@ struct Process {
 
 impl Process {
     /// Pairs a new node with `hub`, and links a process of it.
-    async fn link(hub: &Arc<LinkHub>) -> Self {
+    pub(super) async fn link(hub: &Arc<LinkHub>) -> Self {
         let state = private_dir();
         let root = state.path().canonicalize().unwrap();
         let identity = NodeIdentity::load_or_create(&root).unwrap();
@@ -140,14 +140,14 @@ impl Process {
     }
 
     /// Links a process of a node the hub granted `tui`.
-    async fn granted(hub: &Arc<LinkHub>) -> Self {
+    pub(super) async fn granted(hub: &Arc<LinkHub>) -> Self {
         let process = Self::link(hub).await;
         hub.grant_tui(&process.key, true).await.unwrap().unwrap();
         process
     }
 
     /// Announces `session` as held here, and waits until the hub heard it.
-    async fn announce(&self, hub: &LinkHub, session: CaudraId) {
+    pub(super) async fn announce(&self, hub: &LinkHub, session: CaudraId) {
         let announced = InventorySession {
             session: session.to_string(),
             title: String::new(),
@@ -200,7 +200,7 @@ impl Process {
     }
 
     /// Drops the transport as a crash or a network loss would.
-    fn lose(&self) {
+    pub(super) fn lose(&self) {
         self.driven.abort();
     }
 }

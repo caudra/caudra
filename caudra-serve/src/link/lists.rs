@@ -89,6 +89,11 @@ struct BrowserStatus {
 }
 
 impl Watched {
+    /// The `projects` event data the node's projects were last fetched as.
+    pub(super) fn projects(&self) -> Option<Arc<str>> {
+        self.lists.projects.clone()
+    }
+
     /// The node's session list may have changed, and its projects embed it.
     pub(super) fn sessions_moved(&mut self) {
         self.wanted.projects = true;

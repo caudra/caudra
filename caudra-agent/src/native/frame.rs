@@ -1,7 +1,12 @@
-//! The native wire's version and the rules a reader decodes a frame by.
+//! The native wire's version, how a channel carries each frame, and the rules a reader decodes
+//! a frame by.
 
+use std::io::{self, ErrorKind};
+
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use smol::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use strum::VariantNames;
 use thiserror::Error;
 
@@ -11,8 +16,11 @@ use crate::session::SequencedEnvelope;
 /// The one version both ends of a native channel must speak. A change to any
 /// wire type raises it.
 pub const NATIVE_PROTOCOL_VERSION: u32 = 1;
+/// The largest frame either end of a native channel takes.
+pub const NATIVE_CHANNEL_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 const EVENT_TAG: &str = "type";
+const FRAME_TOO_LARGE: &str = "a native channel frame is over its size limit";
 
 #[derive(Debug, Error)]
 pub enum NativeError {
@@ -36,6 +44,40 @@ pub fn check_version(theirs: Option<u32>) -> Result<(), NativeError> {
         Some(NATIVE_PROTOCOL_VERSION) => Ok(()),
         _ => Err(NativeError::VersionMismatch { theirs }),
     }
+}
+
+/// Writes `frame` as its JSON's length, four bytes big-endian, then its JSON.
+pub async fn write_frame(
+    output: &mut (impl AsyncWrite + Unpin),
+    frame: &impl Serialize,
+) -> io::Result<()> {
+    let json = serde_json::to_vec(frame)?;
+    let length = u32::try_from(json.len())
+        .ok()
+        .filter(|_| json.len() <= NATIVE_CHANNEL_FRAME_BYTES)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, FRAME_TOO_LARGE))?;
+    output.write_all(&length.to_be_bytes()).await?;
+    output.write_all(&json).await?;
+    output.flush().await
+}
+
+/// Reads one frame [`write_frame`] wrote: `None` once the channel ended between frames, and
+/// an error for a frame over the limit or one that is not a `T`, as an unknown variant is.
+pub async fn read_frame<T: DeserializeOwned>(
+    input: &mut (impl AsyncRead + Unpin),
+) -> io::Result<Option<T>> {
+    let mut length = [0; size_of::<u32>()];
+    match input.read_exact(&mut length).await {
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(None),
+        read => read?,
+    }
+    let length = usize::try_from(u32::from_be_bytes(length))
+        .ok()
+        .filter(|length| *length <= NATIVE_CHANNEL_FRAME_BYTES)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, FRAME_TOO_LARGE))?;
+    let mut json = vec![0; length];
+    input.read_exact(&mut json).await?;
+    Ok(Some(serde_json::from_slice(&json)?))
 }
 
 /// One event on the wire at its place in the session's stream: the `sequence` the session

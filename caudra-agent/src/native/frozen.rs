@@ -62,6 +62,7 @@ mod tests {
     use strum::VariantNames;
 
     use super::super::automations::WireAutomations;
+    use super::super::directory::WireDirectory;
     use super::super::goal::WireGoalSections;
     use super::super::report::{WireTabReport, WireTabReportFrame};
     use super::super::snapshot::WireBoundaryFrame;
@@ -111,6 +112,11 @@ mod tests {
     #[test]
     fn the_automations_read_back_as_frozen() {
         read_back::<WireAutomations>(FROZEN, "WireAutomations", |_| None);
+    }
+
+    #[test]
+    fn a_directory_reads_back_as_frozen() {
+        read_back::<WireDirectory>(FROZEN, "WireDirectory", |_| None);
     }
 
     #[test]

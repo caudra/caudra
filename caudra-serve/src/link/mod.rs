@@ -9,6 +9,7 @@ mod channels;
 mod command;
 mod controls;
 mod dial;
+mod directory;
 mod headless;
 mod linked;
 mod lists;
@@ -42,6 +43,7 @@ use caudra_link::{
     Acceptor, ChannelKind, CloseCode, Driver, HubAuthenticator, Invitation, Link, LinkError,
     LinkOptions, NodeIdentity, PublicIdentity, Session, WIRE_VERSION,
 };
+use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
 use caudra_terminal_host::status::{BlockKind, PaneState, PaneSubagent};
 use futures_util::FutureExt;
@@ -260,6 +262,9 @@ pub(crate) struct LinkHub {
     fetches: AtomicU64,
     /// The server's own host, which joins native channels to its sessions.
     own: OnceLock<NativeHost>,
+    /// Where the server's own sessions, and those of the processes sharing its state, are
+    /// saved.
+    store: StateDir,
     /// Starts the hub's end of each link on a clock that stands still.
     #[cfg(test)]
     still_clocks: AtomicBool,
@@ -295,6 +300,7 @@ impl LinkHub {
             seen_at_stop: Mutex::default(),
             fetches: AtomicU64::default(),
             own: OnceLock::new(),
+            store: StateDir::from_path(root),
             #[cfg(test)]
             still_clocks: AtomicBool::default(),
         })
@@ -389,7 +395,7 @@ impl LinkHub {
                 if self.attach(&id, kind, epoch, &negotiated.peer, &link).await {
                     tokio::select! {
                         () = self.listen(&id, &instance, &link) => {}
-                        () = self.open_channels(&id, kind, &link) => {}
+                        () = self.open_channels(&id, kind, &instance, &link) => {}
                     }
                 }
                 Some(instance)

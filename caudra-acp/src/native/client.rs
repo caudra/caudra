@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, Weak};
 use caudra_agent::native::{
     Asked, CopiedQueue, HeldReader, HostId, MirrorError, SessionCopy, StandIns, TabReportChannels,
     WireTabReport, WireTabReportFrame, WireTranscriptChunk, WireTranscriptRef, WireValueChunk,
-    WireValueRef,
+    WireValueRef, read_frame, write_frame,
 };
 use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::control::ControlError;
@@ -19,7 +19,7 @@ use flume::{Receiver, Sender};
 use smol::future;
 use smol::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
-use super::channel::{WireChannelFrame, read_frame, write_frame};
+use super::channel::WireChannelFrame;
 use super::proxy::{RemoteControl, queue_operation};
 use super::rpc::{
     OperationId, WireChunk, WireControlError, WireOperation, WireOutcome, WireQueueOutcome,

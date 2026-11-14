@@ -86,6 +86,7 @@ mod automations;
 mod buffer;
 mod card;
 mod client;
+mod directory;
 mod event;
 mod frame;
 #[cfg(debug_assertions)]
@@ -111,9 +112,11 @@ pub use card::{
     WireToolDone, WireToolOutput, WireToolOutputLimits, WireToolStart,
 };
 pub use client::{CopiedReads, CopiedReopened, HeldReader, SessionCopy, StandIns, TakenReopened};
+pub use directory::{WireDirectory, WireDirectoryNode, WireDirectorySession};
 pub use event::{WireEnvelope, WireEvent, WireQueueConsumedItem, WireSubagentInfo};
 pub use frame::{
-    DecodedFrame, NATIVE_PROTOCOL_VERSION, NativeDecoder, NativeError, WireFrame, check_version,
+    DecodedFrame, NATIVE_CHANNEL_FRAME_BYTES, NATIVE_PROTOCOL_VERSION, NativeDecoder, NativeError,
+    WireFrame, check_version, read_frame, write_frame,
 };
 pub use goal::{
     GoalReads, GoalWatch, WireAutopilotLimits, WireAutopilotState, WireGoalSections, WireGoalState,

@@ -15,10 +15,7 @@ mod tasks;
 
 #[cfg(test)]
 pub(crate) use channel::COPY_NOT_SERVED;
-pub use channel::{
-    LinkControllers, NATIVE_CHANNEL_FRAME_BYTES, NativeLink, WireChannelFrame, read_frame,
-    write_frame,
-};
+pub use channel::{LinkControllers, NativeLink, WireChannelFrame};
 pub use client::{OperationIds, attach};
 pub use host::{
     CHANGE_PRIVACY, CONTINUATION_ENDED, HOLD_TRANSITION, HostIntents, HostRpc, OperationRegistry,

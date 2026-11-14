@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use caudra_link::control::{Control, Message};
+use caudra_link::identity::Locator;
 use caudra_link::{ChannelKind, CloseCode, Link, LinkError, OpenHeader, Responder};
 use caudra_storage::id::CaudraId;
 use futures_lite::future;
@@ -44,9 +45,15 @@ impl LinkHub {
         }
     }
 
-    /// Serves each channel the process of node `id` opens on `link` until
-    /// the link ends. Every channel ends with it.
-    pub(super) async fn open_channels(self: &Arc<Self>, id: &str, kind: NodeKind, link: &HubLink) {
+    /// Serves each channel process `instance` of node `id` opens on `link`
+    /// until the link ends. Every channel ends with it.
+    pub(super) async fn open_channels(
+        self: &Arc<Self>,
+        id: &str,
+        kind: NodeKind,
+        instance: &Locator,
+        link: &HubLink,
+    ) {
         let mut channels = JoinSet::new();
         loop {
             let opened = tokio::select! {
@@ -59,6 +66,7 @@ impl LinkHub {
             channels.spawn(Arc::clone(self).open_channel(
                 id.to_owned(),
                 kind,
+                instance.clone(),
                 header,
                 responder,
                 link.link.control(),
@@ -70,6 +78,7 @@ impl LinkHub {
         self: Arc<Self>,
         id: String,
         kind: NodeKind,
+        instance: Locator,
         header: OpenHeader,
         responder: Responder,
         control: Control,
@@ -79,7 +88,10 @@ impl LinkHub {
             let _ = responder.refuse(CloseCode::PolicyDenied);
             return;
         }
-        let target = header.session.as_deref().and_then(native_target);
+        let Some(address) = header.session.as_deref() else {
+            return self.serve_directory(&id, &instance, responder).await;
+        };
+        let target = native_target(address);
         let own = self
             .own
             .get()

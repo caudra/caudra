@@ -10,7 +10,7 @@ use caudra_agent::automation::testing::BootHold;
 use caudra_agent::headless::TabRuntime;
 use caudra_agent::native::{
     BUFFER_CLICK_ACTION, NATIVE_FRAME_BYTES, WireAutomations, WireBoundaryFrame, WireEvent,
-    WireFrame, WireFrameRef, WireValueRef,
+    WireFrame, WireFrameRef, WireValueRef, read_frame, write_frame,
 };
 use caudra_agent::session::changes::{ChangeServiceFactory, ChangeStores};
 use caudra_agent::session::choice::ModelChoice;
@@ -45,7 +45,7 @@ use crate::locked;
 use crate::native::{
     BUFFER_ACTION_INTENT, HostLua, LinkControllers, NO_HOST_LUA, NativeLink, OperationId,
     Resolving, WireChannelFrame, WireChunk, WireControlError, WireOperation, WireOutcome,
-    WirePrompt, WireQuery, WireRead, WireRequest, WireResult, read_frame, write_frame,
+    WirePrompt, WireQuery, WireRead, WireRequest, WireResult,
 };
 use crate::owner::NativeAttachment;
 use crate::policy::{ABOVE_CAP, ConnectionPolicy, PolicySource, RemotePolicy};
