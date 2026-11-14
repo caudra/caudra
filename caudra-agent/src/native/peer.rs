@@ -522,12 +522,6 @@ impl PeerFeed {
         }
     }
 
-    /// The client holds nothing since the host's last snapshot, so the next frame carries the
-    /// state again.
-    pub fn snapshot_taken(&mut self) {
-        self.sent = None;
-    }
-
     /// The frame, when the registration changed since the link last sent it, or its work moved.
     pub fn frame(&mut self) -> Option<WirePeerFrame> {
         self.follow();

@@ -279,7 +279,6 @@ impl NativeLink {
                     watch.changed(goals.reads());
                     tasks.watch.forget();
                     automations.snapshot_taken();
-                    peer.snapshot_taken();
                     listings.sent = None;
                     transcripts.snapshot_taken();
                     buffers.snapshot_taken(snapshot.sequence);
