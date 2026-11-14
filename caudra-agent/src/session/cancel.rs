@@ -43,6 +43,9 @@ struct RunState {
     /// The id held for a run being picked, until it is armed or nothing is
     /// picked.
     reserved: Option<u64>,
+    /// The floor a client taking the session up asked for while `reserved` held an id below
+    /// it, which applies once that id goes unpicked.
+    unpicked_floor: Option<u64>,
     /// The last boundary opened.
     boundary: u64,
 }
@@ -86,6 +89,7 @@ impl RunCancels {
         state.issued = state.issued.max(self.issued_after(run_id));
         state.handed_out = state.handed_out.max(run_id);
         state.reserved = None;
+        state.unpicked_floor = None;
         drop(state);
         self.task_epoch.fetch_add(1, Ordering::AcqRel);
         ArmedRun {
@@ -135,9 +139,14 @@ impl RunCancels {
     }
 
     /// Lets go of the id [`Self::reserve_claim`] held when nothing was picked, so the next
-    /// boundary need not come after it.
+    /// boundary need not come after it, and retires the ids below the floor a client asked for
+    /// meanwhile.
     pub fn release_claim(&self) {
-        self.lock().reserved = None;
+        let mut state = self.lock();
+        state.reserved = None;
+        if let Some(floor) = state.unpicked_floor.take() {
+            self.retire(state, floor);
+        }
     }
 
     /// Cancels the run `target` names, or marks an issued one not started
@@ -258,8 +267,12 @@ impl RunCancels {
 
     /// [`Self::retire_below`] for a client taking the session up, which never retires a run the
     /// session already picked or started on its own, so a cancel naming that run still stops it.
+    /// An id held while the session picks is spared until that pick lets it go unused.
     pub fn retire_unstarted_below(&self, run_id: u64) {
-        let state = self.lock();
+        let mut state = self.lock();
+        if state.reserved.is_some_and(|reserved| reserved < run_id) {
+            state.unpicked_floor = state.unpicked_floor.max(Some(run_id));
+        }
         let started = state.current.or(state.reserved);
         let run_id = started.map_or(run_id, |started| started.min(run_id));
         self.retire(state, run_id);
@@ -634,6 +647,25 @@ mod tests {
         released.release_claim();
 
         assert_eq!(released.open_boundary(), cancels().open_boundary());
+    }
+
+    /// A client takes the session up while the session holds an id for a pick: the id stays
+    /// the run's if the pick starts one, and is retired with the ids below the client's
+    /// floor if nothing is picked.
+    #[test_case(true => RUN ; "a_picked_run_keeps_its_id")]
+    #[test_case(false => FAR_RUN ; "an_unpicked_id_is_retired")]
+    fn a_client_taking_the_session_up_mid_pick_numbers_on_from_its_floor(picked: bool) -> u64 {
+        let cancels = cancels();
+        cancels.reserve_claim(RUN, cancels.boundary());
+
+        cancels.retire_unstarted_below(FAR_RUN);
+        let running = picked.then(|| cancels.arm(RUN));
+        if !picked {
+            cancels.release_claim();
+        }
+
+        drop(running);
+        cancels.min_run_id()
     }
 
     #[test]
