@@ -5932,3 +5932,180 @@ fn mode_selection_preserves_owned_children_and_result_delivery() {
         fixture.close().await;
     }));
 }
+
+/// A tool's live buffer, as a shell's output, reaches the tab while the call runs, with the lines
+/// it gains after the call published it.
+mod live_buffer {
+    use std::borrow::Cow;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use caudra_agent::tools::registry::{
+        ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolExecResult, ToolInvocation,
+    };
+    use caudra_agent::tools::test_support::NamedMock;
+    use caudra_agent::tools::{
+        DescriptionContext, ToolContext, ToolEffect, ToolLive, ToolRegistry,
+    };
+    use caudra_agent::{AgentEvent, SharedBuf, SnapshotLine, ToolOutput};
+    use caudra_providers::{ContentBlock, StopReason};
+    use serde_json::{Value, json};
+
+    use super::{
+        Msg, PARENT, QueuedMessage, SubmitOutcome, bounded, comes_to_hold, enqueue, live_app_with,
+        response,
+    };
+
+    const STREAM_TOOL: &str = "stream";
+    const STREAM_CALL: &str = "stream-call";
+    const PRINTED: &str = "printed while the call runs";
+    const STREAMED: &str = "streamed";
+    const STREAMED_REPLY: &str = "Streamed.";
+    const NEVER_GREW: &str =
+        "a tab's live tool buffer shows what the call printed before the call settles";
+    const PRINTED_EARLY: &str = "the call prints only once the test tells it to";
+
+    /// A call that publishes its live buffer, prints into it once told to, and settles once
+    /// told to.
+    struct Streams {
+        print: flume::Receiver<()>,
+        settle: flume::Receiver<()>,
+    }
+
+    impl Tool for Streams {
+        fn name(&self) -> &str {
+            STREAM_TOOL
+        }
+
+        fn description(&self, _: &DescriptionContext) -> Cow<'_, str> {
+            STREAMED.into()
+        }
+
+        fn schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn parse(&self, _: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+            Ok(Box::new(Self {
+                print: self.print.clone(),
+                settle: self.settle.clone(),
+            }))
+        }
+    }
+
+    impl ToolInvocation for Streams {
+        fn start_header(&self, _root: &Path) -> HeaderFuture {
+            HeaderFuture::Ready(HeaderResult::plain(STREAMED.into()))
+        }
+
+        fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
+            Box::pin(async move {
+                let buffer = Arc::new(SharedBuf::new());
+                if let Some(sink) = &ctx.live_sink {
+                    sink.send(ToolLive::Buf(Arc::clone(&buffer))).unwrap();
+                }
+                let _ = self.print.recv_async().await;
+                buffer.append(SnapshotLine::plain(PRINTED.into()));
+                let _ = self.settle.recv_async().await;
+                ToolExecResult::from(Ok::<_, String>(ToolOutput::Plain(STREAMED.into())))
+            })
+        }
+    }
+
+    fn printed(buffer: &SharedBuf) -> bool {
+        buffer
+            .state()
+            .lines
+            .iter()
+            .any(|line| line.spans.iter().any(|span| span.text == PRINTED))
+    }
+
+    #[test]
+    fn a_tabs_live_tool_buffer_grows_before_the_call_settles() {
+        smol::block_on(bounded(async {
+            let (print, printing) = flume::bounded(1);
+            let (settle, settling) = flume::bounded(1);
+            let (mut app, handles, _history, requests, _tab) = live_app_with(
+                false,
+                |tab| {
+                    let registry = ToolRegistry::new();
+                    registry
+                        .register_audited(
+                            Arc::new(Streams {
+                                print: printing,
+                                settle: settling,
+                            }),
+                            NamedMock::source(),
+                            ToolEffect::ReadOnly,
+                        )
+                        .unwrap();
+                    tab.registry = Arc::new(registry);
+                },
+                |_| {},
+            );
+            let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
+                text: PARENT.into(),
+                images: Vec::new(),
+                mentions: Vec::new(),
+                commits: Vec::new(),
+                paste_ranges: Vec::new(),
+            }) else {
+                panic!("parent prompt was not admitted");
+            };
+            enqueue(&app, &handles, actions);
+            let call = ContentBlock::ToolUse {
+                id: STREAM_CALL.into(),
+                name: STREAM_TOOL.into(),
+                input: json!({}),
+                thought_signature: None,
+            };
+            let request = requests.recv_async().await.unwrap();
+            request
+                .reply
+                .send(response(call, StopReason::ToolUse))
+                .unwrap();
+            let shown = loop {
+                let envelope = handles.agent_rx.recv_async().await.unwrap();
+                let live = match &envelope.event {
+                    AgentEvent::LiveToolBuf { id, body } if id == STREAM_CALL => {
+                        Some(Arc::clone(body))
+                    }
+                    _ => None,
+                };
+                app.update(Msg::Agent(Box::new(envelope)));
+                if let Some(live) = live {
+                    break live;
+                }
+            };
+            let before = printed(&shown);
+            print.send(()).unwrap();
+            let grew = comes_to_hold(|| printed(&shown)).await;
+            settle.send(()).unwrap();
+            requests
+                .recv_async()
+                .await
+                .unwrap()
+                .reply
+                .send(response(
+                    ContentBlock::Text {
+                        text: STREAMED_REPLY.into(),
+                    },
+                    StopReason::EndTurn,
+                ))
+                .unwrap();
+            loop {
+                let envelope = handles.agent_rx.recv_async().await.unwrap();
+                let done = envelope.subagent.is_none()
+                    && matches!(envelope.event, AgentEvent::Done { .. });
+                app.update(Msg::Agent(Box::new(envelope)));
+                if done {
+                    break;
+                }
+            }
+            handles.cancel();
+
+            assert!(!before, "{PRINTED_EARLY}");
+            assert!(grew, "{NEVER_GREW}");
+        }));
+    }
+}
