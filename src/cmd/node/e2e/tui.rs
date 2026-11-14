@@ -26,6 +26,7 @@ use isahc::http::header::{AUTHORIZATION, ORIGIN, SEC_WEBSOCKET_PROTOCOL};
 use isahc::http::{Method, Request, StatusCode};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtyPair, PtySize, native_pty_system};
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use test_case::test_case;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -96,6 +97,7 @@ const NO_AUTO_LOCAL: &str = "auto_local = false";
 const AUTO_LOCAL: &str = "auto_local = true";
 const NOT_SERVING: &str = "the server never ran for the TUIs' state";
 const PICKER_TITLE: &str = "Attach a session";
+const ATTACH_ADDRESS: &str = "CAUDRA_TUI_LINK_TEST_ATTACH";
 
 fn mkdir(path: &Path) {
     DirBuilder::new()
@@ -126,6 +128,19 @@ impl Tui {
         cwd: &Path,
         wake: Sender<()>,
     ) -> Self {
+        Self::spawn_with(role, &[], pair, root, config, cwd, wake)
+    }
+
+    /// [`Self::spawn_as`], with `vars` set in the copy's environment.
+    fn spawn_with(
+        role: &str,
+        vars: &[(&str, &str)],
+        pair: PtyPair,
+        root: &Path,
+        config: &Path,
+        cwd: &Path,
+        wake: Sender<()>,
+    ) -> Self {
         let mut command = CommandBuilder::new(env::current_exe().unwrap());
         let name = thread::current().name().unwrap().to_owned();
         command.args(["--exact", &name, "--nocapture"]);
@@ -144,6 +159,9 @@ impl Tui {
         command.env(ROLE, role);
         command.env(TEST_EXE, env::current_exe().unwrap());
         command.env(TEST_NAME, name);
+        for (key, value) in vars {
+            command.env(key, value);
+        }
         command.cwd(cwd);
         let mut output = pair.master.try_clone_reader().unwrap();
         let input = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
@@ -1261,109 +1279,187 @@ fn a_tui_attaches_detaches_and_attaches_again_to_each_kind_of_host() {
     attached_twice(&mut attacher, &check, &on_embedded, EMBEDDED_PROMPT);
 }
 
-/// A TUI's bare `/attach` lists the session another TUI on the same machine runs, under the
-/// node that runs it, and choosing it opens that session's transcript in a remote tab.
-#[test]
-fn a_tui_finds_a_session_in_the_attach_picker_and_attaches_to_it() {
-    if let Ok(role) = env::var(ROLE) {
-        let mut args = match role.as_str() {
+/// A server, and a TUI on the same machine running a session the hub shows, for a third TUI
+/// to attach. Fields drop in order, so the TUIs stop before their provider and directory go.
+struct OneHost {
+    embedded: Tui,
+    _serve: Tui,
+    hub: Hub,
+    check: Check,
+    wake: Sender<()>,
+    pty: Option<PtyPair>,
+    attacher_config: PathBuf,
+    attacher_cwd: PathBuf,
+    _runtime: Runtime,
+    local: TempDir,
+}
+
+impl OneHost {
+    /// Plays the copy's `role`, attaching what [`ATTACH_ADDRESS`] names when it is set.
+    fn play(role: &str) {
+        let mut args = match role {
             SERVE_ROLE => vec!["caudra", "serve", "--port", "0"],
             _ => vec!["caudra", "--model", MODEL, "--no-plugins", "--no-commands"],
         };
         if role == EMBEDDED_ROLE {
             args.extend(["--prompt", EMBEDDED_PROMPT]);
         }
+        let address = env::var(ATTACH_ADDRESS).ok();
+        if let Some(address) = &address {
+            args.extend(["--attach", address]);
+        }
         let cli = Cli::try_parse_from(args).unwrap();
         cmd::dispatch(cli, Startup::load(), &mut HeldToExit::default()).unwrap();
-        return;
     }
-    let pty = native_pty_system();
-    let size = PtySize {
-        rows: 40,
-        cols: 140,
-        pixel_width: 0,
-        pixel_height: 0,
-    };
-    let Ok(mut ptys) = (0..3)
-        .map(|_| pty.openpty(size))
-        .collect::<Result<Vec<_>, _>>()
-    else {
-        eprintln!("{NO_PTY}");
-        return;
-    };
-    let runtime = Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
-    let local = private_dir();
-    for directory in ["home", "state", "data", "cache", "tmp"] {
-        mkdir(&local.path().join(directory));
-    }
-    let provider = fake_provider(&runtime);
-    let browser = local.path().join("browser");
-    let configured = |role| configure(local.path(), role, &browser, &provider, false, None);
-    let (serve_config, serve_cwd) = configured(SERVE_ROLE);
-    let (attacher_config, attacher_cwd) = configured(ATTACHER_ROLE);
-    let (embedded_config, embedded_cwd) = configured(EMBEDDED_ROLE);
-    link_locally(&attacher_config);
-    link_locally(&embedded_config);
-    let (wake, changed) = flume::bounded(1);
-    let check = Check {
-        until: Instant::now() + TEST_BUDGET,
-        wake: changed,
-    };
 
-    let serve = Tui::spawn_as(
-        SERVE_ROLE,
-        ptys.pop().unwrap(),
-        local.path(),
-        &serve_config,
-        &serve_cwd,
-        wake.clone(),
-    );
-    check.wait("the server ready", || {
-        serve.output().contains(READY_LINE).then_some(())
-    });
-    let local_state = StateDir::from_path(local.path().join("state").join(NAMESPACE));
-    let Claim::Running(running) = Instance::claim(&local_state, super::CLAIM_BUDGET).unwrap()
-    else {
-        panic!("{NOT_SERVING}");
+    /// `None` when PTYs are unavailable.
+    fn start() -> Option<Self> {
+        let pty = native_pty_system();
+        let size = PtySize {
+            rows: 40,
+            cols: 140,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let Ok(mut ptys) = (0..3)
+            .map(|_| pty.openpty(size))
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            eprintln!("{NO_PTY}");
+            return None;
+        };
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = private_dir();
+        for directory in ["home", "state", "data", "cache", "tmp"] {
+            mkdir(&local.path().join(directory));
+        }
+        let provider = fake_provider(&runtime);
+        let browser = local.path().join("browser");
+        let configured = |role| configure(local.path(), role, &browser, &provider, false, None);
+        let (serve_config, serve_cwd) = configured(SERVE_ROLE);
+        let (attacher_config, attacher_cwd) = configured(ATTACHER_ROLE);
+        let (embedded_config, embedded_cwd) = configured(EMBEDDED_ROLE);
+        link_locally(&attacher_config);
+        link_locally(&embedded_config);
+        let (wake, changed) = flume::bounded(1);
+        let check = Check {
+            until: Instant::now() + TEST_BUDGET,
+            wake: changed,
+        };
+
+        let serve = Tui::spawn_as(
+            SERVE_ROLE,
+            ptys.pop().unwrap(),
+            local.path(),
+            &serve_config,
+            &serve_cwd,
+            wake.clone(),
+        );
+        check.wait("the server ready", || {
+            serve.output().contains(READY_LINE).then_some(())
+        });
+        let local_state = StateDir::from_path(local.path().join("state").join(NAMESPACE));
+        let Claim::Running(running) = Instance::claim(&local_state, super::CLAIM_BUDGET).unwrap()
+        else {
+            panic!("{NOT_SERVING}");
+        };
+        let mut hub = Hub::signed_in(&running.login_url, None);
+        hub.http = HttpClient::builder()
+            .proxy(None)
+            .timeout(IO_BUDGET)
+            .build()
+            .unwrap();
+        let embedded = Tui::spawn_as(
+            EMBEDDED_ROLE,
+            ptys.pop().unwrap(),
+            local.path(),
+            &embedded_config,
+            &embedded_cwd,
+            wake.clone(),
+        );
+        check.wait("the host's reply", || {
+            embedded.output().contains(REPLY).then_some(())
+        });
+        check.wait("the host's session shown to the hub", || {
+            announced(&hub, embedded.pid()).then_some(())
+        });
+        Some(Self {
+            _runtime: runtime,
+            local,
+            _serve: serve,
+            embedded,
+            hub,
+            check,
+            wake,
+            pty: ptys.pop(),
+            attacher_config,
+            attacher_cwd,
+        })
+    }
+
+    /// The address of the embedded TUI's session, under the node the hub lists it by.
+    fn address(&self) -> String {
+        let node = self.check.wait("the embedded TUI's node", || {
+            self.hub
+                .json(Method::GET, super::NODES_PATH, None)
+                .as_array()?
+                .iter()
+                .find(|node| {
+                    node["instances"].as_array().is_some_and(|instances| {
+                        instances
+                            .iter()
+                            .any(|instance| instance["pid"] == self.embedded.pid())
+                    })
+                })?["id"]
+                .as_str()
+                .map(str::to_owned)
+        });
+        let state = StateDir::from_path(self.local.path().join("state").join(NAMESPACE));
+        let session = self.check.wait("the embedded TUI's session stored", || {
+            session_ids(&state)?.into_iter().next()
+        });
+        format!("{node}/{session}")
+    }
+
+    /// The attaching TUI, started with `vars` in its environment, once it linked.
+    fn attacher(&mut self, vars: &[(&str, &str)]) -> Tui {
+        let attacher = Tui::spawn_with(
+            ATTACHER_ROLE,
+            vars,
+            self.pty.take().unwrap(),
+            self.local.path(),
+            &self.attacher_config,
+            &self.attacher_cwd,
+            self.wake.clone(),
+        );
+        self.check.wait("the attaching TUI linked", || {
+            linked(&self.hub, attacher.pid()).then_some(())
+        });
+        attacher
+    }
+}
+
+/// A TUI's bare `/attach` lists the session another TUI on the same machine runs, under the
+/// node that runs it, and choosing it opens that session's transcript in a remote tab.
+#[test]
+fn a_tui_finds_a_session_in_the_attach_picker_and_attaches_to_it() {
+    if let Ok(role) = env::var(ROLE) {
+        return OneHost::play(&role);
+    }
+    let Some(mut host) = OneHost::start() else {
+        return;
     };
-    let mut hub = Hub::signed_in(&running.login_url, None);
-    hub.http = HttpClient::builder()
-        .proxy(None)
-        .timeout(IO_BUDGET)
-        .build()
-        .unwrap();
-    let embedded = Tui::spawn_as(
-        EMBEDDED_ROLE,
-        ptys.pop().unwrap(),
-        local.path(),
-        &embedded_config,
-        &embedded_cwd,
-        wake.clone(),
-    );
-    check.wait("the host's reply", || {
-        embedded.output().contains(REPLY).then_some(())
-    });
-    check.wait("the host's session shown to the hub", || {
-        announced(&hub, embedded.pid()).then_some(())
-    });
-    let mut attacher = Tui::spawn_as(
-        ATTACHER_ROLE,
-        ptys.pop().unwrap(),
-        local.path(),
-        &attacher_config,
-        &attacher_cwd,
-        wake,
-    );
-    check.wait("the attaching TUI linked and drawn", || {
-        (attacher.output().contains(MODEL) && linked(&hub, attacher.pid())).then_some(())
+    let mut attacher = host.attacher(&[]);
+    host.check.wait("the attaching TUI drawn", || {
+        attacher.output().contains(MODEL).then_some(())
     });
 
     attacher.command("/attach");
-    check.wait("the attach picker", || {
+    host.check.wait("the attach picker", || {
         PICKER_TITLE
             .split(' ')
             .all(|word| attacher.output().contains(word))
@@ -1371,8 +1467,31 @@ fn a_tui_finds_a_session_in_the_attach_picker_and_attaches_to_it() {
     });
     attacher.send(ENTER);
 
-    check.wait("the chosen session's transcript", || {
+    host.check.wait("the chosen session's transcript", || {
         shows_transcript(&attacher.output(), EMBEDDED_PROMPT).then_some(())
+    });
+}
+
+/// `caudra --attach` opens the session another TUI on the same machine runs in a remote tab
+/// as it starts, and `/detach` closes only that tab.
+#[test]
+fn a_tui_started_with_attach_opens_the_session_in_a_remote_tab() {
+    if let Ok(role) = env::var(ROLE) {
+        return OneHost::play(&role);
+    }
+    let Some(mut host) = OneHost::start() else {
+        return;
+    };
+    let address = host.address();
+
+    let mut attacher = host.attacher(&[(ATTACH_ADDRESS, &address)]);
+
+    host.check.wait("the attached session's transcript", || {
+        shows_transcript(&attacher.output(), EMBEDDED_PROMPT).then_some(())
+    });
+    attacher.command("/detach");
+    host.check.wait("the remote tab detached", || {
+        attacher.output().contains(DETACHED).then_some(())
     });
 }
 
