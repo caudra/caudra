@@ -2063,7 +2063,7 @@ fn a_tab_entering_plan_prompts_in_no_plan_its_session_cannot_read() {
 }
 
 /// Submits `text` to the tab's runtime as another controller does.
-async fn controller_prompt(app: &App, text: &str) -> QueueOutcome {
+pub(super) async fn controller_prompt(app: &App, text: &str) -> QueueOutcome {
     let (reply, answer) = ControlReply::channel();
     app.session_runtime
         .as_ref()

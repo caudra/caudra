@@ -8,7 +8,7 @@ use caudra_agent::autopilot::{ActionName, AutopilotDecision, AutopilotHandle, De
 use caudra_agent::context::ContextKey;
 use caudra_agent::permissions::PERMISSION_NOT_SAVED;
 use caudra_agent::prompt::profile::SystemPromptProfile;
-use caudra_agent::session::control::{AutopilotRequest, GoalAdmission, QueueRefusal};
+use caudra_agent::session::control::{AutopilotRequest, GoalAdmission, QueueOutcome, QueueRefusal};
 use caudra_agent::session::query::SessionQuery;
 use caudra_agent::{AgentConfig, McpConfigErrors, SettingsChange};
 use caudra_config::{AutopilotConfig, Feature, FeatureFlags};
@@ -18,6 +18,7 @@ use caudra_storage::sessions::PermissionMode;
 use smol::{LocalExecutor, Timer, future};
 use test_case::test_case;
 
+use super::background_runtime::controller_prompt;
 use super::*;
 use crate::agent::AgentHandles;
 use crate::components::audit_log::PanelTab;
@@ -73,6 +74,10 @@ const DECISIONS: u32 = 2;
 const SCREEN_WIDTH: u16 = 160;
 const SCREEN_ROWS: usize = 24;
 const STATUS_ROWS: usize = 2;
+const HELD_PROMPT: &str = "wait for the host";
+const HOST_UNHELD: &str = "the host's tab never held its next turn";
+const HOST_GUARD_SKIPPED: &str =
+    "a remote tab's prompt must wait behind its host's hold and run once it lifts";
 const PROMPT_DIVERGED: &str =
     "a remote tab must answer the host's permission prompt as the host's tab does";
 
@@ -773,6 +778,32 @@ fn a_remote_tab_holds_its_hosts_session_as_its_tab_does(kind: Hold) {
 
     assert_eq!(locally, (true, true), "{HOLD_DIVERGED}");
     assert_eq!(remotely, locally, "{HOLD_DIVERGED}");
+}
+
+/// R-CBYDESIGN: a prompt a remote tab sends waits behind the hold its host keeps on its next
+/// turn, and runs once the host lets go. The host's guards decide when it runs, never the tab.
+#[test]
+fn a_remote_tabs_prompt_waits_behind_its_hosts_held_turn() {
+    let mut app = test_app();
+    let config = AgentConfig {
+        generate_titles: false,
+        summarize_memory: false,
+        ..AgentConfig::default()
+    };
+    let linked = Linked::open(&mut app, &config);
+    linked.local.allow_next_turn(false);
+    let held = within(|| linked.local.queue.turn_held());
+
+    let outcome = smol::block_on(controller_prompt(&linked.remote_app, HELD_PROMPT));
+    let waiting = linked.local.queue.sender().len();
+    linked.local.allow_next_turn(true);
+    let ran = within(|| linked.local.queue.sender().is_empty());
+    linked.close();
+
+    assert!(held, "{HOST_UNHELD}");
+    assert!(matches!(outcome, QueueOutcome::Queued(_)), "{outcome:?}");
+    assert_eq!(waiting, 1, "{HOST_GUARD_SKIPPED}");
+    assert!(ran, "{HOST_GUARD_SKIPPED}");
 }
 
 /// Whether `app`'s engagement reached the host's session, which the host then stops.
