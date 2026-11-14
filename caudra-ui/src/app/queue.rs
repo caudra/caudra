@@ -9,13 +9,14 @@ use std::sync::atomic::Ordering;
 use async_lock::MutexGuardArc;
 use caudra_agent::autopilot::ActionName;
 use caudra_agent::headless::{SubmissionRefusal, Submitting};
-use caudra_agent::native::{CopiedQueue, QueueAsk, QueueNotice};
+use caudra_agent::native::{CopiedQueue, QueueAsk, QueueNotice, RefusedTaskAsk};
 use caudra_agent::session::control::{
     BEING_REMOVED, ControlError, Controller, EMPTY_PROMPT_ERR, GoalAdmission, GoalRequest,
     PLAN_TARGET_ERR, PlanChoice, QueueControl, QueueEntrySnapshot, QueueLane, QueueReceipt,
     QueueRefusal, QueueRemoval, QueuedMode, SessionCommand, UnsupportedControl,
 };
 use caudra_agent::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
+use caudra_agent::task_guidance::{TaskGuidance, TaskGuidanceListing};
 use caudra_agent::{AgentEvent, AgentInput};
 use caudra_agent::{
     PromptAdmission, QueueChangeRefusal, QueueDelivery, QueueItemId, SteeringQueueEntry,
@@ -70,6 +71,89 @@ pub(crate) struct TakenPrompt {
     admission: PromptAdmission,
     /// The entries that waited ahead of it, which a refused takeover puts it back behind.
     ahead: Vec<QueueItemId>,
+}
+
+/// Where a tab finds the guidance waiting for its session's running tasks: the session's own
+/// registry in process, or the copy of its host's across a link, whose changes go to the host
+/// as asks.
+pub(crate) enum TaskQueues<'a> {
+    Local(&'a TaskGuidance),
+    Copied(&'a CopiedQueue),
+}
+
+impl TaskQueues<'_> {
+    pub(crate) fn holds(&self, task_id: &str) -> bool {
+        match self {
+            Self::Local(registry) => registry.holds(task_id),
+            Self::Copied(copy) => copy.holds_task(task_id),
+        }
+    }
+
+    pub(crate) fn listing(&self, task_id: &str) -> Option<TaskGuidanceListing> {
+        match self {
+            Self::Local(registry) => registry.listing(task_id),
+            Self::Copied(copy) => copy.task_listing(task_id),
+        }
+    }
+
+    fn remove(&self, task_id: &str, id: QueueItemId) -> Result<(), QueueChangeRefusal> {
+        match self {
+            Self::Local(registry) => registry.remove(task_id, id).map(drop),
+            Self::Copied(copy) => copy.remove_task_item(task_id, id),
+        }
+    }
+
+    fn begin_edit(&self, task_id: &str, id: QueueItemId) -> Result<String, QueueChangeRefusal> {
+        match self {
+            Self::Local(registry) => registry.begin_edit(task_id, id),
+            Self::Copied(copy) => copy.begin_task_edit(task_id, id),
+        }
+    }
+
+    fn finish_edit(
+        &self,
+        task_id: &str,
+        id: QueueItemId,
+        text: String,
+    ) -> Result<(), QueueChangeRefusal> {
+        match self {
+            Self::Local(registry) => registry.finish_edit(task_id, id, text),
+            Self::Copied(copy) => copy.finish_task_edit(task_id, id, text),
+        }
+    }
+
+    fn cancel_edit(&self, task_id: &str, id: QueueItemId) -> Result<(), QueueChangeRefusal> {
+        match self {
+            Self::Local(registry) => registry.cancel_edit(task_id, id),
+            Self::Copied(copy) => copy.cancel_task_edit(task_id, id),
+        }
+    }
+
+    fn move_item(
+        &self,
+        task_id: &str,
+        id: QueueItemId,
+        up: bool,
+    ) -> Result<(), QueueChangeRefusal> {
+        match self {
+            Self::Local(registry) => registry.move_item(task_id, id, up),
+            Self::Copied(copy) => copy.move_task_item(task_id, id, up),
+        }
+    }
+
+    fn promote(&self, task_id: &str, id: QueueItemId) -> Result<(), QueueChangeRefusal> {
+        match self {
+            Self::Local(registry) => registry.promote(task_id, id).map(drop),
+            Self::Copied(copy) => copy.promote_task_item(task_id, id),
+        }
+    }
+
+    fn toggle_delivery(&self, task_id: &str) -> Result<QueueDelivery, QueueChangeRefusal> {
+        match self {
+            Self::Local(registry) => registry.toggle_delivery(task_id),
+            Self::Copied(copy) => copy.toggle_task_delivery(task_id),
+        }
+    }
 }
 
 /// Where the queue took a prompt, and the lane it went in by, which a Plan choice may have
@@ -790,7 +874,7 @@ impl App {
             return None;
         }
         let task_id = self.active_subagent_id()?;
-        Some(self.task_guidance.as_ref()?.listing(task_id)?.delivery)
+        Some(self.task_queues()?.listing(task_id)?.delivery)
     }
 
     pub(super) fn toggle_active_queue_delivery(&mut self) {
@@ -802,8 +886,8 @@ impl App {
         } else {
             let Some(delivery) = self
                 .active_subagent_id()
-                .zip(self.task_guidance.as_ref())
-                .and_then(|(task_id, registry)| registry.toggle_delivery(task_id).ok())
+                .zip(self.task_queues())
+                .and_then(|(task_id, queues)| queues.toggle_delivery(task_id).ok())
             else {
                 return;
             };
@@ -932,9 +1016,8 @@ impl App {
                 return false;
             };
             if self.task_guidance_waits(&task_id, id) {
-                self.task_guidance
-                    .as_ref()
-                    .is_some_and(|registry| registry.move_item(&task_id, id, up).is_ok())
+                self.task_queues()
+                    .is_some_and(|queues| queues.move_item(&task_id, id, up).is_ok())
             } else {
                 self.unsent_subagent_steers
                     .get_mut(&task_id)
@@ -996,10 +1079,7 @@ impl App {
                 return false;
             };
             if self.task_guidance_waits(&task_id, id) {
-                let removed = self
-                    .task_guidance
-                    .as_ref()
-                    .map(|registry| registry.remove(&task_id, id));
+                let removed = self.task_queues().map(|queues| queues.remove(&task_id, id));
                 if let Some(Err(refusal)) = removed {
                     self.task_guidance_refused(refusal);
                 }
@@ -1112,9 +1192,8 @@ impl App {
 
     /// What waits on `task_id`'s steering queue, in queue order.
     fn task_guidance_items(&self, task_id: &str) -> Vec<SteeringQueueEntry> {
-        self.task_guidance
-            .as_ref()
-            .and_then(|registry| registry.listing(task_id))
+        self.task_queues()
+            .and_then(|queues| queues.listing(task_id))
             .map(|listing| listing.items)
             .unwrap_or_default()
     }
@@ -1318,9 +1397,8 @@ impl App {
             return;
         }
         let promoted = self
-            .task_guidance
-            .as_ref()
-            .map(|registry| registry.promote(&task_id, id));
+            .task_queues()
+            .map(|queues| queues.promote(&task_id, id));
         match promoted {
             Some(Ok(_)) => {
                 self.release_task_interactions(&task_id);
@@ -1354,9 +1432,8 @@ impl App {
             };
             let draft = if self.task_guidance_waits(&task_id, id) {
                 let began = self
-                    .task_guidance
-                    .as_ref()
-                    .map(|registry| registry.begin_edit(&task_id, id));
+                    .task_queues()
+                    .map(|queues| queues.begin_edit(&task_id, id));
                 match began {
                     Some(Ok(text)) => InputDraft {
                         text,
@@ -1424,8 +1501,8 @@ impl App {
         let saved = match &editor.target {
             QueueTarget::Main => self.queue.finish_edit(editor.id, sub.into()),
             QueueTarget::Task(task_id) => {
-                let landed = self.task_guidance.as_ref().is_some_and(|registry| {
-                    registry
+                let landed = self.task_queues().is_some_and(|queues| {
+                    queues
                         .finish_edit(task_id, editor.id, sub.text.clone())
                         .is_ok()
                 });
@@ -1459,8 +1536,8 @@ impl App {
                 self.queue.cancel_edit(editor.id);
             }
             QueueTarget::Task(task_id) => {
-                if let Some(registry) = &self.task_guidance {
-                    let _ = registry.cancel_edit(task_id, editor.id);
+                if let Some(queues) = self.task_queues() {
+                    let _ = queues.cancel_edit(task_id, editor.id);
                 }
             }
         }
@@ -1734,12 +1811,76 @@ impl App {
     /// Takes what the copy of a session another host runs said of the host's queue: a refused
     /// edit flashes as the tab's own refusal does. Either moved the queue the tab shows, so the
     /// session's controllers hear of it as of a change made on the tab.
+    ///
+    /// A refused edit of a task's guidance comes back to the tab's unsent list, as one saved
+    /// after its task ended does on the host's tab, and an editor the host would not open
+    /// closes.
     pub(crate) fn hear_queue_notice(&mut self, notice: QueueNotice) {
-        self.queue.clamp_focus();
-        if notice == QueueNotice::Refused {
-            self.flash(ALREADY_SENT_ERR.into());
+        match notice {
+            QueueNotice::TaskChanged => self.clamp_active_queue_focus(),
+            QueueNotice::TaskRefused => {
+                let refused = self
+                    .queue
+                    .remote
+                    .as_ref()
+                    .map(CopiedQueue::take_refused)
+                    .unwrap_or_default();
+                for ask in refused {
+                    match ask {
+                        RefusedTaskAsk::Edit { task_id, text } => {
+                            let draft = InputDraft {
+                                text: text.clone(),
+                                paste_ranges: Vec::new(),
+                            };
+                            self.keep_unsent_guidance(&task_id, text, draft);
+                        }
+                        RefusedTaskAsk::Begin(id) => self.close_refused_task_edit(id),
+                    }
+                }
+                self.task_guidance_refused(QueueChangeRefusal::Gone);
+            }
+            QueueNotice::Changed | QueueNotice::Refused => {
+                self.queue.clamp_focus();
+                if notice == QueueNotice::Refused {
+                    self.flash(ALREADY_SENT_ERR.into());
+                }
+                self.announce_queue_change(None);
+            }
         }
-        self.announce_queue_change(None);
+    }
+
+    /// Where the panel of a task's chat finds the guidance waiting for it: the host's copy on a
+    /// remote tab, else the session's own registry.
+    pub(crate) fn task_queues(&self) -> Option<TaskQueues<'_>> {
+        match &self.queue.remote {
+            Some(copy) => Some(TaskQueues::Copied(copy)),
+            None => self.task_guidance.as_ref().map(TaskQueues::Local),
+        }
+    }
+
+    /// Keeps guidance the host never took for `task_id` in the tab's unsent list, under a
+    /// fresh id.
+    pub(super) fn keep_unsent_guidance(&mut self, task_id: &str, text: String, draft: InputDraft) {
+        keep_unsent_edit(
+            &mut self.unsent_subagent_steers,
+            task_id,
+            super::PendingSteer {
+                id: QueueItemId::new(),
+                text,
+                draft,
+            },
+        );
+    }
+
+    /// Closes the editor the tab opened on the task guidance it shows as `id`, which the host
+    /// would not open as another tab opened it first, giving the composer back its draft.
+    fn close_refused_task_edit(&mut self, id: QueueItemId) {
+        if let Some(editor) = self
+            .queue_editor
+            .take_if(|editor| matches!(editor.target, QueueTarget::Task(_)) && editor.id == id)
+        {
+            self.active_input_box_mut().set_state(editor.previous_input);
+        }
     }
 
     /// Hears that the session's runtime took a person's prompt from another controller,

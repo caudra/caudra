@@ -793,6 +793,7 @@ fn a_link_sends_the_queue_after_each_queue_reply() {
             WireOperation::QueueSetDelivery {
                 together: false,
                 expected_revision: None,
+                task_id: None,
             },
         );
         say(&events, STREAMED);

@@ -15,9 +15,9 @@ use caudra_agent::background::BackgroundTasks;
 use caudra_agent::headless::SessionShares;
 use caudra_agent::native::{
     AutomationFeed, BoundarySections, GoalReads, GoalWatch, HostReads, LinkBuffers, McpFeed,
-    NativeEncoder, Project, TabReports, TabSections, TaskWatch, WireBufferUpdate, WireHostSections,
-    WireTabReportFrame, WireTabSections, WireTranscriptRef, WireValueRef, read_frame, task_change,
-    write_frame,
+    NativeEncoder, TabReports, TabSections, TaskWatch, WireBufferUpdate, WireHostSections,
+    WireQueueFrame, WireTabReportFrame, WireTabSections, WireTranscriptRef, WireValueRef,
+    read_frame, task_change, write_frame,
 };
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::restart::RestoredInterruption;
@@ -25,8 +25,10 @@ use caudra_agent::session::control::{Controller, SessionControl};
 use caudra_agent::session::events::RemoteEvent;
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::{RunCancels, SessionResourceSlot, SharedBtwPrompt, WeakRuntimes};
+use caudra_agent::task_guidance::TaskGuidance;
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_providers::Message;
+use caudra_providers::provider::BoxFuture;
 use caudra_storage::id::CaudraId;
 use flume::Receiver;
 use serde::{Deserialize, Serialize};
@@ -75,9 +77,9 @@ pub enum WireChannelFrame {
     /// time either changed since the link last sent them, as a
     /// [`WireAutomations`](caudra_agent::native::WireAutomations) frame.
     Automations(Box<RawValue>),
-    /// What waits in the session's queue, after the snapshot and each time the queue's
-    /// revision moved since the link last sent it, and again after each queue operation's
-    /// reply, as a [`WireQueueListing`](caudra_agent::native::WireQueueListing) frame.
+    /// What waits in the session's queue and for each of its running tasks, after the
+    /// snapshot and each time a revision moved since the link last sent it, and again after
+    /// each queue operation's reply, as a [`WireQueueFrame`] frame.
     Queue(Box<RawValue>),
     /// The session's main transcript each time it changed since the link last named it, ahead
     /// of the event it changed with, which the client reads through [`WireRead::Transcript`].
@@ -187,6 +189,7 @@ impl NativeLink {
             autopilot,
             runtimes,
             mcp,
+            task_guidance,
             ..
         } = reads;
         let mut automations = AutomationFeed::subscribe(&runtimes);
@@ -197,6 +200,7 @@ impl NativeLink {
         let (tap, mut buffers) = LinkBuffers::new();
         let mut listings = Listings {
             queue: queue.clone(),
+            guidance: task_guidance.clone(),
             sent: None,
         };
         let encoder = Arc::new(
@@ -232,6 +236,7 @@ impl NativeLink {
                 resources,
                 restored,
             }),
+            task_guidance,
         );
         let (requests, incoming) = flume::unbounded();
         let (replies, answered) = flume::unbounded();
@@ -343,9 +348,7 @@ impl NativeLink {
                             continue;
                         }
                         Downstream::Reply(Ok(reply)) => {
-                            if answers_queue(&reply) {
-                                listings.sent = None;
-                            }
+                            listings.heard(&reply);
                             Ok(vec![WireChannelFrame::Reply(reply)])
                         }
                         Downstream::Reports(frames) => {
@@ -654,40 +657,96 @@ fn answers_queue(reply: &WireReply) -> bool {
     )
 }
 
-/// The session's queue, which a link sends again each time its revision moved.
+/// The session's queue and what waits for each of its running tasks, which a link sends again
+/// each time a revision moved.
 struct Listings {
     queue: SessionQueue,
-    /// The revision the link sent last, `None` when it owes the client a listing.
-    sent: Option<u64>,
+    guidance: Option<TaskGuidance>,
+    /// The revisions the link sent last, `None` when it owes the client a listing.
+    sent: Option<ListedRevisions>,
 }
 
+/// The queue's revision, and each listed task's with its id.
+type ListedRevisions = (u64, Vec<(String, u64)>);
+
 impl Listings {
-    /// Wakes once at first, then after each move of the queue's revision.
+    /// Wakes once at first, then after each move of the queue's revision, each change of the
+    /// tasks' guidance, and each claim from a task's queue, which moves only its revision.
     fn wakes(&self) -> Receiver<()> {
         let revision = self.queue.sender().revision();
+        let guidance = self.guidance.clone();
+        let changes = guidance.as_ref().map(TaskGuidance::changes);
         let (wake, wakes) = flume::bounded(1);
         smol::spawn(async move {
             loop {
                 let seen = revision.get();
+                let held = guidance
+                    .as_ref()
+                    .map(TaskGuidance::revisions)
+                    .unwrap_or_default();
+                let claims = held.into_iter().fold(
+                    Box::pin(future::pending()) as BoxFuture<'static, ()>,
+                    |earlier, held| {
+                        let seen = held.get();
+                        Box::pin(future::or(
+                            earlier,
+                            async move { held.moved_from(seen).await },
+                        ))
+                    },
+                );
                 if wake.send_async(()).await.is_err() {
                     return;
                 }
-                revision.moved_from(seen).await;
+                let changed = async {
+                    let Some(changes) = &changes else {
+                        return future::pending().await;
+                    };
+                    if changes.recv_async().await.is_err() {
+                        return future::pending().await;
+                    }
+                    changes.try_iter().for_each(drop);
+                };
+                future::or(revision.moved_from(seen), future::or(changed, claims)).await;
             }
         })
         .detach();
         wakes
     }
 
-    /// The queue frame, when the link owes one or the revision moved since it sent one.
-    fn frame(&mut self, encoder: &NativeEncoder) -> io::Result<Option<WireChannelFrame>> {
-        let listing = self.queue.listing();
-        if self.sent == Some(listing.revision) {
-            return Ok(None);
+    /// Owes the client a listing once `reply` answered an operation on a queue, the session's
+    /// or a task's.
+    fn heard(&mut self, reply: &WireReply) {
+        if answers_queue(reply) {
+            self.sent = None;
         }
-        self.sent = Some(listing.revision);
-        let json = serde_json::to_vec(&listing.project())?;
+    }
+
+    /// The queue frame, when the link owes one or a revision moved since it sent one.
+    fn frame(&mut self, encoder: &NativeEncoder) -> io::Result<Option<WireChannelFrame>> {
+        let Some(frame) = self.owed() else {
+            return Ok(None);
+        };
+        let json = serde_json::to_vec(&frame)?;
         raw(encoder.fit(json)?).map(|frame| Some(WireChannelFrame::Queue(frame)))
+    }
+
+    fn owed(&mut self) -> Option<WireQueueFrame> {
+        let listing = self.queue.listing();
+        let frame = WireQueueFrame::of(&listing, self.guidance.as_ref());
+        let listed = (
+            listing.revision,
+            frame
+                .tasks
+                .iter()
+                .flatten()
+                .map(|task| (task.task_id.clone(), task.listing.revision))
+                .collect(),
+        );
+        if self.sent.as_ref() == Some(&listed) {
+            return None;
+        }
+        self.sent = Some(listed);
+        Some(frame)
     }
 }
 
@@ -698,12 +757,139 @@ mod tests {
     use serde_json::json;
     use test_case::test_case;
 
-    use caudra_agent::native::NATIVE_CHANNEL_FRAME_BYTES;
+    use std::sync::Arc;
+    use std::time::Duration;
 
-    use super::{WireChannelFrame, read_frame, write_frame};
+    use caudra_agent::native::{NATIVE_CHANNEL_FRAME_BYTES, WireQueueFrame};
+    use caudra_agent::session::queue::queue;
+    use caudra_agent::session::session_queue::SessionQueue;
+    use caudra_agent::task_guidance::{GuidanceEnd, TaskGuidance};
+    use caudra_agent::{QueueItemId, SteeringQueue, SteeringQueueReceiver};
+    use smol::{Timer, future};
+
+    use super::{Listings, WireChannelFrame, read_frame, write_frame};
     use crate::native::WireRequest;
+    use crate::native::rpc::{OperationId, WireOutcome, WireReply};
+    use crate::test_support::{guidance_input, hold_task};
 
     const UNKNOWN: &str = "teleport";
+    const GUIDED_TASK: &str = "guided-task";
+    const GUIDANCE: &str = "check the parser";
+    const ANSWERED_OP: OperationId = OperationId(1);
+    const WAKE_WITHIN: Duration = Duration::from_secs(30);
+    const UNLISTED: &str = "a link must send the guidance waiting for each task it owes a listing";
+    const LISTED_UNMOVED: &str = "a link must send no listing while nothing moved";
+    const UNWOKEN: &str = "a claim from a task's queue must wake the link";
+    const TASKS_INVENTED: &str = "a host without task guidance must send no task listings";
+
+    fn listings(guidance: Option<TaskGuidance>) -> Listings {
+        Listings {
+            queue: SessionQueue::new(queue().0, Arc::default(), Arc::new(|| None)),
+            guidance,
+            sent: None,
+        }
+    }
+
+    /// A registry holding [`GUIDED_TASK`] with [`GUIDANCE`] waiting, its id, and the queue the
+    /// task reads with the reader that keeps it read.
+    fn guided() -> (
+        TaskGuidance,
+        QueueItemId,
+        SteeringQueue,
+        SteeringQueueReceiver,
+    ) {
+        let registry = TaskGuidance::new(GuidanceEnd::Withdraw);
+        let (queue, reader) = hold_task(&registry, GUIDED_TASK);
+        let id = registry
+            .guide(GUIDED_TASK, guidance_input(GUIDANCE), false)
+            .expect(UNLISTED)
+            .id;
+        (registry, id, queue, reader)
+    }
+
+    /// What `frame` lists waiting for [`GUIDED_TASK`], `None` when it lists no tasks at all.
+    fn task_texts(frame: &WireQueueFrame) -> Option<Vec<String>> {
+        let tasks = frame.tasks.as_ref()?;
+        Some(
+            tasks
+                .iter()
+                .filter(|task| task.task_id == GUIDED_TASK)
+                .flat_map(|task| task.listing.items.iter().map(|item| item.text.clone()))
+                .collect(),
+        )
+    }
+
+    #[test_case(WireOutcome::Flag { value: true } ; "flag")]
+    #[test_case(WireOutcome::Done ; "done")]
+    #[test_case(WireOutcome::QueueDraft { draft: None } ; "draft")]
+    #[test_case(WireOutcome::QueueRemoved { removed: None } ; "removed")]
+    fn a_task_reply_is_followed_by_the_task_listing(outcome: WireOutcome) {
+        let (registry, _, _queue, _reader) = guided();
+        let mut listings = listings(Some(registry));
+        let first = listings.owed();
+        let unmoved = listings.owed();
+
+        listings.heard(&WireReply {
+            op: ANSWERED_OP,
+            result: Ok(outcome),
+        });
+        let followed = listings.owed();
+
+        assert_eq!(
+            first.as_ref().and_then(task_texts),
+            Some(vec![GUIDANCE.to_owned()]),
+            "{UNLISTED}"
+        );
+        assert!(unmoved.is_none(), "{LISTED_UNMOVED}");
+        assert_eq!(
+            followed.as_ref().and_then(task_texts),
+            Some(vec![GUIDANCE.to_owned()]),
+            "{UNLISTED}"
+        );
+    }
+
+    /// A task reading its guidance moves only its queue's revision and publishes no change, so
+    /// the link watches each listed queue's revision.
+    #[test]
+    fn a_claim_wakes_the_link_and_lists_the_task_again() {
+        let (registry, id, queue, _reader) = guided();
+        let mut listings = listings(Some(registry));
+        let wakes = listings.wakes();
+        let woke = |wakes: &flume::Receiver<()>| {
+            smol::block_on(future::or(
+                async { wakes.recv_async().await.is_ok() },
+                async {
+                    Timer::after(WAKE_WITHIN).await;
+                    false
+                },
+            ))
+        };
+        let first = woke(&wakes) && listings.owed().is_some();
+
+        assert!(queue.remove(id).is_some());
+        let claimed = woke(&wakes);
+        let listed = listings.owed();
+
+        assert!(first, "{UNLISTED}");
+        assert!(claimed, "{UNWOKEN}");
+        assert_eq!(
+            listed.as_ref().and_then(task_texts),
+            Some(Vec::new()),
+            "{UNLISTED}"
+        );
+    }
+
+    #[test_case(None ; "without_task_guidance")]
+    #[test_case(Some(TaskGuidance::new(GuidanceEnd::Withdraw)) ; "holding_no_task")]
+    fn a_listing_names_tasks_only_from_a_host_with_task_guidance(guidance: Option<TaskGuidance>) {
+        let held = guidance.is_some();
+        let frame = listings(guidance).owed().expect(UNLISTED);
+
+        let json = serde_json::to_value(&frame).unwrap();
+
+        assert_eq!(json.get("tasks").is_some(), held, "{TASKS_INVENTED}");
+        assert_eq!(task_texts(&frame).is_some(), held, "{TASKS_INVENTED}");
+    }
 
     fn framed(json: &serde_json::Value) -> Vec<u8> {
         let mut framed = Vec::new();

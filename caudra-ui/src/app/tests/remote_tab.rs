@@ -25,7 +25,7 @@ use crate::components::audit_log::PanelTab;
 use crate::components::status_bar::AutopilotChip;
 use crate::test_host::{Tab, host_tab_on, remote_opener, remote_opener_under, serving_host};
 
-const COUNTED_WITHIN: Duration = Duration::from_secs(60);
+pub(super) const COUNTED_WITHIN: Duration = Duration::from_secs(60);
 
 const SECTION_DIVERGED: &str = "a remote tab must show each section the host's tab shows";
 const SHARED_LOCALLY: &str = "a remote tab must ask its host what the host's runtime reads";

@@ -23,14 +23,15 @@ use super::payload::{
 use super::project::Project;
 use super::report::WireTabSections;
 use super::unproject::FromWire;
-use crate::QueueDelivery;
 use crate::editable_queue::QueueItemId;
 use crate::session::control::{
     QueueAttachments, QueueEntrySnapshot, QueueLane, QueueListing, QueuedMode,
 };
 use crate::session::{OpenAside, PendingAsk, RunBoundary, SessionSnapshot, SessionState};
+use crate::task_guidance::{TaskGuidance, TaskGuidanceListing};
 use crate::tools::native::plan::PlanWriteResult;
 use crate::types::{Envelope, LEARNING_EVENT_RUN_ID};
+use crate::{PromptAdmission, QueueDelivery, SteeringQueueEntry};
 
 impl Project for Envelope {
     type Wire = WireEnvelope;
@@ -128,6 +129,65 @@ wire_struct!(
         entries: Vec<WireQueueEntry>,
     }
 );
+
+wire_unit_enum!(WireGuidanceAdmission from PromptAdmission {
+    Queue,
+    Steer,
+    Interrupt,
+});
+
+wire_struct!(WireGuidanceEntry from SteeringQueueEntry {
+    id: QueueItemId,
+    text: String,
+    editing: bool,
+    admission: WireGuidanceAdmission,
+    from_agent: bool,
+});
+
+wire_struct!(
+    /// What waits for one task at `revision`.
+    WireTaskGuidanceListing from TaskGuidanceListing {
+        revision: u64,
+        items: Vec<WireGuidanceEntry>,
+        delivery: WireQueueDelivery,
+    }
+);
+
+/// What waits for one of the session's running tasks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireTaskQueue {
+    pub task_id: String,
+    #[serde(flatten)]
+    pub listing: WireTaskGuidanceListing,
+}
+
+/// What a `Queue` frame carries: the session's queue, and what waits for each running task
+/// once the host mirrors task guidance. `None` from a host that mirrors none.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireQueueFrame {
+    #[serde(flatten)]
+    pub listing: WireQueueListing,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tasks: Option<Vec<WireTaskQueue>>,
+}
+
+impl WireQueueFrame {
+    pub fn of(listing: &QueueListing, guidance: Option<&TaskGuidance>) -> Self {
+        Self {
+            listing: listing.project(),
+            tasks: guidance.map(|guidance| {
+                guidance
+                    .listings()
+                    .into_iter()
+                    .map(|(task_id, listing)| WireTaskQueue {
+                        task_id,
+                        listing: listing.project(),
+                    })
+                    .collect()
+            }),
+        }
+    }
+}
 
 wire_struct!(WireOpenAside from OpenAside {
     aside_id: u64,

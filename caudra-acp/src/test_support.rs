@@ -21,9 +21,11 @@ use caudra_agent::session::control::{
 use caudra_agent::session::queue::{QueueReceiver, queue};
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::{EnvelopeSender, SessionEvents};
+use caudra_agent::task_guidance::TaskGuidance;
 use caudra_agent::types::HOST_EVENT_RUN_ID;
 use caudra_agent::{
-    AgentEvent, AgentInput, AnswerBroker, Envelope, EventSender, PromptAdmission, QueueItemId,
+    AgentEvent, AgentInput, AgentMode, AnswerBroker, Envelope, EventSender, PromptAdmission,
+    QueueItemId, SteeringQueue, SteeringQueueReceiver, SubagentInfo, steering_queue,
 };
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
@@ -132,6 +134,54 @@ pub(crate) fn transports<T: Debug + PartialEq>(scenario: impl Fn(Wire) -> T) -> 
     #[cfg(unix)]
     assert_eq!(scenario(Wire::Link), direct);
     direct
+}
+
+/// Has `registry` hold `task_id` as the events of a live subagent announce it, answering the
+/// queue the task reads and the reader that keeps it read.
+pub(crate) fn hold_task(
+    registry: &TaskGuidance,
+    task_id: &str,
+) -> (SteeringQueue, SteeringQueueReceiver) {
+    let (queue, reader) = steering_queue();
+    registry.observe_as_session(&Envelope {
+        task: None,
+        event: AgentEvent::TextDelta {
+            text: String::new(),
+        },
+        subagent: Some(SubagentInfo {
+            parent_tool_use_id: task_id.into(),
+            task_id: task_id.into(),
+            name: task_id.into(),
+            prompt: None,
+            model: None,
+            thinking: None,
+            fast: false,
+            steer_tx: Some(queue.clone()),
+            control: None,
+        }),
+        run_id: 1,
+        workflow: None,
+    });
+    (queue, reader)
+}
+
+/// A user's guidance saying `text`, as a tab sends it to a running task.
+pub(crate) fn guidance_input(text: &str) -> AgentInput {
+    AgentInput {
+        message: text.into(),
+        message_id: None,
+        mode: AgentMode::Build,
+        plan: None,
+        images: Vec::new(),
+        documents: Vec::new(),
+        mentions: Vec::new(),
+        commits: Vec::new(),
+        preamble: Vec::new(),
+        thinking: ThinkingConfig::default(),
+        fast: false,
+        prompt: None,
+        resume: false,
+    }
 }
 
 /// A prompt block carrying `data` as `mime`, as the web composer sends a PDF.

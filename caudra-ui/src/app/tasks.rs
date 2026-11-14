@@ -56,6 +56,8 @@ pub(super) const CONTINUATION_SETTLING: &str =
     "Task is still settling; your draft is kept. Submit again after it finishes";
 pub(super) const CONTINUATION_UNAVAILABLE: &str =
     "This task cannot be continued right now; your draft is kept";
+pub(super) const GUIDE_UNANSWERED: &str =
+    "The host never answered; your guidance waits in the unsent list";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum TaskCommand<'a> {
@@ -96,6 +98,16 @@ impl TaskContinuation {
     pub(super) fn task_id(&self) -> &str {
         &self.task.task_id
     }
+}
+
+/// Guidance a remote tab sent to a task its host runs, until the host answers. The tab shows
+/// it once the host's listing does, follows the continuation it starts of a task that just
+/// settled, and keeps its draft unsent if the host refuses it.
+pub(super) struct RemoteGuide {
+    task_id: String,
+    sub: Submission,
+    interrupt: bool,
+    answer: Receiver<Result<TaskGuideReceipt, ControlError>>,
 }
 
 /// Where a continuation's admission stands: the session still saying whether the guidance
@@ -385,6 +397,11 @@ impl App {
                 return Err(CONTINUATION_UNAVAILABLE);
             }
         };
+        self.track_continuation(task, sub, admission);
+        Ok(())
+    }
+
+    fn track_continuation(&mut self, task: TaskCard, sub: Submission, admission: Admission) {
         self.task_continuation = Some(TaskContinuation {
             session: self.state.session.id,
             epoch: self.background_delivery.fence.epoch(),
@@ -393,7 +410,97 @@ impl App {
             draft: sub.draft,
             admission,
         });
+    }
+
+    /// Sends guidance to a task the tab's host runs, whose answer [`Self::poll_remote_guides`]
+    /// takes up.
+    pub(super) fn guide_remote_task(
+        &mut self,
+        task_id: &str,
+        sub: Submission,
+        interrupt: bool,
+    ) -> Result<(), String> {
+        let (reply, answer) = ControlReply::channel();
+        let sent = self.session_runtime.as_ref().is_some_and(|runtime| {
+            runtime
+                .request(
+                    SessionCommand::GuideTask {
+                        task_id: task_id.into(),
+                        message: QueuedMessage {
+                            text: sub.text.clone(),
+                            images: sub.images.clone(),
+                            mentions: sub.mentions.clone(),
+                            commits: sub.commits.clone(),
+                            paste_ranges: sub.draft.paste_ranges.clone(),
+                        },
+                        interrupt,
+                        reply,
+                    }
+                    .into(),
+                )
+                .is_ok()
+        });
+        if !sent {
+            self.subagent_input_box
+                .set_state(InputState::new(sub.draft, sub.images));
+            self.flash(TASK_UNAVAILABLE.into());
+            return Err(TASK_UNAVAILABLE.into());
+        }
+        self.remote_guides.push(RemoteGuide {
+            task_id: task_id.into(),
+            sub,
+            interrupt,
+            answer,
+        });
         Ok(())
+    }
+
+    /// Takes up the host's answers to guidance the tab sent: a replacement releases what the
+    /// replaced turn held, guidance that continues a task that just settled is followed as the
+    /// tab's own continuation, and refused guidance waits in the unsent list.
+    pub(super) fn poll_remote_guides(&mut self) -> Dirty {
+        let answered = self
+            .remote_guides
+            .extract_if(.., |guide| {
+                !guide.answer.is_empty() || guide.answer.is_disconnected()
+            })
+            .collect::<Vec<_>>();
+        let dirty = Dirty::from(!answered.is_empty());
+        for RemoteGuide {
+            task_id,
+            sub,
+            interrupt,
+            answer,
+        } in answered
+        {
+            let answered = answer
+                .try_recv()
+                .unwrap_or_else(|_| Err(ControlError::Failed(GUIDE_UNANSWERED.into())));
+            match continuing(answered) {
+                Ok(None) => {
+                    if interrupt {
+                        self.release_task_interactions(&task_id);
+                    }
+                }
+                Ok(Some(admission)) => self.follow_remote_continuation(&task_id, sub, admission),
+                Err(error) => {
+                    self.keep_unsent_guidance(&task_id, sub.text, sub.draft);
+                    self.flash(error.to_string());
+                }
+            }
+        }
+        dirty
+    }
+
+    /// Follows the continuation the host started of `task_id` with `sub`, as one the tab
+    /// started itself, unless the tab follows another or no longer lists the task.
+    fn follow_remote_continuation(&mut self, task_id: &str, sub: Submission, admission: Admission) {
+        if self.task_continuation.is_some() {
+            return;
+        }
+        if let Some(task) = self.task_continuation_target(task_id) {
+            self.track_continuation(task, sub, admission);
+        }
     }
 
     /// Takes up the session's answer to the guide a continuation still waits on.

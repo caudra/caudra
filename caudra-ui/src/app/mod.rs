@@ -763,6 +763,8 @@ pub struct App {
     pending_answers: Vec<answers::PendingAnswer>,
     session_reads: session_reads::SessionReads,
     task_continuation: Option<tasks::TaskContinuation>,
+    /// Guidance this remote tab sent to its host's running tasks, until the host answers.
+    remote_guides: Vec<tasks::RemoteGuide>,
     /// Work Caudra stopping cut off that `/continue` resumes, until it is resumed or a new turn
     /// supersedes it.
     interrupted: Option<caudra_agent::restart::Interruption>,
@@ -1213,6 +1215,7 @@ impl App {
             pending_answers: Vec::new(),
             session_reads: session_reads::SessionReads::default(),
             task_continuation: None,
+            remote_guides: Vec::new(),
             interrupted: None,
             remote_resume: None,
             session_reminder: None,
@@ -4645,11 +4648,10 @@ impl App {
                 .is_some_and(|id| self.task_guidance_holds(id))
     }
 
-    /// Whether `task_id` runs and reads its guidance in this process.
+    /// Whether `task_id` runs and reads its guidance, in this process or on the tab's host.
     pub(super) fn task_guidance_holds(&self, task_id: &str) -> bool {
-        self.task_guidance
-            .as_ref()
-            .is_some_and(|registry| registry.holds(task_id))
+        self.task_queues()
+            .is_some_and(|queues| queues.holds(task_id))
     }
 
     /// `Ctrl+X g` and `Ctrl+X x`, and their controls, in a task's chat.
@@ -4706,6 +4708,15 @@ impl App {
             .as_ref()
             .is_some_and(|pending| pending.task_id() == task_id);
         let interrupt = admission == PromptAdmission::Interrupt;
+        if !continuing
+            && self
+                .queue
+                .remote
+                .as_ref()
+                .is_some_and(|copy| copy.holds_task(task_id))
+        {
+            return self.guide_remote_task(task_id, sub, interrupt);
+        }
         let guided = match &self.task_guidance {
             Some(registry) if !continuing => {
                 registry.guide(task_id, self.task_input(&sub), interrupt)
@@ -7936,6 +7947,7 @@ impl App {
             | self.learn_transcripts.tick()
             | self.poll_task_controls()
             | self.poll_task_continuation()
+            | self.poll_remote_guides()
             | self.poll_task_history()
             | self.poll_history_search(Instant::now())
             | self.poll_shells()

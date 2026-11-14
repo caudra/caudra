@@ -7,7 +7,7 @@ use crate::background::GuidanceAttachments;
 use crate::headless::Broadcast;
 use crate::{
     AgentEvent, AgentInput, Envelope, GuidanceOrigin, QueueChangeRefusal, QueueDelivery,
-    QueueItemId, Replacement, SteeringQueue, SteeringQueueEntry,
+    QueueItemId, QueueRevision, Replacement, SteeringQueue, SteeringQueueEntry,
 };
 
 /// What becomes of a user's guidance a task never read once the task ends.
@@ -122,6 +122,28 @@ impl TaskGuidance {
     /// What waits for `task_id`, `None` unless it holds a queue its task still reads.
     pub fn listing(&self, task_id: &str) -> Option<TaskGuidanceListing> {
         self.lock().read(task_id).map(listing)
+    }
+
+    /// What waits for every task holding a queue its task still reads, by task id.
+    pub fn listings(&self) -> Vec<(String, TaskGuidanceListing)> {
+        let tasks = self.lock();
+        let mut listings: Vec<_> = tasks
+            .held
+            .keys()
+            .filter_map(|task_id| Some((task_id.clone(), listing(tasks.read(task_id)?))))
+            .collect();
+        listings.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        listings
+    }
+
+    /// The revisions of the queues [`Self::listings`] lists, which move on a claim too.
+    pub fn revisions(&self) -> Vec<QueueRevision> {
+        let tasks = self.lock();
+        tasks
+            .held
+            .keys()
+            .filter_map(|task_id| Some(tasks.read(task_id)?.revision()))
+            .collect()
     }
 
     /// Makes `queue`, read by a task the background runtime admitted, the one `task_id`'s
@@ -305,6 +327,22 @@ impl TaskGuidance {
         Ok(delivery)
     }
 
+    /// Makes `delivery` the one in force for `task_id`'s waiting guidance, publishing a change
+    /// only when it was not already.
+    pub fn set_delivery(
+        &self,
+        task_id: &str,
+        delivery: QueueDelivery,
+    ) -> Result<(), QueueChangeRefusal> {
+        let tasks = self.lock();
+        let queue = tasks.read(task_id).ok_or(QueueChangeRefusal::Gone)?;
+        if queue.delivery() != delivery {
+            queue.set_delivery(delivery);
+            self.publish(&tasks, change(task_id, queue, Vec::new()));
+        }
+        Ok(())
+    }
+
     /// Applies `apply` to a user's waiting `id` on `task_id`'s queue and publishes the change
     /// it made, refusing guidance the agent sent.
     fn change_item<T>(
@@ -401,7 +439,7 @@ fn applied(changed: bool, refusal: QueueChangeRefusal) -> Result<(), QueueChange
 }
 
 /// The entry `id` would swap places with moving up, or down, within its lane.
-fn lane_neighbour(
+pub(crate) fn lane_neighbour(
     entries: &[SteeringQueueEntry],
     id: QueueItemId,
     up: bool,
@@ -503,6 +541,8 @@ mod tests {
     const EDITED: &str = "edited";
     const ONE_PANEL_CHANGE: &str = "a panel change must publish exactly one change";
     const REOPENED: &str = "a late event of a closed invocation must not reopen its queue";
+    const CLAIM_UNWATCHED: &str = "a claim must move a revision the guidance watch reads";
+    const UNHELD: &str = "unheld";
     const PUBLISHERS: usize = 4;
     const SENDS_EACH: usize = 50;
 
@@ -890,6 +930,52 @@ mod tests {
         assert_eq!(
             registry.listing(TASK).map(|listing| listing.delivery),
             Some(delivery)
+        );
+    }
+
+    #[test]
+    fn a_claim_moves_the_guidance_watch() {
+        let (registry, _queue, receiver) = opened(GuidanceEnd::Withdraw);
+        guided(&registry, FIRST, true);
+        let watched = registry.revisions();
+        let seen: Vec<u64> = watched.iter().map(QueueRevision::get).collect();
+        let changes = registry.changes();
+
+        receiver.take_replacement();
+
+        assert!(changes.try_recv().is_err());
+        let moved: Vec<u64> = watched.iter().map(QueueRevision::get).collect();
+        assert!(
+            seen.len() == 1 && moved != seen,
+            "{CLAIM_UNWATCHED}: {seen:?} then {moved:?}"
+        );
+        let listed = registry.listings();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            (listed[0].0.as_str(), listed[0].1.revision),
+            (TASK, moved[0])
+        );
+        assert!(listed[0].1.items.is_empty());
+    }
+
+    #[test]
+    fn set_delivery_publishes_one_change() {
+        let (registry, _queue, _receiver) = opened(GuidanceEnd::Withdraw);
+        guided(&registry, FIRST, false);
+        let changes = registry.changes();
+
+        for _ in 0..2 {
+            registry
+                .set_delivery(TASK, QueueDelivery::TogetherNextTurn)
+                .unwrap();
+        }
+
+        let changes = changes.try_iter().collect::<Vec<_>>();
+        assert_eq!(changes.len(), 1, "{ONE_PANEL_CHANGE}");
+        assert_eq!(changes[0].listing.delivery, QueueDelivery::TogetherNextTurn);
+        assert_eq!(
+            registry.set_delivery(UNHELD, QueueDelivery::Separate),
+            Err(QueueChangeRefusal::Gone)
         );
     }
 

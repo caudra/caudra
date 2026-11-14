@@ -742,8 +742,10 @@ mod tests {
     use caudra_agent::mcp::{completing_stub_session, start_with_config};
     use caudra_agent::native::{WireDirectory, WireDirectoryNode, WireDirectorySession};
     use caudra_agent::peers::ReleaseWhen;
-    use caudra_agent::session::control::{ForkDraft, HostFork};
-    use caudra_agent::{AgentConfig, AgentMode, McpHandle, McpSnapshotReader};
+    use caudra_agent::session::control::{ForkDraft, HostFork, QueuedMessage};
+    use caudra_agent::{
+        AgentConfig, AgentEvent, AgentMode, Envelope, McpHandle, McpSnapshotReader, SubagentInfo,
+    };
     use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
     use caudra_config::{Feature, FeatureFlags};
     use caudra_lua::LuaCommandReader;
@@ -795,6 +797,9 @@ mod tests {
     const HOSTED_MCP_SERVER: &str = "docs";
     const MCP_CHANGE_UNSEEN: &str =
         "a remote tab must show its host's MCP servers and follow them when they change";
+    const GUIDED_TASK: &str = "guided-task";
+    const GUIDANCE: &str = "check the parser too";
+    const GUIDANCE_UNLISTED: &str = "a remote tab must list its host's task guidance once it opens";
 
     /// A session another process runs and shows its hubs, with what it holds so far.
     struct Hosted {
@@ -1480,6 +1485,82 @@ mod tests {
             assert_eq!(
                 Hosted::transcript(&reopened.app),
                 Hosted::transcript(&hosted.app)
+            );
+        });
+        hosted.stop();
+    }
+
+    /// Whether `app` lists [`GUIDANCE`] waiting for [`GUIDED_TASK`], which its host runs.
+    fn lists_guidance(app: &App) -> bool {
+        app.queue
+            .remote
+            .as_ref()
+            .and_then(|copy| copy.task_listing(GUIDED_TASK))
+            .is_some_and(|listing| {
+                listing
+                    .items
+                    .iter()
+                    .map(|item| item.text.as_str())
+                    .eq([GUIDANCE])
+            })
+    }
+
+    /// A remote tab opened again lists its host's task guidance from the listing that follows
+    /// the snapshot, as the tab did when it first opened.
+    #[test]
+    fn a_reopened_remote_tab_lists_task_guidance_again() {
+        let hosted = Hosted::start();
+        let address = hosted.address();
+        let registry = hosted.app.task_guidance.clone().unwrap();
+        let (steer_tx, _steer_rx) = caudra_agent::steering_queue();
+        registry.observe_as_session(&Envelope {
+            task: None,
+            event: AgentEvent::TextDelta {
+                text: GUIDANCE.into(),
+            },
+            subagent: Some(SubagentInfo {
+                parent_tool_use_id: GUIDED_TASK.into(),
+                task_id: GUIDED_TASK.into(),
+                name: GUIDED_TASK.into(),
+                prompt: None,
+                model: None,
+                thinking: None,
+                fast: false,
+                steer_tx: Some(steer_tx),
+                control: None,
+            }),
+            run_id: 1,
+            workflow: None,
+        });
+        let input = hosted.app.build_agent_input(&QueuedMessage {
+            text: GUIDANCE.into(),
+            images: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            paste_ranges: Vec::new(),
+        });
+        assert!(registry.guide(GUIDED_TASK, input, false).is_some());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (attacher, links) = hosted.cut_attacher(&asked);
+
+        with_loop(Some(attacher), None, |event_loop| {
+            attach(event_loop, &address);
+            drive_passes_while(event_loop, |event_loop| {
+                !lists_guidance(&event_loop.sessions[1].app)
+            });
+            let listed = lists_guidance(&event_loop.sessions[1].app);
+            links.cut();
+            drive_passes_while(event_loop, |event_loop| {
+                flashed(event_loop, 1).as_deref() != Some(REOPENED)
+                    || !lists_guidance(&event_loop.sessions[1].app)
+            });
+
+            assert!(listed, "{GUIDANCE_UNLISTED}");
+            assert_eq!(flashed(event_loop, 1).as_deref(), Some(REOPENED));
+            assert_eq!(asked.load(Ordering::SeqCst), 2);
+            assert!(
+                lists_guidance(&event_loop.sessions[1].app),
+                "{GUIDANCE_UNLISTED}"
             );
         });
         hosted.stop();

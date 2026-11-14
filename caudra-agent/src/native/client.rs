@@ -30,7 +30,7 @@ use super::queue::CopiedQueue;
 use super::report::{
     WireAdopted, WireRunStarted, WireTabReport, WireTabReportFrame, WireTabSections,
 };
-use super::snapshot::{WireBoundaryFrame, WireQueueListing, WireSnapshot};
+use super::snapshot::{WireBoundaryFrame, WireQueueFrame, WireSnapshot, WireTaskQueue};
 use super::stream::{FRAME_REF_KEY, MirrorError, StreamFrame, WireFrameRef};
 use super::tasks::{RemoteTaskHost, RemoteTasks, WireTaskSections};
 use super::unproject::FromWire;
@@ -43,6 +43,7 @@ use crate::session::{
     BtwPrompt, ModelSlot, PlanEntry, SaveResponder, SessionEvents, SessionReadResources,
     SessionResourceSlot, SessionRuntimes, SessionSnapshot, SharedBtwPrompt, ToolsPreviewSource,
 };
+use crate::task_guidance::TaskGuidanceListing;
 use crate::tools::PathLocks;
 use crate::types::Envelope;
 use crate::{AgentConfig, AgentEvent, AgentMode, GoalHandle, HistorySnapshot};
@@ -325,10 +326,21 @@ impl SessionCopy {
         frame: &[u8],
         reader: &dyn HeldReader,
     ) -> Result<(), NativeError> {
-        let listing: WireQueueListing = serde_json::from_value(resolve(frame, reader).await?)?;
+        let WireQueueFrame { listing, tasks } =
+            serde_json::from_value(resolve(frame, reader).await?)?;
+        let tasks = tasks
+            .map(|tasks| {
+                tasks
+                    .into_iter()
+                    .map(|WireTaskQueue { task_id, listing }| {
+                        Ok((task_id, TaskGuidanceListing::from_wire(listing)?))
+                    })
+                    .collect::<Result<Vec<_>, NativeError>>()
+            })
+            .transpose()?;
         self.copied
             .queue
-            .install(number, QueueListing::from_wire(listing)?);
+            .install(number, QueueListing::from_wire(listing)?, tasks);
         Ok(())
     }
 

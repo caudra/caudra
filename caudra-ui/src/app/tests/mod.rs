@@ -308,6 +308,8 @@ mod queueing;
 #[cfg(unix)]
 mod remote_automations;
 #[cfg(unix)]
+mod remote_guidance;
+#[cfg(unix)]
 mod remote_queue;
 #[cfg(unix)]
 mod remote_restart;
