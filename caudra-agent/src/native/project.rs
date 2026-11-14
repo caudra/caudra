@@ -9,13 +9,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use caudra_automation::event::WorkOutcome;
 use caudra_automation::snapshot::AutomationEvent;
 use caudra_config::InboundPolicy;
 use caudra_config::decisions::FeatureMode;
 use caudra_providers::accounts::{AccountExhaustion, AccountSwitch, Reroute, RoutedAccount};
 use caudra_providers::{
     AutomationEventOrigin, AutopilotOrigin, Billing, DocumentSource, HistoryItem, ImageSource,
-    MessageKind, PeerMessageOrigin, ReasoningSource, ResponsesReasoning, Role,
+    MessageKind, PeerAudience, PeerMessageOrigin, ReasoningSource, ResponsesReasoning, Role,
     StandingReminderKind, SteeringOrigin, TaskEventOrigin, TokenUsage, WorkflowEventOrigin,
 };
 use caudra_storage::autopilot::{AutopilotEnd, DecisionOutcome, DecisionPayload};
@@ -40,6 +41,7 @@ use crate::code::output::{CodeCallStatus, CodeOutcome};
 use crate::editable_queue::QueueItemId;
 use crate::learning::LearnedNotice;
 use crate::mcp::output::{McpHelper, McpInteraction};
+use crate::peers::{AssignedWork, HistoryVersion, PeerInfo, PeerSummary};
 use crate::permissions::PermissionRequest;
 use crate::tools::native::plan::PlanWriteResult;
 use crate::tools::{ToolEffect, ToolFailure};
@@ -205,6 +207,15 @@ carried!(
     ResponsesReasoning,
     MessageKind,
     Role,
+);
+
+carried!(
+    PeerAudience,
+    WorkOutcome,
+    AssignedWork,
+    HistoryVersion,
+    PeerSummary,
+    PeerInfo,
 );
 
 carried!(

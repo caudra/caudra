@@ -20,6 +20,7 @@ use smol::future;
 use smol::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use super::channel::WireChannelFrame;
+use super::peer::HostPeer;
 use super::proxy::{RemoteControl, queue_operation};
 use super::rpc::{
     OperationId, WireChunk, WireControlError, WireOperation, WireOutcome, WireQueueOutcome,
@@ -65,6 +66,7 @@ enum Downstream {
     Transcript(WireTranscriptRef),
     Buffer(Vec<u8>),
     Mcp(Vec<u8>),
+    Peer(Vec<u8>),
 }
 
 /// The client's end of the channel while it is open, `None` once it ended.
@@ -248,7 +250,8 @@ pub async fn attach(
             | Downstream::Queue(..)
             | Downstream::Transcript(_)
             | Downstream::Buffer(_)
-            | Downstream::Mcp(_),
+            | Downstream::Mcp(_)
+            | Downstream::Peer(_),
         ) => {
             return Err(NOT_A_SNAPSHOT.into());
         }
@@ -278,6 +281,7 @@ pub async fn attach(
         .map_err(|error| error.to_string())?;
     copy.serve_tasks(session_id, host_tasks);
     copy.serve_buffers(Arc::new(HostBuffers(Arc::downgrade(&asking))));
+    copy.serve_peer(Arc::new(HostPeer(Arc::clone(&asking))));
     copy.copy_queue(listings.clone());
     let StandIns {
         queue,
@@ -438,6 +442,9 @@ async fn read_frames(
             Ok(Some(WireChannelFrame::Mcp(frame))) => {
                 Downstream::Mcp(frame.get().as_bytes().to_vec())
             }
+            Ok(Some(WireChannelFrame::Peer(frame))) => {
+                Downstream::Peer(frame.get().as_bytes().to_vec())
+            }
             Ok(None) => break,
             Err(error) => {
                 tracing::debug!(%error, "a native host sent a frame the client cannot read");
@@ -511,6 +518,7 @@ async fn follow(
                 .map_err(Into::into),
             Downstream::Buffer(frame) => copy.buffer(&frame, &reader).await.map_err(Into::into),
             Downstream::Mcp(frame) => copy.mcp(&frame, &reader).await.map_err(Into::into),
+            Downstream::Peer(frame) => copy.peer(&frame, &reader).await.map_err(Into::into),
         };
         if let Err(error) = taken {
             tracing::warn!(%error, "a remote session's copy took a frame it cannot follow, closing it");

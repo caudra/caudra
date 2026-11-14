@@ -125,5 +125,33 @@
   "WireBufferUpdate": [
     {"buffer_id": 1, "revision": 2, "change": {"Append": {"lines": [{"spans": [{"text": "hello", "style": "Default"}]}]}}},
     {"buffer_id": 1, "revision": 3, "change": {"Replace": {"lines": []}}}
+  ],
+  "WirePeerFrame": [
+    {"state": {"registration": 1, "descriptor": {"session_id": "CgvcNK4trPyzzTFvaHx9k", "name": "Fix the parser", "cwd": "/work/project", "mode": "Build", "permission_mode": "ask", "inbound": "hold", "blocked": false, "busy": true}, "controls": {"inbound": "hold", "handle": "parser", "topics": ["ci.*"], "broadcasts": true, "groups": ["triage"]}, "handle": "parser", "held_count": 1, "has_pending": false, "inbox": {"Ok": {"messages": [{"message_id": "msg-1", "sender_name": "Review bot", "reply_target": "@reviewer", "external": false, "workspace": "/work/project", "mode": "build", "audience": {"kind": "topic", "topic": "ci.failures"}, "reason": "held by policy", "epoch": 3, "approval_blocker": null}], "inbound": "hold", "inbound_override": "hold", "project_floor": "accept"}}}, "notices": [{"text": "Took w-1 from triage", "stop": false}], "reports": [{"group": "triage", "work": "w-1", "outcome": "paused", "pause": "completion_required", "detail": "stopped"}, {"group": "triage", "work": "w-1", "outcome": "paused", "pause": "cancelled", "detail": "stopped"}, {"group": "triage", "work": "w-1", "outcome": "paused", "pause": "turn_limit", "detail": "stopped"}, {"group": "triage", "work": "w-1", "outcome": "paused", "pause": "turn_failed", "detail": "stopped"}, {"group": "triage", "work": "w-1", "outcome": "paused", "pause": "session_closed", "detail": "stopped"}, {"group": "triage", "work": "w-1", "outcome": "paused", "pause": "manual", "detail": "stopped"}, {"group": "triage", "work": "w-2", "outcome": "completed", "pause": null, "detail": null}]},
+    {"state": {"registration": 1, "descriptor": {"session_id": "CgvcNK4trPyzzTFvaHx9k", "name": "Fix the parser", "cwd": "/work/project", "mode": "Build", "permission_mode": "ask", "inbound": "hold", "blocked": false, "busy": true}, "controls": {"inbound": "hold", "handle": "parser", "topics": ["ci.*"], "broadcasts": true, "groups": ["triage"]}, "handle": "parser", "held_count": 1, "has_pending": false, "inbox": {"Err": "The peer session is closed"}}, "notices": [{"text": "w-1 was taken over", "stop": true}], "reports": []},
+    {"state": null, "notices": [], "reports": []}
+  ],
+  "WirePeerRead": [
+    {"type": "review", "message_id": "msg-1"},
+    {"type": "history_version"},
+    {"type": "channels"},
+    {"type": "page", "channel": {"type": "topic", "topic": "ci.failures"}, "before": 42, "limit": 50},
+    {"type": "page", "channel": {"type": "broadcast"}, "before": null, "limit": 50},
+    {"type": "page", "channel": {"type": "direct", "peer": "CgvcNK49pJK9vRAtP4H4X"}, "before": null, "limit": 10},
+    {"type": "directory", "named": true},
+    {"type": "owned_work"},
+    {"type": "skipped_work"},
+    {"type": "consumer_groups"}
+  ],
+  "WirePeerAnswer": [
+    {"type": "review", "review": {"summary": {"message_id": "msg-1", "sender_name": "Review bot", "reply_target": "@reviewer", "external": false, "workspace": "/work/project", "mode": "build", "audience": {"kind": "topic", "topic": "ci.failures"}, "reason": "held by policy", "epoch": 3, "approval_blocker": null}, "text": "Please look at the failing build", "token": 7}},
+    {"type": "history_version", "version": 12},
+    {"type": "channels", "channels": [{"channel": {"type": "direct", "peer": "CgvcNK49pJK9vRAtP4H4X"}, "name": "Review", "handle": "reviewer", "count": 4, "last_seq": 42, "last_ms": 36000000}]},
+    {"type": "page", "page": {"channel": {"type": "topic", "topic": "ci.failures"}, "messages": [{"seq": 42, "audience": {"kind": "topic", "topic": "ci.failures"}, "sender_name": "CI", "sender_handle": "ci", "external": false, "own": false, "sent_ms": 36000000, "text": "build failed", "recipients": [{"name": "Fix the parser", "handle": "parser", "own": true, "status": "held", "reason": "held by policy"}]}], "before": 41}},
+    {"type": "named", "peers": [{"target": "@reviewer", "title": "Review", "handle": "reviewer", "cwd": "/work/project", "busy": false, "blocked": false, "inbound": "auto", "topics": ["ci.*"], "broadcasts": true, "groups": ["triage"]}]},
+    {"type": "listed", "peers": [{"target": "@reviewer", "session_id": "CgvcNK49pJK9vRAtP4H4X", "name": "Review", "handle": "reviewer", "cwd": "/work/project", "busy": false, "blocked": false, "inbound": "auto", "status": {"state": "working", "shells": 1}}]},
+    {"type": "owned_work", "work": [{"work": "w-1", "group": "triage", "state": "leased", "attempt": 1, "max_attempts": 3, "topic": "ci.failures", "publisher": "@ci"}]},
+    {"type": "skipped_work", "skipped": [{"group": "triage", "hold": "policy", "count": 2}, {"group": "triage", "hold": "script", "count": 1}, {"group": "release", "hold": "cohort", "count": 3}]},
+    {"type": "consumer_groups", "groups": [{"name": "triage", "patterns": ["ci.*"], "policy": {"concurrency": 2, "max_attempts": 3, "max_backlog": 100}, "paused": false, "created_ms": 36000000, "counts": {"pending": 1, "active": 1, "paused": 0, "completed": 4, "failed": 0, "cancelled": 0}}]}
   ]
 }

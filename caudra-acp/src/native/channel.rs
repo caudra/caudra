@@ -15,14 +15,16 @@ use caudra_agent::background::BackgroundTasks;
 use caudra_agent::headless::SessionShares;
 use caudra_agent::native::{
     AutomationFeed, BoundarySections, GoalReads, GoalWatch, HostReads, LinkBuffers, McpFeed,
-    NativeEncoder, Project, TabReports, TabSections, TaskWatch, WireBufferUpdate, WireHostSections,
-    WireTabReportFrame, WireTabSections, WireTranscriptRef, WireValueRef, read_frame, task_change,
-    write_frame,
+    NativeEncoder, PeerFeed, Project, TabReports, TabSections, TaskWatch, WireBufferUpdate,
+    WireHostSections, WireTabReportFrame, WireTabSections, WireTranscriptRef, WireValueRef,
+    read_frame, task_change, write_frame,
 };
+use caudra_agent::peers::PeerSession;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::restart::RestoredInterruption;
 use caudra_agent::session::control::{Controller, SessionControl};
 use caudra_agent::session::events::RemoteEvent;
+use caudra_agent::session::peer_steward::PeerSlot;
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::{RunCancels, SessionResourceSlot, SharedBtwPrompt, WeakRuntimes};
 use caudra_agent::workflow::WorkflowHandle;
@@ -90,6 +92,11 @@ pub enum WireChannelFrame {
     /// published another snapshot since the link last sent them, as a
     /// [`WireMcp`](caudra_agent::native::WireMcp) frame. A client holds none until the first.
     Mcp(Box<RawValue>),
+    /// The session's peer registration each time it changed since the link last sent it, with
+    /// what became of its group work since, which the link took for its client alone, as a
+    /// [`WirePeerFrame`](caudra_agent::native::WirePeerFrame) frame. A session that never
+    /// registered sends none.
+    Peer(Box<RawValue>),
 }
 
 /// The controllers a host's hubs name, each with one id and one record of its operations
@@ -191,6 +198,8 @@ impl NativeLink {
         } = reads;
         let mut automations = AutomationFeed::subscribe(&runtimes);
         let mut servers = McpFeed::new(mcp);
+        let peer_slot = shares.peer.clone();
+        let mut peer = PeerFeed::new(peer_slot.clone());
         let (controller, generation, operations) = controllers.attach(controller);
         let reports = TabReports::new(&tab_reports, Some(controller.id));
         let goals = Goals { goal, autopilot };
@@ -231,6 +240,7 @@ impl NativeLink {
                 encoder: Arc::clone(&encoder),
                 resources,
                 restored,
+                peer: peer_slot,
             }),
         );
         let (requests, incoming) = flume::unbounded();
@@ -269,6 +279,7 @@ impl NativeLink {
                     watch.changed(goals.reads());
                     tasks.watch.forget();
                     automations.snapshot_taken();
+                    peer.snapshot_taken();
                     listings.sent = None;
                     transcripts.snapshot_taken();
                     buffers.snapshot_taken(snapshot.sequence);
@@ -295,6 +306,10 @@ impl NativeLink {
                         servers.woken().await;
                         Downstream::Mcp
                     };
+                    let registered = async {
+                        peer.woken().await;
+                        Downstream::Peer
+                    };
                     match future::or(
                         async { Downstream::Event(subscription.recv_async().await) },
                         future::or(
@@ -310,7 +325,7 @@ impl NativeLink {
                                                 let _ = queue_wakes.recv_async().await;
                                                 Downstream::Queue
                                             },
-                                            future::or(printed, published),
+                                            future::or(printed, future::or(published, registered)),
                                         ),
                                     ),
                                 ),
@@ -360,7 +375,8 @@ impl NativeLink {
                         Downstream::Automations
                         | Downstream::Queue
                         | Downstream::Buffers
-                        | Downstream::Mcp => Ok(Vec::new()),
+                        | Downstream::Mcp
+                        | Downstream::Peer => Ok(Vec::new()),
                         Downstream::Event(Err(_)) | Downstream::Reply(Err(_)) => return,
                     }
                 };
@@ -372,6 +388,7 @@ impl NativeLink {
                     frames.extend(transcripts.frame());
                     frames.extend(buffer_frames(buffers.updates(), &encoder)?);
                     frames.extend(mcp_frame(&mut servers, &encoder)?);
+                    frames.extend(peer_frame(&mut peer, &encoder)?);
                     Ok(frames)
                 }) {
                     Ok(frames) => write_frames(&mut output, &frames).await,
@@ -401,6 +418,8 @@ enum Downstream<E, R> {
     Buffers,
     /// The session's MCP servers published another snapshot.
     Mcp,
+    /// The session's peer registration or its group work changed.
+    Peer,
 }
 
 async fn write_frames(
@@ -444,6 +463,20 @@ fn mcp_frame(
         .map(|frame| {
             let json = serde_json::to_vec(&frame)?;
             raw(encoder.fit(json)?).map(WireChannelFrame::Mcp)
+        })
+        .transpose()
+}
+
+/// The peer frame, when the registration changed since the link last sent it, or its work
+/// moved.
+fn peer_frame(
+    peer: &mut PeerFeed,
+    encoder: &NativeEncoder,
+) -> io::Result<Option<WireChannelFrame>> {
+    peer.frame()
+        .map(|frame| {
+            let json = serde_json::to_vec(&frame)?;
+            raw(encoder.fit(json)?).map(WireChannelFrame::Peer)
         })
         .transpose()
 }
@@ -541,6 +574,7 @@ struct LinkChunks {
     encoder: Arc<NativeEncoder>,
     resources: SessionResourceSlot,
     restored: RestoredInterruption,
+    peer: PeerSlot,
 }
 
 impl ChunkSource for LinkChunks {
@@ -569,6 +603,10 @@ impl ChunkSource for LinkChunks {
 
     fn interrupted_transcript(&self, task_id: &str) -> Option<Arc<Vec<Message>>> {
         self.restored.transcript(task_id)
+    }
+
+    fn peer(&self) -> Option<PeerSession> {
+        self.peer.current()
     }
 }
 

@@ -57,7 +57,7 @@ pub(crate) use work::unix_tests::{
 pub use work::{
     AssignedWork, COMPLETION_REQUIRED, INVALID_GROUP, MAX_MEMBERSHIPS, MAX_OUTCOME_BYTES,
     ManagedWork, NOT_MEMBER, PAUSED_BY_CANCEL, SkippedWork, TOO_MANY_MEMBERSHIPS, WORK_POLL,
-    WorkAction, WorkNotice, parse_group,
+    WorkAction, WorkNotice, WorkTap, parse_group,
 };
 use work::{Assignments, check_memberships};
 
@@ -191,7 +191,7 @@ pub struct PeerDescriptor {
     pub busy: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerInfo {
     pub target: String,
     pub session_id: CaudraId,
@@ -267,7 +267,7 @@ impl PeerStatus {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerSummary {
     /// `@name`, or a word target for a peer without a messaging name.
     pub target: String,
@@ -484,10 +484,30 @@ pub struct HeldReview {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerReviewToken {
-    registration: Route,
-    sender: Route,
     message_id: String,
-    epoch: u64,
+    minted: Minted,
+}
+
+/// Where a review token was minted: by this process's registration, or by the host of a
+/// session copy, which keeps the token itself and names it by id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Minted {
+    Here {
+        registration: Route,
+        sender: Route,
+        epoch: u64,
+    },
+    Host(u64),
+}
+
+impl PeerReviewToken {
+    /// The token a session copy's host minted under `id` for its review of `message_id`.
+    pub(crate) fn hosted(message_id: String, id: u64) -> Self {
+        Self {
+            message_id,
+            minted: Minted::Host(id),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2816,10 +2836,12 @@ impl PeerSession {
                 .ok_or(NOT_HELD)?,
             text: item.delivery.text.clone(),
             token: PeerReviewToken {
-                registration: self.0.route.clone(),
-                sender: item.delivery.sender.route.clone(),
                 message_id: item.delivery.message_id.clone(),
-                epoch: state.epoch,
+                minted: Minted::Here {
+                    registration: self.0.route.clone(),
+                    sender: item.delivery.sender.route.clone(),
+                    epoch: state.epoch,
+                },
             },
         })
     }
@@ -2831,7 +2853,15 @@ impl PeerSession {
     ) -> Result<PeerDecisionResult, String> {
         let mut state = lock(&self.0.state);
         state.ensure_open()?;
-        if token.registration != self.0.route || token.epoch != state.epoch {
+        let Minted::Here {
+            registration,
+            sender,
+            epoch,
+        } = &token.minted
+        else {
+            return Err(STALE_REVIEW.into());
+        };
+        if *registration != self.0.route || *epoch != state.epoch {
             return Err(STALE_REVIEW.into());
         }
         state.reevaluate();
@@ -2839,7 +2869,7 @@ impl PeerSession {
             .inbox
             .iter()
             .position(|item| {
-                item.delivery.sender.route == token.sender
+                item.delivery.sender.route == *sender
                     && item.delivery.message_id == token.message_id
                     && matches!(item.state, ItemState::Held(_))
             })

@@ -10,8 +10,10 @@ use caudra_agent::agent::aside::AsideQuestion;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::context::ContextKey;
 use caudra_agent::native::{
-    TaskArchive, WireSelectedMode, WireShellOutput, WireTaskPage, WireValueRef, wire_transcript,
+    NO_PEER, TaskArchive, WirePeerRead, WireSelectedMode, WireShellOutput, WireTaskPage,
+    WireValueRef, wire_transcript,
 };
+use caudra_agent::peers::PeerSession;
 use caudra_agent::permissions::PermissionAnswer;
 use caudra_agent::session::control::{
     AgentCommand, AsideAsk, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
@@ -39,6 +41,7 @@ use flume::{Receiver, Sender};
 use smol::future;
 use smol::lock::RwLock;
 
+use super::peer::PeerReviews;
 use super::rpc::{
     OperationId, WireAgentCommand, WireAsideKind, WireAutomationSignal, WireAutopilotRequest,
     WireChunk, WireClientSpend, WireControlError, WireHold, WireImplementOpening, WireMcpCommand,
@@ -135,6 +138,8 @@ pub trait ChunkSource: Send + Sync {
     fn hold(&self, json: String) -> WireValueRef;
     /// The transcript an interrupted task saved before the session's reopening.
     fn interrupted_transcript(&self, task_id: &str) -> Option<Arc<Vec<Message>>>;
+    /// The session's peer registration as it stands.
+    fn peer(&self) -> Option<PeerSession>;
 }
 
 /// What a query reads: what the session's runtime answers, or what the link reads of the
@@ -283,6 +288,8 @@ pub struct HostRpc {
     /// Read by each pick the link asked until the session answered it, so a prompt the link
     /// asks after a pick resolves in what it picked.
     picks: Arc<RwLock<()>>,
+    /// The review tokens of the session's peer the link's client names by id.
+    reviews: Arc<PeerReviews>,
 }
 
 /// What a link holds still of the session for a workspace transition its tab runs. A hold
@@ -312,6 +319,7 @@ impl HostRpc {
             holds_for_removal: AtomicBool::new(false),
             transition: Arc::default(),
             picks: Arc::default(),
+            reviews: Arc::default(),
         }
     }
 
@@ -1045,6 +1053,7 @@ impl HostRpc {
             WireOperation::Read { read } => Box::pin(future::ready(Ok(WireOutcome::Chunk {
                 chunk: self.chunks.read(&read),
             }))),
+            WireOperation::PeerRead { read } => self.read_peer(read),
             WireOperation::Task { target, operation } => {
                 let controlling = self.answer(|reply| SessionRequest::Task {
                     target: target.into(),
@@ -1165,6 +1174,23 @@ impl HostRpc {
         let mut holds = locked(&self.transition);
         holds.releases += 1;
         holds.held.take()
+    }
+
+    /// What the session's peer registration answers `read`, read on the link as the host's own
+    /// tab reads it.
+    fn read_peer(&self, read: WirePeerRead) -> Pending {
+        let peer = self.chunks.peer();
+        let reviews = Arc::clone(&self.reviews);
+        Box::pin(async move {
+            let result = match peer {
+                Some(peer) => read
+                    .answer(&peer, |token| reviews.keep(token))
+                    .await
+                    .map(Box::new),
+                None => Err(NO_PEER.to_owned()),
+            };
+            Ok(WireOutcome::Peer { result })
+        })
     }
 
     /// The interrupted task's transcript, read from what the session's reopening found.
@@ -1953,6 +1979,10 @@ mod tests {
 
         fn interrupted_transcript(&self, task_id: &str) -> Option<Arc<Vec<Message>>> {
             (task_id == INTERRUPTED_TASK).then(|| Arc::new(interrupted_transcript()))
+        }
+
+        fn peer(&self) -> Option<PeerSession> {
+            None
         }
     }
 
