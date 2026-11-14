@@ -1,6 +1,7 @@
 import type { SessionConfigOption } from "@agentclientprotocol/sdk"
 
 import { awaitsAck, type WorkflowRun } from "@/acp/controls"
+import { MODE_OPTION } from "@/acp/wire"
 import type { RestoreMode } from "@/store/controls"
 
 export const RESTORE_MODES: Record<RestoreMode, string> = {
@@ -39,6 +40,26 @@ export function optionChoices(options: SessionConfigOption[], id: string): { val
     "group" in entry ? entry.options.map(({ value, name }) => ({ value, name })) : [{ value: entry.value, name: entry.name }]
   )
 }
+
+/** The value of the session's selected mode, or null where it lists no mode. */
+export function selectedMode(options: SessionConfigOption[]): string | null {
+  const option = options.find((entry) => entry.id === MODE_OPTION)
+  return option?.type === "select" ? option.currentValue : null
+}
+
+/** The selected mode's name and the name of the mode still in force while a
+ * switch to it waits for the session's work, or null once the selected mode
+ * is in force. */
+export function pendingMode(options: SessionConfigOption[], inForce: string | null): { selected: string; inForce: string } | null {
+  const selected = selectedMode(options)
+  if (inForce === null || selected === null || selected === inForce) return null
+  const choices = optionChoices(options, MODE_OPTION)
+  const name = (value: string) => choices.find((choice) => choice.value === value)?.name ?? value
+  return { selected: name(selected), inForce: name(inForce) }
+}
+
+export const pendingModeText = ({ selected, inForce }: { selected: string; inForce: string }) =>
+  `${selected} selected, ${inForce} in force until the work ends`
 
 export function failure(error: unknown): string {
   return error instanceof Error && error.message ? error.message : CONTROL_FAILED

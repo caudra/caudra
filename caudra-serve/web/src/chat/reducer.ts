@@ -1,11 +1,11 @@
 import type { ContentBlock } from "@agentclientprotocol/sdk"
 
-import { omittedCount } from "@/acp/meta"
+import { modeInForce, omittedCount } from "@/acp/meta"
 import { attribution, type Attribution, type StructuredEvent, type StructuredNotification } from "@/acp/structured"
 import { executionOf, isOpen } from "@/chat/calls"
 import { applyTool, callFields, defined, draftOf, markOpen, mint, notice, put, settled, tool, type Draft } from "@/chat/draft"
 import { NO_PREFILL, prefillAfter } from "@/chat/prefill"
-import { addUsage, lastKey, lastTurn, NO_TURNS, NO_USAGE, transcriptKeys, turnKeys, turnsBefore, turnUsage, type UsageTotals } from "@/chat/turns"
+import { addUsage, lastKey, lastTurn, NO_TURNS, NO_USAGE, transcriptKeys, turnKeys, turnsBefore, turnsWithout, turnUsage, type UsageTotals } from "@/chat/turns"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { mediaKey, promptMedia, type MediaItem } from "@/media/model"
 import type { ChatEvent, ChatItem, ChatSession, MessageItem, Role, Subagent, Transcript } from "@/chat/types"
@@ -46,6 +46,7 @@ export function emptySession(id: string, cwd: string | null, node: NodeId = SELF
     plan: [],
     configOptions: [],
     configOmitted: null,
+    inForce: null,
     turn: null,
     asks: [],
     subagents: [],
@@ -67,6 +68,7 @@ export function clearedSession(session: ChatSession): ChatSession {
     title: session.title,
     configOptions: session.configOptions,
     configOmitted: session.configOmitted,
+    inForce: session.inForce,
     readiness: session.readiness,
     blockedBy: session.blockedBy,
     interrupted: session.interrupted,
@@ -98,6 +100,17 @@ export function sessionBefore(session: ChatSession, key: string): ChatSession | 
     }
   }
   return { ...session, entities, turns, children, openCalls, totals, revision: session.revision + 1 }
+}
+
+/** The session without the prompt `key` this page showed for `promptId`,
+ * keeping what arrived after it. A turn the prompt still holds ends at `now`. */
+export function withoutPrompt(session: ChatSession, key: string, promptId: string, now: number | null): ChatSession | null {
+  const ours = session.turn?.promptId === promptId
+  const turns = turnsWithout(session.turns, key, ours ? now : undefined)
+  if (turns === null) return null
+  const entities = { ...session.entities }
+  delete entities[key]
+  return { ...session, entities, turns, turn: ours ? null : session.turn, revision: session.revision + 1 }
 }
 
 /** The stored message a message item's key names: `<role>:<id>`, or `thought:<id>:thought:<n>`
@@ -341,6 +354,7 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
               ? { ...option, currentValue: update.currentModeId }
               : option
           )
+          session.inForce = modeInForce(update._meta)
           return
         case "session_info_update":
           if (update.title) {
@@ -454,7 +468,10 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
       session.interrupted = null
       return
     case "notice":
-      notice(draft, event.text)
+      notice(draft, event.text, event.ended)
+      return
+    case "mode-in-force":
+      session.inForce = event.mode
       return
     case "interruption":
       session.interrupted = event.open ? (event.told ?? session.interrupted) : null

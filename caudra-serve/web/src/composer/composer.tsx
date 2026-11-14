@@ -52,6 +52,7 @@ import { QueueTray, type TrayHandle } from "@/composer/queue-tray"
 import { SendButton, SendHints } from "@/composer/send-button"
 import { SEND_DELIVERY, sendActionOf, type SendAction } from "@/composer/send-keys"
 import { Pickers } from "@/composer/pickers"
+import { pendingMode, pendingModeText } from "@/controls/model"
 import { ForkWarning } from "@/sessions/fork-button"
 import {
   commandSuggestions,
@@ -165,6 +166,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const [filesError, setFilesError] = useState<string | null>(null)
   const [knownFiles, setKnownFiles] = useState<ReadonlySet<string>>(() => new Set())
   const running = session.turn !== null
+  const pending = pendingMode(session.configOptions, session.inForce)
   const locked =
     session.readiness === "held"
       ? HELD_PLACEHOLDER
@@ -687,6 +689,11 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
           )}
         </div>
         {defers && locked === null && !queueEdit && <SendHints replace={lanes} />}
+        {pending && (
+          <p className="pt-1 text-xs text-muted-foreground" role="status" data-testid="mode-pending">
+            {pendingModeText(pending)}
+          </p>
+        )}
         {reading > 0 && (
           <p className="pt-1 text-xs text-muted-foreground" role="status">
             Reading files…

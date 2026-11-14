@@ -1,4 +1,4 @@
-import { interrupted, interruptionOpen, omittedCount, workingDirectory } from "@/acp/meta"
+import { interrupted, interruptionOpen, modeInForce, omittedCount, workingDirectory } from "@/acp/meta"
 import type { ChatPlacement } from "@/center/model"
 import { rewoundSession } from "@/composer/rewind"
 import { emptySession } from "@/chat/reducer"
@@ -239,7 +239,7 @@ function replay(ctx: Ctx, restoration: Restoration) {
   emit(ctx, { type: "Load", key: restoration.key, channel: restoration.channel, restoration: restoration.id, sessionId, cwd: restoration.placed! })
 }
 
-function loadAnswered(ctx: Ctx, restoration: Restoration, configOptions: Extract<Msg, { type: "LoadAnswered" }>["configOptions"], meta: unknown) {
+function loadAnswered(ctx: Ctx, restoration: Restoration, { configOptions, meta, modesMeta }: Extract<Msg, { type: "LoadAnswered" }>) {
   const { sessionId } = restoration
   emit(ctx, { type: "ReceiveSessionMeta", sessionId, meta })
   const working = workingDirectory(meta)
@@ -252,6 +252,7 @@ function loadAnswered(ctx: Ctx, restoration: Restoration, configOptions: Extract
     enqueue(ctx, sessionId, { type: "interruption", told: interrupted(meta), open: interruptionOpen(meta) })
     for (const event of held) enqueue(ctx, sessionId, event)
     enqueue(ctx, sessionId, { type: "config", configOptions, omitted: omittedCount(meta) })
+    enqueue(ctx, sessionId, { type: "mode-in-force", mode: modeInForce(modesMeta) })
     enqueue(ctx, sessionId, { type: "ready" })
     flush(ctx)
     patchSession(ctx, sessionId, { catchingUp: false })
@@ -547,7 +548,7 @@ export function handleLoad(ctx: Ctx, msg: Msg): boolean {
       if (restoration) fail(ctx, restoration, msg.error)
       return true
     case "LoadAnswered":
-      if (restoration) loadAnswered(ctx, restoration, msg.configOptions, msg.meta)
+      if (restoration) loadAnswered(ctx, restoration, msg)
       return true
     case "LoadFailed":
       if (restoration) loadFailed(ctx, restoration, msg.error)

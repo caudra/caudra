@@ -115,6 +115,10 @@ export const PLAN_CHOICE_FEATURE = "prompt/planChoice"
 export const PLAN_CHOICE_KIND = "planChoice"
 /** The JSON-RPC code (Invalid Request) a refusal for a Plan choice comes with. */
 export const PLAN_CHOICE_CODE = -32600
+/** The `error.data.kind` of a Plan prompt whose start could not stop the work outside Plan, which left nothing of it queued. */
+export const STOP_FAILED_KIND = "stopFailed"
+export const stopFailedText = (details: string) =>
+  `The running work did not stop, so the Plan prompt did not run: ${details}. Send it again to retry.`
 /** How a prompt that would plan behind Build work goes in: next in the queue, or in place of that work. */
 export type PlanChoice = "queue" | "stop"
 /** The words of the TUI's own Plan choice, so both ask the same question. */

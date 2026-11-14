@@ -29,6 +29,7 @@ import {
 } from "@/acp/controls"
 import {
   ACTION_LABELS,
+  actionLabel,
   COLLAPSE_LABEL,
   DELIVERY_TIPS,
   DISMISS_LABEL,
@@ -53,10 +54,13 @@ import {
   TOGETHER_LABEL,
   TRAY_LABEL,
   traySections,
+  WAITS_FOR_WORK_TEXT,
   waitingCount,
+  waitsForWork,
   type DropTarget,
   type QueueAbilities,
   type QueueAction,
+  type QueueMode,
   type QueueMove,
 } from "@/composer/lanes"
 import { AREA_ATTRIBUTE, ROW_ATTRIBUTE, SECTION_ATTRIBUTE, useQueueDrag } from "@/composer/sortable"
@@ -68,6 +72,7 @@ import {
   DropdownMenuShortcut,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
+import { selectedMode } from "@/controls/model"
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
 import { useSmallScreen } from "@/hooks/use-mobile"
 import { isTextField } from "@/lib/soft-keyboard"
@@ -97,15 +102,18 @@ interface HeldFocus {
   element: HTMLElement
 }
 
-function rowLabel(item: OwnerQueueItem): string {
-  return item.lane === "compact" ? item.summary : `${item.summary}. ${rowMeta(item).join(", ")}`
+function rowLabel(item: OwnerQueueItem, mode: QueueMode): string {
+  return item.lane === "compact" ? item.summary : `${item.summary}. ${rowMeta(item, mode).join(", ")}`
 }
 
-function rowMeta(item: OwnerQueueItem): string[] {
+function rowMeta(item: OwnerQueueItem, mode: QueueMode): string[] {
   if (item.editing) return [EDITING_TEXT]
-  return [controllerLabel(item.controller), item.mode ? MODE_NAMES[item.mode] : null, attachmentText(item.attachments)].filter(
-    (part): part is string => part !== null
-  )
+  return [
+    controllerLabel(item.controller),
+    item.mode ? MODE_NAMES[item.mode] : null,
+    waitsForWork(item, mode) ? WAITS_FOR_WORK_TEXT : null,
+    attachmentText(item.attachments),
+  ].filter((part): part is string => part !== null)
 }
 
 function laneMove(item: OwnerQueueItem, action: "guide" | "next"): QueueMove {
@@ -306,6 +314,9 @@ function TrayBody({
   const send = useApp((state) => sessionFeatures(state, sessionId).includes(QUEUE_SEND_FEATURE))
   const replace = useApp((state) => sessionFeatures(state, sessionId).includes(QUEUE_REPLACE_FEATURE))
   const content = useApp((state) => sessionFeatures(state, sessionId).includes(QUEUE_CONTENT_FEATURE))
+  const selected = useApp((state) => selectedMode(state.sessions[sessionId]?.configOptions ?? []))
+  const inForce = useApp((state) => state.sessions[sessionId]?.inForce ?? null)
+  const mode: QueueMode = { selected, inForce }
   const editing = useApp((state) => controlsOf(state, sessionId).queueEdit?.id ?? null)
   const changeOwnerQueue = useApp((state) => state.changeOwnerQueue)
   const moveQueued = useApp((state) => state.moveQueued)
@@ -513,7 +524,7 @@ function TrayBody({
               </h3>
               <ol className="flex flex-col gap-1">
                 {items.map((item) => {
-                  const actions = ready && editing !== item.id ? queueActions(queue.items, item, abilities) : []
+                  const actions = ready && editing !== item.id ? queueActions(queue.items, item, abilities, mode) : []
                   const draggable = ready && runOf(queue.items, item.id).length > 0
                   const dragged = dragging?.id === item.id
                   const badged = dragged ? badge : null
@@ -525,7 +536,7 @@ function TrayBody({
                       data-testid="owner-queued-prompt"
                       data-lane={item.lane}
                       tabIndex={item === roving ? 0 : -1}
-                      aria-label={rowLabel(item)}
+                      aria-label={rowLabel(item, mode)}
                       aria-describedby={helpId}
                       aria-current={editing === item.id ? "true" : undefined}
                       onFocus={(event) => holdFocus(event, item)}
@@ -554,7 +565,7 @@ function TrayBody({
                         <p className={expanded.has(item.id) ? "whitespace-pre-wrap" : "line-clamp-2"} data-testid="queue-row-text">
                           {item.summary}
                         </p>
-                        <p className="queue-row-meta">{item.lane === "compact" ? COMPACT_TEXT : rowMeta(item).join(" · ")}</p>
+                        <p className="queue-row-meta">{item.lane === "compact" ? COMPACT_TEXT : rowMeta(item, mode).join(" · ")}</p>
                       </div>
                       {badged && (
                         <span className="queue-drag-badge" data-refused={target === null ? "" : undefined} data-testid="queue-drag-badge">
@@ -589,7 +600,7 @@ function TrayBody({
                               variant={action === "delete" ? "destructive" : "default"}
                               onSelect={() => void run(action, item)}
                             >
-                              {ACTION_LABELS[action]}
+                              {actionLabel(action, item, mode)}
                               {ACTION_KEYS[action] && <DropdownMenuShortcut aria-hidden>{ACTION_KEYS[action]}</DropdownMenuShortcut>}
                             </DropdownMenuItem>
                           ))}

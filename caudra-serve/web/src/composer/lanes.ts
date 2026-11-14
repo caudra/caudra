@@ -36,6 +36,9 @@ export const DELIVERY_TIPS: Record<QueueDelivery, string> = {
 export const MODE_NAMES = { build: "Build", plan: "Plan" } as const
 
 export const EDITING_TEXT = "Being edited in the TUI"
+export const WAITS_FOR_WORK_TEXT = "Waits for the work to end"
+/** The takeover's label on a Plan prompt that waits for work: on an idle session no run is there to replace. */
+export const STOP_WORK_LABEL = "Stop work and run"
 export const ROW_MENU_LABEL = "Queued prompt actions"
 export const TRAY_LABEL = "Prompt queue"
 export const COLLAPSE_LABEL = "Collapse the queue"
@@ -63,6 +66,30 @@ export const ACTION_LABELS: Record<QueueAction, string> = {
   next: "Move to Up next",
   replace: "Replace current run",
   delete: "Delete",
+}
+
+/** The session's mode as the tray weighs an entry: the mode it routes
+ * prompts to, and the one still in force while a switch to it waits. */
+export interface QueueMode {
+  selected: string | null
+  inForce: string | null
+}
+
+/** Whether `item` is a Plan prompt that waits until the work running outside
+ * Plan ends, as a switch into Plan that waits for it says. */
+export function waitsForWork(item: OwnerQueueItem, mode: QueueMode): boolean {
+  return item.mode === "plan" && mode.selected === "plan" && mode.inForce !== null && mode.inForce !== "plan" && DRAGGABLE.has(item.lane)
+}
+
+/** The label of `action` in `item`'s menu. */
+export function actionLabel(action: QueueAction, item: OwnerQueueItem, mode: QueueMode): string {
+  return action === "replace" && waitsForWork(item, mode) ? STOP_WORK_LABEL : ACTION_LABELS[action]
+}
+
+/** Whether the session refuses to send `item` now or let it take over, as a
+ * Plan prompt kept through a switch out of Plan. */
+function missesPlanTarget(item: OwnerQueueItem, mode: QueueMode): boolean {
+  return item.mode === "plan" && mode.selected !== null && mode.selected !== "plan"
 }
 
 /** What the session lists of the queue controls past `queue/lanes`. */
@@ -156,16 +183,16 @@ function plainText(attachments: QueueAttachments | undefined): boolean {
 }
 
 /** The menu of `item`, filtered as the TUI's queue actions filter it, and by what the session offers. */
-export function queueActions(items: readonly OwnerQueueItem[], item: OwnerQueueItem, abilities: QueueAbilities): QueueAction[] {
+export function queueActions(items: readonly OwnerQueueItem[], item: OwnerQueueItem, abilities: QueueAbilities, mode: QueueMode): QueueAction[] {
   if (item.editing || item.lane === "submitted") return []
   const actions: QueueAction[] = []
-  if (item.lane === "held" && abilities.send) actions.push("send")
+  if (item.lane === "held" && abilities.send && !missesPlanTarget(item, mode)) actions.push("send")
   if (EDITABLE.has(item.lane) && (abilities.content || plainText(item.attachments))) actions.push("edit")
   if (stepPlace(items, item.id, true) !== undefined) actions.push("up")
   if (stepPlace(items, item.id, false) !== undefined) actions.push("down")
   if (item.lane === "queue") actions.push("guide")
   if (item.lane === "steer") actions.push("next")
-  if (abilities.replace && DRAGGABLE.has(item.lane)) actions.push("replace")
+  if (abilities.replace && DRAGGABLE.has(item.lane) && !missesPlanTarget(item, mode)) actions.push("replace")
   actions.push("delete")
   return actions
 }

@@ -102,8 +102,8 @@ export function opens(key: string, features: string[] = []): ChatStep {
 }
 
 /** Answers the pending load of `sessionId` with its replay done. */
-export function loads(sessionId: string, meta: unknown = undefined): ChatStep {
-  return effects.resolve("Load", ({ restoration }) => ({ type: "LoadAnswered", restoration, configOptions: [], meta }), { sessionId })
+export function loads(sessionId: string, meta: unknown = undefined, modesMeta: unknown = undefined): ChatStep {
+  return effects.resolve("Load", ({ restoration }) => ({ type: "LoadAnswered", restoration, configOptions: [], meta, modesMeta }), { sessionId })
 }
 
 /** Answers the pending ask where `sessionId` works with where the page has it. */

@@ -79,7 +79,8 @@ export function failure(error: unknown): Failure {
   if (error instanceof SignedOut) return { message: error.message, signedOut: true }
   if (!(error instanceof RequestError)) return { message: message(error) }
   const kind = kindOf(error.data)
-  return { message: message(error), code: error.code, ...(kind === null ? {} : { kind }) }
+  const details = reason(error.data)
+  return { message: message(error), code: error.code, ...(kind === null ? {} : { kind }), ...(details === null ? {} : { details }) }
 }
 
 function thrown(error: Failure): Error {
@@ -324,7 +325,7 @@ export function createChatRuntime(
         over(
           effect.channel,
           (through) => through.loadSession(effect.sessionId, effect.cwd),
-          (loaded) => ({ type: "LoadAnswered", restoration: effect.restoration, configOptions: loaded.configOptions ?? [], meta: loaded._meta }),
+          (loaded) => ({ type: "LoadAnswered", restoration: effect.restoration, configOptions: loaded.configOptions ?? [], meta: loaded._meta, modesMeta: loaded.modes?._meta }),
           (error) => ({ type: "LoadFailed", restoration: effect.restoration, error })
         )
         return
