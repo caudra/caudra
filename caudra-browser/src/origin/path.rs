@@ -25,8 +25,8 @@ const LIBRARY_MARKERS: &[&str] = &[
     "react_jsx",
 ];
 const LIBRARY_PREFIXES: &[&str] = &["webpack/"];
-const DEV_DOMAINS: &[&str] = &[".localhost", ".local"];
-const LOCALHOST: &str = "localhost";
+/// Name suffixes reachable only on this machine, the local network, or a Tailscale tailnet.
+const DEV_DOMAINS: &[&str] = &[".localhost", ".local", ".ts.net"];
 const SHARED_FIRST_OCTET: u8 = 100;
 const SHARED_SECOND_MASK: u8 = 0xC0;
 const SHARED_SECOND_PREFIX: u8 = 64;
@@ -79,8 +79,8 @@ pub(crate) fn is_library(path: &str) -> bool {
             .any(|prefix| path.starts_with(prefix))
 }
 
-/// Whether `url` is likely an app under development: a file, loopback, a `.localhost` or `.local`
-/// name, or a private, link-local or shared address.
+/// Whether `url` is likely an app under development: a file, loopback, a one-word host name, a
+/// `.localhost`, `.local` or Tailscale `.ts.net` name, or a private, link-local or shared address.
 pub(crate) fn dev_host(url: &Url) -> bool {
     match url.scheme() {
         "file" => return true,
@@ -90,7 +90,7 @@ pub(crate) fn dev_host(url: &Url) -> bool {
     match url.host() {
         Some(Host::Domain(name)) => {
             let name = name.trim_end_matches('.').to_ascii_lowercase();
-            name == LOCALHOST || DEV_DOMAINS.iter().any(|suffix| name.ends_with(suffix))
+            !name.contains('.') || DEV_DOMAINS.iter().any(|suffix| name.ends_with(suffix))
         }
         Some(Host::Ipv4(address)) => private_v4(address),
         Some(Host::Ipv6(address)) => private_v6(address),
@@ -182,6 +182,9 @@ mod tests {
     #[test_case("http://localhost:3000/", true ; "localhost")]
     #[test_case("http://app.localhost/", true ; "localhost_subdomain")]
     #[test_case("http://printer.local/", true ; "mdns")]
+    #[test_case("https://box.tailnet-name.ts.net/", true ; "tailscale_magic_dns")]
+    #[test_case("http://box:5173/", true ; "one_word_host")]
+    #[test_case("https://ts.net.example.com/", false ; "tailscale_suffix_elsewhere")]
     #[test_case("http://127.0.0.1:8080/", true ; "loopback_v4")]
     #[test_case("http://[::1]/", true ; "loopback_v6")]
     #[test_case("http://192.168.1.4/", true ; "private_v4")]
