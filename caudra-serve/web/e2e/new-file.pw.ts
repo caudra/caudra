@@ -1,0 +1,116 @@
+import { test, expect, type Page } from "@playwright/test"
+import { execFile } from "node:child_process"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+import { promisify } from "node:util"
+
+const UNTITLED = "Untitled-1"
+const FOLDER = "notes/new"
+const SAVED = "untitled-1.rs"
+const SCRIPT = "#!/usr/bin/env python3\nprint('hello')\n"
+const RUST = "fn main() {}\n"
+const REPLACEMENT = "fn replaced() {}\n"
+const DRAFTS_KEY = "caudra-untitled"
+const exec = promisify(execFile)
+
+async function startIn(page: Page, name: string): Promise<string> {
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const root = join(runtime.project, name)
+  await mkdir(root, { recursive: true })
+  await writeFile(join(root, "README.md"), "# New files\n")
+  await exec("git", ["init", "-b", name], { cwd: root, env: runtime.env })
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  if (!(await page.getByTestId("cwd").isVisible())) await page.getByText("Advanced directory", { exact: true }).click()
+  await page.getByTestId("cwd").fill(root)
+  await page.getByTestId("new-session").click()
+  await expect(page.getByTestId("prompt")).toBeVisible()
+  await page.waitForURL(/\/sessions\/[^/?]+/)
+  return root
+}
+
+const editor = (page: Page) => page.getByRole("textbox", { name: `Editor for ${UNTITLED}`, exact: true })
+const languageButton = (page: Page) => page.getByTestId("language-button").filter({ visible: true })
+
+/** Opens a new file and types into it. A phone keeps its keyboard down until the editor is tapped. */
+async function newFile(page: Page, phone: boolean) {
+  await page.getByRole("button", { name: "New tab", exact: true }).filter({ visible: true }).first().click()
+  await page.getByTestId("new-file").click()
+  if (phone) {
+    await expect(editor(page)).toBeVisible()
+    await expect(editor(page)).not.toBeFocused()
+    await editor(page).tap()
+  }
+  await expect(editor(page)).toBeFocused()
+}
+
+async function saveAs(page: Page) {
+  await page.getByRole("button", { name: "Save…", exact: true }).filter({ visible: true }).click()
+  const dialog = page.getByTestId("save-as")
+  await dialog.getByRole("combobox", { name: "Folder path" }).fill(FOLDER)
+  await expect(dialog.getByRole("textbox", { name: "File name" })).toHaveValue(SAVED)
+  return dialog
+}
+
+test("a new file detects its language, keeps its text through a reload, and saves where it is told", async ({ page }, info) => {
+  const root = await startIn(page, `new-file-${info.project.name}`)
+  const phone = info.project.name === "phone"
+  await newFile(page, phone)
+  await expect(page.getByRole("button", { name: "Select a language" })).toBeVisible()
+
+  await page.keyboard.type(SCRIPT)
+  await expect(languageButton(page)).toHaveText("Python")
+  await page.reload()
+  await expect(editor(page)).toContainText("print('hello')")
+
+  await languageButton(page).click()
+  await page.getByRole("combobox", { name: "Language" }).fill("Rust")
+  await page.keyboard.press("Enter")
+  await expect(languageButton(page)).toHaveText("Rust")
+  await editor(page).click()
+  await page.keyboard.press("ControlOrMeta+a")
+  await page.keyboard.type(RUST)
+
+  const dialog = await saveAs(page)
+  await expect(dialog.getByTestId("save-as-path")).toHaveText(join(root, FOLDER, SAVED))
+  await dialog.getByRole("button", { name: "Save", exact: true }).click()
+
+  await expect(page.locator(`[data-testid="file-tab"][data-path="${FOLDER}/${SAVED}"]`)).toBeVisible()
+  await expect(page.getByTestId("untitled-tab")).toHaveCount(0)
+  expect(await readFile(join(root, FOLDER, SAVED), "utf8")).toBe(RUST)
+  expect(await page.evaluate((key) => localStorage.getItem(key), DRAFTS_KEY)).toBeNull()
+
+  await newFile(page, phone)
+  await page.keyboard.type(REPLACEMENT)
+  await languageButton(page).click()
+  await page.getByRole("combobox", { name: "Language" }).fill("Rust")
+  await page.keyboard.press("Enter")
+  const replacing = await saveAs(page)
+  await replacing.getByRole("button", { name: "Save", exact: true }).click()
+  await expect(replacing.getByRole("heading", { name: `Replace ${SAVED}?` })).toBeVisible()
+  await replacing.getByRole("button", { name: "Replace", exact: true }).click()
+  await expect(page.getByTestId("untitled-tab")).toHaveCount(0)
+  expect(await readFile(join(root, FOLDER, SAVED), "utf8")).toBe(REPLACEMENT)
+  await page.getByRole("button", { name: `Close ${SAVED}` }).filter({ visible: true }).click()
+})
+
+test("Alt+N opens the New picker, and closing an untitled file with text asks to save it", async ({ page }, info) => {
+  await startIn(page, `new-file-close-${info.project.name}`)
+  await page.getByRole("heading", { name: "Caudra", exact: true }).click()
+  await page.keyboard.press("Alt+n")
+  const picker = page.getByRole("dialog", { name: "New", exact: true })
+  await expect(picker.getByTestId("new-chat")).toHaveAttribute("aria-selected", "true")
+  await page.keyboard.press("ArrowDown")
+  await page.keyboard.press("Enter")
+  if (info.project.name === "phone") await editor(page).tap()
+  await expect(editor(page)).toBeFocused()
+
+  await page.keyboard.type("draft")
+  await page.getByRole("button", { name: `Close ${UNTITLED}` }).filter({ visible: true }).click()
+  await expect(page.getByRole("heading", { name: `Save changes to ${UNTITLED}?` })).toBeVisible()
+  await page.getByRole("button", { name: "Don't save", exact: true }).click()
+
+  await expect(page.getByTestId("untitled-tab")).toHaveCount(0)
+  expect(await page.evaluate((key) => localStorage.getItem(key), DRAFTS_KEY)).toBeNull()
+})

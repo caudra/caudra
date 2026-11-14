@@ -7,6 +7,7 @@ import { oneDarkHighlightStyle } from "@codemirror/theme-one-dark"
 import { getNonce } from "get-nonce"
 
 import { watchEditorSelection } from "@/chat/cite-source"
+import { moveKeyboardTo } from "@/lib/soft-keyboard"
 import { changeGutter, setChanges, type FileChanges } from "./change-gutter"
 import { compareConflict, conflictMarkers } from "./conflict-markers"
 import { editing, reading } from "./editing"
@@ -79,14 +80,14 @@ export default function CodeEditor(props: Props) {
       ],
     }) })
     view.current = editor
-    if (current.current.autoFocus) editor.focus()
+    const focusing = current.current.autoFocus ? requestAnimationFrame(() => moveKeyboardTo(editor.contentDOM)) : null
     const unwatch = watchEditorSelection(host.current, () => {
       const { from, to, empty } = editor.state.selection.main
       const { doc } = editor.state
       return empty ? null : { text: editor.state.sliceDoc(from, to), from: doc.lineAt(from).number, to: doc.lineAt(Math.max(from, to - 1)).number }
     })
     const unfollow = followTheme(editor, highlight)
-    return () => { unwatch(); unfollow(); view.current = null; editor.destroy() }
+    return () => { if (focusing !== null) cancelAnimationFrame(focusing); unwatch(); unfollow(); view.current = null; editor.destroy() }
   }, [props.path])
   useEffect(() => {
     const editor = view.current
