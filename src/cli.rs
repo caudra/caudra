@@ -201,7 +201,12 @@ pub struct Cli {
     pub link: Vec<String>,
 
     /// Open the session another node runs, addressed as <node>/<session>, in a tab of its own; repeat for more. Needs [experimental] serve and a link to a hub that reaches the node
-    #[arg(long, value_name = "NODE/SESSION", conflicts_with = "print")]
+    #[arg(
+        long,
+        value_name = "NODE/SESSION",
+        conflicts_with = "print",
+        allow_hyphen_values = true
+    )]
     pub attach: Vec<SessionAddress>,
 
     /// Give the initial session this cross-session messaging name instead of a generated one; a new session also takes it as its title
@@ -2853,6 +2858,20 @@ mod tests {
         let cli = Cli::try_parse_from(["caudra", "--prompt", "-v is broken"]).unwrap();
 
         assert_eq!(cli.prompt.as_deref(), Some("-v is broken"));
+    }
+
+    #[test_case("DnQx3vK/CessP4gmzDyKuw7PHSTkd" ; "plain_node")]
+    #[test_case("-DnQx3vK/CessP4gmzDyKuw7PHSTkd" ; "node_with_a_leading_hyphen")]
+    fn attach_takes_any_node_id(address: &str) {
+        let cli = Cli::try_parse_from(["caudra", "--attach", address]).unwrap();
+
+        assert_eq!(
+            cli.attach
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [address]
+        );
     }
 
     #[test]
