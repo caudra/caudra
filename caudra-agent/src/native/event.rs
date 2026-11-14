@@ -211,6 +211,8 @@ pub enum WireEvent {
         message_id: Option<CaudraId>,
         text: String,
         images: Vec<ImageSource>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replaced: bool,
     },
     QueueBatchConsumed {
         items: Vec<WireQueueConsumedItem>,
@@ -819,11 +821,13 @@ impl Project for AgentEvent {
                 message_id,
                 text,
                 images,
+                replaced,
             } => WireEvent::QueueItemConsumed {
                 id: *id,
                 message_id: *message_id,
                 text: text.clone(),
                 images: images.clone(),
+                replaced: *replaced,
             },
             Self::QueueBatchConsumed { items } => WireEvent::QueueBatchConsumed {
                 items: items.project(),
@@ -1269,11 +1273,13 @@ impl FromWire for AgentEvent {
                 message_id,
                 text,
                 images,
+                replaced,
             } => Self::QueueItemConsumed {
                 id,
                 message_id,
                 text,
                 images,
+                replaced,
             },
             WireEvent::QueueBatchConsumed { items } => Self::QueueBatchConsumed {
                 items: FromWire::from_wire(items)?,
@@ -1705,6 +1711,7 @@ pub(crate) mod tests {
             message_id: Some(CaudraId::generate()),
             text: TEXT.to_owned(),
             images: vec![image()],
+            replaced: false,
         }
     }
 
@@ -2357,6 +2364,26 @@ pub(crate) mod tests {
         let sent = wire_json(&envelope(event));
         let body = &sent["envelope"]["event"]["body"];
         assert_eq!(body.pointer(pointer), Some(&expected), "{body}");
+    }
+
+    #[test_case(true, Some(json!(true)) ; "a_replacement")]
+    #[test_case(false, None ; "guidance")]
+    fn a_consumed_replacement_says_so(replaced: bool, sent_as: Option<Value>) {
+        let sent = envelope(AgentEvent::QueueItemConsumed {
+            id: QueueItemId::new(),
+            message_id: None,
+            text: TEXT.to_owned(),
+            images: Vec::new(),
+            replaced,
+        });
+
+        let body = &wire_json(&sent)["envelope"]["event"]["body"];
+
+        assert_eq!(body.get("replaced"), sent_as.as_ref(), "{body}");
+        assert!(matches!(
+            reversed(&sent).event,
+            AgentEvent::QueueItemConsumed { replaced: read, .. } if read == replaced
+        ));
     }
 
     #[test_case(None, None ; "a_withdrawal_leaves_it_out")]

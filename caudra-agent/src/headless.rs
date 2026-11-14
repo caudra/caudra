@@ -4,9 +4,7 @@ use std::fmt::Display;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-#[cfg(debug_assertions)]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 use std::{io, mem};
@@ -131,6 +129,7 @@ use crate::session_fork::{
     SessionForkError, before_prompt, bind_plan, copy_plan, fork_stored_session,
     fork_stored_session_before, last_prompt, stored_prompt,
 };
+use crate::task_guidance::TaskGuidance;
 use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use crate::tools::{
     FileReadTracker, LocalTools, PathLocks, ToolAudience, ToolContext, ToolFilter, ToolRegistry,
@@ -141,9 +140,9 @@ use crate::{
     AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AnswerBroker,
     ConversationControl, DoneReason, Envelope, EventSender, GoalHandle, GoalSnapshot, McpHandle,
     McpSession, OpenTurn, PermissionsConfig, SessionMailbox, SettingsChange, SharedHistory,
-    SteeringQueue, StoredSession, SubagentHistorySnapshot, SubagentHistoryStore, SubagentTaskSpec,
-    ThinkingConfig, ToolDoneEvent, ToolOutput, ToolOutputLines, commits, mentions,
-    open_stored_session_with_cursor, record_tool_call, template,
+    StoredSession, SubagentHistorySnapshot, SubagentHistoryStore, SubagentTaskSpec, ThinkingConfig,
+    ToolDoneEvent, ToolOutput, ToolOutputLines, commits, mentions, open_stored_session_with_cursor,
+    record_tool_call, template,
 };
 
 mod handle;
@@ -459,6 +458,7 @@ impl SessionStore {
         created: bool,
         lease: Arc<SessionLease>,
     ) -> Self {
+        let started = Instant::now();
         session.meta.activity = Some(crate::recover_session_activity(&session));
         let database = SessionDatabase::open(&dir)
             .map_err(|error| warn!(%error, "session database unavailable"))
@@ -473,8 +473,11 @@ impl SessionStore {
                 warn!(%error, "failed to resolve active history for subagent restoration");
                 Vec::new()
             });
+        let reachability_started = Instant::now();
         let tasks = ReachableTasks::of(&active_history, &session);
-        let subagent_messages = tasks
+        let reachability_ms = reachability_started.elapsed().as_millis() as u64;
+        let restore_started = Instant::now();
+        let subagent_messages: HashMap<_, _> = tasks
             .histories(&session)
             .filter_map(
                 |(task_id, items)| match History::restored(items.as_ref().clone()) {
@@ -486,6 +489,15 @@ impl SessionStore {
                 },
             )
             .collect();
+        info!(
+            session_id = %session.id,
+            reachable_ids = tasks.ids.len(),
+            subagent_streams = subagent_messages.len(),
+            reachability_ms,
+            subagent_restore_ms = restore_started.elapsed().as_millis() as u64,
+            total_ms = started.elapsed().as_millis() as u64,
+            "session store restored"
+        );
         let specs = session
             .subagent_task_specs()
             .iter()
@@ -2654,6 +2666,11 @@ struct InteractiveModeRoute {
     /// Notified by each selection and adoption, so a move into plan that waits on the
     /// session's work is weighed again.
     changed: Event,
+    /// The selection the session's record keeps, which a front end that selects its own mode
+    /// has yet to select: its first selection is weighed against it.
+    baseline: Option<AgentMode>,
+    /// Whether runs nobody prompted wait for such a front end's first selection.
+    front_end_pending: AtomicBool,
 }
 
 struct ModeAdoption {
@@ -2664,8 +2681,23 @@ struct ModeAdoption {
 
 impl InteractiveModeRoute {
     /// The route of a session that opens with `selected` chosen while `in_force` runs, which
-    /// leaves a selection the session has yet to adopt pending.
-    fn new(policy: AdoptionPolicy, selected: Option<AgentMode>, in_force: &AgentMode) -> Self {
+    /// leaves a selection the session has yet to adopt pending. A front end that
+    /// `selects_own_mode` selects nothing yet: `selected` is only what its first selection is
+    /// weighed against, and runs nobody prompted wait for that selection.
+    fn new(
+        policy: AdoptionPolicy,
+        selected: Option<AgentMode>,
+        in_force: &AgentMode,
+        selects_own_mode: bool,
+    ) -> Self {
+        if selects_own_mode {
+            return Self {
+                policy,
+                baseline: selected,
+                front_end_pending: AtomicBool::new(true),
+                ..Self::default()
+            };
+        }
         let adoption = selected
             .as_ref()
             .filter(|selected| *selected != in_force)
@@ -2685,10 +2717,11 @@ impl InteractiveModeRoute {
         self.adoption.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Selects `mode` for the next run and leaves its adoption pending. Changes
-    /// that pile up before one is adopted keep the mode the session last applied: `in_force` in
-    /// a session that adopts at once. Says whether that session's selection changed, weighed
-    /// against the mode in force before anything was selected.
+    /// Selects `mode` for the next run, leaves its adoption pending, and lets runs nobody
+    /// prompted start. Changes that pile up before one is adopted keep the mode the session last
+    /// applied: `in_force` in a session that adopts at once. Says whether that session's
+    /// selection changed, weighed before anything was selected against the record's selection,
+    /// else the mode in force.
     fn select(
         &self,
         mode: AgentMode,
@@ -2717,8 +2750,32 @@ impl InteractiveModeRoute {
             applied_planning,
         });
         drop(adoption);
+        self.front_end_pending.store(false, Ordering::Release);
         self.changed.notify(usize::MAX);
-        self.policy == AdoptionPolicy::Immediate && previous.as_deref().unwrap_or(in_force) != &mode
+        self.policy == AdoptionPolicy::Immediate
+            && previous
+                .as_deref()
+                .or(self.baseline.as_ref())
+                .unwrap_or(in_force)
+                != &mode
+    }
+
+    /// Lets runs nobody prompted start, as a front end's first selection does, and weighs a
+    /// waiting move into plan again.
+    fn release_front_end(&self) {
+        self.front_end_pending.store(false, Ordering::Release);
+        self.changed.notify(usize::MAX);
+    }
+
+    /// Resolves once a front end that selects its own mode selected one, at once for any other.
+    async fn front_end_selected(&self) {
+        loop {
+            let listener = self.changed.listen();
+            if !self.front_end_pending.load(Ordering::Acquire) {
+                return;
+            }
+            listener.await;
+        }
     }
 
     fn planning(&self) -> bool {
@@ -2736,6 +2793,13 @@ impl InteractiveModeRoute {
                 .adoption()
                 .as_ref()
                 .is_some_and(|adoption| !adoption.applied_planning)
+    }
+
+    /// The mode `in_force` while plan is selected and not yet in force, in a session that adopts
+    /// at once: a move into plan waits, or its adoption failed.
+    fn pending_in_force(&self, in_force: &AgentMode) -> Option<SelectedMode> {
+        (self.policy == AdoptionPolicy::Immediate && self.planning() && !in_force.is_planning())
+            .then(|| SelectedMode::from(in_force))
     }
 
     /// Adopts a pending mode change between runs, with both locks held. Only a move into plan
@@ -2795,15 +2859,15 @@ struct ModeSelector {
     background: Option<BackgroundTasks>,
     subagents: Arc<CancelMap<String>>,
     queue: SessionQueue,
-    in_force: Arc<ArcSwap<AgentMode>>,
     latch: Arc<StopLatch>,
     store: Weak<Mutex<Option<SessionStore>>>,
+    mailbox: Option<SessionMailbox>,
 }
 
 impl ModeSelector {
     /// A session that adopts at once calls off the runs owed since a selection that changed
     /// its mode, adopts a move into plan only once the work outside plan finished, and saves
-    /// the modes it adopts when they changed, as the run loop does.
+    /// the modes it keeps when they changed, adopted or not, as the run loop does.
     async fn select(
         self,
         mode: AgentMode,
@@ -2813,35 +2877,34 @@ impl ModeSelector {
         let admission = route.admission.lock().await;
         let kept = self.kept();
         let before = self.news.selection();
-        if route.select(mode, permission_mode, &self.in_force.load()) {
+        if route.select(mode, permission_mode, &self.news.in_force.load()) {
             self.cancels.bump_epoch();
         }
-        self.news.announce_change(&before);
-        if self.cancels.current().is_some() {
-            return Ok(());
-        }
-        let workflow = self.work.workflow();
-        // Whether results waiting on a wake are held is the loop's to know: counting them
-        // here only leaves the adoption to the loop, which weighs it at once.
-        let work = WorkTest {
-            background: self.background.as_ref(),
-            workflow: workflow.as_ref(),
-            subagents: &self.subagents,
-            wakes_deliver: true,
+        let adopted = if self.adoption_waits() {
+            self.news.announce_change(&before);
+            drop(admission);
+            Ok(())
+        } else {
+            // Adopted at once, so no controller hears of a mode in force it is about to leave
+            // unless the adoption fails.
+            let announced = SessionSelection {
+                in_force: None,
+                ..self.news.selection()
+            };
+            self.news.announce(&before, announced.clone());
+            let turn = route.turn.lock().await;
+            let adopted = route
+                .adopt(
+                    &self.permissions,
+                    &self.work,
+                    &self.news.events,
+                    &self.news.in_force,
+                )
+                .await;
+            self.news.announce_change(&announced);
+            drop((turn, admission));
+            adopted
         };
-        if route.plan_pending() && work.holds_adoption(&self.queue, &self.latch) {
-            return Ok(());
-        }
-        let turn = route.turn.lock().await;
-        let adopted = route
-            .adopt(
-                &self.permissions,
-                &self.work,
-                &self.news.events,
-                &self.in_force,
-            )
-            .await;
-        drop((turn, admission));
         if route.policy == AdoptionPolicy::Immediate
             && self.kept() != kept
             && let Some(store) = self.store.upgrade()
@@ -2851,10 +2914,28 @@ impl ModeSelector {
         adopted
     }
 
+    /// Whether the selection is left to the loop: a run is current, or a move into plan waits.
+    fn adoption_waits(&self) -> bool {
+        if self.cancels.current().is_some() {
+            return true;
+        }
+        let workflow = self.work.workflow();
+        // Whether results waiting on a wake are held is the loop's to know: counting them
+        // here only leaves the adoption to the loop, which weighs it at once.
+        let work = WorkTest {
+            background: self.background.as_ref(),
+            workflow: workflow.as_ref(),
+            subagents: &self.subagents,
+            mailbox: self.mailbox.as_ref(),
+            wakes_deliver: true,
+        };
+        self.news.route.plan_pending() && work.holds_adoption(&self.queue, &self.latch)
+    }
+
     /// What a save keeps of the session's modes: the selection, else the mode in force, the
     /// mode in force, and the permission mode.
     fn kept(&self) -> (Arc<AgentMode>, Arc<AgentMode>, Option<PermissionMode>) {
-        let in_force = self.in_force.load_full();
+        let in_force = self.news.in_force.load_full();
         let selected = self
             .news
             .route
@@ -2876,6 +2957,9 @@ struct WorkTest<'a> {
     background: Option<&'a BackgroundTasks>,
     workflow: Option<&'a WorkflowHandle>,
     subagents: &'a CancelMap<String>,
+    /// Where mail that wakes the session, such as a restarted `code` run's report, waits for the
+    /// run that takes it.
+    mailbox: Option<&'a SessionMailbox>,
     /// Whether results waiting for delivery wake a run, as they do until a stop or a run that
     /// ended badly holds wakes.
     wakes_deliver: bool,
@@ -2890,7 +2974,13 @@ impl WorkTest<'_> {
                 .unwrap_or_default(),
             self.workflow.map(WorkflowHandle::work).unwrap_or_default(),
             self.wakes_deliver,
+            self.mailbox.is_some_and(SessionMailbox::wake_pending),
         )
+    }
+
+    /// Whether mail waits for a wake that will deliver it.
+    fn mail_waits(&self) -> bool {
+        self.wakes_deliver && self.mailbox.is_some_and(SessionMailbox::wake_pending)
     }
 
     /// Whether a move into plan waits: on work that can still finish, on a prompt queued in
@@ -2909,13 +2999,15 @@ impl WorkTest<'_> {
     }
 }
 
-/// Whether subagents, or what the background and workflow runtimes hold, can still finish, as
-/// [`WorkTest::finishing`] weighs them.
+/// Whether subagents or the background and workflow runtimes can still finish, or, while wakes
+/// deliver, an undelivered report or waiting mail will start a run, as [`WorkTest::finishing`]
+/// weighs them. With wakes held, the next run carries the reports, whoever starts it.
 fn work_finishes(
     subagents: bool,
     background: SessionWork,
     workflow: SessionWork,
     wakes_deliver: bool,
+    mail_waits: bool,
 ) -> bool {
     let live = |work: SessionWork| {
         if work.unavailable {
@@ -2927,10 +3019,24 @@ fn work_finishes(
     let (background, workflow) = (live(background), live(workflow));
     subagents
         || workflow.running
-        || workflow.undelivered
         || background.running
         || background.active
-        || (background.undelivered && wakes_deliver)
+        || (wakes_deliver && (background.undelivered || workflow.undelivered || mail_waits))
+}
+
+/// Whether `work`, as [`SessionWork::capture`] reads it, keeps the session from settling as
+/// its automations see it. Completions keep it busy while a wake may deliver them, and while
+/// wakes are suppressed the next run carries them, whoever starts it.
+fn work_unsettles(work: &SessionWork, completions: bool, wakes_deliver: bool) -> bool {
+    work.running
+        || work.unavailable
+        || ((work.active || work.undelivered) && (wakes_deliver || !completions))
+}
+
+/// Whether mail keeps the session from settling: completions a wake delivers, or a mailbox
+/// that waits for a wake.
+fn mail_unsettles(completions: bool, wakes_deliver: bool, mail_waits: bool) -> bool {
+    (wakes_deliver && completions) || mail_waits
 }
 
 /// The mode a model pick is remembered against: the one selected for the next run, else the
@@ -3267,6 +3373,7 @@ impl SessionChoices {
             model: selected.model.spec(),
             thinking: selected.reasoning.thinking.label_for(&selected.model),
             fast: selected.reasoning.fast,
+            in_force: None,
         }
     }
 }
@@ -3278,15 +3385,22 @@ struct SelectionNews {
     events: flume::WeakSender<Envelope>,
     choices: SessionChoices,
     route: Arc<InteractiveModeRoute>,
+    in_force: Arc<ArcSwap<AgentMode>>,
 }
 
 impl SelectionNews {
     fn selection(&self) -> SessionSelection {
-        self.choices.selection(self.route.mode.load().as_deref())
+        SessionSelection {
+            in_force: self.route.pending_in_force(&self.in_force.load()),
+            ..self.choices.selection(self.route.mode.load().as_deref())
+        }
     }
 
     fn announce_change(&self, before: &SessionSelection) {
-        let after = self.selection();
+        self.announce(before, self.selection());
+    }
+
+    fn announce(&self, before: &SessionSelection, after: SessionSelection) {
         if after != *before {
             announce_host(&self.events, SessionStateChange::Selection(after));
         }
@@ -3333,17 +3447,10 @@ enum Guided {
     Stored(Pin<Box<dyn Future<Output = Result<TaskGuideReceipt, GuideError>> + Send>>),
 }
 
-/// The controls and steering queues of the task conversations running now,
-/// as their events announce them, so a retry-now, a live switch or a user's
-/// guidance can reach one.
+/// The controls of the task conversations running now, as their events announce them, so a
+/// retry-now or a live switch can reach one.
 #[derive(Default)]
-struct TaskConversations(StdMutex<HashMap<String, LiveTask>>);
-
-#[derive(Default)]
-struct LiveTask {
-    control: Option<ConversationControl>,
-    steer: Option<SteeringQueue>,
-}
+struct TaskConversations(StdMutex<HashMap<String, ConversationControl>>);
 
 impl TaskConversations {
     fn observe(&self, envelope: &Envelope) {
@@ -3355,27 +3462,18 @@ impl TaskConversations {
             tasks.remove(&task.task_id);
             return;
         }
-        if task.control.is_none() && task.steer_tx.is_none() {
-            return;
-        }
-        let live = tasks.entry(task.task_id.clone()).or_default();
-        if live.control.is_none() {
-            live.control.clone_from(&task.control);
-        }
-        if live.steer.is_none() {
-            live.steer.clone_from(&task.steer_tx);
+        if let Some(control) = &task.control {
+            tasks
+                .entry(task.task_id.clone())
+                .or_insert_with(|| control.clone());
         }
     }
 
     fn get(&self, task_id: &str) -> Option<ConversationControl> {
-        self.lock().get(task_id)?.control.clone()
+        self.lock().get(task_id).cloned()
     }
 
-    fn steer(&self, task_id: &str) -> Option<SteeringQueue> {
-        self.lock().get(task_id)?.steer.clone()
-    }
-
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, LiveTask>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, ConversationControl>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -3884,17 +3982,11 @@ impl RestartSelection {
     async fn context(
         &self,
         host: &WorkflowHostContext,
+        cancel: CancelToken,
         events: EventSender,
         call_id: &str,
     ) -> Result<ToolContext, String> {
-        let mut ctx = task_context(
-            host,
-            self.workflow.as_ref(),
-            CancelToken::none(),
-            events,
-            call_id,
-        )
-        .await?;
+        let mut ctx = task_context(host, self.workflow.as_ref(), cancel, events, call_id).await?;
         ctx.plan = match (ctx.mode.plan_target(), self.store.upgrade()) {
             (Some(plan), _) => Some(plan),
             (None, Some(store)) => unprompted_plan(&self.route, &store).await,
@@ -3904,19 +3996,17 @@ impl RestartSelection {
     }
 }
 
-/// The context `selection` restarts work in, else `host`'s own.
+/// The context `selection` restarts work in, else `host`'s own, stopped by `cancel`.
 async fn restart_context(
     host: &WorkflowHostContext,
     selection: Option<&RestartSelection>,
+    cancel: CancelToken,
     events: EventSender,
     call_id: &str,
 ) -> Result<ToolContext, String> {
     match selection {
-        Some(selection) => selection.context(host, events, call_id).await,
-        None => {
-            host.tool_context(CancelToken::none(), events, call_id)
-                .await
-        }
+        Some(selection) => selection.context(host, cancel, events, call_id).await,
+        None => host.tool_context(cancel, events, call_id).await,
     }
 }
 
@@ -3936,8 +4026,14 @@ impl Resumer for TaskRestarter {
             let _held = held;
             let call_id = CaudraId::generate().to_string();
             let resumed = async {
-                let mut ctx =
-                    restart_context(&host, selection.as_ref(), events, &call_id).await?;
+                let mut ctx = restart_context(
+                    &host,
+                    selection.as_ref(),
+                    CancelToken::none(),
+                    events,
+                    &call_id,
+                )
+                .await?;
                 if let Some(selection) = &selection {
                     ctx.opts = selection.opts.clone();
                 }
@@ -3959,7 +4055,8 @@ impl Resumer for TaskRestarter {
     }
 
     /// Picks a `code` run a crash cut off back up from its journal, its result mailed to the main
-    /// chat as a report. The run counts as the session's work until it reports.
+    /// chat as a report. The run counts as the session's work until it reports, and the
+    /// session's next stop ends it.
     fn resume_code(&mut self, code_resume: CodeResume) {
         let (host, events, state_dir, session, selection) = (
             self.host.clone(),
@@ -3968,11 +4065,20 @@ impl Resumer for TaskRestarter {
             self.background.session_id(),
             self.selection.clone(),
         );
-        let held = self.background.hold_restart();
+        let (held, cancel) = self
+            .background
+            .hold_cancellable_restart(&code_resume.call_id);
         smol::spawn(async move {
             let _held = held;
-            match restart_context(&host, selection.as_ref(), events, &code_resume.call_id).await
-            {
+            let ctx = restart_context(
+                &host,
+                selection.as_ref(),
+                cancel,
+                events,
+                &code_resume.call_id,
+            )
+            .await;
+            match ctx {
                 Ok(ctx) => interrupted_code::resume(&ctx, state_dir, session, code_resume).await,
                 Err(error) => {
                     warn!(run_id = %code_resume.run_id, %error, "interrupted code run did not resume");
@@ -5343,17 +5449,23 @@ fn refused(runtime: Refusable) -> bool {
     REFUSED[runtime as usize].swap(false, Ordering::SeqCst)
 }
 
-/// The session's background tasks, or none when they cannot start: the session then runs
-/// without them until a boundary starts them.
-async fn start_background(state_dir: StateDir, session_id: CaudraId) -> Option<BackgroundTasks> {
+/// The session's background tasks, their guidance routed through `guidance`, or none when they
+/// cannot start: the session then runs without them until a boundary starts them.
+async fn start_background(
+    state_dir: StateDir,
+    session_id: CaudraId,
+    guidance: &TaskGuidance,
+) -> Option<BackgroundTasks> {
     #[cfg(debug_assertions)]
     if refused(Refusable::Background) {
         return None;
     }
-    BackgroundTasks::spawn(state_dir, session_id)
+    let tasks = BackgroundTasks::spawn(state_dir, session_id)
         .await
         .map_err(|error| warn!(%error, %session_id, "{BACKGROUND_UNAVAILABLE}"))
-        .ok()
+        .ok()?;
+    tasks.attach_guidance(guidance.clone());
+    Some(tasks)
 }
 
 /// Starts what a boundary owes the session when no owner handed it runtimes: the background
@@ -5371,6 +5483,7 @@ struct OwedRuntimes<StartAt> {
     mode_route: Arc<InteractiveModeRoute>,
     autopilot: Option<AutopilotHandle>,
     live_automations: Live<AutomationHandle>,
+    task_guidance: TaskGuidance,
 }
 
 impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> OwedRuntimes<StartAt> {
@@ -5387,7 +5500,9 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> OwedRuntimes
         assembler.adopt_settings();
         let recovered = self.background_enabled && background.is_none();
         if recovered {
-            *background = start_background(self.state_dir.clone(), self.session_id).await;
+            *background =
+                start_background(self.state_dir.clone(), self.session_id, &self.task_guidance)
+                    .await;
         }
         let retired = relocated && self.work.workflow().is_some();
         if retired {
@@ -8303,7 +8418,8 @@ mod tests {
     #[test_case(false, UNDELIVERED, IDLE_WORK, false, false; "a_report_wakes_hold")]
     #[test_case(false, FAILED_RUNNING, IDLE_WORK, true, false; "a_failed_background_still_reading_running")]
     #[test_case(false, IDLE_WORK, RUNNING, true, true; "a_running_workflow")]
-    #[test_case(false, IDLE_WORK, UNDELIVERED, false, true; "a_workflow_outbox")]
+    #[test_case(false, IDLE_WORK, UNDELIVERED, true, true; "a_workflow_report_wakes_deliver")]
+    #[test_case(false, IDLE_WORK, UNDELIVERED, false, false; "a_workflow_report_wakes_hold")]
     #[test_case(false, IDLE_WORK, FAILED_RUNNING, true, false; "an_unavailable_workflow")]
     fn work_that_can_still_finish_holds_a_move_into_plan(
         subagents: bool,
@@ -8313,7 +8429,7 @@ mod tests {
         finishing: bool,
     ) {
         assert_eq!(
-            work_finishes(subagents, background, workflow, wakes_deliver),
+            work_finishes(subagents, background, workflow, wakes_deliver, false),
             finishing,
             "{FINISHING_MISJUDGED}"
         );
@@ -8416,5 +8532,93 @@ mod tests {
             let owned = held.worker.owned_work().await.unwrap();
             assert_eq!(owned[0].state, state, "{CANCEL_PAUSES}");
         });
+    }
+
+    const FRONT_END_UNAWAITED: &str = "runs nobody prompted must wait for a front end that selects its own mode until it selects one or its selection fails";
+
+    #[test_case(true; "a_selection")]
+    #[test_case(false; "a_release")]
+    fn a_route_waiting_for_its_front_end_opens_on_a_selection_or_a_release(selects: bool) {
+        smol::block_on(async {
+            let route =
+                InteractiveModeRoute::new(AdoptionPolicy::Immediate, None, &AgentMode::Build, true);
+            let mut opened = Box::pin(route.front_end_selected());
+            let waited = future::poll_once(&mut opened).await.is_none();
+            if selects {
+                route.select(AgentMode::Build, None, &AgentMode::Build);
+            } else {
+                route.release_front_end();
+            }
+            within(FRONT_END_UNAWAITED, opened).await;
+
+            assert!(waited, "{FRONT_END_UNAWAITED}");
+        });
+    }
+
+    /// `(finishing, unsettled)`: whether the work holds a plan prompt, and whether it keeps the
+    /// automations' session from settling. A plan prompt never waits for a runtime that can
+    /// never finish or for mail a stop held. A shell still running beside held reports holds a
+    /// plan prompt, while the automations may start the run that carries the reports.
+    #[test_case(false, IDLE_WORK, true, false, false => (false, false) ; "nothing")]
+    #[test_case(true, IDLE_WORK, true, false, false => (true, true) ; "a_subagent")]
+    #[test_case(false, RUNNING, true, false, false => (true, true) ; "a_running_task")]
+    #[test_case(false, ACTIVE, true, false, false => (true, true) ; "a_running_shell")]
+    #[test_case(false, ACTIVE, false, false, false => (true, true) ; "a_running_shell_with_wakes_held")]
+    #[test_case(false, ACTIVE, false, true, false => (true, false) ; "a_running_shell_beside_held_reports")]
+    #[test_case(false, UNDELIVERED, true, true, false => (true, true) ; "a_report_a_wake_delivers")]
+    #[test_case(false, UNDELIVERED, false, true, false => (false, false) ; "a_report_the_next_run_carries")]
+    #[test_case(false, IDLE_WORK, true, false, true => (true, true) ; "mail_a_wake_delivers")]
+    #[test_case(false, IDLE_WORK, false, false, true => (false, true) ; "mail_a_stop_held")]
+    #[test_case(false, FAILED_RUNNING, true, false, false => (false, true) ; "a_failed_runtime")]
+    fn work_test_matches_settle_blockers(
+        subagents: bool,
+        background: SessionWork,
+        wakes_deliver: bool,
+        completions: bool,
+        mail_waits: bool,
+    ) -> (bool, bool) {
+        let captured = SessionWork {
+            running: background.running || subagents,
+            ..background
+        };
+        let unsettled = work_unsettles(&captured, completions, wakes_deliver)
+            || mail_unsettles(completions, wakes_deliver, mail_waits);
+        let finishing = work_finishes(
+            subagents,
+            background,
+            SessionWork::default(),
+            wakes_deliver,
+            mail_waits,
+        );
+        (finishing, unsettled)
+    }
+
+    /// With no work in hand, whether a move into plan waits, given the stamps of the prompts
+    /// queued in order (`true` plans) and whether the last stop failed.
+    #[test_case(&[], false => false ; "an_empty_queue")]
+    #[test_case(&[false], false => true ; "a_build_prompt")]
+    #[test_case(&[true], false => false ; "a_plan_prompt_alone")]
+    #[test_case(&[true, false], false => true ; "a_build_prompt_behind_a_plan_prompt")]
+    #[test_case(&[], true => true ; "a_failed_stop")]
+    fn holds_adoption_weighs_queued_stamps(stamps: &[bool], stop_failed: bool) -> bool {
+        let (queue, _receiver) = detached_queue();
+        for &plans in stamps {
+            let mut input = prompt(PROMPT);
+            if plans {
+                input.mode = AgentMode::Plan(PLAN_FILE.into());
+            }
+            queue.prompt(input).unwrap();
+        }
+        let latch = StopLatch::default();
+        latch.latch(stop_failed);
+        let subagents = CancelMap::new();
+        WorkTest {
+            background: None,
+            workflow: None,
+            subagents: &subagents,
+            mailbox: None,
+            wakes_deliver: true,
+        }
+        .holds_adoption(&queue, &latch)
     }
 }

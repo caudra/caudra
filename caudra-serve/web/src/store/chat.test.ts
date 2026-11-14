@@ -643,6 +643,21 @@ test("the list names a session by its first prompt, keeps its title, and pages w
   expect(agent.requests("session/list")).toEqual([{}, { cursor: "1" }])
 })
 
+test("a linked process's list comes through its socket and places each session there", async () => {
+  const own = new ScriptedAgent()
+  const linked = new ScriptedAgent()
+  linked.listed = [[{ sessionId: SESSION, cwd: DIR }]]
+  const { store } = start(own, {
+    openSocket: async (_, node) => (node === LINKED ? linked : own).socket(),
+  })
+  store.setState({ nodeListing: { kind: "listed", nodes: [LINKED_NODE] } })
+
+  const page = await store.getState().listSessions(undefined, undefined, { node: LINKED, instance: INSTANCE })
+
+  expect(page.sessions).toEqual([{ id: SESSION, cwd: DIR, title: null, name: SESSION, node: LINKED, instance: INSTANCE }])
+  expect(own.requests("session/list")).toEqual([])
+})
+
 /** A server that signed this browser out: every request gets 401. */
 function signedOutServer(): typeof globalThis.fetch {
   const fetch = async (_path: string | URL | Request) => new Response(null, { status: UNAUTHORIZED })

@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-#[cfg(not(unix))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use std::io::Write;
 use std::io::{self, Read};
 #[cfg(unix)]
@@ -16,11 +16,14 @@ pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_TREE_ENTRIES: usize = 10_000;
 const INVALID_PATH: &str = "Use a relative path without dot components or .git entries";
 const TOO_LARGE: &str = "File exceeds the 8 MiB limit";
+const BINARY: &str = "Binary files cannot be edited as text";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("{INVALID_PATH}")]
     Path,
+    #[error("{BINARY}")]
+    Binary,
     #[error("The symlink target is outside the worktree or inside .git")]
     Escape,
     #[error("The symlink target does not exist")]
@@ -258,6 +261,35 @@ impl Root {
         Ok(())
     }
 
+    /// Creates `relative` holding `contents`, never replacing an entry already
+    /// there. On Linux and macOS the file appears whole or not at all.
+    pub fn create_file(&self, relative: &str, contents: &str) -> Result<(), Error> {
+        let path = self.entry_path(relative, true)?;
+        if relative.is_empty() {
+            return Err(Error::Path);
+        }
+        if contents.len() as u64 > MAX_FILE_BYTES {
+            return Err(Error::TooLarge);
+        }
+        if contents.contains('\0') {
+            return Err(Error::Binary);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        unix::create_file(&path, contents.as_bytes())?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let mut file = File::create_new(&path)?;
+            if let Err(error) = file
+                .write_all(contents.as_bytes())
+                .and_then(|()| file.sync_all())
+            {
+                let _ = fs::remove_file(&path);
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn rename(&self, from: &str, to: &str) -> Result<(), Error> {
         let from = self.entry_path(from, true)?;
         let to = self.entry_path(to, true)?;
@@ -349,7 +381,9 @@ impl Root {
         Ok(())
     }
 
-    fn create_parents(&self, relative: &str) -> Result<(), Error> {
+    /// Creates every missing folder above `relative`, confined as `create` is.
+    pub fn create_parents(&self, relative: &str) -> Result<(), Error> {
+        validate(relative)?;
         let mut parent = String::new();
         let mut parts = relative.split('/').peekable();
         while let Some(part) = parts.next() {
@@ -392,6 +426,7 @@ fn modified_ms(metadata: &fs::Metadata) -> Option<u64> {
 
 #[cfg(unix)]
 mod unix {
+    use std::ffi::OsStr;
     use std::fs::File;
     use std::io::{self, Write};
     use std::path::{Component, Path};
@@ -401,6 +436,7 @@ mod unix {
     };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use rustix::fs::{RenameFlags, renameat_with};
+    use rustix::io::Errno;
 
     const DIRECTORY: OFlags = OFlags::RDONLY
         .union(OFlags::DIRECTORY)
@@ -410,6 +446,7 @@ mod unix {
         .union(OFlags::NOFOLLOW)
         .union(OFlags::NONBLOCK)
         .union(OFlags::CLOEXEC);
+    const TEMPORARY_PREFIX: &str = ".caudra-tmp-";
 
     fn parent(path: &Path) -> io::Result<File> {
         let mut directory = File::from(open("/", DIRECTORY, Mode::empty())?);
@@ -481,12 +518,36 @@ mod unix {
         Ok(())
     }
 
-    pub(super) fn replace(path: &Path, contents: &[u8]) -> io::Result<()> {
-        let parent = parent(path)?;
-        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    fn temporary_name() -> io::Result<String> {
         let mut random = [0; 16];
         getrandom::fill(&mut random).map_err(io::Error::other)?;
-        let temporary = format!(".caudra-tmp-{:032x}", u128::from_le_bytes(random));
+        Ok(format!(
+            "{TEMPORARY_PREFIX}{:032x}",
+            u128::from_le_bytes(random)
+        ))
+    }
+
+    pub(super) fn replace(path: &Path, contents: &[u8]) -> io::Result<()> {
+        write_through_temporary(path, contents, |parent, temporary, name| {
+            renameat(parent, temporary, parent, name)
+        })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn create_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+        write_through_temporary(path, contents, |parent, temporary, name| {
+            renameat_with(parent, temporary, parent, name, RenameFlags::NOREPLACE)
+        })
+    }
+
+    fn write_through_temporary(
+        path: &Path,
+        contents: &[u8],
+        install: impl FnOnce(&File, &str, &OsStr) -> Result<(), Errno>,
+    ) -> io::Result<()> {
+        let parent = parent(path)?;
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let temporary = temporary_name()?;
         let mut file = File::from(openat(
             &parent,
             &temporary,
@@ -499,7 +560,7 @@ mod unix {
             }
             file.write_all(contents)?;
             file.sync_all()?;
-            renameat(&parent, &temporary, &parent, name)?;
+            install(&parent, &temporary, name)?;
             parent.sync_all()
         })();
         if result.is_err() {
@@ -511,14 +572,109 @@ mod unix {
     pub(super) fn replace_symlink(path: &Path, target: &str) -> io::Result<()> {
         let parent = parent(path)?;
         let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-        let mut random = [0; 16];
-        getrandom::fill(&mut random).map_err(io::Error::other)?;
-        let temporary = format!(".caudra-tmp-{:032x}", u128::from_le_bytes(random));
+        let temporary = temporary_name()?;
         symlinkat(target, &parent, &temporary)?;
         let result = renameat(&parent, &temporary, &parent, name).map_err(io::Error::from);
         if result.is_err() {
             let _ = unlinkat(&parent, &temporary, AtFlags::empty());
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::ErrorKind;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::{Error, MAX_FILE_BYTES, Root};
+
+    const FILE: &str = "new.txt";
+    const NESTED: &str = "a/b/new.txt";
+    const CONTENTS: &str = "fresh\n";
+    const ORIGINAL: &str = "original\n";
+    const LINK: &str = "outside";
+
+    fn names(directory: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn create(root: &Root, relative: &str, contents: &str) -> Result<(), Error> {
+        root.create_parents(relative)?;
+        root.create_file(relative, contents)
+    }
+
+    #[test_case(FILE; "top_level")]
+    #[test_case(NESTED; "missing_parents")]
+    fn create_file_writes_the_contents(relative: &str) {
+        let directory = TempDir::new().unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        create(&root, relative, CONTENTS).unwrap();
+        let path = directory.path().join(relative);
+        assert_eq!(fs::read_to_string(&path).unwrap(), CONTENTS);
+        assert_eq!(names(path.parent().unwrap()), [FILE]);
+    }
+
+    #[test_case(false; "existing_file")]
+    #[test_case(true; "existing_directory")]
+    fn create_file_never_replaces_an_entry(directory_target: bool) {
+        let directory = TempDir::new().unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        let path = directory.path().join(FILE);
+        if directory_target {
+            fs::create_dir(&path).unwrap();
+        } else {
+            fs::write(&path, ORIGINAL).unwrap();
+        }
+        let error = create(&root, FILE, CONTENTS).unwrap_err();
+        assert!(
+            matches!(&error, Error::Io(error) if error.kind() == ErrorKind::AlreadyExists),
+            "{error:?}"
+        );
+        if !directory_target {
+            assert_eq!(fs::read_to_string(&path).unwrap(), ORIGINAL);
+        }
+        assert_eq!(names(directory.path()), [FILE]);
+    }
+
+    #[test_case(FILE, &"x".repeat(MAX_FILE_BYTES as usize + 1) => matches Err(Error::TooLarge); "too_large")]
+    #[test_case(FILE, "a\0b" => matches Err(Error::Binary); "nul_byte")]
+    #[test_case("../new.txt", CONTENTS => matches Err(Error::Path); "parent")]
+    #[test_case("/tmp/new.txt", CONTENTS => matches Err(Error::Path); "absolute")]
+    #[test_case("a/../new.txt", CONTENTS => matches Err(Error::Path); "interior_parent")]
+    #[test_case(".git/new.txt", CONTENTS => matches Err(Error::Path); "git")]
+    #[test_case("", CONTENTS => matches Err(Error::Path); "empty")]
+    fn create_file_refuses_and_leaves_nothing(relative: &str, contents: &str) -> Result<(), Error> {
+        let directory = TempDir::new().unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        let result = create(&root, relative, contents);
+        assert!(names(directory.path()).is_empty());
+        result
+    }
+
+    #[cfg(unix)]
+    #[test_case("outside/new.txt"; "through_the_link")]
+    #[test_case("outside/deeper/new.txt"; "below_the_link")]
+    fn create_file_refuses_a_link_out_of_the_root(relative: &str) {
+        let directory = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        symlink(outside.path(), directory.path().join(LINK)).unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        assert!(matches!(
+            create(&root, relative, CONTENTS),
+            Err(Error::Escape)
+        ));
+        assert!(names(outside.path()).is_empty());
     }
 }

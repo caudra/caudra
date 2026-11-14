@@ -3,7 +3,7 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { CLOSE_TABS_ACTION, CLOSE_WITHOUT_SAVING, CLOSE_WITHOUT_SAVING_ACTION, CloseTabsDialog, useCloseTabs } from "@/center/close-tabs"
+import { CHANGES_LOST, CLOSE_TABS_ACTION, CloseTabsDialog, DONT_SAVE, SAVE, useCloseTabs } from "@/center/close-tabs"
 import { FIRST_CHAT_TAB, tabId, worktreeKey, type CenterTab, type TabId } from "@/center/model"
 import { EVENTS_PATH } from "@/events/stream"
 import { SELF_NODE, type NodeId } from "@/lib/node"
@@ -23,6 +23,8 @@ const CLOSE = "close"
 const CANCEL = "Cancel"
 const HOME = "/"
 const COMMAND = "vim"
+const DRAFT = "draft"
+const UNTITLED_1 = "Untitled-1"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -41,7 +43,7 @@ function draftOf(path: string, draft: string, saving = false): Document {
   return { path, snapshot: { kind: "text", contents: "saved", hash: "h1" }, draft, saving, issue: null, error: null }
 }
 
-function setup(): { store: AppStore; discard: ReturnType<typeof mock>; closeTerminal: ReturnType<typeof mock> } {
+function setup(saves = true): { store: AppStore; discard: ReturnType<typeof mock>; save: ReturnType<typeof mock>; closeTerminal: ReturnType<typeof mock> } {
   const store = createAppStore({
     fetch: async (path) => (path === EVENTS_PATH ? new Promise<Response>(() => undefined) : Response.json([])),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -56,8 +58,9 @@ function setup(): { store: AppStore; discard: ReturnType<typeof mock>; closeTerm
   for (const tab of [TERMINAL, file(EDITED), file(SAVED), file(SAVING)]) store.getState().openCenterTab(tab)
   const discard = mock((_path: string) => undefined)
   const documents = { [EDITED]: draftOf(EDITED, "edited"), [SAVED]: draftOf(SAVED, "saved"), [SAVING]: draftOf(SAVING, "edited", true) }
-  publishWorkbench(KEY, { worktree: {}, client: {}, workbench: { documents, close: discard } } as unknown as HostedWorkbench)
-  return { store, discard, closeTerminal }
+  const save = mock(async (_path: string) => saves)
+  publishWorkbench(KEY, { worktree: {}, client: {}, workbench: { documents, close: discard, save } } as unknown as HostedWorkbench)
+  return { store, discard, save, closeTerminal }
 }
 
 function Harness({ ids }: { ids: TabId[] }) {
@@ -90,13 +93,14 @@ async function close(store: AppStore, ...tabs: (CenterTab | TabId)[]) {
 const button = (text: string) => [...document.querySelectorAll("button")].find((element) => element.textContent === text)!
 const open = (store: AppStore) => Object.keys(store.getState().center.tabs)
 
-test("closing an edited file asks first, then drops its edits and its tab", async () => {
+test("closing an edited file asks first, then Don't save drops its edits and its tab", async () => {
   const { store, discard } = setup()
   await close(store, file(EDITED))
 
-  expect(document.body.textContent).toContain(CLOSE_WITHOUT_SAVING)
+  expect(document.body.textContent).toContain(`Save changes to ${EDITED}?`)
+  expect(document.body.textContent).toContain(CHANGES_LOST)
   expect(open(store)).toContain(tabId(file(EDITED)))
-  await act(async () => button(CLOSE_WITHOUT_SAVING_ACTION).click())
+  await act(async () => button(DONT_SAVE).click())
 
   expect(discard).toHaveBeenCalledWith(EDITED)
   expect(open(store)).not.toContain(tabId(file(EDITED)))
@@ -153,4 +157,63 @@ test("confirming closes every tab the dialog named", async () => {
 
   expect(closeTerminal).toHaveBeenCalledWith(1, SELF_NODE)
   expect(open(store)).not.toContain(tabId(file(SAVED)))
+})
+
+test.each([
+  ["saved, closes the tab", true],
+  ["refused, keeps the tab and shows it", false],
+])("Save writes the edited file and, %s", async (_, saves) => {
+  const { store, save, discard } = setup(saves)
+  store.getState().focusCenterTab(tabId(file(SAVED)))
+  await close(store, file(EDITED))
+  await act(async () => button(SAVE).click())
+
+  expect(save).toHaveBeenCalledWith(EDITED)
+  expect(store.getState().closingTabs).toBeNull()
+  const { center } = store.getState()
+  expect(open(store).includes(tabId(file(EDITED)))).toBe(!saves)
+  if (!saves) {
+    expect(center.groups[center.activeGroup]!.active).toBe(tabId(file(EDITED)))
+    expect(discard).not.toHaveBeenCalled()
+  }
+})
+
+function untitledWith(store: AppStore, text: string) {
+  store.getState().openUntitled()
+  const [tab] = Object.values(store.getState().center.tabs).flatMap((tab) => (tab.kind === "untitled" ? [tab] : []))
+  store.getState().untitled.set(tab!.nonce, text)
+  return { id: tabId(tab!), nonce: tab!.nonce }
+}
+
+test("an empty untitled file closes without asking", async () => {
+  const { store } = setup()
+  const { id } = untitledWith(store, "")
+  await close(store, id)
+
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+  expect(open(store)).not.toContain(id)
+})
+
+test("Save on an untitled file asks where, and closes the tab once saved", async () => {
+  const { store } = setup()
+  const { id } = untitledWith(store, DRAFT)
+  await close(store, id)
+
+  expect(document.body.textContent).toContain(`Save changes to ${UNTITLED_1}?`)
+  await act(async () => button(SAVE).click())
+
+  expect(store.getState().savingAs).toEqual({ id, close: true })
+  expect(open(store)).toContain(id)
+})
+
+test("closing several tabs names untitled files with text among the edits lost", async () => {
+  const { store } = setup()
+  const { id, nonce } = untitledWith(store, DRAFT)
+  await close(store, id, file(EDITED))
+
+  expect(document.body.textContent).toContain(`Unsaved edits to ${EDITED}, ${UNTITLED_1} will be lost.`)
+  await act(async () => button(CLOSE_TABS_ACTION).click())
+
+  expect(open(store)).not.toContain(id)
+  expect(store.getState().untitled.text(nonce)).toBe("")
 })

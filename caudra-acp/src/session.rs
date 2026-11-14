@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{
     AvailableCommand, AvailableCommandsUpdate, CompactionId, CompactionStatus, ConfigOptionUpdate,
-    ContentBlock, CurrentModeUpdate, EmbeddedResourceResource, Error as AcpError, ImageContent,
-    Meta, PromptRequest, SessionConfigOption, SessionId, SessionInfoUpdate, SessionModeState,
-    SessionUpdate, StopReason, TextContent, ToolCallStatus,
+    ContentBlock, EmbeddedResourceResource, Error as AcpError, ImageContent, Meta, PromptRequest,
+    SessionConfigOption, SessionId, SessionInfoUpdate, SessionModeState, SessionUpdate, StopReason,
+    TextContent, ToolCallStatus,
 };
 use caudra_agent::agent::task_runner::ModeResolver;
 use caudra_agent::background::BackgroundTasks;
@@ -97,6 +97,7 @@ const EVENT_TYPE: &str = "type";
 pub(crate) const AUTOMATION_FIRED: &str = "automation_fired";
 pub(crate) const AUTOMATION_NOTICE: &str = "automation_notice";
 const ABSORBED: &str = "absorbed";
+pub(crate) const META_IN_FORCE: &str = "inForce";
 /// The agent reads a prompt's text, images and PDFs and would drop any other
 /// binary unread, so a prompt carrying one is refused instead.
 pub(crate) const BINARY_RESOURCE: &str = "Caudra cannot pass a binary resource to the model";
@@ -160,6 +161,10 @@ pub(crate) struct SessionState {
     /// The mode the session's clients were last told, so a tab's switch they heard of already
     /// is not announced again.
     pub(crate) told_mode: &'static str,
+    /// The mode that stays in force while a move into Plan waits, as the runtime last told it.
+    pub(crate) in_force: Option<&'static str>,
+    /// The mode in force the clients that make the Plan choice were last told.
+    pub(crate) told_in_force: Option<&'static str>,
     /// Outlives mode switches, so each return to Plan revises the same plan.
     pub(crate) plan: Option<PlanTarget>,
     pub(crate) model: Model,
@@ -208,19 +213,42 @@ impl SessionState {
         acp_mode_id(self.current_mode.get().is_planning())
     }
 
-    /// The modes a response carries, whose current one the client holds from then on.
+    /// The modes a response carries, whose current one the client holds from then on, as does
+    /// the mode in force that a client making the Plan choice is told beside it.
     pub(crate) fn hand_over_mode(&mut self) -> SessionModeState {
         self.told_mode = self.mode_id();
+        self.told_in_force = self.shown_in_force();
         methods::mode_state(self.told_mode)
+    }
+
+    /// The mode in force, where it is not the mode the clients were told.
+    pub(crate) fn shown_in_force(&self) -> Option<&'static str> {
+        self.in_force.filter(|&mode| mode != self.told_mode)
     }
 
     /// Tells every client the session runs in the mode `id` names now.
     pub(crate) fn tell_mode(&mut self, id: &'static str) {
         self.told_mode = id;
-        self.outbound.session_update(
-            &self.id(),
-            SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new(id)),
-        );
+        self.told_in_force = self.shown_in_force();
+        self.outbound
+            .mode_update(&self.id(), id, in_force_meta(self.told_in_force), true);
+    }
+
+    /// Takes the mode in force the runtime reported while `selected` is the selection, and
+    /// tells the clients that make the Plan choice once it changes what they were told of the
+    /// mode they hold.
+    pub(crate) fn follow_in_force(
+        &mut self,
+        selected: &'static str,
+        in_force: Option<&'static str>,
+    ) {
+        self.in_force = in_force;
+        let shown = self.shown_in_force();
+        if selected == self.told_mode && shown != self.told_in_force {
+            self.told_in_force = shown;
+            self.outbound
+                .mode_update(&self.id(), self.told_mode, in_force_meta(shown), false);
+        }
     }
 
     /// Runs the next prompt in `mode`, the mode of the tab whose session this is. A move out of
@@ -670,8 +698,14 @@ fn acp_mode_id(planning: bool) -> &'static str {
     }
 }
 
+/// `_meta.caudra.inForce` naming the mode `in_force` names, if any.
+pub(crate) fn in_force_meta(in_force: Option<&str>) -> Option<Meta> {
+    in_force
+        .map(|mode| Meta::from_iter([(META_NAMESPACE.to_owned(), json!({ META_IN_FORCE: mode }))]))
+}
+
 /// The ACP mode of the mode a session's runtime selected.
-fn selected_mode_id(mode: &SelectedMode) -> &'static str {
+pub(crate) fn selected_mode_id(mode: &SelectedMode) -> &'static str {
     acp_mode_id(matches!(
         mode,
         SelectedMode::Plan { .. } | SelectedMode::RemotePlan { .. }
@@ -871,6 +905,15 @@ impl EventPump {
         };
         let cancelled = locked(&pending).cancel_signal.clone();
         let mut cost_total = initial_cost;
+        // The mode in force the server was last told, as the session started with it, so a
+        // selection that leaves it is not told again.
+        let mut in_force = events
+            .snapshot
+            .state
+            .selection
+            .in_force
+            .as_ref()
+            .map(selected_mode_id);
         let mut turn_spend = translate::TurnSpend::default();
         // The compaction the client was told is in progress, which the next
         // completion, end of run or error settles.
@@ -1069,16 +1112,29 @@ impl EventPump {
                 continue;
             }
             if let AgentEvent::SessionState(change) = &event {
-                if source.tab
-                    && let SessionStateChange::Selection(SessionSelection {
-                        mode: Some(mode), ..
-                    }) = &**change
+                if let SessionStateChange::Selection(SessionSelection {
+                    mode: Some(mode),
+                    in_force: reported,
+                    ..
+                }) = &**change
                     && let Some(server) = server.upgrade()
                 {
-                    let _ = server.send(Incoming::TabModeSelected {
-                        session: sid.clone(),
-                        mode: selected_mode_id(mode),
-                    });
+                    let selected = selected_mode_id(mode);
+                    if source.tab {
+                        let _ = server.send(Incoming::TabModeSelected {
+                            session: sid.clone(),
+                            mode: selected,
+                        });
+                    }
+                    let reported = reported.as_ref().map(selected_mode_id);
+                    if reported != in_force {
+                        in_force = reported;
+                        let _ = server.send(Incoming::ModeInForce {
+                            session: sid.clone(),
+                            selected,
+                            in_force,
+                        });
+                    }
                 }
                 continue;
             }
@@ -2033,7 +2089,10 @@ mod tests {
     use caudra_agent::headless::SavedRun;
     use caudra_agent::permissions::{EngineFlag, PermissionAdvisory, PermissionRequest};
 
-    use caudra_agent::session::{EnvelopeSender, SessionEvents, SessionGoal, SessionReadResources};
+    use caudra_agent::session::{
+        EnvelopeSender, SessionEvents, SessionGoal, SessionReadResources,
+        SessionState as RuntimeState,
+    };
     use caudra_agent::tools::test_support::stub_ctx;
     use caudra_agent::tools::{QUESTION_TOOL_NAME, ToolEffect, VIEW_IMAGE_TOOL_NAME, native};
     use caudra_agent::types::{
@@ -2194,6 +2253,8 @@ mod tests {
         structured::TURN_USAGE,
         structured::TURN_TOTALS,
     ];
+    const IN_FORCE_TOLD_ONCE: &str =
+        "the pump must tell the server each change of the mode in force once";
     const EACH_ONCE_IN_ORDER: &str =
         "every subscriber must get each state change and automation event once, in order";
 
@@ -2794,6 +2855,7 @@ mod tests {
                     model: FAST_SPEC.into(),
                     thinking: None,
                     fast: true,
+                    in_force: None,
                 })
                 .into(),
                 AgentEvent::Automation(Box::new(notice.clone())),
@@ -2849,6 +2911,73 @@ mod tests {
                 .map(|event| automation_notice(event).unwrap())
                 .collect::<Vec<_>>();
             assert_eq!(told, automations, "{EACH_ONCE_IN_ORDER}");
+        });
+    }
+
+    /// The pump tells the server the mode in force only when it differs from the last one it
+    /// told, starting from the one the session started with. A tab's pump also tells it each
+    /// selected mode.
+    #[test_case(None, false, &[Some(methods::MODE_BUILD), None], 0 ; "fresh")]
+    #[test_case(Some(SelectedMode::Build), false, &[None], 0 ; "started_pending")]
+    #[test_case(None, true, &[Some(methods::MODE_BUILD), None], 3 ; "tab")]
+    fn the_pump_tells_the_mode_in_force_once_it_changes(
+        started: Option<SelectedMode>,
+        tab: bool,
+        told: &[Option<&str>],
+        tab_selections: usize,
+    ) {
+        smol::block_on(async {
+            let (publisher, _, events) = SessionEvents::channel(SessionSnapshot {
+                state: Box::new(RuntimeState {
+                    selection: SessionSelection {
+                        in_force: started,
+                        ..SessionSelection::default()
+                    },
+                    ..RuntimeState::default()
+                }),
+                ..SessionSnapshot::default()
+            });
+            let (server, incoming) = flume::unbounded();
+            let mut pump = EventPump {
+                server: server.downgrade(),
+                ..test_pump(events, Outbound::channel().0)
+            };
+            pump.source.tab = tab;
+            for in_force in [Some(SelectedMode::Build), Some(SelectedMode::Build), None] {
+                let selection = SessionSelection {
+                    mode: Some(SelectedMode::Plan {
+                        path: PathBuf::from(PLAN_FILE),
+                    }),
+                    in_force,
+                    ..SessionSelection::default()
+                };
+                publisher
+                    .send(Envelope {
+                        run_id: HOST_EVENT_RUN_ID,
+                        ..envelope(SessionStateChange::Selection(selection).into())
+                    })
+                    .unwrap();
+            }
+            drop(publisher);
+            future::race(pump.run(), async {
+                Timer::after(ANNOUNCED_WITHIN).await;
+                panic!("{PUMP_DID_NOT_CLOSE}");
+            })
+            .await;
+
+            let (mut in_force, mut selected) = (Vec::new(), 0);
+            for message in incoming.try_iter() {
+                match message {
+                    Incoming::ModeInForce { in_force: mode, .. } => in_force.push(mode),
+                    Incoming::TabModeSelected { .. } => selected += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                (in_force.as_slice(), selected),
+                (told, tab_selections),
+                "{IN_FORCE_TOLD_ONCE}"
+            );
         });
     }
 

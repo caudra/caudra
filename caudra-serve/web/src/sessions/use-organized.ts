@@ -2,19 +2,25 @@ import { useEffect } from "react"
 import { useShallow } from "zustand/react/shallow"
 
 import type { ListedSession } from "@/sessions/api"
-import { needsUser, organize, sessionAttention, type Organized } from "@/sessions/organization"
+import { needsUser, organize, sessionAttention, type Attention, type Organized } from "@/sessions/organization"
 import { useApp } from "@/store"
 
-const NOT_LISTED: ListedSession[] = []
+export const NOT_LISTED: ListedSession[] = []
 
-/** The sessions that wait on the user and that `listed` leaves out, as
- * another project's: their rows where a list showed them, which is asked
- * for where none did. */
-function useNeedingOutside(listed: ListedSession[]): ListedSession[] {
+/** Whether a session lists whatever row is picked: it waits on the user or works. */
+function active(pill: Attention | null): boolean {
+  return needsUser(pill) || pill === "working"
+}
+
+/** The sessions that wait on the user or work and that `listed` leaves
+ * out, as another project's or another machine's: their rows where a list
+ * showed them, which are asked for where none did, and again once the list
+ * changes. */
+export function useActiveOutside(listed: ListedSession[]): ListedSession[] {
   const outside = useApp(
     useShallow((state) =>
       Object.keys(state.statuses).filter(
-        (id) => needsUser(sessionAttention(state, id)) && !listed.some((row) => row.id === id)
+        (id) => active(sessionAttention(state, id)) && !listed.some((row) => row.id === id)
       )
     )
   )
@@ -23,20 +29,24 @@ function useNeedingOutside(listed: ListedSession[]): ListedSession[] {
   const unknown = outside.filter((id) => !Object.hasOwn(known, id)).join()
   useEffect(() => {
     if (unknown !== "") void learn(unknown.split(","))
-  }, [unknown, learn])
+  }, [unknown, learn, listed])
   return outside.flatMap((id) => (Object.hasOwn(known, id) && known[id]!.archivedAt == null ? [known[id]!] : []))
 }
 
-/** The listed sessions by section: what needs the user first, whatever row
- * is picked, then pins in their order, the rest newest first, and last the
- * sessions that work and need nobody. */
+/** The listed sessions by section: what needs the user first, then pins
+ * in their order, the rest newest first, and last the sessions that work and
+ * need nobody. What needs the user and what works list whatever row is
+ * picked. */
 export function useOrganized(): Organized {
   const listed = useApp((state) => state.listed) ?? NOT_LISTED
+  const outside = useActiveOutside(listed)
   const pills = useApp(
-    useShallow((state) => Object.fromEntries(listed.map((row) => [row.id, sessionAttention(state, row.id)])))
+    useShallow((state) =>
+      Object.fromEntries([...listed, ...outside].map((row) => [row.id, sessionAttention(state, row.id)]))
+    )
   )
-  const outside = useNeedingOutside(listed)
-  const organized = organize(listed, (id) => pills[id] ?? null)
-  organized.needs.push(...outside)
+  const pill = (id: string) => pills[id] ?? null
+  const organized = organize(listed, pill)
+  for (const row of outside) (needsUser(pill(row.id)) ? organized.needs : organized.working).push(row)
   return organized
 }

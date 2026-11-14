@@ -170,6 +170,9 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   const firstSession = new URL(page.url()).pathname
   await page.getByRole("heading", { name: "Caudra", exact: true }).click()
   await page.keyboard.press("Control+n")
+  await expect(page.getByRole("dialog", { name: "New", exact: true }).getByTestId("new-chat")).toHaveAttribute("aria-selected", "true")
+  await page.keyboard.press("Escape")
+  await page.getByRole("button", { name: "New session", exact: true }).and(page.locator(":visible")).click()
   await page.getByRole("dialog", { name: "New session", exact: true }).getByTestId("new-session").click()
   await expect.poll(() => new URL(page.url()).pathname).not.toBe(firstSession)
   await page.goBack()

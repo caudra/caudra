@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol_schema::v1::{
-    AgentNotification, AgentRequest, AgentResponse, CancelRequestNotification, Error as AcpError,
-    JsonRpcMessage, Meta, Notification, Request, RequestId, Response, SessionId, SessionInfoUpdate,
-    SessionNotification, SessionUpdate, StopReason,
+    AgentNotification, AgentRequest, AgentResponse, CancelRequestNotification, CurrentModeUpdate,
+    Error as AcpError, JsonRpcMessage, Meta, Notification, Request, RequestId, Response, SessionId,
+    SessionInfoUpdate, SessionNotification, SessionUpdate, StopReason,
 };
 use caudra_agent::headless::SavedRun;
 use caudra_agent::session::SessionSnapshot;
@@ -167,6 +167,9 @@ pub(crate) struct AskCaps {
     pub(crate) form: bool,
     pub(crate) url: bool,
     pub(crate) questions_as_permission: bool,
+    /// Whether the connection makes the Plan choice, and so hears which mode stays in force
+    /// while a move into Plan waits.
+    pub(crate) plan_choice: bool,
 }
 
 impl AskCaps {
@@ -474,7 +477,8 @@ impl Audience {
             Ask::Open { rendering, .. } => Some(rendering.block()),
             Ask::Answered => None,
         });
-        activity.tell(session_state(waiting, self.turn.is_some()), self.shells);
+        let busy = self.turn.is_some() || activity.running() || self.shells > 0;
+        activity.tell(session_state(waiting, busy), self.shells);
     }
 
     fn show_turn(&self, id: ConnectionId, queue: &Queue) {
@@ -830,6 +834,7 @@ impl Outbound {
             form: true,
             url: true,
             questions_as_permission: true,
+            plan_choice: false,
         });
         (outbound, frames.queue)
     }
@@ -1317,6 +1322,29 @@ impl Outbound {
 
     pub(crate) fn session_update(&self, sid: &SessionId, update: SessionUpdate) {
         self.run_update(sid, None, update, None, None);
+    }
+
+    /// Tells the connections that make the Plan choice that the session runs in the mode `mode`
+    /// names, with `in_force` as its meta. When `everyone`, every other connection hears the
+    /// mode alone.
+    pub(crate) fn mode_update(
+        &self,
+        sid: &SessionId,
+        mode: &'static str,
+        in_force: Option<Meta>,
+        everyone: bool,
+    ) {
+        let update = |meta: Option<Meta>| {
+            SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new(mode).meta(meta))
+        };
+        if everyone {
+            self.send_of_run(sid, None, update(None), None, None, |_, member| {
+                !member.asks.plan_choice
+            });
+        }
+        self.send_of_run(sid, None, update(in_force), None, None, |_, member| {
+            member.asks.plan_choice
+        });
     }
 
     /// Sends `update` to every connection but `except`. Output of session
@@ -2218,6 +2246,7 @@ mod tests {
         form: true,
         url: false,
         questions_as_permission: false,
+        plan_choice: false,
     };
 
     /// A queue change meant for structured clients reaches no plain one, each revision
@@ -3381,6 +3410,58 @@ mod tests {
             .map(|activity| activity.shells)
             .collect();
         assert_eq!(shells, [0, 2, 0]);
+    }
+
+    #[test]
+    fn a_session_works_while_its_subagents_run_after_its_turn() {
+        let (opener, session, _frames) = opened();
+        let told = watched(&session);
+
+        session.turn_started(&sid(), Some(opener), PROMPT_ID);
+        session.subagent_started(WORKING, WORKING_SESSION);
+        session.turn_ended(&Ok(StopReason::EndTurn));
+        session.subagent_ended(WORKING);
+
+        assert_eq!(
+            states(&told),
+            [
+                PaneState::Idle,
+                PaneState::Working,
+                PaneState::Working,
+                PaneState::Idle,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_session_works_while_its_shells_run_and_a_permission_request_still_blocks_it() {
+        let (_, session, _frames) = opened();
+        let told = watched(&session);
+        let pending = PendingState::default();
+
+        session.shells_running(1);
+        let id = session
+            .ask(
+                &pending,
+                AskKind::ResolvedPermission,
+                Rendering::Permission,
+                request(),
+                None,
+            )
+            .unwrap();
+        session.forget(&pending, id);
+        session.shells_running(0);
+
+        assert_eq!(
+            states(&told),
+            [
+                PaneState::Idle,
+                PaneState::Working,
+                PaneState::Blocked(Some(BlockKind::Permission)),
+                PaneState::Working,
+                PaneState::Idle,
+            ]
+        );
     }
 
     #[test]

@@ -97,6 +97,7 @@ impl ClientProfile {
             form: self.elicits_form,
             url: self.elicits_url,
             questions_as_permission: self.asks_via_permission,
+            plan_choice: self.plan_choice,
         }
     }
 

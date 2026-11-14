@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use caudra_diff::diff_untimed;
 use caudra_diff::wire::Structure;
-use caudra_files::fs::confined::{EntryKind, MAX_FILE_BYTES};
+use caudra_files::fs::confined::{self, EntryKind, MAX_FILE_BYTES};
 use caudra_files::scm::graph::{GraphLayout, GraphRow, Lane, LaneColor, RowKind};
 use caudra_files::scm::ops::{
     BRANCH_EXISTS, CURRENT_BRANCH, DEEPEN_EXCLUSIVE, DETACHED, FETCH_ALL_EXCLUSIVE, GitOutput,
@@ -45,7 +45,7 @@ use url::form_urlencoded;
 
 use super::ErrorReply;
 use super::caudra::{Kind, Mount, MountsReply};
-use super::files::{HashReply, TreeEntry, TreeReply, hash};
+use super::files::{DIRECTORY_CONTENTS, HashReply, TreeEntry, TreeReply, hash};
 use super::git::{
     BinarySide, BinarySides, CommitDetail, CommitFile, CommitOriginReply, DiffReply, GRAPH_RANGE,
     GraphReply, HIDDEN_REMOTES, MAX_GRAPH_PAGE, MAX_TEMPLATE_PATHS, NO_SIDE, NO_TEXT_DIFF,
@@ -82,6 +82,8 @@ const CLOSED_SOCKET: &str = "The workbench socket did not close";
 const REFUSED_SOCKET: &str = "The workbench socket was not refused";
 const LINK: &str = "linked.txt";
 const NESTED_FILE: &str = "new-directory/nested.txt";
+const NEW_FILE: &str = "new.txt";
+const NESTED_NEW_FILE: &str = "fresh/deeper/new.txt";
 const SOURCE_DIR: &str = "web";
 const BUILT_DIR: &str = "dist";
 const BINARY: &[u8] = b"binary\0contents";
@@ -584,6 +586,66 @@ fn files_support_hashes_ranges_and_conditional_saves(_: ()) {
         fixture.post("delete", json!({"path": "src"})).status,
         StatusCode::NO_CONTENT
     );
+}
+
+#[test_case(json!({"path": NEW_FILE, "contents": CHANGED}), Some(CHANGED); "contents")]
+#[test_case(json!({"path": NESTED_NEW_FILE, "contents": CHANGED, "parents": true}), Some(CHANGED); "contents_and_parents")]
+#[test_case(json!({"path": NESTED_NEW_FILE, "parents": true}), None; "empty_with_parents")]
+fn create_writes_a_new_file(body: Value, contents: Option<&str>) {
+    let fixture = Fixture::new();
+    let path = fixture.root.path().join(body["path"].as_str().unwrap());
+    let reply = fixture.post("create", body);
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    match contents {
+        Some(contents) => assert_eq!(
+            serde_json::from_str::<Value>(&reply.body).unwrap(),
+            json!(HashReply {
+                hash: hash(contents.as_bytes())
+            })
+        ),
+        None => assert!(reply.body.is_empty(), "{}", reply.body),
+    }
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        contents.unwrap_or_default()
+    );
+}
+
+#[test_case(json!({"path": FILE, "contents": CHANGED}), StatusCode::CONFLICT, None; "existing_file")]
+#[test_case(json!({"path": FILE, "contents": CHANGED, "parents": true}), StatusCode::CONFLICT, None; "existing_file_with_parents")]
+#[test_case(json!({"path": NEW_FILE, "contents": "a\0b"}), StatusCode::UNSUPPORTED_MEDIA_TYPE, Some(confined::Error::Binary.to_string()); "nul_byte")]
+#[test_case(json!({"path": NEW_FILE, "contents": "x".repeat(MAX_FILE_BYTES as usize + 1)}), StatusCode::PAYLOAD_TOO_LARGE, Some(confined::Error::TooLarge.to_string()); "too_large")]
+#[test_case(json!({"path": NEW_FILE, "directory": true, "contents": ""}), StatusCode::BAD_REQUEST, Some(DIRECTORY_CONTENTS.to_owned()); "directory_with_contents")]
+#[test_case(json!({"path": NESTED_NEW_FILE, "contents": CHANGED}), StatusCode::NOT_FOUND, None; "missing_parent")]
+#[test_case(json!({"path": "../new.txt", "contents": CHANGED, "parents": true}), StatusCode::FORBIDDEN, None; "parent")]
+#[test_case(json!({"path": "/tmp/new.txt", "contents": CHANGED}), StatusCode::FORBIDDEN, None; "absolute")]
+fn create_with_contents_refusals_change_nothing(
+    body: Value,
+    status: StatusCode,
+    message: Option<String>,
+) {
+    let fixture = Fixture::new();
+    let before = entry_names(fixture.root.path());
+    let reply = fixture.post("create", body);
+    assert_eq!(reply.status, status, "{}", reply.body);
+    if let Some(message) = message {
+        let reply: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(reply["error"], message);
+    }
+    assert_eq!(entry_names(fixture.root.path()), before);
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join(FILE)).unwrap(),
+        ORIGINAL
+    );
+}
+
+fn entry_names(directory: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
 }
 
 #[test_case((); "binary_ignore_caps")]

@@ -15,6 +15,7 @@ import {
   parseLayout,
   keepLayout,
   keepTab,
+  languageTab,
   parseLayouts,
   pinTab,
   placeChat,
@@ -31,6 +32,8 @@ import {
   targetGroup,
   targetTab,
   unpinTab,
+  untitledNonces,
+  untitledTab,
   worktreeKey,
   worktreeRef,
   type CenterLayout,
@@ -55,6 +58,7 @@ import { storedGroup } from "@/store/sessions"
 import type { TokenStorage } from "@/store/shell"
 import type { OpenTarget } from "@/terminal/open"
 import { CAUDRA_KINDS, type CaudraKind, type CaudraMount } from "@/workbench/schema"
+import { untitledDrafts, type UntitledDrafts } from "@/workbench/untitled"
 
 export const LOOSE_WORKTREES_KEY = "caudra-loose-worktrees"
 export const CAUDRA_MOUNTS_KEY = "caudra-mounts"
@@ -128,6 +132,13 @@ export interface CenterState {
   /** The tabs waiting on the user before they close, because closing them
    * loses unsaved edits or ends terminals. */
   closingTabs: TabId[] | null
+  untitled: UntitledDrafts
+  /** The untitled file the Save As dialog saves, closing its tab after when `close`. */
+  savingAs: { id: TabId; close?: boolean } | null
+  /** The language each editor tab shows, by name, once its editor loaded it. */
+  shownLanguage: Record<TabId, string>
+  /** The editor tab whose language the language picker sets. */
+  choosingLanguage: TabId | null
   /** Folders outside every listed worktree that terminals opened files in,
    * keyed by `worktreeKey`, kept in this browser while a tab shows one. */
   looseWorktrees: Record<string, Worktree>
@@ -143,6 +154,10 @@ export interface CenterState {
    * for, pinned, beside the terminal. */
   openFromTerminal: (terminal: TabId, node: NodeId, target: OpenTarget) => void
   openCenterTab: (tab: CenterTab, options?: OpenOptions) => void
+  /** Opens a new untitled file in `group`, else the active pane, and focuses it. */
+  openUntitled: (group?: GroupId) => void
+  /** Sets the language of a file's editor, or lets its name decide when null. */
+  setTabLanguage: (id: TabId, language: string | null) => void
   placeChat: (tab: ChatTab, placement: ChatPlacement) => void
   openFile: (worktree: WorktreeRef, path: string, options?: OpenFileOptions) => void
   openDiff: (worktree: WorktreeRef, path: string, target: DiffTarget, options?: DiffOptions) => void
@@ -161,6 +176,9 @@ export interface CenterState {
   unpinCenterTab: (id: TabId) => void
   replaceCenterTab: (from: TabId, tab: CenterTab) => void
   setClosingTabs: (ids: TabId[] | null) => void
+  setSavingAs: (saving: { id: TabId; close?: boolean } | null) => void
+  setShownLanguage: (id: TabId, name: string) => void
+  setChoosingLanguage: (id: TabId | null) => void
   focusCenterTab: (id: TabId) => void
   focusCenterGroup: (group: GroupId) => void
   /** Takes the tab out of the layout. What it shows stays open. */
@@ -252,6 +270,7 @@ export function createCenterSlice(
     } catch {
       looseWorktrees = {}
     }
+    const untitled = untitledDrafts(storage, new Set(untitledNonces([...Object.values(center.tabs), ...savedTabs(savedLayouts())])))
     let caudraMounts: Record<string, CaudraWorktree>
     try {
       caudraMounts = parseMounts(storage.getItem(CAUDRA_MOUNTS_KEY))
@@ -265,6 +284,11 @@ export function createCenterSlice(
       if (next === current) return
       set({ center: next })
       keepLayouts(keepLayout(savedLayouts(), scope, next, now()))
+      const shown = new Set(untitledNonces(Object.values(next.tabs)))
+      const closed = untitledNonces(Object.values(current.tabs)).filter((nonce) => !shown.has(nonce))
+      if (closed.length === 0) return
+      const open = new Set(untitledNonces(everyTab()))
+      for (const nonce of closed) if (!open.has(nonce)) get().untitled.drop(nonce)
     }
 
     function openPlaced(tab: CenterTab, { keep, source, side, background }: Placing) {
@@ -308,6 +332,10 @@ export function createCenterSlice(
       revealConflict: {},
       revealPath: {},
       closingTabs: null,
+      untitled,
+      savingAs: null,
+      shownLanguage: {},
+      choosingLanguage: null,
       looseWorktrees,
       caudraMounts,
       caudraListings: {},
@@ -350,6 +378,8 @@ export function createCenterSlice(
         })
       },
       openCenterTab: (tab, options) => update((layout) => openTab(layout, tab, options)),
+      openUntitled: (group) => update((layout) => openTab(layout, untitledTab(everyTab(), newId()), { group, focus: true })),
+      setTabLanguage: (id, language) => update((layout) => languageTab(layout, id, language)),
       placeChat: (tab, placement) => update((layout) => placeChat(layout, tab, placement, newId)),
       openFile: (worktree, path, { line, column, ...placing } = {}) => {
         const tab: CenterTab = { kind: "file", ...worktreeRef(worktree), path }
@@ -390,6 +420,11 @@ export function createCenterSlice(
       unpinCenterTab: (id) => update((layout) => unpinTab(layout, id)),
       replaceCenterTab: (from, tab) => update((layout) => replaceTab(layout, from, tab)),
       setClosingTabs: (ids) => set({ closingTabs: ids }),
+      setSavingAs: (savingAs) => set({ savingAs }),
+      setShownLanguage: (id, name) => {
+        if (get().shownLanguage[id] !== name) set({ shownLanguage: { ...get().shownLanguage, [id]: name } })
+      },
+      setChoosingLanguage: (choosingLanguage) => set({ choosingLanguage }),
       focusCenterTab: (id) => update((layout) => focusTab(layout, id)),
       focusCenterGroup: (group) => update((layout) => focusGroup(layout, group)),
       dropCenterTab: (id) => update((layout) => closeTab(layout, id)),

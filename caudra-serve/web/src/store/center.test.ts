@@ -6,6 +6,7 @@ import type { Project } from "@/projects/api"
 import { createAppStore, terminalTab, type TokenStorage } from "@/store"
 import { GROUP_KEY } from "@/store/sessions"
 import type { OpenTarget } from "@/terminal/open"
+import { UNTITLED_KEY } from "@/workbench/untitled"
 import { caudraKind, findWorktree } from "@/workbench/use-worktree"
 
 const TERMINAL = terminalTab(4, SELF_NODE)
@@ -22,6 +23,7 @@ const SCRATCH = "caudra.scratch.main"
 const SCRATCH_ROOT = "/tmp/caudra/app"
 const LINE = 3
 const COLUMN = 5
+const UNTITLED_TEXT = "draft"
 
 function target(worktree: string, loose: boolean): OpenTarget {
   return { worktree, root: ROOT, branch: null, loose, path: FILE, line: LINE, column: COLUMN }
@@ -333,4 +335,21 @@ test("revealing a tab no layout holds while every project shows opens it in plac
 
   expect(scopeOf(page)).toBeNull()
   expect(focusedTab(page)).toBe(tabId(SITE_TERMINAL))
+})
+
+test("an untitled file's text outlives a reload and leaves with its tab", () => {
+  const storage = memoryStorage()
+  const first = store(storage)
+  first.getState().openUntitled()
+  const [opened] = Object.values(first.getState().center.tabs).flatMap((tab) => (tab.kind === "untitled" ? [tab] : []))
+  expect(opened).toMatchObject({ number: 1 })
+  first.getState().untitled.set(opened!.nonce, UNTITLED_TEXT)
+  first.getState().untitled.flush()
+
+  const second = store(storage)
+  expect(second.getState().untitled.text(opened!.nonce)).toBe(UNTITLED_TEXT)
+  second.getState().dropCenterTab(tabId(opened!))
+
+  expect(second.getState().untitled.text(opened!.nonce)).toBe("")
+  expect(storage.items.has(UNTITLED_KEY)).toBe(false)
 })

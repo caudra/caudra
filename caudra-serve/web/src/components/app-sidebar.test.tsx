@@ -12,6 +12,7 @@ import { EVENTS_PATH, type SessionStatus } from "@/events/stream"
 import { type ListedSession, type SessionPage } from "@/sessions/api"
 import { badgeCount, CARD_DELAY_MS, MAX_BADGE, markerLabel } from "@/sessions/session-rail"
 import { ALL_PROJECTS } from "@/projects/project-tree"
+import { ELSEWHERE, SCOPE as SCOPE_WORDS } from "@/projects/scope-picker"
 import { PLACE_SEPARATOR, projectGroup, type Project } from "@/projects/api"
 import { appRouter } from "@/router"
 import { NO_SESSIONS } from "@/sessions/session-list"
@@ -27,6 +28,9 @@ const SHOW_MORE_BUTTON = '[data-testid="show-more-sessions"]'
 const SCOPE = '[data-testid="scope"]'
 const SCOPE_LABEL = '[data-testid="scope-label"]'
 const SCOPE_PROJECTS = '[data-testid="scope-projects"]'
+const SCOPE_ELSEWHERE = '[data-testid="scope-elsewhere"]'
+const ACTIVITY = '[data-testid="activity"]'
+const DOCS = "/work/docs"
 const MAIN = "main"
 const PROJECT: Project = {
   id: "app",
@@ -275,6 +279,22 @@ test("the rail marks what needs you, the pins, what finished unseen and what wor
   expect(open).toHaveBeenCalledWith(done)
 })
 
+test("the rail marks a session that works outside the listed rows, and not one that rests there", async () => {
+  const busy = listedIn("busy", 0)
+  const resting = listedIn("resting", 0)
+  const store = onlineStore()
+  store.setState({
+    listSessions: paged([LISTED]),
+    known: { [busy.id]: busy, [resting.id]: resting },
+    statuses: { [busy.id]: statusOf(busy.id, "working"), [resting.id]: statusOf(resting.id, "idle") },
+  })
+  const container = mountSidebar(store, false)
+  await settle()
+
+  const markers = [...container.querySelectorAll<HTMLElement>(`${SESSION_RAIL} ${RAIL_SESSION}`)]
+  expect(markers.map((marker) => [marker.dataset.sessionId, marker.dataset.attention])).toEqual([[busy.id, "working"]])
+})
+
 test("focusing a marker opens its card, and Escape closes it", async () => {
   const asks = listedIn("asks", 0)
   const store = onlineStore()
@@ -332,6 +352,32 @@ test("the scope names whose sessions list, shows the projects only when opened, 
   expect(store.getState().group).toEqual(projectGroup(PROJECT))
   expect(container.querySelector(SCOPE_LABEL)?.textContent).toBe(`${PROJECT.name}${PLACE_SEPARATOR}${MAIN}`)
   expect(document.querySelector(SCOPE_PROJECTS)).toBeNull()
+})
+
+test.each([
+  ["open", true],
+  ["collapsed to its rail", false],
+])("the sidebar %s offers the projects, and marks what works outside the picked one", async (_, open) => {
+  const busy = { ...listedIn("busy", 0), cwd: DOCS }
+  const store = onlineStore()
+  store.setState({
+    listSessions: paged([LISTED]),
+    projectTree: [PROJECT],
+    pickProject: (group) => store.setState({ group }),
+    known: { [busy.id]: busy },
+    statuses: { [busy.id]: statusOf(busy.id, "working") },
+  })
+  const container = mountSidebar(store, open)
+  await settle()
+  const scope = () => container.querySelector(SCOPE)!
+  expect(scope().getAttribute("aria-label")).toBe(`${SCOPE_WORDS} ${ALL_PROJECTS}`)
+
+  click(container, SCOPE)
+  click(document.body, `${SCOPE_PROJECTS} [data-testid="project"]`)
+  await settle()
+
+  expect(scope().getAttribute("aria-label")).toBe(`${SCOPE_WORDS} ${PROJECT.name}${PLACE_SEPARATOR}${MAIN}. ${ELSEWHERE}Working`)
+  expect(scope().querySelector(open ? ACTIVITY : SCOPE_ELSEWHERE)?.getAttribute("data-attention")).toBe("working")
 })
 
 test("Show more keeps the pages it found when the open session is on the second", async () => {

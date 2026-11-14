@@ -65,7 +65,7 @@ use crate::restore::{
     restored_usage, stored_bytes, stored_model,
 };
 use crate::server::{Incoming, SharedMcp, TabAutomations, TabMcp, TabParams, TabWorkspace};
-use crate::session::{LiveMode, SessionState};
+use crate::session::{LiveMode, SessionState, selected_mode_id};
 use crate::translate::META_NAMESPACE;
 use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked, methods};
 
@@ -1380,6 +1380,8 @@ impl Starter<'_> {
             stop_fence: None,
             current_mode: mode,
             told_mode: methods::MODE_BUILD,
+            in_force: None,
+            told_in_force: None,
             plan: None,
             model,
             thinking: launch.thinking,
@@ -1406,6 +1408,7 @@ impl Starter<'_> {
             btw: Btw::default(),
             composing: Composing::default(),
         };
+        state.in_force = state.owner.first_in_force().map(selected_mode_id);
         state.fit_reasoning();
         if let Some(policy) = &self.ctx.policy {
             policy.cap(state.owner.permissions());

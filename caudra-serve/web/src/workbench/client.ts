@@ -149,6 +149,10 @@ export function workbenchClient(id: string, options: Options) {
       return replaceApplySchema.parse(await (await post("replace/apply", request)).json())
     },
     async create(path: string, directory = false) { await post("create", { path, directory }) },
+    /** Creates `path` holding `contents`, and the folders above it, refused with 409 when it exists. */
+    async createFile(path: string, contents: string) {
+      return hashSchema.parse(await (await post("create", { path, contents, parents: true })).json())
+    },
     async rename(from: string, to: string) { await post("rename", { from, to }) },
     async delete(path: string, include_ignored = false) { await post("delete", { path, include_ignored }) },
     async stage(paths: string[]) { await post("git/stage", { paths }) },

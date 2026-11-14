@@ -40,6 +40,7 @@ pub mod mentions;
 pub mod native;
 pub use mentions::Mention;
 pub(crate) mod sigil;
+pub mod task_guidance;
 pub(crate) mod task_set;
 pub use agent::{
     Agent, AgentParams, AgentRunParams, COMPACTION_ANCHOR, ConversationControl,

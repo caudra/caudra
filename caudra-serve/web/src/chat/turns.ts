@@ -156,6 +156,28 @@ export function turnsBefore(turns: Turns, key: string): Turns | null {
   return { order, byId, owner, revs, minted: turns.minted }
 }
 
+/** The turns without the prompt `key`, or null when no turn starts there. Its
+ * turn keeps what else arrived in it, prompt-less and ended at `endedAt` when
+ * that is set, and goes when nothing else did. */
+export function turnsWithout(turns: Turns, key: string, endedAt?: number | null): Turns | null {
+  const id = turns.owner[key]
+  const turn = id === undefined ? undefined : turns.byId[id]
+  if (turn === undefined || turn.prompt !== key) return null
+  const owner = { ...turns.owner }
+  const byId = { ...turns.byId }
+  const revs = { ...turns.revs }
+  delete owner[key]
+  if (turn.items.length === 0) {
+    delete byId[id]
+    delete revs[id]
+    return { ...turns, order: turns.order.filter((kept) => kept !== id), byId, owner, revs }
+  }
+  const ends = endedAt !== undefined && turn.state === "running"
+  byId[id] = { ...turn, prompt: null, ...(ends ? { state: "finished" as const, endedAt } : {}) }
+  revs[id] = (revs[id] ?? 0) + 1
+  return { ...turns, byId, owner, revs }
+}
+
 export function editTurns(turns: Turns): TurnsEdit {
   let order = turns.order as string[]
   let byId = turns.byId as Record<string, Turn>

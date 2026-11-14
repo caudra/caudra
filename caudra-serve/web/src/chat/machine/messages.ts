@@ -21,6 +21,8 @@ export interface Failure {
   code?: number
   /** What kind of refusal it is, where the server says, as `planChoice`. */
   kind?: string
+  /** The server's reason alone, without the message around it. */
+  details?: string
   signedOut?: boolean
 }
 
@@ -102,7 +104,8 @@ export type Result =
   | { type: "ListFailed"; restoration: number; error: Failure }
   | { type: "DirectoryAnswered"; restoration: number; cwd: string | null }
   | { type: "DirectoryFailed"; restoration: number; error: Failure }
-  | { type: "LoadAnswered"; restoration: number; configOptions: SessionConfigOption[]; meta: unknown }
+  /** `modesMeta` is the `_meta` of the answer's `modes`. */
+  | { type: "LoadAnswered"; restoration: number; configOptions: SessionConfigOption[]; meta: unknown; modesMeta?: unknown }
   | { type: "LoadFailed"; restoration: number; error: Failure }
   | { type: "HolderFound"; restoration: number; holder: { pid: number | null; takeOver: boolean } | null }
   | { type: "BackoffElapsed"; restoration: number }

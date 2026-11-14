@@ -3593,6 +3593,10 @@ pub enum AgentEvent {
         text: String,
         #[serde(skip)]
         images: Vec<ImageSource>,
+        /// The item was a task's replacement, which stopped the turn it ran to start its own.
+        /// Kept off the structured wire, whose clients parse the event strictly.
+        #[serde(skip_serializing)]
+        replaced: bool,
     },
     QueueBatchConsumed {
         items: Vec<QueueConsumedItem>,

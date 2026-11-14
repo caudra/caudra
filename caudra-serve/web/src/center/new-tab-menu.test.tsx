@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { CenterArea } from "@/center/center-area"
 import { activeTab, FIRST_CHAT_TAB } from "@/center/model"
-import { NEW_BROWSER_TAB_IN, NEW_TERMINAL_IN } from "@/center/tab-group"
+import { NEW_BROWSER_TAB_IN, NEW_TERMINAL_IN } from "@/center/new-tab-items"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { EVENTS_PATH } from "@/events/stream"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
@@ -139,6 +139,17 @@ test("New chat leads the menu and opens a new chat tab in the pane, shown and fo
   expect(center.tabs[opened]).toMatchObject({ kind: "chat-new", node: SELF_NODE })
   expect(opened).not.toBe(FIRST_CHAT_TAB)
   expect(center.chat).toBe(opened)
+})
+
+test("New file follows New chat and opens Untitled-1 in the pane, shown", async () => {
+  const { store } = await nowhere()
+  const items = [...document.querySelectorAll('[role="menuitem"]')]
+  expect(items[1]?.getAttribute("data-testid")).toBe("new-file")
+
+  await act(async () => document.querySelector<HTMLElement>('[data-testid="new-file"]')!.click())
+
+  const center = store.getState().center
+  expect(center.tabs[activeTab(center)!]).toMatchObject({ kind: "untitled", number: 1 })
 })
 
 test("a new terminal opens in the checkout chosen, and a machine that runs none greys out its own", async () => {

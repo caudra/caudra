@@ -2,7 +2,9 @@ import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from "re
 import { useRouter } from "@tanstack/react-router"
 import { useShallow } from "zustand/react/shallow"
 
-import { shownSessions } from "@/center/model"
+import { activeTab, shownSessions } from "@/center/model"
+import { NEW_FILE } from "@/center/new-tab-items"
+import { NEW_PICKER_TITLE, NewTabPicker } from "@/center/new-tab-picker"
 import { useChatActions, useTabBindings } from "@/center/tab-menu"
 import { cite } from "@/chat/cite"
 import { CITE_KEYS, selectedContext } from "@/chat/cite-source"
@@ -22,13 +24,16 @@ import { requestDocsSearch } from "@/docs/links"
 import { useDocsNavigation } from "@/docs/navigation"
 import { useFocusReturn } from "@/hooks/use-focus-return"
 import {
+  altNewContext,
   dispatchKey,
   EDITOR_KEYS,
   editorContext,
   keyContext,
+  NEW_TAB_KEYS,
   RESERVED_KEYS,
   SHELL_KEYS,
   shellContext,
+  standalone,
   type Keybinding,
 } from "@/lib/keybindings"
 import { NodesPanel } from "@/nodes/nodes-panel"
@@ -48,6 +53,7 @@ import { useOpenPullRequests } from "@/integrations/change-requests/open"
 import { searchNoun } from "@/integrations/change-requests/search-model"
 import { sameHost } from "@/integrations/connection"
 import { useWorktree } from "@/workbench/use-worktree"
+import { CHANGE_LANGUAGE } from "@/workbench/language-names"
 import { useWordWrap } from "@/workbench/word-wrap-setting"
 import { useLeaveGuard } from "@/components/leave-guard"
 import { DELETE_WORD_KEY, deleteWordOnCtrlW } from "@/lib/word-delete"
@@ -57,6 +63,9 @@ const Palette = lazy(() => import("@/palette/palette"))
 const IntegrationsDialog = lazy(() => import("@/integrations/settings-dialog"))
 const IssuesDialog = lazy(() => import("@/integrations/issues/dialog"))
 const NewSession = lazy(() => import("@/sessions/new-session"))
+const NEW_TAB_LABEL = `${NEW_PICKER_TITLE}…`
+/** Bindings the palette leaves out: itself, and the other keys of one action. */
+const PALETTE_SKIPS = new Set(["palette", "new-tab-alt", "new-tab-app"])
 /** What the keyboard does in a text field or on a focused sidebar row, beside the shell's keys. */
 const FIELD_KEYS = [
   ["Delete the word before the cursor", DELETE_WORD_KEY],
@@ -74,6 +83,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const [picker, setPicker] = useState<PickerKind | null>(null)
   const [palette, setPalette] = useState(false)
   const [creating, setCreating] = useState(false)
+  const [newTab, setNewTab] = useState(false)
   const [starting, setStarting] = useState(false)
   const [sheet, setSheet] = useState<"devices" | "nodes" | "integrations" | "issues" | null>(null)
   const worktree = useWorktree()
@@ -102,6 +112,11 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const docs = useDocsNavigation()
   const { toggleSidebar } = useSidebar()
   const online = useApp((state) => state.connection === "online")
+  const activeGroup = useApp((state) => state.center.activeGroup)
+  const openUntitled = useApp((state) => state.openUntitled)
+  const shownTab = useApp((state) => activeTab(state.center))
+  const editorShown = useApp((state) => ["file", "untitled"].includes(state.center.tabs[activeTab(state.center)]?.kind ?? ""))
+  const chooseLanguage = useApp((state) => state.setChoosingLanguage)
   const active = useApp((state) => state.activeSessionId)
   const open = useApp((state) => state.open)
   const seeSession = useApp((state) => state.seeSession)
@@ -128,13 +143,28 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (active) recordVisit(localStorage, active)
   }, [active])
+  const mac = /Mac|iPhone|iPad/.test(navigator.platform)
   const bindings: Keybinding[] = [
     {
-      id: "new-session",
-      keys: SHELL_KEYS.newSession,
-      label: "New session",
-      when: (context) => shellContext(context) && context.online,
-      run: shell.newSession,
+      id: "new-tab",
+      keys: NEW_TAB_KEYS.ctrl,
+      label: NEW_TAB_LABEL,
+      when: shellContext,
+      run: () => setNewTab(true),
+    },
+    {
+      id: "new-tab-alt",
+      keys: NEW_TAB_KEYS.alt,
+      label: `${NEW_TAB_LABEL} in a browser tab`,
+      when: (context) => altNewContext(context, mac),
+      run: () => setNewTab(true),
+    },
+    {
+      id: "new-tab-app",
+      keys: NEW_TAB_KEYS.app,
+      label: `${NEW_TAB_LABEL} in the installed app`,
+      when: (context) => standalone() && !context.terminal && !context.dialog,
+      run: () => setNewTab(true),
     },
     {
       id: "sidebar",
@@ -241,18 +271,18 @@ export function Shortcuts({ children }: { children: ReactNode }) {
     })),
   ]
   useEffect(() => {
-    const mac = /Mac|iPhone|iPad/.test(navigator.platform)
     const handle = (event: KeyboardEvent) =>
       dispatchKey(event, bindings, keyContext(event.target, online), mac)
     window.addEventListener("keydown", handle)
     return () => window.removeEventListener("keydown", handle)
-  }, [bindings, online])
+  }, [bindings, online, mac])
   useEffect(() => {
     if (!online) setSheet(null)
   }, [online])
   return (
     <ShellContext.Provider value={shell}>
       {children}
+      {newTab && <NewTabPicker group={activeGroup} close={() => setNewTab(false)} />}
       {picker && (
         <Suspense fallback={null}>
           <WorkbenchPicker kind={picker} close={() => setPicker(null)} />
@@ -264,8 +294,11 @@ export function Shortcuts({ children }: { children: ReactNode }) {
             close={() => setPalette(false)}
             actions={[
               ...bindings
-                .filter((binding) => binding.run && binding.id !== "palette")
+                .filter((binding) => binding.run && !PALETTE_SKIPS.has(binding.id))
                 .map((binding) => ({ id: binding.id, label: binding.label, run: binding.run! })),
+              ...(online ? [{ id: "new-session", label: "New session", run: shell.newSession }] : []),
+              { id: "new-file", label: NEW_FILE, run: () => openUntitled(activeGroup) },
+              ...(editorShown ? [{ id: "change-language", label: CHANGE_LANGUAGE, run: () => chooseLanguage(shownTab) }] : []),
               ...chatActions,
               ...settingsActions(shell, online),
               ...(online ? [{ id: "pull-requests", label: `${requestsNoun.charAt(0).toUpperCase()}${requestsNoun.slice(1)}s`, run: () => openPullRequests(worktree?.remote ? { host: worktree.remote.host, repo: worktree.remote.path } : undefined) }] : []),

@@ -361,13 +361,19 @@ fn a_replacement_another_controller_withdraws_settles_the_tab() {
 
 #[test]
 fn agent_replacement_stops_the_turn_and_supersedes_the_users() {
-    let (mut app, steer_queue, receiver) = running_task_chat();
+    let (mut app, _steer_queue, receiver) = running_task_chat();
     let turn = armed_turn(&receiver);
     app.subagent_input_box.set_input(TASK_REPLACEMENT.into());
     press_chord(&mut app, chord::INTERRUPT_PROMPT);
-    let id = agent_guides(&mut app, &steer_queue, true);
+    let id = agent_guides(&mut app, true);
     assert!(turn.is_cancelled());
-    assert_eq!(app.subagent_replacements[TASK_ID], id);
+    assert_eq!(
+        task_steers(&app)
+            .iter()
+            .map(|entry| (entry.id, entry.admission))
+            .collect::<Vec<_>>(),
+        [(id, caudra_agent::PromptAdmission::Interrupt)]
+    );
     assert_eq!(
         task_queue_rows(&app),
         [(

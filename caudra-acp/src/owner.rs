@@ -20,10 +20,11 @@ use caudra_agent::session::control::{
 };
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::{
-    HeldAutomationEvents, NativeSubscription, RunCancels, SessionEvents, SessionResourceSlot,
-    SessionRuntimes, SharedBtwPrompt, ToolsPreviewSource,
+    HeldAutomationEvents, NativeSubscription, RunCancels, SelectedMode, SessionEvents,
+    SessionResourceSlot, SessionRuntimes, SharedBtwPrompt, ToolsPreviewSource,
 };
 use caudra_agent::session_fork::BeforePrompt;
+use caudra_agent::task_guidance::TaskGuidance;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{AgentConfig, AnswerBroker, CancelMap, GoalHandle};
@@ -253,6 +254,9 @@ pub struct NativeReads {
     /// What a front end's copy keeps current of the host's runtimes: `None` in process, where
     /// the runtimes are read in place.
     pub copied: Option<CopiedReads>,
+    /// The steering queue each running task's guidance reaches: `None` across a link, where
+    /// guidance goes to the host as a request.
+    pub task_guidance: Option<TaskGuidance>,
 }
 
 impl NativeReads {
@@ -280,6 +284,7 @@ impl NativeReads {
             intents: Some(intents),
             tab_reports: handle.tab_reports().clone(),
             copied: None,
+            task_guidance: Some(handle.task_guidance.clone()),
         }
     }
 }
@@ -401,6 +406,18 @@ impl Owner {
             }
             None => self.handle.events.subscribe(),
         }
+    }
+
+    /// The mode in force while a move into plan waited as the session started, which its pump
+    /// follows from there.
+    pub(crate) fn first_in_force(&self) -> Option<&SelectedMode> {
+        self.first_events
+            .as_ref()?
+            .snapshot
+            .state
+            .selection
+            .in_force
+            .as_ref()
     }
 
     /// Attaches a native client to the session, whose pump has not started yet, so the client

@@ -45,9 +45,9 @@ function useListedSessions() {
 }
 
 /** The sessions, under the page's own buttons on a wide screen, where a phone has its top bar.
- * Collapsed there, it is a rail of those buttons, which stay where they were, and under them a
- * mark for each session that needs the user, is pinned, works or finished unseen. The list stays
- * mounted behind the rail, so it comes back as it was. */
+ * Collapsed there, it is a rail of those buttons, which stay where they were, the project picker
+ * as a folder, and under them a mark for each session that needs the user, is pinned, works or
+ * finished unseen. The list stays mounted behind the rail, so it comes back as it was. */
 export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
   const { open, isMobile } = useSidebar()
   const railed = !open && !isMobile
@@ -66,8 +66,13 @@ export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
         )}
         <div className={cn("flex-col gap-2 px-3 pb-3", isMobile ? "pt-3" : "pt-1", railed ? "hidden" : "flex")}>
           <SearchBox />
-          <ScopePicker />
+          {!railed && <ScopePicker />}
         </div>
+        {railed && (
+          <div className="mx-2 flex justify-center border-t pt-1">
+            <ScopePicker iconOnly />
+          </div>
+        )}
       </SidebarHeader>
       <div className="relative flex min-h-0 flex-1 flex-col">
         <SidebarContent className={cn(railed && "invisible")}>

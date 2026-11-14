@@ -12,10 +12,14 @@ use caudra_storage::script_runs::{ScriptRunEnd, ScriptRunRow, ScriptRunStatus, S
 use caudra_storage::sessions::{SessionDatabase, SessionError};
 use tracing::{info, warn};
 use workcell_js_runtime::StartRecord;
+#[cfg(test)]
+use workcell_js_runtime::Surface;
 
 use super::gateway;
 use crate::mailbox::SessionMailbox;
 use crate::restart::{DanglingCall, InterruptedCodeRun, OwedCodeReport, RestoredWork, RunDeadline};
+#[cfg(test)]
+use crate::script_journal::StoredJournal;
 use crate::script_journal::{load_journal, start_record};
 use crate::tools::native::code::CODE_FIELD;
 use crate::tools::{CODE_TOOL_NAME, ToolContext};
@@ -271,18 +275,46 @@ fn start_store(row: &ScriptRunRow) -> Option<String> {
     start_record(row).ok()?.store
 }
 
+/// Records `code` run `run_id` of `session` as running for the call `call`, with the deadline
+/// `deadline_unix_ms`, as a run a crash cut off leaves its journal.
+#[cfg(test)]
+pub(crate) fn begin_test_run(
+    state_dir: &StateDir,
+    session: CaudraId,
+    run_id: &str,
+    call: Option<&str>,
+    deadline_unix_ms: Option<u64>,
+) {
+    let start = StartRecord {
+        surface: Surface::Code,
+        seed: 0,
+        start_unix_ms: 0,
+        deadline_unix_ms,
+        fingerprint: String::new(),
+        source: String::new(),
+        store: None,
+    };
+    StoredJournal::begin(
+        SessionDatabase::open(state_dir).unwrap(),
+        run_id.to_owned(),
+        session,
+        None,
+        call.map(str::to_owned),
+        start,
+    )
+    .unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use caudra_storage::script_runs::ScriptRunStart;
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
-    use workcell_js_runtime::Surface;
 
     use super::*;
     use crate::StoredSession;
     use crate::restart::interrupted_call_result;
-    use crate::script_journal::StoredJournal;
 
     const MODEL: &str = "test/model";
     const CWD: &str = "/project";
@@ -320,24 +352,7 @@ mod tests {
         }
 
         fn begin(&self, call: Option<&str>, deadline_unix_ms: Option<u64>) {
-            let start = StartRecord {
-                surface: Surface::Code,
-                seed: 0,
-                start_unix_ms: 0,
-                deadline_unix_ms,
-                fingerprint: String::new(),
-                source: String::new(),
-                store: None,
-            };
-            StoredJournal::begin(
-                SessionDatabase::open(&self.state_dir).unwrap(),
-                RUN.to_owned(),
-                self.session,
-                None,
-                call.map(str::to_owned),
-                start,
-            )
-            .unwrap();
+            begin_test_run(&self.state_dir, self.session, RUN, call, deadline_unix_ms);
         }
 
         fn load(&self, skipped: &[&str]) -> Vec<InterruptedCodeRun> {

@@ -123,6 +123,17 @@ struct Survey {
     watches: Vec<(PathBuf, RecursiveMode)>,
 }
 
+impl Survey {
+    /// The root alone, watched without what lies under it.
+    fn top(root: &Path) -> Self {
+        Self {
+            shown: HashSet::from([root.to_path_buf()]),
+            watches: vec![(root.to_path_buf(), RecursiveMode::NonRecursive)],
+            ..Self::default()
+        }
+    }
+}
+
 fn walker(dir: &Path, include_ignored: bool) -> WalkBuilder {
     let mut walk = WalkBuilder::new(dir);
     walk.hidden(false)
@@ -136,8 +147,15 @@ fn walker(dir: &Path, include_ignored: bool) -> WalkBuilder {
 
 /// Walks `dir`, which the tree shows. `top` is set for the root of the
 /// watch, which is always watched alone, so an entry appearing beside the
-/// subtrees is noticed without pulling in its neighbours.
-fn survey(dir: &Path, top: bool, include_ignored: bool, git: &GitMetadata) -> Survey {
+/// subtrees is noticed without pulling in its neighbours. The walk stops,
+/// with nothing surveyed, once `abandoned` holds.
+fn survey(
+    dir: &Path,
+    top: bool,
+    include_ignored: bool,
+    git: &GitMetadata,
+    abandoned: &dyn Fn() -> bool,
+) -> Survey {
     let metadata = git.inside(dir);
     let mut shown = HashSet::from([dir.to_path_buf()]);
     let mut files = HashSet::new();
@@ -147,6 +165,9 @@ fn survey(dir: &Path, top: bool, include_ignored: bool, git: &GitMetadata) -> Su
         .filter_map(Result::ok)
         .filter(|entry| entry.depth() > 0);
     for entry in entries {
+        if abandoned() {
+            return Survey::default();
+        }
         match entry.file_type().is_some_and(|kind| kind.is_dir()) {
             true => shown.insert(entry.into_path()),
             false => files.insert(entry.into_path()),
@@ -206,9 +227,21 @@ fn shows(parent: &Path, path: &Path, include_ignored: bool, git: &GitMetadata) -
                 .any(|entry| entry.depth() == 1 && entry.path() == path))
 }
 
+/// How much under its root a [`Watch`] covers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reach {
+    /// Every directory the tree shows.
+    #[default]
+    Tree,
+    /// The root's own entries alone, for a directory whose files are open
+    /// but whose tree is never shown, such as the home directory.
+    Top,
+}
+
 /// Where the watches sit, and what the tree shows and leaves out.
 #[derive(Default)]
 struct Layout {
+    reach: Reach,
     include_ignored: bool,
     shown: HashSet<PathBuf>,
     hidden: HashSet<PathBuf>,
@@ -251,7 +284,7 @@ impl Layout {
         let Some(parent) = path.parent() else {
             return HashSet::new();
         };
-        if !self.shown.contains(parent) {
+        if self.reach == Reach::Top || !self.shown.contains(parent) {
             return HashSet::new();
         }
         if self.shown.contains(path) {
@@ -265,7 +298,7 @@ impl Layout {
             return HashSet::new();
         }
         self.hidden.remove(path);
-        let mut survey = survey(path, false, self.include_ignored, git);
+        let mut survey = survey(path, false, self.include_ignored, git, &|| false);
         let mut appeared = mem::take(&mut survey.files);
         appeared.extend(survey.shown.iter().cloned());
         let alone = self.alone.contains(parent);
@@ -381,10 +414,10 @@ pub struct Watch {
 
 impl Watch {
     pub fn start(root: &Path) -> Option<Self> {
-        Self::start_with_ignored(root, false)
+        Self::start_with_ignored(root, false, Reach::Tree)
     }
 
-    pub fn start_with_ignored(root: &Path, include_ignored: bool) -> Option<Self> {
+    pub fn start_with_ignored(root: &Path, include_ignored: bool, reach: Reach) -> Option<Self> {
         let (sender, events) = flume::bounded(MAX_PENDING_EVENTS);
         let overflow = Arc::new(AtomicBool::new(false));
         let overrun = Arc::clone(&overflow);
@@ -403,14 +436,24 @@ impl Watch {
                 let started = Instant::now();
                 let git = GitMetadata::discover(&root);
                 let metadata_watched = git.register(&mut watcher);
-                let survey = survey(&root, true, include_ignored, &git);
+                let survey = match reach {
+                    Reach::Tree => survey(&root, true, include_ignored, &git, &|| {
+                        done.is_disconnected()
+                    }),
+                    Reach::Top => Survey::top(&root),
+                };
+                if done.is_disconnected() {
+                    return;
+                }
                 let wanted = survey.watches.len();
                 let mut layout = Layout {
+                    reach,
                     include_ignored,
                     ..Layout::default()
                 };
                 let watched = layout.absorb(survey, Some(&mut watcher));
                 info!(
+                    ?reach,
                     wanted,
                     watched,
                     shown = layout.shown.len(),
@@ -764,8 +807,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Changes, DirWatch, GitMetadata, Heard, HostWatch, Layout, MAX_PENDING_EVENTS, SETTLE,
-        Settle, Watch, fold, survey,
+        Changes, DirWatch, GitMetadata, Heard, HostWatch, Layout, MAX_PENDING_EVENTS, Reach,
+        SETTLE, Settle, Survey, Watch, fold, survey,
     };
 
     /// Bounds a failure rather than pacing a success: a working watch answers in
@@ -817,6 +860,8 @@ mod tests {
     const PLACED_AGAIN: &str = "a directory already watched was reported as placed again";
     const PLACED_MISSING: &str = "a missing directory was reported as placed";
     const EVENTS_LOST: &str = "the watch lost events";
+    const TOP_TOO_DEEP: &str = "a watch of the root's own entries reported a change under it";
+    const KEPT_WALKING: &str = "an abandoned survey kept walking";
 
     const CONTENT: EventKind = EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any));
     const CREATED: EventKind = EventKind::Create(CreateKind::File);
@@ -996,7 +1041,7 @@ mod tests {
         .unwrap();
         let source = parent.join(SOURCE);
         fs::create_dir(&source).unwrap();
-        let watched = survey(&root, true, false, &GitMetadata::discover(&root)).watches;
+        let watched = survey(&root, true, false, &GitMetadata::discover(&root), &|| false).watches;
         let new_source = parent.join(NEW_SOURCE);
         let expected = if nested {
             vec![
@@ -1035,7 +1080,10 @@ mod tests {
         let alias = dir.path().join(WORKTREE_ALIAS);
         symlink(&root, &alias).unwrap();
         assert_eq!(
-            survey(&alias, true, false, &GitMetadata::discover(&alias)).watches,
+            survey(&alias, true, false, &GitMetadata::discover(&alias), &|| {
+                false
+            })
+            .watches,
             vec![
                 (alias.clone(), RecursiveMode::NonRecursive),
                 (alias.join(SOURCE), RecursiveMode::Recursive),
@@ -1237,7 +1285,7 @@ mod tests {
         fs::write(root.join("Cargo.toml"), "").unwrap();
 
         assert_eq!(
-            survey(root, true, false, &GitMetadata::default()).watches,
+            survey(root, true, false, &GitMetadata::default(), &|| false).watches,
             vec![
                 (root.to_path_buf(), RecursiveMode::NonRecursive),
                 (root.join(".github"), RecursiveMode::Recursive),
@@ -1258,7 +1306,7 @@ mod tests {
         fs::create_dir_all(web.join(SOURCE).join(NESTED)).unwrap();
         fs::write(root.join(".gitignore"), format!("{DIST}\n")).unwrap();
 
-        let found = survey(root, true, false, &GitMetadata::default());
+        let found = survey(root, true, false, &GitMetadata::default(), &|| false);
 
         assert_eq!(
             found.watches,
@@ -1271,7 +1319,7 @@ mod tests {
         );
         assert!(found.hidden.contains(&web.join(DIST)), "{WRONG_TREES}");
         assert!(
-            survey(root, true, true, &GitMetadata::default())
+            survey(root, true, true, &GitMetadata::default(), &|| false)
                 .watches
                 .contains(&(web, RecursiveMode::Recursive)),
             "{WRONG_TREES}"
@@ -1299,7 +1347,10 @@ mod tests {
         let git = GitMetadata::default();
         let mut watcher = notify::recommended_watcher(|_: Watched<Event>| {}).unwrap();
         let mut layout = Layout::default();
-        layout.absorb(survey(root, true, false, &git), Some(&mut watcher));
+        layout.absorb(
+            survey(root, true, false, &git, &|| false),
+            Some(&mut watcher),
+        );
 
         let fresh = web.join(LATER);
         fs::create_dir_all(fresh.join(DIST)).unwrap();
@@ -1321,6 +1372,57 @@ mod tests {
         layout.follow(&mut watcher, &fresh, &git);
         assert!(!layout.placed.contains(&fresh), "{STILL_WATCHED}");
         assert!(!layout.shown.contains(&fresh), "{STILL_WATCHED}");
+    }
+
+    #[test]
+    fn an_abandoned_survey_walks_no_further() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join(WEB).join(NESTED)).unwrap();
+
+        let found = survey(root, true, false, &GitMetadata::default(), &|| true);
+
+        assert_eq!(found, Survey::default(), "{KEPT_WALKING}");
+    }
+
+    /// The home directory holds far too many directories to walk, and the
+    /// files a terminal opens in it sit at its top.
+    #[test]
+    fn a_top_watch_hears_the_root_alone() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir(root.join(NESTED)).unwrap();
+        let mut watch = Watch::start_with_ignored(root, false, Reach::Top).unwrap();
+        let deadline = Instant::now() + DELIVERY_DEADLINE;
+        while !watch.is_live() {
+            assert!(Instant::now() < deadline, "{NEVER_LIVE}");
+            thread::yield_now();
+        }
+
+        let nested = root.join(NESTED).join(SOURCE_FILE);
+        fs::write(&nested, SOURCE_CONTENT).unwrap();
+        let later = root.join(LATER);
+        fs::create_dir(&later).unwrap();
+        let mut seen = Changes::default();
+        let first = root.join(SENTINEL_FILE);
+        fs::write(&first, SOURCE_CONTENT).unwrap();
+        while !seen.files.contains(&first) {
+            assert!(Instant::now() < deadline, "{NOT_DELIVERED}");
+            seen.merge(watch.drain());
+            thread::sleep(POLL);
+        }
+        let appeared = later.join(SOURCE_FILE);
+        fs::write(&appeared, SOURCE_CONTENT).unwrap();
+        let second = root.join(SOURCE_FILE);
+        fs::write(&second, SOURCE_CONTENT).unwrap();
+        while !seen.files.contains(&second) {
+            assert!(Instant::now() < deadline, "{NOT_DELIVERED}");
+            seen.merge(watch.drain());
+            thread::sleep(POLL);
+        }
+
+        assert!(!seen.files.contains(&nested), "{TOP_TOO_DEEP}");
+        assert!(!seen.files.contains(&appeared), "{TOP_TOO_DEEP}");
     }
 
     /// A build rewriting an ignored directory is what kept the panes busy, so

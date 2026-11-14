@@ -90,6 +90,12 @@ export function workingDirectory(meta: unknown): string | null {
   return text(record(record(meta)?.caudra)?.cwd)
 }
 
+/** The mode a `current_mode_update` or a load's `modes` say stays in force
+ * while a switch to the selected mode waits for the session's work. */
+export function modeInForce(meta: unknown): string | null {
+  return text(record(record(meta)?.caudra)?.inForce)
+}
+
 /** Whether a request stands in for one too long for the browser, which can
  * only be declined. */
 export function isReplaced(meta: unknown): boolean {

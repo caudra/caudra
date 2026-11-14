@@ -337,7 +337,7 @@ fn status_bar_sigma_draws_the_session_cost() {
 
 #[test]
 fn a_level_typed_in_a_running_task_reaches_it() {
-    let (mut app, _steer_tx) = focused_task_composer();
+    let (mut app, _steer_tx, _steer_rx) = focused_task_composer();
     let control = ConversationControl::default();
     app.subagent_controls
         .insert(TASK_ID.into(), control.clone());

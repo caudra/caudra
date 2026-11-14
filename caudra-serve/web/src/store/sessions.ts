@@ -2,7 +2,9 @@ import { z } from "zod"
 import type { StateCreator } from "zustand/vanilla"
 
 import { chatTabId } from "@/center/model"
-import { nodeIdSchema, nodeOf, type NodeId } from "@/lib/node"
+import type { SessionStatus } from "@/events/stream"
+import { nodeIdSchema, nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
+import type { InstanceTarget } from "@/nodes/routing"
 import { undoToast } from "@/lib/toast"
 import { groupHolds, groupsHolding, projectGroup, worktreeGroup, type SessionGroup } from "@/projects/api"
 import {
@@ -90,8 +92,8 @@ export interface SessionsState {
   /** Every row a list showed, by session id, so a session outside the
    * picked row can still show. */
   known: Record<string, ListedSession>
-  /** Lists every project's newest sessions for the `ids` no list showed,
-   * once for each. */
+  /** Lists the newest sessions of whatever holds each of the `ids` no
+   * list showed, once for each until a list changes. */
   learnSessions: (ids: string[]) => Promise<void>
   /** Lists the sessions of `group`, which this tab picks again when it
    * next loads, as does a tab that has picked none. */
@@ -118,6 +120,13 @@ export interface SessionsState {
 
 function byId(rows: ListedSession[]): Record<string, ListedSession> {
   return Object.fromEntries(rows.map((row) => [row.id, row]))
+}
+
+/** The linked process that holds a session, as `status` tells it, or
+ * nothing for the server's own. */
+function holderOf(status: SessionStatus | undefined): InstanceTarget | undefined {
+  if (status?.held_by) return { node: status.held_by.node, instance: status.held_by.instance }
+  return status?.node === undefined || status.node === SELF_NODE ? undefined : { node: status.node }
 }
 
 function heldById(sessions: HeldSession[]): Record<string, number | null> {
@@ -246,23 +255,36 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
 
     function showList(fields: Partial<SessionsState>) {
       revision++
+      asked.clear()
       set(fields.listed ? { ...fields, known: { ...get().known, ...byId(fields.listed) } } : fields)
     }
 
-    /** The ids asked about, so one that no list holds is asked about once. */
+    /** The ids asked about since the last list, so one that no list holds
+     * is asked about again only once a list changed, as when it was saved. */
     const asked = new Set<string>()
 
     async function learnSessions(ids: string[]) {
       const unasked = ids.filter((id) => !asked.has(id))
-      if (unasked.length === 0) return
-      for (const id of unasked) asked.add(id)
-      try {
-        const page = await get().listSessions()
-        set({ known: { ...get().known, ...byId(page.sessions) } })
-      } catch (error) {
-        for (const id of unasked) asked.delete(id)
-        console.debug("could not list the sessions that need the user", error)
+      const byHolder = new Map<string, { target?: InstanceTarget; ids: string[] }>()
+      for (const id of unasked) {
+        asked.add(id)
+        const target = holderOf(get().statuses[id])
+        const key = target ? `${target.node}/${target.instance ?? ""}` : SELF_NODE
+        const holder = byHolder.get(key) ?? { target, ids: [] }
+        holder.ids.push(id)
+        byHolder.set(key, holder)
       }
+      await Promise.all(
+        [...byHolder.values()].map(async ({ target, ids }) => {
+          try {
+            const page = await get().listSessions(undefined, undefined, target)
+            set({ known: { ...get().known, ...byId(page.sessions) } })
+          } catch (error) {
+            for (const id of ids) asked.delete(id)
+            console.debug("could not list the sessions of", target?.node ?? SELF_NODE, error)
+          }
+        })
+      )
     }
 
     /** Every session while no row is picked, else those the row groups. */

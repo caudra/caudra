@@ -1,15 +1,16 @@
 {
   "schema_version": 1,
   "rust_runtime": {
-    "release": "1.99.1",
-    "commit_hash": "58cf8f9c35b355199727627d07ae34a4e2846d67",
+    "release": "1.100.0",
+    "commit_hash": "0ef1bc386059596dada8fb65b50425aab2ea637a",
     "required_license_files": [
       "licenses/Apache-2.0.txt",
       "licenses/BSD-2-Clause.txt",
+      "licenses/LLVM-exception.txt",
       "licenses/MIT.txt",
       "licenses/Unicode-3.0.txt"
     ],
-    "required_license_reason": "The pinned COPYRIGHT-library.html names Apache-2.0 OR MIT for the in-tree library, Unicode-3.0 for library/core/src/unicode, and BSD-2-Clause AND (Apache-2.0 OR MIT) for library/std/src/sys/sync/mutex/fuchsia.rs without local license links. Require their installed canonical texts in addition to all linked licenses; preserve all other supplied legal files unchanged.",
+    "required_license_reason": "The pinned COPYRIGHT-library.html names Apache-2.0 OR MIT for the in-tree library, Unicode-3.0 for library/core/src/unicode, BSD-2-Clause AND (Apache-2.0 OR MIT) for library/std/src/sys/sync/mutex/fuchsia.rs, and Apache-2.0 WITH LLVM-exception AND (Apache-2.0 OR MIT) for an entry with no listed path (University of Illinois copyright), without local license links. Require their installed canonical texts in addition to all linked licenses; preserve all other supplied legal files unchanged.",
     "reason": "Match rust-toolchain.toml and the reported compiler revision for both artifact and guest; preserve the installed COPYRIGHT-library.html and canonical licenses verbatim, not compiler-only COPYRIGHT.html."
   },
   "description": "Reviewed supplemental license evidence for exact package versions. File hashes prevent silent replacement. Unknown SPDX identifiers and absent license texts fail closed. This policy is not legal clearance.",
@@ -436,6 +437,18 @@
           "path": "THIRD_PARTY_LICENSES/RemarkMath.txt",
           "sha256": "cb992262f361a5359e6771c28740d33c7041e15332ae8537fae40538992591a9"
         }
+      ]
+    },
+    "betlang@0.1.1": {
+      "reason": "The crate is MIT, and its embedded model (assets/magika/source-student-q4.bin) was trained from outputs of Google's Magika teacher model, which Google publishes under Apache-2.0. The crate's README and MODEL_CARD.md ask that this attribution travel with the redistributed model. Magika.txt is byte-identical to the root LICENSE of github.com/google/magika at 0778889bde331e29fe71ca9e3abd6f92d5d21ab8 (git blob 7a4a3ea2424c09fbe48d455aed1eaa94d9124835).",
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/Magika.txt",
+          "sha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/Magika.txt"
       ]
     }
   },

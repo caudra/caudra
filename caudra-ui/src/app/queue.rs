@@ -18,7 +18,8 @@ use caudra_agent::session::control::{
 use caudra_agent::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use caudra_agent::{AgentEvent, AgentInput};
 use caudra_agent::{
-    PromptAdmission, QueueChangeRefusal, QueueDelivery, QueueItemId, is_run_failure_marker,
+    PromptAdmission, QueueChangeRefusal, QueueDelivery, QueueItemId, SteeringQueueEntry,
+    is_run_failure_marker,
 };
 use caudra_automation::event::StartedBy;
 use caudra_providers::{HistoryItemKind, ImageSource};
@@ -43,6 +44,7 @@ use crate::theme;
 pub(crate) use crate::agent::shared_queue::QueuedMessage;
 
 pub(crate) const ALREADY_SENT_ERR: &str = "Queued message was already sent";
+pub(crate) const AGENT_GUIDANCE_ERR: &str = "Only the agent can change guidance it sent";
 pub(crate) const NO_QUEUE_ERR: &str = "session cannot queue messages";
 pub(crate) const HELD_QUEUE_ERR: &str = "The queue is held";
 pub(crate) const REPLACE_BUSY_ERR: &str = "session is already stopping a run";
@@ -717,30 +719,26 @@ impl App {
         let Some(task_id) = self.active_subagent_id() else {
             return Vec::new();
         };
-        let replacement = self.subagent_replacements.get(task_id).copied();
-        let mut pending = self
-            .pending_subagent_steers
-            .get(task_id)
-            .into_iter()
-            .flatten()
+        let mut waiting = self.task_guidance_items(task_id);
+        waiting.sort_by_key(|item| item.admission != PromptAdmission::Interrupt);
+        // Agent guidance has no lane while the move flags are set, so no user item moves past it.
+        let mut pending = waiting
+            .iter()
             .map(|item| QueueEntry {
                 id: item.id,
                 text: Cow::Owned(item.text.clone()),
                 color: theme::current().foreground,
-                editable: replacement != Some(item.id),
+                editable: !item.from_agent && item.admission != PromptAdmission::Interrupt,
                 movable: false,
                 can_move_up: false,
                 can_move_down: false,
-                admission: Some(if replacement == Some(item.id) {
-                    PromptAdmission::Interrupt
-                } else {
-                    PromptAdmission::Steer
-                }),
+                admission: (!item.from_agent).then_some(item.admission),
                 held: false,
             })
             .collect::<Vec<_>>();
-        if self.subagent_steers.contains_key(task_id) {
-            set_movement_flags(&mut pending);
+        set_movement_flags(&mut pending);
+        for (entry, item) in pending.iter_mut().zip(&waiting) {
+            entry.admission = Some(item.admission);
         }
         let mut unsent = self
             .unsent_subagent_steers
@@ -767,7 +765,7 @@ impl App {
     pub(super) fn active_queue_title(&self) -> String {
         let kind = if !self.is_main_chat()
             && self.active_subagent_id().is_some_and(|id| {
-                !self.pending_subagent_steers.contains_key(id)
+                self.task_guidance_items(id).is_empty()
                     && self.unsent_subagent_steers.contains_key(id)
             }) {
             "Unsent"
@@ -791,9 +789,8 @@ impl App {
         if !entries.iter().any(|entry| entry.editable) {
             return None;
         }
-        self.active_subagent_id()
-            .and_then(|task_id| self.subagent_steers.get(task_id))
-            .map(caudra_agent::SteeringQueue::delivery)
+        let task_id = self.active_subagent_id()?;
+        Some(self.task_guidance.as_ref()?.listing(task_id)?.delivery)
     }
 
     pub(super) fn toggle_active_queue_delivery(&mut self) {
@@ -803,13 +800,14 @@ impl App {
         let delivery = if self.is_main_chat() {
             self.queue.toggle_delivery()
         } else {
-            let Some(task_id) = self.active_subagent_id().map(str::to_owned) else {
+            let Some(delivery) = self
+                .active_subagent_id()
+                .zip(self.task_guidance.as_ref())
+                .and_then(|(task_id, registry)| registry.toggle_delivery(task_id).ok())
+            else {
                 return;
             };
-            let Some(queue) = self.subagent_steers.get(&task_id) else {
-                return;
-            };
-            queue.toggle_delivery()
+            delivery
         };
         let entries = self.active_queue_entries();
         let count = entries
@@ -933,35 +931,10 @@ impl App {
             let Some(task_id) = self.active_subagent_id().map(str::to_owned) else {
                 return false;
             };
-            if self
-                .pending_subagent_steers
-                .get(&task_id)
-                .is_some_and(|items| items.iter().any(|item| item.id == id))
-            {
-                let queue = self.subagent_steers.get(&task_id);
-                let queue_moved = queue.is_some_and(|queue| {
-                    if up {
-                        queue.move_up(id)
-                    } else {
-                        queue.move_down(id)
-                    }
-                });
-                let mirror_moved = queue_moved
-                    && self
-                        .pending_subagent_steers
-                        .get_mut(&task_id)
-                        .is_some_and(|items| swap_pending(items, id, up));
-                if queue_moved
-                    && !mirror_moved
-                    && let Some(queue) = queue
-                {
-                    if up {
-                        queue.move_down(id);
-                    } else {
-                        queue.move_up(id);
-                    }
-                }
-                mirror_moved
+            if self.task_guidance_waits(&task_id, id) {
+                self.task_guidance
+                    .as_ref()
+                    .is_some_and(|registry| registry.move_item(&task_id, id, up).is_ok())
             } else {
                 self.unsent_subagent_steers
                     .get_mut(&task_id)
@@ -1022,23 +995,15 @@ impl App {
             let Some(task_id) = self.active_subagent_id().map(str::to_owned) else {
                 return false;
             };
-            let is_pending = self
-                .pending_subagent_steers
-                .get(&task_id)
-                .is_some_and(|items| items.iter().any(|item| item.id == id));
-            if is_pending {
-                if self
-                    .subagent_steers
-                    .get(&task_id)
-                    .and_then(|queue| queue.remove(id))
-                    .is_none()
-                {
-                    return false;
+            if self.task_guidance_waits(&task_id, id) {
+                let removed = self
+                    .task_guidance
+                    .as_ref()
+                    .map(|registry| registry.remove(&task_id, id));
+                if let Some(Err(refusal)) = removed {
+                    self.task_guidance_refused(refusal);
                 }
-                if self.subagent_replacements.get(&task_id) == Some(&id) {
-                    self.subagent_replacements.remove(&task_id);
-                }
-                remove_pending(&mut self.pending_subagent_steers, &task_id, id)
+                matches!(removed, Some(Ok(_)))
             } else {
                 remove_pending(&mut self.unsent_subagent_steers, &task_id, id)
             }
@@ -1136,10 +1101,39 @@ impl App {
         self.queue_actions.open(entry, lanes);
     }
 
+    /// Whether `id` is a user's guidance waiting on the task on screen.
     fn is_task_pending(&self, id: QueueItemId) -> bool {
-        self.active_subagent_id()
-            .and_then(|task_id| self.pending_subagent_steers.get(task_id))
-            .is_some_and(|items| items.iter().any(|item| item.id == id))
+        self.active_subagent_id().is_some_and(|task_id| {
+            self.task_guidance_items(task_id)
+                .iter()
+                .any(|item| item.id == id && !item.from_agent)
+        })
+    }
+
+    /// What waits on `task_id`'s steering queue, in queue order.
+    fn task_guidance_items(&self, task_id: &str) -> Vec<SteeringQueueEntry> {
+        self.task_guidance
+            .as_ref()
+            .and_then(|registry| registry.listing(task_id))
+            .map(|listing| listing.items)
+            .unwrap_or_default()
+    }
+
+    fn task_guidance_waits(&self, task_id: &str, id: QueueItemId) -> bool {
+        self.task_guidance_items(task_id)
+            .iter()
+            .any(|item| item.id == id)
+    }
+
+    fn task_guidance_refused(&mut self, refusal: QueueChangeRefusal) {
+        self.flash(
+            match refusal {
+                QueueChangeRefusal::FromAgent => AGENT_GUIDANCE_ERR,
+                _ => ALREADY_SENT_ERR,
+            }
+            .into(),
+        );
+        self.clamp_active_queue_focus();
     }
 
     pub(super) fn replace_with_focused_queue_item(&mut self) -> Vec<Action> {
@@ -1316,19 +1310,25 @@ impl App {
         let Some(task_id) = self.active_subagent_id().map(str::to_owned) else {
             return;
         };
-        if !self.is_task_pending(id) || self.subagent_replacements.get(&task_id) == Some(&id) {
+        let replacing = self
+            .task_guidance_items(&task_id)
+            .iter()
+            .any(|item| item.id == id && item.admission == PromptAdmission::Interrupt);
+        if !self.is_task_pending(id) || replacing {
             return;
         }
-        let Some(superseded) = self
-            .subagent_steers
-            .get(&task_id)
-            .and_then(|queue| queue.promote(id))
-        else {
-            self.flash(ALREADY_SENT_ERR.into());
-            return;
-        };
-        self.adopt_task_replacement(&task_id, id, superseded);
-        self.select_active_queue_item(id);
+        let promoted = self
+            .task_guidance
+            .as_ref()
+            .map(|registry| registry.promote(&task_id, id));
+        match promoted {
+            Some(Ok(_)) => {
+                self.release_task_interactions(&task_id);
+                self.select_active_queue_item(id);
+            }
+            Some(Err(refusal)) => self.task_guidance_refused(refusal),
+            None => self.flash(ALREADY_SENT_ERR.into()),
+        }
     }
 
     pub(super) fn pop_active_queue(&mut self) {
@@ -1352,27 +1352,30 @@ impl App {
             let Some(task_id) = self.active_subagent_id().map(str::to_owned) else {
                 return;
             };
-            let pending = self
-                .pending_subagent_steers
-                .get(&task_id)
-                .and_then(|items| items.iter().find(|item| item.id == id));
-            let Some(item) = pending.or_else(|| {
-                self.unsent_subagent_steers
+            let draft = if self.task_guidance_waits(&task_id, id) {
+                let began = self
+                    .task_guidance
+                    .as_ref()
+                    .map(|registry| registry.begin_edit(&task_id, id));
+                match began {
+                    Some(Ok(text)) => InputDraft {
+                        text,
+                        paste_ranges: Vec::new(),
+                    },
+                    Some(Err(refusal)) => return self.task_guidance_refused(refusal),
+                    None => return,
+                }
+            } else {
+                let Some(item) = self
+                    .unsent_subagent_steers
                     .get(&task_id)
                     .and_then(|items| items.iter().find(|item| item.id == id))
-            }) else {
-                self.clamp_active_queue_focus();
-                return;
+                else {
+                    self.clamp_active_queue_focus();
+                    return;
+                };
+                item.draft.clone()
             };
-            let draft = item.draft.clone();
-            if pending.is_some()
-                && let Some(queue) = self.subagent_steers.get(&task_id)
-                && queue.begin_edit(id).is_none()
-            {
-                self.flash(ALREADY_SENT_ERR.into());
-                self.clamp_active_queue_focus();
-                return;
-            }
             (
                 QueueTarget::Task(task_id),
                 InputState::new(draft, Vec::new()),
@@ -1421,22 +1424,23 @@ impl App {
         let saved = match &editor.target {
             QueueTarget::Main => self.queue.finish_edit(editor.id, sub.into()),
             QueueTarget::Task(task_id) => {
-                let queue_saved = self
-                    .subagent_steers
-                    .get(task_id)
-                    .is_some_and(|queue| queue.finish_edit(editor.id, sub.text.clone()));
-                let pending_saved = update_pending(
-                    if queue_saved {
-                        &mut self.pending_subagent_steers
-                    } else {
-                        &mut self.unsent_subagent_steers
-                    },
-                    task_id,
-                    editor.id,
-                    sub.text,
-                    sub.draft,
-                );
-                queue_saved || pending_saved
+                let landed = self.task_guidance.as_ref().is_some_and(|registry| {
+                    registry
+                        .finish_edit(task_id, editor.id, sub.text.clone())
+                        .is_ok()
+                });
+                if !landed {
+                    keep_unsent_edit(
+                        &mut self.unsent_subagent_steers,
+                        task_id,
+                        super::PendingSteer {
+                            id: editor.id,
+                            text: sub.text,
+                            draft: sub.draft,
+                        },
+                    );
+                }
+                true
             }
         };
         self.active_input_box_mut().set_state(editor.previous_input);
@@ -1455,8 +1459,8 @@ impl App {
                 self.queue.cancel_edit(editor.id);
             }
             QueueTarget::Task(task_id) => {
-                if let Some(queue) = self.subagent_steers.get(task_id) {
-                    queue.cancel_edit(editor.id);
+                if let Some(registry) = &self.task_guidance {
+                    let _ = registry.cancel_edit(task_id, editor.id);
                 }
             }
         }
@@ -2389,7 +2393,7 @@ impl App {
         preamble: Vec<caudra_providers::Message>,
         started_by: StartedBy,
     ) -> Vec<Action> {
-        if self.automatic_wakes_suppressed || self.status != Status::Idle {
+        if self.wakes_held() || self.status != Status::Idle {
             return Vec::new();
         }
         let mut input = self.continuation_input();
@@ -2617,22 +2621,18 @@ fn remove_pending(
     true
 }
 
-fn update_pending(
+/// Saves `edited` over the unsent item under its id, or adds it when the task ended before its
+/// withdrawal reached the tab.
+fn keep_unsent_edit(
     queues: &mut std::collections::HashMap<String, std::collections::VecDeque<super::PendingSteer>>,
     task_id: &str,
-    id: QueueItemId,
-    text: String,
-    draft: InputDraft,
-) -> bool {
-    let Some(item) = queues
-        .get_mut(task_id)
-        .and_then(|items| items.iter_mut().find(|item| item.id == id))
-    else {
-        return false;
-    };
-    item.text = text;
-    item.draft = draft;
-    true
+    edited: super::PendingSteer,
+) {
+    let items = queues.entry(task_id.to_owned()).or_default();
+    match items.iter_mut().find(|item| item.id == edited.id) {
+        Some(item) => *item = edited,
+        None => items.push_back(edited),
+    }
 }
 
 #[cfg(test)]

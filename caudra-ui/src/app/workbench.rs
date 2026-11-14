@@ -600,8 +600,9 @@ mod tests {
         BATCH_TOOL_NAME, FILE_WRITE_TOOL_NAME, MEMORY_TOOL_NAME, ToolEffect,
     };
     use caudra_agent::{
-        AgentEvent, AgentMode, BatchProgressEvent, BatchToolEntry, BatchToolStatus, TextOutput,
-        ToolAccounting, ToolDoneEvent, ToolOutput, ToolStartEvent,
+        AgentEvent, AgentMode, BatchProgressEvent, BatchToolEntry, BatchToolStatus,
+        SteeringQueueReceiver, TextOutput, ToolAccounting, ToolDoneEvent, ToolOutput,
+        ToolStartEvent,
     };
     use caudra_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
     use caudra_storage::StateDir;
@@ -755,14 +756,18 @@ mod tests {
         app.update(Msg::Key(key::SAVE.to_key_event()));
     }
 
-    /// A composer holding [`DRAFT`], in the main chat or in a task's.
-    fn composing(composer: Composer) -> App {
-        let mut app = match composer {
-            Composer::Main => test_app(),
-            Composer::Task => focused_task_composer().0,
+    /// A composer holding [`DRAFT`], in the main chat or in a task's, and the task's end of
+    /// its steering queue, which keeps the task running.
+    fn composing(composer: Composer) -> (App, Option<SteeringQueueReceiver>) {
+        let (mut app, reader) = match composer {
+            Composer::Main => (test_app(), None),
+            Composer::Task => {
+                let (app, _steer_tx, steer_rx) = focused_task_composer();
+                (app, Some(steer_rx))
+            }
         };
         app.active_input_box_mut().buffer.insert_text(DRAFT);
-        app
+        (app, reader)
     }
 
     fn edit_draft(app: &mut App) {
@@ -1059,7 +1064,7 @@ mod tests {
 
     #[test]
     fn the_edit_chord_opens_the_prompt_in_the_workbench() {
-        let mut app = composing(Composer::Main);
+        let (mut app, _reader) = composing(Composer::Main);
 
         press_chord(&mut app, leader::EDIT_INPUT);
 
@@ -1076,7 +1081,7 @@ mod tests {
     #[test_case(Composer::Main, Handback::Send ; "sent in the main chat")]
     #[test_case(Composer::Task, Handback::Send ; "sent in a task")]
     fn a_saved_draft_reaches_its_composer(composer: Composer, handback: Handback) {
-        let mut app = composing(composer);
+        let (mut app, _reader) = composing(composer);
         app.key_focus = KeyFocus::Transcript;
         edit_draft(&mut app);
 
@@ -1094,7 +1099,7 @@ mod tests {
 
     #[test]
     fn a_draft_waits_for_the_chat_it_came_from() {
-        let mut app = composing(Composer::Task);
+        let (mut app, _reader) = composing(Composer::Task);
         let task = app.active_chat;
         edit_draft(&mut app);
         focus_chat(&mut app, 0);
@@ -1120,7 +1125,7 @@ mod tests {
     #[test_case(false ; "a clean draft follows the composer")]
     #[test_case(true ; "an unsaved draft keeps what was typed")]
     fn reopening_the_draft_shows_the_newest_text(unsaved: bool) {
-        let mut app = composing(Composer::Main);
+        let (mut app, _reader) = composing(Composer::Main);
         match unsaved {
             true => edit_draft(&mut app),
             false => {
@@ -1145,7 +1150,7 @@ mod tests {
     /// it alone would go on to store a layout with no tabs in it.
     #[test]
     fn the_draft_opens_beside_the_stored_tabs() {
-        let mut app = composing(Composer::Main);
+        let (mut app, _reader) = composing(Composer::Main);
         let cwd = PathBuf::from(&app.state.session.cwd);
         let kept = cwd.join(STORED_FILE);
         fs::write(&kept, PLAN_TEXT).expect(WRITTEN);

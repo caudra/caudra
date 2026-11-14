@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test"
 import type { ContentBlock } from "@agentclientprotocol/sdk"
 
-import { PLAN_CHOICE_CODE, PLAN_CHOICE_FEATURE, PLAN_CHOICE_KIND, type PlanChoice } from "@/acp/controls"
+import { PLAN_CHOICE_CODE, PLAN_CHOICE_FEATURE, PLAN_CHOICE_KIND, STOP_FAILED_KIND, stopFailedText, type PlanChoice } from "@/acp/controls"
+import { itemsOf } from "@/chat/reducer"
 import type { Failure } from "@/chat/machine/messages"
 import type { Draft } from "@/composer/draft"
 import { NO_CONTROLS } from "@/store/controls"
@@ -14,6 +15,10 @@ const CHOSEN = "p2"
 const CHOSEN_ID = "m-p2"
 const OTHER = "p3"
 const OTHER_ID = "m-p3"
+const LATER = "p4"
+const LATER_ID = "m-p4"
+const REPORT_ID = "m-report"
+const REPORT_TEXT = "The background task reported back."
 const TEXT = "Plan the migration."
 const OTHER_TEXT = "Plan the rollback."
 const NAMED_IMAGE = "diagram.png"
@@ -27,6 +32,13 @@ const BAD_VALUE: Failure = { message: "_meta.caudra.planChoice takes \"queue\" o
 const LINKED_REFUSAL: Failure = { message: "This session runtime cannot hold a prompt for the client's Plan choice", code: PLAN_CHOICE_CODE }
 const KIND_UNDER_OTHER_CODE: Failure = { ...NEEDS_CHOICE, code: INVALID_PARAMS }
 const TURN_FAILED: Failure = { message: "The model provider refused the request.", code: INTERNAL_ERROR }
+const STOP_REASON = "the workflow runtime refused the stop"
+const STOP_FAILED: Failure = {
+  message: `the work running outside Plan did not stop: ${STOP_REASON}; send the prompt again to retry`,
+  code: INTERNAL_ERROR,
+  kind: STOP_FAILED_KIND,
+  details: STOP_REASON,
+}
 const PLANNING = { sessionControls: { [SESSION]: { ...NO_CONTROLS, features: [PLAN_CHOICE_FEATURE] } } }
 
 function sent(steer: boolean, promptId = PROMPT, messageId = SENT_ID, draft = DRAFT): ChatStep[] {
@@ -201,4 +213,76 @@ test.each<[string, Failure, ReturnType<typeof given>["world"] | undefined]>([
 
   expect(final.planChoices).toEqual({})
   expect(transcript(final)).toEqual([["user", TEXT], "notice"])
+})
+
+test.each([
+  ["sent on an idle session takes back the prompt it showed", false],
+  ["sent from a Stop choice leaves the turn it was to replace as it was", true],
+])("a Plan prompt whose start could not stop the work %s, puts its draft back and says why in an error row", (_, chosen) => {
+  const final = chatStory(
+    given({}, PLANNING),
+    ...selfReady(),
+    ...(chosen ? [...askedWhileRunning(), chose("stop"), effects.ignore("TakeDraft", "Send")] : sent(false)),
+    refused(chosen ? CHOSEN : PROMPT, STOP_FAILED, chosen, chosen),
+    effects.expectExact([{ type: "ReturnDraft", sessionId: SESSION, draft: DRAFT }, { type: "ScheduleFlush" }]),
+    message({ type: "FlushDue" })
+  )
+
+  expect(itemsOf(final.sessions[SESSION]!).map((item) => (item.type === "notice" ? [item.text, item.ended] : item.type))).toEqual([
+    [stopFailedText(STOP_REASON), "error"],
+  ])
+  expect(final.sessions[SESSION]!.turn?.promptId ?? null).toBe(chosen ? RUNNING : null)
+  expect(final.planChoices).toEqual({})
+  expect(final.chatError).toBeNull()
+})
+
+test.each([
+  ["a reply in the prompt's own turn ends that turn", false, null],
+  ["a report run that started keeps running", true, RUNNING],
+])("a Plan prompt that could not stop the work takes back only its prompt when something arrived meanwhile: %s", (_, reportRun, turn) => {
+  const final = chatStory(
+    given({}, PLANNING),
+    ...selfReady(),
+    ...sent(false),
+    ...(reportRun ? [message({ type: "TurnStarted", key: SELF, channel: 1, sessionId: SESSION, promptId: RUNNING })] : []),
+    says(SESSION, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: REPORT_TEXT }, messageId: REPORT_ID }),
+    effects.ignore("ScheduleFlush"),
+    message({ type: "FlushDue" }),
+    refused(PROMPT, STOP_FAILED, false),
+    effects.expect("ReturnDraft", { draft: DRAFT }),
+    effects.ignore("ScheduleFlush"),
+    message({ type: "FlushDue" })
+  )
+
+  const session = final.sessions[SESSION]!
+  expect(transcript(final)).toEqual([["agent", REPORT_TEXT], "notice"])
+  expect(session.turn?.promptId ?? null).toBe(turn)
+  expect(session.turns.order.map((id) => session.turns.byId[id]!.state)).toEqual([reportRun ? "running" : "finished"])
+})
+
+test("several Plan prompts that could not stop the work each put their draft back once and each say why in a row of their own", () => {
+  const final = chatStory(
+    given({}, PLANNING),
+    ...selfReady(),
+    ...askedWhileRunning(),
+    ...sent(true, OTHER, OTHER_ID, OTHER_DRAFT),
+    refused(OTHER, NEEDS_CHOICE, true),
+    effects.expect("ReturnDraft", { draft: OTHER_DRAFT }),
+    chose("stop"),
+    chose("stop", LATER, LATER_ID),
+    effects.ignore("TakeDraft", "Send"),
+    refused(CHOSEN, STOP_FAILED, true, true),
+    refused(LATER, STOP_FAILED, true, true),
+    effects.expect("ReturnDraft", { draft: DRAFT }),
+    effects.expect("ReturnDraft", { draft: OTHER_DRAFT }),
+    effects.expectNo("ReturnDraft"),
+    effects.ignore("ScheduleFlush"),
+    message({ type: "FlushDue" })
+  )
+
+  expect(itemsOf(final.sessions[SESSION]!).flatMap((item) => (item.type === "notice" ? [item.text] : []))).toEqual([
+    stopFailedText(STOP_REASON),
+    stopFailedText(STOP_REASON),
+  ])
+  expect(final.outgoing).toEqual({})
 })

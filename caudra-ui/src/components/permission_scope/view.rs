@@ -396,11 +396,11 @@ impl ScopeView {
                 y = y.saturating_add(u16::from(!short && wide));
                 let visible = if short || !wide { 1 } else { TARGET_ROWS };
                 let start = self.target.saturating_sub(visible - 1);
-                for index in start..count.min(start + visible) {
+                for (index, resource) in rule.resources.iter().enumerate().skip(start).take(visible)
+                {
                     if y >= area.bottom() {
                         break;
                     }
-                    let resource = &rule.resources[index];
                     let row = Rect {
                         y,
                         height: (u16::from(!wide && !short) + 1).min(area.bottom() - y),

@@ -2,6 +2,8 @@ import { expect, test } from "bun:test"
 
 import type { OwnerQueue, OwnerQueueItem, QueueAttachments, QueueLane } from "@/acp/controls"
 import {
+  ACTION_LABELS,
+  actionLabel,
   attachmentText,
   barredByCompact,
   dropTarget,
@@ -18,8 +20,11 @@ import {
   stepPlace,
   stillApplies,
   traySections,
+  STOP_WORK_LABEL,
+  waitsForWork,
   type QueueAbilities,
   type QueueAction,
+  type QueueMode,
   type QueueMove,
   type Section,
 } from "@/composer/lanes"
@@ -35,6 +40,10 @@ const REPLACING = 8
 const NO_ATTACHMENTS: QueueAttachments = { images: 0, documents: 0, commits: 0, mentions: 0 }
 const EVERY_ABILITY: QueueAbilities = { place: true, send: true, replace: true, content: true }
 const REMOTE: QueueAbilities = { place: false, send: false, replace: false, content: false }
+const NO_MODE: QueueMode = { selected: null, inForce: null }
+const PLAN_WAITS: QueueMode = { selected: "plan", inForce: "build" }
+const PLAN_IN_FORCE: QueueMode = { selected: "plan", inForce: null }
+const BACK_IN_BUILD: QueueMode = { selected: "build", inForce: null }
 
 function entry(id: number, lane: QueueLane, extra: Partial<OwnerQueueItem> = {}): OwnerQueueItem {
   return { id, messageId: `m${id}`, lane, controller: null, summary: `prompt ${id}`, editing: false, ...extra }
@@ -140,7 +149,30 @@ test.each<[string, OwnerQueueItem, QueueAbilities, QueueAction[]]>([
   ["remote with an image", entry(Q1, "queue", { attachments: { ...NO_ATTACHMENTS, images: 1 } }), REMOTE, ["down", "guide", "delete"]],
   ["remote held", entry(HELD, "held"), REMOTE, ["delete"]],
 ])("the menu of an entry %s offers what its lane allows", (_, item, abilities, actions) => {
-  expect(queueActions(MIXED, item, abilities)).toEqual(actions)
+  expect(queueActions(MIXED, item, abilities, NO_MODE)).toEqual(actions)
+})
+
+test.each<[string, OwnerQueueItem, QueueMode, boolean, string | null]>([
+  ["a Plan prompt while the switch into Plan waits", entry(Q1, "queue", { mode: "plan" }), PLAN_WAITS, true, STOP_WORK_LABEL],
+  ["Plan guidance while the switch into Plan waits", entry(S1, "steer", { mode: "plan" }), PLAN_WAITS, true, STOP_WORK_LABEL],
+  ["a held Plan prompt while the switch into Plan waits", entry(HELD, "held", { mode: "plan" }), PLAN_WAITS, false, null],
+  ["a Build prompt while the switch into Plan waits", entry(Q1, "queue", { mode: "build" }), PLAN_WAITS, false, ACTION_LABELS.replace],
+  ["a Plan prompt with Plan in force", entry(Q1, "queue", { mode: "plan" }), PLAN_IN_FORCE, false, ACTION_LABELS.replace],
+  ["a Plan prompt kept through a switch back to Build", entry(Q1, "queue", { mode: "plan" }), BACK_IN_BUILD, false, null],
+  ["a Build prompt back in Build", entry(Q1, "queue", { mode: "build" }), BACK_IN_BUILD, false, ACTION_LABELS.replace],
+])("%s waits for the work: %p, and its takeover reads %p", (_, item, mode, waits, label) => {
+  const replace = queueActions([item], item, EVERY_ABILITY, mode).includes("replace")
+
+  expect(waitsForWork(item, mode)).toBe(waits)
+  expect(replace ? actionLabel("replace", item, mode) : null).toBe(label)
+})
+
+test.each<[string, OwnerQueueItem, QueueMode, boolean]>([
+  ["a held Plan prompt kept through a switch back to Build", entry(HELD, "held", { mode: "plan" }), BACK_IN_BUILD, false],
+  ["a held Plan prompt while the switch into Plan waits", entry(HELD, "held", { mode: "plan" }), PLAN_WAITS, true],
+  ["a held Build prompt back in Build", entry(HELD, "held", { mode: "build" }), BACK_IN_BUILD, true],
+])("%s offers Send now: %p", (_, item, mode, offered) => {
+  expect(queueActions([item], item, EVERY_ABILITY, mode).includes("send")).toBe(offered)
 })
 
 test.each<[number, ReturnType<typeof legalSlots>]>([

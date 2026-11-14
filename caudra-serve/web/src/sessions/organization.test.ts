@@ -4,6 +4,7 @@ import { emptySession } from "@/chat/reducer"
 import { PLACE_SEPARATOR, placeLabel } from "@/projects/api"
 import { listedSession, type ListedSession } from "@/sessions/api"
 import {
+  activity,
   age,
   attention,
   JUST_NOW,
@@ -147,6 +148,26 @@ test.each<[(Attention | null)[], Attention | null]>([
   [[], null],
 ])("many sessions %j roll up to %s", (pills, expected) => {
   expect(rollUp(pills)).toBe(expected)
+})
+
+test("many sessions mark what the most pressing of them want and count what the reachable ones run", () => {
+  const running = (session: string, state: SessionStatus["state"], offline = false): SessionStatus => ({
+    ...status(state),
+    session,
+    subagents: [{ id: `${session}-task`, name: "task", started_at_ms: 0 }],
+    more: 1,
+    shells: 1,
+    offline,
+  })
+  const statuses = { a: running("a", "working"), b: running("b", "working"), gone: running("gone", "working", true) }
+
+  expect(activity({ statuses, sessions: {}, unseenSessions: {} }, ["a", "b", "gone", "idle"])).toEqual({
+    pill: "working",
+    count: 2,
+    subagents: 4,
+    shells: 2,
+  })
+  expect(activity({ statuses, sessions: {}, unseenSessions: {} }, [])).toEqual({ pill: null, count: 0, subagents: 0, shells: 0 })
 })
 
 test("rows show from what needs the user down to what works, pins in their order", () => {

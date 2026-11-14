@@ -1,7 +1,8 @@
-import { useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from "react"
 import { cn } from "cn"
 import {
   EllipsisIcon,
+  FileIcon,
   GitCommitHorizontalIcon,
   GitGraphIcon,
   GitPullRequestIcon,
@@ -16,13 +17,13 @@ import {
 } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
 
-import { sessionBrowserProject, useSessionBrowserProject } from "@/browser/discovery"
 import { Favicon } from "@/browser/favicon"
 import { attachmentsWaiting } from "@/browser/target"
 import { useCloseTabs } from "@/center/close-tabs"
 import { useCenter } from "@/center/context"
 import { PanelToggle } from "@/center/panel-toggle"
-import { NEW_CHAT, newChatTab, TabActionItems, usePreview } from "@/center/tab-menu"
+import { NEW_CHAT, TabActionItems, usePreview } from "@/center/tab-menu"
+import { useMachineNotes, useNewTabItems, type NewTabItem } from "@/center/new-tab-items"
 import { draggedItem, dropZone, endDrag, insertionIndex, startTabDrag, useDragged, type DropZone } from "@/center/dnd"
 import {
   activeTab,
@@ -34,6 +35,7 @@ import {
   isPinned,
   topRightGroup,
   tabId,
+  untitledTitle,
   type CenterTab,
   type GroupId,
   type TabId,
@@ -59,16 +61,13 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import type { TitlePart } from "@/lib/document-title"
-import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
+import { nodeOf, SELF_NODE } from "@/lib/node"
 import { baseName } from "@/lib/paths"
-import { randomId } from "@/lib/random-id"
-import { newTerminalDirectory, newTerminalNode } from "@/lib/session-directory"
 import { COARSE_POINTER } from "@/lib/soft-keyboard"
-import { usePanel } from "@/router"
-import { checkouts, NO_PROJECTS } from "@/projects/api"
+import { NO_PROJECTS } from "@/projects/api"
 import { sessionTitle } from "@/chat/chat-pane"
 import { ATTENTION_LABELS, sessionAttention } from "@/sessions/organization"
-import { everyProject, NO_STATUS, newTerminalRefusal, nodeLabel, projectsOf, StoreContext, terminalKey, useApp } from "@/store"
+import { NO_STATUS, nodeLabel, projectsOf, terminalKey, useApp } from "@/store"
 import { terminalLabel } from "@/terminal/api"
 import type { Progress } from "@/terminal/osc"
 import { useHostedWorkbench } from "@/workbench/editors"
@@ -83,9 +82,6 @@ export const SYNC_MARK = "sync"
 export const SYNC_NOTE = "Shows the latest screen rather than every byte"
 const PROGRESS_FAILED = 2
 const PROGRESS_PAUSED = 4
-export const NEW_TERMINAL_IN = "New terminal in…"
-export const NEW_BROWSER_TAB_IN = "New browser tab in…"
-export const ADDS_PROJECT = "Adds this directory as a project first."
 export const UNSAVED = "Unsaved changes"
 const ALL_PROJECTS = "All projects"
 const NEW_BROWSER_TAB = "New tab"
@@ -190,6 +186,8 @@ export function useTabFace(tab: CenterTab): TabFace {
   const current = useWorktree()
   const commit = useCommitDetail(tab.kind === "commit" ? (hosted?.client ?? null) : null, tab.kind === "commit" ? tab.id : null)
   const worktreeName = hosted ? baseName(hosted.worktree.root) : null
+  const drafts = useApp((state) => state.untitled)
+  const written = useSyncExternalStore(drafts.subscribe, () => tab.kind === "untitled" && drafts.text(tab.nonce) !== "")
   switch (tab.kind) {
     case "chat":
       return {
@@ -251,6 +249,14 @@ export function useTabFace(tab: CenterTab): TabFace {
       }
     case "browser-new":
       return { icon: <GlobeIcon aria-hidden />, label: NEW_BROWSER_TAB, data: { "data-testid": "browser-tab" }, place: [projectRoot && baseName(projectRoot)] }
+    case "untitled":
+      return {
+        icon: <FileIcon aria-hidden />,
+        label: untitledTitle(tab),
+        extra: written && <span role="img" aria-label={UNSAVED} className="size-2 shrink-0 rounded-full bg-foreground" />,
+        data: { "data-testid": "untitled-tab" },
+        unsaved: written,
+      }
     case "file":
     case "diff":
     case "merge": {
@@ -293,29 +299,16 @@ export function useTabFace(tab: CenterTab): TabFace {
   }
 }
 
-interface OpenPlace {
-  key: string
-  label: string
-  node: NodeId
-  open: () => void
-}
-
-/** The names of the linked machines among `nodes`, and what refuses a terminal on each. */
-function useMachineNotes(nodes: NodeId[]) {
-  const names = useApp(useShallow((state) => Object.fromEntries(nodes.map((node) => [node, node === SELF_NODE ? null : nodeLabel(state, node)]))))
-  const refusals = useApp(useShallow((state) => Object.fromEntries(nodes.map((node) => [node, newTerminalRefusal(state, node)]))))
-  return { names, refusals }
-}
-
 /** A submenu that opens a tab in one of `places`, each named with its machine,
  * and greyed out with the reason its machine refuses. */
-function OpenInMenu({ label, icon, testId, places, refuses }: { label: string; icon: ReactNode; testId: string; places: OpenPlace[]; refuses: boolean }) {
+function OpenInMenu({ item }: { item: NewTabItem }) {
+  const places = item.places ?? []
   const { names, refusals } = useMachineNotes([...new Set(places.map((place) => place.node))])
   return (
     <DropdownMenuSub>
-      <DropdownMenuSubTrigger data-testid={testId}>
-        {icon}
-        {label}
+      <DropdownMenuSubTrigger data-testid={item.id} disabled={item.disabled}>
+        {item.icon}
+        {item.label}
       </DropdownMenuSubTrigger>
       <DropdownMenuPortal>
         <DropdownMenuSubContent className="max-h-(--radix-dropdown-menu-content-available-height) max-w-80 overflow-y-auto">
@@ -323,7 +316,7 @@ function OpenInMenu({ label, icon, testId, places, refuses }: { label: string; i
             <DropdownMenuItem disabled>{NO_PROJECTS}</DropdownMenuItem>
           ) : (
             places.map((place) => {
-              const refusal = refuses ? refusals[place.node] : null
+              const refusal = item.refuses ? refusals[place.node] : null
               const note = refusal ?? names[place.node]
               return (
                 <DropdownMenuItem key={place.key} disabled={refusal != null} onSelect={place.open} data-testid="open-in">
@@ -339,68 +332,15 @@ function OpenInMenu({ label, icon, testId, places, refuses }: { label: string; i
   )
 }
 
-/** Every machine's worktrees and projects outside git, to open a terminal in. */
-function NewTerminalIn({ opened }: { opened: () => void }) {
-  const projects = useApp(useShallow(everyProject))
-  const openTerminal = useApp((state) => state.openTerminal)
-  const places = checkouts(projects).map(({ label, group }) => ({
-    key: `${group.instance ?? ""}${group.sessions}`,
-    label,
-    node: nodeOf(group),
-    open: () => {
-      opened()
-      void openTerminal(group.root, undefined, nodeOf(group))
-    },
-  }))
-  return <OpenInMenu label={NEW_TERMINAL_IN} icon={<SquareTerminalIcon />} testId="new-terminal" places={places} refuses />
-}
-
-/** Every machine's projects, to open a page of a project's browser in. */
-function NewBrowserTabIn({ group, opened }: { group: GroupId; opened: () => void }) {
-  const projects = useApp(useShallow(everyProject))
-  const openTab = useApp((state) => state.openCenterTab)
-  const places = projects.map((project) => ({
-    key: `${nodeOf(project)}/${project.instance ?? ""}/${project.id}`,
-    label: project.name,
-    node: nodeOf(project),
-    open: () => {
-      opened()
-      openTab({ kind: "browser-new", node: nodeOf(project), project: project.id, nonce: randomId() }, { group, focus: true })
-    },
-  }))
-  return <OpenInMenu label={NEW_BROWSER_TAB_IN} icon={<GlobeIcon />} testId="new-browser-tab" places={places} refuses={false} />
-}
-
 function NewTabMenu({ group }: { group: GroupId }) {
-  const directory = useApp(newTerminalDirectory)
-  const terminalNode = useApp(newTerminalNode)
-  const refusal = useApp((state) => newTerminalRefusal(state, terminalNode))
-  const openTerminal = useApp((state) => state.openTerminal)
-  const openTab = useApp((state) => state.openCenterTab)
-  const addProject = useApp((state) => state.addProject)
-  const online = useApp((state) => state.connection === "online")
-  const store = useContext(StoreContext)!
-  const { sessionId } = usePanel()
-  const { node, cwd, project } = useSessionBrowserProject()
   const opening = useRef(false)
-  const opened = () => {
+  const items = useNewTabItems(group, () => {
     opening.current = true
-  }
-  const openChat = () => {
-    opened()
-    openTab(newChatTab(store.getState()), { group, focus: true })
-  }
-  const openBrowser = async () => {
-    let target = project
-    if (target === null && cwd !== null && (await addProject(cwd, node))) {
-      target = sessionBrowserProject(store.getState(), sessionId).project
-    }
-    if (target !== null) openTab({ kind: "browser-new", node, project: target, nonce: randomId() }, { group, focus: true })
-  }
+  })
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button className="min-h-9 min-w-9 pointer-coarse:min-h-11 pointer-coarse:min-w-11" variant="ghost" size="icon-sm" aria-label="New tab" disabled={!online}>
+        <Button className="min-h-9 min-w-9 pointer-coarse:min-h-11 pointer-coarse:min-w-11" variant="ghost" size="icon-sm" aria-label="New tab">
           <PlusIcon />
         </Button>
       </DropdownMenuTrigger>
@@ -413,41 +353,19 @@ function NewTabMenu({ group }: { group: GroupId }) {
           opening.current = false
         }}
       >
-        <DropdownMenuItem onSelect={openChat} data-testid="new-chat">
-          <MessageSquarePlusIcon />
-          {NEW_CHAT}
-        </DropdownMenuItem>
-        {directory === null ? (
-          <NewTerminalIn opened={opened} />
-        ) : (
-          <DropdownMenuItem
-            disabled={refusal !== null}
-            onSelect={() => {
-              opened()
-              void openTerminal(directory, undefined, terminalNode)
-            }}
-            data-testid="new-terminal"
-          >
-            <SquareTerminalIcon />
-            New terminal
-          </DropdownMenuItem>
-        )}
-        {refusal && directory !== null && <p className="px-2 pb-1 text-xs text-muted-foreground">{refusal}</p>}
-        {project === null && cwd === null ? (
-          <NewBrowserTabIn group={group} opened={opened} />
-        ) : (
-          <DropdownMenuItem
-            onSelect={() => {
-              opened()
-              void openBrowser()
-            }}
-            data-testid="new-browser-tab"
-          >
-            <GlobeIcon />
-            New browser tab
-          </DropdownMenuItem>
-        )}
-        {project === null && cwd !== null && <p className="px-2 pb-1 text-xs text-muted-foreground">{ADDS_PROJECT}</p>}
+        {items.map((item) => (
+          <Fragment key={item.id}>
+            {item.places ? (
+              <OpenInMenu item={item} />
+            ) : (
+              <DropdownMenuItem disabled={item.disabled} onSelect={item.run} data-testid={item.id}>
+                {item.icon}
+                {item.label}
+              </DropdownMenuItem>
+            )}
+            {item.note && <p className="px-2 pb-1 text-xs text-muted-foreground">{item.note}</p>}
+          </Fragment>
+        ))}
       </DropdownMenuContent>
     </DropdownMenu>
   )

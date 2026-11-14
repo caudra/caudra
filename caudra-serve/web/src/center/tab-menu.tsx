@@ -223,7 +223,7 @@ export function useTabBindings(): Keybinding[] {
       keys: TAB_KEYS.closeAll,
       label: "Close all unpinned tabs in the pane",
       when: shellContext,
-      run: onShown((state, id) => close(bulkTargets(state.center, id, "all"))),
+      run: onShown((state, id) => close(bulkTargets(state, id, "all"))),
     },
     {
       id: "pin-tab",
@@ -263,7 +263,7 @@ export function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId;
   const tab = useApp((state) => state.center.tabs[id])
   const lone = useApp((state) => state.center.groups[group]?.tabs.length === 1)
   const others = useApp(useShallow((state) => groupOrder(state.center.root)))
-  const counts = useApp(useShallow((state) => BULK.map(({ scope }) => bulkTargets(state.center, id, scope).length)))
+  const counts = useApp(useShallow((state) => BULK.map(({ scope }) => bulkTargets(state, id, scope).length)))
   const pinnedHere = useApp((state) => state.center.groups[group] !== undefined && pinnedCount(state.center.groups[group]) > 0)
   const pinned = useApp((state) => isPinned(state.center, id))
   const split = useApp((state) => state.splitCenterTab)
@@ -284,7 +284,7 @@ export function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId;
         <Hint>{TAB_KEYS.close}</Hint>
       </Item>
       {BULK.map(({ scope, label }, index) => (
-        <Item key={scope} disabled={counts[index] === 0} onSelect={() => close(bulkTargets(store.getState().center, id, scope))}>
+        <Item key={scope} disabled={counts[index] === 0} onSelect={() => close(bulkTargets(store.getState(), id, scope))}>
           {label}
           <Hint>{scope === "all" ? `${plural(counts[index]!, "tab")} · ${TAB_KEYS.closeAll}` : plural(counts[index]!, "tab")}</Hint>
         </Item>

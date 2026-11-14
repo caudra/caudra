@@ -12,10 +12,19 @@ homepage = "https://caudra.ai"
 readme = "README.md"
 keywords = ["ai", "agent", "cli", "tui", "coding"]
 categories = ["command-line-utilities", "development-tools"]
-rust-version = "1.99"
+rust-version = "1.100"
 
 [package.metadata.cargo-machete]
 ignored = ["workspace-hack"]
+
+# The workspace lints, except `unsafe_code`, which they forbid and this crate needs.
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[lints.cargo]
+unused_dependencies = "allow"
 
 [[bin]]
 name = "caudra"
@@ -154,7 +163,7 @@ authors = [
 ]
 license = "Apache-2.0"
 repository = "https://github.com/caudra/caudra"
-rust-version = "1.99"
+rust-version = "1.100"
 
 [workspace.dependencies]
 workspace-hack = { path = "workspace-hack" }
@@ -243,6 +252,7 @@ fastrand = "2"
 test-case = "3"
 ignore = "0.4"
 memchr = "2"
+betlang = "0.1.1"
 alacritty_terminal = { version = "0.26.0", default-features = false }
 strsim = "0.11"
 strum = { version = "0.28", features = ["derive"] }
@@ -250,7 +260,6 @@ htmd = "=0.5.6"
 tempfile = "3"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
 tiktoken-rs = "0.12"
-regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "nfa-thompson", "hybrid", "unicode-perl", "unicode-word-boundary"] }
 gix = { version = "0.90", default-features = false, features = [
     "sha1",
     "status",
@@ -396,6 +405,11 @@ unsafe_code = "forbid"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
+
+# Every member depends on the hakari workspace-hack only to unify features, which this lint reports
+# as unused. `make machete` checks for dependencies that are really unused.
+[workspace.lints.cargo]
+unused_dependencies = "allow"
 
 [profile.release]
 strip = "symbols"

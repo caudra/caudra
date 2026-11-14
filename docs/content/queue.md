@@ -21,7 +21,7 @@ Press `b` while the queue is focused or click its mode control to toggle Togethe
 
 ## Selecting Plan while work runs
 
-Cycling Build and Plan selects the mode for your next submission. It does not stop running agents or shell jobs. The mode indicator shows the pending transition until the new mode runs. Once all work and reporting finish, the new mode and its restored model take effect without a message. Until then, Caudra processes background reports and results in the current execution mode.
+Cycling Build and Plan selects the mode for your next submission. It does not stop running agents or shell jobs. The mode indicator shows the pending transition until the new mode runs. Once all work and reporting finish, the new mode and its restored model take effect without a message. Until then, Caudra processes background reports and results in the current execution mode. Editors, the browser, and SDK sessions do the same, and so does a TUI tab linked to one of them.
 
 When you submit in Plan while Build work is outstanding, choose:
 

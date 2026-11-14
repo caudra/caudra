@@ -96,7 +96,7 @@ fails to load.
 
 ## Requirements
 
-- Rust 1.99 for source builds
+- Rust 1.100 for source builds
 - Python 3.11 or later for `scripts/build-js-guest.py`, which `make -C workcell js-guest` and every
   compiling target run
 - The `wasm32-unknown-unknown` Rust target and clang with the WebAssembly backend plus `llvm-ar`, to

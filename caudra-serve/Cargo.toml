@@ -23,6 +23,7 @@ caudra-terminal-host = { workspace = true }
 alacritty_terminal = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }
+betlang = { workspace = true }
 futures-lite = { workspace = true }
 futures-util = { workspace = true, features = ["sink"] }
 getrandom = { workspace = true }
@@ -68,3 +69,12 @@ test-case = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = { workspace = true, features = ["connect"] }
 tracing-subscriber = { workspace = true }
+
+# The workspace lints, except `unsafe_code`, which they forbid and this crate needs.
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[lints.cargo]
+unused_dependencies = "allow"

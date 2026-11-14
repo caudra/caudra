@@ -1,9 +1,9 @@
 import type { ContentBlock } from "@agentclientprotocol/sdk"
 
-import { CANCEL_FEATURE, cancelText, PLAN_CHOICE_CODE, PLAN_CHOICE_FEATURE, PLAN_CHOICE_KIND } from "@/acp/controls"
+import { CANCEL_FEATURE, cancelText, PLAN_CHOICE_CODE, PLAN_CHOICE_FEATURE, PLAN_CHOICE_KIND, STOP_FAILED_KIND, stopFailedText } from "@/acp/controls"
 import { omittedCount } from "@/acp/meta"
 import { defined } from "@/chat/draft"
-import { emptySession, sessionBefore } from "@/chat/reducer"
+import { emptySession, withoutPrompt } from "@/chat/reducer"
 import { PROMPT_KEY } from "@/chat/turns"
 import type { Draft } from "@/composer/draft"
 import { selectTarget } from "@/nodes/routing"
@@ -154,10 +154,25 @@ function answered(ctx: Ctx, sessionId: string): HeldPrompt | undefined {
 function askPlanChoice(ctx: Ctx, msg: Extract<Msg, { type: "PromptFailed" }>, { messageId, prompt }: Outgoing) {
   ctx.m.planChoices = { ...ctx.m.planChoices, [msg.sessionId]: [...(ctx.m.planChoices[msg.sessionId] ?? []), prompt] }
   emit(ctx, { type: "ReturnDraft", sessionId: msg.sessionId, draft: prompt.draft })
+  withdrawShown(ctx, msg, messageId)
+}
+
+/** Takes back the prompt this page showed for a send the server did not take. */
+function withdrawShown(ctx: Ctx, msg: Extract<Msg, { type: "PromptFailed" }>, messageId: string) {
   const session = ctx.m.sessions[msg.sessionId]
   if (msg.steer || msg.queued || session === undefined) return
-  const withdrawn = sessionBefore(session, `${PROMPT_KEY}${messageId}`)
-  if (withdrawn !== null) ctx.m.sessions = { ...ctx.m.sessions, [msg.sessionId]: { ...withdrawn, turn: null } }
+  const withdrawn = withoutPrompt(session, `${PROMPT_KEY}${messageId}`, msg.promptId, ctx.now)
+  if (withdrawn !== null) ctx.m.sessions = { ...ctx.m.sessions, [msg.sessionId]: withdrawn }
+}
+
+/** A Plan prompt whose start could not stop the work outside Plan: the
+ * server queued nothing of it, so its draft goes back to the composer and the
+ * conversation says why in place of the prompt it showed. */
+function stopFailed(ctx: Ctx, msg: Extract<Msg, { type: "PromptFailed" }>, { messageId, prompt }: Outgoing) {
+  emit(ctx, { type: "ReturnDraft", sessionId: msg.sessionId, draft: prompt.draft })
+  if (!live(ctx.m, msg.key, msg.channel)) return
+  withdrawShown(ctx, msg, messageId)
+  enqueue(ctx, msg.sessionId, { type: "notice", text: stopFailedText(msg.error.details ?? msg.error.message), ended: "error" })
 }
 
 /** Sends the oldest prompt the session holds for a Plan choice again, with the
@@ -219,6 +234,10 @@ export function handlePrompt(ctx: Ctx, msg: Msg): boolean {
     case "PromptFailed": {
       const held = ctx.m.outgoing[msg.promptId]
       ctx.m.outgoing = without(ctx.m.outgoing, msg.promptId)
+      if (held !== undefined && msg.error.kind === STOP_FAILED_KIND) {
+        stopFailed(ctx, msg, held)
+        return true
+      }
       const planChoice = held !== undefined && msg.error.code === PLAN_CHOICE_CODE && msg.error.kind === PLAN_CHOICE_KIND
       if (held?.chosen && !planChoice) emit(ctx, { type: "ReturnDraft", sessionId: msg.sessionId, draft: held.prompt.draft })
       if (!live(ctx.m, msg.key, msg.channel)) return true

@@ -141,6 +141,18 @@ export const BACKGROUND_CHILD_LABEL = "Read in the background"
 export const BACKGROUND_CHILD_WAIT = "The child waits to leave its turn."
 export const BACKGROUND_CHILD_DONE = "The child finished in the background."
 export const BACKGROUND_REPLY = "The parent went on without the child."
+export const PLAN_WAIT_PROMPT = "Start a background child the plan switch waits for."
+export const PLAN_WAIT_STARTED = "The background child is running."
+export const PLAN_WAIT_CHILD = "Read in the background until the browser lets this child go."
+export const PLAN_WAIT_CHILD_LABEL = "Background work for Plan"
+export const PLAN_WAIT_CHILD_WAIT = "The background child waits for release."
+export const PLAN_WAIT_CHILD_DONE = "The background child finished its reading."
+export const PLAN_WAIT_QUEUE_PROMPT = "Plan once the background child reports."
+export const PLAN_WAIT_QUEUE_REPLY = "The plan ran after the background report."
+export const PLAN_WAIT_STOP_PROMPT = "Plan in place of the background child."
+export const PLAN_WAIT_STOP_REPLY = "The plan ran once the background child stopped."
+export const PLAN_WAIT_FREED_PROMPT = "Plan once the browser stops the background child."
+export const PLAN_WAIT_FREED_REPLY = "The freed plan ran without the background child."
 export const UNSCRIPTED_REPLY = "Web smoke session"
 export const SCENARIOS: Scenario[] = [{
   prompt: SMOKE_PROMPT,
@@ -241,6 +253,17 @@ export const SCENARIOS: Scenario[] = [{
     { text: BACKGROUND_CHILD_WAIT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
     { text: BACKGROUND_CHILD_DONE },
   ] },
+  { prompt: PLAN_WAIT_PROMPT, turns: [
+    { tool: { name: "task", arguments: { description: PLAN_WAIT_CHILD_LABEL, prompt: PLAN_WAIT_CHILD, background: true, model: "scripted/scripted" } } },
+    { text: PLAN_WAIT_STARTED },
+  ] },
+  { prompt: PLAN_WAIT_CHILD, turns: [
+    { text: PLAN_WAIT_CHILD_WAIT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+    { text: PLAN_WAIT_CHILD_DONE },
+  ] },
+  { prompt: PLAN_WAIT_QUEUE_PROMPT, turns: [{ text: PLAN_WAIT_QUEUE_REPLY }] },
+  { prompt: PLAN_WAIT_STOP_PROMPT, turns: [{ text: PLAN_WAIT_STOP_REPLY }] },
+  { prompt: PLAN_WAIT_FREED_PROMPT, turns: [{ text: PLAN_WAIT_FREED_REPLY }] },
   { prompt: CHILD_PROMPT, turns: [{ text: "The timeline child result is verified." }] },
   { prompt: LONG_PROMPT, turns: [{ text: LONG_REPLY }] },
   { prompt: MOBILE_PROMPT, turns: [

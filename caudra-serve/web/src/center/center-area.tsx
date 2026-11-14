@@ -19,6 +19,9 @@ import { linkedMachines, servesTerminals, useApp } from "@/store"
 const TerminalView = lazy(() => import("@/terminal/terminal-view").then((module) => ({ default: module.TerminalView })))
 const BrowserPage = lazy(() => import("@/browser/page"))
 const FileTab = lazy(() => import("@/workbench/file-tab"))
+const UntitledTab = lazy(() => import("@/workbench/untitled-tab"))
+const LanguagePicker = lazy(() => import("@/workbench/language-picker"))
+const SaveAsDialog = lazy(() => import("@/workbench/save-as-dialog"))
 const DiffTab = lazy(() => import("@/workbench/diff-tab"))
 const GraphTab = lazy(() => import("@/workbench/source-control/graph-tab"))
 const CommitTab = lazy(() => import("@/workbench/source-control/commit-tab"))
@@ -143,6 +146,12 @@ function TabContent({ id }: { id: TabId }) {
           <FileTab id={id} tab={tab} shown={shown} focused={focused} />
         </Suspense>
       )
+    case "untitled":
+      return (
+        <Suspense fallback={<p className={LOADING}>Loading editor…</p>}>
+          <UntitledTab id={id} tab={tab} focused={focused} />
+        </Suspense>
+      )
     case "diff":
       return shown ? (
         <Suspense fallback={<p className={LOADING}>Loading diff…</p>}>
@@ -195,6 +204,8 @@ export function CenterArea({ flat = false }: { flat?: boolean }) {
   const root = useApp((state) => state.center.root)
   const ids = useApp(useShallow((state) => Object.keys(state.center.tabs)))
   const error = useApp((state) => state.terminalError)
+  const choosingLanguage = useApp((state) => state.choosingLanguage)
+  const savingAs = useApp((state) => state.savingAs)
   const refreshTerminals = useApp((state) => state.refreshTerminals)
   const serving = useApp((state) =>
     linkedMachines(state)
@@ -237,6 +248,16 @@ export function CenterArea({ flat = false }: { flat?: boolean }) {
       </div>
       {ids.map((id) => createPortal(<TabContent id={id} />, host(id), id))}
       <CloseTabsDialog />
+      {choosingLanguage !== null && (
+        <Suspense fallback={null}>
+          <LanguagePicker id={choosingLanguage} />
+        </Suspense>
+      )}
+      {savingAs !== null && (
+        <Suspense fallback={null}>
+          <SaveAsDialog key={savingAs.id} saving={savingAs} />
+        </Suspense>
+      )}
     </CenterContext.Provider>
   )
 }

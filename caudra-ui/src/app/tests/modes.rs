@@ -557,6 +557,7 @@ fn a_queued_prompt_keeps_its_pictures_when_the_agent_picks_it_up() {
             message_id: None,
             text: QUEUED_PROMPT.into(),
             images: vec![image.clone()],
+            replaced: false,
         },
         app.run_id,
     ));

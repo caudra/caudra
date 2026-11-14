@@ -35,3 +35,6 @@ rustix = { workspace = true, features = ["fs", "std"] }
 
 [dev-dependencies]
 test-case.workspace = true
+
+[lints]
+workspace = true

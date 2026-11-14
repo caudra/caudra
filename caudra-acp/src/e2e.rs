@@ -200,6 +200,13 @@ enum Reply {
         parent: &'static str,
         subagent: Option<&'static str>,
     },
+    /// Answers the parent's request with `parent` at once, and a subagent's with `subagent`
+    /// once `release` lets go, so the subagent runs on as background work until then.
+    HeldSubagent {
+        parent: &'static str,
+        subagent: &'static str,
+        release: Receiver<()>,
+    },
     /// Views the image at `path`, as the model wrote it.
     ViewImage {
         id: &'static str,
@@ -260,6 +267,13 @@ impl Provider for ScriptedModel {
                     Reply::Text(subagent.ok_or(AgentError::Channel)?)
                 }
                 Reply::Routed { parent, .. } => Reply::Text(parent),
+                Reply::HeldSubagent {
+                    subagent, release, ..
+                } if delegated(messages) => {
+                    let _ = release.recv_async().await;
+                    Reply::Text(subagent)
+                }
+                Reply::HeldSubagent { parent, .. } => Reply::Text(parent),
                 reply => reply,
             };
             let (content, stop_reason) = match reply {
@@ -328,7 +342,9 @@ impl Provider for ScriptedModel {
                         "background": true,
                     }),
                 ),
-                Reply::Routed { .. } => unreachable!("routed to a text reply above"),
+                Reply::Routed { .. } | Reply::HeldSubagent { .. } => {
+                    unreachable!("routed to a text reply above")
+                }
                 Reply::StreamingTool { id } => {
                     let _ = event_tx.send(ProviderEvent::ToolUseStart {
                         id: id.into(),
@@ -1310,6 +1326,7 @@ mod tests {
     use agent_client_protocol_schema::v1::ErrorCode;
     use caudra_agent::StoredSession;
     use caudra_agent::agent::mention_preamble::test_support::pdf_bytes;
+    use caudra_agent::prompt::PLAN_MODE_MARKER;
     use caudra_agent::restart::NUDGE_OPEN;
     use caudra_agent::session::persist::SessionWriter;
     use caudra_agent::tools::ToolRegistry;
@@ -1322,10 +1339,16 @@ mod tests {
         PDF_MEDIA_TYPE, ThinkingConfig,
     };
     use caudra_storage::StateDir;
+    use caudra_storage::background::{StoredTranscript, TaskRecord, TranscriptWrite};
     use caudra_storage::id::{CaudraId, SessionRef};
+    use caudra_storage::now_epoch;
     use caudra_storage::prefs::SelectionPrefs;
-    use caudra_storage::sessions::{OpenSession, SESSIONS_DB_LOCK_FILE, StoredOpenRun};
+    use caudra_storage::sessions::{
+        OpenSession, RuntimeRetry, SESSIONS_DB_LOCK_FILE, SessionDatabase, StoredMode,
+        StoredOpenRun,
+    };
     use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger, UsageSlice};
+    use flume::Sender;
     use serde_json::{Value, json};
     use smol::{Timer, future};
     use tempfile::TempDir;
@@ -1335,10 +1358,11 @@ mod tests {
     use super::{
         Client, Ending, FAKE_API_KEY, FRAME_TIMEOUT, HeldStart, Host, INPUT_TOKENS, Models,
         OUTPUT_TOKENS, PROTOCOL_VERSION, REQUEST_PERMISSION, Reply, SESSION_ID_FIELD,
-        SESSION_TITLE, SESSION_UPDATE, Script, SlowStops, StopsReadingAt, bound_apart, delegated,
-        delegating, is_response, isolated, isolated_with, lease_is_free, methods, option_of_kind,
-        orca_initialize, params, parse, prompt_params, reading_files, resuming_interrupted,
-        script_for, stopping_slowly, titling, update_kind, updates, viewing_images, writing_files,
+        SESSION_TITLE, SESSION_UPDATE, SUBAGENT_PROMPT, Script, SlowStops, StopsReadingAt,
+        bound_apart, delegated, delegating, is_response, isolated, isolated_with, lease_is_free,
+        methods, option_of_kind, orca_initialize, params, parse, prompt_params, reading_files,
+        resuming_interrupted, script_for, stopping_slowly, titling, update_kind, updates,
+        viewing_images, writing_files,
     };
     use crate::asks::CLIENT_PLAN_CHOICE;
     use crate::btw::{BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_STARTED, BTW_UPDATE, STILL_ANSWERING};
@@ -1357,24 +1381,26 @@ mod tests {
     use crate::lifecycle::{
         META_INTERRUPTED, META_INTERRUPTION_OPEN, META_LEAVE_INTERRUPTED, META_MODEL, StartStep,
     };
-    use crate::methods::MODE_PLAN;
+    use crate::methods::{MODE_BUILD, MODE_PLAN};
     use crate::outbound::shape::NOT_SHOWN_IN_THE_BROWSER;
     use crate::outbound::{
         CANCEL_REQUEST_METHOD, INTERRUPTION_ENDED_METHOD, REQUEST_RESOLVED_METHOD,
         TURN_ENDED_METHOD, TURN_STARTED_METHOD,
     };
-    use crate::prompt_queue::QUEUE_CHANGED;
+    use crate::prompt_queue::{QUEUE_ADMISSION, QUEUE_CHANGED};
     use crate::restore::replay_stored;
     use crate::server::{AcpHost, CONNECTION_BUDGET_BYTES, Hosting, Incoming, Server};
-    use crate::session::BINARY_RESOURCE;
+    use crate::session::{BINARY_RESOURCE, META_IN_FORCE};
     use crate::test_support::{
         CANCELLED, CountingGuard, FAST_SPEC, GUARD_PANICKED, GUARD_REFUSED, HeldStarts,
-        OFFLINE_SPEC, PDF_DATA, PDF_NAME, PDF_QUESTION, PanickingGuard, RefusingGuard,
-        SELECTED_SPEC, TestServer, ZIP_MIME, blob_block, history_items,
+        OFFLINE_SPEC, PDF_DATA, PDF_NAME, PDF_QUESTION, PLAN_FILE, PanickingGuard, RefusingGuard,
+        SELECTED_SPEC, TestServer, ZIP_MIME, blob_block, history_items, stored_local_plan,
     };
     use crate::translate::{META_DOCUMENTS, META_NAMESPACE};
     use crate::transport::MAX_LINE_BYTES;
-    use crate::turn::{DELIVERY_QUEUE, META_DELIVERY, META_PLAN_CHOICE, PLAN_CHOICE_STOP};
+    use crate::turn::{
+        DELIVERY_INTERRUPT, DELIVERY_QUEUE, META_DELIVERY, META_PLAN_CHOICE, PLAN_CHOICE_STOP,
+    };
     use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard};
 
     const PROJECT: &str = "project";
@@ -1485,6 +1511,11 @@ mod tests {
     const CONTINUATION_REPLIES: usize = 3;
     /// The turn's call delegating to a background subagent, the turn going on, and the subagent.
     const BUILD_WORK_REQUESTS: usize = 3;
+    /// The parent's turn after it delegates, and the subagent's first request.
+    const BACKGROUND_TURN_REQUESTS: usize = 2;
+    /// The run that reports a finished subagent, and the prompt's.
+    const REPORT_THEN_PROMPT_REQUESTS: usize = 2;
+    const APPLIED: &str = "applied";
     const ALLOW_ONCE: &str = "allow_once";
     const REJECT_ONCE: &str = "reject_once";
     const RESOURCE_NOT_FOUND: i64 = -32002;
@@ -3410,6 +3441,271 @@ mod tests {
             assert_eq!(answered(stopping)["stopReason"], END_TURN);
             let ended = &seen.iter().find(|frame| subagent_finished(frame)).unwrap()["params"];
             assert_eq!(ended["status"], CANCELLED, "{ended}");
+        });
+    }
+
+    /// A structured client that never announced `caudra/planChoice`, in a session whose turn
+    /// left a subagent running in the background and that then switched to Plan. Dropping the
+    /// returned sender lets the subagent finish.
+    fn plan_pending_on_a_subagent(host: &Host) -> (Client, Script, Value, Sender<()>) {
+        let mut prompter =
+            host.connect_as(&json!({"_meta": {STRUCTURED_OUTPUT: 1, CLIENT_CHILD_WORK: true}}));
+        let (cwd, script) = prompter.project(PROJECT);
+        let (sid, _) = prompter.open(&cwd);
+        let (release, held) = flume::bounded(0);
+        script.reply(Reply::BackgroundTask { id: TASK_CALL_ID });
+        for _ in 0..BACKGROUND_TURN_REQUESTS {
+            script.reply(Reply::HeldSubagent {
+                parent: REPLY,
+                subagent: OTHER_REPLY,
+                release: held.clone(),
+            });
+        }
+        let id = prompter.prompt(&sid, PROMPT);
+        let turn = prompter.turn(id, ALLOW_ONCE);
+        if !turn.iter().any(subagent_spawned) {
+            prompter.until(subagent_spawned);
+        }
+        let planning = prompter.request(
+            SESSION_SET_MODE,
+            json!({"sessionId": sid, "modeId": MODE_PLAN}),
+        );
+        prompter.response(planning);
+        (prompter, script, sid, release)
+    }
+
+    fn subagent_spawned(frame: &Value) -> bool {
+        frame["method"] == SUBAGENT_SPAWNED
+    }
+
+    /// A stored session in `cwd` whose move into Plan waits on a background subagent a stop
+    /// cut off.
+    fn plan_pending_on_a_cut_off_subagent(cwd: &Path) -> Value {
+        let state_dir = StateDir::resolve().unwrap();
+        let plan = cwd.join(PLAN_FILE);
+        fs::write(&plan, PROMPT).unwrap();
+        let mut stored = StoredSession::new(SELECTED_SPEC, cwd.to_str().unwrap());
+        stored.replace_messages(history_items(&[Message::user(PROMPT.into())]));
+        stored.meta.mode = Some(StoredMode::Plan);
+        stored.meta.execution_mode = Some(StoredMode::Build);
+        stored.meta.plan_target = Some(stored_local_plan(&plan));
+        stored.save(&state_dir).unwrap();
+        let transcript = json!([Message::user(SUBAGENT_PROMPT.into())]).to_string();
+        SessionDatabase::open(&state_dir)
+            .unwrap()
+            .save_background_task_runtime(
+                stored.id,
+                &TaskRecord {
+                    payload: Default::default(),
+                    owner: Default::default(),
+                    created_at: 1,
+                    updated_at: now_epoch(),
+                    sequence: 1,
+                    task_id: TASK_CALL_ID.into(),
+                    invocation_id: TASK_CALL_ID.into(),
+                    root_call_id: TASK_CALL_ID.into(),
+                    generation: 1,
+                    state: RUNNING.into(),
+                    background: true,
+                    receipt_accepted: true,
+                    mode: MODE_BUILD.into(),
+                    request: json!({"call_id": TASK_CALL_ID, "label": TASK_CALL_ID, "prompt": SUBAGENT_PROMPT}),
+                    outcome: None,
+                    output_ref: None,
+                    spec: json!({ "mode": StoredMode::Build }),
+                    events: Vec::new(),
+                },
+                &TranscriptWrite::Save(StoredTranscript::new(&transcript).unwrap()),
+                &RuntimeRetry::new(None, &|| false),
+            )
+            .unwrap();
+        json!(SessionRef::from(stored.id).to_string())
+    }
+
+    /// A session reopened on a move into Plan that waits for the background subagent a stop cut
+    /// off, by a client that makes the Plan choice. Its load answer names Build in force while
+    /// the restarted subagent runs, and an update clears it once Plan is adopted.
+    #[test]
+    fn a_reopened_switch_into_plan_names_the_mode_in_force_until_plan_is_adopted() {
+        isolated(|| {
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                resuming_interrupted(
+                    ResumeInterrupted::Auto,
+                    delegating(params(SELECTED_SPEC, models)),
+                )
+            });
+            let (cwd, script) = host.connect().project(PROJECT);
+            let sid = plan_pending_on_a_cut_off_subagent(&cwd);
+            let mut chooser = host.connect_as(&json!({"_meta": {CLIENT_PLAN_CHOICE: true}}));
+
+            let loaded = chooser.reopen(methods::SESSION_LOAD, &sid, &cwd);
+            for _ in 0..REPORT_THEN_PROMPT_REQUESTS {
+                script.reply(Reply::Text(RETRIED_REPLY));
+            }
+            let adopted = chooser.until(|frame| update_kind(frame) == Some(updates::CURRENT_MODE));
+            host.shutdown();
+
+            let modes = &loaded.last().unwrap()["result"]["modes"];
+            assert_eq!(
+                (
+                    &modes["currentModeId"],
+                    &modes["_meta"][META_NAMESPACE][META_IN_FORCE],
+                    &adopted.last().unwrap()["params"]["update"],
+                ),
+                (
+                    &json!(MODE_PLAN),
+                    &json!(MODE_BUILD),
+                    &json!({"sessionUpdate": updates::CURRENT_MODE, "currentModeId": MODE_PLAN}),
+                ),
+                "{IN_FORCE_SHOWN}"
+            );
+        });
+    }
+
+    /// The first queue listing that shows a prompt waiting.
+    fn waiting_listing(client: &Client) -> Value {
+        loop {
+            let mut frames = client.until(|frame| frame["method"] == QUEUE_CHANGED);
+            let listing = frames.pop().unwrap()["params"].take();
+            if listing["items"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+            {
+                return listing;
+            }
+        }
+    }
+
+    fn request_texts(request: &[Message]) -> impl Iterator<Item = &str> {
+        request
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+    }
+
+    /// For each request sent so far that carried `text`, whether it ran in Plan.
+    fn planned_carrying(sent: &[Vec<Message>], text: &str) -> Vec<bool> {
+        sent.iter()
+            .filter(|request| request_texts(request).any(|sent| sent.contains(text)))
+            .map(|request| request_texts(request).any(|sent| sent.contains(PLAN_MODE_MARKER)))
+            .collect()
+    }
+
+    const RUNS_ONCE_IN_PLAN: &str = "the prompt runs once, in Plan";
+
+    const IN_FORCE_SHOWN: &str =
+        "a reopened switch into Plan must name Build in force until Plan is adopted";
+
+    const RUNS_AFTER_THE_REPORT: &str = "the prompt runs after the subagent and its report";
+
+    /// A Plan prompt from a client that never announced `caudra/planChoice` is not refused
+    /// while a background subagent runs. It waits for the subagent and its report, then runs
+    /// in Plan.
+    #[test]
+    fn a_plain_plan_prompt_waits_for_a_background_subagent_and_runs_in_plan() {
+        isolated(|| {
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                delegating(params(SELECTED_SPEC, models))
+            });
+            let (mut prompter, script, sid, release) = plan_pending_on_a_subagent(&host);
+            let planned = prompter.prompt(&sid, QUEUED);
+            let waiting = waiting_listing(&prompter);
+            for _ in 0..REPORT_THEN_PROMPT_REQUESTS {
+                script.reply(Reply::Text(RETRIED_REPLY));
+            }
+            drop(release);
+            let answered = prompter.response(planned);
+            let sent: Vec<_> = script.sent.try_iter().collect();
+            host.shutdown();
+
+            assert_eq!(waiting["items"][0]["lane"], DELIVERY_QUEUE, "{waiting}");
+            assert_eq!(answered["result"]["stopReason"], END_TURN, "{answered}");
+            assert_eq!(
+                planned_carrying(&sent, QUEUED),
+                [true],
+                "{RUNS_ONCE_IN_PLAN}"
+            );
+            assert!(
+                request_texts(sent.last().unwrap()).any(|text| text.contains(QUEUED)),
+                "{RUNS_AFTER_THE_REPORT}"
+            );
+        });
+    }
+
+    /// `session/cancel` without `runId`, on a session that runs no turn, withdraws the waiting
+    /// Plan prompt and stops the background subagent it waited for.
+    #[test]
+    fn a_cancel_without_a_run_id_withdraws_a_waiting_plan_prompt_and_stops_the_work() {
+        isolated(|| {
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                delegating(params(SELECTED_SPEC, models))
+            });
+            let (mut prompter, _script, sid, _release) = plan_pending_on_a_subagent(&host);
+            let planned = prompter.prompt(&sid, QUEUED);
+            waiting_listing(&prompter);
+
+            prompter.cancel(&sid);
+            let mut seen = prompter.until_response(planned);
+            if !seen.iter().any(subagent_finished) {
+                seen.extend(prompter.until(subagent_finished));
+            }
+            host.shutdown();
+
+            let answered = seen
+                .iter()
+                .find(|frame| is_response(frame, planned))
+                .unwrap();
+            assert_eq!(answered["result"]["stopReason"], CANCELLED, "{answered}");
+            let ended = &seen.iter().find(|frame| subagent_finished(frame)).unwrap()["params"];
+            assert_eq!(ended["status"], CANCELLED, "{ended}");
+        });
+    }
+
+    /// `_caudra/queue/admission` with `interrupt` on the waiting Plan prompt stops the
+    /// background subagent that would never end, and the prompt runs in Plan.
+    #[test]
+    fn an_interrupt_admission_frees_a_waiting_plan_prompt_from_background_work() {
+        isolated(|| {
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                delegating(params(SELECTED_SPEC, models))
+            });
+            let (mut prompter, script, sid, _release) = plan_pending_on_a_subagent(&host);
+            let planned = prompter.prompt(&sid, QUEUED);
+            let waiting = waiting_listing(&prompter);
+            script.reply(Reply::Text(RETRIED_REPLY));
+
+            let admitted = prompter.request(
+                QUEUE_ADMISSION,
+                json!({
+                    "sessionId": sid,
+                    "id": waiting["items"][0]["id"],
+                    "expectedRevision": waiting["revision"],
+                    "admission": DELIVERY_INTERRUPT,
+                }),
+            );
+            let mut seen = prompter.until_response(planned);
+            if !seen.iter().any(|frame| is_response(frame, admitted)) {
+                seen.extend(prompter.until_response(admitted));
+            }
+            if !seen.iter().any(subagent_finished) {
+                seen.extend(prompter.until(subagent_finished));
+            }
+            let sent: Vec<_> = script.sent.try_iter().collect();
+            host.shutdown();
+
+            let answer = |id| &seen.iter().find(|frame| is_response(frame, id)).unwrap()["result"];
+            assert_eq!(answer(admitted)["outcome"]["status"], APPLIED, "{seen:#?}");
+            assert_eq!(answer(planned)["stopReason"], END_TURN, "{seen:#?}");
+            let ended = &seen.iter().find(|frame| subagent_finished(frame)).unwrap()["params"];
+            assert_eq!(ended["status"], CANCELLED, "{ended}");
+            assert_eq!(
+                planned_carrying(&sent, QUEUED),
+                [true],
+                "{RUNS_ONCE_IN_PLAN}"
+            );
         });
     }
 

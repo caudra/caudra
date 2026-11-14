@@ -47,6 +47,7 @@ use caudra_agent::session::turn::ModelSlot;
 use caudra_agent::session::{
     PlanEntry, RunCancels, SessionAutomations, SessionEvents, SessionResourceSlot, SessionRuntimes,
 };
+use caudra_agent::task_guidance::GuidanceEnd;
 use caudra_agent::tools::{PathLocks, ToolRegistry};
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
@@ -557,6 +558,7 @@ fn hosted(tab: TabParams) -> (TabParams, TabParams) {
         restore_guard: None,
         vacate_hook: None,
         drops_empty: None,
+        guidance_end: GuidanceEnd::HandBack,
         ..runtime.clone()
     };
     (

@@ -106,7 +106,7 @@ mod tests {
         WireCallStage, WireCodeOutput, WireCompactOutcome, WireContentBlock, WireConversationMark,
         WireDecisionKind, WireEngagementSpend, WireLearnerStep, WireMcpOutput, WireNoteAnchor,
         WireSelectedMode, WireSessionGoal, WireSessionSelection, WireSessionStateChange,
-        WireSubagentActivity, WireSubagentEnd, WireToolOutput,
+        WireSubagentActivity, WireSubagentEnd, WireToolOutput, WireWakeSuppression,
     };
     use crate::session::{SelectedMode, SessionStateChange};
     use crate::types::{
@@ -314,6 +314,7 @@ mod tests {
                 model: TEXT.to_owned(),
                 thinking: Some(TEXT.to_owned()),
                 fast: true,
+                in_force: Some(WireSelectedMode::Build),
             }),
             WireSessionStateChange::PermissionMode {
                 mode: PermissionMode::Yolo,
@@ -327,6 +328,10 @@ mod tests {
             WireSessionStateChange::Title {
                 title: TEXT.to_owned(),
             },
+            WireSessionStateChange::Wakes(WireWakeSuppression {
+                suppressed: true,
+                reason: Some(TEXT.to_owned()),
+            }),
         ]);
     }
 

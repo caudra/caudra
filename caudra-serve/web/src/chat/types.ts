@@ -278,6 +278,9 @@ export interface ChatSession extends Transcript {
   configOptions: SessionConfigOption[]
   /** How many settings the host left out of the browser's line limit. */
   configOmitted: number | null
+  /** The mode still in force while a switch to the selected one waits for
+   * the session's work, as the server last said. */
+  inForce: string | null
   /** The turn running now, whoever prompted it. */
   turn: RunningTurn | null
   asks: Ask[]
@@ -326,7 +329,9 @@ export type ChatEvent =
   | { type: "config"; configOptions: SessionConfigOption[]; omitted: number | null }
   /** The session's replay is in, so what it shows is current. */
   | { type: "ready" }
-  | { type: "notice"; text: string }
+  | { type: "notice"; text: string; ended?: NoticeItem["ended"] }
+  /** A load says which mode stays in force while a switch waits. */
+  | { type: "mode-in-force"; mode: string | null }
   /** The load says whether what a restart cut off is still open, and what
    * it was if this load is the one told. */
   | { type: "interruption"; told: Interrupted | null; open: boolean }

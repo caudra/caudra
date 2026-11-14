@@ -36,6 +36,7 @@ use caudra_agent::session::{
     SessionAutomations, SessionEvents, SessionResourceSlot, SessionRuntimes, SessionSelection,
     SessionSnapshot, TAB_BACKLOG,
 };
+use caudra_agent::task_guidance::{GuidanceEnd, TaskGuidance, TaskGuidanceChange};
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
     AgentMode, AnswerBroker, CancelMap, Envelope, EventSender, History, McpConfigErrors, McpHandle,
@@ -271,6 +272,11 @@ pub(crate) struct AgentHandles {
     reconcile_reports: flume::Receiver<ReconcileReport>,
     /// What the session's runtime reports of its delivery saves and its stops.
     delivery_reports: flume::Receiver<DeliveryReport>,
+    /// The steering queue each of the session's running tasks reads, when its runtime runs in
+    /// the tab's process.
+    task_guidance: Option<TaskGuidance>,
+    /// Every change to [`Self::task_guidance`] since the tab attached.
+    task_guidance_changes: Option<flume::Receiver<TaskGuidanceChange>>,
     /// What the tab last put in force for the runs it prompts, once it did.
     committed_selection: Option<SessionModel>,
     /// Which of the tab's attachments this is, in the process.
@@ -417,6 +423,7 @@ impl Attaching {
         let reconcile_reports = tab.runtime.reconcile_reports.subscribe();
         tab.runtime.delivery_reports = Broadcast::default();
         let delivery_reports = tab.runtime.delivery_reports.subscribe();
+        tab.runtime.guidance_end = GuidanceEnd::Withdraw;
         Self {
             mcp_handle,
             mcp_config_errors,
@@ -468,6 +475,7 @@ impl Attaching {
             resources,
             shares,
             copied,
+            task_guidance,
             ..
         } = reads;
         events.hear_boundaries(&mut agent_rx);
@@ -520,6 +528,8 @@ impl Attaching {
             person_prompts,
             reconcile_reports,
             delivery_reports,
+            task_guidance_changes: task_guidance.as_ref().map(TaskGuidance::changes),
+            task_guidance,
             committed_selection: None,
             attachment: ATTACHMENTS.fetch_add(1, Ordering::Relaxed),
             host_holds: Mutex::default(),
@@ -609,6 +619,10 @@ impl AgentHandles {
     /// What the copy of a session another host runs tells the tab of the host's queue.
     pub(crate) fn queue_notices(&self) -> Option<&flume::Receiver<QueueNotice>> {
         Some(self.copied.as_ref()?.queue.notices())
+    }
+
+    pub(crate) fn task_guidance_changes(&self) -> Option<&flume::Receiver<TaskGuidanceChange>> {
+        self.task_guidance_changes.as_ref()
     }
 
     /// The path locks the session's tools write files under.
@@ -965,7 +979,9 @@ impl AgentHandles {
                 && stop_latch.refusal().is_none()
                 && sandbox.is_none_or(|id| gate.lock().is_ok_and(|gate| gate.blocker(id).is_none()))
         }));
-        app.session_selection = self.events.snapshot().state.selection;
+        let state = self.events.snapshot().state;
+        app.session_selection = state.selection;
+        app.runtime_wakes = state.wakes;
         app.run_control = Some(Arc::clone(&self.control) as Arc<dyn RunControl>);
         app.run_starts = Some(self.run_starts.clone());
         app.session_reminder = Some(self.restored.clone());
@@ -978,6 +994,7 @@ impl AgentHandles {
         app.runtime_in_process = in_process;
         app.answers = in_process.then(|| Arc::clone(&self.answers));
         app.btw_prompt = in_process.then(|| Arc::clone(&self.btw_prompt));
+        app.task_guidance = self.task_guidance.clone();
         app.record_writer = None;
         app.client_state_sink = self.client_state_runtime().map(ClientStateSink::new);
         app.subagent_history = in_process.then(|| self.shares.subagent_history.clone());

@@ -1,12 +1,13 @@
 use std::collections::VecDeque;
 use std::fmt;
+use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use event_listener::Event;
 use serde::{Deserialize, Serialize};
 
-use crate::{AgentInput, CancelTrigger, ExtractedCommand, InterruptSource};
+use crate::{AgentInput, CancelTrigger, ExtractedCommand, GuidanceOrigin, InterruptSource};
 
 static NEXT_QUEUE_ITEM_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_QUEUE_REVISION: AtomicU64 = AtomicU64::new(1);
@@ -122,6 +123,8 @@ pub enum QueueChangeRefusal {
     Closed,
     #[error("the session is already stopping a run")]
     Busy,
+    #[error("the agent sent the entry, which only it changes")]
+    FromAgent,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -739,30 +742,50 @@ impl<T> EditableQueueReceiver<T> {
             .any(|item| matches(&item.value))
     }
 
+    pub fn front_matches(&self, matches: impl Fn(&T) -> bool) -> bool {
+        lock(&self.state)
+            .items
+            .front()
+            .is_some_and(|item| matches(&item.value))
+    }
+
     pub async fn recv_notify(&self) -> Result<(), flume::RecvError> {
         self.notify_rx.recv_async().await
     }
 }
 
-type Steer = (PromptAdmission, AgentInput);
+struct Steer {
+    admission: PromptAdmission,
+    origin: GuidanceOrigin,
+    input: AgentInput,
+}
 
 /// The trigger that stops the turn a task is running right now, so a
 /// replacement can end that turn without ending the task.
 type TurnTrigger = Arc<Mutex<Option<CancelTrigger>>>;
 
-fn is_replacement((admission, _): &Steer) -> bool {
-    *admission == PromptAdmission::Interrupt
+fn is_replacement(steer: &Steer) -> bool {
+    steer.admission == PromptAdmission::Interrupt
 }
 
-fn is_guidance((admission, _): &Steer) -> bool {
-    *admission == PromptAdmission::Steer
+fn is_guidance(steer: &Steer) -> bool {
+    steer.admission == PromptAdmission::Steer
 }
 
-/// Removes the waiting replacement other than `keep`, returning its id.
+fn lane(steer: &Steer) -> Option<PromptAdmission> {
+    Some(steer.admission)
+}
+
+/// Removes the waiting replacement other than `keep`, returning its id. The agent's is never
+/// dropped: it waits on as guidance under its id.
 fn drop_replacement(items: &mut VecDeque<Item<Steer>>, keep: QueueItemId) -> Option<QueueItemId> {
     let index = items
         .iter()
         .position(|item| item.id != keep && is_replacement(&item.value))?;
+    if items[index].value.origin == GuidanceOrigin::Agent {
+        items[index].value.admission = PromptAdmission::Steer;
+        return None;
+    }
     items.remove(index).map(|item| item.id)
 }
 
@@ -789,6 +812,7 @@ pub struct SteeringQueueEntry {
     pub text: String,
     pub editing: bool,
     pub admission: PromptAdmission,
+    pub from_agent: bool,
 }
 
 /// A replacement now waiting, and the earlier one it dropped, if any was
@@ -816,18 +840,45 @@ pub fn steering_queue() -> (SteeringQueue, SteeringQueueReceiver) {
 
 impl SteeringQueue {
     pub fn push(&self, input: AgentInput) -> QueueItemId {
-        self.queue.push((PromptAdmission::Steer, input))
+        self.send(GuidanceOrigin::User, input, false).id
     }
 
     /// Queues `input` as the task's next turn and stops the turn it is
-    /// running. A replacement still waiting is dropped in its favour.
+    /// running. A user's replacement still waiting is dropped in its favour, and the agent's
+    /// waits on as guidance.
     pub fn replace(&self, input: AgentInput) -> Replacement {
+        self.send(GuidanceOrigin::User, input, true)
+    }
+
+    /// Queues `input` from `origin` for the task's next step, or with `interrupt` as its
+    /// replacement, as [`Self::replace`] does.
+    pub(crate) fn send(
+        &self,
+        origin: GuidanceOrigin,
+        input: AgentInput,
+        interrupt: bool,
+    ) -> Replacement {
+        let admission = match interrupt {
+            true => PromptAdmission::Interrupt,
+            false => PromptAdmission::Steer,
+        };
+        let value = Steer {
+            admission,
+            origin,
+            input,
+        };
+        if !interrupt {
+            return Replacement {
+                id: self.queue.push(value),
+                superseded: None,
+            };
+        }
         let id = QueueItemId::new();
         let mut state = lock(&self.queue.state);
         let superseded = drop_replacement(&mut state.items, id);
         state.items.push_back(Item {
             id,
-            value: (PromptAdmission::Interrupt, input),
+            value,
             editing: false,
             edited_here: false,
         });
@@ -838,6 +889,88 @@ impl SteeringQueue {
         Replacement { id, superseded }
     }
 
+    pub(crate) fn revision(&self) -> QueueRevision {
+        self.queue.revision()
+    }
+
+    /// Whether `other` is this very queue rather than another task's or invocation's.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.queue.state, &other.queue.state)
+    }
+
+    /// Whether the task that read this queue is gone.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.queue.is_closed()
+    }
+
+    /// Who sent `id`, while it still waits.
+    pub(crate) fn origin(&self, id: QueueItemId) -> Option<GuidanceOrigin> {
+        lock(&self.queue.state)
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.value.origin)
+    }
+
+    /// Takes everything `origin` sent that still waits, edits included, in queue order.
+    pub(crate) fn withdraw(&self, origin: GuidanceOrigin) -> Vec<(QueueItemId, AgentInput)> {
+        let mut state = lock(&self.queue.state);
+        let (withdrawn, kept) = mem::take(&mut state.items)
+            .into_iter()
+            .partition::<VecDeque<_>, _>(|item| item.value.origin == origin);
+        state.items = kept;
+        if withdrawn.is_empty() {
+            return Vec::new();
+        }
+        if state.items.is_empty() {
+            state.delivery = QueueDelivery::Separate;
+        }
+        state.revision.advance();
+        withdrawn
+            .into_iter()
+            .map(|item| (item.id, item.value.input))
+            .collect()
+    }
+
+    /// Moves everything still waiting here ahead of what waits on `next`, in order and under
+    /// the ids and lanes it waited under. `next` keeps at most one replacement: when it holds
+    /// one already, the carried one, the older, waits on as guidance. A carried replacement
+    /// stops the turn `next` runs, as one sent there does. Delivering together here delivers
+    /// together on `next`. An edit in progress moves with its item, so it finishes on `next`
+    /// and finishing it here answers `false`.
+    pub(crate) fn carry_into(&self, next: &Self) {
+        let (carried, delivery) = {
+            let mut state = lock(&self.queue.state);
+            if state.items.is_empty() {
+                return;
+            }
+            state.revision.advance();
+            (mem::take(&mut state.items), mem::take(&mut state.delivery))
+        };
+        let mut state = lock(&next.queue.state);
+        let replaced = state.items.iter().any(|item| is_replacement(&item.value));
+        let mut carries_replacement = false;
+        for mut item in carried.into_iter().rev() {
+            if is_replacement(&item.value) {
+                if replaced {
+                    item.value.admission = PromptAdmission::Steer;
+                } else {
+                    carries_replacement = true;
+                }
+            }
+            state.items.push_front(item);
+        }
+        if delivery == QueueDelivery::TogetherNextTurn {
+            state.delivery = delivery;
+        }
+        state.revision.advance();
+        drop(state);
+        next.queue.wake();
+        if carries_replacement {
+            next.stop_turn();
+        }
+    }
+
     /// Turns waiting guidance into the replacement, keeping its id. `None`
     /// when the item was already claimed, is being edited, or is not guidance.
     pub fn promote(&self, id: QueueItemId) -> Option<Option<QueueItemId>> {
@@ -846,7 +979,7 @@ impl SteeringQueue {
             .items
             .iter()
             .position(|item| item.id == id && !item.editing && is_guidance(&item.value))?;
-        state.items[index].value.0 = PromptAdmission::Interrupt;
+        state.items[index].value.admission = PromptAdmission::Interrupt;
         let superseded = drop_replacement(&mut state.items, id);
         state.revision.advance();
         drop(state);
@@ -860,27 +993,27 @@ impl SteeringQueue {
     }
 
     pub fn entries(&self) -> Vec<SteeringQueueEntry> {
-        self.queue
-            .entries(|id, (admission, input), editing| SteeringQueueEntry {
-                id,
-                text: input.message.clone(),
-                editing,
-                admission: *admission,
-            })
+        self.queue.entries(|id, steer, editing| SteeringQueueEntry {
+            id,
+            text: steer.input.message.clone(),
+            editing,
+            admission: steer.admission,
+            from_agent: steer.origin == GuidanceOrigin::Agent,
+        })
     }
 
     pub fn remove(&self, id: QueueItemId) -> Option<AgentInput> {
-        self.queue.remove(id).map(|(_, input)| input)
+        self.queue.remove(id).map(|steer| steer.input)
     }
 
     pub fn begin_edit(&self, id: QueueItemId) -> Option<String> {
         self.queue
-            .begin_edit(id, |(_, input)| Some(input.message.clone()))
+            .begin_edit(id, |steer| Some(steer.input.message.clone()))
     }
 
     pub fn finish_edit(&self, id: QueueItemId, text: String) -> bool {
         self.queue
-            .finish_edit(id, |(_, input)| input.message = text)
+            .finish_edit(id, |steer| steer.input.message = text)
     }
 
     pub fn cancel_edit(&self, id: QueueItemId) -> bool {
@@ -888,19 +1021,18 @@ impl SteeringQueue {
     }
 
     pub fn move_up(&self, id: QueueItemId) -> bool {
-        self.queue.move_up_by(id, |(admission, _)| Some(*admission))
+        self.queue.move_up_by(id, lane)
     }
 
     pub fn move_down(&self, id: QueueItemId) -> bool {
-        self.queue
-            .move_down_by(id, |(admission, _)| Some(*admission))
+        self.queue.move_down_by(id, lane)
     }
 
     pub fn drain(&self) -> Vec<(QueueItemId, AgentInput)> {
         self.queue
             .drain()
             .into_iter()
-            .map(|(id, (_, input))| (id, input))
+            .map(|(id, steer)| (id, steer.input))
             .collect()
     }
 
@@ -939,7 +1071,7 @@ impl SteeringQueueReceiver {
         self.queue
             .claim_one_matching(is_replacement)
             .pop()
-            .map(|(id, (_, input))| (id, input))
+            .map(|(id, steer)| (id, steer.input))
     }
 
     /// Guidance in queue order, skipping the replacement, which only ever
@@ -963,11 +1095,12 @@ impl SteeringQueueReceiver {
         if together {
             state.delivery = QueueDelivery::Separate;
         }
+        state.revision.advance();
         let mut claimed = indices
             .into_iter()
             .rev()
             .filter_map(|index| state.items.remove(index))
-            .map(|item| (item.id, item.value.1))
+            .map(|item| (item.id, item.value.input))
             .collect::<Vec<_>>();
         claimed.reverse();
         claimed
@@ -992,6 +1125,25 @@ impl InterruptSource for SteeringQueueReceiver {
             }),
             _ => Some(ExtractedCommand::InterruptBatch(inputs)),
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn input(message: &str) -> AgentInput {
+    AgentInput {
+        message: message.into(),
+        mode: crate::AgentMode::Build,
+        plan: None,
+        images: Vec::new(),
+        documents: Vec::new(),
+        mentions: Vec::new(),
+        commits: Vec::new(),
+        preamble: Vec::new(),
+        thinking: crate::ThinkingConfig::default(),
+        fast: false,
+        prompt: None,
+        resume: false,
+        message_id: None,
     }
 }
 
@@ -1343,24 +1495,6 @@ mod tests {
     const FIRST_REPLACEMENT: &str = "first replacement";
     const SECOND_REPLACEMENT: &str = "second replacement";
 
-    fn input(message: &str) -> AgentInput {
-        AgentInput {
-            message: message.into(),
-            mode: crate::AgentMode::Build,
-            plan: None,
-            images: Vec::new(),
-            documents: Vec::new(),
-            mentions: Vec::new(),
-            commits: Vec::new(),
-            preamble: Vec::new(),
-            thinking: crate::ThinkingConfig::default(),
-            fast: false,
-            prompt: None,
-            resume: false,
-            message_id: None,
-        }
-    }
-
     fn armed(receiver: &SteeringQueueReceiver) -> crate::CancelToken {
         let (trigger, turn) = crate::CancelToken::new();
         receiver.arm(trigger);
@@ -1450,6 +1584,174 @@ mod tests {
         );
         assert_eq!(receiver.take_replacement().map(|(id, _)| id), Some(later));
         assert_eq!(queue.promote(later), None);
+    }
+
+    const AGENT_REPLACEMENT_DROPPED: &str =
+        "a user's replacement must leave the agent's waiting as guidance";
+
+    #[test_case(true; "promote")]
+    #[test_case(false; "replace")]
+    fn a_users_replacement_demotes_the_agents_to_guidance(promote: bool) {
+        let (queue, receiver) = steering_queue();
+        let agents = queue.send(GuidanceOrigin::Agent, input(FIRST_REPLACEMENT), true);
+
+        let (users, superseded) = if promote {
+            let id = queue.push(input(GUIDANCE));
+            (id, queue.promote(id).flatten())
+        } else {
+            let sent = queue.replace(input(SECOND_REPLACEMENT));
+            (sent.id, sent.superseded)
+        };
+
+        assert_eq!(superseded, None, "{AGENT_REPLACEMENT_DROPPED}");
+        assert_eq!(
+            carried(&queue),
+            [
+                (agents.id, PromptAdmission::Steer, true, false),
+                (users, PromptAdmission::Interrupt, false, false),
+            ],
+            "{AGENT_REPLACEMENT_DROPPED}"
+        );
+        assert_eq!(receiver.take_replacement().map(|(id, _)| id), Some(users));
+        assert_eq!(polled(&receiver), [FIRST_REPLACEMENT]);
+    }
+
+    const CLAIM_UNSEEN: &str = "a task claiming guidance must move the queue's revision";
+
+    #[test_case(QueueDelivery::Separate; "separate")]
+    #[test_case(QueueDelivery::TogetherNextTurn; "together")]
+    fn claiming_guidance_moves_the_revision(delivery: QueueDelivery) {
+        let (queue, receiver) = steering_queue();
+        queue.push(input(GUIDANCE));
+        queue.push(input(GUIDANCE));
+        queue.set_delivery(delivery);
+        let before = queue.revision().get();
+
+        assert!(!polled(&receiver).is_empty());
+
+        assert_ne!(queue.revision().get(), before, "{CLAIM_UNSEEN}");
+    }
+
+    #[test_case(GuidanceOrigin::User, false, PromptAdmission::Steer; "user")]
+    #[test_case(GuidanceOrigin::Agent, false, PromptAdmission::Steer; "agent")]
+    #[test_case(GuidanceOrigin::Agent, true, PromptAdmission::Interrupt; "agent_replace")]
+    fn entries_say_which_guidance_the_agent_sent(
+        origin: GuidanceOrigin,
+        interrupt: bool,
+        admission: PromptAdmission,
+    ) {
+        let (queue, _receiver) = steering_queue();
+
+        let sent = queue.send(origin, input(GUIDANCE), interrupt);
+
+        assert_eq!(
+            queue.entries(),
+            [SteeringQueueEntry {
+                id: sent.id,
+                text: GUIDANCE.into(),
+                editing: false,
+                admission,
+                from_agent: origin == GuidanceOrigin::Agent,
+            }]
+        );
+    }
+
+    const EDITED: &str = "edited";
+    const EDIT_LEFT_BEHIND: &str = "an edit begun before a carry must finish on the next queue";
+    const TWO_REPLACEMENTS: &str = "a carry must leave at most one replacement waiting";
+
+    fn carried(queue: &SteeringQueue) -> Vec<(QueueItemId, PromptAdmission, bool, bool)> {
+        queue
+            .entries()
+            .into_iter()
+            .map(|entry| (entry.id, entry.admission, entry.from_agent, entry.editing))
+            .collect()
+    }
+
+    #[test]
+    fn carried_guidance_keeps_ids_order_lane_and_edits() {
+        let (earlier, _earlier_receiver) = steering_queue();
+        let (next, next_receiver) = steering_queue();
+        let guidance = earlier.push(input(GUIDANCE));
+        let replacement = earlier.send(GuidanceOrigin::Agent, input(FIRST_REPLACEMENT), true);
+        earlier.begin_edit(guidance);
+        let waiting = next.push(input(GUIDANCE));
+        let before = next.revision().get();
+
+        earlier.carry_into(&next);
+
+        assert!(earlier.entries().is_empty());
+        assert_ne!(next.revision().get(), before);
+        assert_eq!(
+            carried(&next),
+            [
+                (guidance, PromptAdmission::Steer, false, true),
+                (replacement.id, PromptAdmission::Interrupt, true, false),
+                (waiting, PromptAdmission::Steer, false, false),
+            ]
+        );
+        assert!(
+            !earlier.finish_edit(guidance, EDITED.into())
+                && next.finish_edit(guidance, EDITED.into()),
+            "{EDIT_LEFT_BEHIND}"
+        );
+        assert_eq!(polled(&next_receiver), [EDITED]);
+        assert_eq!(
+            next_receiver.take_replacement().map(|(id, _)| id),
+            Some(replacement.id)
+        );
+    }
+
+    #[test]
+    fn a_carried_replacement_waits_as_guidance_behind_the_next_queues_own() {
+        let (earlier, _earlier_receiver) = steering_queue();
+        let (next, _next_receiver) = steering_queue();
+        let older = earlier.replace(input(FIRST_REPLACEMENT));
+        let newer = next.replace(input(SECOND_REPLACEMENT));
+
+        earlier.carry_into(&next);
+
+        assert_eq!(
+            carried(&next),
+            [
+                (older.id, PromptAdmission::Steer, false, false),
+                (newer.id, PromptAdmission::Interrupt, false, false),
+            ],
+            "{TWO_REPLACEMENTS}"
+        );
+    }
+
+    #[test_case(true; "replacement")]
+    #[test_case(false; "guidance")]
+    fn a_carried_replacement_stops_the_turn_the_next_queue_runs(replacement: bool) {
+        let (earlier, _earlier_receiver) = steering_queue();
+        let (next, next_receiver) = steering_queue();
+        earlier.send(GuidanceOrigin::User, input(GUIDANCE), replacement);
+        let turn = armed(&next_receiver);
+
+        earlier.carry_into(&next);
+
+        assert_eq!(turn.is_cancelled(), replacement);
+    }
+
+    #[test_case(QueueDelivery::TogetherNextTurn, QueueDelivery::Separate; "carried_together")]
+    #[test_case(QueueDelivery::Separate, QueueDelivery::TogetherNextTurn; "next_together")]
+    #[test_case(QueueDelivery::Separate, QueueDelivery::Separate; "both_separate")]
+    fn carrying_keeps_delivering_together(
+        earlier_delivery: QueueDelivery,
+        next_delivery: QueueDelivery,
+    ) {
+        let (earlier, _earlier_receiver) = steering_queue();
+        let (next, _next_receiver) = steering_queue();
+        earlier.push(input(GUIDANCE));
+        earlier.set_delivery(earlier_delivery);
+        next.set_delivery(next_delivery);
+
+        earlier.carry_into(&next);
+
+        let together = [earlier_delivery, next_delivery].contains(&QueueDelivery::TogetherNextTurn);
+        assert_eq!(next.delivery() == QueueDelivery::TogetherNextTurn, together);
+        assert_eq!(earlier.delivery(), QueueDelivery::Separate);
     }
 
     const WAKE_ALLOCATED: &str = "a queue revision nobody watches must not allocate a wake";

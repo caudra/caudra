@@ -1,7 +1,9 @@
-import { Fragment, useContext } from "react"
+import { Fragment, useContext, useState } from "react"
 
 import { closeBrowserPage } from "@/browser/discovery"
-import { closeTargets, worktreeKey, type CenterLayout, type CenterTab, type CloseScope, type TabId } from "@/center/model"
+import { closeTargets, untitledTitle, worktreeKey, type CenterLayout, type CenterTab, type CloseScope, type TabId } from "@/center/model"
+import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { nodeOf, type NodeId } from "@/lib/node"
 import { JumpLink } from "@/projects/jump"
 import { StoreContext, useApp } from "@/store"
@@ -9,10 +11,12 @@ import { terminalLabel } from "@/terminal/api"
 import { WorkbenchDialog } from "@/workbench/dialogs"
 import { hostedWorkbench } from "@/workbench/editors"
 import { dirty, type Document } from "@/workbench/model"
+import type { UntitledDrafts } from "@/workbench/untitled"
 
-export const CLOSE_WITHOUT_SAVING = "Close without saving?"
-export const CLOSE_WITHOUT_SAVING_ACTION = "Close without saving"
 export const CLOSE_TABS_ACTION = "Close tabs"
+export const SAVE = "Save"
+export const DONT_SAVE = "Don't save"
+export const CHANGES_LOST = "Your changes are lost if you don't save them."
 const TERMINAL = "Terminal"
 
 function fileDocument(tab: CenterTab): Document | undefined {
@@ -21,8 +25,9 @@ function fileDocument(tab: CenterTab): Document | undefined {
   return documents && Object.hasOwn(documents, tab.path) ? documents[tab.path] : undefined
 }
 
-/** Whether `tab` holds a file with edits it has not saved. */
-export function unsaved(tab: CenterTab): boolean {
+/** Whether `tab` holds a file with edits it has not saved, or an untitled file with text. */
+export function unsaved(tab: CenterTab, untitled: UntitledDrafts): boolean {
+  if (tab.kind === "untitled") return untitled.text(tab.nonce) !== ""
   const document = fileDocument(tab)
   return document !== undefined && dirty(document)
 }
@@ -33,8 +38,8 @@ export function closeWaits(tab: CenterTab): boolean {
 }
 
 /** The tabs a bulk close from `id` closes: `saved` leaves files with unsaved edits. */
-export function bulkTargets(layout: CenterLayout, id: TabId, scope: CloseScope): TabId[] {
-  return closeTargets(layout, id, scope, (target) => layout.tabs[target] !== undefined && unsaved(layout.tabs[target]))
+export function bulkTargets({ center, untitled }: { center: CenterLayout; untitled: UntitledDrafts }, id: TabId, scope: CloseScope): TabId[] {
+  return closeTargets(center, id, scope, (target) => center.tabs[target] !== undefined && unsaved(center.tabs[target], untitled))
 }
 
 export function plural(count: number, noun: string): string {
@@ -44,6 +49,7 @@ export function plural(count: number, noun: string): string {
 function useCloseNow(): (id: TabId, tab: CenterTab) => void {
   const closeTerminal = useApp((state) => state.closeTerminal)
   const drop = useApp((state) => state.dropCenterTab)
+  const untitled = useApp((state) => state.untitled)
   return (id, tab) => {
     switch (tab.kind) {
       case "terminal":
@@ -54,7 +60,7 @@ function useCloseNow(): (id: TabId, tab: CenterTab) => void {
         break
       case "file":
       case "merge":
-        if (unsaved(tab)) hostedWorkbench(worktreeKey(tab))?.workbench.close(tab.path)
+        if (unsaved(tab, untitled)) hostedWorkbench(worktreeKey(tab))?.workbench.close(tab.path)
         break
     }
     drop(id)
@@ -68,12 +74,12 @@ export function useCloseTabs(): (ids: TabId[]) => void {
   const store = useContext(StoreContext)!
   const closeNow = useCloseNow()
   return (ids) => {
-    const { center, setClosingTabs } = store.getState()
+    const { center, untitled, setClosingTabs } = store.getState()
     const targets = ids.flatMap((id) => {
       const tab = center.tabs[id]
       return tab === undefined || closeWaits(tab) ? [] : [{ id, tab }]
     })
-    const asks = targets.some(({ tab }) => unsaved(tab) || (targets.length > 1 && tab.kind === "terminal"))
+    const asks = targets.some(({ tab }) => unsaved(tab, untitled) || (targets.length > 1 && tab.kind === "terminal"))
     if (asks) setClosingTabs(targets.map(({ id }) => id))
     else for (const { id, tab } of targets) closeNow(id, tab)
   }
@@ -83,18 +89,20 @@ export function useCloseTabs(): (ids: TabId[]) => void {
 export function CloseTabsDialog() {
   const ids = useApp((state) => state.closingTabs)
   const tabs = useApp((state) => state.center.tabs)
+  const untitled = useApp((state) => state.untitled)
   const listedTerminals = useApp((state) => state.terminals)
   const setClosingTabs = useApp((state) => state.setClosingTabs)
   const closeNow = useCloseNow()
   if (ids === null) return null
   const open = ids.flatMap((id) => (tabs[id] === undefined ? [] : [{ id, tab: tabs[id] }]))
-  const files = open.flatMap(({ id, tab }) => ((tab.kind === "file" || tab.kind === "merge") && unsaved(tab) ? [{ id, tab, name: tab.path }] : []))
+  if (open.length === 1) return <SaveChangesDialog key={open[0]!.id} id={open[0]!.id} tab={open[0]!.tab} />
+  const files = open.flatMap(({ id, tab }) => ((tab.kind === "file" || tab.kind === "merge") && unsaved(tab, untitled) ? [{ id, tab, name: tab.path }] : []))
+  const drafts = open.flatMap(({ tab }) => (tab.kind === "untitled" && unsaved(tab, untitled) ? [untitledTitle(tab)] : []))
   const terminals = open.flatMap(({ id, tab }) => {
     if (tab.kind !== "terminal") return []
     const listed = listedTerminals.find((terminal) => terminal.id === tab.id && nodeOf(terminal) === tab.node)
     return [{ id, tab, name: listed === undefined ? TERMINAL : terminalLabel(listed) }]
   })
-  const one = open.length === 1
   const links = (named: { id: TabId; tab: CenterTab & { node: NodeId }; name: string }[]) =>
     named.map(({ id, tab, name }, index) => (
       <Fragment key={id}>
@@ -104,10 +112,17 @@ export function CloseTabsDialog() {
         </JumpLink>
       </Fragment>
     ))
+  const edited = files.length + drafts.length > 0
   const description = (
     <>
-      {files.length > 0 && <>Unsaved edits to {links(files)} will be lost.</>}
-      {files.length > 0 && terminals.length > 0 && " "}
+      {edited && (
+        <>
+          Unsaved edits to {links(files)}
+          {files.length > 0 && drafts.length > 0 && ", "}
+          {drafts.join(", ")} will be lost.
+        </>
+      )}
+      {edited && terminals.length > 0 && " "}
       {terminals.length > 0 && (
         <>
           {plural(terminals.length, "terminal")} ({links(terminals)}) and the programs in {terminals.length === 1 ? "it" : "them"} will end.
@@ -118,9 +133,9 @@ export function CloseTabsDialog() {
   return (
     <WorkbenchDialog
       action={{
-        title: one ? CLOSE_WITHOUT_SAVING : `Close ${plural(open.length, "tab")}?`,
+        title: `Close ${plural(open.length, "tab")}?`,
         description,
-        action: one ? CLOSE_WITHOUT_SAVING_ACTION : CLOSE_TABS_ACTION,
+        action: CLOSE_TABS_ACTION,
         destructive: true,
         run: async () => {
           for (const { id, tab } of open) closeNow(id, tab)
@@ -128,5 +143,62 @@ export function CloseTabsDialog() {
       }}
       close={() => setClosingTabs(null)}
     />
+  )
+}
+
+/** Asks whether to save the one file a close would lose edits to. Saving an
+ * untitled file asks where first, and a file that fails to save stays open
+ * on its error. */
+function SaveChangesDialog({ id, tab }: { id: TabId; tab: CenterTab }) {
+  const setClosingTabs = useApp((state) => state.setClosingTabs)
+  const setSavingAs = useApp((state) => state.setSavingAs)
+  const focus = useApp((state) => state.focusCenterTab)
+  const closeNow = useCloseNow()
+  const [busy, setBusy] = useState(false)
+  const name = tab.kind === "untitled" ? untitledTitle(tab) : tab.kind === "file" || tab.kind === "merge" ? tab.path : ""
+  const dismiss = () => setClosingTabs(null)
+  const save = async () => {
+    if (tab.kind === "untitled") {
+      dismiss()
+      setSavingAs({ id, close: true })
+      return
+    }
+    if (tab.kind !== "file" && tab.kind !== "merge") return
+    setBusy(true)
+    const saved = await hostedWorkbench(worktreeKey(tab))?.workbench.save(tab.path)
+    setBusy(false)
+    dismiss()
+    if (saved) closeNow(id, tab)
+    else focus(id)
+  }
+  return (
+    <Dialog open onOpenChange={(open) => !open && !busy && dismiss()}>
+      <DialogContent className="workbench" showCloseButton={!busy}>
+        <DialogHeader>
+          <DialogTitle className="break-words">{`Save changes to ${name}?`}</DialogTitle>
+          <DialogDescription>{CHANGES_LOST}</DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button className="min-h-11" variant="outline" type="button" disabled={busy} onClick={dismiss}>
+            Cancel
+          </Button>
+          <Button
+            className="min-h-11"
+            variant="destructive"
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              dismiss()
+              closeNow(id, tab)
+            }}
+          >
+            {DONT_SAVE}
+          </Button>
+          <Button autoFocus className="min-h-11" type="button" disabled={busy} onClick={() => void save()}>
+            {busy ? "Saving…" : SAVE}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }

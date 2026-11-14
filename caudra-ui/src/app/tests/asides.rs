@@ -185,7 +185,7 @@ fn unready_btw_prompt(app: &mut App) {
 #[test_case(false; "main_while_task_focused")]
 #[test_case(true; "task_while_main_focused")]
 fn aside_control_targets_the_conversation_without_changing_focus(task: bool) {
-    let mut app = focused_task_btw_app();
+    let (mut app, _steer_rx) = focused_task_btw_app();
     let _live = task_btw_source(&mut app, TaskSource::Live, true);
     app.active_chat = usize::from(!task);
     app.sync_subagent_input_target();
@@ -361,7 +361,7 @@ fn f2_before_the_prompt_is_captured_flashes_instead_of_opening() {
 #[test_case(TaskSource::Live ; "open_task")]
 #[test_case(TaskSource::Finished ; "finished_task")]
 fn f2_in_a_task_chat_asks_about_that_task(source: TaskSource) {
-    let mut app = focused_task_btw_app();
+    let (mut app, _steer_rx) = focused_task_btw_app();
     let _live = task_btw_source(&mut app, source, true);
 
     press_ask_btw(&mut app);
@@ -505,7 +505,7 @@ fn a_btw_question_that_cannot_catch_up_stays_in_the_composer() {
 /// still kept, and reopens once the conversation is back.
 #[test]
 fn a_kept_btw_thread_outlives_an_unreadable_conversation() {
-    let mut app = focused_task_btw_app();
+    let (mut app, _steer_rx) = focused_task_btw_app();
     let live = task_btw_source(&mut app, TaskSource::Live, true);
     ask_aside(&mut app, &format!("/btw {BTW_QUESTION}"));
     app.update(Msg::Key(key(KeyCode::Esc)));
@@ -967,7 +967,7 @@ fn the_btw_header_follows_the_thread_from_fork_to_moved_on() {
 
 #[test]
 fn a_task_btw_header_names_the_task() {
-    let mut app = focused_task_btw_app();
+    let (mut app, _steer_rx) = focused_task_btw_app();
     let _live = task_btw_source(&mut app, TaskSource::Live, true);
 
     ask_aside(&mut app, &format!("/btw {BTW_QUESTION}"));
@@ -987,7 +987,7 @@ fn a_task_btw_header_names_the_task() {
 
 #[test]
 fn a_btw_asked_in_another_chat_stops_the_closed_one() {
-    let mut app = focused_task_btw_app();
+    let (mut app, _steer_rx) = focused_task_btw_app();
     let _live = task_btw_source(&mut app, TaskSource::Live, true);
     ask_aside(&mut app, &format!("/btw {BTW_QUESTION}"));
     app.update(Msg::Key(key(KeyCode::Esc)));
@@ -1016,7 +1016,7 @@ fn a_btw_asked_in_another_chat_stops_the_closed_one() {
 #[test_case(TaskSource::Finished, true ; "finished_task_reads_the_kept_transcript")]
 #[test_case(TaskSource::Finished, false ; "restored_task_borrows_mains_prefix")]
 fn btw_in_a_task_chat_reads_that_tasks_conversation(source: TaskSource, prefixed: bool) {
-    let mut app = focused_task_btw_app();
+    let (mut app, _steer_rx) = focused_task_btw_app();
     let _live = task_btw_source(&mut app, source, prefixed);
     let main_key = CacheKey::session(&SessionRef::from(app.state.session.id));
     let task_key = CacheKey::task(None, TASK_ID);
@@ -1047,7 +1047,7 @@ fn btw_in_a_task_chat_reads_that_tasks_conversation(source: TaskSource, prefixed
 
 #[test]
 fn btw_over_a_task_with_no_transcript_flashes_instead_of_asking() {
-    let mut app = focused_task_btw_app();
+    let (mut app, _steer_rx) = focused_task_btw_app();
     let _live = task_btw_source(&mut app, TaskSource::Missing, true);
 
     ask_aside(&mut app, &format!("/btw {BTW_QUESTION}"));
@@ -1062,7 +1062,7 @@ fn btw_over_a_task_with_no_transcript_flashes_instead_of_asking() {
 
 #[test]
 fn catchup_in_a_task_chat_summarizes_that_task() {
-    let mut app = focused_task_btw_app();
+    let (mut app, _steer_rx) = focused_task_btw_app();
     let _live = task_btw_source(&mut app, TaskSource::Live, false);
 
     ask_aside(&mut app, "/catchup");

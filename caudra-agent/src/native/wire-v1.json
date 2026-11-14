@@ -59,6 +59,7 @@
     {"sequence": 42, "epoch": 3, "optional": false, "envelope": {"event": {"type": "account_exhausted", "body": {"provider": "anthropic", "account": "work", "mode": "pinned", "alternatives": []}}, "subagent": null, "run_id": 7, "workflow": null, "task": null}},
     {"sequence": 42, "epoch": 3, "optional": false, "envelope": {"event": {"type": "settings_changed", "body": {"model": "claude-opus", "thinking": null}}, "subagent": null, "run_id": 7, "workflow": null, "task": null}},
     {"sequence": 42, "epoch": 3, "optional": false, "envelope": {"event": {"type": "session_state", "body": {"Title": {"title": "hello"}}}, "subagent": null, "run_id": 7, "workflow": null, "task": null}},
+    {"sequence": 42, "epoch": 3, "optional": false, "envelope": {"event": {"type": "session_state", "body": {"Wakes": {"suppressed": true, "reason": "run_error"}}}, "subagent": null, "run_id": 7, "workflow": null, "task": null}},
     {"sequence": 42, "epoch": 3, "optional": false, "envelope": {"event": {"type": "automation", "body": {"kind": "save_session"}}, "subagent": null, "run_id": 7, "workflow": null, "task": null}},
     {"sequence": 42, "epoch": 3, "optional": false, "envelope": {"event": {"type": "model_rerouted", "body": {"from": "claude-opus", "to": "claude-opus", "reason": {"reason": "home"}, "cached_tokens": 3}}, "subagent": null, "run_id": 7, "workflow": null, "task": null}},
     {"sequence": 42, "epoch": 3, "optional": false, "envelope": {"event": {"type": "error", "body": {"message": "hello"}}, "subagent": null, "run_id": 7, "workflow": null, "task": null}},

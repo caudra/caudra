@@ -3,6 +3,7 @@ use super::remote_tasks::Following;
 use super::{AUTH_REQUEST, pending_answer};
 use std::cell::RefCell;
 use std::fs::{self, Permissions};
+use std::io;
 use std::iter;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -54,7 +55,7 @@ use caudra_storage::sessions::{
     StoredQueuedPrompt, StoredTokenUsage,
 };
 use caudra_storage::usage_ledger::LedgerPurpose;
-use caudra_storage::{StateDir, now_epoch};
+use caudra_storage::{StateDir, StorageError, now_epoch};
 use caudra_workflow::{LaunchRequest, RunStatus, WorkflowEvent, WorkflowRequest, WorkflowResponse};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use serde_json::{Value, json};
@@ -336,12 +337,25 @@ impl Fixture {
 
     /// `app`'s parent turn launched the background child and ended, the child still running.
     async fn launched(
-        mut app: Box<App>,
+        app: Box<App>,
         handles: AgentHandles,
         history: Option<SubagentHistoryStore>,
         received: flume::Receiver<Request>,
         tab: Tab,
     ) -> Self {
+        Self::launched_with(app, handles, history, received, tab, || {}).await
+    }
+
+    /// [`Self::launched`], running `before_final` just before the parent's final answer.
+    async fn launched_with(
+        mut app: Box<App>,
+        handles: AgentHandles,
+        history: Option<SubagentHistoryStore>,
+        received: flume::Receiver<Request>,
+        tab: Tab,
+        before_final: impl FnOnce(),
+    ) -> Self {
+        let mut before_final = Some(before_final);
         let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
             text: PARENT.into(),
             images: Vec::new(),
@@ -389,6 +403,7 @@ impl Fixture {
             }) {
                 child = Some(request);
             } else {
+                before_final.take().into_iter().for_each(|hook| hook());
                 request.reply.send(final_response()).unwrap();
             }
         }
@@ -451,7 +466,7 @@ impl Fixture {
         })
         .await;
         let _ = self.app.reconcile_tasks();
-        assert!(!self.app.subagent_steers.contains_key(&task.task_id));
+        assert!(!self.app.task_guidance_holds(&task.task_id));
         background.resident_status(&task.task_id).unwrap()
     }
 
@@ -4810,7 +4825,8 @@ fn settling_background_task_preserves_submission_without_launching() {
         let task = fixture.runtime_tasks().list()[0].clone();
         fixture.app.focus_task(&task.task_id).unwrap();
         fixture.app.sync_subagent_input_target();
-        fixture.app.preserve_unconsumed_steers(&task.task_id);
+        // The registry lets go of a settling task while its card still reads active.
+        fixture.app.task_guidance = None;
         fixture.app.subagent_input_box.set_input(RETRY_TASK.into());
         assert!(
             fixture
@@ -4847,6 +4863,47 @@ fn settling_background_task_preserves_submission_without_launching() {
             let guided = fixture.requests.recv_async().await.unwrap();
             assert!(mentions(&guided, RETRY_TASK));
             drop(guided);
+        }
+        fixture.close().await;
+    }));
+}
+
+/// A tab running its own session takes back what its user sent a task that ended without
+/// reading it. A host running the session for a joined tab hands it back to the agent instead.
+#[test]
+fn a_tab_runtime_withdraws_into_unsent() {
+    smol::block_on(bounded(async {
+        let mut fixture = Fixture::after_final().await;
+        let task = fixture.runtime_tasks().list()[0].clone();
+        fixture.app.focus_task(&task.task_id).unwrap();
+        fixture.app.sync_subagent_input_target();
+        fixture.app.subagent_input_box.set_input(RETRY_TASK.into());
+        fixture.app.update(Msg::Key(super::key(KeyCode::Enter)));
+        if !fixture.app.runtime_in_process {
+            fixture.app.flush_task_continuation().await;
+        }
+
+        fixture.fail_child().await;
+
+        if let Some(changes) = fixture.handles.task_guidance_changes().cloned() {
+            while !fixture
+                .app
+                .unsent_subagent_steers
+                .contains_key(&task.task_id)
+            {
+                let change = changes.recv_async().await.unwrap();
+                fixture.app.hear_task_guidance(change);
+            }
+            let unsent = &fixture.app.unsent_subagent_steers[&task.task_id];
+            assert_eq!(
+                unsent
+                    .iter()
+                    .map(|steer| steer.text.as_str())
+                    .collect::<Vec<_>>(),
+                [RETRY_TASK]
+            );
+        } else {
+            assert!(fixture.app.unsent_subagent_steers.is_empty());
         }
         fixture.close().await;
     }));
@@ -5902,6 +5959,32 @@ fn shell_jobs_route_after_receipt_without_creating_chats(child: bool, batch: boo
         ));
         fixture.close().await;
         assert!(!runtime.status(&card.task_id).unwrap().active());
+    }));
+}
+
+const SAVE_FAILURE_HELD_WAKES: &str =
+    "a save that failed after a clean run must not keep a task's result from waking the tab";
+
+/// The parent's run ends cleanly and its save fails, as a locked database fails it. The child
+/// it left running then finishes, and its result wakes the tab without a prompt.
+#[test]
+fn a_task_that_finishes_after_a_failed_save_wakes_the_tab() {
+    const DATABASE_LOCKED: &str = "database is locked";
+    smol::block_on(bounded(async {
+        let (app, handles, history, requests, tab) = live_app(true);
+        let writer = SessionWriter::shared(&app.storage);
+        let mut fixture = Fixture::launched_with(app, handles, history, requests, tab, || {
+            writer.fail_next_save_sync(StorageError::Io(io::Error::other(DATABASE_LOCKED)).into());
+        })
+        .await;
+        assert!(!fixture.app.wakes_held(), "{SAVE_FAILURE_HELD_WAKES}");
+        let background = fixture.runtime_tasks();
+        fixture.child.reply.send(final_response()).unwrap();
+        background.notified().await;
+        deliver_background(&mut fixture.app, &fixture.handles, &background);
+        let woken = fixture.requests.recv_async().await.unwrap();
+        fixture.respond(woken).await;
+        fixture.close().await;
     }));
 }
 

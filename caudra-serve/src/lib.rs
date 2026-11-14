@@ -7,6 +7,7 @@ mod assets;
 mod auth;
 mod browser;
 mod client;
+mod detect_language;
 mod devices;
 mod docs;
 mod events;
