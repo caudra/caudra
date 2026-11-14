@@ -871,6 +871,7 @@ fn a_remote_prompt_runs_the_turn_a_tab_prompt_runs() {
                 },
                 admission: PromptAdmission::Queue,
                 plan_choice: None,
+                displayed: false,
             },
         );
         let turns = prompted.is_ok().then(|| {

@@ -13,7 +13,8 @@ use caudra_agent::autopilot::{
 };
 use caudra_agent::permissions::AutopilotNote;
 use caudra_agent::session::control::{
-    AutopilotRequest, ClientImplement, SessionCommand, UnsupportedControl,
+    AutopilotReceipt, AutopilotRequest, ClientImplement, GoalAdmission, SessionCommand,
+    UnsupportedControl,
 };
 use caudra_agent::session::persist::AutopilotWrite;
 use caudra_agent::session::scheduler::{AutomaticInput, SessionFacts, Verdict};
@@ -36,6 +37,7 @@ use ratatui::layout::Rect;
 use tracing::warn;
 
 use super::goal::LogPlace;
+use super::queue::refusal_text;
 use super::tasks::MAIN_TASK_ID;
 use super::{
     App, CONFIRMATION_DURATION, FLASH_CANCEL, IMPLEMENT_CAPTURE_FAILED, Notification, Status,
@@ -291,6 +293,14 @@ impl App {
                 self.engage_autopilot_alone();
                 Vec::new()
             }
+            AutopilotCommand::Goal(condition)
+                if !self.runtime_in_process
+                    && self.forward_autopilot(AutopilotRequest::Engage {
+                        goal: Some(condition.into()),
+                    }) =>
+            {
+                Vec::new()
+            }
             AutopilotCommand::Goal(condition) => {
                 let actions = self.submit_goal(condition);
                 let owns_goal = self.state.goal.active_condition().as_deref() == Some(condition);
@@ -338,10 +348,13 @@ impl App {
         }
         self.ask_runtime_then(
             |reply| SessionCommand::Autopilot { request, reply },
-            |app, answered| {
-                if let Err(error) = answered {
-                    app.flash(error.to_string());
-                }
+            |app, answered| match answered {
+                Ok(AutopilotReceipt {
+                    goal: Some(GoalAdmission::Refused(refusal)),
+                    ..
+                }) => app.flash(refusal_text(refusal)),
+                Ok(_) => {}
+                Err(error) => app.flash(error.to_string()),
             },
         );
         true
@@ -933,9 +946,10 @@ impl App {
     /// stop, input queued meanwhile, or a plan the user already took leaves the plan to the
     /// user, which the session hears too.
     /// A tab with no handoff leaves the plan to the session's host, whose own controllers
-    /// decide it.
+    /// decide it, and shows the plan once the host's implement run starts.
     pub(super) fn implement_for_autopilot(&mut self, chosen_by: u64, seq: u32) {
         let Some(handoff) = self.implement_handoff.clone() else {
+            self.host_implements = self.state.plan.is_ready();
             return;
         };
         let opening = self.autopilot_implement_opening(seq);

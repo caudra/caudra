@@ -784,6 +784,7 @@ impl TestServer {
             shares_mcp: false,
             tab: false,
             published: false,
+            private: false,
             stop_fence: None,
             current_mode: LiveMode::default(),
             told_mode: MODE_BUILD,

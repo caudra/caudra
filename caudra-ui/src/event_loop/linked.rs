@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use caudra_acp::{NewSession, NewSessionError, Publication, Publisher, TabChannel, TabOpen};
 use caudra_agent::StoredSession;
-use caudra_agent::session::control::ForkedSession;
+use caudra_agent::session::control::{ControlError, ControlReply, ForkedSession, SessionCommand};
 use caudra_providers::Model;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::SessionLease;
 use flume::{Receiver, Sender, TryRecvError};
+use futures_lite::future::Boxed;
 
 use super::host_lua::AdoptedFork;
 use super::{EventLoop, OpenThen, SessionRuntime, SpawnCtx, install_fork_draft};
@@ -219,15 +220,33 @@ impl SessionRuntime {
         }
         let id = self.id();
         self.link.privacy_pending = Some(id);
-        let lease = Arc::clone(&self.lease);
         let sender = linked.sender.clone();
+        let setting: Boxed<Result<(), String>> = match self.handles.host_privacy() {
+            Some(host) => {
+                let (reply, answer) = ControlReply::channel();
+                let asked = host.request(SessionCommand::SetPrivate { private, reply }.into());
+                Box::pin(async move {
+                    let answered = match asked {
+                        Ok(()) => answer
+                            .recv_async()
+                            .await
+                            .unwrap_or(Err(ControlError::Closed)),
+                        Err(error) => Err(error),
+                    };
+                    answered.map_err(|error| error.to_string())
+                })
+            }
+            None => {
+                let lease = Arc::clone(&self.lease);
+                Box::pin(smol::unblock(move || {
+                    lease
+                        .set_private(private)
+                        .map_err(|error| error.to_string())
+                }))
+            }
+        };
         smol::spawn(async move {
-            let result = smol::unblock(move || {
-                lease
-                    .set_private(private)
-                    .map_err(|error| error.to_string())
-            })
-            .await;
+            let result = setting.await;
             let _ = sender.send(TabRequest::PrivacyResult(id, private, result));
         })
         .detach();
@@ -271,9 +290,15 @@ impl SessionRuntime {
     }
 
     /// Shows the tab's session to the host's clients, and tells `answer`, once it did, which
-    /// session the tab runs.
+    /// session the tab runs. A tab joined to a session its host serves shows it already.
     fn publish(&mut self, linked: &LinkedTabs, answer: Option<TabAnswer>) {
         let id = self.id();
+        if self.handles.host_privacy().is_some() {
+            if let Some(answer) = answer {
+                let _ = answer.send(Ok(id));
+            }
+            return;
+        }
         let publishing = linked.publisher.publish(id, self.app.agent_mode());
         let (sender, receiver) = flume::bounded(1);
         self.link.registration = Some(Registration::pending(id, receiver));
@@ -290,8 +315,11 @@ impl SessionRuntime {
     }
 
     pub(super) fn sync_link(&mut self, linked: Option<&LinkedTabs>) {
-        let Some(linked) = linked.filter(|_| !self.lease.is_private() && self.remote.is_none())
-        else {
+        let Some(linked) = linked.filter(|_| {
+            !self.lease.is_private()
+                && self.remote.is_none()
+                && self.handles.host_privacy().is_none()
+        }) else {
             self.link.registration = None;
             return;
         };
@@ -582,6 +610,7 @@ pub(super) mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use caudra_acp::native::CHANGE_PRIVACY;
     use caudra_acp::{AcpHost, NewSession, PublishError, TabChannel, TabOpen};
     use caudra_agent::AgentMode;
     use caudra_agent::session::control::{SessionCommand, Transition};
@@ -685,6 +714,18 @@ pub(super) mod tests {
         let mut served = None;
         let (runtime, ctx) = idle_runtime_configured(|ctx| served = Some(Served::on(ctx)));
         (runtime, ctx, served.unwrap())
+    }
+
+    /// The sessions `host` shows its clients, in a fixed order.
+    pub(in crate::event_loop) async fn served_ids(host: &AcpHost) -> Vec<CaudraId> {
+        let mut ids: Vec<_> = host
+            .sessions()
+            .await
+            .into_iter()
+            .map(|open| open.id)
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// Waits, at most [`DEADLINE`], for `waited`.
@@ -792,8 +833,13 @@ pub(super) mod tests {
     }
 
     /// Waits for the tab's publication, which `sync_link` already holds when the
-    /// host answered before it settled.
+    /// host answered before it settled. A tab joined to a session its host serves holds none:
+    /// the host served the session before the tab joined it.
     pub(in crate::event_loop) async fn published(runtime: &mut SessionRuntime) {
+        if runtime.handles.host_privacy().is_some() {
+            assert!(runtime.link.registration.is_none());
+            return;
+        }
         let registration = runtime.link.registration.as_mut().unwrap();
         if let Some(pending) = registration.pending.take() {
             registration.guard = Some(within(pending.recv_async()).await.unwrap());
@@ -849,8 +895,12 @@ pub(super) mod tests {
             runtime.sync_link(Some(&served.linked));
             published(&mut runtime).await;
             assert_eq!(served.host.sessions().await.len(), 1);
-            runtime.lease.set_private(private).unwrap();
-            runtime.sync_link(private.then_some(&served.linked));
+            if private {
+                runtime.request_link_private(true, &served.linked).unwrap();
+                privacy_result(&mut runtime, &served.linked).await.unwrap();
+            } else {
+                runtime.sync_link(None);
+            }
             assert!(served.host.sessions().await.is_empty());
             assert!(SessionLease::acquire(&ctx.storage, runtime.id()).is_err());
             served.shut_down().await;
@@ -952,6 +1002,7 @@ pub(super) mod tests {
     ) {
         smol::block_on(Box::pin(async {
             let (parent, ctx, served) = served_runtime();
+            let mut hosted = served_ids(&served.host).await;
             ctx.permissions.set_session_mode(Some(local));
             let new = new_session(&ctx, cap);
             let id = new.session.id();
@@ -970,7 +1021,9 @@ pub(super) mod tests {
             assert_eq!(child.id(), id);
             assert_eq!(opened, id);
             assert!(SessionLease::acquire(&ctx.storage, id).is_err());
-            assert_eq!(served.host.sessions().await[0].id, id);
+            hosted.push(id);
+            hosted.sort_unstable();
+            assert_eq!(served_ids(&served.host).await, hosted);
             child.link.registration = None;
             served.shut_down().await;
             parent.handles.cancel();
@@ -1141,6 +1194,7 @@ pub(super) mod tests {
     fn a_busy_lease_catalog_at_startup_keeps_a_private_tab_open_and_unserved() {
         smol::block_on(Box::pin(async {
             let (parent, ctx, served) = served_runtime();
+            let hosted = served_ids(&served.host).await;
             let current = &parent.app.state.session;
             let session = AppSession::new(&current.model, &current.cwd);
             // Kept here so a failed spawn cannot release the lease while
@@ -1165,7 +1219,7 @@ pub(super) mod tests {
             restored.sync_link(Some(&served.linked));
 
             assert!(restored.link.registration.is_none());
-            assert!(served.host.sessions().await.is_empty());
+            assert_eq!(served_ids(&served.host).await, hosted);
             assert!(
                 private_sessions(&ctx.storage)
                     .unwrap()
@@ -1205,6 +1259,46 @@ pub(super) mod tests {
             });
             runtime.sync_link(Some(&served.linked));
             assert!(runtime.link.registration.is_none());
+            served.shut_down().await;
+            runtime.handles.cancel();
+        });
+    }
+
+    /// A tab joined to the session its host serves, over a link whose policy keeps it from
+    /// running shell commands, cannot hide the session: it hears why, and the session stays
+    /// shared and public.
+    #[cfg(unix)]
+    #[test]
+    fn a_capped_link_keeps_a_joined_tabs_session_shared() {
+        smol::block_on(async {
+            let mut served = None;
+            let (mut runtime, ctx) = idle_runtime_configured(|ctx| {
+                let on = Served::on(ctx);
+                ctx.opener = test_host::joined_opener_on(
+                    &on.host,
+                    Some(test_host::capped(PermissionMode::Ask)),
+                );
+                served = Some(on);
+            });
+            let served = served.unwrap();
+            runtime.sync_link(Some(&served.linked));
+            published(&mut runtime).await;
+
+            runtime.request_link_private(true, &served.linked).unwrap();
+            let refused = privacy_result(&mut runtime, &served.linked).await;
+
+            assert!(refused.unwrap_err().starts_with(CHANGE_PRIVACY));
+            assert!(!runtime.lease.is_private());
+            assert!(
+                !private_sessions(&ctx.storage)
+                    .unwrap()
+                    .contains(&runtime.id())
+            );
+            let hosted = served.host.sessions().await;
+            assert!(
+                hosted.iter().any(|open| open.id == runtime.id()),
+                "{hosted:?}"
+            );
             served.shut_down().await;
             runtime.handles.cancel();
         });
@@ -1465,6 +1559,7 @@ pub(super) mod tests {
 
                 for runtime in [&mut private, &mut shared] {
                     runtime.app.start_btw(QUESTION.into());
+                    runtime.app.land_answers().await;
                     assert!(runtime.app.btw.is_running());
                 }
                 let started = client.until(|frame| frame["method"] == BTW_STARTED).await;
@@ -1510,6 +1605,7 @@ pub(super) mod tests {
                 runtime.request_link_private(true, &served.linked).unwrap();
                 privacy_result(&mut runtime, &served.linked).await.unwrap();
                 runtime.app.start_btw(QUESTION.into());
+                runtime.app.land_answers().await;
                 assert!(runtime.app.btw.is_running());
                 runtime
                     .app

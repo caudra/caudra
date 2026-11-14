@@ -147,6 +147,23 @@ impl AttachedSession {
         }
     }
 
+    /// A tab's session the host runs in `slot`, which the tab reaches across `channel`: closing
+    /// lets go of the channel, then closes the slot as told.
+    #[cfg(debug_assertions)]
+    pub fn across(channel: Self, slot: Self) -> Self {
+        let stopped = slot.stopped.clone();
+        let close = move |release| -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            Box::pin(async move {
+                channel.close().await;
+                slot.stop(release).await;
+            })
+        };
+        Self {
+            close: Some(Box::new(close)),
+            stopped,
+        }
+    }
+
     /// What tells when the session's runtime has stopped, which may be long after
     /// [`Self::close`] ended.
     pub fn fence(&self) -> StopFence {
@@ -409,11 +426,14 @@ impl Owner {
     }
 
     /// Stops the session, then ends every subscription to it, so a client still joined, whose
-    /// reads keep the session's publisher, hears it ended.
+    /// reads keep the session's publisher, hears it ended. The queue is fenced before the
+    /// cancel, so a prompt waiting behind the turn the cancel ends stays queued for the
+    /// session's next open rather than starting as it closes.
     pub(crate) async fn stop(self) -> (Arc<SessionLease>, Option<Box<dyn AcpRuntimeGuard>>) {
         let Self {
             handle, run, guard, ..
         } = self;
+        handle.queue.fence_for_stop();
         let _ = handle.cancel_tx.try_send(());
         let session_lease = Arc::clone(&handle.session_lease);
         let events = handle.events.clone();
@@ -508,6 +528,10 @@ impl Owner {
 
     pub(crate) fn storage(&self) -> &StateDir {
         &self.handle.state_dir
+    }
+
+    pub(crate) fn lease(&self) -> Arc<SessionLease> {
+        Arc::clone(&self.handle.session_lease)
     }
 
     pub(crate) fn permissions(&self) -> &Arc<PermissionManager> {

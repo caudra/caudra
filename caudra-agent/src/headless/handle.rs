@@ -57,6 +57,7 @@ use crate::context::ContextStore;
 use crate::learning::LearnerHandle;
 use crate::native::TabReportChannels;
 use crate::permissions::{PERMISSION_NOT_SAVED, PermissionAnswer, PermissionManager};
+use crate::prompt::profile::SystemPromptProfile;
 use crate::restart::{HeldNotice, RestoredInterruption};
 #[cfg(debug_assertions)]
 use crate::session::BtwPrompt;
@@ -74,8 +75,8 @@ use crate::session::control::{
     QueuedMessage, RemoteDirectoryChange, RestoreOutcome, RunControl, SessionCommand,
     SessionControl, SessionModel, SessionRequest, TASK_UNAVAILABLE, TaskControl, TaskFuture,
     TaskGuideReceipt, TaskGuideState, TaskOperation, TaskSwitched, TaskTarget, Transition,
-    UnsupportedControl, VacateHook, VacateRequest, WorkflowControl, WorkflowFuture,
-    WorkspaceRebindTarget,
+    TransitionReceipt, UnsupportedControl, VacateHook, VacateRequest, WorkflowControl,
+    WorkflowFuture, WorkspaceRebindTarget,
 };
 use crate::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
 use crate::session::peer_steward::PeerSlot;
@@ -334,6 +335,28 @@ impl TaskControl for InteractiveHandle {
 }
 
 impl InteractiveHandle {
+    /// Opens the switch's boundary at once, as a tab running the session in process does, and
+    /// leaves the loop to take `profile` up before its next run. Asking the loop instead would
+    /// keep the asker waiting for the run the boundary ends, and for a pick it holds.
+    fn switch_profile(
+        &self,
+        name: String,
+        profile: Option<Arc<SystemPromptProfile>>,
+    ) -> Result<TransitionReceipt, ControlError> {
+        let boundary = self.cancels.open_boundary();
+        self.transition_tx
+            .send(TransitionRequest::Profile {
+                boundary,
+                name,
+                profile,
+            })
+            .map_err(|_| ControlError::Closed)?;
+        Ok(TransitionReceipt {
+            boundary_run_id: boundary,
+            rewrite_generation: self.events.snapshot().history_revision,
+        })
+    }
+
     /// Stops the command behind the gate [`TaskControl::task_control`] puts a kill behind.
     fn shell_stop(&self, execution_id: String) -> Boxed<Result<(), ControlError>> {
         let Some(tasks) = self.background.clone() else {
@@ -486,6 +509,8 @@ impl InteractiveHandle {
                     && self.answers.has_pending()
                 {
                     reply.send(Err(ControlError::Failed(QUESTION_WAITING.into())));
+                } else if let Transition::Profile { name, profile } = transition {
+                    reply.send(self.switch_profile(name, profile));
                 } else if let Err(SendError(request)) = self
                     .transition_tx
                     .send(TransitionRequest::Apply { transition, reply })
@@ -594,6 +619,10 @@ impl InteractiveHandle {
                 } else {
                     reply.send(Ok(()));
                 }
+            }
+            SessionCommand::AdoptSelection { reply } => {
+                self.queue.adopt_once_settled(self.selected_input());
+                reply.send(Ok(()));
             }
             SessionCommand::RunLearner { reply } => {
                 reply.send(Ok(self
@@ -765,6 +794,17 @@ impl InteractiveHandle {
                 }),
                 None => self.vacate(leave, reply),
             },
+            SessionCommand::HoldForRemoval {
+                worktree: Some(_),
+                reply,
+            } => self.queue.begin_vacate(reply),
+            SessionCommand::HoldForRemoval {
+                worktree: None,
+                reply,
+            } => {
+                self.queue.end_vacate();
+                reply.send(Ok(false));
+            }
             SessionCommand::Mcp { command, reply } => {
                 if let Some(mcp) = self.mcp.current() {
                     mcp.send(command);
@@ -792,6 +832,10 @@ impl InteractiveHandle {
             }
             SessionCommand::ClientSpend(spend) => {
                 announce_host(&self.host_events, AgentEvent::from(*spend));
+            }
+            SessionCommand::SetPrivate { reply, .. }
+            | SessionCommand::HoldTransition { reply, .. } => {
+                reply.send(Err(ControlError::Unsupported(capability)));
             }
         }
     }
@@ -895,6 +939,7 @@ impl InteractiveHandle {
             | UnsupportedControl::ClientState
             | UnsupportedControl::ClientSpend
             | UnsupportedControl::Query => true,
+            UnsupportedControl::Privacy => false,
         };
         if supported {
             Ok(())
@@ -976,9 +1021,10 @@ impl InteractiveHandle {
                 plan_choice,
                 reply,
             } => {
-                let input = match prompt {
-                    QueuePrompt::Draft(message) => drafted_input(message),
-                    QueuePrompt::Prepared(input) => *input,
+                let (input, shown) = match prompt {
+                    QueuePrompt::Draft(message) => (drafted_input(message), false),
+                    QueuePrompt::Prepared(input) => (*input, false),
+                    QueuePrompt::Shown(input) => (*input, true),
                 };
                 let prompter = controller.clone();
                 let admitted = if input.is_blank() && !input.resume {
@@ -1006,6 +1052,9 @@ impl InteractiveHandle {
                             .current()
                             .map_or_else(|| self.cancels.min_run_id(), |run_id| run_id + 1);
                         Ok(match admission {
+                            PromptAdmission::Queue if shown => queue
+                                .submit_shown(input, controller)
+                                .map(|id| QueueOutcome::Queued(self.receipt(id))),
                             PromptAdmission::Queue => queue
                                 .submit(input, admission, controller)
                                 .map(|id| QueueOutcome::Queued(self.receipt(id))),
@@ -1505,6 +1554,31 @@ impl InteractiveHandle {
             reasoning: Reasoning { thinking, fast },
         };
         news.announce_change(&before);
+    }
+
+    /// What the session selected, as an input with no message that puts it in force: the mode
+    /// a controller picked, else the one in force, in the plan it names.
+    fn selected_input(&self) -> AgentInput {
+        let mode = self.mode_route.mode.load_full().map_or_else(
+            || AgentMode::clone(&self.shares.execution_mode.load()),
+            |mode| AgentMode::clone(&mode),
+        );
+        let Reasoning { thinking, fast } = self.choices.selected().reasoning.clone();
+        AgentInput {
+            message: String::new(),
+            plan: mode.plan_target(),
+            mode,
+            images: Vec::new(),
+            documents: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            preamble: Vec::new(),
+            thinking,
+            fast,
+            prompt: None,
+            resume: false,
+            message_id: None,
+        }
     }
 
     /// Stores the pick in force as it is made. A session whose client commits its picks keeps
@@ -2549,8 +2623,8 @@ mod tests {
         defer_goal_check_past_an_empty_pick, enable, ended_events, eof, fired_on, firing, fork_now,
         goal_met, group_member, hand_over, hand_settings, hold_requests, kicks_off,
         last_request_texts, logged_goals, loop_rested, mentions, message_body, next_selection,
-        permission_manager, picked_selection, plan_ready, prompt, queue_request, run_ended,
-        run_turn, select_plan, server_config, server_name, session_id, set_goal,
+        permission_manager, picked_selection, plan_ready, profile_taken_up, prompt, queue_request,
+        run_ended, run_turn, select_plan, server_config, server_name, session_id, set_goal,
         shutdown_interactive, state_changes, status_after_shutdown, stored_as, stored_selection,
         submit_interrupt, tab_session, text_answer, told, tool_done, transition, trust_and_start,
         turn_events, turn_run_id, unoffered_call, vacate_async, wait_for_run, wait_for_turn,
@@ -2585,6 +2659,8 @@ mod tests {
     const DESTINATION_ROOT: &str = "/projects/main";
 
     const NOT_HANDED_TO_HOOK: &str = "a removal its host decides must reach the host's hook";
+    const REMOVAL_RUNS_NOT_HELD: &str = "a removal's hold must hold the session's own runs";
+    const REMOVAL_RUNS_KEPT: &str = "a lifted removal hold must let the session's runs go";
 
     const FAR_RUN_ID: u64 = 1000;
 
@@ -3335,6 +3411,29 @@ mod tests {
         assert_eq!(request.root, PathBuf::from(VACATED_ROOT));
         assert_eq!(request.destination, Some(destination));
         assert!(answer.is_empty());
+    }
+
+    /// A tab deciding a removal of a session its host runs holds the runs the session starts
+    /// on its own account there, answered whether one was current, until it lets them go.
+    #[test]
+    fn a_removal_hold_holds_the_sessions_own_runs_until_let_go() {
+        let (_temp, handle, _cancel) = control_handle();
+        let hold = |worktree: Option<PathBuf>| {
+            let (reply, answer) = ControlReply::channel();
+            handle
+                .request(SessionCommand::HoldForRemoval { worktree, reply }.into())
+                .unwrap();
+            answer.try_recv()
+        };
+
+        let held = hold(Some(PathBuf::from(VACATED_ROOT)));
+        let holding = handle.queue.vacating();
+        let lifted = hold(None);
+
+        assert!(matches!(held, Ok(Ok(false))), "{held:?}");
+        assert!(holding, "{REMOVAL_RUNS_NOT_HELD}");
+        assert!(matches!(lifted, Ok(Ok(false))), "{lifted:?}");
+        assert!(!handle.queue.vacating(), "{REMOVAL_RUNS_KEPT}");
     }
 
     #[test]
@@ -7742,15 +7841,7 @@ mod tests {
                         prompt_profiles: Arc::new(PromptProfileCatalog::default()),
                         mcp: None,
                     });
-                    transition(
-                        &handle,
-                        Transition::Profile {
-                            name: BUILTIN_PROFILE_NAME.into(),
-                            profile: None,
-                        },
-                    )
-                    .await
-                    .unwrap();
+                    profile_taken_up(&handle, BUILTIN_PROFILE_NAME).await;
                 }
                 WorkflowStartAt::HandedLocalSwap => {
                     hand_over(

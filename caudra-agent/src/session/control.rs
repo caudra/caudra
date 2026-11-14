@@ -190,6 +190,8 @@ pub enum UnsupportedControl {
     ClientSpend,
     #[error("read what the session's runtime holds")]
     Query,
+    #[error("change who sees the session")]
+    Privacy,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -871,8 +873,8 @@ pub enum SessionCommand {
         /// The plan a controller that keeps its plan names for the mode, planned in and bound
         /// in place of the one the session would pick.
         plan: Option<PlanTarget>,
-        /// The model a move to another mode leaves the session on. Never on the wire: a
-        /// remote controller's pick takes the remembered one.
+        /// The model a move to another mode leaves the session on. An ACP controller's pick
+        /// takes the remembered one; a native tab says whether it keeps the one in force.
         model: ModeModel,
         reply: ControlReply<ModeSelected>,
     },
@@ -981,6 +983,11 @@ pub enum SessionCommand {
         selection: Box<SessionModel>,
         reply: ControlReply<()>,
     },
+    /// Puts the session's own selection in force once nothing runs, for a controller whose
+    /// copy of the session cannot ask its loop to, as a tab running the session in process does.
+    AdoptSelection {
+        reply: ControlReply<()>,
+    },
     Mcp {
         command: McpCommand,
         reply: ControlReply<()>,
@@ -1003,6 +1010,25 @@ pub enum SessionCommand {
         leave: Leave,
         reply: ControlReply<()>,
     },
+    /// Holds the runs the session starts on its own account while a removal of `worktree`
+    /// decides whether the tab leaves it, answering whether a run was current or picked
+    /// before the hold, as [`SessionQueue::begin_vacate`] does. `None` lets them go. A tab
+    /// leaving a session another host runs holds them there.
+    ///
+    /// [`SessionQueue::begin_vacate`]: crate::session::session_queue::SessionQueue::begin_vacate
+    HoldForRemoval {
+        worktree: Option<PathBuf>,
+        reply: ControlReply<bool>,
+    },
+    /// Holds the session's background tasks still, and its workflow runtime with `workflow`,
+    /// for a workspace transition the tab runs, answering once they are held. Without `hold` it
+    /// lets them go. Only a host serving the session across a link takes it: a tab running the
+    /// session in process holds its runtimes itself.
+    HoldTransition {
+        hold: bool,
+        workflow: bool,
+        reply: ControlReply<()>,
+    },
     /// Keeps `state` in the session's record from now on, and answers once it is stored.
     SaveClientState {
         state: Box<ClientState>,
@@ -1011,6 +1037,13 @@ pub enum SessionCommand {
     /// Takes what a controller spent for the session outside its runs as the session's own
     /// side spend.
     ClientSpend(Box<ClientSpend>),
+    /// Hides the session from its host's other clients while `private`, as the tab that opened
+    /// it does with its own publication. Only a host serving the session across a link takes
+    /// it; the opener changes its publication itself.
+    SetPrivate {
+        private: bool,
+        reply: ControlReply<()>,
+    },
     /// Reads what the session's runtime holds, answered with the revision it read.
     Query {
         query: SessionQuery,
@@ -1222,7 +1255,8 @@ impl SessionCommand {
             | Self::SetMode { .. }
             | Self::SetThinking { .. }
             | Self::SetFast { .. }
-            | Self::CommitSelection { .. } => UnsupportedControl::SelectSettings,
+            | Self::CommitSelection { .. }
+            | Self::AdoptSelection { .. } => UnsupportedControl::SelectSettings,
             Self::Rewind { .. } => UnsupportedControl::Rewind,
             Self::Revert { .. } => UnsupportedControl::Revert,
             Self::Unrevert { .. } => UnsupportedControl::Unrevert,
@@ -1274,10 +1308,12 @@ impl SessionCommand {
             Self::ReloadSettings { .. } => UnsupportedControl::ReloadSettings,
             Self::Mcp { .. } => UnsupportedControl::Mcp,
             Self::AutomationSignal { .. } => UnsupportedControl::Automation,
-            Self::Vacate { .. } => UnsupportedControl::Vacate,
+            Self::Vacate { .. } | Self::HoldForRemoval { .. } => UnsupportedControl::Vacate,
+            Self::HoldTransition { .. } => UnsupportedControl::Tasks,
             Self::SaveClientState { .. } => UnsupportedControl::ClientState,
             Self::ClientSpend(_) => UnsupportedControl::ClientSpend,
             Self::Query { .. } => UnsupportedControl::Query,
+            Self::SetPrivate { .. } => UnsupportedControl::Privacy,
         }
     }
 
@@ -1307,14 +1343,18 @@ impl SessionCommand {
             | Self::SetFast { reply, .. }
             | Self::ReloadSettings { reply, .. }
             | Self::CommitSelection { reply, .. }
+            | Self::AdoptSelection { reply }
             | Self::Mcp { reply, .. }
             | Self::AutomationSignal { reply, .. }
             | Self::Vacate { reply, .. }
+            | Self::HoldTransition { reply, .. }
+            | Self::SetPrivate { reply, .. }
             | Self::SaveClientState { reply, .. } => reply.send(Err(error)),
             Self::Answer { reply, .. }
             | Self::PermissionAnswer { reply, .. }
             | Self::RunLearner { reply } => reply.send(Err(error)),
             Self::Query { reply, .. } => reply.send(Err(error)),
+            Self::HoldForRemoval { reply, .. } => reply.send(Err(error)),
             Self::ClientSpend(_) => {}
         }
     }
@@ -1645,6 +1685,9 @@ pub struct QueueAdmission {
 pub enum QueuePrompt {
     Draft(QueuedMessage),
     Prepared(Box<AgentInput>),
+    /// A prompt its client shows already, which runs alone and unannounced, as a tab's own
+    /// prompt does.
+    Shown(Box<AgentInput>),
 }
 
 #[cfg_attr(

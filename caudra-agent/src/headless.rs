@@ -41,6 +41,7 @@ use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::permission_state::mutation::{
     PermissionCommitReceipt, PermissionOwner, PermissionSnapshot, PreparedPermissionMutation,
 };
+use caudra_storage::plans::PlanFile;
 use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{
     MAX_TITLE_BYTES, PendingConversationRevert, PermissionMode, SessionDatabase, SessionError,
@@ -2449,6 +2450,29 @@ pub struct InteractiveRun {
     pub workflow_events: Vec<WorkflowEventOrigin>,
     /// The automation deliveries the run starts with.
     pub automation_events: Vec<AutomationEventOrigin>,
+    /// The mode the run executes in.
+    pub mode: AgentMode,
+}
+
+/// What a settled session put in force between runs, which a tab whose copy cannot read the
+/// session's loop shows as applied.
+#[derive(Clone)]
+pub struct Adoption {
+    pub mode: AgentMode,
+    /// The spec of the model the session runs on.
+    pub model: String,
+    /// The spec of the model the user chose while a spent subscription moved the session off it.
+    pub home: Option<String>,
+}
+
+impl Adoption {
+    pub fn new(mode: AgentMode, slot: &ModelSlot) -> Self {
+        Self {
+            mode,
+            model: slot.model.spec(),
+            home: slot.home.as_ref().map(|home| home.spec()),
+        }
+    }
 }
 
 /// What a session's runtime tells the tabs that show it, each value sent to every reader from
@@ -2489,6 +2513,11 @@ impl<T: Clone> Broadcast<T> {
         let mut readers = self.readers();
         readers.senders.push(sender);
         (readers.latest.clone(), receiver)
+    }
+
+    /// The latest value sent.
+    pub fn latest(&self) -> Option<T> {
+        self.readers().latest.clone()
     }
 
     pub fn publish(&self, value: &T) {
@@ -3039,6 +3068,24 @@ impl PickHold {
     }
 }
 
+/// Spawns `future` on an executor of its own, whose thread runs nothing else until the future
+/// ends or its task is dropped. A [`PickHold`] blocks the thread polling the loop it holds, so
+/// a loop a test may hold runs there, never stalling the global executor its session's other
+/// tasks and links run on.
+#[cfg(debug_assertions)]
+fn spawn_apart<T: Send + 'static>(
+    future: Pin<Box<dyn Future<Output = T> + Send + 'static>>,
+) -> smol::Task<T> {
+    let executor = smol::Executor::new();
+    let (running, ended) = flume::bounded::<()>(1);
+    let task = executor.spawn(async move {
+        let _running = running;
+        future.await
+    });
+    std::thread::spawn(move || smol::block_on(executor.run(ended.recv_async())));
+    task
+}
+
 /// Tells a test when the loop next finds nothing to take up and waits for its next input, so the
 /// test reads what the loop settled before that wait.
 #[cfg(test)]
@@ -3509,6 +3556,24 @@ impl PlanHandoff {
 
     fn lock(&self) -> MutexGuard<'_, HandoffState> {
         self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+/// The plan `written` names as the session holds it now, so an edit saved to its file after the
+/// agent wrote it is what runs. A file that no longer reads keeps what the agent wrote.
+async fn held_plan(written: PlanWriteResult) -> PlanWriteResult {
+    let PlanTarget::Local(path) = written.target().clone() else {
+        return written;
+    };
+    match smol::unblock(move || PlanFile::new(path)?.read()).await {
+        Ok(content) if !content.trim().is_empty() => {
+            PlanWriteResult::new(written.target().clone(), content)
+        }
+        Ok(_) => written,
+        Err(error) => {
+            warn!(%error, "the plan to implement no longer reads, so it runs as the agent wrote it");
+            written
+        }
     }
 }
 
@@ -4514,6 +4579,14 @@ enum TransitionRequest {
     Apply {
         transition: Transition,
         reply: ControlReply<TransitionReceipt>,
+    },
+    /// A profile switch whose boundary the asker opened and was answered already, as a client
+    /// that runs the session's transitions itself opens it, so the switch never waits for the
+    /// run the boundary ends.
+    Profile {
+        boundary: u64,
+        name: String,
+        profile: Option<Arc<SystemPromptProfile>>,
     },
     /// What a client that runs the session's transitions itself hands over, as
     /// [`SessionSwaps::send`] maps it.

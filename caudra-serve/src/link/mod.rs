@@ -670,8 +670,9 @@ impl LinkHub {
             .unwrap_or(false)
     }
 
-    /// Takes the link of `epoch` off node `id`, marks the sessions its
-    /// process held offline, and fetches the projects of the processes left.
+    /// Takes the link of `epoch` off node `id`. Unless a later link of the
+    /// same process superseded it, marks the sessions its process held
+    /// offline and fetches the projects of the processes left.
     fn detach(self: &Arc<Self>, id: &str, instance: &Locator, epoch: u64) {
         let mut linked = self.linked();
         let Some(node) = linked.get_mut(id) else {
@@ -679,16 +680,16 @@ impl LinkHub {
         };
         node.instances.retain(|attached| attached.epoch != epoch);
         let online = !node.instances.is_empty();
-        if !node
+        let left = !node
             .instances
             .iter()
-            .any(|attached| attached.instance == *instance)
-        {
+            .any(|attached| attached.instance == *instance);
+        if left {
             for announced in node.sessions.values_mut() {
                 announced.offline |= announced.holder.instance == *instance;
             }
         }
-        let fetch = if online {
+        let fetch = if online && left {
             node.watched.process_left();
             node.watched.start(self)
         } else {

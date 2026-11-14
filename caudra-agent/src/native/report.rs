@@ -20,10 +20,12 @@ use serde::{Deserialize, Serialize};
 use strum::VariantNames;
 
 use super::frame::NativeError;
-use super::payload::WireController;
+use super::host::WireModelRoute;
+use super::payload::{WireController, WireSelectedMode};
 use super::project::Project;
 use super::unproject::FromWire;
-use crate::headless::{Broadcast, InteractiveRun, RunStarts, TabRuntime};
+use crate::AgentMode;
+use crate::headless::{Adoption, Broadcast, InteractiveRun, RunStarts, TabRuntime};
 use crate::restart::{RestoredInterruption, ResumeOffer};
 use crate::session::changes::ReconcileReport;
 use crate::session::control::Controller;
@@ -41,6 +43,9 @@ pub struct WireRunStarted {
     pub task_event_ids: Vec<String>,
     pub workflow_events: Vec<WorkflowEventOrigin>,
     pub automation_events: Vec<AutomationEventOrigin>,
+    /// The mode the run executes in, which a joined tab's copy takes as the session's.
+    #[serde(default)]
+    pub mode: Option<WireSelectedMode>,
 }
 
 impl Project for InteractiveRun {
@@ -56,6 +61,7 @@ impl Project for InteractiveRun {
             task_event_ids,
             workflow_events,
             automation_events,
+            mode,
         } = self;
         WireRunStarted {
             run_id: *run_id,
@@ -66,7 +72,44 @@ impl Project for InteractiveRun {
             task_event_ids: task_event_ids.clone(),
             workflow_events: workflow_events.clone(),
             automation_events: automation_events.clone(),
+            mode: Some(mode.project()),
         }
+    }
+}
+
+/// The mode and model a settled session put in force between runs, which a joined tab's copy
+/// takes as the session's.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireAdopted {
+    pub mode: WireSelectedMode,
+    pub model: WireModelRoute,
+}
+
+impl Project for Adoption {
+    type Wire = WireAdopted;
+
+    fn project(&self) -> WireAdopted {
+        WireAdopted {
+            mode: self.mode.project(),
+            model: WireModelRoute {
+                model: self.model.clone(),
+                home: self.home.clone(),
+            },
+        }
+    }
+}
+
+impl FromWire for Adoption {
+    fn from_wire(wire: WireAdopted) -> Result<Self, NativeError> {
+        let WireAdopted {
+            mode,
+            model: WireModelRoute { model, home },
+        } = wire;
+        Ok(Self {
+            mode: AgentMode::from_wire(mode)?,
+            model,
+            home,
+        })
     }
 }
 
@@ -188,6 +231,7 @@ pub enum WireTabReport {
     StopLatch(WireStopLatch),
     RunStarted(WireRunStarted),
     ResumeOffer(WireResumeOffer),
+    Adopted(WireAdopted),
 }
 
 /// A [`WireTabReport`] numbered within its attachment, from 1.
@@ -219,7 +263,9 @@ impl WireTabSections {
             WireTabReport::Reconcile(report) => self.reconcile = Some(report.clone()),
             WireTabReport::RunStarted(run) => self.run_started = Some(run.clone()),
             WireTabReport::ResumeOffer(offer) => self.resume_offer = *offer,
-            WireTabReport::Delivery(_) | WireTabReport::PersonPrompt { .. } => {}
+            WireTabReport::Delivery(_)
+            | WireTabReport::PersonPrompt { .. }
+            | WireTabReport::Adopted(_) => {}
         }
     }
 }
@@ -233,6 +279,7 @@ pub struct TabReportChannels {
     pub delivery: Broadcast<DeliveryReport>,
     pub person_prompts: Broadcast<Option<Controller>>,
     pub run_starts: RunStarts,
+    pub adoptions: Broadcast<Adoption>,
     pub stop_latch: Arc<StopLatch>,
     /// What the session's reopening found cut off, whose resume offer the tab follows.
     pub restored: RestoredInterruption,
@@ -250,6 +297,7 @@ impl TabReportChannels {
             delivery: tab.delivery_reports.clone(),
             person_prompts: tab.person_prompts.clone(),
             run_starts: tab.run_starts.clone(),
+            adoptions: tab.adoptions.clone(),
             stop_latch,
             restored,
         }
@@ -271,6 +319,9 @@ impl TabReportChannels {
             WireTabReport::StopLatch(WireStopLatch { failed }) => self.stop_latch.latch(failed),
             WireTabReport::RunStarted(run) => self.run_starts.publish(&FromWire::from_wire(run)?),
             WireTabReport::ResumeOffer(offer) => self.restored.hear(FromWire::from_wire(offer)?),
+            WireTabReport::Adopted(adopted) => {
+                self.adoptions.publish(&FromWire::from_wire(adopted)?);
+            }
         }
         Ok(())
     }
@@ -287,6 +338,7 @@ impl FromWire for InteractiveRun {
             task_event_ids,
             workflow_events,
             automation_events,
+            mode,
         } = wire;
         let now = Instant::now();
         Ok(Self {
@@ -298,6 +350,10 @@ impl FromWire for InteractiveRun {
             task_event_ids,
             workflow_events,
             automation_events,
+            mode: mode
+                .map(AgentMode::from_wire)
+                .transpose()?
+                .unwrap_or_default(),
         })
     }
 }
@@ -321,6 +377,7 @@ impl TabSections {
 enum Heard {
     Reconcile(ReconcileReport),
     RunStarted(InteractiveRun),
+    Adopted(Adoption),
     Delivery(DeliveryReport),
     PersonPrompt(Option<Controller>),
     Moved,
@@ -335,6 +392,7 @@ pub struct TabReports {
     delivery: Receiver<DeliveryReport>,
     person_prompts: Receiver<Option<Controller>>,
     run_starts: Receiver<InteractiveRun>,
+    adoptions: Receiver<Adoption>,
     stop_latch: Arc<StopLatch>,
     latch_moves: Receiver<()>,
     restored: RestoredInterruption,
@@ -360,6 +418,7 @@ impl TabReports {
             delivery: channels.delivery.subscribe(),
             person_prompts: channels.person_prompts.subscribe(),
             run_starts: channels.run_starts.subscribe(),
+            adoptions: channels.adoptions.subscribe(),
             latch_moves: stop_latch.watch(),
             stop_latch,
             offer_moves: channels.restored.watch(),
@@ -403,8 +462,11 @@ impl TabReports {
                     heard(&self.person_prompts, Heard::PersonPrompt),
                 ),
                 future::or(
-                    heard(&self.latch_moves, |()| Heard::Moved),
-                    heard(&self.offer_moves, |()| Heard::Moved),
+                    heard(&self.adoptions, Heard::Adopted),
+                    future::or(
+                        heard(&self.latch_moves, |()| Heard::Moved),
+                        heard(&self.offer_moves, |()| Heard::Moved),
+                    ),
                 ),
             ),
         )
@@ -413,9 +475,11 @@ impl TabReports {
 
     fn frames(&self, heard: Option<Heard>) -> Vec<WireTabReportFrame> {
         let (mut reconciled, mut started, mut delivered, mut prompted) = (None, None, None, None);
+        let mut adopted = None;
         match heard {
             Some(Heard::Reconcile(report)) => reconciled = Some(report),
             Some(Heard::RunStarted(run)) => started = Some(run),
+            Some(Heard::Adopted(adoption)) => adopted = Some(adoption),
             Some(Heard::Delivery(report)) => delivered = Some(report),
             Some(Heard::PersonPrompt(controller)) => prompted = Some(controller),
             Some(Heard::Moved) | None => {}
@@ -432,6 +496,12 @@ impl TabReports {
             sections.run_started = Some(run.clone());
             reports.push(WireTabReport::RunStarted(run));
         }
+        reports.extend(
+            adopted
+                .into_iter()
+                .chain(self.adoptions.try_iter())
+                .map(|adoption| WireTabReport::Adopted(adoption.project())),
+        );
         reports.extend(
             delivered
                 .into_iter()
@@ -500,6 +570,8 @@ mod tests {
     const NOTICE: &str = "reverted files were reconciled";
     const ERROR: &str = "disk full";
     const ASKER: &str = "phone";
+    const ADOPTED_MODEL: &str = "anthropic/claude-opus";
+    const HOME_MODEL: &str = "openai/gpt-5";
     const ATTEMPT: u32 = 2;
     const DELAY: Duration = Duration::from_secs(4);
     const FOLD_DIVERGED: &str =
@@ -531,6 +603,15 @@ mod tests {
             task_event_ids: Vec::new(),
             workflow_events: Vec::new(),
             automation_events: Vec::new(),
+            mode: AgentMode::ReadOnly,
+        }
+    }
+
+    fn adoption() -> Adoption {
+        Adoption {
+            mode: AgentMode::ReadOnly,
+            model: ADOPTED_MODEL.to_owned(),
+            home: Some(HOME_MODEL.to_owned()),
         }
     }
 
@@ -702,6 +783,7 @@ mod tests {
         let at_tab = TabReports::new(&tab, None);
         host.reconcile.publish(&reconciled());
         host.run_starts.publish(&run(FIRST_RUN));
+        host.adoptions.publish(&adoption());
         host.delivery
             .publish(&DeliveryReport::StopFailed(ERROR.to_owned()));
         host.person_prompts.publish(&Some(controller(ASKER)));
@@ -762,6 +844,7 @@ mod tests {
             WireTabReport::StopLatch(WireStopLatch { failed: true }),
             WireTabReport::RunStarted(run(FIRST_RUN).project()),
             WireTabReport::ResumeOffer(WireResumeOffer::Superseded),
+            WireTabReport::Adopted(adoption().project()),
         ]
     }
 

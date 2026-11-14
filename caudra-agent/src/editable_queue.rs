@@ -36,6 +36,8 @@ struct Item<T> {
     id: QueueItemId,
     value: T,
     editing: bool,
+    /// Whether this queue began the edit, as opposed to a listing it mirrors saying so.
+    edited_here: bool,
 }
 
 struct State<T> {
@@ -211,6 +213,7 @@ impl<T> EditableQueue<T> {
             id,
             value,
             editing: false,
+            edited_here: false,
         });
         state.revision.advance();
         drop(state);
@@ -233,6 +236,7 @@ impl<T> EditableQueue<T> {
                 id,
                 value,
                 editing: false,
+                edited_here: false,
             },
         );
         state.revision.advance();
@@ -245,25 +249,30 @@ impl<T> EditableQueue<T> {
     }
 
     /// Holds `items` in place of what it held, each marked edited when its flag says so or an
-    /// edit was begun here on an id it still holds.
+    /// edit was begun here on an id it still holds. A flag an earlier listing set ends with the
+    /// listing that clears it.
     pub fn mirror(
         &self,
         items: impl IntoIterator<Item = (QueueItemId, T, bool)>,
         delivery: QueueDelivery,
     ) {
         let mut state = lock(&self.state);
-        let editing: Vec<QueueItemId> = state
+        let edited_here: Vec<QueueItemId> = state
             .items
             .iter()
-            .filter(|item| item.editing)
+            .filter(|item| item.edited_here)
             .map(|item| item.id)
             .collect();
         state.items = items
             .into_iter()
-            .map(|(id, value, edited)| Item {
-                editing: edited || editing.contains(&id),
-                id,
-                value,
+            .map(|(id, value, edited)| {
+                let here = edited_here.contains(&id);
+                Item {
+                    editing: edited || here,
+                    edited_here: here,
+                    id,
+                    value,
+                }
             })
             .collect();
         state.delivery = delivery;
@@ -372,6 +381,7 @@ impl<T> EditableQueue<T> {
         }
         let snapshot = snapshot(&item.value)?;
         item.editing = true;
+        item.edited_here = true;
         state.revision.advance();
         Some(snapshot)
     }
@@ -387,6 +397,7 @@ impl<T> EditableQueue<T> {
         };
         update(&mut item.value);
         item.editing = false;
+        item.edited_here = false;
         state.revision.advance();
         drop(state);
         self.notify();
@@ -490,6 +501,7 @@ impl<T> EditableQueue<T> {
             id,
             value,
             editing: false,
+            edited_here: false,
         });
         state.revision.advance();
         drop(state);
@@ -817,6 +829,7 @@ impl SteeringQueue {
             id,
             value: (PromptAdmission::Interrupt, input),
             editing: false,
+            edited_here: false,
         });
         state.revision.advance();
         drop(state);

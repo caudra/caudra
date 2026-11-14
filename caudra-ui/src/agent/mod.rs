@@ -2,7 +2,7 @@ pub(crate) mod shared_queue;
 #[cfg(test)]
 mod turn_tests;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -11,7 +11,7 @@ use arc_swap::ArcSwap;
 use caudra_acp::{AttachedSession, NativeAttachment, NativeReads, Open, StopFence, TabParams};
 use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::autopilot::AutopilotHandle;
-use caudra_agent::background::{BackgroundTasks, BackgroundTransition};
+use caudra_agent::background::BackgroundTasks;
 use caudra_agent::context::{ContextKey, ContextStore};
 use caudra_agent::headless::{
     Broadcast, InteractiveRun, RunStarts, SessionShares, SubmissionRefusal, Submitting,
@@ -30,7 +30,7 @@ use caudra_agent::session::peer_steward::{PeerHold, PeerSlot};
 use caudra_agent::session::scheduler::DeliveryReport;
 use caudra_agent::session::session_queue::SessionQueue;
 pub(crate) use caudra_agent::session::sidecars::task_context;
-use caudra_agent::session::transition::{BoundarySwap, Swap};
+use caudra_agent::session::transition::{BoundarySwap, Swap, TransitionHold};
 use caudra_agent::session::{
     BacklogLimits, ClientAutomations, EnvelopeSender, NativeSubscription, RunCancels,
     SessionAutomations, SessionEvents, SessionResourceSlot, SessionRuntimes, SessionSelection,
@@ -67,10 +67,7 @@ pub(crate) use caudra_agent::session::{BtwPrompt, SharedBtwPrompt, ToolsPreviewS
 
 pub(crate) type SharedMode = Arc<ArcSwap<AgentMode>>;
 
-const TRANSITION_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 const HISTORY_RESTORE_FAILED: &str = "Failed to restore history";
-const BACKGROUND_TRANSITION_BUSY: &str =
-    "Wait for background tasks to settle before changing the workspace";
 pub(crate) const REOPEN_ABANDONED: &str = "the session stopped opening before it was attached";
 
 /// Numbers every attachment a tab takes up, so a reply that comes after its tab attached anew
@@ -88,9 +85,11 @@ fn note<T: Clone + PartialEq>(said: &mut Option<T>, now: &T) -> bool {
 
 /// What a copy's tab last told its host it holds of the session, so it tells each change once.
 /// A tab in process holds the session in place instead.
+/// Its readiness for the next turn goes with the last run it heard start: each run the host
+/// claims holds the next turn again until every gating controller lets it go.
 #[derive(Default)]
 struct HostHolds {
-    next_turn: Option<bool>,
+    next_turn: Option<(bool, Option<u64>)>,
     automatic_runs: Option<(bool, Option<u64>)>,
     peer: Option<(bool, bool)>,
     submissions: Option<(Option<&'static str>, Option<&'static str>)>,
@@ -117,24 +116,92 @@ fn announces(selection: &SessionSelection, pick: &SessionModel) -> bool {
 #[cfg(test)]
 pub(crate) fn reserve_background_transition(
     tasks: &BackgroundTasks,
-) -> Result<BackgroundTransition, String> {
-    smol::block_on(suspend_background(tasks))
+) -> Result<TransitionHold, String> {
+    smol::block_on(TransitionHold::hold(Some(tasks), None))
 }
 
-/// Holds `tasks` still once the ones running drained, refusing while any is active.
-pub(crate) async fn suspend_background(
-    tasks: &BackgroundTasks,
-) -> Result<BackgroundTransition, String> {
-    let transition = tasks.suspend()?;
-    if tasks.active_count() != 0 {
-        return Err(BACKGROUND_TRANSITION_BUSY.into());
+/// What a workspace transition holds still of a tab's session: its runtimes in process, or the
+/// session on the host that runs it.
+pub(crate) enum TransitionSource {
+    Local {
+        background: Option<BackgroundTasks>,
+        workflow: Option<WorkflowHandle>,
+    },
+    Hosted {
+        control: Arc<dyn SessionControl>,
+        workflow: bool,
+    },
+}
+
+impl TransitionSource {
+    /// Holds the session's background tasks still, and with `workflow` its workflow runtime,
+    /// answered once they are.
+    pub(crate) async fn hold(self) -> Result<SessionTransition, String> {
+        match self {
+            Self::Local {
+                background,
+                workflow,
+            } => Ok(SessionTransition {
+                _local: Some(TransitionHold::hold(background.as_ref(), workflow.as_ref()).await?),
+                _hosted: None,
+            }),
+            Self::Hosted { control, workflow } => {
+                let (reply, answer) = ControlReply::channel();
+                control
+                    .request(
+                        SessionCommand::HoldTransition {
+                            hold: true,
+                            workflow,
+                            reply,
+                        }
+                        .into(),
+                    )
+                    .map_err(|error| error.to_string())?;
+                let mut hosted = HostedTransition(Some(control));
+                match answer
+                    .recv_async()
+                    .await
+                    .unwrap_or(Err(ControlError::Closed))
+                {
+                    Ok(()) => Ok(SessionTransition {
+                        _local: None,
+                        _hosted: Some(hosted),
+                    }),
+                    Err(error) => {
+                        hosted.0 = None;
+                        Err(error.to_string())
+                    }
+                }
+            }
+        }
     }
-    future::or(transition.drain(), async {
-        smol::Timer::after(TRANSITION_DRAIN_TIMEOUT).await;
-        Err(BACKGROUND_TRANSITION_BUSY.into())
-    })
-    .await?;
-    Ok(transition)
+}
+
+/// What a tab holds still of its session for a workspace transition, until dropped.
+pub(crate) struct SessionTransition {
+    _local: Option<TransitionHold>,
+    _hosted: Option<HostedTransition>,
+}
+
+/// The hold the host keeps on a session a tab joined, let go once dropped. A hold the host
+/// takes after this was dropped mid-ask is let go too, as the release reaches it after. A hold
+/// the host refused leaves nothing to let go.
+struct HostedTransition(Option<Arc<dyn SessionControl>>);
+
+impl Drop for HostedTransition {
+    fn drop(&mut self) {
+        let Some(control) = self.0.take() else {
+            return;
+        };
+        let release = SessionCommand::HoldTransition {
+            hold: false,
+            workflow: false,
+            reply: ControlReply::ignored(),
+        };
+        if let Err(error) = control.request(release.into()) {
+            warn!(%error, "the host kept a joined tab's transition hold until its link drops");
+        }
+    }
 }
 
 /// A tab's view of the session runtime it attached: the runtime runs the session, and the tab
@@ -146,7 +213,7 @@ pub(crate) struct AgentHandles {
     shares: SessionShares,
     /// The controller the tab holds the session's next turn as, until the app is ready for it.
     turn_gate: CaudraId,
-    runtimes: SessionRuntimes,
+    pub(crate) runtimes: SessionRuntimes,
     pub(crate) agent_rx: NativeSubscription,
     /// Whether the session may cut the tab's events at their ceiling, for the tab to reload
     /// from the session. On for a remote tab, whose copy reloads from the host's snapshot.
@@ -168,8 +235,8 @@ pub(crate) struct AgentHandles {
     pub(crate) cancels: Arc<RunCancels>,
     /// Every run the session starts from when the tab attached, whoever started it.
     run_starts: flume::Receiver<InteractiveRun>,
-    /// Reports a run start to the tab as the session's runtime does.
-    #[cfg(test)]
+    /// Where the session's runtime reports each run start, the latest of which a copy's
+    /// readiness goes with, and where a test reports one as the runtime does.
     pub(crate) run_publisher: RunStarts,
     pub(crate) execution_mode: SharedMode,
     pub(crate) mcp_handle: Option<McpHandle>,
@@ -222,6 +289,16 @@ impl AgentHandles {
     #[cfg(test)]
     pub(crate) fn runtime_control(&self) -> Arc<dyn SessionControl> {
         Arc::clone(&self.control)
+    }
+
+    /// The control that hides the session from the clients of the host serving it, or shows
+    /// it again: only a tab joined to a session another host serves has it, as a tab running
+    /// its session publishes it itself.
+    pub(crate) fn host_privacy(&self) -> Option<Arc<dyn SessionControl>> {
+        self.control
+            .capabilities()
+            .supports(&UnsupportedControl::Privacy)
+            .then(|| Arc::clone(&self.control))
     }
 
     /// The control of a session runtime that keeps the tab's client state in its record. The
@@ -313,7 +390,6 @@ struct Attaching {
     client_automations: Arc<ClientAutomations>,
     submission_refusal: Arc<Mutex<Option<SubmissionRefusal>>>,
     run_starts: flume::Receiver<InteractiveRun>,
-    #[cfg(test)]
     run_publisher: RunStarts,
     person_prompts: flume::Receiver<Option<Controller>>,
     reconcile_reports: flume::Receiver<ReconcileReport>,
@@ -334,7 +410,6 @@ impl Attaching {
         });
         tab.runtime.run_starts = RunStarts::default();
         let run_starts = tab.runtime.run_starts.subscribe();
-        #[cfg(test)]
         let run_publisher = tab.runtime.run_starts.clone();
         tab.runtime.person_prompts = Broadcast::default();
         let person_prompts = tab.runtime.person_prompts.subscribe();
@@ -349,7 +424,6 @@ impl Attaching {
             client_automations,
             submission_refusal,
             run_starts,
-            #[cfg(test)]
             run_publisher,
             person_prompts,
             reconcile_reports,
@@ -366,7 +440,6 @@ impl Attaching {
             client_automations,
             submission_refusal,
             run_starts,
-            #[cfg(test)]
             run_publisher,
             person_prompts,
             reconcile_reports,
@@ -424,7 +497,6 @@ impl Attaching {
             effective_model_slot: Arc::clone(&shares.effective_model_slot),
             cancels,
             run_starts,
-            #[cfg(test)]
             run_publisher,
             execution_mode: Arc::clone(&shares.execution_mode),
             mcp_handle,
@@ -488,6 +560,21 @@ impl AgentHandles {
     /// The session's background tasks, as the runtime last started them.
     pub(crate) fn background(&self) -> Option<BackgroundTasks> {
         self.read_resources.load().background.clone()
+    }
+
+    /// What a workspace transition holds still of the session, its workflow runtime only with
+    /// `workflow`: a joined tab's host holds it for the tab.
+    pub(crate) fn transition_source(&self, workflow: bool) -> TransitionSource {
+        match self.copied {
+            Some(_) => TransitionSource::Hosted {
+                control: Arc::clone(&self.control),
+                workflow,
+            },
+            None => TransitionSource::Local {
+                background: self.background(),
+                workflow: workflow.then(|| self.workflow_handle()).flatten(),
+            },
+        }
     }
 
     fn task_runtime(&self) -> Option<TaskRuntime> {
@@ -569,8 +656,8 @@ impl AgentHandles {
         match self.copied {
             Some(_) => self.tell_host(
                 |holds| &mut holds.next_turn,
-                ready,
-                ControllerHold::NextTurn,
+                (ready, self.run_publisher.latest().map(|run| run.run_id)),
+                |(ready, _)| ControllerHold::NextTurn(ready),
             ),
             None => self.queue.allow_next_turn(self.turn_gate, ready),
         }
@@ -637,20 +724,50 @@ impl AgentHandles {
 
     #[cfg(test)]
     pub(crate) fn automation_delivery_allowed(&self) -> bool {
-        self.client_automations.ready()
+        match self.copied {
+            Some(_) => {
+                self.host_holds
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .automation_delivery
+                    == Some(true)
+            }
+            None => self.client_automations.ready(),
+        }
     }
 
     /// Holds the runs the session starts on its own account while a removal decides whether
     /// the tab leaves, and answers whether the session already had a run current or picked that
     /// the tab may not have heard of yet: at once, or once the runtime lets go of its dispatch
-    /// lock when it holds it. It never waits for the runtime.
-    pub(crate) fn begin_vacate(&self) -> flume::Receiver<bool> {
-        self.queue.begin_vacate()
+    /// lock when it holds it. It never waits for the runtime. A copy's host holds them for the
+    /// removal of `worktree`, and may refuse to, while the copy's queue holds as the tab reads
+    /// it.
+    pub(crate) fn begin_vacate(
+        &self,
+        worktree: &Path,
+    ) -> flume::Receiver<Result<bool, ControlError>> {
+        let (reply, busy) = ControlReply::channel();
+        if self.copied.is_none() {
+            self.queue.begin_vacate(reply);
+            return busy;
+        }
+        self.queue.begin_vacate(ControlReply::ignored());
+        self.forward(SessionCommand::HoldForRemoval {
+            worktree: Some(worktree.to_owned()),
+            reply,
+        });
+        busy
     }
 
     /// Lets the runs [`Self::begin_vacate`] held go, the tab staying.
     pub(crate) fn end_vacate(&self) {
         self.queue.end_vacate();
+        if self.copied.is_some() {
+            self.forward(SessionCommand::HoldForRemoval {
+                worktree: None,
+                reply: ControlReply::ignored(),
+            });
+        }
     }
 
     #[cfg(test)]
@@ -866,15 +983,19 @@ impl AgentHandles {
         app.context_store = in_process.then(|| self.context_store.clone());
         app.main_context_pending = self.context_store.latest(&ContextKey::Main).is_none();
         app.tools_preview_source = in_process.then(|| Arc::clone(&self.tools_preview_source));
-        if app
-            .execution_mode
-            .as_ref()
-            .is_none_or(|mode| !Arc::ptr_eq(mode, &self.execution_mode))
+        if in_process
+            && app
+                .execution_mode
+                .as_ref()
+                .is_none_or(|mode| !Arc::ptr_eq(mode, &self.execution_mode))
         {
             self.execution_mode
                 .store(Arc::new(app.execution_agent_mode()));
         }
         app.execution_mode = Some(Arc::clone(&self.execution_mode));
+        if !in_process {
+            app.follow_host_plan();
+        }
         self.queue
             .sender()
             .set_execution_mode(AgentMode::clone(&self.execution_mode.load()));
@@ -1009,6 +1130,11 @@ impl AgentHandles {
         self.session_id == id
     }
 
+    #[cfg(test)]
+    pub(crate) fn session_id(&self) -> CaudraId {
+        self.session_id
+    }
+
     /// Takes up `history` in place, as the session saved it.
     pub(crate) fn restore(
         &mut self,
@@ -1069,6 +1195,25 @@ impl AgentHandles {
         Ok(receipt)
     }
 
+    /// [`Self::transition`] in process. A copy's host takes `on_host` up instead, as it
+    /// resolves it, and the app follows the boundary once the host opened it.
+    pub(crate) fn transition_or_ask_host(
+        &mut self,
+        swap: Swap,
+        on_host: Transition,
+        app: &mut App,
+    ) -> Result<TransitionReceipt, ControlError> {
+        if self.copied.is_none() {
+            return self.transition(swap, app);
+        }
+        let receipt = self
+            .request_transition(on_host, app)?
+            .recv()
+            .unwrap_or(Err(ControlError::Closed))?;
+        self.follow_boundary(&receipt, app);
+        Ok(receipt)
+    }
+
     /// Has the session's runtime move it to `target`, reserving its work and recording the
     /// move itself. The boundary the move opens comes on the receiver.
     pub(crate) fn request_rebind(
@@ -1076,15 +1221,18 @@ impl AgentHandles {
         target: WorkspaceRebindTarget,
         app: &App,
     ) -> Result<flume::Receiver<Result<TransitionReceipt, ControlError>>, ControlError> {
+        self.request_transition(Transition::Rebind(Box::new(target)), app)
+    }
+
+    fn request_transition(
+        &self,
+        transition: Transition,
+        app: &App,
+    ) -> Result<flume::Receiver<Result<TransitionReceipt, ControlError>>, ControlError> {
         self.cancels.issue(app.run_id);
         let (reply, response) = ControlReply::channel();
-        self.control.request(
-            SessionCommand::Transition {
-                transition: Transition::Rebind(Box::new(target)),
-                reply,
-            }
-            .into(),
-        )?;
+        self.control
+            .request(SessionCommand::Transition { transition, reply }.into())?;
         Ok(response)
     }
 
@@ -1348,9 +1496,12 @@ mod tests {
     use crate::app::tests::{PendingProvider, test_app};
     use crate::app::{Mode, PlanState};
     use crate::components::Action;
-    use crate::test_host::{Tab, app_session, attaching, lease, stop_barrier};
+    use crate::test_host::{
+        Tab, app_session, attaching, lease, runtime_automations, runtime_context,
+        runtime_model_route, runtime_queue, runtime_session_goal, runtime_workflow, stop_barrier,
+    };
     #[cfg(unix)]
-    use crate::test_host::{opener_on, remote_opener, serving_host};
+    use crate::test_host::{host_tab_on, remote_opener, serving_host};
     use crate::{AppSession, SessionTab, await_stops};
 
     use super::shared_queue::{QueueItem, QueuedMessage};
@@ -1478,10 +1629,20 @@ mod tests {
     /// Opens a session other than `app`'s, holding `history`, so the next respawn switches
     /// the tab to `app`'s.
     fn open_elsewhere(tab: &Tab, app: &App, history: &[Message]) -> AgentHandles {
+        open_elsewhere_with(tab, app, history, opening_config(FeatureFlags::NONE))
+    }
+
+    /// [`open_elsewhere`], under `config` from the start.
+    fn open_elsewhere_with(
+        tab: &Tab,
+        app: &App,
+        history: &[Message],
+        config: AgentConfig,
+    ) -> AgentHandles {
         let mut session = AppSession::new(&app.state.session.model, &app.state.session.cwd);
         session.append_history(&HistorySnapshot::new(crate::history_items(history)), 0);
         let lease = Arc::new(SessionLease::acquire(&app.storage, session.id).unwrap());
-        tab.attach(session, lease, app, opening_config(FeatureFlags::NONE))
+        tab.attach(session, lease, app, config)
     }
 
     /// The settings a tab's first session opens with.
@@ -1659,11 +1820,9 @@ mod tests {
         let expected = smol::block_on(caudra_agent::mcp::prompt_preamble(None, &prompt, false))
             .unwrap_err()
             .user_message();
-        handles.queue.sender().set_paused(true);
-        handles
-            .queue
-            .sender()
-            .set_delivery(QueueDelivery::TogetherNextTurn);
+        let queue = runtime_queue(&handles);
+        queue.sender().set_paused(true);
+        queue.sender().set_delivery(QueueDelivery::TogetherNextTurn);
         for is_last in [false, true] {
             let message = QueuedMessage {
                 text: PROBE_TEXT.into(),
@@ -1675,7 +1834,7 @@ mod tests {
             let mut input = app.build_agent_input(&message);
             input.mode = AgentMode::Build;
             input.prompt = (is_last == last).then(|| Box::new(prompt.clone()));
-            handles.queue.sender().push(QueueItem::Message {
+            queue.sender().push(QueueItem::Message {
                 text: message.text,
                 input: Box::new(input),
                 image_count: 0,
@@ -1688,7 +1847,7 @@ mod tests {
             });
         }
         handles.allow_next_turn(true);
-        handles.queue.sender().set_paused(false);
+        queue.sender().set_paused(false);
         loop {
             match handles
                 .agent_rx
@@ -1764,18 +1923,14 @@ mod tests {
                 let (responses, replies) = flume::unbounded();
                 let (app, tab) =
                     tab_on(Arc::new(ControlledCompactionProvider { requests, replies }));
-                let mut handles = Box::new(open_elsewhere(
+                let handles = Box::new(open_elsewhere_with(
                     &tab,
                     &app,
                     &[Message::user(RESUMED_HISTORY_TEXT.into())],
+                    turns_only(),
                 ));
-                handles.publish_settings(Settings {
-                    config: turns_only(),
-                    prompt_profiles: Arc::default(),
-                    mcp: None,
-                });
                 let message_id = CaudraId::generate();
-                let id = handles.queue.sender().push(QueueItem::Compact {
+                let id = runtime_queue(&handles).sender().push(QueueItem::Compact {
                     run_id: FIRST_RUN,
                     message_id: Some(message_id),
                     controller: Some(Controller {
@@ -1803,9 +1958,7 @@ mod tests {
                             message: reason.clone(),
                         }))
                         .unwrap(),
-                    CompactOutcome::Cancelled => handles
-                        .run_command(AgentCommand::Cancel { run_id: FIRST_RUN })
-                        .unwrap(),
+                    CompactOutcome::Cancelled => {}
                 }
                 let mut started = false;
                 loop {
@@ -1818,6 +1971,13 @@ mod tests {
                             assert!(!started);
                             started = true;
                             assert_eq!((actual, actual_message), (id, message_id));
+                            if expected == CompactOutcome::Cancelled {
+                                handles
+                                    .run_command(AgentCommand::Cancel {
+                                        run_id: envelope.run_id,
+                                    })
+                                    .unwrap();
+                            }
                         }
                         AgentEvent::QueueCompactFinished {
                             id: actual,
@@ -2304,7 +2464,7 @@ mod tests {
         let (requests, received) = flume::unbounded();
         let (mut app, mut tab) = tab_on(Arc::new(PrefixRecorder(requests)));
         let host = serving_host(app.storage.clone(), crate::components::test_model());
-        tab.opener = opener_on(&host);
+        tab.opener = host_tab_on(&host);
         let mut handles = open_elsewhere(&tab, &app, &[]);
         let loaded = reread_profiles(&dir, Some(LOADED_PROFILE));
         app.state.system_prompt_profile = loaded.get(PROFILE_NAME);
@@ -2347,7 +2507,7 @@ mod tests {
     fn only_a_remote_tab_cuts_its_events_at_their_ceiling() {
         let (app, mut tab) = tab_on(Arc::new(PendingProvider));
         let host = serving_host(app.storage.clone(), crate::components::test_model());
-        tab.opener = opener_on(&host);
+        tab.opener = host_tab_on(&host);
         let mut local = tab.open_app(&app, turns_only());
         let session = app.state.session.id;
         let publication =
@@ -2667,10 +2827,10 @@ mod tests {
     #[test_case(true; "plan_with_pending_build")]
     fn first_binding_seeds_execution_mode_and_rebinding_preserves_live_mode(planning: bool) {
         let (mut app, tab) = stub_tab();
-        let handles = open_elsewhere(&tab, &app, &[]);
         app.state.mode = if planning { Mode::Build } else { Mode::Plan };
         app.state.applied_mode = if planning { Mode::Plan } else { Mode::Build };
         app.state.plan = PlanState::Drafting(PLAN_PATH.into());
+        let handles = open_elsewhere(&tab, &app, &[]);
         let restored_mode = if planning {
             AgentMode::Plan(PLAN_PATH.into())
         } else {
@@ -3025,7 +3185,10 @@ mod tests {
             .with(Feature::Workflows);
         let handles = tab.open_app(app, opening_config(features));
         drop(refused);
-        assert!(handles.automations().is_some(), "{AUTOMATIONS_STARTED}");
+        assert!(
+            runtime_automations(&handles).is_some(),
+            "{AUTOMATIONS_STARTED}"
+        );
         handles
     }
 
@@ -3034,7 +3197,7 @@ mod tests {
         handles: &AgentHandles,
         ready: impl Fn(&AutomationState) -> bool,
     ) -> Arc<AutomationState> {
-        let automations = handles.automations().expect(AUTOMATIONS_STARTED);
+        let automations = runtime_automations(handles).expect(AUTOMATIONS_STARTED);
         let events = handles.automation_events().expect(AUTOMATIONS_STARTED);
         loop {
             let state = automations.handle().state();
@@ -3055,7 +3218,7 @@ mod tests {
                 .any(|firing| firing.automation == script && !firing.status.is_pending())
         });
         let fire_id = state.recent[0].fire_id.clone();
-        let automations = handles.automations().expect(AUTOMATIONS_STARTED);
+        let automations = runtime_automations(handles).expect(AUTOMATIONS_STARTED);
         let Ok(AutomationResponse::Firing(detail)) = smol::block_on(
             automations
                 .handle()
@@ -3077,8 +3240,7 @@ mod tests {
         assert_eq!(action.status, ActionStatus::Done, "{:?}", action.error);
         let run_id = action.target.expect(RUN_REACHED);
         assert!(
-            handles
-                .workflow_handle()
+            runtime_workflow(&handles)
                 .expect(RUN_REACHED)
                 .state()
                 .runs
@@ -3147,9 +3309,10 @@ mod tests {
         let _ = attached_tx.send(());
 
         assert!(watchdog.join().unwrap(), "{ATTACH_WAITED_ON_CONTEXT}");
+        let context = runtime_context(&handles);
         let landed = smol::block_on(future::or(
             async {
-                while handles.context_store.latest(&ContextKey::Main).is_none() {
+                while context.latest(&ContextKey::Main).is_none() {
                     future::yield_now().await;
                 }
                 true
@@ -3194,7 +3357,7 @@ mod tests {
         );
         let mut handles = start_automations_with(&mut app, &mut tab, &fixture, WATCHER, true);
         let (requests, received) = flume::unbounded();
-        handles.effective_model_slot.store(Arc::new(ModelSlot {
+        runtime_model_route(&handles).store(Arc::new(ModelSlot {
             model: crate::components::test_model(),
             provider: Arc::new(StubProvider(Some(requests))),
             home: None,
@@ -3204,7 +3367,7 @@ mod tests {
                 .find(WATCHER)
                 .is_some_and(|watcher| watcher.armed.is_some())
         });
-        let response = smol::block_on(handles.workflow_handle().unwrap().request(
+        let response = smol::block_on(runtime_workflow(&handles).unwrap().request(
             WorkflowRequest::Start(LaunchRequest {
                 name: REVIEW_WORKFLOW.into(),
                 args: serde_json::json!({"scope": PROBE_TEXT}),
@@ -3234,12 +3397,12 @@ mod tests {
             opening_config(FeatureFlags::NONE.with(Feature::Workflows)),
         );
         let (requests, received) = flume::unbounded();
-        handles.effective_model_slot.store(Arc::new(ModelSlot {
+        runtime_model_route(&handles).store(Arc::new(ModelSlot {
             model: crate::components::test_model(),
             provider: Arc::new(StubProvider(Some(requests))),
             home: None,
         }));
-        let workflow = handles.workflow_handle().unwrap();
+        let workflow = tab.runtime_workflow(&handles).unwrap();
         let response = smol::block_on(workflow.request(WorkflowRequest::Start(LaunchRequest {
             name: REVIEW_WORKFLOW.into(),
             args: serde_json::json!({"scope": PROBE_TEXT}),
@@ -3252,7 +3415,7 @@ mod tests {
             .expect(ROUTE_REQUEST_MISSING);
 
         app.enter_plan();
-        let entered = smol::block_on(handles.runtimes.enter_plan());
+        let entered = smol::block_on(tab.session_runtimes(&handles).enter_plan());
 
         assert_eq!((entered, app.state.mode), (Ok(()), Mode::Plan));
         assert_eq!(workflow.active_count(), 1, "{PLAN_KEEPS_WORK}");
@@ -3322,7 +3485,8 @@ mod tests {
             &format!(r#"await set_goal("{GOAL}", {{ replace: false }});"#),
             Arc::new(StubProvider(None)),
         );
-        handles.goal.set(OTHER_GOAL).unwrap();
+        let goal = runtime_session_goal(&handles);
+        goal.set(OTHER_GOAL).unwrap();
 
         handles.allow_automation_delivery(true);
         let events = handles.automation_events().expect(AUTOMATIONS_STARTED);
@@ -3344,7 +3508,7 @@ mod tests {
             "{REFUSAL_REACHED_TAB}"
         );
         assert_eq!(
-            handles.goal.active_condition().as_deref(),
+            goal.active_condition().as_deref(),
             Some(OTHER_GOAL),
             "{REFUSAL_REACHED_TAB}"
         );

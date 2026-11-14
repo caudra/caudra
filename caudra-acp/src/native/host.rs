@@ -3,6 +3,7 @@
 //! operation ended so a client whose link dropped can ask.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use caudra_agent::agent::aside::AsideQuestion;
@@ -15,13 +16,16 @@ use caudra_agent::permissions::PermissionAnswer;
 use caudra_agent::session::control::{
     AgentCommand, AsideAsk, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
     CancelTarget, ClientImplement, ClientSpend, ControlError, ControlReply, Controller,
-    ControllerHold, ForkedSession, GoalRequest, HoldChange, LiveCommand, ModeModel, QueueAdmission,
-    QueuePrompt, QueueRequest, QueuedMessage, Restored, SessionCommand, SessionControl,
-    SessionModel, SessionRequest, SessionSettings, TASK_UNAVAILABLE, TaskGuideReceipt,
-    TaskGuideState, Transition, TransitionReceipt, UnsupportedControl,
+    ControllerHold, ForkedSession, GoalRequest, HoldChange, LiveCommand, ModeModel, ModeSelected,
+    QueueAdmission, QueuePrompt, QueueRequest, QueuedMessage, Restored, SessionCommand,
+    SessionControl, SessionModel, SessionRequest, SessionSettings, TASK_UNAVAILABLE,
+    TaskGuideReceipt, TaskGuideState, Transition, TransitionReceipt, UnsupportedControl,
 };
 use caudra_agent::session::query::{SessionQuery, ToolsPreviewSelection};
+use caudra_agent::session::transition::TransitionHold;
+use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::types::Answerer;
+use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{AgentInput, AgentMode, McpCommand, QueueDelivery, SettingsChange};
 use caudra_automation::request::{AutomationRequest, SessionSignal};
 use caudra_automation::snapshot::PauseSource;
@@ -33,6 +37,7 @@ use caudra_storage::usage_ledger::LedgerPurpose;
 use caudra_workflow::WorkflowRequest;
 use flume::{Receiver, Sender};
 use smol::future;
+use smol::lock::RwLock;
 
 use super::rpc::{
     OperationId, WireAgentCommand, WireAsideKind, WireAutomationSignal, WireAutopilotRequest,
@@ -64,6 +69,22 @@ pub const ENGAGE_AUTOPILOT: &str = "Engaging autopilot";
 /// What an answer that files a permission rule on the host does, held to the link's policy as
 /// what runs code is: the rule lets code run there unasked.
 pub const SAVE_PERMISSION_RULE: &str = "Saving a permission rule";
+/// What a request that hides the session from the host's other clients, or shows it again,
+/// does, held to the link's policy as what runs code is: it changes who reaches the host's
+/// session.
+pub const CHANGE_PRIVACY: &str = "Changing who sees the session";
+/// What a request that holds the session's own runs for a worktree removal does, held to the
+/// link's policy as what runs code is: the removal deletes the session's files on the host.
+pub const VACATE_WORKTREE: &str = "Removing the session's worktree";
+/// What a request that holds the session's work still for a workspace change does, held to the
+/// link's policy as what runs code is: the change moves where the session's code runs.
+pub const HOLD_TRANSITION: &str = "Holding the session's work for a workspace change";
+/// What a prompt or mode that names a plan file on the host does, held to the link's policy as
+/// what runs code is: the session reads that file, and writes it while it plans.
+pub const PLAN_IN_FILE: &str = "Planning in a file on the host";
+/// What a prompt that names an MCP prompt does, held to the link's policy as what runs code is:
+/// the host's own MCP servers expand it.
+pub const RUN_MCP_PROMPT: &str = "Running an MCP prompt on the host";
 
 /// What the host resolves a request's intent into, from its own config and workspace.
 pub type Resolving<T> = BoxFuture<'static, Result<T, String>>;
@@ -83,11 +104,19 @@ pub trait HostIntents: Send + Sync {
     ) -> Resolving<SettingsChange>;
     /// Refuses `action`, which runs code on the host, unless the link may run shell commands.
     fn admit_code(&self, action: &str) -> Result<(), String>;
+    /// The plan `plan` names, as the host resolves the session's own.
+    fn plan(&self, plan: PlanTarget) -> Result<PlanTarget, String>;
+    /// Runs the next prompts the link's controllers send in `mode`, the one the session's
+    /// runtime selected for one of them.
+    fn follow_mode(&self, mode: AgentMode);
     /// Runs the fork on the host, answering the session it became.
     fn adopt_fork(&self, fork: ForkedSession) -> Resolving<CaudraId>;
     /// Runs `action` of the live buffer `buffer_id` at `row`. False when the host knows no
     /// such buffer or action.
     fn buffer_action(&self, buffer_id: u64, action: &str, row: usize) -> Resolving<bool>;
+    /// Hides the session from the host's other clients while `private`, else shows it again,
+    /// once its lease records it.
+    fn set_private(&self, private: bool) -> Resolving<()>;
 }
 
 /// What a link answers a [`WireRead`] from: what it holds for the attachment, never the
@@ -97,6 +126,8 @@ pub trait ChunkSource: Send + Sync {
     fn read(&self, read: &WireRead) -> Option<WireChunk>;
     /// The session's task runtime as it stands.
     fn tasks(&self) -> Option<BackgroundTasks>;
+    /// The session's workflow runtime as it stands.
+    fn workflow(&self) -> Option<WorkflowHandle>;
     /// Holds `json` for the link to read a chunk at a time.
     fn hold(&self, json: String) -> WireValueRef;
     /// The transcript an interrupted task saved before the session's reopening.
@@ -240,6 +271,23 @@ pub struct HostRpc {
     intents: Arc<dyn HostIntents>,
     operations: Arc<OperationRegistry>,
     chunks: Arc<dyn ChunkSource>,
+    /// Whether the attachment holds the session's own runs for a removal, which it lets go
+    /// of when the link drops.
+    holds_for_removal: AtomicBool,
+    /// What the attachment holds still for a workspace transition its tab runs, which it lets
+    /// go of when the link drops.
+    transition: Arc<Mutex<TransitionHolds>>,
+    /// Read by each pick the link asked until the session answered it, so a prompt the link
+    /// asks after a pick resolves in what it picked.
+    picks: Arc<RwLock<()>>,
+}
+
+/// What a link holds still of the session for a workspace transition its tab runs. A hold
+/// landing after a release asked since it was asked lets go at once.
+#[derive(Default)]
+struct TransitionHolds {
+    releases: u64,
+    held: Option<TransitionHold>,
 }
 
 impl HostRpc {
@@ -258,6 +306,9 @@ impl HostRpc {
             intents,
             operations,
             chunks,
+            holds_for_removal: AtomicBool::new(false),
+            transition: Arc::default(),
+            picks: Arc::default(),
         }
     }
 
@@ -266,6 +317,7 @@ impl HostRpc {
     /// An operation it already began runs on, and its outcome stays for a status check.
     pub async fn serve(&self, requests: Receiver<WireRequest>, replies: Sender<WireReply>) {
         self.serve_requests(requests, replies).await;
+        self.release_transition();
         let released =
             self.request(|reply| SessionCommand::Queue(self.hold(HoldChange::Release, reply)));
         if let Err(error) = released.await {
@@ -275,6 +327,20 @@ impl HostRpc {
                 generation = self.generation,
                 "the session kept the holds of a dropped attachment"
             );
+        }
+        if self.holds_for_removal.load(Ordering::Acquire) {
+            let lifted = self.request(|reply| SessionCommand::HoldForRemoval {
+                worktree: None,
+                reply,
+            });
+            if let Err(error) = lifted.await {
+                tracing::warn!(
+                    ?error,
+                    controller = %self.controller.id,
+                    generation = self.generation,
+                    "the session kept holding its runs for a dropped attachment's removal"
+                );
+            }
         }
     }
 
@@ -359,6 +425,28 @@ impl HostRpc {
         Box::pin(async move { answer.await.map(outcome) })
     }
 
+    /// [`Self::ask`] for a pick, which the session then puts in force once nothing runs, as
+    /// it would for a tab running it in process: the tab's copy cannot ask the session's loop.
+    async fn pick<T: Send + 'static>(
+        &self,
+        command: impl FnOnce(ControlReply<T>) -> SessionCommand,
+        outcome: impl FnOnce(T) -> WireOutcome + Send + 'static,
+    ) -> Pending {
+        let picking = self.picks.read_arc().await;
+        let picked = self.request(command);
+        let control = Arc::clone(&self.control);
+        Box::pin(async move {
+            let picked = picked.await?;
+            let (reply, _) = ControlReply::channel();
+            if let Err(error) = control.request(SessionCommand::AdoptSelection { reply }.into()) {
+                tracing::warn!(%error, "the session took no adoption of a link's pick");
+            }
+            let outcome = outcome(picked);
+            drop(picking);
+            Ok(outcome)
+        })
+    }
+
     fn queue<T: Send + 'static>(
         &self,
         request: impl FnOnce(ControlReply<T>) -> QueueRequest,
@@ -378,6 +466,32 @@ impl HostRpc {
             .map_err(|message| WireControlError::Refused { message })
     }
 
+    /// The plan a controller names, once the link may name a file on the host and the host
+    /// resolves it.
+    fn planned(&self, plan: Option<PlanTarget>) -> Result<Option<PlanTarget>, WireControlError> {
+        let Some(plan) = plan else {
+            return Ok(None);
+        };
+        if let PlanTarget::Local(_) = plan {
+            self.admit_code(Some(PLAN_IN_FILE.to_owned()))?;
+        }
+        self.intents
+            .plan(plan)
+            .map(Some)
+            .map_err(|message| WireControlError::Refused { message })
+    }
+
+    /// What `prompt` runs as on the host, resolved once the session answered every pick the
+    /// link asked before it.
+    async fn input(&self, mut prompt: WirePrompt) -> Result<AgentInput, WireControlError> {
+        drop(self.picks.write().await);
+        if prompt.prompt.is_some() {
+            self.admit_code(Some(RUN_MCP_PROMPT.to_owned()))?;
+        }
+        prompt.plan = self.planned(prompt.plan.take())?;
+        resolved(self.intents.prompt(prompt)).await
+    }
+
     /// Resolves `operation`'s intent and hands it to the session.
     async fn issue(&self, operation: WireOperation) -> Result<Pending, WireControlError> {
         Ok(match operation {
@@ -389,21 +503,35 @@ impl HostRpc {
                     })
                 })
             }
-            WireOperation::SetModel { spec } => self.ask(
-                |reply| SessionCommand::SetModel { spec, reply },
-                |model| WireOutcome::Model {
-                    model: model.into(),
-                },
-            ),
-            WireOperation::SetMode { mode } => self.ask(
-                |reply| SessionCommand::SetMode {
-                    mode,
-                    plan: None,
-                    model: ModeModel::Remembered,
-                    reply,
-                },
-                WireOutcome::from,
-            ),
+            WireOperation::SetModel { spec } => {
+                self.pick(
+                    |reply| SessionCommand::SetModel { spec, reply },
+                    |model| WireOutcome::Model {
+                        model: model.into(),
+                    },
+                )
+                .await
+            }
+            WireOperation::SetMode { mode, kept, plan } => {
+                let plan = self.planned(plan)?;
+                let intents = Arc::clone(&self.intents);
+                self.pick(
+                    |reply| SessionCommand::SetMode {
+                        mode,
+                        plan,
+                        model: match kept {
+                            true => ModeModel::Kept,
+                            false => ModeModel::Remembered,
+                        },
+                        reply,
+                    },
+                    move |selected: ModeSelected| {
+                        intents.follow_mode(selected.mode.clone());
+                        WireOutcome::from(selected)
+                    },
+                )
+                .await
+            }
             WireOperation::SetThinking { thinking } => self.ask(
                 |reply| SessionCommand::SetThinking { thinking, reply },
                 |thinking| WireOutcome::Thinking {
@@ -446,7 +574,13 @@ impl HostRpc {
                 })
             }
             WireOperation::Transition { transition } => {
+                let moves = matches!(transition, WireTransition::Rebind { .. });
                 let transition = resolved(self.intents.transition(transition)).await?;
+                if moves {
+                    // The session's own move holds its work from here on, which the link's
+                    // hold would refuse.
+                    self.release_transition();
+                }
                 self.ask(
                     |reply| SessionCommand::Transition { transition, reply },
                     |TransitionReceipt {
@@ -464,7 +598,7 @@ impl HostRpc {
                 header,
                 prompt,
             } => {
-                let input = resolved(self.intents.prompt(prompt)).await?;
+                let input = self.input(prompt).await?;
                 let ask = AsideAsk {
                     header,
                     question: AsideQuestion {
@@ -682,13 +816,14 @@ impl HostRpc {
                 fast,
             } => {
                 let selection = resolved(self.intents.selection(spec, thinking, fast)).await?;
-                self.ask(
+                self.pick(
                     |reply| SessionCommand::CommitSelection {
                         selection: Box::new(selection),
                         reply,
                     },
                     done,
                 )
+                .await
             }
             WireOperation::Mcp { command } => self.ask(
                 |reply| SessionCommand::Mcp {
@@ -727,12 +862,17 @@ impl HostRpc {
                 prompt,
                 admission,
                 plan_choice,
+                displayed,
             } => {
-                let input = resolved(self.intents.prompt(prompt)).await?;
+                let input = Box::new(self.input(prompt).await?);
                 let controller = self.stamped();
                 self.queue(
                     |reply| QueueRequest::Submit {
-                        prompt: QueuePrompt::Prepared(Box::new(input)),
+                        prompt: if displayed {
+                            QueuePrompt::Shown(input)
+                        } else {
+                            QueuePrompt::Prepared(input)
+                        },
                         admission,
                         controller,
                         plan_choice,
@@ -757,7 +897,7 @@ impl HostRpc {
                 expected_revision,
                 prompt,
             } => {
-                let input = resolved(self.intents.prompt(prompt)).await?;
+                let input = self.input(prompt).await?;
                 self.queue(
                     |reply| QueueRequest::Edit {
                         id,
@@ -876,6 +1016,17 @@ impl HostRpc {
                 },
                 flag,
             ),
+            WireOperation::QueueRelease {
+                id,
+                expected_revision,
+            } => self.queue(
+                |reply| QueueRequest::Release {
+                    id,
+                    expected_revision,
+                    reply,
+                },
+                done,
+            ),
             WireOperation::Query { query } => match self.host_query(query).await? {
                 HostQuery::Session(query) => self.ask(
                     |reply| SessionCommand::Query { query, reply },
@@ -932,6 +1083,36 @@ impl HostRpc {
                     Ok(WireOutcome::Workflow { result })
                 })
             }
+            WireOperation::SetPrivate { private } => {
+                self.admit_code(Some(CHANGE_PRIVACY.to_owned()))?;
+                let setting = self.intents.set_private(private);
+                Box::pin(async move { resolved(setting).await.map(done) })
+            }
+            WireOperation::Vacate { worktree } => {
+                if worktree.is_some() {
+                    self.admit_code(Some(VACATE_WORKTREE.to_owned()))?;
+                }
+                self.holds_for_removal
+                    .store(worktree.is_some(), Ordering::Release);
+                self.ask(
+                    |reply| SessionCommand::HoldForRemoval { worktree, reply },
+                    flag,
+                )
+            }
+            WireOperation::HoldTransition {
+                hold: false,
+                workflow: _,
+            } => {
+                self.release_transition();
+                Box::pin(future::ready(Ok(WireOutcome::Done)))
+            }
+            WireOperation::HoldTransition {
+                hold: true,
+                workflow,
+            } => {
+                self.admit_code(Some(HOLD_TRANSITION.to_owned()))?;
+                self.hold_transition(workflow)
+            }
             WireOperation::Automation { request } => {
                 self.admit_code(automation_code(&request))?;
                 let controlling =
@@ -945,6 +1126,35 @@ impl HostRpc {
                 })
             }
         })
+    }
+
+    /// Holds the session's background tasks still, and its workflow runtime with `workflow`,
+    /// answered once they are. A release asked meanwhile lets the hold go as it lands.
+    fn hold_transition(&self, workflow: bool) -> Pending {
+        let releases = locked(&self.transition).releases;
+        let background = self.chunks.tasks();
+        let workflow = workflow.then(|| self.chunks.workflow()).flatten();
+        let holds = Arc::clone(&self.transition);
+        Box::pin(async move {
+            let hold = TransitionHold::hold(background.as_ref(), workflow.as_ref())
+                .await
+                .map_err(|message| WireControlError::Failed { message })?;
+            let mut holds = locked(&holds);
+            if holds.releases == releases {
+                holds.held = Some(hold);
+            }
+            Ok(WireOutcome::Done)
+        })
+    }
+
+    /// Lets go of what the link holds for a workspace transition, and of a hold still landing.
+    fn release_transition(&self) {
+        let released = {
+            let mut holds = locked(&self.transition);
+            holds.releases += 1;
+            holds.held.take()
+        };
+        drop(released);
     }
 
     /// The interrupted task's transcript, read from what the session's reopening found.
@@ -1044,7 +1254,7 @@ impl HostRpc {
     /// `prompt` as guidance or a queued draft, resolved as a prompt is.
     async fn queued(&self, prompt: WirePrompt) -> Result<QueuedMessage, WireControlError> {
         let paste_ranges = prompt.paste_ranges.clone();
-        let input = resolved(self.intents.prompt(prompt)).await?;
+        let input = self.input(prompt).await?;
         Ok(QueuedMessage {
             text: input.message,
             images: input.images,
@@ -1244,6 +1454,7 @@ impl From<WireAutomationSignal> for SessionSignal {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     use caudra_agent::TaskCard;
@@ -1268,7 +1479,7 @@ mod tests {
     use caudra_agent::StoredSession;
     use caudra_agent::tools::ToolAudience;
     use caudra_agent::{
-        AgentConfig, AgentInput, PromptAdmission, QueueItemId, SubagentHistoryStore,
+        AgentConfig, AgentInput, McpPromptRef, PromptAdmission, QueueItemId, SubagentHistoryStore,
     };
     use caudra_providers::model::Model;
     use caudra_providers::provider::provider_for_slug;
@@ -1280,6 +1491,7 @@ mod tests {
     use caudra_storage::background::TaskRecord;
     use caudra_storage::sessions::{RuntimeRetry, SessionDatabase, StoredMode};
     use serde_json::{Value, json};
+    use smol::LocalExecutor;
     use strum::IntoEnumIterator;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1290,6 +1502,7 @@ mod tests {
     use super::*;
     use caudra_storage::permission_state::PermissionLifetime;
 
+    use crate::native::intents::PLAN_NOT_ON_HOST;
     use crate::native::rpc::{
         WireComposedRow, WirePermissionAnswer, WireRestoreMode, WireRowGrant, WireTaskOperation,
         WireTaskTarget,
@@ -1298,8 +1511,13 @@ mod tests {
     use crate::policy::RUNS_CODE;
     use crate::test_support::OFFLINE_SPEC;
     use caudra_agent::native::{WireValueChunk, WireValueRef};
+    use caudra_agent::session::control::WorkspaceRebindTarget;
+    use caudra_config::PermissionsConfig;
+    use caudra_workspace::PlanRef;
 
-    const SESSION_COMMANDS: usize = 33;
+    const SESSION_COMMANDS: usize = 37;
+    const PICK_UNADOPTED: &str =
+        "a link's pick must have the session put it in force once nothing runs";
     const QUEUE_REQUESTS: usize = 18;
     const GENERATION: u64 = 3;
     const CONTROLLER_LABEL: &str = "remote laptop";
@@ -1313,7 +1531,9 @@ mod tests {
     const SNAPSHOT_REACHED: &str = "a snapshot read reached the session as a request";
     const REUSED_REACHED: &str = "a reused operation id reached the session";
     const NO_FORK: &str = "this host adopts no fork";
-    const NO_REBIND: &str = "this host rebinds nowhere";
+    const TRANSITION_UNHELD: &str = "a link's transition hold must hold the session's tasks";
+    const TRANSITION_HOLD_KEPT: &str =
+        "a link must let go of its transition hold once released, moved or dropped";
     const RESTORE_NOTICE: &str = "Reverted 2 files";
     const QUERY_REVISION: u64 = 7;
     const PROVIDER: &str = "openai";
@@ -1324,6 +1544,13 @@ mod tests {
     const FORM: &str = "Which branch? [main] [release]";
     const CODE_RAN: &str = "what runs code reached the session from a capped link";
     const OTHER_REQUEST: &str = "the operation reached the session as another request";
+    const WORKTREE: &str = "/projects/feature";
+    const REMOVAL_HOLD_KEPT: &str = "a dropped link must let go of the runs it held for a removal";
+    const HOSTED_PLAN: &str = "/projects/feature/plan.md";
+    const UNRESOLVED_PLAN: &str = "/elsewhere/plan.md";
+    const PLAN_REFERENCE: &str = "plan-test";
+    const MCP_PROMPT: &str = "github:review";
+    const MCP_ARGUMENT: &str = "focus";
 
     /// How a session command or queue request reaches a remote controller.
     enum Row {
@@ -1331,6 +1558,9 @@ mod tests {
         Remote(WireOperation),
         /// A remote controller asks for it as this other operation, for the reason given.
         Folded(WireOperation, &'static str),
+        /// A remote controller asks for it as this operation, which the host serves itself and
+        /// never hands the session.
+        Served(WireOperation),
         /// No remote controller asks for it, for the reason given.
         HostOnly(#[expect(dead_code, reason = "the row table's reason")] &'static str),
         /// A remote controller reads it from the session's snapshot (RT6-1c).
@@ -1358,6 +1588,8 @@ mod tests {
             }),
             Kind::SetMode => Row::Remote(Op::SetMode {
                 mode: StoredMode::Build,
+                kept: false,
+                plan: None,
             }),
             Kind::SetThinking => Row::Remote(Op::SetThinking {
                 thinking: ThinkingConfig::Off.to_string(),
@@ -1412,6 +1644,7 @@ mod tests {
                     prompt: prompt(),
                     admission: PromptAdmission::Queue,
                     plan_choice: None,
+                    displayed: false,
                 },
                 "a remote prompt is a queue submit the host resolves (C5), never a client-built input",
             ),
@@ -1437,6 +1670,9 @@ mod tests {
                 thinking: ThinkingConfig::Off.to_string(),
                 fast: false,
             }),
+            Kind::AdoptSelection => Row::HostOnly(
+                "the host asks for it itself once a link's pick lands, as the link's copy cannot reach the session's loop",
+            ),
             Kind::Mcp => Row::Remote(Op::Mcp {
                 command: WireMcpCommand::Reconnect {
                     server: TASK.into(),
@@ -1448,7 +1684,17 @@ mod tests {
             Kind::Query => Row::Remote(Op::Query {
                 query: WireQuery::SubagentHistory,
             }),
-            Kind::Vacate => Row::HostOnly("a local worktree removal (C3)"),
+            Kind::Vacate => Row::HostOnly(
+                "a removal asks the tab's own front end, which holds the session's runs on the host through HoldForRemoval",
+            ),
+            Kind::HoldForRemoval => Row::Remote(Op::Vacate {
+                worktree: Some(PathBuf::from(WORKTREE)),
+            }),
+            Kind::SetPrivate => Row::Served(Op::SetPrivate { private: true }),
+            Kind::HoldTransition => Row::Served(Op::HoldTransition {
+                hold: true,
+                workflow: true,
+            }),
             Kind::SaveClientState => {
                 Row::HostOnly("only the controller that opened the slot saves its state (N4)")
             }
@@ -1478,6 +1724,7 @@ mod tests {
                 prompt: prompt(),
                 admission: PromptAdmission::Steer,
                 plan_choice: None,
+                displayed: false,
             }),
             Kind::Compact => Row::Remote(Op::QueueCompact {
                 message_id: CaudraId::generate(),
@@ -1532,9 +1779,11 @@ mod tests {
         }
     }
 
-    /// Resolves as the host would, refusing what runs code when the link is `capped`.
+    /// Resolves as the host would, refusing what runs code when the link is `capped`, in the
+    /// mode the session last picked.
     struct Intents {
         capped: bool,
+        mode: Mutex<AgentMode>,
     }
 
     fn input(prompt: WirePrompt) -> AgentInput {
@@ -1542,7 +1791,7 @@ mod tests {
             message: prompt.text,
             message_id: prompt.message_id,
             mode: AgentMode::Build,
-            plan: None,
+            plan: prompt.plan,
             images: prompt.images,
             documents: Vec::new(),
             mentions: prompt.mentions,
@@ -1550,7 +1799,7 @@ mod tests {
             preamble: Vec::new(),
             thinking: ThinkingConfig::Off,
             fast: false,
-            prompt: None,
+            prompt: prompt.prompt.map(Box::new),
             resume: false,
         }
     }
@@ -1569,7 +1818,11 @@ mod tests {
 
     impl HostIntents for Intents {
         fn prompt(&self, prompt: WirePrompt) -> Resolving<AgentInput> {
-            ready(Ok(input(prompt)))
+            let mode = self.mode.lock().expect("the mode lock holds").clone();
+            ready(Ok(AgentInput {
+                mode,
+                ..input(prompt)
+            }))
         }
 
         fn selection(&self, _: String, _: String, _: bool) -> Resolving<SessionModel> {
@@ -1590,7 +1843,12 @@ mod tests {
                     name,
                     profile: None,
                 }),
-                WireTransition::Rebind { .. } => Err(NO_REBIND.into()),
+                WireTransition::Rebind { cwd } => {
+                    Ok(Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
+                        cwd,
+                        permissions: PermissionsConfig::default(),
+                    })))
+                }
             })
         }
 
@@ -1609,12 +1867,29 @@ mod tests {
             }
         }
 
+        fn plan(&self, plan: PlanTarget) -> Result<PlanTarget, String> {
+            match plan {
+                PlanTarget::Local(path) if path == Path::new(UNRESOLVED_PLAN) => {
+                    Err(format!("{UNRESOLVED_PLAN} {PLAN_NOT_ON_HOST}"))
+                }
+                plan => Ok(plan),
+            }
+        }
+
+        fn follow_mode(&self, mode: AgentMode) {
+            *self.mode.lock().expect("the mode lock holds") = mode;
+        }
+
         fn adopt_fork(&self, _: ForkedSession) -> Resolving<CaudraId> {
             ready(Err(NO_FORK.into()))
         }
 
         fn buffer_action(&self, buffer_id: u64, _: &str, _: usize) -> Resolving<bool> {
             ready(Ok(buffer_id == KNOWN_BUFFER))
+        }
+
+        fn set_private(&self, _: bool) -> Resolving<()> {
+            ready(Ok(()))
         }
     }
 
@@ -1635,6 +1910,10 @@ mod tests {
 
         fn tasks(&self) -> Option<BackgroundTasks> {
             self.0.clone()
+        }
+
+        fn workflow(&self) -> Option<WorkflowHandle> {
+            None
         }
 
         fn hold(&self, json: String) -> WireValueRef {
@@ -1690,7 +1969,10 @@ mod tests {
                 Arc::new(control),
                 controller.clone(),
                 GENERATION,
-                Arc::new(Intents { capped }),
+                Arc::new(Intents {
+                    capped,
+                    mode: Mutex::new(AgentMode::Build),
+                }),
                 Arc::default(),
                 Arc::new(Held(tasks)),
             ));
@@ -1784,6 +2066,7 @@ mod tests {
                 | SessionCommand::SetTitle { reply, .. }
                 | SessionCommand::ReloadSettings { reply, .. }
                 | SessionCommand::CommitSelection { reply, .. }
+                | SessionCommand::AdoptSelection { reply }
                 | SessionCommand::Mcp { reply, .. }
                 | SessionCommand::AutomationSignal { reply, .. } => reply.send(Ok(())),
                 SessionCommand::ClientSpend(spend) => {
@@ -1791,11 +2074,14 @@ mod tests {
                 }
                 SessionCommand::SendInput { .. }
                 | SessionCommand::Vacate { .. }
+                | SessionCommand::SetPrivate { .. }
+                | SessionCommand::HoldTransition { .. }
                 | SessionCommand::SaveClientState { .. } => panic!("{HOST_ONLY_REACHED}"),
                 SessionCommand::Query { query, reply } => reply.send(Ok(Revisioned {
                     revision: QUERY_REVISION,
                     value: query_answer(&query),
                 })),
+                SessionCommand::HoldForRemoval { reply, .. } => reply.send(Ok(false)),
             }
         }
 
@@ -1882,6 +2168,19 @@ mod tests {
         let kind = SessionCommandKind::from(&command);
         host.answer(command);
         let reply = link.replies.recv_async().await.expect("the host replies");
+        if matches!(
+            kind,
+            SessionCommandKind::SetModel
+                | SessionCommandKind::SetMode
+                | SessionCommandKind::CommitSelection
+        ) {
+            match host.session.try_recv() {
+                Ok(SessionRequest::Command(adopting @ SessionCommand::AdoptSelection { .. })) => {
+                    host.answer(adopting);
+                }
+                _ => panic!("{PICK_UNADOPTED}"),
+            }
+        }
         let read: WireReply =
             serde_json::from_slice(&serde_json::to_vec(&reply).expect("a reply serializes"))
                 .expect("a reply decodes");
@@ -1906,6 +2205,14 @@ mod tests {
                 let (operation, folded) = match session_row(kind) {
                     Row::Remote(operation) => (operation, None),
                     Row::Folded(operation, why) => (operation, Some(why)),
+                    Row::Served(operation) => {
+                        let request = ledger.begin(operation);
+                        link.requests.send(request).expect("the host listens");
+                        let reply = link.replies.recv_async().await.expect("the host replies");
+                        assert!(host.session.is_empty(), "{kind:?} reached the session");
+                        assert_eq!(reply.result, Ok(WireOutcome::Done), "{kind:?}");
+                        continue;
+                    }
                     Row::HostOnly(_) | Row::Snapshot(_) => continue,
                 };
                 let ok = expected_result(&operation);
@@ -2653,6 +2960,379 @@ mod tests {
 
     fn named(action: &str) -> String {
         format!("{action} {NAME}")
+    }
+
+    /// Hiding the session from the host's other clients, or showing it again, changes who
+    /// reaches the host's session, so only a link whose policy lets it run shell commands asks
+    /// it, and the host serves it without the session.
+    #[test_case(true ; "private")]
+    #[test_case(false ; "public")]
+    fn privacy_needs_a_link_that_may_run_shell_commands(private: bool) {
+        smol::block_on(async {
+            let operation = WireOperation::SetPrivate { private };
+
+            let capped = refused(&Host::linked(true), operation.clone()).await;
+            let uncapped = refused(&Host::new(), operation).await;
+
+            assert_eq!(
+                capped,
+                Err(WireControlError::Refused {
+                    message: format!("{CHANGE_PRIVACY} {RUNS_CODE}"),
+                })
+            );
+            assert_eq!(uncapped, Ok(WireOutcome::Done));
+        });
+    }
+
+    /// Holding the session's runs for a removal comes before the removal deletes the session's
+    /// files on the host, so a link whose policy keeps it from running shell commands is
+    /// refused before the session hears of it.
+    #[test]
+    fn a_removal_needs_a_link_that_may_run_shell_commands() {
+        smol::block_on(async {
+            let capped = refused(
+                &Host::linked(true),
+                WireOperation::Vacate {
+                    worktree: Some(PathBuf::from(WORKTREE)),
+                },
+            )
+            .await;
+
+            assert_eq!(
+                capped,
+                Err(WireControlError::Refused {
+                    message: format!("{VACATE_WORKTREE} {RUNS_CODE}"),
+                })
+            );
+        });
+    }
+
+    fn planning(plan: PlanTarget) -> WireOperation {
+        WireOperation::SetMode {
+            mode: StoredMode::Plan,
+            kept: false,
+            plan: Some(plan),
+        }
+    }
+
+    fn prompted(plan: PlanTarget) -> WireOperation {
+        WireOperation::QueueSubmit {
+            prompt: WirePrompt {
+                text: PROMPT.into(),
+                plan: Some(plan),
+                ..WirePrompt::default()
+            },
+            admission: PromptAdmission::Queue,
+            plan_choice: None,
+            displayed: false,
+        }
+    }
+
+    fn hosted_plan() -> PlanTarget {
+        PlanTarget::Local(PathBuf::from(HOSTED_PLAN))
+    }
+
+    fn plan_reference() -> PlanTarget {
+        PlanTarget::Remote(PlanRef::new(PLAN_REFERENCE).unwrap())
+    }
+
+    /// The plan a request carries to the session.
+    fn carried_plan(request: SessionRequest) -> Option<PlanTarget> {
+        match request {
+            SessionRequest::Command(SessionCommand::SetMode { plan, .. }) => plan,
+            SessionRequest::Command(SessionCommand::Queue(QueueRequest::Submit {
+                prompt: QueuePrompt::Prepared(input),
+                ..
+            })) => input.plan,
+            _ => None,
+        }
+    }
+
+    /// What the session hears of `operation` on `host`.
+    async fn planned_on(host: &Host, operation: WireOperation) -> Option<PlanTarget> {
+        let mut carried = None;
+        requested(host, operation, |request| carried = carried_plan(request))
+            .await
+            .ok();
+        carried
+    }
+
+    /// The session reads and writes a plan file a controller names on the host, so only a
+    /// link whose policy lets it run shell commands names one, in a prompt or a mode.
+    #[test_case(planning ; "mode")]
+    #[test_case(prompted ; "prompt")]
+    fn a_plan_file_needs_a_link_that_may_run_shell_commands(
+        operation: fn(PlanTarget) -> WireOperation,
+    ) {
+        smol::block_on(async {
+            let capped = refused(&Host::linked(true), operation(hosted_plan())).await;
+            let uncapped = planned_on(&Host::new(), operation(hosted_plan())).await;
+
+            assert_eq!(
+                capped,
+                Err(WireControlError::Refused {
+                    message: format!("{PLAN_IN_FILE} {RUNS_CODE}"),
+                })
+            );
+            assert_eq!(uncapped, Some(hosted_plan()));
+        });
+    }
+
+    /// A plan the host keeps by reference reaches the session from any link.
+    #[test_case(planning ; "mode")]
+    #[test_case(prompted ; "prompt")]
+    fn a_plan_reference_needs_no_link_that_may_run_shell_commands(
+        operation: fn(PlanTarget) -> WireOperation,
+    ) {
+        smol::block_on(async {
+            let carried = planned_on(&Host::linked(true), operation(plan_reference())).await;
+
+            assert_eq!(carried, Some(plan_reference()));
+        });
+    }
+
+    /// A plan the host does not resolve as it resolves the session's own is refused before
+    /// the session hears of it.
+    #[test_case(planning(PlanTarget::Local(PathBuf::from(UNRESOLVED_PLAN))) ; "mode")]
+    #[test_case(prompted(PlanTarget::Local(PathBuf::from(UNRESOLVED_PLAN))) ; "prompt")]
+    fn a_plan_the_host_does_not_resolve_is_refused(operation: WireOperation) {
+        smol::block_on(async {
+            let answered = refused(&Host::new(), operation).await;
+
+            assert_eq!(
+                answered,
+                Err(WireControlError::Refused {
+                    message: format!("{UNRESOLVED_PLAN} {PLAN_NOT_ON_HOST}"),
+                })
+            );
+        });
+    }
+
+    /// The mode a queued prompt carries to the session.
+    fn queued_mode(request: SessionRequest) -> Option<AgentMode> {
+        match request {
+            SessionRequest::Command(SessionCommand::Queue(QueueRequest::Submit {
+                prompt: QueuePrompt::Prepared(input),
+                ..
+            })) => Some(input.mode),
+            _ => None,
+        }
+    }
+
+    /// A tab toggles its mode and queues a prompt at once: the host resolves the prompt only
+    /// once the session answered the pick, so it runs in the mode the tab picked.
+    #[test]
+    fn a_prompt_asked_after_a_pick_runs_in_the_picked_mode() {
+        let host = Host::new();
+        let picked = AgentMode::RemotePlan(PlanRef::new(PLAN_REFERENCE).unwrap());
+        let served = LocalExecutor::new();
+        let (requests, incoming) = flume::unbounded();
+        let (outgoing, _replies) = flume::unbounded();
+        let mut ledger = OperationLedger::default();
+        for operation in [
+            planning(plan_reference()),
+            WireOperation::QueueSubmit {
+                prompt: WirePrompt {
+                    text: PROMPT.into(),
+                    ..WirePrompt::default()
+                },
+                admission: PromptAdmission::Queue,
+                plan_choice: None,
+                displayed: false,
+            },
+        ] {
+            requests
+                .send(ledger.begin(operation))
+                .expect("the host listens");
+        }
+        let rpc = Arc::clone(&host.rpc);
+        let _serving = served.spawn(async move { rpc.serve(incoming, outgoing).await });
+        while served.try_tick() {}
+
+        let Ok(SessionRequest::Command(SessionCommand::SetMode { reply, .. })) =
+            host.session.try_recv()
+        else {
+            panic!("{OTHER_REQUEST}");
+        };
+        reply.send(Ok(ModeSelected {
+            mode: picked.clone(),
+            model: session_model(),
+        }));
+        let mode = smol::block_on(served.run(async {
+            loop {
+                let request = host
+                    .session
+                    .recv_async()
+                    .await
+                    .expect("the host keeps its control");
+                if let Some(mode) = queued_mode(request) {
+                    break mode;
+                }
+            }
+        }));
+
+        assert_eq!(mode, picked);
+    }
+
+    fn mcp_prompt() -> McpPromptRef {
+        McpPromptRef {
+            qualified_name: MCP_PROMPT.into(),
+            arguments: [(MCP_ARGUMENT.into(), PROMPT.into())].into(),
+        }
+    }
+
+    fn mcp_prompted() -> WireOperation {
+        WireOperation::QueueSubmit {
+            prompt: WirePrompt {
+                text: PROMPT.into(),
+                prompt: Some(mcp_prompt()),
+                ..WirePrompt::default()
+            },
+            admission: PromptAdmission::Queue,
+            plan_choice: None,
+            displayed: false,
+        }
+    }
+
+    /// R-6PREAMBLE: the host's own MCP servers expand an MCP prompt a controller picks, so
+    /// only a link whose policy lets it run shell commands names one, and the session gets it.
+    #[test]
+    fn an_mcp_prompt_needs_a_link_that_may_run_shell_commands() {
+        smol::block_on(async {
+            let capped = refused(&Host::linked(true), mcp_prompted()).await;
+            let mut carried = None;
+            requested(&Host::new(), mcp_prompted(), |request| {
+                if let SessionRequest::Command(SessionCommand::Queue(QueueRequest::Submit {
+                    prompt: QueuePrompt::Prepared(input),
+                    ..
+                })) = request
+                {
+                    carried = input.prompt;
+                }
+            })
+            .await
+            .ok();
+
+            assert_eq!(
+                capped,
+                Err(WireControlError::Refused {
+                    message: format!("{RUN_MCP_PROMPT} {RUNS_CODE}"),
+                })
+            );
+            assert_eq!(carried.as_deref(), Some(&mcp_prompt()));
+        });
+    }
+
+    /// A link that drops while it holds the session's runs for a removal lets go of them, as
+    /// it lets go of its other holds, so the session starts what it held.
+    #[test]
+    fn a_dropped_link_lets_go_of_the_runs_it_held_for_a_removal() {
+        smol::block_on(async {
+            let host = Host::new();
+            let link = host.link();
+            let mut ledger = OperationLedger::default();
+            let holding = WireOperation::Vacate {
+                worktree: Some(PathBuf::from(WORKTREE)),
+            };
+            let (_, held) = round_trip(&host, &link, &mut ledger, holding).await;
+
+            drop(link);
+            host.answer_release().await;
+            let lifted = host.command().await;
+
+            assert_eq!(held, Ok(WireOutcome::Flag { value: false }));
+            assert!(
+                matches!(
+                    lifted,
+                    SessionCommand::HoldForRemoval { worktree: None, .. }
+                ),
+                "{REMOVAL_HOLD_KEPT}"
+            );
+        });
+    }
+
+    /// How a link lets go of the hold it took for its tab's workspace transition.
+    enum TransitionRelease {
+        Asked,
+        Moved,
+        Dropped,
+    }
+
+    fn holding_transition(hold: bool) -> WireOperation {
+        WireOperation::HoldTransition {
+            hold,
+            workflow: true,
+        }
+    }
+
+    /// A link holds the session's background tasks still for its tab's workspace transition
+    /// until it lets go, until the move it asks of the session takes over, or until it drops.
+    #[test_case(TransitionRelease::Asked ; "asked")]
+    #[test_case(TransitionRelease::Moved ; "moved")]
+    #[test_case(TransitionRelease::Dropped ; "dropped")]
+    fn a_transition_hold_holds_the_sessions_tasks_until_let_go(release: TransitionRelease) {
+        smol::block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let tasks = task_runtime(&temp).await;
+            let host = Host::serving(false, Some(tasks.clone()));
+            let link = host.link();
+            let mut ledger = OperationLedger::default();
+            link.requests
+                .send(ledger.begin(holding_transition(true)))
+                .expect("the host listens");
+            let held = link.replies.recv_async().await.expect("the host replies");
+            let refused_while_held = tasks.suspend().is_err();
+
+            match release {
+                TransitionRelease::Asked => {
+                    link.requests
+                        .send(ledger.begin(holding_transition(false)))
+                        .expect("the host listens");
+                    link.replies.recv_async().await.expect("the host replies");
+                }
+                TransitionRelease::Moved => {
+                    let moving = WireOperation::Transition {
+                        transition: WireTransition::Rebind {
+                            cwd: PathBuf::from(WORKTREE),
+                        },
+                    };
+                    let (kind, moved) = round_trip(&host, &link, &mut ledger, moving).await;
+                    assert_eq!(kind, SessionCommandKind::Transition);
+                    assert!(moved.is_ok(), "{moved:?}");
+                }
+                TransitionRelease::Dropped => {
+                    drop(link);
+                    host.answer_release().await;
+                }
+            }
+            let let_go = tasks.suspend().is_ok();
+
+            assert_eq!(held.result, Ok(WireOutcome::Done));
+            assert!(refused_while_held, "{TRANSITION_UNHELD}");
+            assert!(let_go, "{TRANSITION_HOLD_KEPT}");
+            tasks.shutdown().await.unwrap();
+        });
+    }
+
+    /// Holding the session's work for a workspace change moves where its code runs, so only a
+    /// link whose policy lets it run shell commands asks it, and the host holds it without the
+    /// session. Letting go needs no such link.
+    #[test]
+    fn a_transition_hold_needs_a_link_that_may_run_shell_commands() {
+        smol::block_on(async {
+            let capped = refused(&Host::linked(true), holding_transition(true)).await;
+            let released = refused(&Host::linked(true), holding_transition(false)).await;
+            let uncapped = refused(&Host::new(), holding_transition(true)).await;
+
+            assert_eq!(
+                capped,
+                Err(WireControlError::Refused {
+                    message: format!("{HOLD_TRANSITION} {RUNS_CODE}"),
+                })
+            );
+            assert_eq!(released, Ok(WireOutcome::Done));
+            assert_eq!(uncapped, Ok(WireOutcome::Done));
+        });
     }
 
     /// What runs code on the host needs a link whose policy lets it run shell commands, and a

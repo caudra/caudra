@@ -1,4 +1,6 @@
 use std::convert::identity;
+#[cfg(test)]
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::slice;
 use std::sync::Arc;
@@ -31,8 +33,6 @@ use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{SessionLease, StoredMode, normalize_title};
 use caudra_storage::thinking::StoredThinking;
 use caudra_workspace::WorkspaceCursor;
-#[cfg(test)]
-use flume::TryRecvError;
 use flume::{Receiver, Selector, Sender};
 
 use crate::agent::{AgentHandles, ModelSlot, REOPEN_ABANDONED, ReopenAttach, Reopening};
@@ -277,18 +277,14 @@ impl SessionControls<'_> {
                 }
             };
             if same_workspace {
-                held.push((
-                    runtime.id(),
-                    runtime.handles.background(),
-                    runtime.handles.workflow_handle(),
-                ));
+                held.push((runtime.id(), runtime.handles.transition_source(true)));
             }
         }
         Ok(async move {
             let mut transitions = Vec::with_capacity(held.len());
-            for (session_id, background, workflow) in held {
+            for (session_id, source) in held {
                 transitions.push(
-                    SessionTransition::reserve_held(background, workflow)
+                    SessionTransition::reserve_held(source)
                         .await
                         .map_err(|_| ControlError::Busy { session_id })?,
                 );
@@ -415,8 +411,7 @@ pub(super) fn prepare_workspace_rebind(
         .map(|&index| {
             let handles = &sessions[index].handles;
             smol::block_on(SessionTransition::reserve_held(
-                handles.background(),
-                handles.workflow_handle(),
+                handles.transition_source(true),
             ))
             .map_err(ControlError::Failed)
         })
@@ -458,13 +453,19 @@ impl SessionRuntime {
         }
         .apply(0, request(reply));
         loop {
-            match answer.try_recv() {
-                Ok(answered) => return answered,
-                Err(TryRecvError::Disconnected) => return Err(ControlError::Closed),
-                Err(TryRecvError::Empty) => ctx
-                    .replies
-                    .received
-                    .recv_timeout(CONTROL_DEADLINE)
+            if let Ok(answered) = answer.try_recv() {
+                return answered;
+            }
+            let next = Selector::new()
+                .recv(&answer, |answered| {
+                    ControlFlow::Break(answered.unwrap_or(Err(ControlError::Closed)))
+                })
+                .recv(&ctx.replies.received, ControlFlow::Continue)
+                .wait_timeout(CONTROL_DEADLINE)
+                .expect(CONTROL_UNANSWERED);
+            match next {
+                ControlFlow::Break(answered) => return answered,
+                ControlFlow::Continue(landing) => landing
                     .expect(CONTROL_UNANSWERED)
                     .land(slice::from_mut(self)),
             }
@@ -673,6 +674,10 @@ impl SessionRuntime {
             }
             command @ SessionCommand::Aside(_) => self.handles.forward(command),
             SessionCommand::Goal(request) => self.apply_goal_request(request),
+            command @ SessionCommand::Autopilot {
+                request: AutopilotRequest::Engage { goal: Some(_) },
+                ..
+            } if !self.app.runtime_in_process => self.handles.forward(command),
             SessionCommand::Autopilot { request, reply } => {
                 let goal = match request {
                     AutopilotRequest::Engage {
@@ -776,7 +781,11 @@ impl SessionRuntime {
             }
             SessionCommand::Compact { reply } => {
                 self.reset_run_notifications();
-                reply.send(self.handles.queue.compact(None, None).map(drop));
+                let compacting = self.handles.queue.compact(None, None);
+                if let Ok(id) = compacting {
+                    self.app.queue.ask_host(QueueAsk::Compact(id));
+                }
+                reply.send(compacting.map(drop));
             }
             SessionCommand::Run { command, reply } => {
                 reply.send(self.handles.run_command(command));
@@ -819,9 +828,19 @@ impl SessionRuntime {
             SessionCommand::SaveClientState { reply, .. } => reply.send(Err(
                 ControlError::Unsupported(UnsupportedControl::ClientState),
             )),
+            SessionCommand::SetPrivate { reply, .. } => {
+                reply.send(Err(ControlError::Unsupported(UnsupportedControl::Privacy)))
+            }
+            SessionCommand::HoldForRemoval { reply, .. } => {
+                reply.send(Err(ControlError::Unsupported(UnsupportedControl::Vacate)))
+            }
+            SessionCommand::HoldTransition { reply, .. } => {
+                reply.send(Err(ControlError::Unsupported(UnsupportedControl::Tasks)))
+            }
             SessionCommand::CommitSelection { reply, .. } => reply.send(Err(
                 ControlError::Unsupported(UnsupportedControl::SelectSettings),
             )),
+            SessionCommand::AdoptSelection { reply } => reply.send(Ok(())),
         }
     }
 
@@ -874,6 +893,7 @@ impl SessionRuntime {
                 id,
                 input,
                 admission: PromptAdmission::Queue,
+                displayed: true,
             });
         }
         Ok(id)
@@ -916,6 +936,15 @@ impl SessionRuntime {
         self.app.commit_mode_pick();
     }
 
+    /// The host of a joined tab puts a pick in force once its session settles, so it hears
+    /// first that the tab keeps the session from settling, as the tab's own loop would not
+    /// put the pick in force.
+    fn hold_unsettled_host(&self) {
+        if !self.app.runtime_in_process && !self.next_turn_ready() {
+            self.handles.allow_next_turn(false);
+        }
+    }
+
     /// Has the session's runtime select `mode`, planning in `plan` if the tab names one and
     /// leaving the session on the model `model` names, and shows what it selected.
     fn select_mode(
@@ -924,6 +953,7 @@ impl SessionRuntime {
         plan: Option<PlanTarget>,
         model: ModeModel,
     ) -> Result<ModeSelected, ControlError> {
+        self.hold_unsettled_host();
         let (forwarded, answer) = ControlReply::channel();
         self.handles.forward(SessionCommand::SetMode {
             mode,
@@ -1054,10 +1084,9 @@ impl SessionRuntime {
                         controller,
                         plan_choice,
                     ),
-                    QueuePrompt::Prepared(input) => {
-                        self.app
-                            .submit_prepared_prompt(input, admission, controller, plan_choice)
-                    }
+                    QueuePrompt::Prepared(input) | QueuePrompt::Shown(input) => self
+                        .app
+                        .submit_prepared_prompt(input, admission, controller, plan_choice),
                 };
                 let result = match outcome {
                     SubmitOutcome::Started(effects) => {
@@ -1192,6 +1221,9 @@ impl SessionRuntime {
 
     fn apply_goal_request(&mut self, request: GoalRequest) {
         match request {
+            set @ GoalRequest::Set { .. } if !self.app.runtime_in_process => {
+                self.handles.forward(SessionCommand::Goal(set));
+            }
             GoalRequest::Set { condition, reply } => {
                 let outcome = self.app.admit_goal(condition.trim());
                 reply.send(Ok(self.finish_goal_submission(outcome)));
@@ -1491,7 +1523,13 @@ impl SessionRuntime {
                 self.app.state.system_prompt_profile.clone_from(&profile);
                 self.app.invalidate_permission_authority();
                 self.app.checkpoint_now();
-                let receipt = self.take_transition(Swap::Profile(profile))?;
+                let receipt = self.take_transition(
+                    Swap::Profile(profile.clone()),
+                    Transition::Profile {
+                        name: name.clone(),
+                        profile,
+                    },
+                )?;
                 self.app.flash(format!("System prompt: {name}"));
                 self.app.sync_automation_profile();
                 Ok(receipt)
@@ -1545,6 +1583,10 @@ impl SessionRuntime {
         match target {
             WorkspaceRebindTarget::Local { cwd, permissions } => {
                 self.refuse_busy_rebind()?;
+                let on_host = Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
+                    cwd: cwd.clone(),
+                    permissions: permissions.clone(),
+                }));
                 self.app.install_working_directory(&cwd, permissions);
                 self.app.checkpoint_now();
                 let mcp = ctx.mcp_for(&cwd);
@@ -1552,10 +1594,13 @@ impl SessionRuntime {
                 self.handles.mcp_config_errors = mcp.errors();
                 self.app.adopt_mcp_reader(self.handles.mcp_reader());
                 self.app.set_mcp_config_errors(mcp.errors());
-                let receipt = self.take_transition(Swap::Local {
-                    cwd,
-                    mcp: Some(mcp.handle.clone()),
-                });
+                let receipt = self.take_transition(
+                    Swap::Local {
+                        cwd,
+                        mcp: Some(mcp.handle.clone()),
+                    },
+                    on_host,
+                );
                 self.mcp = mcp;
                 receipt
             }
@@ -1681,8 +1726,14 @@ impl SessionRuntime {
         Ok(None)
     }
 
-    fn take_transition(&mut self, swap: Swap) -> Result<TransitionReceipt, ControlError> {
-        self.open_transition(|handles, app| handles.transition(swap, app))
+    /// Moves the session at a new boundary: it takes `swap` up in process, and a copy's host
+    /// takes `on_host` up as it resolves it.
+    fn take_transition(
+        &mut self,
+        swap: Swap,
+        on_host: Transition,
+    ) -> Result<TransitionReceipt, ControlError> {
+        self.open_transition(|handles, app| handles.transition_or_ask_host(swap, on_host, app))
     }
 
     /// Opens a transition's boundary through `open`, at which the session
@@ -1763,6 +1814,8 @@ mod reverts;
 mod tests {
     use std::collections::HashMap;
     use std::env;
+    #[cfg(unix)]
+    use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::Arc;
@@ -1771,6 +1824,12 @@ mod tests {
     use std::time::SystemTime;
     use std::time::{Duration, Instant};
 
+    #[cfg(unix)]
+    use caudra_acp::AcpHost;
+    #[cfg(unix)]
+    use caudra_acp::native::{HOLD_TRANSITION, PLAN_NOT_ON_HOST, RUN_MCP_PROMPT, VACATE_WORKTREE};
+    #[cfg(unix)]
+    use caudra_agent::agent::aside::AsideChange;
     use caudra_agent::background::{BackgroundTasks, MAX_REQUEST_BYTES};
     use caudra_agent::headless::{GuideError, RewindError, TitleError};
     use caudra_agent::learning::LearnerHandle;
@@ -1779,6 +1838,7 @@ mod tests {
     #[cfg(unix)]
     use caudra_agent::peers::{ReleaseRequest, ReleaseWhen};
     use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
+    use caudra_agent::resume_testing::remote_workspace;
     use caudra_agent::session::changes::{ChangeStores, REPEAT_TO_CONFIRM, REVERT_ADOPTED};
     use caudra_agent::session::control::{
         AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
@@ -1794,7 +1854,9 @@ mod tests {
     #[cfg(unix)]
     use caudra_agent::session::control::{Departed, LeaveOrder};
     use caudra_agent::session::persist::SessionWriter;
-    use caudra_agent::session::{SessionEvent, SessionReadResources, SessionStateChange};
+    use caudra_agent::session::{
+        SessionEvent, SessionReadResources, SessionSnapshot, SessionStateChange,
+    };
     use caudra_agent::worktree::{
         CLOSING_WITHIN, Changes, RemoveRequest, Request as WorktreeRequest,
     };
@@ -1816,6 +1878,8 @@ mod tests {
     use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::local_documents::LocalDocumentStore;
     use caudra_storage::projects::workspace_key;
+    #[cfg(unix)]
+    use caudra_storage::sessions::PermissionMode;
     use caudra_storage::sessions::{
         MAX_TITLE_BYTES, RecordCoverage, SessionDatabase, SessionLease, SessionMeta,
         SessionRelocation, StoredMode,
@@ -1825,10 +1889,7 @@ mod tests {
     use caudra_storage::{StateDir, model, state};
     use caudra_terminal_host::status::PaneState;
     use caudra_workflow::WorkflowRequest;
-    use caudra_workspace::{
-        CwdHandle, WorkspaceCapabilities, WorkspaceChangeService, WorkspaceCursor, WorkspaceHandle,
-        WorkspaceServices, WorkspaceSession,
-    };
+    use caudra_workspace::{DirectoryNavigation, WorkspaceChangeService};
     use crossterm::event::{Event, KeyCode};
     use flume::TryRecvError;
     use futures_lite::future;
@@ -1843,38 +1904,57 @@ mod tests {
         WORKSPACE_CURSOR_CHANGED, prepare_workspace_rebind,
     };
     use crate::agent::{ModelSlot, shared_queue};
+    #[cfg(unix)]
+    use crate::app::ASKED_FROM_PREFIX;
     use crate::app::file_revert::tests::{Call, PROMPT, ScriptedChanges, Turns, script, two_turns};
     use crate::app::mode::{Mode, PlanState};
     use crate::app::prefs::Prefs;
     use crate::app::shell::ShellEvent;
     use crate::app::step::{Restore, Step};
-    use crate::app::tests::{
-        BtwScript, EmptyRemoteAssets, gated_provider, private_tempdir, remote_workspace_session,
-    };
+    use crate::app::tests::{BtwScript, gated_provider, private_tempdir, remote_workspace_session};
     use crate::app::{
         App, FAST_UNSUPPORTED_MSG, Msg, REVERT_BUSY_MSG, THINKING_UNSUPPORTED_MSG, prefs,
     };
+    #[cfg(unix)]
+    use crate::chat::COMPACTION_BORDER_TEXT;
     use crate::components::goal_panel::NO_GOAL;
+    #[cfg(unix)]
+    use crate::components::test_model;
     use crate::components::usage_modal::UsageFetchState;
     use crate::components::{Action, DisplayRole, DisplaySource, Status, key};
+    #[cfg(unix)]
+    use crate::event_loop::WORK_NOT_RESTARTED;
     use crate::event_loop::config_reload::tests::tab_roots_only;
+    #[cfg(unix)]
+    use crate::event_loop::peers::RELEASE_JOINED;
     use crate::event_loop::restore_hold::RestoreHoldRequest;
     use crate::event_loop::root_mcp::RootMcp;
     use crate::event_loop::tests::{
-        drive_while, idle_runtime_tripwired, idle_runtime_with_context, quiet_event_loop,
-        stored_runtime_prepared, tripwire_writer, undrawn_terminal,
+        drive_while, idle_runtime_configured, idle_runtime_tripwired, idle_runtime_with_context,
+        quiet_event_loop, stored_runtime_prepared, tripwire_writer, undrawn_terminal,
     };
     use crate::event_loop::{
         CWD_BUSY_ERR, EventLoop, GeneratedTitle, Handoff, PendingRelocation, RemovalProgress,
         SessionRuntime, SessionTransition, SpawnCtx, WORKSPACE_UNSETTLED, Wake, canonical_cwd,
     };
     use crate::loading_screen::LoadProgress;
+    #[cfg(unix)]
+    use crate::test_host::{
+        capped, joined_opener_on, opener_hosted, runtime_workflow, serving_host,
+    };
+    use crate::test_host::{
+        runtime_cancels, runtime_events, runtime_history, runtime_learner, runtime_queue,
+        runtime_stored_history,
+    };
     use crate::{AppSession, SessionTab};
 
     const EARLIER_TITLE: &str = "earlier controller";
     const LOCAL_TITLE: &str = "local controller";
     const LATER_TITLE: &str = "later controller";
     const PREVIOUS_PROFILE: &str = "previous";
+    #[cfg(unix)]
+    const MOVE_NOT_TAKEN: &str =
+        "the session must take up a move its tab made wherever the session runs";
     const INPUT_TEXT: &str = "prepared input";
     const INPUT_PREAMBLE: &str = "existing preamble";
     const SHELL_RESULT: &str = "shell result";
@@ -1883,6 +1963,7 @@ mod tests {
     const REPLY_DEADLINE: Duration = Duration::from_secs(60);
     const REMOTE_TARGET: &str = "the rebind target is a remote one";
     const STEP_NEVER_LANDED: &str = "the tab's step never landed";
+    const QUEUE_DISAGREED: &str = "the tab never showed the queue its session's runtime holds";
     const RAN_DURING_RESTORE: &str =
         "a controller's prompt must queue and wait while the tab's own restore holds the turn";
     const NEVER_RAN_AFTER_RESTORE: &str = "a prompt queued during a restore never ran after it";
@@ -1934,12 +2015,24 @@ mod tests {
     #[cfg(unix)]
     const NEVER_HANDED_BACK: &str = "the tab's runtime never handed the removal back to the loop";
     #[cfg(unix)]
+    const BLOCKED_STORE: &str = "not-a-directory";
+    #[cfg(unix)]
+    const RESTART_UNSAID: &str =
+        "a failed /clear must say on screen whether the session that stays restarted its work";
+    #[cfg(unix)]
+    const ASIDE_NEVER_STARTED: &str = "the tab never heard the side question it asked start";
+    #[cfg(unix)]
+    const ASIDE_NOT_SHOWN: &str = "the side question the tab asked has no window";
+    #[cfg(unix)]
+    const ASKED_ELSEWHERE: &str = "a side question the tab asked showed as asked elsewhere";
+    #[cfg(unix)]
     const LEFT_MID_STEP: &str = "a tab was taken away while its step was pending";
     const CD_STALLED: &str = "a remote cd must not wait on the session's runtime";
     #[cfg(unix)]
     const NEVER_LEFT: &str = "a tab whose step landed was never taken away";
     const LIVE_TASK: &str = "live-task";
     const REMOTE_PLATFORM: &str = "linux";
+    const REMOTE_BINDING: &str = "tab";
     const OTHER_TASK: &str = "other-task";
     const NO_RETRY_WAKE: &str = "task retry did not wake the pending wait";
     const LEARNER_PROJECT: &str = "controlled-project";
@@ -1978,6 +2071,7 @@ mod tests {
     const NO_REPLACEMENT: &str = "expected a replacement session";
     const VACATED_ROOT: &str = "/projects/removed";
     const NO_REASONING_SENT: &str = "the prompted run never reached the provider";
+    const PROMPT_SHOWN_ONCE: &str = "a prompt the tab sends shows once in its chat";
     const IDLE_SWITCH_REACHED_RUN: &str = "a main switch made while idle reached the next run";
     const NO_RUN_STARTED: &str = "the tab's runtime never started the run";
     const PLAN_FILE: &str = "plan.md";
@@ -2155,7 +2249,8 @@ mod tests {
         next_cancelled: bool,
     ) {
         let (mut runtime, ctx) = idle_runtime_with_context();
-        let draining = runtime.handles.cancels.arm(PREVIOUS_RUN);
+        let cancels = runtime_cancels(&runtime.handles);
+        let draining = cancels.arm(PREVIOUS_RUN);
         runtime.app.run_id = CURRENT_RUN;
         runtime.app.status = Status::Streaming;
         runtime.app.cancelling_run = Some(PREVIOUS_RUN);
@@ -2167,7 +2262,7 @@ mod tests {
         );
         assert_eq!(draining.token().is_cancelled(), draining_cancelled);
         drop(draining);
-        let next = runtime.handles.cancels.arm(CURRENT_RUN);
+        let next = cancels.arm(CURRENT_RUN);
         assert_eq!(next.token().is_cancelled(), next_cancelled);
         runtime.handles.cancel();
     }
@@ -2497,7 +2592,6 @@ mod tests {
         SpawnCtx,
         flume::Receiver<(ThinkingConfig, bool)>,
     ) {
-        let (mut runtime, ctx) = idle_runtime_with_context();
         let (requests, sent) = flume::unbounded();
         let model = Model::from_spec(REASONING_MODEL).unwrap();
         let slot = Arc::new(ModelSlot {
@@ -2505,7 +2599,8 @@ mod tests {
             provider: Arc::new(ReasoningRecorder { requests, hold }),
             home: None,
         });
-        runtime.handles.model_slot.store(Arc::clone(&slot));
+        let (mut runtime, ctx) =
+            idle_runtime_configured(|ctx| ctx.model_slot.store(Arc::clone(&slot)));
         runtime.handles.effective_model_slot.store(slot);
         runtime.app.update_model(&model);
         (runtime, ctx, sent)
@@ -2522,6 +2617,42 @@ mod tests {
         runtime
             .control(|reply| SessionCommand::SendInput { input, reply }, ctx)
             .unwrap();
+    }
+
+    #[test]
+    fn a_prompt_the_tab_sends_shows_once_in_its_chat() {
+        let (mut runtime, ctx, sent) = reasoning_runtime(false);
+        runtime.app.status = Status::Idle;
+        runtime.handle_native_input(Msg::Paste(LOCAL_PROMPT.into()));
+        let actions = runtime.handle_native_input(Msg::Key(key(KeyCode::Enter)));
+        let Some(Action::SendMessage(input)) = actions.into_iter().next() else {
+            panic!("{EXPECTED_MESSAGE}");
+        };
+        let (reply, answer) = ControlReply::channel();
+        runtime.apply_own_command(SessionCommand::SendInput { input, reply }, &ctx);
+        answer.recv_timeout(REPLY_DEADLINE).unwrap().unwrap();
+        sent.recv_timeout(REPLY_DEADLINE).expect(NO_REASONING_SENT);
+        loop {
+            let envelope = runtime
+                .handles
+                .agent_rx
+                .recv_timeout(REPLY_DEADLINE)
+                .unwrap();
+            let drained = envelope.run_id == runtime.app.run_id
+                && matches!(envelope.event, AgentEvent::QueueDrained);
+            runtime.handle_agent(Box::new(envelope));
+            if drained {
+                break;
+            }
+        }
+
+        let chat = &runtime.app.chats[0];
+        let shown = (0..chat.message_count())
+            .filter_map(|index| chat.message_at(index))
+            .filter(|message| message.text == LOCAL_PROMPT)
+            .count();
+        assert_eq!(shown, 1, "{PROMPT_SHOWN_ONCE}");
+        runtime.handles.cancel();
     }
 
     #[test]
@@ -2589,7 +2720,11 @@ mod tests {
 
     #[test]
     fn the_app_follows_the_selection_its_runtime_announces() {
-        let (mut runtime, _ctx, _sent) = reasoning_runtime(false);
+        let (mut runtime, _ctx) = idle_runtime_with_context();
+        assert_ne!(runtime.app.session_selection.model, REASONING_MODEL);
+        runtime
+            .app
+            .update_model(&Model::from_spec(REASONING_MODEL).unwrap());
         runtime
             .app
             .usage_slot
@@ -3165,26 +3300,13 @@ mod tests {
         }
     }
 
-    /// A rebind of `runtime`'s session, which the tab reopens on a remote workspace first.
+    /// A rebind of `runtime`'s session to `NEXT_DIRECTORY`, as the remote workspace the tab
+    /// reopens it on first resolves the move for whoever runs the session.
     fn remote_rebind_target(
         runtime: &mut SessionRuntime,
         ctx: &mut SpawnCtx,
     ) -> WorkspaceRebindTarget {
-        let original = remote_workspace_session();
-        let workspace = WorkspaceSession::new(
-            WorkspaceHandle::new(
-                original.binding().authority().clone(),
-                WorkspaceCapabilities::default(),
-                WorkspaceServices {
-                    assets: Some(Arc::new(EmptyRemoteAssets)),
-                    ..Default::default()
-                },
-            )
-            .unwrap(),
-            original.binding().clone(),
-            original.cursor().clone(),
-        )
-        .unwrap();
+        let (workspace, _) = remote_workspace(REMOTE_BINDING, "");
         let binding = StoredWorkspaceBinding::new_with_cursor(
             workspace.binding().clone(),
             workspace.cursor().clone(),
@@ -3206,19 +3328,23 @@ mod tests {
         ctx.remote_platform = Some(REMOTE_PLATFORM.into());
         ctx.host_cwd = Some(env::current_dir().unwrap());
         runtime.open_session(ctx).unwrap();
-        let next = WorkspaceCursor::new(
-            workspace.binding(),
-            workspace.cursor().scope().clone(),
-            workspace.cursor().generation(),
-            CwdHandle::new(NEXT_DIRECTORY).unwrap(),
-        );
+        let resolved = smol::block_on(
+            workspace
+                .workspace()
+                .services()
+                .read
+                .as_ref()
+                .unwrap()
+                .navigate_directory(
+                    workspace.binding(),
+                    workspace.cursor(),
+                    &DirectoryNavigation::new(NEXT_DIRECTORY).unwrap(),
+                ),
+        )
+        .unwrap();
+        let next = resolved.cursor.clone();
         let change = RemoteDirectoryChange {
-            workspace: WorkspaceSession::new(
-                workspace.workspace().clone(),
-                workspace.binding().clone(),
-                next.clone(),
-            )
-            .unwrap(),
+            workspace: workspace.with_cursor(resolved).unwrap(),
             binding: binding.with_cursor(next).unwrap(),
             context,
             display_path: NEXT_DIRECTORY.into(),
@@ -3261,9 +3387,10 @@ mod tests {
             assert_eq!(runtime.app.state.session.cwd, ".");
             assert_eq!(runtime.app.run_id, before);
         } else {
-            result.unwrap();
+            let receipt = result.unwrap();
             assert_eq!(runtime.app.state.session.cwd, NEXT_DIRECTORY);
-            assert_eq!(runtime.app.run_id, before + 1);
+            assert!(receipt.boundary_run_id >= before);
+            assert_eq!(runtime.app.run_id, receipt.boundary_run_id);
             let persisted =
                 crate::load_app_session(runtime.app.state.session.id, &runtime.app.storage)
                     .unwrap();
@@ -3513,7 +3640,7 @@ mod tests {
             ctx.config.features = ctx.config.features.with(Feature::Workflows);
         });
         let id = runtime.id();
-        let workflow = runtime.handles.workflow_handle().expect(PARK_NEVER_ENTERED);
+        let workflow = runtime_workflow(&runtime.handles).expect(PARK_NEVER_ENTERED);
         let (entered, parked) = flume::bounded(1);
         let (lift, release) = flume::bounded::<()>(1);
         smol::spawn(async move { workflow.park(entered, release).await }).detach();
@@ -3842,20 +3969,89 @@ mod tests {
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
 
+        let refused = sandbox_refusal(&mut event_loop);
+        let _ = stored.send(());
+
+        assert!(!watchdog.join().unwrap(), "{TAB_SAVED_ITSELF}");
+        assert_eq!(refused, None);
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    /// Why the loop refused a sandbox transition, once the saves it waits on landed.
+    fn sandbox_refusal(event_loop: &mut EventLoop<'_>) -> Option<String> {
         let deadline = Instant::now() + REPLY_DEADLINE;
-        let admitted = loop {
+        loop {
             match event_loop.sandbox_gate(true) {
                 Ok(None) => assert!(Instant::now() < deadline, "{TAB_SAVES_NEVER_LANDED}"),
-                gated => break gated,
+                gated => return gated.err(),
             }
             if let Some(wake) = event_loop.next_wake(SAVE_POLL) {
                 event_loop.handle_wake(wake).unwrap();
             }
-        };
-        let _ = stored.send(());
+        }
+    }
 
-        assert!(!watchdog.join().unwrap(), "{TAB_SAVED_ITSELF}");
-        assert_eq!(admitted.err(), None);
+    /// What a tab asks that waits on the tab's save first.
+    #[cfg(unix)]
+    #[derive(Debug, Clone, Copy)]
+    enum SavedFirst {
+        Relocation,
+        Sandbox,
+        LocalCd,
+        Exit,
+    }
+
+    /// R-6SAVE: only the tab that opened a session saves its client state, so a joined tab
+    /// answers its own save at once, and a relocation, a sandbox change, a local cd and an
+    /// exit each go through on it as on a tab that holds the session's slot.
+    #[cfg(unix)]
+    #[test_case(SavedFirst::Relocation, false ; "relocation_in_place")]
+    #[test_case(SavedFirst::Relocation, true ; "relocation_joined")]
+    #[test_case(SavedFirst::Sandbox, false ; "sandbox_in_place")]
+    #[test_case(SavedFirst::Sandbox, true ; "sandbox_joined")]
+    #[test_case(SavedFirst::LocalCd, false ; "local_cd_in_place")]
+    #[test_case(SavedFirst::LocalCd, true ; "local_cd_joined")]
+    #[test_case(SavedFirst::Exit, false ; "exit_in_place")]
+    #[test_case(SavedFirst::Exit, true ; "exit_joined")]
+    fn what_waits_on_the_tabs_save_goes_through_wherever_it_runs(asked: SavedFirst, joined: bool) {
+        let (runtime, ctx) = stored_runtime_prepared(|app, ctx| {
+            ctx.opener = opener_hosted(ctx.storage.clone(), test_model(), joined);
+            crate::push_history_message(app.state.session_mut(), Message::user(INPUT_TEXT.into()));
+        });
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let destination = tempfile::tempdir().unwrap();
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = match asked {
+            SavedFirst::Relocation => {
+                relocating_loop(&mut terminal, runtime, ctx, destination.path())
+            }
+            _ => quiet_event_loop(&mut terminal, vec![runtime], ctx, reload),
+        };
+
+        match asked {
+            SavedFirst::Relocation => {
+                land_tab_saves(&mut event_loop);
+                let flashed = event_loop.sessions[0].app.status_bar.flash_text();
+                assert!(event_loop.relocation.is_some(), "{flashed:?}");
+                event_loop.relocation = None;
+            }
+            SavedFirst::Sandbox => assert_eq!(sandbox_refusal(&mut event_loop), None),
+            SavedFirst::LocalCd => {
+                let cwd = canonical_cwd(destination.path()).unwrap();
+                assert!(event_loop.change_working_directory_now(0, cwd.clone()));
+                land_tab_saves(&mut event_loop);
+                let flashed = format!("cd {}", cwd.display());
+                assert_eq!(
+                    event_loop.sessions[0].app.status_bar.flash_text(),
+                    Some(flashed.as_str())
+                );
+            }
+            SavedFirst::Exit => {
+                let exited = event_loop.shutdown(PaneState::Idle);
+                assert!(exited.is_ok(), "{:?}", exited.err());
+                return;
+            }
+        }
         event_loop.sessions.remove(0).handles.cancel();
     }
 
@@ -4304,8 +4500,7 @@ mod tests {
             .set_input(GUARDED_DRAFT.into());
         let handles = &event_loop.sessions[0].handles;
         let reserved = smol::block_on(SessionTransition::reserve_held(
-            handles.background(),
-            handles.workflow_handle(),
+            handles.transition_source(true),
         ))
         .unwrap();
         event_loop.sessions[0].restore_transitions.push(reserved);
@@ -4566,18 +4761,436 @@ mod tests {
         let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        let (agreed, order) = removal_asked(&mut event_loop, &destination);
+        let gone = told_to_go(&mut event_loop, order);
+
+        assert!(matches!(agreed, Ok(Ok(()))), "{NEVER_AGREED}");
+        assert!(
+            matches!(&gone, Some(Ok(Departed::Moved(cwd))) if *cwd == destination),
+            "{gone:?}"
+        );
+        event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    /// R-6VACATE: a removal moves the only tab to the main checkout as the tab decides, and the
+    /// session works on there, whether the tab holds the session's slot or joined a session
+    /// its host owns.
+    #[cfg(unix)]
+    #[test_case(false ; "in_place")]
+    #[test_case(true ; "joined")]
+    fn a_removal_moves_the_session_out_wherever_it_runs(joined: bool) {
+        let (runtime, ctx) = hosted_runtime(joined);
+        let main = tempfile::tempdir().unwrap();
+        let destination = canonical_cwd(main.path()).unwrap();
+        let watcher = runtime.handles.events.subscribe();
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        let (agreed, order) = removal_asked(&mut event_loop, &destination);
+        let gone = told_to_go(&mut event_loop, order);
+        let moved = within_deadline(async {
+            while let Ok(event) = watcher.recv_event_async().await {
+                if let SessionEvent::Boundary(snapshot) = event
+                    && snapshot.cwd.as_ref() == Some(&destination)
+                {
+                    return true;
+                }
+            }
+            false
+        });
+        event_loop.sessions.remove(0).handles.cancel();
+
+        assert!(matches!(agreed, Ok(Ok(()))), "{NEVER_AGREED}");
+        assert!(
+            matches!(&gone, Some(Ok(Departed::Moved(cwd))) if *cwd == destination),
+            "{gone:?}"
+        );
+        assert_eq!(moved, Some(true), "{MOVE_NOT_TAKEN}");
+    }
+
+    /// R-6VACATE: a link whose policy keeps it from running shell commands refuses a removal
+    /// of the worktree a joined tab's session works in, naming why, and the tab stays and
+    /// takes prompts.
+    #[cfg(unix)]
+    #[test]
+    fn a_capped_link_refuses_a_removal_for_a_joined_tab() {
+        let mut host = None;
+        let (runtime, ctx) = idle_runtime_configured(|ctx| {
+            let serving = serving_host(ctx.storage.clone(), test_model());
+            ctx.opener = joined_opener_on(&serving, Some(capped(PermissionMode::Ask)));
+            host = Some(serving);
+        });
+        let main = tempfile::tempdir().unwrap();
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        let (agreed, _order) = removal_asked(&mut event_loop, main.path());
+
+        assert!(
+            matches!(&agreed, Ok(Err(ControlError::Failed(reason))) if reason.starts_with(VACATE_WORKTREE)),
+            "{agreed:?}"
+        );
+        let tab = &event_loop.sessions[0];
+        assert!(tab.vacating.is_none());
+        assert!(!tab.app.being_removed);
+        assert_eq!(tab.app.check_run_admission(), Ok(()));
+        event_loop.sessions.remove(0).handles.cancel();
+        drop(host);
+    }
+
+    /// R-6HOLD: a link whose policy keeps it from running shell commands refuses the hold a
+    /// local `/cd` takes of a joined tab's session, naming why, and the process and the tab
+    /// stay where they were.
+    #[cfg(unix)]
+    #[test]
+    fn a_capped_link_refuses_a_local_cd_for_a_joined_tab() {
+        let mut host = None;
+        let (runtime, ctx) = idle_runtime_configured(|ctx| {
+            let serving = serving_host(ctx.storage.clone(), test_model());
+            ctx.opener = joined_opener_on(&serving, Some(capped(PermissionMode::Ask)));
+            host = Some(serving);
+        });
+        let process = env::current_dir().unwrap();
+        let tab = runtime.app.state.session.cwd.clone();
+        let destination = tempfile::tempdir().unwrap();
+        let reload = tab_roots_only(Path::new(&tab));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        let moved =
+            event_loop.change_working_directory_now(0, canonical_cwd(destination.path()).unwrap());
+
+        let app = &event_loop.sessions[0].app;
+        assert!(!moved);
+        assert!(
+            app.status_bar
+                .flash_text()
+                .is_some_and(|flash| flash.starts_with(HOLD_TRANSITION)),
+            "{:?}",
+            app.status_bar.flash_text()
+        );
+        assert_eq!(env::current_dir().unwrap(), process);
+        assert_eq!(app.state.session.cwd, tab);
+        event_loop.sessions.remove(0).handles.cancel();
+        drop(host);
+    }
+
+    /// A tab joined to a session its host owns, over a link that may run shell commands
+    /// unless `capped_link`, whose runtime takes up nothing queued.
+    #[cfg(unix)]
+    fn joined_paused_runtime(capped_link: bool) -> (SessionRuntime, SpawnCtx, Arc<AcpHost>) {
+        let mut host = None;
+        let (runtime, ctx) = idle_runtime_configured(|ctx| {
+            let serving = serving_host(ctx.storage.clone(), test_model());
+            let policy = capped_link.then(|| capped(PermissionMode::Ask));
+            ctx.opener = joined_opener_on(&serving, policy);
+            host = Some(serving);
+        });
+        runtime.handles.allow_next_turn(false);
+        runtime_queue(&runtime.handles).sender().set_paused(true);
+        (runtime, ctx, host.unwrap())
+    }
+
+    /// A prepared prompt for `runtime`, with what a `!` command put before it and, when
+    /// `with_mcp_prompt`, an MCP prompt the tab picked.
+    #[cfg(unix)]
+    fn prepared_with_preamble(runtime: &SessionRuntime, with_mcp_prompt: bool) -> AgentInput {
+        let mut input = runtime
+            .app
+            .build_agent_input(&queued_message(REMOTE_PROMPT));
+        input.preamble.push(Message::user(INPUT_PREAMBLE.into()));
+        input.prompt = with_mcp_prompt.then(|| {
+            Box::new(McpPromptRef {
+                qualified_name: MCP_PROMPT.into(),
+                arguments: [(INPUT_TEXT.into(), REMOTE_PROMPT.into())].into(),
+            })
+        });
+        input
+    }
+
+    #[cfg(unix)]
+    fn submit_prepared(
+        runtime: &mut SessionRuntime,
+        ctx: &SpawnCtx,
+        input: AgentInput,
+        admission: PromptAdmission,
+    ) -> Result<QueueAdmission, ControlError> {
+        runtime.control(
+            |reply| {
+                SessionCommand::Queue(QueueRequest::Submit {
+                    prompt: QueuePrompt::Prepared(Box::new(input)),
+                    admission,
+                    controller: None,
+                    plan_choice: None,
+                    reply,
+                })
+            },
+            ctx,
+        )
+    }
+
+    /// R-6PREAMBLE: a joined tab's prepared prompt reaches its host with what a `!` command
+    /// put before it and the MCP prompt it picked, whichever way it was admitted.
+    #[cfg(unix)]
+    #[test_case(PromptAdmission::Queue; "queued")]
+    #[test_case(PromptAdmission::Steer; "steered")]
+    #[test_case(PromptAdmission::Interrupt; "replacement")]
+    fn a_joined_tabs_prepared_prompt_keeps_its_preamble_and_mcp_prompt(admission: PromptAdmission) {
+        let (mut runtime, ctx, host) = joined_paused_runtime(false);
+        let input = prepared_with_preamble(&runtime, true);
+        let expected = input.clone();
+
+        submit_prepared(&mut runtime, &ctx, input, admission).unwrap();
+
+        let queued = queued_messages(&runtime);
+        let [(_, input, _)] = queued.as_slice() else {
+            panic!("{EXPECTED_MESSAGE}");
+        };
+        assert_eq!(
+            serde_json::to_value(&input.preamble).unwrap(),
+            serde_json::to_value(&expected.preamble).unwrap()
+        );
+        assert_eq!(input.prompt, expected.prompt);
+        runtime.handles.cancel();
+        drop(host);
+    }
+
+    /// R-6PREAMBLE: a link whose policy keeps it from running shell commands refuses a joined
+    /// tab's prompt that names an MCP prompt, which the host's servers would expand, and
+    /// queues one that carries only a preamble.
+    #[cfg(unix)]
+    #[test]
+    fn a_capped_link_refuses_a_joined_tabs_mcp_prompt_but_not_its_preamble() {
+        let (mut runtime, ctx, host) = joined_paused_runtime(true);
+        let picked = prepared_with_preamble(&runtime, true);
+        let preambled = prepared_with_preamble(&runtime, false);
+
+        let refused = submit_prepared(&mut runtime, &ctx, picked, PromptAdmission::Queue);
+        let refused_queue = queued_messages(&runtime).len();
+        submit_prepared(&mut runtime, &ctx, preambled, PromptAdmission::Queue).unwrap();
+
+        assert!(
+            matches!(&refused, Err(ControlError::Failed(reason)) if reason.starts_with(RUN_MCP_PROMPT)),
+            "{refused:?}"
+        );
+        assert_eq!(refused_queue, 0);
+        let queued = queued_messages(&runtime);
+        let [(_, input, _)] = queued.as_slice() else {
+            panic!("{EXPECTED_MESSAGE}");
+        };
+        assert_eq!(input.preamble.len(), 1);
+        assert!(input.prompt.is_none());
+        runtime.handles.cancel();
+        drop(host);
+    }
+
+    /// A side question the tab asks shows once, as the tab's own, whether the tab holds the
+    /// session's slot or joined a session its host owns, where the run's start can reach the
+    /// tab before the runtime's answer that it took the question.
+    #[cfg(unix)]
+    #[test_case(false ; "in_place")]
+    #[test_case(true ; "joined")]
+    fn a_side_question_shows_once_as_the_tabs_own_wherever_it_runs(joined: bool) {
+        let (mut runtime, ctx) = hosted_runtime(joined);
+        runtime.open_session(&ctx).unwrap();
+        runtime.app.start_btw(REMOTE_PROMPT.into());
+        loop {
+            let envelope = runtime
+                .handles
+                .agent_rx
+                .recv_timeout(REPLY_DEADLINE)
+                .expect(ASIDE_NEVER_STARTED);
+            let started = matches!(
+                &envelope.event,
+                AgentEvent::Aside(aside) if matches!(aside.change, AsideChange::Started { .. })
+            );
+            drop(runtime.handle_agent(Box::new(envelope)));
+            if started {
+                break;
+            }
+        }
+        smol::block_on(runtime.app.land_answers());
+
+        let window = runtime.app.btw.window().expect(ASIDE_NOT_SHOWN).chat();
+        let rows: Vec<_> = (0..window.message_count())
+            .filter_map(|index| window.message_at(index))
+            .collect();
+        let questions: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.role == DisplayRole::User)
+            .map(|row| row.text.as_str())
+            .collect();
+        assert_eq!(questions, [REMOTE_PROMPT]);
+        assert!(
+            rows.iter()
+                .all(|row| !row.text.starts_with(ASKED_FROM_PREFIX)),
+            "{ASKED_ELSEWHERE}"
+        );
+        runtime.handles.cancel();
+    }
+
+    /// A `/compact` the tab asks compacts its session wherever it runs: a joined tab's host
+    /// takes it, as the queue the tab shows runs nothing.
+    #[cfg(unix)]
+    #[test_case(false ; "in_place")]
+    #[test_case(true ; "joined")]
+    fn a_compact_the_tab_asks_compacts_its_session_wherever_it_runs(joined: bool) {
+        let (mut runtime, ctx) = hosted_runtime(joined);
+        runtime.open_session(&ctx).unwrap();
+
+        runtime
+            .own(|reply| SessionCommand::Compact { reply }, &ctx)
+            .unwrap();
+
+        runtime.follow_until(|app| app.chats[0].last_message_text() == COMPACTION_BORDER_TEXT);
+        runtime.handles.cancel();
+    }
+
+    /// R-6RESTORE: a `/clear` whose commit fails keeps the session, and a joined tab, whose
+    /// host restarts no work in place, says on screen that the session's work did not restart.
+    #[cfg(unix)]
+    #[test_case(false ; "in_place")]
+    #[test_case(true ; "joined")]
+    fn a_failed_clear_says_when_the_session_that_stays_did_not_restart(joined: bool) {
+        let blocked = private_tempdir();
+        let file = blocked.path().join(BLOCKED_STORE);
+        fs::write(&file, BLOCKED_STORE).unwrap();
+        let (mut runtime, ctx) = idle_runtime_configured(|ctx| {
+            ctx.opener = opener_hosted(ctx.storage.clone(), test_model(), joined);
+            ctx.storage_writer = Arc::new(SessionWriter::new(
+                StateDir::from_path(file),
+                flume::unbounded().0,
+            ));
+        });
+        let session = runtime.id();
+
+        let refused =
+            runtime.replace_session(&ctx, App::prepare_session_reset, App::commit_session_reset);
+
+        assert!(refused.is_err());
+        assert_eq!(runtime.id(), session);
+        let chat = runtime.app.main_chat();
+        let said = (0..chat.message_count())
+            .filter_map(|index| chat.message_at(index))
+            .any(|row| row.role == DisplayRole::Error && row.text.starts_with(WORK_NOT_RESTARTED));
+        assert_eq!(said, joined, "{RESTART_UNSAID}");
+        runtime.handles.cancel();
+    }
+
+    /// R-6ADOPT: a mode the tab switches to while its session is settled is put in force
+    /// wherever the session runs, with no prompt, and the session reads settled again.
+    #[cfg(unix)]
+    #[test_case(false ; "in_place")]
+    #[test_case(true ; "joined")]
+    fn a_settled_switch_is_put_in_force_wherever_the_session_runs(joined: bool) {
+        const SWITCH_NOT_IN_FORCE: &str =
+            "a settled session must put the tab's switch in force and settle again";
+        const SWITCH_RAN: &str = "putting a switch in force must start no run";
+        let (mut runtime, ctx) = hosted_runtime(joined);
+        runtime.app.state.mode = Mode::Build;
+        runtime.app.state.applied_mode = Mode::Build;
+        runtime.app.state.plan = PlanState::None;
+        runtime.open_session(&ctx).unwrap();
+        let run = runtime.app.run_id;
+
+        runtime.app.select_mode(Mode::Plan);
+        runtime.commit_selection();
+        runtime.request_settled_adoption();
+
+        let deadline = Instant::now() + REPLY_DEADLINE;
+        while runtime.app.state.applied_mode != Mode::Plan || !runtime.quiescent() {
+            assert!(Instant::now() < deadline, "{SWITCH_NOT_IN_FORCE}");
+            smol::block_on(runtime.app.land_answers());
+            let _ = runtime.sync_adopted_selection();
+            runtime.request_settled_adoption();
+            thread::yield_now();
+        }
+        assert_eq!(runtime.app.run_id, run, "{SWITCH_RAN}");
+        runtime.handles.cancel();
+    }
+
+    /// R-6PLANHOST: a joined tab's session plans only in a plan file its host reads, so a pick
+    /// of a plan file elsewhere is refused with why, and the tab keeps the mode it had.
+    #[cfg(unix)]
+    #[test]
+    fn a_joined_tabs_pick_of_a_plan_off_its_host_is_refused() {
+        const OFF_HOST_PLAN: &str = "/elsewhere.md";
+        let (mut runtime, ctx) = hosted_runtime(true);
+        runtime.app.state.mode = Mode::Build;
+        runtime.app.state.applied_mode = Mode::Build;
+        runtime.open_session(&ctx).unwrap();
+        runtime.app.state.plan = PlanState::Ready(OFF_HOST_PLAN.into());
+
+        runtime.app.select_mode(Mode::Plan);
+        runtime.commit_selection();
+        smol::block_on(runtime.app.land_answers());
+
+        assert_eq!(runtime.app.state.mode, Mode::Build);
+        assert!(
+            runtime
+                .app
+                .status_bar
+                .flash_text()
+                .is_some_and(|flash| flash.ends_with(PLAN_NOT_ON_HOST)),
+            "{:?}",
+            runtime.app.status_bar.flash_text()
+        );
+        runtime.handles.cancel();
+    }
+
+    /// R-6TAKEOVER: a take-over moves a session that runs here to the server that asked. A
+    /// joined tab's session already runs on its host, so the take-over is refused with why, and
+    /// the tab stays open.
+    #[cfg(unix)]
+    #[test_case(false ; "in_place")]
+    #[test_case(true ; "joined")]
+    fn a_take_over_moves_only_a_session_that_runs_here(joined: bool) {
+        let (runtime, ctx) = hosted_runtime(joined);
+        let other = ctx
+            .spawn_fresh_runtime(&runtime.app.state.session, None)
+            .unwrap();
+        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime, other], ctx, reload);
+
+        let taken = take_over_first(&mut event_loop);
+        advance_departures(&mut event_loop);
+        let answered = within_deadline(taken.recv_async());
+
+        if joined {
+            assert_eq!(answered, Some(Ok(Err(RELEASE_JOINED.into()))));
+            assert_eq!(event_loop.sessions.len(), 2);
+        } else {
+            assert!(matches!(answered, Some(Ok(Ok(_)))), "{answered:?}");
+            assert_eq!(event_loop.sessions.len(), 1, "{NEVER_LEFT}");
+        }
+        for runtime in event_loop.sessions.drain(..) {
+            runtime.handles.cancel();
+        }
+    }
+
+    /// Has a removal ask the first tab's runtime to leave `REMOVED_ROOT` for `destination`, as
+    /// a host serving the tab asks, and the loop take it up until the tab answered whether it
+    /// agrees.
+    #[cfg(unix)]
+    fn removal_asked(
+        event_loop: &mut EventLoop<'_>,
+        destination: &Path,
+    ) -> (Result<Result<(), ControlError>, TryRecvError>, LeaveOrder) {
         let (order, leave) = Leave::pair();
         let (reply, agreed) = ControlReply::channel();
         event_loop.sessions[0]
             .handles
             .forward(SessionCommand::Vacate {
                 root: PathBuf::from(REMOVED_ROOT),
-                destination: Some(destination.clone()),
+                destination: Some(destination.to_path_buf()),
                 deadline: Instant::now() + CLOSING_WITHIN,
                 leave,
                 reply,
             });
-
         let ask = loop {
             match event_loop
                 .next_wake(REPLY_DEADLINE)
@@ -4588,20 +5201,21 @@ mod tests {
             }
         };
         event_loop.handle_wake(Wake::Vacate(ask)).unwrap();
-        advance_departures(&mut event_loop);
-        let agreed = agreed.try_recv();
+        advance_departures(event_loop);
+        (agreed.try_recv(), order)
+    }
+
+    /// Tells the first tab, agreed to leave, to go, and answers how it left.
+    #[cfg(unix)]
+    fn told_to_go(
+        event_loop: &mut EventLoop<'_>,
+        order: LeaveOrder,
+    ) -> Option<Result<Departed, ControlError>> {
         let gone = order.go();
         let _ = event_loop.advance_vacates();
         event_loop.sessions[0].wait_held(REPLY_DEADLINE);
         let _ = event_loop.advance_vacates();
-        let gone = within_deadline(gone);
-
-        assert!(matches!(agreed, Ok(Ok(()))), "{NEVER_AGREED}");
-        assert!(
-            matches!(&gone, Some(Ok(Departed::Moved(cwd))) if *cwd == destination),
-            "{gone:?}"
-        );
-        event_loop.sessions.remove(0).handles.cancel();
+        within_deadline(gone)
     }
 
     /// A take-over of the first tab another process asks for now, answered on the receiver.
@@ -5042,7 +5656,7 @@ mod tests {
         let (queue, receiver) = steering_queue();
         let (trigger, turn) = CancelToken::new();
         receiver.arm(trigger);
-        let published = runtime.handles.events.publish(Envelope {
+        let published = runtime_events(&runtime.handles).publish(Envelope {
             event: AgentEvent::TextDelta {
                 text: INPUT_TEXT.into(),
             },
@@ -5256,7 +5870,7 @@ mod tests {
     /// a test queues stays where it put it.
     fn paused_runtime() -> (SessionRuntime, SpawnCtx) {
         let (runtime, ctx) = held_runtime();
-        runtime.handles.queue.sender().set_paused(true);
+        runtime_queue(&runtime.handles).sender().set_paused(true);
         (runtime, ctx)
     }
 
@@ -5290,14 +5904,35 @@ mod tests {
         (runtime, ctx, script)
     }
 
+    /// Waits until the tab shows the queue whoever runs its session holds: at once in place,
+    /// and once the host's listing reached a joined tab's copy.
+    fn queue_agrees(runtime: &SessionRuntime) {
+        let held = runtime_queue(&runtime.handles);
+        let deadline = Instant::now() + REPLY_DEADLINE;
+        while runtime.app.queue.snapshot_entries() != held.entries()
+            || runtime.app.queue.delivery() != held.sender().delivery()
+            || runtime.app.queue.remote.as_ref().is_some_and(|copy| {
+                copy.host_listing().map_or(0, |listing| listing.revision)
+                    != held.sender().revision().get()
+            })
+        {
+            assert!(Instant::now() < deadline, "{QUEUE_DISAGREED}");
+            thread::yield_now();
+        }
+    }
+
+    /// The revision of the queue whoever runs the tab's session holds, which its controllers
+    /// name.
+    fn queue_revision(runtime: &SessionRuntime) -> u64 {
+        runtime_queue(&runtime.handles).sender().revision().get()
+    }
+
     /// The messages waiting in the tab's session queue for its runtime, in order, with who
     /// queued each.
     fn queued_messages(
         runtime: &SessionRuntime,
     ) -> Vec<(QueueItemId, AgentInput, Option<Controller>)> {
-        runtime
-            .handles
-            .queue
+        runtime_queue(&runtime.handles)
             .sender()
             .entries(|id, item, _| match item {
                 QueueItem::Message {
@@ -5326,6 +5961,7 @@ mod tests {
     #[test_case(false, false ; "a_prompt_naming_a_waiting_message")]
     #[test_case(false, true ; "a_compaction_naming_a_waiting_message")]
     fn a_controller_submission_naming_a_known_message_is_refused(stored: bool, compaction: bool) {
+        const COMPACTION_UNLISTED: &str = "the tab must list the compaction its runtime queued";
         let (runtime, ctx) = paused_runtime();
         let mut runtime = Box::new(runtime);
         let items = History::new(vec![Message::user(REMOTE_PROMPT.into())]).into_items();
@@ -5335,16 +5971,16 @@ mod tests {
             label: EARLIER_TITLE.into(),
         };
         if stored {
-            runtime
-                .handles
-                .history
-                .store(Arc::new(HistorySnapshot::new(items)));
+            runtime_stored_history(&runtime.handles).store(Arc::new(HistorySnapshot::new(items)));
         } else {
-            runtime
-                .handles
-                .queue
+            runtime_queue(&runtime.handles)
                 .compact(Some(message), Some(controller.clone()))
                 .unwrap();
+            follow_until(
+                &mut runtime,
+                |runtime| !runtime.app.queue.snapshot_entries().is_empty(),
+                COMPACTION_UNLISTED,
+            );
         }
         let waiting = runtime.app.queue.snapshot_entries();
         let mut input = runtime
@@ -5483,8 +6119,7 @@ mod tests {
         use caudra_agent::tools::PermissionScopes;
         use caudra_agent::types::{Answerer, AskedQuestion, HOST_EVENT_RUN_ID, QuestionEvent};
         use caudra_agent::{
-            AgentEvent, AgentMode, CancelToken, DoneReason, Envelope, EventSender, SubagentInfo,
-            steering_queue,
+            AgentEvent, AgentMode, CancelToken, DoneReason, Envelope, SubagentInfo, steering_queue,
         };
         use caudra_config::{Feature, PermissionsConfig, ToolKey};
         use caudra_providers::{
@@ -5506,17 +6141,23 @@ mod tests {
         use crate::agent::{ModelSlot, Settings};
         use crate::app::App;
         use crate::app::tests::{BtwScript, btw_reply, gated_provider};
+        use crate::components::permission_prompt::PermissionDecision;
         use crate::components::{Action, Overlay};
         use crate::event_loop::CWD_BUSY_ERR;
         use crate::event_loop::control::PROFILE_BUSY;
-        use crate::event_loop::linked::tests::{Served, hub_tab_opened, published};
+        use crate::event_loop::linked::tests::{Served, hub_tab_opened, published, served_ids};
         use crate::inline_image::tests::png_source;
+        use crate::test_host::{
+            runtime_answers, runtime_cancels, runtime_events, runtime_history, runtime_permissions,
+            runtime_subagent_cancels,
+        };
 
         use super::{
             EDITED_PROMPT, GOAL_CONDITION, HISTORY_REPLY, INPUT_TEXT, LIVE_TASK, LOCAL_PROMPT,
             LoadProgress, Mode, Msg, NO_REPLACEMENT, OTHER_TASK, REMOTE_PROMPT, REPLY_DEADLINE,
             SessionRuntime, SessionTab, SpawnCtx, Status, gated_runtime, idle_runtime_with_context,
-            key, own_queue, queue_runtime, queue_submit, queued_message, stored_runtime_prepared,
+            key, own_queue, queue_agrees, queue_revision, queue_runtime, queue_submit,
+            queued_message, stored_runtime_prepared,
         };
 
         const INITIALIZE: u64 = 1;
@@ -5758,11 +6399,46 @@ mod tests {
             }
         }
 
+        /// Handles the tab's events until it heard `text` stream, as the tab's loop does.
+        async fn hear_text(runtime: &mut SessionRuntime, text: &str) {
+            future::race(
+                async {
+                    loop {
+                        let envelope = runtime.handles.agent_rx.recv_async().await.unwrap();
+                        let heard = matches!(&envelope.event, AgentEvent::TextDelta { text: said } if said == text);
+                        let actions = runtime.handle_agent(Box::new(envelope));
+                        assert!(actions.is_none_or(|actions| actions.is_empty()));
+                        if heard {
+                            break;
+                        }
+                    }
+                },
+                async {
+                    Timer::after(REPLY_DEADLINE).await;
+                    panic!("{DEADLINE}");
+                },
+            )
+            .await;
+        }
+
         fn drain_native(runtime: &mut SessionRuntime) {
             while let Ok(event) = runtime.handles.agent_rx.try_recv() {
                 let actions = runtime.handle_agent(Box::new(event));
                 assert!(actions.is_none_or(|actions| actions.is_empty()));
             }
+        }
+
+        /// Answers the question `request_id` names as the tab's user does, once the answer
+        /// landed, and checks the question was still open.
+        async fn answer_in_tab(runtime: &mut SessionRuntime, request_id: &str) {
+            let (answered, open) = flume::bounded(1);
+            runtime
+                .app
+                .answer_question(request_id, PRIVATE_REPLY.into(), move |_, was_open| {
+                    answered.send(was_open).unwrap();
+                });
+            runtime.app.land_answers().await;
+            assert_eq!(open.try_recv(), Ok(true));
         }
 
         fn assert_answerer(value: &Value, native: bool) {
@@ -5781,9 +6457,7 @@ mod tests {
         }
 
         fn emit_under(runtime: &SessionRuntime, run_id: u64, event: AgentEvent) {
-            runtime
-                .handles
-                .events
+            runtime_events(&runtime.handles)
                 .publish(Envelope {
                     event,
                     run_id,
@@ -5888,6 +6562,9 @@ mod tests {
             let mode = if planning { Mode::Plan } else { Mode::Build };
             runtime.app.select_mode(mode);
             runtime.commit_selection();
+            if !runtime.app.runtime_in_process {
+                smol::block_on(runtime.app.land_answers());
+            }
         }
 
         /// A hub's prompt to a tab runs in the mode the tab had selected when it published its
@@ -5957,6 +6634,7 @@ mod tests {
                 client.send(json!({"id": SECOND_PROMPT, "method": "session/prompt", "params": {"sessionId": runtime.id(), "prompt": [{"type": "text", "text": SECOND_REMOTE}], "_meta": {"caudra": {"delivery": "queue"}}}})).await;
                 client.send(json!({"id": LIST, "method": "_caudra/queue/list", "params": {"sessionId": runtime.id()}})).await;
                 let listed = drive(&mut runtime, client.response(LIST)).await;
+                queue_agrees(&runtime);
                 let entries = runtime.app.queue.snapshot_entries();
                 assert_eq!(entries.len(), 2);
                 assert_eq!(entries[0].summary, LOCAL_PROMPT);
@@ -6049,12 +6727,12 @@ mod tests {
                 let served = host_for(&mut runtime, &mut ctx);
                 let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
                 if let Some(transition) = transition {
-                    let retired = Arc::clone(&runtime.handles.answers);
+                    let retired = runtime_answers(&runtime.handles);
                     transition_and_reload(&mut runtime, &ctx, &mut client, transition()).await;
-                    assert!(Arc::ptr_eq(&retired, &runtime.handles.answers));
+                    assert!(Arc::ptr_eq(&retired, &runtime_answers(&runtime.handles)));
                 }
-                let answers = Arc::clone(&runtime.handles.answers);
-                let sender = EventSender::new(runtime.handles.agent_tx.clone(), runtime.app.run_id);
+                let answers = runtime_answers(&runtime.handles);
+                let sender = runtime_events(&runtime.handles).sender(runtime.app.run_id);
                 let pending = answers
                     .ask(
                         &sender,
@@ -6068,6 +6746,7 @@ mod tests {
                     )
                     .await;
                 let asked = drive(&mut runtime, client.method(QUESTION_METHOD)).await;
+                runtime.follow_until(|app| app.question_form.is_open());
                 drain_native(&mut runtime);
                 assert!(runtime.app.question_form.is_open());
                 assert_eq!(
@@ -6075,10 +6754,11 @@ mod tests {
                     pending.request_id()
                 );
                 if native {
-                    assert!(answers.answer(pending.request_id(), PRIVATE_REPLY.into()));
+                    answer_in_tab(&mut runtime, pending.request_id()).await;
                 }
                 client.send(json!({"id": asked["id"], "result": {"reply": if native { LOSING_REPLY } else { PRIVATE_REPLY }}})).await;
                 let resolved = drive(&mut runtime, client.method(QUESTION_RESOLVED)).await;
+                runtime.follow_until(|app| !app.question_form.is_open());
                 drain_native(&mut runtime);
                 assert!(!runtime.app.question_form.is_open());
                 assert!(!answers.answer(pending.request_id(), LOSING_REPLY.into()));
@@ -6125,8 +6805,8 @@ mod tests {
                 let mut runtime = Box::new(runtime);
                 let served = host_for(&mut runtime, &mut ctx);
                 let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
-                let answers = Arc::clone(&runtime.handles.answers);
-                let sender = EventSender::new(runtime.handles.agent_tx.clone(), runtime.app.run_id);
+                let answers = runtime_answers(&runtime.handles);
+                let sender = runtime_events(&runtime.handles).sender(runtime.app.run_id);
                 let pending = answers
                     .ask(
                         &sender,
@@ -6140,6 +6820,7 @@ mod tests {
                     )
                     .await;
                 let asked = drive(&mut runtime, client.method(QUESTION_METHOD)).await;
+                runtime.follow_until(|app| app.question_form.is_open());
                 drain_native(&mut runtime);
                 assert!(runtime.app.question_form.is_open());
 
@@ -6157,10 +6838,11 @@ mod tests {
                 drain_native(&mut runtime);
                 assert!(runtime.app.question_form.is_open());
                 if native {
-                    assert!(answers.answer(pending.request_id(), PRIVATE_REPLY.into()));
+                    answer_in_tab(&mut runtime, pending.request_id()).await;
                 }
                 client.send(json!({"id": asked["id"], "result": {"reply": if native { LOSING_REPLY } else { PRIVATE_REPLY }}})).await;
                 let resolved = drive(&mut runtime, client.method(QUESTION_RESOLVED)).await;
+                runtime.follow_until(|app| !app.question_form.is_open());
                 drain_native(&mut runtime);
 
                 assert!(!runtime.app.question_form.is_open());
@@ -6192,10 +6874,10 @@ mod tests {
                     .set_session_mode(Some(PermissionMode::Ask));
                 let served = host_for(&mut runtime, &mut ctx);
                 let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
-                let permissions = Arc::clone(&runtime.app.permissions);
+                let permissions = runtime_permissions(&runtime.app);
                 let checking = Arc::clone(&permissions);
-                let answers = Arc::clone(&runtime.handles.answers);
-                let events = EventSender::new(runtime.handles.agent_tx.clone(), runtime.app.run_id);
+                let answers = runtime_answers(&runtime.handles);
+                let events = runtime_events(&runtime.handles).sender(runtime.app.run_id);
                 let enforced = smol::spawn(async move {
                     checking
                         .enforce(
@@ -6212,13 +6894,19 @@ mod tests {
                         .is_ok()
                 });
                 let asked = drive(&mut runtime, client.method(PERMISSION_METHOD)).await;
+                runtime.follow_until(|app| app.permission_prompt.is_open());
                 drain_native(&mut runtime);
                 assert!(runtime.app.permission_prompt.is_open());
                 if native {
-                    assert!(permissions.answer(PERMISSION_ID, PermissionAnswer::Deny));
+                    runtime.app.apply_permission_decision(PermissionDecision {
+                        request_id: PERMISSION_ID.into(),
+                        answer: PermissionAnswer::Deny,
+                    });
+                    runtime.app.finish_permission_jobs();
                 }
                 client.send(json!({"id": asked["id"], "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}}})).await;
                 let resolved = drive(&mut runtime, client.method(PERMISSION_RESOLVED)).await;
+                runtime.follow_until(|app| !app.permission_prompt.is_open());
                 drain_native(&mut runtime);
                 assert!(!runtime.app.permission_prompt.is_open());
                 assert!(!permissions.answer(PERMISSION_ID, PermissionAnswer::Deny));
@@ -6314,6 +7002,7 @@ mod tests {
                 client.send(json!({"id": LIST, "method": "_caudra/queue/list", "params": {"sessionId": runtime.id()}})).await;
                 let listed = service(&mut runtime, &ctx, client.response(LIST)).await;
                 let old_revision = listed["result"]["revision"].as_u64().unwrap();
+                queue_agrees(&runtime);
                 let original = runtime.app.queue.snapshot_entries().remove(0);
                 let input = Box::new(runtime.app.build_agent_input(&queued_message(LOCAL_PROMPT)));
                 assert!(
@@ -6372,13 +7061,10 @@ mod tests {
                 runtime.handles.allow_next_turn(false);
                 let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
                 let (queue, _guidance) = steering_queue();
-                let cancels =
-                    Arc::clone(&runtime.handles.task_host.as_ref().unwrap().subagent_cancels);
+                let cancels = runtime_subagent_cancels(&runtime.handles).unwrap();
                 let (trigger, cancelled) = CancelToken::new();
                 let slot = cancels.insert(LIVE_TASK.into(), trigger);
-                runtime
-                    .handles
-                    .events
+                runtime_events(&runtime.handles)
                     .publish(Envelope {
                         event: AgentEvent::TextDelta {
                             text: REMOTE_PROMPT.into(),
@@ -6720,7 +7406,7 @@ mod tests {
         fn an_esc_stops_the_run_the_session_claimed_before_the_tab_heard_from_it() {
             smol::block_on(Box::pin(async {
                 let (mut runtime, ctx, script) = scripted_runtime();
-                let watcher = runtime.handles.events.subscribe_envelopes();
+                let watcher = runtime_events(&runtime.handles).subscribe_envelopes();
                 runtime
                     .control(|reply| queue_submit(LOCAL_PROMPT, reply), &ctx)
                     .unwrap();
@@ -6766,7 +7452,7 @@ mod tests {
                     },
                 )
                 .await;
-                let claimed = runtime.handles.cancels.current();
+                let claimed = runtime_cancels(&runtime.handles).current();
                 let heard = runtime.app.run_id;
                 for action in runtime.app.handle_cancel() {
                     let Action::CancelAgent { run_id } = action else {
@@ -6925,6 +7611,7 @@ mod tests {
                     },
                 );
                 service(&mut runtime, &ctx, client.text(MARKER)).await;
+                hear_text(&mut runtime, MARKER).await;
                 drain_native(&mut runtime);
                 assert!(!runtime.app.main_chat().streaming_text_is_empty());
                 assert!(client.frames.iter().all(|frame| frame["params"]["update"]["content"]["text"] != AFTER_BOUNDARY));
@@ -7094,9 +7781,9 @@ mod tests {
             smol::block_on(Box::pin(async {
                 let (runtime, mut ctx) = idle_runtime_with_context();
                 let mut runtime = Box::new(runtime);
-                let history = runtime.app.subagent_history.clone().unwrap();
-                history.reserve(OTHER_TASK).unwrap().complete(Vec::new());
                 let served = host_for(&mut runtime, &mut ctx);
+                let history = runtime_history(&runtime.app).unwrap();
+                history.reserve(OTHER_TASK).unwrap().complete(Vec::new());
                 runtime.handles.allow_next_turn(false);
                 let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
 
@@ -7318,8 +8005,15 @@ mod tests {
                     true
                 );
                 assert_eq!(served.host.sessions().await.len(), 2);
+                // A joined tab holds no publication of its own, so its host keeps serving the
+                // session the tab withdraws (R-6EXC2).
+                let joined = |tab: &SessionRuntime| tab.handles.host_privacy().is_some();
+                let (parent_joined, child_joined) = (joined(&runtime), joined(&child));
                 runtime.withdraw_link();
-                assert_eq!(served.host.sessions().await.len(), 1);
+                let hosted = served_ids(&served.host).await;
+                assert!(hosted.contains(&child.id()));
+                assert_eq!(hosted.contains(&parent), parent_joined);
+                assert_eq!(hosted.len(), 1 + usize::from(parent_joined));
                 client.send(json!({"id": LOAD, "method": "session/load", "params": {"sessionId": child.id(), "cwd": child.app.state.session.cwd, "mcpServers": []}})).await;
                 assert!(
                     service(&mut child, &ctx, client.response(LOAD))
@@ -7328,7 +8022,13 @@ mod tests {
                         .is_none()
                 );
                 child.withdraw_link();
-                assert!(served.host.sessions().await.is_empty());
+                let hosted = served_ids(&served.host).await;
+                assert_eq!(hosted.contains(&parent), parent_joined);
+                assert_eq!(hosted.contains(&child.id()), child_joined);
+                assert_eq!(
+                    hosted.len(),
+                    usize::from(parent_joined) + usize::from(child_joined)
+                );
                 leave(&mut runtime, &ctx, served).await;
                 child.handles.cancel();
                 runtime.handles.cancel();
@@ -7344,12 +8044,12 @@ mod tests {
                 let served = host_for(&mut runtime, &mut ctx);
                 runtime.handles.allow_next_turn(false);
                 let (mut client, _) = attach(&mut runtime, &ctx, &served).await;
-                let revision = runtime.handles.queue.sender().revision().get();
+                let revision = queue_revision(&runtime);
                 client.send(json!({"id": CONTROL, "method": "_caudra/queue/delivery", "params": {"sessionId": runtime.id(), "delivery": "batch", "expectedRevision": revision}})).await;
                 let applied = service(&mut runtime, &ctx, client.response(CONTROL)).await;
                 assert_eq!(applied["result"]["outcome"]["status"], "applied");
                 assert_eq!(applied["result"]["queue"]["delivery"], "batch");
-                assert!(runtime.handles.queue.sender().revision().get() > revision);
+                assert!(queue_revision(&runtime) > revision);
                 client.send(json!({"id": CONTROL, "method": "_caudra/queue/delivery", "params": {"sessionId": runtime.id(), "delivery": "separate", "expectedRevision": revision}})).await;
                 let stale = service(&mut runtime, &ctx, client.response(CONTROL)).await;
                 assert_eq!(stale["result"]["outcome"]["status"], "stale");
@@ -7382,7 +8082,7 @@ mod tests {
                 let started = service(&mut runtime, &ctx, client.response(ASIDE)).await;
                 let run_id = started["result"]["runId"].as_u64().unwrap();
                 drain_native(&mut runtime);
-                assert!(runtime.app.btw.is_running());
+                runtime.follow_until(|app| app.btw.is_running());
                 client.send(json!({"id": CONTROL, "method": "_caudra/btw/cancel", "params": {"sessionId": runtime.id(), "runId": run_id + 1}})).await;
                 let stale = service(&mut runtime, &ctx, client.response(CONTROL)).await;
                 assert_eq!(stale["result"]["cancelled"], false);
@@ -7421,7 +8121,7 @@ mod tests {
                 assert_eq!(ended["params"]["asideId"], run_id.to_string());
                 assert_eq!(ended["params"]["outcome"], CANCELLED);
                 drain_native(&mut runtime);
-                assert!(!runtime.app.btw.is_running());
+                runtime.follow_until(|app| !app.btw.is_running());
                 leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));
@@ -7539,13 +8239,15 @@ mod tests {
                 runtime
                     .own(|reply| queue_submit(LOCAL_PROMPT, reply), &ctx)
                     .unwrap();
+                queue_agrees(&runtime);
                 let id = runtime.app.queue.snapshot_entries()[0].id;
                 runtime.app.queue.select(id);
-                let before = runtime.app.queue.revision();
+                let before = Some(queue_revision(&runtime));
 
                 runtime.handle_native_input(Msg::Key(key(KeyCode::Char('g'))));
 
-                let revision = runtime.app.queue.revision();
+                queue_agrees(&runtime);
+                let revision = Some(queue_revision(&runtime));
                 assert_ne!(revision, before);
                 let announced = drive(&mut runtime, async {
                     loop {
@@ -7570,6 +8272,7 @@ mod tests {
                     "{PLAIN_TOLD}"
                 );
                 runtime.app.remove_main_queue_item(id);
+                queue_agrees(&runtime);
                 leave(&mut runtime, &ctx, served).await;
                 runtime.handles.cancel();
             }));
@@ -7595,11 +8298,13 @@ mod tests {
                 client.send(json!({"id": LIST, "method": "_caudra/queue/list", "params": {"sessionId": sid}})).await;
                 let listed = drive(&mut runtime, client.response(LIST)).await;
                 assert_eq!(listed["result"]["items"][0]["messageId"], json!(message_id));
+                queue_agrees(&runtime);
                 let old_id = runtime.app.queue.snapshot_entries()[0].id;
                 assert!(runtime.app.queue.hold_item(old_id));
                 runtime.app.queue.select(old_id);
                 runtime.handle_native_input(Msg::Key(key(KeyCode::Char('.'))));
                 runtime.handle_native_input(Msg::Key(key(KeyCode::Enter)));
+                queue_agrees(&runtime);
                 let entries = runtime.app.queue.snapshot_entries();
                 assert_eq!(entries.len(), 1);
                 let resent = &entries[0];
@@ -7642,6 +8347,7 @@ mod tests {
                         CANCELLED
                     }
                 );
+                queue_agrees(&runtime);
                 assert!(runtime.app.queue.snapshot_entries().is_empty());
                 emit(
                     &runtime,
@@ -7702,17 +8408,14 @@ mod tests {
         controller: Option<Controller>,
         lane: &QueueLane,
     ) -> QueueItemId {
+        let queue = runtime_queue(&runtime.handles);
         if *lane == QueueLane::Compact {
-            return runtime
-                .handles
-                .queue
-                .sender()
-                .push(QueueItem::compact(runtime.app.run_id));
+            return queue.sender().push(QueueItem::compact(runtime.app.run_id));
         }
         let input = runtime
             .app
             .build_agent_input(&queued_message(REMOTE_PROMPT));
-        let id = runtime.handles.queue.sender().push(QueueItem::Message {
+        let id = queue.sender().push(QueueItem::Message {
             input: Box::new(input),
             run_id: runtime.app.run_id,
             text: REMOTE_PROMPT.into(),
@@ -7728,6 +8431,7 @@ mod tests {
             controller,
         });
         if *lane == QueueLane::Held {
+            queue_agrees(runtime);
             assert!(runtime.app.queue.hold_item(id));
         }
         id
@@ -7752,16 +8456,14 @@ mod tests {
             .iter()
             .map(|lane| controller_entry(&mut runtime, Some(controller.clone()), lane))
             .collect();
+        queue_agrees(&runtime);
         let listing = runtime
             .control(
                 |reply| SessionCommand::Queue(QueueRequest::List { reply }),
                 &ctx,
             )
             .unwrap();
-        assert_eq!(
-            listing.revision,
-            runtime.handles.queue.sender().revision().get()
-        );
+        assert_eq!(listing.revision, queue_revision(&runtime));
         assert_eq!(listing.entries.len(), lanes.len());
         for ((entry, lane), id) in listing.entries.iter().zip(lanes).zip(ids) {
             assert_eq!(entry.id, id);
@@ -7950,7 +8652,8 @@ mod tests {
         else {
             panic!("{EXPECTED_QUEUED}");
         };
-        let revision = runtime.handles.queue.sender().revision().get();
+        queue_agrees(&runtime);
+        let revision = queue_revision(&runtime);
         if stale {
             assert!(runtime.app.queue.begin_edit(item.id).is_some());
             assert!(
@@ -7959,8 +8662,9 @@ mod tests {
                     .queue
                     .finish_edit(item.id, queued_message(LOCAL_PROMPT))
             );
+            queue_agrees(&runtime);
         }
-        let before = runtime.handles.queue.sender().revision().get();
+        let before = queue_revision(&runtime);
         let mut replacement = identity.clone();
         replacement.message = EDITED_PROMPT.into();
         replacement.message_id = Some(CaudraId::generate());
@@ -7997,10 +8701,10 @@ mod tests {
             assert!(
                 matches!(result, Err(ControlError::StaleQueue { expected, actual }) if expected == revision && actual == before)
             );
-            assert_eq!(runtime.handles.queue.sender().revision().get(), before);
+            assert_eq!(queue_revision(&runtime), before);
         } else {
             assert!(matches!(result, Ok(true)));
-            assert!(runtime.handles.queue.sender().revision().get() > revision);
+            assert!(queue_revision(&runtime) > revision);
         }
         let queued = queued_messages(&runtime);
         let [(id, input, returned)] = queued.as_slice() else {
@@ -8053,13 +8757,16 @@ mod tests {
         else {
             panic!("{EXPECTED_QUEUED}");
         };
+        queue_agrees(&runtime);
         if held {
             assert!(runtime.app.queue.hold_item(item.id));
         }
-        let before_edit = runtime.handles.queue.sender().revision().get();
+        queue_agrees(&runtime);
+        let before_edit = queue_revision(&runtime);
         runtime.app.queue.select(item.id);
         runtime.handle_native_input(Msg::Key(key(KeyCode::Enter)));
-        let revision = runtime.handles.queue.sender().revision().get();
+        queue_agrees(&runtime);
+        let revision = queue_revision(&runtime);
         assert!(revision > before_edit);
         assert!(runtime.app.queue.snapshot_entries()[0].editing);
         let input = runtime
@@ -8106,7 +8813,7 @@ mod tests {
                 .map(|_| ()),
         };
         assert!(matches!(result, Err(ControlError::QueueEditing { id }) if id == item.id));
-        assert_eq!(runtime.handles.queue.sender().revision().get(), revision);
+        assert_eq!(queue_revision(&runtime), revision);
         assert_eq!(
             runtime
                 .app
@@ -8119,6 +8826,7 @@ mod tests {
         );
         runtime.app.input_box.set_input(LOCAL_PROMPT.into());
         runtime.handle_native_input(Msg::Key(key(KeyCode::Enter)));
+        queue_agrees(&runtime);
         let listing = runtime.app.queue.snapshot_entries();
         assert_eq!(listing.len(), 1);
         assert_eq!(listing[0].summary, LOCAL_PROMPT);
@@ -8135,10 +8843,7 @@ mod tests {
     fn queue_edits_refuse_a_stale_revision_without_mutating_the_queue(claimed: bool) {
         let (mut runtime, ctx, script) = gated_runtime();
         runtime.handles.allow_next_turn(false);
-        runtime
-            .handles
-            .events
-            .track_queue(runtime.handles.queue.sender().revision());
+        let events = runtime_events(&runtime.handles);
         let QueueOutcome::Queued(item) = runtime
             .control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx)
             .unwrap()
@@ -8146,7 +8851,7 @@ mod tests {
         else {
             panic!("{EXPECTED_QUEUED}");
         };
-        let expected = runtime.handles.events.snapshot().queue_revision.unwrap();
+        let expected = events.snapshot().queue_revision.unwrap();
         if claimed {
             runtime.handles.allow_next_turn(true);
             script
@@ -8154,6 +8859,7 @@ mod tests {
                 .recv_timeout(REPLY_DEADLINE)
                 .expect(NO_RUN_STARTED);
         } else {
+            queue_agrees(&runtime);
             assert!(runtime.app.queue.begin_edit(item.id).is_some());
             assert!(
                 runtime
@@ -8161,8 +8867,9 @@ mod tests {
                     .queue
                     .finish_edit(item.id, queued_message(LOCAL_PROMPT))
             );
+            queue_agrees(&runtime);
         }
-        let actual = runtime.handles.events.snapshot().queue_revision.unwrap();
+        let actual = events.snapshot().queue_revision.unwrap();
         let result = runtime.control(
             |reply| {
                 SessionCommand::Queue(QueueRequest::FinishEdit {
@@ -8177,10 +8884,8 @@ mod tests {
         assert!(
             matches!(result, Err(ControlError::StaleQueue { expected: stale, actual: current }) if stale == expected && current == actual)
         );
-        assert_eq!(
-            runtime.handles.events.snapshot().queue_revision,
-            Some(actual)
-        );
+        assert_eq!(events.snapshot().queue_revision, Some(actual));
+        queue_agrees(&runtime);
         assert_eq!(
             runtime
                 .app
@@ -8208,8 +8913,10 @@ mod tests {
         else {
             panic!("{EXPECTED_QUEUED}");
         };
+        queue_agrees(&runtime);
         assert!(runtime.app.queue.begin_edit(item.id).is_some());
-        let expected = runtime.handles.queue.sender().revision().get();
+        queue_agrees(&runtime);
+        let expected = queue_revision(&runtime);
         let controller = runtime.handles.runtime_control();
         let (first, first_reply) = ControlReply::channel();
         let (second, second_reply) = ControlReply::channel();
@@ -8233,7 +8940,7 @@ mod tests {
             Err(ControlError::StaleQueue {
                 expected: stale,
                 actual
-            }) if stale == expected && actual == runtime.handles.queue.sender().revision().get()
+            }) if stale == expected && actual == queue_revision(&runtime)
         ));
         runtime.follow_until(|app| app.queue.pending_prompts()[0].text == LOCAL_PROMPT);
         runtime.handles.cancel();
@@ -8573,7 +9280,7 @@ mod tests {
 
         assert!(matches!(outcome, QueueOutcome::Queued(_)), "{outcome:?}");
         assert_eq!(runtime.app.status, Status::Idle);
-        assert_eq!(runtime.handles.queue.sender().len(), 1);
+        assert_eq!(runtime_queue(&runtime.handles).sender().len(), 1);
         pause_queue(&mut runtime, false, &ctx);
         script
             .requests
@@ -8666,6 +9373,8 @@ mod tests {
     /// queues one, where the composer's asks a person to choose.
     #[test]
     fn a_controller_plan_prompt_queues_without_a_choice() {
+        const CONTROLLER_PROMPT_UNLISTED: &str =
+            "a controller's queued prompt must reach the queue";
         let (mut runtime, ctx, _script) = running_runtime();
         runtime
             .control(
@@ -8686,6 +9395,11 @@ mod tests {
 
         assert!(matches!(outcome, QueueOutcome::Queued(_)), "{outcome:?}");
         assert!(!runtime.app.plan_choice_pending());
+        follow_until(
+            &mut runtime,
+            |runtime| !runtime.app.queue.pending_prompts().is_empty(),
+            CONTROLLER_PROMPT_UNLISTED,
+        );
         let prompts = runtime.app.queue.pending_prompts();
         assert_eq!(prompts.len(), 1);
         assert_eq!(prompts[0].admission, PromptAdmission::Queue);
@@ -8990,7 +9704,7 @@ mod tests {
     #[test]
     fn queue_admission_and_batch_controls_keep_the_panel_and_dispatch_in_agreement() {
         let (mut runtime, ctx, script) = gated_runtime();
-        runtime.handles.allow_next_turn(false);
+        pause_queue(&mut runtime, true, &ctx);
         let QueueOutcome::Queued(first) = runtime
             .control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx)
             .unwrap()
@@ -9015,6 +9729,7 @@ mod tests {
                 )
                 .unwrap()
         );
+        queue_agrees(&runtime);
         assert_eq!(
             runtime.app.queue.panel_entries()[0].admission,
             Some(PromptAdmission::Steer)
@@ -9045,11 +9760,12 @@ mod tests {
             )
             .unwrap();
 
+        queue_agrees(&runtime);
         assert_eq!(
             runtime.app.queue.delivery(),
             QueueDelivery::TogetherNextTurn
         );
-        runtime.handles.allow_next_turn(true);
+        pause_queue(&mut runtime, false, &ctx);
         let request = script
             .requests
             .recv_timeout(REPLY_DEADLINE)
@@ -9059,6 +9775,7 @@ mod tests {
             [REMOTE_PROMPT, LOCAL_PROMPT].map(|prompt| sent.contains(prompt)),
             [true; 2]
         );
+        queue_agrees(&runtime);
         assert_eq!(runtime.app.queue.delivery(), QueueDelivery::Separate);
         runtime.handles.cancel();
     }
@@ -9396,10 +10113,7 @@ mod tests {
     fn learner_command_reports_whether_the_runtime_took_the_request(running: bool) {
         let (mut runtime, ctx) = idle_runtime_with_context();
         let (handle, probe) = LearnerHandle::detached(LEARNER_PROJECT);
-        runtime
-            .app
-            .learner
-            .as_ref()
+        runtime_learner(&runtime.app)
             .expect(NO_LEARNER_SLOT)
             .store(running.then(|| Arc::new(handle)));
 
@@ -9420,9 +10134,7 @@ mod tests {
         switch_main_thinking_off(&mut runtime, &ctx);
 
         assert_eq!(
-            runtime
-                .handles
-                .cancels
+            runtime_cancels(&runtime.handles)
                 .control()
                 .live
                 .take_pending()
@@ -9509,7 +10221,7 @@ mod tests {
         const KEPT_FOR_CONTINUATION: &str =
             "a stopped task's switch must reach the store its next continuation reads";
         let (mut runtime, ctx) = idle_runtime_with_context();
-        let history = runtime.app.subagent_history.clone().unwrap();
+        let history = runtime_history(&runtime.app).unwrap();
         history.reserve(OTHER_TASK).unwrap().complete(Vec::new());
 
         runtime
@@ -9744,5 +10456,94 @@ mod tests {
         ));
         runtime.follow_until(|app| app.state.session.title == LOCAL_TITLE);
         runtime.handles.cancel();
+    }
+
+    /// A tab over a host whose sessions it holds the slots of in place, or one that joined the
+    /// sessions the host owns when `joined`.
+    #[cfg(unix)]
+    fn hosted_runtime(joined: bool) -> (SessionRuntime, SpawnCtx) {
+        idle_runtime_configured(|ctx| {
+            ctx.opener = opener_hosted(ctx.storage.clone(), test_model(), joined);
+        })
+    }
+
+    /// The boundary the session opened for `transition` the tab made, as long as a reply may
+    /// take.
+    #[cfg(unix)]
+    fn boundary_of(
+        runtime: &mut SessionRuntime,
+        ctx: &SpawnCtx,
+        transition: Transition,
+    ) -> Option<SessionSnapshot> {
+        let watcher = runtime.handles.events.subscribe();
+        let receipt = runtime
+            .own(
+                |reply| SessionCommand::Transition { transition, reply },
+                ctx,
+            )
+            .unwrap();
+        smol::block_on(future::or(
+            async {
+                while let Ok(event) = watcher.recv_event_async().await {
+                    if let SessionEvent::Boundary(snapshot) = event
+                        && snapshot.first_run_id == receipt.boundary_run_id
+                    {
+                        return Some(snapshot);
+                    }
+                }
+                None
+            },
+            async {
+                Timer::after(REPLY_DEADLINE).await;
+                None
+            },
+        ))
+    }
+
+    /// A local `/cd` moves the session there, whether its tab holds the session's slot or
+    /// joined a session its host owns.
+    #[cfg(unix)]
+    #[test_case(false ; "in_place")]
+    #[test_case(true ; "joined")]
+    fn a_local_cd_moves_the_session_wherever_it_runs(joined: bool) {
+        let (mut runtime, ctx) = hosted_runtime(joined);
+        let destination = tempfile::tempdir().unwrap();
+        let cwd = canonical_cwd(destination.path()).unwrap();
+        let moved = Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
+            cwd: cwd.clone(),
+            permissions: PermissionsConfig::default(),
+        }));
+
+        let boundary = boundary_of(&mut runtime, &ctx, moved);
+        runtime.handles.cancel();
+
+        assert_eq!(
+            boundary.and_then(|snapshot| snapshot.cwd),
+            Some(cwd),
+            "{MOVE_NOT_TAKEN}"
+        );
+    }
+
+    /// A profile switch reaches the session, whether its tab holds the session's slot or
+    /// joined a session its host owns.
+    #[cfg(unix)]
+    #[test_case(false ; "in_place")]
+    #[test_case(true ; "joined")]
+    fn a_profile_switch_reaches_the_session_wherever_it_runs(joined: bool) {
+        let (mut runtime, ctx) = hosted_runtime(joined);
+        runtime.app.state.system_prompt_profile_name = PREVIOUS_PROFILE.into();
+        let switched = Transition::Profile {
+            name: BUILTIN_PROFILE_NAME.into(),
+            profile: None,
+        };
+
+        let boundary = boundary_of(&mut runtime, &ctx, switched);
+        runtime.handles.cancel();
+
+        assert!(boundary.is_some(), "{MOVE_NOT_TAKEN}");
+        assert_eq!(
+            runtime.app.state.system_prompt_profile_name,
+            BUILTIN_PROFILE_NAME
+        );
     }
 }

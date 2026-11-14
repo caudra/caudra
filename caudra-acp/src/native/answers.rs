@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use caudra_agent::AgentMode;
 use caudra_agent::context::ContextSnapshot;
+use caudra_agent::headless::{GuideError, RewindError, TitleError};
 use caudra_agent::native::{FromWire, WireContextSnapshot};
 use caudra_agent::session::ModelSlot;
 use caudra_agent::session::changes::{ConversationMove, RestoreReport};
@@ -24,7 +25,7 @@ use strum::IntoEnumIterator;
 
 use super::rpc::{
     WireAsideAdmission, WireAsideRefusal, WireBeforePrompt, WireCancelOutcome, WireControlError,
-    WireConversationMove, WireDraft, WireGoalAdmission, WireOutcome, WireQueryAnswer,
+    WireConversationMove, WireDraft, WireGoalAdmission, WireInvalid, WireOutcome, WireQueryAnswer,
     WireQueueOutcome, WireQueueRefusal, WireQueueRemoval, WireRestoreMode, WireRestoreOutcome,
     WireRestoreRefusal, WireRestoreReport, WireRestored, WireSessionModel, WireTaskGuideState,
     WireTaskSwitched,
@@ -61,6 +62,29 @@ impl From<WireControlError> for ControlError {
                 Self::Failed(message)
             }
             error @ WireControlError::Duplicate { .. } => Self::Failed(error.to_string()),
+            WireControlError::Invalid { error } => error.into(),
+        }
+    }
+}
+
+impl From<WireInvalid> for ControlError {
+    fn from(error: WireInvalid) -> Self {
+        match error {
+            WireInvalid::TitleEnded => Self::Title(TitleError::Ended),
+            WireInvalid::TitleUnstored => Self::Title(TitleError::Unstored),
+            WireInvalid::TitleTooLong => Self::Title(TitleError::TooLong),
+            WireInvalid::GuideEmpty => Self::Guide(GuideError::Empty),
+            WireInvalid::GuideTooLarge => Self::Guide(GuideError::TooLarge),
+            WireInvalid::GuideUnknownTask { task } => Self::Guide(GuideError::UnknownTask(task)),
+            WireInvalid::GuideRefused { message } => Self::Guide(GuideError::Refused(message)),
+            WireInvalid::RewindUnknownPrompt { prompt } => {
+                Self::Rewind(RewindError::UnknownPrompt(prompt))
+            }
+            WireInvalid::RewindNoPrompt => Self::Rewind(RewindError::NoPrompt),
+            WireInvalid::RewindPromptsWaiting => Self::Rewind(RewindError::PromptsWaiting),
+            WireInvalid::RewindBusy => Self::Rewind(RewindError::Busy),
+            WireInvalid::RewindEnded => Self::Rewind(RewindError::Ended),
+            WireInvalid::RewindUnstored => Self::Rewind(RewindError::Unstored),
         }
     }
 }
@@ -713,6 +737,36 @@ mod tests {
                 message: DETAIL.into(),
             },
         ];
+        let invalid = vec![
+            WireInvalid::TitleEnded,
+            WireInvalid::TitleUnstored,
+            WireInvalid::TitleTooLong,
+            WireInvalid::GuideEmpty,
+            WireInvalid::GuideTooLarge,
+            WireInvalid::GuideUnknownTask {
+                task: DETAIL.into(),
+            },
+            WireInvalid::GuideRefused {
+                message: DETAIL.into(),
+            },
+            WireInvalid::RewindUnknownPrompt { prompt: session_id },
+            WireInvalid::RewindNoPrompt,
+            WireInvalid::RewindPromptsWaiting,
+            WireInvalid::RewindBusy,
+            WireInvalid::RewindEnded,
+            WireInvalid::RewindUnstored,
+        ];
+        assert!(variants(&invalid, "type"), "{VARIANT_MISSED}");
+        let given: Vec<_> = given
+            .into_iter()
+            .chain(invalid.into_iter().map(|error| {
+                let wire = WireControlError::Invalid {
+                    error: error.clone(),
+                };
+                assert_eq!(wire.to_string(), ControlError::from(error).to_string());
+                wire
+            }))
+            .collect();
         let host_only = [
             WireControlError::Refused {
                 message: DETAIL.into(),

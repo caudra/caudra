@@ -12,7 +12,8 @@
     { "goal": { "goal": { "active": null, "result": null, "continuation_limit": 0 }, "autopilot": null } },
     { "tasks": { "revision": 3, "generation": 2, "active": 1, "work": { "running": true, "settling": false, "unavailable": false }, "cards": [ { "kind": "agent", "owner": { "kind": "main" }, "task_id": "quiet-amber-heron", "invocation_id": "first-invocation", "call_id": "c", "root_call_id": "c", "label": "Review", "state": "completed", "background": true, "mode": "build", "generation": 2, "created_at": 1, "updated_at": 2, "result_truncated": false, "reports_truncated": false } ], "resident": [], "shells": [ { "record": { "execution_id": "exec-1", "owner": { "job": { "kind": "main" } }, "call_id": "exec-1", "command": "cargo build", "workdir": "/work/project", "created_at_ms": 1, "state": "running", "started": true }, "output": "live", "history_error": null }, { "record": { "execution_id": "exec-2", "owner": { "job": { "kind": "main" } }, "call_id": "exec-2", "command": "cargo build", "workdir": "/work/project", "created_at_ms": 1, "state": "running", "started": true }, "output": "stored", "history_error": null } ], "shell_jobs": [ "quiet-amber-heron" ] } },
     { "automations": {"state": null, "events": [{"kind": "notice", "detail": {"automation": "ci-watch", "text": "checked the build"}}]} },
-    { "queue": {"revision": 7, "delivery": "together_next_turn", "entries": [{"id": 3, "message_id": null, "lane": "steer", "controller": null, "summary": "run the tests", "editing": false}, {"id": 4, "message_id": null, "lane": "held", "controller": null, "summary": "then the docs", "editing": true}, {"id": 5, "message_id": null, "lane": "queue", "controller": null, "summary": "plan the release", "editing": false, "mode": "plan", "attachments": {"images": 1, "documents": 0, "commits": 0, "mentions": 2}}]} }
+    { "queue": {"revision": 7, "delivery": "together_next_turn", "entries": [{"id": 3, "message_id": null, "lane": "steer", "controller": null, "summary": "run the tests", "editing": false}, {"id": 4, "message_id": null, "lane": "held", "controller": null, "summary": "then the docs", "editing": true}, {"id": 5, "message_id": null, "lane": "queue", "controller": null, "summary": "plan the release", "editing": false, "mode": "plan", "attachments": {"images": 1, "documents": 0, "commits": 0, "mentions": 2}}]} },
+    { "transcript": { "epoch": 2, "rewrite_generation": 1, "length": 14 } }
   ],
   "WireRequest": [
     { "op": 1, "operation": { "type": "unrevert" } }
@@ -25,6 +26,8 @@
     { "type": "status", "of": 1 },
     { "type": "set_model", "spec": "anthropic/claude" },
     { "type": "set_mode", "mode": "plan" },
+    { "type": "set_mode", "mode": "build", "kept": true },
+    { "type": "set_mode", "mode": "plan", "plan": { "Local": "/projects/feature/plan.md" } },
     { "type": "set_thinking", "thinking": "high" },
     { "type": "set_fast", "fast": true },
     { "type": "rewind", "message": "CGw4ifARhGjBNex5waXix" },
@@ -80,15 +83,21 @@
     { "type": "queue_withdraw" },
     {
       "type": "queue_submit",
-      "prompt": { "text": "next", "message_id": null, "images": [], "documents": [{ "url": "media://brief.pdf", "filename": "brief.pdf", "page_count": 2, "data": "JVBERi0xLjQ=" }], "mentions": [], "commits": [], "paste_ranges": [] },
+      "prompt": { "text": "next", "message_id": null, "images": [], "documents": [{ "url": "media://brief.pdf", "filename": "brief.pdf", "page_count": 2, "data": "JVBERi0xLjQ=" }], "mentions": [], "commits": [], "paste_ranges": [], "preamble": [{ "role": "user", "content": [{ "Text": { "text": "$ git status\nclean" } }], "display_text": null, "kind": "turn", "steering": null, "task_event": null, "workflow_event": null, "automation_event": null, "autopilot_event": null, "peer_event": null, "standing_reminder": null, "reasoning_source": null, "tool_result_image_owners": [], "refused_tool_calls": {}, "tool_result_documents": {}, "documents": [], "retained_output_refs": [], "retained_subagent_ids": [], "is_compaction_summary": false, "padding": false }], "prompt": { "qualified_name": "github:review", "arguments": { "focus": "next" } } },
       "admission": "steer"
+    },
+    {
+      "type": "queue_submit",
+      "prompt": { "text": "started", "message_id": null, "images": [], "documents": [], "mentions": [], "commits": [], "paste_ranges": [] },
+      "admission": "queue",
+      "displayed": true
     },
     { "type": "queue_compact", "message_id": "CGw4ifARhGjBNex5waXix" },
     {
       "type": "queue_edit",
       "id": 7,
       "expected_revision": 2,
-      "prompt": { "text": "edited", "message_id": null, "images": [], "documents": [], "mentions": [], "commits": [], "paste_ranges": [] }
+      "prompt": { "text": "edited", "message_id": null, "images": [], "documents": [], "mentions": [], "commits": [], "paste_ranges": [], "plan": { "Remote": "plan-test" } }
     },
     { "type": "queue_begin_edit", "id": 7, "expected_revision": null },
     {
@@ -104,6 +113,7 @@
     { "type": "queue_pause", "paused": true },
     { "type": "queue_set_delivery", "together": true, "expected_revision": 2 },
     { "type": "queue_hold", "id": 7, "expected_revision": 2 },
+    { "type": "queue_release", "id": 7, "expected_revision": 2 },
     { "type": "controller_hold", "hold": { "type": "next_turn", "ready": true } },
     { "type": "query", "query": { "type": "subagent_history" } },
     { "type": "read", "read": { "type": "value", "reference": { "id": 1, "length": 10 }, "start": 0 } },
@@ -111,7 +121,10 @@
     { "type": "shell_stop", "execution_id": "exec-1" },
     { "type": "resume_interrupted" },
     { "type": "workflow", "request": { "kind": "start", "detail": { "name": "review", "args": {}, "agent_budget": 2 } } },
-    { "type": "automation", "request": { "kind": "arm", "detail": { "name": "watch", "args": {}, "origin": "manual" } } }
+    { "type": "automation", "request": { "kind": "arm", "detail": { "name": "watch", "args": {}, "origin": "manual" } } },
+    { "type": "set_private", "private": true },
+    { "type": "vacate", "worktree": "/projects/feature" },
+    { "type": "hold_transition", "hold": true, "workflow": true }
   ],
   "WireRead": [
     { "type": "transcript", "reference": { "epoch": 1, "rewrite_generation": 0, "length": 2 }, "start": 0 },
@@ -329,7 +342,23 @@
     { "kind": "queue_editing", "id": 7 },
     { "kind": "failed", "message": "it failed" },
     { "kind": "refused", "message": "prompt is resolved by the host" },
-    { "kind": "duplicate", "op": 1 }
+    { "kind": "duplicate", "op": 1 },
+    { "kind": "invalid", "error": { "type": "title_too_long" } }
+  ],
+  "WireInvalid": [
+    { "type": "title_ended" },
+    { "type": "title_unstored" },
+    { "type": "title_too_long" },
+    { "type": "guide_empty" },
+    { "type": "guide_too_large" },
+    { "type": "guide_unknown_task", "task": "task-1" },
+    { "type": "guide_refused", "message": "the task settled" },
+    { "type": "rewind_unknown_prompt", "prompt": "CGw4ifARhGjBNex5waXix" },
+    { "type": "rewind_no_prompt" },
+    { "type": "rewind_prompts_waiting" },
+    { "type": "rewind_busy" },
+    { "type": "rewind_ended" },
+    { "type": "rewind_unstored" }
   ],
   "WireTaskTarget": [
     { "task_id": "task-1", "invocation_id": "i", "generation": 2 }

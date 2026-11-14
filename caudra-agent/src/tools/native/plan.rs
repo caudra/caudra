@@ -224,26 +224,8 @@ impl<'a> PlanAuthority<'a> {
     }
 
     fn local_target(&self, path: &Path) -> Result<PathBuf, ToolError> {
-        if !self.host_cwd.is_absolute()
-            || self
-                .host_cwd
-                .components()
-                .any(|part| part == Component::ParentDir)
-        {
-            return Err(ToolError::new(ToolFailure::Denied, INVALID_TARGET));
-        }
-        let cwd: PathBuf = self.host_cwd.components().collect();
-        let path = cwd.join(path);
-        if !valid_absolute_path(&path) {
-            return Err(ToolError::new(ToolFailure::Denied, INVALID_TARGET));
-        }
-        let path: PathBuf = path.components().collect();
-        if !owned_plan_path(&path, &cwd)?
-            && !matches!(RecordedPath::of(&path, &cwd), RecordedPath::Inside(_))
-        {
-            return Err(ToolError::new(ToolFailure::Denied, INVALID_TARGET));
-        }
-        Ok(path)
+        let state = StateDir::resolve_without_create().map_err(|error| error.to_string())?;
+        local_plan_path(path, self.host_cwd, &state)
     }
 
     fn read_target(&self, target: &PlanTarget) -> Result<String, ToolError> {
@@ -387,7 +369,11 @@ impl ToolInvocation for PlanCall {
         let PlanTarget::Local(path) = write_target(ctx).ok()? else {
             return None;
         };
-        if owned_plan_path(&path, &host_cwd(ctx)).ok()? {
+        if owned_plan_path(
+            &path,
+            &host_cwd(ctx),
+            &StateDir::resolve_without_create().ok()?,
+        ) {
             return None;
         }
         match RecordedPath::of(&path, root) {
@@ -446,6 +432,34 @@ fn host_cwd(ctx: &ToolContext) -> PathBuf {
     cwd.components().collect()
 }
 
+/// The plan file `path` names for a session working in `host_cwd` under `state`, as the plan
+/// tool reads it: one of the project's own plans, or a file inside the working directory.
+pub fn local_plan_path(
+    path: &Path,
+    host_cwd: &Path,
+    state: &StateDir,
+) -> Result<PathBuf, ToolError> {
+    if !host_cwd.is_absolute()
+        || host_cwd
+            .components()
+            .any(|part| part == Component::ParentDir)
+    {
+        return Err(ToolError::new(ToolFailure::Denied, INVALID_TARGET));
+    }
+    let cwd: PathBuf = host_cwd.components().collect();
+    let path = cwd.join(path);
+    if !valid_absolute_path(&path) {
+        return Err(ToolError::new(ToolFailure::Denied, INVALID_TARGET));
+    }
+    let path: PathBuf = path.components().collect();
+    if !owned_plan_path(&path, &cwd, state)
+        && !matches!(RecordedPath::of(&path, &cwd), RecordedPath::Inside(_))
+    {
+        return Err(ToolError::new(ToolFailure::Denied, INVALID_TARGET));
+    }
+    Ok(path)
+}
+
 fn valid_absolute_path(path: &Path) -> bool {
     path.is_absolute()
         && path.file_name().is_some()
@@ -453,18 +467,17 @@ fn valid_absolute_path(path: &Path) -> bool {
         && !path.components().any(|part| part == Component::ParentDir)
 }
 
-fn owned_plan_path(path: &Path, cwd: &Path) -> Result<bool, ToolError> {
-    let state = StateDir::resolve_without_create().map_err(|error| error.to_string())?;
+fn owned_plan_path(path: &Path, cwd: &Path, state: &StateDir) -> bool {
     let root = state
         .persistent_path()
         .join(project_subdir(cwd))
         .join(PLANS_DIR);
-    Ok(path.strip_prefix(root).is_ok_and(|relative| {
+    path.strip_prefix(root).is_ok_and(|relative| {
         relative.file_name().is_some()
             && relative
                 .components()
                 .all(|part| matches!(part, Component::Normal(_)))
-    }))
+    })
 }
 
 fn execute(call: PlanCall, ctx: &ToolContext) -> Result<ToolExecResult, ToolError> {

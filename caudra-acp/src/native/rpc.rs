@@ -12,6 +12,7 @@
 use std::ops::Range;
 use std::path::PathBuf;
 
+use caudra_agent::headless::{GuideError, RewindError, TitleError};
 use caudra_agent::native::{
     Project, WireBoundPrefix, WireContextSnapshot, WireLarge, WireMessage, WireSelectedMode,
     WireShellOutput, WireSubagentHistory, WireTaskPage, WireTranscriptChunk, WireTranscriptRef,
@@ -30,7 +31,8 @@ use caudra_agent::session::control::{
 use caudra_agent::session::query::{QueryAnswer, Revisioned};
 use caudra_agent::session::snapshot::SelectedMode;
 use caudra_agent::session_fork::BeforePrompt;
-use caudra_agent::{CommitRef, Mention, PromptAdmission, QueueItemId, TaskCard};
+use caudra_agent::tools::native::plan::PlanTarget;
+use caudra_agent::{CommitRef, McpPromptRef, Mention, PromptAdmission, QueueItemId, TaskCard};
 use caudra_automation::request::{AutomationError, AutomationRequest, AutomationResponse};
 use caudra_config::CacheWarmingMode;
 use caudra_providers::{Billing, DocumentSource, ImageSource, TokenUsage};
@@ -64,6 +66,10 @@ pub struct WireReply {
 
 pub type WireResult = Result<WireOutcome, WireControlError>;
 
+fn is_false(flag: &bool) -> bool {
+    !flag
+}
+
 /// What a controller composed, which the host resolves against its own workspace.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WirePrompt {
@@ -74,6 +80,17 @@ pub struct WirePrompt {
     pub mentions: Vec<Mention>,
     pub commits: Vec<CommitRef>,
     pub paste_ranges: Vec<Range<usize>>,
+    /// The plan the controller drafted the prompt in, which the host resolves as it resolves
+    /// the session's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanTarget>,
+    /// What the controller ran before the prompt, such as a `!` command and its output, which
+    /// the host puts before it as the controller's own front end would.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preamble: Vec<WireMessage>,
+    /// The MCP prompt the controller picked, which the host's own servers expand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<McpPromptRef>,
 }
 
 /// A PDF a controller attached, with its bytes as base64, which the host keeps for the run
@@ -315,6 +332,13 @@ pub enum WireOperation {
     },
     SetMode {
         mode: StoredMode,
+        /// Leaves the session on the model in force, as a tab moving the model itself does,
+        /// rather than the one the mode was last left on.
+        #[serde(default, skip_serializing_if = "is_false")]
+        kept: bool,
+        /// The plan the controller plans in, which runs nobody prompted read too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<PlanTarget>,
     },
     SetThinking {
         thinking: String,
@@ -425,6 +449,9 @@ pub enum WireOperation {
         admission: PromptAdmission,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plan_choice: Option<PlanChoice>,
+        /// The client shows the prompt already, so it runs alone and unannounced.
+        #[serde(default, skip_serializing_if = "is_false")]
+        displayed: bool,
     },
     QueueCompact {
         message_id: CaudraId,
@@ -472,6 +499,11 @@ pub enum WireOperation {
         id: QueueItemId,
         expected_revision: Option<u64>,
     },
+    /// Sends a held prompt to wait in the queue (native only).
+    QueueRelease {
+        id: QueueItemId,
+        expected_revision: Option<u64>,
+    },
     /// Changes what the attachment holds of the session, until it changes it again or the
     /// attachment ends.
     ControllerHold {
@@ -505,6 +537,24 @@ pub enum WireOperation {
     /// What the automation runtime's public request carries, as an SDK sends it.
     Automation {
         request: AutomationRequest,
+    },
+    /// Hides the session from the host's other clients while `private`, or shows it again, as
+    /// the tab that opened it does with its own publication.
+    SetPrivate {
+        private: bool,
+    },
+    /// Holds the runs the session starts on its own account while the tab's removal of
+    /// `worktree` decides whether it leaves, answered with whether a run was current or picked
+    /// before the hold. `None` lets them go, as the link ending does.
+    Vacate {
+        worktree: Option<PathBuf>,
+    },
+    /// Holds the session's background tasks still, and its workflow runtime with `workflow`,
+    /// for a workspace transition the tab runs, answered once they are. Without `hold` it lets
+    /// them go, as the link ending does and as a move the link asks of the session does.
+    HoldTransition {
+        hold: bool,
+        workflow: bool,
     },
 }
 
@@ -1318,10 +1368,64 @@ pub enum WireControlError {
     /// The request reused an id the host already took, so it did not run again.
     #[error("operation {} was already taken", op.0)]
     Duplicate { op: OperationId },
+    /// A refusal whose kind the front end acts on, as the session's own typed error names it.
+    #[error("{}", ControlError::from(error.clone()))]
+    Invalid { error: WireInvalid },
+}
+
+/// The typed refusals of a title, guidance or rewind, but for the ones that carry an error of
+/// storage or history, which reach the front end as their text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
+pub enum WireInvalid {
+    TitleEnded,
+    TitleUnstored,
+    TitleTooLong,
+    GuideEmpty,
+    GuideTooLarge,
+    GuideUnknownTask { task: String },
+    GuideRefused { message: String },
+    RewindUnknownPrompt { prompt: CaudraId },
+    RewindNoPrompt,
+    RewindPromptsWaiting,
+    RewindBusy,
+    RewindEnded,
+    RewindUnstored,
+}
+
+impl WireInvalid {
+    fn of(error: &ControlError) -> Option<Self> {
+        Some(match error {
+            ControlError::Title(TitleError::Ended) => Self::TitleEnded,
+            ControlError::Title(TitleError::Unstored) => Self::TitleUnstored,
+            ControlError::Title(TitleError::TooLong) => Self::TitleTooLong,
+            ControlError::Guide(GuideError::Empty) => Self::GuideEmpty,
+            ControlError::Guide(GuideError::TooLarge) => Self::GuideTooLarge,
+            ControlError::Guide(GuideError::UnknownTask(task)) => {
+                Self::GuideUnknownTask { task: task.clone() }
+            }
+            ControlError::Guide(GuideError::Refused(message)) => Self::GuideRefused {
+                message: message.clone(),
+            },
+            ControlError::Rewind(RewindError::UnknownPrompt(prompt)) => {
+                Self::RewindUnknownPrompt { prompt: *prompt }
+            }
+            ControlError::Rewind(RewindError::NoPrompt) => Self::RewindNoPrompt,
+            ControlError::Rewind(RewindError::PromptsWaiting) => Self::RewindPromptsWaiting,
+            ControlError::Rewind(RewindError::Busy) => Self::RewindBusy,
+            ControlError::Rewind(RewindError::Ended) => Self::RewindEnded,
+            ControlError::Rewind(RewindError::Unstored) => Self::RewindUnstored,
+            _ => return None,
+        })
+    }
 }
 
 impl From<ControlError> for WireControlError {
     fn from(error: ControlError) -> Self {
+        if let Some(error) = WireInvalid::of(&error) {
+            return Self::Invalid { error };
+        }
         match error {
             ControlError::Closed => Self::Closed,
             ControlError::Unsupported(capability) => Self::Unsupported {

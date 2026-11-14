@@ -93,6 +93,8 @@ const RELEASE_NOW: &str =
 const RELEASE_ABANDONED: &str = "The move to the server gave up, so this session stays open here.";
 const TAKEN_OVER: &str = "Moved to the web server:";
 const RELEASE_KEPT: &str = "This session stays open here, as the move to the server was refused:";
+pub(super) const RELEASE_JOINED: &str =
+    "The session already runs on the server, so this terminal has nothing to move";
 pub(super) const RELEASE_TRANSITION: &str =
     "A sandbox transfer or workspace change is under way in this terminal";
 const RELEASE_WRITER_GONE: &str = "The session store stopped before the session was saved";
@@ -1321,7 +1323,7 @@ enum VacateStage {
     Agreeing {
         reply: ControlReply<()>,
         leave: Leave,
-        busy: Option<Receiver<bool>>,
+        busy: Option<Receiver<Result<bool, ControlError>>>,
     },
     /// Agreed with its save stored, waiting on the removal's word.
     Agreed(Leave),
@@ -1694,11 +1696,15 @@ impl SessionRuntime {
         leave: Leave,
         reply: ControlReply<()>,
     ) {
-        let busy = self.handles.begin_vacate();
+        let busy = self.handles.begin_vacate(&root);
         let busy = match busy.try_recv() {
-            Ok(false) => None,
+            Ok(Ok(false)) => None,
             Err(TryRecvError::Empty) => Some(busy),
-            Ok(true) | Err(TryRecvError::Disconnected) => {
+            Ok(Err(refused)) => {
+                self.handles.end_vacate();
+                return reply.send(Err(refused));
+            }
+            Ok(Ok(true)) | Err(TryRecvError::Disconnected) => {
                 self.handles.end_vacate();
                 return reply.send(Err(self.busy()));
             }
@@ -1763,7 +1769,7 @@ impl SessionRuntime {
                 leave,
                 busy: Some(busy),
             } => match busy.try_recv() {
-                Ok(false) => VacateStage::Agreeing {
+                Ok(Ok(false)) => VacateStage::Agreeing {
                     reply,
                     leave,
                     busy: None,
@@ -1781,7 +1787,12 @@ impl SessionRuntime {
                     });
                     return None;
                 }
-                Ok(true) | Err(_) => {
+                Ok(Err(refused)) => {
+                    self.stay();
+                    reply.send(Err(refused));
+                    return None;
+                }
+                Ok(Ok(true)) | Err(_) => {
                     self.stay();
                     reply.send(Err(self.busy()));
                     return None;
@@ -1967,6 +1978,11 @@ impl EventLoop<'_> {
             request.refuse(UNKNOWN_SESSION.into());
             return;
         };
+        if !self.sessions[index].app.runtime_in_process {
+            self.sessions[index].peer_notice(format!("{RELEASE_KEPT} {RELEASE_JOINED}"));
+            request.refuse(RELEASE_JOINED.into());
+            return;
+        }
         let notice = match request.when() {
             ReleaseWhen::Idle => RELEASE_WAITS,
             ReleaseWhen::Now => RELEASE_NOW,
@@ -3617,6 +3633,7 @@ mod tests {
         use crate::agent::ModelSlot;
         use crate::app::mode::Mode;
         use crate::app::tests::{btw_reply, gated_provider};
+        use crate::test_host::{runtime_queue, runtime_tasks};
 
         const ROOT: &str = "/projects/removed";
         const WAIT: Duration = Duration::from_secs(5);
@@ -3793,7 +3810,7 @@ mod tests {
                 commits: Vec::new(),
                 paste_ranges: Vec::new(),
             });
-            let (queue, run_id) = (runtime.handles.queue.clone(), runtime.app.run_id);
+            let (queue, run_id) = (runtime_queue(&runtime.handles), runtime.app.run_id);
             queue
                 .push(QueueItem::prepared(
                     input,
@@ -3813,6 +3830,10 @@ mod tests {
                 leave,
                 reply,
             );
+            if runtime.vacating.is_some() {
+                vacate_landed(&mut runtime);
+                let _ = runtime.settled_vacate(false, Instant::now());
+            }
             let refused = answered.try_recv();
             let held = runtime.handles.vacating();
             script.responses.send(btw_reply(PICKED)).unwrap();
@@ -4034,7 +4055,7 @@ mod tests {
                 "{NOT_STORED}"
             );
             assert_eq!(runtime.app.state.session.cwd, cwd.to_string_lossy());
-            let background = runtime.handles.background().expect(NO_BACKGROUND);
+            let background = runtime_tasks(&runtime.handles).expect(NO_BACKGROUND);
             assert!(background.suspend().is_ok(), "{RESERVATION_KEPT}");
             runtime.handles.cancel();
         }
@@ -4044,7 +4065,7 @@ mod tests {
         #[test]
         fn a_tab_moving_out_refuses_while_a_workspace_transition_holds_it() {
             let (mut runtime, ctx) = idle_runtime_with_background();
-            let background = runtime.handles.background().expect(NO_BACKGROUND);
+            let background = runtime_tasks(&runtime.handles).expect(NO_BACKGROUND);
             let held = background.suspend().unwrap();
             let refusal = background.suspend().err().expect(TRANSITION_NOT_HELD);
             let tab = runtime.app.state.session.cwd.clone();
@@ -4114,7 +4135,7 @@ mod tests {
         #[test]
         fn a_tab_moving_out_never_waits_on_the_loop_for_its_background_tasks() {
             let (runtime, ctx) = idle_runtime_with_background();
-            let background = runtime.handles.background().expect(NO_BACKGROUND);
+            let background = runtime_tasks(&runtime.handles).expect(NO_BACKGROUND);
             let main = tempfile::tempdir().unwrap();
             let destination = main.path().to_path_buf();
             let tab = PathBuf::from(&runtime.app.state.session.cwd);

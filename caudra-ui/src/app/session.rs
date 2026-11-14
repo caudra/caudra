@@ -783,7 +783,8 @@ impl App {
     /// record saves it with the tab's client state, behind every save it queued, since a write
     /// of the tab's own would collide with the runtime's. The tab waits on this save before it
     /// publishes, moves or hands the session off, so the record is stored whatever it holds
-    /// and kept from then on, as the tab's own writer stores it.
+    /// and kept from then on, as the tab's own writer stores it. A tab joined to a session
+    /// another host runs keeps nothing in its record, so its save is answered at once.
     pub(crate) fn save_answered(&mut self) -> SaveAcknowledgment {
         self.save_answered_as(Arc::clone(&self.state.session))
     }
@@ -819,6 +820,11 @@ impl App {
     ) -> SaveAcknowledgment {
         if let Some(writer) = &self.record_writer {
             return writer.save_acked(session);
+        }
+        if !self.runtime_in_process {
+            let (reply, answer) = ControlReply::channel();
+            reply.send(Ok(()));
+            return answer.into();
         }
         let mut state = self.client_state();
         state.keeps_record |= keeps_record;

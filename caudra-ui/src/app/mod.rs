@@ -10,6 +10,8 @@ pub(crate) mod automation;
 pub(crate) mod autopilot;
 pub(crate) mod background_delivery;
 mod btw;
+#[cfg(test)]
+pub(crate) use btw::ASKED_FROM_PREFIX;
 mod command_sources;
 pub(crate) mod decisions;
 mod delegation;
@@ -277,7 +279,7 @@ use mouse::Autoscroll;
 #[cfg(test)]
 use mouse::EDGE_SCROLL_LINES;
 pub(crate) use permission_editor::ConversationPermissions;
-pub(crate) use queue::{MODE_DECISION_ERR, MessageQueue, SubmitOutcome};
+pub(crate) use queue::{MessageQueue, SubmitOutcome};
 pub(crate) use session::{
     ClientStateSink, PreparedSessionReset, REVERT_BUSY_MSG, ResetReservation,
     reachable_subagent_ids, session_has_content, source_target_id,
@@ -297,6 +299,8 @@ const FLASH_CANCEL: &str = "Press esc again to stop...";
 const FLASH_REWIND: &str = "Press esc again to rewind...";
 const FLASH_EXIT: &str = "Press Ctrl+D again to exit...";
 const CONFIRMATION_DURATION: Duration = Duration::from_secs(3);
+#[cfg(test)]
+const RUNTIME_ANSWERED_WITHIN: Duration = Duration::from_secs(10);
 const FLASH_NO_CHORD: &str = "is not a chord";
 const RETRY_COUNTDOWN_UNAVAILABLE: &str =
     "Retry countdown unavailable: delay exceeds the platform clock range";
@@ -821,6 +825,9 @@ pub struct App {
     pub(crate) implement_handoff: Option<ImplementHandoff>,
     /// The plan the session implements next, shown as its run starts.
     implementing: Option<PlanSnapshot>,
+    /// Whether the session's host may implement the plan autopilot chose, which the tab then
+    /// shows as it holds it once the host's run starts.
+    host_implements: bool,
     /// Decisions autopilot announced and has not made yet, by seq. A
     /// permission card carries its own state, so none is kept here.
     autopilot_deciding: Vec<(u32, DecisionKind)>,
@@ -1236,6 +1243,7 @@ impl App {
             autopilot_implement: None,
             implement_handoff: None,
             implementing: None,
+            host_implements: false,
             autopilot_deciding: Vec::new(),
             goal_verdict_seq: None,
             autopilot_plan_escalation: None,
@@ -4685,7 +4693,7 @@ impl App {
         let input = AgentInput {
             message: text.clone(),
             mode: AgentMode::Build,
-            plan: self.state.plan.target(),
+            plan: self.named_plan(),
             images,
             documents: Vec::new(),
             mentions,
@@ -5367,7 +5375,7 @@ impl App {
         self.subagent_replacements.clear();
         self.show_main_cancel();
         if !preserve_queue {
-            self.queue.clear();
+            self.queue.drop_waiting();
             self.state.goal.take_kickoff();
             self.replacement_item = None;
             if !await_terminal {
@@ -7160,6 +7168,11 @@ impl App {
             self.goal_cleared(cleared.as_deref(), false);
             return then(self, Ok(cleared));
         }
+        if !self.runtime_in_process {
+            // A joined tab hears the host's announcement ahead of its answer, so it names the
+            // goal it showed when it asked.
+            self.shown_goal = self.state.goal.active_condition();
+        }
         self.ask_runtime_then(
             |reply| SessionCommand::Goal(GoalRequest::Clear { reply }),
             |app, cleared| {
@@ -7175,11 +7188,14 @@ impl App {
         self.flush_goal_log();
         match cleared {
             None => self.flash(NO_GOAL.into()),
+            Some(condition) if announced => {
+                if self.runtime_in_process {
+                    self.shown_goal = Some(condition.into());
+                }
+            }
             Some(condition) => {
                 self.shown_goal = Some(condition.into());
-                if !announced {
-                    self.show_goal_cleared();
-                }
+                self.show_goal_cleared();
             }
         }
     }
@@ -7203,19 +7219,21 @@ impl App {
         self.checkpoint_now();
     }
 
-    /// What the session's runtime answers `request` with, which it does before this returns.
+    /// What the session's runtime answers `request` with: a runtime in place answers before
+    /// this returns, and a joined tab's host once the answer came back across the channel.
     /// `None` while no runtime runs the session, leaving the request to the app.
+    #[cfg(test)]
     pub(super) fn ask_runtime<T>(
         &self,
         request: impl FnOnce(ControlReply<T>) -> SessionCommand,
     ) -> Option<Result<T, ControlError>> {
         let runtime = self.session_runtime.as_ref()?;
         let (reply, answer) = ControlReply::channel();
-        Some(
-            runtime
-                .request(request(reply).into())
-                .and_then(|()| answer.try_recv().unwrap_or(Err(ControlError::Closed))),
-        )
+        Some(runtime.request(request(reply).into()).and_then(|()| {
+            answer
+                .recv_timeout(RUNTIME_ANSWERED_WITHIN)
+                .unwrap_or(Err(ControlError::Closed))
+        }))
     }
 
     fn execute_mcp_prompt(&mut self, name: &str, args: &str) -> Vec<Action> {

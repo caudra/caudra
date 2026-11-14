@@ -150,6 +150,9 @@ pub(crate) struct SessionState {
     /// The tab holds a [`crate::tabs::Publication`] for the session, so a host serving tabs
     /// shows it to its clients.
     pub(crate) published: bool,
+    /// A link's controller hid the session from the host's clients, as a tab does by dropping
+    /// its publication.
+    pub(crate) private: bool,
     /// `Some` while a tab holds the session's lease: held until the session's runtime has
     /// stopped, for the tab's [`crate::owner::StopFence`].
     pub(crate) stop_fence: Option<Sender<()>>,
@@ -4525,6 +4528,7 @@ mod tests {
             task_event_ids: Vec::new(),
             workflow_events: Vec::new(),
             automation_events: Vec::new(),
+            mode: AgentMode::Build,
         }
     }
 

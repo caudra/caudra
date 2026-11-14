@@ -12,11 +12,11 @@ use caudra_agent::session::control::{
     AgentCommand, AsidePrompt, AsideRequest, AutomationControl, AutomationFuture, AutopilotReceipt,
     AutopilotRequest, CancelTarget, ControlCapabilities, ControlError, ControlReply,
     ControllerHold, ForkDraft, GoalRequest, HoldChange, HostFork, HostForking, LiveCommand,
-    ModeSelected, QueueAdmission, QueueListing, QueueOutcome, QueuePrompt, QueueRequest,
+    ModeModel, ModeSelected, QueueAdmission, QueueListing, QueueOutcome, QueuePrompt, QueueRequest,
     QueueWithdrawal, QueuedMessage, Restored, RunControl, SessionCommand, SessionControl,
     SessionModel, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskOperation,
-    TaskTarget, Transition, TransitionReceipt, UnsupportedControl, WorkflowControl, WorkflowFuture,
-    WorkspaceRebindTarget,
+    TaskTarget, Transition, TransitionReceipt, UnsupportedControl, VacateHook, VacateRequest,
+    WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
 use caudra_agent::session::query::SessionQuery;
 use caudra_agent::session::{ModelSlot, SessionEvents};
@@ -27,7 +27,7 @@ use caudra_storage::id::CaudraId;
 use caudra_workflow::WorkflowRequest;
 
 use super::answers::{query_answer, thinking_config, unexpected};
-use super::client::{Asking, Requests};
+use super::client::{Asking, Requests, flush_asks};
 use super::rpc::{
     WireAgentCommand, WireAsideKind, WireAutomationSignal, WireAutopilotRequest, WireClientSpend,
     WireDocument, WireDraft, WireHold, WireImplementOpening, WireMcpCommand, WireOperation,
@@ -41,11 +41,14 @@ pub const FORKED_ON_HOST: &str = "The host forked the session into";
 /// What a remote tab asks of the session its host runs, across the channel `requests` writes
 /// to. Its queue reads come from the host's last listing in `queue`, or before the first from
 /// the session's copy, `events`, and the prefixes it reads show on `shown`, the tab's own model.
+/// A removal asking the session to leave its worktree goes to the tab's `vacate_hook`, as it does
+/// for a session the tab runs, and the tab holds the session's runs on the host while it decides.
 pub struct RemoteControl {
     requests: Arc<Requests>,
     events: SessionEvents,
     queue: CopiedQueue,
     shown: Arc<ArcSwap<ModelSlot>>,
+    vacate_hook: Option<Arc<dyn VacateHook>>,
 }
 
 impl RemoteControl {
@@ -54,13 +57,22 @@ impl RemoteControl {
         events: SessionEvents,
         queue: CopiedQueue,
         shown: Arc<ArcSwap<ModelSlot>>,
+        vacate_hook: Option<Arc<dyn VacateHook>>,
     ) -> Self {
         Self {
             requests,
             events,
             queue,
             shown,
+            vacate_hook,
         }
+    }
+
+    /// Sends `operation` behind every queue edit the tab made before, so the host never takes
+    /// it up first: a cancel never lets a prompt start that the tab dropped before it.
+    fn submit(&self, operation: WireOperation) -> Result<Asking, ControlError> {
+        flush_asks(&self.queue, &self.requests);
+        self.requests.submit(operation)
     }
 
     /// Sends `operation` now, then answers `reply` with what `answer` makes of the host's
@@ -72,7 +84,7 @@ impl RemoteControl {
         answer: impl FnOnce(WireOutcome) -> Result<T, ControlError> + Send + 'static,
     ) -> Result<(), ControlError> {
         let asking = match operation {
-            Ok(operation) => self.requests.submit(operation)?,
+            Ok(operation) => self.submit(operation)?,
             Err(refused) => {
                 reply.send(Err(refused));
                 return Ok(());
@@ -91,9 +103,20 @@ impl RemoteControl {
                     outcome => unexpected(outcome),
                 })
             }
-            SessionCommand::SetMode { mode, reply, .. } => {
-                self.ask(Ok(Op::SetMode { mode }), reply, ModeSelected::try_from)
-            }
+            SessionCommand::SetMode {
+                mode,
+                plan,
+                model,
+                reply,
+            } => self.ask(
+                Ok(Op::SetMode {
+                    mode,
+                    kept: model == ModeModel::Kept,
+                    plan,
+                }),
+                reply,
+                ModeSelected::try_from,
+            ),
             SessionCommand::SetThinking { thinking, reply } => self.ask(
                 Ok(Op::SetThinking { thinking }),
                 reply,
@@ -229,6 +252,7 @@ impl RemoteControl {
                     prompt: input_prompt(&input),
                     admission: PromptAdmission::Queue,
                     plan_choice: None,
+                    displayed: false,
                 }),
                 reply,
                 |outcome| match QueueAdmission::try_from(outcome)?.outcome {
@@ -340,6 +364,9 @@ impl RemoteControl {
                     })
                     .map(drop)
             }
+            SessionCommand::SetPrivate { private, reply } => {
+                self.ask(Ok(Op::SetPrivate { private }), reply, done)
+            }
             SessionCommand::Query { query, reply } => {
                 let shown = Arc::clone(&self.shown);
                 self.ask(
@@ -350,9 +377,39 @@ impl RemoteControl {
                     move |outcome| query_answer(outcome, &shown.load()),
                 )
             }
+            SessionCommand::Vacate {
+                root,
+                destination,
+                deadline,
+                leave,
+                reply,
+            } => {
+                let request = VacateRequest {
+                    root,
+                    destination,
+                    deadline,
+                    leave,
+                    reply,
+                };
+                match &self.vacate_hook {
+                    Some(hook) => hook.vacate(request),
+                    None => request
+                        .reply
+                        .send(Err(ControlError::Unsupported(UnsupportedControl::Vacate))),
+                }
+                Ok(())
+            }
+            SessionCommand::HoldForRemoval { worktree, reply } => {
+                self.ask(Ok(Op::Vacate { worktree }), reply, flag)
+            }
+            SessionCommand::HoldTransition {
+                hold,
+                workflow,
+                reply,
+            } => self.ask(Ok(Op::HoldTransition { hold, workflow }), reply, done),
             command @ (SessionCommand::Fork { .. }
-            | SessionCommand::Vacate { .. }
-            | SessionCommand::SaveClientState { .. }) => {
+            | SessionCommand::SaveClientState { .. }
+            | SessionCommand::AdoptSelection { .. }) => {
                 let capability = command.capability();
                 command.reject(ControlError::Unsupported(capability));
                 Ok(())
@@ -386,6 +443,9 @@ impl RemoteControl {
                     mentions: question.mentions,
                     commits: question.commits,
                     paste_ranges: Vec::new(),
+                    plan: None,
+                    preamble: Vec::new(),
+                    prompt: None,
                 };
                 self.ask(
                     Ok(Op::AsideStart {
@@ -464,6 +524,7 @@ impl RemoteControl {
                 ..
             } => self.ask(
                 Ok(Op::QueueSubmit {
+                    displayed: matches!(prompt, QueuePrompt::Shown(_)),
                     prompt: queue_prompt(prompt),
                     admission,
                     plan_choice,
@@ -640,28 +701,27 @@ async fn answered<T>(
     reply.send(asking.outcome().await.and_then(answer));
 }
 
-/// Every control a remote tab asks of its host but what only the host's own front end does, and
-/// a Plan choice, which a host from before it drops without a word.
-fn remote_capabilities() -> ControlCapabilities {
-    ControlCapabilities::matching(|capability| {
-        !matches!(
-            capability,
-            UnsupportedControl::Vacate
-                | UnsupportedControl::ClientState
-                | UnsupportedControl::ResetHistory
-                | UnsupportedControl::QueuedPrompts
-                | UnsupportedControl::PlanChoice
-        )
+/// Every control a remote tab asks of its host but what only the host's own front end does, a
+/// Plan choice, which a host from before it drops without a word, and a removal's request to
+/// leave unless the tab `vacates` itself.
+fn remote_capabilities(vacates: bool) -> ControlCapabilities {
+    ControlCapabilities::matching(move |capability| match capability {
+        UnsupportedControl::Vacate => vacates,
+        UnsupportedControl::ClientState
+        | UnsupportedControl::ResetHistory
+        | UnsupportedControl::QueuedPrompts
+        | UnsupportedControl::PlanChoice => false,
+        _ => true,
     })
 }
 
 impl SessionControl for RemoteControl {
     fn capabilities(&self) -> ControlCapabilities {
-        remote_capabilities()
+        remote_capabilities(self.vacate_hook.is_some())
     }
 
     fn fork_on_host(&self, item_id: Option<CaudraId>) -> Option<HostForking> {
-        let asking = self.requests.submit(WireOperation::Fork { item_id });
+        let asking = self.submit(WireOperation::Fork { item_id });
         Some(Box::pin(async move {
             match asking?.outcome().await? {
                 WireOutcome::Forked {
@@ -680,7 +740,7 @@ impl SessionControl for RemoteControl {
 
     fn request(&self, request: SessionRequest) -> Result<(), ControlError> {
         let capability = request.capability();
-        if !remote_capabilities().supports(&capability) {
+        if !self.capabilities().supports(&capability) {
             request.reject(ControlError::Unsupported(capability));
             return Ok(());
         }
@@ -727,17 +787,16 @@ impl SessionControl for RemoteControl {
 
 impl RunControl for RemoteControl {
     fn run_command(&self, command: AgentCommand) -> Result<(), ControlError> {
-        self.requests
-            .submit(WireOperation::Run {
-                command: wire_command(command),
-            })
-            .map(drop)
+        self.submit(WireOperation::Run {
+            command: wire_command(command),
+        })
+        .map(drop)
     }
 }
 
 impl TaskControl for RemoteControl {
     fn task_control(&self, target: TaskTarget, operation: TaskOperation) -> TaskFuture {
-        let asking = self.requests.submit(WireOperation::Task {
+        let asking = self.submit(WireOperation::Task {
             target: target.into(),
             operation: operation.into(),
         });
@@ -747,7 +806,7 @@ impl TaskControl for RemoteControl {
 
 impl WorkflowControl for RemoteControl {
     fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
-        let asking = self.requests.submit(WireOperation::Workflow { request });
+        let asking = self.submit(WireOperation::Workflow { request });
         Box::pin(async move {
             match asking?.outcome().await? {
                 WireOutcome::Workflow { result } => result,
@@ -759,7 +818,7 @@ impl WorkflowControl for RemoteControl {
 
 impl AutomationControl for RemoteControl {
     fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
-        let asking = self.requests.submit(WireOperation::Automation { request });
+        let asking = self.submit(WireOperation::Automation { request });
         Box::pin(async move {
             match asking?.outcome().await? {
                 WireOutcome::Automation { result } => result,
@@ -770,9 +829,7 @@ impl AutomationControl for RemoteControl {
 
     fn automation_signal(&self, signal: SessionSignal) {
         if let Ok(signal) = wire_signal(signal) {
-            let _ = self
-                .requests
-                .submit(WireOperation::AutomationSignal { signal });
+            let _ = self.submit(WireOperation::AutomationSignal { signal });
         }
     }
 }
@@ -936,6 +993,10 @@ pub(super) fn queue_operation(ask: QueueAsk) -> WireOperation {
             id,
             expected_revision: None,
         },
+        QueueAsk::Release(id) => Op::QueueRelease {
+            id,
+            expected_revision: None,
+        },
         QueueAsk::BeginEdit(id) => Op::QueueBeginEdit {
             id,
             expected_revision: None,
@@ -964,12 +1025,17 @@ pub(super) fn queue_operation(ask: QueueAsk) -> WireOperation {
             expected_revision: None,
         },
         QueueAsk::Submit {
-            input, admission, ..
+            input,
+            admission,
+            displayed,
+            ..
         } => Op::QueueSubmit {
             prompt: input_prompt(&input),
             admission,
             plan_choice: None,
+            displayed,
         },
+        QueueAsk::Compact(_) => Op::Compact,
     }
 }
 
@@ -982,6 +1048,9 @@ fn input_prompt(input: &AgentInput) -> WirePrompt {
         mentions: input.mentions.clone(),
         commits: input.commits.clone(),
         paste_ranges: Vec::new(),
+        plan: input.plan.clone(),
+        preamble: input.preamble.iter().map(Project::project).collect(),
+        prompt: input.prompt.as_deref().cloned(),
     }
 }
 
@@ -1001,13 +1070,16 @@ fn queued_prompt(message: QueuedMessage) -> WirePrompt {
         mentions,
         commits,
         paste_ranges,
+        plan: None,
+        preamble: Vec::new(),
+        prompt: None,
     }
 }
 
 fn queue_prompt(prompt: QueuePrompt) -> WirePrompt {
     match prompt {
         QueuePrompt::Draft(message) => queued_prompt(message),
-        QueuePrompt::Prepared(input) => input_prompt(&input),
+        QueuePrompt::Prepared(input) | QueuePrompt::Shown(input) => input_prompt(&input),
     }
 }
 
@@ -1063,6 +1135,9 @@ mod tests {
     const DOCUMENT_NAME: &str = "brief.pdf";
     const DOCUMENT_BYTES: &str = "JVBERi0xLjQ=";
     const TASK: &str = "task-1";
+    const RUN_ID: u64 = 1;
+    const CANCEL_FIRST: &str =
+        "a cancel must reach the host behind every queue edit the tab asked before it";
 
     fn remote(snapshot: SessionSnapshot) -> (RemoteControl, Receiver<WireRequest>) {
         remote_listing(snapshot, CopiedQueue::default())
@@ -1074,7 +1149,7 @@ mod tests {
     ) -> (RemoteControl, Receiver<WireRequest>) {
         let (requests, sent) = Requests::unserved();
         (
-            RemoteControl::new(requests, SessionEvents::new(snapshot), queue, shown()),
+            RemoteControl::new(requests, SessionEvents::new(snapshot), queue, shown(), None),
             sent,
         )
     }
@@ -1317,6 +1392,9 @@ mod tests {
             mentions: Vec::new(),
             commits: Vec::new(),
             paste_ranges: Vec::new(),
+            plan: None,
+            preamble: Vec::new(),
+            prompt: None,
         }
     }
 
@@ -1354,6 +1432,7 @@ mod tests {
             }]),
             admission: PromptAdmission::Queue,
             plan_choice: None,
+            displayed: false,
         } ;
         "documents"
     )]
@@ -1388,6 +1467,11 @@ mod tests {
         "automation"
     )]
     #[test_case(
+        SessionCommand::SetPrivate { private: true, reply: ControlReply::ignored() }.into(),
+        WireOperation::SetPrivate { private: true } ;
+        "privacy"
+    )]
+    #[test_case(
         SessionCommand::Query { query: SessionQuery::Context(ContextKey::task(TASK)), reply: ControlReply::ignored() }.into(),
         WireOperation::Query { query: WireQuery::Context { task_id: Some(TASK.into()) } } ;
         "query"
@@ -1402,5 +1486,28 @@ mod tests {
 
         let operations: Vec<_> = sent.try_iter().map(|request| request.operation).collect();
         assert_eq!(operations, [operation]);
+    }
+
+    /// Esc asks the host to remove what waits, then cancels the run: the host takes the
+    /// removal up first, or it starts the prompt the tab dropped once the cancel lands.
+    #[test]
+    fn a_cancel_goes_out_behind_the_queue_edits_the_tab_asked_before_it() {
+        let queue = CopiedQueue::default();
+        let (control, sent) = remote_listing(SessionSnapshot::default(), queue.clone());
+        let waiting = QueueItemId::new();
+        queue.ask_host(QueueAsk::Remove(waiting));
+
+        control
+            .run_command(AgentCommand::Cancel { run_id: RUN_ID })
+            .unwrap();
+
+        let operations: Vec<_> = sent.try_iter().map(|request| request.operation).collect();
+        assert!(
+            matches!(
+                operations.as_slice(),
+                [WireOperation::QueueRemove { id, .. }, WireOperation::Run { .. }] if *id == waiting
+            ),
+            "{CANCEL_FIRST}: {operations:?}"
+        );
     }
 }

@@ -69,7 +69,7 @@ use caudra_agent::tools::PathLocks;
 use caudra_agent::tools::native::html_render;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, Report, eyre};
-use flume::TryRecvError;
+use flume::{Sender, TryRecvError};
 use peers::{MovingOut, PeerRegistration, Release, Vacating};
 
 use crate::sandbox::{
@@ -77,7 +77,8 @@ use crate::sandbox::{
     SandboxControl, SandboxReadiness,
 };
 use caudra_agent::autopilot::autopilot_caveats;
-use caudra_agent::background::{BackgroundTasks, BackgroundTransition};
+#[cfg(test)]
+use caudra_agent::background::BackgroundTasks;
 use caudra_agent::code::runner as code_runner;
 use caudra_agent::command::CustomCommand;
 use caudra_agent::config_watch::ConfigSource;
@@ -89,14 +90,14 @@ use caudra_agent::prompt::profile::{
 };
 use caudra_agent::remote_project_context::{RemoteProjectContext, load_remote_project_context};
 use caudra_agent::session::control::{
-    BEING_REMOVED, ControlError, Controller, QueueControl, QueueOutcome, QueuePrompt, QueueRefusal,
-    QueueRequest, RunControl, SessionCommand as ControlRequest, Transition, TransitionReceipt,
+    BEING_REMOVED, ControlError, Controller, QueueControl, QueueOutcome, QueuePrompt, QueueRequest,
+    RunControl, SessionCommand as ControlRequest, Transition, TransitionReceipt, VacateHook,
     WorkspaceRebindTarget,
 };
+use caudra_agent::session::restore_guard::RestoreGuard;
 use caudra_agent::session::scheduler::{AutomaticInput, DeliveryReport, SessionFacts, Verdict};
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::AutopilotEvent;
-use caudra_agent::workflow::{WorkflowHandle, WorkflowTransition};
 use caudra_agent::worktree::git::Git;
 use caudra_agent::worktree::{
     Backend, CloseRequest, RemoveRequest, Request as WorktreeRequest, counterpart, label,
@@ -156,12 +157,14 @@ use ratatui::CompletedFrame;
 use serde_json::json;
 use tracing::{info, warn};
 
-use crate::agent::{AgentCommand, AgentHandles, ModelSlot};
+pub(crate) use crate::agent::SessionTransition;
+use crate::agent::{AgentCommand, AgentHandles, ModelSlot, TransitionSource};
 use crate::app::decisions::feature_saved;
 use crate::app::permission_editor::{
     ConversationPermissions, GrantRow, attach_session_permissions,
 };
 use crate::app::prefs::{self, Prefs};
+use crate::app::queue::refusal_text;
 use crate::app::shell::{
     RemoteShellTarget, ShellEvent, spawn_remote_cd, spawn_remote_control, spawn_remote_shell,
     spawn_shell,
@@ -179,7 +182,8 @@ use crate::components::storage_modal::{StorageFetchState, StorageReport};
 use crate::components::usage_modal::UsageFetchState;
 use crate::components::worktree_picker::{WorktreeOverview, WorktreeView};
 use crate::components::{
-    Action, ExitRequest, ForkDraft, ForkedSession, PlanHandoff, Status, SubscriptionProvider,
+    Action, DisplayMessage, DisplayRole, ExitRequest, ForkDraft, ForkedSession, PlanHandoff,
+    Status, SubscriptionProvider,
 };
 use crate::config_problems::ConfigProblems;
 use crate::inline_image;
@@ -206,6 +210,7 @@ use caudra_terminal_host::workspaces::{PaneSite, Workspaces};
 /// Max events handled per frame so a flood cannot starve rendering.
 const DRAIN_BUDGET: usize = 256;
 const RESTORE_SAVE_LOST: &str = "The restored session's save never answered";
+const WORK_NOT_RESTARTED: &str = "The session stays, but its work did not restart: ";
 const NO_GLOBAL_CONFIG: &str = "No global config directory to save the decision feature in";
 /// Messages from other sessions wait for the user to let them in.
 const PEER_MESSAGES_BLOCKER: &str = "Peer messages await approval";
@@ -899,6 +904,10 @@ impl SessionRuntime {
             let rewrite_generation = self.app.state.session.meta.rewrite_generation;
             if let Err(error) = self.restore(history, rewrite_generation, None, ctx) {
                 warn!(%error, "the session that stays did not restart its work");
+                self.app.main_chat().push(DisplayMessage::new(
+                    DisplayRole::Error,
+                    format!("{WORK_NOT_RESTARTED}{error}"),
+                ));
             }
             self.install_peer();
         })
@@ -952,7 +961,12 @@ impl SessionRuntime {
             return;
         }
         self.requested_adoption = Some(key);
-        self.handles.queue.sender().request_adoption(input);
+        let queue = self.handles.queue.sender();
+        if self.app.runtime_in_process {
+            queue.request_adoption(input);
+        } else {
+            self.app.adopt_on_host(queue.clone());
+        }
     }
 
     /// The agent loop reports nothing when it adopts, so the applied state is
@@ -1590,7 +1604,49 @@ struct SpawnCtx {
     replies: PendingReplies,
 }
 
+/// Where the runtimes of a loop's tabs ask it for restore holds and hand back removals' requests.
+#[derive(Clone)]
+pub(crate) struct LoopAsks {
+    restore_holds: Sender<RestoreHoldRequest>,
+    vacates: Sender<VacateAsk>,
+}
+
+impl LoopAsks {
+    /// The guard and the hook the runtime of the tab showing `session` asks the loop through.
+    pub(crate) fn tab_hooks(
+        &self,
+        session: CaudraId,
+    ) -> (Arc<dyn RestoreGuard>, Arc<dyn VacateHook>) {
+        (
+            Arc::new(TabRestoreGuard {
+                session,
+                requests: self.restore_holds.clone(),
+            }),
+            Arc::new(TabVacateHook {
+                session,
+                requests: self.vacates.clone(),
+            }),
+        )
+    }
+
+    /// The asks of a loop that has gone, which a restore hears as busy and a removal as closed.
+    #[cfg(test)]
+    pub(crate) fn unheard() -> Self {
+        Self {
+            restore_holds: RestoreHolds::default().requests,
+            vacates: VacateAsks::default().requests,
+        }
+    }
+}
+
 impl SpawnCtx {
+    fn loop_asks(&self) -> LoopAsks {
+        LoopAsks {
+            restore_holds: self.restore_holds.requests.clone(),
+            vacates: self.vacates.requests.clone(),
+        }
+    }
+
     fn resolve_model(&self, spec: &str) -> Result<(Model, Arc<dyn Provider>), String> {
         if !self.model_policy.allows(spec) {
             return Err(format!("{MODEL_POLICY_ERR}: {spec}"));
@@ -1735,6 +1791,7 @@ impl SpawnCtx {
     fn attach_open(&self, app: &App, lease: &Arc<SessionLease>) -> Open {
         let mut session = AppSession::clone(&app.state.session);
         session.meta.system_prompt_profile = Some(app.state.system_prompt_profile_name.clone());
+        session.meta.execution_mode = Some(app.state.applied_mode.into());
         let cwd = self
             .host_cwd
             .clone()
@@ -1760,6 +1817,7 @@ impl SpawnCtx {
         path_locks: Arc<PathLocks>,
         armings: Vec<ProfileArming>,
     ) -> TabParams {
+        let (restore_guard, vacate_hook) = self.loop_asks().tab_hooks(app.state.session.id);
         TabParams {
             runtime: TabRuntime {
                 permissions: Some(Arc::clone(&app.permissions)),
@@ -1774,14 +1832,8 @@ impl SpawnCtx {
                 peer_checkpoint: true,
                 handed_resume: true,
                 peer_hold: Some(app.peer_hold.clone()),
-                restore_guard: Some(Arc::new(TabRestoreGuard {
-                    session: app.state.session.id,
-                    requests: self.restore_holds.requests.clone(),
-                })),
-                vacate_hook: Some(Arc::new(TabVacateHook {
-                    session: app.state.session.id,
-                    requests: self.vacates.requests.clone(),
-                })),
+                restore_guard: Some(restore_guard),
+                vacate_hook: Some(vacate_hook),
                 drops_empty: Some(app.ui_config.default_mode),
                 without_background: !self.background_enabled,
                 plan_entry: PlanEntry::Keep,
@@ -2410,11 +2462,6 @@ pub(crate) struct EventLoop<'t> {
     pointer: PointerOutput,
 }
 
-pub(crate) struct SessionTransition {
-    _background: Option<BackgroundTransition>,
-    _workflow: Option<WorkflowTransition>,
-}
-
 impl SessionTransition {
     fn release_settled<'a>(
         reservations: &mut Vec<Self>,
@@ -2433,29 +2480,10 @@ impl SessionTransition {
         true
     }
 
-    /// Holds a session's background tasks still, then its workflow runtime, which answers
-    /// once the request it runs is done.
-    async fn reserve_held(
-        background: Option<BackgroundTasks>,
-        workflow: Option<WorkflowHandle>,
-    ) -> Result<Self, String> {
-        let background = match background {
-            Some(tasks) => Some(crate::agent::suspend_background(&tasks).await?),
-            None => None,
-        };
-        let workflow = match workflow {
-            Some(workflow) => Some(
-                workflow
-                    .suspend()
-                    .await
-                    .map_err(|error| error.to_string())?,
-            ),
-            None => None,
-        };
-        Ok(Self {
-            _background: background,
-            _workflow: workflow,
-        })
+    /// Holds what `source` names of a session still: its background tasks, then its workflow
+    /// runtime, which answers once the request it runs is done.
+    async fn reserve_held(source: TransitionSource) -> Result<Self, String> {
+        source.hold().await
     }
 
     /// [`Self::reserve_held`] for every tab in order, as a future that waits on no tab's loop.
@@ -2464,17 +2492,12 @@ impl SessionTransition {
     ) -> impl Future<Output = Result<Vec<Self>, String>> + Send + 'static {
         let held: Vec<_> = sessions
             .into_iter()
-            .map(|runtime| {
-                (
-                    runtime.handles.background(),
-                    runtime.handles.workflow_handle(),
-                )
-            })
+            .map(|runtime| runtime.handles.transition_source(true))
             .collect();
         async move {
             let mut reserved = Vec::with_capacity(held.len());
-            for (background, workflow) in held {
-                reserved.push(Self::reserve_held(background, workflow).await?);
+            for source in held {
+                reserved.push(Self::reserve_held(source).await?);
             }
             Ok(reserved)
         }
@@ -2492,7 +2515,7 @@ impl SessionTransition {
     fn reserve_background_off_loop(
         handles: &AgentHandles,
     ) -> flume::Receiver<Result<Self, String>> {
-        answer_off_loop(Self::reserve_held(handles.background(), None))
+        answer_off_loop(Self::reserve_held(handles.transition_source(false)))
     }
 }
 
@@ -4920,13 +4943,7 @@ impl<'t> EventLoop<'t> {
             QueueOutcome::Queued(_) => Ok(json!("queued")),
             QueueOutcome::Steered(_) => Ok(json!("steered")),
             QueueOutcome::Replaced { .. } => Ok(json!("replacing")),
-            QueueOutcome::Refused(reason) => Err(match reason {
-                QueueRefusal::PlanChoice => crate::app::MODE_DECISION_ERR.into(),
-                QueueRefusal::Closed => crate::app::queue::NO_QUEUE_ERR.into(),
-                QueueRefusal::Busy => crate::app::queue::REPLACE_BUSY_ERR.into(),
-                QueueRefusal::Held => crate::app::queue::HELD_QUEUE_ERR.into(),
-                QueueRefusal::AdmissionBlocked(message) => message,
-            }),
+            QueueOutcome::Refused(reason) => Err(refusal_text(reason)),
         }
     }
 
@@ -7223,7 +7240,7 @@ mod tests {
     use caudra_agent::permissions::{AutopilotNote, PermissionRequest};
     use caudra_agent::resume_testing::{gated_remote_workspace, remote_workspace};
     use caudra_agent::session::BacklogLimits;
-    use caudra_agent::session::control::{CancelTarget, ControlReply, SessionCommand};
+    use caudra_agent::session::control::{CancelTarget, ControlReply, Leave, SessionCommand};
     use caudra_agent::session::scheduler::{STOP_FAILED_REFUSAL, WAKES_SUPPRESSED_STOP_FAILED};
     use caudra_agent::tools::native::plan::PlanTarget;
     use caudra_agent::types::{AskedQuestion, QuestionEvent};
@@ -7647,10 +7664,13 @@ mod tests {
             app.state.session.id,
         ))
         .unwrap();
-        let mut reservations = vec![SessionTransition {
-            _background: Some(tasks.suspend().unwrap()),
-            _workflow: None,
-        }];
+        let mut reservations = vec![
+            smol::block_on(SessionTransition::reserve_held(TransitionSource::Local {
+                background: Some(tasks.clone()),
+                workflow: None,
+            }))
+            .unwrap(),
+        ];
         let scope = TransferScope {
             conversation: app.state.session.id,
             binding: StoredWorkspaceBinding::local_from_cwd("/tmp"),
@@ -7807,7 +7827,7 @@ mod tests {
     #[test]
     fn a_local_cd_refuses_while_a_workspace_transition_holds_the_tab() {
         let (runtime, ctx) = idle_runtime_with_background();
-        let background = runtime.handles.background().expect(NO_BACKGROUND);
+        let background = test_host::runtime_tasks(&runtime.handles).expect(NO_BACKGROUND);
         let held = background.suspend().unwrap();
         let refusal = background.suspend().err().expect(TRANSITION_NOT_HELD);
         let process = env::current_dir().unwrap();
@@ -7827,6 +7847,82 @@ mod tests {
         assert_eq!(app.state.session.cwd, tab);
         drop(held);
         event_loop.sessions.remove(0).handles.cancel();
+    }
+
+    const TRANSITION_KEPT: &str = "a tab's transition must let its session's tasks go once dropped";
+    const RESERVATION_LANDED_EARLY: &str =
+        "a transition must wait out its session's busy workflow runtime";
+
+    /// Whether `background` can be held again before the deadline.
+    fn let_go_by_deadline(background: &BackgroundTasks) -> bool {
+        let deadline = Instant::now() + OPEN_DEADLINE;
+        loop {
+            match background.suspend() {
+                Ok(_) => break true,
+                Err(_) if Instant::now() < deadline => thread::yield_now(),
+                Err(_) => break false,
+            }
+        }
+    }
+
+    /// A tab's workspace transition holds its session's background tasks wherever the session
+    /// runs, through a second transition the tab is refused, until the tab drops it.
+    #[test]
+    fn a_tabs_transition_holds_its_sessions_tasks_until_dropped() {
+        let (runtime, _ctx) = idle_runtime_with_background();
+        let background = test_host::runtime_tasks(&runtime.handles).expect(NO_BACKGROUND);
+        let reserve = || {
+            smol::block_on(SessionTransition::reserve_held(
+                runtime.handles.transition_source(true),
+            ))
+        };
+
+        let reserved = reserve().unwrap();
+        let second = reserve();
+        let refused_while_held = background.suspend().is_err();
+        drop(reserved);
+        let let_go = let_go_by_deadline(&background);
+
+        assert!(second.is_err(), "{TRANSITION_NOT_HELD}");
+        assert!(refused_while_held, "{TRANSITION_NOT_HELD}");
+        assert!(let_go, "{TRANSITION_KEPT}");
+        runtime.handles.cancel();
+    }
+
+    /// A transition the tab gives up while its session's busy workflow runtime keeps it waiting
+    /// holds nothing once the runtime is done, wherever the session runs.
+    #[test]
+    fn a_transition_given_up_before_it_held_leaves_the_session_free() {
+        let (runtime, _ctx) = idle_runtime_configured(|ctx| {
+            ctx.background_enabled = true;
+            ctx.config.features = ctx.config.features.with(Feature::Workflows);
+        });
+        let background = test_host::runtime_tasks(&runtime.handles).expect(NO_BACKGROUND);
+        let workflow = test_host::runtime_workflow(&runtime.handles).expect(PARK_NEVER_ENTERED);
+        let (entered, parked) = flume::bounded(1);
+        let (lift, release) = flume::bounded(1);
+        smol::spawn(async move { workflow.park(entered, release).await }).detach();
+        let park_entered = parked.recv_timeout(OPEN_DEADLINE);
+        let mut reserving = Box::pin(SessionTransition::reserve_held(
+            runtime.handles.transition_source(true),
+        ));
+        let waiting = future::block_on(future::poll_once(&mut reserving)).is_none();
+
+        drop(reserving);
+        let (reply, answer) = ControlReply::channel();
+        runtime.handles.forward(SessionCommand::HoldTransition {
+            hold: false,
+            workflow: false,
+            reply,
+        });
+        let _ = answer.recv_timeout(OPEN_DEADLINE);
+        let _ = lift.send(());
+        let let_go = let_go_by_deadline(&background);
+
+        assert_eq!(park_entered, Ok(()), "{PARK_NEVER_ENTERED}");
+        assert!(waiting, "{RESERVATION_LANDED_EARLY}");
+        assert!(let_go, "{TRANSITION_KEPT}");
+        runtime.handles.cancel();
     }
 
     const OBSERVATION: &str = "failed";
@@ -8893,7 +8989,10 @@ mod tests {
     /// TUI does.
     pub(super) fn idle_runtime_with_background() -> (SessionRuntime, SpawnCtx) {
         let (runtime, ctx) = idle_runtime_configured(|ctx| ctx.background_enabled = true);
-        assert!(runtime.handles.background().is_some(), "{NO_BACKGROUND}");
+        assert!(
+            test_host::runtime_tasks(&runtime.handles).is_some(),
+            "{NO_BACKGROUND}"
+        );
         (runtime, ctx)
     }
 
@@ -9468,8 +9567,7 @@ mod tests {
         let (mut runtime, ctx) = idle_runtime_with_context();
         runtime.app.input_box.set_input(RESTORED_DRAFT.into());
         let reserved = smol::block_on(SessionTransition::reserve_held(
-            runtime.handles.background(),
-            runtime.handles.workflow_handle(),
+            runtime.handles.transition_source(true),
         ))
         .unwrap();
         runtime.restore_transitions.push(reserved);
@@ -10276,6 +10374,52 @@ mod tests {
         assert!(lease.is_ok(), "{LEASE_KEPT}");
     }
 
+    const HOLD_UNASKED: &str =
+        "a test tab's runtime must ask its loop to hold the tabs it restores";
+    const REMOVAL_KEPT: &str = "a test tab's runtime must hand a removal's request to its loop";
+
+    /// A test's tab hands its runtime the restore guard and the vacate hook a running TUI's tab
+    /// hands it, so the runtime asks the loop the tab runs in as a tab's runtime asks.
+    #[test]
+    fn a_test_tabs_runtime_asks_its_loop_as_a_running_tabs_does() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let mut tab = test_host::Tab::new(&ctx.storage, &runtime.app, Arc::new(PlanProvider));
+        tab.loop_asks = ctx.loop_asks();
+        runtime.handles.close();
+        runtime.handles = tab.attach(
+            test_host::app_session(&runtime.app),
+            Arc::clone(&runtime.lease),
+            &runtime.app,
+            ctx.config.clone(),
+        );
+        let session = runtime.id();
+        let (restored, _) = ControlReply::channel();
+        runtime
+            .handles
+            .forward(SessionCommand::Unrevert { reply: restored });
+        let hold = ctx.restore_holds.received.recv_timeout(OPEN_DEADLINE);
+        let (_order, leave) = Leave::pair();
+        let (left, _) = ControlReply::channel();
+        runtime.handles.forward(SessionCommand::Vacate {
+            root: PathBuf::from(&runtime.app.state.session.cwd),
+            destination: None,
+            deadline: Instant::now() + OPEN_DEADLINE,
+            leave,
+            reply: left,
+        });
+        let ask = ctx.vacates.received.recv_timeout(OPEN_DEADLINE);
+        runtime.handles.close();
+
+        assert!(
+            matches!(hold, Ok(RestoreHoldRequest::Hold { session: held, .. }) if held == session),
+            "{HOLD_UNASKED}"
+        );
+        assert!(
+            matches!(ask, Ok(VacateAsk { session: asked, .. }) if asked == session),
+            "{REMOVAL_KEPT}"
+        );
+    }
+
     /// The UI restarts around a worktree move, so a tab whose stop outlasts the UI's deadline
     /// ends the move with the relocation error instead of reaching a new host beside the
     /// runtime still stopping it.
@@ -10285,6 +10429,7 @@ mod tests {
         let (guards, reached, lift) = test_host::stop_barrier();
         let mut tab = test_host::Tab::new(&ctx.storage, &runtime.app, Arc::new(PlanProvider));
         tab.stop_guards = Some(guards);
+        tab.loop_asks = ctx.loop_asks();
         runtime.handles.close();
         runtime.handles = tab.attach(
             test_host::app_session(&runtime.app),
@@ -10335,6 +10480,7 @@ mod tests {
         let (guards, reached, lift) = test_host::stop_barrier();
         let mut tab = test_host::Tab::new(&ctx.storage, &runtime.app, Arc::new(PlanProvider));
         tab.stop_guards = Some(guards);
+        tab.loop_asks = ctx.loop_asks();
         runtime.handles.close();
         runtime.handles = tab.attach(
             test_host::app_session(&runtime.app),
@@ -10422,7 +10568,7 @@ mod tests {
         let (runtime, ctx) = idle_runtime_configured(|ctx| {
             ctx.config.features = ctx.config.features.with(Feature::Workflows);
         });
-        let workflow = runtime.handles.workflow_handle().expect(PARK_NEVER_ENTERED);
+        let workflow = test_host::runtime_workflow(&runtime.handles).expect(PARK_NEVER_ENTERED);
         let (entered, parked) = flume::bounded(1);
         let (lift, release) = flume::bounded(1);
         smol::spawn(async move { workflow.park(entered, release).await }).detach();
@@ -10480,7 +10626,7 @@ mod tests {
         let (runtime, ctx) = idle_runtime_configured(|ctx| {
             ctx.config.features = ctx.config.features.with(Feature::Workflows);
         });
-        let workflow = runtime.handles.workflow_handle().expect(PARK_NEVER_ENTERED);
+        let workflow = test_host::runtime_workflow(&runtime.handles).expect(PARK_NEVER_ENTERED);
         let (entered, parked) = flume::bounded(1);
         let (lift, release) = flume::bounded(1);
         smol::spawn(async move { workflow.park(entered, release).await }).detach();
@@ -10576,7 +10722,7 @@ mod tests {
         let (runtime, ctx) = idle_runtime_configured(|ctx| {
             ctx.config.features = ctx.config.features.with(Feature::Workflows);
         });
-        let workflow = runtime.handles.workflow_handle().expect(PARK_NEVER_ENTERED);
+        let workflow = test_host::runtime_workflow(&runtime.handles).expect(PARK_NEVER_ENTERED);
         let (entered, parked) = flume::bounded(1);
         let (lift, release) = flume::bounded(1);
         smol::spawn(async move { workflow.park(entered, release).await }).detach();
@@ -10637,7 +10783,7 @@ mod tests {
         let (runtime, ctx) = idle_runtime_configured(|ctx| {
             ctx.config.features = ctx.config.features.with(Feature::Workflows);
         });
-        let workflow = runtime.handles.workflow_handle().expect(PARK_NEVER_ENTERED);
+        let workflow = test_host::runtime_workflow(&runtime.handles).expect(PARK_NEVER_ENTERED);
         let (entered, parked) = flume::bounded(1);
         let (lift, release) = flume::bounded(1);
         smol::spawn(async move { workflow.park(entered, release).await }).detach();

@@ -22,7 +22,7 @@ use super::*;
 use crate::agent::AgentHandles;
 use crate::components::audit_log::PanelTab;
 use crate::components::status_bar::AutopilotChip;
-use crate::test_host::{Tab, opener_on, remote_opener, remote_opener_under, serving_host};
+use crate::test_host::{Tab, host_tab_on, remote_opener, remote_opener_under, serving_host};
 
 const COUNTED_WITHIN: Duration = Duration::from_secs(60);
 
@@ -158,7 +158,7 @@ impl Linked {
     ) -> Self {
         let mut tab = Tab::new(&app.storage, app, Arc::new(PendingProvider));
         let host = serving_host(app.storage.clone(), test_model());
-        tab.opener = opener_on(&host);
+        tab.opener = host_tab_on(&host);
         prepare(&mut tab);
         let local = tab.open_app(app, config.clone());
         local.attach_app(app);
@@ -201,7 +201,7 @@ fn a_remote_tab_shows_and_reads_what_the_hosts_tab_does() {
     let mut app = test_app();
     let mut tab = Tab::new(&app.storage, &app, Arc::new(PendingProvider));
     let host = serving_host(app.storage.clone(), test_model());
-    tab.opener = opener_on(&host);
+    tab.opener = host_tab_on(&host);
     let config = AgentConfig {
         generate_titles: false,
         summarize_memory: false,

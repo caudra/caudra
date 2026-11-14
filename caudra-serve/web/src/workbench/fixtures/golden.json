@@ -134,6 +134,15 @@
       }
     }
   },
+  "origins": {
+    "origins": {
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+        "session": "8C2kCzsB2fJy9MiZos1mS",
+        "title": "Fix the retry loop",
+        "cwd": "/work/repo"
+      }
+    }
+  },
   "refs": {
     "branches": [
       {

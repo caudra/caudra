@@ -15,7 +15,7 @@ use caudra_workspace::WorkspaceSession;
 use super::ForwardHold;
 #[cfg(debug_assertions)]
 use super::PickHold;
-use super::{AdoptionPolicy, Broadcast, RemoteEnvironment, RunStarts, SubmissionRefusal};
+use super::{Adoption, AdoptionPolicy, Broadcast, RemoteEnvironment, RunStarts, SubmissionRefusal};
 use crate::agent::change_recording::RecorderSlot;
 use crate::autopilot::AutopilotHandle;
 use crate::decisions::Decisions;
@@ -137,6 +137,8 @@ pub struct TabRuntime {
     /// Where the session reports a delivery save that failed or recovered and work that failed
     /// to stop, which a tab tells its user.
     pub delivery_reports: Broadcast<DeliveryReport>,
+    /// Where the session reports the selection it put in force between runs.
+    pub adoptions: Broadcast<Adoption>,
     /// The client that observes what the session's automations see itself, and says when a
     /// `next` delivery may take a turn.
     pub client_automations: Option<Arc<ClientAutomations>>,

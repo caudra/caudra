@@ -52,7 +52,7 @@ enum Read {
 }
 
 /// A host that answers every read of a running command's output at once, telling `asked`.
-struct Following(flume::Sender<String>);
+pub(super) struct Following(pub(super) flume::Sender<String>);
 
 impl TaskControl for Following {
     fn task_control(&self, _: TaskTarget, _: TaskOperation) -> TaskFuture {

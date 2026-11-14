@@ -65,7 +65,7 @@ pub(crate) const CANCELLED_TEXT: &str = "Cancelled";
 pub(crate) const INTERRUPTED_TEXT: &str = "Interrupted";
 /// The seam a summary replaced turns at. Progress belongs to the status bar's
 /// spinner, so the transcript card marks the border instead of announcing work.
-const COMPACTION_BORDER_TEXT: &str =
+pub(crate) const COMPACTION_BORDER_TEXT: &str =
     "Context compacted - the turns above were replaced by the summary below.";
 /// What a batch appends to its own id to run a child under, from
 /// `batch::child_tool_use_id`.

@@ -14,17 +14,16 @@ use std::thread;
 use caudra_providers::Message;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{SessionMeta, StoredMode, StoredPromptAdmission};
-use flume::Receiver;
 use tracing::warn;
 
 use crate::agent::{SharedHistory, holds_message};
 use crate::headless::Submitting;
 use crate::session::ClientAutomations;
 use crate::session::control::{
-    ClientImplement, ControlError, Controller, ControllerHold, HoldChange, PENDING_MESSAGE_ERR,
-    PendingPrompt, QueueAttachments, QueueControl, QueueDraft, QueueEntrySnapshot, QueueItem,
-    QueueLane, QueueListing, QueueRemoval, QueueWithdrawal, QueuedMessage, QueuedMode,
-    STORED_MESSAGE_ERR,
+    ClientImplement, ControlError, ControlReply, Controller, ControllerHold, HoldChange,
+    PENDING_MESSAGE_ERR, PendingPrompt, QueueAttachments, QueueControl, QueueDraft,
+    QueueEntrySnapshot, QueueItem, QueueLane, QueueListing, QueueRemoval, QueueWithdrawal,
+    QueuedMessage, QueuedMode, STORED_MESSAGE_ERR,
 };
 use crate::session::peer_steward::PeerHold;
 use crate::session::queue::{QueueReceiver, QueueSender};
@@ -76,6 +75,10 @@ struct HeldPrompt {
     /// The prompt as its sender prepared it. A restored one has none.
     input: Option<AgentInput>,
     editing: bool,
+    /// Whether this queue began the edit, as opposed to a listing it mirrors saying so.
+    edited_here: bool,
+    /// The message id its host listed of a copy's prompt, which holds no input.
+    listed_message_id: Option<CaudraId>,
 }
 
 type MirroredDetails = (Option<QueuedMode>, QueueAttachments);
@@ -102,6 +105,9 @@ pub struct SessionQueue {
     /// The controllers that gate each queued turn on facts only they hold, and whether each
     /// let the next one go.
     turn_gates: Arc<Mutex<HashMap<CaudraId, bool>>>,
+    /// The selection a pick asked the session to put in force, waiting for the gating
+    /// controllers to let the next turn go.
+    held_adoption: Arc<Mutex<Option<AgentInput>>>,
     /// The controllers that say apart from their turn gate whether a run nobody prompted may
     /// start. One that never says follows its turn gate.
     automatic_gates: Arc<Mutex<AutomaticGates>>,
@@ -219,6 +225,7 @@ impl SessionQueue {
             stopping: Arc::default(),
             vacates: Arc::default(),
             turn_gates: Arc::default(),
+            held_adoption: Arc::default(),
             automatic_gates: Arc::default(),
             controllers: Arc::default(),
             peer: PeerHold::default(),
@@ -314,6 +321,20 @@ impl SessionQueue {
             self.routed(input),
             self.generations.current(),
             admission,
+            controller,
+        ))
+    }
+
+    /// Queues `input`, which its client shows already, to run alone and unannounced once its
+    /// turn comes.
+    pub fn submit_shown(
+        &self,
+        input: AgentInput,
+        controller: Option<Controller>,
+    ) -> Result<QueueItemId, ControlError> {
+        self.push(QueueItem::shown(
+            self.routed(input),
+            self.generations.current(),
             controller,
         ))
     }
@@ -451,6 +472,12 @@ impl SessionQueue {
         self.stopping.store(true, Ordering::Release);
     }
 
+    /// Whether [`Self::fence_for_stop`] fenced the queue, after which the session starts
+    /// nothing it holds.
+    pub fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
     /// Refuses every prompt from now on with [`ControlError::BeingRemoved`].
     /// False when a removal already did.
     pub fn fence(&self) -> bool {
@@ -463,12 +490,11 @@ impl SessionQueue {
 
     /// Holds every run the session would start on its own account (wakes, automation
     /// deliveries, goal check-ins and kickoffs) while a removal decides whether the session
-    /// leaves, until [`Self::end_vacate`]. Answers on the receiver whether the session already
-    /// had a run current or picked, which came before the hold and still runs. It never waits
-    /// on the runtime: while the runtime holds the dispatch lock, whatever it picks there is
-    /// answered from another thread once it lets go.
-    pub fn begin_vacate(&self) -> Receiver<bool> {
-        let (answer, answered) = flume::bounded(1);
+    /// leaves, until [`Self::end_vacate`]. Answers `reply` whether the session already had a
+    /// run current or picked, which came before the hold and still runs. It never waits on the
+    /// runtime: while the runtime holds the dispatch lock, whatever it picks there is answered
+    /// from another thread once it lets go.
+    pub fn begin_vacate(&self, reply: ControlReply<bool>) {
         let busy = match self.sender.try_lock_dispatch() {
             Some(_dispatch) => Some(self.begin_vacate_locked()),
             None => {
@@ -477,20 +503,18 @@ impl SessionQueue {
             }
         };
         if let Some(busy) = busy {
-            let _ = answer.send(busy);
-            return answered;
+            return reply.send(Ok(busy));
         }
         let sender = self.sender.clone();
         let checking = thread::Builder::new()
             .name(VACATE_CHECK_THREAD.into())
             .spawn(move || {
                 let _dispatch = sender.lock_dispatch();
-                let _ = answer.send(sender.is_processing());
+                reply.send(Ok(sender.is_processing()));
             });
         if let Err(error) = checking {
             warn!(%error, "could not check for a run picked as a removal held the session's runs");
         }
-        answered
     }
 
     /// [`Self::begin_vacate`] under the dispatch lock its caller holds.
@@ -627,6 +651,7 @@ impl SessionQueue {
         self.edit_held(id, |held| {
             (!held.editing).then(|| {
                 held.editing = true;
+                held.edited_here = true;
                 QueueDraft {
                     text: held.prompt.text.clone(),
                     images: held.prompt.images.clone(),
@@ -654,6 +679,7 @@ impl SessionQueue {
             held.prompt.images = message.images;
             held.prompt.paste_ranges = message.paste_ranges;
             held.editing = false;
+            held.edited_here = false;
             Some(())
         })
         .is_some()
@@ -663,7 +689,12 @@ impl SessionQueue {
         if !self.holds(id) {
             return self.sender.cancel_edit(id);
         }
-        self.edit_held(id, |held| held.editing.then(|| held.editing = false));
+        self.edit_held(id, |held| {
+            held.editing.then(|| {
+                held.editing = false;
+                held.edited_here = false;
+            })
+        });
         true
     }
 
@@ -741,6 +772,7 @@ impl SessionQueue {
                     .allow_next_turn_locked(gates.values().all(|ready| *ready));
             }
         }
+        self.adopt_once_released(&gates);
         drop(gates);
         lock(&self.automatic_gates).ready.remove(&controller);
         lock(&self.controllers.refusals).remove(&controller);
@@ -839,7 +871,11 @@ impl SessionQueue {
             HoldChange::Set(hold) => hold,
         };
         match hold {
-            ControllerHold::NextTurn(ready) => self.allow_next_turn(controller, ready),
+            ControllerHold::NextTurn(ready) => self.gate_next_turn(
+                controller,
+                ready,
+                QueueSender::allow_next_turn_unwoken_locked,
+            ),
             ControllerHold::AutomaticRuns { ready, heard } => {
                 self.allow_automatic_runs(controller, ready, heard);
             }
@@ -880,11 +916,35 @@ impl SessionQueue {
     /// each claim holds the turn after it until every gating controller lets it go again, as
     /// the TUI's own loop does. Withdrawing the controller lifts its gate.
     pub fn allow_next_turn(&self, controller: CaudraId, ready: bool) {
+        self.gate_next_turn(controller, ready, QueueSender::allow_next_turn_locked);
+    }
+
+    /// Records what `controller` said of the next turn, and has `allow` say what every gating
+    /// controller said together. A controller across a link hears no run finish to say it
+    /// again, so [`QueueSender::allow_next_turn_unwoken_locked`] speaks for it.
+    fn gate_next_turn(&self, controller: CaudraId, ready: bool, allow: fn(&QueueSender, bool)) {
         let _dispatch = self.sender.lock_dispatch();
         let mut gates = lock(&self.turn_gates);
         gates.insert(controller, ready);
-        self.sender
-            .allow_next_turn_locked(gates.values().all(|ready| *ready));
+        allow(&self.sender, gates.values().all(|ready| *ready));
+        self.adopt_once_released(&gates);
+    }
+
+    /// Has the session put `input` in force once it settles, as a front end in its process asks
+    /// it once nothing it holds keeps the session from settling: at once, or once every gating
+    /// controller lets the next turn go.
+    pub fn adopt_once_settled(&self, input: AgentInput) {
+        let gates = lock(&self.turn_gates);
+        *lock(&self.held_adoption) = Some(input);
+        self.adopt_once_released(&gates);
+    }
+
+    fn adopt_once_released(&self, gates: &HashMap<CaudraId, bool>) {
+        if gates.values().all(|ready| *ready)
+            && let Some(input) = lock(&self.held_adoption).take()
+        {
+            self.sender.request_adoption(input);
+        }
     }
 
     /// Whether any controller gates the session's turns.
@@ -990,6 +1050,8 @@ impl SessionQueue {
             prompt,
             input,
             editing: false,
+            edited_here: false,
+            listed_message_id: None,
         });
         self.sender.revision().advance();
         Ok(())
@@ -1049,6 +1111,28 @@ impl SessionQueue {
         id
     }
 
+    /// The prompts waiting in the queue, a copy's each in the mode its host listed for it,
+    /// which the text-only item it mirrors cannot carry.
+    pub fn pending_prompts(&self) -> Vec<PendingPrompt> {
+        let prompts = self
+            .sender
+            .entries(|id, item, _| item.pending_prompt().map(|prompt| (id, prompt)));
+        let mirrored = lock(&self.mirrored);
+        prompts
+            .into_iter()
+            .flatten()
+            .map(|(id, mut prompt)| {
+                if let Some((Some(mode), _)) = mirrored.get(&id) {
+                    prompt.mode = Some(match mode {
+                        QueuedMode::Plan => StoredMode::Plan,
+                        QueuedMode::Build => StoredMode::Build,
+                    });
+                }
+                prompt
+            })
+            .collect()
+    }
+
     pub fn entries(&self) -> Vec<QueueEntrySnapshot> {
         let mut entries = self.sender.snapshot_entries();
         entries.extend(lock(&self.held).iter().map(|held| {
@@ -1070,7 +1154,10 @@ impl SessionQueue {
             };
             QueueEntrySnapshot {
                 id: held.id,
-                message_id: held.input.as_ref().and_then(|input| input.message_id),
+                message_id: held
+                    .input
+                    .as_ref()
+                    .map_or(held.listed_message_id, |input| input.message_id),
                 lane: QueueLane::Held,
                 controller: held.prompt.controller.clone(),
                 summary: held.prompt.text.clone(),
@@ -1170,9 +1257,9 @@ impl SessionQueue {
             .partition(|entry| entry.lane == QueueLane::Held);
         {
             let mut shown = lock(&self.held);
-            let editing: Vec<QueueItemId> = shown
+            let edited_here: Vec<QueueItemId> = shown
                 .iter()
-                .filter(|held| held.editing)
+                .filter(|held| held.edited_here)
                 .map(|held| held.id)
                 .collect();
             *shown = held
@@ -1188,7 +1275,9 @@ impl SessionQueue {
                         controller: entry.controller.clone(),
                     },
                     input: None,
-                    editing: entry.editing || editing.contains(&entry.id),
+                    editing: entry.editing || edited_here.contains(&entry.id),
+                    edited_here: edited_here.contains(&entry.id),
+                    listed_message_id: entry.message_id,
                 })
                 .collect();
         }
@@ -1246,6 +1335,8 @@ impl SessionQueue {
                 prompt,
                 input: None,
                 editing: false,
+                edited_here: false,
+                listed_message_id: None,
             });
         lock(&self.held).extend(held);
         self.sender.set_delivery(if meta.queued_messages_together {
@@ -2138,6 +2229,35 @@ mod tests {
         queue.automatic_held()
     }
 
+    /// A controller says its next turn may go once it read the run's end, which reaches it
+    /// before the run stops processing. The tab in process says it again when the run finishes;
+    /// a controller across a link hears no finish, so the finish lets the turn go for it.
+    #[test_case(true => true ; "across_a_link_the_finish_lets_it_go")]
+    #[test_case(false => false ; "in_process_it_waits_to_be_said_again")]
+    fn readiness_said_while_a_run_processes(across: bool) -> bool {
+        let (queue, receiver, _) = announcing();
+        let controller = CaudraId::generate();
+        queue.allow_next_turn(controller, true);
+        queue.prompt(prompt(PROMPT)).unwrap();
+        queue.prompt(prompt(EDITED)).unwrap();
+        assert_eq!(claimed_ids(&receiver).len(), 1);
+        queue.hold_gated_turn(&receiver);
+
+        match across {
+            true => {
+                queue.change_holds(
+                    controller,
+                    FIRST_ATTACHMENT,
+                    HoldChange::Set(ControllerHold::NextTurn(true)),
+                );
+            }
+            false => queue.allow_next_turn(controller, true),
+        }
+        receiver.finish_run(0, false);
+
+        !claimed_ids(&receiver).is_empty()
+    }
+
     /// A removal holds the session's runs while the runtime holds the dispatch lock: a run the
     /// runtime picks there makes the session busy, a claim that picks nothing never does.
     #[test_case(true; "a_run_picked_under_the_lock_is_busy")]
@@ -2146,14 +2266,15 @@ mod tests {
         let (queue, receiver, _) = announcing();
         let dispatch = queue.sender().lock_dispatch();
 
-        let busy = queue.begin_vacate();
+        let (reply, busy) = ControlReply::channel();
+        queue.begin_vacate(reply);
         if picks {
             receiver.mark_picked_run_locked();
         }
         drop(dispatch);
 
         assert_eq!(
-            busy.recv_timeout(ANSWER_WAIT).ok(),
+            busy.recv_timeout(ANSWER_WAIT).ok().and_then(Result::ok),
             Some(picks),
             "{MISJUDGED_BY_THE_LOCK}"
         );

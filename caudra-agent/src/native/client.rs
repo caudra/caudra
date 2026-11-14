@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_config::ProfileToolPolicy;
 use caudra_providers::model::Model;
-use caudra_providers::{Message, RequestOptions};
+use caudra_providers::{HistoryItem, Message, RequestOptions};
 use caudra_storage::id::CaudraId;
 use caudra_workflow::WorkflowState;
 use futures_lite::future::Boxed;
@@ -23,9 +23,11 @@ use super::event::WireEvent;
 use super::frame::{NativeDecoder, NativeError};
 use super::goal::WireGoalSections;
 use super::host::{WireHostSections, WireModelRoute, WireTranscriptChunk, WireTranscriptRef};
-use super::payload::{WireLarge, WireValueChunk, WireValueRef};
+use super::payload::{WireLarge, WireSelectedMode, WireValueChunk, WireValueRef};
 use super::queue::CopiedQueue;
-use super::report::{WireTabReport, WireTabReportFrame, WireTabSections};
+use super::report::{
+    WireAdopted, WireRunStarted, WireTabReport, WireTabReportFrame, WireTabSections,
+};
 use super::snapshot::{WireBoundaryFrame, WireQueueListing, WireSnapshot};
 use super::stream::{FRAME_REF_KEY, MirrorError, StreamFrame, WireFrameRef};
 use super::tasks::{RemoteTaskHost, RemoteTasks, WireTaskSections};
@@ -223,6 +225,19 @@ impl SessionCopy {
             return None;
         }
         self.tab.apply(&frame);
+        match &frame.report {
+            WireTabReport::RunStarted(WireRunStarted {
+                mode: Some(mode), ..
+            }) => self.follow_mode(mode),
+            WireTabReport::Adopted(WireAdopted { mode, model }) => {
+                self.follow_mode(mode);
+                self.shares
+                    .effective_model_slot
+                    .store(Arc::new(self.route(model)));
+                self.copied.queue.shown().sender().host_adopted();
+            }
+            _ => {}
+        }
         Some(frame.report)
     }
 
@@ -326,6 +341,34 @@ impl SessionCopy {
         sections.mirror(&self.copied.goal, &self.copied.autopilot)
     }
 
+    /// Takes the transcript the host announced once it changed: the items the host appended
+    /// since the copy's, or the whole transcript once the host rewrote it. A transcript the host
+    /// rewrote again while the copy read it leaves the copy's for the announcement that follows.
+    pub async fn transcript(
+        &mut self,
+        reference: WireTranscriptRef,
+        reader: &dyn HeldReader,
+    ) -> Result<(), NativeError> {
+        let held = self.shares.history.load_full();
+        if WireTranscriptRef::of(&held) == reference {
+            return Ok(());
+        }
+        let appended = held.epoch == reference.epoch
+            && held.rewrite_generation == reference.rewrite_generation
+            && held.messages.len() <= reference.length;
+        let read = if appended {
+            read_transcript_after(reference, held.messages.to_vec(), reader).await
+        } else {
+            read_transcript(reference, reader).await
+        };
+        match read {
+            Ok(history) => self.shares.history.store(Arc::new(history)),
+            Err(NativeError::Rewritten { .. }) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
     /// Installs the snapshot frame a channel resubscribed at once the host cut it, in place of
     /// whatever the copy took: nothing the host published before it arrives again.
     pub async fn resync(
@@ -380,6 +423,13 @@ impl SessionCopy {
                     Arc::new(state)
                 })
             });
+        }
+    }
+
+    /// Takes `mode` as the one the host's session executes in.
+    fn follow_mode(&self, mode: &WireSelectedMode) {
+        if let Ok(mode) = AgentMode::from_wire(mode.clone()) {
+            self.shares.execution_mode.store(Arc::new(mode));
         }
     }
 
@@ -475,7 +525,15 @@ async fn read_transcript(
     reference: WireTranscriptRef,
     reader: &dyn HeldReader,
 ) -> Result<HistorySnapshot, NativeError> {
-    let mut messages = Vec::with_capacity(reference.length);
+    read_transcript_after(reference, Vec::with_capacity(reference.length), reader).await
+}
+
+/// The transcript `reference` names, read on from the items `messages` holds of it already.
+async fn read_transcript_after(
+    reference: WireTranscriptRef,
+    mut messages: Vec<HistoryItem>,
+    reader: &dyn HeldReader,
+) -> Result<HistorySnapshot, NativeError> {
     while messages.len() < reference.length {
         let chunk = reader
             .transcript(reference, messages.len())
@@ -496,6 +554,8 @@ async fn read_transcript(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use caudra_providers::{HistoryItem, Message, expand_message};
     use futures_lite::future;
     use test_case::test_case;
@@ -533,6 +593,9 @@ mod tests {
     const HELD_REPORTS: u64 = 2;
     const REPORT_REPEATED: &str = "a copy must hand the tab each report after its snapshot once";
     const LATCH_UNCOPIED: &str = "a copy must refuse runs as the host's stop latch does";
+    const RUN_MODE_UNCOPIED: &str = "a copy must execute in the mode its host's run started in";
+    const ADOPTION_UNCOPIED: &str =
+        "a copy must put in force what its host adopted, and read settled after";
 
     struct Host {
         history: SharedHistory,
@@ -749,6 +812,60 @@ mod tests {
     }
 
     #[test]
+    fn a_run_start_moves_the_copy_to_the_mode_the_run_executes_in() {
+        let session = Session::new(false);
+        let mut copy = session.open().unwrap();
+        copy.report(WireTabReportFrame {
+            sequence: HELD_REPORTS + 1,
+            report: WireTabReport::RunStarted(WireRunStarted {
+                run_id: RUN,
+                running_for: Duration::ZERO,
+                automatic: false,
+                started_by: None,
+                closes_interruption: false,
+                task_event_ids: Vec::new(),
+                workflow_events: Vec::new(),
+                automation_events: Vec::new(),
+                mode: Some(WireSelectedMode::Build),
+            }),
+        });
+        assert_eq!(
+            copy.shares().execution_mode.load().project(),
+            WireSelectedMode::Build,
+            "{RUN_MODE_UNCOPIED}"
+        );
+    }
+
+    #[test]
+    fn an_adoption_moves_the_copy_to_what_its_host_put_in_force_and_settles_it() {
+        let session = Session::new(false);
+        let mut copy = session.open().unwrap();
+        let queue = copy.copied.queue.shown().sender().clone();
+        queue.await_host_adoption();
+
+        copy.report(WireTabReportFrame {
+            sequence: HELD_REPORTS + 1,
+            report: WireTabReport::Adopted(WireAdopted {
+                mode: WireSelectedMode::Build,
+                model: WireModelRoute {
+                    model: SHOWN_MODEL.into(),
+                    home: None,
+                },
+            }),
+        });
+
+        assert_eq!(
+            (
+                copy.shares().execution_mode.load().project(),
+                copy.shares().effective_model_slot.load().model.spec(),
+                queue.adoption_pending(),
+            ),
+            (WireSelectedMode::Build, SHOWN_MODEL.to_owned(), false),
+            "{ADOPTION_UNCOPIED}"
+        );
+    }
+
+    #[test]
     fn opening_installs_the_snapshot_transcript_and_sections() {
         let session = Session::new(false);
         session.publish(AgentEvent::TextDelta { text: SAID.into() });
@@ -809,6 +926,38 @@ mod tests {
         assert!(
             matches!(heard.try_recv_event(), Ok(SessionEvent::Boundary(snapshot)) if snapshot.first_run_id == BOUNDARY_RUN),
             "{UNHEARD}"
+        );
+    }
+
+    /// The transcript the host announces once a run appended to it, or once it rewrote it
+    /// whole, is the one the copy holds after.
+    #[test_case(false; "appended")]
+    #[test_case(true; "rewritten")]
+    fn an_announced_transcript_reaches_the_copy(rewritten: bool) {
+        let session = Session::new(false);
+        let mut copy = session.open().unwrap();
+        let held = session.link.history.load_full();
+        let messages = if rewritten {
+            (0..=TRANSCRIPT_ITEMS).map(|_| item(SAID)).collect()
+        } else {
+            let mut messages = held.messages.to_vec();
+            messages.push(item(SAID));
+            messages
+        };
+        session.link.history.store(Arc::new(HistorySnapshot {
+            epoch: held.epoch,
+            messages: Arc::new(messages),
+            rewrite_generation: held.rewrite_generation + u64::from(rewritten),
+            archived: Arc::clone(&held.archived),
+        }));
+
+        let announced = WireTranscriptRef::of(&session.link.history.load());
+        future::block_on(copy.transcript(announced, &session.link)).unwrap();
+
+        assert_eq!(
+            history_json(&copy.shares().history.load()),
+            history_json(&session.link.history.load()),
+            "{TRANSCRIPT_DIVERGED}"
         );
     }
 

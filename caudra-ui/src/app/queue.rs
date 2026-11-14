@@ -11,12 +11,12 @@ use caudra_agent::autopilot::ActionName;
 use caudra_agent::headless::{SubmissionRefusal, Submitting};
 use caudra_agent::native::{CopiedQueue, QueueAsk, QueueNotice};
 use caudra_agent::session::control::{
-    BEING_REMOVED, ControlError, Controller, EMPTY_PROMPT_ERR, GoalRequest, PLAN_TARGET_ERR,
-    PlanChoice, QueueControl, QueueEntrySnapshot, QueueLane, QueueReceipt, QueueRemoval,
-    SessionCommand, UnsupportedControl,
+    BEING_REMOVED, ControlError, Controller, EMPTY_PROMPT_ERR, GoalAdmission, GoalRequest,
+    PLAN_TARGET_ERR, PlanChoice, QueueControl, QueueEntrySnapshot, QueueLane, QueueReceipt,
+    QueueRefusal, QueueRemoval, QueuedMode, SessionCommand, UnsupportedControl,
 };
 use caudra_agent::session::goal::{self as goal_admission, GOAL_SUBMISSION_ERR};
-use caudra_agent::{AgentEvent, AgentInput, AgentMode};
+use caudra_agent::{AgentEvent, AgentInput};
 use caudra_agent::{
     PromptAdmission, QueueChangeRefusal, QueueDelivery, QueueItemId, is_run_failure_marker,
 };
@@ -166,6 +166,17 @@ fn controller_refusal(error: &str) -> ControlError {
         REPLACE_BUSY_ERR => QueueChangeRefusal::Busy.into(),
         NO_QUEUE_ERR | BEING_REMOVED => QueueChangeRefusal::Closed.into(),
         error => ControlError::Failed(error.into()),
+    }
+}
+
+/// What the tab says when a session's runtime refused a submission for `refusal`.
+pub(crate) fn refusal_text(refusal: QueueRefusal) -> String {
+    match refusal {
+        QueueRefusal::PlanChoice => MODE_DECISION_ERR.into(),
+        QueueRefusal::Closed => NO_QUEUE_ERR.into(),
+        QueueRefusal::Busy => REPLACE_BUSY_ERR.into(),
+        QueueRefusal::Held => HELD_QUEUE_ERR.into(),
+        QueueRefusal::AdmissionBlocked(message) => message,
     }
 }
 
@@ -325,6 +336,19 @@ impl MessageQueue {
         held
     }
 
+    /// Sends the held prompt `id` to wait in the queue, answering whether it was held.
+    pub(crate) fn release_item(&mut self, id: QueueItemId) -> Result<bool, ControlError> {
+        let Some(shared) = &self.shared else {
+            return Ok(false);
+        };
+        let released = shared.release(id)?.is_some();
+        if released {
+            self.ask_host(QueueAsk::Release(id));
+            self.clamp_focus();
+        }
+        Ok(released)
+    }
+
     pub(crate) fn take_id(&mut self, id: QueueItemId) -> Option<QueueItem> {
         let removed = self.sender().and_then(|shared| shared.remove_id(id));
         if removed.is_some() {
@@ -339,6 +363,20 @@ impl MessageQueue {
         }
         self.selected = None;
         self.viewport = 0;
+    }
+
+    /// Drops every prompt waiting behind the run a cancel stops, from the host's queue too when
+    /// this one stands in for it: the host never hears the tab's own queue empty.
+    pub(crate) fn drop_waiting(&mut self) {
+        let _changing = self.changing();
+        if self.remote.is_some()
+            && let Some(shared) = self.sender()
+        {
+            for id in shared.entries(|id, _, _| id) {
+                self.ask_host(QueueAsk::Remove(id));
+            }
+        }
+        self.clear();
     }
 
     pub(crate) fn resume(&self) {
@@ -381,7 +419,9 @@ impl MessageQueue {
     }
 
     pub(crate) fn pending_prompts(&self) -> Vec<crate::agent::shared_queue::PendingPrompt> {
-        self.sender().map_or(vec![], QueueSender::pending_prompts)
+        self.shared
+            .as_ref()
+            .map_or(vec![], SessionQueue::pending_prompts)
     }
 
     pub(crate) fn begin_edit(&mut self, id: QueueItemId) -> Option<InputState> {
@@ -433,6 +473,21 @@ impl MessageQueue {
             self.ask_host(QueueAsk::Admission { id, admission });
         }
         set
+    }
+
+    /// Asks the host whose queue this copies to replace its running turn with the waiting
+    /// prompt `id`, which it takes out of its queue in the same step, so the prompt never runs
+    /// twice nor is lost when the host already started it. Says whether the copy showed it.
+    pub(crate) fn take_over_on_host(&mut self, id: QueueItemId) -> bool {
+        let _changing = self.changing();
+        let taken = self.take_id(id).is_some();
+        if taken {
+            self.ask_host(QueueAsk::Admission {
+                id,
+                admission: PromptAdmission::Interrupt,
+            });
+        }
+        taken
     }
 
     pub(crate) fn move_item(&mut self, id: QueueItemId, up: bool) -> bool {
@@ -1105,12 +1160,12 @@ impl App {
         if !self.is_lane_changeable(id) {
             return Vec::new();
         }
-        if self
+        let planning = self
             .queue
-            .sender()
-            .and_then(|queue| queue.input_mode(id))
-            .is_some_and(|mode| self.plan_mode_conflicts(&mode))
-        {
+            .snapshot_entries()
+            .into_iter()
+            .any(|entry| entry.id == id && entry.mode == Some(QueuedMode::Plan));
+        if self.plan_mode_conflicts(planning) {
             self.hold_plan_submission(Some(PendingPlanSubmission {
                 submission: PlanSubmissionSource::Queued(id),
                 session: self.state.session.id,
@@ -1125,6 +1180,12 @@ impl App {
     fn replace_queued_submission(&mut self, id: QueueItemId) -> Vec<Action> {
         if self.cancelling_run.is_some() && self.replacement_item.is_none() {
             self.flash(REPLACE_BUSY_ERR.into());
+            return Vec::new();
+        }
+        if self.queue.remote.is_some() {
+            if !self.queue.take_over_on_host(id) {
+                self.flash(ALREADY_SENT_ERR.into());
+            }
             return Vec::new();
         }
         let Some(QueueItem::Message {
@@ -1185,7 +1246,7 @@ impl App {
             .ensure_open()
             .map_err(ControlError::as_queue_refusal)?;
         let input = shared.input(id).ok_or(QueueChangeRefusal::Gone)?;
-        if self.plan_mode_conflicts(&input.mode) {
+        if self.plan_mode_conflicts(self.plans_in(&input.mode)) {
             return Err(QueueChangeRefusal::PlanChoice.into());
         }
         if self.cancelling_run.is_some() && self.replacement_item.is_none() {
@@ -1535,11 +1596,11 @@ impl App {
     }
 
     pub(super) fn plan_submission_conflicts(&self, input: &AgentInput) -> bool {
-        self.plan_mode_conflicts(&input.mode)
+        self.plan_mode_conflicts(self.plans_in(&input.mode))
     }
 
-    fn plan_mode_conflicts(&self, mode: &AgentMode) -> bool {
-        mode.is_planning()
+    fn plan_mode_conflicts(&self, planning: bool) -> bool {
+        planning
             && !self.execution_agent_mode().is_planning()
             && (self.status == Status::Streaming
                 || self.has_session_work()
@@ -1614,7 +1675,10 @@ impl App {
         if input.is_blank() && !input.resume {
             return Some(EMPTY_PROMPT_ERR);
         }
-        if input.mode.is_read_only() && self.state.mode == super::Mode::Plan {
+        if input.mode.is_read_only()
+            && self.state.mode == super::Mode::Plan
+            && self.runtime_in_process
+        {
             return Some(PLAN_TARGET_ERR);
         }
         if input.mode.is_planning() && input.mode != self.agent_mode_for(super::Mode::Plan) {
@@ -1719,7 +1783,9 @@ impl App {
             return SubmitOutcome::Rejected(PERMISSION_PUBLISH_ERR);
         }
         if let Some(goal) = &submission.goal {
-            if goal_admission::admit(
+            if !self.runtime_in_process {
+                self.ask_host_goal(goal.clone());
+            } else if goal_admission::admit(
                 &self.state.goal,
                 Some(&self.state.autopilot),
                 goal,
@@ -1728,15 +1794,16 @@ impl App {
             .is_err()
             {
                 return SubmitOutcome::Rejected(GOAL_SUBMISSION_ERR);
+            } else {
+                self.flush_goal_log();
+                self.announce_own_goal();
             }
-            self.flush_goal_log();
-            self.announce_own_goal();
         }
         if submission.input.mode.is_planning() && self.state.plan.is_ready() {
             self.answer_plan_escalation(ActionName::Revise);
         }
-        if deferred && submission.goal.is_some() {
-            if admission == PromptAdmission::Interrupt {
+        if submission.goal.is_some() && (deferred || !self.runtime_in_process) {
+            if deferred && admission == PromptAdmission::Interrupt {
                 return SubmitOutcome::Replacing {
                     effects: self.replace_run_with_goal_kickoff(),
                     id: None,
@@ -1928,6 +1995,20 @@ impl App {
         );
     }
 
+    /// Has the host a joined tab's session runs on admit `condition`, which starts or defers the
+    /// goal's first run itself and tells every controller, the tab among them. The tab's copy of
+    /// the goal is the host's, so the tab never admits the goal in it.
+    fn ask_host_goal(&mut self, condition: String) {
+        self.ask_runtime_then(
+            |reply| SessionCommand::Goal(GoalRequest::Set { condition, reply }),
+            |app, admitted| match admitted {
+                Ok(GoalAdmission::Refused(refusal)) => app.flash(refusal_text(refusal)),
+                Ok(GoalAdmission::Started { .. } | GoalAdmission::Pending) => {}
+                Err(error) => app.flash(error.to_string()),
+            },
+        );
+    }
+
     fn show_own_goal(&mut self) {
         if let Some(condition) = self.state.goal.active_condition() {
             self.show_goal_set(condition);
@@ -1993,6 +2074,7 @@ impl App {
                 id,
                 input,
                 admission,
+                displayed: false,
             });
         }
         let position = shared
@@ -2009,10 +2091,22 @@ impl App {
         let Some(shared) = self.queue.shared.clone() else {
             return SubmitOutcome::Rejected(NO_QUEUE_ERR);
         };
+        let asked = self.queue.remote.as_ref().map(|_| submission.input.clone());
+        let ask_host = |queue: &MessageQueue, id| {
+            if let Some(input) = asked.clone() {
+                queue.ask_host(QueueAsk::Submit {
+                    id,
+                    input,
+                    admission: PromptAdmission::Interrupt,
+                    displayed: false,
+                });
+            }
+        };
         let mut replacement = submission.into_queue_item(PromptAdmission::Interrupt);
         if self.replacement_item.is_some() {
             match shared.update_interrupt(replacement) {
                 Ok(id) => {
+                    ask_host(&self.queue, id);
                     self.replacement_item = Some(id);
                     return SubmitOutcome::Replacing {
                         effects: Vec::new(),
@@ -2036,6 +2130,9 @@ impl App {
             Ok(replaced) => replaced,
             Err(error) => return SubmitOutcome::Rejected(queue_refusal(error)),
         };
+        ask_host(&self.queue, id);
+        // A joined tab's own queue runs nothing: the run it shows streaming is its host's.
+        let active = active || (!self.runtime_in_process && self.status == Status::Streaming);
         let cancelled_run = self.begin_main_cancel(true, active);
         debug_assert_eq!(self.run_id, replacement_run);
         self.replacement_item = Some(id);
@@ -2234,8 +2331,9 @@ impl App {
         if drafted && !shared.edit_prepared(id, *submission.input) {
             return Err(QueueChangeRefusal::NotHeld.into());
         }
-        shared.release(id)?.ok_or(QueueChangeRefusal::NotHeld)?;
-        self.queue.clamp_focus();
+        if !self.queue.release_item(id)? {
+            return Err(QueueChangeRefusal::NotHeld.into());
+        }
         Ok(())
     }
 
@@ -2466,7 +2564,12 @@ impl App {
         // talks costs nothing and the run starts without waiting on a walk.
         self.fire_session_autocmd("TurnStart", serde_json::json!({}));
         // Any other run's start leaves the plan autopilot chose to the user.
-        if let Some(snapshot) = self.implementing.take()
+        let host_implements = mem::take(&mut self.host_implements);
+        let implemented = self
+            .implementing
+            .take()
+            .or_else(|| host_implements.then(|| self.snapshot_plan().ok()).flatten());
+        if let Some(snapshot) = implemented
             && implements
         {
             self.leave_plan();

@@ -68,7 +68,7 @@ use crate::owner::{AttachedSession, NativeAttachment};
 use crate::ownership::SessionOwnership;
 use crate::policy::{ConnectionPolicy, PolicySource, RemotePolicy};
 use crate::session::SessionState;
-use crate::tabs::{Publication, PublishError, Publisher, TabChannel, TabOpened};
+use crate::tabs::{Privacy, Publication, PublishError, Publisher, TabChannel, TabOpened};
 use crate::transport::{
     Inbound, MAX_LINE_BYTES, UNLIMITED_LINE_BYTES, read_messages, write_frames,
 };
@@ -110,6 +110,13 @@ pub(crate) enum Incoming {
     TabModeSelected {
         session: SessionId,
         mode: &'static str,
+    },
+    /// A link's controller hid the session from the host's clients while `private`, else
+    /// showed it again.
+    Privacy {
+        session: SessionId,
+        private: bool,
+        reply: Sender<Result<(), PublishError>>,
     },
     /// A tab dropped the publication of the session `outbound` serves.
     Unpublish {
@@ -1199,6 +1206,13 @@ impl Server {
             } => self.follow_tab_mode(&session, &outbound, mode),
             Incoming::TabModeSelected { session, mode } => self.tell_tab_mode(&session, mode),
             Incoming::Unpublish { session, outbound } => self.unpublish(&session, &outbound),
+            Incoming::Privacy {
+                session,
+                private,
+                reply,
+            } => {
+                let _ = reply.send(self.set_private(&session, private));
+            }
             Incoming::CloseTab {
                 session,
                 outbound,
@@ -1425,6 +1439,7 @@ impl Server {
     /// runs the session with.
     fn node_intents(&self, state: &SessionState) -> NodeIntents {
         NodeIntents::from(NodeSession {
+            privacy: Privacy::of(state, self.events.clone()),
             models: ModelChoice::new(Arc::clone(&self.params.model_policy), self.params.timeouts),
             mode: state.current_mode.clone(),
             cwd: state.cwd.clone(),

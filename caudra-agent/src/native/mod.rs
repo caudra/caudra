@@ -147,11 +147,11 @@ pub use query::{
     WireContextReserve, WireContextSkill, WireContextSkillInventory, WireContextSnapshot,
     WireContextUsage, WireContextWindow, WirePrefix, WireSubagentHistory, WireSubagentRecord,
 };
-pub use queue::{CopiedQueue, QueueAsk, QueueNotice};
+pub use queue::{Asked, CopiedQueue, HostId, QueueAsk, QueueNotice};
 pub use report::{
-    TabReportChannels, TabReports, TabSections, WireDeliveryReport, WireReconcileReport,
-    WireRecovered, WireResumeOffer, WireRunStarted, WireScheduledRetry, WireStopLatch,
-    WireTabReport, WireTabReportFrame, WireTabSections,
+    TabReportChannels, TabReports, TabSections, WireAdopted, WireDeliveryReport,
+    WireReconcileReport, WireRecovered, WireResumeOffer, WireRunStarted, WireScheduledRetry,
+    WireStopLatch, WireTabReport, WireTabReportFrame, WireTabSections,
 };
 pub use snapshot::{
     WireBoundaryFrame, WireOpenAside, WirePendingAsk, WireQueueDelivery, WireQueueEntry,

@@ -21,12 +21,13 @@ pub use channel::{
 };
 pub use client::{OperationIds, attach};
 pub use host::{
-    CONTINUATION_ENDED, HostIntents, HostRpc, OperationRegistry, Resolving, UNCOUNTABLE_SPEND,
+    CHANGE_PRIVACY, CONTINUATION_ENDED, HOLD_TRANSITION, HostIntents, HostRpc, OperationRegistry,
+    PLAN_IN_FILE, RUN_MCP_PROMPT, Resolving, UNCOUNTABLE_SPEND, VACATE_WORKTREE,
 };
 pub(crate) use intents::NodeSession;
 pub use intents::{
     BUFFER_ACTION_INTENT, FORK_ADOPTION_INTENT, HostLua, IMAGE_NOT_HELD, LOCAL_ON_REMOTE,
-    NO_HOST_LUA, NOT_ON_HOST, NodeIntents, REMOTE_ON_LOCAL,
+    NO_HOST_LUA, NOT_ON_HOST, NodeIntents, PLAN_NOT_ON_HOST, REMOTE_ON_LOCAL,
 };
 pub use ledger::{OperationLedger, Settled};
 pub use rpc::{

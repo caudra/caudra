@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use arc_swap::ArcSwap;
 use caudra_providers::Message;
-use caudra_storage::background::{BackgroundCursor, MAX_HISTORY_PAGE};
+use caudra_storage::background::{BackgroundCursor, JobKind, MAX_HISTORY_PAGE};
 use caudra_storage::id::CaudraId;
 use caudra_storage::shell_history::ShellExecutionRecord;
 use event_listener::{Event, EventListener};
@@ -608,7 +608,8 @@ impl RemoteTasks {
             None => Some(None),
             Some(card)
                 if card.invocation_id == origin.invocation_id
-                    && card.generation == sections.generation =>
+                    && card.generation == sections.generation
+                    && agent_run_of(card, envelope) =>
             {
                 Some(Some(card.clone()))
             }
@@ -705,6 +706,14 @@ impl Copied {
     }
 }
 
+/// Whether the child an event of agent run `card` names is that run, as the host's runtime
+/// checks its own task events: another child's event never reaches the run's card.
+fn agent_run_of(card: &TaskCard, envelope: &Envelope) -> bool {
+    card.kind != JobKind::Agent
+        || envelope.subagent.as_ref().is_none_or(|child| {
+            child.task_id == card.task_id && child.parent_tool_use_id == card.call_id
+        })
+}
 #[cfg(test)]
 mod tests {
     use std::time::Duration;

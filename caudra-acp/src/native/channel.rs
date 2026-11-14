@@ -16,7 +16,7 @@ use caudra_agent::headless::SessionShares;
 use caudra_agent::native::{
     AutomationFeed, BoundarySections, GoalReads, GoalWatch, HostReads, NativeEncoder, Project,
     TabReports, TabSections, TaskWatch, WireHostSections, WireTabReportFrame, WireTabSections,
-    WireValueRef, task_change,
+    WireTranscriptRef, WireValueRef, task_change,
 };
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::restart::RestoredInterruption;
@@ -24,6 +24,7 @@ use caudra_agent::session::control::{Controller, SessionControl};
 use caudra_agent::session::events::RemoteEvent;
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::{RunCancels, SessionResourceSlot, SharedBtwPrompt, WeakRuntimes};
+use caudra_agent::workflow::WorkflowHandle;
 use caudra_providers::Message;
 use caudra_storage::id::CaudraId;
 use flume::Receiver;
@@ -50,6 +51,9 @@ pub const NATIVE_CHANNEL_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const FRAME_TOO_LARGE: &str = "a native channel frame is over its size limit";
 pub(crate) const COPY_NOT_SERVED: &str =
     "a copy of a session another host runs is served by that host";
+/// The first run a tab numbers: one that takes a session up starts counting past its current
+/// run, which before the session ran any is 0.
+const FIRST_TAB_RUN: u64 = 1;
 
 /// One frame the host sends a native client.
 #[derive(Debug, Serialize, Deserialize)]
@@ -78,6 +82,9 @@ pub enum WireChannelFrame {
     /// revision moved since the link last sent it, and again after each queue operation's
     /// reply, as a [`WireQueueListing`](caudra_agent::native::WireQueueListing) frame.
     Queue(Box<RawValue>),
+    /// The session's main transcript each time it changed since the link last named it, ahead
+    /// of the event it changed with, which the client reads through [`WireRead::Transcript`].
+    Transcript(WireTranscriptRef),
 }
 
 /// Writes `frame` as its JSON's length, then its JSON.
@@ -159,7 +166,8 @@ pub struct NativeLink {
 
 impl NativeLink {
     /// Admits `attachment` while `policy` lets a hub reach the session as it runs now, as it
-    /// does again for each request the client makes.
+    /// does again for each request the client makes. The session hands the client's runs no id
+    /// below the first a tab numbers, as a tab taking it up in place retires them.
     pub fn admit(
         attachment: NativeAttachment,
         policy: Option<PolicySource>,
@@ -169,6 +177,7 @@ impl NativeLink {
         } = attachment;
         let intents = reads.intents.take().ok_or(COPY_NOT_SERVED)?;
         admitted(policy.as_ref(), &reads.permissions)?;
+        reads.cancels.retire_unstarted_below(FIRST_TAB_RUN);
         Ok(Self {
             control,
             reads,
@@ -231,6 +240,10 @@ impl NativeLink {
             resources: resources.clone(),
             watch: TaskWatch::default(),
         };
+        let mut transcripts = Transcripts {
+            resources: resources.clone(),
+            sent: None,
+        };
         let rpc = HostRpc::new(
             control,
             controller,
@@ -280,6 +293,7 @@ impl NativeLink {
                     tasks.watch.forget();
                     automations.snapshot_taken();
                     listings.sent = None;
+                    transcripts.snapshot_taken();
                     encoder
                         .snapshot_frame(&snapshot)
                         .and_then(raw)
@@ -313,9 +327,17 @@ impl NativeLink {
                     )
                     .await
                     {
+                        // The goal goes out ahead of an event it changed with, so a client's
+                        // copy holds the goal an announcement names once the announcement lands.
                         Downstream::Event(Ok(RemoteEvent::Envelope(envelope))) => {
-                            raw(envelope.bytes.to_vec())
-                                .map(|frame| vec![WireChannelFrame::Frame(frame)])
+                            goals.frame(&mut watch, &encoder).and_then(|goal| {
+                                let event = WireChannelFrame::Frame(raw(envelope.bytes.to_vec())?);
+                                Ok(goal
+                                    .into_iter()
+                                    .chain(transcripts.frame())
+                                    .chain([event])
+                                    .collect())
+                            })
                         }
                         Downstream::Event(Ok(RemoteEvent::Resync { .. })) => {
                             subscription =
@@ -347,6 +369,7 @@ impl NativeLink {
                     frames.extend(tasks.frame(&encoder)?);
                     frames.extend(automation_frame(&mut automations, &encoder)?);
                     frames.extend(listings.frame(&encoder)?);
+                    frames.extend(transcripts.frame());
                     Ok(frames)
                 }) {
                     Ok(frames) => write_frames(&mut output, &frames).await,
@@ -502,6 +525,10 @@ impl ChunkSource for LinkChunks {
         self.resources.load().background.clone()
     }
 
+    fn workflow(&self) -> Option<WorkflowHandle> {
+        self.resources.load().workflow.clone()
+    }
+
     fn hold(&self, json: String) -> WireValueRef {
         self.encoder.hold(json)
     }
@@ -548,6 +575,35 @@ impl Tasks {
                 raw(encoder.fit(json)?).map(WireChannelFrame::Tasks)
             })
             .transpose()
+    }
+}
+
+/// The session's main transcript, which a link names again each time it changed.
+struct Transcripts {
+    resources: SessionResourceSlot,
+    /// The transcript the link named last, `None` before the first snapshot.
+    sent: Option<WireTranscriptRef>,
+}
+
+impl Transcripts {
+    /// Takes the transcript a snapshot about to be read names as sent: one changed in between
+    /// still goes out after it.
+    fn snapshot_taken(&mut self) {
+        self.sent = Some(self.current());
+    }
+
+    fn current(&self) -> WireTranscriptRef {
+        WireTranscriptRef::of(&self.resources.load().history.load())
+    }
+
+    /// The transcript frame, when the transcript changed since the link last named it.
+    fn frame(&mut self) -> Option<WireChannelFrame> {
+        let current = self.current();
+        if self.sent == Some(current) {
+            return None;
+        }
+        self.sent = Some(current);
+        Some(WireChannelFrame::Transcript(current))
     }
 }
 

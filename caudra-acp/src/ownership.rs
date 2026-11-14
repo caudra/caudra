@@ -72,12 +72,13 @@ impl Server {
     }
 
     /// Whether the host shows `state` to its clients: every session it spawned, and a tab's
-    /// while published.
+    /// while published, unless a link's controller hid it.
     pub(crate) fn serves(&self, state: &SessionState) -> bool {
-        match self.ownership {
-            SessionOwnership::Spawned => true,
-            SessionOwnership::Tabs(_) => state.published,
-        }
+        !state.private
+            && match self.ownership {
+                SessionOwnership::Spawned => true,
+                SessionOwnership::Tabs(_) => state.published,
+            }
     }
 
     pub(crate) fn list_served(

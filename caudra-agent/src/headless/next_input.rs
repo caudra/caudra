@@ -252,6 +252,7 @@ impl Drop for QueuedRun<'_> {
 /// them, for a removal to begin or end its hold,
 /// or for every host to let go of the session while nothing it can claim waits. It claims
 /// nothing queued below `floor`, and calls `unclaimed` when a `floor` it got found nothing.
+/// Once the queue is fenced for a stop it claims nothing at all, so what waits stays queued.
 pub(super) async fn next_claim(
     queue: &QueueReceiver,
     session_queue: &SessionQueue,
@@ -266,6 +267,9 @@ pub(super) async fn next_claim(
     let vacate_steps = session_queue.vacate_steps();
     let implement_steps = session_queue.implement_steps();
     loop {
+        if session_queue.stopping() {
+            return NextInput::Closed;
+        }
         if let Some(input) = queue.claim_adoption() {
             return NextInput::Adopt(Box::new(input));
         }
@@ -450,5 +454,43 @@ mod tests {
             ),
             "{IMPLEMENT_UNWOKEN}"
         );
+    }
+
+    const STARTED_WHILE_STOPPING: &str =
+        "a session fenced for a stop must start nothing it holds and keep it queued";
+
+    /// A host stopping the session fences its queue before the cancel that ends the running
+    /// turn, so the claim after that turn finds the session closing with the prompt still
+    /// waiting, while every host still holds it open.
+    #[test]
+    fn a_queue_fenced_for_a_stop_is_closed_with_its_prompt_still_waiting() {
+        let (sender, receiver) = queue();
+        let session_queue = SessionQueue::new(sender, Arc::default(), Arc::new(|| None));
+        session_queue
+            .submit(prompt(PROMPT), PromptAdmission::Queue, None)
+            .unwrap();
+        session_queue.fence_for_stop();
+        let (_open, closed) = flume::bounded::<()>(1);
+
+        let next = block_on(next_claim(
+            &receiver,
+            &session_queue,
+            &closed,
+            || false,
+            || false,
+            || Some(FIRST_GENERATION),
+            || {},
+        ));
+
+        assert!(
+            matches!(next, NextInput::Closed),
+            "{STARTED_WHILE_STOPPING}"
+        );
+        let waiting: Vec<_> = session_queue
+            .entries()
+            .into_iter()
+            .map(|entry| entry.summary)
+            .collect();
+        assert_eq!(waiting, [PROMPT], "{STARTED_WHILE_STOPPING}");
     }
 }

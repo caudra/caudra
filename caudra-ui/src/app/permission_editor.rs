@@ -475,7 +475,7 @@ impl App {
     }
 
     #[cfg(test)]
-    pub(super) fn finish_permission_jobs(&mut self) {
+    pub(crate) fn finish_permission_jobs(&mut self) {
         while let Some(pending) = &mut self.permission_ui.pending {
             let result = pending
                 .reply

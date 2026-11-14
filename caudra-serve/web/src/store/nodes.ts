@@ -52,6 +52,11 @@ export function remoteMachines(state: Pick<NodesState, "nodeListing">): LinkedNo
   return listedNodes(state).filter((node) => node.kind === "remote" && node.revoked_at === null)
 }
 
+/** Whether `node` is a process of the server's own machine. */
+export function isLocalNode(state: Pick<NodesState, "nodeListing">, node: NodeId): boolean {
+  return listedNode(state, node)?.kind === "local"
+}
+
 /** The paired machines whose projects the page lists: those linked now. */
 export function linkedMachines(state: Pick<NodesState, "nodeListing">): LinkedNode[] {
   return remoteMachines(state).filter((node) => node.online)

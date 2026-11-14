@@ -4,7 +4,7 @@ import { act } from "react"
 import { tabId, worktreeKey } from "@/center/model"
 import type { Repo } from "@/integrations/schema"
 import { CONNECTION, DESCRIPTOR, HOST, REPO, REQUEST } from "@/integrations/testing"
-import { SELF_NODE } from "@/lib/node"
+import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import type { AppStore } from "@/store"
 import { WorkbenchError } from "../../client"
 import type { CommitDetail, FetchRequest, GitGraph, GitRefs, GitStatus, GraphQuery, Tree } from "../../schema"
@@ -12,6 +12,7 @@ import { GRAPH_VIEW } from "../file-view"
 import { mountSourceControl, unmountAll } from "../testing"
 import { FETCH_MORE_COMMITS } from "../use-git"
 import { AUTO_SOURCE, GRAPH_SOURCE_KEY } from "./graph-source"
+import { originTarget } from "./origin"
 import { BRANCH_FILTER, NO_BRANCH_MATCHES } from "./source-menu"
 import { MAX_SEEK_PAGES, PAGE } from "./use-graph"
 
@@ -157,16 +158,26 @@ test("the sessions at work in a branch's checkout mark its commit in their sideb
   expect(open.mock.calls).toEqual([[known.working, "tab"]])
 })
 
+const ORIGIN = { session: "s1", title: "Fix the login flow", cwd: "/repo" }
+
 test("a commit a session made shows a chip that opens the session in a tab of its own, beside its author in the hover card", async () => {
-  const origin = { session: "s1", title: "Fix the login flow", cwd: "/repo" }
   const open = mock((_session: object, _placement?: unknown) => {})
-  await mount(WORKTREE_FILES, { ...GRAPH, origins: { c2: origin } }, DETAIL, {}, {}, store => store.setState({ open }))
+  await mount(WORKTREE_FILES, { ...GRAPH, origins: { c2: ORIGIN } }, DETAIL, {}, {}, store => store.setState({ open }))
 
   const chip = (name: string) => row(name).querySelector<HTMLButtonElement>('[data-testid="commit-origin"]')
   expect(chip("feature work")).toBeNull()
-  expect(chip(MERGE)!.title).toBe(`Made in ${origin.title}`)
+  expect(chip(MERGE)!.title).toBe(`Made in ${ORIGIN.title}`)
   await act(async () => chip(MERGE)!.click())
-  expect(open.mock.calls).toEqual([[{ id: origin.session, title: origin.title, cwd: origin.cwd }, "tab"]])
+  expect(open.mock.calls).toEqual([[{ id: ORIGIN.session, title: ORIGIN.title, cwd: ORIGIN.cwd }, "tab"]])
+})
+
+const LINKED_NODE = nodeIdSchema.parse("n".repeat(43))
+test.each([
+  ["a terminal of another machine", { node: LINKED_NODE, instance: "i1", originsFromHub: false }, { node: LINKED_NODE, instance: "i1" }],
+  ["a terminal of the hub's machine", { node: LINKED_NODE, instance: "i1", originsFromHub: true }, {}],
+  ["the hub", { node: undefined, instance: undefined, originsFromHub: false }, {}],
+])("a session named for a worktree %s serves opens there", (_, client, where) => {
+  expect(originTarget(ORIGIN, client)).toEqual({ id: ORIGIN.session, title: ORIGIN.title, cwd: ORIGIN.cwd, ...where })
 })
 
 test("a shallow history ends in a dashed lane and a notice that fetches more of it, or all of it", async () => {

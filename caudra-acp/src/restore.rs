@@ -53,6 +53,8 @@ pub(crate) struct Restored {
     pub(crate) write_version: Option<i64>,
     pub(crate) workspace_binding: Option<StoredWorkspaceBinding>,
     pub(crate) mode: Option<StoredMode>,
+    /// The mode the session's last run executed in.
+    pub(crate) execution_mode: Option<StoredMode>,
     pub(crate) plan_target: Option<StoredPlanTarget>,
     pub(crate) plan_path: Option<String>,
     pub(crate) thinking: Option<StoredThinking>,
@@ -169,6 +171,7 @@ pub(crate) fn restored(session: &StoredSession) -> Result<Restored, AcpError> {
         write_version: session.persisted_write_version(),
         workspace_binding: session.workspace_binding().cloned(),
         mode: session.meta.mode,
+        execution_mode: session.meta.execution_mode,
         plan_target: session.meta.plan_target.clone(),
         plan_path: session.meta.plan_path.clone(),
         thinking: session.meta.thinking.clone(),

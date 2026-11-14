@@ -703,6 +703,7 @@ pub(crate) fn queued_run(run_id: u64) -> InteractiveRun {
         task_event_ids: Vec::new(),
         workflow_events: Vec::new(),
         automation_events: Vec::new(),
+        mode: AgentMode::Build,
     }
 }
 
@@ -2996,7 +2997,7 @@ fn rendered_question(app: &mut App) -> String {
 
 fn question_btw_streaming(app: &mut App) {
     app.open_question_btw();
-    app.continue_btw(BTW_QUESTION.into(), AsideQuestion::text(BTW_QUESTION));
+    app.continue_btw(BTW_QUESTION.into(), AsideQuestion::text(BTW_QUESTION), None);
     assert!(app.btw.is_clarifying());
     assert!(app.btw.is_running());
 }

@@ -29,20 +29,21 @@ use tracing::{error, info, warn};
 use super::handle::InteractiveHandle;
 use super::next_input::{NextInput, QueuedPrompts, QueuedRun, next_claim};
 use super::{
-    AdoptionPolicy, AutomationLaunch, AutopilotCheck, AutopilotParams, BackgroundDelivery,
-    CloseAnswers, FileScope, ForwarderFlush, GoalDeferral, InteractiveModeRoute,
-    InteractiveModelRoute, InteractiveRun, InteractiveStartError, LOCAL_CD_BUSY,
-    LOCAL_CD_REVERT_PENDING, Live, LiveMeta, LiveModel, McpStart, OwedRuntimes, PERSIST_FAILED,
-    PendingAutomations, PlanHandoff, PreparedInteractive, RECOVERED_WAKES, RESTORE_FAILED,
-    RemoteEnvironment, RemoteWorkspaceState, RestartSelection, RevertAction, RewindError,
-    RunEndHold, RunStarts, SESSION_DATABASE_UNAVAILABLE, SavedRun, Saving, SdkAutomations,
-    Selected, SelectionNews, SessionChoices, SessionShares, SessionStore, SessionSwaps, SwapLedger,
-    SwapsEnded, TaskConversations, TaskRestarter, TransitionRequest, WorkStop, WorkTest,
-    acknowledge_workflow_messages, announce_goal, announce_host, automatic_input, cancel_on_stop,
-    cancel_session_run, completion_messages, count_autopilot_continuation, goal_kickoff_input,
-    implement_message, let_flushes_go, lock_selected, messaging_eligible, owe_save, peer_name,
-    prepare_background_transition, publish_stored_permissions, record_aside_spend, record_keeper,
-    record_plan, record_subagent_autopilot_spend, record_subagent_goal_usage, resting_continuation,
+    Adoption, AdoptionPolicy, AutomationLaunch, AutopilotCheck, AutopilotParams,
+    BackgroundDelivery, Broadcast, CloseAnswers, FileScope, ForwarderFlush, GoalDeferral,
+    InteractiveModeRoute, InteractiveModelRoute, InteractiveRun, InteractiveStartError,
+    LOCAL_CD_BUSY, LOCAL_CD_REVERT_PENDING, Live, LiveMeta, LiveModel, McpStart, OwedRuntimes,
+    PERSIST_FAILED, PendingAutomations, PlanHandoff, PreparedInteractive, RECOVERED_WAKES,
+    RESTORE_FAILED, RemoteEnvironment, RemoteWorkspaceState, RestartSelection, RevertAction,
+    RewindError, RunEndHold, RunStarts, SESSION_DATABASE_UNAVAILABLE, SavedRun, Saving,
+    SdkAutomations, Selected, SelectionNews, SessionChoices, SessionShares, SessionStore,
+    SessionSwaps, SwapLedger, SwapsEnded, TaskConversations, TaskRestarter, TransitionRequest,
+    WorkStop, WorkTest, acknowledge_workflow_messages, announce_goal, announce_host,
+    automatic_input, cancel_on_stop, cancel_session_run, completion_messages,
+    count_autopilot_continuation, goal_kickoff_input, held_plan, implement_message, let_flushes_go,
+    lock_selected, messaging_eligible, owe_save, peer_name, prepare_background_transition,
+    publish_stored_permissions, record_aside_spend, record_keeper, record_plan,
+    record_subagent_autopilot_spend, record_subagent_goal_usage, resting_continuation,
     restored_cost, restored_modes, resume_choice, routed_mode, save_mode_in_force,
     serve_host_events, session_permissions, session_save, session_title, session_vars,
     settle_saved_delivery, start_background, start_interrupted, starts_in_plan, store_run,
@@ -51,7 +52,7 @@ use super::{
 #[cfg(test)]
 use super::{ForwardHold, IdleWatch};
 #[cfg(debug_assertions)]
-use super::{PickHold, Refusable, refused};
+use super::{PickHold, Refusable, refused, spawn_apart};
 use crate::agent::aside::{AsideSource, SessionAsides};
 use crate::agent::change_recording::RecorderSlot;
 use crate::agent::task_runner::{
@@ -71,13 +72,13 @@ use crate::memory::compactor::Ledger;
 use crate::native::TabReportChannels;
 use crate::peers::{PeerDescriptor, PeerSession, WORK_POLL};
 use crate::permissions::PermissionManager;
-use crate::prompt::profile::BUILTIN_PROFILE_NAME;
+use crate::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
 use crate::restart::{self, HeldNotice, Interruption, RestoredInterruption, RestoredWork};
 use crate::secrets::SecretVaults;
 use crate::session::changes::{ChangeStores, SessionChanges};
 use crate::session::control::{
     CancelTarget, ControlError, QueueItem, QueueRemoval, RemoteDirectoryChange, Transition,
-    UnsupportedControl, WorkspaceRebindTarget,
+    TransitionReceipt, UnsupportedControl, WorkspaceRebindTarget,
 };
 use crate::session::peer_steward::{PeerRegistrar, PeerSlot};
 use crate::session::queue::{QueueReceiver, QueueSender, queue};
@@ -239,6 +240,29 @@ fn restart_host(
     )
 }
 
+/// Saves `name` as the session's profile and takes `profile` up at `boundary`. The boundary
+/// is open already and its asker follows it, so a record that kept the old profile is reported
+/// under the boundary rather than refusing the switch.
+async fn switch_profile(
+    live: &mut LiveSession<'_>,
+    store: &Mutex<Option<SessionStore>>,
+    boundary: u64,
+    name: &str,
+    profile: Option<Arc<SystemPromptProfile>>,
+) -> TransitionReceipt {
+    let saved = match &mut *store.lock().await {
+        Some(store) => store
+            .save_profile(name)
+            .await
+            .map_err(|error| format!("{PERSIST_FAILED}: {error}")),
+        None => Err(SESSION_DATABASE_UNAVAILABLE.to_owned()),
+    };
+    if let Err(message) = saved {
+        let _ = EventSender::new(live.errors.clone(), boundary).send(AgentEvent::Error { message });
+    }
+    live.apply(boundary, Swap::Profile(profile)).await
+}
+
 fn task_restarter(
     background: &BackgroundTasks,
     host: WorkflowHostContext,
@@ -339,6 +363,8 @@ pub(super) async fn spawn_prepared_session(
     let goal = store.goal.clone();
     let goal_deferral = Arc::new(GoalDeferral::default());
     let host_goal_deferral = Arc::clone(&goal_deferral);
+    #[cfg(debug_assertions)]
+    let picks_held = params.tab.pick_hold.is_some();
     #[cfg(debug_assertions)]
     let pick_hold = params.tab.pick_hold.clone().unwrap_or_default();
     #[cfg(test)]
@@ -955,7 +981,7 @@ pub(super) async fn spawn_prepared_session(
         latch: Arc::clone(&shares.stop_latch),
         reports: params.tab.delivery_reports.clone(),
     };
-    let task = smol::spawn({
+    let looping = {
         let mode_route = Arc::clone(&mode_route);
         let work_stop = work_stop.clone();
         let queue_tx = session_queue.sender().clone();
@@ -1175,6 +1201,7 @@ pub(super) async fn spawn_prepared_session(
                     thinking: params.thinking,
                     timeouts: params.timeouts,
                     tab: LoopTab {
+                        adoptions: params.tab.adoptions,
                         announce_drain: params.tab.announce_drain,
                         changes: params.tab.changes,
                         model: params.tab.model,
@@ -1225,7 +1252,15 @@ pub(super) async fn spawn_prepared_session(
             .run(event_forwarder, host_relay)
             .await;
         }
-    });
+    };
+    #[cfg(debug_assertions)]
+    let task = if picks_held {
+        spawn_apart(Box::pin(looping))
+    } else {
+        smol::spawn(looping)
+    };
+    #[cfg(not(debug_assertions))]
+    let task = smol::spawn(looping);
 
     Ok(InteractiveHandle {
         event_rx,
@@ -1345,6 +1380,7 @@ struct LoopParams {
 
 /// What the loop keeps of its tab's runtime.
 struct LoopTab {
+    adoptions: Broadcast<Adoption>,
     announce_drain: bool,
     changes: Option<RecorderSlot>,
     model: Option<Arc<ArcSwap<ModelSlot>>>,
@@ -1616,7 +1652,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             }
             NextInput::Peer => automatic_input(&self.continued().await, Vec::new()),
             NextInput::GoalCheckin => self.check_in(picked.autopilots_run)?,
-            NextInput::Implement => self.implement()?,
+            NextInput::Implement => self.implement().await?,
             NextInput::Automation => self.automation_input()?,
             NextInput::Transition(request) => {
                 return ControlFlow::Break(self.transition(request).await);
@@ -2500,6 +2536,10 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 "failed to adopt the settled selection"
             ),
         }
+        params.tab.adoptions.publish(&Adoption::new(
+            AgentMode::clone(&assembler.shared_mode().load()),
+            &assembler.model_slot().load(),
+        ));
         queue_rx.finish_adoption();
     }
 
@@ -2865,7 +2905,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
     }
 
     /// The input of the run that implements the plan the last run's review chose.
-    fn implement(&self) -> ControlFlow<Cut, AgentInput> {
+    async fn implement(&self) -> ControlFlow<Cut, AgentInput> {
         let Self {
             session_queue,
             mode_route,
@@ -2885,6 +2925,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             let (Some(continuation), Some((seq, plan))) = (&continuation, chosen) else {
                 return ControlFlow::Break(Cut::NextTurn);
             };
+            let plan = held_plan(plan).await;
             automatic_input(continuation, vec![implement_message(seq, &plan)])
         };
         let before = selection_news.selection();
@@ -3098,6 +3139,14 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 return Cut::NextTurn;
             }
             TransitionRequest::Apply { transition, reply } => (transition, reply),
+            TransitionRequest::Profile {
+                boundary,
+                name,
+                profile,
+            } => {
+                switch_profile(&mut live, store, boundary, &name, profile).await;
+                return Cut::NextTurn;
+            }
             TransitionRequest::Swap(swap) => {
                 Box::pin(live.take_up(*swap)).await;
                 swap_ledger.took_up();
@@ -3152,19 +3201,11 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 reply.send(receipt);
             }
             Transition::Profile { name, profile } => {
-                let saved = match &mut *store.lock().await {
-                    Some(store) => store.save_profile(&name).await.map_err(|error| {
-                        ControlError::Failed(format!("{PERSIST_FAILED}: {error}"))
-                    }),
-                    None => Err(ControlError::Failed(
-                        SESSION_DATABASE_UNAVAILABLE.to_owned(),
-                    )),
-                };
-                let receipt = match saved {
-                    Ok(()) => Ok(live.transition(Swap::Profile(profile)).await),
-                    Err(error) => Err(error),
-                };
-                reply.send(receipt);
+                let boundary = live.cancels.open_boundary();
+                reply.send(Ok(switch_profile(
+                    &mut live, store, boundary, &name, profile,
+                )
+                .await));
             }
             Transition::Rebind(target) => {
                 let (previous, change) = match *target {
@@ -3620,6 +3661,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                 .iter()
                 .filter_map(|message| message.automation_event.clone())
                 .collect(),
+            mode: input.mode.clone(),
         };
         session_queue.hold_automatic_runs(*run_id);
         run_starts.publish(&started_run);
@@ -4062,6 +4104,8 @@ mod tests {
     #[cfg(unix)]
     use crate::code::runner::{ScriptCall, ScriptInvocation, ScriptReply};
     use crate::context::ContextReadiness;
+    #[cfg(debug_assertions)]
+    use crate::headless::Refuse;
     use crate::headless::params::TabRuntime;
     use crate::headless::test_support::{
         ANSWER, ARM_ALWAYS, ARMED_TRIGGER, ASIDE_QUESTION, AUTOMATION_MESSAGE, AutomatedSession,
@@ -4084,15 +4128,13 @@ mod tests {
         goal_met, group_member, hand_over, hand_settings, hold_requests, kicks_off,
         last_request_texts, logged_goals, loop_rested, mentions, message_body, next_selection,
         notice, pending_permission, permission_manager, picked, picked_selection, plan_ready,
-        prompt, queue_request, run_ended, run_turn, select_plan, sender, server_config,
-        server_name, session_id, set_goal, shutdown_interactive, state_changes,
+        profile_taken_up, prompt, queue_request, run_ended, run_turn, select_plan, sender,
+        server_config, server_name, session_id, set_goal, shutdown_interactive, state_changes,
         status_after_shutdown, store_in, stored_as, stored_reopening, stored_selection,
         submit_interrupt, tab_session, text_answer, told, tool_done, transition, trust_and_start,
         turn_events, turn_run_id, unoffered_call, user_texts, vacate_async, wait_for_run,
         wait_for_turn, within,
     };
-    #[cfg(debug_assertions)]
-    use crate::headless::{Broadcast, Refuse};
     use crate::headless::{SessionStore, SubmissionRefusal, Submitting, stored_mode};
     use crate::mcp::start_with_config;
     use crate::peers::PeerHost;
@@ -13364,15 +13406,7 @@ mod tests {
                 mcp: None,
             });
 
-            transition(
-                &handle,
-                Transition::Profile {
-                    name: BUILTIN_PROFILE_NAME.into(),
-                    profile: None,
-                },
-            )
-            .await
-            .unwrap();
+            profile_taken_up(&handle, BUILTIN_PROFILE_NAME).await;
             let started = handle.workflow();
             let read = handle.resources.load().workflow.clone();
             shutdown_interactive(handle).await;
