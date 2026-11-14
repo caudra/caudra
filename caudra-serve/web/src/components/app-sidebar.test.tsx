@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import { AppSidebar } from "@/components/app-sidebar"
-import { ShellContext, type Shell } from "@/components/shell"
+import { DrawerToggle, ShellContext, type Shell } from "@/components/shell"
 import { SidebarProvider } from "@/components/ui/sidebar"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { EVENTS_PATH, type SessionStatus } from "@/events/stream"
@@ -30,6 +30,8 @@ const SCOPE_LABEL = '[data-testid="scope-label"]'
 const SCOPE_PROJECTS = '[data-testid="scope-projects"]'
 const SCOPE_ELSEWHERE = '[data-testid="scope-elsewhere"]'
 const ACTIVITY = '[data-testid="activity"]'
+const DRAWER_TOGGLE = '[data-testid="drawer-toggle"]'
+const TOGGLE_SIDEBAR = "Toggle Sidebar"
 const DOCS = "/work/docs"
 const MAIN = "main"
 const PROJECT: Project = {
@@ -107,7 +109,7 @@ function onlineStore(chatConnection: "open" | "reconnecting" = "open"): AppStore
 /** Lets every answer on its way land, and the sidebar render what it says. */
 const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
 
-function sidebar(store: AppStore, open = true): ReactNode {
+function sidebar(store: AppStore, open = true, beside: ReactNode = null): ReactNode {
   return (
     <RouterContextProvider router={appRouter(createMemoryHistory({ initialEntries: ["/"] }))}>
       <StoreContext.Provider value={store}>
@@ -115,6 +117,7 @@ function sidebar(store: AppStore, open = true): ReactNode {
           <SidebarProvider open={open}>
             <ShellContext.Provider value={SHELL}>
               <AppSidebar collapsible="none" />
+              {beside}
             </ShellContext.Provider>
           </SidebarProvider>
         </TooltipProvider>
@@ -125,12 +128,12 @@ function sidebar(store: AppStore, open = true): ReactNode {
 
 /** Mounts the sidebar, and lists the sessions as the event stream's
  * opening has it. */
-function mountSidebar(store: AppStore, open = true): HTMLElement {
+function mountSidebar(store: AppStore, open = true, beside: ReactNode = null): HTMLElement {
   const container = document.createElement("div")
   document.body.append(container)
   const root = createRoot(container)
   mounted.push(root)
-  act(() => root.render(sidebar(store, open)))
+  act(() => root.render(sidebar(store, open, beside)))
   void store.getState().refreshSessions()
   return container
 }
@@ -378,6 +381,36 @@ test.each([
 
   expect(scope().getAttribute("aria-label")).toBe(`${SCOPE_WORDS} ${PROJECT.name}${PLACE_SEPARATOR}${MAIN}. ${ELSEWHERE}Working`)
   expect(scope().querySelector(open ? ACTIVITY : SCOPE_ELSEWHERE)?.getAttribute("data-attention")).toBe("working")
+})
+
+test("the drawer's toggle marks what the sessions in the drawer do, but the open one, and keeps its name", async () => {
+  const asks = listedIn("asks", 0)
+  const busy = { ...listedIn("busy", 0), cwd: DOCS }
+  const opened = listedIn("opened", 0)
+  const store = onlineStore()
+  store.setState({
+    listSessions: paged([asks, opened]),
+    known: { [busy.id]: busy },
+    statuses: {
+      [asks.id]: statusOf(asks.id, { blocked: "permission" }),
+      [busy.id]: { ...statusOf(busy.id, "working"), more: LISTED_SUBAGENTS },
+      [opened.id]: { ...statusOf(opened.id, "working"), more: BUSY_SUBAGENTS },
+    },
+    activeSessionId: opened.id,
+  })
+  const container = mountSidebar(store, true, <DrawerToggle />)
+  await settle()
+  const toggle = container.querySelector<HTMLElement>(DRAWER_TOGGLE)!
+  const described = () => document.getElementById(toggle.getAttribute("aria-describedby") ?? "")?.textContent
+
+  expect(toggle.textContent).toStartWith(TOGGLE_SIDEBAR)
+  expect(toggle.querySelector(ACTIVITY)?.getAttribute("data-attention")).toBe("approval")
+  expect(described()).toBe(`Approval, ${LISTED_SUBAGENTS} subagents`)
+
+  act(() => store.setState({ statuses: {} }))
+
+  expect(toggle.querySelector(ACTIVITY)).toBeNull()
+  expect(toggle.hasAttribute("aria-describedby")).toBe(false)
 })
 
 test("Show more keeps the pages it found when the open session is on the second", async () => {

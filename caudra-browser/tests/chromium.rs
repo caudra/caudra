@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::Duration;
 
@@ -23,7 +23,7 @@ use caudra_browser::tabs::{CAPTURE_DEADLINE, Files};
 use caudra_browser::viewer::{self, Outgoing};
 use caudra_browser::wire::{
     ClientMessage, DomInputError, DomInputKind, DomTarget, DomTouchPoint, FrameHeader, MouseButton,
-    MouseEvent, Owner, RegionHeader, ServerMessage, TabSummary, TouchEvent, ViewerKind,
+    MouseEvent, Owner, RegionHeader, ServerMessage, ShotArea, TabSummary, TouchEvent, ViewerKind,
     decode_frame,
 };
 use caudra_browser::{Browser, BrowserError, CdpError, Launch, Sandbox, Supervisor};
@@ -148,6 +148,56 @@ const SHIFT: u32 = 8;
 const LEFT_HELD: u32 = 1;
 const SCREENCAST_SENT_NOTHING: &str = "the screencast viewer sent no such message in time";
 const SCREENCAST_ENDED: &str = "the screencast viewer ended";
+const JSON: &str = "application/json";
+const JAVASCRIPT: &str = "text/javascript";
+const ORIGIN: &str = "/origin";
+const ORIGIN_SCRIPT_PATH: &str = "/origin.js";
+const ORIGIN_SCRIPT_MAP_PATH: &str = "/origin.js.map";
+const ORIGIN_STYLES_PATH: &str = "/origin.css";
+const ORIGIN_STYLES_MAP_PATH: &str = "/origin.css.map";
+const ORIGIN_SCRIPT: &str = "const made = document.createElement('button');
+made.id = 'made';
+made.textContent = 'Made';
+made.addEventListener('click', () => console.log('clicked'));
+document.body.append(made);
+//# sourceMappingURL=origin.js.map
+";
+const CREATE_LINE: &str = "const made: HTMLButtonElement = document.createElement('button');";
+/// Maps line `n` of the script to line `n + 10` of `src/app.ts`, both from 0.
+const ORIGIN_SCRIPT_MAP: &str = r#"{"version":3,"sources":["../src/app.ts"],"sourcesContent":["// app\n\n\n\n\n\n\n\n\n\nconst made: HTMLButtonElement = document.createElement('button');\nmade.id = 'made';\nmade.textContent = 'Made';\nmade.addEventListener('click', () => console.log('clicked'));\ndocument.body.append(made);\n"],"mappings":"AAUA;AACA;AACA;AACA;AACA"}"#;
+const ORIGIN_STYLES: &str =
+    "#static { color: teal }\n#made { color: navy }\n/*# sourceMappingURL=origin.css.map */\n";
+/// Maps line `n` of the stylesheet to line `n + 2` of `src/styles.scss`, both from 0.
+const ORIGIN_STYLES_MAP: &str =
+    r#"{"version":3,"sources":["src/styles.scss"],"mappings":"AAEA;AACA"}"#;
+const STATIC_LINE: &str = r#"<p id="static">Static text</p>"#;
+const EVALED_SOURCE: &str = "const evaled = document.createElement('span');";
+/// Two rules on one line of the page's own `<style>`, which starts on line 5, column 8.
+const MINIFIED_STYLES: &str = "#made{font-weight:bold}button#made{font-style:italic}";
+/// What comes before the inline script on its line, so the script starts mid-line.
+const INLINE_LEAD: &str = "<b>Inline:</b>";
+/// A page whose script and stylesheet have maps, whose next script evaluates a module the way
+/// webpack's `eval` builds do (named by `sourceURL`, with its map inline), and whose last script
+/// sits inline, mid-line, with a map of its own.
+static ORIGIN_PAGE: LazyLock<String> = LazyLock::new(|| {
+    let inline_map = |source: &str, content: &str| {
+        let map = json!({ "version": 3, "sources": [source], "sourcesContent": [content], "mappings": "AAAA" });
+        format!(
+            "//# sourceMappingURL=data:application/json;base64,{}",
+            STANDARD.encode(map.to_string())
+        )
+    };
+    let module = format!(
+        "{EVALED_SOURCE}\nevaled.id = 'evaled';\nevaled.textContent = 'Evaled';\ndocument.body.append(evaled);\n//# sourceURL=webpack://lab/./src/evaled.js\n{}",
+        inline_map("webpack://lab/./src/evaled.js", EVALED_SOURCE)
+    );
+    let inline = "const inline = document.createElement('i'); inline.id = 'inline'; inline.textContent = 'Inline'; document.body.append(inline);";
+    format!(
+        "<!doctype html><title>Origin</title><link rel=\"stylesheet\" href=\"{ORIGIN_STYLES_PATH}\">\n{STATIC_LINE}\n<script src=\"{ORIGIN_SCRIPT_PATH}\"></script>\n<script>eval({})</script>\n<style>{MINIFIED_STYLES}</style>\n{INLINE_LEAD}<script>{inline}\n{}</script>",
+        serde_json::to_string(&module).unwrap(),
+        inline_map("src/inline.ts", inline)
+    )
+});
 
 struct Lab {
     supervisor: Arc<Supervisor>,
@@ -218,6 +268,11 @@ fn page(request: &str) -> (&'static str, &'static str) {
         DOT => (SVG, DOT_SVG),
         ALERT => (HTML, ALERT_PAGE),
         SELECT => (HTML, SELECT_PAGE),
+        ORIGIN => (HTML, ORIGIN_PAGE.as_str()),
+        ORIGIN_SCRIPT_PATH => (JAVASCRIPT, ORIGIN_SCRIPT),
+        ORIGIN_SCRIPT_MAP_PATH => (JSON, ORIGIN_SCRIPT_MAP),
+        ORIGIN_STYLES_PATH => (CSS, ORIGIN_STYLES),
+        ORIGIN_STYLES_MAP_PATH => (JSON, ORIGIN_STYLES_MAP),
         _ => (HTML, LAB_PAGE),
     }
 }
@@ -1020,6 +1075,109 @@ impl DomViewer {
             })
             .collect()
     }
+}
+
+async fn grab(viewer: &mut DomViewer, target: DomTarget) -> Value {
+    viewer.send(ClientMessage::DomGrab { target }).await;
+    viewer
+        .until(|message| match message {
+            ServerMessage::Grab { payload, error } => {
+                Some(payload.clone().unwrap_or_else(|| panic!("{error:?}")))
+            }
+            _ => None,
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grab_names_where_an_element_comes_from_through_source_maps() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, ORIGIN).await;
+    eventually(|| async {
+        (evaluate(&lab, &tab, "!!document.getElementById('inline')").await == json!(true))
+            .then_some(())
+    })
+    .await;
+    let mut viewer = DomViewer::open(&lab, &tab).await;
+    let copy = viewer.snapshot().await;
+
+    let made = grab(&mut viewer, copy.target("made")).await;
+    let origins = &made["origins"];
+    let app = |line: u32| json!({ "file": "src/app.ts", "line": line, "column": 1 });
+    let styles = |line: u32| json!({ "file": "src/styles.scss", "line": line, "column": 1 });
+    let page = |line: u32, column: u32| json!({ "file": "origin", "line": line, "column": column });
+    assert_eq!(origins["created"], json!([app(11)]), "{made}");
+    assert_eq!(origins["primary"], app(11));
+    assert_eq!(
+        origins["listeners"],
+        json!([{ "event": "click", "at": app(14) }])
+    );
+    let mut rules = origins["rules"].as_array().unwrap().clone();
+    rules.sort_by_key(Value::to_string);
+    let mut expected = vec![
+        json!({ "selector": "#made", "at": styles(4) }),
+        json!({ "selector": "#made", "at": page(5, 8) }),
+        json!({ "selector": "button#made", "at": page(5, 31) }),
+    ];
+    expected.sort_by_key(Value::to_string);
+    assert_eq!(rules, expected, "{made}");
+    assert_eq!(
+        (
+            &origins["snippet"]["start"],
+            &origins["snippet"]["lines"][3]
+        ),
+        (&json!(8), &json!(CREATE_LINE))
+    );
+    assert!(made.get("signature").is_none());
+
+    let parsed = grab(&mut viewer, copy.target("static")).await;
+    let origins = &parsed["origins"];
+    let document = json!({ "file": "origin", "line": 2, "column": 1 });
+    assert_eq!(
+        (
+            &origins["created"],
+            &origins["document"],
+            &origins["primary"]
+        ),
+        (&json!([]), &document, &document),
+        "{parsed}"
+    );
+    assert_eq!(origins["rules"][0]["at"], styles(3));
+    assert_eq!(origins["snippet"]["lines"][1], STATIC_LINE);
+
+    let evaled = grab(&mut viewer, copy.target("evaled")).await;
+    assert_eq!(
+        evaled["origins"]["primary"],
+        json!({ "file": "src/evaled.js", "line": 1, "column": 1 }),
+        "{evaled}"
+    );
+
+    let inline = grab(&mut viewer, copy.target("inline")).await;
+    assert_eq!(
+        inline["origins"]["primary"],
+        json!({ "file": "src/inline.ts", "line": 1, "column": 1 }),
+        "{inline}"
+    );
+
+    viewer
+        .send(ClientMessage::Screenshot {
+            area: ShotArea::Visible,
+        })
+        .await;
+    let context = viewer
+        .until(|message| match message {
+            ServerMessage::Screenshot { context, .. } => Some(context.clone()),
+            _ => None,
+        })
+        .await
+        .expect("the screenshot listed no elements");
+    let button = context["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|element| element["selector"] == "#made")
+        .unwrap_or_else(|| panic!("no #made in {context}"));
+    assert_eq!(button["source"], app(11));
 }
 
 async fn title_is(browser: &Browser, tab: &str, title: &str) {

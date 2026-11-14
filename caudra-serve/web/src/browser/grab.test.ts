@@ -32,14 +32,36 @@ const PLAIN: GrabPayload = {
   html: '<button class="save">Save changes</button>',
   styles: STYLES,
   rect: { x: 16.4, y: 120.6, width: 250, height: 44 },
-  react: null
+  framework: null
 }
+const TOOLBAR = { file: "src/settings/toolbar.tsx", line: 42, column: 7 }
 const REACT: GrabPayload = {
   ...PLAIN,
-  react: {
+  framework: {
+    name: "react",
     component: "SaveButton",
-    stack: ["SaveButton", "Toolbar", "SettingsPage"],
-    source: { file: "src/settings/toolbar.tsx", line: 42, column: 7 }
+    stack: ["SaveButton", "Toolbar", "SettingsPage"]
+  },
+  origins: { primary: TOOLBAR }
+}
+const SNIPPET = {
+  file: TOOLBAR.file,
+  start: 40,
+  focus: 42,
+  lines: ["export function Toolbar() {", "  return (", '    <button class="save">', "  )", "}"]
+}
+const ORIGINS: GrabPayload = {
+  ...PLAIN,
+  origins: {
+    primary: { ...TOOLBAR, function: "Toolbar" },
+    created: [
+      { ...TOOLBAR, function: "Toolbar" },
+      { file: "src/settings/page.tsx", line: 9, column: 3, function: "SettingsPage" }
+    ],
+    listeners: [{ event: "click", at: { file: "src/settings/save.ts", line: 12, column: 5, function: "save" } }],
+    rules: [{ selector: ".save", at: { file: "src/styles.scss", line: 4, column: 1 } }],
+    document: { file: PAGE, line: 18 },
+    snippet: SNIPPET
   }
 }
 
@@ -63,11 +85,68 @@ describe("grabbed element chip", () => {
     )
   })
 
-  test("names the React component and its source when the page has them", () => {
+  test("names the component and its source when the page has them", () => {
     const context = grabContext(REACT)
     expect(context.label).toBe(`SaveButton ${SELECTOR}`)
-    expect(context.text).toContain("React: SaveButton inside Toolbar inside SettingsPage")
+    expect(context.text).toContain("Component: SaveButton inside Toolbar inside SettingsPage (React)")
     expect(context.text).toContain("Source: src/settings/toolbar.tsx:42:7")
+  })
+
+  test.each([
+    ["vue", "Vue"],
+    ["attribute", "source attribute"],
+    ["solid", "solid"]
+  ])("names the %s framework", (name, shown) => {
+    const context = grabContext({ ...PLAIN, framework: { name, stack: ["Card"], file: "src/Card.vue" } })
+    expect(context.text).toContain(`Component: Card (${shown}, src/Card.vue)`)
+  })
+
+  test("lists where the element was created, its listeners, rules and document line", () => {
+    const lines = grabContext(ORIGINS).text.split("\n")
+    expect(lines).toContain("Source: src/settings/toolbar.tsx:42:7 in Toolbar")
+    expect(lines).toContain(
+      "Created at: src/settings/toolbar.tsx:42:7 in Toolbar ← src/settings/page.tsx:9:3 in SettingsPage"
+    )
+    expect(lines).toContain("Listeners: click → src/settings/save.ts:12:5 in save")
+    expect(lines).toContain("CSS rules: .save → src/styles.scss:4:1")
+    expect(lines).toContain(`Document: ${PAGE}:18`)
+  })
+
+  test("leaves out the document line when it is the primary location", () => {
+    const document = { file: PAGE, line: 18 }
+    const context = grabContext({ ...PLAIN, origins: { primary: document, document } })
+    expect(context.text).not.toContain("Document:")
+  })
+
+  test("fences the source lines with the focus line marked", () => {
+    const lines = grabContext(ORIGINS).text.split("\n")
+    const header = lines.indexOf(`Source lines ${TOOLBAR.file}:40-44:`)
+    expect(header).toBeGreaterThan(0)
+    expect(lines.slice(header + 1, header + 8)).toEqual([
+      "```tsx",
+      "  40 | export function Toolbar() {",
+      "  41 |   return (",
+      '> 42 |     <button class="save">',
+      "  43 |   )",
+      "  44 | }",
+      "```"
+    ])
+  })
+
+  test("labels the chip with the primary file and line when no component is known", () => {
+    expect(grabContext(ORIGINS).label).toBe(`toolbar.tsx:42 ${SELECTOR}`)
+  })
+
+  test("flattens and clips page-derived snippet lines", () => {
+    const hostile = "a\u2028b\nc"
+    const context = grabContext({
+      ...PLAIN,
+      origins: { snippet: { file: "x.js", start: 1, focus: 1, lines: [hostile, "y".repeat(10_000)] } }
+    })
+    const code = context.text.split("\n").filter((line) => line.includes(" | "))
+    expect(code).toHaveLength(2)
+    expect(code[0]).toBe("> 1 | a b c")
+    expect(code[1].length).toBeLessThan(300)
   })
 
   test("keeps oversize and multi-byte fields within the chip cap", () => {
@@ -78,7 +157,14 @@ describe("grabbed element chip", () => {
       text: huge,
       html: huge,
       styles: Object.fromEntries(Array.from({ length: 40 }, (_, index) => [`--x${index}`, huge])),
-      react: { component: huge, stack: Array(8).fill(huge), source: { file: huge, line: 1 } }
+      framework: { name: huge, component: huge, stack: Array(8).fill(huge), file: huge },
+      origins: {
+        primary: { file: huge, line: 1 },
+        created: Array(8).fill({ file: huge, function: huge }),
+        listeners: Array(8).fill({ event: huge, at: { file: huge } }),
+        rules: Array(8).fill({ selector: huge, at: { file: huge } }),
+        snippet: { file: huge, start: 1, focus: 1, lines: Array(20).fill(huge) }
+      }
     })
     expect(byteLength(context.text)).toBeLessThanOrEqual(MAX_CONTEXT_BYTES)
     expect(context.label.length).toBeLessThanOrEqual(MAX_GRAB_LABEL_CHARS)

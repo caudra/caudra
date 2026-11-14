@@ -16,6 +16,7 @@ use tokio::time;
 
 use crate::BrowserError;
 use crate::cdp::Event;
+use crate::origin;
 use crate::screenshot;
 use crate::supervisor::{Hold, Supervisor};
 use crate::tabs::{Browser, ViewerSession};
@@ -852,8 +853,8 @@ impl Viewer {
     }
 }
 
-/// Reads the element the user picked in grab mode, in the page's main world, where React keeps
-/// its fiber keys.
+/// Reads the element the user picked in grab mode, in the page's main world, where frameworks
+/// keep their own keys, and then where it comes from in the page's source.
 pub(crate) async fn grab_node(session: &ViewerSession, backend_node: i64) -> ServerMessage {
     let picked = async {
         let resolved = session
@@ -877,10 +878,13 @@ pub(crate) async fn grab_node(session: &ViewerSession, backend_node: i64) -> Ser
     }
     .await;
     match picked {
-        Ok(payload) => ServerMessage::Grab {
-            payload: Some(payload),
-            error: None,
-        },
+        Ok(mut payload) => {
+            origin::describe(session.browser(), session.tab(), backend_node, &mut payload).await;
+            ServerMessage::Grab {
+                payload: Some(payload),
+                error: None,
+            }
+        }
         Err(error) => grab_error(error.to_string()),
     }
 }

@@ -2,7 +2,7 @@ import { useEffect } from "react"
 import { useShallow } from "zustand/react/shallow"
 
 import type { ListedSession } from "@/sessions/api"
-import { needsUser, organize, sessionAttention, type Attention, type Organized } from "@/sessions/organization"
+import { activity, needsUser, organize, sessionAttention, shownOrder, type Activity, type Attention, type Organized } from "@/sessions/organization"
 import { useApp } from "@/store"
 
 export const NOT_LISTED: ListedSession[] = []
@@ -49,4 +49,11 @@ export function useOrganized(): Organized {
   const organized = organize(listed, pill)
   for (const row of outside) (needsUser(pill(row.id)) ? organized.needs : organized.working).push(row)
   return organized
+}
+
+/** What the sessions the sidebar lists do together, but the open one,
+ * whose chat shows what it does. */
+export function useActivityBesidesOpen(): Activity {
+  const ids = shownOrder(useOrganized()).map((row) => row.id)
+  return useApp(useShallow((state) => activity(state, ids.filter((id) => id !== state.activeSessionId))))
 }
