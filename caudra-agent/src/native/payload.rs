@@ -570,6 +570,8 @@ wire_struct!(WireSessionSelection from SessionSelection {
     model: String,
     thinking: Option<String>,
     fast: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    in_force: Option<WireSelectedMode>,
 });
 
 wire_struct!(WireSessionGoal from SessionGoal {

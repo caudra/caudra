@@ -97,8 +97,8 @@ use crate::session::{ArmedRun, ClientAutomations, EnvelopeSender, PlanEntry, Pre
 use crate::session::{
     Compaction, HeldAutomationEvents, LiveSettings, PrefixPublisher, RunCancels, SaveResponder,
     Selection, SessionAutomations, SessionEvents, SessionGoal, SessionReadResources,
-    SessionResourceSlot, SessionRuntimes, SessionSidecars, SessionSnapshot, SessionState,
-    SessionStateChange, SidecarDeps, WorkStart, WorkflowStart, compact_between_runs,
+    SessionResourceSlot, SessionRuntimes, SessionSelection, SessionSidecars, SessionSnapshot,
+    SessionState, SessionStateChange, SidecarDeps, WorkStart, WorkflowStart, compact_between_runs,
 };
 use crate::tools::native::plan::PlanTarget;
 use crate::tools::{FileReadTracker, PathLocks, ToolAudience, ToolFilter};
@@ -517,7 +517,10 @@ pub(super) async fn spawn_prepared_session(
         cwd: Some(params.initial_wd.clone()),
         state: Box::new(SessionState {
             title: Some(store.session.title.clone()).filter(|title| !title.is_empty()),
-            selection: choices.selection(None),
+            selection: SessionSelection {
+                in_force: mode_route.pending_in_force(&in_force),
+                ..choices.selection(None)
+            },
             permission_mode: Some(permissions.mode()),
             goal: goal.snapshot().as_ref().map(SessionGoal::from),
             autopilot: autopilot.as_ref().and_then(AutopilotHandle::engagement),
@@ -993,6 +996,7 @@ pub(super) async fn spawn_prepared_session(
             events: host_events.clone(),
             choices: choices.clone(),
             route: Arc::clone(&mode_route),
+            in_force: assembler.shared_mode(),
         };
         let cancels = Arc::clone(&cancels);
         let subagent_cancels = Arc::clone(&subagent_cancels);
@@ -1816,6 +1820,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         {
             return;
         }
+        let before = self.selection_news.selection();
         if let Err(error) = route
             .adopt(
                 &self.permissions,
@@ -1827,6 +1832,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         {
             warn!(%error, "mode change could not be adopted");
         }
+        self.selection_news.announce_change(&before);
         if route.policy == AdoptionPolicy::Immediate {
             save_mode_in_force(&self.store, &self.host_events).await;
         }
@@ -1854,6 +1860,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             warn!(%error, "the move into plan did not stop the session's work");
         }
         let in_force = self.assembler.shared_mode();
+        let before = self.selection_news.selection();
         self.mode_route.put_in_force(
             self.mode_route.adoption().take(),
             &self.permissions,
@@ -1861,6 +1868,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             &in_force,
         );
         in_force.store(Arc::new(stamp.clone()));
+        self.selection_news.announce_change(&before);
         save_mode_in_force(&self.store, &self.host_events).await;
         Ok(())
     }
@@ -4183,7 +4191,9 @@ mod tests {
     use crate::session::session_queue::drafted_input;
     use crate::session::transition::{BoundarySwap, SwapRuntimes};
     use crate::session::turn::PromptSlotSource;
-    use crate::session::{ClientAutomations, NativeSubscription, PlanEntry, SessionEvent};
+    use crate::session::{
+        ClientAutomations, NativeSubscription, PlanEntry, SelectedMode, SessionEvent,
+    };
     use crate::session_fork::{BeforePrompt, last_prompt};
     #[cfg(unix)]
     use crate::tools::WORKFLOW_TOOL_NAME;
@@ -6447,7 +6457,8 @@ mod tests {
     }
 
     /// The provider answers nothing until the recovered task was seen waiting, so it is still
-    /// running then; with nothing recovered, plan is adopted before any answer. A front end
+    /// running then, and the session shows build in force from its first snapshot until plan is
+    /// adopted; with nothing recovered, plan is adopted before any answer. A front end
     /// that selects its own mode, as the SDK does, selects plan as it starts.
     #[test_case(true, false; "once_its_recovered_tasks_finish")]
     #[test_case(false, false; "at_once_with_nothing_recovered")]
@@ -6483,16 +6494,18 @@ mod tests {
                         .await
                         .unwrap();
                     let held = !handle.shares().execution_mode.load().is_planning();
+                    let shown = handle.events.snapshot().state.selection.in_force;
                     *session.provider.responses.lock().unwrap() = None;
                     answers.send(text_answer()).unwrap();
                     let modes: Vec<_> = restarts.into_iter().map(|restart| restart.mode).collect();
-                    Some((held, modes))
+                    Some((held, shown, modes))
                 }
                 false => None,
             };
             within(PENDING_PLAN_LOST, until_planning(&handle)).await;
             within(PENDING_PLAN_LOST, loop_rested(&handle)).await;
             let in_force = handle.shares().execution_mode.load_full();
+            let shown = handle.events.snapshot().state.selection.in_force;
             let errors = errors(&handle);
             let meta = StoredSession::load(session_id(), &session.state_dir)
                 .unwrap()
@@ -6501,12 +6514,12 @@ mod tests {
 
             assert_eq!(
                 recovering,
-                recovered.then(|| (true, vec![AgentMode::Build])),
+                recovered.then(|| (true, Some(SelectedMode::Build), vec![AgentMode::Build])),
                 "{PENDING_PLAN_LOST}"
             );
             assert_eq!(
-                (&*in_force, meta.execution_mode, errors),
-                (&plan, Some(StoredMode::Plan), Vec::new()),
+                (&*in_force, shown, meta.execution_mode, errors),
+                (&plan, None, Some(StoredMode::Plan), Vec::new()),
                 "{PENDING_PLAN_LOST}"
             );
         });

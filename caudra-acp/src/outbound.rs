@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol_schema::v1::{
-    AgentNotification, AgentRequest, AgentResponse, CancelRequestNotification, Error as AcpError,
-    JsonRpcMessage, Meta, Notification, Request, RequestId, Response, SessionId, SessionInfoUpdate,
-    SessionNotification, SessionUpdate, StopReason,
+    AgentNotification, AgentRequest, AgentResponse, CancelRequestNotification, CurrentModeUpdate,
+    Error as AcpError, JsonRpcMessage, Meta, Notification, Request, RequestId, Response, SessionId,
+    SessionInfoUpdate, SessionNotification, SessionUpdate, StopReason,
 };
 use caudra_agent::headless::SavedRun;
 use caudra_agent::session::SessionSnapshot;
@@ -167,6 +167,9 @@ pub(crate) struct AskCaps {
     pub(crate) form: bool,
     pub(crate) url: bool,
     pub(crate) questions_as_permission: bool,
+    /// Whether the connection makes the Plan choice, and so hears which mode stays in force
+    /// while a move into Plan waits.
+    pub(crate) plan_choice: bool,
 }
 
 impl AskCaps {
@@ -830,6 +833,7 @@ impl Outbound {
             form: true,
             url: true,
             questions_as_permission: true,
+            plan_choice: false,
         });
         (outbound, frames.queue)
     }
@@ -1317,6 +1321,29 @@ impl Outbound {
 
     pub(crate) fn session_update(&self, sid: &SessionId, update: SessionUpdate) {
         self.run_update(sid, None, update, None, None);
+    }
+
+    /// Tells the connections that make the Plan choice that the session runs in the mode `mode`
+    /// names, with `in_force` as its meta. When `everyone`, every other connection hears the
+    /// mode alone.
+    pub(crate) fn mode_update(
+        &self,
+        sid: &SessionId,
+        mode: &'static str,
+        in_force: Option<Meta>,
+        everyone: bool,
+    ) {
+        let update = |meta: Option<Meta>| {
+            SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new(mode).meta(meta))
+        };
+        if everyone {
+            self.send_of_run(sid, None, update(None), None, None, |_, member| {
+                !member.asks.plan_choice
+            });
+        }
+        self.send_of_run(sid, None, update(in_force), None, None, |_, member| {
+            member.asks.plan_choice
+        });
     }
 
     /// Sends `update` to every connection but `except`. Output of session
@@ -2218,6 +2245,7 @@ mod tests {
         form: true,
         url: false,
         questions_as_permission: false,
+        plan_choice: false,
     };
 
     /// A queue change meant for structured clients reaches no plain one, each revision

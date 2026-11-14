@@ -2783,6 +2783,13 @@ impl InteractiveModeRoute {
                 .is_some_and(|adoption| !adoption.applied_planning)
     }
 
+    /// The mode `in_force` while plan is selected and not yet in force, in a session that adopts
+    /// at once: a move into plan waits, or its adoption failed.
+    fn pending_in_force(&self, in_force: &AgentMode) -> Option<SelectedMode> {
+        (self.policy == AdoptionPolicy::Immediate && self.planning() && !in_force.is_planning())
+            .then(|| SelectedMode::from(in_force))
+    }
+
     /// Adopts a pending mode change between runs, with both locks held. Only a move into plan
     /// calls off the work build mode admitted, as `work` says; then the new mode is in force,
     /// as [`Self::put_in_force`] puts it.
@@ -2840,7 +2847,6 @@ struct ModeSelector {
     background: Option<BackgroundTasks>,
     subagents: Arc<CancelMap<String>>,
     queue: SessionQueue,
-    in_force: Arc<ArcSwap<AgentMode>>,
     latch: Arc<StopLatch>,
     store: Weak<Mutex<Option<SessionStore>>>,
     mailbox: Option<SessionMailbox>,
@@ -2859,23 +2865,31 @@ impl ModeSelector {
         let admission = route.admission.lock().await;
         let kept = self.kept();
         let before = self.news.selection();
-        if route.select(mode, permission_mode, &self.in_force.load()) {
+        if route.select(mode, permission_mode, &self.news.in_force.load()) {
             self.cancels.bump_epoch();
         }
-        self.news.announce_change(&before);
         let adopted = if self.adoption_waits() {
+            self.news.announce_change(&before);
             drop(admission);
             Ok(())
         } else {
+            // Adopted at once, so no controller hears of a mode in force it is about to leave
+            // unless the adoption fails.
+            let announced = SessionSelection {
+                in_force: None,
+                ..self.news.selection()
+            };
+            self.news.announce(&before, announced.clone());
             let turn = route.turn.lock().await;
             let adopted = route
                 .adopt(
                     &self.permissions,
                     &self.work,
                     &self.news.events,
-                    &self.in_force,
+                    &self.news.in_force,
                 )
                 .await;
+            self.news.announce_change(&announced);
             drop((turn, admission));
             adopted
         };
@@ -2909,7 +2923,7 @@ impl ModeSelector {
     /// What a save keeps of the session's modes: the selection, else the mode in force, the
     /// mode in force, and the permission mode.
     fn kept(&self) -> (Arc<AgentMode>, Arc<AgentMode>, Option<PermissionMode>) {
-        let in_force = self.in_force.load_full();
+        let in_force = self.news.in_force.load_full();
         let selected = self
             .news
             .route
@@ -3347,6 +3361,7 @@ impl SessionChoices {
             model: selected.model.spec(),
             thinking: selected.reasoning.thinking.label_for(&selected.model),
             fast: selected.reasoning.fast,
+            in_force: None,
         }
     }
 }
@@ -3358,15 +3373,22 @@ struct SelectionNews {
     events: flume::WeakSender<Envelope>,
     choices: SessionChoices,
     route: Arc<InteractiveModeRoute>,
+    in_force: Arc<ArcSwap<AgentMode>>,
 }
 
 impl SelectionNews {
     fn selection(&self) -> SessionSelection {
-        self.choices.selection(self.route.mode.load().as_deref())
+        SessionSelection {
+            in_force: self.route.pending_in_force(&self.in_force.load()),
+            ..self.choices.selection(self.route.mode.load().as_deref())
+        }
     }
 
     fn announce_change(&self, before: &SessionSelection) {
-        let after = self.selection();
+        self.announce(before, self.selection());
+    }
+
+    fn announce(&self, before: &SessionSelection, after: SessionSelection) {
         if after != *before {
             announce_host(&self.events, SessionStateChange::Selection(after));
         }

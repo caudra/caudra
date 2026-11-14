@@ -1474,6 +1474,7 @@ impl InteractiveHandle {
             events: self.host_events.clone(),
             choices: self.choices.clone(),
             route: Arc::clone(&self.mode_route),
+            in_force: Arc::clone(&self.shares.execution_mode),
         }
     }
 
@@ -1721,7 +1722,6 @@ impl InteractiveHandle {
             background: self.live_background(),
             subagents: Arc::clone(&self.subagent_cancels),
             queue: self.queue.clone(),
-            in_force: Arc::clone(&self.shares.execution_mode),
             latch: Arc::clone(&self.work_stop.latch),
             store: self.store.clone(),
             mailbox: self.shares.mailbox.clone(),
@@ -4952,6 +4952,85 @@ mod tests {
                 "{REPORT_LEFT_BUILD}"
             );
             assert_eq!(applied, PermissionMode::Ask, "{REPORT_LEFT_BUILD}");
+        });
+    }
+
+    const IN_FORCE_UNTOLD: &str = "a waiting switch into plan tells every controller the mode \
+                                   still in force until plan is adopted";
+
+    /// What ends a switch into plan that the session's work holds.
+    enum Wait {
+        Idle,
+        WorkFinishes,
+        PlanPrompt,
+        SwitchBack,
+    }
+
+    /// An idle switch puts plan in force at once, so its selection names no mode in force. A
+    /// held one names build until plan is adopted as the work finishes, until a plan prompt's
+    /// start stops the work that a failed stop left, or until a switch back to build.
+    #[test_case(Wait::Idle, None; "idle")]
+    #[test_case(Wait::WorkFinishes, Some(true); "until_its_work_finishes")]
+    #[test_case(Wait::PlanPrompt, Some(true); "until_a_plan_prompt_stops_the_work")]
+    #[test_case(Wait::SwitchBack, Some(false); "until_a_switch_back_to_build")]
+    fn a_selection_of_plan_names_the_mode_in_force_until_plan_is_adopted(
+        wait: Wait,
+        cleared_planning: Option<bool>,
+    ) {
+        const CHILD: &str = "in-force-child";
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn_session(false, None, true).await;
+            let events = handle.events.subscribe();
+            let child = match &handle.background {
+                Some(tasks) if matches!(wait, Wait::WorkFinishes | Wait::SwitchBack) => {
+                    Some(background_child(tasks, CHILD).await.0)
+                }
+                _ => None,
+            };
+            if matches!(wait, Wait::PlanPrompt) {
+                handle.work_stop.latch.settle_for_test(false);
+            }
+            handle
+                .set_mode(
+                    AgentMode::Plan(session.project.join(PLAN_FILE_NAME)),
+                    PermissionMode::Ask,
+                )
+                .await
+                .unwrap();
+            let told = within(IN_FORCE_UNTOLD, next_selection(&events))
+                .await
+                .in_force;
+            match wait {
+                Wait::Idle => {}
+                Wait::WorkFinishes => child.unwrap().send(text_answer()).unwrap(),
+                Wait::PlanPrompt => {
+                    handle.queue.prompt(prompt(PROMPT)).unwrap();
+                }
+                Wait::SwitchBack => handle
+                    .set_mode(AgentMode::Build, PermissionMode::Ask)
+                    .await
+                    .unwrap(),
+            }
+            let cleared = match wait {
+                Wait::Idle => None,
+                _ => Some(within(IN_FORCE_UNTOLD, next_selection(&events)).await),
+            };
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                told,
+                cleared_planning.map(|_| SelectedMode::Build),
+                "{IN_FORCE_UNTOLD}"
+            );
+            assert_eq!(
+                cleared.map(|cleared| (
+                    cleared.in_force,
+                    cleared.mode.map(|mode| AgentMode::from(mode).is_planning())
+                )),
+                cleared_planning.map(|planning| (None, Some(planning))),
+                "{IN_FORCE_UNTOLD}"
+            );
         });
     }
 

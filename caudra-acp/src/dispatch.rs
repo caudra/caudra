@@ -58,8 +58,8 @@ use crate::prompt_queue::{
     QUEUE_PLACE, QUEUE_REMOVE, QUEUE_SEND, queue_listing,
 };
 use crate::restore::replay_stored;
-use crate::server::{Incoming, Queued, Server, SessionSlot};
-use crate::session::SessionState;
+use crate::server::{Connection, Incoming, Queued, Server, SessionSlot};
+use crate::session::{SessionState, in_force_meta};
 use crate::tabs::{TAB_SESSION, withdraw_client};
 use crate::translate::META_NAMESPACE;
 use crate::{btw, changes, compose, controls, locked, mcp_resources, rename, rewind, tasks};
@@ -543,6 +543,7 @@ impl Server {
                 let Some(connection) = self.connections.get(&caller.connection) else {
                     return;
                 };
+                let plan_choice = connection.makes_plan_choice();
                 let connection = &connection.outbound;
                 let result = match how {
                     _ if connection.behind_on_replays() => Err(still_replaying()),
@@ -551,7 +552,11 @@ impl Server {
                     }
                     Reopen::Resume => state.outbound.join_served(connection).map(|unsent| {
                         cancel_unsent(state, &unsent);
-                        resume_for(leaves_notice)(state, self.model_specs.get())
+                        let mut response = resume_for(leaves_notice)(state, self.model_specs.get());
+                        if plan_choice {
+                            hand_over_in_force(state, &mut response);
+                        }
+                        response
                     }),
                 };
                 let reopened = result.is_ok();
@@ -697,6 +702,7 @@ impl Server {
         let Some(mut replaying) = current.replaying.take() else {
             return;
         };
+        let plan_choice = current.makes_plan_choice();
         let queued = mem::take(&mut replaying.queued);
         drop(reserved);
         let result = match self.sessions.get_mut(&session) {
@@ -707,6 +713,9 @@ impl Server {
                     let unsent = reading.attach(&connection, &session, updates, through)?;
                     cancel_unsent(state, &unsent);
                     let mut response = load_response(state, self.model_specs.get());
+                    if plan_choice {
+                        hand_over_in_force(state, &mut response);
+                    }
                     if let Some(queue) = queue
                         && let AgentResponse::LoadSessionResponse(loaded) = &mut response
                     {
@@ -1039,8 +1048,7 @@ impl Server {
         let asks_plan_choice = self
             .connections
             .get(&caller.connection)
-            .and_then(|connection| connection.client.as_ref())
-            .is_some_and(|client| client.plan_choice);
+            .is_some_and(Connection::makes_plan_choice);
         let prompted = parse_params::<PromptRequest>(&raw)
             .and_then(|request| state.prompt(caller.clone(), &request, asks_plan_choice));
         if let Err(error) = prompted {
@@ -1535,6 +1543,19 @@ fn session_setting(
     })
 }
 
+/// Names, in the modes `response` hands a client that makes the Plan choice, the mode that
+/// stays in force where it is not the current one.
+pub(crate) fn hand_over_in_force(state: &SessionState, response: &mut AgentResponse) {
+    let modes = match response {
+        AgentResponse::LoadSessionResponse(loaded) => loaded.modes.as_mut(),
+        AgentResponse::ResumeSessionResponse(resumed) => resumed.modes.as_mut(),
+        _ => None,
+    };
+    if let Some(modes) = modes {
+        modes.meta = in_force_meta(state.shown_in_force());
+    }
+}
+
 fn value_id(value: &SessionConfigOptionValue) -> Result<&str, AcpError> {
     value
         .as_value_id()
@@ -1606,7 +1627,7 @@ mod tests {
     use crate::policy::{ABOVE_CAP, NEW_SESSIONS_OFF, OUTSIDE_ROOTS, RemotePolicy};
     use crate::prompt_queue::QUEUE_CHANGED;
     use crate::server::Hosting;
-    use crate::session::{EventPump, LINK_OUTSIDE_TREE};
+    use crate::session::{EventPump, LINK_OUTSIDE_TREE, META_IN_FORCE};
     use crate::test_support::{
         ANSWERED_ID, AVAILABLE_COMMANDS_UPDATE, AgentQueue, CANCELLED, CAUDRA_REQUEST_ID,
         CountingGuard, FAST_SPEC, FRAME_TIMEOUT, GUARD_REFUSED, HeldStarts, LEVELS, LOGIN_MISSING,
@@ -4825,6 +4846,9 @@ mod tests {
     const CONFIG_OPTION_UPDATE: &str = "config_option_update";
     const CURRENT_MODE_UPDATE: &str = "current_mode_update";
     const MODE_TOLD_ONCE: &str = "a tab's clients hear each mode it switches to once";
+    const IN_FORCE_TOLD: &str = "a client that makes the Plan choice hears the mode in force \
+                                 until Plan is adopted";
+    const PLAIN_MODE_UPDATE: &str = "a plain client hears the mode alone, as before";
     const EFFORT_HIGH: &str = "high";
     const YOLO: &str = "yolo";
 
@@ -4976,6 +5000,106 @@ mod tests {
             .map(|message| message["params"]["update"]["currentModeId"].clone())
             .collect();
         assert_eq!(told, [methods::MODE_PLAN], "{MODE_TOLD_ONCE}");
+    }
+
+    /// Connects a client that makes the Plan choice, attached to no session.
+    fn plan_choice_connection(test: &mut TestServer) -> (ConnectionId, Receiver<Frame>) {
+        let (id, frames) = test.connect();
+        let client = ClientProfile {
+            plan_choice: true,
+            ..ClientProfile::default()
+        };
+        test.server.reach(id).unwrap().renders(&client.ask_caps());
+        test.server.connections.get_mut(&id).unwrap().client = Some(client);
+        (id, frames)
+    }
+
+    fn mode_updates(frames: &Receiver<Frame>) -> Vec<Value> {
+        frames
+            .drain()
+            .map(|frame| frame.message())
+            .filter(|message| session_update_kind(message) == CURRENT_MODE_UPDATE)
+            .map(|mut message| message["params"]["update"].take())
+            .collect()
+    }
+
+    /// A Plan pick that waits for the session's work, whether the runtime reports the mode
+    /// still in force before the pick is answered or after. A client that joins meanwhile is
+    /// handed it in its modes and hears it cleared with the rest.
+    #[test_case(true, &[Some(methods::MODE_BUILD), None] ; "runtime_first")]
+    #[test_case(false, &[None, Some(methods::MODE_BUILD), None] ; "answer_first")]
+    fn a_plan_choice_client_hears_the_mode_in_force_until_plan_is_adopted(
+        runtime_first: bool,
+        told: &[Option<&str>],
+    ) {
+        let (mut test, _models) = reasoning_session();
+        let sid = test.sid.clone();
+        let (chooser, chooser_frames) = plan_choice_connection(&mut test);
+        let joined = test.server.reach(chooser).unwrap().clone();
+        test.session().outbound.join(&joined);
+        let reported = |in_force| Incoming::ModeInForce {
+            session: sid.clone(),
+            selected: methods::MODE_PLAN,
+            in_force,
+        };
+
+        test.server.handle_message(request(
+            PROMPT_ID,
+            SESSION_SET_MODE,
+            json!({"sessionId": sid, "modeId": methods::MODE_PLAN}),
+        ));
+        if runtime_first {
+            assert!(
+                test.server
+                    .handle_incoming(reported(Some(methods::MODE_BUILD)))
+                    .is_continue()
+            );
+        }
+        test.settle_next();
+        if !runtime_first {
+            assert!(
+                test.server
+                    .handle_incoming(reported(Some(methods::MODE_BUILD)))
+                    .is_continue()
+            );
+        }
+        let (late, late_frames) = plan_choice_connection(&mut test);
+        Server::handle_message(
+            &mut test.server,
+            late,
+            request(
+                SECOND_PROMPT_ID,
+                SESSION_RESUME,
+                json!({"sessionId": sid, "cwd": project_dir()}),
+            ),
+        );
+        let resumed = late_frames.try_recv().unwrap().message();
+        assert!(test.server.handle_incoming(reported(None)).is_continue());
+
+        let in_force = |frames: &Receiver<Frame>| -> Vec<Value> {
+            mode_updates(frames)
+                .iter()
+                .map(|update| update["_meta"][META_NAMESPACE][META_IN_FORCE].clone())
+                .collect()
+        };
+        assert_eq!(
+            mode_updates(&test.frames),
+            [json!({"sessionUpdate": CURRENT_MODE_UPDATE, "currentModeId": methods::MODE_PLAN})],
+            "{PLAIN_MODE_UPDATE}"
+        );
+        assert_eq!(
+            in_force(&chooser_frames),
+            told.iter().map(|mode| json!(mode)).collect::<Vec<_>>(),
+            "{IN_FORCE_TOLD}"
+        );
+        assert_eq!(
+            (
+                &resumed["result"]["modes"]["_meta"][META_NAMESPACE][META_IN_FORCE],
+                in_force(&late_frames),
+            ),
+            (&json!(methods::MODE_BUILD), vec![Value::Null]),
+            "{IN_FORCE_TOLD}"
+        );
     }
 
     #[test]

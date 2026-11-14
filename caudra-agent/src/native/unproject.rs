@@ -314,6 +314,7 @@ mod tests {
                 model: TEXT.to_owned(),
                 thinking: Some(TEXT.to_owned()),
                 fast: true,
+                in_force: Some(WireSelectedMode::Build),
             }),
             WireSessionStateChange::PermissionMode {
                 mode: PermissionMode::Yolo,

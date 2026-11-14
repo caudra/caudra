@@ -114,6 +114,10 @@ pub struct SessionSelection {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
     pub fast: bool,
+    /// The mode runs keep starting in while a move into plan waits for the session's work to
+    /// finish, `None` once `mode` is in force.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_force: Option<SelectedMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

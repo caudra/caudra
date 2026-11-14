@@ -788,6 +788,8 @@ impl TestServer {
             stop_fence: None,
             current_mode: LiveMode::default(),
             told_mode: MODE_BUILD,
+            in_force: None,
+            told_in_force: None,
             plan: None,
             model: Model::from_spec(SELECTED_SPEC).unwrap(),
             thinking: ThinkingConfig::Off,

@@ -51,7 +51,7 @@ use crate::claims::{
     Activity, Agreement, ClaimedRoot, ClaimedRoots, Claims, IdleClose, Left, SESSION_CLOSED_METHOD,
     Vacated, WorktreeClaim, asked_activity,
 };
-use crate::dispatch::{Replayed, Replaying, SettingsSelected};
+use crate::dispatch::{Replayed, Replaying, SettingsSelected, hand_over_in_force};
 use crate::errors::{
     LINE_TOO_LONG, SESSION_ENDED, SHUTTING_DOWN, internal, invalid_request, not_served,
     request_cancelled, source_settling, still_stopping,
@@ -110,6 +110,13 @@ pub(crate) enum Incoming {
     TabModeSelected {
         session: SessionId,
         mode: &'static str,
+    },
+    /// The runtime of the session reported the ACP mode `in_force` names, if any, stays in
+    /// force while the one `selected` names waits.
+    ModeInForce {
+        session: SessionId,
+        selected: &'static str,
+        in_force: Option<&'static str>,
     },
     /// A link's controller hid the session from the host's clients while `private`, else
     /// showed it again.
@@ -314,6 +321,14 @@ pub(crate) struct Connection {
     /// What a hub's connection may do; `None` holds it to nothing more.
     pub(crate) policy: Option<Arc<ConnectionPolicy>>,
     pub(crate) policy_source: Option<PolicySource>,
+}
+
+impl Connection {
+    pub(crate) fn makes_plan_choice(&self) -> bool {
+        self.client
+            .as_ref()
+            .is_some_and(|client| client.plan_choice)
+    }
 }
 
 pub(crate) struct Io {
@@ -1205,6 +1220,15 @@ impl Server {
                 mode,
             } => self.follow_tab_mode(&session, &outbound, mode),
             Incoming::TabModeSelected { session, mode } => self.tell_tab_mode(&session, mode),
+            Incoming::ModeInForce {
+                session,
+                selected,
+                in_force,
+            } => {
+                if let Some(SessionSlot::Active(state)) = self.sessions.get_mut(&session) {
+                    state.follow_in_force(selected, in_force);
+                }
+            }
             Incoming::Unpublish { session, outbound } => self.unpublish(&session, &outbound),
             Incoming::Privacy {
                 session,
@@ -1669,12 +1693,19 @@ impl Server {
         };
         let Started {
             mut state,
-            response,
+            mut response,
             initial_cost,
             info,
             updates,
         } = started;
         if native.is_none() {
+            if self
+                .connections
+                .get(&caller.connection)
+                .is_some_and(Connection::makes_plan_choice)
+            {
+                hand_over_in_force(&state, &mut response);
+            }
             // Its own write, so the client reads it ahead of anything the session sends.
             state.outbound.respond_flushed(caller.request, Ok(response));
         }

@@ -20,8 +20,8 @@ use caudra_agent::session::control::{
 };
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::{
-    HeldAutomationEvents, NativeSubscription, RunCancels, SessionEvents, SessionResourceSlot,
-    SessionRuntimes, SharedBtwPrompt, ToolsPreviewSource,
+    HeldAutomationEvents, NativeSubscription, RunCancels, SelectedMode, SessionEvents,
+    SessionResourceSlot, SessionRuntimes, SharedBtwPrompt, ToolsPreviewSource,
 };
 use caudra_agent::session_fork::BeforePrompt;
 use caudra_agent::tools::ToolRegistry;
@@ -401,6 +401,18 @@ impl Owner {
             }
             None => self.handle.events.subscribe(),
         }
+    }
+
+    /// The mode in force while a move into plan waited as the session started, which its pump
+    /// follows from there.
+    pub(crate) fn first_in_force(&self) -> Option<&SelectedMode> {
+        self.first_events
+            .as_ref()?
+            .snapshot
+            .state
+            .selection
+            .in_force
+            .as_ref()
     }
 
     /// Attaches a native client to the session, whose pump has not started yet, so the client
