@@ -298,6 +298,30 @@ fn titled(control: &dyn SessionControl, events: &SessionEvents) -> String {
     answered
 }
 
+/// Stops the session's work, and waits until the stop holds its wakes. The stop lands after
+/// its answer, and a second stop finds them held already.
+fn stopped(control: &dyn SessionControl, events: &SessionEvents) -> String {
+    let heard = events.subscribe_envelopes();
+    let answered = answer(control, |reply| SessionCommand::CancelRun {
+        target: CancelTarget::Current,
+        reply,
+    });
+    if !events.snapshot().state.wakes.suppressed() {
+        within(async {
+            while !matches!(
+                heard
+                    .recv_sequenced_async()
+                    .await
+                    .expect(NO_EVENT)
+                    .envelope
+                    .event,
+                AgentEvent::SessionState(ref change) if matches!(**change, SessionStateChange::Wakes(_))
+            ) {}
+        });
+    }
+    answered
+}
+
 /// A run of a background task the session never started.
 /// What `control` reads for `query`, as the wire shows the answer. Its revision orders the
 /// host's reads, which a second read may have moved on.
@@ -545,7 +569,7 @@ fn a_remote_tab_whose_channel_dropped_closes_asks_nothing_more_and_is_never_serv
 #[test_case(|control, _| answer(control, |reply| SessionCommand::Aside(AsideRequest::Stop { run_id: NO_RUN, reply })) ; "aside")]
 #[test_case(|control, _| answer(control, |reply| SessionCommand::Goal(GoalRequest::Clear { reply })) ; "goal")]
 #[test_case(|control, _| answer(control, |reply| SessionCommand::Autopilot { request: AutopilotRequest::Stop { by: AutopilotStopper::Command }, reply }) ; "autopilot")]
-#[test_case(|control, _| answer(control, |reply| SessionCommand::CancelRun { target: CancelTarget::Current, reply }) ; "cancel")]
+#[test_case(stopped ; "cancel")]
 #[test_case(|control, _| answer(control, |reply| SessionCommand::Run { command: AgentCommand::Cancel { run_id: NO_RUN }, reply }) ; "run_cancel")]
 #[test_case(|control, _| answer(control, |reply| SessionCommand::Conversation { task_id: None, command: LiveCommand::RetryNow, reply }) ; "conversation")]
 #[test_case(|control, _| answer(control, |reply| SessionCommand::SwitchConversation { task_id: None, model: None, thinking: Some(ThinkingConfig::Off.to_string()), reply }) ; "switch_conversation")]

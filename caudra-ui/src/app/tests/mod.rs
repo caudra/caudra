@@ -143,6 +143,7 @@ use caudra_agent::session::control::{
     SessionRequest, TaskSwitched, TransitionReceipt,
 };
 
+use caudra_agent::session::scheduler::WakeSuppression;
 use caudra_agent::session::{SessionGoal, SessionSnapshot, SessionStateChange};
 
 use caudra_agent::tools::native::plan::{self, PlanTarget, PlanWriteResult};
@@ -2004,6 +2005,15 @@ fn goal_announced(condition: Option<&str>) -> Msg {
         condition: condition.into(),
     });
     agent_msg_with_run_id(SessionStateChange::Goal { goal }.into(), HOST_EVENT_RUN_ID)
+}
+
+/// The wakes the session's runtime publishes: held for `reason`, or let go.
+fn wakes_published(reason: Option<&str>) -> Msg {
+    let mut wakes = WakeSuppression::default();
+    if let Some(reason) = reason {
+        wakes.suppress(reason);
+    }
+    agent_msg_with_run_id(SessionStateChange::Wakes(wakes).into(), HOST_EVENT_RUN_ID)
 }
 
 fn kickoff_notices(app: &App) -> usize {

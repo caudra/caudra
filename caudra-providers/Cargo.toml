@@ -46,3 +46,12 @@ zstd = { workspace = true }
 test-case = { workspace = true }
 tempfile = { workspace = true }
 toml = { workspace = true }
+
+# The workspace lints, except `unsafe_code`, which they forbid and this crate needs.
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[lints.cargo]
+unused_dependencies = "allow"

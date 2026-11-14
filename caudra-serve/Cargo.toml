@@ -68,3 +68,12 @@ test-case = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = { workspace = true, features = ["connect"] }
 tracing-subscriber = { workspace = true }
+
+# The workspace lints, except `unsafe_code`, which they forbid and this crate needs.
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[lints.cargo]
+unused_dependencies = "allow"

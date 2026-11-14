@@ -72,7 +72,7 @@ use caudra_agent::session::persist::{
     SessionWriter, Spend, WarmingWrite, file_tool_call, tool_calls,
 };
 use caudra_agent::session::query::{SessionQuery, ToolsPreviewSelection};
-use caudra_agent::session::scheduler;
+use caudra_agent::session::scheduler::{self, WakeSuppression};
 use caudra_agent::session::{SessionSelection, SessionStateChange};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -776,9 +776,13 @@ pub struct App {
     task_controls: tasks::TaskControls,
     task_history: task_history::TaskHistory,
     pub(crate) background_delivery: background_delivery::BackgroundDelivery,
+    /// Automatic wakes this tab holds for what only it knows, as a stop it asked for.
     pub(crate) automatic_wakes_suppressed: bool,
     /// The site that suppressed automatic wakes, kept with the session.
     pub(crate) wakes_suppressed_reason: Option<String>,
+    /// The automatic wakes the session's runtime holds, as it last published them. The tab
+    /// shows and saves them but never tells the runtime of them again.
+    pub(crate) runtime_wakes: WakeSuppression,
     pub(crate) queue: MessageQueue,
     queue_editor: Option<queue::QueueEditor>,
     task_queue_selection: Option<(String, QueueItemId)>,
@@ -1196,8 +1200,9 @@ impl App {
             commit_mouse_down: None,
             key_focus: KeyFocus::Composer,
             status: Status::Idle,
-            automatic_wakes_suppressed: tasks::restored_wake_suppression(&state.session.meta).0,
-            wakes_suppressed_reason: tasks::restored_wake_suppression(&state.session.meta).1,
+            automatic_wakes_suppressed: false,
+            wakes_suppressed_reason: None,
+            runtime_wakes: WakeSuppression::restored(&state.session.meta),
             state,
             exit_request: ExitRequest::None,
             exit_on_done: false,
@@ -5507,6 +5512,7 @@ impl App {
                     self.show_goal_set(goal.condition.clone());
                 }
                 SessionStateChange::Goal { goal: None } => self.show_goal_cleared(),
+                SessionStateChange::Wakes(wakes) => self.runtime_wakes.clone_from(wakes),
                 _ => {}
             },
             AgentEvent::QueueItemRemoved { id, .. } => self.finish_queue_removal(*id),
@@ -5980,12 +5986,6 @@ impl App {
             }
         }
 
-        if envelope.subagent.is_none()
-            && let Some(site) = scheduler::suppression_after(&envelope.event)
-            && !self.shutting_down()
-        {
-            self.suppress_background_wakes(site);
-        }
         if envelope.subagent.is_none() && envelope.task.is_none() {
             self.observe_halted_claim(&envelope.event);
         }
@@ -6566,7 +6566,6 @@ impl App {
                     self.status = Status::error(message.clone());
                     self.status_bar.clear_flash();
                     self.escalate_questions();
-                    self.automatic_wakes_suppressed = true;
                     self.terminalize_turn(&message);
                     self.retain_session_task_routes();
                     self.recoverable_queue = self.queue.pending_prompts();

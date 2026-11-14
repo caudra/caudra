@@ -498,7 +498,7 @@ impl Provider for ScriptedProvider {
     }
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<caudra_providers::ModelInfo>, AgentError>> {
-        Box::pin(async { unimplemented!() })
+        Box::pin(async { unreachable!() })
     }
 }
 

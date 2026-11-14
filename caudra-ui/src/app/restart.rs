@@ -54,16 +54,12 @@ impl App {
             .detach();
         }
         self.interrupted = None;
-        if !work.recovered.is_empty()
-            && self.automatic_wakes_suppressed
-            && self.wakes_suppressed_reason.is_none()
-        {
+        if !work.recovered.is_empty() && self.runtime_wakes.resume_unexplained() {
             info!(
                 session_id = %self.state.session.id,
                 recovered = ?work.recovered,
                 "resumed automatic wakes an earlier build held after losing task results"
             );
-            self.automatic_wakes_suppressed = false;
         }
         self.restore_interrupted_chats(&work);
         let (code_resumes, strays) = resume::plan(&work, &dangling);
@@ -83,12 +79,7 @@ impl App {
             .is_some_and(RestoredInterruption::session_resumes);
         let choice = match session_resumes {
             true => ResumeInterrupted::Auto,
-            false => interruption.choice(
-                configured,
-                max_age_hours,
-                now_epoch(),
-                self.automatic_wakes_suppressed,
-            ),
+            false => interruption.choice(configured, max_age_hours, now_epoch(), self.wakes_held()),
         };
         info!(
             session_id = %self.state.session.id,
@@ -268,17 +259,6 @@ impl App {
         }
     }
 
-    /// Whether a shutdown is cutting the open run off, so its cancel is no stop
-    /// the user asked for.
-    pub(super) fn shutting_down(&self) -> bool {
-        self.state
-            .session
-            .meta
-            .open_run
-            .as_ref()
-            .is_some_and(|run| run.shut_down_at.is_some())
-    }
-
     pub(super) fn mark_open_run_shut_down(&mut self) {
         if let Some(mut run) = self.state.session.meta.open_run.clone() {
             run.shut_down_at = Some(SystemClock::new().now_ms());
@@ -434,6 +414,7 @@ mod tests {
         InterruptedJob, Interruption, Reopened, ReopenedView, RestoredInterruption, RestoredWork,
         ResumeOffer, StopCause,
     };
+    use caudra_agent::session::scheduler::WakeSuppression;
     use caudra_agent::{AgentEvent, DoneReason, QueueConsumedItem, QueueItemId};
     use caudra_config::ResumeInterrupted;
     use caudra_providers::TokenUsage;
@@ -443,9 +424,7 @@ mod tests {
     use test_case::test_case;
 
     use super::super::App;
-    use super::super::tasks::{
-        WAKES_SUPPRESSED_RUNTIME_FAILED, WAKES_SUPPRESSED_STOP_REQUESTED, restored_wake_suppression,
-    };
+    use super::super::tasks::{WAKES_SUPPRESSED_RUNTIME_FAILED, WAKES_SUPPRESSED_STOP_REQUESTED};
     use super::super::tests::{agent_msg, start_queued_run, streaming_app, test_app};
     use super::RESUMED_NOTICE;
     use crate::components::DisplayRole;
@@ -535,8 +514,11 @@ mod tests {
         reason: Option<&str>,
     ) -> bool {
         let mut app = test_app();
-        app.automatic_wakes_suppressed = true;
-        app.wakes_suppressed_reason = reason.map(str::to_owned);
+        app.runtime_wakes = WakeSuppression::restored(&SessionMeta {
+            automatic_wakes_suppressed: true,
+            wakes_suppressed_reason: reason.map(str::to_owned),
+            ..SessionMeta::default()
+        });
         let work = RestoredWork {
             recovered: recovered
                 .then(|| SHELL_TASK.to_owned())
@@ -545,23 +527,7 @@ mod tests {
             ..RestoredWork::default()
         };
         app.restore_interruption(work, Vec::new(), ResumeInterrupted::Off, MAX_AGE_HOURS);
-        app.automatic_wakes_suppressed
-    }
-
-    #[test_case(true, Some(WAKES_SUPPRESSED_RUNTIME_FAILED) => (false, None); "runtime_failure_ends_with_its_runtime")]
-    #[test_case(true, Some(WAKES_SUPPRESSED_STOP_REQUESTED) => (true, Some(WAKES_SUPPRESSED_STOP_REQUESTED.to_owned())); "user_stop_stays")]
-    #[test_case(true, None => (true, None); "legacy_suppression_stays")]
-    #[test_case(false, None => (false, None); "not_suppressed")]
-    fn a_load_keeps_suppression_by_its_reason(
-        suppressed: bool,
-        reason: Option<&str>,
-    ) -> (bool, Option<String>) {
-        let meta = SessionMeta {
-            automatic_wakes_suppressed: suppressed,
-            wakes_suppressed_reason: reason.map(str::to_owned),
-            ..SessionMeta::default()
-        };
-        restored_wake_suppression(&meta)
+        app.wakes_held()
     }
 
     #[test]
@@ -576,22 +542,6 @@ mod tests {
         );
         app.rearm_background();
         assert_eq!(app.wakes_suppressed_reason, None);
-    }
-
-    #[test_case(true => false; "a_shutdown_cancel")]
-    #[test_case(false => true; "a_user_cancel")]
-    fn only_a_cancel_the_user_asked_for_holds_wakes(shutting_down: bool) -> bool {
-        let mut app = streaming_app();
-        app.open_run(false);
-        if shutting_down {
-            app.prepare_shutdown();
-        }
-        app.update(agent_msg(AgentEvent::Done {
-            usage: TokenUsage::default(),
-            num_turns: 1,
-            reason: DoneReason::Cancelled,
-        }));
-        app.automatic_wakes_suppressed
     }
 
     fn reopened_finding(app: &App) -> Option<Interruption> {

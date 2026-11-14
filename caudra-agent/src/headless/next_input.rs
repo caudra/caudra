@@ -270,6 +270,7 @@ pub(super) async fn next_claim(
     let held_before = (held(), automatic_held());
     let vacate_steps = session_queue.vacate_steps();
     let implement_steps = session_queue.implement_steps();
+    let gate_releases = session_queue.gate_releases();
     loop {
         if session_queue.stopping() {
             return NextInput::Closed;
@@ -292,6 +293,7 @@ pub(super) async fn next_claim(
             || (held_before.1 && !automatic_held())
             || session_queue.vacate_steps() != vacate_steps
             || session_queue.implement_steps() != implement_steps
+            || session_queue.gate_releases() != gate_releases
         {
             return NextInput::PauseLifted;
         }
@@ -458,6 +460,54 @@ mod tests {
                 Some(NextInput::PauseLifted)
             ),
             "{IMPLEMENT_UNWOKEN}"
+        );
+    }
+
+    const LATE_HOLD_UNWOKEN: &str = "a hold a controller set after the pick began and then let \
+        go must have the pick look again, since a wake it judged held waits on nothing else";
+
+    fn hold_and_release_automatic_runs(queue: &SessionQueue, controller: CaudraId) {
+        queue.allow_automatic_runs(controller, false, None);
+        queue.allow_automatic_runs(controller, true, None);
+    }
+
+    fn hold_and_release_the_next_turn(queue: &SessionQueue, controller: CaudraId) {
+        queue.allow_next_turn(controller, false);
+        queue.allow_next_turn(controller, true);
+    }
+
+    #[test_case(hold_and_release_automatic_runs; "automatic_runs")]
+    #[test_case(hold_and_release_the_next_turn; "the_next_turn")]
+    fn a_hold_set_and_lifted_after_the_pick_began_has_it_look_again(
+        hold_and_release: fn(&SessionQueue, CaudraId),
+    ) {
+        let (sender, receiver) = queue();
+        let session_queue = SessionQueue::new(sender, Arc::default(), Arc::new(|| None));
+        let controller = CaudraId::generate();
+        session_queue.allow_automatic_runs(controller, true, None);
+        session_queue.allow_next_turn(controller, true);
+        let (_open, closed) = flume::bounded::<()>(1);
+        let mut waiting = pin!(next_claim(
+            &receiver,
+            &session_queue,
+            &closed,
+            || false,
+            || session_queue.automatic_held(),
+            || false,
+            || None,
+            || {},
+        ));
+        let parked = block_on(poll_once(&mut waiting)).is_none();
+
+        hold_and_release(&session_queue, controller);
+
+        assert!(parked, "{LATE_HOLD_UNWOKEN}");
+        assert!(
+            matches!(
+                block_on(poll_once(&mut waiting)),
+                Some(NextInput::PauseLifted)
+            ),
+            "{LATE_HOLD_UNWOKEN}"
         );
     }
 

@@ -2,7 +2,7 @@
 # resolves from its own lockfile, and the stage also fetches the pinned TypeScript compiler.
 #
 # Build from the repository root: docker build -f workcell/Dockerfile .
-FROM rust:1.99.1-trixie AS toolchain
+FROM rust:1.100.0-trixie AS toolchain
 
 RUN apt-get update \
     && apt-get upgrade --yes --no-install-recommends \

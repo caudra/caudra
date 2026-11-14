@@ -15,7 +15,6 @@ use caudra_agent::session::control::{
 pub(crate) use caudra_agent::session::scheduler::WAKES_SUPPRESSED_RUN_CANCELLED;
 pub(crate) use caudra_agent::session::scheduler::{
     WAKES_SUPPRESSED_RUNTIME_FAILED, WAKES_SUPPRESSED_STOP_FAILED, WAKES_SUPPRESSED_STOP_REQUESTED,
-    restored_wake_suppression,
 };
 use caudra_agent::types::BACKGROUND_EVENT_RUN_ID;
 use caudra_agent::{AgentEvent, Envelope, SubagentInfo, TaskCard, TaskProvenance};
@@ -747,8 +746,14 @@ impl App {
             && !self.background_delivery.retry_pending(now)
     }
 
+    /// Whether this tab or the session's runtime holds automatic wakes. Only for what the tab
+    /// shows or saves: telling the runtime its own hold back would keep it from ever lifting.
+    pub(crate) fn wakes_held(&self) -> bool {
+        self.automatic_wakes_suppressed || self.runtime_wakes.suppressed()
+    }
+
     pub(crate) fn waiting_for_background(&self) -> bool {
-        if self.status != crate::components::Status::Idle || self.automatic_wakes_suppressed {
+        if self.status != crate::components::Status::Idle || self.wakes_held() {
             return false;
         }
         let work = self.session_work();

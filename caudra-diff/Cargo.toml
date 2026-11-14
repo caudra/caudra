@@ -30,3 +30,6 @@ test-case = { workspace = true }
 [[bench]]
 name = "syntax"
 harness = false
+
+[lints]
+workspace = true
