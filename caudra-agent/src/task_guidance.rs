@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use flume::Receiver;
@@ -6,8 +6,8 @@ use flume::Receiver;
 use crate::background::GuidanceAttachments;
 use crate::headless::Broadcast;
 use crate::{
-    AgentEvent, AgentInput, Envelope, GuidanceOrigin, QueueItemId, Replacement, SteeringQueue,
-    SteeringQueueEntry,
+    AgentEvent, AgentInput, Envelope, GuidanceOrigin, QueueChangeRefusal, QueueDelivery,
+    QueueItemId, Replacement, SteeringQueue, SteeringQueueEntry,
 };
 
 /// What becomes of a user's guidance a task never read once the task ends.
@@ -32,6 +32,7 @@ impl GuidanceEnd {
 pub struct TaskGuidanceListing {
     pub revision: u64,
     pub items: Vec<SteeringQueueEntry>,
+    pub delivery: QueueDelivery,
 }
 
 /// A user's guidance taken off a task that ended without reading it.
@@ -59,9 +60,17 @@ pub struct TaskGuidance(Arc<Inner>);
 
 #[derive(Default)]
 struct Inner {
-    tasks: Mutex<HashMap<String, Held>>,
+    tasks: Mutex<Registry>,
     end: GuidanceEnd,
     changes: Broadcast<TaskGuidanceChange>,
+}
+
+#[derive(Default)]
+struct Registry {
+    held: HashMap<String, Held>,
+    /// The tool calls whose invocation closed, so a late event of one never reopens its queue.
+    /// It grows by one id per closed invocation for the session's life, which is accepted.
+    closed: HashSet<String>,
 }
 
 struct Held {
@@ -76,13 +85,23 @@ enum Opener {
     Observed { parent_tool_use_id: String },
 }
 
+impl Registry {
+    /// The queue `task_id` holds while its task still reads it.
+    fn read(&self, task_id: &str) -> Option<&SteeringQueue> {
+        self.held
+            .get(task_id)
+            .map(|held| &held.queue)
+            .filter(|queue| !queue.is_closed())
+    }
+}
+
 impl Held {
     fn observed_under(&self, call: &str) -> bool {
         matches!(&self.opener, Opener::Observed { parent_tool_use_id } if parent_tool_use_id == call)
     }
 }
 
-type Tasks<'a> = MutexGuard<'a, HashMap<String, Held>>;
+type Tasks<'a> = MutexGuard<'a, Registry>;
 
 impl TaskGuidance {
     pub fn new(end: GuidanceEnd) -> Self {
@@ -100,8 +119,9 @@ impl TaskGuidance {
         self.0.changes.subscribe()
     }
 
+    /// What waits for `task_id`, `None` unless it holds a queue its task still reads.
     pub fn listing(&self, task_id: &str) -> Option<TaskGuidanceListing> {
-        Some(listing(&self.lock().get(task_id)?.queue))
+        self.lock().read(task_id).map(listing)
     }
 
     /// Makes `queue`, read by a task the background runtime admitted, the one `task_id`'s
@@ -117,9 +137,10 @@ impl TaskGuidance {
     /// runtime's.
     fn hold(&self, task_id: &str, queue: &SteeringQueue, observed: Option<&str>) {
         let mut tasks = self.lock();
-        if tasks.get(task_id).is_some_and(|held| {
+        if tasks.held.get(task_id).is_some_and(|held| {
             held.queue.same(queue) || matches!(held.opener, Opener::Runtime) && observed.is_some()
         }) || queue.is_closed()
+            || observed.is_some_and(|call| tasks.closed.contains(call))
         {
             return;
         }
@@ -129,7 +150,7 @@ impl TaskGuidance {
                 parent_tool_use_id: parent_tool_use_id.to_owned(),
             },
         };
-        let previous = tasks.insert(
+        let previous = tasks.held.insert(
             task_id.to_owned(),
             Held {
                 queue: queue.clone(),
@@ -161,21 +182,151 @@ impl TaskGuidance {
 
     /// Sends a user's `input` to the queue `task_id` holds open, `None` when it holds none. A
     /// held queue nobody reads any more counts as none, and its task ends.
-    pub(crate) fn guide(
+    pub fn guide(&self, task_id: &str, input: AgentInput, interrupt: bool) -> Option<Replacement> {
+        self.guide_from(task_id, GuidanceOrigin::User, input, interrupt)
+    }
+
+    /// Sends `input` as the agent's own guidance, as a test of a front end stages it.
+    #[cfg(debug_assertions)]
+    pub fn guide_as_agent(
         &self,
         task_id: &str,
         input: AgentInput,
         interrupt: bool,
     ) -> Option<Replacement> {
+        self.guide_from(task_id, GuidanceOrigin::Agent, input, interrupt)
+    }
+
+    /// Follows `envelope` as the session's run loop does, as a test of a front end stages it.
+    #[cfg(debug_assertions)]
+    pub fn observe_as_session(&self, envelope: &Envelope) {
+        self.observe(envelope);
+    }
+
+    fn guide_from(
+        &self,
+        task_id: &str,
+        origin: GuidanceOrigin,
+        input: AgentInput,
+        interrupt: bool,
+    ) -> Option<Replacement> {
         let mut tasks = self.lock();
-        let queue = tasks.get(task_id)?.queue.clone();
+        let queue = tasks.held.get(task_id)?.queue.clone();
         if queue.is_closed() {
             self.settle(&mut tasks, task_id);
             return None;
         }
-        let sent = queue.send(GuidanceOrigin::User, input, interrupt);
+        let sent = queue.send(origin, input, interrupt);
         self.publish(&tasks, change(task_id, &queue, Vec::new()));
         Some(sent)
+    }
+
+    /// Whether `task_id` holds a queue its task still reads.
+    pub fn holds(&self, task_id: &str) -> bool {
+        self.lock().read(task_id).is_some()
+    }
+
+    /// Takes a user's waiting `id` off `task_id`'s queue.
+    pub fn remove(&self, task_id: &str, id: QueueItemId) -> Result<AgentInput, QueueChangeRefusal> {
+        self.change_item(task_id, id, |queue| {
+            queue.remove(id).ok_or(QueueChangeRefusal::Gone)
+        })
+    }
+
+    /// Starts editing a user's waiting `id`, answering its text.
+    pub fn begin_edit(&self, task_id: &str, id: QueueItemId) -> Result<String, QueueChangeRefusal> {
+        self.change_item(task_id, id, |queue| {
+            queue.begin_edit(id).ok_or(QueueChangeRefusal::BeingEdited)
+        })
+    }
+
+    /// Lands the edit of `id` on the queue `task_id` holds now, which may be a later
+    /// invocation's than the one the edit began on.
+    pub fn finish_edit(
+        &self,
+        task_id: &str,
+        id: QueueItemId,
+        text: String,
+    ) -> Result<(), QueueChangeRefusal> {
+        self.change_item(task_id, id, |queue| {
+            applied(queue.finish_edit(id, text), QueueChangeRefusal::Gone)
+        })
+    }
+
+    pub fn cancel_edit(&self, task_id: &str, id: QueueItemId) -> Result<(), QueueChangeRefusal> {
+        self.change_item(task_id, id, |queue| {
+            applied(queue.cancel_edit(id), QueueChangeRefusal::Gone)
+        })
+    }
+
+    /// Moves a user's waiting `id` one place up, or down, within its lane, never past guidance
+    /// the agent sent.
+    pub fn move_item(
+        &self,
+        task_id: &str,
+        id: QueueItemId,
+        up: bool,
+    ) -> Result<(), QueueChangeRefusal> {
+        self.change_item(task_id, id, |queue| {
+            if lane_neighbour(&queue.entries(), id, up).is_some_and(|entry| entry.from_agent) {
+                return Err(QueueChangeRefusal::FromAgent);
+            }
+            let moved = if up {
+                queue.move_up(id)
+            } else {
+                queue.move_down(id)
+            };
+            applied(moved, QueueChangeRefusal::OtherLane)
+        })
+    }
+
+    /// Makes a user's waiting `id` the task's replacement, answering the replacement it dropped.
+    pub fn promote(
+        &self,
+        task_id: &str,
+        id: QueueItemId,
+    ) -> Result<Option<QueueItemId>, QueueChangeRefusal> {
+        self.change_item(task_id, id, |queue| {
+            queue.promote(id).ok_or(QueueChangeRefusal::BeingEdited)
+        })
+    }
+
+    /// Switches whether `task_id`'s waiting guidance arrives together, answering the delivery
+    /// now in force.
+    pub fn toggle_delivery(&self, task_id: &str) -> Result<QueueDelivery, QueueChangeRefusal> {
+        let tasks = self.lock();
+        let queue = &tasks
+            .held
+            .get(task_id)
+            .ok_or(QueueChangeRefusal::Gone)?
+            .queue;
+        let delivery = queue.toggle_delivery();
+        self.publish(&tasks, change(task_id, queue, Vec::new()));
+        Ok(delivery)
+    }
+
+    /// Applies `apply` to a user's waiting `id` on `task_id`'s queue and publishes the change
+    /// it made, refusing guidance the agent sent.
+    fn change_item<T>(
+        &self,
+        task_id: &str,
+        id: QueueItemId,
+        apply: impl FnOnce(&SteeringQueue) -> Result<T, QueueChangeRefusal>,
+    ) -> Result<T, QueueChangeRefusal> {
+        let tasks = self.lock();
+        let queue = &tasks
+            .held
+            .get(task_id)
+            .ok_or(QueueChangeRefusal::Gone)?
+            .queue;
+        match queue.origin(id) {
+            None => return Err(QueueChangeRefusal::Gone),
+            Some(GuidanceOrigin::Agent) => return Err(QueueChangeRefusal::FromAgent),
+            Some(GuidanceOrigin::User) => {}
+        }
+        let applied = apply(queue)?;
+        self.publish(&tasks, change(task_id, queue, Vec::new()));
+        Ok(applied)
     }
 
     /// Ends `task_id` when `queue` is still the one it holds, settling what waits as the end
@@ -183,6 +334,7 @@ impl TaskGuidance {
     pub(crate) fn end(&self, task_id: &str, queue: &SteeringQueue) {
         let mut tasks = self.lock();
         if tasks
+            .held
             .get(task_id)
             .is_some_and(|held| held.queue.same(queue))
         {
@@ -201,7 +353,9 @@ impl TaskGuidance {
         } = &envelope.event
         {
             let mut tasks = self.lock();
+            tasks.closed.insert(closing.clone());
             if tasks
+                .held
                 .get(task_id)
                 .is_some_and(|held| held.observed_under(closing))
             {
@@ -217,7 +371,7 @@ impl TaskGuidance {
     /// Removes `task_id`'s queue, withdrawing what a user sent that still waits on it under
     /// [`GuidanceEnd::Withdraw`].
     fn settle(&self, tasks: &mut Tasks<'_>, task_id: &str) {
-        let Some(Held { queue, .. }) = tasks.remove(task_id) else {
+        let Some(Held { queue, .. }) = tasks.held.remove(task_id) else {
             return;
         };
         let withdrawn = match self.0.end {
@@ -242,11 +396,32 @@ impl TaskGuidance {
     }
 }
 
+fn applied(changed: bool, refusal: QueueChangeRefusal) -> Result<(), QueueChangeRefusal> {
+    changed.then_some(()).ok_or(refusal)
+}
+
+/// The entry `id` would swap places with moving up, or down, within its lane.
+fn lane_neighbour(
+    entries: &[SteeringQueueEntry],
+    id: QueueItemId,
+    up: bool,
+) -> Option<&SteeringQueueEntry> {
+    let index = entries.iter().position(|entry| entry.id == id)?;
+    let lane = entries[index].admission;
+    let same_lane = |entry: &&SteeringQueueEntry| entry.admission == lane;
+    if up {
+        entries[..index].iter().rev().find(same_lane)
+    } else {
+        entries[index + 1..].iter().find(same_lane)
+    }
+}
+
 fn listing(queue: &SteeringQueue) -> TaskGuidanceListing {
     let revision = queue.revision().get();
     TaskGuidanceListing {
         revision,
         items: queue.entries(),
+        delivery: queue.delivery(),
     }
 }
 
@@ -284,6 +459,35 @@ mod tests {
     use crate::editable_queue::input;
     use crate::{PromptAdmission, SteeringQueueReceiver, SubagentInfo, steering_queue};
 
+    #[derive(Debug, Clone, Copy)]
+    enum PanelChange {
+        Remove,
+        BeginEdit,
+        FinishEdit,
+        CancelEdit,
+        MoveUp,
+        Promote,
+        ToggleDelivery,
+    }
+
+    impl PanelChange {
+        fn apply(self, registry: &TaskGuidance, id: QueueItemId) -> Result<(), QueueChangeRefusal> {
+            match self {
+                Self::Remove => registry.remove(TASK, id).map(drop),
+                Self::BeginEdit => registry.begin_edit(TASK, id).map(drop),
+                Self::FinishEdit => registry.finish_edit(TASK, id, EDITED.into()),
+                Self::CancelEdit => registry.cancel_edit(TASK, id),
+                Self::MoveUp => registry.move_item(TASK, id, true),
+                Self::Promote => registry.promote(TASK, id).map(drop),
+                Self::ToggleDelivery => registry.toggle_delivery(TASK).map(drop),
+            }
+        }
+
+        fn edits(self) -> bool {
+            matches!(self, Self::FinishEdit | Self::CancelEdit)
+        }
+    }
+
     const TASK: &str = "task";
     const FIRST: &str = "first";
     const SECOND: &str = "second";
@@ -296,6 +500,9 @@ mod tests {
     const CONTINUATION_LOST: &str =
         "an earlier invocation's close must leave the queue of the one continuing the task";
     const OUT_OF_ORDER: &str = "changes must arrive in the order their revisions moved";
+    const EDITED: &str = "edited";
+    const ONE_PANEL_CHANGE: &str = "a panel change must publish exactly one change";
+    const REOPENED: &str = "a late event of a closed invocation must not reopen its queue";
     const PUBLISHERS: usize = 4;
     const SENDS_EACH: usize = 50;
 
@@ -579,6 +786,123 @@ mod tests {
             [(unread, FIRST)]
         );
         assert!(queue.entries().is_empty());
+    }
+
+    #[test_case(PanelChange::Remove; "remove")]
+    #[test_case(PanelChange::BeginEdit; "begin_edit")]
+    #[test_case(PanelChange::FinishEdit; "finish_edit")]
+    #[test_case(PanelChange::CancelEdit; "cancel_edit")]
+    #[test_case(PanelChange::MoveUp; "move_up")]
+    #[test_case(PanelChange::Promote; "promote")]
+    #[test_case(PanelChange::ToggleDelivery; "toggle_delivery")]
+    fn each_panel_change_publishes_one_change(panel: PanelChange) {
+        let (registry, _queue, _receiver) = opened(GuidanceEnd::Withdraw);
+        guided(&registry, FIRST, false);
+        let second = guided(&registry, SECOND, false);
+        if panel.edits() {
+            registry.begin_edit(TASK, second).unwrap();
+        }
+        let before = registry.listing(TASK);
+        let changes = registry.changes();
+
+        panel.apply(&registry, second).unwrap();
+
+        let changes = changes.try_iter().collect::<Vec<_>>();
+        assert_eq!(changes.len(), 1, "{ONE_PANEL_CHANGE}");
+        assert_eq!(Some(&changes[0].listing), registry.listing(TASK).as_ref());
+        assert_ne!(registry.listing(TASK), before);
+    }
+
+    #[test_case(PanelChange::Remove; "remove")]
+    #[test_case(PanelChange::BeginEdit; "begin_edit")]
+    #[test_case(PanelChange::FinishEdit; "finish_edit")]
+    #[test_case(PanelChange::CancelEdit; "cancel_edit")]
+    #[test_case(PanelChange::MoveUp; "move_up")]
+    #[test_case(PanelChange::Promote; "promote")]
+    fn a_change_naming_agent_guidance_is_refused(panel: PanelChange) {
+        let (registry, queue, _receiver) = opened(GuidanceEnd::Withdraw);
+        guided(&registry, FIRST, false);
+        let agent = registry
+            .send(
+                TASK,
+                &queue,
+                GuidanceOrigin::Agent,
+                input(FROM_AGENT),
+                false,
+            )
+            .id;
+        let before = registry.listing(TASK);
+        let changes = registry.changes();
+
+        assert_eq!(
+            panel.apply(&registry, agent),
+            Err(QueueChangeRefusal::FromAgent)
+        );
+
+        assert!(changes.try_recv().is_err());
+        assert_eq!(registry.listing(TASK), before);
+    }
+
+    #[test_case(true; "up")]
+    #[test_case(false; "down")]
+    fn a_move_past_agent_guidance_is_refused(up: bool) {
+        let (registry, queue, _receiver) = opened(GuidanceEnd::Withdraw);
+        let first = guided(&registry, FIRST, false);
+        registry.send(
+            TASK,
+            &queue,
+            GuidanceOrigin::Agent,
+            input(FROM_AGENT),
+            false,
+        );
+        let last = guided(&registry, SECOND, false);
+        let before = registry.listing(TASK);
+
+        let moved = registry.move_item(TASK, if up { last } else { first }, up);
+
+        assert_eq!(moved, Err(QueueChangeRefusal::FromAgent));
+        assert_eq!(registry.listing(TASK), before);
+    }
+
+    #[test]
+    fn a_closed_queue_is_neither_held_nor_listed() {
+        let (registry, _queue, receiver) = opened(GuidanceEnd::Withdraw);
+        guided(&registry, FIRST, false);
+        assert!(registry.holds(TASK));
+        assert!(registry.listing(TASK).is_some());
+
+        drop(receiver);
+
+        assert!(!registry.holds(TASK));
+        assert_eq!(registry.listing(TASK), None);
+    }
+
+    #[test]
+    fn the_listing_carries_the_delivery() {
+        let (registry, _queue, _receiver) = opened(GuidanceEnd::Withdraw);
+        guided(&registry, FIRST, false);
+        let changes = registry.changes();
+
+        let delivery = registry.toggle_delivery(TASK).unwrap();
+
+        assert_eq!(delivery, QueueDelivery::TogetherNextTurn);
+        assert_eq!(changes.try_recv().unwrap().listing.delivery, delivery);
+        assert_eq!(
+            registry.listing(TASK).map(|listing| listing.delivery),
+            Some(delivery)
+        );
+    }
+
+    #[test]
+    fn a_late_event_of_a_closed_invocation_never_reopens_its_queue() {
+        let registry = TaskGuidance::new(GuidanceEnd::Withdraw);
+        let (queue, _receiver) = steering_queue();
+        registry.observe(&announced(&queue, EARLIER_CALL));
+        registry.observe(&closed(EARLIER_CALL));
+
+        registry.observe(&announced(&queue, EARLIER_CALL));
+
+        assert_eq!(registry.listing(TASK), None, "{REOPENED}");
     }
 
     #[test]

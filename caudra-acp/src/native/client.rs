@@ -312,6 +312,7 @@ pub async fn attach(
         intents: None,
         tab_reports: tab_reports.clone(),
         copied: Some(copied),
+        task_guidance: None,
     };
     let following = smol::spawn(follow(copy, downstream, reader, tab_reports, listings));
     Ok(NativeAttachment {

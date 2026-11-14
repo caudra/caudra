@@ -841,20 +841,8 @@ impl App {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let retired: Vec<_> = self
-            .pending_subagent_steers
-            .keys()
-            .filter(|id| !owned.contains(id))
-            .cloned()
-            .collect();
-        for task_id in retired {
-            self.preserve_unconsumed_steers(&task_id);
-        }
         self.chat_index.retain(|id, _| owned.contains(id));
-        self.subagent_steers.retain(|id, _| owned.contains(id));
         self.subagent_controls.retain(|id, _| owned.contains(id));
-        self.subagent_replacements
-            .retain(|id, _| owned.contains(id));
     }
 
     /// Subagent chats only, in chat order.

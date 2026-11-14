@@ -593,13 +593,26 @@ const RESUME_NEEDS_SCROLLBACK: &str = "the transcript must outgrow its viewport 
 
 const NAV_KEYS_ARE_BARE: &str = "a modifier would put the key back out of the composer's reach";
 
+enum ScrolledChat {
+    Main,
+    ReadOnlyTask,
+    SteerableTask,
+}
+
 /// Scrolling is claimed in `handle_global_key`, ahead of the main/subagent
 /// split, so one press moves whichever transcript is focused.
-#[test_case(main_chat_app as fn() -> App ; "main_chat")]
-#[test_case(read_only_task_app           ; "read_only_task")]
-#[test_case(steerable_task_app           ; "steerable_task")]
-fn transcript_scroll_keys_reach_every_chat(build: fn() -> App) {
-    let mut app = build();
+#[test_case(ScrolledChat::Main ; "main_chat")]
+#[test_case(ScrolledChat::ReadOnlyTask ; "read_only_task")]
+#[test_case(ScrolledChat::SteerableTask ; "steerable_task")]
+fn transcript_scroll_keys_reach_every_chat(chat: ScrolledChat) {
+    let (mut app, _steer_rx) = match chat {
+        ScrolledChat::Main => (main_chat_app(), None),
+        ScrolledChat::ReadOnlyTask => (read_only_task_app(), None),
+        ScrolledChat::SteerableTask => {
+            let (app, steer_rx) = steerable_task_app();
+            (app, Some(steer_rx))
+        }
+    };
     fill_transcript(&mut app);
     let half = app.active_chat().half_page() as u32;
 
@@ -1014,7 +1027,6 @@ fn checkpoint_and_restore_preserve_separate_unsent_task_messages() {
                     text: text.into(),
                     paste_ranges: Vec::new(),
                 },
-                from_agent: false,
             })
             .collect(),
     );

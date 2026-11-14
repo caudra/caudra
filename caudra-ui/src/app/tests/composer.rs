@@ -444,7 +444,7 @@ fn file_picker_inserts_a_mention(path: &str, expected: &str) {
 #[test]
 fn pasted_image_steers_the_focused_task() {
     const STEER: &str = "look at this";
-    let (mut app, steer_tx) = focused_task_composer();
+    let (mut app, steer_tx, _steer_rx) = focused_task_composer();
     app.subagent_input_box
         .attach_image(ImageSource::new(ImageMediaType::Png, Arc::from("aGVsbG8=")));
     app.subagent_input_box.set_input(STEER.into());
@@ -1179,10 +1179,10 @@ fn contextual_is_not_intercepted_as_the_context_command() {
     ));
     assert!(!main.context_modal.is_open());
 
-    let mut task = steerable_task_app();
+    let (mut task, _steer_rx) = steerable_task_app();
     let actions = type_and_submit(&mut task, CONTEXTUAL_PROMPT);
     assert!(actions.is_empty());
-    let steers = task.subagent_steers[TASK_ID].entries();
+    let steers = task_steers(&task);
     assert_eq!(steers.len(), 1);
     assert_eq!(steers[0].text, CONTEXTUAL_PROMPT);
     assert!(!task.context_modal.is_open());

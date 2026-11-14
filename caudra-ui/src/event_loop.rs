@@ -96,6 +96,7 @@ use caudra_agent::session::control::{
 };
 use caudra_agent::session::restore_guard::RestoreGuard;
 use caudra_agent::session::scheduler::{AutomaticInput, DeliveryReport, SessionFacts, Verdict};
+use caudra_agent::task_guidance::TaskGuidanceChange;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::AutopilotEvent;
 use caudra_agent::worktree::git::Git;
@@ -2606,6 +2607,7 @@ enum Wake {
     Ui(UiAction),
     Agent(usize, Box<caudra_agent::Envelope>),
     PersonPrompted(usize, Option<Controller>),
+    TaskGuidance(usize, Box<TaskGuidanceChange>),
     QueueNotice(usize, QueueNotice),
     Boundary(usize, Box<SessionSnapshot>),
     Automation(usize, Box<AutomationEvent>),
@@ -3455,6 +3457,12 @@ impl<'t> EventLoop<'t> {
                 res.ok()
                     .map(|report| Wake::DeliveryReport(i, Box::new(report)))
             });
+            if let Some(changes) = rt.handles.task_guidance_changes() {
+                sel = sel.recv(changes, move |res| {
+                    res.ok()
+                        .map(|change| Wake::TaskGuidance(i, Box::new(change)))
+                });
+            }
             if let Some(wake) = rt.handles.background_wake() {
                 sel = sel.recv(wake, |_| Some(Wake::Background));
             }
@@ -3504,6 +3512,7 @@ impl<'t> EventLoop<'t> {
             Wake::PersonPrompted(i, prompter) => {
                 self.sessions[i].app.hear_person_prompt(prompter.as_ref());
             }
+            Wake::TaskGuidance(i, change) => self.sessions[i].app.hear_task_guidance(*change),
             Wake::QueueNotice(i, notice) => self.sessions[i].app.hear_queue_notice(notice),
             Wake::Boundary(i, snapshot) => {
                 if let Some(actions) = self.sessions[i].follow_session_boundary(&snapshot) {
@@ -9467,6 +9476,7 @@ mod tests {
                 message_id: None,
                 text: QUEUED_PROMPT.into(),
                 images: Vec::new(),
+                replaced: false,
             },
         );
     }

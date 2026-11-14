@@ -1001,6 +1001,7 @@ impl AgentQueue {
                     message_id: input.message_id,
                     text: input.message.clone(),
                     images: input.images.clone(),
+                    replaced: false,
                 },
                 run_id,
                 subagent: None,

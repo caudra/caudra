@@ -145,6 +145,8 @@ use caudra_agent::session::control::{
 
 use caudra_agent::session::{SessionGoal, SessionSnapshot, SessionStateChange};
 
+use caudra_agent::task_guidance::{GuidanceEnd, TaskGuidance, TaskGuidanceChange};
+
 use caudra_agent::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 
 use caudra_agent::tools::native::secret::SecretReply;
@@ -170,7 +172,7 @@ use caudra_agent::types::{
 use caudra_agent::{
     BatchProgressEvent, BatchToolEntry, BatchToolStatus, CallStage, CancelMap, CancelToken,
     ConversationControl, DoneReason, EventSender, GoalResult, GoalStatus, GoalVerdict,
-    GuidanceOrigin, HistorySnapshot, ImageMediaType, McpConfigErrors, McpPromptInfo, McpServerInfo,
+    HistorySnapshot, ImageMediaType, McpConfigErrors, McpPromptInfo, McpServerInfo,
     McpServerStatus, McpSnapshot, McpSnapshotReader, SettingsChange, SharedBuf, SubagentActivity,
     SubagentProgress, TaskProvenance, TextOutput, ToolAccounting, ToolDoneEvent, ToolOutput,
     ToolStartEvent, TurnCompleteEvent,
@@ -1245,15 +1247,26 @@ fn click_roster_row(app: &mut App, child_id: &str) {
 /// What a subagent's own session sends when it closes, which the `task` tool
 /// does before it reports success or failure.
 pub(crate) fn close_subagent_transcript(app: &mut App, id: &str) {
-    app.update(agent_msg(AgentEvent::SubagentHistory {
-        task_id: id.into(),
-        parent_tool_use_id: id.into(),
-        root_tool_use_id: id.into(),
-        name: "task".into(),
-        model: SONNET_SPEC.into(),
-        messages: vec![],
-        spec: None,
-    }));
+    observed(app, Msg::Agent(Box::new(subagent_closed(id))));
+}
+
+/// The history a live subagent's invocation sends as it closes, which ends its task.
+pub(crate) fn subagent_closed(id: &str) -> Envelope {
+    Envelope {
+        task: None,
+        event: AgentEvent::SubagentHistory {
+            task_id: id.into(),
+            parent_tool_use_id: id.into(),
+            root_tool_use_id: id.into(),
+            name: "task".into(),
+            model: SONNET_SPEC.into(),
+            messages: vec![],
+            spec: None,
+        },
+        subagent: None,
+        run_id: 1,
+        workflow: None,
+    }
 }
 
 pub(crate) fn finish_subagent(app: &mut App, id: &str, is_error: bool) {
@@ -1281,22 +1294,79 @@ fn finish_subagent_task(app: &mut App, is_error: bool) {
 }
 
 /// A running task focused with its composer live, handing back the child
-/// queue so a test can see what the composer actually steered.
-pub(crate) fn focused_task_composer() -> (App, caudra_agent::SteeringQueue) {
+/// queue so a test can see what the composer actually steered, and the
+/// task's end of it, which keeps the task running.
+pub(crate) fn focused_task_composer() -> (
+    App,
+    caudra_agent::SteeringQueue,
+    caudra_agent::SteeringQueueReceiver,
+) {
     let mut app = test_app();
     app.run_id = 1;
-    let (steer_tx, _steer_rx) = caudra_agent::steering_queue();
-    let mut info = subagent_info(TASK_ID, RESEARCH_NAME);
-    info.steer_tx = Some(steer_tx.clone());
-    app.update(subagent_msg_with_info(
-        AgentEvent::TextDelta {
-            text: "working".into(),
-        },
-        info,
-    ));
+    let (steer_tx, steer_rx) = held_task(&mut app);
     app.active_chat = 1;
     app.sync_subagent_input_target();
-    (app, steer_tx)
+    (app, steer_tx, steer_rx)
+}
+
+/// Gives `app` the registry a tab's own session keeps in process.
+pub(crate) fn with_task_guidance(app: &mut App) -> TaskGuidance {
+    let registry = TaskGuidance::new(GuidanceEnd::Withdraw);
+    app.task_guidance = Some(registry.clone());
+    registry
+}
+
+/// Hands `msg` to `app` as a tab whose session runs in process hears it: the session's
+/// registry saw it first.
+pub(crate) fn observed(app: &mut App, msg: Msg) -> Vec<Action> {
+    let changes = app.task_guidance.as_ref().map(TaskGuidance::changes);
+    if let (Msg::Agent(envelope), Some(registry)) = (&msg, &app.task_guidance) {
+        registry.observe_as_session(envelope);
+    }
+    let actions = app.update(msg);
+    if let Some(changes) = changes {
+        hear_guidance(app, &changes);
+    }
+    actions
+}
+
+/// Starts [`TASK_ID`] running in process, the registry holding the queue it reads.
+fn held_task(
+    app: &mut App,
+) -> (
+    caudra_agent::SteeringQueue,
+    caudra_agent::SteeringQueueReceiver,
+) {
+    with_task_guidance(app);
+    let (steer_tx, steer_rx) = caudra_agent::steering_queue();
+    let mut info = subagent_info(TASK_ID, RESEARCH_NAME);
+    info.steer_tx = Some(steer_tx.clone());
+    observed(
+        app,
+        subagent_msg_with_info(
+            AgentEvent::TextDelta {
+                text: "working".into(),
+            },
+            info,
+        ),
+    );
+    (steer_tx, steer_rx)
+}
+
+/// What waits on [`TASK_ID`]'s steering queue, as the registry lists it.
+pub(crate) fn task_steers(app: &App) -> Vec<caudra_agent::SteeringQueueEntry> {
+    app.task_guidance
+        .as_ref()
+        .and_then(|registry| registry.listing(TASK_ID))
+        .map(|listing| listing.items)
+        .unwrap_or_default()
+}
+
+/// Hands `app` every change the registry published, as the event loop does.
+pub(crate) fn hear_guidance(app: &mut App, changes: &flume::Receiver<TaskGuidanceChange>) {
+    for change in changes.try_iter() {
+        app.hear_task_guidance(change);
+    }
 }
 
 const LINK_WIDTH: u16 = 120;
@@ -1414,18 +1484,12 @@ fn read_only_task_app() -> App {
 
 /// A steerable task owns a second input box, the one path a transcript key
 /// could still be swallowed by.
-fn steerable_task_app() -> App {
+fn steerable_task_app() -> (App, caudra_agent::SteeringQueueReceiver) {
     let mut app = streaming_app();
-    let (steer_tx, _steer_rx) = caudra_agent::steering_queue();
-    let mut info = subagent_info(TASK_ID, RESEARCH_NAME);
-    info.steer_tx = Some(steer_tx);
-    app.update(subagent_msg_with_info(
-        AgentEvent::TextDelta { text: "x".into() },
-        info,
-    ));
+    let (_steer_tx, steer_rx) = held_task(&mut app);
     app.focus_task(TASK_ID).unwrap();
     assert!(app.active_subagent_has_composer());
-    app
+    (app, steer_rx)
 }
 
 const AUTH_REQUEST: &str = "auth-request";
@@ -1969,20 +2033,7 @@ fn running_task_chat() -> (
     caudra_agent::SteeringQueue,
     caudra_agent::SteeringQueueReceiver,
 ) {
-    let mut app = test_app();
-    app.run_id = 1;
-    let (steer_queue, receiver) = caudra_agent::steering_queue();
-    let mut info = subagent_info(TASK_ID, RESEARCH_NAME);
-    info.steer_tx = Some(steer_queue.clone());
-    app.update(subagent_msg_with_info(
-        AgentEvent::TextDelta {
-            text: "working".into(),
-        },
-        info,
-    ));
-    app.active_chat = 1;
-    app.sync_subagent_input_target();
-    (app, steer_queue, receiver)
+    focused_task_composer()
 }
 
 fn armed_turn(receiver: &caudra_agent::SteeringQueueReceiver) -> caudra_agent::CancelToken {
@@ -2015,30 +2066,17 @@ fn kickoff_notices(app: &App) -> usize {
 
 const AGENT_GUIDANCE: &str = "[Guidance from the agent] cover the session cookies too";
 
-/// Queues guidance the way `task_control guide` does, then reports it.
-fn agent_guides(
-    app: &mut App,
-    steer_queue: &caudra_agent::SteeringQueue,
-    interrupt: bool,
-) -> caudra_agent::QueueItemId {
+const REGISTRY_HELD: &str = "the tab's registry must hold the task";
+
+/// Queues guidance the way `task_control guide` does.
+fn agent_guides(app: &mut App, interrupt: bool) -> caudra_agent::QueueItemId {
     let mut input = app.continuation_input();
     input.message = AGENT_GUIDANCE.into();
-    let queued = match interrupt {
-        true => steer_queue.replace(input),
-        false => caudra_agent::Replacement {
-            id: steer_queue.push(input),
-            superseded: None,
-        },
-    };
-    app.update(agent_msg(AgentEvent::TaskGuidanceQueued {
-        task_id: TASK_ID.into(),
-        id: queued.id,
-        text: AGENT_GUIDANCE.into(),
-        interrupt,
-        superseded: queued.superseded,
-        origin: GuidanceOrigin::Agent,
-    }));
-    queued.id
+    app.task_guidance
+        .as_ref()
+        .and_then(|registry| registry.guide_as_agent(TASK_ID, input, interrupt))
+        .expect(REGISTRY_HELD)
+        .id
 }
 
 fn drain_writer(app: App, writer: Arc<SessionWriter>) {
@@ -2890,12 +2928,12 @@ fn task_btw_source_over(
 }
 
 /// A task chat focused over a main session `/btw` could already ask about.
-fn focused_task_btw_app() -> App {
-    let (mut app, _steer_tx) = focused_task_composer();
+fn focused_task_btw_app() -> (App, caudra_agent::SteeringQueueReceiver) {
+    let (mut app, _steer_tx, steer_rx) = focused_task_composer();
     let mut ready = btw_ready_app();
     app.shared_history = ready.shared_history.take();
     btw_ready_like(&mut app, ready);
-    app
+    (app, steer_rx)
 }
 
 const BTW_CUSTOM_NAME: &str = "audit";

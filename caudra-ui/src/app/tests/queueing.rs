@@ -16,6 +16,16 @@ const SEND_NOW_QUEUES: &str = "Send now must queue a held prompt as one queued n
 
 const QUEUED_WITH_IMAGE: &str = "look at this";
 
+const EDITED_GUIDANCE: &str = "check the cookies and the headers";
+
+/// How a user's guidance waits on a task when the task ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnreadGuidance {
+    Guide,
+    Replace,
+    Editing,
+}
+
 #[test]
 fn mailbox_wake_starts_without_an_empty_user_bubble() {
     let mut app = test_app();
@@ -298,6 +308,7 @@ fn queue_item_consumed_pushes_deferred_user_message() {
             message_id: None,
             text: "queued".into(),
             images: Vec::new(),
+            replaced: false,
         },
         app.run_id,
     ));
@@ -367,6 +378,7 @@ fn queue_item_consumed_marks_agent_streaming() {
             message_id: None,
             text: "restored".into(),
             images: Vec::new(),
+            replaced: false,
         },
         app.run_id,
     ));
@@ -452,19 +464,7 @@ fn reset_session_clears_plan() {
 fn focused_running_subagent_composer_steers_at_the_child_queue() {
     const STEER: &str = "focus on the authentication failure";
 
-    let mut app = test_app();
-    app.run_id = 1;
-    let (steer_tx, _steer_rx) = caudra_agent::steering_queue();
-    let mut info = subagent_info(TASK_ID, RESEARCH_NAME);
-    info.steer_tx = Some(steer_tx.clone());
-    app.update(subagent_msg_with_info(
-        AgentEvent::TextDelta {
-            text: "working".into(),
-        },
-        info.clone(),
-    ));
-    app.active_chat = 1;
-    app.sync_subagent_input_target();
+    let (mut app, steer_tx, _steer_rx) = focused_task_composer();
     app.subagent_input_box.set_input(STEER.into());
 
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
@@ -478,21 +478,23 @@ fn focused_running_subagent_composer_steers_at_the_child_queue() {
         "pending steer must be visible in the task queue panel"
     );
 
+    steer_tx.remove(queued[0].id);
     app.update(subagent_msg_with_info(
         AgentEvent::QueueItemConsumed {
             id: queued[0].id,
             message_id: None,
             text: STEER.into(),
             images: Vec::new(),
+            replaced: false,
         },
-        info,
+        subagent_info(TASK_ID, RESEARCH_NAME),
     ));
     let last = app.chats[1]
         .message_at(app.chats[1].message_count() - 1)
         .expect("steer bubble missing");
     assert_eq!(last.role, DisplayRole::User);
     assert_eq!(last.text, STEER);
-    assert!(!app.pending_subagent_steers.contains_key(TASK_ID));
+    assert!(app.active_queue_entries().is_empty());
 }
 
 /// A turn killed mid-run keeps whatever it wrote, so the error has to name the one command that
@@ -1146,19 +1148,7 @@ fn wheel_over_long_queue_scrolls_its_bounded_viewport() {
 #[test]
 fn subagent_queue_edit_updates_the_real_interrupt_queue() {
     const STEER: &str = "inspect auth";
-    let mut app = test_app();
-    app.run_id = 1;
-    let (steer_queue, _receiver) = caudra_agent::steering_queue();
-    let mut info = subagent_info(TASK_ID, RESEARCH_NAME);
-    info.steer_tx = Some(steer_queue.clone());
-    app.update(subagent_msg_with_info(
-        AgentEvent::TextDelta {
-            text: "working".into(),
-        },
-        info,
-    ));
-    app.active_chat = 1;
-    app.sync_subagent_input_target();
+    let (mut app, steer_queue, _receiver) = focused_task_composer();
     app.subagent_input_box.set_input(STEER.into());
     app.update(Msg::Key(key(KeyCode::Enter)));
 
@@ -1170,19 +1160,22 @@ fn subagent_queue_edit_updates_the_real_interrupt_queue() {
 
     assert_eq!(steer_queue.entries()[0].text, "inspect session auth");
     assert_eq!(
-        app.pending_subagent_steers[TASK_ID][0].text,
-        "inspect session auth"
+        task_queue_rows(&app),
+        [(
+            "inspect session auth".to_owned(),
+            Some(caudra_agent::PromptAdmission::Steer)
+        )]
     );
 
     app.update(Msg::Key(key(KeyCode::Char('d'))));
     assert!(steer_queue.entries().is_empty());
-    assert!(!app.pending_subagent_steers.contains_key(TASK_ID));
+    assert!(app.active_queue_entries().is_empty());
 }
 
 #[test]
 fn agent_guidance_waits_in_the_task_queue_until_consumed() {
     let (mut app, steer_queue, _receiver) = running_task_chat();
-    let id = agent_guides(&mut app, &steer_queue, false);
+    let id = agent_guides(&mut app, false);
     assert_eq!(
         task_queue_rows(&app),
         [(
@@ -1190,6 +1183,7 @@ fn agent_guidance_waits_in_the_task_queue_until_consumed() {
             Some(caudra_agent::PromptAdmission::Steer)
         )]
     );
+    steer_queue.remove(id);
     let mut info = subagent_info(TASK_ID, RESEARCH_NAME);
     info.steer_tx = Some(steer_queue);
     app.update(subagent_msg_with_info(
@@ -1198,6 +1192,7 @@ fn agent_guidance_waits_in_the_task_queue_until_consumed() {
             message_id: None,
             text: AGENT_GUIDANCE.into(),
             images: Vec::new(),
+            replaced: false,
         },
         info,
     ));
@@ -1214,7 +1209,7 @@ fn guidance_the_task_already_read_is_not_listed() {
         text: AGENT_GUIDANCE.into(),
         interrupt: false,
         superseded: None,
-        origin: GuidanceOrigin::Agent,
+        origin: caudra_agent::GuidanceOrigin::Agent,
     }));
     assert!(app.active_queue_entries().is_empty());
 }
@@ -1224,9 +1219,9 @@ fn a_settling_task_leaves_agent_guidance_queued_for_the_agent() {
     let (mut app, steer_queue, _receiver) = running_task_chat();
     app.subagent_input_box.set_input(TASK_GUIDANCE.into());
     app.update(Msg::Key(key(KeyCode::Enter)));
-    agent_guides(&mut app, &steer_queue, false);
+    agent_guides(&mut app, false);
 
-    app.preserve_unconsumed_steers(TASK_ID);
+    close_subagent_transcript(&mut app, TASK_ID);
 
     assert_eq!(
         steer_queue
@@ -1245,6 +1240,124 @@ fn a_settling_task_leaves_agent_guidance_queued_for_the_agent() {
     );
 }
 
+fn unsent_steers(app: &App) -> Vec<(caudra_agent::QueueItemId, &str)> {
+    app.unsent_subagent_steers
+        .get(TASK_ID)
+        .into_iter()
+        .flatten()
+        .map(|steer| (steer.id, steer.text.as_str()))
+        .collect()
+}
+
+#[test_case(UnreadGuidance::Guide; "guide")]
+#[test_case(UnreadGuidance::Replace; "replace")]
+#[test_case(UnreadGuidance::Editing; "editing")]
+fn withdrawn_guidance_moves_into_unsent_and_flashes(unread: UnreadGuidance) {
+    let (mut app, steer_queue, _receiver) = running_task_chat();
+    app.subagent_input_box.set_input(TASK_GUIDANCE.into());
+    if unread == UnreadGuidance::Replace {
+        press_chord(&mut app, chord::INTERRUPT_PROMPT);
+    } else {
+        app.update(Msg::Key(key(KeyCode::Enter)));
+    }
+    if unread == UnreadGuidance::Editing {
+        app.focus_active_queue();
+        app.update(Msg::Key(key(KeyCode::Enter)));
+    }
+    let id = steer_queue.entries()[0].id;
+
+    close_subagent_transcript(&mut app, TASK_ID);
+
+    assert!(steer_queue.entries().is_empty());
+    assert_eq!(unsent_steers(&app), [(id, TASK_GUIDANCE)]);
+    assert_eq!(app.status_bar.flash_text(), Some(STEER_NOT_CONSUMED_MSG));
+}
+
+#[test]
+fn saving_an_edit_after_the_task_ended_lands_in_unsent() {
+    let (mut app, steer_queue, _receiver) = running_task_chat();
+    app.subagent_input_box.set_input(TASK_GUIDANCE.into());
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    let id = steer_queue.entries()[0].id;
+    app.focus_active_queue();
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    close_subagent_transcript(&mut app, TASK_ID);
+
+    app.subagent_input_box.set_input(EDITED_GUIDANCE.into());
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert_eq!(unsent_steers(&app), [(id, EDITED_GUIDANCE)]);
+    assert_eq!(app.status_bar.flash_text(), Some(STEER_NOT_CONSUMED_MSG));
+}
+
+/// The task ended while the edit was open, and its withdrawal reaches the tab only after the
+/// edit is saved: the edit lands in unsent and the withdrawn text never replaces it.
+#[test]
+fn saving_an_edit_before_the_withdrawal_arrives_keeps_the_edit() {
+    let (mut app, steer_queue, _receiver) = running_task_chat();
+    app.subagent_input_box.set_input(TASK_GUIDANCE.into());
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    let id = steer_queue.entries()[0].id;
+    app.focus_active_queue();
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    let registry = app.task_guidance.clone().expect(REGISTRY_HELD);
+    let changes = registry.changes();
+    registry.observe_as_session(&subagent_closed(TASK_ID));
+
+    app.subagent_input_box.set_input(EDITED_GUIDANCE.into());
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert_eq!(unsent_steers(&app), [(id, EDITED_GUIDANCE)]);
+    hear_guidance(&mut app, &changes);
+
+    assert_eq!(unsent_steers(&app), [(id, EDITED_GUIDANCE)]);
+    assert_eq!(app.status_bar.flash_text(), Some(STEER_NOT_CONSUMED_MSG));
+}
+
+#[test]
+fn the_task_panel_lists_what_the_registry_holds() {
+    let (mut app, _steer_queue, _receiver) = running_task_chat();
+    app.subagent_input_box.set_input(TASK_GUIDANCE.into());
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    agent_guides(&mut app, false);
+    app.subagent_input_box.set_input(TASK_REPLACEMENT.into());
+    press_chord(&mut app, chord::INTERRUPT_PROMPT);
+
+    let rows = app
+        .active_queue_entries()
+        .into_iter()
+        .map(|entry| (entry.text.into_owned(), entry.admission, entry.editable))
+        .collect::<Vec<_>>();
+
+    let interrupt = Some(caudra_agent::PromptAdmission::Interrupt);
+    let steer = Some(caudra_agent::PromptAdmission::Steer);
+    assert_eq!(
+        rows,
+        [
+            (TASK_REPLACEMENT.to_owned(), interrupt, false),
+            (TASK_GUIDANCE.to_owned(), steer, true),
+            (AGENT_GUIDANCE.to_owned(), steer, false),
+        ]
+    );
+}
+
+#[test]
+fn deleting_agent_guidance_is_refused_in_the_panel() {
+    let (mut app, _steer_queue, _receiver) = running_task_chat();
+    let id = agent_guides(&mut app, false);
+    app.focus_active_queue();
+
+    app.update(Msg::Key(key(KeyCode::Char('d'))));
+
+    assert_eq!(
+        task_steers(&app)
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect::<Vec<_>>(),
+        [id]
+    );
+    assert_eq!(app.status_bar.flash_text(), Some(queue::AGENT_GUIDANCE_ERR));
+}
+
 #[test]
 fn replace_key_on_task_guidance_promotes_it_in_place() {
     let (mut app, steer_queue, receiver) = running_task_chat();
@@ -1257,7 +1370,7 @@ fn replace_key_on_task_guidance_promotes_it_in_place() {
     app.update(Msg::Key(key(KeyCode::Char('r'))));
 
     assert!(turn.is_cancelled());
-    assert_eq!(app.subagent_replacements[TASK_ID], id);
+    assert_eq!(task_steers(&app)[0].id, id);
     assert_eq!(
         task_queue_rows(&app),
         [(
@@ -1272,20 +1385,8 @@ fn replace_key_on_task_guidance_promotes_it_in_place() {
 }
 
 #[test]
-fn live_subagent_reorder_updates_real_queue_and_ui_mirror() {
-    let mut app = test_app();
-    app.run_id = 1;
-    let (steer_queue, _receiver) = caudra_agent::steering_queue();
-    let mut info = subagent_info(TASK_ID, RESEARCH_NAME);
-    info.steer_tx = Some(steer_queue.clone());
-    app.update(subagent_msg_with_info(
-        AgentEvent::TextDelta {
-            text: "working".into(),
-        },
-        info,
-    ));
-    app.active_chat = 1;
-    app.sync_subagent_input_target();
+fn moving_task_guidance_reorders_the_registry_queue() {
+    let (mut app, steer_queue, _receiver) = focused_task_composer();
     for text in ["first", "second"] {
         app.subagent_input_box.set_input(text.into());
         app.update(Msg::Key(key(KeyCode::Enter)));
@@ -1305,34 +1406,41 @@ fn live_subagent_reorder_updates_real_queue_and_ui_mirror() {
         ["second", "first"]
     );
     assert_eq!(
-        app.pending_subagent_steers[TASK_ID]
-            .iter()
-            .map(|item| item.text.as_str())
+        task_queue_rows(&app)
+            .into_iter()
+            .map(|(text, _)| text)
             .collect::<Vec<_>>(),
         ["second", "first"]
     );
-    let claimed = steer_queue.remove(steer_queue.entries()[0].id).unwrap();
+    let id = steer_queue.entries()[0].id;
+    let claimed = steer_queue.remove(id).unwrap();
     assert_eq!(claimed.message, "second");
+    let mut info = subagent_info(TASK_ID, RESEARCH_NAME);
+    info.steer_tx = Some(steer_queue.clone());
+    app.update(subagent_msg_with_info(
+        AgentEvent::QueueItemConsumed {
+            id,
+            message_id: None,
+            text: claimed.message,
+            images: Vec::new(),
+            replaced: false,
+        },
+        info,
+    ));
     app.update(Msg::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT)));
     assert_eq!(app.active_queue_focus(), Some(0));
-    assert_eq!(app.pending_subagent_steers[TASK_ID][0].text, "second");
+    assert_eq!(
+        task_queue_rows(&app)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect::<Vec<_>>(),
+        ["first"]
+    );
 }
 
 #[test]
 fn finished_task_reorders_unsent_items() {
-    let mut app = test_app();
-    app.run_id = 1;
-    let (steer_queue, _receiver) = caudra_agent::steering_queue();
-    let mut info = subagent_info(TASK_ID, RESEARCH_NAME);
-    info.steer_tx = Some(steer_queue);
-    app.update(subagent_msg_with_info(
-        AgentEvent::TextDelta {
-            text: "working".into(),
-        },
-        info,
-    ));
-    app.active_chat = 1;
-    app.sync_subagent_input_target();
+    let (mut app, _steer_queue, _receiver) = focused_task_composer();
     for text in ["first", "second"] {
         app.subagent_input_box.set_input(text.into());
         app.update(Msg::Key(key(KeyCode::Enter)));

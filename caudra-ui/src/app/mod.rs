@@ -74,6 +74,7 @@ use caudra_agent::session::persist::{
 use caudra_agent::session::query::{SessionQuery, ToolsPreviewSelection};
 use caudra_agent::session::scheduler;
 use caudra_agent::session::{SessionSelection, SessionStateChange};
+use caudra_agent::task_guidance::{TaskGuidance, TaskGuidanceChange};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
@@ -227,10 +228,10 @@ use caudra_agent::types::{
     QUESTION_DECLINED_REPLY, QuestionDelivery, WorkflowProvenance,
 };
 use caudra_agent::{
-    AgentEvent, AgentInput, AgentMode, CommitRef, DoneReason, Envelope, GoalVerdict,
-    GuidanceOrigin, ImageSource, McpConfigErrors, McpSnapshotReader, Mention, PromptAdmission,
-    QueueItemId, SharedHistory, SteeringQueue, SubagentHistorySnapshot, SubagentHistoryStore,
-    SubagentInfo, ToolOutput, project_for_inspection, record_tool_call,
+    AgentEvent, AgentInput, AgentMode, CommitRef, DoneReason, Envelope, GoalVerdict, ImageSource,
+    McpConfigErrors, McpSnapshotReader, Mention, PromptAdmission, QueueItemId, SharedHistory,
+    SubagentHistorySnapshot, SubagentHistoryStore, SubagentInfo, ToolOutput,
+    project_for_inspection, record_tool_call,
 };
 use caudra_automation::event::{StartedBy, TurnOutcome};
 use caudra_config::models::ModelsConfig;
@@ -948,11 +949,9 @@ pub struct App {
     /// removes are published on.
     pub(crate) session_event_tx: Option<caudra_agent::EventSender>,
     pub(super) restoring: Arc<AtomicBool>,
-    subagent_steers: HashMap<String, SteeringQueue>,
-    pending_subagent_steers: HashMap<String, VecDeque<PendingSteer>>,
-    /// Each running task's waiting replacement, the task chat's
-    /// counterpart of `replacement_item`.
-    subagent_replacements: HashMap<String, QueueItemId>,
+    /// The steering queue each of the session's running tasks reads, when its runtime runs in
+    /// the tab's process.
+    pub(crate) task_guidance: Option<TaskGuidance>,
     unsent_subagent_steers: HashMap<String, VecDeque<PendingSteer>>,
     parent_task_ids: HashMap<String, String>,
     /// Chats opened from a delegation whose call has not run yet, by the
@@ -968,9 +967,6 @@ struct PendingSteer {
     id: QueueItemId,
     text: String,
     draft: InputDraft,
-    /// Sent by the agent, whose task hands it back if never read, so the
-    /// user is never asked to resend it.
-    from_agent: bool,
 }
 
 struct PendingPatternSuggestions {
@@ -1315,9 +1311,7 @@ impl App {
             restore_event_tx: None,
             session_event_tx: None,
             restoring: Arc::new(AtomicBool::new(false)),
-            subagent_steers: HashMap::new(),
-            pending_subagent_steers: HashMap::new(),
-            subagent_replacements: HashMap::new(),
+            task_guidance: None,
             unsent_subagent_steers: HashMap::new(),
             parent_task_ids: HashMap::new(),
             pending_delegations: HashSet::new(),
@@ -1600,7 +1594,7 @@ impl App {
 
     fn active_subagent_has_composer(&self) -> bool {
         self.active_subagent_id().is_some_and(|id| {
-            self.subagent_steers.contains_key(id)
+            self.task_guidance_holds(id)
                 || self.task_continuation_target(id).is_some()
                 || self
                     .task_continuation
@@ -4613,7 +4607,14 @@ impl App {
         !self.is_main_chat()
             && self
                 .active_subagent_id()
-                .is_some_and(|id| self.subagent_steers.contains_key(id))
+                .is_some_and(|id| self.task_guidance_holds(id))
+    }
+
+    /// Whether `task_id` runs and reads its guidance in this process.
+    pub(super) fn task_guidance_holds(&self, task_id: &str) -> bool {
+        self.task_guidance
+            .as_ref()
+            .is_some_and(|registry| registry.holds(task_id))
     }
 
     /// `Ctrl+X g` and `Ctrl+X x`, and their controls, in a task's chat.
@@ -4669,125 +4670,72 @@ impl App {
             .task_continuation
             .as_ref()
             .is_some_and(|pending| pending.task_id() == task_id);
-        let tx = match self.subagent_steers.get(task_id) {
-            Some(tx) if !continuing => tx.clone(),
-            _ if admission == PromptAdmission::Interrupt => {
+        let interrupt = admission == PromptAdmission::Interrupt;
+        let guided = match &self.task_guidance {
+            Some(registry) if !continuing => {
+                registry.guide(task_id, self.task_input(&sub), interrupt)
+            }
+            _ => None,
+        };
+        match guided {
+            Some(_) if interrupt => {
+                self.release_task_interactions(task_id);
+                Ok(())
+            }
+            Some(_) => Ok(()),
+            None if interrupt => {
                 self.subagent_input_box
                     .set_state(InputState::new(sub.draft, sub.images));
                 self.flash(TASK_NOT_RUNNING.into());
-                return Err(TASK_NOT_RUNNING.into());
+                Err(TASK_NOT_RUNNING.into())
             }
-            _ => {
-                return self
-                    .start_task_continuation(task_id, sub)
-                    .map_err(str::to_owned);
-            }
-        };
-        let Submission {
-            text,
-            images,
-            mentions,
-            commits,
-            draft,
-        } = sub;
-        let input = AgentInput {
-            message: text.clone(),
+            None => self
+                .start_task_continuation(task_id, sub)
+                .map_err(str::to_owned),
+        }
+    }
+
+    fn task_input(&self, sub: &Submission) -> AgentInput {
+        AgentInput {
+            message: sub.text.clone(),
             mode: AgentMode::Build,
             plan: self.named_plan(),
-            images,
+            images: sub.images.clone(),
             documents: Vec::new(),
-            mentions,
-            commits,
+            mentions: sub.mentions.clone(),
+            commits: sub.commits.clone(),
             preamble: Vec::new(),
             thinking: self.state.thinking.clone(),
             fast: self.state.fast,
             prompt: None,
             resume: false,
             message_id: None,
-        };
-        let pending = self
-            .pending_subagent_steers
-            .entry(task_id.to_owned())
-            .or_default();
-        if admission != PromptAdmission::Interrupt {
-            let id = tx.push(input);
-            pending.push_back(PendingSteer {
-                id,
-                text,
-                draft,
-                from_agent: false,
-            });
-            return Ok(());
         }
-        let replacement = tx.replace(input);
-        pending.push_back(PendingSteer {
-            id: replacement.id,
-            text,
-            draft,
-            from_agent: false,
-        });
-        self.adopt_task_replacement(task_id, replacement.id, replacement.superseded);
-        Ok(())
     }
 
-    /// Lists guidance queued on a running task, the agent's or a user's from
-    /// another client, beside what this tab sent, unless the task already
-    /// read it.
-    fn task_guidance_queued(
-        &mut self,
-        task_id: &str,
-        id: QueueItemId,
-        text: String,
-        interrupt: bool,
-        superseded: Option<QueueItemId>,
-        origin: GuidanceOrigin,
-    ) {
-        if self
-            .subagent_steers
-            .get(task_id)
-            .is_some_and(|queue| queue.entries().iter().all(|entry| entry.id != id))
-        {
-            return;
-        }
-        let draft = InputDraft {
-            text: text.clone(),
-            paste_ranges: Vec::new(),
-        };
-        self.pending_subagent_steers
-            .entry(task_id.to_owned())
-            .or_default()
-            .push_back(PendingSteer {
-                id,
-                text,
-                draft,
-                from_agent: origin == GuidanceOrigin::Agent,
-            });
-        if interrupt {
-            self.adopt_task_replacement(task_id, id, superseded);
+    /// Moves a user's guidance that a task ended without reading into the tab's unsent list,
+    /// under the ids it waited under. An edit saved there first keeps its text.
+    pub(crate) fn hear_task_guidance(&mut self, change: TaskGuidanceChange) {
+        if !change.withdrawn.is_empty() {
+            let unsent = self
+                .unsent_subagent_steers
+                .entry(change.task_id)
+                .or_default();
+            for guidance in change.withdrawn {
+                if unsent.iter().all(|item| item.id != guidance.id) {
+                    unsent.push_back(PendingSteer {
+                        id: guidance.id,
+                        draft: InputDraft {
+                            text: guidance.text.clone(),
+                            paste_ranges: Vec::new(),
+                        },
+                        text: guidance.text,
+                    });
+                }
+            }
+            self.flash(STEER_NOT_CONSUMED_MSG.into());
         }
         self.clamp_active_queue_focus();
-    }
-
-    /// Records `id` as the task's replacement, which leads its queue the way
-    /// Replacing leads the panel, so moving guidance never crosses it.
-    pub(super) fn adopt_task_replacement(
-        &mut self,
-        task_id: &str,
-        id: QueueItemId,
-        superseded: Option<QueueItemId>,
-    ) {
-        if let Some(pending) = self.pending_subagent_steers.get_mut(task_id) {
-            pending.retain(|item| Some(item.id) != superseded);
-            if let Some(item) = pending
-                .iter()
-                .position(|item| item.id == id)
-                .and_then(|index| pending.remove(index))
-            {
-                pending.push_front(item);
-            }
-        }
-        self.subagent_replacements.insert(task_id.to_owned(), id);
-        self.release_task_interactions(task_id);
     }
 
     /// A replaced turn takes its open question and auth wait with it, as a
@@ -5063,40 +5011,6 @@ impl App {
         }
     }
 
-    /// Withdraws the user's unread steers into the unsent list. The agent's
-    /// stay queued: the task's settlement hands them back to the agent.
-    fn preserve_unconsumed_steers(&mut self, task_id: &str) {
-        self.subagent_replacements.remove(task_id);
-        self.subagent_controls.remove(task_id);
-        let queue = self.subagent_steers.remove(task_id);
-        let Some(pending) = self.pending_subagent_steers.remove(task_id) else {
-            return;
-        };
-        let unsent: VecDeque<_> = pending
-            .into_iter()
-            .filter(|item| {
-                !item.from_agent
-                    && queue
-                        .as_ref()
-                        .is_some_and(|queue| queue.remove(item.id).is_some())
-            })
-            .collect();
-        if !unsent.is_empty() {
-            self.unsent_subagent_steers
-                .entry(task_id.to_owned())
-                .or_default()
-                .extend(unsent);
-            self.flash(STEER_NOT_CONSUMED_MSG.into());
-        }
-    }
-
-    fn preserve_all_unconsumed_steers(&mut self) {
-        let task_ids: Vec<_> = self.pending_subagent_steers.keys().cloned().collect();
-        for task_id in task_ids {
-            self.preserve_unconsumed_steers(&task_id);
-        }
-    }
-
     fn dispatch_override(&self, key: KeyEvent, leader: bool) -> bool {
         let snap = self.keymap_reader.load();
         for entry in &snap.entries {
@@ -5368,11 +5282,7 @@ impl App {
         self.pending_input = PendingInput::None;
         self.finish_subagents(TaskOutcome::Killed, CANCELLED_TEXT);
         self.question_subagent = None;
-        self.preserve_all_unconsumed_steers();
-        self.subagent_steers.clear();
         self.subagent_controls.clear();
-        self.pending_subagent_steers.clear();
-        self.subagent_replacements.clear();
         self.show_main_cancel();
         if !preserve_queue {
             self.queue.drop_waiting();
@@ -5413,7 +5323,7 @@ impl App {
         self.sync_subagents();
         self.sync_todo_panel();
         self.clear_auth_waiter(Some(&task_id));
-        self.preserve_unconsumed_steers(&task_id);
+        self.subagent_controls.remove(&task_id);
         // The tool the form was parked on is gone, so the form goes with it.
         if self.question_subagent.as_deref() == Some(task_id.as_str()) {
             self.close_blocking_question();
@@ -5774,7 +5684,7 @@ impl App {
             {
                 return vec![];
             }
-            self.preserve_unconsumed_steers(task_id);
+            self.subagent_controls.remove(task_id);
             let items = crate::history_items(messages);
             if parent_tool_use_id == task_id {
                 self.state
@@ -6396,17 +6306,7 @@ impl App {
             AgentEvent::SettingsChanged { model, thinking } => {
                 return self.settings_changed(chat_idx, main_agent, model, thinking);
             }
-            AgentEvent::TaskGuidanceQueued {
-                task_id,
-                id,
-                text,
-                interrupt,
-                superseded,
-                origin,
-            } => {
-                self.task_guidance_queued(&task_id, id, text, interrupt, superseded, origin);
-                return vec![];
-            }
+            AgentEvent::TaskGuidanceQueued { .. } => return vec![],
             event => event,
         };
 
@@ -6444,14 +6344,8 @@ impl App {
             ChatEventResult::QueueBatchConsumed { items } => {
                 if chat_idx == 0 {
                     self.on_queue_batch_consumed(&items);
-                } else if let Some(task_id) = subagent_id {
+                } else if subagent_id.is_some() {
                     self.chats[chat_idx].show_consumed_prompts(&items);
-                    if let Some(pending) = self.pending_subagent_steers.get_mut(&task_id) {
-                        pending.retain(|queued| items.iter().all(|item| item.id != queued.id));
-                        if pending.is_empty() {
-                            self.pending_subagent_steers.remove(&task_id);
-                        }
-                    }
                     self.clamp_active_queue_focus();
                 }
                 return vec![];
@@ -6459,27 +6353,27 @@ impl App {
             result => result,
         };
 
-        if let ChatEventResult::QueueItemConsumed { id, text, images } = result {
+        if let ChatEventResult::QueueItemConsumed {
+            id,
+            text,
+            images,
+            replaced,
+        } = result
+        {
             let display = format_with_images(&text, images.len());
             let images = Arc::from(images);
             if chat_idx == 0 {
                 self.on_queue_item_consumed(id, display, images);
-            } else if let Some(task_id) = subagent_id {
-                if self.subagent_replacements.get(&task_id) == Some(&id) {
-                    self.subagent_replacements.remove(&task_id);
+            } else if let Some(task_id) = &subagent_id {
+                if replaced {
                     let chat = &mut self.chats[chat_idx];
                     chat.flush();
                     chat.cancel_in_progress();
                     chat.push(DisplayMessage::new(DisplayRole::Error, CANCEL_MSG.into()));
                     self.sync_todo_panel();
+                    self.release_task_interactions(task_id);
                 }
                 self.chats[chat_idx].show_user_prompt(display, images);
-                if let Some(pending) = self.pending_subagent_steers.get_mut(&task_id) {
-                    pending.retain(|queued| queued.id != id);
-                    if pending.is_empty() {
-                        self.pending_subagent_steers.remove(&task_id);
-                    }
-                }
                 self.clamp_active_queue_focus();
             }
             return vec![];
@@ -6646,9 +6540,6 @@ impl App {
             .parent_task_ids
             .insert(parent_tool_use_id.clone(), task_id.clone())
             .is_none();
-        if let Some(ref tx) = subagent.steer_tx {
-            self.subagent_steers.insert(task_id.clone(), tx.clone());
-        }
         if let Some(control) = &subagent.control {
             self.subagent_controls
                 .insert(task_id.clone(), control.clone());

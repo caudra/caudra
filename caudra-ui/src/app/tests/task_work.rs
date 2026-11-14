@@ -3,6 +3,8 @@ use test_case::test_case;
 
 const TODO_NEXT_CALL: &str = "sticky-todo-next-call";
 
+const OTHER_TASK_ID: &str = "task2";
+
 const TODO_PANEL_WIDTH: u16 = 120;
 
 const LATE_MODEL_SPEC: &str = "zai/glm-5";
@@ -899,19 +901,7 @@ fn turn_complete_accumulates_usage_by_model() {
 
 #[test]
 fn subagent_paste_submits_expanded() {
-    let mut app = test_app();
-    app.run_id = 1;
-    let (steer_tx, _steer_rx) = caudra_agent::steering_queue();
-    let mut info = subagent_info(TASK_ID, RESEARCH_NAME);
-    info.steer_tx = Some(steer_tx.clone());
-    app.update(subagent_msg_with_info(
-        AgentEvent::TextDelta {
-            text: "working".into(),
-        },
-        info,
-    ));
-    app.active_chat = 1;
-    app.sync_subagent_input_target();
+    let (mut app, steer_tx, _steer_rx) = focused_task_composer();
 
     app.update(Msg::Paste("a\nb\nc".into()));
     assert_eq!(
@@ -928,7 +918,7 @@ fn subagent_paste_submits_expanded() {
 fn a_task_steer_keeps_the_session_plan() {
     const STEER: &str = "check the plan's second step";
 
-    let (mut app, steer_queue) = focused_task_composer();
+    let (mut app, steer_queue, _steer_rx) = focused_task_composer();
     app.state.plan = PlanState::Drafting(PathBuf::from(HANDOFF_PLAN_FILE));
     app.subagent_input_box.set_input(STEER.into());
 
@@ -941,7 +931,7 @@ fn a_task_steer_keeps_the_session_plan() {
 
 #[test]
 fn slash_opens_the_palette_in_a_task_composer() {
-    let (mut app, _steer_tx) = focused_task_composer();
+    let (mut app, _steer_tx, _steer_rx) = focused_task_composer();
 
     type_slash(&mut app);
 
@@ -950,7 +940,7 @@ fn slash_opens_the_palette_in_a_task_composer() {
 
 #[test]
 fn task_composer_executes_an_allowed_command() {
-    let (mut app, steer_tx) = focused_task_composer();
+    let (mut app, steer_tx, _steer_rx) = focused_task_composer();
 
     type_and_submit(&mut app, "/help");
 
@@ -964,7 +954,7 @@ fn task_composer_executes_an_allowed_command() {
 #[test_case("/model next" ; "model_next")]
 #[test_case("/goal" ; "goal")]
 fn task_composer_blocks_a_main_only_command(command: &str) {
-    let (mut app, steer_tx) = focused_task_composer();
+    let (mut app, steer_tx, _steer_rx) = focused_task_composer();
 
     let actions = type_and_submit(&mut app, command);
 
@@ -978,7 +968,7 @@ fn task_composer_blocks_a_main_only_command(command: &str) {
 #[test_case(false ; "command")]
 #[test_case(true ; "footer_chip")]
 fn a_task_model_pick_targets_the_task(from_footer: bool) {
-    let (mut app, _steer_tx) = focused_task_composer();
+    let (mut app, _steer_tx, _steer_rx) = focused_task_composer();
     let session_model = app.state.model.spec();
     if from_footer {
         click_status(&mut app, StatusBarHitTarget::Model);
@@ -998,7 +988,7 @@ fn a_task_model_pick_targets_the_task(from_footer: bool) {
 
 #[test]
 fn run_cmdline_reports_main_only_commands_in_a_task_view() {
-    let (mut app, _steer_tx) = focused_task_composer();
+    let (mut app, _steer_tx, _steer_rx) = focused_task_composer();
 
     let error = app.run_cmdline("/compact", 0).err();
 
@@ -1008,7 +998,7 @@ fn run_cmdline_reports_main_only_commands_in_a_task_view() {
 #[test]
 fn custom_command_steers_the_focused_task() {
     const RENDERED: &str = "check the retry path";
-    let (mut app, steer_tx) = focused_task_composer();
+    let (mut app, steer_tx, _steer_rx) = focused_task_composer();
     with_custom_command(&mut app, "audit", RENDERED);
 
     let actions = type_and_submit(&mut app, "/project:audit");
@@ -1022,9 +1012,9 @@ fn custom_command_steers_the_focused_task() {
 #[test]
 fn custom_command_falls_back_to_main_when_the_task_cannot_be_steered() {
     const RENDERED: &str = "check the retry path";
-    let (mut app, _steer_tx) = focused_task_composer();
+    let (mut app, _steer_tx, steer_rx) = focused_task_composer();
     with_custom_command(&mut app, "audit", RENDERED);
-    app.subagent_steers.remove(TASK_ID);
+    drop(steer_rx);
     app.chats[app.active_chat].mark_finished(TaskOutcome::Done, DONE_TEXT);
 
     let actions = app.execute_command(cmd("/project:audit"), 0);
@@ -1036,7 +1026,7 @@ fn custom_command_falls_back_to_main_when_the_task_cannot_be_steered() {
 fn file_picker_inserts_into_the_focused_task_composer() {
     const PATH: &str = "src/main.rs";
     const MENTION: &str = "@src/main.rs";
-    let (mut app, _steer_tx) = focused_task_composer();
+    let (mut app, _steer_tx, _steer_rx) = focused_task_composer();
 
     app.handle_file_picker_action(FilePickerModalAction::Select(PATH.into()));
 
@@ -1046,7 +1036,7 @@ fn file_picker_inserts_into_the_focused_task_composer() {
 
 #[test]
 fn ctrl_shortcuts_reach_a_focused_task_composer() {
-    let (mut app, _steer_tx) = focused_task_composer();
+    let (mut app, _steer_tx, _steer_rx) = focused_task_composer();
 
     app.update(Msg::Key(kb::FILE_PICKER.to_key_event()));
     assert!(app.file_picker.is_open(), "Ctrl+S");
@@ -1071,7 +1061,7 @@ fn a_read_only_task_takes_search_but_not_the_file_picker() {
 
 #[test]
 fn switching_tasks_closes_the_palette() {
-    let (mut app, _steer_tx) = focused_task_composer();
+    let (mut app, _steer_tx, _steer_rx) = focused_task_composer();
     type_slash(&mut app);
     assert!(app.command_palette.is_active());
 
@@ -1085,45 +1075,23 @@ fn switching_tasks_closes_the_palette() {
 fn unconsumed_subagent_steer_remains_unsent_on_close() {
     const STEER: &str = "do not change the public API";
 
-    let mut app = test_app();
-    app.run_id = 1;
-    let (steer_tx, _steer_rx) = caudra_agent::steering_queue();
-    let mut info = subagent_info(TASK_ID, RESEARCH_NAME);
-    info.steer_tx = Some(steer_tx);
-    app.update(subagent_msg_with_info(
-        AgentEvent::TextDelta {
-            text: "working".into(),
-        },
-        info,
-    ));
-    app.active_chat = 1;
-    app.sync_subagent_input_target();
+    let (mut app, _steer_tx, _steer_rx) = focused_task_composer();
     app.subagent_input_box.set_input(STEER.into());
     app.update(Msg::Key(key(KeyCode::Enter)));
     close_subagent_transcript(&mut app, TASK_ID);
 
     assert_eq!(app.subagent_input_box.buffer.value(), "");
-    assert!(!app.subagent_steers.contains_key(TASK_ID));
-    assert!(!app.pending_subagent_steers.contains_key(TASK_ID));
+    assert!(!app.task_guidance_holds(TASK_ID));
+    assert!(task_steers(&app).is_empty());
     assert_eq!(app.unsent_subagent_steers[TASK_ID][0].text, STEER);
 }
 
+/// A main run's error leaves a task's guidance waiting until the task itself ends, which
+/// withdraws it into the unsent list.
 #[test]
 fn main_error_preserves_unconsumed_subagent_steers_as_unsent() {
     const STEER: &str = "keep this guidance";
-    let mut app = test_app();
-    app.run_id = 1;
-    let (steer_queue, _receiver) = caudra_agent::steering_queue();
-    let mut info = subagent_info(TASK_ID, RESEARCH_NAME);
-    info.steer_tx = Some(steer_queue);
-    app.update(subagent_msg_with_info(
-        AgentEvent::TextDelta {
-            text: "working".into(),
-        },
-        info,
-    ));
-    app.active_chat = 1;
-    app.sync_subagent_input_target();
+    let (mut app, _steer_queue, _receiver) = focused_task_composer();
     app.subagent_input_box.set_input(STEER.into());
     app.update(Msg::Key(key(KeyCode::Enter)));
     app.active_chat = 0;
@@ -1131,9 +1099,11 @@ fn main_error_preserves_unconsumed_subagent_steers_as_unsent() {
     app.update(agent_msg(AgentEvent::Error {
         message: "provider failed".into(),
     }));
+    assert_eq!(task_steers(&app)[0].text, STEER);
+    close_subagent_transcript(&mut app, TASK_ID);
 
     assert_eq!(app.unsent_subagent_steers[TASK_ID][0].text, STEER);
-    assert!(!app.pending_subagent_steers.contains_key(TASK_ID));
+    assert!(task_steers(&app).is_empty());
 }
 
 #[test]
@@ -1281,7 +1251,7 @@ fn a_subagent_withdraws_only_its_own_form() {
 /// next composer answering keys the reader aimed at a transcript.
 #[test]
 fn switching_chats_returns_the_navigation_keys_to_the_composer() {
-    let mut app = steerable_task_app();
+    let (mut app, _steer_rx) = steerable_task_app();
     fill_transcript(&mut app);
     app.update(Msg::Key(kb::PAGE_UP.to_key_event()));
     assert_eq!(app.key_focus, KeyFocus::Transcript, "{FOCUS_TAKEN}");
@@ -1651,7 +1621,17 @@ fn sticky_todos_focused_resumption_refreshes_the_task_name(cached: bool) {
 fn a_running_task_composer_gives_its_todo_hint_slot_to_guide_and_replace() {
     let mut app = sticky_todo_app();
     let (steer_tx, _steer_rx) = caudra_agent::steering_queue();
-    app.subagent_steers.insert(TODO_FIRST_ID.into(), steer_tx);
+    let mut info = subagent_info(TODO_FIRST_ID, TODO_FIRST_NAME);
+    info.steer_tx = Some(steer_tx);
+    with_task_guidance(&mut app).observe_as_session(&Envelope {
+        event: AgentEvent::TextDelta {
+            text: String::new(),
+        },
+        subagent: Some(info),
+        run_id: app.run_id,
+        task: None,
+        workflow: None,
+    });
     app.focus_task(TODO_FIRST_ID).unwrap();
     let _ = rendered(&mut app);
     assert!(app.chord_hint_hit.is_none());
@@ -1988,12 +1968,15 @@ fn replace_in_a_task_chat_stops_its_turn_and_supersedes_the_waiting_replacement(
     );
 }
 
-#[test]
-fn a_consumed_task_replacement_marks_the_cancelled_turn_before_its_prompt() {
-    let (mut app, steer_queue, _receiver) = running_task_chat();
+/// The task says which consumed item was its replacement, and only that one marks the turn
+/// it stopped as cancelled before its prompt.
+#[test_case(true; "a_replacement")]
+#[test_case(false; "guidance")]
+fn a_consumed_replacement_cancels_the_turn_on_screen(replaced: bool) {
+    let (mut app, steer_queue, receiver) = running_task_chat();
     app.subagent_input_box.set_input(TASK_REPLACEMENT.into());
     press_chord(&mut app, chord::INTERRUPT_PROMPT);
-    let id = steer_queue.entries()[0].id;
+    let (id, _) = receiver.take_replacement().unwrap();
     let mut info = subagent_info(TASK_ID, RESEARCH_NAME);
     info.steer_tx = Some(steer_queue.clone());
 
@@ -2003,22 +1986,51 @@ fn a_consumed_task_replacement_marks_the_cancelled_turn_before_its_prompt() {
             message_id: None,
             text: TASK_REPLACEMENT.into(),
             images: Vec::new(),
+            replaced,
         },
         info,
     ));
 
-    assert!(app.subagent_replacements.is_empty());
     assert!(app.active_queue_entries().is_empty());
     let chat = &app.chats[1];
     let count = chat.message_count();
-    assert_eq!(chat.message_at(count - 2).unwrap().text, CANCEL_MSG);
+    let cancelled = (0..count).any(|index| chat.message_at(index).unwrap().text == CANCEL_MSG);
+    assert_eq!(cancelled, replaced);
+    if replaced {
+        assert_eq!(chat.message_at(count - 2).unwrap().text, CANCEL_MSG);
+    }
     assert_eq!(chat.last_message_text(), TASK_REPLACEMENT);
+}
+
+/// A replacement the agent or another client queued takes the task's open question with the
+/// turn it stopped.
+#[test_case(true; "a_replacement")]
+#[test_case(false; "guidance")]
+fn a_consumed_replacement_closes_the_tasks_question(replaced: bool) {
+    let mut app = app_with_subagent();
+    app.update(subagent_msg(server_question(None), TASK_ID, None));
+    assert!(app.question_form.is_open());
+
+    app.update(subagent_msg(
+        AgentEvent::QueueItemConsumed {
+            id: QueueItemId::new(),
+            message_id: None,
+            text: TASK_REPLACEMENT.into(),
+            images: Vec::new(),
+            replaced,
+        },
+        TASK_ID,
+        None,
+    ));
+
+    assert_eq!(app.question_form.is_open(), !replaced);
+    assert_eq!(app.question_subagent.is_none(), replaced);
 }
 
 #[test]
 fn replacing_a_task_that_stopped_returns_the_draft() {
-    let (mut app, _steer_queue, _receiver) = running_task_chat();
-    app.subagent_steers.remove(TASK_ID);
+    let (mut app, steer_queue, receiver) = running_task_chat();
+    drop(receiver);
     app.subagent_input_box.set_input(TASK_REPLACEMENT.into());
 
     let actions = app.handle_task_admission(caudra_agent::PromptAdmission::Interrupt);
@@ -2026,53 +2038,61 @@ fn replacing_a_task_that_stopped_returns_the_draft() {
     assert!(actions.is_empty());
     assert_eq!(app.status_bar.flash_text(), Some(TASK_NOT_RUNNING));
     assert_eq!(app.subagent_input_box.buffer.value(), TASK_REPLACEMENT);
-    assert!(app.subagent_replacements.is_empty());
+    assert!(steer_queue.entries().is_empty());
 }
 
 #[test]
-fn subagent_together_delivery_is_scoped_to_that_task() {
-    let mut app = test_app();
-    app.run_id = 1;
-    let (steer_queue, _receiver) = caudra_agent::steering_queue();
-    let mut info = subagent_info(TASK_ID, RESEARCH_NAME);
-    info.steer_tx = Some(steer_queue.clone());
-    app.update(subagent_msg_with_info(
-        AgentEvent::TextDelta {
-            text: "working".into(),
-        },
-        info,
-    ));
-    app.active_chat = 1;
-    app.sync_subagent_input_target();
+fn toggling_task_delivery_reaches_the_registry() {
+    let (mut app, steer_queue, _receiver) = focused_task_composer();
+    let (other_queue, _other_receiver) = caudra_agent::steering_queue();
+    let mut other = subagent_info(OTHER_TASK_ID, RESEARCH_NAME);
+    other.steer_tx = Some(other_queue.clone());
+    app.task_guidance
+        .as_ref()
+        .expect(REGISTRY_HELD)
+        .observe_as_session(&Envelope {
+            event: AgentEvent::TextDelta {
+                text: String::new(),
+            },
+            subagent: Some(other),
+            run_id: app.run_id,
+            task: None,
+            workflow: None,
+        });
     app.subagent_input_box.set_input("first".into());
     app.update(Msg::Key(key(KeyCode::Enter)));
     app.focus_active_queue();
 
     app.update(Msg::Key(key(KeyCode::Char('b'))));
 
+    let together = caudra_agent::QueueDelivery::TogetherNextTurn;
+    assert_eq!(steer_queue.delivery(), together);
+    assert_eq!(app.active_queue_delivery(), Some(together));
+    let separate = caudra_agent::QueueDelivery::Separate;
+    assert_eq!(app.queue.delivery(), separate);
+    assert_eq!(other_queue.delivery(), separate);
+}
+
+#[test]
+fn guiding_a_task_the_registry_no_longer_holds_continues_it() {
+    let (mut app, steer_queue, receiver) = running_task_chat();
+    drop(receiver);
+    app.subagent_input_box.set_input(TASK_GUIDANCE.into());
+
+    app.handle_task_admission(caudra_agent::PromptAdmission::Steer);
+
+    assert!(steer_queue.entries().is_empty());
+    assert_eq!(app.subagent_input_box.buffer.value(), TASK_GUIDANCE);
     assert_eq!(
-        steer_queue.delivery(),
-        caudra_agent::QueueDelivery::TogetherNextTurn
+        app.status_bar.flash_text(),
+        Some(crate::app::tasks::CONTINUATION_UNAVAILABLE)
     );
-    assert_eq!(app.queue.delivery(), caudra_agent::QueueDelivery::Separate);
 }
 
 #[test]
 fn finished_task_mouse_action_moves_unsent_item_to_main() {
     const STEER: &str = "report the failure";
-    let mut app = test_app();
-    app.run_id = 1;
-    let (steer_queue, _receiver) = caudra_agent::steering_queue();
-    let mut info = subagent_info(TASK_ID, RESEARCH_NAME);
-    info.steer_tx = Some(steer_queue);
-    app.update(subagent_msg_with_info(
-        AgentEvent::TextDelta {
-            text: "working".into(),
-        },
-        info,
-    ));
-    app.active_chat = 1;
-    app.sync_subagent_input_target();
+    let (mut app, _steer_queue, _receiver) = focused_task_composer();
     app.subagent_input_box.set_input(STEER.into());
     app.update(Msg::Key(key(KeyCode::Enter)));
     close_subagent_transcript(&mut app, TASK_ID);
@@ -2165,12 +2185,12 @@ fn focused_task_context_command_is_local(
     expected_open: bool,
     expected_flash: Option<&str>,
 ) {
-    let mut app = steerable_task_app();
+    let (mut app, _steer_rx) = steerable_task_app();
 
     let actions = type_and_submit(&mut app, command);
 
     assert!(actions.is_empty());
-    assert!(app.subagent_steers[TASK_ID].entries().is_empty());
+    assert!(task_steers(&app).is_empty());
     assert_eq!(app.context_modal.is_open(), expected_open);
     assert_eq!(app.status_bar.flash_text(), expected_flash);
 }
@@ -2189,10 +2209,10 @@ fn tools_command_is_local_in_both_the_main_chat_and_a_task(
     assert_eq!(app.tools_modal.is_open(), expected_open);
     assert_eq!(app.status_bar.flash_text(), expected_flash);
 
-    let mut task = steerable_task_app();
+    let (mut task, _steer_rx) = steerable_task_app();
     let actions = type_and_submit(&mut task, command);
     assert!(actions.is_empty());
-    assert!(task.subagent_steers[TASK_ID].entries().is_empty());
+    assert!(task_steers(&task).is_empty());
     assert_eq!(task.tools_modal.is_open(), expected_open);
 }
 
@@ -2209,10 +2229,10 @@ fn skills_command_is_local_in_both_the_main_chat_and_a_task(
     assert_eq!(app.skills_modal.is_open(), expected_open);
     assert_eq!(app.status_bar.flash_text(), expected_flash);
 
-    let mut task = steerable_task_app();
+    let (mut task, _steer_rx) = steerable_task_app();
     let actions = type_and_submit(&mut task, command);
     assert!(actions.is_empty());
-    assert!(task.subagent_steers[TASK_ID].entries().is_empty());
+    assert!(task_steers(&task).is_empty());
     assert_eq!(task.skills_modal.is_open(), expected_open);
 }
 
@@ -2760,10 +2780,11 @@ fn single_or_stale_esc_in_subagent_flashes() {
 #[test_case(true, LONG_FLASH_DURATION ; "composer_with_long_ordinary_flash")]
 fn task_esc_confirmation_uses_fixed_window(steerable: bool, flash_duration: Duration) {
     for (elapsed, confirmed) in CONFIRMATION_TIMINGS {
-        let mut app = if steerable {
-            focused_task_composer().0
+        let (mut app, _steer_rx) = if steerable {
+            let (app, _steer_tx, steer_rx) = focused_task_composer();
+            (app, Some(steer_rx))
         } else {
-            app_with_active_subagent()
+            (app_with_active_subagent(), None)
         };
         assert_eq!(app.active_subagent_has_composer(), steerable);
         app.status_bar.flash_duration = flash_duration;

@@ -296,7 +296,7 @@ pub(super) async fn spawn_prepared_session(
     let session_ref = params.session_id.clone();
     let session_id = session_ref.id();
     let state_dir = store.dir.clone();
-    let task_guidance = TaskGuidance::default();
+    let task_guidance = TaskGuidance::new(params.tab.guidance_end);
     let background = if background_enabled {
         start_background(state_dir.clone(), session_id, &task_guidance).await
     } else {
@@ -4203,6 +4203,7 @@ mod tests {
         ClientAutomations, NativeSubscription, PlanEntry, SelectedMode, SessionEvent,
     };
     use crate::session_fork::{BeforePrompt, last_prompt};
+    use crate::task_guidance::GuidanceEnd;
     #[cfg(unix)]
     use crate::tools::WORKFLOW_TOOL_NAME;
 
@@ -5298,6 +5299,61 @@ mod tests {
                 result[UNDELIVERED_GUIDANCE_FIELD],
                 serde_json::json!([CHANGE_PROMPT])
             );
+        });
+    }
+
+    /// A tab that lists what its tasks never read takes a user's unread guidance back instead
+    /// of handing it to the agent.
+    #[test]
+    fn a_tab_session_withdraws_a_users_unread_guidance() {
+        smol::block_on(async {
+            let session = tab_session(TabRuntime {
+                guidance_end: GuidanceEnd::Withdraw,
+                ..TabRuntime::default()
+            });
+            let handle = session.spawn_session(false, None, true).await;
+            let tasks = handle.background.as_ref().unwrap();
+            let (_responses, _starts, task_id) = background_child(tasks, CONTROL_TASK_ID).await;
+            within(
+                NO_CONTROL_REPLY,
+                request_guide(&handle, &task_id, false).recv_async(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let changes = handle.task_guidance.changes();
+
+            tasks.cancel(&task_id).await.unwrap();
+            let withdrawn = within(TASK_NEVER_SETTLED, async {
+                loop {
+                    let change = changes.recv_async().await.unwrap();
+                    if !change.withdrawn.is_empty() {
+                        return change.withdrawn;
+                    }
+                }
+            })
+            .await;
+            within(TASK_NEVER_SETTLED, async {
+                loop {
+                    let changed = tasks.listen();
+                    if tasks.active_count() == 0 {
+                        return;
+                    }
+                    changed.await;
+                }
+            })
+            .await;
+            let result = tasks.status(&task_id).unwrap().result.unwrap();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(
+                withdrawn
+                    .iter()
+                    .map(|guidance| guidance.text.as_str())
+                    .collect::<Vec<_>>(),
+                [CHANGE_PROMPT]
+            );
+            assert_eq!(result.get(UNDELIVERED_GUIDANCE_FIELD), None);
         });
     }
 

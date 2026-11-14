@@ -447,15 +447,14 @@ fn decisions_command_opens_the_modal_without_changing_permissions(
 #[test_case("/DECISIONS", None; "uppercase")]
 #[test_case("/decisions unexpected", Some(DECISIONS_USAGE); "argument")]
 fn decisions_command_submission_stays_local(command: &str, expected_flash: Option<&str>) {
-    for mut app in [test_app(), steerable_task_app()] {
+    let (task, _steer_rx) = steerable_task_app();
+    for mut app in [test_app(), task] {
         let actions = type_and_submit(&mut app, command);
         assert!(actions.is_empty());
         assert_eq!(app.status_bar.flash_text(), expected_flash);
         assert_eq!(app.decisions_modal.is_open(), expected_flash.is_none());
         assert!(app.queue.is_empty());
-        if let Some(steers) = app.subagent_steers.get(TASK_ID) {
-            assert!(steers.entries().is_empty());
-        }
+        assert!(task_steers(&app).is_empty());
     }
 }
 
@@ -1241,7 +1240,7 @@ fn a_held_backspace_keeps_deleting_the_btw_follow_up(kind: KeyEventKind) {
 
 #[test]
 fn a_stopped_task_aside_tells_clients_it_was_cancelled() {
-    let mut app = focused_task_btw_app();
+    let (mut app, _steer_rx) = focused_task_btw_app();
     let _live = task_btw_source(&mut app, TaskSource::Live, true);
     let received = attach_aside_client(&app);
     let AsideAdmission::Started { run_id, .. } = controlled_aside(

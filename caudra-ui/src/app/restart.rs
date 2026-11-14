@@ -680,6 +680,7 @@ mod tests {
                 message_id: None,
                 text: QUEUED_PROMPT.into(),
                 images: Vec::new(),
+                replaced: false,
             }
         };
         start_queued_run(&mut app, 1);

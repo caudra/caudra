@@ -2978,6 +2978,7 @@ mod tests {
                 message_id: input.message_id,
                 text: input.message,
                 images: Vec::new(),
+                replaced: false,
             }))
             .unwrap();
         events

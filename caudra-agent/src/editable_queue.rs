@@ -123,6 +123,8 @@ pub enum QueueChangeRefusal {
     Closed,
     #[error("the session is already stopping a run")]
     Busy,
+    #[error("the agent sent the entry, which only it changes")]
+    FromAgent,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -774,11 +776,16 @@ fn lane(steer: &Steer) -> Option<PromptAdmission> {
     Some(steer.admission)
 }
 
-/// Removes the waiting replacement other than `keep`, returning its id.
+/// Removes the waiting replacement other than `keep`, returning its id. The agent's is never
+/// dropped: it waits on as guidance under its id.
 fn drop_replacement(items: &mut VecDeque<Item<Steer>>, keep: QueueItemId) -> Option<QueueItemId> {
     let index = items
         .iter()
         .position(|item| item.id != keep && is_replacement(&item.value))?;
+    if items[index].value.origin == GuidanceOrigin::Agent {
+        items[index].value.admission = PromptAdmission::Steer;
+        return None;
+    }
     items.remove(index).map(|item| item.id)
 }
 
@@ -837,7 +844,8 @@ impl SteeringQueue {
     }
 
     /// Queues `input` as the task's next turn and stops the turn it is
-    /// running. A replacement still waiting is dropped in its favour.
+    /// running. A user's replacement still waiting is dropped in its favour, and the agent's
+    /// waits on as guidance.
     pub fn replace(&self, input: AgentInput) -> Replacement {
         self.send(GuidanceOrigin::User, input, true)
     }
@@ -893,6 +901,15 @@ impl SteeringQueue {
     /// Whether the task that read this queue is gone.
     pub(crate) fn is_closed(&self) -> bool {
         self.queue.is_closed()
+    }
+
+    /// Who sent `id`, while it still waits.
+    pub(crate) fn origin(&self, id: QueueItemId) -> Option<GuidanceOrigin> {
+        lock(&self.queue.state)
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.value.origin)
     }
 
     /// Takes everything `origin` sent that still waits, edits included, in queue order.
@@ -1567,6 +1584,36 @@ mod tests {
         );
         assert_eq!(receiver.take_replacement().map(|(id, _)| id), Some(later));
         assert_eq!(queue.promote(later), None);
+    }
+
+    const AGENT_REPLACEMENT_DROPPED: &str =
+        "a user's replacement must leave the agent's waiting as guidance";
+
+    #[test_case(true; "promote")]
+    #[test_case(false; "replace")]
+    fn a_users_replacement_demotes_the_agents_to_guidance(promote: bool) {
+        let (queue, receiver) = steering_queue();
+        let agents = queue.send(GuidanceOrigin::Agent, input(FIRST_REPLACEMENT), true);
+
+        let (users, superseded) = if promote {
+            let id = queue.push(input(GUIDANCE));
+            (id, queue.promote(id).flatten())
+        } else {
+            let sent = queue.replace(input(SECOND_REPLACEMENT));
+            (sent.id, sent.superseded)
+        };
+
+        assert_eq!(superseded, None, "{AGENT_REPLACEMENT_DROPPED}");
+        assert_eq!(
+            carried(&queue),
+            [
+                (agents.id, PromptAdmission::Steer, true, false),
+                (users, PromptAdmission::Interrupt, false, false),
+            ],
+            "{AGENT_REPLACEMENT_DROPPED}"
+        );
+        assert_eq!(receiver.take_replacement().map(|(id, _)| id), Some(users));
+        assert_eq!(polled(&receiver), [FIRST_REPLACEMENT]);
     }
 
     const CLAIM_UNSEEN: &str = "a task claiming guidance must move the queue's revision";

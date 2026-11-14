@@ -85,6 +85,7 @@ pub enum ChatEventResult {
         id: caudra_agent::QueueItemId,
         text: String,
         images: Vec<ImageSource>,
+        replaced: bool,
     },
     QueueBatchConsumed {
         items: Vec<QueueConsumedItem>,
@@ -410,9 +411,18 @@ impl Chat {
                 self.messages_panel.flush();
             }
             AgentEvent::QueueItemConsumed {
-                id, text, images, ..
+                id,
+                text,
+                images,
+                replaced,
+                ..
             } => {
-                return ChatEventResult::QueueItemConsumed { id, text, images };
+                return ChatEventResult::QueueItemConsumed {
+                    id,
+                    text,
+                    images,
+                    replaced,
+                };
             }
             AgentEvent::QueueBatchConsumed { items } => {
                 return ChatEventResult::QueueBatchConsumed { items };

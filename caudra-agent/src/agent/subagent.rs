@@ -918,6 +918,7 @@ impl Subagent {
                 message_id: None,
                 text: replacement.message.clone(),
                 images: replacement.images.clone(),
+                replaced: true,
             });
             input = AgentInput {
                 images: replacement.images,

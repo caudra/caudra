@@ -469,10 +469,7 @@ impl App {
                     layout.input_area,
                     if self.queue_editor_active() {
                         Placeholder::QueueEdit
-                    } else if self
-                        .active_subagent_id()
-                        .is_some_and(|id| self.subagent_steers.contains_key(id))
-                    {
+                    } else if self.active_task_is_steerable() {
                         Placeholder::Steer
                     } else {
                         Placeholder::ResumeTask

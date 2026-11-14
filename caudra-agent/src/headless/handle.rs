@@ -219,7 +219,7 @@ pub struct InteractiveHandle {
     pub cancels: Arc<RunCancels>,
     pub(super) task_conversations: Arc<TaskConversations>,
     /// The steering queue each running task's guidance reaches.
-    pub(crate) task_guidance: TaskGuidance,
+    pub task_guidance: TaskGuidance,
     /// The plan the last run a user prompted carried, which a task it
     /// continues outside a turn reads.
     pub(super) prompted_plan: Arc<ArcSwapOption<PlanTarget>>,

@@ -446,7 +446,7 @@ impl Fixture {
         })
         .await;
         let _ = self.app.reconcile_tasks();
-        assert!(!self.app.subagent_steers.contains_key(&task.task_id));
+        assert!(!self.app.task_guidance_holds(&task.task_id));
         background.resident_status(&task.task_id).unwrap()
     }
 
@@ -4793,7 +4793,8 @@ fn settling_background_task_preserves_submission_without_launching() {
         let task = fixture.runtime_tasks().list()[0].clone();
         fixture.app.focus_task(&task.task_id).unwrap();
         fixture.app.sync_subagent_input_target();
-        fixture.app.preserve_unconsumed_steers(&task.task_id);
+        // The registry lets go of a settling task while its card still reads active.
+        fixture.app.task_guidance = None;
         fixture.app.subagent_input_box.set_input(RETRY_TASK.into());
         assert!(
             fixture
@@ -4830,6 +4831,47 @@ fn settling_background_task_preserves_submission_without_launching() {
             let guided = fixture.requests.recv_async().await.unwrap();
             assert!(mentions(&guided, RETRY_TASK));
             drop(guided);
+        }
+        fixture.close().await;
+    }));
+}
+
+/// A tab running its own session takes back what its user sent a task that ended without
+/// reading it. A host running the session for a joined tab hands it back to the agent instead.
+#[test]
+fn a_tab_runtime_withdraws_into_unsent() {
+    smol::block_on(bounded(async {
+        let mut fixture = Fixture::after_final().await;
+        let task = fixture.runtime_tasks().list()[0].clone();
+        fixture.app.focus_task(&task.task_id).unwrap();
+        fixture.app.sync_subagent_input_target();
+        fixture.app.subagent_input_box.set_input(RETRY_TASK.into());
+        fixture.app.update(Msg::Key(super::key(KeyCode::Enter)));
+        if !fixture.app.runtime_in_process {
+            fixture.app.flush_task_continuation().await;
+        }
+
+        fixture.fail_child().await;
+
+        if let Some(changes) = fixture.handles.task_guidance_changes().cloned() {
+            while !fixture
+                .app
+                .unsent_subagent_steers
+                .contains_key(&task.task_id)
+            {
+                let change = changes.recv_async().await.unwrap();
+                fixture.app.hear_task_guidance(change);
+            }
+            let unsent = &fixture.app.unsent_subagent_steers[&task.task_id];
+            assert_eq!(
+                unsent
+                    .iter()
+                    .map(|steer| steer.text.as_str())
+                    .collect::<Vec<_>>(),
+                [RETRY_TASK]
+            );
+        } else {
+            assert!(fixture.app.unsent_subagent_steers.is_empty());
         }
         fixture.close().await;
     }));

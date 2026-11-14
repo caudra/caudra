@@ -29,6 +29,7 @@ use crate::session::restore_guard::RestoreGuard;
 use crate::session::scheduler::DeliveryReport;
 use crate::session::turn::ModelSlot;
 use crate::session::{ClientAutomations, PlanEntry, SessionResourceSlot};
+use crate::task_guidance::GuidanceEnd;
 use crate::tools::PathLocks;
 use crate::{AgentConfig, GoalHandle, ImageSource, McpHandle, PermissionsConfig, ToolOutputLines};
 
@@ -166,6 +167,9 @@ pub struct TabRuntime {
     pub controller: Option<CaudraId>,
     /// What only the front end knows of whether the session's peer may take messages and work.
     pub peer_hold: Option<PeerHold>,
+    /// What becomes of a user's guidance a task never read: a front end that lists what it
+    /// withdraws takes it back, and anything else hands it back to the agent.
+    pub guidance_end: GuidanceEnd,
     /// The hold a test arms to act between the session picking its next run and arming it.
     #[cfg(debug_assertions)]
     pub pick_hold: Option<Arc<PickHold>>,

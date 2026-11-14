@@ -2863,7 +2863,9 @@ mod tests {
             let mut consumed = Vec::new();
             let end = loop {
                 match events_rx.recv_async().await.unwrap().event {
-                    AgentEvent::QueueItemConsumed { id, .. } => consumed.push(id),
+                    AgentEvent::QueueItemConsumed { id, replaced, .. } => {
+                        consumed.push((id, replaced))
+                    }
                     AgentEvent::SubagentFinished { end } => break end,
                     _ => {}
                 }
@@ -2872,7 +2874,7 @@ mod tests {
             match after {
                 AfterReplacing::Keep => {
                     assert_eq!(result.map_err(failure_message).unwrap().text, SUMMARY);
-                    assert_eq!(consumed, [replacement]);
+                    assert_eq!(consumed, [(replacement, true)]);
                     assert_eq!(
                         end,
                         SubagentEnd::Completed {

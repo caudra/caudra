@@ -4952,6 +4952,7 @@ impl<'h> Agent<'h> {
                     message_id: input.message_id,
                     text: input.message.clone(),
                     images: input.images.clone(),
+                    replaced: false,
                 })?;
                 self.push_user_inputs(vec![*input], true).await;
                 let _ = run_id;

@@ -945,10 +945,7 @@ impl App {
         self.chats.push(main);
         self.active_chat = 0;
         self.chat_index.clear();
-        self.subagent_steers.clear();
         self.subagent_controls.clear();
-        self.pending_subagent_steers.clear();
-        self.subagent_replacements.clear();
         self.unsent_subagent_steers.clear();
         self.parent_task_ids.clear();
         self.subagent_input_box.discard();
@@ -1139,7 +1136,6 @@ impl App {
                                     .map(|range| range.start..range.end)
                                     .collect(),
                             },
-                            from_agent: false,
                         })
                         .collect(),
                 )

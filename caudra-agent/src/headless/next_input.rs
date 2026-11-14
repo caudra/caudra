@@ -196,6 +196,7 @@ impl QueuedPrompts {
                 message_id,
                 text,
                 images,
+                replaced: false,
             },
             Err(items) => AgentEvent::QueueBatchConsumed { items },
         };

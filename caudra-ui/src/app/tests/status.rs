@@ -147,7 +147,7 @@ fn link_status_opens_a_modal_and_leaves_the_chat_alone(command: Option<&str>) {
 #[test]
 fn slash_noncommand_still_steers_a_task() {
     const NOT_A_COMMAND: &str = "/nonexistent";
-    let (mut app, steer_tx) = focused_task_composer();
+    let (mut app, steer_tx, _steer_rx) = focused_task_composer();
 
     type_and_submit(&mut app, NOT_A_COMMAND);
 
