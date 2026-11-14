@@ -14,8 +14,8 @@ use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::headless::SessionShares;
 use caudra_agent::native::{
-    AutomationFeed, BoundarySections, GoalReads, GoalWatch, HostReads, LinkBuffers, NativeEncoder,
-    Project, TabReports, TabSections, TaskWatch, WireBufferUpdate, WireHostSections,
+    AutomationFeed, BoundarySections, GoalReads, GoalWatch, HostReads, LinkBuffers, McpFeed,
+    NativeEncoder, Project, TabReports, TabSections, TaskWatch, WireBufferUpdate, WireHostSections,
     WireTabReportFrame, WireTabSections, WireTranscriptRef, WireValueRef, read_frame, task_change,
     write_frame,
 };
@@ -86,6 +86,10 @@ pub enum WireChannelFrame {
     /// [`WireBufferUpdate`]: at most once per round while the buffer changes, and once more,
     /// ahead of the event, as the call that writes it settles.
     Buffer(Box<RawValue>),
+    /// The MCP servers the session runs on, with their prompts and resources, each time they
+    /// published another snapshot since the link last sent them, as a
+    /// [`WireMcp`](caudra_agent::native::WireMcp) frame. A client holds none until the first.
+    Mcp(Box<RawValue>),
 }
 
 /// The controllers a host's hubs name, each with one id and one record of its operations
@@ -182,9 +186,11 @@ impl NativeLink {
             goal,
             autopilot,
             runtimes,
+            mcp,
             ..
         } = reads;
         let mut automations = AutomationFeed::subscribe(&runtimes);
+        let mut servers = McpFeed::new(mcp);
         let (controller, generation, operations) = controllers.attach(controller);
         let reports = TabReports::new(&tab_reports, Some(controller.id));
         let goals = Goals { goal, autopilot };
@@ -285,6 +291,10 @@ impl NativeLink {
                         buffers.changed().await;
                         Downstream::Buffers
                     };
+                    let published = async {
+                        servers.woken().await;
+                        Downstream::Mcp
+                    };
                     match future::or(
                         async { Downstream::Event(subscription.recv_async().await) },
                         future::or(
@@ -300,7 +310,7 @@ impl NativeLink {
                                                 let _ = queue_wakes.recv_async().await;
                                                 Downstream::Queue
                                             },
-                                            printed,
+                                            future::or(printed, published),
                                         ),
                                     ),
                                 ),
@@ -347,9 +357,10 @@ impl NativeLink {
                             }
                             Ok(Vec::new())
                         }
-                        Downstream::Automations | Downstream::Queue | Downstream::Buffers => {
-                            Ok(Vec::new())
-                        }
+                        Downstream::Automations
+                        | Downstream::Queue
+                        | Downstream::Buffers
+                        | Downstream::Mcp => Ok(Vec::new()),
                         Downstream::Event(Err(_)) | Downstream::Reply(Err(_)) => return,
                     }
                 };
@@ -360,6 +371,7 @@ impl NativeLink {
                     frames.extend(listings.frame(&encoder)?);
                     frames.extend(transcripts.frame());
                     frames.extend(buffer_frames(buffers.updates(), &encoder)?);
+                    frames.extend(mcp_frame(&mut servers, &encoder)?);
                     Ok(frames)
                 }) {
                     Ok(frames) => write_frames(&mut output, &frames).await,
@@ -387,6 +399,8 @@ enum Downstream<E, R> {
     Automations,
     /// A live buffer the link follows changed, and a round of updates is due.
     Buffers,
+    /// The session's MCP servers published another snapshot.
+    Mcp,
 }
 
 async fn write_frames(
@@ -415,6 +429,21 @@ fn automation_frame(
         .map(|frame| {
             let json = serde_json::to_vec(&frame)?;
             raw(encoder.fit(json)?).map(WireChannelFrame::Automations)
+        })
+        .transpose()
+}
+
+/// The MCP frame, when the link owes one or the servers published another snapshot since it
+/// sent one.
+fn mcp_frame(
+    servers: &mut McpFeed,
+    encoder: &NativeEncoder,
+) -> io::Result<Option<WireChannelFrame>> {
+    servers
+        .frame()
+        .map(|frame| {
+            let json = serde_json::to_vec(&frame)?;
+            raw(encoder.fit(json)?).map(WireChannelFrame::Mcp)
         })
         .transpose()
 }

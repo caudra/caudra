@@ -19,7 +19,8 @@ pub use channel::{LinkControllers, NativeLink, WireChannelFrame};
 pub use client::{OperationIds, attach};
 pub use host::{
     CHANGE_PRIVACY, CONTINUATION_ENDED, HOLD_TRANSITION, HostIntents, HostRpc, OperationRegistry,
-    PLAN_IN_FILE, RUN_MCP_PROMPT, Resolving, UNCOUNTABLE_SPEND, VACATE_WORKTREE,
+    PLAN_IN_FILE, RUN_MCP_PROMPT, Resolving, START_MCP_SERVER, TRUST_MCP_SERVER, UNCOUNTABLE_SPEND,
+    VACATE_WORKTREE,
 };
 pub(crate) use intents::NodeSession;
 pub use intents::{

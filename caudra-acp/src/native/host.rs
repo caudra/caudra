@@ -85,6 +85,9 @@ pub const PLAN_IN_FILE: &str = "Planning in a file on the host";
 /// What a prompt that names an MCP prompt does, held to the link's policy as what runs code is:
 /// the host's own MCP servers expand it.
 pub const RUN_MCP_PROMPT: &str = "Running an MCP prompt on the host";
+/// What starts an MCP server's process on the host: turning it on, or connecting it again.
+pub const START_MCP_SERVER: &str = "Starting MCP server";
+pub const TRUST_MCP_SERVER: &str = "Trusting MCP server";
 
 /// What the host resolves a request's intent into, from its own config and workspace.
 pub type Resolving<T> = BoxFuture<'static, Result<T, String>>;
@@ -826,13 +829,16 @@ impl HostRpc {
                 )
                 .await
             }
-            WireOperation::Mcp { command } => self.ask(
-                |reply| SessionCommand::Mcp {
-                    command: command.into(),
-                    reply,
-                },
-                done,
-            ),
+            WireOperation::Mcp { command } => {
+                self.admit_code(mcp_code(&command))?;
+                self.ask(
+                    |reply| SessionCommand::Mcp {
+                        command: command.into(),
+                        reply,
+                    },
+                    done,
+                )
+            }
             WireOperation::AutomationSignal { signal } => self.ask(
                 |reply| SessionCommand::AutomationSignal {
                     signal: signal.into(),
@@ -1328,6 +1334,22 @@ fn automation_code(request: &AutomationRequest) -> Option<String> {
         }
         AutomationRequest::Trust { name, .. } => Some(format!("{TRUST_AUTOMATION} {name}")),
         _ => None,
+    }
+}
+
+/// What `command` is called when it runs code on the host: a server it starts, or one it
+/// trusts to start.
+fn mcp_code(command: &WireMcpCommand) -> Option<String> {
+    match command {
+        WireMcpCommand::Toggle {
+            server,
+            enabled: true,
+        }
+        | WireMcpCommand::Reconnect { server } => Some(format!("{START_MCP_SERVER} {server}")),
+        WireMcpCommand::TrustOnce { server } | WireMcpCommand::TrustProject { server } => {
+            Some(format!("{TRUST_MCP_SERVER} {server}"))
+        }
+        WireMcpCommand::Toggle { enabled: false, .. } | WireMcpCommand::Reject { .. } => None,
     }
 }
 
@@ -3384,6 +3406,55 @@ mod tests {
                 })
             );
             assert!(reached, "{OTHER_REQUEST}");
+        });
+    }
+
+    fn mcp(command: WireMcpCommand) -> WireOperation {
+        WireOperation::Mcp { command }
+    }
+
+    /// An MCP command that starts a server's process on the host needs a link whose policy
+    /// lets it run shell commands. Turning a server off or rejecting it starts nothing.
+    #[test_case(mcp(WireMcpCommand::Toggle { server: NAME.into(), enabled: true }), Some(named(START_MCP_SERVER)) ; "toggle_on")]
+    #[test_case(mcp(WireMcpCommand::Reconnect { server: NAME.into() }), Some(named(START_MCP_SERVER)) ; "reconnect")]
+    #[test_case(mcp(WireMcpCommand::TrustOnce { server: NAME.into() }), Some(named(TRUST_MCP_SERVER)) ; "trust_once")]
+    #[test_case(mcp(WireMcpCommand::TrustProject { server: NAME.into() }), Some(named(TRUST_MCP_SERVER)) ; "trust_project")]
+    #[test_case(mcp(WireMcpCommand::Toggle { server: NAME.into(), enabled: false }), None ; "toggle_off")]
+    #[test_case(mcp(WireMcpCommand::Reject { server: NAME.into() }), None ; "reject")]
+    fn an_mcp_command_that_starts_a_server_needs_a_link_that_may_run_shell_commands(
+        operation: WireOperation,
+        action: Option<String>,
+    ) {
+        smol::block_on(async {
+            let reaches = |host: Host, operation: WireOperation| async move {
+                let mut reached = false;
+                requested(&host, operation, |request| {
+                    reached =
+                        matches!(request, SessionRequest::Command(SessionCommand::Mcp { .. }));
+                })
+                .await
+                .ok();
+                reached
+            };
+            let capped = match &action {
+                Some(_) => Some(refused(&Host::linked(true), operation.clone()).await),
+                None => {
+                    assert!(
+                        reaches(Host::linked(true), operation.clone()).await,
+                        "{OTHER_REQUEST}"
+                    );
+                    None
+                }
+            };
+            let uncapped = reaches(Host::new(), operation).await;
+
+            assert_eq!(
+                capped,
+                action.map(|action| Err(WireControlError::Refused {
+                    message: format!("{action} {RUNS_CODE}"),
+                }))
+            );
+            assert!(uncapped, "{OTHER_REQUEST}");
         });
     }
 

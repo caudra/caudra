@@ -928,11 +928,13 @@ impl AgentHandles {
             .is_some_and(SessionMailbox::wake_pending)
     }
 
+    /// The MCP servers the tab's session runs on, which for a copied session are its host's.
     pub(crate) fn mcp_reader(&self) -> McpSnapshotReader {
-        self.mcp_handle
-            .as_ref()
-            .map(McpHandle::reader)
-            .unwrap_or_else(McpSnapshotReader::empty)
+        match (&self.copied, &self.mcp_handle) {
+            (Some(copied), _) => copied.mcp.reader(),
+            (None, Some(mcp)) => mcp.reader(),
+            (None, None) => McpSnapshotReader::empty(),
+        }
     }
 
     /// [`Self::apply_to_app`] for handles just attached. A runtime that holds autopilot checks

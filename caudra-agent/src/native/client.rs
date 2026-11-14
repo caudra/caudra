@@ -24,6 +24,7 @@ use super::event::WireEvent;
 use super::frame::{NativeDecoder, NativeError};
 use super::goal::WireGoalSections;
 use super::host::{WireHostSections, WireModelRoute, WireTranscriptChunk, WireTranscriptRef};
+use super::mcp::CopiedMcp;
 use super::payload::{WireLarge, WireSelectedMode, WireValueChunk, WireValueRef};
 use super::queue::CopiedQueue;
 use super::report::{
@@ -84,6 +85,8 @@ pub struct CopiedReads {
     pub tasks: Option<RemoteTasks>,
     /// The host's automations, and the events its runtime announced for the tab.
     pub automations: CopiedAutomations,
+    /// The host's MCP servers, their prompts and resources, as its link last sent them.
+    pub mcp: CopiedMcp,
     /// What the host's reopening found cut off, for the tab to take once.
     pub reopened: CopiedReopened,
     /// The host's queue, with the tab's own edits until the host shows them.
@@ -339,6 +342,14 @@ impl SessionCopy {
         let frame = serde_json::from_value(resolve(frame, reader).await?)?;
         self.copied.automations.take(frame);
         Ok(())
+    }
+
+    /// Takes the host's MCP servers as its link sent them once they changed, reading a frame
+    /// sent by reference first.
+    pub async fn mcp(&self, frame: &[u8], reader: &dyn HeldReader) -> Result<(), NativeError> {
+        self.copied
+            .mcp
+            .take(serde_json::from_value(resolve(frame, reader).await?)?)
     }
 
     /// Takes the host's goal and autopilot as its link sent them since the last frame, reading a

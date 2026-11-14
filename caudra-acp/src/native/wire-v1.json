@@ -14,7 +14,8 @@
     { "automations": {"state": null, "events": [{"kind": "notice", "detail": {"automation": "ci-watch", "text": "checked the build"}}]} },
     { "queue": {"revision": 7, "delivery": "together_next_turn", "entries": [{"id": 3, "message_id": null, "lane": "steer", "controller": null, "summary": "run the tests", "editing": false}, {"id": 4, "message_id": null, "lane": "held", "controller": null, "summary": "then the docs", "editing": true}, {"id": 5, "message_id": null, "lane": "queue", "controller": null, "summary": "plan the release", "editing": false, "mode": "plan", "attachments": {"images": 1, "documents": 0, "commits": 0, "mentions": 2}}]} },
     { "transcript": { "epoch": 2, "rewrite_generation": 1, "length": 14 } },
-    { "buffer": { "buffer_id": 1, "revision": 2, "change": { "Append": { "lines": [ { "spans": [ { "text": "hello", "style": "Default" } ] } ] } } } }
+    { "buffer": { "buffer_id": 1, "revision": 2, "change": { "Append": { "lines": [ { "spans": [ { "text": "hello", "style": "Default" } ] } ] } } } },
+    { "mcp": { "servers": [ { "name": "github", "transport_kind": "stdio", "tool_count": 3, "prompt_count": 1, "status": "running", "config_path": "/work/project/.caudra/mcp.toml", "url": null, "review": { "command": ["npx", "github-mcp"], "url": null, "config_source": "project", "environment_names": ["GITHUB_TOKEN"], "header_names": [] }, "kind": null, "discovery": null } ], "prompts": [ { "display_name": "github:review", "qualified_name": "github__review", "description": "Review a pull request", "arguments": [], "completions": false } ], "resources": [] } }
   ],
   "WireRequest": [
     { "op": 1, "operation": { "type": "unrevert" } }

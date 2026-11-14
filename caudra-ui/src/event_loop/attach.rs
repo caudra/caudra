@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use caudra_acp::{NativeAttachment, TabParams};
+use caudra_agent::McpSnapshotReader;
 use caudra_agent::headless::TabRuntime;
 use caudra_agent::native::WireDirectory;
 use caudra_agent::peers::ReleaseWhen;
@@ -268,12 +269,14 @@ impl Attachments {
 
 impl SpawnCtx {
     /// The app of a remote tab over `session`, which shows what the copy holds and keeps no
-    /// record of its own: the process that runs the session writes it.
+    /// record of its own: the process that runs the session writes it. `mcp` reads the host's
+    /// MCP servers as the copy keeps them.
     fn remote_app(
         &self,
         session: AppSession,
         model: &Arc<ArcSwap<ModelSlot>>,
         permissions: Arc<PermissionManager>,
+        mcp: McpSnapshotReader,
     ) -> Result<Box<App>, String> {
         let (system_prompt_profile_name, system_prompt_profile) =
             self.resolve_prompt_profile(&session)?;
@@ -282,7 +285,7 @@ impl SpawnCtx {
             session,
             self.storage.clone(),
             Arc::clone(&self.available_models),
-            caudra_agent::McpSnapshotReader::empty(),
+            mcp,
             self.mcp.errors(),
             self.lua_command_reader.clone(),
             self.keymap_reader.clone(),
@@ -695,7 +698,9 @@ impl EventLoop<'_> {
                 .attachments
                 .lease(&self.ctx.storage, address.session)?,
         };
-        let mut app = self.ctx.remote_app(session, &model, permissions)?;
+        let mut app = self
+            .ctx
+            .remote_app(session, &model, permissions, handles.mcp_reader())?;
         handles.attach_app(&mut app);
         let actions = app.reload_after_cut(&snapshot);
         if let Some(draft) = draft {
@@ -724,6 +729,7 @@ fn compose(app: &mut App, ForkDraft { text, images }: ForkDraft) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -731,10 +737,14 @@ mod tests {
 
     use caudra_acp::native::{FORK_ADOPTION_INTENT, NO_HOST_LUA};
     use caudra_acp::{AcpHost, Open, Publication};
+    use caudra_agent::mcp::config::{McpConfig, RawServerConfig, RawStdioFields, RawTransport};
+    use caudra_agent::mcp::resources::ResourceLists;
+    use caudra_agent::mcp::{completing_stub_session, start_with_config};
     use caudra_agent::native::{WireDirectory, WireDirectoryNode, WireDirectorySession};
     use caudra_agent::peers::ReleaseWhen;
     use caudra_agent::session::control::{ForkDraft, HostFork};
-    use caudra_agent::{AgentConfig, AgentMode, McpSnapshotReader};
+    use caudra_agent::{AgentConfig, AgentMode, McpHandle, McpSnapshotReader};
+    use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
     use caudra_config::{Feature, FeatureFlags};
     use caudra_lua::LuaCommandReader;
     use caudra_providers::Message;
@@ -781,6 +791,10 @@ mod tests {
     const PREFIX_CHARS: usize = 3;
     const PASS_DEADLINE: Duration = Duration::from_secs(5);
     const IDLE_PASSES: usize = 8;
+    const HOSTED_MCP_PROMPT: &str = "review";
+    const HOSTED_MCP_SERVER: &str = "docs";
+    const MCP_CHANGE_UNSEEN: &str =
+        "a remote tab must show its host's MCP servers and follow them when they change";
 
     /// A session another process runs and shows its hubs, with what it holds so far.
     struct Hosted {
@@ -792,6 +806,11 @@ mod tests {
 
     impl Hosted {
         fn start() -> Self {
+            Self::serving(None)
+        }
+
+        /// As [`Self::start`], with `servers` as the host's MCP servers.
+        fn serving(servers: Option<McpHandle>) -> Self {
             let mut app = test_app();
             crate::push_history_message(
                 app.state.session_mut(),
@@ -800,6 +819,7 @@ mod tests {
             let mut tab = Tab::new(&app.storage, &app, Arc::new(PendingProvider));
             let host = serving_host(app.storage.clone(), test_model());
             tab.opener = host_tab_on(&host);
+            tab.servers = servers;
             let handles = tab.open_app(&app, AgentConfig::default());
             handles.attach_app(&mut app);
             let _publication = smol::block_on(
@@ -1043,6 +1063,86 @@ mod tests {
             assert_eq!(flashed(event_loop, 1), None);
         });
         hosted.stop();
+    }
+
+    /// R-CMCP: a remote tab offers the prompts of the MCP servers its host runs, never those of
+    /// its own process.
+    #[test]
+    fn a_remote_tab_offers_its_hosts_mcp_prompts() {
+        let servers =
+            completing_stub_session(ResourceLists::default(), HOSTED_MCP_PROMPT, &[], &[]);
+        let offered: Vec<String> = servers
+            .reader()
+            .load()
+            .prompts
+            .iter()
+            .map(|prompt| format!("/{}", prompt.display_name))
+            .collect();
+        let hosted = Hosted::serving(Some(McpHandle::clone(&servers)));
+        let address = hosted.address();
+
+        with_loop(Some(hosted.attacher()), None, |event_loop| {
+            attach(event_loop, &address);
+            drive_passes_while(event_loop, |event_loop| {
+                event_loop.sessions[1]
+                    .handles
+                    .mcp_reader()
+                    .load()
+                    .prompts
+                    .is_empty()
+            });
+            let palette = &mut event_loop.sessions[1].app.command_palette;
+            palette.sync_typed("/", false);
+
+            assert!(!offered.is_empty());
+            for prompt in &offered {
+                assert!(palette.find_mcp_prompt(prompt).is_some(), "{prompt}");
+            }
+        });
+        hosted.stop();
+    }
+
+    /// R-CMCP: a remote tab follows its host's MCP servers as they change, with nothing else on
+    /// the link to carry the change.
+    #[test]
+    fn a_remote_tab_follows_its_hosts_mcp_servers_as_they_change() {
+        let idle = RawServerConfig {
+            enabled: false,
+            timeout: DEFAULT_TIMEOUT_MS,
+            transport: RawTransport::Stdio(RawStdioFields {
+                command: Vec::new(),
+                environment: HashMap::new(),
+            }),
+        };
+        let servers = start_with_config(McpConfig {
+            mcp: HashMap::from([(HOSTED_MCP_SERVER.to_owned(), idle)]),
+            ..McpConfig::default()
+        })
+        .unwrap();
+        let hosted = Hosted::serving(Some(McpHandle::clone(&servers)));
+        let address = hosted.address();
+        let remote_servers = |event_loop: &EventLoop<'_>| {
+            event_loop.sessions[1]
+                .handles
+                .mcp_reader()
+                .load()
+                .infos
+                .len()
+        };
+        let mut followed = (0, 0);
+
+        with_loop(Some(hosted.attacher()), None, |event_loop| {
+            attach(event_loop, &address);
+            drive_passes_while(event_loop, |event_loop| remote_servers(event_loop) == 0);
+            followed.0 = remote_servers(event_loop);
+            servers.reload(McpConfig::default());
+            drive_passes_while(event_loop, |event_loop| remote_servers(event_loop) != 0);
+            followed.1 = remote_servers(event_loop);
+        });
+        hosted.stop();
+        smol::block_on(servers.shutdown());
+
+        assert_eq!(followed, (1, 0), "{MCP_CHANGE_UNSEEN}");
     }
 
     #[test]

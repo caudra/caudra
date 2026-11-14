@@ -64,6 +64,7 @@ enum Downstream {
     Queue(u64, Vec<u8>),
     Transcript(WireTranscriptRef),
     Buffer(Vec<u8>),
+    Mcp(Vec<u8>),
 }
 
 /// The client's end of the channel while it is open, `None` once it ended.
@@ -246,7 +247,8 @@ pub async fn attach(
             | Downstream::Automations(_)
             | Downstream::Queue(..)
             | Downstream::Transcript(_)
-            | Downstream::Buffer(_),
+            | Downstream::Buffer(_)
+            | Downstream::Mcp(_),
         ) => {
             return Err(NOT_A_SNAPSHOT.into());
         }
@@ -432,6 +434,9 @@ async fn read_frames(
             Ok(Some(WireChannelFrame::Buffer(frame))) => {
                 Downstream::Buffer(frame.get().as_bytes().to_vec())
             }
+            Ok(Some(WireChannelFrame::Mcp(frame))) => {
+                Downstream::Mcp(frame.get().as_bytes().to_vec())
+            }
             Ok(None) => break,
             Err(error) => {
                 tracing::debug!(%error, "a native host sent a frame the client cannot read");
@@ -504,6 +509,7 @@ async fn follow(
                 .await
                 .map_err(Into::into),
             Downstream::Buffer(frame) => copy.buffer(&frame, &reader).await.map_err(Into::into),
+            Downstream::Mcp(frame) => copy.mcp(&frame, &reader).await.map_err(Into::into),
         };
         if let Err(error) = taken {
             tracing::warn!(%error, "a remote session's copy took a frame it cannot follow, closing it");

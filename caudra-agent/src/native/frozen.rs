@@ -65,6 +65,7 @@ mod tests {
     use super::super::buffer::{WireBufferChange, WireBufferUpdate};
     use super::super::directory::WireDirectory;
     use super::super::goal::WireGoalSections;
+    use super::super::mcp::{WireMcp, WireMcpStatus};
     use super::super::report::{WireTabReport, WireTabReportFrame};
     use super::super::snapshot::WireBoundaryFrame;
     use super::super::stream::WireFrameRef;
@@ -113,6 +114,24 @@ mod tests {
     #[test]
     fn the_automations_read_back_as_frozen() {
         read_back::<WireAutomations>(FROZEN, "WireAutomations", |_| None);
+    }
+
+    #[test]
+    fn every_mcp_server_status_reads_back_as_frozen() {
+        let frozen: Value = serde_json::from_str(FROZEN).unwrap();
+        read_back::<WireMcp>(FROZEN, "WireMcp", |_| None);
+        let sampled = frozen["WireMcp"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|sample| sample["servers"].as_array().into_iter().flatten())
+            .filter_map(|server| match &server["status"] {
+                Value::String(status) => Some(status.clone()),
+                Value::Object(status) => status.keys().next().cloned(),
+                _ => None,
+            })
+            .collect();
+        assert_every_variant("WireMcpStatus", sampled, WireMcpStatus::VARIANTS);
     }
 
     #[test]

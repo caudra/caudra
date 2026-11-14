@@ -93,6 +93,7 @@ mod frame;
 pub mod frozen;
 mod goal;
 mod host;
+mod mcp;
 mod message;
 mod payload;
 pub mod project;
@@ -129,6 +130,12 @@ pub use host::{
     WireInterruptedJob, WireModelRoute, WireOwedCodeReport, WirePeer, WirePeerDescriptor,
     WireRestored, WireRestoredWork, WireRunDeadline, WireStopCause, WireTasks, WireTranscriptChunk,
     WireTranscriptRef,
+};
+pub use mcp::{
+    CopiedMcp, McpFeed, WireMcp, WireMcpCapabilities, WireMcpConfigSource, WireMcpDiscovery,
+    WireMcpKind, WireMcpListCapability, WireMcpPrompt, WireMcpPromptArg, WireMcpResource,
+    WireMcpResourceLists, WireMcpResources, WireMcpReview, WireMcpServer, WireMcpServerInfo,
+    WireMcpStatus, WireMcpTemplate,
 };
 pub use message::{WireContentBlock, WireMessage};
 pub use payload::{

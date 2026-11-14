@@ -13,7 +13,8 @@
 //! land alongside commands, so one slow server holds up neither a fast one nor a shutdown.
 //!
 //! `McpSnapshotReader` is a read-only handle. Outside code physically cannot publish a
-//! snapshot, so the "only `run` publishes" invariant is enforced by the type system.
+//! snapshot, so the "only `run` publishes" invariant is enforced by the type system. Inside
+//! the crate, a native session copy publishes the snapshots its host sent.
 
 pub mod call;
 pub mod code;
@@ -47,6 +48,7 @@ use arc_swap::{ArcSwap, Guard};
 use caudra_config::{ProfileToolExposure, ProfileToolPolicy, ProfileToolSource};
 use caudra_storage::StateDir;
 use caudra_storage::mcp_trust::{is_project_trusted, revoke_project_trust, trust_project};
+use event_listener::{Event, EventListener};
 use serde_json::{Value, json};
 use smol::Timer;
 use tracing::{debug, info, warn};
@@ -700,11 +702,36 @@ pub struct McpToolStatus {
     pub reason: Option<&'static str>,
 }
 
+/// The latest `McpSnapshot` published, and the wake for whoever follows the next one.
+#[derive(Default)]
+pub(crate) struct Published {
+    snapshot: ArcSwap<McpSnapshot>,
+    changed: Event,
+}
+
+impl Published {
+    fn new(snapshot: McpSnapshot) -> Self {
+        Self {
+            snapshot: ArcSwap::from_pointee(snapshot),
+            changed: Event::new(),
+        }
+    }
+
+    pub(crate) fn load(&self) -> Guard<Arc<McpSnapshot>> {
+        self.snapshot.load()
+    }
+
+    pub(crate) fn store(&self, snapshot: McpSnapshot) {
+        self.snapshot.store(Arc::new(snapshot));
+        self.changed.notify(usize::MAX);
+    }
+}
+
 /// Read-only view of the latest published `McpSnapshot`. Handing this out instead of the
 /// raw `ArcSwap` keeps outside code from publishing snapshots of its own.
 #[derive(Clone)]
 pub struct McpSnapshotReader {
-    snapshot: Arc<ArcSwap<McpSnapshot>>,
+    snapshot: Arc<Published>,
     index: Arc<ArcSwap<ToolIndex>>,
 }
 
@@ -714,8 +741,13 @@ impl McpSnapshotReader {
     }
 
     pub fn from_snapshot(snapshot: McpSnapshot) -> Self {
+        Self::over(Arc::new(Published::new(snapshot)))
+    }
+
+    /// Reads what `published` holds, with no servers of its own to complete from.
+    pub(crate) fn over(published: Arc<Published>) -> Self {
         Self {
-            snapshot: Arc::new(ArcSwap::from_pointee(snapshot)),
+            snapshot: published,
             index: Arc::default(),
         }
     }
@@ -725,7 +757,13 @@ impl McpSnapshotReader {
     }
 
     pub fn load_full(&self) -> Arc<McpSnapshot> {
-        self.snapshot.load_full()
+        self.snapshot.snapshot.load_full()
+    }
+
+    /// Resolves once another snapshot is published. Listen before loading, so one published
+    /// in between still wakes the listener.
+    pub fn changed(&self) -> EventListener {
+        self.snapshot.changed.listen()
     }
 
     /// Asks the server behind `target` for values of `argument`, typed so far
@@ -824,7 +862,7 @@ pub enum McpCommand {
 pub struct McpHandle {
     cmd_tx: flume::Sender<McpCommand>,
     index: Arc<ArcSwap<ToolIndex>>,
-    snapshot: Arc<ArcSwap<McpSnapshot>>,
+    snapshot: Arc<Published>,
     /// Nothing is ever sent on it. `run` drops the sender once the first
     /// connect pass has published, and that disconnect is the signal.
     ready_rx: flume::Receiver<Infallible>,
@@ -1284,7 +1322,7 @@ fn start_with_config_and_state(
 
     let inner = parse_entries(config, state_dir);
 
-    let snapshot = Arc::new(ArcSwap::from_pointee(McpSnapshot::default()));
+    let snapshot = Arc::<Published>::default();
     let index: Arc<ArcSwap<ToolIndex>> = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
     publish(&inner, &index, &snapshot);
 
@@ -1328,7 +1366,7 @@ type Connects = HashMap<String, smol::Task<()>>;
 async fn run(
     mut inner: McpManagerInner,
     index: Arc<ArcSwap<ToolIndex>>,
-    snapshot: Arc<ArcSwap<McpSnapshot>>,
+    snapshot: Arc<Published>,
     cmd_rx: flume::Receiver<McpCommand>,
     ready_tx: flume::Sender<Infallible>,
 ) {
@@ -2101,7 +2139,7 @@ fn apply_start_result(
 }
 
 /// The only place read-side state is updated. Every mutation in the command loop ends here.
-fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &ArcSwap<McpSnapshot>) {
+fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &Published) {
     let mut tools = HashMap::new();
     let mut prompts = HashMap::new();
     let mut descriptors: Vec<ToolDescriptor> = Vec::new();
@@ -2228,13 +2266,13 @@ fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &ArcSw
         servers,
         descriptors: descriptors.into(),
     }));
-    snapshot.store(Arc::new(McpSnapshot {
+    snapshot.store(McpSnapshot {
         infos: server_infos,
         prompts: prompt_infos,
         resources: resource_offers,
         pids,
         generation: inner.generation,
-    }));
+    });
 }
 
 /// Session for dispatch-level tests outside this module, built through the
@@ -2407,7 +2445,7 @@ fn stub_session_from(
         local_execution: LocalExecutionPolicy::Embedded,
     };
     let index = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
-    let snapshot = Arc::new(ArcSwap::from_pointee(McpSnapshot::default()));
+    let snapshot = Arc::<Published>::default();
     publish(&inner, &index, &snapshot);
     McpSession::new(McpHandle {
         cmd_tx: flume::unbounded().0,
@@ -2758,7 +2796,7 @@ mod tests {
     /// snapshot the command loop would hand out.
     fn published(inner: &McpManagerInner) -> McpHandle {
         let index = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
-        let snapshot = Arc::new(ArcSwap::from_pointee(McpSnapshot::default()));
+        let snapshot = Arc::<Published>::default();
         publish(inner, &index, &snapshot);
         McpHandle {
             cmd_tx: flume::unbounded().0,
@@ -3350,7 +3388,7 @@ mod tests {
                 local_execution: LocalExecutionPolicy::Embedded,
             };
             let index = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
-            let snapshot = Arc::new(ArcSwap::from_pointee(McpSnapshot::default()));
+            let snapshot = Arc::<Published>::default();
             let (cmd_tx, cmd_rx) = flume::unbounded();
             let loop_task = smol::spawn(run(
                 inner,

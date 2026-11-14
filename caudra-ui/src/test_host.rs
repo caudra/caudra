@@ -51,7 +51,7 @@ use caudra_agent::tools::{PathLocks, ToolRegistry};
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
     AgentConfig, AgentEvent, AnswerBroker, CancelMap, Envelope, GoalHandle, McpConfigErrors,
-    SharedHistory, SubagentHistoryStore,
+    McpHandle, SharedHistory, SubagentHistoryStore,
 };
 use caudra_automation::request::{AutomationRequest, SessionSignal};
 use caudra_providers::provider::Provider;
@@ -711,6 +711,8 @@ pub(crate) struct Tab {
     /// The loop the tab's runtimes ask for restore holds and hand removals back to, as the
     /// event loop's tabs ask theirs: one gone unless a test runs the tab in a loop.
     pub(crate) loop_asks: LoopAsks,
+    /// The MCP servers the tab's sessions open with, none unless a test gives some.
+    pub(crate) servers: Option<McpHandle>,
 }
 
 /// The runtime of each session a host owns for a tab in this process, by the session's id,
@@ -921,6 +923,7 @@ impl Tab {
             pick_hold: None,
             stop_guards: None,
             loop_asks: LoopAsks::unheard(),
+            servers: None,
         }
     }
 
@@ -1007,8 +1010,8 @@ impl Tab {
                 ..TabRuntime::default()
             },
             mcp: Some(TabMcp {
-                opened: no_servers(),
-                start: Arc::new(|_| Box::pin(async { no_servers() })),
+                opened: shared(self.servers.clone()),
+                start: Arc::new(|_| Box::pin(async { shared(None) })),
             }),
             automation_launch: self.automations.clone(),
             resolver: Some(Arc::new(move |_, _| {
@@ -1237,11 +1240,11 @@ pub(crate) fn reinstall_asides(app: &mut App) -> Arc<AsideHarness> {
     install_asides(app, host)
 }
 
-/// The MCP servers of a root without any, which a test's tab shares as a running TUI shares
-/// its roots'.
-fn no_servers() -> SharedMcp {
+/// The MCP servers of a root, `handle` or none, which a test's tab shares as a running TUI
+/// shares its roots'.
+fn shared(handle: Option<McpHandle>) -> SharedMcp {
     SharedMcp {
-        handle: None,
+        handle,
         hold: Arc::new(()),
     }
 }

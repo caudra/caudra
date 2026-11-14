@@ -9,7 +9,8 @@ use std::thread;
 
 use caudra_agent::StoredSession;
 use caudra_agent::mcp::config::{McpConfig, RawServerConfig, RawStdioFields, RawTransport};
-use caudra_agent::mcp::start_with_config;
+use caudra_agent::mcp::{McpHandle, start_with_config};
+use caudra_agent::native::WireMcp;
 use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
 use caudra_link::Channel;
 use caudra_storage::StateDir;
@@ -40,9 +41,18 @@ const STOP_KEPT_MCP: &str = "an explicit stop lets go of the session's MCP serve
 const STOP_KEPT_SESSION: &str = "an explicit stop leaves no session to join";
 const NOT_ONE_OWNER: &str = "a move racing a detach leaves the session to the process it moved to";
 const MOVE_UNFINISHED: &str = "a move racing a detach ends";
+const NO_SERVERS: &str = "the host starts the servers it is configured with";
+const MCP_CHANGE_UNSENT: &str =
+    "a link sends its session's MCP servers, and sends them again when they change";
 
 /// The MCP servers the host started for a session, which the session holds while it runs.
 fn host_mcp() -> (TabParams, Weak<dyn Any + Send + Sync>) {
+    let (tab, held, _servers) = served_mcp();
+    (tab, held)
+}
+
+/// [`host_mcp`], with the servers' handle.
+fn served_mcp() -> (TabParams, Weak<dyn Any + Send + Sync>, McpHandle) {
     let server = RawServerConfig {
         enabled: false,
         timeout: DEFAULT_TIMEOUT_MS,
@@ -51,10 +61,11 @@ fn host_mcp() -> (TabParams, Weak<dyn Any + Send + Sync>) {
             environment: HashMap::new(),
         }),
     };
-    let handle = start_with_config(McpConfig {
+    let servers = start_with_config(McpConfig {
         mcp: HashMap::from([(MCP_SERVER.to_owned(), server)]),
         ..McpConfig::default()
-    });
+    })
+    .expect(NO_SERVERS);
     let hold: Arc<dyn Any + Send + Sync> = Arc::new(());
     let held = Arc::downgrade(&hold);
     let elsewhere: SharedMcpStart = Arc::new(|_: PathBuf| {
@@ -65,12 +76,25 @@ fn host_mcp() -> (TabParams, Weak<dyn Any + Send + Sync>) {
     });
     let tab = TabParams {
         mcp: Some(TabMcp {
-            opened: SharedMcp { handle, hold },
+            opened: SharedMcp {
+                handle: Some(servers.clone()),
+                hold,
+            },
             start: elsewhere,
         }),
         ..TabParams::default()
     };
-    (tab, held)
+    (tab, held, servers)
+}
+
+/// The names of the servers in the next MCP frame `hub` reads, past whatever frames come first.
+fn next_mcp_servers(hub: &mut Channel) -> Vec<String> {
+    loop {
+        if let WireChannelFrame::Mcp(frame) = next_frame(hub) {
+            let mcp: WireMcp = serde_json::from_str(frame.get()).unwrap();
+            return mcp.servers.into_iter().map(|server| server.name).collect();
+        }
+    }
 }
 
 /// A session a link joined, of which the client that opened it kept only what stops it.
@@ -174,6 +198,29 @@ fn a_closed_remote_attachment_leaves_the_session_and_its_mcp_running(serving: Se
         assert!(detached, "{DETACHED_STOPPED}");
         assert_eq!(rejoined, Ok(()), "{DETACHED_STOPPED}");
         assert!(mcp_running, "{DETACHED_MCP_STOPPED}");
+    });
+}
+
+/// R-CMCP: a link sends the MCP servers of the session it joined, and sends them again when
+/// they change, with nothing else to send.
+#[test]
+fn a_link_follows_its_sessions_mcp_servers_as_they_change() {
+    super::isolated(|| {
+        let host = host(Serving::Spawned, |_| {});
+        let mut client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let (tab, _held, servers) = served_mcp();
+        let mut joined = joined(&host, Serving::Spawned, &cwd, tab);
+
+        let shown = next_mcp_servers(&mut joined.hub);
+        servers.reload(McpConfig::default());
+        let cleared = next_mcp_servers(&mut joined.hub);
+        drop((joined.hub, joined.running, joined.publication));
+        stop(&mut client, &cwd, joined.id, joined.session);
+        host.shutdown();
+
+        assert_eq!(shown, [MCP_SERVER], "{MCP_CHANGE_UNSENT}");
+        assert!(cleared.is_empty(), "{MCP_CHANGE_UNSENT}: {cleared:?}");
     });
 }
 
