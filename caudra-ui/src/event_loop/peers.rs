@@ -660,13 +660,14 @@ impl SessionRuntime {
         let Some(source) = self.app.command_palette.wanted() else {
             return Dirty::NO;
         };
-        let words: Vec<String> = match (source, &self.peer) {
-            (_, None) => Vec::new(),
-            (Source::PeerReviewed, Some(peer)) => peer.reviewed.keys().cloned().collect(),
-            (Source::PeerTopics, Some(peer)) => peer.session.controls().topics,
-            (Source::PeerJoinedGroups, Some(peer)) => peer.session.controls().groups,
+        let peer = self.peer.as_ref();
+        let words: Vec<String> = match source {
+            Source::PeerReviewed => peer.map(|peer| peer.reviewed.keys().cloned().collect()),
+            Source::PeerTopics => peer.map(|peer| peer.session.controls().topics),
+            Source::PeerJoinedGroups => peer.map(|peer| peer.session.controls().groups),
             _ => return Dirty::NO,
-        };
+        }
+        .unwrap_or_default();
         let values = words
             .into_iter()
             .map(|word| SourceValue::new(word, ""))
