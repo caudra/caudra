@@ -379,7 +379,7 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
   await page.setViewportSize(info.project.name === "desktop" ? { width: 1440, height: 900 } : { width: 390, height: 844 })
   await expect(editor).toContainText(DRAFT_AFTER_RESIZE)
   await page.getByRole("button", { name: "Close main.ts", exact: true }).click()
-  await page.getByRole("dialog", { name: "Close without saving?", exact: true }).getByRole("button", { name: "Close without saving", exact: true }).click()
+  await page.getByRole("dialog", { name: "Save changes to src/app/main.ts?", exact: true }).getByRole("button", { name: "Don't save", exact: true }).click()
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   expect(external).toEqual([])
   expect(errors).toEqual([])
