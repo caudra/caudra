@@ -2526,10 +2526,22 @@ async fn finish(app: &mut App, handles: &AgentHandles, run_id: u64) {
 /// Lets the session's next turn go once the queue let go of the run that ended, as the tab's
 /// loop says it again on `Wake::RunFinished`: the queue refuses it while that run still
 /// processes. The loop held the turn while the run streamed, which a joined tab's host hears
-/// only as a change.
+/// only as a change. A run that let go already leaves its finish behind, which is taken here
+/// so a later call never mistakes it for the finish of the run it waits on.
 async fn let_next_turn_go(handles: &AgentHandles) {
-    if handles.queue.sender().is_processing() {
-        let _ = handles.queue.sender().run_finished().recv_async().await;
+    let sender = handles.queue.sender();
+    // A finish clears `processing` and signals under the dispatch lock, and a claim that finds
+    // nothing shows `processing` only while it holds the lock.
+    let processing = {
+        let _dispatch = sender.lock_dispatch();
+        let processing = sender.is_processing();
+        if !processing {
+            let _ = sender.run_finished().try_recv();
+        }
+        processing
+    };
+    if processing {
+        let _ = sender.run_finished().recv_async().await;
     }
     handles.allow_next_turn(false);
     handles.allow_next_turn(true);
